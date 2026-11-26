@@ -153,7 +153,7 @@ struct ChatView: View {
                     .accessibilityIdentifier("latestMessages")
                 }
             }
-            .overlay { ChatEmptyState(session: session) }
+            .overlay { ChatEmptyState(session: session, library: library) }
         }
         // A tapped link: a page of a fragment of theirs opens in the app, as the
         // web's Open opens it beside the chat; any other, in Safari.
@@ -528,14 +528,26 @@ struct CommandView: View {
 /// in. Read and empty, it is a fresh start.
 private struct ChatEmptyState: View {
     let session: ChatSession
+    let library: Library
     var body: some View {
         let empty = session.rows.isEmpty && session.pending.isEmpty && session.drafts.isEmpty && session.activeTurns.isEmpty
             && session.sendingFirst == nil && !session.attaching
         Group {
             if !session.read { ChatLoadingView() }
             else if empty {
-                ContentUnavailableView("A fresh start", systemImage: "bubble.left.and.bubble.right",
-                    description: Text("A new conversation with your agent."))
+                // the agent it's with, its face and "Talk to XP" (two or more:
+                // the first's face, each named)
+                let agents = library.agents(in: session.fragment)
+                VStack(spacing: 14) {
+                    AgentAvatar(agent: agents.first, size: 88, round: true)
+                        .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
+                    Text("Talk to \(agents.isEmpty ? "your agent" : ListFormatter.localizedString(byJoining: agents.map(\.displayTitle)))")
+                        .font(.title3.weight(.semibold)).multilineTextAlignment(.center)
+                }
+                .padding(.horizontal, 32)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("chatEmpty")
             }
         }
         .animation(.easeInOut(duration: 0.25), value: session.read)
