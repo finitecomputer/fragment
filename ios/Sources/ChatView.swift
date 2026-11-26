@@ -533,24 +533,63 @@ private struct ChatEmptyState: View {
         let empty = session.rows.isEmpty && session.pending.isEmpty && session.drafts.isEmpty && session.activeTurns.isEmpty
             && session.sendingFirst == nil && !session.attaching
         Group {
-            if !session.read { ChatLoadingView() }
-            else if empty {
-                // the agent it's with, its face and "Talk to XP" (two or more:
-                // the first's face, each named)
-                let agents = library.agents(in: session.fragment)
-                VStack(spacing: 14) {
-                    AgentAvatar(agent: agents.first, size: 88, round: true)
-                        .shadow(color: .black.opacity(0.12), radius: 10, y: 4)
-                    Text("Talk to \(agents.isEmpty ? "your agent" : ListFormatter.localizedString(byJoining: agents.map(\.displayTitle)))")
-                        .font(.title3.weight(.semibold)).multilineTextAlignment(.center)
-                }
-                .padding(.horizontal, 32)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .accessibilityElement(children: .combine)
-                .accessibilityIdentifier("chatEmpty")
+            // its agent from the first: hopping while the chat is read, then
+            // still where it is (empty) or faded into its messages
+            if !session.read || empty {
+                AgentHello(agents: library.agents(in: session.fragment), loading: !session.read)
+                    .transition(.opacity)
             }
         }
         .animation(.easeInOut(duration: 0.25), value: session.read)
+    }
+}
+
+/// A chat's agent, before its first words: its face, turning with the phone
+/// as the glass logo does (`GlassTilt`), and "Talk to XP" (two or more: the
+/// first's face, each named). While the chat is on its way (`loading`) the
+/// face hops, on the time of day, so a hello drawn anew as the chat opens
+/// goes on in step; once read, the hop settles. It sits in the middle of what
+/// shows, so it rises with the keyboard as the keyboard comes.
+struct AgentHello: View {
+    let agents: [FragmentSummary]
+    var loading = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var tilt = GlassTilt()
+    @State private var settled: Date?
+    private var still: Bool { reduceMotion || scenePhase != .active }
+
+    var body: some View {
+        TimelineView(.animation(paused: still)) { timeline in
+            let now = timeline.date
+            // the hop: full while loading, easing out over a moment once read
+            let hops = loading ? 1 : settled.map { max(0, 1 - now.timeIntervalSince($0) / 0.45) } ?? 0
+            let hop = still ? 0 : -12 * hops * abs(sin(.pi * now.timeIntervalSinceReferenceDate / 0.62))
+            let turn = still ? .zero : tilt.frame(now, place: nil).tilt
+            VStack(spacing: 14) {
+                AgentAvatar(agent: agents.first, size: 88, round: true)
+                    // a light across it, from the side the phone tips toward
+                    .overlay {
+                        Circle().fill(RadialGradient(colors: [.white.opacity(0.32), .clear],
+                                                     center: UnitPoint(x: 0.35 - turn.x * 0.6, y: 0.2 - turn.y * 0.6),
+                                                     startRadius: 0, endRadius: 60))
+                            .blendMode(.plusLighter).allowsHitTesting(false)
+                    }
+                    .rotation3DEffect(.radians(turn.x * 0.9), axis: (x: 0, y: 1, z: 0), perspective: 0.5)
+                    .rotation3DEffect(.radians(-turn.y * 0.9), axis: (x: 1, y: 0, z: 0), perspective: 0.5)
+                    .shadow(color: .black.opacity(0.14), radius: 10, x: -turn.x * 14, y: 5 - turn.y * 14)
+                    .offset(y: hop)
+                Text("Talk to \(agents.isEmpty ? "your agent" : ListFormatter.localizedString(byJoining: agents.map(\.displayTitle)))")
+                    .font(.title3.weight(.semibold)).multilineTextAlignment(.center)
+            }
+        }
+        .padding(.horizontal, 32)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier(loading ? "chatLoading" : "chatEmpty")
+        .onChange(of: loading) { _, now in if !now { settled = Date() } }
+        .task(id: still) { if still { tilt.stop() } else { tilt.start() } }
+        .onDisappear { tilt.stop() }
     }
 }
 

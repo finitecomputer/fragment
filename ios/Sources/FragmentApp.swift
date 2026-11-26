@@ -674,7 +674,8 @@ struct FragmentRoot: View {
         case .launcher:
             HomeView(library: library, api: api, open: { open($0) }, start: { await start(api) }, refresh: { await library.load(api) }, covered: sidebar || openedApp != nil || noticesFanned)
         // a message on its way to a chat not made yet: the launcher is already left
-        case .startingChat: ChatLoadingView()
+        // (its agent hopping, as the chat it makes opens hopping, in step)
+        case .startingChat: AgentHello(agents: library.agent.map { [$0] } ?? [], loading: true)
         case .chat(let name):
             if let chat = library.fragments.first(where: { $0.name == name }) {
                 if let session = try? library.session(for: chat, api: api) {
