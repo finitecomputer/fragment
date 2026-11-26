@@ -542,7 +542,9 @@ struct ComposerView: View {
         }
         .buttonStyle(.plain)
         .padding(6)
-        .modifier(ComposerChrome(shown: chrome))
+        // the keyboard down (its focus given, and not had): tucked into the
+        // screen's rounded foot; up, the full width above it
+        .modifier(ComposerChrome(shown: chrome, tucked: focused.map { !$0.wrappedValue } ?? false))
     }
     @ViewBuilder private var leading: some View {
         Menu {
@@ -705,12 +707,26 @@ struct ComposerLayout: Layout {
 /// The composer's own glass surface and margins, when it is not inside one.
 private struct ComposerChrome: ViewModifier {
     let shown: Bool
+    /// The keyboard down: narrower and lower, its corners concentric with
+    /// the screen's, as iOS's own bars sit in its rounded foot.
+    var tucked = false
+    /// Where its corners meet the screen's: 28 in from the sides and the
+    /// screen's foot, the screen's corner (about 55) less its own (28).
+    static let pocket: CGFloat = 27
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var footInset: CGFloat = 0
     func body(content: Content) -> some View {
         if shown {
+            // a screen with no rounded foot (no inset there) keeps its margins
+            let tucks = tucked && footInset > 0
             content.glassEffect(.regular, in: .rect(cornerRadius: 28))
                 .frame(maxWidth: 660)
-                .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 8)
+                .padding(.horizontal, tucks ? Self.pocket : 12).padding(.top, 8)
+                // lower into the inset at the foot, `pocket` from the screen's edge
+                .padding(.bottom, tucks ? Self.pocket - footInset : 8)
                 .frame(maxWidth: .infinity)
+                .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { footInset = $0 }
+                .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: tucks)
         } else { content }
     }
 }
