@@ -557,6 +557,8 @@ struct AgentHello: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var tilt = GlassTilt()
     @State private var settled: Date?
+    /// Where its face is on screen, for the working line's to start from.
+    @State private var faceFrame: CGRect = .zero
     private var still: Bool { reduceMotion || scenePhase != .active }
 
     var body: some View {
@@ -579,6 +581,10 @@ struct AgentHello: View {
                     .rotation3DEffect(.radians(-turn.y * 0.9), axis: (x: 1, y: 0, z: 0), perspective: 0.5)
                     .shadow(color: .black.opacity(0.14), radius: 10, x: -turn.x * 14, y: 5 - turn.y * 14)
                     .offset(y: hop)
+                    .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { frame in
+                        faceFrame = frame
+                        if !loading { FaceHandoff.show(agents.first?.name, at: frame) }
+                    }
                 Text("Talk to \(agents.isEmpty ? "your agent" : ListFormatter.localizedString(byJoining: agents.map(\.displayTitle)))")
                     .font(.title3.weight(.semibold)).multilineTextAlignment(.center)
             }
@@ -587,7 +593,11 @@ struct AgentHello: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier(loading ? "chatLoading" : "chatEmpty")
-        .onChange(of: loading) { _, now in if !now { settled = Date() } }
+        .onChange(of: loading) { _, now in
+            if !now { settled = Date(); FaceHandoff.show(agents.first?.name, at: faceFrame) }
+        }
+        // gone, read (its first words sent): its face to the working line's
+        .onDisappear { if !loading { FaceHandoff.leave(agents.first?.name) } }
         .task(id: still) { if still { tilt.stop() } else { tilt.start() } }
         .onDisappear { tilt.stop() }
     }
