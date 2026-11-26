@@ -69,6 +69,8 @@ enum Appearance {
             case .graphite: return pair((137, 137, 142), (74, 74, 78))    // 3.5:1, 8.8:1
             }
         }
+        /// Its name in a sentence ("a blue chat bubble").
+        var named: String { self == .standard ? "the default" : (self == .orange ? "an " : "a ") + rawValue }
         /// Its words: the page's own on the grey, white on a colour.
         var text: Color { self == .standard ? .primary : .white }
     }
@@ -154,14 +156,15 @@ struct AppearanceSettings: View {
                             .buttonStyle(.plain)
                             .accessibilityLabel(option.label)
                             .accessibilityAddTraits(option == bubble ? .isSelected : [])
+                            .accessibilityIdentifier("bubble-\(option.id)")
                         }
                     }
                     .sensoryFeedback(.selection, trigger: bubble)
-                    .accessibilityIdentifier("appearanceBubble")
                     // how one of theirs will look
-                    Text("Can you help me plan the trip?")
+                    Text("This is \(bubble.named) chat bubble")
                         .foregroundStyle(bubble.text).padding(.horizontal, 14).padding(.vertical, 10)
-                        .background(bubble.fill, in: RoundedRectangle(cornerRadius: 20))
+                        .bubbleGlass(bubble)
+                        .contentTransition(.opacity)
                 }
                 .padding(.vertical, 6)
             }
@@ -174,6 +177,26 @@ struct AppearanceSettings: View {
         }
         .scrollContentBackground(.hidden).background(FragmentStyle.background)
         .navigationTitle("Appearance").navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+extension View {
+    /// A person's bubble: its colour, with a soft sheen across its top and a
+    /// fine rim lit from above, so it reads as a little glassy. Drawn, not the
+    /// system's glass, which would be heavy in a long chat's rows.
+    func bubbleGlass(_ bubble: Appearance.Bubble) -> some View {
+        background {
+            let shape = RoundedRectangle(cornerRadius: 20)
+            shape.fill(bubble.fill)
+                .overlay {
+                    shape.fill(LinearGradient(colors: [.white.opacity(0.22), .white.opacity(0.05), .clear],
+                                              startPoint: .top, endPoint: .center))
+                }
+                .overlay {
+                    shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.4), .white.opacity(0.06), .white.opacity(0.14)],
+                                                      startPoint: .top, endPoint: .bottom), lineWidth: 0.75)
+                }
+        }
     }
 }
 

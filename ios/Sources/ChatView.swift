@@ -457,7 +457,7 @@ struct CommandView: View {
             .lineSpacing(5).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
             .foregroundStyle(isYou ? bubble.text : .primary)
             .padding(14)
-            .background(isYou ? bubble.fill : FragmentStyle.bubble, in: RoundedRectangle(cornerRadius: 20))
+            .bubbleGlass(isYou ? bubble : .standard)
             .padding(.leading, isYou ? 44 : 0)
             .accessibilityIdentifier("command")
     }
@@ -536,7 +536,7 @@ struct MessageView: View {
                 } else { MarkdownText(text: text) }
             }
             .padding(isYou ? 14 : 0)
-            .background(isYou ? bubble.fill : .clear, in: RoundedRectangle(cornerRadius: 20))
+            .background { if isYou { Color.clear.bubbleGlass(bubble) } }
             if !isYou { Spacer(minLength: 8) }
         }
         .frame(maxWidth: .infinity, alignment: isYou ? .trailing : .leading)
