@@ -7,8 +7,6 @@ struct ChatView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var session: ChatSession
     @State private var followsBottom = true
-    /// The height of what shows of the timeline, its insets (bars, keyboard) aside.
-    @State private var viewport: CGFloat = 0
     @State private var scrollingByHand = false
     /// A jump to the latest under way: scrolling is held off for it, which
     /// stops a fling's momentum. Momentum ran on past a jump made while it
@@ -42,6 +40,14 @@ struct ChatView: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView {
+              // At least as tall as what shows of it, from the top: a short
+              // chat sits at the top however it opens (under Home's keyboard,
+              // as its first message is sent), never placed at the foot and
+              // left there as the keyboard goes, then snapped up. The height
+              // is the layout's own, every pass (a spacer the scroll view's
+              // visible size), never a measurement that can go stale.
+              ZStack(alignment: .top) {
+                Color.clear.containerRelativeFrame(.vertical)
                 // Each part observes what it draws alone: a draft's next words
                 // redraw the draft, a new record the rows (each an equatable
                 // `ChatRow`, drawn again only when it changes), and the
@@ -61,13 +67,9 @@ struct ChatView: View {
                 .scrollTargetLayout()
                 .frame(maxWidth: 660, alignment: .leading)
                 .padding(.horizontal, 20).padding(.vertical, 24).frame(maxWidth: .infinity)
-                // At least as tall as what shows of it, from the top: a short
-                // chat sits at the top however it opens (under Home's keyboard,
-                // as its first message is sent), never placed at the foot and
-                // left there as the keyboard goes, then snapped up.
-                .frame(minHeight: viewport, alignment: .top)
                 // its backlog is laid out unseen, and shown once read, at its end
                 .opacity(session.read ? 1 : 0)
+              }
             }
             // Rows read in above keep the one shown in place, while the chat
             // is read back from its newest. Following the newest, no row is
@@ -84,9 +86,6 @@ struct ChatView: View {
             .defaultScrollAnchor(.top, for: .alignment)
             // the top bar's glass gradient, never a hard edge and line
             .scrollEdgeEffectStyle(.soft, for: .top)
-            .onScrollGeometryChange(for: CGFloat.self) { geometry in
-                geometry.containerSize.height - geometry.contentInsets.top - geometry.contentInsets.bottom
-            } action: { _, height in viewport = max(0, height) }
             .onScrollGeometryChange(for: Bool.self) { geometry in
                 geometry.contentSize.height - geometry.visibleRect.maxY < 100
             } action: { _, nearBottom in
