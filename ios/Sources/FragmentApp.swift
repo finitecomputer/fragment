@@ -675,7 +675,10 @@ struct FragmentRoot: View {
             HomeView(library: library, api: api, open: { open($0) }, start: { await start(api) }, refresh: { await library.load(api) }, covered: sidebar || openedApp != nil || noticesFanned)
         // a message on its way to a chat not made yet: the launcher is already left
         // (its agent hopping, as the chat it makes opens hopping, in step)
-        case .startingChat: AgentHello(agents: library.agent.map { [$0] } ?? [], loading: true)
+        // (on the chat's own color: the navigation stack's is plain white or black)
+        case .startingChat:
+            AgentHello(agents: library.agent.map { [$0] } ?? [], loading: true)
+                .background(FragmentStyle.background.ignoresSafeArea())
         case .chat(let name):
             if let chat = library.fragments.first(where: { $0.name == name }) {
                 if let session = try? library.session(for: chat, api: api) {
@@ -685,7 +688,7 @@ struct FragmentRoot: View {
                 }
             } else if library.fragments.isEmpty || library.loading {
                 // the list not read yet: the chat is on its way
-                ChatLoadingView()
+                ChatLoadingView().background(FragmentStyle.background.ignoresSafeArea())
             } else {
                 ContentUnavailableView("This chat isn’t in your list", systemImage: "bubble.left.and.bubble.right")
             }
