@@ -222,6 +222,8 @@ struct SidebarView: View {
                             .disabled(library.creating)
                             .accessibilityLabel("New chat with \(agent.displayTitle)").accessibilityIdentifier("agentNewChat-\(agent.name)")
                         }
+                        // no chats under it: room between one agent and the next
+                        .padding(.bottom, listing == .hidden ? 10 : 0)
                     }
                 }
                 let ungrouped = listing == .hidden ? [] : library.chats.filter { library.agents(in: $0).isEmpty }
