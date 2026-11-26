@@ -29,6 +29,7 @@ enum Appearance {
         case system, light, dark
         var id: String { rawValue }
         var label: String { switch self { case .system: "System"; case .light: "Light"; case .dark: "Dark" } }
+        var icon: String { switch self { case .system: "circle.lefthalf.filled"; case .light: "sun.max"; case .dark: "moon" } }
         /// None: the system's own, following it as it changes.
         var scheme: ColorScheme? { switch self { case .system: nil; case .light: .light; case .dark: .dark } }
     }
@@ -46,6 +47,77 @@ enum Appearance {
     }
 }
 
+/// Settings' Appearance page: the theme and the agent's font, kept on this
+/// iPhone (`Appearance`).
+struct AppearanceSettings: View {
+    @AppStorage(Appearance.themeKey) private var theme = Appearance.Theme.system
+    @AppStorage(Appearance.agentFontKey) private var agentFont = Appearance.AgentFont.standard
+    var body: some View {
+        List {
+            Section("Theme") {
+                GlassSegments(selection: $theme, options: Appearance.Theme.allCases) { option in
+                    Label(option.label, systemImage: option.icon)
+                }
+                .accessibilityIdentifier("appearanceTheme")
+            }
+            Section {
+                // each named in its own face
+                GlassSegments(selection: $agentFont, options: Appearance.AgentFont.allCases) { option in
+                    Text(option.label).font(.system(.subheadline, design: option.design, weight: .medium))
+                }
+                .accessibilityIdentifier("appearanceAgentFont")
+            } header: { Text("Agent's font") } footer: {
+                // how a reply reads, in the face picked
+                Text("How your agent's replies will read.")
+                    .font(agentFont.body).fontDesign(agentFont.design).padding(.top, 6)
+            }
+        }
+        .scrollContentBackground(.hidden).background(FragmentStyle.background)
+        .navigationTitle("Appearance").navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// A segmented control in glass, taller than the system's: a pill under the
+/// option picked, sliding to the one tapped. Its own, as the system's can't
+/// show an icon beside a word, or each word in its own face.
+struct GlassSegments<Option: Hashable & Identifiable, Content: View>: View {
+    @Binding var selection: Option
+    let options: [Option]
+    @ViewBuilder let label: (Option) -> Content
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
+    @Namespace private var pill
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(options) { option in
+                let picked = option == selection
+                Button {
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) { selection = option }
+                } label: {
+                    label(option)
+                        .font(.subheadline.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background {
+                            if picked {
+                                Capsule().fill(colorScheme == .dark ? Color(.systemGray3) : .white)
+                                    .shadow(color: .black.opacity(0.12), radius: 3, y: 1)
+                                    .matchedGeometryEffect(id: "pill", in: pill)
+                            }
+                        }
+                        .contentShape(.capsule)
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(picked ? .isSelected : [])
+            }
+        }
+        .padding(4)
+        .glassEffect(.regular, in: .capsule)
+        .sensoryFeedback(.selection, trigger: selection)
+        .listRowBackground(Color.clear)
+        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+    }
+}
+
 struct SettingsView: View {
     let library: Library
     let api: FragmentAPI
@@ -53,8 +125,6 @@ struct SettingsView: View {
     let open: (FragmentSummary) -> Void
     /// Opens the notices (Home has them in its band; here, a row).
     var showNotices: () -> Void = {}
-    @AppStorage(Appearance.themeKey) private var theme = Appearance.Theme.system
-    @AppStorage(Appearance.agentFontKey) private var agentFont = Appearance.AgentFont.standard
     var body: some View {
         List {
             Section {
@@ -94,27 +164,9 @@ struct SettingsView: View {
                         Label(section.rawValue, systemImage: section.icon).padding(.vertical, 4)
                     }.accessibilityIdentifier("settings-\(section.id)")
                 }
-            }
-            Section("Appearance") {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Theme")
-                    Picker("Theme", selection: $theme) {
-                        ForEach(Appearance.Theme.allCases) { Text($0.label).tag($0) }
-                    }
-                    .pickerStyle(.segmented).labelsHidden().accessibilityIdentifier("appearanceTheme")
-                }
-                .padding(.vertical, 4)
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Agent's font")
-                    Picker("Agent's font", selection: $agentFont) {
-                        ForEach(Appearance.AgentFont.allCases) { Text($0.label).tag($0) }
-                    }
-                    .pickerStyle(.segmented).labelsHidden().accessibilityIdentifier("appearanceAgentFont")
-                    // how a reply reads, in the face picked
-                    Text("How your agent's replies will read.")
-                        .font(agentFont.body).fontDesign(agentFont.design).foregroundStyle(.secondary)
-                }
-                .padding(.vertical, 4)
+                NavigationLink { AppearanceSettings() } label: {
+                    Label("Appearance", systemImage: "circle.lefthalf.filled").padding(.vertical, 4)
+                }.accessibilityIdentifier("settings-Appearance")
             }
             Section {
                 Button("Account connection", systemImage: "person.crop.circle.badge.checkmark", action: connect).accessibilityIdentifier("accountConnection")
