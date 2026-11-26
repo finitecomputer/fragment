@@ -534,14 +534,15 @@ struct MustAnswerView: View {
     }
 }
 
-/// Settings' Notices with none: a quiet page, a meadow at its foot swaying
-/// in a slow breeze, that parts where it's touched.
+/// Settings' Notices with none: a quiet page on Home's landscape, a meadow
+/// at its foot swaying in a slow breeze, that parts where it's touched.
 struct NoticesEmpty: View {
     static let meadow: CGFloat = 240
     var body: some View {
         VStack(spacing: 6) {
             Text("Nothing to see right now").font(.title3.weight(.semibold))
-            Text("Go touch some grass.").foregroundStyle(.secondary)
+            // darker than secondary: clouds pass behind it
+            Text("Go touch some grass.").foregroundStyle(.primary.opacity(0.72))
         }
         .multilineTextAlignment(.center)
         // centered in the sky above the grass
@@ -549,7 +550,7 @@ struct NoticesEmpty: View {
         // down to the screen's very edge, under the home indicator
         .background(alignment: .bottom) {
             ZStack(alignment: .bottom) {
-                FragmentStyle.background
+                DesktopWallpaper()
                 Meadow().frame(height: Self.meadow)
             }.ignoresSafeArea()
         }
@@ -560,7 +561,10 @@ struct NoticesEmpty: View {
 
 /// Grass in three rows, back to front, each blade a curve whose tip a slow
 /// wave of wind moves; a finger parts the blades around it, and they spring
-/// back as it lifts. Still with Reduce Motion, though a touch still parts them.
+/// back as it lifts, with a tap as it lands and a soft tick for each few
+/// blades it brushes. Still with Reduce Motion, though a touch still parts them.
+/// At 30 frames a second in the breeze and 60 under a finger: a breeze
+/// needs no more, and the page costs little left open.
 private struct Meadow: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var scheme
@@ -568,10 +572,15 @@ private struct Meadow: View {
     @State private var point = CGPoint(x: -1000, y: 0)
     @State private var pressed: Date?
     @State private var lifted = Date.distantPast
+    /// Springing back once lifted, for the two seconds it takes.
+    @State private var springing = false
     @State private var touches = 0
+    /// Each few blades the finger brushes past, and where it last ticked.
+    @State private var rustles = 0
+    @State private var ticked: CGFloat = 0
 
     var body: some View {
-        TimelineView(.animation(paused: reduceMotion)) { context in
+        TimelineView(.animation(minimumInterval: moving ? 1 / 60 : 1 / 30, paused: reduceMotion)) { context in
             let now = reduceMotion ? Date() : context.date
             let push = strength(now)
             let t = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate
@@ -582,13 +591,23 @@ private struct Meadow: View {
         .contentShape(Rectangle())
         .gesture(DragGesture(minimumDistance: 0)
             .onChanged { drag in
-                if pressed == nil { pressed = .now; touches += 1 }
+                if pressed == nil { pressed = .now; touches += 1; ticked = drag.location.x }
+                if abs(drag.location.x - ticked) > 14 { rustles += 1; ticked = drag.location.x }
                 point = drag.location
             }
-            .onEnded { _ in pressed = nil; lifted = .now })
-        .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.5), trigger: touches)
+            .onEnded { _ in pressed = nil; lifted = .now; springing = true })
+        // settled: back to the breeze's rate
+        .task(id: lifted) {
+            try? await Task.sleep(for: .seconds(2))
+            if !Task.isCancelled { springing = false }
+        }
+        .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.9), trigger: touches)
+        .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.45), trigger: rustles)
         .accessibilityHidden(true)
     }
+
+    /// Under a finger, or springing back from one.
+    private var moving: Bool { pressed != nil || springing }
 
     /// How far the blades part, 0 to 1: easing in under the finger, then
     /// springing back past upright and settling once it lifts.
@@ -616,6 +635,9 @@ private struct Meadow: View {
         let count = Int(size.width / gap) + 2
         for (row, look) in rows.enumerated() {
             let (r, g, b) = dark ? look.night : look.light
+            // a row's blades in three shades, each one path: nine fills a
+            // frame, not one a blade
+            var shades = [Path(), Path(), Path()]
             for i in 0..<count {
                 let id = row * 1000 + i
                 let x = (Double(i) - 0.5 + seeded(id, 1)) * gap
@@ -630,12 +652,15 @@ private struct Meadow: View {
                 lean += (off < 0 ? -1 : 1) * near * near * height * 0.5 * push
                 let tip = CGPoint(x: x + lean, y: size.height - height * (1 - 0.15 * min(1, abs(lean) / height)))
                 let bendY = size.height - height * 0.55
-                var blade = Path()
-                blade.move(to: CGPoint(x: x - width / 2, y: size.height))
-                blade.addQuadCurve(to: tip, control: CGPoint(x: x - width / 4 + lean * 0.3, y: bendY))
-                blade.addQuadCurve(to: CGPoint(x: x + width / 2, y: size.height), control: CGPoint(x: x + width / 4 + lean * 0.3, y: bendY))
-                let shade = 0.88 + seeded(id, 5) * 0.24
-                canvas.fill(blade, with: .color(Color(red: r * shade, green: g * shade, blue: b * shade)))
+                let shade = Int(seeded(id, 5) * 3)
+                shades[shade].move(to: CGPoint(x: x - width / 2, y: size.height))
+                shades[shade].addQuadCurve(to: tip, control: CGPoint(x: x - width / 4 + lean * 0.3, y: bendY))
+                shades[shade].addQuadCurve(to: CGPoint(x: x + width / 2, y: size.height), control: CGPoint(x: x + width / 4 + lean * 0.3, y: bendY))
+                shades[shade].closeSubpath()
+            }
+            for (index, blades) in shades.enumerated() {
+                let shade = 0.88 + Double(index) * 0.12
+                canvas.fill(blades, with: .color(Color(red: r * shade, green: g * shade, blue: b * shade)))
             }
         }
     }
