@@ -533,3 +533,110 @@ struct MustAnswerView: View {
         }
     }
 }
+
+/// Settings' Notices with none: a quiet page, a meadow at its foot swaying
+/// in a slow breeze, that parts where it's touched.
+struct NoticesEmpty: View {
+    static let meadow: CGFloat = 240
+    var body: some View {
+        VStack(spacing: 6) {
+            Text("Nothing to see right now").font(.title3.weight(.semibold))
+            Text("Go touch some grass.").foregroundStyle(.secondary)
+        }
+        .multilineTextAlignment(.center)
+        // centered in the sky above the grass
+        .frame(maxWidth: .infinity, maxHeight: .infinity).padding(.bottom, Self.meadow)
+        // down to the screen's very edge, under the home indicator
+        .background(alignment: .bottom) {
+            ZStack(alignment: .bottom) {
+                FragmentStyle.background
+                Meadow().frame(height: Self.meadow)
+            }.ignoresSafeArea()
+        }
+        .navigationTitle("Notices")
+        .accessibilityIdentifier("noticesEmpty")
+    }
+}
+
+/// Grass in three rows, back to front, each blade a curve whose tip a slow
+/// wave of wind moves; a finger parts the blades around it, and they spring
+/// back as it lifts. Still with Reduce Motion, though a touch still parts them.
+private struct Meadow: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var scheme
+    /// Where the finger is, or was last; and when it went down and lifted.
+    @State private var point = CGPoint(x: -1000, y: 0)
+    @State private var pressed: Date?
+    @State private var lifted = Date.distantPast
+    @State private var touches = 0
+
+    var body: some View {
+        TimelineView(.animation(paused: reduceMotion)) { context in
+            let now = reduceMotion ? Date() : context.date
+            let push = strength(now)
+            let t = reduceMotion ? 0 : context.date.timeIntervalSinceReferenceDate
+            Canvas { canvas, size in
+                Self.draw(in: &canvas, size: size, time: t, point: point, push: push, dark: scheme == .dark)
+            }
+        }
+        .contentShape(Rectangle())
+        .gesture(DragGesture(minimumDistance: 0)
+            .onChanged { drag in
+                if pressed == nil { pressed = .now; touches += 1 }
+                point = drag.location
+            }
+            .onEnded { _ in pressed = nil; lifted = .now })
+        .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.5), trigger: touches)
+        .accessibilityHidden(true)
+    }
+
+    /// How far the blades part, 0 to 1: easing in under the finger, then
+    /// springing back past upright and settling once it lifts.
+    private func strength(_ now: Date) -> Double {
+        if let pressed { return reduceMotion ? 1 : min(1, now.timeIntervalSince(pressed) / 0.18) }
+        if reduceMotion { return 0 }
+        let gone = now.timeIntervalSince(lifted)
+        return gone > 2 ? 0 : exp(-4.5 * gone) * cos(9 * gone)
+    }
+
+    /// The same every draw for blade `i` and trait `k`, in 0..<1.
+    private static func seeded(_ i: Int, _ k: Int) -> Double {
+        let x = sin(Double(i * 127 + k * 311) * 12.9898) * 43758.5453
+        return x - x.rounded(.down)
+    }
+
+    private static func draw(in canvas: inout GraphicsContext, size: CGSize, time t: Double, point: CGPoint, push: Double, dark: Bool) {
+        // back to front: shorter and paler behind, taller and deeper in front
+        let rows: [(tall: ClosedRange<Double>, light: (Double, Double, Double), night: (Double, Double, Double))] = [
+            (0.35...0.6, (0.66, 0.79, 0.56), (0.17, 0.25, 0.17)),
+            (0.45...0.78, (0.48, 0.68, 0.40), (0.21, 0.33, 0.21)),
+            (0.5...0.92, (0.32, 0.56, 0.30), (0.27, 0.42, 0.26)),
+        ]
+        let gap = 4.0
+        let count = Int(size.width / gap) + 2
+        for (row, look) in rows.enumerated() {
+            let (r, g, b) = dark ? look.night : look.light
+            for i in 0..<count {
+                let id = row * 1000 + i
+                let x = (Double(i) - 0.5 + seeded(id, 1)) * gap
+                let height = size.height * (look.tall.lowerBound + seeded(id, 2) * (look.tall.upperBound - look.tall.lowerBound))
+                let width = 3 + seeded(id, 3) * 3
+                // the wind, a wave crossing from left to right, and each blade's own flutter
+                let wind = sin(t * 0.8 - x * 0.012 + Double(row)) * 0.7 + sin(t * 1.9 + seeded(id, 4) * 6) * 0.3
+                var lean = wind * height * 0.1
+                // parted: away from the finger, most at it, none 80pt off
+                let off = x - point.x
+                let near = max(0, 1 - abs(off) / 80)
+                lean += (off < 0 ? -1 : 1) * near * near * height * 0.5 * push
+                let tip = CGPoint(x: x + lean, y: size.height - height * (1 - 0.15 * min(1, abs(lean) / height)))
+                let bendY = size.height - height * 0.55
+                var blade = Path()
+                blade.move(to: CGPoint(x: x - width / 2, y: size.height))
+                blade.addQuadCurve(to: tip, control: CGPoint(x: x - width / 4 + lean * 0.3, y: bendY))
+                blade.addQuadCurve(to: CGPoint(x: x + width / 2, y: size.height), control: CGPoint(x: x + width / 4 + lean * 0.3, y: bendY))
+                let shade = 0.88 + seeded(id, 5) * 0.24
+                canvas.fill(blade, with: .color(Color(red: r * shade, green: g * shade, blue: b * shade)))
+            }
+        }
+    }
+}

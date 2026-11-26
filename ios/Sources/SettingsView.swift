@@ -34,12 +34,12 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 4) { Text("Finite.Computer").font(.headline); Text("A computer of your own.").font(.subheadline).foregroundStyle(.secondary) }
                 }.padding(.vertical, 8)
             }
-            // the notices, while there are any: how many, on a red badge, as
-            // iOS Settings has a waiting update; a tap opens them all
-            TimelineView(.periodic(from: .now, by: 15)) { context in
-                let count = library.noticeCount(at: Int64(context.date.timeIntervalSince1970 * 1000))
-                if count > 0 {
-                    Section {
+            Section {
+                // the notices: how many, on a red badge, as iOS Settings has a
+                // waiting update, a tap opening them all; none, a quiet page
+                TimelineView(.periodic(from: .now, by: 15)) { context in
+                    let count = library.noticeCount(at: Int64(context.date.timeIntervalSince1970 * 1000))
+                    if count > 0 {
                         Button(action: showNotices) {
                             HStack {
                                 Label("Notices", systemImage: "bell").padding(.vertical, 4)
@@ -53,10 +53,12 @@ struct SettingsView: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityValue("\(count)").accessibilityIdentifier("noticesRow")
+                    } else {
+                        NavigationLink { NoticesEmpty() } label: {
+                            Label("Notices", systemImage: "bell").padding(.vertical, 4)
+                        }.accessibilityIdentifier("noticesRow")
                     }
                 }
-            }
-            Section {
                 NavigationLink { AppManagementList(library: library, api: api) } label: {
                     Label("Apps", systemImage: "app.badge").padding(.vertical, 4)
                 }.accessibilityIdentifier("settings-Apps")
