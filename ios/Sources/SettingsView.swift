@@ -19,6 +19,30 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     }
 }
 
+/// How the app looks, kept on this iPhone (Settings' Appearance): light,
+/// dark or as the system is, and the face the agent's words are set in.
+enum Appearance {
+    static let themeKey = "appearance.theme"
+    static let agentFontKey = "appearance.agentFont"
+
+    enum Theme: String, CaseIterable, Identifiable {
+        case system, light, dark
+        var id: String { rawValue }
+        var label: String { switch self { case .system: "System"; case .light: "Light"; case .dark: "Dark" } }
+        /// None: the system's own, following it as it changes.
+        var scheme: ColorScheme? { switch self { case .system: nil; case .light: .light; case .dark: .dark } }
+    }
+
+    /// The agent's words: New York, San Francisco or SF Mono, the system's
+    /// own faces (a code block stays mono whichever).
+    enum AgentFont: String, CaseIterable, Identifiable {
+        case serif, standard, mono
+        var id: String { rawValue }
+        var label: String { switch self { case .serif: "Serif"; case .standard: "Default"; case .mono: "Mono" } }
+        var design: Font.Design { switch self { case .serif: .serif; case .standard: .default; case .mono: .monospaced } }
+    }
+}
+
 struct SettingsView: View {
     let library: Library
     let api: FragmentAPI
@@ -26,6 +50,8 @@ struct SettingsView: View {
     let open: (FragmentSummary) -> Void
     /// Opens the notices (Home has them in its band; here, a row).
     var showNotices: () -> Void = {}
+    @AppStorage(Appearance.themeKey) private var theme = Appearance.Theme.system
+    @AppStorage(Appearance.agentFontKey) private var agentFont = Appearance.AgentFont.standard
     var body: some View {
         List {
             Section {
@@ -65,6 +91,27 @@ struct SettingsView: View {
                         Label(section.rawValue, systemImage: section.icon).padding(.vertical, 4)
                     }.accessibilityIdentifier("settings-\(section.id)")
                 }
+            }
+            Section("Appearance") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Theme")
+                    Picker("Theme", selection: $theme) {
+                        ForEach(Appearance.Theme.allCases) { Text($0.label).tag($0) }
+                    }
+                    .pickerStyle(.segmented).labelsHidden().accessibilityIdentifier("appearanceTheme")
+                }
+                .padding(.vertical, 4)
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("Agent's font")
+                    Picker("Agent's font", selection: $agentFont) {
+                        ForEach(Appearance.AgentFont.allCases) { Text($0.label).tag($0) }
+                    }
+                    .pickerStyle(.segmented).labelsHidden().accessibilityIdentifier("appearanceAgentFont")
+                    // how a reply reads, in the face picked
+                    Text("This is how your agent's replies will read.")
+                        .font(.body).fontDesign(agentFont.design).foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 4)
             }
             Section {
                 Button("Account connection", systemImage: "person.crop.circle.badge.checkmark", action: connect).accessibilityIdentifier("accountConnection")
