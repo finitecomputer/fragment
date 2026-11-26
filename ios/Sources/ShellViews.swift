@@ -147,8 +147,8 @@ struct SidebarView: View {
     /// A new chat with this agent, opened empty.
     let newChat: (FragmentSummary) -> Void
     let navigate: (ShellPage) -> Void
-    /// Each chat its title alone, without its last words (Settings' Appearance).
-    @AppStorage(Appearance.quietSidebarKey) private var quiet = false
+    /// Its chats with their last words, by title alone, or none (Settings' Appearance).
+    @AppStorage(Appearance.sidebarChatsKey) private var listing = Appearance.SidebarChats.full
     /// The height of its glass controls: an agent's pill and the round
     /// buttons beside it and at its foot, drawn alike so they stay one size.
     static let control: CGFloat = 44
@@ -177,7 +177,7 @@ struct SidebarView: View {
                 ForEach(library.sidebarAgents) { agent in
                     // its row pinned at the top while its chats scroll under it
                     Section {
-                        ForEach(library.chats.filter { ($0.agents ?? []).first == library.identities[agent.name] }) { chat in
+                        ForEach(listing == .hidden ? [] : library.chats.filter { ($0.agents ?? []).first == library.identities[agent.name] }) { chat in
                             chatRow(chat)
                         }
                     } header: {
@@ -224,7 +224,7 @@ struct SidebarView: View {
                         }
                     }
                 }
-                let ungrouped = library.chats.filter { library.agents(in: $0).isEmpty }
+                let ungrouped = listing == .hidden ? [] : library.chats.filter { library.agents(in: $0).isEmpty }
                 if !ungrouped.isEmpty {
                     Text("Shared chats").font(.caption).foregroundStyle(.secondary).padding(.top)
                     ForEach(ungrouped) { chatRow($0) }
@@ -298,7 +298,7 @@ struct SidebarView: View {
                     Spacer(minLength: 4)
                     if let at = chat.previewAt { Text(Date(timeIntervalSince1970: Double(at) / 1000), style: .relative).font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
                 }
-                if !quiet {
+                if listing == .full {
                     HStack(spacing: 4) {
                         if library.agents(in: chat).count > 1 {
                             ForEach(library.agents(in: chat).prefix(3)) { AgentAvatar(agent: $0, size: 16) }

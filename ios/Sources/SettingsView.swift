@@ -24,7 +24,23 @@ enum SettingsSection: String, CaseIterable, Identifiable {
 enum Appearance {
     static let themeKey = "appearance.theme"
     static let agentFontKey = "appearance.agentFont"
-    static let quietSidebarKey = "appearance.quietSidebar"
+    static let sidebarChatsKey = "appearance.sidebarChats"
+
+    /// What the sidebar lists of the person's chats: each with its last
+    /// words, its title alone, or none (search and History still find them).
+    enum SidebarChats: String, CaseIterable, Identifiable {
+        case full, titles, hidden
+        var id: String { rawValue }
+        var label: String { switch self { case .full: "Full"; case .titles: "Titles"; case .hidden: "Hidden" } }
+        var icon: String { switch self { case .full: "text.alignleft"; case .titles: "list.bullet"; case .hidden: "eye.slash" } }
+        var note: String {
+            switch self {
+            case .full: "Each chat in the sidebar shows its title and its last message."
+            case .titles: "Each chat in the sidebar shows its title alone."
+            case .hidden: "The sidebar lists no chats: your agents, search and History are still there."
+            }
+        }
+    }
     static let bubbleKey = "appearance.bubble"
 
     /// The person's own message bubbles: the app's soft grey, or one of the
@@ -91,7 +107,7 @@ enum Appearance {
 struct AppearanceSettings: View {
     @AppStorage(Appearance.themeKey) private var theme = Appearance.Theme.system
     @AppStorage(Appearance.agentFontKey) private var agentFont = Appearance.AgentFont.standard
-    @AppStorage(Appearance.quietSidebarKey) private var quietSidebar = false
+    @AppStorage(Appearance.sidebarChatsKey) private var sidebarChats = Appearance.SidebarChats.full
     @AppStorage(Appearance.bubbleKey) private var bubble = Appearance.Bubble.standard
     var body: some View {
         List {
@@ -141,9 +157,11 @@ struct AppearanceSettings: View {
                 .padding(.vertical, 6)
             }
             Section {
-                // iOS's green when on: the app's tint is white in dark mode, its knob unseen on it
-                Toggle("Quiet sidebar", isOn: $quietSidebar).tint(.green).accessibilityIdentifier("appearanceQuietSidebar")
-            } footer: { Text("Each chat in the sidebar shows its title alone, without its last message.") }
+                GlassSegments(selection: $sidebarChats, options: Appearance.SidebarChats.allCases) { option in
+                    Label(option.label, systemImage: option.icon)
+                }
+                .accessibilityIdentifier("appearanceSidebarChats")
+            } header: { Text("Sidebar chats") } footer: { Text(sidebarChats.note) }
         }
         .scrollContentBackground(.hidden).background(FragmentStyle.background)
         .navigationTitle("Appearance").navigationBarTitleDisplayMode(.inline)
