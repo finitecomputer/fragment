@@ -450,11 +450,14 @@ struct CommandView: View {
     let command: String
     let args: String
     let isYou: Bool
+    /// Theirs in the bubble colour they picked (Settings' Appearance).
+    @AppStorage(Appearance.bubbleKey) private var bubble = Appearance.Bubble.standard
     var body: some View {
         Text("\(Text("/\(command)").font(.body.monospaced()).foregroundStyle(.secondary))\(args.isEmpty ? "" : " " + args)")
             .lineSpacing(5).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            .foregroundStyle(isYou ? bubble.text : .primary)
             .padding(14)
-            .background(FragmentStyle.bubble, in: RoundedRectangle(cornerRadius: 20))
+            .background(isYou ? bubble.fill : FragmentStyle.bubble, in: RoundedRectangle(cornerRadius: 20))
             .padding(.leading, isYou ? 44 : 0)
             .accessibilityIdentifier("command")
     }
@@ -499,6 +502,8 @@ struct MessageView: View {
     let isYou: Bool
     var agent: FragmentSummary? = nil
     var streaming = false
+    /// Theirs in the bubble colour they picked (Settings' Appearance).
+    @AppStorage(Appearance.bubbleKey) private var bubble = Appearance.Bubble.standard
     /// An agent's: its picture and name above it (not when a turn's summary heads it).
     var named = true
     /// The name line: the working line's size, so a reply's head reads as its summary's.
@@ -524,12 +529,14 @@ struct MessageView: View {
                     }
                 }
                 if isYou {
+                    // its words and links in the bubble's own text colour
                     Text(MessageLinks.linked(AttributedString(text))).font(.body).lineSpacing(5).textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
+                        .foregroundStyle(bubble.text).tint(bubble == .standard ? nil : bubble.text)
                 } else { MarkdownText(text: text) }
             }
             .padding(isYou ? 14 : 0)
-            .background(isYou ? FragmentStyle.bubble : .clear, in: RoundedRectangle(cornerRadius: 20))
+            .background(isYou ? bubble.fill : .clear, in: RoundedRectangle(cornerRadius: 20))
             if !isYou { Spacer(minLength: 8) }
         }
         .frame(maxWidth: .infinity, alignment: isYou ? .trailing : .leading)

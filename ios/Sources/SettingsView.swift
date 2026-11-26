@@ -25,6 +25,28 @@ enum Appearance {
     static let themeKey = "appearance.theme"
     static let agentFontKey = "appearance.agentFont"
     static let quietSidebarKey = "appearance.quietSidebar"
+    static let bubbleKey = "appearance.bubble"
+
+    /// The person's own message bubbles: the app's soft grey, or one of the
+    /// system's colours with white words on it.
+    enum Bubble: String, CaseIterable, Identifiable {
+        case standard, blue, green, purple, orange, pink, graphite
+        var id: String { rawValue }
+        var label: String { rawValue == "standard" ? "Default" : rawValue.capitalized }
+        var fill: Color {
+            switch self {
+            case .standard: FragmentStyle.bubble
+            case .blue: Color(.systemBlue)
+            case .green: Color(.systemGreen)
+            case .purple: Color(.systemPurple)
+            case .orange: Color(.systemOrange)
+            case .pink: Color(.systemPink)
+            case .graphite: Color(.systemGray)
+            }
+        }
+        /// Its words: the page's own on the grey, white on a colour.
+        var text: Color { self == .standard ? .primary : .white }
+    }
 
     /// `change` under a still picture of the screen as it was, which then
     /// fades away: the new look dissolves in, slow and soft, where the
@@ -70,6 +92,7 @@ struct AppearanceSettings: View {
     @AppStorage(Appearance.themeKey) private var theme = Appearance.Theme.system
     @AppStorage(Appearance.agentFontKey) private var agentFont = Appearance.AgentFont.standard
     @AppStorage(Appearance.quietSidebarKey) private var quietSidebar = false
+    @AppStorage(Appearance.bubbleKey) private var bubble = Appearance.Bubble.standard
     var body: some View {
         List {
             Section("Theme") {
@@ -90,6 +113,32 @@ struct AppearanceSettings: View {
                 // how a reply reads, in the face picked
                 Text("How your agent's replies will read.")
                     .font(agentFont.body).fontDesign(agentFont.design).padding(.top, 6)
+            }
+            Section("Your bubbles") {
+                VStack(alignment: .trailing, spacing: 14) {
+                    // each colour a swatch; the one picked ringed
+                    HStack(spacing: 0) {
+                        ForEach(Appearance.Bubble.allCases) { option in
+                            Button { withAnimation(.snappy(duration: 0.25)) { bubble = option } } label: {
+                                Circle().fill(option.fill).frame(width: 30, height: 30)
+                                    .overlay { if option == .standard { Circle().strokeBorder(.secondary.opacity(0.4), lineWidth: 0.5) } }
+                                    .padding(4)
+                                    .overlay { if option == bubble { Circle().strokeBorder(Color(.label), lineWidth: 2) } }
+                                    .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(option.label)
+                            .accessibilityAddTraits(option == bubble ? .isSelected : [])
+                        }
+                    }
+                    .sensoryFeedback(.selection, trigger: bubble)
+                    .accessibilityIdentifier("appearanceBubble")
+                    // how one of theirs will look
+                    Text("Can you help me plan the trip?")
+                        .foregroundStyle(bubble.text).padding(.horizontal, 14).padding(.vertical, 10)
+                        .background(bubble.fill, in: RoundedRectangle(cornerRadius: 20))
+                }
+                .padding(.vertical, 6)
             }
             Section {
                 // iOS's green when on: the app's tint is white in dark mode, its knob unseen on it
