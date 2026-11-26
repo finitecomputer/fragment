@@ -139,7 +139,11 @@ struct ChatView: View {
                             jumping = true
                         }
                     }
-                    .labelStyle(LatestLabel(counted: fresh > 0)).buttonStyle(.borderedProminent).buttonBorderShape(fresh > 0 ? .capsule : .circle).padding()
+                    .labelStyle(LatestLabel(counted: fresh > 0))
+                    // its arrow and count in the page's own colour, on the app's
+                    // primary tint (dark mode: white on white otherwise)
+                    .foregroundStyle(Color(.systemBackground))
+                    .buttonStyle(.borderedProminent).buttonBorderShape(fresh > 0 ? .capsule : .circle).padding()
                     .accessibilityIdentifier("latestMessages")
                 }
             }
