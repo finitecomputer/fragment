@@ -147,6 +147,8 @@ struct SidebarView: View {
     /// A new chat with this agent, opened empty.
     let newChat: (FragmentSummary) -> Void
     let navigate: (ShellPage) -> Void
+    /// Each chat its title alone, without its last words (Settings' Appearance).
+    @AppStorage(Appearance.quietSidebarKey) private var quiet = false
     /// The height of its glass controls: an agent's pill and the round
     /// buttons beside it and at its foot, drawn alike so they stay one size.
     static let control: CGFloat = 44
@@ -296,11 +298,13 @@ struct SidebarView: View {
                     Spacer(minLength: 4)
                     if let at = chat.previewAt { Text(Date(timeIntervalSince1970: Double(at) / 1000), style: .relative).font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
                 }
-                HStack(spacing: 4) {
-                    if library.agents(in: chat).count > 1 {
-                        ForEach(library.agents(in: chat).prefix(3)) { AgentAvatar(agent: $0, size: 16) }
+                if !quiet {
+                    HStack(spacing: 4) {
+                        if library.agents(in: chat).count > 1 {
+                            ForEach(library.agents(in: chat).prefix(3)) { AgentAvatar(agent: $0, size: 16) }
+                        }
+                        Text(chat.preview ?? "No messages yet").font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
-                    Text(chat.preview ?? "No messages yet").font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
             }.padding(.horizontal, 12).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
                 .background(page == .chat(chat.name) ? Color.primary.opacity(0.08) : Color.clear, in: RoundedRectangle(cornerRadius: 18, style: .continuous))

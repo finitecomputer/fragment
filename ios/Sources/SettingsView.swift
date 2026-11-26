@@ -24,6 +24,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
 enum Appearance {
     static let themeKey = "appearance.theme"
     static let agentFontKey = "appearance.agentFont"
+    static let quietSidebarKey = "appearance.quietSidebar"
 
     enum Theme: String, CaseIterable, Identifiable {
         case system, light, dark
@@ -52,6 +53,7 @@ enum Appearance {
 struct AppearanceSettings: View {
     @AppStorage(Appearance.themeKey) private var theme = Appearance.Theme.system
     @AppStorage(Appearance.agentFontKey) private var agentFont = Appearance.AgentFont.standard
+    @AppStorage(Appearance.quietSidebarKey) private var quietSidebar = false
     var body: some View {
         List {
             Section("Theme") {
@@ -71,6 +73,9 @@ struct AppearanceSettings: View {
                 Text("How your agent's replies will read.")
                     .font(agentFont.body).fontDesign(agentFont.design).padding(.top, 6)
             }
+            Section {
+                Toggle("Quiet sidebar", isOn: $quietSidebar).accessibilityIdentifier("appearanceQuietSidebar")
+            } footer: { Text("Each chat in the sidebar shows its title alone, without its last message.") }
         }
         .scrollContentBackground(.hidden).background(FragmentStyle.background)
         .navigationTitle("Appearance").navigationBarTitleDisplayMode(.inline)
