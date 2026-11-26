@@ -40,6 +40,9 @@ enum Appearance {
         var id: String { rawValue }
         var label: String { switch self { case .serif: "Serif"; case .standard: "Default"; case .mono: "Mono" } }
         var design: Font.Design { switch self { case .serif: .serif; case .standard: .default; case .mono: .monospaced } }
+        /// Its words' size: mono's letters run wider, so it's set a size down.
+        var body: Font { self == .mono ? .subheadline : .body }
+        var heading: Font { self == .mono ? .headline : .title3 }
     }
 }
 
@@ -108,8 +111,8 @@ struct SettingsView: View {
                     }
                     .pickerStyle(.segmented).labelsHidden().accessibilityIdentifier("appearanceAgentFont")
                     // how a reply reads, in the face picked
-                    Text("This is how your agent's replies will read.")
-                        .font(.body).fontDesign(agentFont.design).foregroundStyle(.secondary)
+                    Text("How your agent's replies will read.")
+                        .font(agentFont.body).fontDesign(agentFont.design).foregroundStyle(.secondary)
                 }
                 .padding(.vertical, 4)
             }
