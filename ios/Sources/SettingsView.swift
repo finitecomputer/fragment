@@ -49,15 +49,24 @@ enum Appearance {
         case standard, blue, green, purple, orange, pink, graphite
         var id: String { rawValue }
         var label: String { rawValue == "standard" ? "Default" : rawValue.capitalized }
+        /// Light: the colour itself, darkened where needed so white words
+        /// on it reach 3:1 (WCAG's floor for large text and UI). Dark: a quiet
+        /// tint of it, near the grey bubble's depth, white words well clear.
         var fill: Color {
+            func pair(_ light: (Int, Int, Int), _ dark: (Int, Int, Int)) -> Color {
+                Color(uiColor: UIColor { traits in
+                    let (r, g, b) = traits.userInterfaceStyle == .dark ? dark : light
+                    return UIColor(red: CGFloat(r) / 255, green: CGFloat(g) / 255, blue: CGFloat(b) / 255, alpha: 1)
+                })
+            }
             switch self {
-            case .standard: FragmentStyle.bubble
-            case .blue: Color(.systemBlue)
-            case .green: Color(.systemGreen)
-            case .purple: Color(.systemPurple)
-            case .orange: Color(.systemOrange)
-            case .pink: Color(.systemPink)
-            case .graphite: Color(.systemGray)
+            case .standard: return FragmentStyle.bubble
+            case .blue: return pair((0, 122, 255), (41, 65, 92))          // 4.0:1, 10.5:1
+            case .green: return pair((41, 158, 71), (41, 92, 54))         // 3.5:1, 7.8:1
+            case .purple: return pair((175, 82, 222), (75, 41, 92))       // 4.1:1, 11.9:1
+            case .orange: return pair((201, 118, 0), (92, 71, 41))        // 3.5:1, 8.8:1
+            case .pink: return pair((255, 45, 85), (92, 41, 51))          // 3.7:1, 11.5:1
+            case .graphite: return pair((137, 137, 142), (74, 74, 78))    // 3.5:1, 8.8:1
             }
         }
         /// Its words: the page's own on the grey, white on a colour.
