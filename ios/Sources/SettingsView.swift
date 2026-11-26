@@ -26,6 +26,22 @@ enum Appearance {
     static let agentFontKey = "appearance.agentFont"
     static let quietSidebarKey = "appearance.quietSidebar"
 
+    /// `change` under a still picture of the screen as it was, which then
+    /// fades away: the new look dissolves in, slow and soft, where the
+    /// system's own switch of light and dark is instant.
+    @MainActor static func crossfade(_ change: () -> Void) {
+        let window = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows).first { $0.isKeyWindow }
+        guard let window, let still = window.snapshotView(afterScreenUpdates: false) else { change(); return }
+        still.isUserInteractionEnabled = false
+        window.addSubview(still)
+        change()
+        let slow = !UIAccessibility.isReduceMotionEnabled
+        UIView.animate(withDuration: slow ? 0.7 : 0.25, delay: 0.05, options: [.curveEaseInOut]) { still.alpha = 0 } completion: { _ in
+            still.removeFromSuperview()
+        }
+    }
+
     enum Theme: String, CaseIterable, Identifiable {
         case system, light, dark
         var id: String { rawValue }
@@ -57,7 +73,9 @@ struct AppearanceSettings: View {
     var body: some View {
         List {
             Section("Theme") {
-                GlassSegments(selection: $theme, options: Appearance.Theme.allCases) { option in
+                // a new theme dissolves in over the old, never at once
+                GlassSegments(selection: Binding(get: { theme }, set: { new in Appearance.crossfade { theme = new } }),
+                              options: Appearance.Theme.allCases) { option in
                     Label(option.label, systemImage: option.icon)
                 }
                 .accessibilityIdentifier("appearanceTheme")
@@ -74,7 +92,8 @@ struct AppearanceSettings: View {
                     .font(agentFont.body).fontDesign(agentFont.design).padding(.top, 6)
             }
             Section {
-                Toggle("Quiet sidebar", isOn: $quietSidebar).accessibilityIdentifier("appearanceQuietSidebar")
+                // iOS's green when on: the app's tint is white in dark mode, its knob unseen on it
+                Toggle("Quiet sidebar", isOn: $quietSidebar).tint(.green).accessibilityIdentifier("appearanceQuietSidebar")
             } footer: { Text("Each chat in the sidebar shows its title alone, without its last message.") }
         }
         .scrollContentBackground(.hidden).background(FragmentStyle.background)
@@ -90,7 +109,6 @@ struct GlassSegments<Option: Hashable & Identifiable, Content: View>: View {
     let options: [Option]
     @ViewBuilder let label: (Option) -> Content
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.colorScheme) private var colorScheme
     @Namespace private var pill
     var body: some View {
         HStack(spacing: 0) {
@@ -101,11 +119,13 @@ struct GlassSegments<Option: Hashable & Identifiable, Content: View>: View {
                 } label: {
                     label(option)
                         .font(.subheadline.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8)
+                        // the one picked, plain to see: reversed out of a solid pill
+                        .foregroundStyle(picked ? Color(.systemBackground) : Color.primary)
                         .frame(maxWidth: .infinity, minHeight: 44)
                         .background {
                             if picked {
-                                Capsule().fill(colorScheme == .dark ? Color(.systemGray3) : .white)
-                                    .shadow(color: .black.opacity(0.12), radius: 3, y: 1)
+                                Capsule().fill(Color(.label))
+                                    .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
                                     .matchedGeometryEffect(id: "pill", in: pill)
                             }
                         }
