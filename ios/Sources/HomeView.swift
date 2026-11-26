@@ -356,6 +356,8 @@ struct ComposerBar: View {
     var canRecord = true
     /// Whether its field has the keyboard, read and set: none, its own affair.
     var focused: Binding<Bool>? = nil
+    /// Told as Send is pressed, before the keyboard starts to go (`ComposerView`).
+    var sending: () -> Void = {}
     @State private var importer = false
     @State private var photos = false
     @State private var picked: [PhotosPickerItem] = []
@@ -386,7 +388,7 @@ struct ComposerBar: View {
                          attachPhotos: { if roomy() { photos = true } }, attachFiles: { if roomy() { importer = true } },
                          pasteImages: { paste($0) }, record: { recordVoice() },
                          send: send, stop: stop, steer: steer(voice.recording), hasAttachments: !attached.isEmpty, editable: editable, chrome: chrome,
-                         recordFirst: recordFirst, canRecord: canRecord, focused: focused)
+                         recordFirst: recordFirst, canRecord: canRecord, focused: focused, sending: sending)
         }
         .fileImporter(isPresented: $importer, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             switch result {
@@ -524,6 +526,8 @@ struct ComposerView: View {
     var recordFirst = false
     var canRecord = true
     var focused: Binding<Bool>? = nil
+    /// Told as Send is pressed, before the keyboard starts to go.
+    var sending: () -> Void = {}
     @Environment(\.dynamicTypeSize) private var type
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var typed: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasAttachments || recording }
@@ -584,7 +588,7 @@ struct ComposerView: View {
         if recordFirst { launcherAction } else { Button {
             guard canSend else { return }
             submitting = true
-            if !stops { putKeyboardAway() }
+            if !stops { sending(); putKeyboardAway() }
             Task {
                 let pressed = ContinuousClock.now
                 await (stops ? stop() : send())

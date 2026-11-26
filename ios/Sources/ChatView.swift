@@ -19,6 +19,16 @@ struct ChatView: View {
     @State private var composerFocused = false
     /// Messages heard (`ChatSession.heard`) when it last left the newest.
     @State private var heardAtLeave = 0
+    /// The composer's top on screen: a message rises from where it was
+    /// typed (`FlyingMessage`), the keyboard going or not.
+    @State private var composerTop: CGFloat = 0
+    /// A message just sent from the empty chat: its hello goes at once,
+    /// not carried down with the keyboard first.
+    @State private var leaving = false
+    /// A message just sent, on its way to its place. Its rows wait unseen
+    /// until it lands, and what its agent says of it (working, its draft)
+    /// shows once it's there, not under it.
+    @State private var flight: MessageFlight?
     let library: Library
     /// Opens a fragment of the person's (a chat, or an app at a page).
     let open: (FragmentSummary) -> Void
@@ -57,9 +67,10 @@ struct ChatView: View {
                     Color.clear.frame(height: 1)
                         // (again once a page is in, if the top is still in view)
                         .task(id: "\(session.oldestMessage ?? "")|\(session.paging)") { if session.read && !session.paging { session.page(.older) } }
-                    ChatRows(session: session, library: library, open: open)
-                    PendingRows(session: session)
+                    ChatRows(session: session, library: library, open: open, flying: flight?.text)
+                    PendingRows(session: session, flying: flight?.text)
                     WorkingLine(session: session, library: library)
+                        .opacity(flight == nil ? 1 : 0).animation(.easeIn(duration: 0.25), value: flight == nil)
                     // the end of a window paged back reached: the page after it
                     Color.clear.frame(height: 1).id("bottom")
                         .task(id: "\(session.rows.last?.id ?? "")|\(session.paging)") { if session.detached && !session.paging { session.page(.newer) } }
@@ -152,7 +163,18 @@ struct ChatView: View {
                     .accessibilityIdentifier("latestMessages")
                 }
             }
-            .overlay { ChatEmptyState(session: session, library: library) }
+            .overlay { ChatEmptyState(session: session, library: library, leaving: leaving) }
+            // the message just sent, over the chat: one view the whole way,
+            // whatever its rows do beneath it (its sending copy replaced by
+            // the one sent, the list laid out anew as replies come)
+            .overlayPreferenceValue(FlightTarget.self) { place in
+                GeometryReader { proxy in
+                    if let flight, let place {
+                        FlyingMessage(flight: flight, to: proxy[place],
+                                      from: flight.from.map { $0 - proxy.frame(in: .global).minY } ?? proxy.size.height - 90)
+                    }
+                }
+            }
         }
         // A tapped link: a page of a fragment of theirs opens in the app, as the
         // web's Open opens it beside the chat; any other, in Safari.
@@ -191,10 +213,21 @@ struct ChatView: View {
                         Task { await session.sendMemo(read) }
                         return true
                     },
-                    send: { await session.send() }, stop: { await session.stop() },
+                    send: {
+                        await session.send()
+                        // not sent (nothing to send, or why not shown): the hello again
+                        if session.rows.isEmpty && session.pending.isEmpty { leaving = false }
+                    }, stop: { await session.stop() },
                     steer: { recording in session.steers(recording: recording) ? { await session.steer(recording: recording) } : nil },
                     quote: session.replyTo.map { quoted in (quoted.text, { session.replyTo = nil }) },
-                    focused: $composerFocused)
+                    focused: $composerFocused,
+                    // where the composer is as Send is pressed, before the keyboard goes
+                    sending: {
+                        let text = session.composer.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !reduceMotion && !text.isEmpty { flight = MessageFlight(text: text, from: composerTop, began: .now) }
+                        leaving = true
+                    })
+                    .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { composerTop = $0 }
             }.background(FragmentStyle.background)
         }
         // under the keyboard too: its rounded top corners show the chat's own
@@ -209,6 +242,18 @@ struct ChatView: View {
             catch { /* A later live cursor or foreground visit retries the read marker. */ }
         }
         .onDisappear { session.flushDraft() }
+        // landed: its agent's words and work show
+        // landed: its rows show where it is (a task stopped early ends nothing;
+        // a later message's flight is its own)
+        .task(id: flight?.began) {
+            guard let began = flight?.began else { return }
+            do { try await Task.sleep(until: .now + .seconds(FlyingMessage.duration - Date().timeIntervalSince(began))) } catch { return }
+            if flight?.began == began { flight = nil }
+        }
+        // from Home: its first message rises from the foot of the chat as it opens
+        .onAppear {
+            if let first = session.sendingFirst, !reduceMotion { flight = MessageFlight(text: first, from: nil, began: .now) }
+        }
         // a chat made to write in (the sidebar's New chat) opens ready to write in
         .onAppear { if library.focusOnOpen == session.fragment.name { library.focusOnOpen = nil; composerFocused = true } }
         // the person's own agents: whose menus they may use, whose routines are theirs
@@ -239,6 +284,10 @@ struct ChatRows: View {
     let session: ChatSession
     let library: Library
     let open: (FragmentSummary) -> Void
+    /// The words of a message of theirs still flying to its place
+    /// (`FlyingMessage`): its row waits unseen, and the agents' drafts and
+    /// working lines wait for it to land.
+    var flying: String? = nil
 
     /// A finished turn's summary ("XP brewed · 22s") and the reply right
     /// after it, that turn's own, are one: the summary heads the reply in
@@ -272,12 +321,15 @@ struct ChatRows: View {
                         lead: leads.by[record.id],
                         queued: session.activity.queued.contains(record.id),
                         links: links, opens: links.compactMap(library.fragment(linkedBy:)).reduce(into: []) { kept, app in if !kept.contains(where: { $0.name == app.name }) { kept.append(app) } },
-                        api: session.api, fragment: session.fragment.name, reply: { session.replyTo = $0 }, open: open)
+                        api: session.api, fragment: session.fragment.name, reply: { session.replyTo = $0 }, open: open,
+                        flying: record.principal == you && record.text.trimmingCharacters(in: .whitespacesAndNewlines) == flying)
                     .equatable()
             case .draft(let key):
                 DraftRow(session: session, library: library, key: key)
+                    .opacity(flying == nil ? 1 : 0).animation(.easeIn(duration: 0.25), value: flying == nil)
             case .hint(let hint):
                 HintRow(session: session, library: library, hint: hint)
+                    .opacity(flying == nil ? 1 : 0).animation(.easeIn(duration: 0.25), value: flying == nil)
             }
         }
     }
@@ -303,10 +355,12 @@ struct ChatRow: View, Equatable {
     let fragment: String
     let reply: (ChannelRecord) -> Void
     var open: (FragmentSummary) -> Void = { _ in }
+    /// Its words are flying to it (`FlyingMessage`): unseen, its place told.
+    var flying = false
 
     nonisolated static func == (a: ChatRow, b: ChatRow) -> Bool {
         a.record == b.record && a.isYou == b.isYou && a.agent == b.agent && a.fragment == b.fragment && a.card == b.card && a.lead == b.lead
-            && a.queued == b.queued && a.links == b.links && a.opens == b.opens
+            && a.queued == b.queued && a.links == b.links && a.opens == b.opens && a.flying == b.flying
     }
 
     var body: some View {
@@ -318,8 +372,7 @@ struct ChatRow: View, Equatable {
                 // a message of files alone is its files, without an empty bubble
                 if !(isYou && files.count > 0 && record.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
                     MessageView(text: record.text, isYou: isYou, agent: agent, named: lead == nil)
-                        // theirs, just sent (its sending copy not drawn, or not yet flown): it flies
-                        .modifier(FlyIn(id: record.text, flies: isYou && Date().timeIntervalSince1970 * 1000 - Double(record.at) < 8_000))
+                        .anchorPreference(key: FlightTarget.self, value: .bounds) { flying ? $0 : nil }
                         // an agent's words have no bubble: held, they lift on
                         // a card of the chat's own color (unseen in place),
                         // as a person's lift on theirs (FIN-442)
@@ -364,6 +417,7 @@ struct ChatRow: View, Equatable {
                     Text(Date(timeIntervalSince1970: Double(record.at) / 1000), style: .time).font(.caption2).foregroundStyle(.tertiary)
                 }
             }
+            .opacity(flying ? 0 : 1)
         } else if let command = record.command {
             // a command, as it was typed: its name, then its words (chat.js `userMessage`)
             VStack(alignment: .leading, spacing: 8) {
@@ -388,70 +442,68 @@ struct ChatRow: View, Equatable {
     }
 }
 
-/// A message just sent rises from the composer to its place, on a slight
-/// curve out to the side and back, easing in to land; once, as it's first
-/// drawn (never again as the lazy stack draws it anew).
-private struct FlyIn: ViewModifier {
-    static let duration = 0.6
-    /// When each message's flight began, by its words: the copy drawn as it
-    /// sends and the one drawn once sent (which replaces it, often within a
-    /// frame) share one flight, the second going on from where it is.
-    static var began: [String: Date] = [:]
-    let id: String
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var progress: Double
-    /// `id`: the message's words, alike sending and sent. `flies`: whether
-    /// it's one just sent.
-    init(id: String, flies: Bool = true) {
-        self.id = id
-        let gone = FlyIn.began[id].map { Date().timeIntervalSince($0) / FlyIn.duration } ?? 0
-        _progress = State(initialValue: flies ? max(0, 1 - gone) : 0)
-    }
-    func body(content: Content) -> some View {
-        content
-            .modifier(Flight(progress: reduceMotion ? 0 : progress))
-            .onAppear {
-                guard progress > 0 else { return }
-                if FlyIn.began[id] == nil { FlyIn.began[id] = Date() }
-                withAnimation(.smooth(duration: FlyIn.duration * progress, extraBounce: 0.04)) { progress = 0 }
-            }
-    }
+/// A message just sent: its words, the composer's top on screen as it went
+/// (none: from Home, the chat's foot), and when.
+struct MessageFlight: Equatable {
+    let text: String
+    let from: CGFloat?
+    let began: Date
 }
 
-/// Where a flight has it at `progress` (1, the composer; 0, its place): up
-/// from the foot of what shows, out to the left and back in a soft arc.
-private struct Flight: ViewModifier, Animatable {
-    var progress: Double
-    nonisolated var animatableData: Double {
-        get { progress }
-        set { progress = newValue }
-    }
-    func body(content: Content) -> some View {
-        content.visualEffect { [progress] view, proxy in
-            let frame = proxy.frame(in: .scrollView(axis: .vertical))
-            let height = proxy.bounds(of: .scrollView(axis: .vertical))?.height ?? frame.maxY
-            // from just above the composer to where it lies
-            let rise = max(0, height - 90 - frame.minY)
-            return view
-                .offset(x: -22 * sin(progress * .pi), y: rise * progress)
-                .scaleEffect(1 - 0.04 * progress, anchor: .bottomTrailing)
+/// Where the message flying lands: its row's bubble, unseen until it does.
+private struct FlightTarget: PreferenceKey {
+    static let defaultValue: Anchor<CGRect>? = nil
+    static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) { value = value ?? nextValue() }
+}
+
+/// A message just sent rising from the composer to its place, over the
+/// chat: up from just above the composer's top, out to the left and back
+/// in a soft arc, lifting off gently and landing gently. One view the whole way,
+/// placed by the time since it went: its row beneath (the copy sending,
+/// then the one sent) waits unseen, and shows as it lands, where it lands.
+private struct FlyingMessage: View {
+    static let duration = 0.7
+    let flight: MessageFlight
+    /// Its place and the composer's top, in this view's space.
+    let to: CGRect
+    let from: CGFloat
+    var body: some View {
+        TimelineView(.animation) { context in
+            let time = min(1, max(0, context.date.timeIntervalSince(flight.began) / Self.duration))
+            // what's left of the way, eased in and out
+            let way = 1 - (time < 0.5 ? 4 * pow(time, 3) : 1 - pow(2 - 2 * time, 3) / 2)
+            let rise = max(0, from - 12 - to.maxY)
+            MessageView(text: flight.text, isYou: true)
+                .frame(width: to.width, height: to.height)
+                .scaleEffect(1 - 0.04 * way, anchor: .bottomTrailing)
+                .position(x: to.midX - 22 * sin(way * .pi), y: to.midY + rise * way)
         }
+        .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 
 private struct PendingRows: View {
     let session: ChatSession
+    /// The words flying to their place (`FlyingMessage`): their row waits unseen.
+    var flying: String? = nil
     var body: some View {
         if let first = session.sendingFirst, session.pending.isEmpty {
             VStack(alignment: .trailing, spacing: 6) {
-                MessageView(text: first, isYou: true).modifier(FlyIn(id: first))
+                MessageView(text: first, isYou: true)
+                    .anchorPreference(key: FlightTarget.self, value: .bounds) { first == flying ? $0 : nil }
                 Text("Sending…").font(.caption).foregroundStyle(.secondary)
-            }.frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            .opacity(first == flying ? 0 : 1)
+            .frame(maxWidth: .infinity, alignment: .trailing)
         }
         ForEach(session.pending) { pending in
             VStack(alignment: .trailing, spacing: 6) {
-                if let command = pending.command { CommandView(command: command, args: pending.text, isYou: true).modifier(FlyIn(id: pending.text)) }
-                else if !pending.text.isEmpty || pending.attachments.isEmpty { MessageView(text: pending.text, isYou: true).modifier(FlyIn(id: pending.text)) }
+                if let command = pending.command { CommandView(command: command, args: pending.text, isYou: true) }
+                else if !pending.text.isEmpty || pending.attachments.isEmpty {
+                    MessageView(text: pending.text, isYou: true)
+                        .anchorPreference(key: FlightTarget.self, value: .bounds) { pending.text == flying ? $0 : nil }
+                }
                 // its files from their bytes on this iPhone, as they will show once sent
                 if !pending.attachments.isEmpty {
                     MessageAttachments(attachments: pending.attachments, isYou: true, api: session.api, fragment: session.fragment.name)
@@ -465,7 +517,9 @@ private struct PendingRows: View {
                         Task { await session.retry(pending) }
                     }.font(.caption).accessibilityIdentifier("retry")
                 } else { Text("Sending…").font(.caption).foregroundStyle(.secondary) }
-            }.frame(maxWidth: .infinity, alignment: .trailing)
+            }
+            .opacity(pending.command == nil && pending.text == flying ? 0 : 1)
+            .frame(maxWidth: .infinity, alignment: .trailing)
         }
     }
 }
@@ -528,6 +582,7 @@ struct CommandView: View {
 private struct ChatEmptyState: View {
     let session: ChatSession
     let library: Library
+    var leaving = false
     var body: some View {
         let empty = session.rows.isEmpty && session.pending.isEmpty && session.drafts.isEmpty && session.activeTurns.isEmpty
             && session.sendingFirst == nil && !session.attaching
@@ -536,6 +591,10 @@ private struct ChatEmptyState: View {
             // still where it is (empty) or faded into its messages
             if !session.read || empty {
                 AgentHello(agents: library.agents(in: session.fragment), loading: !session.read)
+                    // a message sent: gone in the next frame's fade, not
+                    // first carried down with the keyboard
+                    .opacity(session.read && leaving ? 0 : 1)
+                    .animation(.easeOut(duration: 0.12), value: leaving)
                     .transition(.opacity)
             }
         }
