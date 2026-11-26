@@ -7,6 +7,8 @@ struct ChatView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var session: ChatSession
     @State private var followsBottom = true
+    /// The height of what shows of the timeline, its insets (bars, keyboard) aside.
+    @State private var viewport: CGFloat = 0
     @State private var scrollingByHand = false
     /// A jump to the latest under way: scrolling is held off for it, which
     /// stops a fling's momentum. Momentum ran on past a jump made while it
@@ -59,6 +61,11 @@ struct ChatView: View {
                 .scrollTargetLayout()
                 .frame(maxWidth: 660, alignment: .leading)
                 .padding(.horizontal, 20).padding(.vertical, 24).frame(maxWidth: .infinity)
+                // At least as tall as what shows of it, from the top: a short
+                // chat sits at the top however it opens (under Home's keyboard,
+                // as its first message is sent), never placed at the foot and
+                // left there as the keyboard goes, then snapped up.
+                .frame(minHeight: viewport, alignment: .top)
                 // its backlog is laid out unseen, and shown once read, at its end
                 .opacity(session.read ? 1 : 0)
             }
@@ -77,6 +84,9 @@ struct ChatView: View {
             .defaultScrollAnchor(.top, for: .alignment)
             // the top bar's glass gradient, never a hard edge and line
             .scrollEdgeEffectStyle(.soft, for: .top)
+            .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                geometry.containerSize.height - geometry.contentInsets.top - geometry.contentInsets.bottom
+            } action: { _, height in viewport = max(0, height) }
             .onScrollGeometryChange(for: Bool.self) { geometry in
                 geometry.contentSize.height - geometry.visibleRect.maxY < 100
             } action: { _, nearBottom in
@@ -309,6 +319,8 @@ struct ChatRow: View, Equatable {
                 // a message of files alone is its files, without an empty bubble
                 if !(isYou && files.count > 0 && record.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
                     MessageView(text: record.text, isYou: isYou, agent: agent, named: lead == nil)
+                        // theirs, just sent (its sending copy not drawn, or not yet flown): it flies
+                        .modifier(FlyIn(id: record.text, flies: isYou && Date().timeIntervalSince1970 * 1000 - Double(record.at) < 8_000))
                         // an agent's words have no bubble: held, they lift on
                         // a card of the chat's own color (unseen in place),
                         // as a person's lift on theirs (FIN-442)
@@ -377,19 +389,70 @@ struct ChatRow: View, Equatable {
     }
 }
 
+/// A message just sent rises from the composer to its place, on a slight
+/// curve out to the side and back, easing in to land; once, as it's first
+/// drawn (never again as the lazy stack draws it anew).
+private struct FlyIn: ViewModifier {
+    static let duration = 0.6
+    /// When each message's flight began, by its words: the copy drawn as it
+    /// sends and the one drawn once sent (which replaces it, often within a
+    /// frame) share one flight, the second going on from where it is.
+    static var began: [String: Date] = [:]
+    let id: String
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var progress: Double
+    /// `id`: the message's words, alike sending and sent. `flies`: whether
+    /// it's one just sent.
+    init(id: String, flies: Bool = true) {
+        self.id = id
+        let gone = FlyIn.began[id].map { Date().timeIntervalSince($0) / FlyIn.duration } ?? 0
+        _progress = State(initialValue: flies ? max(0, 1 - gone) : 0)
+    }
+    func body(content: Content) -> some View {
+        content
+            .modifier(Flight(progress: reduceMotion ? 0 : progress))
+            .onAppear {
+                guard progress > 0 else { return }
+                if FlyIn.began[id] == nil { FlyIn.began[id] = Date() }
+                withAnimation(.smooth(duration: FlyIn.duration * progress, extraBounce: 0.04)) { progress = 0 }
+            }
+    }
+}
+
+/// Where a flight has it at `progress` (1, the composer; 0, its place): up
+/// from the foot of what shows, out to the left and back in a soft arc.
+private struct Flight: ViewModifier, Animatable {
+    var progress: Double
+    nonisolated var animatableData: Double {
+        get { progress }
+        set { progress = newValue }
+    }
+    func body(content: Content) -> some View {
+        content.visualEffect { [progress] view, proxy in
+            let frame = proxy.frame(in: .scrollView(axis: .vertical))
+            let height = proxy.bounds(of: .scrollView(axis: .vertical))?.height ?? frame.maxY
+            // from just above the composer to where it lies
+            let rise = max(0, height - 90 - frame.minY)
+            return view
+                .offset(x: -22 * sin(progress * .pi), y: rise * progress)
+                .scaleEffect(1 - 0.04 * progress, anchor: .bottomTrailing)
+        }
+    }
+}
+
 private struct PendingRows: View {
     let session: ChatSession
     var body: some View {
         if let first = session.sendingFirst, session.pending.isEmpty {
             VStack(alignment: .trailing, spacing: 6) {
-                MessageView(text: first, isYou: true)
+                MessageView(text: first, isYou: true).modifier(FlyIn(id: first))
                 Text("Sending…").font(.caption).foregroundStyle(.secondary)
             }.frame(maxWidth: .infinity, alignment: .trailing)
         }
         ForEach(session.pending) { pending in
             VStack(alignment: .trailing, spacing: 6) {
-                if let command = pending.command { CommandView(command: command, args: pending.text, isYou: true) }
-                else if !pending.text.isEmpty || pending.attachments.isEmpty { MessageView(text: pending.text, isYou: true) }
+                if let command = pending.command { CommandView(command: command, args: pending.text, isYou: true).modifier(FlyIn(id: pending.text)) }
+                else if !pending.text.isEmpty || pending.attachments.isEmpty { MessageView(text: pending.text, isYou: true).modifier(FlyIn(id: pending.text)) }
                 // its files from their bytes on this iPhone, as they will show once sent
                 if !pending.attachments.isEmpty {
                     MessageAttachments(attachments: pending.attachments, isYou: true, api: session.api, fragment: session.fragment.name)
