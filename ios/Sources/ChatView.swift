@@ -336,15 +336,32 @@ struct ChatRow: View, Equatable {
                         .padding(isYou ? 0 : -14)
                 }
                 if !opens.isEmpty {
-                    HStack(spacing: 8) {
+                    // each app it names, a large glass pill with the app's own
+                    // icon: a secondary action, under the words, one per line
+                    VStack(alignment: .leading, spacing: 8) {
                         ForEach(opens) { app in
                             Button { open(app) } label: {
-                                Label("Open \(app.displayTitle)", systemImage: "arrow.up.forward.app").font(.footnote.weight(.semibold)).lineLimit(1)
+                                HStack(spacing: 10) {
+                                    FragmentIcon(fragment: app, fallback: "app", size: 26)
+                                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                    Text("Open \(app.displayTitle)").font(.body.weight(.semibold)).lineLimit(1)
+                                    Image(systemName: "arrow.up.forward").font(.footnote.weight(.bold)).foregroundStyle(.secondary)
+                                }
+                                .padding(.leading, 10).padding(.trailing, 18).frame(height: 50)
+                                // a fine rim inside the glass, so it swells with it on a press
+                                .background {
+                                    Capsule().strokeBorder(LinearGradient(colors: [.white.opacity(0.6), .white.opacity(0.05), .white.opacity(0.35)],
+                                                                          startPoint: .top, endPoint: .bottom), lineWidth: 0.75)
+                                }
+                                .glassEffect(.regular.interactive(), in: .capsule)
+                                .contentShape(.capsule)
                             }
-                            .buttonStyle(.bordered).buttonBorderShape(.capsule).controlSize(.small)
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Open \(app.displayTitle)")
                             .accessibilityIdentifier("openLinked-\(app.name)")
                         }
                     }
+                    .padding(.top, 4)
                 }
                 if !files.isEmpty { MessageAttachments(attachments: files, isYou: isYou, api: api, fragment: fragment) }
                 HStack(spacing: 8) {
