@@ -542,11 +542,19 @@ struct FragmentRoot: View {
     /// the notice's arrival to the cover's `onDismiss` (an answer's page waits
     /// for it, so a sheet never meets a cover going away).
     @State private var covered = false
+    /// The splash is up, over the app as it starts (`LaunchSplash`).
+    @State private var splashing = LaunchScope.current.splashes
+    /// The library's first read is in: what the app opens on is there.
+    @State private var listed = false
 
     var body: some View {
         Group {
             if let api = connection.api { shell(api).environment(\.fragmentAPI, api) }
             else { AccountConnectionView(connection: connection) }
+        }
+        // the app reads what it shows behind it; not signed in, nothing to wait for
+        .overlay {
+            if splashing { LaunchSplash(ready: connection.api == nil || listed) { splashing = false } }
         }
         .tint(.primary)
         .sheet(isPresented: $showingConnection) { AccountConnectionView(connection: connection, close: { showingConnection = false }) }
@@ -658,7 +666,7 @@ struct FragmentRoot: View {
         // library made anew (`resetNavigation`: its identity or approval
         // changed, as a check of the key finds them) reads and watches anew
         .task(id: "\(api.baseURL)|\(api.identity.publicKey)|\(connection.account?.identity ?? "")|\(connection.account?.approved == true)|\(scenePhase)") {
-            if scenePhase == .active { await library.load(api); await library.watch(api) }
+            if scenePhase == .active { await library.load(api); listed = true; await library.watch(api) }
         }
         .onChange(of: page) { left, _ in
             if case .chat(let name) = left { library.leftChat(name) }

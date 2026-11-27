@@ -62,7 +62,11 @@ targets:
         NSLocalNetworkUsageDescription: "Connect to your local Finite development server."
         NSMicrophoneUsageDescription: "Record voice memos to send to your agents."
         CFBundleDisplayName: Finite
-        UILaunchScreen: {}
+        # Home's landscape, as the splash opens on it (`LaunchSplash`)
+        UILaunchScreen:
+          UIColorName: LaunchSky
+          UIImageName: LaunchWallpaper
+          UIImageRespectsSafeAreaInsets: false
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: true
         UISupportedInterfaceOrientations:
