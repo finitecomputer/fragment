@@ -166,6 +166,10 @@ struct HomeView: View {
     @State private var shown = false
     @State private var logoY: CGFloat?
     @State private var cardY: CGFloat?
+    /// The logo pressed (squeezed in) and let go (sprung back, past its
+    /// size and settling), as a touch on it does.
+    @State private var logoPressed = false
+    @State private var logoBounces = 0
     private var home: HomeDraft { library.home }
     private var query: String { home.words }
     private var canStart: Bool { library.canLaunch }
@@ -174,12 +178,31 @@ struct HomeView: View {
 
     var body: some View {
         ZStack {
-            DesktopWallpaper().glassLogo(size: 136, y: expanded ? cardY : logoY, paused: covered)
+            DesktopWallpaper().glassLogo(size: 136, scale: logoPressed ? 0.86 : 1, y: expanded ? cardY : logoY, paused: covered)
             VStack(spacing: 0) {
                 // The logo sits midway between the top bar and the card.
                 // 7 past the bar's own 9 under its buttons: the sides' 16 by eye.
                 if expanded { Color.clear.frame(height: 7) }
-                else { Spacer(minLength: 16).onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).midY } action: { logoY = $0 } }
+                else {
+                    Spacer(minLength: 16).onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).midY } action: { logoY = $0 }
+                        // the logo, drawn in the wallpaper behind, centered here:
+                        // touched, it bounces
+                        .overlay {
+                            Color.clear.frame(width: 136, height: 136).contentShape(Circle())
+                                .gesture(DragGesture(minimumDistance: 0)
+                                    .onChanged { _ in
+                                        guard !logoPressed else { return }
+                                        withAnimation(.easeOut(duration: 0.12)) { logoPressed = true }
+                                    }
+                                    .onEnded { _ in
+                                        logoBounces += 1
+                                        withAnimation(.spring(duration: 0.55, bounce: 0.6)) { logoPressed = false }
+                                    })
+                                .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.7), trigger: logoPressed) { _, pressed in pressed }
+                                .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.5), trigger: logoBounces)
+                                .accessibilityHidden(true)
+                        }
+                }
                 VStack(spacing: 0) {
                     // the chat's own composer: Return is a new line, Send starts the chat
                     ComposerBar(text: Binding(get: { home.text }, set: { home.text = $0 }), enabled: canStart,

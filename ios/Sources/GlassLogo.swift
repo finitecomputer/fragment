@@ -95,4 +95,20 @@ extension View {
     func glassLogo(size: CGFloat, y: CGFloat?, paused: Bool = false) -> some View {
         modifier(GlassLogoEffect(size: size, y: y, paused: paused))
     }
+    /// The same, its size times `scale`, which animates (a touch's bounce).
+    func glassLogo(size: CGFloat, scale: CGFloat, y: CGFloat?, paused: Bool = false) -> some View {
+        modifier(ScaledGlassLogo(size: size, scale: scale, y: y, paused: paused))
+    }
+}
+
+private struct ScaledGlassLogo: ViewModifier, Animatable {
+    let size: CGFloat
+    var scale: CGFloat
+    let y: CGFloat?
+    let paused: Bool
+    nonisolated var animatableData: CGFloat {
+        get { scale }
+        set { scale = newValue }
+    }
+    func body(content: Content) -> some View { content.glassLogo(size: size * scale, y: y, paused: paused) }
 }
