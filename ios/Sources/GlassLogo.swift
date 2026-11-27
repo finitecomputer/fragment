@@ -102,25 +102,32 @@ extension View {
     }
 }
 
-/// The app's opening: Home's landscape, as the launch screen showed it, the
-/// glass hand rising into it while the app reads what it opens on; then the
-/// hand swells past the screen's edges, its frosted glass washing over all,
-/// and the app is found through it. Held at most a few seconds, read or not.
-/// With Reduce Motion the hand only appears, and the splash fades.
+/// The app's opening: Home's landscape, as the launch screen showed it,
+/// while the app reads what it opens on (a few seconds at most); then a tiny
+/// glass hand grows into it, to the size and place Home's own has (read, so
+/// that place no longer moves), and the splash gives way to Home beneath,
+/// alike pixel for pixel, as the page around the logo pops in (`landed`).
+/// With Reduce Motion the hand is there at once, and the splash fades.
 struct LaunchSplash: View {
     /// What the app opens on is read (or there's nothing to read).
     let ready: Bool
+    /// The logo's size and center on screen, as the page beneath has it
+    /// (none yet: the screen's middle).
+    let logo: CGFloat
+    let y: CGFloat?
+    /// The logo has landed: the page around it comes in.
+    let landed: () -> Void
     let done: () -> Void
-    static let logo: CGFloat = 162
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
-    @State private var size: CGFloat = 1
+    @State private var size: CGFloat = 6
     /// The landscape's scale: from the launch screen's (its image a fixed
     /// 960 points tall, `LaunchWallpaper`), settling to Home's fill.
     @State private var scale: CGFloat?
     @State private var began = false
-    @State private var shown = false
-    @State private var through = false
+    @State private var waited = false
+    @State private var growing = false
+    @State private var leaving = false
     @State private var opacity = 1.0
 
     var body: some View {
@@ -133,45 +140,49 @@ struct LaunchSplash: View {
                     .scaleEffect(scale ?? Self.launchScale(proxy.size.height))
             }
             .frame(width: proxy.size.width, height: proxy.size.height).clipped()
-            .modifier(GrowingLogo(size: size, y: proxy.frame(in: .global).midY))
+            .modifier(GrowingLogo(size: size, y: y ?? proxy.frame(in: .global).midY))
         }
         .ignoresSafeArea()
         .opacity(opacity)
-        .allowsHitTesting(!through)
+        .allowsHitTesting(!leaving)
         .accessibilityHidden(true)
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
             if scale == nil { scale = Self.launchScale(height) }
         }
         // Its time from when the app is active: before, as it starts, no
-        // frames are drawn, and a hand that came in then was never seen.
+        // frames are drawn, and a hand that grew then was never seen.
         .task(id: scenePhase == .active) {
             guard scenePhase == .active, !began else { return }
             began = true
             try? await Task.sleep(for: .seconds(0.1))
             withAnimation(reduceMotion ? nil : .easeOut(duration: 1.0)) { scale = 1 }
-            withAnimation(reduceMotion ? nil : .spring(duration: 0.9, bounce: 0.28)) { size = Self.logo }
-            try? await Task.sleep(for: .seconds(reduceMotion ? 0.4 : 1.2))
-            shown = true
             // the first read waited for a while at most
-            try? await Task.sleep(for: .seconds(2))
-            if !through { leave() }
+            try? await Task.sleep(for: .seconds(2.4))
+            waited = true
         }
-        .onChange(of: shown && ready, initial: true) { _, go in if go { leave() } }
+        .onChange(of: began && (ready || waited), initial: true) { _, go in if go { grow() } }
+    }
+
+    private func grow() {
+        guard !growing else { return }
+        growing = true
+        Task {
+            withAnimation(reduceMotion ? nil : .spring(duration: 0.9, bounce: 0.3)) { size = logo }
+            try? await Task.sleep(for: .seconds(reduceMotion ? 0.2 : 0.75))
+            leave()
+        }
     }
 
     private func leave() {
-        guard !through else { return }
-        through = true
+        guard !leaving else { return }
+        leaving = true
+        landed()
         Task {
-            if reduceMotion {
-                withAnimation(.easeOut(duration: 0.35)) { opacity = 0 }
-                try? await Task.sleep(for: .seconds(0.35))
-            } else {
-                // the bars rushing past as the app comes through them
-                withAnimation(.easeIn(duration: 0.8)) { size = Self.logo * 40; scale = 1.3 }
-                withAnimation(.easeInOut(duration: 0.35).delay(0.3)) { opacity = 0 }
-                try? await Task.sleep(for: .seconds(0.7))
-            }
+            // Home's own logo beneath, where this one is, goes on from here
+            // (rising with the keyboard as its composer takes it): a blink
+            // of a fade covers the two glasses' slightly different turns
+            withAnimation(.easeOut(duration: 0.12)) { opacity = 0 }
+            try? await Task.sleep(for: .seconds(0.12))
             done()
         }
     }

@@ -544,6 +544,7 @@ struct FragmentRoot: View {
     @State private var covered = false
     /// The splash is up, over the app as it starts (`LaunchSplash`).
     @State private var splashing = LaunchScope.current.splashes
+    @State private var intro = LaunchIntro()
     /// The library's first read is in: what the app opens on is there.
     @State private var listed = false
 
@@ -554,7 +555,14 @@ struct FragmentRoot: View {
         }
         // the app reads what it shows behind it; not signed in, nothing to wait for
         .overlay {
-            if splashing { LaunchSplash(ready: connection.api == nil || listed) { splashing = false } }
+            // Home's logo grown into, where Home has it; signed out, the
+            // middle of the screen, as the pairing page's own sits
+            if splashing {
+                let home = connection.api != nil
+                LaunchSplash(ready: !home || listed, logo: home ? 136 : 162, y: home ? intro.logoY : nil) {
+                    withAnimation(.spring(duration: 0.55, bounce: 0.3)) { intro.chromeShown = true }
+                } done: { splashing = false }
+            }
         }
         .tint(.primary)
         .sheet(isPresented: $showingConnection) { AccountConnectionView(connection: connection, close: { showingConnection = false }) }
@@ -592,6 +600,10 @@ struct FragmentRoot: View {
                 // opens them (a page's own top fade can't reach up under a band)
                 if page == .launcher && !showingApps {
                     NoticesBand(library: library, api: api, maxHeight: pageHeight * 0.4, fanned: $noticesFanned, space: noticesSpace)
+                        // the app opening: there all along (Home laid out as it
+                        // will be), unseen until it drops in
+                        .opacity(intro.chromeShown ? 1 : 0).offset(y: intro.chromeShown ? 0 : -24)
+                        .animation(.spring(duration: 0.55, bounce: 0.3), value: intro.chromeShown)
                         // its glass's shadow over the page's top, not under it
                         .zIndex(1)
                 }
@@ -680,7 +692,8 @@ struct FragmentRoot: View {
     @ViewBuilder private func content(_ api: FragmentAPI) -> some View {
         switch page {
         case .launcher:
-            HomeView(library: library, api: api, open: { open($0) }, start: { await start(api) }, refresh: { await library.load(api) }, covered: sidebar || openedApp != nil || noticesFanned)
+            HomeView(library: library, api: api, open: { open($0) }, start: { await start(api) }, refresh: { await library.load(api) },
+                     covered: sidebar || openedApp != nil || noticesFanned || !intro.chromeShown, intro: intro)
         // a message on its way to a chat not made yet: the launcher is already left
         case .startingChat: ChatLoadingView()
         case .chat(let name):
@@ -720,9 +733,14 @@ struct FragmentRoot: View {
     /// Your Apps. Its own builder, so the
     /// shell's body type-checks in time.
     @ToolbarContentBuilder private var topBar: some ToolbarContent {
+        // the app opening: each there all along (Home laid out as it will
+        // be), unseen, its glass off, until the splash's logo lands; then they
+        // pop in around it
         ToolbarItem(placement: .topBarLeading) {
             Button("Show sidebar", systemImage: "sidebar.left") { toggleSidebar() }.accessibilityIdentifier("sidebar")
+                .modifier(PopIn(shown: intro.chromeShown))
         }
+        .sharedBackgroundVisibility(intro.chromeShown ? .automatic : .hidden)
         // Home's name is a glass button, as its neighbors are: Settings
         if page == .launcher {
             ToolbarItem(placement: .principal) {
@@ -733,6 +751,7 @@ struct FragmentRoot: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityHint("Opens Settings").accessibilityIdentifier("homeSettings")
+                .modifier(PopIn(shown: intro.chromeShown))
             }
         }
         ToolbarItemGroup(placement: .topBarTrailing) {
@@ -742,8 +761,10 @@ struct FragmentRoot: View {
             }
             if page != .apps {
                 Button("Your Apps", systemImage: "square.grid.2x2") { showingApps = true }.accessibilityIdentifier("yourApps")
+                    .modifier(PopIn(shown: intro.chromeShown))
             }
         }
+        .sharedBackgroundVisibility(intro.chromeShown ? .automatic : .hidden)
     }
     private func toggleSidebar() {
         if !sidebar { dismissKeyboard() }
@@ -793,6 +814,27 @@ struct FragmentRoot: View {
         do { try await library.launch(api) { chat in shown = chat.name; page = .chat(chat.name) } }
         catch { if let shown, page == .chat(shown) { page = .launcher } }
         if page == .startingChat { page = .launcher }
+    }
+}
+
+/// The app's opening (`LaunchSplash`): where Home's logo is, for the
+/// splash's to grow into, and whether the page around it (the top bar,
+/// Home's card) has come in. A UI test's launch has no splash: all of it at once.
+@MainActor @Observable
+final class LaunchIntro {
+    var logoY: CGFloat?
+    var chromeShown = !LaunchScope.current.splashes
+}
+
+/// Unseen until `shown`, then popping in: up from small, a little past its
+/// size and back.
+struct PopIn: ViewModifier {
+    let shown: Bool
+    func body(content: Content) -> some View {
+        content
+            .opacity(shown ? 1 : 0)
+            .scaleEffect(shown ? 1 : 0.5)
+            .animation(.spring(duration: 0.5, bounce: 0.35), value: shown)
     }
 }
 

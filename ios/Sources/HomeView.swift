@@ -157,6 +157,9 @@ struct HomeView: View {
     let refresh: () async -> Void
     /// Something stands over the launcher, so the keyboard waits for it to go.
     let covered: Bool
+    /// The app's opening: where Home's logo is, for the splash's to grow
+    /// into, and whether the card has come in around it (`LaunchSplash`).
+    var intro: LaunchIntro? = nil
     @State private var results = SearchResults()
     @State private var searching = false
     @State private var searchError: String?
@@ -179,7 +182,7 @@ struct HomeView: View {
                 // The logo sits midway between the top bar and the card.
                 // 7 past the bar's own 9 under its buttons: the sides' 16 by eye.
                 if expanded { Color.clear.frame(height: 7) }
-                else { Spacer(minLength: 16).onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).midY } action: { logoY = $0 } }
+                else { Spacer(minLength: 16).onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).midY } action: { logoY = $0; intro?.logoY = $0 } }
                 VStack(spacing: 0) {
                     // the chat's own composer: Return is a new line, Send starts the chat
                     ComposerBar(text: Binding(get: { home.text }, set: { home.text = $0 }), enabled: canStart,
@@ -235,6 +238,11 @@ struct HomeView: View {
                 }
                 .glassEffect(.regular, in: .rect(cornerRadius: 26))
                 .frame(maxWidth: 620).padding(.horizontal, 16)
+                // the app opening: it rises in below the logo, just after the top bar
+                .opacity(intro?.chromeShown == false ? 0 : 1)
+                .scaleEffect(intro?.chromeShown == false ? 0.92 : 1, anchor: .top)
+                .offset(y: intro?.chromeShown == false ? 32 : 0)
+                .animation(.spring(duration: 0.6, bounce: 0.3).delay(0.08), value: intro?.chromeShown)
                 .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).midY } action: { cardY = $0 }
                 // Centered until the keyboard rises, then resting just above it.
                 if focused || expanded { Color.clear.frame(height: 16) } else { Spacer(minLength: 16) }
