@@ -545,6 +545,8 @@ struct FragmentRoot: View {
     /// The splash is up, over the app as it starts (`LaunchSplash`).
     @State private var splashing = LaunchScope.current.splashes
     @State private var intro = LaunchIntro()
+    /// The keyboard has begun to come up (for the app's opening, `LaunchIntro`).
+    @State private var keyboardComing = false
     /// The library's first read is in: what the app opens on is there.
     @State private var listed = false
 
@@ -559,8 +561,17 @@ struct FragmentRoot: View {
             // middle of the screen, as the pairing page's own sits
             if splashing {
                 let home = connection.api != nil
-                LaunchSplash(ready: !home || listed, logo: home ? 136 : 162, y: home ? intro.logoY : nil) {
-                    withAnimation(.spring(duration: 0.55, bounce: 0.3)) { intro.chromeShown = true }
+                LaunchSplash(intro: intro, ready: !home || listed, logo: home ? 136 : 162) {
+                    // The composer's card first, taking the keyboard; Home's
+                    // logo held in the middle until the keyboard comes, then
+                    // carried up with it; then the top bar.
+                    withAnimation(.spring(duration: 0.55, bounce: 0.3)) { intro.pageShown = true }
+                    Task {
+                        for _ in 0..<10 where !keyboardComing { try? await Task.sleep(for: .seconds(0.05)) }
+                        intro.logoFree = true
+                        try? await Task.sleep(for: .seconds(0.4))
+                        withAnimation(.spring(duration: 0.55, bounce: 0.3)) { intro.barShown = true }
+                    }
                 } done: { splashing = false }
             }
         }
@@ -568,6 +579,7 @@ struct FragmentRoot: View {
         .sheet(isPresented: $showingConnection) { AccountConnectionView(connection: connection, close: { showingConnection = false }) }
         .onChange(of: connection.account?.identity) { _, _ in resetNavigation() }
         .onChange(of: connection.account?.approved) { _, _ in resetNavigation() }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboardComing = true }
         .onReceive(NotificationCenter.default.publisher(for: .finiteAuthorizationFailed).receive(on: RunLoop.main)) { notification in
             guard let api = connection.api, notification.userInfo?["origin"] as? String == api.baseURL.absoluteString,
                   notification.userInfo?["key"] as? String == api.identity.publicKey else { return }
@@ -602,8 +614,8 @@ struct FragmentRoot: View {
                     NoticesBand(library: library, api: api, maxHeight: pageHeight * 0.4, fanned: $noticesFanned, space: noticesSpace)
                         // the app opening: there all along (Home laid out as it
                         // will be), unseen until it drops in
-                        .opacity(intro.chromeShown ? 1 : 0).offset(y: intro.chromeShown ? 0 : -24)
-                        .animation(.spring(duration: 0.55, bounce: 0.3), value: intro.chromeShown)
+                        .opacity(intro.barShown ? 1 : 0).offset(y: intro.barShown ? 0 : -24)
+                        .animation(.spring(duration: 0.55, bounce: 0.3), value: intro.barShown)
                         // its glass's shadow over the page's top, not under it
                         .zIndex(1)
                 }
@@ -693,7 +705,7 @@ struct FragmentRoot: View {
         switch page {
         case .launcher:
             HomeView(library: library, api: api, open: { open($0) }, start: { await start(api) }, refresh: { await library.load(api) },
-                     covered: sidebar || openedApp != nil || noticesFanned || !intro.chromeShown, intro: intro)
+                     covered: sidebar || openedApp != nil || noticesFanned || !intro.pageShown, intro: intro)
         // a message on its way to a chat not made yet: the launcher is already left
         case .startingChat: ChatLoadingView()
         case .chat(let name):
@@ -733,14 +745,15 @@ struct FragmentRoot: View {
     /// Your Apps. Its own builder, so the
     /// shell's body type-checks in time.
     @ToolbarContentBuilder private var topBar: some ToolbarContent {
-        // the app opening: each there all along (Home laid out as it will
-        // be), unseen, its glass off, until the splash's logo lands; then they
-        // pop in around it
+        // The app opening: the bar's buttons come in last (`LaunchIntro`),
+        // added then (the system draws a bar button itself, seen or not);
+        // Home's name is there all along, unseen, so the bar never shows a
+        // plain title, and pops in with them.
+        if intro.barShown {
         ToolbarItem(placement: .topBarLeading) {
             Button("Show sidebar", systemImage: "sidebar.left") { toggleSidebar() }.accessibilityIdentifier("sidebar")
-                .modifier(PopIn(shown: intro.chromeShown))
         }
-        .sharedBackgroundVisibility(intro.chromeShown ? .automatic : .hidden)
+        }
         // Home's name is a glass button, as its neighbors are: Settings
         if page == .launcher {
             ToolbarItem(placement: .principal) {
@@ -751,9 +764,10 @@ struct FragmentRoot: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityHint("Opens Settings").accessibilityIdentifier("homeSettings")
-                .modifier(PopIn(shown: intro.chromeShown))
+                .modifier(PopIn(shown: intro.barShown))
             }
         }
+        if intro.barShown {
         ToolbarItemGroup(placement: .topBarTrailing) {
             // a chat has no New chat of its own: the sidebar's starts one
             if page == .history || page == .settings {
@@ -761,10 +775,9 @@ struct FragmentRoot: View {
             }
             if page != .apps {
                 Button("Your Apps", systemImage: "square.grid.2x2") { showingApps = true }.accessibilityIdentifier("yourApps")
-                    .modifier(PopIn(shown: intro.chromeShown))
             }
         }
-        .sharedBackgroundVisibility(intro.chromeShown ? .automatic : .hidden)
+        }
     }
     private func toggleSidebar() {
         if !sidebar { dismissKeyboard() }
@@ -817,13 +830,17 @@ struct FragmentRoot: View {
     }
 }
 
-/// The app's opening (`LaunchSplash`): where Home's logo is, for the
-/// splash's to grow into, and whether the page around it (the top bar,
-/// Home's card) has come in. A UI test's launch has no splash: all of it at once.
+/// The app's opening (`LaunchSplash`), in steps: the splash's logo grown in
+/// the screen's middle (`middle`, where Home's is held until let go); Home's
+/// card in, taking the keyboard (`pageShown`); Home's logo let go, carried
+/// up as the keyboard comes (`logoFree`); the top bar in (`barShown`). A UI
+/// test's launch has no splash: all of it at once.
 @MainActor @Observable
 final class LaunchIntro {
-    var logoY: CGFloat?
-    var chromeShown = !LaunchScope.current.splashes
+    var middle: CGFloat?
+    var pageShown = !LaunchScope.current.splashes
+    var logoFree = !LaunchScope.current.splashes
+    var barShown = !LaunchScope.current.splashes
 }
 
 /// Unseen until `shown`, then popping in: up from small, a little past its

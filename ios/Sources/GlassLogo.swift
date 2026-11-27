@@ -68,6 +68,8 @@ private struct GlassLogoEffect: ViewModifier {
     let size: CGFloat
     let y: CGFloat?
     let paused: Bool
+    /// Held here (global y) whatever its place, running or not.
+    let held: CGFloat?
     /// How far the glass may read past a pixel: its samples are held to
     /// the layer's bounds, so past the screen's size it buys nothing (and a
     /// logo grown past the screen, `LaunchSplash`, would pad its layer far
@@ -84,7 +86,8 @@ private struct GlassLogoEffect: ViewModifier {
             // stands still, and an eased center would stay where it first was
             // (above the screen, before its page was laid out), to glide
             // down from there once uncovered.
-            let frame = reduceMotion ? (tilt: SIMD2<Double>.zero, center: y.map(Double.init))
+            let frame = reduceMotion ? (tilt: SIMD2<Double>.zero, center: (held ?? y).map(Double.init))
+                : held != nil ? tilt.hold(place: held.map(Double.init))
                 : still ? tilt.hold(place: y.map(Double.init)) : tilt.frame(timeline.date, place: y.map(Double.init))
             content.visualEffect { [size, reach] effect, proxy in
                 effect.layerEffect(
@@ -110,33 +113,30 @@ extension View {
     /// The Finite logo as glass refracting this view, turning with the phone.
     /// `y` places its center in global coordinates; it waits for one.
     /// `paused` (covered): it holds still, so it draws no frames under what covers it.
-    func glassLogo(size: CGFloat, y: CGFloat?, paused: Bool = false) -> some View {
-        modifier(GlassLogoEffect(size: size, y: y, paused: paused))
+    /// `held`: kept at that global y instead, until let go to ease to `y`.
+    func glassLogo(size: CGFloat, y: CGFloat?, paused: Bool = false, held: CGFloat? = nil) -> some View {
+        modifier(GlassLogoEffect(size: size, y: y, paused: paused, held: held))
     }
 }
 
 /// The app's opening: Home's landscape, still, as the launch screen showed
-/// it (`LaunchScreen.storyboard`), while the app reads what it opens on (a few seconds at most); then a tiny
-/// glass hand grows into it, to the size and place Home's own has (read, so
-/// that place no longer moves), and the splash gives way to Home beneath,
-/// alike pixel for pixel, as the page around the logo pops in (`landed`).
-/// With Reduce Motion the hand is there at once, and the splash fades.
+/// it (`LaunchScreen.storyboard`), while the app reads what it opens on (a
+/// few seconds at most), the glass hand in its middle at Home's size from
+/// the first frame; then the splash gives way to Home beneath, its logo held
+/// there, alike pixel for pixel, and the page comes in around it in steps
+/// (`landed`, `LaunchIntro`).
 struct LaunchSplash: View {
+    let intro: LaunchIntro
     /// What the app opens on is read (or there's nothing to read).
     let ready: Bool
-    /// The logo's size and center on screen, as the page beneath has it
-    /// (none yet: the screen's middle).
+    /// The logo's size, as the page beneath has it, in the screen's middle.
     let logo: CGFloat
-    let y: CGFloat?
-    /// The logo has landed: the page around it comes in.
+    /// Read: the page comes in around the logo.
     let landed: () -> Void
     let done: () -> Void
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
-    @State private var size: CGFloat = 6
     @State private var began = false
     @State private var waited = false
-    @State private var growing = false
     @State private var leaving = false
     @State private var opacity = 1.0
 
@@ -144,14 +144,15 @@ struct LaunchSplash: View {
         GeometryReader { proxy in
             // filling the screen as the launch screen and Home do: still
             DesktopWallpaper()
-                .modifier(GrowingLogo(size: size, y: y ?? proxy.frame(in: .global).midY))
+                .glassLogo(size: logo, y: proxy.frame(in: .global).midY)
+                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).midY } action: { intro.middle = $0 }
         }
         .ignoresSafeArea()
         .opacity(opacity)
         .allowsHitTesting(!leaving)
         .accessibilityHidden(true)
         // Its time from when the app is active: before, as it starts, no
-        // frames are drawn, and a hand that grew then was never seen.
+        // frames are drawn, and a page that came in then was never seen.
         .task(id: scenePhase == .active) {
             guard scenePhase == .active, !began else { return }
             began = true
@@ -159,17 +160,7 @@ struct LaunchSplash: View {
             try? await Task.sleep(for: .seconds(2.4))
             waited = true
         }
-        .onChange(of: began && (ready || waited), initial: true) { _, go in if go { grow() } }
-    }
-
-    private func grow() {
-        guard !growing else { return }
-        growing = true
-        Task {
-            withAnimation(reduceMotion ? nil : .spring(duration: 0.9, bounce: 0.3)) { size = logo }
-            try? await Task.sleep(for: .seconds(reduceMotion ? 0.2 : 0.75))
-            leave()
-        }
+        .onChange(of: began && (ready || waited), initial: true) { _, go in if go { leave() } }
     }
 
     private func leave() {
@@ -185,15 +176,4 @@ struct LaunchSplash: View {
             done()
         }
     }
-}
-
-/// The glass logo at a size that animates.
-private struct GrowingLogo: ViewModifier, Animatable {
-    var size: CGFloat
-    let y: CGFloat
-    nonisolated var animatableData: CGFloat {
-        get { size }
-        set { size = newValue }
-    }
-    func body(content: Content) -> some View { content.glassLogo(size: size, y: y) }
 }
