@@ -54,6 +54,14 @@ final class GlassTilt {
         center = eased
         return (tilt, eased)
     }
+
+    /// Held still at `place`, as it is turned now: going on, it goes on from
+    /// there, its time starting again.
+    func hold(place: Double?) -> (tilt: SIMD2<Double>, center: Double?) {
+        center = place
+        last = nil
+        return (tilt, place)
+    }
 }
 
 private struct GlassLogoEffect: ViewModifier {
@@ -72,7 +80,12 @@ private struct GlassLogoEffect: ViewModifier {
 
     func body(content: Content) -> some View {
         TimelineView(.animation(paused: still)) { timeline in
-            let frame = reduceMotion ? (tilt: SIMD2<Double>.zero, center: y.map(Double.init)) : tilt.frame(timeline.date, place: y.map(Double.init))
+            // Paused (covered), it's held at its place, unseen: its time
+            // stands still, and an eased center would stay where it first was
+            // (above the screen, before its page was laid out), to glide
+            // down from there once uncovered.
+            let frame = reduceMotion ? (tilt: SIMD2<Double>.zero, center: y.map(Double.init))
+                : still ? tilt.hold(place: y.map(Double.init)) : tilt.frame(timeline.date, place: y.map(Double.init))
             content.visualEffect { [size, reach] effect, proxy in
                 effect.layerEffect(
                     ShaderLibrary.glassLogo(
@@ -102,8 +115,8 @@ extension View {
     }
 }
 
-/// The app's opening: Home's landscape, as the launch screen showed it,
-/// while the app reads what it opens on (a few seconds at most); then a tiny
+/// The app's opening: Home's landscape, still, as the launch screen showed
+/// it (`LaunchScreen.storyboard`), while the app reads what it opens on (a few seconds at most); then a tiny
 /// glass hand grows into it, to the size and place Home's own has (read, so
 /// that place no longer moves), and the splash gives way to Home beneath,
 /// alike pixel for pixel, as the page around the logo pops in (`landed`).
@@ -121,9 +134,6 @@ struct LaunchSplash: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
     @State private var size: CGFloat = 6
-    /// The landscape's scale: from the launch screen's (its image a fixed
-    /// 960 points tall, `LaunchWallpaper`), settling to Home's fill.
-    @State private var scale: CGFloat?
     @State private var began = false
     @State private var waited = false
     @State private var growing = false
@@ -132,30 +142,19 @@ struct LaunchSplash: View {
 
     var body: some View {
         GeometryReader { proxy in
-            // the landscape drawn here, not `DesktopWallpaper`: that one
-            // places itself by where it is on screen, which a scale moves
-            ZStack {
-                Image("DesktopWallpaper").resizable().scaledToFill()
-                    .frame(width: proxy.size.width, height: proxy.size.height)
-                    .scaleEffect(scale ?? Self.launchScale(proxy.size.height))
-            }
-            .frame(width: proxy.size.width, height: proxy.size.height).clipped()
-            .modifier(GrowingLogo(size: size, y: y ?? proxy.frame(in: .global).midY))
+            // filling the screen as the launch screen and Home do: still
+            DesktopWallpaper()
+                .modifier(GrowingLogo(size: size, y: y ?? proxy.frame(in: .global).midY))
         }
         .ignoresSafeArea()
         .opacity(opacity)
         .allowsHitTesting(!leaving)
         .accessibilityHidden(true)
-        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-            if scale == nil { scale = Self.launchScale(height) }
-        }
         // Its time from when the app is active: before, as it starts, no
         // frames are drawn, and a hand that grew then was never seen.
         .task(id: scenePhase == .active) {
             guard scenePhase == .active, !began else { return }
             began = true
-            try? await Task.sleep(for: .seconds(0.1))
-            withAnimation(reduceMotion ? nil : .easeOut(duration: 1.0)) { scale = 1 }
             // the first read waited for a while at most
             try? await Task.sleep(for: .seconds(2.4))
             waited = true
@@ -186,9 +185,6 @@ struct LaunchSplash: View {
             done()
         }
     }
-
-    /// The launch image's scale over Home's fill, for a screen `height` tall.
-    private static func launchScale(_ height: CGFloat) -> CGFloat { max(1, 960 / max(height, 1)) }
 }
 
 /// The glass logo at a size that animates.
