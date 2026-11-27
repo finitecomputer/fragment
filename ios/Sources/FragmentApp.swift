@@ -26,6 +26,10 @@ final class Library {
     }
     var error: String?
     var loading = false
+    /// The first read of what Home shows (its list and their agents' order)
+    /// has answered, read or not: the splash waits for this alone, not the
+    /// rest of a load (notices, imports, pages), which arrive as they come.
+    var listed = false
     /// A chat is being started (Home's send, the sidebar's New chat): one at
     /// a time, as two for one agent would share one readied chat.
     var creating = false
@@ -259,6 +263,8 @@ final class Library {
         let number = begun
         loading = true
         defer { if loadID == requestID { loading = false } }
+        // their computer read beside the list, not after it: one round trip
+        async let computers = Self.readComputers(api)
         do {
             var response = try await api.fragments()
             for index in response.indices {
@@ -272,7 +278,8 @@ final class Library {
             // chat's view draws from it (its agents, their faces) is not
             // drawn again for each message the list is told of.
             if fragments != response { fragments = response }
-            await loadComputer(api, requestID)
+            applyComputers(await computers, requestID)
+            listed = true
             for agent in agents.prefix(32) where identities[agent.name] == nil {
                 let status: FragmentStatus = try await api.request("api/f/\(agent.name)/status")
                 identities[agent.name] = status.npub
@@ -282,6 +289,7 @@ final class Library {
             if loadID == requestID && !Task.isCancelled { self.error = error.localizedDescription }
             // its list not read, newest or not: a page held for it opens never
             decide(number, in: nil)
+            listed = true
         }
         await loadNotices(api, requestID)
         await loadImported(api, requestID)
@@ -303,12 +311,12 @@ final class Library {
     /// agents here, and new chats are with it. Its identities too, so only
     /// an agent not on it is asked its status. A computer that cannot be
     /// read leaves the order as it was, the list's before it was ever read.
-    private func loadComputer(_ api: FragmentAPI, _ requestID: UUID) async {
-        struct Computers: Decodable {
-            struct Computer: Decodable { struct Agent: Decodable { let fragment: String; let identity: String }; let agents: [Agent]; let phase: String? }
-            let computers: [Computer]
-        }
-        let read: Computers? = try? await api.request("api/computers")
+    struct Computers: Decodable {
+        struct Computer: Decodable { struct Agent: Decodable { let fragment: String; let identity: String }; let agents: [Agent]; let phase: String? }
+        let computers: [Computer]
+    }
+    private static func readComputers(_ api: FragmentAPI) async -> Computers? { try? await api.request("api/computers") }
+    private func applyComputers(_ read: Computers?, _ requestID: UUID) {
         guard let read, loadID == requestID, !Task.isCancelled else { return }
         let taken = Array((read.computers.first?.agents ?? []).prefix(256))
         let order = taken.map(\.fragment)
@@ -547,8 +555,6 @@ struct FragmentRoot: View {
     @State private var intro = LaunchIntro()
     /// The keyboard has begun to come up (for the app's opening, `LaunchIntro`).
     @State private var keyboardComing = false
-    /// The library's first read is in: what the app opens on is there.
-    @State private var listed = false
 
     var body: some View {
         Group {
@@ -561,7 +567,7 @@ struct FragmentRoot: View {
             // middle of the screen, as the pairing page's own sits
             if splashing {
                 let home = connection.api != nil
-                LaunchSplash(intro: intro, ready: !home || listed, logo: home ? 136 : 162) {
+                LaunchSplash(intro: intro, ready: !home || library.listed, logo: home ? 136 : 162) {
                     // The composer's card first, taking the keyboard; Home's
                     // logo held in the middle until the keyboard comes, then
                     // carried up with it; then the top bar.
@@ -690,7 +696,7 @@ struct FragmentRoot: View {
         // library made anew (`resetNavigation`: its identity or approval
         // changed, as a check of the key finds them) reads and watches anew
         .task(id: "\(api.baseURL)|\(api.identity.publicKey)|\(connection.account?.identity ?? "")|\(connection.account?.approved == true)|\(scenePhase)") {
-            if scenePhase == .active { await library.load(api); listed = true; await library.watch(api) }
+            if scenePhase == .active { await library.load(api); await library.watch(api) }
         }
         .onChange(of: page) { left, _ in
             if case .chat(let name) = left { library.leftChat(name) }
