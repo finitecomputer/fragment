@@ -598,6 +598,9 @@ final class ChatSession {
     private func deliver(_ post: PendingPost) async {
         do {
             let record = try await api.post(fragment.name, id: post.id, body: Self.body(of: post))
+            // its poster is this person: a chat just made shows it as
+            // theirs before its socket's hello says who they are
+            if principal.isEmpty { principal = record.principal }
             timeline.insert(record, advancingCursor: false)
             pending.removeAll { $0.id == post.id }
             error = nil

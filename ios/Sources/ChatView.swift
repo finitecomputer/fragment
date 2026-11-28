@@ -250,9 +250,11 @@ struct ChatView: View {
             do { try await Task.sleep(until: .now + .seconds(FlyingMessage.duration - Date().timeIntervalSince(began))) } catch { return }
             if flight?.began == began { flight = nil }
         }
-        // from Home: its first message rises from the foot of the chat as it opens
+        // from Home: its first message, risen while the chat was made, goes
+        // on from where it is (`StartingChat`), the same flight
         .onAppear {
-            if let first = session.sendingFirst, !reduceMotion { flight = MessageFlight(text: first, from: nil, began: .now) }
+            if let launch = library.launchFlight, launch.from != nil, launch.text == session.sendingFirst,
+               Date.now.timeIntervalSince(launch.began) < FlyingMessage.duration { flight = launch }
         }
         // a chat made to write in (the sidebar's New chat) opens ready to write in
         .onAppear { if library.focusOnOpen == session.fragment.name { library.focusOnOpen = nil; composerFocused = true } }
@@ -451,6 +453,61 @@ struct MessageFlight: Equatable {
 }
 
 /// Where the message flying lands: its row's bubble, unseen until it does.
+/// Home's message, being sent: as the chat being made shows it, and as the
+/// chat does once open, in the same place.
+private struct SendingFirstRow: View {
+    let text: String
+    var flying = false
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 6) {
+            MessageView(text: text, isYou: true)
+                .anchorPreference(key: FlightTarget.self, value: .bounds) { flying ? $0 : nil }
+            Text("Sending…").font(.caption).foregroundStyle(.secondary)
+        }
+        .opacity(flying ? 0 : 1)
+        .frame(maxWidth: .infinity, alignment: .trailing)
+    }
+}
+
+/// A chat being made for Home's message: the message already where the
+/// chat will have it (laid out as the chat's first row is, under its top
+/// bar), risen there from Home's composer, and the chat's composer beneath,
+/// waiting; the chat opens over it alike.
+struct StartingChat: View {
+    let text: String
+    let flight: MessageFlight?
+    let agent: FragmentSummary?
+    @State private var landed = false
+    private var flying: Bool { flight?.from != nil && !landed }
+    var body: some View {
+        VStack(alignment: .leading, spacing: 24) {
+            Color.clear.frame(height: 1)
+            SendingFirstRow(text: text, flying: flying)
+        }
+        .frame(maxWidth: 660, alignment: .leading)
+        .padding(.horizontal, 20).padding(.top, 24).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .overlayPreferenceValue(FlightTarget.self) { place in
+            GeometryReader { proxy in
+                if flying, let flight, let place, let from = flight.from {
+                    FlyingMessage(flight: flight, to: proxy[place], from: from - proxy.frame(in: .global).minY)
+                }
+            }
+        }
+        .safeAreaBar(edge: .bottom, spacing: 0) {
+            ComposerBar(text: .constant(""), enabled: false, placeholder: "Message \(agent?.displayTitle ?? "your agent")",
+                        attached: [], remove: { _ in }, attach: { _, _ in false }, room: 0, memo: { _ in false }, send: {})
+                .allowsHitTesting(false)
+        }
+        .background(FragmentStyle.background.ignoresSafeArea())
+        .task {
+            guard let flight else { return }
+            try? await Task.sleep(for: .seconds(max(0, FlyingMessage.duration - Date.now.timeIntervalSince(flight.began))))
+            landed = true
+        }
+        .accessibilityIdentifier("startingChat")
+    }
+}
+
 private struct FlightTarget: PreferenceKey {
     static let defaultValue: Anchor<CGRect>? = nil
     static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) { value = value ?? nextValue() }
@@ -461,7 +518,7 @@ private struct FlightTarget: PreferenceKey {
 /// in a soft arc, lifting off gently and landing gently. One view the whole way,
 /// placed by the time since it went: its row beneath (the copy sending,
 /// then the one sent) waits unseen, and shows as it lands, where it lands.
-private struct FlyingMessage: View {
+struct FlyingMessage: View {
     static let duration = 0.7
     let flight: MessageFlight
     /// Its place and the composer's top, in this view's space.
@@ -488,15 +545,7 @@ private struct PendingRows: View {
     /// The words flying to their place (`FlyingMessage`): their row waits unseen.
     var flying: String? = nil
     var body: some View {
-        if let first = session.sendingFirst, session.pending.isEmpty {
-            VStack(alignment: .trailing, spacing: 6) {
-                MessageView(text: first, isYou: true)
-                    .anchorPreference(key: FlightTarget.self, value: .bounds) { first == flying ? $0 : nil }
-                Text("Sending…").font(.caption).foregroundStyle(.secondary)
-            }
-            .opacity(first == flying ? 0 : 1)
-            .frame(maxWidth: .infinity, alignment: .trailing)
-        }
+        if let first = session.sendingFirst, session.pending.isEmpty { SendingFirstRow(text: first, flying: first == flying) }
         ForEach(session.pending) { pending in
             VStack(alignment: .trailing, spacing: 6) {
                 if let command = pending.command { CommandView(command: command, args: pending.text, isYou: true) }

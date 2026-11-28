@@ -165,6 +165,9 @@ struct HomeView: View {
     /// off, so a sheet closing there never hands Home the keyboard unseen.
     @State private var shown = false
     @State private var logoY: CGFloat?
+    /// The composer's top on screen, as a message is sent from it.
+    @State private var composerTop: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var cardY: CGFloat?
     private var home: HomeDraft { library.home }
     private var query: String { home.words }
@@ -190,6 +193,7 @@ struct HomeView: View {
                                 attach: { home.hold($0, $1) }, room: home.room, memo: { launchMemo($0) },
                                 send: { await launch() }, editable: !home.launching, recordingChanged: recordingChanged,
                                 chrome: false, recordFirst: true, canRecord: library.agent != nil, focused: $focused)
+                        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { composerTop = $0 }
                         // 16 to the card's edge with the composer's own 6: its round
                         // action as far from the card's right as from its top
                         .padding(.horizontal, 10).padding(.top, 10).padding(.bottom, library.agent == nil ? 4 : -1) // 8 with the agents' own 3
@@ -281,6 +285,9 @@ struct HomeView: View {
     }
     private func launch() async {
         guard canStart else { return }
+        // its words rise from here to their place in the chat (`StartingChat`)
+        let words = home.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        library.launchFlight = words.isEmpty ? nil : MessageFlight(text: words, from: reduceMotion ? nil : composerTop, began: .now)
         dismissKeyboard()
         await start()
     }
