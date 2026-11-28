@@ -324,7 +324,9 @@ struct ChatRows: View {
                         queued: session.activity.queued.contains(record.id),
                         links: links, opens: links.compactMap(library.fragment(linkedBy:)).reduce(into: []) { kept, app in if !kept.contains(where: { $0.name == app.name }) { kept.append(app) } },
                         api: session.api, fragment: session.fragment.name, reply: { session.replyTo = $0 }, open: open,
-                        flying: record.principal == you && record.text.trimmingCharacters(in: .whitespacesAndNewlines) == flying)
+                        flying: record.principal == you && record.text.trimmingCharacters(in: .whitespacesAndNewlines) == flying,
+                        question: session.activity.prompts[record.id], answering: session.answering[record.id], me: you,
+                        answer: { option, words in Task { await session.answer(record, option: option, words: words) } })
                     .equatable()
             case .draft(let key):
                 DraftRow(session: session, library: library, key: key)
@@ -359,10 +361,16 @@ struct ChatRow: View, Equatable {
     var open: (FragmentSummary) -> Void = { _ in }
     /// Its words are flying to it (`FlyingMessage`): unseen, its place told.
     var flying = false
+    /// A question's state, the option sent for it, who's looking, and how to answer it.
+    var question: PromptState?
+    var answering: String?
+    var me = ""
+    var answer: (_ option: String, _ words: String?) -> Void = { _, _ in }
 
     nonisolated static func == (a: ChatRow, b: ChatRow) -> Bool {
         a.record == b.record && a.isYou == b.isYou && a.agent == b.agent && a.fragment == b.fragment && a.card == b.card && a.lead == b.lead
             && a.queued == b.queued && a.links == b.links && a.opens == b.opens && a.flying == b.flying
+            && a.question == b.question && a.answering == b.answering && a.me == b.me
     }
 
     var body: some View {
@@ -432,6 +440,8 @@ struct ChatRow: View, Equatable {
                 if let words = card.words { MessageView(text: words, isYou: false, agent: agent) }
                 WorkingIndicator(card: card, agent: agent)
             }
+        } else if record.body["kind"].string == "turn.prompt" {
+            QuestionView(record: record, agent: agent, state: question, sent: answering, me: me, answer: answer)
         } else {
             WorkRecordView(record: record)
         }
@@ -768,6 +778,173 @@ struct MessageView: View {
     }
 }
 
+/// An agent's question (`turn.prompt`, docs/chat-records.md): its words as
+/// the agent says anything, and under them its options, each a glass button
+/// only whom it asks may press (decision 42): two to a row when both are
+/// short, else one across. One answered in words opens a field in its place.
+/// Once answered, the one chosen stays, marked, the rest faded; closed
+/// otherwise, it says why (chat.js `promptNode`).
+struct QuestionView: View {
+    let record: ChannelRecord
+    let agent: FragmentSummary?
+    let state: PromptState?
+    /// The option sent from this iPhone, until the closing says.
+    let sent: String?
+    let me: String
+    let answer: (_ option: String, _ words: String?) -> Void
+    /// The option answered in words whose field is open, and its words.
+    @State private var wording: String?
+    @State private var words = ""
+    @State private var sentWords: String?
+    @FocusState private var typing: Bool
+
+    struct Option: Identifiable {
+        let id: String, label: String, style: String?, words: Bool, computer: Bool
+    }
+    private var options: [Option] {
+        record.body["options"].array.prefix(8).compactMap { o in
+            guard let id = o["id"].string else { return nil }
+            return Option(id: id, label: o["label"].string ?? id, style: o["style"].string,
+                          words: o["words"] == .bool(true), computer: o["computer"] == .bool(true))
+        }
+    }
+    private var closing: ChannelRecord? { state?.closing }
+    private var expired: Bool {
+        guard case .number(let at) = record.body["expiresAt"] else { return false }
+        return Date.now.timeIntervalSince1970 * 1000 > at
+    }
+    private var open: Bool { closing == nil && !expired && state?.stopped != true }
+    /// Whom it asks, while it's open (chat.js `mayAnswer`).
+    private var theirs: Bool { open && record.body["asks"].string == me }
+    private var chosen: String? { closing?.body["outcome"].string == "answered" ? closing?.body["option"].string : sent }
+    private var pressable: Bool { theirs && sent == nil }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            MessageView(text: record.text, isYou: false, agent: agent, named: false)
+            if !options.isEmpty {
+                OptionRows {
+                    ForEach(options) { option in
+                        if wording == option.id && pressable { wordsField(option) } else { button(option) }
+                    }
+                }
+                .animation(.smooth(duration: 0.3), value: wording)
+                .animation(.smooth(duration: 0.3), value: chosen)
+            }
+            if let note {
+                Text(note).font(.footnote).foregroundStyle(.secondary).frame(maxWidth: .infinity, alignment: .center)
+            }
+        }
+        .sensoryFeedback(.selection, trigger: sent)
+        .accessibilityElement(children: .contain).accessibilityIdentifier("question")
+    }
+
+    private func button(_ option: Option) -> some View {
+        let picked = chosen == option.id
+        let enabled = pressable && !option.computer
+        return Button {
+            if option.words { wording = option.id; typing = true } else { answer(option.id, nil) }
+        } label: {
+            HStack(spacing: 8) {
+                if picked { Image(systemName: "checkmark").font(.subheadline.weight(.bold)) }
+                Text(picked && option.words ? (closing?.body["text"].string ?? sentWords ?? option.label) : option.label)
+            }
+            .font(.body.weight(option.style == "primary" || picked ? .semibold : .medium))
+            .foregroundStyle(option.style == "danger" ? Color.red : Color.primary)
+            .multilineTextAlignment(.center)
+            .padding(.horizontal, 16).padding(.vertical, 13)
+            .frame(maxWidth: .infinity, minHeight: 50)
+            .contentShape(.rect(cornerRadius: 22))
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(enabled), in: .rect(cornerRadius: 22))
+        .opacity(chosen != nil ? (picked ? 1 : 0.35) : open ? (enabled ? 1 : 0.55) : 0.45)
+        .allowsHitTesting(enabled)
+        .accessibilityAddTraits(picked ? .isSelected : [])
+        .accessibilityIdentifier("option-\(option.id)")
+    }
+
+    private func wordsField(_ option: Option) -> some View {
+        let ready = !words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return HStack(spacing: 10) {
+            TextField(option.label, text: $words, axis: .vertical)
+                .lineLimit(1...5).focused($typing).submitLabel(.send).onSubmit(sendWords)
+            Button(action: sendWords) {
+                Image(systemName: "arrow.up").font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(Color(uiColor: .systemBackground))
+                    .frame(width: 30, height: 30).background(Circle().fill(Color.primary.opacity(ready ? 1 : 0.25)))
+            }
+            .buttonStyle(.plain).disabled(!ready)
+            .accessibilityLabel("Send answer").accessibilityIdentifier("sendAnswer")
+        }
+        .padding(.leading, 16).padding(.trailing, 10).padding(.vertical, 10)
+        .frame(minHeight: 50)
+        .glassEffect(.regular, in: .rect(cornerRadius: 22))
+        .layoutValue(key: OptionRows.Wide.self, value: true)
+    }
+
+    private func sendWords() {
+        let said = words.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let option = wording, !said.isEmpty, pressable else { return }
+        sentWords = said; typing = false
+        answer(option, said)
+    }
+
+    private var note: String? {
+        switch closing?.body["outcome"].string {
+        case "answered": return nil
+        case "expired": return "Expired: no answer in time"
+        case "history_unavailable": return "Not acted on: ask again"
+        case .some: return "Stopped"
+        case nil:
+            if !open { return state?.stopped == true ? "Stopped" : "Expired: no answer in time" }
+            if record.body["asks"].string != me { return "Only its owner can answer this." }
+            if sent != nil { return "Sent…" }
+            if options.contains(where: \.computer) { return "Open this chat on the web to answer this." }
+            return nil
+        }
+    }
+}
+
+/// A question's options, two to a row when both fit half the width on one
+/// line, else each across the whole width (a field typing an answer, too).
+struct OptionRows: Layout {
+    var spacing: CGFloat = 10
+    struct Wide: LayoutValueKey { static let defaultValue = false }
+
+    private func rows(_ subviews: Subviews, width: CGFloat) -> [[Int]] {
+        let half = (width - spacing) / 2
+        let fits = { (i: Int) in !subviews[i][Wide.self] && subviews[i].sizeThatFits(.unspecified).width <= half }
+        var rows: [[Int]] = [], i = 0
+        while i < subviews.count {
+            if i + 1 < subviews.count, fits(i), fits(i + 1) { rows.append([i, i + 1]); i += 2 } else { rows.append([i]); i += 1 }
+        }
+        return rows
+    }
+    private func height(_ row: [Int], _ subviews: Subviews, width: CGFloat) -> CGFloat {
+        let each = row.count == 2 ? (width - spacing) / 2 : width
+        return row.map { subviews[$0].sizeThatFits(ProposedViewSize(width: each, height: nil)).height }.max() ?? 0
+    }
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? 320
+        let rows = rows(subviews, width: width)
+        let total = rows.reduce(0) { $0 + height($1, subviews, width: width) } + spacing * CGFloat(max(0, rows.count - 1))
+        return CGSize(width: width, height: total)
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var y = bounds.minY
+        for row in rows(subviews, width: bounds.width) {
+            let each = row.count == 2 ? (bounds.width - spacing) / 2 : bounds.width
+            let rowHeight = height(row, subviews, width: bounds.width)
+            for (k, i) in row.enumerated() {
+                subviews[i].place(at: CGPoint(x: bounds.minX + CGFloat(k) * (each + spacing), y: y), anchor: .topLeading,
+                                  proposal: ProposedViewSize(width: each, height: rowHeight))
+            }
+            y += rowHeight + spacing
+        }
+    }
+}
+
 struct WorkRecordView: View {
     let record: ChannelRecord
     var body: some View {
@@ -784,9 +961,6 @@ struct WorkRecordView: View {
             Label(error, systemImage: "exclamationmark.circle").font(.callout).foregroundStyle(.secondary)
         } else if record.body["kind"].string == "turn.end", record.body["status"].string == "stopped" {
             Text("Response stopped").font(.footnote).foregroundStyle(.secondary)
-        } else if record.body["kind"].string == "turn.prompt" {
-            Label("\(record.text)\nOpen this chat on the web to answer this request.", systemImage: "questionmark.bubble")
-                .font(.callout).foregroundStyle(.secondary)
         }
     }
 }
