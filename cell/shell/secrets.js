@@ -129,7 +129,11 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
     const sub = el("span", "provider-sub", active ? sec.hosts.join(", ") : "Parked — sent nowhere yet");
     body.append(el("span", "provider-name", sec.name), sub);
     const count = sec.agents?.length ?? 0;
-    const whoText = `${count} ${count === 1 ? "agent" : "agents"}`;
+    const appCount = sec.apps?.length ?? 0;
+    const whoParts = [];
+    if (count || !appCount) whoParts.push(`${count} ${count === 1 ? "agent" : "agents"}`);
+    if (appCount) whoParts.push(`${appCount} ${appCount === 1 ? "app" : "apps"}`);
+    const whoText = whoParts.join(" · ");
     const footText = place === "Authorization: Bearer" ? whoText : `${whoText} · ${place}`;
     const foot = el("span", "provider-foot", footText);
 
@@ -261,7 +265,7 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
         named(flip, fragment, (t) => `${t} may use ${sec.name}`, "aria-label");
         flip.onclick = async () => {
           dismiss();
-          if (allowed && (sec.agents ?? []).length === 1) {
+          if (allowed && (sec.agents ?? []).length === 1 && !(sec.apps?.length)) {
             said.textContent = "Keep at least one agent, or remove the secret instead.";
             said.hidden = false;
             return;
@@ -272,8 +276,9 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
           try {
             await written((now) => {
               const next = allowed ? now.agents.filter((x) => x !== fragment) : [...new Set([...now.agents, fragment])];
-              if (!next.length) throw new Error("Keep at least one agent, or remove the secret instead.");
-              return api("PUT", path, { hosts: now.hosts, place: now.place, agents: next, held: now.revision });
+              const apps = now.apps ?? [];
+              if (!next.length && !apps.length) throw new Error("Keep at least one agent, or remove the secret instead.");
+              return api("PUT", path, { hosts: now.hosts, place: now.place, agents: next, ...(apps.length ? { apps } : {}), held: now.revision });
             });
             await reopenSettings();
           } catch (e) {
@@ -309,7 +314,7 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
       hostsSave.disabled = true;
       openSheet = { secret: sec.name, visit };
       try {
-        await written((now) => api("PUT", path, { hosts, place: now.place, agents: now.agents, held: now.revision }));
+        await written((now) => api("PUT", path, { hosts, place: now.place, agents: now.agents, ...(now.apps?.length ? { apps: now.apps } : {}), held: now.revision }));
         await reopenSettings();
       } catch (err) {
         hostsSave.disabled = false;
@@ -347,7 +352,7 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
       replaceSave.disabled = true;
       openSheet = { secret: sec.name, visit };
       try {
-        await written((now) => api("PUT", path, { value: val, hosts: now.hosts, place: now.place, agents: now.agents, held: now.revision }));
+        await written((now) => api("PUT", path, { value: val, hosts: now.hosts, place: now.place, agents: now.agents, ...(now.apps?.length ? { apps: now.apps } : {}), held: now.revision }));
         valueInput.value = "";
         await reopenSettings();
       } catch (err) {

@@ -604,3 +604,47 @@ test("Add secret never takes a name already kept: a PUT would set it whole", asy
   const said = walk(form).find((n) => n.className.includes("secret-said") && !n.hidden);
   assert.match(said.textContent, /already keep github/);
 });
+
+test("edits preserve lent apps on every PUT and allow removing the last agent while an app uses the secret", async () => {
+  const apps = [{ app: "telegram--k3x9", key: "TELEGRAM_BOT_TOKEN" }];
+  const lent = () => ({ ...github(), name: "bot", hosts: ["api.telegram.org"], apps });
+  const { secretsSection, calls } = setup({ secrets: [lent()] });
+  const card = walk(secretsSection({ secrets: [lent()] })).find((n) => n.dataset?.secret === "bot");
+  const foot = walk(card).find((n) => n.className === "provider-foot");
+  assert.equal(foot.textContent, "1 agent · 1 app");
+
+  // Save hosts keeps apps
+  const hostsForm = walk(card).find((n) => n.className.includes("secret-hosts-form"));
+  walk(hostsForm).find((n) => n.tag === "input").value = "api.telegram.org, uploads.telegram.org";
+  await hostsForm.onsubmit({ preventDefault() {} });
+  assert.deepEqual(calls[0].body, {
+    hosts: ["api.telegram.org", "uploads.telegram.org"],
+    place: {},
+    agents: ["ada--k3x9"],
+    apps,
+    held: "rev1",
+  });
+
+  // Replace value keeps apps
+  const replaceForm = walk(card).find((n) => n.className.includes("secret-replace-form"));
+  walk(replaceForm).find((n) => n.tag === "input").value = "bot_rotated";
+  await replaceForm.onsubmit({ preventDefault() {} });
+  assert.deepEqual(calls[1].body, {
+    value: "bot_rotated",
+    hosts: ["api.telegram.org"],
+    place: {},
+    agents: ["ada--k3x9"],
+    apps,
+    held: "rev1",
+  });
+
+  // Toggling off the only agent is allowed when an app still uses the secret, and keeps apps
+  await walk(card).find((n) => n.dataset?.agent === "ada--k3x9").onclick();
+  assert.deepEqual(calls[2].body, {
+    hosts: ["api.telegram.org"],
+    place: {},
+    agents: [],
+    apps,
+    held: "rev1",
+  });
+});

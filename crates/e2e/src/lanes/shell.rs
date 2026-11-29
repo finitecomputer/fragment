@@ -10092,6 +10092,12 @@ fn agents_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &s
         heroes[0]["face"] == main_colour && heroes[1]["face"] == reader_colour && main_colour.is_string() && faceless == true,
         json!({ "heroes": heroes, "main": main_colour, "reader": reader_colour }),
     );
+    // its hello over, as the sidebar says it: its chat's row shows what it
+    // said, no longer Working. Until then its menu starts with "Working in
+    // Reader", and a turn's end reaches the list up to `LISTED_MIN_GAP_MS`
+    // after it ends (cell/src/listed.rs)
+    let row = format!("document.querySelector({})", js(&chat_row(reader_chat)));
+    let rested = b.until(page, &format!("!{row}?.querySelector('.agent-doing') && ({row}?.querySelector('.chat-preview')?.textContent ?? '').startsWith('echo: [your routine] ')"), agent_wait);
     // its hero's New chat: a new chat with it alone, never with the main agent
     b.click(page, &hero(reader))?;
     let menu = b.until(page, "!document.getElementById('menu').hidden && document.getElementById('menu').classList.contains('agent-menu')", wait);
@@ -10103,8 +10109,8 @@ fn agents_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &s
     let agents: Vec<Value> = members.body["members"].as_array().into_iter().flatten().filter(|m| m["kind"] == "agent").map(|m| m["principal"].clone()).collect();
     s.ok(
         "the Reader's hero opens its menu (New chat, Rename, Pin to top, its profile, its screen), and its New chat makes a chat with it alone, labelled as its",
-        offered == ["New chat", "Rename…", "Pin to top", "Its profile", "Its screen"] && picked && opened && open_chat(b, page) == made && agents == vec![json!(ids[1])],
-        json!({ "offered": offered, "made": made, "agents": agents }),
+        rested && offered == ["New chat", "Rename…", "Pin to top", "Its profile", "Its screen"] && picked && opened && open_chat(b, page) == made && agents == vec![json!(ids[1])],
+        json!({ "rested": rested, "offered": offered, "made": made, "agents": agents }),
     );
     // let go, so the newest chats below are the ones they make
     let r = shell(api, session, "PUT", &format!("/api/fragments/{made}/archived"), Some(&json!({ "archived": true })), &[])?;
@@ -10681,13 +10687,13 @@ fn roster_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &Person
             js(&first)
         ),
     )?;
-    let dialog = "document.getElementById('add-agent-dialog')";
-    let asked = b.until(page, &format!("{dialog}.open && {dialog}.dataset.agent === {}", js(&first)), wait);
-    let text = b.eval(page, "document.getElementById('add-agent-text').textContent")?;
-    let armed_late = b.eval(page, "document.getElementById('add-agent-go').disabled")? == true;
+    let dialog = "document.getElementById('ask-dialog')";
+    let asked = b.until(page, &format!("{dialog}.open && {dialog}.dataset.ask === {}", js(&first)), wait);
+    let text = b.eval(page, "document.getElementById('ask-text').textContent")?;
+    let armed_late = b.eval(page, "document.getElementById('ask-go').disabled")? == true;
     std::thread::sleep(std::time::Duration::from_secs(2));
     let while_open = agents_in(api);
-    b.click(page, "#add-agent-cancel")?;
+    b.click(page, "#ask-cancel")?;
     let mut answer = Value::Null;
     let _ = s.eventually(wait, || {
         answer = b.eval_in_frame(page, &host, "document.documentElement.dataset.e2eAdded ?? null").unwrap_or(Value::Null);
@@ -10723,11 +10729,11 @@ fn roster_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &Person
     )?;
     s.ok("typing its name's start narrows @ to it, and Enter picks it", narrowed == only && picked == format!("@{} ", me.first).as_str() && sent == true, json!({ "narrowed": narrowed, "picked": picked }));
     // sending asks the person first, in the shell: they press Add
-    let asked = b.until(page, &format!("{dialog}.open && {dialog}.dataset.agent === {}", js(&first)), wait);
+    let asked = b.until(page, &format!("{dialog}.open && {dialog}.dataset.ask === {}", js(&first)), wait);
     let unsent = agents_in(api) == vec![json!(reader)] && replies(api, me.session, &chat, &first, said) == 0;
     let _ = b.screenshot(page, &shots.join("desktop-roster-confirm.png"));
-    let armed = b.until(page, "!document.getElementById('add-agent-go').disabled", wait);
-    b.click(page, "#add-agent-go")?;
+    let armed = b.until(page, "!document.getElementById('ask-go').disabled", wait);
+    b.click(page, "#ask-go")?;
     let closed = b.until(page, &format!("!{dialog}.open"), wait);
     s.ok("sending asks the person in the shell's dialog first, and nothing is added or sent until they press Add", asked && unsent && armed && closed, json!({ "asked": asked, "unsent": unsent }));
     let mut members = Value::Null;
