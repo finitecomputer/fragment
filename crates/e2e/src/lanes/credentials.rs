@@ -1662,10 +1662,17 @@ pub(super) fn vault_ask_checks(
     let list = api.signed(w.owner, "GET", "/api/vault", None)?;
     s.ok(VAULT_ASK_CHECKS[6], d.status == 200 && d.body["state"] == "declined" && reply == "vault-asked declined none" && !list.text.contains("e2e-declined"), json!({ "decline": d.body, "reply": reply, "vault": list.body }));
 
-    // Existing secret: Allow card widens hosts while keeping the sealed value untouched
+    // Existing secret: Allow card widens hosts while keeping the sealed value and lent apps untouched;
+    // lending an app while the card is open bumps revision so a stale Allow is refused (409)
     let before_list = api.signed(w.owner, "GET", "/api/vault", None)?;
     let set_at_before = before_list.body["secrets"].as_array().and_then(|l| l.iter().find(|x| x["name"] == name)).and_then(|x| x["setAt"].as_i64());
     let turn = start(704, &format!("vault-ask {name} {host2} Upload release assets"))?;
+    let card_before_lend = ask_card(s, api, w.owner, name)?;
+    let before_lend_post = card_before_lend["actions"][0]["post"].as_str().unwrap_or("").to_string();
+    let before_lend_body = card_before_lend["actions"][0]["body"].clone();
+    let lent_app = "tg-bot--k3x9";
+    let lent = api.signed(w.owner, "PUT", &format!("/api/vault/{name}/apps/{lent_app}"), Some(&json!({ "key": "BOT_TOKEN" })))?;
+    let stale_after_lend = api.signed(w.owner, "POST", &before_lend_post, Some(&before_lend_body))?;
     let card = ask_card(s, api, w.owner, name)?;
     let actions = card["actions"].as_array().cloned().unwrap_or_default();
     let allow_post = actions.first().and_then(|a| a["post"].as_str()).unwrap_or("").to_string();
@@ -1688,7 +1695,10 @@ pub(super) fn vault_ask_checks(
             && actions[0]["label"] == "Allow"
             && actions[0]["body"]["allow"] == true
             && actions[0]["body"]["held"].is_string()
+            && actions[0]["body"]["held"] != before_lend_body["held"]
             && actions[1]["label"] == "Decline"
+            && lent.status == 200
+            && stale_after_lend.status == 409
             && overwrite.status == 400
             && stale.status == 409
             && allowed.status == 200
@@ -1696,10 +1706,11 @@ pub(super) fn vault_ask_checks(
             && reply == format!("vault-asked saved {stand_in}")
             && kept["setAt"].as_i64() == set_at_before
             && kept["hosts"] == json!([host, host2])
+            && kept["apps"] == json!([{ "app": lent_app, "key": "BOT_TOKEN" }])
             && r2.starts_with("fetched 200")
             && seen2["host"] == host2
             && seen2["auth"]["authorization"] == format!("Bearer {value}"),
-        json!({ "card": card, "overwrite": overwrite.status, "stale": stale.status, "allowed": allowed.body, "reply": reply, "kept": kept, "r2": r2, "seen2": seen2 }),
+        json!({ "card": card, "lent": lent.status, "stale_after_lend": stale_after_lend.status, "overwrite": overwrite.status, "stale": stale.status, "allowed": allowed.body, "reply": reply, "kept": kept, "r2": r2, "seen2": seen2 }),
     );
 
     // Non-blocking two-step flow (`--no-wait` + `wait`) for Telegram/SimpleX bridges
