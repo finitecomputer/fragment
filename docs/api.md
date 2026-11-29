@@ -201,30 +201,85 @@ routes (which take `for` through the registry, and no mandate). Only the
 platform can make one: its mark is a MAC under a key derived from the
 host secret.
 
-**An agent's computer proves who asked** (FIN-720). Its bridge tells the
-agent's fragment each turn it runs, before its runtime hears of it
-(`/api/computer/turns`: docs/computers.md). The egress then signs each
-call the agent makes `for` its owner with the proof the open turns hold
-(`mandate::proof`): only its owner's turns open, its owner's mandate (or
-the bare `for`, with none); one other person's turns open, each proven,
-their newest mandate; turns of more than one other person, or of one
-unproven, the agent as itself, with no `for`, in those turns' places
-alone, and 403 anywhere else. The invites waiting on its owner's email
-take `for` and no mandate: there its owner's own ask keeps `for`, and
-anyone else's is 403. A hand-off (another agent of the computer's words
-in a chat) carries on the ask of the turn it was said in, unproven. Since decision 64 an agent's own
-memberships mirror its owner's, so acting as itself elsewhere would reach
-what is its owner's for someone it cannot name. A mandate names whose ask
-a turn is, whatever its bridge says (a schedule's fire is its maker's,
-though the place's own key wrote it). While someone else's turn is open,
+**An ask carried on** (FIN-615, PR 16a; `fragment ask`, a hand-off). An
+agent's post made on a mandate keeps that mandate (`records.carried`).
+Where that mandate is its owner's own ask, an agent member of the same
+owner's that the post is to (`to` names it, or no one), reading it as
+itself, is given beside it that ask carried on (`Mandate::carried`): the
+same asker, place, record and day, for itself, so it acts for its owner,
+proven, no longer than the ask it came from. Anyone else's ask is carried
+to no one: what an agent may do for them is its own cap, hold, grants and
+lend, which a second agent would not be held to, so the agent asked goes
+on unproven, as itself, in the place it was asked alone (SHIP IT,
+2026-11-26). Nor is another owner's agent given one.
+
+**A place opens its agents' turns** (FIN-720; cell/src/asks.rs). Whose
+ask an agent's turn is is the word of the chat it was asked in, from its
+own records, never its computer's. Words on `chat` that start a turn,
+someone's (`mandate::asked_of`), to an agent member as its bridge hears
+them (`mandate::heard_by`: whom `to` names, else whom a person
+@-mentions, any mention being every agent, else the chat's lead), open
+that agent's ask as they first reach it: sent on its socket that
+follows `chat`, or read forward past the newest it was handed (a page
+after its cursor, a subscribe's catch-up); each is handed once, and a
+read back hands nothing. Its claim of a record there (its `turn.start`
+on `work`) opens that record's ask again, and the other agents' asks of
+it they never claimed close; its `turn.end` closes that
+turn's ask and each it never claimed, each held at least
+`TURN_HOLD_MS` from its words. Each change is a new version, and the
+agent's fragment is told all its open asks there (one turn an asker,
+with the place's mandate for it; an agent's own words with none), an
+older version changing nothing. Someone else's ask reaches its agent
+only once its fragment holds it: its sockets hold what they are sent
+meanwhile, and its page reads and its claim answer 502; one not told is
+told again from the alarm. Its owner's own asks narrow nothing (decision
+64) and wait for nothing. Words its bridge runs that no one's word
+proves (app code's, a door's that relays no one, the platform's own)
+open an ask in the chat's own name, which nothing proves, waited for as
+someone else's: the agent acts as itself, in that chat alone. Words are
+what its bridge answers (a `text`, or attachments): an anonymous
+visitor's, which it never runs, and an object that says nothing, open
+nothing. A hand-off (one of its owner's agents' words,
+said on their owner's own proven ask: "An ask carried on", above) opens
+that ask carried on, by the same words and day; on anyone else's ask, and
+another owner's agent's words, the posting agent's own, unproven, lending
+nothing (Ben's ask would otherwise reach what another of its agents' cap,
+grants and lend reach). An agent removed has its asks there closed.
+A computer's own word on its turns (`/api/computer/turns`) opens nothing;
+a turn it told before the release that brought this one still holds, until
+its bridge ends it or a new bridge life starts.
+
+**Every call that is not its presence is held** to those turns. The
+egress signs the agent's presence in its chats as it came
+(`mandate::presence`, one list: its own fragment; `__live`, `__people`;
+its fragment list; a fragment's status, members, channels and
+subscriptions, read; a channel's pages, newest and posts, drafts,
+blobs), never `for` anyone. A wake subscription never reaches it: the
+egress asks the fragment for it itself. Any other call, `for` its
+owner or as itself, carries the proof its open turns hold
+(`mandate::proof`): none open, or only its owner's, as it came (`for`
+its owner with their newest mandate in its place); one other person's,
+each proven, their newest mandate in place of `for` (refused, 400, where
+`for` is not honored); more than one other person's, or one unproven,
+the agent as itself in those turns' places alone, and 403 anywhere else.
+The invites waiting on its owner's email take `for` and no mandate:
+there its owner's own ask keeps `for`, and anyone else's is 403. A
+fragment's site (`/f/…`) takes neither `for` nor a mandate (one is 400
+there): on someone else's ask the agent reaches one only in their turns'
+places, as itself, and 403 anywhere else. Since
+decision 64 an agent's own memberships mirror its owner's, so acting as
+itself elsewhere would reach what is its owner's for someone it cannot
+name. A mandate names whose ask a turn is, whatever its bridge says (a
+schedule's fire is its maker's, though the place's own key wrote it).
+While someone else's turn is open,
 the agent's grants carry `lend`, what of its owner's it uses then, read
 at each use from each place that person's turns are in, the narrowest of
 them: paid tools (an operator key) by `spend`, their accounts and keys (a
 connection, a Vault secret) by `accounts`; no one proven's, nothing. Its
 owner's own ask lends everything. A paid tool used on someone else's turn
-is billed to the owner only while lent. The computer tells its own turns,
-which its agent could undo (the debt ledger, "An agent's computer tells
-its own turns").
+is billed to the owner only while lent. An agent ends its own turn, and
+so someone's ask of it, early by saying so (the debt ledger, "An agent
+ends someone's ask by saying so").
 
 **An agent's lend** (the share sheet's card for an owner's own agent in
 a chat): `PUT /api/f/{name}/members/{agent}/lend` `{spend, accounts}` →
@@ -238,8 +293,9 @@ else. One never set is `Lend::DEFAULT`: spend on, accounts off.
 acting `for` its owner, and not held below them, on a fragment its owner
 owns, an agent manages members, invites, visibility and rotation as its
 owner would (never granting `owner`, never touching the owner). Any other
-agent's sharing request is 403, saying why. Deleting a fragment, setting
-its cap and sharing a connector (An agent's doors) are 403 to every agent.
+agent's sharing request is 403, saying why. Deleting a fragment and
+setting its cap ask its owner to confirm it (One ask); sharing a connector
+(An agent's doors) is 403 to every agent.
 What an agent shares names it (`addedBy`,
 `createdBy`), and each event (`member.set`, `member.removed`,
 `invite.created`, `invite.revoked`, `visibility`, `tokens.rotated`) carries
@@ -419,7 +475,7 @@ Its API decides again on every call. The admin is a Worker of its own
 (cell/src/admin.rs): the cell hands it `/admin` and every `/api/admin/…`
 route as they came, and it decides who asks. A wipe and the ledger's
 commands stay the cell's. `fragment operator
-people|person|pin|start-from|orgs|comp|uncomp|trials|health|log|credit|budget|payer`
+people|person|pin|start-from|simplex-move|orgs|comp|uncomp|trials|health|log|credit|budget|payer`
 calls the same.
 
 | method & path | who | body → answer |
@@ -428,6 +484,7 @@ calls the same.
 | `GET /api/admin/people/{npub}` | the same | → `{person, ledger: LedgerStatus, computer: ComputerView \| null, references: {running, next} \| null}`: the full image references its computer runs and its next start runs |
 | `GET /api/admin/people/{npub}/reach` | the same | → `{owned, reaching: {<kind>: n}, beyond: {<kind>: n}, sharedAgents: [<name>], unanswered}`: of the fragments they own, how many of each kind have reach, and how many of those are shared beyond them and their agents (Sharing; counts only), and `sharedAgents`: the names of their agent fragments shared beyond them and their own agents (FIN-544, from before its rule; none from an older release). `fragment operator reach` sums them over everyone |
 | `PUT /api/admin/people/{npub}/computer/image` | the same | `{image}` → `ComputerView`, pinned as its owner's `PUT /api/computers/{id}/image` pins it; logged (`pin`). An image the deployment lacks 400; no computer 404 |
+| `POST /api/admin/people/{npub}/simplex-move` | the same | `{agent, act: "plan" \| "go" \| "back"}`: the move of an agent's SimpleX link from its person's computer into a SimpleX connector of theirs, on a door of its own (docs/bridge.md, "SimpleX"; cell/src/simplex_move.rs), the same contact in their app, its databases carried. `plan` → `{blocked?, record, awake, link}`, nothing changed (the CLI words the next step from `record.step`). `go` takes its next steps, each recorded in its computer's object, so again it goes on from where it stopped: the connector made and bound as the person (as Settings' Set up does), its inbox's secret set; its computer's link handed over and its save given to the door (its SHA-256 checked as stored), the agent's computer door closed; the connector's `connect`; once the door is linked, its `check`, and the person's old SimpleX chat archived → `{record: {step: "done", …}}`. A staged chat (finite.computer's, never kept) stops at `offered`: its person keeps it, or starts a new chat, on the connector's setup page. `back`, from wherever it stopped: its door's planned stop (once what it took reached its connector: 409 until then) and newest save placed on its computer (its door key taken again; what its door took and had not sent is sent from there), then the connector, once it has published what its door delivered (409 until then), unbound and archived, its history kept, and the old chat unarchived. Its computer asleep, 409 (an always-on computer wakes by itself: ask again); a link not bound, one busy (its agent working in that chat, files or messages on their way), one too large for a door's save, or a deployment that runs no doors, 409 or 413 with its reason, nothing changed. Logged (`simplex-move`) |
 | `POST /api/admin/people/{npub}/computer/start-from` | the same | `{save}` (a save's `number`, as its view lists it) → `ComputerView`: its next start restores that save, and each newer save is set aside (its `setAside`: when), kept `SET_ASIDE_KEPT_MS` (30 days) past the rotation and read by its owner's export, never restored by a start (docs/computers.md, "Saves and what a wake restores"). One that won't wake is asleep after it, its strikes counted anew, so its next wake or restart starts it; nothing starts by itself. Again, the same. Logged (`start-from`, with the saves set aside). Running (starting, awake or going to sleep) 409; a save it does not keep, or one found unusable, 400; no computer 404 |
 | `GET /api/admin/orgs?after=` | the same | → `AdminOrgs {orgs: [AdminOrg {id, name, createdAt, status, customer, subscription, periodEnd, cancelAtEnd, admins, paidSeats, compedSeats, pending}], next}` |
 | `GET /api/admin/health` | the same | → `AdminHealth {orgsPaying, orgsLapsed, seatsPaid, seatsComped, planPushesQueued, quantityPushesQueued, failing: [{queue, target, tries, due}], lastEventAt, oldestCopyAt}` |
@@ -739,6 +796,21 @@ it. Narrowing is never refused, and one shared before the rule keeps what
 it had (debt ledger, "Agent fragments shared before FIN-544"). Its sheet
 offers no invite, and no switch but one to close a link from before.
 
+**One reason the link stays shut** (FIN-615 PR 18). Both rules above
+come to one answer, the fragment's own (`link_shut` in cell/src/reach.rs):
+`alone` for an agent's own, else `reach`, else none. Its visibility
+refuses `link` and `public` with it, its status says it (`linkShut`), and
+the sheet shows it, never deciding for itself.
+
+**"Only you" or "Shared"** (FIN-615 PR 18). Each fragment says which,
+derived as it is read and never kept. It's "Only you" when its owner's
+list row says `onlyYou` (`Sharing::only_you`: members only, with no one
+else in it or invited). Any other of theirs is "Shared", and so is
+anyone else's. The shell reads it from the list alone, so the word
+changes when the list does. It shows the word on the Apps page's row,
+then what shares it, and in each open window's header, with a globe
+while its link or public opens it.
+
 On a chat one of the owner's agents is in, `fragment members add` says
 "People here can ask your agent for things. It does them as that person,
 and anyone here can see what it finds." (`fragment_core::permit::
@@ -828,6 +900,7 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 | `PUT /api/fragments/{name}/archived` | any signer with a role on it | `SetArchived` → `Archived` (docs/wire): their own view, in their list's row only. It goes when they leave, or the fragment is made again. No role, none, or a bare label 404; a bad body 400. Not for `for` |
 | `PUT /api/fragments/{name}/dock` | the same | `SetDock` → `Docked`: whether their dock shows it, as archiving is (every fragment is on it until taken off); their list's sockets are told. Not for `for` |
 | `PUT /api/fragments/{name}/pinned` | the same | `SetPinned` → `Pinned`: whether they pinned it, as archiving is (nothing is pinned until pinned); their list's sockets are told. It goes when they leave, or the fragment is made again. Not for `for` |
+| `PUT /api/fragments/{name}/microphone` | the same | `SetMicrophone` → `Microphone`: their yes to its page using their microphone (none until they say yes), which the shell asks behind a press in its page (One ask) and lends its frames by (`ListedFragment.microphone`); on a chat of the release's chat template, their one yes for every such chat. Their list's sockets are told. It goes when they leave, or the fragment is made again. Not for `for` |
 | `PUT /api/fragments/{name}/seen` | the same | no body → `Seen` (`unread: 0`): they have seen its messages up to the newest their search holds; it never goes back. Any body 400. Not for `for` |
 | `GET /api/search?q=` | any signer | → `SearchAnswer` (docs/wire, `search.find`; Search). `q` once, at most `SEARCH_QUERY_MAX_BYTES` and `SEARCH_QUERY_WORDS_MAX` words (400). Not for `for` |
 | `POST /api/search` | any signer, `for` too | `Across {q, in, limit?, mode?, fields?, after?, before?}` → `FoundAcross {results, fragments, semantic}`: one question asked of several fragments' indexes (Search across fragments) |
@@ -844,7 +917,7 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 | `PUT /api/f/{name}/visibility` | the same | `{visibility}` → `{ok, visibility}`. Leaving `members` makes a new share link |
 | `POST /api/f/{name}/rotate` | the same | `{scopes?: [inbox, view]}` → `Rotated {inboxToken, viewToken, rotated}`; a new view token closes link holders' feeds |
 | `PUT /api/f/{name}/cap` | the owner (never an agent) | Ledger |
-| `PUT /api/f/{name}/secrets/{KEY}` | editor | `PutSecret {value, hosts}` (at most `SECRET_MAX_BYTES`; 1 to `SECRET_HOSTS_MAX` hosts, each a bare host name: no scheme, port, path or wildcard) → `{ok, name, hosts}`, sealed per Durable Object (docs/secrets.md). `job.fetch` fills it only toward one of its hosts, over https, in a request that sets no `Host`, `Forwarded` or `X-Forwarded-Host` (`fragment_core::secrets::may_fill`). Hosts change only with the value. No event or refused fetch names a host. `{fromVault, hosts}` in place of `value`: a secret of the caller's own Vault moved here (FIN-466), by a Vault name's form alone (400 otherwise, before any Vault route), a person's alone (an agent 403), from the platform's own pages or their own key, never a fragment's page (`__secrets`, 403 for any name), never a Nostr key's (400), toward hosts within the ones its Vault names, when it names any (400 otherwise); claimed for this `{KEY}` as it is read, kept here, then removed from the Vault (none there: 404; claimed by a move elsewhere: 409, until that move is made again or the secret is set again) |
+| `PUT /api/f/{name}/secrets/{KEY}` | editor | `PutSecret {value, hosts}` (at most `SECRET_MAX_BYTES`; 1 to `SECRET_HOSTS_MAX` hosts, each a bare host name: no scheme, port, path or wildcard) → `{ok, name, hosts}`, sealed per Durable Object (docs/secrets.md). `job.fetch` fills it only toward one of its hosts, over https, in a request that sets no `Host`, `Forwarded` or `X-Forwarded-Host` (`fragment_core::secrets::may_fill`). Hosts change only with the value. No event or refused fetch names a host. |
 | `GET /api/f/{name}/secrets` | editor | → `SecretList {secrets: [{name, hosts}]}`; values never leave |
 | `DELETE /api/f/{name}/secrets/{KEY}` | editor | → `{ok, removed}` |
 | `GET /api/f/{name}/door` | its owner | → `{bound: {door, agent} \| null}`: whose door this connector is (An agent's doors) |
@@ -864,7 +937,7 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 | `GET /api/f/{name}/icon`, `PUT`, `DELETE`, `POST …/icon/make` | Icons | |
 | `GET /api/f/{name}/events?since=` or `?tail=` | viewer | → `{events: [{id, at, kind, summary, data}]}`, oldest first: after `since`, or the newest `tail` (1 to `EVENTS_PAGE`; else, or with `since`, 400). `AUDIT_KEPT` kept |
 | `POST /api/f/{name}/ops/{op}` | the operation's role | `{id, input}` → `{result, replayed}`; a job's `result` is `{run, status}` |
-| `GET /api/f/{name}/runs?status=&op=&limit=` | viewer | → `{runs: [{id, op, via, trigger, principal, status, attempt, depth, createdAt, finishedAt, error}], counts, paused}`, newest first (30, at most 200) |
+| `GET /api/f/{name}/runs?status=&op=&limit=` | viewer | → `{runs: [{id, op, via, trigger, principal, status, attempt, depth, createdAt, finishedAt, error}], counts, paused}`, newest first (30, at most 200); `counts`: how many runs of each status, of every row, `op`'s alone when it names one |
 | `GET /api/f/{name}/runs/{id}` | viewer | → one run with `input` and `output`. A channel's run whose channel the asker may not read (or no longer declared) withholds `input` and `error` (`withheld: true`). `output` is the app's own answer, shown to viewers whatever it copied |
 | `POST /api/f/{name}/replay` | editor | `{run}` → `{ok, run, attempt}`: a `held` or `blocked` run again |
 | `POST /api/f/{name}/pause` | editor | `{op, paused}` → `{ok, op, paused}`: its triggers stop or start; calls are never paused |
@@ -880,6 +953,7 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 | `DELETE /api/f/{name}/subscriptions/{id}` | its subscriber, or the owner | → `{ok, removed}` |
 | `GET /api/f/{name}/channels` | viewer | → `{channels: [{name, read, post, signedIn, from, listed, seq}]}`: `events`, `ops`, `inbox`, and the app's (Apps) |
 | `GET /api/f/{name}/channels/{channel}?after=\|before=&limit=` | the channel's reader | → `ChannelPage` (docs/wire, `channels.read`): at most `CHANNEL_PAGE` records and, past its first record, `CHANNEL_HTTP_PAGE_MAX_BYTES` of bodies, always ascending. Both cursors, or a bad cursor or limit, 400 |
+| `POST /api/f/{name}/channels/{channel}/held` | the channel's reader | `{ids}` (at most `HELD_IDS_MAX` post ids) → `{held}`: those of them the channel holds as the asker's own posts (by each post's key, `post:<asker>/<id>`), in the order asked; never another poster's. Past `HELD_IDS_MAX`, 413. A SimpleX link's move asks it, so its door never relays again what its computer's chat holds |
 | `GET /api/f/{name}/channels/{channel}/newest` | the channel's reader | → `ChannelNewest {channel, records}` (docs/wire, `channels.newest`): each poster's newest record of each kind the channel keeps the newest of (Newest records), the newest first, at most `NEWEST_KEPT_MAX`; none when it keeps none |
 | `POST /api/f/{name}/channels/{channel}` | the channel's `post` role | `PostRecord` → `Posted` (docs/wire, `channels.post`): `body` (any JSON, at most `RECORD_BODY_MAX_BYTES`; 413) appended as a `message` record naming the poster, with no app code, reaching sockets, subscriptions and triggers. The same id and body again answer that record (and finish what the first left); the same id otherwise 409. A channel without `post`, and `events`, `ops`, `inbox`, 403; `signedIn` refuses an anonymous poster (401); `from` refuses all but a member of that kind posting as itself (403). A `public` poster spends a public call |
 | `PUT /api/f/{name}/channels/{channel}/draft` | the channel's `post` role | `PutDraft` → `Done` (docs/wire, `channels.draft`): a record its poster is writing, whole so far (at most `RECORD_BODY_MAX_BYTES`), to the sockets following the channel (`draft` on `__live`), never stored; `text: null` stops it. At most 10 a second a fragment (429); `turn` is `^[A-Za-z0-9._:-]{1,128}$` |
@@ -955,6 +1029,66 @@ A question is answered only by whom it asks (FIN-615,
 
 A reader still attributes an answer by its `principal`, as any record: a
 record stored before this rule promises nothing.
+
+### One ask
+
+Where a call needs someone's yes, the platform asks them on one card, in
+the chat it was asked in (FIN-615, `fragment_core::permit::Ask`), and the
+call is 403, saying whom it asked by what they are to the agent, never
+their email: "Asked your owner, on a card in the chat. Ask again once they
+answer." Two calls ask:
+
+- **A dangerous action** (`DELETE /api/f/{name}`, `PUT …/cap`) an agent
+  asks for someone, unheld, asks the fragment's owner to confirm it: the
+  asker, when they own it, else the agent's own owner, when the asker is
+  in it too; anyone else's is its owner's alone (`decide`'s rule 8). It is
+  asked every time and never remembered. Its Confirm is the owner's own
+  request, made by the shell in person after its own dialog ("Delete
+  Recipes?"); the agent never holds the right. With no turn of the
+  asker's open (its terminal, a schedule) it is 403 "This needs … to
+  confirm it in a chat".
+- **Someone else's ask that needs what its place doesn't lend** (the swap's
+  credit or accounts: Who asked, mandates) asks the agent's owner: **Allow
+  once** lends it to the asker's first words there after the answer (each
+  of that request's calls) and no other, bound to that record as it is
+  posted, so a record retention drops passes it on to none, **Always here** turns it on in
+  that place's lend, and **No** writes nothing. An answer's write is made
+  once: the same answer again (a retry) writes nothing more.
+
+The card goes to the chat the asker's newest turn runs in (a lend's: one
+of theirs that lends it not; a confirm's, only while their turns are open
+in that one chat, since it names what it is about, else 409); where whom it asks is not in that chat, to
+their own newest chat with the agent, so it never lands where its
+answerer can't see it; a lend's card there says it is about another chat
+(never naming it) and offers no Always here (400), which is answered where
+it is kept. One for the same agent, asker, ask and thing is
+open at a time (a second ask is the same card), at most
+`limits::ASKS_OPEN_MAX` in a chat (429 past it), each answerable for
+`limits::ASK_LIFE_MS`. Its records are the platform's own on `work`
+(docs/chat-records.md, `ask`). Its answer is a post `{kind: "ask_answer",
+option, answers: {channel: "work", seq}}` alone (400 otherwise:
+`permit::ask_answer`), from whom it asks (Questions and answers), once (409
+once answered or run out). Never words or a message: an answer starts no
+turn, and the asker asks again (the debt ledger, "A card's answer resumes
+nothing").
+
+The microphone is asked in the same dialog, the shell's own: a page
+framed by the shell asks it (`microphone?`, templates/chat/site/
+frame-messages.js), and the shell asks its person once
+per fragment ("Let Recipes use your microphone?", saying "an app shared
+with you" when it is not theirs; "Use your microphone in chats?" for the
+release's chat, one yes for every such chat). **Allow** keeps the yes on
+their row (`PUT /api/fragments/{name}/microphone`) and makes the frame
+again, naming the fragment's origin in its policy; **Not now** keeps
+nothing. A frame names no microphone until then, and a visitor's (no row)
+never does. The fragment's ⋯ takes it back: its open pages, in every tab
+(every chat's, for a chat's), are made again without it (the list's
+change). The consent is the dialog's own Allow, which arms after a moment
+and no page can press; against spam, one ask is open at a time across
+every frame ("busy"), and a frame told Not now asks nothing more until the
+shell loads it again (its Reload, or opened again). A release chat's page
+is the platform's and asks only from its own mic button, so its mic
+pressed again asks again.
 
 ### Listed records
 
@@ -1747,7 +1881,7 @@ and seat, pushed to their ledger and computer.
 
 | method & path | who | body → answer |
 | --- | --- | --- |
-| `GET /api/seat` | a person | → `SeatStatus {seat: SeatView? {id, org: {id, name}, kind, comped, good, sleeps, admin}, org?, admin, pays, offered: [OfferedSeat {id, org, kind?, admin, comped, from?, email}], guest, offer?: {kind, seatMicros, includedMicros, packMicros}}`: `guest` whether they are one (`fragment_core::org::guest`); `offer`, what is sold (`fragment_core::stripe::offer`), null where nothing is (no Stripe) |
+| `GET /api/seat` | a person | → `SeatStatus {seat: SeatView? {id, org: {id, name}, kind, comped, good, sleeps, admin}, org?, admin, pays, offered: [OfferedSeat {id, org, kind?, admin, comped, from?, email}], guest, offer?: {kind, seatMicros, includedMicros, packMicros}}`: `guest` whether they are one (`fragment_core::permit::guest`); `offer`, what is sold (`fragment_core::stripe::offer`), null where nothing is (no Stripe) |
 | `PUT /api/seat` | a seat's holder | `{sleeps}` → `MySeat`: whether their always-on computer may sleep; no seat 400 |
 | `POST /api/seat/offers/{id}/accept` | whom the offer names (anyone else 404) | `{}` or none → `MySeat`, the offer theirs. From another org, a move: 409 for that org's last admin while others are in it, or its payer while its subscription lives; alone there, it ends. An admin's offer of an org that pays for nothing is 400; of a seat while its org is a trial, 400 `trial_seat_of_one` (it waits until the org pays). Again: the same answer |
 | `POST /api/seat/offers/{id}/decline` | the same | `{}` or none → `MySeat`; answered already 404 |
@@ -1867,6 +2001,21 @@ steps:
 - `job.sleep(ms | "N seconds|minutes|hours|days")`, up to 30 days.
 - `job.members()`, `job.people(ids)` (at most 64), `job.presence()`: as the
   page reads `__members`, `__people` and its presence.
+- `job.read(fragment, op, input)` (FIN-615, PR 16b): another fragment's
+  query `op`, asked as this app's viewer, its owner in person (whose own
+  call started the run; an agent's run reads nothing, as its caps hold
+  where it reads), and only while the app is theirs alone: no one else in
+  it or invited (`Sharing::only_you`, the label "Only you": members only)
+  and its code never written at anyone else's ask (`others_wrote`, set
+  for good by any commit to it at someone else's ask: `POST /api/files`,
+  a job's or a mutation's files, an AI step's, or a token that writes the
+  repo). An app someone else has written code into can't read your other
+  apps. Else the step fails: "This app can read your other apps only
+  while it's yours alone." What it read is then the app's: sharing the
+  app later shares what it kept. The fragment read decides what its owner may read
+  there, and answers a query alone (`POST /api/f/{name}/reads/{op}`:
+  `ops/{op}` for a query, any other kind 403 once the caller may see the
+  fragment). Its `result`.
 
 `job.principal`, `job.agent`, `job.role`, `job.run`, `job.attempt`, `job.via` (`call`,
 `job`, `cron`, `channel`, `files`, `installed`, `woke`) and `job.fragment` say who and which
@@ -1986,7 +2135,7 @@ fragment's, `/api/…` included.
 | `GET __channel/{channel}/newest` | the channel's readers: as `GET /api/f/{name}/channels/{channel}/newest` |
 | `POST __op/{op}` | a browser's call: `application/json` `{id, input}`; a signed-in browser calls as its person, an unsigned one gets an anonymous principal cookie; `public` callers get `PUBLIC_CALLS_PER_MIN` calls a minute each, `PUBLIC_CALLS_PER_MIN_FRAGMENT` a fragment |
 | `POST __op/channels/{channel}` | a browser's post (`fragment.post`): `{id, input}`, the record's body as `input` → `{result: record, replayed}`; it spends a public call as a call does |
-| `PUT __secrets/{KEY}` | an editor's session: `PUT /api/f/{name}/secrets/{KEY}`'s body and answer, `application/json` only (so no cross-site form sets one), from the fragment's own page; written, never read back (`secret.set` logs it). Never `{fromVault}` (403): a page runs its authors' code, so a Vault secret moves only on its person's word (docs/secrets.md) |
+| `PUT __secrets/{KEY}` | an editor's session: `PUT /api/f/{name}/secrets/{KEY}`'s body and answer, `application/json` only (so no cross-site form sets one), from the fragment's own page; written, never read back (`secret.set` logs it). A page never writes or lends a Vault secret: a page runs its authors' code, so a Vault is its person's word alone (docs/secrets.md) |
 | `GET __door`, `POST __door` | its owner's session: `/api/f/{name}/door`'s, from a connector's own page (a `POST` as `application/json`) |
 | `__signin`, `__signout` | this origin's session (Sign-in) |
 | `__fragment.js` | the browser library (below) |
@@ -2202,8 +2351,9 @@ included, is 403. No answer names a value.
 
 | method & path | who | body → answer |
 | --- | --- | --- |
-| `GET /api/vault` | a person | → `SecretList {secrets: [{name, hosts, place, agents, setAt}]}`, by name |
-| `PUT /api/vault/{secret}` | a person | `PutSecret {value?, hosts, place?, agents}` → `Secret {name, hosts, place, agents, setAt}`: set, or set again whole. `{secret}` 1 to 32 of `a-z0-9-`, none a catalog key's (a connection's name may be one: its placeholder is `fcx_`, the secret's `fck_`). `value` 1 to 4096 printable characters with no space, or with `place.sign` a Nostr secret key as 64 hex. No `value`: the one held is kept and all else set, `setAt` unchanged; 400 for a secret not held, and between `place.sign` and any other place. `hosts` 0 to 8 exact public DNS names (none: parked, it fills nothing). `place` one of `{header, format?}`, `{query}`, `{basic: "user"\|"password"}`, `{sign: "nip98"}`, held to the catalog's placement rules; none, `Authorization: Bearer {}`. `agents` 1 to 16 agent fragments' names. At most 64 secrets, and at most 8 distinct hosts across them, a catalog's host counted as any other (400 past either; a host already in the Vault costs nothing more, and a Vault over 8 from before the cap is refused only a host that would leave it over 8); anything else wrong 400, nothing written |
+| `GET /api/vault` | a person | → `SecretList {secrets: [{name, hosts, place, agents, apps?, setAt}]}`, by name |
+| `PUT /api/vault/{secret}` | a person | `PutSecret {value?, hosts, place?, agents, apps?}` → `Secret {name, hosts, place, agents, apps?, setAt}`: set, or set again whole. `{secret}` 1 to 32 of `a-z0-9-`, none a catalog key's (a connection's name may be one: its placeholder is `fcx_`, the secret's `fck_`). `value` 1 to 4096 printable characters with no space, or with `place.sign` a Nostr secret key as 64 hex. No `value`: the one held is kept and all else set, `setAt` unchanged; 400 for a secret not held, and between `place.sign` and any other place. `hosts` 0 to 8 exact public DNS names (none: parked, it fills nothing). `place` one of `{header, format?}`, `{query}`, `{basic: "user"\|"password"}`, `{sign: "nip98"}`, held to the catalog's placement rules; none, `Authorization: Bearer {}`. `agents` 0 to 16 agent fragments' names; `apps` 0 to 16 `{app, key}`, an app's fragment name once each and the name its code fills (`^[A-Z][A-Z0-9_]{0,63}$`), none for `place.sign`; at least one agent or app. An app's `{key}` bound by another secret already: 409. On a fleet that lets jobs reach its own network (dev, the e2e), `hosts` may name a local address or name too, never an `.internal` one. At most 64 secrets, and at most 8 distinct hosts across them, a catalog's host counted as any other (400 past either; a host already in the Vault costs nothing more, and a Vault over 8 from before the cap is refused only a host that would leave it over 8); anything else wrong 400, nothing written |
+| `PUT /api/vault/{secret}/apps/{app}` | a person | `LendSecret {key}` → `Secret`: lent to that app under `key`, the name its code fills, in place of any name it had for it; nothing else of the secret changes (its value, hosts, place, agents, other apps, `setAt`), so a lend never puts back what its person changed meanwhile. A secret not held 404; one that signs, or a `key` or `{app}` of another form, 400; that app's `key` lent by another secret, 409 |
 | `DELETE /api/vault/{secret}` | a person | → `SecretRemoved {name, removed}` |
 
 ## The shell
