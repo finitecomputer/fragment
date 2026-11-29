@@ -302,15 +302,8 @@ pub(crate) async fn hand_off(env: &Env, person: &str, name: &str, receipt: &str,
 
 /// Removes `name` from `person`'s Vault: its answer, a `SecretRemoved`.
 pub(crate) async fn delete(env: &Env, person: &str, name: &str, held: Option<&str>) -> CellResult<Vec<u8>> {
-    let held = held.map(|h| serde_json::value::to_raw_value(&Held { held: h.to_string() })).transpose().map_err(|e| CellError::host(e.to_string()))?;
-    ask(env, person, &op_path("delete", name)?, held.as_deref()).await
-}
-
-/// A removal's precondition: the secret as its remover last read it
-/// (`Secret::revision`). On the wire between the Worker and the Vault.
-#[derive(Serialize, Deserialize)]
-struct Held {
-    held: String,
+    let body = serde_json::to_string(&held).map_err(|e| CellError::host(e.to_string()))?;
+    crate::routed::object_answer(env, "VAULT", person, &op_path("delete", name)?, body).await
 }
 
 /// `/api/vault[/{name}]`, signed by `signed`: the person's own, never an
@@ -357,10 +350,6 @@ pub(crate) async fn route(env: &Env, url: &Url, signed: &Signed, method: Method,
 /// picture, and the ask. A tuple on the wire.
 #[derive(Serialize, Deserialize)]
 struct Asked(String, String, Option<String>, AskSecret);
-
-/// `vault/asked/<id>`'s body: the agent reading its own ask. A tuple.
-#[derive(Serialize, Deserialize)]
-struct AskedBy(String);
 
 /// An ask's id: 32 lower-case hex, refused (404) before any route is
 /// built from it.
@@ -409,13 +398,15 @@ async fn asks(env: &Env, signed: &Signed, method: Method, rest: &[&str], body: &
         (Method::Post, []) => {
             let (owner, fragment, title, picture) = asker(env, signed, true).await?;
             let ask: AskSecret = crate::json_body(body)?;
-            let made = crate::routed::ask_bytes(env, "VAULT", &owner, "vault/ask", &Asked(fragment, title, picture, ask)).await?;
+            let body = serde_json::to_string(&Asked(fragment, title, picture, ask)).map_err(|e| CellError::host(e.to_string()))?;
+            let made = crate::routed::object_answer(env, "VAULT", &owner, "vault/ask", body).await?;
             tell(env, &owner).await;
             made
         }
         (Method::Get, [id]) => {
             let (owner, fragment, ..) = asker(env, signed, false).await?;
-            crate::routed::ask_bytes(env, "VAULT", &owner, &format!("vault/asked/{}", ask_id(id)?), &AskedBy(fragment)).await?
+            let body = serde_json::to_string(&fragment).map_err(|e| CellError::host(e.to_string()))?;
+            crate::routed::object_answer(env, "VAULT", &owner, &format!("vault/asked/{}", ask_id(id)?), body).await?
         }
         (Method::Post, [id, verb @ ..]) if verb.is_empty() || verb == ["decline"] => {
             if signed.identity.kind != IdentityKind::Person {
@@ -425,10 +416,10 @@ async fn asks(env: &Env, signed: &Signed, method: Method, rest: &[&str], body: &
             let id = ask_id(id)?;
             let ended = match verb.is_empty() {
                 true => {
-                    let a: AnswerAsk = crate::json_body(body)?;
-                    crate::routed::ask_bytes(env, "VAULT", person, &format!("vault/answer/{id}"), &a).await?
+                    let raw: Box<RawValue> = crate::json_body(body)?;
+                    ask(env, person, &format!("vault/answer/{id}"), Some(&raw)).await?
                 }
-                false => crate::routed::ask_bytes(env, "VAULT", person, &format!("vault/decline/{id}"), &()).await?,
+                false => ask(env, person, &format!("vault/decline/{id}"), None).await?,
             };
             tell(env, person).await;
             ended
@@ -510,22 +501,16 @@ impl VaultCell {
         }
         self.schema.ready()?;
         let answer = match path.trim_start_matches('/').split('/').collect::<Vec<_>>()[..] {
-            ["vault", "put", name] => self.set(name, crate::json_body(&req.bytes().await?)?).await?,
+            ["vault", "put", name] => self.put(name, &crate::json_body(&req.bytes().await?)?, None, None).await?,
             ["vault", "handoff", name] => {
                 let HandOff(receipt, put) = crate::json_body(&req.bytes().await?)?;
                 self.put(name, &put, Some(&receipt), None).await?
             }
             ["vault", "list"] => self.list()?,
-            ["vault", "delete", name] => {
-                let held: Option<Held> = crate::json_body(&req.bytes().await?)?;
-                self.delete(name, held.map(|h| h.held).as_deref())?
-            }
+            ["vault", "delete", name] => self.delete(name, crate::json_body::<Option<String>>(&req.bytes().await?)?.as_deref())?,
             ["vault", "names"] => self.names(&crate::json_body(&req.bytes().await?)?)?,
             ["vault", "ask"] => self.ask(crate::json_body(&req.bytes().await?)?)?,
-            ["vault", "asked", id] => {
-                let AskedBy(agent) = crate::json_body(&req.bytes().await?)?;
-                self.asked(id, &agent)?
-            }
+            ["vault", "asked", id] => self.asked(id, &crate::json_body::<String>(&req.bytes().await?)?)?,
             ["vault", "answer", id] => self.answer(id, crate::json_body(&req.bytes().await?)?).await?,
             ["vault", "decline", id] => self.decline(id)?,
             ["vault", "notices"] => self.notices(true)?,
@@ -549,10 +534,13 @@ impl VaultCell {
     }
 
     /// `put` checked, sealed and kept under `name`: its `Secret` as JSON;
-    /// with no value, `place`. A hand-off's (`receipt`) is put once, its receipt kept in the same
-    /// turn (two writes with no wait between, which the object commits
-    /// together); again, it puts nothing and answers `{}`. Nor does it take
-    /// the name of a secret bound to other agents.
+    /// with no value, `place`. With `put.held`, only onto the secret as its
+    /// writer read it (a new one, for `none`): one changed since is refused
+    /// (409), nothing written, checked before sealing and again in the turn
+    /// that writes. A hand-off's (`receipt`) is put once, its receipt kept
+    /// in the same turn (two writes with no wait between, which the object
+    /// commits together); again, it puts nothing and answers `{}`. Nor does
+    /// it take the name of a secret bound to other agents.
     async fn put(&self, name: &str, put: &PutSecret, receipt: Option<&str>, still: Option<&dyn Fn() -> CellResult<()>>) -> CellResult<String> {
         let wiped = || CellError::new(ErrorCode::Forbidden, "this person was wiped: their vault keeps nothing");
         if self.wiped.get() {
@@ -562,6 +550,7 @@ impl VaultCell {
         if receipt.map(received).transpose()? == Some(true) {
             return Ok("{}".into());
         }
+        self.still_held(name, put.held.as_deref())?;
         let Some(value) = put.value.as_deref() else {
             if receipt.is_some() {
                 return Err(CellError::invalid("a hand-off carries its value"));
@@ -581,6 +570,7 @@ impl VaultCell {
             return Err(wiped());
         }
         // what its caller read before the wait, read again in the turn that writes
+        self.still_held(name, put.held.as_deref())?;
         if let Some(still) = still {
             still()?;
         }
@@ -615,24 +605,18 @@ impl VaultCell {
         if let Some(r) = receipt {
             self.sql().exec("INSERT INTO receipts (key, at) VALUES (?, ?)", vec![r.into(), SqlStorageValue::Integer(js::now_ms())])?;
         }
-        answered(secret, &sealed, &text)
+        answered(&sealed, &text)
     }
 
-    /// Its person's `PUT /api/vault/{name}`: `put`, and with its `held`,
-    /// only onto the secret as they read it (a new one, for `none`): one
-    /// changed since is refused (409), nothing written. The seal may yield,
-    /// so it is checked again in the turn that writes.
-    async fn set(&self, name: &str, put: PutSecret) -> CellResult<String> {
-        let Some(read) = put.held.as_deref() else { return self.put(name, &put, None, None).await };
-        let still = || -> CellResult<()> {
-            match self.held_at(name)?.1 == read {
-                true => Ok(()),
-                false if read == "none" => Err(CellError::new(ErrorCode::Conflict, format!("you already keep {name}: open it to change it"))),
-                false => Err(CellError::new(ErrorCode::Conflict, format!("{name} changed since you read it: look at it again"))),
-            }
-        };
-        still()?;
-        self.put(name, &put, None, Some(&still)).await
+    /// With `read`, verifies `name` still holds that revision (`"none"` for
+    /// none), or refuses (409) so nothing is written over a change since.
+    fn still_held(&self, name: &str, read: Option<&str>) -> CellResult<()> {
+        let Some(read) = read else { return Ok(()) };
+        match self.held_at(name)?.1 == read {
+            true => Ok(()),
+            false if read == "none" => Err(CellError::new(ErrorCode::Conflict, format!("you already keep {name}: open it to change it"))),
+            false => Err(CellError::new(ErrorCode::Conflict, format!("{name} changed since you read it: look at it again"))),
+        }
     }
 
     /// `name`, set again with no value: the value held kept as it is, never
@@ -651,7 +635,7 @@ impl VaultCell {
         let secret = Secret { name: name.to_string(), hosts: checked.hosts, place: checked.place, agents: checked.agents, apps: checked.apps, set_at: held.set_at, revision: None };
         let text = serde_json::to_string(&secret).map_err(|e| CellError::host(format!("a secret's JSON: {e}")))?;
         self.sql().exec("UPDATE secrets SET secret = ? WHERE name = ?", vec![text.as_str().into(), name.into()])?;
-        answered(secret, &sealed, &text)
+        answered(&sealed, &text)
     }
 
     /// Whether the Vault has room for one more secret (`rules::SECRETS_MAX`).
@@ -690,7 +674,7 @@ impl VaultCell {
         self.binds_alone(name, &held.apps)?;
         let text = serde_json::to_string(&held).map_err(|e| CellError::host(format!("a secret's JSON: {e}")))?;
         self.sql().exec("UPDATE secrets SET secret = ? WHERE name = ?", vec![text.as_str().into(), name.into()])?;
-        answered(held, &sealed, &text)
+        answered(&sealed, &text)
     }
 
     /// `apps`, refused (409) where another secret held binds one of them
@@ -713,13 +697,11 @@ impl VaultCell {
     fn list(&self) -> CellResult<String> {
         let rows = self.rows("SELECT sealed, secret FROM secrets ORDER BY name", vec![])?;
         assert!(rows.len() <= rules::SECRETS_MAX, "a vault keeps at most SECRETS_MAX secrets");
-        let mut secrets = Vec::with_capacity(rows.len());
+        let mut texts = Vec::with_capacity(rows.len());
         for row in &rows {
-            let mut secret: Secret = stored(row)?;
-            secret.revision = Some(revision_at(row));
-            secrets.push(secret);
+            texts.push(answered(row["sealed"].as_str().unwrap_or_default(), row["secret"].as_str().unwrap_or_default())?);
         }
-        serde_json::to_string(&fragment_proto::vault::SecretList { secrets }).map_err(|e| CellError::host(e.to_string()))
+        Ok(format!("{{\"secrets\":[{}]}}", texts.join(",")))
     }
 
     /// `query`'s one count, `n`.
@@ -1194,11 +1176,12 @@ fn revision_of(sealed: &str) -> String {
 fn revision_at(row: &Value) -> String {
     revision_of(&format!("{}\n{}", row["sealed"].as_str().unwrap_or_default(), row["secret"].as_str().unwrap_or_default()))
 }
-/// `secret`, just written as `text` beside `sealed`, as its writer is
-/// answered: with its revision, as the list would read it.
-fn answered(mut secret: Secret, sealed: &str, text: &str) -> CellResult<String> {
-    secret.revision = Some(revision_of(&format!("{sealed}\n{text}")));
-    serde_json::to_string(&secret).map_err(|e| CellError::host(format!("a secret's JSON: {e}")))
+/// `text` (a stored `Secret` JSON object, with no `revision` field) beside
+/// `sealed`, as its caller reads it: with its revision, as hex.
+fn answered(sealed: &str, text: &str) -> CellResult<String> {
+    let rev = revision_of(&format!("{sealed}\n{text}"));
+    let prefix = text.trim_end().strip_suffix('}').ok_or_else(|| CellError::host("a stored secret is not a JSON object"))?;
+    Ok(format!("{prefix},\"revision\":\"{rev}\"}}"))
 }
 /// What a row's kept `Secret` says, read as `T`.
 fn stored<T: serde::de::DeserializeOwned>(row: &Value) -> CellResult<T> {
