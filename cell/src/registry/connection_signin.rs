@@ -122,7 +122,9 @@ impl RegistryCell {
         let Some(access) = fragment_proto::computer::ConnectionAccess::of_word(&pending.access) else { return Ok(NotUnderWay) };
         // an access its row no longer offers (read only, gone since) finishes nothing
         let Some(grant) = o.access.of(access) else { return Ok(NotUnderWay) };
-        let tokens = match connection_signin::tokens_of(&answer, &grant.scopes, &connection_signin::scopes_named(o)) {
+        // the person's grant where its row says the provider answers it (Slack's `authed_user`)
+        let Some(granted) = connection_signin::answered(o, &answer) else { return Ok(Failed) };
+        let tokens = match connection_signin::tokens_of(&granted, &grant.scopes, &connection_signin::scopes_named(o)) {
             Ok(tokens) => tokens,
             Err(connection_signin::Refused::NoScopes) => return Ok(NoScopes),
             Err(connection_signin::Refused::Invalid) => return Ok(Failed),

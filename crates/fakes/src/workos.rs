@@ -462,6 +462,13 @@ fn basic_client(req: &Request, form: &HashMap<String, String>) -> bool {
     req.header("authorization") == Some(expected.as_str()) && !form.contains_key("client_id") && !form.contains_key("client_secret")
 }
 
+/// The stand-in provider's client that asks and answers as Slack does for
+/// a user token: its authorization's scopes in `user_scope`, comma-joined
+/// (a `scope`, its bot's, refused), and its token answer's grant under
+/// `authed_user`, its scopes comma-joined, `token_type` `user`, beside
+/// `ok` and its team. Its id and its secret.
+pub const SLACK_CLIENT: (&str, &str) = ("mock-slack-client", "mock-slack-secret");
+
 /// The suffix the stand-in provider's accounts' own hosts are under: its
 /// token answer names `https://<account>.<this>` (`instance_url`), as
 /// Salesforce's names its org's.
@@ -482,6 +489,19 @@ impl WorkOs {
         o["client_id"] = BASIC_CLIENT.0.into();
         o["exchange"] = format!("{}/test-oauth/basic/token", self.url).into();
         o["revoke"] = format!("{}/test-oauth/basic/revoke", self.url).into();
+        o
+    }
+
+    /// The stand-in provider's connection through its Slack-shaped client
+    /// (`SLACK_CLIENT`): the row says where Slack asks for scopes and
+    /// answers its grant (`format`). It names no
+    /// revocation, as Slack's row names none.
+    pub fn slack_connection_oauth(&self) -> Value {
+        let mut o = self.connection_oauth();
+        o["client_id"] = SLACK_CLIENT.0.into();
+        o["exchange"] = format!("{}/test-oauth/slack/token", self.url).into();
+        o["format"] = json!({ "scope_param": "user_scope", "scopes_joined": ",", "grant_at": "authed_user", "token_type": "user" });
+        o.as_object_mut().expect("a row").remove("revoke");
         o
     }
 
@@ -635,7 +655,7 @@ impl WorkOs {
         let handler: Handler = Arc::new(move |req: &Request| {
             let q = |k: &str| req.query.get(k).cloned().unwrap_or_default();
             match (req.method.as_str(), req.path.as_str()) {
-                ("POST", "/test-oauth/token" | "/test-oauth/basic/token") => {
+                ("POST", "/test-oauth/token" | "/test-oauth/basic/token" | "/test-oauth/slack/token") => {
                     let code = url::form_urlencoded::parse(&req.body).find(|(k, _)| k == "code").map(|(_, v)| v.into_owned()).unwrap_or_default();
                     gated.pass(&[Gate::Exchange, Gate::ExchangeOf(code)]);
                 }
@@ -645,14 +665,18 @@ impl WorkOs {
             let mut s = st.lock().expect("workos state");
             match (req.method.as_str(), req.path.as_str()) {
                 ("GET", "/test-oauth/authorize") => {
-                    if !["mock-connection-client", BASIC_CLIENT.0].contains(&q("client_id").as_str()) || q("response_type") != "code" || q("code_challenge_method") != "S256" { return problem(400, "invalid_request", "OAuth parameters"); }
+                    if !["mock-connection-client", BASIC_CLIENT.0, SLACK_CLIENT.0].contains(&q("client_id").as_str()) || q("response_type") != "code" || q("code_challenge_method") != "S256" { return problem(400, "invalid_request", "OAuth parameters"); }
+                    // the Slack-shaped client's scopes, a person's: `user_scope`, comma-joined; a bot's `scope` is not asked
+                    let slack = q("client_id") == SLACK_CLIENT.0;
+                    if slack && (req.query.contains_key("scope") || q("user_scope").is_empty() || q("user_scope").contains(' ')) { return problem(400, "invalid_scope", "a user token's scopes are its user_scope, comma-joined"); }
+                    let asked = if slack { q("user_scope").replace(',', " ") } else { q("scope") };
                     let Ok(mut back) = url::Url::parse(&q("redirect_uri")) else { return problem(400, "invalid_request", "callback"); };
                     if q("decline") != "yes" {
                         let code = s.next("oauth_code");
                         // the boxes the person left ticked: all, unless the test says
                         let granted = match req.query.get("grant") {
-                            Some(grant) => q("scope").split(' ').filter(|s| grant.split(' ').any(|g| g == *s)).collect::<Vec<_>>().join(" "),
-                            None => q("scope"),
+                            Some(grant) => asked.split(' ').filter(|s| grant.split(' ').any(|g| g == *s)).collect::<Vec<_>>().join(" "),
+                            None => asked,
                         };
                         // the account signed in as: the test's (`account`), else
                         // `you`, as a person pressing Connect on the dev stack
@@ -664,22 +688,30 @@ impl WorkOs {
                     back.query_pairs_mut().append_pair("state", &q("state"));
                     redirect(back.as_str())
                 }
-                ("POST", path @ ("/test-oauth/token" | "/test-oauth/basic/token")) => {
+                ("POST", path @ ("/test-oauth/token" | "/test-oauth/basic/token" | "/test-oauth/slack/token")) => {
                     s.oauth_exchanges += 1;
                     let form: HashMap<String, String> = url::form_urlencoded::parse(&req.body).into_owned().collect();
                     let f = |k: &str| form.get(k).map(String::as_str).unwrap_or("");
                     // the Basic client's endpoint: its header, before anything of the code is read
                     let basic = path == "/test-oauth/basic/token";
+                    let slack = path == "/test-oauth/slack/token";
                     if basic && !basic_client(req, &form) { return problem(401, "invalid_client", "this client authenticates with HTTP Basic alone"); }
-                    let Some((challenge, callback, scopes, account, client)) = s.oauth_codes.remove(f("code")) else { return problem(400, "invalid_grant", "code"); };
+                    let Some((challenge, callback, scopes, account, client)) = s.oauth_codes.remove(f("code")) else {
+                        // Slack answers its refusals 200, `ok: false`
+                        if slack { return Response::json(200, &json!({ "ok": false, "error": "invalid_code" })); }
+                        return problem(400, "invalid_grant", "code");
+                    };
                     use sha2::Digest;
                     let actual = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(f("code_verifier").as_bytes()));
                     // a code is its client's: exchanged as that client authenticates, at its endpoint
-                    let authenticated = match basic {
-                        true => client == BASIC_CLIENT.0,
-                        false => client == "mock-connection-client" && f("client_id") == "mock-connection-client" && f("client_secret") == "mock-connection-secret",
+                    let authenticated = match (basic, slack) {
+                        (true, _) => client == BASIC_CLIENT.0,
+                        (_, true) => client == SLACK_CLIENT.0 && f("client_id") == SLACK_CLIENT.0 && f("client_secret") == SLACK_CLIENT.1,
+                        _ => client == "mock-connection-client" && f("client_id") == "mock-connection-client" && f("client_secret") == "mock-connection-secret",
                     };
                     if challenge != actual || callback != f("redirect_uri") || !authenticated || f("grant_type") != "authorization_code" {
+                        // Slack answers its refusals 200, `ok: false`
+                        if slack { return Response::json(200, &json!({ "ok": false, "error": "invalid_code" })); }
                         return problem(400, "invalid_grant", "binding");
                     }
                     let access = s.next("mock_access");
@@ -697,7 +729,12 @@ impl WorkOs {
                     if std::mem::take(&mut s.omit_expires_in) {
                         grant.as_object_mut().expect("a grant").remove("expires_in");
                     }
-                    s.oauth_grants.insert(access.clone(), (refresh.clone(), account));
+                    s.oauth_grants.insert(access.clone(), (refresh.clone(), account.clone()));
+                    // Slack's answer: the person's grant under `authed_user`, beside its app and team, and no ID token
+                    if slack {
+                        let user = json!({ "id": format!("U{}", account.to_ascii_uppercase()), "scope": scopes.replace(' ', ","), "access_token": access, "token_type": "user", "refresh_token": refresh, "expires_in": 43200 });
+                        return Response::json(200, &json!({ "ok": true, "app_id": "A0MOCK", "authed_user": user, "team": { "id": "T0MOCK", "name": "Mock" }, "enterprise": null, "is_enterprise_install": false }));
+                    }
                     Response::json(200, &grant)
                 }
                 // RFC 7009 as Google answers it: a token Pipes or the provider handed out, or 400

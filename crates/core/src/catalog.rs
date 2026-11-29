@@ -364,6 +364,35 @@ pub struct ConnectionOAuth {
     /// deletes the account at Pipes and the grant stays at the provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoke: Option<String>,
+    /// How its provider spells an authorization's scopes and answers its
+    /// grant, where not as RFC 6749 does (`scope`, joined by a space; the
+    /// answer itself, a bearer token): Slack's user token,
+    /// `{"scope_param": "user_scope", "scopes_joined": ",",
+    /// "grant_at": "authed_user", "token_type": "user"}`
+    /// (`connection_signin::answered`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<OAuthFormat>,
+}
+
+/// A provider's own OAuth spelling (`ConnectionOAuth::format`), each fact
+/// its row's, read by the one sign-in that names no provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OAuthFormat {
+    /// The query parameter its authorization reads scopes in: `scope`, or
+    /// one of its own ending `_scope` (Slack's `user_scope`; its `scope` is
+    /// its bot's).
+    pub scope_param: String,
+    /// What joins its scopes there and in its answer: a space or a comma.
+    pub scopes_joined: String,
+    /// The field of its token answer that holds the grant (Slack's
+    /// `authed_user`, beside its app's own); none, the answer itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_at: Option<String>,
+    /// The grant's `token_type`, where not `bearer` (Slack's `user`): its
+    /// token is sent as a bearer token all the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_type: Option<String>,
 }
 
 /// A connection whose accounts each live at a host of their own under its

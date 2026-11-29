@@ -155,6 +155,48 @@ fn basic_client(s: &mut Suite, api: &Api) -> Result<()> {
     Ok(())
 }
 
+/// A row whose provider asks for its person's scopes and answers their
+/// grant as Slack does for a user token (`format`: `user_scope`,
+/// comma-joined; the grant under `authed_user`, beside its app and team), through
+/// the stand-in provider's Slack-shaped client
+/// (`fragment_fakes::workos::SLACK_CLIENT`: it refuses a `scope`, its
+/// bot's, and answers its refusals 200, `ok: false`). Valid: read only
+/// connects, imported with the read scopes it granted and no label (no ID
+/// token); read and write again, with its own; a disconnect deletes the
+/// account at Pipes and revokes nothing (the row names no revocation).
+/// Invalid: a code Slack refuses (`ok: false`, HTTP 200) imports nothing.
+fn slack_shaped(s: &mut Suite, api: &Api) -> Result<()> {
+    let provider = crate::SLACK_SHAPED;
+    let email = "connection-slack@e2e.test";
+    let session = api.sign_in(email)?;
+    let counts = s.workos.connection_counts();
+    let (url, cookie, _) = granting_at(api, &session, provider, "slack-a", None, "read")?;
+    let spoiled = url.replacen("code=", "code=x", 1);
+    let r = back(api, &spoiled, Some(&session), Some(&cookie))?;
+    s.ok("a code Slack refuses (its 200, `ok: false`) imports nothing, and says the provider gave nothing back",
+        refused(&r, "no-key") && s.workos.connection_counts() == (counts.0 + 1, counts.1, counts.2) && !s.workos.holds(email, provider), &r);
+    let (url, cookie, _) = granting_at(api, &session, provider, "slack-a", None, "read")?;
+    let r = back(api, &url, Some(&session), Some(&cookie))?;
+    let listed = row(api, &session, provider)?;
+    s.ok("a connection whose provider asks and answers as Slack's user token connects read only: its scopes asked as `user_scope`, its grant read from `authed_user`",
+        r.status == 200 && listed["state"] == "connected" && listed["access"] == "read" && listed["account"].is_null()
+            && s.workos.connection_counts() == (counts.0 + 2, counts.1 + 1, counts.2) && s.workos.scopes(email, provider) == fragment_fakes::workos::CONNECTION_SCOPES,
+        format!("callback {r}; listed {listed}"));
+    let (url, cookie, _) = granting_at(api, &session, provider, "slack-a", None, "write")?;
+    let r = back(api, &url, Some(&session), Some(&cookie))?;
+    let listed = row(api, &session, provider)?;
+    s.ok("connected again as read and write, it holds read and write's scopes",
+        r.status == 200 && listed["state"] == "connected" && listed["access"] == "write" && s.workos.scopes(email, provider) == fragment_fakes::workos::CONNECTION_WRITE_SCOPES,
+        format!("callback {r}; listed {listed}"));
+    let (revoked, deleted) = (s.workos.revoked().len(), s.workos.deleted().len());
+    let off = shell(api, &session, "DELETE", &format!("/api/connections/{provider}"))?;
+    s.ok("its disconnect deletes the account at Pipes and revokes nothing at the provider, whose row names no revocation",
+        off.status == 200 && off.body["revoked"] == false && off.body["state"] == "not_connected"
+            && s.workos.revoked().len() == revoked && s.workos.deleted().len() == deleted + 1 && !s.workos.holds(email, provider),
+        &off);
+    Ok(())
+}
+
 pub fn connections(s: &mut Suite, api: &Api) -> Result<()> {
     if !s.section("connections", &[Need::Fakes, Need::Node, Need::Levers]) { return Ok(()); }
     let a = api.sign_in("connection-a@e2e.test")?;
@@ -443,5 +485,6 @@ pub fn connections(s: &mut Suite, api: &Api) -> Result<()> {
     let statuses: Vec<u16> = (0..=fragment_core::connection_signin::PENDING_PER_SESSION_MAX).map(|_| begin(&api, &capped, PROVIDER).map(|r| r.status)).collect::<Result<_>>()?;
     s.ok("pending attempts are bounded without exchanging or importing", statuses[..8] == [200; 8] && statuses[8] == 429 && s.workos.connection_counts() == counts, format!("{statuses:?}"));
     basic_client(s, &api)?;
+    slack_shaped(s, &api)?;
     several::several(s, &api)
 }

@@ -1,0 +1,34 @@
+// The person's Slack workspace, read as them (FIN-832): Pipes' `slack-user`
+// provider, a user token, never a bot's, connected through the browser once
+// its Slack app's secret is in the store (the app Pipes' Slack User
+// integration uses, with the platform's callback beside Pipes'). Not the
+// Slack door (templates/slack), where an agent talks in Slack through an app
+// of its own. Slack asks for a user token's scopes as `user_scope`,
+// comma-joined (`scope` is its bot's), and answers the person's grant under
+// `authed_user`, `token_type` `user`, comma-joined too (`format`). Its app
+// has token rotation on, which Slack never lets an app turn off: only then
+// does Slack answer a refresh token, beside a 12-hour access token, which
+// Pipes refreshes. It answers its errors 200, `ok: false`. No revocation is
+// named: Slack's `auth.revoke` answers 200 on a refusal too, so a disconnect
+// deletes the account at Pipes, and the person removes the app in Slack
+// (docs.slack.dev: installing-with-oauth, oauth.v2.access,
+// using-token-rotation, auth.revoke, read 2026-11-29). Its skill is
+// slack-finite.
+{ "name": "slack-user", "kind": "connection", "title": "Slack",
+  "hosts": ["slack.com"],
+  "placements": [{ "header": "authorization", "format": "Bearer {}" }],
+  "note": "Your agents read every channel and DM you can. Some workspaces need an admin to approve the app first.",
+  "connection_oauth": { "authorize": "https://slack.com/oauth/v2/authorize",
+    "exchange": "https://slack.com/api/oauth.v2.access",
+    "format": { "scope_param": "user_scope", "scopes_joined": ",", "grant_at": "authed_user", "token_type": "user" },
+    "access": {
+      "read": { "scopes": ["channels:read", "channels:history", "groups:read", "groups:history", "im:read", "im:history",
+        "mpim:read", "mpim:history", "users:read", "search:read"] },
+      "write": { "scopes": ["channels:read", "channels:history", "groups:read", "groups:history", "im:read", "im:history",
+        "mpim:read", "mpim:history", "users:read", "search:read", "chat:write"] } } },
+  "scope_names": { "channels:read": "Public channels (list)", "channels:history": "Public channels (read)",
+    "groups:read": "Private channels (list)", "groups:history": "Private channels (read)",
+    "im:read": "Direct messages (list)", "im:history": "Direct messages (read)",
+    "mpim:read": "Group DMs (list)", "mpim:history": "Group DMs (read)",
+    "users:read": "People", "search:read": "Search", "chat:write": "Send messages as you" },
+  "env": ["SLACK_USER_OAUTH_ACCESS_TOKEN"] }

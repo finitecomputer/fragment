@@ -76,6 +76,25 @@ pub fn check(o: &ConnectionOAuth) -> Result<(), String> {
     if a.query_pairs().any(|(k, _)| RESERVED.contains(&k.as_ref())) || e.query().is_some() {
         return Err("OAuth endpoints must not supply protocol parameters; exchange has no query".into());
     }
+    // a provider's own spelling: scopes in `scope` or a `*_scope` of its
+    // own, never the authorize URL's, joined by a space or a comma that no
+    // scope holds (one that did would ask for two)
+    if let Some(f) = &o.format {
+        let own = f.scope_param == "scope" || f.scope_param.strip_suffix("_scope").is_some_and(|p| (1..=24).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_lowercase()));
+        if !own || a.query_pairs().any(|(k, _)| k == f.scope_param.as_str()) {
+            return Err(format!("{:?} is no parameter to ask for scopes in: `scope`, or ^[a-z]{{1,24}}_scope$, and not the authorize URL's own", f.scope_param));
+        }
+        if ![" ", ","].contains(&f.scopes_joined.as_str()) {
+            return Err("scopes are joined by a space or a comma".into());
+        }
+        if f.scopes_joined == "," && o.access.read.iter().chain([&o.access.write]).flat_map(|g| &g.scopes).any(|s| s.contains(',')) {
+            return Err("a scope joined by commas holds none".into());
+        }
+        let field = |s: &str, max: usize| (1..=max).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+        if !f.grant_at.as_deref().is_none_or(|g| field(g, 64)) || !f.token_type.as_deref().is_none_or(|t| field(t, 32)) {
+            return Err("a grant's field and its token type are each ^[a-z_]+$ (64 and 32 at most)".into());
+        }
+    }
     if let Some(r) = &o.revoke {
         catalog::row_url(r, true)?;
         if url::Url::parse(r).expect("checked").query().is_some() {
@@ -113,11 +132,13 @@ pub fn access_of(o: &ConnectionOAuth, granted: &[String]) -> Option<ConnectionAc
 }
 
 /// The provider's page a person is sent to, asking for what `grant` (the
-/// access they picked, `Access::of`) asks.
+/// access they picked, `Access::of`) asks, as its row says the provider
+/// spells scopes (`format`; RFC 6749's `scope`, a space, else).
 pub fn authorize_url(o: &ConnectionOAuth, grant: &Grant, callback: &str, challenge: &str, state: &str) -> String {
     let mut u = url::Url::parse(&o.authorize).expect("catalog checked");
+    let (param, joined) = o.format.as_ref().map_or(("scope", " "), |f| (f.scope_param.as_str(), f.scopes_joined.as_str()));
     u.query_pairs_mut().append_pair("client_id", &o.client_id).append_pair("redirect_uri", callback)
-        .append_pair("response_type", "code").append_pair("scope", &grant.scopes.join(" "))
+        .append_pair("response_type", "code").append_pair(param, &grant.scopes.join(joined))
         .append_pair("state", state).append_pair("code_challenge", challenge).append_pair("code_challenge_method", "S256");
     u.into()
 }
@@ -216,6 +237,32 @@ pub fn scopes_named(o: &ConnectionOAuth) -> Vec<String> {
         }
     }
     named
+}
+
+/// A token endpoint's answer as RFC 6749 §5.1 spells a grant (what
+/// `tokens_of` reads), as its row says its provider answers one
+/// (`format`): the field that holds it, its token type, and its scopes'
+/// joiner. A provider of its own format names what it granted: never RFC
+/// 6749's default of what was asked. None: no such grant (Slack's
+/// `ok: false`, its bot's token alone, or one naming no scope), so
+/// nothing is imported.
+pub fn answered(o: &ConnectionOAuth, answer: &Value) -> Option<Value> {
+    let Some(f) = &o.format else { return Some(answer.clone()) };
+    let mut grant = match &f.grant_at {
+        None => answer.clone(),
+        Some(at) => answer.get(at).filter(|g| g.is_object())?.clone(),
+    };
+    let scope = grant.get("scope")?.as_str()?.to_string();
+    if let Some(t) = &f.token_type {
+        if !grant["token_type"].as_str().is_some_and(|g| g.eq_ignore_ascii_case(t)) {
+            return None;
+        }
+        grant["token_type"] = json!("Bearer");
+    }
+    if f.scopes_joined == "," {
+        grant["scope"] = json!(scope.replace(',', " "));
+    }
+    Some(grant)
 }
 
 /// A token endpoint's answer as the grant to import, or why it is none.
@@ -497,7 +544,7 @@ mod tests {
     fn config() -> ConnectionOAuth {
         let grant = |scopes: &[&str]| Grant { scopes: scopes.iter().map(|s| s.to_string()).collect() };
         let access = catalog::Access { read: Some(grant(&["mail.read", "files.read"])), write: grant(&["mail.read", "mail.send", "files.read"]) };
-        ConnectionOAuth { authorize: "https://accounts.example/authorize?access_type=offline&prompt=consent".into(), exchange: "https://accounts.example/token".into(), client_id: "client".into(), access, revoke: None }
+        ConnectionOAuth { authorize: "https://accounts.example/authorize?access_type=offline&prompt=consent".into(), exchange: "https://accounts.example/token".into(), client_id: "client".into(), access, revoke: None, format: None }
     }
 
     fn id_token(claims: Value) -> Value {
@@ -936,7 +983,7 @@ mod tests {
         assert_eq!(account_label(&answer, "client").as_deref(), Some("ada@acme.com"));
         // no read-only scope: read and write alone, and no access to tell
         let access = catalog::Access { read: None, write: Grant { scopes: requested.clone() } };
-        let o = ConnectionOAuth { authorize: "https://login.salesforce.com/services/oauth2/authorize?prompt=login%20consent".into(), exchange: "https://login.salesforce.com/services/oauth2/token".into(), client_id: "client".into(), access, revoke: None };
+        let o = ConnectionOAuth { authorize: "https://login.salesforce.com/services/oauth2/authorize?prompt=login%20consent".into(), exchange: "https://login.salesforce.com/services/oauth2/token".into(), client_id: "client".into(), access, revoke: None, format: None };
         assert!(check(&o).is_ok());
         assert_eq!((o.access.offered(), access_of(&o, &granted.scopes)), (vec![ConnectionAccess::Write], None));
     }
@@ -1007,7 +1054,7 @@ mod tests {
         let sign = ["openid", "email", "profile", "offline_access"].map(String::from);
         let grant = |scopes: &[&str]| Grant { scopes: sign.iter().cloned().chain(scopes.iter().map(|s| g(s))).collect() };
         let access = catalog::Access { read: Some(grant(&["User.Read", "Mail.Read", "Calendars.Read", "Files.Read", "Contacts.Read"])), write: grant(&["User.Read", "Mail.ReadWrite", "Mail.Send", "Calendars.ReadWrite", "Files.ReadWrite", "Contacts.ReadWrite"]) };
-        let o = ConnectionOAuth { authorize: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?prompt=select_account".into(), exchange: "https://login.microsoftonline.com/common/oauth2/v2.0/token".into(), client_id: "client".into(), access, revoke: None };
+        let o = ConnectionOAuth { authorize: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?prompt=select_account".into(), exchange: "https://login.microsoftonline.com/common/oauth2/v2.0/token".into(), client_id: "client".into(), access, revoke: None, format: None };
         assert!(check(&o).is_ok());
         let answer = |scopes: &[&str]| {
             let mut a = id_token(json!({ "aud": "client", "sub": "AAAAAAAAAAAAAAAAAAAAAIkzqFVrSaSaFHy782bbtaQ", "email": "ada@contoso.com", "preferred_username": "ada@contoso.com", "name": "Ada" }));
@@ -1095,7 +1142,7 @@ mod tests {
     fn a_grant_of_more_than_was_asked_connects_with_nothing_missing() {
         let linear = |scope: &str| Grant { scopes: vec![scope.into()] };
         let access = catalog::Access { read: Some(linear("read")), write: linear("write") };
-        let o = ConnectionOAuth { authorize: "https://linear.app/oauth/authorize?actor=user&prompt=consent".into(), exchange: "https://api.linear.app/oauth/token".into(), client_id: "client".into(), access, revoke: Some("https://api.linear.app/oauth/revoke".into()) };
+        let o = ConnectionOAuth { authorize: "https://linear.app/oauth/authorize?actor=user&prompt=consent".into(), exchange: "https://api.linear.app/oauth/token".into(), client_id: "client".into(), access, revoke: Some("https://api.linear.app/oauth/revoke".into()), format: None };
         assert!(check(&o).is_ok());
         let asked = |access: ConnectionAccess| -> Vec<(String, String)> {
             url::Url::parse(&authorize_url(&o, o.access.of(access).unwrap(), "https://platform.example/api/connections/linear/callback", "challenge", "state")).unwrap().query_pairs().into_owned().collect()
@@ -1118,5 +1165,67 @@ mod tests {
         let mut listed = answer;
         listed["scope"] = json!(["read", "write"]);
         assert_eq!(tokens(&listed, requested).err(), Some(Refused::Invalid));
+    }
+
+    /// Slack's user token, its person's own (FIN-832): its authorization
+    /// asks for them as `user_scope`, comma-joined (`scope` is its app's
+    /// own, the bot's), and its token endpoint answers the person's grant
+    /// under `authed_user`, `token_type` `user` and its scopes comma-joined,
+    /// beside `ok` and the team (docs.slack.dev, installing-with-oauth,
+    /// oauth.v2.access and using-token-rotation, read 2026-11-29: a refresh
+    /// token, and `expires_in` 43,200, only with rotation on). Valid: read
+    /// only asks for its scopes as `user_scope` and no `scope`; that answer
+    /// is a grant of read only, imported with each scope; read and write's
+    /// is read and write. Invalid: an answer with no `authed_user` (Slack's
+    /// `ok: false`, or its app's token alone), or one with no refresh token
+    /// (rotation off), imports nothing; a row whose parameter is another
+    /// protocol one, or the authorize URL's own, whose joiner is neither a
+    /// space nor a comma, or whose grant field is no field name, is refused.
+    #[test]
+    fn slacks_user_grant_is_asked_and_read_where_slack_puts_it() {
+        let grant = |scopes: &[&str]| Grant { scopes: scopes.iter().map(|s| s.to_string()).collect() };
+        let read = ["channels:history", "channels:read", "search:read"];
+        let access = catalog::Access { read: Some(grant(&read)), write: grant(&["channels:history", "channels:read", "search:read", "chat:write"]) };
+        let o = ConnectionOAuth {
+            authorize: "https://slack.com/oauth/v2/authorize".into(), exchange: "https://slack.com/api/oauth.v2.access".into(), client_id: "1234.5678".into(), access, revoke: None,
+            format: Some(catalog::OAuthFormat { scope_param: "user_scope".into(), scopes_joined: ",".into(), grant_at: Some("authed_user".into()), token_type: Some("user".into()) }),
+        };
+        assert_eq!(check(&o), Ok(()));
+        let query: Vec<(String, String)> = url::Url::parse(&authorize_url(&o, o.access.read.as_ref().unwrap(), "https://platform.example/api/connections/slack/callback", "challenge", "state")).unwrap().query_pairs().into_owned().collect();
+        assert!(query.contains(&("user_scope".into(), "channels:history,channels:read,search:read".into())), "{query:?}");
+        assert!(!query.iter().any(|(k, _)| k == "scope"), "no bot scopes: {query:?}");
+        let answer = |scope: &str| json!({ "ok": true, "app_id": "A0KRD7HC3", "team": { "id": "T9TK3CUKW", "name": "Acme" }, "enterprise": null, "is_enterprise_install": false,
+            "authed_user": { "id": "U1234", "scope": scope, "access_token": "xoxe.xoxp-1-mock", "token_type": "user", "refresh_token": "xoxe-1-mock", "expires_in": 43200 } });
+        let named = scopes_named(&o);
+        let of = |a: &Value, requested: &[String]| answered(&o, a).ok_or(Refused::Invalid).and_then(|g| tokens_of(&g, requested, &named));
+        let read_scopes = &o.access.read.as_ref().unwrap().scopes;
+        let got = of(&answer("channels:history,channels:read,search:read"), read_scopes).expect("Slack's documented answer");
+        assert_eq!((got.access.as_str(), got.refresh.as_str(), got.expires_in), ("xoxe.xoxp-1-mock", "xoxe-1-mock", Some(43200)));
+        assert_eq!(got.import_body("2026-11-29T00:00:00Z", None)["scopes"], json!(read), "Pipes holds each scope Slack granted");
+        assert_eq!((access_of(&o, &got.scopes), missing(read_scopes, &got.scopes)), (Some(ConnectionAccess::Read), vec![]));
+        let wrote = of(&answer("channels:history,channels:read,search:read,chat:write"), &o.access.write.scopes).expect("read and write");
+        assert_eq!(access_of(&o, &wrote.scopes), Some(ConnectionAccess::Write));
+        let refused = json!({ "ok": false, "error": "invalid_code" });
+        let bots = json!({ "ok": true, "access_token": "xoxb-mock", "token_type": "bot", "scope": "chat:write", "refresh_token": "xoxe-1-bot", "expires_in": 43200 });
+        let mut unrotated = answer("channels:history");
+        unrotated["authed_user"].as_object_mut().unwrap().remove("refresh_token");
+        let mut bot_typed = answer("channels:history");
+        bot_typed["authed_user"]["token_type"] = json!("bot");
+        let mut unscoped = answer("channels:history");
+        unscoped["authed_user"].as_object_mut().unwrap().remove("scope");
+        for (why, a) in [("ok: false", refused), ("its app's token alone", bots), ("rotation off: no refresh token", unrotated), ("a token of another type", bot_typed), ("no scope named: never taken for what was asked", unscoped)] {
+            assert_eq!(of(&a, read_scopes).err(), Some(Refused::Invalid), "{why}");
+        }
+        let with = |f: &dyn Fn(&mut ConnectionOAuth)| { let mut o = o.clone(); f(&mut o); check(&o) };
+        fn f(o: &mut ConnectionOAuth) -> &mut catalog::OAuthFormat { o.format.as_mut().unwrap() }
+        assert!(with(&|o| f(o).scope_param = "state".into()).is_err(), "another protocol parameter");
+        assert!(with(&|o| f(o).scope_param = "response_mode".into()).is_err(), "one that changes how the callback comes back");
+        assert!(with(&|o| o.authorize = "https://slack.com/oauth/v2/authorize?user_scope=admin".into()).is_err(), "the authorize URL's own");
+        assert!(with(&|o| f(o).scope_param = "User_scope".into()).is_err(), "no parameter name");
+        assert!(with(&|o| f(o).scopes_joined = "+".into()).is_err(), "neither a space nor a comma");
+        assert!(with(&|o| o.access.read.as_mut().unwrap().scopes[0] = "channels:history,chat:write".into()).is_err(), "a comma in a scope asks for two");
+        assert!(with(&|o| f(o).grant_at = Some("authed user".into())).is_err(), "no field name");
+        assert!(with(&|o| f(o).token_type = Some("User Token".into())).is_err(), "no token type");
+        assert!(with(&|o| { f(o).scope_param = "scope".into(); f(o).grant_at = None; f(o).token_type = None; }).is_ok(), "`scope` itself, comma-joined, the answer itself (Linear's)");
     }
 }
