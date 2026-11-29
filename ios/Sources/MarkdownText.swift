@@ -1,10 +1,11 @@
 import SwiftUI
 
 // A small native renderer for the chat slice: paragraphs, headings, lists,
-// quotes and fenced code. Inline formatting and links are Apple's Markdown.
-// Blocks have positional identities so a growing final block stays in place.
+// quotes, fenced code and pipe tables. Inline formatting and links are
+// Apple's Markdown. Blocks have positional identities so a growing final
+// block stays in place.
 struct MarkdownBlock: Identifiable, Equatable {
-    enum Kind: Equatable { case paragraph, heading, code(String), quote }
+    enum Kind: Equatable { case paragraph, heading, code(String), quote, table(MarkdownTable) }
     let id: Int
     let kind: Kind
     let text: String
@@ -18,8 +19,22 @@ struct MarkdownBlock: Identifiable, Equatable {
             blocks.append(MarkdownBlock(id: blocks.count, kind: kind, text: lines.joined(separator: "\n")))
             lines = []
         }
-        for line in source.components(separatedBy: "\n") {
-            if line.hasPrefix("```") {
+        let all = source.components(separatedBy: "\n")
+        var i = 0
+        while i < all.count {
+            let line = all[i]
+            defer { i += 1 }
+            if code == nil, MarkdownTable.starts(all, at: i) {
+                // its header and separator rows, then its rows: to a blank
+                // line or a line with no pipe (cell/markdown.mjs `tableAt`)
+                append(.paragraph)
+                var rows = [all[i], all[i + 1]]
+                i += 2
+                while i < all.count, all[i].contains("|"), !all[i].trimmingCharacters(in: .whitespaces).isEmpty { rows.append(all[i]); i += 1 }
+                i -= 1
+                lines = rows
+                if let table = MarkdownTable(rows: rows) { append(.table(table)) } else { append(.paragraph) }
+            } else if line.hasPrefix("```") {
                 if let language = code { append(.code(language)); code = nil }
                 else { append(.paragraph); code = String(line.dropFirst(3)) }
             } else if code != nil { lines.append(line) }
@@ -41,6 +56,74 @@ struct MarkdownBlock: Identifiable, Equatable {
         }
         append(code.map(Kind.code) ?? .paragraph)
         return blocks
+    }
+}
+
+/// A pipe table, read as the web's renderer reads one (cell/markdown.mjs
+/// `tableAt`, `cells`, `table`): a row with a pipe over a separator row of
+/// as many cells; an escaped pipe, and a pipe in a code span, are text.
+/// Its columns align as its separator's colons say. Wider than
+/// `columnsMax`, it's no table; with more cells than `cellsMax`, it shows
+/// as its text.
+struct MarkdownTable: Equatable {
+    enum Align: Equatable { case leading, center, trailing }
+    static let columnsMax = 64
+    static let cellsMax = 8192
+    let header: [String]
+    let align: [Align]
+    let rows: [[String]]
+
+    init?(rows lines: [String]) {
+        guard lines.count >= 2 else { return nil }
+        let header = Self.cells(lines[0])
+        guard header.count * (lines.count - 2) <= Self.cellsMax else { return nil }
+        self.header = header
+        align = Self.cells(lines[1]).map { $0.hasSuffix(":") ? ($0.hasPrefix(":") ? .center : .trailing) : .leading }
+        // a cell per column for each row, whatever it holds
+        rows = lines.dropFirst(2).map { line in
+            let cells = Self.cells(line)
+            return (0..<header.count).map { $0 < cells.count ? cells[$0] : "" }
+        }
+    }
+
+    static func starts(_ lines: [String], at i: Int) -> Bool {
+        guard i + 1 < lines.count, lines[i].contains("|"), lines[i + 1].contains("-") else { return false }
+        let separators = cells(lines[i + 1])
+        guard separators.count <= columnsMax, separators.allSatisfy(isSeparator) else { return false }
+        return cells(lines[i]).count == separators.count
+    }
+
+    /// `---`, `:--`, `--:` or `:-:`, at least one dash (markdown.mjs `SEP_CELL`).
+    private static func isSeparator(_ cell: String) -> Bool {
+        var core = Substring(cell)
+        if core.hasPrefix(":") { core = core.dropFirst() }
+        if core.hasSuffix(":") { core = core.dropLast() }
+        return !core.isEmpty && core.allSatisfy { $0 == "-" }
+    }
+
+    static func cells(_ row: String) -> [String] {
+        var row = Substring(row.trimmingCharacters(in: .whitespaces))
+        if row.hasPrefix("|") { row = row.dropFirst() }
+        if row.hasSuffix("|"), !row.hasSuffix("\\|") { row = row.dropLast() }
+        var result: [String] = [], part = "", ticks = 0
+        var index = row.startIndex
+        while index < row.endIndex {
+            let ch = row[index]
+            let next = row.index(after: index)
+            if ch == "\\", next < row.endIndex, row[next] == "|" {
+                part.append("|"); index = row.index(after: next); continue
+            } else if ch == "`" {
+                var count = 1, end = next
+                while end < row.endIndex, row[end] == "`" { count += 1; end = row.index(after: end) }
+                ticks = ticks == count ? 0 : (ticks == 0 ? count : ticks)
+                part += String(repeating: "`", count: count); index = end; continue
+            } else if ch == "|", ticks == 0 {
+                result.append(part.trimmingCharacters(in: .whitespaces)); part = ""
+            } else { part.append(ch) }
+            index = next
+        }
+        result.append(part.trimmingCharacters(in: .whitespaces))
+        return result
     }
 }
 
@@ -70,14 +153,77 @@ struct MarkdownText: View {
                     }.fixedSize(horizontal: false, vertical: true)
                 case .paragraph:
                     inline(block.text).font(.body).lineSpacing(5)
+                case .table(let table):
+                    TableView(table: table, cell: Self.spans)
                 }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
     private func inline(_ source: String) -> some View {
+        Self.spans(source).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+    }
+    /// Its inline formatting and links.
+    static func spans(_ source: String) -> Text {
         Text(MessageLinks.linked((try? AttributedString(markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(source)))
-            .textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+/// A table in a reply: its header in bold over its rows, lines between them, on
+/// a surface of its own; wider than the reply, it scrolls sideways, each
+/// column wrapping at a reading width. Digits line up in columns.
+private struct TableView: View {
+    let table: MarkdownTable
+    let cell: (String) -> Text
+    /// A column's widest, past which its cells wrap.
+    @ScaledMetric(relativeTo: .callout) private var columnMax = 240
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+                GridRow {
+                    ForEach(Array(table.header.enumerated()), id: \.offset) { column, text in
+                        item(text, column).font(.callout.weight(.semibold)).gridColumnAlignment(alignment(column))
+                    }
+                }
+                // the header's line a little heavier than the rows'
+                Rectangle().fill(Color.primary.opacity(0.18)).frame(height: 1)
+                ForEach(Array(table.rows.enumerated()), id: \.offset) { index, row in
+                    if index > 0 { Divider() }
+                    GridRow {
+                        ForEach(Array(row.enumerated()), id: \.offset) { column, text in item(text, column).font(.callout) }
+                    }
+                }
+            }
+            .background(FragmentStyle.surface, in: RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5))
+            .clipShape(RoundedRectangle(cornerRadius: 14))
+        }
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        .textSelection(.enabled)
+        .accessibilityIdentifier("markdownTable")
+    }
+
+    private func item(_ text: String, _ column: Int) -> some View {
+        cell(text).monospacedDigit()
+            .multilineTextAlignment(textAlignment(column))
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: columnMax, alignment: Alignment(horizontal: alignment(column), vertical: .center))
+            .padding(.horizontal, 14).padding(.vertical, 10)
+    }
+    private func alignment(_ column: Int) -> HorizontalAlignment {
+        switch column < table.align.count ? table.align[column] : .leading {
+        case .leading: .leading
+        case .center: .center
+        case .trailing: .trailing
+        }
+    }
+    private func textAlignment(_ column: Int) -> TextAlignment {
+        switch column < table.align.count ? table.align[column] : .leading {
+        case .leading: .leading
+        case .center: .center
+        case .trailing: .trailing
+        }
     }
 }
 
