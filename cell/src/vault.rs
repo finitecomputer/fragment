@@ -347,10 +347,6 @@ pub(crate) async fn route(env: &Env, signed: &Signed, method: Method, rest: &[&s
 #[derive(Serialize, Deserialize)]
 struct Asked(String, String, Option<String>, AskSecret);
 
-/// `vault/asked/<id>`'s body: the agent reading its own ask. A tuple.
-#[derive(Serialize, Deserialize)]
-struct AskedBy(String);
-
 /// An ask's id: 32 lower-case hex, refused (404) before any route is
 /// built from it.
 fn ask_id(id: &str) -> CellResult<&str> {
@@ -398,13 +394,15 @@ async fn asks(env: &Env, signed: &Signed, method: Method, rest: &[&str], body: &
         (Method::Post, []) => {
             let (owner, fragment, title, picture) = asker(env, signed, true).await?;
             let ask: AskSecret = crate::json_body(body)?;
-            let made = crate::routed::ask_bytes(env, "VAULT", &owner, "vault/ask", &Asked(fragment, title, picture, ask)).await?;
+            let body = serde_json::to_string(&Asked(fragment, title, picture, ask)).map_err(|e| CellError::host(e.to_string()))?;
+            let made = crate::routed::object_answer(env, "VAULT", &owner, "vault/ask", body).await?;
             tell(env, &owner).await;
             made
         }
         (Method::Get, [id]) => {
             let (owner, fragment, ..) = asker(env, signed, false).await?;
-            crate::routed::ask_bytes(env, "VAULT", &owner, &format!("vault/asked/{}", ask_id(id)?), &AskedBy(fragment)).await?
+            let body = serde_json::to_string(&fragment).map_err(|e| CellError::host(e.to_string()))?;
+            crate::routed::object_answer(env, "VAULT", &owner, &format!("vault/asked/{}", ask_id(id)?), body).await?
         }
         (Method::Post, [id, verb @ ..]) if verb.is_empty() || verb == ["decline"] => {
             if signed.identity.kind != IdentityKind::Person {
@@ -414,10 +412,10 @@ async fn asks(env: &Env, signed: &Signed, method: Method, rest: &[&str], body: &
             let id = ask_id(id)?;
             let ended = match verb.is_empty() {
                 true => {
-                    let a: AnswerAsk = crate::json_body(body)?;
-                    crate::routed::ask_bytes(env, "VAULT", person, &format!("vault/answer/{id}"), &a).await?
+                    let raw: Box<RawValue> = crate::json_body(body)?;
+                    ask(env, person, &format!("vault/answer/{id}"), Some(&raw)).await?
                 }
-                false => crate::routed::ask_bytes(env, "VAULT", person, &format!("vault/decline/{id}"), &()).await?,
+                false => ask(env, person, &format!("vault/decline/{id}"), None).await?,
             };
             tell(env, person).await;
             ended
@@ -508,10 +506,7 @@ impl VaultCell {
             ["vault", "delete", name] => self.delete(name)?,
             ["vault", "names"] => self.names(&crate::json_body(&req.bytes().await?)?)?,
             ["vault", "ask"] => self.ask(crate::json_body(&req.bytes().await?)?)?,
-            ["vault", "asked", id] => {
-                let AskedBy(agent) = crate::json_body(&req.bytes().await?)?;
-                self.asked(id, &agent)?
-            }
+            ["vault", "asked", id] => self.asked(id, &crate::json_body::<String>(&req.bytes().await?)?)?,
             ["vault", "answer", id] => self.answer(id, crate::json_body(&req.bytes().await?)?).await?,
             ["vault", "decline", id] => self.decline(id)?,
             ["vault", "notices"] => self.notices(true)?,
