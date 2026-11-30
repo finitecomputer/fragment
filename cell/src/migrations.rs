@@ -36,7 +36,7 @@ use fragment_proto::migrations::{
     PARTS_MAX, PART_MAX_BYTES, ROSTER_AGENTS_MAX, ROSTER_PEOPLE_MAX, SecretKind, STAGE_FORMAT, STAGE_MANIFEST, STAGE_ZIP, TEXT_MAX_BYTES,
 };
 use fragment_proto::notice::NoticeList;
-use fragment_proto::{limits, ErrorCode, IdentityKind};
+use fragment_proto::{limits, ErrorCode, IdentityKind, Reason};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use serde_json::{json, Value};
@@ -258,8 +258,10 @@ async fn comp(env: &Env, person: &str, subject: &str) -> CellResult<()> {
     let email = profiles.profiles.get(person).and_then(|p| p.email.clone()).ok_or_else(|| CellError::host(format!("{person} has no email to comp")))?;
     let comp = fragment_proto::org::CompSeat { email, kind: fragment_proto::org::SeatKind::Seat, org: None, until_ms: None };
     match crate::ask_registry(env, &crate::registry::orgs::CompSeatCall { by: NAME.into(), comp }).await.map(|_| ()) {
-        // a seat of theirs already (paid, or another kind): theirs, as it is
-        Err(e) if matches!(e.code, ErrorCode::Conflict | ErrorCode::AlreadyExists) => console_log!("migrations.comp: {person} holds a seat: {}", e.message),
+        // a seat of theirs already (paid, or another kind): theirs, as it
+        // is. Any other refusal is no seat: told nothing, the next visit
+        // tries again
+        Err(e) if e.reason == Some(Reason::HoldsSeat) => console_log!("migrations.comp: {person} holds a seat: {}", e.message),
         r => {
             r?;
         }

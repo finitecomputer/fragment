@@ -31,6 +31,13 @@ const price = (micros) => (micros / 1_000_000).toLocaleString(undefined, { style
 const CLOSED = "Finite isn't open for new seats yet.";
 const BY_INVOICE = "Paid by invoice";
 
+/**
+ * Whether an org offers them a seat (`mine.offered`): then the offer is
+ * their way in, and nothing sells them one beside it (a card paid by
+ * mistake could not accept it after: `pays`).
+ */
+const seatOffered = (mine) => mine.offered.some((o) => o.kind);
+
 /** What a seat gives a guest, at its price (`offer`: `GET /api/seat`'s; null, nothing sold). */
 export function seatGives(offer) {
   if (!offer) return CLOSED;
@@ -200,7 +207,8 @@ export function returnSaid(back) {
  * which opens on it, filled in), its own step, whose Continue goes there
  * too. What Checkout or a code refuses is said in the step that asked,
  * then what more credit costs. What an org offers them comes first, to
- * accept (then on to their first run, at `/`) or decline. Someone in an
+ * accept (then on to their first run, at `/`) or decline; a seat offered
+ * is shown alone, with no seat to buy or trial beside it. Someone in an
  * org whose admins give its seats is told so instead of the seat. Answers
  * the card's steps, the seat's first.
  */
@@ -217,6 +225,7 @@ export function seatOffer(helpers, mine, trial, top) {
     const boxes = offers(mine, async () => location.assign("/"));
     for (const box of boxes) box.classList.add("ticket");
     seat.append(el("h2", null, "Offered to you"), ...boxes);
+    if (seatOffered(mine)) return [seat];
   }
   const { offer } = mine;
   if (!offer) {
@@ -409,13 +418,15 @@ export async function billingSections(helpers, ledger, mine, back) {
   } else if (mine.guest) {
     // paid by invoice, no card buys theirs: its admin gives themselves one
     const invoiced = mine.invoiced && mine.admin;
-    const gives = invoiced ? `Your org pays Finite by invoice: add a seat for yourself under its seats.` : seatGives(offer);
-    billing.append(el("p", "muted", `You are a guest: you see and edit what is shared with you. ${gives}`));
-    // the seats and a trial code are the welcome's, as a new person's are;
-    // or the account a seat of theirs waits under (who is signed in, said)
+    const offered = seatOffered(mine);
+    const gives = invoiced ? ` Your org pays Finite by invoice: add a seat for yourself under its seats.` : offered ? "" : ` ${seatGives(offer)}`;
+    billing.append(el("p", "muted", `You are a guest: you see and edit what is shared with you.${gives}`));
+    // the seats and a trial code are the welcome's, as a new person's are
+    // (none beside a seat offered: it is theirs to accept, below); or the
+    // account a seat of theirs waits under (who is signed in, said)
     const get = el("a", "quiet", "Get a seat");
     get.href = "/welcome";
-    const ways = actionLine("Seat", ...(offer && !invoiced ? [get] : []), h.switchForm("/settings"));
+    const ways = actionLine("Seat", ...(offer && !invoiced && !offered ? [get] : []), h.switchForm("/settings"));
     ways.classList.add("settings-stack");
     billing.append(h.noSeatSaid(), ways);
   } else {
@@ -434,8 +445,10 @@ export async function billingSections(helpers, ledger, mine, back) {
       billing.append(actionLine("Subscription", buy));
     }
   }
-  // what orgs offer them: theirs to accept (a move, from an org they are in) or decline
-  for (const box of offers(mine, () => h.reopen())) billing.append(box);
+  // what orgs offer them: theirs to accept (a move, from an org they are in)
+  // or decline. A guest it seats goes home, where their first agent is
+  // made, as the welcome's accept does; any other answer redraws here
+  for (const box of offers(mine, (now) => (mine.guest && now?.seat ? location.assign("/") : h.reopen()))) billing.append(box);
   // credit is a seat's (or a plan the deployment gives): a guest pays for
   // nothing, so has none to show
   if (ledger && !mine.guest) {
