@@ -31,6 +31,7 @@ use serde::Serialize;
 use super::calls::{By, Call};
 use super::offers::Yes;
 use super::orgs::{fresh_id, not_found, MemberRow, MEMBER_COLUMNS};
+use super::seat_log;
 use super::*;
 
 /// Orgs one run of the alarm reconciles.
@@ -427,7 +428,8 @@ impl RegistryCell {
             (Some(at), Some(last)) => Some(at.max(last)),
             (at, last) => at.or(last),
         };
-        self.exec(
+        self.seat_exec(
+            org,
             "UPDATE orgs SET customer = ?, subscription = ?, status = ?, items = ?, period_end = ?, trial_end = ?, cancel_at_end = ?, event_at = ?, synced_at = ? WHERE id = ?",
             vec![
                 s.customer.as_str().into(),
@@ -490,6 +492,7 @@ impl RegistryCell {
     }
 
     fn apply_subscription(&self, b: ApplySubscription) -> CellResult<Applied> {
+        seat_log::by(seat_log::By::Stripe, seat_log::STRIPE)?;
         let orphan = org::valid_org_id(&b.org) && self.org_row(&b.org)?.is_none();
         let applied = self.apply_subscription_copy(&b.org, &b.subscription, b.at)?;
         // a card's an org paid by invoice refused (a Checkout opened before
@@ -507,6 +510,8 @@ impl RegistryCell {
     /// another subscription pays already) seats no one, and its
     /// subscription is canceled at once.
     fn apply_checkout(&self, b: ApplyCheckout) -> CellResult<Applied> {
+        // the buyer's own yes: Stripe's copy of what they bought comes with it
+        seat_log::by(seat_log::By::Person, &b.person)?;
         if self.count("SELECT COUNT(*) AS n FROM checkouts WHERE session = ?", vec![b.session.as_str().into()])? > 0 {
             return Ok(Applied { applied: false, orphan: false });
         }
@@ -569,7 +574,7 @@ impl RegistryCell {
                 // their seat is the kind bought (a lapsed paid one of theirs,
                 // or none), unless they came to hold a comped one meanwhile
                 if m.comped == 0 {
-                    self.exec("UPDATE org_members SET seat = ?, comped = 0 WHERE id = ?", vec![b.kind.as_str().into(), m.id.as_str().into()])?;
+                    self.seat_exec(&b.org, "UPDATE org_members SET seat = ?, comped = 0 WHERE id = ?", vec![b.kind.as_str().into(), m.id.as_str().into()])?;
                     self.queue_sync(&b.person)?;
                     self.queue_quantities(&b.org)?;
                 }
@@ -605,13 +610,19 @@ impl RegistryCell {
         for d in due {
             let fetched = stripe.get::<fragment_core::stripe::Subscription>(&format!("/v1/subscriptions/{}", d.subscription)).await;
             let copy = fetched.and_then(|s| s.snapshot().map_err(CellError::host)).map(SubscriptionCopy::from);
-            match copy.and_then(|c| self.apply_subscription_copy(&d.id, &c, None)) {
-                Ok(_) => {}
-                Err(e) => {
-                    console_error!("{}", json!({ "reconcile": d.id, "failed": e.message }));
-                    // tried again at the next run, not at once
-                    self.exec("UPDATE orgs SET synced_at = ? WHERE id = ?", vec![SqlStorageValue::Integer(js::now_ms() - RECONCILE_EVERY_MS + 3600 * 1000), d.id.as_str().into()])?;
-                }
+            let applied = copy.and_then(|c| {
+                self.seats_changed(|| {
+                    seat_log::by(seat_log::By::Stripe, seat_log::STRIPE)?;
+                    self.apply_subscription_copy(&d.id, &c, None)
+                })
+            });
+            if let Err(e) = applied {
+                console_error!("{}", json!({ "reconcile": d.id, "failed": e.message }));
+                // tried again at the next run, not at once
+                self.seats_changed(|| {
+                    seat_log::by(seat_log::By::System, seat_log::SYSTEM)?;
+                    self.seat_exec(&d.id, "UPDATE orgs SET synced_at = ? WHERE id = ?", vec![SqlStorageValue::Integer(js::now_ms() - RECONCILE_EVERY_MS + 3600 * 1000), d.id.as_str().into()])
+                })?;
             }
         }
         Ok(())
@@ -631,7 +642,7 @@ impl RegistryCell {
     }
 
     async fn armed_billing<T>(&self, change: impl FnOnce() -> CellResult<T>) -> CellResult<T> {
-        let answer = change()?;
+        let answer = self.seats_changed(change)?;
         self.arm_syncs().await?;
         self.arm_quantities().await?;
         self.arm_reconcile().await?;

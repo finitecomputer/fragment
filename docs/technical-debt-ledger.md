@@ -25,6 +25,24 @@ unfinished design, not debt.
   repos no live fragment names (FIN-540), and `repo_goes` takes every
   deleted life's repo.
 
+## Seats held before their history began have no entry
+
+- **Shortcut:** an org's seat history (docs/billing.md, "Seat history")
+  begins with its release. A seat held before it has no entry until it
+  changes; its first entry's `from` then says what it was, since its row
+  was made (`since`, the row's `added_at`). Until then, a reader of the
+  seats held (a month's statement, FIN-855) counts a seat row with no
+  entry as held as it is since its `added_at`, and says so.
+- **Why:** writing an entry for every seat held at once is a pass over
+  every org's seats, a schema step or an alarm's batches, for a few orgs
+  that a statement can read from their rows for a month or two.
+- **Risk:** an offer accepted before the history began counts from when
+  it was offered, not accepted (its row's `added_at`); a seat removed
+  before it began is not counted at all, as nothing kept it.
+- **Delete when:** no seat row is left without an entry (each changed
+  since, or a carry pass wrote one), and no statement reads a month
+  before the history began.
+
 ## No mail without Email Sending
 
 - **Shortcut:** the platform's mail (invites, a key added, an org's seat,
