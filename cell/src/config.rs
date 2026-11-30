@@ -209,7 +209,8 @@ pub struct Config {
     /// deployed after its own restarts onto it (fragment_core::release
     /// `restarts`). A Worker variable, as the release is.
     pub deployed_at: Option<u64>,
-    /// `FRAGMENT_PROVIDERS`: the provider catalog (`fragment_core::catalog`),
+    /// `FRAGMENT_PROVIDERS` (and its parts after it, `providers`): the
+    /// provider catalog (`fragment_core::catalog`),
     /// every credential a computer's guest may use: the WorkOS Pipes
     /// connections, the operator's keys (each bound as
     /// `secrets_store::operator_key` names it, and each priced, which is the
@@ -246,10 +247,15 @@ fn var(env: &Env, name: &str) -> Option<String> {
     env.var(name).ok().map(|v| v.to_string().trim().to_string()).filter(|s| !s.is_empty())
 }
 
-/// The provider catalog (`FRAGMENT_PROVIDERS`): a deployment whose is
-/// malformed is refused at its first request (the deploy checks it first).
+/// The provider catalog (`FRAGMENT_PROVIDERS`, then `FRAGMENT_PROVIDERS_2`
+/// and on, while there is a next: `catalog::part_var`): a deployment whose
+/// is malformed is refused at its first request (the deploy checks it
+/// first). None by default.
 fn providers(env: &Env) -> fragment_core::catalog::Catalog {
-    var(env, "FRAGMENT_PROVIDERS").map(|v| fragment_core::catalog::Catalog::parse(&v).unwrap_or_else(|e| panic!("FRAGMENT_PROVIDERS: {e}"))).unwrap_or_default()
+    use fragment_core::catalog::{part_var, Catalog, PROVIDERS_MAX};
+    // a part holds one row at least
+    let parts: Vec<String> = (1..=PROVIDERS_MAX).map_while(|n| var(env, &part_var(n))).collect();
+    Catalog::parse_parts(parts.iter().map(String::as_str)).unwrap_or_else(|e| panic!("FRAGMENT_PROVIDERS: {e}"))
 }
 
 /// Where this fleet runs, as its levers see it (`levers::fleet_of`): its
