@@ -59,25 +59,14 @@ pub(super) const STRIPE: &str = "stripe";
 pub(super) const SYSTEM: &str = "system";
 
 /// Runs `f`, a change to seats, then logs every seat it changed; one that
-/// fails logs nothing (its transaction rolls back: `seats_changed`). Inside
-/// another change it is that change's: the outermost logs.
-pub(super) fn changed<T>(sql: &SqlStorage, f: impl FnOnce() -> CellResult<T>) -> CellResult<T> {
-    let outermost = OPEN.with(|o| {
-        let mut o = o.borrow_mut();
-        let outermost = o.is_none();
-        if outermost {
-            *o = Some(Open::default());
-        }
-        outermost
-    });
-    if !outermost {
-        return f();
-    }
-    let answer = f();
+/// fails logs nothing (its transaction rolls back: `seats_changed`).
+fn changed(sql: &SqlStorage, f: Box<dyn FnOnce() -> CellResult<()> + '_>) -> CellResult<()> {
+    let opened = OPEN.with(|o| o.borrow_mut().replace(Open::default()));
+    assert!(opened.is_none(), "a change opens inside no other: seats_changed runs one inside another as its own");
+    let done = f();
     let open = OPEN.with(|o| o.borrow_mut().take()).expect("a change is open until it ends");
-    let answer = answer?;
-    log(sql, open)?;
-    Ok(answer)
+    done?;
+    log(sql, open)
 }
 
 /// Names who makes the change open now: once (the same again is no
@@ -253,17 +242,28 @@ fn log(sql: &SqlStorage, open: Open) -> CellResult<()> {
 impl super::RegistryCell {
     /// A change to seats, logged (`changed`), in one transaction: one that
     /// fails, or whose log fails, leaves nothing of it. Inside another
-    /// change, that change's transaction is this one's.
-    pub(super) fn seats_changed<T: 'static>(&self, f: impl FnOnce() -> CellResult<T>) -> CellResult<T> {
-        let sql = self.state.storage().sql();
+    /// change, that change's transaction and log are this one's.
+    pub(super) fn seats_changed<T>(&self, f: impl FnOnce() -> CellResult<T>) -> CellResult<T> {
         if OPEN.with(|o| o.borrow().is_some()) {
             return f();
         }
-        let f: Box<dyn FnOnce() -> CellResult<T> + '_> = Box::new(f);
+        let mut answer = None;
+        self.transacted(Box::new(|| {
+            answer = Some(f()?);
+            Ok(())
+        }))?;
+        Ok(answer.expect("a change done has its answer"))
+    }
+
+    /// `f` and its log in one `transactionSync`: one code path for every
+    /// change, whatever it answers.
+    fn transacted(&self, f: Box<dyn FnOnce() -> CellResult<()> + '_>) -> CellResult<()> {
+        let sql = self.state.storage().sql();
         // SAFETY: `transaction_sync` runs its callback synchronously, before
         // it returns, and drops it then: nothing `f` borrows (this object,
-        // the call's body) is used past this call, which outlives them all.
-        let f: Box<dyn FnOnce() -> CellResult<T> + 'static> = unsafe { std::mem::transmute(f) };
+        // the call's body, its answer's slot) is used past this call, which
+        // they all outlive.
+        let f: Box<dyn FnOnce() -> CellResult<()> + 'static> = unsafe { std::mem::transmute(f) };
         js::transaction_sync(&self.raw, move || changed(&sql, f))
     }
 

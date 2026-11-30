@@ -641,7 +641,7 @@ impl RegistryCell {
         })
     }
 
-    async fn armed_billing<T: 'static>(&self, change: impl FnOnce() -> CellResult<T>) -> CellResult<T> {
+    async fn armed_billing<T>(&self, change: impl FnOnce() -> CellResult<T>) -> CellResult<T> {
         let answer = self.seats_changed(change)?;
         self.arm_syncs().await?;
         self.arm_quantities().await?;
