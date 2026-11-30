@@ -10245,30 +10245,32 @@ fn add_agent_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session:
 /// stay readable however many buttons it has: at a desktop's width the
 /// buttons go under them once they don't fit beside them, never squeezing
 /// them to a letter a line (preview, 2026-11-30: three agents' buttons
-/// did); on a phone they stack under them. Every button stays in the row.
+/// did); on a phone they stack under them. Every button stays in the row,
+/// under its words.
 fn screens_row_ui(s: &mut Suite, b: &mut Browser, page: &Page, shots: &std::path::Path) -> Result<()> {
     let wait = std::time::Duration::from_secs(30);
     b.viewport(page, 1280, 900, false)?;
     b.click(page, "#settings")?;
     // the row: the buttons it shows, its words' width and lines, and
-    // whether each button is inside it
+    // whether each button is inside it and under its words
     let measure = "(() => { const shown = [...document.querySelectorAll('#settings-page [data-screen-for]')].filter((n) => n.checkVisibility()); \
         const row = shown[0]?.closest('.settings-line'); const sub = row?.querySelector('.settings-sub'); if (!sub) return null; \
         const r = row.getBoundingClientRect(), w = sub.getBoundingClientRect(); \
         return { width: innerWidth, buttons: shown.length, words: Math.round(w.width), lines: Math.round(w.height / parseFloat(getComputedStyle(sub).lineHeight)), \
-          inside: shown.every((n) => { const x = n.getBoundingClientRect(); return x.left >= r.left - 1 && x.right <= r.right + 1 && x.top >= r.top - 1 && x.bottom <= r.bottom + 1; }) }; })()";
+          inside: shown.every((n) => { const x = n.getBoundingClientRect(); return x.left >= r.left - 1 && x.right <= r.right + 1 && x.top >= r.top - 1 && x.bottom <= r.bottom + 1; }), \
+          under: shown.every((n) => n.getBoundingClientRect().top >= w.bottom) }; })()";
     let mut seen = vec![];
     let mut readable = true;
     for (width, height, mobile) in [(1280, 900, false), (390, 844, true)] {
         b.viewport(page, width, height, mobile)?;
-        readable &= b.until(page, &format!("(() => {{ const m = {measure}; return !!m && m.width === {width} && m.buttons === 3 && m.words >= 150 && m.lines <= 3 && m.inside; }})()"), wait);
+        readable &= b.until(page, &format!("(() => {{ const m = {measure}; return !!m && m.width === {width} && m.buttons === 3 && m.words >= 150 && m.lines <= 3 && m.inside && m.under; }})()"), wait);
         seen.push(b.eval(page, measure)?);
         b.eval(page, "(document.querySelector('#settings-page [data-screen-for]')?.closest('.settings-line')?.scrollIntoView({ block: 'center' }), true)")?;
         let _ = b.screenshot(page, &shots.join(format!("settings-screens-{width}.png")));
     }
     b.viewport(page, 1280, 900, false)?;
     s.ok(
-        "Settings' Screens row with three agents' buttons keeps its words readable, at least 150 px wide in at most three lines, at a desktop's width and a phone's, every button inside the row",
+        "Settings' Screens row with three agents' buttons keeps its words readable, at least 150 px wide in at most three lines, at a desktop's width and a phone's, every button inside the row and under its words",
         readable,
         json!(seen),
     );
