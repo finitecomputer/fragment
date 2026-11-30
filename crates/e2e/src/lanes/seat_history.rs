@@ -297,11 +297,11 @@ fn admin_view(s: &mut Suite, api: &Api, session: &str, name: &str, entries: usiz
     };
     let wait = Duration::from_secs(15);
     b.set_cookie(&format!("{}/", api.base), "fragment_session", session)?;
-    let page = b.open(&format!("{}/admin", api.base))?;
-    // its script is running once it says who is signed in: then its tabs answer
-    let ready = b.until(&page, "document.getElementById('me')?.textContent === 'operator@e2e.test'", wait);
-    s.ok("the operator's admin page opens", ready, b.eval(&page, "document.body.innerText.slice(0, 200)")?);
-    b.click(&page, "#tabs button[data-tab=orgs]")?;
+    // on its orgs tab, not its glance: the glance's read of the logs is the
+    // admin sections' to count, and is kept a minute once read
+    let page = b.open(&format!("{}/admin#orgs", api.base))?;
+    let ready = b.until(&page, "document.getElementById('me')?.textContent === 'operator@e2e.test' && !document.getElementById('orgs').hidden", wait);
+    s.ok("the operator's admin page opens on its orgs", ready, b.eval(&page, "document.body.innerText.slice(0, 200)")?);
     // the orgs are listed a page at a time, by id: More until it is there
     let listed = b.until(
         &page,
