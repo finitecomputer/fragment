@@ -40,10 +40,15 @@
 //! path a run writes is checked first against every other, and against
 //! what the notes keep: a file named as another's part never takes it.
 //!
-//! **One storage fragment holds at most `STORE_FILES_MAX` files**, what a
-//! person's export takes of one. A home with more is kept in several: a run
-//! stops before the first note past it and says what is left, for another
-//! (`--store` again, naming the next).
+//! **One storage fragment holds at most `STORE_FILES_MAX` files and
+//! `STORE_BYTES_MAX` bytes**, what a person's export takes of one (FIN-869:
+//! past either, the whole export fails). What it holds is counted as the
+//! export counts it, a blob at its own size (`export_sizes`), whoever wrote
+//! it. A home with more is kept in several: a run stops before the first
+//! note past either and says what is left, for another (`--store` again,
+//! naming the next). A file alone past it is refused before anything is
+//! written, as a name too long is: a note names one fragment, so a file is
+//! never split across two.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -71,6 +76,19 @@ pub const NOTE_BYTES_MAX: u64 = fragment_core::computer::ROOM_TOLD_MAX / 3;
 /// takes of one fragment, less room for its own (manifest, and the like).
 pub const STORE_FILES_MAX: usize = fragment_core::export::limits::FILES_MAX - STORE_ROOM;
 const STORE_ROOM: usize = 16;
+/// The bytes one storage fragment holds, at most (FIN-869): what a
+/// person's export takes of one fragment's part (`FRAGMENT_MAX_BYTES`;
+/// past it the whole export fails, every time), less room for its own:
+/// each file's header and padding in the archive (`ENTRY_ROOM` at most),
+/// and its manifest, meta and the like. Counted as the export counts
+/// them: a blob at its own size, never its pointer's (`export_sizes`).
+pub const STORE_BYTES_MAX: u64 = fragment_core::export::limits::FRAGMENT_MAX_BYTES - STORE_BYTES_ROOM;
+const STORE_BYTES_ROOM: u64 = fragment_core::export::limits::GIB;
+/// One file's header and padding in the archive, at most: a pax header,
+/// its record and the file's own (a path past ustar's), three blocks, and
+/// its last block's padding (`a_storage_fragment_at_its_most_is_within_the_exports`).
+const ENTRY_ROOM: u64 = 4 * fragment_core::export::BLOCK as u64;
+const _: () = assert!(fragment_core::export::limits::FILES_MAX as u64 * ENTRY_ROOM <= STORE_BYTES_ROOM / 8, "every file's header and padding is a small part of the room");
 /// Copies on the platform at once.
 const COPIES_AT_ONCE: usize = 4;
 /// The parts of a group read or copied before they are committed, at most:
@@ -78,6 +96,7 @@ const COPIES_AT_ONCE: usize = 4;
 const WINDOW: usize = 16;
 const _: () = assert!(NOTE_FILES_MAX as u64 <= offload::PARTS_MAX && STORE_FILES_MAX as u64 <= offload::PARTS_MAX, "a note a store writes is one offload reads");
 const _: () = assert!(NOTE_BYTES_MAX > 0 && NOTE_BYTES_MAX < fragment_core::computer::ROOM_TOLD_MAX, "a note comes back where there is room");
+const _: () = assert!(NOTE_BYTES_MAX < STORE_BYTES_MAX, "a folder's note fits one storage fragment: only a file alone can be past it");
 
 /// Where a file too deep for its own place is kept (FIN-755): under
 /// `<root>/.long/`, in a folder named by its path's sha256 (the first
@@ -100,6 +119,29 @@ fn fits(root: &str, path: &str) -> bool {
 
 fn coded(code: Code, msg: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(CodedError { code, msg: msg.into() })
+}
+
+/// What `into` holds as a person's export counts it (FIN-869): each of its
+/// own files at main, by path, at its size (a blob's, never its pointer's),
+/// as the platform lists them (`GET /api/f/{name}/files`, the listing the
+/// export reads). Its pin is refreshed first, so the listing is of main at
+/// `head`; one of another (a writer between, or a pin behind) is refused,
+/// never guessed at.
+pub(crate) fn export_sizes(c: &Client, into: &str, head: Option<&str>) -> Result<HashMap<String, u64>> {
+    c.call_as::<serde_json::Value>(c.post_json(&format!("/api/f/{into}/refresh"), &fragment_proto::Refresh { moved: Some(MAIN.to_string()) })?)?;
+    let listed: serde_json::Value = c.call_as(c.get(&format!("/api/f/{into}/files"))?)?;
+    if listed["ref"].as_str() != head {
+        bail!(coded(Code::Conflict, format!("{into}'s files changed as they were counted (another writer, or the platform behind): nothing was written. Run this again")));
+    }
+    let files = listed["files"].as_array().ok_or_else(|| anyhow!("{into}'s files listed no files"))?;
+    files
+        .iter()
+        .filter(|f| f["release"] != true)
+        .map(|f| match (f["path"].as_str(), f["size"].as_u64()) {
+            (Some(path), Some(size)) => Ok((path.to_string(), size)),
+            _ => Err(anyhow!("{into}'s files listed one without its path and size: {f}")),
+        })
+        .collect()
 }
 
 /// What `keep` did, and what it leaves for another storage fragment.
@@ -309,12 +351,13 @@ enum Kept {
 /// Keeps `keep` (every file of `src` not brought otherwise) in the storage
 /// fragment `into`, with a note for each group under `notes`.
 pub fn keep(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &Path) -> Result<Stored> {
-    keep_within(c, src, keep, into, notes, STORE_FILES_MAX)
+    keep_within(c, src, keep, into, notes, STORE_FILES_MAX, STORE_BYTES_MAX)
 }
 
-/// `keep`, a storage fragment holding at most `files_max` files.
-fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &Path, files_max: usize) -> Result<Stored> {
-    assert!(files_max <= STORE_FILES_MAX, "a storage fragment holds what an export takes");
+/// `keep`, a storage fragment holding at most `files_max` files and
+/// `bytes_max` bytes.
+fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &Path, files_max: usize, bytes_max: u64) -> Result<Stored> {
+    assert!(files_max <= STORE_FILES_MAX && bytes_max <= STORE_BYTES_MAX, "a storage fragment holds what an export takes");
     if src.kind() == "folder" {
         bail!(coded(Code::InvalidUsage, "--store keeps a zip's or a stage's files, whose CRC-32 each note names: zip the folder first"));
     }
@@ -394,6 +437,9 @@ fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &
         None => HashMap::new(),
     };
     let had_manifest = there.contains_key("fragment.json");
+    // what it holds as its person's export counts it, by path, and in all
+    let mut sizes = export_sizes(c, &into, head.as_deref())?;
+    let mut bytes_held: u64 = sizes.values().sum();
     let mut done = Stored { fragment: into.clone(), notes: notes.display().to_string(), files: 0, bytes: 0, notes_written: 0, already, already_bytes, more: None };
     let groups = groups(todo, part_bytes, &root);
     let records: Vec<Record> = groups
@@ -420,6 +466,12 @@ fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &
                 }
             }
         }
+        // a note names one fragment, so a group past what one holds (a
+        // file alone: a folder's note is far within) is never split
+        let bytes = g.files.iter().map(|k| k.size).sum::<u64>();
+        if bytes > bytes_max {
+            bail!(coded(Code::TooLarge, format!("{} is {}, more than one storage fragment holds ({}, what a person's export takes of one fragment): it cannot be kept. Nothing was written", g.key, size(bytes), size(bytes_max))));
+        }
     }
     let total = groups.len();
     for (n, (g, r)) in groups.iter().zip(&records).enumerate() {
@@ -433,7 +485,11 @@ fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &
         if new > files_max {
             bail!(coded(Code::TooLarge, format!("{} is {new} parts, more than a storage fragment holds ({files_max}): it is not kept", g.key)));
         }
-        if there.len() + new > files_max {
+        // its bytes once kept: each part's, in place of what its path holds
+        // now (a run cut off wrote some), each path once
+        let replaced: u64 = parts.iter().filter_map(|p| sizes.get(&p.3)).sum();
+        let bytes_after = bytes_held - replaced + parts.iter().map(|p| p.4).sum::<u64>();
+        if there.len() + new > files_max || bytes_after > bytes_max {
             let rest = &groups[n..];
             done.more = Some(More { files: rest.iter().map(|g| g.files.len()).sum(), bytes: rest.iter().flat_map(|g| &g.files).map(|k| k.size).sum() });
             break;
@@ -488,6 +544,8 @@ fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &
                 }
             }
         }
+        sizes.extend(kept.iter().map(|(path, len, _)| (path.clone(), *len)));
+        bytes_held = bytes_after;
         let note = g.note(&notes);
         let dir = note.parent().expect("a note has a folder");
         std::fs::create_dir_all(dir).with_context(|| format!("making {}", dir.display()))?;
@@ -733,20 +791,110 @@ mod tests {
         let s = setup(&files);
         let rest: Vec<String> = s.src.entries().iter().map(|e| e.path.clone()).filter(|p| !p.starts_with("work/notes")).collect();
         // its own self (2 parts) fits; its work (8 parts) does not, beside it
-        let first = keep_within(&s.c, &s.src, rest.clone(), STORE, &s.notes, 8).unwrap();
+        let first = keep_within(&s.c, &s.src, rest.clone(), STORE, &s.notes, 8, STORE_BYTES_MAX).unwrap();
         let more = first.more.expect("it is full");
         assert!(first.files > 0 && s.mock.paths(STORE, "main").len() <= 8, "{first:?}");
         // a group no storage fragment could hold is refused, never put off
         s.mock.seed_repo("old-storage-3--f6g7", &[]);
-        let e = keep_within(&s.c, &s.src, rest.clone(), "old-storage-3--f6g7", &s.notes, 7).err().map(|e| format!("{e:#}")).unwrap_or_default();
+        let e = keep_within(&s.c, &s.src, rest.clone(), "old-storage-3--f6g7", &s.notes, 7, STORE_BYTES_MAX).err().map(|e| format!("{e:#}")).unwrap_or_default();
         assert!(e.contains("more than a storage fragment holds"), "{e}");
         let second_name = "old-storage-2--d4e5";
         s.mock.seed_repo(second_name, &[]);
-        let second = keep_within(&s.c, &s.src, rest.clone(), second_name, &s.notes, STORE_FILES_MAX).unwrap();
+        let second = keep_within(&s.c, &s.src, rest.clone(), second_name, &s.notes, STORE_FILES_MAX, STORE_BYTES_MAX).unwrap();
         assert!(second.more.is_none());
         assert_eq!((second.files, second.already), (more.files, first.files));
         let fragments: BTreeSet<String> = notes_under(&s.notes, &|_| false).unwrap().into_iter().map(|(_, r)| r.fragment).collect();
         assert_eq!(fragments, BTreeSet::from([STORE.to_string(), second_name.to_string()]));
+    }
+
+    /// The bytes `fragment` holds as its person's export counts them.
+    fn held_bytes(s: &Setup, fragment: &str) -> u64 {
+        export_sizes(&s.c, fragment, s.mock.branch(fragment, "main").as_deref()).unwrap().values().sum()
+    }
+
+    /// Goal (FIN-869): a storage fragment holds what an export takes of one
+    /// in bytes too, counted as the export counts them (a blob at its own
+    /// size, what it held before among them): a home past it is kept in
+    /// two, the run that filled the first saying what is left, the next
+    /// keeping it in the second, each within its bytes; every file kept
+    /// whole, once, and its note brings it back from the second. Replay:
+    /// nothing more, nothing committed. Method: a fragment of 10 MiB at
+    /// most, holding a blob of 1 MiB already (its pointer some 90 bytes).
+    #[test]
+    fn a_storage_fragment_holds_the_bytes_an_export_takes_of_one() {
+        let files = home();
+        let s = setup(&files);
+        let rest: Vec<String> = s.src.entries().iter().map(|e| e.path.clone()).filter(|p| !p.starts_with("work/notes")).collect();
+        let before = bytes(MIB, 1);
+        s.mock.seed_repo(STORE, &[("2026-11-30T000000Z-ab12/old.bin", blob::pointer(&blob::sha256_hex(&before), MIB as u64).as_bytes())]);
+        let cap = 10 * MIB as u64;
+        // its own self (0.3 MiB) fits beside the blob; its work (9 MiB) does not
+        let first = keep_within(&s.c, &s.src, rest.clone(), STORE, &s.notes, STORE_FILES_MAX, cap).unwrap();
+        let more = first.more.expect("it is full");
+        assert!(first.files > 0 && held_bytes(&s, STORE) <= cap, "{first:?}: {} bytes", held_bytes(&s, STORE));
+        let second_name = "old-storage-2--d4e5";
+        s.mock.seed_repo(second_name, &[]);
+        let second = keep_within(&s.c, &s.src, rest.clone(), second_name, &s.notes, STORE_FILES_MAX, cap).unwrap();
+        assert!(second.more.is_none() && held_bytes(&s, second_name) <= cap, "{second:?}");
+        assert_eq!((second.files, second.already, second.bytes), (more.files, first.files, more.bytes));
+        for (path, want) in files.iter().filter(|(p, _)| rest.contains(p)) {
+            let (a, b) = (kept(&s.mock, STORE, &format!("home/{path}")), kept(&s.mock, second_name, &format!("home/{path}")));
+            assert!((a.as_ref() == Some(want)) ^ (b.as_ref() == Some(want)), "{path}: in one, whole");
+        }
+
+        // replay: nothing kept twice, nothing committed
+        let head = s.mock.branch(second_name, "main");
+        let again = keep_within(&s.c, &s.src, rest.clone(), second_name, &s.notes, STORE_FILES_MAX, cap).unwrap();
+        assert!(again.more.is_none() && (again.files, again.already) == (0, first.files + second.files), "{again:?}");
+        assert_eq!(s.mock.branch(second_name, "main"), head);
+
+        // back: the video's note names the second, and brings it
+        let notes = notes_under(&s.notes, &|_| false).unwrap();
+        let (note, r) = notes.iter().find(|(_, r)| r.files.iter().any(|f| f.path.ends_with("big.mp4"))).expect("the video's note");
+        assert_eq!(r.fragment, second_name);
+        crate::offload::back(&s.c, note).unwrap();
+        assert_eq!(std::fs::read(s.notes.join("work/videos/big.mp4")).unwrap(), files.iter().find(|(p, _)| p.ends_with("big.mp4")).unwrap().1);
+    }
+
+    /// Invalid (FIN-869): a file past what one storage fragment holds (no
+    /// fragment's part of an export takes it) is refused before anything
+    /// is written, by its name, as a name too long is: never split, never
+    /// half kept. And a count of what a fragment holds that is not of its
+    /// main (a pin behind it) is refused, never guessed at. Method: a
+    /// fragment of 10 MiB at most, a file of 11.
+    #[test]
+    fn a_file_past_what_a_storage_fragment_holds_is_refused_before_anything_is_written() {
+        let mut files = home();
+        files.push(("disk.img".into(), bytes(11 * MIB, 23)));
+        let s = setup(&files);
+        let rest: Vec<String> = s.src.entries().iter().map(|e| e.path.clone()).collect();
+        let head = s.mock.branch(STORE, "main");
+        let e = keep_within(&s.c, &s.src, rest.clone(), STORE, &s.notes, STORE_FILES_MAX, 10 * MIB as u64).err().map(|e| format!("{e:#}")).unwrap_or_default();
+        assert!(e.contains("disk.img is 11.5 MB, more than one storage fragment holds (10.5 MB,") && e.contains("Nothing was written"), "{e}");
+        assert_eq!(s.mock.branch(STORE, "main"), head);
+        assert!(notes_under(&s.notes, &|_| false).unwrap().is_empty());
+        // its count of what is there of another main
+        s.mock.listing_lags(STORE, true);
+        let rest: Vec<String> = rest.into_iter().filter(|p| p != "disk.img").collect();
+        let e = keep_within(&s.c, &s.src, rest, STORE, &s.notes, STORE_FILES_MAX, 10 * MIB as u64).err().map(|e| format!("{e:#}")).unwrap_or_default();
+        assert!(e.contains("changed as they were counted") && e.contains("nothing was written"), "{e}");
+        assert_eq!(s.mock.branch(STORE, "main"), head);
+        assert!(notes_under(&s.notes, &|_| false).unwrap().is_empty());
+    }
+
+    /// Goal (FIN-869): a storage fragment at its most is within what the
+    /// export takes of one fragment: `STORE_BYTES_MAX` of files, each with
+    /// the export's own header for the longest path it can write (a pax
+    /// header's, past ustar's size too) and its padding, a fragment's most.
+    #[test]
+    fn a_storage_fragment_at_its_most_is_within_the_exports() {
+        use fragment_core::export::{file_path, header, limits, BLOCK};
+        let name = fragment_proto::fragment_name(&"a".repeat(fragment_proto::limits::LABEL_MAX_BYTES), [0xff; 3]);
+        let path = "é".repeat(fragment_proto::limits::PATH_MAX_BYTES / 2);
+        // its header, and its padding at most
+        let entry = header(&file_path(&name, &path), STORE_BYTES_MAX, u64::from(u32::MAX)).len() + BLOCK - 1;
+        assert!(entry as u64 <= ENTRY_ROOM, "{entry} bytes");
+        assert!(STORE_BYTES_MAX + limits::FILES_MAX as u64 * ENTRY_ROOM < limits::FRAGMENT_MAX_BYTES);
     }
 
     /// Invalid: a note there that no store or offload wrote, a storage

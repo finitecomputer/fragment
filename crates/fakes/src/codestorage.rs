@@ -251,6 +251,10 @@ struct State {
     /// (`fail_stage_copies`): (worked first, then failing).
     #[serde(skip)]
     stage_copies_failing: (u32, u32),
+    /// Fragments whose listing (`GET /api/f/{name}/files`) is of a pin
+    /// that has not followed main (`listing_lags`).
+    #[serde(skip)]
+    listing_lags: BTreeSet<String>,
 }
 
 struct Inner {
@@ -941,6 +945,25 @@ impl Inner {
                 }),
             ));
         }
+        // its files at main, as the cell lists them (`files`): a pointer's
+        // at its blob's size; a pin behind main (`listing_lags`), none yet
+        if (m, rest) == ("GET", "files") {
+            let Some(url) = st.url_of(name) else { return Some(problem(404, &format!("no fragment {name}"))) };
+            let repo = &st.repos[&url];
+            let main = repo.branches.get("main").cloned().filter(|_| !st.listing_lags.contains(name));
+            let tree = main.as_ref().map(|sha| repo.commits[sha].tree.clone()).unwrap_or_default();
+            let files: Vec<Value> = tree
+                .iter()
+                .map(|(path, e)| {
+                    let bytes = repo.blobs.get(&e.blob).map(Vec::as_slice).unwrap_or_default();
+                    match fragment_core::blob::parse(bytes) {
+                        Some(p) => json!({ "path": path, "size": p.size, "blob": true, "sha256": p.sha256 }),
+                        None => json!({ "path": path, "size": bytes.len() }),
+                    }
+                })
+                .collect();
+            return Some(Response::json(200, &json!({ "ref": main, "files": files })));
+        }
         let sha = rest.strip_prefix("blobs/")?;
         let key = (name.to_string(), sha.to_string());
         let blobs = st.host_blobs.as_mut().expect("kept: checked above");
@@ -1610,6 +1633,12 @@ impl CodeStorage {
     /// What `name`'s status says it is: its visibility and its kind.
     pub fn describe(&self, name: &str, visibility: &str, kind: &str) {
         self.with(|st| st.described.insert(name.to_string(), (visibility.to_string(), kind.to_string())));
+    }
+
+    /// `name`'s listing is of a pin that has not followed main (true), as
+    /// a refresh racing another writer leaves it, or of main.
+    pub fn listing_lags(&self, name: &str, on: bool) {
+        self.with(|st| if on { st.listing_lags.insert(name.to_string()) } else { st.listing_lags.remove(name) });
     }
 
     /// Turns on the search write API for fragment `name` (with

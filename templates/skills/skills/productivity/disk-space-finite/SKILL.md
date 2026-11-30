@@ -72,7 +72,8 @@ was removed: read why, fix it, and run it again. Cut off, run it again and
 it finishes. A disk with no room at all can't take the note: delete a
 cache first (step 1). A folder holding links, a `.env` or a key, or more
 than 10,000 files, is refused: move its folders one at a time, or delete
-it if tools make it again.
+it if tools make it again. If it says your storage is full, make another,
+`<your name>-storage-2`, and move into that.
 
 To bring something back, once there is room for it:
 
