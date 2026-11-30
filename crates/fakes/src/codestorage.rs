@@ -13,7 +13,10 @@
 //!   capped at 4 MiB, every upsert's stream ending in `eof: true`, and
 //!   expected-parent CAS (409 `precondition_failed`). A pack that would
 //!   change nothing is refused (412 `precondition_failed`, "no changes to
-//!   commit"), as the real service refuses it: no empty commit.
+//!   commit"), as the real service refuses it: no empty commit. A pack
+//!   naming a path git refuses (`.git` and Windows' names for it,
+//!   `codestorage::git_takes`) is refused whole, as the service refused a
+//!   `.git` file (FIN-863).
 //! - Each commit has its own tree. Merges are git's: nothing when the
 //!   target holds the source, a fast-forward when they can, and otherwise
 //!   a three-way merge from the merge base, a file whole (409
@@ -51,7 +54,7 @@ use serde_json::{json, Value};
 use sha1::{Digest as _, Sha1};
 
 use crate::http::{Request, Response, Server};
-use fragment_core::codestorage::{Claims, OrgKey, CHUNK_MAX};
+use fragment_core::codestorage::{git_takes, Claims, OrgKey, CHUNK_MAX};
 
 const ZERO: &str = "0000000000000000000000000000000000000000";
 
@@ -867,6 +870,9 @@ impl Inner {
         let mut changes = Vec::new();
         for f in &files {
             let (Some(path), Some(op)) = (f["path"].as_str(), f["operation"].as_str()) else { return problem(400, "a file needs path and operation") };
+            if !git_takes(path) {
+                return invalid(&format!("invalid path {path:?}: git refuses it"));
+            }
             if op == "delete" {
                 changes.push((path.to_string(), None));
                 continue;

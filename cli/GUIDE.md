@@ -1071,7 +1071,10 @@ copied there on the platform, never through your disk. Each folder or
 file kept gets a note under `--notes`, laid out as the home, as
 `fragment offload` leaves one (`<name>.offloaded.md`, a folder's at most
 10,000 files and 1 GB): `fragment offload --back <note>` brings it back,
-checked against the old file's CRC-32. A storage fragment holds at most
+checked against the old file's CRC-32. A file storage can't hold where
+it was (a path past 300 bytes, or one git refuses, such as a worktree's
+`.git` file) is kept alone under `.long/`, by another name if git refuses
+its own; its note is still where it was. A storage fragment holds at most
 19,984 files: one that fills says what is left; run it again with
 `--store` naming another, and it goes on. Cut off, run it again: it
 keeps only what no note names yet. A file its notes keep counts only as
