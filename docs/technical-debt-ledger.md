@@ -871,14 +871,18 @@ unfinished design, not debt.
 - **Delete when:** the release's build rebuilds a change to one of its
   files in seconds, and dev builds the release's again.
 
-## The cell's Wasm budget raised to 7.5 MB
+## The cell's Wasm budget raised to 8 MB
 
-- **Shortcut:** `CELL_WASM_MAX_BYTES` (xtask/src/build.rs) is 7.5 MB
-  (Paul, 2026-11-10). It went 6.0 → 6.5 MB for launch week (10-14),
+- **Shortcut:** `CELL_WASM_MAX_BYTES` (xtask/src/build.rs) is 8 MB
+  (2026-11-30). It went 6.0 → 6.5 MB for launch week (10-14),
   6.6 MB for the restart fixes (11-03), and 7.5 MB for the
   finite.computer move (FIN-463: its Migrations object, about 143 KB)
-  and the Vault (FIN-466, about 98 KB). The untangle pass (M6, M7) had
-  just brought the cell back to 6.31 MB.
+  and the Vault (FIN-466, about 98 KB) (Paul, 11-10). The untangle pass
+  (M6, M7) had just brought the cell back to 6.31 MB. On 11-30 master
+  went red: #1581, #1583 and #1580 merged together, each measured
+  alone with the box's Rust, and CI's newer Rust built 7,516,779 bytes.
+  Paul's standing word is reliability before size: Wasm size doesn't
+  gate shipping for now, so the budget went to 8 MB rather than a trim.
 - **Risk:** slower isolate starts and less memory for every object, and
   an easier next raise. Every fragment's isolate carries machinery it
   never uses.
