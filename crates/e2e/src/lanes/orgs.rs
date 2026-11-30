@@ -117,6 +117,20 @@ pub fn orgs(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("a comp for an email no one signs in with is offered it, in a new org of one", r.status == 200 && r.body["seat"]["person"].is_null() && r.body["seat"]["admin"] == true, &r);
     let replay = comp(json!({ "email": bob_email, "kind": "seat_always_on" }))?;
     s.ok("and again is the same offer", replay.status == 200 && replay.body["created"] == false && replay.body["seat"]["id"] == bob_seat.as_str(), &replay);
+    // someone else comped into the org a comp made for an email no one
+    // signs in with yet: that comp again is still its own offer, no
+    // second org
+    let founder = email("founder");
+    let first = comp(json!({ "email": founder, "kind": "seat" }))?;
+    let founded = first.body["org"]["id"].as_str().unwrap_or("").to_string();
+    let mate = comp(json!({ "email": email("founder-mate"), "kind": "seat", "org": founded }))?;
+    let again = comp(json!({ "email": founder, "kind": "seat" }))?;
+    s.ok(
+        "with someone else comped into that org since, the same comp again is still the same offer in it, not a second org",
+        first.status == 200 && mate.status == 200 && mate.body["org"]["id"] == founded.as_str()
+            && again.status == 200 && again.body["created"] == false && again.body["seat"]["id"] == first.body["seat"]["id"] && again.body["org"]["id"] == founded.as_str(),
+        json!([first.body, mate.body, again.body]),
+    );
     if !s.hosted() {
         let sent = s.mail.sent_to(&bob_email);
         s.ok("the email is mailed where to sign in to accept it", r.body["mailed"] == true && sent.len() == 1 && sent[0].text.contains("Sign in with this email address to accept it"), format!("{sent:?}"));
