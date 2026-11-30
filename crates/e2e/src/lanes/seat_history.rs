@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use fragment_core::ledger::Month;
+use fragment_core::ledger::{Month, DAY_MS};
 use fragment_core::seat_log::{self, Detail, Entry};
 use fragment_nip98::Keys;
 use serde_json::{json, Value};
@@ -76,12 +76,17 @@ fn entries(log: &[Value]) -> Result<Vec<Entry>> {
         .collect()
 }
 
-/// The seats held on any day of this month, from `log` alone (now to the
-/// millisecond: the section runs within a second).
-fn held_this_month(log: &[Value]) -> Result<BTreeSet<String>> {
+/// Whether the seats held on each day of this month, from `log` alone, are
+/// `want` today and none on any other day (the section runs within a
+/// second; now to the millisecond). Answers the days that held any.
+fn held_today(log: &[Value], want: &BTreeSet<String>) -> Result<(bool, Value)> {
     let now = now_ms();
-    let by_day = seat_log::held_by_day(&entries(log)?, Month::of(now), now);
-    Ok(by_day.into_iter().flatten().collect())
+    let month = Month::of(now);
+    let today = usize::try_from(now / DAY_MS - month.days().start)?;
+    let by_day = seat_log::held_by_day(&entries(log)?, month, now);
+    let held = by_day.iter().enumerate().all(|(d, seats)| if d == today { seats == want } else { seats.is_empty() });
+    let days: Vec<Value> = by_day.iter().enumerate().filter(|(_, seats)| !seats.is_empty()).map(|(d, seats)| json!({ "day": d + 1, "seats": seats })).collect();
+    Ok((held, json!(days)))
 }
 
 pub fn seat_history(s: &mut Suite, api: &Api) -> Result<()> {
@@ -241,14 +246,34 @@ pub fn seat_history(s: &mut Suite, api: &Api) -> Result<()> {
     let replayed = s.stripe.deliver_raw(&body, Some(&sig)).map_err(anyhow::Error::msg)?;
     s.ok("its event again writes none", replayed == 200 && seat_log(s, api, &org_c)?.len() == 2, replayed);
 
+    // ---- an offer never accepted, and a content admin's view of the log
+    let r = add(&ada, &email("fay"))?;
+    let fay_seat = r.body["seat"]["id"].as_str().unwrap_or("").to_string();
+    let log = seat_log(s, api, &org_a)?;
+    s.ok("an offer no one accepts: one entry, offered", r.status == 200 && one(after(&log, 7), seat_log::Action::Offered, &fay_seat, "admin", &ada_id, None), json!(log));
+    // a content admin (decision 69): an operator's recovery offer, accepted
+    let recovery = json!({ "id": format!("seats-{}", &Keys::generate().pubkey_hex()[..12]), "email": Api::email_of(&ada) });
+    let offered = api.signed(&operator, "POST", &format!("/api/admin/orgs/{org_a}/content-admin-offers"), Some(&recovery))?;
+    let offer = offered.body["id"].as_str().unwrap_or("").to_string();
+    let took = api.signed(&ada, "POST", &format!("/api/orgs/{org_a}/content-admin-offers/{offer}/accept"), Some(&json!({})))?;
+    let theirs = api.signed(&ada, "GET", &format!("/api/orgs/{org_a}/content"), None)?;
+    let actions: Vec<&str> = theirs.body["log"].as_array().into_iter().flatten().filter_map(|e| e["action"].as_str()).collect();
+    s.ok(
+        "a content admin's view of the org's log leaves its seat history out (billing's, decision 69): its own entries only; an operator's holds it",
+        offered.status == 200 && took.status == 200 && theirs.status == 200 && !actions.is_empty() && actions.iter().all(|a| seat_log::Action::parse(a).is_none()) && seat_log(s, api, &org_a)?.len() == 8,
+        json!([took.body, theirs.body["log"]]),
+    );
+
     // ---- the month's seats held, from the log alone
     let (a, b, c) = (seat_log(s, api, &org_a)?, seat_log(s, api, &org_b)?, seat_log(s, api, &org_c)?);
     let set = |ids: &[&str]| ids.iter().map(|i| i.to_string()).collect::<BTreeSet<_>>();
-    let (held_a, held_b, held_c) = (held_this_month(&a)?, held_this_month(&b)?, held_this_month(&c)?);
+    let (held_a, days_a) = held_today(&a, &set(&[&ada_seat, &bea_seat, &cal_seat]))?;
+    let (held_b, days_b) = held_today(&b, &set(&[&dee_seat, &moving]))?;
+    let (held_c, days_c) = held_today(&c, &set(&[&eve_seat]))?;
     s.ok(
-        "the seats held this month are worked out from each org's log alone: every seat accepted or given (removed or moved out since, too), no offer never accepted",
-        held_a == set(&[&ada_seat, &bea_seat, &cal_seat]) && held_b == set(&[&dee_seat, &moving]) && held_c == set(&[&eve_seat]),
-        json!({ "a": held_a, "b": held_b, "c": held_c }),
+        "the seats held on each day of this month are worked out from each org's log alone: today, every seat accepted or given (removed, moved out or lapsed since, too), no offer never accepted; no other day",
+        held_a && held_b && held_c,
+        json!({ "a": days_a, "b": days_b, "c": days_c }),
     );
     admin_view(s, api, &op_session, &Api::email_of(&ada), a.len())
 }
@@ -279,8 +304,8 @@ fn admin_view(s: &mut Suite, api: &Api, session: &str, name: &str, entries: usiz
         b.eval(&page, &format!("[...document.querySelectorAll('#org-rows tr')].find(r => r.textContent.includes({name:?})).click()"))?;
     }
     let rows = "[...document.querySelectorAll('#org h3 + table tbody tr')].map(t => t.cells[1].textContent)";
-    let want = json!(["moved out to", "accepted", "offered", "removed", "accepted", "offered", "added"]);
-    let shown = listed && entries == 7 && b.until(&page, &format!("JSON.stringify({rows}.map(c => c.replace(/ org-[0-9a-f]+$/, ''))) === {:?}", want.to_string()), wait);
+    let want = json!(["offered", "moved out to", "accepted", "offered", "removed", "accepted", "offered", "added"]);
+    let shown = listed && entries == 8 && b.until(&page, &format!("JSON.stringify({rows}.map(c => c.replace(/ org-[0-9a-f]+$/, ''))) === {:?}", want.to_string()), wait);
     s.ok("the org's view in the admin's page lists its seat history, newest first, a change a row", shown, b.eval(&page, rows)?);
     let shots = s.dir("seat-history");
     for scheme in ["light", "dark"] {

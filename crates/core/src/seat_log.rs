@@ -67,9 +67,11 @@ pub enum By {
 pub enum Action {
     /// Offered to an email: no one's until they accept it.
     Offered,
-    /// Given at once to one of the org's own (an admin's add, a comp, a Checkout).
+    /// Given at once: to one of the org's own (an admin's add, a comp, a
+    /// Checkout), or an offer taken for its person by staff (a comp for
+    /// someone signed in).
     Added,
-    /// Its offer accepted.
+    /// Its offer accepted, by its person's own yes.
     Accepted,
     /// Accepted by someone who came from another org (`Detail::org`).
     MovedIn,
@@ -134,8 +136,9 @@ pub struct Move {
 }
 
 /// What a change to one of `org`'s seats from `from` to `to` (each `None`:
-/// no seat) is called, a move's (`moved`) as one; `None`: it did not change.
-pub fn action(org: &str, from: Option<&Seat>, to: Option<&Seat>, moved: Option<&Move>) -> Option<Action> {
+/// no seat), made by `by`, is called, a move's (`moved`) as one; `None`: it
+/// did not change. An offer is accepted only by its person's own yes.
+pub fn action(org: &str, from: Option<&Seat>, to: Option<&Seat>, moved: Option<&Move>, by: By) -> Option<Action> {
     let into = moved.is_some_and(|m| m.to == org);
     let out = moved.is_some_and(|m| m.from == org);
     Some(match (from, to) {
@@ -146,9 +149,10 @@ pub fn action(org: &str, from: Option<&Seat>, to: Option<&Seat>, moved: Option<&
         (None, Some(_)) => Action::Added,
         (Some(f), None) if out && f.person.is_some() => Action::MovedOut,
         (Some(_), None) => Action::Removed,
-        (Some(f), Some(t)) if f.person.is_none() && t.person.is_some() => match into {
-            true => Action::MovedIn,
-            false => Action::Accepted,
+        (Some(f), Some(t)) if f.person.is_none() && t.person.is_some() => match (into, by) {
+            (true, _) => Action::MovedIn,
+            (false, By::Person) => Action::Accepted,
+            (false, _) => Action::Added,
         },
         // a holder never changes but by their going: another is a new holder's
         (Some(f), Some(t)) if f.person != t.person => Action::Added,
@@ -205,8 +209,10 @@ pub fn held_by_day(entries: &[Entry], month: Month, now: i64) -> Vec<BTreeSet<St
     let days = month.days();
     let (start, end) = (days.start * DAY_MS, (days.end * DAY_MS).min(now));
     let mut held = vec![BTreeSet::new(); usize::try_from(days.end - days.start).expect("a month has days")];
+    // held over [from, to): a hold of no length (two changes in one
+    // millisecond, in the log's order) still holds its moment
     let mut mark = |seat: &str, from: i64, to: i64| {
-        let (from, to) = (from.max(start), to.min(end));
+        let (from, to) = (from.max(start), to.max(from + 1).min(end));
         if from >= to {
             return;
         }
@@ -239,11 +245,16 @@ pub fn held_by_day(entries: &[Entry], month: Month, now: i64) -> Vec<BTreeSet<St
 /// seats, which logs what it changed.
 pub fn writes_seats(sql: &str) -> bool {
     // most statements name neither table: nothing to split
-    if !sql.contains("org") && !sql.contains("ORG") {
+    if !sql.as_bytes().windows(3).any(|w| w.eq_ignore_ascii_case(b"org")) {
         return false;
     }
     let lower = sql.to_ascii_lowercase();
-    let words: Vec<&str> = lower.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';')).filter(|w| !w.is_empty()).collect();
+    // a name may be quoted ("orgs", `orgs`, [orgs])
+    let words: Vec<&str> = lower
+        .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';'))
+        .map(|w| w.trim_matches(|c| matches!(c, '"' | '`' | '[' | ']' | '\'')))
+        .filter(|w| !w.is_empty())
+        .collect();
     words.iter().enumerate().any(|(i, w)| {
         if !SEAT_TABLES.contains(w) || i == 0 {
             return false;
@@ -309,8 +320,12 @@ mod tests {
             ("org-a", Some(&offered), None, None, Some(Action::Removed)),
         ];
         for (org, from, to, moved, want) in cases {
-            assert_eq!(action(org, from, to, moved), want, "{from:?} → {to:?} in {org}");
+            assert_eq!(action(org, from, to, moved, By::Person), want, "{from:?} → {to:?} in {org}");
         }
+        // an offer staff take for its person (a comp for someone signed in)
+        // is given, not accepted: acceptance is the person's own yes
+        assert_eq!(action("org-a", Some(&offered), Some(&held), None, By::Staff), Some(Action::Added));
+        assert_eq!(action("org-a", Some(&offered), Some(&held), None, By::Admin), Some(Action::Added));
         for a in Action::ALL {
             assert_eq!(Action::parse(a.as_str()), Some(a));
             assert!(a.as_str().starts_with("seat-"));
@@ -323,10 +338,10 @@ mod tests {
     #[test]
     fn a_seat_as_it_was_is_no_change() {
         let held = seat(Some(ANN), true, true);
-        assert_eq!(action("org-a", Some(&held), Some(&held.clone()), None), None);
-        assert_eq!(action("org-a", None, None, None), None);
+        assert_eq!(action("org-a", Some(&held), Some(&held.clone()), None, By::Person), None);
+        assert_eq!(action("org-a", None, None, None, By::Staff), None);
         // accepted while its org's mark made it a comp: one entry, an accept
-        assert_eq!(action("org-a", Some(&seat(None, false, true)), Some(&held), None), Some(Action::Accepted));
+        assert_eq!(action("org-a", Some(&seat(None, false, true)), Some(&held), None, By::Person), Some(Action::Accepted));
     }
 
     /// A detail is kept as JSON and read back the same; a move's other org
@@ -393,6 +408,33 @@ mod tests {
         assert_eq!(nov[29].iter().map(String::as_str).collect::<Vec<_>>(), ["b", "c"]);
     }
 
+    /// Two changes in one millisecond, in the log's order, keep the day
+    /// the seat was held; a change at midnight exactly belongs to the day
+    /// it begins.
+    #[test]
+    fn ties_and_midnight() {
+        let day = |d: i64| DEC + (d - 1) * DAY_MS;
+        let held = seat(Some(ANN), true, true);
+        let entries = [
+            // a: held and removed in the same millisecond on the 3rd
+            entry(day(3) + 5, "a", None, Some(held.clone()), day(3)),
+            entry(day(3) + 5, "a", Some(held.clone()), None, day(3)),
+            // b: held from midnight of the 10th exactly, removed at midnight of the 12th exactly
+            entry(day(10), "b", None, Some(held.clone()), day(10)),
+            entry(day(12), "b", Some(held.clone()), None, day(10)),
+            // c: removed at the month's last millisecond, held since November
+            entry(DEC + 31 * DAY_MS - 1, "c", Some(held), None, DEC - DAY_MS),
+        ];
+        let by_day = held_by_day(&entries, december(), i64::MAX);
+        let days_of = |seat: &str| (1..=31).filter(|d| by_day[d - 1].contains(seat)).collect::<Vec<usize>>();
+        assert_eq!(days_of("a"), [3], "a hold of no length keeps its day");
+        assert_eq!(days_of("b"), [10, 11], "from the day that begins at its midnight, not the day it ends at midnight");
+        assert_eq!(days_of("c"), (1..=31).collect::<Vec<_>>());
+        // a seat that changes at the next month's first millisecond is no day of this one
+        let january = held_by_day(&[entry(DEC + 31 * DAY_MS, "d", None, Some(seat(Some(ANN), true, true)), DEC + 31 * DAY_MS)], december(), i64::MAX);
+        assert!(january.iter().all(BTreeSet::is_empty));
+    }
+
     /// The month's days are UTC calendar days, leap years included.
     #[test]
     fn a_months_days() {
@@ -420,6 +462,10 @@ mod tests {
             "INSERT OR IGNORE INTO org_members (id) VALUES (?)",
             "UPDATE OR REPLACE orgs SET name = ?",
             "REPLACE INTO orgs(id) VALUES (?)",
+            "Update Org_Members SET seat = NULL",
+            "DELETE FROM \"org_members\" WHERE id = ?",
+            "UPDATE `orgs` SET status = ?",
+            "INSERT INTO [org_members] (id) VALUES (?)",
         ];
         for q in writes {
             assert!(writes_seats(q), "{q}");

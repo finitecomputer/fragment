@@ -153,7 +153,6 @@ impl DurableObject for RegistryCell {
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
-        seat_log::none_left_open();
         if let Some(refused) = crate::routed::refused(&req, self.release_for(&req.path()))? {
             self.skewed.set(self.skewed.get() + 1);
             return Ok(refused);
@@ -161,6 +160,7 @@ impl DurableObject for RegistryCell {
         if let Some(probed) = crate::routed::probed(&req, &self.schema)? {
             return Ok(probed);
         }
+        seat_log::none_left_open();
         match self.route(req).await {
             Ok(resp) => Ok(resp),
             Err(e) => e.response(),

@@ -1882,8 +1882,8 @@ person whose Checkout made the subscription (`OrgView.payer`,
 they open the portal, and their leaving, stepping down or moving is 409
 (cancel it first). The registry is the one writer of a seat holder's plan
 and seat, pushed to their ledger and computer. Every change to a seat is
-an entry in its org's governance log (`seat-…`, read with its content:
-Org content; docs/billing.md, "Seat history").
+an entry in its org's governance log (`seat-…`, read by operators with
+its content: Org content; docs/billing.md, "Seat history").
 
 | method & path | who | body → answer |
 | --- | --- | --- |
@@ -1941,9 +1941,9 @@ by email. A client's `id` makes a call idempotent (another body 409).
 | `POST /api/orgs/{org}/content-admin-offers/{offer}/decline` | the same | `{}` or none → `ContentOffer`; accepted 409 |
 | `DELETE /api/orgs/{org}/content-admin-offers/{offer}` | its content admins | → `ContentOffer`, `answer: withdrawn`; answered 409, expired 404 |
 | `DELETE /api/orgs/{org}/content-admins/{person}` | the same | → `ContentPerson`: an admin no more, still in its content, their offers withdrawn. The last admin 409 |
-| `GET /api/orgs/{org}/content?before=` | the same | → `OrgContent {org, people, offers, log: [GovernanceEntry {seq, at, actor, action, subject?, request, detail}], next?}`, the log newest first, `LOG_PAGE` a page |
+| `GET /api/orgs/{org}/content?before=` | the same | → `OrgContent {org, people, offers, log: [GovernanceEntry {seq, at, actor, action, subject?, request, detail}], next?}`, the log newest first, `LOG_PAGE` a page, its seat history (`seat-…`, billing's) left out |
 | `POST /api/admin/orgs/{org}/content-admin-offers` | operators, while it has no content admin (else 403) | `NewContentAdmin` → `ContentOffer`, logged there and in the operators' log |
-| `GET /api/admin/orgs/{org}/content?before=` | the same | → `OrgContent` |
+| `GET /api/admin/orgs/{org}/content?before=` | the same | → `OrgContent`, its seat history in its log |
 
 ### Billing (docs/billing.md, "Stripe" and "Trials")
 

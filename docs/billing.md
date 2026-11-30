@@ -88,10 +88,12 @@ held) to the day it ends, and not while it lapses.
 Nothing writes a seat but its log (registry/seat_log.rs): a statement
 that writes a seat's row (`org_members`) or its org's standing (`orgs`)
 runs only through it, inside a change that names who makes it, and the
-registry refuses one anywhere else. A change reads an org's seats before
-its first write there and logs, after, each that differs, done or
-failed, so a step done again logs nothing. The org's view in the
-operator's admin lists it, newest first. A seat held before the history
+registry refuses one anywhere else. Each change is one transaction: it
+reads an org's seats before its first write there and logs, after, each
+that differs; one that fails, or whose log fails, rolls back whole, and
+a step done again logs nothing. The org's view in the operator's admin
+lists it, newest first; its content admins' view of the log leaves it
+out (it is billing's, decision 69). A seat held before the history
 began has no entry until it changes (the debt ledger).
 
 ### An org's own credit

@@ -797,7 +797,7 @@ impl RegistryCell {
 
     /// A change in one turn, its seats logged, then the alarm armed for what
     /// it queued.
-    pub(super) async fn armed_seats<T>(&self, change: impl FnOnce() -> CellResult<T>) -> CellResult<T> {
+    pub(super) async fn armed_seats<T: 'static>(&self, change: impl FnOnce() -> CellResult<T>) -> CellResult<T> {
         let answer = self.seats_changed(change)?;
         self.arm_syncs().await?;
         self.arm_quantities().await?;

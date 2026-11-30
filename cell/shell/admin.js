@@ -228,7 +228,16 @@ async function seatHistory(org, members, rows, more, before) {
     rows.append(row([when(e.at), d.org ? `${change} ${d.org}` : change, whose, `${seatState(d.from)} → ${seatState(d.to)}`, by, e.subject]));
   }
   more.hidden = !v.next;
-  more.onclick = guard(() => seatHistory(org, members, rows, more, v.next));
+  // one page at a time: pressed again while it loads, nothing
+  more.onclick = guard(async () => {
+    if (more.disabled) return;
+    more.disabled = true;
+    try {
+      await seatHistory(org, members, rows, more, v.next);
+    } finally {
+      more.disabled = false;
+    }
+  });
 }
 
 // An org, and what an operator does for it: its invoiced mark (paid to

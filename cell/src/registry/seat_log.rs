@@ -6,12 +6,12 @@
 //! else it is refused (`refuse`, in the registry's `exec` and `rows` and
 //! content.rs's `Tx`), so no path changes a seat unlogged.
 //!
-//! A change reads an org's seats before its first write there; when it
-//! ends, done or failed (the registry keeps a failed change's statements),
-//! it reads them again and logs each seat that differs, one entry a seat,
-//! in that org's governance log, in the same turn as its writes, which the
-//! registry commits as one. A step done again changes no seat, so it logs
-//! nothing. Each entry's request is the seat's own count of them
+//! A change runs in one transaction (`transactionSync`): it reads an org's
+//! seats before its first write there, and once its writes are done it
+//! reads them again and logs each seat that differs, one entry a seat, in
+//! that org's governance log. A change that fails, or whose log fails,
+//! rolls back whole: no seat changes unlogged. A step done again changes no
+//! seat, so it logs nothing. Each entry's request is the seat's own count of them
 //! (`seat:<id>:<n>`), which no client's takes (theirs are prefixed by kind).
 
 use std::cell::RefCell;
@@ -58,9 +58,9 @@ pub(super) const STRIPE: &str = "stripe";
 /// The actor of a change the registry made by itself.
 pub(super) const SYSTEM: &str = "system";
 
-/// Runs `f`, a change to seats, then logs every seat it changed, whether it
-/// was done or failed. Inside another change it is that change's: the
-/// outermost logs.
+/// Runs `f`, a change to seats, then logs every seat it changed; one that
+/// fails logs nothing (its transaction rolls back: `seats_changed`). Inside
+/// another change it is that change's: the outermost logs.
 pub(super) fn changed<T>(sql: &SqlStorage, f: impl FnOnce() -> CellResult<T>) -> CellResult<T> {
     let outermost = OPEN.with(|o| {
         let mut o = o.borrow_mut();
@@ -75,8 +75,9 @@ pub(super) fn changed<T>(sql: &SqlStorage, f: impl FnOnce() -> CellResult<T>) ->
     }
     let answer = f();
     let open = OPEN.with(|o| o.borrow_mut().take()).expect("a change is open until it ends");
+    let answer = answer?;
     log(sql, open)?;
-    answer
+    Ok(answer)
 }
 
 /// Names who makes the change open now: once (the same again is no
@@ -214,7 +215,7 @@ fn log(sql: &SqlStorage, open: Open) -> CellResult<()> {
             j += usize::from(to.is_some());
             let Some(read) = to.or(from) else { unreachable!("a seat is read before or after") };
             let (was, is) = (from.map(|r| &r.seat), to.map(|r| &r.seat));
-            let Some(action) = seat_log::action(org, was, is, open.moved.as_ref()) else { continue };
+            let Some(action) = seat_log::action(org, was, is, open.moved.as_ref(), by) else { continue };
             let other = match (action, &open.moved) {
                 (Action::MovedIn, Some(m)) => Some(m.from.clone()),
                 (Action::MovedOut, Some(m)) => Some(m.to.clone()),
@@ -250,9 +251,20 @@ fn log(sql: &SqlStorage, open: Open) -> CellResult<()> {
 }
 
 impl super::RegistryCell {
-    /// A change to seats, logged (`changed`).
-    pub(super) fn seats_changed<T>(&self, f: impl FnOnce() -> CellResult<T>) -> CellResult<T> {
-        changed(&self.state.storage().sql(), f)
+    /// A change to seats, logged (`changed`), in one transaction: one that
+    /// fails, or whose log fails, leaves nothing of it. Inside another
+    /// change, that change's transaction is this one's.
+    pub(super) fn seats_changed<T: 'static>(&self, f: impl FnOnce() -> CellResult<T>) -> CellResult<T> {
+        let sql = self.state.storage().sql();
+        if OPEN.with(|o| o.borrow().is_some()) {
+            return f();
+        }
+        let f: Box<dyn FnOnce() -> CellResult<T> + '_> = Box::new(f);
+        // SAFETY: `transaction_sync` runs its callback synchronously, before
+        // it returns, and drops it then: nothing `f` borrows (this object,
+        // the call's body) is used past this call, which outlives them all.
+        let f: Box<dyn FnOnce() -> CellResult<T> + 'static> = unsafe { std::mem::transmute(f) };
+        js::transaction_sync(&self.raw, move || changed(&sql, f))
     }
 
     /// `q`, a write to `org`'s seats, through their log (`exec`).
