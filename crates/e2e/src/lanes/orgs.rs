@@ -137,6 +137,8 @@ pub fn orgs(s: &mut Suite, api: &Api) -> Result<()> {
     let ann = api.person()?;
     let made = comp(json!({ "email": Api::email_of(&ann), "kind": "seat" }))?;
     let anns_org = made.body["org"]["id"].as_str().unwrap_or("").to_string();
+    // paid by invoice: its admins offer places and comped seats
+    let marked = api.signed(&operator, "PUT", &format!("/api/admin/orgs/{anns_org}/invoiced"), Some(&json!({ "id": format!("inv-{}", &Keys::generate().pubkey_hex()[..12]), "invoiced": true })))?;
     let ben_email = email("ben");
     let place = api.signed(&ann, "POST", "/api/org/admins", Some(&json!({ "email": ben_email })))?;
     let seated = comp(json!({ "email": ben_email, "kind": "seat", "org": anns_org }))?;
@@ -146,11 +148,7 @@ pub fn orgs(s: &mut Suite, api: &Api) -> Result<()> {
     let took = api.signed(&cat, "POST", &format!("/api/seat/offers/{}/accept", cats.body["admin"]["id"].as_str().unwrap_or("")), Some(&json!({})))?;
     let stepped = api.signed(&ann, "DELETE", &format!("/api/org/admins/{}", made.body["seat"]["id"].as_str().unwrap_or("")), None)?;
     let left = api.signed(&ann, "POST", "/api/seat/leave", Some(&json!({})))?;
-    anyhow::ensure!(
-        made.status == 200 && place.status == 200 && seated.status == 200 && seated.body["seat"]["admin"] == true && took.status == 200 && stepped.status == 200 && left.status == 200,
-        "ann's org, ben's offer, cat its admin, ann gone: {}",
-        json!([made.body, place.body, seated.body, took.body, stepped.body, left.body])
-    );
+    let setup = made.status == 200 && marked.status == 200 && place.status == 200 && seated.status == 200 && seated.body["seat"]["admin"] == true && took.status == 200 && stepped.status == 200 && left.status == 200;
     let ben = Keys::generate();
     let ben_session = api.sign_in(&ben_email)?;
     api.approve(&ben_session, &ben)?;
@@ -158,9 +156,9 @@ pub fn orgs(s: &mut Suite, api: &Api) -> Result<()> {
     let bens = api.signed(&ben, "GET", "/api/seat", None)?;
     s.ok(
         "an admin's place and comped seat offered in another's org, now its oldest row, is not taken by a comp that names no org: they get an org of their own, the offer still waiting",
-        own.status == 200 && own.body["created"] == true && own.body["org"]["id"].is_string() && own.body["org"]["id"] != anns_org.as_str()
+        setup && own.status == 200 && own.body["created"] == true && own.body["org"]["id"].is_string() && own.body["org"]["id"] != anns_org.as_str()
             && bens.body["org"]["id"] == own.body["org"]["id"] && bens.body["offered"].as_array().is_some_and(|o| o.iter().any(|o| o["id"] == ben_offer.as_str())),
-        json!([own.body, bens.body]),
+        json!({ "setup": [made.body, marked.body, place.body, seated.body, took.body, stepped.body, left.body], "own": own.body, "seat": bens.body }),
     );
     if !s.hosted() {
         let sent = s.mail.sent_to(&bob_email);
