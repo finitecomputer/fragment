@@ -66,6 +66,36 @@ their computer (always-on while their plan is `seat_always_on` and they
 have not let it sleep: decision 57). Billing deletes nothing; paying
 again restores it.
 
+### Seat history
+
+FIN-855: an org paid by invoice is billed each month, after it, for the
+seats it held, by the day, so every change to a seat is kept. Each is one
+entry in its org's governance log, written in the change's own turn: its
+action (`seat-offered`, `seat-added` (given at once), `seat-accepted`,
+`seat-moved-in` and `seat-moved-out` (a move between orgs, its detail
+naming the other), `seat-comped`, `seat-paid`, `seat-kind`, `seat-lapsed`,
+`seat-restored` (its org's subscription stopped paying, or pays again),
+`seat-removed`), its subject the seat's id, its actor who made it, and
+its detail `{by, person, from, to, since, org?}`: who made it (`admin`,
+`person` (their own yes or leaving), `staff`, `stripe` or `system`), whose
+seat it is, the seat as it was and as it became (`{person, kind, comped,
+good}`, or none), and when its row was made. The seats held on each day
+of a month are worked out from the log alone
+(`fragment_core::seat_log::held_by_day`): a seat counts on each day it
+was held at any moment of, from the day it is accepted (an offer is not
+held) to the day it ends, and not while it lapses.
+
+Nothing writes a seat but its log (registry/seat_log.rs): a statement
+that writes a seat's row (`org_members`) or its org's standing (`orgs`)
+runs only through it, inside a change that names who makes it, and the
+registry refuses one anywhere else. Each change is one transaction: it
+reads an org's seats before its first write there and logs, after, each
+that differs; one that fails, or whose log fails, rolls back whole, and
+a step done again logs nothing. The org's view in the operator's admin
+lists it, newest first; its content admins' view of the log leaves it
+out (it is billing's, decision 69). A seat held before the history
+began has no entry until it changes (the debt ledger).
+
 ### An org's own credit
 
 Decisions 66 to 68. An org's ledger (`org:<id>`; docs/ledger.md) pays

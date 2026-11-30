@@ -711,7 +711,7 @@ pub fn normal_iso(text: &str) -> Option<String> {
 
 /// (year, month 1-12, day 1-31) → days since 1970-01-01 (Hinnant's
 /// days_from_civil), `cron::civil`'s inverse.
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+pub(crate) fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);
