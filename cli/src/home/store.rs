@@ -819,7 +819,7 @@ mod tests {
     /// keeping it in the second, each within its bytes; every file kept
     /// whole, once, and its note brings it back from the second. Replay:
     /// nothing more, nothing committed. Method: a fragment of 10 MiB at
-    /// most, holding a blob of 1 MiB already (its pointer some 90 bytes).
+    /// most, holding a blob of 1 MiB already (its pointer 132 bytes).
     #[test]
     fn a_storage_fragment_holds_the_bytes_an_export_takes_of_one() {
         let files = home();
