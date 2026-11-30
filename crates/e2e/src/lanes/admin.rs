@@ -558,6 +558,28 @@ fn org_acts(s: &mut Suite, api: &Api, b: &mut crate::browser::Browser, page: &cr
         offered && seat.body["org"]["id"] == theirs.body["org"]["id"] && seat.body["offered"].as_array().into_iter().flatten().any(|o| o["org"]["id"] == org.as_str() && o["comped"] == true),
         json!([status(b)?, seat.body]),
     );
+    // its seat history (docs/billing.md, "Seat history"), newest first: the
+    // comp offered them, then the one that made the org, each by staff
+    let rows = "[...document.querySelectorAll('#org h3 + table tbody tr')].map(t => [...t.cells].map(c => c.textContent))";
+    let history = b.until(
+        page,
+        &format!(
+            "(() => {{ const r = {rows}; return r.length === 2 && r.every(c => c[1] === 'offered' && c[3] === 'none → always-on comped, offered' && c[4].startsWith('staff, ')) && r[0][2] === {:?} && r[1][2] === {email:?}; }})()",
+            Api::email_of(&elsewhere)
+        ),
+        wait,
+    );
+    s.ok("its seat history lists each change to its seats, newest first: whose, the seat as it was and became, and who made it", history, b.eval(page, rows)?);
+    for scheme in ["light", "dark"] {
+        b.color_scheme(page, scheme)?;
+        for (width, height, mobile) in [(1280, 900, false), (390, 844, true)] {
+            b.viewport(page, width, height, mobile)?;
+            b.eval(page, "document.querySelector('#org h3').scrollIntoView()")?;
+            let _ = b.screenshot(page, &shots.join(format!("org-seat-history-{width}-{scheme}.png")));
+        }
+    }
+    b.color_scheme(page, "light")?;
+    b.viewport(page, 1280, 900, false)?;
     let payment = format!("inv-{}", &Keys::generate().pubkey_hex()[..10]);
     submit(b, 2, &["12.50", "an invoice paid", &payment])?;
     let credited = b.until(page, &format!("document.getElementById('status').textContent === 'credited {email} $12.50' && /\\$12\\.50 left/.test(document.getElementById('org').textContent)"), wait);

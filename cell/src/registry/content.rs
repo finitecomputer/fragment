@@ -174,11 +174,13 @@ struct Tx(SqlStorage);
 
 impl Tx {
     fn exec(&self, q: &str, binds: Vec<SqlStorageValue>) -> CellResult<()> {
+        super::seat_log::refuse(q)?;
         self.0.exec(q, binds)?;
         Ok(())
     }
 
     fn rows<T: DeserializeOwned>(&self, q: &str, binds: Vec<SqlStorageValue>) -> CellResult<Vec<T>> {
+        super::seat_log::refuse(q)?;
         Ok(self.0.exec(q, binds)?.to_array()?)
     }
 
@@ -767,7 +769,10 @@ impl RegistryCell {
             // its paid seats (its subscription ended) are comps from now,
             // their holders' plans pushed; bounded: an org's seats
             let comped: Vec<Held> = match on {
-                true => tx.rows("UPDATE org_members SET comped = 1 WHERE org = ? AND seat IS NOT NULL AND comped = 0 RETURNING person", vec![id.as_str().into()])?,
+                true => {
+                    super::seat_log::by(super::seat_log::By::Staff, &operator)?;
+                    super::seat_log::rows(&tx.0, &id, "UPDATE org_members SET comped = 1 WHERE org = ? AND seat IS NOT NULL AND comped = 0 RETURNING person", vec![id.as_str().into()])?
+                }
                 false => vec![],
             };
             let people: Vec<String> = comped.iter().filter_map(|h| h.person.clone()).collect();

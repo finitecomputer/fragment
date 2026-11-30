@@ -1881,7 +1881,9 @@ person whose Checkout made the subscription (`OrgView.payer`,
 `MySeat.pays`): while it lives no other admin removes them (403), only
 they open the portal, and their leaving, stepping down or moving is 409
 (cancel it first). The registry is the one writer of a seat holder's plan
-and seat, pushed to their ledger and computer.
+and seat, pushed to their ledger and computer. Every change to a seat is
+an entry in its org's governance log (`seat-…`, read with its content:
+Org content; docs/billing.md, "Seat history").
 
 | method & path | who | body → answer |
 | --- | --- | --- |

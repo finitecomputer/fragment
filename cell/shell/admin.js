@@ -185,6 +185,52 @@ function input(placeholder, { type = "text", required = true, min, step } = {}) 
   return i;
 }
 
+// A seat history's changes (docs/billing.md, "Seat history"), as its
+// governance log's actions name them.
+const CHANGE = {
+  "seat-offered": "offered",
+  "seat-added": "added",
+  "seat-accepted": "accepted",
+  "seat-moved-in": "moved in from",
+  "seat-moved-out": "moved out to",
+  "seat-comped": "made a comp",
+  "seat-paid": "made paid",
+  "seat-kind": "kind changed",
+  "seat-lapsed": "lapsed",
+  "seat-restored": "paid again",
+  "seat-removed": "removed",
+};
+
+const short = (npub) => (npub && npub.length > 16 ? `${npub.slice(0, 10)}…${npub.slice(-4)}` : npub || "");
+
+// A seat as an entry says it was or became.
+function seatState(s) {
+  if (!s) return "none";
+  return `${KIND[s.kind]} ${s.comped ? "comped" : "paid"}${s.person ? "" : ", offered"}${s.good ? "" : " (lapsed)"}`;
+}
+
+// An org's seat history, newest first, a page of its governance log at a
+// time (its other entries skipped): when, the change, whose seat, the seat
+// as it was and became, and who made it. People are named by their email
+// while in the org, else by npub (the log names no email).
+async function seatHistory(org, members, rows, more, before) {
+  const p = new URLSearchParams();
+  if (before) p.set("before", String(before));
+  const v = await api("GET", `/api/admin/orgs/${org}/content?${p}`);
+  const email = (npub) => members.find((m) => m.person && m.person === npub)?.email;
+  const named = (npub) => email(npub) || short(npub);
+  for (const e of v.log) {
+    const change = CHANGE[e.action];
+    if (!change) continue;
+    const d = e.detail || {};
+    const whose = d.person ? named(d.person) : members.find((m) => m.id === e.subject)?.email || "an offer";
+    const by = d.by === "admin" || d.by === "person" ? `${d.by === "admin" ? "an admin" : "them"}, ${named(e.actor)}` : d.by === "staff" ? `staff, ${short(e.actor)}` : d.by;
+    rows.append(row([when(e.at), d.org ? `${change} ${d.org}` : change, whose, `${seatState(d.from)} → ${seatState(d.to)}`, by, e.subject]));
+  }
+  more.hidden = !v.next;
+  more.onclick = guard(() => seatHistory(org, members, rows, more, v.next));
+}
+
 // An org, and what an operator does for it: its invoiced mark (paid to
 // Finite directly, outside Stripe: its admins' seats are comps), a seat
 // comped into it (someone in another org is offered it), and its own
@@ -254,8 +300,20 @@ async function openOrg(id) {
     const p = await api("POST", `/api/admin/orgs/${org}/payer`, { id: fresh(), person: person.value.trim() });
     await again(`${v.name}'s credit is invoiced to ${p.email || p.person}`);
   });
-  box.replaceChildren(el("h2", v.name), facts, table, mark, comp, credit, setBudget, payer);
+  // its seat history, read only
+  const history = el("table");
+  const head = el("tr");
+  for (const h of ["When (UTC)", "Change", "Whose", "Seat", "By", "Seat id"]) head.append(el("th", h));
+  const thead = el("thead");
+  thead.append(head);
+  const historyRows = el("tbody");
+  history.append(thead, historyRows);
+  const more = el("button", "More");
+  more.type = "button";
+  more.hidden = true;
+  box.replaceChildren(el("h2", v.name), facts, table, mark, comp, credit, setBudget, payer, el("h3", "Seat history, newest first"), history, more);
   box.hidden = false;
+  await seatHistory(org, v.members, historyRows, more);
 }
 
 // ---- trials
