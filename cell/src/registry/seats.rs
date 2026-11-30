@@ -748,10 +748,13 @@ impl RegistryCell {
             }
             match self.cancel_one(&stripe, &r.subscription).await {
                 Ok(copy) => {
-                    self.exec("DELETE FROM stripe_cancels WHERE subscription = ?", vec![r.subscription.as_str().into()])?;
                     console_log!("{}", json!({ "stripe-cancel": r.subscription, "org": r.org, "why": r.why, "ours": copy.is_some() }));
+                    // its queue row goes in the same transaction as what the
+                    // cancel changes here: one that rolls back keeps it queued
+                    // (a cancel landed is answered as it is, asked again)
                     self.seats_changed(|| {
                         seat_log::by(seat_log::By::System, seat_log::SYSTEM)?;
+                        self.exec("DELETE FROM stripe_cancels WHERE subscription = ?", vec![r.subscription.as_str().into()])?;
                         // read again: its org may have changed across the cancel's awaits
                         let current = self.org_sub(&r.org)?.and_then(|s| s.subscription);
                         if let Some(c) = copy.filter(|c| current.as_deref() == Some(c.id.as_str())) {

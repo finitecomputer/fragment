@@ -78,13 +78,19 @@ fn entries(log: &[Value]) -> Result<Vec<Entry>> {
 
 /// Whether the seats held on each day of this month, from `log` alone, are
 /// `want` today and none on any other day (the section runs within a
-/// second; now to the millisecond). Answers the days that held any.
+/// second; now to the millisecond). A run that crossed midnight (UTC) since
+/// its first entry is held to the month's seats alone. Answers the days
+/// that held any.
 fn held_today(log: &[Value], want: &BTreeSet<String>) -> Result<(bool, Value)> {
     let now = now_ms();
     let month = Month::of(now);
     let today = usize::try_from(now / DAY_MS - month.days().start)?;
+    let first = log.first().and_then(|e| e["at"].as_i64()).context("an org's first entry")?;
     let by_day = seat_log::held_by_day(&entries(log)?, month, now);
-    let held = by_day.iter().enumerate().all(|(d, seats)| if d == today { seats == want } else { seats.is_empty() });
+    let held = match first / DAY_MS == now / DAY_MS {
+        true => by_day.iter().enumerate().all(|(d, seats)| if d == today { seats == want } else { seats.is_empty() }),
+        false => &by_day.iter().flatten().cloned().collect::<BTreeSet<_>>() == want,
+    };
     let days: Vec<Value> = by_day.iter().enumerate().filter(|(_, seats)| !seats.is_empty()).map(|(d, seats)| json!({ "day": d + 1, "seats": seats })).collect();
     Ok((held, json!(days)))
 }
