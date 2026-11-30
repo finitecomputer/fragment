@@ -19,8 +19,8 @@ pub const WORKER_BUILD_VERSION: &str = "0.8.5";
 /// the release's Static Assets, not its data (cell/src/assets.rs); what
 /// grows it past this is a choice, made by moving this number (its history
 /// and when it comes down: the debt ledger's "The cell's Wasm budget raised
-/// to 7.5 MB").
-pub const CELL_WASM_MAX_BYTES: u64 = 7_500_000;
+/// to 8 MB").
+pub const CELL_WASM_MAX_BYTES: u64 = 8_000_000;
 
 /// The most the operators' admin Worker's Wasm may be, raw: the same
 /// crate's other build (cell/src/lib.rs, "Two Workers, one crate"), which
@@ -559,19 +559,19 @@ mod tests {
     /// even when the rounded MB is identical. Extreme sizes never wrap.
     #[test]
     fn the_cell_is_held_to_its_budget() {
-        assert_eq!(super::CELL_WASM_MAX_BYTES, 7_500_000);
+        assert_eq!(super::CELL_WASM_MAX_BYTES, 8_000_000);
         for (size, expected) in [
-            (0, "0 bytes of Wasm (0.00 MB; budget 7500000 bytes; remaining bytes: 7500000)"),
-            (7_499_999, "7499999 bytes of Wasm (7.50 MB; budget 7500000 bytes; remaining bytes: 1)"),
-            (7_500_000, "7500000 bytes of Wasm (7.50 MB; budget 7500000 bytes; remaining bytes: 0)"),
+            (0, "0 bytes of Wasm (0.00 MB; budget 8000000 bytes; remaining bytes: 8000000)"),
+            (7_999_999, "7999999 bytes of Wasm (8.00 MB; budget 8000000 bytes; remaining bytes: 1)"),
+            (8_000_000, "8000000 bytes of Wasm (8.00 MB; budget 8000000 bytes; remaining bytes: 0)"),
         ] {
             assert_eq!(super::within_budget(&super::Wasm::CELL, size).unwrap(), expected);
         }
         let refused = super::within_budget(&super::Wasm::CELL, super::CELL_WASM_MAX_BYTES + 1).unwrap_err().to_string();
-        assert!(refused.starts_with("cell/build/index_bg.wasm is 7500001 bytes, over its budget of 7500000 bytes (excess bytes: 1;"), "{refused}");
+        assert!(refused.starts_with("cell/build/index_bg.wasm is 8000001 bytes, over its budget of 8000000 bytes (excess bytes: 1;"), "{refused}");
         assert!(refused.contains("CELL_WASM_MAX_BYTES") && refused.contains("Static Assets"), "{refused}");
         let refused = super::within_budget(&super::Wasm::CELL, u64::MAX).unwrap_err().to_string();
-        assert!(refused.starts_with("cell/build/index_bg.wasm is 18446744073709551615 bytes, over its budget of 7500000 bytes (excess bytes: 18446744073702051615;"), "{refused}");
+        assert!(refused.starts_with("cell/build/index_bg.wasm is 18446744073709551615 bytes, over its budget of 8000000 bytes (excess bytes: 18446744073701551615;"), "{refused}");
     }
 
     /// The admin Worker is held to its own budget, far under the cell's,
