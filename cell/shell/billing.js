@@ -434,7 +434,8 @@ export async function billingSections(helpers, ledger, mine, back) {
     billing.append(line("Seat", `${KIND[ledger?.plan] ?? "A seat"}, given to everyone here`));
     // A default plan is no org seat: someone in no org may buy their own,
     // but the welcome sends this non-guest home before offering Checkout.
-    if (offer && !mine.org) {
+    // None beside a seat offered: that is theirs to accept, below.
+    if (offer && !mine.org && !seatOffered(mine)) {
       // its failure's words by the refusal's reason, as every Checkout's
       const buy = button(
         `Buy an always-on seat, ${price(offer.seatMicros)} a month`,
