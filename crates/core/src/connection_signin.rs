@@ -185,13 +185,15 @@ pub fn revoke_form(token: &str) -> String {
 /// The scopes that only sign a person in, or keep them signed in: OpenID
 /// Connect's `openid`, `email`, `profile` and `offline_access` (a refresh
 /// token: OpenID Connect Core 11, which Microsoft and Atlassian ask for by
-/// that name), and Google's long names for `email` and `profile`. A
+/// that name), Google's long names for `email` and `profile`, and Slack's
+/// `identify`, which it adds beside any user scope and names in a renewal's
+/// answer (docs.slack.dev, reference/scopes/identify, read 2026-11-29). A
 /// provider grants them beside whatever else the person allows (Google's
 /// granular consent offers no box for them; Microsoft may leave
 /// `offline_access` out of its answer's `scope`), so a grant of these alone
 /// lets an agent do nothing (`tokens_of` refuses it), none is ever missing, and
 /// none tells an access.
-pub const IDENTITY_SCOPES: [&str; 6] = ["openid", "email", "profile", "offline_access", "https://www.googleapis.com/auth/userinfo.email", "https://www.googleapis.com/auth/userinfo.profile"];
+pub const IDENTITY_SCOPES: [&str; 7] = ["openid", "email", "profile", "offline_access", "identify", "https://www.googleapis.com/auth/userinfo.email", "https://www.googleapis.com/auth/userinfo.profile"];
 
 fn identity(scope: &str) -> bool {
     IDENTITY_SCOPES.contains(&scope)
@@ -1176,9 +1178,11 @@ mod tests {
     /// token, and `expires_in` 43,200, only with rotation on). Valid: read
     /// only asks for its scopes as `user_scope` and no `scope`; that answer
     /// is a grant of read only, imported with each scope; read and write's
-    /// is read and write. Invalid: an answer with no `authed_user` (Slack's
+    /// is read and write; a renewal's scopes, which add `identify`, are the
+    /// access they were. Invalid: an answer with no `authed_user` (Slack's
     /// `ok: false`, or its app's token alone), or one with no refresh token
-    /// (rotation off), imports nothing; a row whose parameter is another
+    /// (rotation off), imports nothing; `identify` alone is no scope to act
+    /// on; a row whose parameter is another
     /// protocol one, or the authorize URL's own, whose joiner is neither a
     /// space nor a comma, or whose grant field is no field name, is refused.
     #[test]
@@ -1205,6 +1209,12 @@ mod tests {
         assert_eq!((access_of(&o, &got.scopes), missing(read_scopes, &got.scopes)), (Some(ConnectionAccess::Read), vec![]));
         let wrote = of(&answer("channels:history,channels:read,search:read,chat:write"), &o.access.write.scopes).expect("read and write");
         assert_eq!(access_of(&o, &wrote.scopes), Some(ConnectionAccess::Write));
+        // a renewal's scopes, as real Slack answered them: `identify` beside
+        // what was granted, which is no access of its own
+        let renewed = |scopes: &[&str]| ["identify"].iter().chain(scopes).map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!((access_of(&o, &renewed(&read)), missing(read_scopes, &renewed(&read))), (Some(ConnectionAccess::Read), vec![]), "renewed, it is still read only");
+        assert_eq!(access_of(&o, &renewed(&["channels:read", "chat:write"])), Some(ConnectionAccess::Write));
+        assert_eq!(of(&answer("identify"), read_scopes).err(), Some(Refused::NoScopes), "who they are alone is nothing to do");
         let refused = json!({ "ok": false, "error": "invalid_code" });
         let bots = json!({ "ok": true, "access_token": "xoxb-mock", "token_type": "bot", "scope": "chat:write", "refresh_token": "xoxe-1-bot", "expires_in": 43200 });
         let mut unrotated = answer("channels:history");
