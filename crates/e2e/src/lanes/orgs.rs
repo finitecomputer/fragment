@@ -131,6 +131,37 @@ pub fn orgs(s: &mut Suite, api: &Api) -> Result<()> {
             && again.status == 200 && again.body["created"] == false && again.body["seat"]["id"] == first.body["seat"]["id"] && again.body["org"]["id"] == founded.as_str(),
         json!([first.body, mate.body, again.body]),
     );
+    // a comp that names no org never takes an admin's place offered in an
+    // org made for someone else, even once that offer is its oldest row
+    // (its maker stepped down and left): it makes their own
+    let ann = api.person()?;
+    let made = comp(json!({ "email": Api::email_of(&ann), "kind": "seat" }))?;
+    let anns_org = made.body["org"]["id"].as_str().unwrap_or("").to_string();
+    let ben_email = email("ben");
+    let place = api.signed(&ann, "POST", "/api/org/admins", Some(&json!({ "email": ben_email })))?;
+    let seated = comp(json!({ "email": ben_email, "kind": "seat", "org": anns_org }))?;
+    let ben_offer = seated.body["seat"]["id"].as_str().unwrap_or("").to_string();
+    let cat = api.person()?;
+    let cats = api.signed(&ann, "POST", "/api/org/admins", Some(&json!({ "email": Api::email_of(&cat) })))?;
+    let took = api.signed(&cat, "POST", &format!("/api/seat/offers/{}/accept", cats.body["admin"]["id"].as_str().unwrap_or("")), Some(&json!({})))?;
+    let stepped = api.signed(&ann, "DELETE", &format!("/api/org/admins/{}", made.body["seat"]["id"].as_str().unwrap_or("")), None)?;
+    let left = api.signed(&ann, "POST", "/api/seat/leave", Some(&json!({})))?;
+    anyhow::ensure!(
+        made.status == 200 && place.status == 200 && seated.status == 200 && seated.body["seat"]["admin"] == true && took.status == 200 && stepped.status == 200 && left.status == 200,
+        "ann's org, ben's offer, cat its admin, ann gone: {}",
+        json!([made.body, place.body, seated.body, took.body, stepped.body, left.body])
+    );
+    let ben = Keys::generate();
+    let ben_session = api.sign_in(&ben_email)?;
+    api.approve(&ben_session, &ben)?;
+    let own = comp(json!({ "email": ben_email, "kind": "seat" }))?;
+    let bens = api.signed(&ben, "GET", "/api/seat", None)?;
+    s.ok(
+        "an admin's place and comped seat offered in another's org, now its oldest row, is not taken by a comp that names no org: they get an org of their own, the offer still waiting",
+        own.status == 200 && own.body["created"] == true && own.body["org"]["id"].is_string() && own.body["org"]["id"] != anns_org.as_str()
+            && bens.body["org"]["id"] == own.body["org"]["id"] && bens.body["offered"].as_array().is_some_and(|o| o.iter().any(|o| o["id"] == ben_offer.as_str())),
+        json!([own.body, bens.body]),
+    );
     if !s.hosted() {
         let sent = s.mail.sent_to(&bob_email);
         s.ok("the email is mailed where to sign in to accept it", r.body["mailed"] == true && sent.len() == 1 && sent[0].text.contains("Sign in with this email address to accept it"), format!("{sent:?}"));
