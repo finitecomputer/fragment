@@ -674,7 +674,7 @@ pub(super) fn stored_checks(s: &mut Suite, api: &Api, owner_id: &str, id: &str, 
     let before = entries(api, owner_id, &format!("stored:{id}:")).len();
     let owed = lever_with(api, id, json!({ "op": "stored", "ms": DAY_MS, "on": false }))?;
     let counted = &owed.body["stored"];
-    let row = &counted["owed"];
+    let row = &owed.body["owed"]["rows"][0];
     let reference = row["ref"].as_str().unwrap_or_default().to_string();
     let (saves, disk) = (counted["savesBytes"].as_u64().unwrap_or(0), counted["diskBytes"].as_u64().unwrap_or(0));
     let kept = if on_disk { disk > 0 } else { saves > 0 && disk == 0 };
@@ -688,7 +688,7 @@ pub(super) fn stored_checks(s: &mut Suite, api: &Api, owner_id: &str, id: &str, 
     let once = charged.iter().filter(|e| e["ref"] == reference.as_str()).count() == 1;
     s.ok(
         "the row owed reaches its owner's ledger once, charged as storage",
-        sent.status == 200 && sent.body["stored"].get("owed").is_none() && charged.len() == before + 1 && once && charged.iter().all(|e| e["entry"]["charge"].as_i64().is_some_and(|c| c > 0)),
+        sent.status == 200 && sent.body["owed"].is_null() && charged.len() == before + 1 && once && charged.iter().all(|e| e["entry"]["charge"].as_i64().is_some_and(|c| c > 0)),
         json!({ "sent": sent.body, "charged": charged }),
     );
     Ok(())

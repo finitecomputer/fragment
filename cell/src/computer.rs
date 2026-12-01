@@ -1743,14 +1743,14 @@ impl ComputerCell {
     /// next count starts afresh and charges nothing for the time before it.
     fn stored(&self) -> CellResult<Stored> {
         let Some(text) = self.meta(MetaKey::Stored)? else { return Ok(Stored::default()) };
-        Ok(crate::json_text(&text).unwrap_or_else(|e| {
-            console_error!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "stored": "unread", "error": e.to_string() }));
+        Ok(Stored::read(&text).unwrap_or_else(|| {
+            console_error!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "stored": "unread", "row": text }));
             Stored::default()
         }))
     }
 
     fn set_stored(&self, stored: &Stored) -> CellResult<()> {
-        self.set_meta(MetaKey::Stored, &serde_json::to_string(stored).expect("a count serializes"))
+        self.set_meta(MetaKey::Stored, &stored.text())
     }
 
     /// When its alarm next counts what it keeps in the bucket, or sends a row
@@ -1762,7 +1762,7 @@ impl ComputerCell {
             return Ok(None);
         }
         let stored = self.stored()?;
-        let due = if stored.owed.is_some() { i64::MIN } else { stored.due_ms() };
+        let due = if stored.owed_from_ms.is_some() { i64::MIN } else { stored.due_ms() };
         Ok(Some(due.max(self.stored_retry_ms.get()).max(js::now_ms())))
     }
 
@@ -1790,14 +1790,15 @@ impl ComputerCell {
     async fn count_stored_once(&self, back_ms: i64, send: bool) -> CellResult<Stored> {
         let (id, owner) = (self.must(MetaKey::Id)?, self.must(MetaKey::Owner)?);
         let mut stored = self.stored()?;
-        if back_ms > 0 {
+        // never a row owed's: it is made again the same until it is taken
+        if back_ms > 0 && stored.owed_from_ms.is_none() {
             stored.at_ms = stored.at_ms.map(|at| at - back_ms);
             self.set_stored(&stored)?;
         }
-        if send && stored.owed.is_some() {
-            stored = self.send_stored(&owner, stored).await?;
+        if send {
+            stored = self.send_stored(&id, &owner, stored).await?;
         }
-        if stored.owed.is_some() || js::now_ms() < stored.due_ms() {
+        if stored.owed_from_ms.is_some() || js::now_ms() < stored.due_ms() {
             return Ok(stored);
         }
         let saves = self.saves()?.stored_bytes();
@@ -1814,13 +1815,13 @@ impl ComputerCell {
         // as stored now: the lever's write above is the only other, and no
         // other count runs (`counting`); a wipe meanwhile refuses the write
         let mut stored = self.stored()?;
-        if stored.owed.is_some() {
+        if stored.owed_from_ms.is_some() {
             return Ok(stored);
         }
-        stored.count(&id, js::now_ms(), saves, disk);
+        stored.count(js::now_ms(), saves, disk);
         self.set_stored(&stored)?;
-        if send && stored.owed.is_some() {
-            stored = self.send_stored(&owner, stored).await?;
+        if send {
+            stored = self.send_stored(&id, &owner, stored).await?;
         }
         Ok(stored)
     }
@@ -1829,16 +1830,16 @@ impl ComputerCell {
     /// the ledger has it, charged now or before, or refused for good (logged:
     /// a refusal changed nothing there). A ledger that did not answer keeps
     /// it owed, sent again `STORED_RETRY_MS` later (`stored_due`).
-    async fn send_stored(&self, owner: &str, mut stored: Stored) -> CellResult<Stored> {
-        let Some(batch) = stored.owed_batch() else { return Ok(stored) };
+    async fn send_stored(&self, id: &str, owner: &str, mut stored: Stored) -> CellResult<Stored> {
+        let Some(batch) = stored.owed_batch(id) else { return Ok(stored) };
         match crate::ledger::ask(&self.env, owner, &batch).await {
             Ok(metered) if metered.refused.is_empty() => {}
-            Ok(metered) => console_error!("{}", json!({ "computer": self.meta(MetaKey::Id)?, "stored": batch.batch, "refused": metered.refused.first().map(|r| &r.why) })),
-            Err(e) if e.refused.is_some() => console_error!("{}", json!({ "computer": self.meta(MetaKey::Id)?, "stored": batch.batch, "refused": e.message })),
+            Ok(metered) => console_error!("{}", json!({ "computer": id, "stored": batch.batch, "refused": metered.refused.first().map(|r| &r.why) })),
+            Err(e) if e.refused.is_some() => console_error!("{}", json!({ "computer": id, "stored": batch.batch, "refused": e.message })),
             // owed still, sent again once `STORED_RETRY_MS` passed (`count_stored`)
             Err(e) => return Err(e.into()),
         }
-        stored.took(&batch.batch);
+        stored.took();
         self.set_stored(&stored)?;
         Ok(stored)
     }
@@ -4071,7 +4072,7 @@ impl ComputerCell {
             }
             "stored" => {
                 let stored = self.count_stored(b.ms.map_or(0, i64::from), b.on != Some(false)).await?;
-                Ok(json!({ "computer": id, "stored": stored }))
+                Ok(json!({ "computer": id, "stored": stored, "owed": stored.owed_batch(&id) }))
             }
             // its disk's row (docs/computers.md, "A disk"), as stored
             "fpac" => {
