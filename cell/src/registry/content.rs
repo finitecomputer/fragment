@@ -134,8 +134,11 @@ const INVOICED_CLEARED: &str = "invoiced-cleared";
 
 /// An org's invoiced mark: its governance log's latest entry of setting or
 /// clearing it (its prepaid seats read by SQLite, in the entry's detail).
+/// Each is kept under its request `invoiced:<id>` (`mark_invoiced`): the
+/// range reads those alone off the log's (org, request) index, never the
+/// org's seat history, which every seat read would otherwise scan.
 const MARK_SQL: &str = "SELECT action, at, json_extract(detail, '$.seats') AS seats FROM org_governance
-  WHERE org = ? AND action IN ('invoiced', 'invoiced-cleared') ORDER BY seq DESC LIMIT 1";
+  WHERE org = ? AND request >= 'invoiced:' AND request < 'invoiced;' AND action IN ('invoiced', 'invoiced-cleared') ORDER BY seq DESC LIMIT 1";
 
 #[derive(Deserialize)]
 struct MarkRow {
@@ -174,11 +177,13 @@ struct Tx(SqlStorage);
 
 impl Tx {
     fn exec(&self, q: &str, binds: Vec<SqlStorageValue>) -> CellResult<()> {
+        super::seat_log::refuse(q)?;
         self.0.exec(q, binds)?;
         Ok(())
     }
 
     fn rows<T: DeserializeOwned>(&self, q: &str, binds: Vec<SqlStorageValue>) -> CellResult<Vec<T>> {
+        super::seat_log::refuse(q)?;
         Ok(self.0.exec(q, binds)?.to_array()?)
     }
 
@@ -630,9 +635,13 @@ impl RegistryCell {
         )?;
         let offers = offers.into_iter().map(|r| self.offer_view(&org, r)).collect::<CellResult<Vec<_>>>()?;
         let before = i64::try_from(b.before.unwrap_or(i64::MAX as u64)).map_err(|_| CellError::invalid("before is a log entry's number"))?;
+        // its seat history is billing's (docs/billing.md, "Seat history"):
+        // an operator's to read here, never a content admin's (decision 69)
+        let seats = SqlStorageValue::Integer(i64::from(b.by.is_none()));
         let log = self.rows::<LogRow>(
-            "SELECT seq, at, actor, action, subject, request, detail FROM org_governance WHERE org = ? AND seq < ? ORDER BY seq DESC LIMIT ?",
-            vec![org.id.as_str().into(), SqlStorageValue::Integer(before), SqlStorageValue::Integer(LOG_PAGE as i64)],
+            "SELECT seq, at, actor, action, subject, request, detail FROM org_governance WHERE org = ? AND seq < ? AND (? OR action NOT LIKE 'seat-%')
+             ORDER BY seq DESC LIMIT ?",
+            vec![org.id.as_str().into(), SqlStorageValue::Integer(before), seats, SqlStorageValue::Integer(LOG_PAGE as i64)],
         )?;
         let next = (log.len() as u64 == LOG_PAGE).then(|| log.last().map(|e| e.seq)).flatten();
         Ok(OrgContent { org: org.reference(), people, offers, log: log.into_iter().map(LogRow::entry).collect(), next })
@@ -767,7 +776,10 @@ impl RegistryCell {
             // its paid seats (its subscription ended) are comps from now,
             // their holders' plans pushed; bounded: an org's seats
             let comped: Vec<Held> = match on {
-                true => tx.rows("UPDATE org_members SET comped = 1 WHERE org = ? AND seat IS NOT NULL AND comped = 0 RETURNING person", vec![id.as_str().into()])?,
+                true => {
+                    super::seat_log::by(super::seat_log::By::Staff, &operator)?;
+                    super::seat_log::rows(&tx.0, &id, "UPDATE org_members SET comped = 1 WHERE org = ? AND seat IS NOT NULL AND comped = 0 RETURNING person", vec![id.as_str().into()])?
+                }
                 false => vec![],
             };
             let people: Vec<String> = comped.iter().filter_map(|h| h.person.clone()).collect();
