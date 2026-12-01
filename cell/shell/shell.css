@@ -1484,12 +1484,11 @@ button.skills-row-managed { flex-direction: row; align-items: center; gap: 14px;
    apps, a row each on a glass card over the wallpaper, and their search,
    always at its foot. With no window open it is the desktop, the list
    rising from the search and scrolling past its room; with windows, the
-   search alone, the list over them while it is in use (.finding). With no
-   app, Add alone, under the empty desktop's words (.bare). */
+   search alone, the list over them while it is in use (.finding). */
 .desktop-dock { --dock-glass: color-mix(in srgb, var(--bg-sidebar) 80%, transparent); position: relative; display: flex; flex: none; flex-direction: column; gap: 8px; min-height: 0; padding: 0 8px 8px; }
-.viewer.is-empty .desktop-dock:not(.bare) { flex: 1; padding-top: 8px; }
+.viewer.is-empty .desktop-dock { flex: 1; padding-top: 8px; }
 .dock-list { display: flex; flex-direction: column; min-height: 0; margin-top: auto; overflow-y: auto; overscroll-behavior: contain; border-radius: 12px; background: var(--dock-glass); -webkit-backdrop-filter: blur(20px) saturate(1.4); backdrop-filter: blur(20px) saturate(1.4); box-shadow: 0 0 0 1px var(--border), 0 8px 24px rgba(0,0,0,.16); }
-.viewer:not(.is-empty) .desktop-dock:not(.finding, .bare) .dock-list { display: none; }
+.viewer:not(.is-empty) .desktop-dock:not(.finding) .dock-list { display: none; }
 .viewer:not(.is-empty) .desktop-dock.finding .dock-list { position: absolute; z-index: 6; left: 8px; right: 8px; bottom: calc(100% + 8px); max-height: min(480px, calc(var(--vh) * .6), var(--find-room, 480px)); box-shadow: 0 0 0 1px var(--border-strong), 0 12px 32px rgba(0,0,0,.32); }
 #apps { display: flex; flex-direction: column; gap: 1px; margin: 0; padding: 4px; }
 #apps:not(:has(> :not([hidden]))) { display: none; }
@@ -1525,20 +1524,8 @@ button.skills-row-managed { flex-direction: row; align-items: center; gap: 14px;
 .dock-find input::placeholder { color: var(--text-secondary); opacity: 1; }
 .dock-find input::-webkit-search-cancel-button { display: none; -webkit-appearance: none; }
 .dock-find-clear { color: var(--text-secondary); }
-.desktop-dock.bare .dock-find { display: none; }
 /* a finger's room: taller rows, a wider settings and the search's height */
 @media (pointer: coarse) { .dock-open { min-height: 52px; } .dock-settings { width: 44px; height: 44px; } .dock-find { height: 44px; } }
-/* an empty desktop: what lands on it, and requests of their agent (shell.js renderDesktopEmpty) */
-.viewer.is-empty .desktop-empty:not([hidden]) { display: flex; }
-.desktop-empty { display: none; flex: 1; flex-direction: column; align-items: center; justify-content: center; gap: 10px; min-height: 0; padding: 24px; color: #fff; text-align: center; text-shadow: 0 1px 2px rgba(0,0,0,.55), 0 2px 8px rgba(0,0,0,.3); }
-.desktop-empty p { margin: 0; }
-.desktop-empty-title { font-size: 17px; font-weight: 600; letter-spacing: -.01em; }
-.desktop-empty-text { font-size: 13px; opacity: .9; }
-.desktop-suggestions { display: flex; flex-direction: column; align-items: center; gap: 8px; margin-top: 4px; }
-.desktop-suggestion { max-width: 100%; min-height: 36px; padding: 7px 16px; border: 1px solid rgba(255,255,255,.28); border-radius: 999px; background: rgba(20,20,20,.38); color: #fff; font-size: 13px; text-shadow: none; -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); transition: background .15s; }
-.desktop-suggestion:hover, .desktop-suggestion:focus-visible { background: rgba(20,20,20,.56); }
-.desktop-empty .prompt-dice { border-color: rgba(255,255,255,.28); background: rgba(20,20,20,.38); text-shadow: none; -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); }
-.desktop-empty .prompt-dice:hover { background: rgba(20,20,20,.56); }
 @media (max-width: 760px) { .desktop-dock { padding-bottom: max(8px, var(--inset-bottom)); } }
 /* Finite's privacy policy and terms, at the end of Settings' Account (the
    first run's footer is platform-pages.css's .page-footer) */

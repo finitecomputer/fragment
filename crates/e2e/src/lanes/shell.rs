@@ -1492,15 +1492,17 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     let desktop = b.until(&page, "document.getElementById('layout').classList.contains('right-open') && document.getElementById('viewer').getBoundingClientRect().width > 0 && !!document.querySelector('#apps #add-app')", wait);
     // its windows (the agents' screens) closed: the desktop itself
     b.eval(&page, "([...document.querySelectorAll('#stack .pane button[aria-label=Close]')].forEach((b) => b.click()), true)")?;
-    let bare = b.until(&page, "document.getElementById('viewer').classList.contains('is-empty') && document.getElementById('desktop-empty').getBoundingClientRect().height > 0", wait);
-    let empty = b.eval(&page, "({ title: document.querySelector('#desktop-empty .desktop-empty-title')?.textContent ?? null, asks: [...document.querySelectorAll('#desktop-empty .desktop-suggestion')].map((b) => b.textContent), die: document.querySelector('#desktop-empty .prompt-dice')?.getAttribute('aria-label') ?? null, apps: document.querySelectorAll('#apps [data-key^=\"app:\"]').length })")?;
+    // no app yet: the dock alone, Add an app over its search, and no words
+    // of its own (the person finds asking for one in Add)
+    let bare = b.until(&page, "document.getElementById('viewer').classList.contains('is-empty') && !!document.querySelector('#desktop-dock .dock-list')?.checkVisibility()", wait);
+    let empty = b.eval(&page, "({ rows: [...document.querySelectorAll('#apps > [data-key]')].filter((r) => r.checkVisibility()).map((r) => r.dataset.key), find: document.getElementById('apps-find').checkVisibility(), words: document.getElementById('viewer').innerText.trim() })")?;
     s.ok(
-        "at a desktop's width the desktop shows beside the chat: no apps yet, it says where they land and offers three ways to ask their agent for one, the first three of the twelve, with a die for three more, and its dock offers Add",
-        desktop && bare && empty["apps"] == 0 && empty["title"] == "Your apps land here" && strings(&empty["asks"]) == APP_PROMPTS[..3] && empty["die"] == DIE_LABEL,
+        "at a desktop's width the desktop shows beside the chat: no apps yet, it is the dock alone, Add an app over its search, saying nothing more",
+        desktop && bare && empty["rows"] == json!(["prompts"]) && empty["find"] == true && empty["words"] == "Add an app",
         &empty,
     );
     let _ = b.screenshot(&page, &shots.join("desktop-empty.png"));
-    let asked_in = app_prompts_ui(s, api, &mut b, &page, &session, &empty["asks"], &shots)?;
+    let asked_in = app_prompts_ui(s, api, &mut b, &page, &session, &shots)?;
     // an app made elsewhere, as the CLI makes one from a template (the
     // shell offers none): in the dock with no reload, its window on a click
     let home = cli_home(s, api, &session, "desktop-cli-home")?;
@@ -1508,7 +1510,7 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     let groceries = made["name"].as_str().unwrap_or("").to_string();
     let docked = b.until(&page, &format!("!!document.querySelector({})", js(&format!("#apps [data-key=\"app:{groceries}\"]"))), wait);
     b.eval(&page, &format!("(document.querySelector({})?.click(), true)", js(&format!("#apps [data-key=\"app:{groceries}\"]"))))?;
-    let window = b.until(&page, "document.querySelectorAll('#apps [data-key^=\"app:\"]').length === 1 && document.querySelector('.viewer iframe') && document.getElementById('desktop-empty').hidden", wait);
+    let window = b.until(&page, "document.querySelectorAll('#apps [data-key^=\"app:\"]').length === 1 && document.querySelector('.viewer iframe')", wait);
     s.ok("an app the CLI makes from a template (`fragment create --template todo`) lands in the dock with no reload, and opens in a window on the desktop", label_of(&groceries) == "groceries" && docked && window, &made);
     // its card, once the platform has shot it: read with the shell's session,
     // shown as a blob URL (the shell's CSP allows `img-src blob:`), larger
@@ -1530,7 +1532,7 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     let _ = b.screenshot(&page, &shots.join("desktop-app-card.png"));
     b.eval(&page, &format!("({icon}?.dispatchEvent(new PointerEvent('pointerleave')), true)"))?;
     let _ = b.screenshot(&page, &shots.join("desktop-app.png"));
-    dock_find_ui(s, &mut b, &page, &groceries, &shots)?;
+    dock_find_ui(s, api, &mut b, &page, &session, &groceries, &shots)?;
     icon_ui(s, &mut b, &page, &groceries, &shots)?;
     light_dismiss_ui(s, &mut b, &page)?;
     deploying_uploads_ui(s, &mut b, &page, &groceries, &shots)?;
@@ -10792,31 +10794,18 @@ fn strings(v: &Value) -> Vec<String> {
 
 /// Asking for an app (Paul, 2026-10-14: "rather than spawning generic apps
 /// we teach the user how to prompt for new apps"), on a desktop's width:
-/// the empty desktop's three ways to ask (`asks`) and the dock's Add's,
-/// three at a time (Paul, 2026-10-16), the same three, no templates; one
-/// pressed goes into the open chat's composer (one of theirs), focused, in
-/// place of what was typed and of a quote, its `…` selected, and nothing
-/// is sent (the chat's records stay as they were). The die deals three
-/// more: never one showing, all twelve in four hands before any again,
-/// the empty desktop's the same hand; one it dealt goes into the composer
-/// as the first did. The chat it went to.
-fn app_prompts_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &str, asks: &Value, shots: &std::path::Path) -> Result<String> {
+/// the dock's Add's ways to ask, three at a time (Paul, 2026-10-16), no
+/// templates; one pressed goes into the open chat's composer (one of
+/// theirs), focused, in place of a quote, its `…` selected, and nothing is
+/// sent (the chat's records stay as they were). The die deals three more:
+/// never one showing, all twelve in four hands before any again; one it
+/// dealt goes into the composer as the first did. The chat it went to.
+fn app_prompts_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &str, shots: &std::path::Path) -> Result<String> {
     let wait = std::time::Duration::from_secs(30);
     let open = open_chat(b, page);
     anyhow::ensure!(own_named(api, session, label_of(&open)).is_ok_and(|n| n == open), "the open chat is theirs: {open}");
     let chat = open.as_str();
     let _ = s.eventually(wait, || b.eval_in_frame(page, chat, "!!document.getElementById('text') && !document.getElementById('text').disabled").ok() == Some(Value::Bool(true)));
-    let before = chat_count(api, session, chat);
-    let first = asks[0].as_str().unwrap_or("").to_string();
-    b.eval(page, "(document.querySelector('#desktop-empty .desktop-suggestion')?.click(), true)")?;
-    let filled = s.eventually(wait, || b.eval_in_frame(page, chat, COMPOSER).ok().is_some_and(|v| v["value"] == first.as_str() && v["focused"] == true));
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    let after = chat_count(api, session, chat);
-    s.ok(
-        "a way to ask on the empty desktop goes into the open chat's composer, focused, and nothing is sent",
-        !first.is_empty() && filled && after == before,
-        json!({ "composer": b.eval_in_frame(page, chat, COMPOSER).unwrap_or(Value::Null), "records": [before, after] }),
-    );
 
     // the dock's Add
     b.click(page, "#add-app")?;
@@ -10830,14 +10819,13 @@ fn app_prompts_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, sessio
     )?;
     let prompts = strings(&shown["prompts"]);
     s.ok(
-        "the dock's Add opens a window on the desktop asking for their own words first, in a field it focuses, then ways to ask their agent for an app, and no templates: three at a time, the first three of the twelve (the empty desktop's), some with a … to make theirs, and a die for three more",
+        "the dock's Add opens a window on the desktop asking for their own words first, in a field it focuses, then ways to ask their agent for an app, and no templates: three at a time, the first three of the twelve, some with a … to make theirs, and a die for three more",
         listed
             && shown["title"] == "Ask for an app"
             && shown["ask"] == "Describe the app you want…"
             && shown["focused"] == true
             && shown["templates"] == false
             && prompts == APP_PROMPTS[..3]
-            && strings(asks) == prompts
             && prompts.iter().any(|p| p.contains('…'))
             && shown["die"] == DIE_LABEL,
         &shown,
@@ -10861,7 +10849,7 @@ fn app_prompts_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, sessio
     let after = chat_count(api, session, chat);
     let _ = b.screenshot(page, &shots.join("desktop-prompt-composed.png"));
     s.ok(
-        "one pressed goes into the open chat's composer in place of what was typed, and clears the reply's quote set just before (a request is no reply), focused, its … selected to type over; the window closes, and nothing is sent",
+        "one pressed goes into the open chat's composer, and clears the reply's quote set just before (a request is no reply), focused, its … selected to type over; the window closes, and nothing is sent",
         quoted && composed && closed && framed && after == before,
         json!({ "composer": b.eval_in_frame(page, chat, COMPOSER).unwrap_or(Value::Null), "records": [before, after], "quoted": quoted, "framed": framed }),
     );
@@ -10877,16 +10865,15 @@ fn app_prompts_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, sessio
         hands.push(strings(&b.eval(page, &hand)?));
     }
     let focused = b.eval(page, &format!("document.activeElement === document.querySelector('{pane} .prompt-dice')"))? == true;
-    let desktop = strings(&b.eval(page, "[...document.querySelectorAll('#desktop-empty .desktop-suggestion')].map((b) => b.textContent)")?);
     let fresh = hands.windows(2).all(|w| {
         let dealt: std::collections::BTreeSet<&String> = w[1].iter().collect();
         dealt.len() == 3 && w[1].iter().all(|p| APP_PROMPTS.contains(&p.as_str()) && !w[0].contains(p))
     });
     let cycled: std::collections::BTreeSet<&String> = hands[..4].iter().flatten().collect();
     s.ok(
-        "its die deals three more each time, none of the three showing: the first hand and three deals show all twelve, none twice, and the next deal none of the last; the empty desktop's is the same hand, and the die keeps the focus",
-        reopened && hands[0] == APP_PROMPTS[..3] && fresh && cycled.len() == 12 && desktop == hands[4] && focused,
-        json!({ "hands": hands, "desktop": desktop, "focused": focused }),
+        "its die deals three more each time, none of the three showing: the first hand and three deals show all twelve, none twice, and the next deal none of the last; and the die keeps the focus",
+        reopened && hands[0] == APP_PROMPTS[..3] && fresh && cycled.len() == 12 && focused,
+        json!({ "hands": hands, "focused": focused }),
     );
     b.until(page, "document.getAnimations().every((a) => a.playState !== 'running' || a.effect?.getComputedTiming().iterations === Infinity)", wait);
     let _ = b.screenshot(page, &shots.join("desktop-prompts-dealt.png"));
@@ -10956,7 +10943,7 @@ fn app_prompts_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, sessio
 /// search is in use; with none, the list is the desktop. "Add an app" stays
 /// its last row, a search that finds nothing too. `app`, their one app, its
 /// window open; open again at the end.
-fn dock_find_ui(s: &mut Suite, b: &mut Browser, page: &Page, app: &str, shots: &std::path::Path) -> Result<()> {
+fn dock_find_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &str, app: &str, shots: &std::path::Path) -> Result<()> {
     let wait = std::time::Duration::from_secs(30);
     let key = format!("app:{app}");
     // the dock's rows a person sees, the one Enter opens starred; its list and search seen
@@ -11008,6 +10995,32 @@ fn dock_find_ui(s: &mut Suite, b: &mut Browser, page: &Page, app: &str, shots: &
             && after["value"] == ""
             && after["list"] == false,
         json!({ "listed": listed, "found": found, "after": after }),
+    );
+
+    // taken off the dock (the Apps page's switch): a search still finds it,
+    // saying so, and with no search it is not listed
+    let off = shell(api, session, "PUT", &format!("/api/fragments/{app}/dock"), Some(&json!({ "dock": false })), &[])?;
+    let marked = b.until(page, &format!("!!document.querySelector({})", js(&format!("#apps [data-key={}].off-dock", js(&key)))), wait);
+    b.click(page, "#apps-find")?;
+    b.until(page, "document.querySelector('#desktop-dock .dock-list').checkVisibility()", wait);
+    let unsearched = b.eval(page, seen)?;
+    b.type_text(page, "groc")?;
+    let searched = b.eval(page, &format!("({{ seen: {seen}, meta: document.querySelector({})?.textContent ?? null }})", js(&format!("#apps [data-key={}] .dock-meta", js(&key)))))?;
+    let _ = b.screenshot(page, &shots.join("desktop-dock-find-hidden.png"));
+    b.press(page, "Escape", false)?;
+    b.press(page, "Escape", false)?;
+    let back = shell(api, session, "PUT", &format!("/api/fragments/{app}/dock"), Some(&json!({ "dock": true })), &[])?;
+    let docked = b.until(page, &format!("!!document.querySelector({}) && !document.querySelector({})", js(&format!("#apps [data-key={}]", js(&key))), js(&format!("#apps [data-key={}].off-dock", js(&key)))), wait);
+    s.ok(
+        "an app taken off the dock is not listed with no search, and a search finds it, saying it is hidden from the dock; put back, it is listed again",
+        off.status < 300
+            && marked
+            && unsearched["rows"] == json!(["prompts"])
+            && searched["seen"]["rows"] == json!([format!("{key}*"), "prompts"])
+            && searched["meta"] == "Hidden from dock"
+            && back.status < 300
+            && docked,
+        json!({ "unsearched": unsearched, "searched": searched }),
     );
 
     // its row's settings: the Apps page at its row, its Appearance open, focused there
