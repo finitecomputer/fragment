@@ -66,7 +66,7 @@ test("outside speaker heard in a room: parsed, attributed, and formatted", () =>
     room: { id: "C0123", name: " #deploys\t", thread: "1790000000.000100" },
     context: [
       { name: "Sam", text: "deploy started", at: 1790000000000 },
-      { name: "Alex", text: "watching\nlogs" },
+      { name: "Rowan", text: "watching\nlogs" },
     ],
   };
   const parsed = parseDoorFields(body, CONN, null, false);

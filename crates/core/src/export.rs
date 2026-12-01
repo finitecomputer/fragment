@@ -1245,11 +1245,11 @@ mod tests {
             "room": { "id": "C0123", "name": "#deploys", "thread": "1790000000.000100" },
             "context": [
                 { "name": "Sam", "text": "deploy started", "at": 1_790_000_000_000i64 },
-                { "name": "Alex", "text": "watching\nlogs" }
+                { "name": "Rowan", "text": "watching\nlogs" }
             ]
         });
         let heard = transcript_part(&Said { channel: "chat", seq: 1, at: 1_791_000_000_000, principal: &conn, author: Some("door"), body: &heard_body }, &names).unwrap();
-        assert!(heard.contains("**Maple Lee** (Slack · #deploys) · 2026-10-03 04:00 UTC\n\n> **Sam:** deploy started\n> **Alex:** watching logs\n\n@Juniper is the deploy green?\n"), "{heard}");
+        assert!(heard.contains("**Maple Lee** (Slack · #deploys) · 2026-10-03 04:00 UTC\n\n> **Sam:** deploy started\n> **Rowan:** watching logs\n\n@Juniper is the deploy green?\n"), "{heard}");
 
         // Markdown/HTML metacharacters in outside speaker, room name, and context are escaped
         let tricky = serde_json::json!({
