@@ -33,6 +33,18 @@ pub const SLEEP_DEADLINE_MS: i64 = 6 * 60_000;
 pub const STOP_LOOK_MS: i64 = 60_000;
 /// Awake time is metered at least this often.
 pub const METER_EVERY_MS: i64 = 5 * 60_000;
+/// What a computer keeps in the platform's bucket (its saves, its disk) is
+/// counted this often, asleep or awake (`Stored`): daily, as a fragment's
+/// storage is.
+pub const STORED_EVERY_MS: i64 = 24 * 3_600_000;
+/// A count of what it keeps, its listing and its row's send (a task of its
+/// own, beside its alarm), ends within this, or is given up and tried again.
+pub const STORED_PASS_MS: i64 = 30_000;
+/// Its disk's listing gives up this long into a pass, leaving the pass the
+/// rest for its row's send: a disk not listed whole by then is not counted
+/// this time.
+pub const STORED_LIST_MS: i64 = 20_000;
+const _: () = assert!(STORED_LIST_MS < STORED_PASS_MS && STORED_PASS_MS < STORED_EVERY_MS, "a listing fits its pass, and a pass its day");
 /// A running computer is heard from at least every `METER_EVERY_MS` (its
 /// alarm), or each step of a save (`SAVE_DEADLINE_MS`), behind whose run
 /// that alarm can wait (the cell's `ALARM_WALL_MS`). An event that comes
