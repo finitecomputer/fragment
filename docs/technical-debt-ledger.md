@@ -677,15 +677,6 @@ unfinished design, not debt.
 - **Delete when:** Cloudflare fixes #362 and a preview round shows no
   `snapshot: "dead"`, or snapshots go (`FRAGMENT_COMPUTER_SNAPSHOTS=off`).
 
-## A computer's saves are not metered
-
-- **Shortcut:** the Computer DO meters awake time and keys, not its
-  `SAVES_KEPT` saves in R2.
-- **Risk:** the platform pays for a large `/data`, three times over.
-- **Delete when:** the Computer DO samples its saves' bytes as
-  `Storage { class: r2 }` to its owner on a schedule, as fragments do
-  their blobs, with a test that a save's bytes reach the ledger.
-
 ## An export can fail when its computer saves three times as it is copied
 
 - **Shortcut:** nothing holds the save an export copies; three newer
