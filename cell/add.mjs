@@ -22,6 +22,7 @@ const standalone = navigator.standalone === true || matchMedia("(display-mode: s
 const SVG = {
   share: ["M12 3v12", "m16 6-4-4-4 4", "M8 9H6a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V10a1 1 0 0 0-1-1h-2"],
   more: ["M5 12h.01", "M12 12h.01", "M19 12h.01"],
+  page: ["M4 7h16", "M4 12h16", "M4 17h10"],
   kebab: ["M12 5h.01", "M12 12h.01", "M12 19h.01"],
   plus: ["M6 3h12a3 3 0 0 1 3 3v12a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3V6a3 3 0 0 1 3-3z", "M12 8v8", "M8 12h8"],
   down: ["M12 4v16", "m5 13 7 7 7-7"],
@@ -88,14 +89,17 @@ function iosSheet() {
   ), el("p", "note", KEPT));
   if (!ipad) document.body.append(arrow("foot", "down"));
 }
-// Safari 26 keeps Share behind ••• unless a person moved its bar (its
-// default, seen 2026-12-01); elsewhere Share is where that browser put it
-const safari26 = Number(/Version\/(\d+)/.exec(agent)?.[1]) >= 26 && !/CriOS|FxiOS|EdgiOS/.test(agent);
+// Safari 27 keeps Share in the menu beside its address (seen on a phone,
+// 27.2), 26 behind ••• unless a person moved its bar (its default, seen on a
+// simulator, 26.5); elsewhere Share is where that browser put it
+const safari = /CriOS|FxiOS|EdgiOS/.test(agent) ? 0 : Number(/Version\/(\d+)/.exec(agent)?.[1] ?? 0);
 function iosBrowser() {
-  const share = safari26 && !ipad
+  const share = safari >= 27 && !ipad
+    ? ["Tap ", icon("page"), " by the address, then ", b("Share"), " ", icon("share"), el("small", null, "No ", icon("page"), "? Tap ", b("Share"), ", or ", icon("more"), " first.")]
+    : safari >= 26 && !ipad
     ? ["Tap ", icon("more"), ", then ", b("Share"), " ", icon("share"), el("small", null, "No ", icon("more"), "? Just tap ", b("Share"), ".")]
     : ["Tap ", b("Share"), " ", icon("share"), el("small", null, "Can’t see it? Tap ", icon("more"), " first.")];
-  const pick = safari26
+  const pick = safari >= 26
     ? ["Tap ", b("View More"), ", then ", b("Add to Home Screen"), " ", icon("plus")]
     : ["Tap ", b("Add to Home Screen"), " ", icon("plus"), el("small", null, "Can’t see it? Tap ", b("View More"), " first.")];
   show(`Put ${title} on your phone`, OWN, steps(share, pick, ["Tap ", b("Add")]), el("p", "note", KEPT));

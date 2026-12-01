@@ -65,17 +65,20 @@ export function addApp(title, art, open) {
   go.onclick = () => { open(); dialog.close(); };
 }
 
-// Safari 26 keeps Share behind ••• unless a person moved its bar
-const safari26 = Number(/Version\/(\d+)/.exec(agent)?.[1]) >= 26 && !/CriOS|FxiOS|EdgiOS|iPad|Macintosh/.test(agent);
+// Safari 27 keeps Share in the menu beside its address, 26 behind ••• unless
+// a person moved its bar (cell/add.mjs)
+const safari = /CriOS|FxiOS|EdgiOS|iPad|Macintosh/.test(agent) ? 0 : Number(/Version\/(\d+)/.exec(agent)?.[1] ?? 0);
 function small(...parts) {
   const hint = el("small");
   hint.append(...parts);
   return hint;
 }
 function finiteSteps() {
-  if (iphone && safari26) {
-    return [step("Tap •••, then ", strong("Share"), " ", icon("share"), small("No •••? Just tap ", strong("Share"), ".")),
-      step("Tap ", strong("View More"), ", then ", strong("Add to Home Screen")), step("Tap ", strong("Add"))];
+  if (iphone && safari >= 26) {
+    const share = safari >= 27
+      ? step("Tap ", icon("pageMenu"), " by the address, then ", strong("Share"), " ", icon("share"), small("No ", icon("pageMenu"), "? Tap ", strong("Share"), ", or ••• first."))
+      : step("Tap •••, then ", strong("Share"), " ", icon("share"), small("No •••? Just tap ", strong("Share"), "."));
+    return [share, step("Tap ", strong("View More"), ", then ", strong("Add to Home Screen")), step("Tap ", strong("Add"))];
   }
   if (iphone) {
     return [step("Tap ", strong("Share"), " ", icon("share"), small("Can’t see it? Tap ••• first.")),
