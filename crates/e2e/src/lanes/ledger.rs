@@ -81,14 +81,21 @@ const BROWSER_MEMOS: [(&str, &[u8]); 4] = [
 const MEMO_SECONDS: (f64, f64) = (1.9, 2.2);
 
 /// Whether `milli` thousandths of a neuron is what the route charges for
-/// `lo..=hi` seconds of audio (fragment_core::transcribe::usage_of).
+/// `lo..=hi` seconds of audio (fragment_core::transcribe::usage_of), on
+/// Workers AI's Whisper at its price (`crate::whisper_slot`).
 fn charged_for(milli: u64, (lo, hi): (f64, f64)) -> bool {
-    let at = |seconds: f64| fragment_core::transcribe::usage_of(&json!({ "transcription_info": { "duration": seconds } }));
+    let at = |seconds: f64| fragment_core::transcribe::usage_of(&whisper(), &json!({ "transcription_info": { "duration": seconds } }));
     match (at(lo), at(hi)) {
         (Some(Usage::Neurons { milli: lo }), Some(Usage::Neurons { milli: hi })) => (lo..=hi).contains(&milli),
         _ => false,
     }
 }
+/// The transcription slot the node names, and a deployment the hosted lane
+/// meets: Workers AI's Whisper at its price (`crate::whisper_slot`).
+pub(super) fn whisper() -> fragment_core::transcribe::Slot {
+    fragment_core::transcribe::slot_of(&mut json!({ "transcription": crate::whisper_slot() })).expect("the e2e's slot is a deployment's").expect("named")
+}
+
 /// Its decisions (fragment_core::decide).
 const DECIDE_ROUTE: &str = "/api/models/v1/decide";
 const GLM: &str = "@cf/zai-org/glm-5.3";
@@ -445,6 +452,28 @@ pub fn ledger_lane(s: &mut Suite, api: &Api) -> Result<()> {
         skipped,
         json!({ "cards": super::site::cards(api, &guest_app), "events": super::site::event_kinds(api, &guest, &guest_app), "skipsBefore": skips_before }),
     );
+    // a canceled seat makes no new fragment (`permit::guest`), but an app
+    // made before is written to and shot as before: its card is a write's
+    if s.shoots_cards() {
+        let lapsed = api.person()?;
+        let comped = api.signed(&s.operator, "POST", "/api/admin/seats", Some(&json!({ "email": Api::email_of(&lapsed), "kind": "seat" })))?;
+        let seat = comped.body["seat"]["id"].as_str().unwrap_or("").to_string();
+        anyhow::ensure!(comped.status == 200 && s.eventually(wait, || ledger(api, &lapsed)["seat"] == "active"), "a comped seat: {comped}");
+        let app = s.named(api, &lapsed, "ledger-lapsed")?;
+        let c = s.create(api, &lapsed, &app)?;
+        ship(s, &c, LEDGER_APP, LEDGER_JSON);
+        landed(s, api, &lapsed, &app, wait);
+        let ended = api.signed(&s.operator, "DELETE", &format!("/api/admin/seats/{seat}"), None)?;
+        anyhow::ensure!(ended.status == 200 && s.eventually(wait, || ledger(api, &lapsed)["seat"] == "canceled"), "its comp ended: {ended}");
+        s.commit(&c, &[("notes/lapsed.md", Some(b"a canceled seat deploys"))]);
+        let live = s.deploy(&c);
+        let card = super::site::card_showing(s, api, &lapsed, &app, &live);
+        s.ok(
+            "a canceled seat's app, made before, still gets its deploy's preview card (a write's, not a new fragment's)",
+            card.is_some(),
+            json!({ "ledger": ledger(api, &lapsed), "events": super::site::event_kinds(api, &lapsed, &app) }),
+        );
+    }
 
     // ---- an AI step: gated, then charged after it from the usage it reported
     let name = s.named(api, &owner, "ledger")?;
@@ -1381,7 +1410,7 @@ fn transcription_form(fields: &[(&str, &str)], audio: &[u8]) -> Vec<u8> {
 }
 
 /// A transcription, signed by `keys`: the form's fields and its audio.
-fn transcription_call(api: &Api, keys: &Keys, fields: &[(&str, &str)], audio: &[u8]) -> Result<Reply> {
+pub(super) fn transcription_call(api: &Api, keys: &Keys, fields: &[(&str, &str)], audio: &[u8]) -> Result<Reply> {
     api.call(Call {
         method: "POST",
         url: format!("{}{TRANSCRIBE_ROUTE}", api.base),
@@ -1810,7 +1839,7 @@ mod tests {
     /// on the fakes, Whisper's 2 s.
     #[test]
     fn a_memo_is_charged_at_its_length() {
-        let milli = |seconds: f64| match fragment_core::transcribe::usage_of(&json!({ "transcription_info": { "duration": seconds } })) {
+        let milli = |seconds: f64| match fragment_core::transcribe::usage_of(&whisper(), &json!({ "transcription_info": { "duration": seconds } })) {
             Some(Usage::Neurons { milli }) => milli,
             other => panic!("{seconds} s is {other:?}"),
         };
