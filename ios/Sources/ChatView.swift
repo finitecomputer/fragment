@@ -157,7 +157,9 @@ struct ChatView: View {
             return .handled
         })
         .background(FragmentStyle.background)
-        .safeAreaInset(edge: .bottom, spacing: 0) {
+        // a bar, not an inset: no fill of its own, the chat runs on under its
+        // glass, fading softly as it goes (the scroll edge effect, as at the top)
+        .safeAreaBar(edge: .bottom, spacing: 0) {
             VStack(spacing: 0) {
                 if let error = session.error {
                     Text(error).font(.caption).foregroundStyle(.secondary).padding(.horizontal, 20).padding(.top, 8)
@@ -190,7 +192,7 @@ struct ChatView: View {
                     steer: { recording in session.steers(recording: recording) ? { await session.steer(recording: recording) } : nil },
                     quote: session.replyTo.map { quoted in (quoted.text, { session.replyTo = nil }) },
                     focused: $composerFocused)
-            }.background(FragmentStyle.background)
+            }
         }
         // under the keyboard too: its rounded top corners show the chat's own
         // color, not the window's white or black
