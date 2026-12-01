@@ -1452,6 +1452,9 @@ fn check_by_keys(b: &mut crate::browser::Browser, page: &crate::browser::Page, s
 /// The room a move-big computer has: less than its stage, more than what
 /// its import keeps on the disk.
 const BIG_ROOM: u64 = 24 * 1024 * 1024;
+/// A git worktree's `.git` file in the old home: a path git refuses, so
+/// storage does (FIN-863).
+const WORKTREE_GIT: &str = "workspace/candidate-1/.git";
 
 /// A move bigger than its new computer can hold (2026-11-18: an old
 /// agent's 47 GB import failed on a computer with about 10 GB free). The
@@ -1495,10 +1498,12 @@ pub fn move_big(s: &mut Suite, api: &Api) -> Result<()> {
         ("workspace/photos/garden.jpg", pattern(3 * MIB, 2)),
         ("workspace/datasets/readings.csv", pattern(6 * MIB, 3)),
         // what the files' pick leaves: weights larger than the computer's
-        // room, a project's history (a hidden folder), a key file
+        // room, a project's history (a hidden folder), a worktree's `.git`
+        // file (each at a path git refuses, FIN-863), a key file
         ("workspace/models/llama.gguf", pattern(30 * MIB, 4)),
         ("workspace/projects/app/.git/HEAD", b"ref: refs/heads/main\n".to_vec()),
         ("workspace/projects/app/.git/objects/ab/cdef", pattern(4096, 5)),
+        (WORKTREE_GIT, b"gitdir: /home/hermes/workspace/projects/app/.git/worktrees/candidate-1\n".to_vec()),
         ("workspace/projects/app/.env", b"TOKEN=not-read".to_vec()),
     ];
     let files = fragment_fakes::old_home::stage(&crate::devstack::repo_root(), &zip_at, &extra)?;
@@ -1603,13 +1608,17 @@ pub fn move_big(s: &mut Suite, api: &Api) -> Result<()> {
         let dir = notes.join(p.rsplit_once('/').map_or("", |(d, _)| d));
         std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|n| n.to_string_lossy().ends_with(".offloaded.md") && record(n).is_some_and(|r| r["from"].as_str().is_some_and(|f| f.ends_with(&from))))
     };
-    // where a note says its first file is in storage: its record's `at`, and the file's path from it
+    // where a note says its first file is in storage: its record's `at`, and
+    // the file's path from it (or the name it is kept by, FIN-863)
     let kept_at = |p: &str| -> Option<String> {
         let r = record(&note_for(p)?)?;
-        Some(format!("{}/{}", r["at"].as_str()?, r["files"][0]["path"].as_str()?))
+        let f = &r["files"][0];
+        Some(format!("{}/{}", r["at"].as_str()?, f["stored"].as_str().or(f["path"].as_str())?))
     };
     let deeps = [deep.as_str(), deep_long.as_str(), deep_noted.as_str()];
-    let deep_at: std::collections::BTreeMap<&str, String> = deeps.iter().map(|p| (*p, kept_at(p).unwrap_or_default())).collect();
+    // at paths git refuses (FIN-863), each kept alone too
+    let refused = [WORKTREE_GIT, "workspace/projects/app/.git/HEAD", "workspace/projects/app/.git/objects/ab/cdef"];
+    let deep_at: std::collections::BTreeMap<&str, String> = deeps.iter().chain(&refused).map(|p| (*p, kept_at(p).unwrap_or_default())).collect();
     let deep_notes: Vec<Option<std::path::PathBuf>> = deeps.iter().map(|p| note_for(p)).collect();
     // count and hash every file of the stage: each in one place, whole, but those never read
     let read = |fragment: &str, path: &str| api.signed(&owner, "GET", &format!("/api/f/{fragment}/file?path={}", crate::api::url_enc(path)), None);
@@ -1667,6 +1676,20 @@ pub fn move_big(s: &mut Suite, api: &Api) -> Result<()> {
         "a file too deep for its own place is kept whole under a short one (a shorter one for a long name, its note named short), its note where it was, and comes back there by its own name (one named as a note is too), checked against the old one",
         short(&deep, "home/.long/", 24) && short(&deep_noted, "home/.long/", 24) && short(&deep_long, ".long/", 16) && deep_backs.iter().all(|b| b["ok"] == true),
         json!({ "at": deep_at, "backs": deep_backs }),
+    );
+    // each back by where it was
+    let mut git_backs = Vec::new();
+    for p in refused {
+        let want = files.iter().find(|(f, _)| f.as_str() == p).map(|(_, b)| b.clone());
+        let note = note_for(p);
+        let out = back(s, &notes.join(p));
+        let ok = out.status.success() && want.is_some() && std::fs::read(notes.join(p)).ok() == want && note.as_ref().is_some_and(|n| n == &note_of(p) && !n.exists());
+        git_backs.push(json!({ "ok": ok, "at": deep_at[p], "out": String::from_utf8_lossy(&out.stdout), "err": String::from_utf8_lossy(&out.stderr) }));
+    }
+    s.ok(
+        "a file at a path git refuses (a worktree's `.git` file, a project's history) is kept whole under a short place, the `.git` file by another name, its note where it was, and comes back there by its own name, checked against the old one",
+        refused.iter().all(|p| short(p, "home/.long/", 24)) && deep_at[WORKTREE_GIT].ends_with("/~git") && git_backs.iter().all(|b| b["ok"] == true),
+        json!({ "backs": git_backs }),
     );
     let again = store(s)?;
     s.ok(
