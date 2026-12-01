@@ -23,7 +23,7 @@ use fragment_core::permit::Action;
 use fragment_core::site::{ANON_COOKIE, VIEW_COOKIE};
 use fragment_core::{npub, site};
 use fragment_proto::{valid_repo_path, ErrorCode, OpCall, Role, Visibility};
-use fragment_templates::{blessed, File, CLIENT_CSS, CLIENT_JS, FILES_CSS, FILES_JS, MARKDOWN_JS, SW_JS};
+use fragment_templates::{blessed, File, ADD_CSS, ADD_JS, CLIENT_CSS, CLIENT_JS, FILES_CSS, FILES_JS, MARKDOWN_JS, SW_JS};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use worker::*;
@@ -513,6 +513,15 @@ impl FragmentCell {
         }
         if path == "__markdown.js" {
             return browser_asset(req, &self.env, &MARKDOWN_JS, "text/javascript; charset=utf-8").await;
+        }
+        if path == "__add.js" {
+            return browser_asset(req, &self.env, &ADD_JS, "text/javascript; charset=utf-8").await;
+        }
+        if path == "__add.css" {
+            return browser_asset(req, &self.env, &ADD_CSS, "text/css; charset=utf-8").await;
+        }
+        if let Some(resp) = self.phone(req, &facts.name, path, facts.visibility == Visibility::Public).await? {
+            return Ok(resp);
         }
         self.ensure_pins(facts).await?;
         let facts = &*facts;

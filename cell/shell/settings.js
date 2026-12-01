@@ -2,6 +2,7 @@ import { cardsFor } from "./agent-settings.js";
 import { billingSections, returnSaid, returning } from "./billing.js";
 import { dataSection } from "./exports.js";
 import { icon } from "./icons.js";
+import { finiteRow } from "./phone.js";
 
 export function el(tag, cls, text) {
   const e = document.createElement(tag);
@@ -337,7 +338,7 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
       open.onclick = () => location.assign("/move");
       account.append(actionLine("Agent upgrades", open));
     }
-    account.append(...themeLine(), legalLinks());
+    account.append(...themeLine(), ...finiteRow(actionLine), legalLinks());
     if (lost()) return;
     // a guest has no agents to stop, nor a computer, skills or connections
     // for them, nor apps to publish: a seat to get comes first, then who they

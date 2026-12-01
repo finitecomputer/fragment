@@ -21,7 +21,7 @@ use base64::Engine;
 use fragment_core::icon::{self, Flaw, Refusal};
 use fragment_core::ledger::Spend;
 use fragment_core::price::Usage;
-use fragment_core::{blob, decide, face};
+use fragment_core::{blob, decide, face, phone};
 use fragment_proto::{ErrorCode, FragmentKind, IdentityKind, Role};
 use fragment_templates::File;
 use serde_json::{json, Value};
@@ -326,6 +326,46 @@ impl FragmentCell {
         let h = resp.headers_mut();
         h.set("content-type", icon::MEDIA_TYPE)?;
         h.set("etag", &etag)?;
+        h.set("cache-control", cache)?;
+        h.set("x-content-type-options", "nosniff")?;
+        Ok(Some(resp))
+    }
+
+    /// What a phone adds the fragment to its home screen by (phone.rs, a
+    /// prototype): the page it is added from, its manifest, and its icon,
+    /// to whoever may open its pages. `None` for any other path.
+    pub(crate) async fn phone(&self, req: &Request, name: &str, path: &str, public: bool) -> CellResult<Option<Response>> {
+        let px = phone::icon_px(path);
+        if !matches!(path, "__add" | "__app.webmanifest") && px.is_none() {
+            return Ok(None);
+        }
+        if !matches!(req.method(), Method::Get | Method::Head) {
+            return Err(CellError::new(ErrorCode::NotFound, format!("no page {path:?}")));
+        }
+        let shown = self.icon_now()?;
+        let title = self.title()?;
+        let title = face::agent_name(title.as_deref(), name);
+        let label = fragment_proto::split_fragment_name(name).map_or(name, |(label, _)| label);
+        let version = shown.as_ref().map_or("0", |s| &s.sha()[..12]);
+        // an icon is made each time it is asked for; its address names it
+        let made = async |px: u32| -> CellResult<Vec<u8>> {
+            let own = match &shown {
+                Some(s) => Some(self.icon_body(s).await?.bytes().await?),
+                None => None,
+            };
+            Ok(phone::icon_png(own.as_deref(), label, px))
+        };
+        let (mime, cache, body) = match (path, px) {
+            (_, Some(px)) => (icon::MEDIA_TYPE, if public { "public, max-age=3600" } else { "private, max-age=3600" }, made(px).await?),
+            ("__add", _) => {
+                let icon = base64::engine::general_purpose::STANDARD.encode(made(phone::APPLE_PX).await?);
+                ("text/html; charset=utf-8", "no-store", phone::page(name, title, &icon).into_bytes())
+            }
+            _ => ("application/manifest+json", "private, no-cache", phone::manifest(title, version).to_string().into_bytes()),
+        };
+        let mut resp = if req.method() == Method::Head { Response::empty()? } else { Response::from_bytes(body)? };
+        let h = resp.headers_mut();
+        h.set("content-type", mime)?;
         h.set("cache-control", cache)?;
         h.set("x-content-type-options", "nosniff")?;
         Ok(Some(resp))

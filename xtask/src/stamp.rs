@@ -510,7 +510,7 @@ mod tests {
         );
         f.write("templates/todo/app.mjs", "one\n");
         f.write("cell/shell/index.html", "<!doctype html>\n");
-        for file in ["client.mjs", "fragment.css", "files.mjs", "files.css", "markdown.mjs", "sw.js"] {
+        for file in ["client.mjs", "fragment.css", "files.mjs", "files.css", "markdown.mjs", "add.mjs", "add.css", "sw.js"] {
             f.write(&format!("cell/{file}"), "browser file\n");
         }
         f.write("cli/SKILL.md", "skill\n");

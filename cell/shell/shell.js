@@ -16,6 +16,7 @@ import { avatar } from "./agent-identity.js";
 import { colorOf } from "./agent-color.js";
 import { icon } from "./icons.js";
 import { appArt, openIconSheet } from "./app-icon.js";
+import { addApp, onPhone } from "./phone.js";
 import { createAppsPage, shelfOf, shoots } from "./apps-page.js";
 import { createHistoryPage } from "./history-page.js";
 import { createSchedulesPage } from "./schedules-page.js";
@@ -1517,6 +1518,8 @@ function windowActions(name, frame, path, files) {
     {
       icon: "more", title: "More", onClick: (e) => openMenu(e.currentTarget, [
         { icon: "link", text: "Copy link", onClick: () => at.then((u) => navigator.clipboard.writeText(u)).catch((err) => notice("The link was not copied", err.message)) },
+        // an app's, on a phone: never its files', which are the same app's
+        ...(onPhone && files ? [{ icon: "addPhone", text: "Add to phone", onClick: () => addApp(titleOf(name), appArt(f, labelOf(name)), () => window.open(`/auth/fragment?name=${encodeURIComponent(name)}&return=${encodeURIComponent("/__add")}`, "_blank", "noopener")) }] : []),
         // someone else's: who else is in it, and leaving it
         ...(f && !own(f) ? [shareItem(name)] : []),
         ...(f && (own(f) || f.role === "editor") ? [{ icon: "image", text: "Icon…", onClick: () => openIconSheet(iconHelpers, name, titleOf(name), byName(name)) }] : []),

@@ -63,6 +63,7 @@ pub mod connection_accounts;
 pub mod connection_signin;
 pub mod org;
 pub mod permit;
+pub mod phone;
 pub mod price;
 pub mod ratelimit;
 pub mod retention;
