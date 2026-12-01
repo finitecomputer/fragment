@@ -416,9 +416,14 @@ async fn await_js(v: Result<JsValue, JsValue>, what: &str) -> CellResult<JsValue
 /// store at `key`, each chunk hashed (`crypto.DigestStream`) before it is
 /// handed on: in series, so a sender faster than the store fills nothing
 /// (a `tee`'s branch would hold all the store had not read yet). A body of
-/// another length fails the store. Answers its SHA-256 hex.
-pub async fn blob_put(env: &Env, key: &str, body: ReadableStream, size: u64) -> CellResult<String> {
+/// another length fails the store, and so does one that is not the bytes
+/// `sha` names: R2 checks it as it stores them, so no step, however it
+/// ends, leaves other bytes under that name to be served (Codex's round on
+/// 6f714bbde). Answers its SHA-256 hex, which is not `sha` when R2 refused
+/// it for that.
+pub async fn blob_put(env: &Env, key: &str, body: ReadableStream, size: u64, sha: &str) -> CellResult<String> {
     use futures_util::TryStreamExt;
+    let expected = hex::decode(sha).map_err(|_| CellError::invalid(format!("{sha} is no SHA-256")))?;
     let digest = DigestStream::new(DigestStreamAlgorithm::Sha256);
     let writer = digest.raw().get_writer().map_err(|e| CellError::host(format!("hashing the blob: {}", js_message(&e))))?;
     let hashing = writer.clone();
@@ -429,9 +434,14 @@ pub async fn blob_put(env: &Env, key: &str, body: ReadableStream, size: u64) -> 
             Ok(chunk)
         }
     });
-    blobs(env)?.put(key, worker::FixedLengthStream::wrap(hashed, size)).execute().await.map_err(|e| CellError::host(format!("storing the blob: {e}")))?;
+    let put = blobs(env)?.put(key, worker::FixedLengthStream::wrap(hashed, size)).sha256(expected).execute().await;
     JsFuture::from(writer.close()).await.map_err(|e| CellError::host(format!("hashing the blob: {}", js_message(&e))))?;
-    Ok(hex::encode(digest.digest().await?.to_vec()))
+    let got = hex::encode(digest.digest().await?.to_vec());
+    match put {
+        Ok(_) => Ok(got),
+        Err(_) if got != sha => Ok(got),
+        Err(e) => Err(CellError::host(format!("storing the blob: {e}"))),
+    }
 }
 
 /// Reads a request's body to its end, keeping nothing, when nothing read
@@ -522,6 +532,30 @@ pub async fn blob_head(env: &Env, key: &str) -> CellResult<Option<u64>> {
 /// An object's size in `bucket` (a binding's name), or `None` when absent.
 pub async fn object_size(env: &Env, bucket: &str, key: &str) -> CellResult<Option<u64>> {
     Ok(env.bucket(bucket)?.head(key).await?.map(|o| o.size()))
+}
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_name = TransformStream)]
+    type PassThrough;
+    #[wasm_bindgen(constructor, js_class = "TransformStream")]
+    fn new() -> PassThrough;
+    #[wasm_bindgen(js_name = ReadableStream)]
+    type Passed;
+    #[wasm_bindgen(method, js_name = pipeThrough)]
+    fn pipe_through(this: &Passed, through: &PassThrough) -> JsValue;
+}
+
+/// A body one object passes on to another (a `ReadableStream`), piped
+/// through a fresh `TransformStream` of its own. On Cloudflare, a Durable
+/// Object's answer's body passed as it is into a request to a third object
+/// arrives with one 4 KiB chunk moved ahead of the one to three before it,
+/// within its first 28 KiB, in 7 to 17% of such transfers: Cloudflare's
+/// reorder (FIN-775). A stream between them stops it (0 of 565). The
+/// SHA-256 each such body carries, checked where it lands, and its bounded
+/// re-asks stay as the net.
+pub fn passed_on(body: JsValue) -> JsValue {
+    body.unchecked_ref::<Passed>().pipe_through(&PassThrough::new())
 }
 
 /// The SHA-256 (hex) and CRC-32 of a stream's bytes, read to its end:
@@ -641,6 +675,35 @@ pub async fn blob_delete(env: &Env, bucket: &str, keys: &[String]) -> CellResult
 pub async fn blob_list(env: &Env, bucket: &str, prefix: &str) -> CellResult<(Vec<String>, bool)> {
     let listed = env.bucket(bucket)?.list().prefix(prefix).execute().await?;
     Ok((listed.objects().iter().map(|o| o.key()).collect(), listed.truncated()))
+}
+
+/// The bytes `bucket` (a binding's name) holds under `prefix`, as R2 lists
+/// them, at most `pages` pages (1000 objects each) and none after
+/// `until_ms` (a page that has not answered by then is given up): none when
+/// that was not the whole of it. A computer's disk is counted so for its
+/// owner's ledger (computer.rs `Count`).
+pub async fn blob_bytes_under(env: &Env, bucket: &str, prefix: &str, pages: usize, until_ms: i64) -> CellResult<Option<u64>> {
+    assert!(prefix.ends_with('/') && pages > 0, "a prefix of its own, a bounded number of pages");
+    let bucket = env.bucket(bucket)?;
+    let (mut bytes, mut after) = (0u64, None::<String>);
+    for _ in 0..pages {
+        let mut listing = bucket.list().prefix(prefix);
+        if let Some(a) = after.take() {
+            listing = listing.start_after(a);
+        }
+        let left = u64::try_from(until_ms - now_ms()).unwrap_or(0);
+        let listed = match futures_util::future::select(Box::pin(listing.execute()), Box::pin(worker::Delay::from(std::time::Duration::from_millis(left)))).await {
+            futures_util::future::Either::Left((listed, _)) => listed?,
+            futures_util::future::Either::Right(_) => return Ok(None),
+        };
+        let objects = listed.objects();
+        bytes = objects.iter().map(|o| o.size()).fold(bytes, u64::saturating_add);
+        if !listed.truncated() {
+            return Ok(Some(bytes));
+        }
+        after = Some(objects.last().map(|o| o.key()).ok_or_else(|| CellError::host("R2 listed an empty page with more after it"))?);
+    }
+    Ok(None)
 }
 
 /// Deletes what `bucket` (a binding's name) holds under `prefix`, at most

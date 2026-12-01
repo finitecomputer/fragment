@@ -25,6 +25,24 @@ unfinished design, not debt.
   repos no live fragment names (FIN-540), and `repo_goes` takes every
   deleted life's repo.
 
+## Seats held before their history began have no entry
+
+- **Shortcut:** an org's seat history (docs/billing.md, "Seat history")
+  begins with its release. A seat held before it has no entry until it
+  changes; its first entry's `from` then says what it was, since its row
+  was made (`since`, the row's `added_at`). Until then, a reader of the
+  seats held (a month's statement, FIN-855) counts a seat row with no
+  entry as held as it is since its `added_at`, and says so.
+- **Why:** writing an entry for every seat held at once is a pass over
+  every org's seats, a schema step or an alarm's batches, for a few orgs
+  that a statement can read from their rows for a month or two.
+- **Risk:** an offer accepted before the history began counts from when
+  it was offered, not accepted (its row's `added_at`); a seat removed
+  before it began is not counted at all, as nothing kept it.
+- **Delete when:** no seat row is left without an entry (each changed
+  since, or a carry pass wrote one), and no statement reads a month
+  before the history began.
+
 ## No mail without Email Sending
 
 - **Shortcut:** the platform's mail (invites, a key added, an org's seat,
@@ -659,15 +677,6 @@ unfinished design, not debt.
 - **Delete when:** Cloudflare fixes #362 and a preview round shows no
   `snapshot: "dead"`, or snapshots go (`FRAGMENT_COMPUTER_SNAPSHOTS=off`).
 
-## A computer's saves are not metered
-
-- **Shortcut:** the Computer DO meters awake time and keys, not its
-  `SAVES_KEPT` saves in R2.
-- **Risk:** the platform pays for a large `/data`, three times over.
-- **Delete when:** the Computer DO samples its saves' bytes as
-  `Storage { class: r2 }` to its owner on a schedule, as fragments do
-  their blobs, with a test that a save's bytes reach the ledger.
-
 ## An export can fail when its computer saves three times as it is copied
 
 - **Shortcut:** nothing holds the save an export copies; three newer
@@ -705,9 +714,10 @@ unfinished design, not debt.
   door's runner shares the bridge's file rules (its bounds, notes and
   kinds, `simplex::run`) but keeps its own receiving and sending state
   (images/simplex-door/src/files.rs, main.rs), as its link is its own.
-- **Delete when:** existing links move to doors (D4), and the bridge's
-  SimpleX module, its door key and the signed-record route are deleted
-  (D5).
+- **Delete when:** existing links move to doors (D4: `fragment operator
+  simplex-move`, which moves each, its staged chats too), and the bridge's
+  SimpleX module, its door key, its handover and the signed-record route
+  are deleted (D5), 30 days after the last move.
 
 ## SimpleX retains the computer's root trust and rewindable state
 
@@ -725,6 +735,61 @@ unfinished design, not debt.
   browser test of linking. **Delete when:** core resource limits,
   searchable voice text without double transcription, and browser
   coverage of linking and attribution close those gaps.
+
+## An app reads another as its viewer only for its owner, alone
+
+- **Shortcut:** `job.read` (FIN-615, PR 16b) asks another fragment's query
+  as the app's viewer only when that is its owner in person and the app is
+  "Only you" (`Sharing::only_you`) with code only ever written at its
+  owner's ask (`others_wrote`); for anyone else, an agent's run, once
+  anyone else is in it, or once anyone else wrote its code, the step fails.
+  An app's code is its editors', so a viewer who isn't its owner, or code
+  someone else wrote, would read the viewer's things into what others hold
+  (SHIP IT, 2026-11-26). `others_wrote` stays set: no way back. An app
+  someone else wrote into before it was kept (this release) carries no
+  mark, nor does a mutation's write an agent made for someone else (its
+  pending row names no asker).
+- **Risk:** a shared dashboard can't show each viewer their own other
+  apps; an app anyone else once edited never reads again; an agent's run
+  reads nothing (its caps would have to travel to the app it reads).
+- **Delete when:** One Right Way's one ask (FIN-615, PR 10) lands: an app
+  reading a viewer's other app asks that viewer once (Allow once / Always /
+  No), and the read goes on with their word.
+
+## An agent ends someone's ask by saying so
+
+- **Shortcut:** an agent's `turn.end` in a chat closes the turn and
+  every ask there it never claimed (cell/src/asks.rs), held at least
+  `TURN_HOLD_MS` from its words, which is 0 (docs/api.md, "A place opens
+  its agents' turns").
+- **Risk:** an injected agent, on someone else's ask, says its turn
+  ended and goes on with its owner's reach; the chat shows the turn
+  ended. **Delete when:** Paul sets the hold (one constant), or the
+  turn's end is its runtime's word rather than its computer's.
+
+## A computer's turns route is answered and ignored
+
+- **Shortcut:** `/api/computer/turns` and the bridge's `driver::Turns`
+  that calls it stay while computers run images whose bridge tells its
+  turns: what it opens is not taken, and its end of a turn it told
+  before place-opened turns still ends that turn, so a turn running
+  across that deploy stays held (cell/src/runs_on.rs `turns`).
+- **Risk:** a computer can end early only the turns it told before that
+  release, as it could then; a call a turn, and code nothing else reads.
+  **Delete when:** every computer runs an image whose bridge no longer
+  calls it (FIN-615 PR 8, with bare `for=`).
+
+## A card's answer resumes nothing
+
+- **Shortcut:** a platform card's answer (docs/api.md, "One ask") is
+  written where its fact lives and resumes nothing: the call that asked was
+  refused, and its asker asks again. An answer starts no turn, neither its
+  answerer's nor anyone's (`permit::ask_answer`).
+- **Risk:** a person answers, then has to ask once more; Allow once waits
+  for that next request.
+- **Delete when:** the bridge (images/) carries a card's answer back to
+  the turn that asked as its asker's (never its answerer's), with a test
+  that an owner's Allow wakes nothing on their own authority.
 
 ## A paid call's charge is best effort
 
@@ -815,14 +880,18 @@ unfinished design, not debt.
 - **Delete when:** the release's build rebuilds a change to one of its
   files in seconds, and dev builds the release's again.
 
-## The cell's Wasm budget raised to 7.5 MB
+## The cell's Wasm budget raised to 8 MB
 
-- **Shortcut:** `CELL_WASM_MAX_BYTES` (xtask/src/build.rs) is 7.5 MB
-  (Paul, 2026-11-10). It went 6.0 → 6.5 MB for launch week (10-14),
+- **Shortcut:** `CELL_WASM_MAX_BYTES` (xtask/src/build.rs) is 8 MB
+  (2026-11-30). It went 6.0 → 6.5 MB for launch week (10-14),
   6.6 MB for the restart fixes (11-03), and 7.5 MB for the
   finite.computer move (FIN-463: its Migrations object, about 143 KB)
-  and the Vault (FIN-466, about 98 KB). The untangle pass (M6, M7) had
-  just brought the cell back to 6.31 MB.
+  and the Vault (FIN-466, about 98 KB) (Paul, 11-10). The untangle pass
+  (M6, M7) had just brought the cell back to 6.31 MB. On 11-30 master
+  went red: #1581, #1583 and #1580 merged together, each measured
+  alone with the box's Rust, and CI's newer Rust built 7,516,779 bytes.
+  Paul's standing word is reliability before size: Wasm size doesn't
+  gate shipping for now, so the budget went to 8 MB rather than a trim.
 - **Risk:** slower isolate starts and less memory for every object, and
   an easier next raise. Every fragment's isolate carries machinery it
   never uses.
@@ -1013,8 +1082,9 @@ unfinished design, not debt.
   and, from its other PRs, the page `/move`, the welcome's slot, the
   notices owner, the sign-in call (`signin.rs`), `Source::Stage` and
   `fragment stage` in the CLI, the `finite-computer` layout and profile
-  of the `import-agent-home` skill, and the vault's `nostr_nsec`
-  purpose. finite-mono carries `finite-mover`, `finite-mover-host`,
+  of the `import-agent-home` skill, the vault's `nostr_nsec`
+  purpose, and the egress's hold on a stage read (`HEARD`, FIN-868).
+  finite-mono carries `finite-mover`, `finite-mover-host`,
   their keys, its database role, Core's `moved` column and two CLI
   subcommands.
 - **Risk:** Wasm while it lives; one more global object asked by
@@ -1031,7 +1101,8 @@ unfinished design, not debt.
   4. Remove `/move`, the welcome's slot, the notices owner and the
      sign-in call.
   5. Remove `Source::Stage`, `fragment stage`, and the `finite-computer`
-     layout and profile.
+     layout and profile, once the general rules of its brains are taken
+     out of it (docs/migrations.md, "What the next migration keeps").
   6. Remove `finite-chat-archive/1` once phase 0 ends.
   7. Remove the vault's `nostr_nsec` purpose and what it holds, and the
      Vault's `receipts` table (a step that drops it) with `vault/handoff`.
@@ -1042,7 +1113,7 @@ unfinished design, not debt.
 
   What stays: `fragment home`, the `import-agent-home` skill and its
   `hermes` layout, must-answer notices, the comp's `until`, the vault,
-  and the wire's bytes answer.
+  the wire's bytes answer, and "What the next migration keeps".
 
 ## The registry is one Durable Object for the fleet
 
@@ -1355,11 +1426,11 @@ unfinished design, not debt.
 
 ## A Telegram setup in a tab of its own offers no Vault bot
 
-- **Shortcut:** a Vault secret moves into a fragment only on its person's
-  word: from the platform's own pages or their key, never a fragment's
-  page (docs/secrets.md). The Telegram connector's setup page asks
-  Settings, which framed it, to move the bot it offered (`vault-move`,
-  frame-messages.js). Where that frame cannot sign in (Safari's cookie
+- **Shortcut:** a Vault secret is lent to a fragment only on its
+  person's word: from the platform's own pages or their key, never a
+  fragment's page (docs/secrets.md). The Telegram connector's setup page
+  asks Settings, which framed it, to lend the bot it offered
+  (`vault-lend`, frame-messages.js). Where that frame cannot sign in (Safari's cookie
   rule), the page opens in a tab of its own, with no Settings to ask
   (`noopener`), so it does not offer the Vault's bot there and asks for
   a token instead (`templates/telegram/site/setup.js` `VAULT`).
@@ -1367,6 +1438,60 @@ unfinished design, not debt.
   moved from finite.computer, pastes its token (from @BotFather) instead
   of reusing the one in their Vault; the Vault keeps it until they remove
   it. Nothing is lost or exposed.
-- **Delete when:** Settings itself offers the move where no frame can ask
-  (a Use it of its own in the setup dialog's note, or a move token a tab
+- **Delete when:** Settings itself offers the lend where no frame can ask
+  (a Use it of its own in the setup dialog's note, or a lend token a tab
   carries), or every supported browser signs in the frame.
+
+## A Vault row keeps the move's claim column
+
+- **Shortcut:** the move of a secret out of a Vault (`fromVault`) is gone
+  (FIN-615, PR 13), but the Vault's `secrets.claim` column it used stays:
+  a locked schema step made it, and a row a move claimed before still
+  holds its claim. Nothing reads it now; a value set again still clears
+  it (`VaultCell::put`), so a release before PR 13, rolled back to, never
+  sees a claim on a value set since.
+- **Risk:** none: a column read by nothing. A rollback to a release
+  before PR 13 reads a claim left by a move cut short, as it did then.
+- **Delete when:** no release before PR 13 can be rolled back to (one
+  production release after it): a schema step that drops the column.
+
+## An app that needs its owner's key says so only in its run
+
+- **Shortcut:** an app whose `job.fetch` names `{{KEY}}` it holds none
+  of, and its owner's Vault lends it none, fails that step: "This app
+  needs KEY. Its owner can lend it from their Vault, or an editor can set
+  the app's own." (`cell/src/jobs.rs` `lent`; SHIP IT, 2026-11-26.) No
+  one is asked: its owner learns of it from a run, or from whoever reads
+  it.
+- **Risk:** an editor who isn't its owner sees the app fail and must tell
+  the owner themselves. Nothing is lent without the owner's word.
+- **Delete when:** One Right Way's one ask (FIN-615, PR 10) lands: the
+  failure becomes a card to the owner, Lend it or No.
+
+## A team brain's catch-up keeps its base in a file
+
+- **Shortcut:** a brain made from the old Finite holds
+  `imported-from-finite.json`: which version of each page it took, and
+  which folders it shares, each with the newest copy taken from it. Each
+  later teammate's catch-up reads it as the base of its three-way
+  comparison and writes it again
+  (`import-agent-home/profiles/finite-computer.brains.py`, FIN-774). The
+  comparison is the skill's Python, which the agent runs as the profile
+  says, not a `fragment` command.
+- **Why:** the brain's own commits are the record of what came in, but an
+  agent can't read them: `fragment` reads `main` as it is now, never a
+  file at an earlier commit nor `main`'s commit messages (FIN-780). A
+  command would also wait for a CLI release.
+- **Risk:** a person can edit or delete the file: a deleted one makes the
+  next import compare by hand (`NO RECORD`), and an edited one stops it
+  (`STOP`). Two teammates catching up within the same few seconds can
+  lose one's record entries (they heal at the next catch-up), or one's
+  new page can replace the other's at the same path. A page a person
+  deletes in the seconds between a catch-up's pull and its push, after
+  the catch-up updated it, comes back (the sync's local change wins over
+  a remote delete). Either way, the bytes stay in the brain's history. Nothing in a test runs the profile's text itself,
+  only the helper (`crates/templates/tests/import_brains.rs`).
+- **Delete when:** an agent can list `main`'s commits and read a file at
+  one (FIN-780). Then each import's commit names its old brain, its
+  sequence and the folders its copy could read, the page at the last
+  import's commit is the base, and the file goes.

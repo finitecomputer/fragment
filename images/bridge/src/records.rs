@@ -39,6 +39,17 @@ pub struct Record {
     pub kind: String,
     #[serde(default)]
     pub body: Value,
+    /// Whom the platform wrote it for (`PLATFORM`'s record: a schedule's
+    /// fire, its maker's, checked again as it fired): their words, as a
+    /// relayed message is its owner's. None on any other record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asker: Option<String>,
+    /// Proof of whose ask it is, for the agent that read it (docs/api.md,
+    /// "Who asked: mandates"): its turn's, told to its agent's fragment as
+    /// the turn starts (`TurnTold`). None from a platform before it, and
+    /// on a record that is no one's ask of this agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mandate: Option<String>,
 }
 
 /// The author the platform stamps on what app code wrote: a mutation's
@@ -60,6 +71,12 @@ impl Record {
     /// stop and command nothing.
     pub fn by_code(&self) -> bool {
         self.author.as_deref() == Some(CODE)
+    }
+
+    /// Whom the platform wrote it for, when it wrote it for someone
+    /// (`asker`): whose words it is, as if they had said it.
+    pub fn written_for(&self) -> Option<&str> {
+        self.asker.as_deref().filter(|a| self.author.as_deref() == Some(PLATFORM) && is_identity(a))
     }
 
     /// Whether these are `who`'s own words: written as them, not by code.
@@ -586,6 +603,23 @@ pub fn turn_start(turn: &str, asker: &str, by_code: bool, agent: &str, cause: &C
     // app code wrote what started it: its asker is no one (`Record::by_code`)
     if by_code {
         start["code"] = json!(true);
+    }
+    start
+}
+
+/// Whose ask a mandate's text says it is: its first field (`fm1.<asker>.…`).
+/// Read for what a page shows alone; the agent's fragment checks the text.
+pub fn mandate_asker(text: &str) -> Option<&str> {
+    text.strip_prefix("fm1.")?.split('.').next().filter(|a| is_identity(a))
+}
+
+/// A hand-off's start, naming whose ask the words that started it were on
+/// (`carried`: FIN-615, PR 16a), beside its asker, the agent that said them:
+/// a page says "Rowan is working for Skyler (via Juniper)". None, or no
+/// identity (no known turn's), names none.
+pub fn carrying(mut start: Value, ask: Option<&str>) -> Value {
+    if let Some(ask) = ask.filter(|a| is_identity(a)) {
+        start["carried"] = json!(ask);
     }
     start
 }
