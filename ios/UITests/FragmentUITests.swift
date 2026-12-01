@@ -610,6 +610,12 @@ final class DevStackUITests: XCTestCase {
         for name in [zebra, apple, brain] { XCTAssertTrue(row(name).exists, "\(name) is listed") }
         XCTAssertFalse(row(hidden).exists, "hidden from the dock: not listed")
         XCTAssertFalse(row(archived).exists, "archived: not listed")
+        // one row at most: Sort and Filter shares the bar's row with +, and
+        // the list starts under the bar, nothing between
+        let bar = app.navigationBars["Your Apps"].frame, menu = app.buttons["appsListing"].frame
+        XCTAssertTrue(menu.minY >= bar.minY && menu.maxY <= bar.maxY, "Sort and Filter, in the bar's row: \(menu) in \(bar)")
+        let top = [zebra, apple, brain, shared].map { row($0).frame }.min { $0.minY < $1.minY }!
+        XCTAssertLessThan(top.minY - bar.maxY, top.height, "the first row right under the bar: \(top), bar \(bar)")
         screenshot(app, "Your Apps")
 
         choose(app, "Name", shot: "Sort and Filter menu")
