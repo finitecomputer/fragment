@@ -249,6 +249,7 @@ fn egress_budget() -> String {
         "startHosts": START_HOSTS,
         "backupsHosts": BACKUPS_HOSTS,
         "vaultHostsMax": VAULT_HOSTS_MAX,
+        "runningGainHosts": RUNNING_GAIN_HOSTS,
         "catalogHostsMax": CATALOG_HOSTS_MAX,
     })
     .to_string()

@@ -113,7 +113,7 @@ test("a start on a disk also routes its daemon's host, the disk in its props; a 
 // The egress budget a deployment's catalog is held to
 // (fragment_core::computer::egress), which `cargo xtask check` hands this
 // file: what a start registers is what it counts.
-test("a start registers what the egress budget counts: the platform's own on HTTP alone, each swap host on its schemes, all within what a container takes", async () => {
+test("a start registers what the egress budget counts: the platform's own on HTTP alone, each swap host on its schemes, all within what a container takes with room for what it gains running", async () => {
   const budget = JSON.parse(process.env.FRAGMENT_EGRESS_BUDGET ?? "null");
   assert.ok(budget, "run by cargo xtask check, which hands this file the egress budget (FRAGMENT_EGRESS_BUDGET)");
   const disk = { prefix: "disks/17c33cdf88c6d1d8f58b7a0f/", name: "17c33cdf88c6d1d8f58b7a0f", epoch: 7, volume: 20971520000, head: null };
@@ -125,8 +125,10 @@ test("a start registers what the egress budget counts: the platform's own on HTT
   assert.equal(platform.length, budget.startHosts);
   assert.ok(platform.every((a) => a.startsWith("http://")), "each on HTTP alone");
   assert.equal(seen.asked.length - platform.length, swap.length * budget.swapSchemes);
-  // and the backups' gateway a save registers beside them
-  const entries = (seen.asked.length + budget.backupsHosts) * budget.schemeCost;
+  // and the backups' gateway a save registers beside them, and the hosts a
+  // running container may gain (a Vault host moved, a takeover's new ones),
+  // each a swap host's
+  const entries = (seen.asked.length + budget.backupsHosts) * budget.schemeCost + budget.runningGainHosts * budget.swapSchemes * budget.schemeCost;
   assert.ok(entries <= budget.interceptsMax, `${entries} entries, past ${budget.interceptsMax}`);
 });
 

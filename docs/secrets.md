@@ -107,8 +107,9 @@ their Vault and never move, and an app's own stay with the app).
   `Authorization` (a git remote's basic auth) untouched.
 - **At most 8 hosts** (`fragment_core::vault::room`): a computer's egress
   takes 128 intercept entries, each host 2 (caught on HTTPS), so the
-  platform's own, the catalog's (at most 51) and a Vault within its 8
-  always fit at a start (`fragment_core::computer::egress`). A secret that
+  platform's own, the catalog's (at most 43) and a Vault within its 8
+  always fit at a start, with room for 8 more a running container gains
+  (`fragment_core::computer::egress`). A secret that
   would send the Vault to a ninth distinct host is refused (400), with a
   value or without, in words that say so; a host another secret goes to
   costs nothing more. A catalog's host counts as any other, since a
