@@ -204,8 +204,8 @@ fn asker_checks(s: &mut Suite, api: &Api, w: &Swapping, chat: &str, wake: Durati
         json!({ "made": made.status, "fire": fire(), "said": said, "removed": removed.status }),
     );
 
-    let paid = format!("fetch http://api.perplexity.ai/search with {}", placeholder(s, w.id, w.agent, "perplexity"));
-    let account = format!("fetch http://{SWAP_CONNECTION_HOST}/drive/v3/files with {}", placeholder(s, w.id, w.agent, SWAP_CONNECTION));
+    let paid = format!("fetch https://api.perplexity.ai/search with {}", placeholder(s, w.id, w.agent, "perplexity"));
+    let account = format!("fetch https://{SWAP_CONNECTION_HOST}/drive/v3/files with {}", placeholder(s, w.id, w.agent, SWAP_CONNECTION));
     // one ask (docs/api.md, "One ask"): the platform's cards in a chat, and
     // their closings, as whoever reads it sees them
     let cards = |reader: &crate::Keys, place: &str, kind: &str| records(api, reader, place, "work").into_iter().filter(|r| r["author"] == "platform" && r["body"]["kind"] == kind).collect::<Vec<_>>();
@@ -1459,7 +1459,7 @@ fn crash_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str) 
     // a model turn and a key turn, each run once
     let before = runs(s, api, c.owner, c.owner_id, c.id);
     let think = say(50, "think before the crash")?;
-    let fetch = say(51, "fetch http://api.perplexity.ai/search with $PERPLEXITY_API_KEY")?;
+    let fetch = say(51, "fetch https://api.perplexity.ai/search with $PERPLEXITY_API_KEY")?;
     let answered = s.eventually(c.wake, || replied(seq_of(&think)).is_some() && replied(seq_of(&fetch)).is_some());
     let once = Runs { model_calls: before.model_calls + 1, model_rows: before.model_rows + 1, key_rows: before.key_rows + 1, uses: before.uses + 1 };
     // the key's meter and use land just after the provider answered
@@ -3294,7 +3294,7 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
             &r,
         );
         let seen_before = s.upstream.seen().len();
-        let said = fetched(s, 29, &format!("fetch http://{SWAP_CONNECTION_HOST}/drive/v3/files with {}", placeholder(s, &id, &agent_name, SWAP_CONNECTION)))?;
+        let said = fetched(s, 29, &format!("fetch https://{SWAP_CONNECTION_HOST}/drive/v3/files with {}", placeholder(s, &id, &agent_name, SWAP_CONNECTION)))?;
         replies_so_far += 1;
         s.ok("narrowed, it is refused a provider its owner has", said.starts_with("fetched 403") && said.contains("may not use google") && s.upstream.seen().len() == seen_before, &said);
         let r = allow(&owner, Value::Null)?;
@@ -3542,7 +3542,7 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
     // fenced: decision 44); removed from the computer, its tags are refused
     if fakes && scripted {
         let theirs = placeholder(s, &id, &maple_name, "perplexity");
-        let said = fetched(s, 24, &format!("fetch http://api.perplexity.ai/search with {theirs}"))?;
+        let said = fetched(s, 24, &format!("fetch https://api.perplexity.ai/search with {theirs}"))?;
         replies_so_far += 1;
         let uses = || api.signed(&owner, "GET", "/api/ledger/uses", None).map(|r| r.body).unwrap_or(Value::Null);
         let maples = |u: &Value| u["uses"].as_array().is_some_and(|l| l.iter().any(|x| x["provider"] == "perplexity" && x["agent"] == maple_name.as_str() && x["calls"] == 1));
@@ -3550,7 +3550,7 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
         s.ok("another agent's placeholder on the same computer is that agent's: its call is counted as the second agent's", said.starts_with("fetched 200") && counted, json!({ "said": said, "uses": uses() }));
         let r = api.signed(&owner, "DELETE", &format!("/api/computers/{id}/agents/{maple_name}"), None)?;
         let seen_before = s.upstream.seen().len();
-        let said = fetched(s, 25, &format!("fetch http://api.perplexity.ai/search with {theirs}"))?;
+        let said = fetched(s, 25, &format!("fetch https://api.perplexity.ai/search with {theirs}"))?;
         replies_so_far += 1;
         s.ok(
             "an agent removed from the computer: its tags are refused, reaching no provider",
