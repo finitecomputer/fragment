@@ -542,7 +542,9 @@ struct ComposerView: View {
         }
         .buttonStyle(.plain)
         .padding(6)
-        .modifier(ComposerChrome(shown: chrome))
+        // the keyboard down: tucked into the screen's rounded foot; up, the
+        // full width above it (where it is decided by the keyboard itself)
+        .modifier(ComposerChrome(shown: chrome, tucks: focused != nil))
     }
     @ViewBuilder private var leading: some View {
         Menu {
@@ -705,12 +707,31 @@ struct ComposerLayout: Layout {
 /// The composer's own glass surface and margins, when it is not inside one.
 private struct ComposerChrome: ViewModifier {
     let shown: Bool
+    /// Whether it may tuck: with the keyboard down, narrower and lower, its
+    /// corners concentric with the screen's, as iOS's own bars sit in its
+    /// rounded foot.
+    var tucks = false
+    /// Where its corners meet the screen's: 28 in from the sides and the
+    /// screen's foot, the screen's corner (about 55) less its own (28).
+    static let pocket: CGFloat = 27
+    /// A foot inset past this is the keyboard's, not the home indicator's.
+    static let keyboardAbove: CGFloat = 80
+    @State private var footInset: CGFloat = 0
     func body(content: Content) -> some View {
         if shown {
+            // Down, by the keyboard's own place (the inset at the foot), never
+            // by the field's focus, which leaves and returns at other times
+            // than the keyboard does (switching apps): so it moves with the
+            // keyboard, in its animation, and never sits under it or apart
+            // from it. A screen with no rounded foot (no inset) keeps its margins.
+            let tucked = tucks && footInset > 0 && footInset < Self.keyboardAbove
             content.glassEffect(.regular, in: .rect(cornerRadius: 28))
                 .frame(maxWidth: 660)
-                .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 8)
+                .padding(.horizontal, tucked ? Self.pocket : 12).padding(.top, 8)
+                // lower into the inset at the foot, `pocket` from the screen's edge
+                .padding(.bottom, tucked ? Self.pocket - footInset : 8)
                 .frame(maxWidth: .infinity)
+                .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { footInset = $0 }
         } else { content }
     }
 }
