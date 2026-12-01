@@ -1082,6 +1082,9 @@ label.settings-line { cursor: pointer; }
 .apps-empty { margin: 8px 2px; font-size: 14px; }
 .app-row { display: flex; flex-direction: column; gap: 12px; padding: 24px 2px; border-bottom: 1px solid var(--border); }
 .apps-list > .app-row:last-child { border-bottom: 0; }
+/* the row the dock's settings opened (apps-page.js `reveal`): brought into view, flashed once */
+.app-row { scroll-margin-top: 16px; }
+.app-row.flash { animation: flash 1.2s ease-out; }
 .app-row-head { display: flex; align-items: center; gap: 14px; min-width: 0; }
 .app-row-art { display: grid; place-items: center; width: 40px; height: 40px; flex: none; }
 .app-row-art .app-icon, .app-row-art .app-picture, .app-row-art .app-picture .app-icon { width: 40px; height: 40px; border-radius: 11px; }
@@ -1469,19 +1472,53 @@ button.skills-row-managed { flex-direction: row; align-items: center; gap: 14px;
 }
 .viewer { position: relative; isolation: isolate; }
 .viewer::before { content: ""; position: absolute; z-index: -1; inset: auto 0 0; height: 140px; background: linear-gradient(to top, rgba(0,0,0,.34), rgba(0,0,0,.14) 45%, transparent); pointer-events: none; }
-.viewer.is-empty .desktop-dock { margin-top: auto; }
-/* Desktop shortcuts sit directly on the wallpaper; open apps alone reserve a dot. */
-.desktop-dock { display: flex; align-items: flex-start; align-self: center; flex: none; width: max-content; max-width: calc(100% - 24px); margin: 6px 12px 8px; padding: 0; }
-#apps { display: flex; flex-direction: row; align-items: flex-start; gap: 4px; flex: 0 1 auto; min-width: 0; margin: 0; padding: 4px 6px 6px; overflow-x: auto; }
-.dock-app { position: relative; display: flex; flex: none; flex-direction: column; align-items: center; gap: 5px; width: 50px; padding: 0 2px; border: 0; border-radius: 10px; background: none; color: #fff; }
-.dock-art { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 11px; filter: drop-shadow(0 2px 2px rgba(0,0,0,.25)) drop-shadow(0 4px 6px rgba(0,0,0,.22)); }
-.dock-art .app-icon { width: 40px; height: 40px; border-radius: 11px; background: linear-gradient(155deg, color-mix(in srgb, var(--app-color), white 26%), var(--app-color)); }
-.dock-art .app-icon svg { width: 25px; height: 25px; stroke-width: 1.6; }
-.dock-app .label { width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: center; font-size: 9px; line-height: 1.25; font-weight: 600; text-shadow: 0 1px 2px rgba(0,0,0,.7), 0 2px 5px rgba(0,0,0,.35); }
-.dock-add .dock-art { border: 1px dashed rgba(255,255,255,.6); background: rgba(20,20,20,.28); filter: none; -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); }
-.dock-add .dock-art svg { width: 20px; height: 20px; color: #fff; }
-.dock-app.open { padding-bottom: 7px; }
-.dock-app.open::after { content: ""; position: absolute; bottom: 0; width: 3px; height: 3px; border-radius: 50%; background: #fff; }
+/* The dock (shell.js renderApps), as the iOS app's Your Apps: the person's
+   apps, a row each on a glass card over the wallpaper, and their search,
+   always at its foot. With no window open it is the desktop, the list
+   rising from the search and scrolling past its room; with windows, the
+   search alone, the list over them while it is in use (.finding). With no
+   app, Add alone, under the empty desktop's words (.bare). */
+.desktop-dock { --dock-glass: color-mix(in srgb, var(--bg-sidebar) 80%, transparent); position: relative; display: flex; flex: none; flex-direction: column; gap: 8px; min-height: 0; padding: 0 8px 8px; }
+.viewer.is-empty .desktop-dock:not(.bare) { flex: 1; padding-top: 8px; }
+.dock-list { display: flex; flex-direction: column; min-height: 0; margin-top: auto; overflow-y: auto; overscroll-behavior: contain; border-radius: 12px; background: var(--dock-glass); -webkit-backdrop-filter: blur(20px) saturate(1.4); backdrop-filter: blur(20px) saturate(1.4); box-shadow: 0 0 0 1px var(--border), 0 8px 24px rgba(0,0,0,.16); }
+.viewer:not(.is-empty) .desktop-dock:not(.finding, .bare) .dock-list { display: none; }
+.viewer:not(.is-empty) .desktop-dock.finding .dock-list { position: absolute; z-index: 6; left: 8px; right: 8px; bottom: calc(100% + 8px); max-height: min(480px, calc(var(--vh) * .6)); box-shadow: 0 0 0 1px var(--border-strong), 0 12px 32px rgba(0,0,0,.32); }
+#apps { display: flex; flex-direction: column; gap: 1px; margin: 0; padding: 4px; }
+#apps:not(:has(> :not([hidden]))) { display: none; }
+.dock-app { position: relative; display: flex; align-items: center; gap: 2px; padding-right: 6px; border-radius: 8px; color: var(--text-primary); cursor: pointer; transition: background .12s; }
+.dock-app:hover { background: var(--bg-hover); }
+.dock-app.picked { background: var(--bg-active); }
+.dock-open { display: flex; flex: 1; align-items: center; gap: 12px; min-width: 0; min-height: 46px; padding: 6px 8px; border: 0; border-radius: inherit; background: none; color: inherit; font: inherit; text-align: left; }
+.dock-open:focus-visible, .dock-settings:focus-visible { outline: 1px solid var(--border-strong); outline-offset: -1px; }
+.dock-art { position: relative; display: grid; place-items: center; flex: none; width: 30px; height: 30px; }
+.dock-art .app-icon, .dock-art .app-picture, .dock-art .app-picture .app-icon { width: 30px; height: 30px; border-radius: 8px; }
+.dock-art .app-icon { background: linear-gradient(155deg, color-mix(in srgb, var(--app-color), white 26%), var(--app-color)); }
+.dock-art .app-icon svg { width: 18px; height: 18px; stroke-width: 1.7; }
+/* an open app's window: a dot beside its icon, as the dock's was under it */
+.dock-app.open .dock-art::before { content: ""; position: absolute; left: -7px; width: 4px; height: 4px; border-radius: 50%; background: var(--text-secondary); }
+.dock-words { display: flex; flex: 1; flex-direction: column; min-width: 0; }
+.dock-app .label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: var(--type-body); }
+.dock-meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text-tertiary); font: var(--type-caption); }
+/* its settings on hover and focus, always on touch, as a chat row's ⋯ */
+.dock-settings { color: var(--text-secondary); opacity: 0; transition: background .12s, opacity .12s; }
+.dock-settings:hover { color: var(--text-primary); }
+.dock-app:hover .dock-settings, .dock-app:focus-within .dock-settings, .dock-app.picked .dock-settings { opacity: 1; }
+@media (hover: none) { .dock-settings { opacity: 1; } }
+.dock-add .dock-art { border: 1px dashed var(--border-strong); border-radius: 8px; color: var(--text-secondary); }
+.dock-add .label { color: var(--text-secondary); }
+.dock-none { margin: 0; padding: 12px 16px; color: var(--text-secondary); font: var(--type-body); text-align: center; overflow-wrap: anywhere; }
+/* Add under it, close as a row of the list */
+.dock-none + #apps { margin-top: -8px; }
+.dock-none:empty { display: none; }
+.dock-find { display: flex; flex: none; align-items: center; gap: 8px; height: 40px; padding: 0 4px 0 14px; border-radius: 999px; background: var(--dock-glass); -webkit-backdrop-filter: blur(20px) saturate(1.4); backdrop-filter: blur(20px) saturate(1.4); box-shadow: 0 0 0 1px var(--border), 0 4px 16px rgba(0,0,0,.14); color: var(--text-secondary); transition: box-shadow .15s; }
+.dock-find:focus-within { box-shadow: 0 0 0 1px var(--border-strong), 0 4px 16px rgba(0,0,0,.14); }
+.dock-find input { flex: 1; min-width: 0; height: 100%; padding: 0; border: 0; border-radius: 0; background: none; color: var(--text-primary); font: var(--type-body); outline: none; -webkit-appearance: none; appearance: none; }
+.dock-find input::placeholder { color: var(--text-secondary); opacity: 1; }
+.dock-find input::-webkit-search-cancel-button { display: none; -webkit-appearance: none; }
+.dock-find-clear { color: var(--text-secondary); }
+.desktop-dock.bare .dock-find { display: none; }
+/* a finger's room: taller rows, a wider settings and the search's height */
+@media (pointer: coarse) { .dock-open { min-height: 52px; } .dock-settings { width: 44px; height: 44px; } .dock-find { height: 44px; } }
 /* an empty desktop: what lands on it, and requests of their agent (shell.js renderDesktopEmpty) */
 .viewer.is-empty .desktop-empty:not([hidden]) { display: flex; }
 .desktop-empty { display: none; flex: 1; flex-direction: column; align-items: center; justify-content: center; gap: 10px; min-height: 0; padding: 24px; color: #fff; text-align: center; text-shadow: 0 1px 2px rgba(0,0,0,.55), 0 2px 8px rgba(0,0,0,.3); }
@@ -1493,7 +1530,7 @@ button.skills-row-managed { flex-direction: row; align-items: center; gap: 14px;
 .desktop-suggestion:hover, .desktop-suggestion:focus-visible { background: rgba(20,20,20,.56); }
 .desktop-empty .prompt-dice { border-color: rgba(255,255,255,.28); background: rgba(20,20,20,.38); text-shadow: none; -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); }
 .desktop-empty .prompt-dice:hover { background: rgba(20,20,20,.56); }
-@media (max-width: 760px) { .desktop-dock { margin-bottom: max(8px, env(safe-area-inset-bottom)); } }
+@media (max-width: 760px) { .desktop-dock { padding-bottom: max(8px, var(--inset-bottom)); } }
 /* Finite's privacy policy and terms, at the end of Settings' Account (the
    first run's footer is platform-pages.css's .page-footer) */
 .legal-links, .settings-section > p.legal-links { font: var(--type-caption); }
@@ -1505,8 +1542,6 @@ button.skills-row-managed { flex-direction: row; align-items: center; gap: 14px;
 /* an app's own icon (app-icon.js): an object on nothing, never on a tile */
 .app-picture { display: inline-grid; place-items: center; width: 16px; height: 16px; flex: none; }
 .app-picture img { width: 100%; height: 100%; object-fit: contain; }
-.dock-art .app-picture { width: 40px; height: 40px; }
-.dock-art .app-picture .app-icon { width: 40px; height: 40px; border-radius: 11px; background: linear-gradient(155deg, color-mix(in srgb, var(--app-color), white 26%), var(--app-color)); }
 /* the icon sheet: make, pick, upload, remove */
 .icon-sheet { box-sizing: border-box; padding: 24px; width: min(420px, calc(100vw - 32px)); border: 1px solid var(--border-strong); border-radius: 18px; background: var(--bg-card); color: var(--text-primary); }
 .icon-sheet::backdrop { background: rgba(0,0,0,.5); }
