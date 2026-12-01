@@ -44,6 +44,9 @@ fn offer(outcome: &str) -> String {
     )
 }
 
+/// An offer Chrome then refuses to show.
+const BROKEN: &str = "(() => { const e = new Event('beforeinstallprompt', { cancelable: true }); e.prompt = () => Promise.reject(new Error('no')); e.userChoice = new Promise(() => {}); dispatchEvent(e); return true; })()";
+
 /// What an add page says: each step's words, an icon told by its class
 /// (`[i-share]`), its hint apart.
 const SAID: &str = "(() => { const main = document.getElementById('add').cloneNode(true); \
@@ -159,17 +162,17 @@ fn served(s: &mut Suite, api: &Api, b: &mut Browser, keys: &Keys, name: &str) ->
         icons.push((path, png(&bytes(&r)), tell(&r)));
     }
     s.ok(
-        "each icon its manifest names, and iOS's, is a PNG of the size named, opaque, kept an hour for its member alone",
+        "each icon its manifest names, and iOS's, is a PNG of the size named, opaque, its member's alone and asked again each time",
         icons.len() == 5
             && icons.iter().all(|(path, read, r)| {
-                read.is_some_and(|(w, h, opaque)| w == h && opaque && path.starts_with(&format!("__app-icon-{w}.png"))) && r["status"] == 200 && r["type"] == "image/png" && r["cache"] == "private, max-age=3600"
+                read.is_some_and(|(w, h, opaque)| w == h && opaque && path.starts_with(&format!("__app-icon-{w}.png"))) && r["status"] == 200 && r["type"] == "image/png" && r["cache"] == "private, no-cache"
             }),
         json!(icons),
     );
     let (head, odd) = (ask(b, &page, "__add", "HEAD")?, ask(b, &page, "__app-icon-100000.png", "GET")?);
     s.ok(
-        "a HEAD sends no bytes, and a size not the platform's is no icon",
-        head["status"] == 200 && bytes(&head).is_empty() && odd["status"] == 404,
+        "a HEAD answers as a GET does, and a size not the platform's is no icon",
+        ["status", "type", "cache", "sniff"].iter().all(|k| head[k] == add[k]) && odd["status"] == 404,
         json!({ "head": tell(&head), "odd": tell(&odd) }),
     );
 
@@ -194,9 +197,19 @@ fn served(s: &mut Suite, api: &Api, b: &mut Browser, keys: &Keys, name: &str) ->
     let get = |p: &str| api.call(Call { method: "GET", url: api.site_url(&public, p), ..Call::default() });
     let (add, icon) = (get("__add")?, get(&format!("__app-icon-{}.png", MANIFEST_PX[0]))?);
     s.ok(
-        "a public fragment's add page and icons answer anyone, its icons kept by any cache, its page by none",
-        add.status == 200 && add.header("cache-control") == "no-store" && icon.status == 200 && icon.header("cache-control") == "public, max-age=3600" && png(&icon.bytes) == Some((MANIFEST_PX[0], MANIFEST_PX[0], true)),
+        "a public fragment's add page and icons answer anyone, its icons asked again each time, its page kept by none",
+        add.status == 200 && add.header("cache-control") == "no-store" && icon.status == 200 && icon.header("cache-control") == "public, no-cache" && png(&icon.bytes) == Some((MANIFEST_PX[0], MANIFEST_PX[0], true)),
         format!("{add} / {} {}", icon.status, icon.header("cache-control")),
+    );
+    let path = format!("__app-icon-{}.png", MANIFEST_PX[0]);
+    let conditional = || api.call(Call { method: "GET", url: api.site_url(&public, &path), extra: vec![("if-none-match", icon.header("etag"))], ..Call::default() });
+    let again = conditional()?;
+    let put = super::icons::put(api, keys, &public, own.bytes)?;
+    let changed = conditional()?;
+    s.ok(
+        "an icon is revalidated by its tag (304), and another icon's is another",
+        again.status == 304 && put.status == 200 && changed.status == 200 && changed.header("etag") != icon.header("etag") && changed.bytes != icon.bytes,
+        json!({ "again": again.status, "put": put.status, "changed": changed.status, "tags": [icon.header("etag"), changed.header("etag")] }),
     );
     for (path, mime) in [("__add.js", "text/javascript"), ("__add.css", "text/css")] {
         let r = get(path)?;
@@ -279,6 +292,11 @@ fn offered(s: &mut Suite, api: &Api, b: &mut Browser, name: &str) -> Result<()> 
     b.click(&page, "#add button.primary")?;
     let menu = b.until(&page, "window.__asked >= 1 && document.querySelectorAll('#add li').length === 3", WAIT);
     s.ok("refused with no offer after it, it shows Chrome's menu's steps", offered && menu, b.eval(&page, SAID)?);
+    b.navigate(&page, &api.site_url(name, "__add"))?;
+    let ready = b.until(&page, &format!("({BROKEN}) && {button}?.disabled === false"), WAIT);
+    b.click(&page, "#add button.primary")?;
+    let menu = b.until(&page, "document.querySelectorAll('#add li').length === 3", WAIT);
+    s.ok("Chrome would not ask after all: it shows its menu's steps, no dead button", ready && menu, b.eval(&page, SAID)?);
     b.close(page)
 }
 
@@ -413,5 +431,9 @@ fn shell_settings(s: &mut Suite, api: &Api, b: &mut Browser) -> Result<()> {
         asked && refused.as_str().is_some_and(|t| !t.contains("Look for")) && said && sheets == json!(0),
         json!({ "refused": refused, "now": b.eval(&page, &format!("({row}).innerText"))?, "sheets": sheets }),
     );
+    b.eval(&page, BROKEN)?;
+    b.click(&page, "#e2e-row")?;
+    let guided = b.until(&page, "document.querySelector('dialog.phone-sheet')?.open === true && document.querySelectorAll('dialog.phone-sheet li').length === 3", WAIT);
+    s.ok("Chrome would not ask after all: the row shows its menu's steps", guided, guided);
     b.close(page)
 }

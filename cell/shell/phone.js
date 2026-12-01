@@ -95,24 +95,32 @@ export function finiteRow(actionLine) {
   const add = el("button", "quiet", "Add");
   add.type = "button";
   const row = actionLine("Finite on your home screen", add);
-  add.onclick = async () => {
-    if (offer) {
-      const asked = offer;
-      offer = null;
-      await asked.prompt();
-      const { outcome } = await asked.userChoice;
-      if (outcome !== "accepted" || row.querySelector(".phone-said")) return;
-      // Android may ask once more, and never says what was answered
-      add.textContent = "Add again";
-      row.firstElementChild.after(el("p", "phone-said", "Look for Finite on your home screen. If your phone asks, tap “Add to home screen”."));
-      return;
-    }
+  const guide = () => {
     const art = el("img");
     art.src = "/__shell/apple-touch-icon.png";
     art.alt = "";
     const list = el("ol");
     list.append(...finiteSteps());
     sheet("Add Finite to phone", home(art, "Finite"), el("h2", null, "Put Finite on your phone"), list);
+  };
+  add.onclick = async () => {
+    if (offer) {
+      const asked = offer;
+      offer = null;
+      let outcome;
+      try {
+        await asked.prompt();
+        ({ outcome } = await asked.userChoice);
+      } catch {
+        return guide(); // Chrome would not ask: its menu's own way
+      }
+      if (outcome !== "accepted" || row.querySelector(".phone-said")) return;
+      // Android may ask once more, and never says what was answered
+      add.textContent = "Add again";
+      row.firstElementChild.after(el("p", "phone-said", "Look for Finite on your home screen. If your phone asks, tap “Add to home screen”."));
+      return;
+    }
+    guide();
   };
   return [row];
 }

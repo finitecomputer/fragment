@@ -344,7 +344,22 @@ impl FragmentCell {
         let title = face::agent_name(title.as_deref(), name);
         let label = fragment_proto::split_fragment_name(name).map_or(name, |(label, _)| label);
         let version = shown.as_ref().map_or("0", |s| &s.sha()[..12]);
-        // an icon is made each time it is asked for; its address names it
+        let cache = match (path, public) {
+            ("__add", _) => "no-store",
+            (_, true) if px.is_some() => "public, no-cache",
+            _ => "private, no-cache",
+        };
+        // an icon's tag names all it is drawn from: the icon, its size, and
+        // the release that draws it (the glyph's colour is its label's, which
+        // never changes). Asked again each time, so who may see it is too
+        let etag = px.map(|px| format!("\"{version}-{px}-{}\"", self.cfg.deploy_id));
+        if let Some(etag) = &etag {
+            if let Some(resp) = crate::serve::not_modified(req, etag, cache)? {
+                return Ok(Some(resp));
+            }
+        }
+        let head = req.method() == Method::Head;
+        // an icon is made each time its bytes are asked for
         let made = async |px: u32| -> CellResult<Vec<u8>> {
             let own = match &shown {
                 Some(s) => Some(self.icon_body(s).await?.bytes().await?),
@@ -352,16 +367,20 @@ impl FragmentCell {
             };
             Ok(phone::icon_png(own.as_deref(), label, px))
         };
-        let (mime, cache, body) = match (path, px) {
-            (_, Some(px)) => (icon::MEDIA_TYPE, if public { "public, max-age=3600" } else { "private, max-age=3600" }, made(px).await?),
+        let (mime, body) = match (path, px) {
+            (_, Some(px)) => (icon::MEDIA_TYPE, if head { vec![] } else { made(px).await? }),
             ("__add", _) => {
-                let icon = base64::engine::general_purpose::STANDARD.encode(made(phone::APPLE_PX).await?);
-                ("text/html; charset=utf-8", "no-store", phone::page(name, title, &icon).into_bytes())
+                let icon = if head { vec![] } else { made(phone::APPLE_PX).await? };
+                let icon = base64::engine::general_purpose::STANDARD.encode(icon);
+                ("text/html; charset=utf-8", phone::page(name, title, &icon).into_bytes())
             }
-            _ => ("application/manifest+json", "private, no-cache", phone::manifest(title, version).to_string().into_bytes()),
+            _ => ("application/manifest+json", phone::manifest(title, version).to_string().into_bytes()),
         };
-        let mut resp = if req.method() == Method::Head { Response::empty()? } else { Response::from_bytes(body)? };
+        let mut resp = if head { Response::empty()? } else { Response::from_bytes(body)? };
         let h = resp.headers_mut();
+        if let Some(etag) = &etag {
+            h.set("etag", etag)?;
+        }
         h.set("content-type", mime)?;
         h.set("cache-control", cache)?;
         h.set("x-content-type-options", "nosniff")?;

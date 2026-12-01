@@ -146,9 +146,14 @@ function androidChrome() {
     const asked = offer;
     offer = null;
     add.disabled = true;
-    await asked.prompt();
-    const { outcome } = await asked.userChoice;
-    if (outcome !== "accepted" && !installed) androidChrome();
+    try {
+      await asked.prompt();
+      const { outcome } = await asked.userChoice;
+      if (outcome !== "accepted" && !installed) androidChrome();
+    } catch {
+      // Chrome would not ask: its menu's own way
+      if (!installed) chromeMenu();
+    }
   };
   show(`Keep ${title} on your phone`, OWN, add, openHere());
 }

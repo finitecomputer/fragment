@@ -1566,7 +1566,7 @@ fragment's pages; nothing is kept, and an app's pages are never touched.
 | --- | --- |
 | `__add` | the page, titled by its title, with the steps of the phone that opened it, and iOS's icon in it (a `data:` URL: iOS shows a letter for a members-only file); `no-store` |
 | `__app.webmanifest` | its manifest (`application/manifest+json`, `private, no-cache`): its title, full screen at `/`, and its icons, each address versioned by the icon's SHA-256. `__add` asks for it with the session (`crossorigin="use-credentials"`) |
-| `__app-icon-<px>.png` | its icon, opaque, 180, 192 or 512 px a side: its own (Icons) on a tile, else the shell's glyph in its colour; `max-age=3600`, `private` unless the fragment is public. Another size is no path of the platform's |
+| `__app-icon-<px>.png` | its icon, opaque, 180, 192 or 512 px a side: its own (Icons) on a tile, else the shell's glyph in its colour; `no-cache` (`private` unless the fragment is public), its `ETag` naming the icon, its size and the release: each use asks again, so a sign-out or a change of who may see it holds. An older icon's address answers the icon now. Another size is no path of the platform's |
 | `__add.js`, `__add.css` | the page's script and style, the platform's own |
 
 In the shell, on a phone alone, an app window's menu opens `__add` by
