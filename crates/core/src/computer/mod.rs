@@ -61,7 +61,8 @@
 //! - **Metering.** Awake time, in intervals that never overlap, every
 //!   `METER_EVERY_MS` while awake and at sleep: only time it was shown up
 //!   (`ALARM_LATE_MS`), and no row longer than `AWAKE_ROW_MAX_MS` charged
-//!   (`awake_batch`).
+//!   (`awake_batch`). And what it keeps in the platform's bucket, its
+//!   saves and its disk, once a day (`Stored`).
 //!
 //! And, beside it, what the DO knows of its saves (`Saves`): the newest
 //! `SAVES_KEPT` saves of `/data`, the snapshot that caches the current one,
@@ -86,6 +87,7 @@ mod limits;
 mod notices;
 pub mod origin;
 mod saves;
+mod stored;
 #[cfg(test)]
 mod testing;
 mod which;
@@ -97,9 +99,10 @@ pub use images::{does_simplex, image_running, valid_version, version_now, versio
 pub use lifecycle::{alive, unplanned_start, Action, Alive, Ended, Event, Failing, Lifecycle, Phase, Retry, Rules, SaveNote, Saving, Socket, Step, Unsaved, Wake};
 pub use limits::{
     ALARM_LATE_MS, ALIVE_MS, AWAKE_ROW_MAX_MS, DISK_ALIVE_MS, DISK_DRAIN_MS, DISK_EXIT_WAIT_MS, FAILED_WHY_MAX_BYTES, HOLD_DEADLINE_MS, HOLD_WAIT_MS, IDLE_MS, KEEPALIVES_LOST_MAX, METER_EVERY_MS, RETRY_PAUSE_MS, SAVES_KEPT, SAVE_DEADLINE_MS, SAVE_EVERY_MS, SAVE_RETRY_MS,
-    SAVE_SETTLE_MS, SET_ASIDE_KEPT_MS, SET_ASIDE_MAX, SLEEP_DEADLINE_MS, STARTS_FAILED_MAX, STARTS_OWED_MAX, START_DEADLINE_MS, STOP_LOOK_MS, TAB_USED_EVERY_MS, UNSAVED_MAX_MS_DEFAULT, UNSAVED_NOTICE_FAILURES,
+    SAVE_SETTLE_MS, SET_ASIDE_KEPT_MS, SET_ASIDE_MAX, SLEEP_DEADLINE_MS, STARTS_FAILED_MAX, STORED_EVERY_MS, STORED_LIST_MS, STORED_PASS_MS, STARTS_OWED_MAX, START_DEADLINE_MS, STOP_LOOK_MS, TAB_USED_EVERY_MS, UNSAVED_MAX_MS_DEFAULT, UNSAVED_NOTICE_FAILURES,
     WONT_WAKE_RETRY_MS,
 };
 pub use notices::{notices, support_url_ok, SUPPORT_URL_MAX_BYTES};
+pub use stored::Stored;
 pub use saves::{Plan, Running, Save, Saves, Snapshot, Starting, NotChosen, VaultAsked, WentBack, FORGETTING_MAX, SAVE_RECORDS_MAX};
 pub use which::default_computer_of;

@@ -937,6 +937,12 @@ impl Lifecycle {
                     self.hold(now_ms + IDLE_MS);
                 }
             }
+            (Phase::Awake { .. }, Event::Worked) => {
+                self.worked(now_ms);
+                self.changed(now_ms);
+                self.hold(now_ms + IDLE_MS);
+            }
+            (_, Event::Worked) => {}
             (Phase::Starting { generation, .. } | Phase::Awake { generation, .. }, Event::Sleep) => {
                 // a start that never came up was never metered: its sleep is
                 // metered from here, as a life is from its `Ready` (FIN-511)

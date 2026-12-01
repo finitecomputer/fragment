@@ -402,6 +402,25 @@ pub fn nothing_to_commit(body: &[u8]) -> bool {
     serde_json::from_slice::<Value>(body).is_ok_and(|v| v["result"]["status"] == "precondition_failed" && v["result"]["message"] == "no changes to commit")
 }
 
+/// Whether a file can be at `path` in code.storage, which keeps each repo
+/// in git: a repo path (`valid_repo_path`) none of whose parts is one git
+/// refuses. That is `.git`, in any case, or a name Windows reads as it
+/// (`git~1`, its short name), either followed by nothing but dots and
+/// spaces up to its end or a `:`. This is git's own `verify_path` as git
+/// runs on Linux (core.protectNTFS on, core.protectHFS off), held to the
+/// `git` here by a test. code.storage was seen refusing a `.git` file
+/// (FIN-863); a writer keeps such a file under another path.
+pub fn git_takes(path: &str) -> bool {
+    fragment_proto::valid_repo_path(path)
+        && path.split('/').all(|part| {
+            let lower = part.to_ascii_lowercase();
+            match lower.strip_prefix(".git").or_else(|| lower.strip_prefix("git~1")) {
+                Some(rest) => !rest.split(':').next().unwrap_or_default().bytes().all(|b| b == b'.' || b == b' '),
+                None => true,
+            }
+        })
+}
+
 #[cfg(test)]
 mod tests {
     /// A local fleet's code.storage, at a loopback address, is reached
@@ -592,5 +611,65 @@ mod tests {
         assert!(line.ends_with('\n') && line.lines().count() == 1, "{line:?}");
         let v: Value = serde_json::from_str(line.trim()).unwrap();
         assert_eq!((v["metadata"]["base_ref"].as_str(), v["metadata"]["expected_target_sha"].as_str()), (Some(base.as_str()), Some(live.as_str())));
+    }
+
+    /// Goal (FIN-863): `git_takes` is git's own rule, held to the `git`
+    /// here with its Linux defaults: each name below, as a file's name at
+    /// the top and in a folder, and as a folder's, is taken or refused as
+    /// git's index takes or refuses it (`update-index`). Paths a repo path
+    /// refuses already are never asked.
+    #[test]
+    fn git_takes_what_git_takes() {
+        let heads = [".git", ".GIT", ".gIt", "git~1", "GIT~1", "Git~1", "git~2", "git~10", ".gi", "git", ".git~1", "~git", "x"];
+        let tails = ["", ".", "..", " ", ". .", " x", ":", ":x", "::$INDEX_ALLOCATION", ".x", "x", "ignore", "modules", "~1", ".part-0001-of-0002"];
+        let mut names: Vec<String> = heads.iter().flat_map(|h| tails.iter().map(move |t| format!("{h}{t}"))).collect();
+        names.extend(["\u{200c}.git", ".g\u{200c}it", ".git\u{200c}", "con", "a:b", "trailing.", " leading", "..."].map(String::from));
+        let paths: Vec<String> = names
+            .iter()
+            .enumerate()
+            .flat_map(|(i, n)| [n.clone(), format!("c{i}/{n}"), format!("d{i}/{n}/f")])
+            .filter(|p| fragment_proto::valid_repo_path(p))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        let dir = std::env::temp_dir().join(format!("fragment-git-takes-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let git = |args: &[&str], input: &[u8]| -> Vec<u8> {
+            use std::io::Write;
+            let mut child = std::process::Command::new("git")
+                .args(["-c", "core.protectNTFS=true", "-c", "core.protectHFS=false", "-C"])
+                .arg(&dir)
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("git runs");
+            child.stdin.take().expect("its stdin").write_all(input).expect("git reads");
+            let out = child.wait_with_output().expect("git runs");
+            assert!(out.status.success(), "git {args:?}");
+            out.stdout
+        };
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&["init", "-q"], b"");
+        let blob = String::from_utf8(git(&["hash-object", "-w", "--stdin"], b"")).unwrap();
+        let info: Vec<u8> = paths.iter().flat_map(|p| format!("100644 {}\t{p}\0", blob.trim()).into_bytes()).collect();
+        git(&["update-index", "-z", "--index-info"], &info);
+        let listed = git(&["ls-files", "-z"], b"");
+        std::fs::remove_dir_all(&dir).ok();
+        let taken: std::collections::BTreeSet<&str> = listed.split(|b| *b == 0).filter(|p| !p.is_empty()).map(|p| std::str::from_utf8(p).unwrap()).collect();
+
+        let wrong: Vec<(&str, bool)> = paths.iter().filter(|p| git_takes(p) != taken.contains(p.as_str())).map(|p| (p.as_str(), taken.contains(p.as_str()))).collect();
+        assert!(wrong.is_empty(), "git takes these (true) or refuses them (false), as git_takes does not: {wrong:?}");
+        let refused = paths.iter().filter(|p| !taken.contains(p.as_str())).count();
+        assert!(refused >= 100 && taken.len() >= 300, "the names ask both ways: {refused} refused, {} taken", taken.len());
+        for p in ["home/a/.git", "home/a/.git/HEAD", "home/.GIT", "home/git~1/x", "home/.git. ", "home/.git::$INDEX_ALLOCATION"] {
+            assert!(!git_takes(p), "{p}");
+        }
+        for p in ["home/a/.gitignore", "home/.github/x", "home/~git", "home/.git.part-0001-of-0001", "home/git~2"] {
+            assert!(git_takes(p), "{p}");
+        }
     }
 }
