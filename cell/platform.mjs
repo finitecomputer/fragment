@@ -270,7 +270,9 @@ class Job {
   #onStep;
 
   constructor(meta, results, onStep) {
+    // whose ask it runs, and the agent that asked for them (or null), as a call's
     this.principal = meta.principal;
+    this.agent = meta.agent ?? null;
     this.role = meta.role;
     this.run = meta.run;
     this.attempt = meta.attempt;
@@ -316,6 +318,14 @@ class Job {
     if (init.blob != null) args.blob = String(init.blob);
     if (init.keep === true) args.keep = true;
     return this.#step("fetch", args).then((v) => new JobResponse(v));
+  }
+
+  // Another fragment's query, asked as this app's viewer, its owner, and
+  // only while the app is theirs alone (no one else in it, no link): its
+  // result. Reads only: no other kind of operation.
+  read(app, op, input = {}) {
+    if (typeof app !== "string" || typeof op !== "string") throw new TypeError("job.read(fragment, op, input): a fragment's name and its query's");
+    return this.#step("read", { fragment: app, op, input: JSON.parse(JSON.stringify(input ?? {})) });
   }
 
   // An operation of this fragment, as the run's principal. Calling a job

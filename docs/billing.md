@@ -49,7 +49,7 @@ the security audit's H1).
   their own.
 - **A seat is paid or comped.** Paid seats are counted on the org's one
   subscription; comped seats are an operator's, outside Stripe, always
-  good. A comp may end by itself (`CompSeat.untilMs`, an operator's; the
+  good (or, in an org paid by invoice, its admins': below). A comp may end by itself (`CompSeat.untilMs`, an operator's; the
   move's have none, docs/migrations.md): the registry's alarm ends it
   then, as an operator's end would. A comp held already keeps its own end.
 - **Standing is Stripe's status** (decision 53): `trialing`, `active` and
@@ -66,6 +66,36 @@ their computer (always-on while their plan is `seat_always_on` and they
 have not let it sleep: decision 57). Billing deletes nothing; paying
 again restores it.
 
+### Seat history
+
+FIN-855: an org paid by invoice is billed each month, after it, for the
+seats it held, by the day, so every change to a seat is kept. Each is one
+entry in its org's governance log, written in the change's own turn: its
+action (`seat-offered`, `seat-added` (given at once), `seat-accepted`,
+`seat-moved-in` and `seat-moved-out` (a move between orgs, its detail
+naming the other), `seat-comped`, `seat-paid`, `seat-kind`, `seat-lapsed`,
+`seat-restored` (its org's subscription stopped paying, or pays again),
+`seat-removed`), its subject the seat's id, its actor who made it, and
+its detail `{by, person, from, to, since, org?}`: who made it (`admin`,
+`person` (their own yes or leaving), `staff`, `stripe` or `system`), whose
+seat it is, the seat as it was and as it became (`{person, kind, comped,
+good}`, or none), and when its row was made. The seats held on each day
+of a month are worked out from the log alone
+(`fragment_core::seat_log::held_by_day`): a seat counts on each day it
+was held at any moment of, from the day it is accepted (an offer is not
+held) to the day it ends, and not while it lapses.
+
+Nothing writes a seat but its log (registry/seat_log.rs): a statement
+that writes a seat's row (`org_members`) or its org's standing (`orgs`)
+runs only through it, inside a change that names who makes it, and the
+registry refuses one anywhere else. Each change is one transaction: it
+reads an org's seats before its first write there and logs, after, each
+that differs; one that fails, or whose log fails, rolls back whole, and
+a step done again logs nothing. The org's view in the operator's admin
+lists it, newest first; its content admins' view of the log leaves it
+out (it is billing's, decision 69). A seat held before the history
+began has no entry until it changes (the debt ledger).
+
 ### An org's own credit
 
 Decisions 66 to 68. An org's ledger (`org:<id>`; docs/ledger.md) pays
@@ -80,6 +110,42 @@ before its ledger takes it, so a command cut short is finished by
 sending it again. Orgs buy no credit and set no budget themselves. Its
 billing admins read its ledger; reading or funding it lets no one into
 its fragments (decision 69).
+
+### An org paid by invoice
+
+FIN-824 (Paul, 2026-11-27: "most orgs are paying us up front not
+per-month"). An org that pays Finite directly, outside Stripe, carries an
+operator's **invoiced** mark (`PUT /api/admin/orgs/{org}/invoiced`, or the
+admin's org view), optionally with the seats it prepaid for, and no end:
+an operator clears it. The mark is one fact, its governance log's latest
+`invoiced` or `invoiced-cleared` entry, logged once by its id there and
+in the operators' log, as `payer-named` is (registry/content.rs
+`invoiced`). While it is set:
+
+- the org pays, for its seats' changes: its admins offer seats and admins'
+  places, and its offers are taken, as a paying org's are;
+- each seat its admins add, offered or given, is a comp, outside Stripe:
+  free, its holder's plan pushed as any comp's. Its admins remove one,
+  which ends the comp;
+- with prepaid seats named, its admins add none past them, held or
+  offered (`prepaid_seats_taken`: "Your org's prepaid seats are all taken.
+  Ask Finite for more."). An operator's own comp is not held to them, and
+  lowering them keeps the seats it has;
+- no card pays for it: a Checkout of its admins' is refused, as any paying
+  org's is, and one opened before the mark is a stray once paid (it seats
+  no one, and its subscription is canceled at once);
+- it has no payer, and Billing says "Paid by invoice" to its admins and
+  seats' holders, with no price, card, credit pack or portal.
+
+An org whose subscription has not ended is not marked (cancel it first),
+so a card never pays for an org its Billing says is invoiced. Marking one
+whose subscription ended makes its paid seats, held or offered, comps.
+Clearing the mark keeps every seat, held or offered: it stops new ones,
+and the operator is told so. Each change is kept by its id, one that
+changed nothing too, so a retry never undoes a later one. Staff invoice its seats by hand (the admin's org view
+counts them); Stripe's invoiced subscriptions (FIN-824's option a) are not
+in v1. An org ever marked is never dropped (`has_content`), as one
+credited is.
 
 ### An org's content outlives its billing
 
@@ -160,7 +226,11 @@ Decision 59: `/admin`, served to an operator's session alone (to anyone
 else, the 404 of a missing path), and `/api/admin/*`. People (comp a seat,
 end a comp, grant credit), invites (a comped seat, or a mailed trial),
 trial codes (a change is compare-and-set, its capacity never below the
-places taken), orgs, billing's health, and an audit log of every write.
+places taken), orgs (an org's invoiced mark, a seat comped into it, its
+own credit, budget and payer, through the routes `fragment operator` uses),
+billing's health, and an audit log of every write. A comp into an org for
+someone in another org offers it to them: they move by their own yes
+(FIN-562).
 The wipe stays a signed CLI call. It is a row of SPECIAL-CASE-INVENTORY.md.
 
 ## The shell
@@ -183,7 +253,8 @@ The wipe stays a signed CLI call. It is a row of SPECIAL-CASE-INVENTORY.md.
 
 ## Not in v1
 
-Annual plans, team trials and invoices by bank transfer; WorkOS
+Annual plans, team trials and Stripe's invoices by bank transfer (an
+org paid by invoice is an operator's mark, above); WorkOS
 Organizations and SSO; several orgs per person; usage sent to Stripe;
 refunds, which stay in Stripe's dashboard; paying with a key (decision
 50).

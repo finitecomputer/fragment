@@ -41,7 +41,8 @@ acts as one of the computer's agents (`x-fragment-agent`), but the
 computer's own:
 
 - the computer's: `GET /api/computer` (`?simplex=1` from an image that
-  names a SimpleX core), `POST /api/computer/door`, and the WebSockets
+  names a SimpleX core; on a disk, what its mount did, until a read has
+  said it: `disk.rs`), `POST /api/computer/door`, and the WebSockets
   `GET /api/computer/keepalive` and `GET /api/computer/relay`;
 - what an agent follows: `GET /api/fragments`, and on each fragment
   `GET …/channels`, `…/channels/{c}`, `…/members` and `…/subscriptions`
@@ -68,6 +69,13 @@ with its default. What an image sets:
 
 - `FRAGMENT_API`, required; `RESTORE_PENDING=1` to wait for
   `BRIDGE_RESTORED` before anything else (docs/computers.md).
+- `BRIDGE_MOUNTS_DISK=1`: the bridge is its image's PID 1 (the stub's),
+  so with `FRAGMENT_DISK=fpac` it mounts `/data` from the computer's disk
+  before anything else and waits for its final flush before it exits, as
+  long as `FRAGMENT_DISK_FLUSH_MS` says (140 s when unset; `disk.rs`;
+  docs/computers.md, "A disk"); a head that will not open it
+  says on its disk's route (`POST /unusable`). An image whose boot mounts it
+  (our Hermes image's) leaves it unset.
 - `BRIDGE_HOLD` and `BRIDGE_HELD`, the platform's hold before a save
   (docs/computers.md, "The hold"). The bridge claims no turn while the
   hold exists, and answers it only while no claim is in flight, so a save
@@ -127,6 +135,18 @@ mid-append leaves a torn last line, and the log is read up to it.
   once; one whose life ended first is lost, and the chat is told.
 - **A claim waits** for the runtime (`Connected`) and for no hold, so a
   turn waits unclaimed, for whichever life comes next.
+- **Whose ask a turn is is its place's** (FIN-720; docs/api.md, "A place
+  opens its agents' turns"): the chat opens it as it hands the agent the
+  record, before the bridge has it, and the bridge's claim and end there
+  open and close it. Its claim of someone else's ask is answered only
+  once the agent's fragment holds it (a 502 is no answer: the turn is
+  claimed again). The bridge still tells its turns (`engine::Told`,
+  `driver::Turns`), which the platform answers and does not read; that
+  goes with the route (the debt ledger). A turn the bridge gives up on
+  (gone quiet, or its agent gone from its chat) is interrupted at its
+  runtime as it is forgotten (`Forget`: Claude Code's session and Hermes'
+  relay alike, the relay's again at Hermes' next dial should it be
+  lost).
 - **In the journal's order.** A chat's turns are claimed in the order
   their causes were said (`Turn::said_at`, the platform's time, the same
   in every life), admission breaking ties. A new life that reads an
@@ -636,6 +656,36 @@ never reaches another agent's core.
   it is gone. Their app is told its new name, and once that it moved. A
   stage that is not whole, or names no contact of that identity as its
   owner, is let go, and Link SimpleX works as before.
+- **A link moves into a door** (D4, FIN-731: the operators' `fragment
+  operator simplex-move`, cell/src/simplex_move.rs), carrying its data:
+  the platform asks the bridge on its screen port with a ticket of its
+  own, `handover` (`POST /simplex/handover`; the platform's alone, never
+  its owner's Settings). The bridge refuses a link that is not bound, one
+  whose agent works in its chat, or whose files or messages are on their
+  way (`busy`: each would be lost or doubled across the move); else it
+  marks the link moved in `link.json` (`moved`), stops its core for good,
+  and answers that door's first save: its stopped databases (each settled
+  first, so a journal is rolled back) and its link as the door's runner
+  keeps it (its cursor, its outbox), checked as the door's restore checks
+  it, with its SHA-256. The same ticket again is answered again, from the
+  same stopped files. A link is moved while its `link.json` says so, or
+  the platform's record does (`simplexMoved` in its view, which a save of
+  this computer's from before the move, restored, cannot take back): no
+  core of it ever starts here then (a release assertion), nothing it holds
+  changes, and its relayed records go nowhere. An owner's staged chat with
+  their old agent (above), never kept here, moves as staged: read once as
+  its adoption would read it, the save holding that read and an unbound
+  link, kept or let go in its door at its owner's word alone. The way back
+  (`back`, `POST /simplex/back`, its ticket in `x-door-ticket`) takes its
+  door key back at the platform, then places its door's newest save as
+  its databases and link (one behind its door's newest effects forces a
+  sync first, as a rollback's does), or, from a door that never ran,
+  nothing: its own databases are its link's still. What its door took and
+  had not sent (its replies' words, and a note for their files, which
+  stay with that door) is kept in `link.json` (`carried`) and sent once
+  its core is next up. A staged chat its door never kept is never placed
+  as its link: its staged copy here stays as it was. Its databases stay
+  here, untouched, until D5.
 - **Another client on its databases** (FIN-483: a core run elsewhere on
   a copy of them, such as an old finite.computer agent started again after
   its conversation moved) takes the contact's queues, and the core says so

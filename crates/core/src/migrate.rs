@@ -125,6 +125,10 @@ pub const FRAGMENT: Class = Class {
         step!("pending_code", "fragment/0012_pending_code.sql"),
         step!("ended_doors", "fragment/0013_ended_doors.sql"),
         step!("trigger_kinds", "fragment/0014_trigger_kinds.sql"),
+        step!("askers", "fragment/0015_askers.sql"),
+        step!("carried_asks", "fragment/0016_carried_asks.sql"),
+        step!("asks", "fragment/0017_asks.sql"),
+        step!("owner_ask", "fragment/0018_owner_ask.sql"),
     ],
     variants: &[Variant {
         name: "members",
@@ -157,14 +161,14 @@ pub const REGISTRY: Class = Class {
 
 pub const PRINCIPAL: Class = Class {
     name: "Principal",
-    steps: &[step!("baseline", "principal/0001_baseline.sql"), step!("listed", "principal/0002_listed.sql"), step!("memberships_dock", "principal/0003_memberships_dock.sql"), step!("memberships_pinned", "principal/0004_memberships_pinned.sql")],
+    steps: &[step!("baseline", "principal/0001_baseline.sql"), step!("listed", "principal/0002_listed.sql"), step!("memberships_dock", "principal/0003_memberships_dock.sql"), step!("memberships_pinned", "principal/0004_memberships_pinned.sql"), step!("microphone", "principal/0005_microphone.sql")],
     variants: &[],
     kept: &["wiped"],
 };
 
 pub const LEDGER: Class = Class { name: "Ledger", steps: &[step!("baseline", "ledger/0001_baseline.sql"), step!("uses", "ledger/0002_uses.sql"), step!("spend_slots", "ledger/0003_spend_slots.sql")], variants: &[], kept: &["wiped"] };
 
-pub const COMPUTER: Class = Class { name: "Computer", steps: &[step!("baseline", "computer/0001_baseline.sql"), step!("agent_accounts", "computer/0002_agent_accounts.sql"), step!("key_hour", "computer/0003_key_hour.sql"), step!("key_caps", "computer/0004_key_caps.sql"), step!("grants_forward_only", "computer/0005_grants_forward_only.sql"), step!("grants_owed", "computer/0006_grants_owed.sql"), step!("uses_owed", "computer/0007_uses_owed.sql"), step!("key_hour_gone", "computer/0008_key_hour_gone.sql"), step!("key_calls", "computer/0009_key_calls.sql")], variants: &[], kept: &["wiped"] };
+pub const COMPUTER: Class = Class { name: "Computer", steps: &[step!("baseline", "computer/0001_baseline.sql"), step!("agent_accounts", "computer/0002_agent_accounts.sql"), step!("key_hour", "computer/0003_key_hour.sql"), step!("key_caps", "computer/0004_key_caps.sql"), step!("grants_forward_only", "computer/0005_grants_forward_only.sql"), step!("grants_owed", "computer/0006_grants_owed.sql"), step!("uses_owed", "computer/0007_uses_owed.sql"), step!("key_hour_gone", "computer/0008_key_hour_gone.sql"), step!("key_calls", "computer/0009_key_calls.sql"), step!("disk", "computer/0010_disk.sql")], variants: &[], kept: &["wiped"] };
 
 /// A fragment life's search index: its end releases its storage whole
 /// (`deleteAll`), so it keeps nothing.
