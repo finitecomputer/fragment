@@ -452,6 +452,16 @@ fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &
             }
         }
     }
+    // nor a folder of another, in storage or among the notes: git, and a
+    // file system, hold a path as a file or a folder, never both (a home's
+    // own `.long` file, beside a file kept under `.long/`)
+    let stored: BTreeSet<&str> = there.keys().map(String::as_str).chain(taken.keys().filter(|(f, _)| *f == into).map(|(_, p)| p.as_str())).collect();
+    if let Some(both) = stored.iter().find_map(|p| p.match_indices('/').map(|(i, _)| &p[..i]).find(|up| stored.contains(up))) {
+        bail!(coded(Code::InvalidRequest, format!("{both} in {into} would be a file and a folder both, which git can't hold: nothing was written")));
+    }
+    if let Some(both) = noted.iter().find_map(|n| n.ancestors().skip(1).find(|up| noted.contains(*up))) {
+        bail!(coded(Code::InvalidRequest, format!("{} would be a note and a folder of notes, a file and a folder both: nothing was written", both.display())));
+    }
     let total = groups.len();
     for (n, (g, r)) in groups.iter().zip(&records).enumerate() {
         let parts: Vec<(&Keep, &Moved, u64, String, u64)> = g
@@ -1160,6 +1170,25 @@ mod tests {
         }
         let after = bring(&s.c, &s.src, &layout(), FILES, Some(Store { into: STORE, notes: &s.notes })).unwrap().stored.unwrap();
         assert_eq!((after.files, after.already), (0, stored.files), "brought back: kept already");
+    }
+
+    /// Invalid (Codex on FIN-863): a path a run would need as a file and as
+    /// a folder both, in storage (a home's own `.long` file, beside a file
+    /// kept under `.long/`) or among the notes (a file's note, and a folder
+    /// of that name holding a file kept alone), is refused before anything
+    /// is written: git, and a file system, hold one or the other.
+    #[test]
+    fn a_path_needed_as_a_file_and_a_folder_is_refused_before_anything_is_written() {
+        for (extra, both) in [([(".long", "a home's own"), ("work/x/.git", "gitdir: x\n")], "home/.long"), ([("x", "x"), ("x.offloaded.md/.git", "gitdir: y\n")], "x.offloaded.md")] {
+            let mut files = home();
+            files.extend(extra.iter().map(|(p, b)| (p.to_string(), b.as_bytes().to_vec())));
+            let s = setup(&files);
+            let head = s.mock.branch(STORE, "main");
+            let e = bring(&s.c, &s.src, &layout(), FILES, Some(Store { into: STORE, notes: &s.notes })).err().map(|e| format!("{e:#}")).unwrap_or_default();
+            assert!(e.contains("a file and a folder both") && e.contains(both) && e.contains("nothing was written"), "{e}");
+            assert_eq!(s.mock.branch(STORE, "main"), head, "nothing written");
+            assert!(notes_under(&s.notes, &|_| false).unwrap().is_empty());
+        }
     }
 
     /// Invalid: a deep file with no place a note can name, its own name
