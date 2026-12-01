@@ -620,11 +620,16 @@ impl Saves {
     /// docs/computers.md, "A move onto a disk"): kept apart from the
     /// rotation an export's saves make on its disk, so none of them pushes
     /// one out before its week, and no start restores one until an
-    /// operator chooses it (`choose`). The snapshot goes. Answers what the
-    /// bound on those set aside pushed out unforgotten (`let_go`).
+    /// operator chooses it (`choose`). Each, one set aside before too, from
+    /// now (Codex on FIN-851: an older time let one go within the week);
+    /// the newest `SET_ASIDE_MAX` of them kept, as ever. The snapshot goes.
+    /// Answers what that bound pushed out unforgotten (`let_go`).
     pub fn set_all_aside(&mut self, now_ms: i64) -> Vec<Value> {
+        for s in &mut self.aside {
+            s.set_aside_ms = Some(now_ms);
+        }
         for mut s in std::mem::take(&mut self.saves) {
-            s.set_aside_ms.get_or_insert(now_ms);
+            s.set_aside_ms = Some(now_ms);
             self.aside.push(s);
         }
         self.aside.sort_by_key(|s| std::cmp::Reverse(s.number));
@@ -914,10 +919,12 @@ mod tests {
         s.choose(2, T + 5_000).expect("b chosen, c set aside");
         assert!(s.snapshotted("b", "snap-b", IMAGE));
         assert_eq!((s.all().len(), s.aside().len()), (2, 1));
-        // its switch sets every save aside: no export's save rotates one out
+        // its switch sets every save aside, from then: no export's save
+        // rotates one out, and one set aside before keeps its week too
         let moved = T + 10_000;
         assert!(s.set_all_aside(moved).is_empty());
         assert_eq!((s.all().len(), s.aside().len(), s.has_snapshot()), (0, 3, false), "all aside, the snapshot gone");
+        assert!(s.aside().iter().all(|v| v.set_aside_ms == Some(moved)), "each from the switch");
         for (n, at) in [(9u64, moved + 1_000), (10, moved + 2_000), (11, moved + 3_000), (12, moved + 4_000)] {
             s.saved(n, rec(&format!("export-{n}")), 1, at, true);
         }

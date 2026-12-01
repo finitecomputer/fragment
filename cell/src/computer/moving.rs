@@ -11,7 +11,7 @@
 //! authority, a try is spent, and what the try put in the bucket is
 //! deleted at a later sleep's move, before anything is put again.
 
-use fragment_core::computer::{fpac, moving, NotChosen, Phase, Saving};
+use fragment_core::computer::{fpac, moving, Event, NotChosen, Phase, Saving};
 use serde_json::{json, Value};
 use worker::wasm_bindgen::JsValue;
 use worker::{console_error, console_log, SqlStorageValue};
@@ -336,6 +336,10 @@ impl ComputerCell {
             return Ok(Some(chosen));
         }
         life.left_disk();
+        // its strikes counted anew, one that won't wake asleep, in this
+        // write (its caller's drive tells it again, the same: Codex on
+        // FIN-851, an isolate gone between left it off its disk, won't wake)
+        life.apply_with(Event::SaveChosen, now_ms, &self.rules());
         let text = serde_json::to_string(&life).map_err(|e| CellError::host(e.to_string()))?;
         let saves = serde_json::to_string(&saves).map_err(|e| CellError::host(e.to_string()))?;
         self.write_all(vec![

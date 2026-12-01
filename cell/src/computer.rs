@@ -4791,6 +4791,11 @@ impl ComputerCell {
         let now = js::now_ms();
         let chosen = match self.way_back(&id, number, now)? {
             Some(chosen) => chosen,
+            // a disk's start restores no save: a choice would answer and
+            // change nothing (Codex on FIN-851)
+            None if self.lifecycle()?.disk() => {
+                return Err(CellError::invalid("its /data is a disk, which no start restores a save onto: only a save it had before it moved onto its disk takes it back off"));
+            }
             None => self.update_saves(|s| s.choose(number, now))?,
         };
         let lost = chosen.map_err(|e| match e {

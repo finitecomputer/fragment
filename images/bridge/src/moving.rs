@@ -19,7 +19,9 @@
 //!   SHA-256 (a link: its target). Anything else fails the move.
 //!
 //! Nothing here writes to `/data`. Each step prints one JSON line, which
-//! the platform logs, and exits 0 only when it did all it says.
+//! the platform logs, and exits 0 only when it did all it says, or when
+//! it waits for a later sleep for a reason that passes (`waits`: an entry
+//! gone as the copy walked, which a rename makes too; an image's own).
 
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -574,6 +576,11 @@ pub fn copy(places: &Places, skip: &[String], puts: &[Put], deadline: Instant) -
     // stopped whether or not the copy worked: what it holds goes with it
     let flushed = daemon.stop(false, deadline);
     let copied = made?;
+    // an entry gone as it walked may have been renamed to a path it had
+    // passed (Codex on FIN-851): a later sleep's copy, no try spent
+    if copied.gone > 0 {
+        return Ok(json!({ "move": "waits", "why": format!("{} entries were gone as the copy reached them (moved or deleted as it ran)", copied.gone) }));
+    }
     let flushed = flushed?;
     Ok(json!({ "move": "copied", "entries": copied.entries, "files": copied.files, "bytes": copied.bytes, "links": copied.links, "specials": copied.specials, "gone": copied.gone, "puts": copied.puts, "mountMs": mount_ms, "copyMs": copy_ms, "flushMs": t0.elapsed().as_millis() as u64 - mount_ms - copy_ms, "flushed": flushed }))
 }
@@ -790,9 +797,10 @@ mod tests {
         assert!(copy_tree(&src, &dest, &none, &[], &[], &mut vec![], far()).unwrap_err().contains(LOST_FOUND));
     }
 
-    /// Goal: a file gone as the copy reaches it (a tool's, deleted under
-    /// the hold) is passed over, nothing made for it, so the manifest and
-    /// the disk agree; any other failure to read is the copy's failure.
+    /// Goal: a file gone as the copy reaches it (a tool's, deleted or moved
+    /// under the hold) is passed over, nothing made for it, and counted:
+    /// the copy then waits for a later sleep (`copy`); any other failure
+    /// to read is the copy's failure.
     #[test]
     fn a_file_gone_as_the_copy_reaches_it_is_passed_over() {
         let t = tmp("gone");

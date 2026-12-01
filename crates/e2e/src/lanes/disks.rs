@@ -340,7 +340,7 @@ fn disk_checks(s: &mut Suite, api: &Api) -> Result<()> {
 const MOVE_CHECKS: [&str; 10] = [
     "a computer with saves (made as one before its deployment put computers on disks) moves onto a disk at a sleep whose save worked: one switch, a disk of 20,000 MiB, its head that life's and clean, came up, its move's state gone, its saves set aside and kept",
     "its next wake mounts the disk and finds the file it wrote on its saves; its sleep after is a disk's (that life's clean head, no save taken)",
-    "an operator's start from a save it had before its move takes it back off its disk: its next wake restores that save, the file there, and its sleeps never move it again",
+    "an operator's start from a save it had before its move takes it back off its disk: its next wake restores that save, the file there, and its sleeps never move it again; on its disk, a start from any other save is refused",
     "a move whose copy's run is killed (its bound cut short) leaves it on its saves: the next wake restores them, the file there, a try spent",
     "a move whose final flush can't post a clean head (its route refuses it) leaves it on its saves, a try spent",
     "a move whose check can't mount the disk (handed no head) leaves it on its saves, a try spent; its three tries spent, its next sleep doesn't move it",
@@ -464,6 +464,10 @@ fn moves(s: &mut Suite, api: &Api) -> Result<()> {
         let _ = api.approve(&session, &s.operator);
         let person = api.identity(&owner)?;
         let newest = saves[0]["number"].as_u64().unwrap_or(0);
+        // on its disk, a save it did not have before its move is refused:
+        // no start would restore it (Codex on FIN-851)
+        let other = api.signed(&s.operator, "POST", &format!("/api/admin/people/{person}/computer/start-from"), Some(&json!({ "save": newest + 100 })))?;
+        let refused = other.status == 400 && other.body["message"].as_str().is_some_and(|m| m.contains("is a disk"));
         let chosen = api.signed(&s.operator, "POST", &format!("/api/admin/people/{person}/computer/start-from"), Some(&json!({ "save": newest })))?;
         let row = moved_state(api, &id);
         let (read, restored) = woke_and_read(s, api, &owner, &id, &talker)?;
@@ -471,8 +475,8 @@ fn moves(s: &mut Suite, api: &Api) -> Result<()> {
         let again = moved_state(api, &id);
         s.ok(
             MOVE_CHECKS[2],
-            chosen.status == 200 && row["disk"] == false && row["move"]["tries"] == u64::from(fragment_core::computer::moving::TRIES_MAX) && read == "read disk/moved.txt: one" && restored["from"] != "disk" && slept && again["disk"] == false,
-            json!({ "chosen": chosen.status, "row": row, "read": read, "restored": restored, "after": again }),
+            refused && chosen.status == 200 && row["disk"] == false && row["move"]["tries"] == u64::from(fragment_core::computer::moving::TRIES_MAX) && read == "read disk/moved.txt: one" && restored["from"] != "disk" && slept && again["disk"] == false,
+            json!({ "other": other.body, "chosen": chosen.status, "row": row, "read": read, "restored": restored, "after": again }),
         );
     } else {
         s.skip(MOVE_CHECKS[2], "it needs the run's operator key (a hosted run's `--operator-key-file`)");

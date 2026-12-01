@@ -666,9 +666,11 @@ authority; after it, its disk is, as a computer made on one.
   and cache, and `/data` is copied onto it: everything but what the hold's
   answer left out of the save, read as the save reads it (`/data`'s record
   leaves out every pattern; its work's, only those under `/work/`), each
-  file hashed as it is read, its owner, mode and times kept. A file gone
-  as the copy reaches it is passed over; a `/data` holding `lost+found`, or
-  another filesystem under it, fails the move rather than leaving a hole.
+  file hashed as it is read, its owner, mode and times kept. An entry gone
+  as the copy reaches it (deleted, or moved to a path it had passed) makes
+  the copy wait for a later sleep, no try spent; a `/data` holding
+  `lost+found`, or another filesystem under it, fails the move rather
+  than leaving a hole.
   Our Hermes image puts its hold's database copies where a restore's check
   puts them back, their live files and sidecars never copied, so the disk
   starts as a restore of that save would; while a database that check
@@ -683,8 +685,8 @@ authority; after it, its disk is, as a computer made on one.
   times and SHA-256 (a link: its target). Anything else fails the move.
 - **The switch** is one transaction: its disk's row with that head, come
   up (a disk with someone's files, never started over), its lifecycle a
-  disk's, its saves set aside (kept apart from the rotation its exports'
-  saves make on its disk), its move's state gone; refused if a pin as it
+  disk's, its saves set aside from then (kept apart from the rotation its
+  exports' saves make on its disk; the newest six), its move's state gone; refused if a pin as it
   moved named an image that mounts no disk. The stop goes on, no
   snapshot; its next start mounts the disk.
 - **A failed move** (a step's error or time, a head not clean, the check's
@@ -698,7 +700,8 @@ authority; after it, its disk is, as a computer made on one.
   from one of them takes it back off its disk, in one transaction with
   the choice (one refused changes nothing): its next wake restores that
   save, it never moves again by itself, and what its disk holds stays in
-  the bucket until its wipe.
+  the bucket until its wipe. A start from any other save, on a disk, is
+  refused: no start would restore it.
 - **What it keeps** is meta its releases before ignore, never a row of
   `disk` before the switch (`moving.rs`): the start whose stop runs a move,
   its disk's head, its tries, that a try may have left objects, and when
