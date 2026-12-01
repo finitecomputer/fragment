@@ -301,7 +301,8 @@ impl RegistryCell {
     /// await), the wipe of `identity` stands before its `connections` step,
     /// each connection of the catalog is fenced for their WorkOS user at
     /// once (`Finishing::fence_all`: refused, 429, while an import of
-    /// theirs is under way; each attempt still pending ended), and answers
+    /// theirs is under way, or its row says it may still land at Pipes,
+    /// across a restart too; each attempt still pending ended), and answers
     /// that user with each account's failed revokes so far. A wipe begun
     /// ended their sessions, so no connect begins after; once this answers,
     /// none begun before lands at Pipes either.
@@ -319,7 +320,8 @@ impl RegistryCell {
             .filter(|p| p.kind == fragment_core::catalog::Kind::Connection)
             .map(|p| fragment_core::connection_signin::Account { issuer: b.issuer.clone(), subject: subject.clone(), provider: p.name.clone() })
             .collect();
-        self.finishing.borrow_mut().fence_all(&theirs, js::now_ms()).map_err(|fragment_core::connection_signin::Importing| {
+        let held = self.count(fragment_core::connection_signin::IMPORTS_HELD, vec![b.issuer.as_str().into(), subject.as_str().into(), js::now_ms().into()])?;
+        self.finishing.borrow_mut().fence_all(&theirs, held).map_err(|fragment_core::connection_signin::Importing| {
             CellError::new(ErrorCode::RateLimited, "a connect of theirs is finishing now, or its import's outcome is not known yet: a later call ends their connections")
         })?;
         // bounded: at most `catalog::PROVIDERS_MAX` connections
@@ -359,28 +361,18 @@ impl RegistryCell {
         Ok(kept)
     }
 
-    /// No import of `identity`'s WorkOS user is under way or held with its
-    /// outcome unknown (`Finishing::settled`; FIN-588): one may still land
-    /// at Pipes, and the end, forgetting their WorkOS user and its fences,
-    /// would leave it to the next person it signs in as. Their
-    /// `connections` step waits the same (`wipe_connections`); this holds
-    /// should one come between that step and this.
+    /// No import of any of `identity`'s WorkOS users may still land at
+    /// Pipes (FIN-588): sent, and not known to have answered, by its row
+    /// (`connection_signin::IDENTITY_IMPORTS_HELD`), which a restart of the
+    /// Registry keeps. One that lands after the end, forgetting their
+    /// WorkOS user and its fences, would be left to the next person it
+    /// signs in as. Their `connections` step waits the same
+    /// (`wipe_connections`); this holds should one come between that step
+    /// and this.
     fn wipe_settled(&self, identity: &str) -> CellResult<()> {
-        #[derive(serde::Deserialize)]
-        struct Subject {
-            issuer: String,
-            subject: String,
-        }
-        // bounded: an identity's sign-in subjects, one an issuer; more is a fault, never a skipped check
-        const SUBJECTS_MAX: i64 = 64;
-        let subjects = self.rows::<Subject>("SELECT issuer, subject FROM subjects WHERE identity = ? LIMIT ?", vec![identity.into(), SqlStorageValue::Integer(SUBJECTS_MAX + 1)])?;
-        if subjects.len() as i64 > SUBJECTS_MAX {
-            return Err(CellError::host(format!("{identity} has more than {SUBJECTS_MAX} sign-in subjects")));
-        }
-        let now = js::now_ms();
-        match subjects.iter().all(|s| self.finishing.borrow().settled(&s.issuer, &s.subject, now)) {
-            true => Ok(()),
-            false => Err(CellError::new(ErrorCode::RateLimited, format!("a connect of {identity}'s may still land at Pipes: a later call ends their wipe"))),
+        match self.count(fragment_core::connection_signin::IDENTITY_IMPORTS_HELD, vec![identity.into(), js::now_ms().into()])? {
+            0 => Ok(()),
+            _ => Err(CellError::new(ErrorCode::RateLimited, format!("a connect of {identity}'s may still land at Pipes: a later call ends their wipe"))),
         }
     }
 
@@ -417,6 +409,8 @@ impl RegistryCell {
         self.exec("DELETE FROM connection_fences WHERE (issuer, subject) IN (SELECT issuer, subject FROM subjects WHERE identity = ?)", vec![identity.into()])?;
         self.exec("DELETE FROM connection_account_fences WHERE (issuer, subject) IN (SELECT issuer, subject FROM subjects WHERE identity = ?)", vec![identity.into()])?;
         self.exec("DELETE FROM connection_disconnects WHERE (issuer, subject) IN (SELECT issuer, subject FROM subjects WHERE identity = ?)", vec![identity.into()])?;
+        // none may still land (`wipe_settled`): what is left is past
+        self.exec("DELETE FROM connection_imports WHERE (issuer, subject) IN (SELECT issuer, subject FROM subjects WHERE identity = ?)", vec![identity.into()])?;
         self.exec("DELETE FROM wipe_revokes WHERE identity = ?", vec![identity.into()])?;
         self.exec("DELETE FROM subjects WHERE identity = ?", vec![identity.into()])?;
         self.exec("DELETE FROM pictures WHERE identity = ?", vec![identity.into()])?;

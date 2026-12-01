@@ -547,9 +547,11 @@ idempotent and recorded done only once whole:
   account Pipes holds for their WorkOS user at each connection of the
   catalog, by its Pipes id (never an account-less call, which could reach
   the next person's account under the same WorkOS user). First every
-  connection is fenced for them (429 while an import of theirs is under
-  way, or one whose outcome was unknown, a timeout or a fault, is held a
-  minute in case it lands: the call fails the step and a later one tries
+  connection is fenced for them (429 while an import of theirs may still
+  land at Pipes: each is recorded before it is sent and kept until Pipes
+  answers it, or, unknown (a timeout, a fault, or a restart of the
+  registry), up to about two and a half minutes after it was sent, or a
+  minute past its end; the call fails the step and a later one tries
   again and lists afresh), then Pipes lists their accounts, and the
   registry confirms the wipe still stands at this step before anything is
   acted on (`registry` waits the same). Each grant is revoked at its
