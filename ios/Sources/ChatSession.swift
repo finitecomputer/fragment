@@ -739,8 +739,11 @@ final class ChatSession {
             body["text"] = .string(words)
         }
         do { _ = try await api.post(fragment.name, id: id, body: .object(body)) } catch {
+            // Not sent, whatever the reason (a refusal too: the question no
+            // longer kept, the answer too large, another option sent first
+            // from elsewhere), it's said, and the card is open again with
+            // its words as they were.
             answering[question.id] = nil
-            if case APIError.refused = error { return }
             self.error = "Your answer was not sent: " + error.localizedDescription
         }
     }
