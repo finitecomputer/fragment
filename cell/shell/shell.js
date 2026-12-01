@@ -51,7 +51,7 @@ const CURRENT = "shell.chat.v1";
 // How to ask an agent for an app (Paul, 2026-10-14: "rather than spawning
 // generic apps we teach the user how to prompt for new apps"): each says
 // who it is for and what it does, `…` the part to make their own. The
-// dock's Add and an empty desktop show three of them at a time, and a die
+// dock's Add shows three of them at a time, and a die
 // deals three more (`promptDeck`); pressed, one goes into their chat's
 // composer, theirs to change and send (`composeApp`). Suggestions, not
 // data: nothing is made or sent, and nothing pretends to exist. Paul's
@@ -93,7 +93,7 @@ const promptDeck = { hand: APP_PROMPTS.map((_, i) => i).slice(0, PROMPT_HAND), d
 // seat: theirs, as Settings last read it (`GET /api/seat`'s; none unread)
 // What a late answer may still do: one latest ask a kind (asks.js)
 const asks = createAsks();
-const state = { me: null, guest: false, fragments: [], limits: null, notices: [], computer: null, agents: new Map(), computerFailed: false, current: store.get(CURRENT, null), frames: new Map(), page: null, seat: null, desktopEmpty: false, making: null };
+const state = { me: null, guest: false, fragments: [], limits: null, notices: [], computer: null, agents: new Map(), computerFailed: false, current: store.get(CURRENT, null), frames: new Map(), page: null, seat: null, making: null };
 
 // ---- the API, as this page calls it: the person's platform session ----
 class ApiError extends Error {
@@ -1158,7 +1158,6 @@ function openChat(name, push = true, path = null) {
   renderHeading();
   renderChats();
   // the ways to ask for an app ask the open chat's agent
-  renderDesktopEmpty();
   for (const lede of document.querySelectorAll(".app-prompts-lede")) namePromptsLede(lede);
   markSeen();
   navigated();
@@ -1273,18 +1272,21 @@ function showPeek(row, name) {
 const hidePeek = () => { peek.hidden = true; };
 // what a role lets them do, said under one shared with them (the Apps page's words)
 const ROLE_SAID = { public: "Can view", viewer: "Can view", editor: "Can edit" };
-// The desktop's dock: the person's apps (their list's, less the archived
-// and those they took off it), a row each of its icon and title, one shared
-// with them saying their role there, and its settings (the Apps page, at
-// its row); then, for a seat, Add (how to ask for one: `showPrompts`).
-// The search at its foot hides the rows whose title lacks a word of it
-// (`findApps`); Add stays, the last row, under a search that found none.
+// The desktop's dock: the person's apps (their list's, less the archived),
+// a row each of its icon and title, one shared with them saying their role
+// there, and its settings (the Apps page, at its row); then, for a seat,
+// Add (how to ask for one: `showPrompts`). The search at its foot hides the
+// rows whose title lacks a word of it (`findApps`); one they took off the
+// dock is drawn only while a search finds it (`offDockFound`), saying so,
+// so with no search the dock holds what it shows. Add stays, the last row,
+// under a search that found none.
 function renderApps() {
   hidePeek();
-  const rows = docked().map((f) => {
+  const rows = [...docked(), ...offDockFound()].map((f) => {
     const key = `app:${f.name}`;
     const title = titleOf(f.name);
-    const row = el("div", `dock-app${viewer.keys.includes(key) ? " open" : ""}`);
+    const off = f.dock === false;
+    const row = el("div", `dock-app${off ? " off-dock" : ""}${viewer.keys.includes(key) ? " open" : ""}`);
     row.dataset.key = key;
     row.dataset.role = f.role;
     row.title = own(f) ? title : `${title} (${f.role})`;
@@ -1298,7 +1300,8 @@ function renderApps() {
     art.append(iconOf(f.name));
     const words = el("span", "dock-words");
     words.append(el("span", "label", title));
-    if (!own(f)) words.append(el("span", "dock-meta", ROLE_SAID[f.role] ?? f.role));
+    const meta = [own(f) ? "" : ROLE_SAID[f.role] ?? f.role, off ? "Hidden from dock" : ""].filter(Boolean).join(" · ");
+    if (meta) words.append(el("span", "dock-meta", meta));
     go.append(art, words);
     const settings = el("button", "icon-button dock-settings");
     settings.type = "button";
@@ -1313,7 +1316,6 @@ function renderApps() {
     row.onpointerleave = hidePeek;
     return row;
   });
-  const empty = !rows.length;
   if (!state.guest) {
     const add = el("div", "dock-app dock-add");
     add.id = "add-app";
@@ -1332,11 +1334,10 @@ function renderApps() {
     rows.push(add);
   }
   patch($("apps"), rows);
-  $("desktop-dock").hidden = !rows.length;
-  // no app to search: Add alone, under the empty desktop's words
-  $("desktop-dock").classList.toggle("bare", empty);
+  // its search stays while they have any app, one off the dock too (a
+  // guest's alone, with no Add, is found only by it)
+  $("desktop-dock").hidden = !rows.length && !shown(apps()).length;
   findApps();
-  renderDesktopEmpty(empty);
 }
 // ---- the dock's search: its words, each in a row's title, any case and
 // accent; Enter opens the row picked (the first app shown, or a row Up and
@@ -1347,9 +1348,15 @@ function renderApps() {
 const fold = (s) => s.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
 const findQuery = () => $("apps-find").value.trim();
 const finds = (title, q = findQuery()) => fold(q).split(/\s+/).filter(Boolean).every((w) => fold(title).includes(w));
+// the apps they took off the dock that a search finds: none with no search
+const offDockFound = (q = findQuery()) => (q ? shown(apps()).filter((f) => f.dock === false && finds(titleOf(f.name), q)) : []);
 let picked = null;
 function findApps() {
   const q = findQuery();
+  // the apps off the dock it finds drawn, and no other (renderApps draws
+  // them, then asks here again)
+  const drawn = [...$("apps").querySelectorAll(":scope > .off-dock")].map((row) => row.dataset.key);
+  if (JSON.stringify(drawn) !== JSON.stringify(offDockFound(q).map((f) => `app:${f.name}`))) return renderApps();
   const rows = [...$("apps").children];
   for (const row of rows) if (row.id !== "add-app") row.hidden = !finds(row.querySelector(".label").textContent, q);
   const shown = rows.filter((row) => !row.hidden);
@@ -1445,27 +1452,6 @@ function appSettings(name) {
   $("desktop-dock").addEventListener("focusout", (e) => { if (e.relatedTarget && !$("desktop-dock").contains(e.relatedTarget)) finding(false); });
   addEventListener("resize", fitFind);
   visualViewport?.addEventListener("resize", fitFind);
-}
-// A desktop with no apps says what lands there. A seat's also offers the
-// hand of ways to ask their agent for one (`promptHand`), each put in
-// their chat's composer as the dock's Add's are: the agent the open chat's
-// prompt goes to (`askedAgent`), drawn again as another chat opens, its
-// name following renames (`named`).
-function renderDesktopEmpty(empty = state.desktopEmpty) {
-  state.desktopEmpty = empty;
-  const box = $("desktop-empty");
-  const asked = askedAgent();
-  const asks = empty && !state.guest && !!asked?.identity;
-  const sig = JSON.stringify([empty, state.guest, asks && asked.fragment]);
-  box.hidden = !empty;
-  if (box.dataset.sig === sig) return;
-  box.dataset.sig = sig;
-  box.replaceChildren();
-  if (!empty) return;
-  box.append(el("p", "desktop-empty-title", state.guest ? "Apps shared with you land here" : "Your apps land here"));
-  if (!asks) return;
-  box.append(named(el("p", "desktop-empty-text"), asked.fragment, (who) => `Ask ${who} for one:`));
-  box.append(...promptHand("desktop-suggestions", "desktop-suggestion"));
 }
 // An app's window, at `path` (a link's, from a chat). One its row has not
 // reached yet (an agent's app, just made) opens all the same, by its name:
