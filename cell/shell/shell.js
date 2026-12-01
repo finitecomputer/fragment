@@ -1287,13 +1287,13 @@ function renderApps() {
     const row = el("div", `dock-app${viewer.keys.includes(key) ? " open" : ""}`);
     row.dataset.key = key;
     row.dataset.role = f.role;
+    row.title = own(f) ? title : `${title} (${f.role})`;
     // as the search shows it now, so a row the same as one shown keeps
     // that element (`patch`), its focus too
     row.hidden = !finds(title);
     row.classList.toggle("picked", key === picked);
     const go = el("button", "dock-open");
     go.type = "button";
-    go.title = own(f) ? title : `${title} (${f.role})`;
     const art = el("span", "dock-art");
     art.append(iconOf(f.name));
     const words = el("span", "dock-words");
@@ -1317,11 +1317,11 @@ function renderApps() {
   if (!state.guest) {
     const add = el("div", "dock-app dock-add");
     add.id = "add-app";
+    add.title = "Ask for an app";
     add.dataset.key = "prompts";
     add.classList.toggle("picked", picked === "prompts");
     const go = el("button", "dock-open");
     go.type = "button";
-    go.title = "Ask for an app";
     const art = el("span", "dock-art");
     art.replaceChildren(icon("plus"));
     const words = el("span", "dock-words");
