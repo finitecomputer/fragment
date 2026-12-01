@@ -1485,20 +1485,24 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     // the person's agents in any chat's @, and one asking another
     roster_ui(s, api, &mut b, &page, &me, &shots)?;
     ask_cli(s, api, &me)?;
+    // the chat list as home (FIN-722): squeezed, its agent, pins, delete
+    chat_list_home_ui(s, api, &mut b, &page, &me, &chat, &reader, &reader_id, &shots)?;
 
     // an app's window: the desktop's (its dock and its windows)
     let desktop = b.until(&page, "document.getElementById('layout').classList.contains('right-open') && document.getElementById('viewer').getBoundingClientRect().width > 0 && !!document.querySelector('#apps #add-app')", wait);
     // its windows (the agents' screens) closed: the desktop itself
     b.eval(&page, "([...document.querySelectorAll('#stack .pane button[aria-label=Close]')].forEach((b) => b.click()), true)")?;
-    let bare = b.until(&page, "document.getElementById('viewer').classList.contains('is-empty') && document.getElementById('desktop-empty').getBoundingClientRect().height > 0", wait);
-    let empty = b.eval(&page, "({ title: document.querySelector('#desktop-empty .desktop-empty-title')?.textContent ?? null, asks: [...document.querySelectorAll('#desktop-empty .desktop-suggestion')].map((b) => b.textContent), die: document.querySelector('#desktop-empty .prompt-dice')?.getAttribute('aria-label') ?? null, apps: document.querySelectorAll('#apps [data-key^=\"app:\"]').length })")?;
+    // no app yet: the dock alone, Add an app over its search, and no words
+    // of its own (the person finds asking for one in Add)
+    let bare = b.until(&page, "document.getElementById('viewer').classList.contains('is-empty') && !!document.querySelector('#desktop-dock .dock-list')?.checkVisibility()", wait);
+    let empty = b.eval(&page, "({ rows: [...document.querySelectorAll('#apps > [data-key]')].filter((r) => r.checkVisibility()).map((r) => r.dataset.key), find: document.getElementById('apps-find').checkVisibility(), words: document.getElementById('viewer').innerText.trim() })")?;
     s.ok(
-        "at a desktop's width the desktop shows beside the chat: no apps yet, it says where they land and offers three ways to ask their agent for one, the first three of the twelve, with a die for three more, and its dock offers Add",
-        desktop && bare && empty["apps"] == 0 && empty["title"] == "Your apps land here" && strings(&empty["asks"]) == APP_PROMPTS[..3] && empty["die"] == DIE_LABEL,
+        "at a desktop's width the desktop shows beside the chat: no apps yet, it is the dock alone, Add an app over its search, saying nothing more",
+        desktop && bare && empty["rows"] == json!(["prompts"]) && empty["find"] == true && empty["words"] == "Add an app",
         &empty,
     );
     let _ = b.screenshot(&page, &shots.join("desktop-empty.png"));
-    let asked_in = app_prompts_ui(s, api, &mut b, &page, &session, &empty["asks"], &shots)?;
+    let asked_in = app_prompts_ui(s, api, &mut b, &page, &session, &shots)?;
     // an app made elsewhere, as the CLI makes one from a template (the
     // shell offers none): in the dock with no reload, its window on a click
     let home = cli_home(s, api, &session, "desktop-cli-home")?;
@@ -1506,7 +1510,7 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     let groceries = made["name"].as_str().unwrap_or("").to_string();
     let docked = b.until(&page, &format!("!!document.querySelector({})", js(&format!("#apps [data-key=\"app:{groceries}\"]"))), wait);
     b.eval(&page, &format!("(document.querySelector({})?.click(), true)", js(&format!("#apps [data-key=\"app:{groceries}\"]"))))?;
-    let window = b.until(&page, "document.querySelectorAll('#apps [data-key^=\"app:\"]').length === 1 && document.querySelector('.viewer iframe') && document.getElementById('desktop-empty').hidden", wait);
+    let window = b.until(&page, "document.querySelectorAll('#apps [data-key^=\"app:\"]').length === 1 && document.querySelector('.viewer iframe')", wait);
     s.ok("an app the CLI makes from a template (`fragment create --template todo`) lands in the dock with no reload, and opens in a window on the desktop", label_of(&groceries) == "groceries" && docked && window, &made);
     // its card, once the platform has shot it: read with the shell's session,
     // shown as a blob URL (the shell's CSP allows `img-src blob:`), larger
@@ -1528,6 +1532,7 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     let _ = b.screenshot(&page, &shots.join("desktop-app-card.png"));
     b.eval(&page, &format!("({icon}?.dispatchEvent(new PointerEvent('pointerleave')), true)"))?;
     let _ = b.screenshot(&page, &shots.join("desktop-app.png"));
+    dock_find_ui(s, api, &mut b, &page, &session, &groceries, &shots)?;
     icon_ui(s, &mut b, &page, &groceries, &shots)?;
     light_dismiss_ui(s, &mut b, &page)?;
     deploying_uploads_ui(s, &mut b, &page, &groceries, &shots)?;
@@ -1810,6 +1815,7 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     faces_ui(s, api, &mut b, &page, &me, &chat, &shots)?;
     // and a third agent, which none of the checks above counts
     add_agent_ui(s, api, &mut b, &page, &session, &shots)?;
+    screens_row_ui(s, &mut b, &page, &shots)?;
     remove_agent_ui(s, api, &mut b, &page, &session, &shots)?;
     b.close(page)?;
     first_chat_release_ui(s, api, &mut b)?;
@@ -6572,10 +6578,359 @@ fn groups_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &Person
     Ok(())
 }
 
+/// The chat list as home (FIN-722), as a person uses it.
+/// - Squeezed: a window with no room for the sidebar, the chat and the
+///   desktop at their least (820 px, the desktop open as it is by default):
+///   the chat list stays and the desktop gives way. The desktop asked for
+///   there shows, the list giving way; Show sidebar brings the list back and
+///   never saves it closed, so widened, both are back. On a phone and a
+///   laptop at a high zoom (731 px), Show sidebar is in the top bar, one
+///   press from the list.
+/// - More: a section's More, pressed, shows all its chats and stays so
+///   after a reload (kept on this device); Less folds it, kept so too.
+/// - Its agent: the pill opens its menu as before; the New chat at its end
+///   opens a new chat with that agent alone.
+/// - Pins: Pin from the open chat's ⋯ and from a row's; pinned chats head
+///   their section by title, each shown, and hold their places as a
+///   message comes; the main agent, first already, offers no Pin to top.
+/// - Delete: a chat of theirs its agent spoke in, from its row's ⋯, asked
+///   once more naming it: it leaves the list and the platform (404), and
+///   their agent still answers in another chat. Invalid: none on the
+///   agent's own chat, nor on one someone shared with them, nor, in either
+///   menu, on a Telegram or SimpleX connector with a label of its own bound
+///   as their agent's door. The open chat deleted gives its place to a chat
+///   the list shows, never a newer agents' pair chat, which has no row.
+#[allow(clippy::too_many_arguments)]
+fn chat_list_home_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &Person, chat: &str, reader: &str, reader_id: &str, shots: &std::path::Path) -> Result<()> {
+    let wait = std::time::Duration::from_secs(30);
+    let agent_wait = std::time::Duration::from_secs(120);
+    // the chat open now, open again at the end: the checks after these say in it
+    let was_open = open_chat(b, page);
+    let settled = "document.getAnimations().every((a) => a.playState !== 'running' || a.effect?.getComputedTiming().iterations === Infinity)";
+    let open = |side: &str| format!("document.getElementById('layout').classList.contains('{side}-open')");
+    let (left, right) = (open("left"), open("right"));
+    let toggle_shown = "document.getElementById('toggle-left').checkVisibility()";
+    let wide = b.eval(page, "[innerWidth, innerHeight]")?;
+    let (w, h) = (wide[0].as_u64().unwrap_or(1280) as u32, wide[1].as_u64().unwrap_or(800) as u32);
+    let both_schemes = |b: &mut Browser, name: &str| -> Result<()> {
+        for scheme in ["light", "dark"] {
+            b.color_scheme(page, scheme)?;
+            b.until(page, settled, wait);
+            let _ = b.screenshot(page, &shots.join(format!("{name}-{scheme}.png")));
+        }
+        b.color_scheme(page, "light")
+    };
+
+    // ---- squeezed: 820 px, the layout as a person first has it ----
+    b.viewport(page, 820, h, false)?;
+    b.eval(page, "(localStorage.removeItem('finite.layout.v3'), true)")?;
+    b.reload(page)?;
+    let stays = b.until(page, &format!("innerWidth === 820 && !document.getElementById('layout').hidden && !document.getElementById('layout').classList.contains('narrow') && {left} && !{right} && !{toggle_shown} && document.getElementById('sidebar').getBoundingClientRect().width > 0 && !!document.querySelector('#chats .chat-row') && {settled}"), wait);
+    both_schemes(b, "squeezed-820-list-stays")?;
+    b.click(page, "#toggle-right")?;
+    let asked = b.until(page, &format!("{right} && !{left} && {toggle_shown} && {settled}"), wait);
+    let _ = b.screenshot(page, &shots.join("squeezed-820-desktop-asked.png"));
+    b.click(page, "#toggle-left")?;
+    let back = b.until(page, &format!("{left} && !{right} && document.getElementById('sidebar').getBoundingClientRect().width > 0 && {settled}"), wait);
+    let saved = b.eval(page, "JSON.parse(localStorage.getItem('finite.layout.v3'))")?;
+    both_schemes(b, "squeezed-820-show-sidebar")?;
+    b.viewport(page, w, h, false)?;
+    let widened = b.until(page, &format!("innerWidth === {w} && {left} && {right} && {settled}"), wait);
+    s.ok(
+        "FIN-722: at 820 px with the desktop open, the chat list stays and the desktop gives way; the desktop asked for there shows, the list giving way; Show sidebar brings the list back, never saved closed, and widened both are back",
+        stays && asked && back && saved["leftOpen"] == true && saved["rightOpen"] == true && widened,
+        json!({ "stays": stays, "asked": asked, "back": back, "saved": saved, "widened": widened }),
+    );
+    // a phone, and a laptop at a high zoom: the list one press away
+    let mut one_press = json!({});
+    for (width, mobile, name) in [(390, true, "phone-390-list"), (731, false, "laptop-zoomed-731-list")] {
+        b.viewport(page, width, if mobile { 844 } else { h }, mobile)?;
+        let shut = b.until(page, &format!("innerWidth === {width} && document.getElementById('layout').classList.contains('narrow') && !{left} && {toggle_shown} && {settled}"), wait);
+        let _ = b.screenshot(page, &shots.join(format!("{name}-closed.png")));
+        b.click(page, "#toggle-left")?;
+        let listed = b.until(page, &format!("{left} && document.querySelector('.sidebar-shell').getBoundingClientRect().width > 0 && !!document.querySelector('#chats .chat-row') && {settled}"), wait);
+        both_schemes(b, name)?;
+        b.eval(page, "(document.getElementById('scrim').click(), true)")?;
+        b.until(page, &format!("!{left} && {settled}"), wait);
+        one_press[name] = json!(shut && listed);
+    }
+    b.viewport(page, w, h, false)?;
+    anyhow::ensure!(b.until(page, &format!("innerWidth === {w} && {left} && {settled}"), wait), "wide again, the sidebar open");
+    s.ok(
+        "FIN-722: on a phone (390) and a laptop at a high zoom (731), Show sidebar is in the top bar and one press shows the list",
+        one_press.as_object().is_some_and(|o| o.len() == 2 && o.values().all(|v| v == true)),
+        &one_press,
+    );
+
+    // ---- its section's More, kept; its pill's menu, and its New chat ----
+    let first_id = agent_ids(api, me.session, &[me.first])?.remove(0);
+    let made = |label: &str, title: &str| -> Result<String> {
+        let r = shell(api, me.session, "POST", "/api/fragments", Some(&json!({ "label": label, "template": "chat", "title": title })), &[])?;
+        let name = r.body["name"].as_str().unwrap_or_default().to_string();
+        let joined = shell(api, me.session, "PUT", &format!("/api/f/{name}/members/{first_id}"), Some(&json!({ "role": "editor" })), &[])?;
+        anyhow::ensure!(r.status == 200 && joined.status == 200, "{title} made with their agent: {r} {joined}");
+        Ok(name)
+    };
+    let chat_names = || -> Result<Vec<String>> {
+        Ok(shell(api, me.session, "GET", "/api/fragments", None, &[])?.body["fragments"].as_array().into_iter().flatten().filter(|f| f["kind"] == "chat").filter_map(|f| f["name"].as_str().map(str::to_string)).collect())
+    };
+    let titles = ["Zinnia", "Tulip", "Rose", "Peony", "Lily", "Iris"];
+    let mut names = vec![];
+    for t in titles {
+        names.push(made(&format!("home-{}", t.to_lowercase()), t)?);
+    }
+    let [zinnia, tulip, rose, _, _, iris] = [0, 1, 2, 3, 4, 5].map(|i| names[i].clone());
+    let main = own_named(api, me.session, me.first)?;
+    let hero = format!("#chats [data-key={}]", js(&format!("agent:{main}")));
+    let main_chats = format!("(({HEROES}).find((h) => h.fragment === {})?.chats ?? [])", js(&main));
+    let row = |name: &str| format!("document.querySelector({})", js(&format!("#chats [data-key={}]", js(&format!("chat:{name}")))));
+    // its section's More (keyed by its agent's identity), and whether it is unfolded
+    let more = js(&format!("#chats [data-key={}]", js(&format!("more:{first_id}"))));
+    let unfolded = |open: bool| format!("document.querySelector({more})?.getAttribute('aria-expanded') === '{open}'");
+    let kept = "(() => { try { return JSON.parse(localStorage.getItem('finite.sidebar.unfolded.v1')) ?? []; } catch { return 'unreadable'; } })()";
+    // folded to start with (a More an earlier check pressed is kept too)
+    b.until(page, &format!("!!document.querySelector({more})"), wait);
+    b.eval(page, &format!("({} && document.querySelector({more}).click(), true)", unfolded(true)))?;
+    // (made now, nothing said in them: the newest, by name; the sixth folded)
+    let listed = b.until(page, &format!("{main_chats}.includes({}) && {} && {settled}", js(&iris), unfolded(false)), wait);
+    let folded = b.eval(page, &format!("{main_chats}.length"))?;
+    let all = names.iter().map(|n| format!("{main_chats}.includes({})", js(n))).collect::<Vec<_>>().join(" && ");
+    b.click(page, &format!("#chats [data-key={}]", js(&format!("more:{first_id}"))))?;
+    let opened = b.until(page, &format!("{} && {main_chats}.length > {folded} && {all} && {settled}", unfolded(true)), wait);
+    b.reload(page)?;
+    let still_open = b.until(page, &format!("!document.getElementById('layout').hidden && {} && {all} && {settled}", unfolded(true)), wait);
+    let stored_open = b.eval(page, kept)?;
+    let _ = b.screenshot(page, &shots.join("desktop-more-kept-after-reload.png"));
+    b.click(page, &format!("#chats [data-key={}]", js(&format!("more:{first_id}"))))?;
+    b.until(page, &unfolded(false), wait);
+    b.reload(page)?;
+    let still_folded = b.until(page, &format!("!document.getElementById('layout').hidden && {} && {main_chats}.length === {folded} && {settled}", unfolded(false)), wait);
+    let stored_folded = b.eval(page, kept)?;
+    s.ok(
+        "FIN-722: a section's More, pressed, shows all its chats and stays so after a reload (kept on this device); its Less, pressed, folds it again, and a reload keeps it folded",
+        listed && opened && still_open && stored_open.as_array().is_some_and(|l| l.contains(&json!(format!("agent:{main}")))) && still_folded && stored_folded.as_array().is_some_and(|l| !l.contains(&json!(format!("agent:{main}")))),
+        json!({ "opened": opened, "after reload": still_open, "stored": stored_open, "folded after reload": still_folded, "stored folded": stored_folded }),
+    );
+    // the pill opens its agent's menu, as before; the Reader's New chat, from
+    // their main agent's chat, makes a chat with the Reader alone, one
+    let pill_menu = hero_menu(b, page, &hero)?;
+    let reader_hero = format!("#chats [data-key={}]", js(&format!("agent:{reader}")));
+    open_row(b, page, chat, wait)?;
+    let before = chat_names()?;
+    b.click(page, &format!("{reader_hero} .agent-new-chat"))?;
+    let started = b.until(page, &format!("document.getElementById('menu').hidden && document.getElementById('chat-title').textContent === 'New chat' && !document.querySelector('#chats .making') && [...document.querySelectorAll('#frames iframe')].some((f) => !f.hidden) && {settled}"), wait);
+    let fresh = open_chat(b, page);
+    let fresh_row = own_row_of(api, me.session, &fresh);
+    let added: Vec<String> = chat_names()?.into_iter().filter(|n| !before.contains(n)).collect();
+    let _ = b.screenshot(page, &shots.join("desktop-agent-new-chat.png"));
+    s.ok(
+        "FIN-722: pressing their agent's pill opens its menu as before (its New chat among it); the Reader's New chat at its pill's end opens a new chat with the Reader alone, one at most made",
+        pill_menu.iter().any(|m| m == "New chat") && started && fresh != chat && fresh_row["agents"] == json!([reader_id]) && fresh_row["title"] == "New chat" && added.len() <= 1 && added.iter().all(|n| *n == fresh),
+        json!({ "menu": pill_menu, "opened": fresh, "row": fresh_row, "made": added }),
+    );
+    // made by it (not a blank chat it opened again): gone at the end
+    let made_here = (!before.contains(&fresh)).then_some(fresh);
+
+    // ---- pins: from the open chat's ⋯ and a row's; by title, held ----
+    // (unfolded, so each row and its newest words are drawn; folded again at
+    // the end; a More pressed to reach a row since, as `open_row` presses
+    // it, is kept, so each is pressed only when it is not so already)
+    let fold_to = |b: &mut Browser, open: bool| -> Result<bool> {
+        b.eval(page, &format!("({} && document.querySelector({more}).click(), true)", unfolded(!open)))?;
+        Ok(b.until(page, &unfolded(open), wait))
+    };
+    anyhow::ensure!(fold_to(b, true)?, "their agent's chats unfolded");
+    // a row's ⋯, pressed by script: shown on hover alone where a pointer hovers
+    let row_menu = |b: &mut Browser, name: &str| -> Result<bool> {
+        let more = js(&format!("#chats [data-key={}] .row-more", js(&format!("chat:{name}"))));
+        b.eval(page, &format!("(document.querySelector({more})?.click(), true)"))?;
+        Ok(b.until(page, &format!("!document.getElementById('menu').hidden && document.getElementById('menu').querySelectorAll('button').length > 0 && document.querySelector({more})?.getAttribute('aria-expanded') === 'true'"), wait))
+    };
+    let said = |chat: &str, id: &str, text: &str| shell(api, me.session, "POST", &format!("/api/f/{chat}/channels/chat"), Some(&json!({ "id": id, "body": { "text": text } })), &[]);
+    // Iris said something first, so it is the older of the two
+    let r0 = said(&iris, "home-pin-0", "pins iris first")?;
+    anyhow::ensure!(r0.status == 200 && b.until(page, &format!("{}?.textContent.includes('pins iris first')", row(&iris)), agent_wait), "Iris's message listed: {r0}");
+    open_row(b, page, &tulip, wait)?;
+    b.click(page, "#chat-options")?;
+    let from_chat = menu_item(b, page, "Pin")?;
+    let pinned_one = b.until(page, &format!("!!{}?.querySelector('.pin-mark') && {main_chats}[0] === {}", row(&tulip), js(&tulip)), wait);
+    let from_row = row_menu(b, &iris)? && menu_item(b, page, "Pin")?;
+    let by_title = format!("{main_chats}.slice(0, 2).join() === {}", js(&format!("{iris},{tulip}")));
+    let pinned_two = b.until(page, &format!("!!{}?.querySelector('.pin-mark') && {by_title}", row(&iris)), wait);
+    // a message to the second: the order holds; one to an unpinned chat goes under them
+    let r1 = said(&tulip, "home-pin-1", "pins hold tulip")?;
+    let r2 = said(&rose, "home-pin-2", "pins hold rose")?;
+    let held = r1.status == 200 && r2.status == 200
+        && b.until(page, &format!("{}?.textContent.includes('pins hold tulip') && {}?.textContent.includes('pins hold rose') && {by_title} && {main_chats}.indexOf({}) > 1", row(&tulip), row(&rose), js(&rose)), agent_wait);
+    let main_menu = hero_menu(b, page, &hero)?;
+    // folded again: both pinned still shown, first
+    let kept = fold_to(b, false)? && b.until(page, &format!("{} && {by_title} && {settled}", unfolded(false)), wait);
+    let _ = b.screenshot(page, &shots.join("desktop-pins-1280-light.png"));
+    b.color_scheme(page, "dark")?;
+    let _ = b.screenshot(page, &shots.join("desktop-pins-1280-dark.png"));
+    b.color_scheme(page, "light")?;
+    b.viewport(page, 390, 844, true)?;
+    b.until(page, &format!("innerWidth === 390 && document.getElementById('layout').classList.contains('narrow') && {settled}"), wait);
+    b.click(page, "#toggle-left")?;
+    let phone_pins = b.until(page, &format!("{left} && {by_title} && {settled}"), wait);
+    both_schemes(b, "phone-390-pins")?;
+    b.eval(page, "(document.getElementById('scrim').click(), true)")?;
+    b.viewport(page, w, h, false)?;
+    b.until(page, &format!("innerWidth === {w} && {left} && {settled}"), wait);
+    s.ok(
+        "FIN-722: Pin from the open chat's ⋯ and from a row's ⋯ puts each at the top of its agent's section, marked, by title; a new message moves neither, an unpinned chat's goes under them; their main agent, first already, offers no Pin to top",
+        from_chat && pinned_one && from_row && pinned_two && held && kept && phone_pins && !main_menu.iter().any(|m| m == "Pin to top" || m == "Unpin") && main_menu.iter().any(|m| m == "New chat"),
+        json!({ "section": b.eval(page, &main_chats)?, "main agent's menu": main_menu, "folded, pins kept": kept, "phone": phone_pins }),
+    );
+
+    // ---- delete ----
+    // their agent speaks in the chat first, so its computer holds it
+    let r = said(&zinnia, "home-del-1", "before delete zinnia")?;
+    let spoke = r.status == 200 && s.eventually(agent_wait, || replies(api, me.session, &zinnia, &first_id, "before delete zinnia") >= 1);
+    let items_of = |b: &mut Browser, name: &str| -> Result<Vec<String>> {
+        let more = format!("#chats [data-key={}] .row-more", js(&format!("chat:{name}")));
+        if b.eval(page, &format!("!document.querySelector({})", js(&more)))? == true {
+            b.eval(page, &format!("({UNFOLD}, true)"))?;
+            b.until(page, &format!("!!document.querySelector({})", js(&more)), wait);
+        }
+        anyhow::ensure!(row_menu(b, name)?, "{name}'s ⋯ opened its menu");
+        let items = strings(&b.eval(page, "[...document.querySelectorAll('#menu button')].map((b) => b.textContent)")?);
+        b.press(page, "Escape", false)?;
+        b.until(page, "document.getElementById('menu').hidden", wait);
+        Ok(items)
+    };
+    // someone else's chat, shared with them
+    let me_id = api.who(me.session)?["id"].as_str().context("the person's identity")?.to_string();
+    let other = api.person()?;
+    let theirs = api.qualified(&other, "home-theirs")?;
+    let r = api.create_with(&other, json!({ "name": theirs, "template": "chat", "title": "Their plans" }))?;
+    anyhow::ensure!(r.status == 200 && api.share(&theirs, &me_id, "editor")?.status == 200, "a chat shared with them: {r}");
+    b.until(page, &format!("!!{}", row(&theirs)), wait);
+    let own_chat_items = items_of(b, chat)?;
+    let shared_items = items_of(b, &theirs)?;
+    // connectors with labels of their own (no `-telegram`), each bound as
+    // their agent's door: its reach says so, whatever its label, in the
+    // row's ⋯ and the open chat's
+    let mut connectors = vec![];
+    let mut connector_items = serde_json::Map::new();
+    for (template, label, title) in [("telegram", "home-desk", "Help desk"), ("simplex", "home-line", "Phone line")] {
+        let r = shell(api, me.session, "POST", "/api/fragments", Some(&json!({ "label": label, "template": template, "title": title })), &[])?;
+        let name = r.body["name"].as_str().unwrap_or_default().to_string();
+        let linked = shell(api, me.session, "POST", &format!("/api/f/{name}/door"), Some(&json!({ "act": "link", "agent": main })), &[])?;
+        anyhow::ensure!(r.status == 200 && linked.status == 200, "{title}, a {template} connector, bound as their agent's door: {r} {linked}");
+        connectors.push(name.clone());
+        b.until(page, &format!("!!{}", row(&name)), wait);
+        let reach = own_row_of(api, me.session, &name)["sharing"]["reach"].clone();
+        let in_row = items_of(b, &name)?;
+        open_row(b, page, &name, wait)?;
+        b.click(page, "#chat-options")?;
+        b.until(page, "!document.getElementById('menu').hidden && document.getElementById('menu').querySelectorAll('button').length > 0", wait);
+        let in_chat = strings(&b.eval(page, "[...document.querySelectorAll('#menu button')].map((b) => b.textContent)")?);
+        b.press(page, "Escape", false)?;
+        b.until(page, "document.getElementById('menu').hidden", wait);
+        connector_items.insert(template.to_string(), json!({ "reach": reach, "row": in_row, "chat": in_chat }));
+    }
+    open_row(b, page, chat, wait)?;
+    s.ok(
+        "FIN-722: a Telegram and a SimpleX connector, each with a label of its own and bound as their agent's door, offer no Delete in their row's ⋯ nor the open chat's",
+        connector_items.len() == 2 && connector_items.values().all(|c| c["reach"] == true && !strings(&c["row"]).iter().any(|i| i == "Delete…") && !strings(&c["chat"]).iter().any(|i| i == "Delete…") && !strings(&c["row"]).is_empty() && !strings(&c["chat"]).is_empty()),
+        Value::Object(connector_items.clone()),
+    );
+    let zinnia_items = items_of(b, &zinnia)?;
+    let asked = row_menu(b, &zinnia)?
+        && menu_item(b, page, "Delete…")?
+        && b.until(page, "document.getElementById('delete-chat-dialog').open && document.getElementById('delete-chat-title').textContent === 'Delete Zinnia?'", wait);
+    let _ = b.screenshot(page, &shots.join("desktop-delete-confirm-1280-light.png"));
+    b.color_scheme(page, "dark")?;
+    let _ = b.screenshot(page, &shots.join("desktop-delete-confirm-1280-dark.png"));
+    b.color_scheme(page, "light")?;
+    b.click(page, "#delete-chat-go")?;
+    let gone = b.until(page, &format!("!document.getElementById('delete-chat-dialog').open && !{} && {settled}", row(&zinnia)), wait);
+    let status = shell(api, me.session, "GET", &format!("/api/f/{zinnia}/status"), None, &[])?;
+    let unlisted = own_row_of(api, me.session, &zinnia).is_null();
+    let _ = b.screenshot(page, &shots.join("desktop-deleted.png"));
+    // their agent's computer goes on: it answers in another chat
+    let r = said(&tulip, "home-del-2", "after delete tulip")?;
+    let answers = r.status == 200 && s.eventually(agent_wait, || replies(api, me.session, &tulip, &first_id, "after delete tulip") >= 1);
+    s.ok(
+        "FIN-722: a chat of theirs its agent spoke in, deleted from its ⋯ after a confirm that names it, leaves the list and the platform (404), and their agent still answers in another chat; their agent's own chat and one shared with them offer no Delete",
+        spoke && zinnia_items.iter().any(|i| i == "Delete…") && asked && gone && status.status == 404 && unlisted && answers
+            && !own_chat_items.iter().any(|i| i == "Delete…") && !shared_items.iter().any(|i| i == "Delete…"),
+        json!({ "own chat": own_chat_items, "shared": shared_items, "zinnia": zinnia_items, "asked": asked, "gone": gone, "status": status.status, "unlisted": unlisted, "answers": answers }),
+    );
+
+    // the open chat, deleted from its own ⋯: another opens in its place, one
+    // the list shows; an agents' pair chat (no row), newer, is passed over
+    let pair_label = pair_label(label_of(&main), label_of(reader));
+    let listed = shell(api, me.session, "GET", "/api/fragments", None, &[])?;
+    let found = listed.body["fragments"].as_array().and_then(|l| l.iter().find(|f| f["kind"] == "chat" && f["name"].as_str().map(label_of) == Some(pair_label.as_str())).and_then(|f| f["name"].as_str().map(str::to_string)));
+    let made_pair = found.is_none();
+    let pair = match found {
+        Some(name) => name,
+        None => {
+            let r = shell(api, me.session, "POST", "/api/fragments", Some(&json!({ "label": pair_label, "template": "chat" })), &[])?;
+            let name = r.body["name"].as_str().unwrap_or_default().to_string();
+            for id in [first_id.as_str(), reader_id] {
+                let joined = shell(api, me.session, "PUT", &format!("/api/f/{name}/members/{id}"), Some(&json!({ "role": "editor" })), &[])?;
+                anyhow::ensure!(r.status == 200 && joined.status == 200, "their two agents' pair chat: {r} {joined}");
+            }
+            name
+        }
+    };
+    let r = said(&pair, "home-pair-1", "a newer pair chat")?;
+    let newest = r.status == 200
+        && s.eventually(wait, || own_row_of(api, me.session, &pair)["preview"].as_str().is_some_and(|p| p.contains("a newer pair chat")))
+        && b.until(page, &format!("!{}", row(&pair)), wait);
+    let lily = names[4].clone();
+    open_row(b, page, &lily, wait)?;
+    b.click(page, "#chat-options")?;
+    let offered = menu_item(b, page, "Delete…")? && b.until(page, "document.getElementById('delete-chat-dialog').open && document.getElementById('delete-chat-title').textContent === 'Delete Lily?'", wait);
+    b.click(page, "#delete-chat-go")?;
+    let open_now = "[...document.querySelectorAll('#frames iframe')].find((f) => !f.hidden)?.dataset.fragment ?? null";
+    let moved = offered
+        && b.until(page, &format!("!document.getElementById('delete-chat-dialog').open && !{} && (({open_now}) ?? {}) !== {} && !!document.querySelector('#chats [data-key=\"chat:' + ({open_now}) + '\"]') && document.getElementById('chat-title').textContent !== 'Lily' && {settled}", row(&lily), js(&lily), js(&lily)), wait);
+    let _ = b.screenshot(page, &shots.join("desktop-deleted-open-chat.png"));
+    let opened = b.eval(page, open_now)?;
+    s.ok(
+        "FIN-722: the open chat, deleted from its own ⋯, leaves the list and another chat of theirs the list shows opens in its place, not their agents' newer pair chat",
+        newest && moved && opened != json!(pair) && shell(api, me.session, "GET", &format!("/api/f/{lily}/status"), None, &[])?.status == 404,
+        json!({ "offered": offered, "newest": newest, "pair": pair, "open": opened, "title": b.eval(page, "document.getElementById('chat-title').textContent")? }),
+    );
+
+    // as they were: nothing pinned, the chats made here and the shared one gone
+    for name in [&tulip, &iris] {
+        shell(api, me.session, "PUT", &format!("/api/fragments/{name}/pinned"), Some(&json!({ "pinned": false })), &[])?;
+    }
+    for name in names.iter().filter(|n| **n != zinnia && **n != lily) {
+        shell(api, me.session, "DELETE", &format!("/api/f/{name}"), None, &[])?;
+    }
+    api.signed(&other, "DELETE", &format!("/api/f/{theirs}"), None)?;
+    for name in connectors.iter().chain(made_pair.then_some(&pair)).chain(made_here.as_ref()) {
+        shell(api, me.session, "DELETE", &format!("/api/f/{name}"), None, &[])?;
+    }
+    anyhow::ensure!(b.until(page, &format!("{} && {settled}", names.iter().chain([&theirs]).map(|n| format!("!{}", row(n))).collect::<Vec<_>>().join(" && ")), wait), "the chats made here gone from the list");
+    if was_open.is_empty() {
+        return Ok(());
+    }
+    open_row(b, page, &was_open, wait)
+}
+
 /// A chat's `unread` in the person's list (0 when its row leaves it out).
 fn unread_of(api: &Api, session: &str, chat: &str) -> i64 {
     let r = shell(api, session, "GET", "/api/fragments", None, &[]);
     r.ok().and_then(|r| r.body["fragments"].as_array().and_then(|l| l.iter().find(|f| f["name"] == chat).map(|f| f["unread"].as_i64().unwrap_or(0)))).unwrap_or(-1)
+}
+
+/// Two agents' pair chat's label, as threads.js `pairLabel` makes it: their
+/// labels in order, joined by `-`, each cut to fit when both do not.
+fn pair_label(a: &str, b: &str) -> String {
+    const ROOM: usize = 39;
+    let (x, y) = if a <= b { (a, b) } else { (b, a) };
+    if x.len() + 1 + y.len() <= ROOM {
+        return format!("{x}-{y}");
+    }
+    let cut = |l: &str| l[..l.len().min((ROOM - 1) >> 1)].trim_end_matches('-').to_string();
+    format!("{}-{}", cut(x), cut(y))
 }
 
 /// The fragment of the chat the shell shows (its frame not hidden).
@@ -9643,6 +9998,12 @@ fn agents_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &s
         heroes[0]["face"] == main_colour && heroes[1]["face"] == reader_colour && main_colour.is_string() && faceless == true,
         json!({ "heroes": heroes, "main": main_colour, "reader": reader_colour }),
     );
+    // its hello over, as the sidebar says it: its chat's row shows what it
+    // said, no longer Working. Until then its menu starts with "Working in
+    // Reader", and a turn's end reaches the list up to `LISTED_MIN_GAP_MS`
+    // after it ends (cell/src/listed.rs)
+    let row = format!("document.querySelector({})", js(&chat_row(reader_chat)));
+    let rested = b.until(page, &format!("!{row}?.querySelector('.agent-doing') && ({row}?.querySelector('.chat-preview')?.textContent ?? '').startsWith('echo: [your routine] ')"), agent_wait);
     // its hero's New chat: a new chat with it alone, never with the main agent
     b.click(page, &hero(reader))?;
     let menu = b.until(page, "!document.getElementById('menu').hidden && document.getElementById('menu').classList.contains('agent-menu')", wait);
@@ -9654,8 +10015,8 @@ fn agents_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &s
     let agents: Vec<Value> = members.body["members"].as_array().into_iter().flatten().filter(|m| m["kind"] == "agent").map(|m| m["principal"].clone()).collect();
     s.ok(
         "the Reader's hero opens its menu (New chat, Rename, Pin to top, its profile, its screen), and its New chat makes a chat with it alone, labelled as its",
-        offered == ["New chat", "Rename…", "Pin to top", "Its profile", "Its screen"] && picked && opened && open_chat(b, page) == made && agents == vec![json!(ids[1])],
-        json!({ "offered": offered, "made": made, "agents": agents }),
+        rested && offered == ["New chat", "Rename…", "Pin to top", "Its profile", "Its screen"] && picked && opened && open_chat(b, page) == made && agents == vec![json!(ids[1])],
+        json!({ "rested": rested, "offered": offered, "made": made, "agents": agents }),
     );
     // let go, so the newest chats below are the ones they make
     let r = shell(api, session, "PUT", &format!("/api/fragments/{made}/archived"), Some(&json!({ "archived": true })), &[])?;
@@ -9789,6 +10150,9 @@ fn add_agent_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session:
     let wait = std::time::Duration::from_secs(30);
     let agent_wait = std::time::Duration::from_secs(120);
     b.viewport(page, 1280, 900, false)?;
+    // its sidebar drawn again: the page leaves a phone's layout a moment
+    // after the viewport does, and Settings' row has no box until then
+    b.until(page, "!document.getElementById('layout').classList.contains('narrow') && document.getElementById('settings').getBoundingClientRect().width > 0", wait);
     // each agent's settings read (agent.json) held until New agent shows,
     // so the cards are drawn reading, however warm the reads
     b.eval(page, "(() => { const f = window.fetch; window.__settingsReads = []; window.fetch = (u, o) => (String(u).includes('path=agent.json') && !window.__settingsReadsGo) ? new Promise((res) => window.__settingsReads.push(() => res(f(u, o)))) : f(u, o); return true; })()")?;
@@ -9878,6 +10242,43 @@ fn add_agent_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session:
         "its role edited in Settings is its list row's, with no reload; taken away, the row says none, and its hero stays",
         edited && gone,
         json!({ "role": role() }),
+    );
+    Ok(())
+}
+
+/// Settings' Computer, its Screens row: a button for each agent with a
+/// screen, three here (the first agent, the Reader and Wren). Its words
+/// stay readable however many buttons it has: at a desktop's width the
+/// buttons go under them once they don't fit beside them, never squeezing
+/// them to a letter a line (preview, 2026-11-30: three agents' buttons
+/// did); on a phone they stack under them. Every button stays in the row,
+/// under its words.
+fn screens_row_ui(s: &mut Suite, b: &mut Browser, page: &Page, shots: &std::path::Path) -> Result<()> {
+    let wait = std::time::Duration::from_secs(30);
+    b.viewport(page, 1280, 900, false)?;
+    b.click(page, "#settings")?;
+    // the row: the buttons it shows, its words' width and lines, and
+    // whether each button is inside it and under its words
+    let measure = "(() => { const shown = [...document.querySelectorAll('#settings-page [data-screen-for]')].filter((n) => n.checkVisibility()); \
+        const row = shown[0]?.closest('.settings-line'); const sub = row?.querySelector('.settings-sub'); if (!sub) return null; \
+        const r = row.getBoundingClientRect(), w = sub.getBoundingClientRect(); \
+        return { width: innerWidth, buttons: shown.length, words: Math.round(w.width), lines: Math.round(w.height / parseFloat(getComputedStyle(sub).lineHeight)), \
+          inside: shown.every((n) => { const x = n.getBoundingClientRect(); return x.left >= r.left - 1 && x.right <= r.right + 1 && x.top >= r.top - 1 && x.bottom <= r.bottom + 1; }), \
+          under: shown.every((n) => n.getBoundingClientRect().top >= w.bottom) }; })()";
+    let mut seen = vec![];
+    let mut readable = true;
+    for (width, height, mobile) in [(1280, 900, false), (390, 844, true)] {
+        b.viewport(page, width, height, mobile)?;
+        readable &= b.until(page, &format!("(() => {{ const m = {measure}; return !!m && m.width === {width} && m.buttons === 3 && m.words >= 150 && m.lines <= 3 && m.inside && m.under; }})()"), wait);
+        seen.push(b.eval(page, measure)?);
+        b.eval(page, "(document.querySelector('#settings-page [data-screen-for]')?.closest('.settings-line')?.scrollIntoView({ block: 'center' }), true)")?;
+        let _ = b.screenshot(page, &shots.join(format!("settings-screens-{width}.png")));
+    }
+    b.viewport(page, 1280, 900, false)?;
+    s.ok(
+        "Settings' Screens row with three agents' buttons keeps its words readable, at least 150 px wide in at most three lines, at a desktop's width and a phone's, every button inside the row and under its words",
+        readable,
+        json!(seen),
     );
     Ok(())
 }
@@ -10232,13 +10633,13 @@ fn roster_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &Person
             js(&first)
         ),
     )?;
-    let dialog = "document.getElementById('add-agent-dialog')";
-    let asked = b.until(page, &format!("{dialog}.open && {dialog}.dataset.agent === {}", js(&first)), wait);
-    let text = b.eval(page, "document.getElementById('add-agent-text').textContent")?;
-    let armed_late = b.eval(page, "document.getElementById('add-agent-go').disabled")? == true;
+    let dialog = "document.getElementById('ask-dialog')";
+    let asked = b.until(page, &format!("{dialog}.open && {dialog}.dataset.ask === {}", js(&first)), wait);
+    let text = b.eval(page, "document.getElementById('ask-text').textContent")?;
+    let armed_late = b.eval(page, "document.getElementById('ask-go').disabled")? == true;
     std::thread::sleep(std::time::Duration::from_secs(2));
     let while_open = agents_in(api);
-    b.click(page, "#add-agent-cancel")?;
+    b.click(page, "#ask-cancel")?;
     let mut answer = Value::Null;
     let _ = s.eventually(wait, || {
         answer = b.eval_in_frame(page, &host, "document.documentElement.dataset.e2eAdded ?? null").unwrap_or(Value::Null);
@@ -10274,11 +10675,11 @@ fn roster_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &Person
     )?;
     s.ok("typing its name's start narrows @ to it, and Enter picks it", narrowed == only && picked == format!("@{} ", me.first).as_str() && sent == true, json!({ "narrowed": narrowed, "picked": picked }));
     // sending asks the person first, in the shell: they press Add
-    let asked = b.until(page, &format!("{dialog}.open && {dialog}.dataset.agent === {}", js(&first)), wait);
+    let asked = b.until(page, &format!("{dialog}.open && {dialog}.dataset.ask === {}", js(&first)), wait);
     let unsent = agents_in(api) == vec![json!(reader)] && replies(api, me.session, &chat, &first, said) == 0;
     let _ = b.screenshot(page, &shots.join("desktop-roster-confirm.png"));
-    let armed = b.until(page, "!document.getElementById('add-agent-go').disabled", wait);
-    b.click(page, "#add-agent-go")?;
+    let armed = b.until(page, "!document.getElementById('ask-go').disabled", wait);
+    b.click(page, "#ask-go")?;
     let closed = b.until(page, &format!("!{dialog}.open"), wait);
     s.ok("sending asks the person in the shell's dialog first, and nothing is added or sent until they press Add", asked && unsent && armed && closed, json!({ "asked": asked, "unsent": unsent }));
     let mut members = Value::Null;
@@ -10396,31 +10797,18 @@ fn strings(v: &Value) -> Vec<String> {
 
 /// Asking for an app (Paul, 2026-10-14: "rather than spawning generic apps
 /// we teach the user how to prompt for new apps"), on a desktop's width:
-/// the empty desktop's three ways to ask (`asks`) and the dock's Add's,
-/// three at a time (Paul, 2026-10-16), the same three, no templates; one
-/// pressed goes into the open chat's composer (one of theirs), focused, in
-/// place of what was typed and of a quote, its `…` selected, and nothing
-/// is sent (the chat's records stay as they were). The die deals three
-/// more: never one showing, all twelve in four hands before any again,
-/// the empty desktop's the same hand; one it dealt goes into the composer
-/// as the first did. The chat it went to.
-fn app_prompts_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &str, asks: &Value, shots: &std::path::Path) -> Result<String> {
+/// the dock's Add's ways to ask, three at a time (Paul, 2026-10-16), no
+/// templates; one pressed goes into the open chat's composer (one of
+/// theirs), focused, in place of a quote, its `…` selected, and nothing is
+/// sent (the chat's records stay as they were). The die deals three more:
+/// never one showing, all twelve in four hands before any again; one it
+/// dealt goes into the composer as the first did. The chat it went to.
+fn app_prompts_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &str, shots: &std::path::Path) -> Result<String> {
     let wait = std::time::Duration::from_secs(30);
     let open = open_chat(b, page);
     anyhow::ensure!(own_named(api, session, label_of(&open)).is_ok_and(|n| n == open), "the open chat is theirs: {open}");
     let chat = open.as_str();
     let _ = s.eventually(wait, || b.eval_in_frame(page, chat, "!!document.getElementById('text') && !document.getElementById('text').disabled").ok() == Some(Value::Bool(true)));
-    let before = chat_count(api, session, chat);
-    let first = asks[0].as_str().unwrap_or("").to_string();
-    b.eval(page, "(document.querySelector('#desktop-empty .desktop-suggestion')?.click(), true)")?;
-    let filled = s.eventually(wait, || b.eval_in_frame(page, chat, COMPOSER).ok().is_some_and(|v| v["value"] == first.as_str() && v["focused"] == true));
-    std::thread::sleep(std::time::Duration::from_secs(2));
-    let after = chat_count(api, session, chat);
-    s.ok(
-        "a way to ask on the empty desktop goes into the open chat's composer, focused, and nothing is sent",
-        !first.is_empty() && filled && after == before,
-        json!({ "composer": b.eval_in_frame(page, chat, COMPOSER).unwrap_or(Value::Null), "records": [before, after] }),
-    );
 
     // the dock's Add
     b.click(page, "#add-app")?;
@@ -10430,16 +10818,17 @@ fn app_prompts_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, sessio
     let listed = b.until(page, &three, wait);
     let shown = b.eval(
         page,
-        &format!("({{ title: document.querySelector('{pane} .pane-title')?.textContent ?? null, prompts: {hand}, die: document.querySelector('{pane} .prompt-dice')?.getAttribute('aria-label') ?? null, templates: !!document.querySelector('{pane} form, {pane} input, .catalog') }})"),
+        &format!("({{ title: document.querySelector('{pane} .pane-title')?.textContent ?? null, prompts: {hand}, die: document.querySelector('{pane} .prompt-dice')?.getAttribute('aria-label') ?? null, templates: !!document.querySelector('{pane} form:not(.app-ask), {pane} input, .catalog'), ask: document.querySelector('{pane} .app-ask-words')?.placeholder ?? null, focused: document.activeElement === document.querySelector('{pane} .app-ask-words') }})"),
     )?;
     let prompts = strings(&shown["prompts"]);
     s.ok(
-        "the dock's Add opens ways to ask their agent for an app, in a window on the desktop, and no templates: three at a time, the first three of the twelve (the empty desktop's), some with a … to make theirs, and a die for three more",
+        "the dock's Add opens a window on the desktop asking for their own words first, in a field it focuses, then ways to ask their agent for an app, and no templates: three at a time, the first three of the twelve, some with a … to make theirs, and a die for three more",
         listed
             && shown["title"] == "Ask for an app"
+            && shown["ask"] == "Describe the app you want…"
+            && shown["focused"] == true
             && shown["templates"] == false
             && prompts == APP_PROMPTS[..3]
-            && strings(asks) == prompts
             && prompts.iter().any(|p| p.contains('…'))
             && shown["die"] == DIE_LABEL,
         &shown,
@@ -10463,7 +10852,7 @@ fn app_prompts_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, sessio
     let after = chat_count(api, session, chat);
     let _ = b.screenshot(page, &shots.join("desktop-prompt-composed.png"));
     s.ok(
-        "one pressed goes into the open chat's composer in place of what was typed, and clears the reply's quote set just before (a request is no reply), focused, its … selected to type over; the window closes, and nothing is sent",
+        "one pressed goes into the open chat's composer, and clears the reply's quote set just before (a request is no reply), focused, its … selected to type over; the window closes, and nothing is sent",
         quoted && composed && closed && framed && after == before,
         json!({ "composer": b.eval_in_frame(page, chat, COMPOSER).unwrap_or(Value::Null), "records": [before, after], "quoted": quoted, "framed": framed }),
     );
@@ -10479,16 +10868,15 @@ fn app_prompts_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, sessio
         hands.push(strings(&b.eval(page, &hand)?));
     }
     let focused = b.eval(page, &format!("document.activeElement === document.querySelector('{pane} .prompt-dice')"))? == true;
-    let desktop = strings(&b.eval(page, "[...document.querySelectorAll('#desktop-empty .desktop-suggestion')].map((b) => b.textContent)")?);
     let fresh = hands.windows(2).all(|w| {
         let dealt: std::collections::BTreeSet<&String> = w[1].iter().collect();
         dealt.len() == 3 && w[1].iter().all(|p| APP_PROMPTS.contains(&p.as_str()) && !w[0].contains(p))
     });
     let cycled: std::collections::BTreeSet<&String> = hands[..4].iter().flatten().collect();
     s.ok(
-        "its die deals three more each time, none of the three showing: the first hand and three deals show all twelve, none twice, and the next deal none of the last; the empty desktop's is the same hand, and the die keeps the focus",
-        reopened && hands[0] == APP_PROMPTS[..3] && fresh && cycled.len() == 12 && desktop == hands[4] && focused,
-        json!({ "hands": hands, "desktop": desktop, "focused": focused }),
+        "its die deals three more each time, none of the three showing: the first hand and three deals show all twelve, none twice, and the next deal none of the last; and the die keeps the focus",
+        reopened && hands[0] == APP_PROMPTS[..3] && fresh && cycled.len() == 12 && focused,
+        json!({ "hands": hands, "focused": focused }),
     );
     b.until(page, "document.getAnimations().every((a) => a.playState !== 'running' || a.effect?.getComputedTiming().iterations === Infinity)", wait);
     let _ = b.screenshot(page, &shots.join("desktop-prompts-dealt.png"));
@@ -10506,7 +10894,155 @@ fn app_prompts_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, sessio
         composed && closed && after == before,
         json!({ "composer": b.eval_in_frame(page, chat, COMPOSER).unwrap_or(Value::Null), "records": [before, after] }),
     );
+
+    // their own words (Paul, 2026-12-01: asking for an app of one's own was
+    // not obvious), typed in the field the window opens on and sent with
+    // Enter as the launcher sends them: the first message of a new chat
+    // with the agent the window names, the open chat's. The window closes.
+    // That chat is deleted after, so the checks after find theirs as before.
+    b.click(page, "#add-app")?;
+    let field = format!("{pane} .app-ask-words");
+    let ready = b.until(page, &format!("document.activeElement === document.querySelector({})", js(&field)), wait);
+    let lede = b.eval(page, &format!("document.querySelector('{pane} .app-prompts-lede')?.textContent ?? ''"))?;
+    let words = "A page where my book club votes on next month's book";
+    // their fragments before, so only a chat the send made is deleted after
+    let names = || -> Vec<Value> {
+        shell(api, session, "GET", "/api/fragments", None, &[]).ok().and_then(|r| r.body["fragments"].as_array().map(|fs| fs.iter().map(|f| f["name"].clone()).collect())).unwrap_or_default()
+    };
+    let had = names();
+    b.type_text(page, words)?;
+    b.press(page, "Enter", false)?;
+    let moved = b.until(page, &format!("!document.querySelector('{pane}') && (() => {{ const f = [...document.querySelectorAll('#frames iframe')].find((f) => !f.hidden)?.dataset.fragment; return !!f && f !== {}; }})()", js(&open)), wait);
+    let asked = open_chat(b, page);
+    let sent = s.eventually(wait, || {
+        shell(api, session, "GET", &format!("/api/f/{asked}/channels/chat?after=0&limit=20"), None, &[]).ok().is_some_and(|r| r.body["records"].as_array().is_some_and(|rs| rs.iter().any(|x| x["body"]["text"] == words)))
+    });
+    // its lead agent, one of the open chat's (the one the window named)
+    let agents_of = |name: &str| -> Value {
+        shell(api, session, "GET", "/api/fragments", None, &[]).ok().and_then(|r| r.body["fragments"].as_array().and_then(|fs| fs.iter().find(|f| f["name"] == name)).map(|f| f["agents"].clone())).unwrap_or(Value::Null)
+    };
+    let lead = s.eventually(wait, || agents_of(&asked)[0].is_string());
+    let (made, was) = (agents_of(&asked), agents_of(&open));
+    let same = lead && was.as_array().is_some_and(|a| a.contains(&made[0]));
+    let _ = b.screenshot(page, &shots.join("desktop-prompt-asked.png"));
+    s.ok(
+        "their own words in its field, sent with Enter, are the first message of a new chat with the agent it names (the open chat's), which opens; the window closes",
+        ready && lede.as_str().is_some_and(|l| l.ends_with("builds it in a new chat.")) && moved && asked != open && sent && same,
+        json!({ "lede": lede, "asked": asked, "agents": made, "open": was }),
+    );
+    click_chat(b, page, &open)?;
+    anyhow::ensure!(b.until(page, &format!("location.pathname === '/' && [...document.querySelectorAll('#frames iframe')].find((f) => !f.hidden)?.dataset.fragment === {}", js(&open)), wait), "{open} open again");
+    // only a chat this check made: never the open one the checks after use
+    if moved && !asked.is_empty() && asked != open && !had.contains(&Value::from(asked.as_str())) {
+        let gone = shell(api, session, "DELETE", &format!("/api/f/{asked}"), None, &[])?;
+        anyhow::ensure!(gone.status < 300, "the asked chat deleted: {}", gone.status);
+    }
     Ok(open)
+}
+
+/// The dock's search, always at its foot, and an app's settings from its
+/// row (Paul, 2026-12-01: past a handful of apps the dock overflowed with no
+/// way to find one). With a window open, the list shows over it while the
+/// search is in use; with none, the list is the desktop. "Add an app" stays
+/// its last row, a search that finds nothing too. `app`, their one app, its
+/// window open; open again at the end.
+fn dock_find_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &str, app: &str, shots: &std::path::Path) -> Result<()> {
+    let wait = std::time::Duration::from_secs(30);
+    let key = format!("app:{app}");
+    // the dock's rows a person sees, the one Enter opens starred; its list and search seen
+    let seen = "({ rows: [...document.querySelectorAll('#apps > [data-key]')].filter((r) => r.checkVisibility()).map((r) => r.dataset.key + (r.classList.contains('picked') ? '*' : '')), list: document.querySelector('#desktop-dock .dock-list').checkVisibility(), find: document.getElementById('apps-find').checkVisibility(), none: document.getElementById('apps-none').checkVisibility() ? document.getElementById('apps-none').textContent : null, value: document.getElementById('apps-find').value, focused: document.activeElement === document.getElementById('apps-find') })";
+    let window = format!("!!document.querySelector({})", js(&format!("#stack .pane[data-key={}]", js(&key))));
+    let hidden = b.eval(page, seen)?;
+    b.click(page, "#apps-find")?;
+    let over = b.until(page, "document.querySelector('#desktop-dock .dock-list').checkVisibility()", wait);
+    b.eval(page, &fill("#apps-find", "zz"))?;
+    let none = b.eval(page, seen)?;
+    let _ = b.screenshot(page, &shots.join("desktop-dock-no-match.png"));
+    b.press(page, "Escape", false)?;
+    let emptied = b.eval(page, seen)?;
+    b.press(page, "Escape", false)?;
+    let left = b.eval(page, seen)?;
+    s.ok(
+        "with a window open the dock is its search alone; pressed, its list shows over the window, and a search that finds none says so above Add an app, its last row; Escape empties it, and again leaves it",
+        b.eval(page, &window)? == true
+            && hidden["list"] == false
+            && hidden["find"] == true
+            && over
+            && none["none"] == "No apps match “zz”."
+            && none["rows"] == json!(["prompts"])
+            && emptied["value"] == ""
+            && emptied["focused"] == true
+            && emptied["list"] == true
+            && left["list"] == false
+            && left["focused"] == false,
+        json!({ "hidden": hidden, "none": none, "emptied": emptied, "left": left }),
+    );
+
+    // its window closed: the list is the desktop, Add last, the search at its foot
+    b.eval(page, &format!("(document.querySelector({})?.click(), true)", js(&format!("#stack .pane[data-key={}] button[aria-label=Close]", js(&key)))))?;
+    let home = b.until(page, "document.getElementById('viewer').classList.contains('is-empty') && document.querySelector('#desktop-dock .dock-list').checkVisibility()", wait);
+    let listed = b.eval(page, &format!("({{ seen: {seen}, below: document.getElementById('apps-find').getBoundingClientRect().top >= document.getElementById('add-app').getBoundingClientRect().bottom }})"))?;
+    b.click(page, "#apps-find")?;
+    b.type_text(page, "GROC")?;
+    let found = b.eval(page, seen)?;
+    let _ = b.screenshot(page, &shots.join("desktop-dock-find.png"));
+    b.press(page, "Enter", false)?;
+    let opened = b.until(page, &window, wait);
+    let after = b.eval(page, seen)?;
+    s.ok(
+        "with no window the dock's list is the desktop, Add an app its last row and the search under it; a search, any case, shows the apps whose title has its words with Add still last, and Enter opens the first and empties it",
+        home && listed["seen"]["rows"] == json!([key.as_str(), "prompts"])
+            && listed["below"] == true
+            && found["rows"] == json!([format!("{key}*"), "prompts"])
+            && opened
+            && after["value"] == ""
+            && after["list"] == false,
+        json!({ "listed": listed, "found": found, "after": after }),
+    );
+
+    // taken off the dock (the Apps page's switch): with no search it leaves
+    // the dock, and a search still finds it, saying so
+    let off = shell(api, session, "PUT", &format!("/api/fragments/{app}/dock"), Some(&json!({ "dock": false })), &[])?;
+    let marked = b.until(page, &format!("!document.querySelector({})", js(&format!("#apps [data-key={}]", js(&key)))), wait);
+    b.click(page, "#apps-find")?;
+    b.until(page, "document.querySelector('#desktop-dock .dock-list').checkVisibility()", wait);
+    let unsearched = b.eval(page, seen)?;
+    b.type_text(page, "groc")?;
+    let searched = b.eval(page, &format!("({{ seen: {seen}, meta: document.querySelector({})?.textContent ?? null }})", js(&format!("#apps [data-key={}].off-dock .dock-meta", js(&key)))))?;
+    let _ = b.screenshot(page, &shots.join("desktop-dock-find-hidden.png"));
+    b.press(page, "Escape", false)?;
+    b.press(page, "Escape", false)?;
+    let back = shell(api, session, "PUT", &format!("/api/fragments/{app}/dock"), Some(&json!({ "dock": true })), &[])?;
+    let docked = b.until(page, &format!("!!document.querySelector({}) && !document.querySelector({})", js(&format!("#apps [data-key={}]", js(&key))), js(&format!("#apps [data-key={}].off-dock", js(&key)))), wait);
+    s.ok(
+        "an app taken off the dock leaves it with no search, and a search finds it, saying it is hidden from the dock; put back, it is listed again",
+        off.status < 300
+            && marked
+            && unsearched["rows"] == json!(["prompts"])
+            && searched["seen"]["rows"] == json!([format!("{key}*"), "prompts"])
+            && searched["meta"] == "Hidden from dock"
+            && back.status < 300
+            && docked,
+        json!({ "unsearched": unsearched, "searched": searched }),
+    );
+
+    // its row's settings: the Apps page at its row, its Appearance open, focused there
+    b.click(page, "#apps-find")?;
+    b.until(page, "document.querySelector('#desktop-dock .dock-list').checkVisibility()", wait);
+    b.click(page, &format!("#apps [data-key={}] .dock-settings", js(&key)))?;
+    let row = format!("document.querySelector({})", js(&format!("#apps-page .app-row[data-fragment={}]", js(app))));
+    let aimed = b.until(page, &format!("location.pathname === '/apps' && {row}?.querySelector('[data-action=appearance]')?.getAttribute('aria-expanded') === 'true' && !!{row}?.querySelector('.icon-editor') && {row}.contains(document.activeElement)"), wait);
+    let at = b.eval(page, &format!("({{ path: location.pathname, top: {row}?.getBoundingClientRect().top ?? null, focused: document.activeElement?.className ?? null }})"))?;
+    let _ = b.screenshot(page, &shots.join("desktop-dock-settings.png"));
+    s.ok(
+        "an app's settings in the dock open the Apps page at its row, its Appearance (icon) open and the row focused, where its name and dock are changed",
+        aimed,
+        &at,
+    );
+    // back to the desktop, its window as it was
+    b.eval(page, "(history.back(), true)")?;
+    anyhow::ensure!(b.until(page, &format!("location.pathname === '/' && document.getElementById('viewer').checkVisibility() && {window}"), wait), "back on the desktop with {app}'s window");
+    Ok(())
 }
 
 /// A `compose` from any page but the shell's does nothing: from an app's

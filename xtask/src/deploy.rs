@@ -184,6 +184,11 @@ struct Computers {
     /// minutes when unset: docs/computers.md).
     #[serde(default)]
     unsaved_max_ms: Option<u64>,
+    /// The images whose new computers go on a disk (docs/computers.md, "A
+    /// disk"; `FRAGMENT_COMPUTER_DISKS`): each one of `images`, its image
+    /// one that mounts `/data` from FPAC. None: no disks, as production's.
+    #[serde(default)]
+    disks: Vec<String>,
     // No size here: a Durable Object's container is sized as it starts, at
     // the instance its awake time is priced at (fragment_core::price
     // `instance_size`; decision 13's 2 vCPU and 6 GiB), and wrangler
@@ -299,19 +304,30 @@ fn catalog_of(d: &Deployment) -> Result<(fragment_core::catalog::Catalog, Provid
 /// name in the store.
 pub(crate) type SlotKeys = Vec<(String, String)>;
 
-/// The deployment's models (`models`, `models_cell`), when it names them.
+/// The deployment's models (`models`, `models_cell`): a config naming
+/// none is read as `{}` (the cell's defaults), so it gets the transcription
+/// slot it had (`TRANSCRIPTION_UNTIL_NAMED`) too.
 fn models_of(d: &Deployment) -> Result<(Option<Value>, SlotKeys)> {
-    let Some(models) = &d.models else { return Ok((None, vec![])) };
-    let (cell, keys) = models_cell(models, false)?;
+    let (cell, keys) = models_cell(d.models.as_ref().unwrap_or(&json!({})), false)?;
     Ok((Some(cell), keys))
 }
+
+/// The transcription slot a deployment's `models` is given when it names
+/// none (`models_cell`): Workers AI's Whisper large v3 turbo, at its 46.63
+/// neurons a minute (developers.cloudflare.com/workers-ai/platform/pricing,
+/// read 2026-10-07), where every deployment transcribed before its slot was
+/// its config's. Debt (docs/technical-debt-ledger.md): gone once
+/// fragment-deploy's configs name `models.transcription`.
+pub(crate) const TRANSCRIPTION_UNTIL_NAMED: &str = r#"{"provider": "workers_ai", "model": "@cf/openai/whisper-large-v3-turbo", "price": {"neurons_a_minute": 46.63}}"#;
 
 /// A deployment config's `models`: the cell's (`FRAGMENT_MODELS`, its
 /// routes over its slots, each slot's upstream less its key) and the store
 /// secret each slot on an OpenAI-compatible API names for its key. Such a
 /// slot names one; a Workers AI slot names none. A config naming the four
 /// slots of before 2026-11-17 is read as the routes it meant
-/// (`fragment_core::models::legacy`: debt, docs/technical-debt-ledger.md).
+/// (`fragment_core::models::legacy`: debt, docs/technical-debt-ledger.md),
+/// and one naming no `transcription` slot is given
+/// `TRANSCRIPTION_UNTIL_NAMED` (debt too).
 /// Checked as the cell checks them (`fragment_core::models::Models::parse`),
 /// on no local address unless `local` (a local fleet's models file, whose
 /// egress reaches this machine). `cargo xtask dev --real-agent` reads one
@@ -320,9 +336,13 @@ pub(crate) fn models_cell(models: &Value, local: bool) -> Result<(Value, SlotKey
     let mut cell = fragment_core::models::legacy(models).map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut keys = vec![];
     let Some(top) = cell.as_object_mut() else { bail!("models is an object: its default, routes and slots") };
+    let transcription = fragment_core::transcribe::TRANSCRIPTION;
+    if !top.contains_key(transcription) {
+        top.insert(transcription.into(), serde_json::from_str(TRANSCRIPTION_UNTIL_NAMED).expect("the slot is JSON"));
+    }
     let mut rows: Vec<(String, String, &mut Value)> = vec![];
     for (key, value) in top.iter_mut() {
-        if key == fragment_core::embed::EMBEDDINGS {
+        if key == fragment_core::embed::EMBEDDINGS || key == transcription {
             rows.push((key.clone(), key.clone(), value));
         } else if let Some(slots) = value.as_object_mut().filter(|_| key == "slots") {
             rows.extend(slots.iter_mut().map(|(name, row)| (format!("slots.{name}"), name.clone(), row)));
@@ -353,7 +373,9 @@ pub(crate) fn models_cell(models: &Value, local: bool) -> Result<(Value, SlotKey
 }
 
 /// A Workers variable's largest value: 5 KB (developers.cloudflare.com/
-/// workers/platform/limits, Environment variables), taken as 5,000 bytes.
+/// workers/platform/limits, Environment variables: "Variable size 5 KB"),
+/// taken as 5,000 bytes. The API refuses an upload past 5,120 ("Text
+/// binding … exceeds the limit of 5.1 kB", code 10054).
 const WORKER_VAR_MAX_BYTES: usize = 5_000;
 
 /// Fields a hard cut took out of the config, and what replaced each: a
@@ -765,12 +787,17 @@ fn container_classes(cell: &Value) -> Vec<String> {
 
 /// What the cell would refuse at its first request, refused before a
 /// deploy: the provider catalog, a default image it has, its store
-/// secrets' names, and its models (`models_of`, through `bound`).
+/// secrets' names, and its models (`models_of`, through `bound`); and a
+/// variable Cloudflare would refuse at the upload (`config_vars`).
 fn checked(d: Deployment) -> Result<Deployment> {
     check_names(&bound(&d)?)?;
+    config_vars(&d)?;
     if let Some(c) = &d.computers {
         if !c.images.contains_key(&c.default_image) {
             bail!("computers: the default image {:?} is not one of its images", c.default_image);
+        }
+        if let Some(d) = c.disks.iter().find(|d| !c.images.contains_key(*d)) {
+            bail!("computers: the disk image {d:?} is not one of its images");
         }
         if c.images.len() + usize::from(d.doors.is_some()) > crate::prepare::IMAGES_MAX {
             bail!("computers: {} images (and the doors' {}), more than the {} a deploy prepares", c.images.len(), usize::from(d.doors.is_some()), crate::prepare::IMAGES_MAX);
@@ -818,40 +845,63 @@ struct Args {
     branch: Option<String>,
     /// A deploy's `--pinned-only` (`pinned_only`).
     pinned_only: bool,
-    /// CI's preview-only, input-resolved image; never applied to production.
-    preview_image_digest: Option<String>,
+    /// CI's preview-only, input-resolved images, by name (image.rs,
+    /// `IMAGES`), each at most once; never applied to production.
+    preview_images: Vec<(String, String)>,
 }
 
 fn args(rest: &[String]) -> Result<Args> {
-    let usage = || anyhow::anyhow!("usage: cargo xtask deploy --config <file> [--branch <name>] [--pinned-only] [--preview-image-digest <sha256:…>] | teardown --config <file> --branch <name>");
-    let (mut config, mut branch, mut pinned_only, mut preview_image_digest) = (None, None, false, None);
+    let usage = || anyhow::anyhow!("usage: cargo xtask deploy --config <file> [--branch <name>] [--pinned-only] [--preview-image <image>=<sha256:…>]… | teardown --config <file> --branch <name>");
+    let (mut config, mut branch, mut pinned_only, mut preview_images) = (None, None, false, Vec::<(String, String)>::new());
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--config" => config = Some(PathBuf::from(it.next().ok_or_else(usage)?)),
             "--branch" => branch = Some(it.next().ok_or_else(usage)?.clone()),
             "--pinned-only" => pinned_only = true,
-            "--preview-image-digest" => preview_image_digest = Some(it.next().ok_or_else(usage)?.clone()),
+            "--preview-image" => {
+                let (name, digest) = it.next().ok_or_else(usage)?.split_once('=').ok_or_else(usage)?;
+                anyhow::ensure!(crate::image::by_name(name).is_some(), "--preview-image {name:?}: preview follows {}", crate::image::IMAGES.map(|i| i.name).join(", "));
+                anyhow::ensure!(!preview_images.iter().any(|(n, _)| n == name), "--preview-image {name:?} is named twice");
+                preview_images.push((name.to_string(), digest.to_string()));
+            }
             _ => return Err(usage()),
         }
     }
-    anyhow::ensure!(preview_image_digest.is_none() || (branch.as_deref() == Some("preview") && pinned_only), "--preview-image-digest requires --branch preview --pinned-only; production uses its config's pins");
-    Ok(Args { config: config.ok_or_else(usage)?, branch, pinned_only, preview_image_digest })
+    anyhow::ensure!(preview_images.is_empty() || (branch.as_deref() == Some("preview") && pinned_only), "--preview-image requires --branch preview --pinned-only; production uses its config's pins");
+    Ok(Args { config: config.ok_or_else(usage)?, branch, pinned_only, preview_images })
 }
 
-/// Override only the preview's in-memory `hermes`, its default, with
-/// master's image. Any other image its config names (an upgrade check's
-/// starting image: `--upgrade-from`, docs/computers.md "Preview and
-/// production") stays at the digest the config pins it to. Other config
-/// (including production's file) is neither rewritten nor published. The
-/// resulting pins pass the normal preflight and rollout.
-fn preview_image(d: &mut Deployment, digest: &str) -> Result<()> {
-    let reference = format!("{REGISTRY}/{}/{}@{digest}", d.account_id, crate::image::preview::REPOSITORY);
+/// Override, in memory, the preview's pin of image `name` with master's
+/// (its preview repository at `digest`), where the config pins it
+/// (image.rs, `Runs`): `hermes` as the computers' default; the door as the
+/// doors' image, when the config runs doors (one that names none runs
+/// none, and deploys as it would without). Any other image its config
+/// names (an upgrade check's starting image: `--upgrade-from`,
+/// docs/computers.md "Preview and production") stays at the digest the
+/// config pins it to. Other config (including production's file) is
+/// neither rewritten nor published. The resulting pins pass the normal
+/// preflight and rollout.
+fn preview_image(d: &mut Deployment, name: &str, digest: &str) -> Result<()> {
+    let image = crate::image::by_name(name).with_context(|| format!("preview follows no image {name:?}"))?;
+    let reference = format!("{REGISTRY}/{}/{}@{digest}", d.account_id, image.preview);
     anyhow::ensure!(pinned_ok(&reference, &d.account_id), "preview image must be sha256:<64 lowercase hex digits>");
-    let computers = d.computers.as_mut().context("preview config has no computers")?;
-    computers.default_image = "hermes".into();
-    computers.images.insert("hermes".into(), Image::Pinned(Pinned { image: reference.clone() }));
-    println!("preview follows master's image: {reference} (hermes)");
+    let pinned = Image::Pinned(Pinned { image: reference.clone() });
+    match image.runs {
+        crate::image::Runs::Computers => {
+            let computers = d.computers.as_mut().context("preview config has no computers")?;
+            computers.default_image = name.into();
+            computers.images.insert(name.into(), pinned);
+        }
+        crate::image::Runs::Doors => match d.doors.as_mut() {
+            Some(doors) => doors.image = pinned,
+            None => {
+                println!("preview runs no doors (its config names none): master's door image {reference} is not deployed");
+                return Ok(());
+            }
+        },
+    }
+    println!("preview follows master's image: {reference} ({name})");
     Ok(())
 }
 
@@ -1264,10 +1314,10 @@ pub fn stripe(rest: &[String]) -> Result<()> {
 }
 
 pub fn deploy(rest: &[String]) -> Result<()> {
-    let Args { config, branch, pinned_only: pinned, preview_image_digest } = args(rest)?;
+    let Args { config, branch, pinned_only: pinned, preview_images } = args(rest)?;
     let mut d = load(&config)?;
-    if let Some(digest) = &preview_image_digest {
-        preview_image(&mut d, digest)?;
+    for (name, digest) in &preview_images {
+        preview_image(&mut d, name, digest)?;
     }
     if pinned {
         pinned_only(&d)?;
@@ -1436,7 +1486,6 @@ pub fn deploy(rest: &[String]) -> Result<()> {
 /// the store `store_id`. No value of a secret is in it.
 fn worker_config(d: &Deployment, n: &Names, store_id: &str, release: &Release, root: &Path) -> Result<Value> {
     let bound = bound_for(d, n.label_suffix.as_deref())?;
-    let (catalog, _) = catalog_of(d)?;
     let platform_url = format!("https://{}", n.platform_host);
     let mut cell = devstack::read_config(&root.join("cell"))?;
     let schema = schema_id(&cell)?;
@@ -1551,6 +1600,31 @@ fn worker_config(d: &Deployment, n: &Names, store_id: &str, release: &Release, r
     if let Some(api) = &d.codestorage.api {
         v.insert("CODESTORAGE_API_URL".into(), json!(api));
     }
+    v.extend(config_vars(d)?);
+    if let Some(allow) = egress_allow(d, n)? {
+        v.insert("FRAGMENT_EGRESS_ALLOW".into(), json!(allow));
+    }
+    // the account whose logs the glance reads, with the key bound beside
+    // it, and this deployment's Worker, whose lines alone it counts
+    if d.observability_read.is_some() {
+        v.insert("FRAGMENT_ACCOUNT_ID".into(), json!(d.account_id));
+        v.insert("FRAGMENT_WORKER_NAME".into(), json!(n.cell));
+    }
+    vars_fit(v)?;
+    c.insert("vars".into(), vars);
+    anyhow::ensure!(!c.contains_key("secrets_store_secrets"), "cell/wrangler.jsonc binds no secrets of its own: a deployment's are bound here");
+    c.insert("secrets_store_secrets".into(), devstack::store::bindings_json(store_id, &bound.cell()));
+    // its `ADMIN` binding names this deployment's admin Worker, never another's
+    devstack::pair_admin(&mut cell, &mut devstack::read_admin_config(&root.join("cell"))?, &n.admin)?;
+    Ok(cell)
+}
+
+/// The cell's variables its deployment's config alone says: all but its
+/// release's, its names' (`Names`), its egress allowlist (checked against
+/// them) and its logs' account. `checked` writes them too, so a config
+/// whose variable Cloudflare would refuse is refused before it merges.
+fn config_vars(d: &Deployment) -> Result<serde_json::Map<String, Value>> {
+    let mut v = serde_json::Map::new();
     if !d.operators.is_empty() {
         v.insert("FRAGMENT_OPERATORS".into(), json!(d.operators.join(",")));
     }
@@ -1574,9 +1648,6 @@ fn worker_config(d: &Deployment, n: &Names, store_id: &str, release: &Release, r
     if let Some(n) = d.upload_max_bytes {
         v.insert("FRAGMENT_UPLOAD_MAX_BYTES".into(), json!(n.to_string()));
     }
-    if let Some(allow) = egress_allow(d, n)? {
-        v.insert("FRAGMENT_EGRESS_ALLOW".into(), json!(allow));
-    }
     if let Some(f) = &d.mail_from {
         v.insert("FRAGMENT_MAIL_FROM".into(), json!(f.trim()));
     }
@@ -1596,28 +1667,38 @@ fn worker_config(d: &Deployment, n: &Names, store_id: &str, release: &Release, r
         if let Some(ms) = computers.unsaved_max_ms {
             v.insert("FRAGMENT_COMPUTER_UNSAVED_MAX_MS".into(), json!(ms.to_string()));
         }
+        if !computers.disks.is_empty() {
+            v.insert("FRAGMENT_COMPUTER_DISKS".into(), json!(computers.disks.join(",")));
+        }
     }
-    if !catalog.is_empty() {
-        v.insert("FRAGMENT_PROVIDERS".into(), Value::String(serde_json::to_string(&catalog.as_configured())?));
+    // the catalog in parts, each a variable's (`catalog::part_var`)
+    let (catalog, _) = catalog_of(d)?;
+    for (i, part) in catalog.parts(WORKER_VAR_MAX_BYTES).map_err(|e| anyhow::anyhow!("providers: {e}"))?.into_iter().enumerate() {
+        v.insert(fragment_core::catalog::part_var(i + 1), Value::String(part));
     }
     if let Some(version) = d.price_book_version {
         v.insert("FRAGMENT_PRICE_BOOK_VERSION".into(), json!(version.to_string()));
     }
-    // the account whose logs the glance reads, with the key bound beside
-    // it, and this deployment's Worker, whose lines alone it counts
-    if d.observability_read.is_some() {
-        v.insert("FRAGMENT_ACCOUNT_ID".into(), json!(d.account_id));
-        v.insert("FRAGMENT_WORKER_NAME".into(), json!(n.cell));
-    }
     if let Some(c) = &d.connectors {
         v.insert("FRAGMENT_CONNECTORS".into(), json!(serde_json::to_string(c)?));
     }
-    c.insert("vars".into(), vars);
-    anyhow::ensure!(!c.contains_key("secrets_store_secrets"), "cell/wrangler.jsonc binds no secrets of its own: a deployment's are bound here");
-    c.insert("secrets_store_secrets".into(), devstack::store::bindings_json(store_id, &bound.cell()));
-    // its `ADMIN` binding names this deployment's admin Worker, never another's
-    devstack::pair_admin(&mut cell, &mut devstack::read_admin_config(&root.join("cell"))?, &n.admin)?;
-    Ok(cell)
+    vars_fit(&v)?;
+    Ok(v)
+}
+
+/// Each of a Worker's variables within `WORKER_VAR_MAX_BYTES`, or the first
+/// past it refused, named: Cloudflare refuses the upload (code 10054).
+fn vars_fit(vars: &serde_json::Map<String, Value>) -> Result<()> {
+    for (name, value) in vars {
+        let bytes = match value {
+            Value::String(s) => s.len(),
+            other => other.to_string().len(),
+        };
+        if bytes > WORKER_VAR_MAX_BYTES {
+            bail!("the Worker variable {name} is {bytes} bytes, past the {WORKER_VAR_MAX_BYTES} one may hold (Cloudflare's limit is 5 KB a variable: developers.cloudflare.com/workers/platform/limits)");
+        }
+    }
+    Ok(())
 }
 
 /// The admin Worker's config (cell/wrangler.admin.jsonc), rendered beside
@@ -1734,7 +1815,9 @@ pub fn hosted_e2e_args(rest: &[String]) -> Result<Vec<String>> {
         anyhow::ensure!(!d.operators.is_empty(), "--operator-key-file names a key the deployment's operators list: its config's operators are empty");
         args.extend(["--operator-key-file".to_string(), expand(file).to_string_lossy().into_owned(), "--operators".into(), d.operators.join(",")]);
     }
-    let offers: Vec<&str> = [(d.computers.is_some(), "computers"), (d.doors.is_some(), "doors"), (d.ai_gateway.is_some(), "models")].into_iter().filter(|(on, _)| *on).map(|(_, o)| o).collect();
+    // its new computers on disks: the default image's are (`disks`)
+    let disks = d.computers.as_ref().is_some_and(|c| c.disks.contains(&c.default_image));
+    let offers: Vec<&str> = [(d.computers.is_some(), "computers"), (disks, "disks"), (d.doors.is_some(), "doors"), (d.ai_gateway.is_some(), "models")].into_iter().filter(|(on, _)| *on).map(|(_, o)| o).collect();
     if !offers.is_empty() {
         args.extend(["--offers".to_string(), offers.join(",")]);
     }
@@ -1755,9 +1838,9 @@ pub fn hosted_e2e_args(rest: &[String]) -> Result<Vec<String>> {
 /// the deployment's own blob grace and left: R2 refuses to delete a bucket
 /// with objects in it. Irreversible: ask before running it.
 pub fn teardown(rest: &[String]) -> Result<()> {
-    let Args { config, branch, pinned_only, preview_image_digest } = args(rest)?;
+    let Args { config, branch, pinned_only, preview_images } = args(rest)?;
     anyhow::ensure!(!pinned_only, "--pinned-only is a deploy's: a teardown builds nothing");
-    anyhow::ensure!(preview_image_digest.is_none(), "--preview-image-digest is a deploy's");
+    anyhow::ensure!(preview_images.is_empty(), "--preview-image is a deploy's");
     let d = load(&config)?;
     anyhow::ensure!(branch.is_some(), "teardown removes a branch deployment: name its --branch");
     let n = names(&d, branch.as_deref())?;
@@ -2419,6 +2502,53 @@ mod tests {
         }
     }
 
+    /// Goal: a deployment naming every connection's row, each with its
+    /// deployment's facts, beside the example's keys, deploys: each of its
+    /// Worker's variables within what Cloudflare takes (it refused
+    /// preview's catalog, code 10054, once it named Linear's beside
+    /// Google's), and the catalog read back from them as the cell reads it
+    /// (cell/src/config.rs `providers`) the deployment's whole.
+    #[test]
+    fn every_connection_row_deploys_within_a_workers_variable() {
+        use fragment_core::catalog::{part_var, Catalog, PROVIDERS_MAX};
+        let root = devstack::repo_root();
+        let mut config = read_json(&root.join("deploy/example.jsonc")).unwrap();
+        let mut rows: Vec<String> = fs::read_dir(root.join(devstack::rows::DIR)).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "jsonc")).map(|p| p.file_stem().unwrap().to_str().unwrap().to_string()).collect();
+        rows.sort();
+        assert!(rows.len() >= 9, "every connection: {rows:?}");
+        let providers = config["providers"].as_array_mut().unwrap();
+        providers.retain(|p| p.get("row").is_none());
+        providers.extend(rows.iter().map(|name| json!({ "row": name, "key": format!("fragment-{name}-oauth-secret"), "client_id": format!("{name}-client") })));
+        let d = load(&config_file("every-connection-row", &config)).unwrap();
+        let cell = worker_config(&d, &names(&d, Some("preview")).unwrap(), "0f0e0d0c", &test_release(), &root).unwrap();
+        let vars = cell["vars"].as_object().unwrap();
+        for (name, value) in vars {
+            let bytes = value.as_str().map_or_else(|| value.to_string().len(), str::len);
+            assert!(bytes <= WORKER_VAR_MAX_BYTES, "{name} is {bytes} bytes, past a Workers variable's {WORKER_VAR_MAX_BYTES}");
+        }
+        let parts: Vec<&str> = (1..=PROVIDERS_MAX).map_while(|n| vars.get(&part_var(n)).and_then(Value::as_str)).collect();
+        assert!(parts.len() > 1, "more than one variable holds: {} part(s)", parts.len());
+        let (catalog, _) = catalog_of(&d).unwrap();
+        assert!(rows.iter().all(|r| catalog.get(r).is_some_and(|p| p.connection_oauth.is_some())), "every connection, connected through the browser");
+        assert_eq!(Catalog::parse_parts(parts).unwrap(), catalog, "the cell reads the catalog whole, in order");
+    }
+
+    /// Goal: a config one of whose Worker variables Cloudflare would refuse
+    /// is refused by the check every load runs (`secret list --config` too,
+    /// so before it merges), naming the variable; one just within loads.
+    #[test]
+    fn a_variable_cloudflare_would_refuse_is_refused_at_load() {
+        let mut config = read_json(&devstack::repo_root().join("deploy/example.jsonc")).unwrap();
+        let npub = format!("npub1{}", "q".repeat(58));
+        // 80 of 63 characters and 79 commas: 5,119 bytes
+        config["operators"] = json!(vec![npub.clone(); 80]);
+        let refused = load(&config_file("variable-too-long", &config)).err().map(|e| format!("{e:#}")).unwrap_or_default();
+        assert!(refused.contains("the Worker variable FRAGMENT_OPERATORS is 5119 bytes, past the 5000"), "{refused}");
+        // 78: 4,991 bytes
+        config["operators"] = json!(vec![npub; 78]);
+        assert!(load(&config_file("variable-within", &config)).is_ok());
+    }
+
     /// A provider's note: the example's (its google row's, commented out)
     /// loads once uncommented and is kept as written; one over its 280
     /// characters is refused at load, naming its row.
@@ -2656,7 +2786,7 @@ mod tests {
         let google = json!({ "name": "google", "kind": "connection", "hosts": ["www.googleapis.com"], "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": ["GOOGLE_OAUTH_ACCESS_TOKEN"], "key": "k" });
         assert!(checked(with(vec![google])).is_err(), "a connection has no key");
         let mut d = deployment(None, None);
-        d.computers = Some(Computers { default_image: "hermes".into(), images: BTreeMap::new(), unsaved_max_ms: None });
+        d.computers = Some(Computers { default_image: "hermes".into(), images: BTreeMap::new(), unsaved_max_ms: None, disks: vec![] });
         assert!(checked(d).is_err());
         assert!(checked(deployment(None, None)).is_ok());
     }
@@ -2698,7 +2828,7 @@ mod tests {
         // a deploy prepares at most IMAGES_MAX images, the door's among them
         let mut full = deployment(None, None);
         let image = |i: usize| (format!("i{i}"), Image::Pinned(Pinned { image: format!("registry.cloudflare.com/acct/fragment-preview-{i}@sha256:{digest}") }));
-        let computers = || Some(Computers { default_image: "i0".into(), images: (0..crate::prepare::IMAGES_MAX).map(image).collect(), unsaved_max_ms: None });
+        let computers = || Some(Computers { default_image: "i0".into(), images: (0..crate::prepare::IMAGES_MAX).map(image).collect(), unsaved_max_ms: None, disks: vec![] });
         full.computers = computers();
         let mut with_door = deployment(None, None);
         with_door.computers = computers();
@@ -2730,6 +2860,16 @@ mod tests {
         assert_eq!(images["next"]["dockerfile"], json!(devstack::repo_root().join("images/hermes/Dockerfile")));
         assert_eq!(images["next"]["build_context"], json!(devstack::repo_root().join(".")));
         assert_eq!(cell["vars"]["FRAGMENT_COMPUTER_IMAGE"], "hermes", "new computers start on stable");
+        assert!(cell["vars"].get("FRAGMENT_COMPUTER_DISKS").is_none(), "no disks unless named");
+        // new computers of an image named go on disks; a name not among
+        // its images is refused
+        let mut on = v.clone();
+        on["computers"]["disks"] = json!(["next"]);
+        let d_on = load(&config_file("disks-on", &on)).unwrap();
+        let cell_on = worker_config(&d_on, &names(&d_on, Some("preview")).unwrap(), "0f0e0d0c", &test_release(), &devstack::repo_root()).unwrap();
+        assert_eq!(cell_on["vars"]["FRAGMENT_COMPUTER_DISKS"], "next");
+        on["computers"]["disks"] = json!(["stub"]);
+        assert!(load(&config_file("disks-unknown", &on)).err().is_some_and(|e| format!("{e:#}").contains("the disk image \"stub\" is not one of its images")));
         assert_eq!(pinned_images(&d), vec![stable.as_str()], "the deploy waits for the pinned image alone: wrangler prepares the one it builds");
         assert!(pinned_images(&deployment(None, None)).is_empty(), "no computers, no image to wait for");
 
@@ -2794,50 +2934,107 @@ mod tests {
         assert!(refused.contains("--pinned-only is a deploy's"), "{refused}");
     }
 
-    /// Only a pinned preview deploy may override its images. The normal
-    /// config stays unchanged on disk; `hermes`, the default, resolves to
-    /// master's account-local digest in the Worker's effective config, and
-    /// another image the config pins (an upgrade's starting one) is kept.
+    /// Only a pinned preview deploy may override its images, each named
+    /// once. The normal config stays unchanged on disk; `hermes`, the
+    /// default, and the doors' image resolve to master's account-local
+    /// digests in the Worker's effective config, and another image the
+    /// config pins (an upgrade's starting one) is kept.
     #[test]
-    fn preview_has_one_image_and_production_keeps_its_pins() {
+    fn preview_follows_each_image_and_production_keeps_its_pins() {
         let digest = format!("sha256:{}", "ab".repeat(32));
+        let door_digest = format!("sha256:{}", "ef".repeat(32));
+        let (hermes, door) = (format!("hermes={digest}"), format!("door={door_digest}"));
         let parse = |args: &[&str]| super::args(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>());
         let mut d = deployment(None, None);
         let text = fs::read_to_string(devstack::repo_root().join("deploy/e2e.jsonc")).unwrap();
         let v: Value = serde_json::from_str(&devstack::strip_comments(&text)).unwrap();
         d.computers = Some(serde_json::from_value(v["computers"].clone()).unwrap());
+        // the door pinned by hand in the config, as preview's was before master's job owned it
+        let by_hand = format!("{REGISTRY}/{}/fragment-preview-door@sha256:{}", d.account_id, "01".repeat(32));
+        d.doors = Some(Doors { image: Image::Pinned(Pinned { image: by_hand }) });
         let old = serde_json::to_value(&d.computers.as_ref().unwrap().images).unwrap();
         let production = parse(&["--config", "production.jsonc", "--pinned-only"]).unwrap();
-        assert!(production.preview_image_digest.is_none());
+        assert!(production.preview_images.is_empty());
         assert_eq!(serde_json::to_value(&d.computers.as_ref().unwrap().images).unwrap(), old);
         for bad in [
-            vec!["--config", "production.jsonc", "--pinned-only", "--preview-image-digest", &digest],
-            vec!["--config", "production.jsonc", "--branch", "production", "--pinned-only", "--preview-image-digest", &digest],
-            vec!["--config", "preview.jsonc", "--branch", "preview", "--preview-image-digest", &digest],
-        ] { assert!(parse(&bad).is_err()); }
-        let good = parse(&["--config", "preview.jsonc", "--branch", "preview", "--pinned-only", "--preview-image-digest", &digest]).unwrap();
-        assert_eq!(good.preview_image_digest.as_deref(), Some(digest.as_str()));
-        for bad in ["latest", "sha256:abc", "sha256:../../other"] { assert!(preview_image(&mut d, bad).is_err()); }
-        preview_image(&mut d, &digest).unwrap();
+            vec!["--config", "production.jsonc", "--pinned-only", "--preview-image", &hermes],
+            vec!["--config", "production.jsonc", "--branch", "production", "--pinned-only", "--preview-image", &door],
+            vec!["--config", "preview.jsonc", "--branch", "preview", "--preview-image", &hermes],
+            vec!["--config", "preview.jsonc", "--branch", "preview", "--pinned-only", "--preview-image", &digest],
+            vec!["--config", "preview.jsonc", "--branch", "preview", "--pinned-only", "--preview-image", "stub=sha256:00"],
+            vec!["--config", "preview.jsonc", "--branch", "preview", "--pinned-only", "--preview-image", &hermes, "--preview-image", &hermes],
+            vec!["--config", "preview.jsonc", "--branch", "preview", "--pinned-only", "--preview-image"],
+            vec!["--config", "preview.jsonc", "--branch", "preview", "--pinned-only", "--preview-image-digest", &digest],
+        ] { assert!(parse(&bad).is_err(), "{bad:?}"); }
+        let good = parse(&["--config", "preview.jsonc", "--branch", "preview", "--pinned-only", "--preview-image", &hermes, "--preview-image", &door]).unwrap();
+        assert_eq!(good.preview_images, [("hermes".to_string(), digest.clone()), ("door".to_string(), door_digest.clone())]);
+        for bad in ["latest", "sha256:abc", "sha256:../../other"] {
+            assert!(preview_image(&mut d, "hermes", bad).is_err());
+            assert!(preview_image(&mut d, "door", bad).is_err());
+        }
+        assert!(preview_image(&mut d, "stub", &digest).is_err());
+        for (name, digest) in &good.preview_images {
+            preview_image(&mut d, name, digest).unwrap();
+        }
         pinned_only(&d).unwrap();
         let c = d.computers.as_ref().unwrap();
         assert_eq!(c.default_image, "hermes");
-        let expected = format!("{REGISTRY}/{}/{}@{digest}", d.account_id, crate::image::preview::REPOSITORY);
+        let expected = format!("{REGISTRY}/{}/fragment-preview-computer-hermes-canary@{digest}", d.account_id);
+        let expected_door = format!("{REGISTRY}/{}/fragment-preview-door@{door_digest}", d.account_id);
         assert_eq!(serde_json::to_value(&c.images["hermes"]).unwrap(), json!({"image": expected}));
+        assert_eq!(pinned_images(&d), [expected.as_str(), expected_door.as_str()], "each waited for before the deploy changes anything");
         let worker = worker_config(&d, &names(&d, Some("preview")).unwrap(), "0f0e0d0c", &test_release(), &devstack::repo_root()).unwrap();
         assert_eq!(worker["vars"]["FRAGMENT_COMPUTER_IMAGE"], "hermes");
+        assert_eq!(container_classes(&worker), ["Computer", DOOR_CLASS]);
         assert_eq!(worker["containers"][0]["images"]["hermes"], json!({"image": expected}));
+        assert_eq!(worker["containers"][1]["images"], json!({"door": {"image": expected_door}}));
         // Replaying the same resolution leaves the effective config alone.
         let before = pinned_images(&d).into_iter().map(str::to_string).collect::<Vec<_>>();
-        preview_image(&mut d, &digest).unwrap();
+        preview_image(&mut d, "hermes", &digest).unwrap();
+        preview_image(&mut d, "door", &door_digest).unwrap();
         assert_eq!(pinned_images(&d), before);
         // an upgrade's starting image, pinned by the config, stays as pinned
         let production = format!("{REGISTRY}/{}/fragment-computer-hermes@sha256:{}", d.account_id, "cd".repeat(32));
         d.computers.as_mut().unwrap().images.insert("production".into(), Image::Pinned(Pinned { image: production.clone() }));
-        preview_image(&mut d, &digest).unwrap();
+        preview_image(&mut d, "hermes", &digest).unwrap();
         let c = d.computers.as_ref().unwrap();
         assert_eq!(serde_json::to_value(&c.images["production"]).unwrap(), json!({"image": production}));
         assert_eq!(serde_json::to_value(&c.images["hermes"]).unwrap(), json!({"image": expected}));
+    }
+
+    /// Goal: a config that runs no doors (production's, today) deploys as
+    /// it did before preview followed the door. Valid: preview's two
+    /// overrides on a config without doors render the Worker's config the
+    /// override of `hermes` alone did, with no door's container, and wait
+    /// for Hermes's image alone; a door built from the tree is still
+    /// refused by `--pinned-only` until the override pins it.
+    #[test]
+    fn a_config_without_doors_deploys_as_before() {
+        let text = fs::read_to_string(devstack::repo_root().join("deploy/e2e.jsonc")).unwrap();
+        let v: Value = serde_json::from_str(&devstack::strip_comments(&text)).unwrap();
+        let (digest, door_digest) = (format!("sha256:{}", "ab".repeat(32)), format!("sha256:{}", "ef".repeat(32)));
+        let rendered = |d: &Deployment| worker_config(d, &names(d, Some("preview")).unwrap(), "0f0e0d0c", &test_release(), &devstack::repo_root()).unwrap();
+        let mut hermes_alone = load(&config_file("no-doors-hermes", &v)).unwrap();
+        preview_image(&mut hermes_alone, "hermes", &digest).unwrap();
+        let mut both = load(&config_file("no-doors-both", &v)).unwrap();
+        assert!(both.doors.is_none(), "deploy/e2e.jsonc runs no doors");
+        preview_image(&mut both, "hermes", &digest).unwrap();
+        preview_image(&mut both, "door", &door_digest).unwrap();
+        assert!(both.doors.is_none(), "the override runs no door the config does not");
+        pinned_only(&both).unwrap();
+        assert_eq!(rendered(&both), rendered(&hermes_alone));
+        assert_eq!(container_classes(&rendered(&both)), ["Computer"]);
+        assert_eq!(pinned_images(&both), pinned_images(&hermes_alone));
+        // a door the config builds from the tree: refused by CI's deploy
+        // until master's pin replaces it in memory
+        let mut built = v.clone();
+        built["doors"] = json!({ "image": { "dockerfile": "images/simplex-door/Dockerfile", "build_context": "." } });
+        let mut d = load(&config_file("door-built", &built)).unwrap();
+        preview_image(&mut d, "hermes", &digest).unwrap();
+        let why = pinned_only(&d).err().map(|e| format!("{e:#}")).unwrap_or_default();
+        assert!(why.contains("builds the SimpleX door's from the tree"), "{why}");
+        preview_image(&mut d, "door", &door_digest).unwrap();
+        pinned_only(&d).unwrap();
     }
 
     /// The deployment's mail: its `mail_from` is the cell's
@@ -2887,8 +3084,10 @@ mod tests {
         let routing = json!({ "provider": { "zdr": true, "sort": "throughput", "require_parameters": true, "quantizations": ["fp8", "bf16"], "max_price": { "prompt": 0.15, "completion": 0.5 } } });
         let routed = json!({ "provider": "openai", "base_url": "https://openrouter.ai/api/v1", "model": "z-ai/glm-5.3-flash", "body": routing });
         let flash = json!({ "provider": "workers_ai", "model": "@cf/deepseek-ai/deepseek-v4.1-flash-1017" });
-        let listed = fragment_core::models::legacy(&json!({ "cheap": routed, "medium": routed, "fallback": flash, "vision": flash })).unwrap();
-        assert_eq!(models, listed, "no key in the cell's variable, the routing in it, as routes over slots");
+        let whisper = json!({ "provider": "workers_ai", "model": "@cf/openai/whisper-large-v3-turbo", "price": { "neurons_a_minute": 46.63 } });
+        let listed = fragment_core::models::legacy(&json!({ "cheap": routed, "medium": routed, "fallback": flash, "vision": flash, "transcription": whisper })).unwrap();
+        assert_eq!(models, listed, "no key in the cell's variable, the routing in it, as routes over slots, its transcription slot as named");
+        assert_eq!(models["transcription"], whisper);
         assert_eq!(models["routes"].as_array().map(|r| r.iter().map(|r| r["name"].clone()).collect::<Vec<_>>()), Some(vec![json!("cheap"), json!("medium")]));
         let parsed = fragment_core::models::Models::parse(Some(&models.to_string()), &fragment_core::price::PriceBook::defaults(), false).unwrap();
         assert_eq!(parsed.slots[parsed.routes[parsed.default].slot].upstream.model(), fragment_core::models::OPENROUTER_FLASH);
@@ -2911,9 +3110,15 @@ mod tests {
         let said = refusal(Path::new("/home/p/prod.jsonc"), Some(&devstack::store::AccountStore { name: "fragment".into(), id: "0f0e".into() }), &missing);
         assert!(said.contains("lacks 1 of the secrets") && said.contains("models.cheap.key, models.medium.key  cargo xtask secret set fragment-openrouter-key --config /home/p/prod.jsonc"), "{said}");
 
-        // the preview's: every tier on Workers AI, no key named or bound
+        // the preview's: every tier on Workers AI, no key named or bound,
+        // and the transcription slot every deployment had (debt)
         let (cell, b) = rendered("deploy/e2e.jsonc");
-        assert!(cell["vars"].get("FRAGMENT_MODELS").is_none(), "unnamed: the cell's defaults, every slot on Workers AI");
+        let models: Value = serde_json::from_str(cell["vars"]["FRAGMENT_MODELS"].as_str().unwrap()).unwrap();
+        let until: Value = serde_json::from_str(TRANSCRIPTION_UNTIL_NAMED).unwrap();
+        assert_eq!(models, fragment_core::models::legacy(&json!({ "transcription": until })).unwrap(), "unnamed: the cell's defaults, every slot on Workers AI, transcribing on Whisper");
+        let parsed = fragment_core::models::Models::parse(Some(&models.to_string()), &fragment_core::price::PriceBook::defaults(), false).unwrap();
+        assert_eq!(parsed, fragment_core::models::Models { transcription: parsed.transcription.clone(), ..fragment_core::models::Models::defaults() }, "the cell's defaults");
+        assert_eq!(parsed.transcription.as_ref().map(|t| t.upstream.model()), Some("@cf/openai/whisper-large-v3-turbo"));
         assert!(b.model_keys.is_empty() && !cell.to_string().contains("MODEL_KEY_"));
     }
 
@@ -2988,8 +3193,9 @@ mod tests {
         let d = load(&config_file("models-fallback", &v)).unwrap();
         let n = names(&d, Some("p5")).unwrap();
         let vars = worker_config(&d, &n, "0f0e0d0c", &test_release(), &devstack::repo_root()).unwrap()["vars"].clone();
-        let alone = json!({ "fallback": { "provider": "workers_ai", "model": "@cf/zai-org/glm-5.3" } });
-        assert_eq!(vars["FRAGMENT_MODELS"], fragment_core::models::legacy(&alone).unwrap().to_string());
+        let until: Value = serde_json::from_str(TRANSCRIPTION_UNTIL_NAMED).unwrap();
+        let alone = json!({ "fallback": { "provider": "workers_ai", "model": "@cf/zai-org/glm-5.3" }, "transcription": until });
+        assert_eq!(vars["FRAGMENT_MODELS"], fragment_core::models::legacy(&alone).unwrap().to_string(), "and the transcription slot it had");
         // Tinfoil's, its price in the cell's variable and its key bound for its slot alone
         v["models"] = tinfoil(listed.clone());
         let d = load(&config_file("models-tinfoil", &v)).unwrap();
@@ -2997,6 +3203,23 @@ mod tests {
         let models: Value = serde_json::from_str(cell["vars"]["FRAGMENT_MODELS"].as_str().unwrap()).unwrap();
         assert_eq!(models["slots"]["fallback"], json!({ "provider": "openai", "base_url": "https://inference.tinfoil.sh/v1", "model": "deepseek-v4-1-flash", "price": listed }), "no key in the cell's variable, the price in it");
         assert_eq!(bound(&d).unwrap().model_keys, [("fallback".to_string(), "fragment-tinfoil-api-key".to_string())]);
+        // a transcription slot on an OpenAI-compatible API (a box's own
+        // server): its price in the cell's variable, its key bound for it alone
+        let stt = json!({ "provider": "openai", "base_url": "https://stt.example.internal/v1", "model": "whisper-large-v3", "price": { "audio_minute": 0.006 } });
+        let mut keyed = stt.clone();
+        keyed["key"] = json!("fragment-transcription-key");
+        v["models"] = json!({ "transcription": keyed });
+        let d = load(&config_file("models-transcription", &v)).unwrap();
+        let cell = worker_config(&d, &n, "0f0e0d0c", &test_release(), &devstack::repo_root()).unwrap();
+        let models: Value = serde_json::from_str(cell["vars"]["FRAGMENT_MODELS"].as_str().unwrap()).unwrap();
+        assert_eq!(models["transcription"], stt, "no key in the cell's variable, the price in it");
+        assert_eq!(bound(&d).unwrap().model_keys, [("transcription".to_string(), "fragment-transcription-key".to_string())]);
+        refused(json!({ "transcription": stt }), "models.transcription: an OpenAI-compatible API names its key");
+        let mut plain = keyed.clone();
+        plain["base_url"] = json!("http://stt.example.internal/v1");
+        refused(json!({ "transcription": plain }), "models.transcription: base_url:");
+        refused(json!({ "transcription": { "provider": "workers_ai", "model": "@cf/openai/whisper-large-v3-turbo" } }), "models.transcription: price is {\"neurons_a_minute\"");
+        refused(json!({ "transcription": { "provider": "workers_ai", "model": "@cf/openai/whisper-large-v3-turbo", "price": { "neurons_a_minute": 46.63 }, "key": "k" } }), "models.transcription: only an OpenAI-compatible API (provider openai) names a key");
         // a private tier whose fallback is not private is refused before anything is made (Paul, 2026-10-22)
         let mut private = row(json!({ "private": true }));
         private["vision"] = private["cheap"].clone();

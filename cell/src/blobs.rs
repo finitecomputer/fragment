@@ -81,7 +81,7 @@ impl FragmentCell {
     }
 
     /// A blob seen now; its type the latest upload's that declared one.
-    fn record_blob(&self, sha: &str, size: u64, mime: Option<&str>) -> CellResult<()> {
+    pub(crate) fn record_blob(&self, sha: &str, size: u64, mime: Option<&str>) -> CellResult<()> {
         let now = SqlStorageValue::Integer(js::now_ms());
         self.exec(
             "INSERT INTO blobs (sha, size, uploaded_at, seen_at, mime) VALUES (?, ?, ?, ?, ?)
@@ -103,7 +103,8 @@ impl FragmentCell {
     }
 
     async fn store_blob(&self, caller: &Caller, sha: &str, req: &Request) -> CellResult<Response> {
-        self.require(caller, false, Role::Editor)?;
+        // its facts first: a fragment never made is not found (404)
+        crate::fragment::decide(self.facts()?.visibility, self.standing(caller, false)?, fragment_core::permit::Action::Upload)?;
         self.writable().await?;
 
         check_sha(sha)?;
@@ -115,9 +116,10 @@ impl FragmentCell {
                 let body = req.inner().body().ok_or_else(|| CellError::invalid("a blob upload carries the bytes as its body"))?;
                 // the router checked the length it declares (`blob_length`)
                 let size = req.headers().get("content-length")?.and_then(|l| l.parse::<u64>().ok()).filter(|n| *n <= limits::BLOB_MAX_BYTES).ok_or_else(|| CellError::invalid("a blob upload declares its content-length"))?;
-                let digest = js::blob_put(&self.env, &key, body, size).await?;
+                // refused by the store itself, nothing kept: a copy another
+                // upload stored meanwhile stays (Codex's round on efcea7232)
+                let digest = js::blob_put(&self.env, &key, body, size, sha).await?;
                 if digest != sha {
-                    js::blob_delete(&self.env, js::BLOBS, &[key]).await?;
                     return Err(CellError::invalid(format!("the bytes hash to {digest}, not {sha}")));
                 }
                 (size, true)

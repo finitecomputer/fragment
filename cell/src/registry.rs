@@ -53,6 +53,7 @@ pub(crate) mod invites;
 pub(crate) mod offers;
 pub(crate) mod orgs;
 pub(crate) mod seats;
+mod seat_log;
 pub(crate) mod trials;
 mod signin;
 mod connection_signin;
@@ -159,6 +160,7 @@ impl DurableObject for RegistryCell {
         if let Some(probed) = crate::routed::probed(&req, &self.schema)? {
             return Ok(probed);
         }
+        seat_log::none_left_open();
         match self.route(req).await {
             Ok(resp) => Ok(resp),
             Err(e) => e.response(),
@@ -171,6 +173,7 @@ impl DurableObject for RegistryCell {
     /// is logged and arms its next itself; failing that too, the alarm
     /// fails and the node retries it.
     async fn alarm(&self) -> Result<Response> {
+        seat_log::none_left_open();
         if self.schema.refused_alarm(&self.state, None).await? {
             return Response::ok("");
         }
@@ -330,6 +333,7 @@ impl RegistryCell {
     /// A statement's rows, each read into `T` (a column that does not fit
     /// its field is a host fault).
     fn rows<T: DeserializeOwned>(&self, q: &str, binds: Vec<SqlStorageValue>) -> CellResult<Vec<T>> {
+        seat_log::refuse(q)?;
         Ok(self.state.storage().sql().exec(q, binds)?.to_array::<T>()?)
     }
 
@@ -340,7 +344,10 @@ impl RegistryCell {
         Ok(rows.pop())
     }
 
+    /// A statement, refused when it writes a seat: those go through their
+    /// log (`seat_exec`).
     fn exec(&self, q: &str, binds: Vec<SqlStorageValue>) -> CellResult<()> {
+        seat_log::refuse(q)?;
         self.state.storage().sql().exec(q, binds)?;
         Ok(())
     }
