@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Observation
 
@@ -713,6 +714,38 @@ final class ChatSession {
         var body: [String: JSONValue] = ["kind": .string("command"), "command": .string(name), "to": .array([.string(target)])]
         if !args.isEmpty { body["args"] = .string(args) }
         return .object(body)
+    }
+
+    /// Each question's option sent from this iPhone, by the question's
+    /// record id, until its closing says what came of it.
+    private(set) var answering: [String: String] = [:]
+    /// Answers a question (`turn.prompt`) as the web's page does (chat.js
+    /// `answer`): one record, its id the card's, so a second tap is the
+    /// same record; an option answered in words carries them. Refused, it
+    /// was answered first elsewhere, and its closing says how.
+    func answer(_ question: ChannelRecord, option: String, words: String? = nil) async {
+        guard answering[question.id] == nil, let prompt = question.body["prompt"].string, let turn = question.turn else { return }
+        answering[question.id] = option
+        let card = "\(question.principal) \(turn):\(prompt)"
+        let id = "pr:" + SHA256.hash(data: Data(card.utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
+        var body: [String: JSONValue] = [
+            "kind": .string("prompt_response"), "prompt": .string(prompt), "option": .string(option),
+            "agent": .string(question.principal), "turn": .string(turn),
+            "answers": .object(["channel": .string("work"), "seq": .number(Double(question.seq))]),
+        ]
+        if var words {
+            // the answer's words, at most 32 KiB (docs/chat-records.md)
+            while words.utf8.count > 32_768 { words.removeLast() }
+            body["text"] = .string(words)
+        }
+        do { _ = try await api.post(fragment.name, id: id, body: .object(body)) } catch {
+            // Not sent, whatever the reason (a refusal too: the question no
+            // longer kept, the answer too large, another option sent first
+            // from elsewhere), it's said, and the card is open again with
+            // its words as they were.
+            answering[question.id] = nil
+            self.error = "Your answer was not sent: " + error.localizedDescription
+        }
     }
 
     func stop() async {
