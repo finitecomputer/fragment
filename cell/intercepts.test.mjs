@@ -7,7 +7,8 @@
 // the fence (a start overtaken while it registered starts nothing), the
 // settle (a registration a snapshot's start finds "temporarily
 // unavailable" is asked again), and a running container's Vault hosts
-// (those alone, never the platform's again).
+// (those alone, never the platform's again). Its budget: what a start
+// registers is what fragment_core::computer::egress counts.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { intercept, interceptSwap, startIntercepted } from "./intercepts.mjs";
@@ -109,6 +110,26 @@ test("a start on a disk also routes its daemon's host, the disk in its props; a 
   const plain = container();
   await startIntercepted(plain.c, {}, () => intercept(plain.c, egress, [], false, null), () => false);
   assert.ok(!plain.seen.asked.some((a) => a.includes("fpac")), "no disk, no route");
+});
+
+// The egress budget a deployment's catalog is held to
+// (fragment_core::computer::egress), which `cargo xtask check` hands this
+// file: what a start registers is what it counts.
+test("a start registers what the egress budget counts: the platform's own on HTTP alone, each swap host on its schemes, all within what a container takes", async () => {
+  const budget = JSON.parse(process.env.FRAGMENT_EGRESS_BUDGET ?? "null");
+  assert.ok(budget, "run by cargo xtask check, which hands this file the egress budget (FRAGMENT_EGRESS_BUDGET)");
+  const disk = { prefix: "disks/17c33cdf88c6d1d8f58b7a0f/", name: "17c33cdf88c6d1d8f58b7a0f", epoch: 7, volume: 20971520000, head: null };
+  // a full catalog's and a full Vault's
+  const swap = Array.from({ length: budget.catalogHostsMax + budget.vaultHostsMax }, (_, i) => `h${i}.example.com`);
+  const { c, seen } = container();
+  assert.equal(await startIntercepted(c, {}, () => intercept(c, egress, swap, true, disk), () => false), true);
+  const platform = seen.asked.filter((a) => !a.endsWith(" → swap"));
+  assert.equal(platform.length, budget.startHosts);
+  assert.ok(platform.every((a) => a.startsWith("http://")), "each on HTTP alone");
+  assert.equal(seen.asked.length - platform.length, swap.length * budget.swapSchemes);
+  // and the backups' gateway a save registers beside them
+  const entries = (seen.asked.length + budget.backupsHosts) * budget.schemeCost;
+  assert.ok(entries <= budget.interceptsMax, `${entries} entries, past ${budget.interceptsMax}`);
 });
 
 test("without a code.storage of its own or a swap host, the platform's two; never the backups' host, whose saves and restores grant their own", async () => {

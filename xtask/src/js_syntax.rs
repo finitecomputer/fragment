@@ -230,9 +230,28 @@ pub fn test(node: &Node, cache: &Path, root: &Path, tests: &[&str]) -> Result<()
     assert!(SHELL_TESTS.iter().all(|t| tests.contains(t)), "a walk that misses one of {SHELL_TESTS:?} is broken, not clean");
     // the shell's modules are modules with no `type` to say so (the shell
     // serves them as such): Node parses them as such, and would say so
-    let status = node.command(cache)?.args(["--test", "--disable-warning=MODULE_TYPELESS_PACKAGE_JSON"]).args(tests).current_dir(root).status().context("start node --test")?;
+    let status = node.command(cache)?.args(["--test", "--disable-warning=MODULE_TYPELESS_PACKAGE_JSON"]).args(tests).env(EGRESS_BUDGET_VAR, egress_budget()).current_dir(root).status().context("start node --test")?;
     ensure!(status.success(), "JavaScript tests failed (node --test on Node v{NODE_VERSION}): {status}");
     Ok(())
+}
+
+/// What cell/intercepts.test.mjs reads to check a start registers what
+/// the egress budget counts (`fragment_core::computer::egress`), so its
+/// numbers have that one source.
+const EGRESS_BUDGET_VAR: &str = "FRAGMENT_EGRESS_BUDGET";
+
+fn egress_budget() -> String {
+    use fragment_core::computer::egress::*;
+    serde_json::json!({
+        "interceptsMax": INTERCEPTS_MAX,
+        "schemeCost": SCHEME_COST,
+        "swapSchemes": SWAP_SCHEMES,
+        "startHosts": START_HOSTS,
+        "backupsHosts": BACKUPS_HOSTS,
+        "vaultHostsMax": VAULT_HOSTS_MAX,
+        "catalogHostsMax": CATALOG_HOSTS_MAX,
+    })
+    .to_string()
 }
 
 /// One file's `node --check`: `None` when it parses, else Node's report
