@@ -344,7 +344,6 @@ const METER_ROWS_MAX: u64 = 64;
 /// each page well under a second. A disk with more is listed over several
 /// alarms, its count waiting for the whole (`Stored::listed`).
 const STORED_LIST_PAGES: usize = 20;
-const _: () = assert!(STORED_PASS_MS + TELL_MAX_MS as i64 <= ALARM_OTHER_MS, "an alarm's count (`STORED_PASS_MS`), beside its owner's tell, fits what an alarm keeps free");
 /// A count of what it keeps, or the send of its row, that failed is tried
 /// again this long after.
 const STORED_RETRY_MS: i64 = 5 * 60_000;
@@ -657,15 +656,12 @@ pub struct ComputerCell {
     failing_sets: RefCell<(String, u32)>,
     /// A count of what it keeps in the bucket is under way (`count_stored`):
     /// one at a time.
-    counting: std::cell::Cell<bool>,
+    counting: Rc<std::cell::Cell<bool>>,
     /// A count of what it keeps, or the send of its row, that failed (its
     /// owner's ledger did not answer, the bucket's listing failed) is tried
     /// again no sooner than this (`stored_due`). In memory only: a new
     /// activation tries at once.
-    stored_retry_ms: std::cell::Cell<i64>,
-    /// Its lifecycle's next alarm, as its events last set it (`alarm_at`):
-    /// a count waits for a quiet alarm (`fragment_core::computer::may_count`).
-    life_alarm_ms: std::cell::Cell<Option<i64>>,
+    stored_retry_ms: Rc<std::cell::Cell<i64>>,
 }
 
 #[cfg(not(feature = "admin"))]
@@ -702,9 +698,8 @@ impl DurableObject for ComputerCell {
             uses_due_ms: Rc::new(std::cell::Cell::new(0)),
             failing_reads: std::cell::Cell::new(0),
             failing_sets: RefCell::default(),
-            counting: std::cell::Cell::new(false),
-            stored_retry_ms: std::cell::Cell::new(0),
-            life_alarm_ms: std::cell::Cell::new(None),
+            counting: Rc::new(std::cell::Cell::new(false)),
+            stored_retry_ms: Rc::new(std::cell::Cell::new(0)),
         }
     }
 
@@ -726,13 +721,12 @@ impl DurableObject for ComputerCell {
             return Response::ok("");
         }
         if !self.wiped.get() && self.meta(MetaKey::Id).ok().flatten().is_some() {
+            // what it keeps in the bucket, when due: a task of its own, so
+            // the alarm its events set is theirs or the count's next
+            self.count_stored_later();
             if let Err(e) = self.drive_with(Some(Event::Alarm), false).await {
                 console_error!("{{\"computer\":\"alarm\",\"error\":{}}}", json!(e.message));
             }
-            // what it keeps in the bucket, when due, after its events and
-            // within its own bound: never in their way (the alarm they set
-            // was the count's when it was due, and runs again after this)
-            self.count_stored_due().await;
         }
         Response::ok("")
     }
@@ -759,6 +753,118 @@ impl DurableObject for ComputerCell {
         let _ = ws.close(Some(1011), None::<&str>);
         self.keepalive_closed(&ws).await;
         Ok(())
+    }
+}
+
+/// What it last counted of what it keeps in the bucket (`Stored`): none
+/// counted when its row is not one this release reads (logged), so its next
+/// count starts afresh and charges nothing for the time before it.
+fn stored_of(sql: &SqlStorage) -> Stored {
+    let rows: Vec<Value> = sql.exec("SELECT value FROM meta WHERE key = ?", vec![MetaKey::Stored.key().into()]).and_then(|c| c.to_array()).unwrap_or_default();
+    let Some(text) = rows.first().and_then(|r| r["value"].as_str()) else { return Stored::default() };
+    Stored::read(text).unwrap_or_else(|| {
+        console_error!("computer stored: an unread count, counted afresh: {text}");
+        Stored::default()
+    })
+}
+
+/// Its count kept, unless it was wiped since (a wipe's mark refuses it, in
+/// the one statement: a task of its own outlives no wipe's record).
+fn set_stored_of(sql: &SqlStorage, stored: &Stored) -> CellResult<()> {
+    sql.exec(
+        "INSERT INTO meta (key, value) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM wiped) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        vec![MetaKey::Stored.key().into(), stored.text().into()],
+    )?;
+    Ok(())
+}
+
+/// Sends the row `stored` owes to `owner`'s ledger, and forgets it once the
+/// ledger has it, charged now or before, or refused for good (logged: a
+/// refusal changed nothing there). A ledger that did not answer keeps it
+/// owed, sent again `STORED_RETRY_MS` later (`stored_due`).
+async fn send_stored(env: &Env, sql: &SqlStorage, id: &str, owner: &str, mut stored: Stored) -> CellResult<Stored> {
+    let Some(batch) = stored.owed_batch(id) else { return Ok(stored) };
+    match crate::ledger::ask(env, owner, &batch).await {
+        Ok(metered) if metered.refused.is_empty() => {}
+        Ok(metered) => console_error!("computer stored: {} refused: {:?}", batch.batch, metered.refused.first().map(|r| &r.why)),
+        Err(e) if e.refused.is_some() => console_error!("computer stored: {} refused: {}", batch.batch, e.message),
+        Err(e) => return Err(e.into()),
+    }
+    stored.took();
+    set_stored_of(sql, &stored)?;
+    Ok(stored)
+}
+
+/// What a count reads of its computer before it awaits anything
+/// (`ComputerCell::count_task`).
+struct Count {
+    /// Its disk's prefix, when it is on one.
+    disk: Option<String>,
+    saves_bytes: u64,
+    /// Its lifecycle's last start, and whether none runs now.
+    generation: u64,
+    asleep: bool,
+    /// Pages its listing lists this pass, of `limit` objects each (the lever's).
+    pages: usize,
+    limit: Option<u32>,
+}
+
+impl Count {
+    /// The count itself: its saves', and its disk's as the bucket lists
+    /// them, `pages` pages at most and for `STORED_LIST_MS`. A disk with more
+    /// is listed on from there by the next passes, and counted once the
+    /// whole of it was, only while no life of it runs and none ran since
+    /// that listing began (a life's new objects may sort before its last
+    /// key): else its listing starts over, and while a life runs, one that
+    /// does not fit a pass waits for its sleep.
+    async fn counted(&self, env: &Env, sql: &SqlStorage, mut stored: Stored) -> CellResult<Stored> {
+        let disk = match &self.disk {
+            Some(prefix) => {
+                let (so_far, after) = stored.listing_from(self.generation, prefix);
+                let (bytes, more) = js::blob_bytes_after(env, js::BLOBS, prefix, after, self.pages, self.limit, js::now_ms() + STORED_LIST_MS).await?;
+                let total = so_far.saturating_add(bytes);
+                // a life began while it listed: what it put may be before any key
+                let quiet = self.asleep && life_of(sql).is_some_and(|l| l.generation() == self.generation);
+                match more {
+                    Some(last) if quiet => {
+                        stored.listed(total, self.generation, last);
+                        set_stored_of(sql, &stored)?;
+                        return Ok(stored);
+                    }
+                    Some(_) => {
+                        stored.listing = None;
+                        set_stored_of(sql, &stored)?;
+                        return Err(CellError::host("its disk lists past one pass while a life runs: counted once it sleeps"));
+                    }
+                    None if after.is_some() && !quiet => {
+                        stored.listing = None;
+                        set_stored_of(sql, &stored)?;
+                        return Err(CellError::host("a life began while its disk was listed over several passes: listed again"));
+                    }
+                    None => total,
+                }
+            }
+            None => 0,
+        };
+        stored.count(js::now_ms(), self.saves_bytes, disk);
+        set_stored_of(sql, &stored)?;
+        Ok(stored)
+    }
+}
+
+/// Its lifecycle as stored (`Lifecycle::read`), none unread.
+fn life_of(sql: &SqlStorage) -> Option<Lifecycle> {
+    let rows: Vec<Value> = sql.exec("SELECT value FROM meta WHERE key = ?", vec![MetaKey::Lifecycle.key().into()]).and_then(|c| c.to_array()).ok()?;
+    Lifecycle::read(rows.first()?["value"].as_str()?).ok().map(|(life, _)| life)
+}
+
+/// Ends a count's turn (`counting`) however its task ends: done, failed, or
+/// dropped by its bound.
+struct Ends(Rc<std::cell::Cell<bool>>);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        self.0.set(false);
     }
 }
 
@@ -1547,13 +1653,14 @@ impl ComputerCell {
         Ok(None)
     }
 
-    /// Its alarm at `at`, its lifecycle's (none: no event of it is due), or
-    /// at its next count of what it keeps in the bucket, daily, asleep too
-    /// (`count_stored`), when a whole count fits before `at`
-    /// (`fragment_core::computer::next_alarm`).
+    /// Its alarm at `at` (none: no event of its lifecycle is due), or at its
+    /// next count of what it keeps in the bucket when that is sooner: daily,
+    /// asleep too (`count_stored_later`, a task that holds no alarm up).
     async fn alarm_at(&self, at: Option<i64>) -> CellResult<()> {
-        self.life_alarm_ms.set(at);
-        let at = fragment_core::computer::next_alarm(at, self.stored_due()?);
+        let at = match (at, self.stored_due()?) {
+            (Some(at), Some(due)) => Some(at.min(due)),
+            (at, due) => at.or(due),
+        };
         let storage = self.state.storage();
         match at {
             Some(ms) => storage.set_alarm(ScheduledTime::new(js_sys::Date::new(&JsValue::from_f64(ms as f64)))).await?,
@@ -1741,160 +1848,105 @@ impl ComputerCell {
         Ok(())
     }
 
-    /// What it last counted of what it keeps in the bucket (`Stored`): none
-    /// counted when its row is not one this release reads (logged), so its
-    /// next count starts afresh and charges nothing for the time before it.
+    /// What it last counted of what it keeps in the bucket (`Stored`).
     fn stored(&self) -> CellResult<Stored> {
-        let Some(text) = self.meta(MetaKey::Stored)? else { return Ok(Stored::default()) };
-        Ok(Stored::read(&text).unwrap_or_else(|| {
-            console_error!("computer stored: an unread count, counted afresh: {text}");
-            Stored::default()
-        }))
-    }
-
-    fn set_stored(&self, stored: &Stored) -> CellResult<()> {
-        self.set_meta(MetaKey::Stored, &stored.text())
+        Ok(stored_of(&self.sql()))
     }
 
     /// When its alarm next counts what it keeps in the bucket, or sends a row
-    /// a count left owed: none once wiped, or before it is made. Never
-    /// before `STORED_RETRY_MS` after a count or a send that failed, so one
-    /// that keeps failing never spins its alarm.
+    /// a count left owed: none once wiped, or before it is made. A pass of
+    /// it after this pass when one runs (`counting`), and never before
+    /// `STORED_RETRY_MS` after one that failed, so its alarm never spins.
     fn stored_due(&self) -> CellResult<Option<i64>> {
         if self.wiped.get() || self.meta(MetaKey::Id)?.is_none() || self.meta(MetaKey::Owner)?.is_none() {
             return Ok(None);
         }
+        let now = js::now_ms();
         let stored = self.stored()?;
-        let due = if stored.owed_from_ms.is_some() { i64::MIN } else { stored.due_ms() };
-        Ok(Some(due.max(self.stored_retry_ms.get()).max(js::now_ms())))
+        let due = if self.counting.get() { now + STORED_PASS_MS } else if stored.owed_from_ms.is_some() { i64::MIN } else { stored.due_ms() };
+        Ok(Some(due.max(self.stored_retry_ms.get()).max(now)))
     }
 
-    /// Counts what it keeps in the bucket, when a count is due and no row is
-    /// owed (docs/ledger.md, "A computer's storage"; FIN-783), then sends the
-    /// row owed to its owner's ledger, until the ledger has it: one owed
-    /// before is sent first, and the count is the next alarm's.
-    /// Its saves' records, as their sizes say, and its disk's objects, as the
-    /// bucket lists them (`STORED_LIST_PAGES` pages at most: past them, the
-    /// rest is not charged, and logged). One count at a time. Answers what it
-    /// counted. The lever's `back_ms` puts its last count that much earlier
-    /// (a day passing) and its `send` false keeps the row owed, as a ledger
-    /// that did not answer would.
-    async fn count_stored(&self, back_ms: i64, send: bool, limit: Option<u32>) -> CellResult<Stored> {
-        if self.counting.replace(true) {
-            return self.stored();
+    /// Its alarm's count of what it keeps (docs/ledger.md, "A computer's
+    /// storage"; FIN-783), when one is due: a task of its own (as
+    /// `uses_later`'s), so its listing and its ledger's answer never hold
+    /// the alarm, nor the next one, which its lifecycle's events may want
+    /// at once (a restart's start). Within `STORED_PASS_MS`; one cut short
+    /// wrote nothing it would not write again, and is tried again after
+    /// `STORED_RETRY_MS`.
+    fn count_stored_later(&self) {
+        if !self.stored_due().is_ok_and(|due| due.is_some_and(|at| at <= js::now_ms())) {
+            return;
         }
-        let counted = self.count_stored_once(back_ms, send, limit).await;
-        self.counting.set(false);
+        let task = match self.count_task(0, true, None) {
+            Ok(task) => task,
+            Err(e) => return console_error!("computer stored: not counted: {}", e.message),
+        };
+        let retry = self.stored_retry_ms.clone();
+        worker::wasm_bindgen_futures::spawn_local(async move {
+            let bound = Delay::from(std::time::Duration::from_millis(STORED_PASS_MS as u64));
+            let error = match futures_util::future::select(Box::pin(task), Box::pin(bound)).await {
+                futures_util::future::Either::Left((Ok(_), _)) => return,
+                futures_util::future::Either::Left((Err(e), _)) => e.message,
+                futures_util::future::Either::Right(_) => format!("not done in {STORED_PASS_MS} ms"),
+            };
+            retry.set(js::now_ms() + STORED_RETRY_MS);
+            console_error!("computer stored: not counted: {error}");
+        });
+    }
+
+    /// The lever's count, here and now (`count_task`): its `back_ms` puts its
+    /// last count that much earlier (a day passing), its `send` false keeps
+    /// the row owed, as a ledger that did not answer would.
+    async fn count_stored(&self, back_ms: i64, send: bool, limit: Option<u32>) -> CellResult<Stored> {
+        let counted = self.count_task(back_ms, send, limit)?.await;
         if counted.is_err() {
             self.stored_retry_ms.set(js::now_ms() + STORED_RETRY_MS);
         }
         counted
     }
 
-    /// Its alarm's count (`count_stored`), when one is due, its retry's
-    /// pause past (`stored_due`), within `STORED_PASS_MS`: one cut short
-    /// wrote nothing it would not write again (a row sent is sent again, the
-    /// same), and is tried again after its pause.
-    async fn count_stored_due(&self) {
-        let now = js::now_ms();
-        // never in its lifecycle's way: only when its next alarm is a pass off
-        if !fragment_core::computer::may_count(self.life_alarm_ms.get(), now) || !self.stored_due().is_ok_and(|due| due.is_some_and(|at| at <= now)) {
-            return;
+    /// A count of what it keeps in the bucket, as a task holding its own
+    /// handles: what it reads of the computer is read now, with nothing
+    /// awaited between (its saves' bytes, its disk, its life), and the task
+    /// lists, counts and sends. One at a time (`counting`, until the task
+    /// ends or is dropped); already under way, the count as it stands.
+    fn count_task(&self, back_ms: i64, send: bool, limit: Option<u32>) -> CellResult<std::pin::Pin<Box<dyn std::future::Future<Output = CellResult<Stored>>>>> {
+        if self.counting.get() {
+            let stored = self.stored()?;
+            return Ok(Box::pin(async move { Ok(stored) }));
         }
-        let bound = Delay::from(std::time::Duration::from_millis(STORED_PASS_MS as u64));
-        let error = match futures_util::future::select(Box::pin(self.count_stored(0, true, None)), Box::pin(bound)).await {
-            futures_util::future::Either::Left((Ok(_), _)) => return,
-            futures_util::future::Either::Left((Err(e), _)) => e.message,
-            futures_util::future::Either::Right(_) => {
-                // cut short where it was: its own guard and pause, as a failure's
-                self.counting.set(false);
-                self.stored_retry_ms.set(js::now_ms() + STORED_RETRY_MS);
-                format!("not done in {STORED_PASS_MS} ms")
-            }
-        };
-        console_error!("computer stored: {:?} not counted: {error}", self.meta(MetaKey::Id).ok().flatten());
-    }
-
-    async fn count_stored_once(&self, back_ms: i64, send: bool, limit: Option<u32>) -> CellResult<Stored> {
         let (id, owner) = (self.must(MetaKey::Id)?, self.must(MetaKey::Owner)?);
         let mut stored = self.stored()?;
         // never a row owed's: it is made again the same until it is taken
         if back_ms > 0 && stored.owed_from_ms.is_none() {
             stored.at_ms = stored.at_ms.map(|at| at - back_ms);
-            self.set_stored(&stored)?;
+            self.set_meta(MetaKey::Stored, &stored.text())?;
         }
-        if stored.owed_from_ms.is_none() && js::now_ms() >= stored.due_ms() {
-            stored = self.count_stored_now(&id, stored, limit).await?;
-        }
-        if send {
-            stored = self.send_stored(&id, &owner, stored).await?;
-        }
-        Ok(stored)
-    }
-
-    /// The count itself: its saves', and its disk's as the bucket lists them,
-    /// `STORED_LIST_PAGES` pages at most and for `STORED_LIST_MS` (the
-    /// lever's `limit`: one page of that many objects). A disk with more is
-    /// listed on from there by the next alarms, and counted once the whole
-    /// of it was, only while no life of it runs and none ran since that
-    /// listing began (a life's new objects may sort before its last key):
-    /// else its listing starts over, and while a life runs, one that does
-    /// not fit a pass waits for its sleep. Nothing else writes the count
-    /// meanwhile (`counting`); a wipe refuses the write.
-    async fn count_stored_now(&self, id: &str, mut stored: Stored, limit: Option<u32>) -> CellResult<Stored> {
-        let saves = self.saves()?.stored_bytes();
-        let disk = match (self.disk()?, fpac::disk_prefix(id)) {
-            (Some(_), Some(prefix)) => {
-                let life = self.lifecycle()?;
-                let (generation, asleep) = (life.generation(), life.running().is_none());
-                let (so_far, after) = stored.listing_from(generation, &prefix);
-                let pages = if limit.is_some() { 1 } else { STORED_LIST_PAGES };
-                let (bytes, more) = js::blob_bytes_after(&self.env, js::BLOBS, &prefix, after, pages, limit, js::now_ms() + STORED_LIST_MS).await?;
-                let total = so_far.saturating_add(bytes);
-                // a life began while it listed: what it put may be before any key
-                let quiet = asleep && self.lifecycle()?.generation() == generation;
-                match more {
-                    Some(last) if quiet => {
-                        stored.listed(total, generation, last);
-                        self.set_stored(&stored)?;
-                        return Ok(stored);
-                    }
-                    Some(_) => {
-                        stored.listing = None;
-                        self.set_stored(&stored)?;
-                        return Err(CellError::host("its disk lists past one pass while a life runs: counted once it sleeps"));
-                    }
-                    None if after.is_some() && !quiet => {
-                        stored.listing = None;
-                        self.set_stored(&stored)?;
-                        return Err(CellError::host("a life began while its disk was listed over several alarms: listed again"));
-                    }
-                    None => total,
+        let life = self.lifecycle()?;
+        let count = Count {
+            disk: self.disk()?.and_then(|_| fpac::disk_prefix(&id)),
+            saves_bytes: self.saves()?.stored_bytes(),
+            generation: life.generation(),
+            asleep: life.running().is_none(),
+            pages: if limit.is_some() { 1 } else { STORED_LIST_PAGES },
+            limit,
+        };
+        let (env, sql, counting) = (self.env.clone(), self.sql(), self.counting.clone());
+        counting.set(true);
+        Ok(Box::pin(async move {
+            let _ends = Ends(counting);
+            if send {
+                stored = send_stored(&env, &sql, &id, &owner, stored).await?;
+            }
+            if stored.owed_from_ms.is_none() && js::now_ms() >= stored.due_ms() {
+                stored = count.counted(&env, &sql, stored).await?;
+                if send {
+                    stored = send_stored(&env, &sql, &id, &owner, stored).await?;
                 }
             }
-            _ => 0,
-        };
-        stored.count(js::now_ms(), saves, disk);
-        self.set_stored(&stored)?;
-        Ok(stored)
-    }
-
-    /// Sends the row `stored` owes to `owner`'s ledger, and forgets it once
-    /// the ledger has it, charged now or before, or refused for good (logged:
-    /// a refusal changed nothing there). A ledger that did not answer keeps
-    /// it owed, sent again `STORED_RETRY_MS` later (`stored_due`).
-    async fn send_stored(&self, id: &str, owner: &str, mut stored: Stored) -> CellResult<Stored> {
-        let Some(batch) = stored.owed_batch(id) else { return Ok(stored) };
-        match crate::ledger::ask(&self.env, owner, &batch).await {
-            Ok(metered) if metered.refused.is_empty() => {}
-            Ok(metered) => console_error!("computer stored: {} refused: {:?}", batch.batch, metered.refused.first().map(|r| &r.why)),
-            Err(e) if e.refused.is_some() => console_error!("computer stored: {} refused: {}", batch.batch, e.message),
-            // owed still, sent again once `STORED_RETRY_MS` passed (`count_stored`)
-            Err(e) => return Err(e.into()),
-        }
-        stored.took();
-        self.set_stored(&stored)?;
-        Ok(stored)
+            Ok(stored)
+        }))
     }
 
     /// The hosts the swap intercepts that need no round trip: every
@@ -4140,7 +4192,7 @@ impl ComputerCell {
                         // never under a count under way, which writes its own after it
                         if let Some(ms) = b.ms.filter(|_| stored.owed_from_ms.is_none() && !self.counting.get()) {
                             stored.at_ms = stored.at_ms.map(|at| at - i64::from(ms));
-                            self.set_stored(&stored)?;
+                            self.set_meta(MetaKey::Stored, &stored.text())?;
                         }
                         self.stored_retry_ms.set(0);
                         self.alarm_by(js::now_ms()).await?;

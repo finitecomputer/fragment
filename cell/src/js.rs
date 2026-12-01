@@ -679,32 +679,35 @@ pub async fn blob_list(env: &Env, bucket: &str, prefix: &str) -> CellResult<(Vec
 /// The bytes `bucket` (a binding's name) holds under `prefix`, as R2 lists
 /// them in key order after the key `after` (from the first, with none), at
 /// most `pages` pages of at most `limit` objects each (R2's own, 1000,
-/// with none), and no page begun at or past `until_ms` (one page at least):
-/// how many, and the last key listed when more are left past it, which a
-/// next listing goes on after. A computer's disk is counted so for its
-/// owner's ledger (computer.rs `count_stored`).
+/// with none), and none after `until_ms`: a page that has not answered by
+/// then is given up, and what the pages before it listed is answered (none
+/// before it: an error). How many, and the last key listed when more are
+/// left past it, which a next listing goes on after. A computer's disk is
+/// counted so for its owner's ledger (computer.rs `Count`).
 pub async fn blob_bytes_after(env: &Env, bucket: &str, prefix: &str, after: Option<&str>, pages: usize, limit: Option<u32>, until_ms: i64) -> CellResult<(u64, Option<String>)> {
     assert!(prefix.ends_with('/') && pages > 0 && after.is_none_or(|a| a.starts_with(prefix)), "a prefix of its own, a key under it, a bounded number of pages");
     let bucket = env.bucket(bucket)?;
     let (mut bytes, mut after) = (0u64, after.map(str::to_string));
-    for _ in 0..pages {
+    for page in 0..pages {
         let mut listing = bucket.list().prefix(prefix);
-        if let Some(a) = after.take() {
+        if let Some(a) = after.clone() {
             listing = listing.start_after(a);
         }
         if let Some(l) = limit {
             listing = listing.limit(l);
         }
-        let listed = listing.execute().await?;
+        let left = u64::try_from(until_ms - now_ms()).unwrap_or(0);
+        let listed = match futures_util::future::select(Box::pin(listing.execute()), Box::pin(worker::Delay::from(std::time::Duration::from_millis(left)))).await {
+            futures_util::future::Either::Left((listed, _)) => listed?,
+            futures_util::future::Either::Right(_) if page > 0 => break,
+            futures_util::future::Either::Right(_) => return Err(CellError::host(format!("R2 listed no page of {prefix} in time"))),
+        };
         let objects = listed.objects();
         bytes = objects.iter().map(|o| o.size()).fold(bytes, u64::saturating_add);
         if !listed.truncated() {
             return Ok((bytes, None));
         }
         after = Some(objects.last().map(|o| o.key()).ok_or_else(|| CellError::host("R2 listed an empty page with more after it"))?);
-        if now_ms() >= until_ms {
-            break;
-        }
     }
     Ok((bytes, after))
 }

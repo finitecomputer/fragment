@@ -22,12 +22,15 @@
 //! new objects can sort before that key: Codex on #1597), the life it began
 //! after the one it goes on after; else it starts over.
 //!
-//! A count runs in an alarm of its own, after its lifecycle's events, and
-//! only when its lifecycle's next alarm is a whole pass away
-//! (`next_alarm`, `may_count`): it never holds a wake or a sleep's step up.
+//! A count is a task of its own, never its alarm's handler (the cell's
+//! `count_stored_later`): nothing its lifecycle wants waits on it.
+//!
+//! A count over more than a day (a computer nothing reached for days, a
+//! listing that waited for its disk's sleep) is charged as one row a day of
+//! it (`owed_batch`), each within what a ledger row holds.
 
-use crate::computer::limits::{STORED_EVERY_MS, STORED_PASS_MS};
-use crate::ledger::{Meter, MeterRow};
+use crate::computer::limits::STORED_EVERY_MS;
+use crate::ledger::{Meter, MeterRow, BATCH_ROWS_MAX};
 use crate::price::{StorageClass, Usage};
 
 const HOUR_MS: u128 = 3_600_000;
@@ -63,26 +66,6 @@ pub struct Listing {
     pub bytes: u64,
     pub generation: u64,
     pub after: String,
-}
-
-/// When a computer's alarm next fires, from its lifecycle's next alarm
-/// (`lifecycle`) and its next count (`count`), each none when nothing is
-/// due: the count's, when a whole pass fits before the lifecycle's; else
-/// the lifecycle's, after which the count's is weighed again. So a count
-/// never holds a lifecycle alarm up, and is never armed in a window it may
-/// not use (`may_count`), which would only spin its alarm.
-pub fn next_alarm(lifecycle: Option<i64>, count: Option<i64>) -> Option<i64> {
-    match (lifecycle, count) {
-        (Some(l), Some(c)) if c.saturating_add(STORED_PASS_MS) <= l => Some(c),
-        (Some(l), _) => Some(l),
-        (None, c) => c,
-    }
-}
-
-/// Whether an alarm at `now_ms` may count what it keeps, its lifecycle's
-/// next alarm `lifecycle`: when that is a whole pass off, or none.
-pub fn may_count(lifecycle: Option<i64>, now_ms: i64) -> bool {
-    lifecycle.is_none_or(|l| now_ms.saturating_add(STORED_PASS_MS) <= l)
 }
 
 impl Stored {
@@ -163,19 +146,33 @@ impl Stored {
         owed_from_ms.is_some()
     }
 
-    /// The batch that sends the row owed by computer `computer`: one row,
-    /// named as it is, the same each time it is made.
+    /// The batch that sends what computer `computer` owes, named as its
+    /// first row: a row a day of the count's time (`STORED_EVERY_MS`, the
+    /// last part a day or less), each under the time it starts and at the
+    /// count's time, so a long count stays within what a ledger row holds;
+    /// the same each time it is made. Past `BATCH_ROWS_MAX` days, its last
+    /// that many.
     pub fn owed_batch(&self, computer: &str) -> Option<Meter> {
         let (from_ms, to_ms) = (self.owed_from_ms?, self.at_ms?);
-        let row = MeterRow {
-            reference: format!("stored:{computer}:{from_ms}"),
-            usage: Usage::Storage { class: StorageClass::R2, byte_hours: byte_hours(from_ms, to_ms, self.saves_bytes.saturating_add(self.disk_bytes)) },
-            fragment: None,
-            agent: None,
-            computer: Some(computer.to_string()),
-            at_ms: to_ms,
-        };
-        Some(Meter { batch: row.reference.clone(), rows: vec![row] })
+        let bytes = self.saves_bytes.saturating_add(self.disk_bytes);
+        let days = usize::try_from((to_ms - from_ms + STORED_EVERY_MS - 1) / STORED_EVERY_MS).unwrap_or(usize::MAX);
+        let first = from_ms.max(to_ms - STORED_EVERY_MS * BATCH_ROWS_MAX as i64);
+        // bounded: BATCH_ROWS_MAX rows
+        let rows: Vec<MeterRow> = (0..days.min(BATCH_ROWS_MAX) as i64)
+            .map(|k| first + k * STORED_EVERY_MS)
+            .take_while(|start| *start < to_ms)
+            .map(|start| MeterRow {
+                reference: format!("stored:{computer}:{start}"),
+                usage: Usage::Storage { class: StorageClass::R2, byte_hours: byte_hours(start, (start + STORED_EVERY_MS).min(to_ms), bytes) },
+                fragment: None,
+                agent: None,
+                computer: Some(computer.to_string()),
+                at_ms: to_ms,
+            })
+            .filter(|r| !matches!(r.usage, Usage::Storage { byte_hours: 0, .. }))
+            .collect();
+        let batch = rows.first()?.reference.clone();
+        Some(Meter { batch, rows })
     }
 
     /// The owner's ledger has the row owed (charged now, before, or refused
@@ -212,11 +209,9 @@ mod tests {
         (l, s)
     }
 
+    /// A batch's byte-hours, every row's.
     fn hours(m: &Meter) -> u64 {
-        match m.rows[0].usage {
-            Usage::Storage { byte_hours, .. } => byte_hours,
-            _ => panic!("a storage row"),
-        }
+        m.rows.iter().map(|r| if let Usage::Storage { byte_hours, .. } = r.usage { byte_hours } else { panic!("a storage row") }).sum()
     }
 
     /// Goal: a computer's saves and disk are charged their byte-hours since
@@ -296,7 +291,7 @@ mod tests {
         s.count(T + 2 * DAY + 3_600_000, GB, 0);
         let made = s.owed_batch(C).unwrap();
         assert_eq!(cut.owed_batch(C).unwrap().rows[0].reference, made.rows[0].reference, "the same start names it");
-        assert_eq!(l.meter(&mut st, &made, T + 2 * DAY + 3_600_000, &book).unwrap().rows_new, 1);
+        assert_eq!(l.meter(&mut st, &made, T + 2 * DAY + 3_600_000, &book).unwrap().rows_new, 2, "a day and an hour: a row a day");
         assert_eq!(hours(&first) + hours(&made), GB * 49, "49 hours of a GB: once each");
     }
 
@@ -341,26 +336,40 @@ mod tests {
         assert_eq!((back.at_ms, back.listing), (Some(T), None));
     }
 
-    /// Goal (Codex on #1597, round 2): a count never holds a lifecycle alarm
-    /// up. Its alarm is its own only when a whole pass fits before the
-    /// lifecycle's next; else the lifecycle's comes first, and the count is
-    /// weighed after it. Never an alarm the count may not use (it would
-    /// spin): whenever the count's is chosen, it may count then. Method:
-    /// each order of the two, and the edges of a pass.
+    /// Goal (Codex on #1597): a count over many days (a computer nothing
+    /// reached for weeks, a big disk whose count waited for its sleep) is
+    /// charged whole, as a row a day, each within what a ledger row holds,
+    /// where one row would pass the ledger's quantity limit and be refused,
+    /// the time lost. The rows are the same each time the batch is made;
+    /// the last part is a day or less; past `BATCH_ROWS_MAX` days, the last
+    /// that many. Method: 1 TB for 42 days and a half, on one ledger.
     #[test]
-    fn a_count_never_holds_a_lifecycle_alarm_up() {
-        let pass = STORED_PASS_MS;
-        assert_eq!(next_alarm(None, None), None);
-        assert_eq!(next_alarm(Some(T), None), Some(T));
-        assert_eq!(next_alarm(None, Some(T)), Some(T));
-        assert_eq!(next_alarm(Some(T + pass), Some(T)), Some(T), "a whole pass fits first");
-        assert_eq!(next_alarm(Some(T + pass - 1), Some(T)), Some(T + pass - 1), "it doesn't: the lifecycle's first");
-        assert_eq!(next_alarm(Some(T), Some(T + DAY)), Some(T));
-        assert!(may_count(None, T) && may_count(Some(T + pass), T) && !may_count(Some(T + pass - 1), T) && !may_count(Some(T), T));
-        for (l, c) in [(Some(T + pass), Some(T)), (None, Some(T)), (Some(T + 3 * pass), Some(T + pass))] {
-            let at = next_alarm(l, c).unwrap();
-            assert!(at != c.unwrap() || may_count(l, at), "the count's own alarm is one it may count in: {l:?} {c:?}");
-        }
+    fn a_long_count_is_a_row_a_day() {
+        let tb = 1_000 * GB;
+        let mut s = Stored::default();
+        s.count(T, 0, 0);
+        let to = T + 42 * DAY + DAY / 2;
+        assert!(s.count(to, 0, tb));
+        let one = byte_hours(T, to, tb);
+        assert!(one > crate::price::QUANTITY_MAX, "one row would pass the ledger's limit: {one}");
+        let batch = s.owed_batch(C).unwrap();
+        assert_eq!((batch.rows.len(), batch.batch.as_str()), (43, batch.rows[0].reference.as_str()));
+        assert_eq!(batch.rows[0].reference, format!("stored:{C}:{T}"));
+        assert_eq!(batch.rows[42].reference, format!("stored:{C}:{}", T + 42 * DAY));
+        assert!(batch.rows.iter().all(|r| r.at_ms == to && r.usage.validate().is_ok()));
+        let total: u64 = batch.rows.iter().map(|r| if let Usage::Storage { byte_hours, .. } = r.usage { byte_hours } else { 0 }).sum();
+        assert_eq!((total, hours(&Meter { batch: String::new(), rows: vec![batch.rows[42].clone()] })), (one, tb * 12), "every hour once, the last half a day");
+        assert_eq!(hours(&batch), one);
+        assert_eq!(s.owed_batch(C), Some(batch.clone()), "the same each time");
+        let (mut l, mut st) = ledger();
+        let charged = l.meter(&mut st, &batch, to, &PriceBook::defaults()).expect("charged");
+        assert_eq!((charged.rows_new, charged.refused.len()), (43, 0));
+        // past BATCH_ROWS_MAX days: its last that many
+        let mut old = Stored::default();
+        old.count(T, 0, 0);
+        old.count(T + 1_500 * DAY, GB, 0);
+        let rows = old.owed_batch(C).unwrap().rows;
+        assert_eq!((rows.len(), rows[0].reference.clone()), (BATCH_ROWS_MAX, format!("stored:{C}:{}", T + 500 * DAY)));
     }
 
     /// A count reads back whole, a row owed and a listing included, in one

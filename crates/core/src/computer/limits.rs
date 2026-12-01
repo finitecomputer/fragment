@@ -37,10 +37,8 @@ pub const METER_EVERY_MS: i64 = 5 * 60_000;
 /// counted this often, asleep or awake (`Stored`): daily, as a fragment's
 /// storage is.
 pub const STORED_EVERY_MS: i64 = 24 * 3_600_000;
-/// An alarm's count of what it keeps, its listing and its row's send, ends
-/// within this, or is given up and tried again: one of an alarm's other
-/// events, after its lifecycle's, and only when its lifecycle's next alarm
-/// is at least this far off (`stored::next_alarm`), so it never holds one up.
+/// A count of what it keeps, its listing and its row's send (a task of its
+/// own, beside its alarm), ends within this, or is given up and tried again.
 pub const STORED_PASS_MS: i64 = 30_000;
 /// Its listing stops this long into a pass, its progress kept (a disk listed
 /// over several alarms), leaving the pass the rest for its row's send.

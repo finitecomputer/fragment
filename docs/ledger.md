@@ -115,10 +115,10 @@ the answer for the count as for any write.
 **A computer's storage** (FIN-783; Paul, 2026-12-01: priced as
 fragment storage is, R2's list price and the margin, one rule). Its
 Durable Object counts what it keeps in the platform's bucket once a day
-(`STORED_EVERY_MS`), asleep or awake, from its alarm, after its
-lifecycle's events, within `STORED_PASS_MS`, and only when its
-lifecycle's next alarm is a whole pass off, so it never holds a wake or a
-sleep's step up: its saves' archives, set aside or not, as their records
+(`STORED_EVERY_MS`), asleep or awake, from its alarm, as a task of its
+own within `STORED_PASS_MS`, so nothing its lifecycle wants (a restart's
+start, a wake owed after a sleep) waits on its listing or its ledger's
+answer: its saves' archives, set aside or not, as their records
 say their sizes, and its disk's objects, as the bucket lists them
 (`STORED_LIST_PAGES` pages and `STORED_LIST_MS` an alarm; a disk with
 more is listed on by the next alarms from the last key listed, and
@@ -126,8 +126,9 @@ counted once the whole of it was, only while no life of it runs and none
 ran since that listing began, since a life's new objects may sort before
 its last key: else it is listed again, and one that does not fit a pass
 while a life runs is counted once it sleeps). It charges those bytes for the hours
-since its last count, `storage` of class `r2`, one row a count under that
-count's start (`fragment_core::computer::Stored`). The row is kept with
+since its last count, `storage` of class `r2`, a row a day of that time,
+each under the time it starts (`fragment_core::computer::Stored`: one
+row for a daily count; a count over weeks stays within what a row holds). The row is kept with
 the count, in the one write that moves the count on, and sent until its
 owner's ledger has it: a count cut before that write is made again from
 the same start, and a row sent again is the same row, so each hour is
