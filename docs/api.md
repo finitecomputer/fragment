@@ -960,9 +960,9 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 | `POST /api/f/{name}/replay` | editor | `{run}` → `{ok, run, attempt}`: a `held` or `blocked` run again |
 | `POST /api/f/{name}/pause` | editor | `{op, paused}` → `{ok, op, paused}`: its triggers stop or start; calls are never paused |
 | `GET /api/f/{name}/triggers` | viewer | → `{triggers: [{cron \| channel \| files \| installed, run, from?, kinds?, paused, said?, nextAt?}], paused}`: a cron one says its schedule in words (`said`, as a `Schedule`'s) |
-| `GET /api/f/{name}/schedules` | viewer | → `{schedules: [Schedule]}`, oldest first (Scheduled records) |
+| `GET /api/f/{name}/schedules` | viewer | → `{schedules: [Schedule]}`, oldest first, each one whose channel the asker may read (Scheduled records) |
 | `POST /api/f/{name}/schedules` | editor holding the channel's post role | `{cron, channel, record}` → `{schedule, replayed}`; a `record` with `relayed`, or that answers a question, 403; past the overdraft 402 |
-| `PUT /api/f/{name}/schedules/{id}` | editor | `{paused}` → `{schedule}`; a resume past the overdraft 402 |
+| `PUT /api/f/{name}/schedules/{id}` | editor | `{paused}` → `{schedule}`; a resume past the overdraft 402; one whose channel the asker may not read 404 |
 | `DELETE /api/f/{name}/schedules/{id}` | editor | → `{ok, removed}`; none 404 |
 | `GET /api/f/{name}/database?table=&offset=` | the owner (never an agent) | its app's database, for an export (`__dump`, cell/platform.mjs). No `table`: `{schema: [{type, name, table, sql}], tables}`, the platform's own tables left out. A `table`: `{table, offset, rows, next}`, at most 1000 rows and about 4 MiB from `offset`, each a JSON object (a blob `{"$base64"}`); not in the schema 404. No app code: 404 `no_code` |
 | `POST /api/f/{name}/inbox` | the inbox token, or the secret its code's `inbox` names (Apps) | the token in `x-fragment-inbox-token` or `?t=`, or, when its code names an inbox, its secret in its header or its HMAC signature (and no token: 403 otherwise, saying why a signature is refused); JSON `{source?, payload}` (any other JSON, or text, is the payload), at most 64 KiB → `{ok, seq, runs}`, or its `answer` query's. Bad token 403; `INBOX_PENDING_MAX` pending 429 |
@@ -1343,8 +1343,15 @@ does not ship is never answered from its repo (Serving).
   blessed template's changed release, at the fragment's next request; its
   input `{ref: "live", commit, code}`); `{"woke": true, "run": op}` (at
   most once per activation of the fragment's object, at the first request
-  of it a person or an agent makes: signed, or a page's session; never an
-  alarm, the platform's own calls, or an anonymous visitor; and only when
+  of it a person or an agent makes: signed, or a page's session, by
+  someone the fragment answers at its floor for reading (a member, a
+  person whose agent is one, or anyone signed on a public fragment; never
+  by the share link alone: `fragment_core::permit::wakes`), so a stranger
+  to a members-only or link fragment starts nothing. That is the
+  fragment's floor, not each route's check: a route that needs more can
+  refuse the request that woke it (a signed nonmember's `status` on a
+  public fragment is 403, its wake already started). Never an alarm, the
+  platform's own calls, or an anonymous visitor; and only when
   there is something to catch up: `main` moved since the operation's last
   triggered run started, or that run did not succeed, with none queued or
   running; its input `{}`, its run's `via` `woke`).
@@ -2112,7 +2119,11 @@ routine is one, on its own agent fragment's `tasks` (decision 38).
   acts for them (Who asked: mandates). One made before has none: its
   maker (`created_by`) is its asker.
 - Viewers list them; editors add, pause, resume and remove them (an agent
-  on its own fragment is its editor: no special case).
+  on its own fragment is its editor: no special case). A schedule holds
+  the record it appends, so it is shown, listed or answered by a pause or
+  resume, only to a role that may read its channel; one on a channel no
+  longer declared, to the owner alone (`fragment_core::schedule::shown`).
+  To anyone else it is not there (a pause or resume: 404).
 - **Bounds** (`fragment_core::schedule`), each a typed refusal: `cron` five
   fields read as triggers' are (weekdays by name too), at most every
   `RECORD_SCHEDULE_EVERY_MIN_MINUTES` (each fire wakes and costs its owner;
