@@ -36,7 +36,7 @@ const JWT_TTL_MAX_S: i64 = 900;
 const CODESTORAGE_SCOPES: [&str; 4] = ["git:read", "git:write", "repo:write", "org:read"];
 /// A WorkOS call's deadline, its answer read whole, and how much of it is
 /// read (its answers are a user, a token, or a link: a few KiB).
-const VENDOR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const VENDOR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const VENDOR_ANSWER_MAX_BYTES: usize = 64 * 1024;
 /// A glance's query to Workers Observability: its deadline (the queries run
 /// together, so the page waits about this at most), and its answer read

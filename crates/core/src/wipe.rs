@@ -28,6 +28,16 @@ pub const NAMES_SHOWN_MAX: usize = 50;
 /// until the wipe is done.
 pub const CALL_BUDGET_MS: i64 = 20_000;
 
+/// How long the CLI waits for a call's answer: its budget, then the one
+/// unit a step begun by the deadline may take. The longest is a call's
+/// first account at the `connections` step, which begins however slowly
+/// Pipes listed (`wipe_connections::end_account`): a list, a vend and a
+/// revoke, each within the vendor's 30 s, with the registry's asks
+/// between (the cell asserts it covers them). A client that lets go
+/// sooner cuts the call's work, and a slow vendor would keep every call
+/// from moving the wipe on.
+pub const CALL_ANSWER_MS: i64 = CALL_BUDGET_MS + 120_000;
+
 /// Fragments one call ends or leaves at most (the rest are the next call's).
 pub const FRAGMENTS_PER_CALL: usize = 64;
 

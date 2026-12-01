@@ -87,6 +87,10 @@ async fn operator(env: &Env, cfg: &Config, req: &Request, url: &Url, body: &[u8]
     }
 }
 
+// the CLI waits for a call that began its `connections` step by the
+// deadline, then listed, vended and revoked, each within the vendor's time
+const _: () = assert!(rules::CALL_ANSWER_MS >= rules::CALL_BUDGET_MS + 3 * crate::keys::VENDOR_TIMEOUT.as_millis() as i64, "the CLI waits out a wipe call's longest unit");
+
 /// `/api/people/{person}/wipe`.
 pub(crate) async fn route(mut req: Request, env: &Env, cfg: &Config, url: &Url, person: &str) -> CellResult<Response> {
     let body = read_body(&mut req, limits::BODY_MAX_BYTES).await?;
