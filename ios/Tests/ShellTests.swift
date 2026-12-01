@@ -1,9 +1,11 @@
 import Foundation
 import Observation
 import UIKit
+import WebKit
 import ImageIO
 import UniformTypeIdentifiers
 import Synchronization
+import SwiftUI
 import Testing
 @testable import Fragment
 
@@ -448,24 +450,62 @@ struct ShellTests {
         #expect(try route("mailto:someone@example.com", clicked: true) == .leave)
     }
 
-    /// An address leaving the sheet goes to the system as Safari would send
-    /// it: the web always (a script's navigation too, as a checkout's
-    /// redirect), and any other scheme (`mailto:`, `tel:`, `sms:`, an app's
-    /// own links) only from a link a person tapped.
-    @Test func aSheetHandsTheWebAndATappedLinkToTheSystem() throws {
-        func handed(_ raw: String, tapped: Bool) throws -> Bool {
-            WebLinks.handsToSystem(try #require(URL(string: raw)), tapped: tapped)
+    /// An address leaving the sheet that opens another app names it for
+    /// "Open in …?": Apple's own apps by name, any other by its scheme. The
+    /// web names none: it leaves unasked.
+    @Test func aSheetNamesTheAppAnAddressOpens() throws {
+        func opener(_ raw: String) throws -> String? { WebLinks.opener(try #require(URL(string: raw))) }
+        for raw in ["https://example.com/", "http://example.com/", "HTTPS://example.com/"] { #expect(try opener(raw) == nil, "\(raw) asks nothing") }
+        for (raw, app) in [("tel:+15555550100", "Phone"), ("SMS:+15555550100", "Messages"), ("mailto:someone@example.com", "Mail"),
+                           ("facetime:someone@example.com", "FaceTime"), ("maps://?q=x", "Maps"),
+                           ("itms-apps://apps.apple.com/app/id1", "App Store"), ("someapp://do/thing", "\u{201C}someapp\u{201D}")] {
+            #expect(try opener(raw) == app)
         }
-        for tapped in [true, false] {
-            #expect(try handed("https://example.com/", tapped: tapped))
-            #expect(try handed("http://example.com/", tapped: tapped))
-            #expect(try handed("HTTPS://example.com/", tapped: tapped), "a scheme is case-insensitive")
+    }
+
+    /// A page's way to another app opens it only once its person says so,
+    /// in a real web view: a script's `click()` on a link (WebKit reports it
+    /// as a tap), a new window's link, `window.open` and a script's own
+    /// navigation are each asked, and only a yes hands the address on. The
+    /// web leaves unasked, a script's redirect too (FIN-681).
+    @Test func aSheetsPageOpensAnotherAppOnlyOnceItsPersonSays() async throws {
+        let fragment = try #require(URL(string: "http://notes.fragment.localhost:8790/"))
+        @MainActor final class Seen { var asked: [String] = []; var opened: [String] = [] }
+        /// What a page of the fragment running `script` asks and hands on,
+        /// its person answering `yes`, once `events` have come (or 20 s: a
+        /// test run's first web view starts its web process cold).
+        func run(_ script: String, yes: Bool = false, events: Int = 1) async throws -> Seen {
+            let seen = Seen()
+            let coordinator = WebContent.Coordinator(origin: fragment, platform: try #require(URL(string: "http://127.0.0.1:8790")),
+                                                     page: WebPage(), openLink: { _ in false }, loading: .constant(true), error: .constant(nil))
+            coordinator.lets = { _, url in seen.asked.append(url.absoluteString); return yes }
+            coordinator.handOff = { seen.opened.append($0.absoluteString) }
+            let configuration = WKWebViewConfiguration()
+            // a new window without a tap, which iOS would otherwise block before the sheet sees it
+            configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
+            let web = WKWebView(frame: .zero, configuration: configuration)
+            web.navigationDelegate = coordinator; web.uiDelegate = coordinator
+            web.loadHTMLString("""
+                <!doctype html><a id="call" href="tel:+15555550100">Call</a>
+                <a id="text" target="_blank" href="sms:+15555550100">Text</a><script>\(script)</script>
+                """, baseURL: fragment)
+            for _ in 0..<400 where seen.asked.count + seen.opened.count < events { try await Task.sleep(for: .milliseconds(50)) }
+            withExtendedLifetime((web, coordinator)) {}
+            return seen
         }
-        for raw in ["mailto:someone@example.com", "tel:+15555550100", "sms:+15555550100", "facetime:someone@example.com",
-                    "itms-apps://apps.apple.com/app/id1", "maps://?q=x", "someapp://do/thing"] {
-            #expect(try handed(raw, tapped: true), "a tapped \(raw) opens")
-            #expect(try !handed(raw, tapped: false), "a page alone opens no \(raw)")
-        }
+        // what is asked, and what is handed on: a script's click, its person saying No, then Open
+        let clicked = try await run(#"document.getElementById("call").click()"#)
+        #expect([clicked.asked, clicked.opened] == [["tel:+15555550100"], []], "a script's click is asked, and No opens nothing")
+        let allowed = try await run(#"document.getElementById("call").click()"#, yes: true, events: 2)
+        #expect([allowed.asked, allowed.opened] == [["tel:+15555550100"], ["tel:+15555550100"]], "Open hands it on")
+        let window = try await run(#"document.getElementById("text").click()"#)
+        #expect([window.asked, window.opened] == [["sms:+15555550100"], []], "a new window's link is asked")
+        let opened = try await run(#"window.open("someapp://do/thing")"#)
+        #expect([opened.asked, opened.opened] == [["someapp://do/thing"], []], "window.open is asked")
+        let navigated = try await run(#"location.href = "mailto:someone@example.com""#)
+        #expect([navigated.asked, navigated.opened] == [["mailto:someone@example.com"], []], "a script's navigation is asked")
+        let web = try await run(#"location.href = "https://example.com/paid""#)
+        #expect([web.asked, web.opened] == [[], ["https://example.com/paid"]], "the web leaves unasked")
     }
 
     /// A message's links are the URLs its words link, as drawn: Markdown

@@ -72,14 +72,27 @@ enum WebLinks {
         return .leave
     }
 
-    /// Whether an address leaving the sheet goes to the system at all, as
-    /// Safari would send it: the web always, to the browser (a script's
-    /// navigation too: a checkout or sign-in redirects there), and any other
-    /// scheme (`mailto:`, `tel:`, `sms:`, an app's own links) only from a
-    /// link a person tapped. A page alone opens no other app.
-    static func handsToSystem(_ url: URL, tapped: Bool) -> Bool {
-        tapped || ["http", "https"].contains(url.scheme?.lowercased())
+    /// The app an address leaving the sheet opens, named as the person is
+    /// asked "Open in …?" before it goes: any scheme but the web's
+    /// (`mailto:`, `tel:`, `sms:`, an app's own links), tapped or not, as a
+    /// page can fake a tap (WebKit reports a script's `click()` as a link
+    /// activated). Apple's own apps by name, any other by its scheme. Nil
+    /// for the web, which leaves for the browser unasked, a script's
+    /// navigation too (a checkout or sign-in redirects there).
+    static func opener(_ url: URL) -> String? {
+        switch url.scheme?.lowercased() {
+        case "http", "https": nil
+        case "tel": "Phone"
+        case "sms": "Messages"
+        case "mailto": "Mail"
+        case "facetime", "facetime-audio": "FaceTime"
+        case "maps": "Maps"
+        case "itms-apps", "itms-appss": "App Store"
+        case let scheme: "“\(scheme ?? "")”"
+        }
     }
+    /// The longest address the question shows; a longer one is cut short.
+    static let shownAddress = 300
 
     /// The address of `page` that may be shared: this fragment's page alone,
     /// with nothing that is the person's. No query and no hash (a session
@@ -171,7 +184,7 @@ struct FragmentWebSheet: View {
     }
 }
 
-private struct WebContent: UIViewRepresentable {
+struct WebContent: UIViewRepresentable {
     let url: URL
     let platform: URL
     let page: WebPage
@@ -207,6 +220,13 @@ private struct WebContent: UIViewRepresentable {
         @Binding var loading: Bool
         @Binding var error: String?
         private var watching: NSKeyValueObservation?
+        /// Where an address leaving the sheet goes, and whether its person
+        /// lets one out that opens another app: the system and an alert, or
+        /// a test's own (`ShellTests`).
+        var handOff: @MainActor (URL) -> Void = { UIApplication.shared.open($0) }
+        var lets: @MainActor (WKWebView, URL) async -> Bool = { web, url in await Coordinator.asksToOpen(web, url) }
+        /// One question at a time: a page asking again while one shows is not asked.
+        private var asking = false
         init(origin: URL, platform: URL, page: WebPage, openLink: @escaping (URL) -> Bool, loading: Binding<Bool>, error: Binding<String?>) {
             self.origin = origin; self.platform = platform; self.page = page; self.openLink = openLink
             _loading = loading; _error = error
@@ -249,7 +269,7 @@ private struct WebContent: UIViewRepresentable {
             case .signedOut, .leave:
                 // another site framed in a page stays out, as before; a page of
                 // its own, or a click, leaves the sheet as a person would expect
-                if main || clicked { leave(url, tapped: clicked) }
+                if main || clicked { leave(url, from: webView) }
             }
             return .cancel
         }
@@ -258,42 +278,60 @@ private struct WebContent: UIViewRepresentable {
                      for action: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
             guard let url = action.request.url else { return nil }
             if WebLinks.route(url, fragment: origin, platform: platform, clicked: true) == .stay { webView.load(URLRequest(url: url)) }
-            else { leave(url, tapped: action.navigationType == .linkActivated) }
+            else { leave(url, from: webView) }
             return nil
         }
         // A page's alert, confirm and prompt are the app's own alerts: a page
         // that asks before it acts (a document's Delete) acts once its person says.
         func webView(_ webView: WKWebView, runJavaScriptAlertPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo) async {
-            _ = await ask(webView, message, from: frame, cancel: false)
+            _ = await Self.ask(webView, title: frame.securityOrigin.host, message, cancel: false)
         }
         func webView(_ webView: WKWebView, runJavaScriptConfirmPanelWithMessage message: String, initiatedByFrame frame: WKFrameInfo) async -> Bool {
-            await ask(webView, message, from: frame, cancel: true).ok
+            await Self.ask(webView, title: frame.securityOrigin.host, message, cancel: true).ok
         }
         func webView(_ webView: WKWebView, runJavaScriptTextInputPanelWithPrompt prompt: String, defaultText: String?,
                      initiatedByFrame frame: WKFrameInfo) async -> String? {
-            let answer = await ask(webView, prompt, from: frame, cancel: true, field: defaultText ?? "")
+            let answer = await Self.ask(webView, title: frame.securityOrigin.host, prompt, cancel: true, field: defaultText ?? "")
             return answer.ok ? answer.text : nil
         }
-        /// An alert over the sheet, titled by the page's host; it always
+        /// An alert over the sheet, a page's titled by its host; it always
         /// answers (a page waits on it): with no window to show in, as dismissed.
-        private func ask(_ web: WKWebView, _ message: String, from frame: WKFrameInfo, cancel: Bool, field: String? = nil) async -> (ok: Bool, text: String?) {
+        private static func ask(_ web: WKWebView, title: String?, _ message: String, ok: String = "OK", cancel: Bool,
+                                field: String? = nil) async -> (ok: Bool, text: String?) {
             guard var top = web.window?.rootViewController else { return (false, nil) }
             while let shown = top.presentedViewController, !shown.isBeingDismissed { top = shown }
             return await withCheckedContinuation { reply in
-                let alert = UIAlertController(title: frame.securityOrigin.host, message: message, preferredStyle: .alert)
+                let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
                 if let field { alert.addTextField { $0.text = field } }
                 if cancel { alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in reply.resume(returning: (false, nil)) }) }
-                alert.addAction(UIAlertAction(title: "OK", style: .default) { [weak alert] _ in reply.resume(returning: (true, alert?.textFields?.first?.text)) })
+                alert.addAction(UIAlertAction(title: ok, style: .default) { [weak alert] _ in reply.resume(returning: (true, alert?.textFields?.first?.text)) })
                 top.present(alert, animated: true)
             }
         }
+        /// "Open in Phone?" of an address that opens another app, the
+        /// address shown as it is (percent-encoded, so nothing in it reads as
+        /// the app's words), cut short past `WebLinks.shownAddress`. The web
+        /// needs no asking.
+        static func asksToOpen(_ web: WKWebView, _ url: URL) async -> Bool {
+            guard let app = WebLinks.opener(url) else { return true }
+            let address = url.absoluteString
+            let shown = address.count > WebLinks.shownAddress ? String(address.prefix(WebLinks.shownAddress)) + "…" : address
+            return await ask(web, title: "Open in \(app)?", shown, ok: "Open", cancel: true).ok
+        }
         /// Out of the sheet: a fragment of the person's opens in the app, any
-        /// other web address in the system's own browser, and a tapped link
-        /// of another scheme in its app (`WebLinks.handsToSystem`).
-        private func leave(_ url: URL, tapped: Bool) {
-            if ["http", "https"].contains(url.scheme?.lowercased()), openLink(url) { return }
-            guard WebLinks.handsToSystem(url, tapped: tapped) else { return }
-            UIApplication.shared.open(url)
+        /// other web address in the system's own browser, and another scheme
+        /// in its app once the person says so (`WebLinks.opener`).
+        private func leave(_ url: URL, from web: WKWebView) {
+            guard WebLinks.opener(url) != nil else {
+                if !openLink(url) { handOff(url) }
+                return
+            }
+            guard !asking else { return }
+            asking = true
+            Task {
+                if await lets(web, url) { handOff(url) }
+                asking = false
+            }
         }
     }
 }

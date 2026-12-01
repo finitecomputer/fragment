@@ -130,8 +130,9 @@ new redemption. It holds that fragment's pages alone (`WebLinks`): a link, a new
 window or a script's navigation to another address leaves it, a fragment of the
 person's opening in the app as a chat's link opens one (its own redemption) and
 any other web address in the system's browser. Another scheme (`mailto:`, `tel:`,
-`sms:`, an app's own links) goes to its app only from a link a person tapped, as in
-Safari; a page's script alone opens no other app (`WebLinks.handsToSystem`).
+`sms:`, an app's own links) goes to its app only once the person says so: "Open in
+Phone?", naming the app (`WebLinks.opener`) and showing the address, tapped or not,
+as WebKit reports a script's click as a tap. One question shows at a time.
 The platform's own page, where a page whose
 sign-in ended is sent, is said so, and Try again asks for a new redemption.
 Reload reloads the page it is at, never the spent redemption. Share gives that
