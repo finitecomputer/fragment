@@ -9,6 +9,8 @@
 //! only they say where its value goes: with a value, or keeping the one it
 //! holds where that value means the same (`kept`).
 
+use std::collections::BTreeMap;
+
 use fragment_proto::vault::{AppUse, Place, PutSecret};
 
 use crate::catalog::{self, Catalog, Half, Placement};
@@ -258,6 +260,42 @@ pub fn lend(held: &[AppUse], place: &Place, app: &str, key: &str) -> Result<Vec<
     self::apps(&apps, &placing)
 }
 
+/// How a life may use a secret granted to its fragment's name (FIN-678;
+/// Paul, 2026-12-01: what is bound to a fragment or agent is bound to its
+/// life, its npub, not its name). The name is its person's word for it;
+/// the life is who uses it, as a membership names an identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifeUse {
+    /// The life it was granted in.
+    Its,
+    /// Granted before lives were kept: bound to this life, the first that
+    /// uses it, as it does.
+    Binds,
+    /// Another life of the name (one made again since), or a name no
+    /// fragment held as it was granted: none until its person sets it again.
+    Not,
+}
+
+/// How `life` (an agent's identity, an app's npub) may use the grant to
+/// `name` that `lives` records (`Secret::lives`).
+pub fn life_use(lives: &BTreeMap<String, Option<String>>, name: &str, life: &str) -> LifeUse {
+    match lives.get(name) {
+        None => LifeUse::Binds,
+        Some(Some(granted)) if granted == life => LifeUse::Its,
+        Some(_) => LifeUse::Not,
+    }
+}
+
+impl Checked {
+    /// The fragments it grants, each once: its agents and its apps.
+    pub fn named(&self) -> Vec<&str> {
+        let mut named: Vec<&str> = self.agents.iter().map(String::as_str).chain(self.apps.iter().map(|a| a.app.as_str())).collect();
+        named.sort_unstable();
+        named.dedup();
+        named
+    }
+}
+
 /// The secret of `held` (each a secret's name and its apps) that binds
 /// `app`'s `key`, other than `name`'s: an app's key is filled by one secret
 /// of its person's, so a put that would bind a second is refused.
@@ -480,6 +518,37 @@ mod tests {
         let put: PutSecret = serde_json::from_str(r#"{"hosts":["api.telegram.org"],"agents":[],"apps":[{"app":"tg--k3x9","key":"TELEGRAM_BOT_TOKEN"}]}"#).expect("a put with apps");
         assert_eq!(put.apps, vec![app(APP, "TELEGRAM_BOT_TOKEN")]);
         assert!(serde_json::from_str::<PutSecret>(r#"{"hosts":[],"agents":[],"apps":[{"app":"tg--k3x9","key":"K","as":"x"}]}"#).is_err(), "an app's binding is its two fields");
+    }
+
+    /// Goal: a secret granted to an agent or app is used by the life it was
+    /// granted in, never by a fragment made again under its name (FIN-678;
+    /// Codex on #1548: a replacement agent inherited a Vault grant). A grant
+    /// from before lives were kept binds to the first life that uses it,
+    /// so no agent is cut off by the release. Method: each case of
+    /// `life_use`, on lives as a put keeps them.
+    #[test]
+    fn a_grant_is_its_lifes_and_a_name_made_again_uses_none() {
+        let (old, new) = ("npub1old", "npub1new");
+        let lives: BTreeMap<String, Option<String>> = [(AGENT.to_string(), Some(old.to_string())), (APP.to_string(), None)].into();
+        assert_eq!(life_use(&lives, AGENT, old), LifeUse::Its, "the live agent keeps using it");
+        assert_eq!(life_use(&lives, AGENT, new), LifeUse::Not, "the agent made again under its name uses none of it");
+        assert_eq!(life_use(&lives, APP, new), LifeUse::Not, "a name no fragment held as it was granted: none, whatever is made since");
+        assert_eq!(life_use(&BTreeMap::new(), AGENT, new), LifeUse::Binds, "granted before lives were kept: the first life that uses it");
+        let checked = check("linear", &with_apps(put("v", &["api.linear.app"], Place::default(), &[AGENT, "bo--k3x9"]), &[app(APP, "LINEAR"), app(AGENT, "LINEAR")]), None, &catalog(), false).expect("agents and apps");
+        assert_eq!(checked.named(), [AGENT, "bo--k3x9", APP], "each fragment it grants, once");
+    }
+
+    /// Goal: a secret kept before lives reads with none, and one with lives
+    /// writes them as `{name: npub | null}` (the wire's lock: added).
+    #[test]
+    fn a_secret_from_before_lives_reads_with_none_and_writes_them_since() {
+        let row: fragment_proto::vault::Secret = serde_json::from_str(r#"{"name":"linear","hosts":["api.linear.app"],"place":{},"agents":["ada--k3x9"],"setAt":7}"#).expect("an older row");
+        assert!(row.lives.is_empty());
+        assert!(!serde_json::to_string(&row).expect("json").contains("lives"));
+        let lived = fragment_proto::vault::Secret { lives: [(AGENT.to_string(), Some("npub1old".to_string())), (APP.to_string(), None)].into(), ..row };
+        let text = serde_json::to_string(&lived).expect("json");
+        assert!(text.contains(r#""lives":{"ada--k3x9":"npub1old","#) && text.contains(r#":null}"#), "{text}");
+        assert_eq!(serde_json::from_str::<fragment_proto::vault::Secret>(&text).expect("read back"), lived);
     }
 
     fn keep(hosts: &[&str], place: Place, agents: &[&str]) -> PutSecret {

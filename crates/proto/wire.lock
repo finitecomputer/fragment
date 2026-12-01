@@ -132,6 +132,7 @@ bound RosterAgent.sites default []
 bound RosterTaken.bound range u32
 bound RosterTaken.withdrawn range u32
 bound Secret.apps default []
+bound Secret.lives default {}
 bound Secret.setAt range i64
 bound Seen.unread range u32
 bound Sharing.guests range u64
@@ -481,6 +482,7 @@ field SearchAnswer.messages required array<MessageHit>
 field Secret.agents required array<string>
 field Secret.apps optional array<AppUse>
 field Secret.hosts required array<string>
+field Secret.lives optional map<string|null>
 field Secret.name required string
 field Secret.place required Place
 field Secret.setAt required integer

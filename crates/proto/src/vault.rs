@@ -104,6 +104,15 @@ pub struct Secret {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
     pub apps: Vec<AppUse>,
+    /// The life each agent and app it names was granted in (FIN-678): its
+    /// fragment's npub as the secret was set, or null where no fragment
+    /// held the name then. Only that life uses it: a fragment made again
+    /// under the name is another, and uses it once its person sets the
+    /// secret again. A name missing here was granted before lives were
+    /// kept, and is bound to the first life that uses it.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = {})))]
+    pub lives: std::collections::BTreeMap<String, Option<String>>,
     /// When its value was set, in ms since the epoch.
     pub set_at: i64,
 }

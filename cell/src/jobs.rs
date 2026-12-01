@@ -1056,7 +1056,8 @@ impl FragmentCell {
             return Err(permanent(format!("{name}: {why}")));
         }
         let host = url.host_str().unwrap_or_default().trim_end_matches('.');
-        match crate::vault::lent(&self.env, &owner, &self.name().map_err(retry)?, name, host).await {
+        // its life's alone: the life its owner lent it to (FIN-678)
+        match crate::vault::lent(&self.env, &owner, &self.name().map_err(retry)?, &self.life_key().map_err(retry)?, name, host).await {
             Ok(crate::vault::Lent(value, hosts)) => {
                 fragment_core::secrets::may_fill(&hosts, url, self.cfg.egress_local).map_err(|why| permanent(why.message(name)))?;
                 Ok(value)

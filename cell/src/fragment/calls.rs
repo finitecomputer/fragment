@@ -88,6 +88,18 @@ impl Call for FaceOf {
     type Answer = Named;
 }
 
+/// Its life (FIN-678): the identity its agent acts as, else its npub; none
+/// where no life holds the name (never made, or ended). What its person's
+/// Vault binds a grant to as it is set (vault.rs `lives_now`), so a
+/// fragment made again under the name is not granted it.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct LifeOf {}
+
+impl Call for LifeOf {
+    const PATH: &'static str = "/call/life";
+    type Answer = Option<String>;
+}
+
 /// What an agent member's owner lends it here for someone else's ask
 /// (members.rs `lend_here`), asked by that agent's fragment at each use
 /// (runs_on.rs `lent_now`): `place` is the key the ask's mandate names, so

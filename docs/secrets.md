@@ -122,6 +122,18 @@ their Vault and never move, and an app's own stay with the app).
   use the key toward its hosts (the binding is its owner's grant to that
   app), so the CLI says so where it binds one. An app's inbox-verification
   keys stay its own.
+- **A grant is its life's, not its name's** (FIN-678; Paul, 2026-12-01:
+  what is bound to a fragment or agent is bound to its life, its npub).
+  Its person names agents and apps by their fragments' names; as a secret
+  is set or lent, the Vault asks each named fragment its life (the
+  identity its agent acts as, else its npub: `LifeOf`) and keeps it in
+  `lives`, null for a name no fragment holds then. Each use names the
+  life asking: the computer an agent's identity, an app its npub
+  (`fragment_core::vault::life_use`). A fragment deleted and made again
+  under the name uses none of it until its person sets the secret again;
+  it fails as one not granted (an agent's request 403, an app's job
+  "needs" the key). A secret set before lives were kept is bound to the
+  first life that uses it, so no agent loses one with this release.
 - **A Nostr key signs, never leaves** (`place: {"sign": "nip98"}`): the
   Vault answers a fresh NIP-98 event over the request as it goes (its
   https URL, method and body's SHA-256) in `Authorization: Nostr …`, and

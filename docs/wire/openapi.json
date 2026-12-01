@@ -3015,6 +3015,17 @@
             },
             "type": "array"
           },
+          "lives": {
+            "additionalProperties": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "default": {},
+            "description": "The life each agent and app it names was granted in (FIN-678): its\nfragment's npub as the secret was set, or null where no fragment\nheld the name then. Only that life uses it: a fragment made again\nunder the name is another, and uses it once its person sets the\nsecret again. A name missing here was granted before lives were\nkept, and is bound to the first life that uses it.",
+            "type": "object"
+          },
           "name": {
             "type": "string"
           },

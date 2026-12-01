@@ -1224,6 +1224,7 @@ out. A secret as its person reads it: everything but its value.
 | `agents` | `array` of `string` | required |  |
 | `apps` | `array` of [`AppUse`](#appuse) | optional |  |
 | `hosts` | `array` of `string` | required |  |
+| `lives` | `map` of `string` or `null` | optional | The life each agent and app it names was granted in (FIN-678): its fragment's npub as the secret was set, or null where no fragment held the name then. Only that life uses it: a fragment made again under the name is another, and uses it once its person sets the secret again. A name missing here was granted before lives were kept, and is bound to the first life that uses it. |
 | `name` | `string` | required |  |
 | `place` | [`Place`](#place) | required |  |
 | `setAt` | `integer` | required | When its value was set, in ms since the epoch. |
