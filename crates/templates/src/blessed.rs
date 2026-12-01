@@ -625,6 +625,142 @@ mod tests {
         );
     }
 
+    /// Goal: a retried move replaces an earlier attempt's Brain reference copy
+    /// and `<id>.json` with what the new stage holds before sending `done`, so
+    /// `finite-computer.brains.py` has versions and catch-up runs (FIN-889).
+    /// Invalid: a failed extract leaves the earlier reference copy intact, and
+    /// a new stage without `<id>.json` never leaves a stale `.json` paired with
+    /// new files. Replay: running the block twice is idempotent.
+    #[cfg(unix)]
+    #[test]
+    fn the_import_skill_refreshes_brain_reference_copies_on_retry() {
+        use sha2::Digest;
+        use std::os::unix::fs::PermissionsExt;
+
+        let skills = template("skills").unwrap();
+        let skill_text = String::from_utf8(bytes_of(skills, skills.file("skills/productivity/import-agent-home/SKILL.md").unwrap())).unwrap();
+        let skill_flat: String = skill_text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(skill_flat.contains("never copy into a brain an earlier import made by hand"));
+        assert!(skill_flat.contains("replacing any older copy in `~/old-finite-brains/`"));
+        assert!(skill_flat.contains("every brain in the survey has been made or has a fresh reference copy and version record from this stage"));
+
+        let profile_text = String::from_utf8(bytes_of(skills, skills.file("skills/productivity/import-agent-home/profiles/finite-computer.md").unwrap())).unwrap();
+        let blocks: Vec<String> = profile_text
+            .split("```sh\n")
+            .skip(1)
+            .filter_map(|b| b.split("\n```").next())
+            .filter(|b| b.contains("old-finite-brains/<id>") && b.contains("copied <id>"))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(blocks.len(), 1, "one block of finite-computer.md writes a Brain reference copy");
+        let block = &blocks[0];
+
+        let root = std::env::temp_dir().join(format!("import-skill-fin889-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+
+        // Fake `fragment home extract <stage_dir> <rel> --to <dest> --layout <L>`
+        let fake_fragment = bin.join("fragment");
+        std::fs::write(
+            &fake_fragment,
+            "#!/bin/sh\nset -eu\n[ \"$1\" = home ] && [ \"$2\" = extract ]\nsrc=\"$3\"\nrel=\"$4\"\ndest=\"$6\"\n[ -e \"$src/$rel\" ] || exit 1\nmkdir -p \"$(dirname \"$dest/$rel\")\"\ncp -R -- \"$src/$rel\" \"$dest/$rel\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_fragment, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let profiles = root.join("profiles");
+        std::fs::create_dir_all(&profiles).unwrap();
+        let helper_bytes = bytes_of(skills, skills.file("skills/productivity/import-agent-home/profiles/finite-computer.brains.py").unwrap());
+        std::fs::write(profiles.join("finite-computer.brains.py"), helper_bytes).unwrap();
+        let path_env = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+        let run_copy = |stage: &std::path::Path| -> bool {
+            let script = block
+                .replace("<id>", "team-brain")
+                .replace("<source>", &stage.display().to_string())
+                .replace("<L>", "finite-computer")
+                .replace("<profiles>", &profiles.display().to_string());
+            let out = std::process::Command::new("bash")
+                .arg("-c")
+                .arg(&script)
+                .env("HOME", &home)
+                .env("PATH", &path_env)
+                .current_dir(&home)
+                .output()
+                .unwrap();
+            out.status.success()
+        };
+
+        let put = |base: &std::path::Path, rel: &str, text: &str| {
+            let p = base.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+
+        // Pre-FIN-773 attempt 1 leftovers: old page, deleted page, 82-byte json with no versions, stale home extract
+        put(&home, "old-finite-brains/team-brain/Field Notes/a.md", "v1");
+        put(&home, "old-finite-brains/team-brain/Field Notes/deleted.md", "gone");
+        put(&home, "old-finite-brains/team-brain.json", r#"{"name":"Team","kind":"organization","owner_npub":null,"owner":"other"}"#);
+        put(&home, "home-import/home/workspace/finitebrain/team-brain/stale.md", "leftover");
+
+        // Attempt 2 stage: updated page, deleted page absent, AGENTS.md excluded, json WITH versions
+        let stage_v2 = root.join("stage-v2");
+        let v2_sha = hex::encode(sha2::Sha256::digest(b"v2"));
+        put(&stage_v2, "workspace/finitebrain/team-brain/Field Notes/a.md", "v2");
+        put(&stage_v2, "workspace/finitebrain/team-brain/AGENTS.md", "skip me");
+        put(
+            &stage_v2,
+            "workspace/finitebrain/team-brain.json",
+            &serde_json::json!({
+                "name": "Team",
+                "kind": "organization",
+                "owner_npub": null,
+                "owner": "other",
+                "versions": {
+                    "sequence": 2,
+                    "folders": [{"path": "Field Notes", "brain": null, "id": "fld_1", "read": true}],
+                    "pages": [{"path": "Field Notes/a.md", "brain": null, "object": "obj_1", "revision": 2, "sha256": v2_sha}]
+                }
+            })
+            .to_string(),
+        );
+
+        // Valid: retry refreshes copy and version record, drops deleted/stale/excluded files
+        assert!(run_copy(&stage_v2));
+        assert_eq!(std::fs::read_to_string(home.join("old-finite-brains/team-brain/Field Notes/a.md")).unwrap(), "v2");
+        assert!(!home.join("old-finite-brains/team-brain/Field Notes/deleted.md").exists(), "deleted page removed");
+        assert!(!home.join("old-finite-brains/team-brain/stale.md").exists(), "stale extract removed");
+        assert!(!home.join("old-finite-brains/team-brain/AGENTS.md").exists(), "AGENTS.md excluded");
+        assert!(!home.join("home-import/work/brains/team-brain.copy").exists(), "staging folder moved into place");
+        let json_v2: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(home.join("old-finite-brains/team-brain.json")).unwrap()).unwrap();
+        assert_eq!(json_v2["versions"]["sequence"], 2);
+        assert_eq!(json_v2["exact"], serde_json::json!(["Field Notes/a.md"]));
+
+        // Replay: running the block again in the same attempt is idempotent
+        assert!(run_copy(&stage_v2));
+        assert_eq!(std::fs::read_to_string(home.join("old-finite-brains/team-brain/Field Notes/a.md")).unwrap(), "v2");
+        assert!(!home.join("home-import/work/brains/team-brain.copy").exists());
+
+        // Invalid: failed extract leaves the existing reference copy and version record untouched
+        let stage_broken = root.join("stage-broken");
+        std::fs::create_dir_all(&stage_broken).unwrap();
+        assert!(!run_copy(&stage_broken));
+        assert_eq!(std::fs::read_to_string(home.join("old-finite-brains/team-brain/Field Notes/a.md")).unwrap(), "v2");
+        let still_v2: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(home.join("old-finite-brains/team-brain.json")).unwrap()).unwrap();
+        assert_eq!(still_v2["versions"]["sequence"], 2);
+
+        // Valid: new stage without `<id>.json` removes any stale `<id>.json` instead of pairing old versions with new files
+        let stage_no_json = root.join("stage-no-json");
+        put(&stage_no_json, "workspace/finitebrain/team-brain/Field Notes/a.md", "v3");
+        assert!(run_copy(&stage_no_json));
+        assert_eq!(std::fs::read_to_string(home.join("old-finite-brains/team-brain/Field Notes/a.md")).unwrap(), "v3");
+        assert!(!home.join("old-finite-brains/team-brain.json").exists(), "stale .json removed when new stage has none");
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn faults_say_why() {
         assert!(CodeFault::TooManyModules(65).message().contains("64"));
