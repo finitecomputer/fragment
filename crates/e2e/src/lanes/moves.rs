@@ -1001,7 +1001,7 @@ pub fn move_comp(s: &mut Suite, api: &Api) -> Result<()> {
     // a visit cut off at its seat: the next gives it, with no end
     let joy = api.person()?;
     let joy_people = vec![RosterPerson { workos_id: s.workos.user(&Api::email_of(&joy)).id, email: format!("{run}-j1@old.test"), agents: vec![agent(&format!("{run}-j1"))] }];
-    anyhow::ensure!(mover.push(&Roster { snapshot: format!("{run}-s2"), observed_ms: 1_800_000_000_000, people: [people.to_vec(), joy_people].concat() })?.status == 200, "the roster");
+    anyhow::ensure!(mover.push(&Roster { snapshot: format!("{run}-s2"), observed_ms: 1_800_000_000_000, people: [people.to_vec(), joy_people.clone()].concat() })?.status == 200, "the roster");
     let down = api.unsigned("POST", "/api/test/registry", Some(&json!({ "downFor": { "path": "/orgs/comp", "times": 1 } })))?;
     anyhow::ensure!(down.status == 200, "the registry's next comp refused: {down}");
     let cut = visit(api, &joy)?;
@@ -1025,6 +1025,40 @@ pub fn move_comp(s: &mut Suite, api: &Api) -> Result<()> {
     let held = ends(api, &ivy) == json!([soon]) && seat(api, &ivy)["seat"]["kind"] == "seat";
     let ended = s.eventually(Duration::from_secs(30), || seat(api, &ivy)["seat"].is_null());
     s.ok("an operator's comp with an end holds until then, and then ends by itself", r.status == 200 && held && ended, seat(api, &ivy));
+    // invited to an org first (paid by invoice: its admin's offers are
+    // comps), then Upgrade before accepting: the move's comp is their own
+    // seat, the org's offer still waits, and accepting it moves them in
+    let admin = api.person()?;
+    let made = api.signed(&s.operator, "POST", "/api/admin/seats", Some(&json!({ "email": Api::email_of(&admin), "kind": "seat_always_on" })))?;
+    let org = made.body["org"]["id"].as_str().unwrap_or_default().to_string();
+    let marked = api.signed(&s.operator, "PUT", &format!("/api/admin/orgs/{org}/invoiced"), Some(&json!({ "id": format!("{run}-invoiced"), "invoiced": true, "seats": 5 })))?;
+    anyhow::ensure!(made.status == 200 && marked.status == 200, "an org paid by invoice: {made} {marked}");
+    let kim = api.person()?;
+    let made_guest = api.signed(&s.operator, "POST", &format!("/api/ledger/{}/plan", api.identity(&kim)?), Some(&json!({ "id": format!("{run}-kim-guest"), "plan": "guest" })))?;
+    anyhow::ensure!(made_guest.status == 200, "kim a guest: {made_guest}");
+    let kim_people = vec![RosterPerson { workos_id: s.workos.user(&Api::email_of(&kim)).id, email: format!("{run}-k1@old.test"), agents: vec![agent(&format!("{run}-k1"))] }];
+    anyhow::ensure!(mover.push(&Roster { snapshot: format!("{run}-s3"), observed_ms: 1_800_000_000_000, people: [people.to_vec(), joy_people, kim_people].concat() })?.status == 200, "the roster");
+    let offered = api.signed(&admin, "POST", "/api/org/seats", Some(&json!({ "email": Api::email_of(&kim) })))?;
+    let offer = offered.body["seat"]["id"].as_str().unwrap_or_default().to_string();
+    let first = visit(api, &kim)?;
+    let own = s.eventually(crate::lanes::billing::PUSHED, || seat(api, &kim)["guest"] == false && ledger(api, &kim)["plan"] == "seat");
+    let mine = seat(api, &kim);
+    s.ok(
+        "invited to an org first, then Upgrade before accepting: the move's comp is given, a `seat` in an org of their own (not a guest), and the org's offer still waits",
+        offered.status == 200 && offered.body["seat"]["comped"] == true && first.status == 200 && first.body["comp"] == true && own
+            && mine["seat"]["kind"] == "seat" && mine["seat"]["comped"] == true && mine["org"]["id"].is_string() && mine["org"]["id"] != org.as_str()
+            && mine["offered"].as_array().is_some_and(|o| o.iter().any(|o| o["id"] == offer.as_str())) && visit(api, &kim)?.body["comp"] == false,
+        json!({ "offered": offered.body, "visit": [first.status, first.body], "seat": mine, "ledger": ledger(api, &kim) }),
+    );
+    let yes = super::billing::answer(api, &kim, &offer, "accept")?;
+    let moved = s.eventually(crate::lanes::billing::PUSHED, || ledger(api, &kim)["plan"] == "seat_always_on" && ledger(api, &kim)["seat"] == "active");
+    let after = seat(api, &kim);
+    s.ok(
+        "...then they accept the org's offer: in the org, always-on and comped, their own org left; opened again, nothing more is given",
+        yes.status == 200 && moved && after["seat"]["org"]["id"] == org.as_str() && after["seat"]["kind"] == "seat_always_on" && after["seat"]["comped"] == true
+            && after["offered"] == json!([]) && purchased(api, &kim) == 0 && visit(api, &kim)?.body["comp"] == false,
+        json!({ "accepted": [yes.status, yes.body], "seat": after, "ledger": ledger(api, &kim) }),
+    );
     Ok(())
 }
 

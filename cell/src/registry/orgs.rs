@@ -335,11 +335,20 @@ impl RegistryCell {
                 }
             }
         }
-        // an offer waiting on the email: in the org named, or a comp's own org of one
+        // an offer waiting on the email: in the org named, or the org a comp
+        // made for it (named by it, its admin's place, the org's first row
+        // in the org's order: others may be comped into it since). Never
+        // another org's offer: that waits on their own yes, and a comp
+        // named no org (the move's) makes their own
         let waiting = match &named {
             Some(o) => self.offer_in(&o.id, &email)?,
             None => self.row(
-                &format!("SELECT {MEMBER_COLUMNS} FROM org_members m WHERE m.person IS NULL AND m.email = ? AND m.seat IS NOT NULL AND m.comped = 1 ORDER BY m.added_at LIMIT 1"),
+                &format!(
+                    "SELECT {MEMBER_COLUMNS} FROM org_members m JOIN orgs g ON g.id = m.org AND g.name = m.email
+                     WHERE m.person IS NULL AND m.email = ? AND m.seat IS NOT NULL AND m.comped = 1 AND m.admin = 1
+                     AND NOT EXISTS (SELECT 1 FROM org_members o WHERE o.org = m.org AND (o.added_at < m.added_at OR (o.added_at = m.added_at AND o.id < m.id)))
+                     ORDER BY m.added_at LIMIT 1"
+                ),
                 vec![email.as_str().into()],
             )?,
         };
@@ -420,7 +429,7 @@ impl RegistryCell {
         let org_row = self.stored_org(&m.org)?;
         match m.seat()? {
             Some(k) if m.comped != 0 && k == kind => Ok(Comped { seat: m.wire(None)?, org: org_row.reference(), created: false, mailed: false }),
-            Some(_) => Err(conflict(format!("{email} holds a seat already: change its kind, or end it first"))),
+            Some(_) => Err(conflict(format!("{email} holds a seat already: change its kind, or end it first")).because(Reason::HoldsSeat)),
             None => {
                 self.check_seats_room(&m.org)?;
                 self.seat_exec(&m.org, "UPDATE org_members SET seat = ?, comped = 1 WHERE id = ?", vec![kind.as_str().into(), m.id.as_str().into()])?;

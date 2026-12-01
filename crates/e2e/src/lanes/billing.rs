@@ -1476,6 +1476,21 @@ fn signed_in_back(s: &mut Suite, b: &mut Lease, api: &Api, path: &str, email: &s
     Ok(())
 }
 
+/// Pictures of `page` at 1280 px and at a phone's 390 px,
+/// `{name}-{width}.png`, each after `scroll` (an expression) when named;
+/// then 1280 px again.
+fn shots_at(b: &mut Lease, page: &Page, shots: &std::path::Path, name: &str, scroll: Option<&str>) -> Result<()> {
+    for (width, height, mobile) in [(1280, 800, false), (390, 844, true)] {
+        b.viewport(page, width, height, mobile)?;
+        if let Some(scroll) = scroll {
+            b.eval(page, scroll)?;
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        let _ = b.screenshot(page, &shots.join(format!("{name}-{width}.png")));
+    }
+    b.viewport(page, 1280, 800, false)
+}
+
 /// A page of the person signed in with `session`, open at `path`.
 fn page_of(b: &mut Lease, api: &Api, session: &str, path: &str) -> Result<Page> {
     b.set_cookie(&format!("{}/", api.base), "fragment_session", session)?;
@@ -2026,29 +2041,68 @@ pub fn billing_page(s: &mut Suite, api: &Api) -> Result<()> {
     );
     b.close(page)?;
 
-    // ---- a guest offered a seat: the welcome shows the offer first (its
-    // org, who made it, Accept and Decline); accepted, on to their first run
+    // ---- a guest offered a seat: the welcome shows the offer alone (its
+    // org, who made it, Accept and Decline), with no seat to buy or trial
+    // beside it (a card paid by mistake could not accept it after);
+    // accepted, on to their first run
     let kai = guest(api, "billing-page-offered")?;
     let r = api.signed(&gus, "POST", "/api/org/seats", Some(&json!({ "email": Api::email_of(&kai) })))?;
     anyhow::ensure!(r.status == 200, "offering the guest a seat: {r}");
     let session = api.sign_in(&Api::email_of(&kai))?;
     let page = page_of(&mut b, api, &session, "/")?;
     let offered = format!(
-        "{WELCOMED} && (() => {{ const o = document.querySelector('#first-run-card .billing-offer'); return !!o && o.innerText.includes({:?}) && o.innerText.includes('offers you an always-on seat') && [...o.querySelectorAll('button')].map((b) => b.textContent).join() === 'Accept,Decline'; }})()",
+        "location.pathname === '/welcome' && !document.getElementById('first-run').hidden && (() => {{ const o = document.querySelector('#first-run-card .billing-offer'); return !!o && o.innerText.includes({:?}) && o.innerText.includes('offers you an always-on seat') && [...o.querySelectorAll('button')].map((b) => b.textContent).join() === 'Accept,Decline'; }})()",
         Api::email_of(&gus)
     );
     let shown = view(&mut b, &page, &offered, wait);
     let _ = b.screenshot(&page, &shots.join("5b-offered.png"));
+    shots_at(&mut b, &page, &shots, "offered-welcome", None)?;
     let seen = b.eval(&page, SEEN)?;
+    let buying = b.eval(&page, BUYS)?;
+    s.ok(
+        "a guest offered a seat lands on the welcome, the offer alone: its org, who made it, Accept and Decline; no seat to buy, no trial and no price beside it",
+        shown && buying == json!({ "buys": [], "prices": [] }),
+        json!({ "seen": seen, "buying": buying }),
+    );
     if !act(s, &mut b, &page, "the welcome's Accept", &press("Accept"))? {
         return Ok(());
     }
     let seated = view(&mut b, &page, SEATED, wait);
     let made = s.eventually(wait, || owned(api, &kai, "agent") == 1);
     s.ok(
-        "a guest offered a seat lands on the welcome, the offer first: its org, who made it, Accept and Decline; accepted, the seat is theirs and their first run makes their agent",
-        shown && seated && made && seat(api, &kai)["seat"]["good"] == true && seat(api, &kai)["offered"] == json!([]),
-        json!({ "seen": seen, "seat": seat(api, &kai) }),
+        "accepted on the welcome, the seat is theirs and their first run makes their agent",
+        seated && made && seat(api, &kai)["seat"]["good"] == true && seat(api, &kai)["offered"] == json!([]),
+        json!({ "seen": b.eval(&page, SEEN)?, "seat": seat(api, &kai) }),
+    );
+    b.close(page)?;
+
+    // ---- the same at the offer mail's link (Settings): Billing shows the
+    // offer alone (no price, no Get a seat); accepted there, they go home,
+    // where their first run makes their agent, as the welcome's does
+    let lia = guest(api, "billing-page-offered-settings")?;
+    let r = api.signed(&gus, "POST", "/api/org/seats", Some(&json!({ "email": Api::email_of(&lia) })))?;
+    anyhow::ensure!(r.status == 200, "offering the guest a seat: {r}");
+    let session = api.sign_in(&Api::email_of(&lia))?;
+    let page = page_of(&mut b, api, &session, "/settings")?;
+    let shown = view(&mut b, &page, "location.pathname === '/settings' && !!document.querySelector('#settings-page .billing-offer')", wait);
+    let said = text(&mut b, &page);
+    let buying = b.eval(&page, BUYS)?;
+    shots_at(&mut b, &page, &shots, "offered-settings", Some("document.querySelector('#settings-page .billing-offer')?.scrollIntoView({ block: 'center' })"))?;
+    s.ok(
+        "a guest offered a seat, at the offer mail's link (Settings): Billing shows the offer alone, its Accept and Decline: no price, no Get a seat",
+        shown && said.contains("offers you an always-on seat") && buying == json!({ "buys": [], "prices": [] }),
+        json!({ "said": said, "buying": buying }),
+    );
+    if !act(s, &mut b, &page, "Billing's Accept", &click_text("#settings-page .billing-offer button", "Accept"))? {
+        return Ok(());
+    }
+    let home = view(&mut b, &page, SEATED, wait);
+    let made = s.eventually(wait, || owned(api, &lia, "agent") == 1);
+    shots_at(&mut b, &page, &shots, "offered-settings-accepted", None)?;
+    s.ok(
+        "accepted in Billing, they go home, where their first run makes their agent, as the welcome's accept does",
+        home && made && seat(api, &lia)["seat"]["good"] == true && seat(api, &lia)["offered"] == json!([]),
+        json!({ "page": page_state(&mut b, &page), "seat": seat(api, &lia), "agents": owned(api, &lia, "agent") }),
     );
     b.close(page)?;
 
