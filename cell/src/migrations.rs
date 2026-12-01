@@ -45,7 +45,7 @@ use worker::*;
 
 use crate::config::Config;
 use crate::error::{CellError, CellResult};
-use crate::fragment::calls::Routine;
+use crate::fragment::calls::{ImportHold, Routine};
 use crate::js;
 
 /// The one object's name.
@@ -396,7 +396,16 @@ fn stage_route<'a>(mut req: Request, env: &'a Env, cfg: &'a Config, url: &'a Url
                 let zip = js::blob_get(env, STAGE, &key, range.as_deref()).await?.ok_or_else(|| CellError::host(format!("stage {stage} imports, and its zip is gone")))?;
                 crate::blobs::ranged(zip, "application/zip", None)
             }
-            (Method::Post, "done") => pass(env, format!("done/{stage}/{agent}"), text(bytes)?).await,
+            (Method::Post, "done") => {
+                let answer = pass(env, format!("done/{stage}/{agent}"), text(bytes)?).await?;
+                // its import ended: its computer sleeps as its seat says again
+                // (FIN-868). A let-go that fails leaves the hold to its own
+                // end, the import's day: the import is done either way.
+                if let Err(e) = let_go(env, &agent).await {
+                    console_error!("migrations.let-go-failed: {stage}: {}", e.message);
+                }
+                Ok(answer)
+            }
             _ => Err(crate::no_route(url.path())),
         }
     })
@@ -490,6 +499,16 @@ fn agent_fragment<'a>(env: &'a Env, agent: &'a str) -> Waits<'a, String> {
     })
 }
 
+
+/// The move's hold on `agent`'s computer let go, as its import ended
+/// (runs_on.rs `import_hold`).
+#[inline(never)]
+fn let_go<'a>(env: &'a Env, agent: &'a str) -> Waits<'a, ()> {
+    Box::pin(async move {
+        let fragment = agent_fragment(env, agent).await?;
+        crate::fragment::call(env, &fragment, &ImportHold { until: 0 }).await
+    })
+}
 
 /// One part of a stage's zip: the object says whether the mover may upload
 /// this stage now, and where (its upload made here once, the first part's);
@@ -920,16 +939,19 @@ impl MigrationsCell {
             // by `of_stage`) and the manifest as its complete read it whole,
             // JSON as it was written: set in place, read again by no one here
             ("open", [stage, agent]) => {
-                let m = self.of_stage(stage)?;
-                if let Some(s) = machine::open(&m, agent, stage).map_err(refused)? {
-                    self.commit(vec![s], self.now()?)?;
+                let (m, now) = (self.of_stage(stage)?, self.now()?);
+                if let Some(s) = machine::open(&m, agent, stage, now).map_err(refused)? {
+                    self.commit(vec![s], now)?;
                 }
                 let manifest = parts.rows("SELECT manifest FROM uploads WHERE stage = ?", vec![text_value(stage)])?.first().and_then(|r| r["manifest"].as_str().map(str::to_string)).ok_or_else(|| CellError::host(format!("stage {stage} imports, and its manifest is gone")))?;
                 crate::json_passed(format!("{{\"stage\":\"{stage}\",\"manifest\":{manifest}}}").into_bytes())
             }
+            // each read its import's word, so a quiet one is asked again (FIN-868)
             ("readable", [stage, agent]) => {
-                let m = self.of_stage(stage)?;
-                machine::readable(&m, agent, stage).map_err(refused)?;
+                let (m, now) = (self.of_stage(stage)?, self.now()?);
+                if let Some(s) = machine::heard(&m, agent, stage, now).map_err(refused)? {
+                    self.commit(vec![s], now)?;
+                }
                 Ok(Response::ok(format!("{}{STAGE_ZIP}", stage_prefix(m.phase, &m.old, m.attempt)))?)
             }
             ("done", [stage, agent]) => {
@@ -1347,15 +1369,15 @@ impl MigrationsCell {
     }
 
     /// One routine into `agent`'s own fragment, for `stage`, while the
-    /// move still imports it.
+    /// move still imports it: its computer held awake to the import's day's
+    /// end, on the platform's clock (the clock lever moves the object's).
     async fn routine(&self, stage: &str, agent: &str) -> CellResult<()> {
         let m = self.of_stage(stage)?;
-        if m.state != MoveState::Importing || m.stage().as_deref() != Some(stage) {
-            return Ok(());
-        }
+        let Some(until) = m.import_until().filter(|_| m.stage().as_deref() == Some(stage)) else { return Ok(()) };
         let fragment = agent_fragment(&self.env, agent).await?;
         let key = m.routine_key().ok_or_else(|| CellError::host(format!("{stage} is no import's")))?;
-        crate::fragment::call(&self.env, &fragment, &Routine { key, text: machine::routine_text(stage) }).await
+        let until = until - (self.now()? - js::now_ms());
+        crate::fragment::call(&self.env, &fragment, &Routine { key, text: machine::routine_text(stage), until }).await
     }
 
     fn cutoff_ms(&self) -> Option<i64> {

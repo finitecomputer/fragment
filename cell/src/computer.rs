@@ -806,6 +806,14 @@ struct AlwaysOnBody {
     on: bool,
 }
 
+/// `computer/importing`'s body: a move's import holds it awake until
+/// `until` (Unix ms; 0 lets go).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportingBody {
+    until: i64,
+}
+
 /// `computer/unassign`'s body: the agent fragment it runs no more, and,
 /// from that fragment's ended life (ended.rs), its agent: only that life's
 /// row goes, never one a life made again under the name was assigned.
@@ -3906,6 +3914,7 @@ impl ComputerCell {
                 // test waits for its bridge to take a lever's read so)
                 v["heard"] = json!(self.heard_ms.get());
                 v["heldUntil"] = json!(life.held_until_ms());
+                v["importUntil"] = json!(life.import_until_ms());
                 v["phase"] = json!(life.phase);
                 v["failures"] = json!(life.failures());
                 // a container runs for this object, whichever start's
@@ -4139,6 +4148,14 @@ impl ComputerCell {
                     self.tell_owner().await;
                 }
                 json_response(&self.view().await?)
+            }
+            // a move's import into one of its agents, from that agent's
+            // fragment (runs_on.rs `import_hold`)
+            "computer/importing" => {
+                let b: ImportingBody = body_json(&mut req).await?;
+                self.must(MetaKey::Id)?;
+                self.drive(Event::Importing { until_ms: b.until }).await?;
+                json_response(&json!({ "importUntil": self.lifecycle()?.import_until_ms() }))
             }
             // an operator's pin (orgs.rs); its owner's is `PUT …/image`
             // the operators' SimpleX move of one of its agents (admin.rs

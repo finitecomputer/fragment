@@ -459,6 +459,53 @@ fn always_on_never_sleeps_nor_meters() {
     }
 }
 
+/// Goal (FIN-868): a move's import holds its computer awake, whatever its
+/// owner's seat, once the turn that left its copy running has ended: past
+/// its idle wait, to the hold's end, metered as any awake time. Its end
+/// (0) lets go, and it sleeps as nothing else holds it. Restart: stored
+/// and read back mid-hold, it holds the same. Invalid: a hold asked past
+/// a day is held a day; one already past holds and starts nothing. Asleep,
+/// a hold starts it; its owner's sleep lets it go. Method: the routine's
+/// turn, then the alarms as the DO fires them.
+#[test]
+fn an_import_holds_it_awake_until_it_ends() {
+    const HOUR: i64 = 3_600_000;
+    let mut l = Lifecycle::new();
+    let g = started(&mut l, T);
+    l.apply(Event::Opened { socket: Socket::Keepalive }, T + 4_000);
+    l.apply(Event::Importing { until_ms: T + 24 * HOUR }, T + 5_000);
+    // the agent replied: its turn ends, its copy still running
+    l.apply(Event::Closed { socket: Socket::Keepalive }, T + 60_000);
+    let (_, slept) = run_alarms(&mut l, T + 3 * HOUR);
+    assert_eq!(slept, None, "held past its idle wait");
+    l = Lifecycle::read(&serde_json::to_string(&l).unwrap()).unwrap().0;
+    let (_, slept) = run_alarms(&mut l, T + 6 * HOUR);
+    assert_eq!(slept, None, "read back, held the same");
+    assert!(l.metered_to_ms > T + 6 * HOUR - METER_EVERY_MS, "its awake time is metered as any: {}", l.metered_to_ms);
+    // its import ended: let go, and asleep at the next alarm (its idle wait long past)
+    let done = T + 6 * HOUR + 1;
+    let s = l.apply(Event::Importing { until_ms: 0 }, done);
+    assert!(s.alarm_ms.is_some_and(|at| at <= done), "its alarm is due: {s:?}");
+    let s = l.apply(Event::Alarm, done);
+    assert_eq!(s.actions.last(), Some(&Action::Sleep { generation: g }), "{s:?}");
+    // invalid: a month's hold is a day's; one past holds nothing
+    let mut l = Lifecycle::new();
+    started(&mut l, T);
+    l.apply(Event::Importing { until_ms: T + 30 * 24 * HOUR }, T + 5_000);
+    assert_eq!(l.import_until_ms, T + 5_000 + IMPORT_HOLD_MAX_MS, "held a day at most");
+    let mut l = Lifecycle::new();
+    let s = l.apply(Event::Importing { until_ms: T - 1 }, T);
+    assert_eq!((s.actions, l.phase.clone()), (vec![], Phase::ASLEEP), "a hold already past starts nothing");
+    // asleep, a hold starts it; its owner's sleep lets it go
+    let s = l.apply(Event::Importing { until_ms: T + 24 * HOUR }, T + 1_000);
+    assert_eq!(s.actions, vec![Action::Start { generation: 1 }]);
+    l.apply(Event::Ready { generation: 1 }, T + 4_000);
+    let s = l.apply(Event::Sleep, T + 10_000);
+    assert_eq!(s.actions.last(), Some(&Action::Sleep { generation: 1 }), "{s:?}");
+    let s = l.apply(Event::Asleep { generation: 1 }, T + 16_000);
+    assert!(!s.actions.iter().any(|a| matches!(a, Action::Start { .. })) && l.phase == Phase::ASLEEP, "its owner's sleep let it go: {s:?}");
+}
+
 /// Goal: the state survives a restart of its Durable Object (it is kept
 /// whole as JSON) and answers the same after.
 #[test]

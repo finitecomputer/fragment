@@ -147,8 +147,8 @@ impl Lifecycle {
     /// (`idle_and_kept`): a sleep its newest save made, no strike, and
     /// nothing holds it awake (the hold after its last work, or a wake's, is
     /// let go as its own idle sleep would have let it go), so its next want
-    /// wakes it from that save. Always on, it is wanted still: it starts
-    /// again, as after its owner's sleep of it.
+    /// wakes it from that save. Always on, or held by an import, it is
+    /// wanted still: it starts again, as after its owner's sleep of it.
     pub(super) fn slept_unasked(&mut self, now_ms: i64, step: &mut Step) {
         assert!(self.idle_and_kept(now_ms), "only an idle computer whose work is kept sleeps unasked");
         self.held_until_ms = now_ms;

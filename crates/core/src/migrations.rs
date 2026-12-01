@@ -41,6 +41,17 @@ pub const OPEN_MS: i64 = 2 * HOUR_MS;
 pub const ROUTINES_MAX: u32 = 2;
 /// The new agent says it is done within this of its stage being written.
 pub const DONE_MS: i64 = DAY_MS;
+/// An opened import whose stage its agent has not read for this gets its
+/// routine again (FIN-868: its agent may have replied before its copy
+/// ended, or its copy stopped, and nothing else would bring it back). A
+/// copy reads the stage as it goes, by ranges of a file at most (seconds
+/// to minutes each), so this is quiet, not a long file; a routine read
+/// while a step of the last still runs goes on from `progress.md`, and
+/// every step is safe to run twice (`import-agent-home`). At most
+/// `DONE_MS / QUIET_MS` an import.
+pub const QUIET_MS: i64 = HOUR_MS;
+/// A stage's reads mark its move at most this often (a write each).
+pub const HEARD_EVERY_MS: i64 = MINUTE_MS;
 /// The mover says it retired the old agent within this.
 pub const RETIRE_MS: i64 = DAY_MS;
 /// A phase 1 stage is kept this long after it is written, done or not
@@ -117,7 +128,8 @@ pub struct Move {
     /// When it entered its state.
     pub since_ms: i64,
     /// Staging: the mover's last word (stopped or progress). Archiving's
-    /// retirement: when its stage was written.
+    /// retirement: when its stage was written. Importing: when its agent
+    /// last read its stage (`heard`), within `HEARD_EVERY_MS`.
     pub progress_ms: Option<i64>,
     /// When its attempt's stage was written, until it is swept.
     pub staged_ms: Option<i64>,
@@ -387,6 +399,18 @@ impl Move {
         self.stage().map(|stage| format!("migration:{stage}:{}.{}", self.generation, self.routines))
     }
 
+    /// The last word of its import: its routine, or its agent's read of
+    /// its stage since.
+    fn heard_ms(&self) -> i64 {
+        self.progress_ms.max(self.routine_ms).unwrap_or(self.since_ms)
+    }
+
+    /// Importing: until when its routine holds its agent's computer awake
+    /// (docs/migrations.md, "Kept awake while it imports"): its day's end.
+    pub fn import_until(&self) -> Option<i64> {
+        (self.state == MoveState::Importing).then_some(self.since_ms + DONE_MS)
+    }
+
     /// Whether its person may still be asked (or the cutoff take it).
     pub fn unasked(&self) -> bool {
         matches!(self.state, MoveState::Listed | MoveState::Open | MoveState::Later | MoveState::Never)
@@ -408,6 +432,7 @@ impl Move {
             MoveState::Staging => Some(stall(self)),
             MoveState::Importing => Some(match (self.opened, self.routine_ms) {
                 (false, Some(at)) => at + OPEN_MS,
+                (true, _) => (self.heard_ms() + QUIET_MS).min(self.since_ms + DONE_MS),
                 _ => self.since_ms + DONE_MS,
             }),
             // its day starts at staff's word: until then it waits for them
@@ -511,6 +536,13 @@ impl Move {
             ..self.clone()
         };
         let stage = to.stage().expect("an import is of an attempt");
+        Step { to, effects: vec![Effect::Routine { agent, stage }] }
+    }
+
+    /// Its import's routine once more, under a key of its own.
+    fn routine_again(&self, now: i64) -> Step {
+        let to = Move { routine_ms: Some(now), routines: self.routines + 1, ..self.clone() };
+        let (agent, stage) = (to.agent.clone().expect("an import has its agent"), to.stage().expect("an import is of an attempt"));
         Step { to, effects: vec![Effect::Routine { agent, stage }] }
     }
 
@@ -810,12 +842,23 @@ pub fn readable(m: &Move, agent: &str, stage: &str) -> Result<(), Refused> {
     }
 }
 
-/// The agent opened its stage.
-pub fn open(m: &Move, agent: &str, stage: &str) -> Outcome {
+/// The agent opened its stage: its first read.
+pub fn open(m: &Move, agent: &str, stage: &str, now: i64) -> Outcome {
     readable(m, agent, stage)?;
     match m.opened {
+        true => heard(m, agent, stage, now),
+        false => step(Move { opened: true, progress_ms: Some(now), ..m.clone() }),
+    }
+}
+
+/// The agent read its stage (`readable`): its import's last word, kept at
+/// most every `HEARD_EVERY_MS`, so a quiet import is asked again from
+/// there (`tick`).
+pub fn heard(m: &Move, agent: &str, stage: &str, now: i64) -> Outcome {
+    readable(m, agent, stage)?;
+    match m.progress_ms.is_some_and(|at| now < at + HEARD_EVERY_MS) {
         true => Ok(None),
-        false => step(Move { opened: true, ..m.clone() }),
+        false => step(Move { progress_ms: Some(now), ..m.clone() }),
     }
 }
 
@@ -857,12 +900,10 @@ pub fn tick(m: &Move, now: i64) -> Option<Step> {
         MoveState::Later => m.moved(MoveState::Open, now),
         MoveState::Asked => m.held(HeldReason::MoverDown, now),
         MoveState::Staging => return Some(m.stage_again_or_hold(HeldReason::StageFailed, now)),
-        MoveState::Importing if !m.opened && m.routines < ROUTINES_MAX => {
-            let to = Move { routine_ms: Some(now), routines: m.routines + 1, ..m.clone() };
-            let (agent, stage) = (to.agent.clone().expect("an import has its agent"), to.stage().expect("an import is of an attempt"));
-            return Some(Step { to, effects: vec![Effect::Routine { agent, stage }] });
-        }
+        MoveState::Importing if !m.opened && m.routines < ROUTINES_MAX => return Some(m.routine_again(now)),
         MoveState::Importing if !m.opened => m.held(HeldReason::NotOpened, now),
+        // opened, and quiet within its day (FIN-868)
+        MoveState::Importing if now < m.since_ms + DONE_MS => return Some(m.routine_again(now)),
         MoveState::Importing => m.held(HeldReason::ImportTimedOut, now),
         MoveState::Retiring => m.held(HeldReason::RetireTimedOut, now),
         MoveState::Archiving => match &m.command {
@@ -1324,12 +1365,54 @@ mod tests {
         assert_eq!(readable(&i, "npub1other", "prj_1.p1.1"), Err(Refused::NotYours));
         assert_eq!(readable(&i, AGENT, "prj_1.p1.2"), Err(Refused::NoStage));
         assert_eq!(readable(&staging(), AGENT, "prj_1.p1.1"), Err(Refused::NotNow(MoveState::Staging)));
-        let o = to(open(&i, AGENT, "prj_1.p1.1"));
+        let o = to(open(&i, AGENT, "prj_1.p1.1", T0 + 20));
         assert!(o.opened);
-        assert_eq!(open(&o, AGENT, "prj_1.p1.1"), Ok(None), "replay");
-        assert_eq!(o.deadline(), Some(T0 + 10 + DONE_MS), "opened: done within a day of its stage");
+        assert_eq!(open(&o, AGENT, "prj_1.p1.1", T0 + 20), Ok(None), "replay");
+        assert_eq!(o.deadline(), Some(T0 + 20 + QUIET_MS), "opened: read within the hour, done within a day of its stage");
         let held = tick(&restarted(&o), T0 + 10 + DONE_MS).expect("due").to;
         assert_eq!(held.reason, Some(HeldReason::ImportTimedOut));
+    }
+
+    /// Goal (FIN-868): an opened import that goes quiet (its agent replied
+    /// before its copy ended, or the copy stopped) is asked again with no
+    /// one's nudge: its routine once more, under a new key, an hour after
+    /// the stage was last read, each hour it stays quiet, within its day;
+    /// then held as before. Its reads put that off, marked a minute apart
+    /// at most. Restart: stored and read back, the same. Invalid: another
+    /// agent's read marks nothing.
+    #[test]
+    fn a_quiet_import_gets_its_routine_again() {
+        let stage = "prj_1.p1.1";
+        let o = to(open(&importing(), AGENT, stage, T0 + 20));
+        assert_eq!(o.progress_ms, Some(T0 + 20), "its open is its first read");
+        // its copy reads as it goes: a minute apart at most, each a write
+        assert_eq!(heard(&o, AGENT, stage, T0 + 20 + HEARD_EVERY_MS - 1), Ok(None), "within the minute: nothing to write");
+        assert_eq!(heard(&o, "npub1other", stage, T0 + 30 * MINUTE_MS), Err(Refused::NotYours));
+        let read = to(heard(&restarted(&o), AGENT, stage, T0 + 30 * MINUTE_MS));
+        assert_eq!(read.deadline(), Some(T0 + 30 * MINUTE_MS + QUIET_MS), "an hour from its last read");
+        assert_eq!(tick(&read, T0 + 20 + QUIET_MS), None, "not quiet an hour yet");
+        // quiet an hour: its routine again
+        let at = T0 + 30 * MINUTE_MS + QUIET_MS;
+        let again = tick(&restarted(&read), at).expect("quiet for an hour: due");
+        assert_eq!(again.effects, vec![Effect::Routine { agent: AGENT.into(), stage: stage.into() }]);
+        assert_eq!((again.to.state, again.to.routines, again.to.routine_ms), (MoveState::Importing, 2, Some(at)));
+        assert_ne!(again.to.routine_key(), read.routine_key(), "a key of its own: the agent's fragment appends it");
+        assert_eq!(again.to.import_until(), Some(T0 + 10 + DONE_MS), "it holds its computer to its day's end, as the first did");
+        // still quiet: once each hour, within its day
+        let mut m = again.to;
+        while let Some(s) = tick(&m, m.deadline().expect("importing")) {
+            if s.to.state != MoveState::Importing {
+                assert_eq!((s.to.state, s.to.reason, s.to.held_from), (MoveState::Held, Some(HeldReason::ImportTimedOut), Some(MoveState::Importing)));
+                assert_eq!(m.deadline(), Some(T0 + 10 + DONE_MS), "held at its day's end");
+                break;
+            }
+            assert_eq!(s.to.routine_ms.map(|r| r - m.routine_ms.unwrap()), Some(QUIET_MS), "an hour apart");
+            m = restarted(&s.to);
+        }
+        assert_eq!(m.routines, 24, "at most a routine an hour of its day");
+        // a done ends it: nothing is asked again
+        let d = to(done(&read, AGENT, stage, &ok(), at - 1));
+        assert_eq!((d.import_until(), tick(&d, at)), (None, None));
     }
 
     /// Goal (FIN-463, after the first real move): `done` is harmless. A
@@ -1339,7 +1422,7 @@ mod tests {
     /// as done.
     #[test]
     fn done_ok_keeps_the_stage_and_waits_for_staffs_retire() {
-        let i = to(open(&importing(), AGENT, "prj_1.p1.1"));
+        let i = to(open(&importing(), AGENT, "prj_1.p1.1", T0 + 20));
         let d = done(&i, AGENT, "prj_1.p1.1", &ok(), T0 + 100).unwrap().unwrap();
         assert_eq!(d.effects, vec![], "its stage is kept");
         assert_eq!((d.to.state, d.to.command, d.to.staged_ms), (MoveState::Retiring, None, Some(T0 + 10)));
@@ -1484,7 +1567,7 @@ mod tests {
     /// retires; an archive staged again, which no Yes bound to an agent.
     #[test]
     fn a_retry_never_imports_into_an_agent_another_move_is_bound_to() {
-        let a = to(done(&to(open(&importing(), AGENT, "prj_1.p1.1")), AGENT, "prj_1.p1.1", &ok(), T0 + 100));
+        let a = to(done(&to(open(&importing(), AGENT, "prj_1.p1.1", T0 + 20)), AGENT, "prj_1.p1.1", &ok(), T0 + 100));
         assert!(a.awaits_retire());
         let b = to(yes(&Move::listed("prj_2", "user_1", true, T0), AGENT, T0 + 200));
         let b = to(report(&b, &report_on(&b, 1, "stopped"), T0 + 201));

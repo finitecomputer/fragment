@@ -52,7 +52,10 @@ an image may rely on this:
   A port tab merely open holds nothing (Paul, 2026-11-18: "an open tab,
   without any action touching the agent, should not keep the agent awake
   indefinitely"). An always-on seat's computer never sleeps (decision 25;
-  docs/billing.md).
+  docs/billing.md). A move's import holds its agent's computer awake,
+  whatever the seat, until the import ends or its day does
+  (docs/migrations.md, "Kept awake while it imports"), metered as any
+  awake time; its owner's Sleep lets that go.
 - **It is saved** when its work ends (its last keepalive or its last
   port tab closes, and 30 s pass with no keepalive opened again), every
   15 minutes while a keepalive stays open or a port tab is in use

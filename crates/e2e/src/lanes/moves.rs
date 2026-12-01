@@ -816,13 +816,26 @@ pub fn move_import(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("no value handed off is in any node's log", ![token.as_str(), key.as_str(), NSEC].iter().any(|v| logged.contains(v)), "a value was logged");
     let stage = format!("{old}.p1.1");
     let agent_npub = agent["npub"].as_str().unwrap_or("").to_string();
-    let routine = || records(api, &owner, &agent_name, "tasks").into_iter().find(|r| r["body"]["kind"] == "routine" && r["body"]["text"].as_str().is_some_and(|t| t.contains(&stage)));
+    let routines = || records(api, &owner, &agent_name, "tasks").into_iter().filter(|r| r["body"]["kind"] == "routine" && r["body"]["text"].as_str().is_some_and(|t| t.contains(&stage))).collect::<Vec<_>>();
+    let routine = || routines().into_iter().next();
     let landed = s.eventually(Duration::from_secs(30), || routine().is_some());
     let r = routine().unwrap_or_default();
     s.ok(
         "staged: the import's routine lands on the agent's own tasks, as the agent fragment itself, with no chat, naming its stage and the skill",
         landed && r["principal"] == agent_npub.as_str() && r["body"]["chat"].is_null() && r["body"]["text"].as_str().is_some_and(|t| t.contains("import-agent-home")),
         &r,
+    );
+    // FIN-868: the routine holds its computer awake for the import's day,
+    // whatever its seat (this one's is always-on by now: the hold is the
+    // import's own, beside it)
+    let import_until = || super::computers::lever(api, &id, "saves").map(|r| r.body["importUntil"].as_i64().unwrap_or(0)).unwrap_or(0);
+    let now_ms = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0);
+    let held = s.eventually(Duration::from_secs(30), || import_until() > 0);
+    let until = import_until();
+    s.ok(
+        "its routine holds the agent's computer awake until the import's day ends (24 hours from its stage), past any idle wait",
+        held && until > now_ms() + DAY_MS - HOUR_MS && until <= now_ms() + DAY_MS,
+        json!({ "importUntil": until, "now": now_ms() }),
     );
 
     // the agent reads its stage through its computer's egress, signed as itself
@@ -838,6 +851,19 @@ pub fn move_import(s: &mut Suite, api: &Api) -> Result<()> {
     let opened = fetched(s, 1, &format!("fetch {base}/open with {agent_name} in x-fragment-agent posting {{}}"))?;
     let zip = fetched(s, 2, &format!("fetch {base}/zip with {agent_name} in x-fragment-agent"))?;
     s.ok("the agent opens its stage and reads its zip through its own egress (NIP-98 as itself)", opened.starts_with("fetched 200:") && opened.contains(STAGE_FORMAT) && zip.starts_with("fetched 200:"), format!("{opened} | {}", zip.chars().take(40).collect::<String>()));
+    // FIN-868: then nothing reads it for an hour (its agent replied before
+    // its copy ended, or the copy stopped): its routine again, no one's
+    // nudge, and its computer held again; the object's clock put back after
+    let clock = |offset: i64| api.unsigned("POST", "/api/test/migrations", Some(&json!({ "op": "clock", "offsetMs": offset })));
+    let quiet = clock(HOUR_MS)?;
+    let again = s.eventually(Duration::from_secs(30), || routines().len() == 2);
+    let both = routines();
+    let back = clock(0)?;
+    s.ok(
+        "an import whose stage nothing reads for an hour gets its routine again, under a key of its own, still importing, its computer still held",
+        quiet.status == 200 && back.status == 200 && again && both.iter().all(|r| r["principal"] == agent_npub.as_str() && r["body"]["text"] == both[0]["body"]["text"]) && both[0]["seq"] != both[1]["seq"] && import_until() > now_ms(),
+        json!({ "routines": both, "importUntil": import_until() }),
+    );
 
     // the old agent's Nostr key, handed off, signs its sites' calls at finite.site (the agent brings them over itself)
     let site = fragment_core::migrations::NOSTR_KEY_HOST;
@@ -870,6 +896,7 @@ pub fn move_import(s: &mut Suite, api: &Api) -> Result<()> {
     let done = fetched(s, 3, &format!("fetch {base}/done with {agent_name} in x-fragment-agent posting {{\"ok\":true}}"))?;
     let after = fetched(s, 4, &format!("fetch {base}/zip with {agent_name} in x-fragment-agent"))?;
     s.ok("it says it is done: the move waits for staff's retire, and its stage's routes refuse at once", done.starts_with("fetched 200:") && done.contains("retiring") && after.starts_with("fetched 409:"), format!("{done} | {after}"));
+    s.ok("its done lets its computer go: it sleeps as its seat says again", import_until() == 0, json!({ "importUntil": import_until() }));
     mover.run_once()?;
     Ok(())
 }

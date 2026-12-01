@@ -39,7 +39,7 @@ impl Lifecycle {
             Some(since) if !self.always_on && !self.open() => {
                 // a sleep is tried when its holds run out and its next try
                 // is due; the one at or past the bound stops it
-                Some((since + rules.unsaved_max_ms).max(self.held_until_ms).max(self.save_due_ms.unwrap_or(i64::MIN)))
+                Some((since + rules.unsaved_max_ms).max(self.holds_until_ms()).max(self.save_due_ms.unwrap_or(i64::MIN)))
             }
             _ => None,
         };

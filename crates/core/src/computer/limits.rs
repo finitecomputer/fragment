@@ -4,6 +4,10 @@
 /// With nothing open, how long a wake or a closed socket holds a computer
 /// awake (decision 39): the one number (Paul, 2026-11-18).
 pub const IDLE_MS: i64 = 20 * 60_000;
+/// The longest a move's import holds a computer awake from its ask
+/// (`Event::Importing`): the import's own day, after which its move is
+/// held for staff whatever the import did (docs/migrations.md).
+pub const IMPORT_HOLD_MAX_MS: i64 = crate::migrations::DONE_MS;
 /// Starts that fail in a row before the computer stops trying.
 pub const STARTS_FAILED_MAX: u32 = 3;
 /// How long a computer that won't wake waits before a wake that is not its
