@@ -76,6 +76,7 @@ pub mod schedule;
 pub mod schema;
 pub mod search;
 pub mod seal;
+pub mod seat_log;
 pub mod seed;
 pub mod secrets;
 pub mod session;

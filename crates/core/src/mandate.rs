@@ -1,21 +1,30 @@
-//! Proof of who asked (FIN-615; docs/api.md, "Who asked: mandates"). A
-//! mandate is a place's word that a person's own record there asked one of
-//! its agents: its asker, the agent, the place, the record, and until when.
-//! As a place hands an agent member the records its owner wrote there
-//! (`GET …/channels/<c>`, read as the agent itself), each carries one. The
+//! Proof of who asked (FIN-615, FIN-720; docs/api.md, "Who asked:
+//! mandates"). A mandate is a place's word that a person's own record there
+//! asked one of its agents: its asker, the agent, the place, the record,
+//! and until when. As a
+//! place hands an agent member the records people wrote to it there (`GET
+//! …/channels/<c>`, read as the agent itself), each carries one. The
 //! agent's calls carry it beside their NIP-98 signature
 //! (`x-fragment-mandate`) in place of `for=<its owner>`, and the router
 //! checks it in the signer's own lookup, with no round trip: the call acts
-//! for its owner as `for` does (`permit`, rule 3), now proven. An asker
-//! who is not its owner is another entity, whose actions are theirs to be
-//! keyed, capped and credited by, and gets no mandate yet (FIN-615).
+//! for its asker, held to their own role (`permit`, rule 3). Its owner's
+//! own word lends everything of theirs; anyone else's, only what its owner
+//! lends that place now (`Lend`, read where it is kept at each use).
 //!
 //! Only the platform makes one: its mark is a keyed MAC under a key derived
 //! from the host secret (as `swap::TagKey`'s), never stored, rotating with
 //! it. An agent's computer can neither make nor alter one, and one names
 //! its agent, so no other key may carry it. It holds from its record's
 //! writing for `limits::MANDATE_LIFE_MS`, so old words start nothing new.
+//!
+//! **Carried** (FIN-615, PR 16a: `fragment ask`, a hand-off): an agent on
+//! its owner's own proven ask that asks another agent of its owner's hands
+//! that agent the same ask (`Mandate::carried`), so it too acts for its
+//! owner, proven, for as long as the ask holds. Only its owner's own ask is
+//! carried (the caller checks): anyone else's is lent and capped per agent,
+//! and goes on unproven, the agent acting as itself (docs/api.md).
 
+pub use fragment_proto::Lend;
 use fragment_proto::{limits, valid_channel_name, Author};
 use hkdf::Hkdf;
 use hmac::{Hmac, Mac};
@@ -106,6 +115,15 @@ impl Mandate {
         well_formed(&m).then_some(m)
     }
 
+    /// This ask carried by its agent to `agent`, another agent of the same
+    /// owner's it asked, the ask its owner's own (the caller checks both):
+    /// the same asker, place, record and day, so it holds no longer and says
+    /// no more than the ask it came from. None for a name not of its kind.
+    pub fn carried(&self, agent: &str) -> Option<Mandate> {
+        let m = Mandate { agent: agent.into(), ..self.clone() };
+        well_formed(&m).then_some(m)
+    }
+
     /// Its text: `fm1.<asker>.<agent>.<place>.<channel>.<seq>.<until>.<mark>`,
     /// its mark of all before it. No field holds a dot (each is of its
     /// kind: `well_formed`), so the text reads back as made.
@@ -154,6 +172,109 @@ pub fn open(keys: &[MandateKey], text: &str, now: i64) -> Result<Mandate, Refuse
     Ok(m)
 }
 
+/// A mandate's fields read from a text the platform kept after it opened
+/// it (`records.carried`): no mark is checked, so never a text from a
+/// request.
+pub fn kept(text: &str) -> Option<Mandate> {
+    let fields = text.strip_prefix(PREFIX)?.rsplit_once('.')?.0;
+    let parts: Vec<&str> = fields.split('.').collect();
+    let [asker, agent, place, channel, seq, until] = parts[..] else { return None };
+    let m = Mandate { asker: asker.into(), agent: agent.into(), place: place.into(), channel: channel.into(), seq: seq.parse().ok()?, until: until.parse().ok()? };
+    well_formed(&m).then_some(m)
+}
+
+/// The place a mandate's text names (its key), read from a text already
+/// opened (`open`), as an agent fragment keeps one for an open turn.
+pub fn place_of(text: &str) -> Option<&str> {
+    text.strip_prefix(PREFIX)?.split('.').nth(2)
+}
+
+/// The record a mandate's text names (the asker's request in its place):
+/// its channel and its seq, read as `place_of` reads its place. Allow once
+/// lends the first such request after its answer (docs/api.md, "One ask").
+pub fn record_of(text: &str) -> Option<(&str, i64)> {
+    let mut fields = text.strip_prefix(PREFIX)?.split('.').skip(3);
+    Some((fields.next()?, fields.next()?.parse().ok()?))
+}
+
+/// Until when a mandate's text holds, read from a text its place made.
+pub fn until_of(text: &str) -> Option<i64> {
+    text.strip_prefix(PREFIX)?.split('.').nth(5)?.parse().ok()
+}
+
+/// Which of a chat's agents (in the order they joined it: the first is
+/// its lead) a record's words are to, as their bridges hear them: those
+/// its `to` names; with none, an agent's words are to no agent, and a
+/// person's to the agents they @-mention, else to the lead. A mention
+/// names its agent by its own name, which a place does not know, so
+/// words that mention anyone are to every agent (one it was not to lets
+/// its ask go as another claims it: cell/src/asks.rs).
+pub fn heard_by<'a>(body: &str, from_agent: bool, agents: &[&'a str]) -> Vec<&'a str> {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+    let to = to_of(&v);
+    if !to.is_empty() {
+        return agents.iter().copied().filter(|a| to.contains(a)).collect();
+    }
+    if from_agent {
+        return vec![];
+    }
+    let text = v.as_str().or_else(|| v.get("text").and_then(|t| t.as_str())).unwrap_or_default();
+    if mentions_anyone(text) {
+        return agents.to_vec();
+    }
+    agents.first().copied().into_iter().collect()
+}
+
+/// Whom a record's body names in its `to` (none: no one in particular).
+pub fn named(body: &str) -> Vec<String> {
+    let v: serde_json::Value = serde_json::from_str(body).unwrap_or(serde_json::Value::Null);
+    to_of(&v).into_iter().map(str::to_string).collect()
+}
+
+fn to_of(v: &serde_json::Value) -> Vec<&str> {
+    v.get("to").and_then(|t| t.as_array()).map(|t| t.iter().filter_map(|a| a.as_str()).collect()).unwrap_or_default()
+}
+
+/// Whether `text` @-mentions anyone, as a bridge reads a mention: an `@`
+/// that follows no word character, before a word (`[A-Za-z0-9_-]`), so an
+/// email address is none.
+fn mentions_anyone(text: &str) -> bool {
+    let b = text.as_bytes();
+    (0..b.len()).any(|i| {
+        let after_word = i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
+        b[i] == b'@' && !after_word && b.get(i + 1).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_' || *c == b'-')
+    })
+}
+
+/// Whose ask a record of a place hands its agents (FIN-720), as its place
+/// opens their turns on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Asked {
+    /// Someone's own words (`asker_of`), proven by their mandate.
+    By(String),
+    /// An agent's words: the ask they were said on carried on, where that
+    /// is their owner's own (`records.carried`, `Mandate::carried`), else
+    /// the agent's own, with nothing to prove it.
+    Agent(String),
+    /// Words its bridge runs that no one's word proves: app code's, a
+    /// door's that relays no one, the platform's own. An ask in the place's
+    /// own name, which nothing proves: the agent acts as itself, in that
+    /// place alone (`Proof::Itself`), as on anyone's unproven ask.
+    NoOne,
+}
+
+/// Whose ask a record is (`Asked`), or none: an anonymous visitor's words,
+/// whoever wrote them, which its bridge never runs.
+pub fn asked_of(principal: &str, author: Option<Author>, asker: Option<&str>, body: &str) -> Option<Asked> {
+    if !crate::npub::is_identity(principal) {
+        return None;
+    }
+    if author == Some(Author::Agent) {
+        return Some(Asked::Agent(principal.to_string()));
+    }
+    Some(asker_of(principal, author, asker, body).map_or(Asked::NoOne, Asked::By))
+}
+
 /// Whose own words a record is, as a mandate names them: a person's own
 /// post (its `principal`, an identity: an anonymous visitor asks no one
 /// elsewhere), or a door's relay of its agent's owner (its `body`'s
@@ -161,22 +282,279 @@ pub fn open(keys: &[MandateKey], text: &str, now: i64) -> Result<Mandate, Refuse
 /// it took as a door's (a signed relay its door checked, or the one
 /// `relayed` a hosted door's code may write: `effects::check_record`), so
 /// `for` is its word in either shape; an inbox's delivery relays no one.
-/// An agent's, app code's or the platform's records, and one stored before
-/// the author stamp, are no one's.
-pub fn asker_of(principal: &str, author: Option<Author>, body: &str) -> Option<String> {
+/// The platform's record written for someone (`asker`: a schedule's fire,
+/// for its maker, checked again as it fired) is theirs. An agent's, app
+/// code's and the platform's own records, and one stored before the author
+/// stamp, are no one's.
+pub fn asker_of(principal: &str, author: Option<Author>, asker: Option<&str>, body: &str) -> Option<String> {
+    let identity = |s: &str| crate::npub::is_identity(s).then(|| s.to_string());
     match author? {
-        Author::Person => crate::npub::is_identity(principal).then(|| principal.to_string()),
+        Author::Person => identity(principal),
         Author::Door => {
             let body: serde_json::Value = serde_json::from_str(body).ok()?;
-            body.get("relayed")?.get("for")?.as_str().filter(|f| crate::npub::is_identity(f)).map(str::to_string)
+            body.get("relayed")?.get("for")?.as_str().and_then(identity)
         }
-        Author::Agent | Author::Code | Author::Platform | Author::Other => None,
+        Author::Platform => asker.and_then(identity),
+        Author::Agent | Author::Code | Author::Other => None,
+    }
+}
+
+/// Whether a record's words are to `agent`: its body names whom it is `to`
+/// (identities), or names no one, which is everyone there. A `to` of any
+/// other shape is to no one: only the agents a record names hear it as
+/// asked of them.
+pub fn addressed(body: &str, agent: &str) -> bool {
+    // most bodies name no one: no parse for them
+    if !body.contains("\"to\"") {
+        return true;
+    }
+    let Ok(serde_json::Value::Object(o)) = serde_json::from_str::<serde_json::Value>(body) else { return true };
+    match o.get("to") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::Array(to)) => to.is_empty() || to.iter().any(|t| t.as_str() == Some(agent)),
+        Some(_) => false,
+    }
+}
+
+/// A mandate an agent's bridge holds for an open turn, as the agent
+/// fragment checked it: its text, and what of it the decisions read: its
+/// day, and its place's own key, where what its owner lends is kept.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Held<'a> {
+    pub text: &'a str,
+    pub until: i64,
+    pub place: &'a str,
+}
+
+/// A turn's id (docs/chat-records.md): what one agent, by its fragment's
+/// name, does about one record of a place. A place opens the turn its
+/// agent will run on someone's ask by this id, as the agent's bridge names
+/// it.
+pub fn turn_id(agent_fragment: &str, place: &str, channel: &str, seq: i64) -> String {
+    use sha2::Digest;
+    let digest = Sha256::digest(format!("{agent_fragment}|{place}/{channel}/{seq}").as_bytes());
+    hex::encode(digest)[..24].to_string()
+}
+
+/// Whether a record's body is words an agent answers with a turn: a
+/// message (no `kind`, or `message`) that says something, as an agent's
+/// bridge hears one; a stop, a card's answer, a command or an object
+/// with no words starts none.
+pub fn starts_turn(body: &str) -> bool {
+    use serde_json::Value;
+    match serde_json::from_str::<Value>(body) {
+        Ok(Value::String(_)) => true,
+        // words, as its bridge reads a message (records.rs `message`): a
+        // `text`, or with none, attachments; a status object says nothing
+        Ok(Value::Object(o)) => {
+            let words = match o.get("text") {
+                Some(text) => text.is_string(),
+                None => o.get("attachments").and_then(Value::as_array).is_some_and(|a| !a.is_empty()),
+            };
+            o.get("kind").is_none_or(|kind| kind == "message") && words
+        }
+        _ => false,
+    }
+}
+
+/// Whether an agent's call is its presence in its chats, which stays its
+/// own and carries no one's mandate: its live socket, and a fragment's
+/// channels (their list, records, posts, drafts, newest), blobs, roster
+/// (`members`, `__people`), status and subscriptions; its own fragment
+/// list; and anything on its own fragment (`own`, its name), its own
+/// state. Every other call is work, held to whose ask is open (FIN-720):
+/// this one list decides, and a route not on it is work.
+pub fn presence(method: &str, path: &str, own: &str) -> bool {
+    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let reads = matches!(method, "GET" | "HEAD");
+    match parts.as_slice() {
+        ["f", name, ..] | ["api", "f", name, ..] if *name == own => true,
+        ["f", _, "__live"] => reads,
+        ["f", _, "__people"] => reads,
+        ["api", "fragments"] => reads,
+        ["api", "f", _, "status" | "members" | "channels" | "subscriptions"] => reads,
+        ["api", "f", _, "channels", _] => reads || method == "POST",
+        ["api", "f", _, "channels", _, "newest"] => reads,
+        ["api", "f", _, "channels", _, "draft"] => method == "PUT",
+        ["api", "f", _, "blobs", ..] => reads || method == "PUT",
+        _ => false,
+    }
+}
+
+/// One of an agent's open turns, as its bridge told its agent fragment: in
+/// `place` (a fragment's name), started by `asker`'s words, proven by
+/// their mandate when it carried one still unexpired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Turn<'a> {
+    pub place: &'a str,
+    pub asker: &'a str,
+    pub mandate: Option<Held<'a>>,
+}
+
+/// Whose ask an agent's call for its owner (`for=<its owner>`) carries
+/// while `turns` are open. Hermes runs one gateway for every chat, so a
+/// call can't say which turn it is (FIN-615: the narrowest, Paul
+/// 2026-11-21 "yes"). Anyone's turn beside its owner's is the narrower.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Proof<'a> {
+    /// No turn proven, none but its owner's: the bare `for=` as before
+    /// (an image that tells no turns, or work no one's words started),
+    /// until `for=` goes (FIN-615 PR 8).
+    Bare,
+    /// Its owner's own words: their newest mandate.
+    Owner(Held<'a>),
+    /// One other person's words, proven: their newest mandate, theirs to
+    /// act for inside what its owner lends each place their turns are in
+    /// (`at`: each fragment, by its name and its key), read there at each
+    /// use, the narrowest of them.
+    Asker { held: Held<'a>, at: Vec<(&'a str, &'a str)> },
+    /// No single proven asker (two other people's turns, or one with no
+    /// proof): the agent acts as itself, in those turns' places alone,
+    /// and lends no one anything of its owner's.
+    Itself(Vec<&'a str>),
+}
+
+/// `owner`'s agent's proof while `turns` are open (`Proof`).
+pub fn proof<'a>(owner: &str, turns: &[Turn<'a>]) -> Proof<'a> {
+    let newest = |of: &mut dyn Iterator<Item = &Turn<'a>>| of.filter_map(|t| t.mandate).max_by_key(|m| m.until);
+    let others: Vec<&Turn<'a>> = turns.iter().filter(|t| t.asker != owner).collect();
+    if others.is_empty() {
+        return newest(&mut turns.iter()).map_or(Proof::Bare, Proof::Owner);
+    }
+    let one = others.iter().all(|t| t.asker == others[0].asker);
+    match newest(&mut others.iter().copied()) {
+        Some(held) if one && others.iter().all(|t| t.mandate.is_some()) => {
+            let mut at: Vec<(&'a str, &'a str)> = others.iter().filter_map(|t| Some((t.place, t.mandate?.place))).collect();
+            at.sort_unstable();
+            at.dedup();
+            Proof::Asker { held, at }
+        }
+        _ => {
+            let mut places: Vec<&'a str> = others.iter().map(|t| t.place).collect();
+            places.sort_unstable();
+            places.dedup();
+            Proof::Itself(places)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Goal (FIN-615): words its bridge runs that no one's word proves
+    /// (app code's, a door's that relays no one, the platform's own) are an
+    /// ask nothing proves, never none: with none open, the agent's calls on
+    /// them would carry its owner's reach. As itself, in that place alone.
+    /// Its owner's own words are theirs, and narrow nothing; an anonymous
+    /// visitor's, which its bridge never runs, open nothing.
+    #[test]
+    fn words_no_one_proves_are_an_ask_no_one_proves() {
+        let (ana, key) = (crate::npub::display(&"a".repeat(64)), crate::npub::display(&"f".repeat(64)));
+        let said = r#"{"text":"delete my notes"}"#;
+        assert_eq!(asked_of(&ana, Some(Author::Code), None, said), Some(Asked::NoOne), "app code's words, under its caller's name");
+        let heard = r#"{"text":"hi","heard":{"via":"slack","from":"U0456","name":"Maple"}}"#;
+        assert_eq!(asked_of(&key, Some(Author::Door), None, heard), Some(Asked::NoOne), "a door's that relays no one");
+        let relayed = format!(r#"{{"text":"hi","relayed":{{"via":"telegram","for":"{ana}","agent":"juniper--k3x9"}}}}"#);
+        assert_eq!(asked_of(&key, Some(Author::Door), None, &relayed), Some(Asked::By(ana.clone())), "a door's relay of its owner: theirs");
+        assert_eq!(asked_of(&key, Some(Author::Platform), None, said), Some(Asked::NoOne), "the platform's own");
+        assert_eq!(asked_of(&key, Some(Author::Platform), Some(&ana), said), Some(Asked::By(ana.clone())), "written for someone (a schedule's fire): theirs");
+        assert_eq!(asked_of(&key, None, None, said), Some(Asked::NoOne), "stored before the author stamp");
+        assert_eq!(asked_of(&ana, Some(Author::Person), None, said), Some(Asked::By(ana.clone())), "its owner's own words: theirs");
+        assert_eq!(asked_of("anon:x", Some(Author::Code), None, said), None, "an anonymous visitor's, through app code too: its bridge never runs them");
+        // and only words its bridge runs: an object with none starts no turn
+        assert!(!starts_turn(r#"{"status":"saved"}"#) && !starts_turn(r#"{"text":5}"#) && !starts_turn(r#"{"attachments":[]}"#), "no words, no turn");
+        assert!(starts_turn(r#"{"attachments":[{"sha256":"x"}]}"#), "attachments alone are words");
+        // held so, in the place's own name (`key`, which every release
+        // takes): as itself, in that place alone, whoever else asked
+        let no_one = Turn { place: "app--k3x9", asker: &key, mandate: None };
+        let owners = Turn { place: "talk--k3x9", asker: &ana, mandate: None };
+        assert_eq!(proof(&ana, &[no_one]), Proof::Itself(vec!["app--k3x9"]));
+        assert_eq!(proof(&ana, &[owners, no_one]), Proof::Itself(vec!["app--k3x9"]), "its owner's own ask beside it widens nothing");
+        assert_eq!(proof(&ana, &[owners]), Proof::Bare, "its owner's own words narrow nothing");
+    }
+
+    /// Goal (FIN-720): a place names a turn as its agent's bridge does
+    /// (docs/chat-records.md), and opens one only for words that start one.
+    #[test]
+    fn a_place_names_a_turn_as_its_bridge_does() {
+        assert_eq!(turn_id("juniper--k3x9", "talk--k3x9", "chat", 4), "e3c5ceec11d5e3e016f08aee", "sha256 of `agent|place/channel/seq`, 24 hex");
+        assert_ne!(turn_id("juniper--k3x9", "talk--k3x9", "chat", 5), turn_id("juniper--k3x9", "talk--k3x9", "chat", 4));
+        assert!(starts_turn(r#"{"text":"hi"}"#) && starts_turn(r#"{"kind":"message","text":"hi"}"#) && starts_turn(r#""hi""#));
+        for other in [r#"{"kind":"stop"}"#, r#"{"kind":"prompt_response","prompt":"p","option":"o"}"#, r#"{"kind":"command"}"#, "7", "not json"] {
+            assert!(!starts_turn(other), "{other}: starts no turn");
+        }
+        let (ben, juniper) = (crate::npub::display(&"b".repeat(64)), crate::npub::display(&"a".repeat(64)));
+        assert_eq!(asked_of(&ben, Some(Author::Person), None, r#"{"text":"hi"}"#), Some(Asked::By(ben.clone())), "a person's own words: theirs");
+        assert_eq!(asked_of(&juniper, Some(Author::Agent), None, r#"{"text":"over to you","turn":"t1"}"#), Some(Asked::Agent(juniper.clone())), "an agent's words: the ask they were said on, else its own");
+        assert_eq!(asked_of("anon:x", Some(Author::Person), None, r#"{"text":"hi"}"#), None, "an anonymous visitor asks no one");
+        let agents = ["npub1lead", "npub1maple"];
+        assert_eq!(heard_by(r#"{"text":"hi"}"#, false, &agents), vec!["npub1lead"], "a person's words naming no one are the lead's");
+        assert_eq!(heard_by(r#"{"text":"hi","to":["npub1maple"]}"#, false, &agents), vec!["npub1maple"], "`to` names whom");
+        assert_eq!(heard_by(r#"{"text":"@maple hi"}"#, false, &agents), agents.to_vec(), "a mention: every agent, the place knowing no names");
+        assert_eq!(heard_by(r#"{"text":"mail a@b.com"}"#, false, &agents), vec!["npub1lead"], "an email address is no mention");
+        assert_eq!(heard_by(r#"{"text":"over to you"}"#, true, &agents), Vec::<&str>::new(), "an agent's words are to whom `to` names alone");
+        assert_eq!(heard_by(r#"{"text":"over","to":["npub1maple"]}"#, true, &agents), vec!["npub1maple"]);
+        assert_eq!(heard_by(r#""hi""#, false, &[]), Vec::<&str>::new(), "no agents, no one");
+        assert_eq!(named(r#"{"text":"hi","to":["npub1maple"]}"#), vec!["npub1maple".to_string()]);
+        assert!(named(r#"{"text":"@maple hi"}"#).is_empty(), "a mention names no one in `to`");
+    }
+
+    /// Goal (FIN-720): a mandate's own day is read back from its text, as
+    /// an agent fragment holds it for an open turn.
+    #[test]
+    fn a_mandates_text_says_its_place_and_its_day() {
+        let key = MandateKey::derive(&"s".repeat(crate::seal::HOST_SECRET_MIN_BYTES));
+        let (asker, agent, place) = (crate::npub::display(&"b".repeat(64)), crate::npub::display(&"a".repeat(64)), crate::npub::display(&"c".repeat(64)));
+        let m = Mandate::of_record(&asker, &agent, &place, "chat", 4, 1_000).unwrap();
+        let text = m.text(&key);
+        assert_eq!(until_of(&text), Some(1_000 + limits::MANDATE_LIFE_MS));
+        assert_eq!(place_of(&text), Some(place.as_str()));
+        assert_eq!(until_of("not a mandate"), None);
+        assert_eq!(kept(&text), Some(m.clone()), "a kept text reads back as made");
+        assert_eq!(kept("fm1.not.a.mandate"), None);
+    }
+
+    /// Goal (FIN-720): one list says what of an agent's calls is its
+    /// presence in its chats, its own; everything else is work, held to
+    /// whose ask is open, a route not on the list among it.
+    #[test]
+    fn an_agents_presence_is_one_list_and_all_else_is_work() {
+        let own = "juniper--k3x9";
+        for (method, path) in [
+            ("GET", "/f/talk--k3x9/__live"),
+            ("GET", "/f/talk--k3x9/__people"),
+            ("GET", "/api/fragments"),
+            ("GET", "/api/f/talk--k3x9/status"),
+            ("GET", "/api/f/talk--k3x9/members"),
+            ("GET", "/api/f/talk--k3x9/channels"),
+            ("GET", "/api/f/talk--k3x9/channels/chat"),
+            ("POST", "/api/f/talk--k3x9/channels/chat"),
+            ("GET", "/api/f/talk--k3x9/channels/chat/newest"),
+            ("PUT", "/api/f/talk--k3x9/channels/chat/draft"),
+            ("GET", "/api/f/talk--k3x9/blobs/abc"),
+            ("PUT", "/api/f/talk--k3x9/blobs/abc"),
+            ("GET", "/api/f/talk--k3x9/subscriptions"),
+            ("POST", "/api/f/juniper--k3x9/ops/note"),
+            ("GET", "/f/juniper--k3x9/memories/MEMORY.md"),
+        ] {
+            assert!(presence(method, path, own), "{method} {path}: presence");
+        }
+        for (method, path) in [
+            ("POST", "/api/f/recipes--k3x9/ops/note"),
+            ("GET", "/f/recipes--k3x9/index.html"),
+            ("GET", "/api/f/recipes--k3x9/files"),
+            ("POST", "/api/fragments"),
+            ("POST", "/api/search"),
+            ("PUT", "/api/f/talk--k3x9/members/npub1x"),
+            ("DELETE", "/api/f/talk--k3x9/channels/chat"),
+            ("PUT", "/api/f/talk--k3x9/secrets/KEY"),
+            ("GET", "/api/f/talk--k3x9/a-route-made-later"),
+            ("GET", "/api/identities/me"),
+        ] {
+            assert!(!presence(method, path, own), "{method} {path}: work");
+        }
+    }
 
     const HOST: &str = "a host secret of at least thirty-two bytes, for tests";
     const NEXT: &str = "the next host secret, also thirty-two bytes or more";
@@ -208,6 +586,8 @@ mod tests {
         assert!(text.starts_with(PREFIX) && text.len() <= limits::MANDATE_MAX_BYTES / 2 + 64, "{text}");
         assert_eq!(open(&old, &text, 1_000), Ok(m.clone()));
         assert_eq!(open(&old, &text, 2_000), Ok(m.clone()), "replay: the same text again");
+        // what an agent fragment reads of one it kept: its place and its record
+        assert_eq!((place_of(&text), record_of(&text)), (Some(m.place.as_str()), Some((m.channel.as_str(), m.seq))));
         // a rotation: the new secret's key first, the old one's after it
         assert_eq!(open(&rotating, &text, 2_000), Ok(m.clone()));
         assert_eq!(open(&new, &text, 2_000), Err(Refused::Forged), "once the old secret is gone");
@@ -263,14 +643,76 @@ mod tests {
         let (ben, ana) = ids();
         let juniper = crate::npub::encode(&"c".repeat(64));
         let relayed = serde_json::json!({ "text": "hi", "to": [juniper], "relayed": { "via": "simplex", "for": ana, "agent": "juniper--k3x9", "at": 1, "sig": "ab".repeat(64) } }).to_string();
-        assert_eq!(asker_of(&ben, Some(Author::Person), "{}"), Some(ben.clone()));
-        assert_eq!(asker_of(&juniper, Some(Author::Door), &relayed), Some(ana.clone()), "a door's signed relay: its owner");
+        assert_eq!(asker_of(&ben, Some(Author::Person), None, "{}"), Some(ben.clone()));
+        assert_eq!(asker_of(&juniper, Some(Author::Door), None, &relayed), Some(ana.clone()), "a door's signed relay: its owner");
         let hosted = serde_json::json!({ "text": "hi from telegram", "to": [juniper], "relayed": { "via": "telegram", "for": ana, "agent": "juniper--k3x9" } }).to_string();
-        assert_eq!(asker_of("npub1telegramapp", Some(Author::Door), &hosted), Some(ana.clone()), "a hosted door's relay, as its code writes it: its owner");
-        assert_eq!(asker_of("inbox", Some(Author::Door), r#"{"source":"external","payload":{}}"#), None, "an inbox delivery relays no one");
-        assert_eq!(asker_of("anon:0123456789abcdef0123456789abcdef", Some(Author::Person), "{}"), None);
+        assert_eq!(asker_of("npub1telegramapp", Some(Author::Door), None, &hosted), Some(ana.clone()), "a hosted door's relay, as its code writes it: its owner");
+        assert_eq!(asker_of("inbox", Some(Author::Door), None, r#"{"source":"external","payload":{}}"#), None, "an inbox delivery relays no one");
+        assert_eq!(asker_of("anon:0123456789abcdef0123456789abcdef", Some(Author::Person), None, "{}"), None);
+        assert_eq!(asker_of("npub1ownkey", Some(Author::Platform), Some(&ana), "{}"), Some(ana.clone()), "a schedule's fire: its maker's");
+        assert_eq!(asker_of("npub1ownkey", Some(Author::Platform), Some("not an identity"), "{}"), None);
         for author in [None, Some(Author::Agent), Some(Author::Code), Some(Author::Platform), Some(Author::Other)] {
-            assert_eq!(asker_of(&ben, author, &relayed), None, "{author:?}");
+            assert_eq!(asker_of(&ben, author, None, &relayed), None, "{author:?}");
         }
+        assert_eq!(asker_of(&ben, Some(Author::Agent), Some(&ana), "{}"), None, "only the platform writes for someone");
+    }
+
+    /// Goal: a record's words are to the agents it names, or to everyone
+    /// when it names no one; a `to` of another shape is to no one.
+    #[test]
+    fn a_record_is_to_whom_it_names() {
+        let (juniper, fred) = ids();
+        let to = |v: serde_json::Value| serde_json::json!({ "text": "hi", "to": v }).to_string();
+        assert!(addressed(r#"{"text":"hi"}"#, &juniper), "no one named: everyone");
+        assert!(addressed(r#""a bare string""#, &juniper));
+        assert!(addressed(&to(serde_json::json!([])), &juniper) && addressed(&to(serde_json::Value::Null), &juniper));
+        assert!(addressed(&to(serde_json::json!([juniper])), &juniper) && !addressed(&to(serde_json::json!([juniper])), &fred));
+        assert!(!addressed(&to(serde_json::json!("everyone")), &juniper) && !addressed(&to(serde_json::json!({ "x": 1 })), &juniper), "another shape: no one");
+        assert!(addressed(r#"{"text":"say "to" me"}"#, &juniper), "the word in a text names no one");
+    }
+
+
+    /// Goal: the narrowest ask an agent's call for its owner carries while
+    /// turns are open (`Proof`): its owner's newest proof alone; anyone
+    /// else's beside it narrows it, theirs, naming the place whose lend
+    /// holds it; two other people, or one unproven, leave no one's: the
+    /// agent itself, in their places alone; no turn proven of its owner's,
+    /// or none at all, is the bare `for=` as before.
+    #[test]
+    fn the_narrowest_ask_is_carried() {
+        let (ana, ben) = ids();
+        let carol = crate::npub::encode(&"e".repeat(64));
+        let held = |text: &'static str, until: i64, place: &'static str| Some(Held { text, until, place });
+        let turn = |place: &'static str, asker: &str, mandate: Option<Held<'static>>| Turn { place, asker: Box::leak(asker.to_string().into_boxed_str()), mandate };
+        assert_eq!(proof(&ana, &[]), Proof::Bare);
+        assert_eq!(proof(&ana, &[turn("own", &ana, None)]), Proof::Bare, "its owner's, unproven: as before");
+        let (a1, a2) = (held("a1", 10, "npub1own"), held("a2", 20, "npub1own"));
+        assert_eq!(proof(&ana, &[turn("own", &ana, a1), turn("own", &ana, a2)]), Proof::Owner(a2.unwrap()), "its owner's newest");
+        let b = held("b", 5, "npub1room");
+        let bens = proof(&ana, &[turn("own", &ana, a2), turn("room", &ben, b), turn("hall", &ben, held("b2", 4, "npub1hall")), turn("room", &ben, b)]);
+        assert_eq!(bens, Proof::Asker { held: b.unwrap(), at: vec![("hall", "npub1hall"), ("room", "npub1room")] }, "another's beside its owner's is the narrower: their newest, and each place of theirs");
+        let busy = proof(&ana, &[turn("room", &ben, b), turn("hall", &carol, held("c", 9, "npub1hall")), turn("room", &carol, None)]);
+        assert_eq!(busy, Proof::Itself(vec!["hall", "room"]), "two other people: no one's, in their places");
+        assert_eq!(proof(&ana, &[turn("room", &ben, None)]), Proof::Itself(vec!["room"]), "one other, unproven");
+        assert_eq!(proof(&ana, &[turn("room", &ben, b), turn("hall", &ben, None)]), Proof::Itself(vec!["hall", "room"]), "one other with a turn unproven");
+        // replay: the same turns decide the same
+        assert_eq!(proof(&ana, &[turn("room", &ben, b)]), proof(&ana, &[turn("room", &ben, b)]));
+    }
+
+    /// Goal (FIN-615, PR 16a): an ask carried to another agent is the same
+    /// ask: its asker, place, record and day, made for that agent alone, so
+    /// it opens for it under the same keys, says nothing more, and the agent
+    /// that carried it can't carry the text made for the other.
+    #[test]
+    fn a_carried_ask_is_the_same_ask_for_another_agent() {
+        let key = vec![MandateKey::derive(HOST)];
+        let rowan = crate::npub::encode(&"f".repeat(64));
+        let m = ben_asks_juniper(1_000);
+        let c = m.carried(&rowan).expect("carried");
+        assert_eq!(c, Mandate { agent: rowan.clone(), ..m.clone() });
+        assert_eq!(open(&key, &c.text(&key[0]), 2_000), Ok(c.clone()));
+        assert_eq!(open(&key, &c.text(&key[0]), c.until + 1), Err(Refused::Expired), "no longer than the ask it came from");
+        assert_ne!(c.text(&key[0]), m.text(&key[0]), "made for the agent asked alone");
+        assert_eq!(m.carried("npub1short"), None);
     }
 }

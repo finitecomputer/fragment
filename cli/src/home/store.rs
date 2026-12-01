@@ -24,6 +24,14 @@
 //! still where it was, and names that place; a name too long for its
 //! note's own is named short (`offload::note_name`).
 //!
+//! **A path git refuses is kept the same way** (FIN-863). Storage is git,
+//! which refuses a path with a `.git` part (a worktree's or a submodule's
+//! `.git` file, a file in a `.git` folder) or a name Windows reads as one
+//! (`codestorage::git_takes`). Such a file is a group alone under a short
+//! place too, and one whose own name git refuses is kept there by another
+//! (`~` for its first letter, its record's `stored`), so `--back` brings it
+//! back by its own name.
+//!
 //! **Proven before its note.** A group's parts are committed, then found
 //! at main, each the size it was written, and each blob in the store. Only
 //! then is its note written (whole, never over another: offload's
@@ -40,16 +48,22 @@
 //! path a run writes is checked first against every other, and against
 //! what the notes keep: a file named as another's part never takes it.
 //!
-//! **One storage fragment holds at most `STORE_FILES_MAX` files**, what a
-//! person's export takes of one. A home with more is kept in several: a run
-//! stops before the first note past it and says what is left, for another
-//! (`--store` again, naming the next).
+//! **One storage fragment holds at most `STORE_FILES_MAX` files and
+//! `STORE_BYTES_MAX` bytes**, what a person's export takes of one (FIN-869:
+//! past either, the whole export fails). What it holds is counted as the
+//! export counts it, a blob at its own size (`export_sizes`), whoever wrote
+//! it. A home with more is kept in several: a run stops before the first
+//! note past either and says what is left, for another (`--store` again,
+//! naming the next). A file alone past it is refused before anything is
+//! written, as a name too long is: a note names one fragment, so a file is
+//! never split across two.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, Context, Result};
 use fragment_core::blob;
+use fragment_core::codestorage::git_takes;
 use fragment_proto::RepoPath;
 use serde::Serialize;
 
@@ -71,6 +85,19 @@ pub const NOTE_BYTES_MAX: u64 = fragment_core::computer::ROOM_TOLD_MAX / 3;
 /// takes of one fragment, less room for its own (manifest, and the like).
 pub const STORE_FILES_MAX: usize = fragment_core::export::limits::FILES_MAX - STORE_ROOM;
 const STORE_ROOM: usize = 16;
+/// The bytes one storage fragment holds, at most (FIN-869): what a
+/// person's export takes of one fragment's part (`FRAGMENT_MAX_BYTES`;
+/// past it the whole export fails, every time), less room for its own:
+/// each file's header and padding in the archive (`ENTRY_ROOM` at most),
+/// and its manifest, meta and the like. Counted as the export counts
+/// them: a blob at its own size, never its pointer's (`export_sizes`).
+pub const STORE_BYTES_MAX: u64 = fragment_core::export::limits::FRAGMENT_MAX_BYTES - STORE_BYTES_ROOM;
+const STORE_BYTES_ROOM: u64 = fragment_core::export::limits::GIB;
+/// One file's header and padding in the archive, at most: a pax header,
+/// its record and the file's own (a path past ustar's), three blocks, and
+/// its last block's padding (`a_storage_fragment_at_its_most_is_within_the_exports`).
+const ENTRY_ROOM: u64 = 4 * fragment_core::export::BLOCK as u64;
+const _: () = assert!(fragment_core::export::limits::FILES_MAX as u64 * ENTRY_ROOM <= STORE_BYTES_ROOM / 8, "every file's header and padding is a small part of the room");
 /// Copies on the platform at once.
 const COPIES_AT_ONCE: usize = 4;
 /// The parts of a group read or copied before they are committed, at most:
@@ -78,6 +105,7 @@ const COPIES_AT_ONCE: usize = 4;
 const WINDOW: usize = 16;
 const _: () = assert!(NOTE_FILES_MAX as u64 <= offload::PARTS_MAX && STORE_FILES_MAX as u64 <= offload::PARTS_MAX, "a note a store writes is one offload reads");
 const _: () = assert!(NOTE_BYTES_MAX > 0 && NOTE_BYTES_MAX < fragment_core::computer::ROOM_TOLD_MAX, "a note comes back where there is room");
+const _: () = assert!(NOTE_BYTES_MAX < STORE_BYTES_MAX, "a folder's note fits one storage fragment: only a file alone can be past it");
 
 /// Where a file too deep for its own place is kept (FIN-755): under
 /// `<root>/.long/`, in a folder named by its path's sha256 (the first
@@ -86,20 +114,56 @@ const _: () = assert!(NOTE_BYTES_MAX > 0 && NOTE_BYTES_MAX < fragment_core::comp
 /// named by the first `SHORT_HEX` of the sha256 of `<root>/<its path>`,
 /// with room for any name a file system keeps (`offload::NAME_MAX`). Its
 /// note is where the file was, as every note is, and names this place (a
-/// record's `at`), so `--back` brings it there unchanged.
+/// record's `at`), so `--back` brings it there unchanged. A file at a path
+/// git refuses (FIN-863) is kept the same way.
 const LONG: &str = ".long";
 const LONG_HEX: usize = 24;
 const SHORT_HEX: usize = 16;
 
 /// Whether `path` of the home has its own place in storage, `<root>/<path>`,
 /// for any part it could be in: a repo path, as `offload::record_of` checks
-/// a note's.
+/// a note's, that git takes, whole and as a part (FIN-863).
 fn fits(root: &str, path: &str) -> bool {
-    RepoPath::parse(&format!("{root}/{path}.part-{n}-of-{n}", n = offload::PARTS_MAX)).is_ok()
+    let own = format!("{root}/{path}");
+    git_takes(&own) && git_takes(&format!("{own}.part-{n}-of-{n}", n = offload::PARTS_MAX))
+}
+
+/// The name a file alone is kept by in its short place: its own, or, when
+/// git refuses that (`.git`, `git~1`: FIN-863), its own with `~` for its
+/// first letter, as long, which git takes. Its record names it (`stored`).
+fn kept_name(name: &str) -> Option<String> {
+    match git_takes(&format!("{LONG}/{name}")) {
+        true => None,
+        // a name git refuses begins `.git` or `git~1`, a letter of one byte
+        false => name.get(1..).map(|rest| format!("~{rest}")),
+    }
 }
 
 fn coded(code: Code, msg: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(CodedError { code, msg: msg.into() })
+}
+
+/// What `into` holds as a person's export counts it (FIN-869): each of its
+/// own files at main, by path, at its size (a blob's, never its pointer's),
+/// as the platform lists them (`GET /api/f/{name}/files`, the listing the
+/// export reads). Its pin is refreshed first, so the listing is of main at
+/// `head`; one of another (a writer between, or a pin behind) is refused,
+/// never guessed at.
+pub(crate) fn export_sizes(c: &Client, into: &str, head: Option<&str>) -> Result<HashMap<String, u64>> {
+    c.call_as::<serde_json::Value>(c.post_json(&format!("/api/f/{into}/refresh"), &fragment_proto::Refresh { moved: Some(MAIN.to_string()) })?)?;
+    let listed: serde_json::Value = c.call_as(c.get(&format!("/api/f/{into}/files"))?)?;
+    if listed["ref"].as_str() != head {
+        bail!(coded(Code::Conflict, format!("{into}'s files changed as they were counted (another writer, or the platform behind): nothing was written. Run this again")));
+    }
+    let files = listed["files"].as_array().ok_or_else(|| anyhow!("{into}'s files listed no files"))?;
+    files
+        .iter()
+        .filter(|f| f["release"] != true)
+        .map(|f| match (f["path"].as_str(), f["size"].as_u64()) {
+            (Some(path), Some(size)) => Ok((path.to_string(), size)),
+            _ => Err(anyhow!("{into}'s files listed one without its path and size: {f}")),
+        })
+        .collect()
 }
 
 /// What `keep` did, and what it leaves for another storage fragment.
@@ -151,21 +215,25 @@ impl Group {
         notes.join(self.parent()).join(offload::note_name(self.name()))
     }
 
-    /// Its place in storage, its note's `at`: where it is in the home, under
-    /// `root`; or, a file alone too deep for that, a short one (`LONG`), or
-    /// a shorter one for a name too long for that. None when none is a
-    /// place a note can name (its name past a file system's).
-    fn at(&self, root: &str) -> Option<String> {
+    /// Its place in storage, its note's `at`, and the name its file is kept
+    /// by there when not its own: where it is in the home, under `root`;
+    /// or, a file alone too deep for that or at a path git refuses, a short
+    /// one (`LONG`), or a shorter one for a name too long for that, by
+    /// `kept_name`. None when none is a place a note can name (its name
+    /// past a file system's).
+    fn at(&self, root: &str) -> Option<(String, Option<String>)> {
         let parent = self.parent();
         if self.folder || fits(root, &self.key) {
-            return Some(if parent.is_empty() { root.to_string() } else { format!("{root}/{parent}") });
+            return Some((if parent.is_empty() { root.to_string() } else { format!("{root}/{parent}") }, None));
         }
+        let stored = kept_name(self.name());
+        let name = stored.as_deref().unwrap_or(self.name());
         let long = format!("{root}/{LONG}/{}", &blob::sha256_hex(self.key.as_bytes())[..LONG_HEX]);
-        if fits(&long, self.name()) {
-            return Some(long);
+        if fits(&long, name) {
+            return Some((long, stored));
         }
         let short = format!("{LONG}/{}", &blob::sha256_hex(format!("{root}/{}", self.key).as_bytes())[..SHORT_HEX]);
-        fits(&short, self.name()).then_some(short)
+        fits(&short, name).then_some((short, stored))
     }
 
     /// Its parent folder in the home ("" at the top).
@@ -179,11 +247,12 @@ impl Group {
     }
 
     /// Its record, its files' sums as the zip names them, at `at` in the
-    /// storage fragment (`Group::at`).
-    fn record(&self, fragment: &str, at: String, notes: &Path, part_bytes: u64) -> Record {
+    /// storage fragment, a file alone kept by `stored` (`Group::at`).
+    fn record(&self, fragment: &str, (at, stored): (String, Option<String>), notes: &Path, part_bytes: u64) -> Record {
+        assert!(stored.is_none() || !self.folder, "only a file alone is kept by another name");
         let parent = self.parent();
         let rel = |p: &str| if parent.is_empty() { p.to_string() } else { p[parent.len() + 1..].to_string() };
-        let files: Vec<Moved> = self.files.iter().map(|k| Moved { path: rel(&k.path), size: k.size, sha256: None, crc32: Some(k.crc32), mode: k.mode }).collect();
+        let files: Vec<Moved> = self.files.iter().map(|k| Moved { path: rel(&k.path), stored: stored.clone(), size: k.size, sha256: None, crc32: Some(k.crc32), mode: k.mode }).collect();
         // a folder's folders, its own first (a child sorts after its parent)
         let mut dirs = BTreeSet::new();
         if self.folder {
@@ -203,8 +272,9 @@ impl Group {
 /// The groups of `keep`, each a note's worth: a file's group is the
 /// outermost folder on its way whose kept files are within a note's
 /// bounds, else the file alone. A file too deep for its own place under
-/// `root` (`fits`) is alone, whatever its folder: kept elsewhere (`LONG`),
-/// it is no part of its folder's note. Iterative, in path order.
+/// `root`, or at a path git refuses there (`fits`), is alone, whatever its
+/// folder: kept elsewhere (`LONG`), it is no part of its folder's note.
+/// Iterative, in path order.
 fn groups(keep: Vec<Keep>, part_bytes: u64, root: &str) -> Vec<Group> {
     assert!(part_bytes > 0, "a part holds bytes");
     let (keep, deep): (Vec<Keep>, Vec<Keep>) = keep.into_iter().partition(|k| fits(root, &k.path));
@@ -309,12 +379,13 @@ enum Kept {
 /// Keeps `keep` (every file of `src` not brought otherwise) in the storage
 /// fragment `into`, with a note for each group under `notes`.
 pub fn keep(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &Path) -> Result<Stored> {
-    keep_within(c, src, keep, into, notes, STORE_FILES_MAX)
+    keep_within(c, src, keep, into, notes, STORE_FILES_MAX, STORE_BYTES_MAX)
 }
 
-/// `keep`, a storage fragment holding at most `files_max` files.
-fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &Path, files_max: usize) -> Result<Stored> {
-    assert!(files_max <= STORE_FILES_MAX, "a storage fragment holds what an export takes");
+/// `keep`, a storage fragment holding at most `files_max` files and
+/// `bytes_max` bytes.
+fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &Path, files_max: usize, bytes_max: u64) -> Result<Stored> {
+    assert!(files_max <= STORE_FILES_MAX && bytes_max <= STORE_BYTES_MAX, "a storage fragment holds what an export takes");
     if src.kind() == "folder" {
         bail!(coded(Code::InvalidUsage, "--store keeps a zip's or a stage's files, whose CRC-32 each note names: zip the folder first"));
     }
@@ -325,8 +396,8 @@ fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &
     let part_bytes = crate::session::upload_max(&list, c.agent().is_some());
 
     // this notes folder's own place in storage: its name, never `LONG`,
-    // where any notes folder's long names are kept
-    let root = notes.file_name().and_then(|n| n.to_str()).filter(|n| *n != LONG && RepoPath::parse(&format!("{n}/x")).is_ok()).map(str::to_string);
+    // where any notes folder's long names are kept, nor one git refuses
+    let root = notes.file_name().and_then(|n| n.to_str()).filter(|n| *n != LONG && git_takes(&format!("{n}/x"))).map(str::to_string);
     let root = root.ok_or_else(|| coded(Code::InvalidUsage, format!("{}: --notes names a folder whose name a fragment's folder can be (such as home), but {LONG}", notes.display())))?;
 
     // what the notes keep: each file as kept (its size and sums), and the
@@ -394,6 +465,9 @@ fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &
         None => HashMap::new(),
     };
     let had_manifest = there.contains_key("fragment.json");
+    // what it holds as its person's export counts it, by path, and in all
+    let mut sizes = export_sizes(c, &into, head.as_deref())?;
+    let mut bytes_held: u64 = sizes.values().sum();
     let mut done = Stored { fragment: into.clone(), notes: notes.display().to_string(), files: 0, bytes: 0, notes_written: 0, already, already_bytes, more: None };
     let groups = groups(todo, part_bytes, &root);
     let records: Vec<Record> = groups
@@ -415,11 +489,30 @@ fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &
         for (k, f) in g.files.iter().zip(&r.files) {
             for (part, _) in r.parts(f) {
                 RepoPath::parse(&part).map_err(|e| coded(Code::InvalidUsage, format!("{} cannot be kept as {e}", k.path)))?;
+                if !git_takes(&part) {
+                    bail!(coded(Code::InvalidUsage, format!("{} cannot be kept as {part}, a path git refuses: nothing was written", k.path)));
+                }
                 if let Some(other) = taken.insert((into.clone(), part.clone()), k.path.clone()).filter(|o| *o != k.path) {
                     bail!(coded(Code::InvalidRequest, format!("{} and {other} would both be kept as {part}: nothing was written", k.path)));
                 }
             }
         }
+        // a note names one fragment, so a group past what one holds (a
+        // file alone: a folder's note is far within) is never split
+        let bytes = g.files.iter().map(|k| k.size).sum::<u64>();
+        if bytes > bytes_max {
+            bail!(coded(Code::TooLarge, format!("{} is {}, more than one storage fragment holds ({}, what a person's export takes of one fragment): it cannot be kept. Nothing was written", g.key, size(bytes), size(bytes_max))));
+        }
+    }
+    // nor a folder of another, in storage or among the notes: git, and a
+    // file system, hold a path as a file or a folder, never both (a home's
+    // own `.long` file, beside a file kept under `.long/`)
+    let stored: BTreeSet<&str> = there.keys().map(String::as_str).chain(taken.keys().filter(|(f, _)| *f == into).map(|(_, p)| p.as_str())).collect();
+    if let Some(both) = stored.iter().find_map(|p| p.match_indices('/').map(|(i, _)| &p[..i]).find(|up| stored.contains(up))) {
+        bail!(coded(Code::InvalidRequest, format!("{both} in {into} would be a file and a folder both, which git can't hold: nothing was written")));
+    }
+    if let Some(both) = noted.iter().find_map(|n| n.ancestors().skip(1).find(|up| noted.contains(*up))) {
+        bail!(coded(Code::InvalidRequest, format!("{} would be a note and a folder of notes, a file and a folder both: nothing was written", both.display())));
     }
     let total = groups.len();
     for (n, (g, r)) in groups.iter().zip(&records).enumerate() {
@@ -433,7 +526,11 @@ fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &
         if new > files_max {
             bail!(coded(Code::TooLarge, format!("{} is {new} parts, more than a storage fragment holds ({files_max}): it is not kept", g.key)));
         }
-        if there.len() + new > files_max {
+        // its bytes once kept: each part's, in place of what its path holds
+        // now (a run cut off wrote some), each path once
+        let replaced: u64 = parts.iter().filter_map(|p| sizes.get(&p.3)).sum();
+        let bytes_after = bytes_held - replaced + parts.iter().map(|p| p.4).sum::<u64>();
+        if there.len() + new > files_max || bytes_after > bytes_max {
             let rest = &groups[n..];
             done.more = Some(More { files: rest.iter().map(|g| g.files.len()).sum(), bytes: rest.iter().flat_map(|g| &g.files).map(|k| k.size).sum() });
             break;
@@ -488,6 +585,8 @@ fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &
                 }
             }
         }
+        sizes.extend(kept.iter().map(|(path, len, _)| (path.clone(), *len)));
+        bytes_held = bytes_after;
         let note = g.note(&notes);
         let dir = note.parent().expect("a note has a folder");
         std::fs::create_dir_all(dir).with_context(|| format!("making {}", dir.display()))?;
@@ -658,9 +757,10 @@ mod tests {
         let stored = b.stored.as_ref().expect("kept");
         assert_eq!((b.home_files, b.unread), (files.len(), 1), "the key file, unread");
         assert_eq!(b.files + stored.files, files.len() - 1, "every other file brought or kept");
+        let by_notes = kept_by_notes(&s);
         for (path, want) in &files {
             let here = path.strip_prefix("work/").and_then(|rel| kept(&s.mock, FILES, &format!("files/{rel}")));
-            let there = kept(&s.mock, STORE, &format!("home/{path}"));
+            let there = by_notes.get(path).cloned();
             match path.as_str() {
                 "work/proj/.npmrc" => assert!(here.is_none() && there.is_none(), "{path}: never read, kept nowhere"),
                 _ => assert!((here.as_ref() == Some(want)) ^ (there.as_ref() == Some(want)), "{path}: in one place, whole ({:?} {:?})", here.map(|b| b.len()), there.map(|b| b.len())),
@@ -716,8 +816,9 @@ mod tests {
         let stored = b.stored.unwrap();
         assert_eq!(stored.already, cut, "what was proven before is kept already");
         assert_eq!(b.files + b.already + stored.files + stored.already, files.len() - 1);
+        let by_notes = kept_by_notes(&s);
         for (path, want) in files.iter().filter(|(p, _)| !p.starts_with("work/notes") && !p.starts_with("work/photos") && !p.ends_with(".npmrc")) {
-            assert_eq!(kept(&s.mock, STORE, &format!("home/{path}")).as_ref(), Some(want), "{path}");
+            assert_eq!(by_notes.get(path), Some(want), "{path}");
         }
         let named: usize = notes_under(&s.notes, &|_| false).unwrap().iter().map(|(_, r)| r.files.len()).sum();
         assert_eq!(named, stored.files + stored.already, "each file named by one note");
@@ -732,21 +833,123 @@ mod tests {
         let files = home();
         let s = setup(&files);
         let rest: Vec<String> = s.src.entries().iter().map(|e| e.path.clone()).filter(|p| !p.starts_with("work/notes")).collect();
-        // its own self (2 parts) fits; its work (8 parts) does not, beside it
-        let first = keep_within(&s.c, &s.src, rest.clone(), STORE, &s.notes, 8).unwrap();
+        // its own self (2 parts) fits; its work (7 parts; its project's
+        // history, at a path git refuses, is alone) does not, beside it
+        let first = keep_within(&s.c, &s.src, rest.clone(), STORE, &s.notes, 8, STORE_BYTES_MAX).unwrap();
         let more = first.more.expect("it is full");
         assert!(first.files > 0 && s.mock.paths(STORE, "main").len() <= 8, "{first:?}");
         // a group no storage fragment could hold is refused, never put off
         s.mock.seed_repo("old-storage-3--f6g7", &[]);
-        let e = keep_within(&s.c, &s.src, rest.clone(), "old-storage-3--f6g7", &s.notes, 7).err().map(|e| format!("{e:#}")).unwrap_or_default();
+        let e = keep_within(&s.c, &s.src, rest.clone(), "old-storage-3--f6g7", &s.notes, 6, STORE_BYTES_MAX).err().map(|e| format!("{e:#}")).unwrap_or_default();
         assert!(e.contains("more than a storage fragment holds"), "{e}");
         let second_name = "old-storage-2--d4e5";
         s.mock.seed_repo(second_name, &[]);
-        let second = keep_within(&s.c, &s.src, rest.clone(), second_name, &s.notes, STORE_FILES_MAX).unwrap();
+        let second = keep_within(&s.c, &s.src, rest.clone(), second_name, &s.notes, STORE_FILES_MAX, STORE_BYTES_MAX).unwrap();
         assert!(second.more.is_none());
         assert_eq!((second.files, second.already), (more.files, first.files));
         let fragments: BTreeSet<String> = notes_under(&s.notes, &|_| false).unwrap().into_iter().map(|(_, r)| r.fragment).collect();
         assert_eq!(fragments, BTreeSet::from([STORE.to_string(), second_name.to_string()]));
+    }
+
+    /// The bytes `fragment` holds as its person's export counts them.
+    fn held_bytes(s: &Setup, fragment: &str) -> u64 {
+        export_sizes(&s.c, fragment, s.mock.branch(fragment, "main").as_deref()).unwrap().values().sum()
+    }
+
+    /// Goal (FIN-869): a storage fragment holds what an export takes of one
+    /// in bytes too, counted as the export counts them (a blob at its own
+    /// size, what it held before among them, and a file kept under `.long`
+    /// as any other): a home past it is kept in several, each run that
+    /// fills one saying what is left and the next keeping it in another,
+    /// each within its bytes; every file kept whole, once, and its note
+    /// brings it back from where it is. Replay: nothing more, nothing
+    /// committed. Method: fragments of 10 MiB at most, the first holding a
+    /// blob of 1 MiB already (its pointer 132 bytes), and a 2 MiB file at a
+    /// path git refuses (FIN-863), which fits no fragment beside the work.
+    #[test]
+    fn a_storage_fragment_holds_the_bytes_an_export_takes_of_one() {
+        let mut files = home();
+        files.push(("work/sub/.GIT".into(), bytes(2 * MIB, 29)));
+        let s = setup(&files);
+        let rest: Vec<String> = s.src.entries().iter().map(|e| e.path.clone()).filter(|p| !p.starts_with("work/notes")).collect();
+        let before = bytes(MIB, 1);
+        s.mock.seed_repo(STORE, &[("2026-11-30T000000Z-ab12/old.bin", blob::pointer(&blob::sha256_hex(&before), MIB as u64).as_bytes())]);
+        let cap = 10 * MIB as u64;
+        // its own self (0.3 MiB) fits beside the blob; its work (9 MiB) does not
+        let first = keep_within(&s.c, &s.src, rest.clone(), STORE, &s.notes, STORE_FILES_MAX, cap).unwrap();
+        let more = first.more.expect("it is full");
+        assert!(first.files > 0 && held_bytes(&s, STORE) <= cap, "{first:?}: {} bytes", held_bytes(&s, STORE));
+        // its work fits the second; the file kept under `.long` does not, beside it
+        let (second_name, third_name) = ("old-storage-2--d4e5", "old-storage-3--f6g7");
+        s.mock.seed_repo(second_name, &[]);
+        let second = keep_within(&s.c, &s.src, rest.clone(), second_name, &s.notes, STORE_FILES_MAX, cap).unwrap();
+        let left = second.more.expect("the second is full");
+        assert!(held_bytes(&s, second_name) <= cap && (left.files, left.bytes) == (1, 2 * MIB as u64), "{second:?}");
+        s.mock.seed_repo(third_name, &[]);
+        let third = keep_within(&s.c, &s.src, rest.clone(), third_name, &s.notes, STORE_FILES_MAX, cap).unwrap();
+        assert!(third.more.is_none() && held_bytes(&s, third_name) <= cap, "{third:?}");
+        assert_eq!((second.files + third.files, third.already), (more.files, first.files + second.files));
+        let by_notes = kept_by_notes(&s);
+        for (path, want) in files.iter().filter(|(p, _)| rest.contains(p)) {
+            assert_eq!(by_notes.get(path), Some(want), "{path}: kept whole");
+        }
+
+        // replay: nothing kept twice, nothing committed
+        let head = s.mock.branch(third_name, "main");
+        let again = keep_within(&s.c, &s.src, rest.clone(), third_name, &s.notes, STORE_FILES_MAX, cap).unwrap();
+        assert!(again.more.is_none() && (again.files, again.already) == (0, first.files + second.files + third.files), "{again:?}");
+        assert_eq!(s.mock.branch(third_name, "main"), head);
+
+        // back: the video's note names the second, the `.GIT`'s the third (under `.long`), and each brings its own
+        let notes = notes_under(&s.notes, &|_| false).unwrap();
+        for (path, fragment) in [("work/videos/big.mp4", second_name), ("work/sub/.GIT", third_name)] {
+            let held_here = |(note, r): &&(PathBuf, Record)| r.files.iter().any(|f| note.parent().and_then(|d| d.strip_prefix(&s.notes).ok()).is_some_and(|d| d.join(&f.path) == Path::new(path)));
+            let (note, r) = notes.iter().find(held_here).expect("its note");
+            assert_eq!(r.fragment, fragment, "{path}");
+            crate::offload::back(&s.c, note).unwrap();
+            assert_eq!(std::fs::read(s.notes.join(path)).unwrap(), files.iter().find(|(p, _)| p == path).unwrap().1, "{path}: back");
+        }
+    }
+
+    /// Invalid (FIN-869): a file past what one storage fragment holds (no
+    /// fragment's part of an export takes it) is refused before anything
+    /// is written, by its name, as a name too long is: never split, never
+    /// half kept. And a count of what a fragment holds that is not of its
+    /// main (a pin behind it) is refused, never guessed at. Method: a
+    /// fragment of 10 MiB at most, a file of 11.
+    #[test]
+    fn a_file_past_what_a_storage_fragment_holds_is_refused_before_anything_is_written() {
+        let mut files = home();
+        files.push(("disk.img".into(), bytes(11 * MIB, 23)));
+        let s = setup(&files);
+        let rest: Vec<String> = s.src.entries().iter().map(|e| e.path.clone()).collect();
+        let head = s.mock.branch(STORE, "main");
+        let e = keep_within(&s.c, &s.src, rest.clone(), STORE, &s.notes, STORE_FILES_MAX, 10 * MIB as u64).err().map(|e| format!("{e:#}")).unwrap_or_default();
+        assert!(e.contains("disk.img is 11.5 MB, more than one storage fragment holds (10.5 MB,") && e.contains("Nothing was written"), "{e}");
+        assert_eq!(s.mock.branch(STORE, "main"), head);
+        assert!(notes_under(&s.notes, &|_| false).unwrap().is_empty());
+        // its count of what is there of another main
+        s.mock.listing_lags(STORE, true);
+        let rest: Vec<String> = rest.into_iter().filter(|p| p != "disk.img").collect();
+        let e = keep_within(&s.c, &s.src, rest, STORE, &s.notes, STORE_FILES_MAX, 10 * MIB as u64).err().map(|e| format!("{e:#}")).unwrap_or_default();
+        assert!(e.contains("changed as they were counted") && e.contains("nothing was written"), "{e}");
+        assert_eq!(s.mock.branch(STORE, "main"), head);
+        assert!(notes_under(&s.notes, &|_| false).unwrap().is_empty());
+    }
+
+    /// Goal (FIN-869): a storage fragment at its most is within what the
+    /// export takes of one fragment: `STORE_BYTES_MAX` of files, each with
+    /// the export's own header for the longest path it can write (a pax
+    /// header's, past ustar's size too) and its padding, a fragment's most.
+    #[test]
+    fn a_storage_fragment_at_its_most_is_within_the_exports() {
+        use fragment_core::export::{file_path, header, limits, BLOCK};
+        let name = fragment_proto::fragment_name(&"a".repeat(fragment_proto::limits::LABEL_MAX_BYTES), [0xff; 3]);
+        let path = "é".repeat(fragment_proto::limits::PATH_MAX_BYTES / 2);
+        // its header, and its padding at most
+        let entry = header(&file_path(&name, &path), STORE_BYTES_MAX, u64::from(u32::MAX)).len() + BLOCK - 1;
+        assert!(entry as u64 <= ENTRY_ROOM, "{entry} bytes");
+        assert!(STORE_BYTES_MAX + limits::FILES_MAX as u64 * ENTRY_ROOM < limits::FRAGMENT_MAX_BYTES);
     }
 
     /// Invalid: a note there that no store or offload wrote, a storage
@@ -1009,7 +1212,7 @@ mod tests {
             from: "/home/hermes/old".into(),
             part_bytes: 4,
             dirs: vec![],
-            files: vec![Moved { path: "old".into(), size: 3, sha256: Some("a".repeat(64)), crc32: None, mode: 0o644 }],
+            files: vec![Moved { path: "old".into(), stored: None, size: 3, sha256: Some("a".repeat(64)), crc32: None, mode: 0o644 }],
         };
         let said = offload::Said { title: "Moved to storage", came: "was moved off this disk".into() };
         let theirs = offload::note_text(&theirs, Path::new("/home/hermes/old.offloaded.md"), "old", said).into_bytes();
@@ -1028,6 +1231,123 @@ mod tests {
         }
         let after = bring(&s.c, &s.src, &layout(), FILES, Some(Store { into: STORE, notes: &s.notes })).unwrap().stored.unwrap();
         assert_eq!((after.files, after.already), (0, stored.files), "brought back: the home's own files, kept already");
+    }
+
+    /// Each file the notes under `s.notes` say is kept, by its path in the
+    /// home, read whole from where its note says it is: its parts in order,
+    /// each its bytes in git or its blob's.
+    fn kept_by_notes(s: &Setup) -> BTreeMap<String, Vec<u8>> {
+        let mut out = BTreeMap::new();
+        for (note, r) in notes_under(&s.notes, &|_| false).unwrap() {
+            let dir = note.parent().unwrap().strip_prefix(&s.notes).unwrap().to_str().unwrap().to_string();
+            for f in &r.files {
+                let whole: Vec<u8> = r.parts(f).iter().flat_map(|(p, _)| kept(&s.mock, &r.fragment, p).unwrap_or_default()).collect();
+                out.insert(if dir.is_empty() { f.path.clone() } else { format!("{dir}/{}", f.path) }, whole);
+            }
+        }
+        out
+    }
+
+    /// Goal (FIN-863): a file at a path git refuses (a worktree's or a
+    /// submodule's `.git` file, a file in a `.git` folder, and the names
+    /// Windows reads as `.git`, in any case), against storage that refuses
+    /// what git refuses, is kept whole under a short place of its own (by
+    /// another name when git refuses its own), never in the files; its note
+    /// is where it was, and `--back` brings each there by its own name,
+    /// byte for byte. Replay: kept already, nothing committed. Restart: a
+    /// run cut off and run again writes the same paths as one never cut.
+    #[test]
+    fn a_file_at_a_path_git_refuses_is_kept_under_a_short_one() {
+        let worktree = b"gitdir: /home/hermes/work/repo/.git/worktrees/candidate-1\n".to_vec();
+        let refused: Vec<(String, Vec<u8>)> = [
+            ("work/candidate-1/.git", worktree.clone()),
+            ("work/finite-export-v2/candidate-1/.git", worktree),
+            ("work/sub/.GIT", bytes(5 * MIB + 1, 23)),
+            ("work/empty/.git", vec![]),
+            ("work/ntfs/git~1", b"short name".to_vec()),
+            ("work/ntfs/.git. ", b"dots and a space".to_vec()),
+            ("work/m/GIT~1/x.txt", b"in a folder named as .git".to_vec()),
+            (".git", b"gitdir: ../repo/.git/modules/home\n".to_vec()),
+            ("work/proj/.git/HEAD", b"ref: refs/heads/main\n".to_vec()),
+        ]
+        .into_iter()
+        .map(|(p, b)| (p.to_string(), b))
+        .collect();
+        // beside them, names git takes: kept or brought where they were
+        let taken = [("work/candidate-1/.gitignore", b"*.log\n".to_vec()), ("work/candidate-1/.github/ci.yml", b"on: push\n".to_vec())];
+        let mut files = home();
+        files.extend(refused.iter().filter(|(p, _)| p != "work/proj/.git/HEAD").cloned());
+        files.extend(taken.iter().map(|(p, b)| (p.to_string(), b.clone())));
+        let s = setup(&files);
+        let b = bring(&s.c, &s.src, &layout(), FILES, Some(Store { into: STORE, notes: &s.notes })).unwrap();
+        let stored = b.stored.expect("kept");
+        assert_eq!(b.files + stored.files, files.len() - 1, "every file but the key brought or kept");
+        let by_notes = kept_by_notes(&s);
+        let notes = notes_under(&s.notes, &|_| false).unwrap();
+        for (path, want) in &refused {
+            assert!(path.strip_prefix("work/").and_then(|rel| kept(&s.mock, FILES, &format!("files/{rel}"))).is_none(), "{path}: never in the files");
+            assert_eq!(by_notes.get(path), Some(want), "{path}: kept whole");
+            let (note, r) = notes.iter().find(|(_, r)| r.from.ends_with(&format!("/{path}"))).expect("its own note");
+            assert_eq!(note, &s.notes.join(format!("{path}{NOTE_SUFFIX}")), "its note where it was");
+            assert!(r.at.starts_with(&format!("home/{LONG}/")) && r.at.len() < 40, "{path}: a short place: {}", r.at);
+            // by its own name where git takes it, else by another
+            let name = path.rsplit('/').next().unwrap();
+            let first = r.parts(&r.files[0])[0].0.clone();
+            let own = first.strip_prefix(&format!("{}/", r.at)).unwrap();
+            match name {
+                "x.txt" | "HEAD" => assert_eq!(own, name, "{path}"),
+                _ => assert!(own.starts_with('~') && own.len() <= name.len() + 22, "{path} kept as {own}"),
+            }
+        }
+        for (path, want) in &taken {
+            let here = kept(&s.mock, FILES, &format!("files/{}", path.strip_prefix("work/").unwrap()));
+            assert!((here.as_ref() == Some(want)) ^ (by_notes.get(*path) == Some(want)), "{path}: in one place, whole");
+        }
+        assert!(by_notes.get("work/candidate-1/.github/ci.yml").is_some_and(|_| s.mock.paths(STORE, "main").iter().any(|p| p == "home/work/candidate-1/.github/ci.yml")), "a name git takes, kept where it was");
+        let paths = s.mock.paths(STORE, "main");
+        assert!(paths.iter().chain(&s.mock.paths(FILES, "main")).all(|p| fragment_core::codestorage::git_takes(p)), "every path one git takes: {paths:?}");
+
+        // replay: nothing kept twice, nothing committed
+        let head = s.mock.branch(STORE, "main");
+        let again = bring(&s.c, &s.src, &layout(), FILES, Some(Store { into: STORE, notes: &s.notes })).unwrap().stored.unwrap();
+        assert_eq!((again.files, again.already), (0, stored.files));
+        assert_eq!(s.mock.branch(STORE, "main"), head);
+
+        // restart: cut off partway, then run again, it writes the same paths
+        let cut = setup(&files);
+        cut.mock.fail_stage_copies(1, 1);
+        assert!(bring(&cut.c, &cut.src, &layout(), FILES, Some(Store { into: STORE, notes: &cut.notes })).is_err(), "cut off");
+        bring(&cut.c, &cut.src, &layout(), FILES, Some(Store { into: STORE, notes: &cut.notes })).unwrap();
+        assert_eq!(cut.mock.paths(STORE, "main").into_iter().collect::<BTreeSet<_>>(), paths.iter().cloned().collect::<BTreeSet<_>>(), "the same paths");
+
+        // back, by its note or by where it was: to its own name, as it was
+        for (i, (path, want)) in refused.iter().enumerate() {
+            let note = s.notes.join(format!("{path}{NOTE_SUFFIX}"));
+            crate::offload::back(&s.c, &if i % 2 == 0 { note.clone() } else { s.notes.join(path) }).unwrap();
+            assert_eq!(std::fs::read(s.notes.join(path)).unwrap(), *want, "{path}: back");
+            assert!(!note.exists());
+        }
+        let after = bring(&s.c, &s.src, &layout(), FILES, Some(Store { into: STORE, notes: &s.notes })).unwrap().stored.unwrap();
+        assert_eq!((after.files, after.already), (0, stored.files), "brought back: kept already");
+    }
+
+    /// Invalid (Codex on FIN-863): a path a run would need as a file and as
+    /// a folder both, in storage (a home's own `.long` file, beside a file
+    /// kept under `.long/`) or among the notes (a file's note, and a folder
+    /// of that name holding a file kept alone), is refused before anything
+    /// is written: git, and a file system, hold one or the other.
+    #[test]
+    fn a_path_needed_as_a_file_and_a_folder_is_refused_before_anything_is_written() {
+        for (extra, both) in [([(".long", "a home's own"), ("work/x/.git", "gitdir: x\n")], "home/.long"), ([("x", "x"), ("x.offloaded.md/.git", "gitdir: y\n")], "x.offloaded.md")] {
+            let mut files = home();
+            files.extend(extra.iter().map(|(p, b)| (p.to_string(), b.as_bytes().to_vec())));
+            let s = setup(&files);
+            let head = s.mock.branch(STORE, "main");
+            let e = bring(&s.c, &s.src, &layout(), FILES, Some(Store { into: STORE, notes: &s.notes })).err().map(|e| format!("{e:#}")).unwrap_or_default();
+            assert!(e.contains("a file and a folder both") && e.contains(both) && e.contains("nothing was written"), "{e}");
+            assert_eq!(s.mock.branch(STORE, "main"), head, "nothing written");
+            assert!(notes_under(&s.notes, &|_| false).unwrap().is_empty());
+        }
     }
 
     /// Invalid: a deep file with no place a note can name, its own name
@@ -1095,17 +1415,40 @@ mod tests {
         // its place: where it was if that fits (a home's own `.long` file too), else short,
         // else shorter (a long name, under any notes folder's name), else none
         let alone = |key: &str| Group { key: key.into(), folder: false, files: vec![k(key, 1)] };
-        assert_eq!(alone("run/a.txt").at("home").as_deref(), Some("home/run"));
-        assert_eq!(alone(&format!("{LONG}/0123/v.bin")).at("home").as_deref(), Some(&*format!("home/{LONG}/0123")));
-        assert_eq!(alone(&far).at("home"), Some(format!("home/{LONG}/{}", &blob::sha256_hex(far.as_bytes())[..LONG_HEX])));
+        let place = |key: &str, root: &str| {
+            alone(key).at(root).map(|(at, stored)| {
+                assert_eq!(stored, None, "{key}: its own name");
+                at
+            })
+        };
+        assert_eq!(place("run/a.txt", "home").as_deref(), Some("home/run"));
+        assert_eq!(place(&format!("{LONG}/0123/v.bin"), "home").as_deref(), Some(&*format!("home/{LONG}/0123")));
+        assert_eq!(place(&far, "home"), Some(format!("home/{LONG}/{}", &blob::sha256_hex(far.as_bytes())[..LONG_HEX])));
         // under `home`, a name of 242 bytes is the longest the short place takes
-        let edge = |n: usize| alone(&format!("run/{}/{}", "d".repeat(280), "n".repeat(n))).at("home").map(|at| at.starts_with(&format!("home/{LONG}/")));
+        let edge = |n: usize| place(&format!("run/{}/{}", "d".repeat(280), "n".repeat(n)), "home").map(|at| at.starts_with(&format!("home/{LONG}/")));
         assert_eq!((edge(242), edge(243)), (Some(true), Some(false)));
         let named = format!("run/{}/{}", "d".repeat(280), "n".repeat(offload::NAME_MAX));
-        assert_eq!(alone(&named).at("home"), Some(format!("{LONG}/{}", &blob::sha256_hex(format!("home/{named}").as_bytes())[..SHORT_HEX])));
+        assert_eq!(place(&named, "home"), Some(format!("{LONG}/{}", &blob::sha256_hex(format!("home/{named}").as_bytes())[..SHORT_HEX])));
         let root = "h".repeat(200);
-        assert_eq!(alone(&named).at(&root), Some(format!("{LONG}/{}", &blob::sha256_hex(format!("{root}/{named}").as_bytes())[..SHORT_HEX])));
-        assert_ne!(alone(&named).at("home"), alone(&named).at("home-2"), "each notes folder its own");
+        assert_eq!(place(&named, &root), Some(format!("{LONG}/{}", &blob::sha256_hex(format!("{root}/{named}").as_bytes())[..SHORT_HEX])));
+        assert_ne!(place(&named, "home"), place(&named, "home-2"), "each notes folder its own");
         assert_eq!(alone(&format!("run/{}/{}", "d".repeat(280), "n".repeat(offload::NAME_MAX + 1))).at("home"), None);
+
+        // at a path git refuses (FIN-863): alone, never in its folder's note
+        let made = groups(vec![k("w/a.txt", 1), k("w/.gitignore", 1), k("w/a/.git", 1), k("w/b/.git/HEAD", 1), k("w/GIT~1/x", 1)], MIB as u64, "home");
+        let keys: Vec<(&str, bool, usize)> = made.iter().map(|g| (g.key.as_str(), g.folder, g.files.len())).collect();
+        assert_eq!(keys, [("w", true, 2), ("w/GIT~1/x", false, 1), ("w/a/.git", false, 1), ("w/b/.git/HEAD", false, 1)]);
+        // under a short place; by another name, as long, where git refuses its own
+        let short = |key: &str| alone(key).at("home").map(|(at, stored)| (at.starts_with(&format!("home/{LONG}/")), stored));
+        assert_eq!(short("w/a/.git"), Some((true, Some("~git".into()))));
+        assert_eq!(short(".GIT"), Some((true, Some("~GIT".into()))));
+        assert_eq!(short("w/n/git~1. "), Some((true, Some("~it~1. ".into()))));
+        assert_eq!(short("w/b/.git/HEAD"), Some((true, None)));
+        assert_eq!(short("w/GIT~1/x"), Some((true, None)));
+        // the longest such name a file system keeps: in the shorter place
+        let dots = format!("w/.git{}", ".".repeat(offload::NAME_MAX - 4));
+        let (at, stored) = alone(&dots).at("home").expect("a place");
+        assert!(at.starts_with(&format!("{LONG}/")) && stored.as_ref().is_some_and(|s| s.len() == offload::NAME_MAX && s.starts_with("~git")), "{at} {stored:?}");
+        assert!(fits(&at, stored.as_deref().unwrap()) && !fits("home/w", ".git"));
     }
 }
