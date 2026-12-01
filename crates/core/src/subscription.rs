@@ -13,11 +13,18 @@
 //! agent beside its person, rule 4). The subscription is kept: should the
 //! access come back, it delivers again.
 //!
+//! The hold is the registry's to say, and asking it lets other requests
+//! run in the fragment meanwhile. So a check (`may_read`) asks it first,
+//! then reads the subscriber and its channel, and decides on that read
+//! alone: nothing read before the ask decides.
+//!
 //! A record delivery waits on the queue after the fragment's outbox
 //! queued it, and is retried from there. So the consumer asks the
 //! fragment again before each send (`at_send`): the queue holds the URL
 //! and the record, and only the fragment knows whether its subscriber
 //! still reads them.
+
+use std::future::Future;
 
 use fragment_proto::{Role, Visibility};
 
@@ -31,6 +38,42 @@ use crate::permit::{decide, Action, Facts, Standing, Verdict};
 pub fn delivers(visibility: Visibility, standing: Standing, read: Option<Role>) -> bool {
     let Some(read) = read else { return false };
     standing.member.is_some() && matches!(decide(&Facts { visibility, standing, action: Action::Read(read) }), Verdict::Allow(_))
+}
+
+/// What a fragment holds of a subscriber and its channel, read in one turn
+/// (no await between): its standing as itself, but its hold, and the
+/// channel's read role (`None`: no longer declared).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Read {
+    pub visibility: Visibility,
+    pub standing: Standing,
+    pub channel: Option<Role>,
+}
+
+/// Whether a subscriber may read its channel now (`delivers`), from what
+/// `read` answers (`None`: no member, or, of a delivery, its subscription
+/// gone). Its hold applies only to an agent beside its person (permit rule
+/// 4), so it is asked (`ask`: the registry, or its signed request) only of
+/// one; asking lets other requests run, so `read` is asked again after,
+/// and that read alone decides (FIN-656). A member lowered or gone, a
+/// channel raised or dropped, or a subscription ended while the registry
+/// answered is sent nothing. One beside its person read again is asked of
+/// once at most: its hold, asked already, is the registry's, not the
+/// fragment's. An ask that fails is the check's failure.
+pub async fn may_read<E, F>(mut read: impl FnMut() -> Result<Option<Read>, E>, ask: impl FnOnce() -> F) -> Result<bool, E>
+where
+    F: Future<Output = Result<Option<Role>, E>>,
+{
+    let mut ask = Some(ask);
+    let mut held = None;
+    // at most twice: once asked, the next read decides
+    loop {
+        let Some(r) = read()? else { return Ok(false) };
+        match (r.standing.beside_person, ask.take()) {
+            (true, Some(ask)) => held = ask().await?,
+            _ => return Ok(delivers(r.visibility, Standing { held, ..r.standing }, r.channel)),
+        }
+    }
 }
 
 /// What the fragment answered when the consumer asked whether a queued
@@ -142,6 +185,61 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// An agent beside its person, at `role`, on a members' fragment's
+    /// channel `read` reads.
+    fn beside(role: Role, read: Role) -> Read {
+        Read { visibility: Visibility::Members, standing: Standing { beside_person: true, ..member(role) }, channel: Some(read) }
+    }
+
+    /// The check, its registry answering `held` (or failing) and `meanwhile`
+    /// changing what the fragment holds before it does: a delayed answer
+    /// with a request run in between.
+    fn checked(first: Option<Read>, held: Result<Option<Role>, &'static str>, meanwhile: impl FnOnce(&mut Option<Read>)) -> (Result<bool, &'static str>, usize) {
+        use futures_util::FutureExt;
+        let now = std::cell::RefCell::new(first);
+        let (reads, asks) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        let read = || {
+            reads.set(reads.get() + 1);
+            Ok(*now.borrow())
+        };
+        let ask = || {
+            asks.set(asks.get() + 1);
+            meanwhile(&mut now.borrow_mut());
+            std::future::ready(held)
+        };
+        let answer = may_read(read, ask).now_or_never().expect("ready asks answer at once");
+        assert!(asks.get() <= 1 && reads.get() <= 2, "one ask, two reads, at most");
+        (answer, asks.get())
+    }
+
+    /// Goal (FIN-656, the second review): a check of an agent beside its
+    /// person decides on what the fragment holds after the registry
+    /// answered its hold, never before: valid (unchanged, it reads),
+    /// invalid (lowered, its person or itself no longer a member, its
+    /// subscription gone, its channel raised or dropped meanwhile: no),
+    /// a failed ask (an error, tried again), and one not beside its person
+    /// (no ask). Method: a registry whose answer comes after a change.
+    #[test]
+    fn a_check_decides_on_what_holds_after_the_registry_answered() {
+        let unchanged = |_: &mut Option<Read>| {};
+        assert_eq!(checked(Some(beside(Role::Editor, Role::Editor)), Ok(Some(Role::Editor)), unchanged), (Ok(true), 1), "unchanged: it reads");
+        assert_eq!(checked(Some(beside(Role::Editor, Role::Editor)), Ok(Some(Role::Viewer)), unchanged), (Ok(false), 1), "its hold at viewer caps it");
+        let lowered = |r: &mut Option<Read>| r.as_mut().expect("a member").standing.member = Some(Role::Viewer);
+        assert_eq!(checked(Some(beside(Role::Editor, Role::Editor)), Ok(Some(Role::Editor)), lowered), (Ok(false), 1), "lowered to viewer while the registry answered");
+        let gone = |r: &mut Option<Read>| *r = None;
+        assert_eq!(checked(Some(beside(Role::Editor, Role::Viewer)), Ok(Some(Role::Editor)), gone), (Ok(false), 1), "removed, or its subscription gone, while the registry answered");
+        let raised = |r: &mut Option<Read>| r.as_mut().expect("a member").channel = Some(Role::Owner);
+        assert_eq!(checked(Some(beside(Role::Editor, Role::Editor)), Ok(Some(Role::Editor)), raised), (Ok(false), 1), "its channel raised while the registry answered");
+        let dropped = |r: &mut Option<Read>| r.as_mut().expect("a member").channel = None;
+        assert_eq!(checked(Some(beside(Role::Editor, Role::Viewer)), Ok(Some(Role::Editor)), dropped), (Ok(false), 1), "its channel dropped while the registry answered");
+        let left = |r: &mut Option<Read>| r.as_mut().expect("a member").standing.beside_person = false;
+        assert_eq!(checked(Some(beside(Role::Editor, Role::Editor)), Ok(Some(Role::Viewer)), left), (Ok(true), 1), "its person left meanwhile: its hold caps it no more");
+        assert_eq!(checked(Some(beside(Role::Editor, Role::Viewer)), Err("the registry did not answer"), unchanged), (Err("the registry did not answer"), 1), "a failed ask fails the check");
+        let alone = Read { visibility: Visibility::Members, standing: member(Role::Editor), channel: Some(Role::Editor) };
+        assert_eq!(checked(Some(alone), Err("never asked"), unchanged), (Ok(true), 0), "not beside its person: no ask");
+        assert_eq!(checked(None, Err("never asked"), unchanged), (Ok(false), 0), "no member: no ask");
     }
 
     /// The consumer sends only on the fragment's yes; a no, or a delivery

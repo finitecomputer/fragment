@@ -117,10 +117,27 @@ impl FragmentCell {
     }
 
     /// Whether `principal`, as itself, may read `channel` now: a member
-    /// whose standing reads the channel as it is declared now
-    /// (`subscription::delivers`), with its hold where one applies. Asked
-    /// when it subscribes and before each delivery.
+    /// whose standing reads the channel as it is declared now, with its
+    /// hold where one applies (`subscription::may_read`, which decides on
+    /// what it reads after the hold is asked). Asked when it subscribes.
     pub(crate) async fn may_read(&self, principal: &str, channel: &str, hold: Hold) -> CellResult<bool> {
+        let ask = || async move {
+            match hold {
+                Hold::Signed(held) => Ok(held),
+                Hold::Registry => self.registry_hold(principal).await,
+            }
+        };
+        subscription::may_read(|| self.subscriber_read(principal, channel), ask).await
+    }
+
+    /// An agent's hold, as the registry says it now.
+    async fn registry_hold(&self, principal: &str) -> CellResult<Option<Role>> {
+        Ok(crate::ask_registry(&self.env, &crate::registry::calls::Lookup { who: principal.to_string() }).await?.held)
+    }
+
+    /// What this fragment holds of `principal` (as itself, but its hold)
+    /// and `channel` now, in one turn: `None`, no member.
+    fn subscriber_read(&self, principal: &str, channel: &str) -> CellResult<Option<subscription::Read>> {
         #[derive(serde::Deserialize)]
         struct Row {
             role: Option<String>,
@@ -134,49 +151,61 @@ impl FragmentCell {
              (SELECT value FROM meta WHERE key = ?) AS door, (SELECT value FROM meta WHERE key = ?) AS owner FROM members m WHERE m.principal = ?",
             vec![MetaKey::DoorTemplate.key().into(), MetaKey::Owner.key().into(), principal.into()],
         )?;
-        let Some(row) = rows.into_iter().next() else { return Ok(false) };
+        let Some(row) = rows.into_iter().next() else { return Ok(None) };
         let read = match self.channel_read_role(channel) {
             Ok(read) => Some(read),
             Err(gone) if gone.code == ErrorCode::NotFound => None,
             Err(e) => return Err(e),
         };
         let role = |r: Option<String>| r.as_deref().and_then(Role::parse);
-        // an agent's row names its person (members.rs `entity_of`): one in
-        // here, not as its owner, is beside it (fragment.rs `standing`)
-        let beside_person = role(row.person_role).is_some_and(|r| r != Role::Owner);
-        let held = match (beside_person, hold) {
-            (false, _) => None,
-            (true, Hold::Signed(held)) => held,
-            (true, Hold::Registry) => crate::ask_registry(&self.env, &crate::registry::calls::Lookup { who: principal.to_string() }).await?.held,
-        };
         let person = row.kind.as_deref() == Some(IdentityKind::Person.as_str());
-        let owner_in_person = person && row.owner.as_deref().is_some_and(|o| o == principal || npub::display(o) == principal);
         let standing = Standing {
             member: role(row.role),
             signed: true,
-            held,
-            beside_person,
+            // an agent's row names its person (members.rs `entity_of`): one
+            // in here, not as its owner, is beside it (fragment.rs `standing`)
+            beside_person: role(row.person_role).is_some_and(|r| r != Role::Owner),
             connector: row.door.is_some(),
-            owner_in_person,
+            owner_in_person: person && row.owner.as_deref().is_some_and(|o| o == principal || npub::display(o) == principal),
             ..Standing::default()
         };
-        Ok(subscription::delivers(self.visibility()?, standing, read))
+        Ok(Some(subscription::Read { visibility: self.visibility()?, standing, channel: read }))
+    }
+
+    /// Whether subscription `sub` of this fragment's life `incarnation` is
+    /// there and its subscriber may read its channel now
+    /// (`subscription::may_read`, its hold the registry's). The
+    /// subscription is read again with the rest after the registry
+    /// answers: one ended, or made again for another subscriber or
+    /// channel, meanwhile is sent nothing. Asked before each delivery, at
+    /// the drain (`record_delivery`) and before each queued send and retry
+    /// (`deliverable`).
+    async fn sub_may_read(&self, sub: i64, incarnation: &str) -> CellResult<bool> {
+        let Some(first) = self.sub_of(sub, incarnation)? else { return Ok(false) };
+        let read = || match self.sub_of(sub, incarnation)? {
+            Some(now) if now == first => self.subscriber_read(&first.0, &first.1),
+            _ => Ok(None),
+        };
+        subscription::may_read(read, || self.registry_hold(&first.0)).await
+    }
+
+    /// Subscription `sub`'s subscriber and channel, while this fragment is
+    /// in its life `incarnation` (one made again since holds none of it).
+    fn sub_of(&self, sub: i64, incarnation: &str) -> CellResult<Option<(String, String)>> {
+        if self.meta(MetaKey::CreatedAt)?.as_deref() != Some(incarnation) {
+            return Ok(None);
+        }
+        let subs = self.rows("SELECT principal, channel FROM subs WHERE id = ?", vec![SqlStorageValue::Integer(sub)])?;
+        Ok(subs.first().map(|r| (r["principal"].as_str().expect("subs.principal is TEXT").to_string(), r["channel"].as_str().expect("subs.channel is TEXT").to_string())))
     }
 
     /// The queue's consumer asks before it sends a record delivery
     /// (deliveries.rs `consume_one`): whether subscription `sub` of this
     /// fragment's life `incarnation` is still there and its subscriber may
-    /// read its channel now (`may_read`). A fragment made again since, or
-    /// none at all, answers no.
+    /// read its channel now (`sub_may_read`). A fragment made again since,
+    /// or none at all, answers no.
     pub(crate) async fn deliverable(&self, d: Deliverable) -> CellResult<bool> {
-        if self.meta(MetaKey::CreatedAt)?.as_deref() != Some(d.incarnation.as_str()) {
-            return Ok(false);
-        }
-        let subs = self.rows("SELECT principal, channel FROM subs WHERE id = ?", vec![SqlStorageValue::Integer(d.sub)])?;
-        let Some(row) = subs.first() else { return Ok(false) };
-        let principal = row["principal"].as_str().expect("subs.principal is TEXT");
-        let channel = row["channel"].as_str().expect("subs.channel is TEXT");
-        self.may_read(principal, channel, Hold::Registry).await
+        self.sub_may_read(d.sub, &d.incarnation).await
     }
 
     /// A member's subscriptions end with its membership.
@@ -234,13 +263,12 @@ impl FragmentCell {
     /// subscriber may not read the channel now (`may_read`), or the
     /// record is past its retention.
     pub(crate) async fn record_delivery(&self, sub: i64, channel: &str, seq: i64, fragment: &str, incarnation: &str) -> CellResult<Option<Delivery>> {
-        let subs = self.rows("SELECT principal, url FROM subs WHERE id = ?", vec![SqlStorageValue::Integer(sub)])?;
-        let Some(row) = subs.first() else { return Ok(None) };
-        let principal = row["principal"].as_str().expect("subs.principal is TEXT");
-        let url = row["url"].as_str().expect("subs.url is TEXT").to_string();
-        if !self.may_read(principal, channel, Hold::Registry).await? {
+        if !self.sub_may_read(sub, incarnation).await? {
             return Ok(None);
         }
+        // in the turn `sub_may_read` decided in: its URL as it is now
+        let subs = self.rows("SELECT url FROM subs WHERE id = ?", vec![SqlStorageValue::Integer(sub)])?;
+        let Some(url) = subs.first().map(|r| r["url"].as_str().expect("subs.url is TEXT").to_string()) else { return Ok(None) };
         let Some(record) = self.read_channel(channel, seq - 1, 1)?.into_iter().next().filter(|r| r.seq == seq) else { return Ok(None) };
         // serialized as it is: the record's body goes out as the text the cell stored
         let delivery = fragment_proto::Delivery { kind: DeliveryType::Record, fragment: fragment.to_string(), channel: channel.to_string(), record };
