@@ -449,8 +449,8 @@ no guest runs with one uncaught. A container takes 128 intercept
 entries, and one past them fails its start: a host costs 2 on each scheme
 it is caught on (IPv4 and IPv6), the platform's own on HTTP alone, each
 catalog and Vault host on HTTP and HTTPS. So a deployment's catalog is
-held to the room the platform's hosts and a person's Vault (8 hosts)
-leave, 21 hosts: its config's check refuses one past it, naming how many
+held to the room the platform's hosts and a person's Vault (8 hosts,
+kept for it; FIN-812 holds a Vault to them) leave, 21 hosts: its config's check refuses one past it, naming how many
 it catches (`fragment_core::computer::egress`). HTTPS to an intercepted host is
 signed by Cloudflare's containers CA, which the runtime puts at
 `/etc/cloudflare/certs/cloudflare-containers-ca.crt`: an image trusts it
