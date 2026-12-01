@@ -663,8 +663,10 @@ pub struct ComputerCell {
     failing_reads: std::cell::Cell<u32>,
     /// The e2e's lever `fail-set`: the step, and how many more sets to it fail.
     failing_sets: RefCell<(String, u32)>,
-    /// A count of what it keeps in the bucket is under way (`count_task`):
-    /// one at a time.
+    /// Its storage's turn is under way: a count of what it keeps in the
+    /// bucket (`count_task`), or its disk's cleaner's pass, which follows
+    /// its alarm's count in the same turn (`count_stored_later`) or is the
+    /// lever's own. One at a time, so no pass deletes while a count lists.
     counting: Rc<std::cell::Cell<bool>>,
     /// A count of what it keeps, or the send of its row, that failed (its
     /// owner's ledger did not answer, the bucket's listing failed) is tried
@@ -869,8 +871,8 @@ async fn clean_within(env: &Env, ask: &crate::cleaner::Clean) {
     console_error!("{}", json!({ "computer": ask.computer, "cleaned": "failed", "error": failed }));
 }
 
-/// Ends a count's turn (`counting`) however its task ends: done, failed, or
-/// dropped by its bound.
+/// Ends its storage's turn (`counting`) however its task ends: done,
+/// failed, or dropped by its bound.
 struct Ends(Rc<std::cell::Cell<bool>>);
 
 impl Drop for Ends {
@@ -1908,10 +1910,14 @@ impl ComputerCell {
                 None
             }
         };
-        if task.is_none() && clean.is_none() {
-            return;
+        match (&task, &clean) {
+            (None, None) => return,
+            // no count to take the turn (`count_task` does, now): the pass
+            // takes it here, before anything else may run
+            (None, Some(_)) => self.counting.set(true),
+            (Some(_), _) => {}
         }
-        let (retry, env) = (self.stored_retry_ms.clone(), self.env.clone());
+        let (retry, env, counting) = (self.stored_retry_ms.clone(), self.env.clone(), self.counting.clone());
         worker::wasm_bindgen_futures::spawn_local(async move {
             if let Some(task) = task {
                 let bound = Delay::from(std::time::Duration::from_millis(STORED_PASS_MS as u64));
@@ -1925,7 +1931,11 @@ impl ComputerCell {
                     console_error!("computer stored: not counted: {error}");
                 }
             }
+            // the turn goes on through the pass: the count's, ended with no
+            // await since, or the one taken above; so no count lists meanwhile
             if let Some(ask) = clean {
+                counting.set(true);
+                let _ends = Ends(counting);
                 clean_within(&env, &ask).await;
             }
         });
@@ -4247,9 +4257,15 @@ impl ComputerCell {
                 Ok(json!({ "computer": id, "cleanAgeMs": b.ms }))
             }
             "clean" => {
-                // its disk's cleaner's pass now, as its count asks it: none
-                // when one may not run (awake, its head not clean, no cleaner)
+                // its disk's cleaner's pass now, as its alarm asks it: none
+                // when one may not run (awake, its head not clean, no
+                // cleaner), and never during its storage's turn
+                if self.counting.get() {
+                    return Err(CellError::invalid("a count or a cleaner's pass is under way: ask again"));
+                }
                 let Some(ask) = self.clean_ask(&id)? else { return Ok(json!({ "computer": id, "cleaned": null })) };
+                self.counting.set(true);
+                let _ends = Ends(self.counting.clone());
                 let done = crate::cleaner::ask(&self.env, &ask).await?;
                 Ok(json!({ "computer": id, "cleaned": done, "delete": ask.delete }))
             }
