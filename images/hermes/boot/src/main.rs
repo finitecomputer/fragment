@@ -1325,9 +1325,7 @@ fn hide_brought(dir: &Path, held: &std::collections::BTreeSet<String>, brought: 
 /// agent's hidden connection skills (`write_config`). Never under a hold:
 /// its databases are being copied, and a request after their copy, with
 /// its stamp kept, would be lost at the restore; the stamp left, the next
-/// one asks. Whether the open chats' prompts are now current (the stamp
-/// names today's inputs): not when a hold deferred or overlapped it, nor
-/// when it failed or ran past its wait, so its caller asks again.
+/// one asks. Whether it ran (not deferred by a hold).
 async fn ask_refresh(why: &'static str, held: std::sync::Arc<Quiet>) -> bool {
     if held.paused() {
         ev!("prompts.refresh_deferred", { "why": why, "because": "held" });
@@ -1340,16 +1338,11 @@ async fn ask_refresh(why: &'static str, held: std::sync::Arc<Quiet>) -> bool {
     let overlapped = move || held.paused() || held.holds() != since;
     let refreshing = tokio::task::spawn_blocking(move || refresh_stored_prompts(&home(), why, &overlapped));
     match tokio::time::timeout(Duration::from_millis(END_PREVIOUS_LIFE_MS_MAX), refreshing).await {
-        Ok(Ok(current)) => current,
-        Ok(Err(e)) => {
-            ev!("prompts.refresh_failed", { "why": why, "error": e.to_string() });
-            false
-        }
-        Err(_) => {
-            ev!("prompts.refresh_failed", { "why": why, "error": "still running", "ms": END_PREVIOUS_LIFE_MS_MAX });
-            false
-        }
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => ev!("prompts.refresh_failed", { "why": why, "error": e.to_string() }),
+        Err(_) => ev!("prompts.refresh_failed", { "why": why, "error": "still running", "ms": END_PREVIOUS_LIFE_MS_MAX }),
     }
+    true
 }
 
 /// Set when a profile's config is written with other hidden connection
@@ -1464,9 +1457,8 @@ for p in sys.argv[1:]:
 /// while it runs (`spawn_skills`). A failure is said and leaves the stamp,
 /// so the next one asks again; the chats keep the prompts they had; so does
 /// a hold that may have copied the databases before the request
-/// (`overlapped`, asked before the stamp is written). Whether the stamp
-/// names today's inputs after it: nothing new, or asked and stamped.
-fn refresh_stored_prompts(home: &Path, why: &str, overlapped: &dyn Fn() -> bool) -> bool {
+/// (`overlapped`, asked before the stamp is written).
+fn refresh_stored_prompts(home: &Path, why: &str, overlapped: &dyn Fn() -> bool) {
     let stamp = home.join(hermes::PROMPT_STAMP);
     let (indexed, cut) = skills::indexed(&[&skills::managed_dir(), Path::new(skills::PLATFORM_VIEW)]);
     if cut {
@@ -1478,7 +1470,7 @@ fn refresh_stored_prompts(home: &Path, why: &str, overlapped: &dyn Fn() -> bool)
     indexed.extend(skills::hidden_lists(&home.join("profiles")));
     let inputs = hermes::prompt_inputs(&hermes::relay_hint(), &indexed);
     if !hermes::inputs_changed(read_stamp(&stamp).as_deref(), &inputs) {
-        return true;
+        return;
     }
     let mut dbs: Vec<PathBuf> = vec![home.join("state.db")];
     if let Ok(profiles) = std::fs::read_dir(home.join("profiles")) {
@@ -1494,34 +1486,18 @@ fn refresh_stored_prompts(home: &Path, why: &str, overlapped: &dyn Fn() -> bool)
         match out {
             Ok(o) if o.status.success() => match hermes::prompts_refreshed(&String::from_utf8_lossy(&o.stdout)) {
                 Ok(asked) => ev!("prompts.refreshed", { "why": why, "dbs": asked, "skill_files": indexed.len(), "ms": ms }),
-                Err(error) => {
-                    ev!("prompts.refresh_failed", { "why": why, "error": error, "ms": ms });
-                    return false;
-                }
+                Err(error) => return ev!("prompts.refresh_failed", { "why": why, "error": error, "ms": ms }),
             },
-            Ok(o) => {
-                ev!("prompts.refresh_failed", { "why": why, "status": o.status.code(), "error": String::from_utf8_lossy(&o.stderr).lines().rev().take(4).collect::<Vec<_>>().join(" | ").chars().take(600).collect::<String>(), "ms": ms });
-                return false;
-            }
-            Err(e) => {
-                ev!("prompts.refresh_failed", { "why": why, "error": e.to_string(), "ms": ms });
-                return false;
-            }
+            Ok(o) => return ev!("prompts.refresh_failed", { "why": why, "status": o.status.code(), "error": String::from_utf8_lossy(&o.stderr).lines().rev().take(4).collect::<Vec<_>>().join(" | ").chars().take(600).collect::<String>(), "ms": ms }),
+            Err(e) => return ev!("prompts.refresh_failed", { "why": why, "error": e.to_string(), "ms": ms }),
         }
     }
     if overlapped() {
-        ev!("prompts.stamp_deferred", { "why": why, "because": "held" });
-        return false;
+        return ev!("prompts.stamp_deferred", { "why": why, "because": "held" });
     }
     match write_stamp(&stamp, &inputs) {
-        Ok(()) => {
-            ev!("prompts.stamped", { "why": why });
-            true
-        }
-        Err(e) => {
-            ev!("prompts.stamp_failed", { "why": why, "error": e.to_string() });
-            false
-        }
+        Ok(()) => ev!("prompts.stamped", { "why": why }),
+        Err(e) => ev!("prompts.stamp_failed", { "why": why, "error": e.to_string() }),
     }
 }
 
@@ -1746,7 +1722,7 @@ async fn boot_main() {
     // HERMES_BOOT_REFRESH_MS: a test's shorter wait for it
     let refresh_wait = env("HERMES_BOOT_REFRESH_MS").and_then(|v| v.parse::<u64>().ok()).map_or(END_PREVIOUS_LIFE_MS_MAX, |v| v.min(END_PREVIOUS_LIFE_MS_MAX));
     match tokio::time::timeout(Duration::from_millis(refresh_wait), refreshing).await {
-        Ok(Ok(_)) => {}
+        Ok(Ok(())) => {}
         Ok(Err(e)) => ev!("prompts.refresh_failed", { "why": "boot", "error": e.to_string() }),
         Err(_) => {
             late.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1931,9 +1907,8 @@ async fn boot_main() {
                     write_identity(a, &dir, ids, face);
                 }
                 // an agent's hidden connection skills changed: its open
-                // chats list the new set at their next turn (deferred or
-                // overlapped by a hold, or failed, it is asked again at the
-                // next round, until the stamp names the set)
+                // chats list the new set at their next turn (deferred by a
+                // hold, it is asked at the next round)
                 if HIDDEN_CHANGED.swap(false, std::sync::atomic::Ordering::SeqCst) && !ask_refresh("connections", quiet.clone()).await {
                     HIDDEN_CHANGED.store(true, std::sync::atomic::Ordering::SeqCst);
                 }
@@ -1989,34 +1964,4 @@ async fn stop(gateway: u32, mut bridge: Option<&mut Child>) {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     ev!("boot.stopped", { "ms": t.elapsed().as_millis() as u64, "gatewayLeft": alive(gateway) });
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Goal: a refresh says the open chats' prompts are current only once
-    /// the stamp names today's inputs, so a connect's refresh that a hold
-    /// overlapped is asked again (`ask_refresh`, the models round's
-    /// `HIDDEN_CHANGED`). Method: a home with no chats' databases and a
-    /// profile hiding a skill; a refresh a hold overlapped, then one it
-    /// didn't, then one with nothing new, then a disconnect's new set.
-    #[test]
-    fn a_refresh_is_current_only_once_stamped() {
-        let home = std::env::temp_dir().join(format!("hermes-boot-refresh-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&home);
-        let profile = home.join("profiles").join("juniper");
-        std::fs::create_dir_all(&profile).unwrap();
-        std::fs::write(profile.join("config.yaml"), "skills:\n  disabled: [\"linear\"]\n").unwrap();
-        let stamp = home.join(hermes::PROMPT_STAMP);
-        assert!(!refresh_stored_prompts(&home, "test", &|| true), "a hold overlapped it: not current");
-        assert!(!stamp.exists(), "its stamp left for the next one to ask");
-        assert!(refresh_stored_prompts(&home, "test", &|| false), "asked and stamped: current");
-        assert!(stamp.exists());
-        assert!(refresh_stored_prompts(&home, "test", &|| true), "nothing new: current, a hold or not");
-        std::fs::write(profile.join("config.yaml"), "skills:\n  disabled: []\n").unwrap();
-        assert!(!refresh_stored_prompts(&home, "test", &|| true), "a new hidden set, overlapped: not current");
-        assert!(refresh_stored_prompts(&home, "test", &|| false), "the new set stamped");
-        std::fs::remove_dir_all(&home).unwrap();
-    }
 }
