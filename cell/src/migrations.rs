@@ -82,6 +82,11 @@ const PICTURE_MAX_BYTES: usize = 1024 * 1024;
 const PICTURE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 /// A person's notices when the move has none for them.
 const NO_NOTICES: &[u8] = br#"{"notices":[]}"#;
+/// On a read of a stage the move took as its import's word (a minute apart
+/// at most: `machine::heard`): the agent's egress holds its computer while
+/// it runs (computer.rs `egress_api`, `Event::Worked`), so a copy left
+/// running after its turn ended isn't cut by a sleep (FIN-868).
+pub(crate) const HEARD: &str = "x-fragment-import-heard";
 
 /// A move's columns (`fragment_core::migrations::COLUMNS`), as SQL names
 /// and binds them, and the queries built of them: whole at compile time.
@@ -393,10 +398,10 @@ fn stage_route<'a>(mut req: Request, env: &'a Env, cfg: &'a Config, url: &'a Url
         match (req.method(), op) {
             (Method::Post, "open") => pass(env, format!("open/{stage}/{agent}"), String::new()).await,
             (Method::Get, "zip") => {
-                let key = text(ask(env, format!("readable/{stage}/{agent}"), String::new()).await?)?;
+                let (key, heard) = readable(env, stage, &agent).await?;
                 let range = req.headers().get("range")?;
                 let zip = js::blob_get(env, STAGE, &key, range.as_deref()).await?.ok_or_else(|| CellError::host(format!("stage {stage} imports, and its zip is gone")))?;
-                crate::blobs::ranged(zip, "application/zip", None)
+                heard_said(crate::blobs::ranged(zip, "application/zip", None)?, heard)
             }
             (Method::Post, "done") => pass(env, format!("done/{stage}/{agent}"), text(bytes)?).await,
             _ => Err(crate::no_route(url.path())),
@@ -426,7 +431,7 @@ fn copy<'a>(env: &'a Env, cfg: &'a Config, url: &'a Url, stage: &'a str, who: cr
         if len > most {
             return Err(CellError::too_large("a copy", len as usize, most as usize));
         }
-        let key = text(ask(env, format!("readable/{stage}/{}", who.identity.id), String::new()).await?)?;
+        let (key, heard) = readable(env, stage, &who.identity.id).await?;
         let gone = || CellError::host(format!("stage {stage} imports, and its zip is gone"));
         let size = js::object_size(env, STAGE, &key).await?.ok_or_else(gone)?;
         let end = offset.checked_add(len).filter(|e| *e <= size).ok_or_else(|| CellError::invalid(format!("bytes {offset} to {offset}+{len} are past the zip's {size}")))?;
@@ -439,8 +444,28 @@ fn copy<'a>(env: &'a Env, cfg: &'a Config, url: &'a Url, stage: &'a str, who: cr
             return Ok(stored);
         }
         // `StageCopied`, its hash 64 hex
-        crate::json_passed(format!("{{\"sha256\":\"{sha}\",\"bytes\":{len},\"crc32\":{crc}}}").into_bytes())
+        heard_said(crate::json_passed(format!("{{\"sha256\":\"{sha}\",\"bytes\":{len},\"crc32\":{crc}}}").into_bytes())?, heard)
     })
+}
+
+/// Whether `agent` may read `stage` now (else the object's refusal): its
+/// zip's key, and whether this read is its import's word (`HEARD`).
+fn readable<'a>(env: &'a Env, stage: &'a str, agent: &'a str) -> Waits<'a, (String, bool)> {
+    Box::pin(async move {
+        let at = text(ask(env, format!("readable/{stage}/{agent}"), String::new()).await?)?;
+        Ok(match at.split_once('\n') {
+            Some((key, _)) => (key.to_string(), true),
+            None => (at, false),
+        })
+    })
+}
+
+/// A stage read's answer, saying it was its import's word (`HEARD`).
+fn heard_said(mut r: Response, heard: bool) -> CellResult<Response> {
+    if heard {
+        r.headers_mut().set(HEARD, "1")?;
+    }
+    Ok(r)
 }
 
 /// The mover's hand-off of an old agent's secrets (F11): the object says
@@ -768,6 +793,14 @@ impl DurableObject for MigrationsCell {
             return Ok(refused);
         }
         if let Some(probed) = crate::routed::probed(&req, &self.schema)? {
+            // a deploy's probe, the first to open it on new code: its alarm
+            // as this code arms it (an import quiet as it deploys is asked
+            // again with no other call: FIN-868)
+            if self.schema.ready().is_ok() {
+                if let Err(e) = self.arm() {
+                    console_error!("migrations.arm-failed: {}", e.message);
+                }
+            }
             return Ok(probed);
         }
         match self.route(req).await {
@@ -929,10 +962,16 @@ impl MigrationsCell {
                 let manifest = parts.rows("SELECT manifest FROM uploads WHERE stage = ?", vec![text_value(stage)])?.first().and_then(|r| r["manifest"].as_str().map(str::to_string)).ok_or_else(|| CellError::host(format!("stage {stage} imports, and its manifest is gone")))?;
                 crate::json_passed(format!("{{\"stage\":\"{stage}\",\"manifest\":{manifest}}}").into_bytes())
             }
+            // its key; and, a line after, that the read is its import's word
+            // (FIN-868: a quiet import is asked again, and its computer held)
             ("readable", [stage, agent]) => {
-                let m = self.of_stage(stage)?;
-                machine::readable(&m, agent, stage).map_err(refused)?;
-                Ok(Response::ok(format!("{}{STAGE_ZIP}", stage_prefix(m.phase, &m.old, m.attempt)))?)
+                let (m, now) = (self.of_stage(stage)?, self.now()?);
+                let heard = machine::heard(&m, agent, stage, now).map_err(refused)?;
+                let said = if heard.is_some() { "\nheard" } else { "" };
+                if let Some(s) = heard {
+                    self.commit(vec![s], now)?;
+                }
+                Ok(Response::ok(format!("{}{STAGE_ZIP}{said}", stage_prefix(m.phase, &m.old, m.attempt)))?)
             }
             ("done", [stage, agent]) => {
                 let done: StageDone = crate::json_body(body.as_bytes())?;
@@ -1287,8 +1326,11 @@ impl MigrationsCell {
         let now = self.now()?;
         let parts = self.parts();
         let due = parts.moves("SELECT * FROM moves WHERE deadline_ms IS NOT NULL AND deadline_ms <= ? ORDER BY deadline_ms LIMIT ?", vec![SqlStorageValue::Integer(now), SqlStorageValue::Integer(PASS_MAX as i64)])?;
-        let mut busy = due.len() == PASS_MAX;
-        self.commit(due.iter().filter_map(|m| machine::tick(m, now)).collect(), now)?;
+        // and the opened imports gone quiet, whose time no row stores (FIN-868)
+        let quiet = parts.moves(&format!("SELECT * FROM moves WHERE {} AND {} <= ? LIMIT ?", machine::QUIET_WHERE, machine::QUIET_AT_SQL), vec![SqlStorageValue::Integer(machine::QUIET_MS), SqlStorageValue::Integer(now), SqlStorageValue::Integer(PASS_MAX as i64)])?;
+        let mut busy = due.len() == PASS_MAX || quiet.len() == PASS_MAX;
+        let quiet = quiet.iter().filter(|q| !due.iter().any(|d| d.old == q.old));
+        self.commit(due.iter().chain(quiet).filter_map(|m| machine::tick(m, now)).collect(), now)?;
         if let Some(cutoff_ms) = self.cutoff_ms().filter(|c| now >= *c) {
             let in_flight = parts.count("SELECT COUNT(*) AS n FROM moves WHERE state = 'archiving'")? as usize;
             let room = machine::ARCHIVING_MAX.saturating_sub(in_flight);
@@ -1366,8 +1408,9 @@ impl MigrationsCell {
 
     /// The alarm when it next has work: the earliest deadline of any move,
     /// or the cutoff while a move waits for it and there is room to archive
-    /// (`machine::next_wake`); a routine's next try; or at once while a
-    /// stage waits to be deleted. None when nothing is due.
+    /// (`machine::next_wake`); the soonest an opened import goes quiet; a
+    /// routine's next try; or at once while a stage waits to be deleted.
+    /// None when nothing is due.
     fn arm(&self) -> CellResult<()> {
         let parts = self.parts();
         let deadline = parts.rows("SELECT MIN(deadline_ms) AS at FROM moves", vec![])?.first().and_then(|r| r["at"].as_i64());
@@ -1376,12 +1419,13 @@ impl MigrationsCell {
             None => (0, 0),
         };
         let routine = parts.rows("SELECT MIN(next_ms) AS at FROM routines", vec![])?.first().and_then(|r| r["at"].as_i64());
+        let quiet = parts.rows(&format!("SELECT MIN({}) AS at FROM moves WHERE {}", machine::QUIET_AT_SQL, machine::QUIET_WHERE), vec![SqlStorageValue::Integer(machine::QUIET_MS)])?.first().and_then(|r| r["at"].as_i64());
         let sweep = match parts.count("SELECT COUNT(*) AS n FROM sweeps")? {
             0 => None,
             _ => Some(self.now()?),
         };
         let moves = machine::next_wake(deadline, self.cutoff_ms(), unasked, archiving, self.now()?);
-        match [moves, routine, sweep].into_iter().flatten().min() {
+        match [moves, quiet, routine, sweep].into_iter().flatten().min() {
             // the clock lever moves the object's time, not the alarm's
             Some(at) => js::set_alarm(&self.raw, (at - (self.now()? - js::now_ms())).max(js::now_ms() + 1)),
             None => Ok(()),

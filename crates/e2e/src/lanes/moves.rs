@@ -816,7 +816,8 @@ pub fn move_import(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("no value handed off is in any node's log", ![token.as_str(), key.as_str(), NSEC].iter().any(|v| logged.contains(v)), "a value was logged");
     let stage = format!("{old}.p1.1");
     let agent_npub = agent["npub"].as_str().unwrap_or("").to_string();
-    let routine = || records(api, &owner, &agent_name, "tasks").into_iter().find(|r| r["body"]["kind"] == "routine" && r["body"]["text"].as_str().is_some_and(|t| t.contains(&stage)));
+    let routines = || records(api, &owner, &agent_name, "tasks").into_iter().filter(|r| r["body"]["kind"] == "routine" && r["body"]["text"].as_str().is_some_and(|t| t.contains(&stage))).collect::<Vec<_>>();
+    let routine = || routines().into_iter().next();
     let landed = s.eventually(Duration::from_secs(30), || routine().is_some());
     let r = routine().unwrap_or_default();
     s.ok(
@@ -838,6 +839,26 @@ pub fn move_import(s: &mut Suite, api: &Api) -> Result<()> {
     let opened = fetched(s, 1, &format!("fetch {base}/open with {agent_name} in x-fragment-agent posting {{}}"))?;
     let zip = fetched(s, 2, &format!("fetch {base}/zip with {agent_name} in x-fragment-agent"))?;
     s.ok("the agent opens its stage and reads its zip through its own egress (NIP-98 as itself)", opened.starts_with("fetched 200:") && opened.contains(STAGE_FORMAT) && zip.starts_with("fetched 200:"), format!("{opened} | {}", zip.chars().take(40).collect::<String>()));
+    // FIN-868: its read is its import's word, so its egress holds its
+    // computer awake while it runs (a copy left running after its turn
+    // ended is held so; the turn's own close holds it here too, so the log
+    // line is what shows the read's hold)
+    let held = format!(r#"{{"computer":"{id}","import":"held"}}"#);
+    let logged = s.eventually(Duration::from_secs(20), || super::vault::logs(s).contains(&held));
+    s.ok("its read of its stage holds its computer awake while it runs, through its own egress", logged && !super::vault::logs(s).contains(r#""import":"hold failed""#), &held);
+    // then nothing reads it for an hour (its agent replied before its copy
+    // ended, or the copy stopped): its routine again, with no one's nudge;
+    // the object's clock put back after
+    let clock = |offset: i64| api.unsigned("POST", "/api/test/migrations", Some(&json!({ "op": "clock", "offsetMs": offset })));
+    let quiet = clock(HOUR_MS)?;
+    let again = s.eventually(Duration::from_secs(30), || routines().len() == 2);
+    let both = routines();
+    let back = clock(0)?;
+    s.ok(
+        "an import whose stage nothing reads for an hour gets its routine again, under a key of its own, still importing",
+        quiet.status == 200 && back.status == 200 && again && both.iter().all(|r| r["principal"] == agent_npub.as_str() && r["body"]["text"] == both[0]["body"]["text"]) && both[0]["seq"] != both[1]["seq"],
+        json!({ "routines": both }),
+    );
 
     // the old agent's Nostr key, handed off, signs its sites' calls at finite.site (the agent brings them over itself)
     let site = fragment_core::migrations::NOSTR_KEY_HOST;
