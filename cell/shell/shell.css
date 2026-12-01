@@ -1492,6 +1492,8 @@ button.skills-row-managed { flex-direction: row; align-items: center; gap: 14px;
 .viewer:not(.is-empty) .desktop-dock.finding .dock-list { position: absolute; z-index: 6; left: 8px; right: 8px; bottom: calc(100% + 8px); max-height: min(480px, calc(var(--vh) * .6), var(--find-room, 480px)); box-shadow: 0 0 0 1px var(--border-strong), 0 12px 32px rgba(0,0,0,.32); }
 #apps { display: flex; flex-direction: column; gap: 1px; margin: 0; padding: 4px; }
 #apps:not(:has(> :not([hidden]))) { display: none; }
+/* nothing to list or say (a guest's apps all off the dock, no search): no empty card */
+.dock-list:not(:has(#apps > :not([hidden]), .dock-none:not(:empty))) { display: none; }
 .dock-app { position: relative; display: flex; align-items: center; gap: 2px; padding-right: 6px; border-radius: 8px; color: var(--text-primary); cursor: pointer; transition: background .12s; }
 .dock-app:hover { background: var(--bg-hover); }
 .dock-app.picked { background: var(--bg-active); }

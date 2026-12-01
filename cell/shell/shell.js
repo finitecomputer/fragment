@@ -1334,7 +1334,9 @@ function renderApps() {
     rows.push(add);
   }
   patch($("apps"), rows);
-  $("desktop-dock").hidden = !rows.length;
+  // its search stays while they have any app, one off the dock too (a
+  // guest's alone, with no Add, is found only by it)
+  $("desktop-dock").hidden = !rows.length && !shown(apps()).length;
   findApps();
 }
 // ---- the dock's search: its words, each in a row's title, any case and
