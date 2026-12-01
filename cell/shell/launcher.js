@@ -830,10 +830,12 @@ export function createLauncher(shell) {
     // them, saying why. Says "sent", "busy" (the launcher's own message is
     // on its way, or waiting: a message not sent, its files, opened here
     // to finish first, never mixed with these words, which stay where they
-    // were typed) or "none" (no agent to ask).
+    // were typed) or "none" (no agent to ask). A first chat's words waiting
+    // (`firstChatDraft`) are left as they are, for the launcher's next
+    // opening: these words never touch them.
     send(text, identity) {
       if (dialog.open || launching || closingSearch) return "busy";
-      if (pendingLaunch || launchFiles.length || firstChatDraft) {
+      if (pendingLaunch || launchFiles.length) {
         openSearch(null);
         return "busy";
       }

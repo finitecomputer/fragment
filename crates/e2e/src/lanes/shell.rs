@@ -10914,6 +10914,11 @@ fn app_prompts_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, sessio
     let ready = b.until(page, &format!("document.activeElement === document.querySelector({})", js(&field)), wait);
     let lede = b.eval(page, &format!("document.querySelector('{pane} .app-prompts-lede')?.textContent ?? ''"))?;
     let words = "A page where my book club votes on next month's book";
+    // their fragments before, so only a chat the send made is deleted after
+    let names = || -> Vec<Value> {
+        shell(api, session, "GET", "/api/fragments", None, &[]).ok().and_then(|r| r.body["fragments"].as_array().map(|fs| fs.iter().map(|f| f["name"].clone()).collect())).unwrap_or_default()
+    };
+    let had = names();
     b.type_text(page, words)?;
     b.press(page, "Enter", false)?;
     let moved = b.until(page, &format!("!document.querySelector('{pane}') && (() => {{ const f = [...document.querySelectorAll('#frames iframe')].find((f) => !f.hidden)?.dataset.fragment; return !!f && f !== {}; }})()", js(&open)), wait);
@@ -10937,7 +10942,7 @@ fn app_prompts_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, sessio
     click_chat(b, page, &open)?;
     anyhow::ensure!(b.until(page, &format!("location.pathname === '/' && [...document.querySelectorAll('#frames iframe')].find((f) => !f.hidden)?.dataset.fragment === {}", js(&open)), wait), "{open} open again");
     // only a chat this check made: never the open one the checks after use
-    if moved && !asked.is_empty() && asked != open {
+    if moved && !asked.is_empty() && asked != open && !had.contains(&Value::from(asked.as_str())) {
         let gone = shell(api, session, "DELETE", &format!("/api/f/{asked}"), None, &[])?;
         anyhow::ensure!(gone.status < 300, "the asked chat deleted: {}", gone.status);
     }
