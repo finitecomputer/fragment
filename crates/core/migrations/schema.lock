@@ -36,6 +36,7 @@ step Registry 11 connection_signin_access dd677fc210bb157d
 step Registry 12 move_comps_open 2965dccf5375484f
 step Registry 13 wipe_revokes d9ef2f7acd486947
 step Registry 14 wipe_revokes_ended 7abcfff5a657f8e7
+step Registry 15 connection_imports 862960381fb11120
 step Principal 1 baseline 28b4d4bf3f8cdb71
 step Principal 2 listed 09e5aab70c4f7f61
 step Principal 3 memberships_dock 607987fd7686be8b
@@ -152,6 +153,7 @@ Registry index cli_misses_since: CREATE INDEX cli_misses_since ON cli_misses (si
 Registry table connection_account_fences: CREATE TABLE connection_account_fences ( issuer TEXT NOT NULL, subject TEXT NOT NULL, provider TEXT NOT NULL, identifier TEXT NOT NULL, fenced_at INTEGER NOT NULL, PRIMARY KEY (issuer, subject, provider, identifier))
 Registry table connection_disconnects: CREATE TABLE connection_disconnects ( issuer TEXT NOT NULL, subject TEXT NOT NULL, provider TEXT NOT NULL, account TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (issuer, subject, provider, account))
 Registry table connection_fences: CREATE TABLE connection_fences ( issuer TEXT NOT NULL, subject TEXT NOT NULL, provider TEXT NOT NULL, fenced_at INTEGER NOT NULL, PRIMARY KEY (issuer, subject, provider))
+Registry table connection_imports: CREATE TABLE connection_imports ( id INTEGER PRIMARY KEY, issuer TEXT NOT NULL, subject TEXT NOT NULL, until INTEGER NOT NULL)
 Registry table connection_signins: CREATE TABLE connection_signins ( state TEXT PRIMARY KEY, session TEXT NOT NULL, provider TEXT NOT NULL, issuer TEXT NOT NULL, subject TEXT NOT NULL, config TEXT NOT NULL, sealed TEXT NOT NULL, expires_at INTEGER NOT NULL, intent TEXT NOT NULL DEFAULT 'connect', account TEXT, access TEXT NOT NULL DEFAULT 'read')
 Registry index connection_signins_expires: CREATE INDEX connection_signins_expires ON connection_signins (expires_at)
 Registry index connection_signins_session: CREATE INDEX connection_signins_session ON connection_signins (session)
