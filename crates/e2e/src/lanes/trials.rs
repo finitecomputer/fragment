@@ -133,19 +133,24 @@ pub fn trials(s: &mut Suite, api: &Api) -> Result<()> {
     let before = trial_moves(&s.stripe, &sub);
     let r = admin("PUT", &trial_at, Some(&json!({ "trialEnd": month })))?;
     let asked = s.stripe.requests().into_iter().rev().find(|a| a.form.contains_key("trial_end")).context("the trial's end, asked of Stripe")?;
+    // the registry's copy is the webhook's to write, as any change of Stripe's
+    let written = s.eventually(PUSHED, || seat(api, &kim)["seat"]["trialEnds"] == json!(month));
     let theirs = seat(api, &kim);
     let notices = told(&kim);
+    let view = admin("GET", &format!("/orgs/{kim_org}"), None)?;
     s.ok(
-        "an operator gives a running trial a month more: Stripe's subscription ends its trial then, charging nothing now; the org says so to operators, its holder's seat too, and their trial is no longer told as ending",
+        "an operator gives a running trial a month more: Stripe's subscription ends its trial then, charging nothing now; the answer says so, and once its webhook lands the org's view and its holder's seat do too, their trial no longer told as ending",
         r.status == 200
             && r.body["trialEnd"] == json!(month)
+            && written
+            && view.body["trialEnd"] == json!(month)
             && trial_moves(&s.stripe, &sub) == before + 1
             && asked.form.get("trial_end") == Some(&month.to_string())
             && asked.form.get("proration_behavior").map(String::as_str) == Some("none")
             && s.stripe.subscription(&sub).is_some_and(|x| x.status == "trialing" && x.trial_end == Some(month))
             && theirs["seat"]["trialEnds"] == json!(month)
             && of(&notices, "seat-ends").is_none(),
-        json!({ "answer": r.body, "seat": theirs, "notices": notices }),
+        json!({ "answer": r.body, "seat": theirs, "notices": notices, "view": view.body }),
     );
     let again = admin("PUT", &trial_at, Some(&json!({ "trialEnd": month })))?;
     s.ok("the same end again asks Stripe nothing and answers the org as it is (replay)", again.status == 200 && again.body["trialEnd"] == json!(month) && trial_moves(&s.stripe, &sub) == before + 1, &again.body);
@@ -163,7 +168,7 @@ pub fn trials(s: &mut Suite, api: &Api) -> Result<()> {
     let entries = admin("GET", "/log", None)?.body["entries"].as_array().cloned().unwrap_or_default();
     let logged: Vec<&Value> = entries.iter().filter(|x| x["action"] == "trial-end" && x["target"] == kim_org.as_str()).collect();
     s.ok(
-        "every ask answered is in the operators' log, the replay too (so a move whose answer was lost is still someone's)",
+        "every ask that passed its checks is in the operators' log, before Stripe was asked (so a move whose answer was lost is still someone's), the replay too",
         logged.len() == 4 && logged.iter().filter(|x| x["detail"].as_str().is_some_and(|d| d.contains("as it was already"))).count() == 1,
         json!(logged),
     );

@@ -168,10 +168,10 @@ pub(crate) struct ApplySubscription {
 
 /// `POST /billing/trial-end`: an operator (the router checked them) moves
 /// the end of an org's running trial, earlier or later (FIN-898;
-/// docs/billing.md, "Trials"). Its subscription is fetched from Stripe,
-/// its trial's end set there, and Stripe's answer written as any fetch of
-/// it is: the registry keeps no end of its own. Answers the org as its
-/// operators see it.
+/// docs/billing.md, "Trials"). Its subscription is fetched from Stripe and
+/// its trial's end set there; the registry's copy is written by the
+/// webhook that change sends, as any change of Stripe's is. Answers the
+/// org as its operators see it, its trial's end as Stripe answered.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct TrialEnd {
     pub operator: String,
@@ -525,9 +525,14 @@ impl RegistryCell {
     /// end it has asks Stripe nothing. Each ask has an idempotency key of
     /// its own: setting an end is the same however often it lands, and a
     /// key shared with an earlier move (A to B, back, then B again) would
-    /// be answered by Stripe's saved reply and change nothing. The
-    /// operators' log keeps every ask answered, the end it already had
-    /// too, so a move whose answer was lost is still someone's.
+    /// be answered by Stripe's saved reply and change nothing. Each ask
+    /// that passes the checks is in the operators' log before Stripe is
+    /// asked, so a move whose answer was lost is still someone's.
+    ///
+    /// Stripe's answer is not written here: one that arrives late would
+    /// overwrite whatever its webhooks wrote meanwhile (a cancel), out of
+    /// their order. The `customer.subscription.updated` this change sends
+    /// fetches it again and writes it in order (docs/billing.md, "Stripe").
     async fn trial_end(&self, b: TrialEnd) -> CellResult<OrgView> {
         let row = self.billing_row(&b.org)?.ok_or_else(|| not_found(format!("no org {}", b.org)))?;
         let id = row.subscription.ok_or_else(|| CellError::invalid(format!("{} has no subscription: it is in no trial", b.org)))?;
@@ -540,25 +545,20 @@ impl RegistryCell {
         let was = sub.snapshot().map_err(CellError::host)?;
         let at = b.set.trial_end;
         let now = js::now_ms();
-        let is = match core_stripe::trial_end_form(&was, sub.cancel_at, at, now / 1000).map_err(|e| CellError::invalid(e.message()))? {
-            None => was.clone(),
-            Some(form) => stripe.post::<Subscription>(&path, &form, &format!("trial-end:{id}:{at}:{now}")).await?.snapshot().map_err(CellError::host)?,
+        let form = core_stripe::trial_end_form(&was, sub.cancel_at, at, now / 1000).map_err(|e| CellError::invalid(e.message()))?;
+        let detail = match &form {
+            None => format!("{at} (seconds), as it was already"),
+            Some(_) => format!("from {} to {at} (seconds)", was.trial_end.unwrap_or(0)),
         };
-        if is.trial_end != Some(at) {
-            return Err(CellError::host(format!("Stripe answered {id}'s trial end {at} with {:?}", is.trial_end)));
+        self.log_admin(&b.operator, "trial-end", &b.org, &detail)?;
+        let trial_end = match form {
+            None => was.trial_end,
+            Some(form) => stripe.post::<Subscription>(&path, &form, &format!("trial-end:{id}:{at}:{now}")).await?.trial_end,
+        };
+        if trial_end != Some(at) {
+            return Err(CellError::host(format!("Stripe answered {id}'s trial end {at} with {trial_end:?}")));
         }
-        let detail = match was.trial_end == is.trial_end {
-            true => format!("{at} (seconds), as it was already"),
-            false => format!("from {} to {at} (seconds)", was.trial_end.unwrap_or(0)),
-        };
-        let copy = SubscriptionCopy::from(is);
-        self.armed_billing(|| {
-            seat_log::by(seat_log::By::Stripe, seat_log::STRIPE)?;
-            self.apply_subscription_copy(&b.org, &copy, None)?;
-            self.log_admin(&b.operator, "trial-end", &b.org, &detail)
-        })
-        .await?;
-        self.org_of(OrgOf { by: None, org: Some(b.org) })
+        Ok(OrgView { trial_end, ..self.org_of(OrgOf { by: None, org: Some(b.org) })? })
     }
 
     /// The seat a completed Checkout bought its buyer, once by its session:

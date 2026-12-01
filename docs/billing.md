@@ -218,8 +218,9 @@ the way back for any lapsed org). One trial per person ever, for a seat
 of one.
 An operator moves a running trial's end, earlier or later, at most 90
 days from now (`PUT /api/admin/orgs/{org}/trial`, FIN-898): set on its
-Stripe subscription, charging nothing then, and read back from Stripe's
-answer, so Stripe stays the one record of when it ends. A trial its payer
+Stripe subscription, charging nothing then; its webhook writes the
+registry's copy, as any change of Stripe's, so Stripe stays the one record
+of when it ends. A trial its payer
 canceled, or in its last hour (Stripe may be ending it), is not moved.
 While it runs, its org adds no further paid seat and no offer of one is
 accepted (`fragment_core::org::seating`, 400 `trial_seat_of_one`); an
