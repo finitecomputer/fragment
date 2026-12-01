@@ -451,8 +451,9 @@ async fn disconnect(env: &Env, cfg: &Config, provider: &str, o: Option<&Connecti
 /// this step is acted on (a call that stalled past the wipe's end never
 /// reaches the next person's accounts). A revoke that failed keeps its
 /// account, counted, and the step not done; past its tries it is given
-/// up. Each account begins before `deadline`; one cut after its revoke
-/// resumes at its delete.
+/// up. Each account begins before `deadline`, but the call's first,
+/// which begins however slowly Pipes listed (`end_account`'s `first`);
+/// one cut after its revoke resumes at its delete.
 pub(crate) async fn wipe(env: &Env, cfg: &Config, person: &str, deadline: i64) -> CellResult<fragment_core::wipe_connections::Wiped> {
     use fragment_core::wipe_connections::{self as wiping, Ending, Failures, Kept};
     let mut out = wiping::Wiped::default();
@@ -481,7 +482,7 @@ pub(crate) async fn wipe(env: &Env, cfg: &Config, person: &str, deadline: i64) -
         let ids = wiping::listed(&answer, &p.name).map_err(|e| CellError::new(ErrorCode::UpstreamFailed, e))?;
         let revokes = p.connection_oauth.as_ref().is_some_and(|o| o.revoke.is_some());
         for id in ids {
-            let ending = wiping::end_account(&mut vendor, &p.name, &id, revokes, kept(&p.name, &id)?, deadline).await?;
+            let ending = wiping::end_account(&mut vendor, &p.name, &id, revokes, kept(&p.name, &id)?, deadline, out.none_yet()).await?;
             match &ending {
                 Ending::Kept { why, tries } => console_error!("{}", json!({ "wipe-connection": p.name, "account": id, "not-revoked": why, "tries": tries })),
                 Ending::Deleted { given_up: Some(why) } => console_error!("{}", json!({ "wipe-connection": p.name, "account": id, "given-up": why })),

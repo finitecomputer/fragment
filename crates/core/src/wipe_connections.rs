@@ -274,13 +274,23 @@ pub enum Ending {
 /// a token vended is never left unspent by a slow vend; then that end
 /// recorded before the delete, which begins only before `deadline`. At
 /// most two vendor calls run past the deadline, each within its timeout.
-pub async fn end_account<V: Vendor>(v: &mut V, provider: &str, id: &str, revokes: bool, kept: Kept, deadline: i64) -> Result<Ending, V::Error> {
+/// The call's `first` account begins (its vend, or its delete where that
+/// comes first) whatever the time, so a call whose list answered past its
+/// deadline still moves the step on: a call ends within its budget and
+/// one unit (`wipe::CALL_BUDGET_MS`), however slowly Pipes lists.
+pub async fn end_account<V: Vendor>(v: &mut V, provider: &str, id: &str, revokes: bool, kept: Kept, deadline: i64, first: bool) -> Result<Ending, V::Error> {
+    // what begins the account begins by this; what follows, by `deadline`
+    let mut by = if first { i64::MAX } else { deadline };
     let given_up = match kept.ended {
         Some(Ended::Revoked) => None,
         Some(Ended::GivenUp) => Some(format!("given up in an earlier call after {REVOKE_TRIES_MAX} failed revokes")),
         None => {
             let tried = match revokes {
-                true => try_revoke(v, provider, id, deadline).await,
+                true => {
+                    let tried = try_revoke(v, provider, id, by).await;
+                    by = deadline;
+                    tried
+                }
                 false => Tried::NoGrant,
             };
             let (ended, why) = match (then(&tried, kept.failures, v.now()), tried) {
@@ -297,7 +307,7 @@ pub async fn end_account<V: Vendor>(v: &mut V, provider: &str, id: &str, revokes
             why
         }
     };
-    if v.now() > deadline {
+    if v.now() > by {
         return Ok(Ending::Cut);
     }
     v.delete(provider, id).await?;
@@ -338,6 +348,12 @@ pub struct Wiped {
 }
 
 impl Wiped {
+    /// No account of this call has ended or been kept yet: the next is its
+    /// first (`end_account`'s `first`).
+    pub fn none_yet(&self) -> bool {
+        self.deleted == 0 && self.kept.is_empty() && !self.cut
+    }
+
     /// `ending` of the account `id` at `provider`, counted.
     pub fn add(&mut self, provider: &str, id: &str, ending: Ending) {
         match ending {
@@ -472,12 +488,18 @@ mod tests {
 
         /// One call of the step: its 20 s budget, Pipes listed in 2 s, then the account's end.
         fn call(&mut self) -> Wiped {
+            self.call_listed(2_000)
+        }
+
+        /// One call of the step, Pipes listing in `list_ms`, its account
+        /// the call's first, as the cell's (connections.rs `wipe`).
+        fn call_listed(&mut self, list_ms: i64) -> Wiped {
             let deadline = self.now + 20_000;
-            self.now += 2_000;
+            self.now += list_ms;
             let mut w = Wiped::default();
             if !self.deleted {
                 let kept = self.kept;
-                match end_account(self, "google", "data_installation_a", true, kept, deadline).now_or_never().expect("the fake answers at once") {
+                match end_account(self, "google", "data_installation_a", true, kept, deadline, w.none_yet()).now_or_never().expect("the fake answers at once") {
                     Ok(e) => w.add("google", "data_installation_a", e),
                     Err(()) => w.cut = true,
                 }
@@ -543,8 +565,30 @@ mod tests {
 
         let mut f = Fake::new(19_000, (200, Value::Null));
         let deadline = f.now - 1;
-        let cut = end_account(&mut f, "google", "data_installation_a", true, Kept::default(), deadline).now_or_never().unwrap();
+        let cut = end_account(&mut f, "google", "data_installation_a", true, Kept::default(), deadline, false).now_or_never().unwrap();
         assert_eq!((cut, f.vends, f.kept), (Ok(Ending::Cut), 0, Kept::default()), "no time for the vend: not tried, nothing counted");
+    }
+
+    /// Goal (the review at `ddd92c23`): a call whose list of accounts
+    /// answered past its deadline still ends its first account, from its
+    /// vend or, its revoke kept, at its delete, so a slow list never stalls
+    /// the step; a second account of that call waits for the next. Method:
+    /// Pipes listing in 21 s of the call's 20.
+    #[test]
+    fn a_slow_list_still_ends_an_account_a_call() {
+        let mut f = Fake::new(300, (200, Value::Null));
+        let w = f.call_listed(21_000);
+        assert!(w.cut && !f.deleted && (f.vends, f.revokes, f.kept.ended) == (1, 1, Some(Ended::Revoked)), "its vend begins, its revoke kept; its delete waits for the next call");
+        let w = f.call_listed(21_000);
+        assert!(w.done() && f.deleted && f.vends == 1, "which deletes it at once");
+        let mut f = Fake::new(300, (200, Value::Null));
+        let deadline = f.now - 1;
+        let second = end_account(&mut f, "google", "data_installation_a", true, Kept::default(), deadline, false).now_or_never().unwrap();
+        assert_eq!((second, f.vends), (Ok(Ending::Cut), 0), "a call's second account waits for the next call");
+        let mut w = Wiped::default();
+        assert!(w.none_yet(), "the next account is the call's first");
+        w.add("google", "data_installation_a", Ending::Kept { why: "down".into(), tries: 1 });
+        assert!(!w.none_yet(), "one kept: the next is not");
     }
 
     /// Goal: a revoke that keeps failing is given up only after its tries
