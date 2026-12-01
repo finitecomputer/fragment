@@ -2148,8 +2148,8 @@ pub fn billing_page(s: &mut Suite, api: &Api) -> Result<()> {
     let _ = b.screenshot(&page, &shots.join("6-invited-guest.png"));
     let row = b.eval(&page, &format!("document.querySelector('#apps [data-key=\"app:{app}\"] .label')?.textContent ?? null"))?;
     // every control that makes something (a guest's create is refused: the
-    // dock's Add, the top bar's new chat, the launcher's start and send, the
-    // desktop's requests), the launcher open with words typed: it only finds
+    // dock's Add, the top bar's new chat, the launcher's start and send), the
+    // launcher open with words typed: it only finds
     if !act(s, &mut b, &page, "the sidebar's new chat", &click("#sidebar-new-chat"))? {
         return Ok(());
     }
@@ -2160,7 +2160,7 @@ pub fn billing_page(s: &mut Suite, api: &Api) -> Result<()> {
     let found = b.until(&page, &format!("!!document.querySelector('#search-results [data-fragment={app:?}]')"), wait);
     let makes = b.eval(
         &page,
-        "[document.getElementById('add-app') && 'add-app', !document.getElementById('new-chat').hidden && 'new-chat', !document.getElementById('search-send').disabled && 'search-send', document.querySelector('#search-results .search-start') && 'search-start', document.querySelector('#desktop-empty .desktop-suggestion') && 'suggestion'].filter(Boolean)",
+        "[document.getElementById('add-app') && 'add-app', !document.getElementById('new-chat').hidden && 'new-chat', !document.getElementById('search-send').disabled && 'search-send', document.querySelector('#search-results .search-start') && 'search-start'].filter(Boolean)",
     )?;
     b.eval(&page, "(document.getElementById('search-dialog')?.dispatchEvent(new Event('cancel')), true)")?;
     b.until(&page, "!document.getElementById('search-dialog')?.open", wait);

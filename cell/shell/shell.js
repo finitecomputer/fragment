@@ -16,7 +16,7 @@ import { avatar } from "./agent-identity.js";
 import { colorOf } from "./agent-color.js";
 import { icon } from "./icons.js";
 import { appArt, openIconSheet } from "./app-icon.js";
-import { createAppsPage, shoots } from "./apps-page.js";
+import { createAppsPage, shelfOf, shoots } from "./apps-page.js";
 import { createHistoryPage } from "./history-page.js";
 import { createSchedulesPage } from "./schedules-page.js";
 import { createSkillsPage } from "./skills-page.js";
@@ -51,7 +51,7 @@ const CURRENT = "shell.chat.v1";
 // How to ask an agent for an app (Paul, 2026-10-14: "rather than spawning
 // generic apps we teach the user how to prompt for new apps"): each says
 // who it is for and what it does, `…` the part to make their own. The
-// dock's Add and an empty desktop show three of them at a time, and a die
+// dock's Add shows three of them at a time, and a die
 // deals three more (`promptDeck`); pressed, one goes into their chat's
 // composer, theirs to change and send (`composeApp`). Suggestions, not
 // data: nothing is made or sent, and nothing pretends to exist. Paul's
@@ -93,7 +93,7 @@ const promptDeck = { hand: APP_PROMPTS.map((_, i) => i).slice(0, PROMPT_HAND), d
 // seat: theirs, as Settings last read it (`GET /api/seat`'s; none unread)
 // What a late answer may still do: one latest ask a kind (asks.js)
 const asks = createAsks();
-const state = { me: null, guest: false, fragments: [], limits: null, notices: [], computer: null, agents: new Map(), computerFailed: false, current: store.get(CURRENT, null), frames: new Map(), page: null, seat: null, desktopEmpty: false, making: null };
+const state = { me: null, guest: false, fragments: [], limits: null, notices: [], computer: null, agents: new Map(), computerFailed: false, current: store.get(CURRENT, null), frames: new Map(), page: null, seat: null, making: null };
 
 // ---- the API, as this page calls it: the person's platform session ----
 class ApiError extends Error {
@@ -1158,7 +1158,6 @@ function openChat(name, push = true, path = null) {
   renderHeading();
   renderChats();
   // the ways to ask for an app ask the open chat's agent
-  renderDesktopEmpty();
   for (const lede of document.querySelectorAll(".app-prompts-lede")) namePromptsLede(lede);
   markSeen();
   navigated();
@@ -1252,7 +1251,8 @@ addEventListener("focus", () => {
   cardless.clear();
   loadCards().catch(() => {});
 });
-// a pointer over an app's icon in the dock shows its card larger, above it
+// a pointer over an app's row in the dock shows its card larger: beside
+// the desktop where there is room, else above the row
 const peek = el("div", "card-peek");
 peek.hidden = true;
 peek.setAttribute("aria-hidden", "true");
@@ -1264,69 +1264,194 @@ function showPeek(row, name) {
   peek.firstChild.src = card.url;
   peek.hidden = false;
   const r = row.getBoundingClientRect();
-  peek.style.left = `${Math.max(8, Math.min(r.left + r.width / 2 - peek.offsetWidth / 2, innerWidth - peek.offsetWidth - 8))}px`;
-  peek.style.top = `${Math.max(8, r.top - peek.offsetHeight - 12)}px`;
+  const [w, h] = [peek.offsetWidth, peek.offsetHeight];
+  const beside = r.left - w - 12 >= 8;
+  peek.style.left = `${beside ? r.left - w - 12 : Math.max(8, Math.min(r.left + r.width / 2 - w / 2, innerWidth - w - 8))}px`;
+  peek.style.top = `${beside ? Math.max(8, Math.min(r.top + r.height / 2 - h / 2, innerHeight - h - 8)) : Math.max(8, r.top - h - 12)}px`;
 }
 const hidePeek = () => { peek.hidden = true; };
-// The desktop's dock: the person's apps (their list's, less the archived
-// and those they took off it), each its icon and title, one shared with
-// them saying their role there; then, for a seat, Add (how to ask for one:
-// `showPrompts`).
+// what a role lets them do, said under one shared with them (the Apps page's words)
+const ROLE_SAID = { public: "Can view", viewer: "Can view", editor: "Can edit" };
+// The desktop's dock: the person's apps (their list's, less the archived),
+// a row each of its icon and title, one shared with them saying their role
+// there, and its settings (the Apps page, at its row); then, for a seat,
+// Add (how to ask for one: `showPrompts`). The search at its foot hides the
+// rows whose title lacks a word of it (`findApps`); one they took off the
+// dock is drawn only while a search finds it (`offDockFound`), saying so,
+// so with no search the dock holds what it shows. Add stays, the last row,
+// under a search that found none.
 function renderApps() {
   hidePeek();
-  const rows = docked().map((f) => {
+  const rows = [...docked(), ...offDockFound()].map((f) => {
     const key = `app:${f.name}`;
     const title = titleOf(f.name);
-    const row = el("button", `dock-app${viewer.keys.includes(key) ? " open" : ""}`);
-    row.type = "button";
+    const off = f.dock === false;
+    const row = el("div", `dock-app${off ? " off-dock" : ""}${viewer.keys.includes(key) ? " open" : ""}`);
     row.dataset.key = key;
     row.dataset.role = f.role;
     row.title = own(f) ? title : `${title} (${f.role})`;
+    // as the search shows it now, so a row the same as one shown keeps
+    // that element (`patch`), its focus too
+    row.hidden = !finds(title);
+    row.classList.toggle("picked", key === picked);
+    const go = el("button", "dock-open");
+    go.type = "button";
     const art = el("span", "dock-art");
     art.append(iconOf(f.name));
-    row.append(art, el("span", "label", title));
-    row.onclick = () => { hidePeek(); openApp(f.name); };
+    const words = el("span", "dock-words");
+    words.append(el("span", "label", title));
+    const meta = [own(f) ? "" : ROLE_SAID[f.role] ?? f.role, off ? "Hidden from dock" : ""].filter(Boolean).join(" · ");
+    if (meta) words.append(el("span", "dock-meta", meta));
+    go.append(art, words);
+    const settings = el("button", "icon-button dock-settings");
+    settings.type = "button";
+    settings.title = "Settings";
+    settings.setAttribute("aria-label", `Settings for ${title}`);
+    settings.append(icon("settings"));
+    settings.onclick = (e) => { e.stopPropagation(); appSettings(f.name); };
+    row.append(go, settings);
+    // the row's, so a press anywhere on it but its settings opens it
+    row.onclick = () => openDocked(f.name);
     row.onpointerenter = (e) => { if (e.pointerType !== "touch") showPeek(row, f.name); };
     row.onpointerleave = hidePeek;
     return row;
   });
-  const empty = !rows.length;
   if (!state.guest) {
-    const add = el("button", "dock-app dock-add");
-    add.type = "button";
+    const add = el("div", "dock-app dock-add");
     add.id = "add-app";
-    add.dataset.key = "prompts";
     add.title = "Ask for an app";
+    add.dataset.key = "prompts";
+    add.classList.toggle("picked", picked === "prompts");
+    const go = el("button", "dock-open");
+    go.type = "button";
     const art = el("span", "dock-art");
     art.replaceChildren(icon("plus"));
-    add.append(art, el("span", "label", "Add"));
-    add.onclick = () => { hidePeek(); showPrompts(); leaveSidebar(); };
+    const words = el("span", "dock-words");
+    words.append(el("span", "label", "Add an app"));
+    go.append(art, words);
+    add.append(go);
+    add.onclick = () => { hidePeek(); closeFind(); showPrompts(); leaveSidebar(); };
     rows.push(add);
   }
   patch($("apps"), rows);
-  $("apps").parentElement.hidden = !rows.length;
-  renderDesktopEmpty(empty);
+  // its search stays while they have any app, one off the dock too (a
+  // guest's alone, with no Add, is found only by it)
+  $("desktop-dock").hidden = !rows.length && !shown(apps()).length;
+  findApps();
 }
-// A desktop with no apps says what lands there. A seat's also offers the
-// hand of ways to ask their agent for one (`promptHand`), each put in
-// their chat's composer as the dock's Add's are: the agent the open chat's
-// prompt goes to (`askedAgent`), drawn again as another chat opens, its
-// name following renames (`named`).
-function renderDesktopEmpty(empty = state.desktopEmpty) {
-  state.desktopEmpty = empty;
-  const box = $("desktop-empty");
-  const asked = askedAgent();
-  const asks = empty && !state.guest && !!asked?.identity;
-  const sig = JSON.stringify([empty, state.guest, asks && asked.fragment]);
-  box.hidden = !empty;
-  if (box.dataset.sig === sig) return;
-  box.dataset.sig = sig;
-  box.replaceChildren();
-  if (!empty) return;
-  box.append(el("p", "desktop-empty-title", state.guest ? "Apps shared with you land here" : "Your apps land here"));
-  if (!asks) return;
-  box.append(named(el("p", "desktop-empty-text"), asked.fragment, (who) => `Ask ${who} for one:`));
-  box.append(...promptHand("desktop-suggestions", "desktop-suggestion"));
+// ---- the dock's search: its words, each in a row's title, any case and
+// accent; Enter opens the row picked (the first app shown, or a row Up and
+// Down moved to: none, with no app found); Escape empties it, then leaves it. With windows open, the
+// list shows over them while it is in use (`finding`): from a press or
+// focus on the field until an app opens, Escape, or a press or focus
+// elsewhere (a window's frame) ----
+const fold = (s) => s.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+const findQuery = () => $("apps-find").value.trim();
+const finds = (title, q = findQuery()) => fold(q).split(/\s+/).filter(Boolean).every((w) => fold(title).includes(w));
+// the apps they took off the dock that a search finds: none with no search
+const offDockFound = (q = findQuery()) => (q ? shown(apps()).filter((f) => f.dock === false && finds(titleOf(f.name), q)) : []);
+let picked = null;
+function findApps() {
+  const q = findQuery();
+  // the apps off the dock it finds drawn, and no other (renderApps draws
+  // them, then asks here again)
+  const drawn = [...$("apps").querySelectorAll(":scope > .off-dock")].map((row) => row.dataset.key);
+  if (JSON.stringify(drawn) !== JSON.stringify(offDockFound(q).map((f) => `app:${f.name}`))) return renderApps();
+  const rows = [...$("apps").children];
+  for (const row of rows) if (row.id !== "add-app") row.hidden = !finds(row.querySelector(".label").textContent, q);
+  const shown = rows.filter((row) => !row.hidden);
+  const found = shown.filter((row) => row.id !== "add-app");
+  // a search picks its first app, Up and Down another row
+  if (!shown.some((row) => row.dataset.key === picked)) picked = q ? found[0]?.dataset.key ?? null : null;
+  for (const row of rows) row.classList.toggle("picked", row.dataset.key === picked);
+  const none = $("apps-none");
+  none.textContent = q && !found.length ? `No apps match “${q}”.` : "";
+  none.hidden = !none.textContent;
+  $("apps-find-clear").hidden = !$("apps-find").value;
+}
+function finding(on) {
+  $("desktop-dock").classList.toggle("finding", on);
+  fitFind();
+}
+// The list over the windows fits in the desktop above the search, however
+// short it is (a phone's keyboard up), its rows scrolling in that room.
+function fitFind() {
+  const dock = $("desktop-dock");
+  if (!dock.classList.contains("finding")) return;
+  const room = dock.getBoundingClientRect().top - $("viewer").getBoundingClientRect().top - 16;
+  dock.style.setProperty("--find-room", `${Math.max(0, Math.round(room))}px`);
+}
+function closeFind() {
+  const input = $("apps-find");
+  if (input.value) {
+    input.value = "";
+    findApps();
+  }
+  finding(false);
+  if (document.activeElement === input) input.blur();
+}
+function openDocked(name) {
+  hidePeek();
+  closeFind();
+  openApp(name);
+}
+// an app's settings: its row on the Apps page (a brain's, on Brains),
+// opened to its icon, name and dock
+function appSettings(name) {
+  hidePeek();
+  closeFind();
+  if (layout.narrow) layout.hide("right");
+  openShelf(shelfOf(byName(name) ?? {}) === "brains" ? "Brains" : "Apps", true, name);
+}
+{
+  const input = $("apps-find");
+  // a new search picks its first app again
+  input.oninput = () => { picked = null; finding(true); findApps(); };
+  input.onfocus = () => finding(true);
+  input.onpointerdown = () => finding(true);
+  input.onkeydown = (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      if (input.value) {
+        input.value = "";
+        findApps();
+      } else closeFind();
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      finding(true);
+      const shown = [...$("apps").children].filter((row) => !row.hidden);
+      if (!shown.length) return;
+      const i = shown.findIndex((row) => row.dataset.key === picked);
+      const next = i < 0 ? (e.key === "ArrowDown" ? 0 : shown.length - 1) : (i + (e.key === "ArrowDown" ? 1 : -1) + shown.length) % shown.length;
+      picked = shown[next].dataset.key;
+      findApps();
+      shown[next].scrollIntoView({ block: "nearest" });
+    }
+  };
+  $("apps-find-form").onsubmit = (e) => {
+    e.preventDefault();
+    [...$("apps").children].find((row) => !row.hidden && row.dataset.key === picked)?.click();
+  };
+  $("apps-find-clear").onclick = () => {
+    input.value = "";
+    findApps();
+    input.focus();
+  };
+  addEventListener("pointerdown", (e) => { if (!$("desktop-dock").contains(e.target)) finding(false); }, true);
+  // focus gone into a window's frame, or out of the page
+  addEventListener("blur", () => finding(false));
+  // Escape on a row leaves the search as on its field; focus moved out of
+  // the dock (Tab, Shift+Tab) closes its list
+  $("desktop-dock").addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || e.target === input || !$("desktop-dock").classList.contains("finding")) return;
+    e.preventDefault();
+    e.stopPropagation();
+    closeFind();
+  });
+  $("desktop-dock").addEventListener("focusout", (e) => { if (e.relatedTarget && !$("desktop-dock").contains(e.relatedTarget)) finding(false); });
+  addEventListener("resize", fitFind);
+  visualViewport?.addEventListener("resize", fitFind);
 }
 // An app's window, at `path` (a link's, from a chat). One its row has not
 // reached yet (an agent's app, just made) opens all the same, by its name:
@@ -1967,20 +2092,84 @@ function rollPrompts() {
     dealTo(list);
   }
 }
-const promptsLede = (who) => `${who} makes an app from a message. Say who it's for and what it does: start from one of these, make it yours, then send it.`;
-// The Add window's first line names the agent its prompts ask
+const promptsLede = (who) => `Describe the app you want: who it's for and what it does. ${who} builds it in a new chat.`;
+// The Add window's first line names the agent its words and prompts ask
 // (`askedAgent`), named again as another chat opens.
 function namePromptsLede(node) {
   const asked = askedAgent();
+  // which agent it names, for the words sent from its window (`askForApp`)
+  node.dataset.agent = asked?.fragment ?? "";
   if (asked) named(node, asked.fragment, promptsLede);
   else node.textContent = promptsLede("Your agent");
   return node;
 }
+// The Add window (Paul, 2026-12-01: asking for an app of their own was not
+// obvious): their words first, sent to the agent it names as the
+// launcher's Enter sends them (launcher.js `send`), then the ways to ask
+// (`promptHand`), each put in their chat's composer to make theirs.
 function showPrompts() {
   const box = el("div", "app-prompts");
-  box.append(namePromptsLede(el("p", "app-prompts-lede")));
+  const lede = namePromptsLede(el("p", "app-prompts-lede"));
+  box.append(lede, askForm(lede));
+  box.append(el("p", "app-prompts-or", "Or start from one of these:"));
   box.append(...promptHand("app-prompt-list", "app-prompt"));
   show({ key: "prompts", title: "Ask for an app", icon: paneIcon("plus"), body: box, persist: false });
+  // a keyboard's at once; a phone's keyboard waits for a tap
+  if (!layout.narrow) box.querySelector("textarea").focus({ preventScroll: true });
+}
+// The words, Enter to send (Shift+Enter a new line), and the send; sent,
+// the field empties, so the window shown again holds nothing to send twice.
+function askForm(lede) {
+  const form = el("form", "app-ask");
+  const words = el("textarea", "app-ask-words");
+  words.rows = 2;
+  words.maxLength = 4000;
+  words.placeholder = "Describe the app you want…";
+  words.setAttribute("aria-label", "Describe the app you want");
+  words.setAttribute("enterkeyhint", "send");
+  const send = el("button", "icon-button search-send app-ask-send");
+  send.type = "submit";
+  send.disabled = true;
+  send.title = "Ask for it";
+  send.setAttribute("aria-label", "Ask for it");
+  const bead = el("span", "bead");
+  bead.append(icon("send"));
+  send.append(bead);
+  words.oninput = () => { send.disabled = !words.value.trim(); };
+  words.onkeydown = (e) => {
+    if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
+    e.preventDefault();
+    form.requestSubmit();
+  };
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    const text = words.value.trim();
+    if (!text || !askForApp(text, lede)) return;
+    words.value = "";
+    send.disabled = true;
+  };
+  form.append(words, send);
+  return form;
+}
+// Their words to the agent the window names (`lede`): the window closes
+// (on a phone, the desktop's sheet too) and the chat shows. One that no
+// longer names the agent they would go to (an agent removed meanwhile) is
+// named again, and nothing is sent. Whether they were sent.
+function askForApp(text, lede) {
+  const asked = askedAgent();
+  if ((asked?.fragment ?? "") !== lede.dataset.agent) {
+    namePromptsLede(lede);
+    return false;
+  }
+  const sent = asked ? launcher.send(text, asked.identity) : "none";
+  if (sent === "none") notice("No agent yet", "Ask for an app once your agent is in your chat.");
+  if (sent !== "sent") return false;
+  viewer.close("prompts");
+  if (layout.narrow) {
+    layout.hide("right");
+    layout.hide("left");
+  }
+  return true;
 }
 // The chat a prompt goes to: the open one when it is the person's own;
 // else their agent's newest, or a new chat with it (`newChat`).
@@ -2115,7 +2304,8 @@ const shelves = {
   Apps: { path: APPS, section: $("apps-page"), page: createAppsPage($("apps-page"), shelfHelpers, "apps") },
   Brains: { path: BRAINS, section: $("brains-page"), page: createAppsPage($("brains-page"), shelfHelpers, "brains") },
 };
-function openShelf(which, push = true) {
+// `focus`: an app's name, its row shown and opened (the dock's settings)
+function openShelf(which, push = true, focus = null) {
   const shelf = shelves[which];
   if (push) at(shelf.path);
   if (state.page !== which) newView();
@@ -2133,7 +2323,7 @@ function openShelf(which, push = true) {
   renderHeading();
   renderChats();
   leaveSidebar();
-  shelf.page.open().catch((e) => notice(`${which} did not open`, e.message));
+  shelf.page.open(focus).catch((e) => notice(`${which} did not open`, e.message));
 }
 function openApps(push = true) { openShelf("Apps", push); }
 function openBrains(push = true) { openShelf("Brains", push); }
