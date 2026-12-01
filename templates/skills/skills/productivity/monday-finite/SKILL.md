@@ -43,15 +43,24 @@ status 200 and an `errors` list, which is a refusal too
 (`graphql_errors`): `message` is the first error's, and each error's
 `extensions.code` in `body` says which.
 
-The connection reaches `api.monday.com` only, and boards, items, updates
-and people alone: not files or monday docs, which it asks no scope for.
+The connection reaches `api.monday.com` only, and this skill covers
+boards, items, updates and people. It asks no scope for monday docs.
+Files are not this skill's: never write to a file column (a change there
+can remove its files for good), and upload none.
 
 On an older computer: `fragment connection call` came with an image newer
 than a computer awake since before it. If the command is `unrecognized`,
 your computer takes that image when it next restarts. Until then, send the
-same calls with
-`curl -H "Authorization: Bearer $MONDAY_OAUTH_ACCESS_TOKEN" -H "API-Version: 2026-10"`:
-the computer swaps that the same way.
+same documents with curl, the query and its variables as one JSON body:
+
+```bash
+curl -sS https://api.monday.com/v2 -H "Authorization: Bearer $MONDAY_OAUTH_ACCESS_TOKEN" \
+  -H "API-Version: 2026-10" -H "Content-Type: application/json" \
+  -d '{"query": "query($i: [ID!]) { items(ids: $i) { id name } }", "variables": {"i": [9876543210]}}'
+```
+
+The computer swaps that token the same way. monday's answer, errors and
+all, comes on stdout: read its `errors` list yourself.
 
 ## Read only
 
@@ -108,7 +117,7 @@ first. Column values go as one JSON string, keyed by column id.
 $M --query 'mutation($b: ID!, $g: String, $n: String!, $v: JSON) { create_item(board_id: $b, group_id: $g, item_name: $n, column_values: $v) { id url } }' \
   --variables '{"b": 1234567890, "g": "topics", "n": "Call Ada about the grant", "v": "{\"status\": {\"label\": \"Working on it\"}, \"date4\": {\"date\": \"2026-12-15\"}}"}'
 
-# change column values: a status by its label, a date, text, a person
+# change column values: a status by its label, text, and who is assigned (the whole list)
 $M --query 'mutation($b: ID!, $i: ID!, $v: JSON!) { change_multiple_column_values(board_id: $b, item_id: $i, column_values: $v) { id } }' \
   --variables '{"b": 1234567890, "i": 9876543210, "v": "{\"status\": {\"label\": \"Done\"}, \"text_mkx1\": \"Signed\", \"person\": {\"personsAndTeams\": [{\"id\": 4012, \"kind\": \"person\"}]}}"}'
 
@@ -125,6 +134,11 @@ $M --query 'mutation($i: ID!, $body: String!) { create_update(item_id: $i, body:
   plain string. Any other type's shape is in monday's column types
   reference (https://developer.monday.com/api-reference/reference/column-types-reference):
   read it before you write one.
+- A people column and a dropdown take their whole list: what you send
+  replaces what they held, so sending one person unassigns everyone else.
+  To add one, read what the column holds first and send it all, plus the
+  new one:
+  `items(ids: $i) { column_values(ids: ["person", "dropdown"]) { id ... on PeopleValue { persons_and_teams { id kind } } ... on DropdownValue { values { label } } } }`.
 - An update's body is HTML: `<p>`, `<b>`, `<a href>` and line breaks.
 
 Anything else on boards (subitems, groups, other columns) is another
