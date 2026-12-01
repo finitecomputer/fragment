@@ -681,7 +681,16 @@ pub(super) fn stored_checks(s: &mut Suite, api: &Api, owner_id: &str, id: &str, 
     arm()?;
     let first = s.eventually(ALARM, || state()["atMs"].is_i64());
     let before = entries(api, owner_id, &prefix).len();
-    let owed = lever_with(api, id, json!({ "op": "stored", "ms": DAY_MS, "on": false }))?;
+    // a day on, counted here: asked again while its alarm's turn still
+    // holds (a disk's cleaner's pass follows its count), which counts
+    // nothing and moves nothing (cell/src/computer.rs `counting`)
+    let ask = || lever_with(api, id, json!({ "op": "stored", "ms": DAY_MS, "on": false }));
+    let mut owed = ask()?;
+    let t0 = std::time::Instant::now();
+    while owed.status == 200 && owed.body["owed"].as_array().is_none_or(Vec::is_empty) && t0.elapsed() < ALARM {
+        std::thread::sleep(Duration::from_secs(1));
+        owed = ask()?;
+    }
     let rows = owed.body["owed"].clone();
     let owed_refs = refs(&rows);
     let (saves, disk) = (owed.body["savesBytes"].as_u64().unwrap_or(0), owed.body["diskBytes"].as_u64().unwrap_or(0));
