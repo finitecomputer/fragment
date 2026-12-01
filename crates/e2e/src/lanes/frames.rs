@@ -543,6 +543,16 @@ fn over_http(s: &mut Suite, api: &Api, (owner_session, guest_session, stranger_s
             && refused.header("content-security-policy") == format!("frame-ancestors 'self' {platform}"),
         format!("{embedded} {:?} / {refused} {:?}", embedded.header("content-security-policy"), refused.header("content-security-policy")),
     );
+    let (files, preview) = (bare("__files")?, bare("__preview.svg")?);
+    let policies = |r: &Reply| r.headers.get_all("content-security-policy").iter().map(|v| v.to_str().unwrap_or("?").to_string()).collect::<Vec<_>>();
+    s.ok(
+        "with no Fetch Metadata, the platform's own answers on a fragment's host (its files view, its preview image) may be framed by its own pages and the platform's alone, each in the one policy it sends",
+        files.status == 200
+            && policies(&files) == [format!("frame-ancestors 'self' {platform}")]
+            && preview.status == 200
+            && policies(&preview) == [format!("sandbox; frame-ancestors 'self' {platform}")],
+        format!("{files} {:?} / {preview} {:?}", policies(&files), policies(&preview)),
+    );
     Ok(())
 }
 
