@@ -891,7 +891,9 @@ POST from the platform's origin alone). The requester never learns who
 owns it.
 
 - The fragment names its owner, and the registry keeps the request
-  against them (`registry/asks.rs`): one a fragment and person, waiting
+  against them and the fragment's life (its npub: a name made again is
+  another life, whose owner hears a request anew), as
+  `fragment_core::registry::asks` says: one a fragment and person, waiting
   `ACCESS_ASK_TTL_S`. It is a notice of the owner's (Notices): its title,
   "<email> asked for access to it.", with Share as viewer and Share as
   editor (their own `POST /api/f/<name>/invites` to that email, at that
@@ -906,7 +908,8 @@ owns it.
   so asking again tells them nothing. The requester is never told: asking
   again, waiting or dismissed, is answered as asked already.
 - A person asks at most `ACCESS_ASKS_DAILY_MAX` times a day, and a fragment
-  holds at most `ACCESS_ASKS_PER_FRAGMENT_MAX` (429). Only a person asks,
+  holds at most `ACCESS_ASKS_PER_FRAGMENT_MAX` (429). A person's wipe takes
+  their requests, those to fragments of theirs, and their counts. Only a person asks,
   with their session; a request gives them nothing until an invite of the
   owner's and their own yes (decision 63).
 

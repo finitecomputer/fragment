@@ -165,6 +165,24 @@ pub(super) fn requests(s: &mut Suite, api: &Api, owner: &Keys, owner_session: &s
         &again,
     );
 
+    // ---- its owner's agent dismisses for them, acting `for` them, as it
+    // answers their invites; as itself, it may not (FIN-512)
+    let (eve, eve_session) = person(api)?;
+    let eve_id = api.identity(&eve)?;
+    let form = armed(api, &page, &eve_session)?;
+    let sent = post(api, &page, &eve_session, &platform, &[("form", &form)])?;
+    anyhow::ensure!(sent.status == 200 && sent.text.contains("Request sent"), "{eve_id} asks: {sent}");
+    let (hand, _) = super::super::delegation::agent_of(api, owner)?;
+    let owner_id = api.identity(owner)?;
+    let as_itself = api.signed(&hand, "POST", &dismiss, Some(&json!({ "requester": eve_id })))?;
+    let still = told()?.len();
+    let for_owner = api.signed(&hand, "POST", &format!("{dismiss}?for={owner_id}"), Some(&json!({ "requester": eve_id })))?;
+    s.ok(
+        "its owner's agent dismisses it for them (acting `for` them), taking it from their notices; as itself it may not (403), and it stays until then",
+        as_itself.status == 403 && still == 1 && for_owner.status == 200 && for_owner.body["dismissed"] == eve_id.as_str() && told()?.is_empty(),
+        format!("{as_itself} {for_owner}"),
+    );
+
     // ---- a fragment that ends takes its requests with it
     let ending = api.qualified(owner, &s.name("asknd"))?;
     let r = api.create_with(owner, json!({ "name": ending, "template": "todo" }))?;

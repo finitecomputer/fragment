@@ -1011,7 +1011,6 @@ impl FragmentCell {
         Ok(self.rows("SELECT MIN(expires_at) AS at FROM invites", vec![])?.first().and_then(|r| r["at"].as_i64()))
     }
 
-    /// Its title as its members' lists show it, if it has one.
     /// Whether someone signed in may ask for access to it: not in it, nor
     /// is an agent of theirs (they read what it reads), which is 409,
     /// saying so. Their identity.
@@ -1044,28 +1043,30 @@ impl FragmentCell {
 
     /// `POST /signin/ask` (the router's alone: auth/ask.rs, FIN-502): the
     /// caller's request for access, sent to the registry from here, while
-    /// this life is the fragment's own (its incarnation, its owner and its
-    /// title: registry/asks.rs), so no request names a life that ended
-    /// before it went. The registry's answer, as it was. The requester
-    /// never sees the owner's identity.
+    /// this life is the fragment's own (its npub, its owner and its title:
+    /// registry/asks.rs), so no request names a life that ended before it
+    /// went. The registry's answer, as it was. The requester never sees the
+    /// owner's identity.
     pub(crate) async fn ask_access(&self, caller: &Caller) -> CellResult<Response> {
         let requester = self.may_ask(caller)?;
-        let [name, incarnation, owner] = self.metas([MetaKey::Name, MetaKey::CreatedAt, MetaKey::Owner])?;
-        let (name, incarnation, owner) = match (name, incarnation, owner) {
-            (Some(name), Some(incarnation), Some(owner)) => (name, incarnation, owner),
-            _ => return Err(CellError::host("a fragment's life names no name, creation or owner")),
+        self.created().map_err(|_| CellError::new(ErrorCode::NotFound, "no such fragment"))?;
+        let [name, life, owner] = self.metas([MetaKey::Name, MetaKey::Npub, MetaKey::Owner])?;
+        let (name, life, owner) = match (name, life, owner) {
+            (Some(name), Some(life), Some(owner)) => (name, life, owner),
+            _ => return Err(CellError::host("a fragment's life names no name, npub or owner")),
         };
         let title = self.title()?.unwrap_or_else(|| crate::share::label(&name).to_string());
         let ask = crate::registry::asks::AskAccess {
             by: crate::registry::calls::By::Identity(requester),
             fragment: name,
-            incarnation,
+            life,
             owner: fragment_core::npub::display(&owner),
             title,
         };
         json_response(&crate::ask_registry(&self.env, &ask).await?)
     }
 
+    /// Its title as its members' lists show it, if it has one.
     pub(crate) fn title(&self) -> CellResult<Option<String>> {
         let face: Option<Value> = self.meta(MetaKey::Face)?.and_then(|f| crate::json_text(&f).ok());
         Ok(face.and_then(|f| f["title"].as_str().map(str::to_string)).filter(|t| !t.is_empty()))
