@@ -574,8 +574,19 @@ The survey lists the old platform's own managed skills as `managed`
 Tell your owner, in the report:
 - **Google:** if they used Google with the old agent, they connect it
   again in Settings. You can't do it for them.
-- **Telegram and OpenRouter:** these come over only if they said yes when
-  they moved. Otherwise their Telegram bot is paired again from Settings.
+- **OpenRouter:** came over only if they said yes when they moved;
+  otherwise they reconnect it in Settings.
+- **Telegram:** if the old agent used Telegram, they finish connecting
+  it in Settings → Telegram → Set up (if they said yes when they moved,
+  their bot is already waiting there with no token to paste; otherwise
+  they paste its token) and tap the pairing link to confirm. Tell them:
+  - **Resend anything sent during the move:** messages sent to the bot
+    between the old agent stopping and pairing here aren't delivered and
+    need to be sent again.
+  - **What didn't carry over:** other Telegram users the old bot had
+    approved (only the owner talks to it here), groups, photos, voice
+    and files (Telegram here is text only for now), and routines that
+    delivered to Telegram (routines now go to their home chat).
 - **Sharing:** sites and brains are shared again with people, by them.
 - **Teammates:** they invite teammates to a brain once those teammates
   have moved.
