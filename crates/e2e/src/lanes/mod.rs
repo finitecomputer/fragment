@@ -54,6 +54,7 @@ mod notes;
 mod pipe_live;
 mod offload;
 mod orgs;
+mod seat_history;
 mod plane;
 mod posts;
 mod schedules;
@@ -166,6 +167,7 @@ const LANES: &[Lane] = &[
     ledger::transcribe_lane,
     finite_private::finite_private,
     orgs::orgs,
+    seat_history::seat_history,
     billing::billing,
     governance::governance,
     billing::billing_page,
@@ -241,7 +243,7 @@ pub const SHARDS: [&[&str]; 5] = [
     ],
     &[
         "ledger", "chat-seed", "ai", "share", "signin", "sync", "slides", "push", "move-big", "connections", "board", "doc", "appfiles", "vault",
-        "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "keys", "offload",
+        "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload",
     ],
 ];
 

@@ -52,7 +52,9 @@ an image may rely on this:
   A port tab merely open holds nothing (Paul, 2026-11-18: "an open tab,
   without any action touching the agent, should not keep the agent awake
   indefinitely"). An always-on seat's computer never sleeps (decision 25;
-  docs/billing.md).
+  docs/billing.md). A move's import reading its stage holds it awake, as
+  a port tab's use does, a minute apart at most (docs/migrations.md,
+  "Kept awake while it imports").
 - **It is saved** when its work ends (its last keepalive or its last
   port tab closes, and 30 s pass with no keepalive opened again), every
   15 minutes while a keepalive stays open or a port tab is in use
@@ -1663,8 +1665,10 @@ gates it.
 
 ## Billing
 
-Awake time, operator keys' calls and model calls are metered to the
-computer's owner, and its saves are not (docs/ledger.md, "Who pays").
+Awake time, operator keys' calls, model calls, and what it keeps in the
+platform's bucket (its saves and its disk, counted daily) are metered to
+the computer's owner (docs/ledger.md, "Who pays" and "A computer's
+storage").
 Awake time is time the computer was shown up: from its start's `Ready`
 (or, for a start put to sleep before it, that sleep), in the intervals
 the DO hears, each alarm's at least every five minutes and each step of

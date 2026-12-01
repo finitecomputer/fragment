@@ -661,6 +661,57 @@ pub(super) fn newest_save(api: &Api, id: &str) -> Value {
     lever(api, id, "saves").map(|r| r.body["saves"][0].clone()).unwrap_or(Value::Null)
 }
 
+/// What computer `id` keeps in the bucket reaches its owner's ledger
+/// (docs/ledger.md, "A computer's storage"; FIN-783), by its own alarm: its
+/// first count; a day on, a count of its saves' archives (`on_disk`: its
+/// disk's objects instead), its rows kept owed as a ledger that did not
+/// answer leaves them, then sent by its alarm, each once; another day on,
+/// its alarm's own count and send. A day and the moments the checks take
+/// may be two rows (a row a day): each is checked by its reference.
+pub(super) fn stored_checks(s: &mut Suite, api: &Api, owner_id: &str, id: &str, on_disk: bool) -> Result<()> {
+    const DAY_MS: i64 = fragment_core::computer::STORED_EVERY_MS;
+    const ALARM: Duration = Duration::from_secs(30);
+    // the count as it stands, read alone; its alarm armed at once, apart
+    let state = || lever(api, id, "stored").map(|r| r.body).unwrap_or(Value::Null);
+    let arm = || lever_with(api, id, json!({ "op": "stored", "on": true }));
+    let prefix = format!("stored:{id}:");
+    let refs = |rows: &Value| -> Vec<String> { rows.as_array().into_iter().flatten().filter_map(|r| r["ref"].as_str().map(str::to_string)).collect() };
+    // each of `refs` once among `charged`, charged, and nothing else new
+    let once = |charged: &[Value], refs: &[String], before: usize| charged.len() == before + refs.len() && refs.iter().all(|r| charged.iter().filter(|e| e["ref"] == r.as_str() && e["entry"]["charge"].as_i64().is_some_and(|c| c > 0)).count() == 1);
+    arm()?;
+    let first = s.eventually(ALARM, || state()["atMs"].is_i64());
+    let before = entries(api, owner_id, &prefix).len();
+    let owed = lever_with(api, id, json!({ "op": "stored", "ms": DAY_MS, "on": false }))?;
+    let rows = owed.body["owed"].clone();
+    let owed_refs = refs(&rows);
+    let (saves, disk) = (owed.body["savesBytes"].as_u64().unwrap_or(0), owed.body["diskBytes"].as_u64().unwrap_or(0));
+    let kept = if on_disk { disk > 0 } else { saves > 0 && disk == 0 };
+    let storage = rows.as_array().is_some_and(|r| !r.is_empty() && r.iter().all(|r| r["usage"]["kind"] == "storage" && r["usage"]["class"] == "r2" && r["usage"]["byte_hours"].as_u64().is_some_and(|h| h > 0)));
+    s.ok(
+        if on_disk { "a day on, its count of what it keeps is its disk's objects, its rows kept owed with it" } else { "a day on, its count of what it keeps is its saves' archives, its rows kept owed with it" },
+        first && owed.status == 200 && kept && storage && owed_refs.first().is_some_and(|r| r.starts_with(&prefix)),
+        &owed,
+    );
+    arm()?;
+    let sent = s.eventually(ALARM, || state()["owed"].is_null());
+    let charged = entries(api, owner_id, &prefix);
+    s.ok("its alarm sends the rows owed: each once in its owner's ledger, charged as storage", sent && once(&charged, &owed_refs, before), json!({ "owed": owed_refs, "charged": charged }));
+    let (at, before) = (state()["atMs"].as_i64().unwrap_or(i64::MAX), charged.len());
+    lever_with(api, id, json!({ "op": "stored", "ms": DAY_MS }))?;
+    let counted = s.eventually(ALARM, || {
+        let now = state();
+        now["atMs"].as_i64().is_some_and(|a| a > at) && now["owed"].is_null()
+    });
+    let charged = entries(api, owner_id, &prefix);
+    let unique: std::collections::BTreeSet<&str> = charged.iter().filter_map(|e| e["ref"].as_str()).collect();
+    s.ok(
+        "a day on again, its alarm counts and sends by itself: new rows, each charged once",
+        counted && charged.len() > before && unique.len() == charged.len() && charged.iter().all(|e| e["entry"]["charge"].as_i64().is_some_and(|c| c > 0)),
+        json!(charged),
+    );
+    Ok(())
+}
+
 /// A save is asked for this long after a turn's end, once nothing more is
 /// busy (fragment_core::computer::SAVE_SETTLE_MS), and taken within a few
 /// seconds more.
@@ -3340,6 +3391,8 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
         !awake.is_empty() && awake.iter().all(|e| e["entry"]["row"]["usage"]["ms"].as_u64().is_some_and(|ms| ms > 0) && e["entry"]["charge"].as_i64().is_some_and(|c| c > 0)),
         json!(awake),
     );
+    // and what its saves keep in the bucket, counted a day on
+    stored_checks(s, api, &owner_id, &id, false)?;
     // a Vault secret bound while it sleeps, for its wake's guest (VAULT_AFTER_WAKE)
     let swapping = Swapping { owner: &owner, stranger: &stranger, id: &id, agent: &agent_name, identity: &identity, month: &month };
     let wake_secret = if fakes && scripted { Some(vault_while_asleep(api, &swapping)?) } else { None };

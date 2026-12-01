@@ -30,6 +30,7 @@ use serde::Serialize;
 
 use super::calls::{By, Call};
 use super::orgs::{fresh_id, not_found, MemberRow, MEMBER_COLUMNS};
+use super::seat_log;
 use super::*;
 
 const DAY_MS: i64 = 24 * 3600 * 1000;
@@ -122,7 +123,8 @@ impl RegistryCell {
             sleeps: 0,
             added_at: js::now_ms(),
         };
-        self.exec(
+        self.seat_exec(
+            org,
             "INSERT INTO org_members (id, org, person, email, admin, seat, comped, sleeps, added_at, added_by) VALUES (?, ?, NULL, ?, ?, ?, ?, 0, ?, ?)",
             vec![
                 row.id.as_str().into(),
@@ -147,7 +149,7 @@ impl RegistryCell {
         if self.member_of(person)?.is_some() {
             return Err(CellError::host(format!("{person} is enrolled in {} while in another org", offer.org)));
         }
-        self.exec("UPDATE org_members SET person = ? WHERE id = ? AND person IS NULL", vec![person.into(), offer.id.as_str().into()])?;
+        self.seat_exec(&offer.org, "UPDATE org_members SET person = ? WHERE id = ? AND person IS NULL", vec![person.into(), offer.id.as_str().into()])?;
         let m = self.member(&offer.id)?;
         assert_eq!(m.person.as_deref(), Some(person), "an enrolled row is its yes's person's");
         if m.seat.is_some() {
@@ -260,9 +262,9 @@ impl RegistryCell {
             }
         })?;
         match change {
-            Change::EndOrg => self.exec("DELETE FROM org_members WHERE org = ?", vec![m.org.as_str().into()])?,
-            Change::Delete => self.exec("DELETE FROM org_members WHERE id = ?", vec![m.id.as_str().into()])?,
-            Change::Unadmin => self.exec("UPDATE org_members SET admin = 0 WHERE id = ?", vec![m.id.as_str().into()])?,
+            Change::EndOrg => self.seat_exec(&m.org, "DELETE FROM org_members WHERE org = ?", vec![m.org.as_str().into()])?,
+            Change::Delete => self.seat_exec(&m.org, "DELETE FROM org_members WHERE id = ?", vec![m.id.as_str().into()])?,
+            Change::Unadmin => self.seat_exec(&m.org, "UPDATE org_members SET admin = 0 WHERE id = ?", vec![m.id.as_str().into()])?,
         }
         if m.seat.is_some() && change != Change::Unadmin {
             self.queue_sync(person)?;
@@ -282,13 +284,14 @@ impl RegistryCell {
             (Some(_), Some(_)) => return Err(conflict("you hold a seat in this org already: decline this offer").because(Reason::HoldsSeat)),
             (_, Some(k)) => {
                 // its seat comes with its end, if it ends (a comp's `until_ms`)
-                self.exec("UPDATE org_members SET until_ms = (SELECT until_ms FROM org_members WHERE id = ?) WHERE id = ?", vec![offer.id.as_str().into(), mine.id.as_str().into()])?;
+                self.seat_exec(&mine.org, "UPDATE org_members SET until_ms = (SELECT until_ms FROM org_members WHERE id = ?) WHERE id = ?", vec![offer.id.as_str().into(), mine.id.as_str().into()])?;
                 (Some(k), offer.comped)
             }
             (held, None) => (held, mine.comped),
         };
-        self.exec("DELETE FROM org_members WHERE id = ?", vec![offer.id.as_str().into()])?;
-        self.exec(
+        self.seat_exec(&mine.org, "DELETE FROM org_members WHERE id = ?", vec![offer.id.as_str().into()])?;
+        self.seat_exec(
+            &mine.org,
             "UPDATE org_members SET admin = MAX(admin, ?), seat = ?, comped = ? WHERE id = ?",
             vec![SqlStorageValue::Integer(offer.admin), seat.map_or(SqlStorageValue::Null, |k| k.as_str().into()), SqlStorageValue::Integer(comped), mine.id.as_str().into()],
         )?;
@@ -324,6 +327,7 @@ impl RegistryCell {
 
     fn accept(&self, b: AcceptOffer) -> CellResult<MySeat> {
         let who = self.person_by(&b.by)?;
+        seat_log::by(seat_log::By::Person, &who.id)?;
         // accepted already (a replay): their seat as it is
         if self.accepted(&who.id, &b.offer)? {
             return self.my_seat(&who.id);
@@ -345,6 +349,7 @@ impl RegistryCell {
         match self.member_of(&who.id)? {
             Some(mine) if mine.org == offer.org => self.merge(&mine, &offer)?,
             Some(mine) => {
+                seat_log::moved(&mine.org, &offer.org)?;
                 self.depart(&mine, Departure::Move)?;
                 self.enroll(&offer, Yes::Accepted(&who.id))?;
             }
@@ -359,8 +364,9 @@ impl RegistryCell {
 
     fn decline(&self, b: DeclineOffer) -> CellResult<MySeat> {
         let who = self.person_by(&b.by)?;
+        seat_log::by(seat_log::By::Person, &who.id)?;
         let offer = self.offer_for(&who.id, &b.offer)?;
-        self.exec("DELETE FROM org_members WHERE id = ? AND person IS NULL", vec![offer.id.as_str().into()])?;
+        self.seat_exec(&offer.org, "DELETE FROM org_members WHERE id = ? AND person IS NULL", vec![offer.id.as_str().into()])?;
         // a paid seat declined bills no more; an org left with no one ends
         self.queue_quantities(&offer.org)?;
         self.my_seat(&who.id)
@@ -368,6 +374,7 @@ impl RegistryCell {
 
     fn leave(&self, b: LeaveOrg) -> CellResult<MySeat> {
         let who = self.person_by(&b.by)?;
+        seat_log::by(seat_log::By::Person, &who.id)?;
         let m = self.member_of(&who.id)?.ok_or_else(|| CellError::invalid("you are in no org").because(Reason::Gone))?;
         self.depart(&m, Departure::Leave)?;
         self.my_seat(&who.id)

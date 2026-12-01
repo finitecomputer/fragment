@@ -30,6 +30,7 @@ use serde::Serialize;
 
 use super::calls::{Call, By};
 use super::offers::Yes;
+use super::seat_log;
 use super::*;
 
 // ------------------------------------------------------------- calls
@@ -206,6 +207,9 @@ struct SeqRow {
     seq: i64,
 }
 
+/// Who ends a comp whose end came (`comps_alarm`): the registry itself.
+const COMP_ENDS: &str = "until";
+
 pub(super) fn fresh_id(prefix: &str) -> String {
     format!("{prefix}{}", hex::encode(js::random_bytes::<8>()))
 }
@@ -292,7 +296,8 @@ impl RegistryCell {
         assert!(org::valid_org_id(id), "an org's id is org- and 16 hex");
         let name = org::org_name(name).ok_or_else(|| CellError::invalid("an org's name is 1-320 bytes, no control characters"))?;
         let row = OrgRow { id: id.to_string(), name, created_at: js::now_ms(), status: None };
-        self.exec(
+        self.seat_exec(
+            id,
             "INSERT INTO orgs (id, name, created_at, created_by, status) VALUES (?, ?, ?, ?, NULL)",
             vec![row.id.as_str().into(), row.name.as_str().into(), SqlStorageValue::Integer(row.created_at), by.into()],
         )?;
@@ -308,6 +313,7 @@ impl RegistryCell {
     /// person who holds a seat already is refused, unless it is this same
     /// comp (a replay answers it again).
     fn comp_seat(&self, b: CompSeatCall) -> CellResult<Comped> {
+        seat_log::by(seat_log::By::Staff, &b.by)?;
         let email = super::signin::email_of(&b.comp.email).ok_or_else(|| CellError::invalid(format!("{:?} is not an email", b.comp.email)))?;
         let kind = b.comp.kind;
         let named = match b.comp.org.as_deref() {
@@ -329,11 +335,20 @@ impl RegistryCell {
                 }
             }
         }
-        // an offer waiting on the email: in the org named, or a comp's own org of one
+        // an offer waiting on the email: in the org named, or the org a comp
+        // made for it (named by it, its admin's place, the org's first row
+        // in the org's order: others may be comped into it since). Never
+        // another org's offer: that waits on their own yes, and a comp
+        // named no org (the move's) makes their own
         let waiting = match &named {
             Some(o) => self.offer_in(&o.id, &email)?,
             None => self.row(
-                &format!("SELECT {MEMBER_COLUMNS} FROM org_members m WHERE m.person IS NULL AND m.email = ? AND m.seat IS NOT NULL AND m.comped = 1 ORDER BY m.added_at LIMIT 1"),
+                &format!(
+                    "SELECT {MEMBER_COLUMNS} FROM org_members m JOIN orgs g ON g.id = m.org AND g.name = m.email
+                     WHERE m.person IS NULL AND m.email = ? AND m.seat IS NOT NULL AND m.comped = 1 AND m.admin = 1
+                     AND NOT EXISTS (SELECT 1 FROM org_members o WHERE o.org = m.org AND (o.added_at < m.added_at OR (o.added_at = m.added_at AND o.id < m.id)))
+                     ORDER BY m.added_at LIMIT 1"
+                ),
                 vec![email.as_str().into()],
             )?,
         };
@@ -344,7 +359,7 @@ impl RegistryCell {
                 None => {
                     // an admin's place offered: the comped seat joins it
                     self.check_seats_room(&w.org)?;
-                    self.exec("UPDATE org_members SET seat = ?, comped = 1 WHERE id = ?", vec![kind.as_str().into(), w.id.as_str().into()])?;
+                    self.seat_exec(&w.org, "UPDATE org_members SET seat = ?, comped = 1 WHERE id = ?", vec![kind.as_str().into(), w.id.as_str().into()])?;
                     self.log_admin(&b.by, "comp", &w.id, &format!("{} seat for {email} in {}", kind.as_str(), self.stored_org(&w.org)?.name))?;
                     (self.member(&w.id)?, true)
                 }
@@ -376,7 +391,7 @@ impl RegistryCell {
     /// comp held already keeps its own.
     fn ending(&self, c: Comped, until_ms: Option<i64>) -> CellResult<Comped> {
         if let (true, Some(at)) = (c.created, until_ms) {
-            self.exec("UPDATE org_members SET until_ms = ? WHERE id = ?", vec![SqlStorageValue::Integer(at), c.seat.id.as_str().into()])?;
+            self.seat_exec(&c.org.id, "UPDATE org_members SET until_ms = ? WHERE id = ?", vec![SqlStorageValue::Integer(at), c.seat.id.as_str().into()])?;
         }
         Ok(c)
     }
@@ -390,7 +405,7 @@ impl RegistryCell {
             vec![SqlStorageValue::Integer(js::now_ms()), SqlStorageValue::Integer(SYNC_BATCH as i64)],
         )?;
         for r in due {
-            self.end_comp(EndComp { by: "until".into(), seat: r.id })?;
+            self.seats_changed(|| self.end_comp(EndComp { by: COMP_ENDS.into(), seat: r.id }))?;
         }
         self.arm_syncs().await?;
         self.arm_quantities().await?;
@@ -414,10 +429,10 @@ impl RegistryCell {
         let org_row = self.stored_org(&m.org)?;
         match m.seat()? {
             Some(k) if m.comped != 0 && k == kind => Ok(Comped { seat: m.wire(None)?, org: org_row.reference(), created: false, mailed: false }),
-            Some(_) => Err(conflict(format!("{email} holds a seat already: change its kind, or end it first"))),
+            Some(_) => Err(conflict(format!("{email} holds a seat already: change its kind, or end it first")).because(Reason::HoldsSeat)),
             None => {
                 self.check_seats_room(&m.org)?;
-                self.exec("UPDATE org_members SET seat = ?, comped = 1 WHERE id = ?", vec![kind.as_str().into(), m.id.as_str().into()])?;
+                self.seat_exec(&m.org, "UPDATE org_members SET seat = ?, comped = 1 WHERE id = ?", vec![kind.as_str().into(), m.id.as_str().into()])?;
                 self.queue_sync(&person)?;
                 self.log_admin(by, "comp", &m.id, &format!("{} seat for {email} in {}", kind.as_str(), org_row.name))?;
                 Ok(Comped { seat: self.member(&m.id)?.wire(None)?, org: org_row.reference(), created: true, mailed: false })
@@ -436,9 +451,10 @@ impl RegistryCell {
     }
 
     fn comp_kind(&self, b: CompKind) -> CellResult<OrgMember> {
+        seat_log::by(seat_log::By::Staff, &b.by)?;
         let (m, kind) = self.comped(&b.seat)?;
         if kind != b.kind {
-            self.exec("UPDATE org_members SET seat = ? WHERE id = ?", vec![b.kind.as_str().into(), m.id.as_str().into()])?;
+            self.seat_exec(&m.org, "UPDATE org_members SET seat = ? WHERE id = ?", vec![b.kind.as_str().into(), m.id.as_str().into()])?;
             if let Some(p) = &m.person {
                 self.queue_sync(p)?;
             }
@@ -450,11 +466,15 @@ impl RegistryCell {
     /// An admin who holds it keeps their place, seatless; anyone else's
     /// row goes, an offer's whole (an org left with no one ends: seats.rs).
     fn end_comp(&self, b: EndComp) -> CellResult<OrgMember> {
+        match b.by.as_str() {
+            COMP_ENDS => seat_log::by(seat_log::By::System, seat_log::SYSTEM)?,
+            by => seat_log::by(seat_log::By::Staff, by)?,
+        }
         let (m, _) = self.comped(&b.seat)?;
         if m.admin != 0 && m.person.is_some() {
-            self.exec("UPDATE org_members SET seat = NULL, comped = 0, sleeps = 0, until_ms = NULL WHERE id = ?", vec![m.id.as_str().into()])?;
+            self.seat_exec(&m.org, "UPDATE org_members SET seat = NULL, comped = 0, sleeps = 0, until_ms = NULL WHERE id = ?", vec![m.id.as_str().into()])?;
         } else {
-            self.exec("DELETE FROM org_members WHERE id = ?", vec![m.id.as_str().into()])?;
+            self.seat_exec(&m.org, "DELETE FROM org_members WHERE id = ?", vec![m.id.as_str().into()])?;
         }
         if let Some(p) = &m.person {
             self.queue_sync(p)?;
@@ -513,9 +533,10 @@ impl RegistryCell {
 
     fn sleeps(&self, b: Sleeps) -> CellResult<MySeat> {
         let who = self.person_by(&b.by)?;
+        seat_log::by(seat_log::By::Person, &who.id)?;
         let m = self.member_of(&who.id)?.filter(|m| m.seat.is_some()).ok_or_else(|| CellError::invalid("you hold no seat").because(Reason::NoSeat))?;
         if (m.sleeps != 0) != b.sleeps {
-            self.exec("UPDATE org_members SET sleeps = ? WHERE id = ?", vec![SqlStorageValue::Integer(i64::from(b.sleeps)), m.id.as_str().into()])?;
+            self.seat_exec(&m.org, "UPDATE org_members SET sleeps = ? WHERE id = ?", vec![SqlStorageValue::Integer(i64::from(b.sleeps)), m.id.as_str().into()])?;
             self.queue_sync(&who.id)?;
         }
         self.my_seat(&who.id)
@@ -678,10 +699,11 @@ impl RegistryCell {
         })
     }
 
-    /// A change in one turn, then the alarm armed for what it queued: its
-    /// plan pushes, and its seats' counts (a comp ended may empty an org).
+    /// A change in one turn, its seats logged, then the alarm armed for what
+    /// it queued: its plan pushes, and its seats' counts (a comp ended may
+    /// empty an org).
     async fn armed<T>(&self, change: impl FnOnce() -> CellResult<T>) -> CellResult<T> {
-        let answer = change()?;
+        let answer = self.seats_changed(change)?;
         self.arm_syncs().await?;
         self.arm_quantities().await?;
         self.arm_comps().await?;

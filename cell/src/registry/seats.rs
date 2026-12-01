@@ -47,6 +47,7 @@ use serde::Serialize;
 use super::billing::SubscriptionCopy;
 use super::calls::{By, Call};
 use super::orgs::{not_found, MemberRow};
+use super::seat_log;
 use super::*;
 
 /// `POST /orgs/seats/add`: an admin offers a paid seat to `email`, of the
@@ -286,6 +287,7 @@ impl RegistryCell {
 
     fn add_seat(&self, b: AddSeat) -> CellResult<Added> {
         let (who, admin) = self.admin_of(&b.by)?;
+        seat_log::by(seat_log::By::Admin, &who.id)?;
         core_stripe::for_sale(b.kind)?;
         let org_row = self.stored_org(&admin.org)?;
         self.paying(&org_row.id)?;
@@ -304,7 +306,8 @@ impl RegistryCell {
                 None => {
                     self.seat_room(&org_row.id, invoiced)?;
                     self.check_seats_room(&org_row.id)?;
-                    self.exec(
+                    self.seat_exec(
+                        &org_row.id,
                         "UPDATE org_members SET seat = ?, comped = ?, until_ms = NULL WHERE id = ?",
                         vec![b.kind.as_str().into(), SqlStorageValue::Integer(comped), m.id.as_str().into()],
                     )?;
@@ -332,7 +335,7 @@ impl RegistryCell {
                 self.seat_room(&org_row.id, invoiced)?;
                 self.check_seats_room(&org_row.id)?;
                 self.offer_mail_room(&org_row.id)?;
-                self.exec("UPDATE org_members SET seat = ?, comped = ? WHERE id = ?", vec![b.kind.as_str().into(), SqlStorageValue::Integer(comped), o.id.as_str().into()])?;
+                self.seat_exec(&org_row.id, "UPDATE org_members SET seat = ?, comped = ? WHERE id = ?", vec![b.kind.as_str().into(), SqlStorageValue::Integer(comped), o.id.as_str().into()])?;
                 self.member(&o.id)?
             }
             None => {
@@ -366,6 +369,7 @@ impl RegistryCell {
     fn remove_seat(&self, b: RemoveSeat) -> CellResult<OrgMember> {
         let (m, invoiced) = self.admins_seat(&b.by, &b.seat)?;
         let who = self.person_by(&b.by)?;
+        seat_log::by(seat_log::By::Admin, &who.id)?;
         if self.payers_own(&m, &who.id)? {
             return Err(CellError::new(ErrorCode::Forbidden, format!("{} pays for this org: their seat is theirs to give up", m.email)).because(Reason::PayerOnly));
         }
@@ -379,9 +383,9 @@ impl RegistryCell {
         }
         if m.admin != 0 {
             // an admin (or an admin's place offered) keeps their place
-            self.exec("UPDATE org_members SET seat = NULL, comped = 0, sleeps = 0, until_ms = NULL WHERE id = ?", vec![m.id.as_str().into()])?;
+            self.seat_exec(&m.org, "UPDATE org_members SET seat = NULL, comped = 0, sleeps = 0, until_ms = NULL WHERE id = ?", vec![m.id.as_str().into()])?;
         } else {
-            self.exec("DELETE FROM org_members WHERE id = ?", vec![m.id.as_str().into()])?;
+            self.seat_exec(&m.org, "DELETE FROM org_members WHERE id = ?", vec![m.id.as_str().into()])?;
         }
         if let Some(p) = &m.person {
             self.queue_sync(p)?;
@@ -392,6 +396,7 @@ impl RegistryCell {
 
     fn add_admin(&self, b: AddAdmin) -> CellResult<Added> {
         let (who, admin) = self.admin_of(&b.by)?;
+        seat_log::by(seat_log::By::Admin, &who.id)?;
         let org_row = self.stored_org(&admin.org)?;
         self.paying(&org_row.id)?;
         let email = Self::email_arg(&b.email)?;
@@ -410,7 +415,7 @@ impl RegistryCell {
             Some(o) => {
                 self.admins_room(&org_row.id)?;
                 self.offer_mail_room(&org_row.id)?;
-                self.exec("UPDATE org_members SET admin = 1 WHERE id = ?", vec![o.id.as_str().into()])?;
+                self.seat_exec(&org_row.id, "UPDATE org_members SET admin = 1 WHERE id = ?", vec![o.id.as_str().into()])?;
                 self.member(&o.id)?
             }
             None => {
@@ -427,6 +432,7 @@ impl RegistryCell {
 
     fn remove_admin(&self, b: RemoveAdmin) -> CellResult<OrgMember> {
         let (who, admin) = self.admin_of(&b.by)?;
+        seat_log::by(seat_log::By::Admin, &who.id)?;
         let m = self.member_in(&admin.org, &b.member)?;
         if m.admin == 0 {
             return Err(not_found(format!("{} is no admin", b.member)).because(Reason::Gone));
@@ -443,9 +449,9 @@ impl RegistryCell {
         }
         // an admin's place offered is withdrawn (a seat offered with it stays)
         if m.seat.is_some() {
-            self.exec("UPDATE org_members SET admin = 0 WHERE id = ?", vec![m.id.as_str().into()])?;
+            self.seat_exec(&m.org, "UPDATE org_members SET admin = 0 WHERE id = ?", vec![m.id.as_str().into()])?;
         } else {
-            self.exec("DELETE FROM org_members WHERE id = ?", vec![m.id.as_str().into()])?;
+            self.seat_exec(&m.org, "DELETE FROM org_members WHERE id = ?", vec![m.id.as_str().into()])?;
             self.queue_quantities(&m.org)?;
         }
         m.wire(None)
@@ -488,12 +494,18 @@ impl RegistryCell {
                     let stripe = crate::stripe::client(&self.env, self.cfg).await?;
                     let answered: Subscription = stripe.post(&format!("/v1/subscriptions/{}", snapshot.id), &form, key).await?;
                     let copy: SubscriptionCopy = answered.snapshot().map_err(CellError::host)?.into();
-                    self.apply_subscription_copy(org, &copy, None)?;
+                    self.seats_changed(|| {
+                        seat_log::by(seat_log::By::Stripe, seat_log::STRIPE)?;
+                        self.apply_subscription_copy(org, &copy, None)
+                    })?;
                 }
                 Push::Cancel => self.queue_cancel(&snapshot.id, org, WHY_NO_SEAT)?,
             }
         }
-        self.drop_if_empty(org)
+        self.seats_changed(|| {
+            seat_log::by(seat_log::By::System, seat_log::SYSTEM)?;
+            self.drop_if_empty(org)
+        })
     }
 
     /// An org no one is in or offered goes once nothing of it bills (no
@@ -519,7 +531,7 @@ impl RegistryCell {
                 return Ok(());
             }
         }
-        self.exec("DELETE FROM orgs WHERE id = ?", vec![org.into()])?;
+        self.seat_exec(org, "DELETE FROM orgs WHERE id = ?", vec![org.into()])?;
         self.exec("DELETE FROM org_payers WHERE org = ?", vec![org.into()])?;
         self.content_dropped(org)?;
         self.exec("DELETE FROM quantity_syncs WHERE org = ?", vec![org.into()])?;
@@ -694,7 +706,8 @@ impl RegistryCell {
     /// it opens that customer's portal or buys on it. Its admins buy again
     /// on a customer of their own.
     fn forget_payer(&self, org: &str, subscription: &str) -> CellResult<()> {
-        self.exec(
+        self.seat_exec(
+            org,
             "UPDATE orgs SET customer = NULL, subscription = NULL, status = NULL, items = NULL, period_end = NULL, trial_end = NULL,
              cancel_at_end = 0, event_at = NULL, synced_at = NULL WHERE id = ? AND subscription = ?",
             vec![org.into(), subscription.into()],
@@ -735,17 +748,23 @@ impl RegistryCell {
             }
             match self.cancel_one(&stripe, &r.subscription).await {
                 Ok(copy) => {
-                    self.exec("DELETE FROM stripe_cancels WHERE subscription = ?", vec![r.subscription.as_str().into()])?;
                     console_log!("{}", json!({ "stripe-cancel": r.subscription, "org": r.org, "why": r.why, "ours": copy.is_some() }));
-                    // read again: its org may have changed across the cancel's awaits
-                    let current = self.org_sub(&r.org)?.and_then(|s| s.subscription);
-                    if let Some(c) = copy.filter(|c| current.as_deref() == Some(c.id.as_str())) {
-                        self.apply_subscription_copy(&r.org, &c, None)?;
-                    }
-                    if r.why == WHY_PAYER_WIPED {
-                        self.forget_payer(&r.org, &r.subscription)?;
-                    }
-                    self.drop_if_empty(&r.org)?;
+                    // its queue row goes in the same transaction as what the
+                    // cancel changes here: one that rolls back keeps it queued
+                    // (a cancel landed is answered as it is, asked again)
+                    self.seats_changed(|| {
+                        seat_log::by(seat_log::By::System, seat_log::SYSTEM)?;
+                        self.exec("DELETE FROM stripe_cancels WHERE subscription = ?", vec![r.subscription.as_str().into()])?;
+                        // read again: its org may have changed across the cancel's awaits
+                        let current = self.org_sub(&r.org)?.and_then(|s| s.subscription);
+                        if let Some(c) = copy.filter(|c| current.as_deref() == Some(c.id.as_str())) {
+                            self.apply_subscription_copy(&r.org, &c, None)?;
+                        }
+                        if r.why == WHY_PAYER_WIPED {
+                            self.forget_payer(&r.org, &r.subscription)?;
+                        }
+                        self.drop_if_empty(&r.org)
+                    })?;
                 }
                 Err(e) => {
                     left = true;
@@ -779,8 +798,10 @@ impl RegistryCell {
         })
     }
 
+    /// A change in one turn, its seats logged, then the alarm armed for what
+    /// it queued.
     pub(super) async fn armed_seats<T>(&self, change: impl FnOnce() -> CellResult<T>) -> CellResult<T> {
-        let answer = change()?;
+        let answer = self.seats_changed(change)?;
         self.arm_syncs().await?;
         self.arm_quantities().await?;
         Ok(answer)
