@@ -40,6 +40,11 @@ fragment-nip98 = { path = "../crates/nip98", features = ["signer"] }
 fragment-core = { path = "../crates/core" }
 fragment-templates = { path = "../crates/templates" }
 
+# the release's connection rows, compiled in (build.rs): already beneath
+# fragment-templates' build
+[build-dependencies]
+fragment-devstack = { path = "../crates/devstack" }
+
 [profile.release]
 lto = true
 codegen-units = 1

@@ -341,26 +341,27 @@ pub const SWAP_ROUTER_HOST: &str = "openrouter.ai";
 pub const SWAP_ROUTER_ENV: &str = "OPENROUTER_API_KEY";
 
 /// The fleet's provider catalog: `deploy/e2e.jsonc`'s, its keys' store
-/// names dropped (the deploy's), Google with its note, and the own key's
-/// provider; OpenRouter's sign-in at `router_oauth` (the fake's) when one
-/// is named.
+/// names dropped (the deploy's), Google picked from the release's rows (as
+/// a deploy names it: the cell reads its row, `devstack::rows`) with its
+/// note, and the own key's provider; OpenRouter's sign-in at
+/// `router_oauth` (the fake's) when one is named.
 pub fn swap_providers(router_oauth: Option<Value>) -> Result<Value> {
     let text = std::fs::read_to_string(devstack::repo_root().join("deploy/e2e.jsonc"))?;
     let config: Value = serde_json::from_str(&devstack::strip_comments(&text))?;
-    let named = config["providers"].as_array().context("deploy/e2e.jsonc names its providers")?;
-    // a connection named by its row is that row (devstack::rows), as a deploy reads it
-    let mut rows = devstack::rows::resolved(named, &devstack::repo_root())?;
+    let mut rows = config["providers"].as_array().context("deploy/e2e.jsonc names its providers")?.clone();
     for r in &mut rows {
         r.as_object_mut().context("a provider is an object")?.remove("key");
         if let (Some(o), true) = (&router_oauth, r["name"] == SWAP_ROUTER) {
             r["oauth"] = o.clone();
         }
-        if r["name"] == SWAP_CONNECTION {
+        if r["row"] == SWAP_CONNECTION {
             r["note"] = json!(SWAP_CONNECTION_NOTE);
         }
     }
     rows.push(json!({ "name": SWAP_OWN, "kind": "own", "hosts": [SWAP_OWN_HOST], "placements": [{ "basic": "password" }], "env": [SWAP_OWN_ENV] }));
-    fragment_core::catalog::Catalog::parse(&Value::Array(rows.clone()).to_string()).map_err(|e| anyhow!("the e2e's catalog: {e}"))?;
+    let release = devstack::rows::release(&devstack::repo_root())?;
+    let catalog = fragment_core::catalog::Catalog::picked(&Value::Array(rows.clone()).to_string(), &release).map_err(|e| anyhow!("the e2e's catalog: {e}"))?;
+    anyhow::ensure!(catalog.get(SWAP_CONNECTION).is_some_and(|p| p.note.as_deref() == Some(SWAP_CONNECTION_NOTE)), "deploy/e2e.jsonc picks {SWAP_CONNECTION}");
     Ok(Value::Array(rows))
 }
 

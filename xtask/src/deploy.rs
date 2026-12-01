@@ -148,10 +148,12 @@ struct Deployment {
     /// default (SimpleX and Telegram); `[]` turns every connector off.
     connectors: Option<Vec<fragment_core::connectors::Connector>>,
     /// The provider catalog a computer's swap offers (decisions 22 and 37;
-    /// `fragment_core::catalog`): each row a connection, an operator key or
-    /// an own key, with its hosts, placements, environment variables and
-    /// (an operator key's) price, and an operator key's `key`: its name in
-    /// the store.
+    /// `fragment_core::catalog`): each a row in place (a connection, an
+    /// operator key or an own key, with its hosts, placements, environment
+    /// variables and an operator key's price), or a pick of the release's
+    /// rows (`{"row": <name>, …}`, deploy/providers/README.md); and an
+    /// operator key's, or a connection's OAuth client's, `key`: its secret's
+    /// name in the store (`providers_of`).
     #[serde(default)]
     providers: Vec<Value>,
     /// The price book's version, informational (a ledger's status shows
@@ -275,29 +277,111 @@ pub(crate) fn repository_ok(repository: &str) -> bool {
     repository.split('/').all(component)
 }
 
-/// The deployment's catalog and provider secret names. An operator row's
-/// `key` is its API key; a connection with connection_oauth names its OAuth
-/// client secret. Values never enter FRAGMENT_PROVIDERS.
+/// Each provider secret's store name, by its provider: an operator key's,
+/// and a connection's OAuth client secret. Values never enter
+/// FRAGMENT_PROVIDERS.
 type ProviderKeys = Vec<(String, String)>;
+
+/// The deployment's catalog and provider secret names (`providers_of`).
 fn catalog_of(d: &Deployment) -> Result<(fragment_core::catalog::Catalog, ProviderKeys)> {
-    let mut rows = vec![];
+    providers_of(d).map(|p| (p.catalog, p.keys))
+}
+
+/// A deployment's providers as its cell reads them.
+struct Providers {
+    /// `FRAGMENT_PROVIDERS`: the config's list, its store names left out
+    /// and each row the release carries named as its pick (`as_pick`);
+    /// none for none.
+    var: Option<String>,
+    /// The catalog the cell reads it as (`Catalog::picked`, against the
+    /// release's rows), which is the config's as written.
+    catalog: fragment_core::catalog::Catalog,
+    keys: ProviderKeys,
+}
+
+/// The deployment's `providers`, each a row in place or a pick of the
+/// release's rows (`devstack::rows`), as the cell reads them: an operator
+/// row names its key; a connection row with `connection_oauth` names its
+/// OAuth client secret; a pick names its client secret and `client_id`
+/// both, or neither. A pick of a row this release does not carry is
+/// refused here, before a deploy, never at a person's connect.
+fn providers_of(d: &Deployment) -> Result<Providers> {
+    let release = devstack::rows::release(&devstack::repo_root())?;
+    let rows: Vec<Value> = serde_json::from_str(&release).context("the release's rows")?;
     let mut keys = vec![];
-    for row in &d.providers {
-        let mut row = row.clone();
-        let name = row["name"].as_str().unwrap_or("?").to_string();
-        let key = row.as_object_mut().and_then(|o| o.remove("key"));
-        match (row["kind"].as_str(), key) {
-            (Some("operator"), Some(Value::String(k))) => keys.push((name.clone(), k)),
-            (Some("connection"), Some(Value::String(k))) if row.get("connection_oauth").is_some_and(|o| !o.is_null()) => keys.push((name.clone(), k)),
-            (Some("connection"), None) if row.get("connection_oauth").is_some_and(|o| !o.is_null()) => bail!("providers: connection {name} names its OAuth client secret in key (its store name)"),
-            (Some("operator"), _) => bail!("providers: the operator key {name} names its key (its secret's name in the store)"),
-            (_, Some(_)) => bail!("providers: {name} is no operator key, so it names no key"),
-            (_, None) => {}
+    let mut written = vec![];
+    for entry in &d.providers {
+        let mut entry = entry.clone();
+        let o = entry.as_object_mut().context("providers: each is a row, or a pick of the release's ({\"row\": <name>, …})")?;
+        let key = o.remove("key");
+        match o.get("row") {
+            Some(row) => {
+                let name = row.as_str().unwrap_or("?").to_string();
+                match (key, o.contains_key("client_id")) {
+                    (Some(Value::String(k)), true) => keys.push((name, k)),
+                    (None, false) => {}
+                    _ => bail!("providers: the row {name} names its key (its client secret's name in the store) and its client_id, or neither"),
+                }
+            }
+            None => {
+                let name = o.get("name").and_then(Value::as_str).unwrap_or("?").to_string();
+                let oauth = o.get("connection_oauth").is_some_and(|o| !o.is_null());
+                match (o.get("kind").and_then(Value::as_str), key) {
+                    (Some("operator"), Some(Value::String(k))) => keys.push((name, k)),
+                    (Some("connection"), Some(Value::String(k))) if oauth => keys.push((name, k)),
+                    (Some("connection"), None) if oauth => bail!("providers: connection {name} names its OAuth client secret in key (its store name)"),
+                    (Some("operator"), _) => bail!("providers: the operator key {name} names its key (its secret's name in the store)"),
+                    (_, Some(_)) => bail!("providers: {name} is no operator key, so it names no key"),
+                    (_, None) => {}
+                }
+            }
         }
-        rows.push(serde_json::from_value(row).with_context(|| format!("providers: {name}"))?);
+        written.push(entry);
     }
-    let catalog = fragment_core::catalog::Catalog::of(rows).map_err(|e| anyhow::anyhow!("providers: {e}"))?;
-    Ok((catalog, keys))
+    let read = |listed: &[Value]| fragment_core::catalog::Catalog::picked(&Value::Array(listed.to_vec()).to_string(), &release).map_err(|e| anyhow::anyhow!("providers: {e}"));
+    let catalog = read(&written)?;
+    let named: Vec<Value> = written.iter().map(|entry| as_pick(entry, &rows)).collect();
+    // what a row named as its pick drops is the release's to give back
+    anyhow::ensure!(read(&named)? == catalog, "providers: named as the release's rows' picks, they read as another catalog than the config's");
+    Ok(Providers { var: (!named.is_empty()).then(|| Value::Array(named).to_string()), catalog, keys })
+}
+
+/// A row the config writes in place, as the variable names it: when the
+/// release carries a row of its name and kind, a pick of that row with
+/// each field this one differs in (`null` where it has none of the
+/// release's), which the cell reads back as this row (`Catalog::picked`);
+/// otherwise as written, as is a pick. So a deployment writing a
+/// connection's row whole (as configs did before rows were the release's,
+/// FIN-509) carries its differences, not the row.
+fn as_pick(entry: &Value, release: &[Value]) -> Value {
+    let Some(row) = entry.as_object().filter(|o| !o.contains_key("row")) else { return entry.clone() };
+    let Some(theirs) = release.iter().filter_map(Value::as_object).find(|r| r.get("name") == row.get("name") && r.get("kind") == row.get("kind")) else { return entry.clone() };
+    let mut pick = serde_json::Map::new();
+    pick.insert("row".into(), row["name"].clone());
+    for (field, value) in row.iter().filter(|(f, _)| *f != "name" && *f != "kind") {
+        match (field.as_str(), value.get("client_id")) {
+            // its client id is the pick's; the rest of it, when the release's
+            ("connection_oauth", Some(id)) => {
+                pick.insert("client_id".into(), id.clone());
+                let mut bare = value.clone();
+                if let Some(o) = bare.as_object_mut() {
+                    o.remove("client_id");
+                }
+                if theirs.get(field) != Some(&bare) {
+                    pick.insert(field.clone(), value.clone());
+                }
+            }
+            _ if theirs.get(field) != Some(value) => {
+                pick.insert(field.clone(), value.clone());
+            }
+            _ => {}
+        }
+    }
+    // a pick without a client id drops the release's connection_oauth
+    for field in theirs.keys().filter(|f| !row.contains_key(*f) && *f != "connection_oauth") {
+        pick.insert(field.clone(), Value::Null);
+    }
+    Value::Object(pick)
 }
 
 /// Each slot of the model route on an OpenAI-compatible API, and its key's
@@ -735,18 +819,11 @@ fn read_test_secret(file: &Path) -> Result<String> {
 }
 
 fn load(config: &Path) -> Result<Deployment> {
-    let mut v = read_json(config)?;
+    let v = read_json(config)?;
     for (field, now) in FIELDS_GONE {
         if v.get(field).is_some() {
             bail!("{}: {field} is gone; name it as {now}", config.display());
         }
-    }
-    // a connection named by its row (`{"row": …}`) is that row, read from
-    // this checkout: the release's own, never a deployment's copy
-    // (devstack::rows)
-    if let Some(named) = v.get("providers").and_then(Value::as_array) {
-        let rows = devstack::rows::resolved(named, &devstack::repo_root()).with_context(|| format!("check {}", config.display()))?;
-        v["providers"] = Value::Array(rows);
     }
     let d: Deployment = serde_json::from_value(v).with_context(|| format!("parse {}", config.display()))?;
     checked(d).with_context(|| format!("check {}", config.display()))
@@ -1671,10 +1748,9 @@ fn config_vars(d: &Deployment) -> Result<serde_json::Map<String, Value>> {
             v.insert("FRAGMENT_COMPUTER_DISKS".into(), json!(computers.disks.join(",")));
         }
     }
-    // the catalog in parts, each a variable's (`catalog::part_var`)
-    let (catalog, _) = catalog_of(d)?;
-    for (i, part) in catalog.parts(WORKER_VAR_MAX_BYTES).map_err(|e| anyhow::anyhow!("providers: {e}"))?.into_iter().enumerate() {
-        v.insert(fragment_core::catalog::part_var(i + 1), Value::String(part));
+    // the catalog: rows in place, and picks of the release's rows
+    if let Some(named) = providers_of(d)?.var {
+        v.insert("FRAGMENT_PROVIDERS".into(), Value::String(named));
     }
     if let Some(version) = d.price_book_version {
         v.insert("FRAGMENT_PRICE_BOOK_VERSION".into(), json!(version.to_string()));
@@ -2502,35 +2578,130 @@ mod tests {
         }
     }
 
-    /// Goal: a deployment naming every connection's row, each with its
-    /// deployment's facts, beside the example's keys, deploys: each of its
-    /// Worker's variables within what Cloudflare takes (it refused
-    /// preview's catalog, code 10054, once it named Linear's beside
-    /// Google's), and the catalog read back from them as the cell reads it
-    /// (cell/src/config.rs `providers`) the deployment's whole.
+    /// Every row of the release, read as master read it before FIN-857:
+    /// each file whole, its comments dropped, with its client id in its
+    /// `connection_oauth`. The oracle the picks are held to, independent of
+    /// `devstack::rows` and `catalog::pick`.
+    fn rows_whole(root: &Path) -> Vec<(String, Value)> {
+        let mut files: Vec<PathBuf> = fs::read_dir(root.join(devstack::rows::DIR)).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "jsonc")).collect();
+        files.sort();
+        files
+            .iter()
+            .map(|p| {
+                let name = p.file_stem().unwrap().to_str().unwrap().to_string();
+                let mut row = read_json(p).unwrap();
+                row["connection_oauth"]["client_id"] = json!(format!("{name}-client"));
+                (name, row)
+            })
+            .collect()
+    }
+
+    /// Goal (FIN-857): a deployment picking every connection's row, each
+    /// with its deployment's facts, beside the example's keys, deploys in
+    /// one Workers variable, `FRAGMENT_PROVIDERS`, which carries its picks
+    /// and none of the rows; and the cell reads it (`Catalog::picked`, the
+    /// release's rows) as the catalog it read before, when the variable
+    /// carried every row whole (#1590: 12,184 bytes in three parts).
     #[test]
-    fn every_connection_row_deploys_within_a_workers_variable() {
-        use fragment_core::catalog::{part_var, Catalog, PROVIDERS_MAX};
+    fn every_connection_row_picked_deploys_in_one_variable_as_the_same_catalog() {
         let root = devstack::repo_root();
         let mut config = read_json(&root.join("deploy/example.jsonc")).unwrap();
-        let mut rows: Vec<String> = fs::read_dir(root.join(devstack::rows::DIR)).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "jsonc")).map(|p| p.file_stem().unwrap().to_str().unwrap().to_string()).collect();
-        rows.sort();
-        assert!(rows.len() >= 9, "every connection: {rows:?}");
+        let rows = rows_whole(&root);
+        assert!(rows.len() >= 9, "every connection: {:?}", rows.iter().map(|(n, _)| n).collect::<Vec<_>>());
         let providers = config["providers"].as_array_mut().unwrap();
         providers.retain(|p| p.get("row").is_none());
-        providers.extend(rows.iter().map(|name| json!({ "row": name, "key": format!("fragment-{name}-oauth-secret"), "client_id": format!("{name}-client") })));
+        // the catalog before: the example's rows in place, then every row whole
+        let mut whole: Vec<Value> = providers.iter().cloned().map(|mut p| {
+            p.as_object_mut().unwrap().remove("key");
+            p
+        }).collect();
+        whole.extend(rows.iter().map(|(_, row)| row.clone()));
+        let before = fragment_core::catalog::Catalog::parse(&Value::Array(whole).to_string()).unwrap();
+        providers.extend(rows.iter().map(|(name, _)| json!({ "row": name, "key": format!("fragment-{name}-oauth-secret"), "client_id": format!("{name}-client") })));
         let d = load(&config_file("every-connection-row", &config)).unwrap();
         let cell = worker_config(&d, &names(&d, Some("preview")).unwrap(), "0f0e0d0c", &test_release(), &root).unwrap();
         let vars = cell["vars"].as_object().unwrap();
-        for (name, value) in vars {
-            let bytes = value.as_str().map_or_else(|| value.to_string().len(), str::len);
-            assert!(bytes <= WORKER_VAR_MAX_BYTES, "{name} is {bytes} bytes, past a Workers variable's {WORKER_VAR_MAX_BYTES}");
+        let named: Vec<&String> = vars.keys().filter(|k| k.starts_with("FRAGMENT_PROVIDERS")).collect();
+        assert_eq!(named, ["FRAGMENT_PROVIDERS"], "one variable");
+        let var = vars["FRAGMENT_PROVIDERS"].as_str().unwrap();
+        assert!(var.len() <= WORKER_VAR_MAX_BYTES, "FRAGMENT_PROVIDERS is {} bytes, past a Workers variable's {WORKER_VAR_MAX_BYTES}", var.len());
+        let listed: Vec<Value> = serde_json::from_str(var).unwrap();
+        for (name, row) in &rows {
+            let authorize = row["connection_oauth"]["authorize"].as_str().unwrap();
+            assert!(listed.contains(&json!({ "row": name, "client_id": format!("{name}-client") })) && !var.contains(authorize), "{name}: its pick, not its row: {var}");
         }
-        let parts: Vec<&str> = (1..=PROVIDERS_MAX).map_while(|n| vars.get(&part_var(n)).and_then(Value::as_str)).collect();
-        assert!(parts.len() > 1, "more than one variable holds: {} part(s)", parts.len());
-        let (catalog, _) = catalog_of(&d).unwrap();
-        assert!(rows.iter().all(|r| catalog.get(r).is_some_and(|p| p.connection_oauth.is_some())), "every connection, connected through the browser");
-        assert_eq!(Catalog::parse_parts(parts).unwrap(), catalog, "the cell reads the catalog whole, in order");
+        let release = devstack::rows::release(&root).unwrap();
+        assert_eq!(fragment_core::catalog::Catalog::picked(var, &release).unwrap(), before, "the cell reads the catalog it read before, in order");
+        assert!(rows.iter().all(|(r, _)| before.get(r).is_some_and(|p| p.connection_oauth.is_some())), "every connection, connected through the browser");
+    }
+
+    /// Goal: a connection's row written in place, as configs wrote rows
+    /// before they were the release's (preview's and production's Google),
+    /// goes in the variable as its pick of the release's row, with only
+    /// what it differs in: nothing beside its client id when it is the
+    /// release's, `null` for a field it lacks, a field of its own, its own
+    /// `connection_oauth` whole when that differs; and reads back as the
+    /// row written. A row the release does not carry, or carries as
+    /// another kind, goes whole.
+    #[test]
+    fn a_row_in_place_the_release_carries_is_sent_as_its_pick() {
+        let root = devstack::repo_root();
+        let google = rows_whole(&root).into_iter().find(|(n, _)| n == "google").unwrap().1;
+        let release = devstack::rows::release(&root).unwrap();
+        let var_of = |row: Value| {
+            let mut d = deployment(None, None);
+            let mut row = row.clone();
+            row["key"] = json!("fragment-google-oauth-secret");
+            d.providers = vec![row.clone()];
+            let p = providers_of(&d).unwrap();
+            row.as_object_mut().unwrap().remove("key");
+            assert_eq!(p.catalog, fragment_core::catalog::Catalog::parse(&json!([row]).to_string()).unwrap(), "the catalog as written");
+            assert_eq!(fragment_core::catalog::Catalog::picked(p.var.as_deref().unwrap(), &release).unwrap(), p.catalog, "read back as written");
+            assert_eq!(p.keys, vec![("google".to_string(), "fragment-google-oauth-secret".to_string())]);
+            serde_json::from_str::<Value>(&p.var.unwrap()).unwrap()
+        };
+        assert_eq!(var_of(google.clone()), json!([{ "row": "google", "client_id": "google-client" }]), "the release's own");
+        let mut untitled = google.clone();
+        untitled.as_object_mut().unwrap().remove("title");
+        untitled["note"] = json!("Ours.");
+        assert_eq!(var_of(untitled), json!([{ "row": "google", "client_id": "google-client", "note": "Ours.", "title": null }]), "a field it lacks, and one of its own");
+        let mut write_only = google.clone();
+        write_only["connection_oauth"]["access"].as_object_mut().unwrap().remove("read");
+        let named = var_of(write_only.clone());
+        assert_eq!(named[0]["connection_oauth"], write_only["connection_oauth"], "its own sign-in whole: {named}");
+        let mut other = google;
+        other["name"] = json!("google-mine");
+        other["env"] = json!(["GOOGLE_MINE_TOKEN"]);
+        let mut d = deployment(None, None);
+        d.providers = vec![other.clone()];
+        d.providers[0]["key"] = json!("fragment-google-mine-oauth-secret");
+        let p = providers_of(&d).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&p.var.unwrap()).unwrap(), json!([other]), "a row the release does not carry, whole");
+        assert!(providers_of(&deployment(None, None)).unwrap().var.is_none(), "no variable for none");
+    }
+
+    /// Invalid, each refused by the check every load runs (`secret list
+    /// --config`, a deploy), before anything deploys and never at a
+    /// person's connect: a pick of a row this release does not carry, and
+    /// one naming its client's id without its secret's store name, or the
+    /// other way round.
+    #[test]
+    fn a_pick_the_release_does_not_carry_is_refused_at_load() {
+        let mut config = read_json(&devstack::repo_root().join("deploy/example.jsonc")).unwrap();
+        for (i, (pick, why)) in [
+            (json!({ "row": "nope", "key": "fragment-nope-oauth-secret", "client_id": "c" }), "providers: the pick of nope: this release carries no such row"),
+            (json!({ "row": "linear", "client_id": "c" }), "the row linear names its key"),
+            (json!({ "row": "linear", "key": "k" }), "the row linear names its key"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            config["providers"].as_array_mut().unwrap().push(pick.clone());
+            let refused = load(&config_file(&format!("pick-refused-{i}"), &config)).err().map(|e| format!("{e:#}")).unwrap_or_default();
+            assert!(refused.contains(why), "{pick}: {refused}");
+            config["providers"].as_array_mut().unwrap().pop();
+        }
+        assert!(load(&config_file("pick-refused-none", &config)).is_ok());
     }
 
     /// Goal: a config one of whose Worker variables Cloudflare would refuse

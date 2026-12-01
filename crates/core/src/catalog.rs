@@ -1,7 +1,7 @@
 //! A deployment's provider catalog (decisions 22 and 37; docs/computers.md,
 //! "Connections and operator keys"): every credential its computers'
 //! guests may use, one typed row per provider, from the deployment's
-//! configuration (`FRAGMENT_PROVIDERS`, in parts: `part_var`). A row says
+//! configuration (`FRAGMENT_PROVIDERS`: `Catalog::picked`). A row says
 //!
 //! - what the provider is: a `connection` (WorkOS Pipes, acting as the
 //!   person), an `operator` key (the operator's, metered at its price), or
@@ -40,19 +40,6 @@ use serde::{Deserialize, Serialize};
 /// The most providers a deployment offers.
 pub const PROVIDERS_MAX: usize = 64;
 
-/// The Worker variable holding the `n`th part of a deployment's catalog
-/// (`Catalog::parts`, from 1): `FRAGMENT_PROVIDERS`, then
-/// `FRAGMENT_PROVIDERS_2`, `FRAGMENT_PROVIDERS_3`, … A Workers variable
-/// holds 5 KB (developers.cloudflare.com/workers/platform/limits), and one
-/// list of every connection's row is longer: Cloudflare refused preview's
-/// once it named Linear's (code 10054, 2026-11-30).
-pub fn part_var(n: usize) -> String {
-    assert!(n >= 1, "parts count from 1");
-    match n {
-        1 => "FRAGMENT_PROVIDERS".into(),
-        n => format!("FRAGMENT_PROVIDERS_{n}"),
-    }
-}
 /// The most hosts one provider names.
 pub const HOSTS_MAX: usize = 16;
 /// The most places one provider's credential may go.
@@ -708,9 +695,10 @@ pub enum CatalogError {
     Deny { provider: String, why: String },
     /// Charges on a row that is no operator key, too many, or one malformed.
     Charges { provider: String, why: String },
-    /// A row longer, as configured, than a part of the catalog holds
-    /// (`Catalog::parts`).
-    TooLong { provider: String, bytes: usize, max: usize },
+    /// A pick (`pick`) of a row this release does not carry, or one that
+    /// gives its row another name or kind, or a client id with no
+    /// `connection_oauth` to go in.
+    Pick { row: String, why: String },
 }
 
 impl std::fmt::Display for CatalogError {
@@ -734,7 +722,7 @@ impl std::fmt::Display for CatalogError {
             CatalogError::Names { provider, why } => write!(f, "{provider}'s names: {why}"),
             CatalogError::Deny { provider, why } => write!(f, "{provider}'s deny: {why}"),
             CatalogError::Charges { provider, why } => write!(f, "{provider}'s charges: {why}"),
-            CatalogError::TooLong { provider, bytes, max } => write!(f, "{provider}'s row is {bytes} bytes, past the {max} a Workers variable holds: shorten it"),
+            CatalogError::Pick { row, why } => write!(f, "the pick of {row}: {why}"),
         }
     }
 }
@@ -943,6 +931,48 @@ fn check_title(what: &str, said: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// One pick of the release's rows (`Catalog::picked`): `{"row": <name>,
+/// "client_id"?, …}`, the row of that name with the deployment's own
+/// beside it (deploy/providers/README.md).
+///
+/// - With `client_id`, the row connects through the browser: the id goes
+///   into its `connection_oauth`. Without, it is offered without that
+///   connect, its `connection_oauth` dropped.
+/// - Any other field replaces the row's (a deployment's own `note`, its
+///   `accounts_max`), and `null` drops it; never its `name` or `kind`.
+fn pick(mut pick: serde_json::Map<String, serde_json::Value>, release: &[serde_json::Value]) -> Result<serde_json::Value, CatalogError> {
+    use serde_json::Value;
+    let name = match pick.remove("row") {
+        Some(Value::String(name)) => name,
+        other => return Err(CatalogError::Pick { row: other.unwrap_or_default().to_string(), why: "a pick names its row by its name".into() }),
+    };
+    let refused = |why: &str| CatalogError::Pick { row: name.clone(), why: why.into() };
+    let Some(Value::Object(mut row)) = release.iter().find(|r| r.get("name").and_then(Value::as_str) == Some(name.as_str())).cloned() else {
+        return Err(refused("this release carries no such row (deploy/providers)"));
+    };
+    match pick.remove("client_id") {
+        Some(id) => match row.get_mut("connection_oauth") {
+            Some(Value::Object(oauth)) => {
+                oauth.insert("client_id".into(), id);
+            }
+            _ => return Err(refused("it has no connection_oauth for a client_id to go in")),
+        },
+        None => {
+            row.remove("connection_oauth");
+        }
+    }
+    for (field, value) in pick {
+        if field == "name" || field == "kind" {
+            return Err(refused(&format!("a pick gives its row no other {field}")));
+        }
+        match value {
+            Value::Null => row.remove(&field),
+            value => row.insert(field, value),
+        };
+    }
+    Ok(Value::Object(row))
+}
+
 /// A deployment's providers, checked: each is offered as its row says.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Catalog {
@@ -950,49 +980,39 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// The catalog `json` names: a list of rows.
+    /// The catalog `json` names: a list of rows, each in place.
     pub fn parse(json: &str) -> Result<Catalog, CatalogError> {
-        Catalog::parse_parts([json])
+        Catalog::picked(json, "[]")
     }
 
-    /// The catalog its `parts` (`part_var`'s, in order) name together: each
-    /// a list of rows, their rows one catalog's, checked as one.
-    pub fn parse_parts<'a>(parts: impl IntoIterator<Item = &'a str>) -> Result<Catalog, CatalogError> {
-        let mut rows: Vec<Provider> = vec![];
-        for json in parts {
-            let part: Vec<Provider> = serde_json::from_slice(json.as_bytes()).map_err(|e| CatalogError::Shape(e.to_string()))?;
-            rows.extend(part);
+    /// The catalog a deployment's Worker variable names
+    /// (`FRAGMENT_PROVIDERS`): a list each of whose entries is a row in
+    /// place (an operator key, an own key) or a pick of one of the
+    /// release's `rows` (`pick`). The release's rows are deploy/providers',
+    /// one JSON list: the cell's compiled in (cell/build.rs), the deploy's
+    /// read from its checkout (`devstack::rows::release`), so the rows a
+    /// deploy checks are the rows its cell reads, and the variable carries
+    /// each deployment's picks, not its connections' rows.
+    pub fn picked(json: &str, rows: &str) -> Result<Catalog, CatalogError> {
+        let shape = |e: serde_json::Error| CatalogError::Shape(e.to_string());
+        let listed: Vec<serde_json::Value> = serde_json::from_slice(json.as_bytes()).map_err(shape)?;
+        if listed.len() > PROVIDERS_MAX {
+            return Err(CatalogError::TooMany(listed.len()));
         }
-        Catalog::of(rows)
-    }
-
-    /// The rows as a deployment names them (`as_configured`), in order, as
-    /// the fewest JSON lists of at most `max_bytes` each that hold them,
-    /// every row whole in one: the values of `part_var(1)`, `part_var(2)`,
-    /// … (`parse_parts` reads them back). None for an empty catalog. A row
-    /// longer alone than `max_bytes` is refused, naming it.
-    pub fn parts(&self, max_bytes: usize) -> Result<Vec<String>, CatalogError> {
-        let mut parts: Vec<String> = vec![];
-        let mut part = String::new();
-        for p in self.as_configured() {
-            let row = serde_json::to_string(&p).expect("a row serializes");
-            // `[row]` alone, or `,row]` after the part's rows
-            if row.len() + 2 > max_bytes {
-                return Err(CatalogError::TooLong { provider: p.name, bytes: row.len() + 2, max: max_bytes });
-            }
-            if !part.is_empty() && part.len() + 1 + row.len() + 1 > max_bytes {
-                part.push(']');
-                parts.push(std::mem::take(&mut part));
-            }
-            part.push(if part.is_empty() { '[' } else { ',' });
-            part.push_str(&row);
+        let release: Vec<serde_json::Value> = match listed.iter().any(|e| e.get("row").is_some()) {
+            true => serde_json::from_slice(rows.as_bytes()).map_err(|e| CatalogError::Shape(format!("the release's rows: {e}")))?,
+            false => vec![],
+        };
+        let mut providers = Vec::with_capacity(listed.len());
+        for entry in listed {
+            let row = match entry {
+                serde_json::Value::Object(p) if p.contains_key("row") => pick(p, &release)?,
+                row => row,
+            };
+            // a row's one parse, from its text, as every row is read
+            providers.push(serde_json::from_slice(&serde_json::to_vec(&row).expect("a row serializes")).map_err(shape)?);
         }
-        if !part.is_empty() {
-            part.push(']');
-            parts.push(part);
-        }
-        assert!(parts.iter().all(|p| p.len() <= max_bytes), "each part fits");
-        Ok(parts)
+        Catalog::of(providers)
     }
 
     /// `rows`, checked, each operator key with its price (its own, or the
@@ -1155,20 +1175,6 @@ impl Catalog {
             true => Ok(()),
             false => Err(CatalogError::TooMany(seen.len())),
         }
-    }
-
-    /// The rows as a deployment names them (its Worker's, in `parts`):
-    /// each default left out (a row's charges and calls an hour, as the
-    /// book's for its name), so the variable stays the size of its config
-    /// and the cell's parse fills them in again.
-    pub fn as_configured(&self) -> Vec<Provider> {
-        let mut rows = self.providers.clone();
-        for p in rows.iter_mut().filter(|p| p.kind == Kind::Operator) {
-            if p.charges == default_charges(&p.name) {
-                p.charges.clear();
-            }
-        }
-        rows
     }
 
     /// This catalog and a person's Vault's secrets beside it, each a row
@@ -1868,13 +1874,6 @@ mod tests {
         assert_eq!(c.get("xai").unwrap().charges[0].header.as_deref(), Some("x-units"));
         assert!(c.key_prices().iter().any(|k| k.key == "xai:unit" && k.micros == 7));
         assert!(!c.key_prices().iter().any(|k| k.key == "xai:tick"), "its name's charges are replaced");
-        // as a deployment names them: defaults left out, filled in again by the cell's parse
-        let defaulted = parse(json!([row("xai", json!({})), row("elevenlabs", json!({})), row("firecrawl", json!({}))])).unwrap();
-        let configured = defaulted.as_configured();
-        assert!(configured.iter().all(|p| p.charges.is_empty()), "the book's own are left out");
-        assert_eq!(Catalog::parse(&serde_json::to_string(&configured).unwrap()).unwrap(), defaulted);
-        let mine = parse(json!([row("xai", json!({ "charges": [{ "calls": ["GET /v1/**"], "header": "x-units", "unit": "unit", "price": { "micros": 7, "per": 1 } }] }))])).unwrap();
-        assert_eq!(mine.as_configured()[0].charges.len(), 1, "a row's own are kept");
         // a vendor the book has no charges for has none
         let places = parse(json!([row("perplexity", json!({})), row("google-places", json!({}))])).unwrap();
         assert_eq!(places.get("google-places").unwrap().charges, vec![]);
@@ -1925,35 +1924,44 @@ mod tests {
         assert!(matches!(parse(row("operator", json!([charge(json!({ "calls": ["FETCH /x"] }))]))), Err(CatalogError::Shape(_))), "a call is one a deny could name");
     }
 
-    /// Goal: a catalog longer than a Workers variable holds is written in
-    /// parts, each within it and every row whole in one, and reads back as
-    /// the catalog it was; one that fits is the one list it always was.
-    /// Invalid: a row longer alone than a part holds, named; and a row in
-    /// two parts, which are one catalog.
+    /// Goal: a deployment's variable picks the release's rows by name, so
+    /// it carries its picks and not the rows. Valid: a pick with a client
+    /// id connects through the browser, one without is offered without
+    /// that connect, a pick's own fields replace the row's (`null` drops
+    /// one), and rows in place keep their order among the picks. Invalid,
+    /// each naming its row: a row the release does not carry, a client id
+    /// with no `connection_oauth`, another name or kind, a field no row
+    /// has (a key's store name, the deploy's alone), and no name.
     #[test]
-    fn a_catalog_is_written_in_parts_each_within_a_variable() {
-        let rows: Vec<serde_json::Value> = (0..12)
-            .map(|i| json!({ "name": format!("own-{i}"), "kind": "own", "hosts": [format!("api.own-{i}.test")], "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": [format!("OWN_{i}_KEY")] }))
-            .collect();
-        let c = parse(json!(rows)).unwrap();
-        let whole = serde_json::to_string(&c.as_configured()).unwrap();
-        assert_eq!(c.parts(whole.len()).unwrap(), vec![whole.clone()], "one that fits is one list, as it was");
-        assert_eq!(Catalog::parse(&whole).unwrap(), c);
-        let max = whole.len() / 3;
-        let parts = c.parts(max).unwrap();
-        assert!(parts.len() > 3 && parts.iter().all(|p| p.len() <= max), "{} parts of at most {max} bytes", parts.len());
-        for p in &parts {
-            assert!(!serde_json::from_str::<Vec<Provider>>(p).unwrap().is_empty(), "each a list of whole rows: {p}");
+    fn a_pick_is_the_releases_row_with_the_deployments_own() {
+        let linear = json!({ "name": "linear", "kind": "connection", "title": "Linear", "hosts": ["api.linear.app"], "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": ["LINEAR_OAUTH_ACCESS_TOKEN"],
+            "connection_oauth": { "authorize": "https://linear.app/oauth/authorize", "exchange": "https://api.linear.app/oauth/token", "access": { "write": { "scopes": ["write"] } } },
+            "scope_names": { "write": "Create and change issues" } });
+        let rows = json!([google(), linear]).to_string();
+        let own = json!({ "name": "mail", "kind": "own", "hosts": ["api.mail.test"], "placements": [{ "basic": "password" }], "env": ["MAIL_API_KEY"] });
+        let picked = |listed: serde_json::Value| Catalog::picked(&listed.to_string(), &rows);
+        let c = picked(json!([{ "row": "linear", "client_id": "abc", "note": "Ours.", "accounts_max": 3, "title": null }, own, { "row": "google" }])).unwrap();
+        assert_eq!(c.providers().iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["linear", "mail", "google"], "in the variable's order");
+        let l = c.get("linear").unwrap();
+        assert_eq!(l.connection_oauth.as_ref().map(|o| o.client_id.as_str()), Some("abc"), "its client id in its connection_oauth");
+        assert_eq!((l.note.as_deref(), l.accounts_max, l.title.as_deref()), (Some("Ours."), Some(3), None), "its own fields over the row's, null dropping one");
+        assert_eq!((l.hosts.clone(), l.scope_names.get("write").map(String::as_str)), (vec!["api.linear.app".to_string()], Some("Create and change issues")), "the row's own kept");
+        let bare = picked(json!([{ "row": "linear" }])).unwrap();
+        assert!(bare.get("linear").is_some_and(|p| p.connection_oauth.is_none() && p.title.as_deref() == Some("Linear")), "without a client id, offered without its browser-bound connect");
+        assert_eq!(picked(json!([own])).unwrap(), Catalog::parse(&json!([own]).to_string()).unwrap(), "rows in place alone, as ever");
+        assert_eq!(Catalog::picked("[]", "not read without a pick").unwrap(), Catalog::default());
+        for (bad, row, why) in [
+            (json!({ "row": "nope" }), "nope", "carries no such row"),
+            (json!({ "row": "google", "client_id": "abc" }), "google", "no connection_oauth"),
+            (json!({ "row": "linear", "name": "other" }), "linear", "no other name"),
+            (json!({ "row": "linear", "kind": "operator" }), "linear", "no other kind"),
+            (json!({ "row": 7 }), "7", "names its row"),
+        ] {
+            let refused = picked(json!([bad])).unwrap_err();
+            assert!(matches!(&refused, CatalogError::Pick { row: r, why: w } if r == row && w.contains(why)), "{bad}: {refused}");
         }
-        assert_eq!(Catalog::parse_parts(parts.iter().map(String::as_str)).unwrap(), c, "read back whole, in order");
-        assert!(Catalog::default().parts(max).unwrap().is_empty() && Catalog::parse_parts([]).unwrap().is_empty(), "none for none");
-        // a part holds `[row]` at least: the longest row alone, or refused
-        let longest = c.as_configured().iter().map(|p| serde_json::to_string(p).unwrap().len()).max().unwrap();
-        assert_eq!(c.parts(longest + 2).unwrap().len(), 12, "one row a part");
-        let refused = c.parts(longest + 1).unwrap_err();
-        assert!(matches!(&refused, CatalogError::TooLong { provider, bytes, max } if provider == "own-10" && *bytes == longest + 2 && *max == longest + 1), "{refused}");
-        assert!(matches!(Catalog::parse_parts([parts[0].as_str(), parts[0].as_str()]), Err(CatalogError::Duplicate(_))), "a row in two parts is named twice");
-        assert!(matches!(Catalog::parse_parts([parts[0].as_str(), "{}"]), Err(CatalogError::Shape(_))), "each part is a list");
-        assert_eq!((part_var(1), part_var(2), part_var(12)), ("FRAGMENT_PROVIDERS".to_string(), "FRAGMENT_PROVIDERS_2".to_string(), "FRAGMENT_PROVIDERS_12".to_string()));
+        assert!(matches!(picked(json!([{ "row": "linear", "client_id": "abc", "key": "fragment-linear-oauth-secret" }])), Err(CatalogError::Shape(_))), "a key's store name is the deploy's, never the cell's");
+        assert!(matches!(picked(json!([{ "row": "linear" }, { "row": "linear" }])), Err(CatalogError::Duplicate(_))), "one row picked twice");
+        assert!(matches!(Catalog::picked(&json!([{ "row": "linear" }]).to_string(), "{"), Err(CatalogError::Shape(_))), "release rows that are no list");
     }
 }

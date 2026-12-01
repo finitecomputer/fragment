@@ -1,10 +1,12 @@
 # Connection rows
 
 One file per connection a deployment may offer: `<name>.jsonc`, the
-provider's catalog row (`fragment_core::catalog`). A deployment names a row
-in its `providers` and never copies it, so the row a release was tested
-with is the row it deploys, and a fix here reaches every deployment
-(`devstack::rows`):
+provider's catalog row (`fragment_core::catalog`). The release carries
+every one: the cell compiles them in (cell/build.rs, `devstack::rows`). A
+deployment picks a row in its `providers` and never copies it, so the row
+a release was tested with is the row it deploys, a fix here reaches every
+deployment, and its Worker variable (`FRAGMENT_PROVIDERS`) carries the
+pick, not the row (`Catalog::picked`):
 
 ```jsonc
 { "row": "linear", "key": "<the client secret's store name>", "client_id": "<the app's client id>" }
@@ -16,7 +18,13 @@ with is the row it deploys, and a fix here reaches every deployment
   e2e offer Google), a row is offered through Pipes without its
   browser-bound connect.
 - Any other field beside `row` replaces the row's: a deployment's own
-  `note`, or its `accounts_max`. Never its `name` or `kind`.
+  `note`, or its `accounts_max`; `null` drops one. Never its `name` or
+  `kind`.
+- A pick of a row the release does not carry is refused by the config's
+  check (`cargo xtask secret list --config`, a deploy), never at a
+  person's connect. A row a config writes whole, of a name and kind the
+  release carries, goes in the variable as its pick, with only what it
+  differs in.
 
 A row holds none of a deployment's facts. A connection is added here as two
 things, and nothing else is edited (FIN-509):

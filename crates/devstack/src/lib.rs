@@ -584,10 +584,10 @@ pub struct Fleet {
     /// and loop devices (krun's).
     pub computer_disks: Option<String>,
     /// What a computer's swap offers: the provider catalog
-    /// (`FRAGMENT_PROVIDERS`, `fragment_core::catalog`'s JSON: connections,
-    /// operator keys and own keys, each with its hosts, placements,
-    /// environment variables and a key's price), and the operator keys'
-    /// values. `swap_upstream` (tests only) takes every swapped request in
+    /// (`FRAGMENT_PROVIDERS`, `fragment_core::catalog::Catalog::picked`'s
+    /// JSON: connections, operator keys and own keys, each with its hosts,
+    /// placements, environment variables and a key's price, or a pick of
+    /// the release's rows, `rows`), and the operator keys' values. `swap_upstream` (tests only) takes every swapped request in
     /// place of its host.
     pub providers: Option<String>,
     pub operator_key_values: Vec<(String, String)>,

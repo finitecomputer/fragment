@@ -1184,8 +1184,7 @@ credential is added only at the computer's egress, and only toward the
 provider's own hosts.
 
 - **The catalog** is the deployment's `providers` (`FRAGMENT_PROVIDERS`,
-  then `FRAGMENT_PROVIDERS_2` and on: each Worker variable a list of whole
-  rows within Cloudflare's 5 KB a variable; `fragment_core::catalog`):
+  one Worker variable within Cloudflare's 5 KB; `fragment_core::catalog`):
   each row a provider, its kind (a
   `connection` through WorkOS Pipes, as the person; an `operator` key,
   metered to the agent's owner at its row's `price`, else the price
@@ -1193,9 +1192,10 @@ provider's own hosts.
   hosts, where its credential goes on a request, and its environment
   variables. Adding a provider is a row; no code names one.
   deploy/example.jsonc has the platform's. A connection's row is a file
-  of the checkout (deploy/providers), which a deployment names beside
-  its own client id and secret and never copies, so the row ships with
-  the release that reads it (deploy/providers/README.md). Connecting one is
+  of the checkout (deploy/providers), compiled into the cell, which a
+  deployment picks by name beside its own client id and secret and never
+  copies: the row ships with the release that reads it, and the variable
+  carries the pick, not the row (deploy/providers/README.md). Connecting one is
   docs/api.md's, Connections; its consent is browser-bound
   (docs/pipes-browser-binding.md), and a connection holds only the scopes
   its person allowed: read only or read and write, as they picked, and

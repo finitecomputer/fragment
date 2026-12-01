@@ -399,6 +399,7 @@ dependencies = [
  "base64 0.22.1",
  "crc32fast",
  "fragment-core",
+ "fragment-devstack",
  "fragment-nip98",
  "fragment-proto",
  "fragment-templates",
