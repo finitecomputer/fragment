@@ -448,23 +448,27 @@ runs at once (a fresh start, or a snapshot whose sleep's hold failed), so
 no guest runs with one uncaught. A container takes 128 intercept
 entries, and one past them fails its start: a host costs 2 on each scheme
 it is caught on (IPv4 and IPv6), the platform's own on HTTP alone, each
-catalog and Vault host on HTTPS alone. So a deployment's catalog is
-held to the room the platform's hosts and a person's Vault (8 hosts,
-which each secret's put holds it to: docs/secrets.md) leave, 51 hosts:
-its config's check refuses one past it, naming how many it catches
+catalog and Vault host on HTTPS alone. An intercept is never taken back
+while its container runs, so a Vault host moved, or a catalog host a
+deploy adds (a takeover's), is registered beside the old one until it
+stops. So a deployment's catalog is held to the room the platform's
+hosts, a person's Vault (8 hosts, which each secret's put holds it to:
+docs/secrets.md) and 8 more such gains leave, 43 hosts: its config's
+check refuses one past it, naming how many it catches
 (`fragment_core::computer::egress`). So a start has room, unless its
-Vault was over 8 hosts from before the cap. An intercept is never taken
-back while its container runs, so a Vault host set since its start, then
-moved, still holds its entries until the next start (FIN-612), and so does
-a catalog host a deploy replaced: a takeover adds the new beside the old,
-so a container near full can run out of room there until its next start.
+Vault was over 8 hosts from before the cap. Past the gains, a new host
+goes uncaught until the next start (FIN-612), and a takeover that can't
+register one fails until its container stops.
 
 Catalog and Vault hosts were caught on plain HTTP too until 2026-12-01,
 so that a call to `http://` was swapped and sent on over HTTPS, and
 FIN-812's first design (#1427) kept that, weighing HTTPS alone and
 setting it aside. It is reversed: at 4 entries a host, every catalog host
 caught by every computer, the connection rollout's 32 hosts alone took all
-128, with no room for a Vault. On HTTPS alone a host costs 2. A guest's
+128, with no room for a Vault. On HTTPS alone a host costs 2. A container
+started before the change keeps its plain-HTTP entries through a
+takeover, so a deploy that adds catalog hosts waits until those have
+stopped (each computer's next sleep or wake starts fresh). A guest's
 SDK calls its provider over HTTPS; a plain-HTTP call to a provider's host
 now goes out uncaught, carrying its placeholder, and fails at the
 provider. No credential crosses the internet either way: a guest holds
