@@ -282,8 +282,11 @@ curl -fsS -X POST -H "x-fragment-agent: $FRAGMENT_AS_AGENT" -H "content-type: ap
   "http://api.fragment.internal/api/migrations/stages/$stage/done"
 ```
 
-It answers the move's state, `retiring`: finite.computer now switches the
-old agent off for good. Then tell your owner as step 8 says.
+It answers the move's state, `retiring`: the old agent stays stopped and
+kept on finite.computer until Finite's team retires it (it can still be
+started again if anything needs fixing). Never tell your owner it is
+being switched off for good or already gone. Then tell your owner as
+step 8 says.
 
 When the import can't be finished (the stage can't be read, there isn't
 room, or the survey fails), say so in one line:
@@ -597,6 +600,9 @@ in), then the rest:
 - **What to choose**, when you were someone already: each place the old
   agent and you differed, and which they want; whether to take its old
   name and picture. Change nothing until they answer.
+- **The old agent** (in a move): it is stopped and kept on
+  finite.computer until Finite's team retires it; never say it is
+  switched off for good or gone.
 
 Write the full detail to `~/home-import/report.md` too, and mark every
 step done in `progress.md`. In a move, write `report.md` before your
