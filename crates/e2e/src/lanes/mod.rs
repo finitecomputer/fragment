@@ -54,6 +54,7 @@ mod notes;
 mod pipe_live;
 mod offload;
 mod orgs;
+mod seat_history;
 mod plane;
 mod posts;
 mod schedules;
@@ -65,6 +66,7 @@ mod shell;
 mod signin;
 mod simplex_settings;
 pub(crate) mod simplex_setup;
+mod simplex_move;
 mod site;
 mod slides;
 mod sync;
@@ -126,6 +128,8 @@ const LANES: &[Lane] = &[
     limits::capability_cost,
     // by name: its stack builds the door's image
     simplex_door::door,
+    // by name, the real platform alone (a Hermes image with this release's bridge)
+    simplex_move::simplex_move,
     limits::facet_restart,
     limits::lockdown,
     site::site,
@@ -162,6 +166,7 @@ const LANES: &[Lane] = &[
     ledger::transcribe_lane,
     finite_private::finite_private,
     orgs::orgs,
+    seat_history::seat_history,
     billing::billing,
     governance::governance,
     billing::billing_page,
@@ -231,13 +236,13 @@ pub const SHARDS: [&[&str]; 5] = [
         "home",
     ],
     &[
-        "facet-cap", "capability-cost", "simplex-door", "facet-restart", "app-lockdown", "site", "watch", "icons", "schemas", "channels", "live", "routes",
+        "facet-cap", "capability-cost", "simplex-door", "simplex-move", "facet-restart", "app-lockdown", "site", "watch", "icons", "schemas", "channels", "live", "routes",
         "cli", "browser", "jobs", "triggers", "finite-private", "brain", "search", "frames", "isolation", "members", "effects", "door", "trials",
         "chat-history", "transcribe", "notes", "public", "files", "ops", "delegation", "secrets", "doc-for", "lockdown", "trial-seats",
     ],
     &[
         "ledger", "chat-seed", "ai", "share", "signin", "sync", "slides", "push", "move-big", "connections", "board", "doc", "appfiles", "vault",
-        "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "keys", "offload",
+        "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload",
     ],
 ];
 

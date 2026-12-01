@@ -459,6 +459,48 @@ fn always_on_never_sleeps_nor_meters() {
     }
 }
 
+/// Goal (FIN-868): a move's import reading its stage after its agent's
+/// turn ended (its copy runs on the platform, so nothing else says so)
+/// holds its computer as a port tab's use does: awake, `IDLE_MS` from each
+/// read; once the reads stop, it sleeps as before. Invalid: a read heard
+/// as its owner put it to sleep, or once asleep, starts nothing and
+/// cancels nothing (Codex: a wake there would boot it again). Method: the
+/// reads, then the alarms as the DO fires them.
+#[test]
+fn an_imports_reads_hold_it_awake_while_it_runs() {
+    const MIN: i64 = 60_000;
+    let mut l = Lifecycle::new();
+    let g = started(&mut l, T);
+    l.apply(Event::Opened { socket: Socket::Keepalive }, T + 4_000);
+    l.apply(Event::Closed { socket: Socket::Keepalive }, T + MIN);
+    // the copy reads on, a minute apart: held past its idle wait
+    let mut at = T + 2 * MIN;
+    while at <= T + 3 * 60 * MIN {
+        let (_, slept) = run_alarms(&mut l, at - 1);
+        assert_eq!(slept, None, "held while it reads (at {})", at - T);
+        assert!(l.apply(Event::Worked, at).actions.is_empty());
+        at += MIN;
+    }
+    // the reads stop: asleep IDLE_MS after the last
+    let last = at - MIN;
+    let (_, slept) = run_alarms(&mut l, last + IDLE_MS + MIN);
+    assert_eq!(slept, Some(last + IDLE_MS), "asleep once its reads stopped");
+    // a read heard as it goes to sleep, or asleep, holds and starts nothing
+    let held = l.held_until_ms();
+    let s = l.apply(Event::Worked, last + IDLE_MS + 1_000);
+    assert!(s.actions.is_empty() && l.held_until_ms() == held && matches!(l.phase, Phase::Sleeping { .. }), "{s:?}");
+    l.apply(Event::Asleep { generation: g }, last + IDLE_MS + 6_000);
+    let s = l.apply(Event::Worked, last + IDLE_MS + 7_000);
+    assert!(s.actions.is_empty() && l.phase == Phase::ASLEEP && !l.wanted(last + IDLE_MS + 8_000), "asleep, a read starts nothing: {s:?}");
+    // its owner's sleep: a read then cancels nothing, and owes no start
+    let mut l = Lifecycle::new();
+    let g = started(&mut l, T);
+    l.apply(Event::Sleep, T + MIN);
+    l.apply(Event::Worked, T + MIN + 1_000);
+    let s = l.apply(Event::Asleep { generation: g }, T + MIN + 6_000);
+    assert!(!s.actions.iter().any(|a| matches!(a, Action::Start { .. })) && l.phase == Phase::ASLEEP, "its owner's sleep stands: {s:?}");
+}
+
 /// Goal: the state survives a restart of its Durable Object (it is kept
 /// whole as JSON) and answers the same after.
 #[test]
@@ -1390,6 +1432,53 @@ fn a_disks_sleep_never_stops_with_writes_unshipped() {
     let s = late.apply_with(Event::Held { generation: g, held: false }, slept.expect("it sleeps") + 45_500, &Rules { unsaved_max_ms: 0 });
     assert_eq!(s.actions.iter().filter(|a| matches!(a, Action::Stop { saved: false, .. })).count(), 1, "{s:?}");
     assert!(matches!(s.note, SaveNote::Says(_)), "it says so: {:?}", s.note);
+}
+
+/// Goal (FIN-783, Codex on #1567): a disk's stop is the platform's time,
+/// never its owner's. Its final flush may be kept for while its storage is
+/// unreachable, up to what its start told its guest: its owner is metered
+/// up to the stop's beginning and not for the stop, however long, nor
+/// after; so too a stop whose drain gave up past the unsaved bound.
+/// Method: a drained sleep's stop looked at each minute (its alarms) for
+/// 15 minutes, under `ALARM_LATE_MS`, then gone; the same after a drain
+/// that gave up; the meters of every step.
+#[test]
+fn a_disks_stop_kept_for_its_final_flush_is_never_its_owners_time() {
+    let meters = |acts: &[Action]| -> Vec<(i64, i64)> { acts.iter().filter_map(|a| if let Action::Meter { from_ms, to_ms } = a { Some((*from_ms, *to_ms)) } else { None }).collect() };
+    // its stop, its minute's looks, then its end: every meter of them
+    let through = |l: &mut Lifecycle, stop: i64, minutes: i64, end: Event| -> Vec<(i64, i64)> {
+        let mut all = vec![];
+        for m in 1..=minutes {
+            all.extend(meters(&l.apply(Event::Alarm, stop + m * 60_000).actions));
+        }
+        let gone = l.apply(end, stop + minutes * 60_000 + 1_000);
+        all.extend(meters(&gone.actions));
+        assert!(matches!(l.phase, Phase::Asleep { .. }), "{:?}", l.phase);
+        assert_eq!(l.unmetered, None, "gone, its window closed");
+        all
+    };
+    let mut l = Lifecycle::new();
+    l.set_disk();
+    let g = started(&mut l, T);
+    let (_, slept) = run_alarms(&mut l, T + 2 * IDLE_MS);
+    let stop = slept.expect("it sleeps once idle") + 500;
+    let s = l.apply(Event::Held { generation: g, held: true }, stop);
+    assert_eq!(s.actions.iter().filter(|a| matches!(a, Action::Stop { saved: true, .. })).count(), 1, "{s:?}");
+    const { assert!(15 * 60_000 < ALARM_LATE_MS, "looked at under the late rule's span") };
+    let mut all = meters(&s.actions);
+    all.extend(through(&mut l, stop, 15, Event::Asleep { generation: g }));
+    assert!(all.iter().all(|(_, to)| *to <= stop), "nothing metered past its stop's beginning: {all:?}");
+    // a stop after its drain gave up past the unsaved bound: free too
+    let mut late = Lifecycle::new();
+    late.set_disk();
+    let g = started(&mut late, T);
+    let (_, slept) = run_alarms(&mut late, T + 2 * IDLE_MS);
+    let stop = slept.expect("it sleeps") + 45_500;
+    let s = late.apply_with(Event::Held { generation: g, held: false }, stop, &Rules { unsaved_max_ms: 0 });
+    assert_eq!(s.actions.iter().filter(|a| matches!(a, Action::Stop { saved: false, .. })).count(), 1, "{s:?}");
+    let mut all = meters(&s.actions);
+    all.extend(through(&mut late, stop, 10, Event::AsleepUnshipped { generation: g }));
+    assert!(all.iter().all(|(_, to)| *to <= stop), "nothing metered past that stop's beginning either: {all:?}");
 }
 
 /// Goal (Codex on #1552): an export's ask that comes once the save it waits

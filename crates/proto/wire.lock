@@ -29,6 +29,7 @@ bound FragmentStatus.agentRole default null
 bound FragmentStatus.blobMinBytes default null
 bound FragmentStatus.blobMinBytes range u64
 bound FragmentStatus.kind default "app"
+bound FragmentStatus.linkShut default null
 bound FragmentStatus.page default null
 bound FragmentStatus.reach default false
 bound FragmentStatus.title default null
@@ -36,9 +37,12 @@ bound LeftBehind.bytes range u64
 bound ListedFragment.agentRole default null
 bound ListedFragment.agents default []
 bound ListedFragment.archived default false
+bound ListedFragment.chatRelease default false
 bound ListedFragment.dock default true
 bound ListedFragment.kind default "app"
 bound ListedFragment.listed default []
+bound ListedFragment.microphone default false
+bound ListedFragment.onlyYou default false
 bound ListedFragment.owned default false
 bound ListedFragment.picture default null
 bound ListedFragment.pinned default false
@@ -106,6 +110,7 @@ bound Place.header default null
 bound Place.query default null
 bound Place.sign default null
 bound PutDraft.text default null
+bound PutSecret.apps default []
 bound PutSecret.place default {}
 bound PutSecret.value default null
 bound Report.bytes default null
@@ -126,6 +131,7 @@ bound RosterAgent.picture_url default null
 bound RosterAgent.sites default []
 bound RosterTaken.bound range u32
 bound RosterTaken.withdrawn range u32
+bound Secret.apps default []
 bound Secret.setAt range i64
 bound Seen.unread range u32
 bound Sharing.guests range u64
@@ -160,6 +166,8 @@ branches LiveOut.result oneOf
 branches LiveOut.result.#1 status
 extends LiveOut.presence Present
 extends LiveOut.record ChannelRecord
+field AppUse.app required string
+field AppUse.key required string
 field Archived.archived required boolean
 field Archived.name required string
 field ChannelNewest.channel required string
@@ -207,6 +215,7 @@ field FragmentStatus.code required CodeStatus
 field FragmentStatus.counts required Counts
 field FragmentStatus.inboxToken required string|null
 field FragmentStatus.kind required FragmentKind
+field FragmentStatus.linkShut optional LinkShut|null
 field FragmentStatus.name required string
 field FragmentStatus.npub required string
 field FragmentStatus.owner required string
@@ -232,16 +241,20 @@ field LeftBehind.path required string
 field LeftBehind.why required string
 field Lend.accounts required boolean
 field Lend.spend required boolean
+field LendSecret.key required string
 field ListWatchFrame.changed.type required "changed"
 field ListWatchFrame.hello.type required "hello"
 field ListWatchFrame.invited.type required "invited"
 field ListedFragment.agentRole optional string|null
 field ListedFragment.agents optional array<string>
 field ListedFragment.archived optional boolean
+field ListedFragment.chatRelease optional boolean
 field ListedFragment.dock optional boolean
 field ListedFragment.kind required FragmentKind
 field ListedFragment.listed optional array<ListedRecord>
+field ListedFragment.microphone optional boolean
 field ListedFragment.name required string
+field ListedFragment.onlyYou optional boolean
 field ListedFragment.owned optional boolean
 field ListedFragment.picture optional string|null
 field ListedFragment.pinned optional boolean
@@ -366,6 +379,8 @@ field MessageHit.channel required string
 field MessageHit.fragment required string
 field MessageHit.seq required integer
 field MessageHit.snippet required string
+field Microphone.microphone required boolean
+field Microphone.name required string
 field MoveAt.state required MoveState
 field Notice.actions required array<NoticeAction>
 field Notice.detail optional string|null
@@ -420,12 +435,15 @@ field PostRecord.body required any
 field PostRecord.id required string
 field Posted.record required ChannelRecord
 field Posted.replayed required boolean
+field PostsHeld.held required array<string>
+field PostsHeldAsk.ids required array<string>
 field Present.data required any
 field Present.id required string
 field Present.principal required string
 field PutDraft.text optional string|null
 field PutDraft.turn required string
 field PutSecret.agents required array<string>
+field PutSecret.apps optional array<AppUse>
 field PutSecret.hosts required array<string>
 field PutSecret.place optional Place
 field PutSecret.value optional string|null
@@ -461,6 +479,7 @@ field RosterTaken.withdrawn required integer
 field SearchAnswer.fragments required array<ListedFragment>
 field SearchAnswer.messages required array<MessageHit>
 field Secret.agents required array<string>
+field Secret.apps optional array<AppUse>
 field Secret.hosts required array<string>
 field Secret.name required string
 field Secret.place required Place
@@ -472,6 +491,7 @@ field Seen.name required string
 field Seen.unread required integer
 field SetArchived.archived required boolean
 field SetDock.dock required boolean
+field SetMicrophone.microphone required boolean
 field SetPinned.pinned required boolean
 field Sharing.guests required integer
 field Sharing.invites optional integer|null
@@ -507,6 +527,8 @@ field Urls.canonical required string
 field Urls.platform required string
 field channels.draft.path.channel required string
 field channels.draft.path.name required string
+field channels.held.path.channel required string
+field channels.held.path.name required string
 field channels.newest.path.channel required string
 field channels.newest.path.name required string
 field channels.post.path.channel required string
@@ -519,6 +541,7 @@ field channels.read.query.limit optional integer
 field fragments.archive.path.name required string
 field fragments.dock.path.name required string
 field fragments.list.query.for optional string
+field fragments.microphone.path.name required string
 field fragments.pin.path.name required string
 field fragments.seen.path.name required string
 field fragments.status.path.name required string
@@ -545,6 +568,8 @@ field migrations.secrets.path.old required string
 field migrations.yes.path.old required string
 field migrations.zip.path.stage required string
 field search.find.query.q required string
+field vault.lend.path.app required string
+field vault.lend.path.secret required string
 field vault.put.path.secret required string
 field vault.remove.path.secret required string
 other Author other
@@ -556,6 +581,13 @@ route channels.draft path channels.draft.path
 route channels.draft query channels.draft.query
 route channels.draft request PutDraft
 route channels.draft response Done
+route channels.held POST /api/f/{name}/channels/{channel}/held
+route channels.held accepts nip98
+route channels.held accepts session
+route channels.held path channels.held.path
+route channels.held query channels.held.query
+route channels.held request PostsHeldAsk
+route channels.held response PostsHeld
 route channels.newest GET /api/f/{name}/channels/{channel}/newest
 route channels.newest accepts nip98
 route channels.newest accepts session
@@ -595,6 +627,13 @@ route fragments.list accepts session
 route fragments.list path fragments.list.path
 route fragments.list query fragments.list.query
 route fragments.list response FragmentList
+route fragments.microphone PUT /api/fragments/{name}/microphone
+route fragments.microphone accepts nip98
+route fragments.microphone accepts session
+route fragments.microphone path fragments.microphone.path
+route fragments.microphone query fragments.microphone.query
+route fragments.microphone request SetMicrophone
+route fragments.microphone response Microphone
 route fragments.pin PUT /api/fragments/{name}/pinned
 route fragments.pin accepts nip98
 route fragments.pin accepts session
@@ -753,6 +792,13 @@ route search.find accepts session
 route search.find path search.find.path
 route search.find query search.find.query
 route search.find response SearchAnswer
+route vault.lend PUT /api/vault/{secret}/apps/{app}
+route vault.lend accepts nip98
+route vault.lend accepts session
+route vault.lend path vault.lend.path
+route vault.lend query vault.lend.query
+route vault.lend request LendSecret
+route vault.lend response Secret
 route vault.list GET /api/vault
 route vault.list accepts nip98
 route vault.list accepts session
@@ -772,6 +818,7 @@ route vault.remove accepts session
 route vault.remove path vault.remove.path
 route vault.remove query vault.remove.query
 route vault.remove response SecretRemoved
+type AppUse both object closed
 type Archived out object
 type Author out enum open
 type ChannelNewest out object
@@ -795,6 +842,8 @@ type Has in object
 type IdentityKind out enum
 type LeftBehind both object
 type Lend both object closed
+type LendSecret in object closed
+type LinkShut out enum
 type ListWatchFrame out union(type) open
 type ListWatchFrame.changed out object
 type ListWatchFrame.hello out object
@@ -853,6 +902,7 @@ type Mark out enum
 type Member out object
 type MemberList out object
 type MessageHit out object
+type Microphone out object
 type MoveAt out object
 type MoveState out enum open
 type Notice out object
@@ -875,6 +925,8 @@ type Pins out object
 type Place both object closed
 type PostRecord in object closed
 type Posted out object
+type PostsHeld out object
+type PostsHeldAsk in object closed
 type Present out object
 type PutDraft in object
 type PutSecret in object closed
@@ -894,6 +946,7 @@ type SecretRemoved out object
 type Seen out object
 type SetArchived in object
 type SetDock in object
+type SetMicrophone in object
 type SetPinned in object
 type Sharing out object
 type Sizes in object
@@ -910,6 +963,8 @@ type Urls out object
 type Visibility out enum
 type channels.draft.path in object
 type channels.draft.query in object
+type channels.held.path in object
+type channels.held.query in object
 type channels.newest.path in object
 type channels.newest.query in object
 type channels.post.path in object
@@ -922,6 +977,8 @@ type fragments.dock.path in object
 type fragments.dock.query in object
 type fragments.list.path in object
 type fragments.list.query in object
+type fragments.microphone.path in object
+type fragments.microphone.query in object
 type fragments.pin.path in object
 type fragments.pin.query in object
 type fragments.seen.path in object
@@ -974,6 +1031,8 @@ type notices.list.path in object
 type notices.list.query in object
 type search.find.path in object
 type search.find.query in object
+type vault.lend.path in object
+type vault.lend.query in object
 type vault.list.path in object
 type vault.list.query in object
 type vault.put.path in object
@@ -1020,6 +1079,8 @@ value FragmentKind sessions
 value FragmentKind skills
 value IdentityKind agent
 value IdentityKind person
+value LinkShut alone
+value LinkShut reach
 value ListWatchFrame changed
 value ListWatchFrame hello
 value ListWatchFrame invited
@@ -1120,6 +1181,7 @@ value Reason org_not_paying
 value Reason org_pays
 value Reason payer_only
 value Reason pays
+value Reason prepaid_seats_taken
 value Reason private_while_reaching
 value Reason step_down_first
 value Reason stripe_refused

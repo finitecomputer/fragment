@@ -52,7 +52,9 @@ an image may rely on this:
   A port tab merely open holds nothing (Paul, 2026-11-18: "an open tab,
   without any action touching the agent, should not keep the agent awake
   indefinitely"). An always-on seat's computer never sleeps (decision 25;
-  docs/billing.md).
+  docs/billing.md). A move's import reading its stage holds it awake, as
+  a port tab's use does, a minute apart at most (docs/migrations.md,
+  "Kept awake while it imports").
 - **It is saved** when its work ends (its last keepalive or its last
   port tab closes, and 30 s pass with no keepalive opened again), every
   15 minutes while a keepalive stays open or a port tab is in use
@@ -430,6 +432,7 @@ What every image may rely on, and must do.
 | `FRAGMENT_IMAGE` | the pinned image's name and digest |
 | `RESTORE_PENDING` | `1` when `/data` is being restored |
 | `FRAGMENT_DISK` | `fpac` when it mounts `/data` from its disk (below, "A disk") |
+| `FRAGMENT_DISK_FLUSH_MS` | on a disk, how long its boot waits for its final flush at its stop: past the platform's own wait (below, "A disk") |
 
 The guest holds no credential. Every request to those hosts, and to a
 provider's host (below, "Connections and operator keys"), goes through
@@ -532,7 +535,7 @@ the DO removes them from one started from a snapshot.
 A computer made while its image is one its deployment puts on disks
 (`computers.disks`, `FRAGMENT_COMPUTER_DISKS`; preview's setting,
 production's off) is on a disk for good: its `/data` is ext4 on a lazy
-block device, FPAC (github.com/finitecomputer/fpac, at the v0.1.0 our
+block device, FPAC (github.com/finitecomputer/fpac, at the v0.1.1 our
 images pin by its SHA-256), whose bytes are objects in the platform's
 bucket under `disks/<its id's hex>/`. Only new computers: one with saves
 never goes on a disk. Its pin refuses an image the deployment does not
@@ -594,9 +597,24 @@ put on disks.
   programs and its daemon's final flush ships what is left and posts a
   clean head; the DO waits for the container to exit
   (`DISK_EXIT_WAIT_MS`), destroys it, and logs its sleep's line. A final
-  flush that posted no clean head (its store unreachable as it stopped)
-  ends its life unsaved, saying its last moments' writes may not have
-  shipped. A crash loses at most what its daemon had not shipped, about a
+  flush that cannot land (its store unreachable: FPAC tries again) keeps
+  the container (FIN-783): signalled once (its runtime's idle stop moved
+  past its guest's wait first, so that safety net doesn't cut it short),
+  each wait for its exit never past what it keeps, its stop looked at
+  every minute, until the flush lands and it exits, or what it keeps
+  passes from that signal: the unsaved bound its start told its guest
+  (`fpac::flush_kept_ms`: never under its exit wait, at most five
+  hours). Its boot waits longer still (`FRAGMENT_DISK_FLUSH_MS`), and its
+  daemon asks its storage again until it answers (FPAC v0.1.1: its final
+  checkpoint's map page loads too), so the platform's destroy, not the
+  guest, ends one that never lands; a destroy
+  that fails keeps the stop on while its guest's own wait lasts, then its
+  life ends and the next start waits for that container to go, as any
+  start after a failed destroy does. That one, or any final
+  flush that posted no clean head, ends its life unsaved, saying its last
+  moments' writes may not have shipped. A wake meanwhile starts once the
+  stop has ended. A disk's stop is never its owner's time: its awake
+  time is metered to its stop's beginning (docs/ledger.md). A crash loses at most what its daemon had not shipped, about a
   second of synced writes: the next mount replays the life's segments
   past its last checkpoint.
 - **No saves of its own.** A disk is saved only for its owner's export:
@@ -1026,25 +1044,13 @@ sleep answers within 14 minutes.
     `diskMountMs`, `diskMisses` and `diskRefetches` (each a number, any
     left out), what its mount did, which the start's line takes from its
     first read.
-  - `PUT /api/computer/turns {life, generation, turn, place, asker?,
-    mandate?}`, as the agent its header names: a turn it runs, before its
-    runtime hears of it: whose ask it is (none, app code's words) and the
-    mandate its record carried. `DELETE /api/computer/turns {life,
-    generation, turn}` as it ends, and `{life, generation}` at the
-    bridge's start. Each names the bridge life it is and its computer's
-    start (`generation`, as `GET /api/computer` said it when the bridge
-    started; `mandate::heard`): a new life of that start or a later one
-    takes the agent's turns (every other life's forgotten: one computer
-    runs one bridge), and any other is retired, its word refused (409)
-    and changing nothing, a late first word from a container gone among
-    them. Lives are ordered within the computer the agent runs on (another
-    computer's starts are not comparable): run on another, its bridge's
-    first word takes over. The agent's
-    fragment holds at most `TURNS_HELD_MAX`, each for at most
-    `TURN_HELD_MS`; a mandate that does not check holds that turn
-    unproven, never refused. A platform from before sends it on to its
-    API, which has no such route (404): a bridge takes that as nothing to
-    tell.
+  - `PUT` and `DELETE /api/computer/turns`, as the agent its header
+    names, from a bridge that tells its turns: answered, and opening
+    nothing. Whose ask a turn is is its place's word (docs/api.md, "A
+    place opens its agents' turns"); a turn told before that release
+    still holds until its bridge ends it (`DELETE` with its turn) or a
+    new life takes them (`DELETE` with none). The route goes once no
+    computer runs an image that calls it (the debt ledger).
 - **A wake subscription**: `{channel, wake: true}` (in place of `url`),
   sent as an agent to `POST /f/<fragment>/api/subscriptions`, wakes the
   computer on each new record from anyone but that computer's own agents.
@@ -1177,8 +1183,10 @@ any SDK or CLI works unmodified, with no header of ours. The real
 credential is added only at the computer's egress, and only toward the
 provider's own hosts.
 
-- **The catalog** is the deployment's `providers` (`FRAGMENT_PROVIDERS`;
-  `fragment_core::catalog`): each row a provider, its kind (a
+- **The catalog** is the deployment's `providers` (`FRAGMENT_PROVIDERS`,
+  then `FRAGMENT_PROVIDERS_2` and on: each Worker variable a list of whole
+  rows within Cloudflare's 5 KB a variable; `fragment_core::catalog`):
+  each row a provider, its kind (a
   `connection` through WorkOS Pipes, as the person; an `operator` key,
   metered to the agent's owner at its row's `price`, else the price
   book's; or an `own` key the person gives), its
@@ -1657,8 +1665,10 @@ gates it.
 
 ## Billing
 
-Awake time, operator keys' calls and model calls are metered to the
-computer's owner, and its saves are not (docs/ledger.md, "Who pays").
+Awake time, operator keys' calls, model calls, and what it keeps in the
+platform's bucket (its saves and its disk, counted daily) are metered to
+the computer's owner (docs/ledger.md, "Who pays" and "A computer's
+storage").
 Awake time is time the computer was shown up: from its start's `Ready`
 (or, for a start put to sleep before it, that sleep), in the intervals
 the DO hears, each alarm's at least every five minutes and each step of

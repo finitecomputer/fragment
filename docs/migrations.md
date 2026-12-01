@@ -140,6 +140,14 @@ it, the offer's cover stands aside: it is answered there.
   bringing itself over (`onboarding.js` `helloText`; FIN-492, 11-22: one
   greeted its person as a stranger, in a language not theirs). Every
   agent's hello names the language their browser is set to.
+- That hello is said only while it is true (FIN-817): the move names the
+  agent (the offer's `agent`, its Yes landed) and is still `asked` or
+  `staging`. Once it imports, the import's routine speaks for itself (an
+  archived one's Yes imports at once). The page asks after each Yes, its
+  answer lost too, and a page opened later asks for one lost. Its making
+  says no hello of its own, so a Yes that never arrived promises nothing:
+  the chat stays quiet, and Upgrade, pressed again, goes on with the same
+  agent, then its Yes, then its hello.
 
 ## The comp (F5)
 
@@ -254,7 +262,7 @@ revoked.
   (`<old> <kind>`, its `receipts` table), in the turn that puts the
   secret. A hand-off whose receipt is there puts nothing: a retry, one
   cut short and sent again, or two at once never put back a secret its
-  person removed, moved into a connector or set since. The receipt
+  person removed or set since. The receipt
   outlives the secret; a wipe empties it.
 - **The entries** (`fragment_core::migrations::vault_secret`), each
   bound to the new agent's fragment, named `<kind>-<fragment>`, or, when
@@ -265,7 +273,7 @@ revoked.
 
   | Kind | Hosts | Place |
   |---|---|---|
-  | Telegram's bot token | `api.telegram.org` | the default (Settings moves it into the agent's Telegram connector, `fromVault`) |
+  | Telegram's bot token | `api.telegram.org` | the default (Settings lends it to the agent's Telegram connector, which fills its `TELEGRAM_BOT_TOKEN` from the Vault: docs/secrets.md) |
   | OpenRouter's key | `openrouter.ai` | `Authorization: Bearer` |
   | The Nostr key, as 64 hex | `finite.site` | `{"sign": "nip98"}`: the Vault signs the new agent's calls to finite.site's API and git remotes, so it brings the old agent's sites over itself; the key never leaves |
 
@@ -291,6 +299,37 @@ move in the routine that starts the import.
 Each is the bound agent's alone (403 for anyone else), for its current
 stage alone (404 for another attempt's), and only while the move is
 `importing` (409 otherwise).
+
+### Kept awake while it imports
+
+An import's copies run in the background, and can outlive the turn that
+began them: an agent replies before they end (FIN-868; asking it not to,
+FIN-701, did not hold). Nothing then brings the agent back, and a
+computer that sleeps cuts the copy: it runs on the platform, so the
+computer looks idle. So the move sees its import through, whatever its
+person's seat, from its reads of its stage (a range of its zip, a copy):
+
+- **Each read keeps its computer awake.** A read is the import's word,
+  kept a minute apart at most (`progress_ms`, `HEARD_EVERY_MS`). The
+  read that is kept says so to the agent's egress, which holds its own
+  computer `IDLE_MS` while it runs, as a port tab's use does (computer.rs
+  `egress_api`, `HEARD`; the lifecycle's `Event::Worked`). It never
+  starts a computer, nor cancels a sleep: one its owner put to sleep
+  stays asleep. So a computer stays up while its import reads, and
+  sleeps as its seat says once it stops. Holds only lengthen, so several
+  agents on one computer each keep it. Its awake time is metered as any.
+- **A quiet import is asked again.** An opened import whose stage its
+  agent has not read for an hour (`QUIET_MS`, from its last read or
+  routine: `Move::quiet_at`) gets its routine again, under a key of its
+  own, each quiet hour of its day. An agent whose copy ended, or stopped
+  on an error that passes, goes on from its `progress.md`, and every
+  step of the skill is safe to run twice. At its day's end it is held,
+  as before.
+
+Neither is stored as a deadline: `deadline_ms` keeps the meaning the
+release before gave it, and the supervisor finds quiet imports from
+their rows (`QUIET_AT_SQL`). A rollback reads every row as it did, and
+only loses both.
 
 ### The stage
 
@@ -412,6 +451,7 @@ waits for it and fewer than 8 archive.
 | asked → staging | the mover's `stopped` | 1 hour | held, `mover_down` |
 | staging → importing | the mover's `staged` | 30 minutes without progress; 12 hours in all | attempt + 1, up to 3, then held `stage_failed` |
 | importing (not opened) | the agent's `open` | 2 hours after the routine | the routine once more, then held `not_opened` |
+| importing (opened), quiet | the agent's reads of its stage | an hour after the last, or its routine (`QUIET_MS`) | its routine again, each quiet hour of its day ("Kept awake while it imports") |
 | importing → retiring, waiting | the agent's `done ok` | 24 hours | held, `import_timed_out` |
 | retiring, waiting → retiring | staff's `retire` (its command then) | none: it waits for staff | nothing |
 | retiring → moved | the mover's `retired` | 24 hours from staff's `retire` | held, `retire_timed_out` |

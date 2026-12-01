@@ -426,7 +426,7 @@ home was, as `fragment offload` leaves one: `fragment offload --back
 it). Its answer counts the home's files: here, in storage, and unread.
 - **It stops partway:** run it again the same way. It goes on.
 - **`stored.more`:** your storage is full (a fragment holds about 20,000
-  files). Make another, `<your name>-storage-2`, write its name in
+  files, or 15 GiB). Make another, `<your name>-storage-2`, write its name in
   `progress.md`, and run it again with `--store` naming that one.
 - **It says the notes keep other bytes than this home's:** an earlier
   upgrade kept another copy of it. Keep this one beside it: run it again

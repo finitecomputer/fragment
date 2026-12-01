@@ -56,7 +56,7 @@ use std::collections::BTreeMap;
 use fragment_core::catalog::{self, AccountHost, Kind, Takes};
 use fragment_core::computer::{
     alive, awake_batch, disk_of_df, disk_of_sizes, sizes_read, unplanned_start, reads_disk_after, restore_found_no_room, does_simplex, image_running, notices, said, valid_version, version_running, Action, Alive, Event, Images, Lifecycle, NotChosen, Phase, Plan as Restore, Rules, VaultAsked, Save, SaveNote, Saves, Saving, Socket, Step, Wake, ALARM_LATE_MS, ALIVE_MS, DISK_ALIVE_MS, DISK_DRAIN_MS, DISK_EXIT_WAIT_MS, DISK_READ, HOLD_DEADLINE_MS, HOLD_WAIT_MS, SAVE_DEADLINE_MS,
-    SAVED_DIRS, SLEEP_DEADLINE_MS, START_DEADLINE_MS, STARTS_OWED_MAX,
+    SAVED_DIRS, SLEEP_DEADLINE_MS, START_DEADLINE_MS, STARTS_OWED_MAX, STORED_LIST_MS, STORED_PASS_MS, Stored,
 };
 use fragment_core::computer::fpac;
 use fragment_core::computer::start_line::{self, DiskFacts, Facts, SleepFacts, Starts, Woke};
@@ -67,6 +67,7 @@ use fragment_core::price::Usage;
 use fragment_core::swap::{self, Placeholder, Plan};
 use fragment_core::connection_accounts::{Held, Unchosen};
 use fragment_core::grants::{self, Grants};
+use fragment_core::permit::{self, Lent};
 use fragment_proto::computer::{valid_computer_id, valid_port_path, AgentAccount, AgentConnections, AgentCredential, ComputerAgent, ComputerNotice, ComputerPhase, ComputerView, NoticeSeen, PortTicket, PortTicketAsk, ProviderState, RestartAsk, RestoreSource, UpdateLater, PORT_PATH_MAX_BYTES};
 use fragment_proto::{ErrorCode, IdentityKind, Lend};
 use serde::Deserialize;
@@ -88,6 +89,9 @@ pub const INTERNAL_HEADER: &str = "x-fragment-computer-internal";
 /// What an egress or a port request asks the cell (set by Rust inside the
 /// Worker only: the router drops every client `x-fragment-*`).
 const KIND_HEADER: &str = "x-fragment-computer";
+/// A SimpleX move record's set refused as another `go` moved it on: the
+/// one failure the operators' move never goes back from (simplex_move.rs).
+pub(crate) const MOVED_ON: &str = "another `go` moved it on";
 const PORT_HEADER: &str = "x-fragment-computer-port";
 const SESSION_HEADER: &str = "x-fragment-computer-session";
 const SIGNER_HEADER: &str = "x-fragment-computer-signer";
@@ -329,8 +333,21 @@ const PORT_MAX: u16 = 65_535;
 /// A port's request to a computer still starting is asked again after
 /// this: one held-up try's destroy wait (`DESTROY_MS`).
 const PORT_RETRY_MS: u64 = DESTROY_MS as u64;
+/// Its bridge's screen port, where an agent's SimpleX routes are
+/// (images/bridge simplex/http.rs): the operators' move calls them.
+const SIMPLEX_PORT: u16 = 6080;
 /// Awake intervals one flush sends (one is made every five minutes awake).
 const METER_ROWS_MAX: u64 = 64;
+/// Pages of its disk's objects (up to 1000 each) a count of what it keeps
+/// lists, in one pass (`Count`): 100,000 objects, far past a disk's live
+/// ones (FPAC's 16,384 live segments at most, 8 MiB each, and their map
+/// pages) and what a day of rewrites leaves beside them, which the
+/// platform's cleaner deletes. A disk with more is not counted that day
+/// (logged), its time charged by the next count that lists it whole.
+const STORED_LIST_PAGES: usize = 100;
+/// A count of what it keeps, or the send of its row, that failed is tried
+/// again this long after.
+const STORED_RETRY_MS: i64 = 5 * 60_000;
 
 #[derive(Clone, Copy)]
 enum MetaKey {
@@ -382,6 +399,17 @@ enum MetaKey {
     DiskFell,
     /// When its wipe first found its container gone (its disk's settle).
     WipeGone,
+    /// When its disk's sleep first signalled its guest: `<generation> <ms>`
+    /// (`fpac::flush_wait_ms` counts from it, its final flush awaited).
+    DiskFlushing,
+    /// How long a disk's start's sleep keeps its container for its final
+    /// flush, as that start told its guest: `<generation> <ms>`.
+    DiskFlushKept,
+    /// The test lever's outage of its disk's route at its next stop
+    /// (`fpac-refuse-at-stop`), in ms from that stop's signal: `<ms>`, or
+    /// `<ms> pages` when only its gets of map pages are refused
+    /// (`fpac-refuse-pages-at-stop`: its final checkpoint's loads).
+    RefuseAtStop,
     /// The test lever's slow snapshot for its next sleep (`slow-snapshot`),
     /// in ms.
     SlowSnapshot,
@@ -416,6 +444,15 @@ enum MetaKey {
     /// it (`fragment_core::computer::sizes_of`, `ComputerSizes`): a cache
     /// its owner's view shows, its own row so its saves' stay small.
     Sizes,
+    /// The operators' moves of its agents' SimpleX links into doors of
+    /// their own (docs/bridge.md, "SimpleX"), by agent: `{connector, door,
+    /// step, moved, ticket, chat}`, kept until each is done or gone back.
+    /// One `moved` is never started on its computer again (`simplexMoved`
+    /// in its guest's view), whatever a save restored there says.
+    SimplexMoves,
+    /// What it last counted of what it keeps in the bucket, and the row
+    /// that count left owed to its owner's ledger (`fragment_core::computer::Stored`).
+    Stored,
 }
 
 impl MetaKey {
@@ -440,6 +477,9 @@ impl MetaKey {
             MetaKey::SlowStartTell => "slow_start_tell",
             MetaKey::DiskFell => "disk_fell",
             MetaKey::WipeGone => "wipe_gone",
+            MetaKey::DiskFlushing => "disk_flushing",
+            MetaKey::DiskFlushKept => "disk_flush_kept",
+            MetaKey::RefuseAtStop => "refuse_at_stop",
             MetaKey::SlowSnapshot => "slow_snapshot",
             MetaKey::SnapshotBound => "snapshot_bound",
             MetaKey::StallFailingStart => "stall_failing_start",
@@ -451,6 +491,8 @@ impl MetaKey {
             MetaKey::StallUnhold => "stall_unhold",
             MetaKey::FailRestore => "fail_restore",
             MetaKey::Sizes => "sizes",
+            MetaKey::SimplexMoves => "simplex_moves",
+            MetaKey::Stored => "stored",
         }
     }
 }
@@ -596,6 +638,10 @@ pub struct ComputerCell {
     /// agents' Vault secrets name a host more. In memory only: a new
     /// isolate arms again at the next read.
     armed: RefCell<Option<(u64, Vec<String>)>>,
+    /// Until when its disk's route refuses, as R2 down would, and whether
+    /// only its gets of map pages (the levers `fpac-refuse-at-stop` and
+    /// `fpac-refuse-pages-at-stop`, from a stop's signal). In memory only.
+    refuse_until: std::cell::Cell<Option<(i64, bool)>>,
     /// Its schema as it started (schema.rs): ready, or refused.
     schema: crate::schema::Schema,
     /// When its owner's next look hands over the uses it owes
@@ -603,6 +649,20 @@ pub struct ComputerCell {
     /// (a lever's plant asks again); a minute on after one failed. In memory
     /// only, shared with the task that hands them over.
     uses_due_ms: Rc<std::cell::Cell<i64>>,
+    /// The e2e's lever `fail-read`: how many more reads of its SimpleX
+    /// move records marked moved fail, as a computer gone unreachable once
+    /// its core stopped would. In memory only.
+    failing_reads: std::cell::Cell<u32>,
+    /// The e2e's lever `fail-set`: the step, and how many more sets to it fail.
+    failing_sets: RefCell<(String, u32)>,
+    /// A count of what it keeps in the bucket is under way (`count_task`):
+    /// one at a time.
+    counting: Rc<std::cell::Cell<bool>>,
+    /// A count of what it keeps, or the send of its row, that failed (its
+    /// owner's ledger did not answer, the bucket's listing failed) is tried
+    /// again no sooner than this (`stored_due`). In memory only: a new
+    /// activation tries at once.
+    stored_retry_ms: Rc<std::cell::Cell<i64>>,
 }
 
 #[cfg(not(feature = "admin"))]
@@ -633,9 +693,14 @@ impl DurableObject for ComputerCell {
             disk_handed: RefCell::new(None),
             starts: RefCell::default(),
             armed: RefCell::new(None),
+            refuse_until: std::cell::Cell::new(None),
             relays: RefCell::default(),
             schema,
             uses_due_ms: Rc::new(std::cell::Cell::new(0)),
+            failing_reads: std::cell::Cell::new(0),
+            failing_sets: RefCell::default(),
+            counting: Rc::new(std::cell::Cell::new(false)),
+            stored_retry_ms: Rc::new(std::cell::Cell::new(0)),
         }
     }
 
@@ -656,10 +721,32 @@ impl DurableObject for ComputerCell {
         if self.schema.refused_alarm(&self.state, None).await? {
             return Response::ok("");
         }
-        if !self.wiped.get() && self.meta(MetaKey::Id).ok().flatten().is_some() {
+        if self.wiped.get() {
+            return Response::ok("");
+        }
+        let made = self.meta(MetaKey::Id).map(|id| id.is_some());
+        if made.as_ref().is_ok_and(|made| *made) {
+            // what it keeps in the bucket, when due: a task of its own, so
+            // the alarm its events set is theirs or the count's next
+            self.count_stored_later();
             if let Err(e) = self.drive_with(Some(Event::Alarm), false).await {
                 console_error!("{{\"computer\":\"alarm\",\"error\":{}}}", json!(e.message));
             }
+        }
+        // a made computer always has an alarm after one (its lifecycle's, or
+        // its count's, every day): one whose events, or whose read of itself,
+        // failed before any was set gets one in `TAKE_OVER_RETRY_MS`, which
+        // drives them again (Codex on #1597)
+        let unarmed = match &made {
+            Err(_) => true,
+            Ok(true) => !self.wiped.get() && self.state.storage().get_alarm().await?.is_none(),
+            Ok(false) => false,
+        };
+        if unarmed {
+            self.alarm_by(js::now_ms() + TAKE_OVER_RETRY_MS).await.map_err(|e| worker::Error::RustError(e.message))?;
+        }
+        if let Err(e) = made {
+            console_error!("computer alarm: its id unread, again in {TAKE_OVER_RETRY_MS} ms: {}", e.message);
         }
         Response::ok("")
     }
@@ -686,6 +773,87 @@ impl DurableObject for ComputerCell {
         let _ = ws.close(Some(1011), None::<&str>);
         self.keepalive_closed(&ws).await;
         Ok(())
+    }
+}
+
+/// What it last counted of what it keeps in the bucket (`Stored`): none
+/// counted when it has no row, or one this release does not read (logged),
+/// so its next count starts afresh and charges nothing for the time before
+/// it. A read that failed is an error: never taken for none, which a write
+/// after it would put over a count and its rows owed.
+fn stored_of(sql: &SqlStorage) -> CellResult<Stored> {
+    let rows: Vec<Value> = sql.exec("SELECT value FROM meta WHERE key = ?", vec![MetaKey::Stored.key().into()])?.to_array()?;
+    let Some(text) = rows.first().and_then(|r| r["value"].as_str()) else { return Ok(Stored::default()) };
+    Ok(Stored::read(text).unwrap_or_else(|| {
+        console_error!("computer stored: an unread count, counted afresh: {text}");
+        Stored::default()
+    }))
+}
+
+/// Its count kept, unless it was wiped since: a wipe's mark refuses it, in
+/// the one statement, and the task stops there, sending nothing it did not
+/// keep (a task of its own outlives no wipe's record).
+fn set_stored_of(sql: &SqlStorage, stored: &Stored) -> CellResult<()> {
+    let written = sql.exec(
+        "INSERT INTO meta (key, value) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM wiped) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        vec![MetaKey::Stored.key().into(), stored.text().into()],
+    )?;
+    if written.rows_written() == 0 {
+        return Err(wiped_computer());
+    }
+    Ok(())
+}
+
+/// Sends the row `stored` owes to `owner`'s ledger, and forgets it once the
+/// ledger has it, charged now or before, or refused for good (logged: a
+/// refusal changed nothing there). A ledger that did not answer keeps it
+/// owed, sent again `STORED_RETRY_MS` later (`stored_due`).
+async fn send_stored(env: &Env, sql: &SqlStorage, id: &str, owner: &str, mut stored: Stored) -> CellResult<Stored> {
+    let Some(batch) = stored.owed_batch(id) else { return Ok(stored) };
+    match crate::ledger::ask(env, owner, &batch).await {
+        Ok(metered) if metered.refused.is_empty() => {}
+        Ok(metered) => console_error!("computer stored: {} refused: {:?}", batch.batch, metered.refused.first().map(|r| &r.why)),
+        Err(e) if e.refused.is_some() => console_error!("computer stored: {} refused: {}", batch.batch, e.message),
+        Err(e) => return Err(e.into()),
+    }
+    stored.took();
+    set_stored_of(sql, &stored)?;
+    Ok(stored)
+}
+
+/// What a count reads of its computer before it awaits anything
+/// (`ComputerCell::count_task`).
+struct Count {
+    /// Its disk's prefix, when it is on one.
+    disk: Option<String>,
+    saves_bytes: u64,
+}
+
+impl Count {
+    /// The count itself: its saves', and its disk's as the bucket lists them
+    /// in one pass (`STORED_LIST_PAGES`, `STORED_LIST_MS`). A disk that does
+    /// not fit it is not counted this time: its count's time moves on
+    /// nothing but the whole of it.
+    async fn counted(&self, env: &Env, sql: &SqlStorage, mut stored: Stored) -> CellResult<Stored> {
+        let disk = match &self.disk {
+            Some(prefix) => js::blob_bytes_under(env, js::BLOBS, prefix, STORED_LIST_PAGES, js::now_ms() + STORED_LIST_MS)
+                .await?
+                .ok_or_else(|| CellError::host(format!("its disk was not listed whole in one pass ({STORED_LIST_PAGES} pages, {STORED_LIST_MS} ms): not counted this time")))?,
+            None => 0,
+        };
+        stored.count(js::now_ms(), self.saves_bytes, disk);
+        set_stored_of(sql, &stored)?;
+        Ok(stored)
+    }
+}
+
+/// Ends a count's turn (`counting`) however its task ends: done, failed, or
+/// dropped by its bound.
+struct Ends(Rc<std::cell::Cell<bool>>);
+
+impl Drop for Ends {
+    fn drop(&mut self) {
+        self.0.set(false);
     }
 }
 
@@ -929,6 +1097,10 @@ struct TestLever {
     /// `legacy-uses`': the month (`YYYY-MM`) it makes owed.
     #[serde(default)]
     month: Option<String>,
+    /// `damage`'s: its bridge's path whose next `times` answers through
+    /// its port come damaged on their way (FIN-775).
+    #[serde(default)]
+    path: Option<String>,
     /// `disk`'s read: its size and what is free, in bytes, and what its
     /// `/data` restores to (none: a start's read, which keeps the last).
     #[serde(default)]
@@ -1251,6 +1423,13 @@ impl ComputerCell {
     async fn look_and_tell(&self) {
         let told = self.notices();
         self.look_logged().await;
+        // a computer asleep since before it counted what it keeps: its owner's
+        // look arms its first count (its alarm, set by its events, does after)
+        if let Ok(Some(due)) = self.stored_due() {
+            if let Err(e) = self.alarm_by(due).await {
+                console_error!("computer stored: not armed: {}", e.message);
+            }
+        }
         if told.is_ok_and(|told| self.notices().is_ok_and(|now| now != told)) {
             self.tell_owner().await;
         }
@@ -1463,7 +1642,16 @@ impl ComputerCell {
         Ok(None)
     }
 
+    /// Its alarm at `at`, its lifecycle's; with none (asleep), at its next
+    /// count of what it keeps in the bucket (`count_stored_later`). A count
+    /// due while its lifecycle wants alarms rides on them (one at least
+    /// every `METER_EVERY_MS` awake), so no alarm fires early for it, and
+    /// none of the lifecycle's moves for it (Codex on #1597).
     async fn alarm_at(&self, at: Option<i64>) -> CellResult<()> {
+        let at = match at {
+            Some(at) => Some(at),
+            None => self.stored_due()?,
+        };
         let storage = self.state.storage();
         match at {
             Some(ms) => storage.set_alarm(ScheduledTime::new(js_sys::Date::new(&JsValue::from_f64(ms as f64)))).await?,
@@ -1485,10 +1673,22 @@ impl ComputerCell {
                 Action::Hold { generation } => reported.extend(self.hold(generation, false).await),
                 Action::Save { generation, held, seq } => reported.push(self.save(generation, held, seq).await),
                 Action::Unhold { generation } => self.unhold(generation, after_held).await,
-                Action::Stop { generation, saved } => reported.push(self.stop(generation, saved, until_ms).await),
+                Action::Stop { generation, saved } => reported.extend(self.stop(generation, saved, until_ms).await),
                 Action::Look { generation } => {
                     if !self.container_running().await {
-                        reported.push(self.stopped(generation));
+                        // a disk's stop whose final flush it kept for ends here,
+                        // as its own stop's end would (`stop_disk`)
+                        let on_disk = self.lifecycle().is_ok_and(|l| l.disk());
+                        let id = self.meta(MetaKey::Id).ok().flatten().unwrap_or_default();
+                        reported.push(match on_disk {
+                            true => self.stop_disk(generation, &id, true).await.unwrap_or_else(|| self.stopped(generation)),
+                            false => self.stopped(generation),
+                        });
+                    } else if self.lifecycle().is_ok_and(|l| l.disk()) && self.flushing_since(generation).is_some() {
+                        // a disk's stop kept for its flush, still running: past
+                        // what it keeps, it goes (`stop_disk`), looked at each minute
+                        let id = self.meta(MetaKey::Id).ok().flatten().unwrap_or_default();
+                        reported.extend(self.stop_disk(generation, &id, true).await);
                     }
                 }
                 Action::Meter { from_ms, to_ms } => {
@@ -1639,6 +1839,100 @@ impl ComputerCell {
         Ok(())
     }
 
+    /// What it last counted of what it keeps in the bucket (`Stored`).
+    fn stored(&self) -> CellResult<Stored> {
+        stored_of(&self.sql())
+    }
+
+    /// When its alarm next counts what it keeps in the bucket, or sends a row
+    /// a count left owed: none once wiped, or before it is made. A pass of
+    /// it after this pass when one runs (`counting`), and never before
+    /// `STORED_RETRY_MS` after one that failed, so its alarm never spins.
+    fn stored_due(&self) -> CellResult<Option<i64>> {
+        if self.wiped.get() || self.meta(MetaKey::Id)?.is_none() || self.meta(MetaKey::Owner)?.is_none() {
+            return Ok(None);
+        }
+        let now = js::now_ms();
+        let stored = self.stored()?;
+        let due = if self.counting.get() { now + STORED_PASS_MS } else if stored.owed_from_ms.is_some() { i64::MIN } else { stored.due_ms() };
+        Ok(Some(due.max(self.stored_retry_ms.get()).max(now)))
+    }
+
+    /// Its alarm's count of what it keeps (docs/ledger.md, "A computer's
+    /// storage"; FIN-783), when one is due: a task of its own (as
+    /// `uses_later`'s), so its listing and its ledger's answer never hold
+    /// the alarm, nor the next one, which its lifecycle's events may want
+    /// at once (a restart's start). Within `STORED_PASS_MS`; one cut short
+    /// wrote nothing it would not write again, and is tried again after
+    /// `STORED_RETRY_MS`.
+    fn count_stored_later(&self) {
+        if !self.stored_due().is_ok_and(|due| due.is_some_and(|at| at <= js::now_ms())) {
+            return;
+        }
+        let task = match self.count_task(0, true) {
+            Ok(task) => task,
+            Err(e) => {
+                self.stored_retry_ms.set(js::now_ms() + STORED_RETRY_MS);
+                return console_error!("computer stored: not counted: {}", e.message);
+            }
+        };
+        let retry = self.stored_retry_ms.clone();
+        worker::wasm_bindgen_futures::spawn_local(async move {
+            let bound = Delay::from(std::time::Duration::from_millis(STORED_PASS_MS as u64));
+            let error = match futures_util::future::select(Box::pin(task), Box::pin(bound)).await {
+                futures_util::future::Either::Left((Ok(_), _)) => return,
+                futures_util::future::Either::Left((Err(e), _)) => e.message,
+                futures_util::future::Either::Right(_) => format!("not done in {STORED_PASS_MS} ms"),
+            };
+            retry.set(js::now_ms() + STORED_RETRY_MS);
+            console_error!("computer stored: not counted: {error}");
+        });
+    }
+
+    /// The lever's count, here and now (`count_task`): its `back_ms` puts its
+    /// last count that much earlier (a day passing), its `send` false keeps
+    /// the row owed, as a ledger that did not answer would.
+    async fn count_stored(&self, back_ms: i64, send: bool) -> CellResult<Stored> {
+        let counted = self.count_task(back_ms, send)?.await;
+        if counted.is_err() {
+            self.stored_retry_ms.set(js::now_ms() + STORED_RETRY_MS);
+        }
+        counted
+    }
+
+    /// A count of what it keeps in the bucket, as a task holding its own
+    /// handles: what it reads of the computer is read now, with nothing
+    /// awaited between (its saves' bytes, its disk, its life), and the task
+    /// lists, counts and sends. One at a time (`counting`, until the task
+    /// ends or is dropped); already under way, the count as it stands.
+    fn count_task(&self, back_ms: i64, send: bool) -> CellResult<std::pin::Pin<Box<dyn std::future::Future<Output = CellResult<Stored>>>>> {
+        if self.counting.get() {
+            let stored = self.stored()?;
+            return Ok(Box::pin(async move { Ok(stored) }));
+        }
+        let (id, owner) = (self.must(MetaKey::Id)?, self.must(MetaKey::Owner)?);
+        let mut stored = self.stored()?;
+        // never a row owed's: it is made again the same until it is taken
+        if back_ms > 0 && stored.owed_from_ms.is_none() {
+            stored.at_ms = stored.at_ms.map(|at| at - back_ms);
+            self.set_meta(MetaKey::Stored, &stored.text())?;
+        }
+        let count = Count { disk: self.lifecycle()?.disk().then(|| fpac::disk_prefix(&id)).flatten(), saves_bytes: self.saves()?.stored_bytes() };
+        let (env, sql, counting) = (self.env.clone(), self.sql(), self.counting.clone());
+        counting.set(true);
+        Ok(Box::pin(async move {
+            let _ends = Ends(counting);
+            // a row owed goes before any count after it: the count is the next pass's
+            if stored.owed_from_ms.is_none() && js::now_ms() >= stored.due_ms() {
+                stored = count.counted(&env, &sql, stored).await?;
+            }
+            if send {
+                stored = send_stored(&env, &sql, &id, &owner, stored).await?;
+            }
+            Ok(stored)
+        }))
+    }
+
     /// The hosts the swap intercepts that need no round trip: every
     /// provider's in the catalog (an account host's as its glob, `*.under`).
     fn catalog_hosts(&self) -> Vec<String> {
@@ -1679,7 +1973,13 @@ impl ComputerCell {
     async fn arm(&self, generation: u64, id: &str, hosts: Vec<String>) -> CellResult<bool> {
         let g = JsValue::from_f64(generation as f64);
         let disk = self.disk_props(id, generation)?;
-        let armed = self.call("arm", &[g, id.into(), JsValue::from_f64(RUNTIME_IDLE_MS as f64), js::to_js(&hosts), self.codestorage_through_egress(), disk]).await?;
+        // a disk's stop kept for its flush keeps its idle stop moved past
+        // what its guest waits, an adoption's arm too (Codex on #1567)
+        let idle = match self.flushing_since(generation) {
+            Some(_) => fpac::guest_flush_ms(self.flush_kept_for(generation)),
+            None => RUNTIME_IDLE_MS,
+        };
+        let armed = self.call("arm", &[g, id.into(), JsValue::from_f64(idle as f64), js::to_js(&hosts), self.codestorage_through_egress(), disk]).await?;
         let done = armed.as_bool() == Some(true);
         if done {
             *self.armed.borrow_mut() = Some((generation, hosts));
@@ -1833,8 +2133,12 @@ impl ComputerCell {
         });
         match plan {
             Restore::Backup => env["RESTORE_PENDING"] = json!("1"),
-            // its boot mounts /data from its disk (docs/computers.md, "A disk")
-            Restore::Disk => env["FRAGMENT_DISK"] = json!("fpac"),
+            // its boot mounts /data from its disk (docs/computers.md, "A disk"),
+            // and on SIGTERM waits for its final flush past the platform's own wait
+            Restore::Disk => {
+                env["FRAGMENT_DISK"] = json!("fpac");
+                env["FRAGMENT_DISK_FLUSH_MS"] = json!(fpac::guest_flush_ms(fpac::flush_kept_ms(self.rules().unsaved_max_ms)).to_string());
+            }
             Restore::Snapshot { .. } | Restore::Nothing => {}
         }
         env
@@ -1848,7 +2152,14 @@ impl ComputerCell {
         let Some(disk) = self.disk()? else { return Ok(JsValue::NULL) };
         let prefix = fpac::disk_prefix(id).ok_or_else(|| CellError::host(format!("{id} names no disk")))?;
         let name = prefix.trim_start_matches("disks/").trim_end_matches('/').to_string();
-        Ok(js::to_js(&json!({ "prefix": prefix, "name": name, "epoch": generation, "volume": disk.volume, "head": disk.head.map(|h| h.encode()) })))
+        let mut props = json!({ "prefix": prefix, "name": name, "epoch": generation, "volume": disk.volume, "head": disk.head.map(|h| h.encode()) });
+        // the lever's outage (`fpac-refuse-at-stop`): its route answers 503
+        // until then, to map pages' gets alone when `refusePages`
+        if let Some((until, pages)) = self.refuse_until.get().filter(|(u, _)| *u > js::now_ms()) {
+            props["refuseUntil"] = json!(until);
+            props["refusePages"] = json!(pages);
+        }
+        Ok(js::to_js(&props))
     }
 
     /// One start: from the snapshot when it caches the current save for the
@@ -2110,6 +2421,12 @@ impl ComputerCell {
     async fn try_start(&self, generation: u64, planned: &Planned) -> Result<(), Unstarted> {
         let id = self.must(MetaKey::Id)?;
         let g = JsValue::from_f64(generation as f64);
+        if planned.plan == Restore::Disk {
+            // what its sleep keeps its container for, as its guest is told
+            // (`flush_kept_for`): a bound changed later never outlasts it
+            let kept = fpac::flush_kept_ms(self.rules().unsaved_max_ms);
+            self.set_meta(MetaKey::DiskFlushKept, &format!("{generation} {kept}")).map_err(Unstarted::Failed)?;
+        }
         let env = js::to_js(&self.guest_env(&id, &planned.image, &planned.plan));
         let snapshot_js = match &planned.plan {
             Restore::Snapshot { id, .. } => JsValue::from_str(id),
@@ -2785,11 +3102,11 @@ impl ComputerCell {
     /// within its bound, its sleep's steps by `until_ms` (`snapshot_ms`). A
     /// snapshot that fails forgets nothing: the one kept is still its own
     /// save's.
-    async fn stop(&self, generation: u64, saved: bool, until_ms: i64) -> Event {
+    async fn stop(&self, generation: u64, saved: bool, until_ms: i64) -> Option<Event> {
         let g = JsValue::from_f64(generation as f64);
         let id = self.meta(MetaKey::Id).ok().flatten().unwrap_or_default();
         if self.lifecycle().is_ok_and(|l| l.disk()) {
-            return self.stop_disk(generation, &id).await;
+            return self.stop_disk(generation, &id, false).await;
         }
         let t0 = js::now_ms();
         let mut exited = None;
@@ -2819,7 +3136,7 @@ impl ComputerCell {
         // one line per stop (lesson 14): whether its guest went on its
         // signal, whether the destroy took, and how long the stop took
         console_log!("{}", json!({ "computer": id, "stopped": generation, "saved": saved, "exited": exited, "gone": gone, "ms": js::now_ms() - t0 }));
-        Event::Asleep { generation }
+        Some(Event::Asleep { generation })
     }
 
     /// A disk's sleep's end (docs/computers.md, "A disk"): the signal, its
@@ -2827,36 +3144,134 @@ impl ComputerCell {
     /// snapshot: its disk is what it wakes on. Its line says what its wait
     /// left unshipped and whether its head is clean after it; what it left
     /// is kept for its next start's line.
-    async fn stop_disk(&self, generation: u64, id: &str) -> Event {
+    /// A guest still flushing past its wait (R2 unreachable: FPAC tries
+    /// again) keeps its container, nothing reported, its stop looked at
+    /// again (`Action::Look`, an overdue `Action::Stop`, which signals it no
+    /// more), until its flush lands and it exits, or `fpac::flush_kept`'s
+    /// bound passes from its first signal: then it goes, that life unsaved
+    /// (FIN-783).
+    async fn stop_disk(&self, generation: u64, id: &str, look: bool) -> Option<Event> {
         let g = JsValue::from_f64(generation as f64);
         let t0 = js::now_ms();
         let mut exited = false;
+        // what its start's guest was told it waits (`flush_kept_for`), and
+        // its first signal's time, a stop kept for its flush already begun
+        let kept = self.flush_kept_for(generation);
+        let mut signalled = self.flushing_since(generation);
+        let within = |since: i64| fpac::flush_wait_ms(since, js::now_ms(), kept) > 0;
         if self.container_running().await {
-            let _ = self.call("signal", &[g, JsValue::from_f64(15.0)]).await;
-            exited = self.call("exited", &[JsValue::from_f64(DISK_EXIT_WAIT_MS as f64)]).await.ok().and_then(|r| r.as_bool()) == Some(true);
+            if signalled.is_none() && !look {
+                // the lever's outage of its route, from this signal
+                self.refuse_at_stop(generation, id).await;
+                // its runtime's idle stop past what its guest waits, which it
+                // would otherwise cut short (`RUNTIME_IDLE_MS` from its last
+                // use, about 10 minutes into a sleep)
+                let idle = fpac::guest_flush_ms(kept);
+                if self.call("idleFor", &[g.clone(), JsValue::from_f64(idle as f64)]).await.ok().and_then(|r| r.as_bool()) != Some(true) {
+                    console_error!("{}", json!({ "computer": id, "disk": "idle stop unmoved", "generation": generation }));
+                }
+                // kept for its flush only once its signal went: one unsent is
+                // waited for, then destroyed, as before
+                let now = js::now_ms();
+                if self.call("signal", &[g.clone(), JsValue::from_f64(15.0)]).await.ok().and_then(|r| r.as_bool()) == Some(true) {
+                    match self.set_meta(MetaKey::DiskFlushing, &format!("{generation} {now}")) {
+                        Ok(()) => signalled = Some(now),
+                        Err(e) => console_error!("{}", json!({ "computer": id, "disk": "flushing unkept", "generation": generation, "error": e.message })),
+                    }
+                } else {
+                    console_error!("{}", json!({ "computer": id, "disk": "unsignalled", "generation": generation }));
+                }
+            }
+            // a look waits for nothing; a stop, its exit wait, never past what it keeps
+            let wait = match (look, signalled) {
+                (true, _) => 0,
+                (false, Some(since)) => fpac::flush_wait_ms(since, js::now_ms(), kept),
+                (false, None) => DISK_EXIT_WAIT_MS,
+            };
+            exited = wait > 0 && self.call("exited", &[JsValue::from_f64(wait as f64)]).await.ok().and_then(|r| r.as_bool()) == Some(true);
+            match signalled {
+                Some(since) if !exited && within(since) => {
+                    // one line per look while it flushes (lesson 14)
+                    console_log!("{}", json!({ "computer": id, "disk": "flushing", "generation": generation, "ms": js::now_ms() - since }));
+                    return None;
+                }
+                // a look at a stop that signalled nothing yet: its own stop's
+                None if look => return None,
+                _ => {}
+            }
+        } else if signalled.is_some() {
+            // a stop kept for its flush, its container gone on its own since
+            exited = true;
         }
         let gone = self.destroy(generation, "asleep").await.unwrap_or(false);
+        if !gone {
+            console_error!("{}", json!({ "computer": id, "stopped": generation, "gone": false }));
+            // still there: while its guest's own wait lasts from its signal
+            // (`fpac::guest_flush_ms`, past which it exits by itself), its
+            // stop goes on, its destroy asked again at each look (Codex on
+            // #1567). Past it, or with no signal sent, its life ends and the
+            // next start waits for the container to go, as any start after a
+            // destroy that failed does (`earlier_runs`, `StartBlocked`: no
+            // strike at first, and nothing starts beside it): bounded, its
+            // queued wake kept
+            if signalled.is_some_and(|since| js::now_ms() < since.saturating_add(fpac::guest_flush_ms(kept))) {
+                return None;
+            }
+        }
+        let _ = self.delete_meta(MetaKey::DiskFlushing);
         let (status, drain_ms) = match self.disk_drained.borrow_mut().take() {
             Some((d, status, ms)) if d == generation => (status, ms),
             _ => (None, 0),
         };
         // its final flush posts a clean head of its own life
         let clean = self.disk().ok().flatten().and_then(|d| d.head).is_some_and(|h| h.epoch == generation && h.clean);
-        let facts = SleepFacts { generation, unshipped: status.map(|s| s.unshipped_bytes), misses: status.map(|s| s.misses), refetches: status.map(|s| s.refetches), drain_ms, stop_ms: js::now_ms() - t0, exited, clean };
+        // its stop's time from its first signal, a stop kept for its flush too
+        let facts = SleepFacts { generation, unshipped: status.map(|s| s.unshipped_bytes), misses: status.map(|s| s.misses), refetches: status.map(|s| s.refetches), drain_ms, stop_ms: js::now_ms() - signalled.unwrap_or(t0), exited, clean };
         console_log!("{}", start_line::sleep_line(id, &facts));
-        let kept = self.exec("UPDATE disk SET slept_unshipped = ? WHERE id = 0", vec![facts.unshipped.map_or(SqlStorageValue::Null, |u| SqlStorageValue::from(u as i64))]);
-        if let Err(e) = kept {
+        let kept_row = self.exec("UPDATE disk SET slept_unshipped = ? WHERE id = 0", vec![facts.unshipped.map_or(SqlStorageValue::Null, |u| SqlStorageValue::from(u as i64))]);
+        if let Err(e) = kept_row {
             console_error!("{}", json!({ "computer": id, "slept": "unkept", "generation": generation, "error": e.message }));
-        }
-        if !gone {
-            console_error!("{}", json!({ "computer": id, "stopped": generation, "gone": false }));
         }
         // a final flush that posted no clean head: its last moments' writes
         // may not have shipped, and its life ends unsaved, saying so
-        if clean {
-            Event::Asleep { generation }
-        } else {
-            Event::AsleepUnshipped { generation }
+        Some(if clean { Event::Asleep { generation } } else { Event::AsleepUnshipped { generation } })
+    }
+
+    /// When start `generation`'s disk's sleep first signalled its guest
+    /// (`MetaKey::DiskFlushing`), if it did.
+    fn flushing_since(&self, generation: u64) -> Option<i64> {
+        let kept = self.meta(MetaKey::DiskFlushing).ok().flatten()?;
+        let (g, ms) = kept.split_once(' ')?;
+        (g.parse::<u64>().ok()? == generation).then(|| ms.parse::<i64>().ok()).flatten()
+    }
+
+    /// How long start `generation`'s sleep keeps its container for its
+    /// final flush (`fpac::flush_kept_ms`), as its start told its guest
+    /// (`MetaKey::DiskFlushKept`): a bound changed since never outlasts
+    /// what the guest waits. A start that recorded none (a release before)
+    /// keeps its exit wait alone, as then.
+    fn flush_kept_for(&self, generation: u64) -> i64 {
+        let told = self.meta(MetaKey::DiskFlushKept).ok().flatten().and_then(|t| {
+            let (g, ms) = t.split_once(' ')?;
+            (g.parse::<u64>().ok()? == generation).then(|| ms.parse::<i64>().ok()).flatten()
+        });
+        told.map_or(DISK_EXIT_WAIT_MS, fpac::flush_kept_ms)
+    }
+
+    /// The test lever `fpac-refuse-at-stop`: its route refuses (503, as R2
+    /// down) for its ms from this stop's signal, its intercepts armed again
+    /// with that in their props; `fpac-refuse-pages-at-stop`'s, only its
+    /// gets of map pages. Taken once.
+    async fn refuse_at_stop(&self, generation: u64, id: &str) {
+        let Some(asked) = self.cfg.test_hooks.then(|| self.meta(MetaKey::RefuseAtStop).ok().flatten()).flatten() else { return };
+        let _ = self.delete_meta(MetaKey::RefuseAtStop);
+        let (ms, pages) = asked.strip_suffix(" pages").map_or((asked.as_str(), false), |ms| (ms, true));
+        let Ok(ms) = ms.parse::<i64>() else { return };
+        self.refuse_until.set(Some((js::now_ms() + ms, pages)));
+        let hosts = self.armed.borrow().as_ref().filter(|(a, _)| *a == generation).map(|(_, h)| h.clone()).unwrap_or_default();
+        match self.arm(generation, id, hosts).await {
+            Ok(true) => console_log!("{}", json!({ "computer": id, "lever": "fpac-refuse-at-stop", "generation": generation, "ms": ms, "pages": pages })),
+            other => console_error!("{}", json!({ "computer": id, "lever": "fpac-refuse-at-stop", "armed": other.ok() })),
         }
     }
 
@@ -3070,6 +3485,8 @@ impl ComputerCell {
         let targets = self.relay_targets()?;
         view.relay = Some(fragment_proto::computer::RelayOffer { hosts: targets.iter().filter(|t| t.port == fragment_core::relay::PORT).map(|t| t.host.clone()).collect(), port: fragment_core::relay::PORT });
         view.relay_targets = Some(targets);
+        // the agents whose SimpleX link moved: their cores never start here
+        view.simplex_moved = self.simplex_moves()?.into_iter().filter(|(_, r)| r["moved"] == true).map(|(agent, _)| agent).collect();
         // the key each agent's fragment signs as: a door's ticket is checked with it
         for agent in &mut view.agents {
             agent.key = fragment_core::npub::parse(&agent.identity);
@@ -3273,6 +3690,7 @@ impl ComputerCell {
                     s
                 }),
             room_first: saves.update_waits(),
+            simplex_moved: vec![],
         }))
     }
 
@@ -3435,7 +3853,12 @@ impl ComputerCell {
     /// `snapshot-bound {ms}` gives its next sleep's snapshot `ms`;
     /// `fpac` reads its disk's row; `fpac-head {head}`, asleep, makes
     /// `head` its disk's newest, the head it had the one before, as a life
-    /// whose last head will not open leaves it.
+    /// whose last head will not open leaves it;
+    /// `stored {ms?, on?}` reads its count of what it keeps in the bucket as
+    /// it stands; `ms` puts its last count that much earlier (a day passing)
+    /// and, as `on: true`, has its alarm count and send at once (its pause
+    /// cleared); `on: false` counts here instead and keeps the row owed,
+    /// unsent, as a ledger that did not answer would (its alarm's pause too).
     async fn lever(&self, b: &TestLever) -> CellResult<Value> {
         assert!(self.cfg.test_hooks, "only a test fleet pulls a computer's levers");
         if b.op == "schema" {
@@ -3612,6 +4035,33 @@ impl ComputerCell {
                 let view = self.view().await?;
                 Ok(json!({ "computer": id, "simplex": view.simplex }))
             }
+            "damage" | "fail" => {
+                // `damage`: one byte of each flipped, its length kept, as
+                // FIN-775's handover came out of a container (its receiver's
+                // check refuses it); `fail`: each answered 500 once its
+                // container answered (a handover's answer lost after it packed)
+                let path = b.path.as_deref().filter(|p| p.starts_with('/')).ok_or_else(|| CellError::invalid("damage and fail name their bridge's path"))?;
+                let times = b.times.unwrap_or(1);
+                let method = if b.op == "damage" { "damagePort" } else { "failPort" };
+                self.call(method, &[JsValue::from_str(path), JsValue::from_f64(f64::from(times))]).await?;
+                Ok(json!({ "computer": id, "op": b.op, "path": path, "times": times }))
+            }
+            "fail-set" => {
+                // the next `times` sets of its move records to step `path` fail
+                let times = b.times.unwrap_or(1);
+                self.failing_sets.replace((b.path.clone().unwrap_or_default(), times));
+                Ok(json!({ "computer": id, "op": b.op, "times": times }))
+            }
+            "fail-read" => {
+                // the next `times` reads of its SimpleX move records marked
+                // moved fail, as a computer gone unavailable once its core
+                // stopped would (simplex_move.rs's failure handler, unable
+                // to read its mark); a move's first read, before its
+                // handover, reads as ever
+                let times = b.times.unwrap_or(1);
+                self.failing_reads.set(times);
+                Ok(json!({ "computer": id, "op": b.op, "times": times }))
+            }
             "always-on" => {
                 let on = b.on.ok_or_else(|| CellError::invalid("always-on names on: true or false"))?;
                 self.drive(Event::AlwaysOn { on }).await?;
@@ -3710,6 +4160,32 @@ impl ComputerCell {
                 v["stallUnhold"] = json!(self.meta(MetaKey::StallUnhold)?.is_some());
                 Ok(v)
             }
+            "stored" => {
+                let stored = match (b.on, b.ms) {
+                    // counted here, its row kept owed as after a send that failed (its alarm pauses)
+                    (Some(false), ms) => {
+                        let stored = self.count_stored(ms.map_or(0, i64::from), false).await?;
+                        self.stored_retry_ms.set(js::now_ms() + STORED_RETRY_MS);
+                        stored
+                    }
+                    // its alarm's to count and send, at once
+                    (Some(true), _) | (None, Some(_)) => {
+                        let mut stored = self.stored()?;
+                        // never under a count under way, which writes its own after it
+                        if let Some(ms) = b.ms.filter(|_| stored.owed_from_ms.is_none() && !self.counting.get()) {
+                            stored.at_ms = stored.at_ms.map(|at| at - i64::from(ms));
+                            self.set_meta(MetaKey::Stored, &stored.text())?;
+                        }
+                        self.stored_retry_ms.set(0);
+                        self.alarm_by(js::now_ms()).await?;
+                        stored
+                    }
+                    // the count as it stands, nothing moved
+                    (None, None) => self.stored()?,
+                };
+                let owed = stored.owed_batch(&id).map(|b| b.rows);
+                Ok(json!({ "computer": id, "atMs": stored.at_ms, "savesBytes": stored.saves_bytes, "diskBytes": stored.disk_bytes, "owed": owed }))
+            }
             // its disk's row (docs/computers.md, "A disk"), as stored
             "fpac" => {
                 let disk = self.disk()?;
@@ -3747,6 +4223,18 @@ impl ComputerCell {
             }
             // a head that will not open, its newest, the one it had kept as
             // the head before: asleep only, as a life's last post leaves it
+            // its disk's route refuses (503, as R2 down) for `ms` from its
+            // next stop's signal, at most `fpac::guest_flush_ms`'s bound: its
+            // final flush tried again until it lands (FIN-783)
+            // (`fpac-refuse-pages-at-stop`: only its gets of map pages, the
+            // loads its final checkpoint makes, FPAC v0.1.1 asking again)
+            op @ ("fpac-refuse-at-stop" | "fpac-refuse-pages-at-stop") => {
+                let max = fpac::guest_flush_ms(fpac::flush_kept_ms(self.rules().unsaved_max_ms));
+                let ms = b.ms.map(i64::from).filter(|ms| (1..=max).contains(ms)).ok_or_else(|| CellError::invalid(format!("{op} names its ms, 1 to {max}")))?;
+                let pages = op == "fpac-refuse-pages-at-stop";
+                self.set_meta(MetaKey::RefuseAtStop, &format!("{ms}{}", if pages { " pages" } else { "" }))?;
+                Ok(json!({ "computer": id, "refuseAtStop": ms, "pages": pages }))
+            }
             "fpac-head" => {
                 let line = b.head.as_deref().ok_or_else(|| CellError::invalid("fpac-head names a head"))?;
                 let head = fpac::Head::decode(line).ok_or_else(|| CellError::invalid("fpac-head's head is not one"))?;
@@ -3908,6 +4396,13 @@ impl ComputerCell {
                 self.wake(b.why).await?;
                 json_response(&self.view().await?)
             }
+            // its guest's import read its move's stage (`egress_api`): held
+            // while it runs, nothing otherwise (`Event::Worked`)
+            "computer/worked" => {
+                self.must(MetaKey::Id)?;
+                self.drive(Event::Worked).await?;
+                json_response(&json!({}))
+            }
             // its owner's seat, as the registry pushes it (registry/orgs.rs)
             "computer/always-on" => {
                 let b: AlwaysOnBody = body_json(&mut req).await?;
@@ -3921,6 +4416,13 @@ impl ComputerCell {
                 json_response(&self.view().await?)
             }
             // an operator's pin (orgs.rs); its owner's is `PUT …/image`
+            // the operators' SimpleX move of one of its agents (admin.rs
+            // `simplex_move`): its record, and its bridge's word on its link
+            "computer/simplex-moves" => {
+                let b: Value = body_json(&mut req).await?;
+                json_response(&self.simplex_record(&b).await?)
+            }
+            "computer/simplex-hand" => self.simplex_hand(req).await,
             "computer/pin" => {
                 let b: Pin = body_json(&mut req).await?;
                 json_response(&self.pin(&b.image).await?)
@@ -4609,10 +5111,12 @@ impl ComputerCell {
         for p in b.placeholders.iter().filter(|p| self.cfg.providers.named(&p.provider, p.connection).is_some()) {
             let provider = self.cfg.providers.named(&p.provider, p.connection).expect("a catalog's, filtered so");
             // someone else's ask uses the owner's paid tools when the place
-            // lends their credit, and their accounts and keys when it lends those
-            let lent = grants.lend.unwrap_or(Lend::OWNER);
-            if !(if provider.kind == Kind::Operator { lent.spend } else { lent.accounts }) {
-                return Err(CellError::new(ErrorCode::Forbidden, format!("{agent}'s owner hasn't lent it {} for someone else's ask here", if provider.kind == Kind::Operator { "their credit" } else { "their accounts and keys" })));
+            // lends their credit, and their accounts and keys when it lends
+            // those; else it asks them, on a card (owner_ask.rs)
+            let needs = if provider.kind == Kind::Operator { Lent::Spend } else { Lent::Accounts };
+            if let Some(ask) = permit::lend_asks(grants.lend.unwrap_or(Lend::OWNER), needs) {
+                let unasked = format!("{agent}'s owner hasn't lent it {} for someone else's ask here", if needs == Lent::Spend { "their credit" } else { "their accounts and keys" });
+                return Err(crate::owner_ask::refused(&self.env, agent, None, (&owner, true), crate::owner_ask::lend_card(ask), &unasked).await);
             }
             if !grants.may_use(&provider.name) {
                 let list = grants.connections.as_deref().unwrap_or_default();
@@ -4779,6 +5283,256 @@ impl ComputerCell {
 
     /// A request to one of its ports, from its owner (a session the router
     /// read from the cookie, or a signer it resolved).
+    /// The operators' SimpleX moves, by agent (`MetaKey::SimplexMoves`).
+    /// The record this object wrote; one that does not decode is
+    /// corruption, said so, never read as no moves (which would let a
+    /// computer start a core for a link its door runs).
+    fn simplex_moves(&self) -> CellResult<serde_json::Map<String, Value>> {
+        match self.meta(MetaKey::SimplexMoves)? {
+            None => Ok(serde_json::Map::new()),
+            Some(t) => crate::json_text::<serde_json::Map<String, Value>>(&t).map_err(|e| CellError::host(format!("its SimpleX move record does not decode: {e}"))),
+        }
+    }
+
+    fn set_simplex_moves(&self, moves: &serde_json::Map<String, Value>) -> CellResult<()> {
+        match moves.is_empty() {
+            true => self.exec("DELETE FROM meta WHERE key = ?", vec![MetaKey::SimplexMoves.key().into()]),
+            false => self.set_meta(MetaKey::SimplexMoves, &Value::Object(moves.clone()).to_string()),
+        }
+    }
+
+    /// A call to its bridge's SimpleX routes (images/bridge simplex/http.rs,
+    /// on its screen port), as the operators' move makes them, its answer
+    /// used only whole: each names its SHA-256 (`x-door-sha256`), a save's
+    /// its save's, which its door's bucket checks as it stores it (a
+    /// handover's, streamed on, never held here). None: damaged on its way
+    /// (FIN-775; Codex's round on f434be3bb), its bytes not what it names.
+    async fn simplex_call(&self, req: worker_sys::web_sys::Request) -> CellResult<Option<Response>> {
+        let out = self.call("port", &[JsValue::from_f64(f64::from(SIMPLEX_PORT)), JsValue::from(req), JsValue::from_f64(0.0)]).await?;
+        let resp: worker_sys::web_sys::Response = out.dyn_into().map_err(|_| CellError::host("the port answered no Response"))?;
+        let mut r = Response::from(resp);
+        if r.status_code() == 200 && r.headers().get("x-door-length")?.is_some() {
+            return Ok(Some(r));
+        }
+        let (status, headers) = (r.status_code(), r.headers().clone());
+        // an older image's bridge names none: no move begins on it
+        let named = headers.get("x-door-sha256")?.ok_or_else(|| CellError::new(ErrorCode::Conflict, "its bridge names no SHA-256 for its answers, as an older image's: restart its computer onto this release's image"))?;
+        let bytes = r.bytes().await?;
+        if named != hex::encode(Sha256::digest(&bytes)) {
+            return Ok(None);
+        }
+        Ok(Some(Response::from_bytes(bytes)?.with_status(status).with_headers(headers)))
+    }
+
+    /// One agent's SimpleX move record (`op`): `read` (it, whether its
+    /// computer is awake, and its bridge's word on its link then), `set`
+    /// (its connector, door, step and chat, as its move goes on; never its
+    /// mark, which only its handover and way back set), or `forget` (done
+    /// or gone back; never one still marked moved). A `set` names the step
+    /// it moves on from (`from`, "" for none: a `go` claiming it), and is
+    /// refused when the record stands elsewhere: two `go`s at once never
+    /// both act on one step (two connectors made, two cores of one link).
+    /// Whether the `fail-set` lever fails this set (to `step`), counted.
+    fn failing_set(&self, step: &Value) -> bool {
+        let mut f = self.failing_sets.borrow_mut();
+        let fails = f.1 > 0 && *step == f.0.as_str();
+        f.1 -= u32::from(fails);
+        fails
+    }
+
+    async fn simplex_record(&self, b: &Value) -> CellResult<Value> {
+        let agent = b["agent"].as_str().filter(|a| fragment_proto::valid_fragment_name(a)).ok_or_else(|| CellError::invalid("name its agent"))?;
+        if self.rows("SELECT 1 FROM agents WHERE fragment = ?", vec![agent.into()])?.is_empty() {
+            return Err(CellError::new(ErrorCode::NotFound, format!("{agent} is not on this computer")));
+        }
+        let mut moves = self.simplex_moves()?;
+        match b["op"].as_str().unwrap_or("") {
+            "read" if self.failing_reads.get() > 0 && moves.get(agent).is_some_and(|r| r["moved"] == true) => {
+                self.failing_reads.set(self.failing_reads.get() - 1);
+                Err(CellError::host("the test lever's failed read"))
+            }
+            "read" => {
+                // whether it is awake and always on, its own word (its
+                // bridge's view of always-on is read a minute late)
+                let life = self.lifecycle()?;
+                let awake = matches!(life.phase, Phase::Awake { .. });
+                let mut link = Value::Null;
+                if awake {
+                    let asked = worker_sys::web_sys::Request::new_with_str(&format!("http://computer/simplex/state?agent={agent}")).map_err(|_| CellError::host("a request"))?;
+                    // its bridge still starting answers nothing yet: said so;
+                    // one damaged on its way says so too, read as nothing
+                    link = match self.simplex_call(asked).await {
+                        Ok(Some(mut r)) => json!({ "status": r.status_code(), "said": r.read_json::<Value>().await.unwrap_or(Value::Null) }),
+                        Ok(None) => json!({ "status": 0, "said": "its answer came damaged on its way: ask again" }),
+                        Err(e) => json!({ "status": 0, "said": e.message }),
+                    };
+                }
+                Ok(json!({ "record": moves.get(agent), "awake": awake, "alwaysOn": life.always_on(), "link": link }))
+            }
+            "set" if self.failing_set(&b["record"]["step"]) => Err(CellError::host("the test lever's failed set")),
+            "set" => {
+                let from = b["from"].as_str().ok_or_else(|| CellError::invalid("a set names the step it moves on from (from)"))?;
+                let at = moves.get(agent).map(|r| r["step"].as_str().unwrap_or("").to_string());
+                if at.as_deref().unwrap_or("") != from || (at.is_some() && from.is_empty()) {
+                    return Err(CellError::new(ErrorCode::Conflict, format!("{agent}'s SimpleX move is at {:?}, not {from:?}: {MOVED_ON}; ask again", at.unwrap_or_default())));
+                }
+                // a `go`'s own claim, when it names one: another's claim
+                // (this one let go by a `back`, then claimed again) is not it
+                if let Some(claim) = b["claim"].as_str() {
+                    if moves.get(agent).is_some_and(|r| r["claim"].as_str() != Some(claim)) {
+                        return Err(CellError::new(ErrorCode::Conflict, format!("{agent}'s SimpleX move is another `go`'s now: this one stops")));
+                    }
+                }
+                let rec = moves.entry(agent.to_string()).or_insert_with(|| json!({ "moved": false }));
+                for k in ["connector", "door", "step", "chat", "staged", "claim"] {
+                    if let Some(v) = b["record"].get(k).filter(|v| v.is_string() || v.is_boolean()) {
+                        rec[k] = v.clone();
+                    }
+                }
+                let rec = rec.clone();
+                self.set_simplex_moves(&moves)?;
+                Ok(rec)
+            }
+            "forget" => {
+                if moves.get(agent).is_some_and(|r| r["moved"] == true) {
+                    return Err(CellError::new(ErrorCode::Conflict, format!("{agent}'s SimpleX is marked moved: its way back first")));
+                }
+                moves.remove(agent);
+                self.set_simplex_moves(&moves)?;
+                Ok(json!({ "forgot": agent }))
+            }
+            op => Err(CellError::invalid(format!("no op {op:?}: read, set or forget"))),
+        }
+    }
+
+    /// An operator's SimpleX move of an agent (`x-door-agent`) at its
+    /// bridge, its computer awake (asleep, it is woken, and asked again):
+    /// its handover (`x-door-act: handover`), marked moved before its
+    /// bridge is asked, so no start after this one runs its core; its
+    /// ticket kept, so an answer lost is asked again with the same one,
+    /// which its bridge answers with the same save. Or its way back
+    /// (`back`): its door's newest save the
+    /// body (`x-door-behind` passed on), marked moved no more once its
+    /// bridge placed it. Its bridge's answer is passed on as it came; a
+    /// handover it refused at its first ask (a 4xx but `moved`: it changed
+    /// nothing) is marked moved no more, a retried one's never
+    /// (`fragment_core::door::handover_refusal_unmarks`).
+    async fn simplex_hand(&self, req: Request) -> CellResult<Response> {
+        let header = |k: &str| req.headers().get(k).ok().flatten().unwrap_or_default();
+        let (act, agent, behind) = (header("x-door-act"), header("x-door-agent"), header("x-door-behind"));
+        if !matches!(self.lifecycle()?.phase, Phase::Awake { .. }) {
+            self.wake(Wake::Tab).await?;
+            return Err(CellError::new(ErrorCode::Conflict, "its computer is waking: ask again in a moment").retry_after(PORT_RETRY_MS));
+        }
+        let rec = self.simplex_moves()?.get(&agent).cloned().ok_or_else(|| CellError::new(ErrorCode::Conflict, format!("no SimpleX move of {agent:?} begun here")))?;
+        let computer = self.must(MetaKey::Id)?;
+        let handover = match act.as_str() {
+            "handover" => true,
+            "back" => false,
+            _ => return Err(CellError::invalid("x-door-act: handover or back")),
+        };
+        // asked again with the ticket it was given (its first ask's answer
+        // lost, or its save damaged on its way)
+        let retried = handover && rec["moved"] == true && rec["ticket"].is_object();
+        let ticket = match rec["ticket"].clone() {
+            t if retried => t,
+            _ => crate::fragment::ask(&self.env, &agent, "computer/simplex-move", &json!({ "computer": computer, "act": act })).await?,
+        };
+        // a handover marked before its bridge is asked; a way back unmarked
+        // only once its bridge placed its door's save (until then a retry
+        // is the way back again, never a connector deleted beside a link
+        // still moved)
+        if handover {
+            // its record as it stands after that wait, looked at and marked
+            // with nothing awaited between: a `back` that let the move go
+            // meanwhile leaves no move to mark, so no core is stopped for
+            // none (Codex's round on 8cacd32d1)
+            if self.simplex_moves()?.get(&agent).map(|r| r["step"].clone()) != Some(json!("made")) {
+                return Err(CellError::new(ErrorCode::Conflict, format!("{agent}'s SimpleX move was let go, or went on, as its handover began: nothing handed over")));
+            }
+            self.simplex_move_update(&agent, |r| {
+                r["moved"] = json!(true);
+                r["ticket"] = ticket.clone();
+            })?;
+            // a snapshot from before its link moved is let go (it is only a
+            // cache): a start from it could boot an image whose bridge knows
+            // no move, its old core beside its door's (Codex's round on f434be3bb)
+            self.update_saves(|s| s.snapshot_failed())?;
+        }
+        let headers = worker_sys::web_sys::Headers::new().map_err(|_| CellError::host("headers"))?;
+        let init = worker_sys::web_sys::RequestInit::new();
+        init.set_method("POST");
+        if handover {
+            headers.set("content-type", "application/json").map_err(|_| CellError::host("a header"))?;
+            init.set_body(&JsValue::from_str(&ticket.to_string()));
+        } else {
+            headers.set("x-door-ticket", &ticket.to_string()).map_err(|_| CellError::host("a header"))?;
+            headers.set("x-door-behind", if behind == "1" { "1" } else { "0" }).map_err(|_| CellError::host("a header"))?;
+            // its SHA-256, the door's, which the bridge checks before it
+            // places it (a copy damaged on its way, seen once on Cloudflare,
+            // is refused and asked for again); streamed, never held whole
+            // here (a save may be 64 MiB, past what an isolate holds twice)
+            if let Some(sha) = req.headers().get("x-door-sha256")?.filter(|s| s.len() == 64) {
+                headers.set("x-door-sha256", &sha).map_err(|_| CellError::host("a header"))?;
+            }
+            if let Some(body) = req.inner().body() {
+                init.set_body(&body);
+            }
+        }
+        init.set_headers(&headers);
+        let path = if handover { "handover" } else { "back" };
+        let asked = worker_sys::web_sys::Request::new_with_str_and_init(&format!("http://computer/simplex/{path}?agent={agent}"), &init).map_err(|_| CellError::host("a request"))?;
+        // its answer damaged on its way: nothing marked or unmarked here (it
+        // may have placed its save, or refused), asked again as damaged, as
+        // its bridge's own refusal of a damaged save is
+        let Some(mut answer) = self.simplex_call(asked).await? else {
+            return Ok(json_response(&json!({ "error": "damaged", "message": "its bridge's answer came damaged on its way (FIN-775): ask again" }))?.with_status(422));
+        };
+        let status = answer.status_code();
+        let unmark = |r: &mut Value| {
+            r["moved"] = json!(false);
+            r["ticket"] = Value::Null;
+        };
+        // its bridge's link not moved: placed by a way back whose answer
+        // was lost before this one, or never handed over; either way its
+        // computer runs it, so the mark goes (a retry is never stuck)
+        let not_moved = !handover && status == 409 && {
+            let said: Value = answer.read_json().await.unwrap_or(Value::Null);
+            let not = said["error"] == "not_moved";
+            answer = json_response(&said)?.with_status(status);
+            not
+        };
+        if !handover && (status == 200 || not_moved) {
+            self.simplex_move_update(&agent, unmark)?;
+            if not_moved {
+                return json_response(&json!({ "back": "already" }));
+            }
+        } else if handover && status == 200 {
+            if let Some(chat) = answer.headers().get("x-simplex-chat")?.filter(|c| fragment_proto::valid_fragment_name(c)) {
+                self.simplex_move_update(&agent, |r| r["chat"] = json!(chat))?;
+            }
+        } else if handover && (400..500).contains(&status) {
+            let said: Value = answer.read_json().await.unwrap_or(Value::Null);
+            if fragment_core::door::handover_refusal_unmarks(said["error"].as_str().unwrap_or(""), retried) {
+                self.simplex_move_update(&agent, unmark)?;
+            }
+            return Ok(json_response(&said)?.with_status(status));
+        }
+        Ok(answer)
+    }
+
+    /// One agent's move record changed as it stands now: read again with
+    /// nothing awaited before its write, so another agent's move written
+    /// meanwhile (its own request's turn) is never put back as it was.
+    fn simplex_move_update(&self, agent: &str, change: impl FnOnce(&mut Value)) -> CellResult<()> {
+        let mut moves = self.simplex_moves()?;
+        if let Some(rec) = moves.get_mut(agent) {
+            change(rec);
+            self.set_simplex_moves(&moves)?;
+        }
+        Ok(())
+    }
+
     async fn port(&self, req: Request) -> CellResult<Response> {
         let owner = self.must(MetaKey::Owner)?;
         let who = match (req.headers().get(SESSION_HEADER)?, req.headers().get(SIGNER_HEADER)?) {
@@ -5326,6 +6080,19 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
     }
     let out = Request::new_with_init(&target, &init)?;
     let mut answered = crate::route(out, env, ctx).await?;
+    // a read of its move's stage that was its import's word, a minute apart
+    // at most (the platform's own route says so; no app's can): its
+    // computer held while it runs (`Event::Worked`), so a copy left running
+    // after its agent's turn ended isn't cut by a sleep (FIN-868;
+    // docs/migrations.md). Each said in a line: a stalled move's computer
+    // shows whether it was held. A hold that fails costs the read nothing:
+    // the import's next word holds it.
+    if path.starts_with("/api/migrations/stages/") && answered.headers().has(crate::migrations::HEARD)? {
+        match ask(env, computer, "computer/worked", &json!({})).await {
+            Ok(_) => console_log!("{}", json!({ "computer": computer, "import": "held" })),
+            Err(e) => console_error!("{}", json!({ "computer": computer, "import": "hold failed", "error": e.message })),
+        }
+    }
     if let Some(api) = fragment_core::codestorage::guest_api(&cfg.codestorage().api).filter(|_| storage_token && answered.status_code() == 200) {
         let mut token: fragment_proto::StorageToken = answered.read_json().await?;
         token.api = api;
@@ -5498,7 +6265,8 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str)
         // it goes, over https
         let vaulted: Vec<&Placeholder> = found.iter().filter(|p| vault_s(cfg, p)).collect();
         if !vaulted.is_empty() && answer["accounts"] == false {
-            return Err(CellError::new(ErrorCode::Forbidden, format!("{agent}'s owner hasn't lent it their accounts and keys for someone else's ask here")));
+            let unasked = format!("{agent}'s owner hasn't lent it their accounts and keys for someone else's ask here");
+            return Err(crate::owner_ask::refused(env, &agent, None, (&owner, true), crate::owner_ask::lend_card(permit::Ask::Lend(Lent::Accounts)), &unasked).await);
         }
         if !vaulted.is_empty() {
             let ask = crate::vault::FillAsk {

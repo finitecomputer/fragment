@@ -33,6 +33,18 @@ pub const SLEEP_DEADLINE_MS: i64 = 6 * 60_000;
 pub const STOP_LOOK_MS: i64 = 60_000;
 /// Awake time is metered at least this often.
 pub const METER_EVERY_MS: i64 = 5 * 60_000;
+/// What a computer keeps in the platform's bucket (its saves, its disk) is
+/// counted this often, asleep or awake (`Stored`): daily, as a fragment's
+/// storage is.
+pub const STORED_EVERY_MS: i64 = 24 * 3_600_000;
+/// A count of what it keeps, its listing and its row's send (a task of its
+/// own, beside its alarm), ends within this, or is given up and tried again.
+pub const STORED_PASS_MS: i64 = 30_000;
+/// Its disk's listing gives up this long into a pass, leaving the pass the
+/// rest for its row's send: a disk not listed whole by then is not counted
+/// this time.
+pub const STORED_LIST_MS: i64 = 20_000;
+const _: () = assert!(STORED_LIST_MS < STORED_PASS_MS && STORED_PASS_MS < STORED_EVERY_MS, "a listing fits its pass, and a pass its day");
 /// A running computer is heard from at least every `METER_EVERY_MS` (its
 /// alarm), or each step of a save (`SAVE_DEADLINE_MS`), behind whose run
 /// that alarm can wait (the cell's `ALARM_WALL_MS`). An event that comes
@@ -84,15 +96,18 @@ pub const HOLD_DEADLINE_MS: i64 = 90_000;
 /// A disk's sleep (docs/computers.md, "A disk") holds as long as this, at
 /// most, for its disk to ship what it holds before its stop (fpac's
 /// unshipped writes, read from `fpac status`): a wake meanwhile cancels the
-/// sleep, as during any hold. Past it the stop begins anyway, and the
-/// guest's final flush sends the rest.
+/// sleep, as during any hold. One that does not drain keeps it awake and
+/// tries again, as a failed save's sleep does; once drained, the stop, whose
+/// final flush sends what was written since (`fpac::flush_kept`).
 pub const DISK_DRAIN_MS: i64 = 45_000;
 /// A disk's stop waits this long, at most, for its guest to exit after
 /// SIGTERM: its final flush ships what is left, up to FPAC's 4 GiB
 /// unshipped budget, about 85 s at the 50 MB/s a Cloudflare container
 /// ships (Paul, 2026-11-20: after a burst a sleep may take as long as
-/// shipping that takes). Our images bound their flush under it
-/// (images/hermes/boot: `DISK_FLUSH_MS`).
+/// shipping that takes). One still flushing past it (R2 unreachable: FPAC
+/// tries again) keeps its container, its stop looked at again, within the
+/// unsaved bound (`fpac::flush_kept`); its guest waits longer still
+/// (`fpac::guest_flush_ms`, `FRAGMENT_DISK_FLUSH_MS`).
 pub const DISK_EXIT_WAIT_MS: i64 = 150_000;
 /// A disk's start waits this long, at most, for its guest's first read of
 /// its view, which its boot makes once `/data` is mounted (its open, its
