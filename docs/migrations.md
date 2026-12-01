@@ -304,32 +304,30 @@ stage alone (404 for another attempt's), and only while the move is
 
 An import's copies run in the background, and can outlive the turn that
 began them: an agent replies before they end (FIN-868; asking it not to,
-FIN-701, did not hold). A computer that sleeps would cut them, and
-nothing would bring the agent back. So the move sees its import through,
-whatever its person's seat:
+FIN-701, did not hold). Nothing then brings the agent back, and a
+computer that sleeps cuts the copy: it runs on the platform, so the
+computer looks idle. So the move sees its import through, whatever its
+person's seat, from its reads of its stage (a range of its zip, a copy):
 
-- **Its computer stays awake.** Each routine the move sends holds the
-  agent's computer awake until the import's day ends (`DONE_MS` after
-  it began: `Move::import_until`), as the agent's fragment appends it
-  (runs_on.rs `import_hold`; the lifecycle's `Event::Importing`). The
-  computer keeps each agent's hold apart, as it runs several. The
-  agent's `done` lets go of its own (the router, after the object takes
-  it), and the computer sleeps as its seat says again; a routine still on
-  its way as the import ended lets go again after it lands. A move held,
-  or ended by staff, lets go at that day's end, as does a let-go that
-  failed. Its awake time is metered as any (a comped `seat`'s, against
-  what it includes). Its owner's Sleep lets every hold go, until the next
-  routine.
-- **A quiet import is asked again.** Every read of the stage (its open,
-  a range of its zip, a copy) is the import's word, kept a minute apart
-  at most (`progress_ms`, `HEARD_EVERY_MS`). An opened import whose
-  stage its agent has not read for an hour (`QUIET_MS`) gets its routine
-  again, under a key of its own, each quiet hour of its day: an agent
-  whose copy ended, or stopped on an error that passes, goes on from its
-  `progress.md`, and every step of the skill is safe to run twice. At its
-  day's end it is held, as before. Migrations step 8 gave the imports in
-  flight as it deployed this deadline, and makes the release forward
-  only: the one before would find such a row due and change nothing.
+- **Each read keeps its computer awake.** A read is the import's word,
+  kept a minute apart at most (`progress_ms`, `HEARD_EVERY_MS`). The
+  read that is kept says so to the agent's egress, which holds its own
+  computer awake as a record does, `IDLE_MS` (computer.rs `egress_api`,
+  `HEARD`). So a computer stays up while its import reads, and sleeps
+  as its seat says once it stops. Holds only lengthen, so several
+  agents on one computer each keep it. Its awake time is metered as any.
+- **A quiet import is asked again.** An opened import whose stage its
+  agent has not read for an hour (`QUIET_MS`, from its last read or
+  routine: `Move::quiet_at`) gets its routine again, under a key of its
+  own, each quiet hour of its day. An agent whose copy ended, or stopped
+  on an error that passes, goes on from its `progress.md`, and every
+  step of the skill is safe to run twice. At its day's end it is held,
+  as before.
+
+Neither is stored as a deadline: `deadline_ms` keeps the meaning the
+release before gave it, and the supervisor finds quiet imports from
+their rows (`QUIET_AT_SQL`). A rollback reads every row as it did, and
+only loses both.
 
 ### The stage
 
@@ -451,7 +449,7 @@ waits for it and fewer than 8 archive.
 | asked → staging | the mover's `stopped` | 1 hour | held, `mover_down` |
 | staging → importing | the mover's `staged` | 30 minutes without progress; 12 hours in all | attempt + 1, up to 3, then held `stage_failed` |
 | importing (not opened) | the agent's `open` | 2 hours after the routine | the routine once more, then held `not_opened` |
-| importing (opened), quiet | the agent's reads of its stage | an hour after the last (`QUIET_MS`) | its routine again, each quiet hour of its day ("Kept awake while it imports") |
+| importing (opened), quiet | the agent's reads of its stage | an hour after the last, or its routine (`QUIET_MS`) | its routine again, each quiet hour of its day ("Kept awake while it imports") |
 | importing → retiring, waiting | the agent's `done ok` | 24 hours | held, `import_timed_out` |
 | retiring, waiting → retiring | staff's `retire` (its command then) | none: it waits for staff | nothing |
 | retiring → moved | the mover's `retired` | 24 hours from staff's `retire` | held, `retire_timed_out` |

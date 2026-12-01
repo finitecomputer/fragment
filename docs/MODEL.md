@@ -207,8 +207,7 @@ release was deployed (`release::DEPLOYED`), which no release reads now
   it does not know reads as written, and a trigger kind it does not know
   starts nothing. A value an older release cannot read makes its release
   forward only, by a schema step (Fragment step 6, FIN-328; Migrations
-  step 7, a move waiting for staff; Migrations step 8, an import's quiet
-  deadline, FIN-868; Fragment step 9, an inbox's JSON
+  step 7, a move waiting for staff; Fragment step 9, an inbox's JSON
   `inbox_secret`, FIN-508; Computer step 5, an agent's grants taken by
   its fragment, #1309).
 

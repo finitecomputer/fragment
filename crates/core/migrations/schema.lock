@@ -65,7 +65,6 @@ step Migrations 4 people_by_person 87d4690491d35ee6
 step Migrations 5 people_comped edd3cbbee6194f4f
 step Migrations 6 withdrawn_why 4d666c2bbef4f282
 step Migrations 7 waiting_forward_only 18ed5cf065932299
-step Migrations 8 import_quiet 63e5ad5ce72ebd9b
 
 Fragment table asks: CREATE TABLE asks ( agent TEXT NOT NULL, channel TEXT NOT NULL, seq INTEGER NOT NULL, asker TEXT NOT NULL, proven INTEGER NOT NULL, at INTEGER NOT NULL, turn TEXT, until INTEGER, carried TEXT, PRIMARY KEY (agent, channel, seq))
 Fragment index asks_turn: CREATE INDEX asks_turn ON asks (agent, turn) WHERE turn IS NOT NULL

@@ -1092,9 +1092,8 @@ unfinished design, not debt.
   notices owner, the sign-in call (`signin.rs`), `Source::Stage` and
   `fragment stage` in the CLI, the `finite-computer` layout and profile
   of the `import-agent-home` skill, the vault's `nostr_nsec`
-  purpose, and an import's hold on its computer (FIN-868: the
-  lifecycle's `Event::Importing`, `computer/importing`, the agent
-  fragment's `ImportHold`). finite-mono carries `finite-mover`, `finite-mover-host`,
+  purpose, and the egress's hold on a stage read (`HEARD`, FIN-868).
+  finite-mono carries `finite-mover`, `finite-mover-host`,
   their keys, its database role, Core's `moved` column and two CLI
   subcommands.
 - **Risk:** Wasm while it lives; one more global object asked by
@@ -1116,8 +1115,6 @@ unfinished design, not debt.
   6. Remove `finite-chat-archive/1` once phase 0 ends.
   7. Remove the vault's `nostr_nsec` purpose and what it holds, and the
      Vault's `receipts` table (a step that drops it) with `vault/handoff`.
-     Remove the import's hold on a computer (its lifecycle field stays
-     readable: a stored one reads as none).
   8. Delete the `STAGE` bucket (Paul).
   9. Remove the SPECIAL-CASE-INVENTORY row and this entry.
   10. In finite-mono: the mover, the host reader, the database role and

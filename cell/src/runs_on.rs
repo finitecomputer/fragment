@@ -599,8 +599,7 @@ impl FragmentCell {
     }
 
     /// The finite.computer move's routine (`Routine`), with no chat,
-    /// as a join's notice is, then its computer held awake for the import
-    /// (`import_hold`); nothing when it declares no postable `tasks`.
+    /// as a join's notice is; nothing when it declares no postable `tasks`.
     pub(crate) async fn move_routine(&self, r: Routine) -> CellResult<()> {
         if self.declared_channel(TASKS)?.is_none_or(|d| d.post.is_none()) {
             return Ok(());
@@ -609,18 +608,7 @@ impl FragmentCell {
         // its owner's ask: they said yes to the move's offer
         let owner = self.must(MetaKey::Owner)?;
         self.append_own(TASKS, &routine, &r.key, Some(&owner)).await?;
-        self.import_hold(r.until).await
-    }
-
-    /// The move's import holds the computer this agent runs on awake until
-    /// `until`, or lets go (0) as it ends (docs/migrations.md, "Kept awake
-    /// while it imports"): its copy outlives the turn that began it, and a
-    /// sleep would cut it (FIN-868). An agent that runs on none holds
-    /// nothing. The same hold again is the same; its computer keeps each
-    /// agent's apart.
-    pub(crate) async fn import_hold(&self, until: i64) -> CellResult<()> {
-        let Some(computer) = self.meta(MetaKey::Computer)? else { return Ok(()) };
-        crate::computer::ask(&self.env, &computer, "computer/importing", &json!({ "agent": self.name()?, "until": until })).await.map(drop)
+        Ok(())
     }
 
     /// Its agent was added to a fragment (`AgentJoined`, from that

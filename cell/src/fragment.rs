@@ -1190,7 +1190,6 @@ impl FragmentCell {
             calls::Acked::PATH => reply::<calls::Acked>(self.meter_acked(&decode(body)?).await),
             Whose::PATH => reply::<Whose>(self.whose(&decode::<Whose>(body)?.principal)),
             Routine::PATH => reply::<Routine>(self.move_routine(decode(body)?).await),
-            calls::ImportHold::PATH => reply::<calls::ImportHold>(self.import_hold(decode::<calls::ImportHold>(body)?.until).await),
             JobAdvance::PATH => reply::<JobAdvance>(self.job_advance(decode(body)?).await),
             JobEffect::PATH => reply::<JobEffect>(self.job_effect(decode(body)?).await),
             JobFinish::PATH => reply::<JobFinish>(self.job_finish(decode(body)?)),

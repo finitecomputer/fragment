@@ -806,16 +806,6 @@ struct AlwaysOnBody {
     on: bool,
 }
 
-/// `computer/importing`'s body: a move's import into its agent fragment
-/// `agent` holds it awake until `until` (Unix ms; 0 lets go).
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ImportingBody {
-    agent: String,
-    until: i64,
-}
-const _: () = assert!(fragment_core::computer::IMPORTS_MAX as u64 == AGENTS_MAX, "an import holds it for each agent it runs");
-
 /// `computer/unassign`'s body: the agent fragment it runs no more, and,
 /// from that fragment's ended life (ended.rs), its agent: only that life's
 /// row goes, never one a life made again under the name was assigned.
@@ -3916,7 +3906,6 @@ impl ComputerCell {
                 // test waits for its bridge to take a lever's read so)
                 v["heard"] = json!(self.heard_ms.get());
                 v["heldUntil"] = json!(life.held_until_ms());
-                v["imports"] = Value::Object(life.imports().iter().map(|(agent, until)| (agent.clone(), json!(until))).collect());
                 v["phase"] = json!(life.phase);
                 v["failures"] = json!(life.failures());
                 // a container runs for this object, whichever start's
@@ -4150,16 +4139,6 @@ impl ComputerCell {
                     self.tell_owner().await;
                 }
                 json_response(&self.view().await?)
-            }
-            // a move's import into one of its agents, from that agent's
-            // fragment (runs_on.rs `import_hold`)
-            "computer/importing" => {
-                let b: ImportingBody = body_json(&mut req).await?;
-                self.must(MetaKey::Id)?;
-                if let Some(why) = self.drive(Event::Importing { agent: b.agent, until_ms: b.until }).await? {
-                    return Err(CellError::new(ErrorCode::Conflict, why));
-                }
-                json_response(&json!({}))
             }
             // an operator's pin (orgs.rs); its owner's is `PUT …/image`
             // the operators' SimpleX move of one of its agents (admin.rs
@@ -5826,6 +5805,18 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
     }
     let out = Request::new_with_init(&target, &init)?;
     let mut answered = crate::route(out, env, ctx).await?;
+    // a read of its move's stage that was its import's word, a minute apart
+    // at most (the platform's own route says so; no app's can): held awake
+    // as a record holds it, so a copy left running after its agent's turn
+    // ended isn't cut by a sleep (FIN-868; docs/migrations.md). Each said in
+    // a line: a stalled move's computer shows whether it was held. A hold
+    // that fails costs the read nothing: the import's next word holds it.
+    if path.starts_with("/api/migrations/stages/") && answered.headers().has(crate::migrations::HEARD)? {
+        match ask(env, computer, "computer/wake", &json!({ "why": "record" })).await {
+            Ok(_) => console_log!("{}", json!({ "computer": computer, "import": "held" })),
+            Err(e) => console_error!("{}", json!({ "computer": computer, "import": "hold failed", "error": e.message })),
+        }
+    }
     if let Some(api) = fragment_core::codestorage::guest_api(&cfg.codestorage().api).filter(|_| storage_token && answered.status_code() == 200) {
         let mut token: fragment_proto::StorageToken = answered.read_json().await?;
         token.api = api;

@@ -45,7 +45,7 @@ use worker::*;
 
 use crate::config::Config;
 use crate::error::{CellError, CellResult};
-use crate::fragment::calls::{ImportHold, Routine};
+use crate::fragment::calls::Routine;
 use crate::js;
 
 /// The one object's name.
@@ -82,6 +82,11 @@ const PICTURE_MAX_BYTES: usize = 1024 * 1024;
 const PICTURE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/gif"];
 /// A person's notices when the move has none for them.
 const NO_NOTICES: &[u8] = br#"{"notices":[]}"#;
+/// On a read of a stage the move took as its import's word (a minute apart
+/// at most: `machine::heard`): the agent's egress holds its computer awake
+/// as a record does (computer.rs `egress_api`), so a copy left running
+/// after its turn ended isn't cut by a sleep (FIN-868).
+pub(crate) const HEARD: &str = "x-fragment-import-heard";
 
 /// A move's columns (`fragment_core::migrations::COLUMNS`), as SQL names
 /// and binds them, and the queries built of them: whole at compile time.
@@ -391,21 +396,12 @@ fn stage_route<'a>(mut req: Request, env: &'a Env, cfg: &'a Config, url: &'a Url
         match (req.method(), op) {
             (Method::Post, "open") => pass(env, format!("open/{stage}/{agent}"), String::new()).await,
             (Method::Get, "zip") => {
-                let key = text(ask(env, format!("readable/{stage}/{agent}"), String::new()).await?)?;
+                let (key, heard) = readable(env, stage, &agent).await?;
                 let range = req.headers().get("range")?;
                 let zip = js::blob_get(env, STAGE, &key, range.as_deref()).await?.ok_or_else(|| CellError::host(format!("stage {stage} imports, and its zip is gone")))?;
-                crate::blobs::ranged(zip, "application/zip", None)
+                heard_said(crate::blobs::ranged(zip, "application/zip", None)?, heard)
             }
-            (Method::Post, "done") => {
-                let answer = pass(env, format!("done/{stage}/{agent}"), text(bytes)?).await?;
-                // its import ended: its computer sleeps as its seat says again
-                // (FIN-868). A let-go that fails leaves the hold to its own
-                // end, the import's day: the import is done either way.
-                if let Err(e) = let_go(env, &agent).await {
-                    console_error!("migrations.let-go-failed: {stage}: {}", e.message);
-                }
-                Ok(answer)
-            }
+            (Method::Post, "done") => pass(env, format!("done/{stage}/{agent}"), text(bytes)?).await,
             _ => Err(crate::no_route(url.path())),
         }
     })
@@ -433,7 +429,7 @@ fn copy<'a>(env: &'a Env, cfg: &'a Config, url: &'a Url, stage: &'a str, who: cr
         if len > most {
             return Err(CellError::too_large("a copy", len as usize, most as usize));
         }
-        let key = text(ask(env, format!("readable/{stage}/{}", who.identity.id), String::new()).await?)?;
+        let (key, heard) = readable(env, stage, &who.identity.id).await?;
         let gone = || CellError::host(format!("stage {stage} imports, and its zip is gone"));
         let size = js::object_size(env, STAGE, &key).await?.ok_or_else(gone)?;
         let end = offset.checked_add(len).filter(|e| *e <= size).ok_or_else(|| CellError::invalid(format!("bytes {offset} to {offset}+{len} are past the zip's {size}")))?;
@@ -446,8 +442,28 @@ fn copy<'a>(env: &'a Env, cfg: &'a Config, url: &'a Url, stage: &'a str, who: cr
             return Ok(stored);
         }
         // `StageCopied`, its hash 64 hex
-        crate::json_passed(format!("{{\"sha256\":\"{sha}\",\"bytes\":{len},\"crc32\":{crc}}}").into_bytes())
+        heard_said(crate::json_passed(format!("{{\"sha256\":\"{sha}\",\"bytes\":{len},\"crc32\":{crc}}}").into_bytes())?, heard)
     })
+}
+
+/// Whether `agent` may read `stage` now (else the object's refusal): its
+/// zip's key, and whether this read is its import's word (`HEARD`).
+fn readable<'a>(env: &'a Env, stage: &'a str, agent: &'a str) -> Waits<'a, (String, bool)> {
+    Box::pin(async move {
+        let at = text(ask(env, format!("readable/{stage}/{agent}"), String::new()).await?)?;
+        Ok(match at.split_once('\n') {
+            Some((key, _)) => (key.to_string(), true),
+            None => (at, false),
+        })
+    })
+}
+
+/// A stage read's answer, saying it was its import's word (`HEARD`).
+fn heard_said(mut r: Response, heard: bool) -> CellResult<Response> {
+    if heard {
+        r.headers_mut().set(HEARD, "1")?;
+    }
+    Ok(r)
 }
 
 /// The mover's hand-off of an old agent's secrets (F11): the object says
@@ -499,16 +515,6 @@ fn agent_fragment<'a>(env: &'a Env, agent: &'a str) -> Waits<'a, String> {
     })
 }
 
-
-/// The move's hold on `agent`'s computer let go, as its import ended
-/// (runs_on.rs `import_hold`).
-#[inline(never)]
-fn let_go<'a>(env: &'a Env, agent: &'a str) -> Waits<'a, ()> {
-    Box::pin(async move {
-        let fragment = agent_fragment(env, agent).await?;
-        crate::fragment::call(env, &fragment, &ImportHold { until: 0 }).await
-    })
-}
 
 /// One part of a stage's zip: the object says whether the mover may upload
 /// this stage now, and where (its upload made here once, the first part's);
@@ -786,8 +792,8 @@ impl DurableObject for MigrationsCell {
         }
         if let Some(probed) = crate::routed::probed(&req, &self.schema)? {
             // a deploy's probe, the first to open it on new code: its alarm
-            // from its deadlines as its steps left them (step 8 moves an
-            // import's sooner: Codex, FIN-868)
+            // as this code arms it (an import quiet as it deploys is asked
+            // again with no other call: FIN-868)
             if self.schema.ready().is_ok() {
                 if let Err(e) = self.arm() {
                     console_error!("migrations.arm-failed: {}", e.message);
@@ -947,20 +953,23 @@ impl MigrationsCell {
             // by `of_stage`) and the manifest as its complete read it whole,
             // JSON as it was written: set in place, read again by no one here
             ("open", [stage, agent]) => {
-                let (m, now) = (self.of_stage(stage)?, self.now()?);
-                if let Some(s) = machine::open(&m, agent, stage, now).map_err(refused)? {
-                    self.commit(vec![s], now)?;
+                let m = self.of_stage(stage)?;
+                if let Some(s) = machine::open(&m, agent, stage).map_err(refused)? {
+                    self.commit(vec![s], self.now()?)?;
                 }
                 let manifest = parts.rows("SELECT manifest FROM uploads WHERE stage = ?", vec![text_value(stage)])?.first().and_then(|r| r["manifest"].as_str().map(str::to_string)).ok_or_else(|| CellError::host(format!("stage {stage} imports, and its manifest is gone")))?;
                 crate::json_passed(format!("{{\"stage\":\"{stage}\",\"manifest\":{manifest}}}").into_bytes())
             }
-            // each read its import's word, so a quiet one is asked again (FIN-868)
+            // its key; and, a line after, that the read is its import's word
+            // (FIN-868: a quiet import is asked again, and its computer held)
             ("readable", [stage, agent]) => {
                 let (m, now) = (self.of_stage(stage)?, self.now()?);
-                if let Some(s) = machine::heard(&m, agent, stage, now).map_err(refused)? {
+                let heard = machine::heard(&m, agent, stage, now).map_err(refused)?;
+                let said = if heard.is_some() { "\nheard" } else { "" };
+                if let Some(s) = heard {
                     self.commit(vec![s], now)?;
                 }
-                Ok(Response::ok(format!("{}{STAGE_ZIP}", stage_prefix(m.phase, &m.old, m.attempt)))?)
+                Ok(Response::ok(format!("{}{STAGE_ZIP}{said}", stage_prefix(m.phase, &m.old, m.attempt)))?)
             }
             ("done", [stage, agent]) => {
                 let done: StageDone = crate::json_body(body.as_bytes())?;
@@ -1315,8 +1324,11 @@ impl MigrationsCell {
         let now = self.now()?;
         let parts = self.parts();
         let due = parts.moves("SELECT * FROM moves WHERE deadline_ms IS NOT NULL AND deadline_ms <= ? ORDER BY deadline_ms LIMIT ?", vec![SqlStorageValue::Integer(now), SqlStorageValue::Integer(PASS_MAX as i64)])?;
-        let mut busy = due.len() == PASS_MAX;
-        self.commit(due.iter().filter_map(|m| machine::tick(m, now)).collect(), now)?;
+        // and the opened imports gone quiet, whose time no row stores (FIN-868)
+        let quiet = parts.moves(&format!("SELECT * FROM moves WHERE {} AND {} <= ? LIMIT ?", machine::QUIET_WHERE, machine::QUIET_AT_SQL), vec![SqlStorageValue::Integer(machine::QUIET_MS), SqlStorageValue::Integer(now), SqlStorageValue::Integer(PASS_MAX as i64)])?;
+        let mut busy = due.len() == PASS_MAX || quiet.len() == PASS_MAX;
+        let quiet = quiet.iter().filter(|q| !due.iter().any(|d| d.old == q.old));
+        self.commit(due.iter().chain(quiet).filter_map(|m| machine::tick(m, now)).collect(), now)?;
         if let Some(cutoff_ms) = self.cutoff_ms().filter(|c| now >= *c) {
             let in_flight = parts.count("SELECT COUNT(*) AS n FROM moves WHERE state = 'archiving'")? as usize;
             let room = machine::ARCHIVING_MAX.saturating_sub(in_flight);
@@ -1377,29 +1389,15 @@ impl MigrationsCell {
     }
 
     /// One routine into `agent`'s own fragment, for `stage`, while the
-    /// move still imports it: its computer held awake to the import's day's
-    /// end, on the platform's clock (the clock lever moves the object's).
-    /// An import that ended (its `done`, whose let-go may have landed before
-    /// this routine's hold) lets go instead, or again after it, and so does
-    /// each try after one whose let-go failed; one another import of its
-    /// move took the place of holds that one's (Codex, FIN-868).
+    /// move still imports it.
     async fn routine(&self, stage: &str, agent: &str) -> CellResult<()> {
         let m = self.of_stage(stage)?;
-        let fragment = match (m.import_until(), m.stage().as_deref() == Some(stage)) {
-            (Some(_), false) => return Ok(()),
-            (None, _) => return let_go(&self.env, agent).await,
-            (Some(until), true) => {
-                let fragment = agent_fragment(&self.env, agent).await?;
-                let key = m.routine_key().ok_or_else(|| CellError::host(format!("{stage} is no import's")))?;
-                let until = until - (self.now()? - js::now_ms());
-                crate::fragment::call(&self.env, &fragment, &Routine { key, text: machine::routine_text(stage), until }).await?;
-                fragment
-            }
-        };
-        match self.of_stage(stage)?.import_until() {
-            Some(_) => Ok(()),
-            None => crate::fragment::call(&self.env, &fragment, &ImportHold { until: 0 }).await,
+        if m.state != MoveState::Importing || m.stage().as_deref() != Some(stage) {
+            return Ok(());
         }
+        let fragment = agent_fragment(&self.env, agent).await?;
+        let key = m.routine_key().ok_or_else(|| CellError::host(format!("{stage} is no import's")))?;
+        crate::fragment::call(&self.env, &fragment, &Routine { key, text: machine::routine_text(stage) }).await
     }
 
     fn cutoff_ms(&self) -> Option<i64> {
@@ -1408,8 +1406,9 @@ impl MigrationsCell {
 
     /// The alarm when it next has work: the earliest deadline of any move,
     /// or the cutoff while a move waits for it and there is room to archive
-    /// (`machine::next_wake`); a routine's next try; or at once while a
-    /// stage waits to be deleted. None when nothing is due.
+    /// (`machine::next_wake`); the soonest an opened import goes quiet; a
+    /// routine's next try; or at once while a stage waits to be deleted.
+    /// None when nothing is due.
     fn arm(&self) -> CellResult<()> {
         let parts = self.parts();
         let deadline = parts.rows("SELECT MIN(deadline_ms) AS at FROM moves", vec![])?.first().and_then(|r| r["at"].as_i64());
@@ -1418,12 +1417,13 @@ impl MigrationsCell {
             None => (0, 0),
         };
         let routine = parts.rows("SELECT MIN(next_ms) AS at FROM routines", vec![])?.first().and_then(|r| r["at"].as_i64());
+        let quiet = parts.rows(&format!("SELECT MIN({}) AS at FROM moves WHERE {}", machine::QUIET_AT_SQL, machine::QUIET_WHERE), vec![SqlStorageValue::Integer(machine::QUIET_MS)])?.first().and_then(|r| r["at"].as_i64());
         let sweep = match parts.count("SELECT COUNT(*) AS n FROM sweeps")? {
             0 => None,
             _ => Some(self.now()?),
         };
         let moves = machine::next_wake(deadline, self.cutoff_ms(), unasked, archiving, self.now()?);
-        match [moves, routine, sweep].into_iter().flatten().min() {
+        match [moves, quiet, routine, sweep].into_iter().flatten().min() {
             // the clock lever moves the object's time, not the alarm's
             Some(at) => js::set_alarm(&self.raw, (at - (self.now()? - js::now_ms())).max(js::now_ms() + 1)),
             None => Ok(()),

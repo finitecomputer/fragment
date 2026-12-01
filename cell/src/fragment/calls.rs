@@ -404,31 +404,15 @@ impl Call for Whose {
 }
 
 /// The finite.computer move's routine (migrations.rs), appended to this
-/// agent fragment's own `tasks` once by its `key` (runs_on.rs `move_routine`),
-/// its computer then held awake `until` its import's day ends (FIN-868).
+/// agent fragment's own `tasks` once by its `key` (runs_on.rs `move_routine`).
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Routine {
     pub key: String,
     pub text: String,
-    /// Unix ms; 0 from a release before the hold: none.
-    #[serde(default)]
-    pub until: i64,
 }
 
 impl Call for Routine {
     const PATH: &'static str = "/call/move/routine";
-    type Answer = ();
-}
-
-/// The move's hold on this agent fragment's computer, until `until` (0:
-/// let go, as its import ends: runs_on.rs `import_hold`).
-#[derive(Serialize, Deserialize)]
-pub(crate) struct ImportHold {
-    pub until: i64,
-}
-
-impl Call for ImportHold {
-    const PATH: &'static str = "/call/move/hold";
     type Answer = ();
 }
 
