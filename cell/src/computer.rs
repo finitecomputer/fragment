@@ -721,21 +721,32 @@ impl DurableObject for ComputerCell {
         if self.schema.refused_alarm(&self.state, None).await? {
             return Response::ok("");
         }
-        // a read that failed is the alarm's failure: Cloudflare delivers it again
-        if !self.wiped.get() && self.meta(MetaKey::Id).map_err(|e| worker::Error::RustError(e.message))?.is_some() {
+        if self.wiped.get() {
+            return Response::ok("");
+        }
+        let made = self.meta(MetaKey::Id).map(|id| id.is_some());
+        if made.as_ref().is_ok_and(|made| *made) {
             // what it keeps in the bucket, when due: a task of its own, so
             // the alarm its events set is theirs or the count's next
             self.count_stored_later();
             if let Err(e) = self.drive_with(Some(Event::Alarm), false).await {
                 console_error!("{{\"computer\":\"alarm\",\"error\":{}}}", json!(e.message));
             }
-            // its events failed before they set an alarm: its count's, so a
-            // computer that sleeps is never left with none (Codex on #1597)
-            if self.state.storage().get_alarm().await?.is_none() {
-                if let Some(due) = self.stored_due().map_err(|e| worker::Error::RustError(e.message))? {
-                    self.alarm_at(None).await.map_err(|e| worker::Error::RustError(format!("its count's alarm, due {due}: {}", e.message)))?;
-                }
-            }
+        }
+        // a made computer always has an alarm after one (its lifecycle's, or
+        // its count's, every day): one whose events, or whose read of itself,
+        // failed before any was set gets one in `TAKE_OVER_RETRY_MS`, which
+        // drives them again (Codex on #1597)
+        let unarmed = match &made {
+            Err(_) => true,
+            Ok(true) => !self.wiped.get() && self.state.storage().get_alarm().await?.is_none(),
+            Ok(false) => false,
+        };
+        if unarmed {
+            self.alarm_by(js::now_ms() + TAKE_OVER_RETRY_MS).await.map_err(|e| worker::Error::RustError(e.message))?;
+        }
+        if let Err(e) = made {
+            console_error!("computer alarm: its id unread, again in {TAKE_OVER_RETRY_MS} ms: {}", e.message);
         }
         Response::ok("")
     }
