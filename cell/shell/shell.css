@@ -306,6 +306,14 @@ body.reordering iframe { pointer-events: none; }
    a way to ask, pressed into the chat's composer */
 .app-prompts { display: flex; flex-direction: column; gap: 12px; padding: 16px; }
 .app-prompts-lede { margin: 0 2px; font-size: 13px; line-height: 1.5; color: var(--text-secondary); }
+/* their own words first (shell.js askForm): a field as the prompts' cards
+   are, growing with what is typed, and the launcher's send */
+.app-ask { display: flex; align-items: flex-end; gap: 8px; padding: 4px 4px 4px 14px; border: 1px solid var(--border-strong); border-radius: 12px; background: var(--bg-card); transition: border-color .15s; }
+.app-ask:focus-within { border-color: var(--text-tertiary); }
+.app-ask-words { flex: 1; min-width: 0; min-height: 44px; max-height: 160px; padding: 10px 0; border: 0; border-radius: 0; background: none; color: var(--text-primary); font: inherit; font-size: 14px; line-height: 1.4; resize: none; outline: none; field-sizing: content; }
+.app-ask-words::placeholder { color: var(--text-secondary); opacity: 1; }
+.app-ask .search-send { margin: 0 0 4px; }
+.app-prompts-or { margin: 6px 2px -2px; font-size: 13px; color: var(--text-secondary); }
 .app-prompt-list { display: flex; flex-direction: column; gap: 8px; }
 .app-prompt { width: 100%; padding: 11px 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-card); color: var(--text-primary); font: inherit; font-size: 14px; line-height: 1.4; text-align: left; transition: background-color .15s, border-color .15s; }
 .app-prompt:hover, .app-prompt:focus-visible { border-color: var(--border-strong); background: var(--bg-hover); outline: none; }

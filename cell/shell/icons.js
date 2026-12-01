@@ -26,6 +26,8 @@ const ICON = {
   bell: [["path", { d: "M10.268 21a2 2 0 0 0 3.464 0" }], ["path", { d: "M3.262 15.326A1 1 0 0 0 4 17h16a1 1 0 0 0 .74-1.673C19.41 13.956 18 12.499 18 8A6 6 0 0 0 6 8c0 4.499-1.411 5.956-2.738 7.326" }]],
   // the shell's own
   plus: [["path", { d: "M12 5v14M5 12h14" }]],
+  // an arrow up, the launcher's send (index.html)
+  send: [["path", { d: "M12 19V5m-6 6 6-6 6 6" }]],
   rename: [["path", { d: "M12 20h9" }], ["path", { d: "M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4z" }]],
   invite: [["circle", { cx: 9, cy: 8, r: 3.2 }], ["path", { d: "M3 19a6 6 0 0 1 12 0M19 8v6M16 11h6" }]],
   agent: [["circle", { cx: 12, cy: 8, r: 4 }], ["path", { d: "M4 21a8 8 0 0 1 16 0" }]],
