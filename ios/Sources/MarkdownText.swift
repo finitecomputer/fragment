@@ -46,6 +46,8 @@ struct MarkdownBlock: Identifiable, Equatable {
 
 struct MarkdownText: View {
     let text: String
+    /// The face the agent's words are set in (Settings' Appearance).
+    @AppStorage(Appearance.agentFontKey) private var agentFont = Appearance.AgentFont.standard
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             ForEach(MarkdownBlock.parse(text)) { block in
@@ -62,17 +64,18 @@ struct MarkdownText: View {
                     }
                     .padding(14).background(FragmentStyle.surface, in: RoundedRectangle(cornerRadius: 14))
                 case .heading:
-                    inline(block.text).font(.title3.weight(.semibold))
+                    inline(block.text).font(agentFont.heading.weight(.semibold))
                 case .quote:
                     HStack(alignment: .top, spacing: 12) {
                         RoundedRectangle(cornerRadius: 2).fill(.secondary.opacity(0.3)).frame(width: 3)
                         inline(block.text).foregroundStyle(.secondary)
                     }.fixedSize(horizontal: false, vertical: true)
                 case .paragraph:
-                    inline(block.text).font(.body).lineSpacing(5)
+                    inline(block.text).font(agentFont.body).lineSpacing(5)
                 }
             }
         }
+        .font(agentFont.body).fontDesign(agentFont.design)
         .frame(maxWidth: .infinity, alignment: .leading)
     }
     private func inline(_ source: String) -> some View {

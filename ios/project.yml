@@ -48,7 +48,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: build.finite.fragment
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         INFOPLIST_KEY_CFBundleDisplayName: Finite
-        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: NO
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
         INFOPLIST_KEY_UISupportedInterfaceOrientations: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
       configs:
@@ -62,7 +62,8 @@ targets:
         NSLocalNetworkUsageDescription: "Connect to your local Finite development server."
         NSMicrophoneUsageDescription: "Record voice memos to send to your agents."
         CFBundleDisplayName: Finite
-        UILaunchScreen: {}
+        # Home's landscape, filling the screen as Home's does, as the splash opens on it (`LaunchSplash`)
+        UILaunchStoryboardName: LaunchScreen
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: true
         UISupportedInterfaceOrientations:

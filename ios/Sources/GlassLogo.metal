@@ -14,7 +14,7 @@ static float heightAt(texture2d<half> height, float2 uv) {
     return float(height.sample(s, uv).r);
 }
 
-[[ stitchable ]] half4 glassLogo(float2 position, SwiftUI::Layer layer, float2 bounds, float2 center, float size, float2 tilt, texture2d<half> height) {
+[[ stitchable ]] half4 glassLogo(float2 position, SwiftUI::Layer layer, float2 bounds, float2 center, float size, float2 tilt, texture2d<half> height, float light) {
     float2 p = (position - center) / size;
     if (any(abs(p) > 0.75)) { return layer.sample(position); }
 
@@ -55,8 +55,13 @@ static float heightAt(texture2d<half> height, float2 uv) {
     float glint = pow(saturate(dot(reflect(-key, normal), view)), 48.0);
     float sheen = pow(saturate(dot(reflect(-fill, normal), view)), 14.0);
 
-    half3 glass = mix(color.rgb, half3(0.92h, 0.95h, 1.0h), 0.14h) + half3(0.10h, 0.12h, 0.15h) * half(0.3 + 0.3 * h);
-    glass = mix(glass, half3(0.02h, 0.05h, 0.12h), half(rim * 0.55));
+    // On a light page (`light`, 1) the glass is smoked: the sky through it
+    // deeper and cooler, no milky haze, its rim darker, so it reads against
+    // a bright sky that it otherwise melts into; its lights stay the same.
+    half haze = half(1.0 - light);
+    half3 glass = mix(color.rgb, half3(0.92h, 0.95h, 1.0h), 0.14h * haze) + half3(0.10h, 0.12h, 0.15h) * half(0.3 + 0.3 * h) * haze;
+    glass *= mix(half3(1.0h), half3(0.70h, 0.77h, 0.87h), half(light));
+    glass = mix(glass, half3(0.02h, 0.05h, 0.12h), half(rim * (0.55 + 0.2 * light)));
     glass += half(glint * 1.1) + half3(0.55h, 0.75h, 1.0h) * half(sheen * 0.22);
 
     half coverage = half(smoothstep(0.004, 0.06, body));
