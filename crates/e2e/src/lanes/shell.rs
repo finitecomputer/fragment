@@ -10997,22 +10997,22 @@ fn dock_find_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session:
         json!({ "listed": listed, "found": found, "after": after }),
     );
 
-    // taken off the dock (the Apps page's switch): a search still finds it,
-    // saying so, and with no search it is not listed
+    // taken off the dock (the Apps page's switch): with no search it leaves
+    // the dock, and a search still finds it, saying so
     let off = shell(api, session, "PUT", &format!("/api/fragments/{app}/dock"), Some(&json!({ "dock": false })), &[])?;
-    let marked = b.until(page, &format!("!!document.querySelector({})", js(&format!("#apps [data-key={}].off-dock", js(&key)))), wait);
+    let marked = b.until(page, &format!("!document.querySelector({})", js(&format!("#apps [data-key={}]", js(&key)))), wait);
     b.click(page, "#apps-find")?;
     b.until(page, "document.querySelector('#desktop-dock .dock-list').checkVisibility()", wait);
     let unsearched = b.eval(page, seen)?;
     b.type_text(page, "groc")?;
-    let searched = b.eval(page, &format!("({{ seen: {seen}, meta: document.querySelector({})?.textContent ?? null }})", js(&format!("#apps [data-key={}] .dock-meta", js(&key)))))?;
+    let searched = b.eval(page, &format!("({{ seen: {seen}, meta: document.querySelector({})?.textContent ?? null }})", js(&format!("#apps [data-key={}].off-dock .dock-meta", js(&key)))))?;
     let _ = b.screenshot(page, &shots.join("desktop-dock-find-hidden.png"));
     b.press(page, "Escape", false)?;
     b.press(page, "Escape", false)?;
     let back = shell(api, session, "PUT", &format!("/api/fragments/{app}/dock"), Some(&json!({ "dock": true })), &[])?;
     let docked = b.until(page, &format!("!!document.querySelector({}) && !document.querySelector({})", js(&format!("#apps [data-key={}]", js(&key))), js(&format!("#apps [data-key={}].off-dock", js(&key)))), wait);
     s.ok(
-        "an app taken off the dock is not listed with no search, and a search finds it, saying it is hidden from the dock; put back, it is listed again",
+        "an app taken off the dock leaves it with no search, and a search finds it, saying it is hidden from the dock; put back, it is listed again",
         off.status < 300
             && marked
             && unsearched["rows"] == json!(["prompts"])

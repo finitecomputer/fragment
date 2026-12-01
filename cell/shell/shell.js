@@ -1277,11 +1277,12 @@ const ROLE_SAID = { public: "Can view", viewer: "Can view", editor: "Can edit" }
 // there, and its settings (the Apps page, at its row); then, for a seat,
 // Add (how to ask for one: `showPrompts`). The search at its foot hides the
 // rows whose title lacks a word of it (`findApps`); one they took off the
-// dock shows only when a search finds it, saying so. Add stays, the last
-// row, under a search that found none.
+// dock is drawn only while a search finds it (`offDockFound`), saying so,
+// so with no search the dock holds what it shows. Add stays, the last row,
+// under a search that found none.
 function renderApps() {
   hidePeek();
-  const rows = shown(apps()).sort((a, b) => (a.dock === false) - (b.dock === false)).map((f) => {
+  const rows = [...docked(), ...offDockFound()].map((f) => {
     const key = `app:${f.name}`;
     const title = titleOf(f.name);
     const off = f.dock === false;
@@ -1291,7 +1292,7 @@ function renderApps() {
     row.title = own(f) ? title : `${title} (${f.role})`;
     // as the search shows it now, so a row the same as one shown keeps
     // that element (`patch`), its focus too
-    row.hidden = !rowShown(title, off);
+    row.hidden = !finds(title);
     row.classList.toggle("picked", key === picked);
     const go = el("button", "dock-open");
     go.type = "button";
@@ -1345,14 +1346,17 @@ function renderApps() {
 const fold = (s) => s.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
 const findQuery = () => $("apps-find").value.trim();
 const finds = (title, q = findQuery()) => fold(q).split(/\s+/).filter(Boolean).every((w) => fold(title).includes(w));
-// a row shown: a docked app's while the search finds it, one off the dock
-// only while a search does
-const rowShown = (title, off, q = findQuery()) => (off ? !!q : true) && finds(title, q);
+// the apps they took off the dock that a search finds: none with no search
+const offDockFound = (q = findQuery()) => (q ? shown(apps()).filter((f) => f.dock === false && finds(titleOf(f.name), q)) : []);
 let picked = null;
 function findApps() {
   const q = findQuery();
+  // the apps off the dock it finds drawn, and no other (renderApps draws
+  // them, then asks here again)
+  const drawn = [...$("apps").querySelectorAll(":scope > .off-dock")].map((row) => row.dataset.key);
+  if (JSON.stringify(drawn) !== JSON.stringify(offDockFound(q).map((f) => `app:${f.name}`))) return renderApps();
   const rows = [...$("apps").children];
-  for (const row of rows) if (row.id !== "add-app") row.hidden = !rowShown(row.querySelector(".label").textContent, row.classList.contains("off-dock"), q);
+  for (const row of rows) if (row.id !== "add-app") row.hidden = !finds(row.querySelector(".label").textContent, q);
   const shown = rows.filter((row) => !row.hidden);
   const found = shown.filter((row) => row.id !== "add-app");
   // a search picks its first app, Up and Down another row
