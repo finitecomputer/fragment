@@ -721,12 +721,20 @@ impl DurableObject for ComputerCell {
         if self.schema.refused_alarm(&self.state, None).await? {
             return Response::ok("");
         }
-        if !self.wiped.get() && self.meta(MetaKey::Id).ok().flatten().is_some() {
+        // a read that failed is the alarm's failure: Cloudflare delivers it again
+        if !self.wiped.get() && self.meta(MetaKey::Id).map_err(|e| worker::Error::RustError(e.message))?.is_some() {
             // what it keeps in the bucket, when due: a task of its own, so
             // the alarm its events set is theirs or the count's next
             self.count_stored_later();
             if let Err(e) = self.drive_with(Some(Event::Alarm), false).await {
                 console_error!("{{\"computer\":\"alarm\",\"error\":{}}}", json!(e.message));
+            }
+            // its events failed before they set an alarm: its count's, so a
+            // computer that sleeps is never left with none (Codex on #1597)
+            if self.state.storage().get_alarm().await?.is_none() {
+                if let Some(due) = self.stored_due().map_err(|e| worker::Error::RustError(e.message))? {
+                    self.alarm_at(None).await.map_err(|e| worker::Error::RustError(format!("its count's alarm, due {due}: {}", e.message)))?;
+                }
             }
         }
         Response::ok("")
@@ -758,15 +766,17 @@ impl DurableObject for ComputerCell {
 }
 
 /// What it last counted of what it keeps in the bucket (`Stored`): none
-/// counted when its row is not one this release reads (logged), so its next
-/// count starts afresh and charges nothing for the time before it.
-fn stored_of(sql: &SqlStorage) -> Stored {
-    let rows: Vec<Value> = sql.exec("SELECT value FROM meta WHERE key = ?", vec![MetaKey::Stored.key().into()]).and_then(|c| c.to_array()).unwrap_or_default();
-    let Some(text) = rows.first().and_then(|r| r["value"].as_str()) else { return Stored::default() };
-    Stored::read(text).unwrap_or_else(|| {
+/// counted when it has no row, or one this release does not read (logged),
+/// so its next count starts afresh and charges nothing for the time before
+/// it. A read that failed is an error: never taken for none, which a write
+/// after it would put over a count and its rows owed.
+fn stored_of(sql: &SqlStorage) -> CellResult<Stored> {
+    let rows: Vec<Value> = sql.exec("SELECT value FROM meta WHERE key = ?", vec![MetaKey::Stored.key().into()])?.to_array()?;
+    let Some(text) = rows.first().and_then(|r| r["value"].as_str()) else { return Ok(Stored::default()) };
+    Ok(Stored::read(text).unwrap_or_else(|| {
         console_error!("computer stored: an unread count, counted afresh: {text}");
         Stored::default()
-    })
+    }))
 }
 
 /// Its count kept, unless it was wiped since: a wipe's mark refuses it, in
@@ -1820,7 +1830,7 @@ impl ComputerCell {
 
     /// What it last counted of what it keeps in the bucket (`Stored`).
     fn stored(&self) -> CellResult<Stored> {
-        Ok(stored_of(&self.sql()))
+        stored_of(&self.sql())
     }
 
     /// When its alarm next counts what it keeps in the bucket, or sends a row
@@ -3833,11 +3843,11 @@ impl ComputerCell {
     /// `fpac` reads its disk's row; `fpac-head {head}`, asleep, makes
     /// `head` its disk's newest, the head it had the one before, as a life
     /// whose last head will not open leaves it;
-    /// `stored {ms?, on?}` puts its last count of what it keeps in the bucket
-    /// `ms` earlier (a day passing) and has its alarm count and send at
-    /// once, reading the count as it stands; `on: false` counts here instead
-    /// and keeps the row owed, unsent, as a ledger that did not answer would
-    /// (its alarm's pause too).
+    /// `stored {ms?, on?}` reads its count of what it keeps in the bucket as
+    /// it stands; `ms` puts its last count that much earlier (a day passing)
+    /// and, as `on: true`, has its alarm count and send at once (its pause
+    /// cleared); `on: false` counts here instead and keeps the row owed,
+    /// unsent, as a ledger that did not answer would (its alarm's pause too).
     async fn lever(&self, b: &TestLever) -> CellResult<Value> {
         assert!(self.cfg.test_hooks, "only a test fleet pulls a computer's levers");
         if b.op == "schema" {
@@ -4140,15 +4150,15 @@ impl ComputerCell {
                 Ok(v)
             }
             "stored" => {
-                let stored = match b.on {
+                let stored = match (b.on, b.ms) {
                     // counted here, its row kept owed as after a send that failed (its alarm pauses)
-                    Some(false) => {
-                        let stored = self.count_stored(b.ms.map_or(0, i64::from), false).await?;
+                    (Some(false), ms) => {
+                        let stored = self.count_stored(ms.map_or(0, i64::from), false).await?;
                         self.stored_retry_ms.set(js::now_ms() + STORED_RETRY_MS);
                         stored
                     }
                     // its alarm's to count and send, at once
-                    _ => {
+                    (Some(true), _) | (None, Some(_)) => {
                         let mut stored = self.stored()?;
                         // never under a count under way, which writes its own after it
                         if let Some(ms) = b.ms.filter(|_| stored.owed_from_ms.is_none() && !self.counting.get()) {
@@ -4159,6 +4169,8 @@ impl ComputerCell {
                         self.alarm_by(js::now_ms()).await?;
                         stored
                     }
+                    // the count as it stands, nothing moved
+                    (None, None) => self.stored()?,
                 };
                 let owed = stored.owed_batch(&id).map(|b| b.rows);
                 Ok(json!({ "computer": id, "atMs": stored.at_ms, "savesBytes": stored.saves_bytes, "diskBytes": stored.disk_bytes, "owed": owed }))

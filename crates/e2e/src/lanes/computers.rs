@@ -671,12 +671,14 @@ pub(super) fn newest_save(api: &Api, id: &str) -> Value {
 pub(super) fn stored_checks(s: &mut Suite, api: &Api, owner_id: &str, id: &str, on_disk: bool) -> Result<()> {
     const DAY_MS: i64 = fragment_core::computer::STORED_EVERY_MS;
     const ALARM: Duration = Duration::from_secs(30);
-    // the count as it stands, its alarm armed at once (its pause cleared)
+    // the count as it stands, read alone; its alarm armed at once, apart
     let state = || lever(api, id, "stored").map(|r| r.body).unwrap_or(Value::Null);
+    let arm = || lever_with(api, id, json!({ "op": "stored", "on": true }));
     let prefix = format!("stored:{id}:");
     let refs = |rows: &Value| -> Vec<String> { rows.as_array().into_iter().flatten().filter_map(|r| r["ref"].as_str().map(str::to_string)).collect() };
     // each of `refs` once among `charged`, charged, and nothing else new
     let once = |charged: &[Value], refs: &[String], before: usize| charged.len() == before + refs.len() && refs.iter().all(|r| charged.iter().filter(|e| e["ref"] == r.as_str() && e["entry"]["charge"].as_i64().is_some_and(|c| c > 0)).count() == 1);
+    arm()?;
     let first = s.eventually(ALARM, || state()["atMs"].is_i64());
     let before = entries(api, owner_id, &prefix).len();
     let owed = lever_with(api, id, json!({ "op": "stored", "ms": DAY_MS, "on": false }))?;
@@ -690,6 +692,7 @@ pub(super) fn stored_checks(s: &mut Suite, api: &Api, owner_id: &str, id: &str, 
         first && owed.status == 200 && kept && storage && owed_refs.first().is_some_and(|r| r.starts_with(&prefix)),
         &owed,
     );
+    arm()?;
     let sent = s.eventually(ALARM, || state()["owed"].is_null());
     let charged = entries(api, owner_id, &prefix);
     s.ok("its alarm sends the rows owed: each once in its owner's ledger, charged as storage", sent && once(&charged, &owed_refs, before), json!({ "owed": owed_refs, "charged": charged }));
