@@ -1530,6 +1530,7 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     let _ = b.screenshot(&page, &shots.join("desktop-app-card.png"));
     b.eval(&page, &format!("({icon}?.dispatchEvent(new PointerEvent('pointerleave')), true)"))?;
     let _ = b.screenshot(&page, &shots.join("desktop-app.png"));
+    dock_find_ui(s, &mut b, &page, &groceries, &shots)?;
     icon_ui(s, &mut b, &page, &groceries, &shots)?;
     light_dismiss_ui(s, &mut b, &page)?;
     deploying_uploads_ui(s, &mut b, &page, &groceries, &shots)?;
@@ -10902,6 +10903,85 @@ fn app_prompts_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, sessio
         json!({ "composer": b.eval_in_frame(page, chat, COMPOSER).unwrap_or(Value::Null), "records": [before, after] }),
     );
     Ok(open)
+}
+
+/// The dock's search, always at its foot, and an app's settings from its
+/// row (Paul, 2026-12-01: past a handful of apps the dock overflowed with no
+/// way to find one). With a window open, the list shows over it while the
+/// search is in use; with none, the list is the desktop. "Add an app" stays
+/// its last row, a search that finds nothing too. `app`, their one app, its
+/// window open; open again at the end.
+fn dock_find_ui(s: &mut Suite, b: &mut Browser, page: &Page, app: &str, shots: &std::path::Path) -> Result<()> {
+    let wait = std::time::Duration::from_secs(30);
+    let key = format!("app:{app}");
+    // the dock's rows a person sees, the one Enter opens starred; its list and search seen
+    let seen = "({ rows: [...document.querySelectorAll('#apps > [data-key]')].filter((r) => r.checkVisibility()).map((r) => r.dataset.key + (r.classList.contains('picked') ? '*' : '')), list: document.querySelector('#desktop-dock .dock-list').checkVisibility(), find: document.getElementById('apps-find').checkVisibility(), none: document.getElementById('apps-none').checkVisibility() ? document.getElementById('apps-none').textContent : null, value: document.getElementById('apps-find').value, focused: document.activeElement === document.getElementById('apps-find') })";
+    let window = format!("!!document.querySelector({})", js(&format!("#stack .pane[data-key={}]", js(&key))));
+    let hidden = b.eval(page, seen)?;
+    b.click(page, "#apps-find")?;
+    let over = b.until(page, "document.querySelector('#desktop-dock .dock-list').checkVisibility()", wait);
+    b.eval(page, &fill("#apps-find", "zz"))?;
+    let none = b.eval(page, seen)?;
+    let _ = b.screenshot(page, &shots.join("desktop-dock-no-match.png"));
+    b.press(page, "Escape", false)?;
+    let emptied = b.eval(page, seen)?;
+    b.press(page, "Escape", false)?;
+    let left = b.eval(page, seen)?;
+    s.ok(
+        "with a window open the dock is its search alone; pressed, its list shows over the window, and a search that finds none says so above Add an app, its last row; Escape empties it, and again leaves it",
+        b.eval(page, &window)? == true
+            && hidden["list"] == false
+            && hidden["find"] == true
+            && over
+            && none["none"] == "No apps match “zz”."
+            && none["rows"] == json!(["prompts"])
+            && emptied["value"] == ""
+            && emptied["focused"] == true
+            && emptied["list"] == true
+            && left["list"] == false
+            && left["focused"] == false,
+        json!({ "hidden": hidden, "none": none, "emptied": emptied, "left": left }),
+    );
+
+    // its window closed: the list is the desktop, Add last, the search at its foot
+    b.eval(page, &format!("(document.querySelector({})?.click(), true)", js(&format!("#stack .pane[data-key={}] button[aria-label=Close]", js(&key)))))?;
+    let home = b.until(page, "document.getElementById('viewer').classList.contains('is-empty') && document.querySelector('#desktop-dock .dock-list').checkVisibility()", wait);
+    let listed = b.eval(page, &format!("({{ seen: {seen}, below: document.getElementById('apps-find').getBoundingClientRect().top >= document.getElementById('add-app').getBoundingClientRect().bottom }})"))?;
+    b.click(page, "#apps-find")?;
+    b.type_text(page, "GROC")?;
+    let found = b.eval(page, seen)?;
+    let _ = b.screenshot(page, &shots.join("desktop-dock-find.png"));
+    b.press(page, "Enter", false)?;
+    let opened = b.until(page, &window, wait);
+    let after = b.eval(page, seen)?;
+    s.ok(
+        "with no window the dock's list is the desktop, Add an app its last row and the search under it; a search, any case, shows the apps whose title has its words with Add still last, and Enter opens the first and empties it",
+        home && listed["seen"]["rows"] == json!([key.as_str(), "prompts"])
+            && listed["below"] == true
+            && found["rows"] == json!([format!("{key}*"), "prompts"])
+            && opened
+            && after["value"] == ""
+            && after["list"] == false,
+        json!({ "listed": listed, "found": found, "after": after }),
+    );
+
+    // its row's settings: the Apps page at its row, its Appearance open, focused there
+    b.click(page, "#apps-find")?;
+    b.until(page, "document.querySelector('#desktop-dock .dock-list').checkVisibility()", wait);
+    b.click(page, &format!("#apps [data-key={}] .dock-settings", js(&key)))?;
+    let row = format!("document.querySelector({})", js(&format!("#apps-page .app-row[data-fragment={}]", js(app))));
+    let aimed = b.until(page, &format!("location.pathname === '/apps' && {row}?.querySelector('[data-action=appearance]')?.getAttribute('aria-expanded') === 'true' && !!{row}?.querySelector('.icon-editor') && {row}.contains(document.activeElement)"), wait);
+    let at = b.eval(page, &format!("({{ path: location.pathname, top: {row}?.getBoundingClientRect().top ?? null, focused: document.activeElement?.className ?? null }})"))?;
+    let _ = b.screenshot(page, &shots.join("desktop-dock-settings.png"));
+    s.ok(
+        "an app's settings in the dock open the Apps page at its row, its Appearance (icon) open and the row focused, where its name and dock are changed",
+        aimed,
+        &at,
+    );
+    // back to the desktop, its window as it was
+    b.eval(page, "(history.back(), true)")?;
+    anyhow::ensure!(b.until(page, &format!("location.pathname === '/' && document.getElementById('viewer').checkVisibility() && {window}"), wait), "back on the desktop with {app}'s window");
+    Ok(())
 }
 
 /// A `compose` from any page but the shell's does nothing: from an app's
