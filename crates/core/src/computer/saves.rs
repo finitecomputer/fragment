@@ -616,6 +616,23 @@ impl Saves {
         lost
     }
 
+    /// Sets every save aside at `now_ms` (a move onto a disk's switch,
+    /// docs/computers.md, "A move onto a disk"): kept apart from the
+    /// rotation an export's saves make on its disk, so none of them pushes
+    /// one out before its week, and no start restores one until an
+    /// operator chooses it (`choose`). The snapshot goes. Answers what the
+    /// bound on those set aside pushed out unforgotten (`let_go`).
+    pub fn set_all_aside(&mut self, now_ms: i64) -> Vec<Value> {
+        for mut s in std::mem::take(&mut self.saves) {
+            s.set_aside_ms.get_or_insert(now_ms);
+            self.aside.push(s);
+        }
+        self.aside.sort_by_key(|s| std::cmp::Reverse(s.number));
+        self.snapshot = None;
+        let dropped = self.trim_aside(now_ms);
+        self.let_go(dropped.into_iter().flat_map(|s| s.records).collect())
+    }
+
     /// Lets go of every save taken at or before `at_ms`, set aside or not:
     /// those of a computer that moved onto a disk then (docs/computers.md,
     /// "A move onto a disk"), once they were kept `moving::SAVES_KEPT_MS`.
@@ -882,10 +899,12 @@ mod tests {
     use crate::computer::testing::{bare, rec, Computer, IMAGE, T};
     use crate::computer::*;
 
-    /// Goal (FIN-851): a week after a computer moved onto a disk, every
-    /// save taken by then goes, set aside or not, its records deleted, and
-    /// its snapshot with them; a save taken since (its owner's export's)
-    /// stays. Again, nothing more.
+    /// Goal (FIN-851): at its move every save is set aside (Codex: an
+    /// export's saves on its disk rotated them out within a day), its
+    /// snapshot gone, so exports since push none out and an operator may
+    /// still choose one; a week on, every save taken by then goes, set
+    /// aside or not, its records deleted, and those taken since (its
+    /// exports') stay. Again, nothing more.
     #[test]
     fn a_moved_computers_old_saves_go_and_newer_stay() {
         let mut s = Saves::default();
@@ -895,17 +914,24 @@ mod tests {
         s.choose(2, T + 5_000).expect("b chosen, c set aside");
         assert!(s.snapshotted("b", "snap-b", IMAGE));
         assert_eq!((s.all().len(), s.aside().len()), (2, 1));
+        // its switch sets every save aside: no export's save rotates one out
         let moved = T + 10_000;
+        assert!(s.set_all_aside(moved).is_empty());
+        assert_eq!((s.all().len(), s.aside().len(), s.has_snapshot()), (0, 3, false), "all aside, the snapshot gone");
+        for (n, at) in [(9u64, moved + 1_000), (10, moved + 2_000), (11, moved + 3_000), (12, moved + 4_000)] {
+            s.saved(n, rec(&format!("export-{n}")), 1, at, true);
+        }
+        assert_eq!(s.aside().len(), 3, "four exports' saves rotate none of them out");
+        assert!(s.choose(2, moved + 5_000).is_ok(), "one set aside is chosen again");
+        assert_eq!(s.current().map(|v| v.id.as_str()), Some("b"));
+        s.choose(7, moved + 6_000).expect("back to the newest, the fourth export's");
         let lost = s.let_go_taken_by(moved);
         assert!(lost.is_empty(), "nothing past its bound");
-        assert!(s.every_save().is_empty(), "every save taken by its move goes, set aside or not");
-        assert!(!s.has_snapshot(), "the snapshot went with its save");
-        let mut ids: Vec<&str> = s.forgetting().iter().filter_map(|r| r["id"].as_str()).collect();
-        ids.sort();
-        assert_eq!(ids, ["a", "b", "c"], "each record deleted");
-        s.saved(9, rec("export"), 1, moved + 60_000, true);
-        assert!(s.let_go_taken_by(moved).is_empty());
-        assert_eq!(s.every_save().iter().map(|v| v.id.as_str()).collect::<Vec<_>>(), ["export"], "a save taken since (its export's) stays");
+        assert!(s.every_save().iter().all(|v| v.at_ms > moved), "every save taken by its move goes, set aside or not");
+        assert_eq!(s.every_save().len(), 3, "the exports' since stay (the fourth's oldest rotated out, as any)");
+        let ids: Vec<&str> = s.forgetting().iter().filter_map(|r| r["id"].as_str()).collect();
+        assert!(["a", "b", "c"].iter().all(|id| ids.contains(id)), "each record deleted: {ids:?}");
+        assert!(s.let_go_taken_by(moved).is_empty() && s.every_save().len() == 3, "again: nothing more");
     }
 
     // Goal (docs/computers.md, "A disk"): a disk's start restores nothing

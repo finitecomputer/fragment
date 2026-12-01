@@ -338,7 +338,7 @@ fn disk_checks(s: &mut Suite, api: &Api) -> Result<()> {
 }
 
 const MOVE_CHECKS: [&str; 10] = [
-    "a computer with saves (made as one before its deployment put computers on disks) moves onto a disk at a sleep whose save worked: one switch, a disk of 20,000 MiB, its head that life's and clean, came up, its move's state gone, its saves kept",
+    "a computer with saves (made as one before its deployment put computers on disks) moves onto a disk at a sleep whose save worked: one switch, a disk of 20,000 MiB, its head that life's and clean, came up, its move's state gone, its saves set aside and kept",
     "its next wake mounts the disk and finds the file it wrote on its saves; its sleep after is a disk's (that life's clean head, no save taken)",
     "an operator's start from a save it had before its move takes it back off its disk: its next wake restores that save, the file there, and its sleeps never move it again",
     "a move whose copy's run is killed (its bound cut short) leaves it on its saves: the next wake restores them, the file there, a try spent",
@@ -438,19 +438,20 @@ fn moves(s: &mut Suite, api: &Api) -> Result<()> {
     let life = api.signed(&owner, "GET", &format!("/api/computers/{id}"), None)?.body["restored"]["generation"].as_u64().unwrap_or(0);
     let slept = moving_sleep(s, api, &owner, &id);
     let row = moved_state(api, &id);
-    let saves = lever(api, &id, "saves")?.body["saves"].clone();
+    let kept = lever(api, &id, "saves")?.body;
+    let saves = kept["aside"].clone();
     let switched = lines(s, &id).into_iter().find(|l| l["move"] == "switched").unwrap_or(Value::Null);
     s.ok(
         MOVE_CHECKS[0],
-        slept && row["disk"] == true && row["volume"] == 20_000u64 << 20 && head_of(&row["head"]).is_some_and(|(e, c)| e == life && c) && row["cameUp"] == true && row["move"]["life"].is_null() && row["move"]["movedAt"].is_i64() && saves.as_array().is_some_and(|l| !l.is_empty()) && (!local || switched["generation"] == life),
-        json!({ "life": life, "row": row, "saves": saves, "line": switched }),
+        slept && row["disk"] == true && row["volume"] == 20_000u64 << 20 && head_of(&row["head"]).is_some_and(|(e, c)| e == life && c) && row["cameUp"] == true && row["move"]["life"].is_null() && row["move"]["movedAt"].is_i64() && kept["saves"].as_array().is_some_and(Vec::is_empty) && saves.as_array().is_some_and(|l| !l.is_empty()) && (!local || switched["generation"] == life),
+        json!({ "life": life, "row": row, "saves": kept, "line": switched }),
     );
     let (read, restored) = woke_and_read(s, api, &owner, &id, &talker)?;
     let disk_life = restored["generation"].as_u64().unwrap_or(0);
     let start = lines_of(s, &id).0.into_iter().find(|l| l["generation"] == disk_life).unwrap_or(Value::Null);
     let slept = moving_sleep(s, api, &owner, &id);
     let row = moved_state(api, &id);
-    let after = lever(api, &id, "saves")?.body["saves"].clone();
+    let after = lever(api, &id, "saves")?.body["aside"].clone();
     s.ok(
         MOVE_CHECKS[1],
         read == "read disk/moved.txt: one" && restored["from"] == "disk" && (!local || start["path"] == "disk") && slept && head_of(&row["head"]).is_some_and(|(e, c)| e == disk_life && c) && after == saves,

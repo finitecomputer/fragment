@@ -93,16 +93,27 @@ pub fn bounds(budget_ms: i64) -> (i64, i64) {
     (copy, budget - copy - 2 * EXEC_SLACK_MS)
 }
 
-/// One step's answer, as its run said it: its exit and its output's last
-/// line, `{"move": <done>, ...}` when it did all it says. Anything else is
-/// why it failed.
-pub fn answer(exit: Option<i64>, output: &str, done: &str) -> Result<Value, String> {
+/// One step's answer, as its run said it (its exit, its output's last line).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Said {
+    /// `{"move": <done>, ...}`, exit 0: it did all it says.
+    Done(Value),
+    /// `{"move": "waits", "why"}`, exit 0: not at this sleep, for a reason
+    /// that passes (a database its hold kept live); no try spent.
+    Waits(String),
+    /// Anything else: why it failed.
+    Failed(String),
+}
+
+pub fn answer(exit: Option<i64>, output: &str, done: &str) -> Said {
     let line = output.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
     let said: Option<Value> = serde_json::from_slice(line.as_bytes()).ok();
+    let why = |v: &Value| v["why"].as_str().unwrap_or("it said nothing").chars().take(500).collect();
     match (exit, said) {
-        (Some(0), Some(v)) if v["move"] == done => Ok(v),
-        (_, Some(v)) if v["move"] == "failed" => Err(v["why"].as_str().unwrap_or("it said nothing").chars().take(500).collect()),
-        (code, _) => Err(format!("exit {code:?}: {}", line.chars().take(500).collect::<String>())),
+        (Some(0), Some(v)) if v["move"] == done => Said::Done(v),
+        (Some(0), Some(v)) if v["move"] == "waits" => Said::Waits(why(&v)),
+        (_, Some(v)) if v["move"] == "failed" => Said::Failed(why(&v)),
+        (code, _) => Said::Failed(format!("exit {code:?}: {}", line.chars().take(500).collect::<String>())),
     }
 }
 
@@ -144,18 +155,23 @@ mod tests {
     }
 
     /// Goal: a step worked only when it exited 0 and its last line says it
-    /// did; its own failure is said by its words, anything else by its exit.
+    /// did; one that waits says so with exit 0 (no try spent); its own
+    /// failure is said by its words, anything else by its exit.
     #[test]
     fn a_step_is_read_by_its_exit_and_its_last_line() {
+        let failed = |s: Said| matches!(s, Said::Failed(_));
         let copied = json!({ "move": "copied", "files": 3 }).to_string();
-        assert_eq!(answer(Some(0), &format!("noise\n{copied}\n"), "copied").unwrap()["files"], 3);
-        assert!(answer(Some(0), &copied, "checked").is_err(), "another step's word");
-        assert!(answer(Some(1), &copied, "copied").is_err(), "an exit that failed");
-        assert!(answer(None, &copied, "copied").is_err(), "killed");
-        let failed = json!({ "move": "failed", "step": "check", "why": "work/a: found x, the copy made y" }).to_string();
-        assert_eq!(answer(Some(1), &failed, "checked").unwrap_err(), "work/a: found x, the copy made y");
-        assert!(answer(Some(127), "sh: computer-move: not found", "copied").unwrap_err().contains("127"));
-        assert!(answer(Some(0), "", "copied").is_err());
+        assert!(matches!(answer(Some(0), &format!("noise\n{copied}\n"), "copied"), Said::Done(v) if v["files"] == 3));
+        assert!(failed(answer(Some(0), &copied, "checked")), "another step's word");
+        assert!(failed(answer(Some(1), &copied, "copied")), "an exit that failed");
+        assert!(failed(answer(None, &copied, "copied")), "killed");
+        let said = json!({ "move": "failed", "step": "check", "why": "work/a: found x, the copy made y" }).to_string();
+        assert_eq!(answer(Some(1), &said, "checked"), Said::Failed("work/a: found x, the copy made y".into()));
+        assert!(matches!(answer(Some(127), "sh: computer-move: not found", "copied"), Said::Failed(w) if w.contains("127")));
+        assert!(failed(answer(Some(0), "", "copied")));
+        let waits = json!({ "move": "waits", "why": "a database kept live" }).to_string();
+        assert_eq!(answer(Some(0), &waits, "copied"), Said::Waits("a database kept live".into()));
+        assert!(failed(answer(Some(1), &waits, "copied")), "waits only with exit 0");
     }
 
     #[test]

@@ -168,6 +168,8 @@ fn copy(args: &[String]) -> ! {
 fn move_step(args: &[String]) -> ! {
     match held::move_puts(Path::new(held::DATA), Path::new(held::STAGING)) {
         Ok((puts, skip)) => fragment_bridge::moving::main(args, &skip, &puts),
+        // a database kept live this hold: a later sleep's hold copies it
+        Err(e @ held::HeldError::Copy { .. }) if args.first().is_some_and(|a| a == "copy") => fragment_bridge::moving::waits(&e.to_string()),
         Err(e) => {
             println!("{}", serde_json::json!({ "move": "failed", "why": format!("the held copies: {e}") }));
             std::process::exit(1);

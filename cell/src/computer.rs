@@ -4786,11 +4786,13 @@ impl ComputerCell {
         if self.lifecycle()?.running().is_some() {
             return Err(CellError::new(ErrorCode::Conflict, "it is running: a save is chosen only while it is asleep or won't wake"));
         }
-        // one it had before it moved onto its disk takes it off (moving.rs)
-        if self.lifecycle()?.disk() && self.saves()?.every_save().iter().any(|s| s.number == number && !s.unusable) {
-            self.leave_disk(&id)?;
-        }
-        let chosen = self.update_saves(|s| s.choose(number, js::now_ms()))?;
+        // one it had before it moved onto its disk takes it off, in the
+        // same transaction (moving.rs)
+        let now = js::now_ms();
+        let chosen = match self.way_back(&id, number, now)? {
+            Some(chosen) => chosen,
+            None => self.update_saves(|s| s.choose(number, now))?,
+        };
         let lost = chosen.map_err(|e| match e {
             NotChosen::NotKept { kept } => CellError::invalid(format!("it keeps no save {number}: it keeps {kept:?}")),
             NotChosen::Unusable => CellError::invalid(format!("save {number} was found unusable: no start restores it")),

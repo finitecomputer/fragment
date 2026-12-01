@@ -664,12 +664,17 @@ authority; after it, its disk is, as a computer made on one.
   route armed for a new disk under its own prefix (that life's epoch, no
   head), a second FPAC daemon mounts it beside `/data` with its own state
   and cache, and `/data` is copied onto it: everything but what the hold's
-  answer left out of the save (read as the save reads it), each file
-  hashed as it is read, its owner, mode and times kept. Our Hermes image
-  puts its hold's database copies where a restore's check puts them back,
-  their live files and sidecars never copied, so the disk starts as a
-  restore of that save would. Its daemon's final flush ships it all and
-  posts a clean head, which the DO keeps apart from any disk row
+  answer left out of the save, read as the save reads it (`/data`'s record
+  leaves out every pattern; its work's, only those under `/work/`), each
+  file hashed as it is read, its owner, mode and times kept. A file gone
+  as the copy reaches it is passed over; a `/data` holding `lost+found`, or
+  another filesystem under it, fails the move rather than leaving a hole.
+  Our Hermes image puts its hold's database copies where a restore's check
+  puts them back, their live files and sidecars never copied, so the disk
+  starts as a restore of that save would; while a database that check
+  reads has no copy this hold (kept live, locked by its owner), the copy
+  waits for a later sleep, no try spent. Its daemon's final flush ships it
+  all and posts a clean head, which the DO keeps apart from any disk row
   (`move_head`).
 - **The check** (`computer-move check`): its route armed again, handed
   that head, as the life after it; FPAC's read-only mount (v0.1.2), its
@@ -678,8 +683,10 @@ authority; after it, its disk is, as a computer made on one.
   times and SHA-256 (a link: its target). Anything else fails the move.
 - **The switch** is one transaction: its disk's row with that head, come
   up (a disk with someone's files, never started over), its lifecycle a
-  disk's, its move's state gone. The stop goes on, no snapshot; its next
-  start mounts the disk.
+  disk's, its saves set aside (kept apart from the rotation its exports'
+  saves make on its disk), its move's state gone; refused if a pin as it
+  moved named an image that mounts no disk. The stop goes on, no
+  snapshot; its next start mounts the disk.
 - **A failed move** (a step's error or time, a head not clean, the check's
   difference, its isolate gone as it ran: the next look at its stop finds
   it) spends a try and changes nothing of its saves; its stop goes on as
@@ -688,7 +695,8 @@ authority; after it, its disk is, as a computer made on one.
   why (`"move": "failed"`), and the third says its tries are spent.
 - **Its saves** stay a week after it moved (`moving::SAVES_KEPT_MS`), then
   go at a sleep, their records deleted. In that week an operator's start
-  from one of them takes it back off its disk: its next wake restores that
+  from one of them takes it back off its disk, in one transaction with
+  the choice (one refused changes nothing): its next wake restores that
   save, it never moves again by itself, and what its disk holds stays in
   the bucket until its wipe.
 - **What it keeps** is meta its releases before ignore, never a row of

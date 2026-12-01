@@ -148,13 +148,41 @@ pub struct Copied {
 }
 
 /// What the hold's answer leaves out of the save, read as the save reads
-/// it (gitignore, anchored at `data`); an answer the platform would refuse
-/// fails the move (the save then kept everything, which no copy matches).
-pub fn left_out(data: &Path, answer: &str) -> Result<ignore::gitignore::Gitignore, String> {
+/// it (the cell's `save`, `fragment_core::computer::{SAVED_DIRS,
+/// work_left_out}`): `/data` but its work is one record, which leaves out
+/// every pattern (gitignore, anchored at `/data`); its work is another,
+/// which leaves out only the patterns under `/work/` (that prefix cut),
+/// never one at its top that could reach all of it (`**`), nor the work
+/// itself (Codex on FIN-851: `/work/` in an answer leaves no work out).
+pub struct LeftOut {
+    home: ignore::gitignore::Gitignore,
+    work: ignore::gitignore::Gitignore,
+    work_root: PathBuf,
+}
+
+impl LeftOut {
+    /// Whether the save leaves `path` (under `/data`, a folder when `dir`) out.
+    pub fn leaves_out(&self, path: &Path, dir: bool) -> bool {
+        if path == self.work_root {
+            return false;
+        }
+        let rules = if path.starts_with(&self.work_root) { &self.work } else { &self.home };
+        rules.matched(path, dir).is_ignore()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.home.is_empty()
+    }
+}
+
+/// The hold's `answer` read (`LeftOut`); one the platform would refuse fails
+/// the move (the save then kept everything, which no copy matches).
+pub fn left_out(data: &Path, answer: &str) -> Result<LeftOut, String> {
     if answer.len() > ANSWER_MAX_BYTES {
         return Err(format!("the hold's answer is {} bytes, past {ANSWER_MAX_BYTES}", answer.len()));
     }
-    let mut b = ignore::gitignore::GitignoreBuilder::new(data);
+    let work_root = data.join("work");
+    let (mut home, mut work) = (ignore::gitignore::GitignoreBuilder::new(data), ignore::gitignore::GitignoreBuilder::new(&work_root));
     let mut n = 0;
     for line in answer.lines().map(str::trim).filter(|l| !l.is_empty()) {
         n += 1;
@@ -162,9 +190,13 @@ pub fn left_out(data: &Path, answer: &str) -> Result<ignore::gitignore::Gitignor
         if !ok || n > PATTERNS_MAX {
             return Err(format!("the hold's answer names {line:?}, which the save refuses"));
         }
-        b.add_line(None, line).map_err(|e| format!("the hold's answer: {e}"))?;
+        home.add_line(None, line).map_err(|e| format!("the hold's answer: {e}"))?;
+        if let Some(p) = line.strip_prefix("/work/").filter(|p| !p.is_empty() && !p.starts_with("**")) {
+            work.add_line(None, &format!("/{p}")).map_err(|e| format!("the hold's answer: {e}"))?;
+        }
     }
-    b.build().map_err(|e| format!("the hold's answer: {e}"))
+    let built = |b: ignore::gitignore::GitignoreBuilder| b.build().map_err(|e| format!("the hold's answer: {e}"));
+    Ok(LeftOut { home: built(home)?, work: built(work)?, work_root })
 }
 
 /// Its path under `root` as the manifest names it.
@@ -269,7 +301,11 @@ fn formats(p: &str, depth: usize) -> bool {
 /// replaces), each entry written to `manifest` in the walk's order (names
 /// sorted), then each of `puts`, written to `puts_out`. Folders get their
 /// owner, mode and times last, deepest first. By `deadline`, or it fails.
-pub fn copy_tree(src: &Path, dest: &Path, out: &ignore::gitignore::Gitignore, skip: &[String], puts: &[Put], manifest: &mut dyn Write, deadline: Instant) -> Result<(Copied, Vec<Entry>), String> {
+pub fn copy_tree(src: &Path, dest: &Path, out: &LeftOut, skip: &[String], puts: &[Put], manifest: &mut dyn Write, deadline: Instant) -> Result<(Copied, Vec<Entry>), String> {
+    // never a silent hole: the new disk's root holds its format's own
+    if src.join(LOST_FOUND).symlink_metadata().is_ok() {
+        return Err(format!("{} holds {LOST_FOUND}, which a new disk's format holds itself", src.display()));
+    }
     let left = std::fs::read_dir(dest).map_err(|e| format!("{}: {e}", dest.display()))?.filter_map(Result::ok).filter(|e| e.file_name() != LOST_FOUND).count();
     if left > 0 {
         return Err(format!("the new disk at {} is not empty", dest.display()));
@@ -283,7 +319,7 @@ pub fn copy_tree(src: &Path, dest: &Path, out: &ignore::gitignore::Gitignore, sk
     let walk = walker(src).into_iter().filter_entry(|e| {
         let Ok(p) = rel(src, e.path()) else { return true };
         let dir = e.file_type().is_dir();
-        !(formats(&p, e.depth()) || skip.contains(&p) || replaced.contains(p.as_str()) || (e.depth() > 0 && out.matched(e.path(), dir).is_ignore()))
+        !(skip.contains(&p) || replaced.contains(p.as_str()) || (e.depth() > 0 && out.leaves_out(e.path(), dir)))
     });
     // bounded by ENTRIES_MAX and the deadline
     for e in walk {
@@ -559,6 +595,14 @@ pub fn check(places: &Places, deadline: Instant) -> Result<Value, String> {
     Ok(json!({ "move": "checked", "entries": checked.entries, "files": checked.files, "bytes": checked.bytes, "mountMs": mount_ms, "ms": t0.elapsed().as_millis() as u64 }))
 }
 
+/// A copy that cannot be taken at this sleep for a reason that passes (an
+/// image's: Hermes' database kept live by its hold): its one line,
+/// `{"move": "waits"}`, exit 0. The platform spends no try on it.
+pub fn waits(why: &str) -> ! {
+    println!("{}", json!({ "move": "waits", "why": why }));
+    std::process::exit(0);
+}
+
 /// `computer-move copy|check --ms <bound>`: the step, its one line, and
 /// its exit (0 only when it did all it says). `skip` and `puts`: the
 /// image's (Hermes' held copies; none for the stub).
@@ -713,15 +757,37 @@ mod tests {
     fn the_hold_answer_is_read_as_the_save_reads_it() {
         let root = Path::new("/data");
         let out = left_out(root, ANSWER).unwrap();
-        assert!(out.matched("/data/hermes/state.db", false).is_ignore());
-        assert!(out.matched("/data/work/a/home/.cache/pip", true).is_ignore());
-        assert!(!out.matched("/data/work/a/home/.cache", true).is_ignore());
-        assert!(!out.matched("/data/hermes/config.yaml", false).is_ignore());
+        let leaves = |p: &str, dir: bool| out.leaves_out(Path::new(p), dir);
+        assert!(leaves("/data/hermes/state.db", false));
+        assert!(leaves("/data/work/a/home/.cache/pip", true));
+        assert!(!leaves("/data/work/a/home/.cache", true));
+        assert!(!leaves("/data/hermes/config.yaml", false));
+        // the work's record leaves out only what is named under `/work/`,
+        // never the work itself, nor a pattern that could reach all of it
+        let wide = left_out(root, "/work/\n/work/**/x\n**/x\n/work/a/cache/\n").unwrap();
+        let leaves = |p: &str, dir: bool| wide.leaves_out(Path::new(p), dir);
+        assert!(!leaves("/data/work", true) && !leaves("/data/work/b/x", false), "the work kept as its save keeps it");
+        assert!(leaves("/data/work/a/cache", true), "a pattern under /work/ applies");
+        assert!(leaves("/data/hermes/x", false), "a pattern of /data's own applies there");
         for bad in ["$(rm -rf /)\n", "a b\n", "!keep\n"] {
             assert!(left_out(root, bad).is_err(), "{bad:?}");
         }
         assert!(left_out(root, &"a\n".repeat(PATTERNS_MAX + 1)).is_err());
         assert!(left_out(root, "").unwrap().is_empty());
+    }
+
+    /// Goal (Codex on FIN-851): a `/data` that holds `lost+found` is never
+    /// copied without it: the move fails, saying so.
+    #[test]
+    fn a_data_with_lost_found_is_refused() {
+        let t = tmp("lost-found");
+        let (src, dest) = (t.0.join("data"), t.0.join("disk"));
+        data(&src);
+        std::fs::create_dir_all(src.join(LOST_FOUND)).unwrap();
+        std::fs::write(src.join(LOST_FOUND).join("mine"), b"x").unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        let none = left_out(&src, "").unwrap();
+        assert!(copy_tree(&src, &dest, &none, &[], &[], &mut vec![], far()).unwrap_err().contains(LOST_FOUND));
     }
 
     /// Goal: a file gone as the copy reaches it (a tool's, deleted under

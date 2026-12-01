@@ -11,12 +11,16 @@
 //! authority, a try is spent, and what the try put in the bucket is
 //! deleted at a later sleep's move, before anything is put again.
 
-use fragment_core::computer::{fpac, moving, Phase, Saving};
+use fragment_core::computer::{fpac, moving, NotChosen, Phase, Saving};
 use serde_json::{json, Value};
 use worker::wasm_bindgen::JsValue;
 use worker::{console_error, console_log, SqlStorageValue};
 
-use super::{wiped_computer, ComputerCell, MetaKey, AFTER_SNAPSHOT_MS, MARK_EXEC_MS, SNAPSHOT_MIN_MS, WIPE_PAGES_PER_CALL};
+use super::{wiped_computer, ComputerCell, MetaKey, AFTER_SNAPSHOT_MS, MARK_EXEC_MS, RUNTIME_IDLE_MS, SNAPSHOT_MIN_MS, WIPE_PAGES_PER_CALL};
+
+// each arm of its route sets its runtime's idle stop to `RUNTIME_IDLE_MS`
+// from then: past any move's whole time
+const _: () = assert!(moving::MOVE_MAX_MS < RUNTIME_IDLE_MS, "a move ends before its runtime's idle stop, set again by each arm");
 use crate::error::{CellError, CellResult};
 use crate::js;
 
@@ -28,6 +32,16 @@ pub(super) enum Moved {
     Under,
     /// It moved: its stop goes on with no snapshot, its next start a disk's.
     Switched,
+}
+
+/// How a move's steps ended, but failed.
+enum Stepped {
+    /// The lever's `cut`: as if its isolate went.
+    Cut,
+    /// The guest waits for a later sleep (`moving::Said::Waits`).
+    Waits(String),
+    /// Copied and checked: the head checked, and the copy's line.
+    Done(fpac::Head, Value),
 }
 
 /// The test levers' failures (`fpac-move-fail`), taken by the next move.
@@ -125,8 +139,14 @@ impl ComputerCell {
         }
         let switched = match steps {
             // the lever's `cut`: as if this isolate went, its state kept
-            Ok(None) => return Moved::Under,
-            Ok(Some((head, copied))) => self.switch(generation, &head).map(|()| copied),
+            Ok(Stepped::Cut) => return Moved::Under,
+            // nothing put: no try spent, its state gone
+            Ok(Stepped::Waits(why)) => {
+                let _ = self.delete_meta(MetaKey::MoveLife);
+                move_said(id, generation, "not now", &why, 0);
+                return Moved::No;
+            }
+            Ok(Stepped::Done(head, copied)) => self.switch(generation, &head).map(|()| copied),
             Err(why) => Err(CellError::host(why)),
         };
         match switched {
@@ -142,23 +162,21 @@ impl ComputerCell {
         }
     }
 
-    /// The copy and the check, within `budget_ms`: the head checked and the
-    /// copy's line, or why not. `None`: the lever cut it.
-    async fn move_steps(&self, generation: u64, id: &str, budget_ms: i64, lever: Option<&str>) -> Result<Option<(fpac::Head, Value)>, String> {
+    /// The copy and the check, within `budget_ms`, or why not.
+    async fn move_steps(&self, generation: u64, id: &str, budget_ms: i64, lever: Option<&str>) -> Result<Stepped, String> {
         let g = JsValue::from_f64(generation as f64);
         let (copy_ms, check_ms) = moving::bounds(budget_ms);
-        // its runtime's idle stop moved past the move (about ten minutes
-        // into a sleep, it would cut it short)
-        if self.call("idleFor", &[g.clone(), JsValue::from_f64((budget_ms + super::RUNTIME_IDLE_MS) as f64)]).await.ok().and_then(|r| r.as_bool()) != Some(true) {
-            return Err("its idle stop was not moved".into());
-        }
         self.arm_move(generation, id, generation, None).await?;
         let exec_ms = if lever == Some("copy") { LEVER_KILL_MS } else { copy_ms + moving::EXEC_SLACK_MS };
         let (exit, out) = self.move_exec(&g, json!([moving::MOVE, "copy", "--ms", copy_ms.to_string()]), exec_ms).await;
-        let copied = moving::answer(exit, &out, "copied").map_err(|why| format!("its copy: {why}"))?;
+        let copied = match moving::answer(exit, &out, "copied") {
+            moving::Said::Done(v) => v,
+            moving::Said::Waits(why) => return Ok(Stepped::Waits(why)),
+            moving::Said::Failed(why) => return Err(format!("its copy: {why}")),
+        };
         console_log!("{}", json!({ "computer": id, "move": "copied", "generation": generation, "said": copied }));
         if lever == Some("cut") {
-            return Ok(None);
+            return Ok(Stepped::Cut);
         }
         if lever == Some("mismatch") {
             self.move_exec(&g, json!(["sh", "-c", LEVER_MISMATCH]), MARK_EXEC_MS).await;
@@ -170,9 +188,12 @@ impl ComputerCell {
         let handed = (lever != Some("check")).then(|| head.encode());
         self.arm_move(generation, id, generation + 1, handed).await?;
         let (exit, out) = self.move_exec(&g, json!([moving::MOVE, "check", "--ms", check_ms.to_string()]), check_ms + moving::EXEC_SLACK_MS).await;
-        let checked = moving::answer(exit, &out, "checked").map_err(|why| format!("its check: {why}"))?;
+        let checked = match moving::answer(exit, &out, "checked") {
+            moving::Said::Done(v) => v,
+            moving::Said::Waits(why) | moving::Said::Failed(why) => return Err(format!("its check: {why}")),
+        };
         console_log!("{}", json!({ "computer": id, "move": "checked", "generation": generation, "said": checked }));
-        Ok(Some((head, copied)))
+        Ok(Stepped::Done(head, copied))
     }
 
     /// Its route armed for the move's disk, as life `epoch`, handed `head`.
@@ -252,17 +273,32 @@ impl ComputerCell {
         if life.disk() || !this_stop {
             return Err(CellError::host("its sleep changed as it moved"));
         }
+        // a pin as it moved (no disk row yet, so its pin's rule let it) to
+        // an image that mounts no disk: its next start could not mount one
+        // (Codex on FIN-851)
+        if !self.meta(MetaKey::Image)?.is_some_and(|image| self.cfg.computer_disks.contains(&image)) {
+            return Err(CellError::host("it was pinned to an image that mounts no disk as it moved"));
+        }
         let ck = head.checkpoint.ok_or_else(|| CellError::host("a clean head names its checkpoint"))?;
         life.moved_onto_disk(generation);
         let text = serde_json::to_string(&life).map_err(|e| CellError::host(e.to_string()))?;
+        let now = js::now_ms();
+        // its saves set aside: kept a week whatever its exports save since
+        let mut saves = self.saves()?;
+        let lost = saves.set_all_aside(now);
+        let saves = serde_json::to_string(&saves).map_err(|e| CellError::host(e.to_string()))?;
         let head_row: Vec<SqlStorageValue> = vec![(fpac::DISK_VOLUME_BYTES as i64).into(), (head.epoch as i64).into(), (ck.epoch as i64).into(), (ck.seq as i64).into(), hex::encode(ck.sum).into()];
         let mut writes: Writes = vec![
             ("INSERT INTO disk (id, volume_bytes, head_epoch, head_ck_epoch, head_ck_seq, head_ck_sum, head_clean, came_up) VALUES (0, ?, ?, ?, ?, ?, 1, 1)", head_row),
             (SET_META, vec![MetaKey::Lifecycle.key().into(), text.into()]),
-            (SET_META, vec![MetaKey::MovedAt.key().into(), js::now_ms().to_string().into()]),
+            (SET_META, vec![MetaKey::Saves.key().into(), saves.into()]),
+            (SET_META, vec![MetaKey::MovedAt.key().into(), now.to_string().into()]),
         ];
         writes.extend([MetaKey::MoveLife, MetaKey::MoveHead, MetaKey::MoveTries, MetaKey::MoveLeftovers].map(|k| (DELETE_META, vec![k.key().into()])));
         self.write_all(writes)?;
+        for record in &lost {
+            console_error!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "unforgotten": record["id"] }));
+        }
         let stored = self.disk()?.and_then(|d| d.head);
         assert_eq!(stored, Some(*head), "the head checked is the head stored");
         Ok(())
@@ -281,31 +317,38 @@ impl ComputerCell {
         }
     }
 
-    /// The way back after a move (an operator's choice of a save it had
-    /// before it, `choose_save`): off its disk, asleep, so its next start
-    /// restores that save, and never moved again by itself (its tries
-    /// spent). What its disk holds stays in the bucket (never condemn a
-    /// copy: it may hold newer writes) until its wipe.
-    pub(super) fn leave_disk(&self, id: &str) -> CellResult<()> {
-        if self.meta(MetaKey::MovedAt)?.is_none() || self.disk()?.is_none() {
-            return Ok(());
-        }
+    /// The way back after a move: an operator's choice of save `number`,
+    /// one it had before it moved (`choose_save`). Off its disk, asleep,
+    /// its next start restores that save, and it is never moved again by
+    /// itself (its tries spent). One transaction with the choice: a choice
+    /// refused writes nothing (Codex on FIN-851). What its disk holds stays
+    /// in the bucket (never condemn a copy: it may hold newer writes) until
+    /// its wipe. `None`: no such move or save, the usual choice's.
+    pub(super) fn way_back(&self, id: &str, number: u64, now_ms: i64) -> CellResult<Option<Result<Vec<Value>, NotChosen>>> {
+        let Some(moved_at) = self.meta(MetaKey::MovedAt)?.and_then(|t| t.parse::<i64>().ok()) else { return Ok(None) };
         let mut life = self.lifecycle()?;
-        if life.running().is_some() {
-            return Err(CellError::host("it is running"));
+        let mut saves = self.saves()?;
+        if !life.disk() || self.disk()?.is_none() || !saves.every_save().iter().any(|s| s.number == number && s.at_ms <= moved_at) {
+            return Ok(None);
+        }
+        let chosen = saves.choose(number, now_ms);
+        if chosen.is_err() || life.running().is_some() {
+            return Ok(Some(chosen));
         }
         life.left_disk();
         let text = serde_json::to_string(&life).map_err(|e| CellError::host(e.to_string()))?;
+        let saves = serde_json::to_string(&saves).map_err(|e| CellError::host(e.to_string()))?;
         self.write_all(vec![
             ("DELETE FROM disk WHERE id = 0", vec![]),
             (SET_META, vec![MetaKey::Lifecycle.key().into(), text.into()]),
+            (SET_META, vec![MetaKey::Saves.key().into(), saves.into()]),
             (SET_META, vec![MetaKey::MoveTries.key().into(), moving::TRIES_MAX.to_string().into()]),
             // its disk's objects, kept, for its wipe to find
             (SET_META, vec![MetaKey::MoveLeftovers.key().into(), "1".into()]),
             (DELETE_META, vec![MetaKey::MovedAt.key().into()]),
         ])?;
-        console_log!("{}", json!({ "computer": id, "move": "went back", "why": "an operator chose a save it had before its move" }));
-        Ok(())
+        move_said(id, 0, "went back", "an operator chose a save it had before its move", number as i64);
+        Ok(Some(chosen))
     }
 
     /// The lever `fpac-move-fail`: the next move fails at `step`.
