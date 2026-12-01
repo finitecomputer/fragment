@@ -41,7 +41,7 @@ const CRASH_EVERY: u32 = 10;
 const FILL_MIB: u32 = 64;
 
 /// The disks' cleaner (FIN-783), checked beside DISK_CHECKS.
-const CLEAN_CHECK: &str = "asleep after many lives, its disk's cleaner (its age floor lowered: a test fleet's disk has nothing a day old) deletes what no kept checkpoint names, a second pass finds nothing more, and the wake after reads every file; then the head before it (`back`) still opens";
+const CLEAN_CHECK: &str = "asleep after many lives, its disk's cleaner (its age floor lowered: a test fleet's disk has nothing a day old) deletes what no kept checkpoint names, a second pass finds nothing more (a plan-only deployment's: plans it, deletes nothing, and plans the same again), and the wake after reads every file; then the head before it (`back`) still opens";
 
 const DISK_CHECKS: [&str; 16] = [
     "a computer made while its image goes on disks is on one: a new disk of 20,000 MiB, no head yet",
@@ -234,9 +234,16 @@ fn disk_checks(s: &mut Suite, api: &Api) -> Result<()> {
     }
     let (done, more) = (&first["cleaned"], &again["cleaned"]);
     println!("      (its cleaner: {} of {} objects planned and deleted, {} of {} bytes; a second pass planned {})", done["deleted"], done["objects"], done["plannedBytes"], done["bytes"], more["planned"]);
+    // a deployment that deletes (the e2e node's), or plans alone (a hosted
+    // run on one whose config says nothing: preview's default)
+    let passes = match first["delete"].as_bool() {
+        Some(true) => done["deleted"].as_u64().is_some_and(|d| d > 0) && done["deleted"] == done["planned"] && more["planned"] == 0,
+        Some(false) => done["planned"].as_u64().is_some_and(|p| p > 0) && done["deleted"] == 0 && more["planned"] == done["planned"] && more["deleted"] == 0,
+        None => false,
+    };
     s.ok(
         CLEAN_CHECK,
-        slept && aged.status == 200 && first["delete"] == true && done["skipped"].is_null() && done["deleted"].as_u64().is_some_and(|d| d > 0) && done["deleted"] == done["planned"] && more["planned"] == 0 && woke && reads.iter().all(|(ok, _)| *ok),
+        slept && aged.status == 200 && done["skipped"].is_null() && passes && woke && reads.iter().all(|(ok, _)| *ok),
         json!({ "first": first, "again": again, "reads": reads.iter().map(|(_, r)| r).collect::<Vec<_>>() }),
     );
 
