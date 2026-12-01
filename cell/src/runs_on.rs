@@ -616,10 +616,11 @@ impl FragmentCell {
     /// `until`, or lets go (0) as it ends (docs/migrations.md, "Kept awake
     /// while it imports"): its copy outlives the turn that began it, and a
     /// sleep would cut it (FIN-868). An agent that runs on none holds
-    /// nothing. The same hold again is the same.
+    /// nothing. The same hold again is the same; its computer keeps each
+    /// agent's apart.
     pub(crate) async fn import_hold(&self, until: i64) -> CellResult<()> {
         let Some(computer) = self.meta(MetaKey::Computer)? else { return Ok(()) };
-        crate::computer::ask(&self.env, &computer, "computer/importing", &json!({ "until": until })).await.map(drop)
+        crate::computer::ask(&self.env, &computer, "computer/importing", &json!({ "agent": self.name()?, "until": until })).await.map(drop)
     }
 
     /// Its agent was added to a fragment (`AgentJoined`, from that

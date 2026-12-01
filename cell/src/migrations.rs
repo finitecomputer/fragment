@@ -1371,13 +1371,19 @@ impl MigrationsCell {
     /// One routine into `agent`'s own fragment, for `stage`, while the
     /// move still imports it: its computer held awake to the import's day's
     /// end, on the platform's clock (the clock lever moves the object's).
+    /// An import that ended while it went (its `done`, whose let-go may
+    /// have landed first) lets go again after it (Codex, FIN-868).
     async fn routine(&self, stage: &str, agent: &str) -> CellResult<()> {
         let m = self.of_stage(stage)?;
         let Some(until) = m.import_until().filter(|_| m.stage().as_deref() == Some(stage)) else { return Ok(()) };
         let fragment = agent_fragment(&self.env, agent).await?;
         let key = m.routine_key().ok_or_else(|| CellError::host(format!("{stage} is no import's")))?;
         let until = until - (self.now()? - js::now_ms());
-        crate::fragment::call(&self.env, &fragment, &Routine { key, text: machine::routine_text(stage), until }).await
+        crate::fragment::call(&self.env, &fragment, &Routine { key, text: machine::routine_text(stage), until }).await?;
+        match self.of_stage(stage)?.import_until() {
+            Some(_) => Ok(()),
+            None => crate::fragment::call(&self.env, &fragment, &ImportHold { until: 0 }).await,
+        }
     }
 
     fn cutoff_ms(&self) -> Option<i64> {

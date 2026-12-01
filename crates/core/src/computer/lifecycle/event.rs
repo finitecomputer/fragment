@@ -140,11 +140,12 @@ pub enum Event {
     Restart { generation: u64 },
     /// The owner's plan changed: an always-on computer never sleeps.
     AlwaysOn { on: bool },
-    /// A move's import into one of its agents holds it awake until
-    /// `until_ms`, whatever its owner's seat (docs/migrations.md, "Kept
-    /// awake while it imports"): as the import's routine lands, its day's
-    /// end; 0, as it ends, lets go. Asleep, a hold to come starts it.
-    Importing { until_ms: i64 },
+    /// A move's import into its agent `agent` (that agent's fragment) holds
+    /// it awake until `until_ms`, whatever its owner's seat
+    /// (docs/migrations.md, "Kept awake while it imports"): as the import's
+    /// routine lands, its day's end; 0, as it ends, lets go of that agent's
+    /// hold alone. Asleep, a hold to come starts it.
+    Importing { agent: String, until_ms: i64 },
     /// An operator chose the save its next start restores, setting the
     /// newer ones aside (`Saves::choose`), while no container ran: the
     /// saves were at fault, not the computer, so its strikes are counted

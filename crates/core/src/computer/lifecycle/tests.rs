@@ -462,48 +462,67 @@ fn always_on_never_sleeps_nor_meters() {
 /// Goal (FIN-868): a move's import holds its computer awake, whatever its
 /// owner's seat, once the turn that left its copy running has ended: past
 /// its idle wait, to the hold's end, metered as any awake time. Its end
-/// (0) lets go, and it sleeps as nothing else holds it. Restart: stored
-/// and read back mid-hold, it holds the same. Invalid: a hold asked past
-/// a day is held a day; one already past holds and starts nothing. Asleep,
-/// a hold starts it; its owner's sleep lets it go. Method: the routine's
-/// turn, then the alarms as the DO fires them.
+/// (0) lets go of its own hold alone: another agent's import on the same
+/// computer still holds it (Codex), and it sleeps once none does. Restart:
+/// stored and read back mid-hold, it holds the same. Invalid: a hold asked
+/// past a day is held a day; one already past holds and starts nothing;
+/// one past `IMPORTS_MAX` is refused. Asleep, a hold starts it; its owner's
+/// sleep lets every one go. Method: the routine's turn, then the alarms as
+/// the DO fires them.
 #[test]
 fn an_import_holds_it_awake_until_it_ends() {
     const HOUR: i64 = 3_600_000;
+    let hold = |agent: &str, until_ms: i64| Event::Importing { agent: agent.into(), until_ms };
     let mut l = Lifecycle::new();
     let g = started(&mut l, T);
     l.apply(Event::Opened { socket: Socket::Keepalive }, T + 4_000);
-    l.apply(Event::Importing { until_ms: T + 24 * HOUR }, T + 5_000);
+    l.apply(hold("a--1", T + 24 * HOUR), T + 5_000);
     // the agent replied: its turn ends, its copy still running
     l.apply(Event::Closed { socket: Socket::Keepalive }, T + 60_000);
     let (_, slept) = run_alarms(&mut l, T + 3 * HOUR);
     assert_eq!(slept, None, "held past its idle wait");
+    // another agent's import begins, ending sooner; the first's again replaces its own
+    l.apply(hold("b--2", T + 12 * HOUR), T + 3 * HOUR);
+    l.apply(hold("a--1", T + 24 * HOUR), T + 3 * HOUR);
     l = Lifecycle::read(&serde_json::to_string(&l).unwrap()).unwrap().0;
+    assert_eq!(l.imports(), [("b--2".to_string(), T + 12 * HOUR), ("a--1".to_string(), T + 24 * HOUR)], "one hold an agent, read back as kept");
     let (_, slept) = run_alarms(&mut l, T + 6 * HOUR);
     assert_eq!(slept, None, "read back, held the same");
     assert!(l.metered_to_ms > T + 6 * HOUR - METER_EVERY_MS, "its awake time is metered as any: {}", l.metered_to_ms);
-    // its import ended: let go, and asleep at the next alarm (its idle wait long past)
-    let done = T + 6 * HOUR + 1;
-    let s = l.apply(Event::Importing { until_ms: 0 }, done);
-    assert!(s.alarm_ms.is_some_and(|at| at <= done), "its alarm is due: {s:?}");
+    // the first import ends: the second still holds it
+    l.apply(hold("a--1", 0), T + 6 * HOUR);
+    let (_, slept) = run_alarms(&mut l, T + 9 * HOUR);
+    assert_eq!((slept, l.imports()), (None, &[("b--2".to_string(), T + 12 * HOUR)][..]), "one import's end lets go of its own hold alone");
+    // the second ends too: asleep at the next alarm (its idle wait long past)
+    let done = T + 9 * HOUR + 1;
+    let s = l.apply(hold("b--2", 0), done);
+    assert!(s.alarm_ms.is_some_and(|at| at <= done) && l.imports().is_empty(), "its alarm is due: {s:?}");
     let s = l.apply(Event::Alarm, done);
     assert_eq!(s.actions.last(), Some(&Action::Sleep { generation: g }), "{s:?}");
-    // invalid: a month's hold is a day's; one past holds nothing
+    // invalid: a month's hold is a day's; one past holds nothing; past the bound, refused
     let mut l = Lifecycle::new();
     started(&mut l, T);
-    l.apply(Event::Importing { until_ms: T + 30 * 24 * HOUR }, T + 5_000);
-    assert_eq!(l.import_until_ms, T + 5_000 + IMPORT_HOLD_MAX_MS, "held a day at most");
+    l.apply(hold("a--1", T + 30 * 24 * HOUR), T + 5_000);
+    assert_eq!(l.imports(), [("a--1".to_string(), T + 5_000 + IMPORT_HOLD_MAX_MS)], "held a day at most");
+    for n in 1..IMPORTS_MAX {
+        assert_eq!(l.apply(hold(&format!("x--{n}"), T + HOUR), T + 6_000).refused, None);
+    }
+    let s = l.apply(hold("y--1", T + HOUR), T + 6_000);
+    assert!(s.refused.is_some() && l.imports().len() == IMPORTS_MAX, "{s:?}");
+    let s = l.apply(hold("y--1", T + 2 * HOUR), T + HOUR);
+    assert!(s.refused.is_none() && l.imports().len() == 2, "room again once the others' end passed: {s:?}");
     let mut l = Lifecycle::new();
-    let s = l.apply(Event::Importing { until_ms: T - 1 }, T);
+    let s = l.apply(hold("a--1", T - 1), T);
     assert_eq!((s.actions, l.phase.clone()), (vec![], Phase::ASLEEP), "a hold already past starts nothing");
-    // asleep, a hold starts it; its owner's sleep lets it go
-    let s = l.apply(Event::Importing { until_ms: T + 24 * HOUR }, T + 1_000);
+    // asleep, a hold starts it; its owner's sleep lets every one go
+    let s = l.apply(hold("a--1", T + 24 * HOUR), T + 1_000);
     assert_eq!(s.actions, vec![Action::Start { generation: 1 }]);
+    l.apply(hold("b--2", T + 24 * HOUR), T + 2_000);
     l.apply(Event::Ready { generation: 1 }, T + 4_000);
     let s = l.apply(Event::Sleep, T + 10_000);
     assert_eq!(s.actions.last(), Some(&Action::Sleep { generation: 1 }), "{s:?}");
     let s = l.apply(Event::Asleep { generation: 1 }, T + 16_000);
-    assert!(!s.actions.iter().any(|a| matches!(a, Action::Start { .. })) && l.phase == Phase::ASLEEP, "its owner's sleep let it go: {s:?}");
+    assert!(!s.actions.iter().any(|a| matches!(a, Action::Start { .. })) && l.phase == Phase::ASLEEP && l.imports().is_empty(), "its owner's sleep let them go: {s:?}");
 }
 
 /// Goal: the state survives a restart of its Durable Object (it is kept

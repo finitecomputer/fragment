@@ -4,7 +4,7 @@
 use fragment_proto::computer::LifeEnd;
 use serde::{Deserialize, Serialize};
 
-use crate::computer::limits::{ALARM_LATE_MS, IDLE_MS, IMPORT_HOLD_MAX_MS, KEEPALIVES_LOST_MAX, METER_EVERY_MS, SAVES_KEPT, SAVE_EVERY_MS, SAVE_SETTLE_MS, SLEEP_DEADLINE_MS, STARTS_FAILED_MAX, START_DEADLINE_MS, STOP_LOOK_MS, WONT_WAKE_RETRY_MS};
+use crate::computer::limits::{ALARM_LATE_MS, IDLE_MS, IMPORTS_MAX, IMPORT_HOLD_MAX_MS, KEEPALIVES_LOST_MAX, METER_EVERY_MS, SAVES_KEPT, SAVE_EVERY_MS, SAVE_SETTLE_MS, SLEEP_DEADLINE_MS, STARTS_FAILED_MAX, START_DEADLINE_MS, STOP_LOOK_MS, WONT_WAKE_RETRY_MS};
 
 mod event;
 mod legacy;
@@ -240,14 +240,17 @@ pub struct Lifecycle {
     /// and asks again, and is heard (Codex on #1552).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     saved_asked_ms: Option<i64>,
-    /// A move's import into one of its agents holds it awake until this
-    /// (`Event::Importing`), whatever its owner's seat: its copy outlives
-    /// the turn that began it, and a sleep would cut it (FIN-868). Held as
-    /// a wake's hold is (metered as any awake time, let go by its owner's
-    /// sleep), at most `IMPORT_HOLD_MAX_MS` from when it was asked. 0 for
-    /// none, and in a lifecycle stored before it was kept.
-    #[serde(default, skip_serializing_if = "is_zero")]
-    import_until_ms: i64,
+    /// The moves' imports into its agents, each holding it awake until its
+    /// end (`Event::Importing`), whatever its owner's seat: an import's copy
+    /// outlives the turn that began it, and a sleep would cut it (FIN-868).
+    /// By agent fragment, as a computer runs several: an import's end lets
+    /// go of its own hold alone. Held as a wake's hold is (metered as any
+    /// awake time, let go by its owner's sleep), each at most
+    /// `IMPORT_HOLD_MAX_MS` from its ask, at most `IMPORTS_MAX`; one past
+    /// its end goes at the next. None in a lifecycle stored before they
+    /// were kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    imports: Vec<(String, i64)>,
 }
 
 impl Default for Lifecycle {
@@ -317,7 +320,7 @@ impl Lifecycle {
             disk: false,
             export_due_ms: None,
             saved_asked_ms: None,
-            import_until_ms: 0,
+            imports: vec![],
         }
     }
 
@@ -381,9 +384,10 @@ impl Lifecycle {
         self.held_until_ms
     }
 
-    /// Until when a move's import holds it awake (0: none).
-    pub fn import_until_ms(&self) -> i64 {
-        self.import_until_ms
+    /// The moves' imports holding it awake: each agent fragment's, and
+    /// until when.
+    pub fn imports(&self) -> &[(String, i64)] {
+        &self.imports
     }
 
     fn hold(&mut self, until_ms: i64) {
@@ -391,16 +395,16 @@ impl Lifecycle {
     }
 
     /// Until when its holds keep it, with nothing open: a wake's or a
-    /// socket's (`held_until_ms`), or an import's (`import_until_ms`).
+    /// socket's (`held_until_ms`), or an import's (`imports`).
     fn holds_until_ms(&self) -> i64 {
-        self.held_until_ms.max(self.import_until_ms)
+        self.imports.iter().map(|(_, until)| *until).fold(self.held_until_ms, i64::max)
     }
 
     /// Its owner's sleep lets go of every hold, an import's too (the
     /// import's next routine holds it again).
     fn let_go(&mut self, now_ms: i64) {
         self.held_until_ms = now_ms;
-        self.import_until_ms = 0;
+        self.imports.clear();
     }
 
     /// Whether anything still wants it awake at `now`.
@@ -996,11 +1000,18 @@ impl Lifecycle {
                     self.start(now_ms, &mut step);
                 }
             }
-            (phase, Event::Importing { until_ms }) => {
-                // at most a day from its ask, whatever it asked; 0 lets go
-                self.import_until_ms = until_ms.clamp(0, now_ms + IMPORT_HOLD_MAX_MS);
-                if matches!(phase, Phase::Asleep { retry: None }) && now_ms < self.import_until_ms {
-                    self.start(now_ms, &mut step);
+            (phase, Event::Importing { agent, until_ms }) => {
+                // its agent's hold replaced, at most a day from its ask (0,
+                // or a time past, lets go of it); the others' as they were,
+                // but those past their end
+                self.imports.retain(|(a, until)| *a != agent && *until > now_ms);
+                if until_ms > now_ms && self.imports.len() >= IMPORTS_MAX {
+                    step.refused = Some(format!("{IMPORTS_MAX} imports hold it already"));
+                } else if until_ms > now_ms {
+                    self.imports.push((agent, until_ms.min(now_ms + IMPORT_HOLD_MAX_MS)));
+                    if matches!(phase, Phase::Asleep { retry: None }) {
+                        self.start(now_ms, &mut step);
+                    }
                 }
             }
             (Phase::Asleep { retry: Some(retry) }, Event::Alarm) => {

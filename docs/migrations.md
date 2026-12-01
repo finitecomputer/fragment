@@ -312,11 +312,14 @@ whatever its person's seat:
   agent's computer awake until the import's day ends (`DONE_MS` after
   it began: `Move::import_until`), as the agent's fragment appends it
   (runs_on.rs `import_hold`; the lifecycle's `Event::Importing`). The
-  agent's `done` lets go (the router, after the object takes it), and the
-  computer sleeps as its seat says again. A move held, or ended by staff,
-  lets go at that day's end, as does a let-go that failed. Its awake time
-  is metered as any (a comped `seat`'s, against what it includes). Its
-  owner's Sleep lets it go, until the next routine.
+  computer keeps each agent's hold apart, as it runs several. The
+  agent's `done` lets go of its own (the router, after the object takes
+  it), and the computer sleeps as its seat says again; a routine still on
+  its way as the import ended lets go again after it lands. A move held,
+  or ended by staff, lets go at that day's end, as does a let-go that
+  failed. Its awake time is metered as any (a comped `seat`'s, against
+  what it includes). Its owner's Sleep lets every hold go, until the next
+  routine.
 - **A quiet import is asked again.** Every read of the stage (its open,
   a range of its zip, a copy) is the import's word, kept a minute apart
   at most (`progress_ms`, `HEARD_EVERY_MS`). An opened import whose
@@ -324,7 +327,9 @@ whatever its person's seat:
   again, under a key of its own, each quiet hour of its day: an agent
   whose copy ended, or stopped on an error that passes, goes on from its
   `progress.md`, and every step of the skill is safe to run twice. At its
-  day's end it is held, as before.
+  day's end it is held, as before. Migrations step 8 gave the imports in
+  flight as it deployed this deadline, and makes the release forward
+  only: the one before would find such a row due and change nothing.
 
 ### The stage
 

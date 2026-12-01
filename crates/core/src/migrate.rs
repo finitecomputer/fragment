@@ -181,7 +181,7 @@ pub const VAULT: Class = Class { name: "Vault", steps: &[step!("baseline", "vaul
 /// Every platform class, as the lock lists them.
 /// The finite.computer move's one object (docs/migrations.md): removable
 /// with the move, by a `deleted_classes` tag (the debt ledger).
-pub const MIGRATIONS: Class = Class { name: "Migrations", steps: &[step!("baseline", "migrations/0001_baseline.sql"), step!("opened_manifest", "migrations/0002_opened_manifest.sql"), step!("routine_generation", "migrations/0003_routine_generation.sql"), step!("people_by_person", "migrations/0004_people_by_person.sql"), step!("people_comped", "migrations/0005_people_comped.sql"), step!("withdrawn_why", "migrations/0006_withdrawn_why.sql"), step!("waiting_forward_only", "migrations/0007_waiting_forward_only.sql")], variants: &[], kept: &[] };
+pub const MIGRATIONS: Class = Class { name: "Migrations", steps: &[step!("baseline", "migrations/0001_baseline.sql"), step!("opened_manifest", "migrations/0002_opened_manifest.sql"), step!("routine_generation", "migrations/0003_routine_generation.sql"), step!("people_by_person", "migrations/0004_people_by_person.sql"), step!("people_comped", "migrations/0005_people_comped.sql"), step!("withdrawn_why", "migrations/0006_withdrawn_why.sql"), step!("waiting_forward_only", "migrations/0007_waiting_forward_only.sql"), step!("import_quiet", "migrations/0008_import_quiet.sql")], variants: &[], kept: &[] };
 
 /// Every platform class, as the lock lists them.
 pub const CLASSES: [&Class; 8] = [&FRAGMENT, &REGISTRY, &PRINCIPAL, &LEDGER, &COMPUTER, &SEARCH_INDEX, &VAULT, &MIGRATIONS];
@@ -892,6 +892,52 @@ mod tests {
         assert_eq!(db.count("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('org_members_org_email')"), 0, "the old index went");
         assert_eq!(db.count("SELECT COUNT(*) FROM sqlite_master WHERE name IN ('org_payers', 'org_members_offer_email')"), 2);
         assert_eq!(db.count("SELECT COUNT(*) FROM org_members"), 1);
+    }
+
+    /// Goal (FIN-868): an opened import that the release before stored
+    /// (its deadline its day's end) is given the deadline this release
+    /// keeps, an hour after its last word (`Move::deadline`), so one already
+    /// quiet is asked again at once; every other row keeps its own. Method:
+    /// the Migrations object before step 8, rows as that release wrote them
+    /// (an import opened, one not, one done, one of phase 2), then the class
+    /// as declared, twice.
+    #[test]
+    fn opened_imports_get_their_quiet_deadline() {
+        use crate::migrations::{Move, DONE_MS, KEEP_MS, OPEN_MS, QUIET_MS};
+        const S: i64 = 1_800_000_000_000;
+        let before = MIGRATIONS.steps.iter().position(|s| s.name == "waiting_forward_only").expect("step 7") + 1;
+        let steps: &'static [Step] = MIGRATIONS.steps;
+        let old = Class { name: MIGRATIONS.name, steps: &steps[..before], variants: MIGRATIONS.variants, kept: MIGRATIONS.kept };
+        let db = Lite::new();
+        assert_eq!(migrated(&db, &old, 1), Ok(Ran::Made { version: before as u32 }));
+        // (old, state, phase, opened, since, staged, routine, routines, expires, deadline as that release kept it)
+        let rows = [
+            ("o-quiet", "importing", "p1", 1, S, S, S + 60_000, 2, None, S + DONE_MS),
+            ("o-unopened", "importing", "p1", 0, S, S, S + 60_000, 1, None, S + 60_000 + OPEN_MS),
+            ("o-done", "retiring", "p1", 1, S + 3_600_000, S, S, 1, None, S + KEEP_MS),
+            ("o-late", "importing", "p2", 1, S + 90_000_000, S - 9_000_000_000, S + 90_000_000, 1, Some(S + 9_000_000_000), S + 90_000_000 + DONE_MS),
+        ];
+        for (o, state, phase, opened, since, staged, routine, routines, expires, deadline) in rows {
+            db.exec(&format!(
+                "INSERT INTO moves (old, workos_id, state, phase, attempt, agent, seq, since_ms, staged_ms, routine_ms, routines, opened, expires_ms, by_staff, deadline_ms, offer, generation)
+                 VALUES ('{o}', 'user_1', '{state}', '{phase}', 1, 'npub1agent', 0, {since}, {staged}, {routine}, {routines}, {opened}, {}, 0, {deadline}, '{{}}', 1);",
+                expires.map_or("NULL".to_string(), |e| e.to_string())
+            ))
+            .expect("a row as the release before wrote it");
+        }
+        let deadlines = |db: &Lite| -> Vec<(String, Option<i64>, Option<i64>)> {
+            let rows = db.rows("SELECT * FROM moves ORDER BY old").expect("the moves");
+            rows.iter().map(|r| (r["old"].as_str().unwrap_or_default().to_string(), r["deadline_ms"].as_i64(), Move::read(r).expect("a move reads").deadline())).collect()
+        };
+        assert_eq!(migrated(&db, &MIGRATIONS, 2), Ok(Ran::Migrated { from: before as u32, version: MIGRATIONS.steps.len() as u32 }));
+        let after = deadlines(&db);
+        for (o, stored, derived) in &after {
+            assert_eq!(stored, derived, "{o}: the deadline stored is the one this release derives");
+        }
+        let want = [("o-done", S + KEEP_MS), ("o-late", S + 90_000_000 + QUIET_MS), ("o-quiet", S + 60_000 + QUIET_MS), ("o-unopened", S + 60_000 + OPEN_MS)];
+        assert_eq!(after.iter().map(|(o, d, _)| (o.as_str(), d.unwrap_or(0))).collect::<Vec<_>>(), want, "the opened imports an hour from their routine; the rest as they were");
+        assert_eq!(migrated(&db, &MIGRATIONS, 3), Ok(Ran::Current { version: MIGRATIONS.steps.len() as u32 }));
+        assert_eq!(deadlines(&db), after, "a restart changes nothing");
     }
 
     /// Goal: the move's comps last until staff end them (FIN-463, Paul

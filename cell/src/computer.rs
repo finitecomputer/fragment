@@ -806,13 +806,15 @@ struct AlwaysOnBody {
     on: bool,
 }
 
-/// `computer/importing`'s body: a move's import holds it awake until
-/// `until` (Unix ms; 0 lets go).
+/// `computer/importing`'s body: a move's import into its agent fragment
+/// `agent` holds it awake until `until` (Unix ms; 0 lets go).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ImportingBody {
+    agent: String,
     until: i64,
 }
+const _: () = assert!(fragment_core::computer::IMPORTS_MAX as u64 == AGENTS_MAX, "an import holds it for each agent it runs");
 
 /// `computer/unassign`'s body: the agent fragment it runs no more, and,
 /// from that fragment's ended life (ended.rs), its agent: only that life's
@@ -3914,7 +3916,7 @@ impl ComputerCell {
                 // test waits for its bridge to take a lever's read so)
                 v["heard"] = json!(self.heard_ms.get());
                 v["heldUntil"] = json!(life.held_until_ms());
-                v["importUntil"] = json!(life.import_until_ms());
+                v["imports"] = Value::Object(life.imports().iter().map(|(agent, until)| (agent.clone(), json!(until))).collect());
                 v["phase"] = json!(life.phase);
                 v["failures"] = json!(life.failures());
                 // a container runs for this object, whichever start's
@@ -4154,8 +4156,10 @@ impl ComputerCell {
             "computer/importing" => {
                 let b: ImportingBody = body_json(&mut req).await?;
                 self.must(MetaKey::Id)?;
-                self.drive(Event::Importing { until_ms: b.until }).await?;
-                json_response(&json!({ "importUntil": self.lifecycle()?.import_until_ms() }))
+                if let Some(why) = self.drive(Event::Importing { agent: b.agent, until_ms: b.until }).await? {
+                    return Err(CellError::new(ErrorCode::Conflict, why));
+                }
+                json_response(&json!({}))
             }
             // an operator's pin (orgs.rs); its owner's is `PUT …/image`
             // the operators' SimpleX move of one of its agents (admin.rs
