@@ -538,6 +538,9 @@ struct FragmentRoot: View {
     @State private var openedApp: FragmentSummary?
     /// The page's height, of which the notices take at most a share.
     @State private var pageHeight: CGFloat = 800
+    @State private var pageWidth: CGFloat = 400
+    /// How far the sidebar is pulled out from the left edge, while closed.
+    @State private var sidebarPull: CGFloat = 0
     /// A cover of a notice that must be answered is up, or still going: from
     /// the notice's arrival to the cover's `onDismiss` (an answer's page waits
     /// for it, so a sheet never meets a cover going away).
@@ -573,40 +576,7 @@ struct FragmentRoot: View {
     }
     private func shell(_ api: FragmentAPI) -> some View {
         ZStack(alignment: .leading) {
-            // What they are told sits above the whole stack, so every page
-            // and every page pushed on it (Your Apps, Settings' own) has it,
-            // as the web's band is over every chat and Settings: one band,
-            // never one per page.
-            VStack(spacing: 0) {
-                // its notices glass, as iOS's banners are, over what the page
-                // beneath has (below: Home's wallpaper meets it without a seam)
-                // Home's alone: elsewhere Settings' Notices row counts them and
-                // opens them (a page's own top fade can't reach up under a band)
-                if page == .launcher && !showingApps {
-                    NoticesBand(library: library, api: api, maxHeight: pageHeight * 0.4, fanned: $noticesFanned, space: noticesSpace)
-                        // its glass's shadow over the page's top, not under it
-                        .zIndex(1)
-                }
-                    // Your Apps is pushed onto the page it was opened from, so
-                    // Back (and swiping back) returns to that chat or page.
-                    NavigationStack {
-                        content(api)
-                            .navigationTitle(title)
-                            .navigationBarTitleDisplayMode(.inline)
-                            .toolbar { topBar }
-                            .navigationDestination(isPresented: $showingApps) {
-                                AppsLibraryView(library: library, api: api, open: { openedApp = $0 }, startApp: { startApp() })
-                                    .navigationTitle("Your Apps").navigationBarTitleDisplayMode(.inline)
-                            }
-                    }
-            }
-            // behind the notices and the page alike: on Home the whole window's
-            // wallpaper, which Home's own lines up with, so it shows behind them
-            .background {
-                if page == .launcher || page == .apps || showingApps { DesktopWallpaper() } else { FragmentStyle.background.ignoresSafeArea() }
-            }
-            .accessibilityHidden(sidebar || noticesFanned)
-            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { pageHeight = $0 }
+            pages(api)
             SidebarDrawer(isPresented: $sidebar, library: library, page: page, api: api, newChat: { agent in
                 // one chat starts at a time: taken at once, before the task
                 // runs, so a second tap (its button disabled) finds it taken
@@ -614,7 +584,7 @@ struct FragmentRoot: View {
                 library.creating = true
                 showingApps = false; toggleSidebar()
                 Task { await newChat(api, with: agent) }
-            }) { destination in
+            }, opening: sidebarPull) { destination in
                 page = destination; showingApps = false; toggleSidebar()
             }
             // over everything: its cards fly from the band's stack, and back
@@ -736,6 +706,70 @@ struct FragmentRoot: View {
                 Button("Your Apps", systemImage: "square.grid.2x2") { showingApps = true }.accessibilityIdentifier("yourApps")
             }
         }
+    }
+    /// The notices band and the page beneath it, on its background; a
+    /// swipe from its left edge pulls the sidebar out. Its own builder, so
+    /// the shell's body type-checks in time.
+    private func pages(_ api: FragmentAPI) -> some View {
+        // What they are told sits above the whole stack, so every page
+        // and every page pushed on it (Your Apps, Settings' own) has it,
+        // as the web's band is over every chat and Settings: one band,
+        // never one per page.
+        return VStack(spacing: 0) {
+            // its notices glass, as iOS's banners are, over what the page
+            // beneath has (below: Home's wallpaper meets it without a seam)
+            // Home's alone: elsewhere Settings' Notices row counts them and
+            // opens them (a page's own top fade can't reach up under a band)
+            if page == .launcher && !showingApps {
+                NoticesBand(library: library, api: api, maxHeight: pageHeight * 0.4, fanned: $noticesFanned, space: noticesSpace)
+                    // its glass's shadow over the page's top, not under it
+                    .zIndex(1)
+            }
+                // Your Apps is pushed onto the page it was opened from, so
+                // Back (and swiping back) returns to that chat or page.
+                NavigationStack {
+                    content(api)
+                        .navigationTitle(title)
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar { topBar }
+                        .navigationDestination(isPresented: $showingApps) {
+                            AppsLibraryView(library: library, api: api, open: { openedApp = $0 }, startApp: { startApp() })
+                                .navigationTitle("Your Apps").navigationBarTitleDisplayMode(.inline)
+                        }
+                }
+        }
+        // behind the notices and the page alike: on Home the whole window's
+        // wallpaper, which Home's own lines up with, so it shows behind them
+        .background {
+            if page == .launcher || page == .apps || showingApps { DesktopWallpaper() } else { FragmentStyle.background.ignoresSafeArea() }
+        }
+        .accessibilityHidden(sidebar || noticesFanned)
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { pageHeight = $0.height; pageWidth = $0.width }
+        // a swipe from the screen's left edge pulls the sidebar out
+        .simultaneousGesture(edgePull, including: pulls ? .all : .subviews)
+    }
+    /// The sidebar comes out from the left edge, from any page with nothing
+    /// over it (Your Apps, pushed, swipes back as pages do).
+    private var pulls: Bool { !sidebar && !showingApps && !noticesFanned && openedApp == nil }
+    /// From the left edge (the first 28 points), across more than down: the
+    /// sidebar follows the finger out. Let go past a third of its width, or
+    /// flicked, and it opens; else it slides back.
+    private var edgePull: some Gesture {
+        DragGesture(minimumDistance: 12, coordinateSpace: .global)
+            .onChanged { drag in
+                guard pulls, drag.startLocation.x < 28, drag.translation.width > abs(drag.translation.height) || sidebarPull > 0 else { return }
+                if sidebarPull == 0 { dismissKeyboard() }
+                sidebarPull = max(0, min(min(480, pageWidth), drag.translation.width))
+            }
+            .onEnded { drag in
+                guard sidebarPull > 0 else { return }
+                let width = min(480, max(pageWidth, 1))
+                let opens = drag.translation.width > width / 3 || drag.predictedEndTranslation.width > width * 0.6
+                withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
+                    if opens { sidebar = true }
+                    sidebarPull = 0
+                }
+            }
     }
     private func toggleSidebar() {
         if !sidebar { dismissKeyboard() }
