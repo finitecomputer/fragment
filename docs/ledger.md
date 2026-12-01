@@ -85,6 +85,7 @@ the ledger queue under a batch id of its own until the ledger has them.
 | An agent's model call (the route, a decision, a transcription, embeddings) | `tokens`; a transcription `neurons` (Workers AI) or `key` (`transcription/sixtieth-microusd`) | `aig:` | the agent's owner |
 | An operator key's call the provider answered (under 500) | `key` | `key:<computer>:` | the agent's owner |
 | A computer's awake time | `awake` | `awake:<computer>:` | its owner |
+| What a computer keeps in the bucket (its saves, its disk) | `storage` | `stored:<computer>:` | its owner |
 | A job's AI step | `tokens`, `neurons` | `step:<step's key>` | the fragment's owner |
 | A fragment's requests, dynamic workers and storage | `requests`, `dynamic_workers`, `storage` | `req:`, `dw:`, `store:` | the fragment's owner |
 | A preview card's shot, stale or failed too | `browser` | `card:` | the fragment's owner |
@@ -111,9 +112,36 @@ A self-hosted node's celld honors `allowUnconfirmed` the same way from
 finitecomputer/celld#33 (no gate waits on such a write); one without it holds
 the answer for the count as for any write.
 
+**A computer's storage** (FIN-783; Paul, 2026-12-01: priced as
+fragment storage is, R2's list price and the margin, one rule). Its
+Durable Object counts what it keeps in the platform's bucket once a day
+(`STORED_EVERY_MS`), asleep or awake: its saves' archives, set aside or
+not, as their records say their sizes, and its disk's objects, as the
+bucket lists them in one pass (`STORED_LIST_PAGES`, `STORED_LIST_MS`; a
+disk that does not fit it is not counted that day, logged, and the next
+count that lists it whole charges the time since). The count starts from
+its alarm (its own only while its lifecycle wants none: awake, it rides
+on the lifecycle's) and runs as a task of its own within `STORED_PASS_MS`,
+so nothing its lifecycle wants waits on its listing or its ledger's
+answer. It charges those bytes for the hours since its last count,
+`storage` of class `r2`, a row a day of that time, each under the time it
+starts (`fragment_core::computer::Stored`: one row for a daily count; a
+count over weeks stays within what a row holds). The rows are kept with
+the count, in the one write that moves the count on, and sent until its
+owner's ledger has them: a count cut before that write is made again from
+the same start, and a batch sent again is the same rows, so each hour is
+charged once; a count a wipe refused to keep sends nothing. A count or a
+send that fails is tried again no sooner than `STORED_RETRY_MS`. Its first
+count charges nothing (time before a release that counts is not charged),
+and a computer asleep since before then is first counted when its owner
+next looks at it. A release before it counts nothing; once one that
+counts runs again, its next count charges the hours since the last, the
+release before's included (the bytes were kept then too). Records let go
+of and not deleted yet are the platform's, not counted.
+
 Not metered: a person's own keys (decisions 37 and 60: their provider
 bills them); a computer's time kept for its failed saves, and a disk's
-sleep's stop, its final flush awaited (the platform's: docs/computers.md); a computer's saves, an app facet's database and git
+sleep's stop, its final flush awaited (the platform's: docs/computers.md); an app facet's database and git
 storage (the debt ledger).
 
 ## Usage
