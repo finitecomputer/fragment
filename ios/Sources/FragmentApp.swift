@@ -6,11 +6,13 @@ struct FragmentApp: App {
     /// pairing or clearing in any window is every window's at once. Made
     /// after `LaunchScope.start`, which a UI test's store is emptied by.
     @State private var connection: AccountConnection
+    /// Light, dark, or the system's (Settings' Appearance).
+    @AppStorage(Appearance.themeKey) private var theme = Appearance.Theme.system
     init() {
         LaunchScope.start()
         _connection = State(initialValue: AccountConnection())
     }
-    var body: some Scene { WindowGroup { FragmentRoot(connection: connection) } }
+    var body: some Scene { WindowGroup { FragmentRoot(connection: connection).preferredColorScheme(theme.scheme) } }
 }
 
 @MainActor @Observable
