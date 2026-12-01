@@ -139,6 +139,9 @@ $M --query 'mutation($i: ID!, $body: String!) { create_update(item_id: $i, body:
   To add one, read what the column holds first and send it all, plus the
   new one:
   `items(ids: $i) { column_values(ids: ["person", "dropdown"]) { id ... on PeopleValue { persons_and_teams { id kind } } ... on DropdownValue { values { label } } } }`.
+  The read gives each id as a string; write it as a number, with its
+  `kind` kept: holding `[{"id": "4012", "kind": "person"}]` and adding
+  team 51, send `{"personsAndTeams": [{"id": 4012, "kind": "person"}, {"id": 51, "kind": "team"}]}`.
 - An update's body is HTML: `<p>`, `<b>`, `<a href>` and line breaks.
 
 Anything else on boards (subitems, groups, other columns) is another
