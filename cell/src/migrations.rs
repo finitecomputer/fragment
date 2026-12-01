@@ -83,9 +83,9 @@ const PICTURE_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "imag
 /// A person's notices when the move has none for them.
 const NO_NOTICES: &[u8] = br#"{"notices":[]}"#;
 /// On a read of a stage the move took as its import's word (a minute apart
-/// at most: `machine::heard`): the agent's egress holds its computer awake
-/// as a record does (computer.rs `egress_api`), so a copy left running
-/// after its turn ended isn't cut by a sleep (FIN-868).
+/// at most: `machine::heard`): the agent's egress holds its computer while
+/// it runs (computer.rs `egress_api`, `Event::Worked`), so a copy left
+/// running after its turn ended isn't cut by a sleep (FIN-868).
 pub(crate) const HEARD: &str = "x-fragment-import-heard";
 
 /// A move's columns (`fragment_core::migrations::COLUMNS`), as SQL names

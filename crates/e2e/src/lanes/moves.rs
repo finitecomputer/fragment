@@ -840,12 +840,12 @@ pub fn move_import(s: &mut Suite, api: &Api) -> Result<()> {
     let zip = fetched(s, 2, &format!("fetch {base}/zip with {agent_name} in x-fragment-agent"))?;
     s.ok("the agent opens its stage and reads its zip through its own egress (NIP-98 as itself)", opened.starts_with("fetched 200:") && opened.contains(STAGE_FORMAT) && zip.starts_with("fetched 200:"), format!("{opened} | {}", zip.chars().take(40).collect::<String>()));
     // FIN-868: its read is its import's word, so its egress holds its
-    // computer awake as a record does (a copy left running after its turn
+    // computer awake while it runs (a copy left running after its turn
     // ended is held so; the turn's own close holds it here too, so the log
     // line is what shows the read's hold)
     let held = format!(r#"{{"computer":"{id}","import":"held"}}"#);
     let logged = s.eventually(Duration::from_secs(20), || super::vault::logs(s).contains(&held));
-    s.ok("its read of its stage holds its computer awake as a record does, through its own egress", logged && !super::vault::logs(s).contains(r#""import":"hold failed""#), &held);
+    s.ok("its read of its stage holds its computer awake while it runs, through its own egress", logged && !super::vault::logs(s).contains(r#""import":"hold failed""#), &held);
     // then nothing reads it for an hour (its agent replied before its copy
     // ended, or the copy stopped): its routine again, with no one's nudge;
     // the object's clock put back after

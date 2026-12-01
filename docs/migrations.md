@@ -312,9 +312,11 @@ person's seat, from its reads of its stage (a range of its zip, a copy):
 - **Each read keeps its computer awake.** A read is the import's word,
   kept a minute apart at most (`progress_ms`, `HEARD_EVERY_MS`). The
   read that is kept says so to the agent's egress, which holds its own
-  computer awake as a record does, `IDLE_MS` (computer.rs `egress_api`,
-  `HEARD`). So a computer stays up while its import reads, and sleeps
-  as its seat says once it stops. Holds only lengthen, so several
+  computer `IDLE_MS` while it runs, as a port tab's use does (computer.rs
+  `egress_api`, `HEARD`; the lifecycle's `Event::Worked`). It never
+  starts a computer, nor cancels a sleep: one its owner put to sleep
+  stays asleep. So a computer stays up while its import reads, and
+  sleeps as its seat says once it stops. Holds only lengthen, so several
   agents on one computer each keep it. Its awake time is metered as any.
 - **A quiet import is asked again.** An opened import whose stage its
   agent has not read for an hour (`QUIET_MS`, from its last read or

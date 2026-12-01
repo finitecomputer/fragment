@@ -4128,6 +4128,13 @@ impl ComputerCell {
                 self.wake(b.why).await?;
                 json_response(&self.view().await?)
             }
+            // its guest's import read its move's stage (`egress_api`): held
+            // while it runs, nothing otherwise (`Event::Worked`)
+            "computer/worked" => {
+                self.must(MetaKey::Id)?;
+                self.drive(Event::Worked).await?;
+                json_response(&json!({}))
+            }
             // its owner's seat, as the registry pushes it (registry/orgs.rs)
             "computer/always-on" => {
                 let b: AlwaysOnBody = body_json(&mut req).await?;
@@ -5806,13 +5813,14 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
     let out = Request::new_with_init(&target, &init)?;
     let mut answered = crate::route(out, env, ctx).await?;
     // a read of its move's stage that was its import's word, a minute apart
-    // at most (the platform's own route says so; no app's can): held awake
-    // as a record holds it, so a copy left running after its agent's turn
-    // ended isn't cut by a sleep (FIN-868; docs/migrations.md). Each said in
-    // a line: a stalled move's computer shows whether it was held. A hold
-    // that fails costs the read nothing: the import's next word holds it.
+    // at most (the platform's own route says so; no app's can): its
+    // computer held while it runs (`Event::Worked`), so a copy left running
+    // after its agent's turn ended isn't cut by a sleep (FIN-868;
+    // docs/migrations.md). Each said in a line: a stalled move's computer
+    // shows whether it was held. A hold that fails costs the read nothing:
+    // the import's next word holds it.
     if path.starts_with("/api/migrations/stages/") && answered.headers().has(crate::migrations::HEARD)? {
-        match ask(env, computer, "computer/wake", &json!({ "why": "record" })).await {
+        match ask(env, computer, "computer/worked", &json!({})).await {
             Ok(_) => console_log!("{}", json!({ "computer": computer, "import": "held" })),
             Err(e) => console_error!("{}", json!({ "computer": computer, "import": "hold failed", "error": e.message })),
         }
