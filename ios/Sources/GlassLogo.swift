@@ -63,19 +63,21 @@ private struct GlassLogoEffect: ViewModifier {
     @State private var tilt = GlassTilt()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var scheme
     private var still: Bool { reduceMotion || paused || scenePhase != .active }
 
     func body(content: Content) -> some View {
         TimelineView(.animation(paused: still)) { timeline in
             let frame = reduceMotion ? (tilt: SIMD2<Double>.zero, center: y.map(Double.init)) : tilt.frame(timeline.date, place: y.map(Double.init))
-            content.visualEffect { [size] effect, proxy in
+            content.visualEffect { [size, scheme] effect, proxy in
                 effect.layerEffect(
                     ShaderLibrary.glassLogo(
                         .float2(proxy.size),
                         .float2(proxy.size.width / 2, frame.center.map { CGFloat($0) - proxy.frame(in: .global).minY } ?? -size),
                         .float(size),
                         .float2(frame.tilt.x, frame.tilt.y),
-                        .image(Image("GlassLogoHeight"))
+                        .image(Image("GlassLogoHeight")),
+                        .float(scheme == .light ? 1 : 0)
                     ),
                     maxSampleOffset: CGSize(width: size / 2, height: size / 2)
                 )
