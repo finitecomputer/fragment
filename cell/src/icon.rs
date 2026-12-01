@@ -339,9 +339,6 @@ impl FragmentCell {
         if !matches!(path, "__add" | "__app.webmanifest") && px.is_none() {
             return Ok(None);
         }
-        if !matches!(req.method(), Method::Get | Method::Head) {
-            return Err(CellError::new(ErrorCode::NotFound, format!("no page {path:?}")));
-        }
         let shown = self.icon_now()?;
         let title = self.title()?;
         let title = face::agent_name(title.as_deref(), name);
