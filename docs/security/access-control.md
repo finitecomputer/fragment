@@ -32,9 +32,9 @@ of three ways:
    `route`): it counts once on the owner's request meter (`meter.rs`
    `count_request`), and the first one of an activation from a signer is
    offered to the fragment's `woke` trigger (`jobs.rs` `woke_chance`),
-   which starts its catch-up job for any signer, a refused one included,
-   until FIN-660's fix (#1495), which asks that the signer may read the
-   fragment. The job runs the owner's own code with no input from the
+   which starts its catch-up job only for a signer who may read the
+   fragment (`permit::wakes`, FIN-660), so a refused one starts nothing.
+   The job runs the owner's own code with no input from the
    request, and only when something is due.
 3. **By an org or offer id, checked by the registry.** The registry reads
    the caller's own org membership and refuses an id from another org
@@ -55,7 +55,7 @@ at the role their memberships alone give (`lib.rs` `reachable`,
 connectors (`permit::decide`).
 
 **Three defects were found** in review, each filed, with its fix in its
-own PR (#1487, #1492, #1495): a scheduled record showed its body to viewers who may not read its
+own PR: #1487 and #1495 are on `master`, #1492 is open. A scheduled record showed its body to viewers who may not read its
 channel (FIN-655); a subscription kept delivering after its subscriber's
 read access narrowed (FIN-656); and a refused signer's request could
 start a fragment's `woke` job (FIN-660). Every other route in the tables
@@ -92,8 +92,9 @@ handler's first line (`require`, `admit` or `decide`). "Owner" means the
 fragment's owner, in person, or their own agent sharing for them where a
 row says so. Tests: the pure rule's exhaustive test,
 `permit::tests::no_one_reaches_more_than_their_own_standing_gives`,
-which compares `decide` with a model of the rules (caps, holds, an
-agent beside its person and a connector included) for every standing, and the `idor` e2e section
+which compares `decide`, and whether a request wakes a woke trigger
+(`wakes`), with a model of the rules (caps, holds, an agent beside its
+person and a connector included) for every standing, and the `idor` e2e section
 (`crates/e2e/src/lanes/idor.rs`), which asks the reads,
 the secrets, files, blob upload, deploy, schedule, card and icon writes,
 and the owner's routes (membership changes, invites, visibility, rotate,
@@ -104,7 +105,7 @@ channels: the `ops` and `posts` sections do).
 
 | Method and path | Needs | Checked at |
 |---|---|---|
-| `GET status`, `manifest`, `members`, `files`, `file?path=`, `events`, `channels`, `triggers`, `schedules`, `card`, `icon`, `address`, `search/status` | viewer; once FIN-655's fix lands (#1487), each schedule only to a role that may read its channel (until then, every schedule to every viewer) | `fragment.rs` `status`; `plane.rs` `manifest`, `files`, `file`; `members.rs` `members`; `channels.rs` `channels`; `jobs.rs` `triggers_api`; `schedules.rs` `schedule_list`; `card.rs` `card_api`; `icon.rs` `icon_get`; `address.rs`; `searchable.rs` |
+| `GET status`, `manifest`, `members`, `files`, `file?path=`, `events`, `channels`, `triggers`, `schedules`, `card`, `icon`, `address`, `search/status` | viewer; each schedule only to a role that may read its channel (FIN-655) | `fragment.rs` `status`; `plane.rs` `manifest`, `files`, `file`; `members.rs` `members`; `channels.rs` `channels`; `jobs.rs` `triggers_api`; `schedules.rs` `schedule_list`; `card.rs` `card_api`; `icon.rs` `icon_get`; `address.rs`; `searchable.rs` |
 | `GET channels/{c}`, `channels/{c}/newest` | the channel's read role (viewer for built-ins) | `channels.rs` `channel`, `newest_api` |
 | `POST channels/{c}/held` | the channel's read role; it answers only which of the caller's own post ids it holds | `channels.rs` `held_api` (`channel_reader`, then `post_key` of the caller) |
 | `GET runs`, `runs/{id}` | viewer; a channel's run withholds its input and error from a role that may not read its channel (`withheld`) | `jobs.rs` `runs_api`, `run_api`, `input_shown` |
@@ -145,7 +146,7 @@ there.
 | `__op/{op}` | as `ops/{op}`; an anonymous visitor calls as their own cookie's principal | `ops.rs` `call_op` |
 | `__channel/{c}`, `__channel/{c}/newest` | the channel's read role | `serve.rs` (`channel_read_role`, `reader`) |
 | `__members`, `__search`, `__watch`, `GET`/`HEAD __blob/{sha}` | viewer | `serve.rs` `reader`; `searchable.rs` `search_page`; `serve.rs` `watch` |
-| `__schedules` | viewer, decided again without the share link (the link alone lists none); once FIN-655's fix lands (#1487), each schedule only to a role that may read its channel | `schedules.rs` `schedule_list` |
+| `__schedules` | viewer, decided again without the share link (the link alone lists none); each schedule only to a role that may read its channel (FIN-655) | `schedules.rs` `schedule_list` |
 | `PUT __blob/{sha}` | as `PUT blobs/{sha}` (`Action::Upload`) | `blobs.rs` `put_blob` (`Action::Upload`) |
 | `PUT __secrets/{key}` | editor, as `PUT secrets/{key}`: written, never read back | `members.rs` `put_secret` |
 | `__people` | anyone who may see it; a person's email only to a member asking of members (decision 48) | `serve.rs`, `members_among` |
@@ -244,9 +245,10 @@ otherwise (`lib.rs`, `levers::route`).
     request, the first after a deploy, can start the owner's reinstall and
     its job. It is the same work the owner's next request would start, once
     per release, but a stranger can choose when. Filed as FIN-698.
-  - It may start a due `woke` job, for any signer, a refused one
-    included, until FIN-660's fix (#1495) asks that the signer may read
-    the fragment.
+  - Before FIN-660's fix (#1495), it could start a due `woke` job for
+    any signer, a refused one included. Now only a signer who may read
+    the fragment wakes it (`permit::wakes`), which the exhaustive test
+    checks for every standing.
 - **A fragment's existence shows.** `/api/f/{name}/…` answers 403 to a
   signer for a fragment that exists and isn't theirs, and 404 for one that
   doesn't. A search across says `denied` or `missing` the same way.
