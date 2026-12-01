@@ -647,6 +647,26 @@ pub fn offload(c: &Client, path: &Path, into: &str) -> Result<Offloaded> {
     let blobs = Blobs::new(c, &into);
     let author = Author::writer(&c.writer_id());
     let mut head = held.get(c)?.branch_head(MAIN)?;
+    // what it holds, and this move, within what a person's export takes of
+    // one fragment (FIN-869: past it, the whole export fails), counted as
+    // the export counts them: a blob at its own size
+    let there = crate::home::store::export_sizes(c, &into, head.as_deref())?;
+    let (bytes, parts) = (p.files.iter().map(|l| l.size).sum::<u64>(), p.files.iter().map(|l| l.size.div_ceil(part_bytes).max(1)).sum::<u64>());
+    let (files_max, bytes_max) = (crate::home::store::STORE_FILES_MAX, crate::home::store::STORE_BYTES_MAX);
+    if bytes > bytes_max {
+        bail!(coded(Code::TooLarge, format!("{} is {}, more than one fragment of files holds ({}, what a person's export takes of one): it cannot be moved. Nothing was moved", r.from, size(bytes), size(bytes_max))));
+    }
+    if there.len() as u64 + parts > files_max as u64 || there.values().sum::<u64>() + bytes > bytes_max {
+        bail!(coded(
+            Code::TooLarge,
+            format!(
+                "{into} is full: it holds {} files ({}), and this move would pass what a person's export takes of one fragment ({files_max} files, {}). Nothing was moved: make another members-only fragment for files (fragment create <its name> --visibility members) and move it there",
+                there.len(),
+                size(there.values().sum()),
+                size(bytes_max)
+            )
+        ));
+    }
     let (mut batch, mut batch_bytes) = (Vec::new(), 0usize);
     let message = format!("offload: {}", r.from);
     for l in &p.files {
@@ -1131,6 +1151,31 @@ mod tests {
         refused(&file, NAME, "editor");
         assert!(sent().is_empty(), "nothing sent");
         assert_eq!(fs::read(&file).unwrap(), b"a", "nothing removed");
+    }
+
+    /// Goal (FIN-869): a fragment of files never holds more than a person's
+    /// export takes of one, counted as the export counts what is there (a
+    /// blob at its own size, never its pointer's): a move past it is
+    /// refused before anything is written or removed; one to its edge
+    /// moves. Method: a fragment holding a blob that leaves 1,000 bytes.
+    #[test]
+    fn a_move_past_what_an_export_takes_of_a_fragment_is_refused() {
+        let (mock, c) = host();
+        let room = 1000;
+        mock.seed_repo(NAME, &[("old/held.bin", crate::home::store::STORE_BYTES_MAX.checked_sub(room).map(|n| blob::pointer(&"a".repeat(64), n)).unwrap().as_bytes())]);
+        let root = tempdir("full");
+        let file = root.join("a.bin");
+        fs::write(&file, bytes(room as usize + 1, 6)).unwrap();
+        let head = mock.branch(NAME, "main");
+        let e = format!("{:#}", offload(&c, &file, NAME).unwrap_err());
+        assert!(e.contains(&format!("{NAME} is full")) && e.contains("Nothing was moved"), "{e}");
+        assert_eq!(mock.branch(NAME, "main"), head, "nothing written");
+        assert!(file.exists() && !root.join("a.bin.offloaded.md").exists(), "nothing removed");
+        // to its edge, it moves
+        fs::write(&file, bytes(room as usize, 6)).unwrap();
+        let o = offload(&c, &file, NAME).unwrap();
+        assert_eq!((o.files, o.bytes), (1, room));
+        assert!(!file.exists());
     }
 
     /// Goal: a note's record reads back as written; one edited out of
