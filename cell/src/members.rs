@@ -2,7 +2,7 @@
 //! visibility, and the share link's token live in the supervisor, change in
 //! one transaction, and take effect on the next request. Only the owner
 //! changes them, or their own agent sharing for them (Paul, 2026-10-04:
-//! `access::agent_shares`, decided here from the owner's share whatever
+//! `permit::agent_shares`, decided here from the owner's share whatever
 //! the router let through); a member may leave. Every change names who
 //! made it (`Actor`): an agent's names the agent and the owner it acted
 //! for, in the events, and the agent in members' `added_by` and invites'
@@ -38,21 +38,27 @@
 //! someone signed in with the verified email answers it. There are no
 //! bearer invites: an unguessable link is `link` visibility.
 
-use fragment_core::access;
+use std::collections::BTreeMap;
+
+use fragment_core::permit;
 use fragment_core::ended::Failure;
 use fragment_core::npub;
 use fragment_proto::{
-    limits, CreateInvite, ErrorCode, FragmentKind, Identity, IdentityKind, Invite, InviteList, Member, MemberList, PutSecret, Role, Rotated, SecretInfo,
+    Lend,
+    limits, CreateInvite, ErrorCode, FaceChange, FragmentKind, Identity, IdentityKind, Invite, InviteList, Member, MemberList, PutSecret, Role, Rotated, SecretInfo,
     SecretList, SetRole, SetVisibility, Shared, Sharing, Visibility,
 };
 use futures_util::future::join_all;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use worker::*;
 
 use crate::error::{CellError, CellResult};
+use crate::fragment::calls::{AgentMade, InviteAnswer};
 use crate::fragment::{json_response, Caller, FragmentCell, MetaKey};
 use crate::js;
-use crate::registry::calls::{ClaimInvite, InviteEmail};
+use crate::principal::calls::{Face, IndexChange, List};
+use crate::registry::calls::InviteEmail;
 use crate::registry::invites::ForgetInvite;
 
 /// Index changes one flush sends at most, all at once (and a delete, of
@@ -61,11 +67,6 @@ use crate::registry::invites::ForgetInvite;
 /// the e2e preview (2026-10-06): about 0.3 s a list, each a Principal made
 /// on the spot.
 pub(crate) const INDEX_FLUSH_MAX: i64 = 32;
-
-/// Marks the registry's `invites/claim` and `invites/decline`, a person's
-/// yes or no to the invite waiting on their email, and the platform's
-/// `members/agent` (`agent_made`); the router never sets it.
-pub(crate) const CLAIM_HEADER: &str = "x-fragment-invite-claim";
 
 /// `agent`, just made by `person` (registered: lib.rs `identities`; or
 /// taken by their computer: computer.rs, once both its agent fragment and
@@ -76,13 +77,13 @@ pub(crate) const CLAIM_HEADER: &str = "x-fragment-invite-claim";
 /// effort: one not told keeps it out until its person's next yes there,
 /// said in the log.
 pub(crate) async fn agent_made(env: &Env, person: &str, agent: &str) {
-    let theirs: Vec<String> = match crate::listed(env, person).await {
+    let theirs: Vec<String> = match crate::principal::ask(env, person, &List::default()).await {
         Ok(list) => list.fragments.into_iter().filter(|f| matches!(f.role, Role::Viewer | Role::Editor)).map(|f| f.name).collect(),
         Err(e) => return console_error!("{}", json!({ "agent-made": agent, "list": person, "failed": e.message })),
     };
-    let body = json!({ "person": person, "agent": agent });
+    let made = AgentMade { person: person.to_string(), agent: agent.to_string() };
     for round in theirs.chunks(INDEX_FLUSH_MAX as usize) {
-        let told = join_all(round.iter().map(|f| crate::fragment::ask(env, f, "members/agent", &body))).await;
+        let told = join_all(round.iter().map(|f| crate::fragment::call(env, f, &made))).await;
         for (f, told) in round.iter().zip(told) {
             if let Err(e) = told {
                 console_error!("{}", json!({ "agent-made": agent, "fragment": f, "failed": e.message, "code": e.code }));
@@ -125,6 +126,8 @@ fn member_json(r: &Value) -> CellResult<Member> {
         kind: r["kind"].as_str().and_then(IdentityKind::parse),
         owner: r["owner"].as_str().map(str::to_string),
         email: None,
+        door: None,
+        lend: None,
     })
 }
 
@@ -135,7 +138,7 @@ fn opt(v: Option<&str>) -> SqlStorageValue {
 /// Who changes a fragment's sharing in one request, and with what role.
 struct Actor {
     /// A person's own membership (anyone's own, leaving); an agent sharing
-    /// for its owner, its owner's role, lent (`access::agent_shares`).
+    /// for its owner, its owner's role, lent (`permit::agent_shares`).
     role: Option<Role>,
     /// Who made the change: members' `added_by`, invites' `created_by`,
     /// the events' `by`.
@@ -209,17 +212,162 @@ impl FragmentCell {
         Ok(())
     }
 
-    /// What its members' lists show of it, at each install of live: its
-    /// kind and title, an agent's role and picture (and its agents, read as
-    /// each row is sent). A change is sent to every member's list (at most
-    /// `MEMBERS_MAX`) and its owner's, as an agent's joining or leaving is.
+    /// Its face as kept (`MetaKey::Face`): an untitled app's before any.
+    pub(crate) fn face_now(&self) -> CellResult<Face> {
+        Ok(self.meta(MetaKey::Face)?.and_then(|f| crate::json_text::<Face>(&f).ok()).unwrap_or_default())
+    }
+
+    /// What its members' lists show of it (and its agents, read as each
+    /// row is sent): its kind, as live's manifest last said; its title and
+    /// an agent's role, its own (its making's, its face route's: docs/api.md,
+    /// "An agent's name and picture"); an agent's picture, its `avatar.png`
+    /// at main (plane.rs `read_picture`), any other's its icon. A change is
+    /// sent to every member's list (at most `MEMBERS_MAX`) and its owner's,
+    /// as an agent's joining or leaving is.
     pub(crate) fn face_is(&self, kind: FragmentKind, title: Option<&str>, role: Option<&str>, picture: Option<&str>) -> CellResult<()> {
-        let face = face(kind, title, role, picture);
+        // a chat of the release's chat template (its page the platform's
+        // code), whose microphone one yes of its person's lends (principal.rs)
+        let chat_release = self.meta(MetaKey::Blessed)?.is_some_and(|b| b.starts_with("chat@"));
+        let face = face(kind, title, role, picture, chat_release);
         if self.meta(MetaKey::Face)?.as_deref() == Some(face.as_str()) {
             return Ok(());
         }
         self.set_meta(MetaKey::Face, &face)?;
         self.reindex()
+    }
+
+    /// `PUT /api/f/{name}/face` (editors and up; a connector's owner
+    /// alone): its title, an agent's role, or both (`face::change`), kept
+    /// here alone, with no deploy. Each change is an `events` row
+    /// (`face.changed`), its history; its lists follow in this request.
+    /// With `was`, only while its title is that, or is already the one
+    /// asked (a retry whose answer was lost, its role then left as it is):
+    /// 409 otherwise. An agent's new title is said in its job first
+    /// (`job_says`): a rename refused there changes neither. A write:
+    /// refused while its owner's fragments are read-only.
+    pub(crate) async fn face_put(&self, caller: &Caller, body: FaceChange) -> CellResult<Response> {
+        self.require(caller, false, Role::Editor)?;
+        // the life it was let in to: a delete, or the name made again,
+        // while it waits ends it (404), never renaming another life
+        let life = self.life()?;
+        self.writable().await?;
+        if body.picture.is_some() {
+            return Err(CellError::invalid("an agent's picture is its avatar.png"));
+        }
+        // one at a time: each reads the job and face the last one left
+        let _renaming = self.renaming.lock().await;
+        self.same_life(life, "while it waited to be renamed")?;
+        let now = self.face_now()?;
+        let (title, mut role) = fragment_core::face::change(body.title.as_deref(), body.role.as_deref(), now.kind == FragmentKind::Agent).map_err(CellError::invalid)?;
+        if let Some(was) = body.was.as_ref().filter(|was| now.title.as_ref() != Some(*was)) {
+            match title.is_some() && now.title.as_deref() == title {
+                true => role = None,
+                false => return Err(CellError::new(ErrorCode::Conflict, format!("its title is no longer {was:?}: nothing was changed"))),
+            }
+        }
+        let by = self.caller_id(caller)?.to_string();
+        let job = now.kind == FragmentKind::Agent && title.is_some();
+        if let (true, Some(asked)) = (job, title) {
+            self.job_says(&by, life, now.title.as_deref(), asked).await?;
+            self.same_life(life, "while it was renamed")?;
+        }
+        let now = self.face_now()?;
+        let (title, role) = (title.or(now.title.as_deref()), role.unwrap_or(now.role.as_deref()));
+        if (title, role) != (now.title.as_deref(), now.role.as_deref()) {
+            self.face_is(now.kind, title, role, now.picture.as_deref())?;
+            self.event("face.changed", &format!("its name is {:?}{}", title.unwrap_or(""), role.map(|r| format!(", its role {r:?}")).unwrap_or_default()), json!({ "title": title, "role": role, "by": by }));
+        }
+        // its job says what its face does: no rename of it is in doubt
+        if job {
+            self.del_meta(MetaKey::Renaming)?;
+        }
+        let shown = self.face_now()?;
+        self.flush_index().await;
+        json_response(&FaceChange { title: shown.title, role: shown.role, picture: shown.picture, was: None })
+    }
+
+    /// An agent's job (its `SOUL.md` at main's head, where its computer
+    /// reads it) says `asked` where it said its title now, the name its
+    /// first job gave it, or that of a rename whose commit's answer was lost
+    /// while the job is the one that rename wrote (`MetaKey::Renaming`:
+    /// each attempt's name and its job's SHA-256, kept before its commit;
+    /// a job that is not what it wrote never says its name for it).
+    /// Committed to the repo it read, over the job it read (an edit
+    /// meanwhile: 409, nothing renamed). A commit whose answer is lost is
+    /// looked for at main's head: there, the rename goes on; not there, it
+    /// fails, its attempt kept for the next rename, whatever it asks.
+    async fn job_says(&self, by: &str, life: i64, title: Option<&str>, asked: &str) -> CellResult<()> {
+        use fragment_core::face::{JOB, JOB_RENAME_MAX_BYTES};
+        let Some(repo) = self.meta(MetaKey::Repo)?.filter(|r| !r.is_empty()) else { return Ok(()) };
+        let cs = self.cs()?;
+        let Some(head) = cs.branch_head(&repo, "main").await? else { return Ok(()) };
+        // none, or one past what a rename rewrites (or not text): nothing to say
+        let Some(file) = cs.head(&repo, &head, JOB).await?.filter(|f| f.size <= JOB_RENAME_MAX_BYTES as u64) else { return Ok(()) };
+        let Some(job) = cs.read(&repo, &head, JOB, JOB_RENAME_MAX_BYTES).await?.and_then(|b| String::from_utf8(b).ok()) else { return Ok(()) };
+        self.same_life(life, "while it was renamed")?;
+        let sha256 = |text: &str| hex::encode(<sha2::Sha256 as sha2::Digest>::digest(text.as_bytes()));
+        let kept = self.meta(MetaKey::Renaming)?;
+        // the attempts whose job is the one here: any of them may have landed
+        let mut tried: Vec<Value> = kept.as_deref().and_then(|r| crate::json_text::<Value>(r).ok()).and_then(|v| v.as_array().cloned()).unwrap_or_default();
+        let said = sha256(&job);
+        tried.retain(|t| t[1] == said.as_str());
+        // its job is the one a lost rename wrote: that rename landed, so its
+        // name is the job's, never the title its face still says; one to
+        // the name asked is done already
+        let landed: Vec<&str> = tried.iter().filter_map(|t| t[0].as_str()).collect();
+        let olds: Vec<&str> = match landed.is_empty() {
+            true => title.into_iter().chain(fragment_core::face::job_first_name(&job)).collect(),
+            false => landed.iter().copied().chain(fragment_core::face::job_first_name(&job)).collect(),
+        };
+        let done = landed.contains(&asked);
+        let Some(renamed) = fragment_core::face::job_renamed(&job, &olds, asked).filter(|_| !done) else {
+            // nothing to say (a retry's job says it already): served as main
+            // has it, its pin following a commit whose answer was lost
+            if self.pin("main")?.as_deref() != Some(head.as_str()) {
+                self.follow_main().await?;
+            }
+            return Ok(());
+        };
+        tried.push(json!([asked, sha256(&renamed)]));
+        self.set_meta(MetaKey::Renaming, &Value::Array(tried).to_string())?;
+        let path = fragment_proto::RepoPath::parse(JOB).expect("its job's path is a repo path");
+        let expect = BTreeMap::from([(JOB.to_string(), Some(file.blob_sha))]);
+        let key = format!("face:{by}:{}", js::random_hex::<16>());
+        let write = crate::files::FileWrite { path, bytes: Some(renamed.clone().into_bytes()) };
+        match self.commit_in(&repo, &key, &[write], &expect, &format!("its job, renamed {asked}"), by, None, 0).await {
+            Ok(crate::files::Wrote::Commit(_)) => Ok(()),
+            // not written: the attempts it may hold are the ones before
+            Ok(crate::files::Wrote::Conflict(why)) => {
+                self.same_life(life, "while it was renamed")?;
+                match &kept {
+                    Some(k) => self.set_meta(MetaKey::Renaming, k)?,
+                    None => self.del_meta(MetaKey::Renaming)?,
+                }
+                Err(CellError::new(ErrorCode::Conflict, format!("its job changed while it was renamed ({why}): nothing was renamed")))
+            }
+            Err(lost) => {
+                let head = cs.branch_head(&repo, "main").await.ok().flatten();
+                let now = match &head {
+                    Some(h) => cs.read(&repo, h, JOB, JOB_RENAME_MAX_BYTES).await.ok().flatten(),
+                    None => None,
+                };
+                if now.as_deref() != Some(renamed.as_bytes()) {
+                    return Err(lost);
+                }
+                self.same_life(life, "while it was renamed")?;
+                self.follow_main().await
+            }
+        }
+    }
+
+    /// Its `main` pin follows the branch now (a commit whose answer was
+    /// lost moved it), else the poll backstop does.
+    async fn follow_main(&self) -> CellResult<()> {
+        if let Err(e) = self.interpret(&["main"]).await {
+            self.event("files.refresh-failed", &e.message, json!({}));
+            self.may_lag().await?;
+        }
+        Ok(())
     }
 
     /// Every list's row is sent again: its owner's and each member's.
@@ -252,32 +400,15 @@ impl FragmentCell {
         self.index_change(&owner, Some(Role::Owner))
     }
 
-    /// Sends one index change to `principal`'s list: whether it took it.
-    pub(crate) async fn send_index(&self, principal: &str, body: &Value) -> bool {
-        self.tell_index(principal, body).await.is_ok()
-    }
-
     /// Sends one index change to `principal`'s list, and tells apart why
     /// it was not taken (`fragment_core::ended::list_told`): the list's
     /// refusal, or a failure a later try may pass.
-    pub(crate) async fn tell_index(&self, principal: &str, body: &Value) -> Result<(), Failure> {
-        let sent = async {
-            let headers = Headers::new();
-            headers.set("content-type", "application/json")?;
-            let mut init = RequestInit::new();
-            init.with_method(Method::Post).with_headers(headers).with_body(Some(body.to_string().into()));
-            let req = Request::new_with_init("https://principal.internal/index", &init)?;
-            let mut resp = crate::routed::send(&self.env, "PRINCIPAL", principal, req).await?;
-            let status = resp.status_code();
-            // what a list says of a change it did not take (its error's message)
-            let detail = if status == 200 { String::new() } else { resp.text().await.unwrap_or_default() };
-            Ok::<(u16, String), CellError>((status, detail))
-        }
-        .await;
-        match sent {
-            Ok((status, detail)) => fragment_core::ended::list_told(Some(status), &detail),
+    pub(crate) async fn tell_index(&self, principal: &str, change: &IndexChange) -> Result<(), Failure> {
+        match crate::principal::ask(&self.env, principal, change).await {
+            Ok(_) => Ok(()),
             // a list of another release refused it unread (a deploy going out): a later try's
-            Err(e) => fragment_core::ended::list_told(None, &e.message),
+            Err(e) if e.release_refused.is_some() => fragment_core::ended::list_told(None, &e.message),
+            Err(e) => fragment_core::ended::list_told(Some(e.code.status()), &e.message),
         }
     }
 
@@ -313,46 +444,61 @@ impl FragmentCell {
             )
             .unwrap_or_default();
         assert!(due.len() as i64 <= INDEX_FLUSH_MAX, "a flush sends a bounded batch");
+        let incarnation = incarnation.parse::<i64>().unwrap_or(0);
         let mut batch = Vec::with_capacity(due.len());
         for row in &due {
             let principal = row["principal"].as_str().unwrap_or("").to_string();
             let version = row["version"].as_i64().unwrap_or(0);
-            let mut body = json!({
-                "fragment": name,
-                "role": row["role"],
-                "incarnation": incarnation.parse::<i64>().unwrap_or(0),
-                "version": version,
-            });
+            let attempts = row["attempts"].as_i64().unwrap_or(0);
+            let role = match row["role"].as_str().map(|r| Role::parse(r).ok_or(r)) {
+                None => None,
+                Some(Ok(role)) => Some(role),
+                // a role this release does not know (a newer one's, read
+                // after a rollback) is never sent as none, which takes the
+                // row away: it waits, as a change its list refused does
+                Some(Err(r)) => {
+                    console_error!("{name}: {principal}'s change names a role this release does not know: {r}");
+                    batch.push((principal, version, attempts, None));
+                    continue;
+                }
+            };
+            let mut change = IndexChange { role, ..IndexChange::gone(name.clone(), incarnation, version) };
             // every row a role names: the channels searched, the
             // fragment's face and its agents, and the listed records of the
             // channels its role reads, as they are now
-            if let Some(role) = row["role"].as_str().and_then(Role::parse) {
-                body["searched"] = json!(searched);
-                body["listed"] = json!(fragment_core::listed::for_role(&listed, role));
+            if let Some(role) = role {
+                change.searched = Some(searched.clone());
+                change.listed = fragment_core::listed::for_role(&listed, role);
                 // none stored yet (no template, one not blessed, a release
                 // read at its making that failed, nothing installed): the
                 // face a list reads a row without one as, an untitled app,
                 // so its agents are in every row from the first
                 match self.meta(MetaKey::Face) {
                     Ok(stored) => {
-                        let shown = stored.unwrap_or_else(|| face(FragmentKind::App, None, None, None));
-                        body["face"] = crate::json_text(&shown).unwrap_or(Value::Null);
-                        body["face"]["agents"] = json!(agents);
+                        let mut shown = stored.and_then(|f| crate::json_text::<Face>(&f).ok()).unwrap_or_default();
+                        shown.agents = agents.clone();
+                        change.face = Some(shown);
                     }
                     Err(e) => console_error!("{name}: its face did not read ({:?}): {}", e.code, e.message),
                 }
-            }
-            // the owner's row: the sharing now, which no later change undoes
-            // (a later one sends a newer version, made after it)
-            if principal == owner && row["role"].is_string() {
-                match self.sharing_counts() {
-                    Ok(sharing) => body["sharing"] = json!(sharing),
-                    Err(e) => console_error!("{name}: its sharing did not read ({:?}): {}", e.code, e.message),
+                // the owner's row: the sharing now, which no later change
+                // undoes (a later one sends a newer version, made after it)
+                if principal == owner {
+                    match self.sharing_counts() {
+                        Ok(sharing) => change.sharing = Some(sharing),
+                        Err(e) => console_error!("{name}: its sharing did not read ({:?}): {}", e.code, e.message),
+                    }
                 }
             }
-            batch.push((principal, version, row["attempts"].as_i64().unwrap_or(0), body));
+            batch.push((principal, version, attempts, Some(change)));
         }
-        let delivered = join_all(batch.iter().map(|(principal, _, _, body)| self.send_index(principal, body))).await;
+        let told = batch.iter().map(|(principal, _, _, change)| async move {
+            match change {
+                Some(change) => self.tell_index(principal, change).await.is_ok(),
+                None => false,
+            }
+        });
+        let delivered = join_all(told).await;
         for ((principal, version, attempts, _), delivered) in batch.into_iter().zip(delivered) {
             if delivered {
                 let _ = self.exec(
@@ -385,7 +531,7 @@ impl FragmentCell {
 
     /// Who shares in this request (Paul, 2026-10-04): a person, with their
     /// own membership; an agent, with its owner's role when
-    /// `access::agent_shares` lends it, and refused with why (403) when it
+    /// `permit::agent_shares` lends it, and refused with why (403) when it
     /// does not, and on a connector always (`agents_share`). An agent's own
     /// membership never shares (it is at most `AGENT_ROLE_MAX`). The router refused what it could tell from who
     /// the agent is; this decides again, so a path it read otherwise
@@ -403,13 +549,12 @@ impl FragmentCell {
             IdentityKind::Agent => {
                 self.agents_share()?;
                 let owner = signed.owner.as_deref();
-                let for_owner = owner.is_some() && signed.acting_for.as_deref() == owner;
-                let sharer = access::Sharer { for_owner, held: signed.held };
+                let sharer = permit::Sharer::of(owner, signed.acting_for.as_deref(), signed.held);
                 let share = match owner {
                     Some(owner) => self.member_role(owner)?,
                     None => None,
                 };
-                match access::agent_shares(sharer, share) {
+                match permit::agent_shares(sharer, share) {
                     Ok(role) => {
                         assert_eq!(role, Role::Owner, "an agent shares with its owner's ownership");
                         let owner = owner.expect("an agent that shares acts for its owner").to_string();
@@ -509,14 +654,77 @@ impl FragmentCell {
                 m.email = profiles.get(&m.principal).and_then(|p| p.email.clone());
             }
         }
+        // each agent's lend here, to its owner alone (the lend card)
+        if let Some(me) = caller.signed.as_ref().filter(|s| s.kind == IdentityKind::Person) {
+            for m in list.members.iter_mut().filter(|m| m.owner.as_deref() == Some(me.id.as_str())) {
+                m.lend = Some(self.lend_of(&m.principal)?);
+            }
+        }
         json_response(&list)
     }
 
+    /// What `agent`'s owner lends it here for someone else's ask (its row's
+    /// `lend`; one never set, `Lend::DEFAULT`).
+    pub(crate) fn lend_of(&self, agent: &str) -> CellResult<Lend> {
+        let rows = self.rows("SELECT lend FROM members WHERE principal = ?", vec![agent.into()])?;
+        match rows.first().map(|r| r["lend"].as_i64()) {
+            None | Some(None) => Ok(Lend::DEFAULT),
+            Some(Some(bits)) => u8::try_from(bits).ok().and_then(Lend::from_bits).ok_or_else(|| CellError::host(format!("member {agent}'s stored lend {bits} does not decode"))),
+        }
+    }
+
+    /// `LendOf`: what `agent`'s owner lends it here, for its own fragment
+    /// at each use on someone else's ask, with what they allowed that
+    /// request once (owner_ask.rs `lent_once`): nothing where `place` is not
+    /// this life's own key, or the agent is no member.
+    pub(crate) fn lend_here(&self, asked: &crate::fragment::calls::LendOf) -> CellResult<Lend> {
+        if self.meta(MetaKey::Npub)?.as_deref() != Some(asked.place.as_str()) || self.member_role(&asked.agent)?.is_none() {
+            return Ok(Lend::NONE);
+        }
+        self.lent_once(asked, self.lend_of(&asked.agent)?)
+    }
+
+    /// `PUT /api/f/<name>/members/<agent>/lend` (the lend card): what of
+    /// theirs an agent member's owner lets it use here for someone else's
+    /// ask. Its owner's alone, in person: an agent never sets its own (its
+    /// grants are its owner's). Answers the lend, as kept.
+    pub(crate) async fn set_lend(&self, caller: &Caller, agent: &str, lend: Lend) -> CellResult<Response> {
+        self.require(caller, false, Role::Viewer)?;
+        let Some(me) = caller.signed.as_ref().filter(|s| s.kind == IdentityKind::Person && s.acting_for.is_none()) else {
+            return Err(CellError::new(ErrorCode::Forbidden, "an agent's lend is its owner's to set, in person"));
+        };
+        let agent = npub::parse(agent).map(|k| npub::identity_of(&k)).ok_or_else(|| CellError::invalid(format!("{agent:?} names no agent (an npub)")))?;
+        #[derive(Deserialize)]
+        struct Row {
+            kind: Option<String>,
+            owner: Option<String>,
+        }
+        let rows: Vec<Row> = self.typed("SELECT kind, owner FROM members WHERE principal = ?", vec![agent.as_str().into()])?;
+        let Some(row) = rows.into_iter().next().filter(|r| r.kind.as_deref() == Some(IdentityKind::Agent.as_str())) else {
+            return Err(CellError::new(ErrorCode::NotFound, "that agent is not in here"));
+        };
+        if row.owner.as_deref() != Some(me.id.as_str()) {
+            return Err(CellError::new(ErrorCode::Forbidden, "an agent's lend is its owner's to set"));
+        }
+        self.writable().await?;
+        self.exec("UPDATE members SET lend = ? WHERE principal = ?", vec![SqlStorageValue::Integer(i64::from(lend.bits())), agent.as_str().into()])?;
+        self.event("member.lend", &format!("{agent} lent spend {}, accounts {}", lend.spend, lend.accounts), json!({ "agent": agent, "spend": lend.spend, "accounts": lend.accounts }));
+        json_response(&lend)
+    }
+
     /// Every member, the first added first (a chat's lead is its first
-    /// agent): the API's list, and a page's (`__members`, serve.rs).
+    /// agent): the API's list, and a page's (`__members`, serve.rs). On a
+    /// connector bound as an agent's door, that agent's row says which
+    /// door, while it is open (`door_member`).
     pub(crate) fn member_list(&self) -> CellResult<MemberList> {
         let rows = self.rows(&format!("SELECT {MEMBER_COLUMNS} FROM members ORDER BY added_at, principal"), vec![])?;
-        Ok(MemberList { members: rows.iter().map(member_json).collect::<CellResult<Vec<_>>>()? })
+        let mut members = rows.iter().map(member_json).collect::<CellResult<Vec<_>>>()?;
+        if let Some((identity, door)) = self.door_member()? {
+            if let Some(m) = members.iter_mut().find(|m| m.principal == identity) {
+                m.door = Some(door);
+            }
+        }
+        Ok(MemberList { members })
     }
 
     /// Its agent members as every list's row names them: the first added
@@ -561,7 +769,7 @@ impl FragmentCell {
         let actor = self.sharer(caller)?;
         // only the owner (or their agent sharing for them) learns whom a key names
         if actor.role != Some(Role::Owner) {
-            let why = access::refuse_set_role(actor.role, None, body.role).expect("only the owner manages members");
+            let why = permit::refuse_set_role(actor.role, None, body.role).expect("only the owner manages members");
             return Err(refusal(false, why));
         }
         // what it waited on, for its client (`Server-Timing`)
@@ -627,10 +835,16 @@ impl FragmentCell {
     /// sends are the caller's (`put_member`, or a create's own).
     fn write_member(&self, actor: &Actor, target: &Identity, body: SetRole, lever: bool) -> CellResult<Member> {
         let current = self.member_role(&target.id)?;
-        if let Some(why) = access::refuse_set_role(actor.role, current, body.role) {
+        if let Some(why) = permit::refuse_set_role(actor.role, current, body.role) {
             return Err(refusal(true, why));
         }
-        if current.is_none() && !lever && target.owner.as_deref() != Some(self.must(MetaKey::Owner)?.as_str()) {
+        let theirs = target.owner.as_deref() == Some(self.must(MetaKey::Owner)?.as_str());
+        // on an agent's own, no one but its owner's agents comes in or is
+        // raised (alone.rs)
+        if !theirs && current.is_none_or(|was| body.role > was) {
+            self.share_while_alone()?;
+        }
+        if current.is_none() && !lever && !theirs {
             return Err(CellError::new(ErrorCode::Forbidden, match target.kind {
                 IdentityKind::Person => "a person joins by their own yes: invite them by email instead (the share sheet's Add, `fragment members add <name> <email>`), and they are in once they accept it",
                 IdentityKind::Agent => "someone else's agent joins with its owner: invite its owner by email instead (the share sheet's Add, `fragment members add <name> <email>`); once they accept, their agents act there for them",
@@ -706,13 +920,18 @@ impl FragmentCell {
             None => return Err(CellError::invalid(format!("{who:?} is not an email, an npub, or a 64-hex key"))),
         };
         let is_self = me == target;
+        // an agent leaves on its owner's word alone: someone else who asked
+        // it is not its owner (FIN-720)
+        if is_self && caller.signed.as_ref().is_some_and(|s| s.other_asker().is_some()) {
+            return Err(CellError::new(ErrorCode::Forbidden, "an agent leaves only on its owner's word, never on someone else's ask"));
+        }
         // leaving is any member's own; removing anyone else is sharing
         let actor = match is_self {
             true => Actor { role: self.member_role(&me)?, by: me.clone(), for_owner: None },
             false => self.sharer(caller)?,
         };
         let current = self.member_role(&target)?;
-        if let Some(why) = access::refuse_remove(actor.role, is_self, current) {
+        if let Some(why) = permit::refuse_remove(actor.role, is_self, current) {
             return Err(match current {
                 None => CellError::new(ErrorCode::NotFound, why),
                 Some(_) => refusal(actor.role == Some(Role::Owner), why),
@@ -738,6 +957,7 @@ impl FragmentCell {
             agents_left |= removed.first().is_some_and(|r| r["kind"] == "agent");
             self.listed_left(who)?;
             self.drop_subscriptions(who)?;
+            self.drop_pushes(who)?;
             self.agent_removed(who)?;
             self.index_change(who, None)?;
             self.close_sockets(&format!("p:{who}"), "membership revoked");
@@ -746,6 +966,7 @@ impl FragmentCell {
                 let still = self.member_role(owner)?.is_some() || !self.rows("SELECT principal FROM members WHERE owner = ? LIMIT 1", vec![owner.into()])?.is_empty();
                 if !still {
                     self.close_sockets(&format!("p:{owner}"), "their agent's membership was revoked");
+                    self.drop_pushes(owner)?;
                 }
             }
         }
@@ -888,6 +1109,8 @@ impl FragmentCell {
             Err(e) => return Err(e),
         }
         self.drop_spent_invites().await?;
+        // none on an agent's own (alone.rs), decided in the write's turn
+        self.share_while_alone()?;
         let before = self.rows("SELECT email, role, expires_at, created_by, created_at FROM invites WHERE email = ?", vec![email.as_str().into()])?;
         if before.is_empty() && self.count("SELECT COUNT(*) AS n FROM invites")? >= limits::INVITES_MAX as u64 {
             return Err(CellError::invalid(format!("a fragment has at most {} invites waiting", limits::INVITES_MAX)));
@@ -983,7 +1206,7 @@ impl FragmentCell {
     /// as it (the registry's `AnswerInvite`, a no): it waits no more, and its
     /// owner's list counts it no more. 404 when none waits. Its event
     /// names no one: they are not in it.
-    pub(crate) async fn decline_invite(&self, claim: &ClaimInvite) -> CellResult<Value> {
+    pub(crate) async fn decline_invite(&self, claim: &InviteAnswer) -> CellResult<()> {
         self.name()?;
         assert!(npub::is_identity(&claim.identity), "the registry names a person by their npub");
         self.drop_spent_invites().await?;
@@ -994,7 +1217,7 @@ impl FragmentCell {
         self.sharing_changed()?;
         self.event("invite.declined", "an invite was declined", json!({}));
         self.flush_index().await;
-        Ok(json!({ "ok": true }))
+        Ok(())
     }
 
     /// The invite waiting on `email`, met by `identity`, a person who signs
@@ -1006,7 +1229,7 @@ impl FragmentCell {
     /// already), and the registry forgets it. A full fragment keeps it.
     /// Their agents (`claim.agents`, the registry's) come in with them
     /// (decision 64: `agents_join`), or the claim is refused whole.
-    pub(crate) async fn claim_invite(&self, claim: &ClaimInvite) -> CellResult<Value> {
+    pub(crate) async fn claim_invite(&self, claim: &InviteAnswer) -> CellResult<Role> {
         self.name()?;
         assert!(npub::is_identity(&claim.identity), "the registry names a person by their npub");
         self.drop_spent_invites().await?;
@@ -1019,6 +1242,10 @@ impl FragmentCell {
         let who = claim.identity.as_str();
         let current = self.member_role(who)?;
         let kept = current.is_some_and(|c| c >= role);
+        // a yes kept waiting on an agent's own lets no one in (alone.rs)
+        if !kept {
+            self.share_while_alone()?;
+        }
         // the owner is in already, with their agents as they chose them
         let owner = current == Some(Role::Owner);
         let agents: &[String] = if owner { &[] } else { &claim.agents };
@@ -1044,7 +1271,7 @@ impl FragmentCell {
         }
         self.flush_index().await;
         self.flush_joined().await;
-        Ok(json!({ "role": now }))
+        Ok(now)
     }
 
     /// How many of `ids` are no members here.
@@ -1074,6 +1301,10 @@ impl FragmentCell {
         for agent in agents {
             let current = self.member_role(agent)?;
             if current == Some(role) {
+                // in already at that role, its person beside it here now: what
+                // its owner holds it at may apply where it did not (permit.rs
+                // `beside_person`), so its sockets are decided again
+                self.reopen_sockets(&format!("p:{agent}"), "your person is in here with you now");
                 continue;
             }
             self.exec(
@@ -1125,28 +1356,22 @@ impl FragmentCell {
         Ok(rows.iter().filter_map(|r| r["principal"].as_str().map(str::to_string)).collect())
     }
 
-    /// `members/agent` (the platform's, as an agent is made: `agent_made`):
-    /// `agent`, just made by `person`, comes in beside them when they are a
-    /// member here who is not its owner, at their role. Anything else
-    /// changes nothing.
-    pub(crate) async fn agent_with_person(&self, body: &Value) -> CellResult<Value> {
+    /// An agent just made, in beside its person (`calls::AgentMade`).
+    pub(crate) async fn agent_with_person(&self, AgentMade { person, agent }: AgentMade) -> CellResult<()> {
         self.name()?;
-        let (Some(person), Some(agent)) = (body["person"].as_str(), body["agent"].as_str()) else {
-            return Err(CellError::invalid("members/agent names a person and their agent"));
-        };
-        if !npub::is_identity(person) || !npub::is_identity(agent) {
-            return Err(CellError::invalid("members/agent names identities"));
+        if !npub::is_identity(&person) || !npub::is_identity(&agent) {
+            return Err(CellError::invalid("an agent made names identities"));
         }
-        if self.entity_of(person)?.as_deref() != Some(person) {
-            return Ok(json!({ "joined": false }));
+        if self.entity_of(&person)?.as_deref() != Some(person.as_str()) {
+            return Ok(());
         }
-        let role = self.member_role(person)?.expect("a person in is a member");
-        let agents = [agent.to_string()];
+        let role = self.member_role(&person)?.expect("a person in is a member");
+        let agents = [agent];
         self.room_for(self.not_members(&agents)?)?;
-        self.agents_join(person, &agents, role)?;
+        self.agents_join(&person, &agents, role)?;
         self.flush_index().await;
         self.flush_joined().await;
-        Ok(json!({ "joined": true }))
+        Ok(())
     }
 
     /// The fragment's sharing, as its owner's list carries it: `guests`
@@ -1179,9 +1404,10 @@ impl FragmentCell {
 
     pub(crate) async fn set_visibility(&self, caller: &Caller, body: SetVisibility) -> CellResult<Response> {
         let actor = self.require_owner(caller)?;
-        // members only narrows it; its link or public, not with reach (reach.rs)
+        // members only narrows it; its link or public, only while they may
+        // open it (reach.rs `link_shut`)
         if body.visibility != Visibility::Members {
-            self.share_while_private()?;
+            self.link_refused()?;
         }
         let before = self.visibility()?;
         self.set_meta(MetaKey::Visibility, body.visibility.as_str())?;
@@ -1197,6 +1423,8 @@ impl FragmentCell {
         }
         if body.visibility == Visibility::Members {
             self.close_sockets("view", "the fragment is now members only");
+            // and what is pushed reaches its members alone (push.rs)
+            self.drop_outsiders_pushes()?;
         }
         self.event(
             "visibility",
@@ -1219,6 +1447,10 @@ impl FragmentCell {
         };
         if let Some(bad) = want.iter().find(|s| !all.contains(&s.as_str())) {
             return Err(CellError::invalid(format!("unknown scope {bad:?} (inbox, view)")));
+        }
+        // a new share link that opens an agent's own is new sharing (alone.rs)
+        if want.iter().any(|w| w == "view") && self.visibility()? != Visibility::Members {
+            self.share_while_alone()?;
         }
         for (scope, key, fresh) in [("inbox", MetaKey::InboxToken, js::random_hex::<16>()), ("view", MetaKey::ViewToken, js::random_hex::<12>())] {
             if want.iter().any(|w| w == scope) {
@@ -1245,26 +1477,14 @@ impl FragmentCell {
         if !fragment_proto::valid_secret_name(key) {
             return Err(CellError::invalid("a secret's name must match ^[A-Z][A-Z0-9_]{0,63}$"));
         }
-        let mut put: PutSecret = serde_json::from_slice(&body).map_err(|e| CellError::invalid(format!("a secret is {{value, hosts}} or {{fromVault, hosts}}: {e}")))?;
+        // a person's secret stays in their Vault, which lends it (FIN-615,
+        // option B): no move brings one here, and a client from before the
+        // move went (`--from-vault`) is told what to do instead
+        let put: PutSecret = serde_json::from_slice(&body).map_err(|e| match e.to_string().contains("unknown field `fromVault`") {
+            true => CellError::invalid(MOVED_TO_LEND),
+            false => CellError::invalid(format!("a secret is {{value, hosts}}: {e}")),
+        })?;
         let hosts = secret_hosts(&put.hosts)?;
-        // a secret of the caller's own Vault, moved here (FIN-466): theirs
-        // alone to move, never an agent's. Its take claims it for this
-        // fragment's KEY (`fragment_core::vault::Claimed`), so what would
-        // refuse it here refuses it first
-        let moved = match put.from_vault.take() {
-            Some(_) if !put.value.is_empty() => return Err(CellError::invalid("a secret is its value or fromVault, not both")),
-            Some(name) => {
-                let person = caller.signed.as_ref().filter(|s| s.identity.kind == fragment_proto::IdentityKind::Person).map(|s| s.identity.id.clone());
-                let person = person.ok_or_else(|| CellError::new(ErrorCode::Forbidden, "only a person moves a secret of their vault, from their own session or key"))?;
-                self.reach_while_private()?;
-                self.secret_room(key)?;
-                let to = format!("{}/{key}", self.name()?);
-                let crate::vault::Taken(value, revision) = crate::vault::take(&self.env, &person, &name, &to).await?;
-                put.value = value;
-                Some((person, name, to, revision))
-            }
-            None => None,
-        };
         if put.value.is_empty() {
             return Err(CellError::invalid("a secret's value is empty"));
         }
@@ -1297,15 +1517,6 @@ impl FragmentCell {
         // its owner's row says it has reach (`Sharing::reach`)
         if !exists {
             self.sharing_changed()?;
-        }
-        // kept here: gone from the Vault, so it has one home. Should that
-        // fail, it stays there too, claimed for this KEY: the same move
-        // again finishes it (only the value taken: one its person set
-        // since stays theirs there)
-        if let Some((person, name, to, revision)) = moved {
-            if let Err(e) = crate::vault::moved(&self.env, &person, &name, &to, &revision).await {
-                console_error!("{}", json!({ "secret": key, "moved": name, "vault": "kept", "error": e.message }));
-            }
         }
         json_response(&json!({ "ok": true, "name": key, "hosts": hosts }))
     }
@@ -1359,6 +1570,10 @@ impl FragmentCell {
     }
 }
 
+/// Why a body naming `fromVault` is refused: the move is gone (FIN-615,
+/// PR 13), and a person's secret is lent from their Vault instead.
+const MOVED_TO_LEND: &str = "Vault secrets are lent now, not moved: `fragment vault set <secret> --app <app>=<KEY>`";
+
 /// The hosts a `PUT secrets` names, each as a URL names it, without
 /// repeats: at least one (a secret that may go nowhere is no use), and at
 /// most `SECRET_HOSTS_MAX`.
@@ -1381,12 +1596,11 @@ fn secret_hosts(given: &[String]) -> CellResult<Vec<String>> {
     Ok(hosts)
 }
 
-/// A fragment's face as its members' lists keep it (`MetaKey::Face`): an
-/// agent fragment's with its role and its picture's address, when it has
-/// them. Its kind is a manifest's, which names only kinds this release
-/// knows: the fallback a newer platform's kind reads as is never stored as
-/// one.
-pub(crate) fn face(kind: FragmentKind, title: Option<&str>, role: Option<&str>, picture: Option<&str>) -> String {
+/// A fragment's face as its members' lists keep it (`MetaKey::Face`): its
+/// picture's address when it has one, and an agent's role. Its kind is a
+/// manifest's, which names only kinds this release knows: the fallback a
+/// newer platform's kind reads as is never stored as one.
+pub(crate) fn face(kind: FragmentKind, title: Option<&str>, role: Option<&str>, picture: Option<&str>, chat_release: bool) -> String {
     assert_ne!(kind, FragmentKind::Other, "a face's kind is its manifest's, one this release knows");
     // a title of nothing but spaces is none: every reader then falls back alike
     let mut face = json!({ "kind": kind, "title": fragment_core::face::title(title) });
@@ -1396,6 +1610,9 @@ pub(crate) fn face(kind: FragmentKind, title: Option<&str>, role: Option<&str>, 
     }
     if let Some(p) = picture {
         face["picture"] = json!(p);
+    }
+    if chat_release && kind == FragmentKind::Chat {
+        face["chatRelease"] = json!(true);
     }
     face.to_string()
 }

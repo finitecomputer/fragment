@@ -5,6 +5,44 @@ Each entry says what the shortcut is, where and why, its risk, and the
 condition that deletes it. An entry without a delete condition is
 unfinished design, not debt.
 
+## A deleted fragment's owner-named repo stays at code.storage
+
+- **Shortcut:** a delete takes a fragment's code.storage repo only when
+  the repo is named by that life's own key (`fragment_core::ended::
+  repo_goes`, the `RepoOfLife` meta). Fragments made before that naming
+  have repos named by their owner's identity, and a delete leaves those,
+  as it left every repo before. A wipe takes them all.
+- **Why:** a release from before that naming, rolled back to, names a
+  repo by its owner. Its create of a deleted name, by the same owner,
+  would find that repo while its delete was still to come (held, or
+  backing off), and the delete would then take the new life's files
+  (FIN-538, a review of #1369).
+- **Risk:** a deleted fragment made before that naming keeps its files
+  at code.storage, out of everyone's reach on the platform (404), until
+  the sweep.
+- **Delete when:** no rollback can reach a release that names repos by
+  their owner (the rollout's fence past it). Then a sweep deletes the
+  repos no live fragment names (FIN-540), and `repo_goes` takes every
+  deleted life's repo.
+
+## Seats held before their history began have no entry
+
+- **Shortcut:** an org's seat history (docs/billing.md, "Seat history")
+  begins with its release. A seat held before it has no entry until it
+  changes; its first entry's `from` then says what it was, since its row
+  was made (`since`, the row's `added_at`). Until then, a reader of the
+  seats held (a month's statement, FIN-855) counts a seat row with no
+  entry as held as it is since its `added_at`, and says so.
+- **Why:** writing an entry for every seat held at once is a pass over
+  every org's seats, a schema step or an alarm's batches, for a few orgs
+  that a statement can read from their rows for a month or two.
+- **Risk:** an offer accepted before the history began counts from when
+  it was offered, not accepted (its row's `added_at`); a seat removed
+  before it began is not counted at all, as nothing kept it.
+- **Delete when:** no seat row is left without an entry (each changed
+  since, or a carry pass wrote one), and no statement reads a month
+  before the history began.
+
 ## No mail without Email Sending
 
 - **Shortcut:** the platform's mail (invites, a key added, an org's seat,
@@ -24,43 +62,160 @@ unfinished design, not debt.
   relay, behind the same binding: its `SendEmail`'s seam), or that product
   rule lands.
 
-## A computer's lifecycle writes its old flags too
+## A self-hosted box signs in through WorkOS's surface
+
+- **Shortcut:** on a self-hosted box the cell signs people in through the
+  identity door (`crates/identity-door`; docs/self-host.md, seam 4), which
+  answers WorkOS AuthKit's endpoints so the cell needs no code of its
+  own. The cell still speaks WorkOS's words there: its sign-in page says
+  "WorkOS said `access_denied`: …" for a refusal of the door's or the
+  provider's, and "Use another account" cannot ask the provider for
+  another person (the door cannot tell a switch from a sign-in, and keeps
+  no session to end), so the provider's own session decides who signs in.
+- **Risk:** a self-hosted person sees the word WorkOS on a refusal page,
+  and on a provider that holds sessions (Keycloak, Entra; not tsidp, where
+  the device names its one person) cannot switch accounts without signing
+  out there.
+- **Delete when:** a product change words the cell's sign-in by its
+  provider and tells the provider a switch (Core 1.0's `prompt=login`),
+  proven on preview as the self-host rule asks of a cell change.
+
+## A computer's lifecycle reads its old flags
 
 - **Shortcut:** FIN-395 C moved what sat beside a computer's lifecycle
   phase into the phases that own it (`fragment_core::computer::Phase`:
   `Asleep`'s `retry`, `Sleeping`'s `owner`, `restarting` and
-  `owes_start`, `Failed`'s `since_ms`). The previous release reads only
-  the old fields (`wake_after_sleep`, `retry_at_ms`, `failed_ms`,
-  `owner_sleep`, `restarting`), so every stored lifecycle still carries
-  them too, written from the phase (`Legacy`), and `Lifecycle::read` fills
-  a phase stored by that release from them. Each step asserts the two
-  agree.
-- **Risk:** none while they agree. A rollback reads the same computer;
-  only `Starting`'s `destroying` is new to it, so a rolled-back release
-  counts a failing start's own destroy as a crash again (one more strike,
-  as before #1004's note in memory, which it still has).
-- **Delete when:** writing them, once no deployment can roll back to a
-  release before this one (production runs a release after it): step two
-  stops writing them (`Legacy::of`, the per-step assertion). Reading them
-  (`Legacy::fill`) goes too once every stored lifecycle has been written
-  by this release or a later one: a computer that has not woken since
-  keeps the old fields until its next event, so that last cut waits for
-  a sweep that touches every computer, or for no computer being older.
+  `owes_start`, `Failed`'s `since_ms`). A lifecycle a release before it
+  stored, and nothing has rewritten since, keeps those only in its old
+  flags (`wake_after_sleep`, `retry_at_ms`, `failed_ms`, `owner_sleep`,
+  `restarting`), so `Lifecycle::read` still fills its phase from them
+  (`computer/lifecycle/legacy.rs`), and the Computer DO logs
+  `lifecycle_old_flags` each time it does. Nothing writes them (#1284).
+- **Risk:** none while it reads them. Such a row can outlast its alarms:
+  before FIN-395 C a takeover that failed used up an alarm without a
+  write or another alarm, so a `Sleeping` row can wait until something
+  touches its computer. Read without its flags, its owner's restart or a
+  start its stop owed would be lost.
+- **Delete when:** a sweep has read every computer's lifecycle and found
+  none filled, or production has logged no `lifecycle_old_flags` line for
+  14 days. The log sees only computers something touched, so cutting on
+  it leaves one dormant since before FIN-395 C to lose that start, which
+  its owner can make again: say so when cutting.
 
-## A chat wiped while its seed runs can keep its template's repo
+## A computer owes its agents' fragments the grant rows they had not taken
 
-- **Shortcut:** a chat's create answers before its repo is made
-  (`publish::seeds_later`); its seed makes the repo right after. A life
-  that ends while that seed waits on code.storage records no repo for its
-  wipe (none was made when it ended), and the seed, seeing the life gone,
-  stops and keeps what it made, as a delete keeps a repo
-  (`publish.rs` `seed`). A wipe in that second leaves the repo holding
-  the chat's first `fragment.json` (its template and title), or nothing.
-- **Risk:** one chat's title outlives its owner's wipe at code.storage,
-  when the wipe lands within about a second of that chat's making.
-- **Delete when:** a wipe deletes its person's repos by their name
-  (`codestorage::repo_name`, the owner's digest), not only those its
-  fragments' lives recorded.
+- **Shortcut:** what an agent may use of its owner's (its narrowed
+  providers, its account at each connection of several) moved from its
+  computer to its agent fragment (`meta` `grants`, `fragment_core::grants`;
+  #1309). The Computer's step 6 dropped the old rows (`agents.connections`,
+  `agent_accounts`), keeping each one its fragment had not yet taken in
+  the computer's `meta` `grants_owed` (`grants::Owed`), bound to the agent
+  it was kept for. Each ask carries the agent's owed row (`taken`,
+  `ComputerCell::grants_of`; `hand_over` before an agent leaves), a
+  fragment holding none of its own takes it whole and ignores it after,
+  and the computer forgets it, logging how many it still owes
+  (`grants_owed`). The test levers `legacy-grants` (an owed row) and
+  `forget-grants` (a fragment holding none) make an agent as before the
+  move.
+- **Risk:** a computer nothing touches keeps owing; only its next ask
+  hands its rows over. Dropped instead, an agent narrowed before the move
+  would be answered every provider.
+- **Delete when:** a sweep has asked every computer and found none owing
+  (no `grants_owed` row). Then a Computer step deletes the `meta` row,
+  and `taken`, `Owed`, `hand_over` and both levers go. The log sees only
+  computers something touched, so its silence alone is not enough: say
+  so if cutting on it.
+
+## An older CLI renames by its fragment.json
+
+- **Shortcut:** a fragment's name is its cell's own (docs/api.md, "An
+  agent's name and picture"), set by `PUT /api/f/{name}/face`. The CLI
+  before it, which a computer's image carries and which can lag for days
+  (an agent runs `fragment rename` and `fragment agent --name`), renames
+  by reading `GET manifest`, writing `fragment.json` back with a new
+  `meta.title` and deploying. So that it still does, `GET manifest`
+  answers the face's title and, to an editor, a mark of the read (plane.rs
+  `manifest`, `title_read`; `MetaKey::TitleRead`), and a files write of
+  `fragment.json` naming it renames it once (`title_from_read`).
+- **Risk:** such a client writes the mark into its `fragment.json`, where
+  it stays, read by nothing once taken.
+- **Delete when:** the computer image pinned in production carries a CLI
+  from this release or later, and a week of production logs shows no
+  `face.changed` event from `fragment.json`. Then a Fragment step deletes
+  the `title_read` rows, and the manifest route's title and mark,
+  `title_read` and `title_from_read` go.
+
+## A repo whose create's answer is lost can outlive its life
+
+- **Shortcut:** a blessed fragment's repo is made at its first file, by
+  its first writer's seed (`seed::Making::SeedsLater`), named by its
+  life's key (`codestorage::repo_name`). A seed that sees its life ended
+  once the repo is made records it for deletion (`end_repo_of_no_life`).
+  But when code.storage makes the repo and its answer is lost (or the
+  lookup after it fails), the seed fails with nothing recorded; a later
+  writer finds the repo by its name, while a delete or wipe before one
+  records no repo, and the repo stays (as on master since repos were
+  named by their life's key, for a chat's).
+- **Risk:** an empty repo (no commit landed in it) outlives its fragment
+  at code.storage; nothing of the person's is in it.
+- **Delete when:** a life's end reconciles its repo by its name (the
+  life's key gives it) whatever its rows say, or the seed records its
+  intent before asking code.storage.
+
+## A computer keeps its owner's own keys from before the move
+
+- **Shortcut:** a person's own keys and their sign-ins moved from their
+  computer (`own_keys`, `own_signins`) to their Vault (M16; docs/secrets.md,
+  "A person's Vault"). The tables stay, written by nothing but the test
+  levers: a computer hands its keys over at its owner's next read of it
+  or of their connections, or its agent's next call through one
+  (`ComputerCell::hand_over_logged`; never a start, an exit, a takeover or
+  its guest's request: #1343) and deletes
+  each, taken or not; the Vault takes one only where its person set or
+  removed none since (a removal is kept, `sealed` NULL). A sign-in its
+  person's Vault holds none of is asked of their computer, found by
+  `default_computer_of` (`vault::signed_in`). The release is forward only
+  (the Vault's step 4). The test levers `legacy-own-key` and
+  `legacy-sign-in` make a computer as before the move.
+- **Risk:** no rollback across this release. A computer nothing touches
+  keeps its keys owed; a Vault that does not answer leaves them owed, and
+  its agents' calls through one refused until it does. The removals the
+  Vault keeps outlive the hand-over.
+- **Delete when:** production has run this release for ten minutes (no
+  sign-in begun on a computer is under way), and a sweep that reads every
+  computer (FIN-527's) finds none holding an own key, or production has
+  logged no `"ownKeys":"handed"` line for 14 days (the log sees only
+  computers something touched: say so when cutting). Then a Computer
+  schema step drops `own_keys` and `own_signins`; `hand_over_own`,
+  `owed_own`, `computer/signed-in` and the Vault's fallback to it,
+  `computer/own-keys`' `providers`, both levers and the Vault's
+  `own-handover` go, its removals may, and `GET /api/connections` asks
+  the computer and the Vault at once (it asks the Vault after the
+  computer's hand-over until then).
+
+## A computer owes its owner's ledger its months of uses
+
+- **Shortcut:** what a person's agents used of each provider moved from
+  each computer's `uses` to the person's ledger
+  (`fragment_core::ledger::uses`; M16). The Computer's step 7 dropped
+  `uses`, keeping each month it held in the computer's `meta`
+  `uses_owed:<month>`, as the ledger reads a hand-over's rows. As its
+  owner reads its view, once an activation and in a task of its own
+  (`ComputerCell::uses_later`), the computer hands each month to its
+  owner's ledger (`uses::TakeUses`, under `<computer>:<month>`), which
+  takes it once by that id and keeps the id in its `meta`
+  (`uses_taken:<id>`); the computer forgets each month the ledger took
+  or refused, logging how many it still owes (`uses_owed`). The test
+  lever `legacy-uses` makes a month owed.
+- **Risk:** a computer nothing touches keeps owing, and its person's
+  Settings shows those months short until it hands them over. Dropped
+  instead, up to 13 months of a person's usage would be lost.
+- **Delete when:** a sweep has asked every computer and found none owing
+  (no `uses_owed:` row; the sweep FIN-527 asks for the grants' rows can
+  ask both). Then a Computer step deletes those `meta` rows, and
+  `uses_later`, `hand_over_uses`, `TakeUses`, `/take-uses` and the lever
+  go; a Ledger step may drop its `uses_taken:` rows. The log sees only
+  computers something touched, so its silence alone is not enough.
 
 ## The bridge copies the platform's file bounds; the app, an older platform's
 
@@ -108,6 +263,19 @@ unfinished design, not debt.
   reach.rs's two refusals and their call sites, the share sheet's lock,
   the two reasons (kept on the wire as add-only names), the census route
   and command, and the `legacy-reach` lever.
+
+## Agent fragments shared before FIN-544
+
+- **Shortcut:** an agent fragment is its owner's alone from 2026-11-18
+  (`cell/src/alone.rs`): new sharing is refused, but one shared before
+  keeps its other members, invites, link or public, so no one's settings
+  change silently. Their cleanup is Paul's call; `fragment operator reach`
+  lists them by name (`shared_past_owner`, each fragment's answer).
+- **Risk:** whoever was let in before still reads its `memories/`, and an
+  editor still steers its agent.
+- **Delete when:** they are counted and narrowed. Then drop the sheet's
+  switch for an agent's link (share.rs `alone_now`) and the
+  `legacy-visibility` lever.
 
 ## An app facet's subrequests are the account's, for the facet's life
 
@@ -178,13 +346,58 @@ unfinished design, not debt.
 ## The Hermes image patches Hermes' own boot
 
 - **Shortcut:** hermes-boot runs the gateway itself, so the image removes
-  upstream's `/etc/cont-init.d/02-reconcile-profiles`
-  (images/hermes/Dockerfile), failing the build if another script names
-  `container_boot`.
-- **Risk:** a Hermes that starts a gateway some other way runs two.
+  upstream's `/etc/cont-init.d/02-reconcile-profiles` and, since v0.23,
+  its `profile-gateways` s6 service: an `s6-svscan` over the per-profile
+  gateways only that reconciler registers, which without it fails and
+  restarts every second (images/hermes/Dockerfile). The build fails if
+  either is not there to remove, if another script names
+  `container_boot`, or if another service runs `s6-svscan`.
+- **Risk:** a Hermes that starts a gateway some other way runs two; one
+  that moves the per-profile scan elsewhere restarts it in a loop.
 - **Delete when:** upstream lets a container whose main program is the
-  gateway skip its reconciler (or ships a preloadable, unsupervised
-  gateway main program), proven by the real-Hermes lane without it.
+  gateway skip its reconciler and its per-profile gateways (or ships a
+  preloadable, unsupervised gateway main program), proven by
+  `the_hermes_image` (no s6 slot starts over) and the real-Hermes lane
+  with both left in.
+
+## The Hermes image removes Hermes' login script
+
+- **Shortcut:** upstream's `/etc/profile.d/hermes.sh` (v0.23) puts Hermes'
+  venv and its `bin` ahead of a login shell's PATH. An agent's terminal
+  runs every command in one, so `python` and `pip` were Hermes' own, not
+  the computer's Python environment, and `hermes` bypassed the image's
+  shim that refuses `hermes cron`. The image deletes the script
+  (images/hermes/Dockerfile), failing the build if it is not there or
+  another login script names `/opt/hermes`. Hermes' terminal appends the
+  gateway's PATH entries a login profile dropped, so Hermes loses nothing.
+- **Risk:** a later Hermes that needs its login script for a tool of its
+  own finds it missing; its terminal's own PATH repair is all that stands
+  in.
+- **Delete when:** upstream's login script leaves an existing Python
+  environment and `/usr/local/bin` ahead of its own, proven by
+  `an_agent_runs_hermes_by_name` (the image's `hermes`, `hermes cron`
+  refused) and `the_computers_python_keeps_what_its_agents_install`
+  (`which python pip`) with the script left in.
+
+## The Hermes image removes Hermes' own Chrome for Testing
+
+- **Shortcut:** Hermes' package manager ships Chrome for Testing (its
+  `chromium`, `/opt/hermes/tools/chromium-1248`, 405 MB) and bakes its path
+  into `/etc/hermes/chromium-executable-path`. Nothing here runs it: each
+  profile names the image's Chromium (`browser.executable_path`), which
+  passes Cloudflare's bot check where Chrome for Testing fails, and its
+  directory stands where Playwright looks for its own Chromium. The image
+  deletes both (images/hermes/Dockerfile), failing the build unless the
+  directory held Chrome for Testing at that path; Hermes' package manager
+  then reports `chromium` outdated.
+- **Risk:** a Hermes path that falls back to its packaged Chromium (a
+  profile without `browser.executable_path`) finds none, and an agent's
+  `hermes` repair could download all 405 MB again into Hermes' store.
+- **Delete when:** upstream's image ships no browser of its own beside a
+  configured one, or its store stops sharing Playwright's directory names,
+  proven by `playwright_runs_the_system_chromium_and_the_small_tools_run`
+  and `a_regular_browser_is_shared_by_the_desktop_and_tools` without the
+  deletion.
 
 ## Hermes' Relay carries no structure for a turn's end or a routine's silence
 
@@ -210,36 +423,87 @@ unfinished design, not debt.
   TUI gateway, and the image uses them, proven by
   `two_agents_two_desktops`.
 
-## The Hermes image adapts Bot Desktop's browser ownership
+## The image's Chromium hides Hermes' automation mark
 
-- **Shortcut:** upstream's dock and tools launch Chromium on CDP port 0,
-  which sets `navigator.webdriver`, and cannot find one on another port,
-  so images/hermes/desktop_browser.py and source replacements guarded by
-  images/hermes/boot/src/desktop.rs run the base's Chromium on a nonzero
-  port through Hermes' start, dock and stop paths.
-- **Risk:** private upstream code changes (the build fails); rolling
-  back past it needs the pre-upgrade save.
-- **Delete when:** a pinned upstream desktop supports regular Chromium
-  with a nonzero CDP port, starts and reattaches it through its own
-  lease fence, and owns its shutdown apart from tool cleanup; then the
-  adapter and replacements go together once
-  `a_regular_browser_is_shared_by_the_desktop_and_tools` and
-  `two_agents_two_desktops` pass against it.
+- **Shortcut:** Hermes starts the desktop's browser (browser_exec's and the
+  Browser icon's) on DevTools port 0, the only port for which Chromium
+  writes the `DevToolsActivePort` file Hermes finds it by, and Chromium
+  marks a port-0 browser automated (`navigator.webdriver` true). The
+  image's Chromium (images/hermes/boot/src/hermes.rs `CHROMIUM_REGULAR`)
+  starts every launch with `--disable-blink-features=AutomationControlled`,
+  which turns that mark off.
+- **Risk:** a launch that passes its own `--disable-blink-features` comes
+  later and wins, and a page sees an automated browser again; a bot check
+  that reads more than `navigator.webdriver` sees no difference this
+  hides.
+- **Delete when:** a pinned Hermes finds its desktop browser on a nonzero
+  port, or Chromium stops marking a port-0 browser, proven by
+  `a_regular_browser_is_shared_by_the_desktop_and_tools` with the flag
+  gone.
 
-## The Hermes image carries two Chromiums
+## Hermes reads the image's bytecode
 
-- **Shortcut:** Hermes v0.21.7's browser tools bring Chrome for Testing
-  r1208 (`/opt/hermes/tools/chromium-1208`, 364 MB) beside the system
-  Chromium (`/usr/bin/chromium`, 376 MB), which the desktop, Hermes'
-  browser (desktop_browser.py) and an agent's own Playwright run
-  (images/hermes/Dockerfile). r1208 fails Cloudflare's bot check where
-  the system Chromium passes (Paul's prod agent, 2026-10-28).
-- **Risk:** 364 MB of every image, and a browser an agent could still
-  reach by its path.
-- **Delete when:** the image moves to Hermes v0.22, which drops the
-  browser tools (FIN-305): then the image removes r1208, and the
-  build's Playwright check (both runtimes print a page with the system
-  Chromium) still passes.
+- **Shortcut:** Hermes' launcher (since v0.23, `libexec/hermes`) sets
+  `PYTHONPYCACHEPREFIX` to `$HOME/.cache/hermes-pycache` unless one is set,
+  so a sealed install never sees bytecode written into it. Under a prefix
+  Python reads none of the bytecode beside a source, so each `hermes`
+  command (and the gateway's fallback start, not its preload) compiled
+  its imports again: `hermes --version` 0.87 s against 0.22 s. The image's
+  build deletes that one line of the launcher (images/hermes/Dockerfile,
+  after its compileall): the launcher sets no prefix, as before v0.23,
+  and one a caller sets still holds. An exact match: an upstream change
+  fails the build.
+- **Risk:** none known: `/opt/hermes` is root's and the image sets
+  `PYTHONDONTWRITEBYTECODE`, so nothing writes into the install. A
+  process that unsets both and runs as root could, as before v0.23.
+- **Delete when:** a pinned Hermes reads an install's own bytecode under
+  its launcher (or leaves the prefix unset), proven by the build's check
+  (a launcher run with bytecode writes on leaves no
+  `$HOME/.cache/hermes-pycache`) passing without the change.
+
+## The image brings the agent's browser tab to the front
+
+- **Shortcut:** Hermes' browser_exec opens each page after the first in a
+  background tab and brings tabs to the front only on a cloud browser, so
+  as not to switch the tab a person looks at in their own Chrome. On the
+  Bot Desktop that hid the page the agent worked on from the person
+  watching its screen, and a file input clicked there opened no file
+  dialog. hermes-boot changes that one line of
+  `tools/browser_use_cli.py` at the image's build
+  (images/hermes/boot/src/desktop.rs `front_tabs`): on the agent's own
+  desktop browser, tabs come to the front. An exact match: an upstream
+  change fails the build.
+- **Risk:** a capture of a hidden tab brings it to the front, which can
+  switch the tab a person was looking at while they watched without
+  taking over (a person who takes over holds the lease, and browser_exec
+  is refused).
+- **Delete when:** a pinned Hermes brings the Bot Desktop browser's tabs
+  to the front itself, proven by
+  `a_regular_browser_is_shared_by_the_desktop_and_tools` (its second page
+  `visible`) without the change.
+
+## The desktop's idle stop, not Hermes, ends the agent's browser
+
+- **Shortcut:** Hermes' desktop stop ends the desktop's process group or
+  its display under the browser, so the cookies Chromium had not yet
+  written (it writes them every 30 s) were lost; and Hermes' janitor
+  closes a browser browser_exec started once its tool goes unused,
+  counting a Take over but not a person watching. So hermes-boot's idle
+  stop is the only one: Hermes' own idle stops (its gateway's and its
+  desktop launcher's `idle_watch`) are off, `idle_stop_minutes: 0`. It
+  closes the browser first with CDP's `Browser.close`, Chromium's normal
+  shutdown, once CDP names that agent's own browser (its profile resolves
+  to its work's), else with a SIGTERM
+  (images/hermes/boot/src/desktop.rs `close_browser`). And the managed
+  overlay gives the janitor a day (`BROWSER_IDLE_S`).
+- **Risk:** a desktop stopped another way (`hermes computer-use screen
+  stop`, which nothing of ours runs but tests) still loses a page's last
+  30 s of cookies; a browser that will not close in 10 s is stopped with
+  its desktop as before.
+- **Delete when:** a pinned Hermes closes its desktop's browser cleanly
+  before it stops the desktop, and its janitor counts the desktop's own
+  activity, proven by `the_agents_browser_lives_as_long_as_its_desktop`
+  without them.
 
 ## Each agent's Hermes profile config is rewritten at every boot
 
@@ -247,19 +511,25 @@ unfinished design, not debt.
   so hermes-boot writes each `config.yaml` whole
   (images/hermes/boot/src/hermes.rs `profile_config`).
 - **Risk:** an agent's own `hermes config set` lasts until it sleeps.
-- **Delete when:** an agent's settings live in its `agent.json` and the
-  boot merges them into the profile's config, proven by a setting that
+- **Delete when:** an agent's settings live in the agent fragment's
+  `meta` and the boot merges them into the profile's config, proven by a setting that
   survives a wake.
 
-## Hermes' direct FAL client reads process credentials, not profile scope
+## A Stop over Hermes' Relay reaches its turn through the image
 
-- **Shortcut:** Hermes' `_submit_fal_request` uses the SDK's global
-  client, keyed from the process, so the image's `tool_keys.py` gives it
-  an explicit-key client per request
-  (`tool_profiles_select_offered_operator_keys`).
-- **Risk:** a change to that private function bypasses it.
-- **Delete when:** Hermes' direct native image path uses an explicit SDK
-  client from its active profile scope, including the result worker.
+- **Shortcut:** Hermes v0.23.2's Relay Stop (`interrupt_inbound`, the
+  bridge's Stop) only sets its adapter's busy-guard event, which nothing
+  watches for a natively admitted turn (every relayed message since
+  v0.22), so the turn ran on. The image's `relay_stop.py` (installed at
+  preload) also stops that session's running turn through the authority
+  that admitted it (`SessionAuthority.interrupt`), as Hermes' own
+  controls stop a native turn.
+- **Risk:** it wraps a private method (`RelayAdapter.on_interrupt`) and
+  finds the session in the authorities' private state; an upstream change
+  could bypass it.
+- **Delete when:** upstream's relay Stop interrupts a natively admitted
+  turn, proven by the Stop in `a_step_says_how_its_call_ended` and in
+  `hermes_waits_out_model_preflight_deploying` without it.
 
 ## Hermes' tool workers can take an ended thread's interrupt
 
@@ -301,8 +571,8 @@ unfinished design, not debt.
   `own_chat`; the CLI's `direct_label` finds the same).
 - **Risk:** an agent made another way has no home chat until one is made
   with that label; a second chat of that label may be taken instead.
-- **Delete when:** the agent fragment names its own chat (its
-  `agent.json`), and the bridge, the shell and the CLI read that.
+- **Delete when:** the agent fragment names its own chat (in its
+  `meta`), and the bridge, the shell and the CLI read that.
 
 ## A Hermes release has no rollback
 
@@ -341,53 +611,37 @@ unfinished design, not debt.
 - **Delete when:** the swap streams the body (its length passed on),
   proven by an upload larger than the cap.
 
-## An operator key is metered per call, not per what its vendor counts
+## An older release's key rows are priced as it priced them
 
-- **Shortcut:** the swap charges one `key` unit a call at an estimate
-  (`fragment_core::price::DEFAULT_KEYS`, sources beside it), except a
-  part of a key's calls priced by what its request says
-  (`price::KEY_PARTS`: ElevenLabs' speech by its text's characters, at
-  the multilingual models' $0.08 per 1,000 whatever the model, so Flash
-  and Turbo's $0.04 calls are charged twice their list; fal's
-  synchronous Klein runs by the pixels they ask for; xAI's X searches as
-  20 posts and a call's tokens, its synchronous images as one
-  grok-imagine-image ($0.02) a call; Google Places' photos at their own
-  list; Firecrawl's scrapes and maps by their credits; a Browser Use
-  session's start as five minutes; X's searches as ten posts).
-- **Risk:** calls charged above or below what they cost: every other
-  ElevenLabs call (sound effects, dialogue, a music plan, a voice list)
-  is charged a minute of music; a queued fal generation (Hermes'
-  `image_generate`), an edit and every other fal model are charged
-  nothing until a queued job is settled from its result's answer, once
-  per request id; a Grok chat (its tokens not read), a deferred image, a
-  video and server-side tools other than X Search are charged nothing, a
-  grok-imagine-image-2.0 image or several images a call under their
-  cost, and an X search that fetches fewer than 20 posts over it; Google
-  Places' searches and details (their tier their field mask's, which the
-  meter does not read) and autocompletes (free in a session that ends in
-  a Details call) are charged nothing; a Firecrawl search (its returned
-  results not counted), crawl, batch scrape, extract, agent or browser
-  session is charged nothing, as are a scrape's PDF pages and other
-  add-ons; a Browser Use session is charged five minutes at its start,
-  whatever it ran, and a task its session alone, not its model's tokens;
-  X's lookups (their returned resources not counted) are charged
-  nothing, and a search that returns fewer than ten posts is charged
-  ten.
-- **Delete when:** the swap reads each answer's usage and settles the
-  vendor's own units against a hold of its worst case, each catalog row
-  naming how, proven by a lane whose upstream fake answers usage.
+- **Shortcut:** the book still prices the names the release before
+  FIN-616's charges wrote (`fragment_core::price::LEGACY_KEYS`: its per
+  call estimates and request-read parts, `elevenlabs:speech`,
+  `fal:image` and the rest), so a row it queued just before a deploy is
+  charged as it would have been.
+- **Risk:** none, but code: no release writes these names any more.
+- **Delete when:** the release after this one reaches production, so no
+  queued row of the old names is left (`REF_KEEP_MS` has passed since).
 
-## Own keys assume one computer per person
+## A vendor whose answer says no cost is charged an estimate
 
-- **Shortcut:** a person has one computer (decision 13), so own keys are
-  sealed in it (cell/src/computer.rs, `own_keys`), and an own key's
-  sign-in callback finds it by `default_computer_of`, never the URL (the
-  audit's H3).
-- **Risk:** a second computer needs the keys again; a deleted one loses
-  them.
-- **Delete when:** own keys live in the person's own cell, proven by two
-  computers swapping one key, and a sign-in's computer is found from its
-  bound state alone, never the URL, with the H3 checks run against it.
+- **Shortcut:** an operator key whose vendor's answers say nothing is
+  charged a call at an estimate (`price::DEFAULT_CHARGES`): Browser Use a
+  session's start as five minutes, a task on a session it has too;
+  ElevenLabs' music as a minute; Perplexity's Sonar at a search's price;
+  fal's models other than Klein, xAI's videos and deferred images (their
+  cost on a poll) and Firecrawl's crawls, batch scrapes and extracts (a
+  running total on each poll) nothing. ElevenLabs' characters are priced
+  at the multilingual models' rate, which its header doesn't tell from
+  Flash's half; X's posts at $0.005, though X bills a post read again
+  within 24 hours nothing and a user $0.010.
+  A Grok chat streamed without `stream_options.include_usage` names no
+  cost (the swap sends a request as it came), and an answer read whole
+  past 8 MiB (a Grok image's, its images inline) is not read for its
+  number: each is charged nothing.
+- **Risk:** those calls charged above or below what they cost.
+- **Delete when:** each is read from its vendor's own report: a poll's
+  cost settled once per job (fal's queue: FIN-616's queue PR), a model's
+  price per unit for each fal model, or a vendor's billing read back.
 
 ## An imported connection's refresh is unproven
 
@@ -423,15 +677,6 @@ unfinished design, not debt.
 - **Delete when:** Cloudflare fixes #362 and a preview round shows no
   `snapshot: "dead"`, or snapshots go (`FRAGMENT_COMPUTER_SNAPSHOTS=off`).
 
-## A computer's saves are not metered
-
-- **Shortcut:** the Computer DO meters awake time and keys, not its
-  `SAVES_KEPT` saves in R2.
-- **Risk:** the platform pays for a large `/data`, three times over.
-- **Delete when:** the Computer DO samples its saves' bytes as
-  `Storage { class: r2 }` to its owner on a schedule, as fragments do
-  their blobs, with a test that a save's bytes reach the ledger.
-
 ## An export can fail when its computer saves three times as it is copied
 
 - **Shortcut:** nothing holds the save an export copies; three newer
@@ -439,6 +684,40 @@ unfinished design, not debt.
 - **Risk:** a busy person's export of a large `/data` fails.
 - **Delete when:** the Computer DO holds a save until its export has
   copied it, with a test that saves three times mid-copy.
+
+## A SimpleX door's object is JavaScript in the cell's Worker
+
+- **Shortcut:** the door's Durable Object and its container's egress
+  (cell/door.mjs, its rules cell/door-rules.mjs) live in the cell's own
+  Worker, as JavaScript, so the Wasm every fragment loads carries none of
+  it (Paul, 2026-11-20: "pay for what you use"); the cell's Rust holds only
+  its lever, its probe and its relay's target check (`DoorRelay`, which
+  reuses `fragment_core::relay`). Its schema's steps are locked by its own test
+  (door-rules.test.mjs), not `schema.lock`.
+- **Risk:** every isolate of the cell still loads the module, and the
+  door deploys only with the cell.
+- **Delete when:** two Workers deploy in lockstep (M19, after its admin
+  pilot): once the admin Worker has shipped, the door's object moves to a
+  Worker of its own, bound to the cell.
+
+## Two SimpleX doors: the computer's, and the connector's
+
+- **Shortcut:** an agent's SimpleX may run two ways at once: the
+  computer's (images/bridge/src/simplex, its door key and signed records
+  posted as the agent into its `<label>-simplex` chat), and the
+  connector's (templates/simplex on the platform's door, cell/door.mjs:
+  no key, records the platform checks through `job.door`). Settings
+  makes the connector for every seat (D3) but where an always-on
+  computer that does SimpleX keeps an agent's own: its links there, and
+  a chat moved from finite.computer to keep (FIN-463).
+- **Risk:** two paths to keep proven for one messenger. Files too: the
+  door's runner shares the bridge's file rules (its bounds, notes and
+  kinds, `simplex::run`) but keeps its own receiving and sending state
+  (images/simplex-door/src/files.rs, main.rs), as its link is its own.
+- **Delete when:** existing links move to doors (D4: `fragment operator
+  simplex-move`, which moves each, its staged chats too), and the bridge's
+  SimpleX module, its door key, its handover and the signed-record route
+  are deleted (D5), 30 days after the last move.
 
 ## SimpleX retains the computer's root trust and rewindable state
 
@@ -457,19 +736,65 @@ unfinished design, not debt.
   searchable voice text without double transcription, and browser
   coverage of linking and attribution close those gaps.
 
-## OpenRouter's calls are charged at their ceiling, not their cost
+## An app reads another as its viewer only for its owner, alone
 
-- **Shortcut:** an OpenRouter slot is priced at its `max_price` plus fee
-  (`fragment_core::models::Upstream::ceiling`), so no call is charged
-  below what it could cost; `usage.cost` is unread.
-- **Risk:** people are overcharged, cached input most.
-- **Delete when:** a call is charged from OpenRouter's reported cost,
-  the fee and margin on it.
+- **Shortcut:** `job.read` (FIN-615, PR 16b) asks another fragment's query
+  as the app's viewer only when that is its owner in person and the app is
+  "Only you" (`Sharing::only_you`) with code only ever written at its
+  owner's ask (`others_wrote`); for anyone else, an agent's run, once
+  anyone else is in it, or once anyone else wrote its code, the step fails.
+  An app's code is its editors', so a viewer who isn't its owner, or code
+  someone else wrote, would read the viewer's things into what others hold
+  (SHIP IT, 2026-11-26). `others_wrote` stays set: no way back. An app
+  someone else wrote into before it was kept (this release) carries no
+  mark, nor does a mutation's write an agent made for someone else (its
+  pending row names no asker).
+- **Risk:** a shared dashboard can't show each viewer their own other
+  apps; an app anyone else once edited never reads again; an agent's run
+  reads nothing (its caps would have to travel to the app it reads).
+- **Delete when:** One Right Way's one ask (FIN-615, PR 10) lands: an app
+  reading a viewer's other app asks that viewer once (Allow once / Always /
+  No), and the read goes on with their word.
+
+## An agent ends someone's ask by saying so
+
+- **Shortcut:** an agent's `turn.end` in a chat closes the turn and
+  every ask there it never claimed (cell/src/asks.rs), held at least
+  `TURN_HOLD_MS` from its words, which is 0 (docs/api.md, "A place opens
+  its agents' turns").
+- **Risk:** an injected agent, on someone else's ask, says its turn
+  ended and goes on with its owner's reach; the chat shows the turn
+  ended. **Delete when:** Paul sets the hold (one constant), or the
+  turn's end is its runtime's word rather than its computer's.
+
+## A computer's turns route is answered and ignored
+
+- **Shortcut:** `/api/computer/turns` and the bridge's `driver::Turns`
+  that calls it stay while computers run images whose bridge tells its
+  turns: what it opens is not taken, and its end of a turn it told
+  before place-opened turns still ends that turn, so a turn running
+  across that deploy stays held (cell/src/runs_on.rs `turns`).
+- **Risk:** a computer can end early only the turns it told before that
+  release, as it could then; a call a turn, and code nothing else reads.
+  **Delete when:** every computer runs an image whose bridge no longer
+  calls it (FIN-615 PR 8, with bare `for=`).
+
+## A card's answer resumes nothing
+
+- **Shortcut:** a platform card's answer (docs/api.md, "One ask") is
+  written where its fact lives and resumes nothing: the call that asked was
+  refused, and its asker asks again. An answer starts no turn, neither its
+  answerer's nor anyone's (`permit::ask_answer`).
+- **Risk:** a person answers, then has to ask once more; Allow once waits
+  for that next request.
+- **Delete when:** the bridge (images/) carries a card's answer back to
+  the turn that asked as its asker's (never its answerer's), with a test
+  that an owner's Allow wakes nothing on their own authority.
 
 ## A paid call's charge is best effort
 
 - **Shortcut:** billing never interrupts a call (decision 62), so model
-  calls are charged after answering (cell/src/meter.rs `charge`): no
+  calls are charged after answering (cell/src/pipe.rs `settle`): no
   usage charges nothing (`ledger.unknown-usage`), a failed send is lost
   (`ledger.charge-lost`), the gate is a minute stale.
 - **Risk:** calls given away: cents, against an agent never stopped.
@@ -555,14 +880,18 @@ unfinished design, not debt.
 - **Delete when:** the release's build rebuilds a change to one of its
   files in seconds, and dev builds the release's again.
 
-## The cell's Wasm budget raised to 7.5 MB
+## The cell's Wasm budget raised to 8 MB
 
-- **Shortcut:** `CELL_WASM_MAX_BYTES` (xtask/src/build.rs) is 7.5 MB
-  (Paul, 2026-11-10). It went 6.0 → 6.5 MB for launch week (10-14),
+- **Shortcut:** `CELL_WASM_MAX_BYTES` (xtask/src/build.rs) is 8 MB
+  (2026-11-30). It went 6.0 → 6.5 MB for launch week (10-14),
   6.6 MB for the restart fixes (11-03), and 7.5 MB for the
   finite.computer move (FIN-463: its Migrations object, about 143 KB)
-  and the Vault (FIN-466, about 98 KB). The untangle pass (M6, M7) had
-  just brought the cell back to 6.31 MB.
+  and the Vault (FIN-466, about 98 KB) (Paul, 11-10). The untangle pass
+  (M6, M7) had just brought the cell back to 6.31 MB. On 11-30 master
+  went red: #1581, #1583 and #1580 merged together, each measured
+  alone with the box's Rust, and CI's newer Rust built 7,516,779 bytes.
+  Paul's standing word is reliability before size: Wasm size doesn't
+  gate shipping for now, so the budget went to 8 MB rather than a trim.
 - **Risk:** slower isolate starts and less memory for every object, and
   an easier next raise. Every fragment's isolate carries machinery it
   never uses.
@@ -572,6 +901,28 @@ unfinished design, not debt.
   should every fragment need all this machinery"), and the move's code
   is removed (FIN-463's debt entry). First candidates: the Migrations
   object, the export's archive builder, the Computer DO's routes.
+
+## The admin Worker deploys after the cell, not with it
+
+- **Shortcut:** a deploy is atomic for the cell (docs/MODEL.md, "Calls
+  between releases"), but the operators' admin Worker (cell/src/admin.rs)
+  deploys after it, from the same build and release, and is then probed
+  (`/healthz/admin`; xtask/src/deploy.rs). Cloudflare deploys one Worker
+  at a time, and each refuses a binding to a Worker that is not there:
+  the cell's to the admin, the admin's to the cell's classes. So the
+  admin goes second, and a deployment with none yet first gets one with
+  no object binding (`admin_bare`). Nothing in the system reads from the
+  admin, so it alone is let fall behind.
+- **Risk:** in a deploy's seconds the objects refuse the old admin's
+  calls (`deploying`); an admin deploy that fails fails the job with the
+  cell live, and the operators' routes stay down until the next deploy.
+  A class the cell adds and the admin binds in the same release would
+  make the admin's deploy fail until the cell's is live: it is, by then.
+  Deleting a branch deletes the admin first (it binds the cell's
+  classes); whether Cloudflare also refuses to delete a Worker another
+  binds as a service is untested.
+- **Delete when:** Cloudflare deploys several Workers as one, or the
+  admin moves back into the cell.
 
 ## Local nodes keep their computers apart through wrangler's and workerd's internals
 
@@ -584,6 +935,47 @@ unfinished design, not debt.
   label and its sidecars with them, or lets workerd drain at shutdown;
   then `scope_images` and `remove` go. Moving `WRANGLER_VERSION` checks
   it.
+
+## A killed celld node's VMs are found by celld's naming
+
+- **Shortcut:** a `celld dev` node reaps its krun engine's VMs when it
+  stops and when it starts again on its project, but a run killed outright
+  (a signal's `kill_started`) gives it no chance, and the engine keeps a VM
+  until told. crates/devstack/src/celld.rs (`Engine::remove`) destroys the
+  project's by the name celld gives them: its node is `dev-` and 12 hex of
+  the SHA-256 of the project's canonical path (the fork's dev.rs), each
+  container `celld-`, 6 hex of the SHA-256 of the node, `-` (its
+  container.rs `node_prefix`). It destroys celld's image builder too
+  (`celld-builder`, the fork's krun_build.rs) when the celld its label
+  names (`<pid>-<start>`) is gone, holding the lock celld's build
+  sessions take turns by (its `lock_path`: `celld-builder-<uid>-<12 hex of
+  the socket's canonical path>.lock` in `/run/user/<uid>`): a run killed
+  while its node built images left it holding 12 GiB of the engine's
+  memory.
+- **Risk:** a celld that names them otherwise leaves a killed run's VMs on
+  the engine (its `vms_max` is 16), where its next start does not reap
+  them: each e2e run is a project of its own.
+- **Delete when:** celld reaps a dev node's containers and its builder by
+  itself when its supervisor dies, or names them by a label devstack sets;
+  then `remove` and its naming go. devstack's `a_projects_containers_are_named_as_celld_names_them`
+  pins the naming as the fork has it; a celld that moves it must move
+  that test too.
+
+## A celld node's images stay in its krun engine
+
+- **Shortcut:** the krun engine's API removes no image, so the images a
+  `celld dev` node builds into it (the fork's `krun_build`) stay there
+  after its run, and devstack removes none (crates/e2e main.rs
+  `remove_leftovers`). Each is named by its content, unlabeled for the
+  run's project (devstack's `write_local_config`, `own_images`), so a
+  run on an unchanged tree loads nothing, and the engine gains an image
+  only when an image's sources change.
+- **Risk:** the engine's store, root's, grows by an image per change to
+  an image's sources (a Hermes is 1.5 GB compressed) until someone clears
+  it, on a box whose disk the other stacks share.
+- **Delete when:** the engine removes an image (`DELETE
+  /v1/images/<reference>`) and celld removes, at the end of a dev
+  session's builds, the names of its images no deployment names.
 
 ## A local node's port is a front door of ours, past wrangler's proxy
 
@@ -607,7 +999,9 @@ unfinished design, not debt.
   intercepts through public DNS first, so a run's saves failed while
   public DNS did not answer (#1017). The e2e's fleet starts computers
   with it off (`FRAGMENT_COMPUTER_INTERNET=off`, crates/devstack's
-  `Fleet::computer_internet`), and the sidecar answers them at once.
+  `Fleet::computer_internet`), and the sidecar answers them at once; its
+  SimpleX doors too (`FRAGMENT_DOOR_INTERNET=off`), but for a run that
+  names `simplex-link`, whose door links to SimpleX's servers for real.
   The computers lane checks it by dropping a sidecar's queries to public
   DNS (`containers::drop_public_dns`, which leans on the sidecar's mark
   for them).
@@ -688,8 +1082,9 @@ unfinished design, not debt.
   and, from its other PRs, the page `/move`, the welcome's slot, the
   notices owner, the sign-in call (`signin.rs`), `Source::Stage` and
   `fragment stage` in the CLI, the `finite-computer` layout and profile
-  of the `import-agent-home` skill, and the vault's `nostr_nsec`
-  purpose. finite-mono carries `finite-mover`, `finite-mover-host`,
+  of the `import-agent-home` skill, the vault's `nostr_nsec`
+  purpose, and the egress's hold on a stage read (`HEARD`, FIN-868).
+  finite-mono carries `finite-mover`, `finite-mover-host`,
   their keys, its database role, Core's `moved` column and two CLI
   subcommands.
 - **Risk:** Wasm while it lives; one more global object asked by
@@ -706,7 +1101,8 @@ unfinished design, not debt.
   4. Remove `/move`, the welcome's slot, the notices owner and the
      sign-in call.
   5. Remove `Source::Stage`, `fragment stage`, and the `finite-computer`
-     layout and profile.
+     layout and profile, once the general rules of its brains are taken
+     out of it (docs/migrations.md, "What the next migration keeps").
   6. Remove `finite-chat-archive/1` once phase 0 ends.
   7. Remove the vault's `nostr_nsec` purpose and what it holds, and the
      Vault's `receipts` table (a step that drops it) with `vault/handoff`.
@@ -717,7 +1113,7 @@ unfinished design, not debt.
 
   What stays: `fragment home`, the `import-agent-home` skill and its
   `hermes` layout, must-answer notices, the comp's `until`, the vault,
-  and the wire's bytes answer.
+  the wire's bytes answer, and "What the next migration keeps".
 
 ## The registry is one Durable Object for the fleet
 
@@ -883,7 +1279,7 @@ unfinished design, not debt.
 ## Files depend on code.storage, a hosted service with no self-hosted twin
 
 - **Shortcut:** files live in code.storage through its REST API
-  (cell/src/cs.rs, cli/src/sync.rs); the only twin is the fake.
+  (cell/src/cs.rs, cli/src/sync/); the only twin is the fake.
 - **Risk:** not self-hostable; one outage stops every fragment's files.
 - **Delete when:** a self-hostable service answers the same REST subset
   with the fake's rules as its conformance suite and the e2e passing on
@@ -926,8 +1322,11 @@ unfinished design, not debt.
 ## An app's own answers may set cookies named as the platform's
 
 - **Shortcut:** an app's `Set-Cookie`s pass through (cell/src/js.rs
-  `Facet::fetch`), `fragment_site`, `fragment_anon` and `fragview` too.
-- **Risk:** only to its own fragment's visitors' sessions.
+  `Facet::fetch`), `fragment_site`, `fragment_anon` and `fragview` (their
+  `__Host-` names over https) too.
+- **Risk:** only to its own fragment's visitors' sessions: over https each
+  is a `__Host-` cookie, which no other fragment's page or answer can set
+  (docs/api.md).
 - **Delete when:** the router strips the platform's cookie names from an
   app's answer, with an e2e app that tries.
 
@@ -953,11 +1352,146 @@ unfinished design, not debt.
 
 - **Shortcut:** `fragment session import` commits each batch of
   conversations as upserts on whatever head main has
-  (cli/src/session/mod.rs `commit`); only the indexes' commit is made
-  again from main when it loses its race.
+  (cli/src/session/mod.rs `commit`).
 - **Risk:** two imports of one conversation at once keep the last one's
-  file, and its index entry may name the other's copy, so the next
-  import skips a newer copy once or writes one again. Nothing is lost.
-- **Delete when:** each batch's commit is made again from main as the
-  indexes' is (keeping the newer entry), or the archive moves to an app
-  whose mutation writes both.
+  file, which may be the older copy; the indexes describe whichever file
+  stands (each entry names its file's commit). Nothing is lost:
+  importing the newer copy again replaces it.
+- **Delete when:** each batch's commit compares and swaps each file it
+  replaces, made again from main when it loses (keeping the newer).
+
+## The computer's view carries two fixed routes beside the list
+
+- **Shortcut:** the view's `models` keeps `cheap`, `medium`, `fallback`,
+  `vision` and `routes.{cheap,medium}` (fragment_core::models
+  `VIEW_ROUTES`, `Models::ids_by_name`): each the route of that name,
+  else the deployment's default, and the default's fallback and vision.
+  An image's bridge decodes them as required fields.
+- **Risk:** the only place code names a route; an older image runs an
+  agent on a route of any other name on the default, silently.
+- **Delete when:** every deployment's pinned image (production, preview,
+  each self-hosted box's) reads the view's list of routes; then the view
+  drops the two and their fields.
+
+## Model configs of the four-slot shape are read through a converter
+
+- **Shortcut:** xtask reads a deployment's `models` naming `cheap`,
+  `medium`, `fallback` and `vision` as the routes they meant
+  (fragment_core::models `legacy`, deploy.rs `models_cell`); the e2e's
+  configs and most of core's model tests are of that shape.
+- **Risk:** two shapes of one config; an error names `models.slots.<x>`
+  for a file that wrote `models.<x>`.
+- **Delete when:** fragment-deploy's `preview.jsonc` and
+  `production.jsonc`, deploy/example.jsonc, docs/self-host.md and the
+  e2e's configs name routes; then `legacy` goes and its tests read lists.
+
+## A config naming no transcription slot is given Workers AI's Whisper
+
+- **Shortcut:** xtask gives a deployment's `models` that names no
+  `transcription` slot Workers AI's Whisper large v3 turbo at its 46.63
+  neurons a minute (deploy.rs `TRANSCRIPTION_UNTIL_NAMED`, in
+  `models_cell`; a config naming no `models` is read as `{}`), where every
+  deployment transcribed before the slot was its config's (FIN-742). The
+  cell names no transcription model: without the slot it transcribes
+  nothing.
+- **Why:** preview's and production's configs name no slot yet, and a
+  config naming one is refused by a release from before it, so the code
+  lands first and the configs follow.
+- **Risk:** a model named in tooling, not config, until the configs
+  name it; a box's models file without the slot is given a model its node
+  cannot run.
+- **Delete when:** fragment-deploy's `preview.jsonc` and
+  `production.jsonc` name `models.transcription`, and production runs a
+  release that reads it (no rollback past it). Then `models_cell` adds
+  nothing, and a config without the slot transcribes nothing.
+
+## An older bridge reads the state's snapshot, not its log
+
+- **Shortcut:** the bridge appends each step's change to `state.log`
+  beside `state.json` (`images/bridge/src/store.rs`). A bridge from
+  before the log reads `state.json` alone. A save under an answered hold
+  holds the state whole in `state.json`, because the answer waits for
+  the log to be written into it. A rollback from such a save loses
+  nothing. Two kinds of `/data` can still hold steps in the log only: a
+  save whose hold went unanswered (the DO saves anyway after
+  `HOLD_WAIT_MS`), and a `/data` a container kept without a save (a
+  self-hosted node after a crash). An older bridge starts from the
+  snapshot, as of the last compaction, at most the log's room behind.
+- **Risk:** that older bridge goes back to the snapshot, as a restore
+  of an earlier save does. It reads those chats again and runs nothing
+  twice (P1), since the journal is the authority. It misreads nothing:
+  the snapshot is in the format it wrote.
+- **Delete when:** no computer can be pinned to an image whose bridge
+  predates the log.
+
+## A Telegram setup in a tab of its own offers no Vault bot
+
+- **Shortcut:** a Vault secret is lent to a fragment only on its
+  person's word: from the platform's own pages or their key, never a
+  fragment's page (docs/secrets.md). The Telegram connector's setup page
+  asks Settings, which framed it, to lend the bot it offered
+  (`vault-lend`, frame-messages.js). Where that frame cannot sign in (Safari's cookie
+  rule), the page opens in a tab of its own, with no Settings to ask
+  (`noopener`), so it does not offer the Vault's bot there and asks for
+  a token instead (`templates/telegram/site/setup.js` `VAULT`).
+- **Risk:** a person whose browser cannot sign in the frame, with a bot
+  moved from finite.computer, pastes its token (from @BotFather) instead
+  of reusing the one in their Vault; the Vault keeps it until they remove
+  it. Nothing is lost or exposed.
+- **Delete when:** Settings itself offers the lend where no frame can ask
+  (a Use it of its own in the setup dialog's note, or a lend token a tab
+  carries), or every supported browser signs in the frame.
+
+## A Vault row keeps the move's claim column
+
+- **Shortcut:** the move of a secret out of a Vault (`fromVault`) is gone
+  (FIN-615, PR 13), but the Vault's `secrets.claim` column it used stays:
+  a locked schema step made it, and a row a move claimed before still
+  holds its claim. Nothing reads it now; a value set again still clears
+  it (`VaultCell::put`), so a release before PR 13, rolled back to, never
+  sees a claim on a value set since.
+- **Risk:** none: a column read by nothing. A rollback to a release
+  before PR 13 reads a claim left by a move cut short, as it did then.
+- **Delete when:** no release before PR 13 can be rolled back to (one
+  production release after it): a schema step that drops the column.
+
+## An app that needs its owner's key says so only in its run
+
+- **Shortcut:** an app whose `job.fetch` names `{{KEY}}` it holds none
+  of, and its owner's Vault lends it none, fails that step: "This app
+  needs KEY. Its owner can lend it from their Vault, or an editor can set
+  the app's own." (`cell/src/jobs.rs` `lent`; SHIP IT, 2026-11-26.) No
+  one is asked: its owner learns of it from a run, or from whoever reads
+  it.
+- **Risk:** an editor who isn't its owner sees the app fail and must tell
+  the owner themselves. Nothing is lent without the owner's word.
+- **Delete when:** One Right Way's one ask (FIN-615, PR 10) lands: the
+  failure becomes a card to the owner, Lend it or No.
+
+## A team brain's catch-up keeps its base in a file
+
+- **Shortcut:** a brain made from the old Finite holds
+  `imported-from-finite.json`: which version of each page it took, and
+  which folders it shares, each with the newest copy taken from it. Each
+  later teammate's catch-up reads it as the base of its three-way
+  comparison and writes it again
+  (`import-agent-home/profiles/finite-computer.brains.py`, FIN-774). The
+  comparison is the skill's Python, which the agent runs as the profile
+  says, not a `fragment` command.
+- **Why:** the brain's own commits are the record of what came in, but an
+  agent can't read them: `fragment` reads `main` as it is now, never a
+  file at an earlier commit nor `main`'s commit messages (FIN-780). A
+  command would also wait for a CLI release.
+- **Risk:** a person can edit or delete the file: a deleted one makes the
+  next import compare by hand (`NO RECORD`), and an edited one stops it
+  (`STOP`). Two teammates catching up within the same few seconds can
+  lose one's record entries (they heal at the next catch-up), or one's
+  new page can replace the other's at the same path. A page a person
+  deletes in the seconds between a catch-up's pull and its push, after
+  the catch-up updated it, comes back (the sync's local change wins over
+  a remote delete). Either way, the bytes stay in the brain's history. Nothing in a test runs the profile's text itself,
+  only the helper (`crates/templates/tests/import_brains.rs`).
+- **Delete when:** an agent can list `main`'s commits and read a file at
+  one (FIN-780). Then each import's commit names its old brain, its
+  sequence and the folders its copy could read, the page at the last
+  import's commit is the base, and the file goes.

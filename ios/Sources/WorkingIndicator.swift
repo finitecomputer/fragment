@@ -7,6 +7,8 @@ struct WorkingIndicator: View {
         let id: TurnKey
         let name: String
         var home: String? = nil
+        /// Its agent fragment, for its picture on the line (`BotMark`).
+        var agent: FragmentSummary? = nil
     }
 
     let agents: [Agent]
@@ -19,9 +21,17 @@ struct WorkingIndicator: View {
     @Environment(\.colorScheme) private var colorScheme
     @State private var began = Date()
     @ScaledMetric(relativeTo: .caption) private var textSize = 13.0
+    /// Its one line (and Thinking): the size of the chat's secondary words, above its steps'.
+    @ScaledMetric(relativeTo: .subheadline) private var lineSize = 15.0
     @State private var expanded = false
+    /// How many of its steps are shown while it opens, one after another;
+    /// `.max` once they all are (new steps then show at once).
+    @State private var revealed = 0
+    @State private var revealing: Task<Void, Never>?
+    @State private var closed = 0
+    /// The steps that open one by one, each with a tick; past them, the rest at once.
+    static let staggered = 10
     @State private var openSteps = Set<String>()
-    @State private var advancedAt: Date?
     @State private var fittedArguments: [String: String] = [:]
     private struct ArgumentFit: Equatable {
         let width: CGFloat
@@ -38,7 +48,7 @@ struct WorkingIndicator: View {
                 if $0.key.agent != $1.key.agent { return $0.key.agent < $1.key.agent }
                 return $0.key.id < $1.key.id
             }
-            .map { Agent(id: $0.key, name: library.agent(for: $0.key.agent)?.displayTitle ?? "The agent") }
+            .map { Agent(id: $0.key, name: library.agent(for: $0.key.agent)?.displayTitle ?? "The agent", agent: library.agent(for: $0.key.agent)) }
         hints = WorkingActivity(timeline).hints
     }
 
@@ -48,7 +58,7 @@ struct WorkingIndicator: View {
     }
 
     init(card: ToolCard, agent: FragmentSummary?) {
-        agents = [Agent(id: card.turn, name: agent?.displayTitle ?? "The agent", home: agent?.name)]
+        agents = [Agent(id: card.turn, name: agent?.displayTitle ?? "The agent", home: agent?.name, agent: agent)]
         cards = [card]
     }
 
@@ -56,14 +66,17 @@ struct WorkingIndicator: View {
         self.hints = hints; self.cards = card.map { [$0] } ?? []
         self.principal = principal; self.phase = phase; self.present = present
         let keys = hints.map(\.id) + self.cards.map(\.turn)
-        agents = keys.map { Agent(id: $0, name: library.agent(for: $0.agent)?.displayTitle ?? "The agent", home: library.agent(for: $0.agent)?.name) }
+        agents = keys.map { key in
+            let agent = library.agent(for: key.agent)
+            return Agent(id: key, name: agent?.displayTitle ?? "The agent", home: agent?.name, agent: agent)
+        }
     }
 
     var body: some View {
         Group {
             if hints.isEmpty && cards.isEmpty {
                 EmptyView()
-            } else if cards.allSatisfy({ !$0.running }) && hints.allSatisfy({ if case .asked = $0.kind { true } else { false } }) {
+            } else if cards.allSatisfy({ !$0.running }) && hints.isEmpty {
                 content(now: Date(), elapsed: 0)
             } else if reduceMotion {
                 TimelineView(.periodic(from: .now, by: 1)) { frame in content(now: frame.date, elapsed: 0) }
@@ -76,11 +89,8 @@ struct WorkingIndicator: View {
         // A newly created web activity node starts its CSS clocks at zero.
         .onChange(of: hints) { _, _ in began = Date() }
         .onChange(of: cards.map(\.id)) { _, _ in began = Date(); expanded = false; openSteps = []; fittedArguments = [:] }
-        .onChange(of: reduceMotion) { _, _ in began = Date(); advancedAt = nil }
-        .onChange(of: cards.first?.steps) { old, new in
-            began = Date()
-            if (new?.count ?? 0) > (old?.count ?? 0) { advancedAt = Date() }
-        }
+        .onChange(of: reduceMotion) { _, _ in began = Date() }
+        .onChange(of: cards.first?.steps) { _, _ in began = Date() }
     }
 
     private func content(now: Date, elapsed: TimeInterval) -> some View {
@@ -100,39 +110,50 @@ struct WorkingIndicator: View {
     private func hintLine(_ agent: Agent, hint: WorkingHint, now: Date, elapsed: TimeInterval) -> some View {
         let milliseconds = Int64(now.timeIntervalSince1970 * 1000)
         let late: Bool = { if case .pending(let since) = hint.kind { return phase != "starting" && phase != "asleep" && milliseconds - since >= 90_000 }; return false }()
-        let text: String = {
+        // what it says, and how long it has waited (none for a word that isn't a wait)
+        let (text, since): (String, Int64?) = {
             switch hint.kind {
-            case .working(let asker): return "\(agent.name) is working" + (asker != nil && asker != principal ? " for \(name(asker!))" : "")
-            case .asked(let asks): return asks == principal ? "Waiting for your answer" : "Waiting for \(name(asks))'s answer"
+            case .working(let asker): return ("Thinking" + (asker != nil && asker != principal ? " for \(name(asker!))" : ""), nil)
+            case .asked(let asks): return (asks == principal ? "Waiting for you" : "Waiting for \(name(asks))", nil)
+            case .pending(let since):
+                if phase == "wont_wake" { return ("Couldn't start · restart it in Settings", nil) }
+                if late { return ("Taking a while", since) }
+                if phase == "starting" || phase == "asleep" { return ("Waking up", since) }
+                if phase == "sleeping" { return ("Going to sleep", nil) }
+                return ("Working", since)
+            }
+        }()
+        // a problem, or a wait on someone, never shimmers; everything else does
+        let moving: Bool = {
+            switch hint.kind {
+            case .working: return true
+            case .asked: return false
+            case .pending: return !late && phase != "wont_wake"
+            }
+        }()
+        // a wait on someone breathes; waking spins; a long wait looks about;
+        // work throbs; a problem (or going to sleep) holds still
+        let motion: BotMark.Motion = {
+            switch hint.kind {
+            case .working: return .throb
+            case .asked: return .breathe
             case .pending:
-                if phase == "wont_wake" { return "\(agent.name)'s computer could not start. Open the computer settings to restart it." }
-                if late { return "\(agent.name) has not started a reply yet." }
-                if phase == "starting" || phase == "asleep" { return "\(agent.name) is starting up…" }
-                if phase == "sleeping" { return "\(agent.name)'s computer is going to sleep…" }
-                return present.contains(agent.id.agent) ? "Waiting for \(agent.name) to start a reply…" : "Waiting for \(agent.name)…"
+                if !moving { return late ? .wobble : .still }
+                if phase == "starting" || phase == "asleep" { return .spin }
+                return phase == "sleeping" ? .still : .throb
             }
         }()
         return HStack(spacing: 8) {
-            if case .asked = hint.kind {
-                glyph("asked", size: 15).foregroundStyle(Color(rgb: Self.colorRGB(agent.id.agent)))
-            } else if !late && phase != "wont_wake" {
-                dots(identity: agent.id.agent, elapsed: elapsed)
+            BotMark(agent: agent.agent, motion: motion, time: now.timeIntervalSinceReferenceDate, size: lineSize + 5)
+            HStack(spacing: 6) {
+                if moving { shimmer(text, elapsed: elapsed, active: true) } else { Text(text).foregroundStyle(secondary) }
+                if let since { Text("· " + Self.duration(milliseconds - since)).monospacedDigit() }
             }
-            Text(text).font(.system(size: textSize, weight: .semibold)).foregroundStyle(secondary)
-                .fixedSize(horizontal: false, vertical: true)
+            .font(.system(size: lineSize)).foregroundStyle(stepColor)
+            .fixedSize(horizontal: false, vertical: true)
         }
-        .frame(minHeight: textSize * 1.5)
+        .frame(minHeight: lineSize * 1.5)
         .accessibilityElement(children: .combine).accessibilityIdentifier("workingIndicator")
-    }
-
-    private func dots(identity: String, elapsed: TimeInterval) -> some View {
-        HStack(spacing: 3) {
-            ForEach(0..<3) { dot in
-                Circle().fill(Color(rgb: Self.colorRGB(identity)))
-                    .frame(width: 5, height: 5)
-                    .offset(y: Self.offset(elapsed: elapsed, dot: dot))
-            }
-        }.accessibilityHidden(true)
     }
 
     private func glyph(_ icon: String, size: CGFloat = 13) -> some View {
@@ -154,51 +175,66 @@ struct WorkingIndicator: View {
     }
 
     private func toolCard(_ card: ToolCard, now: Date, elapsed: TimeInterval) -> some View {
-        let rolling = card.running && !expanded
-        let advance = advancedAt.map { min(1, max(0, now.timeIntervalSince($0) / 0.32)) } ?? 1
-        let eased = reduceMotion ? 1 : UnitCurve.bezier(startControlPoint: UnitPoint(x: 0.25, y: 0.1), endControlPoint: UnitPoint(x: 0.25, y: 1)).value(at: advance)
-        let shown = expanded ? card.steps : Array(card.steps.suffix(card.running ? (eased < 1 ? 4 : 3) : 0))
+        // one line until it's opened: what it does now, never the steps rolling by
+        let shown = expanded ? Array(card.steps.prefix(revealed)) : []
         return VStack(alignment: .leading, spacing: 0) {
-            Button { expanded.toggle(); advancedAt = nil } label: {
-                HStack(spacing: 8) {
+            Button { toggle(steps: card.steps.count) } label: {
+                HStack(spacing: 6) {
+                    // gone once it's done: the line is then a summary, not a working one
+                    let who = agents.first { $0.id == card.turn }
                     if card.running {
-                        let progress = reduceMotion ? 0 : UnitCurve.easeOut.value(at: elapsed.truncatingRemainder(dividingBy: 1.8) / 1.8)
-                        Circle().fill(Color(rgb: Self.colorRGB(card.turn.agent)))
-                            .background {
-                                if !reduceMotion {
-                                    Circle().fill(Color(rgb: Self.colorRGB(card.turn.agent)).opacity(0.55 * (1 - progress)))
-                                        .frame(width: 7 + 14 * progress, height: 7 + 14 * progress)
-                                }
-                            }
-                            .frame(width: 7, height: 7).padding(.leading, 6).padding(.trailing, 3)
-                        shimmer("Working for " + Self.duration(Int64(now.timeIntervalSince1970 * 1000) - card.since), elapsed: elapsed, active: true)
+                        BotMark(agent: who?.agent, motion: BotMark.motion(card.nowWord),
+                                time: now.timeIntervalSinceReferenceDate, size: lineSize + 5).padding(.trailing, 2)
                     } else {
-                        HStack(spacing: -6) {
-                            ForEach(Self.icons(card.steps), id: \.self) { icon in
-                                glyph(icon, size: 11).foregroundStyle(secondary).frame(width: 20, height: 20)
-                                    .background(Color(rgb: colorScheme == .dark ? 0x262625 : 0xf0eee9), in: Circle())
-                                    .overlay(Circle().strokeBorder(FragmentStyle.background, lineWidth: 1.5))
-                            }
-                        }
-                        Text("Worked for " + Self.duration((card.until ?? card.since) - card.since))
+                        // done: who it was, still, by what it says
+                        AgentAvatar(agent: who?.agent, size: lineSize + 5, round: true).padding(.trailing, 2)
                     }
-                    Text("· \(card.steps.count) \(card.steps.count == 1 ? "step" : "steps")")
+                    if card.running {
+                        // a word for what it does now, held long enough to read
+                        HeldWord(word: card.nowWord) { shimmer($0, elapsed: elapsed, active: true) }
+                        Text("· " + Self.duration(Int64(now.timeIntervalSince1970 * 1000) - card.since)).monospacedDigit()
+                    } else {
+                        // "XP cooked · 50s"
+                        Text("\(who?.name ?? "The agent") \(card.doneWord.lowercased()) · " + Self.duration((card.until ?? card.since) - card.since))
+                    }
                     glyph("chevron", size: 14).rotationEffect(.degrees(expanded ? 90 : 0)).animation(.easeInOut(duration: 0.14), value: expanded)
-                }.frame(minHeight: 24).contentShape(Rectangle())
+                }.font(.system(size: lineSize)).frame(minHeight: 24).contentShape(Rectangle())
             }.buttonStyle(.plain).accessibilityIdentifier("workingTools")
             if !shown.isEmpty {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(shown) { step in
-                        let age = card.steps.count - 1 - (card.steps.firstIndex { $0.id == step.id } ?? 0)
-                        let opacity = !rolling || age == 0 ? 1.0 : age == 1 ? 0.6 : age == 2 ? 0.3 : 0
-                        toolLine(step, agent: card.turn.agent, now: now, elapsed: elapsed, rolling: rolling, verticalPadding: rolling && eased < 1 && age == 3 ? 3 * (1 - eased) : 3)
-                            .opacity(rolling && eased < 1 ? (age == 0 ? eased : age == 1 ? 1 - 0.4 * eased : age == 2 ? 0.6 - 0.3 * eased : 0.3 * (1 - eased)) : opacity)
-                            .frame(height: rolling && eased < 1 && age == 0 ? max(6, min(textSize * 1.55 + 6, 3 * textSize * eased)) : rolling && eased < 1 && age == 3 ? min(textSize * 1.55 + 6 * (1 - eased), 3 * textSize * (1 - eased)) : nil, alignment: .top).clipped()
+                        toolLine(step, agent: card.turn.agent, now: now, elapsed: elapsed, rolling: false)
+                            .transition(.asymmetric(insertion: .opacity.combined(with: .offset(y: -6)), removal: .opacity))
                     }
                 }.padding(.top, 6)
             }
         }
         .font(.system(size: textSize)).foregroundStyle(stepColor)
+        // a tick as each step arrives, and a soft tap as they fold away
+        .sensoryFeedback(trigger: revealed) { old, new in new > old && new <= Self.staggered ? .selection : nil }
+        .sensoryFeedback(.impact(weight: .light), trigger: closed)
+    }
+
+    /// Opens its steps one after another (all at once with Reduce Motion),
+    /// or folds them away.
+    private func toggle(steps: Int) {
+        revealing?.cancel()
+        if expanded {
+            withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) { expanded = false; revealed = 0 }
+            closed += 1
+            return
+        }
+        expanded = true
+        guard !reduceMotion else { revealed = .max; return }
+        revealed = 0
+        revealing = Task {
+            for count in 1...max(1, min(steps, Self.staggered)) {
+                withAnimation(.snappy(duration: 0.28)) { revealed = count }
+                try? await Task.sleep(for: .milliseconds(55))
+                if Task.isCancelled { return }
+            }
+            withAnimation(.snappy(duration: 0.28)) { revealed = .max }
+        }
     }
 
     private func toolLine(_ step: ToolStep, agent: String, now: Date, elapsed: TimeInterval, rolling: Bool, verticalPadding: Double = 3) -> some View {
@@ -341,4 +377,92 @@ private extension Color {
 #Preview {
     WorkingIndicator(agents: [.init(id: TurnKey(agent: "npub1preview", id: "preview"), name: "Juniper")])
         .padding(20)
+}
+
+/// A word that changes as the work does, each held at least a moment so a
+/// quick step never flickers past, and changed with a fade; drawn by
+/// `content` (the working line's shimmer).
+private struct HeldWord<Content: View>: View {
+    let word: String
+    @ViewBuilder let content: (String) -> Content
+    @State private var shown: String?
+    @State private var since = Date.distantPast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    static var hold: TimeInterval { 1.5 }
+
+    var body: some View {
+        content(shown ?? word)
+            .id(shown ?? word)
+            .transition(.opacity)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.25), value: shown)
+            .task(id: word) {
+                let wait = Self.hold - Date().timeIntervalSince(since)
+                if shown != nil, wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
+                guard !Task.isCancelled else { return }
+                shown = word; since = Date()
+            }
+    }
+}
+
+/// The working line's mark: the agent's own picture in a circle, moving as
+/// it works. It throbs as it thinks, hops as it runs or writes, looks about
+/// (a wobble) as it searches or reads, spins as it draws, asks a helper or
+/// wakes, and breathes slowly while it waits on someone; a problem holds it
+/// still, as does Reduce Motion. A change of motion blends from the old to
+/// the new over a moment, never a jump. Its clock is the time of day, never
+/// the line's own (which restarts with each step), so it flows on unbroken
+/// as the word changes.
+struct BotMark: View {
+    enum Motion: Equatable { case still, throb, breathe, bounce, wobble, spin }
+    let agent: FragmentSummary?
+    let motion: Motion
+    /// Seconds on a clock that never restarts (`timeIntervalSinceReferenceDate`).
+    let time: TimeInterval
+    let size: CGFloat
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// The motion it is leaving, and when it began to.
+    @State private var from: Motion = .still
+    @State private var changed: TimeInterval = 0
+    static let blend: TimeInterval = 0.35
+
+    /// The motion for the working line's word (`ToolCard.nowWord`).
+    static func motion(_ word: String) -> Motion {
+        switch word {
+        case "Working", "Running", "Writing": return .bounce
+        case "Searching", "Browsing", "Reading": return .wobble
+        case "Drawing", "Asking a helper": return .spin
+        default: return .throb
+        }
+    }
+
+    /// Where a motion has it at `t`: its size, its turn and its lift.
+    struct Pose { var scale = 1.0, angle = 0.0, lift = 0.0 }
+    static func pose(_ motion: Motion, _ t: TimeInterval) -> Pose {
+        switch motion {
+        case .still: return Pose()
+        case .throb: return Pose(scale: 1 + 0.22 * (0.5 - 0.5 * cos(2 * .pi * t / 0.9)))
+        case .breathe: return Pose(scale: 1 + 0.16 * (0.5 - 0.5 * cos(2 * .pi * t / 2.2)))
+        // a hop: up and back, landing sharp
+        case .bounce: return Pose(lift: -6 * abs(sin(.pi * t / 0.5)))
+        case .wobble: return Pose(angle: 20 * sin(2 * .pi * t / 0.8))
+        // a turn every 1.5 seconds, the shortest way round (for blending)
+        case .spin:
+            let turned = (t * 240).truncatingRemainder(dividingBy: 360)
+            return Pose(angle: turned > 180 ? turned - 360 : turned)
+        }
+    }
+
+    var body: some View {
+        let still = reduceMotion
+        let old = Self.pose(still ? .still : from, time), new = Self.pose(still ? .still : motion, time)
+        // eased from the old motion's pose into the new one's
+        let w = min(1, max(0, (time - changed) / Self.blend)), e = w * w * (3 - 2 * w)
+        AgentAvatar(agent: agent, size: size, round: true)
+            .scaleEffect(old.scale + (new.scale - old.scale) * e)
+            .rotationEffect(.degrees(old.angle + (new.angle - old.angle) * e))
+            .offset(y: old.lift + (new.lift - old.lift) * e)
+            .frame(width: size, height: size)
+            .onChange(of: motion) { previous, _ in from = previous; changed = time }
+            .accessibilityHidden(true)
+    }
 }

@@ -424,6 +424,25 @@ pub fn billing(s: &mut Suite, api: &Api) -> Result<()> {
     s.stripe.complete(&pack2).map_err(anyhow::Error::msg)?;
     let theirs = s.eventually(PUSHED, || purchased(&fay) == fay_before + 25_000_000);
     s.ok("an org's admin buys a pack for a member who holds a seat: the credit is the member's", r.status == 200 && theirs && purchased(&ann) == before + 25_000_000, ledger(api, &fay));
+    // a pack's Checkout is made on the org's customer for its last payer
+    // alone, as a seat's is: a seat's holder buys theirs on their own email
+    // (the org's customer, its address and its receipts are its payer's)
+    let org_customer = subscription_of(s, &org).and_then(|id| s.stripe.subscription(&id)).map(|x| x.customer).unwrap_or_default();
+    let payers = asked.form.get("customer").cloned();
+    let fay_id = api.identity(&fay)?;
+    let mine = api.signed(&fay, "POST", "/api/billing/packs", Some(&json!({})))?;
+    let fays = s.stripe.requests().into_iter().rev().find(|a| a.path == "/v1/checkout/sessions").context("a seat's holder's pack Checkout")?;
+    s.ok(
+        "a pack's Checkout is made on the org's customer for its last payer alone: a seat's holder's own pack is made on their email, for their own ledger",
+        !org_customer.is_empty()
+            && payers.as_ref() == Some(&org_customer)
+            && mine.status == 200
+            && !fays.form.contains_key("customer")
+            && fays.form.get("customer_email") == Some(&Api::email_of(&fay))
+            && fays.form.get("metadata[fragment_person]") == Some(&fay_id)
+            && fays.form.get("metadata[fragment_buyer]") == Some(&fay_id),
+        json!({ "orgCustomer": org_customer, "payers": payers, "theirs": format!("{:?}", fays.form), "answer": mine.body }),
+    );
     let not_admin = api.signed(&fay, "POST", "/api/billing/packs", Some(&json!({ "member": fay_row })))?;
     let seatless = api.signed(&api.person()?, "POST", "/api/billing/packs", Some(&json!({})))?;
     s.ok("a member who is no admin buys none for others (403); someone with no seat buys none (400)", not_admin.status == 403 && seatless.status == 400, json!([not_admin.status, seatless.status]));
@@ -472,7 +491,135 @@ pub fn billing(s: &mut Suite, api: &Api) -> Result<()> {
     payer_goes(s, api)?;
     orphan(s, api)?;
     org_credit(s, api)?;
+    by_invoice(s, api)?;
     wiped(s, api, &payer)
+}
+
+/// An org paid by invoice (FIN-824; docs/billing.md, "An org paid by
+/// invoice") is never Stripe's: its seats' changes ask Stripe nothing, no
+/// card starts paying for it (its seatless admin's Checkout is refused, as
+/// a paying org's is), and an org a card pays for is not marked.
+fn by_invoice(s: &mut Suite, api: &Api) -> Result<()> {
+    let operator = s.operator.clone();
+    let fresh = || format!("inv-{}", &Keys::generate().pubkey_hex()[..12]);
+    let mark = |org: &str, on: bool| api.signed(&operator, "PUT", &format!("/api/admin/orgs/{org}/invoiced"), Some(&json!({ "id": fresh(), "invoiced": on })));
+    // an org a card pays for: its payer keeps its billing
+    let carded = api.person()?;
+    let carded_org = buys(s, api, &carded)?;
+    let refused = mark(&carded_org, true)?;
+    let view = api.signed(&operator, "GET", &format!("/api/admin/orgs/{carded_org}"), None)?;
+    s.ok(
+        "an org a card pays for (its subscription live) is not marked paid by invoice (409): cancel it first",
+        refused.status == 409 && view.body["invoiced"].is_null(),
+        json!([refused.body, view.body]),
+    );
+    // an org paid by invoice: its admin's seats ask Stripe nothing
+    let admin = api.person()?;
+    let made = api.signed(&operator, "POST", "/api/admin/seats", Some(&json!({ "email": Api::email_of(&admin), "kind": "seat_always_on" })))?;
+    let org = made.body["org"]["id"].as_str().unwrap_or("").to_string();
+    let own_seat = made.body["seat"]["id"].as_str().unwrap_or("").to_string();
+    let asked = s.stripe.requests().len();
+    let marked = mark(&org, true)?;
+    let member = api.person()?;
+    let offered = api.signed(&admin, "POST", "/api/org/seats", Some(&json!({ "email": Api::email_of(&member) })))?;
+    let accepted = api.signed(&member, "POST", &format!("/api/seat/offers/{}/accept", offered.body["seat"]["id"].as_str().unwrap_or("")), Some(&json!({})))?;
+    let held = s.eventually(PUSHED, || ledger(api, &member)["seat"] == "active");
+    let removed = api.signed(&admin, "DELETE", &format!("/api/org/seats/{}", offered.body["seat"]["id"].as_str().unwrap_or("")), None)?;
+    let gone = s.eventually(PUSHED, || ledger(api, &member)["seat"] == "canceled");
+    // its admin gives up their own seat: seatless, they buy none by card
+    let given_up = api.signed(&admin, "DELETE", &format!("/api/org/seats/{own_seat}"), None)?;
+    let checkout = api.signed(&admin, "POST", "/api/billing/checkout", Some(&json!({})))?;
+    let after = s.stripe.requests();
+    s.ok(
+        "its admin's seat offered, accepted and removed, and their own given up, each a comp, ask Stripe nothing; seatless, their Checkout is refused (409 org_pays): no card pays for it",
+        marked.status == 200
+            && offered.status == 200
+            && offered.body["seat"]["comped"] == true
+            && accepted.status == 200
+            && held
+            && removed.status == 200
+            && gone
+            && given_up.status == 200
+            && checkout.status == 409
+            && checkout.body["reason"] == "org_pays"
+            && after.len() == asked,
+        json!({ "marked": marked.body, "offered": offered.body, "removed": removed.body, "givenUp": given_up.body, "checkout": checkout.body, "stripe": after[asked..].iter().map(|a| a.path.clone()).collect::<Vec<_>>() }),
+    );
+    // cleared, it buys again as any org that pays for nothing does
+    let cleared = mark(&org, false)?;
+    let again = api.signed(&admin, "POST", "/api/billing/checkout", Some(&json!({})))?;
+    s.ok("the mark cleared, its seatless admin's Checkout opens again (buying in it)", cleared.status == 200 && again.status == 200 && again.body["session"].is_string(), json!([cleared.body, again.body]));
+    // its subscription ended, its payer opens a Checkout to buy again, and
+    // before they pay an operator marks it paid by invoice
+    let sub = subscription_of(s, &carded_org).context("the card org's subscription")?;
+    s.stripe.set_status(&sub, "canceled").map_err(anyhow::Error::msg)?;
+    let lapsed = s.eventually(PUSHED, || seat(api, &carded)["seat"]["good"] == false);
+    let open = api.signed(&carded, "POST", "/api/billing/checkout", Some(&json!({})))?;
+    let marked = mark(&carded_org, true)?;
+    let comped = s.eventually(PUSHED, || {
+        let v = seat(api, &carded);
+        v["seat"]["comped"] == true && v["seat"]["good"] == true && v["invoiced"] == true && v["pays"] == false && ledger(api, &carded)["seat"] == "active"
+    });
+    let portal = api.signed(&carded, "POST", "/api/billing/portal", Some(&json!({})))?;
+    s.ok(
+        "its card lapsed, marked paid by invoice: its paid seat is a comp, good again, its holder's plan active, and no one is its payer: its old payer opens no portal (403 not_payer)",
+        lapsed && open.status == 200 && marked.status == 200 && marked.body["payer"].is_null() && comped && portal.status == 403 && portal.body["reason"] == "not_payer",
+        json!([marked.body, seat(api, &carded), ledger(api, &carded), portal.body]),
+    );
+    // the Checkout opened before the mark is paid, its completion lost and
+    // no return: the subscription's own event finds it, and it seats no
+    // one, its subscription canceled at once (a stray: refunded by hand)
+    let asked = s.stripe.requests().len();
+    s.stripe.hold_events(true);
+    s.stripe.complete(open.body["session"].as_str().unwrap_or("")).map_err(anyhow::Error::msg)?;
+    s.stripe.drop_held("checkout.session.completed");
+    s.stripe.release_events(false);
+    let mut stray = None;
+    // its cancel done: the subscription deleted, then its pending items read
+    let canceled = s.eventually(PUSHED, || {
+        let after = s.stripe.requests().split_off(asked);
+        let at = after.iter().position(|a| a.method == "DELETE" && a.path.starts_with("/v1/subscriptions/"));
+        stray = at.map(|i| after[i].path.clone());
+        at.is_some_and(|i| after[i..].iter().any(|a| a.path.starts_with("/v1/invoiceitems")))
+    });
+    let stray_sub = stray.as_deref().and_then(|p| p.strip_prefix("/v1/subscriptions/")).and_then(|id| s.stripe.subscription(id));
+    let after = api.signed(&operator, "GET", &format!("/api/admin/orgs/{carded_org}"), None)?;
+    s.ok(
+        "the Checkout its payer opened before the mark, paid with its completion lost, takes no hold of it: its new subscription is canceled at once, and the org is still paid by invoice, its seat a comp",
+        canceled
+            && stray_sub.as_ref().is_some_and(|x| x.status == "canceled" && x.metadata.get("fragment_org").map(String::as_str) == Some(carded_org.as_str()) && x.id != sub)
+            && after.body["invoiced"].is_object()
+            && seat(api, &carded)["seat"]["comped"] == true,
+        json!({ "stray": stray, "org": after.body, "seat": seat(api, &carded) }),
+    );
+    // a Checkout whose subscription's event came first (the org paying
+    // again), then that subscription canceled and the org marked, before
+    // its completion is applied: its buyer's return seats no one, and fails
+    // nothing (Codex's scoped check: it was a registry panic)
+    let late = api.person()?;
+    let late_org = buys(s, api, &late)?;
+    let first = subscription_of(s, &late_org).context("its subscription")?;
+    s.stripe.set_status(&first, "canceled").map_err(anyhow::Error::msg)?;
+    let lapsed = s.eventually(PUSHED, || seat(api, &late)["seat"]["good"] == false);
+    let open = api.signed(&late, "POST", "/api/billing/checkout", Some(&json!({})))?;
+    let session = open.body["session"].as_str().unwrap_or("").to_string();
+    s.stripe.hold_events(true);
+    s.stripe.complete(&session).map_err(anyhow::Error::msg)?;
+    s.stripe.drop_held("checkout.session.completed");
+    s.stripe.release_events(false);
+    let paying = s.eventually(PUSHED, || seat(api, &late)["seat"]["good"] == true);
+    let second = subscription_of(s, &late_org).context("its new subscription")?;
+    s.stripe.set_status(&second, "canceled").map_err(anyhow::Error::msg)?;
+    let lapsed_again = s.eventually(PUSHED, || seat(api, &late)["seat"]["good"] == false);
+    let marked = mark(&late_org, true)?;
+    let back = api.signed(&late, "POST", &format!("/api/billing/sessions/{session}"), Some(&json!({})))?;
+    let theirs = seat(api, &late);
+    s.ok(
+        "a Checkout's subscription come first, then canceled and its org marked paid by invoice: its buyer's return answers (200), seating no one, their seat a comp, the org still paid by invoice and no one its payer",
+        lapsed && open.status == 200 && paying && second != first && lapsed_again && marked.status == 200 && back.status == 200 && theirs["seat"]["comped"] == true && theirs["invoiced"] == true && theirs["pays"] == false,
+        json!({ "back": back.body, "seat": theirs }),
+    );
+    Ok(())
 }
 
 /// An org's own credit (decisions 66 to 68): orgs pay out of band (a
@@ -488,7 +635,14 @@ fn org_credit(s: &mut Suite, api: &Api) -> Result<()> {
     let org = buys(s, api, &vic)?;
     let root = format!("/api/orgs/{org}");
     let read = |api: &Api, who: &Keys| api.signed(who, "GET", &format!("{root}/ledger"), None).map(|r| r.body).unwrap_or(Value::Null);
+    // what its ledger has written (the `writes` lever): its first read
+    // makes it, and a read after writes nothing (F14)
+    let writes = || api.unsigned("POST", "/api/test/ledger", Some(&json!({ "identity": format!("org:{org}"), "op": "writes" }))).map(|r| r.body).unwrap_or(Value::Null);
+    let unmade = writes();
     let fresh = read(api, &vic);
+    let made = writes();
+    let again = read(api, &vic);
+    let still = writes();
     s.ok(
         "an org's ledger starts with nothing: no credit, a budget of zero, read-only, and no plan, seat or included credit",
         fresh["org"] == org.as_str()
@@ -498,6 +652,11 @@ fn org_credit(s: &mut Suite, api: &Api) -> Result<()> {
             && fresh.get("plan").is_none()
             && fresh.get("includedMicros").is_none(),
         &fresh,
+    );
+    s.ok(
+        "its first read makes it, writing its head; a read after writes nothing and answers the same",
+        unmade["head"] == false && made["head"] == true && made["rows"].as_u64() > unmade["rows"].as_u64() && still["rows"] == made["rows"] && again == fresh,
+        json!({ "unmade": unmade, "made": made, "still": still, "again": again }),
     );
     // the operator's CLI, with their key's file
     let dir = s.dir("org-credit");
@@ -1317,6 +1476,21 @@ fn signed_in_back(s: &mut Suite, b: &mut Lease, api: &Api, path: &str, email: &s
     Ok(())
 }
 
+/// Pictures of `page` at 1280 px and at a phone's 390 px,
+/// `{name}-{width}.png`, each after `scroll` (an expression) when named;
+/// then 1280 px again.
+fn shots_at(b: &mut Lease, page: &Page, shots: &std::path::Path, name: &str, scroll: Option<&str>) -> Result<()> {
+    for (width, height, mobile) in [(1280, 800, false), (390, 844, true)] {
+        b.viewport(page, width, height, mobile)?;
+        if let Some(scroll) = scroll {
+            b.eval(page, scroll)?;
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        let _ = b.screenshot(page, &shots.join(format!("{name}-{width}.png")));
+    }
+    b.viewport(page, 1280, 800, false)
+}
+
 /// A page of the person signed in with `session`, open at `path`.
 fn page_of(b: &mut Lease, api: &Api, session: &str, path: &str) -> Result<Page> {
     b.set_cookie(&format!("{}/", api.base), "fragment_session", session)?;
@@ -1867,29 +2041,68 @@ pub fn billing_page(s: &mut Suite, api: &Api) -> Result<()> {
     );
     b.close(page)?;
 
-    // ---- a guest offered a seat: the welcome shows the offer first (its
-    // org, who made it, Accept and Decline); accepted, on to their first run
+    // ---- a guest offered a seat: the welcome shows the offer alone (its
+    // org, who made it, Accept and Decline), with no seat to buy or trial
+    // beside it (a card paid by mistake could not accept it after);
+    // accepted, on to their first run
     let kai = guest(api, "billing-page-offered")?;
     let r = api.signed(&gus, "POST", "/api/org/seats", Some(&json!({ "email": Api::email_of(&kai) })))?;
     anyhow::ensure!(r.status == 200, "offering the guest a seat: {r}");
     let session = api.sign_in(&Api::email_of(&kai))?;
     let page = page_of(&mut b, api, &session, "/")?;
     let offered = format!(
-        "{WELCOMED} && (() => {{ const o = document.querySelector('#first-run-card .billing-offer'); return !!o && o.innerText.includes({:?}) && o.innerText.includes('offers you an always-on seat') && [...o.querySelectorAll('button')].map((b) => b.textContent).join() === 'Accept,Decline'; }})()",
+        "location.pathname === '/welcome' && !document.getElementById('first-run').hidden && (() => {{ const o = document.querySelector('#first-run-card .billing-offer'); return !!o && o.innerText.includes({:?}) && o.innerText.includes('offers you an always-on seat') && [...o.querySelectorAll('button')].map((b) => b.textContent).join() === 'Accept,Decline'; }})()",
         Api::email_of(&gus)
     );
     let shown = view(&mut b, &page, &offered, wait);
     let _ = b.screenshot(&page, &shots.join("5b-offered.png"));
+    shots_at(&mut b, &page, &shots, "offered-welcome", None)?;
     let seen = b.eval(&page, SEEN)?;
+    let buying = b.eval(&page, BUYS)?;
+    s.ok(
+        "a guest offered a seat lands on the welcome, the offer alone: its org, who made it, Accept and Decline; no seat to buy, no trial and no price beside it",
+        shown && buying == json!({ "buys": [], "prices": [] }),
+        json!({ "seen": seen, "buying": buying }),
+    );
     if !act(s, &mut b, &page, "the welcome's Accept", &press("Accept"))? {
         return Ok(());
     }
     let seated = view(&mut b, &page, SEATED, wait);
     let made = s.eventually(wait, || owned(api, &kai, "agent") == 1);
     s.ok(
-        "a guest offered a seat lands on the welcome, the offer first: its org, who made it, Accept and Decline; accepted, the seat is theirs and their first run makes their agent",
-        shown && seated && made && seat(api, &kai)["seat"]["good"] == true && seat(api, &kai)["offered"] == json!([]),
-        json!({ "seen": seen, "seat": seat(api, &kai) }),
+        "accepted on the welcome, the seat is theirs and their first run makes their agent",
+        seated && made && seat(api, &kai)["seat"]["good"] == true && seat(api, &kai)["offered"] == json!([]),
+        json!({ "seen": b.eval(&page, SEEN)?, "seat": seat(api, &kai) }),
+    );
+    b.close(page)?;
+
+    // ---- the same at the offer mail's link (Settings): Billing shows the
+    // offer alone (no price, no Get a seat); accepted there, they go home,
+    // where their first run makes their agent, as the welcome's does
+    let lia = guest(api, "billing-page-offered-settings")?;
+    let r = api.signed(&gus, "POST", "/api/org/seats", Some(&json!({ "email": Api::email_of(&lia) })))?;
+    anyhow::ensure!(r.status == 200, "offering the guest a seat: {r}");
+    let session = api.sign_in(&Api::email_of(&lia))?;
+    let page = page_of(&mut b, api, &session, "/settings")?;
+    let shown = view(&mut b, &page, "location.pathname === '/settings' && !!document.querySelector('#settings-page .billing-offer')", wait);
+    let said = text(&mut b, &page);
+    let buying = b.eval(&page, BUYS)?;
+    shots_at(&mut b, &page, &shots, "offered-settings", Some("document.querySelector('#settings-page .billing-offer')?.scrollIntoView({ block: 'center' })"))?;
+    s.ok(
+        "a guest offered a seat, at the offer mail's link (Settings): Billing shows the offer alone, its Accept and Decline: no price, no Get a seat",
+        shown && said.contains("offers you an always-on seat") && buying == json!({ "buys": [], "prices": [] }),
+        json!({ "said": said, "buying": buying }),
+    );
+    if !act(s, &mut b, &page, "Billing's Accept", &click_text("#settings-page .billing-offer button", "Accept"))? {
+        return Ok(());
+    }
+    let home = view(&mut b, &page, SEATED, wait);
+    let made = s.eventually(wait, || owned(api, &lia, "agent") == 1);
+    shots_at(&mut b, &page, &shots, "offered-settings-accepted", None)?;
+    s.ok(
+        "accepted in Billing, they go home, where their first run makes their agent, as the welcome's accept does",
+        home && made && seat(api, &lia)["seat"]["good"] == true && seat(api, &lia)["offered"] == json!([]),
+        json!({ "page": page_state(&mut b, &page), "seat": seat(api, &lia), "agents": owned(api, &lia, "agent") }),
     );
     b.close(page)?;
 
@@ -1935,8 +2148,8 @@ pub fn billing_page(s: &mut Suite, api: &Api) -> Result<()> {
     let _ = b.screenshot(&page, &shots.join("6-invited-guest.png"));
     let row = b.eval(&page, &format!("document.querySelector('#apps [data-key=\"app:{app}\"] .label')?.textContent ?? null"))?;
     // every control that makes something (a guest's create is refused: the
-    // dock's Add, the top bar's new chat, the launcher's start and send, the
-    // desktop's requests), the launcher open with words typed: it only finds
+    // dock's Add, the top bar's new chat, the launcher's start and send), the
+    // launcher open with words typed: it only finds
     if !act(s, &mut b, &page, "the sidebar's new chat", &click("#sidebar-new-chat"))? {
         return Ok(());
     }
@@ -1947,7 +2160,7 @@ pub fn billing_page(s: &mut Suite, api: &Api) -> Result<()> {
     let found = b.until(&page, &format!("!!document.querySelector('#search-results [data-fragment={app:?}]')"), wait);
     let makes = b.eval(
         &page,
-        "[document.getElementById('add-app') && 'add-app', !document.getElementById('new-chat').hidden && 'new-chat', !document.getElementById('search-send').disabled && 'search-send', document.querySelector('#search-results .search-start') && 'search-start', document.querySelector('#desktop-empty .desktop-suggestion') && 'suggestion'].filter(Boolean)",
+        "[document.getElementById('add-app') && 'add-app', !document.getElementById('new-chat').hidden && 'new-chat', !document.getElementById('search-send').disabled && 'search-send', document.querySelector('#search-results .search-start') && 'search-start'].filter(Boolean)",
     )?;
     b.eval(&page, "(document.getElementById('search-dialog')?.dispatchEvent(new Event('cancel')), true)")?;
     b.until(&page, "!document.getElementById('search-dialog')?.open", wait);
@@ -2169,6 +2382,84 @@ pub fn billing_page(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "seen": seen, "at": b.eval(&page, "location.href")? }),
     );
     b.close(page)?;
+    by_invoice_page(s, &mut b, api, &shots)?;
     println!("      (screenshots: {})", shots.display());
+    Ok(())
+}
+
+/// The Billing and Org sections' text, alone of settings.
+const BILLING_TEXT: &str = "[...document.querySelectorAll('#settings-page section')].filter((x) => /^(Billing|Org)/.test(x.querySelector('h2')?.textContent ?? '')).map((x) => x.innerText).join('\\n')";
+
+/// Billing of an org paid by invoice (FIN-824), in Chrome: its admin is
+/// told it is paid by invoice and its prepaid seats taken, adds a seat by
+/// email, and past its prepaid seats is told to ask Finite for more; its
+/// seat's holder is told theirs is paid by invoice. Neither is shown a
+/// price for a seat, a card, Pay again or the portal. Wide and narrow,
+/// light and dark, for review.
+fn by_invoice_page(s: &mut Suite, b: &mut Lease, api: &Api, shots: &std::path::Path) -> Result<()> {
+    let wait = Duration::from_secs(30);
+    let operator = s.operator.clone();
+    let comp = |body: Value| api.signed(&operator, "POST", "/api/admin/seats", Some(&body));
+    let admin = api.person()?;
+    let made = comp(json!({ "email": Api::email_of(&admin), "kind": "seat_always_on" }))?;
+    let org = made.body["org"]["id"].as_str().unwrap_or("").to_string();
+    let mate = api.person()?;
+    let placed = comp(json!({ "email": Api::email_of(&mate), "kind": "seat_always_on", "org": org }))?;
+    let marked = api.signed(&operator, "PUT", &format!("/api/admin/orgs/{org}/invoiced"), Some(&json!({ "id": format!("inv-{}", &Keys::generate().pubkey_hex()[..12]), "invoiced": true, "seats": 3 })))?;
+    anyhow::ensure!(made.status == 200 && placed.status == 200 && marked.status == 200, "an org paid by invoice, two seats held: {made} {placed} {marked}");
+    let seat_price = dollars(fragment_core::stripe::offer().seat_micros);
+    let unpriced = |said: &str, buys: &Value| {
+        let shown: Vec<&str> = buys["buys"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        !said.contains(&seat_price) && !said.to_lowercase().contains("card") && !said.contains("Pay again") && !shown.iter().any(|b| ["Payment and invoices", "Pay again", "Continue"].contains(b) || b.starts_with("Buy an always-on seat"))
+    };
+    // its admin
+    let session = api.sign_in(&Api::email_of(&admin))?;
+    let page = page_of(b, api, &session, "/settings")?;
+    let shown = view(b, &page, "location.pathname === '/settings' && !!document.querySelector('.billing-seats') && /Paid by invoice/.test(document.getElementById('settings-page')?.innerText ?? '')", wait);
+    let said = b.eval(&page, BILLING_TEXT)?.as_str().unwrap_or("").to_string();
+    let buys = b.eval(&page, BUYS)?;
+    s.ok(
+        "an admin of an org paid by invoice is told so, and how many of its prepaid seats are taken; nothing of a price, a card, Pay again or the portal",
+        shown && said.contains("Paid by invoice") && said.contains("2 of 3 taken") && said.contains("Your org pays Finite by invoice.") && unpriced(&said, &buys),
+        json!({ "said": said, "buys": buys }),
+    );
+    let add = |email: &str| format!("(() => {{ const f = [...document.querySelectorAll('#settings-page form')].find(f => f.textContent.includes('Add a seat')); if (!f) return false; f.querySelector('input[type=email]').value = {email:?}; f.requestSubmit(); return true; }})()");
+    let teammate = format!("billing-invoiced-{}@e2e.test", &Keys::generate().pubkey_hex()[..8]);
+    if !act(s, b, &page, "an invoiced org's Add a seat", &add(&teammate))? {
+        return Ok(());
+    }
+    let added = b.until(&page, &format!("[...document.querySelectorAll('.billing-seats tr')].some(r => r.textContent.includes({teammate:?}) && r.textContent.includes('invited')) && /3 of 3 taken/.test(document.getElementById('settings-page').innerText)"), wait);
+    s.ok("they add a seat by email: it waits, invited, a comp, and the prepaid seats are all taken", added, b.eval(&page, BILLING_TEXT)?);
+    let over = format!("billing-invoiced-over-{}@e2e.test", &Keys::generate().pubkey_hex()[..8]);
+    if !act(s, b, &page, "an invoiced org's Add a seat, past its prepaid seats", &add(&over))? {
+        return Ok(());
+    }
+    let full = b.until(&page, "[...document.querySelectorAll('.billing-note')].some((n) => n.textContent === \"Your org's prepaid seats are all taken. Ask Finite for more.\")", wait);
+    s.ok("past its prepaid seats, they are told to ask Finite for more, and nothing is offered", full && seat(api, &admin)["invoiced"] == true, b.eval(&page, BILLING_TEXT)?);
+    for scheme in ["light", "dark"] {
+        b.color_scheme(&page, scheme)?;
+        for (width, height, mobile) in [(1280, 900, false), (390, 844, true)] {
+            b.viewport(&page, width, height, mobile)?;
+            b.eval(&page, "document.querySelector('.billing-seats')?.scrollIntoView({ block: 'center' })")?;
+            let _ = b.screenshot(&page, &shots.join(format!("invoiced-admin-{width}-{scheme}.png")));
+        }
+    }
+    b.close(page)?;
+    // its seat's holder
+    let session = api.sign_in(&Api::email_of(&mate))?;
+    let page = page_of(b, api, &session, "/settings")?;
+    let shown = view(b, &page, "location.pathname === '/settings' && /Always-on seat, paid by invoice/.test(document.getElementById('settings-page')?.innerText ?? '')", wait);
+    let said = b.eval(&page, BILLING_TEXT)?.as_str().unwrap_or("").to_string();
+    let buys = b.eval(&page, BUYS)?;
+    s.ok("its seat's holder is told their seat is paid by invoice; nothing of a price, a card, Pay again or the portal", shown && !said.contains("(given)") && unpriced(&said, &buys), json!({ "said": said, "buys": buys }));
+    for scheme in ["light", "dark"] {
+        b.color_scheme(&page, scheme)?;
+        for (width, height, mobile) in [(1280, 900, false), (390, 844, true)] {
+            b.viewport(&page, width, height, mobile)?;
+            b.eval(&page, "[...document.querySelectorAll('#settings-page section')].find((x) => x.querySelector('h2')?.textContent === 'Billing')?.scrollIntoView()")?;
+            let _ = b.screenshot(&page, &shots.join(format!("invoiced-member-{width}-{scheme}.png")));
+        }
+    }
+    b.close(page)?;
     Ok(())
 }

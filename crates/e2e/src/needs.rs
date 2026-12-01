@@ -1,9 +1,9 @@
 //! What a section needs to run (`Suite::section`), so a run's set is
 //! chosen by where it runs, never by a hand-kept list. A local run has
-//! everything; one on celld everything but the runtime's own containers; a
-//! hosted one (a branch deployment on real vendors) has the levers its
-//! test secret opens, Chrome when it is installed, and the computers and
-//! models its deployment offers, and nothing that stands in for a vendor
+//! everything; one on celld everything but the move, and its computers only
+//! on a krun engine; a hosted one (a branch deployment on real vendors) has the levers its
+//! test secret opens, Chrome when it is installed, and the computers,
+//! doors and models its deployment offers, and nothing that stands in for a vendor
 //! or controls the node.
 
 /// One thing a section needs.
@@ -30,6 +30,9 @@ pub enum Need {
     Chrome,
     /// Computers: the stub image locally, the deployment's own (Hermes) hosted.
     Computers,
+    /// SimpleX doors (cell/door.mjs): their image built for a local stack
+    /// that names their lane (`Fleet::doors`), the deployment's own hosted.
+    Doors,
     /// Real models through the deployment's gateway: hosted, each call is
     /// paid, from the run's budget (`--max-paid-calls`).
     Models,
@@ -51,10 +54,15 @@ pub enum Need {
     /// The finite.computer move, configured (a fleet's `migrations`): off
     /// on a self-hosted deployment, which has nothing to move from.
     Move,
+    /// Computers on disks (docs/computers.md, "A disk"): a container given
+    /// FUSE and a loop device, which krun's microVMs give and workerd's
+    /// Docker does not (no `/dev/fuse`); hosted, a deployment whose new
+    /// computers go on disks (its config's `computers.disks`).
+    Disks,
 }
 
 impl Need {
-    pub const ALL: [Need; 12] = [
+    pub const ALL: [Need; 14] = [
         Need::Fakes,
         Need::Node,
         Need::Deployment,
@@ -62,12 +70,19 @@ impl Need {
         Need::LocalDocker,
         Need::Chrome,
         Need::Computers,
+        Need::Doors,
         Need::Models,
         Need::TwoSites,
         Need::RealAgent,
         Need::Operator,
         Need::Move,
+        Need::Disks,
     ];
+
+    /// Whether a section of `planned` that would run needs or uses this.
+    pub fn used_by(self, planned: &[crate::Planned]) -> bool {
+        planned.iter().any(|p| p.skip.is_none() && (p.needs.contains(&self) || p.uses.contains(&self)))
+    }
 
     pub fn name(self) -> &'static str {
         match self {
@@ -78,11 +93,13 @@ impl Need {
             Need::LocalDocker => "local-docker",
             Need::Chrome => "chrome",
             Need::Computers => "computers",
+            Need::Doors => "doors",
             Need::Models => "models",
             Need::TwoSites => "two-sites",
             Need::RealAgent => "real-agent",
             Need::Operator => "operator",
             Need::Move => "move",
+            Need::Disks => "disks",
         }
     }
 }
@@ -94,6 +111,10 @@ pub struct Offers {
     pub levers: bool,
     /// The deployment makes computers (its config's `computers`).
     pub computers: bool,
+    /// Its new computers go on disks (its config's `computers.disks`).
+    pub disks: bool,
+    /// The deployment runs SimpleX doors (its config's `doors`).
+    pub doors: bool,
     /// The deployment calls models (its config's `ai_gateway`), and the run
     /// may lend paid calls.
     pub models: bool,
@@ -113,24 +134,34 @@ pub enum Rung {
     /// Under `wrangler dev`, with the fakes: everything.
     Local,
     /// Under `celld dev`, with the fakes (`FRAGMENT_E2E_RUNTIME=celld`;
-    /// docs/self-host.md, seam 1): everything but the runtime's own
-    /// containers, which need egress intercepts and snapshots celld's
-    /// Docker engine lacks (seam 2).
-    Celld,
+    /// docs/self-host.md, seam 1): everything but the move, and the
+    /// runtime's own containers only when its node runs computers, on this
+    /// machine's krun engine (`CELLD_CONTAINER_ENGINE=krun:<socket>`; seam
+    /// 2), where the node builds their images too, with BuildKit in a
+    /// microVM of that engine: such a run asks Docker nothing.
+    Celld { computers: bool },
     /// A branch deployment on real vendors.
     Hosted(Offers),
 }
+
+const NO_DISKS_HERE: &str = "it needs computers on disks, whose container has FUSE and a loop device: krun's microVMs give them (FRAGMENT_E2E_RUNTIME=celld, CELLD_CONTAINER_ENGINE=krun:<socket>), workerd's Docker does not (no /dev/fuse)";
 
 const NO_REAL_AGENT: &str = "it needs a real agent (our Hermes image on a real model), which only a preview has: a local run's computers answer through the scripted model";
 
 /// Why `need` is missing on `rung`, or `None` when it is there.
 pub fn missing(need: Need, rung: Rung) -> Option<&'static str> {
     let offers = match rung {
-        Rung::Local => return (need == Need::RealAgent).then_some(NO_REAL_AGENT),
-        Rung::Celld => {
+        Rung::Local => {
             return match need {
                 Need::RealAgent => Some(NO_REAL_AGENT),
-                Need::LocalDocker | Need::Computers => Some("it needs the runtime's own containers, and celld runs none here: a computer needs egress intercepts and snapshots, which celld's Docker engine lacks (docs/self-host.md, seam 2)"),
+                Need::Disks => Some(NO_DISKS_HERE),
+                _ => None,
+            };
+        }
+        Rung::Celld { computers } => {
+            return match need {
+                Need::RealAgent => Some(NO_REAL_AGENT),
+                Need::LocalDocker | Need::Computers | Need::Doors | Need::Disks if !computers => Some("it needs the runtime's own containers, and this celld node runs none: a computer needs egress intercepts and snapshots, which only the krun engine has (CELLD_CONTAINER_ENGINE=krun:<socket>; docs/self-host.md, seam 2)"),
                 Need::Move => Some("it needs the finite.computer move, which is off on a self-hosted deployment: nothing to move from (docs/self-host.md)"),
                 _ => None,
             };
@@ -146,6 +177,8 @@ pub fn missing(need: Need, rung: Rung) -> Option<&'static str> {
         Need::Levers if !offers.levers => Some("it needs the deployment's test levers, and the run has no test secret"),
         Need::Chrome if !offers.chrome => Some("it needs Chrome, and none is installed here"),
         Need::Computers if !offers.computers => Some("it needs computers, and the deployment makes none (no `computers` in its config)"),
+        Need::Disks if !offers.disks => Some("it needs computers on disks, and the deployment's new computers are not (its config's `computers.disks` does not name its default image)"),
+        Need::Doors if !offers.doors => Some("it needs SimpleX doors, and the deployment runs none (no `doors` in its config)"),
         Need::Models if !offers.models => Some("it needs models, and the deployment calls none (no `ai_gateway` in its config), or the run lends no paid calls"),
         Need::RealAgent if !offers.real_agent => {
             Some("it needs a real agent (the deployment's own image on a real model), and this run has none: a rehearsal's computers answer through the scripted model, or the deployment makes no computers or calls no models")
@@ -153,7 +186,7 @@ pub fn missing(need: Need, rung: Rung) -> Option<&'static str> {
         Need::Operator if !offers.operator => {
             Some("it needs an operator key the deployment lists and no person holds (`--operator-key-file <file>`, its npub in the config's `operators`), and the run has none")
         }
-        Need::Levers | Need::Chrome | Need::Computers | Need::Models | Need::RealAgent | Need::Operator | Need::Move => None,
+        Need::Levers | Need::Chrome | Need::Computers | Need::Disks | Need::Doors | Need::Models | Need::RealAgent | Need::Operator | Need::Move => None,
     }
 }
 
@@ -171,32 +204,40 @@ pub fn unmet(needs: &[Need], rung: Rung) -> Option<(Need, &'static str)> {
 mod tests {
     use super::*;
 
-    const EVERYTHING: Offers = Offers { levers: true, computers: true, models: true, chrome: true, real_agent: true, operator: true };
-    const NOTHING: Offers = Offers { levers: false, computers: false, models: false, chrome: false, real_agent: false, operator: false };
+    const EVERYTHING: Offers = Offers { levers: true, computers: true, disks: true, doors: true, models: true, chrome: true, real_agent: true, operator: true };
+    const NOTHING: Offers = Offers { levers: false, computers: false, disks: false, doors: false, models: false, chrome: false, real_agent: false, operator: false };
 
-    /// A local run has everything but a real agent: every other need is
-    /// met, as before.
+    /// A local run has everything but a real agent and disks: every other
+    /// need is met, as before.
     #[test]
     fn a_local_run_has_everything_but_a_real_agent() {
-        let local: Vec<Need> = Need::ALL.into_iter().filter(|n| *n != Need::RealAgent).collect();
+        let local: Vec<Need> = Need::ALL.into_iter().filter(|n| !matches!(n, Need::RealAgent | Need::Disks)).collect();
         assert_eq!(unmet(&local, Rung::Local), None);
         for need in local {
             assert_eq!(missing(need, Rung::Local), None, "{need:?}");
         }
+        // nor disks: workerd's Docker gives a container no FUSE
+        assert!(missing(Need::Disks, Rung::Local).is_some_and(|why| why.contains("/dev/fuse") && why.contains("krun")));
     }
 
-    /// celld runs no containers of its own: no computers there. Everything
-    /// else a local run has, it has.
+    /// A celld node without an engine runs no containers of its own: no
+    /// computers there. Everything else a local run has, it has, but the
+    /// move; on the krun engine its computers too.
     #[test]
-    fn celld_has_everything_but_the_runtimes_containers() {
+    fn celld_has_everything_but_the_move_and_computers_on_krun() {
+        let bare = Rung::Celld { computers: false };
+        let krun = Rung::Celld { computers: true };
         for need in Need::ALL {
-            let without = matches!(need, Need::LocalDocker | Need::Computers | Need::RealAgent | Need::Move);
-            assert_eq!(missing(need, Rung::Celld).is_some(), without, "{need:?}");
+            let without = matches!(need, Need::LocalDocker | Need::Computers | Need::Doors | Need::Disks | Need::RealAgent | Need::Move);
+            assert_eq!(missing(need, bare).is_some(), without, "{need:?}");
+            let without = matches!(need, Need::RealAgent | Need::Move);
+            assert_eq!(missing(need, krun).is_some(), without, "{need:?} on krun");
         }
-        let (need, why) = unmet(&[Need::Levers, Need::Computers], Rung::Celld).expect("no computers on celld");
+        let (need, why) = unmet(&[Need::Levers, Need::Computers], bare).expect("no computers on a bare celld");
         assert_eq!(need, Need::Computers);
-        assert!(why.contains("seam 2"), "{why}");
-        assert_eq!(unmet(&[Need::Fakes, Need::Node, Need::Deployment, Need::Chrome, Need::TwoSites, Need::Operator], Rung::Celld), None);
+        assert!(why.contains("seam 2") && why.contains("krun"), "{why}");
+        assert_eq!(unmet(&[Need::Levers, Need::Computers, Need::LocalDocker, Need::Chrome], krun), None);
+        assert_eq!(unmet(&[Need::Fakes, Need::Node, Need::Deployment, Need::Chrome, Need::TwoSites, Need::Operator], bare), None);
     }
 
     /// A real agent (our Hermes on a real model) is a preview's alone: a
@@ -221,16 +262,21 @@ mod tests {
         }
     }
 
-    /// Levers, Chrome, computers, models and a real agent are there when offered.
+    /// Levers, Chrome, computers, doors, models and a real agent are there when offered.
     #[test]
     fn a_hosted_run_has_what_its_deployment_offers() {
-        for need in [Need::Levers, Need::Chrome, Need::Computers, Need::Models, Need::RealAgent, Need::Operator] {
+        for need in [Need::Levers, Need::Chrome, Need::Computers, Need::Disks, Need::Doors, Need::Models, Need::RealAgent, Need::Operator] {
             assert_eq!(missing(need, Rung::Hosted(EVERYTHING)), None, "{need:?}");
             assert!(missing(need, Rung::Hosted(NOTHING)).is_some(), "{need:?}");
         }
         let computers_only = Offers { levers: true, computers: true, ..NOTHING };
         assert_eq!(unmet(&[Need::Computers], Rung::Hosted(computers_only)), None);
         assert_eq!(unmet(&[Need::Computers, Need::Models], Rung::Hosted(computers_only)).map(|(n, _)| n), Some(Need::Models));
+        // a door's lane runs where the deployment names doors, computers or not
+        let (need, why) = unmet(&[Need::Levers, Need::Doors], Rung::Hosted(computers_only)).expect("no doors without `doors`");
+        assert_eq!(need, Need::Doors);
+        assert!(why.contains("`doors`"), "{why}");
+        assert_eq!(unmet(&[Need::Levers, Need::Doors], Rung::Hosted(Offers { levers: true, doors: true, ..NOTHING })), None);
         // a section that needs nothing runs anywhere people can sign in
         assert_eq!(unmet(&[], Rung::Hosted(Offers { levers: true, ..NOTHING })), None);
     }

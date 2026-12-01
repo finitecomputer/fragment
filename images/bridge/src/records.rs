@@ -30,10 +30,65 @@ pub struct Record {
     #[serde(default)]
     pub at: i64,
     pub principal: String,
+    /// Who wrote it, as the platform stamped it (docs/chat-records.md,
+    /// "Who wrote a record"). None from a platform before the stamp, and
+    /// on a record stored before it: such a record reads as it did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
     #[serde(default)]
     pub kind: String,
     #[serde(default)]
     pub body: Value,
+    /// Whom the platform wrote it for (`PLATFORM`'s record: a schedule's
+    /// fire, its maker's, checked again as it fired): their words, as a
+    /// relayed message is its owner's. None on any other record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asker: Option<String>,
+    /// Proof of whose ask it is, for the agent that read it (docs/api.md,
+    /// "Who asked: mandates"): its turn's, told to its agent's fragment as
+    /// the turn starts (`TurnTold`). None from a platform before it, and
+    /// on a record that is no one's ask of this agent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mandate: Option<String>,
+}
+
+/// The author the platform stamps on what app code wrote: a mutation's
+/// effect or a job's step, in a fragment running its author's own code.
+pub const CODE: &str = "code";
+
+/// The author the platform stamps on its own records: what it appends as
+/// the fragment's own (a schedule firing, a routine, `joined`), under the
+/// fragment's key, which on an agent's fragment is the agent's identity.
+pub const PLATFORM: &str = "platform";
+
+/// Whom a turn names as asking when app code wrote the message that
+/// started it: no one, whoever called the code.
+pub const CODE_SAYS: &str = "app code";
+
+impl Record {
+    /// Whether app code wrote it (`CODE`): its words are no one's, whoever
+    /// called the code, so they carry no owner's authority and answer,
+    /// stop and command nothing.
+    pub fn by_code(&self) -> bool {
+        self.author.as_deref() == Some(CODE)
+    }
+
+    /// Whom the platform wrote it for, when it wrote it for someone
+    /// (`asker`): whose words it is, as if they had said it.
+    pub fn written_for(&self) -> Option<&str> {
+        self.asker.as_deref().filter(|a| self.author.as_deref() == Some(PLATFORM) && is_identity(a))
+    }
+
+    /// Whether these are `who`'s own words: written as them, not by code.
+    pub fn by(&self, who: &str) -> bool {
+        self.principal == who && !self.by_code()
+    }
+
+    /// Whether the platform appended it as the fragment's own (`PLATFORM`):
+    /// on an agent's fragment it names the agent, though no bridge wrote it.
+    pub fn by_platform(&self) -> bool {
+        self.author.as_deref() == Some(PLATFORM)
+    }
 }
 
 /// A file a record carries: one of the fragment's blobs, by hash.
@@ -541,10 +596,32 @@ pub struct Cause {
 /// platform answers the same id and body again as a replay and another
 /// body as 409, so with the life in the body this life's own retry is a
 /// replay and any other life's claim of the turn is a 409.
-pub fn turn_start(turn: &str, asker: &str, agent: &str, cause: &Cause, life: &str) -> Value {
+pub fn turn_start(turn: &str, asker: &str, by_code: bool, agent: &str, cause: &Cause, life: &str) -> Value {
     assert!(valid_life(life), "a life is 32 lowercase hex: {life}");
-    json!({ "kind": "turn.start", "turn": turn, "asker": asker, "agent": agent,
-        "cause": { "fragment": cause.fragment, "channel": cause.channel, "seq": cause.seq }, "life": life })
+    let mut start = json!({ "kind": "turn.start", "turn": turn, "asker": asker, "agent": agent,
+        "cause": { "fragment": cause.fragment, "channel": cause.channel, "seq": cause.seq }, "life": life });
+    // app code wrote what started it: its asker is no one (`Record::by_code`)
+    if by_code {
+        start["code"] = json!(true);
+    }
+    start
+}
+
+/// Whose ask a mandate's text says it is: its first field (`fm1.<asker>.…`).
+/// Read for what a page shows alone; the agent's fragment checks the text.
+pub fn mandate_asker(text: &str) -> Option<&str> {
+    text.strip_prefix("fm1.")?.split('.').next().filter(|a| is_identity(a))
+}
+
+/// A hand-off's start, naming whose ask the words that started it were on
+/// (`carried`: FIN-615, PR 16a), beside its asker, the agent that said them:
+/// a page says "Rowan is working for Skyler (via Juniper)". None, or no
+/// identity (no known turn's), names none.
+pub fn carrying(mut start: Value, ask: Option<&str>) -> Value {
+    if let Some(ask) = ask.filter(|a| is_identity(a)) {
+        start["carried"] = json!(ask);
+    }
+    start
 }
 
 /// What a step does, whatever its runtime calls the tool: a page shows each
@@ -1213,7 +1290,8 @@ mod tests {
     fn bodies_are_the_docs() {
         let c = Cause { fragment: "talk--k3x9".into(), channel: "chat".into(), seq: 4 };
         let life = "0123456789abcdef0123456789abcdef";
-        assert_eq!(turn_start("t", "npub1p", "npub1a", &c, life), json!({ "kind": "turn.start", "turn": "t", "asker": "npub1p", "agent": "npub1a", "cause": { "fragment": "talk--k3x9", "channel": "chat", "seq": 4 }, "life": life }));
+        assert_eq!(turn_start("t", "npub1p", false, "npub1a", &c, life), json!({ "kind": "turn.start", "turn": "t", "asker": "npub1p", "agent": "npub1a", "cause": { "fragment": "talk--k3x9", "channel": "chat", "seq": 4 }, "life": life }));
+        assert_eq!(turn_start("t", "npub1p", true, "npub1a", &c, life)["code"], json!(true), "app code's words started it: said on its start");
         let s = Step { tool: "terminal".into(), args: "ls".into(), ok: true, excerpt: String::new(), category: Category::Shell, evidence: None };
         assert_eq!(turn_step("t", 1, &s), json!({ "kind": "turn.step", "turn": "t", "step": 1, "tool": "terminal", "category": "shell", "args": "ls", "ok": true, "excerpt": "" }), "no words: they are a reply");
         assert_eq!(reply("Let me look.", "t", &[], 1, false), json!({ "text": "Let me look.", "turn": "t" }));

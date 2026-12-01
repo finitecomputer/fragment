@@ -8,7 +8,7 @@
 //!
 //!   --hosted --zone <zone> --branch <b> [--secret-file <file>]
 //!       [--operator-key-file <file> --operators <npub,...>]
-//!       [--offers computers,models] [--max-paid-calls <n>]
+//!       [--offers computers,disks,models] [--max-paid-calls <n>]
 //!       [--upgrade-from <image>]
 //!       [--only <section>[,...] | --except <section>[,...]]
 //!       [--dry-run | --sweep [<run>] | --sweep-all]
@@ -67,8 +67,8 @@ use crate::{browser, Fake, Planned, Shape, Suite};
 pub const MAX_PAID_CALLS_DEFAULT: u64 = 60;
 pub const MAX_PAID_CALLS_MAX: u64 = 400;
 
-const USAGE: &str = "usage: fragment-e2e [--only <section>[,...] | --except <section>[,...] | --shard <k>/<n>] [--rehearse [--max-paid-calls <n>]]
-       fragment-e2e --hosted --zone <zone> --branch <branch> [--secret-file <file>] [--operator-key-file <file> --operators <npub,...>] [--offers computers,models]
+const USAGE: &str = "usage: fragment-e2e [--only <section>[,...] | --except <section>[,...] | --shard <k>/<n>] [--rehearse [--max-paid-calls <n>]] [--containers]
+       fragment-e2e --hosted --zone <zone> --branch <branch> [--secret-file <file>] [--operator-key-file <file> --operators <npub,...>] [--offers computers,disks,models]
                     [--max-paid-calls <n>] [--upgrade-from <image>] [--only <section>[,...] | --except <section>[,...]] [--dry-run | --sweep [<run>] | --sweep-all]";
 
 /// The suite's command line.
@@ -84,6 +84,9 @@ pub struct Args {
     /// A local run of one shard's sections, `k` of `--shard k/n` (the
     /// table's split: lanes/mod.rs `SHARDS`), as CI runs the suite.
     pub shard: Option<u32>,
+    /// `--containers`: no run, only the container classes the local run's
+    /// node would run, one per line (xtask builds their images ahead).
+    pub containers: bool,
 }
 
 /// A hosted run's settings.
@@ -100,6 +103,11 @@ pub struct Hosted {
     pub operators: Vec<String>,
     /// The deployment makes computers (its config's `computers`).
     pub computers: bool,
+    /// Its new computers go on disks (its config's `computers.disks` names
+    /// its default image).
+    pub disks: bool,
+    /// The deployment runs SimpleX doors (its config's `doors`).
+    pub doors: bool,
     /// The deployment calls models (its config's `ai_gateway`).
     pub models: bool,
     /// The paid calls the run may lend its people, in all.
@@ -137,7 +145,7 @@ pub fn parse(args: &[String]) -> Result<Args> {
     let (mut hosted, mut zone, mut branch, mut secret_file, mut offers, mut max_paid_calls) = (false, None, None, None, None, None);
     let (mut operator_key_file, mut operators, mut upgrade_from) = (None, vec![], None);
     let (mut dry_run, mut sweep, mut rehearse) = (false, None, false);
-    let mut shard = None;
+    let (mut shard, mut containers) = (None, false);
     let mut it = args.iter().peekable();
     // bounded: each pass takes one argument at least
     while let Some(arg) = it.next() {
@@ -165,6 +173,7 @@ pub fn parse(args: &[String]) -> Result<Args> {
             }
             "--sweep-all" if sweep.is_none() => sweep = Some(SweepOf::All),
             "--rehearse" => rehearse = true,
+            "--containers" => containers = true,
             _ => return Err(usage()),
         }
     }
@@ -189,7 +198,10 @@ pub fn parse(args: &[String]) -> Result<Args> {
             true => Some(max_paid_calls_or_default()?),
             false => None,
         };
-        return Ok(Args { only, except, hosted: None, rehearse, shard });
+        return Ok(Args { only, except, hosted: None, rehearse, shard, containers });
+    }
+    if containers {
+        bail!("--containers names a local node's containers: not with --hosted");
     }
     if rehearse {
         bail!("--rehearse is the hosted lane on the local node: not with --hosted");
@@ -216,12 +228,14 @@ pub fn parse(args: &[String]) -> Result<Args> {
     if action != Action::DryRun && secret_file.is_none() {
         bail!("a hosted run signs its people in through the preview's levers: --secret-file names the deployment's test secret (its config's test_secret_file)");
     }
-    let (mut computers, mut models) = (false, false);
+    let (mut computers, mut disks, mut doors, mut models) = (false, false, false, false);
     for offer in offers.as_deref().map(list).unwrap_or_default() {
         match offer.as_str() {
             "computers" => computers = true,
+            "disks" => disks = true,
+            "doors" => doors = true,
             "models" => models = true,
-            other => bail!("--offers is computers and models, not {other:?}"),
+            other => bail!("--offers is computers, disks, doors and models, not {other:?}"),
         }
     }
     if operator_key_file.is_some() && operators.is_empty() {
@@ -232,8 +246,11 @@ pub fn parse(args: &[String]) -> Result<Args> {
     }
     let max_paid_calls = max_paid_calls_or_default()?;
     let preview = Preview::new(&zone, &branch);
-    let hosted = Hosted { preview, secret_file, operator_key_file, operators, computers, models, max_paid_calls, upgrade_from, action };
-    Ok(Args { only, except, hosted: Some(hosted), rehearse: None, shard: None })
+    if disks && !computers {
+        bail!("--offers disks: its computers on disks, so it offers computers too");
+    }
+    let hosted = Hosted { preview, secret_file, operator_key_file, operators, computers, disks, doors, models, max_paid_calls, upgrade_from, action };
+    Ok(Args { only, except, hosted: Some(hosted), rehearse: None, shard: None, containers: false })
 }
 
 /// `--upgrade-from <image>`'s name, as a pin takes it: 1 to 64 visible
@@ -288,20 +305,30 @@ pub fn run(only: Option<Vec<String>>, except: Vec<String>, hosted: Hosted) -> Re
 fn offers(hosted: &Hosted) -> Offers {
     let models = hosted.models && hosted.max_paid_calls > 0;
     let operator = hosted.operator_key_file.is_some();
-    Offers { levers: hosted.secret_file.is_some(), computers: hosted.computers, models, chrome: browser::chrome().is_some(), real_agent: hosted.computers && models, operator }
+    Offers { levers: hosted.secret_file.is_some(), computers: hosted.computers, disks: hosted.disks, doors: hosted.doors, models, chrome: browser::chrome().is_some(), real_agent: hosted.computers && models, operator }
 }
 
 /// A hosted suite: no node and no fakes, the preview's API, its levers'
 /// secret in `shared`.
 fn suite(only: Option<Vec<String>>, except: Vec<String>, hosted: &Hosted, shared: Arc<api::Run>, cli: PathBuf, scratch: PathBuf) -> Suite {
+    let mut s = nodeless(only, except, Rung::Hosted(offers(hosted)), shared, cli, scratch);
+    s.hosted_rules = true;
+    s.preview = Some(hosted.preview.clone());
+    s.upgrade_from = hosted.upgrade_from.clone();
+    s
+}
+
+/// A suite on `rung` with no node and no fakes: a hosted run's (`suite`),
+/// or a plan's (`plan`, `plan_local`).
+fn nodeless(only: Option<Vec<String>>, except: Vec<String>, rung: Rung, shared: Arc<api::Run>, cli: PathBuf, scratch: PathBuf) -> Suite {
     Suite {
         only,
         except,
         shard: None,
-        rung: Rung::Hosted(offers(hosted)),
-        hosted_rules: true,
-        preview: Some(hosted.preview.clone()),
-        upgrade_from: hosted.upgrade_from.clone(),
+        rung,
+        hosted_rules: false,
+        preview: None,
+        upgrade_from: None,
         plan: None,
         shared,
         owners: Default::default(),
@@ -310,6 +337,7 @@ fn suite(only: Option<Vec<String>>, except: Vec<String>, hosted: &Hosted, shared
         failed: vec![],
         skipped: vec![],
         ran: vec![],
+        declared: vec![],
         recovery_due: false,
         lost: None,
         cron: None,
@@ -341,10 +369,30 @@ fn suite(only: Option<Vec<String>>, except: Vec<String>, hosted: &Hosted, shared
         cli,
         scratch,
         project: PathBuf::new(),
+        ram: None,
         shape: Shape::Plain,
+        door_url: None,
         secrets: devstack::Secrets::Store,
         containers_removed: false,
+        node_computers: false,
+        node_doors: false,
     }
+}
+
+/// The plan of a local run on `rung` (`local_rung`: a rehearsal's keeps
+/// the hosted lane's rules), its sections chosen as the run chooses them
+/// (`only`, `except`, `shard`): each with what it needs and uses, and
+/// whether it would run. Nothing is called; the run's node is shaped by
+/// it (`node_classes`).
+pub fn plan_local(only: Option<Vec<String>>, except: Vec<String>, shard: Option<u32>, rung: Rung) -> Vec<Planned> {
+    // never sent: a plan makes no request
+    let shared = api::Run::signing_in_by_levers("0".repeat(levers::SECRET_BYTES_MIN), 0);
+    let mut s = nodeless(only, except, rung, shared, PathBuf::new(), devstack::repo_root().join("target/e2e/plan"));
+    s.shard = shard;
+    s.hosted_rules = matches!(rung, Rung::Hosted(_));
+    s.plan = Some(vec![]);
+    crate::lanes::run(&mut s);
+    s.plan.take().unwrap_or_default()
 }
 
 /// The plan of a hosted run: each section the lanes ask for, in order,
@@ -365,7 +413,7 @@ pub fn plan(only: Option<Vec<String>>, except: Vec<String>, hosted: &Hosted) -> 
 pub fn render(hosted: &Hosted, planned: &[Planned], unknown: &[String]) -> String {
     let o = offers(hosted);
     let offered: Vec<&str> =
-        [(o.levers, "levers"), (o.computers, "computers"), (o.models, "models"), (o.real_agent, "real-agent"), (o.chrome, "chrome"), (o.operator, "operator")]
+        [(o.levers, "levers"), (o.computers, "computers"), (o.disks, "disks"), (o.doors, "doors"), (o.models, "models"), (o.real_agent, "real-agent"), (o.chrome, "chrome"), (o.operator, "operator")]
             .iter()
             .filter(|(on, _)| *on)
             .map(|(_, n)| *n)

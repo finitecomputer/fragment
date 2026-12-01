@@ -46,9 +46,9 @@ pub fn connection_secret(provider: &str) -> String {
 pub const CACHE_MS_MAX: i64 = 60_000;
 /// The bindings one Worker has: the eight above, a model's key per slot a
 /// deployment's `models` may name (`models::SLOTS_MAX`, and its
-/// embeddings slot's), and an operator key per provider of the catalog, at
-/// most.
-pub const CACHE_ENTRIES_MAX: usize = 8 + crate::models::SLOTS_MAX + 1 + catalog::PROVIDERS_MAX;
+/// embeddings and transcription slots'), and an operator key per provider
+/// of the catalog, at most.
+pub const CACHE_ENTRIES_MAX: usize = 8 + crate::models::SLOTS_MAX + 2 + catalog::PROVIDERS_MAX;
 
 /// The binding that holds operator key `provider` (`perplexity` →
 /// `OPERATOR_KEY_PERPLEXITY`, `google-places` → `OPERATOR_KEY_GOOGLE_PLACES`).
@@ -185,7 +185,7 @@ mod tests {
         assert_eq!(operator_key("perplexity"), "OPERATOR_KEY_PERPLEXITY");
         assert_eq!(operator_key("google-places"), "OPERATOR_KEY_GOOGLE_PLACES");
         assert!(std::panic::catch_unwind(|| operator_key("Not A Name")).is_err());
-        assert_eq!(crate::models::SLOTS.map(model_key), ["MODEL_KEY_CHEAP", "MODEL_KEY_MEDIUM", "MODEL_KEY_FALLBACK", "MODEL_KEY_VISION"]);
+        assert_eq!(["cheap", "private_deep", "fallback"].map(model_key), ["MODEL_KEY_CHEAP", "MODEL_KEY_PRIVATE_DEEP", "MODEL_KEY_FALLBACK"]);
         assert_eq!(model_key("standard_fallback"), "MODEL_KEY_STANDARD_FALLBACK", "a route's own slot's");
         assert!(std::panic::catch_unwind(|| model_key("High")).is_err(), "no slot's name");
         // none is a name an earlier deploy's Worker secret had

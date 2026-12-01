@@ -9,17 +9,21 @@
 // (`x-fragment-shell`, same-origin only). It knows nothing of Hermes:
 // everything in a frame is a fragment. Design: Skyler's handoff
 // (2026-10-02); what it did not draw is the older prototype's, in its look.
+// first, so the root says light or dark before anything is drawn
+import { THEMES, chooseTheme, themeChoice, themeMode, onThemeChange } from "./theme.js";
 import "./tooltips.js";
 import { avatar } from "./agent-identity.js";
 import { colorOf } from "./agent-color.js";
 import { icon } from "./icons.js";
 import { appArt, openIconSheet } from "./app-icon.js";
-import { createAppsPage } from "./apps-page.js";
+import { createAppsPage, shelfOf, shoots } from "./apps-page.js";
 import { createHistoryPage } from "./history-page.js";
 import { createSchedulesPage } from "./schedules-page.js";
+import { createSkillsPage } from "./skills-page.js";
 import { createMovePage } from "./move-page.js";
 import { createTitles } from "./fragment-title.js";
 import { createLayout, store, reducedMotion, springFrames } from "./layout.js";
+import { closeOnOutsidePress } from "./dialog.js";
 import { createViewer } from "./viewer.js";
 import { seatGives } from "./billing.js";
 import { createChatList, newestChat } from "./chat-list.js";
@@ -30,7 +34,7 @@ import { createOnboarding } from "./onboarding.js";
 import { createComputer } from "./computer.js";
 import { createAgentSettings } from "./agent-settings.js";
 import { createRuntimes } from "./agent-runtimes.js";
-import { createConnections, createAgentHomes, createSimplex, createTelegram } from "./connections.js";
+import { createConnections, createAgentHomes, createSimplex, createConnectors, TELEGRAM, SIMPLEX } from "./connections.js";
 import { createConnectorSetup } from "./connector-setup.js";
 import { el, section, line, actionLine, createSettings } from "./settings.js";
 import { createLauncher } from "./launcher.js";
@@ -40,13 +44,14 @@ import { answerTo } from "./computer-answer.js";
 import { standIns } from "./frame-standin.js";
 import * as making from "./making.js";
 import { createAsks } from "./asks.js";
+import { screenActive } from "./screen-active.js";
 
 const $ = (id) => document.getElementById(id);
 const CURRENT = "shell.chat.v1";
 // How to ask an agent for an app (Paul, 2026-10-14: "rather than spawning
 // generic apps we teach the user how to prompt for new apps"): each says
 // who it is for and what it does, `…` the part to make their own. The
-// dock's Add and an empty desktop show three of them at a time, and a die
+// dock's Add shows three of them at a time, and a die
 // deals three more (`promptDeck`); pressed, one goes into their chat's
 // composer, theirs to change and send (`composeApp`). Suggestions, not
 // data: nothing is made or sent, and nothing pretends to exist. Paul's
@@ -88,7 +93,7 @@ const promptDeck = { hand: APP_PROMPTS.map((_, i) => i).slice(0, PROMPT_HAND), d
 // seat: theirs, as Settings last read it (`GET /api/seat`'s; none unread)
 // What a late answer may still do: one latest ask a kind (asks.js)
 const asks = createAsks();
-const state = { me: null, guest: false, fragments: [], limits: null, notices: [], computer: null, agents: new Map(), computerFailed: false, current: store.get(CURRENT, null), frames: new Map(), page: null, seat: null, desktopEmpty: false, making: null };
+const state = { me: null, guest: false, fragments: [], limits: null, notices: [], computer: null, agents: new Map(), computerFailed: false, current: store.get(CURRENT, null), frames: new Map(), page: null, seat: null, making: null };
 
 // ---- the API, as this page calls it: the person's platform session ----
 class ApiError extends Error {
@@ -192,7 +197,7 @@ const originAt = (name) => ORIGIN.replace("{name}", name);
 const originOf = (name) => Promise.resolve(originAt(name));
 // An agent's face: its colour, by its identity (agent-color.js, the one
 // its own page and its chats' pages choose by), and its picture (its agent
-// fragment's avatar.png, as the person's list last said: an address on this
+// fragment's icon, as the person's list last said: an address on this
 // platform), shown instead of its tinted image when it has one.
 const agentFace = (fragment, id) => ({ color: colorOf(id), picture: byName(fragment)?.picture ?? null });
 const faceOf = (id) => agentFace(state.agents.get(id)?.fragment, id);
@@ -321,20 +326,34 @@ function show(spec) {
   layout.show("right");
 }
 
-// A frame of `src` (the mint's, for fragment `name`; a port's ticket).
-function frameOf(src, title, name = null) {
+// Frames whose page heard Not now (or left the dialog unanswered): they ask
+// nothing more until the shell loads them again (`go`: their Reload, a yes
+// lent or taken back; or opened again, a new frame), so a page can't ask
+// again and again. Its own reload keeps it: a page that reloads itself to
+// ask again is the spam this stops.
+const micDeclined = new WeakSet();
+// A fragment's page's policy, as its row says now: the microphone lent by
+// its person's yes alone (`microphone`: asked once, `micAsk` below; a chat
+// of the release's, their one yes for every such chat). No row (a
+// visitor's), none. A bare `microphone` is the src's origin's, the mint's
+// on this page's; the page lands at the fragment's own, which the browser
+// would refuse without asking, so it names that origin (known here, no
+// request).
+function allowOf(name) {
+  return byName(name)?.microphone === true ? `clipboard-write; microphone ${originAt(name)}` : "clipboard-write";
+}
+// A frame of `src` (the mint's, for fragment `name`; a port's ticket). A
+// fragment's page (`lends`: its chat's, its window's) has `allowOf`'s
+// policy, read again at each navigation `go` makes (a policy holds from a
+// navigation on); any other frame (a files view's, a setup's, a port's) is
+// lent none, and asks for none.
+function frameOf(src, title, name = null, { lends = false } = {}) {
   const frame = el("iframe");
   frame.setAttribute("aria-label", title);
-  frame.allow = "clipboard-write; microphone";
+  frame.allow = name && lends ? allowOf(name) : "clipboard-write";
   frame.dataset.src = src;
-  if (name) {
-    // A bare `microphone` is the src's origin's, the mint's on this page's;
-    // the page lands at the fragment's own, which the browser would refuse
-    // without asking. So it names that origin before the frame navigates
-    // (a policy is read as a navigation starts): known here, no request.
-    frame.dataset.fragment = name;
-    frame.allow = `clipboard-write; microphone ${originAt(name)}`;
-  }
+  if (name) frame.dataset.fragment = name;
+  if (name && lends) frame.dataset.lends = "";
   frame.src = src;
   frame.addEventListener("load", () => theme(frame));
   return frame;
@@ -345,6 +364,8 @@ const standins = standIns(el);
 // `replace`: in place of the page it shows, adding nothing to the tab's
 // history (a cross-origin frame's `location.replace` is one it may call).
 function go(frame, src, replace = false) {
+  if (frame.dataset.lends !== undefined) frame.allow = allowOf(frame.dataset.fragment);
+  micDeclined.delete(frame);
   if (replace && frame.contentWindow) frame.contentWindow.location.replace(new URL(src, location.href).href);
   else frame.src = src;
   // a page of the middle column sent elsewhere: its stand-in again until it comes
@@ -399,8 +420,8 @@ addEventListener("focus", () => {
     go(frame, frame.dataset.src);
   }
 });
-// The frames follow this page's light or dark (they may not see its media).
-const dark = matchMedia("(prefers-color-scheme: dark)");
+// The frames follow this page's light or dark (theme.js: the person's choice,
+// or the system's), which they may not see for themselves.
 const mobileChat = matchMedia("(max-width: 760px)");
 // Load and decode both landscapes once. Hold the current one until its
 // replacement is ready; a failed load keeps it, and a rapid theme reversal
@@ -414,20 +435,20 @@ const wallpapers = {
   light: loadWallpaper("wallpaper.jpg"),
   dark: loadWallpaper("wallpaper-dark.jpg"),
 };
-document.documentElement.style.setProperty("--wallpaper-dark-opacity", dark.matches ? "1" : "0");
+document.documentElement.style.setProperty("--wallpaper-dark-opacity", themeMode() === "dark" ? "1" : "0");
 async function updateWallpaper() {
-  const mode = dark.matches ? "dark" : "light";
+  const mode = themeMode();
   const image = await wallpapers[mode];
-  if (image && mode === (dark.matches ? "dark" : "light")) {
+  if (image && mode === themeMode()) {
     document.documentElement.style.setProperty("--wallpaper-dark-opacity", mode === "dark" ? "1" : "0");
   }
 }
 function theme(frame) {
   try {
-    frame.contentWindow?.postMessage({ fragment: KIND.theme, mode: dark.matches ? "dark" : "light", mobile: mobileChat.matches }, "*");
+    frame.contentWindow?.postMessage({ fragment: KIND.theme, mode: themeMode(), mobile: mobileChat.matches }, "*");
   } catch {}
 }
-dark.addEventListener("change", () => {
+onThemeChange(() => {
   void updateWallpaper();
   for (const f of document.querySelectorAll("iframe")) theme(f);
 });
@@ -469,21 +490,16 @@ fitViewport();
 // any of it changes: a rename or a new picture reaches the page as it
 // reaches this one.
 // It may then ask for one of them in its fragment (`{fragment: KIND.addAgent,
-// identity, nonce}`): the shell asks its person, in its own dialog (never
-// in the frame: a page is code its author or an agent wrote, so it asks
-// and never grants), "Add Fred to <title>?", and only on their Add adds that
+// identity, nonce}`): the shell asks its person, in its one ask dialog
+// (`askPerson`), "Add Fred to <title>?", and only on their Add adds that
 // agent as an editor, as making a chat does (decision 36: an owner shares
 // their own fragment with their own agent). It answers `{fragment:
 // "agent-added", nonce, identity, ok, error?}`: `error` "declined" on
-// Cancel, "not answered" after ADD_CONFIRM_MS, "busy" while another ask is
+// Cancel, "not answered" after ASK_MS, "busy" while another ask is
 // open. Nothing is remembered: every add is asked. A frame of a fragment
 // the person does not own (shared with them) learns nothing and adds no
 // one, and no page adds anyone but the person's own agents. It names no
 // template: any page of theirs may use it.
-const ADD_CONFIRM_MS = 90_000;
-// Add arms this long after the dialog shows, so the click or key that sent
-// the page's message cannot confirm it (the share sheet's 800 ms).
-const ADD_ARM_MS = 800;
 const rosterTo = new Map(); // a frame's window -> its fragment's origin
 const roster = () => {
   const phase = state.computer?.phase;
@@ -543,8 +559,9 @@ addEventListener("message", async (event) => {
   if (typeof d.nonce !== "string" || d.nonce.length > 64) return;
   const agent = state.agents.get(d.identity);
   if (!agent) return answer(false, "that is not one of your agents");
-  const said = await confirmAdd(agent, name);
-  if (said !== "added") return answer(false, said);
+  const who = titleOf(agent.fragment);
+  const said = await askPerson({ of: agent.identity, title: `Add ${who}?`, text: `Add ${who} to ${titleOf(name)}? ${who} will be able to read and edit it.`, go: "Add" });
+  if (said !== "yes") return answer(false, said);
   // the frame may have gone, or shown another page, while its person read
   if (frame.contentWindow !== asker || !frame.isConnected) return;
   try {
@@ -554,48 +571,171 @@ addEventListener("message", async (event) => {
     answer(false, e.message);
   }
 });
-// The person's answer to one page's add, in the shell's own dialog:
-// "added" on Add; "declined" on Cancel or Escape; "not answered" when left
-// ADD_CONFIRM_MS. One at a time: another ask while it is open is "busy".
-const addDialog = $("add-agent-dialog");
-let adding = null; // { resolve, timer, arm, outcome }
-function confirmAdd(agent, name) {
-  if (adding) return Promise.resolve("busy");
+// ---- one ask (docs/api.md, "One ask"): the shell's own dialog for what a
+// page asks of its person (adding one of their agents; a dangerous action
+// their agent asked for, from its card). Never in the frame: a page is
+// code its author or an agent wrote, so it asks and never grants. Its
+// answer: "yes" on its button; "declined" on Cancel or Escape; "not
+// answered" when left ASK_MS. One at a time: another ask while it is open
+// is "busy". Its button arms ASK_ARM_MS after it shows, so the click or key
+// that sent the page's message cannot confirm it (the share sheet's 800 ms).
+// Nothing is remembered: each is asked. ----
+const ASK_MS = 90_000;
+const ASK_ARM_MS = 800;
+const askDialog = $("ask-dialog");
+let asking = null; // { resolve, timer, arm, outcome }
+// `of` names what it asks (`data-ask`): the agent added, or `delete:<name>`.
+function askPerson({ of, title, text = "", go, cancel = "Cancel", danger = false }) {
+  if (asking) return Promise.resolve("busy");
   return new Promise((resolve) => {
-    named($("add-agent-title"), agent.fragment, (who) => `Add ${who}?`);
-    named($("add-agent-text"), agent.fragment, (who) => `Add ${who} to ${titleOf(name)}? ${who} will be able to read and edit it.`);
-    addDialog.dataset.agent = agent.identity;
-    addDialog.dataset.fragment = name;
-    $("add-agent-go").disabled = true;
-    adding = {
+    askDialog.dataset.ask = of;
+    $("ask-cancel").textContent = cancel;
+    $("ask-title").textContent = title;
+    $("ask-text").textContent = text;
+    $("ask-text").hidden = !text;
+    $("ask-go").textContent = go;
+    $("ask-go").classList.toggle("danger", danger);
+    $("ask-go").disabled = true;
+    asking = {
       resolve,
       outcome: "declined",
-      arm: setTimeout(() => { $("add-agent-go").disabled = false; }, ADD_ARM_MS),
+      arm: setTimeout(() => { $("ask-go").disabled = false; }, ASK_ARM_MS),
       timer: setTimeout(() => {
-        if (adding) adding.outcome = "not answered";
-        addDialog.close();
-      }, ADD_CONFIRM_MS),
+        if (asking) asking.outcome = "not answered";
+        askDialog.close();
+      }, ASK_MS),
     };
-    addDialog.showModal();
-    $("add-agent-cancel").focus();
+    askDialog.showModal();
+    $("ask-cancel").focus();
   });
 }
-// whatever closes it (Add, Cancel, Escape, the timeout) settles the ask once
-addDialog.addEventListener("close", () => {
-  if (!adding) return;
-  const { resolve, timer, arm, outcome } = adding;
-  adding = null;
+// whatever closes it (its button, Cancel, Escape, the timeout) settles the ask once
+askDialog.addEventListener("close", () => {
+  if (!asking) return;
+  const { resolve, timer, arm, outcome } = asking;
+  asking = null;
   clearTimeout(timer);
   clearTimeout(arm);
   resolve(outcome);
 });
-$("add-agent-form").onsubmit = (e) => {
+$("ask-form").onsubmit = (e) => {
   e.preventDefault();
-  if ($("add-agent-go").disabled || !adding) return;
-  adding.outcome = "added";
-  addDialog.close();
+  if ($("ask-go").disabled || !asking) return;
+  asking.outcome = "yes";
+  askDialog.close();
 };
-$("add-agent-cancel").onclick = () => addDialog.close();
+$("ask-cancel").onclick = () => askDialog.close();
+
+// A fragment's page asks for its person's microphone (`{fragment:
+// KIND.micAsk, nonce}`; FIN-615 PR 11): once per app, in the one ask dialog
+// ("Let Recipes use your microphone?"; "…, an app shared with you, …" when
+// not theirs, its owner's email not theirs to see, decision 48; for a chat
+// of the release's chat template, one yes for every such chat). The
+// consent is the dialog's Allow, which arms after `ASK_ARM_MS` and no page
+// can press; against spam, one ask is open at a time, across every frame
+// (another is answered "busy"), and a frame told Not now asks nothing more
+// until the shell loads it again (`micDeclined`), but a release chat's (its
+// page the platform's, asking only from its own mic button). Allow
+// is kept on their row (`PUT /api/fragments/{name}/microphone`), and its
+// frame is made again, lent it (for chats, once: their next frames are made
+// lent); Not now keeps nothing. Answered `{fragment: KIND.micAnswer, nonce,
+// ok, error?, reload?}` (`reload`: its frame is being made again, lent it).
+// A frame of a fragment not on their list (no row to keep it on: a
+// visitor's) is answered nothing.
+addEventListener("message", async (event) => {
+  const d = event.data;
+  if (d?.fragment !== KIND.micAsk || typeof d.nonce !== "string" || d.nonce.length > 64) return;
+  const frame = [...document.querySelectorAll("iframe[data-lends]")].find((f) => f.contentWindow === event.source);
+  const name = frame?.dataset.fragment;
+  const row = name && byName(name);
+  if (!row) return;
+  let origin;
+  try {
+    origin = await originOf(name);
+  } catch {
+    return;
+  }
+  if (event.origin !== origin || frame.contentWindow !== event.source) return;
+  const answer = (ok, error, reload = false) => event.source.postMessage({ fragment: KIND.micAnswer, nonce: d.nonce, ok, ...(error ? { error } : {}), ...(reload ? { reload } : {}) }, origin);
+  // lent: at once, its frame made again first if it was made before the yes (in another window, or tab)
+  const lent = () => {
+    const stale = frame.allow !== allowOf(name);
+    answer(true, null, stale);
+    if (stale) relend(name);
+  };
+  if (row.microphone) return lent();
+  // a release chat's page is the platform's, asking only from its own mic
+  // button: its ask again is its person pressing it again, never held
+  const holds = !row.chatRelease;
+  if (holds && micDeclined.has(frame)) return answer(false, "declined");
+  // the words and the yes kept, both from its row's one fact (`chatRelease`)
+  const title = titleOf(name);
+  const asked = row.chatRelease ? "Use your microphone in chats?" : own(row) ? `Let ${title} use your microphone?` : `Let ${title}, an app shared with you, use your microphone?`;
+  const said = await askPerson({ of: `mic:${name}`, title: asked, go: "Allow", cancel: "Not now" });
+  if (holds && (said === "declined" || said === "not answered")) micDeclined.add(frame);
+  if (said !== "yes") return answer(false, said);
+  try {
+    await api("PUT", `/api/fragments/${seg(name)}/microphone`, { microphone: true });
+    await load();
+  } catch (e) {
+    return answer(false, e.message);
+  }
+  if (!byName(name)?.microphone) return answer(false, "not kept");
+  lent();
+});
+// Fragments' pages made again whose policy their rows say otherwise now (a
+// policy holds from a navigation on): `only`'s, for its own yes; with none,
+// every page lent what its row no longer lends (a yes taken back, here or in
+// another tab; every chat's, for a chat's), as the list says each change
+// (`load`). A page lent nothing is made again only by its own ask
+// (`micAsk`), never under the person's hand.
+function relend(only = null) {
+  for (const frame of document.querySelectorAll("iframe[data-lends]")) {
+    const name = frame.dataset.fragment;
+    const now = allowOf(name);
+    if (frame.allow === now || (only ? name !== only : !frame.allow.includes("microphone"))) continue;
+    go(frame, frame.dataset.src);
+  }
+}
+// A card of the platform's in a chat it framed (docs/chat-records.md,
+// `ask`) asks its person to confirm what their agent asked for
+// (`{fragment: KIND.confirm, nonce, what: "delete" | "cap", name, micros?}`):
+// the shell asks them in its one ask dialog, naming the fragment as their
+// own list does, and on its button does it as them, in person: the same
+// request their own Delete or cap would make. It answers `{fragment:
+// KIND.confirmed, nonce, ok, error?}` (`error` as `add-agent`'s, or the
+// API's refusal). Only the release's chat asks (its page is the
+// platform's code, as with alerts); the API decides the rest, as for any
+// request of theirs.
+addEventListener("message", async (event) => {
+  const d = event.data;
+  if (d?.fragment !== KIND.confirm || typeof d.nonce !== "string" || d.nonce.length > 64) return;
+  const frame = [...document.querySelectorAll("iframe[data-fragment]")].find((f) => f.contentWindow === event.source);
+  const chat = frame?.dataset.fragment;
+  if (!chat || byName(chat)?.kind !== "chat" || typeof d.name !== "string" || !["delete", "cap"].includes(d.what)) return;
+  if (d.what === "cap" && d.micros !== null && !Number.isSafeInteger(d.micros)) return;
+  let status;
+  try {
+    status = await api("GET", `/api/f/${seg(chat)}/status`);
+  } catch {
+    return;
+  }
+  const origin = new URL(status.urls.canonical).origin;
+  if (event.origin !== origin || frame.contentWindow !== event.source || !String(status.code?.id ?? "").startsWith("blessed:chat@")) return;
+  const answer = (ok, error) => event.source.postMessage({ fragment: KIND.confirmed, nonce: d.nonce, ok, ...(error ? { error } : {}) }, origin);
+  const title = titleOf(d.name);
+  const cap = d.micros === null ? "the default" : `$${(d.micros / 1e6).toFixed(d.micros % 1e6 ? 2 : 0)}`;
+  const of = `${d.what}:${d.name}`;
+  const said = await (d.what === "delete" ? askPerson({ of, title: `Delete ${title}?`, go: "Delete", danger: true }) : askPerson({ of, title: `Set ${title}'s cap to ${cap}?`, go: "Set cap" }));
+  if (said !== "yes") return answer(false, said);
+  try {
+    if (d.what === "delete") await api("DELETE", `/api/f/${seg(d.name)}`);
+    else await api("PUT", `/api/f/${seg(d.name)}/cap`, { id: crypto.randomUUID(), micros: d.micros });
+    answer(true);
+  } catch (e) {
+    answer(false, e.message);
+  }
+});
 
 // ---- a chat's alerts (docs/api.md, The shell, "A chat's alerts are the
 // shell's"; docs/chat-records.md, Push). A browser lets no cross-origin
@@ -717,30 +857,37 @@ async function dropAlerts() {
 navigator.serviceWorker?.addEventListener("message", (event) => {
   const d = event.data;
   if (d?.fragment === KIND.openChat && typeof d.name === "string" && byName(d.name)?.kind === "chat") {
-    openChat(d.name);
+    pickChat(d.name);
     leaveSidebar();
   }
 });
 navigator.serviceWorker?.startMessages();
 
 // ---- sharing: the platform's own sheet, framed (it is this origin's) ----
+// "Only you" or "Shared" (FIN-615 PR 18): the list's own word for a
+// fragment of theirs (`onlyYou`, `Sharing::only_you`), never worked out
+// here; someone else's is shared with them; one of theirs whose sharing has
+// not come yet says nothing.
+const sharedWord = (f) => (!own(f) ? "Shared" : f.sharing ? (f.onlyYou ? "Only you" : "Shared") : null);
+// A window's word, and the globe while a link opens it: the one warning
+// worth more than a word.
 function badges(f) {
   const out = [];
-  const { guests = 0, invites = 0, visibility } = f.sharing ?? {};
-  if (guests > 0 || invites > 0) {
-    const b = el("span", "shared");
-    b.replaceChildren(icon("people"));
-    b.append(String(guests + invites));
+  const word = sharedWord(f);
+  if (word) {
+    const b = el("span", "shared", word);
+    const { guests = 0, invites = 0 } = f.sharing ?? {};
     b.title = [
       guests > 0 ? `Shared with ${guests} ${guests === 1 ? "person" : "people"}` : "",
       invites > 0 ? `${invites} ${invites === 1 ? "invite waits" : "invites wait"} on an email` : "",
     ].filter(Boolean).join("; ");
     out.push(b);
   }
-  if (visibility === "public") {
+  const visibility = f.sharing?.visibility;
+  if (visibility === "link" || visibility === "public") {
     const b = el("span", "shared");
     b.replaceChildren(icon("globe"));
-    b.title = "Anyone can open it";
+    b.title = visibility === "public" ? "Anyone can open it" : "Anyone with the link can open it";
     out.push(b);
   }
   return out;
@@ -764,7 +911,7 @@ addEventListener("message", (e) => {
   if (Number.isFinite(e.data?.height)) frame.style.height = `${e.data.height}px`;
   if (e.data?.share === "done") sheet.close();
 });
-sheet.onclick = (e) => { if (e.target === sheet) sheet.close(); };
+closeOnOutsidePress(sheet);
 sheet.onclose = () => {
   sheet.replaceChildren();
   load().catch(() => {});
@@ -813,10 +960,10 @@ function animateMenu(opening) {
   const id = menuMotionId;
   // a hero's menu hangs over the rows below it: it scales, never fades, so
   // they never show through it
-  const solid = (node) => node === menuFor.button || (node === menu && menu.classList.contains("agent-menu"));
+  const solid = (node) => node === menuFor.anchor || (node === menu && menu.classList.contains("agent-menu"));
   menuAnimations = menuParts.map(({ node, origin }, i) => node.animate(opening
     ? springFrames(t => ({ opacity: solid(node) ? 1 : Math.min(1, t), transform: `scale(${.97 + .03 * t})`, transformOrigin: origin }))
-    : [{ ...current[i], transformOrigin: origin }, { opacity: solid(node) ? 1 : 0, transform: node === menuFor.button ? "scale(1)" : "scale(.97)", transformOrigin: origin }],
+    : [{ ...current[i], transformOrigin: origin }, { opacity: solid(node) ? 1 : 0, transform: node === menuFor.anchor ? "scale(1)" : "scale(.97)", transformOrigin: origin }],
   { duration: opening ? 280 : 160, easing: opening ? "linear" : "cubic-bezier(.4, 0, 1, 1)", fill: "both" }));
   Promise.all(menuAnimations.map(a => a.finished)).then(() => {
     if (id !== menuMotionId) return;
@@ -841,7 +988,9 @@ function openMenu(button, items) {
   const again = menuFor?.button === button && !menuClosing;
   if (again) return closeMenu();
   closeMenu(true);
-  menuFor = { button };
+  // what it hangs from: an agent's hero, for its face and name; else the button
+  const hero = button.closest("#chats .agent-hero");
+  menuFor = { button, anchor: hero ?? button };
   menu.replaceChildren(...items.map((it) => {
     const b = el("button");
     b.type = "button";
@@ -854,10 +1003,10 @@ function openMenu(button, items) {
     return b;
   }));
   button.setAttribute("aria-expanded", "true");
-  const attached = button.classList.contains("agent-hero");
+  const attached = !!hero;
   menu.classList.toggle("agent-menu", attached);
   menu.hidden = false;
-  const r = button.getBoundingClientRect();
+  const r = menuFor.anchor.getBoundingClientRect();
   if (attached) {
     menu.style.width = `${r.width}px`;
     menu.style.maxHeight = `${Math.max(0, innerHeight - r.bottom - 8)}px`;
@@ -875,7 +1024,7 @@ function openMenu(button, items) {
   menu.querySelector("button")?.focus();
   edgeAgain();
   const bounds = attached ? menuEdge.getBoundingClientRect() : menu.getBoundingClientRect();
-  menuParts = (attached ? [menu, button, menuEdge] : [menu]).map((node) => {
+  menuParts = (attached ? [menu, hero, menuEdge] : [menu]).map((node) => {
     const rect = node.getBoundingClientRect();
     return { node, origin: `${bounds.left + bounds.width / 2 - rect.left}px ${bounds.top + bounds.height / 2 - rect.top}px` };
   });
@@ -910,16 +1059,16 @@ const { renderHeading, renderChats, primaryAgent, newChatAgent, askedAgent, ownA
   selection: { current: () => state.current, page: () => state.page, getFrame: (name) => state.frames.get(name), making: () => state.making,
     onScreen: () => making.shownChat(state.making, state.current, state.page),
     reading: () => making.readChat(state.making, state.current, state.page) },
-  menus: { menu, menuEdge, menuOwner: () => menuFor, openMenu, closeMenu, shareItem, archiveItem, pinItem },
-  navigation: { newChat, rename: (name) => rename(name), openChat, openApp, openScreen, leaveSidebar, seg },
-  listLive, load,
+  menus: { menu, menuEdge, menuOwner: () => menuFor, openMenu, closeMenu, shareItem, archiveItem, pinItem, micItem, deleteItems },
+  navigation: { newChat, rename: (name) => rename(name), openChat: pickChat, openApp, openScreen, leaveSidebar, seg },
+  listLive, load, store,
 });
 // Continue: a conversation (an import, an archived chat) as a new chat with
 // an agent of the person's choosing (continue.js)
 const continuing = createContinue({
   api, ui: { el, notice },
   data: { allFragments: () => state.fragments, agents: () => state.agents, primaryAgent: () => primaryAgent(), titleOf, seg, chatBase: (agent) => chatBase(agent) },
-  navigation: { openChat, leaveSidebar }, load: () => load(), store,
+  navigation: { openChat: pickChat, leaveSidebar }, load: () => load(), store,
 });
 const sessionArchive = createSessionArchive({
   api, ui: { renderHeading: () => renderHeading() },
@@ -933,7 +1082,7 @@ const sessionArchive = createSessionArchive({
 const threads = createThreads({
   $, el, patch, api, seg, avatar,
   data: { byName, own, chats, titleOf, labelOf, agentFace, ownAgents, current: () => state.current, page: () => state.page },
-  navigation: { openChat, leaveSidebar },
+  navigation: { openChat: pickChat, leaveSidebar },
   rendered: () => renderChats(),
 });
 
@@ -954,17 +1103,19 @@ const agentOfChat = (name) => state.agents.get(chatAgentOf(name))?.fragment ?? n
 // never by its agent: the agent's name is its fragment's alone.
 const agentsOwnChat = (agent) => chats().find((f) => own(f) && labelOf(f.name) === `${labelOf(agent)}-chat`) ?? null;
 const { faceControls, renderAgentFaces, agentSettings, addAgentForm, agentJson, writeAgentJson, savePick, settingLabel, modelOption } = createAgentSettings({
-  api, el, seg, byName, agentFace, titleOf, agents: () => state.agents, named, rename: (name) => rename(name), retitle: (name, title) => retitle(name, title, "rename"), load, nameScreen, renderNames,
+  api, el, seg, byName, agentFace, titleOf, agents: () => state.agents, named, rename: (name) => rename(name), retitle: (name, title) => retitle(name, title), load, nameScreen, renderNames,
   computer: () => state.computer, homePicker: (a, said) => homePicker(a, said), addAgent: (spec) => onboarding.addAgent(spec),
   primaryAgent: () => primaryAgent(), chats, own, me: () => state.me,
 });
 // what each agent's runtime offers beyond its chats (agent-runtimes.js),
 // from its agent.json as Settings reads it
 const { loadRuntimes, offers, markOffer } = createRuntimes({ agentJson: (agent) => agentJson(agent), agents: () => state.agents, own, byName });
-const { chatTitle, homeMark, loadHomes, homePicker, paintHomes, setHome, simplexChatOf } = createAgentHomes({
+const { chatTitle, homeMark, loadHomes, homePicker, paintHomes, setHome, simplexChatOf, forgetDoors } = createAgentHomes({
   el, icon, named, actionLine, settingLabel, modelOption, savePick,
   agents: () => state.agents, chats, own, labelOf, byName, titleOf, agentsOwnChat,
   agentJson: (agent) => agentJson(agent), writeAgentJson, renderChats,
+  // a connector's binding, as its owner reads it (a deleted one binds nothing)
+  readDoor: (name) => api("GET", `/api/f/${seg(name)}/door`).then((r) => r.bound ?? null, (e) => (e.status === 404 ? null : Promise.reject(e))),
 });
 
 // Each time the middle column is given a view (a chat, settings, Apps,
@@ -989,6 +1140,7 @@ function openChat(name, push = true, path = null) {
   leaveApps();
   leaveHistory();
   leaveSchedules();
+  leaveSkills();
   leaveMove();
   $("frames").hidden = false;
   state.current = name;
@@ -1006,13 +1158,21 @@ function openChat(name, push = true, path = null) {
   renderHeading();
   renderChats();
   // the ways to ask for an app ask the open chat's agent
-  renderDesktopEmpty();
   for (const lede of document.querySelectorAll(".app-prompts-lede")) namePromptsLede(lede);
   markSeen();
-  prewake();
   navigated();
   // home: a first run a failed read put off goes on from here too
   if (onboarding.putOff()) resumeFirstRun();
+}
+
+// A chat the person picked (its row, a thread's, History's, an alert's, a
+// notice's action): opened, and a sign they mean to use their agent, so
+// their computer's start is raced (computer.js `prewake`). A chat the page
+// opens on its own (as it loads, after an archive), or a framed page asks
+// to open, is no sign.
+function pickChat(name) {
+  openChat(name);
+  prewake();
 }
 
 // A chat's frame let go (the launcher's, to load it again), its stand-in
@@ -1026,7 +1186,10 @@ function dropFrame(name) {
 // A chat's frame, made once and kept.
 function chatFrame(name, path = setupFor(name) ? "/?setup=1" : "/") {
   if (state.frames.has(name)) return;
-  const frame = frameOf(framed(name, path), titleOf(name), name);
+  // a chat the launcher just made may come before its row (`newChat`):
+  // only a row that says it is no chat (an app at `/?chat=`, a Session
+  // Archive) withholds the microphone
+  const frame = frameOf(framed(name, path), titleOf(name), name, { lends: true });
   $("frames").append(frame);
   state.frames.set(name, frame);
   standins.add(frame);
@@ -1062,22 +1225,34 @@ async function loadCard(name) {
 // none yet is asked again, waiting longer each time (2 s to a minute), and
 // the rest when the page comes back after a minute away. `only` (a set of
 // names, after a change to the list): those, and the apps still without one.
+// One whose card no shot makes (`shoots`: a members-only one of theirs) and
+// that has none is asked once while its row is the same (`cardless`, its row
+// as it was asked: only its 404 keeps it there), and again with the rest when
+// the page comes back (an upload shows then).
 const cardsLoad = { wait: 0, timer: null, at: 0 };
+const cardless = new Map();
 async function loadCards(only = null) {
   clearTimeout(cardsLoad.timer);
   cardsLoad.at = Date.now();
-  const listed = docked().map((f) => f.name);
-  for (const [name, card] of cards) if (!listed.includes(name)) { URL.revokeObjectURL(card.url); cards.delete(name); }
-  const asked = listed.filter((name) => !only || only.has(name) || !cards.has(name));
-  const got = await Promise.all(asked.map((name) => loadCard(name).catch(() => "same")));
-  if (got.includes("new")) renderApps();
-  if (got.includes("none") && cardsLoad.wait < 60_000) {
+  const listed = docked();
+  for (const [name, card] of cards) if (!listed.some((f) => f.name === name)) { URL.revokeObjectURL(card.url); cards.delete(name); }
+  const asked = listed.filter((f) => (!only || only.has(f.name) || !cards.has(f.name)) && cardless.get(f.name) !== JSON.stringify(f));
+  for (const f of asked) if (!shoots(f) && !cards.has(f.name)) cardless.set(f.name, JSON.stringify(f));
+  const got = await Promise.all(asked.map(async (f) => [f, await loadCard(f.name).catch(() => "same")]));
+  for (const [f, result] of got) if (result !== "none" && cardless.get(f.name) === JSON.stringify(f)) cardless.delete(f.name);
+  if (got.some(([, result]) => result === "new")) renderApps();
+  if (got.some(([f, result]) => result === "none" && shoots(f)) && cardsLoad.wait < 60_000) {
     cardsLoad.wait = Math.min(60_000, cardsLoad.wait ? cardsLoad.wait * 2 : 2_000);
     cardsLoad.timer = setTimeout(() => loadCards().catch(() => {}), cardsLoad.wait);
   }
 }
-addEventListener("focus", () => { if (Date.now() - cardsLoad.at > 60_000) loadCards().catch(() => {}); });
-// a pointer over an app's icon in the dock shows its card larger, above it
+addEventListener("focus", () => {
+  if (Date.now() - cardsLoad.at <= 60_000) return;
+  cardless.clear();
+  loadCards().catch(() => {});
+});
+// a pointer over an app's row in the dock shows its card larger: beside
+// the desktop where there is room, else above the row
 const peek = el("div", "card-peek");
 peek.hidden = true;
 peek.setAttribute("aria-hidden", "true");
@@ -1089,69 +1264,194 @@ function showPeek(row, name) {
   peek.firstChild.src = card.url;
   peek.hidden = false;
   const r = row.getBoundingClientRect();
-  peek.style.left = `${Math.max(8, Math.min(r.left + r.width / 2 - peek.offsetWidth / 2, innerWidth - peek.offsetWidth - 8))}px`;
-  peek.style.top = `${Math.max(8, r.top - peek.offsetHeight - 12)}px`;
+  const [w, h] = [peek.offsetWidth, peek.offsetHeight];
+  const beside = r.left - w - 12 >= 8;
+  peek.style.left = `${beside ? r.left - w - 12 : Math.max(8, Math.min(r.left + r.width / 2 - w / 2, innerWidth - w - 8))}px`;
+  peek.style.top = `${beside ? Math.max(8, Math.min(r.top + r.height / 2 - h / 2, innerHeight - h - 8)) : Math.max(8, r.top - h - 12)}px`;
 }
 const hidePeek = () => { peek.hidden = true; };
-// The desktop's dock: the person's apps (their list's, less the archived
-// and those they took off it), each its icon and title, one shared with
-// them saying their role there; then, for a seat, Add (how to ask for one:
-// `showPrompts`).
+// what a role lets them do, said under one shared with them (the Apps page's words)
+const ROLE_SAID = { public: "Can view", viewer: "Can view", editor: "Can edit" };
+// The desktop's dock: the person's apps (their list's, less the archived),
+// a row each of its icon and title, one shared with them saying their role
+// there, and its settings (the Apps page, at its row); then, for a seat,
+// Add (how to ask for one: `showPrompts`). The search at its foot hides the
+// rows whose title lacks a word of it (`findApps`); one they took off the
+// dock is drawn only while a search finds it (`offDockFound`), saying so,
+// so with no search the dock holds what it shows. Add stays, the last row,
+// under a search that found none.
 function renderApps() {
   hidePeek();
-  const rows = docked().map((f) => {
+  const rows = [...docked(), ...offDockFound()].map((f) => {
     const key = `app:${f.name}`;
     const title = titleOf(f.name);
-    const row = el("button", `dock-app${viewer.keys.includes(key) ? " open" : ""}`);
-    row.type = "button";
+    const off = f.dock === false;
+    const row = el("div", `dock-app${off ? " off-dock" : ""}${viewer.keys.includes(key) ? " open" : ""}`);
     row.dataset.key = key;
     row.dataset.role = f.role;
     row.title = own(f) ? title : `${title} (${f.role})`;
+    // as the search shows it now, so a row the same as one shown keeps
+    // that element (`patch`), its focus too
+    row.hidden = !finds(title);
+    row.classList.toggle("picked", key === picked);
+    const go = el("button", "dock-open");
+    go.type = "button";
     const art = el("span", "dock-art");
     art.append(iconOf(f.name));
-    row.append(art, el("span", "label", title));
-    row.onclick = () => { hidePeek(); openApp(f.name); };
+    const words = el("span", "dock-words");
+    words.append(el("span", "label", title));
+    const meta = [own(f) ? "" : ROLE_SAID[f.role] ?? f.role, off ? "Hidden from dock" : ""].filter(Boolean).join(" · ");
+    if (meta) words.append(el("span", "dock-meta", meta));
+    go.append(art, words);
+    const settings = el("button", "icon-button dock-settings");
+    settings.type = "button";
+    settings.title = "Settings";
+    settings.setAttribute("aria-label", `Settings for ${title}`);
+    settings.append(icon("settings"));
+    settings.onclick = (e) => { e.stopPropagation(); appSettings(f.name); };
+    row.append(go, settings);
+    // the row's, so a press anywhere on it but its settings opens it
+    row.onclick = () => openDocked(f.name);
     row.onpointerenter = (e) => { if (e.pointerType !== "touch") showPeek(row, f.name); };
     row.onpointerleave = hidePeek;
     return row;
   });
-  const empty = !rows.length;
   if (!state.guest) {
-    const add = el("button", "dock-app dock-add");
-    add.type = "button";
+    const add = el("div", "dock-app dock-add");
     add.id = "add-app";
-    add.dataset.key = "prompts";
     add.title = "Ask for an app";
+    add.dataset.key = "prompts";
+    add.classList.toggle("picked", picked === "prompts");
+    const go = el("button", "dock-open");
+    go.type = "button";
     const art = el("span", "dock-art");
     art.replaceChildren(icon("plus"));
-    add.append(art, el("span", "label", "Add"));
-    add.onclick = () => { hidePeek(); showPrompts(); leaveSidebar(); };
+    const words = el("span", "dock-words");
+    words.append(el("span", "label", "Add an app"));
+    go.append(art, words);
+    add.append(go);
+    add.onclick = () => { hidePeek(); closeFind(); showPrompts(); leaveSidebar(); };
     rows.push(add);
   }
   patch($("apps"), rows);
-  $("apps").parentElement.hidden = !rows.length;
-  renderDesktopEmpty(empty);
+  // its search stays while they have any app, one off the dock too (a
+  // guest's alone, with no Add, is found only by it)
+  $("desktop-dock").hidden = !rows.length && !shown(apps()).length;
+  findApps();
 }
-// A desktop with no apps says what lands there. A seat's also offers the
-// hand of ways to ask their agent for one (`promptHand`), each put in
-// their chat's composer as the dock's Add's are: the agent the open chat's
-// prompt goes to (`askedAgent`), drawn again as another chat opens, its
-// name following renames (`named`).
-function renderDesktopEmpty(empty = state.desktopEmpty) {
-  state.desktopEmpty = empty;
-  const box = $("desktop-empty");
-  const asked = askedAgent();
-  const asks = empty && !state.guest && !!asked?.identity;
-  const sig = JSON.stringify([empty, state.guest, asks && asked.fragment]);
-  box.hidden = !empty;
-  if (box.dataset.sig === sig) return;
-  box.dataset.sig = sig;
-  box.replaceChildren();
-  if (!empty) return;
-  box.append(el("p", "desktop-empty-title", state.guest ? "Apps shared with you land here" : "Your apps land here"));
-  if (!asks) return;
-  box.append(named(el("p", "desktop-empty-text"), asked.fragment, (who) => `Ask ${who} for one:`));
-  box.append(...promptHand("desktop-suggestions", "desktop-suggestion"));
+// ---- the dock's search: its words, each in a row's title, any case and
+// accent; Enter opens the row picked (the first app shown, or a row Up and
+// Down moved to: none, with no app found); Escape empties it, then leaves it. With windows open, the
+// list shows over them while it is in use (`finding`): from a press or
+// focus on the field until an app opens, Escape, or a press or focus
+// elsewhere (a window's frame) ----
+const fold = (s) => s.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase();
+const findQuery = () => $("apps-find").value.trim();
+const finds = (title, q = findQuery()) => fold(q).split(/\s+/).filter(Boolean).every((w) => fold(title).includes(w));
+// the apps they took off the dock that a search finds: none with no search
+const offDockFound = (q = findQuery()) => (q ? shown(apps()).filter((f) => f.dock === false && finds(titleOf(f.name), q)) : []);
+let picked = null;
+function findApps() {
+  const q = findQuery();
+  // the apps off the dock it finds drawn, and no other (renderApps draws
+  // them, then asks here again)
+  const drawn = [...$("apps").querySelectorAll(":scope > .off-dock")].map((row) => row.dataset.key);
+  if (JSON.stringify(drawn) !== JSON.stringify(offDockFound(q).map((f) => `app:${f.name}`))) return renderApps();
+  const rows = [...$("apps").children];
+  for (const row of rows) if (row.id !== "add-app") row.hidden = !finds(row.querySelector(".label").textContent, q);
+  const shown = rows.filter((row) => !row.hidden);
+  const found = shown.filter((row) => row.id !== "add-app");
+  // a search picks its first app, Up and Down another row
+  if (!shown.some((row) => row.dataset.key === picked)) picked = q ? found[0]?.dataset.key ?? null : null;
+  for (const row of rows) row.classList.toggle("picked", row.dataset.key === picked);
+  const none = $("apps-none");
+  none.textContent = q && !found.length ? `No apps match “${q}”.` : "";
+  none.hidden = !none.textContent;
+  $("apps-find-clear").hidden = !$("apps-find").value;
+}
+function finding(on) {
+  $("desktop-dock").classList.toggle("finding", on);
+  fitFind();
+}
+// The list over the windows fits in the desktop above the search, however
+// short it is (a phone's keyboard up), its rows scrolling in that room.
+function fitFind() {
+  const dock = $("desktop-dock");
+  if (!dock.classList.contains("finding")) return;
+  const room = dock.getBoundingClientRect().top - $("viewer").getBoundingClientRect().top - 16;
+  dock.style.setProperty("--find-room", `${Math.max(0, Math.round(room))}px`);
+}
+function closeFind() {
+  const input = $("apps-find");
+  if (input.value) {
+    input.value = "";
+    findApps();
+  }
+  finding(false);
+  if (document.activeElement === input) input.blur();
+}
+function openDocked(name) {
+  hidePeek();
+  closeFind();
+  openApp(name);
+}
+// an app's settings: its row on the Apps page (a brain's, on Brains),
+// opened to its icon, name and dock
+function appSettings(name) {
+  hidePeek();
+  closeFind();
+  if (layout.narrow) layout.hide("right");
+  openShelf(shelfOf(byName(name) ?? {}) === "brains" ? "Brains" : "Apps", true, name);
+}
+{
+  const input = $("apps-find");
+  // a new search picks its first app again
+  input.oninput = () => { picked = null; finding(true); findApps(); };
+  input.onfocus = () => finding(true);
+  input.onpointerdown = () => finding(true);
+  input.onkeydown = (e) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      if (input.value) {
+        input.value = "";
+        findApps();
+      } else closeFind();
+    } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      finding(true);
+      const shown = [...$("apps").children].filter((row) => !row.hidden);
+      if (!shown.length) return;
+      const i = shown.findIndex((row) => row.dataset.key === picked);
+      const next = i < 0 ? (e.key === "ArrowDown" ? 0 : shown.length - 1) : (i + (e.key === "ArrowDown" ? 1 : -1) + shown.length) % shown.length;
+      picked = shown[next].dataset.key;
+      findApps();
+      shown[next].scrollIntoView({ block: "nearest" });
+    }
+  };
+  $("apps-find-form").onsubmit = (e) => {
+    e.preventDefault();
+    [...$("apps").children].find((row) => !row.hidden && row.dataset.key === picked)?.click();
+  };
+  $("apps-find-clear").onclick = () => {
+    input.value = "";
+    findApps();
+    input.focus();
+  };
+  addEventListener("pointerdown", (e) => { if (!$("desktop-dock").contains(e.target)) finding(false); }, true);
+  // focus gone into a window's frame, or out of the page
+  addEventListener("blur", () => finding(false));
+  // Escape on a row leaves the search as on its field; focus moved out of
+  // the dock (Tab, Shift+Tab) closes its list
+  $("desktop-dock").addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || e.target === input || !$("desktop-dock").classList.contains("finding")) return;
+    e.preventDefault();
+    e.stopPropagation();
+    closeFind();
+  });
+  $("desktop-dock").addEventListener("focusout", (e) => { if (e.relatedTarget && !$("desktop-dock").contains(e.relatedTarget)) finding(false); });
+  addEventListener("resize", fitFind);
+  visualViewport?.addEventListener("resize", fitFind);
 }
 // An app's window, at `path` (a link's, from a chat). One its row has not
 // reached yet (an agent's app, just made) opens all the same, by its name:
@@ -1161,8 +1461,9 @@ function openApp(name, path = "/") {
   const f = byName(name);
   const shown = document.querySelector(`#stack .pane[data-key="${CSS.escape(`app:${name}`)}"] iframe`);
   if (shown && path !== "/") go(shown, framed(name, path));
-  const frame = named(frameOf(framed(name, path), titleOf(name), name), name, (t) => t, "aria-label");
+  const frame = named(frameOf(framed(name, path), titleOf(name), name, { lends: true }), name, (t) => t, "aria-label");
   const status = el("span", "pane-sharing");
+  status.dataset.fragment = name;
   if (f) status.append(...badges(f));
   show({
     key: `app:${name}`, title: titleOf(name), subtitle: !f || own(f) ? undefined : f.role, icon: iconOf(name), body: frame, status,
@@ -1205,6 +1506,7 @@ function windowActions(name, frame, path, files) {
         // someone else's: who else is in it, and leaving it
         ...(f && !own(f) ? [shareItem(name)] : []),
         ...(f && (own(f) || f.role === "editor") ? [{ icon: "image", text: "Icon…", onClick: () => openIconSheet(iconHelpers, name, titleOf(name), byName(name)) }] : []),
+        ...micItem(name),
         ...(f ? [archiveItem(name)] : []),
       ]),
     },
@@ -1213,6 +1515,22 @@ function windowActions(name, frame, path, files) {
 
 // the icon sheet's (app-icon.js): the list again, which takes a new icon to the dock
 const iconHelpers = { api, reload: () => load() };
+
+// the microphone lent by the person's yes: shown only while it is, the
+// item takes it back (one yes for every release chat, so a chat's says so)
+function micItem(name) {
+  const f = byName(name);
+  if (!f?.microphone) return [];
+  return [{ icon: "mic", text: f.chatRelease ? "Turn off microphone (all chats)" : "Turn off microphone", onClick: () => setMicrophone(name, false) }];
+}
+async function setMicrophone(name, microphone) {
+  try {
+    await api("PUT", `/api/fragments/${seg(name)}/microphone`, { microphone });
+    await load();
+  } catch (e) {
+    notice("The microphone was not turned off", e.message);
+  }
+}
 
 // ---- archiving: the person's own view (their list's row), not the fragment's ----
 // Pinned, a chat heads its section of the sidebar (Paul, 2026-10-31), and
@@ -1230,6 +1548,75 @@ async function setPinned(name, pinned) {
     notice(pinned ? "It was not pinned" : "It was not unpinned", e.message);
   }
 }
+// ---- deleting a chat (FIN-722): the owner's `DELETE /api/f/{name}`, gone
+// for everyone in it. Offered on a chat of theirs alone, never one someone
+// shared with them, nor one an agent of theirs needs: its own chat
+// (`agentsOwnChat`), a connector's (`connectorLabel`'s, its door's:
+// Settings removes it), or any chat with reach (its row's `sharing.reach`:
+// it holds a key or is bound as a door, whatever its label; the Apps page
+// and Settings manage those), nor an agents' pair chat (`threads.isPair`,
+// which the list never shows). An agent's home is one of those (connections.js
+// `homeChatOf`), so this is known from the list alone, before any door is
+// read. Asked once more in the shell's dialog, which names it, and asked
+// again as it is confirmed. ----
+const DOOR_CHAT = new RegExp(`-(?:${[TELEGRAM.door, SIMPLEX.door].join("|")})(?:-\\d+)?$`);
+function deleteItems(name) {
+  const f = byName(name);
+  if (!f || f.kind !== "chat" || !own(f) || f.sharing?.reach === true || DOOR_CHAT.test(labelOf(name)) || threads.isPair(f)) return [];
+  if (state.fragments.some((a) => a.kind === "agent" && own(a) && agentsOwnChat(a.name)?.name === name)) return [];
+  return [{ icon: "trash", text: "Delete…", onClick: () => askDelete(name) }];
+}
+const deleteDialog = $("delete-chat-dialog");
+// the chat whose delete is on its way: until it answers, the dialog stays
+let deleting = null;
+function askDelete(name) {
+  if (deleting) return;
+  deleteDialog.dataset.fragment = name;
+  named($("delete-chat-title"), name, (t) => `Delete ${t}?`);
+  $("delete-chat-error").hidden = true;
+  $("delete-chat-go").textContent = "Delete";
+  deleteDialog.showModal();
+  $("delete-chat-cancel").focus();
+}
+$("delete-chat-cancel").onclick = () => { if (!deleting) deleteDialog.close(); };
+deleteDialog.addEventListener("cancel", (e) => { if (deleting) e.preventDefault(); });
+$("delete-chat-form").onsubmit = async (e) => {
+  e.preventDefault();
+  const name = deleteDialog.dataset.fragment;
+  if (!name || deleting) return;
+  if (!deleteItems(name).length) return deleteDialog.close();
+  deleting = name;
+  for (const id of ["delete-chat-go", "delete-chat-cancel"]) $(id).disabled = true;
+  $("delete-chat-go").textContent = "Deleting…";
+  $("delete-chat-error").hidden = true;
+  try {
+    await api("DELETE", `/api/f/${seg(name)}`);
+  } catch (err) {
+    $("delete-chat-error").textContent = err.message;
+    $("delete-chat-error").hidden = false;
+    $("delete-chat-go").textContent = "Delete";
+    return;
+  } finally {
+    deleting = null;
+    for (const id of ["delete-chat-go", "delete-chat-cancel"]) $(id).disabled = false;
+  }
+  deleteDialog.close();
+  // the open chat, deleted, gives its place to another the list shows: the
+  // newest shown, else the newest archived one; never an agents' pair chat,
+  // which has no row
+  const others = chats().filter((f) => f.name !== name && !threads.isPair(f));
+  const newest = (list) => [...list].sort(newestChat)[0];
+  const next = (newest(shown(others)) ?? newest(others))?.name ?? null;
+  if (state.current === name) {
+    if (next && !state.page) openChat(next);
+    else {
+      state.current = next;
+      store.set(CURRENT, next);
+    }
+  }
+  dropFrame(name);
+  await load().catch(() => {});
+};
 function archiveItem(name) {
   const archived = !!byName(name)?.archived;
   return { icon: "archive", text: archived ? "Unarchive" : "Archive", onClick: () => setArchived(name, !archived) };
@@ -1282,6 +1669,7 @@ addEventListener("message", async (e) => {
   if (e.origin !== origin || from.contentWindow !== e.source) return;
   const name = fragmentAt(url, sender, origin);
   if (!name) return;
+  // a page's ask, which it may send on its own: no sign of the person's
   if (isChat(name)) openChat(name);
   else openApp(name, `${url.pathname}${url.search}${url.hash}`);
 });
@@ -1303,7 +1691,7 @@ function openPage(href) {
   const name = url.origin.startsWith(before) && url.origin.endsWith(after) ? url.origin.slice(before.length, url.origin.length - after.length) : null;
   if (!name || !FRAGMENT_NAME.test(name)) return location.assign(url.href);
   if (!byName(name)) return;
-  if (isChat(name)) openChat(name);
+  if (isChat(name)) pickChat(name);
   else openApp(name, `${url.pathname}${url.search}${url.hash}`);
 }
 // A fragment's name, when `url` is a page of one on this deployment: its
@@ -1410,20 +1798,34 @@ function nameScreen(frame) {
   } catch {}
 }
 
-const { pressSetup, openSetup } = createConnectorSetup({ el, named, frameOf });
-const { simplexSection, refreshSimplex, nameSimplex } = createSimplex({
-  api, el, section, actionLine, named, seg, computer: () => state.computer, getSeat: () => state.seat,
-  titleOf, frameOf, pressSetup, openSetup, simplexChatOf, openChat, notice, setHome,
+// The person at the shell, told to the agents' screens on view, so one
+// beside what they work in keeps streaming (screen-active.js): a key, a
+// press, the pointer or a touch while the page is in sight.
+const screensActive = screenActive({
+  now: () => Date.now(),
+  frames: () => [...document.querySelectorAll("iframe[data-screen]")].filter((f) => f.checkVisibility()),
+  tell: (frame) => frame.contentWindow?.postMessage({ fragment: KIND.screen, agent: frame.dataset.screen, active: true }, new URL(frame.dataset.src).origin),
 });
-const { telegramSection, refreshTelegram, readTelegram } = createTelegram({
+for (const type of ["pointerdown", "pointermove", "keydown", "wheel", "touchstart"]) addEventListener(type, () => document.hidden || screensActive(), { capture: true, passive: true });
+
+const { pressSetup, openSetup } = createConnectorSetup({ el, named, frameOf });
+// an agent's SimpleX on its computer, where its computer keeps it, as a row
+// of Settings' SimpleX (`computerRow`); the connectors' sections, each
+// agent's Telegram and SimpleX
+const { computerRow, computerKey, nameSimplex } = createSimplex({
+  api, el, actionLine, named, seg, computer: () => state.computer,
+  titleOf, frameOf, pressSetup, openSetup, simplexChatOf, openChat, notice, setHome, markOffer, refresh: () => refreshConnectors(),
+});
+const { telegramSection, simplexSection, refreshConnectors, readConnectors } = createConnectors({
   api, el, section, actionLine, named, seg, computer: () => state.computer, fragments: () => state.fragments, listed: () => !reads.listFailed, own,
-  connectorLabel, markOffer, framed, pressSetup, openSetup, openChat, notice, load,
+  connectorLabel, markOffer, framed, frameOf, originAt, pressSetup, openSetup, openChat, notice, load, titleOf, computerRow, computerKey,
+  doorsRead: () => (forgetDoors(), renderChats()),
 });
 // Their seat as an action answered it (Billing's sleep choice, #609's
-// review): what Settings' SimpleX says follows it at once.
+// review): Settings' SimpleX follows it at once.
 function seatIs(seat) {
   state.seat = seat;
-  refreshSimplex();
+  refreshConnectors();
 }
 
 // ---- making the agent: its fragment, its computer, its chat (decision 10, 16) ----
@@ -1492,6 +1894,7 @@ function showMaking(identity, name, by) {
   leaveApps();
   leaveHistory();
   leaveSchedules();
+  leaveSkills();
   leaveMove();
   $("frames").hidden = false;
   for (const frame of state.frames.values()) {
@@ -1546,14 +1949,15 @@ function stepMaking(event) {
 // The view a chat being made was started from, back in its place, its
 // address with it (in place of the chat's `/` it was given)
 function restoreView({ page, current }) {
-  const path = { Settings: SETTINGS, Apps: APPS, Brains: BRAINS, History: HISTORY, Schedules: SCHEDULES, Move: MOVE }[page] ?? "/";
+  const path = { Settings: SETTINGS, Apps: APPS, Brains: BRAINS, History: HISTORY, Schedules: SCHEDULES, Skills: SKILLS, Upgrade: MOVE }[page] ?? "/";
   if (location.pathname !== path) history.replaceState(null, "", path);
   if (page === "Settings") openSettings(false).catch((e) => notice("Settings did not open", e.message));
   else if (page === "Apps") openApps(false);
   else if (page === "Brains") openBrains(false);
   else if (page === "History") openHistory(false);
   else if (page === "Schedules") openSchedules(false);
-  else if (page === "Move") openMove(false);
+  else if (page === "Skills") openSkills(false);
+  else if (page === "Upgrade") openMove(false);
   else if (byName(current)) openChat(current, false);
   else {
     renderHeading();
@@ -1635,9 +2039,8 @@ async function titleFromFirst(name) {
     if (!said) return asks.letGo(title);
     const words = said.trim().split("\n").find((l) => l.trim()).replace(/\s+/g, " ").trim();
     const titled = [...words].length > TITLE_MAX_CHARS ? `${[...words].slice(0, TITLE_MAX_CHARS - 1).join("").trimEnd()}…` : words;
-    const manifest = await api("GET", `/api/f/${seg(name)}/manifest`);
-    if (manifest.meta?.title !== UNTITLED) return;
-    await retitle(name, titled, "its title, from its first message");
+    // only while it is still untitled: a rename meanwhile keeps its name (409)
+    await retitle(name, titled, UNTITLED);
   } catch {
     asks.letGo(title);
   }
@@ -1689,20 +2092,84 @@ function rollPrompts() {
     dealTo(list);
   }
 }
-const promptsLede = (who) => `${who} makes an app from a message. Say who it's for and what it does: start from one of these, make it yours, then send it.`;
-// The Add window's first line names the agent its prompts ask
+const promptsLede = (who) => `Describe the app you want: who it's for and what it does. ${who} builds it in a new chat.`;
+// The Add window's first line names the agent its words and prompts ask
 // (`askedAgent`), named again as another chat opens.
 function namePromptsLede(node) {
   const asked = askedAgent();
+  // which agent it names, for the words sent from its window (`askForApp`)
+  node.dataset.agent = asked?.fragment ?? "";
   if (asked) named(node, asked.fragment, promptsLede);
   else node.textContent = promptsLede("Your agent");
   return node;
 }
+// The Add window (Paul, 2026-12-01: asking for an app of their own was not
+// obvious): their words first, sent to the agent it names as the
+// launcher's Enter sends them (launcher.js `send`), then the ways to ask
+// (`promptHand`), each put in their chat's composer to make theirs.
 function showPrompts() {
   const box = el("div", "app-prompts");
-  box.append(namePromptsLede(el("p", "app-prompts-lede")));
+  const lede = namePromptsLede(el("p", "app-prompts-lede"));
+  box.append(lede, askForm(lede));
+  box.append(el("p", "app-prompts-or", "Or start from one of these:"));
   box.append(...promptHand("app-prompt-list", "app-prompt"));
   show({ key: "prompts", title: "Ask for an app", icon: paneIcon("plus"), body: box, persist: false });
+  // a keyboard's at once; a phone's keyboard waits for a tap
+  if (!layout.narrow) box.querySelector("textarea").focus({ preventScroll: true });
+}
+// The words, Enter to send (Shift+Enter a new line), and the send; sent,
+// the field empties, so the window shown again holds nothing to send twice.
+function askForm(lede) {
+  const form = el("form", "app-ask");
+  const words = el("textarea", "app-ask-words");
+  words.rows = 2;
+  words.maxLength = 4000;
+  words.placeholder = "Describe the app you want…";
+  words.setAttribute("aria-label", "Describe the app you want");
+  words.setAttribute("enterkeyhint", "send");
+  const send = el("button", "icon-button search-send app-ask-send");
+  send.type = "submit";
+  send.disabled = true;
+  send.title = "Ask for it";
+  send.setAttribute("aria-label", "Ask for it");
+  const bead = el("span", "bead");
+  bead.append(icon("send"));
+  send.append(bead);
+  words.oninput = () => { send.disabled = !words.value.trim(); };
+  words.onkeydown = (e) => {
+    if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
+    e.preventDefault();
+    form.requestSubmit();
+  };
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    const text = words.value.trim();
+    if (!text || !askForApp(text, lede)) return;
+    words.value = "";
+    send.disabled = true;
+  };
+  form.append(words, send);
+  return form;
+}
+// Their words to the agent the window names (`lede`): the window closes
+// (on a phone, the desktop's sheet too) and the chat shows. One that no
+// longer names the agent they would go to (an agent removed meanwhile) is
+// named again, and nothing is sent. Whether they were sent.
+function askForApp(text, lede) {
+  const asked = askedAgent();
+  if ((asked?.fragment ?? "") !== lede.dataset.agent) {
+    namePromptsLede(lede);
+    return false;
+  }
+  const sent = asked ? launcher.send(text, asked.identity) : "none";
+  if (sent === "none") notice("No agent yet", "Ask for an app once your agent is in your chat.");
+  if (sent !== "sent") return false;
+  viewer.close("prompts");
+  if (layout.narrow) {
+    layout.hide("right");
+    layout.hide("left");
+  }
+  return true;
 }
 // The chat a prompt goes to: the open one when it is the person's own;
 // else their agent's newest, or a new chat with it (`newChat`).
@@ -1746,11 +2213,11 @@ function composeIn(name, text) {
 }
 
 // The same display-name editor for chats, agents and Apps.
-const { retitle, rename } = createTitles({ $, api, seg, byName, titleOf, reload: () => load(), heard: (r) => heard(r), ApiError });
+const { retitle, rename } = createTitles({ $, api, seg, byName, titleOf, reload: () => load() });
 
 // ---- the launcher (launcher.js): one input for starting a chat or finding one again ----
 const launcher = createLauncher({
-  $, el, api, seg, state, byName, isChat, titleOf, chatTitle, mark, iconOf, primaryAgent, newChatAgent, agentsOwnChat, UNTITLED,
+  $, el, api, seg, state, byName, isChat, titleOf, chatTitle, mark, faceOf, iconOf, primaryAgent, newChatAgent, agentsOwnChat, UNTITLED,
   openChat, openApp, chatFrame, composeIn, newChat, leaveSidebar, closeMenu, notice, prewake: () => prewake(), originOf, offers,
   views: () => asks.now("view").n,
   busy: (name) => refresh.isBusy(state.frames.get(name)),
@@ -1779,8 +2246,7 @@ function computerIs(v) {
   renderComputer();
   renderChats();
   rosterChanged();
-  refreshSimplex();
-  refreshTelegram();
+  refreshConnectors();
 }
 
 // ---- where the page is: `/` its chats, `/settings` its settings, `/apps`
@@ -1793,6 +2259,7 @@ const APPS = "/apps";
 const BRAINS = "/brains";
 const HISTORY = "/history";
 const SCHEDULES = "/schedules";
+const SKILLS = "/skills";
 const WELCOME = "/welcome";
 const MOVE = "/move";
 function at(path) {
@@ -1805,6 +2272,7 @@ addEventListener("popstate", () => {
   else if (shown && location.pathname === BRAINS) openBrains(false);
   else if (shown && location.pathname === HISTORY) openHistory(false);
   else if (shown && location.pathname === SCHEDULES) openSchedules(false);
+  else if (shown && location.pathname === SKILLS) openSkills(false);
   else if (shown && location.pathname === MOVE) openMove(false);
   else if (shown && location.pathname === "/" && byName(state.current)) openChat(state.current, false);
   else startOrWait();
@@ -1816,6 +2284,7 @@ addEventListener("popstate", () => {
 // page one shelf of the same module ----
 const shelfHelpers = {
   api,
+  sharedWord,
   asks,
   el,
   icon,
@@ -1835,7 +2304,8 @@ const shelves = {
   Apps: { path: APPS, section: $("apps-page"), page: createAppsPage($("apps-page"), shelfHelpers, "apps") },
   Brains: { path: BRAINS, section: $("brains-page"), page: createAppsPage($("brains-page"), shelfHelpers, "brains") },
 };
-function openShelf(which, push = true) {
+// `focus`: an app's name, its row shown and opened (the dock's settings)
+function openShelf(which, push = true, focus = null) {
   const shelf = shelves[which];
   if (push) at(shelf.path);
   if (state.page !== which) newView();
@@ -1847,12 +2317,13 @@ function openShelf(which, push = true) {
   leaveApps(which);
   leaveHistory();
   leaveSchedules();
+  leaveSkills();
   leaveMove();
   shelf.section.hidden = false;
   renderHeading();
   renderChats();
   leaveSidebar();
-  shelf.page.open().catch((e) => notice(`${which} did not open`, e.message));
+  shelf.page.open(focus).catch((e) => notice(`${which} did not open`, e.message));
 }
 function openApps(push = true) { openShelf("Apps", push); }
 function openBrains(push = true) { openShelf("Brains", push); }
@@ -1875,7 +2346,7 @@ const historyPage = createHistoryPage($("history-page"), {
   agentsOf, agents: () => state.agents, titleOf,
   archive: { name: () => sessionArchive.archive(), entries: () => sessionArchive.entries(), openSession: (key) => sessionArchive.openSession(key), search: (q) => sessionArchive.search(q) },
   continueControl: (source) => continuing.continueControl(source),
-  openChat, leaveSidebar,
+  openChat: pickChat, leaveSidebar,
 });
 function openHistory(push = true) {
   if (push) at(HISTORY);
@@ -1887,6 +2358,7 @@ function openHistory(push = true) {
   $("settings-page").hidden = true;
   leaveApps();
   leaveSchedules();
+  leaveSkills();
   leaveMove();
   $("history-page").hidden = false;
   renderHeading();
@@ -1917,6 +2389,7 @@ function openSchedules(push = true) {
   leaveApps();
   leaveHistory();
   leaveMove();
+  leaveSkills();
   $("schedules-page").hidden = false;
   renderHeading();
   renderChats();
@@ -1930,12 +2403,53 @@ function leaveSchedules() {
 }
 $("schedules-link").onclick = () => openSchedules();
 
+// ---- the Skills page (skills-page.js): what their agents know, and the
+// optional skills they switch on, in the work area as Schedules is;
+// reached from Settings' Skills ----
+// a file's text, as `api` reads JSON: a SKILL.md
+async function fileText(name, path) {
+  const r = await fetch(`/api/f/${seg(name)}/file?path=${encodeURIComponent(path)}`, { headers: { "x-fragment-shell": "1" }, credentials: "same-origin" });
+  if (!r.ok) throw new ApiError(r.status, null, r.statusText);
+  return r.text();
+}
+// a file of the release the shell publishes (`/__shell/<file>`), as JSON
+async function releaseJson(file) {
+  const r = await fetch(`/__shell/${file}`, { credentials: "same-origin" });
+  if (!r.ok) throw new ApiError(r.status, null, r.statusText);
+  return r.json();
+}
+const skillsPage = createSkillsPage($("skills-page"), { api, el, seg, skillsFragment: () => skillsFragment(), text: fileText, releaseJson, openApp, openFiles });
+function openSkills(push = true) {
+  if (push) at(SKILLS);
+  if (state.page !== "Skills") newView();
+  hideNotice();
+  state.page = "Skills";
+  $("layout").classList.add("settings-view");
+  $("frames").hidden = true;
+  $("settings-page").hidden = true;
+  leaveApps();
+  leaveHistory();
+  leaveSchedules();
+  leaveMove();
+  $("skills-page").hidden = false;
+  renderHeading();
+  renderChats();
+  leaveSidebar();
+  skillsPage.open();
+}
+// a chat, settings, apps, History or Schedules in its place
+function leaveSkills() {
+  $("skills-page").hidden = true;
+  skillsPage.close();
+}
+
 // ---- the move's page (move-page.js, FIN-463): a person's old
 // finite.computer agents, which to bring over, and where each move is, in
 // the work area as the Apps page is; reached from its offer's Yes ----
 const movePage = createMovePage($("move-page"), {
-  api, el, setGuest, reload: () => load(),
+  api, el, setGuest, named, reload: () => load(),
   addAgent: (spec) => onboarding.addAgent(spec),
+  hello: (made, from) => onboarding.moveHello(made, from),
   ownAgents: () => state.fragments.filter((f) => f.kind === "agent" && own(f)).map((f) => f.name),
   identityOf: (fragment) => [...state.agents.values()].find((a) => a.fragment === fragment)?.identity ?? null,
   chatOf: (identity) => {
@@ -1946,15 +2460,17 @@ const movePage = createMovePage($("move-page"), {
 });
 function openMove(push = true) {
   if (push) at(MOVE);
-  if (state.page !== "Move") newView();
+  if (state.page !== "Upgrade") newView();
   hideNotice();
-  state.page = "Move";
+  // its name, the page's title: the move is the agent's upgrade
+  state.page = "Upgrade";
   $("layout").classList.add("settings-view");
   $("frames").hidden = true;
   $("settings-page").hidden = true;
   leaveApps();
   leaveHistory();
   leaveSchedules();
+  leaveSkills();
   $("move-page").hidden = false;
   renderComputer();
   renderHeading();
@@ -1972,7 +2488,7 @@ function leaveMove() {
 }
 
 const settings = createSettings({
-  api, $, seg, asks,
+  api, $, asks,
   account: { person: () => state.me, setPerson: (p) => { state.me = p; }, isGuest: () => state.guest, setGuest,
     setSeat: (seat) => { state.seat = seat; }, support: () => state.support, seatIs,
     switchForm: (...args) => switchForm(...args), noSeatSaid: () => noSeatSaid() },
@@ -1985,14 +2501,16 @@ const settings = createSettings({
       leaveApps();
       leaveHistory();
       leaveSchedules();
+      leaveSkills();
       leaveMove();
     },
     entered: () => { renderHeading(); renderChats(); leaveSidebar(); } },
   notices: { hideNotice, noticeCurrent: (gen) => asks.current(gen), notice },
-  sections: { computerSection, connectionsSection: (...args) => connectionsSection(...args), simplexSection, telegramSection, readTelegram },
+  sections: { computerSection, connectionsSection: (...args) => connectionsSection(...args), simplexSection, telegramSection, readConnectors },
   agents: { getComputer: () => state.computer, getAgents: () => state.agents, faceControls, agentSettings, addAgentForm, renderAgentFaces, paintHomes },
   releaseInfo: () => ({ mine: release.mine, deployed: DEPLOYED }),
-  allFragments: () => state.fragments, own, freeLabel, load, named, openApp, openFiles, markOffer,
+  allFragments: () => state.fragments, own, freeLabel, load, named, openApp, openFiles, openSkills: () => openSkills(), markOffer,
+  theme: { themes: THEMES, choice: themeChoice, choose: chooseTheme },
 });
 function openSettings(push = true, failed = null) { return settings.openSettings(push, failed); }
 function reopenSettings(failed = null) { return settings.reopenSettings(failed); }
@@ -2068,6 +2586,12 @@ async function load(changed = false) {
   const list = listRead.value, computers = computerRead.value;
   const before = new Map(state.fragments.map((f) => [f.name, JSON.stringify(f)]));
   if (list) state.fragments = list.fragments ?? [];
+  if (list) relend();
+  // each open window's word, as its row says now (a share made since)
+  if (list) for (const s of document.querySelectorAll(".pane-sharing[data-fragment]")) {
+    const f = byName(s.dataset.fragment);
+    s.replaceChildren(...(f ? badges(f) : []));
+  }
   // what a message of theirs may carry (the launcher's files): the platform's
   if (list) state.limits = list.limits ?? null;
   // a chat being made, made, opens once the list has it (making.js `listed`)
@@ -2099,8 +2623,7 @@ async function load(changed = false) {
   rosterChanged();
   // Settings shown: their Agents drawn again in place, an agent come or gone
   settingsAgentsChanged();
-  refreshSimplex();
-  refreshTelegram();
+  refreshConnectors();
   markSeen();
   launcher.agentsRead();
   renderAgentFaces();
@@ -2227,7 +2750,7 @@ async function start(open) {
   // of theirs (not the deployment's plan) may reach their ledger a moment
   // after it is given: its first run waits for it (`seatFirst`)
   // settings or the Apps page, as the address asks
-  const settings = !open && [SETTINGS, APPS, BRAINS, HISTORY, SCHEDULES, MOVE].includes(location.pathname);
+  const settings = !open && [SETTINGS, APPS, BRAINS, HISTORY, SCHEDULES, SKILLS, MOVE].includes(location.pathname);
   if (!open && !settings && await owesFirstAgent()) return creatingAgent(mine?.seat ? {} : null);
   if (!state.fragments.length && !state.notices.length && !open && !settings && state.guest) return welcome();
   showLayout();
@@ -2236,8 +2759,13 @@ async function start(open) {
   else if (settings && location.pathname === BRAINS) openBrains(false);
   else if (settings && location.pathname === HISTORY) openHistory(false);
   else if (settings && location.pathname === SCHEDULES) openSchedules(false);
+  else if (settings && location.pathname === SKILLS) openSkills(false);
   else if (settings && location.pathname === MOVE) openMove(false);
   else if (settings) await openSettings(false);
+  // a chat an alert's click opened with no shell open (`?chat=`) too:
+  // `?chat=` is an address any page may send its tab to, so its load is
+  // no sign. An alert comes as its agent replies, so its computer is
+  // awake then, and for the idle wait after (computer.js `prewake`).
   else if (pick) openChat(pick);
   else if (state.guest) guestHome(mine.offer);
   else notice("No chats yet", "Make an agent to start.");
@@ -2247,7 +2775,6 @@ async function start(open) {
   // where it is answered, shows over the page
   // after a reload for a new release, its windows where they were
   reopenWindows(settings);
-  prewake();
 }
 
 // ---- a guest (`GET /api/seat`'s `guest`: no seat, and no plan of their

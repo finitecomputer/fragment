@@ -17,7 +17,9 @@
 //!                    the text tiers on a deployment's own models, without
 //!                    the image (docs/self-host.md, seam 3)
 //!                    --runtime celld runs it on `celld dev` (CELLD_BIN;
-//!                    docs/self-host.md, seam 1): no computers, no cards,
+//!                    docs/self-host.md, seam 1): no cards, computers only
+//!                    on this machine's krun engine
+//!                    (CELLD_CONTAINER_ENGINE=krun:<socket>; seam 2),
 //!                    the secrets bound as on wrangler and read by celld
 //!                    from OpenBao on :8802, its audit log on, or with
 //!                    FRAGMENT_SECRETS_BACKEND=vars from its node's file
@@ -51,6 +53,12 @@
 //!                    crates/proto makes and its lock breaks nothing
 //!                    master's holds (xtask/src/wire/), then host tests and
 //!                    clippy, warnings denied
+//!   audit            every Cargo.lock and package-lock.json against the
+//!                    advisory databases: cargo-deny (RustSec) with each
+//!                    workspace's deny.toml, npm audit on the pinned Node,
+//!                    each ignore with its reason (xtask/src/audit.rs,
+//!                    docs/security/dependency-scanning.md); CI's audit.yml
+//!                    runs it, never `check`
 //!   schema-lock      appends the Durable Objects' new schema steps to
 //!                    crates/core/migrations/schema.lock, refusing to change
 //!                    or drop a locked one (crates/core/src/migrate.rs)
@@ -58,6 +66,10 @@
 //!                    (docs/wire) and its lock (crates/proto/wire.lock) from
 //!                    crates/proto, then says what it breaks of master's
 //!                    (xtask/src/wire/)
+//!   skills-catalog
+//!                    writes cell/shell/optional-skills-hermes.json, the Hermes
+//!                    optional skills a person can switch on, read from the
+//!                    pinned Hermes image (xtask/src/skills_catalog.rs)
 //!   secret set <name> --config <file> [--from-file <path>]
 //!   secret gen <name> --config <file>
 //!   secret list --config <file>
@@ -66,27 +78,34 @@
 //!                    input, or a file once), make a host secret, or list names
 //!                    and times; --local <state dir> for wrangler's local store
 //!                    instead (xtask/src/secret.rs)
-//!   deploy --config <file> [--branch <name>] [--pinned-only] [--preview-image-digest <sha256:…>]
+//!   deploy --config <file> [--branch <name>] [--pinned-only] [--preview-image <image>=<sha256:…>]…
 //!                    build and deploy to Cloudflare from a deployment's config
 //!                    (deploy/example.jsonc), once its secrets are all in the
 //!                    store: a branch gets a complete copy of its own at
 //!                    <branch>.<zone> (xtask/src/deploy.rs); --pinned-only
 //!                    (CI's) refuses a config that builds a computer image
 //!                    rather than keeping it at its digest
-//!                    --preview-image-digest requires --branch preview
+//!                    --preview-image (hermes, door) requires --branch preview
 //!                    --pinned-only, and changes only its in-memory pins
 //!   image preview --output <file> [--build | --dry-run] [--summary <file>]
-//!                    resolve master's input-keyed Hermes image, or build it,
-//!                    and prepare it (--build); write its input key and digest
-//!                    for CI's preview deploy. --dry-run prints its plan
-//!                    without credentials or calls
+//!                    resolve each of master's input-keyed images (Hermes,
+//!                    the SimpleX door), or build it, and prepare them
+//!                    (--build; one it builds held to the disk budget first);
+//!                    write each one's input key and digest for CI's preview
+//!                    deploy. --dry-run prints its plan without credentials
+//!                    or calls
+//!   image disk <reference>
+//!                    an image's share of a fresh computer's disk, refused past
+//!                    IMAGE_DISK_MAX (xtask/src/image/disk.rs; images/'s
+//!                    Docker lane runs it on the Hermes image)
 //!   cli-release plan | record <tag>
 //!                    CI's CLI input lookup/version plan, or record and
 //!                    verify inputs after publishing all four tarballs
 //!   image push <image> --repository <name> --tag <tag> [--summary <file>]
-//!                    build a computer image (hermes) as a deploy builds it and
+//!                    build an image (hermes, door) as a deploy builds it and
 //!                    push it to the registry of the account CLOUDFLARE_ACCOUNT_ID
-//!                    names, then print the digest a config pins it at
+//!                    names, held to the disk budget (image disk), then print
+//!                    the digest a config pins it at
 //!                    (xtask/src/image.rs; the Image workflow runs it)
 //!   image copy <image> --from <reference> --repository <name> --tag <tag> [--summary <file>]
 //!                    copy an image another account's registry holds
@@ -114,7 +133,9 @@ use std::process::Command;
 use anyhow::{bail, Context, Result};
 use fragment_devstack as devstack;
 
+mod audit;
 mod build;
+mod built_paths;
 #[cfg(test)]
 mod ci_caches;
 #[cfg(test)]
@@ -131,12 +152,14 @@ mod image;
 mod inputs;
 mod js_syntax;
 mod prepare;
+mod remote_loads;
 #[cfg(test)]
 mod markdown_dom;
 #[cfg(test)]
 mod continue_js;
 mod rollout;
 mod schema_lock;
+mod skills_catalog;
 mod wire;
 // CI's freshness of its cached builds, compiled by itself with rustc
 // (ci.yml); here for its tests alone
@@ -167,6 +190,16 @@ const DEV_MAIL_FROM: &str = "fragment <mail@fragment.localhost>";
 /// The WorkOS fake's environment in dev.
 const DEV_WORKOS_CLIENT: &str = "client_fragment_dev";
 const DEV_WORKOS_KEY: &str = "sk_test_fragment_dev";
+/// The identity door (crates/identity-door), dev's sign-in on celld, as a
+/// self-hosted box's (docs/self-host.md, seam 4): its port, the client the
+/// cell is bound as; and the OpenID Connect provider behind it (the fake,
+/// with its one-field form), its port and the door's client there.
+const DEV_DOOR_PORT: u16 = 8804;
+const DEV_DOOR_CLIENT: &str = "client_fragment_dev_door";
+const DEV_DOOR_KEY: &str = "sk_door_fragment_dev";
+const DEV_OIDC_PORT: u16 = 8806;
+const DEV_OIDC_CLIENT: &str = "fragment-dev-door";
+const DEV_OIDC_SECRET: &str = "fragment-dev-door-secret";
 const DEV_ORG: &str = "fragment-dev";
 /// Dev's one connection: the WorkOS fake's stand-in OAuth provider (the
 /// e2e `connections` lane's `e2e-oauth`), so settings' Connections can be
@@ -211,6 +244,16 @@ fn build_cmd(args: &[String]) -> Result<()> {
 }
 
 /// What `cargo xtask dev` is asked for: `--clean`, `--real-agent`, and
+/// A plain dev stack's models: the cell's defaults, every route on the
+/// Workers AI fake, and its transcriptions on the fake's Whisper (the model
+/// preview's config names, at its price), as a deploy reads them.
+fn dev_models() -> Result<String> {
+    let whisper = serde_json::json!({ "provider": "workers_ai", "model": fragment_fakes::workers_ai::TRANSCRIBE_MODEL, "price": { "neurons_a_minute": 46.63 } });
+    let models = serde_json::Value::Object([(fragment_core::transcribe::TRANSCRIPTION.to_string(), whisper)].into_iter().collect());
+    let (cell, _) = deploy::models_cell(&models, true)?;
+    Ok(cell.to_string())
+}
+
 /// `--models <config>` with it; `--runtime celld` (docs/self-host.md, seam 1).
 struct DevArgs {
     clean: bool,
@@ -240,9 +283,6 @@ fn dev_args(args: &[String]) -> Result<DevArgs> {
     if out.models.is_some() && !out.real_agent {
         bail!("--models picks --real-agent's models: name --real-agent too");
     }
-    if out.celld && out.real_agent {
-        bail!("--real-agent runs computers on our Hermes image, and celld runs no computers here (docs/self-host.md, seam 2)");
-    }
     Ok(out)
 }
 
@@ -251,6 +291,9 @@ fn dev(args: &[String]) -> Result<()> {
     // the runtime: wrangler's local workerd, or celld (docs/self-host.md,
     // seam 1), located first: a missing CELLD_BIN stops the run at once
     let celld = args.celld.then(devstack::celld::CelldTools::locate).transpose()?;
+    if args.real_agent && celld.as_ref().is_some_and(|c| !c.engine.computers()) {
+        bail!("--real-agent runs computers on our Hermes image, and this celld node runs none: set CELLD_CONTAINER_ENGINE=krun:<the engine's socket> (docs/self-host.md, seam 2)");
+    }
     // its models and key are read before anything builds
     let real = args.real_agent.then(|| dev_agent::RealAgent::read(args.models.as_deref())).transpose()?;
     // a self-hosted stack's own models (FRAGMENT_MODELS_FILE; docs/self-host.md, seam 3)
@@ -283,15 +326,24 @@ fn dev(args: &[String]) -> Result<()> {
         ..Default::default()
     })?;
     // sign-in: a real WorkOS environment when its files are named (its
-    // redirect URI must include http://127.0.0.1:8790/auth/callback), else the fake
+    // redirect URI must include http://127.0.0.1:8790/auth/callback); else
+    // on celld the identity door, as a self-hosted box signs people in;
+    // else the WorkOS fake
     let read = |var: &str| -> Result<Option<String>> {
         match std::env::var_os(var) {
             Some(path) => Ok(Some(std::fs::read_to_string(&path).with_context(|| format!("reading {}", Path::new(&path).display()))?.trim().to_string())),
             None => Ok(None),
         }
     };
+    let mut door = None;
     let (workos, workos_fake) = match (read("WORKOS_CLIENT_ID_FILE")?, read("WORKOS_API_KEY_FILE")?) {
         (Some(client_id), Some(api_key)) => (devstack::WorkOsVars { client_id, api_key, api_url: None }, None),
+        _ if celld.is_some() => {
+            let d = dev_door(DEV_DOOR_PORT)?;
+            let vars = devstack::WorkOsVars { client_id: DEV_DOOR_CLIENT.into(), api_key: DEV_DOOR_KEY.into(), api_url: Some(d.door.url.clone()) };
+            door = Some(d);
+            (vars, None)
+        }
         _ => {
             let fake = dev_workos_fake(&devstack::cell_dir(), &workos_users, DEV_WORKOS_PORT)?;
             (devstack::WorkOsVars { client_id: DEV_WORKOS_CLIENT.into(), api_key: DEV_WORKOS_KEY.into(), api_url: Some(fake.url.clone()) }, Some(fake))
@@ -310,9 +362,10 @@ fn dev(args: &[String]) -> Result<()> {
     let mailer = fragment_fakes::mail::Mailer::start(DEV_MAIL_PORT, true)?;
     let stripe = fragment_fakes::stripe::Stripe::start(DEV_STRIPE_PORT, DEV_STRIPE_KEY)?;
     stripe.set_endpoint(&format!("http://127.0.0.1:{DEV_PORT}/api/stripe/webhook"), DEV_STRIPE_WEBHOOK);
-    let workos_label = match &workos.api_url {
-        Some(u) => format!("{u} (the fake)"),
-        None => format!("WorkOS {}", workos.client_id),
+    let workos_label = match (&workos.api_url, &door) {
+        (Some(u), Some(d)) => format!("the identity door at {u}, signing people in at {} (the OpenID Connect fake: sign in as any email)", d.provider.url),
+        (Some(u), None) => format!("{u} (the fake)"),
+        (None, _) => format!("WorkOS {}", workos.client_id),
     };
     let fleet = devstack::Fleet {
         host_secret: devstack::dev_secret("host-secret", || devstack::random_hex(32))?,
@@ -325,13 +378,17 @@ fn dev(args: &[String]) -> Result<()> {
         poll_interval_s: 10,
         egress_local: true,
         job_retry_delay_s: 2,
-        blob_grace_s: None,
         upload_max_bytes: None,
         // text and images: the Workers AI fake, every tier on it, unless
         // --real-agent puts the text tiers on real models
         ai_url: Some(ai.url.clone()),
         ai_gateway: None,
-        models: named.map(|(models, _, _)| models.clone()),
+        // and a plain stack's, the cell's defaults with its transcriptions
+        // on the fake's Whisper (`dev_models`)
+        models: Some(match named {
+            Some((models, _, _)) => models.clone(),
+            None => dev_models()?,
+        }),
         // its slots on an OpenAI-compatible API, each on the one key dev binds
         model_keys: named
             .map(|(_, slots, key)| slots.iter().map(|slot| devstack::ModelKey { slot: slot.clone(), name: devstack::store::MODEL_KEY.into(), value: key.clone() }).collect())
@@ -360,16 +417,22 @@ fn dev(args: &[String]) -> Result<()> {
         signins_pending_max: None,
         cli_begins_per_ip_minute: None,
         test_secret: None,
-        // celld runs no computers here: they need the runtime's egress
-        // intercepts and snapshots (docs/self-host.md, seam 2)
-        computer_image: celld.is_none().then(|| if real.is_some() { dev_agent::RealAgent::IMAGE } else { "stub" }.into()),
+        // on celld, computers only on the krun engine: they need the
+        // runtime's egress intercepts and snapshots (docs/self-host.md,
+        // seam 2)
+        computer_image: celld.as_ref().is_none_or(|c| c.engine.computers()).then(|| if real.is_some() { dev_agent::RealAgent::IMAGE } else { "stub" }.into()),
         images: match &real {
             Some(_) => vec![(dev_agent::RealAgent::IMAGE.into(), devstack::hermes_image())],
             None => vec![],
         },
         computer_snapshots: false,
+        computers: true,
+        // a door's image is built only for a stack that runs them (the e2e's door lane)
+        doors: false,
         computer_internet: true,
+        door_internet: true,
         computer_unsaved_max_ms: None,
+        computer_disks: None,
         // with the WorkOS fake (dev's default), its stand-in provider; a real
         // WorkOS environment has no such provider, so then none
         providers: Some(dev_providers(workos_fake.as_ref().map(|f| f.connection_oauth()))),
@@ -403,6 +466,7 @@ fn dev(args: &[String]) -> Result<()> {
     println!("fragment dev: {} (ready in {took:.1?}; Ctrl-C stops it)", node.base);
     match &celld {
         None => println!("  runtime:      wrangler dev (workerd)"),
+        Some(c) if c.engine.computers() => println!("  runtime:      celld dev ({}): computers on {}, no cards, no icons drawn (docs/self-host.md)", c.celld.display(), c.engine.value()),
         Some(c) => println!("  runtime:      celld dev ({}): no computers, no cards, no icons drawn (docs/self-host.md)", c.celld.display()),
     }
     println!("  node log:     {}", node.log.display());
@@ -444,20 +508,27 @@ fn dev(args: &[String]) -> Result<()> {
     // SIGTERM or SIGHUP to xtask alone, which the node never hears: it would
     // run on, orphaned, starting Chromes; so all xtask started dies with it
     // (`on_termination`; Ctrl-C, ignored here, still reaches the node itself)
-    devstack::signals::on_termination(|signal| {
+    let engine = celld.as_ref().map(|c| c.engine.clone());
+    devstack::signals::on_termination(move |signal| {
         println!("\nsignal {signal}: dev stopped its node and browsers, and removes its containers");
-        match devstack::containers::remove(&devstack::cell_dir()) {
-            Ok(r) => println!("removed {} containers the dev node left", r.containers),
+        let removed = match &engine {
+            Some(engine) => engine.remove(&devstack::cell_dir()),
+            None => devstack::containers::remove(&devstack::cell_dir()).map(|r| r.containers),
+        };
+        match removed {
+            Ok(n) => println!("removed {n} containers the dev node left"),
             Err(e) => println!("could not remove the dev node's containers: {e:#}"),
         }
     })?;
     let status = node.wait()?;
     println!("the node exited: {status}");
-    // the runtime's own containers: celld runs none here
-    if celld.is_none() {
-        let removed = devstack::containers::remove(&devstack::cell_dir())?;
-        println!("removed {} containers the dev node left", removed.containers);
-    }
+    // the runtime's own containers: wrangler's in Docker, or celld's VMs on
+    // its krun engine (a node that stops reaps its own)
+    let removed = match &celld {
+        Some(c) => c.engine.remove(&devstack::cell_dir())?,
+        None => devstack::containers::remove(&devstack::cell_dir())?.containers,
+    };
+    println!("removed {removed} containers the dev node left");
     Ok(())
 }
 
@@ -492,21 +563,41 @@ fn dev_openbao(celld: bool, clean: bool, port: u16) -> Result<Option<(devstack::
     Ok(Some(devstack::openbao::OpenBao::start(&bin, opts)?))
 }
 
-/// Dev's WorkOS fake on `port`, its users kept in `users_file`, and every
+/// Dev's WorkOS fake on `port` (wrangler's: dev on celld signs in through
+/// the identity door, `dev_door`), its users kept in `users_file`, and every
 /// subject `project`'s node signs someone in by taken as it is (a node from
 /// before the file, or one whose file went): a fake made new each start
 /// would give the first email to sign in the subject of whoever had it
-/// before. A celld state's subjects are in that file alone (devstack reads
-/// wrangler's state, not celld's), and both runtimes' stacks share it, so a
-/// celld state that outlived it is refused whichever runtime starts
-/// (`celld::workos_users_kept`): a start on wrangler would otherwise make the
-/// file afresh, for celld to take as its record.
+/// before.
 fn dev_workos_fake(project: &Path, users_file: &Path, port: u16) -> Result<fragment_fakes::workos::WorkOs> {
-    devstack::celld::workos_users_kept(project, users_file)?;
     let fake = fragment_fakes::workos::WorkOs::start_on(port, DEV_WORKOS_CLIENT, DEV_WORKOS_KEY)?;
     fake.keep_users_in(users_file)?;
     fake.adopt(&devstack::signed_in_subjects(project, &format!("workos:{DEV_WORKOS_CLIENT}"))?)?;
     Ok(fake)
+}
+
+/// Dev's sign-in on celld: the identity door on `port`, as a self-hosted
+/// box's (docs/self-host.md, seam 4), in front of the OpenID Connect fake
+/// on `DEV_OIDC_PORT`, whose form signs in as any email (a person's subject
+/// is derived from their email, so each is the same person at every
+/// start). The door's own secret is kept in target/devstack, so a sign-in
+/// under way when dev restarts still finishes.
+struct DevDoor {
+    door: fragment_identity_door::Door,
+    provider: fragment_fakes::oidc::Oidc,
+}
+
+fn dev_door(port: u16) -> Result<DevDoor> {
+    use fragment_identity_door::oidc::{Settings, Vars};
+    let provider = fragment_fakes::oidc::Oidc::start_on(DEV_OIDC_PORT, DEV_OIDC_CLIENT, DEV_OIDC_SECRET).context("start the OpenID Connect fake")?;
+    let secret = devstack::dev_secret("identity-door-secret", || devstack::random_hex(32))?;
+    let settings = Settings::parse(Vars { issuer: &provider.url, client_id: DEV_OIDC_CLIENT, ..Vars::default() })?;
+    let provider_config = fragment_identity_door::ProviderConfig { settings, client_secret: DEV_OIDC_SECRET.into(), ca_pem: None };
+    let client = fragment_identity_door::Client::with_secret(DEV_DOOR_CLIENT, DEV_DOOR_KEY, &[&format!("http://127.0.0.1:{DEV_PORT}/auth/callback")])?;
+    let url = format!("http://127.0.0.1:{port}");
+    let config = fragment_identity_door::Config::new(std::net::SocketAddr::from(([127, 0, 0, 1], port)), &url, secret.into_bytes(), provider_config, Default::default(), vec![client])?;
+    let door = fragment_identity_door::Door::start(config)?;
+    Ok(DevDoor { door, provider })
 }
 
 /// Dev's provider catalog: its connection (`DEV_CONNECTION`) where its
@@ -516,11 +607,14 @@ fn dev_providers(oauth: Option<serde_json::Value>) -> String {
     let bearer = serde_json::json!([{ "header": "authorization", "format": "Bearer {}" }]);
     let env = |name: &str| format!("{}_API_KEY", name.to_uppercase().replace('-', "_"));
     let notes = ["A stand-in web search.", "A stand-in page reader."];
+    // the stand-in's scopes for people, as a real row names its own; its
+    // sign-in's (openid) is unnamed, so it is no chip
+    let scope_names = serde_json::json!({ "mail.read": "Mail (read)", "files.read": "Files (read)", "mail.send": "Mail (send)" });
     let mut rows: Vec<serde_json::Value> = oauth
         .map(|oauth| {
             serde_json::json!({
                 "name": DEV_CONNECTION, "kind": "connection", "hosts": ["sample.test"], "placements": bearer, "env": ["SAMPLE_TOKEN"],
-                "connection_oauth": oauth, "note": "A stand-in: nothing real is connected.",
+                "connection_oauth": oauth, "note": "A stand-in: nothing real is connected.", "scope_names": scope_names,
             })
         })
         .into_iter()
@@ -545,7 +639,7 @@ fn try_template(args: &[String]) -> Result<()> {
         bail!("nothing answers on :{DEV_PORT}: start `cargo xtask dev` in another terminal, wait for `ready`, then try again");
     }
     let root = devstack::repo_root();
-    run(Command::new("cargo").args(["build", "--quiet", "--manifest-path"]).arg(root.join("Cargo.toml")).args(["-p", "fragment-cli"]))?;
+    run(devstack::outside_cargo("cargo").args(["build", "--quiet", "--manifest-path"]).arg(root.join("Cargo.toml")).args(["-p", "fragment-cli"]))?;
     let cli = root.join("target/debug/fragment");
     let host = format!("http://127.0.0.1:{DEV_PORT}");
     let name = args.get(1).cloned().unwrap_or_else(|| format!("{tpl}-{}", devstack::random_hex(2)));
@@ -593,24 +687,33 @@ fn e2e(args: &[String]) -> Result<()> {
         }
         return run(Command::new(devstack::repo_root().join(E2E_BIN)).args(suite_args));
     }
-    // CI's split: `--build-only` builds (and the cache is saved after it,
-    // so a red run still saves), then `--no-build` runs what it left
-    let build_only = args.iter().any(|a| a == "--build-only");
-    let no_build = args.iter().any(|a| a == "--no-build");
-    if build_only && no_build {
-        bail!("--build-only and --no-build are two steps of one run, not one");
+    // CI's split (ci.yml): `--build-only` builds once, in a job of its own
+    // (and the cache is saved after it, so a red run still saves); each
+    // shard's runner, given what it built, builds the images its node runs
+    // ahead (`--images-only`, from the Actions cache), then `--no-build`
+    // runs the shard. Given the run's selection (`selection_only`), the
+    // first two build the images that run's node builds; given none, a
+    // whole run's
+    const STEPS: [&str; 3] = ["--build-only", "--images-only", "--no-build"];
+    let steps: Vec<&String> = args.iter().filter(|a| STEPS.contains(&a.as_str())).collect();
+    if steps.len() > 1 {
+        bail!("{} are steps of one run, one at a time", STEPS.join(", "));
     }
-    let suite_args: Vec<&String> = args.iter().filter(|a| *a != "--build-only" && *a != "--no-build").collect();
-    if build_only && !suite_args.is_empty() {
-        bail!("--build-only builds what every run needs, and takes no suite arguments");
+    let step = steps.first().map(|s| s.as_str());
+    let suite_args: Vec<&String> = args.iter().filter(|a| !STEPS.contains(&a.as_str())).collect();
+    if matches!(step, Some("--build-only" | "--images-only")) && !selection_only(&suite_args) {
+        bail!("{} takes a run's selection alone (--only, --except, --shard and their values), the images its node builds", step.unwrap_or_default());
+    }
+    if step == Some("--images-only") {
+        return build_images(&suite_args);
     }
     // the pinned Node and node_modules, before the build; the suite finds
     // them in place
     devstack::Tools::locate()?;
-    if !no_build {
-        build_e2e()?;
+    if step != Some("--no-build") {
+        build_e2e(&suite_args)?;
     }
-    if build_only {
+    if step == Some("--build-only") {
         return Ok(());
     }
     run(Command::new(devstack::repo_root().join(E2E_BIN)).args(suite_args))
@@ -619,37 +722,81 @@ fn e2e(args: &[String]) -> Result<()> {
 /// The suite alone, for this machine.
 fn build_suite() -> Result<()> {
     let manifest = devstack::repo_root().join("Cargo.toml");
-    run(Command::new("cargo").args(["build", "--quiet", "--release", "--manifest-path"]).arg(&manifest).args(["-p", "fragment-e2e"]))
+    run(devstack::outside_cargo("cargo").args(["build", "--quiet", "--release", "--manifest-path"]).arg(&manifest).args(["-p", "fragment-e2e"]))
 }
 
 /// The suite, as `build_e2e` leaves it.
 const E2E_BIN: &str = "target/release/fragment-e2e";
+/// Whether `args` are a run's selection alone: nothing, or one of `--only`,
+/// `--except` or `--shard` with its value (the suite refuses two; its
+/// values are the suite's to check, as the run starts).
+fn selection_only(args: &[&String]) -> bool {
+    match args {
+        [] => true,
+        [flag, _] => ["--only", "--except", "--shard"].contains(&flag.as_str()),
+        _ => false,
+    }
+}
+
 /// What the e2e runs: the cell, the CLI (the e2e drives it too) and the
-/// suite beside it, and the computer images the node's boot builds, built
-/// ahead beside them all so its build finds every layer cached.
-fn build_e2e() -> Result<()> {
+/// suite beside it, and the images the node's boot builds, built ahead
+/// beside the cell so its build finds every layer cached: those of the
+/// container classes the run's node runs, as the suite plans them for the
+/// run's `selection` (`--containers`: a run whose sections use no computer
+/// builds none).
+fn build_e2e(selection: &[&String]) -> Result<()> {
     let t0 = std::time::Instant::now();
-    // a run on celld (FRAGMENT_E2E_RUNTIME=celld) makes no computers, so
-    // no images (docs/self-host.md, seam 2)
-    let images = std::env::var("FRAGMENT_E2E_RUNTIME").as_deref() != Ok("celld");
+    // the suite first, which plans the images, then the CLI beside them
+    // (the two cargo builds share one target, so one at a time)
     let built = std::thread::scope(|s| {
-        let built_images = images.then(|| s.spawn(build::images));
-        let native = s.spawn(build_native);
-        let cell = build::cell();
-        let built_images = built_images.map_or(Ok(()), |b| b.join().expect("the images' build does not panic"));
-        cell.and(native.join().expect("the native build does not panic")).and(built_images)
+        let cell = s.spawn(build::cell);
+        let rest = build_suite().and_then(|()| {
+            let images = s.spawn(|| build_images(selection));
+            build_cli().and(images.join().expect("the images' build does not panic"))
+        });
+        cell.join().expect("the cell's build does not panic").and(rest)
     });
-    println!("built the cell, the CLI, the suite{} in {:.1?}", if images { " and the images" } else { "" }, t0.elapsed());
+    println!("built the cell, the CLI, the suite and the images in {:.1?}", t0.elapsed());
     built
+}
+
+/// The images the run's node builds as it boots, built ahead: those of the
+/// container classes it runs, as the suite (built) plans them for the
+/// run's `selection`. None for a run on celld (FRAGMENT_E2E_RUNTIME=celld),
+/// which makes no computers here (docs/self-host.md, seam 2).
+fn build_images(selection: &[&String]) -> Result<()> {
+    if std::env::var("FRAGMENT_E2E_RUNTIME").as_deref() == Ok("celld") {
+        return Ok(());
+    }
+    build::images(&node_classes(selection)?)
+}
+
+/// The container classes the run's node runs (`selection`: its `--only`,
+/// `--except` or `--shard`), as the suite plans them (`--containers`).
+fn node_classes(selection: &[&String]) -> Result<Vec<String>> {
+    let suite = devstack::repo_root().join(E2E_BIN);
+    let out = Command::new(&suite).args(selection).arg("--containers").output().with_context(|| format!("run {}", suite.display()))?;
+    anyhow::ensure!(out.status.success(), "{} --containers: {}{}", suite.display(), String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let classes: Vec<String> = String::from_utf8(out.stdout)?.lines().map(str::to_string).collect();
+    println!("the run's node runs {}", if classes.is_empty() { "no container".to_string() } else { classes.join(" and ") });
+    Ok(classes)
 }
 
 /// The CLI and the suite, for this machine.
 fn build_native() -> Result<()> {
     let t0 = std::time::Instant::now();
-    let manifest = devstack::repo_root().join("Cargo.toml");
-    run(Command::new("cargo").args(["build", "--quiet", "--release", "--manifest-path"]).arg(&manifest).args(["-p", "fragment-cli"]))?;
+    build_cli()?;
     build_suite()?;
     println!("built the CLI and the suite in {:.1?}", t0.elapsed());
+    Ok(())
+}
+
+/// The CLI, for this machine (the e2e drives it).
+fn build_cli() -> Result<()> {
+    let t0 = std::time::Instant::now();
+    let manifest = devstack::repo_root().join("Cargo.toml");
+    run(devstack::outside_cargo("cargo").args(["build", "--quiet", "--release", "--manifest-path"]).arg(&manifest).args(["-p", "fragment-cli"]))?;
+    println!("built the CLI in {:.1?}", t0.elapsed());
     Ok(())
 }
 
@@ -719,11 +866,33 @@ fn no_eval_sinks(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// No page of this repo loads a script, stylesheet or font from another
+/// domain (xtask/src/remote_loads.rs): a security hole and a privacy leak.
+/// We serve our own, from the release, on the page's own origin.
+fn no_remote_loads(root: &Path) -> Result<()> {
+    let files = remote_loads::sources(root)?;
+    remote_loads::check(&files, &remote_loads::ALLOWED)?;
+    println!("remote loads: none in {} pages, stylesheets and scripts ({} allowed, each with why)", files.len(), remote_loads::ALLOWED.len());
+    Ok(())
+}
+
+/// No crate of the workspace compiles in where its checkout is
+/// (xtask/src/built_paths.rs): cargo takes a build kept from another
+/// checkout as built, and such a path would still name that one.
+fn no_built_paths(root: &Path) -> Result<()> {
+    let sources = built_paths::sources(root)?;
+    built_paths::check(&sources, built_paths::ALLOWED)?;
+    println!("built paths: no checkout's path compiled into {} Rust files (1 allowed, with why)", sources.len());
+    Ok(())
+}
+
 fn check() -> Result<()> {
     let root = devstack::repo_root();
     no_conflict_markers(&root)?;
     no_html_sinks(&root)?;
     no_eval_sinks(&root)?;
+    no_remote_loads(&root)?;
+    no_built_paths(&root)?;
     schema_lock::holds(&root)?;
     wire::holds(&root)?;
     let read = |path: &str| std::fs::read_to_string(root.join(path)).with_context(|| format!("read {path}"));
@@ -732,14 +901,21 @@ fn check() -> Result<()> {
     skill_installs_release(&read("cli/SKILL.md")?, &read(".github/workflows/release.yml")?, &copies)?;
     javascript_parses(&root)?;
     javascript_tests(&root)?;
-    run(Command::new("cargo").args(["test", "--workspace", "--all-features"]).current_dir(&root))?;
-    run(Command::new("cargo")
+    run(devstack::outside_cargo("cargo").args(["test", "--workspace", "--all-features"]).current_dir(&root))?;
+    run(devstack::outside_cargo("cargo")
         .args(["clippy", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"])
         .current_dir(&root))?;
-    run(Command::new("cargo")
-        .args(["clippy", "--target", "wasm32-unknown-unknown", "--", "-D", "warnings"])
-        .env("CARGO_ENCODED_RUSTFLAGS", build::CELL_TARGET_FLAGS.join("\x1f"))
-        .current_dir(Path::new(&devstack::cell_dir())))
+    // the cell's build, then the admin Worker's (cell/src/lib.rs, "Two
+    // Workers, one crate"): each its own exports
+    for features in [&[][..], &["--features", "admin"]] {
+        run(devstack::outside_cargo("cargo")
+            .args(["clippy", "--target", "wasm32-unknown-unknown"])
+            .args(features)
+            .args(["--", "-D", "warnings"])
+            .env("CARGO_ENCODED_RUSTFLAGS", build::CELL_TARGET_FLAGS.join("\x1f"))
+            .current_dir(Path::new(&devstack::cell_dir())))?;
+    }
+    Ok(())
 }
 
 /// Where the one-line install fetches the CLI from.
@@ -786,50 +962,22 @@ fn main() -> Result<()> {
         Some("try") => try_template(&args[1..]),
         Some("e2e") => e2e(&args[1..]),
         Some("check") => check(),
+        Some("audit") => audit::run(&args[1..]),
         Some("schema-lock") => schema_lock::write(&devstack::repo_root()),
         Some("wire") => wire::write(&devstack::repo_root()),
+        Some("skills-catalog") => skills_catalog::run(&args[1..]),
         Some("secret") => secret::secret(&args[1..]),
         Some("deploy") => deploy::deploy(&args[1..]),
         Some("teardown") => deploy::teardown(&args[1..]),
         Some("stripe") => deploy::stripe(&args[1..]),
         Some("image") => image::image(&args[1..]),
         Some("cli-release") => cli_release::run(&args[1..]),
-        _ => bail!("usage: cargo xtask build [--dev] | dev [--clean] | try <template> [name] | e2e [--build-only | --no-build] [--only | --except <section>[,...] | --shard <k>/<n>] [--rehearse] | e2e --hosted --config <file> --branch <name> [--dry-run | --sweep] | check | schema-lock | wire | secret set <name> | gen <name> | list --config <file> | deploy --config <file> [--branch <name>] [--pinned-only] | image push <image> | copy <image> --from <reference> --repository <name> --tag <tag> [--summary <file>] | teardown --config <file> --branch <name>"),
+        _ => bail!("usage: cargo xtask build [--dev] | dev [--clean] | try <template> [name] | e2e [--build-only | --no-build] [--only | --except <section>[,...] | --shard <k>/<n>] [--rehearse] | e2e --hosted --config <file> --branch <name> [--dry-run | --sweep] | check | audit | schema-lock | wire | skills-catalog | secret set <name> | gen <name> | list --config <file> | deploy --config <file> [--branch <name>] [--pinned-only] | image push <image> | copy <image> | disk <reference> --from <reference> --repository <name> --tag <tag> [--summary <file>] | teardown --config <file> --branch <name>"),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    /// Goal: a celld state that outlived dev's WorkOS users file is
-    /// refused whichever runtime starts next, so a start on wrangler never
-    /// makes the shared file afresh for celld to take as its record (a
-    /// review of #1253: a known subject handed to another email). Method:
-    /// a project with celld's state and the fake's file; the file lost;
-    /// starts as each runtime would; then `--clean`'s clearing. Replay: the
-    /// refusal again, and the file still not made.
-    #[test]
-    fn a_lost_users_file_beside_celld_state_is_refused_on_either_runtime() {
-        let dir = std::env::temp_dir().join(format!("dev-workos-{}", super::devstack::random_hex(6)));
-        let (project, users) = (dir.join("cell"), dir.join("workos.json"));
-        std::fs::create_dir_all(&project).unwrap();
-        // a first celld stack: its fake's file, then its node's state
-        let alice = super::dev_workos_fake(&project, &users, 0).expect("a first start").user("alice@example.com").id;
-        std::fs::create_dir_all(super::devstack::celld::state_dir(&project)).unwrap();
-        assert!(users.exists(), "the fake kept its users");
-        assert!(super::dev_workos_fake(&project, &users, 0).is_ok_and(|f| f.user("alice@example.com").id == alice), "a restart with both");
-        std::fs::remove_file(&users).unwrap();
-        // a start on wrangler, then celld, then wrangler again: one path
-        for start in ["wrangler", "celld", "wrangler"] {
-            let refused = super::dev_workos_fake(&project, &users, 0).map(|f| f.user("bob@example.com").id);
-            assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("--clean")), "{start}: {refused:?} (alice was {alice})");
-            assert!(!users.exists(), "a refused start makes no users file for the next to take");
-        }
-        // --clean clears both runtimes' state and the file: a fresh start
-        super::devstack::clear_state(&project).unwrap();
-        assert!(super::dev_workos_fake(&project, &users, 0).is_ok(), "after --clean, a fresh start");
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-
     /// `cargo xtask dev`'s flags: each alone and together; an unknown one,
     /// `--models` without its config, and `--models` without `--real-agent`
     /// are refused before anything builds.
@@ -845,6 +993,17 @@ mod tests {
         }
     }
 
+    /// A plain dev stack's models are the cell's defaults, and it
+    /// transcribes on the fake's Whisper, named by its own config.
+    #[test]
+    fn a_plain_dev_stack_transcribes_on_the_fake() {
+        let text = super::dev_models().unwrap();
+        let m = fragment_core::models::Models::parse(Some(&text), &fragment_core::price::PriceBook::defaults(), true).unwrap();
+        let t = m.transcription.clone().expect("a slot");
+        assert_eq!((t.upstream.model(), t.price), (fragment_fakes::workers_ai::TRANSCRIBE_MODEL, fragment_core::transcribe::Price::Neurons { milli_a_minute: 46_630 }));
+        assert_eq!(fragment_core::models::Models { transcription: None, ..m }, fragment_core::models::Models::defaults(), "the cell's defaults otherwise");
+    }
+
     /// Dev's connection is one a deployment's catalog takes as it is.
     #[test]
     fn dev_providers_is_a_valid_catalog() {
@@ -853,6 +1012,12 @@ mod tests {
         let rows: Vec<fragment_core::catalog::Provider> = serde_json::from_str(&super::dev_providers(Some(oauth))).expect("rows");
         let catalog = fragment_core::catalog::Catalog::of(rows).expect("dev's catalog");
         assert!(catalog.get(super::DEV_CONNECTION).is_some_and(|p| p.connection_oauth.is_some()));
+        // its scopes are named as a real row's are, but for its sign-in's
+        // (openid), so settings shows its chips locally (FIN-509)
+        let named: Vec<&str> = catalog.get(super::DEV_CONNECTION).map(|p| p.scope_names.keys().map(String::as_str).collect()).unwrap_or_default();
+        let shown: Vec<&str> = fragment_fakes::workos::CONNECTION_WRITE_SCOPES.into_iter().filter(|s| *s != "openid").collect();
+        assert_eq!(named.len(), shown.len(), "{named:?}");
+        assert!(shown.iter().all(|s| named.contains(s)), "{named:?}");
         for (name, micros, _) in super::DEV_OPERATOR_KEYS {
             assert!(catalog.get(name).is_some_and(|p| p.kind == fragment_core::catalog::Kind::Operator && p.price.is_some_and(|pr| pr.micros == micros)), "{name}");
         }
@@ -887,6 +1052,26 @@ mod tests {
         assert!(super::skill_installs_release(&skill, &workflow, &[("README.md", read("README.md").replace("uname -m", "arch"))]).is_err());
         assert!(super::skill_installs_release(&skill.replacen("name: fragment", "title: fragment", 1), &workflow, &copies).is_err());
         assert!(super::skill_installs_release(&skill, &workflow.replace("pattern: fragment-*", "pattern: '*'"), &copies).is_err());
+    }
+
+    /// Goal: `--build-only` takes a run's selection, which picks the
+    /// images it builds ahead (so a build for `--no-build --only
+    /// simplex-door` builds the door's too), and nothing else it would
+    /// ignore. Valid: none (CI's), `--only`, `--except` or `--shard` with
+    /// its value. Invalid: a flag with no value, two of them (the suite
+    /// refuses that run), any other argument.
+    #[test]
+    fn a_build_alone_takes_a_runs_selection_alone() {
+        let selection = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            super::selection_only(&args.iter().collect::<Vec<_>>())
+        };
+        for valid in [&[][..], &["--only", "simplex-door"], &["--except", "computers"], &["--shard", "1/5"]] {
+            assert!(selection(valid), "{valid:?}");
+        }
+        for invalid in [&["--only"][..], &["--rehearse"], &["--only", "auth", "--rehearse"], &["--only", "simplex-door", "--except", "computers"], &["simplex-door"], &["--hosted", "x"]] {
+            assert!(!selection(invalid), "{invalid:?}");
+        }
     }
 
     #[test]

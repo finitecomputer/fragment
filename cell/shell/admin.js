@@ -1,5 +1,7 @@
 // The operators' admin page (docs/billing.md, "The operator's admin";
-// decision 59): a glance at who joined and what runs, people, orgs, trial
+// decision 59): a glance at who joined and what runs, people, orgs (and an
+// org's own acts: its invoiced mark, a comp into it, its credit, budget and
+// payer, each through the route the CLI's `fragment operator` uses), trial
 // codes, billing's health and the log
 // of what operators did, through `/api/admin/*` with the operator's own
 // platform session (`x-fragment-shell`, same-origin only). The page is
@@ -7,6 +9,8 @@
 // missing path), and the API decides again: anyone else is answered 403
 // and sees only that. Every value reaches the page as text, never as
 // markup.
+
+import { ago, troubleWhat } from "./admin-glance.js";
 
 const $ = (id) => document.getElementById(id);
 const status = $("status");
@@ -147,7 +151,9 @@ async function orgs(more = false) {
   const rows = $("org-rows");
   if (!more) rows.replaceChildren();
   for (const o of v.orgs) {
-    const st = el("span", o.status || "never paid", o.status && !["trialing", "active", "past_due"].includes(o.status) ? "lapsed" : "");
+    const st = o.invoiced
+      ? el("span", "paid by invoice")
+      : el("span", o.status || "never paid", o.status && !["trialing", "active", "past_due"].includes(o.status) ? "lapsed" : "");
     rows.append(row([o.name, st, String(o.paidSeats), String(o.compedSeats), String(o.pending), String(o.admins), o.customer || ""], guard(() => openOrg(o.id))));
   }
   orgsNext = v.next;
@@ -155,8 +161,92 @@ async function orgs(more = false) {
   say(`${rows.children.length} orgs`);
 }
 
+const dollars = (micros) => `$${(micros / 1e6).toFixed(2)}`;
+const fresh = () => `admin-${crypto.randomUUID()}`;
+
+/** A form of `fields` and a button labeled `label`; `done` runs on its submit. */
+function form(label, fields, done) {
+  const f = el("form");
+  f.append(...fields, el("button", label));
+  f.addEventListener("submit", guard(async (e) => {
+    e.preventDefault();
+    await done();
+  }));
+  return f;
+}
+
+function input(placeholder, { type = "text", required = true, min, step } = {}) {
+  const i = el("input");
+  i.type = type;
+  i.placeholder = placeholder;
+  i.required = required;
+  if (min !== undefined) i.min = min;
+  if (step !== undefined) i.step = step;
+  return i;
+}
+
+// A seat history's changes (docs/billing.md, "Seat history"), as its
+// governance log's actions name them.
+const CHANGE = {
+  "seat-offered": "offered",
+  "seat-added": "added",
+  "seat-accepted": "accepted",
+  "seat-moved-in": "moved in from",
+  "seat-moved-out": "moved out to",
+  "seat-comped": "made a comp",
+  "seat-paid": "made paid",
+  "seat-kind": "kind changed",
+  "seat-lapsed": "lapsed",
+  "seat-restored": "paid again",
+  "seat-removed": "removed",
+};
+
+const short = (npub) => (npub && npub.length > 16 ? `${npub.slice(0, 10)}…${npub.slice(-4)}` : npub || "");
+
+// A seat as an entry says it was or became.
+function seatState(s) {
+  if (!s) return "none";
+  return `${KIND[s.kind]} ${s.comped ? "comped" : "paid"}${s.person ? "" : ", offered"}${s.good ? "" : " (lapsed)"}`;
+}
+
+// An org's seat history, newest first, a page of its governance log at a
+// time (its other entries skipped): when, the change, whose seat, the seat
+// as it was and became, and who made it. People are named by their email
+// while in the org, else by npub (the log names no email).
+async function seatHistory(org, members, rows, more, before) {
+  const p = new URLSearchParams();
+  if (before) p.set("before", String(before));
+  const v = await api("GET", `/api/admin/orgs/${org}/content?${p}`);
+  const email = (npub) => members.find((m) => m.person && m.person === npub)?.email;
+  const named = (npub) => email(npub) || short(npub);
+  for (const e of v.log) {
+    const change = CHANGE[e.action];
+    if (!change) continue;
+    const d = e.detail || {};
+    const whose = d.person ? named(d.person) : members.find((m) => m.id === e.subject)?.email || "an offer";
+    const by = d.by === "admin" || d.by === "person" ? `${d.by === "admin" ? "an admin" : "them"}, ${named(e.actor)}` : d.by === "staff" ? `staff, ${short(e.actor)}` : d.by;
+    rows.append(row([when(e.at), d.org ? `${change} ${d.org}` : change, whose, `${seatState(d.from)} → ${seatState(d.to)}`, by, e.subject]));
+  }
+  more.hidden = !v.next;
+  // one page at a time: pressed again while it loads, nothing
+  more.onclick = guard(async () => {
+    if (more.disabled) return;
+    more.disabled = true;
+    try {
+      await seatHistory(org, members, rows, more, v.next);
+    } finally {
+      more.disabled = false;
+    }
+  });
+}
+
+// An org, and what an operator does for it: its invoiced mark (paid to
+// Finite directly, outside Stripe: its admins' seats are comps), a seat
+// comped into it (someone in another org is offered it), and its own
+// credit, budget and payer (docs/billing.md, "An org's own credit").
 async function openOrg(id) {
-  const v = await api("GET", `/api/admin/orgs/${encodeURIComponent(id)}`);
+  const org = encodeURIComponent(id);
+  const [v, ledger] = await Promise.all([api("GET", `/api/admin/orgs/${org}`), api("GET", `/api/admin/orgs/${org}/ledger`).catch((e) => ({ unread: e.message }))]);
   const box = $("org");
   const table = el("table");
   const body = el("tbody");
@@ -164,8 +254,75 @@ async function openOrg(id) {
     body.append(row([m.email, m.person ? "" : "waiting", m.admin ? "admin" : "", m.seat ? `${KIND[m.seat]} ${m.comped ? "comped" : "paid"}` : "", m.id]));
   }
   table.append(body);
-  box.replaceChildren(el("h2", v.name), table);
+  const seats = v.members.filter((m) => m.seat).length;
+  const facts = el("dl");
+  const fact = (k, val) => facts.append(el("dt", k), el("dd", val ?? ""));
+  fact("id", v.id);
+  fact("paid by invoice", v.invoiced ? (v.invoiced.seats != null ? `yes: ${seats} of ${v.invoiced.seats} prepaid seats taken` : `yes, no seat cap: ${seats} seats`) : "no");
+  fact("credit", ledger.unread ? `unread: ${ledger.unread}` : `${dollars(ledger.balanceMicros)} left, ${dollars(ledger.spentMicros)} of its ${dollars(ledger.budgetMicros)} budget spent this month`);
+  const again = async (said) => {
+    await openOrg(id);
+    await orgs();
+    say(said);
+  };
+  // the mark: set, its prepaid seats changed, or cleared (its seats stay)
+  const prepaid = input("prepaid seats (none: no cap)", { type: "number", required: false, min: "1", step: "1" });
+  if (v.invoiced?.seats != null) prepaid.value = String(v.invoiced.seats);
+  const mark = form(v.invoiced ? "Change prepaid seats" : "Mark paid by invoice", [prepaid], async () => {
+    await api("PUT", `/api/admin/orgs/${org}/invoiced`, { id: fresh(), invoiced: true, seats: prepaid.value ? Number(prepaid.value) : null });
+    await again(`${v.name} is paid by invoice${prepaid.value ? `, ${prepaid.value} prepaid seats` : ""}: its admins add seats, each a comp`);
+  });
+  if (v.invoiced) {
+    const clear = el("button", "Clear the mark");
+    clear.type = "button";
+    clear.addEventListener("click", guard(async () => {
+      if (!confirm(`Clear ${v.name}'s invoiced mark? Its seats stay; its admins can't add more.`)) return;
+      await api("PUT", `/api/admin/orgs/${org}/invoiced`, { id: fresh(), invoiced: false });
+      await again(`${v.name} is no longer paid by invoice: its seats stay; its admins can't add more`);
+    }));
+    mark.append(clear);
+  }
+  // a seat comped into this org: theirs at once, or offered (someone in another org moves by their own yes)
+  const email = input("email", { type: "email" });
+  const kind = el("select");
+  kind.append(new Option("always-on seat", "seat_always_on"), new Option("seat that sleeps (comps only)", "seat"));
+  const comp = form("Comp a seat here", [email, kind], async () => {
+    const c = await api("POST", "/api/admin/seats", { email: email.value.trim(), kind: kind.value, org: id });
+    const how = c.seat.person ? "theirs now" : "offered: theirs once they accept it";
+    await again(`${c.created ? "comped" : "already comped"}: ${c.seat.email} in ${c.org.name}, ${how}${c.mailed ? ", mailed" : ""}`);
+  });
+  // its own credit, under the payment's own id (so a retry credits it once)
+  const usd = input("dollars", { type: "number", min: "0.01", step: "0.01" });
+  const why = input("why");
+  const payment = input("payment's id (an invoice's number)");
+  const credit = form("Credit the org", [usd, why, payment], async () => {
+    await api("POST", `/api/ledger/org:${org}/grant`, { id: payment.value.trim(), micros: Math.round(Number(usd.value) * 1e6), by: me.id, why: why.value });
+    await again(`credited ${v.name} $${usd.value}`);
+  });
+  const budget = input("monthly budget, dollars (0: none)", { type: "number", min: "0", step: "0.01" });
+  const setBudget = form("Set its budget", [budget], async () => {
+    await api("POST", `/api/ledger/org:${org}/budget`, { id: fresh(), micros: Math.round(Number(budget.value) * 1e6) });
+    await again(`${v.name}'s budget is $${budget.value} a month`);
+  });
+  const person = input("email or npub");
+  const payer = form("Name who its credit is invoiced to", [person], async () => {
+    const p = await api("POST", `/api/admin/orgs/${org}/payer`, { id: fresh(), person: person.value.trim() });
+    await again(`${v.name}'s credit is invoiced to ${p.email || p.person}`);
+  });
+  // its seat history, read only
+  const history = el("table");
+  const head = el("tr");
+  for (const h of ["When (UTC)", "Change", "Whose", "Seat", "By", "Seat id"]) head.append(el("th", h));
+  const thead = el("thead");
+  thead.append(head);
+  const historyRows = el("tbody");
+  history.append(thead, historyRows);
+  const more = el("button", "More");
+  more.type = "button";
+  more.hidden = true;
+  box.replaceChildren(el("h2", v.name), facts, table, mark, comp, credit, setBudget, payer, el("h3", "Seat history, newest first"), history, more);
   box.hidden = false;
+  await seatHistory(org, v.members, historyRows, more);
 }
 
 // ---- trials
@@ -205,16 +362,25 @@ async function trials() {
 }
 
 // ---- the glance: who joined, from the registry; what runs, from the
-// deployment's logs (`GET /api/admin/glance`). Read afresh each minute
-// while it is shown, never cached (Paul, 2026-11-04).
+// deployment's logs (`GET /api/admin/glance`). Asked each minute while it
+// is shown; the logs' numbers say when they were read (the admin keeps a
+// read two minutes, and longer only when a newer one fails, saying why).
 const GLANCE_EVERY_MS = 60_000;
-const TROUBLE = { wont_wake: "won't wake", saves_failing: "a save failed", disk_filling: "disk nearly full" };
 let glanceTimer = null;
 
 function tile(label, big, small) {
   const t = el("div", undefined, "tile");
   t.append(el("div", label, "label"), el("div", String(big), "big"), el("div", small, "small"));
   return t;
+}
+
+// a trouble's kind, and under it, small, why a save failed, when read
+function troubleCell(t) {
+  const { what, why } = troubleWhat(t, when);
+  if (!why) return what;
+  const cell = el("div", what);
+  cell.append(el("div", why, "quiet why"));
+  return cell;
 }
 
 // a person in the glance opens their page, as the People tab does
@@ -239,13 +405,17 @@ async function glance() {
     tile("Signed in, last 24 hours", v.signedIn.day, `${v.signedIn.week} in the last 7 days`),
   );
   $("glance-logs").textContent =
-    logs.state === "notConfigured" ? "Computers and fragments come from the deployment's logs, which aren't configured here (observability_read)." : logs.state === "failed" ? `The logs couldn't be read: ${logs.why}` : "";
+    logs.state === "notConfigured"
+      ? "Computers and fragments come from the deployment's logs, which aren't configured here (observability_read)."
+      : logs.state === "failed"
+        ? `The logs couldn't be read: ${logs.why}`
+        : [logs.whyKept && `Newer numbers couldn't be read: ${logs.whyKept}`, logs.whyUnread && `Why saves failed couldn't be read: ${logs.whyUnread}`].filter(Boolean).join(" ");
   const trouble = read ? logs.trouble : [];
   $("trouble-head").hidden = $("trouble").hidden = trouble.length === 0;
-  $("trouble-rows").replaceChildren(...trouble.map((t) => row([t.email || t.npub || "no one's", el("code", t.computer), TROUBLE[t.kind] || t.kind, String(t.lines)], t.npub ? openFromGlance(t.npub) : undefined)));
+  $("trouble-rows").replaceChildren(...trouble.map((t) => row([t.email || t.npub || "no one's", el("code", t.computer), troubleCell(t), String(t.lines)], t.npub ? openFromGlance(t.npub) : undefined)));
   const up = (p) => (p.computerUp == null ? "–" : p.computerUp ? "yes" : "not yet");
   $("new-rows").replaceChildren(...v.newPeople.map((p) => row([p.email || p.npub, when(p.joinedAt), seatText(p.seat) || "none", p.agentAt ? when(p.agentAt) : "none", up(p)], openFromGlance(p.npub))));
-  $("glance-at").textContent = `Updated ${new Date(v.at).toLocaleTimeString()}; again each minute.`;
+  $("glance-at").textContent = `Updated ${new Date(v.at).toLocaleTimeString()}${read ? ` · logs read ${ago(logs.at, v.at)}` : ""}; again each minute.`;
   say("");
 }
 

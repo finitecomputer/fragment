@@ -3,19 +3,19 @@
 //! A **run** is one execution of an operation outside a request: a job
 //! someone called, or a mutation or job a trigger started. Each run is a
 //! Workflow instance (`Job` in entry.mjs) that drives it one step at
-//! a time by calling back into this supervisor:
+//! a time by calling back into this supervisor (fragment/calls.rs):
 //!
-//!   POST /job/advance {run, attempt, count, failed?}   re-run the job's body
+//!   `JobAdvance` {run, attempt, count, failed?}   re-run the job's body
 //!        in the app facet over the answers of its first `count` steps, up
 //!        to its next step
-//!   POST /job/effect  {run, attempt, index, kind, args}   perform that step
+//!   `JobEffect`  {run, attempt, index, kind, args}   perform that step
 //!        (call an operation, fetch with secrets added here, publish, …)
 //!        and keep its answer
-//!   POST /job/finish  {run, attempt, error}     the Workflow gave up
+//!   `JobFinish`  {run, attempt, error}     the Workflow gave up
 //!
-//! Every callback names the fragment's incarnation, checked before the
-//! callback decodes into its struct below; a step's kind and args decode
-//! into `fragment_core::steps::Step`, and a run's row into `RunRow`.
+//! Every callback names the fragment's incarnation, checked with its run
+//! (`current_run`); a step's kind and args decode into
+//! `fragment_core::steps::Step`, and a run's row into `RunRow`.
 //!
 //! Each step's answer is kept here (`steps`, by run, attempt, and index)
 //! before the Workflow hears that the step is done, and the job's body
@@ -51,12 +51,14 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use fragment_core::inbox::Answer;
+use fragment_core::manifest::{InboxCheck, InboxDecl};
 use fragment_core::secrets::placeholders;
 use fragment_core::steps::{Fetch, NextStep, Step, StepOutcome, StepResult};
-use fragment_core::{cron::Cron, egress, glob, npub};
+use fragment_core::{cron::Cron, egress, glob, npub, run_retention};
 use fragment_proto::ledger::Why;
 use fragment_proto::{
-    limits, valid_secret_name, ChannelRecord, ErrorCode, OpKind, Replay, Role, Run, RunList, RunStatus, SetPaused, TriggerDecl, TriggerOn, Via,
+    limits, valid_secret_name, Author, ChannelRecord, ErrorCode, OpKind, Replay, Role, Run, RunList, RunStatus, SetPaused, TriggerDecl, TriggerOn, Via,
 };
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -64,19 +66,37 @@ use worker::wasm_bindgen::JsValue;
 use worker::*;
 
 use crate::error::{CellError, CellResult};
+use crate::fragment::calls::{JobAdvance, JobEffect, JobFinish};
 use crate::fragment::{json_response, missing, Caller, FragmentCell, MetaKey};
 use crate::ops::{Invocation, JOB_ID_PREFIX};
 use crate::{js, keys};
+
+/// Why a key its owner's Vault lends does not go (`lends_not`): its link
+/// opens it, or it was a connector that runs other code now.
+const LENT_WHILE_LINKED: &str = "its owner's Vault lends nothing to an app shared by link or public: make it members only first";
+const LENT_UNMADE: &str = "this app was a connector that runs other code now, so it is lent nothing from its owner's Vault: an editor can set the app's own";
 use fragment_core::gather::Gathered;
 
-/// Set by the Workflow on its callbacks; the router never sets or passes it.
-pub const JOB_HEADER: &str = "x-fragment-job";
 /// How far a fetch carries the chain it is part of (another fragment's inbox reads it).
 pub const HOPS_HEADER: &str = "x-fragment-hops";
 /// What a fetch that is not a GET or a HEAD names its step by (`step_fetch`).
 const IDEMPOTENCY_HEADER: &str = "idempotency-key";
 /// A run whose Workflow could not be started is tried again this soon.
 const QUEUED_RETRY_MS: i64 = 10_000;
+
+/// The bridge's bound on a turn that says nothing (images/bridge/src/
+/// limits.rs, its own workspace): a copy, held to it by xtask's guards, as
+/// the shell's is. Past it, a turn's last record says no one is at work.
+const TURN_IDLE_MS_MAX: i64 = 15 * 60 * 1000;
+
+/// A launch under way (`launch_queued`), ended however it returns.
+struct Launching<'a>(&'a std::cell::Cell<bool>);
+
+impl Drop for Launching<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
 /// The attempt (replays count) at which a change of the app's code under
 /// a run holds it rather than starting it over, so code that keeps
 /// changing cannot spin it.
@@ -84,9 +104,10 @@ const CODE_CHANGED_ATTEMPTS_MAX: u32 = 8;
 
 /// Test fleets: the longest an advance is held (`hold-advances`), and how
 /// often a held one looks again.
-const TEST_HOLD_MAX_MS: u64 = 20_000;
-const TEST_HOLD_POLL_MS: u64 = 50;
-const LAUNCH_BATCH: usize = 25;
+pub(crate) const TEST_HOLD_MAX_MS: u64 = 20_000;
+pub(crate) const TEST_HOLD_POLL_MS: u64 = 50;
+/// Queued runs started a pass, in one `createBatch` (which takes at most 100).
+const LAUNCH_BATCH: usize = 100;
 /// Running runs checked against their Workflow per alarm, once they are this old.
 const RECONCILE_BATCH: i64 = 25;
 const RECONCILE_AFTER_MS: i64 = 60_000;
@@ -100,6 +121,14 @@ pub(crate) struct NewRun<'a> {
     pub via: Via,
     pub trigger: Option<String>,
     pub principal: &'a str,
+    /// Whose ask it is when that is someone else than its agent's owner
+    /// (`Invocation::other`): its own replays, and its paid steps capped
+    /// (ai.rs `paying`). App code's runs have none.
+    pub asker: Option<&'a str>,
+    /// Whom an agent's run acts for, its owner too (`Invocation::asker`):
+    /// whom its app is told it runs for (`ops::told`), and its calls'. No
+    /// key nor charge reads it. App code's runs have none.
+    pub acting_for: Option<&'a str>,
     pub role: Role,
     pub depth: u32,
     /// (operation id, input hash) when a caller named the run: calling
@@ -162,6 +191,12 @@ pub(crate) struct RunRow {
     pub trigger: Option<String>,
     /// Who it acts as: an identity, an anonymous visitor, or the fragment's own key.
     pub principal: String,
+    /// Whose ask it is, when that is someone else than its agent's owner
+    /// (`NewRun::asker`; Fragment step 15).
+    pub asker: Option<String>,
+    /// Whom an agent's run acts for (`NewRun::acting_for`): read through
+    /// `RunRow::acting_for`.
+    acting_for: Option<String>,
     pub role: Role,
     pub depth: u32,
     pub status: RunStatus,
@@ -173,7 +208,16 @@ pub(crate) struct RunRow {
     pub code: Option<String>,
 }
 
-const RUN_COLUMNS: &str = "id, op, via, trigger, principal, role, depth, status, attempt, created_at, finished_at, error, code";
+impl RunRow {
+    /// Whom it acts for, as its app is told (`ops::told`) and its calls
+    /// ask: whom its agent acted for, its owner too; one from before the
+    /// column has its other asker alone, if any (no evidence of more).
+    pub fn acting_for(&self) -> Option<&str> {
+        self.acting_for.as_deref().or(self.asker.as_deref())
+    }
+}
+
+const RUN_COLUMNS: &str = "id, op, via, trigger, principal, asker, acting_for, role, depth, status, attempt, created_at, finished_at, error, code";
 /// What a run's paid steps were charged (`charges`, ai.rs).
 const RUN_COST: &str = "(SELECT SUM(micros) FROM charges WHERE charges.run = runs.id) AS cost_micros";
 
@@ -190,6 +234,8 @@ fn run_row(r: &Value) -> RunRow {
         via: Via::from(text("via").to_string()),
         trigger: r["trigger"].as_str().map(str::to_string),
         principal: text("principal").to_string(),
+        asker: r["asker"].as_str().map(str::to_string),
+        acting_for: r["acting_for"].as_str().map(str::to_string),
         role: Role::parse(text("role")).unwrap_or_else(|| panic!("runs.role is a role: {r}")),
         depth: count("depth"),
         status: RunStatus::parse(text("status")).unwrap_or_else(|| panic!("runs.status is a run status: {r}")),
@@ -241,26 +287,6 @@ fn run_view(row: RunRow, cost_micros: Option<i64>, detail: Option<(Value, Option
     }
 }
 
-/// `POST /job/advance`
-#[derive(Deserialize)]
-struct AdvanceCall {
-    run: i64,
-    attempt: u32,
-    /// Steps taken so far: the cell kept each one's answer.
-    count: u32,
-    /// The last step, when it ran out of retries: its answer is the error
-    /// only the Workflow saw.
-    #[serde(default)]
-    failed: Option<FailedStep>,
-}
-
-#[derive(Deserialize)]
-struct FailedStep {
-    index: u32,
-    kind: String,
-    error: String,
-}
-
 /// A `steps` row: one step's answer as the cell kept it.
 #[derive(Deserialize)]
 struct StepRow {
@@ -288,34 +314,21 @@ impl StepRow {
     }
 }
 
-/// `POST /job/effect`: the step as the Workflow carries it, whose kind and
-/// args decode into a `Step` (a step that does not is the job's failure).
-#[derive(Deserialize)]
-struct EffectCall {
-    run: i64,
-    attempt: u32,
-    index: u32,
-    kind: String,
-    args: Value,
-    /// The Workflow's try of this step, from 1 (its step context's
-    /// `attempt`), when it says: a text step's timing reports it.
-    #[serde(default, rename = "try")]
-    tried: Option<u32>,
-}
-
-/// `POST /job/finish`
-#[derive(Deserialize)]
-struct FinishCall {
-    run: i64,
-    attempt: u32,
-    error: String,
-}
-
 /// What admits a delivery to a fragment's inbox: its inbox token, or, when
-/// its code names an inbox secret (`InboxSecret`), that header holding it.
+/// its code names an inbox (`InboxSecret`), its secret, by the delivery's
+/// headers.
 pub(crate) enum Admits {
     Token(String),
-    Secret { header: String, name: String, given: String },
+    Code { inbox: InboxDecl, headers: Headers },
+}
+
+/// What app code is handed of a record (a trigger's run, an inbox's
+/// answer query): `{channel, record}`, the record as it was before the
+/// platform stamped who wrote it and whose ask it was (FIN-615), so an
+/// app's own input schema reads it as it always has.
+fn app_input(record: &ChannelRecord) -> Value {
+    let unstamped = ChannelRecord { author: None, asker: None, mandate: None, ..record.clone() };
+    json!({ "channel": record.channel, "record": unstamped })
 }
 
 impl FragmentCell {
@@ -372,11 +385,15 @@ impl FragmentCell {
         Ok(true)
     }
 
-    /// Records a run: queued to start, or blocked. The caller launches
-    /// queued runs (`launch_queued`) once it is done writing.
+    /// Records a run: queued to start, or blocked. The alarm starts queued
+    /// runs (`launch_queued`), armed once the caller is done writing.
     pub(crate) fn start_run(&self, r: NewRun<'_>) -> CellResult<Started> {
         if let Some((id, sha)) = r.call {
-            let prior = self.rows("SELECT id, status, input_sha FROM runs WHERE principal = ? AND call_id = ?", vec![r.principal.into(), id.into()])?;
+            // keyed by its caller, and the asker they act for if another
+            let prior = self.rows(
+                "SELECT id, status, input_sha FROM runs WHERE principal = ? AND call_id = ? AND asker IS ?",
+                vec![r.principal.into(), id.into(), r.asker.map_or(SqlStorageValue::Null, Into::into)],
+            )?;
             if let Some(p) = prior.first() {
                 if p["input_sha"].as_str() != Some(sha) {
                     return Err(CellError::new(ErrorCode::ConflictingBody, "this operation id was already used with a different input"));
@@ -396,10 +413,13 @@ impl FragmentCell {
         } else if let Some(why) = r.owner_read_only.filter(|_| triggered) {
             Some(format!("{}: its triggers start no runs until then", crate::meter::read_only_refusal(why).message))
         } else if triggered
-            && self.count_of(
-                "SELECT COUNT(*) AS n FROM runs WHERE op = ? AND via NOT IN ('call', 'job') AND status != 'blocked' AND created_at > ?",
-                vec![r.op.into(), SqlStorageValue::Integer(now - 3_600_000)],
-            )? >= limits::TRIGGERED_RUNS_PER_HOUR
+            && fragment_core::connectors::trips_hourly_breaker(
+                self.count_of(
+                    "SELECT COUNT(*) AS n FROM runs WHERE op = ? AND via NOT IN ('call', 'job') AND status != 'blocked' AND created_at > ?",
+                    vec![r.op.into(), SqlStorageValue::Integer(now - 3_600_000)],
+                )?,
+                self.runs_connector()?,
+            )
         {
             let why = format!("{} triggered runs in the last hour", limits::TRIGGERED_RUNS_PER_HOUR);
             self.set_paused(r.op, true, "auto", &why)?;
@@ -415,13 +435,15 @@ impl FragmentCell {
         let opt = |s: Option<&str>| s.map_or(SqlStorageValue::Null, SqlStorageValue::from);
         let finished = if blocked.is_some() { SqlStorageValue::Integer(now) } else { SqlStorageValue::Null };
         let rows = self.rows(
-            "INSERT INTO runs (op, via, trigger, principal, role, depth, call_id, input_sha, input, status, attempt, error, created_at, finished_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?) RETURNING id",
+            "INSERT INTO runs (op, via, trigger, principal, asker, acting_for, role, depth, call_id, input_sha, input, status, attempt, error, created_at, finished_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?) RETURNING id",
             vec![
                 r.op.into(),
                 r.via.as_str().into(),
                 opt(r.trigger.as_deref()),
                 r.principal.into(),
+                opt(r.asker),
+                opt(r.acting_for),
                 r.role.as_str().into(),
                 SqlStorageValue::Integer(r.depth.into()),
                 call_id,
@@ -457,48 +479,95 @@ impl FragmentCell {
         Ok(format!("{}-a{attempt}", self.run_key(run)?))
     }
 
-    /// Starts the Workflows of queued runs, one launcher at a time. A
-    /// failure leaves them queued for the alarm to try again. Answers how
-    /// many it started.
+    /// Starts the Workflows of queued runs (at most `LAUNCH_BATCH`), from
+    /// the alarm alone and as its first call out (`alarm`), all in one
+    /// `createBatch`, with nothing awaited before it. A Workflow keeps the
+    /// subrequest budget of the call that made it, and on Cloudflare a call
+    /// a busy object makes after an await may take another request's deeper
+    /// budget: started behind other calls, runs lost 2 hops a generation
+    /// until a job's next call into an object failed ("Subrequest depth
+    /// limit exceeded") or `createBatch` made nothing (the D2b depth spike;
+    /// xtask/src/guards.rs holds the order). A request arms the alarm
+    /// (`arm_launch`). A failure leaves them queued, tried again
+    /// `QUEUED_RETRY_MS` later. Answers how many it started.
     pub(crate) async fn launch_queued(&self) -> usize {
-        let _one = self.launching.lock().await;
+        // a release that may not read this storage starts nothing, and an
+        // ended life has nothing to start
+        if self.schema.refused() || !matches!(self.meta(MetaKey::CreatedAt), Ok(Some(_))) {
+            return 0;
+        }
+        // one launcher at a time, held with no await
+        if self.launching.replace(true) {
+            return 0;
+        }
+        let _one = Launching(&self.launching);
+        // a start that cannot be made is tried again later, never at once
+        let later = || {
+            let _ = self.set_meta(MetaKey::LaunchRetryAt, &(js::now_ms() + QUEUED_RETRY_MS).to_string());
+        };
+        let retry: i64 = self.meta(MetaKey::LaunchRetryAt).ok().flatten().and_then(|s| s.parse().ok()).unwrap_or(0);
+        if retry > js::now_ms() {
+            return 0;
+        }
         let Ok(rows) =
             self.rows(&format!("SELECT {RUN_COLUMNS} FROM runs WHERE status = 'queued' ORDER BY id LIMIT ?"), vec![SqlStorageValue::Integer(LAUNCH_BATCH as i64)])
         else {
+            later();
             return 0;
         };
-        // most calls queue nothing: they read no more than this
+        // most passes queue nothing: they read no more than this
         if rows.is_empty() {
             return 0;
         }
-        let (Ok(name), Ok(incarnation)) = (self.name(), self.must(MetaKey::CreatedAt)) else { return 0 };
-        let mut started = 0;
+        let (Ok(name), Ok(incarnation)) = (self.name(), self.must(MetaKey::CreatedAt)) else {
+            later();
+            return 0;
+        };
+        let mut runs = Vec::with_capacity(rows.len());
         for run in rows.iter().map(run_row) {
-            let (id, attempt) = (run.id, run.attempt);
-            let Ok(instance) = self.instance_id(id, attempt) else { return started };
-            let params = json!({ "fragment": name, "incarnation": incarnation, "run": id, "attempt": attempt });
-            match js::jobs_create(self.env.as_ref(), &instance, &params).await {
-                Ok(()) => {
-                    let _ = self.exec(
-                        "UPDATE runs SET status = 'running', launched_at = ? WHERE id = ? AND attempt = ? AND status = 'queued'",
-                        vec![SqlStorageValue::Integer(js::now_ms()), SqlStorageValue::Integer(id), SqlStorageValue::Integer(attempt.into())],
-                    );
-                    self.event("run.started", &format!("{} run #{id} (attempt {attempt}, via {})", run.op, run.via.as_str()), json!({ "run": id, "attempt": attempt }));
-                    started += 1;
-                }
-                Err(e) => {
-                    self.event("run.launch-failed", &format!("run #{id}: its Workflow did not start: {}", e.message), json!({ "run": id }));
-                    let _ = self.schedule().await;
-                    return started;
-                }
-            }
+            let Ok(instance) = self.instance_id(run.id, run.attempt) else {
+                later();
+                return 0;
+            };
+            let params = json!({ "fragment": name, "incarnation": incarnation, "run": run.id, "attempt": run.attempt });
+            runs.push((instance, params, run));
         }
-        started
+        let items: Vec<(&str, &Value)> = runs.iter().map(|(instance, params, _)| (instance.as_str(), params)).collect();
+        let made = js::jobs_create_batch(self.env.as_ref(), &items).await;
+        if self.cfg.test_hooks {
+            self.held_launch().await;
+        }
+        // a life ended, or made again, while the batch was asked: nothing is
+        // written into the next (its runs' ids start again from 1, ended.rs),
+        // and its Workflows stop at their first call (`current_run`)
+        if self.meta(MetaKey::CreatedAt).ok().flatten().as_deref() != Some(incarnation.as_str()) {
+            return 0;
+        }
+        if let Err(e) = made {
+            let ids: Vec<i64> = runs.iter().map(|(_, _, run)| run.id).collect();
+            self.event("run.launch-failed", &format!("{} queued runs: their Workflows did not start: {}", ids.len(), e.message), json!({ "runs": ids }));
+            later();
+            return 0;
+        }
+        for (_, _, run) in &runs {
+            let (id, attempt) = (run.id, run.attempt);
+            let _ = self.exec(
+                "UPDATE runs SET status = 'running', launched_at = ? WHERE id = ? AND attempt = ? AND status = 'queued'",
+                vec![SqlStorageValue::Integer(js::now_ms()), SqlStorageValue::Integer(id), SqlStorageValue::Integer(attempt.into())],
+            );
+            self.event("run.started", &format!("{} run #{id} (attempt {attempt}, via {})", run.op, run.via.as_str()), json!({ "run": id, "attempt": attempt }));
+        }
+        runs.len()
     }
 
-    /// The run a Workflow callback is for, if it is still that attempt and
-    /// unfinished (a replay or a finish makes older instances stop).
-    fn current_run(&self, run: i64, attempt: u32) -> CellResult<Option<RunRow>> {
+    /// The run a Workflow callback is for, if it is of this fragment's
+    /// life (a Workflow from a deleted fragment's earlier life stops), and
+    /// still that attempt and unfinished (a replay or a finish makes older
+    /// instances stop).
+    fn current_run(&self, incarnation: &str, run: i64, attempt: u32) -> CellResult<Option<RunRow>> {
+        if self.meta(MetaKey::CreatedAt)?.as_deref() != Some(incarnation) {
+            return Ok(None);
+        }
         let rows = self.rows(
             &format!("SELECT {RUN_COLUMNS} FROM runs WHERE id = ? AND attempt = ? AND status IN ('queued', 'running')"),
             vec![SqlStorageValue::Integer(run), SqlStorageValue::Integer(attempt.into())],
@@ -513,12 +582,6 @@ impl FragmentCell {
             current.status = RunStatus::Running;
         }
         Ok(Some(current))
-    }
-
-    /// Whether a callback is from this fragment's life: a Workflow from a
-    /// deleted fragment's earlier life stops.
-    fn this_life(&self, incarnation: &str) -> CellResult<bool> {
-        Ok(self.meta(MetaKey::CreatedAt)?.as_deref() == Some(incarnation))
     }
 
     /// Records a run's outcome (once: a second report is ignored).
@@ -571,38 +634,18 @@ impl FragmentCell {
         Ok(())
     }
 
-    /// A callback from a run's Workflow (`/job/<route>`); one from an
-    /// earlier life of the fragment is told to stop.
-    pub(crate) async fn job_callback(&self, route: &str, body: &[u8]) -> CellResult<Value> {
-        fn decode<'a, T: Deserialize<'a>>(body: &'a [u8]) -> CellResult<T> {
-            serde_json::from_slice(body).map_err(|e| CellError::invalid(format!("a job callback: {e}")))
+    /// The Workflow gave up (`JobFinish`): the run is held with its error.
+    pub(crate) fn job_finish(&self, call: JobFinish) -> CellResult<()> {
+        if let Some(run) = self.current_run(&call.incarnation, call.run, call.attempt)? {
+            self.finish_run(&run, Err(call.error))?;
         }
-        /// Every callback names the fragment's life it is from.
-        #[derive(Deserialize)]
-        struct Life {
-            incarnation: String,
-        }
-        if !self.this_life(&decode::<Life>(body)?.incarnation)? {
-            return Ok(json!({ "stop": true }));
-        }
-        match route {
-            "advance" => self.advance(decode(body)?).await,
-            "effect" => self.job_effect(decode(body)?).await,
-            "finish" => {
-                let call: FinishCall = decode(body)?;
-                if let Some(run) = self.current_run(call.run, call.attempt)? {
-                    self.finish_run(&run, Err(call.error))?;
-                }
-                Ok(json!({ "ok": true }))
-            }
-            _ => Err(CellError::new(ErrorCode::NotFound, format!("no route /job/{route}"))),
-        }
+        Ok(())
     }
 
-    /// `POST /job/advance`
-    async fn advance(&self, call: AdvanceCall) -> CellResult<Value> {
+    /// The Workflow's advance (`JobAdvance`).
+    pub(crate) async fn job_advance(&self, call: JobAdvance) -> CellResult<Value> {
         let (run_id, attempt, count) = (call.run, call.attempt, call.count);
-        let Some(run) = self.current_run(run_id, attempt)? else { return Ok(json!({ "stop": true })) };
+        let Some(run) = self.current_run(&call.incarnation, run_id, attempt)? else { return Ok(json!({ "stop": true })) };
         let fail = |why: String| -> CellResult<Value> {
             self.finish_run(&run, Err(why.clone()))?;
             Ok(json!({ "failed": why }))
@@ -662,8 +705,12 @@ impl FragmentCell {
             OpKind::Job => {
                 let facet = self.facet()?;
                 self.sweep(&facet).await?;
+                // told whose ask it runs, as an op is (`ops::told`): its
+                // asker, beside its agent; its signer stays the ledger's
+                let (told, agent) = crate::ops::told(&run.principal, run.acting_for());
                 let meta = json!({
-                    "principal": npub::display(&run.principal),
+                    "principal": told,
+                    "agent": agent,
                     "role": run.role,
                     "run": run_id,
                     "attempt": attempt,
@@ -732,6 +779,39 @@ impl FragmentCell {
             self.later();
         }
         Ok(json!({ "stop": true }))
+    }
+
+    /// Whether queued runs wait to start now (`launch_due_at`, no failed
+    /// start's retry pending): the alarm's pass then leaves its card's shot
+    /// for the next pass, which starts them first.
+    pub(crate) fn launch_waiting(&self) -> CellResult<bool> {
+        Ok(self.launch_due_at()?.is_some_and(|at| at <= js::now_ms()))
+    }
+
+    /// Test fleets: waits while `hold-card` is on, at most
+    /// `TEST_HOLD_MAX_MS`, the alarm's pass where it chooses its card's shot.
+    pub(crate) async fn held_card(&self) {
+        for _ in 0..TEST_HOLD_MAX_MS / TEST_HOLD_POLL_MS {
+            if !self.test_hold_card.get().0 {
+                break;
+            }
+            self.test_hold_card.set((true, true));
+            Delay::from(Duration::from_millis(TEST_HOLD_POLL_MS)).await;
+        }
+        self.test_hold_card.set((self.test_hold_card.get().0, false));
+    }
+
+    /// Test fleets: waits while `hold-launch` is on, at most
+    /// `TEST_HOLD_MAX_MS`, a batch made and not yet written (`waiting`).
+    async fn held_launch(&self) {
+        for _ in 0..TEST_HOLD_MAX_MS / TEST_HOLD_POLL_MS {
+            if !self.test_hold_launch.get().0 {
+                break;
+            }
+            self.test_hold_launch.set((true, true));
+            Delay::from(Duration::from_millis(TEST_HOLD_POLL_MS)).await;
+        }
+        self.test_hold_launch.set((self.test_hold_launch.get().0, false));
     }
 
     /// Test fleets: waits while `hold-advances` is on, at most
@@ -810,14 +890,15 @@ impl FragmentCell {
         Ok(stored_json(row, "input"))
     }
 
-    /// `POST /job/effect`: one step, performed and its answer kept (a
-    /// value, or a lasting failure the job sees) before the reply; a
-    /// passing failure is a 502, which the Workflow retries. A step that
-    /// already has a kept answer (its reply was lost) is not performed again;
-    /// one kept as another kind (a job that did not reach its steps in the
-    /// same order) is the next advance's to refuse, in the app's platform code.
-    async fn job_effect(&self, call: EffectCall) -> CellResult<Value> {
-        let Some(run) = self.current_run(call.run, call.attempt)? else { return Ok(json!({ "stop": true })) };
+    /// The Workflow's effect (`JobEffect`): one step, performed and its
+    /// answer kept (a value, or a lasting failure the job sees) before the
+    /// reply; a passing failure is a 502, which the Workflow retries. A
+    /// step that already has a kept answer (its reply was lost) is not
+    /// performed again; one kept as another kind (a job that did not reach
+    /// its steps in the same order) is the next advance's to refuse, in the
+    /// app's platform code.
+    pub(crate) async fn job_effect(&self, call: JobEffect) -> CellResult<Value> {
+        let Some(run) = self.current_run(&call.incarnation, call.run, call.attempt)? else { return Ok(json!({ "stop": true })) };
         let index = call.index;
         if index as usize >= limits::JOB_STEPS_MAX {
             return Err(CellError::invalid(format!("step {index}: a job takes at most {} steps", limits::JOB_STEPS_MAX)));
@@ -879,6 +960,7 @@ impl FragmentCell {
             // what the fragment's own page reads, read for its code: who is
             // in it, their names, and who is here
             Step::Members {} => self.member_list().map(|l| json!(l)).map_err(|e| StepFail::Retry(e.message)),
+            Step::Read { fragment, op, input } => self.step_read(run, index, &fragment, &op, input).await,
             Step::People { ids } => {
                 if ids.len() > fragment_core::steps::PEOPLE_MAX {
                     return Err(permanent(format!("job.people names at most {} identities at once", fragment_core::steps::PEOPLE_MAX)));
@@ -904,9 +986,12 @@ impl FragmentCell {
             return Err(permanent(format!("{op} needs the {} role; this run acts as {}", decl.role.as_str(), run.role.as_str())));
         }
         let child = decl.kind == OpKind::Job;
+        // whom the run acts for is its call's too; its asker, if another
+        // than its agent's owner, keys and caps the call as it does the run
         let inv = Invocation {
             principal: &run.principal,
-            asker: None,
+            asker: run.acting_for(),
+            other: run.asker.as_deref(),
             role: run.role,
             op,
             decl,
@@ -935,24 +1020,120 @@ impl FragmentCell {
     /// `Idempotency-Key`, the same on every try and replay, unless the job
     /// named its own: a vendor that honours the header acts on it once.
     /// Secret `name`'s value, for a fetch to `url`: a secret's name, set,
-    /// for that host.
-    async fn fill(&self, name: &str, url: &url::Url) -> Result<String, StepFail> {
+    /// for that host; its own first, else one its owner lends it (`lent`),
+    /// and whether it was lent.
+    async fn fill(&self, name: &str, url: &url::Url) -> Result<(String, bool), StepFail> {
         if !valid_secret_name(name) {
             return Err(permanent(format!("{{{{{name}}}}} is not a secret name (^[A-Z][A-Z0-9_]*$)")));
         }
         // its hosts and its sealed value read in one statement, so the value
         // opened is the one those hosts were set with
-        let stored = self
-            .stored_secret(name)
-            .map_err(|e| StepFail::Retry(e.message))?
-            .ok_or_else(|| permanent(format!("no secret named {name} (set it with `fragment secret set <fragment> {name} --to <the API's host>`)")))?;
+        let Some(stored) = self.stored_secret(name).map_err(|e| StepFail::Retry(e.message))? else {
+            return Ok((self.lent(name, url).await?, true));
+        };
         fragment_core::secrets::may_fill(&stored.hosts, url, self.cfg.egress_local).map_err(|why| permanent(why.message(name)))?;
         let secret = self.open_secret(name, &stored.sealed).await.map_err(|e| StepFail::Retry(e.message))?;
-        String::from_utf8(secret).map_err(|_| permanent(format!("secret {name} is not UTF-8 text")))
+        Ok((String::from_utf8(secret).map_err(|_| permanent(format!("secret {name} is not UTF-8 text")))?, false))
+    }
+
+    /// Secret `name` lent by its owner's Vault (FIN-615, PR 12; docs/
+    /// secrets.md, "A person's Vault"), for a fetch to `url`, where it holds
+    /// none of its own by that name: the one its owner bound to this app as
+    /// `name`, toward one of its hosts, and checked against them as its own
+    /// is. Asked only then, so an app that holds its keys waits on no hop.
+    /// An owner who is no person (an org's app) has no Vault, and while its
+    /// link opens it, it is lent nothing (a key is reach: reach.rs); nor
+    /// ever once it was a connector that ran other code (`Unmade`: what was
+    /// lent it while it was its owner's alone to edit is not the new
+    /// code's to send): `lends_not`.
+    async fn lent(&self, name: &str, url: &url::Url) -> Result<String, StepFail> {
+        let retry = |e: CellError| StepFail::Retry(e.message);
+        let needs = || permanent(format!("This app needs {name}. Its owner can lend it from their Vault, or an editor can set the app's own."));
+        let Some(owner) = self.meta(MetaKey::Owner).map_err(retry)?.filter(|o| npub::is_identity(o)) else {
+            return Err(needs());
+        };
+        if let Some(why) = self.lends_not().map_err(retry)? {
+            return Err(permanent(format!("{name}: {why}")));
+        }
+        let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+        match crate::vault::lent(&self.env, &owner, &self.name().map_err(retry)?, name, host).await {
+            Ok(crate::vault::Lent(value, hosts)) => {
+                fragment_core::secrets::may_fill(&hosts, url, self.cfg.egress_local).map_err(|why| permanent(why.message(name)))?;
+                Ok(value)
+            }
+            Err(e) if e.code == ErrorCode::NotConnected => Err(needs()),
+            Err(e) if matches!(e.code, ErrorCode::Forbidden | ErrorCode::InvalidRequest) => Err(permanent(e.message)),
+            Err(e) => Err(retry(e)),
+        }
+    }
+
+    /// Why a key its owner's Vault lends may not go now, if it may not:
+    /// ever once it was a connector that ran other code (`Unmade`), and
+    /// while its link opens it (FIN-352: a key is reach). Read before the
+    /// Vault is asked and again as the fetch is sent, so a change meanwhile
+    /// sends none.
+    fn lends_not(&self) -> CellResult<Option<&'static str>> {
+        if self.meta(MetaKey::Unmade)?.is_some() {
+            return Ok(Some(LENT_UNMADE));
+        }
+        Ok((self.visibility()? != fragment_proto::Visibility::Members).then_some(LENT_WHILE_LINKED))
+    }
+
+    /// `job.read(fragment, op, input)` (FIN-615, PR 16b): `fragment`'s query
+    /// `op`, asked as this app's viewer, and only where that is its owner in
+    /// person (whose own call started the run: an agent's is capped where
+    /// it reads, so it reads as itself) while the app is theirs alone: no
+    /// one else in it (`Sharing::only_you`), and its code never written at
+    /// anyone else's ask (`MetaKey::OthersWrote`). So no one else's code
+    /// reads their things, and no one else sees what it read while it stays
+    /// so (SHIP IT, 2026-11-26; anyone else's view waits on the one ask, PR
+    /// 10). The fragment read decides what its owner may read there, and
+    /// answers a query alone (`api_op`'s `reads`). Its `result`; a refusal
+    /// fails the step.
+    async fn step_read(&self, run: &RunRow, index: u32, fragment: &str, op: &str, input: Value) -> Result<Value, StepFail> {
+        let retry = |e: CellError| StepFail::Retry(e.message);
+        if !fragment_proto::valid_fragment_name(fragment) || !fragment_proto::valid_op_name(op) {
+            return Err(permanent("job.read names a fragment (label--suffix) and one of its queries"));
+        }
+        let owner = self.must(MetaKey::Owner).map_err(retry)?;
+        let in_person = run.acting_for().is_none() && npub::display(&run.principal) == npub::display(&owner);
+        if !in_person || self.meta(MetaKey::OthersWrote).map_err(retry)?.is_some() || !self.sharing_counts().map_err(retry)?.only_you() {
+            return Err(permanent("This app can read your other apps only while it's yours alone."));
+        }
+        let cfg = &self.cfg;
+        let identity = fragment_proto::Identity { id: owner, kind: fragment_proto::IdentityKind::Person, owner: None, held: None };
+        let url = Url::parse(&format!("{}/api/f/{fragment}/reads/{op}", cfg.platform())).map_err(|e| permanent(e.to_string()))?;
+        let routed = crate::routed::Routed { name: fragment.to_string(), url, signed: Some(crate::routed::Signed::new(identity, None)), credential: None };
+        let body = json!({ "id": format!("read:{}:{index}", run.id), "input": input }).to_string();
+        let mut resp = routed.ask(&self.env, Method::Post, &format!("/api/reads/{op}"), Some(&body), None).await.map_err(retry)?;
+        let status = resp.status_code();
+        let text = resp.text().await.map_err(|e| StepFail::Retry(e.to_string()))?;
+        let answer: Value = crate::json_text(&text).unwrap_or(Value::Null);
+        match status {
+            200..=299 => Ok(answer["result"].clone()),
+            429 | 500.. => Err(StepFail::Retry(format!("{fragment} answered {status}"))),
+            _ => Err(permanent(format!("{fragment}: {}", answer["message"].as_str().unwrap_or("refused")))),
+        }
     }
 
     async fn step_fetch(&self, run: &RunRow, index: u32, f: Fetch) -> Result<Value, StepFail> {
-        let url = egress::check(&f.url, self.cfg.egress_local, &self.cfg.egress_allow).map_err(permanent)?;
+        // a SimpleX connector's call to its own door (cell/door.mjs), never
+        // the internet's; any other fragment's fetch of the door's host is refused
+        let blessed = self.blessed().map_err(|e| StepFail::Retry(e.message))?;
+        let door = fragment_core::door::door_route(&f.url, blessed.as_deref()).map_err(permanent)?;
+        let to_door = door.is_some();
+        // a file of its owner's SimpleX app, or for it: between the
+        // connector's blobs and its own door alone, never the internet
+        if (f.blob.is_some() || f.keep) && !to_door {
+            return Err(permanent(format!("a fetch carries one of its blobs, or keeps its answer as one, to and from https://{}/ alone", fragment_core::door::DOOR_HOST)));
+        }
+        if f.blob.is_some() && f.body.is_some() {
+            return Err(permanent("a fetch's body is its text or one of its blobs, not both"));
+        }
+        let url = match door {
+            Some(url) => url,
+            None => egress::check(&f.url, self.cfg.egress_local, &self.cfg.egress_allow).map_err(permanent)?,
+        };
         // a connector bound as a door that is shut sends nothing (doors.rs)
         if let Some(why) = self.door_shut().map_err(|e| StepFail::Retry(e.message))? {
             return Err(permanent(why));
@@ -978,28 +1159,32 @@ impl FragmentCell {
             }
         }
         let headers = Headers::new();
-        // every value it fills, a header's or the URL's, is named as its
-        // placeholder in what goes back to the job (`redact`, below)
-        let mut filled = BTreeMap::new();
+        // each secret it names, its headers' then its URL's (checked against
+        // its host as it stands), opened once: the value it carries is the
+        // one named back as its placeholder in what goes back to the job
+        // (`redact`, below), whatever is set meanwhile
+        let mut filled: BTreeMap<String, String> = BTreeMap::new();
+        let mut lent = false;
+        let names: Vec<String> = f.headers.values().flat_map(|v| placeholders(v)).map(str::to_string).chain(in_url.iter().cloned()).collect();
+        for name in names {
+            if let std::collections::btree_map::Entry::Vacant(slot) = filled.entry(name) {
+                let (secret, was_lent) = self.fill(slot.key(), &url).await?;
+                lent |= was_lent;
+                slot.insert(secret);
+            }
+        }
         for (k, given) in &f.headers {
             let mut value = given.clone();
             for name in placeholders(given) {
-                let secret = self.fill(name, &url).await?;
-                value = value.replace(&format!("{{{{{name}}}}}"), &secret);
-                filled.insert(name.to_string(), secret);
+                value = value.replace(&format!("{{{{{name}}}}}"), &filled[name]);
             }
             headers.set(k, &value).map_err(|e| permanent(format!("header {k}: {e}")))?;
         }
-        // the URL's own: checked against its host as it stands, then filled
-        let mut opened = BTreeMap::new();
-        for name in &in_url {
-            opened.insert(name.clone(), self.fill(name, &url).await?);
-        }
         // a URL that names no secret goes as the job wrote it
-        let url = if opened.is_empty() {
+        let url = if in_url.is_empty() {
             url
         } else {
-            fragment_core::secrets::fill_url(&url, |name| opened.get(name).cloned().ok_or_else(|| format!("{{{{{name}}}}} unopened"))).map_err(|why| match why {
+            fragment_core::secrets::fill_url(&url, |name| filled.get(name).cloned().ok_or_else(|| format!("{{{{{name}}}}} unopened"))).map_err(|why| match why {
                 fragment_core::secrets::UrlUnfilled::Value(why) => permanent(why),
                 fragment_core::secrets::UrlUnfilled::Moved => permanent("a secret's value would change where this fetch goes (its host, or its path's segments or query's parameters): it is not sent"),
             })?
@@ -1008,13 +1193,40 @@ impl FragmentCell {
         // wrote it, however the vendor spelled it: a failure's message, and
         // an answer that echoes the request (a redirect's `location`, an
         // error page, a debug echo of its headers)
-        filled.extend(opened);
         let redact = |text: String| fragment_core::secrets::redact(text, &filled);
         if !matches!(method, Method::Get | Method::Head) && !f.headers.keys().any(|k| k.eq_ignore_ascii_case(IDEMPOTENCY_HEADER)) {
             let key = format!("{}-s{index}", self.run_key(run.id).map_err(|e| StepFail::Retry(e.message))?);
             headers.set(IDEMPOTENCY_HEADER, &key).map_err(|e| permanent(e.to_string()))?;
         }
         headers.set(HOPS_HEADER, &(run.depth + 1).to_string()).map_err(|e| permanent(e.to_string()))?;
+        // its door is its own life's (`door_id`: a name made again reaches
+        // another), told so by the platform alone (whatever headers the job
+        // set), and asked only its jobs' routes (`/job/…`), never its
+        // runner's or its levers'
+        let door = match to_door {
+            true => {
+                let retry = |e: CellError| StepFail::Retry(e.message);
+                let (name, life) = (self.name().map_err(retry)?, self.must(MetaKey::Npub).map_err(retry)?);
+                let id = fragment_core::door::door_id(&name, &life).ok_or_else(|| permanent(format!("{name} names no door")))?;
+                headers.set(fragment_core::door::CONNECTOR_HEADER, &name).map_err(|e| permanent(e.to_string()))?;
+                headers.set(fragment_core::door::DOOR_NAME_HEADER, &id).map_err(|e| permanent(e.to_string()))?;
+                Some(id)
+            }
+            false => None,
+        };
+        // one of its blobs, streamed as the body with its length
+        let blob = match &f.blob {
+            Some(sha) => {
+                let found = match fragment_core::blob::valid_sha(sha) {
+                    true => js::blob_get(&self.env, js::BLOBS, &self.blob_key(sha).map_err(|e| StepFail::Retry(e.message))?, None).await.map_err(|e| StepFail::Retry(e.message))?,
+                    false => None,
+                };
+                let found = found.ok_or_else(|| permanent(format!("{} is none of its blobs", sha.chars().take(64).collect::<String>())))?;
+                headers.set("content-length", &found.size.to_string()).map_err(|e| permanent(e.to_string()))?;
+                Some(found.body)
+            }
+            None => None,
+        };
         let mut init = RequestInit::new();
         // A redirect comes back to the job as its 3xx: following it here
         // would skip the egress check for where it points.
@@ -1025,10 +1237,33 @@ impl FragmentCell {
             }
             init.with_body(Some(JsValue::from_str(&body)));
         }
-        let req = Request::new_with_init(url.as_str(), &init).map_err(|e| permanent(redact(e.to_string())))?;
+        if let Some(body) = blob {
+            // to its door, another object, through a stream of its own
+            // (`js::passed_on`, Cloudflare's reorder)
+            let body = match door {
+                Some(_) => js::passed_on(body.into()),
+                None => body.into(),
+            };
+            init.with_body(Some(body));
+        }
+        let to = if door.is_some() { format!("https://{}/job{}", fragment_core::door::DOOR_HOST, url.path()) } else { url.as_str().to_string() };
+        // a lent key goes only while its link does not open it, decided in
+        // the turn it is sent: its owner's Vault was asked meanwhile
+        if lent {
+            if let Some(why) = self.lends_not().map_err(|e| StepFail::Retry(e.message))? {
+                return Err(permanent(why));
+            }
+        }
+        let req = Request::new_with_init(&to, &init).map_err(|e| permanent(redact(e.to_string())))?;
         let host = url.host_str().unwrap_or("").to_string();
         let max = limits::FETCH_RESPONSE_MAX_BYTES;
-        let answer = crate::cs::fetch_all(req, Duration::from_millis(limits::FETCH_TIMEOUT_MS), max).await.map_err(|e| StepFail::Retry(redact(format!("{host}: {}", e.message))))?;
+        let deadline = Duration::from_millis(limits::FETCH_TIMEOUT_MS);
+        let answer = match &door {
+            Some(name) if f.keep => return self.keep_file(crate::routed::send(&self.env, "SIMPLEX_DOOR", name, req), deadline, &host, &redact).await,
+            Some(name) => crate::cs::answer_all(crate::routed::send(&self.env, "SIMPLEX_DOOR", name, req), deadline, max).await,
+            None => crate::cs::fetch_all(req, deadline, max).await,
+        };
+        let answer = answer.map_err(|e| StepFail::Retry(redact(format!("{host}: {}", e.message))))?;
         let status = answer.status;
         if status == 429 || status >= 500 {
             return Err(StepFail::Retry(format!("{host} answered {status}")));
@@ -1040,6 +1275,55 @@ impl FragmentCell {
         Ok(json!({ "status": status, "headers": out_headers, "body": redact(String::from_utf8_lossy(&answer.body).into_owned()) }))
     }
 
+    /// A door's answer to a fetch that keeps it (`keep`): a 2xx's body, the
+    /// file its `FILE_SHA_HEADER` names, stored as that blob of this
+    /// fragment's, its bytes checked against the name as they stream in
+    /// (stored and recorded already, nothing is read), typed as the door said when that
+    /// is passive media; answered `{status, headers, blob: {sha256, size,
+    /// type}}`. Any other answer, as a fetch's.
+    async fn keep_file(&self, send: impl std::future::Future<Output = CellResult<Response>>, deadline: Duration, host: &str, redact: &dyn Fn(String) -> String) -> Result<Value, StepFail> {
+        let retry = |e: CellError| StepFail::Retry(redact(format!("{host}: {}", e.message)));
+        let kept = async {
+            let mut resp = send.await.map_err(retry)?;
+            let status = resp.status_code();
+            if status == 429 || status >= 500 {
+                return Err(StepFail::Retry(format!("{host} answered {status}")));
+            }
+            let headers: Map<String, Value> = resp.headers().entries().map(|(k, v)| (k.to_ascii_lowercase(), Value::String(redact(v)))).gathered();
+            if !(200..300).contains(&status) {
+                let (body, _) = crate::cs::read_answer(&mut resp, limits::FETCH_RESPONSE_MAX_BYTES).await.map_err(retry)?;
+                return Ok(json!({ "status": status, "headers": headers, "body": redact(String::from_utf8_lossy(&body).into_owned()) }));
+            }
+            let sha = headers.get(fragment_core::door::FILE_SHA_HEADER).and_then(Value::as_str).filter(|s| fragment_core::blob::valid_sha(s)).ok_or_else(|| permanent(format!("{host} named no file ({})", fragment_core::door::FILE_SHA_HEADER)))?.to_string();
+            let size = headers.get("content-length").and_then(Value::as_str).and_then(|l| l.parse::<u64>().ok()).filter(|n| (1..=limits::BLOB_MAX_BYTES).contains(n)).ok_or_else(|| permanent(format!("{host} answered a file of no length it said, or past {} bytes", limits::BLOB_MAX_BYTES)))?;
+            let mime = headers.get("content-type").and_then(Value::as_str).and_then(fragment_core::blob::served_type);
+            let key = self.blob_key(&sha).map_err(retry)?;
+            // stored already only where a verified write recorded it (its
+            // row): bytes at the key with none are hashed again here
+            let recorded = !self.rows("SELECT 1 FROM blobs WHERE sha = ?", vec![sha.as_str().into()]).map_err(retry)?.is_empty();
+            if !recorded || js::blob_head(&self.env, &key).await.map_err(retry)?.is_none() {
+                let ResponseBody::Stream(body) = resp.body() else { return Err(permanent(format!("{host} answered no bytes"))) };
+                let body = body.clone();
+                let digest = js::blob_put(&self.env, &key, body, size, &sha).await.map_err(retry)?;
+                // a copy damaged on its way (FIN-775): never kept (R2 checks
+                // the name as it stores it, so a copy stored meanwhile
+                // stays), and asked for again, its door's own whole (it
+                // named it as it holds it)
+                if digest != sha {
+                    return Err(StepFail::Retry(format!("{host}'s file came damaged on its way: it hashes to {digest}, not {sha}")));
+                }
+            }
+            self.record_blob(&sha, size, mime).map_err(retry)?;
+            Ok(json!({ "status": status, "headers": headers, "body": "", "blob": { "sha256": sha, "size": size, "type": mime } }))
+        };
+        let timer = Delay::from(deadline);
+        futures_util::pin_mut!(kept, timer);
+        match futures_util::future::select(kept, timer).await {
+            futures_util::future::Either::Left((kept, _)) => kept,
+            futures_util::future::Either::Right(_) => Err(StepFail::Retry(format!("{host}: no whole file within {deadline:?}"))),
+        }
+    }
+
     /// `job.publish(channel, body, kind)`: keyed by (run, step), so a
     /// retried step appends nothing twice, and starts what its record's
     /// triggers did not start before.
@@ -1048,9 +1332,11 @@ impl FragmentCell {
         // the one check a mutation's records meet too, on its channel's
         // declaration alone
         let decl = self.declared_channel(channel).map_err(retry)?;
-        fragment_core::effects::check_record(channel, kind, &body, decl.as_ref(), self.hosted_door().map_err(retry)?.as_ref()).map_err(permanent)?;
+        let hosted = self.hosted_door().map_err(retry)?;
+        fragment_core::effects::check_record(channel, kind, &body, decl.as_ref(), hosted.as_ref()).map_err(permanent)?;
+        let author = self.code_author(run.code.as_deref(), hosted.is_some()).map_err(retry)?;
         let key = format!("{JOB_ID_PREFIX}{}", run.id);
-        let (record, appended) = self.append_once(channel, &run.principal, kind, &body, &key, i64::from(index)).map_err(retry)?;
+        let (record, appended) = self.append_once(channel, (&run.principal, author, None), kind, &body, (&key, i64::from(index))).map_err(retry)?;
         self.published(&record, appended, run.depth + 1, &mut js::Laps::start()).await.map_err(retry)?;
         Ok(json!({ "seq": record.seq }))
     }
@@ -1066,7 +1352,7 @@ impl FragmentCell {
         let key = format!("{JOB_ID_PREFIX}{}:{index}", run.id);
         let message = format!("{} run {}: {} {path}", run.op, run.id, if bytes.is_some() { "write" } else { "remove" });
         let writes = [crate::files::FileWrite { path, bytes }];
-        match self.commit_files(&key, &writes, &expected, &message, &run.principal, run.depth).await.map_err(settle_files)? {
+        match self.commit_files(&key, &writes, &expected, &message, &run.principal, run.acting_for(), run.depth).await.map_err(settle_files)? {
             crate::files::Wrote::Commit(sha) => Ok(json!({ "commit": sha })),
             crate::files::Wrote::Conflict(why) => Err(permanent(format!("conflict: {why}"))),
         }
@@ -1094,7 +1380,7 @@ impl FragmentCell {
         // read after the wait, so the runs start from the code installed now
         let ops = self.channel_triggers(record)?;
         let own = self.own_key()?;
-        let input = json!({ "channel": record.channel, "record": record });
+        let input = app_input(record);
         let mut started = vec![];
         for (i, op) in ops.iter().enumerate() {
             if i + 1 == ops.len() {
@@ -1108,6 +1394,8 @@ impl FragmentCell {
                 via: Via::Channel,
                 trigger: Some(record.channel.clone()),
                 principal: &own,
+                asker: None,
+                acting_for: None,
                 role: Role::Editor,
                 depth,
                 call: Some((&call_id, &sha)),
@@ -1133,6 +1421,8 @@ impl FragmentCell {
                 via: Via::Files,
                 trigger: Some(pattern.clone()),
                 principal: &self.own_key()?,
+                asker: None,
+                acting_for: None,
                 role: Role::Editor,
                 depth,
                 call: None,
@@ -1161,6 +1451,8 @@ impl FragmentCell {
                 via: Via::Installed,
                 trigger: Some(code.to_string()),
                 principal: &self.own_key()?,
+                asker: None,
+                acting_for: None,
                 role: Role::Editor,
                 depth: self.commit_depth(Some(sha))?,
                 call: None,
@@ -1225,7 +1517,7 @@ impl FragmentCell {
         match started.await {
             Ok(0) => {}
             Ok(_) => {
-                self.launch_queued().await;
+                self.arm_launch().await;
             }
             Err(e) => self.event("woke.failed", &e.message, json!({ "code": e.code })),
         }
@@ -1318,6 +1610,8 @@ impl FragmentCell {
                 via: Via::Woke,
                 trigger: None,
                 principal: &self.own_key()?,
+                asker: None,
+                acting_for: None,
                 role: Role::Editor,
                 depth: 0,
                 call: None,
@@ -1411,6 +1705,8 @@ impl FragmentCell {
                     via: Via::Cron,
                     trigger: Some(expr.to_string()),
                     principal: &self.own_key()?,
+                    asker: None,
+                    acting_for: None,
                     role: Role::Editor,
                     depth: 0,
                     call: None,
@@ -1433,9 +1729,37 @@ impl FragmentCell {
             .rows("SELECT MIN(at) AS at FROM (SELECT MIN(next_at) AS at FROM schedules UNION ALL SELECT MIN(next_at) AS at FROM record_schedules)", vec![])?
             .first()
             .and_then(|r| r["at"].as_i64());
-        let queued = self.count_of("SELECT COUNT(*) AS n FROM runs WHERE status = 'queued'", vec![])? > 0;
-        let retry = queued.then(|| js::now_ms() + QUEUED_RETRY_MS);
-        Ok([cron, retry].into_iter().flatten().min())
+        Ok([cron, self.launch_due_at()?].into_iter().flatten().min())
+    }
+
+    /// When queued runs' Workflows are due to start: now (the alarm starts
+    /// them, `launch_queued`), or once a start that failed may be tried
+    /// again; none queued, never.
+    fn launch_due_at(&self) -> CellResult<Option<i64>> {
+        if self.count_of("SELECT COUNT(*) AS n FROM runs WHERE status = 'queued'", vec![])? == 0 {
+            return Ok(None);
+        }
+        let retry: i64 = self.meta(MetaKey::LaunchRetryAt)?.and_then(|s| s.parse().ok()).unwrap_or(0);
+        Ok(Some(retry.max(js::now_ms())))
+    }
+
+    /// After a request that may have queued runs: the alarm armed to start
+    /// them, soon (`launch_queued`), never their Workflows here. Answers
+    /// whether it armed it.
+    pub(crate) async fn arm_launch(&self) -> bool {
+        let due = match self.launch_due_at() {
+            Ok(Some(at)) => at,
+            Ok(None) => return false,
+            Err(e) => {
+                console_error!("{}", json!({ "event": "launch.arm-failed", "code": e.code, "message": e.message }));
+                return false;
+            }
+        };
+        if let Err(e) = self.schedule_by(due).await {
+            console_error!("{}", json!({ "event": "launch.arm-failed", "code": e.code, "message": e.message }));
+            return false;
+        }
+        true
     }
 
     /// From the alarm: a running run whose Workflow ended without reporting
@@ -1462,12 +1786,24 @@ impl FragmentCell {
         }
     }
 
-    /// From the alarm: finished runs past their retention go.
+    /// From the alarm: finished runs past their retention go, and past the
+    /// count kept, all but those that guard a call that ran, which a retry
+    /// may still repeat (`run_retention`): they stay until their window
+    /// ends, a succeeded one shed to its guard, so a retry never starts a
+    /// run that ran twice.
     pub(crate) fn trim_runs(&self) -> CellResult<()> {
+        let now = js::now_ms();
+        let window_start = now - crate::channels::retry_horizon_ms();
         self.exec(
-            "DELETE FROM runs WHERE status NOT IN ('queued', 'running') AND (finished_at < ? OR id <= (SELECT MAX(id) FROM runs) - ?)",
-            vec![SqlStorageValue::Integer(js::now_ms() - limits::RUN_RETENTION_MS), SqlStorageValue::Integer(limits::RUNS_KEPT)],
+            run_retention::RUNS_TRIM_SQL,
+            vec![
+                SqlStorageValue::Integer(now - limits::RUN_RETENTION_MS),
+                SqlStorageValue::Integer(limits::RUNS_KEPT),
+                SqlStorageValue::Integer(window_start),
+                SqlStorageValue::Integer(limits::HELD_RUNS_GUARDED),
+            ],
         )?;
+        self.exec(run_retention::RUNS_SHED_SQL, vec![SqlStorageValue::Integer(window_start), SqlStorageValue::Integer(limits::RUNS_KEPT)])?;
         // a run's charges, what its steps bought and asked for go with it (the ledger keeps the month's usage)
         self.exec("DELETE FROM charges WHERE run NOT IN (SELECT id FROM runs)", vec![])?;
         self.exec("DELETE FROM paid WHERE run NOT IN (SELECT id FROM runs)", vec![])?;
@@ -1485,9 +1821,9 @@ impl FragmentCell {
             q.push_str(" AND status = ?");
             binds.push(s.as_str().into());
         }
-        if let Some(op) = op {
+        if let Some(op) = &op {
             q.push_str(" AND op = ?");
-            binds.push(op.into());
+            binds.push(op.as_str().into());
         }
         q.push_str(" ORDER BY id DESC LIMIT ?");
         binds.push(SqlStorageValue::Integer(limit.clamp(1, 200) as i64));
@@ -1498,8 +1834,15 @@ impl FragmentCell {
             let shown = self.input_shown(role, &run)?;
             runs.push(run_view(run, r["cost_micros"].as_i64(), None, shown));
         }
+        // every row's, not the page's: of `op`'s runs alone when it names
+        // one (the SimpleX move's way back asks whether any intake run is
+        // unfinished, cell/src/simplex_move.rs)
+        let (q, binds) = match op {
+            Some(op) => ("SELECT status, COUNT(*) AS n FROM runs WHERE op = ? GROUP BY status", vec![op.into()]),
+            None => ("SELECT status, COUNT(*) AS n FROM runs GROUP BY status", vec![]),
+        };
         let mut counts = BTreeMap::new();
-        for r in self.rows("SELECT status, COUNT(*) AS n FROM runs GROUP BY status", vec![])? {
+        for r in self.rows(q, binds)? {
             let status = r["status"].as_str().expect("runs.status is TEXT NOT NULL").to_string();
             counts.insert(status, r["n"].as_u64().expect("COUNT answers a count"));
         }
@@ -1548,11 +1891,7 @@ impl FragmentCell {
     pub(crate) async fn replay(&self, caller: &Caller, body: Replay) -> CellResult<Response> {
         self.require(caller, false, Role::Editor)?;
         self.writable().await?;
-        let rows = self.rows(
-            "UPDATE runs SET status = 'queued', attempt = attempt + 1, error = NULL, output = NULL, finished_at = NULL, launched_at = NULL
-             WHERE id = ? AND status IN ('held', 'blocked') RETURNING op, attempt",
-            vec![SqlStorageValue::Integer(body.run)],
-        )?;
+        let rows = self.rows(run_retention::RUN_REPLAY_SQL, vec![SqlStorageValue::Integer(body.run)])?;
         let Some(row) = rows.first() else {
             let exists = !self.rows("SELECT id FROM runs WHERE id = ?", vec![SqlStorageValue::Integer(body.run)])?.is_empty();
             return Err(match exists {
@@ -1610,22 +1949,7 @@ impl FragmentCell {
     /// the record. Records whose runs have not succeeded are pending; past
     /// the cap a post is refused, so overload is a 429, not memory.
     pub(crate) async fn inbox(&self, given: Admits, hops: u32, body: &[u8]) -> CellResult<Response> {
-        self.name()?;
-        match given {
-            Admits::Token(token) => {
-                if !crate::serve::eq_ct(&token, &self.must(MetaKey::InboxToken)?) {
-                    return Err(CellError::new(ErrorCode::Forbidden, "bad inbox token (x-fragment-inbox-token, or ?t=)"));
-                }
-            }
-            Admits::Secret { header, name, given } => {
-                let refused = || CellError::new(ErrorCode::Forbidden, format!("bad inbox secret ({header}): this inbox takes a delivery only with its secret there"));
-                let stored = self.stored_secret(&name)?.ok_or_else(refused)?;
-                let value = self.open_secret(&name, &stored.sealed).await?;
-                if given.is_empty() || !crate::serve::eq_ct(&given, &String::from_utf8_lossy(&value)) {
-                    return Err(refused());
-                }
-            }
-        }
+        let answer = self.admitted(given, body).await?;
         // a delivery to the inbox is a write
         self.writable().await?;
 
@@ -1650,9 +1974,100 @@ impl FragmentCell {
         };
         // unkeyed: a sender's retry is a new record, so a failure of its
         // triggers is the sender's error to see, never a silent 200
-        let record = self.append("inbox", "inbox", "message", &record_body, None)?.ok_or_else(|| CellError::host("an inbox append returned nothing"))?;
+        let record = self.append("inbox", "inbox", Author::Door, "message", &record_body, None)?.ok_or_else(|| CellError::host("an inbox append returned nothing"))?;
         let runs = self.published(&record, true, hops, &mut js::Laps::start()).await?;
-        json_response(&json!({ "ok": true, "seq": record.seq, "runs": runs }))
+        let answered = match answer {
+            Some(op) => self.inbox_answer(&op, &record, hops).await?,
+            None => Answer::Platform,
+        };
+        match answered {
+            Answer::Platform => json_response(&json!({ "ok": true, "seq": record.seq, "runs": runs })),
+            Answer::Json(text) => crate::json_response::json_bytes(text.into_bytes()),
+            Answer::Text(text) => {
+                let h = Headers::new();
+                h.set("content-type", "text/plain; charset=utf-8")?;
+                h.set("cache-control", "no-store")?;
+                h.set("x-content-type-options", "nosniff")?;
+                Ok(Response::ok(text)?.with_headers(h))
+            }
+        }
+    }
+
+    /// `POST /api/f/<name>/inbox/quiet`, admitted as a delivery is: whether
+    /// anything is on its way through this fragment's inbox and its
+    /// answers, asked by a door before it stops (cell/door.mjs, a way back):
+    /// a run its triggers started (a message in, a reply or a question
+    /// out) not done, or a member at work in it (its newest turn record on
+    /// `work`, as its list row says it: started, a step, or a card answered,
+    /// at most the bridge's `TURN_IDLE_MS_MAX` ago). `{busy}`: why, or null.
+    pub(crate) async fn inbox_quiet(&self, given: Admits, body: &[u8]) -> CellResult<Response> {
+        // its door's question alone: a connector's (its template a door's),
+        // under its code's inbox secret, never a webhook's token (what runs
+        // here is its members' to read: Codex's check of 5038d9523)
+        if matches!(given, Admits::Token(_)) || self.meta(MetaKey::DoorTemplate)?.is_none() {
+            return Err(CellError::new(ErrorCode::NotFound, "no route POST /api/inbox/quiet"));
+        }
+        self.admitted(given, body).await?;
+        let run = self.rows("SELECT op, status FROM runs WHERE via = 'channel' AND status IN ('queued', 'running', 'held', 'blocked') ORDER BY id LIMIT 1", vec![])?;
+        let at_work = "SELECT 1 FROM listed WHERE channel = 'work' AND at > ? AND (kind IN ('turn.start', 'turn.step') OR (kind = 'turn.prompt.closed' AND json_extract(fields, '$.outcome') = 'answered')) LIMIT 1";
+        let busy = match run.first() {
+            Some(r) => Some(format!("has a {} run {}", r["op"].as_str().unwrap_or(""), r["status"].as_str().unwrap_or(""))),
+            None => (!self.rows(at_work, vec![SqlStorageValue::Integer(js::now_ms() - TURN_IDLE_MS_MAX)])?.is_empty()).then(|| "has its agent at work in it".to_string()),
+        };
+        json_response(&json!({ "busy": busy }))
+    }
+
+    /// Whether `body` is let in, as its inbox lets a delivery in (its code's
+    /// secret, else its inbox token): the operation that answers it, if any.
+    async fn admitted(&self, given: Admits, body: &[u8]) -> CellResult<Option<String>> {
+        self.name()?;
+        Ok(match given {
+            Admits::Token(token) => {
+                if !crate::serve::eq_ct(&token, &self.must(MetaKey::InboxToken)?) {
+                    return Err(CellError::new(ErrorCode::Forbidden, "bad inbox token (x-fragment-inbox-token, or ?t=)"));
+                }
+                None
+            }
+            Admits::Code { inbox, headers } => {
+                let name = inbox.check.secret();
+                // nothing is taken before its secret is set
+                let key = match self.stored_secret(name)? {
+                    Some(stored) => Some(self.open_secret(name, &stored.sealed).await?),
+                    None => None,
+                };
+                let read = |h: &str| headers.get(h).ok().flatten();
+                match &inbox.check {
+                    InboxCheck::Header { header, .. } => {
+                        let refused = || CellError::new(ErrorCode::Forbidden, format!("bad inbox secret ({header}): this inbox takes a delivery only with its secret there"));
+                        let key = key.ok_or_else(refused)?;
+                        let given = read(header).unwrap_or_default();
+                        if given.is_empty() || !crate::serve::eq_ct(&given, &String::from_utf8_lossy(&key)) {
+                            return Err(refused());
+                        }
+                    }
+                    InboxCheck::Hmac(h) => {
+                        let refused = |why: &str| CellError::new(ErrorCode::Forbidden, format!("bad inbox signature ({}): this inbox takes a delivery only signed by its secret{why}", h.header));
+                        let key = key.ok_or_else(|| refused(""))?;
+                        h.check(&key, &read, body, js::now_ms() / 1000).map_err(|why| refused(&format!(": {}", why.message())))?;
+                    }
+                }
+                inbox.answer
+            }
+        })
+    }
+
+    /// Its `answer` query, asked with a delivery it stored as its triggers
+    /// are (as the fragment, an editor), its result bounded as any query's
+    /// (`RESULT_MAX_BYTES`): what it says back.
+    async fn inbox_answer(&self, op: &str, record: &ChannelRecord, depth: u32) -> CellResult<Answer> {
+        let decl = self.declared(op)?;
+        // its install checked it, and stored both in one step
+        assert!(decl.kind == OpKind::Query, "an inbox's answer is a query (manifest::parse)");
+        let own = self.own_key()?;
+        let input = app_input(record);
+        let inv = Invocation { principal: &own, asker: None, other: None, role: Role::Editor, op, decl, id: format!("record:inbox:{}:{op}", record.seq), input, depth, via: Via::Channel, trigger: Some("inbox".into()) };
+        let result: Value = crate::json_text(self.invoke(inv).await?.result.get()).map_err(|e| CellError::host(format!("{op}'s result is not JSON: {e}")))?;
+        fragment_core::inbox::answer(&result).map_err(|why| CellError::new(ErrorCode::AppFailed, format!("{op}: {why}")))
     }
 
     /// A secret as it is stored: sealed, and the hosts it may go to.

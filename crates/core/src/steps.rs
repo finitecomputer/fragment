@@ -70,6 +70,11 @@ pub enum Step {
     /// hold them (`{id, principal, data}`, one a socket that shares any).
     #[serde(rename = "presence")]
     Presence {},
+    /// `job.read(fragment, op, input)` (FIN-615, PR 16b): another
+    /// fragment's query, asked as this app's viewer, its owner, while the
+    /// app is theirs alone: its answer's `result`.
+    #[serde(rename = "read")]
+    Read { fragment: String, op: String, input: Value },
 }
 
 /// The identities one `job.people` step names: a page's `__people` limit.
@@ -84,6 +89,14 @@ pub struct Fetch {
     pub headers: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    /// One of its fragment's blobs as the body (`{blob: <sha256>}`): a
+    /// SimpleX connector's to its own door alone (cell/src/jobs.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob: Option<String>,
+    /// The answer's body kept as one of its fragment's blobs (`{keep:
+    /// true}`): its own door's answer alone, as `blob` is.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep: bool,
 }
 
 /// `job.files.write(path, content, {expect})`: one commit to `main`.
@@ -143,7 +156,8 @@ fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Option<String>>, D:
 /// platform does not read are ignored.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AiText {
-    /// A tier (`fragment_proto::Tier`: `cheap` unless named), never a model id.
+    /// A route of the deployment's by its name (`fragment_core::models::
+    /// Models::step_route`: its default unless named), never a model id.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     /// The conversation, OpenAI's messages as given (an assistant's
@@ -242,6 +256,7 @@ impl Step {
             Step::Members {} => "members",
             Step::People { .. } => "people",
             Step::Presence {} => "presence",
+            Step::Read { .. } => "read",
         }
     }
 }
@@ -272,10 +287,37 @@ pub enum StepOutcome {
     Error(String),
 }
 
+/// Whether the Workflows binding's `get(id)` refused for an instance it
+/// has no record of (the cell's reconcile holds that run), by its Error's
+/// message: Cloudflare's `(instance.not_found) Instance not found`, local
+/// workerd's `WORKFLOW_ERROR: instance does not exist`. Any other refusal
+/// is the binding not answering, asked again later.
+pub fn no_such_instance(message: &str) -> bool {
+    message.contains("(instance.not_found)") || message.ends_with("instance does not exist")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_missing_workflow_instance_is_known_by_either_runtimes_words() {
+        // Cloudflare's, as its binding said it on preview's account
+        // (2026-11-22), and local workerd's
+        assert!(no_such_instance("(instance.not_found) Instance not found"));
+        assert!(no_such_instance("WORKFLOW_ERROR: instance does not exist"));
+        // the binding not answering, or another refusal: never a gone run
+        for other in [
+            "(instance.cannot_terminate) Cannot terminate instance since its on a finite state",
+            "Subrequest depth limit exceeded. This request looped back into the Workers runtime too many times. This can happen e.g. if you have a Worker or Durable Object that calls other Workers or objects recursively.",
+            "Network connection lost.",
+            "internal error",
+            "",
+        ] {
+            assert!(!no_such_instance(other), "{other}");
+        }
+    }
 
     fn step(kind: &str, args: Value) -> Result<Step, String> {
         Step::from_parts(kind, args)
@@ -334,7 +376,9 @@ mod tests {
             Ok(Step::Call { op: "save".into(), input: json!(7) })
         );
         let Ok(Step::Fetch(f)) = step("fetch", json!({ "url": "https://x/", "method": "post", "headers": {}, "body": "{}" })) else { panic!() };
-        assert_eq!((f.method.as_str(), f.body.as_deref()), ("post", Some("{}")));
+        assert_eq!((f.method.as_str(), f.body.as_deref(), f.blob, f.keep), ("post", Some("{}"), None, false), "a fetch carries no blob, and keeps nothing, unless it says so");
+        let Ok(Step::Fetch(f)) = step("fetch", json!({ "url": "https://x/", "method": "PUT", "headers": {}, "blob": "ab", "keep": true })) else { panic!() };
+        assert_eq!((f.blob.as_deref(), f.keep), (Some("ab"), true));
         let Ok(Step::AiImage(i)) = step("ai.image", json!({ "prompt": "p", "path": "a.jpg" })) else { panic!() };
         assert_eq!(i.steps, None, "the model's own default unless named");
         // meatproxy's shape: a prompt, a path and a duration, the rest the model's defaults

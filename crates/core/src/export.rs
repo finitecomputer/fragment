@@ -93,6 +93,13 @@ pub mod limits {
     /// Tries of a part that fails for a reason that may pass, then the
     /// export fails `unavailable`.
     pub const ATTEMPTS_MAX: u32 = 8;
+    /// A computer on a disk keeps no save of its own: its export asks for
+    /// one, taken awake (docs/computers.md, "A disk"), and looks again
+    /// every `COMPUTER_WAIT_MS`, until `COMPUTER_WAIT_MAX_MS` from its first
+    /// look (about a start's deadline and its save's), then goes on without
+    /// it, saying so.
+    pub const COMPUTER_WAIT_MS: i64 = 20_000;
+    pub const COMPUTER_WAIT_MAX_MS: i64 = 20 * 60_000;
     /// Records read from a channel a page (the platform cuts a page at
     /// about 4 MiB of bodies, `limits::CHANNEL_HTTP_PAGE_MAX_BYTES`).
     pub const CHANNEL_PAGE: usize = 100;
@@ -170,6 +177,15 @@ pub fn computer_meta_path(id: &str) -> String {
 pub fn save_path(id: &str, dir: &str) -> String {
     let name = dir.trim_matches('/').split('/').map(segment).collect::<Vec<_>>().join("-");
     format!("{}/{}.tar.zst", computer_dir(id), if name.is_empty() { "root".to_string() } else { name })
+}
+
+/// A record of the newest save set aside (docs/computers.md, "Saves and
+/// what a wake restores"), beside the save exported: `set-aside/`, named
+/// as `save_path` names its records.
+pub fn set_aside_path(id: &str, dir: &str) -> String {
+    let file = save_path(id, dir);
+    let name = file.rsplit('/').next().expect("a save's record names a file");
+    format!("{}/set-aside/{name}", computer_dir(id))
 }
 
 /// `path` as the JSON file in `dir` names it: relative to that folder (a
@@ -379,6 +395,29 @@ pub fn start(begun: &[Begun], now: i64) -> Start {
     Start::New
 }
 
+/// What an export does after a look at a disk's save (a computer on a disk
+/// keeps none of its own: `limits::COMPUTER_WAIT_MS`): look `Again` after a
+/// wait; it came (`Done`); or `GiveUp`, its wait from the first look run
+/// out, and `drop` the ask when this look woke the computer for it (an
+/// ask it would otherwise take later, for no one).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComputerLook {
+    Again,
+    Done,
+    GiveUp { drop: bool },
+}
+
+/// `ComputerLook` for a look that answered `pending` (or not), `waited_ms`
+/// from the first look as it answered, made `woke` (within the wait, so it
+/// may have asked and woken).
+pub fn computer_look(pending: bool, waited_ms: i64, woke: bool) -> ComputerLook {
+    match (pending, waited_ms < limits::COMPUTER_WAIT_MAX_MS) {
+        (false, _) => ComputerLook::Done,
+        (true, true) => ComputerLook::Again,
+        (true, false) => ComputerLook::GiveUp { drop: woke },
+    }
+}
+
 /// The wait before a part's next try: 5 s, doubling, at most 5 minutes.
 pub fn retry_ms(attempt: u32) -> i64 {
     (5_000i64 << attempt.min(6)).min(300_000)
@@ -544,6 +583,11 @@ pub struct BlobCounted {
 pub struct ComputerMeta {
     pub view: Value,
     pub save: Option<SaveExported>,
+    /// The newest save set aside, when one is kept: newer files than the
+    /// save exported may be in it (its newest save did not fit its disk,
+    /// or an operator started it from an older one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_aside: Option<SaveExported>,
     pub skipped: Vec<Skipped>,
 }
 
@@ -762,6 +806,20 @@ fn code(text: impl AsRef<str>) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// Goal: an export's look at a disk's save gives up at its bound, and a
+    /// give-up after a look that woke the computer drops that ask, so no
+    /// later moment takes a save for no one. Method: a look within the
+    /// wait, one past it that woke (sent within it, answered after), one
+    /// past it that woke nothing, and one that found the save.
+    #[test]
+    fn a_disk_saves_look_gives_up_at_its_bound_and_drops_the_ask_it_made() {
+        let max = limits::COMPUTER_WAIT_MAX_MS;
+        assert_eq!(computer_look(true, max - 1, true), ComputerLook::Again);
+        assert_eq!(computer_look(true, max, true), ComputerLook::GiveUp { drop: true }, "sent within the wait, answered past it: its ask goes");
+        assert_eq!(computer_look(true, max + 1, false), ComputerLook::GiveUp { drop: false }, "the last look asked nothing, and dropped it itself");
+        assert_eq!(computer_look(false, max + 1, true), ComputerLook::Done, "the save came, late or not");
+    }
     /// The README, as the release's file holds it.
     const README: &str = include_str!("export_readme.md");
     use super::*;
@@ -929,6 +987,7 @@ mod tests {
         assert_eq!(channel_path(NAME, "chat"), "fragment-export/fragments/todo--k3x9/channels/chat.jsonl");
         let id = format!("computer:{}", "ab".repeat(12));
         assert_eq!(save_path(&id, "/data"), format!("fragment-export/computers/{}/data.tar.zst", "ab".repeat(12)));
+        assert_eq!(set_aside_path(&id, "/data/work"), format!("fragment-export/computers/{}/set-aside/data-work.tar.zst", "ab".repeat(12)));
         assert_eq!(save_path(&id, "/data/work"), format!("fragment-export/computers/{}/data-work.tar.zst", "ab".repeat(12)));
         assert!(std::panic::catch_unwind(|| computer_dir("computer:../x")).is_err());
         assert!(std::panic::catch_unwind(|| fragment_dir("../x")).is_err());

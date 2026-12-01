@@ -3,7 +3,8 @@
 How finite.computer's agents come to this platform (FIN-463). One
 `Migrations` Durable Object owns every old agent's move; everyone else is
 asked. All of it is removable once the move ends: the debt ledger's
-entry, "The finite.computer move", says when and in what order.
+entry, "The finite.computer move", says when and in what order. Its last
+section, "What the next migration keeps", outlives it.
 
 The shapes are `fragment_proto::migrations` (crates/proto/src/migrations.rs).
 The routes the mover and a new agent call are on the wire (docs/wire,
@@ -41,13 +42,18 @@ admin route is.
 A person whose old agents' moves are `open` is asked about each, oldest
 first, in `GET /api/notices` (docs/api.md, Notices): a notice that must
 be answered, `move:<old>`, its words the server's
-(`fragment_core::migrations::offer`): "Bring <name> over from
-finite.computer?", "You'll get a month free.", with the roster's picture
-through the platform. Its answers:
+(`fragment_core::migrations::offer`): "<name>'s upgrade is ready", "Its
+memories, chats, and supported files and skills come with it, to a more
+secure home with a fresh key.", with the roster's picture through the
+platform. A person reads the move as their
+agent's upgrade: the same agent, in a better home. The words promise
+only what comes (files past the cap, and a skill that needs what this
+platform lacks, stay behind), and its key is new: no words promise the
+same one. Its answers:
 
 | Answer | Does |
 |---|---|
-| Yes | Opens `/move` (F6), which asks what the import needs, makes the new agent, and posts `yes {agent}` |
+| Upgrade <name> (Yes) | Opens `/move` (F6), which asks what the import needs, makes the new agent (or takes one the person has), and posts `yes {agent}` |
 | Not now | `POST /api/migrations/offers/{old}/later`: asked again after `LATER_MS` (a day) |
 | Never | `POST …/never`: asked no more until `POST …/ask-again` (from `/move`) |
 
@@ -66,57 +72,123 @@ another person's here, is told nothing.
 
 **Told.** Every change to a bound person's move (their answers, a roster,
 the alarm's deadlines, staff's acts) tells their open pages
-(`principal::tell_changed`, at most 32 people a call), which read their
+(`principal::calls::Changed`, at most 32 people a call), which read their
 notices again.
 
 ## The page (F6)
 
 `/move`, a view of the shell's (cell/shell/move-page.js), reached from
-the offer's Yes, and from Settings while the person has old agents. On
+the offer's Yes, and from Settings ("Agent upgrades") while the person
+has old agents. On
 it, the offer's cover stands aside: it is answered there.
 
 - `GET /api/migrations/offers` (`Offers`): the person's old agents, each
   where its move is in the server's words (`fragment_core::migrations::said`):
-  on finite.computer, stopping, copying, bringing over, done, paused for
-  staff. The page reads it again every few seconds while a move is under
-  way.
-- The one question: which to bring over. Each new agent takes its old
+  its upgrade ready, pausing, packing up, upgrading, upgraded, paused for
+  staff (with nothing lost only while its stage is kept). The page reads
+  it again every few seconds while a move is under way.
+- The one question: which to upgrade. Each new agent takes its old
   one's name (the import brings who it is; it is renamed as any agent). A
   Never'd one has Ask again.
-- Bring over: `POST /api/migrations/offers` opens the move (binds them;
+- **Into an agent they have.** Someone with an agent here already (one
+  who moved by hand, Paul 11-19) is asked, for each old agent: "You
+  already have an agent here. Make a new one for this upgrade, or use
+  <name>?", its answers "Make a new one" and each of theirs, nothing
+  chosen for them; Upgrade waits for each answer. Theirs are their own
+  agents on a computer and on Hermes (the import is a Hermes skill) that
+  no move is bound to, and none made for another old agent still to
+  answer. An agent takes in one move, ever: two would share its import
+  folder, its SimpleX staging and its keys' names in the Vault, and
+  staff's retry of the first could start while the second imports. The
+  server refuses a Yes into an agent another move is bound to (409,
+  `fragment_core::migrations::yes_into`), whatever that move's state,
+  and staff's retry that would stage or import into such an agent again
+  (`retry_into`; one that only retires goes on), and choosing it for a
+  second old agent on the page takes it from the first. One of theirs is taken as it is: its Yes alone, nothing made,
+  nothing written to it. Until that Yes lands nothing is decided, so a
+  reload asks again; once it lands the move names the agent (the
+  offer's `agent`), and nothing is asked. An old agent that an agent was
+  made for already (`from`, bound to no other move) is not asked: that
+  agent is its answer. Upgrade goes on only with old agents the move's
+  opening still answers askable (another tab may have answered one).
+  The import into one of theirs adds to it and never replaces what it
+  was (`import-agent-home`, "You may be someone already").
+- Upgrade: `POST /api/migrations/offers` opens the move (binds them;
   the comp, once), the page waits for the seat to reach the ledger, then
   for each, one at a time, a new agent is made as Settings' Add makes one
-  (`addAgent`, its chat made but not opened), and `…/offers/{old}/yes
-  {agent}` posted: the old agent is stopped then. One new agent per old
-  agent: its agent.json keeps the old one it was made for (`from`), and
-  the page hands that agent back to Add (`agent`), which goes on with
-  what it lacks, its chat too; one cut short before its agent.json is
-  found by its name, the old one's each time. A Yes that never arrived, a
-  reload, or a lost answer never makes a second. An agent.json that could
-  not be read (not missing) makes nothing: the page stops, to be tried
-  again. A refusal shows the server's words.
+  (`addAgent`, its chat made but not opened), or one of theirs taken, and
+  `…/offers/{old}/yes {agent}` posted: the old agent is stopped then. One
+  new agent per old agent: its agent.json keeps the old one it was made
+  for (`from`), and the page hands that agent back to Add (`agent`),
+  which goes on with what it lacks, its chat too; one cut short before
+  its agent.json is found by its name, the old one's each time. A Yes
+  that never arrived, a reload, or a lost answer never makes a second.
+  Upgrade reads each of their agent.json files first: one that could not
+  be read (not missing) makes nothing, and the page stops, to be tried
+  again; a question new since the page drew is asked first. A refusal
+  shows the server's words.
 - Once its new agent exists, a move is that agent's to tell: it imports
   in its own chat, and asks its person there. Each row with a new agent
   (the offer's `agent`) has Open chat, that agent's own chat. An import
   that starts while the page shows takes the person to its agent's chat
   (the first, if several start between two reads); one already importing
   when the page opens leaves the page as it is.
+- Its new agent is empty until the import's routine runs, minutes after
+  its Yes, so its first message (its hello) says its upgrade is under
+  way, and that it will write again once everything is here. Until then
+  it answers nothing as if it knew its person: it says it is still
+  bringing itself over (`onboarding.js` `helloText`; FIN-492, 11-22: one
+  greeted its person as a stranger, in a language not theirs). Every
+  agent's hello names the language their browser is set to.
+- That hello is said only while it is true (FIN-817): the move names the
+  agent (the offer's `agent`, its Yes landed) and is still `asked` or
+  `staging`. Once it imports, the import's routine speaks for itself (an
+  archived one's Yes imports at once). The page asks after each Yes, its
+  answer lost too, and a page opened later asks for one lost. Its making
+  says no hello of its own, so a Yes that never arrived promises nothing:
+  the chat stays quiet, and Upgrade, pressed again, goes on with the same
+  agent, then its Yes, then its hello.
 
 ## The comp (F5)
 
 A person on the roster who opens the move (`/move`, `migrations::visit`)
-and has an old agent the roster offers or moves is given, once:
-
-- `COMP_GRANT_MICROS` ($25) of credit on their ledger, `GrantCredit` by
-  `migrations` with id `move:<person>` (`comp_grant_id`): a ledger answers
-  the same id again as it did, so it is granted once a person, ever;
-- a comped `seat` for `COMP_MS` (30 days, `CompSeat.untilMs`), which the
-  registry ends then. One who holds a seat already keeps theirs.
+and has an old agent the roster offers or moves is given, once, a comped
+`seat` with no end (Paul, 2026-11-19: most of finite.computer's people
+are paid for out of band, so everyone moves comped, and staff sort out
+their orgs after). It lasts until staff end it or the person takes an
+org's seat. One who holds a seat already keeps theirs, as it is. No
+credit is granted: a `seat` brings its own each month
+(`fragment_core::ledger::SEAT_INCLUDED`). The $25 granted before then
+(`GrantCredit` by `migrations`, id `move:<person>`) stays.
 
 Then Migrations marks them (`people.comped_ms`) and no visit gives it
-again. A visit cut off before the mark gives it again, each step
-answering as it did. A guest makes no agent (decision 25), so the comp
+again. A visit cut off before the mark gives it again, the registry
+answering the same comp. A guest makes no agent (decision 25), so the comp
 comes before `/move` makes the new ones.
+
+**SimpleX needs always-on.** A `seat`'s computer sleeps, and SimpleX runs
+only on one that stays on, so a mover whose stage carries their SimpleX
+chat would lose it (a mover's, 2026-11-20). The mover says so in the
+manifest (`simplex: true`, "SimpleX in a stage"), and the stage's
+`complete` makes that person's comped `seat` a `seat_always_on` before its
+zip is made: a failure is the mover's complete tried again. A paid seat,
+one always-on already, or none is left as it is, and so is a person
+wiped since the move bound them: their stage lands as any other.
+Everyone else keeps a `seat` that sleeps.
+
+Comps the move gave before with a 30-day end lost it at the registry's
+step 12 (`0012_move_comps_open.sql`): each row whose last comp in the
+operators' log is Migrations', or, none logged, that Migrations added.
+`people.comp_until_ms` is that release's, read by nothing now.
+
+**After the move.** A move's comp is a comp like any other:
+
+- `fragment operator uncomp <seat>` ends it at once (its id, as
+  `fragment operator orgs` and `people` print it).
+- An org that pays by Stripe offers them a seat (`POST /api/org/seats`).
+  Their yes moves them: their org of one ends, the comp with it.
+- `fragment operator comp <email> --org <org>` places only someone in no
+  org. Someone the move comped is in an org of one already: 409.
 
 ## The mover's routes
 
@@ -165,7 +237,9 @@ revoked.
 - **What.** A phase 1 `stop_and_stage` names in `secrets` every kind:
   `telegram_bot_token`, `openrouter_key`, `nostr_nsec`. A Yes hands off
   each the old agent holds, with no question of its own: the Vault is
-  the person's, and nothing uses an entry until they set something up.
+  the person's, and each entry is bound to the new agent alone. A key is
+  handed off once and its hosts are set only with its value, so each
+  entry's hosts are right at the hand-off (the table below).
   The mover reads each from its fixed place in the stopped agent and
   hands off only those it read; it skips the call when it read none.
   The roster's `has` doesn't decide it, because the mover's fleet can't
@@ -188,7 +262,7 @@ revoked.
   (`<old> <kind>`, its `receipts` table), in the turn that puts the
   secret. A hand-off whose receipt is there puts nothing: a retry, one
   cut short and sent again, or two at once never put back a secret its
-  person removed, moved into a connector or set since. The receipt
+  person removed or set since. The receipt
   outlives the secret; a wipe empties it.
 - **The entries** (`fragment_core::migrations::vault_secret`), each
   bound to the new agent's fragment, named `<kind>-<fragment>`, or, when
@@ -199,9 +273,9 @@ revoked.
 
   | Kind | Hosts | Place |
   |---|---|---|
-  | Telegram's bot token | `api.telegram.org` | the default (Settings moves it into the agent's Telegram connector, `fromVault`) |
+  | Telegram's bot token | `api.telegram.org` | the default (Settings lends it to the agent's Telegram connector, which fills its `TELEGRAM_BOT_TOKEN` from the Vault: docs/secrets.md) |
   | OpenRouter's key | `openrouter.ai` | `Authorization: Bearer` |
-  | The Nostr key, as 64 hex | none: kept, sent nowhere | `{"sign": "nip98"}`, for a signer set up later (FIN-486) |
+  | The Nostr key, as 64 hex | `finite.site` | `{"sign": "nip98"}`: the Vault signs the new agent's calls to finite.site's API and git remotes, so it brings the old agent's sites over itself; the key never leaves |
 
 - **Answers.** `HandedOff {handed}`: the kinds the Vault holds a
   receipt for. One it refuses (its rules, a full Vault, another agent's
@@ -219,11 +293,43 @@ move in the routine that starts the import.
 |---|---|---|
 | `POST /api/migrations/stages/{stage}/open` | `StageOpened {stage, manifest}` | The manifest as the mover wrote it. |
 | `GET /api/migrations/stages/{stage}/zip` | the zip's bytes | `Range: bytes=…` is answered 206 with that range alone. |
+| `POST /api/migrations/stages/{stage}/copy?into=&offset=&bytes=` | → `StageCopied {sha256, bytes, crc32}` | One range of the zip (a file's bytes, or a part of them: 1 to the caller's upload limit) copied on the platform into the blobs of the fragment `into`, never through the agent's computer: hashed as R2 reads it (its CRC-32 too, which the caller checks against the zip entry's own before it takes the copy for the file), then read again into `into`'s blob upload as the agent, or for its owner (`for`), which the fragment checks as its client's (editor, and the hash). The same range again is the same blob. A range past the zip is 400. |
 | `POST /api/migrations/stages/{stage}/done` | `StageDone {ok, report_sha256?, why?}` → `MoveAt` | Harmless either way. `ok` moves it to `retiring` with no command: its old agent stays stopped until staff's `retire`, and its person reads it as done. Not ok holds it for staff. The same `ok` again changes nothing. Either way the stage's routes refuse at once, and its objects are kept to their keep (Deletion). |
 
 Each is the bound agent's alone (403 for anyone else), for its current
 stage alone (404 for another attempt's), and only while the move is
 `importing` (409 otherwise).
+
+### Kept awake while it imports
+
+An import's copies run in the background, and can outlive the turn that
+began them: an agent replies before they end (FIN-868; asking it not to,
+FIN-701, did not hold). Nothing then brings the agent back, and a
+computer that sleeps cuts the copy: it runs on the platform, so the
+computer looks idle. So the move sees its import through, whatever its
+person's seat, from its reads of its stage (a range of its zip, a copy):
+
+- **Each read keeps its computer awake.** A read is the import's word,
+  kept a minute apart at most (`progress_ms`, `HEARD_EVERY_MS`). The
+  read that is kept says so to the agent's egress, which holds its own
+  computer `IDLE_MS` while it runs, as a port tab's use does (computer.rs
+  `egress_api`, `HEARD`; the lifecycle's `Event::Worked`). It never
+  starts a computer, nor cancels a sleep: one its owner put to sleep
+  stays asleep. So a computer stays up while its import reads, and
+  sleeps as its seat says once it stops. Holds only lengthen, so several
+  agents on one computer each keep it. Its awake time is metered as any.
+- **A quiet import is asked again.** An opened import whose stage its
+  agent has not read for an hour (`QUIET_MS`, from its last read or
+  routine: `Move::quiet_at`) gets its routine again, under a key of its
+  own, each quiet hour of its day. An agent whose copy ended, or stopped
+  on an error that passes, goes on from its `progress.md`, and every
+  step of the skill is safe to run twice. At its day's end it is held,
+  as before.
+
+Neither is stored as a deadline: `deadline_ms` keeps the meaning the
+release before gave it, and the supervisor finds quiet imports from
+their rows (`QUIET_AT_SQL`). A rollback reads every row as it did, and
+only loses both.
 
 ### The stage
 
@@ -284,6 +390,9 @@ the files open as they are.
   read by ranges as the agent, or given up (then Link SimpleX, as before),
   so the import, and its `done`, come after by construction. It runs
   nothing then.
+- **The manifest says it carries one** (`simplex: true`), so its
+  person's comped seat is made always-on as it completes (The comp, "SimpleX
+  needs always-on").
 - **Only the owner adopts it**, from their Settings ("Keep my SimpleX
   chat"), by a door ticket the platform signs (`adopt`, docs/api.md, "An
   agent's doors"). The bridge binds its link to that contact and lets the
@@ -342,6 +451,7 @@ waits for it and fewer than 8 archive.
 | asked → staging | the mover's `stopped` | 1 hour | held, `mover_down` |
 | staging → importing | the mover's `staged` | 30 minutes without progress; 12 hours in all | attempt + 1, up to 3, then held `stage_failed` |
 | importing (not opened) | the agent's `open` | 2 hours after the routine | the routine once more, then held `not_opened` |
+| importing (opened), quiet | the agent's reads of its stage | an hour after the last, or its routine (`QUIET_MS`) | its routine again, each quiet hour of its day ("Kept awake while it imports") |
 | importing → retiring, waiting | the agent's `done ok` | 24 hours | held, `import_timed_out` |
 | retiring, waiting → retiring | staff's `retire` (its command then) | none: it waits for staff | nothing |
 | retiring → moved | the mover's `retired` | 24 hours from staff's `retire` | held, `retire_timed_out` |
@@ -356,7 +466,7 @@ day's deadline holds it for staff.
 
 **Waiting for staff.** A good import is `retiring` with no command: its
 old agent stopped, not retired, with no deadline but its stage's keep.
-Its person reads it as done ("Done.") and has their new agent. The `done`
+Its person reads it as done ("Upgraded.") and has their new agent. The `done`
 comes from an agent following a skill, so nothing irreversible follows
 it: staff check the import, then `retire` (the mover told to retire it
 and mark it moved, its day from then), `retry` (a new attempt into the
@@ -389,8 +499,20 @@ enough by hand), and `withdraw` (out of the move).
 | 90 days after the cutoff (phase 2), whatever its import did | its prefix. A phase 2 stage is the only copy left (its old agent was retired as archived), so it is kept until then: after a good import as after a failed one (for staff's retry). Its `done` ends only its reads |
 | Backstop | the bucket's lifecycle rules: `p1/` after 16 days, `p2/` after 100, and incomplete multipart uploads after 1 |
 
-`/data` saves never hold a stage: the importer reads it by ranges into
-`/tmp`, outside the saved directories (docs/computers.md).
+A stage is never downloaded: the importer reads it in place, by ranges
+(`fragment home … stage:<stage>`), only what it imports, so neither its
+computer's disk nor its `/data` saves (docs/computers.md) ever hold it.
+An old agent's home can be larger than a new computer's whole disk.
+
+Nothing is left behind (Paul, 11-19). Beside what the import brings,
+`fragment home files --store` keeps every other file of the stage whole
+in the agent's storage (its owner's members-only fragment, the one
+`fragment offload` moves into), each large file copied there by the
+platform (`…/copy`), never through the computer, with a note where each
+was that `fragment offload --back` brings back. Only a file whose name
+says it may hold a password or key stays behind, unread, as before. Kept
+blobs bill the owner's ledger as any fragment's storage does (R2's
+price, with the margin: about $0.02 a GB a month).
 
 ## The operators' routes
 
@@ -401,7 +523,7 @@ staff read a move's state and act on it here.
 | Route | Answer |
 |---|---|
 | `GET /api/admin/migrations[?after=<old>]` | `AdminMoves`: each move by old id, a page at a time, with staff's `why` on each they withdrew |
-| `POST /api/admin/migrations/{old}` `AdminAct {op, why?}` | `AdminMove`, after `op`: `retry` (a held move, or a good import waiting for staff, asked again as a new attempt), `restart-old` (the old agent started again, the move offered again), `retire` (the old agent retired as migrated: a good import waiting for staff's word, or a held move), `withdraw` with `why` (the move out of the roster's hands: offered no more), or `include` (staff's withdrawal taken back); `null` once the move is gone |
+| `POST /api/admin/migrations/{old}` `AdminAct {op, why?}` | `AdminMove`, after `op`: `retry` (a held move, or a good import waiting for staff, asked again as a new attempt; 409 when that would import into an agent another move is bound to), `restart-old` (the old agent started again, the move offered again), `retire` (the old agent retired as migrated: a good import waiting for staff's word, or a held move), `withdraw` with `why` (the move out of the roster's hands: offered no more), or `include` (staff's withdrawal taken back); `null` once the move is gone |
 
 ### The will-not-move list
 
@@ -453,3 +575,85 @@ answer but 404, and `deploy` makes no bucket):
 `cutoff_ms`, once set, is phase 2's cutoff, in ms since the epoch. The
 cell reads them as `FRAGMENT_MIGRATIONS_MOVER` and
 `FRAGMENT_MIGRATIONS_CUTOFF_MS`.
+
+## What the next migration keeps
+
+A team's Brain came over from finite.computer one teammate's move at a
+time (FIN-774: the `finite-computer` profile's "Brains, as brains", and
+`finite-computer.brains.py` beside it). Part of that is how any team's
+move must work, and part is only how the old Finite kept its brains.
+This section says which is which, so the next migration starts from the
+rules, not from the old Finite's files. Two are in sight: a Hermes agent
+from somewhere else moving onto fragment (one person), and a team moving
+from finite.chat to a self-hosted box (fragment to fragment). It outlives
+the move: the debt ledger's "The finite.computer move" removes the
+profile only after the general rules are taken out of it.
+
+### General: any team's move needs these
+
+Each holds for any source. Today they are written in the
+`finite-computer` profile and its helper. Taking them out is later work:
+into `import-agent-home`'s `SKILL.md`, and a helper (or a `fragment home`
+command, FIN-774's trade-off) that takes its versions and its base from
+the source.
+
+- **One home per team Brain.** Only the owner who runs the team makes
+  it, after being asked whether someone already did. Every other
+  teammate's import catches that one up: two would split what the team
+  writes.
+- **Never wider than the source.** What only some of a team could read
+  never reaches everyone. Before anyone is invited, the owner is asked
+  which parts only some should read. Those stay out (each can be a Brain
+  of its own), and nothing is copied from a narrower Brain into a wider
+  one.
+- **Catch up, never copy over.** A later teammate's import decides each
+  page from three versions: what the Brain took last (the base), the
+  source's, and the Brain's now.
+  - Changed only at the source: taken.
+  - Changed only here: kept.
+  - Changed on both: listed for a person.
+  - Deleted at the source: listed, never deleted.
+- **Newer by the source's own versions, never by bytes.** An import
+  rewrites what it brings (an asset's note), so two copies of one
+  unchanged page differ.
+- **Only text the source published.** A page an old agent edited and
+  never synced is listed, never taken: no version of the source held it.
+- **An attachment goes by the notes that name it,** never by where it
+  sits. It stays out when a note of a part kept back names it, and is
+  recorded as kept out the moment any copy shows that, so no later
+  import brings it in. Each attachment has one name, the same from
+  every note that names it and in the record (`attachment_of`).
+- **A reference copy until settled.** A teammate's copy goes only when
+  the Brain holds everything in it, or a person has decided.
+- **Only what sync carries, written whole.** A page `fragment sync`
+  never carries (`syncable`, `valid_repo_path`) is refused, never
+  written where it would look settled. A page is written beside its
+  place and moved over it, so a failed write leaves what was there.
+
+Two gaps hold for any version of it: two teammates catching up within
+the same few seconds, and a page deleted between a catch-up's pull and
+its push (the debt ledger's "A team brain's catch-up keeps its base in
+a file").
+
+### Only the old Finite's
+
+| What | Why it is the old Finite's | A Hermes from elsewhere | finite.chat to self-hosted |
+|---|---|---|---|
+| `imported-from-finite.json`: the base as a file (each page's revision and what was written, the shared folders and the newest copy of each, the withheld attachments) | An agent can't read a Brain's history yet (FIN-780). | Nothing: one person's Brain is made once, and no teammate catches it up. | The Brain's history: the import's commit is the base, once the CLI reads a file at a commit and `main`'s messages (FIN-780). The withheld list becomes a fact of the Brain's own. |
+| The stage's `versions` (FIN-773): each page's revision and hash, the Brain's latest sequence, each folder's identity and whether the old agent could read it | The old Brain's sync kept them; nothing else says which teammate's copy is newer. | Nothing: no copies to rank. | Git: a commit's ancestry says which copy is newer, and a page's path is its identity. |
+| `copied`: which staged pages were their revision's exact text | A stage is a working tree, which may hold edits the old Brain never got. | Nothing. | Nothing: a commit holds exact text. |
+| `/data/<path>` notes rewritten to `raw/assets/<path>`, with `finite_asset` | The old computer kept a note's file outside the Brain. | Its own layout's mapping, if its notes name files; the one-name rule stays. | Nothing: attachments already sit in `raw/assets/`. |
+| Folders by identity and readability: one left out, one the old agent couldn't read, another at a shared folder's path | The old Brain shared folders to some of a team; here a Brain is shared whole. | Nothing: all of it is the person's. | Nothing: a part only some may read is already a Brain of its own. Each Brain's members are invited again. |
+| `owner` and `kind` in the name file decide make or reference copy | The old agent kept a working copy of every Brain it could read. | Nothing: all of it is theirs. | The fragment's own owner and members. |
+| The old Brain's own files left out (`AGENTS.md`, `_index.md`, `.keep`, `_wiki/`), and the push's top-level check | The old Brain's tree. | Its layout's. | Nothing: the repo is the Brain. |
+
+`finite-computer.brains.py` is both. Its comparison, withholding,
+refusals and whole writes are the general rules above. Its inputs are
+the old Finite's: the record file, the stage's `versions`, the name
+file, and `/data`. Taken out, it reads them through the source.
+
+A team on finite.chat has no copy per teammate: a Brain is one fragment
+its members share. A move to a self-hosted box moves that fragment once,
+with its history. A teammate-at-a-time catch-up comes back only if the
+team keeps writing on finite.chat after the move: then the newer commits
+come over as a merge, with the move's commit as the base.

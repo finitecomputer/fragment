@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use fragment_core::access::Purpose;
+use fragment_core::permit::Action;
 use fragment_core::facet::{self, Answer, Answered, Refusal};
 use fragment_core::npub;
 use fragment_proto::{canonical_json, limits, valid_op_id, ErrorCode, OpCall, OpDecl, OpKind, Role, Via};
@@ -59,6 +59,29 @@ fn platform() -> &'static Platform {
     })
 }
 
+/// What keys a caller's id: ids are the caller's, so one caller can
+/// neither replay nor block another's id. The caller is its principal, and
+/// the asker an agent acts for when that is not its owner (`other`), another
+/// entity: a mutation's ledger row and a post's record are keyed alike.
+pub(crate) fn callers_id(principal: &str, other: Option<&str>, id: &str) -> String {
+    match other {
+        None => format!("{principal}/{id}"),
+        Some(asker) => format!("{principal}~{}/{id}", npub::display(asker)),
+    }
+}
+
+/// Whom an app is told calls it (`call.principal`, `job.principal`), and
+/// the agent that calls for them (`call.agent`, `job.agent`): the asker an
+/// agent calls for, and that agent; else the caller, and none (decision
+/// R17, FIN-720). One rule for an op and a job; its signer stays the
+/// ledger's and the replay's.
+pub(crate) fn told(principal: &str, asker: Option<&str>) -> (String, Option<String>) {
+    match asker {
+        Some(asker) => (npub::display(asker), Some(npub::display(principal))),
+        None => (npub::display(principal), None),
+    }
+}
+
 /// One admitted call: who runs which operation, and how deep in a chain of
 /// triggered runs it is.
 pub(crate) struct Invocation<'a> {
@@ -68,6 +91,11 @@ pub(crate) struct Invocation<'a> {
     /// `call.principal`, so what it does for someone is theirs, while the
     /// ledger and the records name the agent (`call.agent`).
     pub asker: Option<&'a str>,
+    /// That asker when it is someone else than the agent's owner (a
+    /// mandate's: FIN-720), another entity than the agent's own: its own
+    /// replays (`ledger_id`, a run's `call_id`), and what its run is
+    /// charged under (`runs.asker`).
+    pub other: Option<&'a str>,
     pub role: Role,
     pub op: &'a str,
     pub decl: OpDecl,
@@ -221,19 +249,23 @@ impl FragmentCell {
         Ok(rows.first().map(|r| r["loader_id"].as_str().expect("code.loader_id is TEXT NOT NULL").to_string()))
     }
 
-    /// `POST /api/f/<name>/ops/<op>`: a signed caller.
-    pub(crate) async fn api_op(&self, caller: &Caller, op: &str, body: OpCall) -> CellResult<Response> {
+    /// `POST /api/f/<name>/ops/<op>`: a signed caller. `reads`: `POST
+    /// /api/f/<name>/reads/<op>`, what another app's `job.read` asks as its
+    /// owner (FIN-615, PR 16b): a query alone.
+    pub(crate) async fn api_op(&self, caller: &Caller, op: &str, body: OpCall, reads: bool) -> CellResult<Response> {
         let who = self.caller_id(caller)?.to_string();
         let facts = self.facts()?;
-        let result = self.call_op(caller, &facts, &who, false, op, body).await?;
+        let result = self.call_op(caller, &facts, &who, false, op, body, reads).await?;
         json_response(&result)
     }
 
     /// Checks and runs one call from outside. `principal` is who the ledger
     /// records (an identity, or an anonymous visitor's id); `link` says the
     /// caller holds the share link. The caller's standing is read once and
-    /// decided twice.
-    pub(crate) async fn call_op(&self, caller: &Caller, facts: &Facts, principal: &str, link: bool, op: &str, body: OpCall) -> CellResult<Answered> {
+    /// decided twice. `reads`: a query alone, refused otherwise once the
+    /// caller may see the fragment (`api_op`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn call_op(&self, caller: &Caller, facts: &Facts, principal: &str, link: bool, op: &str, body: OpCall, reads: bool) -> CellResult<Answered> {
         // A browser's post (`fragment.post`) takes the call's door on the
         // site, `__op/channels/<channel>` with the body as the input, and so
         // its checks: JSON only, and a session or an anonymous principal.
@@ -246,12 +278,15 @@ impl FragmentCell {
         let standing = self.standing(caller, link)?;
         // Whether the caller can see the fragment at all comes before
         // anything about its operations.
-        decide(facts.visibility, standing, Purpose::Read, Role::Public)?;
+        decide(facts.visibility, standing, Action::Read(Role::Public))?;
         let decl = self.declared(op)?;
+        if reads && decl.kind != OpKind::Query {
+            return Err(CellError::new(ErrorCode::Forbidden, format!("{op} is no query: an app reads another app's queries alone")));
+        }
         // a query reads (docs/MODEL.md), so an agent's owner may ask it; a
         // mutation or a job acts, which takes a membership of one's own
-        let purpose = if decl.kind == OpKind::Query { Purpose::Read } else { Purpose::Act };
-        let role = decide(facts.visibility, standing, purpose, decl.role)?;
+        let action = if decl.kind == OpKind::Query { Action::Read(decl.role) } else { Action::Act(decl.role) };
+        let role = decide(facts.visibility, standing, action)?;
         // a mutation or a job writes: past its owner's overdraft the fragment
         // takes none, and its queries still answer
         let writes = decl.kind != OpKind::Query;
@@ -267,7 +302,8 @@ impl FragmentCell {
             return Err(CellError::invalid("operation id must match ^[A-Za-z0-9._:-]{1,128}$ and not start with job:"));
         }
         let asker = caller.signed.as_ref().and_then(|s| s.acting_for.as_deref());
-        let inv = Invocation { principal, asker, role, op, decl, id: body.id, input: body.input, depth: 0, via: Via::Call, trigger: None };
+        let other = caller.signed.as_ref().and_then(|s| s.other_asker());
+        let inv = Invocation { principal, asker, other, role, op, decl, id: body.id, input: body.input, depth: 0, via: Via::Call, trigger: None };
         let result = self.invoke(inv).await?;
         // a job's run, queued, starts after the answer; a query queues nothing
         if writes {
@@ -295,6 +331,8 @@ impl FragmentCell {
                 via: inv.via,
                 trigger: inv.trigger,
                 principal: inv.principal,
+                asker: inv.other,
+                acting_for: inv.asker,
                 role: inv.role,
                 depth: inv.depth,
                 call: Some((&inv.id, &input_sha)),
@@ -306,11 +344,11 @@ impl FragmentCell {
         }
         let facet = self.facet()?;
         self.sweep(&facet).await?;
-        let agent = inv.asker.map(|_| npub::display(inv.principal));
+        let (told, agent) = told(inv.principal, inv.asker);
         match inv.decl.kind {
             OpKind::Query => {
                 // a query publishes nothing, so it is told no channels
-                let meta = json!({ "principal": npub::display(inv.asker.unwrap_or(inv.principal)), "agent": agent, "role": inv.role });
+                let meta = json!({ "principal": told, "agent": agent, "role": inv.role });
                 match facet.query(inv.op, &input_text, &meta).await? {
                     Answer::Ran(q) => bounded(Answered { result: q.result, replayed: false }),
                     Answer::Refused(why) => Err(refused(why, inv.op)),
@@ -318,7 +356,7 @@ impl FragmentCell {
             }
             OpKind::Mutation => {
                 let meta = json!({
-                    "principal": npub::display(inv.asker.unwrap_or(inv.principal)),
+                    "principal": told,
                     "agent": agent,
                     "role": inv.role,
                     "channels": self.declared_channel_names()?,
@@ -332,16 +370,30 @@ impl FragmentCell {
     /// A mutation: recorded as pending, run in the facet (where it and its
     /// ledger row commit together), then settled (channels.rs).
     async fn mutate(&self, facet: &js::Facet, inv: &Invocation<'_>, input_sha: &str, input_text: &str, mut meta: Value) -> CellResult<Answered> {
-        // Ids are the caller's: the ledger keys them by principal, so one
-        // caller can neither replay nor block another's id.
-        let ledger_id = format!("{}/{}", inv.principal, inv.id);
+        let ledger_id = callers_id(inv.principal, inv.other, &inv.id);
         if inv.decl.ephemeral {
             return self.mutate_ephemeral(facet, inv, &ledger_id, input_sha, input_text, meta).await;
         }
         // One call settles an id at a time: a retry that arrives while the
         // first is still running waits for it, then replays.
         let _held = self.hold(&ledger_id).await;
-        let (mut pending, fresh) = self.begin(&ledger_id, inv.op, inv.principal, inv.depth)?;
+        // the code this call runs, read before it runs: what its effects are
+        // stamped by (`code_author`), whatever an install lands meanwhile
+        let code = self.installed_code()?;
+        let (mut pending, fresh) = self.begin(&ledger_id, inv.op, inv.principal, inv.depth, code.as_deref())?;
+        // A row an earlier attempt left: until this call's answer says whose
+        // run the facet holds (that attempt's, replayed, or this one's), the
+        // code that wrote it is not known, so the row names none meanwhile.
+        // A reply lost now stamps its effects app code's (`code_author`),
+        // never a release's word; the answer puts back the code it names.
+        let earlier = match fresh {
+            true => None,
+            false => {
+                let earlier = pending.code.clone();
+                self.pending_code(&mut pending, None)?;
+                earlier
+            }
+        };
         meta["run"] = pending.seq.into();
         meta["ledgerMs"] = self.ledger_kept_ms()?.into();
         let call = js::Mutation { ledger_id: &ledger_id, op: inv.op, input_sha, input: input_text, meta: &meta };
@@ -366,8 +418,10 @@ impl FragmentCell {
         let ran = match answer {
             Answer::Ran(ran) => ran,
             Answer::Refused(why) => {
-                if fresh {
-                    self.forget(&pending)?;
+                // nothing ran: a run the facet holds is the earlier attempt's
+                match fresh {
+                    true => self.forget(&pending)?,
+                    false => self.pending_code(&mut pending, earlier)?,
                 }
                 return Err(refused(why, inv.op));
             }
@@ -379,8 +433,11 @@ impl FragmentCell {
                 return Err(CellError::host(format!("the facet committed run {run:?}, not run {}", pending.seq)));
             }
             if !fresh {
-                self.restate(&mut pending, inv.op, inv.depth)?;
+                self.restate(&mut pending, inv.op, inv.depth, code)?;
             }
+        } else if !fresh {
+            // the earlier attempt's run, replayed: its code wrote it
+            self.pending_code(&mut pending, earlier)?;
         }
         // The facet answers the run it holds for this id. That run is this
         // row's when it just committed, or when an earlier try of it has not
@@ -447,9 +504,35 @@ impl FragmentCell {
             // an ended life's cleanup, which outlives it (ended.rs)
             return self.ended_view();
         }
+        if body["op"] == "ended-due" {
+            // every part of its ended lives due now, held ones too, as a
+            // wipe's call makes them (ended.rs), and the alarm armed
+            self.ended_due_now()?;
+            self.schedule().await?;
+            return self.ended_view();
+        }
         if body["op"] == "search-index" {
             // a life's search index, an ended life's too (searchable.rs)
             return self.search_index_lever(body).await;
+        }
+        if body["op"] == "hold-card" {
+            // the alarm's pass waits while on where it chooses its card's
+            // shot (fragment.rs `on_alarm`); `waiting`, whether one waits now
+            if let Some(on) = body["on"].as_bool() {
+                self.test_hold_card.set((on, self.test_hold_card.get().1));
+            }
+            let (on, waiting) = self.test_hold_card.get();
+            return Ok(json!({ "on": on, "waiting": waiting }));
+        }
+        if body["op"] == "hold-launch" {
+            // a launch's batch, made, waits while on before it is written
+            // (jobs.rs `launch_queued`), across a delete and the name made
+            // again; `waiting`, whether one waits now
+            if let Some(on) = body["on"].as_bool() {
+                self.test_hold_launch.set((on, self.test_hold_launch.get().1));
+            }
+            let (on, waiting) = self.test_hold_launch.get();
+            return Ok(json!({ "on": on, "waiting": waiting }));
         }
         if body["op"] == "hold-install" {
             // a pending install (plane.rs `install_pending`) waits while on,
@@ -466,14 +549,17 @@ impl FragmentCell {
         Ok(match body["op"].as_str() {
             Some("repo") => {
                 // the repo it names, as one made before repos were named for
-                // their owner kept (`<prefix><name>`), or one code.storage
-                // never had: a wipe deletes what it names
-                let repo = body["repo"]
-                    .as_str()
-                    .filter(|r| (1..=200).contains(&r.len()) && r.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'))
-                    .ok_or_else(|| CellError::invalid("repo is a repo's name: [a-z0-9-], 1 to 200"))?;
-                self.set_meta(MetaKey::Repo, repo)?;
-                json!({ "repo": repo })
+                // their owner kept: `<prefix><name>`, this fragment's own
+                // and no other's, since its end deletes what it names (a
+                // delete's or a wipe's: ended.rs)
+                let own = format!("{}{}", self.cfg.codestorage().repo_prefix, self.name()?);
+                if body["repo"].as_str() != Some(own.as_str()) {
+                    return Err(CellError::invalid(format!("repo is this fragment's name as repos were named before their owner: {own}")));
+                }
+                self.set_meta(MetaKey::Repo, &own)?;
+                // named so, by no life's key: a delete leaves it, a wipe takes it
+                self.del_meta(MetaKey::RepoOfLife)?;
+                json!({ "repo": own })
             }
             Some("alarm") => {
                 let alarm_at = self.state.storage().get_alarm().await?;
@@ -567,6 +653,42 @@ impl FragmentCell {
                 json!({ "ok": true })
             }
             Some("advance-held") => json!({ "run": self.meta(MetaKey::TestAdvanceHeld)?.and_then(|r| r.parse::<i64>().ok()) }),
+            Some("hold-live") => {
+                // while on, a live socket's upgrade waits after who it is
+                // was asked (live.rs `held_live`), at most 20 s
+                if body["on"] == true {
+                    self.del_meta(MetaKey::TestLiveHeld)?;
+                    self.set_meta(MetaKey::TestHoldLive, "1")?;
+                } else {
+                    self.del_meta(MetaKey::TestHoldLive)?;
+                }
+                json!({ "ok": true })
+            }
+            Some("live-held") => json!({ "held": self.meta(MetaKey::TestLiveHeld)?.is_some() }),
+            Some("refuse-turns") => {
+                // while on, this agent fragment refuses its places' word
+                // on its turns, as one that does not answer (runs_on.rs `turns_in`)
+                if body["on"] == true {
+                    self.set_meta(MetaKey::TestRefuseTurns, "1")?;
+                } else {
+                    self.del_meta(MetaKey::TestRefuseTurns)?;
+                }
+                json!({ "ok": true })
+            }
+            Some("unclaimed") => match body["ms"].as_i64() {
+                // how long an ask here holds its agent unclaimed (asks.rs
+                // `ask_unclaimed_ms`); no number, `ASK_UNCLAIMED_MS`
+                Some(ms) if ms > 0 => {
+                    self.set_meta(MetaKey::TestUnclaimedMs, &ms.to_string())?;
+                    json!({ "unclaimedMs": ms })
+                }
+                _ => {
+                    self.del_meta(MetaKey::TestUnclaimedMs)?;
+                    json!({ "unclaimedMs": fragment_proto::limits::ASK_UNCLAIMED_MS })
+                }
+            },
+            // the places whose turns this agent fragment holds now (runs_on.rs `turn_rows`)
+            Some("turns") => json!({ "places": self.turn_places_held()? }),
             Some("hold-woke") => {
                 // while on, a wake with something due waits before it reads
                 // the ledger (jobs.rs `held_woke`), at most 20 s
@@ -628,6 +750,13 @@ impl FragmentCell {
                     None => self.del_meta(MetaKey::TestFacetCalls)?,
                 }
                 json!({ "calls": body["calls"] })
+            }
+            Some("forget-grants") => {
+                // an agent fragment as before the grants' move: it holds
+                // none, so its computer's row is taken whole at its next ask
+                // (fragment_core::grants::answered)
+                self.del_meta(MetaKey::Grants)?;
+                json!({ "forgot": true })
             }
             Some("posted-kept") => {
                 // a channel people may post to keeps fewer records, trimmed
@@ -696,6 +825,21 @@ impl FragmentCell {
                 self.del_meta(MetaKey::ReachTold)?;
                 json!({ "reach": self.reaches()? })
             }
+            Some("legacy-visibility") => {
+                // an agent fragment opened by its link or public before
+                // FIN-544 (2026-11-18), as such fragments were left (alone.rs)
+                let v = body["visibility"].as_str().and_then(fragment_proto::Visibility::parse).ok_or_else(|| CellError::invalid("legacy-visibility names a visibility"))?;
+                self.set_meta(MetaKey::Visibility, v.as_str())?;
+                self.sharing_changed()?;
+                json!({ "visibility": v })
+            }
+            Some("legacy-schedule") => {
+                // a schedule kept from before askers (Fragment step 15,
+                // 2026-11-25): its asker NULL, as such rows were left
+                let id = body["schedule"].as_i64().ok_or_else(|| CellError::invalid("legacy-schedule names a schedule's id"))?;
+                let n = self.rows("UPDATE record_schedules SET asker = NULL WHERE id = ? RETURNING id", vec![SqlStorageValue::Integer(id)])?.len();
+                json!({ "schedules": n })
+            }
             Some("records") => {
                 // posts filled in as a member made them (channels.rs `fill_records`)
                 let channel = body["channel"].as_str().ok_or_else(|| CellError::invalid("records names a channel"))?;
@@ -726,7 +870,14 @@ impl FragmentCell {
                 self.flush_meters(true).await?;
                 self.meter_state()?
             }
-            Some("meter") => self.meter_state()?,
+            Some("meter") => {
+                // this life's open count read in, so a first ask after a
+                // reactivation shows it too
+                if let Some(life) = self.meta(MetaKey::CreatedAt)? {
+                    self.open_count(&life).await?;
+                }
+                self.meter_state()?
+            }
             Some("forget-standing") => {
                 // the isolate's whole gate: every person's answers, not only this owner's
                 crate::ledger::forget_gate();
@@ -740,13 +891,16 @@ impl FragmentCell {
                 self.schedule().await?;
                 json!({ "due": due, "records": records })
             }
-            Some("poll-now") => {
+            Some(op @ ("poll-now" | "age-blobs")) => {
                 // the next alarm is a poll pass (the blob collection's), so a
-                // test need not wait a quiet fragment's day for one
+                // test need not wait a quiet fragment's day for one; `age-blobs`
+                // makes every blob a grace period older first, so it need not
+                // wait a blob's week either
+                let aged = if op == "age-blobs" { self.age_blobs()? } else { 0 };
                 let now = js::now_ms();
                 self.set_meta(MetaKey::PollAt, &now.to_string())?;
                 self.schedule().await?;
-                json!({ "pollAt": now })
+                json!({ "pollAt": now, "aged": aged })
             }
             Some("hold-rows") => {
                 // while on, the alarm sends no list row (`on_alarm`): a row
@@ -762,7 +916,7 @@ impl FragmentCell {
                 json!({ "ok": true })
             }
             _ => return Err(CellError::invalid("op is fail-deliveries, fail-outbox, fail-triggers, drop-effects, fail-meter-acks, fail-after-paid, forget-steps,
- hold-advances, advance-held, hold-woke, woke-held, forget-live, age-live, drop-live, ledger, age, members, code-builds, alarm, age-outside, age-invites, meter-now, meter, forget-standing, receipt-before, cron-now, poll-now, hold-rows, or ended")),
+ hold-advances, advance-held, hold-woke, woke-held, forget-live, age-live, drop-live, ledger, age, members, code-builds, alarm, age-outside, age-invites, meter-now, meter, forget-standing, receipt-before, cron-now, poll-now, age-blobs, hold-rows, or ended")),
         })
     }
 }

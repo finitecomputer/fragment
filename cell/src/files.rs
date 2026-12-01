@@ -23,8 +23,6 @@ use crate::error::{CellError, CellResult};
 use crate::fragment::{FragmentCell, MetaKey};
 use crate::js;
 
-/// Set by the `Files` and `Search` capabilities (entry.mjs); the router never sets or passes it.
-pub const CAP_HEADER: &str = "x-fragment-cap";
 /// Commits tried against a `main` that keeps moving.
 const WRITE_ATTEMPTS: usize = 5;
 /// Write keys (a commit or a push happens once per key) and own commits
@@ -76,6 +74,7 @@ impl FragmentCell {
     /// Writes to `main` as one commit, once per `key`. `expect` maps a path
     /// to the blob sha it must have (`None`: it must not exist) at the head
     /// the commit lands on.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn commit_files(
         &self,
         key: &str,
@@ -83,6 +82,7 @@ impl FragmentCell {
         expect: &BTreeMap<String, Option<String>>,
         message: &str,
         principal: &str,
+        asker: Option<&str>,
         depth: u32,
     ) -> CellResult<Wrote> {
         if writes.len() > limits::FILE_WRITES_MAX {
@@ -92,11 +92,12 @@ impl FragmentCell {
         if total > limits::FILE_WRITE_MAX_BYTES {
             return Err(CellError::too_large("the files written", total, limits::FILE_WRITE_MAX_BYTES));
         }
-        self.commit(key, writes, expect, message, principal, depth).await
+        self.commit(key, writes, expect, message, principal, asker, depth).await
     }
 
     /// [`Self::commit_files`] without a write's limits: the platform's own
     /// commits (a template).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn commit(
         &self,
         key: &str,
@@ -104,6 +105,7 @@ impl FragmentCell {
         expect: &BTreeMap<String, Option<String>>,
         message: &str,
         principal: &str,
+        asker: Option<&str>,
         depth: u32,
     ) -> CellResult<Wrote> {
         if let Some(r) = self.rows("SELECT sha FROM file_commits WHERE key = ?", vec![key.into()])?.first() {
@@ -112,7 +114,7 @@ impl FragmentCell {
         // a write before its template's first commit makes the repo and
         // lands that commit first (plane.rs `repo_ready`)
         let repo = self.repo_ready().await?;
-        self.commit_in(&repo, key, writes, expect, message, principal, depth).await
+        self.commit_in(&repo, key, writes, expect, message, principal, asker, depth).await
     }
 
     /// [`Self::commit`] to `repo`, made: the template's seed's own
@@ -126,11 +128,14 @@ impl FragmentCell {
         expect: &BTreeMap<String, Option<String>>,
         message: &str,
         principal: &str,
+        asker: Option<&str>,
         depth: u32,
     ) -> CellResult<Wrote> {
         if let Some(r) = self.rows("SELECT sha FROM file_commits WHERE key = ?", vec![key.into()])?.first() {
             return Ok(Wrote::Commit(r["sha"].as_str().unwrap_or("").to_string()));
         }
+        // whoever's ask it is: past here, it may land
+        self.stamp_others(principal, asker)?;
         let repo = repo.to_string();
         let cs = self.cs()?;
         let (author, email) = author(principal);
@@ -244,18 +249,12 @@ impl FragmentCell {
         Ok(head.map(|h| json!({ "path": path, "size": h.size, "sha": h.blob_sha, "commit": h.last_commit_sha })))
     }
 
-    /// `POST /cap/files/<op>`: the app facet's `Files` capability.
-    pub(crate) async fn cap_files(&self, op: &str, body: &Value) -> CellResult<Response> {
-        self.name()?;
-        let path = body["path"].as_str().unwrap_or("");
-        match op {
-            "read" => match self.read_main(path).await? {
-                Some(bytes) => Ok(Response::from_bytes(bytes)?),
-                None => Err(CellError::new(ErrorCode::NotFound, format!("no file {path}"))),
-            },
-            "list" => Ok(Response::from_json(&self.list_main(body["prefix"].as_str().unwrap_or(""))?)?),
-            "stat" => Ok(Response::from_json(&self.stat_main(path).await?)?),
-            _ => Err(CellError::new(ErrorCode::NotFound, format!("no capability files.{op}"))),
+    /// The app facet's `Files` capability's read (calls.rs `FilesRead`):
+    /// a file's bytes at `main`, 404 when there is none.
+    pub(crate) async fn files_read(&self, path: &str) -> CellResult<Response> {
+        match self.read_main(path).await? {
+            Some(bytes) => Ok(Response::from_bytes(bytes)?),
+            None => Err(CellError::new(ErrorCode::NotFound, format!("no file {path}"))),
         }
     }
 }

@@ -3,8 +3,10 @@
 //! - the restore gate (`RESTORE_PENDING=1`: wait for
 //!   `/run/computer/restored` before reading `/data`);
 //! - the life: 128 random bits of this process's, never written to `/data`;
-//! - the state file (`<state>/state.json`), written whole and renamed into
-//!   place after every step that changed it, before the step's effects;
+//! - the state (store.rs): what each step changed, appended to
+//!   `<state>/state.log` and synced before the step's effects, and written
+//!   whole to `<state>/state.json` as the bridge starts, as the log fills,
+//!   and while the platform holds the computer;
 //! - followers: for each agent and each fragment it follows (its chats'
 //!   `chat`, its own `tasks`), a wake subscription, a catch-up from the
 //!   cursor over `GET …/channels/{c}?after=`, then `__live`, reconnecting
@@ -21,9 +23,9 @@
 //! - SimpleX, when the image names its core (simplex/run.rs): told each
 //!   read of the computer, and waited for by the answer to a hold.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -33,15 +35,16 @@ use tokio::sync::{mpsc, watch, Notify};
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::api::{self, Api, ApiError, HomeChat};
-use crate::engine::{self, ChatView, ClaimAnswer, Effect, Engine, Input, Settings, State};
+use crate::engine::{self, ChatView, ClaimAnswer, Effect, Engine, Input, Settings};
 use crate::history::{Budget, Unavailable};
 use crate::limits;
 use crate::net::Backoff;
 use crate::note;
 use crate::ready::Ready;
 use crate::records::{self, AttachmentRef, Cause, Record};
-use crate::runtime::{Agent, Command, Event, Kept, LocalFile, Quote, RuntimeIo, Runtimes, TurnStart};
+use crate::runtime::{Agent, Command, Event, Kept, LocalFile, Memory, Quote, RuntimeIo, Runtimes, TurnStart};
 use crate::scratch::Scratch;
+use crate::store::{Gate, Store};
 
 /// Each running turn's files (its message's, its answers'), by turn: their
 /// pins (`LocalFile::pin`) held until the engine ends the turn (`act`), so
@@ -87,6 +90,9 @@ pub struct Config {
     /// `BRIDGE_KEEPALIVE_PING_MS`: how often the keepalive pings; silent
     /// twice that, it is opened again (`limits::KEEPALIVE_PING_MS`).
     pub keepalive_ping: Duration,
+    /// `BRIDGE_COMPUTER_EVERY_MS`: how often the computer's view is read
+    /// again while awake (`limits::COMPUTER_EVERY_MS`).
+    pub computer_every: Duration,
     /// `BRIDGE_SIMPLEX_BIN` and the rest: each linked agent's SimpleX core
     /// (simplex/run.rs); none, no SimpleX, and nothing of it runs.
     pub simplex: Option<crate::simplex::run::Config>,
@@ -113,39 +119,6 @@ impl std::fmt::Display for BridgeError {
     }
 }
 
-// ---- state on disk ----
-
-pub fn state_path(dir: &Path) -> PathBuf {
-    dir.join("state.json")
-}
-
-/// The state as last written, or a fresh one. A state of another format (an
-/// older bridge's) is set aside for a fresh one: the state is a cache of
-/// the journal (one life per turn), so starting from none reads the chats
-/// again and runs nothing twice. A state that contradicts itself is refused.
-pub fn load(dir: &Path) -> Result<State, BridgeError> {
-    let path = state_path(dir);
-    let corrupt = |why: String| BridgeError::Corrupt(format!("{}: {why}", path.display()));
-    match std::fs::read(&path) {
-        Ok(bytes) => {
-            if bytes.len() > limits::STATE_FILE_MAX_BYTES {
-                return Err(corrupt(format!("{} bytes, past the bound", bytes.len())));
-            }
-            let value: Value = serde_json::from_slice(&bytes).map_err(|e| corrupt(e.to_string()))?;
-            let Some(version) = value.get("version").and_then(Value::as_u64) else { return Err(corrupt("no version".into())) };
-            if !engine::STATE_VERSIONS.iter().any(|v| u64::from(*v) == version) {
-                crate::ev!("state.set_aside", { "path": path.display().to_string(), "version": version, "why": "another bridge's format: the journal says which turns ran" });
-                return Ok(State::default());
-            }
-            let state: State = serde_json::from_value(value).map_err(|e| corrupt(e.to_string()))?;
-            engine::check(&state).map_err(|c| BridgeError::Corrupt(c.0))?;
-            Ok(state)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(State::default()),
-        Err(e) => Err(BridgeError::Disk(format!("{}: {e}", path.display()))),
-    }
-}
-
 /// This process's life: 128 bits from the kernel's random source, as 32
 /// lowercase hex. Never written to `/data`, so no save carries it into
 /// another life (docs/chat-records.md, `turn.start`).
@@ -157,27 +130,6 @@ pub fn new_life() -> Result<String, BridgeError> {
     let life = records::hex(&bits);
     assert!(records::valid_life(&life), "a life is 32 lowercase hex");
     Ok(life)
-}
-
-/// Writes the state whole: a temporary file, synced, renamed over the old,
-/// and the directory synced, so a crash leaves the old state or the new.
-pub fn save(dir: &Path, state: &State) -> Result<(), BridgeError> {
-    let bytes = serde_json::to_vec(state).map_err(|e| BridgeError::Disk(e.to_string()))?;
-    assert!(bytes.len() <= limits::STATE_FILE_MAX_BYTES, "the engine bounds its state: {} bytes", bytes.len());
-    let path = state_path(dir);
-    let tmp = dir.join("state.json.tmp");
-    let write = || -> std::io::Result<()> {
-        use std::io::Write;
-        std::fs::create_dir_all(dir)?;
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(&bytes)?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, &path)?;
-        std::fs::File::open(dir)?.sync_all()?;
-        Ok(())
-    };
-    write().map_err(|e| BridgeError::Disk(format!("{}: {e}", path.display())))?;
-    Ok(())
 }
 
 /// Whether `pattern` is one a hold's answer may name (docs/computers.md,
@@ -319,12 +271,16 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
     // the hold as the runtimes see it, and what of theirs it waits on
     let (held_tx, held_rx) = watch::channel(false);
     let runtimes_unquiet = Arc::new(AtomicUsize::new(0));
+    // and the state's log, written into its snapshot before the answer
+    // (store.rs, `Gate`): unknown until the store opens, so no answer
+    // before it has
+    let gate = Arc::new(Gate { logged: std::sync::atomic::AtomicBool::new(true), ..Gate::default() });
     let answer: String = cfg.left_out.iter().map(|p| format!("{p}\n")).collect();
     // a core a bridge before this one left running is gone before any hold is answered
     if let Some(sc) = &cfg.simplex {
         crate::simplex::run::kill_strays(sc).await;
     }
-    tokio::spawn(answer_holds(cfg.hold.clone(), cfg.held.clone(), answer, claims_in_flight.clone(), quiet.clone(), held_tx, runtimes_unquiet.clone(), stop.clone()));
+    tokio::spawn(answer_holds(cfg.hold.clone(), cfg.held.clone(), answer, claims_in_flight.clone(), quiet.clone(), held_tx, runtimes_unquiet.clone(), gate.clone(), stop.clone()));
     // SimpleX, when the image names its core: told of the computer at each
     // read; it says which agents' links are bound (`relaying`), whose
     // relayed records alone the engine honors, each with its SimpleX chat
@@ -335,7 +291,8 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
     if let Some(h) = &simplex {
         let _ = simplex_page.handle.set(h.clone());
     }
-    let state = load(&cfg.state_dir)?;
+    let (store, state) = Store::open(&cfg.state_dir, gate)?;
+    let store = Mutex::new(store);
     let life = new_life()?;
     let mut engine = Engine::new(state, cfg.settings, &life).map_err(|c| BridgeError::Corrupt(c.0))?;
 
@@ -349,25 +306,33 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
     let mut to_runtime = BTreeMap::new();
     let mut runtime_tasks = Vec::new();
     let mut runs = Vec::new();
+    let marks = Marks::new(held_rx.clone());
     for (serves, runtime) in runtimes.into_inner() {
         engine = engine.with_runtime(&serves, runtime.menu());
         let (cmd_tx, cmd_rx) = mpsc::channel::<Command>(256);
         let (event_tx, mut event_rx) = mpsc::channel::<Event>(1024);
-        let name = runtime.name();
+        let (name, memory) = (runtime.name(), runtime.memory());
         runs.push(json!({ "serves": serves, "runtime": name }));
         let task = tokio::spawn(runtime.run(RuntimeIo { commands: cmd_rx, events: event_tx, shutdown: stop.clone(), held: held_rx.clone(), unquiet: runtimes_unquiet.clone() }));
         runtime_tasks.push(Box::pin(async move { (name, task.await) }));
-        to_runtime.insert(serves.clone(), cmd_tx);
+        to_runtime.insert(serves.clone(), (cmd_tx, memory));
         let inbox_tx = inbox_tx.clone();
+        let marks = marks.clone();
         tokio::spawn(async move {
             // bounded by the runtime: ends when it drops its sender
             while let Some(event) = event_rx.recv().await {
+                match &event {
+                    Event::Taken { turn } => marks.taken(turn, true),
+                    Event::End { turn, .. } => marks.taken(turn, false),
+                    _ => {}
+                }
                 if inbox_tx.send(Msg::Input(Input::Runtime { runtime: serves.clone(), event })).await.is_err() {
                     return;
                 }
             }
         });
     }
+    tokio::spawn(marks.clone().after_holds());
     let mut runtime_ended = futures_util::future::select_all(runtime_tasks);
 
     // The agents, before any record: a turn is handed to an agent it names.
@@ -380,6 +345,8 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
         Some(r) => crate::ready::gate(agents, r.agents()),
         None => agents,
     };
+    // those of them not ready for the runtime they name now: their turns wait
+    let unready = |agents: &[Agent], ready: &Option<Ready>| ready.as_ref().map(|r| crate::ready::unready(agents, r.agents())).unwrap_or_default();
     // each agent's runtime as its `agent.json` named it last (`with_runtimes`)
     let runtime_names: RuntimeNames = Arc::new(Mutex::new(HashMap::new()));
     let computer = tokio::select! {
@@ -395,9 +362,19 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
     }
     crate::ev!("bridge.start", { "computer": computer.computer, "agents": computer.agents.len(), "listed": listed, "gated": ready.is_some(), "runtimes": runs, "boot": engine.state().boot + 1, "life": life });
 
-    let lanes = Lanes::new(api.clone(), stop.clone(), Claims { inbox: inbox_tx.clone(), hold: cfg.hold.clone(), in_flight: claims_in_flight, simplex: simplex.clone() });
-    let runtime_lanes: BTreeMap<String, RuntimeLane> = to_runtime.into_iter().map(|(serves, tx)| (serves, RuntimeLane::spawn(api.clone(), tx, scratch.clone(), turn_files.clone()))).collect();
+    // what the last life told its agents' fragments ran, forgotten: its
+    // turns ended with it (a restart ends a turn). Its agent's fragment
+    // forgets them at this life's first word, this or a turn's
+    let turns = Turns::new(&life, computer.generation);
+    for a in &computer.agents {
+        if let Err(e) = turns.take(&api, &a.fragment).await {
+            crate::ev!("turns.untaken", { "agent": a.fragment, "error": e.to_string() });
+        }
+    }
+    let lanes = Lanes::new(api.clone(), stop.clone(), Claims { inbox: inbox_tx.clone(), hold: cfg.hold.clone(), in_flight: claims_in_flight, simplex: simplex.clone(), turns: turns.clone() });
+    let runtime_lanes: BTreeMap<String, RuntimeLane> = to_runtime.into_iter().map(|(serves, (tx, memory))| (serves.clone(), RuntimeLane::spawn(&serves, api.clone(), tx, memory, marks.clone(), scratch.clone(), turn_files.clone(), turns.clone(), inbox_tx.clone()))).collect();
     tokio::spawn(keepalive(api.clone(), keep_rx, cfg.keepalive_ping, stop.clone()));
+    tokio::spawn(crate::load::watch(inbox_tx.clone(), Msg::Input, Duration::from_millis(limits::LOAD_SLICE_MS), held_rx.clone(), stop.clone()));
     let follows = Follows { api: api.clone(), inbox: inbox_tx.clone(), shared: shared.clone(), stop: stop.clone(), running: Arc::new(Mutex::new(HashMap::new())), discovering: Mutex::new(HashMap::new()), last: Mutex::new(HashMap::new()) };
 
     // what each agent linked to SimpleX works on in its SimpleX chat, as its
@@ -419,8 +396,22 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
                 }
             }
         }
+        // a turn held open that the engine runs no more is told ended, each
+        // in a task of its own (no lane waits on it), and one refused is
+        // told again at a step after (a tick's too)
         if step.dirty {
-            save(&cfg.state_dir, engine.state())?;
+            turns.ended(|t| engine.state().turns.get(t).is_none_or(|t| t.phase == engine::Phase::Ended));
+        }
+        for (agent, turn) in turns.due() {
+            let (api, turns) = (api.clone(), turns.clone());
+            tokio::spawn(async move {
+                if let Err(e) = turns.close(&api, &agent, &turn).await {
+                    crate::ev!("turn.unended", { "turn": turn, "agent": agent, "error": e.to_string() });
+                }
+            });
+        }
+        if step.dirty {
+            store.lock().expect("store").write(engine.state())?;
             // a turn over lets its files go (bounded: the turns open)
             turn_files.lock().expect("turn files").retain(|t, _| engine.state().turns.get(t).is_some_and(|t| t.phase != engine::Phase::Ended));
             *shared.cursors.lock().expect("cursors") = engine.state().cursors.clone();
@@ -437,7 +428,12 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
                     let answers = !files.is_empty() && body["turn"].as_str().and_then(|t| engine.state().turns.get(t)).is_some_and(|t| t.ret.is_some());
                     lanes.push(&fragment, Job::Post { agent, channel, id, body, files, relay, answers })
                 }
-                Effect::Claim { agent, fragment, turn, id, body } => lanes.push(&fragment, Job::Claim { agent, turn, id, body }),
+                Effect::Claim { agent, fragment, turn, id, body, told } => {
+                    // held from its claim, in the step that makes it: let go
+                    // only as the engine lets it go (`Turns::ended`)
+                    turns.claimed(&agent, &turn);
+                    lanes.push(&fragment, Job::Claim { agent, turn, id, body, told })
+                }
                 Effect::Fence { agent, fragment, turn, prompt, id, body } => lanes.push(&fragment, Job::Fence { agent, turn, prompt, id, body }),
                 Effect::Owed { agent, fragment, channel, turn, id, body } => match engine.state().turns.get(&turn).map(|t| t.fragment.clone()) {
                     // an answer goes from its question's chat's lane, after
@@ -457,8 +453,10 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
                     let _ = keep_tx.send(on);
                 }
                 Effect::ReadCut { agent, identity, fragment, turn } => {
-                    // a task of its own, bounded: no claim waits on it, and
-                    // one that does not read in time continues the turn
+                    // a task of its own, bounded: no lane waits on it, its
+                    // chat's claims only until it answers (engine.rs,
+                    // `settling`), and one that does not read in time
+                    // continues the turn
                     let (api, inbox) = (api.clone(), inbox_tx.clone());
                     tokio::spawn(async move {
                         let waited = cut_waited(&api, &fragment, &agent, &identity, &turn).await;
@@ -480,6 +478,12 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
     };
 
     let s = engine.step(Input::Agents(computer.agents.clone()), crate::log::now_ms());
+    act(&engine, s)?;
+    // its disk as its first view says it: filling, its agents are told at
+    // their first turns (Codex on #1425)
+    let s = engine.step(Input::Disk(computer.disk), crate::log::now_ms());
+    act(&engine, s)?;
+    let s = engine.step(Input::Unready(unready(&computer.agents, &ready)), crate::log::now_ms());
     act(&engine, s)?;
     // the agents whose SimpleX link is bound, and their chats, as their files
     // say, before any record: a relayed record a cut life posted and never
@@ -508,7 +512,14 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
     let mut tick = tokio::time::interval(Duration::from_millis(1000));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut computer_read = Instant::now();
+    // one read of the computer at a time, and one asked for while it runs
+    // starts once it ends (`OneRead`)
+    let one_read = OneRead::default();
+    let mut read_due = false;
     let mut stop_rx = stop.clone();
+    // the hold as the runtimes see it: as it comes, the state's log is
+    // written into its snapshot, which its answer waits for
+    let mut holding = held_rx.clone();
     // bounded by the bridge's life: one input per pass, ended by `stop`
     let result = loop {
         tokio::select! {
@@ -530,12 +541,25 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
                     Msg::Input(input) => engine.step(input, crate::log::now_ms()),
                     Msg::Computer(c) => {
                         let agents = gated(c.agents.clone(), &ready);
+                        // its disk, filling or not (read before the view goes to SimpleX)
+                        let disk = c.disk;
                         if let Some(h) = &simplex {
                             h.computer(c, agents.clone());
                         }
                         let now = Some(named(&agents));
                         screen_agents.send_if_modified(|was| if *was == now { false } else { *was = now; true });
+                        // the roster first, then who of it is not ready: a turn
+                        // starts on the runtime its agent names now
                         let s = engine.step(Input::Agents(agents.clone()), crate::log::now_ms());
+                        if let Err(e) = act(&engine, s) {
+                            break Err(e);
+                        }
+                        // its agents are told of a disk filling at their next turns
+                        let s = engine.step(Input::Disk(disk), crate::log::now_ms());
+                        if let Err(e) = act(&engine, s) {
+                            break Err(e);
+                        }
+                        let s = engine.step(Input::Unready(unready(&agents, &ready)), crate::log::now_ms());
                         // An agent that left this computer (or is not ready) is followed no more.
                         follows.keep_only(&agents);
                         follows.rediscover_due(&agents);
@@ -543,6 +567,11 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
                     }
                 };
                 if let Err(e) = act(&engine, step) {
+                    break Err(e);
+                }
+            }
+            Ok(()) = holding.changed() => {
+                if let Err(e) = store.lock().expect("store").settle() {
                     break Err(e);
                 }
             }
@@ -562,14 +591,21 @@ pub async fn run(cfg: Config, runtimes: Runtimes, stop: watch::Receiver<bool>) -
                 if let Err(e) = act(&engine, s) {
                     break Err(e);
                 }
+                // held, its log written into its snapshot (a backstop: it
+                // is, as the hold comes)
+                if let Err(e) = store.lock().expect("store").settle() {
+                    break Err(e);
+                }
                 // The computer's agents are read again this often: one assigned
                 // to it while it is awake is followed from then. A ready file
                 // that changed is read at once: an agent the image just made
                 // ready is followed within a tick.
                 let ready_changed = ready.as_mut().is_some_and(Ready::refresh);
-                if ready_changed || computer_read.elapsed() >= Duration::from_millis(limits::COMPUTER_EVERY_MS) {
+                read_due |= ready_changed || computer_read.elapsed() >= cfg.computer_every;
+                if let Some(reading) = read_due.then(|| one_read.begin()).flatten() {
+                    read_due = false;
                     computer_read = Instant::now();
-                    reread(&api, cfg.simplex.is_some(), &runtime_names, &inbox_tx);
+                    reread(&api, cfg.simplex.is_some(), &runtime_names, &inbox_tx, reading);
                 }
             }
             ((name, r), _, _) = &mut runtime_ended => break runtime_result(r, name),
@@ -588,15 +624,42 @@ fn runtime_result(r: Result<Result<(), crate::runtime::RuntimeError>, tokio::tas
 }
 
 /// Reads `GET /api/computer` in a task of its own (a slow platform never
-/// holds the engine), into the inbox.
-fn reread(api: &Api, simplex: bool, names: &RuntimeNames, inbox: &mpsc::Sender<Msg>) {
+/// holds the engine), into the inbox, `reading` held until its view is in
+/// the inbox.
+fn reread(api: &Api, simplex: bool, names: &RuntimeNames, inbox: &mpsc::Sender<Msg>, reading: Reading) {
     let (api, names, inbox) = (api.clone(), names.clone(), inbox.clone());
     tokio::spawn(async move {
         if let Some(mut c) = ask_once(&api, simplex).await {
             (c.agents, _) = with_runtimes(&api, c.agents, &names, true).await;
             let _ = inbox.send(Msg::Computer(c)).await;
         }
+        drop(reading);
     });
+}
+
+/// The computer's reads (`reread`), one at a time: a read can take seconds
+/// (each agent's `agent.json` read again), so with reads seconds apart (the
+/// stub's `BRIDGE_COMPUTER_EVERY_MS`) two overlapped, and the older, its
+/// roster from before an agent was assigned, could land last and drop that
+/// agent's turn. A read begins only once the one before it is in the inbox.
+#[derive(Debug, Default)]
+struct OneRead(Arc<AtomicBool>);
+
+/// A read under way (`OneRead::begin`): its end, however it ends, lets the
+/// next begin.
+struct Reading(Arc<AtomicBool>);
+
+impl OneRead {
+    /// A read begun, or none while one is under way.
+    fn begin(&self) -> Option<Reading> {
+        self.0.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire).ok().map(|_| Reading(Arc::clone(&self.0)))
+    }
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 /// Each agent's runtime as its `agent.json` named it last (`None`: it names
@@ -838,7 +901,8 @@ async fn list_follows(api: &Api, agent: &Agent, only: Option<Vec<String>>) -> Re
     Ok(out)
 }
 
-/// A chat's members and names, read again after `VIEW_TTL_MS`.
+/// A chat's members and names, read again after `VIEW_TTL_MS`, or for its
+/// door when a record needs one (`feed`).
 struct ViewCache {
     view: ChatView,
     since: i64,
@@ -852,6 +916,7 @@ impl ViewCache {
         self.read_at.is_some_and(|t| t.elapsed() < Duration::from_millis(limits::VIEW_TTL_MS) && joined.is_none_or(|j| j < t))
     }
 
+
     /// Reads the chat's agents (in the order they were added), its writers'
     /// names, and when this agent joined: records from before are history.
     async fn read(&mut self, api: &Api, agent: &Agent, fragment: &str, writer: Option<&str>) -> Result<(), ApiError> {
@@ -860,6 +925,9 @@ impl ViewCache {
         self.view.agents = members.iter().filter(|m| m.kind == "agent").map(|m| m.principal.clone()).collect();
         self.view.people = members.iter().filter(|m| m.kind != "agent").map(|m| m.principal.clone()).collect();
         self.since = members.iter().find(|m| m.principal == agent.identity).map(|m| m.added_at).unwrap_or(0);
+        // the door this chat is of this agent's, as its own row says (the
+        // connector's binding, while open: docs/api.md, "An agent's doors")
+        self.view.door = members.iter().find(|m| m.principal == agent.identity).and_then(|m| m.door.clone()).filter(|d| records::door_ok(d));
         // Who to name, at most `PEOPLE_MAX` (one `__people`): the writer whose
         // record asked first, then its people, then its other agents (an
         // agent's message, a hand-off, is told by its name: its title, as
@@ -1072,8 +1140,11 @@ async fn feed(api: &Api, agent: &Agent, fragment: &str, record: Record, inbox: &
     // given up on) before the routine reaches the engine, so the import it
     // starts, and the `done` that ends the stage, come after by
     // construction (docs/migrations.md, "SimpleX in a stage"). Bounded
-    // (`SET_ASIDE_WAIT_MS`); a replay of it waits for nothing.
-    if let (true, Some(h)) = (tasks && fragment == agent.fragment && record.principal == agent.identity, &shared.simplex) {
+    // (`SET_ASIDE_WAIT_MS`); a replay of it waits for nothing. App code asks
+    // nothing on `tasks` (the engine passes it by): nothing is set aside,
+    // and no home is read, for one it wrote.
+    let code_task = tasks && record.by_code();
+    if let (true, Some(h)) = (tasks && !code_task && fragment == agent.fragment && record.principal == agent.identity, &shared.simplex) {
         let routine = record.body.get("kind").and_then(Value::as_str) == Some("routine");
         if let Some(stage) = record.body.get("text").and_then(Value::as_str).filter(|_| routine).and_then(crate::simplex::stage::of_routine) {
             h.set_aside_first(&agent.fragment, &stage).await;
@@ -1090,14 +1161,28 @@ async fn feed(api: &Api, agent: &Agent, fragment: &str, record: Record, inbox: &
         // a writer the view has no name for (a person or another agent past
         // the last read's bound, or new): read again, with it first
         let unknown = records::is_identity(&record.principal) && record.principal != agent.identity && !view.view.names.contains_key(&record.principal);
-        if !view.fresh(shared.joined_at(fragment)) || unknown {
-            if let Err(e) = view.read(api, agent, fragment, Some(&record.principal)).await {
-                crate::ev!("view.unread", { "fragment": fragment, "error": e.to_string() });
+        // its owner's words carried by another key: whether this chat is a
+        // door of the agent's, as its row says now (the engine takes them
+        // as its owner's only through that door: `relayed_for`), read again
+        // whenever its view names none, so a door bound since it was read
+        // (an unlink and a link again, its agent a member throughout, which
+        // no join announces) is seen at its first record. One read a
+        // record, beside the turn the record starts either way. That read
+        // failing in a way asking again may pass ends the follow, which
+        // reads the record again from the cursor, so an owner's message is
+        // never taken for its carrier's for a blip.
+        let relays = record.at >= view.since && record.principal != agent.identity && records::relayed(&record.body).is_some_and(|r| r.for_ == agent.owner && r.agent == agent.fragment);
+        let door = relays && view.view.door.is_none();
+        if !view.fresh(shared.joined_at(fragment)) || unknown || door {
+            match view.read(api, agent, fragment, Some(&record.principal)).await {
+                Ok(()) => {}
+                Err(e) if door && e.retryable() => return Some(Ended::Again(format!("its members did not read for its door (seq {}): {e}", record.seq))),
+                Err(e) => crate::ev!("view.unread", { "fragment": fragment, "error": e.to_string() }),
             }
         }
         (Some(view.view.clone()), view.since)
     };
-    let record = if tasks && record.at >= since && records::homeless(&record.body) {
+    let record = if tasks && !code_task && record.at >= since && records::homeless(&record.body) {
         let simplex = shared.mirrors.lock().expect("mirrors").get(&agent.fragment).cloned().flatten();
         let now = i64::try_from(crate::log::now_ms()).expect("ms fit");
         let waited = now.saturating_sub(record.at) >= i64::try_from(limits::HOME_CHAT_WAIT_MS).expect("ms fit");
@@ -1124,14 +1209,14 @@ async fn feed(api: &Api, agent: &Agent, fragment: &str, record: Record, inbox: &
     // follow, which reads it again from the cursor after a wait, so a card
     // is never closed for a blip. (A turn that ends between this look and
     // the engine's is a race of a few ms; its answer is passed over.)
-    let late = !tasks && record.at >= since && record.seq > shared.cursor(&agent.fragment, fragment, &record.channel) && record.principal == agent.owner && matches!(records::said(&record.body), records::Said::PromptResponse { prompt, card, .. } if card.as_ref().is_none_or(|c| c.agent == agent.identity) && !shared.holds(&agent.fragment, fragment, &prompt));
+    let late = !tasks && record.at >= since && record.seq > shared.cursor(&agent.fragment, fragment, &record.channel) && record.by(&agent.owner) && matches!(records::said(&record.body), records::Said::PromptResponse { prompt, card, .. } if card.as_ref().is_none_or(|c| c.agent == agent.identity) && !shared.holds(&agent.fragment, fragment, &prompt));
     let input = if late {
         let read = tokio::time::timeout(Duration::from_millis(limits::CARD_READ_MS_MAX), card_history(api, agent, fragment, &record)).await;
         let history = read.unwrap_or(Err(Unavailable::Read));
         if let Err(Unavailable::Read) = history {
             return Some(Ended::Again(format!("a late card answer's journal did not read (seq {})", record.seq)));
         }
-        Input::CardRecord { agent: agent.fragment.clone(), fragment: fragment.to_string(), record, view: input_view, since, history }
+        Input::CardRecord { agent: agent.fragment.clone(), fragment: fragment.to_string(), record, view: input_view, since, history: Box::new(history) }
     } else {
         Input::Record { agent: agent.fragment.clone(), fragment: fragment.to_string(), record, view: input_view, since }
     };
@@ -1140,15 +1225,47 @@ async fn feed(api: &Api, agent: &Agent, fragment: &str, record: Record, inbox: &
 }
 
 /// The chat an agent's home names now (`api::home_chat`): its `agent.json`,
-/// its SimpleX chat while linked (the one its link mirrors: `simplex`),
-/// its owner's list and its own, read as a routine that names no chat
-/// fires (at most every 15 minutes a schedule); `waited`: the routine fired
-/// `limits::HOME_CHAT_WAIT_MS` ago or more.
+/// its home SimpleX, the chat bound as its SimpleX door (`simplex_door`),
+/// else its SimpleX chat while linked (the one its computer's link
+/// mirrors: `simplex`), its owner's list and its own, read as a routine
+/// that names no chat fires (at most every 15 minutes a schedule);
+/// `waited`: the routine fired `limits::HOME_CHAT_WAIT_MS` ago or more. A
+/// read that fails fails it, so the routine is read again, never sent
+/// elsewhere; but for a door's look that failed while its computer's link
+/// stands, which leaves the routine to that link's chat.
 async fn home_of(api: &Api, agent: &Agent, simplex: Option<&str>, waited: bool) -> Result<HomeChat, ApiError> {
     let home = api.home(&agent.fragment).await?;
     let owners = api.fragments_for(&agent.fragment, &agent.owner).await?;
     let mine = api.fragments(&agent.fragment).await?;
-    Ok(api::home_chat(&agent.fragment, home, simplex, &owners, &mine, waited))
+    let linked = simplex.is_some_and(|c| mine.iter().any(|m| m.name == c));
+    let door = match home {
+        api::Home::Simplex => match simplex_door(api, agent, &api::door_candidates(&agent.fragment, &owners, &mine)).await {
+            Ok(door) => door,
+            Err(_) if linked => None,
+            Err(e) => return Err(e),
+        },
+        api::Home::Chat => None,
+    };
+    Ok(api::home_chat(&agent.fragment, home, simplex, door.as_deref(), &owners, &mine, waited))
+}
+
+/// The chat bound as `agent`'s SimpleX door among `candidates`, as its own
+/// row of each one's members says (`door`: docs/api.md, "An agent's
+/// doors"), read in order until one does: the connector's binding, the one
+/// place it is kept. A read that fails is passed over for the next; only
+/// with no door found does it fail the home, so the routine is read again
+/// rather than sent to another chat.
+async fn simplex_door(api: &Api, agent: &Agent, candidates: &[String]) -> Result<Option<String>, ApiError> {
+    assert!(candidates.len() <= crate::limits::HOME_DOORS_MAX, "a home reads a bounded few chats' members");
+    let mut failed = None;
+    for chat in candidates {
+        match api.members(&agent.fragment, chat).await {
+            Ok(members) if members.iter().any(|m| m.principal == agent.identity && m.door.as_deref() == Some(crate::simplex::door::DOOR)) => return Ok(Some(chat.clone())),
+            Ok(_) => {}
+            Err(e) => failed = failed.or(Some(e)),
+        }
+    }
+    failed.map_or(Ok(None), Err)
 }
 
 /// The agent's wake subscription on the channel: made unless it has one.
@@ -1175,12 +1292,25 @@ async fn ensure_wake(api: &Api, agent: &Agent, fragment: &str, channel: &str) ->
 /// question, its choices named, since a card shows only in the chat.
 /// Nothing else (a relayed message, the owner's own, is the phone's
 /// already).
+/// What their app is told of a card answered on the agent's computer
+/// (`for_simplex`), in place of its words.
+const COMPUTER_CARD: &str = "I need something from you on a card in our chat. Type it there, not here: from there it goes to your computer alone.";
+
 fn for_simplex(channel: &str, body: &Value, files: usize) -> Option<String> {
     let text = body["text"].as_str().unwrap_or("");
     match channel {
         records::CHAT if body["interim"] != true && body.get("relayed").is_none() => (!text.trim().is_empty() || files > 0).then(|| text.to_string()),
         records::WORK if body["kind"] == "turn.prompt" => {
             let options = body["options"].as_array()?;
+            // an option answered on the agent's computer (a sign-in's code)
+            // is never asked for in their app, nor the card's words sent
+            // (written for the card, they say to paste it "here"): typed
+            // there, it would be a message kept in the chat and no answer
+            // (`Prompt::words` leaves it out), so they are told to answer
+            // it on its card in the chat, which sends it to the computer alone
+            if options.iter().any(|o| o["computer"] == true) {
+                return Some(COMPUTER_CARD.to_string());
+            }
             let words = options.iter().any(|o| o["words"] == true);
             let labels: Vec<&str> = options.iter().filter(|o| o["words"] != true).filter_map(|o| o["label"].as_str()).collect();
             // the owner's next message answers a card that takes words (engine.rs `told`)
@@ -1202,8 +1332,9 @@ enum Job {
     /// `answers`: its turn answers an ask, and its files go with that
     /// answer (`Answer`).
     Post { agent: String, channel: &'static str, id: String, body: Value, files: Vec<LocalFile>, relay: Option<String>, answers: bool },
-    /// A turn's `turn.start` on `work`, whose answer the engine waits for.
-    Claim { agent: String, turn: String, id: String, body: Value },
+    /// A turn's `turn.start` on `work`, whose answer the engine waits for;
+    /// told to its agent's fragment (`told`) before that answer.
+    Claim { agent: String, turn: String, id: String, body: Value, told: engine::Told },
     /// A live card answer's closure on `work`, whose answer the engine
     /// waits for before the runtime has the answer.
     Fence { agent: String, turn: String, prompt: String, id: String, body: Value },
@@ -1244,6 +1375,171 @@ struct Claims {
     in_flight: Arc<AtomicUsize>,
     /// Where a SimpleX turn's posted reply goes (none without SimpleX).
     simplex: Option<crate::simplex::run::Handle>,
+    /// What its agents' fragments were told of their turns.
+    turns: Turns,
+}
+
+/// What this life told its agents' fragments of their turns (docs/bridge.md,
+/// "A turn is told before it runs"). A turn's mandate signs its agent's
+/// calls for its owner while its fragment holds it open, so a turn is
+/// held from its claim (`claimed`), told open only while it is still held
+/// (an answer lost, it is still told ended), each ended one is told ended
+/// until that lands (`due`, at each step), and no turn reaches its runtime
+/// while one its agent ended may still be held open (`settle`), nor once
+/// its own is let go (`send_held`): one lock decides each. Each call names this life and
+/// its computer's start, so the fragment forgets every other life's turns,
+/// and refuses a late call from one before (its turn not run).
+#[derive(Clone)]
+struct Turns {
+    life: String,
+    /// Its computer's start, as the platform said it when this life began.
+    start: u64,
+    /// Held from its claim, told open, or being told: turn → agent.
+    open: Arc<Mutex<HashMap<String, String>>>,
+    /// Ended by the engine, and not yet told so: (agent, turn) → a close
+    /// in flight.
+    ending: Arc<Mutex<BTreeMap<(String, String), bool>>>,
+    /// Being told open: no close of one is sent until its open's answer is
+    /// back, so a close never lands before the open it ends.
+    opening: Arc<Mutex<HashSet<String>>>,
+}
+
+/// The tries `Turns::settle` gives an agent's ended turns' closes before
+/// its next turn is ended unrun (`UNSETTLED`), and the first wait between
+/// them, doubled each time.
+const SETTLE_TRIES: u32 = 5;
+/// Why a turn did not run: its agent's last turn was not told ended.
+const UNSETTLED: &str = "I couldn't start: the platform didn't take that my last turn ended. Ask me again in a moment.";
+const SETTLE_WAIT: Duration = Duration::from_millis(250);
+
+impl Turns {
+    fn new(life: &str, start: u64) -> Turns {
+        Turns { life: life.to_string(), start, open: Arc::default(), ending: Arc::default(), opening: Arc::default() }
+    }
+
+    /// `agent`'s turns taken by this life (a bridge's start).
+    async fn take(&self, api: &Api, agent: &str) -> Result<(), ApiError> {
+        api.turn_close(agent, (&self.life, self.start), None).await
+    }
+
+    /// `turn` of `agent` held, as its claim is made: from here it is told
+    /// ended once the engine runs it no more (`ended`), whether or not it
+    /// was told open.
+    fn claimed(&self, agent: &str, turn: &str) {
+        self.open.lock().expect("turns").entry(turn.to_string()).or_insert_with(|| agent.to_string());
+    }
+
+    /// `turn` of `agent` told open while this life still holds it, under
+    /// the hold `ended` takes, so a turn let go while its claim was in
+    /// flight (stopped, its agent gone) is never told open: false, nothing
+    /// told. Closed only once this answer is back.
+    async fn open(&self, api: &Api, agent: &str, turn: &str, told: &engine::Told) -> Result<bool, ApiError> {
+        {
+            let open = self.open.lock().expect("turns");
+            if !open.contains_key(turn) {
+                return Ok(false);
+            }
+            self.opening.lock().expect("opening").insert(turn.to_string());
+        }
+        let opened = api.turn_open(agent, (&self.life, self.start), turn, told).await;
+        self.opening.lock().expect("opening").remove(turn);
+        opened.map(|()| true)
+    }
+
+    /// The turns held open that `gone` says the engine runs no more, moved
+    /// to ending (bounded: the turns held open).
+    fn ended(&self, gone: impl Fn(&str) -> bool) {
+        let mut open = self.open.lock().expect("turns");
+        let ended: Vec<String> = open.keys().filter(|t| gone(t)).cloned().collect();
+        let mut ending = self.ending.lock().expect("ending");
+        for turn in ended {
+            let agent = open.remove(&turn).expect("listed");
+            ending.entry((agent, turn)).or_insert(false);
+        }
+    }
+
+    /// The ending turns with no close in flight, nor an open, each now in
+    /// flight.
+    fn due(&self) -> Vec<(String, String)> {
+        let opening = self.opening.lock().expect("opening");
+        let mut ending = self.ending.lock().expect("ending");
+        ending.iter_mut().filter(|((_, t), flying)| !**flying && !opening.contains(t)).map(|(k, flying)| {
+            *flying = true;
+            k.clone()
+        }).collect()
+    }
+
+    /// `turn` of `agent` told ended: no longer ending, or, refused, due again.
+    async fn close(&self, api: &Api, agent: &str, turn: &str) -> Result<(), ApiError> {
+        let told = api.turn_close(agent, (&self.life, self.start), Some(turn)).await;
+        let mut ending = self.ending.lock().expect("ending");
+        let key = (agent.to_string(), turn.to_string());
+        match &told {
+            Ok(()) => {
+                ending.remove(&key);
+            }
+            Err(_) => {
+                if let Some(flying) = ending.get_mut(&key) {
+                    *flying = false;
+                }
+            }
+        }
+        told
+    }
+
+    /// `send`, while this life holds `turn` open (told open, or being
+    /// told): under the hold `ended` takes, so it is not let go between the
+    /// look and the send. False, nothing sent, once it is not: a turn's
+    /// proof is its own, and a turn let go runs on no one's.
+    fn send_held(&self, turn: &str, send: impl FnOnce()) -> bool {
+        let open = self.open.lock().expect("turns");
+        if !open.contains_key(turn) {
+            return false;
+        }
+        send();
+        true
+    }
+
+    /// Before a turn of `agent` reaches its runtime: each of its ended turns
+    /// told ended (a close slow or refused, told again now), tried
+    /// `SETTLE_TRIES` times. Past them it is not settled, and the turn does
+    /// not run: an ended turn still held would sign its calls as that
+    /// turn's asker.
+    async fn settle(&self, api: &Api, agent: &str) -> bool {
+        let mut wait = SETTLE_WAIT;
+        for attempt in 1..=SETTLE_TRIES {
+            let due: Vec<String> = self.ending.lock().expect("ending").keys().filter(|(a, _)| a == agent).map(|(_, t)| t.clone()).collect();
+            // one still being told open is closed once that answer is back
+            let opening = due.iter().filter(|t| self.opening.lock().expect("opening").contains(*t)).count();
+            let mut held = opening;
+            for turn in due.iter().filter(|t| !self.opening.lock().expect("opening").contains(*t)) {
+                if let Err(e) = self.close(api, agent, turn).await {
+                    held += 1;
+                    crate::ev!("turn.unended", { "turn": turn, "agent": agent, "attempt": attempt, "error": e.to_string() });
+                }
+            }
+            if held == 0 {
+                return true;
+            }
+            if attempt < SETTLE_TRIES {
+                tokio::time::sleep(wait).await;
+                wait *= 2;
+            }
+        }
+        crate::ev!("turns.unsettled", { "agent": agent, "why": "its ended turns' closes were refused: its next turn does not run" });
+        false
+    }
+}
+
+/// A turn's `Told` with its proof: someone else's ask heard live carries
+/// none (the platform gives a mandate only beside a record its agent reads
+/// over the API), so its record is read once for it. One the platform
+/// gives none (past a mandate's life) is told unproven: held to less.
+async fn proven(api: &Api, agent: &str, mut told: engine::Told) -> Result<engine::Told, ApiError> {
+    let Some(cause) = told.unproven.take() else { return Ok(told) };
+    let page = api.records(agent, &cause.fragment, &cause.channel, cause.seq.saturating_sub(1), 1).await?;
+    told.mandate = page.records.into_iter().find(|r| r.seq == cause.seq).and_then(|r| r.mandate);
+    Ok(told)
 }
 
 /// One claim's try in flight, counted while it lives.
@@ -1410,8 +1706,27 @@ async fn work(lanes: Lanes, fragment: String, lane: Arc<Lane>) {
                     let _ = claims.inbox.send(Msg::Input(Input::Posted { turn, id, kept: sent == Sent::Posted })).await;
                 }
             }
-            Job::Claim { agent, turn, id, body } => {
-                let answer = claim(&api, &fragment, &agent, &id, &body, Some(&claims), stop.clone()).await;
+            Job::Claim { agent, turn, id, body, told } => {
+                let mut answer = claim(&api, &fragment, &agent, &id, &body, Some(&claims), stop.clone()).await;
+                // the turn told to its agent's fragment before its runtime has
+                // it: its calls for its owner then carry whose ask it is. Not
+                // told, it is not this life's yet: its claim is asked again
+                if matches!(answer, ClaimAnswer::Ours { .. }) {
+                    let told = proven(&api, &agent, told).await;
+                    match async { claims.turns.open(&api, &agent, &turn, &told?).await }.await {
+                        Ok(true) => {}
+                        // let go while its claim was in flight: its proof
+                        // never told, its answer stale to the engine
+                        Ok(false) => {
+                            crate::ev!("turn.untold", { "turn": turn, "agent": agent, "why": "let go while its claim was in flight" });
+                            answer = ClaimAnswer::Unanswered;
+                        }
+                        Err(e) => {
+                            crate::ev!("turn.untold", { "turn": turn, "agent": agent, "error": e.to_string() });
+                            answer = ClaimAnswer::Unanswered;
+                        }
+                    }
+                }
                 // A closed inbox is an engine that has stopped.
                 let _ = claims.inbox.send(Msg::Input(Input::Claimed { turn, answer })).await;
             }
@@ -1479,8 +1794,9 @@ async fn claim(api: &Api, fragment: &str, agent: &str, id: &str, body: &Value, c
 /// Whether another life's cut turn `turn` waited on its person as that
 /// life left it (`note::waited`), from `fragment`'s `work` back from its
 /// tail to the turn's start: at most one `Budget`, within
-/// `NOTE_READ_MS_MAX` (a note's bound). One that does not read, or not in
-/// time, is taken as not waiting, and its turn is continued as before.
+/// `NOTE_READ_MS_MAX` (a note's bound), which bounds how long its chat
+/// claims nothing (engine.rs, `settling`). One that does not read, or not
+/// in time, is taken as not waiting, and its turn is continued as before.
 async fn cut_waited(api: &Api, fragment: &str, agent: &str, me: &str, turn: &str) -> bool {
     let read = async {
         let mut budget = Budget::default();
@@ -1667,7 +1983,8 @@ async fn upload(api: &Api, fragment: &str, agent: &str, files: &[LocalFile]) -> 
 
 /// Commands to the runtime in order; a turn's attachments are downloaded,
 /// and its note read from its chat's journal, before it is handed (so a Stop
-/// never overtakes its Start), as an answer's are before it is.
+/// never overtakes its Start), as an answer's are before it is. A turn
+/// whose runtime is current once it has it is due its marker (`Marks`).
 struct RuntimeLane {
     tx: mpsc::UnboundedSender<Command>,
 }
@@ -1676,7 +1993,9 @@ impl RuntimeLane {
     /// One runtime's lane: a turn's commands all go to one runtime, so they
     /// keep the engine's order, and a runtime slow to read its commands
     /// holds no other's.
-    fn spawn(api: Api, to_runtime: mpsc::Sender<Command>, scratch: Arc<Scratch>, turn_files: TurnFiles) -> RuntimeLane {
+    #[allow(clippy::too_many_arguments)]
+    fn spawn(serves: &str, api: Api, to_runtime: mpsc::Sender<Command>, memory: Option<Memory>, marks: Marks, scratch: Arc<Scratch>, turn_files: TurnFiles, turns: Turns, inbox: mpsc::Sender<Msg>) -> RuntimeLane {
+        let serves = serves.to_string();
         let (tx, mut rx) = mpsc::unbounded_channel::<Command>();
         tokio::spawn(async move {
             // bounded by the engine: ends when it drops its sender
@@ -1685,11 +2004,12 @@ impl RuntimeLane {
                 // in its words with where each is (`with_files`)
                 let keep = |turn: &str, files: &[LocalFile]| turn_files.lock().expect("turn files").entry(turn.to_string()).or_default().extend(files.iter().map(|f| f.pin.clone()));
                 match &mut c {
-                    Command::Tell { turn, text, attached, .. } => {
+                    Command::Tell { turn, text, attached, files: told, .. } => {
                         if let Some(a) = attached.take() {
                             let files = download(&api, &a.agent, &a.fragment, &a.refs, &scratch).await;
                             keep(turn, &files);
                             *text = crate::runtime::with_files(text, &a.by_name, a.refs.len(), &files);
+                            *told = files;
                         }
                     }
                     Command::Answer { turn, words, attached, .. } => {
@@ -1702,11 +2022,15 @@ impl RuntimeLane {
                     _ => {}
                 }
                 if let Command::Start(ts) = &mut c {
+                    // what its runtime last took here: its marker, or one a
+                    // hold keeps from its memory still (`Marks::seen`)
+                    let memory = memory.as_ref().map(|m| m(&ts.agent.fragment));
+                    let seen = memory.as_ref().map(|m| marks.seen(m, &ts.fragment));
                     let note = async {
-                        let read = tokio::time::timeout(Duration::from_millis(limits::NOTE_READ_MS_MAX), note_for(&api, ts)).await;
+                        let read = tokio::time::timeout(Duration::from_millis(limits::NOTE_READ_MS_MAX), note_for(&api, ts, seen)).await;
                         read.unwrap_or_else(|_| {
                             crate::ev!("note.unread", { "turn": ts.turn, "why": "the journal answered too slowly" });
-                            None
+                            (None, None)
                         })
                     };
                     let quote = async {
@@ -1717,19 +2041,45 @@ impl RuntimeLane {
                             None
                         })
                     };
-                    let (files, note, quote) = tokio::join!(download(&api, &ts.agent.fragment, ts.attachments_in.as_deref().unwrap_or(&ts.fragment), &ts.attachments, &scratch), note, quote);
+                    let (files, (note, due), quote) = tokio::join!(download(&api, &ts.agent.fragment, ts.attachments_in.as_deref().unwrap_or(&ts.fragment), &ts.attachments, &scratch), note, quote);
+                    // due before its runtime hears of it, which may say at once
+                    if let (Some(m), Some(told)) = (memory, due) {
+                        marks.due(&ts.turn, m, &ts.fragment, told);
+                    }
                     keep(&ts.turn, &files);
                     ts.files = files;
-                    // its age first (a late message's), then a late card
-                    // answer's turn's own note (engine.rs `hand`)
-                    let notes: Vec<String> = [ts.age.take(), ts.note.take(), note].into_iter().flatten().collect();
+                    // its disk first (filling: make room), its age (a late
+                    // message's), then a late card answer's turn's own note
+                    // (engine.rs `hand`)
+                    let notes: Vec<String> = [ts.disk.take(), ts.age.take(), ts.note.take(), note].into_iter().flatten().collect();
                     ts.note = (!notes.is_empty()).then(|| notes.join("\n\n"));
                     // (its own, a card's turn, in the cut note's place: `note_for`)
-                    assert!(ts.note.as_ref().is_none_or(|n| n.len() <= limits::AGE_NOTE_MAX_BYTES + limits::HISTORY_NOTE_MAX_BYTES + 2 * limits::NOTE_MAX_BYTES + 6), "a turn's notes are bounded");
+                    assert!(ts.note.as_ref().is_none_or(|n| n.len() <= limits::DISK_NOTE_MAX_BYTES + limits::AGE_NOTE_MAX_BYTES + limits::HISTORY_NOTE_MAX_BYTES + limits::NOTE_MAX_BYTES + 6), "a turn's notes are bounded");
                     ts.quote = quote;
                 }
-                if to_runtime.send(c).await.is_err() {
-                    return;
+                // room for it first, then no turn its agent ended still held
+                // open (whose mandate would sign this one's calls), then at
+                // once to its runtime, while its own is held open: nothing
+                // waits between the two
+                let Ok(room) = to_runtime.reserve().await else { return };
+                let Command::Start(ts) = &c else {
+                    room.send(c);
+                    continue;
+                };
+                let turn = ts.turn.clone();
+                if !turns.settle(&api, &ts.agent.fragment).await {
+                    // not run: ended as its runtime would end it, saying why
+                    let end = Event::End { turn, outcome: records::Outcome::Error(UNSETTLED.into()) };
+                    let _ = inbox.send(Msg::Input(Input::Runtime { runtime: serves.clone(), event: end })).await;
+                    continue;
+                }
+                if !turns.send_held(&turn, move || room.send(c)) {
+                    // let go while it was made ready (its agent gone from
+                    // its chat): its proof closed or closing, it never runs
+                    // (FIN-720). Its end is stale to the engine, which let it go.
+                    crate::ev!("turn.discarded", { "turn": turn, "why": "let go before it reached its runtime" });
+                    let end = Event::End { turn, outcome: records::Outcome::Stopped };
+                    let _ = inbox.send(Msg::Input(Input::Runtime { runtime: serves.clone(), event: end })).await;
                 }
             }
         });
@@ -1739,6 +2089,111 @@ impl RuntimeLane {
     fn push(&self, c: Command) {
         // The engine bounds its open turns, and so the commands in flight.
         let _ = self.tx.send(c);
+    }
+}
+
+/// The markers of each runtime's memory (crate::seen), each moved to a
+/// turn once its runtime has it (`Event::Taken`: never before, so the
+/// runtime's memory holds it first), and never under a hold: a save never
+/// holds a marker newer than the runtime's own copies, which the hold took
+/// first (docs/computers.md, "The hold"). A turn is due its marker only
+/// when what its runtime missed was told (`note_for`). One that its runtime
+/// ended without taking (stopped while it signed in, refused) moves it too,
+/// when that memory was current before it: the turn never reached it. One
+/// that was to tell it the chat does not: it never heard it. A write that
+/// fails tells the turn after the chat again, never less.
+#[derive(Clone)]
+struct Marks {
+    due: Arc<Mutex<MarksDue>>,
+    /// One write of the markers at a time, so an older never lands last.
+    writing: Arc<Mutex<()>>,
+    held: watch::Receiver<bool>,
+}
+
+/// A runtime's memory, and a chat in it.
+type MemoryChat = (PathBuf, String);
+
+/// By turn, where each due one's marker is, and whether it tells the chat;
+/// and the markers to write, each with the marker its memory held as its
+/// turn was taken (`seen`: a memory lost since is not hidden).
+#[derive(Default)]
+struct MarksDue {
+    due: HashMap<String, (MemoryChat, bool)>,
+    ready: BTreeMap<MemoryChat, (String, Option<String>)>,
+}
+
+impl Marks {
+    fn new(held: watch::Receiver<bool>) -> Marks {
+        Marks { due: Arc::default(), writing: Arc::default(), held }
+    }
+
+    /// One turn of an agent runs in a chat at a time: one due there before
+    /// is over, its runtime's word on it lost (a turn the engine let go of).
+    fn due(&self, turn: &str, memory: PathBuf, chat: &str, told: bool) {
+        let at = (memory, chat.to_string());
+        let mut d = self.due.lock().expect("marks");
+        d.due.retain(|_, (a, _)| *a != at);
+        d.due.insert(turn.to_string(), (at, told));
+    }
+
+    /// Its runtime took the turn (`taken`), or ended it, taken or never.
+    fn taken(&self, turn: &str, taken: bool) {
+        let Some((at, told)) = self.due.lock().expect("marks").due.remove(turn) else { return };
+        if taken || !told {
+            let on_disk = crate::seen::read(&at.0, &at.1);
+            let mut d = self.due.lock().expect("marks");
+            // one still waiting there was taken over the same marker
+            let before = d.ready.get(&at).map_or(on_disk, |(_, b)| b.clone());
+            d.ready.insert(at, (turn.to_string(), before));
+        }
+        self.write();
+    }
+
+    /// What the runtime last took in `chat` in this life: a marker a hold
+    /// keeps from its memory still, or one being written (a save after each
+    /// turn holds it often, and the turn after must not be told the chat
+    /// for it), while its memory holds the marker it held then; else the
+    /// marker in its memory.
+    fn seen(&self, memory: &Path, chat: &str) -> Option<String> {
+        let waiting = self.due.lock().expect("marks").ready.get(&(memory.to_path_buf(), chat.to_string())).cloned();
+        let on_disk = crate::seen::read(memory, chat);
+        match waiting {
+            Some((turn, before)) if before == on_disk => Some(turn),
+            _ => on_disk,
+        }
+    }
+
+    /// Each waiting marker into its memory, unless held; each stays waiting
+    /// (`seen`) until it is written, or its write failed. One whose memory
+    /// no longer holds the marker it held then (lost meanwhile) is not
+    /// written: that memory never had the turn.
+    fn write(&self) {
+        if *self.held.borrow() {
+            return;
+        }
+        let _one = self.writing.lock().expect("marks' writes");
+        let ready = self.due.lock().expect("marks").ready.clone();
+        for ((memory, chat), (turn, before)) in ready {
+            if crate::seen::read(&memory, &chat) != before {
+                crate::ev!("seen.unwritten", { "turn": turn, "fragment": chat, "why": "its memory changed while it waited" });
+            } else if let Err(e) = crate::seen::write(&memory, &chat, &turn) {
+                crate::ev!("seen.unwritten", { "turn": turn, "fragment": chat, "error": e.to_string() });
+            }
+            let mut d = self.due.lock().expect("marks");
+            let at = (memory, chat);
+            if d.ready.get(&at).is_some_and(|(t, _)| *t == turn) {
+                d.ready.remove(&at);
+            }
+        }
+    }
+
+    /// Writes what waited on each hold once it is gone, for the bridge's
+    /// life.
+    async fn after_holds(mut self) {
+        // bounded by the bridge: ends when the hold's watch does
+        while self.held.changed().await.is_ok() {
+            self.write();
+        }
     }
 }
 
@@ -1770,7 +2225,7 @@ async fn quote_of(api: &Api, ts: &TurnStart, seq: u64) -> Option<Quote> {
 /// from its owner (docs/chat-records.md, "A relayed message"), which are
 /// its owner's.
 fn own_words(principal: &str, body: &Value, agent: &crate::runtime::Agent) -> bool {
-    principal == agent.identity && records::relayed(body).is_none_or(|r| r.for_ != agent.owner)
+    note::own_words(principal, body, &agent.identity, &agent.owner)
 }
 
 /// A message's attachments, from the chat's blobs to scratch files, each
@@ -1796,19 +2251,27 @@ async fn download(api: &Api, agent: &str, fragment: &str, refs: &[AttachmentRef]
 /// answer, the channel's first record is read, or `NOTE_SCAN_RECORDS_MAX`
 /// are. With whether they reach back to its start.
 async fn read_back(api: &Api, agent: &str, fragment: &str, channel: &str, before: u64, enough: impl Fn(&[Record]) -> bool, budget: &mut Budget) -> Result<(Vec<Record>, bool), Unavailable> {
+    read_pages(api, agent, fragment, channel, before, (limits::NOTE_PAGE_RECORDS, limits::NOTE_SCAN_RECORDS_MAX), enough, budget).await
+}
+
+/// `read_back`, a page of `scan.0` records at a time, at most `scan.1`.
+#[allow(clippy::too_many_arguments)]
+async fn read_pages(api: &Api, agent: &str, fragment: &str, channel: &str, before: u64, scan: (u32, usize), enough: impl Fn(&[Record]) -> bool, budget: &mut Budget) -> Result<(Vec<Record>, bool), Unavailable> {
+    let (page_records, most) = scan;
+    assert!((1..=limits::NOTE_PAGE_RECORDS).contains(&page_records) && page_records as usize <= most, "a scan reads whole pages");
     let mut got: Vec<Record> = Vec::new();
     // the newest seq not read yet
     let mut upto = before.saturating_sub(1);
-    // bounded by NOTE_SCAN_RECORDS_MAX: each pass reads a page further back
+    // bounded by `most`: each pass reads a page further back
     loop {
         if upto == 0 {
             return Ok((got, true));
         }
-        if enough(&got) || got.len() >= limits::NOTE_SCAN_RECORDS_MAX {
+        if enough(&got) || got.len() >= most {
             return Ok((got, false));
         }
-        let after = upto.saturating_sub(u64::from(limits::NOTE_PAGE_RECORDS));
-        let (page, size) = api.history_records(agent, fragment, channel, after, limits::NOTE_PAGE_RECORDS, budget.request()?).await?;
+        let after = upto.saturating_sub(u64::from(page_records));
+        let (page, size) = api.history_records(agent, fragment, channel, after, page_records, budget.request()?).await?;
         budget.bytes(size)?;
         budget.page(&page.records, channel, after, upto)?;
         let mut older: Vec<Record> = page.records.into_iter().filter(|r| r.seq <= upto).collect();
@@ -1866,19 +2329,36 @@ async fn card_history(api: &Api, agent: &Agent, fragment: &str, record: &Record)
 /// The note a turn carries (note.rs): at the agent's first turn in a chat
 /// continued from its owner's Session Archive, what was said there
 /// (`history_note`, at most `HISTORY_NOTE_MAX_BYTES`); what a restart cut
-/// of the agent's turn before it in the chat (`cut_note`); and what its
-/// runtime does not remember of the chat (`forgotten_note`), each from the
-/// chat's journal, the last two together at most twice a note's bound. `None` when there is neither, or
+/// of the agent's turn before it in the chat (`cut_note`); and, when its
+/// runtime's memory of the chat is behind, the chat (`forgotten_note`, at
+/// most `HISTORY_NOTE_MAX_BYTES`), each from the chat's journal. Behind: a
+/// turn of the agent's there ran after `seen`, what its runtime was last
+/// handed there (crate::seen; `None`: it keeps no memory), as `before`
+/// reads it. A runtime behind ran turns there, so it is not told a
+/// history, which is a first turn's alone. `None` when there is none, or
 /// the journal did not answer: a turn is never held back for its note. A
 /// late card answer's turn carries its card's turn as its note already
 /// (`TurnStart::note`), in the cut note's place: that turn is the one a
-/// restart cut, most often, and is told once.
-async fn note_for(api: &Api, ts: &TurnStart) -> Option<String> {
-    let cut = async { if ts.note.is_some() { None } else { cut_note(api, ts).await } };
-    let (history, cut, forgot) = tokio::join!(history_note(api, ts), cut, forgotten_note(api, ts));
-    let note = [history, cut, forgot].into_iter().flatten().collect::<Vec<_>>().join("\n\n");
-    assert!(note.len() <= limits::HISTORY_NOTE_MAX_BYTES + 2 * limits::NOTE_MAX_BYTES + 4, "a turn's notes are bounded");
-    (!note.is_empty()).then_some(note)
+/// restart cut, most often, and is told once. With it, whether its runtime
+/// is current once it has the turn (`Some`), and whether only by being told
+/// the chat (`true`: then only taking the turn makes it so). `None` when
+/// whether it was behind did not read, or the journal read does not reach
+/// far enough to say, or what it missed did not read: its marker stays, and
+/// the next turn is asked again.
+async fn note_for(api: &Api, ts: &TurnStart, seen: Option<Option<String>>) -> (Option<String>, Option<bool>) {
+    let (before, history) = tokio::join!(before(api, ts, seen.as_ref().map(Option::as_deref)), history_note(api, ts));
+    let (before, behind) = before.map_or((None, None), |(b, behind)| (Some(b), behind));
+    if behind == Some(true) {
+        crate::ev!("note.behind", { "turn": ts.turn, "fragment": ts.fragment, "seen": seen });
+    }
+    let cut = async { if ts.note.is_some() { None } else { cut_note(api, ts, before.as_ref()).await } };
+    let forgot = async { if behind == Some(true) { forgotten_note(api, ts).await } else { Some(None) } };
+    let (cut, forgot) = tokio::join!(cut, forgot);
+    assert!(history.is_none() || behind != Some(true), "a history or a recap, never both");
+    let due = behind.and(forgot.as_ref()).map(Option::is_some);
+    let note = [history, cut, forgot.flatten()].into_iter().flatten().collect::<Vec<_>>().join("\n\n");
+    assert!(note.len() <= limits::HISTORY_NOTE_MAX_BYTES + limits::NOTE_MAX_BYTES + 2, "a turn's notes are bounded");
+    ((!note.is_empty()).then_some(note), due)
 }
 
 /// What a chat continued from its owner's Session Archive was (note.rs,
@@ -1901,50 +2381,120 @@ async fn history_note(api: &Api, ts: &TurnStart) -> Option<String> {
     Some(text)
 }
 
-/// What the agent no longer remembers of the chat (note.rs, "forgotten"):
-/// its turns there that another life ran since this life's `/data` was
-/// saved (`TurnStart::forgotten`), read from `work` back from the turn's
-/// claim to the oldest of their starts, and from `chat` back from its tail
-/// to the oldest of their causes. `None` when there are none, or the
-/// journal did not answer.
-async fn forgotten_note(api: &Api, ts: &TurnStart) -> Option<String> {
-    if ts.forgotten.is_empty() {
-        return None;
-    }
+/// The chat, told to a runtime whose memory of it is behind (`note_for`;
+/// note.rs, `exchanges` and `recap`): its messages before the turn's own
+/// (for a turn no message of this chat started, those said by its claim),
+/// since the agent joined (its `members` row) and its owner's newest `/new`
+/// it ran, read back from `chat` until the note is full; `work` back from
+/// the claim to their turns' starts, for their tools and that `/new`; and
+/// the names of whoever else said them (`__people`, within the note's own
+/// time; unread, they are `Someone`). One `Budget`, each read complete or
+/// none. `Some(None)` when there is nothing to tell; `None` when the chat
+/// did not answer.
+async fn forgotten_note(api: &Api, ts: &TurnStart) -> Option<Option<String>> {
     let claim = ts.claim_seq?;
-    let (agent, chat, me) = (ts.agent.fragment.as_str(), ts.fragment.as_str(), ts.agent.identity.as_str());
-    let unread = |e: Unavailable| crate::ev!("note.unread", { "turn": ts.turn, "forgotten": ts.forgotten.len(), "error": e.why() });
-    let started = |rs: &[Record]| ts.forgotten.iter().all(|t| rs.iter().any(|r| r.principal == me && r.body["kind"] == "turn.start" && r.body["turn"] == t.as_str()));
-    let (work, _) = read_back(api, agent, chat, records::WORK, claim, started, &mut Budget::default()).await.map_err(unread).ok()?;
-    // their causes in this chat: the chat read back to the oldest of them
-    let causes: Vec<u64> = work
-        .iter()
-        .filter(|r| r.principal == me && r.body["kind"] == "turn.start" && ts.forgotten.iter().any(|t| r.body["turn"] == t.as_str()))
-        .filter(|r| r.body["cause"]["fragment"] == chat && r.body["cause"]["channel"] == records::CHAT)
-        .filter_map(|r| r.body["cause"]["seq"].as_u64())
-        .collect();
-    let oldest = causes.iter().min().copied().unwrap_or(0);
-    let said = async {
-        let tail = api.channels(agent, chat).await?.into_iter().find(|c| c.name == records::CHAT).map_or(0, |c| c.seq);
-        read_back(api, agent, chat, records::CHAT, tail + 1, |rs| rs.first().is_some_and(|r| r.seq <= oldest), &mut Budget::default()).await
-    };
-    let said: Vec<Record> = said.await.map_err(unread).map(|(rs, _)| rs).unwrap_or_default();
-    let items = note::forgotten(&work, &said, me, &ts.forgotten);
-    if items.is_empty() {
-        crate::ev!("note.unread", { "turn": ts.turn, "why": "no forgotten turn's start among the records read", "forgotten": ts.forgotten.len() });
+    let (agent, chat, me, owner) = (ts.agent.fragment.as_str(), ts.fragment.as_str(), ts.agent.identity.as_str(), ts.agent.owner.as_str());
+    let began = tokio::time::Instant::now();
+    let unread = |e: Unavailable| crate::ev!("note.unread", { "turn": ts.turn, "forgotten": true, "error": e.why() });
+    // the turn's claim names what started it; the agent's row, when it joined
+    let (claimed, members) = tokio::join!(api.records(agent, chat, records::WORK, claim.saturating_sub(1), 1), api.members(agent, chat));
+    let claimed = claimed.map_err(|e| unread(e.into())).ok()?.records.into_iter().find(|r| r.seq == claim && r.principal == me && r.body["kind"] == "turn.start" && r.body["turn"] == ts.turn.as_str());
+    let since = members.map_err(|e| unread(e.into())).ok()?.into_iter().find(|m| m.principal == me).map(|m| m.added_at);
+    let (Some(claimed), Some(since)) = (claimed, since) else {
+        crate::ev!("note.unread", { "turn": ts.turn, "forgotten": true, "why": "its claim, or its agent's membership, is not where the turn says" });
         return None;
+    };
+    let cause = serde_json::from_value::<Cause>(claimed.body["cause"].clone()).ok();
+    let in_chat = cause.as_ref().filter(|c| c.fragment == chat && c.channel == records::CHAT).map(|c| c.seq);
+    let until = if in_chat.is_some() { i64::MAX } else { claimed.at };
+    let mut budget = Budget::default();
+    let before = match in_chat {
+        Some(seq) => seq,
+        None => {
+            budget.request().map_err(unread).ok()?;
+            api.channels(agent, chat).await.map_err(|e| unread(e.into())).ok()?.into_iter().find(|c| c.name == records::CHAT).map_or(0, |c| c.seq).saturating_add(1)
+        }
+    };
+    let full = |rs: &[Record]| {
+        let (said, begins) = note::exchanges(rs, me, owner, since, until);
+        begins || note::recap_bytes(&said) >= limits::HISTORY_NOTE_MAX_BYTES
+    };
+    // small pages: a page of the chat's longest records is one answer still
+    let (read, from_start) = read_pages(api, agent, chat, records::CHAT, before, (limits::RECAP_PAGE_RECORDS, limits::RECAP_SCAN_RECORDS), full, &mut budget).await.map_err(unread).ok()?;
+    let (mut said, mut begins) = note::exchanges(&read, me, owner, since, until);
+    let Some(oldest) = said.first().map(|r| r.at) else {
+        crate::ev!("note.none", { "turn": ts.turn, "forgotten": true, "why": "nothing said here before it to tell" });
+        return Some(None);
+    };
+    // their turns' starts and steps: `work` back from the claim to before
+    // the oldest of them, and to the start of each turn a reply names
+    let replied: Vec<&str> = said.iter().filter(|r| note::own_words(&r.principal, &r.body, me, owner)).filter_map(|r| r.body["turn"].as_str()).collect();
+    let started = |rs: &[Record]| rs.first().is_some_and(|r| r.at < oldest) && replied.iter().all(|t| rs.iter().any(|r| r.principal == me && r.body["kind"] == "turn.start" && r.body["turn"] == *t));
+    // and whoever else said them, by name, beside it: a name not read in
+    // time is `Someone`, and the note goes on
+    let mut others: Vec<String> = said.iter().map(|r| r.principal.clone()).filter(|p| p != me && p != owner).collect();
+    others.sort();
+    others.dedup();
+    let names = async {
+        if others.is_empty() {
+            return BTreeMap::new();
+        }
+        // within the note's own time, the recap's spare kept
+        let by = (began + Duration::from_millis(limits::NOTE_READ_MS_MAX - limits::RECAP_SPARE_MS)).min(tokio::time::Instant::now() + Duration::from_millis(limits::NAMES_READ_MS_MAX));
+        let read = tokio::time::timeout_at(by, api.people(agent, chat, &others)).await;
+        read.map_err(|_| "the names answered too slowly".to_string()).and_then(|r| r.map_err(|e| e.to_string())).unwrap_or_else(|why| {
+            crate::ev!("note.names_unread", { "turn": ts.turn, "why": why });
+            BTreeMap::new()
+        })
+    };
+    let (work, names) = tokio::join!(read_back(api, agent, chat, records::WORK, claim, started, &mut budget), names);
+    let work = work.map_err(unread).ok()?.0;
+    // a `/new` it ran began its runtime's conversation again (one naming no
+    // agent was the lead's then): nothing before it is told, nor what it
+    // said of the `/new` itself (a new conversation is behind nothing)
+    if let Some(seq) = note::restarted(&read, &work, me, owner, chat) {
+        let new = records::turn_id(agent, chat, records::CHAT, seq);
+        said.retain(|r| r.seq > seq && r.body["turn"] != new.as_str());
+        begins = true;
     }
-    let text = note::forgotten_text(&items, ts.forgotten_more);
-    crate::ev!("note", { "turn": ts.turn, "forgotten": items.len(), "more": ts.forgotten_more, "bytes": text.len() });
-    Some(text)
+    let Some(text) = note::recap(&said, &work, me, owner, &names, chat, begins || from_start) else {
+        crate::ev!("note.none", { "turn": ts.turn, "forgotten": true, "why": "nothing said here since its /new to tell" });
+        return Some(None);
+    };
+    crate::ev!("note", { "turn": ts.turn, "forgotten": true, "messages": said.len(), "bytes": text.len() });
+    Some(Some(text))
 }
 
-/// The note of a cut turn (note.rs), from its chat's journal alone: `work`
-/// back from the turn's claim to the agent's turn before it there; when a
-/// restart cut that turn, the record it answered and what it had replied
-/// (`chat` back from its tail to that turn's cause, or its start). `None`
-/// when nothing was cut, or the journal did not answer.
-async fn cut_note(api: &Api, ts: &TurnStart) -> Option<String> {
+/// What the journal says of the agent's turns before this one in its chat
+/// (`work` read back from the turn's claim): its turn before (note.rs
+/// `previous`), and whether its runtime, last handed `seen` there
+/// (crate::seen; `None`: it keeps no memory), missed one that ran (note.rs
+/// `behind`; `None` when the read does not reach far enough to say, as the
+/// turn before may not: `Unread`). `None` when the journal did not answer.
+async fn before(api: &Api, ts: &TurnStart, seen: Option<Option<&str>>) -> Option<(note::Before, Option<bool>)> {
+    let claim = ts.claim_seq?;
+    let (agent, chat, me) = (ts.agent.fragment.as_str(), ts.fragment.as_str(), ts.agent.identity.as_str());
+    let unread = |e: Unavailable| crate::ev!("note.unread", { "turn": ts.turn, "error": e.why() });
+    let known = |rs: &[Record]| note::previous(rs, me, false) != note::Before::Unread && seen.is_none_or(|s| note::behind(rs, me, s, false).is_some());
+    let (work, from_start) = read_back(api, agent, chat, records::WORK, claim, known, &mut Budget::default()).await.map_err(unread).ok()?;
+    let before = note::previous(&work, me, from_start);
+    if before == note::Before::Unread {
+        crate::ev!("note.unread", { "turn": ts.turn, "why": "the agent's turn before is further back than a note reads", "read": work.len() });
+    }
+    let behind = match seen {
+        Some(s) => note::behind(&work, me, s, from_start),
+        None => Some(false),
+    };
+    Some((before, behind))
+}
+
+/// The note of a cut turn (note.rs), from its chat's journal alone: the
+/// agent's turn before it there (`before`; a continuation's, the turn it
+/// continues, read back to it); when a restart cut that turn, the record it
+/// answered and what it had replied (`chat` back from its tail to that
+/// turn's cause, or its start). `None` when nothing was cut, or the journal
+/// did not answer.
+async fn cut_note(api: &Api, ts: &TurnStart, before: Option<&note::Before>) -> Option<String> {
     let claim = ts.claim_seq?;
     let (agent, chat, me) = (ts.agent.fragment.as_str(), ts.fragment.as_str(), ts.agent.identity.as_str());
     let unread = |e: Unavailable| crate::ev!("note.unread", { "turn": ts.turn, "error": e.why() });
@@ -1961,17 +2511,10 @@ async fn cut_note(api: &Api, ts: &TurnStart) -> Option<String> {
             };
             c
         }
-        None => {
-            let (work, from_start) = read_back(api, agent, chat, records::WORK, claim, |rs| note::previous(rs, me, false) != note::Before::Unread, &mut Budget::default()).await.map_err(unread).ok()?;
-            match note::previous(&work, me, from_start) {
-                note::Before::Cut(c) => c,
-                note::Before::Kept => return None,
-                note::Before::Unread => {
-                    crate::ev!("note.unread", { "turn": ts.turn, "why": "the agent's turn before is further back than a note reads", "read": work.len() });
-                    return None;
-                }
-            }
-        }
+        None => match before? {
+            note::Before::Cut(c) => c.clone(),
+            note::Before::Kept | note::Before::Unread => return None,
+        },
     };
     // the cut turn's replies, from the chat's tail back to its cause (or,
     // for a routine, to its start: a reply comes after its turn's claim);
@@ -2004,22 +2547,29 @@ async fn cut_note(api: &Api, ts: &TurnStart) -> Option<String> {
 /// hold, and starts none while it lasts; always true with no SimpleX), and
 /// nothing of a runtime's own runs outside its turns (`runtimes_unquiet`:
 /// each runtime is told the hold, `runtimes_held`, and quiets its own), and
-/// not otherwise. The platform clears `held` before each hold, so an
-/// answer is always to the hold it finds. The answer is `answer`: what the
+/// not otherwise; and it is first written once the state's log holds
+/// nothing its snapshot does not (`gate`: so a save holds the state whole,
+/// as an older bridge reads it). The platform clears `held` before each
+/// hold, so an answer is always to the hold it finds. The answer is `answer`: what the
 /// save may leave out, one per line (none, empty). Looked at every
 /// `HOLD_POLL_MS`, for the bridge's life.
 #[allow(clippy::too_many_arguments)]
-async fn answer_holds(hold: PathBuf, held: PathBuf, answer: String, in_flight: Arc<AtomicUsize>, cores_quiet: Arc<std::sync::atomic::AtomicBool>, runtimes_held: watch::Sender<bool>, runtimes_unquiet: Arc<AtomicUsize>, mut stop: watch::Receiver<bool>) {
+async fn answer_holds(hold: PathBuf, held: PathBuf, answer: String, in_flight: Arc<AtomicUsize>, cores_quiet: Arc<std::sync::atomic::AtomicBool>, runtimes_held: watch::Sender<bool>, runtimes_unquiet: Arc<AtomicUsize>, gate: Arc<Gate>, mut stop: watch::Receiver<bool>) {
     assert!(hold != held, "a hold and its answer are two files");
     assert!(answer.len() <= limits::HELD_ANSWER_MAX_BYTES, "an answer the platform reads whole");
     // bounded by the bridge's life: one look per `HOLD_POLL_MS`, ended by `stop`
     loop {
         let holding = hold.exists();
+        // stored before the log is looked at (store.rs, `Gate`)
+        gate.holding.store(holding, Ordering::SeqCst);
         runtimes_held.send_if_modified(|was| std::mem::replace(was, holding) != holding);
         let quiet = holding && in_flight.load(Ordering::SeqCst) == 0 && cores_quiet.load(Ordering::SeqCst) && runtimes_unquiet.load(Ordering::SeqCst) == 0;
         match (quiet, held.exists()) {
-            // written whole, then renamed: the platform never reads half
-            (true, false) => match write_whole(&held, answer.as_bytes()) {
+            // written whole, then renamed: the platform never reads half.
+            // The log stops an answer not made yet, never takes one back:
+            // once held, every write is whole and none says the log holds a
+            // change (store.rs).
+            (true, false) if !gate.logged.load(Ordering::SeqCst) => match write_whole(&held, answer.as_bytes()) {
                 Ok(()) => crate::ev!("held", { "held": held.display().to_string() }),
                 Err(e) => crate::ev!("held.failed", { "held": held.display().to_string(), "error": e.to_string() }),
             },
@@ -2030,6 +2580,8 @@ async fn answer_holds(hold: PathBuf, held: PathBuf, answer: String, in_flight: A
         }
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_millis(limits::HOLD_POLL_MS)) => {}
+            // the log written into its snapshot: looked at again at once
+            _ = gate.settled.notified() => {}
             _ = crate::net::stopped(&mut stop) => return,
         }
     }
@@ -2118,6 +2670,69 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Goal (M17; Codex on #1358): a marker moves to a turn only once its
+    /// runtime has it (`Event::Taken`), or ended it untaken when that memory
+    /// was current (it never reached it), never one that was to tell it the
+    /// chat; under a hold only once the hold is gone.
+    #[tokio::test]
+    async fn a_marker_names_a_turn_its_runtime_took() {
+        let root = std::env::temp_dir().join(format!("marks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let memory = root.join("juniper--k3x9");
+        let (hold, held) = watch::channel(false);
+        let marks = Marks::new(held);
+        tokio::spawn(marks.clone().after_holds());
+        let seen = || crate::seen::read(&memory, "talk--k3x9");
+        marks.due("t1", memory.clone(), "talk--k3x9", false);
+        assert_eq!(seen(), None, "due, not taken");
+        marks.taken("t1", true);
+        assert_eq!(seen().as_deref(), Some("t1"));
+        marks.taken("t1", false);
+        assert_eq!(seen().as_deref(), Some("t1"), "taken, then ended: once");
+        marks.due("t2", memory.clone(), "talk--k3x9", false);
+        marks.taken("t2", false);
+        assert_eq!(seen().as_deref(), Some("t2"), "ended untaken, its memory current before: it never reached it");
+        // Alex's bot on #1358: one that was to tell the chat, ended untaken
+        marks.due("told", memory.clone(), "talk--k3x9", true);
+        marks.taken("told", false);
+        assert_eq!(seen().as_deref(), Some("t2"), "the chat never heard: the marker stays");
+        marks.due("told2", memory.clone(), "talk--k3x9", true);
+        marks.taken("told2", true);
+        assert_eq!(seen().as_deref(), Some("told2"), "the chat heard");
+        marks.due("lost", memory.clone(), "talk--k3x9", false);
+        marks.due("t2b", memory.clone(), "talk--k3x9", false);
+        marks.taken("lost", true);
+        assert_eq!(seen().as_deref(), Some("told2"), "one let go of is no longer due");
+        marks.taken("t2b", true);
+        hold.send_replace(true);
+        marks.due("t3", memory.clone(), "talk--k3x9", false);
+        marks.taken("t3", true);
+        assert_eq!(seen().as_deref(), Some("t2b"), "held: it waits");
+        // the turn after, handed while the hold lasts, compares with it
+        assert_eq!(marks.seen(&memory, "talk--k3x9").as_deref(), Some("t3"), "held: the turn after sees what it took");
+        assert_eq!(marks.seen(&memory, "other--k3x9"), None);
+        // Codex on 625dc1fb: its memory lost while it waits hides nothing
+        let other = root.join("maple--k3x9");
+        crate::seen::write(&other, "talk--k3x9", "m1").unwrap();
+        marks.due("m2", other.clone(), "talk--k3x9", false);
+        marks.taken("m2", true);
+        assert_eq!(marks.seen(&other, "talk--k3x9").as_deref(), Some("m2"));
+        std::fs::remove_dir_all(&other).unwrap();
+        assert_eq!(marks.seen(&other, "talk--k3x9"), None, "its memory lost: no marker, waiting or not");
+        hold.send_replace(false);
+        for _ in 0..100 {
+            if seen().as_deref() == Some("t3") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(seen().as_deref(), Some("t3"), "the hold gone: written");
+        assert!(marks.due.lock().unwrap().ready.is_empty(), "written, or dropped: none waits");
+        assert!(!other.exists(), "a memory lost while its marker waited gets none");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// Goal (SimpleX, after #584's mid-turn replies; per chat since Paul's
     /// 2026-10-26): of what an agent posts in its owner's SimpleX chat, their
     /// app gets every reply that is not interim (its answer, an open
@@ -2140,7 +2755,25 @@ mod tests {
         assert_eq!(for_simplex(records::WORK, &card, 0).as_deref(), Some("What should I plant?\n\n(Answer with one of: Basil, Mint, or in your own words.)"));
         let buttons = records::turn_prompt("t1", "p-1", "Run it?", &[option("once", "Allow once", false)], "npub1paul", 1);
         assert!(for_simplex(records::WORK, &buttons, 0).is_some_and(|t| t.ends_with("answer it in our chat.)")));
+        // Claude's sign-in: its code is answered on the computer, never here
+        let code = records::turn_prompt("t1", "s-1", &crate::runtime::claude::sign_in_ask("https://claude.example/sign-in", false), &[records::PromptOption { id: "code".into(), label: "Paste the code".into(), style: None, words: true, computer: true }], "npub1paul", 1);
+        assert_eq!(for_simplex(records::WORK, &code, 0).as_deref(), Some(COMPUTER_CARD), "never its words, which say to paste it here");
         assert_eq!(for_simplex(records::WORK, &json!({ "kind": "turn.start", "turn": "t1" }), 0), None, "a turn's work records stay");
+    }
+
+    /// Goal (FIN-747): every door words an agent's question as this one
+    /// does, so a person's app shows it one way whichever door they use.
+    /// Method: the cases the connectors' module is held to
+    /// (templates/simplex/applib/question.mjs, its test beside the
+    /// templates), here too, each as `for_simplex` words it on `work`.
+    #[test]
+    fn a_question_is_worded_as_every_door_words_it() {
+        let cases: Value = serde_json::from_str(include_str!("questions.json")).expect("the cases parse");
+        let cases = cases["cases"].as_array().expect("its cases");
+        assert!(cases.len() >= 8, "{} cases", cases.len());
+        for c in cases {
+            assert_eq!(for_simplex(records::WORK, &c["body"], 0), c["said"].as_str().map(str::to_string), "{}", c["of"]);
+        }
     }
 
     /// Goal (Alex's review of #548): a post says how it ended, so what goes
@@ -2179,5 +2812,25 @@ mod tests {
         assert!(!own_words("npub1paul", &json!({ "text": "hi" }), &agent));
         let for_someone_else = records::relayed_message("x", &crate::runtime::Agent { owner: "npub1skyler".into(), ..agent.clone() }, records::VIA_SIMPLEX, &[]);
         assert!(own_words("npub1juniper", &for_someone_else, &agent), "a relay for anyone else is no owner's");
+    }
+
+    /// Goal: the computer's reads never overlap, so none lands after a
+    /// newer one. Valid: a read begins; the next begins once it ended, by
+    /// its end or its task's panic (the guard dropped). Invalid: a second
+    /// read while one is under way.
+    #[test]
+    fn the_computer_is_read_once_at_a_time() {
+        let one = super::OneRead::default();
+        let first = one.begin().expect("the first read begins");
+        assert!(one.begin().is_none(), "no second read while the first is under way");
+        drop(first);
+        let second = one.begin().expect("the next read begins once the first ended");
+        let ended = std::thread::spawn(move || {
+            let _held = second;
+            panic!("a read's task that panics");
+        })
+        .join();
+        assert!(ended.is_err());
+        assert!(one.begin().is_some(), "a panicked read lets the next begin");
     }
 }

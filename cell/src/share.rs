@@ -52,7 +52,8 @@ use std::collections::BTreeMap;
 
 use fragment_core::{form, npub};
 use fragment_proto::{
-    limits, Access, AccessMember, AccessRow, ErrorCode, FragmentKind, IdentityKind, Invite, InviteAccepted, InviteList, ListedFragment, Member, MemberList, Role, Shared, Visibility,
+    limits, Access, AccessMember, AccessRow, CreateInvite, ErrorCode, FragmentKind, IdentityKind, Invite, InviteAccepted, InviteList, Lend, LinkShut, ListedFragment, Member, MemberList, Role, SetRole,
+    SetVisibility, Shared, Visibility,
 };
 use futures_util::future::{join, join_all};
 use serde::de::{DeserializeOwned, IgnoredAny};
@@ -64,6 +65,7 @@ use crate::ask_registry;
 use crate::auth::{self, enc, esc};
 use crate::config::Config;
 use crate::error::{CellError, CellResult};
+use crate::fragment::calls::{FaceOf, Named};
 use crate::js;
 use crate::registry::calls::{self, Profile};
 use crate::registry::invites::{AnswerInvite, InvitesFor};
@@ -140,6 +142,8 @@ const SCRIPT: &str = r#"<script>(() => {
     m.classList.toggle("up", m.querySelector(".menu-panel").getBoundingClientRect().bottom > innerHeight);
   });
   document.addEventListener("click", (e) => { if (!e.target.closest("details.menu")) shut(); });
+  // a switch sends its card at once
+  for (const s of document.querySelectorAll("input[data-send]")) s.addEventListener("change", () => s.form.requestSubmit());
   // the invite's role menu says what is chosen, and closes on a choice
   for (const m of document.querySelectorAll("[data-invite-role]")) m.addEventListener("change", (e) => {
     m.querySelector("[data-label]").textContent = e.target.closest("label").textContent;
@@ -231,7 +235,8 @@ pub(crate) fn sheet_html(sheet: &str, title: &str, body: &str) -> String {
 const FRAMED: &str = "<script>if(parent!==window)document.documentElement.classList.add(\"framed\")</script>";
 
 /// A page on the platform's origin, in the onboarding's look: the base
-/// sheet and platform-pages.css over it, and the pointer-following rim's
+/// sheet and platform-pages.css over it, in the platform's type
+/// (fonts.css), and the pointer-following rim's
 /// script (platform-pages.js, a module: it waits for the page, and nothing
 /// waits for it), each linked by its version and kept by the browser
 /// (shell.rs `versioned`); the logo only where it shows (lazy: a framed
@@ -239,9 +244,10 @@ const FRAMED: &str = "<script>if(parent!==window)document.documentElement.classL
 pub(crate) fn platform_html(title: &str, body: &str) -> String {
     use crate::shell::versioned;
     let head = format!(
-        "{FRAMED}<link rel=\"stylesheet\" href=\"{}\"><link rel=\"stylesheet\" href=\"{}\"><script type=\"module\" src=\"{}\"></script>\
+        "{FRAMED}<link rel=\"stylesheet\" href=\"{}\"><link rel=\"stylesheet\" href=\"{}\"><link rel=\"stylesheet\" href=\"{}\"><script type=\"module\" src=\"{}\"></script>\
          <div class=\"platform-brand\"><img src=\"/__shell/finite-logo.svg\" alt=\"Finite\" width=\"44\" height=\"46\" loading=\"lazy\"></div>",
         versioned("sheet.css"),
+        versioned("fonts.css"),
         versioned("platform-pages.css"),
         versioned("platform-pages.js"),
     );
@@ -307,29 +313,24 @@ pub async fn route(req: Request, env: &Env, cfg: &Config, url: &Url, segments: &
 /// A fragment's handler at `inner`, asked as the signed-in person: its
 /// answer, read from its bytes once as `T` (`IgnoredAny`: only whether it
 /// answered), or its refusal as it made it.
-pub(crate) async fn ask<T: DeserializeOwned>(env: &Env, url: &Url, name: &str, who: &Signed, method: Method, inner: &str, body: Option<Value>) -> CellResult<T> {
+pub(crate) async fn ask<T: DeserializeOwned>(env: &Env, url: &Url, name: &str, who: &Signed, method: Method, inner: &str, body: Option<String>) -> CellResult<T> {
     let bytes = answered(env, url, name, who, method, inner, body).await?;
     serde_json::from_slice(&bytes).map_err(|e| CellError::host(format!("{inner}'s answer: {e}")))
 }
 
+/// A request's body, as JSON.
+fn body(value: &impl serde::Serialize) -> Option<String> {
+    Some(serde_json::to_string(value).expect("a request's body serializes"))
+}
+
 /// `ask`'s round trip, one copy for every answer's type: its 200's bytes,
 /// or its refusal.
-async fn answered(env: &Env, url: &Url, name: &str, who: &Signed, method: Method, inner: &str, body: Option<Value>) -> CellResult<Vec<u8>> {
+async fn answered(env: &Env, url: &Url, name: &str, who: &Signed, method: Method, inner: &str, body: Option<String>) -> CellResult<Vec<u8>> {
     // the page's own query string is nothing the fragment reads
     let mut at = url.clone();
     at.set_query(None);
-    let headers = Headers::new();
-    Routed { name: name.to_string(), url: at, signed: Some(who.clone()), credential: None }.to_headers(&headers)?;
-    if body.is_some() {
-        headers.set("content-type", "application/json")?;
-    }
-    let mut init = RequestInit::new();
-    init.with_method(method).with_headers(headers);
-    if let Some(b) = body {
-        init.with_body(Some(b.to_string().into()));
-    }
-    let req = Request::new_with_init(&format!("https://fragment.internal{inner}"), &init)?;
-    let mut resp = crate::routed::send(env, "FRAGMENT", name, req).await?;
+    let routed = Routed { name: name.to_string(), url: at, signed: Some(who.clone()), credential: None };
+    let mut resp = routed.ask(env, method, inner, body.as_deref(), None).await?;
     let status = resp.status_code();
     let bytes = resp.bytes().await?;
     if status == 200 {
@@ -347,6 +348,7 @@ struct SheetStatus {
     title: Option<String>,
     view_token: Option<String>,
     reach: Option<bool>,
+    link_shut: Option<LinkShut>,
 }
 
 /// Emails and pictures for identities, asked of the registry
@@ -386,14 +388,13 @@ pub(crate) async fn name_agents(env: &Env, profiles: &mut BTreeMap<String, Profi
             asked.push(f);
         }
     }
-    let none = json!({});
-    let faces = join_all(asked.iter().map(|f| crate::fragment::ask(env, f, "computer/face", &none))).await;
-    let faces: BTreeMap<&String, Value> = asked.iter().zip(faces).filter_map(|(f, face)| Some((f, face.ok()?))).gathered();
-    let face = |f: &Option<String>, key: &str| f.as_ref().and_then(|f| faces.get(f)).and_then(|v| v[key].as_str()).map(str::to_string);
+    let faces = join_all(asked.iter().map(|f| crate::fragment::call(env, f, &FaceOf {}))).await;
+    let faces: BTreeMap<&String, Named> = asked.iter().zip(faces).filter_map(|(f, face)| Some((f, face.ok()?))).gathered();
     for p in profiles.values_mut() {
         if p.kind == IdentityKind::Agent && p.fragment.is_some() {
-            p.title = face(&p.fragment, "title");
-            p.picture = face(&p.fragment, "picture");
+            let face = p.fragment.as_ref().and_then(|f| faces.get(f));
+            p.title = face.and_then(|n| n.title.clone());
+            p.picture = face.and_then(|n| n.picture.clone());
         }
     }
 }
@@ -469,8 +470,9 @@ struct Sheet {
     /// The invites waiting: the owner's only.
     invites: Vec<Invite>,
     visibility: Visibility,
-    /// What it is: inviting someone to a chat warns (`talks_to_owners_agent`).
-    kind: FragmentKind,
+    /// The person's own agents in it, each with what they lend it here
+    /// for someone else's ask (the lend card; members.rs `set_lend`).
+    lends: Vec<(String, Lend)>,
     /// Its title, else its label.
     title: String,
     /// A chat's own agent, its lead (the first agent in it): it stays an
@@ -480,11 +482,14 @@ struct Sheet {
     link: Option<String>,
     /// Its address, which opens it for the people in it.
     canonical: String,
-    /// It holds a key or a door, so it has no share link and is not public
-    /// (reach.rs): the sheet shows With link and Public unavailable, says
-    /// once that the people added can use its keys, and its Copy link is
-    /// its address, never the share link.
+    /// It holds a key or a door (reach.rs): the sheet says once that the
+    /// people added can use its keys.
     reach: bool,
+    /// Why its link and public stay shut, as the fragment says (its status's
+    /// `linkShut`, reach.rs `link_shut`): the sheet shows them unavailable,
+    /// saying why, and its Copy link is its address, never the share link.
+    /// An agent's own (`Alone`) also adds no one.
+    shut: Option<LinkShut>,
     profiles: BTreeMap<String, Profile>,
     /// The page's form token.
     form: String,
@@ -534,6 +539,11 @@ async fn load(env: &Env, cfg: &Config, url: &Url, name: &str, who: &Signed, sess
     let all = members.members;
     let with_agents: Vec<String> = all.iter().filter(|m| with_their_person(m, &all)).filter_map(|m| m.owner.clone()).collect();
     let members: Vec<Member> = all.iter().filter(|m| !with_their_person(m, &all)).cloned().collect();
+    // the list says a lend to its owner alone, of their own agents; one
+    // matters in a chat, the one place an agent hears (no agent hears an
+    // app's records)
+    let lends: Vec<(String, Lend)> = all.iter().filter(|_| kind == FragmentKind::Chat).filter(|m| m.owner.as_deref() == Some(who.id.as_str())).filter_map(|m| Some((m.principal.clone(), m.lend?))).collect();
+    let named = named_ids(&members).into_iter().chain(lends.iter().map(|(a, _)| a.clone())).collect();
     // an agent by its title and picture, as the shell shows it, read
     // beside the owner's invites (the sheet waits on both, not one by one)
     let invites = async {
@@ -542,7 +552,7 @@ async fn load(env: &Env, cfg: &Config, url: &Url, name: &str, who: &Signed, sess
             _ => Ok(vec![]),
         }
     };
-    let (invites, profiles) = join(invites, profiles(env, named_ids(&members))).await;
+    let (invites, profiles) = join(invites, profiles(env, named)).await;
     let invites = invites?;
     Ok(Sheet {
         me: who.id.clone(),
@@ -551,12 +561,13 @@ async fn load(env: &Env, cfg: &Config, url: &Url, name: &str, who: &Signed, sess
         with_agents,
         invites,
         visibility,
-        kind,
+        lends,
         title,
         chat_agent,
         link,
         canonical,
         reach: status.reach == Some(true),
+        shut: status.link_shut,
         profiles,
         form: form::issue(session, &purpose("share", name), js::now_ms()),
     })
@@ -679,15 +690,20 @@ fn render(sheet: &Sheet, flash: Option<Flash>) -> String {
     // that means, then its address and Copy
     out += "<section><h2>Link</h2><div class=\"link-card\">";
     let (path, named, means) = general(sheet.visibility);
-    // with reach, With link and Public show, unavailable, saying why (reach.rs)
-    let locked = |v: Visibility| sheet.reach && v != Visibility::Members;
-    if sheet.owner() {
+    // its link and public, shut for the fragment's own reason (reach.rs
+    // `link_shut`), show unavailable, saying why; an agent's own is its
+    // owner's alone: no switch, but one to close a link from before the rule
+    let alone = sheet.shut == Some(LinkShut::Alone);
+    let alone_now = alone && sheet.visibility == Visibility::Members;
+    let locked = |v: Visibility| sheet.shut.is_some() && v != Visibility::Members;
+    let why = if alone { crate::alone::AGENT } else { REACH_LINE };
+    if sheet.owner() && !alone_now {
         let option = |v: Visibility| {
             let (path, named, _) = general(v);
             let face = format!("{}{named}", svg("i", path));
             match (sheet.visibility == v, locked(v)) {
                 (true, _) => format!("<button type=\"button\" value=\"{}\" aria-pressed=\"true\">{face}</button>", v.as_str()),
-                (false, true) => format!("<button type=\"button\" value=\"{}\" aria-pressed=\"false\" aria-disabled=\"true\" title=\"{REACH_LINE}\" disabled>{face}</button>", v.as_str()),
+                (false, true) => format!("<button type=\"button\" value=\"{}\" aria-pressed=\"false\" aria-disabled=\"true\" title=\"{why}\" disabled>{face}</button>", v.as_str()),
                 (false, false) => format!("<button name=\"visibility\" value=\"{}\" aria-pressed=\"false\" data-arm disabled>{face}</button>", v.as_str()),
             }
         };
@@ -696,15 +712,15 @@ fn render(sheet: &Sheet, flash: Option<Flash>) -> String {
     } else {
         out += &format!("<div class=\"access-now\">{}<span>{named}</span></div>", svg("i", path));
     }
-    let note = if sheet.owner() && sheet.reach { REACH_LINE } else { means };
+    let note = if alone_now || (sheet.owner() && sheet.shut == Some(LinkShut::Reach)) { why } else { means };
     out += &format!("<p class=\"hint\" data-link-note>{note}</p>");
     // the share link: its owner's, while it is what opens it. With reach,
     // Copy link never gives it, though one from before the rule still
     // opens it: the sheet gives it to no one more (reach.rs); New link, in
     // its field, still ends it
     let shared = sheet.link.as_deref().filter(|_| sheet.visibility == Visibility::Link);
-    let copied = shared.filter(|_| !sheet.reach).unwrap_or(&sheet.canonical);
-    let rotate = match sheet.owner() && shared.is_some() {
+    let copied = shared.filter(|_| sheet.shut.is_none()).unwrap_or(&sheet.canonical);
+    let rotate = match sheet.owner() && shared.is_some() && !alone {
         true => action_form(
             sheet,
             "rotate",
@@ -725,7 +741,7 @@ fn render(sheet: &Sheet, flash: Option<Flash>) -> String {
 
     // the people: the owner's invite form, then everyone in and invited
     out += "<section><h2>People with access</h2>";
-    if sheet.owner() {
+    if sheet.owner() && !alone {
         let radio = |value: &str, name: &str, checked: bool| {
             format!(
                 "<label class=\"menu-radio\"><input type=\"radio\" name=\"role\" value=\"{value}\"{}><span>{name}</span>{}</label>",
@@ -746,12 +762,6 @@ fn render(sheet: &Sheet, flash: Option<Flash>) -> String {
             ),
             "add",
         );
-        // whoever comes into a chat can talk to the owner's agent in it
-        // (Paul, 2026-10-23: the design, and this its safeguard; 10-24:
-        // only on a chat, one short line, and no other paragraph here)
-        if fragment_core::access::talks_to_owners_agent(sheet.kind, &sheet.members) {
-            out += &format!("<p class=\"hint trust\">{}</p>", fragment_core::access::TRUST_WARNING);
-        }
         if sheet.reach {
             out += &format!("<p class=\"hint keys\">{KEYS_LINE}</p>");
         }
@@ -793,6 +803,25 @@ fn render(sheet: &Sheet, flash: Option<Flash>) -> String {
     // owner cannot)
     if !sheet.owner() {
         out += "<p class=\"hint\">Only its owner changes who has access.</p>";
+    }
+    // the person's own agents here: what of theirs each uses when someone
+    // else asks it (Paul, 2026-11-24: spend "on"; accounts off)
+    for (agent, lend) in &sheet.lends {
+        let named = name_of(agent, sheet.profiles.get(agent));
+        let switch = |field: &str, on: bool, words: &str, like: &str| {
+            format!(
+                "<label class=\"switch\"><span>{words}<small>{like}</small></span><input type=\"checkbox\" name=\"{field}\" value=\"on\"{} data-send data-arm disabled></label>",
+                if on { " checked" } else { "" }
+            )
+        };
+        let inner = format!(
+            "{}<p class=\"hint\">{}</p>{}{}",
+            hidden("agent", agent),
+            esc(&fragment_core::permit::asked_here(&named)),
+            switch("spend", lend.spend, "Spend my credit on paid tools", "Images, video, search"),
+            switch("accounts", lend.accounts, "Use my accounts and keys", "Gmail, Calendar, Drive, my Vault"),
+        );
+        out += &format!("<section><h2>{} for others</h2>{}</section>", esc(&named), action_form(sheet, "lend", &inner, "lend"));
     }
     if sheet.role.is_some_and(|r| r != Role::Owner) {
         out += &format!("<footer>{}</footer>", action_form(sheet, "leave", "<button class=\"quiet\" data-confirm=\"Leave it?\" data-arm disabled>Leave</button>", "leave"));
@@ -896,24 +925,28 @@ async fn share_post(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: 
             Err(e) => Err(e),
         },
         "role" => match (member(), role()) {
-            (Ok(m), Ok(r)) => ask(env, url, name, &who, Method::Put, &format!("/api/members/{m}"), Some(json!({ "role": r }))).await,
+            (Ok(m), Ok(r)) => ask(env, url, name, &who, Method::Put, &format!("/api/members/{m}"), body(&SetRole { role: r })).await,
             (Err(e), _) | (_, Err(e)) => Err(e),
         },
         "remove" => match member() {
             Ok(m) => ask(env, url, name, &who, Method::Delete, &format!("/api/members/{m}"), None).await,
             Err(e) => Err(e),
         },
+        "lend" => match field("agent") {
+            a if npub::is_identity(a) => ask(env, url, name, &who, Method::Put, &format!("/api/members/{a}/lend"), body(&Lend { spend: field("spend") == "on", accounts: field("accounts") == "on" })).await,
+            a => Err(CellError::invalid(format!("{a:?} is no agent of yours here"))),
+        },
         "uninvite" => match field("email") {
             email if fragment_core::mail::valid_address(email) => ask(env, url, name, &who, Method::Delete, &format!("/api/invites/{}", enc(email)), None).await,
             _ => Err(CellError::invalid("name an invite by its email")),
         },
         "visibility" => match Visibility::parse(field("visibility")) {
-            Some(v) => ask(env, url, name, &who, Method::Put, "/api/visibility", Some(json!({ "visibility": v }))).await,
+            Some(v) => ask(env, url, name, &who, Method::Put, "/api/visibility", body(&SetVisibility { visibility: v })).await,
             None => Err(CellError::invalid("choose who can open it")),
         },
         // the share link only: the inbox's token is an integration's,
         // rotated with the CLI
-        "rotate" => match ask::<IgnoredAny>(env, url, name, &who, Method::Post, "/api/rotate", Some(json!({ "scopes": ["view"] }))).await {
+        "rotate" => match ask::<IgnoredAny>(env, url, name, &who, Method::Post, "/api/rotate", Some(r#"{"scopes":["view"]}"#.to_string())).await {
             Ok(_) => return shown(env, cfg, url, name, &who, &session, Some(Flash::Done("A new share link: the old one no longer opens it.")), 200).await,
             Err(e) => Err(e),
         },
@@ -977,7 +1010,7 @@ async fn invite(env: &Env, cfg: &Config, url: &Url, name: &str, who: &Signed, se
         return drawn(&before, Some(Flash::Already { who: email, role: m.role }), 200);
     }
     let again = before.invites.iter().any(|i| i.email == email);
-    let flash = match ask::<Shared>(env, url, name, who, Method::Post, "/api/invites", Some(json!({ "email": email, "role": role }))).await? {
+    let flash = match ask::<Shared>(env, url, name, who, Method::Post, "/api/invites", body(&CreateInvite { email: email.to_string(), role })).await? {
         Shared::Invited(i) => Flash::Invited { who: email, role: i.role, again },
         Shared::Member(_) => return Err(CellError::host("an invite made a member at once: invites wait for a yes (decision 63)")),
     };
@@ -992,6 +1025,11 @@ async fn invite(env: &Env, cfg: &Config, url: &Url, name: &str, who: &Signed, se
 /// registry decides: invites.rs `invitee_by`).
 pub(crate) async fn invites(mut req: Request, env: &Env, url: &Url, rest: &[&str]) -> CellResult<Response> {
     let bytes = crate::read_body(&mut req, limits::BODY_MAX_BYTES).await?;
+    // the registry takes `for` here (its owner's agent answers for them),
+    // and no mandate yet: one is refused, never dropped
+    if req.headers().get(fragment_core::mandate::HEADER)?.is_some() {
+        return Err(CellError::invalid("invites take `for=<the agent's owner>`, not a mandate"));
+    }
     let (by, acting_for) = (crate::orgs::signed_by(env, &req, url, &bytes)?, crate::acting_for(url)?);
     let empty = bytes.is_empty() || serde_json::from_slice::<serde_json::Map<String, Value>>(&bytes).is_ok_and(|m| m.is_empty());
     match (req.method(), rest) {
@@ -1049,7 +1087,7 @@ pub(crate) async fn access(env: &Env, url: &Url, who: &Signed) -> CellResult<Acc
     if who.kind != IdentityKind::Person {
         return Err(CellError::new(ErrorCode::Forbidden, "the access view is a person's: an agent reads each fragment's members"));
     }
-    let owned: Vec<ListedFragment> = crate::listed(env, &who.id).await?.fragments.into_iter().filter(|f| f.role == Role::Owner).collect();
+    let owned: Vec<ListedFragment> = crate::principal::ask(env, &who.id, &crate::principal::calls::List::default()).await?.fragments.into_iter().filter(|f| f.role == Role::Owner).collect();
     let asked: Vec<String> = owned.iter().filter(|f| f.sharing.is_none_or(|s| s.with_others())).take(limits::ACCESS_ASKED_MAX).map(|f| f.name.clone()).collect();
     assert!(asked.len() <= limits::ACCESS_ASKED_MAX, "the access view asks a bounded number of fragments");
     let mut found: BTreeMap<String, (Vec<Member>, Vec<Invite>)> = BTreeMap::new();
@@ -1119,7 +1157,7 @@ pub(crate) async fn access(env: &Env, url: &Url, who: &Signed) -> CellResult<Acc
             };
             // a guest's agent named nowhere, its members read or not (decision 64)
             let others = f.sharing.as_ref().is_none_or(|s| s.with_others());
-            let agents = fragment_core::access::access_agents(f.agents, unnamed.get(&f.name).map(Vec::as_slice), others);
+            let agents = fragment_core::permit::access_agents(f.agents, unnamed.get(&f.name).map(Vec::as_slice), others);
             AccessRow { name: f.name, kind: f.kind, title: f.title, sharing: f.sharing, agents, members, more, invites }
         })
         .collect();

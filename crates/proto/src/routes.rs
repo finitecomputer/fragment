@@ -16,12 +16,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::live::{LiveIn, LiveOut};
-use crate::migrations::{HandedOff, Handoff, Mailbox, MoveAt, OfferYes, Offers, Report, Reported, Roster, RosterTaken, StageComplete, StageCompleted, StageDone, StageOpened, StagePart, StageParts};
+use crate::migrations::{HandedOff, Handoff, Mailbox, MoveAt, OfferYes, Offers, Report, Reported, Roster, RosterTaken, StageComplete, StageCompleted, StageCopied, StageDone, StageOpened, StagePart, StageParts};
 use crate::notice::NoticeList;
-use crate::vault::{PutSecret, Secret, SecretList, SecretRemoved};
+use crate::vault::{LendSecret, PutSecret, Secret, SecretList, SecretRemoved};
 use crate::{
-    Archived, ChannelNewest, ChannelPage, Docked, ErrorCode, FragmentList, FragmentStatus, MemberList, Pinned, PostRecord, Posted, PutDraft, SearchAnswer, Seen, SetArchived,
-    SetDock, SetPinned,
+    Archived, ChannelNewest, ChannelPage, Docked, ErrorCode, FragmentList, FragmentStatus, Lend, MemberList, PostsHeld, PostsHeldAsk, Pinned, PostRecord, Posted, PutDraft, SearchAnswer, Seen,
+    SetArchived,
+    SetDock, SetMicrophone, Microphone, SetPinned,
 };
 use ErrorCode::{BudgetUsedUp, Conflict, ConflictingBody, Forbidden, InvalidRequest, NotFound, RateLimited, RegistryUnavailable, TooLarge, Unauthenticated};
 
@@ -194,6 +195,7 @@ const STAGE: Param = Param { name: "stage", at: ParamAt::Path, required: true, s
 const PART: Param = Param { name: "n", at: ParamAt::Path, required: true, schema: shape::<u32>, doc: "The part's number, 1 to `PARTS_MAX`." };
 const SECRET: Param = Param { name: "secret", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The secret's name: 1 to 32 of a-z, 0-9 and -." };
 const CHANNEL: Param = Param { name: "channel", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The channel's name." };
+const APP: Param = Param { name: "app", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The app's fragment name, in full." };
 
 pub const ROUTES: &[Route] = &[
     Route {
@@ -269,6 +271,17 @@ pub const ROUTES: &[Route] = &[
         errors: &[Unauthenticated, InvalidRequest, NotFound],
     },
     Route {
+        operation: "fragments.microphone",
+        method: Method::Put,
+        path: "/api/fragments/{name}/microphone",
+        summary: "Let a fragment's page use the signer's microphone, or take it back (on a release chat: every such chat).",
+        auth: SIGNED,
+        params: &[NAME],
+        request: Some(Body::Json(ty::<SetMicrophone>())),
+        answer: Answer::Json(ty::<Microphone>()),
+        errors: &[Unauthenticated, InvalidRequest, NotFound],
+    },
+    Route {
         operation: "fragments.seen",
         method: Method::Put,
         path: "/api/fragments/{name}/seen",
@@ -319,6 +332,17 @@ pub const ROUTES: &[Route] = &[
         errors: &[Unauthenticated, Forbidden, NotFound],
     },
     Route {
+        operation: "members.lend",
+        method: Method::Put,
+        path: "/api/f/{name}/members/{agent}/lend",
+        summary: "What of theirs an agent member's owner lends it here for someone else's ask (the share sheet's lend card); its owner's alone, in person.",
+        auth: SIGNED,
+        params: &[NAME, Param { name: "agent", at: ParamAt::Path, required: true, schema: shape::<String>, doc: "The agent member's npub." }],
+        request: Some(Body::Json(ty::<Lend>())),
+        answer: Answer::Json(ty::<Lend>()),
+        errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound],
+    },
+    Route {
         operation: "channels.read",
         method: Method::Get,
         path: "/api/f/{name}/channels/{channel}",
@@ -356,6 +380,17 @@ pub const ROUTES: &[Route] = &[
         request: Some(Body::Json(ty::<PostRecord>())),
         answer: Answer::Json(ty::<Posted>()),
         errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound, ConflictingBody, TooLarge, BudgetUsedUp],
+    },
+    Route {
+        operation: "channels.held",
+        method: Method::Post,
+        path: "/api/f/{name}/channels/{channel}/held",
+        summary: "Which of the asker's own post ids the channel holds, at most `HELD_IDS_MAX` an ask; never another poster's.",
+        auth: SIGNED,
+        params: &[NAME, CHANNEL],
+        request: Some(Body::Json(ty::<PostsHeldAsk>())),
+        answer: Answer::Json(ty::<PostsHeld>()),
+        errors: &[Unauthenticated, InvalidRequest, Forbidden, NotFound, TooLarge],
     },
     Route {
         operation: "channels.draft",
@@ -483,6 +518,22 @@ pub const ROUTES: &[Route] = &[
         errors: &[Unauthenticated, Forbidden, InvalidRequest, NotFound, Conflict],
     },
     Route {
+        operation: "migrations.copy",
+        method: Method::Post,
+        path: "/api/migrations/stages/{stage}/copy",
+        summary: "One range of the stage's zip (a file's bytes, or a part of them) copied into a fragment's blobs on the platform, never through the agent's computer, for the new agent bound to the move while it imports. The agent, or its owner (`for`), must edit the fragment.",
+        auth: SIGNATURE,
+        params: &[
+            STAGE,
+            Param { name: "into", at: ParamAt::Query, required: true, schema: shape::<String>, doc: "The fragment whose blobs it goes into." },
+            Param { name: "offset", at: ParamAt::Query, required: true, schema: shape::<u64>, doc: "Where in the zip the range starts." },
+            Param { name: "bytes", at: ParamAt::Query, required: true, schema: shape::<u64>, doc: "Its length: 1 to the caller's upload limit." },
+        ],
+        request: None,
+        answer: Answer::Json(ty::<StageCopied>()),
+        errors: &[Unauthenticated, Forbidden, InvalidRequest, NotFound, Conflict, TooLarge],
+    },
+    Route {
         operation: "migrations.done",
         method: Method::Post,
         path: "/api/migrations/stages/{stage}/done",
@@ -552,7 +603,7 @@ pub const ROUTES: &[Route] = &[
         operation: "migrations.yes",
         method: Method::Post,
         path: "/api/migrations/offers/{old}/yes",
-        summary: "The person's Yes, bound to a new agent of their own: the old agent is stopped and its stage made, which the new agent imports.",
+        summary: "The person's Yes, bound to an agent of their own, a new one or one they have that no other move took: the old agent is stopped and its stage made, which that agent imports.",
         auth: SIGNED,
         params: &[OLD],
         request: Some(Body::Json(ty::<OfferYes>())),
@@ -580,6 +631,17 @@ pub const ROUTES: &[Route] = &[
         request: Some(Body::Json(ty::<PutSecret>())),
         answer: Answer::Json(ty::<Secret>()),
         errors: &[Unauthenticated, Forbidden, InvalidRequest],
+    },
+    Route {
+        operation: "vault.lend",
+        method: Method::Put,
+        path: "/api/vault/{secret}/apps/{app}",
+        summary: "Lends a secret to an app of the signer's under the name its code fills, and changes nothing else of it: its value, hosts, place, agents and other apps stay as they are.",
+        auth: SIGNED,
+        params: &[SECRET, APP],
+        request: Some(Body::Json(ty::<LendSecret>())),
+        answer: Answer::Json(ty::<Secret>()),
+        errors: &[Unauthenticated, Forbidden, InvalidRequest, NotFound, Conflict],
     },
     Route {
         operation: "vault.remove",

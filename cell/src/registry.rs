@@ -54,6 +54,7 @@ pub(crate) mod invites;
 pub(crate) mod offers;
 pub(crate) mod orgs;
 pub(crate) mod seats;
+mod seat_log;
 pub(crate) mod trials;
 mod signin;
 mod connection_signin;
@@ -68,7 +69,8 @@ pub use signin::SESSION_TTL_MS;
 /// The fleet's one registry cell.
 pub const NAME: &str = "registry";
 
-#[durable_object]
+// exported by the cell's build alone (lib.rs, "Two Workers, one crate")
+#[cfg_attr(not(feature = "admin"), durable_object)]
 pub struct RegistryCell {
     state: State,
     /// The state as the runtime handed it (what a restart onto a newer
@@ -123,6 +125,7 @@ pub struct RegistryCell {
     schema: crate::schema::Schema,
 }
 
+#[cfg(not(feature = "admin"))]
 impl DurableObject for RegistryCell {
     fn new(state: State, env: Env) -> Self {
         let raw: JsValue = state._inner().into();
@@ -158,6 +161,7 @@ impl DurableObject for RegistryCell {
         if let Some(probed) = crate::routed::probed(&req, &self.schema)? {
             return Ok(probed);
         }
+        seat_log::none_left_open();
         match self.route(req).await {
             Ok(resp) => Ok(resp),
             Err(e) => e.response(),
@@ -170,6 +174,7 @@ impl DurableObject for RegistryCell {
     /// is logged and arms its next itself; failing that too, the alarm
     /// fails and the node retries it.
     async fn alarm(&self) -> Result<Response> {
+        seat_log::none_left_open();
         if self.schema.refused_alarm(&self.state, None).await? {
             return Response::ok("");
         }
@@ -329,6 +334,7 @@ impl RegistryCell {
     /// A statement's rows, each read into `T` (a column that does not fit
     /// its field is a host fault).
     fn rows<T: DeserializeOwned>(&self, q: &str, binds: Vec<SqlStorageValue>) -> CellResult<Vec<T>> {
+        seat_log::refuse(q)?;
         Ok(self.state.storage().sql().exec(q, binds)?.to_array::<T>()?)
     }
 
@@ -339,7 +345,10 @@ impl RegistryCell {
         Ok(rows.pop())
     }
 
+    /// A statement, refused when it writes a seat: those go through their
+    /// log (`seat_exec`).
     fn exec(&self, q: &str, binds: Vec<SqlStorageValue>) -> CellResult<()> {
+        seat_log::refuse(q)?;
         self.state.storage().sql().exec(q, binds)?;
         Ok(())
     }
@@ -599,7 +608,7 @@ impl RegistryCell {
         if agent.kind != IdentityKind::Agent || agent.owner.as_deref() != Some(by.id.as_str()) {
             return Err(CellError::new(ErrorCode::Forbidden, "only an agent's owner holds it"));
         }
-        if b.held.is_some_and(|r| r == Role::Public || r > fragment_core::access::AGENT_ROLE_MAX) {
+        if b.held.is_some_and(|r| r == Role::Public || r > fragment_core::permit::AGENT_ROLE_MAX) {
             return Err(CellError::invalid("an agent is held at viewer or editor"));
         }
         let held = b.held.map_or(SqlStorageValue::Null, |r| r.as_str().into());
@@ -789,6 +798,10 @@ impl RegistryCell {
             TestHook::InvitesBefore(email) => {
                 let made = self.rows::<Value>("UPDATE invites_waiting SET role = NULL, title = NULL, sharer = NULL WHERE email = ? RETURNING fragment", vec![email.into()])?;
                 Ok(json!({ "before": made.len() }))
+            }
+            TestHook::CompEnds(email) => {
+                let ends = self.rows::<Value>("SELECT until_ms FROM org_members WHERE email = ? AND comped = 1 ORDER BY added_at, id", vec![signin::email_of(&email).unwrap_or_default().into()])?;
+                Ok(json!({ "ends": ends.iter().map(|r| r["until_ms"].clone()).collect::<Vec<_>>() }))
             }
         }
     }

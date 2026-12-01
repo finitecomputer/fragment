@@ -40,6 +40,26 @@ attributes a record by its `principal`, never by what its body says. A
 turn belongs to the agent whose `turn.start` began it, and its later
 records count only from that agent.
 
+### Who wrote a record
+
+A record also says who wrote it, as the platform stamped it (`author`:
+docs/api.md, "Who wrote a record"). In a chat, or any fragment with a
+`chat` channel, whose app code writes records (`author: code`), those
+words are no one's, whatever `principal` they name:
+
+- They are heard as a message, credited to no one ("app code").
+- They answer no card or question, and stop and command nothing.
+- They start no routine on `tasks`.
+- An agent's notes tell them as "App code", never as its owner.
+- The chat's page counts none of them as anyone's answer to a card or a
+  question.
+
+What a person or an agent posts, a door relays and the platform writes
+keeps its principal's word. A record without the stamp (an older
+platform's, or one stored before it) reads as it did. The bridge reads
+the stamp off the record itself, so this asks the platform for nothing
+more (`images/bridge/src/records.rs`, `Record::by`).
+
 ## Turns
 
 A **turn** is what one agent does about one record. Its id is the first
@@ -132,7 +152,7 @@ mirrors:
 - `via` is the door's id (a connector's: `simplex`, `telegram`); `for`
   is the agent's owner; `agent` is the agent fragment whose door it came
   through. The platform takes a relayed record only through a door its
-  owner opened, and no other.
+  owner opened, and no other, and only into a fragment its owner owns.
 - SimpleX's (docs/bridge.md, "SimpleX") is posted by the agent on its
   SimpleX chat. Its id is `sx:<first 32 hex digits of SHA-256 of "<agent
   fragment>|<the sender's message id>">`, so a message read again is one
@@ -141,12 +161,19 @@ mirrors:
 - A hosted door's (a connector chat) is published by the connector's
   own app, as its own key, in its own `chat`, its `relayed` exactly
   `{via, for, agent}`.
-- Only that agent's own bridge honors it, and only when it is carried by
-  the agent itself or by a key that is none of the chat's members: it is
-  the owner's message, asked as them, whether or not a link is bound now.
-  Any other `relayed` is read as the record without it: another `for`,
-  another agent's door, a `via` that is no door's id, or carried by
-  another member.
+- Its `text` is its owner's own words. What they pass on of someone
+  else's (Telegram's forwards, inline bots' messages, another chat's
+  quoted message) is marked so in it, by its connector, every line of
+  it quoted (templates/telegram/README.md).
+- Only that agent's own bridge honors it, and only when its door carried
+  it: the agent itself (SimpleX's), or a key that is none of the chat's
+  members in a chat whose members list marks that agent's row as that
+  door (`door`, a connector's binding while open: a hosted door's). Then
+  it is the owner's message, asked as them, whether or not a SimpleX
+  link is bound now. Any other `relayed` is read as the record without it:
+  another `for`, another agent's door, a `via` that is no door's id,
+  carried by another member, or by any other key (a chat's own, firing a
+  record an editor scheduled, say).
 - A page shows it as the owner's, "via" its door, once the members say
   its poster is their agent or none of the chat's members.
 
@@ -185,12 +212,16 @@ runs.
 
 ```json
 { "kind": "prompt_response", "prompt": "<prompt>", "option": "<option>",
-  "agent": "npub1…", "turn": "<turn>", "text": "purple" }
+  "agent": "npub1…", "turn": "<turn>", "text": "purple",
+  "answers": { "channel": "work", "seq": 12 } }
 ```
 
 Only the agent's owner answers (decision 42), and the first answer wins.
-`agent` and `turn` name the card, both or neither: prompt ids are each
-agent's own. An answer naming neither is matched by its prompt alone. A
+`answers` names the card's own record on `work`, and the platform appends
+the answer only from whom the card asks, in their own post (docs/api.md,
+"Questions and answers"). `agent` and `turn` name the card, both or
+neither: prompt ids are each agent's own. An answer naming neither is
+matched by its prompt alone. A
 page's id is `pr:<first 32 hex digits of SHA-256 of "<agent>
 <turn>:<prompt>">`, so a second tap is the same record (or a 409).
 `text` is only for an option answered in words: what was typed, at most
@@ -259,7 +290,16 @@ a step posted again is the same record. A chat's helpers set
 
 `asker` may stop the turn. `agent` is the agent's identity. `life` is the
 bridge process that claims the turn. The record is the claim, "this life
-runs this turn" (docs/bridge.md, "State").
+runs this turn" (docs/bridge.md, "State"). `"code": true` says app code
+wrote the message that started it ("Who wrote a record"): its asker is
+no one, whatever `asker` names. Older bridges write none. A hand-off's
+(another agent of the computer's words in the chat) names `carried`, the
+identity whose ask those words were on, as the mandate beside them says,
+else as the computer saw it (FIN-615, PR 16a): a page says "Rowan is
+working for Ben (via Juniper)", `asker` being Juniper. It names whose
+request started the chain, never whose authority the turn has: only its
+owner's own ask is carried with its proof; anyone else's goes on with the
+agent as itself, in that place alone. Older bridges write none.
 
 **`turn.step`**, part `<step>`, from 1: one tool call.
 
@@ -346,6 +386,25 @@ outlives its turn").
 `history_unavailable` (a late answer whose card's journal could not be
 read whole: nothing ran). A card answered late also names the answer's
 seq on `chat` (`answerSeq`); one answered live names none.
+
+**`ask`** and **`ask.closed`**: the platform's own card (docs/api.md, "One
+ask"), its record (`author` `platform`, never an agent's), shown on its
+own, never in a turn:
+
+```json
+{ "kind": "ask", "turn": "…", "agent": "npub1…", "asker": "npub1…", "asks": "npub1…",
+  "what": "accounts", "fragment"?: "<name>", "title"?: "…", "micros"?: 5000000,
+  "options": ["once", "always", "no"], "expiresAt": 1791000000000 }
+{ "kind": "ask.closed", "ask": <its seq>, "turn": "…", "agent": "npub1…", "option": "once", "by": "npub1…" }
+```
+
+`what` is `spend` or `accounts` (options `once`, `always`, `no`; a card
+in another chat than its lend's, `"elsewhere": true`, `once` and `no`), or
+`delete` or `cap` (`yes`, `no`; `micros` null: the default), of
+`fragment`, which only a confirm names: a lend's place is kept in the
+card's private row, never shown to the chat it is asked in. Only `asks` answers, with `{kind: "ask_answer", option,
+answers: {channel: "work", seq}}`; a `yes` is posted once the shell has
+done it (`confirm`). A bridge takes neither kind, nor the answer.
 
 **`turn.asked`**, part `q<part>`:
 
@@ -518,7 +577,8 @@ nothing to tell says nothing").
 
 **The agent's hello.** Once the shell has made an agent and added it to
 its chat, it posts a routine for that chat as the agent's owner, with the
-id `hello`, asking the agent to say hello. So the agent speaks first.
+id `hello`, asking the agent to say hello. So the agent speaks first. A
+move's new agent's hello waits for its move's Yes (docs/migrations.md).
 
 **An ask's answer** ("An ask", above):
 
@@ -531,7 +591,9 @@ id `hello`, asking the agent to say hello. So the agent speaks first.
 
 - Posted by the asking agent's own bridge, as that agent, with the id
   `an:<asked turn>`, so one question has one answer whatever life posts
-  it. Only the agent's own key's answer is taken.
+  it. Only the agent's own key's answer is taken, and only as its bridge
+  posted it: a record the platform appended under the fragment's key
+  (`author: platform`, a schedule firing) answers nothing.
 - The agent takes it as a turn in `chat`, asked as the agent that
   answered (`by`, called `name`), and its owner's to stop as a routine
   is. `text` names the question and carries what the asked turn said
