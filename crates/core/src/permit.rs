@@ -30,11 +30,11 @@
 //!    talking to my agent and he asks it to do something with a fragment
 //!    he's shared as an editor on"). An app is never told its owner with a
 //!    role its owner does not hold. The same key reaches that much signing
-//!    as itself, so this reaches no further; and as nothing yet says who
-//!    asked the agent, whoever talks to it reaches it, as they reach its
-//!    owner's access (`TRUST_WARNING`). Once a request proves who asked
-//!    (FIN-615's mandates), an asker other than its owner reaches it only
-//!    through the place's lend.
+//!    as itself, so this reaches no further. This is for a bare `for`
+//!    alone: a request that proves who asked (a mandate) acts for that
+//!    asker, its owner or anyone else, held to their own role, and an
+//!    asker other than its owner reaches nothing of its owner's but the
+//!    place's lend (FIN-720; `mandate::Lend`).
 //! 4. **A hold** (decision 36): an agent its owner holds below them acts
 //!    with at most its hold with its owner's access, whomever it acts for,
 //!    and as itself where its person is a guest (decision 64: the whole
@@ -46,12 +46,20 @@
 //!    umbrella of this email' access"): a member's agents reach what the
 //!    member does, capped as above.
 //! 5. **A connector is its owner's alone to edit**: everyone else, their
-//!    own agent acting for them included, is at most a viewer there.
+//!    own agent acting for them included, is at most a viewer there. Its
+//!    one exception: the agent it is an open door of, acting as itself,
+//!    uploads the files its replies there carry (`Action::Upload`), which
+//!    its door sends on; it is a viewer there for everything else.
 //! 6. **The repo is its members'** (`Action::Repo`): its whole history,
 //!    whatever the visibility; no floor, share link or agent of theirs
 //!    that is a member lends it.
 //! 7. **Short of the role**, an anonymous caller is told to sign in (401)
 //!    and a signed one is refused (403).
+//! 8. **A dangerous action an agent asks for someone** (`Action::Dangerous`),
+//!    unheld, asks the fragment's owner to confirm it (`Ask::Confirm`): the
+//!    asker, when they own it, else the agent's own owner, when the asker
+//!    is in it too. Anyone else's fragment is its owner's alone: refused,
+//!    as rule 7.
 //!
 //! Some control routes need more than a role (`reserved`). Sharing
 //! (members, invites, visibility, the links) is the owner's, and, since
@@ -64,15 +72,33 @@
 //! agent shares is recorded as the agent's, for its owner, so its owner
 //! sees it did.
 //!
-//! Deleting a fragment and setting its money cap are dangerous
-//! (`Reserved::Dangerous`): today an agent is refused them, whomever it
-//! acts for, and its owner does them. That is not the design. Paul,
-//! 2026-11-21: "I want my agent to be able to delete fragments, it should
-//! just pop open an approval card for that. just like it has me confirm
-//! when I do it myself in the UI." The target is in `the_rule_table`'s
-//! comment.
+//! **A question is answered only by whom it asks** (`may_answer`). A
+//! record whose body names whom it `asks` is a question (a card: an agent
+//! asking its owner to confirm), and a record whose `answers` names it is
+//! its answer, taken only as that identity's own post: never an agent's
+//! for its owner, so an agent never answers its own card. The cell checks
+//! it as it takes a post (docs/api.md, "Questions and answers"); app code
+//! and the platform's own records answer nothing. Invites and offers are
+//! asked on the person's own routes (registry/invites.rs, offers.rs).
+//!
+//! **One ask** (FIN-615). Where a call is not refused but needs someone's
+//! yes, it asks them on one card (`Ask`), in the chat it was asked in:
+//!
+//! - **A dangerous action** (`Action::Dangerous`: deleting the fragment,
+//!   setting its money cap) an agent asks for someone is its owner's to
+//!   confirm, every time, never remembered (Paul, 2026-11-21: "I want my
+//!   agent to be able to delete fragments, it should just pop open an
+//!   approval card for that. just like it has me confirm when I do it
+//!   myself in the UI"): the asker's, when they own it, else the agent's
+//!   own owner's (`decide`'s rule 8). Its Confirm is the owner's own
+//!   request, in person; the agent never holds the right.
+//! - **Someone else's ask needs what its place doesn't lend** (`lend_asks`):
+//!   asked of the agent's owner, who answers Allow once (the asker's next
+//!   request there), Always here (the place's lend) or No.
 
-use fragment_proto::{FragmentKind, IdentityKind, Member, Role, Visibility};
+use fragment_proto::ledger::{Plan, SeatState};
+use fragment_proto::{valid_channel_name, Author, FragmentKind, IdentityKind, Lend, Member, Role, Visibility};
+use serde_json::Value;
 
 /// What `decide` decides over: the fragment's visibility, what the caller
 /// brings to it, and what they would do. Read once per request, by the
@@ -96,14 +122,32 @@ pub enum Action {
     /// main's files. It is read first, as `Read`, then decided by
     /// memberships alone (rule 6).
     Repo(Role),
+    /// Upload a blob: a file one of its records will carry (`PUT
+    /// …/blobs/<sha256>`), an editor's act; on a connector, its bound
+    /// agent's too (rule 5's exception).
+    Upload,
+    /// Something dangerous: its owner's, and an agent's asks its owner to
+    /// confirm it (rule 8).
+    Dangerous(Danger),
 }
 
 impl Action {
     fn needs(self) -> Role {
         match self {
             Action::Read(role) | Action::Act(role) | Action::Repo(role) => role,
+            Action::Upload => Role::Editor,
+            Action::Dangerous(_) => Role::Owner,
         }
     }
+}
+
+/// What is dangerous to a fragment (docs/ledger.md for its cap).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Danger {
+    /// Deleting it (`DELETE /api/f/<name>`).
+    Delete,
+    /// Setting its monthly cap (`PUT /api/f/<name>/cap`).
+    Cap,
 }
 
 /// What a caller brings to a fragment.
@@ -131,6 +175,9 @@ pub struct Standing {
     pub connector: bool,
     /// The caller is the fragment's owner, a person signing as themselves.
     pub owner_in_person: bool,
+    /// The caller is the agent this connector is an open door of, signing
+    /// as itself (rule 5's exception).
+    pub door_agent: bool,
 }
 
 impl Standing {
@@ -163,11 +210,138 @@ pub enum Verdict {
     Refuse(Refusal),
 }
 
-/// Whom a verdict asks, and for what. No rule of today's asks: the grant,
-/// lend and device rules will, each with a variant of its own. Until then
-/// `Verdict::Ask` cannot be made, and a caller's `match ask {}` proves it.
+/// Whom a call asks, and for what: one card, in the chat it was asked in
+/// (docs/api.md, "One ask"). The grant and device rules will add theirs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Ask {}
+pub enum Ask {
+    /// Someone else's ask needs what its place does not lend (`lend_asks`):
+    /// asked of the agent's owner.
+    Lend(Lent),
+    /// A dangerous action, asked of `of` each time (rule 8).
+    Confirm { danger: Danger, of: Whom },
+}
+
+/// What of its owner's an agent's call uses on someone else's ask, as a
+/// place's lend keeps it (`fragment_proto::Lend`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lent {
+    /// Their credit, for paid tools.
+    Spend,
+    /// Their accounts and keys.
+    Accounts,
+}
+
+/// Whom a confirm asks: the agent's asker, or its own owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Whom {
+    Asker,
+    AgentsOwner,
+}
+
+/// An answer to an `Ask`, as its card's option names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    /// The asker's next request there, all its calls, then gone.
+    Once,
+    /// Written in the place's lend: the same facts are not asked again.
+    Always,
+    No,
+    /// A confirm's: its owner did it, in person.
+    Yes,
+}
+
+impl Ask {
+    /// What a card names it (`what`).
+    pub fn what(self) -> &'static str {
+        match self {
+            Ask::Lend(Lent::Spend) => "spend",
+            Ask::Lend(Lent::Accounts) => "accounts",
+            Ask::Confirm { danger: Danger::Delete, .. } => "delete",
+            Ask::Confirm { danger: Danger::Cap, .. } => "cap",
+        }
+    }
+
+    /// The answers it takes: a lend's three, a confirm's two (never
+    /// remembered, so no "always").
+    pub fn answers(self) -> &'static [Answer] {
+        answers_of(self.what()).expect("what an ask names takes answers")
+    }
+}
+
+/// The answers a card asking `what` (`Ask::what`) takes, or `None` for a
+/// `what` no ask names.
+pub fn answers_of(what: &str) -> Option<&'static [Answer]> {
+    match what {
+        "spend" | "accounts" => Some(&[Answer::Once, Answer::Always, Answer::No]),
+        "delete" | "cap" => Some(&[Answer::Yes, Answer::No]),
+        _ => None,
+    }
+}
+
+/// An answer to the platform's card asking `what` (docs/api.md, "One
+/// ask"): `{kind: "ask_answer", option, answers}` alone, `option` one it
+/// takes. Never words, nor a message: a bridge starts no turn on it, so an
+/// answer resumes nothing and never wakes an agent on its answerer's
+/// authority. What is wrong with any other.
+pub fn ask_answer(body: &Value, what: &str) -> Result<Answer, &'static str> {
+    let shape = "is {kind: \"ask_answer\", option, answers} alone";
+    let o = body.as_object().filter(|o| o.len() == 3 && o.contains_key("answers")).ok_or(shape)?;
+    if o.get("kind").and_then(Value::as_str) != Some("ask_answer") {
+        return Err(shape);
+    }
+    let option = o.get("option").and_then(Value::as_str).ok_or(shape)?;
+    answers_of(what).and_then(|a| a.iter().copied().find(|a| a.as_str() == option)).ok_or("names one of its card's options")
+}
+
+impl Lent {
+    /// The lent thing a card names (`what`), or `None` for a confirm's.
+    pub fn of_what(what: &str) -> Option<Lent> {
+        match what {
+            "spend" => Some(Lent::Spend),
+            "accounts" => Some(Lent::Accounts),
+            _ => None,
+        }
+    }
+
+    /// Whether `lend` lends it.
+    pub fn in_lend(self, lend: Lend) -> bool {
+        match self {
+            Lent::Spend => lend.spend,
+            Lent::Accounts => lend.accounts,
+        }
+    }
+
+    /// `lend` with it lent too.
+    pub fn added_to(self, lend: Lend) -> Lend {
+        match self {
+            Lent::Spend => Lend { spend: true, ..lend },
+            Lent::Accounts => Lend { accounts: true, ..lend },
+        }
+    }
+}
+
+impl Answer {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Answer::Once => "once",
+            Answer::Always => "always",
+            Answer::No => "no",
+            Answer::Yes => "yes",
+        }
+    }
+
+    /// The answer an option names, if `ask` takes it.
+    pub fn of(option: &str, ask: Ask) -> Option<Answer> {
+        ask.answers().iter().copied().find(|a| a.as_str() == option)
+    }
+}
+
+/// Whether someone else's ask may use `needs` of its agent's owner's,
+/// where its places lend `lend` now: `None` lent, else what it asks the
+/// owner (FIN-720; the swap, computer.rs).
+pub fn lend_asks(lend: Lend, needs: Lent) -> Option<Ask> {
+    (!needs.in_lend(lend)).then_some(Ask::Lend(needs))
+}
 
 /// Why `decide` refused, as one refusal says it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -222,9 +396,29 @@ impl Refusal {
 pub fn decide(facts: &Facts) -> Verdict {
     let Facts { visibility, standing, action } = *facts;
     let needs = action.needs();
+    // rule 5's one exception: a connector's bound agent, as itself and a
+    // member there, uploads the files its replies there carry
+    let door_upload = action == Action::Upload && standing.connector && standing.door_agent && standing.cap.is_none() && standing.signed && standing.member.is_some();
+    if door_upload {
+        return Verdict::Allow(Role::Editor);
+    }
+    // rule 8: an agent's dangerous ask for someone is its owner's to
+    // confirm, unheld: the asker's when they own it, else its owner's
+    // when the asker is in it too (what they cannot open, they never
+    // have an agent ask about)
+    if let (Action::Dangerous(danger), Some(cap), None) = (action, standing.cap, standing.held) {
+        let of = match (standing.member, cap.owner) {
+            (Some(Role::Owner), _) => Some(Whom::Asker),
+            (Some(_), Some(Role::Owner)) => Some(Whom::AgentsOwner),
+            _ => None,
+        };
+        if let Some(of) = of {
+            return Verdict::Ask(Ask::Confirm { danger, of });
+        }
+    }
     let purpose = match action {
         Action::Read(_) | Action::Repo(_) => Purpose::Read,
-        Action::Act(_) => Purpose::Act,
+        Action::Act(_) | Action::Upload | Action::Dangerous(_) => Purpose::Act,
     };
     let role = match effective_role(visibility, standing, purpose) {
         Some(role) if role >= needs => role,
@@ -333,8 +527,8 @@ pub fn listed_role(asker: Option<Role>, cap: Cap) -> Option<Role> {
     // every role is at least `public`: what it acts with at all lists it
     match decide(&Facts { visibility: Visibility::Members, standing, action: Action::Act(Role::Public) }) {
         Verdict::Allow(role) => Some(role),
-        Verdict::Ask(ask) => match ask {},
-        Verdict::Refuse(_) => None,
+        // only what is dangerous asks, and listing is not
+        Verdict::Ask(_) | Verdict::Refuse(_) => None,
     }
 }
 
@@ -346,21 +540,21 @@ pub const AGENT_ROLE_MAX: Role = Role::Editor;
 // authority shares, and only where `agent_shares` lends it
 const _: () = assert!((AGENT_ROLE_MAX as u8) < (Role::Owner as u8));
 
-/// What its owner is told as they invite someone to a chat an agent of
-/// theirs is in: whoever is in a chat can talk to the agents in it (an
-/// agent hears only chats: the bridge follows chats, never an app or a
-/// doc), and an agent acts for its owner whoever asks it. Paul, 2026-10-23:
-/// "this is the design. The solution is a warning when inviting someone to
-/// your chat"; 2026-10-24: only on a chat, and short. The share sheet shows
-/// it by the invite, the CLI prints it after one, and the apps skill has an
-/// agent pass it on.
-pub const TRUST_WARNING: &str = "People in this chat can talk to your agent.";
+/// What an agent's owner is told of it in a chat with other people: the
+/// lend card's words (FIN-720), beside its two switches in the share sheet,
+/// and after the CLI's invite to a chat it is in. Whoever is in a chat can
+/// ask the agents in it (an agent hears only chats), and an agent does
+/// what they ask as them, with no more than their own role. Paul,
+/// 2026-10-24: only on a chat, and short.
+pub fn asked_here(agent: &str) -> String {
+    format!("People here can ask {agent} for things. It does them as that person, and anyone here can see what it finds.")
+}
 
-/// Whether whoever a fragment's owner lets in can talk to an agent of
-/// theirs: it is a chat, and one of the owner's agents is in it (a chat's
-/// own agent is its owner's). Where it is, inviting someone warns
-/// (`TRUST_WARNING`); an app or a doc an agent of theirs is in never does,
-/// as no agent hears it.
+/// Whether whoever a fragment's owner lets in can ask an agent of theirs:
+/// it is a chat, and one of the owner's agents is in it (a chat's own agent
+/// is its owner's). Where it is, inviting someone says so (`asked_here`);
+/// an app or a doc an agent of theirs is in never does, as no agent hears
+/// it.
 pub fn talks_to_owners_agent(kind: FragmentKind, members: &[Member]) -> bool {
     if kind != FragmentKind::Chat {
         return false;
@@ -376,23 +570,17 @@ pub enum Reserved {
     /// invites, visibility, rotating links, and claiming an app address. The owner's, and their
     /// own agent's acting for them (`agent_shares`; Paul, 2026-10-04).
     Sharing,
-    /// Dangerous: deleting the fragment, and its money cap
-    /// (docs/ledger.md). Today the owner's own, refused to any agent
-    /// whomever it acts for; the target asks the owner instead, each time
-    /// (`the_rule_table`).
-    Dangerous,
 }
 
 /// What a control API request (`method`, and its path under
 /// `/api/f/<name>`) reserves, or `None` when a role alone decides it. A
-/// member leaving (`DELETE members/me`) reserves nothing. The router asks
-/// this of its undecoded path; the fragment's handlers decide again on
-/// their own, so a path spelled otherwise (`%69nvites`) gains nothing.
+/// member leaving (`DELETE members/me`) reserves nothing, nor does what is
+/// dangerous (deleting, the cap): its fragment decides that (rule 8). The
+/// router asks this of its undecoded path; the fragment's handlers decide
+/// again on their own, so a path spelled otherwise (`%69nvites`) gains
+/// nothing.
 pub fn reserved(method: &str, rest: &[&str]) -> Option<Reserved> {
     match (method, rest) {
-        ("DELETE", [] | [""]) => Some(Reserved::Dangerous),
-        // a fragment's cap is its owner's money (docs/ledger.md)
-        ("PUT", ["cap"]) => Some(Reserved::Dangerous),
         ("PUT", ["address"]) => Some(Reserved::Sharing),
         ("PUT", ["members", _]) => Some(Reserved::Sharing),
         ("DELETE", ["members", "me"]) => None,
@@ -428,9 +616,6 @@ impl Sharer {
 /// authority (403).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShareRefusal {
-    /// Deleting the fragment, or setting its cap: dangerous, and today its
-    /// owner's own.
-    Dangerous,
     /// It acts as itself, or for someone other than its owner.
     NotForOwner,
     /// Its owner holds it below them, and sharing is above every hold.
@@ -443,7 +628,6 @@ pub enum ShareRefusal {
 impl ShareRefusal {
     pub fn message(self) -> &'static str {
         match self {
-            ShareRefusal::Dangerous => "an agent never deletes a fragment or sets its cap: its owner does",
             ShareRefusal::NotForOwner => "an agent shares only acting for its own owner (`for=<its owner>`), never as itself or for anyone else",
             ShareRefusal::Held => "an agent its owner holds below them shares nothing",
             ShareRefusal::NotOwner => "an agent shares only what its owner owns",
@@ -456,7 +640,6 @@ impl ShareRefusal {
 /// fragment, which decides the rest from its owner's share there.
 pub fn agent_may_ask(reserved: Reserved, sharer: Sharer) -> Result<(), ShareRefusal> {
     match reserved {
-        Reserved::Dangerous => Err(ShareRefusal::Dangerous),
         Reserved::Sharing => {
             if !sharer.for_owner {
                 return Err(ShareRefusal::NotForOwner);
@@ -533,6 +716,45 @@ pub fn acts_as_itself(owner: Option<Role>, agent: Option<Role>) -> bool {
     owner.is_none() && agent.is_some_and(|role| role <= AGENT_ROLE_MAX)
 }
 
+/// The question a record answers, as its body names it (docs/api.md,
+/// "Questions and answers"): `answers`, the question's own record in the
+/// same fragment. A question is a record whose body names whom it `asks`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Answers {
+    pub channel: String,
+    pub seq: i64,
+}
+
+/// `body`'s question, if it answers one: its `answers` names a `seq`. An
+/// `answers` naming none (a quiz's own answers) is its app's own field.
+/// What is wrong with one that names a `seq` but is not `{channel, seq}`.
+pub fn answers(body: &Value) -> Option<Result<Answers, &'static str>> {
+    let named = body.get("answers")?.as_object().filter(|o| o.contains_key("seq"))?;
+    let read = || -> Result<Answers, &'static str> {
+        let channel = named.get("channel").and_then(Value::as_str).filter(|c| valid_channel_name(c)).ok_or("names the question's channel")?;
+        let seq = named.get("seq").and_then(Value::as_i64).filter(|s| *s >= 1).ok_or("names the question's seq, an integer from 1")?;
+        if named.len() != 2 {
+            return Err("is {channel, seq} alone");
+        }
+        Ok(Answers { channel: channel.into(), seq })
+    };
+    Some(read())
+}
+
+/// A question is answered only by whom it asks (FIN-615): `asks` is whom
+/// the record an answer names asks (`None`: no such record, one its poster
+/// may not read, or one asking no one). An answer is an action, and its
+/// asker (`acts_for`, an agent's `for`, else the poster) and its writer
+/// are both that identity: its own post, written as itself
+/// (`Author::Person` or `Author::Agent`). Never anyone else, an agent for
+/// whom it asks (an agent never answers its own card), an agent asked a
+/// question answering it for someone, app code, the platform or a door.
+pub fn may_answer(asks: Option<&str>, poster: &str, author: Author, acts_for: Option<&str>) -> bool {
+    let asker = acts_for.unwrap_or(poster);
+    let same = |a: &str, b: &str| crate::npub::display(a) == crate::npub::display(b);
+    matches!(author, Author::Person | Author::Agent) && same(asker, poster) && asks.is_some_and(|asks| same(asks, poster))
+}
+
 /// Why a membership change is refused, or `None` when it is allowed. Only
 /// the owner manages members (their own agent sharing for them acts with
 /// their role: `agent_shares`); the owner's own row is never changed here
@@ -577,6 +799,37 @@ pub fn access_agents(listed: Vec<String>, entity: Option<&[String]>, others: boo
     }
 }
 
+/// Whether someone is one of the deployment's operators (decision 59;
+/// `FRAGMENT_OPERATORS`, keys): an identity it lists (one of its keys is
+/// the identity's own), or anyone who has proven a key it lists. A signed
+/// request proves its own key; a platform session proves its person, and
+/// with them each live key they hold. The one operator test (FIN-615):
+/// each caller passes what it holds; how a request must be proven (a wipe
+/// takes a signed one alone) is the caller's.
+pub fn operator<'a>(listed: &[String], identity: Option<&str>, proven: impl IntoIterator<Item = &'a str>) -> bool {
+    identity.is_some_and(|id| listed.iter().any(|l| crate::npub::identity_of(l) == id)) || proven.into_iter().any(|k| listed.iter().any(|l| l == k))
+}
+
+/// Whether a person's place in an org (`of`, `admin`: their row there) is
+/// an admin's of `org`, when one is named: who offers its seats and
+/// admins' places, sees it, and pays for it (docs/billing.md). The one
+/// billing-admin test (FIN-615).
+pub fn org_admin(admin: bool, of: &str, org: Option<&str>) -> bool {
+    admin && org.is_none_or(|o| o == of)
+}
+
+/// Whether a person's ledger makes them a guest (decision 49: they make
+/// no fragment, and are offered a seat): it gives them no plan of its own
+/// (`guest`, a new person's on a deployment whose plan is guest), or their
+/// seat is canceled: it ended, or its org stopped paying, the plan it left
+/// kept (decision 53). What is theirs stays, and takes writes. A
+/// deployment's plan for everyone (dev, the e2e) is a seat to them. The
+/// one guest test (FIN-615): the ledger's, as it decides a new fragment,
+/// and the seat page's for someone who holds no seat (`GET /api/seat`).
+pub fn guest(plan: Plan, seat: SeatState) -> bool {
+    plan == Plan::Guest || seat == SeatState::Canceled
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -605,8 +858,7 @@ mod tests {
     fn allowed(visibility: Visibility, standing: Standing, action: Action) -> Option<Role> {
         match verdict(visibility, standing, action) {
             Verdict::Allow(role) => Some(role),
-            Verdict::Ask(ask) => match ask {},
-            Verdict::Refuse(_) => None,
+            Verdict::Ask(_) | Verdict::Refuse(_) => None,
         }
     }
 
@@ -633,8 +885,8 @@ mod tests {
     ///   agent changing its own grants) asks for a confirm card instead,
     ///   of whoever would click Confirm in the UI: the thing's owner. It is
     ///   asked every time, like the UI's own confirm, and never remembered
-    ///   as "always". Today it refuses an agent (`Reserved::Dangerous`), as
-    ///   master does; the flip lands with the one ask (PR 10).
+    ///   as "always". Deleting and the cap do (rule 8); the rest are still
+    ///   their owner's, in person.
     /// - **What should obviously work, works** (Paul: "let's make sure
     ///   things that should obviously work do work"): `the_obvious_cases`.
     /// - **A secret lives with whoever it belongs to** (Paul, 2026-11-21:
@@ -645,7 +897,8 @@ mod tests {
     ///   stay; only the move between them goes.
     #[test]
     fn the_rule_table() {
-        use Action::{Act, Read, Repo};
+        use Action::{Act, Dangerous, Read, Repo, Upload};
+        let confirm = |danger, of| Verdict::Ask(Ask::Confirm { danger, of });
         let anon = st(None, false, false);
         let link = st(None, true, false);
         let signed = st(None, false, true);
@@ -653,6 +906,7 @@ mod tests {
         let held = |held, s: Standing| Standing { held: Some(held), ..s };
         let beside = |s: Standing| Standing { beside_person: true, ..s };
         let connector = |s: Standing| Standing { connector: true, ..s };
+        let door = |s: Standing| Standing { door_agent: true, ..s };
         let rows: &[(&str, Visibility, Standing, Action, Verdict)] = &[
             // rule 1: a caller's own role
             ("anonymous reads a public page", V::Public, anon, Read(Public), Verdict::Allow(Public)),
@@ -700,6 +954,16 @@ mod tests {
             ("a connector's owner as their own agent is a viewer", V::Members, connector(acting(Some(Owner), None, Some(Owner))), Act(Editor), refused(Editor, Why::Capped, false)),
             ("a connector's owner's agent reads", V::Members, connector(acting(Some(Owner), None, Some(Owner))), Read(Viewer), Verdict::Allow(Viewer)),
             ("a connector, by its link", V::Link, connector(link), Read(Viewer), Verdict::Allow(Viewer)),
+            // rule 5's exception: its bound agent uploads its replies' files there
+            ("a connector's bound agent, as itself, uploads its replies' files", V::Members, door(connector(member(Viewer))), Upload, Verdict::Allow(Editor)),
+            ("…and does nothing else an editor does", V::Members, door(connector(member(Viewer))), Act(Editor), refused(Editor, Why::Short, false)),
+            ("the same agent acting for someone uploads nothing there", V::Members, door(connector(acting(Some(Owner), Some(Viewer), Some(Owner)))), Upload, refused(Editor, Why::Capped, false)),
+            ("another agent, a member there, uploads nothing", V::Members, connector(member(Viewer)), Upload, refused(Editor, Why::Short, false)),
+            ("its owner's other agent, acting for its owner, uploads nothing", V::Members, connector(acting(Some(Owner), None, Some(Owner))), Upload, refused(Editor, Why::Capped, false)),
+            ("its bound agent's fact on a fragment no connector lends nothing", V::Members, door(member(Viewer)), Upload, refused(Editor, Why::Short, false)),
+            ("a connector's owner, in person, uploads", V::Members, Standing { owner_in_person: true, ..connector(member(Owner)) }, Upload, Verdict::Allow(Owner)),
+            ("an editor uploads", V::Members, member(Editor), Upload, Verdict::Allow(Editor)),
+            ("a viewer uploads nothing", V::Members, member(Viewer), Upload, refused(Editor, Why::Short, false)),
             // a role kept from earlier (a socket's)
             ("a kept role reaches what it holds", V::Members, Standing::kept(Editor), Read(Editor), Verdict::Allow(Editor)),
             ("a kept role is short of more", V::Members, Standing::kept(Viewer), Read(Editor), refused(Editor, Why::Short, false)),
@@ -713,6 +977,14 @@ mod tests {
             ("an agent's owner reads, but not its repo", V::Members, owner_of_agent(), Repo(Viewer), refused(Viewer, Why::RepoIsMembers, false)),
             ("for its owner who owns it: the repo at most editor", V::Members, acting(Some(Owner), None, Some(Owner)), Repo(Editor), Verdict::Allow(Editor)),
             ("held at viewer: the repo's viewer", V::Members, held(Viewer, acting(Some(Editor), None, Some(Editor))), Repo(Viewer), Verdict::Allow(Viewer)),
+            // rule 8: what is dangerous is its owner's, and an agent's asks them to confirm
+            ("the owner deletes, in person", V::Members, member(Owner), Dangerous(Danger::Delete), Verdict::Allow(Owner)),
+            ("an editor never deletes", V::Members, member(Editor), Dangerous(Danger::Delete), refused(Owner, Why::Short, false)),
+            ("for its owner, who owns it: a confirm for them", V::Members, acting(Some(Owner), None, Some(Owner)), Dangerous(Danger::Cap), confirm(Danger::Cap, Whom::Asker)),
+            ("for an editor, its owner owning it: a confirm for its owner", V::Members, acting(Some(Editor), None, Some(Owner)), Dangerous(Danger::Delete), confirm(Danger::Delete, Whom::AgentsOwner)),
+            ("for an asker not in it: refused, whoever owns it", V::Members, acting(None, None, Some(Owner)), Dangerous(Danger::Delete), refused(Owner, Why::Capped, false)),
+            ("for an asker who owns it, held: refused", V::Members, held(Editor, acting(Some(Owner), None, Some(Owner))), Dangerous(Danger::Delete), refused(Owner, Why::Capped, false)),
+            ("as itself, an editor: refused", V::Members, member(Editor), Dangerous(Danger::Cap), refused(Owner, Why::Short, false)),
         ];
         for &(row, visibility, standing, action, want) in rows {
             let facts = Facts { visibility, standing, action };
@@ -767,7 +1039,7 @@ mod tests {
                     for held in [None, Some(Viewer), Some(Editor)] {
                         for bits in 0u8..32 {
                             let flag = |i: u8| bits & (1 << i) != 0;
-                            let standing = Standing { member, owns_member_agent: flag(0), link: flag(1), signed: flag(2), cap: *cap, held, beside_person: flag(3), connector: flag(4), owner_in_person: false };
+                            let standing = Standing { member, owns_member_agent: flag(0), link: flag(1), signed: flag(2), cap: *cap, held, beside_person: flag(3), connector: flag(4), owner_in_person: false, door_agent: false };
                             for standing in [standing, Standing { owner_in_person: true, ..standing }] {
                                 for &action in &actions {
                                     let new = decide(&Facts { visibility, standing, action });
@@ -798,7 +1070,7 @@ mod tests {
     /// the same agent holds signing as itself.
     #[test]
     fn the_obvious_cases() {
-        use Action::{Act, Read};
+        use Action::{Act, Dangerous, Read};
         // Juniper is Ana's agent, Fred her second; Ben is in Ana's shared
         // chat; the facts as the cell reads them (fragment.rs `standing`,
         // after `as_whom`)
@@ -866,10 +1138,9 @@ mod tests {
             // whom else acting as itself reaches
             (
                 "Carol, in Ana's chat and not in Ben's fragment, asks Juniper to edit it",
-                // the same request as Ben's: until a mandate says who asked
-                // (PR 6), whoever talks to Juniper reaches what it does, as
-                // with all of Ana's own access today (`TRUST_WARNING`); then
-                // the place's lend asks Ana (PR 9)
+                // the same request as Ben's, unproven: a bare `for`; with
+                // Carol's mandate it acts as Carol, who holds nothing there
+                // (FIN-720), and is refused
                 bens,
                 Verdict::Allow(Editor),
                 Verdict::Allow(Editor),
@@ -896,6 +1167,26 @@ mod tests {
                 refused(Editor, Why::ThroughAgent, false),
             ),
             ("Juniper, for Ana, never owns Ben's fragment", Facts { action: Act(Owner), ..bens }, refused(Owner, Why::Short, false), refused(Owner, Why::Short, false)),
+            // a dangerous ask pops a confirm for its owner, each time (Paul, 2026-11-21)
+            (
+                "Ana asks Juniper to delete an app she owns",
+                Facts { visibility: V::Members, standing: for_ana(Some(Owner), None), action: Dangerous(Danger::Delete) },
+                Verdict::Ask(Ask::Confirm { danger: Danger::Delete, of: Whom::Asker }),
+                Verdict::Ask(Ask::Confirm { danger: Danger::Delete, of: Whom::Asker }),
+            ),
+            (
+                "Ben asks Juniper to delete the app Ana shared with him",
+                Facts { visibility: V::Members, standing: acting(Some(Editor), Some(Editor), Some(Owner)), action: Dangerous(Danger::Delete) },
+                Verdict::Ask(Ask::Confirm { danger: Danger::Delete, of: Whom::AgentsOwner }),
+                Verdict::Ask(Ask::Confirm { danger: Danger::Delete, of: Whom::AgentsOwner }),
+            ),
+            (
+                "Ben asks Juniper to set the cap of his own app",
+                Facts { visibility: V::Members, standing: acting(Some(Owner), Some(Editor), Some(Editor)), action: Dangerous(Danger::Cap) },
+                Verdict::Ask(Ask::Confirm { danger: Danger::Cap, of: Whom::Asker }),
+                Verdict::Ask(Ask::Confirm { danger: Danger::Cap, of: Whom::Asker }),
+            ),
+            ("Juniper, for Ana, never deletes Ben's fragment", Facts { action: Dangerous(Danger::Delete), ..bens }, refused(Owner, Why::Short, false), refused(Owner, Why::Short, false)),
         ];
         for &(case, facts, today, target) in rows {
             assert_eq!(decide(&facts), today, "{case}: today");
@@ -905,10 +1196,8 @@ mod tests {
         // and what Ana could do herself through Fred includes sharing what she owns
         let for_ana = Sharer { for_owner: true, held: None };
         assert_eq!(agent_shares(for_ana, Some(Owner)), Ok(Owner), "Fred shares Ana's app for her");
-        // and Juniper never deletes Ben's fragment or sets its cap, for Ana
-        // (the router refuses), nor shares it: its request there is its own,
-        // and as itself it shares nothing
-        assert_eq!(agent_may_ask(Reserved::Dangerous, for_ana), Err(ShareRefusal::Dangerous), "nor deletes it or sets its cap");
+        // and Juniper never shares Ben's fragment: its request there is its
+        // own, and as itself it shares nothing
         assert_eq!(agent_shares(Sharer { for_owner: false, held: None }, None), Err(ShareRefusal::NotForOwner), "nor shares it");
     }
 
@@ -981,6 +1270,7 @@ mod tests {
             owner: owner.map(str::to_string),
             email: None,
             door: None,
+            lend: None,
         };
         let alone = vec![m("npub1paul", Owner, None), m("npub1bea", Editor, None)];
         assert!(!talks_to_owners_agent(Chat, &alone), "no agent in it: nothing to warn of");
@@ -1122,8 +1412,9 @@ mod tests {
 
     #[test]
     fn reserved_routes() {
+        // what is dangerous its fragment decides (rule 8), whoever signs
         for (method, rest) in [("DELETE", &[][..]), ("DELETE", &[""][..]), ("PUT", &["cap"][..])] {
-            assert_eq!(reserved(method, rest), Some(Reserved::Dangerous), "{method} {rest:?}");
+            assert_eq!(reserved(method, rest), None, "{method} {rest:?}");
         }
         for (method, rest) in [
             ("PUT", &["address"][..]),
@@ -1192,13 +1483,6 @@ mod tests {
             assert_eq!(agent_may_ask(Reserved::Sharing, held), Err(ShareRefusal::Held));
             assert_eq!(agent_shares(held, owns), Err(ShareRefusal::Held));
         }
-        // deleting and the cap are dangerous: refused to an agent today, for whomever it acts
-        for sharer in [for_owner, not_for_owner, Sharer { for_owner: true, held: Some(Viewer) }] {
-            for (method, rest) in [("DELETE", &[][..]), ("PUT", &["cap"][..])] {
-                let route = reserved(method, rest).expect("a reserved route");
-                assert_eq!(agent_may_ask(route, sharer), Err(ShareRefusal::Dangerous), "{method} {rest:?}");
-            }
-        }
         // and the lent authority is no role: acting for its owner it is
         // still an editor, so what needs owner (deleting) is refused there too
         let acting_for_owner = acting(Some(Owner), None, Some(Owner));
@@ -1210,6 +1494,63 @@ mod tests {
         let first = refuse_set_role(Some(Owner), None, Viewer);
         let again = refuse_set_role(Some(Owner), Some(Viewer), Viewer);
         assert_eq!((first, again), (None, None));
+    }
+
+    /// Goal: one ask (FIN-615). Someone else's ask that needs what its
+    /// place doesn't lend asks the agent's owner, who answers Allow once,
+    /// Always here or No; a confirm takes Yes or No and nothing else, so it
+    /// is never remembered. Method: each lend against each need; each
+    /// option against each ask, its name read back; decided twice.
+    #[test]
+    fn one_ask() {
+        for (lend, spend, accounts) in [(Lend::NONE, false, false), (Lend::DEFAULT, true, false), (Lend::OWNER, true, true)] {
+            for (needs, lent) in [(Lent::Spend, spend), (Lent::Accounts, accounts)] {
+                let want = (!lent).then_some(Ask::Lend(needs));
+                assert_eq!(lend_asks(lend, needs), want, "{lend:?} {needs:?}");
+                assert_eq!(lend_asks(lend, needs), want, "again");
+                assert!(needs.in_lend(needs.added_to(lend)), "always here lends it from then on");
+            }
+        }
+        let lend = Ask::Lend(Lent::Accounts);
+        let confirm = Ask::Confirm { danger: Danger::Delete, of: Whom::Asker };
+        for (option, of_lend, of_confirm) in [("once", Some(Answer::Once), None), ("always", Some(Answer::Always), None), ("no", Some(Answer::No), Some(Answer::No)), ("yes", None, Some(Answer::Yes)), ("maybe", None, None)] {
+            assert_eq!(Answer::of(option, lend), of_lend, "{option}");
+            assert_eq!(Answer::of(option, confirm), of_confirm, "{option}");
+        }
+        for ask in [lend, Ask::Lend(Lent::Spend), confirm, Ask::Confirm { danger: Danger::Cap, of: Whom::AgentsOwner }] {
+            assert!(ask.answers().iter().all(|a| Answer::of(a.as_str(), ask) == Some(*a)), "{ask:?}");
+            assert_eq!(Lent::of_what(ask.what()).map(Ask::Lend), matches!(ask, Ask::Lend(_)).then_some(ask), "{ask:?}");
+        }
+    }
+
+    /// Goal: an answer to the platform's card never starts a turn: it is
+    /// `{kind: "ask_answer", option, answers}` and nothing else, so no
+    /// bridge reads it as a message (Ana pressing Allow wakes her agent on
+    /// no one's authority). Method: valid, each option a card takes;
+    /// invalid, words (a message a bridge starts a turn on), a runtime
+    /// card's `prompt_response`, an option it does not take, any field
+    /// more; read twice, the same.
+    #[test]
+    fn a_cards_answer_starts_no_turn() {
+        let answers = serde_json::json!({ "channel": "work", "seq": 7 });
+        let answer = |option: &str| serde_json::json!({ "kind": "ask_answer", "option": option, "answers": answers });
+        for (what, option, want) in [("accounts", "once", Answer::Once), ("spend", "always", Answer::Always), ("accounts", "no", Answer::No), ("delete", "yes", Answer::Yes), ("cap", "no", Answer::No)] {
+            assert_eq!(ask_answer(&answer(option), what), Ok(want), "{what} {option}");
+            assert_eq!(ask_answer(&answer(option), what), Ok(want), "again");
+        }
+        let bad = [
+            ("words, a message a bridge starts a turn on", serde_json::json!({ "text": "Allow once", "answers": answers }), "accounts"),
+            ("a message naming its kind", serde_json::json!({ "kind": "message", "text": "yes", "answers": answers }), "delete"),
+            ("a runtime card's answer", serde_json::json!({ "kind": "prompt_response", "option": "once", "answers": answers }), "accounts"),
+            ("with words beside it", serde_json::json!({ "kind": "ask_answer", "option": "once", "answers": answers, "text": "go on" }), "accounts"),
+            ("a confirm remembered", answer("always"), "delete"),
+            ("a lend confirmed", answer("yes"), "spend"),
+            ("no option", serde_json::json!({ "kind": "ask_answer", "answers": answers, "x": 1 }), "spend"),
+            ("an ask no card names", answer("no"), "grant"),
+        ];
+        for (case, body, what) in bad {
+            assert!(ask_answer(&body, what).is_err(), "{case}");
+        }
     }
 
     #[test]
@@ -1227,14 +1568,109 @@ mod tests {
         assert!(refuse_remove(Some(Owner), false, None).is_some());
     }
 
+    /// Goal: a question is answered only by whom it asks, in their own
+    /// post. Method: Ana's agent Juniper asks her on a card, and each
+    /// writer answers it; an answer to a record that asks no one, or is
+    /// not there, is no one's; `asks` and the poster in either form (an
+    /// npub, 64 hex) are one identity; a retried post decides the same.
+    #[test]
+    fn a_question_is_answered_by_whom_it_asks() {
+        let hex = "3bf0c63fcb93463407af97a5e5ee64fa883d107ef9e558472c4eb9aaaefa459d";
+        let ana = crate::npub::encode(hex);
+        let juniper = crate::npub::encode(&"1".repeat(64));
+        let ben = crate::npub::encode(&"2".repeat(64));
+        // (case, whom it asks, poster, author, whom the poster acts for, answered)
+        type Row<'a> = (&'a str, Option<&'a str>, &'a str, Author, Option<&'a str>, bool);
+        let rows: &[Row] = &[
+            ("Ana answers her card", Some(&ana), &ana, Author::Person, None, true),
+            ("Ana's signed key, as 64 hex", Some(&ana), hex, Author::Person, None, true),
+            ("a card naming Ana as 64 hex", Some(hex), &ana, Author::Person, None, true),
+            ("Ben answers Ana's card", Some(&ana), &ben, Author::Person, None, false),
+            ("Juniper answers its own card, as itself", Some(&ana), &juniper, Author::Agent, None, false),
+            ("Juniper answers its own card, for Ana", Some(&ana), &juniper, Author::Agent, Some(&ana), false),
+            ("a question asking Juniper, answered by Juniper", Some(&juniper), &juniper, Author::Agent, None, true),
+            ("a question asking Juniper, answered by Juniper for Ana", Some(&juniper), &juniper, Author::Agent, Some(&ana), false),
+            ("app code Ana called writes the answer", Some(&ana), &ana, Author::Code, None, false),
+            ("the platform writes it as Ana", Some(&ana), &ana, Author::Platform, None, false),
+            ("a door relays Ana's answer", Some(&ana), &ana, Author::Door, None, false),
+            ("an answer to what asks no one, is not there, or its poster may not read", None, &ana, Author::Person, None, false),
+        ];
+        for (case, asks, poster, author, acts_for, ok) in rows {
+            assert_eq!(may_answer(*asks, poster, *author, *acts_for), *ok, "{case}");
+            // replay: the same post again decides the same
+            assert_eq!(may_answer(*asks, poster, *author, *acts_for), *ok, "{case}, again");
+        }
+
+        let named = |answers: Value| super::answers(&serde_json::json!({ "kind": "prompt_response", "option": "yes", "answers": answers }));
+        assert_eq!(named(serde_json::json!({ "channel": "work", "seq": 12 })), Some(Ok(Answers { channel: "work".into(), seq: 12 })));
+        // an `answers` naming no seq is its app's own: no question
+        for own in [serde_json::json!(["a", "b"]), serde_json::json!({ "q1": "a" }), serde_json::json!("work/12"), serde_json::json!(12)] {
+            assert_eq!(named(own.clone()), None, "{own}");
+        }
+        assert_eq!(super::answers(&serde_json::json!("a bare string body")), None);
+        // one that names a seq is checked whole: a reader of either kind (a
+        // JSON number read in JavaScript) finds the record the platform did
+        for bad in [
+            serde_json::json!({ "channel": "work", "seq": "12" }),
+            serde_json::json!({ "channel": "work", "seq": 12.0 }),
+            serde_json::json!({ "channel": "work", "seq": 0 }),
+            serde_json::json!({ "channel": "work", "seq": -3 }),
+            serde_json::json!({ "channel": "work", "seq": u64::MAX }),
+            serde_json::json!({ "seq": 12 }),
+            serde_json::json!({ "channel": "Work!", "seq": 12 }),
+            serde_json::json!({ "channel": "work", "seq": 12, "by": "npub1ana" }),
+        ] {
+            assert!(named(bad.clone()).is_some_and(|r| r.is_err()), "{bad}");
+        }
+    }
+
+    /// Goal: one operator test (FIN-615). Method: a key listed, the
+    /// identity that is a listed key, a session's person holding one among
+    /// their keys; and what proves nothing.
+    #[test]
+    fn an_operator_is_a_listed_identity_or_a_proven_listed_key() {
+        let (k1, k2, k3) = ("1".repeat(64), "2".repeat(64), "3".repeat(64));
+        let listed = vec![k1.clone()];
+        let ana = crate::npub::identity_of(&k1);
+        assert!(operator(&listed, None, [k1.as_str()]), "a listed key, held by no one");
+        assert!(operator(&listed, Some(&ana), [k2.as_str()]), "the identity it lists, signing with another of its keys");
+        assert!(operator(&listed, Some("npub1ben"), [k3.as_str(), k1.as_str()]), "a session's person, holding a listed key");
+        assert!(!operator(&listed, Some("npub1ben"), [k2.as_str()]), "someone else, with a key it doesn't list");
+        assert!(!operator(&listed, None, []), "nothing proven");
+        assert!(!operator(&[], Some(&ana), [k1.as_str()]), "a deployment that lists none");
+    }
+
+    /// Goal: one billing-admin test (FIN-615). Method: an admin's row, of
+    /// their own org or another, and a seat holder's.
+    #[test]
+    fn an_org_admin_is_an_admins_row_of_that_org() {
+        assert!(org_admin(true, "org-a", None), "an admin, of their org");
+        assert!(org_admin(true, "org-a", Some("org-a")), "of the org named");
+        assert!(!org_admin(true, "org-a", Some("org-b")), "never of another org");
+        assert!(!org_admin(false, "org-a", Some("org-a")), "a seat holder is no admin");
+    }
+
+    /// Goal: one guest test (FIN-615; decisions 49 and 53). Method: a plan
+    /// of its own or none, and a seat good, past due or canceled.
+    #[test]
+    fn a_guest_has_no_plan_or_a_canceled_seat() {
+        assert!(guest(Plan::Guest, SeatState::Active), "never had a plan");
+        assert!(!guest(Plan::Seat, SeatState::Active), "a seat, or the deployment's plan for everyone");
+        assert!(!guest(Plan::SeatAlwaysOn, SeatState::PastDue), "past due is good");
+        let ended = crate::org::desired(None);
+        assert!(guest(Plan::SeatAlwaysOn, ended.seat) && guest(Plan::Seat, ended.seat), "a seat that ended: whatever plan it left");
+        let lapsed = crate::org::desired(Some(crate::org::Held { kind: fragment_proto::org::SeatKind::Seat, comped: false, status: Some(crate::org::Status::Canceled), sleeps: false }));
+        assert!(guest(Plan::Seat, lapsed.seat), "a seat whose org stopped paying");
+    }
+
     /// Goal: nobody reaches a fragment by naming it, and everyone reaches
     /// what their standing gives (FIN-584, the CASA lab's IDOR check;
     /// docs/security/access-control.md). Method: every standing a request
     /// can bring (member or not at each role, the share link or not,
     /// signed or not, an agent of theirs in it or not, an agent acting for
     /// them with each cap and hold, an agent beside its person, a
-    /// connector, its owner in person), on every visibility, reading and
-    /// acting, against every role a route may need, compared with a model
+    /// connector, its owner in person, its door's agent), on every
+    /// visibility, reading and acting, against every role a route may need, compared with a model
     /// of the rules written from their prose: who is no member has the
     /// visibility's floor (nothing on `members`; a viewer with the link on
     /// `link`; `public`, or viewer with the link, on `public`), and a
@@ -1243,9 +1679,11 @@ mod tests {
     /// own membership or the floor, or its owner's membership, the higher,
     /// never above editor); a hold caps an agent acting for someone, or
     /// one beside its person; on a connector everyone but its owner in
-    /// person is at most a viewer. Each request is allowed exactly when
-    /// the model's role reaches its need, at that role; a refusal asks to
-    /// sign in only someone unsigned. So a rule that grants more (an agent
+    /// person is at most a viewer (its door's agent too: its one exception
+    /// is an upload, not a read or an act). Each request is allowed exactly
+    /// when the model's role reaches its need, at that role, and none asks
+    /// (only a dangerous action does); a refusal asks to sign in only
+    /// someone unsigned. So a rule that grants more (an agent
     /// its owner's editor role past an empty or viewer cap) and one that
     /// grants less (refusing everyone) both fail here.
     #[test]
@@ -1257,7 +1695,7 @@ mod tests {
         for cap in caps {
             for member in members {
                 for held in [None, Some(Viewer), Some(Editor)] {
-                    for bits in 0..64u8 {
+                    for bits in 0..128u8 {
                         let bit = |n: u8| bits & (1 << n) != 0;
                         let standing = Standing {
                             member,
@@ -1269,6 +1707,7 @@ mod tests {
                             beside_person: bit(3),
                             connector: bit(4),
                             owner_in_person: bit(5),
+                            door_agent: bit(6),
                         };
                         for visibility in [V::Members, V::Link, V::Public] {
                             for read in [true, false] {
@@ -1304,7 +1743,7 @@ mod tests {
                                         (Verdict::Allow(role), _) => panic!("allowed {role:?}, more than {expected:?}: {at}"),
                                         (Verdict::Refuse(r), Some(e)) if e >= needs => panic!("{r:?}, though its standing gives {e:?}: {at}"),
                                         (Verdict::Refuse(r), _) => assert_eq!(r.sign_in, !standing.signed, "a refusal asks to sign in exactly the unsigned: {at}"),
-                                        (Verdict::Ask(never), _) => match never {},
+                                        (Verdict::Ask(ask), _) => panic!("asked {ask:?}: only a dangerous action asks: {at}"),
                                     }
                                 }
                             }
@@ -1313,7 +1752,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(asked, 17 * 4 * 3 * 64 * 3 * 2 * 4, "every standing, visibility, purpose and need was asked");
+        assert_eq!(asked, 17 * 4 * 3 * 128 * 3 * 2 * 4, "every standing, visibility, purpose and need was asked");
         assert!(allowed > 0 && allowed < asked, "some allowed and some refused: {allowed} of {asked}");
         // the cases the model is for, by name
         let decided = |visibility, standing, action| decide(&Facts { visibility, standing, action });

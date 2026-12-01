@@ -353,6 +353,10 @@ pub const LOAD_NET_FLOOR_BYTES_PER_S: u64 = 50_000;
 /// jittered backoff between (ids make every retry the same record).
 pub const POST_TRIES_MAX: u32 = 10;
 
+/// Post ids one ask of a chat's `held` names, at most: the platform's
+/// `fragment_proto::limits::HELD_IDS_MAX` (xtask's guards hold it so).
+pub const HELD_IDS_MAX: usize = 256;
+
 /// A catch-up reads at most this many pages (1000 records each) before it
 /// goes live; `__live`'s own paging reads the rest.
 pub const CATCHUP_PAGES_MAX: u32 = 20;
@@ -381,6 +385,12 @@ pub const TASKS_BACKLOG_MS: u64 = 60 * 60 * 1000;
 /// (simplex/run.rs, `CHAT_LOOK_MS`), and at once as a computer starts.
 pub const HOME_CHAT_WAIT_MS: u64 = 10 * 60 * 1000;
 const _: () = assert!(HOME_CHAT_WAIT_MS < TASKS_BACKLOG_MS);
+
+/// The chats whose members a routine's home reads, at most, to find the
+/// chat bound as its agent's SimpleX door (api.rs, `door_candidates`): one
+/// read each, those labelled as its SimpleX chat first, so one is the
+/// usual; as a routine fires, at most every 15 minutes a schedule.
+pub const HOME_DOORS_MAX: usize = 8;
 
 /// `GET /api/computer` is read again this often while awake, so an agent
 /// assigned to the computer meanwhile is followed within it

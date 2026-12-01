@@ -110,10 +110,20 @@
     <section class="viewer is-empty" id="viewer" aria-label="Viewer">
       <div class="wallpaper" aria-hidden="true"></div>
       <div class="stack" id="stack"></div>
-      <!-- an empty desktop: what lands here, and a few real requests (shell.js renderDesktopEmpty) -->
-      <div class="desktop-empty" id="desktop-empty" hidden></div>
-      <div class="desktop-dock" aria-label="App dock">
-        <nav id="apps" aria-label="Apps"></nav>
+      <!-- the dock: the person's apps, a row each with its settings, and a
+           search of them by name, always at its foot; with windows open,
+           the list shows over them while searching (shell.js renderApps) -->
+      <div class="desktop-dock" id="desktop-dock">
+        <div class="dock-list">
+          <!-- a search that found no app says so above Add, the list's last row -->
+          <p class="dock-none" id="apps-none" role="status"></p>
+          <nav id="apps" aria-label="Apps"></nav>
+        </div>
+        <form class="dock-find" id="apps-find-form" role="search">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input id="apps-find" type="search" placeholder="Search apps" aria-label="Search apps" aria-controls="apps" autocomplete="off" spellcheck="false" enterkeyhint="go">
+          <button class="icon-button dock-find-clear" id="apps-find-clear" type="button" aria-label="Clear search" title="Clear search" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        </form>
       </div>
     </section>
   </div>
@@ -152,13 +162,23 @@
       <div class="rename-actions"><button id="rename-cancel" type="button">Cancel</button><button type="submit">Save name</button></div>
     </form>
   </dialog>
-  <!-- a page of the person's own asks to add one of their agents to its
-       fragment: the shell asks them, here, never in the frame (docs/api.md, The shell) -->
-  <dialog class="rename-agent" id="add-agent-dialog" aria-labelledby="add-agent-title" aria-describedby="add-agent-text">
-    <form id="add-agent-form">
-      <h2 id="add-agent-title">Add an agent?</h2>
-      <p id="add-agent-text"></p>
-      <div class="rename-actions"><button id="add-agent-cancel" type="button">Cancel</button><button type="submit" id="add-agent-go" disabled>Add</button></div>
+  <!-- one ask: a page asks the shell for the person's yes (adding one of
+       their agents, a dangerous action their agent asked for), and the
+       shell asks them, here, never in the frame (docs/api.md, The shell) -->
+  <dialog class="rename-agent" id="ask-dialog" aria-labelledby="ask-title" aria-describedby="ask-text">
+    <form id="ask-form">
+      <h2 id="ask-title"></h2>
+      <p id="ask-text" hidden></p>
+      <div class="rename-actions"><button id="ask-cancel" type="button">Cancel</button><button type="submit" id="ask-go" disabled></button></div>
+    </form>
+  </dialog>
+  <!-- a chat of the person's own deleted: asked once more, naming it (shell.js `askDelete`) -->
+  <dialog class="rename-agent" id="delete-chat-dialog" aria-labelledby="delete-chat-title" aria-describedby="delete-chat-text">
+    <form id="delete-chat-form">
+      <h2 id="delete-chat-title">Delete this chat?</h2>
+      <p id="delete-chat-text">Its messages and files are deleted for everyone in it. This can't be undone.</p>
+      <p id="delete-chat-error" class="form-error" role="alert" hidden></p>
+      <div class="rename-actions"><button id="delete-chat-cancel" type="button">Cancel</button><button type="submit" id="delete-chat-go" class="danger">Delete</button></div>
     </form>
   </dialog>
   <dialog class="search-dialog" id="search-dialog" aria-label="Ask anything or find a chat">

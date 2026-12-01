@@ -74,7 +74,7 @@ mod sim;
 mod tests;
 
 const HOUR_MS: i64 = 3_600_000;
-const DAY_MS: i64 = 24 * HOUR_MS;
+pub const DAY_MS: i64 = 24 * HOUR_MS;
 
 /// A seat's included credit each month, and the always-on seat's
 /// (decision 25).
@@ -135,6 +135,13 @@ impl Month {
     /// `YYYY-MM`, for people.
     pub fn label(self) -> String {
         format!("{:04}-{:02}", 1970 + self.0 / 12, self.0 % 12 + 1)
+    }
+
+    /// Its days, each counted from 1970-01-01 (UTC): the first to the
+    /// next month's first.
+    pub fn days(self) -> std::ops::Range<i64> {
+        let first = |m: Month| crate::session::days_from_civil(1970 + i64::from(m.0 / 12), m.0 % 12 + 1, 1);
+        first(self)..first(Month(self.0 + 1))
     }
 
     /// The month `label` (`YYYY-MM`, `label`'s inverse) names.
@@ -910,14 +917,15 @@ fn available(money: &Money) -> i64 {
 }
 
 /// Whether `spend` may start on these means. Making a fragment is a write
-/// to one of the payer's own: it goes as a write does, but a guest, whose
-/// fragments would be billed nothing, makes none.
+/// to one of the payer's own: it goes as a write does, but a guest
+/// (`permit::guest`: no plan, or a canceled seat) makes none (decision
+/// 49). A ledger with no plan of its own pays for nothing.
 fn gate(money: &Money, spend: Spend) -> Result<(), Refused> {
+    if spend == Spend::Create && crate::permit::guest(money.plan, money.seat) {
+        return Err(Refused::GuestCreates);
+    }
     if money.plan == Plan::Guest {
-        return Err(match spend {
-            Spend::Create => Refused::GuestCreates,
-            Spend::AgentTurn | Spend::AiStep | Spend::Wake | Spend::Write => Refused::GuestPayer,
-        });
+        return Err(Refused::GuestPayer);
     }
     allowed(money.standing(), spend)
 }

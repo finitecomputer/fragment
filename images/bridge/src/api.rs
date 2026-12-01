@@ -45,6 +45,16 @@ pub enum ApiError {
     TooLarge,
 }
 
+/// A call a platform from before has no route for (404) did nothing, and
+/// owes nothing: the turns it is told, which it does not take.
+fn unknown_ok(answered: Result<Value, ApiError>) -> Result<(), ApiError> {
+    match answered {
+        Ok(_) => Ok(()),
+        Err(e) if e.status() == Some(404) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 impl ApiError {
     /// The agent is not (or no longer) in that fragment, or it is gone.
     pub fn gone(&self) -> bool {
@@ -128,6 +138,11 @@ pub struct Computer {
     /// it, or before its first read.
     #[serde(default)]
     pub disk: Option<Disk>,
+    /// Its agents whose SimpleX link was handed over to a door (the
+    /// platform's record of each move, which a save restored from before
+    /// it cannot take back): none of their cores starts here again.
+    #[serde(default, rename = "simplexMoved")]
+    pub simplex_moved: Vec<String>,
 }
 
 /// A computer's disk, as its view says it: the room it has left before its
@@ -360,8 +375,32 @@ pub enum HomeChat {
     Nowhere,
 }
 
-/// The chat an agent's home names: its SimpleX chat (`simplex`, the one its
-/// link mirrors, while bound) when its home is SimpleX, else its own chat,
+/// Whether a chat's label is a SimpleX chat's: `…-simplex`, or a label
+/// Settings took after it (`…-simplex-<n>`, shell.js `freeLabel`), as it
+/// labels a SimpleX connector (`connectorLabel`). Settings offers a door
+/// as an agent's SimpleX home by the same rule (connections.js).
+pub fn simplex_labelled(label: &str) -> bool {
+    let base = label.rsplit_once('-').filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).map_or(label, |(base, _)| base);
+    base.ends_with("-simplex")
+}
+
+/// The chats an agent's SimpleX door may be (a connector its owner bound
+/// from Settings, templates/simplex), in the order their members are read
+/// (`HOME_DOORS_MAX` at most): its owner's chats it is in that are
+/// labelled as SimpleX chats (`simplex_labelled`), its own label's first,
+/// then by name, as Settings orders them (connections.js
+/// `doorCandidates`), so both take the same one. Which one is its door its
+/// row of that chat's members says (`Member::door`), never a label.
+pub fn door_candidates(agent_fragment: &str, owners: &[FragmentEntry], mine: &[FragmentEntry]) -> Vec<String> {
+    let sx = simplex_label(agent_fragment);
+    let mut out: Vec<&FragmentEntry> = owners.iter().filter(|f| f.kind == "chat" && f.owned && simplex_labelled(label(&f.name)) && mine.iter().any(|m| m.name == f.name)).collect();
+    out.sort_by(|a, b| (!label(&a.name).starts_with(&sx), &a.name).cmp(&(!label(&b.name).starts_with(&sx), &b.name)));
+    out.into_iter().take(crate::limits::HOME_DOORS_MAX).map(|f| f.name.clone()).collect()
+}
+
+/// The chat an agent's home names: its SimpleX chat (`door`, the chat bound
+/// as its SimpleX door, else `simplex`, the one its computer's link
+/// mirrors, while bound) when its home is SimpleX, else its own chat,
 /// one of its owner's (`owners`: the agent's list for them) that the agent
 /// is in (`mine`: its own list), so one an earlier agent of its label left,
 /// or one it has left, is none; none when it has neither. Its SimpleX chat
@@ -370,12 +409,12 @@ pub enum HomeChat {
 /// review of #620: its making refused for now, or a restart between its
 /// naming and its making), unless it has `waited` its most
 /// (`limits::HOME_CHAT_WAIT_MS`): then its own chat, never dropped.
-pub fn home_chat(agent_fragment: &str, home: Home, simplex: Option<&str>, owners: &[FragmentEntry], mine: &[FragmentEntry], waited: bool) -> HomeChat {
-    if let (Home::Simplex, Some(chat)) = (home, simplex) {
-        if mine.iter().any(|m| m.name == chat) {
+pub fn home_chat(agent_fragment: &str, home: Home, simplex: Option<&str>, door: Option<&str>, owners: &[FragmentEntry], mine: &[FragmentEntry], waited: bool) -> HomeChat {
+    if home == Home::Simplex {
+        if let Some(chat) = [door, simplex].into_iter().flatten().find(|c| mine.iter().any(|m| m.name == *c)) {
             return HomeChat::In(chat.to_string());
         }
-        if !waited {
+        if simplex.is_some() && !waited {
             return HomeChat::Unmade;
         }
     }
@@ -587,9 +626,16 @@ impl Api {
     /// SimpleX (it names its core), which the read says
     /// (`?simplex=1`), so its owner's Settings offer it (docs/bridge.md,
     /// "SimpleX").
+    /// A computer on a disk says what its mount did with it, until one read
+    /// has (`disk::query`: the start line's numbers).
     pub async fn computer(&self, simplex: bool) -> Result<Computer, ApiError> {
-        let path = if simplex { "/api/computer?simplex=1" } else { "/api/computer" };
-        let c: Computer = self.json(Method::GET, path, None, None).await?;
+        let disk = crate::disk::query();
+        let query: Vec<&str> = [if simplex { "simplex=1" } else { "" }, disk.as_str()].into_iter().filter(|q| !q.is_empty()).collect();
+        let path = if query.is_empty() { "/api/computer".to_string() } else { format!("/api/computer?{}", query.join("&")) };
+        let c: Computer = self.json(Method::GET, &path, None, None).await?;
+        if !disk.is_empty() {
+            crate::disk::said();
+        }
         if c.agents.len() > limits::AGENTS_MAX {
             return Err(ApiError::Decode(format!("{} agents; a computer runs at most {}", c.agents.len(), limits::AGENTS_MAX)));
         }
@@ -605,6 +651,38 @@ impl Api {
             }
         }
         Ok(c)
+    }
+
+    /// `POST /unusable {why}` on its disk's route (an `Api` of
+    /// `disk::ROUTE`): its boot found the head it was handed would not
+    /// mount (`disk::Unmounted::Unusable`), so that start falls back past it
+    /// (docs/computers.md, "A disk"). The route names its life and the head,
+    /// so the word fails that start alone. Whether the platform took it.
+    pub async fn disk_unusable(&self, why: &str, blank: bool, unmountable: bool) -> Result<bool, ApiError> {
+        let why: String = why.chars().take(500).collect();
+        let v: Value = self.json(Method::POST, "/unusable", None, Some(json!({ "why": why, "blank": blank, "unmountable": unmountable }))).await?;
+        Ok(v["taken"] == true)
+    }
+
+    /// `PUT /api/computer/turns {life, generation, turn, place, asker?, mandate?}`, as the
+    /// agent (docs/computers.md, "The fragment API"): a turn its agent's
+    /// fragment is told it runs, so the agent's calls for its owner carry
+    /// whose ask they are. A platform from before has no such route (404:
+    /// as the agent, it goes on to the platform's API, which has none), and
+    /// is told nothing.
+    pub async fn turn_open(&self, agent: &str, (life, start): (&str, u64), turn: &str, told: &crate::engine::Told) -> Result<(), ApiError> {
+        let body = json!({ "life": life, "generation": start, "turn": turn, "place": told.place, "asker": told.asker, "mandate": told.mandate });
+        unknown_ok(self.json::<Value>(Method::PUT, "/api/computer/turns", Some(name(agent)?), Some(body)).await)
+    }
+
+    /// `DELETE /api/computer/turns {life, generation, turn?}`, as the
+    /// agent: a turn ended, or, with none named, its agent's turns taken by
+    /// this life (a bridge's start: every other life's forgotten). Each call
+    /// names the bridge life it is and its computer's start; one from a life
+    /// since retired is refused (409), and changes nothing.
+    pub async fn turn_close(&self, agent: &str, (life, start): (&str, u64), turn: Option<&str>) -> Result<(), ApiError> {
+        let body = json!({ "life": life, "generation": start, "turn": turn });
+        unknown_ok(self.json::<Value>(Method::DELETE, "/api/computer/turns", Some(name(agent)?), Some(body)).await)
     }
 
     /// `POST /api/computer/door {agent, door, nonce, key}`: a link's ticket
@@ -736,6 +814,16 @@ impl Api {
     pub async fn post(&self, agent: &str, fragment: &str, channel: &str, id: &str, body: &Value) -> Result<Posted, ApiError> {
         let v: Value = self.json(Method::POST, &format!("/api/f/{}/channels/{}", name(fragment)?, encode(channel)), Some(agent), Some(json!({ "id": id, "body": body }))).await?;
         Ok(Posted { replayed: v["replayed"].as_bool().unwrap_or(false), seq: v["record"]["seq"].as_u64().filter(|s| *s > 0) })
+    }
+
+    /// `POST /api/f/{name}/channels/{channel}/held {ids}` → `{held}`: which
+    /// of `ids` (at most `limits::HELD_IDS_MAX`) the channel holds as this
+    /// agent's own posts.
+    pub async fn held(&self, agent: &str, fragment: &str, channel: &str, ids: &[String]) -> Result<Vec<String>, ApiError> {
+        let path = format!("/api/f/{}/channels/{}/held", name(fragment)?, encode(channel));
+        let v: Value = self.json(Method::POST, &path, Some(agent), Some(json!({ "ids": ids }))).await?;
+        let held = v["held"].as_array().ok_or_else(|| ApiError::Decode(format!("{path}: no held")))?;
+        held.iter().map(|id| id.as_str().map(str::to_string).ok_or_else(|| ApiError::Decode(format!("{path}: a held id is no string")))).collect()
     }
 
     /// `PUT /api/f/{name}/channels/{channel}/draft {turn, text}`.
@@ -1010,18 +1098,59 @@ mod tests {
         // its SimpleX chat made (in its own list): its home, waited or not
         let made: Vec<FragmentEntry> = list.iter().cloned().chain([listed("juniper-simplex--w9x2", "chat", true)]).collect();
         for waited in [false, true] {
-            assert_eq!(home_chat("juniper--k3x9", Home::Simplex, sx, &made, &made, waited), HomeChat::In("juniper-simplex--w9x2".into()));
+            assert_eq!(home_chat("juniper--k3x9", Home::Simplex, sx, None, &made, &made, waited), HomeChat::In("juniper-simplex--w9x2".into()));
         }
         // named and not made yet (Alex's review of #620): waited for, then its own chat; none of its own, nowhere
-        assert_eq!(home_chat("juniper--k3x9", Home::Simplex, sx, &list, &list, false), HomeChat::Unmade);
-        assert_eq!(home_chat("juniper--k3x9", Home::Simplex, sx, &list, &list, true), own, "waited its most: its own chat");
-        assert_eq!(home_chat("loner--k3x9", Home::Simplex, sx, &[], &[], true), HomeChat::Nowhere);
-        assert_eq!(home_chat("juniper--k3x9", Home::Chat, sx, &list, &list, false), own, "its home its own chat: no wait");
-        assert_eq!(home_chat("juniper--k3x9", Home::Simplex, None, &list, &list, false), own, "no SimpleX chat: its own");
-        assert_eq!(home_chat("juniper--k3x9", Home::Chat, None, &list, &list[..3], false), HomeChat::Nowhere, "its own chat, left: none");
-        assert_eq!(home_chat("juniper--k3x9", Home::Chat, None, &list[..3], &list, false), HomeChat::Nowhere, "only its owner's chat of that label");
-        assert_eq!(home_chat("maple-2--q4w5", Home::Chat, None, &list, &list, false), HomeChat::Nowhere);
-        assert_eq!(home_chat("loner--k3x9", Home::Simplex, None, &[], &[], false), HomeChat::Nowhere);
+        assert_eq!(home_chat("juniper--k3x9", Home::Simplex, sx, None, &list, &list, false), HomeChat::Unmade);
+        assert_eq!(home_chat("juniper--k3x9", Home::Simplex, sx, None, &list, &list, true), own, "waited its most: its own chat");
+        assert_eq!(home_chat("loner--k3x9", Home::Simplex, sx, None, &[], &[], true), HomeChat::Nowhere);
+        assert_eq!(home_chat("juniper--k3x9", Home::Chat, sx, None, &list, &list, false), own, "its home its own chat: no wait");
+        assert_eq!(home_chat("juniper--k3x9", Home::Simplex, None, None, &list, &list, false), own, "no SimpleX chat: its own");
+        assert_eq!(home_chat("juniper--k3x9", Home::Chat, None, None, &list, &list[..3], false), HomeChat::Nowhere, "its own chat, left: none");
+        assert_eq!(home_chat("juniper--k3x9", Home::Chat, None, None, &list[..3], &list, false), HomeChat::Nowhere, "only its owner's chat of that label");
+        assert_eq!(home_chat("maple-2--q4w5", Home::Chat, None, None, &list, &list, false), HomeChat::Nowhere);
+        assert_eq!(home_chat("loner--k3x9", Home::Simplex, None, None, &[], &[], false), HomeChat::Nowhere);
+        // its SimpleX a door (D3): that chat, its computer's link first while it has one
+        let door = Some("juniper-simplex--d3d3");
+        let with_door: Vec<FragmentEntry> = list.iter().cloned().chain([listed("juniper-simplex--d3d3", "chat", true)]).collect();
+        assert_eq!(home_chat("juniper--k3x9", Home::Simplex, None, door, &with_door, &with_door, false), HomeChat::In("juniper-simplex--d3d3".into()));
+        let both: Vec<FragmentEntry> = made.iter().cloned().chain([listed("juniper-simplex--d3d3", "chat", true)]).collect();
+        assert_eq!(home_chat("juniper--k3x9", Home::Simplex, sx, door, &both, &both, false), HomeChat::In("juniper-simplex--d3d3".into()), "its door first, as Settings shows it");
+        assert_eq!(home_chat("juniper--k3x9", Home::Simplex, sx, door, &both, &made, false), HomeChat::In("juniper-simplex--w9x2".into()), "a door it is not in: its link's chat");
+        assert_eq!(home_chat("juniper--k3x9", Home::Simplex, sx, door, &with_door, &with_door, false), HomeChat::In("juniper-simplex--d3d3".into()), "its link's chat not made: its door, no wait");
+        assert_eq!(home_chat("juniper--k3x9", Home::Chat, None, door, &with_door, &with_door, false), own, "its home its own chat: never its door");
+        assert_eq!(home_chat("juniper--k3x9", Home::Simplex, None, door, &list, &list, false), own, "a door it is no longer in: its own chat");
+    }
+
+    /// Goal: the chats a routine's home reads the members of, to find its
+    /// agent's SimpleX door: its owner's chats it is in labelled as SimpleX
+    /// chats (as Settings labels a connector, and offers one), its own
+    /// label's first, a bounded few. Invalid: a chat of another label,
+    /// another owner's, one it is not in, an app.
+    #[test]
+    fn a_simplex_doors_candidates_are_its_owners_simplex_chats_it_is_in() {
+        for (l, yes) in [("juniper-simplex", true), ("juniper-simplex-2", true), ("long-name-simplex-12", true), ("simplex", false), ("juniper-simplexy", false), ("juniper-simplex-", false), ("juniper-simplex-a", false), ("juniper-chat", false)] {
+            assert_eq!(simplex_labelled(l), yes, "{l}");
+        }
+        let owners = [
+            listed("juniper-chat--h6j7", "chat", true),
+            listed("weekend-simplex--f6f6", "chat", true),
+            listed("talk--a1a1", "chat", true),
+            listed("juniper-simplex-2--b2b2", "chat", true),
+            listed("theirs-simplex--c3c3", "chat", false),
+            listed("juniper-simplex--d4d4", "app", true),
+            listed("left-simplex--e5e5", "chat", true),
+        ];
+        let mine: Vec<FragmentEntry> = owners.iter().filter(|f| f.name != "left-simplex--e5e5").cloned().collect();
+        assert_eq!(door_candidates("juniper--k3x9", &owners, &mine), ["juniper-simplex-2--b2b2", "weekend-simplex--f6f6"]);
+        // its own label's first, then by name, whatever order the list has them in (as Settings orders them)
+        let mut two: Vec<FragmentEntry> = [listed("weekend-simplex--f6f6", "chat", true), listed("juniper-simplex-2--b2b2", "chat", true), listed("alpha-simplex--g7g7", "chat", true), listed("juniper-simplex--z9z9", "chat", true)].into();
+        let want = ["juniper-simplex--z9z9", "juniper-simplex-2--b2b2", "alpha-simplex--g7g7", "weekend-simplex--f6f6"];
+        assert_eq!(door_candidates("juniper--k3x9", &two, &two), want);
+        two.reverse();
+        assert_eq!(door_candidates("juniper--k3x9", &two, &two), want);
+        let many: Vec<FragmentEntry> = (0..20).map(|i| listed(&format!("talk-{i}-simplex--k3x9"), "chat", true)).collect();
+        assert_eq!(door_candidates("juniper--k3x9", &many, &many).len(), crate::limits::HOME_DOORS_MAX);
     }
 
     #[test]
