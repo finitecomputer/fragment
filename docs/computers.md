@@ -448,10 +448,22 @@ runs at once (a fresh start, or a snapshot whose sleep's hold failed), so
 no guest runs with one uncaught. A container takes 128 intercept
 entries, and one past them fails its start: a host costs 2 on each scheme
 it is caught on (IPv4 and IPv6), the platform's own on HTTP alone, each
-catalog and Vault host on HTTP and HTTPS. So a deployment's catalog is
+catalog and Vault host on HTTPS alone. So a deployment's catalog is
 held to the room the platform's hosts and a person's Vault (8 hosts)
-leave, 21 hosts: its config's check refuses one past it, naming how many
-it catches (`fragment_core::computer::egress`). HTTPS to an intercepted host is
+leave, 51 hosts: its config's check refuses one past it, naming how many
+it catches (`fragment_core::computer::egress`).
+
+Catalog and Vault hosts were caught on plain HTTP too until 2026-12-01,
+so that a call to `http://` was swapped and sent on over HTTPS, and
+FIN-812's first design (#1427) kept that, weighing HTTPS alone and
+setting it aside. It is reversed: at 4 entries a host, every catalog host
+caught by every computer, the connection rollout's 32 hosts alone took all
+128, with no room for a Vault. On HTTPS alone a host costs 2. A guest's
+SDK calls its provider over HTTPS; a plain-HTTP call to a provider's host
+now goes out uncaught, carrying its placeholder, and fails at the
+provider. No credential crosses the internet either way: a guest holds
+none, only placeholders, and the swap sends a credential over HTTPS
+alone. HTTPS to an intercepted host is
 signed by Cloudflare's containers CA, which the runtime puts at
 `/etc/cloudflare/certs/cloudflare-containers-ca.crt`: an image trusts it
 wherever its tools read trust (our Hermes image: the system bundle,
@@ -1227,8 +1239,9 @@ provider's own hosts.
   its guest's request), and the Vault takes one only where its person said
   nothing since. Until then its views list the keys it still owes. A
   sign-in begun there finishes from there.
-- **The intercept** catches the catalog's hosts on HTTPS and HTTP, sends
-  on over HTTPS, and swaps each placeholder where its row says it goes
+- **The intercept** catches the catalog's hosts on HTTPS (a plain-HTTP
+  call goes out uncaught: "Environment", above), sends on over HTTPS, and
+  swaps each placeholder where its row says it goes
   (`swap::Plan`). It refuses the request, reaching no provider, for a
   placeholder sent to a host not its provider's, in a place its row does
   not name, forged or naming an agent not on this computer now, of a

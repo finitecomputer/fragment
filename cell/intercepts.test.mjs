@@ -2,7 +2,7 @@
 // its guest first, all at once, and only then starts it, so the guest's
 // first call, made at once as it boots, is answered and never tried again.
 // Valid (that first call answered; every intercept in place at the start,
-// asked at once, the swap's hosts on both schemes), invalid (a registration
+// asked at once, the swap's hosts on HTTPS alone), invalid (a registration
 // that fails starts nothing, and fails only once its siblings have landed),
 // the fence (a start overtaken while it registered starts nothing), the
 // settle (a registration a snapshot's start finds "temporarily
@@ -82,9 +82,7 @@ test("every intercept is in place at the start itself, all asked at once", async
     `http://${API} → api`,
     `http://${MODEL} → model`,
     "http://codestorage.fragment.internal → codestorage",
-    "http://api.example.com → swap",
     "https://api.example.com → swap",
-    "http://*.example.net → swap",
     "https://*.example.net → swap",
   ];
   assert.deepEqual([...seen.asked].sort(), [...every].sort());
@@ -145,7 +143,7 @@ test("a registration the runtime refuses starts nothing, and fails only once the
   assert.equal(seen.started, 0);
   // none of the failed start's still on its way, to land after a later start's
   assert.equal(seen.inFlight, 0);
-  assert.equal(seen.caught.size, 6);
+  assert.equal(seen.caught.size, 4);
 });
 
 test("a start overtaken while it registered (a wipe's destroy, a later start) starts nothing", async () => {
@@ -155,7 +153,7 @@ test("a start overtaken while it registered (a wipe's destroy, a later start) st
   destroyed = true;
   assert.equal(await registering, false);
   assert.equal(seen.started, 0);
-  assert.equal(seen.caught.size, 7, "what it registered stays: the next start registers the same again");
+  assert.equal(seen.caught.size, 5, "what it registered stays: the next start registers the same again");
 });
 
 test("a start overtaken while it registered answers overtaken, not the failure of a registration refused meanwhile", async () => {
@@ -183,6 +181,6 @@ test("a Vault host its guest's view names, running, is registered alone: never t
   await start(c);
   seen.asked.length = 0;
   await interceptSwap(c, egress, ["api.vault.test"]);
-  assert.deepEqual(seen.asked, ["http://api.vault.test → swap", "https://api.vault.test → swap"]);
+  assert.deepEqual(seen.asked, ["https://api.vault.test → swap"]);
   assert.equal(seen.started, 1, "it starts nothing");
 });

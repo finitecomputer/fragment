@@ -16,8 +16,10 @@ pub const INTERCEPTS_MAX: usize = 128;
 /// What one host costs on one scheme: an entry over IPv4 and one over IPv6.
 pub const SCHEME_COST: usize = 2;
 /// The schemes a swap host (a catalog's or a Vault's) is caught on:
-/// HTTP and HTTPS (intercepts.mjs `swapped`).
-pub const SWAP_SCHEMES: usize = 2;
+/// HTTPS alone (intercepts.mjs `swapped`), as a provider's SDK calls it.
+/// Caught on HTTP too, a host cost twice as much, and the connection
+/// catalog outgrew the room (docs/computers.md, "Environment").
+pub const SWAP_SCHEMES: usize = 1;
 /// What one swap host costs.
 pub const HOST_COST: usize = SWAP_SCHEMES * SCHEME_COST;
 /// The platform's own hosts a start registers, each on HTTP alone
@@ -59,10 +61,10 @@ mod tests {
 
     #[test]
     fn a_catalog_fits_up_to_what_the_platform_and_a_full_vault_leave() {
-        assert_eq!(CATALOG_HOSTS_MAX, 21);
+        assert_eq!(CATALOG_HOSTS_MAX, 51);
         assert_eq!(catalog_fits(CATALOG_HOSTS_MAX), Ok(()));
         let refused = catalog_fits(CATALOG_HOSTS_MAX + 1).unwrap_err();
-        assert!(refused.contains("they catch 22 hosts") && refused.contains("room for at most 21"), "{refused}");
+        assert!(refused.contains("they catch 52 hosts") && refused.contains("room for at most 51"), "{refused}");
         // the most a start and a save then ask for is within the 128
         assert!(PLATFORM_COST + (CATALOG_HOSTS_MAX + VAULT_HOSTS_MAX) * HOST_COST <= INTERCEPTS_MAX);
     }
