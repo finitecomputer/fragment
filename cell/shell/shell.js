@@ -2106,20 +2106,84 @@ function rollPrompts() {
     dealTo(list);
   }
 }
-const promptsLede = (who) => `${who} makes an app from a message. Say who it's for and what it does: start from one of these, make it yours, then send it.`;
-// The Add window's first line names the agent its prompts ask
+const promptsLede = (who) => `Describe the app you want: who it's for and what it does. ${who} builds it in a new chat.`;
+// The Add window's first line names the agent its words and prompts ask
 // (`askedAgent`), named again as another chat opens.
 function namePromptsLede(node) {
   const asked = askedAgent();
+  // which agent it names, for the words sent from its window (`askForApp`)
+  node.dataset.agent = asked?.fragment ?? "";
   if (asked) named(node, asked.fragment, promptsLede);
   else node.textContent = promptsLede("Your agent");
   return node;
 }
+// The Add window (Paul, 2026-12-01: asking for an app of their own was not
+// obvious): their words first, sent to the agent it names as the
+// launcher's Enter sends them (launcher.js `send`), then the ways to ask
+// (`promptHand`), each put in their chat's composer to make theirs.
 function showPrompts() {
   const box = el("div", "app-prompts");
-  box.append(namePromptsLede(el("p", "app-prompts-lede")));
+  const lede = namePromptsLede(el("p", "app-prompts-lede"));
+  box.append(lede, askForm(lede));
+  box.append(el("p", "app-prompts-or", "Or start from one of these:"));
   box.append(...promptHand("app-prompt-list", "app-prompt"));
   show({ key: "prompts", title: "Ask for an app", icon: paneIcon("plus"), body: box, persist: false });
+  // a keyboard's at once; a phone's keyboard waits for a tap
+  if (!layout.narrow) box.querySelector("textarea").focus({ preventScroll: true });
+}
+// The words, Enter to send (Shift+Enter a new line), and the send; sent,
+// the field empties, so the window shown again holds nothing to send twice.
+function askForm(lede) {
+  const form = el("form", "app-ask");
+  const words = el("textarea", "app-ask-words");
+  words.rows = 2;
+  words.maxLength = 4000;
+  words.placeholder = "Describe the app you want…";
+  words.setAttribute("aria-label", "Describe the app you want");
+  words.setAttribute("enterkeyhint", "send");
+  const send = el("button", "icon-button search-send app-ask-send");
+  send.type = "submit";
+  send.disabled = true;
+  send.title = "Ask for it";
+  send.setAttribute("aria-label", "Ask for it");
+  const bead = el("span", "bead");
+  bead.append(icon("send"));
+  send.append(bead);
+  words.oninput = () => { send.disabled = !words.value.trim(); };
+  words.onkeydown = (e) => {
+    if (e.key !== "Enter" || e.shiftKey || e.isComposing) return;
+    e.preventDefault();
+    form.requestSubmit();
+  };
+  form.onsubmit = (e) => {
+    e.preventDefault();
+    const text = words.value.trim();
+    if (!text || !askForApp(text, lede)) return;
+    words.value = "";
+    send.disabled = true;
+  };
+  form.append(words, send);
+  return form;
+}
+// Their words to the agent the window names (`lede`): the window closes
+// (on a phone, the desktop's sheet too) and the chat shows. One that no
+// longer names the agent they would go to (an agent removed meanwhile) is
+// named again, and nothing is sent. Whether they were sent.
+function askForApp(text, lede) {
+  const asked = askedAgent();
+  if ((asked?.fragment ?? "") !== lede.dataset.agent) {
+    namePromptsLede(lede);
+    return false;
+  }
+  const sent = asked ? launcher.send(text, asked.identity) : "none";
+  if (sent === "none") notice("No agent yet", "Ask for an app once your agent is in your chat.");
+  if (sent !== "sent") return false;
+  viewer.close("prompts");
+  if (layout.narrow) {
+    layout.hide("right");
+    layout.hide("left");
+  }
+  return true;
 }
 // The chat a prompt goes to: the open one when it is the person's own;
 // else their agent's newest, or a new chat with it (`newChat`).
