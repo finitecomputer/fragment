@@ -180,7 +180,7 @@ impl FragmentCell {
     /// channel, meanwhile is sent nothing. Asked before each delivery, at
     /// the drain (`record_delivery`) and before each queued send and retry
     /// (`deliverable`).
-    async fn sub_may_read(&self, sub: i64, incarnation: &str) -> CellResult<bool> {
+    pub(crate) async fn sub_may_read(&self, sub: i64, incarnation: &str) -> CellResult<bool> {
         let Some(first) = self.sub_of(sub, incarnation)? else { return Ok(false) };
         let read = || match self.sub_of(sub, incarnation)? {
             Some(now) if now == first => self.subscriber_read(&first.0, &first.1),

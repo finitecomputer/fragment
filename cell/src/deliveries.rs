@@ -81,10 +81,11 @@ struct PendingPush {
 const WAKE_PREFIX: &str = "computer:";
 
 /// The wake of `computer` that outbox row `id` holds, for record `seq` of
-/// `channel`, posted at `at` (ms).
+/// `channel`, posted at `at` (ms), by subscription `sub`.
 struct Wake {
     id: i64,
     attempts: i64,
+    sub: i64,
     computer: String,
     channel: String,
     seq: i64,
@@ -94,6 +95,8 @@ struct Wake {
 /// How a wake went.
 enum Woken {
     Up,
+    /// Not sent: its subscriber may not read the channel now.
+    Withheld,
     /// For good: it won't wake, its owner cannot pay, or it is gone.
     Refused(String),
     /// For now: the outbox tries it again.
@@ -214,7 +217,7 @@ impl FragmentCell {
                 Pending::Record { sub, channel, seq } => match self.record_delivery(sub, &channel, seq, &fragment, &incarnation).await {
                     Ok(Some(d)) if d.url.starts_with(WAKE_PREFIX) => {
                         let at = self.record_at(&channel, seq);
-                        wakes.push(Wake { id, attempts, computer: d.url, channel, seq, at })
+                        wakes.push(Wake { id, attempts, sub, computer: d.url, channel, seq, at })
                     }
                     Ok(Some(d)) => singles.push((id, attempts, d)),
                     Ok(None) => self.outbox_done(id),
@@ -225,7 +228,7 @@ impl FragmentCell {
         }
         // the wakes go out beside the queue's sends, each on its own: a
         // computer that takes its time starting holds up nothing else
-        let woken = futures_util::future::join_all(wakes.iter().map(|w| self.wake(w, &fragment)));
+        let woken = futures_util::future::join_all(wakes.iter().map(|w| self.wake(w, &fragment, &incarnation)));
         let sent = async {
             let mut chunks = singles.chunks(QUEUE_BATCH);
             for chunk in chunks.by_ref() {
@@ -253,6 +256,7 @@ impl FragmentCell {
                     self.outbox_done(w.id);
                     drained.woken += 1;
                 }
+                Woken::Withheld => self.outbox_done(w.id),
                 Woken::Refused(why) => {
                     self.outbox_done(w.id);
                     self.event("delivery.failed", &format!("a computer's wake: {why}"), json!({ "kind": DeliveryKind::Record.as_str(), "status": 0 }));
@@ -270,16 +274,24 @@ impl FragmentCell {
     /// `channel` (its guest reads the record itself), with when the record
     /// was posted (whether its guest has taken it up yet: docs/computers.md,
     /// Lifecycle), and says how it went in one line.
-    async fn wake(&self, w: &Wake, fragment: &str) -> Woken {
+    async fn wake(&self, w: &Wake, fragment: &str, incarnation: &str) -> Woken {
         let laps = js::Laps::start();
-        let woken = match crate::computer::ask(&self.env, &w.computer, "computer/wake", &json!({ "why": "record", "at": w.at })).await {
-            Ok(_) => Woken::Up,
-            // one that won't wake, or whose owner cannot pay, is not worth retrying
-            Err(e) if matches!(e.code, ErrorCode::WontWake | ErrorCode::BudgetUsedUp | ErrorCode::NotFound) => Woken::Refused(e.message),
+        // asked again as it goes: the drain's other rows awaited since it
+        // was decided, and a wake starts a computer its owner pays for
+        // (FIN-656); a check that fails is tried again
+        let woken = match self.sub_may_read(w.sub, incarnation).await {
+            Ok(true) => match crate::computer::ask(&self.env, &w.computer, "computer/wake", &json!({ "why": "record", "at": w.at })).await {
+                Ok(_) => Woken::Up,
+                // one that won't wake, or whose owner cannot pay, is not worth retrying
+                Err(e) if matches!(e.code, ErrorCode::WontWake | ErrorCode::BudgetUsedUp | ErrorCode::NotFound) => Woken::Refused(e.message),
+                Err(e) => Woken::Later(e.message),
+            },
+            Ok(false) => Woken::Withheld,
             Err(e) => Woken::Later(e.message),
         };
         let (outcome, why) = match &woken {
             Woken::Up => ("up", None),
+            Woken::Withheld => ("withheld", None),
             Woken::Refused(why) => ("refused", Some(why)),
             Woken::Later(why) => ("later", Some(why)),
         };
