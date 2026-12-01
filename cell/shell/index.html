@@ -112,8 +112,20 @@
       <div class="stack" id="stack"></div>
       <!-- an empty desktop: what lands here, and a few real requests (shell.js renderDesktopEmpty) -->
       <div class="desktop-empty" id="desktop-empty" hidden></div>
-      <div class="desktop-dock" aria-label="App dock">
-        <nav id="apps" aria-label="Apps"></nav>
+      <!-- the dock: the person's apps, a row each with its settings, and a
+           search of them by name, always at its foot; with windows open,
+           the list shows over them while searching (shell.js renderApps) -->
+      <div class="desktop-dock" id="desktop-dock">
+        <div class="dock-list">
+          <!-- a search that found no app says so above Add, the list's last row -->
+          <p class="dock-none" id="apps-none" role="status"></p>
+          <nav id="apps" aria-label="Apps"></nav>
+        </div>
+        <form class="dock-find" id="apps-find-form" role="search">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input id="apps-find" type="search" placeholder="Search apps" aria-label="Search apps" aria-controls="apps" autocomplete="off" spellcheck="false" enterkeyhint="go">
+          <button class="icon-button dock-find-clear" id="apps-find-clear" type="button" aria-label="Clear search" title="Clear search" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg></button>
+        </form>
       </div>
     </section>
   </div>
