@@ -10936,8 +10936,11 @@ fn app_prompts_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, sessio
     );
     click_chat(b, page, &open)?;
     anyhow::ensure!(b.until(page, &format!("location.pathname === '/' && [...document.querySelectorAll('#frames iframe')].find((f) => !f.hidden)?.dataset.fragment === {}", js(&open)), wait), "{open} open again");
-    let gone = shell(api, session, "DELETE", &format!("/api/f/{asked}"), None, &[])?;
-    anyhow::ensure!(gone.status < 300, "the asked chat deleted: {}", gone.status);
+    // only a chat this check made: never the open one the checks after use
+    if moved && !asked.is_empty() && asked != open {
+        let gone = shell(api, session, "DELETE", &format!("/api/f/{asked}"), None, &[])?;
+        anyhow::ensure!(gone.status < 300, "the asked chat deleted: {}", gone.status);
+    }
     Ok(open)
 }
 
