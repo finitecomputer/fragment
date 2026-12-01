@@ -79,19 +79,6 @@ impl CellError {
         self.answered(public_error::public_message(self.code, &self.message, reference))
     }
 
-    /// The message as an app's code, or a client on a socket, reads it,
-    /// where no request's edge says it (a job's step the Workflow retries,
-    /// a live socket's refusal): `public_response`'s words, the platform's
-    /// own failure's whole message logged under a reference of its own.
-    pub fn public_message(&self) -> String {
-        if public_error::redacted(self.code).is_none() {
-            return self.message.clone();
-        }
-        let reference = crate::js::random_hex::<8>();
-        logged(self.code, &self.message, &reference);
-        public_error::public_message(self.code, &self.message, &reference)
-    }
-
     fn answered(&self, message: String) -> worker::Result<Response> {
         let body = ErrorBody { error: self.code, message, reason: self.reason, retry_after_ms: self.retry_after_ms };
         let mut resp = Response::from_json(&body)?.with_status(self.code.status());

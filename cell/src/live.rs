@@ -578,10 +578,7 @@ impl FragmentCell {
             Ok(LiveIn::Subscribe(sub)) => match self.catch_up_handed(&st.principal, &sub).await {
                 Ok(()) => self.live_frame(ws, st, LiveIn::Subscribe(sub)),
                 Err(e) => {
-                    // said as the edge says it (the platform's own failure,
-                    // a reference), within a close frame's reason
-                    let why = e.public_message();
-                    let _ = ws.close(Some(ROLE_CHANGED), Some(&why[..why.floor_char_boundary(CLOSE_REASON_MAX_BYTES)]));
+                    let _ = ws.close(Some(ROLE_CHANGED), Some(&e.message));
                     return;
                 }
             },
@@ -589,7 +586,7 @@ impl FragmentCell {
             Err(e) => Err(CellError::invalid(format!("a live frame: {e}"))),
         };
         if let Err(e) = answered {
-            send(ws, &LiveOut::Error { message: e.public_message() });
+            send(ws, &LiveOut::Error { message: e.message });
         }
     }
 

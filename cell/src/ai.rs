@@ -85,7 +85,7 @@ fn ledger_fail(e: LedgerError) -> StepFail {
 }
 
 fn retry(e: CellError) -> StepFail {
-    StepFail::Retry(e.public_message())
+    StepFail::Retry(e.message)
 }
 
 /// A paid step's place on its payer's ledger.
