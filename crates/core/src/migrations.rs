@@ -41,6 +41,27 @@ pub const OPEN_MS: i64 = 2 * HOUR_MS;
 pub const ROUTINES_MAX: u32 = 2;
 /// The new agent says it is done within this of its stage being written.
 pub const DONE_MS: i64 = DAY_MS;
+/// An opened import whose stage its agent has not read for this gets its
+/// routine again (FIN-868: its agent may have replied before its copy
+/// ended, or its copy stopped, and nothing else would bring it back). A
+/// copy reads the stage as it goes, by ranges of a file at most (seconds
+/// to minutes each), so this is quiet, not a long file; a routine read
+/// while a step of the last still runs goes on from `progress.md`, and
+/// every step is safe to run twice (`import-agent-home`). At most
+/// `DONE_MS / QUIET_MS` an import.
+pub const QUIET_MS: i64 = HOUR_MS;
+/// A stage's reads mark its move at most this often (a write each), and
+/// each mark holds its agent's computer awake as a record does (the cell's
+/// egress: docs/migrations.md, "Kept awake while it imports").
+pub const HEARD_EVERY_MS: i64 = MINUTE_MS;
+/// `Move::quiet_at` over a `moves` row, for the moves `QUIET_WHERE` takes,
+/// its one `?` `QUIET_MS`: the cell's supervisor finds quiet imports by
+/// it, and its alarm wakes at the soonest. Not stored: `deadline_ms` keeps
+/// the meaning the release before gave it, so a rollback reads every row
+/// as it did, and only loses the asking again.
+pub const QUIET_AT_SQL: &str = "MAX(COALESCE(progress_ms, routine_ms, since_ms), COALESCE(routine_ms, progress_ms, since_ms)) + ?";
+/// The moves `QUIET_AT_SQL` is for: opened imports.
+pub const QUIET_WHERE: &str = "state = 'importing' AND opened = 1";
 /// The mover says it retired the old agent within this.
 pub const RETIRE_MS: i64 = DAY_MS;
 /// A phase 1 stage is kept this long after it is written, done or not
@@ -117,7 +138,8 @@ pub struct Move {
     /// When it entered its state.
     pub since_ms: i64,
     /// Staging: the mover's last word (stopped or progress). Archiving's
-    /// retirement: when its stage was written.
+    /// retirement: when its stage was written. Importing: when its agent
+    /// last read its stage (`heard`), within `HEARD_EVERY_MS`.
     pub progress_ms: Option<i64>,
     /// When its attempt's stage was written, until it is swept.
     pub staged_ms: Option<i64>,
@@ -387,6 +409,18 @@ impl Move {
         self.stage().map(|stage| format!("migration:{stage}:{}.{}", self.generation, self.routines))
     }
 
+    /// The last word of its import: its routine, or its agent's read of
+    /// its stage since.
+    fn heard_ms(&self) -> i64 {
+        self.progress_ms.max(self.routine_ms).unwrap_or(self.since_ms)
+    }
+
+    /// An opened import: when it is quiet, `QUIET_MS` after its last word,
+    /// and asked again (`tick`); its `deadline` stays its day's end.
+    pub fn quiet_at(&self) -> Option<i64> {
+        (self.state == MoveState::Importing && self.opened).then(|| self.heard_ms() + QUIET_MS)
+    }
+
     /// Whether its person may still be asked (or the cutoff take it).
     pub fn unasked(&self) -> bool {
         matches!(self.state, MoveState::Listed | MoveState::Open | MoveState::Later | MoveState::Never)
@@ -511,6 +545,13 @@ impl Move {
             ..self.clone()
         };
         let stage = to.stage().expect("an import is of an attempt");
+        Step { to, effects: vec![Effect::Routine { agent, stage }] }
+    }
+
+    /// Its import's routine once more, under a key of its own.
+    fn routine_again(&self, now: i64) -> Step {
+        let to = Move { routine_ms: Some(now), routines: self.routines + 1, ..self.clone() };
+        let (agent, stage) = (to.agent.clone().expect("an import has its agent"), to.stage().expect("an import is of an attempt"));
         Step { to, effects: vec![Effect::Routine { agent, stage }] }
     }
 
@@ -819,6 +860,17 @@ pub fn open(m: &Move, agent: &str, stage: &str) -> Outcome {
     }
 }
 
+/// The agent read its stage (`readable`): its import's last word, kept at
+/// most every `HEARD_EVERY_MS`, so a quiet import is asked again from
+/// there (`tick`).
+pub fn heard(m: &Move, agent: &str, stage: &str, now: i64) -> Outcome {
+    readable(m, agent, stage)?;
+    match m.progress_ms.is_some_and(|at| now < at + HEARD_EVERY_MS) {
+        true => Ok(None),
+        false => step(Move { progress_ms: Some(now), ..m.clone() }),
+    }
+}
+
 /// The agent says its import ended. It is harmless either way: its reads
 /// end, its stage is kept to its keep, and nothing is asked of the mover.
 /// Well, its move is `retiring` with no command, the old agent stopped
@@ -839,11 +891,12 @@ pub fn done(m: &Move, agent: &str, stage: &str, d: &StageDone, now: i64) -> Outc
 
 // ---- the supervisor
 
-/// Its deadline passed (`deadline` at or before `now`): what happens then.
-/// `None` when nothing is due.
+/// Its deadline passed (`deadline` at or before `now`), or an opened
+/// import went quiet (`quiet_at`): what happens then. `None` when nothing
+/// is due.
 pub fn tick(m: &Move, now: i64) -> Option<Step> {
     let due = m.deadline().is_some_and(|d| d <= now);
-    if !due {
+    if !due && m.quiet_at().is_none_or(|q| q > now) {
         return None;
     }
     // a stage past its keep goes first, whatever the state
@@ -857,12 +910,10 @@ pub fn tick(m: &Move, now: i64) -> Option<Step> {
         MoveState::Later => m.moved(MoveState::Open, now),
         MoveState::Asked => m.held(HeldReason::MoverDown, now),
         MoveState::Staging => return Some(m.stage_again_or_hold(HeldReason::StageFailed, now)),
-        MoveState::Importing if !m.opened && m.routines < ROUTINES_MAX => {
-            let to = Move { routine_ms: Some(now), routines: m.routines + 1, ..m.clone() };
-            let (agent, stage) = (to.agent.clone().expect("an import has its agent"), to.stage().expect("an import is of an attempt"));
-            return Some(Step { to, effects: vec![Effect::Routine { agent, stage }] });
-        }
+        MoveState::Importing if !m.opened && m.routines < ROUTINES_MAX => return Some(m.routine_again(now)),
         MoveState::Importing if !m.opened => m.held(HeldReason::NotOpened, now),
+        // opened, and quiet within its day (FIN-868)
+        MoveState::Importing if !due => return Some(m.routine_again(now)),
         MoveState::Importing => m.held(HeldReason::ImportTimedOut, now),
         MoveState::Retiring => m.held(HeldReason::RetireTimedOut, now),
         MoveState::Archiving => match &m.command {
@@ -1328,9 +1379,88 @@ mod tests {
         let o = to(open(&i, AGENT, "prj_1.p1.1"));
         assert!(o.opened);
         assert_eq!(open(&o, AGENT, "prj_1.p1.1"), Ok(None), "replay");
-        assert_eq!(o.deadline(), Some(T0 + 10 + DONE_MS), "opened: done within a day of its stage");
+        assert_eq!((o.deadline(), o.quiet_at()), (Some(T0 + 10 + DONE_MS), Some(T0 + 10 + QUIET_MS)), "opened: done within a day of its stage, read within the hour of its routine");
         let held = tick(&restarted(&o), T0 + 10 + DONE_MS).expect("due").to;
         assert_eq!(held.reason, Some(HeldReason::ImportTimedOut));
+    }
+
+    /// Goal (FIN-868): an opened import that goes quiet (its agent replied
+    /// before its copy ended, or the copy stopped) is asked again with no
+    /// one's nudge: its routine once more, under a new key, an hour after
+    /// the stage was last read, each hour it stays quiet, within its day;
+    /// then held as before. Its reads put that off, marked a minute apart
+    /// at most. Restart: stored and read back, the same. Invalid: another
+    /// agent's read marks nothing.
+    #[test]
+    fn a_quiet_import_gets_its_routine_again() {
+        let stage = "prj_1.p1.1";
+        let o = to(open(&importing(), AGENT, stage));
+        assert_eq!(o.quiet_at(), Some(T0 + 10 + QUIET_MS), "unread: an hour from its routine");
+        // its copy reads as it goes: a minute apart at most, each a write
+        let first = to(heard(&o, AGENT, stage, T0 + 20));
+        assert_eq!(heard(&first, AGENT, stage, T0 + 20 + HEARD_EVERY_MS - 1), Ok(None), "within the minute: nothing to write");
+        assert_eq!(heard(&o, "npub1other", stage, T0 + 30 * MINUTE_MS), Err(Refused::NotYours));
+        let read = to(heard(&restarted(&first), AGENT, stage, T0 + 30 * MINUTE_MS));
+        assert_eq!(read.quiet_at(), Some(T0 + 30 * MINUTE_MS + QUIET_MS), "an hour from its last read");
+        assert_eq!(read.deadline(), Some(T0 + 10 + DONE_MS), "its deadline the release before's: a rollback reads it as it did");
+        assert_eq!(tick(&read, T0 + 20 + QUIET_MS), None, "not quiet an hour yet");
+        // quiet an hour: its routine again
+        let at = T0 + 30 * MINUTE_MS + QUIET_MS;
+        let again = tick(&restarted(&read), at).expect("quiet for an hour: due");
+        assert_eq!(again.effects, vec![Effect::Routine { agent: AGENT.into(), stage: stage.into() }]);
+        assert_eq!((again.to.state, again.to.routines, again.to.routine_ms), (MoveState::Importing, 2, Some(at)));
+        assert_ne!(again.to.routine_key(), read.routine_key(), "a key of its own: the agent's fragment appends it");
+        assert_eq!((again.to.quiet_at(), again.to.deadline()), (Some(at + QUIET_MS), read.deadline()), "quiet again an hour on; its deadline as it was");
+        // still quiet: once each hour, within its day
+        let next = |m: &Move| m.quiet_at().into_iter().chain(m.deadline()).min().expect("importing");
+        let mut m = again.to;
+        while let Some(s) = tick(&m, next(&m)) {
+            if s.to.state != MoveState::Importing {
+                assert_eq!((s.to.state, s.to.reason, s.to.held_from), (MoveState::Held, Some(HeldReason::ImportTimedOut), Some(MoveState::Importing)));
+                assert_eq!(m.deadline(), Some(T0 + 10 + DONE_MS), "held at its day's end");
+                break;
+            }
+            assert_eq!(s.to.routine_ms.map(|r| r - m.routine_ms.unwrap()), Some(QUIET_MS), "an hour apart");
+            m = restarted(&s.to);
+        }
+        assert_eq!(m.routines, 24, "at most a routine an hour of its day");
+        // a done ends it: nothing is asked again
+        let d = to(done(&read, AGENT, stage, &ok(), at - 1));
+        assert_eq!((d.quiet_at(), tick(&d, at)), (None, None));
+    }
+
+    /// Goal (FIN-868): the cell finds quiet imports, and arms its alarm, by
+    /// `QUIET_AT_SQL` over `QUIET_WHERE`, so it must say what `quiet_at`
+    /// says of every row, or a row would be due that `tick` never moves
+    /// (an alarm at once, over and over). Method: moves in each shape, as
+    /// the object stores them, in its schema; the SQL against each.
+    #[test]
+    fn the_quiet_sql_says_what_quiet_at_says() {
+        use crate::migrate::{host::Lite, migrate, Db, MIGRATIONS};
+        let db = Lite::new();
+        db.transaction(|db| migrate(db, &MIGRATIONS, 1)).expect("its schema");
+        let stage = "prj_1.p1.1";
+        let opened = to(open(&importing(), AGENT, stage));
+        let read = to(heard(&opened, AGENT, stage, T0 + 30 * MINUTE_MS));
+        let again = tick(&read, T0 + 30 * MINUTE_MS + QUIET_MS).expect("quiet").to;
+        let older = Move { progress_ms: Some(T0 + 1), ..opened.clone() };
+        let shapes = [("unopened", importing()), ("opened", opened.clone()), ("read", read), ("again", again), ("older", older), ("done", to(done(&opened, AGENT, stage, &ok(), T0 + 40))), ("staging", staging())];
+        for (n, (name, m)) in shapes.iter().enumerate() {
+            let cols = COLUMNS.join(", ");
+            let vals: Vec<String> = m.values().into_iter().map(|c| match c {
+                Col::Null => "NULL".into(),
+                Col::Int(i) => i.to_string(),
+                Col::Text(t) => format!("'{t}'"),
+            }).collect();
+            db.exec(&format!("INSERT INTO moves ({cols}, offer) VALUES ({}, '{{}}'); UPDATE moves SET old = '{name}' WHERE old = 'prj_1';", vals.join(", "))).unwrap_or_else(|e| panic!("{name} {n}: {e}"));
+        }
+        let sql = format!("SELECT old, CASE WHEN {QUIET_WHERE} THEN {} END AS quiet FROM moves", QUIET_AT_SQL.replace('?', &QUIET_MS.to_string()));
+        let got: Vec<(String, Option<i64>)> = db.rows(&sql).expect("read").iter().map(|r| (r["old"].as_str().unwrap_or_default().to_string(), r["quiet"].as_i64())).collect();
+        for (name, m) in &shapes {
+            let row = got.iter().find(|(o, _)| o == name).unwrap_or_else(|| panic!("{name} stored"));
+            assert_eq!(row.1, m.quiet_at(), "{name}: the SQL says what quiet_at says");
+        }
+        assert!(got.iter().filter(|(_, q)| q.is_some()).count() == 4, "the opened imports alone: {got:?}");
     }
 
     /// Goal (FIN-463, after the first real move): `done` is harmless. A

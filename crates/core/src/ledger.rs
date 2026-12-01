@@ -74,7 +74,7 @@ mod sim;
 mod tests;
 
 const HOUR_MS: i64 = 3_600_000;
-const DAY_MS: i64 = 24 * HOUR_MS;
+pub const DAY_MS: i64 = 24 * HOUR_MS;
 
 /// A seat's included credit each month, and the always-on seat's
 /// (decision 25).
@@ -135,6 +135,13 @@ impl Month {
     /// `YYYY-MM`, for people.
     pub fn label(self) -> String {
         format!("{:04}-{:02}", 1970 + self.0 / 12, self.0 % 12 + 1)
+    }
+
+    /// Its days, each counted from 1970-01-01 (UTC): the first to the
+    /// next month's first.
+    pub fn days(self) -> std::ops::Range<i64> {
+        let first = |m: Month| crate::session::days_from_civil(1970 + i64::from(m.0 / 12), m.0 % 12 + 1, 1);
+        first(self)..first(Month(self.0 + 1))
     }
 
     /// The month `label` (`YYYY-MM`, `label`'s inverse) names.

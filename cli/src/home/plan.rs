@@ -167,7 +167,9 @@ pub fn plan(src: &Source, layout: &Layout, cap_bytes: u64, cap_files: usize, upl
             Some(Why::Ignored)
         } else if e.size > file_max {
             Some(Why::TooLarge)
-        } else if !fragment_proto::valid_repo_path(&format!("{PREFIX}/{rel}")) {
+        } else if !fragment_core::codestorage::git_takes(&format!("{PREFIX}/{rel}")) {
+            // past a repo path, or a path git refuses (a worktree's `.git`
+            // file, FIN-863): left for storage, which keeps it elsewhere
             Some(Why::Name)
         } else {
             None
@@ -434,6 +436,10 @@ mod tests {
             ("work/py/keep.log", 10, 1),
             ("work/py/main.py", 10, 1),
             ("work/server.pem", 5, 1),
+            // a worktree's `.git` file, and a folder Windows reads as `.git`:
+            // paths git refuses (FIN-863)
+            ("work/wt/.git", 10, 1),
+            ("work/m/GIT~1/x.txt", 10, 1),
         ]);
         std::fs::write(t.0.join("work/py/.gitignore"), "*.log\n!keep.log\n").unwrap();
         let src = Source::open(&t.0).unwrap();
@@ -448,11 +454,13 @@ mod tests {
             ("app/node_modules/", 2, Why::Dependencies),
             ("models/llama.gguf", 1, Why::Never),
             ("backup.zip", 1, Why::Never),
+            ("m/GIT~1/x.txt", 1, Why::Name),
             ("py/out.log", 1, Why::Ignored),
+            ("wt/.git", 1, Why::Name),
             ("server.pem", 1, Why::Secret),
         ]);
         let c = p.counted(GIB, 100);
-        assert_eq!((c.left.files, c.left_by_why[&Why::Dependencies].bytes), (8, 100));
+        assert_eq!((c.left.files, c.left_by_why[&Why::Dependencies].bytes), (10, 100));
         assert_eq!(c.brought.by_kind[&Kind::Document].files, 1);
     }
 }
