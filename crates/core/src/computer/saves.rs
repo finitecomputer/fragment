@@ -616,6 +616,21 @@ impl Saves {
         lost
     }
 
+    /// Lets go of every save taken at or before `at_ms`, set aside or not:
+    /// those of a computer that moved onto a disk then (docs/computers.md,
+    /// "A move onto a disk"), once they were kept `moving::SAVES_KEPT_MS`.
+    /// Its snapshot goes with the save it cached. Answers what that pushed
+    /// out unforgotten (`let_go`).
+    pub fn let_go_taken_by(&mut self, at_ms: i64) -> Vec<Value> {
+        let (old, kept): (Vec<Save>, Vec<Save>) = std::mem::take(&mut self.saves).into_iter().partition(|s| s.at_ms <= at_ms);
+        let (old_aside, kept_aside): (Vec<Save>, Vec<Save>) = std::mem::take(&mut self.aside).into_iter().partition(|s| s.at_ms <= at_ms);
+        (self.saves, self.aside) = (kept, kept_aside);
+        if self.snapshot.as_ref().is_some_and(|s| self.saves.first().is_none_or(|c| c.id != s.save)) {
+            self.snapshot = None;
+        }
+        self.let_go(old.into_iter().chain(old_aside).flat_map(|s| s.records).collect())
+    }
+
     /// An operator's choice of save `number` for its next start (docs/api.md,
     /// Operators; docs/computers.md, "Saves and what a wake restores"),
     /// made while no container runs: each save newer than it is set aside
@@ -866,6 +881,32 @@ mod tests {
     use super::*;
     use crate::computer::testing::{bare, rec, Computer, IMAGE, T};
     use crate::computer::*;
+
+    /// Goal (FIN-851): a week after a computer moved onto a disk, every
+    /// save taken by then goes, set aside or not, its records deleted, and
+    /// its snapshot with them; a save taken since (its owner's export's)
+    /// stays. Again, nothing more.
+    #[test]
+    fn a_moved_computers_old_saves_go_and_newer_stay() {
+        let mut s = Saves::default();
+        for (i, id) in ["a", "b", "c"].iter().enumerate() {
+            s.saved(i as u64 + 1, rec(id), 1, T + i as i64 * 1_000, true);
+        }
+        s.choose(2, T + 5_000).expect("b chosen, c set aside");
+        assert!(s.snapshotted("b", "snap-b", IMAGE));
+        assert_eq!((s.all().len(), s.aside().len()), (2, 1));
+        let moved = T + 10_000;
+        let lost = s.let_go_taken_by(moved);
+        assert!(lost.is_empty(), "nothing past its bound");
+        assert!(s.every_save().is_empty(), "every save taken by its move goes, set aside or not");
+        assert!(!s.has_snapshot(), "the snapshot went with its save");
+        let mut ids: Vec<&str> = s.forgetting().iter().filter_map(|r| r["id"].as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, ["a", "b", "c"], "each record deleted");
+        s.saved(9, rec("export"), 1, moved + 60_000, true);
+        assert!(s.let_go_taken_by(moved).is_empty());
+        assert_eq!(s.every_save().iter().map(|v| v.id.as_str()).collect::<Vec<_>>(), ["export"], "a save taken since (its export's) stays");
+    }
 
     // Goal (docs/computers.md, "A disk"): a disk's start restores nothing
     // and goes back by nothing it shipped: after a crash its start names

@@ -427,6 +427,13 @@ COPY --chmod=755 <<'EOF' /usr/local/bin/computer-check
 # The platform runs this after a restore, before the gate (docs/computers.md).
 exec /opt/fragment/bin/hermes-boot check-restore
 EOF
+# A move onto a disk's steps (docs/computers.md, "A move onto a disk"),
+# which the platform runs at a sleep: the bridge's (moving.rs), with the
+# last hold's database copies put where `check-restore` puts them back.
+COPY --chmod=755 <<'EOF' /usr/local/bin/computer-move
+#!/bin/sh
+exec /opt/fragment/bin/hermes-boot move "$@"
+EOF
 COPY --from=cli /out/fragment /usr/local/bin/fragment
 # Hermes' own CLI, by name, in an agent's terminal (`hermes --version`,
 # `hermes config`). Hermes runs its commands from a login shell (`bash -l`,

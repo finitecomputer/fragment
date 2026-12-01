@@ -6,6 +6,9 @@
 //!                          every agent that names no other runtime), and
 //!                          its screens on BRIDGE_SCREEN_LISTEN
 //! fragment-bridge version
+//! fragment-bridge move copy|check --ms <bound>
+//!                          a move onto a disk's steps (moving.rs), the
+//!                          stub's `computer-move`
 //! ```
 //!
 //! Its settings are environment variables (docs/bridge.md, "Settings");
@@ -223,6 +226,8 @@ async fn main() {
         "version" => {
             println!("fragment-bridge {}", env!("CARGO_PKG_VERSION"));
         }
+        // the stub copies no database under its hold: nothing held to put
+        "move" => fragment_bridge::moving::main(&std::env::args().skip(2).collect::<Vec<_>>(), &[], &[]),
         "run" => {
             // the stub's PID 1 owns its disk (fragment_bridge::disk); an image
             // whose boot does (Hermes') runs its bridge without
@@ -273,6 +278,6 @@ async fn main() {
                 }
             }
         }
-        other => fail(&format!("{other:?}: run or version")),
+        other => fail(&format!("{other:?}: run, version or move")),
     }
 }

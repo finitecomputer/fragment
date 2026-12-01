@@ -272,6 +272,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "ignore",
  "k256",
  "libc",
  "qrcode",
@@ -283,6 +284,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite",
  "unicode-properties",
+ "walkdir",
  "webpki-roots",
 ]
 
