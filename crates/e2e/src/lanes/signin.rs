@@ -106,14 +106,17 @@ pub(super) fn site_cookie(api: &Api, session: &str, name: &str) -> Result<String
 
 /// The yes to "Continue to <name>?", posted from `origin` with the page's
 /// form token (made for `session`'s own cookie, as its page would hold it,
-/// long enough ago that its button has armed).
+/// long enough ago that its button has armed) and the life the page asked
+/// about, read from the page.
 pub(super) fn consent(api: &Api, session: &str, name: &str, origin: &str) -> Result<Reply> {
     let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as i64;
     let token = form::issue(session, &format!("consent:{name}"), now_ms - form::DELAY_MS - 50);
+    let page = with_session(api, "GET", &format!("/auth/fragment?name={name}&return=/"), session)?;
+    let life = page.text.split_once("name=\"life\" value=\"").and_then(|(_, rest)| rest.split('"').next()).unwrap_or("").to_string();
     api.call(Call {
         method: "POST",
         url: format!("{}/auth/fragment?name={name}&return=/", api.base),
-        body: Some(format!("form={}", url_enc(&token)).into_bytes()),
+        body: Some(format!("form={}&life={}", url_enc(&token), url_enc(&life)).into_bytes()),
         content_type: Some("application/x-www-form-urlencoded"),
         cookie: Some(format!("fragment_session={session}")),
         extra: vec![("origin", origin.to_string())],

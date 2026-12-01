@@ -741,8 +741,10 @@ only for the life that knew the person, and a delete forgets only its own
 life's rows, never a newer one's. A name made again knows no one an
 earlier life knew until they sign in again, or say yes again: the yes
 page names the life it asked about, and a yes to it once the name was
-made again is refused (409); a site request whose session the registry
-answered as the name's life changed is nobody.
+made again is refused (409), as is one naming none (400: a page from
+before pages named it); a site or frame request whose session the
+registry answered in another life of the name is nobody's there. The
+iPhone app's yes names no life yet (docs/technical-debt-ledger.md).
 
 ### Opening a fragment by its URL (docs/cloudflare-v1.md, R4)
 

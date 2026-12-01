@@ -1247,6 +1247,12 @@ impl FragmentCell {
                 return Err(CellError::new(ErrorCode::NotFound, "the app at this address has ended"));
             }
         }
+        // an identity the router resolved in another life of the name (one
+        // made again since) is nobody's here (FIN-678)
+        let signed = match req.headers().get(crate::registry::calls::SITE_LIFE_HEADER)? {
+            Some(answered) if answered != self.meta(MetaKey::SiteLife)?.unwrap_or_else(|| "0".into()) => None,
+            _ => signed,
+        };
         let caller = Caller { signed: self.as_whom(signed)?, unresolved: credential, url, site: path.starts_with("/serve/") };
         // every request the router hands a fragment is its owner's to pay for
         self.count_request().await;
@@ -1740,18 +1746,35 @@ impl FragmentCell {
         // this life, which its end then clears, and never writes its pins,
         // tree or code into the next; asked again under the lock, which
         // another end may have taken first
-        let (name, ended, site_life) = {
+        let (name, ended, site_life, life_key) = {
             let _held = self.plane.lock().await;
             let name = self.name()?;
             self.require(caller, false, Role::Owner)?;
             let site_life = self.meta(MetaKey::SiteLife)?.and_then(|l| l.parse::<u64>().ok());
-            (name, self.end_life()?, site_life)
+            let life_key = self.life_key()?;
+            (name, self.end_life()?, site_life, life_key)
         };
         self.tell_ended(Some(&ended.owner)).await;
         self.forget_invites(&name).await;
         self.forget_signins(&name, site_life).await;
+        self.forget_grants(&ended.owner, &name, &life_key).await;
         self.schedule().await?;
         json_response(&json!({ "ok": true, "deleted": name }))
+    }
+
+    /// The ended life's grants in its owner's Vault (FIN-678): any to its
+    /// name from before lives were kept become this life's (vault.rs
+    /// `ended`), so the name made again binds none. An owner who is no
+    /// person has no Vault. Best effort, as the invites' forget: a Vault
+    /// that does not hear it leaves such a grant for the next life of the
+    /// name to bind, as master's release would have given it.
+    async fn forget_grants(&self, owner: &str, name: &str, life: &str) {
+        if !npub::is_identity(owner) {
+            return;
+        }
+        if let Err(e) = crate::vault::ended(&self.env, owner, name, life).await {
+            console_error!("{name}: its ended life's Vault grants were not marked ({:?}): {}", e.code, e.message);
+        }
     }
 
     /// The ended life's site sessions, their redemptions and its people's

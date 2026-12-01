@@ -454,11 +454,12 @@ pub async fn platform(mut req: Request, env: &Env, ctx: &Context, cfg: &Config, 
                     Err(page) => return Ok(page),
                 };
                 // the life the page asked about: a yes to it holds only while
-                // it is still the name's (`site_signin::still_its_life`)
-                let life = match fields.get("life") {
-                    Some(l) => Some(l.parse::<u64>().map_err(|_| CellError::invalid("the page's life is a count"))?),
-                    None => None,
+                // it is still the name's (`site_signin::still_its_life`); a
+                // page naming none (one shown before pages named it) asks again
+                let Some(life) = fields.get("life").and_then(|l| l.parse::<u64>().ok()) else {
+                    return share::sheet_page(400, "Not signed in", "<p>This page is out of date: open the app again to continue.</p>", false);
                 };
+                let life = Some(life);
                 let given = calls::Mint { token: Some(session), key: None, fragment: name.clone(), return_to: back, consent: Consent::Given, embedder: None, invite_first: false, life };
                 let minted = ask_registry(env, &given).await?;
                 Ok(to_signin(env, cfg, url, &name, minted.redeem.as_deref().ok_or_else(|| CellError::host("a given mint answered no redemption"))?).await?.with_status(303))

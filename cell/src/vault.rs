@@ -149,6 +149,11 @@ impl Grant {
 #[derive(Serialize, Deserialize)]
 struct LendAsk(String, String, String, String);
 
+/// `vault/ended`'s body: a fragment's name, and the life of it that ended
+/// (its key). A tuple on the wire.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Ended(pub String, pub String);
+
 /// `vault/lent`'s answer: the value, and the hosts its person set it
 /// toward (the app checks its fetch against them as against its own
 /// secret's). A tuple on the wire.
@@ -284,6 +289,13 @@ pub(crate) async fn signed_in(env: &Env, signed: &SignedIn) -> CellResult<String
 /// `not_connected`).
 pub(crate) async fn lent(env: &Env, person: &str, app: &str, life: &str, key: &str, host: &str) -> CellResult<Lent> {
     crate::routed::ask_object(env, "VAULT", person, "vault/lent", &LendAsk(app.to_string(), life.to_string(), key.to_string(), host.to_string())).await
+}
+
+/// A life of `person`'s fragment `name` ended (`life`, its key): their
+/// Vault's grants to the name from before lives were kept are that life's
+/// from now (`VaultCell::ended`), so the name made again binds none.
+pub(crate) async fn ended(env: &Env, person: &str, name: &str, life: &str) -> CellResult<u64> {
+    crate::routed::ask_object(env, "VAULT", person, "vault/ended", &Ended(name.to_string(), life.to_string())).await
 }
 
 /// `ask`'s secrets in `person`'s Vault, each filled for its request, or
@@ -442,6 +454,7 @@ impl VaultCell {
             ["vault", "fill"] => self.fill(&crate::json_body(&req.bytes().await?)?).await?,
             ["vault", "lent"] => self.lent(crate::json_body(&req.bytes().await?)?).await?,
             ["vault", "lend", name, app] => self.lend(name, app, crate::json_body(&req.bytes().await?)?).await?,
+            ["vault", "ended"] => self.ended(crate::json_body(&req.bytes().await?)?)?,
             ["vault", "own", provider] => self.own_put(provider, crate::json_body(&req.bytes().await?)?).await?,
             ["vault", "own-keys"] => self.own_keys(crate::json_body(&req.bytes().await?)?).await?,
             ["vault", "own-handover"] => self.hand_over(crate::json_body(&req.bytes().await?)?).await?,
@@ -769,9 +782,9 @@ impl VaultCell {
         }
         let mut out = Vec::with_capacity(b.names.len());
         for name in &b.names {
-            // a grant from before lives were kept, bound first if it may be;
+            // a grant from before lives were kept, bound to this life first;
             // from here to the value's open nothing yields
-            self.bind_legacy(name, Grant::Agent, &b.agent, &b.life).await?;
+            self.bind_legacy(name, Grant::Agent, &b.agent, &b.life)?;
             let rows = self.rows("SELECT sealed, secret FROM secrets WHERE name = ?", vec![name.as_str().into()])?;
             let not_its = || CellError::new(ErrorCode::NotConnected, format!("{name} is no secret of {}'s: its person keeps it in their vault, for this agent (PUT /api/vault/{name})", b.agent));
             let row = rows.first().ok_or_else(not_its)?;
@@ -828,9 +841,9 @@ impl VaultCell {
         let read = self.rows("SELECT name, secret FROM secrets ORDER BY name", vec![])?;
         let Some(at) = bound(&read)? else { return Err(lends_none()) };
         let name = read[at]["name"].as_str().unwrap_or_default().to_string();
-        // a grant from before lives were kept, bound first if it may be;
+        // a grant from before lives were kept, bound to this life first;
         // from here to the value's open nothing yields
-        self.bind_legacy(&name, Grant::App, &want.app, &life).await.map_err(|e| if e.code == ErrorCode::NotConnected { lends_none() } else { e })?;
+        self.bind_legacy(&name, Grant::App, &want.app, &life)?;
         let rows = self.rows("SELECT name, sealed, secret FROM secrets WHERE name = ?", vec![name.as_str().into()])?;
         let row = rows.first().ok_or_else(lends_none)?;
         let s: Bound = stored(row)?;
@@ -859,7 +872,7 @@ impl VaultCell {
         let asked = named.iter().map(|n| crate::fragment::call(&self.env, n, &crate::fragment::calls::LifeOf {}));
         let mut lives = BTreeMap::new();
         for (n, life) in named.iter().zip(futures_util::future::join_all(asked).await) {
-            lives.insert(n.to_string(), life?.map(|crate::fragment::calls::Life(key, _)| key));
+            lives.insert(n.to_string(), life?);
         }
         Ok(lives)
     }
@@ -877,42 +890,48 @@ impl VaultCell {
     }
 
     /// The secret `name`'s grant (`grant`) to `fragment`, from before lives
-    /// were kept (`LifeUse::Binds`), bound to `life`, the one asking, if
-    /// that life is the name's now and began before the secret's value was
-    /// set (`fragment_core::vault::legacy_binds`); else refused, for its
-    /// person to set it again. Written in the turn after the life is read,
-    /// over the row then read alone, so what its person set meanwhile
-    /// stands. Any other grant, or a secret not held, is left to the use
+    /// were kept (`LifeUse::Binds`), bound to `life`, the one asking: the
+    /// life holding the name, as master's release gave it. A life of the
+    /// name's that ended since marked it as its own (`ended`), so it binds
+    /// no life made after. Written over the row read alone, so what its
+    /// person set meanwhile stands; in its caller's turn (nothing here
+    /// yields). Any other grant, or a secret not held, is left to the use
     /// that reads it next.
-    async fn bind_legacy(&self, name: &str, grant: Grant, fragment: &str, life: &str) -> CellResult<()> {
-        let pending = || -> CellResult<Option<(String, Secret)>> {
-            let rows = self.rows("SELECT secret FROM secrets WHERE name = ?", vec![name.into()])?;
-            let Some(row) = rows.first() else { return Ok(None) };
-            let secret: Secret = stored(row)?;
-            let named = match grant {
-                Grant::Agent => secret.agents.iter().any(|a| a == fragment),
-                Grant::App => secret.apps.iter().any(|a| a.app == fragment),
-            };
-            let binds = named && rules::life_use(grant.of(&secret.lives), fragment, life) == LifeUse::Binds;
-            Ok(binds.then(|| (row["secret"].as_str().unwrap_or_default().to_string(), secret)))
+    fn bind_legacy(&self, name: &str, grant: Grant, fragment: &str, life: &str) -> CellResult<()> {
+        let rows = self.rows("SELECT secret FROM secrets WHERE name = ?", vec![name.into()])?;
+        let Some(row) = rows.first() else { return Ok(()) };
+        let mut secret: Secret = stored(row)?;
+        let named = match grant {
+            Grant::Agent => secret.agents.iter().any(|a| a == fragment),
+            Grant::App => secret.apps.iter().any(|a| a.app == fragment),
         };
-        if pending()?.is_none() {
+        if !named || rules::life_use(grant.of(&secret.lives), fragment, life) != LifeUse::Binds {
             return Ok(());
         }
-        let now = crate::fragment::call(&self.env, fragment, &crate::fragment::calls::LifeOf {}).await?;
-        let Some((text, mut secret)) = pending()? else { return Ok(()) };
-        match now {
-            Some(crate::fragment::calls::Life(key, since)) if key == life && rules::legacy_binds(since, secret.set_at) => {
-                grant.of_mut(&mut secret.lives).insert(fragment.to_string(), Some(life.to_string()));
-                let bound = serde_json::to_string(&secret).map_err(|e| CellError::host(format!("a secret's JSON: {e}")))?;
-                self.sql().exec("UPDATE secrets SET secret = ? WHERE name = ? AND secret = ?", vec![bound.as_str().into(), name.into(), text.as_str().into()])?;
-                Ok(())
-            }
-            _ => Err(CellError::new(
-                ErrorCode::NotConnected,
-                format!("{name} was set before this {fragment} was made, maybe for an earlier one: its person sets it again for this one (PUT /api/vault/{name})"),
-            )),
+        grant.of_mut(&mut secret.lives).insert(fragment.to_string(), Some(life.to_string()));
+        let bound = serde_json::to_string(&secret).map_err(|e| CellError::host(format!("a secret's JSON: {e}")))?;
+        self.sql().exec("UPDATE secrets SET secret = ? WHERE name = ? AND secret = ?", vec![bound.as_str().into(), name.into(), row["secret"].as_str().unwrap_or_default().into()])?;
+        Ok(())
+    }
+
+    /// A life of the fragment `name` ended (`life`, its key: fragment.rs
+    /// `delete`): every grant to the name from before lives were kept is
+    /// marked as that life's (`fragment_core::vault::ended`), so the name
+    /// made again binds none of it. In one turn. How many secrets it marked.
+    fn ended(&self, Ended(name, life): Ended) -> CellResult<String> {
+        if !fragment_proto::valid_fragment_name(&name) || life.is_empty() {
+            return Err(CellError::invalid("an ended life is a fragment's name and its key"));
         }
+        let mut marked = 0;
+        for row in self.rows("SELECT name, secret FROM secrets ORDER BY name", vec![])? {
+            let mut secret: Secret = stored(&row)?;
+            if rules::ended(&secret.agents, &secret.apps, &mut secret.lives, &name, &life) {
+                let text = serde_json::to_string(&secret).map_err(|e| CellError::host(format!("a secret's JSON: {e}")))?;
+                self.sql().exec("UPDATE secrets SET secret = ? WHERE name = ?", vec![text.as_str().into(), row["name"].as_str().unwrap_or_default().into()])?;
+                marked += 1;
+            }
+        }
+        Ok(marked.to_string())
     }
 
     /// A NIP-98 event over `b`'s request, by the Nostr key `key`, as it goes

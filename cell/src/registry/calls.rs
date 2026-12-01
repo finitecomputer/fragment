@@ -838,7 +838,18 @@ pub(crate) struct LiveSession {
     /// page its answers may show in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedder: Option<String>,
+    /// A fragment's session: the name's life as the registry counted it as
+    /// it answered (`site_signin::LIFE_OF`). The router passes it with a
+    /// frame's identity it resolved, and the fragment drops that identity
+    /// once it is not its own life's (`SITE_LIFE_HEADER`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub life: Option<u64>,
 }
+
+/// The name's life a router-resolved identity was answered in (`LiveSession::life`):
+/// a fragment whose own life (`MetaKey::SiteLife`, 0 before the count) is
+/// another treats the request as nobody's. Only the router sets it.
+pub(crate) const SITE_LIFE_HEADER: &str = "x-fragment-site-life";
 
 impl Call for Session {
     const PATH: &'static str = "/session";

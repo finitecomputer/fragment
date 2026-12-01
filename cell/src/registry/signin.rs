@@ -431,7 +431,7 @@ impl RegistryCell {
             return Err(not_signed_in());
         }
         let identity = joined_identity(row.identity, row.kind, row.owner, row.held, "a session")?;
-        Ok(Live { hash, session: LiveSession { identity, email: row.email, embedder: row.embedder } })
+        Ok(Live { hash, session: LiveSession { identity, email: row.email, embedder: row.embedder, life: None } })
     }
 
     fn new_session(&self, identity: &str, fragment: Option<&str>, parent: Option<&str>, sid: Option<&str>, embedder: Option<&str>, expires_at: i64) -> CellResult<String> {
@@ -676,7 +676,10 @@ impl RegistryCell {
     }
 
     pub(super) fn session(&self, b: Session) -> CellResult<LiveSession> {
-        Ok(self.live_session(&b.token, b.fragment.as_deref(), b.frame)?.session)
+        let mut live = self.live_session(&b.token, b.fragment.as_deref(), b.frame)?.session;
+        // a fragment's session names the life it was answered in (FIN-678)
+        live.life = b.fragment.as_deref().map(|f| self.site_life(f)).transpose()?;
+        Ok(live)
     }
 
     /// A fragment's `__signout`: the sessions its cookies carry end (their
@@ -845,7 +848,7 @@ impl RegistryCell {
             }
         };
         let email = self.email_of(&identity.id)?;
-        Ok((hash, LiveSession { identity, email, embedder: None }))
+        Ok((hash, LiveSession { identity, email, embedder: None, life: None }))
     }
 
     /// Its caller armed the sweep for it (`mint`, ahead of its checks).
