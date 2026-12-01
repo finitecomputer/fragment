@@ -664,64 +664,48 @@ pub(super) fn newest_save(api: &Api, id: &str) -> Value {
 /// What computer `id` keeps in the bucket reaches its owner's ledger
 /// (docs/ledger.md, "A computer's storage"; FIN-783), by its own alarm: its
 /// first count; a day on, a count of its saves' archives (`on_disk`: its
-/// disk's objects instead), its row kept owed as a ledger that did not
-/// answer leaves it, then sent by its alarm, once; another day on, its
-/// alarm's own count and send. A disk is counted in parts too, a page of 3
-/// objects at a time, and counted whole.
+/// disk's objects instead), its rows kept owed as a ledger that did not
+/// answer leaves them, then sent by its alarm, each once; another day on,
+/// its alarm's own count and send. A day and the moments the checks take
+/// may be two rows (a row a day): each is checked by its reference.
 pub(super) fn stored_checks(s: &mut Suite, api: &Api, owner_id: &str, id: &str, on_disk: bool) -> Result<()> {
     const DAY_MS: i64 = fragment_core::computer::STORED_EVERY_MS;
     const ALARM: Duration = Duration::from_secs(30);
     // the count as it stands, its alarm armed at once (its pause cleared)
     let state = || lever(api, id, "stored").map(|r| r.body).unwrap_or(Value::Null);
     let prefix = format!("stored:{id}:");
+    let refs = |rows: &Value| -> Vec<String> { rows.as_array().into_iter().flatten().filter_map(|r| r["ref"].as_str().map(str::to_string)).collect() };
+    // each of `refs` once among `charged`, charged, and nothing else new
+    let once = |charged: &[Value], refs: &[String], before: usize| charged.len() == before + refs.len() && refs.iter().all(|r| charged.iter().filter(|e| e["ref"] == r.as_str() && e["entry"]["charge"].as_i64().is_some_and(|c| c > 0)).count() == 1);
     let first = s.eventually(ALARM, || state()["atMs"].is_i64());
     let before = entries(api, owner_id, &prefix).len();
     let owed = lever_with(api, id, json!({ "op": "stored", "ms": DAY_MS, "on": false }))?;
-    let row = owed.body["owed"][0].clone();
-    let reference = row["ref"].as_str().unwrap_or_default().to_string();
+    let rows = owed.body["owed"].clone();
+    let owed_refs = refs(&rows);
     let (saves, disk) = (owed.body["savesBytes"].as_u64().unwrap_or(0), owed.body["diskBytes"].as_u64().unwrap_or(0));
     let kept = if on_disk { disk > 0 } else { saves > 0 && disk == 0 };
+    let storage = rows.as_array().is_some_and(|r| !r.is_empty() && r.iter().all(|r| r["usage"]["kind"] == "storage" && r["usage"]["class"] == "r2" && r["usage"]["byte_hours"].as_u64().is_some_and(|h| h > 0)));
     s.ok(
-        if on_disk { "a day on, its count of what it keeps is its disk's objects, its row kept owed with it" } else { "a day on, its count of what it keeps is its saves' archives, its row kept owed with it" },
-        first && owed.status == 200 && kept && reference.starts_with(&prefix) && row["usage"]["kind"] == "storage" && row["usage"]["class"] == "r2" && row["usage"]["byte_hours"].as_u64().is_some_and(|h| h > 0),
+        if on_disk { "a day on, its count of what it keeps is its disk's objects, its rows kept owed with it" } else { "a day on, its count of what it keeps is its saves' archives, its rows kept owed with it" },
+        first && owed.status == 200 && kept && storage && owed_refs.first().is_some_and(|r| r.starts_with(&prefix)),
         &owed,
     );
     let sent = s.eventually(ALARM, || state()["owed"].is_null());
     let charged = entries(api, owner_id, &prefix);
-    let once = |charged: &[Value], r: &str| charged.iter().filter(|e| e["ref"] == r).count() == 1;
-    s.ok(
-        "its alarm sends the row owed: one row in its owner's ledger, charged as storage",
-        sent && charged.len() == before + 1 && once(&charged, &reference) && charged.iter().all(|e| e["entry"]["charge"].as_i64().is_some_and(|c| c > 0)),
-        json!(charged),
-    );
-    let at = state()["atMs"].as_i64().unwrap_or(i64::MAX);
+    s.ok("its alarm sends the rows owed: each once in its owner's ledger, charged as storage", sent && once(&charged, &owed_refs, before), json!({ "owed": owed_refs, "charged": charged }));
+    let (at, before) = (state()["atMs"].as_i64().unwrap_or(i64::MAX), charged.len());
     lever_with(api, id, json!({ "op": "stored", "ms": DAY_MS }))?;
     let counted = s.eventually(ALARM, || {
         let now = state();
         now["atMs"].as_i64().is_some_and(|a| a > at) && now["owed"].is_null()
     });
     let charged = entries(api, owner_id, &prefix);
-    let refs: std::collections::BTreeSet<&str> = charged.iter().filter_map(|e| e["ref"].as_str()).collect();
-    s.ok("a day on again, its alarm counts and sends by itself: a second row, each charged once", counted && charged.len() == before + 2 && refs.len() == charged.len(), json!(charged));
-    if !on_disk {
-        return Ok(());
-    }
-    // a disk listed in parts, a page of 3 objects a call: the count waits for the last
-    let whole = state()["diskBytes"].as_u64().unwrap_or(0);
-    let mut parts = 0u32;
-    let mut last = lever_with(api, id, json!({ "op": "stored", "ms": DAY_MS, "on": false, "times": 3 }))?;
-    // bounded: 3 objects a part, of a disk the lane keeps small
-    while !last.body["listed"].is_null() && parts < 2_000 {
-        parts += 1;
-        last = lever_with(api, id, json!({ "op": "stored", "on": false, "times": 3 }))?;
-    }
+    let unique: std::collections::BTreeSet<&str> = charged.iter().filter_map(|e| e["ref"].as_str()).collect();
     s.ok(
-        "a disk listed in parts (3 objects a page) is counted whole: its count waits for the last part, then counts what one listing counts",
-        parts > 1 && last.body["listed"].is_null() && last.body["diskBytes"].as_u64() == Some(whole) && !last.body["owed"].is_null(),
-        json!({ "parts": parts, "whole": whole, "last": last.body }),
+        "a day on again, its alarm counts and sends by itself: new rows, each charged once",
+        counted && charged.len() > before && unique.len() == charged.len() && charged.iter().all(|e| e["entry"]["charge"].as_i64().is_some_and(|c| c > 0)),
+        json!(charged),
     );
-    let sent = s.eventually(ALARM, || state()["owed"].is_null());
-    s.ok("(its alarm sends that count's row)", sent && entries(api, owner_id, &prefix).len() == before + 3, json!(entries(api, owner_id, &prefix)));
     Ok(())
 }
 

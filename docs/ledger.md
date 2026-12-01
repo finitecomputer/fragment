@@ -115,31 +115,29 @@ the answer for the count as for any write.
 **A computer's storage** (FIN-783; Paul, 2026-12-01: priced as
 fragment storage is, R2's list price and the margin, one rule). Its
 Durable Object counts what it keeps in the platform's bucket once a day
-(`STORED_EVERY_MS`), asleep or awake, from its alarm, as a task of its
-own within `STORED_PASS_MS`, so nothing its lifecycle wants (a restart's
-start, a wake owed after a sleep) waits on its listing or its ledger's
-answer: its saves' archives, set aside or not, as their records
-say their sizes, and its disk's objects, as the bucket lists them
-(`STORED_LIST_PAGES` pages and `STORED_LIST_MS` an alarm; a disk with
-more is listed on by the next alarms from the last key listed, and
-counted once the whole of it was, only while no life of it runs and none
-ran since that listing began, since a life's new objects may sort before
-its last key: else it is listed again, and one that does not fit a pass
-while a life runs is counted once it sleeps). It charges those bytes for the hours
-since its last count, `storage` of class `r2`, a row a day of that time,
-each under the time it starts (`fragment_core::computer::Stored`: one
-row for a daily count; a count over weeks stays within what a row holds). The row is kept with
+(`STORED_EVERY_MS`), asleep or awake: its saves' archives, set aside or
+not, as their records say their sizes, and its disk's objects, as the
+bucket lists them in one pass (`STORED_LIST_PAGES`, `STORED_LIST_MS`; a
+disk that does not fit it is not counted that day, logged, and the next
+count that lists it whole charges the time since). The count starts from
+its alarm (its own only while its lifecycle wants none: awake, it rides
+on the lifecycle's) and runs as a task of its own within `STORED_PASS_MS`,
+so nothing its lifecycle wants waits on its listing or its ledger's
+answer. It charges those bytes for the hours since its last count,
+`storage` of class `r2`, a row a day of that time, each under the time it
+starts (`fragment_core::computer::Stored`: one row for a daily count; a
+count over weeks stays within what a row holds). The rows are kept with
 the count, in the one write that moves the count on, and sent until its
-owner's ledger has it: a count cut before that write is made again from
-the same start, and a row sent again is the same row, so each hour is
-charged once. A count or a send that fails is tried again no sooner than
-`STORED_RETRY_MS`. Its first count charges nothing (time before a release
-that counts is not charged), and a computer asleep since before then is
-first counted when its owner next looks at it. A release before it counts
-nothing; once one that counts runs again, its next count charges the
-hours since the last, the release before's included (the bytes were kept
-then too). Records let go of and not deleted yet are the platform's, not
-counted.
+owner's ledger has them: a count cut before that write is made again from
+the same start, and a batch sent again is the same rows, so each hour is
+charged once; a count a wipe refused to keep sends nothing. A count or a
+send that fails is tried again no sooner than `STORED_RETRY_MS`. Its first
+count charges nothing (time before a release that counts is not charged),
+and a computer asleep since before then is first counted when its owner
+next looks at it. A release before it counts nothing; once one that
+counts runs again, its next count charges the hours since the last, the
+release before's included (the bytes were kept then too). Records let go
+of and not deleted yet are the platform's, not counted.
 
 Not metered: a person's own keys (decisions 37 and 60: their provider
 bills them); a computer's time kept for its failed saves, and a disk's
