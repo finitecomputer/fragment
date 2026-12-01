@@ -180,8 +180,10 @@ struct AppsListingTests {
         #expect(store.load() == AppsKept(sort: .list, opened: ["todo--a1": 5]))
     }
 
-    /// A saved file that is not one (another version, not JSON) is removed,
-    /// and reads as nothing opened: Your Apps always shows.
+    /// A saved file that is not one (not JSON, too big) is removed, and
+    /// reads as nothing opened: Your Apps always shows. A newer build's
+    /// (a version past 1) reads as nothing too, but is left as it is: an
+    /// open or a sort here never writes over it, so that build still has it.
     @Test func anUnreadableFileReadsAsNothingOpened() throws {
         let root = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -192,7 +194,13 @@ struct AppsListingTests {
         try Data("not json".utf8).write(to: store.file)
         #expect(store.load() == AppsKept())
         #expect(!FileManager.default.fileExists(atPath: store.file.path))
-        try Data(#"{"version":2,"opened":{"todo--a1":5}}"#.utf8).write(to: store.file)
+        try Data(count: AppsKeptStore.fileMax + 1).write(to: store.file)
         #expect(store.load() == AppsKept())
+        #expect(!FileManager.default.fileExists(atPath: store.file.path))
+        let newer = Data(#"{"version":2,"opened":{"todo--a1":5},"pinned":["todo--a1"]}"#.utf8)
+        try newer.write(to: store.file)
+        #expect(store.load() == AppsKept())
+        try store.save(AppsKept().recording("notes--b2", at: 6))
+        #expect(try Data(contentsOf: store.file) == newer, "a newer build's file, left as it is")
     }
 }

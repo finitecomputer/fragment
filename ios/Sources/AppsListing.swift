@@ -193,18 +193,26 @@ struct AppsKeptStore {
         file = try ChatDraftStore.accountDirectory(api: api, root: root).appending(path: "YourApps.json")
     }
     /// What was saved, within its bound; nothing when none was, or when it
-    /// can't be read now (the phone locked), kept for later. A file that is
-    /// none (another version, too big, not JSON) is removed and reads as
-    /// nothing kept: Your Apps always shows.
+    /// can't be read now (the phone locked), kept for later. A newer build's
+    /// file (a version past 1) reads as nothing kept and is left as it is,
+    /// never removed or written over (`save`): that build reads it again. A
+    /// file that is none (too big, not JSON) is removed and reads as nothing
+    /// kept: Your Apps always shows.
     func load() -> AppsKept {
+        guard let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize else { return AppsKept() }
+        guard size <= Self.fileMax else { try? FileManager.default.removeItem(at: file); return AppsKept() }
         guard let data = try? Data(contentsOf: file) else { return AppsKept() }
-        guard data.count <= Self.fileMax, let saved = try? JSONDecoder().decode(AppsKept.self, from: data), saved.version == 1 else {
+        if (Self.version(of: data) ?? 0) > 1 { return AppsKept() }
+        guard let saved = try? JSONDecoder().decode(AppsKept.self, from: data), saved.version == 1 else {
             try? FileManager.default.removeItem(at: file)
             return AppsKept()
         }
         return saved.fitted()
     }
+    /// Not over a newer build's file, which is left as it is.
     func save(_ kept: AppsKept) throws {
+        if let size = try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= Self.fileMax,
+           let held = try? Data(contentsOf: file), (Self.version(of: held) ?? 0) > 1 { return }
         let data = try JSONEncoder().encode(kept.fitted())
         guard data.count <= Self.fileMax else { throw APIError.server("The apps opened on this iPhone are too many to keep.") }
         let directory = file.deletingLastPathComponent()
@@ -213,5 +221,10 @@ struct AppsKeptStore {
         var excluded = file
         var values = URLResourceValues(); values.isExcludedFromBackup = true
         try excluded.setResourceValues(values)
+    }
+    /// The version a saved file says it is, whatever else it holds.
+    private static func version(of data: Data) -> Int? {
+        struct Saved: Decodable { let version: Int }
+        return (try? JSONDecoder().decode(Saved.self, from: data))?.version
     }
 }
