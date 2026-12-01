@@ -796,6 +796,11 @@ impl RegistryCell {
                 }
             }
             Consent::Given => {
+                // the life its page asked about, if it named one: a name
+                // made again since knows them not, and asks again
+                if b.life.is_some() && !site_signin::still_its_life(b.life, life) {
+                    return Err(CellError::new(ErrorCode::Conflict, "this fragment was deleted and made again since you were asked: open it again, and say yes there if you still want to"));
+                }
                 self.exec(
                     "INSERT INTO consents (identity, fragment, at) VALUES (?, ?, ?) ON CONFLICT (identity, fragment) DO UPDATE SET at = excluded.at",
                     vec![who.into(), b.fragment.as_str().into(), at],

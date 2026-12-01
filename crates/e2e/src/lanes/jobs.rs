@@ -973,7 +973,7 @@ fn lent(s: &mut Suite, api: &Api, upstream: &Upstream) -> Result<()> {
     s.ok(
         "an app deleted and made again under its name is lent nothing its owner lent the one before (the grant names the life it was set for)",
         lent_again.status == 200
-            && lent_again.body["lives"][&again] == first["npub"]
+            && lent_again.body["lives"]["apps"][&again] == first["npub"]
             && before_delete["status"] == "succeeded"
             && deleted.status == 200
             && remade["npub"] != first["npub"]
@@ -985,7 +985,7 @@ fn lent(s: &mut Suite, api: &Api, upstream: &Upstream) -> Result<()> {
     let now_its = spell(&ada, &again, "again-set", "127.0.0.1")?;
     s.ok(
         "set again by its owner, with no value, the secret is the new life's, and its fetch is filled",
-        set_again.status == 200 && set_again.body["lives"][&again] == remade["npub"] && now_its["status"] == "succeeded" && upstream.hits(&format!("/spell/{again_value}")).len() == 2,
+        set_again.status == 200 && set_again.body["lives"]["apps"][&again] == remade["npub"] && now_its["status"] == "succeeded" && upstream.hits(&format!("/spell/{again_value}")).len() == 2,
         json!({ "set": set_again.body, "run": now_its }),
     );
 

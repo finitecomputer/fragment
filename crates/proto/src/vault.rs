@@ -104,17 +104,37 @@ pub struct Secret {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
     pub apps: Vec<AppUse>,
-    /// The life each agent and app it names was granted in (FIN-678): its
-    /// fragment's npub as the secret was set, or null where no fragment
-    /// held the name then. Only that life uses it: a fragment made again
-    /// under the name is another, and uses it once its person sets the
-    /// secret again. A name missing here was granted before lives were
-    /// kept, and is bound to the first life that uses it.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    /// The life each agent and app it names was granted in (FIN-678); none
+    /// in a secret kept before lives were.
+    #[serde(default)]
     #[cfg_attr(feature = "schema", schemars(extend("default" = {})))]
-    pub lives: std::collections::BTreeMap<String, Option<String>>,
+    pub lives: Lives,
     /// When its value was set, in ms since the epoch.
     pub set_at: i64,
+}
+
+/// The life each agent and app a secret names was granted in (FIN-678),
+/// each grant's own: its fragment's npub (an agent's identity) as the
+/// secret was set, or null where no fragment held the name then. Only that
+/// life uses it: a fragment made again under the name is another, and uses
+/// it once its person sets the secret again. A name missing here was
+/// granted before lives were kept: it binds to the first life that uses
+/// it, if that life began before the secret's value was set.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Lives {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = {})))]
+    pub agents: std::collections::BTreeMap<String, Option<String>>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = {})))]
+    pub apps: std::collections::BTreeMap<String, Option<String>>,
+}
+
+impl Lives {
+    pub fn is_empty(&self) -> bool {
+        self.agents.is_empty() && self.apps.is_empty()
+    }
 }
 
 /// `GET /api/vault`: the person's secrets, by name.

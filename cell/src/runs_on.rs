@@ -590,11 +590,11 @@ impl FragmentCell {
     }
 
     /// Its life (fragment/calls.rs `LifeOf`): none once ended, or never made.
-    pub(crate) fn life_of(&self) -> CellResult<Option<String>> {
+    pub(crate) fn life_of(&self) -> CellResult<Option<crate::fragment::calls::Life>> {
         if self.created().is_err() {
             return Ok(None);
         }
-        self.life_key().map(Some)
+        Ok(Some(crate::fragment::calls::Life(self.life_key()?, self.life()?)))
     }
 
     /// Its life's key, what a grant to it is bound to (FIN-678): the

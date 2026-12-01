@@ -269,7 +269,8 @@ pub enum LifeUse {
     /// The life it was granted in.
     Its,
     /// Granted before lives were kept: bound to this life, the first that
-    /// uses it, as it does.
+    /// uses it, as it does, if that life began before the secret's value
+    /// was set (`legacy_binds`); else none until its person sets it again.
     Binds,
     /// Another life of the name (one made again since), or a name no
     /// fragment held as it was granted: none until its person sets it again.
@@ -277,7 +278,9 @@ pub enum LifeUse {
 }
 
 /// How `life` (an agent's identity, an app's npub) may use the grant to
-/// `name` that `lives` records (`Secret::lives`).
+/// `name` that `lives` records: `Lives::agents` for an agent's use,
+/// `Lives::apps` for an app's, each grant's own, so a lend to an app never
+/// renews an agent's grant of the same name.
 pub fn life_use(lives: &BTreeMap<String, Option<String>>, name: &str, life: &str) -> LifeUse {
     match lives.get(name) {
         None => LifeUse::Binds,
@@ -286,13 +289,20 @@ pub fn life_use(lives: &BTreeMap<String, Option<String>>, name: &str, life: &str
     }
 }
 
+/// May a grant from before lives were kept (`LifeUse::Binds`) bind to the
+/// life asking, which began at `since` (its `created_at`), for a secret
+/// whose value was set at `set_at`? Only a life that held the name as the
+/// value was set: one made later may be the name made again, and is no
+/// evidence of who was granted it (Codex on #1548), so its person sets
+/// the secret again. Both in ms since the epoch.
+pub fn legacy_binds(since: i64, set_at: i64) -> bool {
+    since <= set_at
+}
+
 impl Checked {
-    /// The fragments it grants, each once: its agents and its apps.
-    pub fn named(&self) -> Vec<&str> {
-        let mut named: Vec<&str> = self.agents.iter().map(String::as_str).chain(self.apps.iter().map(|a| a.app.as_str())).collect();
-        named.sort_unstable();
-        named.dedup();
-        named
+    /// The fragments it grants: its agents, then its apps.
+    pub fn named(&self) -> (Vec<&str>, Vec<&str>) {
+        (self.agents.iter().map(String::as_str).collect(), self.apps.iter().map(|a| a.app.as_str()).collect())
     }
 }
 
@@ -535,7 +545,25 @@ mod tests {
         assert_eq!(life_use(&lives, APP, new), LifeUse::Not, "a name no fragment held as it was granted: none, whatever is made since");
         assert_eq!(life_use(&BTreeMap::new(), AGENT, new), LifeUse::Binds, "granted before lives were kept: the first life that uses it");
         let checked = check("linear", &with_apps(put("v", &["api.linear.app"], Place::default(), &[AGENT, "bo--k3x9"]), &[app(APP, "LINEAR"), app(AGENT, "LINEAR")]), None, &catalog(), false).expect("agents and apps");
-        assert_eq!(checked.named(), [AGENT, "bo--k3x9", APP], "each fragment it grants, once");
+        assert_eq!(checked.named(), (vec![AGENT, "bo--k3x9"], vec![AGENT, APP]), "its agents and its apps, each grant's own");
+        // a name both an agent and an app: a lend renews the app's grant alone
+        let mut both = fragment_proto::vault::Lives::default();
+        both.agents.insert(AGENT.into(), Some(old.into()));
+        both.apps.insert(AGENT.into(), Some(new.into()));
+        assert_eq!(life_use(&both.agents, AGENT, new), LifeUse::Not, "the agent made again uses no agent grant a lend to its app renewed");
+        assert_eq!(life_use(&both.apps, AGENT, new), LifeUse::Its);
+    }
+
+    /// Goal: a grant from before lives were kept binds only to a life that
+    /// held the name as the secret's value was set; a life made after
+    /// (maybe the name made again) is refused until its person sets it
+    /// again (Codex on #1548). Method: the bound at each side.
+    #[test]
+    fn a_grant_from_before_lives_binds_only_a_life_older_than_its_value() {
+        let set_at = 1_800_000_000_000;
+        assert!(legacy_binds(set_at - 1, set_at), "a life made before the value was set");
+        assert!(legacy_binds(set_at, set_at));
+        assert!(!legacy_binds(set_at + 1, set_at), "a life made after it: no evidence it was granted");
     }
 
     /// Goal: a secret kept before lives reads with none, and one with lives
@@ -544,10 +572,11 @@ mod tests {
     fn a_secret_from_before_lives_reads_with_none_and_writes_them_since() {
         let row: fragment_proto::vault::Secret = serde_json::from_str(r#"{"name":"linear","hosts":["api.linear.app"],"place":{},"agents":["ada--k3x9"],"setAt":7}"#).expect("an older row");
         assert!(row.lives.is_empty());
-        assert!(!serde_json::to_string(&row).expect("json").contains("lives"));
-        let lived = fragment_proto::vault::Secret { lives: [(AGENT.to_string(), Some("npub1old".to_string())), (APP.to_string(), None)].into(), ..row };
+        assert!(serde_json::to_string(&row).expect("json").contains(r#""lives":{}"#), "none, written as none");
+        let lives = fragment_proto::vault::Lives { agents: [(AGENT.to_string(), Some("npub1old".to_string()))].into(), apps: [(APP.to_string(), None)].into() };
+        let lived = fragment_proto::vault::Secret { lives, ..row };
         let text = serde_json::to_string(&lived).expect("json");
-        assert!(text.contains(r#""lives":{"ada--k3x9":"npub1old","#) && text.contains(r#":null}"#), "{text}");
+        assert!(text.contains(r#""lives":{"agents":{"ada--k3x9":"npub1old"},"apps":{"tg--k3x9":null}}"#), "{text}");
         assert_eq!(serde_json::from_str::<fragment_proto::vault::Secret>(&text).expect("read back"), lived);
     }
 

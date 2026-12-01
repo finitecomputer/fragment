@@ -1049,9 +1049,16 @@ impl FragmentCell {
     /// asked of the registry here, once (a stale session is nobody; a key
     /// no one holds is 401; a registry that cannot answer is 503). Any
     /// other caller as it came.
+    ///
+    /// A life made while the registry answered (the name deleted and made
+    /// again meanwhile) knows no one the answer named: its create forgot
+    /// every session after that answer, so the caller is nobody here, and
+    /// signs in again (FIN-678).
     pub(crate) async fn identified<'a>(&self, caller: &'a Caller, name: &str) -> CellResult<Cow<'a, Caller>> {
         let Some(credential) = &caller.unresolved else { return Ok(Cow::Borrowed(caller)) };
+        let life = self.meta(MetaKey::CreatedAt)?;
         let signed = credential.clone().resolve(&self.env, name).await?;
+        let signed = signed.filter(|_| self.meta(MetaKey::CreatedAt).ok().flatten() == life);
         Ok(Cow::Owned(Caller { signed, unresolved: None, url: caller.url.clone(), site: caller.site }))
     }
 

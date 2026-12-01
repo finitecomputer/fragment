@@ -946,7 +946,11 @@ pub(crate) struct Mint {
     /// A member's mint (`Consent::Member`): the name's life (`Minted::life`,
     /// or an invite's answer) read before the fragment was asked whether it
     /// knows them. It mints only while that is still the name's life
-    /// (`site_signin::still_its_life`); any other mint names none.
+    /// (`site_signin::still_its_life`). A yes on the platform's page
+    /// (`Consent::Given`) names the life the page asked about, and holds
+    /// only while it is still the name's; the app's yes, which shows the
+    /// person no page of ours, names none (docs/technical-debt-ledger.md).
+    /// Any other mint names none.
     #[serde(default)]
     pub life: Option<u64>,
 }

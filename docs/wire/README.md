@@ -795,6 +795,15 @@ Exactly one of these holds:
 
 `type: "pong"`. 
 
+### `Lives`
+
+out. The life each agent and app a secret names was granted in (FIN-678), each grant's own: its fragment's npub (an agent's identity) as the secret was set, or null where no fragment held the name then. Only that life uses it: a fragment made again under the name is another, and uses it once its person sets the secret again. A name missing here was granted before lives were kept: it binds to the first life that uses it, if that life began before the secret's value was set.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `agents` | `map` of `string` or `null` | optional |  |
+| `apps` | `map` of `string` or `null` | optional |  |
+
 ### `Mailbox`
 
 out. `GET /api/migrations/mover/mailbox`: what the mover is told to do, oldest first, at most `MAILBOX_MAX`. A command stays until a report on it is taken, so reading again is the retry.
@@ -1224,7 +1233,7 @@ out. A secret as its person reads it: everything but its value.
 | `agents` | `array` of `string` | required |  |
 | `apps` | `array` of [`AppUse`](#appuse) | optional |  |
 | `hosts` | `array` of `string` | required |  |
-| `lives` | `map` of `string` or `null` | optional | The life each agent and app it names was granted in (FIN-678): its fragment's npub as the secret was set, or null where no fragment held the name then. Only that life uses it: a fragment made again under the name is another, and uses it once its person sets the secret again. A name missing here was granted before lives were kept, and is bound to the first life that uses it. |
+| `lives` | [`Lives`](#lives) | required | The life each agent and app it names was granted in (FIN-678); none in a secret kept before lives were. |
 | `name` | `string` | required |  |
 | `place` | [`Place`](#place) | required |  |
 | `setAt` | `integer` | required | When its value was set, in ms since the epoch. |

@@ -121,6 +121,46 @@ pub(super) fn consent(api: &Api, session: &str, name: &str, origin: &str) -> Res
     })
 }
 
+/// A yes on "Continue to X?" asked before the name was deleted and made
+/// again by someone else holds for no life: nothing is kept, and the new
+/// fragment learns nothing of them (FIN-678; Codex on #1548). The page
+/// names the life it asked about, and the yes is refused (409) once that
+/// is not the name's; asked again, they see the page again.
+fn yes_to_a_name_made_again(s: &mut Suite, api: &Api) -> Result<()> {
+    let (owner, _) = super::templates::person(api)?;
+    let (_, visitor) = super::templates::person(api)?;
+    let name = api.qualified(&owner, &s.name("yesagain"))?;
+    let made = api.create(&owner, &name)?;
+    anyhow::ensure!(made.status == 200, "making {name}: {made}");
+    let at = format!("/auth/fragment?name={name}&return=/");
+    let page = with_session(api, "GET", &at, &visitor)?;
+    let field = |attr: &str| -> String {
+        let at = page.text.find(attr).map(|i| i + attr.len());
+        at.and_then(|i| page.text[i..].split_once("value=\"")).and_then(|(_, rest)| rest.split('"').next()).unwrap_or("").replace("&amp;", "&")
+    };
+    let (token, life) = (field("name=\"form\""), field("name=\"life\""));
+    std::thread::sleep(Duration::from_millis(form::DELAY_MS as u64 + 100));
+    let deleted = api.signed(&owner, "DELETE", &format!("/api/f/{name}"), None)?;
+    let (stranger, _) = super::templates::person(api)?;
+    let remade = api.create(&stranger, &name)?;
+    let yes = api.call(Call {
+        method: "POST",
+        url: format!("{}{at}", api.base),
+        body: Some(format!("form={}&life={}", url_enc(&token), url_enc(&life)).into_bytes()),
+        content_type: Some("application/x-www-form-urlencoded"),
+        cookie: Some(format!("fragment_session={visitor}")),
+        extra: vec![("origin", api.base.clone())],
+        ..Call::default()
+    })?;
+    let again = with_session(api, "GET", &at, &visitor)?;
+    s.ok(
+        "a yes on a page asked before its name was deleted and made again by someone else is refused (409), and asked again they see the page again, nothing kept",
+        page.status == 200 && page.text.contains("Continue as") && life.parse::<u64>().is_ok() && deleted.status == 200 && remade.status == 200 && yes.status == 409 && again.status == 200 && again.text.contains("Continue as"),
+        format!("page {} life {life:?} deleted {} remade {} yes {yes} again {}", page.status, deleted.status, remade.status, again.status),
+    );
+    Ok(())
+}
+
 /// `__signout`, posted from the fragment's own page with its cookies.
 pub(super) fn signout(api: &Api, name: &str, cookies: &str) -> Result<Reply> {
     api.call(Call { method: "POST", url: api.site_url(name, "__signout"), cookie: Some(cookies.to_string()), extra: vec![("origin", api.site_origin(name))], ..Call::default() })
@@ -1190,6 +1230,7 @@ pub fn signin(s: &mut Suite, api: &Api) -> Result<()> {
         );
     }
     browser_logout(s, api)?;
+    yes_to_a_name_made_again(s, api)?;
 
     // sign-in's rows: bounded, and swept on the registry's alarm, never on a request
     // (paul is not in f: he says yes to it once, and its redemptions follow)
