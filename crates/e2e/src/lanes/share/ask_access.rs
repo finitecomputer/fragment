@@ -183,6 +183,45 @@ pub(super) fn requests(s: &mut Suite, api: &Api, owner: &Keys, owner_session: &s
         format!("{as_itself} {for_owner}"),
     );
 
+    // ---- an invite that comes while their page is open: sending it shows
+    // them the invite, and keeps nothing (Codex on #1287)
+    let (fay, fay_session) = person(api)?;
+    let fay_email = email_of(&fay);
+    let form = armed(api, &page, &fay_session)?;
+    let mails = mailed(s);
+    let invited = api.signed(owner, "POST", &format!("/api/f/{name}/invites"), Some(&json!({ "email": fay_email, "role": "viewer" })))?;
+    anyhow::ensure!(invited.status == 200, "the owner invites {fay_email}: {invited}");
+    let sent = post(api, &page, &fay_session, &platform, &[("form", &form)])?;
+    s.ok(
+        "a request sent after an invite came while its page was open shows them the invite (the fragment's sign-in), and keeps nothing: no notice, no mail",
+        sent.status == 303 && sent.header("location").starts_with(&format!("/auth/fragment?name={name}&return=")) && told()?.is_empty() && mailed(s) == mails,
+        &sent,
+    );
+
+    // ---- a page open as the name is deleted and made again by someone
+    // else: sending it asks no one, and the new owner learns nothing of
+    // who asked the old one (Codex on #1287)
+    let remade_name = api.qualified(owner, &s.name("askre"))?;
+    let r = api.create_with(owner, json!({ "name": remade_name, "template": "todo" }))?;
+    anyhow::ensure!(r.status == 200, "making {remade_name}: {r}");
+    let (_gus, gus_session) = person(api)?;
+    let at = format!("/auth/fragment/ask?name={remade_name}&return=/");
+    let shown = with_session(api, "GET", &at, &gus_session)?;
+    let (form, life) = (form_of(&shown), super::value_of(&shown, "name=\"life\""));
+    std::thread::sleep(Duration::from_millis(form::DELAY_MS as u64 + 100));
+    let deleted = api.signed(owner, "DELETE", &format!("/api/f/{remade_name}"), None)?;
+    let (stranger, _) = person(api)?;
+    let remade = api.create_with(&stranger, json!({ "name": remade_name, "template": "todo" }))?;
+    let sent = post(api, &at, &gus_session, &platform, &[("form", &form), ("life", &life)])?;
+    let theirs = api.signed(&stranger, "GET", "/api/notices", None)?;
+    let told_stranger = theirs.body["notices"].as_array().is_some_and(|l| l.iter().any(|n| n["kind"] == "access_asked"));
+    let mailed_stranger = s.mail.sent_to(&email_of(&stranger)).into_iter().any(|m| m.subject.contains("asked for access to"));
+    s.ok(
+        "a request sent from a page shown before its name was deleted and made again by someone else asks no one: 404, and the new owner has no notice or mail of it",
+        life.starts_with("npub1") && deleted.status == 200 && remade.status == 200 && sent.status == 404 && sent.text.contains("made again") && theirs.status == 200 && !told_stranger && !mailed_stranger,
+        format!("life {life:?} deleted {} remade {} sent {sent}", deleted.status, remade.status),
+    );
+
     // ---- a fragment that ends takes its requests with it
     let ending = api.qualified(owner, &s.name("asknd"))?;
     let r = api.create_with(owner, json!({ "name": ending, "template": "todo" }))?;

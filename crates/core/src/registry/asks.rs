@@ -6,7 +6,10 @@
 //! - **One request a fragment and person**, kept against the life it was
 //!   asked of (its npub: a name made again is another life, whose owner a
 //!   request of the old one never reaches) and the owner that life named.
-//!   It runs out after `ACCESS_ASK_TTL_S`.
+//!   It runs out after `ACCESS_ASK_TTL_S`. A life's end takes its own
+//!   requests (`ENDED`), never a newer life's; and a request from a life
+//!   ends any left of the name's earlier lives (`EARLIER`), so one whose
+//!   end the registry never heard of goes once the name is made again.
 //! - **Bounded**: a fragment holds at most `ACCESS_ASKS_PER_FRAGMENT_MAX`,
 //!   and a person asks at most `ACCESS_ASKS_DAILY_MAX` a day (`may_keep`).
 //!   An owner is mailed about at most `ACCESS_ASK_MAILS_DAILY_MAX` a day;
@@ -50,9 +53,10 @@ pub const SWEEP_DAYS: &str = "DELETE FROM access_ask_days WHERE day < ?1";
 /// kept: (fragment, requester) → `life`.
 pub const KEPT: &str = "SELECT life FROM access_asks WHERE fragment = ?1 AND requester = ?2";
 
-/// A person's request of an earlier life of the name, gone: (fragment,
-/// requester).
-pub const FORGET: &str = "DELETE FROM access_asks WHERE fragment = ?1 AND requester = ?2";
+/// A request from a life (`?2`, its npub) ends every request to the
+/// name's earlier lives, whose ends the registry may not have heard of:
+/// (fragment, life) → each one's `owner`.
+pub const EARLIER: &str = "DELETE FROM access_asks WHERE fragment = ?1 AND life <> ?2 RETURNING owner";
 
 /// How many requests a fragment's name holds: (fragment) → `n`.
 pub const WAITING: &str = "SELECT COUNT(*) AS n FROM access_asks WHERE fragment = ?1";
@@ -94,9 +98,9 @@ pub const NOTICED: &str = "SELECT a.fragment, a.requester, a.title, \
 /// dismissed or not: (fragment, email) → each one's `owner`.
 pub const MET_BY: &str = "DELETE FROM access_asks WHERE fragment = ?1 AND requester IN (SELECT identity FROM subjects WHERE email = ?2) RETURNING owner";
 
-/// A fragment ended: every request to its name goes: (fragment) → each
-/// one's `owner`.
-pub const MET_ALL: &str = "DELETE FROM access_asks WHERE fragment = ?1 RETURNING owner";
+/// A fragment's life ended: its requests go, and a newer life's stay:
+/// (fragment, the ended life) → each one's `owner`.
+pub const ENDED: &str = "DELETE FROM access_asks WHERE fragment = ?1 AND life = ?2 RETURNING owner";
 
 /// A person's wipe: their requests, those to fragments of theirs, and
 /// their counts: (identity).
@@ -310,9 +314,35 @@ mod tests {
         let owners: Vec<String> = met.query_map(params![NAME, "bea@example.com"], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
         assert_eq!(owners, [OWNER]);
         assert_eq!(noticed(&db, OWNER, T0), [(NAME.to_string(), "npub1cy".to_string())]);
-        let mut all = db.prepare(MET_ALL).unwrap();
-        let owners: Vec<String> = all.query_map(params![NAME], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        let mut ended = db.prepare(ENDED).unwrap();
+        let owners: Vec<String> = ended.query_map(params![NAME, LIFE], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
         assert_eq!(owners, [OWNER]);
         assert_eq!(n(&db, WAITING, params![NAME]), 0);
+    }
+
+    /// Goal: a life's end takes its own requests and never those of the
+    /// life made since under its name, however late it reaches the
+    /// registry; and a request from the new life ends the earlier life's
+    /// left behind (its end never heard), so neither owner is told of the
+    /// other's (Codex on #1287). Method: requests of two lives of one name,
+    /// each statement in either order.
+    #[test]
+    fn a_lifes_end_takes_its_own_requests_and_a_new_life_the_rest() {
+        let db = registry();
+        let (old, new) = ("npub1old", "npub1new");
+        let keep_of = |requester: &str, life: &str, owner: &str| {
+            db.execute(KEEP, params![NAME, requester, life, owner, "Garden", T0, expires(T0)]).unwrap();
+        };
+        keep_of("npub1bea", old, OWNER);
+        keep_of("npub1cy", new, "npub1newowner");
+        let gone: Vec<String> = db.prepare(ENDED).unwrap().query_map(params![NAME, old], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(gone, [OWNER], "the ended life's request goes, told its owner");
+        assert_eq!(n(&db, WAITING, params![NAME]), 1, "the new life's stays, its end late or not");
+
+        keep_of("npub1bea", old, OWNER);
+        let gone: Vec<String> = db.prepare(EARLIER).unwrap().query_map(params![NAME, new], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(gone, [OWNER], "a request from the new life ends the earlier life's, told its owner");
+        let kept: Vec<String> = db.prepare("SELECT requester FROM access_asks").unwrap().query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(kept, ["npub1cy"]);
     }
 }

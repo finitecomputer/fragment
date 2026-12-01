@@ -1279,7 +1279,10 @@ impl FragmentCell {
             // whom someone asking for access asks (auth/ask.rs); the
             // router maps no outside path here either
             (Method::Get, ["signin", "asking"]) => self.may_ask_route(&caller),
-            (Method::Post, ["signin", "ask"]) => self.ask_access(&caller).await,
+            (Method::Post, ["signin", "ask"]) => {
+                let body = body_json(&mut req).await?;
+                self.ask_access(&caller, body).await
+            }
             (Method::Get, ["api", "status"]) => self.status(&caller),
             (Method::Get, ["api", "address"]) => self.address(&caller).await,
             (Method::Put, ["api", "address"]) => {
@@ -1730,7 +1733,7 @@ impl FragmentCell {
             (name, self.end_life()?)
         };
         self.tell_ended(Some(&ended.owner)).await;
-        self.forget_invites(&name).await;
+        self.forget_invites(&name, &ended.life).await;
         self.schedule().await?;
         json_response(&json!({ "ok": true, "deleted": name }))
     }

@@ -8,8 +8,12 @@
 //! (registry/asks.rs). The owner's identity never reaches the requester.
 //!
 //! Someone with an invite to it waiting is sent to the invite instead
-//! (`/auth/fragment`, auth/invite.rs), and someone in it already is told
-//! so, with the way in. The page is a sharing page's (share.rs): unframed,
+//! (`/auth/fragment`, auth/invite.rs), as the page shows and again as it
+//! is sent (one may have come meanwhile); someone in it already is told
+//! so, with the way in. The page names the fragment's life (its npub), and
+//! a request for it after the name was deleted and made again asks no one
+//! (members.rs `ask_access`): a stranger's new fragment under the name is
+//! never told who asked the old one. The page is a sharing page's (share.rs): unframed,
 //! a form token bound to the session and this fragment, its button armed
 //! a moment after it shows, its POST from the platform's origin alone, so
 //! no fragment's page (its author's code) can ask in its visitor's name and
@@ -17,7 +21,8 @@
 
 use fragment_core::form;
 use fragment_proto::ErrorCode;
-use serde::de::IgnoredAny;
+use serde::Deserialize;
+use serde_json::json;
 use worker::*;
 
 use super::{address_query, enc, esc, fragment_asked, platform_session, redirect, to_login};
@@ -34,6 +39,12 @@ use crate::share;
 /// fragment's request asks for no other.
 fn purpose(name: &str) -> String {
     format!("ask:{name}")
+}
+
+/// `GET /signin/asking`'s answer: the life asked of.
+#[derive(Deserialize)]
+struct Asking {
+    life: String,
 }
 
 /// The way on to the fragment, through its sign-in (which shows an invite
@@ -56,11 +67,11 @@ pub(super) async fn page(req: &Request, env: &Env, cfg: &Config, url: &Url) -> C
     }
     let email = live.email.clone();
     let who = Signed::new(live.identity, None);
-    match share::ask::<IgnoredAny>(env, url, &name, &who, Method::Get, "/signin/asking", None).await {
-        Ok(_) => {}
+    let life = match share::ask::<Asking>(env, url, &name, &who, Method::Get, "/signin/asking", None).await {
+        Ok(asking) => asking.life,
         Err(e) if e.code == ErrorCode::Conflict => return in_already(cfg, url, &name, &back, &e.message),
         Err(e) => return Err(e),
-    }
+    };
     let label = share::label(&name);
     let you = match email.as_deref() {
         Some(e) => esc(e),
@@ -68,11 +79,12 @@ pub(super) async fn page(req: &Request, env: &Env, cfg: &Config, url: &Url) -> C
     };
     let body = format!(
         "<p>Ask its owner for <b>{l}</b>. They see your email, {you}, and can share it with you: you'll get an email if they do.</p>\
-         <form method=\"post\" action=\"{action}\"><input type=\"hidden\" name=\"form\" value=\"{f}\">\
+         <form method=\"post\" action=\"{action}\"><input type=\"hidden\" name=\"form\" value=\"{f}\"><input type=\"hidden\" name=\"life\" value=\"{life}\">\
          <footer class=\"answer\"><button data-arm disabled>Request access</button></footer></form>",
         l = esc(label),
         action = esc(&here),
         f = esc(&form::issue(&token, &purpose(&name), crate::js::now_ms())),
+        life = esc(&life),
     );
     share::sheet_page(200, &format!("You don't have access to {label}"), &body, true)
 }
@@ -85,14 +97,18 @@ pub(super) async fn page(req: &Request, env: &Env, cfg: &Config, url: &Url) -> C
 pub(super) async fn asked(req: &mut Request, env: &Env, cfg: &Config, url: &Url) -> CellResult<Response> {
     let (name, back) = fragment_asked(url)?;
     // the form's token bound to the session (`poster`), the fragment asks as the person it names
-    let (_, live, _) = match share::poster(req, env, url, &cfg.platform(), &purpose(&name)).await? {
+    let (_, live, fields) = match share::poster(req, env, url, &cfg.platform(), &purpose(&name)).await? {
         Ok(posted) => posted,
         Err(page) => return Ok(page),
     };
     let who = Signed::new(live.identity, None);
     let label = esc(share::label(&name));
-    match share::ask::<Asked>(env, url, &name, &who, Method::Post, "/signin/ask", None).await {
-        Ok(Asked { again, email }) => {
+    // the life the page showed: a name made again since is asked nothing
+    let asked = json!({ "life": fields.get("life").filter(|l| !l.is_empty()) }).to_string();
+    match share::ask::<Asked>(env, url, &name, &who, Method::Post, "/signin/ask", Some(asked)).await {
+        // an invite came while the page was open: it, as the page would show now
+        Ok(Asked { invited: true, .. }) => Ok(redirect(&signin(cfg, url, &name, &back), &[])?.with_status(303)),
+        Ok(Asked { again, email, .. }) => {
             let (title, said) = match again {
                 false => ("Request sent", format!("<p>We told the owner of <b>{label}</b> that you asked for it.</p>")),
                 true => ("Asked already", format!("<p>You asked the owner of <b>{label}</b> for it already.</p>")),

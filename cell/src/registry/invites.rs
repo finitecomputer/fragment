@@ -105,6 +105,10 @@ impl Call for AnswerInvite {
 pub(crate) struct ForgetInvite {
     pub email: Option<String>,
     pub fragment: String,
+    /// The ended life (its npub), whose requests for access go with it
+    /// (registry/asks.rs `asks_met`); none, the requests stay.
+    #[serde(default)]
+    pub life: Option<String>,
 }
 
 impl Call for ForgetInvite {
@@ -193,7 +197,7 @@ impl RegistryCell {
         }
         self.tell_invitee(&i.email).await;
         // a request for access from whoever signs in as the email is answered
-        self.asks_met(&i.fragment, Some(&i.email)).await
+        self.asks_met(&i.fragment, super::asks::Met::Invited(&i.email)).await
     }
 
     /// Counts a mail in `sharer`'s day, or refuses it (429), counting
@@ -384,8 +388,11 @@ impl RegistryCell {
             None => {
                 self.exec("DELETE FROM invite_claims WHERE fragment = ?", vec![f.fragment.as_str().into()])?;
                 let gone = self.rows::<EmailRow>("DELETE FROM invites_waiting WHERE fragment = ? RETURNING email", vec![f.fragment.as_str().into()])?;
-                // it ended: no request for access to it waits either
-                self.asks_met(&f.fragment, None).await?;
+                // its life ended: no request for access to that life waits
+                // either (a newer life's stays: `fragment_core::registry::asks`)
+                if let Some(life) = &f.life {
+                    self.asks_met(&f.fragment, super::asks::Met::Ended(life)).await?;
+                }
                 gone.into_iter().take(limits::INVITES_MAX).map(|r| r.email).collect()
             }
         };

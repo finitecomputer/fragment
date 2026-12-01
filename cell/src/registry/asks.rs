@@ -43,11 +43,15 @@ pub(crate) struct AskAccess {
 }
 
 /// A request kept: whether one was kept already (`again`: nothing is told
-/// its owner this time), and the email its owner sees it by.
+/// its owner this time), and the email its owner sees it by; or none kept,
+/// as an invite to it waits on their emails (`invited`: its page shows
+/// them the invite instead).
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Asked {
     pub again: bool,
     pub email: String,
+    #[serde(default)]
+    pub invited: bool,
 }
 
 impl Call for AskAccess {
@@ -78,6 +82,14 @@ struct LifeRow {
 #[derive(Deserialize)]
 struct OwnerRow {
     owner: String,
+}
+
+/// How a request is met (`asks_met`).
+pub(crate) enum Met<'a> {
+    /// An invite went to this email.
+    Invited(&'a str),
+    /// The life with this npub ended.
+    Ended(&'a str),
 }
 
 #[derive(Deserialize)]
@@ -116,26 +128,35 @@ impl RegistryCell {
             return Err(CellError::host(format!("{} names {} its owner, who is no person", b.fragment, b.owner)));
         }
         let email = self.email_of(&who.id)?.ok_or_else(|| CellError::new(ErrorCode::Forbidden, "sign in with an email to ask for access: its owner sees you by it"))?;
+        // an invite to it waits on them (sent while their page was open):
+        // nothing kept, no one told, and their page shows them the invite
+        if self.waiting_to(&who.id, &b.fragment)?.is_some() {
+            return Ok(Asked { again: false, email, invited: true });
+        }
         let now = js::now_ms();
         self.sweep_asks(now)?;
+        // the name's earlier lives ended: what they were asked goes, their
+        // owners told (their ends may never have reached here)
+        let earlier = self.rows::<OwnerRow>(rules::EARLIER, vec![b.fragment.as_str().into(), b.life.as_str().into()])?;
+        assert!(earlier.len() <= limits::ACCESS_ASKS_PER_FRAGMENT_MAX, "a fragment holds a bounded number of requests");
         let key = || vec![SqlStorageValue::from(b.fragment.as_str()), SqlStorageValue::from(who.id.as_str())];
         if let Some(kept) = self.row::<LifeRow>(rules::KEPT, key())? {
-            if kept.life == b.life {
-                // asked again, or dismissed a while ago: its owner is told nothing
-                return Ok(Asked { again: true, email });
-            }
-            // asked of an earlier life of the name: this life's owner hears it anew
-            self.exec(rules::FORGET, key())?;
+            assert_eq!(kept.life, b.life, "a request of an earlier life went just now");
+            // asked again, or dismissed a while ago: its owner is told nothing
+            self.tell_owners(earlier).await;
+            return Ok(Asked { again: true, email, invited: false });
         }
         let today = SqlStorageValue::Integer(rules::day(now));
         let waiting = self.count(rules::WAITING, vec![b.fragment.as_str().into()])?;
         let asked = self.count(rules::ASKED_ON, vec![who.id.as_str().into(), today.clone()])?;
-        match rules::may_keep(waiting, asked) {
-            Ok(()) => {}
-            Err(Full::Fragment) => return Err(CellError::new(ErrorCode::RateLimited, "its owner has many requests waiting: ask again later")),
-            Err(Full::Person) => {
-                return Err(CellError::new(ErrorCode::RateLimited, format!("a person asks for access {} times a day at most: ask again tomorrow", limits::ACCESS_ASKS_DAILY_MAX)));
-            }
+        let full = match rules::may_keep(waiting, asked) {
+            Ok(()) => None,
+            Err(Full::Fragment) => Some(CellError::new(ErrorCode::RateLimited, "its owner has many requests waiting: ask again later")),
+            Err(Full::Person) => Some(CellError::new(ErrorCode::RateLimited, format!("a person asks for access {} times a day at most: ask again tomorrow", limits::ACCESS_ASKS_DAILY_MAX))),
+        };
+        if let Some(refused) = full {
+            self.tell_owners(earlier).await;
+            return Err(refused);
         }
         self.exec(
             rules::KEEP,
@@ -152,7 +173,8 @@ impl RegistryCell {
         self.exec(rules::COUNT_ASKED, vec![who.id.as_str().into(), today])?;
         self.mail_owner(&owner.id, &email, &b.title, now).await?;
         self.tell_person(&owner.id).await;
-        Ok(Asked { again: false, email })
+        self.tell_owners(earlier).await;
+        Ok(Asked { again: false, email, invited: false })
     }
 
     /// Mails `owner` about a request, while their day allows and they have
@@ -204,23 +226,28 @@ impl RegistryCell {
         Ok(rows.into_iter().filter_map(|r| r.email.map(|email| said::access_asked(&r.fragment, &r.requester, &email, &r.title))).collect())
     }
 
-    /// The requests an invite answers: `fragment`'s from whoever signs in
-    /// as `email` (registry/invites.rs `invite`), or every one of its (it
-    /// ended: `email` none), gone, dismissed ones too, and their owners'
-    /// pages told.
-    pub(super) async fn asks_met(&self, fragment: &str, email: Option<&str>) -> CellResult<()> {
-        let owners = match email {
-            Some(email) => self.rows::<OwnerRow>(rules::MET_BY, vec![fragment.into(), email.into()])?,
-            None => self.rows::<OwnerRow>(rules::MET_ALL, vec![fragment.into()])?,
+    /// The requests met: `fragment`'s from whoever signs in as an email an
+    /// invite went to (registry/invites.rs `invite`), or every one of the
+    /// life that ended (`ForgetInvite::life`), never a newer life's; gone,
+    /// dismissed ones too, and their owners' pages told.
+    pub(super) async fn asks_met(&self, fragment: &str, met: Met<'_>) -> CellResult<()> {
+        let owners = match met {
+            Met::Invited(email) => self.rows::<OwnerRow>(rules::MET_BY, vec![fragment.into(), email.into()])?,
+            Met::Ended(life) => self.rows::<OwnerRow>(rules::ENDED, vec![fragment.into(), life.into()])?,
         };
         assert!(owners.len() <= limits::ACCESS_ASKS_PER_FRAGMENT_MAX, "a fragment holds a bounded number of requests");
+        self.tell_owners(owners).await;
+        Ok(())
+    }
+
+    /// The pages of each owner of `owners` told, once each.
+    async fn tell_owners(&self, owners: Vec<OwnerRow>) {
         let mut told: Vec<String> = owners.into_iter().map(|o| o.owner).collect();
         told.sort();
         told.dedup();
         for owner in told {
             self.tell_person(&owner).await;
         }
-        Ok(())
     }
 
     /// The registry's routes for requests for access, or `None`.

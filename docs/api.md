@@ -903,7 +903,13 @@ owns it.
   is their notice alone. A mail the service does not send is logged; the
   request stands.
 - An invite to the requester's email answers it: the request is gone
-  (dismissed ones too). So does the fragment's end.
+  (dismissed ones too). So does the end of the life it asked (its own
+  requests, never a newer life's), and a request from the name's next
+  life ends any its earlier lives left. An invite that came while the
+  page was open is shown when it is sent, and nothing is kept.
+- The page names the life it shows (its npub, a hidden field): sent after
+  the name was deleted and made again, it asks no one (404), so a new
+  owner of the name never learns who asked the old one.
 - Dismissed, it leaves the owner's notices, and stays `ACCESS_ASK_QUIET_S`
   so asking again tells them nothing. The requester is never told: asking
   again, waiting or dismissed, is answered as asked already.

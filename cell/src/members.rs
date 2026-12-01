@@ -53,6 +53,16 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use worker::*;
 
+/// What a request for access names (`POST /signin/ask`'s body): the life
+/// its page showed (`FragmentCell::ask_access`); none from a page shown
+/// before pages named it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AskedOf {
+    #[serde(default)]
+    pub life: Option<String>,
+}
+
 use crate::error::{CellError, CellResult};
 use crate::fragment::calls::{AgentMade, InviteAnswer};
 use crate::fragment::{json_response, Caller, FragmentCell, MetaKey};
@@ -1035,10 +1045,12 @@ impl FragmentCell {
     }
 
     /// `GET /signin/asking` (the router's alone: auth/ask.rs, FIN-502):
-    /// whether the caller may ask for access to it (`may_ask`).
+    /// whether the caller may ask for access to it (`may_ask`), and its
+    /// life (its npub), which their request names (`ask_access`).
     pub(crate) fn may_ask_route(&self, caller: &Caller) -> CellResult<Response> {
         self.may_ask(caller)?;
-        json_response(&json!({ "may": true }))
+        self.created().map_err(|_| CellError::new(ErrorCode::NotFound, "no such fragment"))?;
+        json_response(&json!({ "may": true, "life": self.must(MetaKey::Npub)? }))
     }
 
     /// `POST /signin/ask` (the router's alone: auth/ask.rs, FIN-502): the
@@ -1047,7 +1059,11 @@ impl FragmentCell {
     /// registry/asks.rs), so no request names a life that ended before it
     /// went. The registry's answer, as it was. The requester never sees the
     /// owner's identity.
-    pub(crate) async fn ask_access(&self, caller: &Caller) -> CellResult<Response> {
+    /// `asked.life` is the life their page showed them (`may_ask_route`): a
+    /// name made again since is another fragment, maybe another person's,
+    /// and is asked nothing (404), so no one is told their email but the
+    /// owner of the life they asked.
+    pub(crate) async fn ask_access(&self, caller: &Caller, asked: AskedOf) -> CellResult<Response> {
         let requester = self.may_ask(caller)?;
         self.created().map_err(|_| CellError::new(ErrorCode::NotFound, "no such fragment"))?;
         let [name, life, owner] = self.metas([MetaKey::Name, MetaKey::Npub, MetaKey::Owner])?;
@@ -1055,6 +1071,9 @@ impl FragmentCell {
             (Some(name), Some(life), Some(owner)) => (name, life, owner),
             _ => return Err(CellError::host("a fragment's life names no name, npub or owner")),
         };
+        if asked.life.is_some_and(|asked| asked != life) {
+            return Err(CellError::new(ErrorCode::NotFound, format!("{name} was deleted and made again since you opened this page: nothing was asked. Open it again to ask its owner now")).because(fragment_proto::Reason::Gone));
+        }
         let title = self.title()?.unwrap_or_else(|| crate::share::label(&name).to_string());
         let ask = crate::registry::asks::AskAccess {
             by: crate::registry::calls::By::Identity(requester),
@@ -1185,7 +1204,7 @@ impl FragmentCell {
         // and its person sees it no more: a registry that does not hear it
         // keeps showing it to them until it runs out, or they answer it
         // (their yes then finds none waiting here, and says it is gone)
-        let forget = ForgetInvite { email: Some(email.clone()), fragment: self.name()? };
+        let forget = ForgetInvite { email: Some(email.clone()), fragment: self.name()?, life: None };
         if let Err(e) = crate::ask_registry(&self.env, &forget).await {
             console_error!("{}: its revoked invite was not forgotten by the registry ({:?}): {}", forget.fragment, e.code, e.message);
         }
@@ -1193,11 +1212,14 @@ impl FragmentCell {
     }
 
     /// An ended life's invites waiting go from their people's sidebars with
-    /// it (the registry's, told at its end: delete or wipe). Best effort: a
-    /// registry that does not hear it shows them until they run out or are
-    /// answered (a yes then finds no fragment, says it is gone, and forgets it).
-    pub(crate) async fn forget_invites(&self, name: &str) {
-        let forget = ForgetInvite { email: None, fragment: name.to_string() };
+    /// it (the registry's, told at its end: delete or wipe), and the
+    /// requests for access to that life (`life`, its npub), never a newer
+    /// one's. Best effort: a registry that does not hear it shows them
+    /// until they run out or are answered (a yes then finds no fragment,
+    /// says it is gone, and forgets it), and its requests until they run
+    /// out, or the name's next life is asked (registry/asks.rs).
+    pub(crate) async fn forget_invites(&self, name: &str, life: &str) {
+        let forget = ForgetInvite { email: None, fragment: name.to_string(), life: Some(life.to_string()) };
         if let Err(e) = crate::ask_registry(&self.env, &forget).await {
             console_error!("{name}: its ended life's invites were not forgotten by the registry ({:?}): {}", e.code, e.message);
         }
