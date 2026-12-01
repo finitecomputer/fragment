@@ -1287,7 +1287,10 @@ function renderApps() {
     const row = el("div", `dock-app${viewer.keys.includes(key) ? " open" : ""}`);
     row.dataset.key = key;
     row.dataset.role = f.role;
+    // as the search shows it now, so a row the same as one shown keeps
+    // that element (`patch`), its focus too
     row.hidden = !finds(title);
+    row.classList.toggle("picked", key === picked);
     const go = el("button", "dock-open");
     go.type = "button";
     go.title = own(f) ? title : `${title} (${f.role})`;
@@ -1315,6 +1318,7 @@ function renderApps() {
     const add = el("div", "dock-app dock-add");
     add.id = "add-app";
     add.dataset.key = "prompts";
+    add.classList.toggle("picked", picked === "prompts");
     const go = el("button", "dock-open");
     go.type = "button";
     go.title = "Ask for an app";
@@ -1358,7 +1362,18 @@ function findApps() {
   none.hidden = !none.textContent;
   $("apps-find-clear").hidden = !$("apps-find").value;
 }
-const finding = (on) => $("desktop-dock").classList.toggle("finding", on);
+function finding(on) {
+  $("desktop-dock").classList.toggle("finding", on);
+  fitFind();
+}
+// The list over the windows fits in the desktop above the search, however
+// short it is (a phone's keyboard up), its rows scrolling in that room.
+function fitFind() {
+  const dock = $("desktop-dock");
+  if (!dock.classList.contains("finding")) return;
+  const room = dock.getBoundingClientRect().top - $("viewer").getBoundingClientRect().top - 16;
+  dock.style.setProperty("--find-room", `${Math.max(0, Math.round(room))}px`);
+}
 function closeFind() {
   const input = $("apps-find");
   if (input.value) {
@@ -1419,6 +1434,17 @@ function appSettings(name) {
   addEventListener("pointerdown", (e) => { if (!$("desktop-dock").contains(e.target)) finding(false); }, true);
   // focus gone into a window's frame, or out of the page
   addEventListener("blur", () => finding(false));
+  // Escape on a row leaves the search as on its field; focus moved out of
+  // the dock (Tab, Shift+Tab) closes its list
+  $("desktop-dock").addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || e.target === input || !$("desktop-dock").classList.contains("finding")) return;
+    e.preventDefault();
+    e.stopPropagation();
+    closeFind();
+  });
+  $("desktop-dock").addEventListener("focusout", (e) => { if (e.relatedTarget && !$("desktop-dock").contains(e.relatedTarget)) finding(false); });
+  addEventListener("resize", fitFind);
+  visualViewport?.addEventListener("resize", fitFind);
 }
 // A desktop with no apps says what lands there. A seat's also offers the
 // hand of ways to ask their agent for one (`promptHand`), each put in

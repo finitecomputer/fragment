@@ -1482,7 +1482,7 @@ button.skills-row-managed { flex-direction: row; align-items: center; gap: 14px;
 .viewer.is-empty .desktop-dock:not(.bare) { flex: 1; padding-top: 8px; }
 .dock-list { display: flex; flex-direction: column; min-height: 0; margin-top: auto; overflow-y: auto; overscroll-behavior: contain; border-radius: 12px; background: var(--dock-glass); -webkit-backdrop-filter: blur(20px) saturate(1.4); backdrop-filter: blur(20px) saturate(1.4); box-shadow: 0 0 0 1px var(--border), 0 8px 24px rgba(0,0,0,.16); }
 .viewer:not(.is-empty) .desktop-dock:not(.finding, .bare) .dock-list { display: none; }
-.viewer:not(.is-empty) .desktop-dock.finding .dock-list { position: absolute; z-index: 6; left: 8px; right: 8px; bottom: calc(100% + 8px); max-height: min(480px, calc(var(--vh) * .6)); box-shadow: 0 0 0 1px var(--border-strong), 0 12px 32px rgba(0,0,0,.32); }
+.viewer:not(.is-empty) .desktop-dock.finding .dock-list { position: absolute; z-index: 6; left: 8px; right: 8px; bottom: calc(100% + 8px); max-height: min(480px, calc(var(--vh) * .6), var(--find-room, 480px)); box-shadow: 0 0 0 1px var(--border-strong), 0 12px 32px rgba(0,0,0,.32); }
 #apps { display: flex; flex-direction: column; gap: 1px; margin: 0; padding: 4px; }
 #apps:not(:has(> :not([hidden]))) { display: none; }
 .dock-app { position: relative; display: flex; align-items: center; gap: 2px; padding-right: 6px; border-radius: 8px; color: var(--text-primary); cursor: pointer; transition: background .12s; }
