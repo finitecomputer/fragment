@@ -56,11 +56,12 @@ pub(crate) fn page_query(url: &url::Url) -> CellResult<(i64, Option<i64>, usize)
     Ok((after, before, limit))
 }
 
-use fragment_core::permit::{Action, Standing};
+use fragment_core::permit::{self, Action, Standing};
 use fragment_core::effects::{self, Effect};
+use fragment_core::mandate::{self, Mandate};
 use fragment_core::{door, npub};
 use fragment_proto::{
-    limits, valid_channel_name, valid_op_id, Author, ChannelDecl, ChannelNewest, ChannelPage, ChannelRecord, ErrorCode, IdentityKind, PostRecord, Posted, PutDraft, Role,
+    limits, valid_channel_name, valid_op_id, Author, ChannelDecl, ChannelNewest, ChannelPage, ChannelRecord, ErrorCode, IdentityKind, PostRecord, Posted, PostsHeld, PostsHeldAsk, PutDraft, Role,
     BUILTIN_CHANNELS, POST_KIND,
 };
 use futures_util::lock::{Mutex, OwnedMutexGuard};
@@ -109,7 +110,9 @@ const fn retry_after_ms(tries: i64) -> i64 {
     }
 }
 
-const fn retry_horizon_ms() -> i64 {
+/// How long a passing failure is tried again, in all: a retry of a post,
+/// a mutation's effects or a publish comes within it.
+pub(crate) const fn retry_horizon_ms() -> i64 {
     let mut total = 0;
     let mut tries = 1;
     while tries <= TRIES_MAX {
@@ -134,11 +137,11 @@ const POST_TRIGGERS_DEPTH: u32 = 1;
 // A post's retry within the horizon finds the runs its first try started.
 const _: () = assert!(retry_horizon_ms() < limits::RUN_RETENTION_MS);
 
-/// What keys a post: its poster and their id, for as long as its record is
-/// kept. A mutation's effects are keyed `<principal>/<id>#<run>`, so the
-/// two never meet.
-fn post_key(principal: &str, id: &str) -> String {
-    format!("post:{principal}/{id}")
+/// What keys a post: its poster and their id (`ops::callers_id`: with the
+/// asker an agent posts for), for as long as its record is kept. A
+/// mutation's effects are keyed `<ledger id>#<run>`, so the two never meet.
+fn post_key(principal: &str, other: Option<&str>, id: &str) -> String {
+    format!("post:{}", crate::ops::callers_id(principal, other, id))
 }
 
 /// A mutation the supervisor recorded before the facet ran it, not yet settled.
@@ -226,6 +229,9 @@ struct RecordRow {
     principal: String,
     /// `None` on a record stored before the stamp (Fragment step 11).
     author: Option<String>,
+    /// Whose ask the platform wrote it for (a schedule's fire: Fragment
+    /// step 15); `None` on any other.
+    asker: Option<String>,
     kind: String,
     body: String,
 }
@@ -240,7 +246,7 @@ impl RecordRow {
             None => None,
             Some(name) => Some(Author::parse(name).ok_or_else(|| CellError::host(format!("record {}#{}: its stored author {name:?} does not decode", self.channel, self.seq)))?),
         };
-        Ok(ChannelRecord { principal: npub::display(&self.principal), author, channel: self.channel, seq: self.seq, at: self.at, kind: self.kind, body })
+        Ok(ChannelRecord { principal: npub::display(&self.principal), author, channel: self.channel, seq: self.seq, at: self.at, kind: self.kind, body, asker: self.asker, mandate: None })
     }
 }
 
@@ -252,7 +258,22 @@ impl FragmentCell {
     /// is the body given, as it was stored: nothing is read back but its
     /// place.
     pub(crate) fn append(&self, channel: &str, principal: &str, author: Author, kind: &str, body: &Value, op: Option<(&str, i64)>) -> CellResult<Option<ChannelRecord>> {
+        self.append_asked(channel, (principal, author, None), kind, body, op)
+    }
+
+    /// `append`, written by the platform for `asker` (a schedule's fire:
+    /// its maker, FIN-720), whose ask the record then names.
+    pub(crate) fn append_asked(&self, channel: &str, by: (&str, Author, Option<&str>), kind: &str, body: &Value, op: Option<(&str, i64)>) -> CellResult<Option<ChannelRecord>> {
+        self.append_with(channel, by, None, kind, body, op)
+    }
+
+    /// `append`, its words said on the ask `carried` names (an agent's post
+    /// on someone's proven ask: `records.carried`), kept in the same step,
+    /// so the asks it hands (asks.rs) and an agent of the same owner's it
+    /// asks here (`mandated`) carry it on (FIN-615, PR 16a).
+    fn append_with(&self, channel: &str, (principal, author, asker): (&str, Author, Option<&str>), carried: Option<&str>, kind: &str, body: &Value, op: Option<(&str, i64)>) -> CellResult<Option<ChannelRecord>> {
         assert!(author != Author::Other, "the platform stamps an author it knows");
+        assert!(asker.is_none() || author == Author::Platform, "only the platform writes a record for someone's ask");
         let now = js::now_ms();
         let (op_id, idx) = match op {
             Some((id, i)) => (SqlStorageValue::from(id), SqlStorageValue::Integer(i)),
@@ -285,10 +306,22 @@ impl FragmentCell {
             (false, _) => None,
         };
         let rows = self.rows(
-            "INSERT INTO records (channel, seq, at, principal, author, kind, body, op, idx, outboxed)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
+            "INSERT INTO records (channel, seq, at, principal, author, asker, carried, kind, body, op, idx, outboxed)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
              ON CONFLICT DO NOTHING RETURNING seq",
-            vec![channel.into(), SqlStorageValue::Integer(next), SqlStorageValue::Integer(now), principal.into(), author.as_str().into(), kind.into(), raw.get().into(), op_id, idx],
+            vec![
+                channel.into(),
+                SqlStorageValue::Integer(next),
+                SqlStorageValue::Integer(now),
+                principal.into(),
+                author.as_str().into(),
+                asker.map_or(SqlStorageValue::Null, Into::into),
+                carried.map_or(SqlStorageValue::Null, Into::into),
+                kind.into(),
+                raw.get().into(),
+                op_id,
+                idx,
+            ],
         )?;
         let Some(row) = rows.first() else { return Ok(None) };
         let seq = row["seq"].as_i64().expect("records.seq is INTEGER");
@@ -316,9 +349,63 @@ impl FragmentCell {
                 vec![channel.into(), channel.into(), SqlStorageValue::Integer(kept)],
             )?;
         }
-        let record = ChannelRecord { channel: channel.to_string(), seq, at: now, principal: npub::display(principal), author: Some(author), kind: kind.to_string(), body: raw };
+        let record = ChannelRecord { channel: channel.to_string(), seq, at: now, principal: npub::display(principal), author: Some(author), kind: kind.to_string(), body: raw, asker: asker.map(str::to_string), mandate: None };
+        // the asks it hands its agents, in this step: someone else's waits
+        // for its agent fragment to hold it (asks.rs), told in `published`
+        let gated = self.asks_noted(&record)?;
+        self.hold_live(&gated);
         self.broadcast_record(&record);
         Ok(Some(record))
+    }
+
+    /// A post that answers a question (`permit::answers`) is taken only
+    /// from whom the question asks, as themselves (`permit::may_answer`;
+    /// docs/api.md, "Questions and answers"), and only of a question its
+    /// poster may read (`channel_read_role`, decided as a read of it is,
+    /// over the standing the post read): one they may not, one not here
+    /// and one asking someone else are one refusal, which tells nothing of
+    /// a channel they cannot read. The same post again is the record it
+    /// appended (`posted`), whatever became of its question since. Read
+    /// with no await before its append. An answer to the platform's own
+    /// card (owner_ask.rs) is one it takes while open, in its one shape: that
+    /// card and the answer, for `ask_answered` (a retry's too, to finish it).
+    #[allow(clippy::too_many_arguments)]
+    fn answer_admitted(&self, caller: &Caller, facts: &Facts, standing: Standing, principal: &str, author: Author, key: &str, body: &Value) -> CellResult<Option<(crate::owner_ask::Asked, permit::Answer)>> {
+        let Some(question) = permit::answers(body) else { return Ok(None) };
+        let question = question.map_err(|why| CellError::invalid(format!("an answer's `answers` {why}")))?;
+        if !self.rows("SELECT 1 AS x FROM records WHERE op = ? AND idx = ?", vec![key.into(), SqlStorageValue::Integer(POST_INDEX)])?.is_empty() {
+            let ask = self.platform_ask(&question.channel, question.seq)?;
+            return Ok(ask.and_then(|a| permit::ask_answer(body, a.what()).ok().filter(|ans| a.answered_as(*ans)).map(|ans| (a, ans))));
+        }
+        let readable = match self.channel_read_role(&question.channel) {
+            Ok(read) => decide(facts.visibility, standing, Action::Read(read)).is_ok(),
+            Err(e) if e.code == ErrorCode::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        let asks = if readable { self.asks(&question)? } else { None };
+        let acts_for = caller.signed.as_ref().and_then(|s| s.acting_for.as_deref());
+        if !permit::may_answer(asks.as_deref(), principal, author, acts_for) {
+            return Err(CellError::new(ErrorCode::Forbidden, "a question is answered only by whom it asks, in their own post"));
+        }
+        match self.platform_ask(&question.channel, question.seq)? {
+            Some(ask) => Ok(Some((self.ask_open(&ask, body)?, ask)).map(|(answer, ask)| (ask, answer))),
+            None => Ok(None),
+        }
+    }
+
+    /// Whom the record `question` names asks (its body's `asks`, when a
+    /// string): `None` when it asks no one, or is not here (never written,
+    /// or no longer kept).
+    fn asks(&self, question: &permit::Answers) -> CellResult<Option<String>> {
+        #[derive(Deserialize)]
+        struct Row {
+            asks: Option<String>,
+        }
+        let rows: Vec<Row> = self.typed(
+            "SELECT CASE WHEN json_type(body, '$.asks') = 'text' THEN json_extract(body, '$.asks') END AS asks FROM records WHERE channel = ? AND seq = ?",
+            vec![question.channel.as_str().into(), SqlStorageValue::Integer(question.seq)],
+        )?;
+        Ok(rows.into_iter().next().and_then(|r| r.asks))
     }
 
     /// A record just appended to `channel`, which keeps each poster's newest
@@ -448,12 +535,12 @@ impl FragmentCell {
     /// Appends a keyed record, or finds the one an earlier try of the same
     /// `(key, index)` appended. Answers the record and whether this call
     /// appended it.
-    pub(crate) fn append_once(&self, channel: &str, principal: &str, author: Author, kind: &str, body: &Value, (key, index): (&str, i64)) -> CellResult<(ChannelRecord, bool)> {
-        if let Some(record) = self.append(channel, principal, author, kind, body, Some((key, index)))? {
+    pub(crate) fn append_once(&self, channel: &str, by: (&str, Author, Option<&str>), kind: &str, body: &Value, (key, index): (&str, i64)) -> CellResult<(ChannelRecord, bool)> {
+        if let Some(record) = self.append_asked(channel, by, kind, body, Some((key, index)))? {
             return Ok((record, true));
         }
         let rows: Vec<RecordRow> = self.typed(
-            "SELECT channel, seq, at, principal, author, kind, body FROM records WHERE op = ? AND idx = ?",
+            "SELECT channel, seq, at, principal, author, asker, kind, body FROM records WHERE op = ? AND idx = ?",
             vec![key.into(), SqlStorageValue::Integer(index)],
         )?;
         // the insert conflicted on (op, idx), so a row holds them, and one effect names one channel
@@ -475,6 +562,10 @@ impl FragmentCell {
     /// search is sent from the alarm, armed then too, so a post waits on
     /// no person's list. Answers the runs.
     pub(crate) async fn published(&self, record: &ChannelRecord, appended: bool, depth: u32, laps: &mut js::Laps) -> CellResult<Vec<i64>> {
+        // the asks it handed its agents told first: someone else's reaches
+        // its agent only then (asks.rs)
+        self.tell_asks().await;
+        laps.lap("asks");
         // A retry finds the record appended; its deliveries are written
         // then only if the try that appended it never wrote them (the mark
         // goes with them), so none is lost and none is sent twice.
@@ -518,8 +609,8 @@ impl FragmentCell {
     /// caller holds the share link. The
     /// caller's standing is read once and decided twice, as a call's is
     /// (ops.rs `call_op`), and a caller holding the public floor alone
-    /// spends a public call. The same (principal, id) again answers the
-    /// record it appended and appends nothing; a retry that finds it also
+    /// spends a public call. The same caller and id again (`post_key`)
+    /// answers the record it appended and appends nothing; a retry that finds it also
     /// finishes what the first try left undone (its deliveries, its
     /// triggers' runs). Another body under that id is 409. Answers the
     /// record, and whether it was a replay.
@@ -550,7 +641,7 @@ impl FragmentCell {
         laps.lap("writable");
         // after the last await: the life it is appended to is the one read
         self.relayed_into_owners(caller, body)?;
-        let key = post_key(principal, id);
+        let key = post_key(principal, caller.signed.as_ref().and_then(|s| s.other_asker()), id);
         // its poster wrote it: a person (an anonymous visitor too), an
         // agent, or a door it relays for (`door_checked` passed it)
         let author = match (door::relays(body), caller.kind()) {
@@ -558,12 +649,33 @@ impl FragmentCell {
             (false, Some(IdentityKind::Agent)) => Author::Agent,
             (false, Some(IdentityKind::Person) | None) => Author::Person,
         };
+        let asked = self.answer_admitted(caller, facts, standing, principal, author, &key, body)?;
+        // an agent's words on someone's proven ask keep that ask, in the
+        // append's own step (`append_with`)
+        let carried = caller.signed.as_ref().filter(|s| author == Author::Agent && s.mandated).and_then(|s| s.mandate.as_deref());
         // the append and the look for an earlier one are one step (no await between)
-        let (record, appended) = match self.append(channel, principal, author, POST_KIND, body, Some((&key, POST_INDEX)))? {
+        let (record, appended) = match self.append_with(channel, (principal, author, None), carried, POST_KIND, body, Some((&key, POST_INDEX)))? {
             Some(record) => (record, true),
             None => (self.posted(&key, channel, body)?, false),
         };
         laps.lap("append");
+        // a person's words: the first of theirs since an Allow once here is
+        // its one request, bound in this step (owner_ask.rs `bind_lent_once`)
+        if appended && channel == "chat" && author == Author::Person {
+            self.bind_lent_once(principal, record.seq)?;
+        }
+        // the platform's card answered: taken in this step too, so a second
+        // answer finds it answered, then written where its fact lives
+        if let Some((ask, answer)) = asked {
+            self.ask_answered(&ask, answer, principal).await?;
+        }
+        // an agent's claim of a record here, taken, opens its ask again, and
+        // is answered once its agent fragment holds it (asks.rs): until then
+        // 502, and its retry finds the claim and asks again
+        if let Some(agent) = caller.signed.as_ref().filter(|s| s.kind == IdentityKind::Agent && s.acting_for.is_none()) {
+            self.claim_noted(&agent.id, channel, body).await?;
+            laps.lap("claim");
+        }
         // A retry finishes what the first try left undone for as long as a
         // mutation's effects are tried again; later, the runs it started may
         // be forgotten, and it would start them twice.
@@ -709,8 +821,10 @@ impl FragmentCell {
     /// kept: it reaches sockets, subscriptions and triggers as a post's
     /// does. It is the platform's own write, so it waits on no standing
     /// (the debt ledger: the platform's own writes go on past the
-    /// overdraft). Answers the record, and whether this call appended it.
-    pub(crate) async fn append_own(&self, channel: &str, body: &Value, key: &str) -> CellResult<(ChannelRecord, bool)> {
+    /// overdraft). Written for `asker` (a schedule's fire: its maker), the
+    /// record names whose ask it is (FIN-720). Answers the record, and
+    /// whether this call appended it.
+    pub(crate) async fn append_own(&self, channel: &str, body: &Value, key: &str, asker: Option<&str>) -> CellResult<(ChannelRecord, bool)> {
         let decl = self.declared_channel(channel)?.ok_or_else(|| CellError::new(ErrorCode::NotFound, format!("no channel named {channel:?}")))?;
         // a postable channel keeps its newest records (`append`): the
         // platform's own never grow one without bound
@@ -726,8 +840,13 @@ impl FragmentCell {
         if door::relays(body) {
             return Err(CellError::new(ErrorCode::Forbidden, "a record the platform appends as the fragment's own relays no one (`relayed`)"));
         }
+        // nor answers a question: the fragment's own key is asked nothing
+        // (`schedule::fires` checks first; docs/api.md, Questions and answers)
+        if permit::answers(body).is_some() {
+            return Err(CellError::new(ErrorCode::Forbidden, "a record the platform appends as the fragment's own answers no question (`answers`)"));
+        }
         let own = self.own_key()?;
-        let (record, appended) = self.append_once(channel, &own, Author::Platform, POST_KIND, body, (key, POST_INDEX))?;
+        let (record, appended) = self.append_once(channel, (&own, Author::Platform, asker), POST_KIND, body, (key, POST_INDEX))?;
         self.published(&record, appended, POST_TRIGGERS_DEPTH, &mut js::Laps::start()).await?;
         Ok((record, appended))
     }
@@ -763,7 +882,7 @@ impl FragmentCell {
                 return Err(CellError::too_large("a record's body", size, limits::RECORD_BODY_MAX_BYTES));
             }
             let record = self
-                .append(channel, principal, author, POST_KIND, body, Some((&post_key(principal, id), POST_INDEX)))?
+                .append(channel, principal, author, POST_KIND, body, Some((&post_key(principal, None, id), POST_INDEX)))?
                 .ok_or_else(|| CellError::invalid(format!("post {id} was filled before")))?;
             self.published(&record, true, POST_TRIGGERS_DEPTH, &mut js::Laps::start()).await?;
             newest = Some(record.seq);
@@ -776,7 +895,7 @@ impl FragmentCell {
     /// the poster reusing an id (409), as a call with another input is.
     fn posted(&self, key: &str, channel: &str, body: &Value) -> CellResult<ChannelRecord> {
         let rows: Vec<RecordRow> =
-            self.typed("SELECT channel, seq, at, principal, author, kind, body FROM records WHERE op = ? AND idx = ?", vec![key.into(), SqlStorageValue::Integer(POST_INDEX)])?;
+            self.typed("SELECT channel, seq, at, principal, author, asker, kind, body FROM records WHERE op = ? AND idx = ?", vec![key.into(), SqlStorageValue::Integer(POST_INDEX)])?;
         // the append conflicted on (op, idx), so a row holds them
         let record = rows.into_iter().next().ok_or_else(|| CellError::host(format!("post {key} conflicted, and no record holds it")))?.record()?;
         let stored: Value = crate::json_text(record.body.get()).map_err(|e| CellError::host(format!("post {key}: its stored body is not JSON: {e}")))?;
@@ -823,10 +942,34 @@ impl FragmentCell {
         json_response(&Posted { record, replayed })
     }
 
+    /// `POST /api/f/<name>/channels/<channel>/held`, its reader's: which of
+    /// `ids` it holds as the asker's own posts (each by its post's key,
+    /// `post_key`), in the order asked, never another poster's. A SimpleX
+    /// link's move asks it, so its door never relays again a message its
+    /// computer's chat holds: the chat's own word, not the bridge's copy.
+    pub(crate) fn held_api(&self, caller: &Caller, channel: &str, ask: PostsHeldAsk) -> CellResult<Response> {
+        self.channel_reader(caller, channel)?;
+        if ask.ids.len() > limits::HELD_IDS_MAX {
+            return Err(CellError::new(ErrorCode::TooLarge, format!("an ask names {} post ids; the limit is {}", ask.ids.len(), limits::HELD_IDS_MAX)));
+        }
+        if let Some(id) = ask.ids.iter().find(|id| !valid_op_id(id)) {
+            return Err(CellError::invalid(format!("{id:?} is no post's id (^[A-Za-z0-9._:-]{{1,128}}$)")));
+        }
+        // each id keyed as a post of this caller's is (`post_key`)
+        let (who, other) = (self.caller_id(caller)?, caller.signed.as_ref().and_then(|s| s.other_asker()));
+        let mut held = vec![];
+        for id in ask.ids {
+            if !self.rows("SELECT 1 FROM records WHERE channel = ? AND op = ? LIMIT 1", vec![channel.into(), post_key(who, other, &id).into()])?.is_empty() {
+                held.push(id);
+            }
+        }
+        json_response(&PostsHeld { held })
+    }
+
     /// A page of records after `after`.
     pub(crate) fn read_channel(&self, channel: &str, after: i64, limit: usize) -> CellResult<Vec<ChannelRecord>> {
         let rows: Vec<RecordRow> = self.typed(
-            "SELECT channel, seq, at, principal, author, kind, body FROM records WHERE channel = ? AND seq > ? ORDER BY seq LIMIT ?",
+            "SELECT channel, seq, at, principal, author, asker, kind, body FROM records WHERE channel = ? AND seq > ? ORDER BY seq LIMIT ?",
             vec![channel.into(), SqlStorageValue::Integer(after), SqlStorageValue::Integer(limit.clamp(1, limits::CHANNEL_PAGE) as i64)],
         )?;
         rows.into_iter().map(RecordRow::record).collect()
@@ -853,9 +996,93 @@ impl FragmentCell {
     }
 
     /// `GET /api/f/<name>/channels/<channel>?after=|before=&limit=`
-    pub(crate) fn channel(&self, caller: &Caller, channel: &str, after: i64, before: Option<i64>, limit: usize) -> CellResult<Response> {
+    pub(crate) async fn channel(&self, caller: &Caller, channel: &str, after: i64, before: Option<i64>, limit: usize) -> CellResult<Response> {
         self.channel_reader(caller, channel)?;
-        json_response(&self.channel_page(channel, after, before, limit)?)
+        let mut page = self.channel_page(channel, after, before, limit)?;
+        // a page an agent reads forward hands it what it holds, and it is
+        // read only once its turns here are open (asks.rs)
+        if let Some(agent) = caller.signed.as_ref().filter(|s| s.kind == IdentityKind::Agent && s.acting_for.is_none()) {
+            if before.is_none() {
+                self.asks_handed(&agent.id, &page.records, after)?;
+            }
+            self.asks_settled(&agent.id).await?;
+        }
+        self.mandated(caller, &mut page).await?;
+        json_response(&page)
+    }
+
+    /// A page read by an agent member as itself: each record whose words
+    /// are a person's own here (`mandate::asker_of`), to this agent
+    /// (`mandate::addressed`) and within a mandate's life, carries their
+    /// mandate for it (docs/api.md, "Who asked: mandates"): the proof that
+    /// they asked it, which its calls carry in place of `for`. And beside
+    /// each an agent of the same owner's said to it on their owner's own
+    /// proven ask (a `fragment ask`, a hand-off: `carried_to`), that ask
+    /// carried on (`Mandate::carried`): the same asker, place, record and
+    /// day. Anyone else's ask is carried to no one (it is lent and capped
+    /// per agent: the agent asked goes on as itself). Whose words each is
+    /// and the membership are read before the await, as the page was.
+    async fn mandated(&self, caller: &Caller, page: &mut ChannelPage) -> CellResult<()> {
+        let Some(agent) = caller.signed.as_ref().filter(|s| s.kind == IdentityKind::Agent && s.acting_for.is_none()) else { return Ok(()) };
+        if self.member_role(&agent.id)?.is_none() {
+            return Ok(());
+        }
+        let (place, now) = (self.must(MetaKey::Npub)?, js::now_ms());
+        let firsts: Vec<Option<Mandate>> = page
+            .records
+            .iter()
+            .map(|r| {
+                let asker = mandate::asker_of(&r.principal, r.author, r.asker.as_deref(), r.body.get()).filter(|_| mandate::addressed(r.body.get(), &agent.id))?;
+                Mandate::of_record(&asker, &agent.id, &place, &r.channel, r.seq, r.at).filter(|m| m.until >= now)
+            })
+            .collect();
+        let carried = self.carried_to(page, agent)?;
+        if firsts.iter().all(Option::is_none) && carried.iter().all(Option::is_none) {
+            return Ok(());
+        }
+        let keys = crate::keys::mandate_keys(&self.env).await?;
+        for ((record, first), carried) in page.records.iter_mut().zip(firsts).zip(carried) {
+            // an ask carried on is its poster's own, unexpired, and their
+            // owner's own words (its owner this agent's too: `carried_to`)
+            let owners = |m: &Mandate| agent.owner.as_deref().is_some_and(|o| npub::display(o) == npub::display(&m.asker));
+            let carried_on = || -> Option<Mandate> {
+                let m = mandate::open(&keys, carried.as_deref()?, now).ok().filter(|m| npub::display(&m.agent) == record.principal && owners(m))?;
+                m.carried(&agent.id)
+            };
+            record.mandate = first.or_else(carried_on).map(|m| m.text(&keys[0]));
+        }
+        Ok(())
+    }
+
+    /// For each record of `page`, the ask its poster's words were said on
+    /// (`records.carried`), where `reader` may carry it on: an agent's own
+    /// words to it here (`addressed`), the poster an agent of the same
+    /// owner's as `reader` (their member rows say so; another owner's agent
+    /// carries nothing on, and goes on as itself, SHIP IT 2026-11-26). One
+    /// query, over the page's span.
+    fn carried_to(&self, page: &ChannelPage, reader: &crate::routed::Signed) -> CellResult<Vec<Option<String>>> {
+        let mut out = vec![None; page.records.len()];
+        let asked = |r: &ChannelRecord| r.author == Some(Author::Agent) && mandate::addressed(r.body.get(), &reader.id);
+        let (Some(owner), Some(first), Some(last)) = (reader.owner.as_deref(), page.records.iter().filter(|r| asked(r)).map(|r| r.seq).min(), page.records.iter().filter(|r| asked(r)).map(|r| r.seq).max()) else {
+            return Ok(out);
+        };
+        let channel = page.records[0].channel.as_str();
+        #[derive(Deserialize)]
+        struct Row {
+            seq: i64,
+            carried: String,
+        }
+        let rows: Vec<Row> = self.typed(
+            "SELECT r.seq, r.carried FROM records r JOIN members m ON m.principal = r.principal
+             WHERE r.channel = ? AND r.seq BETWEEN ? AND ? AND r.carried IS NOT NULL AND m.owner = ?",
+            vec![channel.into(), SqlStorageValue::Integer(first), SqlStorageValue::Integer(last), owner.into()],
+        )?;
+        for row in rows {
+            if let Some(i) = page.records.iter().position(|r| r.seq == row.seq && asked(r)) {
+                out[i] = Some(row.carried);
+            }
+        }
+        Ok(out)
     }
 
     /// `GET /api/f/<name>/channels/<channel>/newest` (`channel_newest`):
@@ -924,9 +1151,9 @@ impl FragmentCell {
     /// or before it, descending (`back`).
     fn read_batch(&self, channel: &str, cursor: i64, back: bool, n: usize) -> CellResult<Vec<ChannelRecord>> {
         let q = if back {
-            "SELECT channel, seq, at, principal, author, kind, body FROM records WHERE channel = ? AND seq < ? ORDER BY seq DESC LIMIT ?"
+            "SELECT channel, seq, at, principal, author, asker, kind, body FROM records WHERE channel = ? AND seq < ? ORDER BY seq DESC LIMIT ?"
         } else {
-            "SELECT channel, seq, at, principal, author, kind, body FROM records WHERE channel = ? AND seq > ? ORDER BY seq LIMIT ?"
+            "SELECT channel, seq, at, principal, author, asker, kind, body FROM records WHERE channel = ? AND seq > ? ORDER BY seq LIMIT ?"
         };
         let rows: Vec<RecordRow> = self.typed(q, vec![channel.into(), SqlStorageValue::Integer(cursor), SqlStorageValue::Integer(n as i64)])?;
         rows.into_iter().map(RecordRow::record).collect()
@@ -1052,7 +1279,7 @@ impl FragmentCell {
         }
         if !writes.is_empty() {
             let message = format!("{} {}", p.op, p.id());
-            match self.commit_files(&key, &writes, &BTreeMap::new(), &message, &p.principal, p.depth).await {
+            match self.commit_files(&key, &writes, &BTreeMap::new(), &message, &p.principal, None, p.depth).await {
                 Ok(crate::files::Wrote::Commit(_)) => {}
                 Ok(crate::files::Wrote::Conflict(why)) => unreachable!("a mutation's commit expects nothing, so nothing conflicts: {why}"),
                 Err(e) => return self.after_failure(p, e).await,
@@ -1063,7 +1290,7 @@ impl FragmentCell {
     }
 
     async fn apply_record(&self, p: &Pending, author: Author, op: (&str, i64), channel: &str, kind: &str, body: &Value) -> CellResult<()> {
-        let (record, appended) = self.append_once(channel, &p.principal, author, kind, body, op)?;
+        let (record, appended) = self.append_once(channel, (&p.principal, author, None), kind, body, op)?;
         self.published(&record, appended, p.depth + 1, &mut js::Laps::start()).await?;
         Ok(())
     }

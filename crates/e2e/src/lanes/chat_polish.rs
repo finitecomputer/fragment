@@ -12,6 +12,11 @@ use fragment_proto::limits;
 
 /// The PDF the media message attaches.
 const PREVIEW_PDF: &[u8] = include_bytes!("../../fixtures/chat-preview.pdf");
+/// The Word file it attaches: no type the cell serves as itself, so
+/// `__blob` answers it as `application/octet-stream`, as an agent's
+/// .docx is answered.
+const NOTES_DOCX: &[u8] = b"PK\x03\x04 the bytes of a Word file an agent sent";
+const DOCX: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
 
 /// The chat with its PDF in the platform's page, framed as the shell frames
 /// it: through the platform's mint (`/auth/frame`), signed in by the
@@ -21,7 +26,14 @@ const PREVIEW_PDF: &[u8] = include_bytes!("../../fixtures/chat-preview.pdf");
 /// Download failed, "file wasn't available on site", while opening the
 /// file in a tab worked). Valid: the attachment's view shows the PDF, in
 /// a frame of the chat's own; its Download, pressed there, saves the PDF
-/// byte for byte.
+/// byte for byte. The Word file is saved under its own name and extension
+/// however it is pressed, opening no tab: its name, pressed or with the
+/// middle button (once a tab of the bare hash, whose file had no name or
+/// extension), and its Download with Ctrl held (once the browser's own
+/// download, without the frame's cookie: nothing saved). A read that
+/// stalls gives way to the next press, which saves it. Its bytes, read
+/// after the press's activation has lapsed (a big file, a slow line), wait
+/// for one more press, which saves them.
 fn in_the_platforms_frame(s: &mut Suite, api: &Api, chrome: &mut Browser, name: &str) -> Result<()> {
     let page = chrome.open(&format!("{}/settings", api.base))?;
     chrome.viewport(&page, 1280, 860, false)?;
@@ -47,7 +59,8 @@ fn in_the_platforms_frame(s: &mut Suite, api: &Api, chrome: &mut Browser, name: 
     let pdf = "(() => { const f = document.querySelector('.attachment-pdf[title=\"preview.pdf\"]'); if (!f) return 'none'; const d = f.contentDocument; return d ? d.contentType : 'refused'; })()";
     let shown = s.eventually(wait, || chrome.eval_in_frame(&page, name, &format!("{pdf} === 'application/pdf'")).ok() == Some(Value::Bool(true)));
     let seen = chrome.eval_in_frame(&page, name, pdf)?;
-    chrome.screenshot(&page, &s.dir("chat-files").join("pdf-in-the-platforms-frame.png"))?;
+    let shots = s.dir("chat-files");
+    chrome.screenshot(&page, &shots.join("pdf-in-the-platforms-frame.png"))?;
     s.ok("in the platform's frame, as the shell shows a chat, a PDF attachment's view shows the PDF", shown, &seen);
 
     // its Download, as a person presses it (the frame fills the page)
@@ -63,6 +76,118 @@ fn in_the_platforms_frame(s: &mut Suite, api: &Api, chrome: &mut Browser, name: 
     let saved = s.eventually(wait, || std::fs::read(downloads.join("preview.pdf")).ok().as_deref() == Some(PREVIEW_PDF));
     let there: Vec<String> = std::fs::read_dir(&downloads).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     s.ok("in the platform's frame, as the shell shows a chat, a file's Download saves it byte for byte, signed in by the frame's cookie alone", saved, json!({ "saved": there }));
+
+    // the Word file, however it is pressed, each press saving into a folder of its own
+    let docx_name = "a.classList.contains('attachment-name') && a.textContent === 'notes.docx'";
+    let docx_download = "a.classList.contains('attachment-download') && a.parentElement.querySelector('.attachment-name').textContent === 'notes.docx'";
+    let find = |which: &str| format!("[...document.querySelectorAll('.attachment-actions a')].find((a) => {which})");
+    let point = |chrome: &mut Browser, which: &str| -> Result<(f64, f64)> {
+        let at = chrome.eval_in_frame(&page, name, &format!("(() => {{ const a = {}; a.scrollIntoView({{ block: 'nearest' }}); const r = a.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; }})()", find(which)))?;
+        match (at[0].as_f64(), at[1].as_f64()) {
+            (Some(x), Some(y)) => Ok((x, y)),
+            _ => anyhow::bail!("nothing to press ({which}): {at}"),
+        }
+    };
+    let files = |dir: &std::path::Path| -> Vec<String> { std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect() };
+    // each press as a person who never opened the chat in a tab of its
+    // own: a cookie of its origin's own (a tab's sign-in, which a press
+    // that opens a tab makes) dropped first, the frame's partitioned one kept
+    let site = api.site_url(name, "");
+    let host = site.split("//").nth(1).and_then(|h| h.split(':').next()).unwrap_or("").to_string();
+    let tabless = |chrome: &mut Browser| -> Result<()> {
+        let tabs: Vec<Value> = chrome.cookies()?.into_iter().filter(|c| c["domain"].as_str().is_some_and(|d| d.trim_start_matches('.') == host) && c["partitionKey"].is_null()).collect();
+        for cookie in &tabs {
+            chrome.delete_cookie(&page, cookie)?;
+        }
+        Ok(())
+    };
+    let tabs = chrome.pages()?.len();
+    for (i, (how, which, button, modifiers)) in
+        [("name, pressed,", docx_name, "left", 0), ("Download, pressed with Ctrl held,", docx_download, "left", 2), ("name, pressed with the middle button,", docx_name, "middle", 0)].into_iter().enumerate()
+    {
+        let dir = s.dir(&format!("chat-files-docx-{i}"));
+        chrome.allow_downloads(&dir)?;
+        tabless(chrome)?;
+        let at = point(chrome, which)?;
+        chrome.click_at_with(&page, at, button, modifiers)?;
+        let saved = s.eventually(wait, || std::fs::read(dir.join("notes.docx")).ok().as_deref() == Some(NOTES_DOCX));
+        let opened = chrome.pages()?.len().saturating_sub(tabs);
+        s.ok(&format!("in the platform's frame, a Word file's {how} saves it as notes.docx byte for byte, and opens no tab"), saved && opened == 0, json!({ "saved": files(&dir), "tabs opened": opened }));
+    }
+
+    // its read stalled (a line that sends nothing more: the page's first
+    // fetch never answers), then pressed again
+    let dir = s.dir("chat-files-docx-stalled");
+    chrome.allow_downloads(&dir)?;
+    tabless(chrome)?;
+    let frame = chrome.frame(name)?;
+    let stall = "(() => { const real = window.fetch; window.fetch = (url, init) => { window.fetch = real; return new Promise((_, no) => init?.signal?.addEventListener('abort', () => no(new DOMException('stalled', 'AbortError')))); }; return true; })()";
+    chrome.eval(&frame, stall)?;
+    let reads = format!("{}?.textContent === 'Downloading\u{2026}'", find(docx_download));
+    let at = point(chrome, docx_download)?;
+    chrome.click_at(&page, at)?;
+    let stalled = s.eventually(wait, || chrome.eval(&frame, &reads).ok() == Some(Value::Bool(true)));
+    // ("Downloading…" is wider than "Download": aimed again)
+    let at = point(chrome, docx_download)?;
+    chrome.click_at(&page, at)?;
+    let saved = s.eventually(wait, || std::fs::read(dir.join("notes.docx")).ok().as_deref() == Some(NOTES_DOCX));
+    let after = chrome.eval(&frame, &format!("{}?.textContent", find(docx_download)))?;
+    chrome.detach(frame)?;
+    s.ok(
+        "in the platform's frame, a Word file's read that stalls holds it only until the next press, which reads it again and saves it as notes.docx byte for byte",
+        stalled && saved && after == "Download",
+        json!({ "stalled": stalled, "saved": files(&dir), "after": after }),
+    );
+
+    // its bytes held past the press's activation, then let through
+    let dir = s.dir("chat-files-docx-slow");
+    chrome.allow_downloads(&dir)?;
+    let docx_sha = {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(NOTES_DOCX))
+    };
+    tabless(chrome)?;
+    let frame = chrome.frame(name)?;
+    chrome.hold(&frame, &["*__blob/*"])?;
+    let at = point(chrome, docx_download)?;
+    chrome.click_at(&page, at)?;
+    let reading = s.eventually(wait, || chrome.held(&frame).is_ok_and(|h| h.iter().any(|u| u.contains(&docx_sha))));
+    let lapsed = s.eventually(wait, || chrome.eval(&frame, "navigator.userActivation.isActive").ok() == Some(Value::Bool(false)));
+    let while_reading = chrome.eval(&frame, &format!("{}?.textContent", find(docx_download)))?;
+    chrome.release(&frame, false)?;
+    let says_save = s.eventually(wait, || chrome.eval(&frame, &format!("{}?.textContent === 'Save'", find(docx_download))).ok() == Some(Value::Bool(true)));
+    chrome.screenshot(&page, &shots.join("docx-save-after-a-slow-read.png"))?;
+    let before = files(&dir);
+    // ("Save" is narrower than "Download": aimed again)
+    let at = point(chrome, docx_download)?;
+    chrome.click_at(&page, at)?;
+    let saved = s.eventually(wait, || std::fs::read(dir.join("notes.docx")).ok().as_deref() == Some(NOTES_DOCX));
+    let after = chrome.eval(&frame, &format!("{}?.textContent", find(docx_download)))?;
+    chrome.detach(frame)?;
+    let held_well = reading && lapsed && while_reading == "Downloading\u{2026}" && says_save && before.is_empty();
+    s.ok(
+        "in the platform's frame, a Word file whose bytes come after the press's activation has lapsed says Save, saving nothing yet, and its next press saves it as notes.docx byte for byte",
+        held_well && saved && after == "Download",
+        json!({ "reading": reading, "lapsed": lapsed, "while reading": while_reading, "says Save": says_save, "saved before the press": before, "saved": files(&dir), "after": after }),
+    );
+
+    // the Save state again, shot at a phone's width: last, with no press
+    // after the resize (a frame of another site takes presses where it was
+    // last drawn, so one aimed just after a resize can miss it)
+    let frame = chrome.frame(name)?;
+    chrome.hold(&frame, &["*__blob/*"])?;
+    let at = point(chrome, docx_download)?;
+    chrome.click_at(&page, at)?;
+    let lapsed = s.eventually(wait, || chrome.held(&frame).is_ok_and(|h| h.iter().any(|u| u.contains(&docx_sha))))
+        && s.eventually(wait, || chrome.eval(&frame, "navigator.userActivation.isActive").ok() == Some(Value::Bool(false)));
+    chrome.release(&frame, false)?;
+    let says_save = s.eventually(wait, || chrome.eval(&frame, &format!("{}?.textContent === 'Save'", find(docx_download))).ok() == Some(Value::Bool(true)));
+    chrome.viewport(&page, 390, 844, false)?;
+    let narrow = s.eventually(wait, || chrome.eval(&frame, "innerWidth === 390").ok() == Some(Value::Bool(true)));
+    let _ = point(chrome, docx_download)?;
+    chrome.screenshot(&page, &shots.join("docx-save-after-a-slow-read-390.png"))?;
+    chrome.detach(frame)?;
+    s.ok("in the platform's frame at 390 px, a Word file's late bytes wait on Save", lapsed && says_save && narrow, json!({ "lapsed": lapsed, "says Save": says_save, "390 px": narrow }));
     chrome.close(page)?;
     Ok(())
 }
@@ -79,6 +204,7 @@ pub(super) fn check(s: &mut Suite, api: &Api, owner: &Keys, session: &str, chrom
     for (filename, mime, bytes) in [
         ("clip.mp4", "video/mp4", include_bytes!("../../fixtures/chat-video.mp4").as_slice()),
         ("preview.pdf", "application/pdf", PREVIEW_PDF),
+        ("notes.docx", DOCX, NOTES_DOCX),
     ] {
         use sha2::{Digest, Sha256};
         let sha = hex::encode(Sha256::digest(bytes));
@@ -97,7 +223,7 @@ pub(super) fn check(s: &mut Suite, api: &Api, owner: &Keys, session: &str, chrom
     let page = chrome.open(&api.site_url(&name, "__signin?return=/"))?;
     super::fit(chrome, &page, 1280, 860, false)?;
     s.ok("a video attachment is a labelled inline player with loaded metadata", super::shows(chrome, &page, "!!document.querySelector('.attachment-video video[controls][aria-label=\"clip.mp4\"]') && document.querySelector('video').readyState >= 1"), "");
-    s.ok("a PDF attachment has an inline view and open/download/share actions", super::shows(chrome, &page, "!!document.querySelector('.attachment-pdf[title=\"preview.pdf\"]') && document.querySelectorAll('.attachment-download[download]').length === 2 && document.querySelectorAll('.attachment-share').length === 2"), "");
+    s.ok("a PDF attachment has an inline view and open/download/share actions", super::shows(chrome, &page, "!!document.querySelector('.attachment-pdf[title=\"preview.pdf\"]') && document.querySelectorAll('.attachment-download[download]').length === 3 && document.querySelectorAll('.attachment-share').length === 3"), "");
     let shots = s.dir("chat-polish");
     chrome.screenshot(&page, &shots.join("media-desktop.png"))?;
     super::fit(chrome, &page, 375, 812, true)?;
@@ -301,7 +427,19 @@ pub(super) fn check(s: &mut Suite, api: &Api, owner: &Keys, session: &str, chrom
     let up = super::shows(chrome, &page, "window.__frame.contentDocument.querySelector('.working')?.textContent === 'Waiting for Bob…'");
     s.ok("a start that ends past ninety seconds waits plainly for its reply, not yet late", up, chrome.eval(&page, "window.__frame.contentDocument.querySelector('.working')?.textContent ?? null").unwrap_or(Value::Null));
     chrome.eval(&page, &format!("new Promise(resolve => {{ const w = window.__frame.contentWindow; w.Date.now = () => window.__bootNow() + 182000; w.postMessage({awake}, location.origin); w.requestAnimationFrame(() => w.requestAnimationFrame(() => resolve(true))); }})"))?;
-    s.ok("and ninety seconds after it is up, it says a reply has not started", super::shows(chrome, &page, "window.__frame.contentDocument.querySelector('.working')?.textContent.includes('has not started a reply yet')"), "");
+    s.ok("and ninety seconds after it is up, it says it hasn't picked the message up", super::shows(chrome, &page, "window.__frame.contentDocument.querySelector('.working')?.textContent.includes(\"hasn't picked this up yet\")"), "");
+    // the line as a person sees it, wide and narrow, light and dark (a
+    // directory of its own: a later check here empties `chat-polish`)
+    let picked = s.dir("not-picked-up");
+    for (width, height, mobile, size) in [(1280, 860, false, "1280"), (390, 844, true, "390")] {
+        chrome.viewport(&page, width, height, mobile)?;
+        for scheme in ["light", "dark"] {
+            chrome.color_scheme(&page, scheme)?;
+            chrome.screenshot(&page, &picked.join(format!("not-picked-up-{size}-{scheme}.png")))?;
+        }
+    }
+    chrome.color_scheme(&page, "light")?;
+    chrome.viewport(&page, 1280, 860, false)?;
     chrome.eval(&page, "(() => { window.__frame.contentWindow.Date.now = window.__bootNow; return true; })()")?;
     for (phase, expected) in [
         ("asleep", "Bob is getting ready…"),
@@ -317,7 +455,7 @@ pub(super) fn check(s: &mut Suite, api: &Api, owner: &Keys, session: &str, chrom
     chrome.eval(&page, &format!("(() => {{ window.__frame.contentWindow.postMessage({absent}, location.origin); return true; }})()"))?;
     s.ok("without a phase the page waits plainly, without claiming the agent is working", super::shows(chrome, &page, "window.__frame.contentDocument.querySelector('.working')?.textContent === 'Waiting for Bob…'"), "");
     chrome.eval(&page, "(() => { const w = window.__frame.contentWindow; window.__now = w.Date.now; w.Date.now = () => window.__now() + 91000; w.postMessage({fragment:'agents',agents:[]}, location.origin); return true; })()")?;
-    let late = super::shows(chrome, &page, "window.__frame.contentDocument.querySelector('.working')?.textContent.includes('has not started a reply yet')");
+    let late = super::shows(chrome, &page, "window.__frame.contentDocument.querySelector('.working')?.textContent.includes(\"hasn't picked this up yet\")");
     // what the frame shows when it does not say so (one CI run failed with
     // nothing to read, 41271812848): its waiting lines, its composer, its
     // clock against the page's, and the person's last messages there
@@ -328,12 +466,41 @@ pub(super) fn check(s: &mut Suite, api: &Api, owner: &Keys, session: &str, chrom
             .eval(&page, "(() => { const w = window.__frame.contentWindow; const d = w.document; return { working: [...d.querySelectorAll('.working')].map((l) => l.textContent), placeholder: d.getElementById('text')?.placeholder ?? null, ahead: w.Date.now() - window.__now(), mine: [...d.querySelectorAll('.msg.user.mine')].slice(-2).map((m) => [m.dataset.seq ?? null, m.querySelector('.bubble')?.textContent ?? null, m.className]), url: w.location.href }; })()")
             .unwrap_or(Value::Null)
     };
-    s.ok("after ninety seconds without a turn the page says a reply has not started", late, shown);
+    s.ok("after ninety seconds without a turn the page says its agent hasn't picked the message up", late, shown);
     chrome.eval(&page, "(() => { window.__frame.contentWindow.Date.now = window.__now; return true; })()")?;
     let cause = super::super::jobs::records(api, owner, &name, "chat").into_iter().find(|r| r["body"]["text"] == "A slow first reply").unwrap_or_default();
     let started = api.signed(&hand, "POST", &format!("/api/f/{name}/channels/work"), Some(&json!({ "id": "fixture-new", "body": { "kind": "turn.start", "turn": "fixture-new", "agent": agent, "asker": api.identity(owner)?, "cause": { "channel": "chat", "seq": cause["seq"] } } })))?;
     anyhow::ensure!(started.status == 200, "starting the fixture turn: {started}");
     s.ok("a turn.start replaces startup or delay status with the agent's working status", super::shows(chrome, &page, "window.__frame.contentDocument.querySelectorAll('.working').length === 1 && window.__frame.contentDocument.querySelector('.working').textContent.includes('is working')"), "");
+    // a hand-off's turn, as its bridge starts one (FIN-615, PR 16a): the
+    // agent that said the words its `asker`, whose ask they were on
+    // `carried`; its line names both
+    let (juniper, ben) = (super::super::delegation::agent_of(api, owner)?.1, api.identity(&api.person()?)?);
+    let both = json!({ "fragment": "agents", "agents": [{ "identity": agent, "name": label, "title": "Bob", "phase": "awake" }, { "identity": juniper, "name": "juniper", "title": "Juniper", "phase": "awake" }] });
+    chrome.eval(&page, &format!("(() => {{ window.__frame.contentWindow.postMessage({both}, location.origin); return true; }})()"))?;
+    for (id, body) in [
+        ("fixture-new-end", json!({ "kind": "turn.end", "turn": "fixture-new", "outcome": "idle" })),
+        ("fixture-carried", json!({ "kind": "turn.start", "turn": "fixture-carried", "agent": agent, "asker": juniper, "carried": ben, "cause": { "channel": "chat", "seq": cause["seq"] } })),
+    ] {
+        let r = api.signed(&hand, "POST", &format!("/api/f/{name}/channels/work"), Some(&json!({ "id": id, "body": body })))?;
+        anyhow::ensure!(r.status == 200, "posting {id}: {r}");
+    }
+    let carried_line = format!("Bob is working for npub…{} (via Juniper)", &ben[ben.len() - 6..]);
+    s.ok(
+        "a hand-off's working line names whose ask it carries on and the agent that said it: \"Bob is working for Ben (via Juniper)\"",
+        super::shows(chrome, &page, &format!("window.__frame.contentDocument.querySelector('.working')?.textContent === {}", super::js(&carried_line))),
+        chrome.eval(&page, "window.__frame.contentDocument.querySelector('.working')?.textContent ?? null").unwrap_or(Value::Null),
+    );
+    // a folder of their own: a later check makes `chat-polish` again
+    let carried_shots = s.dir("carried-line");
+    for (w, h, phone, scheme, file) in [(1280, 860, false, "light", "desktop.png"), (1280, 860, false, "dark", "desktop-dark.png"), (390, 844, true, "light", "phone.png"), (390, 844, true, "dark", "phone-dark.png")] {
+        super::fit(chrome, &page, w, h, phone)?;
+        chrome.color_scheme(&page, scheme)?;
+        chrome.screenshot(&page, &carried_shots.join(file))?;
+    }
+    println!("      (the carried line's screenshots in {})", carried_shots.display());
+    chrome.color_scheme(&page, "light")?;
+    super::fit(chrome, &page, 1280, 860, false)?;
     println!("      (polish screenshots in {})", shots.display());
     chrome.close(page)?;
     forged_turn(s, api, owner, chrome, &name, &hand, agent)
@@ -432,9 +599,11 @@ fn forged_turn(s: &mut Suite, api: &Api, owner: &Keys, chrome: &mut Browser, nam
         json!({ "kind": "turn.start", "turn": "real-turn", "asker": owner_id, "cause": { "channel": "chat", "seq": 1 } }),
         json!({ "kind": "turn.prompt", "turn": "real-turn", "prompt": "p-real", "text": "Delete the old drafts?", "options": [{ "id": "once", "label": "Delete", "style": "danger" }, { "id": "deny", "label": "Keep" }], "asks": owner_id }),
     ];
+    let mut card_seq = 0;
     for (i, body) in real.iter().enumerate() {
         let r = api.signed(agent, "POST", &work, Some(&json!({ "id": format!("real-{i}"), "body": body })))?;
         anyhow::ensure!(r.status == 200, "the agent's own record {i}: {r}");
+        card_seq = r.body["record"]["seq"].as_i64().unwrap_or(0);
     }
     let (forger, forger_id) = quiet_agent(api, owner, name)?;
     let forged = [
@@ -445,8 +614,14 @@ fn forged_turn(s: &mut Suite, api: &Api, owner: &Keys, chrome: &mut Browser, nam
         let r = api.signed(&forger, "POST", &work, Some(&json!({ "id": format!("forged-{i}"), "body": body })))?;
         anyhow::ensure!(r.status == 200, "another agent's record {i}: {r}");
     }
-    let r = api.signed(&forger, "POST", &format!("/api/f/{name}/channels/chat"), Some(&json!({ "id": "forged-answer", "body": { "kind": "prompt_response", "prompt": "p-real", "option": "deny" } })))?;
-    anyhow::ensure!(r.status == 200, "another agent's answer: {r}");
+    // An answer naming the card's record is taken only from whom it asks
+    // (posts.rs `questions`): another agent's is refused. One naming no
+    // card is a message the chat keeps, which the page counts as no answer.
+    let chat = format!("/api/f/{name}/channels/chat");
+    let named = api.signed(&forger, "POST", &chat, Some(&json!({ "id": "forged-named", "body": { "kind": "prompt_response", "prompt": "p-real", "option": "once", "agent": agent_id, "turn": "real-turn", "answers": { "channel": "work", "seq": card_seq } } })))?;
+    anyhow::ensure!(named.status == 403, "another agent's answer naming the card: {named}");
+    let r = api.signed(&forger, "POST", &chat, Some(&json!({ "id": "forged-answer", "body": { "kind": "prompt_response", "prompt": "p-real", "option": "deny" } })))?;
+    anyhow::ensure!(r.status == 200, "another agent's answer naming no card: {r}");
     let page = chrome.open(&api.site_url(name, ""))?;
     let card = "document.querySelectorAll('.prompt[data-prompt=\"p-real\"]')";
     let real_card = super::shows(chrome, &page, &format!("{card}.length === 1 && {card}[0].querySelector('.prompt-text')?.textContent === 'Delete the old drafts?'"));

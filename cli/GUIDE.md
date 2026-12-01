@@ -512,7 +512,10 @@ export class App extends DurableObject {
   secret `NAME`, filled in outside your code), `job.publish(channel,
   body)`, `job.sleep("2 hours")`, `job.files.read|list|stat|write|remove`
   (`write(path, content, {expect: sha})` compares and swaps),
-  `job.push(who, payload)`, `job.ai.text|decide|image|video(...)`. A step that
+  `job.push(who, payload)`, `job.ai.text|decide|image|video(...)`,
+  `job.read(fragment, query, input)` (another of your apps' query, read as
+  you when you started the run, only while this app is yours alone: no one
+  else in it, no link, and no one else ever wrote its code). A step that
   may pass later (429, 5xx, timeout) is retried with backoff; one that
   cannot throws a `StepError` you may catch. A job that throws is
   **held** until someone replays it.
@@ -1068,9 +1071,14 @@ copied there on the platform, never through your disk. Each folder or
 file kept gets a note under `--notes`, laid out as the home, as
 `fragment offload` leaves one (`<name>.offloaded.md`, a folder's at most
 10,000 files and 1 GB): `fragment offload --back <note>` brings it back,
-checked against the old file's CRC-32. A storage fragment holds at most
-19,984 files: one that fills says what is left; run it again with
-`--store` naming another, and it goes on. Cut off, run it again: it
+checked against the old file's CRC-32. A file storage can't hold where
+it was (a path past 300 bytes, or one git refuses, such as a worktree's
+`.git` file) is kept alone under `.long/`, by another name if git refuses
+its own; its note is still where it was. A storage fragment holds at most
+19,984 files and 15 GiB (a blob at its own size), what a person's export
+takes of one fragment: one that fills says what is left; run it again
+with `--store` naming another, and it goes on. A single file past 15 GiB
+is refused, by its name, before anything is written. Cut off, run it again: it
 keeps only what no note names yet. A file its notes keep counts only as
 the same bytes; a home that differs from them (another copy of it) is
 refused before anything is written: keep it beside, with `--notes`
@@ -1107,7 +1115,9 @@ brain), or that you only view; a link, a folder holding one, a folder
 of more than 10,000 files, a file whose name says it may hold a
 password or key (`.env`, a private key) or a folder holding one, and
 anything in the runtime's own home (`$HERMES_HOME`: its memory, skills
-and sessions) or holding it. One move or back works in a folder at a
+and sessions) or holding it. A fragment holds at most 19,984 files and
+15 GiB, what a person's export takes of one: a move past that is refused
+before anything is written; make another and move it there. One move or back works in a folder at a
 time. A file that changes after its copy is made stays where it is. What
 is stored is paid from the fragment's owner's ledger, as any fragment's
 blobs are (Your ledger).
@@ -1214,6 +1224,15 @@ made public (403 `private_while_reaching`; a secret on one its link
 opens is 403 `unshare_first`). People you add by name, at any role, are
 fine, and they can use its keys.
 
+A key that is its owner's, not the app's (their API key, their bot's
+token), stays in their Vault: they lend it to the app themselves
+(`fragment vault set <secret> --app my-thing--k3x9=API_KEY --to
+api.example.com`; an agent can't), and `{{API_KEY}}` fills from there
+wherever the app holds no `API_KEY` of its own. Its own comes first.
+Anyone who can edit the app can make it use the key, toward its hosts
+alone; it is lent nothing while its link opens it. Until it is lent, the
+fetch fails saying the app needs it.
+
 ## Rules of the road
 
 1. **The event log is truth.** Read `fragment events` before and after
@@ -1223,6 +1242,37 @@ fine, and they can use its keys.
 3. **Deploy freely.** Deploys are commits; rollback is one command.
 4. **One fragment, one problem.** A second job is a second fragment.
 5. **Plain files.** Markdown, JSON, CSV: things the next agent can diff.
+
+A service the agent's owner connected (Settings → Connections) is called
+with `fragment connection call`: it finds that connection's placeholder
+in the environment, sends it as a bearer token to the address named (one
+of the service's own hosts, where the computer swaps in a short-lived
+token), and prints the answer as it came, byte for byte. A variable
+holding the connection's placeholder (`fcx_`) is used before one holding
+a key's of the same name (`fck_`). Each connection's skill says its
+addresses and quirks; the command is the same for all of them:
+
+```
+fragment connection call linear POST https://api.linear.app/graphql --query 'query { viewer { name } }'
+fragment connection call google GET https://www.googleapis.com/drive/v3/files --param 'q=name contains "plan"' --param pageSize=10
+fragment connection call hubspot POST https://api.hubapi.com/crm/v3/objects/contacts --body '{"properties": {"email": "ada@example.com"}}'
+fragment connection call dropbox POST https://content.dropboxapi.com/2/files/download --header 'Dropbox-API-Arg: {"path": "/plan.pdf"}' --out plan.pdf
+```
+
+A refusal is one line of JSON on stderr, `{error, status, message, hint,
+body}`, and exit 1. `body` is what the service answered, as it came: read
+it for the service's own code and the field it names. `not_connected` (the
+owner has not connected it, or left this agent out) and `forbidden` (read
+only, or not this service's host) are the computer's own, and `hint` says
+what to tell the owner. A GraphQL answer that names `errors`
+is a refusal too (`graphql_errors`).
+
+A redirect is followed, and the token goes to no other host: a download
+that answers a signed address is fetched there without it. `--out <file>`
+saves an answer as it comes, whole or not at all (a file already there is
+kept unless the whole answer came), and an answer over 64 KiB with no
+`--out` is saved to a file and the file named. Never ask a person for a
+token, and never run a service's own sign-in.
 
 ## Command reference
 
@@ -1244,6 +1294,7 @@ fragment new <dir> [--template T]        fragment triggers <name>
 fragment new --list                      fragment pause|unpause <name> <op>
 fragment create <name> [--visibility V] [--template T [--title T]] [--show-tokens]
 fragment inbox <name> --payload JSON [--source S]   # the token from $FRAGMENT_INBOX_TOKEN, else stdin
+fragment connection call <connection> <METHOD> <url> [--param N=V]… [--body JSON|@file|-] [--content-type T] [--query GRAPHQL [--variables JSON]] [--header "N: V"]… [--out FILE] [--timeout S] [--env VAR]   # a connected service's API, as an agent
 fragment list                            fragment rotate <name> [--inbox] [--view]
 fragment status <name>                   fragment visibility <name> [V]
 fragment open <name>                     fragment members list|rm|leave ...
@@ -1262,8 +1313,8 @@ fragment invites                         # the invites waiting for your yes
 fragment invites accept|decline <name>   # an agent: its owner's, acting for them
 fragment sync <name> [--dir D] [--watch] [--mode M [--prune] | --live] [--apply-mass-delete]
 fragment verify <name> [--dir D]         fragment secret list|rm ...
-fragment secret set <name> <KEY> --to HOST [--to HOST] [--from-vault SECRET]   # the value from $KEY, else stdin; or moved from your Vault
-fragment vault set <secret> --agent A [--to HOST] [--header H [--format F] | --query Q | --basic user|password | --sign nip98] [--keep-value]   # a person's own (an agent 403): the value from a hidden prompt, else stdin; --keep-value keeps the one held
+fragment secret set <name> <KEY> --to HOST [--to HOST]   # the value from $KEY, else stdin
+fragment vault set <secret> --agent A|--app APP=KEY [--to HOST] [--header H [--format F] | --query Q | --basic user|password | --sign nip98] [--keep-value]   # a person's own (an agent 403): the value from a hidden prompt, else stdin; --keep-value keeps the one held; --app lends it to an app of yours as its {{KEY}}
 fragment vault list                      fragment vault rm <secret>
 fragment deploy <name> [--dir D] [--note N]
 fragment read <name> <path>              # one file at main, as a viewer may
@@ -1290,6 +1341,7 @@ fragment operator reach [--key-file F]      # FIN-352: fragments with a key or a
 fragment operator person <npub> [--key-file F]
 fragment operator pin <npub> <image> [--key-file F]
 fragment operator start-from <npub> <save> [--key-file F]   # asleep or won't wake: its next start restores that save; the newer are set aside
+fragment operator simplex-move <npub> <agent> [--dry-run | --yes | --back] [--key-file F]   # its SimpleX link from its computer into a connector of its person's own, its data carried: alone (or --dry-run) says what is next; --yes moves it, going on where it stopped; --back goes back
 fragment operator orgs [--after A] [--key-file F]
 fragment operator comp <email> [--kind seat|always-on] [--org O] [--key-file F]
 fragment operator uncomp <seat> [--key-file F]
