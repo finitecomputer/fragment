@@ -24,13 +24,13 @@
 //! the buyer whose Checkout made the subscription it has (`org_payers`).
 
 use fragment_core::org::{self, Status};
-use fragment_core::stripe::Snapshot;
-use fragment_proto::org::SeatKind;
+use fragment_core::stripe::{self as core_stripe, Snapshot, Subscription};
+use fragment_proto::org::{OrgView, SeatKind, SetTrialEnd};
 use serde::Serialize;
 
 use super::calls::{By, Call};
 use super::offers::Yes;
-use super::orgs::{fresh_id, not_found, MemberRow, MEMBER_COLUMNS};
+use super::orgs::{fresh_id, not_found, MemberRow, OrgOf, MEMBER_COLUMNS};
 use super::seat_log;
 use super::*;
 
@@ -164,6 +164,24 @@ pub(crate) struct ApplySubscription {
     pub org: String,
     pub subscription: SubscriptionCopy,
     pub at: Option<i64>,
+}
+
+/// `POST /billing/trial-end`: an operator (the router checked them) moves
+/// the end of an org's running trial, earlier or later (FIN-898;
+/// docs/billing.md, "Trials"). Its subscription is fetched from Stripe,
+/// its trial's end set there, and Stripe's answer written as any fetch of
+/// it is: the registry keeps no end of its own. Answers the org as its
+/// operators see it.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct TrialEnd {
+    pub operator: String,
+    pub org: String,
+    pub set: SetTrialEnd,
+}
+
+impl Call for TrialEnd {
+    const PATH: &'static str = "/billing/trial-end";
+    type Answer = OrgView;
 }
 
 #[derive(Serialize, Deserialize)]
@@ -502,6 +520,44 @@ impl RegistryCell {
         Ok(Applied { applied, orphan: orphan || refused })
     }
 
+    /// `TrialEnd`: Stripe's subscription, not the registry's copy, says
+    /// whether the org is in a trial and when it ends. A second ask of the
+    /// end it has asks Stripe nothing; the idempotency key names the end
+    /// it moves from, so moving back to an earlier end is never answered
+    /// by Stripe's saved reply to the first move. The operators' log keeps
+    /// each move.
+    async fn trial_end(&self, b: TrialEnd) -> CellResult<OrgView> {
+        let row = self.billing_row(&b.org)?.ok_or_else(|| not_found(format!("no org {}", b.org)))?;
+        let id = row.subscription.ok_or_else(|| CellError::invalid(format!("{} has no subscription: it is in no trial", b.org)))?;
+        let path = format!("/v1/subscriptions/{id}");
+        let stripe = crate::stripe::client(&self.env, self.cfg).await?;
+        let sub: Subscription = stripe.get(&path).await?;
+        if !core_stripe::ours(&sub.metadata, self.cfg.stripe_deployment()) {
+            return Err(CellError::host(format!("{}'s subscription {id} is not this deployment's", b.org)));
+        }
+        let was = sub.snapshot().map_err(CellError::host)?;
+        let at = b.set.trial_end;
+        let is = match core_stripe::trial_end_form(&was, at, js::now_ms() / 1000).map_err(|e| CellError::invalid(e.message()))? {
+            None => was.clone(),
+            Some(form) => {
+                let key = format!("trial-end:{id}:{}:{at}", was.trial_end.unwrap_or(0));
+                stripe.post::<Subscription>(&path, &form, &key).await?.snapshot().map_err(CellError::host)?
+            }
+        };
+        if is.trial_end != Some(at) {
+            return Err(CellError::host(format!("Stripe answered {id}'s trial end {at} with {:?}", is.trial_end)));
+        }
+        let moved = (was.trial_end != is.trial_end).then(|| format!("from {} to {at} (seconds)", was.trial_end.unwrap_or(0)));
+        let copy = SubscriptionCopy::from(is);
+        self.armed_billing(|| {
+            seat_log::by(seat_log::By::Stripe, seat_log::STRIPE)?;
+            self.apply_subscription_copy(&b.org, &copy, None)?;
+            moved.map_or(Ok(()), |detail| self.log_admin(&b.operator, "trial-end", &b.org, &detail))
+        })
+        .await?;
+        self.org_of(OrgOf { by: None, org: Some(b.org) })
+    }
+
     /// The seat a completed Checkout bought its buyer, once by its session:
     /// a new org it names made, its buyer its admin and its paid seat's
     /// holder (`Yes::Bought`), or their org that bought again paying, their
@@ -637,6 +693,7 @@ impl RegistryCell {
             ApplyCheckout::PATH => reply::<ApplyCheckout>(self.armed_billing(|| self.apply_checkout(body(bytes)?)).await),
             ApplySubscription::PATH => reply::<ApplySubscription>(self.armed_billing(|| self.apply_subscription(body(bytes)?)).await),
             CancelOrphan::PATH => reply::<CancelOrphan>(self.armed_billing(|| self.cancel_orphan(body(bytes)?)).await),
+            TrialEnd::PATH => reply::<TrialEnd>(async { self.trial_end(body(bytes)?).await }.await),
             _ => return None,
         })
     }

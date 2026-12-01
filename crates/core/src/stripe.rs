@@ -414,6 +414,54 @@ pub fn push(snapshot: &Snapshot, want: u64) -> Push {
     quantity_form(snapshot, want).map_or(Push::Nothing, Push::Quantity)
 }
 
+/// A day, in Stripe's seconds.
+pub const DAY_S: i64 = 24 * 3600;
+/// How far from now an operator may set a running trial's end (FIN-898):
+/// a few more weeks, never a seat given for good by a slip of the date.
+/// Stripe's own limit is two years.
+pub const TRIAL_END_AHEAD_MAX_S: i64 = 90 * DAY_S;
+
+/// Why a running trial's end is not moved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrialEndRefused {
+    /// The subscription is in no trial: it pays, lapsed or ended.
+    NotTrialing(Status),
+    /// The end asked is not in the future.
+    Past,
+    /// The end asked is more than `TRIAL_END_AHEAD_MAX_S` from now.
+    TooFar,
+}
+
+impl TrialEndRefused {
+    pub fn message(self) -> String {
+        match self {
+            TrialEndRefused::NotTrialing(s) => format!("its subscription is {}, not in a trial: only a running trial's end moves", s.as_str()),
+            TrialEndRefused::Past => "a trial's end is in the future".into(),
+            TrialEndRefused::TooFar => format!("a trial's end is at most {} days from now", TRIAL_END_AHEAD_MAX_S / DAY_S),
+        }
+    }
+}
+
+/// The form for `POST /v1/subscriptions/<id>` that ends `snapshot`'s
+/// running trial at `at` (seconds) instead, earlier or later, charging
+/// nothing now: at its new end Stripe charges a card added meanwhile, or
+/// cancels it, as at any trial's end. None when it ends then already.
+pub fn trial_end_form(snapshot: &Snapshot, at: i64, now_s: i64) -> Result<Option<Form>, TrialEndRefused> {
+    if snapshot.status != Status::Trialing {
+        return Err(TrialEndRefused::NotTrialing(snapshot.status));
+    }
+    if snapshot.trial_end == Some(at) {
+        return Ok(None);
+    }
+    if at <= now_s {
+        return Err(TrialEndRefused::Past);
+    }
+    if at > now_s + TRIAL_END_AHEAD_MAX_S {
+        return Err(TrialEndRefused::TooFar);
+    }
+    Ok(Some(Form::new().push("trial_end", at.to_string()).push("proration_behavior", "none")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -539,6 +587,45 @@ mod tests {
         assert!(matches!(push(&at("past_due"), 3), Push::Quantity(_)), "past due is good");
         assert_eq!(push(&at("unpaid"), 3), Push::Nothing, "lapsed: no count is pushed to it");
         assert_eq!(push(&at("active"), 1), Push::Quantity(quantity_form(&at("active"), 1).unwrap()));
+    }
+
+    /// Valid: an operator moves a running trial's end later (FIN-898's
+    /// month more) or earlier (a mistake undone), up to the cap; Stripe
+    /// charges nothing now.
+    #[test]
+    fn a_running_trial_ends_when_an_operator_says() {
+        let now = 1_000_000;
+        let snap = subscription("trialing", json!([item("si_a", SEAT_LOOKUP_KEY, 1, 10)])).snapshot().unwrap();
+        let later = trial_end_form(&snap, now + 30 * DAY_S, now).unwrap().unwrap();
+        assert_eq!(later.pairs().iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>(), [format!("trial_end={}", now + 30 * DAY_S), "proration_behavior=none".into()]);
+        assert!(trial_end_form(&snap, now + 1, now).unwrap().is_some(), "earlier, a second from now");
+        assert!(trial_end_form(&snap, now + TRIAL_END_AHEAD_MAX_S, now).unwrap().is_some(), "at the cap");
+    }
+
+    /// Replay: the end it has already changes nothing, so a second click
+    /// asks Stripe nothing.
+    #[test]
+    fn a_trial_that_ends_then_already_needs_no_change() {
+        let snap = subscription("trialing", json!([item("si_a", SEAT_LOOKUP_KEY, 1, 10)])).snapshot().unwrap();
+        assert_eq!(trial_end_form(&snap, 1_700_000_000, 1_000_000), Ok(None));
+    }
+
+    /// Invalid: a subscription in no trial, an end not in the future, and
+    /// one past the cap.
+    #[test]
+    fn a_trial_end_is_refused_outside_a_trial_or_its_window() {
+        let now = 1_000_000;
+        for s in ["active", "past_due", "canceled", "unpaid"] {
+            let snap = subscription(s, json!([item("si_a", SEAT_LOOKUP_KEY, 1, 10)])).snapshot().unwrap();
+            let refused = trial_end_form(&snap, now + DAY_S, now).unwrap_err();
+            assert_eq!(refused, TrialEndRefused::NotTrialing(snap.status), "{s}");
+            assert!(refused.message().contains(s), "{s}: {}", refused.message());
+        }
+        let snap = subscription("trialing", json!([item("si_a", SEAT_LOOKUP_KEY, 1, 10)])).snapshot().unwrap();
+        assert_eq!(trial_end_form(&snap, now, now), Err(TrialEndRefused::Past));
+        assert_eq!(trial_end_form(&snap, now - DAY_S, now), Err(TrialEndRefused::Past));
+        assert_eq!(trial_end_form(&snap, now + TRIAL_END_AHEAD_MAX_S + 1, now), Err(TrialEndRefused::TooFar));
+        assert!(TrialEndRefused::TooFar.message().contains("90 days"));
     }
 
     #[test]
