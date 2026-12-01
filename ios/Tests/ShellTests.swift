@@ -451,14 +451,16 @@ struct ShellTests {
     }
 
     /// An address leaving the sheet that opens another app names it for
-    /// "Open in …?": Apple's own apps by name, any other by its scheme. The
-    /// web names none: it leaves unasked.
+    /// "Open in …?": the person's own where they choose a default app,
+    /// FaceTime and the App Store by name, any other by its scheme. The web
+    /// names none: it leaves unasked.
     @Test func aSheetNamesTheAppAnAddressOpens() throws {
         func opener(_ raw: String) throws -> String? { WebLinks.opener(try #require(URL(string: raw))) }
         for raw in ["https://example.com/", "http://example.com/", "HTTPS://example.com/"] { #expect(try opener(raw) == nil, "\(raw) asks nothing") }
-        for (raw, app) in [("tel:+15555550100", "Phone"), ("SMS:+15555550100", "Messages"), ("mailto:someone@example.com", "Mail"),
-                           ("facetime:someone@example.com", "FaceTime"), ("maps://?q=x", "Maps"),
-                           ("itms-apps://apps.apple.com/app/id1", "App Store"), ("someapp://do/thing", "\u{201C}someapp\u{201D}")] {
+        for (raw, app) in [("tel:+15555550100", "your phone app"), ("SMS:+15555550100", "your messaging app"),
+                           ("mailto:someone@example.com", "your email app"), ("maps://?q=x", "your maps app"),
+                           ("facetime:someone@example.com", "FaceTime"), ("itms-apps://apps.apple.com/app/id1", "the App Store"),
+                           ("someapp://do/thing", "\u{201C}someapp\u{201D}")] {
             #expect(try opener(raw) == app)
         }
     }
@@ -506,6 +508,38 @@ struct ShellTests {
         #expect([navigated.asked, navigated.opened] == [["mailto:someone@example.com"], []], "a script's navigation is asked")
         let web = try await run(#"location.href = "https://example.com/paid""#)
         #expect([web.asked, web.opened] == [[], ["https://example.com/paid"]], "the web leaves unasked")
+    }
+
+    /// The sheet's question always answers, and one shows at a time, in a
+    /// window of the test host: a second asked while one shows, or while
+    /// one goes away, is Cancel at once; one taken away unanswered (its
+    /// sheet swiped down) answers Cancel; and the next is asked again.
+    @Test(.timeLimit(.minutes(1))) func aSheetsQuestionAlwaysAnswersOneAtATime() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let sheet = UIViewController()
+        window.rootViewController = sheet
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        let web = WKWebView()
+        sheet.view.addSubview(web)
+        let call = try #require(URL(string: "tel:+15555550100"))
+        /// Asked, and shown: its answer to come.
+        func shown() async throws -> Task<Bool, Never> {
+            let asked = Task { await WebContent.Coordinator.asksToOpen(web, call) }
+            for _ in 0..<200 where !(sheet.presentedViewController is UIAlertController) { try await Task.sleep(for: .milliseconds(50)) }
+            let alert = try #require(sheet.presentedViewController as? UIAlertController)
+            #expect(alert.title == "Open in your phone app?" && alert.message == "tel:+15555550100" && alert.actions.map(\.title) == ["Cancel", "Open"])
+            return asked
+        }
+        let first = try await shown()
+        #expect(await WebContent.Coordinator.asksToOpen(web, call) == false, "a second while one shows: Cancel at once")
+        sheet.dismiss(animated: true)
+        #expect(await WebContent.Coordinator.asksToOpen(web, call) == false, "a second while one goes away: Cancel at once")
+        #expect(await first.value == false, "taken away unanswered: Cancel")
+        let next = try await shown()
+        sheet.dismiss(animated: false)
+        #expect(await next.value == false, "and the next was asked")
     }
 
     /// A message's links are the URLs its words link, as drawn: Markdown

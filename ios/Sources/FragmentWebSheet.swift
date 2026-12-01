@@ -76,18 +76,20 @@ enum WebLinks {
     /// asked "Open in …?" before it goes: any scheme but the web's
     /// (`mailto:`, `tel:`, `sms:`, an app's own links), tapped or not, as a
     /// page can fake a tap (WebKit reports a script's `click()` as a link
-    /// activated). Apple's own apps by name, any other by its scheme. Nil
-    /// for the web, which leaves for the browser unasked, a script's
-    /// navigation too (a checkout or sign-in redirects there).
+    /// activated). A kind the person picks a default app for (email,
+    /// messaging, calling, maps) is named as theirs, never as Apple's;
+    /// FaceTime and the App Store by name; any other by its scheme. Nil for
+    /// the web, which leaves for the browser unasked, a script's navigation
+    /// too (a checkout or sign-in redirects there).
     static func opener(_ url: URL) -> String? {
         switch url.scheme?.lowercased() {
         case "http", "https": nil
-        case "tel": "Phone"
-        case "sms": "Messages"
-        case "mailto": "Mail"
+        case "tel": "your phone app"
+        case "sms": "your messaging app"
+        case "mailto": "your email app"
+        case "maps": "your maps app"
         case "facetime", "facetime-audio": "FaceTime"
-        case "maps": "Maps"
-        case "itms-apps", "itms-appss": "App Store"
+        case "itms-apps", "itms-appss": "the App Store"
         case let scheme: "“\(scheme ?? "")”"
         }
     }
@@ -225,8 +227,6 @@ struct WebContent: UIViewRepresentable {
         /// a test's own (`ShellTests`).
         var handOff: @MainActor (URL) -> Void = { UIApplication.shared.open($0) }
         var lets: @MainActor (WKWebView, URL) async -> Bool = { web, url in await Coordinator.asksToOpen(web, url) }
-        /// One question at a time: a page asking again while one shows is not asked.
-        private var asking = false
         init(origin: URL, platform: URL, page: WebPage, openLink: @escaping (URL) -> Bool, loading: Binding<Bool>, error: Binding<String?>) {
             self.origin = origin; self.platform = platform; self.page = page; self.openLink = openLink
             _loading = loading; _error = error
@@ -295,20 +295,33 @@ struct WebContent: UIViewRepresentable {
             return answer.ok ? answer.text : nil
         }
         /// An alert over the sheet, a page's titled by its host; it always
-        /// answers (a page waits on it): with no window to show in, as dismissed.
+        /// answers (a page waits on it), and one shows at a time. With no
+        /// window to show in, over another alert or one going away, or gone
+        /// unanswered (its sheet swiped away under it), as dismissed.
         private static func ask(_ web: WKWebView, title: String?, _ message: String, ok: String = "OK", cancel: Bool,
                                 field: String? = nil) async -> (ok: Bool, text: String?) {
             guard var top = web.window?.rootViewController else { return (false, nil) }
             while let shown = top.presentedViewController, !shown.isBeingDismissed { top = shown }
+            guard top.presentedViewController == nil, !(top is UIAlertController) else { return (false, nil) }
             return await withCheckedContinuation { reply in
+                let answer = Answer(reply)
                 let alert = UIAlertController(title: title, message: message, preferredStyle: .alert)
                 if let field { alert.addTextField { $0.text = field } }
-                if cancel { alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in reply.resume(returning: (false, nil)) }) }
-                alert.addAction(UIAlertAction(title: ok, style: .default) { [weak alert] _ in reply.resume(returning: (true, alert?.textFields?.first?.text)) })
+                if cancel { alert.addAction(UIAlertAction(title: "Cancel", style: .cancel) { _ in answer(false, nil) }) }
+                alert.addAction(UIAlertAction(title: ok, style: .default) { [weak alert] _ in answer(true, alert?.textFields?.first?.text) })
                 top.present(alert, animated: true)
             }
         }
-        /// "Open in Phone?" of an address that opens another app, the
+        /// An alert's one answer: a button's, or as dismissed once the
+        /// alert is gone without one (never shown, or taken away with its
+        /// sheet), as its buttons hold the last of it.
+        @MainActor private final class Answer {
+            private var reply: CheckedContinuation<(ok: Bool, text: String?), Never>?
+            init(_ reply: CheckedContinuation<(ok: Bool, text: String?), Never>) { self.reply = reply }
+            func callAsFunction(_ ok: Bool, _ text: String?) { reply?.resume(returning: (ok, text)); reply = nil }
+            deinit { reply?.resume(returning: (false, nil)) }
+        }
+        /// "Open in your phone app?" of an address that opens another app, the
         /// address shown as it is (percent-encoded, so nothing in it reads as
         /// the app's words), cut short past `WebLinks.shownAddress`. The web
         /// needs no asking.
@@ -326,12 +339,7 @@ struct WebContent: UIViewRepresentable {
                 if !openLink(url) { handOff(url) }
                 return
             }
-            guard !asking else { return }
-            asking = true
-            Task {
-                if await lets(web, url) { handOff(url) }
-                asking = false
-            }
+            Task { if await lets(web, url) { handOff(url) } }
         }
     }
 }

@@ -599,10 +599,10 @@ final class DevStackUITests: XCTestCase {
         let link = app.webViews.links["Text the shop"]
         XCTAssertTrue(link.waitForExistence(timeout: 20), "the shop's page loads")
         link.tap()
-        let asked = app.alerts["Open in Messages?"]
+        let asked = app.alerts["Open in your messaging app?"]
         XCTAssertTrue(asked.waitForExistence(timeout: 5), "a tapped sms: link asks first")
         XCTAssertTrue(asked.staticTexts["sms:+15555550100"].exists, "showing where it goes")
-        screenshot(app, "Open in Messages, tapped")
+        screenshot(app, "Open in your messaging app, tapped")
         asked.buttons["Cancel"].tap()
         XCTAssertTrue(asked.waitForNonExistence(timeout: 5))
         XCTAssertTrue(link.exists, "Cancel stays on the page")
@@ -616,10 +616,10 @@ final class DevStackUITests: XCTestCase {
 
         // no tap: the page's own script clicks its link as it loads
         open(app, pushy)
-        let pushed = app.alerts["Open in Phone?"]
+        let pushed = app.alerts["Open in your phone app?"]
         XCTAssertTrue(pushed.waitForExistence(timeout: 20), "a script's click is asked, as a tap is")
         XCTAssertTrue(pushed.staticTexts["tel:+15555550123"].exists)
-        screenshot(app, "Open in Phone, a script's click")
+        screenshot(app, "Open in your phone app, a script's click")
         pushed.buttons["Cancel"].tap()
         XCTAssertTrue(pushed.waitForNonExistence(timeout: 5))
         XCTAssertTrue(app.webViews.staticTexts["Pushy shop"].exists, "Cancel stays on the page")
