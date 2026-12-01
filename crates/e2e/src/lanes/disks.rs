@@ -231,8 +231,10 @@ fn disk_checks(s: &mut Suite, api: &Api) -> Result<()> {
     for which in ["back", "head"] {
         let asleep = which == "back" || put_to_sleep(s, api, &owner, &id).0;
         let set = lever_with(api, &id, json!({ "op": "fpac-head", "head": heads[which] }))?;
+        // opened as set, never fallen back past (a fall back is kept: `fell`)
+        let fell = row()["fell"].clone();
         let _ = api.signed(&owner, "POST", &format!("/api/computers/{id}/wake"), Some(&json!({})));
-        opened.push(asleep && heads[which].is_string() && set.status == 200 && awake(s));
+        opened.push(asleep && heads[which].is_string() && set.status == 200 && awake(s) && row()["fell"] == fell);
         for (path, want) in [("disk/first.txt", "one"), ("disk/cycle.txt", last.as_str()), ("disk/crash.txt", "synced")] {
             let read = talk.said(s, &format!("read {path}"))?;
             reads.push((first_line(&read) == format!("read {path}: {want}"), format!("{which}: {read}")));

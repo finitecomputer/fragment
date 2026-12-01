@@ -45,9 +45,9 @@ pub const STORED_PASS_MS: i64 = 30_000;
 /// this time.
 pub const STORED_LIST_MS: i64 = 20_000;
 const _: () = assert!(STORED_LIST_MS < STORED_PASS_MS && STORED_PASS_MS < STORED_EVERY_MS, "a listing fits its pass, and a pass its day");
-/// A count that listed its disk then asks its cleaner for a pass
-/// (cell/src/cleaner.rs), and waits this long for it, apart from the count's
-/// own `STORED_PASS_MS`: a slow pass never holds up a count, and one not
+/// Its disk's cleaner's pass (cell/src/cleaner.rs), asked at most every
+/// `STORED_EVERY_MS` beside its count, is waited on this long, apart from
+/// the count's `STORED_PASS_MS`: neither holds up the other, and one not
 /// answered by then is the next day's (what it deleted is gone; the rest
 /// is planned again).
 pub const STORED_CLEAN_MS: i64 = 60_000;

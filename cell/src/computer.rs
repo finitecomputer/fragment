@@ -56,7 +56,7 @@ use std::collections::BTreeMap;
 use fragment_core::catalog::{self, AccountHost, Kind, Takes};
 use fragment_core::computer::{
     alive, awake_batch, disk_of_df, disk_of_sizes, sizes_read, unplanned_start, reads_disk_after, restore_found_no_room, does_simplex, image_running, notices, said, valid_version, version_running, Action, Alive, Event, Images, Lifecycle, NotChosen, Phase, Plan as Restore, Rules, VaultAsked, Save, SaveNote, Saves, Saving, Socket, Step, Wake, ALARM_LATE_MS, ALIVE_MS, DISK_ALIVE_MS, DISK_DRAIN_MS, DISK_EXIT_WAIT_MS, DISK_READ, HOLD_DEADLINE_MS, HOLD_WAIT_MS, SAVE_DEADLINE_MS,
-    SAVED_DIRS, SLEEP_DEADLINE_MS, START_DEADLINE_MS, STARTS_OWED_MAX, STORED_CLEAN_MS, STORED_LIST_MS, STORED_PASS_MS, Stored,
+    SAVED_DIRS, SLEEP_DEADLINE_MS, START_DEADLINE_MS, STARTS_OWED_MAX, STORED_CLEAN_MS, STORED_EVERY_MS, STORED_LIST_MS, STORED_PASS_MS, Stored,
 };
 use fragment_core::computer::fpac;
 use fragment_core::computer::start_line::{self, DiskFacts, Facts, SleepFacts, Starts, Woke};
@@ -456,6 +456,9 @@ enum MetaKey {
     /// The test lever's age floor for its disk's cleaner (`clean-age`), in ms:
     /// a test fleet's disk has nothing a day old.
     CleanAge,
+    /// When its alarm last asked its disk's cleaner for a pass (ms): one a
+    /// day at most (`clean_due`).
+    Cleaned,
 }
 
 impl MetaKey {
@@ -497,6 +500,7 @@ impl MetaKey {
             MetaKey::SimplexMoves => "simplex_moves",
             MetaKey::Stored => "stored",
             MetaKey::CleanAge => "clean_age",
+            MetaKey::Cleaned => "cleaned",
         }
     }
 }
@@ -831,16 +835,6 @@ struct Count {
     /// Its disk's prefix, when it is on one.
     disk: Option<String>,
     saves_bytes: u64,
-    /// Its disk's cleaner's pass, asked once the count is done, when one may
-    /// run (`ComputerCell::clean_ask`).
-    clean: Option<crate::cleaner::Clean>,
-}
-
-/// A count's task's end: what it counted, and the cleaner's pass to ask
-/// after it (`clean_within`), when it counted a disk.
-struct Counted {
-    stored: Stored,
-    clean: Option<crate::cleaner::Clean>,
 }
 
 impl Count {
@@ -861,10 +855,10 @@ impl Count {
     }
 }
 
-/// Its disk's cleaner's pass, after its count (`Counted`), waited on
-/// `STORED_CLEAN_MS` at most, apart from the count's bound: the count is
-/// written and sent whatever the pass does. One that failed, or was not
-/// answered in time, changes nothing here: the next day's pass plans again.
+/// Its disk's cleaner's pass (`ComputerCell::clean_due`), a task of its own
+/// beside its count, waited on `STORED_CLEAN_MS` at most: neither waits on
+/// the other. One that failed, or was not answered in time, changes
+/// nothing here: the next day's pass plans again.
 async fn clean_within(env: &Env, ask: &crate::cleaner::Clean) {
     let bound = Delay::from(std::time::Duration::from_millis(STORED_CLEAN_MS as u64));
     let failed = match futures_util::future::select(Box::pin(crate::cleaner::ask(env, ask)), Box::pin(bound)).await {
@@ -1904,12 +1898,20 @@ impl ComputerCell {
                 return console_error!("computer stored: not counted: {}", e.message);
             }
         };
-        let (retry, env) = (self.stored_retry_ms.clone(), self.env.clone());
+        // its disk's cleaner's pass, at most daily, beside the count: one
+        // that can't count (a listing too slow) is still cleaned
+        match self.must(MetaKey::Id).and_then(|id| self.clean_due(&id)) {
+            Ok(Some(ask)) => {
+                let env = self.env.clone();
+                worker::wasm_bindgen_futures::spawn_local(async move { clean_within(&env, &ask).await });
+            }
+            Ok(None) => {}
+            Err(e) => console_error!("computer clean: not asked: {}", e.message),
+        }
+        let retry = self.stored_retry_ms.clone();
         worker::wasm_bindgen_futures::spawn_local(async move {
             let bound = Delay::from(std::time::Duration::from_millis(STORED_PASS_MS as u64));
             let error = match futures_util::future::select(Box::pin(task), Box::pin(bound)).await {
-                // its disk's cleaner's pass once the count is done, on a bound of its own
-                futures_util::future::Either::Left((Ok(Counted { clean: Some(ask), .. }), _)) => return clean_within(&env, &ask).await,
                 futures_util::future::Either::Left((Ok(_), _)) => return,
                 futures_util::future::Either::Left((Err(e), _)) => e.message,
                 futures_util::future::Either::Right(_) => format!("not done in {STORED_PASS_MS} ms"),
@@ -1927,7 +1929,21 @@ impl ComputerCell {
         if counted.is_err() {
             self.stored_retry_ms.set(js::now_ms() + STORED_RETRY_MS);
         }
-        counted.map(|c| c.stored)
+        counted
+    }
+
+    /// Its disk's cleaner's pass, when its alarm is to ask one: one may run
+    /// (`clean_ask`), and none was asked in the last `STORED_EVERY_MS`
+    /// (`Cleaned`, marked now: a pass that fails is the next day's).
+    fn clean_due(&self, id: &str) -> CellResult<Option<crate::cleaner::Clean>> {
+        let now = js::now_ms();
+        let last = self.meta(MetaKey::Cleaned)?.and_then(|ms| ms.parse::<i64>().ok());
+        if last.is_some_and(|at| (at..at.saturating_add(STORED_EVERY_MS)).contains(&now)) {
+            return Ok(None);
+        }
+        let Some(ask) = self.clean_ask(id)? else { return Ok(None) };
+        self.set_meta(MetaKey::Cleaned, &now.to_string())?;
+        Ok(Some(ask))
     }
 
     /// Its disk's cleaner's pass, when one may run (docs/computers.md, "A
@@ -1953,13 +1969,11 @@ impl ComputerCell {
     /// handles: what it reads of the computer is read now, with nothing
     /// awaited between (its saves' bytes, its disk, its life), and the task
     /// lists, counts and sends. One at a time (`counting`, until the task
-    /// ends or is dropped); already under way, the count as it stands. A
-    /// count of a disk ends naming its cleaner's pass, for its alarm's task
-    /// to ask after it (`clean_within`).
-    fn count_task(&self, back_ms: i64, send: bool) -> CellResult<std::pin::Pin<Box<dyn std::future::Future<Output = CellResult<Counted>>>>> {
+    /// ends or is dropped); already under way, the count as it stands.
+    fn count_task(&self, back_ms: i64, send: bool) -> CellResult<std::pin::Pin<Box<dyn std::future::Future<Output = CellResult<Stored>>>>> {
         if self.counting.get() {
             let stored = self.stored()?;
-            return Ok(Box::pin(async move { Ok(Counted { stored, clean: None }) }));
+            return Ok(Box::pin(async move { Ok(stored) }));
         }
         let (id, owner) = (self.must(MetaKey::Id)?, self.must(MetaKey::Owner)?);
         let mut stored = self.stored()?;
@@ -1968,21 +1982,19 @@ impl ComputerCell {
             stored.at_ms = stored.at_ms.map(|at| at - back_ms);
             self.set_meta(MetaKey::Stored, &stored.text())?;
         }
-        let count = Count { disk: self.lifecycle()?.disk().then(|| fpac::disk_prefix(&id)).flatten(), saves_bytes: self.saves()?.stored_bytes(), clean: self.clean_ask(&id)? };
+        let count = Count { disk: self.lifecycle()?.disk().then(|| fpac::disk_prefix(&id)).flatten(), saves_bytes: self.saves()?.stored_bytes() };
         let (env, sql, counting) = (self.env.clone(), self.sql(), self.counting.clone());
         counting.set(true);
         Ok(Box::pin(async move {
             let _ends = Ends(counting);
-            let mut clean = None;
             // a row owed goes before any count after it: the count is the next pass's
             if stored.owed_from_ms.is_none() && js::now_ms() >= stored.due_ms() {
                 stored = count.counted(&env, &sql, stored).await?;
-                clean = count.clean;
             }
             if send {
                 stored = send_stored(&env, &sql, &id, &owner, stored).await?;
             }
-            Ok(Counted { stored, clean })
+            Ok(stored)
         }))
     }
 
