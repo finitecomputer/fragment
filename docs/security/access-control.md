@@ -5,8 +5,9 @@ protection; FIN-584). This lists every authenticated route, the id it
 names, and where the platform checks that the caller may reach the thing
 that id names. It was written from the code on 2026-11-23, with `master` at
 `06e158bc7`, and corrected after a Codex review the same day, on `master`
-at `9094a72c5` (where `access.rs` became `permit.rs`, FIN-615). When a
-route changes, change its row here.
+at `9094a72c5` (where `access.rs` became `permit.rs`, FIN-615). On
+2026-12-01, with `master` at `bd2ffc15a`, the routes added since were
+swept in. When a route changes, change its row here.
 
 ## The short answer
 
@@ -84,7 +85,7 @@ row says so. Tests: the pure rule's exhaustive test,
 `permit::tests::no_one_reaches_more_than_their_own_standing_gives`,
 which compares `decide` with a model of the rules (caps, holds, an
 agent beside its person and a connector included) for every standing, and the `idor` e2e section
-(`crates/e2e/src/lanes/idor.rs`, not yet run), which asks the reads,
+(`crates/e2e/src/lanes/idor.rs`), which asks the reads,
 the secrets, files, blob upload, deploy, schedule, card and icon writes,
 and the owner's routes (membership changes, invites, visibility, rotate,
 delete) as a stranger, a viewer and an editor, against objects the owner
@@ -96,6 +97,7 @@ channels: the `ops` and `posts` sections do).
 |---|---|---|
 | `GET status`, `manifest`, `members`, `files`, `file?path=`, `events`, `channels`, `triggers`, `schedules`, `card`, `icon`, `address`, `search/status` | viewer; each schedule only to a role that may read its channel (FIN-655) | `fragment.rs` `status`; `plane.rs` `manifest`, `files`, `file`; `members.rs` `members`; `channels.rs` `channels`; `jobs.rs` `triggers_api`; `schedules.rs` `schedule_list`; `card.rs` `card_api`; `icon.rs` `icon_get`; `address.rs`; `searchable.rs` |
 | `GET channels/{c}`, `channels/{c}/newest` | the channel's read role (viewer for built-ins) | `channels.rs` `channel`, `newest_api` |
+| `POST channels/{c}/held` | the channel's read role; it answers only which of the caller's own post ids it holds | `channels.rs` `held_api` (`channel_reader`, then `post_key` of the caller) |
 | `GET runs`, `runs/{id}` | viewer | `jobs.rs` `runs_api`, `run_api` |
 | `GET`/`HEAD blobs/{sha}` | viewer | `blobs.rs` `get_blob` |
 | `GET storage-token?access=read` / no `access` | viewer / editor | `plane.rs` `storage_token`; the repo itself only for members (`permit::Action::Repo`) |
@@ -107,15 +109,17 @@ channels: the `ops` and `posts` sections do).
 | `POST replay`, `pause`, `schedules`; `PUT`/`DELETE schedules/{id}` | editor | `jobs.rs`; `schedules.rs` |
 | `POST search/upsert`, `search/delete`; `GET search/sources` | editor | `searchable.rs` |
 | `POST ops/{op}` | the operation's declared role. A mutation or job decides as acting, so reading through one's agent's membership lends nothing; an operation declared `public` on a public fragment is anyone's to call, a mutation or a job included, rate limited per caller (`RateLimited`) | `ops.rs` `call_op` |
+| `POST reads/{op}` | as `ops/{op}`, for a query alone (any other kind 403) | `ops.rs` `api_op`, `call_op` (`reads`) |
 | `POST channels/{c}`, `PUT channels/{c}/draft` | the channel's post role | `channels.rs` `post`, `admit_poster` |
 | `PUT members/{who}`, `DELETE members/{who}` | owner, or their own agent acting for them with their authority (not held below them, not on a connector); a member may remove themselves | `members.rs` `sharer`, `set_member`, `remove_member`; rules in `permit::agent_shares`, `refuse_set_role`, `refuse_remove`; the router refuses other agents first (`permit::agent_may_ask`) |
+| `PUT members/{agent}/lend` | a viewer who is that agent's owner, in person; an agent, or anyone acting for someone, 403; an agent not in it 404 | `members.rs` `set_lend` |
 | `PUT address` | a viewer who shares (the owner, or their agent as above) | `address.rs` `claim_address` (`shares`); reserved as sharing at the router |
 | `GET`/`POST invites`, `DELETE invites/{email}` | owner, or their own agent sharing for them | `members.rs` `sharer` |
 | `PUT visibility`, `POST rotate`, `GET`/`POST door`, `GET database`, `PUT cap` | owner | `members.rs`; `doors.rs`; `export.rs` `database`; `meter.rs` `put_cap` |
 | `DELETE` (the fragment) | owner, in person | `fragment.rs` `delete`; an agent is refused at the router (`permit::reserved`, `agent_may_ask`: `Reserved::Dangerous`) |
 | `POST subscriptions` | a member whose role may read the channel; each delivery asks again (FIN-656) | `subscriptions.rs` `subscriber`; `record_delivery` |
 | `GET subscriptions`, `DELETE subscriptions/{id}` | any signer, no membership: scoped to the signer's own, the owner's all, so another's id removes nothing (`removed: 0`) | `subscriptions.rs` `subscriptions`, `unsubscribe` (`WHERE principal = ? OR owner`) |
-| `POST inbox` | its inbox token or its code's webhook secret, no role | `fragment.rs` `inbox` |
+| `POST inbox`, `inbox/quiet` | its inbox token or its code's webhook secret, no role; `inbox/quiet` only a door's, under its code's secret (a token, or no door, 404) | `fragment.rs` (`Admits`), `jobs.rs` `inbox`, `inbox_quiet` |
 | `POST session` | the person's approved key | `auth.rs` `key_session` |
 
 The site (`https://{name}.<suffix>/…`, its pages, `__op/`, `__live`,
@@ -130,13 +134,13 @@ e2e sections test which cookies count there.
 |---|---|---|---|
 | `POST /api/fragments` (create) | the signer, who owns what they make. An agent's signature, with or without `for`, makes one for the agent's own owner: `create_fragment` takes the owner from the agent's identity (its registered owner), never from the request, so an agent signing bare reaches it too and still makes its owner's; a `for` naming anyone but its owner is refused first (`signer_for`) | `lib.rs` `signer_for`, then `create_fragment` (the maker is the agent's `owner`), then the new fragment's `create` | `create` |
 | `GET /api/fragments/watch` (WebSocket) | the signer's own list: signed, or the platform's own page with its session (Origin checked) | `lib.rs` `watch_list` | `shell` |
-| `GET /api/fragments`, `PUT /api/fragments/{name}/archived`, `dock`, `pinned`, `seen`, `GET /api/search` | the signer's own `Principal` object; `{name}` picks a row of their list | `lib.rs` (object keyed by `who.identity.id`) | `idor` (another's archive changes nothing of theirs) |
+| `GET /api/fragments`, `PUT /api/fragments/{name}/archived`, `dock`, `microphone`, `pinned`, `seen`, `GET /api/search` | the signer's own `Principal` object; `{name}` picks a row of their list | `lib.rs` (object keyed by `who.identity.id`) | `idor` (another's archive changes nothing of theirs) |
 | `POST /api/search` (across fragments) | each named fragment, asked as the signer | `across.rs` → each fragment's `search_asked` (`admit` viewer) | `idor`, `search-across` |
 | `/api/computers`, `/api/computers/{id}/…` | the computer `{id}` | `computer.rs` `ComputerCell::api` → `owned_by` (404 unless its stored owner is the signer); people only | `computers` (a stranger's restart of another's computer is 404, `RECOVERY_CHECKS`) |
 | `/api/connections`, `/{provider}/authorize`, `DELETE /{provider}?account=` | the signer's WorkOS user; an account id must be one of theirs | `connections.rs` `route`, `going`; registry `connection_signin.rs` `disconnected` (by the signer's subject) | `connections` |
 | `PUT`/`DELETE /api/connections/{provider}/key` | the signer's own Vault (an own key for a provider) | `connections.rs` → `vault::own_put` keyed by the signer | `connections` |
 | `GET /api/connections/{provider}/callback` | the state cookie of the browser that began it, and its session | `connections.rs` `callback`, `auth::trip_bound` | `connections` (PKCE, another attempt's code) |
-| `/api/vault`, `/api/vault/{name}` | the signer's own `Vault` object | `vault.rs` `route`; people only | `vault` (another person's list, delete by name) |
+| `/api/vault`, `/api/vault/{name}`, `PUT /api/vault/{name}/apps/{app}` | the signer's own `Vault` object | `vault.rs` `route`; people only | `vault` (another person's list, delete by name) |
 | `/api/export`, `/api/export/{id}/download` | the signer's own `Principal`; `{id}` among their exports | `export.rs` `route`, `downloader`; people only | `export` (anyone else's session downloads nothing, 404) |
 | `/api/ledger`, `/api/ledger/uses`, `POST /api/ledger/quote` | the signer's payer (an agent's: its owner) | `lib.rs` `ledger_route`, `payer_of` | `ledger` |
 | `POST /api/ledger/{who}/{command}` | any ledger | operators only (`orgs::operator`) | `ledger`, `orgs` |
