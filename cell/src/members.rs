@@ -54,13 +54,11 @@ use serde_json::{json, Value};
 use worker::*;
 
 /// What a request for access names (`POST /signin/ask`'s body): the life
-/// its page showed (`FragmentCell::ask_access`); none from a page shown
-/// before pages named it.
+/// its page showed (`FragmentCell::ask_access`).
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AskedOf {
-    #[serde(default)]
-    pub life: Option<String>,
+    pub life: String,
 }
 
 use crate::error::{CellError, CellResult};
@@ -1063,7 +1061,14 @@ impl FragmentCell {
     /// name made again since is another fragment, maybe another person's,
     /// and is asked nothing (404), so no one is told their email but the
     /// owner of the life they asked.
+    ///
+    /// It holds the plane's lock until the registry answers, as a step of
+    /// its plane does: a delete waits for it, so a request is kept while
+    /// its life is the name's, before that life's end forgets its requests
+    /// and before any later life's request (registry/asks.rs, `EARLIER`
+    /// and `ENDED`: Codex on #1287), however long the registry takes.
     pub(crate) async fn ask_access(&self, caller: &Caller, asked: AskedOf) -> CellResult<Response> {
+        let _held = self.plane.lock().await;
         let requester = self.may_ask(caller)?;
         self.created().map_err(|_| CellError::new(ErrorCode::NotFound, "no such fragment"))?;
         let [name, life, owner] = self.metas([MetaKey::Name, MetaKey::Npub, MetaKey::Owner])?;
@@ -1071,7 +1076,7 @@ impl FragmentCell {
             (Some(name), Some(life), Some(owner)) => (name, life, owner),
             _ => return Err(CellError::host("a fragment's life names no name, npub or owner")),
         };
-        if asked.life.is_some_and(|asked| asked != life) {
+        if asked.life != life {
             return Err(CellError::new(ErrorCode::NotFound, format!("{name} was deleted and made again since you opened this page: nothing was asked. Open it again to ask its owner now")).because(fragment_proto::Reason::Gone));
         }
         let title = self.title()?.unwrap_or_else(|| crate::share::label(&name).to_string());

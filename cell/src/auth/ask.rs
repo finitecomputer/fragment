@@ -104,7 +104,10 @@ pub(super) async fn asked(req: &mut Request, env: &Env, cfg: &Config, url: &Url)
     let who = Signed::new(live.identity, None);
     let label = esc(share::label(&name));
     // the life the page showed: a name made again since is asked nothing
-    let asked = json!({ "life": fields.get("life").filter(|l| !l.is_empty()) }).to_string();
+    let Some(life) = fields.get("life").filter(|l| !l.is_empty()) else {
+        return share::sheet_page(400, "Not asked", "<p>This page is out of date: open it again to ask its owner.</p>", true);
+    };
+    let asked = json!({ "life": life }).to_string();
     match share::ask::<Asked>(env, url, &name, &who, Method::Post, "/signin/ask", Some(asked)).await {
         // an invite came while the page was open: it, as the page would show now
         Ok(Asked { invited: true, .. }) => Ok(redirect(&signin(cfg, url, &name, &back), &[])?.with_status(303)),

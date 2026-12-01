@@ -909,7 +909,10 @@ owns it.
   page was open is shown when it is sent, and nothing is kept.
 - The page names the life it shows (its npub, a hidden field): sent after
   the name was deleted and made again, it asks no one (404), so a new
-  owner of the name never learns who asked the old one.
+  owner of the name never learns who asked the old one; one naming none
+  is refused (400). The fragment holds its plane's lock while the
+  registry keeps a request, so its delete waits for it: a life's end
+  forgets every request of that life.
 - Dismissed, it leaves the owner's notices, and stays `ACCESS_ASK_QUIET_S`
   so asking again tells them nothing. The requester is never told: asking
   again, waiting or dismissed, is answered as asked already.

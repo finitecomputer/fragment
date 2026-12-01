@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 
 use super::super::signin::{site_cookie, unframed, with_session};
 use super::super::templates::{email_of, person};
-use super::{armed, form_of, now_ms, post};
+use super::{form_of, now_ms, post};
 use crate::api::{url_enc, Api, Call};
 use crate::Suite;
 
@@ -87,7 +87,8 @@ pub(super) fn requests(s: &mut Suite, api: &Api, owner: &Keys, owner_session: &s
         from_page.status == 403 && other_purpose.status == 403 && told()?.is_empty() && mailed(s) == 0,
         format!("{from_page} {other_purpose}"),
     );
-    let sent = post(api, &page, &ann_session, &platform, &[("form", &fresh)])?;
+    let ann_life = super::value_of(&r, "name=\"life\"");
+    let sent = post(api, &page, &ann_session, &platform, &[("form", &fresh), ("life", &ann_life)])?;
     s.ok("their request is sent, and the page says so, by the email its owner sees", sent.status == 200 && sent.text.contains("Request sent") && sent.text.contains(&ann_email), &sent);
     let mail = s.mail.sent_to(&owner_email).into_iter().rev().find(|m| m.subject.contains("asked for access to"));
     s.ok(
@@ -110,7 +111,9 @@ pub(super) fn requests(s: &mut Suite, api: &Api, owner: &Keys, owner_session: &s
             }),
         json!(notices),
     );
-    let again = post(api, &page, &ann_session, &platform, &[("form", &fresh)])?;
+    let unnamed = post(api, &page, &ann_session, &platform, &[("form", &fresh)])?;
+    s.ok("a request naming no life (a page of another shape) is refused (400), asking them to open the page again", unnamed.status == 400 && unnamed.text.contains("out of date"), &unnamed);
+    let again = post(api, &page, &ann_session, &platform, &[("form", &fresh), ("life", &ann_life)])?;
     s.ok(
         "asking again says they asked already, and tells its owner nothing more: no mail, one notice",
         again.status == 200 && again.text.contains("Asked already") && mailed(s) == 1 && told()?.len() == 1,
@@ -137,8 +140,8 @@ pub(super) fn requests(s: &mut Suite, api: &Api, owner: &Keys, owner_session: &s
     // ---- dismissed: only by its owner, and asked again it tells them nothing
     let (bea, bea_session) = person(api)?;
     let bea_id = api.identity(&bea)?;
-    let form = armed(api, &page, &bea_session)?;
-    let sent = post(api, &page, &bea_session, &platform, &[("form", &form)])?;
+    let (form, life) = armed_life(api, &page, &bea_session)?;
+    let sent = post(api, &page, &bea_session, &platform, &[("form", &form), ("life", &life)])?;
     anyhow::ensure!(sent.status == 200 && sent.text.contains("Request sent"), "{bea_id} asks: {sent}");
     let mails = mailed(s);
     let dismiss = format!("/api/access-requests/{name}/dismiss");
@@ -158,7 +161,7 @@ pub(super) fn requests(s: &mut Suite, api: &Api, owner: &Keys, owner_session: &s
         dismiss_at == dismiss && dismissed.status == 200 && told()?.is_empty() && replayed.status == 404 && replayed.body["reason"] == "gone",
         format!("{dismissed} {replayed}"),
     );
-    let again = post(api, &page, &bea_session, &platform, &[("form", &form)])?;
+    let again = post(api, &page, &bea_session, &platform, &[("form", &form), ("life", &life)])?;
     s.ok(
         "asked again a while after its owner dismissed it, it tells them nothing (no notice, no mail), and the page says asked already, never that it was dismissed",
         again.status == 200 && again.text.contains("Asked already") && !again.text.contains("dismiss") && told()?.is_empty() && mailed(s) == mails,
@@ -169,8 +172,8 @@ pub(super) fn requests(s: &mut Suite, api: &Api, owner: &Keys, owner_session: &s
     // answers their invites; as itself, it may not (FIN-512)
     let (eve, eve_session) = person(api)?;
     let eve_id = api.identity(&eve)?;
-    let form = armed(api, &page, &eve_session)?;
-    let sent = post(api, &page, &eve_session, &platform, &[("form", &form)])?;
+    let (form, life) = armed_life(api, &page, &eve_session)?;
+    let sent = post(api, &page, &eve_session, &platform, &[("form", &form), ("life", &life)])?;
     anyhow::ensure!(sent.status == 200 && sent.text.contains("Request sent"), "{eve_id} asks: {sent}");
     let (hand, _) = super::super::delegation::agent_of(api, owner)?;
     let owner_id = api.identity(owner)?;
@@ -187,11 +190,11 @@ pub(super) fn requests(s: &mut Suite, api: &Api, owner: &Keys, owner_session: &s
     // them the invite, and keeps nothing (Codex on #1287)
     let (fay, fay_session) = person(api)?;
     let fay_email = email_of(&fay);
-    let form = armed(api, &page, &fay_session)?;
+    let (form, life) = armed_life(api, &page, &fay_session)?;
     let mails = mailed(s);
     let invited = api.signed(owner, "POST", &format!("/api/f/{name}/invites"), Some(&json!({ "email": fay_email, "role": "viewer" })))?;
     anyhow::ensure!(invited.status == 200, "the owner invites {fay_email}: {invited}");
-    let sent = post(api, &page, &fay_session, &platform, &[("form", &form)])?;
+    let sent = post(api, &page, &fay_session, &platform, &[("form", &form), ("life", &life)])?;
     s.ok(
         "a request sent after an invite came while its page was open shows them the invite (the fragment's sign-in), and keeps nothing: no notice, no mail",
         sent.status == 303 && sent.header("location").starts_with(&format!("/auth/fragment?name={name}&return=")) && told()?.is_empty() && mailed(s) == mails,
@@ -228,8 +231,8 @@ pub(super) fn requests(s: &mut Suite, api: &Api, owner: &Keys, owner_session: &s
     anyhow::ensure!(r.status == 200, "making {ending}: {r}");
     let (_, cy_session) = person(api)?;
     let at = format!("/auth/fragment/ask?name={ending}&return=/");
-    let form = armed(api, &at, &cy_session)?;
-    let sent = post(api, &at, &cy_session, &platform, &[("form", &form)])?;
+    let (form, life) = armed_life(api, &at, &cy_session)?;
+    let sent = post(api, &at, &cy_session, &platform, &[("form", &form), ("life", &life)])?;
     let asked_there = |api: &Api| -> Result<bool> {
         let r = api.signed(owner, "GET", "/api/notices", None)?;
         Ok(r.body["notices"].as_array().is_some_and(|l| l.iter().any(|n| n["id"].as_str().is_some_and(|id| id.starts_with(&format!("asked:{ending}:"))))))
@@ -242,6 +245,15 @@ pub(super) fn requests(s: &mut Suite, api: &Api, owner: &Keys, owner_session: &s
         format!("{sent} {r}"),
     );
     in_chrome(s, api, owner_session, &name, &page)
+}
+
+/// A request page's form token and the life it shows, once its button
+/// has armed.
+fn armed_life(api: &Api, path: &str, session: &str) -> Result<(String, String)> {
+    let r = with_session(api, "GET", path, session)?;
+    anyhow::ensure!(r.status == 200, "GET {path}: {r}");
+    std::thread::sleep(Duration::from_millis(form::DELAY_MS as u64 + 100));
+    Ok((form_of(&r), super::value_of(&r, "name=\"life\"")))
 }
 
 /// In Chrome, as people see it: the request page and its answer, at a
