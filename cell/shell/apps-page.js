@@ -1018,8 +1018,9 @@ export function createAppsPage(page, h, shelf = "apps") {
     const item = page.querySelector(`.app-row[data-fragment="${CSS.escape(aimed.name)}"]`);
     if (!item) return;
     item.scrollIntoView({ block: "start" });
+    // focus nowhere, or on what the page hid (the dock's settings pressed)
     const at = document.activeElement;
-    if (!at || at === document.body) item.querySelector(".app-row-title")?.focus({ preventScroll: true });
+    if (!at || at === document.body || !at.checkVisibility()) item.querySelector(".app-row-title")?.focus({ preventScroll: true });
   }
   for (const type of ["wheel", "touchmove", "pointerdown", "keydown"]) page.addEventListener(type, () => { if (aimed) aimed.held = false; }, { passive: true });
 
