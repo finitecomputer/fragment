@@ -33,6 +33,10 @@ pub const SLEEP_DEADLINE_MS: i64 = 6 * 60_000;
 pub const STOP_LOOK_MS: i64 = 60_000;
 /// Awake time is metered at least this often.
 pub const METER_EVERY_MS: i64 = 5 * 60_000;
+/// What a computer keeps in the platform's bucket (its saves, its disk) is
+/// counted this often, asleep or awake (`Stored`): daily, as a fragment's
+/// storage is.
+pub const STORED_EVERY_MS: i64 = 24 * 3_600_000;
 /// A running computer is heard from at least every `METER_EVERY_MS` (its
 /// alarm), or each step of a save (`SAVE_DEADLINE_MS`), behind whose run
 /// that alarm can wait (the cell's `ALARM_WALL_MS`). An event that comes

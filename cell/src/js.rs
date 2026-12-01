@@ -676,6 +676,31 @@ pub async fn blob_list(env: &Env, bucket: &str, prefix: &str) -> CellResult<(Vec
     Ok((listed.objects().iter().map(|o| o.key()).collect(), listed.truncated()))
 }
 
+/// The bytes `bucket` (a binding's name) holds under `prefix`, as R2 lists
+/// them, at most `pages` pages (up to 1000 objects each): how many, and
+/// whether any were left uncounted past them. A computer's disk is counted
+/// so for its owner's ledger (computer.rs `count_stored`).
+pub async fn blob_bytes_under(env: &Env, bucket: &str, prefix: &str, pages: usize) -> CellResult<(u64, bool)> {
+    assert!(prefix.ends_with('/') && pages > 0, "a prefix of its own, a bounded number of pages");
+    let bucket = env.bucket(bucket)?;
+    let (mut bytes, mut cursor) = (0u64, None::<String>);
+    for _ in 0..pages {
+        let listing = bucket.list().prefix(prefix);
+        let listed = match cursor.take() {
+            Some(c) => listing.cursor(c),
+            None => listing,
+        }
+        .execute()
+        .await?;
+        bytes = listed.objects().iter().map(|o| o.size()).fold(bytes, u64::saturating_add);
+        if !listed.truncated() {
+            return Ok((bytes, false));
+        }
+        cursor = Some(listed.cursor().ok_or_else(|| CellError::host("R2 listed a page with more and no cursor"))?);
+    }
+    Ok((bytes, true))
+}
+
 /// Deletes what `bucket` (a binding's name) holds under `prefix`, at most
 /// `pages` pages (R2's list, up to 1000 keys each) a call: how many it
 /// deleted, and whether any are left (the caller's to call again). A

@@ -661,6 +661,39 @@ pub(super) fn newest_save(api: &Api, id: &str) -> Value {
     lever(api, id, "saves").map(|r| r.body["saves"][0].clone()).unwrap_or(Value::Null)
 }
 
+/// What computer `id` keeps in the bucket reaches its owner's ledger
+/// (docs/ledger.md, "A computer's storage"; FIN-783): a day on from its
+/// last count, its next counts its saves' archives (`on_disk`: its disk's
+/// objects instead), and its row, kept owed with the count as a ledger
+/// that did not answer leaves it, is charged once when sent, under the
+/// count's start, as storage at R2's price.
+pub(super) fn stored_checks(s: &mut Suite, api: &Api, owner_id: &str, id: &str, on_disk: bool) -> Result<()> {
+    const DAY_MS: i64 = fragment_core::computer::STORED_EVERY_MS;
+    // its first count, unless its alarm made it: that one charges nothing
+    let first = lever(api, id, "stored")?;
+    let before = entries(api, owner_id, &format!("stored:{id}:")).len();
+    let owed = lever_with(api, id, json!({ "op": "stored", "ms": DAY_MS, "on": false }))?;
+    let counted = &owed.body["stored"];
+    let row = &counted["owed"];
+    let reference = row["ref"].as_str().unwrap_or_default().to_string();
+    let (saves, disk) = (counted["savesBytes"].as_u64().unwrap_or(0), counted["diskBytes"].as_u64().unwrap_or(0));
+    let kept = if on_disk { disk > 0 } else { saves > 0 && disk == 0 };
+    s.ok(
+        if on_disk { "a day on, its count of what it keeps is its disk's objects, its row kept owed with it" } else { "a day on, its count of what it keeps is its saves' archives, its row kept owed with it" },
+        first.status == 200 && owed.status == 200 && kept && reference.starts_with(&format!("stored:{id}:")) && row["usage"]["kind"] == "storage" && row["usage"]["class"] == "r2" && row["usage"]["byte_hours"].as_u64().is_some_and(|h| h > 0),
+        json!({ "first": first.body, "owed": owed.body }),
+    );
+    let sent = lever(api, id, "stored")?;
+    let charged = entries(api, owner_id, &format!("stored:{id}:"));
+    let once = charged.iter().filter(|e| e["ref"] == reference.as_str()).count() == 1;
+    s.ok(
+        "the row owed reaches its owner's ledger once, charged as storage",
+        sent.status == 200 && sent.body["stored"].get("owed").is_none() && charged.len() == before + 1 && once && charged.iter().all(|e| e["entry"]["charge"].as_i64().is_some_and(|c| c > 0)),
+        json!({ "sent": sent.body, "charged": charged }),
+    );
+    Ok(())
+}
+
 /// A save is asked for this long after a turn's end, once nothing more is
 /// busy (fragment_core::computer::SAVE_SETTLE_MS), and taken within a few
 /// seconds more.
@@ -3338,6 +3371,8 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
         !awake.is_empty() && awake.iter().all(|e| e["entry"]["row"]["usage"]["ms"].as_u64().is_some_and(|ms| ms > 0) && e["entry"]["charge"].as_i64().is_some_and(|c| c > 0)),
         json!(awake),
     );
+    // and what its saves keep in the bucket, counted a day on
+    stored_checks(s, api, &owner_id, &id, false)?;
     // a Vault secret bound while it sleeps, for its wake's guest (VAULT_AFTER_WAKE)
     let swapping = Swapping { owner: &owner, stranger: &stranger, id: &id, agent: &agent_name, identity: &identity, month: &month };
     let wake_secret = if fakes && scripted { Some(vault_while_asleep(api, &swapping)?) } else { None };
