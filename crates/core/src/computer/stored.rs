@@ -14,8 +14,6 @@
 //! count, `Stored::owed_batch`), which the ledger charges once. So each hour
 //! is charged once, whatever is cut where.
 
-use serde::{Deserialize, Serialize};
-
 use crate::computer::limits::STORED_EVERY_MS;
 use crate::ledger::{Meter, MeterRow};
 use crate::price::{StorageClass, Usage};
@@ -24,39 +22,41 @@ const HOUR_MS: u128 = 3_600_000;
 
 /// What a computer last counted of what it keeps in the bucket, and whether
 /// that count's row is still owed to its owner's ledger. Its own meta row
-/// (`stored`), which a release from before it never reads: plain numbers,
-/// the row made again from them as it is sent.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+/// (`stored`), which a release from before it never reads: four numbers
+/// (`text`), the row made again from them as it is sent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Stored {
     /// When it last counted (Unix ms): the next row charges from here.
     /// None: it never counted, so its first count charges nothing (time
     /// before a release that counts is not charged).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_ms: Option<i64>,
     /// What that count found: its saves' archives (`Saves::stored_bytes`).
-    #[serde(default)]
     pub saves_bytes: u64,
     /// And its disk's objects, as the bucket lists them.
-    #[serde(default)]
     pub disk_bytes: u64,
     /// The count before it, when that count's row (from it to `at_ms`, of
     /// these bytes) is still owed: one at a time, sent before any count
     /// after it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owed_from_ms: Option<i64>,
 }
 
 impl Stored {
-    /// What a meta row says, none counted for one this release cannot read
-    /// (its next count starts afresh, charging nothing for the time before).
+    /// What a meta row says (`text`'s form only), none for any other (its
+    /// next count starts afresh, charging nothing for the time before).
     pub fn read(text: &str) -> Option<Stored> {
-        serde_json::from_str(text).ok()
+        let mut parts = text.split(' ');
+        let mut next = || parts.next();
+        let time = |p: &str| if p == "-" { Some(None) } else { p.parse::<i64>().ok().map(Some) };
+        let stored = Stored { at_ms: time(next()?)?, saves_bytes: next()?.parse().ok()?, disk_bytes: next()?.parse().ok()?, owed_from_ms: time(next()?)? };
+        let whole = next().is_none() && stored.text() == text;
+        (whole && stored.owed_from_ms.is_none_or(|from| stored.at_ms.is_some_and(|at| from < at))).then_some(stored)
     }
 
-    /// Its meta row.
+    /// Its meta row: `<at> <saves bytes> <disk bytes> <owed from>`, `-` for
+    /// a time it has none of.
     pub fn text(&self) -> String {
-        serde_json::to_string(self).expect("a count serializes")
+        let time = |t: Option<i64>| t.map_or_else(|| "-".to_string(), |t| t.to_string());
+        format!("{} {} {} {}", time(self.at_ms), self.saves_bytes, self.disk_bytes, time(self.owed_from_ms))
     }
 
     /// When it next counts: at once when it never has, else a day after its
@@ -221,17 +221,20 @@ mod tests {
         assert_eq!(hours(&first) + hours(&made), GB * 49, "49 hours of a GB: once each");
     }
 
-    /// A release from before it reads none of it; a count from this one
-    /// reads back whole, a row owed included; one that is not a count reads
-    /// as none.
+    /// A count reads back whole, a row owed included, in one spelling; any
+    /// other row reads as none (counted afresh): another form, a number out
+    /// of range, a row owed from a time not before its count.
     #[test]
     fn its_row_reads_back() {
-        assert_eq!(Stored::read("{}"), Some(Stored::default()));
         let mut s = Stored::default();
+        assert_eq!((s.text().as_str(), Stored::read("- 0 0 -")), ("- 0 0 -", Some(s)));
         s.count(T, 5, 7);
-        assert_eq!(s.text(), format!(r#"{{"atMs":{T},"savesBytes":5,"diskBytes":7}}"#));
+        assert_eq!(s.text(), format!("{T} 5 7 -"));
         s.count(T + DAY, 5, 7);
+        assert_eq!(s.text(), format!("{} 5 7 {T}", T + DAY));
         assert_eq!(Stored::read(&s.text()), Some(s));
-        assert_eq!(Stored::read("not a count"), None);
+        for bad in ["", "{}", "- 0 0", "- 0 0 - -", "1 -1 0 -", "01 0 0 -", "1  0 0 -", "x 0 0 -", "- 0 0 1", "5 0 0 5", "5 0 0 6", "1 18446744073709551616 0 -"] {
+            assert_eq!(Stored::read(bad), None, "{bad:?}");
+        }
     }
 }

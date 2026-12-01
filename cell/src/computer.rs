@@ -1328,7 +1328,7 @@ impl ComputerCell {
         // look arms its first count (its alarm, set by its events, does after)
         if let Ok(Some(due)) = self.stored_due() {
             if let Err(e) = self.alarm_by(due).await {
-                console_error!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "stored": "not armed", "error": e.message }));
+                console_error!("computer stored: not armed: {}", e.message);
             }
         }
         if told.is_ok_and(|told| self.notices().is_ok_and(|now| now != told)) {
@@ -1744,7 +1744,7 @@ impl ComputerCell {
     fn stored(&self) -> CellResult<Stored> {
         let Some(text) = self.meta(MetaKey::Stored)? else { return Ok(Stored::default()) };
         Ok(Stored::read(&text).unwrap_or_else(|| {
-            console_error!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "stored": "unread", "row": text }));
+            console_error!("computer stored: an unread count, counted afresh: {text}");
             Stored::default()
         }))
     }
@@ -1766,9 +1766,10 @@ impl ComputerCell {
         Ok(Some(due.max(self.stored_retry_ms.get()).max(js::now_ms())))
     }
 
-    /// Counts what it keeps in the bucket, when a count is due (docs/ledger.md,
-    /// "Who pays"; FIN-783), and sends its row to its owner's ledger: the
-    /// row an earlier count left owed first, each until the ledger has it.
+    /// Counts what it keeps in the bucket, when a count is due and no row is
+    /// owed (docs/ledger.md, "A computer's storage"; FIN-783), then sends the
+    /// row owed to its owner's ledger, until the ledger has it: one owed
+    /// before is sent first, and the count is the next alarm's.
     /// Its saves' records, as their sizes say, and its disk's objects, as the
     /// bucket lists them (`STORED_LIST_PAGES` pages at most: past them, the
     /// rest is not charged, and logged). One count at a time. Answers what it
@@ -1795,18 +1796,23 @@ impl ComputerCell {
             stored.at_ms = stored.at_ms.map(|at| at - back_ms);
             self.set_stored(&stored)?;
         }
+        if stored.owed_from_ms.is_none() && js::now_ms() >= stored.due_ms() {
+            stored = self.count_stored_now(&id).await?;
+        }
         if send {
             stored = self.send_stored(&id, &owner, stored).await?;
         }
-        if stored.owed_from_ms.is_some() || js::now_ms() < stored.due_ms() {
-            return Ok(stored);
-        }
+        Ok(stored)
+    }
+
+    /// The count itself: its saves', and its disk's as the bucket lists them.
+    async fn count_stored_now(&self, id: &str) -> CellResult<Stored> {
         let saves = self.saves()?.stored_bytes();
-        let disk = match (self.disk()?, fpac::disk_prefix(&id)) {
+        let disk = match (self.disk()?, fpac::disk_prefix(id)) {
             (Some(_), Some(prefix)) => {
                 let (bytes, more) = js::blob_bytes_under(&self.env, js::BLOBS, &prefix, STORED_LIST_PAGES).await?;
                 if more {
-                    console_error!("{}", json!({ "computer": id, "stored": "disk listed in part", "pages": STORED_LIST_PAGES, "bytes": bytes }));
+                    console_error!("computer stored: {id}'s disk listed in part, {STORED_LIST_PAGES} pages, {bytes} bytes");
                 }
                 bytes
             }
@@ -1820,9 +1826,6 @@ impl ComputerCell {
         }
         stored.count(js::now_ms(), saves, disk);
         self.set_stored(&stored)?;
-        if send {
-            stored = self.send_stored(&id, &owner, stored).await?;
-        }
         Ok(stored)
     }
 
@@ -1834,8 +1837,8 @@ impl ComputerCell {
         let Some(batch) = stored.owed_batch(id) else { return Ok(stored) };
         match crate::ledger::ask(&self.env, owner, &batch).await {
             Ok(metered) if metered.refused.is_empty() => {}
-            Ok(metered) => console_error!("{}", json!({ "computer": id, "stored": batch.batch, "refused": metered.refused.first().map(|r| &r.why) })),
-            Err(e) if e.refused.is_some() => console_error!("{}", json!({ "computer": id, "stored": batch.batch, "refused": e.message })),
+            Ok(metered) => console_error!("computer stored: {} refused: {:?}", batch.batch, metered.refused.first().map(|r| &r.why)),
+            Err(e) if e.refused.is_some() => console_error!("computer stored: {} refused: {}", batch.batch, e.message),
             // owed still, sent again once `STORED_RETRY_MS` passed (`count_stored`)
             Err(e) => return Err(e.into()),
         }
@@ -4072,7 +4075,8 @@ impl ComputerCell {
             }
             "stored" => {
                 let stored = self.count_stored(b.ms.map_or(0, i64::from), b.on != Some(false)).await?;
-                Ok(json!({ "computer": id, "stored": stored, "owed": stored.owed_batch(&id) }))
+                let owed = stored.owed_batch(&id).map(|b| b.rows);
+                Ok(json!({ "computer": id, "atMs": stored.at_ms, "savesBytes": stored.saves_bytes, "diskBytes": stored.disk_bytes, "owed": owed }))
             }
             // its disk's row (docs/computers.md, "A disk"), as stored
             "fpac" => {

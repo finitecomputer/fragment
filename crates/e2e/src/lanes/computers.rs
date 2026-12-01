@@ -673,8 +673,8 @@ pub(super) fn stored_checks(s: &mut Suite, api: &Api, owner_id: &str, id: &str, 
     let first = lever(api, id, "stored")?;
     let before = entries(api, owner_id, &format!("stored:{id}:")).len();
     let owed = lever_with(api, id, json!({ "op": "stored", "ms": DAY_MS, "on": false }))?;
-    let counted = &owed.body["stored"];
-    let row = &owed.body["owed"]["rows"][0];
+    let counted = &owed.body;
+    let row = &owed.body["owed"][0];
     let reference = row["ref"].as_str().unwrap_or_default().to_string();
     let (saves, disk) = (counted["savesBytes"].as_u64().unwrap_or(0), counted["diskBytes"].as_u64().unwrap_or(0));
     let kept = if on_disk { disk > 0 } else { saves > 0 && disk == 0 };
