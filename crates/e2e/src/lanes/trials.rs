@@ -149,18 +149,24 @@ pub fn trials(s: &mut Suite, api: &Api) -> Result<()> {
     );
     let again = admin("PUT", &trial_at, Some(&json!({ "trialEnd": month })))?;
     s.ok("the same end again asks Stripe nothing and answers the org as it is (replay)", again.status == 200 && again.body["trialEnd"] == json!(month) && trial_moves(&s.stripe, &sub) == before + 1, &again.body);
-    // a slip undone: earlier, then the month again (a key of its own, never
-    // Stripe's saved answer to the first move)
-    let sooner = crate::api::now_s() + 10 * 86_400;
-    let back = admin("PUT", &trial_at, Some(&json!({ "trialEnd": sooner })))?;
+    // a slip undone: back to the end it had, then the month again, each
+    // asked of Stripe on a key of its own (the month's first key again
+    // would be answered by Stripe's saved reply, and change nothing)
+    let back = admin("PUT", &trial_at, Some(&json!({ "trialEnd": end })))?;
+    let at_back = s.stripe.subscription(&sub).and_then(|x| x.trial_end);
     let forth = admin("PUT", &trial_at, Some(&json!({ "trialEnd": month })))?;
     s.ok(
-        "an end moves earlier as well (a way back), and to the month again, Stripe's subscription with it each time",
-        back.status == 200 && back.body["trialEnd"] == json!(sooner) && forth.status == 200 && forth.body["trialEnd"] == json!(month) && s.stripe.subscription(&sub).is_some_and(|x| x.trial_end == Some(month)) && trial_moves(&s.stripe, &sub) == before + 3,
-        json!([back.body, forth.body]),
+        "an end moves back to the one it had (a way back), then to the month again, Stripe's subscription with it each time",
+        back.status == 200 && back.body["trialEnd"] == json!(end) && at_back == Some(end) && forth.status == 200 && forth.body["trialEnd"] == json!(month) && s.stripe.subscription(&sub).is_some_and(|x| x.trial_end == Some(month)) && trial_moves(&s.stripe, &sub) == before + 3,
+        json!([back.body, at_back, forth.body]),
     );
-    let logged = admin("GET", "/log", None)?.body["entries"].as_array().map_or(0, |e| e.iter().filter(|x| x["action"] == "trial-end" && x["target"] == kim_org.as_str()).count());
-    s.ok("each move is in the operators' log, the replay not", logged == 3, json!(logged));
+    let entries = admin("GET", "/log", None)?.body["entries"].as_array().cloned().unwrap_or_default();
+    let logged: Vec<&Value> = entries.iter().filter(|x| x["action"] == "trial-end" && x["target"] == kim_org.as_str()).collect();
+    s.ok(
+        "every ask answered is in the operators' log, the replay too (so a move whose answer was lost is still someone's)",
+        logged.len() == 4 && logged.iter().filter(|x| x["detail"].as_str().is_some_and(|d| d.contains("as it was already"))).count() == 1,
+        json!(logged),
+    );
     let refused = [
         ("an end in the past (400)", admin("PUT", &trial_at, Some(&json!({ "trialEnd": crate::api::now_s() - 60 })))?, 400),
         ("more than 90 days from now (400)", admin("PUT", &trial_at, Some(&json!({ "trialEnd": crate::api::now_s() + 91 * 86_400 })))?, 400),
@@ -172,6 +178,18 @@ pub fn trials(s: &mut Suite, api: &Api) -> Result<()> {
         "refused, and Stripe's subscription untouched: an end in the past, past the cap, a body with more, an org that isn't, or someone who is no operator",
         refused.iter().all(|(_, r, want)| r.status == *want) && trial_moves(&s.stripe, &sub) == before + 3 && s.stripe.subscription(&sub).is_some_and(|x| x.trial_end == Some(month)),
         json!(refused.iter().map(|(what, r, want)| json!([what, want, r.status, r.message()])).collect::<Vec<_>>()),
+    );
+    // a trial its payer canceled in the portal ends then however it moves,
+    // and one in its last hour may be Stripe's to end now: both are left alone
+    s.stripe.set_cancel_at_end(&sub, true).map_err(anyhow::Error::msg)?;
+    let canceling = admin("PUT", &trial_at, Some(&json!({ "trialEnd": month + 86_400 })))?;
+    s.stripe.set_cancel_at_end(&sub, false).map_err(anyhow::Error::msg)?;
+    s.stripe.set_trial_end(&sub, crate::api::now_s() + 1_800).map_err(anyhow::Error::msg)?;
+    let ending = admin("PUT", &trial_at, Some(&json!({ "trialEnd": month })))?;
+    s.ok(
+        "a trial set to cancel (400, its payer resumes it in the portal first) or ending within the hour (400) is not moved, and Stripe is asked nothing",
+        canceling.status == 400 && canceling.message().contains("portal") && ending.status == 400 && ending.message().contains("within the hour") && trial_moves(&s.stripe, &sub) == before + 3,
+        json!([canceling.status, canceling.message(), ending.status, ending.message()]),
     );
 
     // ---- its places: one bought, one held by an open Checkout, then none

@@ -522,10 +522,12 @@ impl RegistryCell {
 
     /// `TrialEnd`: Stripe's subscription, not the registry's copy, says
     /// whether the org is in a trial and when it ends. A second ask of the
-    /// end it has asks Stripe nothing; the idempotency key names the end
-    /// it moves from, so moving back to an earlier end is never answered
-    /// by Stripe's saved reply to the first move. The operators' log keeps
-    /// each move.
+    /// end it has asks Stripe nothing. Each ask has an idempotency key of
+    /// its own: setting an end is the same however often it lands, and a
+    /// key shared with an earlier move (A to B, back, then B again) would
+    /// be answered by Stripe's saved reply and change nothing. The
+    /// operators' log keeps every ask answered, the end it already had
+    /// too, so a move whose answer was lost is still someone's.
     async fn trial_end(&self, b: TrialEnd) -> CellResult<OrgView> {
         let row = self.billing_row(&b.org)?.ok_or_else(|| not_found(format!("no org {}", b.org)))?;
         let id = row.subscription.ok_or_else(|| CellError::invalid(format!("{} has no subscription: it is in no trial", b.org)))?;
@@ -537,22 +539,23 @@ impl RegistryCell {
         }
         let was = sub.snapshot().map_err(CellError::host)?;
         let at = b.set.trial_end;
-        let is = match core_stripe::trial_end_form(&was, at, js::now_ms() / 1000).map_err(|e| CellError::invalid(e.message()))? {
+        let now = js::now_ms();
+        let is = match core_stripe::trial_end_form(&was, sub.cancel_at, at, now / 1000).map_err(|e| CellError::invalid(e.message()))? {
             None => was.clone(),
-            Some(form) => {
-                let key = format!("trial-end:{id}:{}:{at}", was.trial_end.unwrap_or(0));
-                stripe.post::<Subscription>(&path, &form, &key).await?.snapshot().map_err(CellError::host)?
-            }
+            Some(form) => stripe.post::<Subscription>(&path, &form, &format!("trial-end:{id}:{at}:{now}")).await?.snapshot().map_err(CellError::host)?,
         };
         if is.trial_end != Some(at) {
             return Err(CellError::host(format!("Stripe answered {id}'s trial end {at} with {:?}", is.trial_end)));
         }
-        let moved = (was.trial_end != is.trial_end).then(|| format!("from {} to {at} (seconds)", was.trial_end.unwrap_or(0)));
+        let detail = match was.trial_end == is.trial_end {
+            true => format!("{at} (seconds), as it was already"),
+            false => format!("from {} to {at} (seconds)", was.trial_end.unwrap_or(0)),
+        };
         let copy = SubscriptionCopy::from(is);
         self.armed_billing(|| {
             seat_log::by(seat_log::By::Stripe, seat_log::STRIPE)?;
             self.apply_subscription_copy(&b.org, &copy, None)?;
-            moved.map_or(Ok(()), |detail| self.log_admin(&b.operator, "trial-end", &b.org, &detail))
+            self.log_admin(&b.operator, "trial-end", &b.org, &detail)
         })
         .await?;
         self.org_of(OrgOf { by: None, org: Some(b.org) })
