@@ -855,10 +855,10 @@ impl Count {
     }
 }
 
-/// Its disk's cleaner's pass (`ComputerCell::clean_due`), a task of its own
-/// beside its count, waited on `STORED_CLEAN_MS` at most: neither waits on
-/// the other. One that failed, or was not answered in time, changes
-/// nothing here: the next day's pass plans again.
+/// Its disk's cleaner's pass (`ComputerCell::clean_due`), after its count's
+/// attempt, waited on `STORED_CLEAN_MS` at most, apart from the count's
+/// bound. One that failed, or was not answered in time, changes nothing
+/// here: the next day's pass plans again.
 async fn clean_within(env: &Env, ask: &crate::cleaner::Clean) {
     let bound = Delay::from(std::time::Duration::from_millis(STORED_CLEAN_MS as u64));
     let failed = match futures_util::future::select(Box::pin(crate::cleaner::ask(env, ask)), Box::pin(bound)).await {
@@ -1891,33 +1891,43 @@ impl ComputerCell {
         if !self.stored_due().is_ok_and(|due| due.is_some_and(|at| at <= js::now_ms())) {
             return;
         }
+        // its disk's cleaner's pass, at most daily: after the count's
+        // attempt however it ends (a disk that can't be counted, its listing
+        // too slow, is still cleaned), never during it (what it deletes
+        // between the listing's pages would make the count part before and
+        // part after)
+        let clean = self.must(MetaKey::Id).and_then(|id| self.clean_due(&id)).unwrap_or_else(|e| {
+            console_error!("computer clean: not asked: {}", e.message);
+            None
+        });
         let task = match self.count_task(0, true) {
-            Ok(task) => task,
+            Ok(task) => Some(task),
             Err(e) => {
                 self.stored_retry_ms.set(js::now_ms() + STORED_RETRY_MS);
-                return console_error!("computer stored: not counted: {}", e.message);
+                console_error!("computer stored: not counted: {}", e.message);
+                None
             }
         };
-        // its disk's cleaner's pass, at most daily, beside the count: one
-        // that can't count (a listing too slow) is still cleaned
-        match self.must(MetaKey::Id).and_then(|id| self.clean_due(&id)) {
-            Ok(Some(ask)) => {
-                let env = self.env.clone();
-                worker::wasm_bindgen_futures::spawn_local(async move { clean_within(&env, &ask).await });
-            }
-            Ok(None) => {}
-            Err(e) => console_error!("computer clean: not asked: {}", e.message),
+        if task.is_none() && clean.is_none() {
+            return;
         }
-        let retry = self.stored_retry_ms.clone();
+        let (retry, env) = (self.stored_retry_ms.clone(), self.env.clone());
         worker::wasm_bindgen_futures::spawn_local(async move {
-            let bound = Delay::from(std::time::Duration::from_millis(STORED_PASS_MS as u64));
-            let error = match futures_util::future::select(Box::pin(task), Box::pin(bound)).await {
-                futures_util::future::Either::Left((Ok(_), _)) => return,
-                futures_util::future::Either::Left((Err(e), _)) => e.message,
-                futures_util::future::Either::Right(_) => format!("not done in {STORED_PASS_MS} ms"),
-            };
-            retry.set(js::now_ms() + STORED_RETRY_MS);
-            console_error!("computer stored: not counted: {error}");
+            if let Some(task) = task {
+                let bound = Delay::from(std::time::Duration::from_millis(STORED_PASS_MS as u64));
+                let error = match futures_util::future::select(Box::pin(task), Box::pin(bound)).await {
+                    futures_util::future::Either::Left((Ok(_), _)) => None,
+                    futures_util::future::Either::Left((Err(e), _)) => Some(e.message),
+                    futures_util::future::Either::Right(_) => Some(format!("not done in {STORED_PASS_MS} ms")),
+                };
+                if let Some(error) = error {
+                    retry.set(js::now_ms() + STORED_RETRY_MS);
+                    console_error!("computer stored: not counted: {error}");
+                }
+            }
+            if let Some(ask) = clean {
+                clean_within(&env, &ask).await;
+            }
         });
     }
 
