@@ -47,6 +47,9 @@ struct SidebarDrawer: View {
     let page: ShellPage
     let api: FragmentAPI
     var newChat: (FragmentSummary) -> Void = { _ in }
+    /// How far it's being pulled out from the screen's left edge while
+    /// closed (the shell's edge swipe): it follows the finger out.
+    var opening: CGFloat = 0
     let navigate: (ShellPage) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dragOffset: CGFloat = 0
@@ -56,16 +59,18 @@ struct SidebarDrawer: View {
         GeometryReader { geometry in
             // The screen's width on a phone; on a wider screen, a column's
             let width = min(480, max(1, geometry.size.width))
+            // open, where its own drag has it; closed, as far as it's pulled out
+            let offset = isPresented ? dragOffset : min(0, opening - width)
             ZStack(alignment: .leading) {
-                if isPresented {
-                    Color.black.opacity(0.25 * max(0, 1 + Double(dragOffset / width)))
+                if isPresented || opening > 0 {
+                    Color.black.opacity(0.25 * max(0, 1 + Double(offset / width)))
                         .ignoresSafeArea()
                         .onTapGesture { close() }
                         .accessibilityHidden(true)
                         .transition(.opacity)
                     SidebarView(library: library, page: page, api: api, newChat: newChat, navigate: navigate)
                         .frame(width: width)
-                        .offset(x: dragOffset)
+                        .offset(x: offset)
                         .transition(.move(edge: .leading))
                         .accessibilityAddTraits(.isModal)
                         .accessibilityAction(.escape) { close() }
