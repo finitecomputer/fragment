@@ -242,7 +242,7 @@ fn disk_checks(s: &mut Suite, api: &Api) -> Result<()> {
     }
     let woke = opened.iter().all(|o| *o);
     let (done, more) = (&first["cleaned"], &again["cleaned"]);
-    println!("      (its cleaner: {} of {} objects planned and deleted, {} of {} bytes; a second pass planned {})", done["deleted"], done["objects"], done["plannedBytes"], done["bytes"], more["planned"]);
+    println!("      (its cleaner: {} of {} objects planned ({} of {} bytes), {} deleted; a second pass planned {})", done["planned"], done["objects"], done["plannedBytes"], done["bytes"], done["deleted"], more["planned"]);
     // a deployment that deletes (the e2e node's), or plans alone (a hosted
     // run on one whose config says nothing: preview's default)
     let passes = match first["delete"].as_bool() {
