@@ -453,6 +453,9 @@ enum MetaKey {
     /// What it last counted of what it keeps in the bucket, and the row
     /// that count left owed to its owner's ledger (`fragment_core::computer::Stored`).
     Stored,
+    /// The test lever's age floor for its disk's cleaner (`clean-age`), in ms:
+    /// a test fleet's disk has nothing a day old.
+    CleanAge,
 }
 
 impl MetaKey {
@@ -493,6 +496,7 @@ impl MetaKey {
             MetaKey::Sizes => "sizes",
             MetaKey::SimplexMoves => "simplex_moves",
             MetaKey::Stored => "stored",
+            MetaKey::CleanAge => "clean_age",
         }
     }
 }
@@ -566,8 +570,8 @@ impl From<CellError> for Unstarted {
     }
 }
 
-// exported by the cell's build alone (lib.rs, "Two Workers, one crate")
-#[cfg_attr(not(feature = "admin"), durable_object)]
+// exported by the cell's build alone (lib.rs, "Workers, one crate")
+#[cfg_attr(not(feature = "apart"), durable_object)]
 pub struct ComputerCell {
     state: State,
     raw: JsValue,
@@ -665,7 +669,7 @@ pub struct ComputerCell {
     stored_retry_ms: Rc<std::cell::Cell<i64>>,
 }
 
-#[cfg(not(feature = "admin"))]
+#[cfg(not(feature = "apart"))]
 impl DurableObject for ComputerCell {
     fn new(state: State, env: Env) -> Self {
         let raw: JsValue = state._inner().into();
@@ -827,6 +831,9 @@ struct Count {
     /// Its disk's prefix, when it is on one.
     disk: Option<String>,
     saves_bytes: u64,
+    /// Its disk's cleaner's pass, asked before the count lists it, when one
+    /// may run (`ComputerCell::clean_ask`).
+    clean: Option<crate::cleaner::Clean>,
 }
 
 impl Count {
@@ -835,6 +842,14 @@ impl Count {
     /// not fit it is not counted this time: its count's time moves on
     /// nothing but the whole of it.
     async fn counted(&self, env: &Env, sql: &SqlStorage, mut stored: Stored) -> CellResult<Stored> {
+        if let Some(ask) = &self.clean {
+            // what it deletes is gone before the count lists the rest; one
+            // that failed changes nothing here (the next day's pass)
+            match crate::cleaner::ask(env, ask).await {
+                Ok(done) => console_log!("{}", json!({ "computer": ask.computer, "cleaned": done, "delete": ask.delete })),
+                Err(e) => console_error!("{}", json!({ "computer": ask.computer, "cleaned": "failed", "error": e.message })),
+            }
+        }
         let disk = match &self.disk {
             Some(prefix) => js::blob_bytes_under(env, js::BLOBS, prefix, STORED_LIST_PAGES, js::now_ms() + STORED_LIST_MS)
                 .await?
@@ -1900,6 +1915,25 @@ impl ComputerCell {
         counted
     }
 
+    /// Its disk's cleaner's pass, when one may run (docs/computers.md, "A
+    /// disk"; FIN-783): on a disk, asleep (no life runs to write beside it),
+    /// its head a clean sleep's, and the deployment binding the cleaner. From
+    /// the heads it stores alone, never a guest's word. A wake meanwhile is
+    /// safe: the plan deletes only what none of those heads' kept
+    /// checkpoints, nor any life from the older of them on, needs.
+    fn clean_ask(&self, id: &str) -> CellResult<Option<crate::cleaner::Clean>> {
+        let Some(disk) = self.disk()? else { return Ok(None) };
+        let Some(head) = disk.head.filter(|h| h.clean) else { return Ok(None) };
+        if self.lifecycle()?.running().is_some() || self.env.service(crate::cleaner::BINDING).is_err() {
+            return Ok(None);
+        }
+        let age_ms_min = match self.meta(MetaKey::CleanAge)?.and_then(|ms| ms.parse().ok()) {
+            Some(ms) if self.cfg.test_hooks => ms,
+            _ => fragment_core::computer::clean::CLEAN_AGE_MS_MIN,
+        };
+        Ok(Some(crate::cleaner::Clean { computer: id.to_string(), head: head.encode(), back: disk.back.map(|b| b.encode()), age_ms_min, delete: self.cfg.disk_cleaner_deletes }))
+    }
+
     /// A count of what it keeps in the bucket, as a task holding its own
     /// handles: what it reads of the computer is read now, with nothing
     /// awaited between (its saves' bytes, its disk, its life), and the task
@@ -1917,7 +1951,7 @@ impl ComputerCell {
             stored.at_ms = stored.at_ms.map(|at| at - back_ms);
             self.set_meta(MetaKey::Stored, &stored.text())?;
         }
-        let count = Count { disk: self.lifecycle()?.disk().then(|| fpac::disk_prefix(&id)).flatten(), saves_bytes: self.saves()?.stored_bytes() };
+        let count = Count { disk: self.lifecycle()?.disk().then(|| fpac::disk_prefix(&id)).flatten(), saves_bytes: self.saves()?.stored_bytes(), clean: self.clean_ask(&id)? };
         let (env, sql, counting) = (self.env.clone(), self.sql(), self.counting.clone());
         counting.set(true);
         Ok(Box::pin(async move {
@@ -3854,6 +3888,8 @@ impl ComputerCell {
     /// `fpac` reads its disk's row; `fpac-head {head}`, asleep, makes
     /// `head` its disk's newest, the head it had the one before, as a life
     /// whose last head will not open leaves it;
+    /// `clean-age {ms?}` keeps its disk's cleaner off objects younger than
+    /// `ms` alone (none: a day); `clean` makes its cleaner's pass now;
     /// `stored {ms?, on?}` reads its count of what it keeps in the bucket as
     /// it stands; `ms` puts its last count that much earlier (a day passing)
     /// and, as `on: true`, has its alarm count and send at once (its pause
@@ -4159,6 +4195,22 @@ impl ComputerCell {
                 v["holdSaves"] = json!(self.meta(MetaKey::HoldSaves)?.is_some());
                 v["stallUnhold"] = json!(self.meta(MetaKey::StallUnhold)?.is_some());
                 Ok(v)
+            }
+            "clean-age" => {
+                // its disk's cleaner keeps objects younger than `ms` (a test
+                // fleet's disk has nothing a day old); none: the day again
+                match b.ms {
+                    Some(ms) => self.set_meta(MetaKey::CleanAge, &ms.to_string())?,
+                    None => self.delete_meta(MetaKey::CleanAge)?,
+                }
+                Ok(json!({ "computer": id, "cleanAgeMs": b.ms }))
+            }
+            "clean" => {
+                // its disk's cleaner's pass now, as its count asks it: none
+                // when one may not run (awake, its head not clean, no cleaner)
+                let Some(ask) = self.clean_ask(&id)? else { return Ok(json!({ "computer": id, "cleaned": null })) };
+                let done = crate::cleaner::ask(&self.env, &ask).await?;
+                Ok(json!({ "computer": id, "cleaned": done, "delete": ask.delete }))
             }
             "stored" => {
                 let stored = match (b.on, b.ms) {
@@ -5774,8 +5826,8 @@ async fn host_answer(req: Request, env: &Env, url: &Url, id: &str, signer: Optio
 /// `model.fragment.internal`, or a host the swap catches (entry.mjs's
 /// `ComputerEgress`, whose props name the computer and the route). A class with a static method, as
 /// `InternalRoute` is: worker-build exports classes by name.
-// exported by the cell's build alone (lib.rs, "Two Workers, one crate")
-#[cfg_attr(not(feature = "admin"), wasm_bindgen(wasm_bindgen = worker::wasm_bindgen))]
+// exported by the cell's build alone (lib.rs, "Workers, one crate")
+#[cfg_attr(not(feature = "apart"), wasm_bindgen(wasm_bindgen = worker::wasm_bindgen))]
 pub struct ComputerEgress;
 
 /// `resp` with no header of the relay's family (`fragment_core::relay::
@@ -5797,7 +5849,7 @@ fn unrelayed(resp: Response, computer: &str, route: &str, path: &str) -> Respons
     resp.with_headers(headers)
 }
 
-#[cfg_attr(not(feature = "admin"), wasm_bindgen)]
+#[cfg_attr(not(feature = "apart"), wasm_bindgen)]
 impl ComputerEgress {
     /// An XFTP relay of `computer`'s ended, having carried `bytes`: its
     /// place freed and its bytes counted (fragment_core::relay). Logged on

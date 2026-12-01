@@ -23,7 +23,7 @@ pub const WORKER_BUILD_VERSION: &str = "0.8.5";
 pub const CELL_WASM_MAX_BYTES: u64 = 8_000_000;
 
 /// The most the operators' admin Worker's Wasm may be, raw: the same
-/// crate's other build (cell/src/lib.rs, "Two Workers, one crate"), which
+/// crate's other build (cell/src/lib.rs, "Workers, one crate"), which
 /// holds only what the admin's routes reach of it: 0.70 MB with its first
 /// route, most of it what every caller carries (the deployment's settings,
 /// NIP-98, serde), and 1.09 MB with all of the admin's (2026-11-20), 1.2 MB
@@ -37,6 +37,15 @@ pub const ADMIN_WASM_MAX_BYTES: u64 = 2_000_000;
 /// mark and the e2e's staged copy hold both: devstack's built.rs), beside
 /// the cell's Static Assets in `build/assets`.
 pub const ADMIN_BUILD: &str = "build/admin";
+
+/// The most the disks' cleaner Worker's Wasm may be, raw: the crate's build
+/// with the `cleaner` feature (cell/src/cleaner.rs), which reaches R2, FPAC's
+/// checkpoint format and the plan, and none of the cell's objects (FIN-783):
+/// 0.36 MB when it came (2026-12-01).
+pub const CLEANER_WASM_MAX_BYTES: u64 = 500_000;
+
+/// The cleaner Worker's build, in the cell's `build/`, as the admin's.
+pub const CLEANER_BUILD: &str = "build/cleaner";
 
 /// The cell's code generation for wasm32, beside the paths it remaps: Wasm
 /// SIMD (`simd128`, which V8 and workerd run), for the search index's int8
@@ -110,10 +119,14 @@ pub fn cell_as(profile: Profile) -> Result<()> {
     let admin = crate::devstack::outside_cargo("worker-build").args(profile.worker_build_args()).args(["--out-dir", ADMIN_BUILD, "--", "--features", "admin"]).env("CARGO_ENCODED_RUSTFLAGS", &flags).current_dir(&dir).status();
     anyhow::ensure!(admin.context("run worker-build for the admin Worker")?.success(), "worker-build for the admin Worker (--features admin) failed");
     let admin_size = wasm_built(&dir.join(ADMIN_BUILD), &local, profile, &Wasm::ADMIN)?;
+    // the disks' cleaner Worker, the same way
+    let cleaner = crate::devstack::outside_cargo("worker-build").args(profile.worker_build_args()).args(["--out-dir", CLEANER_BUILD, "--", "--features", "cleaner"]).env("CARGO_ENCODED_RUSTFLAGS", &flags).current_dir(&dir).status();
+    anyhow::ensure!(cleaner.context("run worker-build for the cleaner Worker")?.success(), "worker-build for the cleaner Worker (--features cleaner) failed");
+    let cleaner_size = wasm_built(&dir.join(CLEANER_BUILD), &local, profile, &Wasm::CLEANER)?;
     let (files, bytes) = fragment_templates::write_assets(&out.join("assets")).context("writing the release's files into cell/build/assets")?;
     building.finish()?;
     println!(
-        "built the cell ({}) for wasm32 in {:.1?}: {size}; the admin Worker: {admin_size}; and {files} files of the release, {:.2} MB, in its Static Assets",
+        "built the cell ({}) for wasm32 in {:.1?}: {size}; the admin Worker: {admin_size}; the cleaner Worker: {cleaner_size}; and {files} files of the release, {:.2} MB, in its Static Assets",
         profile.name(),
         t0.elapsed(),
         bytes as f64 / 1e6
@@ -121,7 +134,7 @@ pub fn cell_as(profile: Profile) -> Result<()> {
     Ok(())
 }
 
-/// A Worker this crate builds (cell/src/lib.rs, "Two Workers, one crate"),
+/// A Worker this crate builds (cell/src/lib.rs, "Workers, one crate"),
 /// and the most its Wasm may be.
 pub struct Wasm {
     /// Its Wasm, from the repo's root.
@@ -145,6 +158,12 @@ impl Wasm {
         max_bytes: ADMIN_WASM_MAX_BYTES,
         limit: "ADMIN_WASM_MAX_BYTES",
         why: "the admin Worker's Wasm is what its routes reach of the crate: one that reaches an object's own code, not only its calls, carries that object into it",
+    };
+    const CLEANER: Wasm = Wasm {
+        file: "cell/build/cleaner/index_bg.wasm",
+        max_bytes: CLEANER_WASM_MAX_BYTES,
+        limit: "CLEANER_WASM_MAX_BYTES",
+        why: "the cleaner Worker reaches the bucket and FPAC's format alone: one past this reaches more of the crate than its pass needs",
     };
 }
 
@@ -584,6 +603,18 @@ mod tests {
         let refused = super::within_budget(&super::Wasm::ADMIN, max + 1).unwrap_err().to_string();
         assert!(refused.starts_with(&format!("cell/build/admin/index_bg.wasm is {} bytes, over its budget of {max} bytes (excess bytes: 1; xtask/src/build.rs, ADMIN_WASM_MAX_BYTES)", max + 1)), "{refused}");
         assert!(super::Wasm::ADMIN.file.starts_with("cell/") && super::Wasm::ADMIN.file.ends_with(&format!("{}/{}", super::ADMIN_BUILD, super::devstack::built::WASM)), "its file is the one the build writes");
+    }
+
+    /// The cleaner Worker is held to its own budget, smaller still: it
+    /// reaches the bucket and FPAC's format alone (FIN-783).
+    #[test]
+    fn the_cleaner_is_held_to_its_own_budget() {
+        const _: () = assert!(super::CLEANER_WASM_MAX_BYTES < super::ADMIN_WASM_MAX_BYTES, "the cleaner is the smallest Worker");
+        let max = super::CLEANER_WASM_MAX_BYTES;
+        assert!(super::within_budget(&super::Wasm::CLEANER, max).unwrap().ends_with("remaining bytes: 0)"));
+        let refused = super::within_budget(&super::Wasm::CLEANER, max + 1).unwrap_err().to_string();
+        assert!(refused.starts_with(&format!("cell/build/cleaner/index_bg.wasm is {} bytes, over its budget of {max} bytes (excess bytes: 1; xtask/src/build.rs, CLEANER_WASM_MAX_BYTES)", max + 1)), "{refused}");
+        assert!(super::Wasm::CLEANER.file.ends_with(&format!("{}/{}", super::CLEANER_BUILD, super::devstack::built::WASM)), "its file is the one the build writes");
     }
 
     /// Goal: the cell's Wasm holds no path of the machine that built it.

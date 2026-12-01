@@ -638,6 +638,28 @@ put on disks.
   the stub's bridge as its PID 1). The runtime gives its container FUSE
   and a loop device: Cloudflare's does, and krun's on a self-hosted box;
   workerd's Docker does not.
+- **The cleaner** (FIN-783): what no head its start may open from needs
+  leaves the bucket, by FPAC's own rule (finitecomputer/fpac
+  docs/design.md, "The cleaner"), planned from the heads its DO stores,
+  never from a guest's word. It is a Worker of its own
+  (cell/src/cleaner.rs, `--features cleaner`; Paul, 2026-12-01: like the
+  admin split), bound to the bucket alone, which a sleeping computer's
+  daily count of what it keeps asks for a pass first: on a disk, asleep (no
+  life writes beside it), its head a clean sleep's. A pass lists the
+  disk's prefix whole (`cleaner::LIST_PAGES`) or plans nothing; reads the
+  head's checkpoint and the two before it (FPAC's three) and the checkpoint
+  of the head it falls back to (`back`, which a life that checkpointed
+  often may have pushed out of those three), each checked against the sum
+  its head names or R2's own; and keeps everything each names, the
+  segments a replay from any of them reads, every object of the older of
+  those two heads' lives and of every later life, and every object
+  younger than a day (`clean::CLEAN_AGE_MS_MIN`). The rest goes, at most a
+  thousand a pass (`clean::DELETES_MAX`); the next day's pass takes what is
+  left. A wake meanwhile is safe: nothing a head it may open needs is
+  planned, and the DO commits nothing from a pass. A deployment deletes
+  only when its config says `computers.disk_cleaner: "delete"`
+  (`FRAGMENT_DISK_CLEANER`); otherwise the cleaner plans alone and logs
+  what it would delete (Paul, 2026-12-01: plan-only until he flips it).
 - **A wipe** deletes its disk's objects with its saves', and is done only
   with a list begun `WIPE_SETTLE_MS` (2 minutes) after its container was
   gone: a put its route took before then, landing after an earlier list,

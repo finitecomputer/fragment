@@ -40,6 +40,9 @@ const CYCLES_MAX: u32 = 1_000;
 const CRASH_EVERY: u32 = 10;
 const FILL_MIB: u32 = 64;
 
+/// The disks' cleaner (FIN-783), checked beside DISK_CHECKS.
+const CLEAN_CHECK: &str = "asleep after many lives, its disk's cleaner (its age floor lowered: a test fleet's disk has nothing a day old) deletes what no kept checkpoint names, a second pass finds nothing more, and the wake after reads every file; then the head before it (`back`) still opens";
+
 const DISK_CHECKS: [&str; 16] = [
     "a computer made while its image goes on disks is on one: a new disk of 20,000 MiB, no head yet",
     "its first start mounts the new disk: the start line's path is disk, saying how long its mount took",
@@ -212,6 +215,29 @@ fn disk_checks(s: &mut Suite, api: &Api) -> Result<()> {
     let came_back = s.eventually(WAKE + WAKE, || view()["restored"]["generation"].as_u64().is_some_and(|g| g > before) && phase(api, &owner, &id) == "awake");
     let read = talk.said(s, "read disk/crash.txt")?;
     s.ok(DISK_CHECKS[5], wrote == "wrote disk/crash.txt" && killed.status == 200 && came_back && first_line(&read) == "read disk/crash.txt: synced", json!({ "read": read, "killed": killed.body, "view": view()["restored"] }));
+
+    // its disk's cleaner, asleep after its lives: what no kept checkpoint
+    // names goes, and every file is there after (the fallback below then
+    // opens the head before it, which the cleaner kept too)
+    let last = format!("cycle-{}", cycles() - 1);
+    let (slept, _) = put_to_sleep(s, api, &owner, &id);
+    let aged = lever_with(api, &id, json!({ "op": "clean-age", "ms": 0 }))?;
+    let first = lever(api, &id, "clean")?.body;
+    let again = lever(api, &id, "clean")?.body;
+    lever(api, &id, "clean-age")?;
+    let _ = api.signed(&owner, "POST", &format!("/api/computers/{id}/wake"), Some(&json!({})));
+    let woke = awake(s);
+    let mut reads = vec![];
+    for (path, want) in [("disk/first.txt", "one"), ("disk/cycle.txt", last.as_str()), ("disk/crash.txt", "synced")] {
+        let read = talk.said(s, &format!("read {path}"))?;
+        reads.push((first_line(&read) == format!("read {path}: {want}"), read));
+    }
+    let (done, more) = (&first["cleaned"], &again["cleaned"]);
+    s.ok(
+        CLEAN_CHECK,
+        slept && aged.status == 200 && first["delete"] == true && done["skipped"].is_null() && done["deleted"].as_u64().is_some_and(|d| d > 0) && done["deleted"] == done["planned"] && more["planned"] == 0 && woke && reads.iter().all(|(ok, _)| *ok),
+        json!({ "first": first, "again": again, "reads": reads.iter().map(|(_, r)| r).collect::<Vec<_>>() }),
+    );
 
     // a head that will not open: one naming a checkpoint never written
     let (slept, _) = put_to_sleep(s, api, &owner, &id);

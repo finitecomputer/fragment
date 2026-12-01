@@ -56,7 +56,9 @@ beside it the operators' admin Worker, as on Cloudflare: its local config
 `wrangler.admin.celld.jsonc`, co-hosted with `celld dev --with`. The
 cell's `ADMIN` binding reaches it, and its bindings of the cell's classes
 (`script_name`) reach the cell's objects; the admin hosts none and runs
-none of their code. The stack needs the fork's selfhost line with
+none of their code. The disks' cleaner Worker is co-hosted the same way
+(`wrangler.cleaner.celld.jsonc`, a second `--with`), the cell's `CLEANER`
+binding its one caller, binding the cell's blobs' bucket alone. The stack needs the fork's selfhost line with
 finitecomputer/celld#35 (`durable-object-script-name-v1`; a celld without
 it refuses to start the pair) and finitecomputer/celld#38 (the Cache API).
 Its node's settings are celld's
@@ -77,7 +79,7 @@ Every binding and runtime API master's cell uses, against the fork's
 | `durable_objects`: Migrations, and R2 `STAGE` | yes | off | the finite.computer move: unconfigured (`FRAGMENT_MIGRATIONS_MOVER` unset), as on any deployment but finite.chat's |
 | `migrations` (`new_sqlite_classes`, v1 to v4) | yes | works | |
 | `durable_objects.code_update_strategy` | accepted, no effect | works | celld reads the bindings alone; `celld dev` deploys once (`--no-watch`), and the e2e's reload restarts the node |
-| `services` (`ADMIN`: the operators' admin Worker) | yes, `Fetcher`, to the admin co-hosted beside the cell (`celld dev --with`) | works | the admin binds every one of the cell's classes by `script_name` (crates/devstack `pair_admin`): the cell's objects, as on Cloudflare |
+| `services` (`ADMIN`: the operators' admin Worker; `CLEANER`: the disks' cleaner) | yes, `Fetcher`, to each co-hosted beside the cell (`celld dev --with`) | works | the admin binds every one of the cell's classes by `script_name` (crates/devstack `pair_admin`): the cell's objects, as on Cloudflare |
 | `worker_loaders` (`LOADER`) and facets (`ctx.facets`) | yes | works | apps' facets, their databases capped past the cell's own (`CELLD_FACET_MAX_BYTES`), loaded code locked down (`CELLD_DYNAMIC_LOCKDOWN`); `facets.abort` releases a brain's facet (found 51, fixed in the fork) |
 | `workflows` (`JOBS`) | yes, durable | works | a sleep is an alarm, so a job sleeping through a crash wakes (local workerd's does not) |
 | `queues` (`DELIVERIES`, `METERS`, the dead letters) | yes | works | |

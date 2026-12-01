@@ -1,0 +1,13 @@
+{
+  // The disks' cleaner Worker (src/cleaner.rs; FIN-783): this crate built
+  // with the `cleaner` feature (`cargo xtask build`, into build/cleaner).
+  // Only the cell's `CLEANER` binding reaches it: it has no route, and no
+  // workers.dev or preview URL.
+  //
+  // What it shares with the cell is the cell's, written in at render
+  // (crates/devstack `pair_cleaner`, xtask/src/deploy.rs): the cell's
+  // compatibility date and its blobs' bucket, where its disks are. It binds
+  // nothing else.
+  "name": "fragment--cleaner",
+  "main": "build/cleaner/index.js"
+}

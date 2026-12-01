@@ -77,6 +77,7 @@ pub mod said;
 pub mod start_line;
 
 mod awake;
+pub mod clean;
 mod disk;
 pub mod fpac;
 mod held;
