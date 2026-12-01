@@ -452,7 +452,8 @@ catalog and Vault host on HTTPS alone. An intercept is never taken back
 while its container runs, so a Vault host moved, or a catalog host a
 deploy adds (a takeover's), is registered beside the old one until it
 stops. So a deployment's catalog is held to the room the platform's
-hosts, a person's Vault (8 hosts, FIN-812) and 8 more such gains leave, 43
+hosts, a person's Vault (8 hosts, kept for it; FIN-812 holds a Vault to
+them) and 8 more such gains leave, 43
 hosts: its config's check refuses one past it, naming how many it catches
 (`fragment_core::computer::egress`). Past the gains, a new host goes
 uncaught until the next start (FIN-612).
