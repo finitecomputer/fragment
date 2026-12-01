@@ -1844,6 +1844,11 @@ impl ComputerCell {
                 let pages = if limit.is_some() { 1 } else { STORED_LIST_PAGES };
                 let (bytes, more) = js::blob_bytes_after(&self.env, js::BLOBS, &prefix, after, pages, limit).await?;
                 if let Some(last) = more {
+                    // a key the route never names (none with a space): no
+                    // listing goes on after it, and the count fails, tried again
+                    if last.contains(' ') || last == "-" {
+                        return Err(CellError::host(format!("its disk's listing stopped at a key it cannot go on after: {last:?}")));
+                    }
                     stored.listed(bytes, last);
                     self.set_stored(&stored)?;
                     return Ok(stored);
@@ -4115,7 +4120,8 @@ impl ComputerCell {
                     // its alarm's to count and send, at once
                     _ => {
                         let mut stored = self.stored()?;
-                        if let Some(ms) = b.ms.filter(|_| stored.owed_from_ms.is_none()) {
+                        // never under a count under way, which writes its own after it
+                        if let Some(ms) = b.ms.filter(|_| stored.owed_from_ms.is_none() && !self.counting.get()) {
                             stored.at_ms = stored.at_ms.map(|at| at - i64::from(ms));
                             self.set_stored(&stored)?;
                         }
