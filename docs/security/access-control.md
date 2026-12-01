@@ -49,8 +49,10 @@ R17), or a mandate (`fragment_core::mandate`, FIN-720), proof that
 someone's own words asked it, which may name anyone. Either way it acts
 with no more than that asker's own role and its cap (`permit::decide`,
 rule 3), never above editor (`AGENT_ROLE_MAX`), and `GET /api/fragments`
-lists only the asker's fragments it reaches, at that role and without the
-asker's own view (`lib.rs` `reachable`, `permit::listed_role`).
+lists only the asker's fragments it reaches, without the asker's own view,
+at the role their memberships alone give (`lib.rs` `reachable`,
+`permit::listed_role`); each call there decides again, with holds and
+connectors (`permit::decide`).
 
 **Three defects were found** in review, each filed, with its fix in its
 own PR (#1487, #1492, #1495): a scheduled record showed its body to viewers who may not read its
@@ -102,7 +104,7 @@ channels: the `ops` and `posts` sections do).
 
 | Method and path | Needs | Checked at |
 |---|---|---|
-| `GET status`, `manifest`, `members`, `files`, `file?path=`, `events`, `channels`, `triggers`, `schedules`, `card`, `icon`, `address`, `search/status` | viewer; each schedule only to a role that may read its channel (FIN-655) | `fragment.rs` `status`; `plane.rs` `manifest`, `files`, `file`; `members.rs` `members`; `channels.rs` `channels`; `jobs.rs` `triggers_api`; `schedules.rs` `schedule_list`; `card.rs` `card_api`; `icon.rs` `icon_get`; `address.rs`; `searchable.rs` |
+| `GET status`, `manifest`, `members`, `files`, `file?path=`, `events`, `channels`, `triggers`, `schedules`, `card`, `icon`, `address`, `search/status` | viewer; once FIN-655's fix lands (#1487), each schedule only to a role that may read its channel (until then, every schedule to every viewer) | `fragment.rs` `status`; `plane.rs` `manifest`, `files`, `file`; `members.rs` `members`; `channels.rs` `channels`; `jobs.rs` `triggers_api`; `schedules.rs` `schedule_list`; `card.rs` `card_api`; `icon.rs` `icon_get`; `address.rs`; `searchable.rs` |
 | `GET channels/{c}`, `channels/{c}/newest` | the channel's read role (viewer for built-ins) | `channels.rs` `channel`, `newest_api` |
 | `POST channels/{c}/held` | the channel's read role; it answers only which of the caller's own post ids it holds | `channels.rs` `held_api` (`channel_reader`, then `post_key` of the caller) |
 | `GET runs`, `runs/{id}` | viewer; a channel's run withholds its input and error from a role that may not read its channel (`withheld`) | `jobs.rs` `runs_api`, `run_api`, `input_shown` |
@@ -111,7 +113,7 @@ channels: the `ops` and `posts` sections do).
 | `POST search` | viewer | `searchable.rs` `search_found` |
 | `GET secrets`, `PUT`/`DELETE secrets/{key}` | editor | `members.rs` `list_secrets`, `put_secret`, `delete_secret` |
 | `POST files`, `deploy`, `refresh` | editor | `publish.rs` `write_files_api`, `deploy_api`; `plane.rs` `refresh` |
-| `PUT blobs/{sha}` | editor | `blobs.rs` `store_blob`; the router checks the declared length first (`lib.rs` `blob_length`) |
+| `PUT blobs/{sha}` | editor; on a connector, also the agent it is an open door of, as itself (rule 5's exception) | `blobs.rs` `store_blob`; the router checks the declared length first (`lib.rs` `blob_length`) |
 | `POST card`, `PUT card`, `PUT face`, `PUT`/`DELETE icon`, `POST icon/make` | editor | `card.rs`; `members.rs` `face_put`; `icon.rs` |
 | `POST replay`, `pause`, `schedules`; `PUT`/`DELETE schedules/{id}` | editor | `jobs.rs`; `schedules.rs` |
 | `POST search/upsert`, `search/delete`; `GET search/sources` | editor | `searchable.rs` |
@@ -124,7 +126,7 @@ channels: the `ops` and `posts` sections do).
 | `GET`/`POST invites`, `DELETE invites/{email}` | owner, or their own agent sharing for them | `members.rs` `sharer` |
 | `PUT visibility`, `POST rotate` | owner, or their own agent sharing for them, as for members | `members.rs`; reserved as sharing at the router (`permit::reserved`, `agent_may_ask`) |
 | `GET`/`POST door`, `GET database` | owner | `doors.rs`; `export.rs` `database` |
-| `DELETE` (the fragment), `PUT cap` | owner. An agent asking it for someone is refused, and the owner is asked on a card to confirm it; only the owner's own request, in person, does it | `fragment.rs` `delete`, `meter.rs` `put_cap`, each after `owner_ask.rs` `confirm_first` (`permit::decide`, rule 8: `Action::Dangerous`) |
+| `DELETE` (the fragment), `PUT cap` | owner: only the owner's own request, in person, does it. An agent asking it for someone is always refused; where rule 8 applies (an unheld agent, asked by the owner, or by a member when the agent's own owner owns it) it also asks the owner on a card, in the chat of the agent's fragment if it has one | `fragment.rs` `delete`, `meter.rs` `put_cap`, each after `owner_ask.rs` `confirm_first` (`permit::decide`, rule 8: `Action::Dangerous`) |
 | `POST subscriptions` | a member whose role may read the channel; each delivery asks again (FIN-656) | `subscriptions.rs` `subscriber`; `record_delivery` |
 | `GET subscriptions`, `DELETE subscriptions/{id}` | any signer, no membership: scoped to the signer's own, the owner's all, so another's id removes nothing (`removed: 0`) | `subscriptions.rs` `subscriptions`, `unsubscribe` (`WHERE principal = ? OR owner`) |
 | `POST inbox`, `inbox/quiet` | its inbox token or its code's webhook secret, no role; `inbox/quiet` only a door's, under its code's secret (a token, or no door, 404) | `fragment.rs` (`Admits`), `jobs.rs` `inbox`, `inbox_quiet` |
@@ -139,23 +141,28 @@ there.
 | Site path | Needs | Checked at |
 |---|---|---|
 | its pages, `__file`, `__files`, `__live` | anyone who may see it (`public`) | `serve.rs` `site`; `live.rs` `live` |
-| its app's own routes (any method but `GET`/`HEAD`) | anyone who may see it; its code is told the caller's role and decides the rest | `serve.rs` `app_fetch` |
+| its app's own routes (any method; a `GET` or `HEAD` that no file of its site answers) | anyone who may see it; its code is told the caller's role and decides the rest | `serve.rs` `app_fetch` |
 | `__op/{op}` | as `ops/{op}`; an anonymous visitor calls as their own cookie's principal | `ops.rs` `call_op` |
 | `__channel/{c}`, `__channel/{c}/newest` | the channel's read role | `serve.rs` (`channel_read_role`, `reader`) |
 | `__members`, `__search`, `__watch`, `GET`/`HEAD __blob/{sha}` | viewer | `serve.rs` `reader`; `searchable.rs` `search_page`; `serve.rs` `watch` |
-| `__schedules` | viewer, decided again without the share link (the link alone lists none); each schedule only to a role that may read its channel (FIN-655) | `schedules.rs` `schedule_list` |
-| `PUT __blob/{sha}` | editor (an upload), as `PUT blobs/{sha}` | `blobs.rs` `put_blob` (`Action::Upload`) |
+| `__schedules` | viewer, decided again without the share link (the link alone lists none); once FIN-655's fix lands (#1487), each schedule only to a role that may read its channel | `schedules.rs` `schedule_list` |
+| `PUT __blob/{sha}` | as `PUT blobs/{sha}` (`Action::Upload`) | `blobs.rs` `put_blob` (`Action::Upload`) |
 | `PUT __secrets/{key}` | editor, as `PUT secrets/{key}`: written, never read back | `members.rs` `put_secret` |
 | `__people` | anyone who may see it; a person's email only to a member asking of members (decision 48) | `serve.rs`, `members_among` |
-| `__push-key`, `__push-sub`, `__push-unsub` | anyone who may see it; an unsubscribe removes the subscription whose endpoint it names (an endpoint is its browser's own) | `push.rs` |
+| `__push-key`, `__push-sub`, `__push-unsub` | anyone who may see it; an unsubscribe removes whichever subscription has the endpoint it names, whoever made it: the endpoint (a push service's URL that only its browser is given) is the only check | `push.rs` |
 | `GET`/`POST __door` | owner; binding is the owner's own request, in person | `doors.rs` `door_binding`, `bind_door` |
 
-The platform's sign-in pages are a person's own: `/auth/fragment` (their
-consent to a fragment's sign-in, with the session's form token), and
-`/cli`, `/cli/approve` (the code a CLI's new key shows, typed by its
-person, whose live session the registry checks as it adds the key:
-`auth.rs`, registry `CliCodeOf`, `ApproveKey`). `POST /cli/begin` is
-signed by the new key itself, which no one holds yet.
+The platform's sign-in pages are a person's own, by their platform
+session: `/auth/fragment` (their consent to a fragment's sign-in, posted
+with the session's form token), `POST /auth/fragment/invite` (their answer
+to an invite waiting on one of their emails, the same way: `auth/invite.rs`
+`answered`, registry `AnswerInvite` by the session), `/auth/frame` (a
+frame of the platform's own page signing in to a fragment its person
+already said yes to; anything else is 403 or asks in a tab), and `/cli`,
+`/cli/approve` (the code a CLI's new key shows, typed by its person, whose
+live session the registry checks as it adds the key: `auth.rs`, registry
+`CliCodeOf`, `ApproveKey`). `POST /cli/begin` is signed by the new key
+itself, which no one holds yet.
 
 ## Person-keyed routes
 
@@ -163,7 +170,7 @@ signed by the new key itself, which no one holds yet.
 |---|---|---|---|
 | `POST /api/fragments` (create) | the signer, who owns what they make. An agent's signature, with or without `for`, makes one for the agent's own owner: `create_fragment` takes the owner from the agent's identity (its registered owner), never from the request, so an agent signing bare reaches it too and still makes its owner's; a `for` naming anyone but its owner is refused first (`signer_for`) | `lib.rs` `signer_for`, then `create_fragment` (the maker is the agent's `owner`), then the new fragment's `create` | `create` |
 | `GET /api/fragments/watch` (WebSocket) | the signer's own list: signed, or the platform's own page with its session (Origin checked) | `lib.rs` `watch_list` | `shell` |
-| `GET /api/fragments`, `PUT /api/fragments/{name}/archived`, `dock`, `microphone`, `pinned`, `seen`, `GET /api/search` | the signer's own `Principal` object; `{name}` picks a row of their list | `lib.rs` (object keyed by `who.identity.id`) | `idor` (another's archive changes nothing of theirs) |
+| `GET /api/fragments`, `PUT /api/fragments/{name}/archived`, `dock`, `microphone`, `pinned`, `seen`, `GET /api/search` | the signer's own `Principal` object; `{name}` picks a row of their list. An agent's `GET /api/fragments` for an asker (`for=` or a mandate) lists the asker's fragments it reaches instead, as above (`reachable`) | `lib.rs` (object keyed by `who.identity.id`) | `idor` (another's archive changes nothing of theirs) |
 | `POST /api/search` (across fragments) | each named fragment, asked as the signer | `across.rs` → each fragment's `search_asked` (`admit` viewer) | `idor`, `search-across` |
 | `/api/computers`, `/api/computers/{id}/…` | the computer `{id}` | `computer.rs` `ComputerCell::api` → `owned_by` (404 unless its stored owner is the signer); people only | `computers` (a stranger's restart of another's computer is 404, `RECOVERY_CHECKS`) |
 | `/api/connections`, `/{provider}/authorize`, `DELETE /{provider}?account=` | the signer's WorkOS user; an account id must be one of theirs | `connections.rs` `route`, `going`; registry `connection_signin.rs` `disconnected` (by the signer's subject) | `connections` |
@@ -204,8 +211,9 @@ signed by the new key itself, which no one holds yet.
 `/admin`, `/api/admin/…` (the admin Worker, `cell/src/admin.rs`) and the
 ledger commands need the deployment's operators' key or session
 (`orgs::operator`, `session_operator`). The page answers anyone else the
-same 404 as a missing route (`shell.rs` `admin_page`); the admin API and
-the ledger commands answer a signed non-operator 403. `GET`/`POST /api/people/{person}/wipe` needs a request
+same 404 as a missing route (`shell.rs` `admin_page`). The admin API and
+the ledger commands answer 403 to a known identity that is no operator,
+and 401 to an unsigned request or a key no one holds. `GET`/`POST /api/people/{person}/wipe` needs a request
 signed by an operator's key (a key the deployment lists, or the key of
 an identity it lists; a platform session never is one): an unsigned
 request is 401 and a signed non-operator 403 (`wipe.rs` `operator`). `/api/test/…` exists only on a
@@ -236,8 +244,9 @@ otherwise (`lib.rs`, `levers::route`).
     request, the first after a deploy, can start the owner's reinstall and
     its job. It is the same work the owner's next request would start, once
     per release, but a stranger can choose when. Filed as FIN-698.
-  - It may start a due `woke` job, for a signer the fragment would answer
-    (FIN-660).
+  - It may start a due `woke` job, for any signer, a refused one
+    included, until FIN-660's fix (#1495) asks that the signer may read
+    the fragment.
 - **A fragment's existence shows.** `/api/f/{name}/…` answers 403 to a
   signer for a fragment that exists and isn't theirs, and 404 for one that
   doesn't. A search across says `denied` or `missing` the same way.
