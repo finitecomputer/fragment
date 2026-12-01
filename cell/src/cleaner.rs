@@ -12,8 +12,9 @@
 //! prefix and the heads the DO stores. It lists the prefix whole, reads the
 //! checkpoints it keeps, each checked against the sum its head names or
 //! R2's own, plans by `fragment_core::computer::clean` (FPAC's rule), and,
-//! when asked to, deletes what the plan names, `DELETES_MAX` at most. A pass
-//! that cannot tell (a listing past its pages, a kept checkpoint missing,
+//! when asked to, deletes what the plan names, `DELETES_MAX` at most, only
+//! well within the turn the DO gave it (`Clean::until_ms`). A pass that
+//! cannot tell (a listing past its pages, a kept checkpoint missing,
 //! unreadable or not its sum) deletes nothing and says why.
 
 use fragment_core::computer::clean::{self, Skip};
@@ -47,6 +48,10 @@ pub struct Clean {
     pub age_ms_min: i64,
     /// Delete what the plan names (the deployment's switch); else plan only.
     pub delete: bool,
+    /// When the turn its DO gave it ends (ms; `ComputerCell::counting`):
+    /// no count of the disk lists before then, and the pass deletes only
+    /// well within it (`clean::may_delete`), whenever the DO stops waiting.
+    pub until_ms: i64,
 }
 
 /// What a pass found and did.
@@ -131,6 +136,9 @@ async fn pass(env: &Env, ask: &Clean) -> CellResult<Cleaned> {
     done.planned = planned.len() as u64;
     done.planned_bytes = listed.iter().filter(|o| named.contains(&o.key[prefix.len()..])).map(|o| o.size).sum();
     if ask.delete && !planned.is_empty() {
+        if !clean::may_delete(js::now_ms(), ask.until_ms) {
+            return Ok(Cleaned { skipped: Some("its turn was ending: nothing deleted".into()), ..done });
+        }
         let keys: Vec<String> = planned.iter().map(|n| format!("{prefix}{n}")).collect();
         js::blob_delete(env, js::BLOBS, &keys).await?;
         done.deleted = done.planned;

@@ -861,7 +861,11 @@ impl Count {
 /// attempt, waited on `STORED_CLEAN_MS` at most, apart from the count's
 /// bound. One that failed, or was not answered in time, changes nothing
 /// here: the next day's pass plans again.
-async fn clean_within(env: &Env, ask: &crate::cleaner::Clean) {
+async fn clean_within(env: &Env, mut ask: crate::cleaner::Clean) {
+    // the turn it is given ends with this wait: the pass deletes nothing
+    // after it, whatever this side stops waiting for
+    ask.until_ms = js::now_ms() + STORED_CLEAN_MS;
+    let ask = &ask;
     let bound = Delay::from(std::time::Duration::from_millis(STORED_CLEAN_MS as u64));
     let failed = match futures_util::future::select(Box::pin(crate::cleaner::ask(env, ask)), Box::pin(bound)).await {
         futures_util::future::Either::Left((Ok(done), _)) => return console_log!("{}", json!({ "computer": ask.computer, "cleaned": done, "delete": ask.delete })),
@@ -1936,7 +1940,7 @@ impl ComputerCell {
             if let Some(ask) = clean {
                 counting.set(true);
                 let _ends = Ends(counting);
-                clean_within(&env, &ask).await;
+                clean_within(&env, ask).await;
             }
         });
     }
@@ -1982,7 +1986,7 @@ impl ComputerCell {
             Some(ms) if self.cfg.test_hooks => ms,
             _ => fragment_core::computer::clean::CLEAN_AGE_MS_MIN,
         };
-        Ok(Some(crate::cleaner::Clean { computer: id.to_string(), head: head.encode(), back: disk.back.map(|b| b.encode()), age_ms_min, delete: self.cfg.disk_cleaner_deletes }))
+        Ok(Some(crate::cleaner::Clean { computer: id.to_string(), head: head.encode(), back: disk.back.map(|b| b.encode()), age_ms_min, delete: self.cfg.disk_cleaner_deletes, until_ms: js::now_ms() + STORED_CLEAN_MS }))
     }
 
     /// A count of what it keeps in the bucket, as a task holding its own

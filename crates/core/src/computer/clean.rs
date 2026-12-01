@@ -25,6 +25,7 @@
 pub use fpac_format::Checkpoint;
 
 use crate::computer::fpac::Head;
+use crate::computer::limits::STORED_CLEAN_MS;
 
 /// A checkpoint's object, at most: FPAC's own bound.
 pub const CHECKPOINT_BYTES_MAX: u64 = fpac_format::limits::CHECKPOINT_BYTES_MAX;
@@ -51,6 +52,20 @@ pub const CLEAN_AGE_MS_MIN: i64 = 24 * 3_600_000;
 /// Deletes one pass makes, at most: one R2 delete of many keys. What is
 /// left is the next day's.
 pub const DELETES_MAX: usize = 1000;
+
+/// A pass deletes only with this much of its turn left (`may_delete`):
+/// its one delete of `DELETES_MAX` keys lands well within it, so no delete
+/// outlasts the turn its DO gave it, whenever the DO stops waiting.
+pub const TURN_LEFT_MS_MIN: i64 = 15_000;
+const _: () = assert!(TURN_LEFT_MS_MIN < STORED_CLEAN_MS, "a turn leaves a pass time to delete");
+
+/// Whether a pass may still delete at `now_ms`, the turn its DO gave it
+/// ending at `until_ms` (no count of its disk lists before then: a delete
+/// between a listing's pages would make that count part before and part
+/// after).
+pub fn may_delete(now_ms: i64, until_ms: i64) -> bool {
+    now_ms < until_ms.saturating_sub(TURN_LEFT_MS_MIN)
+}
 
 /// Why a pass plans nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +180,19 @@ mod tests {
         // a head that opened from an older life's checkpoint keeps up to that one
         let older = kept(&head(9, Some((7, 4, 3))), None, &names).unwrap();
         assert_eq!(older.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), vec!["e6/c1", "e7/c3", "e7/c4"]);
+    }
+
+    /// Valid and invalid: a pass deletes only well within its turn; at its
+    /// end, past it, or with a turn that is none, it deletes nothing.
+    #[test]
+    fn a_pass_deletes_only_well_within_its_turn() {
+        let until = 1_000_000;
+        assert!(may_delete(until - STORED_CLEAN_MS, until));
+        assert!(may_delete(until - TURN_LEFT_MS_MIN - 1, until));
+        assert!(!may_delete(until - TURN_LEFT_MS_MIN, until));
+        assert!(!may_delete(until, until));
+        assert!(!may_delete(until + 1, until));
+        assert!(!may_delete(0, i64::MIN));
     }
 
     /// Valid and invalid: a checkpoint reads back from the object its name

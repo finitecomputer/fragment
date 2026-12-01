@@ -658,7 +658,10 @@ put on disks.
   those two heads' lives and of every later life, and every object
   younger than a day (`clean::CLEAN_AGE_MS_MIN`). The rest goes, at most a
   thousand a pass (`clean::DELETES_MAX`); the next day's pass takes what is
-  left. A wake meanwhile is safe: nothing a head it may open needs is
+  left. The DO gives each pass a turn (its count lists nothing meanwhile),
+  and the pass deletes only well within it (`clean::may_delete`), however
+  long the cleaner runs on after the DO stops waiting. A wake meanwhile is
+  safe: nothing a head it may open needs is
   planned, and the DO commits nothing from a pass. A deployment deletes
   only when its config says `computers.disk_cleaner: "delete"`
   (`FRAGMENT_DISK_CLEANER`); otherwise the cleaner plans alone and logs
