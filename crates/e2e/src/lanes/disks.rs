@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use serde_json::{json, Value};
 
-use super::computers::{agent_replies, lever, lever_with, members_only, phase, put_to_sleep, told, AGENT_JSON, CHAT_JSON};
+use super::computers::{agent_replies, lever, lever_with, members_only, phase, put_to_sleep, stored_checks, told, AGENT_JSON, CHAT_JSON};
 use crate::api::Api;
 use crate::{Need, Suite};
 
@@ -140,6 +140,8 @@ fn disk_checks(s: &mut Suite, api: &Api) -> Result<()> {
     } else {
         s.skip(DISK_CHECKS[9], "it reads the node's logs, which a hosted run has none of; core's a_disks_sleep_reads_one_df_and_walks_nothing pins the command");
     }
+    // what its disk keeps in the bucket, counted a day on (it has no saves)
+    stored_checks(s, api, &api.identity(&owner)?, &id, true)?;
 
     let _ = api.signed(&owner, "POST", &format!("/api/computers/{id}/wake"), Some(&json!({})));
     let woke = awake(s);
