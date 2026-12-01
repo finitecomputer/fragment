@@ -59,7 +59,9 @@ struct ChatDraftStore {
         directory = try Self.accountDirectory(api: api, root: root).appending(path: "Chats", directoryHint: .isDirectory)
         file = directory.appending(path: Data(SHA256.hash(data: Data(fragment.utf8))).hex + ".json")
     }
-    private static func accountDirectory(api: FragmentAPI, root: URL? = nil) throws -> URL {
+    /// Where this phone keeps what is an account's alone (its drafts, its
+    /// Your Apps' sort and opens: `AppsKeptStore`), all of it gone with `removeAccount`.
+    static func accountDirectory(api: FragmentAPI, root: URL? = nil) throws -> URL {
         let support = try root ?? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask, appropriateFor: nil, create: true)
         let scope = Data(SHA256.hash(data: Data((api.baseURL.absoluteString + "|" + (api.accountID ?? api.identity.publicKey)).utf8))).hex
         return support.appending(path: LaunchScope.current.supportFolder + "/Accounts/" + scope, directoryHint: .isDirectory)
