@@ -338,12 +338,17 @@ const PORT_RETRY_MS: u64 = DESTROY_MS as u64;
 const SIMPLEX_PORT: u16 = 6080;
 /// Awake intervals one flush sends (one is made every five minutes awake).
 const METER_ROWS_MAX: u64 = 64;
-/// Pages of its disk's objects (up to 1000 each) one count of what it keeps
-/// lists (`count_stored`): 20,000 objects, past a disk's live ones (FPAC's
-/// 16,384 live segments at most, 8 MiB each, and their map pages), each
-/// page well under a second, so a count is one of an alarm's other events
-/// (`ALARM_OTHER_MS`).
+/// Pages of its disk's objects (up to 1000 each) one alarm lists for a count
+/// of what it keeps (`count_stored`): 20,000 objects, past a disk's live ones
+/// (FPAC's 16,384 live segments at most, 8 MiB each, and their map pages),
+/// each page well under a second. A disk with more is listed over several
+/// alarms, its count waiting for the whole (`Stored::listed`).
 const STORED_LIST_PAGES: usize = 20;
+/// An alarm's count of what it keeps, its listing and its row's send, ends
+/// within this, or is given up and tried again (`STORED_RETRY_MS`): after
+/// the lifecycle's events, one of an alarm's other events.
+const STORED_PASS_MS: i64 = 30_000;
+const _: () = assert!(STORED_PASS_MS + TELL_MAX_MS as i64 <= ALARM_OTHER_MS, "an alarm's count, beside its owner's tell, fits what an alarm keeps free");
 /// A count of what it keeps, or the send of its row, that failed is tried
 /// again this long after.
 const STORED_RETRY_MS: i64 = 5 * 60_000;
@@ -721,14 +726,13 @@ impl DurableObject for ComputerCell {
             return Response::ok("");
         }
         if !self.wiped.get() && self.meta(MetaKey::Id).ok().flatten().is_some() {
-            // what it keeps in the bucket, when due: before its events, so the
-            // alarm they set is the next count's or theirs
-            if let Err(e) = self.count_stored(0, true).await {
-                console_error!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "stored": "not counted", "error": e.message }));
-            }
             if let Err(e) = self.drive_with(Some(Event::Alarm), false).await {
                 console_error!("{{\"computer\":\"alarm\",\"error\":{}}}", json!(e.message));
             }
+            // what it keeps in the bucket, when due, after its events and
+            // within its own bound: never in their way (the alarm they set
+            // was the count's when it was due, and runs again after this)
+            self.count_stored_due().await;
         }
         Response::ok("")
     }
@@ -1776,11 +1780,11 @@ impl ComputerCell {
     /// counted. The lever's `back_ms` puts its last count that much earlier
     /// (a day passing) and its `send` false keeps the row owed, as a ledger
     /// that did not answer would.
-    async fn count_stored(&self, back_ms: i64, send: bool) -> CellResult<Stored> {
+    async fn count_stored(&self, back_ms: i64, send: bool, limit: Option<u32>) -> CellResult<Stored> {
         if self.counting.replace(true) {
             return self.stored();
         }
-        let counted = self.count_stored_once(back_ms, send).await;
+        let counted = self.count_stored_once(back_ms, send, limit).await;
         self.counting.set(false);
         if counted.is_err() {
             self.stored_retry_ms.set(js::now_ms() + STORED_RETRY_MS);
@@ -1788,7 +1792,29 @@ impl ComputerCell {
         counted
     }
 
-    async fn count_stored_once(&self, back_ms: i64, send: bool) -> CellResult<Stored> {
+    /// Its alarm's count (`count_stored`), when one is due, its retry's
+    /// pause past (`stored_due`), within `STORED_PASS_MS`: one cut short
+    /// wrote nothing it would not write again (a row sent is sent again, the
+    /// same), and is tried again after its pause.
+    async fn count_stored_due(&self) {
+        if !self.stored_due().is_ok_and(|due| due.is_some_and(|at| at <= js::now_ms())) {
+            return;
+        }
+        let bound = Delay::from(std::time::Duration::from_millis(STORED_PASS_MS as u64));
+        let error = match futures_util::future::select(Box::pin(self.count_stored(0, true, None)), Box::pin(bound)).await {
+            futures_util::future::Either::Left((Ok(_), _)) => return,
+            futures_util::future::Either::Left((Err(e), _)) => e.message,
+            futures_util::future::Either::Right(_) => {
+                // cut short where it was: its own guard and pause, as a failure's
+                self.counting.set(false);
+                self.stored_retry_ms.set(js::now_ms() + STORED_RETRY_MS);
+                format!("not done in {STORED_PASS_MS} ms")
+            }
+        };
+        console_error!("computer stored: {:?} not counted: {error}", self.meta(MetaKey::Id).ok().flatten());
+    }
+
+    async fn count_stored_once(&self, back_ms: i64, send: bool, limit: Option<u32>) -> CellResult<Stored> {
         let (id, owner) = (self.must(MetaKey::Id)?, self.must(MetaKey::Owner)?);
         let mut stored = self.stored()?;
         // never a row owed's: it is made again the same until it is taken
@@ -1797,7 +1823,7 @@ impl ComputerCell {
             self.set_stored(&stored)?;
         }
         if stored.owed_from_ms.is_none() && js::now_ms() >= stored.due_ms() {
-            stored = self.count_stored_now(&id).await?;
+            stored = self.count_stored_now(&id, stored, limit).await?;
         }
         if send {
             stored = self.send_stored(&id, &owner, stored).await?;
@@ -1805,25 +1831,27 @@ impl ComputerCell {
         Ok(stored)
     }
 
-    /// The count itself: its saves', and its disk's as the bucket lists them.
-    async fn count_stored_now(&self, id: &str) -> CellResult<Stored> {
+    /// The count itself: its saves', and its disk's as the bucket lists them,
+    /// `STORED_LIST_PAGES` pages at most (the lever's `limit`: one page of
+    /// that many objects): a disk with more is listed on from there by the
+    /// next alarm, and counted once the whole of it was. Nothing else writes the
+    /// count meanwhile (`counting`); a wipe refuses the write.
+    async fn count_stored_now(&self, id: &str, mut stored: Stored, limit: Option<u32>) -> CellResult<Stored> {
         let saves = self.saves()?.stored_bytes();
         let disk = match (self.disk()?, fpac::disk_prefix(id)) {
             (Some(_), Some(prefix)) => {
-                let (bytes, more) = js::blob_bytes_under(&self.env, js::BLOBS, &prefix, STORED_LIST_PAGES).await?;
-                if more {
-                    console_error!("computer stored: {id}'s disk listed in part, {STORED_LIST_PAGES} pages, {bytes} bytes");
+                let (so_far, after) = stored.listing_from();
+                let pages = if limit.is_some() { 1 } else { STORED_LIST_PAGES };
+                let (bytes, more) = js::blob_bytes_after(&self.env, js::BLOBS, &prefix, after, pages, limit).await?;
+                if let Some(last) = more {
+                    stored.listed(bytes, last);
+                    self.set_stored(&stored)?;
+                    return Ok(stored);
                 }
-                bytes
+                so_far.saturating_add(bytes)
             }
             _ => 0,
         };
-        // as stored now: the lever's write above is the only other, and no
-        // other count runs (`counting`); a wipe meanwhile refuses the write
-        let mut stored = self.stored()?;
-        if stored.owed_from_ms.is_some() {
-            return Ok(stored);
-        }
         stored.count(js::now_ms(), saves, disk);
         self.set_stored(&stored)?;
         Ok(stored)
@@ -3768,10 +3796,12 @@ impl ComputerCell {
     /// `fpac` reads its disk's row; `fpac-head {head}`, asleep, makes
     /// `head` its disk's newest, the head it had the one before, as a life
     /// whose last head will not open leaves it;
-    /// `stored {ms?, on?}` puts its last count of what it keeps in the bucket
-    /// `ms` earlier (a day passing), counts as its alarm does, and reads the
-    /// count; `on: false` keeps the row owed, unsent, as a ledger that did not
-    /// answer would.
+    /// `stored {ms?, on?, times?}` puts its last count of what it keeps in the
+    /// bucket `ms` earlier (a day passing) and has its alarm count and send
+    /// at once, reading the count as it stands; `on: false` counts here
+    /// instead and keeps the row owed, unsent, as a ledger that did not
+    /// answer would (its alarm's pause too), its disk listed a page of
+    /// `times` objects a call.
     async fn lever(&self, b: &TestLever) -> CellResult<Value> {
         assert!(self.cfg.test_hooks, "only a test fleet pulls a computer's levers");
         if b.op == "schema" {
@@ -4074,9 +4104,28 @@ impl ComputerCell {
                 Ok(v)
             }
             "stored" => {
-                let stored = self.count_stored(b.ms.map_or(0, i64::from), b.on != Some(false)).await?;
+                let stored = match b.on {
+                    // counted here, its row kept owed as after a send that failed
+                    // (its alarm pauses), its disk a page of `times` objects a call
+                    Some(false) => {
+                        let stored = self.count_stored(b.ms.map_or(0, i64::from), false, b.times).await?;
+                        self.stored_retry_ms.set(js::now_ms() + STORED_RETRY_MS);
+                        stored
+                    }
+                    // its alarm's to count and send, at once
+                    _ => {
+                        let mut stored = self.stored()?;
+                        if let Some(ms) = b.ms.filter(|_| stored.owed_from_ms.is_none()) {
+                            stored.at_ms = stored.at_ms.map(|at| at - i64::from(ms));
+                            self.set_stored(&stored)?;
+                        }
+                        self.stored_retry_ms.set(0);
+                        self.alarm_by(js::now_ms()).await?;
+                        stored
+                    }
+                };
                 let owed = stored.owed_batch(&id).map(|b| b.rows);
-                Ok(json!({ "computer": id, "atMs": stored.at_ms, "savesBytes": stored.saves_bytes, "diskBytes": stored.disk_bytes, "owed": owed }))
+                Ok(json!({ "computer": id, "atMs": stored.at_ms, "savesBytes": stored.saves_bytes, "diskBytes": stored.disk_bytes, "owed": owed, "listed": stored.listing }))
             }
             // its disk's row (docs/computers.md, "A disk"), as stored
             "fpac" => {

@@ -13,6 +13,11 @@
 //! same start, and a row sent again is the same row (made again from the
 //! count, `Stored::owed_batch`), which the ledger charges once. So each hour
 //! is charged once, whatever is cut where.
+//!
+//! A disk's objects are listed a few pages an alarm (the cell's
+//! `STORED_LIST_PAGES`), each listing going on from the last key the one
+//! before listed (`Stored::listed`), and counted only once the whole of
+//! its prefix was: the count's time never moves on a part of it.
 
 use crate::computer::limits::STORED_EVERY_MS;
 use crate::ledger::{Meter, MeterRow};
@@ -20,11 +25,12 @@ use crate::price::{StorageClass, Usage};
 
 const HOUR_MS: u128 = 3_600_000;
 
-/// What a computer last counted of what it keeps in the bucket, and whether
-/// that count's row is still owed to its owner's ledger. Its own meta row
-/// (`stored`), which a release from before it never reads: four numbers
-/// (`text`), the row made again from them as it is sent.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// What a computer last counted of what it keeps in the bucket, whether
+/// that count's row is still owed to its owner's ledger, and how far its
+/// disk's listing has gone. Its own meta row (`stored`), which a release
+/// from before it never reads: one line of text (`text`), the row made
+/// again from it as it is sent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Stored {
     /// When it last counted (Unix ms): the next row charges from here.
     /// None: it never counted, so its first count charges nothing (time
@@ -38,6 +44,9 @@ pub struct Stored {
     /// these bytes) is still owed: one at a time, sent before any count
     /// after it.
     pub owed_from_ms: Option<i64>,
+    /// Its disk's listing under way, the next count's: the bytes listed so
+    /// far, and the last key listed, which the next listing goes on after.
+    pub listing: Option<(u64, String)>,
 }
 
 impl Stored {
@@ -47,28 +56,52 @@ impl Stored {
         let mut parts = text.split(' ');
         let mut next = || parts.next();
         let time = |p: &str| if p == "-" { Some(None) } else { p.parse::<i64>().ok().map(Some) };
-        let stored = Stored { at_ms: time(next()?)?, saves_bytes: next()?.parse().ok()?, disk_bytes: next()?.parse().ok()?, owed_from_ms: time(next()?)? };
+        let (at_ms, saves_bytes, disk_bytes, owed_from_ms) = (time(next()?)?, next()?.parse().ok()?, next()?.parse().ok()?, time(next()?)?);
+        let listing = match (next()?, next()?) {
+            ("-", "-") => None,
+            (_, "-") => return None,
+            (bytes, after) => Some((bytes.parse().ok()?, after.to_string())),
+        };
+        let stored = Stored { at_ms, saves_bytes, disk_bytes, owed_from_ms, listing };
         let whole = next().is_none() && stored.text() == text;
-        (whole && stored.owed_from_ms.is_none_or(|from| stored.at_ms.is_some_and(|at| from < at))).then_some(stored)
+        (whole && owed_from_ms.is_none_or(|from| at_ms.is_some_and(|at| from < at))).then_some(stored)
     }
 
-    /// Its meta row: `<at> <saves bytes> <disk bytes> <owed from>`, `-` for
-    /// a time it has none of.
+    /// Its meta row: `<at> <saves bytes> <disk bytes> <owed from> <listed
+    /// bytes> <listed after>`, `-` for what it has none of (a key listed
+    /// after is a bucket key, with no space, never `-`).
     pub fn text(&self) -> String {
         let time = |t: Option<i64>| t.map_or_else(|| "-".to_string(), |t| t.to_string());
-        format!("{} {} {} {}", time(self.at_ms), self.saves_bytes, self.disk_bytes, time(self.owed_from_ms))
+        let listing = self.listing.as_ref().map_or_else(|| "- -".to_string(), |(bytes, after)| format!("{bytes} {after}"));
+        format!("{} {} {} {} {listing}", time(self.at_ms), self.saves_bytes, self.disk_bytes, time(self.owed_from_ms))
     }
 
-    /// When it next counts: at once when it never has, else a day after its
-    /// last count. A row owed is sent first, whenever its alarm runs.
+    /// When it next counts: at once when it never has or its disk's listing
+    /// is under way, else a day after its last count. A row owed is sent
+    /// first, whenever its alarm runs.
     pub fn due_ms(&self) -> i64 {
         match self.at_ms {
-            None => i64::MIN,
-            Some(at) => at.saturating_add(STORED_EVERY_MS),
+            Some(at) if self.listing.is_none() => at.saturating_add(STORED_EVERY_MS),
+            _ => i64::MIN,
         }
     }
 
-    /// A count of `saves_bytes` and `disk_bytes` at `now_ms`: true when it
+    /// A listing of its disk that has more after it: `bytes` more listed,
+    /// up to the key `after`, which the next goes on after. Its count waits
+    /// for the whole of it.
+    pub fn listed(&mut self, bytes: u64, after: String) {
+        assert!(!after.is_empty() && !after.contains(' ') && after != "-", "a listing goes on after a bucket key: {after:?}");
+        let so_far = self.listing.take().map_or(0, |(b, _)| b);
+        self.listing = Some((so_far.saturating_add(bytes), after));
+    }
+
+    /// Where its disk's next listing starts, and the bytes listed before it.
+    pub fn listing_from(&self) -> (u64, Option<&str>) {
+        self.listing.as_ref().map_or((0, None), |(bytes, after)| (*bytes, Some(after.as_str())))
+    }
+
+    /// A count of `saves_bytes` and `disk_bytes` (the whole of its disk's
+    /// listing, which this ends) at `now_ms`: true when it
     /// left a row owed (`owed_batch`), charging them for the time since the
     /// last count. None owed for its first count, for one that counted
     /// under a byte-hour, and for a clock that went back (the last count is
@@ -77,10 +110,11 @@ impl Stored {
     pub fn count(&mut self, now_ms: i64, saves_bytes: u64, disk_bytes: u64) -> bool {
         assert!(self.owed_from_ms.is_none(), "a row owed is sent before the next count");
         if self.at_ms.is_some_and(|from| now_ms <= from) {
+            self.listing = None;
             return false;
         }
         let owed_from_ms = self.at_ms.filter(|from| byte_hours(*from, now_ms, saves_bytes.saturating_add(disk_bytes)) > 0);
-        *self = Stored { at_ms: Some(now_ms), saves_bytes, disk_bytes, owed_from_ms };
+        *self = Stored { at_ms: Some(now_ms), saves_bytes, disk_bytes, owed_from_ms, listing: None };
         owed_from_ms.is_some()
     }
 
@@ -212,7 +246,7 @@ mod tests {
         assert_eq!((again.charged, again.rows_new), (sent.charged, sent.rows_new), "the same batch answers as it did");
         s.took();
         // the next count is cut before it is kept: the one after it charges from the same start
-        let mut cut = s;
+        let mut cut = s.clone();
         cut.count(T + 2 * DAY, GB, 0);
         s.count(T + 2 * DAY + 3_600_000, GB, 0);
         let made = s.owed_batch(C).unwrap();
@@ -221,19 +255,51 @@ mod tests {
         assert_eq!(hours(&first) + hours(&made), GB * 49, "49 hours of a GB: once each");
     }
 
-    /// A count reads back whole, a row owed included, in one spelling; any
-    /// other row reads as none (counted afresh): another form, a number out
-    /// of range, a row owed from a time not before its count.
+    /// Goal (Codex on #1597): a disk listed in parts is counted whole, its
+    /// count's time moving only once the whole of its prefix was listed: a
+    /// disk past one alarm's pages is never charged for part of itself.
+    /// Each part goes on after the last key the one before listed; the
+    /// count is due at once while one is under way, and a restart reads the
+    /// listing back where it was. Method: a day's count of a disk listed in
+    /// three parts across a restart.
+    #[test]
+    fn a_disk_listed_in_parts_is_counted_whole() {
+        let mut s = Stored::default();
+        s.count(T, GB, 0);
+        assert_eq!(s.listing_from(), (0, None));
+        s.listed(10 * GB, "disks/ab/e1/s9".into());
+        assert_eq!((s.at_ms, s.due_ms(), s.listing_from()), (Some(T), i64::MIN, (10 * GB, Some("disks/ab/e1/s9"))), "the count waits, due at once");
+        let mut s = Stored::read(&s.text()).expect("a listing under way reads back");
+        s.listed(5 * GB, "disks/ab/e2/c1".into());
+        assert_eq!(s.listing_from(), (15 * GB, Some("disks/ab/e2/c1")));
+        let (listed, _) = s.listing_from();
+        assert!(s.count(T + DAY, GB, listed + 5 * GB), "the last part, and the count");
+        assert_eq!((s.disk_bytes, s.listing.clone(), s.due_ms()), (20 * GB, None, T + 2 * DAY));
+        assert_eq!(hours(&s.owed_batch(C).unwrap()), 21 * GB * 24, "the whole disk and its saves, for the day");
+        // a count whose clock went back drops its listing, as any count ends it
+        let mut back = Stored::default();
+        back.count(T, 0, 0);
+        back.listed(1, "k".into());
+        assert!(!back.count(T - 1, 0, 0));
+        assert_eq!((back.at_ms, back.listing), (Some(T), None));
+    }
+
+    /// A count reads back whole, a row owed and a listing included, in one
+    /// spelling; any other row reads as none (counted afresh): another
+    /// form, a number out of range, a row owed from a time not before its
+    /// count, a listing with no key.
     #[test]
     fn its_row_reads_back() {
         let mut s = Stored::default();
-        assert_eq!((s.text().as_str(), Stored::read("- 0 0 -")), ("- 0 0 -", Some(s)));
+        assert_eq!((s.text().as_str(), Stored::read("- 0 0 - - -")), ("- 0 0 - - -", Some(s.clone())));
         s.count(T, 5, 7);
-        assert_eq!(s.text(), format!("{T} 5 7 -"));
+        assert_eq!(s.text(), format!("{T} 5 7 - - -"));
         s.count(T + DAY, 5, 7);
-        assert_eq!(s.text(), format!("{} 5 7 {T}", T + DAY));
+        assert_eq!(s.text(), format!("{} 5 7 {T} - -", T + DAY));
+        s.listed(3, "disks/ab/e1/c2".into());
+        assert_eq!(s.text(), format!("{} 5 7 {T} 3 disks/ab/e1/c2", T + DAY));
         assert_eq!(Stored::read(&s.text()), Some(s));
-        for bad in ["", "{}", "- 0 0", "- 0 0 - -", "1 -1 0 -", "01 0 0 -", "1  0 0 -", "x 0 0 -", "- 0 0 1", "5 0 0 5", "5 0 0 6", "1 18446744073709551616 0 -"] {
+        for bad in ["", "{}", "- 0 0 -", "- 0 0 - -", "- 0 0 - - - -", "1 -1 0 - - -", "01 0 0 - - -", "1  0 0 - - -", "x 0 0 - - -", "- 0 0 1 - -", "5 0 0 5 - -", "5 0 0 6 - -", "1 18446744073709551616 0 - - -", "- 0 0 - 5 -", "- 0 0 - - k", "- 0 0 - x k"] {
             assert_eq!(Stored::read(bad), None, "{bad:?}");
         }
     }

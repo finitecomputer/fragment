@@ -115,20 +115,25 @@ the answer for the count as for any write.
 **A computer's storage** (FIN-783; Paul, 2026-12-01: priced as
 fragment storage is, R2's list price and the margin, one rule). Its
 Durable Object counts what it keeps in the platform's bucket once a day
-(`STORED_EVERY_MS`), asleep or awake, from its alarm: its saves'
-archives, set aside or not, as their records say their sizes, and its
-disk's objects, as the bucket lists them (a page at a time, at most
-`STORED_LIST_PAGES`; past them the rest is not charged, and logged). It
-charges those bytes for the hours since its last count, `storage` of
-class `r2`, one row a count under that count's start
-(`fragment_core::computer::Stored`). The row is kept with the count, in
-the one write that moves the count on, and sent until its owner's ledger
-has it: a count cut before that write is made again from the same start,
-and a row sent again is the same row, so each hour is charged once. Its
-first count charges nothing (time before a release that counts is not
-charged), and a computer asleep since before then is first counted when
-its owner next looks at it. Records let go of and not deleted yet are the
-platform's, not counted.
+(`STORED_EVERY_MS`), asleep or awake, from its alarm, after its
+lifecycle's events and within `STORED_PASS_MS`: its saves' archives, set
+aside or not, as their records say their sizes, and its disk's objects,
+as the bucket lists them (`STORED_LIST_PAGES` pages an alarm; a disk with
+more is listed on by the next alarms from the last key listed, and
+counted once the whole of it was). It charges those bytes for the hours
+since its last count, `storage` of class `r2`, one row a count under that
+count's start (`fragment_core::computer::Stored`). The row is kept with
+the count, in the one write that moves the count on, and sent until its
+owner's ledger has it: a count cut before that write is made again from
+the same start, and a row sent again is the same row, so each hour is
+charged once. A count or a send that fails is tried again no sooner than
+`STORED_RETRY_MS`. Its first count charges nothing (time before a release
+that counts is not charged), and a computer asleep since before then is
+first counted when its owner next looks at it. A release before it counts
+nothing; once one that counts runs again, its next count charges the
+hours since the last, the release before's included (the bytes were kept
+then too). Records let go of and not deleted yet are the platform's, not
+counted.
 
 Not metered: a person's own keys (decisions 37 and 60: their provider
 bills them); a computer's time kept for its failed saves, and a disk's

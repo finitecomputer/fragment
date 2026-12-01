@@ -677,28 +677,32 @@ pub async fn blob_list(env: &Env, bucket: &str, prefix: &str) -> CellResult<(Vec
 }
 
 /// The bytes `bucket` (a binding's name) holds under `prefix`, as R2 lists
-/// them, at most `pages` pages (up to 1000 objects each): how many, and
-/// whether any were left uncounted past them. A computer's disk is counted
-/// so for its owner's ledger (computer.rs `count_stored`).
-pub async fn blob_bytes_under(env: &Env, bucket: &str, prefix: &str, pages: usize) -> CellResult<(u64, bool)> {
-    assert!(prefix.ends_with('/') && pages > 0, "a prefix of its own, a bounded number of pages");
+/// them in key order after the key `after` (from the first, with none), at
+/// most `pages` pages of at most `limit` objects each (R2's own, 1000,
+/// with none): how many, and the last key listed when more are left past
+/// it, which a next listing goes on after. A computer's disk is counted so
+/// for its owner's ledger (computer.rs `count_stored`).
+pub async fn blob_bytes_after(env: &Env, bucket: &str, prefix: &str, after: Option<&str>, pages: usize, limit: Option<u32>) -> CellResult<(u64, Option<String>)> {
+    assert!(prefix.ends_with('/') && pages > 0 && after.is_none_or(|a| a.starts_with(prefix)), "a prefix of its own, a key under it, a bounded number of pages");
     let bucket = env.bucket(bucket)?;
-    let (mut bytes, mut cursor) = (0u64, None::<String>);
+    let (mut bytes, mut after) = (0u64, after.map(str::to_string));
     for _ in 0..pages {
-        let listing = bucket.list().prefix(prefix);
-        let listed = match cursor.take() {
-            Some(c) => listing.cursor(c),
-            None => listing,
+        let mut listing = bucket.list().prefix(prefix);
+        if let Some(a) = after.take() {
+            listing = listing.start_after(a);
         }
-        .execute()
-        .await?;
-        bytes = listed.objects().iter().map(|o| o.size()).fold(bytes, u64::saturating_add);
+        if let Some(l) = limit {
+            listing = listing.limit(l);
+        }
+        let listed = listing.execute().await?;
+        let objects = listed.objects();
+        bytes = objects.iter().map(|o| o.size()).fold(bytes, u64::saturating_add);
         if !listed.truncated() {
-            return Ok((bytes, false));
+            return Ok((bytes, None));
         }
-        cursor = Some(listed.cursor().ok_or_else(|| CellError::host("R2 listed a page with more and no cursor"))?);
+        after = Some(objects.last().map(|o| o.key()).ok_or_else(|| CellError::host("R2 listed an empty page with more after it"))?);
     }
-    Ok((bytes, true))
+    Ok((bytes, after))
 }
 
 /// Deletes what `bucket` (a binding's name) holds under `prefix`, at most
