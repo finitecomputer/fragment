@@ -679,10 +679,11 @@ pub async fn blob_list(env: &Env, bucket: &str, prefix: &str) -> CellResult<(Vec
 /// The bytes `bucket` (a binding's name) holds under `prefix`, as R2 lists
 /// them in key order after the key `after` (from the first, with none), at
 /// most `pages` pages of at most `limit` objects each (R2's own, 1000,
-/// with none): how many, and the last key listed when more are left past
-/// it, which a next listing goes on after. A computer's disk is counted so
-/// for its owner's ledger (computer.rs `count_stored`).
-pub async fn blob_bytes_after(env: &Env, bucket: &str, prefix: &str, after: Option<&str>, pages: usize, limit: Option<u32>) -> CellResult<(u64, Option<String>)> {
+/// with none), and no page begun at or past `until_ms` (one page at least):
+/// how many, and the last key listed when more are left past it, which a
+/// next listing goes on after. A computer's disk is counted so for its
+/// owner's ledger (computer.rs `count_stored`).
+pub async fn blob_bytes_after(env: &Env, bucket: &str, prefix: &str, after: Option<&str>, pages: usize, limit: Option<u32>, until_ms: i64) -> CellResult<(u64, Option<String>)> {
     assert!(prefix.ends_with('/') && pages > 0 && after.is_none_or(|a| a.starts_with(prefix)), "a prefix of its own, a key under it, a bounded number of pages");
     let bucket = env.bucket(bucket)?;
     let (mut bytes, mut after) = (0u64, after.map(str::to_string));
@@ -701,6 +702,9 @@ pub async fn blob_bytes_after(env: &Env, bucket: &str, prefix: &str, after: Opti
             return Ok((bytes, None));
         }
         after = Some(objects.last().map(|o| o.key()).ok_or_else(|| CellError::host("R2 listed an empty page with more after it"))?);
+        if now_ms() >= until_ms {
+            break;
+        }
     }
     Ok((bytes, after))
 }

@@ -15,11 +15,18 @@
 //! is charged once, whatever is cut where.
 //!
 //! A disk's objects are listed a few pages an alarm (the cell's
-//! `STORED_LIST_PAGES`), each listing going on from the last key the one
-//! before listed (`Stored::listed`), and counted only once the whole of
-//! its prefix was: the count's time never moves on a part of it.
+//! `STORED_LIST_PAGES`, within `STORED_LIST_MS`), and counted only once the
+//! whole of its prefix was: the count's time never moves on a part of it. A
+//! listing goes on over several alarms, from the last key the one before
+//! listed (`Stored::listed`), only while no life of its disk runs (a life's
+//! new objects can sort before that key: Codex on #1597), the life it began
+//! after the one it goes on after; else it starts over.
+//!
+//! A count runs in an alarm of its own, after its lifecycle's events, and
+//! only when its lifecycle's next alarm is a whole pass away
+//! (`next_alarm`, `may_count`): it never holds a wake or a sleep's step up.
 
-use crate::computer::limits::STORED_EVERY_MS;
+use crate::computer::limits::{STORED_EVERY_MS, STORED_PASS_MS};
 use crate::ledger::{Meter, MeterRow};
 use crate::price::{StorageClass, Usage};
 
@@ -45,8 +52,37 @@ pub struct Stored {
     /// after it.
     pub owed_from_ms: Option<i64>,
     /// Its disk's listing under way, the next count's: the bytes listed so
-    /// far, and the last key listed, which the next listing goes on after.
-    pub listing: Option<(u64, String)>,
+    /// far, the life of its disk it began after (its lifecycle's generation),
+    /// and the last key listed, which the next listing goes on after.
+    pub listing: Option<Listing>,
+}
+
+/// A disk's listing under way (`Stored::listing`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listing {
+    pub bytes: u64,
+    pub generation: u64,
+    pub after: String,
+}
+
+/// When a computer's alarm next fires, from its lifecycle's next alarm
+/// (`lifecycle`) and its next count (`count`), each none when nothing is
+/// due: the count's, when a whole pass fits before the lifecycle's; else
+/// the lifecycle's, after which the count's is weighed again. So a count
+/// never holds a lifecycle alarm up, and is never armed in a window it may
+/// not use (`may_count`), which would only spin its alarm.
+pub fn next_alarm(lifecycle: Option<i64>, count: Option<i64>) -> Option<i64> {
+    match (lifecycle, count) {
+        (Some(l), Some(c)) if c.saturating_add(STORED_PASS_MS) <= l => Some(c),
+        (Some(l), _) => Some(l),
+        (None, c) => c,
+    }
+}
+
+/// Whether an alarm at `now_ms` may count what it keeps, its lifecycle's
+/// next alarm `lifecycle`: when that is a whole pass off, or none.
+pub fn may_count(lifecycle: Option<i64>, now_ms: i64) -> bool {
+    lifecycle.is_none_or(|l| now_ms.saturating_add(STORED_PASS_MS) <= l)
 }
 
 impl Stored {
@@ -57,10 +93,10 @@ impl Stored {
         let mut next = || parts.next();
         let time = |p: &str| if p == "-" { Some(None) } else { p.parse::<i64>().ok().map(Some) };
         let (at_ms, saves_bytes, disk_bytes, owed_from_ms) = (time(next()?)?, next()?.parse().ok()?, next()?.parse().ok()?, time(next()?)?);
-        let listing = match (next()?, next()?) {
-            ("-", "-") => None,
-            (_, "-") => return None,
-            (bytes, after) => Some((bytes.parse().ok()?, after.to_string())),
+        let listing = match (next()?, next()?, next()?) {
+            ("-", "-", "-") => None,
+            (_, _, "-") => return None,
+            (bytes, generation, after) => Some(Listing { bytes: bytes.parse().ok()?, generation: generation.parse().ok()?, after: after.to_string() }),
         };
         let stored = Stored { at_ms, saves_bytes, disk_bytes, owed_from_ms, listing };
         let whole = next().is_none() && stored.text() == text;
@@ -68,11 +104,11 @@ impl Stored {
     }
 
     /// Its meta row: `<at> <saves bytes> <disk bytes> <owed from> <listed
-    /// bytes> <listed after>`, `-` for what it has none of (a key listed
-    /// after is a bucket key, with no space, never `-`).
+    /// bytes> <listed life> <listed after>`, `-` for what it has none of (a
+    /// key listed after is a bucket key, with no space, never `-`).
     pub fn text(&self) -> String {
         let time = |t: Option<i64>| t.map_or_else(|| "-".to_string(), |t| t.to_string());
-        let listing = self.listing.as_ref().map_or_else(|| "- -".to_string(), |(bytes, after)| format!("{bytes} {after}"));
+        let listing = self.listing.as_ref().map_or_else(|| "- - -".to_string(), |l| format!("{} {} {}", l.bytes, l.generation, l.after));
         format!("{} {} {} {} {listing}", time(self.at_ms), self.saves_bytes, self.disk_bytes, time(self.owed_from_ms))
     }
 
@@ -86,18 +122,27 @@ impl Stored {
         }
     }
 
-    /// A listing of its disk that has more after it: `bytes` more listed,
-    /// up to the key `after`, which the next goes on after. Its count waits
-    /// for the whole of it.
-    pub fn listed(&mut self, bytes: u64, after: String) {
-        assert!(!after.is_empty() && !after.contains(' ') && after != "-", "a listing goes on after a bucket key: {after:?}");
-        let so_far = self.listing.take().map_or(0, |(b, _)| b);
-        self.listing = Some((so_far.saturating_add(bytes), after));
+    /// A listing of its disk, after its life `generation` (none ran since),
+    /// that has more after it: `bytes` listed in all so far (what
+    /// `listing_from` gave, and this part's), up to the key `after`, which
+    /// the next goes on after. Its count waits for the whole of it. A key a
+    /// bucket never lists (empty, with a space, `-`) keeps nothing: the
+    /// listing starts over.
+    pub fn listed(&mut self, bytes: u64, generation: u64, after: String) {
+        let key = !after.is_empty() && !after.contains(' ') && after != "-";
+        self.listing = key.then_some(Listing { bytes, generation, after });
     }
 
-    /// Where its disk's next listing starts, and the bytes listed before it.
-    pub fn listing_from(&self) -> (u64, Option<&str>) {
-        self.listing.as_ref().map_or((0, None), |(bytes, after)| (*bytes, Some(after.as_str())))
+    /// Where its disk's next listing starts, and the bytes listed before it,
+    /// for a disk under `prefix` whose last life is `generation` and runs
+    /// no more: from the start, with none, when the listing under way began
+    /// after another life (one that ran since may have put objects before
+    /// its key) or names a key outside the prefix.
+    pub fn listing_from(&self, generation: u64, prefix: &str) -> (u64, Option<&str>) {
+        match &self.listing {
+            Some(l) if l.generation == generation && l.after.starts_with(prefix) && l.after.len() > prefix.len() => (l.bytes, Some(l.after.as_str())),
+            _ => (0, None),
+        }
     }
 
     /// A count of `saves_bytes` and `disk_bytes` (the whole of its disk's
@@ -255,33 +300,67 @@ mod tests {
         assert_eq!(hours(&first) + hours(&made), GB * 49, "49 hours of a GB: once each");
     }
 
-    /// Goal (Codex on #1597): a disk listed in parts is counted whole, its
-    /// count's time moving only once the whole of its prefix was listed: a
-    /// disk past one alarm's pages is never charged for part of itself.
-    /// Each part goes on after the last key the one before listed; the
-    /// count is due at once while one is under way, and a restart reads the
-    /// listing back where it was. Method: a day's count of a disk listed in
-    /// three parts across a restart.
+    /// Goal (Codex on #1597, both rounds): a disk listed in parts is counted
+    /// whole, its count's time moving only once the whole of its prefix was
+    /// listed, so a disk past one alarm's pages is never charged for part of
+    /// itself; and a listing goes on only within the life it began after,
+    /// under its own prefix: one a life ran since (whose new objects may
+    /// sort before its key), or with a key outside the prefix, starts over.
+    /// A restart reads a listing back where it was. Method: a day's count of
+    /// a disk listed in three parts across a restart; then the start-overs.
     #[test]
     fn a_disk_listed_in_parts_is_counted_whole() {
+        const P: &str = "disks/ab/";
         let mut s = Stored::default();
         s.count(T, GB, 0);
-        assert_eq!(s.listing_from(), (0, None));
-        s.listed(10 * GB, "disks/ab/e1/s9".into());
-        assert_eq!((s.at_ms, s.due_ms(), s.listing_from()), (Some(T), i64::MIN, (10 * GB, Some("disks/ab/e1/s9"))), "the count waits, due at once");
+        assert_eq!(s.listing_from(4, P), (0, None));
+        s.listed(10 * GB, 4, "disks/ab/e1/s9".into());
+        assert_eq!((s.at_ms, s.due_ms(), s.listing_from(4, P)), (Some(T), i64::MIN, (10 * GB, Some("disks/ab/e1/s9"))), "the count waits, due at once");
         let mut s = Stored::read(&s.text()).expect("a listing under way reads back");
-        s.listed(5 * GB, "disks/ab/e2/c1".into());
-        assert_eq!(s.listing_from(), (15 * GB, Some("disks/ab/e2/c1")));
-        let (listed, _) = s.listing_from();
+        let (so_far, _) = s.listing_from(4, P);
+        s.listed(so_far + 5 * GB, 4, "disks/ab/e2/c1".into());
+        assert_eq!(s.listing_from(4, P), (15 * GB, Some("disks/ab/e2/c1")));
+        let (listed, _) = s.listing_from(4, P);
         assert!(s.count(T + DAY, GB, listed + 5 * GB), "the last part, and the count");
         assert_eq!((s.disk_bytes, s.listing.clone(), s.due_ms()), (20 * GB, None, T + 2 * DAY));
         assert_eq!(hours(&s.owed_batch(C).unwrap()), 21 * GB * 24, "the whole disk and its saves, for the day");
+        // a life ran since it began, or its key is not the disk's: from the start
+        let mut part = Stored::default();
+        part.listed(7, 4, "disks/ab/e3/s1".into());
+        assert_eq!(part.listing_from(5, P), (0, None), "another life");
+        assert_eq!(part.listing_from(4, "disks/cd/"), (0, None), "another disk's prefix");
+        part.listed(7, 4, "disks/ab/".into());
+        assert_eq!(part.listing_from(4, P), (0, None), "the prefix itself");
+        part.listed(7, 4, "a key".into());
+        assert_eq!(part.listing, None, "a key no bucket lists keeps nothing");
         // a count whose clock went back drops its listing, as any count ends it
         let mut back = Stored::default();
         back.count(T, 0, 0);
-        back.listed(1, "k".into());
+        back.listed(1, 4, "k".into());
         assert!(!back.count(T - 1, 0, 0));
         assert_eq!((back.at_ms, back.listing), (Some(T), None));
+    }
+
+    /// Goal (Codex on #1597, round 2): a count never holds a lifecycle alarm
+    /// up. Its alarm is its own only when a whole pass fits before the
+    /// lifecycle's next; else the lifecycle's comes first, and the count is
+    /// weighed after it. Never an alarm the count may not use (it would
+    /// spin): whenever the count's is chosen, it may count then. Method:
+    /// each order of the two, and the edges of a pass.
+    #[test]
+    fn a_count_never_holds_a_lifecycle_alarm_up() {
+        let pass = STORED_PASS_MS;
+        assert_eq!(next_alarm(None, None), None);
+        assert_eq!(next_alarm(Some(T), None), Some(T));
+        assert_eq!(next_alarm(None, Some(T)), Some(T));
+        assert_eq!(next_alarm(Some(T + pass), Some(T)), Some(T), "a whole pass fits first");
+        assert_eq!(next_alarm(Some(T + pass - 1), Some(T)), Some(T + pass - 1), "it doesn't: the lifecycle's first");
+        assert_eq!(next_alarm(Some(T), Some(T + DAY)), Some(T));
+        assert!(may_count(None, T) && may_count(Some(T + pass), T) && !may_count(Some(T + pass - 1), T) && !may_count(Some(T), T));
+        for (l, c) in [(Some(T + pass), Some(T)), (None, Some(T)), (Some(T + 3 * pass), Some(T + pass))] {
+            let at = next_alarm(l, c).unwrap();
+            assert!(at != c.unwrap() || may_count(l, at), "the count's own alarm is one it may count in: {l:?} {c:?}");
+        }
     }
 
     /// A count reads back whole, a row owed and a listing included, in one
@@ -291,15 +370,15 @@ mod tests {
     #[test]
     fn its_row_reads_back() {
         let mut s = Stored::default();
-        assert_eq!((s.text().as_str(), Stored::read("- 0 0 - - -")), ("- 0 0 - - -", Some(s.clone())));
+        assert_eq!((s.text().as_str(), Stored::read("- 0 0 - - - -")), ("- 0 0 - - - -", Some(s.clone())));
         s.count(T, 5, 7);
-        assert_eq!(s.text(), format!("{T} 5 7 - - -"));
+        assert_eq!(s.text(), format!("{T} 5 7 - - - -"));
         s.count(T + DAY, 5, 7);
-        assert_eq!(s.text(), format!("{} 5 7 {T} - -", T + DAY));
-        s.listed(3, "disks/ab/e1/c2".into());
-        assert_eq!(s.text(), format!("{} 5 7 {T} 3 disks/ab/e1/c2", T + DAY));
+        assert_eq!(s.text(), format!("{} 5 7 {T} - - -", T + DAY));
+        s.listed(3, 9, "disks/ab/e1/c2".into());
+        assert_eq!(s.text(), format!("{} 5 7 {T} 3 9 disks/ab/e1/c2", T + DAY));
         assert_eq!(Stored::read(&s.text()), Some(s));
-        for bad in ["", "{}", "- 0 0 -", "- 0 0 - -", "- 0 0 - - - -", "1 -1 0 - - -", "01 0 0 - - -", "1  0 0 - - -", "x 0 0 - - -", "- 0 0 1 - -", "5 0 0 5 - -", "5 0 0 6 - -", "1 18446744073709551616 0 - - -", "- 0 0 - 5 -", "- 0 0 - - k", "- 0 0 - x k"] {
+        for bad in ["", "{}", "- 0 0 - - -", "- 0 0 - - - - -", "1 -1 0 - - - -", "01 0 0 - - - -", "1  0 0 - - - -", "x 0 0 - - - -", "- 0 0 1 - - -", "5 0 0 5 - - -", "5 0 0 6 - - -", "1 18446744073709551616 0 - - - -", "- 0 0 - 5 1 -", "- 0 0 - - - k", "- 0 0 - x 1 k", "- 0 0 - 1 x k", "- 0 0 - 1 -1 k"] {
             assert_eq!(Stored::read(bad), None, "{bad:?}");
         }
     }

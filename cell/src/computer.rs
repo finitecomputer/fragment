@@ -56,7 +56,7 @@ use std::collections::BTreeMap;
 use fragment_core::catalog::{self, AccountHost, Kind, Takes};
 use fragment_core::computer::{
     alive, awake_batch, disk_of_df, disk_of_sizes, sizes_read, unplanned_start, reads_disk_after, restore_found_no_room, does_simplex, image_running, notices, said, valid_version, version_running, Action, Alive, Event, Images, Lifecycle, NotChosen, Phase, Plan as Restore, Rules, VaultAsked, Save, SaveNote, Saves, Saving, Socket, Step, Wake, ALARM_LATE_MS, ALIVE_MS, DISK_ALIVE_MS, DISK_DRAIN_MS, DISK_EXIT_WAIT_MS, DISK_READ, HOLD_DEADLINE_MS, HOLD_WAIT_MS, SAVE_DEADLINE_MS,
-    SAVED_DIRS, SLEEP_DEADLINE_MS, START_DEADLINE_MS, STARTS_OWED_MAX, Stored,
+    SAVED_DIRS, SLEEP_DEADLINE_MS, START_DEADLINE_MS, STARTS_OWED_MAX, STORED_LIST_MS, STORED_PASS_MS, Stored,
 };
 use fragment_core::computer::fpac;
 use fragment_core::computer::start_line::{self, DiskFacts, Facts, SleepFacts, Starts, Woke};
@@ -344,11 +344,7 @@ const METER_ROWS_MAX: u64 = 64;
 /// each page well under a second. A disk with more is listed over several
 /// alarms, its count waiting for the whole (`Stored::listed`).
 const STORED_LIST_PAGES: usize = 20;
-/// An alarm's count of what it keeps, its listing and its row's send, ends
-/// within this, or is given up and tried again (`STORED_RETRY_MS`): after
-/// the lifecycle's events, one of an alarm's other events.
-const STORED_PASS_MS: i64 = 30_000;
-const _: () = assert!(STORED_PASS_MS + TELL_MAX_MS as i64 <= ALARM_OTHER_MS, "an alarm's count, beside its owner's tell, fits what an alarm keeps free");
+const _: () = assert!(STORED_PASS_MS + TELL_MAX_MS as i64 <= ALARM_OTHER_MS, "an alarm's count (`STORED_PASS_MS`), beside its owner's tell, fits what an alarm keeps free");
 /// A count of what it keeps, or the send of its row, that failed is tried
 /// again this long after.
 const STORED_RETRY_MS: i64 = 5 * 60_000;
@@ -667,6 +663,9 @@ pub struct ComputerCell {
     /// again no sooner than this (`stored_due`). In memory only: a new
     /// activation tries at once.
     stored_retry_ms: std::cell::Cell<i64>,
+    /// Its lifecycle's next alarm, as its events last set it (`alarm_at`):
+    /// a count waits for a quiet alarm (`fragment_core::computer::may_count`).
+    life_alarm_ms: std::cell::Cell<Option<i64>>,
 }
 
 #[cfg(not(feature = "admin"))]
@@ -705,6 +704,7 @@ impl DurableObject for ComputerCell {
             failing_sets: RefCell::default(),
             counting: std::cell::Cell::new(false),
             stored_retry_ms: std::cell::Cell::new(0),
+            life_alarm_ms: std::cell::Cell::new(None),
         }
     }
 
@@ -1547,14 +1547,13 @@ impl ComputerCell {
         Ok(None)
     }
 
-    /// Its alarm at `at` (none: no event of its lifecycle is due), or at its
-    /// next count of what it keeps in the bucket when that is sooner: daily,
-    /// asleep too (`count_stored`).
+    /// Its alarm at `at`, its lifecycle's (none: no event of it is due), or
+    /// at its next count of what it keeps in the bucket, daily, asleep too
+    /// (`count_stored`), when a whole count fits before `at`
+    /// (`fragment_core::computer::next_alarm`).
     async fn alarm_at(&self, at: Option<i64>) -> CellResult<()> {
-        let at = match (at, self.stored_due()?) {
-            (Some(at), Some(due)) => Some(at.min(due)),
-            (at, due) => at.or(due),
-        };
+        self.life_alarm_ms.set(at);
+        let at = fragment_core::computer::next_alarm(at, self.stored_due()?);
         let storage = self.state.storage();
         match at {
             Some(ms) => storage.set_alarm(ScheduledTime::new(js_sys::Date::new(&JsValue::from_f64(ms as f64)))).await?,
@@ -1797,7 +1796,9 @@ impl ComputerCell {
     /// wrote nothing it would not write again (a row sent is sent again, the
     /// same), and is tried again after its pause.
     async fn count_stored_due(&self) {
-        if !self.stored_due().is_ok_and(|due| due.is_some_and(|at| at <= js::now_ms())) {
+        let now = js::now_ms();
+        // never in its lifecycle's way: only when its next alarm is a pass off
+        if !fragment_core::computer::may_count(self.life_alarm_ms.get(), now) || !self.stored_due().is_ok_and(|due| due.is_some_and(|at| at <= now)) {
             return;
         }
         let bound = Delay::from(std::time::Duration::from_millis(STORED_PASS_MS as u64));
@@ -1832,28 +1833,44 @@ impl ComputerCell {
     }
 
     /// The count itself: its saves', and its disk's as the bucket lists them,
-    /// `STORED_LIST_PAGES` pages at most (the lever's `limit`: one page of
-    /// that many objects): a disk with more is listed on from there by the
-    /// next alarm, and counted once the whole of it was. Nothing else writes the
-    /// count meanwhile (`counting`); a wipe refuses the write.
+    /// `STORED_LIST_PAGES` pages at most and for `STORED_LIST_MS` (the
+    /// lever's `limit`: one page of that many objects). A disk with more is
+    /// listed on from there by the next alarms, and counted once the whole
+    /// of it was, only while no life of it runs and none ran since that
+    /// listing began (a life's new objects may sort before its last key):
+    /// else its listing starts over, and while a life runs, one that does
+    /// not fit a pass waits for its sleep. Nothing else writes the count
+    /// meanwhile (`counting`); a wipe refuses the write.
     async fn count_stored_now(&self, id: &str, mut stored: Stored, limit: Option<u32>) -> CellResult<Stored> {
         let saves = self.saves()?.stored_bytes();
         let disk = match (self.disk()?, fpac::disk_prefix(id)) {
             (Some(_), Some(prefix)) => {
-                let (so_far, after) = stored.listing_from();
+                let life = self.lifecycle()?;
+                let (generation, asleep) = (life.generation(), life.running().is_none());
+                let (so_far, after) = stored.listing_from(generation, &prefix);
                 let pages = if limit.is_some() { 1 } else { STORED_LIST_PAGES };
-                let (bytes, more) = js::blob_bytes_after(&self.env, js::BLOBS, &prefix, after, pages, limit).await?;
-                if let Some(last) = more {
-                    // a key the route never names (none with a space): no
-                    // listing goes on after it, and the count fails, tried again
-                    if last.contains(' ') || last == "-" {
-                        return Err(CellError::host(format!("its disk's listing stopped at a key it cannot go on after: {last:?}")));
+                let (bytes, more) = js::blob_bytes_after(&self.env, js::BLOBS, &prefix, after, pages, limit, js::now_ms() + STORED_LIST_MS).await?;
+                let total = so_far.saturating_add(bytes);
+                // a life began while it listed: what it put may be before any key
+                let quiet = asleep && self.lifecycle()?.generation() == generation;
+                match more {
+                    Some(last) if quiet => {
+                        stored.listed(total, generation, last);
+                        self.set_stored(&stored)?;
+                        return Ok(stored);
                     }
-                    stored.listed(bytes, last);
-                    self.set_stored(&stored)?;
-                    return Ok(stored);
+                    Some(_) => {
+                        stored.listing = None;
+                        self.set_stored(&stored)?;
+                        return Err(CellError::host("its disk lists past one pass while a life runs: counted once it sleeps"));
+                    }
+                    None if after.is_some() && !quiet => {
+                        stored.listing = None;
+                        self.set_stored(&stored)?;
+                        return Err(CellError::host("a life began while its disk was listed over several alarms: listed again"));
+                    }
+                    None => total,
                 }
-                so_far.saturating_add(bytes)
             }
             _ => 0,
         };
@@ -4131,7 +4148,7 @@ impl ComputerCell {
                     }
                 };
                 let owed = stored.owed_batch(&id).map(|b| b.rows);
-                Ok(json!({ "computer": id, "atMs": stored.at_ms, "savesBytes": stored.saves_bytes, "diskBytes": stored.disk_bytes, "owed": owed, "listed": stored.listing }))
+                Ok(json!({ "computer": id, "atMs": stored.at_ms, "savesBytes": stored.saves_bytes, "diskBytes": stored.disk_bytes, "owed": owed, "listed": stored.listing.as_ref().map(|l| l.bytes) }))
             }
             // its disk's row (docs/computers.md, "A disk"), as stored
             "fpac" => {
