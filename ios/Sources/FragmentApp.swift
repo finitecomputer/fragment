@@ -28,6 +28,10 @@ final class Library {
     }
     var error: String?
     var loading = false
+    /// The first read of what Home shows (its list and their agents' order)
+    /// has answered, read or not: the splash waits for this alone, not the
+    /// rest of a load (notices, imports, pages), which arrive as they come.
+    var listed = false
     /// A chat is being started (Home's send, the sidebar's New chat): one at
     /// a time, as two for one agent would share one readied chat.
     var creating = false
@@ -265,6 +269,8 @@ final class Library {
         let number = begun
         loading = true
         defer { if loadID == requestID { loading = false } }
+        // their computer read beside the list, not after it: one round trip
+        async let computers = Self.readComputers(api)
         do {
             var response = try await api.fragments()
             for index in response.indices {
@@ -278,7 +284,8 @@ final class Library {
             // chat's view draws from it (its agents, their faces) is not
             // drawn again for each message the list is told of.
             if fragments != response { fragments = response }
-            await loadComputer(api, requestID)
+            applyComputers(await computers, requestID)
+            listed = true
             for agent in agents.prefix(32) where identities[agent.name] == nil {
                 let status: FragmentStatus = try await api.request("api/f/\(agent.name)/status")
                 identities[agent.name] = status.npub
@@ -288,6 +295,7 @@ final class Library {
             if loadID == requestID && !Task.isCancelled { self.error = error.localizedDescription }
             // its list not read, newest or not: a page held for it opens never
             decide(number, in: nil)
+            listed = true
         }
         await loadNotices(api, requestID)
         await loadImported(api, requestID)
@@ -309,12 +317,12 @@ final class Library {
     /// agents here, and new chats are with it. Its identities too, so only
     /// an agent not on it is asked its status. A computer that cannot be
     /// read leaves the order as it was, the list's before it was ever read.
-    private func loadComputer(_ api: FragmentAPI, _ requestID: UUID) async {
-        struct Computers: Decodable {
-            struct Computer: Decodable { struct Agent: Decodable { let fragment: String; let identity: String }; let agents: [Agent]; let phase: String? }
-            let computers: [Computer]
-        }
-        let read: Computers? = try? await api.request("api/computers")
+    struct Computers: Decodable {
+        struct Computer: Decodable { struct Agent: Decodable { let fragment: String; let identity: String }; let agents: [Agent]; let phase: String? }
+        let computers: [Computer]
+    }
+    private static func readComputers(_ api: FragmentAPI) async -> Computers? { try? await api.request("api/computers") }
+    private func applyComputers(_ read: Computers?, _ requestID: UUID) {
         guard let read, loadID == requestID, !Task.isCancelled else { return }
         let taken = Array((read.computers.first?.agents ?? []).prefix(256))
         let order = taken.map(\.fragment)
@@ -551,16 +559,42 @@ struct FragmentRoot: View {
     /// the notice's arrival to the cover's `onDismiss` (an answer's page waits
     /// for it, so a sheet never meets a cover going away).
     @State private var covered = false
+    /// The splash is up, over the app as it starts (`LaunchSplash`).
+    @State private var splashing = LaunchScope.current.splashes
+    @State private var intro = LaunchIntro()
+    /// The keyboard has begun to come up (for the app's opening, `LaunchIntro`).
+    @State private var keyboardComing = false
 
     var body: some View {
         Group {
             if let api = connection.api { shell(api).environment(\.fragmentAPI, api) }
             else { AccountConnectionView(connection: connection) }
         }
+        // the app reads what it shows behind it; not signed in, nothing to wait for
+        .overlay {
+            // Home's logo grown into, where Home has it; signed out, the
+            // middle of the screen, as the pairing page's own sits
+            if splashing {
+                let home = connection.api != nil
+                LaunchSplash(intro: intro, ready: !home || library.listed, logo: home ? 136 : 162) {
+                    // The composer's card first, taking the keyboard; Home's
+                    // logo held in the middle until the keyboard comes, then
+                    // carried up with it; then the top bar.
+                    withAnimation(.spring(duration: 0.55, bounce: 0.3)) { intro.pageShown = true }
+                    Task {
+                        for _ in 0..<10 where !keyboardComing { try? await Task.sleep(for: .seconds(0.05)) }
+                        intro.logoFree = true
+                        try? await Task.sleep(for: .seconds(0.4))
+                        withAnimation(.spring(duration: 0.55, bounce: 0.3)) { intro.barShown = true }
+                    }
+                } done: { splashing = false }
+            }
+        }
         .tint(.primary)
         .sheet(isPresented: $showingConnection) { AccountConnectionView(connection: connection, close: { showingConnection = false }) }
         .onChange(of: connection.account?.identity) { _, _ in resetNavigation() }
         .onChange(of: connection.account?.approved) { _, _ in resetNavigation() }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in keyboardComing = true }
         .onReceive(NotificationCenter.default.publisher(for: .finiteAuthorizationFailed).receive(on: RunLoop.main)) { notification in
             guard let api = connection.api, notification.userInfo?["origin"] as? String == api.baseURL.absoluteString,
                   notification.userInfo?["key"] as? String == api.identity.publicKey else { return }
@@ -648,7 +682,8 @@ struct FragmentRoot: View {
     @ViewBuilder private func content(_ api: FragmentAPI) -> some View {
         switch page {
         case .launcher:
-            HomeView(library: library, api: api, open: { open($0) }, start: { await start(api) }, refresh: { await library.load(api) }, covered: sidebar || openedApp != nil || noticesFanned)
+            HomeView(library: library, api: api, open: { open($0) }, start: { await start(api) }, refresh: { await library.load(api) },
+                     covered: sidebar || openedApp != nil || noticesFanned || !intro.pageShown, intro: intro)
         // a message on its way to a chat not made yet: the launcher is already left
         // (its agent hopping, as the chat it makes opens hopping, in step)
         // (on the chat's own color: the navigation stack's is plain white or black)
@@ -698,8 +733,14 @@ struct FragmentRoot: View {
     /// Your Apps. Its own builder, so the
     /// shell's body type-checks in time.
     @ToolbarContentBuilder private var topBar: some ToolbarContent {
+        // The app opening: the bar's buttons come in last (`LaunchIntro`),
+        // added then (the system draws a bar button itself, seen or not);
+        // Home's name is there all along, unseen, so the bar never shows a
+        // plain title, and pops in with them.
+        if intro.barShown {
         ToolbarItem(placement: .topBarLeading) {
             Button("Show sidebar", systemImage: "sidebar.left") { toggleSidebar() }.accessibilityIdentifier("sidebar")
+        }
         }
         // Home's name is a glass button, as its neighbors are: Settings
         if page == .launcher {
@@ -711,8 +752,10 @@ struct FragmentRoot: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityHint("Opens Settings").accessibilityIdentifier("homeSettings")
+                .modifier(PopIn(shown: intro.barShown))
             }
         }
+        if intro.barShown {
         ToolbarItemGroup(placement: .topBarTrailing) {
             // a chat has no New chat of its own: the sidebar's starts one
             if page == .history || page == .settings {
@@ -722,6 +765,75 @@ struct FragmentRoot: View {
                 Button("Your Apps", systemImage: "square.grid.2x2") { showingApps = true }.accessibilityIdentifier("yourApps")
             }
         }
+        }
+    }
+    /// The notices band and the page beneath it, on its background; a
+    /// swipe from its left edge pulls the sidebar out. Its own builder, so
+    /// the shell's body type-checks in time.
+    private func pages(_ api: FragmentAPI) -> some View {
+        // What they are told sits above the whole stack, so every page
+        // and every page pushed on it (Your Apps, Settings' own) has it,
+        // as the web's band is over every chat and Settings: one band,
+        // never one per page.
+        return VStack(spacing: 0) {
+            // its notices glass, as iOS's banners are, over what the page
+            // beneath has (below: Home's wallpaper meets it without a seam)
+            // Home's alone: elsewhere Settings' Notices row counts them and
+            // opens them (a page's own top fade can't reach up under a band)
+            if page == .launcher && !showingApps {
+                NoticesBand(library: library, api: api, maxHeight: pageHeight * 0.4, fanned: $noticesFanned, space: noticesSpace)
+                    // the app opening: there all along (Home laid out as it
+                    // will be), unseen until it drops in
+                    .opacity(intro.barShown ? 1 : 0).offset(y: intro.barShown ? 0 : -24)
+                    .animation(.spring(duration: 0.55, bounce: 0.3), value: intro.barShown)
+                    // its glass's shadow over the page's top, not under it
+                    .zIndex(1)
+            }
+                // Your Apps is pushed onto the page it was opened from, so
+                // Back (and swiping back) returns to that chat or page.
+                NavigationStack {
+                    content(api)
+                        .navigationTitle(title)
+                        .navigationBarTitleDisplayMode(.inline)
+                        .toolbar { topBar }
+                        .navigationDestination(isPresented: $showingApps) {
+                            AppsLibraryView(library: library, api: api, open: { openedApp = $0 }, startApp: { startApp() })
+                                .navigationTitle("Your Apps").navigationBarTitleDisplayMode(.inline)
+                        }
+                }
+        }
+        // behind the notices and the page alike: on Home the whole window's
+        // wallpaper, which Home's own lines up with, so it shows behind them
+        .background {
+            if page == .launcher || page == .apps || showingApps { DesktopWallpaper() } else { FragmentStyle.background.ignoresSafeArea() }
+        }
+        .accessibilityHidden(sidebar || noticesFanned)
+        .onGeometryChange(for: CGSize.self) { $0.size } action: { pageHeight = $0.height; pageWidth = $0.width }
+        // a swipe from the screen's left edge pulls the sidebar out
+        .simultaneousGesture(edgePull, including: pulls ? .all : .subviews)
+    }
+    /// The sidebar comes out from the left edge, from any page with nothing
+    /// over it (Your Apps, pushed, swipes back as pages do).
+    private var pulls: Bool { !sidebar && !showingApps && !noticesFanned && openedApp == nil }
+    /// From the left edge (the first 28 points), across more than down: the
+    /// sidebar follows the finger out. Let go past a third of its width, or
+    /// flicked, and it opens; else it slides back.
+    private var edgePull: some Gesture {
+        DragGesture(minimumDistance: 12, coordinateSpace: .global)
+            .onChanged { drag in
+                guard pulls, drag.startLocation.x < 28, drag.translation.width > abs(drag.translation.height) || sidebarPull > 0 else { return }
+                if sidebarPull == 0 { dismissKeyboard() }
+                sidebarPull = max(0, min(min(480, pageWidth), drag.translation.width))
+            }
+            .onEnded { drag in
+                guard sidebarPull > 0 else { return }
+                let width = min(480, max(pageWidth, 1))
+                let opens = drag.translation.width > width / 3 || drag.predictedEndTranslation.width > width * 0.6
+                withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
+                    if opens { sidebar = true }
+                    sidebarPull = 0
+                }
+            }
     }
     /// The notices band and the page beneath it, on its background; a
     /// swipe from its left edge pulls the sidebar out. Its own builder, so
@@ -835,6 +947,31 @@ struct FragmentRoot: View {
         do { try await library.launch(api) { chat in shown = chat.name; page = .chat(chat.name) } }
         catch { if let shown, page == .chat(shown) { page = .launcher } }
         if page == .startingChat { page = .launcher }
+    }
+}
+
+/// The app's opening (`LaunchSplash`), in steps: the splash's logo grown in
+/// the screen's middle (`middle`, where Home's is held until let go); Home's
+/// card in, taking the keyboard (`pageShown`); Home's logo let go, carried
+/// up as the keyboard comes (`logoFree`); the top bar in (`barShown`). A UI
+/// test's launch has no splash: all of it at once.
+@MainActor @Observable
+final class LaunchIntro {
+    var middle: CGFloat?
+    var pageShown = !LaunchScope.current.splashes
+    var logoFree = !LaunchScope.current.splashes
+    var barShown = !LaunchScope.current.splashes
+}
+
+/// Unseen until `shown`, then popping in: up from small, a little past its
+/// size and back.
+struct PopIn: ViewModifier {
+    let shown: Bool
+    func body(content: Content) -> some View {
+        content
+            .opacity(shown ? 1 : 0)
+            .scaleEffect(shown ? 1 : 0.5)
+            .animation(.spring(duration: 0.5, bounce: 0.35), value: shown)
     }
 }
 

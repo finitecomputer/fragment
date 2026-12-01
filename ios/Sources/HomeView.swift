@@ -157,6 +157,8 @@ struct HomeView: View {
     let refresh: () async -> Void
     /// Something stands over the launcher, so the keyboard waits for it to go.
     let covered: Bool
+    /// The app's opening, in steps (`LaunchIntro`).
+    var intro: LaunchIntro? = nil
     @State private var results = SearchResults()
     @State private var searching = false
     @State private var searchError: String?
@@ -177,7 +179,9 @@ struct HomeView: View {
 
     var body: some View {
         ZStack {
-            DesktopWallpaper().glassLogo(size: 136, y: expanded ? cardY : logoY, paused: covered)
+            // (the app opening: held where the splash's grew, until let go)
+            DesktopWallpaper().glassLogo(size: 136, y: expanded ? cardY : logoY, paused: covered,
+                                         held: intro?.logoFree == false ? intro?.middle : nil)
             VStack(spacing: 0) {
                 // The logo sits midway between the top bar and the card.
                 // 7 past the bar's own 9 under its buttons: the sides' 16 by eye.
@@ -239,6 +243,11 @@ struct HomeView: View {
                 }
                 .glassEffect(.regular, in: .rect(cornerRadius: 26))
                 .frame(maxWidth: 620).padding(.horizontal, 16)
+                // the app opening: it rises in below the logo, just after the top bar
+                .opacity(intro?.pageShown == false ? 0 : 1)
+                .scaleEffect(intro?.pageShown == false ? 0.92 : 1, anchor: .top)
+                .offset(y: intro?.pageShown == false ? 32 : 0)
+                .animation(.spring(duration: 0.6, bounce: 0.3), value: intro?.pageShown)
                 .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).midY } action: { cardY = $0 }
                 // Centered until the keyboard rises, then resting just above it.
                 if focused || expanded { Color.clear.frame(height: 16) } else { Spacer(minLength: 16) }
