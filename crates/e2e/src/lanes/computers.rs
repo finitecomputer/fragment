@@ -96,6 +96,8 @@ const ASKER_CHECKS: &[&str] = &[
     "fail closed, never lost: while the agent's fragment refuses the chat's word, their ask is not handed to the agent (the chat's events say so); once it takes it, it is answered, as theirs",
     "app code's words, said in an app's chat for whoever called it, are an ask no one proves: the agent's call for its owner on them is refused outside that app, and lends no one its owner's reach",
     "on them it acts in that app alone, as itself; and its owner's next ask is its owner's again, narrowing nothing",
+    "words its bridge drops (an attachment with nothing to read it by) hold the agent no longer than an unclaimed ask may: its owner's ask elsewhere is refused while it holds, and is its owner's once that time passed, and not before",
+    "an ask claimed after that time opens again at its claim: their call goes as them, never wider",
 ];
 
 /// Ben, a person in its owner's chat, asks the agent there for things
@@ -509,6 +511,38 @@ fn asker_checks(s: &mut Suite, api: &Api, w: &Swapping, chat: &str, wake: Durati
         whose(&inside) == json!({ "principal": w.identity, "role": "editor" }) && whose(&owners) == json!({ "principal": owner_id, "role": "editor" }),
         json!({ "in the app": inside, "its owner's next": owners }),
     );
+
+    // an ask its agent hasn't claimed lets go (FIN-825), shortened here
+    let unclaimed = |on: &str, ms: Option<u64>| api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": on, "op": "unclaimed", "ms": ms })));
+    let holds = |place: &str| {
+        let r = api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": w.agent, "op": "turns" })));
+        r.ok().is_some_and(|r| r.body["places"].as_array().is_some_and(|p| p.iter().any(|x| x == place)))
+    };
+    const UNCLAIMED: Duration = Duration::from_secs(45);
+    let r = unclaimed(&says, Some(UNCLAIMED.as_millis() as u64))?;
+    anyhow::ensure!(r.status == 200, "the app's unclaimed limit: {r}");
+    let r = api.op(&ben, &says, "tell", "code-dropped", json!({ "body": { "attachments": [{ "sha256": "x" }] } }))?;
+    anyhow::ensure!(r.status == 200, "Ben has the app say what its bridge drops: {r}");
+    let said_at = std::time::Instant::now();
+    let held = s.eventually(wake, || holds(&says));
+    let during = asked_by(s, w.owner, "owner-during-dropped", &for_owner(&private, "owner-during-dropped"))?;
+    let let_go = s.eventually(UNCLAIMED + Duration::from_secs(30), || !holds(&says));
+    let took = said_at.elapsed();
+    let after = asked_by(s, w.owner, "owner-after-dropped", &for_owner(&private, "owner-after-dropped"))?;
+    s.ok(
+        ASKER_CHECKS[20],
+        held && during.starts_with("fetched 403") && let_go && took + Duration::from_secs(2) >= UNCLAIMED && whose(&after) == json!({ "principal": owner_id, "role": "editor" }),
+        json!({ "held": held, "during": during, "let go": let_go, "after s": took.as_secs(), "after": after }),
+    );
+    // its claim after the limit (here a moment) opens it again
+    let r = unclaimed(chat, Some(1))?;
+    anyhow::ensure!(r.status == 200, "the chat's unclaimed limit: {r}");
+    let late = asked_by_ben(s, 16, &op("whoami", "who-late-claim"))?;
+    s.ok(ASKER_CHECKS[21], whose(&late) == json!({ "principal": ben_id, "role": "viewer" }), json!({ "said": late }));
+    for on in [chat, says.as_str()] {
+        let r = unclaimed(on, None)?;
+        anyhow::ensure!(r.status == 200, "{on}'s unclaimed limit as it is: {r}");
+    }
     let r = api.signed(w.owner, "DELETE", &format!("/api/f/{chat}/members/{ben_id}"), None)?;
     anyhow::ensure!(r.status == 200, "Ben out of the chat: {r}");
     Ok(turns.get())
@@ -625,6 +659,57 @@ pub(super) fn pin_month(api: &Api, owner_id: &str) -> Result<String> {
 /// The newest save computer `id` keeps (the lever's `saves`), if any.
 pub(super) fn newest_save(api: &Api, id: &str) -> Value {
     lever(api, id, "saves").map(|r| r.body["saves"][0].clone()).unwrap_or(Value::Null)
+}
+
+/// What computer `id` keeps in the bucket reaches its owner's ledger
+/// (docs/ledger.md, "A computer's storage"; FIN-783), by its own alarm: its
+/// first count; a day on, a count of its saves' archives (`on_disk`: its
+/// disk's objects instead), its rows kept owed as a ledger that did not
+/// answer leaves them, then sent by its alarm, each once; another day on,
+/// its alarm's own count and send. A day and the moments the checks take
+/// may be two rows (a row a day): each is checked by its reference.
+pub(super) fn stored_checks(s: &mut Suite, api: &Api, owner_id: &str, id: &str, on_disk: bool) -> Result<()> {
+    const DAY_MS: i64 = fragment_core::computer::STORED_EVERY_MS;
+    const ALARM: Duration = Duration::from_secs(30);
+    // the count as it stands, read alone; its alarm armed at once, apart
+    let state = || lever(api, id, "stored").map(|r| r.body).unwrap_or(Value::Null);
+    let arm = || lever_with(api, id, json!({ "op": "stored", "on": true }));
+    let prefix = format!("stored:{id}:");
+    let refs = |rows: &Value| -> Vec<String> { rows.as_array().into_iter().flatten().filter_map(|r| r["ref"].as_str().map(str::to_string)).collect() };
+    // each of `refs` once among `charged`, charged, and nothing else new
+    let once = |charged: &[Value], refs: &[String], before: usize| charged.len() == before + refs.len() && refs.iter().all(|r| charged.iter().filter(|e| e["ref"] == r.as_str() && e["entry"]["charge"].as_i64().is_some_and(|c| c > 0)).count() == 1);
+    arm()?;
+    let first = s.eventually(ALARM, || state()["atMs"].is_i64());
+    let before = entries(api, owner_id, &prefix).len();
+    let owed = lever_with(api, id, json!({ "op": "stored", "ms": DAY_MS, "on": false }))?;
+    let rows = owed.body["owed"].clone();
+    let owed_refs = refs(&rows);
+    let (saves, disk) = (owed.body["savesBytes"].as_u64().unwrap_or(0), owed.body["diskBytes"].as_u64().unwrap_or(0));
+    let kept = if on_disk { disk > 0 } else { saves > 0 && disk == 0 };
+    let storage = rows.as_array().is_some_and(|r| !r.is_empty() && r.iter().all(|r| r["usage"]["kind"] == "storage" && r["usage"]["class"] == "r2" && r["usage"]["byte_hours"].as_u64().is_some_and(|h| h > 0)));
+    s.ok(
+        if on_disk { "a day on, its count of what it keeps is its disk's objects, its rows kept owed with it" } else { "a day on, its count of what it keeps is its saves' archives, its rows kept owed with it" },
+        first && owed.status == 200 && kept && storage && owed_refs.first().is_some_and(|r| r.starts_with(&prefix)),
+        &owed,
+    );
+    arm()?;
+    let sent = s.eventually(ALARM, || state()["owed"].is_null());
+    let charged = entries(api, owner_id, &prefix);
+    s.ok("its alarm sends the rows owed: each once in its owner's ledger, charged as storage", sent && once(&charged, &owed_refs, before), json!({ "owed": owed_refs, "charged": charged }));
+    let (at, before) = (state()["atMs"].as_i64().unwrap_or(i64::MAX), charged.len());
+    lever_with(api, id, json!({ "op": "stored", "ms": DAY_MS }))?;
+    let counted = s.eventually(ALARM, || {
+        let now = state();
+        now["atMs"].as_i64().is_some_and(|a| a > at) && now["owed"].is_null()
+    });
+    let charged = entries(api, owner_id, &prefix);
+    let unique: std::collections::BTreeSet<&str> = charged.iter().filter_map(|e| e["ref"].as_str()).collect();
+    s.ok(
+        "a day on again, its alarm counts and sends by itself: new rows, each charged once",
+        counted && charged.len() > before && unique.len() == charged.len() && charged.iter().all(|e| e["entry"]["charge"].as_i64().is_some_and(|c| c > 0)),
+        json!(charged),
+    );
+    Ok(())
 }
 
 /// A save is asked for this long after a turn's end, once nothing more is
@@ -3304,6 +3389,8 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
         !awake.is_empty() && awake.iter().all(|e| e["entry"]["row"]["usage"]["ms"].as_u64().is_some_and(|ms| ms > 0) && e["entry"]["charge"].as_i64().is_some_and(|c| c > 0)),
         json!(awake),
     );
+    // and what its saves keep in the bucket, counted a day on
+    stored_checks(s, api, &owner_id, &id, false)?;
     // a Vault secret bound while it sleeps, for its wake's guest (VAULT_AFTER_WAKE)
     let swapping = Swapping { owner: &owner, stranger: &stranger, id: &id, agent: &agent_name, identity: &identity, month: &month };
     let wake_secret = if fakes && scripted { Some(vault_while_asleep(api, &swapping)?) } else { None };

@@ -52,7 +52,9 @@ an image may rely on this:
   A port tab merely open holds nothing (Paul, 2026-11-18: "an open tab,
   without any action touching the agent, should not keep the agent awake
   indefinitely"). An always-on seat's computer never sleeps (decision 25;
-  docs/billing.md).
+  docs/billing.md). A move's import reading its stage holds it awake, as
+  a port tab's use does, a minute apart at most (docs/migrations.md,
+  "Kept awake while it imports").
 - **It is saved** when its work ends (its last keepalive or its last
   port tab closes, and 30 s pass with no keepalive opened again), every
   15 minutes while a keepalive stays open or a port tab is in use
@@ -543,7 +545,7 @@ the DO removes them from one started from a snapshot.
 A computer made while its image is one its deployment puts on disks
 (`computers.disks`, `FRAGMENT_COMPUTER_DISKS`; preview's setting,
 production's off) is on a disk for good: its `/data` is ext4 on a lazy
-block device, FPAC (github.com/finitecomputer/fpac, at the v0.1.0 our
+block device, FPAC (github.com/finitecomputer/fpac, at the v0.1.1 our
 images pin by its SHA-256), whose bytes are objects in the platform's
 bucket under `disks/<its id's hex>/`. Only new computers: one with saves
 never goes on a disk. Its pin refuses an image the deployment does not
@@ -612,8 +614,10 @@ put on disks.
   every minute, until the flush lands and it exits, or what it keeps
   passes from that signal: the unsaved bound its start told its guest
   (`fpac::flush_kept_ms`: never under its exit wait, at most five
-  hours). Its boot waits longer still (`FRAGMENT_DISK_FLUSH_MS`), so the
-  platform's destroy, not the guest, ends one that never lands; a destroy
+  hours). Its boot waits longer still (`FRAGMENT_DISK_FLUSH_MS`), and its
+  daemon asks its storage again until it answers (FPAC v0.1.1: its final
+  checkpoint's map page loads too), so the platform's destroy, not the
+  guest, ends one that never lands; a destroy
   that fails keeps the stop on while its guest's own wait lasts, then its
   life ends and the next start waits for that container to go, as any
   start after a failed destroy does. That one, or any final
@@ -1189,8 +1193,10 @@ any SDK or CLI works unmodified, with no header of ours. The real
 credential is added only at the computer's egress, and only toward the
 provider's own hosts.
 
-- **The catalog** is the deployment's `providers` (`FRAGMENT_PROVIDERS`;
-  `fragment_core::catalog`): each row a provider, its kind (a
+- **The catalog** is the deployment's `providers` (`FRAGMENT_PROVIDERS`,
+  then `FRAGMENT_PROVIDERS_2` and on: each Worker variable a list of whole
+  rows within Cloudflare's 5 KB a variable; `fragment_core::catalog`):
+  each row a provider, its kind (a
   `connection` through WorkOS Pipes, as the person; an `operator` key,
   metered to the agent's owner at its row's `price`, else the price
   book's; or an `own` key the person gives), its
@@ -1669,8 +1675,10 @@ gates it.
 
 ## Billing
 
-Awake time, operator keys' calls and model calls are metered to the
-computer's owner, and its saves are not (docs/ledger.md, "Who pays").
+Awake time, operator keys' calls, model calls, and what it keeps in the
+platform's bucket (its saves and its disk, counted daily) are metered to
+the computer's owner (docs/ledger.md, "Who pays" and "A computer's
+storage").
 Awake time is time the computer was shown up: from its start's `Ready`
 (or, for a start put to sleep before it, that sleep), in the intervals
 the DO hears, each alarm's at least every five minutes and each step of

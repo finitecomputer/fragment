@@ -25,6 +25,24 @@ unfinished design, not debt.
   repos no live fragment names (FIN-540), and `repo_goes` takes every
   deleted life's repo.
 
+## Seats held before their history began have no entry
+
+- **Shortcut:** an org's seat history (docs/billing.md, "Seat history")
+  begins with its release. A seat held before it has no entry until it
+  changes; its first entry's `from` then says what it was, since its row
+  was made (`since`, the row's `added_at`). Until then, a reader of the
+  seats held (a month's statement, FIN-855) counts a seat row with no
+  entry as held as it is since its `added_at`, and says so.
+- **Why:** writing an entry for every seat held at once is a pass over
+  every org's seats, a schema step or an alarm's batches, for a few orgs
+  that a statement can read from their rows for a month or two.
+- **Risk:** an offer accepted before the history began counts from when
+  it was offered, not accepted (its row's `added_at`); a seat removed
+  before it began is not counted at all, as nothing kept it.
+- **Delete when:** no seat row is left without an entry (each changed
+  since, or a carry pass wrote one), and no statement reads a month
+  before the history began.
+
 ## No mail without Email Sending
 
 - **Shortcut:** the platform's mail (invites, a key added, an org's seat,
@@ -659,15 +677,6 @@ unfinished design, not debt.
 - **Delete when:** Cloudflare fixes #362 and a preview round shows no
   `snapshot: "dead"`, or snapshots go (`FRAGMENT_COMPUTER_SNAPSHOTS=off`).
 
-## A computer's saves are not metered
-
-- **Shortcut:** the Computer DO meters awake time and keys, not its
-  `SAVES_KEPT` saves in R2.
-- **Risk:** the platform pays for a large `/data`, three times over.
-- **Delete when:** the Computer DO samples its saves' bytes as
-  `Storage { class: r2 }` to its owner on a schedule, as fragments do
-  their blobs, with a test that a save's bytes reach the ledger.
-
 ## An export can fail when its computer saves three times as it is copied
 
 - **Shortcut:** nothing holds the save an export copies; three newer
@@ -871,14 +880,18 @@ unfinished design, not debt.
 - **Delete when:** the release's build rebuilds a change to one of its
   files in seconds, and dev builds the release's again.
 
-## The cell's Wasm budget raised to 7.5 MB
+## The cell's Wasm budget raised to 8 MB
 
-- **Shortcut:** `CELL_WASM_MAX_BYTES` (xtask/src/build.rs) is 7.5 MB
-  (Paul, 2026-11-10). It went 6.0 → 6.5 MB for launch week (10-14),
+- **Shortcut:** `CELL_WASM_MAX_BYTES` (xtask/src/build.rs) is 8 MB
+  (2026-11-30). It went 6.0 → 6.5 MB for launch week (10-14),
   6.6 MB for the restart fixes (11-03), and 7.5 MB for the
   finite.computer move (FIN-463: its Migrations object, about 143 KB)
-  and the Vault (FIN-466, about 98 KB). The untangle pass (M6, M7) had
-  just brought the cell back to 6.31 MB.
+  and the Vault (FIN-466, about 98 KB) (Paul, 11-10). The untangle pass
+  (M6, M7) had just brought the cell back to 6.31 MB. On 11-30 master
+  went red: #1581, #1583 and #1580 merged together, each measured
+  alone with the box's Rust, and CI's newer Rust built 7,516,779 bytes.
+  Paul's standing word is reliability before size: Wasm size doesn't
+  gate shipping for now, so the budget went to 8 MB rather than a trim.
 - **Risk:** slower isolate starts and less memory for every object, and
   an easier next raise. Every fragment's isolate carries machinery it
   never uses.
@@ -1069,8 +1082,9 @@ unfinished design, not debt.
   and, from its other PRs, the page `/move`, the welcome's slot, the
   notices owner, the sign-in call (`signin.rs`), `Source::Stage` and
   `fragment stage` in the CLI, the `finite-computer` layout and profile
-  of the `import-agent-home` skill, and the vault's `nostr_nsec`
-  purpose. finite-mono carries `finite-mover`, `finite-mover-host`,
+  of the `import-agent-home` skill, the vault's `nostr_nsec`
+  purpose, and the egress's hold on a stage read (`HEARD`, FIN-868).
+  finite-mono carries `finite-mover`, `finite-mover-host`,
   their keys, its database role, Core's `moved` column and two CLI
   subcommands.
 - **Risk:** Wasm while it lives; one more global object asked by

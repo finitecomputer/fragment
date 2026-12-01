@@ -116,6 +116,11 @@ pub(crate) struct Folder {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Moved {
     pub(crate) path: String,
+    /// Its path in the fragment under the record's `at`, when not `path`:
+    /// a file whose name git refuses (`.git`, FIN-863) is kept by another
+    /// (`home::store`). No note written before has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) stored: Option<String>,
     pub(crate) size: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) sha256: Option<String>,
@@ -135,17 +140,18 @@ impl Moved {
 
 impl Record {
     /// The fragment's paths of `f`'s parts, in order, with each one's
-    /// length: the file's own path when it is one part, else
-    /// `<path>.part-0001-of-0003` and on.
+    /// length: the file's own path (or the one it is `stored` by) when it
+    /// is one part, else `<path>.part-0001-of-0003` and on.
     pub(crate) fn parts(&self, f: &Moved) -> Vec<(String, u64)> {
         assert!(self.part_bytes > 0, "a part holds bytes");
         let n = f.size.div_ceil(self.part_bytes).max(1);
+        let path = f.stored.as_deref().unwrap_or(&f.path);
         (0..n)
             .map(|i| {
                 let len = (f.size - i * self.part_bytes).min(self.part_bytes);
                 match n {
-                    1 => (format!("{}/{}", self.at, f.path), len),
-                    _ => (format!("{}/{}.part-{:04}-of-{n:04}", self.at, f.path, i + 1), len),
+                    1 => (format!("{}/{path}", self.at), len),
+                    _ => (format!("{}/{path}.part-{:04}-of-{n:04}", self.at, i + 1), len),
                 }
             })
             .collect()
@@ -213,12 +219,15 @@ pub(crate) fn note_text(r: &Record, note: &Path, name: &str, said: Said) -> Stri
         [one] if one.path == name => format!("`{name}` ({})", size(one.size)),
         files => format!("`{name}/` ({} files, {})", files.len(), size(r.bytes())),
     };
+    let under = match r.files.as_slice() {
+        [Moved { stored: Some(by), .. }] => format!("under `{}/`, as `{by}`", r.at),
+        _ => format!("under `{}/`", r.at),
+    };
     let mut out = format!(
-        "# {}\n\n{what} {}, in the fragment `{}`, under `{}/`.\n\nTo bring it back here: `fragment offload --back {}`\n\nIts record, which that reads (keep it as it is):\n",
+        "# {}\n\n{what} {}, in the fragment `{}`, {under}.\n\nTo bring it back here: `fragment offload --back {}`\n\nIts record, which that reads (keep it as it is):\n",
         said.title,
         said.came,
         r.fragment,
-        r.at,
         quoted(note)
     );
     let head = serde_json::json!({ "fragment": r.fragment, "at": r.at, "from": r.from, "partBytes": r.part_bytes });
@@ -258,7 +267,7 @@ pub(crate) fn record_of(text: &str) -> Result<Record> {
     let r: Record = serde_json::from_str(&text[start..end]).context("its record")?;
     let plain = |p: &str| !p.is_empty() && Path::new(p).components().all(|c| matches!(c, Component::Normal(_)));
     // its longest path in the fragment, a part's, is a repo path
-    let in_fragment = |f: &Moved| RepoPath::parse(&format!("{}/{}.part-{PARTS_MAX}-of-{PARTS_MAX}", r.at, f.path)).is_ok();
+    let in_fragment = |f: &Moved| f.stored.as_deref().is_none_or(plain) && RepoPath::parse(&format!("{}/{}.part-{PARTS_MAX}-of-{PARTS_MAX}", r.at, f.stored.as_deref().unwrap_or(&f.path))).is_ok();
     let parts = r.files.iter().try_fold(0u64, |n, f| (r.part_bytes > 0).then(|| n.checked_add(f.size.div_ceil(r.part_bytes).max(1))).flatten());
     let fits = parts.is_some_and(|n| n <= PARTS_MAX)
         && (1..=FILES_MAX).contains(&r.files.len())
@@ -617,7 +626,7 @@ pub fn offload(c: &Client, path: &Path, into: &str) -> Result<Offloaded> {
     // every path it writes is a repo path, and its own
     let mut paths = std::collections::BTreeSet::new();
     for l in &p.files {
-        let probe = Moved { path: l.rel.clone(), size: l.size, sha256: None, crc32: None, mode: l.mode };
+        let probe = Moved { path: l.rel.clone(), stored: None, size: l.size, sha256: None, crc32: None, mode: l.mode };
         for (path, _) in r.parts(&probe) {
             RepoPath::parse(&path).map_err(|e| coded(Code::InvalidUsage, format!("{} cannot go into a fragment as {e}", l.abs.display())))?;
             if !paths.insert(path.clone()) {
@@ -627,7 +636,7 @@ pub fn offload(c: &Client, path: &Path, into: &str) -> Result<Offloaded> {
     }
     // its note reads back as `--back` reads one, before anything is written
     // (a stand-in for each file's sum, which only its read makes)
-    let files = p.files.iter().map(|l| Moved { path: l.rel.clone(), size: l.size, sha256: Some("0".repeat(64)), crc32: None, mode: l.mode }).collect();
+    let files = p.files.iter().map(|l| Moved { path: l.rel.clone(), stored: None, size: l.size, sha256: Some("0".repeat(64)), crc32: None, mode: l.mode }).collect();
     readable_note(&Record { files, ..r.clone() }, &p.note, &p.name, Said::offloaded(&when))
         .map_err(|e| coded(Code::InvalidUsage, format!("{} cannot be moved: {e:#}. Nothing was written: move it from a folder nearer the top, or under a shorter name", r.from)))?;
 
@@ -638,12 +647,32 @@ pub fn offload(c: &Client, path: &Path, into: &str) -> Result<Offloaded> {
     let blobs = Blobs::new(c, &into);
     let author = Author::writer(&c.writer_id());
     let mut head = held.get(c)?.branch_head(MAIN)?;
+    // what it holds, and this move, within what a person's export takes of
+    // one fragment (FIN-869: past it, the whole export fails), counted as
+    // the export counts them: a blob at its own size
+    let there = crate::home::store::export_sizes(c, &into, head.as_deref())?;
+    let (bytes, parts) = (p.files.iter().map(|l| l.size).sum::<u64>(), p.files.iter().map(|l| l.size.div_ceil(part_bytes).max(1)).sum::<u64>());
+    let (files_max, bytes_max) = (crate::home::store::STORE_FILES_MAX, crate::home::store::STORE_BYTES_MAX);
+    if bytes > bytes_max {
+        bail!(coded(Code::TooLarge, format!("{} is {}, more than one fragment of files holds ({}, what a person's export takes of one): it cannot be moved. Nothing was moved", r.from, size(bytes), size(bytes_max))));
+    }
+    if there.len() as u64 + parts > files_max as u64 || there.values().sum::<u64>() + bytes > bytes_max {
+        bail!(coded(
+            Code::TooLarge,
+            format!(
+                "{into} is full: it holds {} files ({}), and this move would pass what a person's export takes of one fragment ({files_max} files, {}). Nothing was moved: make another members-only fragment for files (fragment create <its name> --visibility members) and move it there",
+                there.len(),
+                size(there.values().sum()),
+                size(bytes_max)
+            )
+        ));
+    }
     let (mut batch, mut batch_bytes) = (Vec::new(), 0usize);
     let message = format!("offload: {}", r.from);
     for l in &p.files {
         let mut file = File::open(&l.abs).with_context(|| format!("reading {}", l.abs.display()))?;
         let mut whole = Sha256::new();
-        let probe = Moved { path: l.rel.clone(), size: l.size, sha256: None, crc32: None, mode: l.mode };
+        let probe = Moved { path: l.rel.clone(), stored: None, size: l.size, sha256: None, crc32: None, mode: l.mode };
         for (path, len) in r.parts(&probe) {
             let mut bytes = vec![0u8; len as usize];
             file.read_exact(&mut bytes).with_context(|| format!("reading {}: it changed while it was read; nothing was removed", l.abs.display()))?;
@@ -659,7 +688,7 @@ pub fn offload(c: &Client, path: &Path, into: &str) -> Result<Offloaded> {
         if file.read(&mut [0u8; 1])? != 0 {
             bail!(coded(Code::Conflict, format!("{} grew while it was read; nothing was removed: move it once it is done changing", l.abs.display())));
         }
-        r.files.push(Moved { path: l.rel.clone(), size: l.size, sha256: Some(hex::encode(whole.finalize())), crc32: None, mode: l.mode });
+        r.files.push(Moved { path: l.rel.clone(), stored: None, size: l.size, sha256: Some(hex::encode(whole.finalize())), crc32: None, mode: l.mode });
     }
     if !batch.is_empty() {
         head = commit(c, &mut held, &author, head, &message, &batch)?;
@@ -1124,6 +1153,31 @@ mod tests {
         assert_eq!(fs::read(&file).unwrap(), b"a", "nothing removed");
     }
 
+    /// Goal (FIN-869): a fragment of files never holds more than a person's
+    /// export takes of one, counted as the export counts what is there (a
+    /// blob at its own size, never its pointer's): a move past it is
+    /// refused before anything is written or removed; one to its edge
+    /// moves. Method: a fragment holding a blob that leaves 1,000 bytes.
+    #[test]
+    fn a_move_past_what_an_export_takes_of_a_fragment_is_refused() {
+        let (mock, c) = host();
+        let room = 1000;
+        mock.seed_repo(NAME, &[("old/held.bin", crate::home::store::STORE_BYTES_MAX.checked_sub(room).map(|n| blob::pointer(&"a".repeat(64), n)).unwrap().as_bytes())]);
+        let root = tempdir("full");
+        let file = root.join("a.bin");
+        fs::write(&file, bytes(room as usize + 1, 6)).unwrap();
+        let head = mock.branch(NAME, "main");
+        let e = format!("{:#}", offload(&c, &file, NAME).unwrap_err());
+        assert!(e.contains(&format!("{NAME} is full")) && e.contains("Nothing was moved"), "{e}");
+        assert_eq!(mock.branch(NAME, "main"), head, "nothing written");
+        assert!(file.exists() && !root.join("a.bin.offloaded.md").exists(), "nothing removed");
+        // to its edge, it moves
+        fs::write(&file, bytes(room as usize, 6)).unwrap();
+        let o = offload(&c, &file, NAME).unwrap();
+        assert_eq!((o.files, o.bytes), (1, room));
+        assert!(!file.exists());
+    }
+
     /// Goal: a note's record reads back as written; one edited out of
     /// shape, naming a path that climbs, or parts past `PARTS_MAX` (which
     /// a back would hold all at once) is refused before anything is read.
@@ -1135,7 +1189,7 @@ mod tests {
             from: "/data/work/odd `name'".into(),
             part_bytes: 4,
             dirs: vec![Folder { path: "odd `name'".into(), mode: 0o700 }],
-            files: vec![Moved { path: "odd `name'/f".into(), size: 9, sha256: Some("a".repeat(64)), crc32: None, mode: 0o644 }],
+            files: vec![Moved { path: "odd `name'/f".into(), stored: None, size: 9, sha256: Some("a".repeat(64)), crc32: None, mode: 0o644 }],
         };
         let text = note_text(&r, Path::new("/data/work/odd `name'.offloaded.md"), "odd `name'", Said::offloaded("2026-11-18 at 10:31 UTC"));
         assert_eq!(record_of(&text).unwrap(), r);
@@ -1152,8 +1206,19 @@ mod tests {
         ] {
             assert!(record_of(&bad).is_err(), "{bad}");
         }
-        let empty = Moved { path: "e".into(), size: 0, sha256: Some("a".repeat(64)), crc32: None, mode: 0 };
+        let empty = Moved { path: "e".into(), stored: None, size: 0, sha256: Some("a".repeat(64)), crc32: None, mode: 0 };
         assert_eq!(r.parts(&empty), [(format!("{}/e", r.at), 0)], "an empty file is one part");
+
+        // a file kept by another name (FIN-863): its parts are under it,
+        // its record reads back with it, and one that climbs is refused
+        let git = Record { at: "home/.long/0123".into(), dirs: vec![], files: vec![Moved { path: ".git".into(), stored: Some("~git".into()), ..empty.clone() }], ..r.clone() };
+        assert_eq!(git.parts(&git.files[0]), [("home/.long/0123/~git".to_string(), 0)]);
+        let text = note_text(&git, Path::new("/data/work/.git.offloaded.md"), ".git", Said::offloaded("2026-11-30 at 10:31 UTC"));
+        assert_eq!(record_of(&text).unwrap(), git);
+        assert!(text.contains("under `home/.long/0123/`, as `~git`") && text.contains(r#""path":".git","stored":"~git""#), "{text}");
+        for bad in ["../x", "", "a//b"] {
+            assert!(record_of(&text.replace(r#""stored":"~git""#, &format!(r#""stored":"{bad}""#))).is_err(), "{bad}");
+        }
     }
 
     /// Goal: back brings back only under the note's own name, into folders
@@ -1162,7 +1227,7 @@ mod tests {
     fn back_stays_under_its_name() {
         let (_mock, c) = host();
         let root = tempdir("escape");
-        let file = |path: &str| Moved { path: path.into(), size: 1, sha256: Some("a".repeat(64)), crc32: None, mode: 0 };
+        let file = |path: &str| Moved { path: path.into(), stored: None, size: 1, sha256: Some("a".repeat(64)), crc32: None, mode: 0 };
         let note = root.join("a.offloaded.md");
         let folder = |path: &str| Folder { path: path.into(), mode: 0o755 };
         for (dirs, files, says) in [
