@@ -59,7 +59,10 @@ pub struct Read {
 /// channel raised or dropped, or a subscription ended while the registry
 /// answered is sent nothing. One beside its person read again is asked of
 /// once at most: its hold, asked already, is the registry's, not the
-/// fragment's. An ask that fails is the check's failure.
+/// fragment's. A hold is viewer or editor (permit rule 4), so where the
+/// answer is the same held at viewer as unheld, no hold changes it, and
+/// none is asked (an agent beside its person on a viewers' channel). An
+/// ask that fails is the check's failure.
 pub async fn may_read<E, F>(mut read: impl FnMut() -> Result<Option<Read>, E>, ask: impl FnOnce() -> F) -> Result<bool, E>
 where
     F: Future<Output = Result<Option<Role>, E>>,
@@ -69,9 +72,11 @@ where
     // at most twice: once asked, the next read decides
     loop {
         let Some(r) = read()? else { return Ok(false) };
-        match (r.standing.beside_person, ask.take()) {
+        let delivers_held = |held| delivers(r.visibility, Standing { held, ..r.standing }, r.channel);
+        let matters = delivers_held(Some(Role::Viewer)) != delivers_held(None);
+        match (r.standing.beside_person && matters, ask.take()) {
             (true, Some(ask)) => held = ask().await?,
-            _ => return Ok(delivers(r.visibility, Standing { held, ..r.standing }, r.channel)),
+            _ => return Ok(delivers_held(held)),
         }
     }
 }
@@ -229,17 +234,38 @@ mod tests {
         let lowered = |r: &mut Option<Read>| r.as_mut().expect("a member").standing.member = Some(Role::Viewer);
         assert_eq!(checked(Some(beside(Role::Editor, Role::Editor)), Ok(Some(Role::Editor)), lowered), (Ok(false), 1), "lowered to viewer while the registry answered");
         let gone = |r: &mut Option<Read>| *r = None;
-        assert_eq!(checked(Some(beside(Role::Editor, Role::Viewer)), Ok(Some(Role::Editor)), gone), (Ok(false), 1), "removed, or its subscription gone, while the registry answered");
+        assert_eq!(checked(Some(beside(Role::Editor, Role::Editor)), Ok(Some(Role::Editor)), gone), (Ok(false), 1), "removed, or its subscription gone, while the registry answered");
         let raised = |r: &mut Option<Read>| r.as_mut().expect("a member").channel = Some(Role::Owner);
         assert_eq!(checked(Some(beside(Role::Editor, Role::Editor)), Ok(Some(Role::Editor)), raised), (Ok(false), 1), "its channel raised while the registry answered");
         let dropped = |r: &mut Option<Read>| r.as_mut().expect("a member").channel = None;
-        assert_eq!(checked(Some(beside(Role::Editor, Role::Viewer)), Ok(Some(Role::Editor)), dropped), (Ok(false), 1), "its channel dropped while the registry answered");
+        assert_eq!(checked(Some(beside(Role::Editor, Role::Editor)), Ok(Some(Role::Editor)), dropped), (Ok(false), 1), "its channel dropped while the registry answered");
         let left = |r: &mut Option<Read>| r.as_mut().expect("a member").standing.beside_person = false;
         assert_eq!(checked(Some(beside(Role::Editor, Role::Editor)), Ok(Some(Role::Viewer)), left), (Ok(true), 1), "its person left meanwhile: its hold caps it no more");
-        assert_eq!(checked(Some(beside(Role::Editor, Role::Viewer)), Err("the registry did not answer"), unchanged), (Err("the registry did not answer"), 1), "a failed ask fails the check");
+        assert_eq!(checked(Some(beside(Role::Editor, Role::Editor)), Err("the registry did not answer"), unchanged), (Err("the registry did not answer"), 1), "a failed ask fails the check");
         let alone = Read { visibility: Visibility::Members, standing: member(Role::Editor), channel: Some(Role::Editor) };
         assert_eq!(checked(Some(alone), Err("never asked"), unchanged), (Ok(true), 0), "not beside its person: no ask");
         assert_eq!(checked(None, Err("never asked"), unchanged), (Ok(false), 0), "no member: no ask");
+    }
+
+    /// Goal (the review at `1ad00089`): the registry is asked only where a
+    /// hold could change the answer, an agent beside its person on a
+    /// channel its role reads above viewer; on a viewers' channel, or one
+    /// its role does not read, it is not asked, so a delivery waits on no
+    /// registry call (nor fails with one). Method: every role and channel
+    /// pair, a registry that fails if asked.
+    #[test]
+    fn the_registry_is_asked_only_where_a_hold_could_change_the_answer() {
+        let unchanged = |_: &mut Option<Read>| {};
+        for role in [Role::Viewer, Role::Editor] {
+            for read in ROLES {
+                let asked = role >= read && read > Role::Viewer;
+                let answer = checked(Some(beside(role, read)), Err("asked"), unchanged);
+                match asked {
+                    true => assert_eq!(answer, (Err("asked"), 1), "{role:?} on {read:?}: its hold decides"),
+                    false => assert_eq!(answer, (Ok(role >= read), 0), "{role:?} on {read:?}: no hold changes it"),
+                }
+            }
+        }
     }
 
     /// The consumer sends only on the fragment's yes; a no, or a delivery
