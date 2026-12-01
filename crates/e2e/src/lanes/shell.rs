@@ -10825,13 +10825,15 @@ fn app_prompts_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, sessio
     let listed = b.until(page, &three, wait);
     let shown = b.eval(
         page,
-        &format!("({{ title: document.querySelector('{pane} .pane-title')?.textContent ?? null, prompts: {hand}, die: document.querySelector('{pane} .prompt-dice')?.getAttribute('aria-label') ?? null, templates: !!document.querySelector('{pane} form, {pane} input, .catalog') }})"),
+        &format!("({{ title: document.querySelector('{pane} .pane-title')?.textContent ?? null, prompts: {hand}, die: document.querySelector('{pane} .prompt-dice')?.getAttribute('aria-label') ?? null, templates: !!document.querySelector('{pane} form:not(.app-ask), {pane} input, .catalog'), ask: document.querySelector('{pane} .app-ask-words')?.placeholder ?? null, focused: document.activeElement === document.querySelector('{pane} .app-ask-words') }})"),
     )?;
     let prompts = strings(&shown["prompts"]);
     s.ok(
-        "the dock's Add opens ways to ask their agent for an app, in a window on the desktop, and no templates: three at a time, the first three of the twelve (the empty desktop's), some with a … to make theirs, and a die for three more",
+        "the dock's Add opens a window on the desktop asking for their own words first, in a field it focuses, then ways to ask their agent for an app, and no templates: three at a time, the first three of the twelve (the empty desktop's), some with a … to make theirs, and a die for three more",
         listed
             && shown["title"] == "Ask for an app"
+            && shown["ask"] == "Describe the app you want…"
+            && shown["focused"] == true
             && shown["templates"] == false
             && prompts == APP_PROMPTS[..3]
             && strings(asks) == prompts
@@ -10901,6 +10903,41 @@ fn app_prompts_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, sessio
         composed && closed && after == before,
         json!({ "composer": b.eval_in_frame(page, chat, COMPOSER).unwrap_or(Value::Null), "records": [before, after] }),
     );
+
+    // their own words (Paul, 2026-12-01: asking for an app of one's own was
+    // not obvious), typed in the field the window opens on and sent with
+    // Enter as the launcher sends them: the first message of a new chat
+    // with the agent the window names, the open chat's. The window closes.
+    // That chat is deleted after, so the checks after find theirs as before.
+    b.click(page, "#add-app")?;
+    let field = format!("{pane} .app-ask-words");
+    let ready = b.until(page, &format!("document.activeElement === document.querySelector({})", js(&field)), wait);
+    let lede = b.eval(page, &format!("document.querySelector('{pane} .app-prompts-lede')?.textContent ?? ''"))?;
+    let words = "A page where my book club votes on next month's book";
+    b.type_text(page, words)?;
+    b.press(page, "Enter", false)?;
+    let moved = b.until(page, &format!("!document.querySelector('{pane}') && (() => {{ const f = [...document.querySelectorAll('#frames iframe')].find((f) => !f.hidden)?.dataset.fragment; return !!f && f !== {}; }})()", js(&open)), wait);
+    let asked = open_chat(b, page);
+    let sent = s.eventually(wait, || {
+        shell(api, session, "GET", &format!("/api/f/{asked}/channels/chat?after=0&limit=20"), None, &[]).ok().is_some_and(|r| r.body["records"].as_array().is_some_and(|rs| rs.iter().any(|x| x["body"]["text"] == words)))
+    });
+    // its lead agent, one of the open chat's (the one the window named)
+    let agents_of = |name: &str| -> Value {
+        shell(api, session, "GET", "/api/fragments", None, &[]).ok().and_then(|r| r.body["fragments"].as_array().and_then(|fs| fs.iter().find(|f| f["name"] == name)).map(|f| f["agents"].clone())).unwrap_or(Value::Null)
+    };
+    let lead = s.eventually(wait, || agents_of(&asked)[0].is_string());
+    let (made, was) = (agents_of(&asked), agents_of(&open));
+    let same = lead && was.as_array().is_some_and(|a| a.contains(&made[0]));
+    let _ = b.screenshot(page, &shots.join("desktop-prompt-asked.png"));
+    s.ok(
+        "their own words in its field, sent with Enter, are the first message of a new chat with the agent it names (the open chat's), which opens; the window closes",
+        ready && lede.as_str().is_some_and(|l| l.ends_with("builds it in a new chat.")) && moved && asked != open && sent && same,
+        json!({ "lede": lede, "asked": asked, "agents": made, "open": was }),
+    );
+    click_chat(b, page, &open)?;
+    anyhow::ensure!(b.until(page, &format!("location.pathname === '/' && [...document.querySelectorAll('#frames iframe')].find((f) => !f.hidden)?.dataset.fragment === {}", js(&open)), wait), "{open} open again");
+    let gone = shell(api, session, "DELETE", &format!("/api/f/{asked}"), None, &[])?;
+    anyhow::ensure!(gone.status < 300, "the asked chat deleted: {}", gone.status);
     Ok(open)
 }
 
