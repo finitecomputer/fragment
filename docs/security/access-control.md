@@ -1,8 +1,9 @@
 # Access control: who reaches whose data
 
 For the CASA assessment (OWASP ASVS V4 access control and V8 data
-protection; FIN-584). This lists every authenticated route, the id it
-names, and where the platform checks that the caller may reach the thing
+protection; FIN-584). This lists every authenticated route (the
+platform's, the fragments' control API, and each fragment's site), the id
+it names, and where the platform checks that the caller may reach the thing
 that id names. It was written from the code on 2026-11-23, with `master` at
 `06e158bc7`, and corrected after a Codex review the same day, on `master`
 at `9094a72c5` (where `access.rs` became `permit.rs`, FIN-615). On
@@ -31,9 +32,9 @@ of three ways:
    `route`): it counts once on the owner's request meter (`meter.rs`
    `count_request`), and the first one of an activation from a signer is
    offered to the fragment's `woke` trigger (`jobs.rs` `woke_chance`),
-   which on `master` starts its catch-up job for any signer, a refused one
-   included (FIN-660; the fix asks that the signer may read the
-   fragment). The job runs the owner's own code with no input from the
+   which starts its catch-up job for any signer, a refused one included,
+   until FIN-660's fix (#1495), which asks that the signer may read the
+   fragment. The job runs the owner's own code with no input from the
    request, and only when something is due.
 3. **By an org or offer id, checked by the registry.** The registry reads
    the caller's own org membership and refuses an id from another org
@@ -42,11 +43,17 @@ of three ways:
 
 The routes keyed by a person refuse agents where the data is the person's
 alone: computers, connections, Vault, export, notices and the access view.
-An agent acts for its owner only (`permit::may_act_for`, decision R17), and
-never above editor (`AGENT_ROLE_MAX`).
+An agent names whom it acts for in one of two ways (`lib.rs` `signer_of`):
+`for=`, which names only its own owner (`permit::may_act_for`, decision
+R17), or a mandate (`fragment_core::mandate`, FIN-720), proof that
+someone's own words asked it, which may name anyone. Either way it acts
+with no more than that asker's own role and its cap (`permit::decide`,
+rule 3), never above editor (`AGENT_ROLE_MAX`), and `GET /api/fragments`
+lists only the asker's fragments it reaches, at that role and without the
+asker's own view (`lib.rs` `reachable`, `permit::listed_role`).
 
-**Three defects were found** in review, each filed and fixed in its own
-PR: a scheduled record showed its body to viewers who may not read its
+**Three defects were found** in review, each filed, with its fix in its
+own PR (#1487, #1492, #1495): a scheduled record showed its body to viewers who may not read its
 channel (FIN-655); a subscription kept delivering after its subscriber's
 read access narrowed (FIN-656); and a refused signer's request could
 start a fragment's `woke` job (FIN-660). Every other route in the tables
@@ -98,7 +105,7 @@ channels: the `ops` and `posts` sections do).
 | `GET status`, `manifest`, `members`, `files`, `file?path=`, `events`, `channels`, `triggers`, `schedules`, `card`, `icon`, `address`, `search/status` | viewer; each schedule only to a role that may read its channel (FIN-655) | `fragment.rs` `status`; `plane.rs` `manifest`, `files`, `file`; `members.rs` `members`; `channels.rs` `channels`; `jobs.rs` `triggers_api`; `schedules.rs` `schedule_list`; `card.rs` `card_api`; `icon.rs` `icon_get`; `address.rs`; `searchable.rs` |
 | `GET channels/{c}`, `channels/{c}/newest` | the channel's read role (viewer for built-ins) | `channels.rs` `channel`, `newest_api` |
 | `POST channels/{c}/held` | the channel's read role; it answers only which of the caller's own post ids it holds | `channels.rs` `held_api` (`channel_reader`, then `post_key` of the caller) |
-| `GET runs`, `runs/{id}` | viewer | `jobs.rs` `runs_api`, `run_api` |
+| `GET runs`, `runs/{id}` | viewer; a channel's run withholds its input and error from a role that may not read its channel (`withheld`) | `jobs.rs` `runs_api`, `run_api`, `input_shown` |
 | `GET`/`HEAD blobs/{sha}` | viewer | `blobs.rs` `get_blob` |
 | `GET storage-token?access=read` / no `access` | viewer / editor | `plane.rs` `storage_token`; the repo itself only for members (`permit::Action::Repo`) |
 | `POST search` | viewer | `searchable.rs` `search_found` |
@@ -115,18 +122,40 @@ channels: the `ops` and `posts` sections do).
 | `PUT members/{agent}/lend` | a viewer who is that agent's owner, in person; an agent, or anyone acting for someone, 403; an agent not in it 404 | `members.rs` `set_lend` |
 | `PUT address` | a viewer who shares (the owner, or their agent as above) | `address.rs` `claim_address` (`shares`); reserved as sharing at the router |
 | `GET`/`POST invites`, `DELETE invites/{email}` | owner, or their own agent sharing for them | `members.rs` `sharer` |
-| `PUT visibility`, `POST rotate`, `GET`/`POST door`, `GET database`, `PUT cap` | owner | `members.rs`; `doors.rs`; `export.rs` `database`; `meter.rs` `put_cap` |
-| `DELETE` (the fragment) | owner, in person | `fragment.rs` `delete`; an agent is refused at the router (`permit::reserved`, `agent_may_ask`: `Reserved::Dangerous`) |
+| `PUT visibility`, `POST rotate` | owner, or their own agent sharing for them, as for members | `members.rs`; reserved as sharing at the router (`permit::reserved`, `agent_may_ask`) |
+| `GET`/`POST door`, `GET database` | owner | `doors.rs`; `export.rs` `database` |
+| `DELETE` (the fragment), `PUT cap` | owner. An agent asking it for someone is refused, and the owner is asked on a card to confirm it; only the owner's own request, in person, does it | `fragment.rs` `delete`, `meter.rs` `put_cap`, each after `owner_ask.rs` `confirm_first` (`permit::decide`, rule 8: `Action::Dangerous`) |
 | `POST subscriptions` | a member whose role may read the channel; each delivery asks again (FIN-656) | `subscriptions.rs` `subscriber`; `record_delivery` |
 | `GET subscriptions`, `DELETE subscriptions/{id}` | any signer, no membership: scoped to the signer's own, the owner's all, so another's id removes nothing (`removed: 0`) | `subscriptions.rs` `subscriptions`, `unsubscribe` (`WHERE principal = ? OR owner`) |
 | `POST inbox`, `inbox/quiet` | its inbox token or its code's webhook secret, no role; `inbox/quiet` only a door's, under its code's secret (a token, or no door, 404) | `fragment.rs` (`Admits`), `jobs.rs` `inbox`, `inbox_quiet` |
 | `POST session` | the person's approved key | `auth.rs` `key_session` |
 
-The site (`https://{name}.<suffix>/…`, its pages, `__op/`, `__live`,
-`__blob/`, `__file`, `__search`) runs the same `decide` with the share
-link counted (`serve.rs`). Each fragment is its own browser origin, on a
-site apart from the platform's (decision 5). The `isolation` and `frames`
-e2e sections test which cookies count there.
+The site (`https://{name}.<suffix>/…`) runs the same `decide`, with the
+share link counted unless a row says otherwise (`serve.rs`). Each fragment
+is its own browser origin, on a site apart from the platform's (decision
+5). The `isolation` and `frames` e2e sections test which cookies count
+there.
+
+| Site path | Needs | Checked at |
+|---|---|---|
+| its pages, `__file`, `__files`, `__live` | anyone who may see it (`public`) | `serve.rs` `site`; `live.rs` `live` |
+| its app's own routes (any method but `GET`/`HEAD`) | anyone who may see it; its code is told the caller's role and decides the rest | `serve.rs` `app_fetch` |
+| `__op/{op}` | as `ops/{op}`; an anonymous visitor calls as their own cookie's principal | `ops.rs` `call_op` |
+| `__channel/{c}`, `__channel/{c}/newest` | the channel's read role | `serve.rs` (`channel_read_role`, `reader`) |
+| `__members`, `__search`, `__watch`, `GET`/`HEAD __blob/{sha}` | viewer | `serve.rs` `reader`; `searchable.rs` `search_page`; `serve.rs` `watch` |
+| `__schedules` | viewer, decided again without the share link (the link alone lists none); each schedule only to a role that may read its channel (FIN-655) | `schedules.rs` `schedule_list` |
+| `PUT __blob/{sha}` | editor (an upload), as `PUT blobs/{sha}` | `blobs.rs` `put_blob` (`Action::Upload`) |
+| `PUT __secrets/{key}` | editor, as `PUT secrets/{key}`: written, never read back | `members.rs` `put_secret` |
+| `__people` | anyone who may see it; a person's email only to a member asking of members (decision 48) | `serve.rs`, `members_among` |
+| `__push-key`, `__push-sub`, `__push-unsub` | anyone who may see it; an unsubscribe removes the subscription whose endpoint it names (an endpoint is its browser's own) | `push.rs` |
+| `GET`/`POST __door` | owner; binding is the owner's own request, in person | `doors.rs` `door_binding`, `bind_door` |
+
+The platform's sign-in pages are a person's own: `/auth/fragment` (their
+consent to a fragment's sign-in, with the session's form token), and
+`/cli`, `/cli/approve` (the code a CLI's new key shows, typed by its
+person, whose live session the registry checks as it adds the key:
+`auth.rs`, registry `CliCodeOf`, `ApproveKey`). `POST /cli/begin` is
+signed by the new key itself, which no one holds yet.
 
 ## Person-keyed routes
 
@@ -163,7 +192,7 @@ e2e sections test which cookies count there.
 | `GET`/`PUT /api/seat`, `POST /api/seat/offers/{id}/accept\|decline`, `POST /api/seat/leave` | the signer's seat; an offer to one of their emails | registry `offers.rs` `offer_for` (`emails_of(who)`) | `orgs` |
 | `/api/org`, `/api/org/seats/{seat}`, `/api/org/admins/{member}` | the org the signer administers; a seat or member id must be in it | registry `seats.rs` `admin_of`, `member_in` | `orgs` |
 | `GET /api/orgs/offers` | the content-admin offers to the signer's verified emails | registry `OffersToMe` (by the signer) | `governance` |
-| `/api/orgs/{org}/ledger`, `content`, `content-admin-offers` (make, withdraw), `content-admins/{person}` | `{org}`; refused unless the signer administers it (its billing admins, or its content admins where the route is content's) | registry `orgs.rs` `org_of` (named org must be theirs), `content.rs` `governor`, `place`, `offer(org, id)` | `orgs`, `governance` |
+| `/api/orgs/{org}/ledger`, `content`, `content-admin-offers` (make, withdraw), `content-admins/{person}` | `{org}`; refused unless the signer administers it (its billing admins, or its content admins where the route is content's; whoever pays for the org may also offer a content admin, its first among them) | registry `orgs.rs` `org_of` (named org must be theirs), `content.rs` `governor`, `place`, `offer(org, id)` | `orgs`, `governance` |
 | `POST /api/orgs/{org}/content-admin-offers/{offer}/accept\|decline` | the offer's recipient, before they are an admin: a person who signs in with the offer's email | registry `content.rs` `answer_offer` (the signer's `subjects` row must hold the offer's email, else 404) | `governance` |
 | `POST /api/billing/checkout` | a person who signs in with an email: in no org, a Checkout for a new org of one, made once paid; an admin of an org that pays for nothing, in that org | registry `billing.rs` `checkout_begin` | `billing` |
 | `POST /api/billing/packs`, `portal` | the org the signer administers | registry `PackBegin`, `CustomerOf` | `billing` |
@@ -174,8 +203,9 @@ e2e sections test which cookies count there.
 
 `/admin`, `/api/admin/…` (the admin Worker, `cell/src/admin.rs`) and the
 ledger commands need the deployment's operators' key or session
-(`orgs::operator`, `session_operator`); anyone else gets the same 404 as
-a missing route. `GET`/`POST /api/people/{person}/wipe` needs a request
+(`orgs::operator`, `session_operator`). The page answers anyone else the
+same 404 as a missing route (`shell.rs` `admin_page`); the admin API and
+the ledger commands answer a signed non-operator 403. `GET`/`POST /api/people/{person}/wipe` needs a request
 signed by an operator's key (a key the deployment lists, or the key of
 an identity it lists; a platform session never is one): an unsigned
 request is 401 and a signed non-operator 403 (`wipe.rs` `operator`). `/api/test/…` exists only on a
@@ -184,10 +214,14 @@ otherwise (`lib.rs`, `levers::route`).
 
 ## Gaps and observations
 
-- **Not run here.** The `idor` e2e section was written and compiled, but
-  not run: this pass used no Docker, workerd or e2e lanes. Run it with
-  `cargo xtask e2e --only idor` before counting on it. The other sections
-  named above already ran on `master`.
+- **What `idor` proves.** Each write is asked only of an asker it should
+  refuse, and must answer exactly 403. Some name no object, or carry a
+  body the route would refuse: those check that the role is decided
+  first. The owner's members, invites, visibility, share link, files,
+  secrets, schedules, subscriptions and pins are compared before and
+  after. It doesn't check each refused write's own object (a blob's
+  hash, an invite still there for its recipient) or which fields an
+  allowed read shows each role.
 - **A refused request still has effects before its check.** Every
   request the router hands a fragment runs three steps before its route
   decides who may ask (`fragment.rs`, before `route`):
