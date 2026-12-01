@@ -184,6 +184,11 @@ struct Computers {
     /// minutes when unset: docs/computers.md).
     #[serde(default)]
     unsaved_max_ms: Option<u64>,
+    /// The images whose new computers go on a disk (docs/computers.md, "A
+    /// disk"; `FRAGMENT_COMPUTER_DISKS`): each one of `images`, its image
+    /// one that mounts `/data` from FPAC. None: no disks, as production's.
+    #[serde(default)]
+    disks: Vec<String>,
     // No size here: a Durable Object's container is sized as it starts, at
     // the instance its awake time is priced at (fragment_core::price
     // `instance_size`; decision 13's 2 vCPU and 6 GiB), and wrangler
@@ -368,7 +373,9 @@ pub(crate) fn models_cell(models: &Value, local: bool) -> Result<(Value, SlotKey
 }
 
 /// A Workers variable's largest value: 5 KB (developers.cloudflare.com/
-/// workers/platform/limits, Environment variables), taken as 5,000 bytes.
+/// workers/platform/limits, Environment variables: "Variable size 5 KB"),
+/// taken as 5,000 bytes. The API refuses an upload past 5,120 ("Text
+/// binding … exceeds the limit of 5.1 kB", code 10054).
 const WORKER_VAR_MAX_BYTES: usize = 5_000;
 
 /// Fields a hard cut took out of the config, and what replaced each: a
@@ -786,12 +793,17 @@ fn container_classes(cell: &Value) -> Vec<String> {
 
 /// What the cell would refuse at its first request, refused before a
 /// deploy: the provider catalog, a default image it has, its store
-/// secrets' names, and its models (`models_of`, through `bound`).
+/// secrets' names, and its models (`models_of`, through `bound`); and a
+/// variable Cloudflare would refuse at the upload (`config_vars`).
 fn checked(d: Deployment) -> Result<Deployment> {
     check_names(&bound(&d)?)?;
+    config_vars(&d)?;
     if let Some(c) = &d.computers {
         if !c.images.contains_key(&c.default_image) {
             bail!("computers: the default image {:?} is not one of its images", c.default_image);
+        }
+        if let Some(d) = c.disks.iter().find(|d| !c.images.contains_key(*d)) {
+            bail!("computers: the disk image {d:?} is not one of its images");
         }
         if c.images.len() + usize::from(d.doors.is_some()) > crate::prepare::IMAGES_MAX {
             bail!("computers: {} images (and the doors' {}), more than the {} a deploy prepares", c.images.len(), usize::from(d.doors.is_some()), crate::prepare::IMAGES_MAX);
@@ -1480,7 +1492,6 @@ pub fn deploy(rest: &[String]) -> Result<()> {
 /// the store `store_id`. No value of a secret is in it.
 fn worker_config(d: &Deployment, n: &Names, store_id: &str, release: &Release, root: &Path) -> Result<Value> {
     let bound = bound_for(d, n.label_suffix.as_deref())?;
-    let (catalog, _) = catalog_of(d)?;
     let platform_url = format!("https://{}", n.platform_host);
     let mut cell = devstack::read_config(&root.join("cell"))?;
     let schema = schema_id(&cell)?;
@@ -1595,6 +1606,31 @@ fn worker_config(d: &Deployment, n: &Names, store_id: &str, release: &Release, r
     if let Some(api) = &d.codestorage.api {
         v.insert("CODESTORAGE_API_URL".into(), json!(api));
     }
+    v.extend(config_vars(d)?);
+    if let Some(allow) = egress_allow(d, n)? {
+        v.insert("FRAGMENT_EGRESS_ALLOW".into(), json!(allow));
+    }
+    // the account whose logs the glance reads, with the key bound beside
+    // it, and this deployment's Worker, whose lines alone it counts
+    if d.observability_read.is_some() {
+        v.insert("FRAGMENT_ACCOUNT_ID".into(), json!(d.account_id));
+        v.insert("FRAGMENT_WORKER_NAME".into(), json!(n.cell));
+    }
+    vars_fit(v)?;
+    c.insert("vars".into(), vars);
+    anyhow::ensure!(!c.contains_key("secrets_store_secrets"), "cell/wrangler.jsonc binds no secrets of its own: a deployment's are bound here");
+    c.insert("secrets_store_secrets".into(), devstack::store::bindings_json(store_id, &bound.cell()));
+    // its `ADMIN` binding names this deployment's admin Worker, never another's
+    devstack::pair_admin(&mut cell, &mut devstack::read_admin_config(&root.join("cell"))?, &n.admin)?;
+    Ok(cell)
+}
+
+/// The cell's variables its deployment's config alone says: all but its
+/// release's, its names' (`Names`), its egress allowlist (checked against
+/// them) and its logs' account. `checked` writes them too, so a config
+/// whose variable Cloudflare would refuse is refused before it merges.
+fn config_vars(d: &Deployment) -> Result<serde_json::Map<String, Value>> {
+    let mut v = serde_json::Map::new();
     if !d.operators.is_empty() {
         v.insert("FRAGMENT_OPERATORS".into(), json!(d.operators.join(",")));
     }
@@ -1618,9 +1654,6 @@ fn worker_config(d: &Deployment, n: &Names, store_id: &str, release: &Release, r
     if let Some(n) = d.upload_max_bytes {
         v.insert("FRAGMENT_UPLOAD_MAX_BYTES".into(), json!(n.to_string()));
     }
-    if let Some(allow) = egress_allow(d, n)? {
-        v.insert("FRAGMENT_EGRESS_ALLOW".into(), json!(allow));
-    }
     if let Some(f) = &d.mail_from {
         v.insert("FRAGMENT_MAIL_FROM".into(), json!(f.trim()));
     }
@@ -1640,28 +1673,38 @@ fn worker_config(d: &Deployment, n: &Names, store_id: &str, release: &Release, r
         if let Some(ms) = computers.unsaved_max_ms {
             v.insert("FRAGMENT_COMPUTER_UNSAVED_MAX_MS".into(), json!(ms.to_string()));
         }
+        if !computers.disks.is_empty() {
+            v.insert("FRAGMENT_COMPUTER_DISKS".into(), json!(computers.disks.join(",")));
+        }
     }
-    if !catalog.is_empty() {
-        v.insert("FRAGMENT_PROVIDERS".into(), Value::String(serde_json::to_string(&catalog.as_configured())?));
+    // the catalog in parts, each a variable's (`catalog::part_var`)
+    let (catalog, _) = catalog_of(d)?;
+    for (i, part) in catalog.parts(WORKER_VAR_MAX_BYTES).map_err(|e| anyhow::anyhow!("providers: {e}"))?.into_iter().enumerate() {
+        v.insert(fragment_core::catalog::part_var(i + 1), Value::String(part));
     }
     if let Some(version) = d.price_book_version {
         v.insert("FRAGMENT_PRICE_BOOK_VERSION".into(), json!(version.to_string()));
     }
-    // the account whose logs the glance reads, with the key bound beside
-    // it, and this deployment's Worker, whose lines alone it counts
-    if d.observability_read.is_some() {
-        v.insert("FRAGMENT_ACCOUNT_ID".into(), json!(d.account_id));
-        v.insert("FRAGMENT_WORKER_NAME".into(), json!(n.cell));
-    }
     if let Some(c) = &d.connectors {
         v.insert("FRAGMENT_CONNECTORS".into(), json!(serde_json::to_string(c)?));
     }
-    c.insert("vars".into(), vars);
-    anyhow::ensure!(!c.contains_key("secrets_store_secrets"), "cell/wrangler.jsonc binds no secrets of its own: a deployment's are bound here");
-    c.insert("secrets_store_secrets".into(), devstack::store::bindings_json(store_id, &bound.cell()));
-    // its `ADMIN` binding names this deployment's admin Worker, never another's
-    devstack::pair_admin(&mut cell, &mut devstack::read_admin_config(&root.join("cell"))?, &n.admin)?;
-    Ok(cell)
+    vars_fit(&v)?;
+    Ok(v)
+}
+
+/// Each of a Worker's variables within `WORKER_VAR_MAX_BYTES`, or the first
+/// past it refused, named: Cloudflare refuses the upload (code 10054).
+fn vars_fit(vars: &serde_json::Map<String, Value>) -> Result<()> {
+    for (name, value) in vars {
+        let bytes = match value {
+            Value::String(s) => s.len(),
+            other => other.to_string().len(),
+        };
+        if bytes > WORKER_VAR_MAX_BYTES {
+            bail!("the Worker variable {name} is {bytes} bytes, past the {WORKER_VAR_MAX_BYTES} one may hold (Cloudflare's limit is 5 KB a variable: developers.cloudflare.com/workers/platform/limits)");
+        }
+    }
+    Ok(())
 }
 
 /// The admin Worker's config (cell/wrangler.admin.jsonc), rendered beside
@@ -1778,7 +1821,9 @@ pub fn hosted_e2e_args(rest: &[String]) -> Result<Vec<String>> {
         anyhow::ensure!(!d.operators.is_empty(), "--operator-key-file names a key the deployment's operators list: its config's operators are empty");
         args.extend(["--operator-key-file".to_string(), expand(file).to_string_lossy().into_owned(), "--operators".into(), d.operators.join(",")]);
     }
-    let offers: Vec<&str> = [(d.computers.is_some(), "computers"), (d.doors.is_some(), "doors"), (d.ai_gateway.is_some(), "models")].into_iter().filter(|(on, _)| *on).map(|(_, o)| o).collect();
+    // its new computers on disks: the default image's are (`disks`)
+    let disks = d.computers.as_ref().is_some_and(|c| c.disks.contains(&c.default_image));
+    let offers: Vec<&str> = [(d.computers.is_some(), "computers"), (disks, "disks"), (d.doors.is_some(), "doors"), (d.ai_gateway.is_some(), "models")].into_iter().filter(|(on, _)| *on).map(|(_, o)| o).collect();
     if !offers.is_empty() {
         args.extend(["--offers".to_string(), offers.join(",")]);
     }
@@ -2463,6 +2508,53 @@ mod tests {
         }
     }
 
+    /// Goal: a deployment naming every connection's row, each with its
+    /// deployment's facts, beside the example's keys, deploys: each of its
+    /// Worker's variables within what Cloudflare takes (it refused
+    /// preview's catalog, code 10054, once it named Linear's beside
+    /// Google's), and the catalog read back from them as the cell reads it
+    /// (cell/src/config.rs `providers`) the deployment's whole.
+    #[test]
+    fn every_connection_row_deploys_within_a_workers_variable() {
+        use fragment_core::catalog::{part_var, Catalog, PROVIDERS_MAX};
+        let root = devstack::repo_root();
+        let mut config = read_json(&root.join("deploy/example.jsonc")).unwrap();
+        let mut rows: Vec<String> = fs::read_dir(root.join(devstack::rows::DIR)).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "jsonc")).map(|p| p.file_stem().unwrap().to_str().unwrap().to_string()).collect();
+        rows.sort();
+        assert!(rows.len() >= 9, "every connection: {rows:?}");
+        let providers = config["providers"].as_array_mut().unwrap();
+        providers.retain(|p| p.get("row").is_none());
+        providers.extend(rows.iter().map(|name| json!({ "row": name, "key": format!("fragment-{name}-oauth-secret"), "client_id": format!("{name}-client") })));
+        let d = load(&config_file("every-connection-row", &config)).unwrap();
+        let cell = worker_config(&d, &names(&d, Some("preview")).unwrap(), "0f0e0d0c", &test_release(), &root).unwrap();
+        let vars = cell["vars"].as_object().unwrap();
+        for (name, value) in vars {
+            let bytes = value.as_str().map_or_else(|| value.to_string().len(), str::len);
+            assert!(bytes <= WORKER_VAR_MAX_BYTES, "{name} is {bytes} bytes, past a Workers variable's {WORKER_VAR_MAX_BYTES}");
+        }
+        let parts: Vec<&str> = (1..=PROVIDERS_MAX).map_while(|n| vars.get(&part_var(n)).and_then(Value::as_str)).collect();
+        assert!(parts.len() > 1, "more than one variable holds: {} part(s)", parts.len());
+        let (catalog, _) = catalog_of(&d).unwrap();
+        assert!(rows.iter().all(|r| catalog.get(r).is_some_and(|p| p.connection_oauth.is_some())), "every connection, connected through the browser");
+        assert_eq!(Catalog::parse_parts(parts).unwrap(), catalog, "the cell reads the catalog whole, in order");
+    }
+
+    /// Goal: a config one of whose Worker variables Cloudflare would refuse
+    /// is refused by the check every load runs (`secret list --config` too,
+    /// so before it merges), naming the variable; one just within loads.
+    #[test]
+    fn a_variable_cloudflare_would_refuse_is_refused_at_load() {
+        let mut config = read_json(&devstack::repo_root().join("deploy/example.jsonc")).unwrap();
+        let npub = format!("npub1{}", "q".repeat(58));
+        // 80 of 63 characters and 79 commas: 5,119 bytes
+        config["operators"] = json!(vec![npub.clone(); 80]);
+        let refused = load(&config_file("variable-too-long", &config)).err().map(|e| format!("{e:#}")).unwrap_or_default();
+        assert!(refused.contains("the Worker variable FRAGMENT_OPERATORS is 5119 bytes, past the 5000"), "{refused}");
+        // 78: 4,991 bytes
+        config["operators"] = json!(vec![npub; 78]);
+        assert!(load(&config_file("variable-within", &config)).is_ok());
+    }
+
     /// A provider's note: the example's (its google row's, commented out)
     /// loads once uncommented and is kept as written; one over its 280
     /// characters is refused at load, naming its row.
@@ -2700,7 +2792,7 @@ mod tests {
         let google = json!({ "name": "google", "kind": "connection", "hosts": ["www.googleapis.com"], "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": ["GOOGLE_OAUTH_ACCESS_TOKEN"], "key": "k" });
         assert!(checked(with(vec![google])).is_err(), "a connection has no key");
         let mut d = deployment(None, None);
-        d.computers = Some(Computers { default_image: "hermes".into(), images: BTreeMap::new(), unsaved_max_ms: None });
+        d.computers = Some(Computers { default_image: "hermes".into(), images: BTreeMap::new(), unsaved_max_ms: None, disks: vec![] });
         assert!(checked(d).is_err());
         assert!(checked(deployment(None, None)).is_ok());
     }
@@ -2742,7 +2834,7 @@ mod tests {
         // a deploy prepares at most IMAGES_MAX images, the door's among them
         let mut full = deployment(None, None);
         let image = |i: usize| (format!("i{i}"), Image::Pinned(Pinned { image: format!("registry.cloudflare.com/acct/fragment-preview-{i}@sha256:{digest}") }));
-        let computers = || Some(Computers { default_image: "i0".into(), images: (0..crate::prepare::IMAGES_MAX).map(image).collect(), unsaved_max_ms: None });
+        let computers = || Some(Computers { default_image: "i0".into(), images: (0..crate::prepare::IMAGES_MAX).map(image).collect(), unsaved_max_ms: None, disks: vec![] });
         full.computers = computers();
         let mut with_door = deployment(None, None);
         with_door.computers = computers();
@@ -2774,6 +2866,16 @@ mod tests {
         assert_eq!(images["next"]["dockerfile"], json!(devstack::repo_root().join("images/hermes/Dockerfile")));
         assert_eq!(images["next"]["build_context"], json!(devstack::repo_root().join(".")));
         assert_eq!(cell["vars"]["FRAGMENT_COMPUTER_IMAGE"], "hermes", "new computers start on stable");
+        assert!(cell["vars"].get("FRAGMENT_COMPUTER_DISKS").is_none(), "no disks unless named");
+        // new computers of an image named go on disks; a name not among
+        // its images is refused
+        let mut on = v.clone();
+        on["computers"]["disks"] = json!(["next"]);
+        let d_on = load(&config_file("disks-on", &on)).unwrap();
+        let cell_on = worker_config(&d_on, &names(&d_on, Some("preview")).unwrap(), "0f0e0d0c", &test_release(), &devstack::repo_root()).unwrap();
+        assert_eq!(cell_on["vars"]["FRAGMENT_COMPUTER_DISKS"], "next");
+        on["computers"]["disks"] = json!(["stub"]);
+        assert!(load(&config_file("disks-unknown", &on)).err().is_some_and(|e| format!("{e:#}").contains("the disk image \"stub\" is not one of its images")));
         assert_eq!(pinned_images(&d), vec![stable.as_str()], "the deploy waits for the pinned image alone: wrangler prepares the one it builds");
         assert!(pinned_images(&deployment(None, None)).is_empty(), "no computers, no image to wait for");
 
