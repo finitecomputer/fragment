@@ -233,6 +233,7 @@ fn disk_checks(s: &mut Suite, api: &Api) -> Result<()> {
         reads.push((first_line(&read) == format!("read {path}: {want}"), read));
     }
     let (done, more) = (&first["cleaned"], &again["cleaned"]);
+    println!("      (its cleaner: {} of {} objects planned and deleted, {} of {} bytes; a second pass planned {})", done["deleted"], done["objects"], done["plannedBytes"], done["bytes"], more["planned"]);
     s.ok(
         CLEAN_CHECK,
         slept && aged.status == 200 && first["delete"] == true && done["skipped"].is_null() && done["deleted"].as_u64().is_some_and(|d| d > 0) && done["deleted"] == done["planned"] && more["planned"] == 0 && woke && reads.iter().all(|(ok, _)| *ok),
