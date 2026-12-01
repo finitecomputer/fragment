@@ -445,17 +445,31 @@ its owner's Vault: beside the container's start when the start holds its
 guest until it lets it go (a restore's gate; a snapshot's hold, when its
 save was held), and caught before that; before the start when its guest
 runs at once (a fresh start, or a snapshot whose sleep's hold failed), so
-no guest runs with one uncaught. A container takes 128 intercept entries, a host
-on HTTP and HTTPS 4: the platform's own (up to 10), at most 21 catalog
-hosts (a deploy refuses more) and a Vault within its 8 (a put refuses
-more: docs/secrets.md) fit together, so its start has room
-(`fragment_core::computer::egress`). A Vault over the cap from before it
-may not. An intercept is never taken back while its container runs, so a
-Vault host set since its start, then moved, still holds its entries until
-the next start (FIN-612), and so does a catalog host a deploy replaced: a
-takeover adds the new beside the old, so a container near full can run
-out of room there until its next start.
-HTTPS to an intercepted host is
+no guest runs with one uncaught. A container takes 128 intercept
+entries, and one past them fails its start: a host costs 2 on each scheme
+it is caught on (IPv4 and IPv6), the platform's own on HTTP alone, each
+catalog and Vault host on HTTPS alone. So a deployment's catalog is
+held to the room the platform's hosts and a person's Vault (8 hosts,
+which each secret's put holds it to: docs/secrets.md) leave, 51 hosts:
+its config's check refuses one past it, naming how many it catches
+(`fragment_core::computer::egress`). So a start has room, unless its
+Vault was over 8 hosts from before the cap. An intercept is never taken
+back while its container runs, so a Vault host set since its start, then
+moved, still holds its entries until the next start (FIN-612), and so does
+a catalog host a deploy replaced: a takeover adds the new beside the old,
+so a container near full can run out of room there until its next start.
+
+Catalog and Vault hosts were caught on plain HTTP too until 2026-12-01,
+so that a call to `http://` was swapped and sent on over HTTPS, and
+FIN-812's first design (#1427) kept that, weighing HTTPS alone and
+setting it aside. It is reversed: at 4 entries a host, every catalog host
+caught by every computer, the connection rollout's 32 hosts alone took all
+128, with no room for a Vault. On HTTPS alone a host costs 2. A guest's
+SDK calls its provider over HTTPS; a plain-HTTP call to a provider's host
+now goes out uncaught, carrying its placeholder, and fails at the
+provider. No credential crosses the internet either way: a guest holds
+none, only placeholders, and the swap sends a credential over HTTPS
+alone. HTTPS to an intercepted host is
 signed by Cloudflare's containers CA, which the runtime puts at
 `/etc/cloudflare/certs/cloudflare-containers-ca.crt`: an image trusts it
 wherever its tools read trust (our Hermes image: the system bundle,
@@ -1231,8 +1245,9 @@ provider's own hosts.
   its guest's request), and the Vault takes one only where its person said
   nothing since. Until then its views list the keys it still owes. A
   sign-in begun there finishes from there.
-- **The intercept** catches the catalog's hosts on HTTPS and HTTP, sends
-  on over HTTPS, and swaps each placeholder where its row says it goes
+- **The intercept** catches the catalog's hosts on HTTPS (a plain-HTTP
+  call goes out uncaught: "Environment", above), sends on over HTTPS, and
+  swaps each placeholder where its row says it goes
   (`swap::Plan`). It refuses the request, reaching no provider, for a
   placeholder sent to a host not its provider's, in a place its row does
   not name, forged or naming an agent not on this computer now, of a

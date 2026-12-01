@@ -1,42 +1,73 @@
 //! A computer's egress intercepts (cell/intercepts.mjs): their budget.
 //!
-//! A container takes at most `INTERCEPTS_MAX` entries, and a host caught
-//! on one protocol costs 2 of them, on HTTP and HTTPS together 4 (spike S3,
-//! measured on Cloudflare: commit c4226594b). The platform's own hosts are
-//! caught on HTTP alone; each catalog and Vault host on both. So the three
-//! shares are bounded together, each where it is set: the platform's
-//! (fixed), a deployment's catalog's (as it deploys, xtask's `catalog_of`;
-//! a test node's may be larger) and a person's Vault's (as a secret is
-//! put, `vault::room`). A start registers them all, so one within them
-//! always fits.
+//! A container takes at most `INTERCEPTS_MAX` intercept entries, and one
+//! past them throws ("You can't configure more than 128 egress
+//! interceptors"), so a start that asks for more fails, or a save can't
+//! reach the backups. A host caught on one scheme costs `SCHEME_COST` of
+//! them (spike S3, measured on Cloudflare: commit c4226594b). A start
+//! registers the platform's own hosts, every catalog host and each host
+//! its agents' Vault secrets go to, all at once, so the three shares are
+//! bounded together: the platform's (fixed, here), a deployment's
+//! catalog's (`catalog_fits`, which a deployment's config check runs:
+//! xtask `catalog_of`) and a person's Vault's (`VAULT_HOSTS_MAX`, which
+//! each secret's put holds it to: `vault::room`).
 
 /// The most intercept entries one container takes (Cloudflare Containers).
 pub const INTERCEPTS_MAX: usize = 128;
-/// What one host costs, caught on HTTP and on HTTPS.
-pub const HOST_COST: usize = 4;
-/// The platform's own, each on HTTP alone: `api`, `model`, `codestorage`
-/// (a local fleet's) and `fpac` (a start on a disk) `.fragment.internal`,
-/// and the backups' gateway, which each save, restore and disk export
-/// registers for itself (the Sandbox SDK's `DirectoryBackup`; cell/entry.mjs
-/// `#intercept`).
-pub const PLATFORM_COST: usize = 5 * 2;
-/// The most hosts a person's Vault sends secrets to, a catalog's host
-/// counted like any other: a computer registers each Vault host as its
-/// own, so what a catalog changes never moves a Vault over its share.
+/// What one host costs on one scheme: an entry over IPv4 and one over IPv6.
+pub const SCHEME_COST: usize = 2;
+/// The schemes a swap host (a catalog's or a Vault's) is caught on:
+/// HTTPS alone (intercepts.mjs `swapped`), as a provider's SDK calls it.
+/// Caught on HTTP too, a host cost twice as much, and the connection
+/// catalog outgrew the room (docs/computers.md, "Environment").
+pub const SWAP_SCHEMES: usize = 1;
+/// What one swap host costs.
+pub const HOST_COST: usize = SWAP_SCHEMES * SCHEME_COST;
+/// The platform's own hosts a start registers, each on HTTP alone
+/// (intercepts.mjs `intercept`): `api`, `model`, `codestorage` (a local
+/// fleet's) and `fpac` (a start on a disk) `.fragment.internal`.
+pub const START_HOSTS: usize = 4;
+/// The backups' gateway, on HTTP alone, which each save, restore and disk
+/// export registers for itself (the Sandbox SDK's `DirectoryBackup`;
+/// cell/entry.mjs `#intercept`).
+pub const BACKUPS_HOSTS: usize = 1;
+/// The platform's share.
+pub const PLATFORM_COST: usize = (START_HOSTS + BACKUPS_HOSTS) * SCHEME_COST;
+/// The most hosts a person's Vault sends secrets to (`vault::room`), a
+/// catalog's counted like any other: a computer registers each Vault host
+/// as its own, so what a catalog changes never takes a Vault's room
+/// (FIN-812).
 pub const VAULT_HOSTS_MAX: usize = 8;
-/// The most hosts a catalog may catch: what is left once the platform's
-/// and a full Vault's are counted.
+/// The most hosts a deployment's catalog may catch: what is left once the
+/// platform's share and a full Vault's are counted.
 pub const CATALOG_HOSTS_MAX: usize = (INTERCEPTS_MAX - PLATFORM_COST - VAULT_HOSTS_MAX * HOST_COST) / HOST_COST;
 
 // the three shares fit one container, or this crate doesn't build
 const _: () = assert!(PLATFORM_COST + (CATALOG_HOSTS_MAX + VAULT_HOSTS_MAX) * HOST_COST <= INTERCEPTS_MAX);
+
+/// Whether a catalog catching `hosts` hosts (`Catalog::intercepts`, as a
+/// computer registers them) leaves every computer's egress room for the
+/// platform's own and a full Vault's.
+pub fn catalog_fits(hosts: usize) -> Result<(), String> {
+    if hosts <= CATALOG_HOSTS_MAX {
+        return Ok(());
+    }
+    Err(format!(
+        "they catch {hosts} hosts, and a computer's egress has room for at most {CATALOG_HOSTS_MAX}: {INTERCEPTS_MAX} entries, {HOST_COST} a host, beside the platform's {PLATFORM_COST} and a Vault's {VAULT_HOSTS_MAX} hosts (fragment_core::computer::egress). Past it, every computer would fail to start"
+    ))
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn a_catalog_has_room_for_21_hosts() {
-        assert_eq!(CATALOG_HOSTS_MAX, 21);
+    fn a_catalog_fits_up_to_what_the_platform_and_a_full_vault_leave() {
+        assert_eq!(CATALOG_HOSTS_MAX, 51);
+        assert_eq!(catalog_fits(CATALOG_HOSTS_MAX), Ok(()));
+        let refused = catalog_fits(CATALOG_HOSTS_MAX + 1).unwrap_err();
+        assert!(refused.contains("they catch 52 hosts") && refused.contains("room for at most 51"), "{refused}");
+        // the most a start and a save then ask for is within the 128
+        assert!(PLATFORM_COST + (CATALOG_HOSTS_MAX + VAULT_HOSTS_MAX) * HOST_COST <= INTERCEPTS_MAX);
     }
 }
