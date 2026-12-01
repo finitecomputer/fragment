@@ -785,6 +785,14 @@ impl DurableObject for MigrationsCell {
             return Ok(refused);
         }
         if let Some(probed) = crate::routed::probed(&req, &self.schema)? {
+            // a deploy's probe, the first to open it on new code: its alarm
+            // from its deadlines as its steps left them (step 8 moves an
+            // import's sooner: Codex, FIN-868)
+            if self.schema.ready().is_ok() {
+                if let Err(e) = self.arm() {
+                    console_error!("migrations.arm-failed: {}", e.message);
+                }
+            }
             return Ok(probed);
         }
         match self.route(req).await {
@@ -1371,15 +1379,23 @@ impl MigrationsCell {
     /// One routine into `agent`'s own fragment, for `stage`, while the
     /// move still imports it: its computer held awake to the import's day's
     /// end, on the platform's clock (the clock lever moves the object's).
-    /// An import that ended while it went (its `done`, whose let-go may
-    /// have landed first) lets go again after it (Codex, FIN-868).
+    /// An import that ended (its `done`, whose let-go may have landed before
+    /// this routine's hold) lets go instead, or again after it, and so does
+    /// each try after one whose let-go failed; one another import of its
+    /// move took the place of holds that one's (Codex, FIN-868).
     async fn routine(&self, stage: &str, agent: &str) -> CellResult<()> {
         let m = self.of_stage(stage)?;
-        let Some(until) = m.import_until().filter(|_| m.stage().as_deref() == Some(stage)) else { return Ok(()) };
-        let fragment = agent_fragment(&self.env, agent).await?;
-        let key = m.routine_key().ok_or_else(|| CellError::host(format!("{stage} is no import's")))?;
-        let until = until - (self.now()? - js::now_ms());
-        crate::fragment::call(&self.env, &fragment, &Routine { key, text: machine::routine_text(stage), until }).await?;
+        let fragment = match (m.import_until(), m.stage().as_deref() == Some(stage)) {
+            (Some(_), false) => return Ok(()),
+            (None, _) => return let_go(&self.env, agent).await,
+            (Some(until), true) => {
+                let fragment = agent_fragment(&self.env, agent).await?;
+                let key = m.routine_key().ok_or_else(|| CellError::host(format!("{stage} is no import's")))?;
+                let until = until - (self.now()? - js::now_ms());
+                crate::fragment::call(&self.env, &fragment, &Routine { key, text: machine::routine_text(stage), until }).await?;
+                fragment
+            }
+        };
         match self.of_stage(stage)?.import_until() {
             Some(_) => Ok(()),
             None => crate::fragment::call(&self.env, &fragment, &ImportHold { until: 0 }).await,
