@@ -338,11 +338,11 @@ const PORT_RETRY_MS: u64 = DESTROY_MS as u64;
 const SIMPLEX_PORT: u16 = 6080;
 /// Awake intervals one flush sends (one is made every five minutes awake).
 const METER_ROWS_MAX: u64 = 64;
-/// Pages of its disk's objects (up to 1000 each) one alarm lists for a count
-/// of what it keeps (`count_stored`): 20,000 objects, past a disk's live ones
-/// (FPAC's 16,384 live segments at most, 8 MiB each, and their map pages),
-/// each page well under a second. A disk with more is listed over several
-/// alarms, its count waiting for the whole (`Stored::listed`).
+/// Pages of its disk's objects (up to 1000 each) one pass of a count of what
+/// it keeps lists (`Count`): 20,000 objects, past a disk's live ones (FPAC's
+/// 16,384 live segments at most, 8 MiB each, and their map pages), each page
+/// well under a second. A disk with more is listed over several passes, its
+/// count waiting for the whole (`Stored::listed`).
 const STORED_LIST_PAGES: usize = 20;
 /// A count of what it keeps, or the send of its row, that failed is tried
 /// again this long after.
@@ -654,7 +654,7 @@ pub struct ComputerCell {
     failing_reads: std::cell::Cell<u32>,
     /// The e2e's lever `fail-set`: the step, and how many more sets to it fail.
     failing_sets: RefCell<(String, u32)>,
-    /// A count of what it keeps in the bucket is under way (`count_stored`):
+    /// A count of what it keeps in the bucket is under way (`count_task`):
     /// one at a time.
     counting: Rc<std::cell::Cell<bool>>,
     /// A count of what it keeps, or the send of its row, that failed (its
