@@ -120,7 +120,7 @@ async fn pass(env: &Env, ask: &Clean) -> CellResult<Cleaned> {
         if want != Some(sum) {
             return Ok(Cleaned { skipped: Some(format!("the checkpoint {} is not its sum", k.name)), ..done });
         }
-        match clean::read_checkpoint(&body) {
+        match clean::read_checkpoint(&k.name, &body) {
             Ok(c) => read.push(c),
             Err(e) => return Ok(Cleaned { skipped: Some(format!("the checkpoint {}: {e}", k.name)), ..done }),
         }

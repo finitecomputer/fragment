@@ -644,13 +644,15 @@ put on disks.
   never from a guest's word. It is a Worker of its own
   (cell/src/cleaner.rs, `--features cleaner`; Paul, 2026-12-01: like the
   admin split), bound to the bucket alone, which a sleeping computer's
-  daily count of what it keeps asks for a pass first: on a disk, asleep (no
-  life writes beside it), its head a clean sleep's. A pass lists the
+  daily count of what it keeps asks for a pass once the count is done
+  (waiting `STORED_CLEAN_MS` at most, so a slow pass never holds up the
+  count): on a disk, asleep (no life writes beside it), its head a clean
+  sleep's. A pass lists the
   disk's prefix whole (`cleaner::LIST_PAGES`) or plans nothing; reads the
   head's checkpoint and the two before it (FPAC's three) and the checkpoint
   of the head it falls back to (`back`, which a life that checkpointed
   often may have pushed out of those three), each checked against the sum
-  its head names or R2's own; and keeps everything each names, the
+  its head names or R2's own, and against its name; and keeps everything each names, the
   segments a replay from any of them reads, every object of the older of
   those two heads' lives and of every later life, and every object
   younger than a day (`clean::CLEAN_AGE_MS_MIN`). The rest goes, at most a

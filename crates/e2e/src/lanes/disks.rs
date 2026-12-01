@@ -41,7 +41,7 @@ const CRASH_EVERY: u32 = 10;
 const FILL_MIB: u32 = 64;
 
 /// The disks' cleaner (FIN-783), checked beside DISK_CHECKS.
-const CLEAN_CHECK: &str = "asleep after many lives, its disk's cleaner (its age floor lowered: a test fleet's disk has nothing a day old) deletes what no kept checkpoint names, a second pass finds nothing more (a plan-only deployment's: plans it, deletes nothing, and plans the same again), and the wake after reads every file; then the head before it (`back`) still opens";
+const CLEAN_CHECK: &str = "asleep after many lives, its disk's cleaner (its age floor lowered: a test fleet's disk has nothing a day old) deletes what no kept checkpoint names, a second pass finds nothing more (a plan-only deployment's: plans it, deletes nothing, and plans the same again), and each head the pass planned from opens whole after it, every file read: its `back` (the life before, its segments replayed), then its head";
 
 const DISK_CHECKS: [&str; 16] = [
     "a computer made while its image goes on disks is on one: a new disk of 20,000 MiB, no head yet",
@@ -217,21 +217,28 @@ fn disk_checks(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok(DISK_CHECKS[5], wrote == "wrote disk/crash.txt" && killed.status == 200 && came_back && first_line(&read) == "read disk/crash.txt: synced", json!({ "read": read, "killed": killed.body, "view": view()["restored"] }));
 
     // its disk's cleaner, asleep after its lives: what no kept checkpoint
-    // names goes, and every file is there after (the fallback below then
-    // opens the head before it, which the cleaner kept too)
+    // names goes; then each head it planned from opens whole, its `back`
+    // first (the head a start falls back to), then its head (nothing
+    // planned between: no pass runs but these)
     let last = format!("cycle-{}", cycles() - 1);
     let (slept, _) = put_to_sleep(s, api, &owner, &id);
+    let heads = row();
     let aged = lever_with(api, &id, json!({ "op": "clean-age", "ms": 0 }))?;
     let first = lever(api, &id, "clean")?.body;
     let again = lever(api, &id, "clean")?.body;
     lever(api, &id, "clean-age")?;
-    let _ = api.signed(&owner, "POST", &format!("/api/computers/{id}/wake"), Some(&json!({})));
-    let woke = awake(s);
-    let mut reads = vec![];
-    for (path, want) in [("disk/first.txt", "one"), ("disk/cycle.txt", last.as_str()), ("disk/crash.txt", "synced")] {
-        let read = talk.said(s, &format!("read {path}"))?;
-        reads.push((first_line(&read) == format!("read {path}: {want}"), read));
+    let (mut opened, mut reads) = (vec![], vec![]);
+    for which in ["back", "head"] {
+        let asleep = which == "back" || put_to_sleep(s, api, &owner, &id).0;
+        let set = lever_with(api, &id, json!({ "op": "fpac-head", "head": heads[which] }))?;
+        let _ = api.signed(&owner, "POST", &format!("/api/computers/{id}/wake"), Some(&json!({})));
+        opened.push(asleep && heads[which].is_string() && set.status == 200 && awake(s));
+        for (path, want) in [("disk/first.txt", "one"), ("disk/cycle.txt", last.as_str()), ("disk/crash.txt", "synced")] {
+            let read = talk.said(s, &format!("read {path}"))?;
+            reads.push((first_line(&read) == format!("read {path}: {want}"), format!("{which}: {read}")));
+        }
     }
+    let woke = opened.iter().all(|o| *o);
     let (done, more) = (&first["cleaned"], &again["cleaned"]);
     println!("      (its cleaner: {} of {} objects planned and deleted, {} of {} bytes; a second pass planned {})", done["deleted"], done["objects"], done["plannedBytes"], done["bytes"], more["planned"]);
     // a deployment that deletes (the e2e node's), or plans alone (a hosted
@@ -244,7 +251,7 @@ fn disk_checks(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok(
         CLEAN_CHECK,
         slept && aged.status == 200 && done["skipped"].is_null() && passes && woke && reads.iter().all(|(ok, _)| *ok),
-        json!({ "first": first, "again": again, "reads": reads.iter().map(|(_, r)| r).collect::<Vec<_>>() }),
+        json!({ "heads": { "head": heads["head"], "back": heads["back"] }, "first": first, "again": again, "opened": opened, "reads": reads.iter().map(|(_, r)| r).collect::<Vec<_>>() }),
     );
 
     // a head that will not open: one naming a checkpoint never written

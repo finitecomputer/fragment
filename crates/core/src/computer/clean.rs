@@ -29,11 +29,17 @@ use crate::computer::fpac::Head;
 /// A checkpoint's object, at most: FPAC's own bound.
 pub const CHECKPOINT_BYTES_MAX: u64 = fpac_format::limits::CHECKPOINT_BYTES_MAX;
 
-/// A checkpoint as a pass reads it, a sealed disk's too: authenticated, not
-/// sealed, so read without its key (FPAC's `decode_checkpoint_unverified`;
-/// its object's SHA-256 is checked before, `Kept::sum`).
-pub fn read_checkpoint(body: &[u8]) -> Result<Checkpoint, String> {
-    fpac_format::decode_checkpoint_unverified(body).map_err(|e| e.to_string())
+/// A checkpoint as a pass reads it from its object `name` (`e5/c3`), a
+/// sealed disk's too: authenticated, not sealed, so read without its key
+/// (FPAC's `decode_checkpoint_unverified`; its object's SHA-256 is checked
+/// before, `Kept::sum`). One that says it is another (misfiled) is no
+/// checkpoint to plan from, as FPAC's open refuses it.
+pub fn read_checkpoint(name: &str, body: &[u8]) -> Result<Checkpoint, String> {
+    let c = fpac_format::decode_checkpoint_unverified(body).map_err(|e| e.to_string())?;
+    match fpac_format::checkpoint_name(c.epoch, c.seq) == name {
+        true => Ok(c),
+        false => Err(format!("it says it is {}", fpac_format::checkpoint_name(c.epoch, c.seq))),
+    }
 }
 
 /// Checkpoints kept up to the head's: FPAC's `KEPT_CHECKPOINTS`.
@@ -159,6 +165,17 @@ mod tests {
         // a head that opened from an older life's checkpoint keeps up to that one
         let older = kept(&head(9, Some((7, 4, 3))), None, &names).unwrap();
         assert_eq!(older.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(), vec!["e6/c1", "e7/c3", "e7/c4"]);
+    }
+
+    /// Valid and invalid: a checkpoint reads back from the object its name
+    /// says, and not from another's (misfiled), nor from bytes that are none.
+    #[test]
+    fn a_checkpoint_reads_only_as_the_one_its_name_says() {
+        let body = fpac_format::encode_checkpoint(&checkpoint(7, 3, (7, 30), &[(7, 3, 0)], &[(6, 1)]));
+        let read = read_checkpoint("e7/c3", &body).expect("its own");
+        assert_eq!((read.epoch, read.seq, read.pages.len()), (7, 3, 1));
+        assert_eq!(read_checkpoint("e7/c4", &body).map(|_| ()), Err("it says it is e7/c3".into()));
+        assert!(read_checkpoint("e7/c3", b"not a checkpoint").is_err());
     }
 
     /// Invalid: a pass plans nothing from a head or a back with no

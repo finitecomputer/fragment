@@ -1409,6 +1409,18 @@ pub fn deploy(rest: &[String]) -> Result<()> {
     for q in [&n.dead, &n.deliveries, &n.ledger] {
         ensure(wrangler(&tools, &d.account_id)?.args(["queues", "create", q]), "a queue")?;
     }
+    // the release's build, finished, as wrangler reads it: never one a
+    // `cargo xtask dev` rebuilt meanwhile, and none rebuilds it until every
+    // try has read it (devstack's built.rs)
+    let build = devstack::cell_dir().join("build");
+    let reading = devstack::built::reading(&build)?;
+    devstack::built::release(&build)?;
+    // the disks' cleaner Worker first, whole, before anything the release
+    // before can't undo (a branch's Stripe endpoint made anew, below): it
+    // binds the bucket alone, and the cell binds it. An older cell calls it
+    // as a newer, the same pass (cleaner.rs `Clean`)
+    let (status, _) = run_teed(wrangler(&tools, &d.account_id)?.arg("deploy").arg("-c").arg(&cleaner_config)).context("could not start wrangler deploy for the cleaner Worker")?;
+    anyhow::ensure!(status.success(), "deploy: the cleaner Worker {} could not be deployed ({status}), and the cell binds it, so the cell was not deployed: nothing of it changed", n.cleaner);
     let mut deploy_cell = wrangler(&tools, &d.account_id)?;
     deploy_cell.arg("deploy").arg("-c").arg(&cell_config);
     // a branch's own Stripe webhook endpoint, made anew (decision 58): its
@@ -1443,17 +1455,6 @@ pub fn deploy(rest: &[String]) -> Result<()> {
         }
         true => None,
     };
-    // the release's build, finished, as wrangler reads it: never one a
-    // `cargo xtask dev` rebuilt meanwhile, and none rebuilds it until every
-    // try has read it (devstack's built.rs)
-    let build = devstack::cell_dir().join("build");
-    let reading = devstack::built::reading(&build)?;
-    devstack::built::release(&build)?;
-    // the disks' cleaner Worker first, whole: it binds the bucket alone, and
-    // the cell binds it. An older cell calls it as a newer, the same pass
-    // (cleaner.rs `Clean`)
-    let (status, _) = run_teed(wrangler(&tools, &d.account_id)?.arg("deploy").arg("-c").arg(&cleaner_config)).context("could not start wrangler deploy for the cleaner Worker")?;
-    anyhow::ensure!(status.success(), "deploy: the cleaner Worker {} could not be deployed ({status}), and the cell binds it, so the cell was not deployed: nothing of it changed", n.cleaner);
     if !admin_made {
         let bare = dir.join("admin-bare.json");
         fs::write(&bare, serde_json::to_string_pretty(&admin_bare(&admin))?)?;
