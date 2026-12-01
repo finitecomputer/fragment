@@ -266,6 +266,13 @@ pub struct ProviderView {
     /// settings shows under its name, connected or not: plain text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// A connection's scopes for people (its catalog row's `scope_names`):
+    /// each scope as `granted` and `missing` spell it, and what settings
+    /// calls it. A granted scope it does not name is not shown (a sign-in's
+    /// never is); a missing one is, by its last path segment. Add-only: none
+    /// where its row names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_names: Option<std::collections::BTreeMap<String, String>>,
     /// A connection the person may connect several accounts at (its row's
     /// `accounts_max` above 1): each of theirs, oldest first, the default
     /// the oldest connected one, whose `account`, `granted` and `missing`
@@ -480,6 +487,12 @@ pub struct ComputerView {
     /// or its disk is told filling. Its owner makes room first.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub room_first: bool,
+    /// The guest's view only: its agents whose SimpleX link moved into a
+    /// door of their own (docs/bridge.md, "SimpleX"): its bridge starts
+    /// none of their cores again, whatever its own files say (a save from
+    /// before the move, restored, holds no mark of it).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub simplex_moved: Vec<String>,
 }
 
 /// What takes a computer's disk (docs/computers.md, "Room to
@@ -614,6 +627,9 @@ pub enum RestoreSource {
     /// Nothing: a computer never saved (its first start, or one whose saves
     /// all failed).
     Nothing,
+    /// Its disk (docs/computers.md, "A disk"): `/data` mounted as it was
+    /// at its last flush, nothing restored.
+    Disk,
 }
 
 /// How one of a computer's lives (a start that came up) ended.

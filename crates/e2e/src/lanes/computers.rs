@@ -64,6 +64,490 @@ const WAKE: Duration = Duration::from_secs(90);
 /// owner's sleeps.
 pub(super) const QUEUE_DRAIN: Duration = Duration::from_secs(3);
 
+/// The app `asker_checks` asks: it tells whom it was told (`whoami`), and
+/// has an op for editors and up (`backstage`).
+const WHOAMI_APP: &[u8] = include_bytes!("../../fixtures/chat.mjs");
+const WHOAMI_JSON: &[u8] = include_bytes!("../../fixtures/chat.json");
+const FORMAT_MJS: &[u8] = include_bytes!("../../fixtures/format.mjs");
+const SAYS_APP: &[u8] = include_bytes!("../../fixtures/says.mjs");
+const SAYS_JSON: &[u8] = include_bytes!("../../fixtures/says.json");
+
+/// Whose ask a turn is (FIN-720; docs/api.md, "An agent's computer proves
+/// who asked"): the checks `asker_checks` makes, as a run without the stub
+/// or the fakes skips them.
+const ASKER_CHECKS: &[&str] = &[
+    "someone else in its owner's chat asks the agent, and its call for its owner goes as them, proven by their mandate: the app is told them, at their own role; its owner's same ask is its owner's",
+    "held to their role: what only editors may do (they a viewer) is refused, though its owner's same ask goes",
+    "each asks it to post under one id: each post is their own record, keyed by whom it posts for, as a call's id is",
+    "each asks it to run a job (Calories' summary of their day): the job is told whose ask it runs, as an op is, reads their own entries, and answers them, its owner's own ask too",
+    "a schedule they make in the chat is their ask each time it fires: the chat's own record, written for them, and the agent's call goes as them",
+    "on their ask it spends its owner's credit on a paid tool (spend on until its owner says), and asks its owner before using their accounts (off until they say): its call refused, saying whom it asked, reaching no provider, and one card in the chat, the platform's, asking its owner alone; asked again while open, the same card",
+    "only its owner answers the card, in its one shape: their answer refused, and its owner's words no answer (400); its owner's Allow once closes it and starts no turn, and lends the account to their next ask alone: its answer posted again allows nothing more, and the one after asks again",
+    "its owner's Always here turns accounts on in that chat's lend, as its switch does, and their next asks are given the account",
+    "its owner switches spend off and accounts on in that chat: their next ask of the paid tool asks its owner, reaching no provider, and is given the account; switched back, it asks again, and its owner's No closes the card, lending nothing",
+    "where its owner is not in the chat they ask in (the agent in their own chat without her), the card goes to its owner's own chat with the agent, naming theirs and offering no Always here (refused, 400), and her Allow once there lends it to their next ask in theirs",
+    "in its owner's own chat (a chat as a person makes one), shared with them, their ask asks her on a card there, which they both read",
+    "its owner asks it in her own chat to delete her app, and they ask it to delete her board: each a confirm card for her where it was asked, the app and the board kept; her own delete, then Yes, closes the card. While her turns are open in two chats, her ask asks in neither (409): a confirm names what it is about",
+    "its owner's invites are answered for its owner alone: its owner's own ask lists them (`for`, which they take, kept), and theirs is refused",
+    "its computer's word on its turns is no longer taken (the place opens them): told on the old route that their turn ended, its call for its owner on their ask still goes as them",
+    "nor that their turn is its owner's: its call for its owner on their ask still goes as them",
+    "on their ask, its call as itself is held to them too: refused in its owner's app where they are no member, though the agent is, by its API and by its site; its owner's same asks go, as the agent",
+    "an Allow once is bound to their next words as they are posted: in a chat that keeps two records, those words pushed out by their ask after lend that ask nothing, and it asks its owner again",
+    "fail closed, never lost: while the agent's fragment refuses the chat's word, their ask is not handed to the agent (the chat's events say so); once it takes it, it is answered, as theirs",
+    "app code's words, said in an app's chat for whoever called it, are an ask no one proves: the agent's call for its owner on them is refused outside that app, and lends no one its owner's reach",
+    "on them it acts in that app alone, as itself; and its owner's next ask is its owner's again, narrowing nothing",
+    "words its bridge drops (an attachment with nothing to read it by) hold the agent no longer than an unclaimed ask may: its owner's ask elsewhere is refused while it holds, and is its owner's once that time passed, and not before",
+    "an ask claimed after that time opens again at its claim: their call goes as them, never wider",
+];
+
+/// Ben, a person in its owner's chat, asks the agent there for things
+/// (each a `fetch` through its guest's egress, `for` its owner as its
+/// terminal signs one), and its owner the same: each call goes as whose ask
+/// it is, held to their role, using what its owner lends that chat.
+/// Answers how many of the agent's turns in the chat they took.
+fn asker_checks(s: &mut Suite, api: &Api, w: &Swapping, chat: &str, wake: Duration) -> Result<usize> {
+    let turns = std::cell::Cell::new(0);
+    let owner_id = api.identity(w.owner)?;
+    let ben = api.person()?;
+    let ben_id = api.identity(&ben)?;
+    let r = api.share(chat, &ben_id, "editor")?;
+    anyhow::ensure!(r.status == 200, "Ben in the chat: {r}");
+    // its owner's app, Ben a viewer there: `whoami` tells who the app is
+    // told, at what role; `backstage` is for editors and up
+    let board = s.named(api, w.owner, "board")?;
+    let c = s.create(api, w.owner, &board)?;
+    s.commit(&c, &[("applib/format.mjs", Some(FORMAT_MJS))]);
+    // and a channel its viewers post to
+    let mut manifest: Value = serde_json::from_slice(WHOAMI_JSON)?;
+    manifest["channels"]["said"] = json!({ "read": "viewer", "post": "viewer" });
+    super::app::ship(s, &c, WHOAMI_APP, &serde_json::to_vec(&manifest)?);
+    let r = api.share(&board, &ben_id, "viewer")?;
+    anyhow::ensure!(r.status == 200, "Ben on the board: {r}");
+    let op = |name: &str, id: &str| format!("fetch http://api.fragment.internal/api/f/{board}/ops/{name}?for={owner_id} with {} in x-fragment-agent posting {{\"id\":\"{id}\",\"input\":{{}}}}", w.agent);
+    // each ask's own id, apart from the lane's numbered `m<n>` ones, in a
+    // chat (`place`), read as whoever asked
+    let asked_in = |s: &Suite, place: &str, who: &crate::Keys, id: &str, text: &str| -> Result<String> {
+        if place == chat {
+            turns.set(turns.get() + 1);
+        }
+        let r = api.signed(who, "POST", &format!("/api/f/{place}/channels/chat"), Some(&json!({ "id": format!("asker-{id}"), "body": { "text": text } })))?;
+        anyhow::ensure!(r.status == 200, "{id} asks: {r}");
+        let turn = turn_of(w.agent, place, "chat", r.body["record"]["seq"].as_i64().unwrap_or(0));
+        let reply = || agent_replies(&records(api, who, place, "chat"), w.identity).into_iter().find(|r| r["body"]["turn"] == turn.as_str());
+        s.eventually(wake, || reply().is_some());
+        Ok(reply().and_then(|r| r["body"]["text"].as_str().map(str::to_string)).unwrap_or_default())
+    };
+    let asked_by = |s: &Suite, who: &crate::Keys, id: &str, text: &str| asked_in(s, chat, who, id, text);
+    let asked_by_ben = |s: &Suite, n: u32, text: &str| asked_by(s, &ben, &format!("ben{n}"), text);
+    // who the app was told, and at what role (`whoami`'s answer)
+    let whose = |said: &str| -> Value {
+        let body = said.strip_prefix("fetched 200: ").unwrap_or("");
+        serde_json::from_str::<Value>(body).map(|v| v["result"].clone()).unwrap_or(Value::Null)
+    };
+
+    let bens = asked_by_ben(s, 1, &op("whoami", "who-ben"))?;
+    let owners = asked_by(s, w.owner, "owner1", &op("whoami", "who-owner"))?;
+    s.ok(
+        ASKER_CHECKS[0],
+        whose(&bens) == json!({ "principal": ben_id, "role": "viewer" }) && whose(&owners) == json!({ "principal": owner_id, "role": "editor" }),
+        json!({ "ben": bens, "owner": owners }),
+    );
+    let bens = asked_by_ben(s, 2, &op("backstage", "back-ben"))?;
+    let owners = asked_by(s, w.owner, "owner2", &op("backstage", "back-owner"))?;
+    s.ok(ASKER_CHECKS[1], bens.starts_with("fetched 403") && whose(&owners) == json!({ "role": "editor" }), json!({ "ben": bens, "owner": owners }));
+    let post = |text: &str| format!("fetch http://api.fragment.internal/api/f/{board}/channels/said?for={owner_id} with {} in x-fragment-agent posting {{\"id\":\"said\",\"body\":{{\"text\":\"{text}\"}}}}", w.agent);
+    let owners = asked_by(s, w.owner, "owner-post", &post("its owner's"))?;
+    let bens = asked_by_ben(s, 9, &post("theirs"))?;
+    let said = records(api, w.owner, &board, "said");
+    let texts: Vec<&str> = said.iter().filter_map(|r| r["body"]["text"].as_str()).collect();
+    s.ok(ASKER_CHECKS[2], owners.starts_with("fetched 200") && bens.starts_with("fetched 200") && texts == ["its owner's", "theirs"], json!({ "owner": owners, "ben": bens, "said": said }));
+    // its owner's Calories, Ben a viewer there: his summary is his
+    let calories = s.named(api, w.owner, "asker-calories")?;
+    let r = api.create_with(w.owner, json!({ "name": calories, "template": "calories" }))?;
+    anyhow::ensure!(r.status == 200, "the calories app: {r}");
+    s.owned(&r.body, w.owner);
+    let r = api.share(&calories, &ben_id, "viewer")?;
+    anyhow::ensure!(r.status == 200, "Ben on calories: {r}");
+    // each one's day: Ana's porridge, Ben's toast (she logs both: an editor's)
+    for (id, who, food) in [("ana-1", owner_id.as_str(), "porridge"), ("ben-1", ben_id.as_str(), "toast")] {
+        let r = api.op(w.owner, &calories, "log_food", id, json!({ "who": who, "food": food, "calories": 300 }))?;
+        anyhow::ensure!(r.status == 200, "{food} logged: {r}");
+    }
+    let summary = |id: &str| format!("fetch http://api.fragment.internal/api/f/{calories}/ops/summarize?for={owner_id} with {} in x-fragment-agent posting {{\"id\":\"{id}\",\"input\":{{}}}}", w.agent);
+    let reply_for = |who: &str| records(api, w.owner, &calories, "replies").into_iter().find(|r| r["body"]["for"] == who && r["body"]["text"].is_string());
+    let bens = asked_by_ben(s, 10, &summary("sum-ben"))?;
+    s.eventually(wake, || reply_for(&ben_id).is_some());
+    let owners = asked_by(s, w.owner, "owner-sum", &summary("sum-owner"))?;
+    s.eventually(wake, || reply_for(&owner_id).is_some());
+    let text = |who: &str| reply_for(who).and_then(|r| r["body"]["text"].as_str().map(str::to_string)).unwrap_or_default();
+    let (ben_said, owner_said) = (text(&ben_id), text(&owner_id));
+    s.ok(
+        ASKER_CHECKS[3],
+        bens.starts_with("fetched 200") && owners.starts_with("fetched 200") && ben_said.contains("toast") && !ben_said.contains("porridge") && owner_said.contains("porridge") && !owner_said.contains("toast"),
+        json!({ "ben": bens, "owner": owners, "replies": records(api, w.owner, &calories, "replies") }),
+    );
+
+    let schedules = format!("/api/f/{chat}/schedules");
+    let made = api.signed(&ben, "POST", &schedules, Some(&json!({ "cron": "0 0 1 1 *", "channel": "chat", "record": { "text": op("whoami", "who-schedule") } })))?;
+    cron_now(api, chat)?;
+    let fire = || records(api, w.owner, chat, "chat").into_iter().find(|r| r["author"] == "platform" && r["asker"] == ben_id.as_str());
+    s.eventually(wake, || fire().is_some());
+    let turn = turn_of(w.agent, chat, "chat", fire().and_then(|r| r["seq"].as_i64()).unwrap_or(0));
+    turns.set(turns.get() + 1);
+    let reply = || agent_replies(&records(api, w.owner, chat, "chat"), w.identity).into_iter().find(|r| r["body"]["turn"] == turn.as_str());
+    s.eventually(wake, || reply().is_some());
+    let said = reply().and_then(|r| r["body"]["text"].as_str().map(str::to_string)).unwrap_or_default();
+    let removed = api.signed(&ben, "DELETE", &format!("{schedules}/{}", made.body["schedule"]["id"]), None)?;
+    s.ok(
+        ASKER_CHECKS[4],
+        made.status == 200 && fire().is_some() && whose(&said) == json!({ "principal": ben_id, "role": "viewer" }) && removed.status == 200,
+        json!({ "made": made.status, "fire": fire(), "said": said, "removed": removed.status }),
+    );
+
+    let paid = format!("fetch http://api.perplexity.ai/search with {}", placeholder(s, w.id, w.agent, "perplexity"));
+    let account = format!("fetch http://{SWAP_CONNECTION_HOST}/drive/v3/files with {}", placeholder(s, w.id, w.agent, SWAP_CONNECTION));
+    // one ask (docs/api.md, "One ask"): the platform's cards in a chat, and
+    // their closings, as whoever reads it sees them
+    let cards = |reader: &crate::Keys, place: &str, kind: &str| records(api, reader, place, "work").into_iter().filter(|r| r["author"] == "platform" && r["body"]["kind"] == kind).collect::<Vec<_>>();
+    let open_card = |reader: &crate::Keys, place: &str, what: &str| {
+        let closed: Vec<Value> = cards(reader, place, "ask.closed").iter().map(|c| c["body"]["ask"].clone()).collect();
+        cards(reader, place, "ask").into_iter().filter(|c| c["body"]["what"] == what && !closed.contains(&c["seq"])).collect::<Vec<_>>()
+    };
+    let closing = |place: &str, seq: &Value| cards(w.owner, place, "ask.closed").into_iter().find(|c| c["body"]["ask"] == *seq);
+    let answer = |who: &crate::Keys, place: &str, seq: &Value, option: &str| {
+        api.signed(who, "POST", &format!("/api/f/{place}/channels/chat"), Some(&json!({ "id": format!("aa:{seq}"), "body": { "kind": "ask_answer", "option": option, "answers": { "channel": "work", "seq": seq } } })))
+    };
+    // whom it asked, by what they are to the agent, never their email
+    let asked_its_owner = |said: &str| said.starts_with("fetched 403") && said.contains("Asked your owner, on a card in the chat") && !said.contains("@");
+    let spent = asked_by_ben(s, 3, &paid)?;
+    let seen = s.upstream.seen().len();
+    let unlent = asked_by_ben(s, 4, &account)?;
+    let again = asked_by_ben(s, 21, &account)?;
+    let unreached = s.upstream.seen().len() == seen;
+    let asking = open_card(w.owner, chat, "accounts");
+    let card = asking.first().cloned().unwrap_or(Value::Null);
+    s.ok(
+        ASKER_CHECKS[5],
+        spent.starts_with("fetched 200")
+            && asked_its_owner(&unlent)
+            && asked_its_owner(&again)
+            && unreached
+            && asking.len() == 1
+            && card["body"]["asks"] == owner_id.as_str()
+            && card["body"]["asker"] == ben_id.as_str()
+            && card["body"]["fragment"].is_null()
+            && card["body"]["options"] == json!(["once", "always", "no"]),
+        json!({ "paid": spent, "account": unlent, "again": again, "cards": asking }),
+    );
+    let seq = card["seq"].clone();
+    let bens_answer = answer(&ben, chat, &seq, "once")?;
+    let words = api.signed(w.owner, "POST", &format!("/api/f/{chat}/channels/chat"), Some(&json!({ "id": "asker-words", "body": { "text": "Allow once", "answers": { "channel": "work", "seq": seq } } })))?;
+    let starts = || records(api, w.owner, chat, "work").into_iter().filter(|r| r["body"]["kind"] == "turn.start").collect::<Vec<_>>();
+    let before = starts().len();
+    let once = answer(w.owner, chat, &seq, "once")?;
+    let answered = once.body["record"]["seq"].clone();
+    let closed = closing(chat, &seq).unwrap_or(Value::Null);
+    let lent = asked_by_ben(s, 22, &account)?;
+    // the same answer again (a retry): taken, and the grant spent stays spent
+    let again = answer(w.owner, chat, &seq, "once")?;
+    let after_once = asked_by_ben(s, 23, &account)?;
+    // by Ben's two asks after it, its bridge read the answer: no turn is its
+    let since = starts();
+    let woke = since.iter().any(|r| r["body"]["cause"]["seq"] == answered);
+    s.ok(
+        ASKER_CHECKS[6],
+        bens_answer.status == 403
+            && words.status == 400
+            && once.status == 200
+            && again.status == 200
+            && again.body["replayed"] == true
+            && closed["body"]["option"] == "once"
+            && closed["body"]["by"] == owner_id.as_str()
+            && lent.starts_with("fetched 200")
+            && asked_its_owner(&after_once)
+            && !woke
+            && since.len() == before + 2,
+        json!({ "ben": bens_answer.status, "words": words.status, "once": once.status, "again": again.body, "closed": closed, "lent": lent, "after": after_once, "turns": [before, since.len()], "woke": woke }),
+    );
+    let next = open_card(w.owner, chat, "accounts").first().map(|c| c["seq"].clone()).unwrap_or(Value::Null);
+    let always = answer(w.owner, chat, &next, "always")?;
+    let members = api.signed(w.owner, "GET", &format!("/api/f/{chat}/members"), None)?;
+    let kept = members.body["members"].as_array().and_then(|m| m.iter().find(|m| m["principal"] == w.identity)).map(|m| m["lend"].clone()).unwrap_or(Value::Null);
+    let given = asked_by_ben(s, 24, &account)?;
+    let given_again = asked_by_ben(s, 25, &account)?;
+    s.ok(
+        ASKER_CHECKS[7],
+        always.status == 200 && closing(chat, &next).is_some_and(|c| c["body"]["option"] == "always") && kept == json!({ "spend": true, "accounts": true }) && given.starts_with("fetched 200") && given_again.starts_with("fetched 200"),
+        json!({ "always": always.status, "lend": kept, "given": given, "again": given_again }),
+    );
+    let lend = |spend: bool, accounts: bool| api.signed(w.owner, "PUT", &format!("/api/f/{chat}/members/{}/lend", w.identity), Some(&json!({ "spend": spend, "accounts": accounts })));
+    let switched = lend(false, true)?;
+    let seen = s.upstream.seen().len();
+    let unpaid = asked_by_ben(s, 5, &paid)?;
+    let unreached = s.upstream.seen().len() == seen;
+    let lent = asked_by_ben(s, 6, &account)?;
+    let back = lend(true, false)?;
+    let again = asked_by_ben(s, 7, &account)?;
+    let refused_card = open_card(w.owner, chat, "accounts").first().map(|c| c["seq"].clone()).unwrap_or(Value::Null);
+    let no = answer(w.owner, chat, &refused_card, "no")?;
+    let after_no = asked_by_ben(s, 26, &account)?;
+    s.ok(
+        ASKER_CHECKS[8],
+        switched.status == 200
+            && asked_its_owner(&unpaid)
+            && unreached
+            && lent.starts_with("fetched 200")
+            && back.status == 200
+            && asked_its_owner(&again)
+            && no.status == 200
+            && closing(chat, &refused_card).is_some_and(|c| c["body"]["option"] == "no")
+            && asked_its_owner(&after_no),
+        json!({ "switched": switched.status, "paid": unpaid, "account": lent, "back": back.status, "again": again, "no": no.status, "after": after_no }),
+    );
+    // Ben's own chat, the agent in it without its owner (a membership from
+    // before decision 64, as a lever leaves one)
+    let bens_chat = s.named(api, &ben, "bens-chat")?;
+    let r = api.create_with(&ben, json!({ "name": bens_chat, "template": "chat" }))?;
+    anyhow::ensure!(r.status == 200, "Ben's chat: {r}");
+    s.owned(&r.body, &ben);
+    let lever = api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": bens_chat, "op": "member", "who": w.identity, "role": "editor" })))?;
+    anyhow::ensure!(lever.status == 200, "the agent in Ben's chat: {lever}");
+    // and its owner's own chat with it, a chat as a person makes one, Ben in it
+    let hers = s.named(api, w.owner, "asker-hers")?;
+    let r = api.create_with(w.owner, json!({ "name": hers, "template": "chat" }))?;
+    anyhow::ensure!(r.status == 200, "her own chat: {r}");
+    s.owned(&r.body, w.owner);
+    let r = api.signed(w.owner, "PUT", &format!("/api/f/{hers}/members/{}", w.identity), Some(&json!({ "role": "editor" })))?;
+    anyhow::ensure!(r.status == 200, "the agent in her own chat: {r}");
+    let r = api.share(&hers, &ben_id, "editor")?;
+    anyhow::ensure!(r.status == 200, "Ben in her own chat: {r}");
+    let in_his = asked_in(s, &bens_chat, &ben, "bens-own-1", &account)?;
+    // the card about another chat, which it never names
+    let elsewhere = open_card(w.owner, &hers, "accounts").into_iter().find(|c| c["body"]["elsewhere"] == true && c["body"]["asker"] == ben_id.as_str()).unwrap_or(Value::Null);
+    let not_in_his = cards(&ben, &bens_chat, "ask").is_empty();
+    let always = answer(w.owner, &hers, &elsewhere["seq"], "always")?;
+    let once = api.signed(w.owner, "POST", &format!("/api/f/{hers}/channels/chat"), Some(&json!({ "id": "aa-elsewhere", "body": { "kind": "ask_answer", "option": "once", "answers": { "channel": "work", "seq": elsewhere["seq"] } } })))?;
+    let given = asked_in(s, &bens_chat, &ben, "bens-own-2", &account)?;
+    s.ok(
+        ASKER_CHECKS[9],
+        asked_its_owner(&in_his)
+            && elsewhere["body"]["asks"] == owner_id.as_str()
+            && elsewhere["body"]["elsewhere"] == true
+            && elsewhere["body"]["fragment"].is_null()
+            && elsewhere["body"]["options"] == json!(["once", "no"])
+            && not_in_his
+            && always.status == 400
+            && once.status == 200
+            && given.starts_with("fetched 200"),
+        json!({ "asked": in_his, "card": elsewhere, "in_his": not_in_his, "always": always.status, "once": once.status, "given": given, "nowhere": events(api, w.owner, w.agent).into_iter().filter(|e| e["kind"] == "ask.nowhere").collect::<Vec<_>>() }),
+    );
+    let in_hers = asked_in(s, &hers, &ben, "bens-in-hers", &account)?;
+    let shared = open_card(w.owner, &hers, "accounts").into_iter().find(|c| c["body"]["elsewhere"] != true && c["body"]["asker"] == ben_id.as_str()).unwrap_or(Value::Null);
+    let bens_view = open_card(&ben, &hers, "accounts").into_iter().any(|c| c["seq"] == shared["seq"]);
+    let no = answer(w.owner, &hers, &shared["seq"], "no")?;
+    s.ok(
+        ASKER_CHECKS[10],
+        asked_its_owner(&in_hers) && shared["body"]["asks"] == owner_id.as_str() && shared["body"]["asker"] == ben_id.as_str() && bens_view && no.status == 200,
+        json!({ "asked": in_hers, "card": shared, "bens_view": bens_view, "no": no.status }),
+    );
+    // an Allow once bound to its request as that is posted: retention that
+    // drops the request passes the grant on to none of theirs after
+    let kept = s.named(api, w.owner, "asker-kept")?;
+    let r = api.create_with(w.owner, json!({ "name": kept, "template": "chat" }))?;
+    anyhow::ensure!(r.status == 200, "the chat that keeps two: {r}");
+    s.owned(&r.body, w.owner);
+    let r = api.signed(w.owner, "PUT", &format!("/api/f/{kept}/members/{}", w.identity), Some(&json!({ "role": "editor" })))?;
+    anyhow::ensure!(r.status == 200, "the agent in the chat that keeps two: {r}");
+    let r = api.share(&kept, &ben_id, "editor")?;
+    anyhow::ensure!(r.status == 200, "Ben in the chat that keeps two: {r}");
+    let first = asked_in(s, &kept, &ben, "kept-1", &account)?;
+    let card = open_card(w.owner, &kept, "accounts").first().cloned().unwrap_or(Value::Null);
+    let once = answer(w.owner, &kept, &card["seq"], "once")?;
+    // their next words ask nothing of it: the grant's one request
+    let words = asked_in(s, &kept, &ben, "kept-2", "hello there")?;
+    let lever = api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": kept, "op": "posted-kept", "n": 2 })))?;
+    // their ask after, appended as their words before it are dropped
+    let after = asked_in(s, &kept, &ben, "kept-3", &account)?;
+    let dropped = !records(api, w.owner, &kept, "chat").iter().any(|r| r["body"]["text"] == "hello there");
+    s.ok(
+        ASKER_CHECKS[16],
+        asked_its_owner(&first) && once.status == 200 && !words.is_empty() && lever.status == 200 && dropped && asked_its_owner(&after),
+        json!({ "first": first, "once": once.status, "words": words, "lever": lever.status, "dropped": dropped, "after": after }),
+    );
+    // dangerous: deleting asks its owner to confirm it, each time
+    let doomed = s.named(api, w.owner, "asker-doomed")?;
+    let r = api.create_with(w.owner, json!({ "name": doomed, "template": "todo" }))?;
+    anyhow::ensure!(r.status == 200, "the app to delete: {r}");
+    s.owned(&r.body, w.owner);
+    let deleting = |name: &str| format!("fetch http://api.fragment.internal/api/f/{name}?for={owner_id} with {} in x-fragment-agent deleting {{}}", w.agent);
+    let confirms = |said: &str| said.starts_with("fetched 403") && said.contains("Asked your owner to confirm it, on a card in the chat") && !said.contains("@");
+    // her turns open in two chats (one waits in her own): which one a call
+    // is of is not known, so a confirm, which names what it is about, asks
+    // in neither
+    let held = api.signed(w.owner, "POST", &format!("/api/f/{hers}/channels/chat"), Some(&json!({ "id": "asker-held", "body": { "text": "steer-me" } })))?;
+    let held_turn = turn_of(w.agent, &hers, "chat", held.body["record"]["seq"].as_i64().unwrap_or(0));
+    let holding = s.eventually(wake, || work_of(&records(api, w.owner, &hers, "work"), &held_turn).iter().any(|r| r["body"]["kind"] == "turn.start"));
+    let in_two = asked_by(s, w.owner, "owner-delete-two", &deleting(&doomed))?;
+    let carded_in_two = !open_card(w.owner, chat, "delete").is_empty() || !open_card(w.owner, &hers, "delete").is_empty();
+    let stop = api.signed(w.owner, "POST", &format!("/api/f/{hers}/channels/chat"), Some(&json!({ "id": "asker-held-stop", "body": { "kind": "stop", "turn": held_turn } })))?;
+    let let_go = s.eventually(wake, || work_of(&records(api, w.owner, &hers, "work"), &held_turn).iter().any(|r| r["body"]["kind"] == "turn.end"));
+    let owners = asked_in(s, &hers, w.owner, "owner-delete", &deleting(&doomed))?;
+    let bens = asked_by_ben(s, 27, &deleting(&board))?;
+    let deletes = [open_card(w.owner, &hers, "delete"), open_card(w.owner, chat, "delete")].concat();
+    let of = |name: &str| deletes.iter().find(|c| c["body"]["fragment"] == name).cloned().unwrap_or(Value::Null);
+    let (mine, his) = (of(&doomed), of(&board));
+    let where_asked = open_card(w.owner, &hers, "delete").iter().any(|c| c["seq"] == mine["seq"]) && open_card(w.owner, chat, "delete").iter().any(|c| c["seq"] == his["seq"]);
+    let kept = api.status(w.owner, &doomed)?.status == 200 && api.status(w.owner, &board)?.status == 200;
+    // the shell's Delete: its owner's own request, then the card's Yes
+    let gone = api.signed(w.owner, "DELETE", &format!("/api/f/{doomed}"), None)?;
+    let yes = answer(w.owner, &hers, &mine["seq"], "yes")?;
+    s.ok(
+        ASKER_CHECKS[11],
+        holding
+            && in_two.starts_with("fetched 409")
+            && in_two.contains("more than one chat")
+            && !carded_in_two
+            && stop.status == 200
+            && let_go
+            && confirms(&owners)
+            && confirms(&bens)
+            && mine["body"]["asks"] == owner_id.as_str()
+            && mine["body"]["asker"] == owner_id.as_str()
+            && mine["body"]["options"] == json!(["yes", "no"])
+            && his["body"]["asks"] == owner_id.as_str()
+            && his["body"]["asker"] == ben_id.as_str()
+            && where_asked
+            && kept
+            && gone.status == 200
+            && yes.status == 200
+            && closing(&hers, &mine["seq"]).is_some_and(|c| c["body"]["option"] == "yes"),
+        json!({ "held": holding, "in two": in_two, "carded in two": carded_in_two, "let go": let_go, "owner": owners, "ben": bens, "cards": deletes, "kept": kept, "deleted": gone.status, "yes": yes.status }),
+    );
+    let invites = format!("fetch http://api.fragment.internal/api/invites?for={owner_id} with {} in x-fragment-agent", w.agent);
+    let owners = asked_by(s, w.owner, "owner3", &invites)?;
+    let bens = asked_by_ben(s, 8, &invites)?;
+    s.ok(ASKER_CHECKS[12], owners.starts_with("fetched 200") && owners.contains("\"invites\"") && bens.starts_with("fetched 403"), json!({ "owner": owners, "ben": bens }));
+
+    // what a computer could say of its turns before the place opened them
+    // (FIN-720's `computer/turns`, as its bridge life and its start): that
+    // Ben's turn ended, or was its owner's, in the turn itself (`$TURN`)
+    let life = records(api, w.owner, chat, "work").into_iter().rev().find(|r| r["principal"] == w.identity && r["body"]["kind"] == "turn.start").map(|r| r["body"]["life"].clone()).unwrap_or(Value::Null);
+    let generation = api.signed(w.owner, "GET", &format!("/api/computers/{}", w.id), None)?.body["generation"].clone();
+    anyhow::ensure!(life.is_string() && generation.is_u64(), "the bridge's life and its computer's start: {life} {generation}");
+    let told = |verb: &str, body: Value| format!("fetch http://api.fragment.internal/api/computer/turns with {} in x-fragment-agent {verb} {body}", w.agent);
+    let last = |said: &str| said.rsplit(" then ").next().unwrap_or_default().to_string();
+    let withheld = asked_by_ben(s, 11, &format!("{} then {}", told("deleting", json!({ "life": life, "generation": generation, "turn": "$TURN" })), op("whoami", "who-withheld")))?;
+    s.ok(ASKER_CHECKS[13], whose(&last(&withheld)) == json!({ "principal": ben_id, "role": "viewer" }), json!({ "said": withheld }));
+    let retold = asked_by_ben(s, 12, &format!("{} then {}", told("putting", json!({ "life": life, "generation": generation, "turn": "$TURN", "place": chat, "asker": owner_id })), op("whoami", "who-retold")))?;
+    s.ok(ASKER_CHECKS[14], whose(&last(&retold)) == json!({ "principal": ben_id, "role": "viewer" }), json!({ "said": retold }));
+    // its owner's app the agent is an editor of, and Ben no member
+    let private = s.named(api, w.owner, "asker-private")?;
+    let c = s.create(api, w.owner, &private)?;
+    s.commit(&c, &[("applib/format.mjs", Some(FORMAT_MJS))]);
+    super::app::ship(s, &c, WHOAMI_APP, WHOAMI_JSON);
+    let r = api.signed(w.owner, "PUT", &format!("/api/f/{private}/members/{}", w.identity), Some(&json!({ "role": "editor" })))?;
+    anyhow::ensure!(r.status == 200, "the agent in its owner's app: {r}");
+    let itself = |id: &str| format!("fetch http://api.fragment.internal/api/f/{private}/ops/whoami with {} in x-fragment-agent posting {{\"id\":\"{id}\",\"input\":{{}}}}", w.agent);
+    let bens = asked_by_ben(s, 13, &itself("itself-ben"))?;
+    let owners = asked_by(s, w.owner, "owner-itself", &itself("itself-owner"))?;
+    // its site's operation, which takes its signer's word alone
+    let on_site = |id: &str| format!("fetch http://api.fragment.internal/f/{private}/__op/whoami with {} in x-fragment-agent posting {{\"id\":\"{id}\",\"input\":{{}}}}", w.agent);
+    let bens_site = asked_by_ben(s, 15, &on_site("site-ben"))?;
+    let owners_site = asked_by(s, w.owner, "owner-site", &on_site("site-owner"))?;
+    s.ok(
+        ASKER_CHECKS[15],
+        bens.starts_with("fetched 4") && whose(&owners) == json!({ "principal": w.identity, "role": "editor" }) && bens_site.starts_with("fetched 4") && owners_site.starts_with("fetched 200"),
+        json!({ "ben": bens, "owner": owners, "ben on its site": bens_site, "owner on its site": owners_site }),
+    );
+
+    // the agent's fragment refuses the chat's word on its turns a while
+    let refuse = |on: bool| api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": w.agent, "op": "refuse-turns", "on": on })));
+    let r = refuse(true)?;
+    anyhow::ensure!(r.status == 200, "the agent's fragment refusing: {r}");
+    let untold = || events(api, w.owner, chat).into_iter().filter(|e| e["kind"] == "asks.untold").count();
+    let before = untold();
+    turns.set(turns.get() + 1);
+    let r = api.signed(&ben, "POST", &format!("/api/f/{chat}/channels/chat"), Some(&json!({ "id": "asker-ben14", "body": { "text": op("whoami", "who-refused") } })))?;
+    anyhow::ensure!(r.status == 200, "Ben asks while it refuses: {r}");
+    let seq = r.body["record"]["seq"].as_i64().unwrap_or(0);
+    let turn = turn_of(w.agent, chat, "chat", seq);
+    let refused = s.eventually(wake, || untold() > before);
+    // nothing can hand it the ask while it refuses: no claim of it
+    let claimed = work_of(&records(api, w.owner, chat, "work"), &turn).iter().any(|r| r["body"]["kind"] == "turn.start");
+    let r = refuse(false)?;
+    anyhow::ensure!(r.status == 200, "the agent's fragment taking it again: {r}");
+    let reply = || agent_replies(&records(api, w.owner, chat, "chat"), w.identity).into_iter().find(|r| r["body"]["turn"] == turn.as_str());
+    s.eventually(wake + Duration::from_secs(60), || reply().is_some());
+    let said = reply().and_then(|r| r["body"]["text"].as_str().map(str::to_string)).unwrap_or_default();
+    s.ok(ASKER_CHECKS[17], refused && !claimed && whose(&said) == json!({ "principal": ben_id, "role": "viewer" }), json!({ "refused": refused, "claimed": claimed, "said": said }));
+
+    // an app of its owner's whose code says in its own chat what its
+    // caller gives it (Ben, a viewer there), the agent in it
+    let says = s.named(api, w.owner, "asker-code")?;
+    let c = s.create(api, w.owner, &says)?;
+    super::app::ship(s, &c, SAYS_APP, SAYS_JSON);
+    let r = api.signed(w.owner, "PUT", &format!("/api/f/{says}/members/{}", w.identity), Some(&json!({ "role": "editor" })))?;
+    anyhow::ensure!(r.status == 200, "the agent in the app: {r}");
+    let r = api.share(&says, &ben_id, "viewer")?;
+    anyhow::ensure!(r.status == 200, "Ben in the app: {r}");
+    let said_by_code = |s: &Suite, id: &str, text: &str| -> Result<String> {
+        let r = api.op(&ben, &says, "tell", id, json!({ "text": text }))?;
+        anyhow::ensure!(r.status == 200, "Ben has the app say it: {r}");
+        let seq = records(api, w.owner, &says, "chat").iter().rev().find(|r| r["author"] == "code" && r["body"]["text"] == text).and_then(|r| r["seq"].as_i64()).unwrap_or(0);
+        let turn = turn_of(w.agent, &says, "chat", seq);
+        let reply = || agent_replies(&records(api, w.owner, &says, "chat"), w.identity).into_iter().find(|r| r["body"]["turn"] == turn.as_str());
+        s.eventually(wake, || reply().is_some());
+        // its end, which closes that ask (its reply is posted before it)
+        s.eventually(wake, || work_of(&records(api, w.owner, &says, "work"), &turn).iter().any(|r| r["body"]["kind"] == "turn.end"));
+        Ok(reply().and_then(|r| r["body"]["text"].as_str().map(str::to_string)).unwrap_or_default())
+    };
+    let for_owner = |on: &str, id: &str| format!("fetch http://api.fragment.internal/api/f/{on}/ops/whoami?for={owner_id} with {} in x-fragment-agent posting {{\"id\":\"{id}\",\"input\":{{}}}}", w.agent);
+    let outside = said_by_code(s, "code-outside", &for_owner(&private, "code-outside"))?;
+    s.ok(ASKER_CHECKS[18], outside.starts_with("fetched 403") && outside.contains("as itself"), json!({ "said": outside }));
+    let inside = said_by_code(s, "code-inside", &for_owner(&says, "code-inside"))?;
+    let owners = asked_by(s, w.owner, "owner-after-code", &for_owner(&private, "owner-after-code"))?;
+    s.ok(
+        ASKER_CHECKS[19],
+        whose(&inside) == json!({ "principal": w.identity, "role": "editor" }) && whose(&owners) == json!({ "principal": owner_id, "role": "editor" }),
+        json!({ "in the app": inside, "its owner's next": owners }),
+    );
+
+    // an ask its agent hasn't claimed lets go (FIN-825), shortened here
+    let unclaimed = |on: &str, ms: Option<u64>| api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": on, "op": "unclaimed", "ms": ms })));
+    let holds = |place: &str| {
+        let r = api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": w.agent, "op": "turns" })));
+        r.ok().is_some_and(|r| r.body["places"].as_array().is_some_and(|p| p.iter().any(|x| x == place)))
+    };
+    const UNCLAIMED: Duration = Duration::from_secs(45);
+    let r = unclaimed(&says, Some(UNCLAIMED.as_millis() as u64))?;
+    anyhow::ensure!(r.status == 200, "the app's unclaimed limit: {r}");
+    let r = api.op(&ben, &says, "tell", "code-dropped", json!({ "body": { "attachments": [{ "sha256": "x" }] } }))?;
+    anyhow::ensure!(r.status == 200, "Ben has the app say what its bridge drops: {r}");
+    let said_at = std::time::Instant::now();
+    let held = s.eventually(wake, || holds(&says));
+    let during = asked_by(s, w.owner, "owner-during-dropped", &for_owner(&private, "owner-during-dropped"))?;
+    let let_go = s.eventually(UNCLAIMED + Duration::from_secs(30), || !holds(&says));
+    let took = said_at.elapsed();
+    let after = asked_by(s, w.owner, "owner-after-dropped", &for_owner(&private, "owner-after-dropped"))?;
+    s.ok(
+        ASKER_CHECKS[20],
+        held && during.starts_with("fetched 403") && let_go && took + Duration::from_secs(2) >= UNCLAIMED && whose(&after) == json!({ "principal": owner_id, "role": "editor" }),
+        json!({ "held": held, "during": during, "let go": let_go, "after s": took.as_secs(), "after": after }),
+    );
+    // its claim after the limit (here a moment) opens it again
+    let r = unclaimed(chat, Some(1))?;
+    anyhow::ensure!(r.status == 200, "the chat's unclaimed limit: {r}");
+    let late = asked_by_ben(s, 16, &op("whoami", "who-late-claim"))?;
+    s.ok(ASKER_CHECKS[21], whose(&late) == json!({ "principal": ben_id, "role": "viewer" }), json!({ "said": late }));
+    for on in [chat, says.as_str()] {
+        let r = unclaimed(on, None)?;
+        anyhow::ensure!(r.status == 200, "{on}'s unclaimed limit as it is: {r}");
+    }
+    let r = api.signed(w.owner, "DELETE", &format!("/api/f/{chat}/members/{ben_id}"), None)?;
+    anyhow::ensure!(r.status == 200, "Ben out of the chat: {r}");
+    Ok(turns.get())
+}
+
 pub(super) fn agent_replies(recs: &[Value], agent: &str) -> Vec<Value> {
     recs.iter().filter(|r| r["principal"] == agent && r["body"]["turn"].is_string() && r["body"]["text"].is_string()).cloned().collect()
 }
@@ -175,6 +659,57 @@ pub(super) fn pin_month(api: &Api, owner_id: &str) -> Result<String> {
 /// The newest save computer `id` keeps (the lever's `saves`), if any.
 pub(super) fn newest_save(api: &Api, id: &str) -> Value {
     lever(api, id, "saves").map(|r| r.body["saves"][0].clone()).unwrap_or(Value::Null)
+}
+
+/// What computer `id` keeps in the bucket reaches its owner's ledger
+/// (docs/ledger.md, "A computer's storage"; FIN-783), by its own alarm: its
+/// first count; a day on, a count of its saves' archives (`on_disk`: its
+/// disk's objects instead), its rows kept owed as a ledger that did not
+/// answer leaves them, then sent by its alarm, each once; another day on,
+/// its alarm's own count and send. A day and the moments the checks take
+/// may be two rows (a row a day): each is checked by its reference.
+pub(super) fn stored_checks(s: &mut Suite, api: &Api, owner_id: &str, id: &str, on_disk: bool) -> Result<()> {
+    const DAY_MS: i64 = fragment_core::computer::STORED_EVERY_MS;
+    const ALARM: Duration = Duration::from_secs(30);
+    // the count as it stands, read alone; its alarm armed at once, apart
+    let state = || lever(api, id, "stored").map(|r| r.body).unwrap_or(Value::Null);
+    let arm = || lever_with(api, id, json!({ "op": "stored", "on": true }));
+    let prefix = format!("stored:{id}:");
+    let refs = |rows: &Value| -> Vec<String> { rows.as_array().into_iter().flatten().filter_map(|r| r["ref"].as_str().map(str::to_string)).collect() };
+    // each of `refs` once among `charged`, charged, and nothing else new
+    let once = |charged: &[Value], refs: &[String], before: usize| charged.len() == before + refs.len() && refs.iter().all(|r| charged.iter().filter(|e| e["ref"] == r.as_str() && e["entry"]["charge"].as_i64().is_some_and(|c| c > 0)).count() == 1);
+    arm()?;
+    let first = s.eventually(ALARM, || state()["atMs"].is_i64());
+    let before = entries(api, owner_id, &prefix).len();
+    let owed = lever_with(api, id, json!({ "op": "stored", "ms": DAY_MS, "on": false }))?;
+    let rows = owed.body["owed"].clone();
+    let owed_refs = refs(&rows);
+    let (saves, disk) = (owed.body["savesBytes"].as_u64().unwrap_or(0), owed.body["diskBytes"].as_u64().unwrap_or(0));
+    let kept = if on_disk { disk > 0 } else { saves > 0 && disk == 0 };
+    let storage = rows.as_array().is_some_and(|r| !r.is_empty() && r.iter().all(|r| r["usage"]["kind"] == "storage" && r["usage"]["class"] == "r2" && r["usage"]["byte_hours"].as_u64().is_some_and(|h| h > 0)));
+    s.ok(
+        if on_disk { "a day on, its count of what it keeps is its disk's objects, its rows kept owed with it" } else { "a day on, its count of what it keeps is its saves' archives, its rows kept owed with it" },
+        first && owed.status == 200 && kept && storage && owed_refs.first().is_some_and(|r| r.starts_with(&prefix)),
+        &owed,
+    );
+    arm()?;
+    let sent = s.eventually(ALARM, || state()["owed"].is_null());
+    let charged = entries(api, owner_id, &prefix);
+    s.ok("its alarm sends the rows owed: each once in its owner's ledger, charged as storage", sent && once(&charged, &owed_refs, before), json!({ "owed": owed_refs, "charged": charged }));
+    let (at, before) = (state()["atMs"].as_i64().unwrap_or(i64::MAX), charged.len());
+    lever_with(api, id, json!({ "op": "stored", "ms": DAY_MS }))?;
+    let counted = s.eventually(ALARM, || {
+        let now = state();
+        now["atMs"].as_i64().is_some_and(|a| a > at) && now["owed"].is_null()
+    });
+    let charged = entries(api, owner_id, &prefix);
+    let unique: std::collections::BTreeSet<&str> = charged.iter().filter_map(|e| e["ref"].as_str()).collect();
+    s.ok(
+        "a day on again, its alarm counts and sends by itself: new rows, each charged once",
+        counted && charged.len() > before && unique.len() == charged.len() && charged.iter().all(|e| e["entry"]["charge"].as_i64().is_some_and(|c| c > 0)),
+        json!(charged),
+    );
+    Ok(())
 }
 
 /// A save is asked for this long after a turn's end, once nothing more is
@@ -359,14 +894,15 @@ const TOLD_FILLING: &str = "(told: Your computer is almost full: only 2.4 GB of 
 /// Its agent told to make room: a read that finds its disk filling (the
 /// `disk` lever, as a read after a save: a 20 GB disk with 9 GB free by
 /// `df` whose `/data` restores to 14.2 GB, 2.4 GB of room) reaches its
-/// guest at its next read of its view (the bridge's, a minute apart at
-/// most: the `saves` lever's `heard`), and its agent's next turn carries
+/// guest at its next read of its view (the bridge's, a few seconds apart
+/// in the stub: the `saves` lever's `heard`), and its agent's next turn carries
 /// the line first in its note, which the stub's scripted runtime says back;
 /// the turn after carries none (once per read). A read with room again,
 /// once its guest read it, tells nothing. Starts and ends awake. Answers
 /// how many replies of its agent it added.
 fn told_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str) -> Result<crate::api::Reply>) -> Result<usize> {
-    // its bridge reads its view a minute apart (images' COMPUTER_EVERY_MS), and some
+    // its bridge reads its view every few seconds (the stub's
+    // BRIDGE_COMPUTER_EVERY_MS), well within this; an image's, a minute apart
     let reread = Duration::from_secs(60 + 30);
     let heard = || lever(api, c.id, "saves").ok().and_then(|r| r.body["heard"].as_i64()).unwrap_or(0);
     let replies = || agent_replies(&records(api, c.owner, c.chat, "chat"), c.identity);
@@ -1403,6 +1939,53 @@ struct Doors<'a> {
 /// (telegram_settings.rs): this connector, set up as its page did before,
 /// a release later; and, once it is no door, another its agent's Set up
 /// makes. Answers the replies its agent's pokes made in the lane's own chat.
+/// Telegram's delivery of an update to a connector's inbox, with or without its webhook's secret.
+type Deliver<'a> = &'a dyn Fn(Value, Option<&str>) -> Result<crate::api::Reply>;
+
+/// Its agent's questions (FIN-747): a card of choices goes to Telegram as
+/// the computer's own SimpleX words one (applib/question.mjs), and its
+/// owner's next message there answers it, once, the turn going on with
+/// their words and no turn of their message's own; a card that needs a
+/// button says so there, and pressed in the chat, the turn's answer goes
+/// to Telegram too.
+fn telegram_questions(s: &mut Suite, api: &Api, c: &Doors, tg: &fragment_fakes::telegram::Telegram, name: &str, (deliver, hook, paul): (Deliver<'_>, &str, i64), wake: Duration) -> Result<()> {
+    use fragment_fakes::telegram::Telegram;
+    let said = |text: &str| tg.sent().iter().any(|m| m["chat_id"] == paul && m["text"] == text);
+    let card_of = |text: &str| records(api, c.owner, name, "work").into_iter().find(|r| r["body"]["kind"] == "turn.prompt" && r["body"]["text"] == text).unwrap_or_default();
+    deliver(Telegram::message(15, paul, "Paul", "choose a plant"), Some(hook))?;
+    let question = "What should I plant?\n\n(Answer with one of: Basil, Mint, or in your own words.)";
+    let shown = s.eventually(wake, || said(question));
+    let card = card_of("What should I plant?");
+    s.ok(
+        "its agent's question goes to Telegram, its choices named and how to answer, as the computer's own SimpleX words it",
+        shown && card["body"]["asks"] == c.owner_id,
+        json!({ "sent": tg.sent(), "card": card }),
+    );
+    deliver(Telegram::message(16, paul, "Paul", "Mint"), Some(hook))?;
+    let chose = s.eventually(wake, || tg.sent().iter().any(|m| m["chat_id"] == paul && m["text"].as_str().is_some_and(|t| t.contains("choose a plant (chose: Mint)"))));
+    let closed: Vec<Value> = records(api, c.owner, name, "work").into_iter().filter(|r| r["body"]["kind"] == "turn.prompt.closed" && r["body"]["prompt"] == card["body"]["prompt"]).collect();
+    let replies = agent_replies(&records(api, c.owner, name, "chat"), c.identity);
+    let own_turn = replies.iter().any(|r| r["body"]["text"].as_str().is_some_and(|t| t.ends_with("] Mint")));
+    s.ok(
+        "its owner's next message from Telegram answers it, once: the card closed with their words, its turn going on with them, and no turn of its own",
+        chose && closed.len() == 1 && closed[0]["body"]["outcome"] == "answered" && closed[0]["body"]["by"] == c.owner_id && closed[0]["body"]["text"] == "Mint" && !own_turn,
+        json!({ "closed": closed, "replies": replies, "sent": tg.sent() }),
+    );
+    deliver(Telegram::message(17, paul, "Paul", "approve this"), Some(hook))?;
+    let pressed = "Run `rm -rf ./scratch`?\n\n(This one needs a button: answer it in our chat.)";
+    let told = s.eventually(wake, || said(pressed));
+    let card = card_of("Run `rm -rf ./scratch`?");
+    let answer = json!({ "id": "e2e-tg-press", "body": { "kind": "prompt_response", "prompt": card["body"]["prompt"], "option": "once", "agent": c.identity, "turn": card["body"]["turn"], "answers": { "channel": "work", "seq": card["seq"] } } });
+    let r = api.signed(c.owner, "POST", &format!("/api/f/{name}/channels/chat"), Some(&answer))?;
+    let approved = s.eventually(wake, || tg.sent().iter().any(|m| m["chat_id"] == paul && m["text"].as_str().is_some_and(|t| t.contains("approve this (approved)"))));
+    s.ok(
+        "a question that needs a button says so in Telegram; pressed in the chat, its turn's answer goes to Telegram",
+        told && r.status == 200 && approved,
+        json!({ "pressed": { "status": r.status, "body": r.body }, "card": card, "sent": tg.sent() }),
+    );
+    Ok(())
+}
+
 fn telegram_checks(s: &mut Suite, api: &Api, c: &Doors, fetched: &dyn Fn(&Suite, u32, &str) -> Result<String>, wake: Duration) -> Result<usize> {
     use fragment_fakes::telegram::{Telegram, BOT_USERNAME};
     const TOKEN: &str = "7001000:e2e-telegram-bot-token";
@@ -1532,14 +2115,21 @@ fn telegram_checks(s: &mut Suite, api: &Api, c: &Doors, fetched: &dyn Fn(&Suite,
     // (FIN-393, telegram_settings.rs)
     let settings = super::telegram_settings::Connector { owner: c.owner, owner_id: c.owner_id, agent: c.agent, identity: c.identity, tg: &tg, token: TOKEN, wake };
     super::telegram_settings::after_a_release(s, api, &settings, &name, HOOK)?;
-    // its words before a tool call stay in the chat; a reply's file, which a
-    // viewer cannot upload, is named in its words
+    // its words before a tool call stay in the chat; a reply's file, which
+    // its agent (a viewer there) uploads as the connector's own agent, is
+    // the chat's, and Telegram is told so with its words
     deliver(Telegram::message(12, PAUL, "Paul", "tool please"), Some(HOOK))?;
     let tooled = s.eventually(wake, || sent("tool please").is_some());
     s.ok("its agent's interim words are not sent to Telegram, its answer is", tooled && sent("Let me look.").is_none(), json!(tg.sent()));
     deliver(Telegram::message(13, PAUL, "Paul", "draw me something"), Some(HOOK))?;
-    let named = s.eventually(wake, || sent("could not be attached").is_some());
-    s.ok("a reply whose file a viewer cannot attach goes with its words, saying so", named, json!(tg.sent()));
+    let named = s.eventually(wake, || sent("open the chat to see it").is_some());
+    let drawn = agent_replies(&records(api, c.owner, &name, "chat"), c.identity).into_iter().find(|r| r["body"]["attachments"][0]["sha256"].is_string()).unwrap_or_default();
+    let blob = api.signed(c.owner, "GET", &format!("/api/f/{name}/blobs/{}", drawn["body"]["attachments"][0]["sha256"].as_str().unwrap_or("")), None)?;
+    s.ok(
+        "its agent's reply's file is in the connector's chat (its agent, a viewer there, uploads it), and Telegram is told so with its words",
+        named && blob.status == 200 && blob.text.contains("a drawing for") && !drawn["body"]["text"].as_str().unwrap_or("").contains("could not be attached"),
+        json!({ "sent": tg.sent(), "reply": drawn, "blob": blob.status }),
+    );
     // while its agent works on a message from Telegram (a slow tool call),
     // Telegram shows the bot typing, and no longer once its answer went
     let relay = ran(&deliver(Telegram::message(14, PAUL, "Paul", "tool please, slowly"), Some(HOOK))?);
@@ -1555,6 +2145,7 @@ fn telegram_checks(s: &mut Suite, api: &Api, c: &Doors, fetched: &dyn Fn(&Suite,
             && answer.is_some_and(|at| actions.iter().any(|a| a["after"] == at) && actions.iter().all(|a| a["action"] == "typing" && a["after"].as_u64().is_some_and(|n| n <= at as u64))),
         json!({ "relay": relay, "typing": typing, "answer": answer, "actions": actions, "sent": tg.sent() }),
     );
+    telegram_questions(s, api, c, &tg, &name, (&deliver, HOOK, PAUL), wake)?;
 
     // only its owner edits it: the agent, acting for its owner, sets none of
     // its secrets (it would know the webhook's and forge a delivery), writes
@@ -2128,7 +2719,7 @@ pub(super) fn cron_now(api: &Api, fragment: &str) -> Result<crate::api::Reply> {
     api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": fragment, "op": "cron-now" })))
 }
 
-fn now_ms() -> i64 {
+pub(super) fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
@@ -2165,7 +2756,7 @@ fn last_start_destroying(s: &Suite, api: &Api, owner: &crate::Keys, id: &str) ->
 
 /// The computer put to sleep, asked until it is (a turn's last record may
 /// wake it again): whether it slept, and its last view.
-fn put_to_sleep(s: &Suite, api: &Api, owner: &crate::Keys, id: &str) -> (bool, Value) {
+pub(super) fn put_to_sleep(s: &Suite, api: &Api, owner: &crate::Keys, id: &str) -> (bool, Value) {
     std::thread::sleep(QUEUE_DRAIN);
     let mut last = Value::Null;
     let slept = s.eventually(Duration::from_secs(90), || {
@@ -2666,7 +3257,7 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
         );
         let r = allow(&owner, Value::Null)?;
         s.ok("null gives it every provider its owner has again", r.status == 200 && r.body["agents"][0]["connections"].is_null(), &r);
-        for label in OWN_MOVE_CHECKS.iter().chain(SWAP_CHECKS).chain(MODEL_CHECKS).chain(OWN_SIGNIN_MOVED_CHECKS).chain(VAULT_CHECKS).chain(GRANT_CHECKS).chain(&QUOTE_CHECKS).chain(&["narrowed, it is refused a provider its owner has"]) {
+        for label in OWN_MOVE_CHECKS.iter().chain(SWAP_CHECKS).chain(MODEL_CHECKS).chain(OWN_SIGNIN_MOVED_CHECKS).chain(VAULT_CHECKS).chain(GRANT_CHECKS).chain(ASKER_CHECKS).chain(&QUOTE_CHECKS).chain(&["narrowed, it is refused a provider its owner has"]) {
             s.skip(label, "it needs the stub's fetch, and the fakes' accounts and providers behind the swap");
         }
     } else {
@@ -2709,6 +3300,7 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
         let r = allow(&owner, Value::Null)?;
         s.ok("null gives it every provider its owner has again", r.status == 200 && r.body["agents"][0]["connections"].is_null(), &r);
         replies_so_far += grant_checks(s, api, &swapping, &fetched)?;
+        replies_so_far += asker_checks(s, api, &swapping, &chat_name, wake)?;
     }
     // its uses from before the move, owed to its owner's ledger (M16)
     uses_checks(s, api, &owner, &id, &agent_name, &month)?;
@@ -2742,6 +3334,8 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
             // SimpleX's connector, on a door (run by name: its stack builds the door's image)
             let sx = super::simplex_door::Agent { owner: &owner, owner_id: &owner_id, computer: &id, agent: &agent_name, identity: &identity, wake };
             super::simplex_door::connector(s, api, &sx)?;
+            // and set up from Settings, its connector's (D3)
+            super::simplex_setup::from_settings(s, api, &sx)?;
         }
         replies_so_far += relay_checks(s, api, &owner, &fetched)?;
     } else {
@@ -2795,6 +3389,8 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
         !awake.is_empty() && awake.iter().all(|e| e["entry"]["row"]["usage"]["ms"].as_u64().is_some_and(|ms| ms > 0) && e["entry"]["charge"].as_i64().is_some_and(|c| c > 0)),
         json!(awake),
     );
+    // and what its saves keep in the bucket, counted a day on
+    stored_checks(s, api, &owner_id, &id, false)?;
     // a Vault secret bound while it sleeps, for its wake's guest (VAULT_AFTER_WAKE)
     let swapping = Swapping { owner: &owner, stranger: &stranger, id: &id, agent: &agent_name, identity: &identity, month: &month };
     let wake_secret = if fakes && scripted { Some(vault_while_asleep(api, &swapping)?) } else { None };
@@ -2863,9 +3459,9 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
     let maple_id = r.body["agents"].as_array().and_then(|a| a.iter().find(|x| x["fragment"] == maple_name.as_str())).and_then(|a| a["identity"].as_str()).unwrap_or("").to_string();
     s.ok("a second agent runs on the same computer", r.status == 200 && fragment_core::npub::is_identity(&maple_id) && maple_id != identity, &r);
     api.signed(&owner, "PUT", &format!("/api/f/{chat_name}/members/{maple_id}"), Some(&json!({ "role": "editor" })))?;
-    // the stub's bridge reads its agents again every minute (the Hermes lane
-    // proves the seconds of our Hermes image): a sleep and a wake follows the
-    // new one at once
+    // the stub's bridge reads its agents again every few seconds (an
+    // image's, every minute; the Hermes lane proves the seconds of our
+    // Hermes image): a sleep and a wake follows the new one at once
     api.signed(&owner, "POST", &format!("/api/computers/{id}/sleep"), Some(&json!({})))?;
     api.signed(&owner, "POST", &format!("/api/computers/{id}/wake"), Some(&json!({})))?;
     let maple_label = maple_name.split('.').next().unwrap_or("").to_string();
@@ -2898,8 +3494,47 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
         let question = asked.iter().any(|r| r["principal"] == identity.as_str() && r["body"]["to"][0] == maple_id.as_str() && r["body"]["return_to"] == chat_name.as_str());
         let echoed = agent_replies(&asked, &maple_id).len() == 1;
         s.ok(label, said.starts_with("asked ") && question && echoed && answered, json!({ "said": said, "pair": pair, "asked": asked.iter().map(|r| &r["body"]).collect::<Vec<_>>() }));
+
+        // only its owner's own ask is carried across a hand-off (FIN-615 PR
+        // 16a): asked by its owner, the lead's question carries their ask, and
+        // the second agent acts for them; asked by Ben, its question goes as
+        // Ben, who is no member of their chat with their owner: refused, and
+        // the second agent is handed none of his
+        let carry = s.named(api, &owner, "carry-app")?;
+        let c = s.create(api, &owner, &carry)?;
+        s.commit(&c, &[("applib/format.mjs", Some(FORMAT_MJS))]);
+        super::app::ship(s, &c, WHOAMI_APP, WHOAMI_JSON);
+        let r = api.signed(&owner, "PUT", &format!("/api/f/{carry}/members/{maple_id}"), Some(&json!({ "role": "editor" })))?;
+        anyhow::ensure!(r.status == 200, "the second agent in its owner's app: {r}");
+        let owner_id = api.identity(&owner)?;
+        let whoami = |id: &str| format!("fetch http://api.fragment.internal/api/f/{carry}/ops/whoami?for={owner_id} with {maple_name} in x-fragment-agent posting {{\"id\":\"{id}\",\"input\":{{}}}}");
+        let maples = || agent_replies(&records(api, &owner, &pair, "chat"), &maple_id).into_iter().filter_map(|r| r["body"]["text"].as_str().map(str::to_string)).collect::<Vec<_>>();
+        let before = maples().len();
+        let carried = fetched(s, 26, &format!("ask {maple_label} {}", whoami("carried-owner")))?;
+        replies_so_far += 2;
+        s.eventually(wake, || maples().len() > before);
+        let owners = maples().into_iter().skip(before).find(|t| t.contains("fetched")).unwrap_or_default();
+        let ben = api.person()?;
+        let ben_id = api.identity(&ben)?;
+        let r = api.share(&chat_name, &ben_id, "editor")?;
+        anyhow::ensure!(r.status == 200, "Ben in the chat: {r}");
+        let asked = api.signed(&ben, "POST", &format!("/api/f/{chat_name}/channels/chat"), Some(&json!({ "id": "carry-ben", "body": { "text": format!("ask {maple_label} {}", whoami("carried-ben")) } })))?;
+        let bens_turn = turn_of(&agent_name, &chat_name, "chat", asked.body["record"]["seq"].as_i64().unwrap_or(0));
+        let leads = || agent_replies(&records(api, &owner, &chat_name, "chat"), &identity).into_iter().find(|r| r["body"]["turn"] == bens_turn.as_str()).and_then(|r| r["body"]["text"].as_str().map(str::to_string));
+        s.eventually(wake, || leads().is_some());
+        replies_so_far += 1;
+        let bens = leads().unwrap_or_default();
+        let after = maples().len();
+        let _ = api.signed(&owner, "DELETE", &format!("/api/f/{chat_name}/members/{ben_id}"), None)?;
+        let fetched_as = |said: &str| serde_json::from_str::<Value>(said.split("fetched 200: ").nth(1).unwrap_or("")).map(|v| v["result"]["principal"].clone()).unwrap_or(Value::Null);
+        s.ok(
+            "only its owner's own ask is carried across a hand-off: asked by its owner, the second agent acts for them; asked by Ben, the lead's question goes as Ben, who is no member of their chat with their owner, and is refused, handing the second agent none of his",
+            carried.starts_with("asked ") && fetched_as(&owners) == json!(owner_id) && bens.starts_with("ask refused") && after == before + 1,
+            json!({ "owner": carried, "second's answer": owners, "ben": bens, "second's answers": after - before }),
+        );
     } else {
         s.skip(label, "it needs the stub's scripted runtime");
+        s.skip("only its owner's own ask is carried across a hand-off: asked by its owner, the second agent acts for them; asked by Ben, the lead's question goes as Ben, who is no member of their chat with their owner, and is refused, handing the second agent none of his", "it needs the stub's scripted runtime");
     }
 
     // a placeholder names its agent, not whoever sends it: the second
@@ -3542,6 +4177,84 @@ pub fn computer_room(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "view": gave_up, "saves": kept["saves"], "restored": kept["restored"] }),
     );
     let _ = lever_with(api, &lone, json!({ "op": "fail-restore", "save": 0 }));
+    Ok(())
+}
+
+const DAMAGE_CHECKS: [&str; 2] = [
+    "a start whose restore comes in damaged (the lever's damage-restores) asks again and comes up from that same save: never found unusable, no rollback, no strike",
+    "a save whose copy in R2 is really bad (the lever's damage-stored) is found unusable as before, and the start comes up from the save before it",
+];
+
+/// A computer's restores (FIN-784; cell/backups.mjs): bytes damaged on
+/// their way into its container, the right length with the wrong contents
+/// (FIN-775), are asked again, and a save is found unusable only once every
+/// try came damaged. Before this, the first damaged restore marked a whole
+/// save unusable, and went back to the save before.
+/// Each start is its owner's restart, which restores the newest good save,
+/// never a snapshot (a preview keeps one at each sleep), and each check
+/// says it restored from the save.
+pub fn computer_damage(s: &mut Suite, api: &Api) -> Result<()> {
+    if !s.section("computer-damage", &[crate::Need::Computers, crate::Need::Levers]) {
+        return Ok(());
+    }
+    let owner = api.person()?;
+    let (id, ok) = computer_saved(s, api, &owner, 1)?;
+    let within = if s.hosted() { HOSTED_WAKE } else { WAKE + WAKE };
+    let view = || api.signed(&owner, "GET", &format!("/api/computers/{id}"), None).map(|r| r.body).unwrap_or(Value::Null);
+    // the lines its nodes logged (a hosted run reads none)
+    let lines = |s: &Suite, what: &str| super::vault::logs(s).matches(what).count();
+    let generation = |v: &Value| v["generation"].as_u64().unwrap_or(0);
+    let from_save = |v: &Value, save: &Value| v["phase"] == "awake" && v["restored"]["from"] == "backup" && v["restored"]["save"] == save["id"];
+    // woken from save 1, then restarted with its home's restore damaged: its
+    // restart's save, restored from on its second try
+    let _ = api.signed(&owner, "POST", &format!("/api/computers/{id}/wake"), Some(&json!({})));
+    let up = s.eventually(within, || view()["phase"] == "awake");
+    let asked = lines(s, r#""restore":"asked again""#);
+    let damaging = lever_with(api, &id, json!({ "op": "damage-restores", "times": 1 }))?;
+    let (r, v, done) = restart_followed(s, api, &owner, &id, generation(&view()), within)?;
+    let kept = lever(api, &id, "saves")?.body;
+    // its damage was spent on the way (a lever's pull answers what the last left)
+    let spent = lever_with(api, &id, json!({ "op": "damage-restores", "times": 0 }))?.body;
+    s.ok(
+        DAMAGE_CHECKS[0],
+        ok && up
+            && damaging.status == 200
+            && spent["unspent"] == 0
+            && r.status == 200
+            && done
+            && kept["saves"][0]["number"] == 2
+            && from_save(&v, &kept["saves"][0])
+            && v["restored"]["rollback"] == false
+            && kept["failures"] == 0
+            && kept["saves"].as_array().is_some_and(|l| l.iter().all(|s| s["unusable"] == false))
+            && (s.hosted() || lines(s, r#""restore":"asked again""#) > asked),
+        json!({ "view": v, "saves": kept["saves"], "failures": kept["failures"], "damaging": damaging.body, "spent": spent }),
+    );
+    // put to sleep, its newest save's copy in R2 damaged, and restarted:
+    // asleep, it saves nothing more, so its start restores that save
+    let (slept, _) = put_to_sleep(s, api, &owner, &id);
+    let saved = lever(api, &id, "saves")?.body;
+    let newest = saved["saves"][0].clone();
+    let damaging = lever_with(api, &id, json!({ "op": "damage-stored", "save": newest["number"] }))?;
+    let (r, v, done) = restart_followed(s, api, &owner, &id, generation(&view()), within)?;
+    let kept = lever(api, &id, "saves")?.body;
+    // the save before it a start restores: the newest not found unusable
+    let before = kept["saves"].as_array().and_then(|l| l.iter().skip(1).find(|s| s["unusable"] == false)).cloned().unwrap_or(Value::Null);
+    s.ok(
+        DAMAGE_CHECKS[1],
+        slept
+            && damaging.status == 200
+            && r.status == 200
+            && done
+            && newest["number"] == 3
+            && before["number"] == 2
+            && from_save(&v, &before)
+            && v["restored"]["rollback"] == true
+            && kept["saves"][0]["id"] == newest["id"]
+            && kept["saves"][0]["unusable"] == true
+            && kept["failures"] == 0,
+        json!({ "view": v, "saves": kept["saves"], "failures": kept["failures"], "damaging": damaging.body }),
+    );
     Ok(())
 }
 

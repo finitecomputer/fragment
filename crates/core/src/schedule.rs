@@ -45,6 +45,13 @@ pub enum Refusal {
     /// scheduled record is the fragment's own, and only a door its agent's
     /// owner opened carries their words (docs/chat-records.md).
     Relays,
+    /// Its record answers a question (`answers`, `permit::answers`): a
+    /// scheduled record is the fragment's own, and only whom a question
+    /// asks answers it, in their own post.
+    Answers,
+    /// Whose ask it is (FIN-720) is no longer in the fragment: as if they
+    /// asked now, they could not post there.
+    AskerGone,
 }
 
 impl Refusal {
@@ -52,7 +59,7 @@ impl Refusal {
     pub fn code(&self) -> ErrorCode {
         match self {
             Refusal::RecordTooLarge(_) => ErrorCode::TooLarge,
-            Refusal::BelowPostRole { .. } | Refusal::Relays => ErrorCode::Forbidden,
+            Refusal::BelowPostRole { .. } | Refusal::Relays | Refusal::Answers | Refusal::AskerGone => ErrorCode::Forbidden,
             Refusal::Cron(_) | Refusal::TooOften(_) | Refusal::NoChannel(_) | Refusal::TakesNoPosts(_) | Refusal::FromMembers(_) => ErrorCode::InvalidRequest,
         }
     }
@@ -74,6 +81,8 @@ impl fmt::Display for Refusal {
             Refusal::FromMembers(c) => write!(f, "only its members of one kind post on channel {c}, and a scheduled record is the fragment's own"),
             Refusal::BelowPostRole { channel, post } => write!(f, "posting on channel {channel} needs the {} role, so scheduling a record there does too", post.as_str()),
             Refusal::Relays => write!(f, "a scheduled record is the fragment's own, and relays no one (`relayed`): an agent's owner's words come only through a door its owner opened"),
+            Refusal::Answers => write!(f, "a scheduled record is the fragment's own, and answers no question (`answers`): only whom a question asks answers it, in their own post"),
+            Refusal::AskerGone => write!(f, "whoever asked for this schedule is no longer in this fragment, so it fires no more for them"),
         }
     }
 }
@@ -115,10 +124,13 @@ pub fn check(add: &AddSchedule) -> Result<Checked, Refusal> {
 /// record at its add; a release before that kept some, and stored rows stay
 /// readable (docs/MODEL.md), so its fire is refused too.
 pub fn fires(record: &Value) -> Result<(), Refusal> {
-    match crate::door::relays(record) {
-        true => Err(Refusal::Relays),
-        false => Ok(()),
+    if crate::door::relays(record) {
+        return Err(Refusal::Relays);
     }
+    if crate::permit::answers(record).is_some() {
+        return Err(Refusal::Answers);
+    }
+    Ok(())
 }
 
 /// Whether a record may be scheduled on `channel` (its fragment's
@@ -151,6 +163,16 @@ pub fn admit_channel(channel: &str, decl: Option<&ChannelDecl>, builtin: bool, r
 pub fn shown(role: Role, read: Option<Role>) -> bool {
     role >= read.unwrap_or(Role::Owner)
 }
+
+/// Which kept schedule an add is the same as, its replay (FIN-720): the
+/// same cron, channel and record, asked by the same one. A schedule fires
+/// as its asker, so another's identical one is theirs, never this one: a
+/// replacement after its maker left fires. One kept before askers (Fragment
+/// step 15, `asker` NULL) is its maker's (`created_by`): found by its maker
+/// acting as themselves or for their owner, never on someone else's ask
+/// (which binds no maker, ""). `record_schedules`' WHERE clause; binds
+/// cron, channel, record, asker, maker.
+pub const SAME_SCHEDULE: &str = "cron = ? AND channel = ? AND body = ? AND (asker = ? OR (asker IS NULL AND created_by = ?))";
 
 /// The key a fire appends under: the schedule and the minute it was due,
 /// so an alarm that fires it again (a retry, a pass cut short) appends
@@ -325,6 +347,14 @@ mod tests {
         }
         assert_eq!(Refusal::Relays.code(), ErrorCode::Forbidden);
         assert!(Refusal::Relays.to_string().contains("relays no one"), "{}", Refusal::Relays);
+        // nor answers a question (permit.rs `may_answer`): refused at its
+        // add, and a stored one at its fire, which moves on, never failing
+        // the pass; an `answers` naming no seq is its record's own field
+        for record in [json!({ "kind": "prompt_response", "option": "yes", "answers": { "channel": "work", "seq": 1 } }), json!({ "answers": { "seq": "1" } })] {
+            assert_eq!(check(&add("0 * * * *", record.clone())), Err(Refusal::Answers), "{record}");
+            assert_eq!(fires(&record), Err(Refusal::Answers), "stored: {record}");
+        }
+        assert_eq!((Refusal::Answers.code(), fires(&json!({ "answers": ["a"] }))), (ErrorCode::Forbidden, Ok(())));
         let passing = [
             json!({ "kind": "routine", "text": "check the shelf", "chat": "none" }),
             json!({ "source": "schedule", "payload": "water the plants" }),

@@ -61,7 +61,8 @@
 //! - **Metering.** Awake time, in intervals that never overlap, every
 //!   `METER_EVERY_MS` while awake and at sleep: only time it was shown up
 //!   (`ALARM_LATE_MS`), and no row longer than `AWAKE_ROW_MAX_MS` charged
-//!   (`awake_batch`).
+//!   (`awake_batch`). And what it keeps in the platform's bucket, its
+//!   saves and its disk, once a day (`Stored`).
 //!
 //! And, beside it, what the DO knows of its saves (`Saves`): the newest
 //! `SAVES_KEPT` saves of `/data`, the snapshot that caches the current one,
@@ -77,26 +78,30 @@ pub mod start_line;
 
 mod awake;
 mod disk;
+pub mod fpac;
 mod held;
 mod images;
 mod lifecycle;
 mod limits;
 mod notices;
+pub mod origin;
 mod saves;
+mod stored;
 #[cfg(test)]
 mod testing;
 mod which;
 
 pub use awake::awake_batch;
-pub use disk::{disk_clear, disk_filling, delete_read, disk_of_df, fits_any_image, disk_of_sizes, DELETE_REFUSED, reads_disk_after, restore_floor, restore_found_no_room, restore_writes, room, sizes_of, sizes_read, storage_kinds, ComputerDisk, DISK_READ, IMAGE_DISK_MAX, RESTORE_FLOOR_MAX, RESTORE_SLACK_PCT, ROOM_CLEAR_MIN, ROOM_TOLD_MAX, SIZES_DEPTH, SIZES_LISTED_BY_S, SIZES_FILES_MAX, SIZES_FILE_MIN_KIB, SIZES_FOLDERS_MAX, SIZES_PATHS_MAX_BYTES, SIZES_READ_MAX_BYTES, SIZE_LINE_MAX_BYTES, SIZE_PATH_MAX_BYTES};
+pub use disk::{disk_clear, disk_filling, delete_read, disk_of_df, disk_of_df_on_disk, fits_any_image, sizes_current, disk_of_sizes, DELETE_REFUSED, read_on_disk, reads_disk_after, restore_floor, restore_found_no_room, restore_writes, room, sizes_of, sizes_read, storage_kinds, ComputerDisk, DISK_READ, DISK_READ_ON_DISK, DISK_SLEEP_ARGV, IMAGE_DISK_MAX, RESTORE_FLOOR_MAX, RESTORE_SLACK_PCT, ROOM_CLEAR_MIN, ROOM_TOLD_MAX, SIZES_DEPTH, SIZES_LISTED_BY_S, SIZES_FILES_MAX, SIZES_FILE_MIN_KIB, SIZES_FOLDERS_MAX, SIZES_PATHS_MAX_BYTES, SIZES_READ_MAX_BYTES, SIZE_LINE_MAX_BYTES, SIZE_PATH_MAX_BYTES};
 pub use held::{left_out, unheld, work_left_out, HELD_ANSWER_MAX_BYTES, LEFT_OUT_MAX, LEFT_OUT_PATTERN_MAX_BYTES, SAVED_DIRS, UNHELD_MAX_BYTES};
 pub use images::{does_simplex, image_running, valid_version, version_now, version_of, version_running, Images, VERSION_HEX};
 pub use lifecycle::{alive, unplanned_start, Action, Alive, Ended, Event, Failing, Lifecycle, Phase, Retry, Rules, SaveNote, Saving, Socket, Step, Unsaved, Wake};
 pub use limits::{
-    ALARM_LATE_MS, ALIVE_MS, AWAKE_ROW_MAX_MS, FAILED_WHY_MAX_BYTES, HOLD_DEADLINE_MS, HOLD_WAIT_MS, IDLE_MS, KEEPALIVES_LOST_MAX, METER_EVERY_MS, RETRY_PAUSE_MS, SAVES_KEPT, SAVE_DEADLINE_MS, SAVE_EVERY_MS, SAVE_RETRY_MS,
-    SAVE_SETTLE_MS, SET_ASIDE_KEPT_MS, SET_ASIDE_MAX, SLEEP_DEADLINE_MS, STARTS_FAILED_MAX, STARTS_OWED_MAX, START_DEADLINE_MS, STOP_LOOK_MS, TAB_USED_EVERY_MS, UNSAVED_MAX_MS_DEFAULT, UNSAVED_NOTICE_FAILURES,
+    ALARM_LATE_MS, ALIVE_MS, AWAKE_ROW_MAX_MS, DISK_ALIVE_MS, DISK_DRAIN_MS, DISK_EXIT_WAIT_MS, FAILED_WHY_MAX_BYTES, HOLD_DEADLINE_MS, HOLD_WAIT_MS, IDLE_MS, KEEPALIVES_LOST_MAX, METER_EVERY_MS, RETRY_PAUSE_MS, SAVES_KEPT, SAVE_DEADLINE_MS, SAVE_EVERY_MS, SAVE_RETRY_MS,
+    SAVE_SETTLE_MS, SET_ASIDE_KEPT_MS, SET_ASIDE_MAX, SLEEP_DEADLINE_MS, STARTS_FAILED_MAX, STORED_EVERY_MS, STORED_LIST_MS, STORED_PASS_MS, STARTS_OWED_MAX, START_DEADLINE_MS, STOP_LOOK_MS, TAB_USED_EVERY_MS, UNSAVED_MAX_MS_DEFAULT, UNSAVED_NOTICE_FAILURES,
     WONT_WAKE_RETRY_MS,
 };
 pub use notices::{notices, support_url_ok, SUPPORT_URL_MAX_BYTES};
+pub use stored::Stored;
 pub use saves::{Plan, Running, Save, Saves, Snapshot, Starting, NotChosen, VaultAsked, WentBack, FORGETTING_MAX, SAVE_RECORDS_MAX};
 pub use which::default_computer_of;
