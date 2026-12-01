@@ -38,6 +38,8 @@ mod across;
 mod ai;
 mod address;
 mod alone;
+mod asks;
+mod owner_ask;
 mod assets;
 mod auth;
 mod billing;
@@ -91,6 +93,7 @@ mod runs_on;
 mod serve;
 mod share;
 mod shell;
+mod simplex_move;
 mod stripe;
 mod subscriptions;
 mod updating;
@@ -342,6 +345,13 @@ pub(crate) fn acting_for(url: &Url) -> CellResult<Option<String>> {
     }
 }
 
+/// Whether a request names whom it acts for, by `for` or by a mandate (its
+/// proof: `fragment_core::mandate`): what a route that takes neither
+/// refuses (400, `FOR_HONORED`), so neither is ever silently dropped.
+pub(crate) fn names_for(req: &Request, url: &Url) -> CellResult<bool> {
+    Ok(acting_for(url)?.is_some() || req.headers().get(fragment_core::mandate::HEADER)?.is_some())
+}
+
 /// Where `for` is honored (`signer_for`: docs/api.md, Principals and
 /// access), as a refusal elsewhere says it.
 pub(crate) const FOR_HONORED: &str = "`for` is honored on a fragment's routes (/api/f/…), a search across fragments (POST /api/search), /api/fragments, the model routes (/api/models/…) and a move's copy (POST /api/migrations/stages/…/copy) only";
@@ -350,7 +360,7 @@ pub(crate) const FOR_HONORED: &str = "`for` is honored on a fragment's routes (/
 /// the router read. It acts as itself: a `for` is refused here
 /// (`FOR_HONORED`), and the routes that honor one call `signer_for`.
 pub(crate) async fn signer(env: &Env, req: &Request, url: &Url, body: &[u8]) -> CellResult<Signed> {
-    let who = signer_of(env, req, url, Payload::Read(body)).await?;
+    let who = signer_of(env, req, url, Payload::Read(body), Mandates::Refused).await?;
     if who.acting_for.is_some() {
         return Err(CellError::invalid(FOR_HONORED));
     }
@@ -360,24 +370,52 @@ pub(crate) async fn signer(env: &Env, req: &Request, url: &Url, body: &[u8]) -> 
 /// `signer`, honoring `for`: an agent's request acts for the identity it
 /// names, capped (the fragment decides: `fragment_core::permit`).
 pub(crate) async fn signer_for(env: &Env, req: &Request, url: &Url, body: &[u8]) -> CellResult<Signed> {
-    signer_of(env, req, url, Payload::Read(body)).await
+    signer_of(env, req, url, Payload::Read(body), Mandates::Honored).await
+}
+
+/// Whether a route takes whom an agent acts for (`for`, or a mandate: its
+/// proof, docs/api.md "Who asked: mandates"): where `for` is honored
+/// (`FOR_HONORED`), and nowhere else, where a mandate is 400 as `for` is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mandates {
+    Honored,
+    Refused,
 }
 
 /// The signer for any payload: a body the router read, or one it streams
 /// through unread (a blob, whose URL names its hash). `for` is inside the
 /// signed URL, and only an agent may name it, and only its own owner
-/// (`permit::may_act_for`): a person acts as themselves.
-async fn signer_of(env: &Env, req: &Request, url: &Url, payload: Payload<'_>) -> CellResult<Signed> {
+/// (`permit::may_act_for`): a person acts as themselves. A mandate
+/// (`fragment_core::mandate`) names whom an agent acts for with proof that
+/// their own words asked it: its owner, or anyone else, who then acts as
+/// themselves through it. It is checked here, beside the signature, with no
+/// call but the signer's own lookup.
+async fn signer_of(env: &Env, req: &Request, url: &Url, payload: Payload<'_>, mandates: Mandates) -> CellResult<Signed> {
     let acting_for = acting_for(url)?;
+    let mandate = req.headers().get(fragment_core::mandate::HEADER)?;
+    match (&mandate, mandates, &acting_for) {
+        (None, ..) => {}
+        (Some(_), Mandates::Refused, _) => return Err(CellError::invalid(FOR_HONORED)),
+        (Some(_), Mandates::Honored, Some(_)) => return Err(CellError::invalid("a request names whom it acts for once: by `for`, or by a mandate")),
+        (Some(_), Mandates::Honored, None) => {}
+    }
     let (identity, key) = match caller(env, req, url, payload)? {
         Caller::Key(key) => (ask_registry(env, &calls::Resolve { key: key.clone() }).await?, Some(key)),
         // the shell's: a person, signed in on the platform
         Caller::Session(token) => (ask_registry(env, &calls::Session { token, fragment: None, frame: false }).await?.identity, None),
     };
-    if let Some(named) = &acting_for {
-        permit::may_act_for(identity.kind, identity.owner.as_deref(), named).map_err(|r| CellError::new(ErrorCode::Forbidden, r.message()))?;
+    let refused = |why: &str| CellError::new(ErrorCode::Forbidden, why.to_string());
+    let Some(text) = mandate else {
+        if let Some(named) = &acting_for {
+            permit::may_act_for(identity.kind, identity.owner.as_deref(), named).map_err(|r| refused(r.message()))?;
+        }
+        return Ok(Signed { identity, key, acting_for, mandated: false, mandate: None });
+    };
+    let m = fragment_core::mandate::open(&keys::mandate_keys(env).await?, &text, js::now_ms()).map_err(|r| refused(r.message()))?;
+    if identity.kind != IdentityKind::Agent || m.agent != identity.id {
+        return Err(refused("a mandate is carried only by the agent it names"));
     }
-    Ok(Signed { identity, key, acting_for })
+    Ok(Signed { identity, key, acting_for: Some(m.asker), mandated: true, mandate: Some(text) })
 }
 
 /// Who is asking a site request, unresolved: a signature names its key
@@ -424,7 +462,7 @@ fn own_page_socket(req: &Request, cfg: &Config, url: &Url, name: &str) -> CellRe
 ///
 /// - the fragment's own page (`same-origin`): all of them;
 /// - a top-level navigation (GET or HEAD, from anywhere): the origin's own
-///   (`fragment_site`, `fragview`, `fragment_anon`), as Lax means them;
+///   (`fragment_site`, `fragview`, `fragment_anon`, each `__Host-` over https), as Lax means them;
 /// - a frame's navigation (an `iframe`, or an `object` or `embed`, which
 ///   show a page too): the frame cookie (`/auth/frame`'s), and the answer
 ///   shows only in the page that framed it (`bound`);
@@ -680,7 +718,7 @@ async fn reachable(env: &Env, agent: &Signed, asker: &str) -> CellResult<Fragmen
             // archiving and their dock) stays theirs, as do the listed
             // records their role reads: the agent's capped role may read less
             let owned = f.role == Role::Owner;
-            permit::listed_role(Some(f.role), cap).map(|role| ListedFragment { role, sharing: None, preview: None, preview_at: None, unread: 0, archived: false, dock: true, pinned: false, owned, listed: vec![], ..f })
+            permit::listed_role(Some(f.role), cap).map(|role| ListedFragment { role, sharing: None, preview: None, preview_at: None, unread: 0, archived: false, dock: true, pinned: false, microphone: false, only_you: false, owned, listed: vec![], ..f })
         })
         .collect();
     Ok(FragmentList { fragments, limits: Some(Config::from_env(env).uploads_for(agent.identity.kind)) })
@@ -834,7 +872,7 @@ async fn ledger_route(mut req: Request, env: &Env, cfg: &Config, url: &Url, rest
 /// asks (`calls::By`): one round trip a call, and a key revoked a moment
 /// before cannot act.
 async fn identities(mut req: Request, env: &Env, ctx: &Context, url: &Url, rest: &[&str]) -> CellResult<Response> {
-    if acting_for(url)?.is_some() {
+    if names_for(&req, url)? {
         return Err(CellError::invalid(FOR_HONORED));
     }
     let body = read_body(&mut req, limits::BODY_MAX_BYTES).await?;
@@ -942,13 +980,13 @@ const INBOX_HEADERS_MAX: usize = 100;
 
 /// A request for a fragment's supervisor: what the router decided, and
 /// where it goes inside.
-struct Forward {
-    routed: Routed,
+pub(crate) struct Forward {
+    pub(crate) routed: Routed,
     /// The inner path; the query string travels only in `routed.url`.
-    inner: String,
+    pub(crate) inner: String,
     /// Headers this route passes on purpose (the inbox's token, hop count,
     /// and the headers an inbox may read its secret from).
-    extra: Vec<(String, String)>,
+    pub(crate) extra: Vec<(String, String)>,
 }
 
 /// A blob upload declares its length, at most `most`: past that it is
@@ -965,12 +1003,12 @@ fn blob_length(req: &Request, most: u64) -> CellResult<()> {
 }
 
 /// Bytes the router read, as a body to forward.
-fn bytes_body(body: Vec<u8>) -> Option<worker::wasm_bindgen::JsValue> {
+pub(crate) fn bytes_body(body: Vec<u8>) -> Option<worker::wasm_bindgen::JsValue> {
     (!body.is_empty()).then(|| worker::js_sys::Uint8Array::from(body.as_slice()).into())
 }
 
 /// Hands a request to the fragment's supervisor.
-async fn forward(env: &Env, req: &Request, body: Option<worker::wasm_bindgen::JsValue>, f: Forward) -> CellResult<Response> {
+pub(crate) async fn forward(env: &Env, req: &Request, body: Option<worker::wasm_bindgen::JsValue>, f: Forward) -> CellResult<Response> {
     let headers = Headers::new();
     let cookies = fetched(req)?.site;
     for k in PASSED_HEADERS {
@@ -1112,6 +1150,11 @@ async fn site(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: &str, 
         Some(sha) => Payload::Streamed { sha256_hex: sha },
         None => Payload::Read(&body),
     };
+    // a site takes no one's word but its signer's: a mandate here is
+    // refused, never dropped (`FOR_HONORED`)
+    if req.headers().get(fragment_core::mandate::HEADER)?.is_some() {
+        return Err(CellError::invalid(FOR_HONORED));
+    }
     let mut credential = site_credential(&req, url, payload, fetched)?;
     // a frame's page shows only in the page its session was made for (and
     // in its own frames there): that session is asked for here, for the
@@ -1321,8 +1364,11 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
             let body = read_body(&mut req, limits::BODY_MAX_BYTES).await?;
             let create: CreateFragment = serde_json::from_slice(&body).map_err(|e| CellError::invalid(format!("body: {e}")))?;
             let principal = signer_for(env, &req, &url, &body).await?;
-            // what an agent makes is its owner's: `for` names no one else (`signer_of`)
-            assert!(principal.acting_for.is_none() || principal.acting_for == principal.owner, "an agent acts only for its own owner");
+            // what an agent makes is its owner's: `for` names no one else
+            // (`signer_of`), and someone else's ask makes nothing
+            if principal.other_asker().is_some() {
+                return Err(CellError::new(ErrorCode::Forbidden, "an agent makes fragments only for its owner, never for someone else who asked it"));
+            }
             create_fragment(env, cfg, &url, create, principal).await
         }
         (Method::Get, ["api", "fragments", "watch"]) => watch_list(&req, env, cfg, &url).await,
@@ -1366,6 +1412,16 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
             let name = named_fragment(name)?;
             principal::ask(env, &who.identity.id, &SetOwn { fragment: name.clone(), own: Own::Dock, on: set.dock }).await?;
             json_answer(&fragment_proto::Docked { name, dock: set.dock })
+        }
+        // whether the signer lets a fragment's page use their microphone
+        // (principal.rs): their own yes, the shell's to ask (one ask)
+        (Method::Put, ["api", "fragments", name, "microphone"]) => {
+            let body = read_body(&mut req, OWN_VIEW_BODY_MAX_BYTES).await?;
+            let set: fragment_proto::SetMicrophone = serde_json::from_slice(&body).map_err(|e| CellError::invalid(format!("body: {e}")))?;
+            let who = signer(env, &req, &url, &body).await?;
+            let name = named_fragment(name)?;
+            principal::ask(env, &who.identity.id, &SetOwn { fragment: name.clone(), own: Own::Microphone, on: set.microphone }).await?;
+            json_answer(&fragment_proto::Microphone { name, microphone: set.microphone })
         }
         // whether the signer pinned a fragment of theirs (principal.rs):
         // their own view again, as archiving is
@@ -1476,7 +1532,7 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
         // fragment checks the hash as they arrive. A payload tag may name
         // that hash too (older CLIs sign one), or be absent.
         (Method::Put, ["api", "f", name, "blobs", sha]) => {
-            let principal = signer_of(env, &req, &url, Payload::Streamed { sha256_hex: sha }).await?;
+            let principal = signer_of(env, &req, &url, Payload::Streamed { sha256_hex: sha }, Mandates::Honored).await?;
             blob_length(&req, cfg.uploads_for(principal.identity.kind).upload_max_bytes)?;
             let name = named_fragment(name)?;
             let body = req.inner().body().map(worker::wasm_bindgen::JsValue::from);
@@ -1499,7 +1555,7 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
             // the inbox takes its token instead of a signature
             let mut extra = vec![];
             let principal = match inner.as_str() {
-                "/api/inbox" => {
+                "/api/inbox" | "/api/inbox/quiet" => {
                     for k in ["x-fragment-inbox-token", jobs::HOPS_HEADER] {
                         if let Some(v) = req.headers().get(k)? {
                             extra.push((k.to_string(), v));

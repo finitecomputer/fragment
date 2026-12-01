@@ -384,6 +384,15 @@ impl RegistryCell {
         }
     }
 
+    /// The operator who began the wipe of `identity`.
+    fn wiped_by(&self, identity: &str) -> CellResult<String> {
+        #[derive(Deserialize)]
+        struct By {
+            by: String,
+        }
+        Ok(self.row::<By>("SELECT by FROM wipes WHERE identity = ?", vec![identity.into()])?.ok_or_else(|| CellError::host("a wipe's row went missing"))?.by)
+    }
+
     /// Every row that names the person `identity` or an agent of theirs, in
     /// one turn (no await): what is left of them here is their wipe's row.
     fn wipe_rows(&self, identity: &str) -> CellResult<()> {
@@ -395,12 +404,7 @@ impl RegistryCell {
         )?;
         self.end_access(identity)?;
         // out of every org's content at once, by the operator who wiped them
-        #[derive(Deserialize)]
-        struct By {
-            by: String,
-        }
-        let by = self.row::<By>("SELECT by FROM wipes WHERE identity = ?", vec![identity.into()])?.ok_or_else(|| CellError::host("a wipe's row went missing"))?;
-        self.content_wiped(identity, &by.by)?;
+        self.content_wiped(identity, &self.wiped_by(identity)?)?;
         // test fleets: fail this step here, its orgs' content written, so a
         // run again shows it changes nothing twice (`TestHook::FailWipeRows`)
         if self.fail_wipe_rows.get() > 0 {
@@ -499,6 +503,7 @@ impl RegistryCell {
     /// pushed; offers withdrawn), each org's cancel (when it ends, or their
     /// card pays for it) or seats' count is queued, and each is recorded.
     fn settle_orgs(&self, person: &str) -> CellResult<Vec<OrgFound>> {
+        super::seat_log::by(super::seat_log::By::Staff, &self.wiped_by(person)?)?;
         let found = self.orgs_found(person)?;
         let mine = self.member_of(person)?;
         for f in &found {
@@ -509,13 +514,13 @@ impl RegistryCell {
                     "SELECT person FROM org_members WHERE org = ? AND person IS NOT NULL AND person != ? AND seat IS NOT NULL",
                     vec![f.org.as_str().into(), person.into()],
                 )?;
-                self.exec("DELETE FROM org_members WHERE org = ?", vec![f.org.as_str().into()])?;
+                self.seat_exec(&f.org, "DELETE FROM org_members WHERE org = ?", vec![f.org.as_str().into()])?;
                 // bounded: an org holds at most SEATS_PER_ORG_MAX seats
                 for h in held {
                     self.queue_sync(&h.person)?;
                 }
             } else if theirs {
-                self.exec("DELETE FROM org_members WHERE person = ?", vec![person.into()])?;
+                self.seat_exec(&f.org, "DELETE FROM org_members WHERE person = ?", vec![person.into()])?;
             }
             if f.cancels {
                 let sub = self.org_sub(&f.org)?.and_then(|s| s.subscription).ok_or_else(|| CellError::host(format!("{} cancels a subscription it lacks", f.org)))?;
@@ -552,7 +557,7 @@ impl RegistryCell {
         }
         let recorded = |me: &Self| me.rows::<WipedOrgRow>("SELECT org, ended, canceled, lapsed FROM wiped_orgs WHERE identity = ? ORDER BY org", vec![id.into()]);
         let now = match recorded(self)?.is_empty() {
-            true => self.settle_orgs(id)?,
+            true => self.seats_changed(|| self.settle_orgs(id))?,
             false => vec![],
         };
         let orgs = recorded(self)?;
