@@ -67,7 +67,12 @@ cell applies it at every edge where a refusal leaves for someone outside
 - a computer's egress (`ComputerEgress::handle`, its guest's own door,
   which is not `fetch`): the computer object's refusal on
   `/api/computer/keepalive` is said as at any edge, and no answer leaves
-  there with the mark.
+  there with the mark;
+- where a refusal leaves by no request's edge (`CellError::public_message`,
+  with a reference of its own): a job's step the Workflow retries, whose
+  message the job's code reads once its retries run out (`jobs.rs`), and a
+  live socket's refusal, as an error frame or a close frame's reason
+  (`live.rs`).
 
 The edge tells the platform's refusal from an app's answer by a mark:
 every refusal one of the platform's objects answers carries
