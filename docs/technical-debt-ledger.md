@@ -1091,8 +1091,9 @@ unfinished design, not debt.
   and, from its other PRs, the page `/move`, the welcome's slot, the
   notices owner, the sign-in call (`signin.rs`), `Source::Stage` and
   `fragment stage` in the CLI, the `finite-computer` layout and profile
-  of the `import-agent-home` skill, and the vault's `nostr_nsec`
-  purpose. finite-mono carries `finite-mover`, `finite-mover-host`,
+  of the `import-agent-home` skill, the vault's `nostr_nsec`
+  purpose, and the egress's hold on a stage read (`HEARD`, FIN-868).
+  finite-mono carries `finite-mover`, `finite-mover-host`,
   their keys, its database role, Core's `moved` column and two CLI
   subcommands.
 - **Risk:** Wasm while it lives; one more global object asked by

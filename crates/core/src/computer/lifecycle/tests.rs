@@ -459,6 +459,48 @@ fn always_on_never_sleeps_nor_meters() {
     }
 }
 
+/// Goal (FIN-868): a move's import reading its stage after its agent's
+/// turn ended (its copy runs on the platform, so nothing else says so)
+/// holds its computer as a port tab's use does: awake, `IDLE_MS` from each
+/// read; once the reads stop, it sleeps as before. Invalid: a read heard
+/// as its owner put it to sleep, or once asleep, starts nothing and
+/// cancels nothing (Codex: a wake there would boot it again). Method: the
+/// reads, then the alarms as the DO fires them.
+#[test]
+fn an_imports_reads_hold_it_awake_while_it_runs() {
+    const MIN: i64 = 60_000;
+    let mut l = Lifecycle::new();
+    let g = started(&mut l, T);
+    l.apply(Event::Opened { socket: Socket::Keepalive }, T + 4_000);
+    l.apply(Event::Closed { socket: Socket::Keepalive }, T + MIN);
+    // the copy reads on, a minute apart: held past its idle wait
+    let mut at = T + 2 * MIN;
+    while at <= T + 3 * 60 * MIN {
+        let (_, slept) = run_alarms(&mut l, at - 1);
+        assert_eq!(slept, None, "held while it reads (at {})", at - T);
+        assert!(l.apply(Event::Worked, at).actions.is_empty());
+        at += MIN;
+    }
+    // the reads stop: asleep IDLE_MS after the last
+    let last = at - MIN;
+    let (_, slept) = run_alarms(&mut l, last + IDLE_MS + MIN);
+    assert_eq!(slept, Some(last + IDLE_MS), "asleep once its reads stopped");
+    // a read heard as it goes to sleep, or asleep, holds and starts nothing
+    let held = l.held_until_ms();
+    let s = l.apply(Event::Worked, last + IDLE_MS + 1_000);
+    assert!(s.actions.is_empty() && l.held_until_ms() == held && matches!(l.phase, Phase::Sleeping { .. }), "{s:?}");
+    l.apply(Event::Asleep { generation: g }, last + IDLE_MS + 6_000);
+    let s = l.apply(Event::Worked, last + IDLE_MS + 7_000);
+    assert!(s.actions.is_empty() && l.phase == Phase::ASLEEP && !l.wanted(last + IDLE_MS + 8_000), "asleep, a read starts nothing: {s:?}");
+    // its owner's sleep: a read then cancels nothing, and owes no start
+    let mut l = Lifecycle::new();
+    let g = started(&mut l, T);
+    l.apply(Event::Sleep, T + MIN);
+    l.apply(Event::Worked, T + MIN + 1_000);
+    let s = l.apply(Event::Asleep { generation: g }, T + MIN + 6_000);
+    assert!(!s.actions.iter().any(|a| matches!(a, Action::Start { .. })) && l.phase == Phase::ASLEEP, "its owner's sleep stands: {s:?}");
+}
+
 /// Goal: the state survives a restart of its Durable Object (it is kept
 /// whole as JSON) and answers the same after.
 #[test]

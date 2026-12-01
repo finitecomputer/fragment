@@ -117,6 +117,49 @@ pub fn orgs(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("a comp for an email no one signs in with is offered it, in a new org of one", r.status == 200 && r.body["seat"]["person"].is_null() && r.body["seat"]["admin"] == true, &r);
     let replay = comp(json!({ "email": bob_email, "kind": "seat_always_on" }))?;
     s.ok("and again is the same offer", replay.status == 200 && replay.body["created"] == false && replay.body["seat"]["id"] == bob_seat.as_str(), &replay);
+    // someone else comped into the org a comp made for an email no one
+    // signs in with yet: that comp again is still its own offer, no
+    // second org
+    let founder = email("founder");
+    let first = comp(json!({ "email": founder, "kind": "seat" }))?;
+    let founded = first.body["org"]["id"].as_str().unwrap_or("").to_string();
+    let mate = comp(json!({ "email": email("founder-mate"), "kind": "seat", "org": founded }))?;
+    let again = comp(json!({ "email": founder, "kind": "seat" }))?;
+    s.ok(
+        "with someone else comped into that org since, the same comp again is still the same offer in it, not a second org",
+        first.status == 200 && mate.status == 200 && mate.body["org"]["id"] == founded.as_str()
+            && again.status == 200 && again.body["created"] == false && again.body["seat"]["id"] == first.body["seat"]["id"] && again.body["org"]["id"] == founded.as_str(),
+        json!([first.body, mate.body, again.body]),
+    );
+    // a comp that names no org never takes an admin's place offered in an
+    // org made for someone else, even once that offer is its oldest row
+    // (its maker stepped down and left): it makes their own
+    let ann = api.person()?;
+    let made = comp(json!({ "email": Api::email_of(&ann), "kind": "seat" }))?;
+    let anns_org = made.body["org"]["id"].as_str().unwrap_or("").to_string();
+    // paid by invoice: its admins offer places and comped seats
+    let marked = api.signed(&operator, "PUT", &format!("/api/admin/orgs/{anns_org}/invoiced"), Some(&json!({ "id": format!("inv-{}", &Keys::generate().pubkey_hex()[..12]), "invoiced": true })))?;
+    let ben_email = email("ben");
+    let place = api.signed(&ann, "POST", "/api/org/admins", Some(&json!({ "email": ben_email })))?;
+    let seated = comp(json!({ "email": ben_email, "kind": "seat", "org": anns_org }))?;
+    let ben_offer = seated.body["seat"]["id"].as_str().unwrap_or("").to_string();
+    let cat = api.person()?;
+    let cats = api.signed(&ann, "POST", "/api/org/admins", Some(&json!({ "email": Api::email_of(&cat) })))?;
+    let took = api.signed(&cat, "POST", &format!("/api/seat/offers/{}/accept", cats.body["admin"]["id"].as_str().unwrap_or("")), Some(&json!({})))?;
+    let stepped = api.signed(&ann, "DELETE", &format!("/api/org/admins/{}", made.body["seat"]["id"].as_str().unwrap_or("")), None)?;
+    let left = api.signed(&ann, "POST", "/api/seat/leave", Some(&json!({})))?;
+    let setup = made.status == 200 && marked.status == 200 && place.status == 200 && seated.status == 200 && seated.body["seat"]["admin"] == true && took.status == 200 && stepped.status == 200 && left.status == 200;
+    let ben = Keys::generate();
+    let ben_session = api.sign_in(&ben_email)?;
+    api.approve(&ben_session, &ben)?;
+    let own = comp(json!({ "email": ben_email, "kind": "seat" }))?;
+    let bens = api.signed(&ben, "GET", "/api/seat", None)?;
+    s.ok(
+        "an admin's place and comped seat offered in another's org, now its oldest row, is not taken by a comp that names no org: they get an org of their own, the offer still waiting",
+        setup && own.status == 200 && own.body["created"] == true && own.body["org"]["id"].is_string() && own.body["org"]["id"] != anns_org.as_str()
+            && bens.body["org"]["id"] == own.body["org"]["id"] && bens.body["offered"].as_array().is_some_and(|o| o.iter().any(|o| o["id"] == ben_offer.as_str())),
+        json!({ "setup": [made.body, marked.body, place.body, seated.body, took.body, stepped.body, left.body], "own": own.body, "seat": bens.body }),
+    );
     if !s.hosted() {
         let sent = s.mail.sent_to(&bob_email);
         s.ok("the email is mailed where to sign in to accept it", r.body["mailed"] == true && sent.len() == 1 && sent[0].text.contains("Sign in with this email address to accept it"), format!("{sent:?}"));
