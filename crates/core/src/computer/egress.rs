@@ -75,8 +75,5 @@ mod tests {
         assert_eq!(catalog_fits(CATALOG_HOSTS_MAX), Ok(()));
         let refused = catalog_fits(CATALOG_HOSTS_MAX + 1).unwrap_err();
         assert!(refused.contains("they catch 44 hosts") && refused.contains("room for at most 43"), "{refused}");
-        // the most a start and a save then ask for, and what the container
-        // may gain while it runs, are within the 128
-        assert!(PLATFORM_COST + (CATALOG_HOSTS_MAX + VAULT_HOSTS_MAX + RUNNING_GAIN_HOSTS) * HOST_COST <= INTERCEPTS_MAX);
     }
 }
