@@ -420,7 +420,8 @@ pub fn jobs(s: &mut Suite, api: &Api) -> Result<()> {
     let (leery, _) = jobs_fragment(s, api, &owner, "jobsleery", |_| {})?;
     let r = api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": leery, "op": "forget-repo" })))?;
     s.ok("(a test hook loses a fragment's repository from its facts)", r.status == 200, &r);
-    let r = api.op(&owner, &leery, "leery", "l1", json!({ "path": "whoami.txt" }))?;
+    // (a file it has: a path with none is answered before its repository is asked)
+    let r = api.op(&owner, &leery, "leery", "l1", json!({ "path": "app.mjs" }))?;
     let caught = settle(api, &owner, &leery, started(&r), &["succeeded", "held"], Duration::from_secs(90));
     s.ok(
         "a step the platform keeps failing runs out of retries, and the job reads a sentence and a reference, not its storage's words",
