@@ -540,14 +540,15 @@ pub const AGENT_ROLE_MAX: Role = Role::Editor;
 // authority shares, and only where `agent_shares` lends it
 const _: () = assert!((AGENT_ROLE_MAX as u8) < (Role::Owner as u8));
 
-/// What an agent's owner is told of it in a chat with other people: the
-/// lend card's words (FIN-720), beside its two switches in the share sheet,
+/// What an agent's owner is told of it in a chat with other people, the
+/// one warning of sharing it (FIN-896): in the share sheet's card for it,
 /// and after the CLI's invite to a chat it is in. Whoever is in a chat can
-/// ask the agents in it (an agent hears only chats), and an agent does
-/// what they ask as them, with no more than their own role. Paul,
-/// 2026-10-24: only on a chat, and short.
+/// ask the agents in it, and in its owner's chat it does what they ask
+/// for its owner, as if they had asked (`mandate::told_as`). Decided
+/// 2026-10-24: only on a chat, and short; 2026-12-02: "one warning of the
+/// risks… then let it rip".
 pub fn asked_here(agent: &str) -> String {
-    format!("People here can ask {agent} for things. It does them as that person, and anyone here can see what it finds.")
+    format!("Anyone here can ask {agent} to do anything you can, and see what it finds.")
 }
 
 /// Whether whoever a fragment's owner lets in can ask an agent of theirs:
