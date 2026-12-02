@@ -1257,6 +1257,16 @@ impl Node {
         Ok(())
     }
 
+    /// Whether the node's process has exited, left for `wait` to reap.
+    pub fn exited(&self) -> Result<bool> {
+        Ok(exited_unreaped(self.child.id(), false)?)
+    }
+
+    /// What runs it, as errors name it (`wrangler dev`, `celld dev`).
+    pub fn what(&self) -> &'static str {
+        self.what
+    }
+
     /// Waits for the node's process to exit (the foreground `xtask dev`).
     pub fn wait(mut self) -> Result<std::process::ExitStatus> {
         exited_unreaped(self.child.id(), true)?;

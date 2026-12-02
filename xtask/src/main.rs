@@ -505,11 +505,13 @@ fn dev(args: &[String]) -> Result<()> {
     println!("  try one:      cargo xtask try todo | inbox   (in another terminal)");
     println!("  wipe someone: fragment --host http://127.0.0.1:{DEV_PORT} operator wipe <email> --yes --key-file {}", operator_file.display());
     // Ctrl-C stops the node, and xtask outlives it to remove the containers
-    // it left (wrangler's teardown removes its computers, not their sidecars)
-    devstack::signals::outlive_interrupt()?;
+    // it left (wrangler's teardown removes its computers, not their
+    // sidecars), and notes it: a stop asked for
+    let interrupt = devstack::signals::outlive_interrupt()?;
     // SIGTERM or SIGHUP to xtask alone, which the node never hears: it would
     // run on, orphaned, starting Chromes; so all xtask started dies with it
-    // (`on_termination`; Ctrl-C, ignored here, still reaches the node itself)
+    // (`on_termination`; Ctrl-C, outlived here, still reaches the node
+    // itself). A stop asked for, so it exits 0 (`dev_end`)
     let engine = celld.as_ref().map(|c| c.engine.clone());
     devstack::signals::on_termination(move |signal| {
         println!("\nsignal {signal}: dev stopped its node and browsers, and removes its containers");
@@ -521,9 +523,38 @@ fn dev(args: &[String]) -> Result<()> {
             Ok(n) => println!("removed {n} containers the dev node left"),
             Err(e) => println!("could not remove the dev node's containers: {e:#}"),
         }
+        std::process::exit(0);
     })?;
-    let status = node.wait()?;
-    println!("the node exited: {status}");
+    let mut openbao = openbao.map(|(bao, _)| bao);
+    // the stack runs until a stop is asked or a process it needs exits:
+    // unbounded, as a server's run is
+    let bao_exit = loop {
+        if node.exited()? {
+            break None;
+        }
+        if let Some(status) = openbao.as_mut().map(devstack::openbao::OpenBao::exited).transpose()?.flatten() {
+            break Some(status);
+        }
+        std::thread::sleep(DEV_WATCH_EVERY);
+    };
+    let what = node.what();
+    let log = node.log.clone();
+    let ended = match bao_exit {
+        None => DevEnded::Node { what, status: node.wait()? },
+        Some(status) => {
+            // a Ctrl-C stops OpenBao and the node together; else the node
+            // runs on without its secrets, so dev stops it
+            if interrupt.heard() {
+                node.wait()?;
+            } else {
+                println!("OpenBao exited ({status}) with no stop asked: dev stops its node");
+                node.stop()?;
+            }
+            DevEnded::OpenBao { status }
+        }
+    };
+    let asked = interrupt.settle()?;
+    println!("{}", ended.line());
     // the runtime's own containers: wrangler's in Docker, or celld's VMs on
     // its krun engine (a node that stops reaps its own)
     let removed = match &celld {
@@ -531,7 +562,63 @@ fn dev(args: &[String]) -> Result<()> {
         None => devstack::containers::remove(&devstack::cell_dir())?.containers,
     };
     println!("removed {removed} containers the dev node left");
-    Ok(())
+    let tail = match &ended {
+        DevEnded::Node { .. } => (log.display().to_string(), log_tail(&log)),
+        DevEnded::OpenBao { .. } => (openbao.as_ref().map(|b| b.layout().log().display().to_string()).unwrap_or_default(), openbao.as_ref().map(|b| b.log_tail()).unwrap_or_default()),
+    };
+    dev_end(asked, &ended, &tail)
+}
+
+/// How often `xtask dev` looks whether its node or OpenBao has exited.
+const DEV_WATCH_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// The lines of a log a failed run shows: the reason is near its end.
+const DEV_LOG_TAIL_LINES: usize = 30;
+
+/// What ended a dev stack's run.
+#[derive(Debug)]
+enum DevEnded {
+    /// Its node's process exited.
+    Node { what: &'static str, status: std::process::ExitStatus },
+    /// Its OpenBao exited, and dev stopped the node.
+    OpenBao { status: std::process::ExitStatus },
+}
+
+impl DevEnded {
+    fn line(&self) -> String {
+        match self {
+            DevEnded::Node { what, status } => format!("the node ({what}) exited: {status}"),
+            DevEnded::OpenBao { status } => format!("OpenBao exited: {status}; the node is stopped"),
+        }
+    }
+}
+
+/// How a dev stack's run ends, once its node has stopped: a stop asked for
+/// (Ctrl-C, or a service manager's SIGINT to the whole group) is a clean
+/// end; anything else fails, whatever the process's own status, so a
+/// supervisor restarts the stack (systemd's `Restart=on-failure`). `tail`:
+/// the log that says why, and its last lines.
+fn dev_end(asked: bool, ended: &DevEnded, tail: &(String, String)) -> Result<()> {
+    if asked {
+        return Ok(());
+    }
+    let (log, lines) = tail;
+    match ended {
+        DevEnded::Node { what, status } => bail!("the node ({what}) exited by itself ({status}), with no stop asked: dev exits non-zero, so its supervisor restarts it. The end of its log, {log}:\n{lines}"),
+        DevEnded::OpenBao { status } => bail!("OpenBao exited by itself ({status}), with no stop asked, so dev stopped its node and exits non-zero, so its supervisor restarts it. The end of its log, {log}:\n{lines}"),
+    }
+}
+
+/// The last `DEV_LOG_TAIL_LINES` lines of a log, or why it can't be read.
+fn log_tail(log: &Path) -> String {
+    match std::fs::read(log) {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            let lines: Vec<&str> = text.lines().collect();
+            lines[lines.len().saturating_sub(DEV_LOG_TAIL_LINES)..].join("\n")
+        }
+        Err(e) => format!("(unread: {e})"),
+    }
 }
 
 /// The dev stack's OpenBao (docs/self-host.md, seam 12), where the cell's
@@ -980,6 +1067,29 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// Goal: a dev stack's run ends cleanly only on a stop asked for; a node
+    /// or OpenBao that exits by itself fails it, whatever its status (a
+    /// celld node that fences exits 3; one sent SIGTERM by someone else
+    /// exits 0), and says what ended, how, and where its log is. Valid:
+    /// asked, either way. Invalid: unasked, each kind and status.
+    #[test]
+    fn a_dev_run_ends_cleanly_only_on_a_stop_asked_for() {
+        use std::os::unix::process::ExitStatusExt;
+        use super::{dev_end, DevEnded};
+        let exit = |code: i32| std::process::ExitStatus::from_raw(code << 8);
+        let killed = std::process::ExitStatus::from_raw(9);
+        let tail = ("target/devstack/node.log".to_string(), "SELF-FENCE: node lease not renewed within TTL".to_string());
+        for status in [exit(0), exit(3), killed] {
+            assert!(dev_end(true, &DevEnded::Node { what: "celld dev", status }, &tail).is_ok(), "asked, {status}");
+            assert!(dev_end(true, &DevEnded::OpenBao { status }, &tail).is_ok(), "asked, OpenBao {status}");
+            let e = dev_end(false, &DevEnded::Node { what: "celld dev", status }, &tail).expect_err("unasked fails").to_string();
+            assert!(e.contains("the node (celld dev) exited by itself") && e.contains(&status.to_string()), "{e}");
+            assert!(e.contains("target/devstack/node.log") && e.contains("SELF-FENCE"), "names its log and its end: {e}");
+            let e = dev_end(false, &DevEnded::OpenBao { status }, &tail).expect_err("unasked fails").to_string();
+            assert!(e.contains("OpenBao exited by itself") && e.contains("dev stopped its node"), "{e}");
+        }
+    }
+
     /// `cargo xtask dev`'s flags: each alone and together; an unknown one,
     /// `--models` without its config, and `--models` without `--real-agent`
     /// are refused before anything builds.
