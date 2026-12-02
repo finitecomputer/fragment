@@ -324,16 +324,19 @@ fn pages_refused(s: &mut Suite, api: &Api) -> Result<()> {
         let mut tries = vec![];
         let held = loop {
             let (sound, facts) = pages_refused_once(s, api)?;
-            // held: its life asked for map pages its storage refused (the
-            // route's lines), and its stop, from the signal that armed the
-            // refusal, lasted it out (its sleep line); not its whole sleep's
-            // time, whose drain comes before the refusal (Codex on FIN-934).
-            // Hosted, with no lines to read, its whole sleep's time.
+            // held: its life's final checkpoint asked for map pages its
+            // storage refused (the route's lines: the refusal is armed at
+            // its stop alone), and its sleep was still sound, its head clean,
+            // so those loads were answered once the refusal ended. Not its
+            // sleep's time, whose drain comes before the refusal, nor its
+            // stop's, whose refusal is armed a moment before its signal
+            // (Codex on FIN-934). Hosted, with no lines to read, its whole
+            // sleep's time.
             let held = sound
                 && if s.hosted() {
                     facts["tookMs"].as_u64().is_some_and(|ms| ms >= PAGES_REFUSE_MS)
                 } else {
-                    facts["refused"].as_u64().is_some_and(|n| n > 0) && facts["sleepLine"]["stopMs"].as_u64().is_some_and(|ms| ms >= PAGES_REFUSE_MS)
+                    facts["refused"].as_u64().is_some_and(|n| n > 0)
                 };
             tries.push(facts);
             // an unsound sleep fails at once; one whose stop loaded no page
