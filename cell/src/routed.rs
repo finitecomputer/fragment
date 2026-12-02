@@ -390,6 +390,62 @@ pub(crate) async fn send_again(env: &Env, binding: &str, name: &str, make: impl 
     unreachable!("the asks are bounded")
 }
 
+/// A call into a platform object from inside the platform, as a type:
+/// `PATH` names its route (as the object reads it: `/call/…`,
+/// `/computer/…`, `/index`), the implementing type is its body, and
+/// `Answer` is what a 200 carries. Each object's calls are defined once,
+/// beside it (fragment/calls.rs, principal/calls.rs): its callers ask
+/// with them (`call`, or `pass` for an answer passed on unread), and the
+/// object decodes the same body (`decode`) and answers the same type
+/// (`reply`), so the two ends agree at compile time. The Registry's and the
+/// ledger's calls are the same idea, each still a trait of its own.
+pub(crate) trait Call: Serialize {
+    const PATH: &'static str;
+    type Answer;
+}
+
+/// Asks the object `name` of `binding` `call`: its answer, read as the
+/// call's type, or its refusal as it named it. Asked again while it refuses
+/// this release (`send_again`). The round trip is one copy for every call
+/// (`object_answer`); only reading the answer is the call's own.
+pub(crate) async fn call<C: Call>(env: &Env, binding: &str, name: &str, call: &C) -> CellResult<C::Answer>
+where
+    C::Answer: DeserializeOwned,
+{
+    let bytes = object_answer(env, binding, name, C::PATH.trim_start_matches('/'), call_body(call)?).await?;
+    serde_json::from_slice(&bytes).map_err(|e| CellError::host(format!("{binding} {name}'s answer to {}: {e}", C::PATH)))
+}
+
+/// `call`, its answer passed on as the object made it, unread: its status,
+/// headers and body. Not an `async fn`: one future type (`passed`'s)
+/// serves every call.
+pub(crate) fn pass<'a, C: Call>(env: &'a Env, binding: &'a str, name: &'a str, call: &C) -> impl std::future::Future<Output = CellResult<Response>> + 'a {
+    passed(env, binding, name, C::PATH, call_body(call))
+}
+
+async fn passed(env: &Env, binding: &str, name: &str, path: &'static str, body: CellResult<String>) -> CellResult<Response> {
+    let body = body?;
+    send_again(env, binding, name, || internal_request(path.trim_start_matches('/'), &body)).await
+}
+
+fn call_body<C: Call>(call: &C) -> CellResult<String> {
+    serde_json::to_string(call).map_err(|e| CellError::host(format!("{}'s body: {e}", C::PATH)))
+}
+
+/// A call's body as the object decodes it: one it cannot is the caller's fault.
+pub(crate) fn decode<C: Call + DeserializeOwned>(body: &[u8]) -> CellResult<C> {
+    serde_json::from_slice(body).map_err(|e| CellError::invalid(format!("{}: {e}", C::PATH)))
+}
+
+/// A call's answer, as its type says: a route cannot answer what its
+/// callers do not decode.
+pub(crate) fn reply<C: Call>(answer: CellResult<C::Answer>) -> CellResult<Response>
+where
+    C::Answer: Serialize,
+{
+    crate::json_answer(&answer?)
+}
+
 /// The internal call `path` with a JSON `body` on the Durable Object
 /// `name` of `binding`: its answer, read from its bytes once as `T`, or its
 /// refusal as it named it (`refusal`).
@@ -415,7 +471,7 @@ pub(crate) async fn object_answer(env: &Env, binding: &str, name: &str, path: &s
     if status == 200 {
         return Ok(bytes);
     }
-    Err(refusal(&bytes, || format!("{binding} {name} answered {status}")))
+    Err(refusal(&bytes, || format!("{binding} {name} answered {status} to {path}")))
 }
 
 /// A refusal another object (or a fragment's handler) answered, read from
