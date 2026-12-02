@@ -11,7 +11,7 @@
 //!   thread, 👀 on it while the agent works;
 //! - on a teammate's ask the agent acts only as itself, in that chat: its
 //!   call to its owner's private app is refused, though its owner's same
-//!   ask goes (FIN-508 with FIN-720);
+//!   ask goes, for its owner (FIN-508 with FIN-720, FIN-615);
 //! - a teammate's DM is a room of its own;
 //! - a delivery not signed by its secret is refused, and one Slack sends
 //!   again is taken once.
@@ -186,8 +186,8 @@ pub(super) fn checks(s: &mut Suite, api: &Api, c: &Agent<'_>) -> Result<()> {
     let (in_app, in_chat) = maples.split_once(" then ").unwrap_or((maples.as_str(), ""));
     let whose = |said: &str| serde_json::from_str::<Value>(said.strip_prefix("fetched 200: ").unwrap_or("")).map(|v| v["result"].clone()).unwrap_or(Value::Null);
     s.ok(
-        "on a teammate's ask the agent acts as itself, in that chat alone: its call to its owner's private app (the agent an editor there) is refused, its call in the chat goes; its owner's same ask goes, as the agent",
-        in_app.starts_with("fetched 4") && in_chat.starts_with("fetched 200") && whose(&owners) == json!({ "principal": c.identity, "role": "editor" }),
+        "on a teammate's ask the agent acts as itself, in that chat alone: its call to its owner's private app (the agent an editor there) is refused, its call in the chat goes; its owner's same ask goes, for its owner (its route takes whom it acts for), at most an editor",
+        in_app.starts_with("fetched 4") && in_chat.starts_with("fetched 200") && whose(&owners) == json!({ "principal": api.identity(c.owner)?, "role": "editor" }),
         json!({ "maple": maples, "owner": owners }),
     );
 
