@@ -39,7 +39,7 @@ pub const REGISTRY_URL: &str = "https://registry.npmjs.org";
 /// A tarball larger than this is refused unread (12.22's: 26 to 31 MB).
 pub const TARBALL_BYTES_MAX: u64 = 128 << 20;
 /// Its binary larger than this is refused (12.22's: 51 to 70 MB).
-pub const BINARY_BYTES_MAX: u64 = 256 << 20;
+pub const BINARY_BYTES_MAX: u64 = 192 << 20;
 /// The binary's path in its package's tarball.
 const BINARY_ENTRY: &str = "package/pnpm";
 const BINARY: &str = "pnpm";
