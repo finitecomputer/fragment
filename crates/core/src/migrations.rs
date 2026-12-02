@@ -810,7 +810,7 @@ pub fn vault_secret(kind: SecretKind, fragment: &str, value: &str) -> Option<(St
         let label = label[..label.len().min(room)].trim_end_matches('-');
         format!("{word}-{label}-{hash}--{suffix}")
     };
-    Some((name, PutSecret { value: Some(value), hosts, place, agents: vec![fragment.to_string()], apps: vec![], held: None, renew: vec![] }))
+    Some((name, PutSecret { value: Some(value), from: None, hosts, place, agents: vec![fragment.to_string()], apps: vec![], held: None, renew: vec![] }))
 }
 
 // ---- the mover's upload

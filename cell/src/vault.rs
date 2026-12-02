@@ -48,16 +48,18 @@
 //!   their paste comes here alone, never into a chat's records or past an
 //!   agent. The answer is a put under the Vault's own rules.
 
-use std::cell::Cell;
+mod sources;
+
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
 pub(crate) mod held;
 
 use fragment_core::catalog::Kind;
 use fragment_core::own_signin;
-use fragment_core::vault::{self as rules, LifeUse, Placing};
+use fragment_core::vault::{self as rules, cache, LifeUse, Placing};
 use fragment_proto::computer::ProviderState;
-use fragment_proto::vault::{AnswerAsk, AppUse, AskSecret, AskState, LendSecret, Lives, Place, PutSecret, Secret, SecretAsk, SecretRemoved};
+use fragment_proto::vault::{AnswerAsk, AppUse, AskSecret, AskState, LendSecret, Lives, Place, PutSecret, Secret, SecretAsk, SecretRemoved, SecretSource};
 use fragment_proto::{ErrorCode, IdentityKind};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -127,6 +129,8 @@ struct Bound {
     apps: Vec<AppUse>,
     #[serde(default)]
     lives: Lives,
+    #[serde(default)]
+    from: Option<SecretSource>,
 }
 
 /// Which grant a use is of (`Lives`'s halves): an agent's, or an app's.
@@ -384,8 +388,38 @@ pub(crate) async fn route(env: &Env, url: &Url, signed: &Signed, method: Method,
         return Err(CellError::new(ErrorCode::Forbidden, "a vault is its person's alone: their agents use its secrets, and never set, list or remove one"));
     }
     let person = signed.identity.id.as_str();
+    fn source_ok(source: &str) -> CellResult<&str> {
+        if fragment_core::catalog::valid_name(source) {
+            Ok(source)
+        } else {
+            Err(CellError::invalid("a vault source name is 1 to 32 lowercase letters, digits or hyphens"))
+        }
+    }
     let answer = match (method, rest) {
         (Method::Get, []) => return json_bytes(ask(env, person, "vault/list", None).await?),
+        (Method::Get, ["sources"]) => return json_bytes(ask(env, person, "vault/sources", None).await?),
+        (Method::Put, ["links", source]) => {
+            let source = source_ok(source)?;
+            let raw: Box<RawValue> = crate::json_body(body)?;
+            return json_bytes(ask(env, person, &format!("vault/links/{source}"), Some(&raw)).await?);
+        }
+        (Method::Delete, ["links", source]) => {
+            let source = source_ok(source)?;
+            let held = url.query_pairs().find(|(k, _)| k == "held").map(|(_, v)| v.into_owned());
+            let body = serde_json::to_string(&held).map_err(|e| CellError::host(e.to_string()))?;
+            return json_bytes(crate::routed::object_answer(env, "VAULT", person, &format!("vault/disconnect/{source}"), body).await?);
+        }
+        (Method::Get, ["links", source, "items"]) => {
+            let source = source_ok(source)?;
+            return json_bytes(ask(env, person, &format!("vault/items/{source}"), None).await?);
+        }
+        (Method::Get, ["links", source, "items", item, "fields"]) => {
+            let source = source_ok(source)?;
+            if !sources::item_ok(item) {
+                return Err(CellError::invalid("invalid vault item id"));
+            }
+            return json_bytes(ask(env, person, &format!("vault/fields/{source}/{item}"), None).await?);
+        }
         (Method::Put, [name]) => {
             let raw: Box<RawValue> = crate::json_body(body)?;
             put(env, person, name, &raw).await?
@@ -512,11 +546,14 @@ pub struct VaultCell {
     schema: crate::schema::Schema,
     wiped: Cell<bool>,
     /// Its state as JavaScript has it, for what workers-rs binds no way to
-    /// (`storage.kv`: its asks, and its held connections).
+    /// (`storage.kv`: its asks, held connections, and password-manager links).
     raw: JsValue,
     /// The held connections a refresh or a disconnect is under way for, and
     /// those whose last refresh failed (held.rs).
     refreshing: held::Refreshing,
+    adapters: sources::Adapters,
+    connecting: RefCell<Vec<(String, String)>>,
+    external_cache: RefCell<cache::Cache>,
 }
 
 /// An ask as its person's Vault keeps it: the key `ask:<id>` of the
@@ -544,7 +581,8 @@ impl DurableObject for VaultCell {
         let schema = crate::schema::Schema::start(&raw, sql.clone(), &fragment_core::migrate::VAULT, &state.id().to_string());
         let wiped = schema.wiped(&sql);
         let cfg = Config::from_env(&env);
-        VaultCell { state, env, cfg, schema, wiped: Cell::new(wiped), raw, refreshing: Default::default() }
+        let adapters = sources::Adapters::from_env(&env, cfg.egress_local);
+        VaultCell { state, env, cfg, schema, wiped: Cell::new(wiped), raw, refreshing: Default::default(), adapters, connecting: RefCell::new(Vec::new()), external_cache: RefCell::new(cache::Cache::default()) }
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
@@ -582,6 +620,7 @@ impl VaultCell {
         if self.wiped.get() {
             self.forget_asks()?;
             self.forget_held()?;
+            self.forget_links()?;
         }
         // a wipe ends a vault that refuses its schema too
         if let Some(route) = path.strip_prefix("/wipe/") {
@@ -609,6 +648,11 @@ impl VaultCell {
                 self.put(name, &put, Some(&receipt), None, None).await?
             }
             ["vault", "list"] => self.list()?,
+            ["vault", "sources"] => self.sources()?,
+            ["vault", "links", source] => self.connect(source, req.bytes().await?).await?,
+            ["vault", "disconnect", source] => self.disconnect(source, crate::json_body::<Option<String>>(&req.bytes().await?)?.as_deref())?,
+            ["vault", "items", source] => self.browse(source, None).await?,
+            ["vault", "fields", source, item] => self.browse(source, Some(item)).await?,
             ["vault", "delete", name] => self.delete(name, crate::json_body::<Option<String>>(&req.bytes().await?)?.as_deref())?,
             ["vault", "names"] => self.names(&crate::json_body(&req.bytes().await?)?)?,
             ["vault", "ask"] => self.ask(crate::json_body(&req.bytes().await?)?)?,
@@ -627,9 +671,9 @@ impl VaultCell {
             ["vault", "sign-in", provider] => self.sign_in(provider).await?,
             ["vault", "signed-in", provider] => self.signed_in(provider, &crate::json_body::<String>(&req.bytes().await?)?).await?,
             ["vault", "wipe-as-before"] if self.cfg.test_hooks => {
-                // as a release from before asks wipes: the tables alone
+                // as a release from before asks/links wipes: the tables alone
                 self.wipe_tables()?;
-                js::kv_list(&self.raw, ASK_KEY)?.len().to_string()
+                (js::kv_list(&self.raw, ASK_KEY)?.len() + js::kv_list(&self.raw, sources::LINK_KEY)?.len()).to_string()
             }
             ["vault", "expire-sign-ins"] if self.cfg.test_hooks => {
                 // as ten minutes would leave them: each row stays, refused by its expiry
@@ -660,25 +704,40 @@ impl VaultCell {
             return Ok("{}".into());
         }
         self.still_held(name, put.held.as_deref())?;
-        let Some(value) = put.value.as_deref() else {
+        if put.value.is_none() && put.from.is_none() {
             if receipt.is_some() {
                 return Err(CellError::invalid("a hand-off carries its value"));
             }
             return self.place(name, put, still, given).await;
-        };
-        // with a value, what is held is not read by the rules
-        let checked = rules::check(name, put, None, &self.cfg.providers, self.cfg.egress_local).map_err(|e| CellError::invalid(e.to_string()))?;
-        if checked.placing == Placing::Nip98 && fragment_nip98::Keys::from_secret_hex(value).is_none() {
-            return Err(CellError::invalid(format!("a secret's value: {}", rules::NOSTR_KEY)));
         }
+        // with a value or external source, what is held is not read by the rules
+        let checked = rules::check(name, put, None, &self.cfg.providers, self.cfg.egress_local).map_err(|e| CellError::invalid(e.to_string()))?;
+        let link_seal = if let Some(from) = &put.from {
+            if receipt.is_some() {
+                return Err(CellError::invalid("a hand-off carries its value"));
+            }
+            self.source(&from.source)?;
+            Some((from.source.as_str(), self.link_seal(&from.source)?.ok_or_else(sources::not_connected)?))
+        } else {
+            if checked.placing == Placing::Nip98 && fragment_nip98::Keys::from_secret_hex(put.value.as_deref().unwrap_or_default()).is_none() {
+                return Err(CellError::invalid(format!("a secret's value: {}", rules::NOSTR_KEY)));
+            }
+            None
+        };
         // the lives it grants, and its seal, first (each may yield): the
         // checks and the write below share one turn, and a wipe that ended
         // meanwhile stops it
         let kept: Option<Secret> = self.rows("SELECT secret FROM secrets WHERE name = ?", vec![name.into()])?.first().map(stored).transpose()?;
         let lives = self.lives_granted(kept.as_ref(), &checked, put, given).await?;
-        let sealed = crate::keys::seal(&self.env, &self.scope(), value.as_bytes()).await?;
+        let sealed = match put.value.as_deref() {
+            Some(value) => crate::keys::seal(&self.env, &self.scope(), value.as_bytes()).await?,
+            None => String::new(),
+        };
         if self.wiped.get() {
             return Err(wiped());
+        }
+        if let Some((source, expected)) = &link_seal {
+            self.check_link(source, expected)?;
         }
         // what its caller read before the wait, read again in the turn that writes
         self.still_held(name, put.held.as_deref())?;
@@ -703,7 +762,7 @@ impl VaultCell {
         }
         self.room(name, &checked.hosts)?;
         self.binds_alone(name, &checked.apps)?;
-        let secret = Secret { name: name.to_string(), hosts: checked.hosts, place: checked.place, agents: checked.agents, apps: checked.apps, lives, set_at: js::now_ms(), revision: None };
+        let secret = Secret { name: name.to_string(), hosts: checked.hosts, place: checked.place, agents: checked.agents, apps: checked.apps, lives, set_at: js::now_ms(), from: put.from.clone(), revision: None };
         let text = serde_json::to_string(&secret).map_err(|e| CellError::host(format!("a secret's JSON: {e}")))?;
         // a value set again ends any claim a move left (the move is gone,
         // FIN-615 PR 13; a release before it, rolled back to, reads the
@@ -716,6 +775,7 @@ impl VaultCell {
         if let Some(r) = receipt {
             self.sql().exec("INSERT INTO receipts (key, at) VALUES (?, ?)", vec![r.into(), SqlStorageValue::Integer(js::now_ms())])?;
         }
+        self.external_cache.borrow_mut().invalidate();
         answered(&sealed, &text)
     }
 
@@ -759,9 +819,10 @@ impl VaultCell {
         let (held, checked, sealed) = checked()?;
         self.room(name, &checked.hosts)?;
         self.binds_alone(name, &checked.apps)?;
-        let secret = Secret { name: name.to_string(), hosts: checked.hosts, place: checked.place, agents: checked.agents, apps: checked.apps, lives, set_at: held.set_at, revision: None };
+        let secret = Secret { name: name.to_string(), hosts: checked.hosts, place: checked.place, agents: checked.agents, apps: checked.apps, lives, set_at: held.set_at, from: held.from, revision: None };
         let text = serde_json::to_string(&secret).map_err(|e| CellError::host(format!("a secret's JSON: {e}")))?;
         self.sql().exec("UPDATE secrets SET secret = ? WHERE name = ?", vec![text.as_str().into(), name.into()])?;
+        self.external_cache.borrow_mut().invalidate();
         answered(&sealed, &text)
     }
 
@@ -808,6 +869,7 @@ impl VaultCell {
         self.binds_alone(name, &held.apps)?;
         let text = serde_json::to_string(&held).map_err(|e| CellError::host(format!("a secret's JSON: {e}")))?;
         self.sql().exec("UPDATE secrets SET secret = ? WHERE name = ?", vec![text.as_str().into(), name.into()])?;
+        self.external_cache.borrow_mut().invalidate();
         answered(&sealed, &text)
     }
 
@@ -1006,13 +1068,25 @@ impl VaultCell {
 
     /// Each secret `b` names, filled for `b.agent`'s request to `b.host`:
     /// one bound to that agent, toward one of its hosts, as `Fills`' JSON. A
-    /// value opens here and goes to the egress alone; a Nostr key signs
-    /// here, and never leaves.
+    /// value opens here (or resolves from its connected external source) and
+    /// goes to the egress alone; a Nostr key signs here, and never leaves.
     async fn fill(&self, b: &FillAsk) -> CellResult<String> {
         if b.names.is_empty() || b.names.len() > fragment_core::swap::PLACEHOLDERS_MAX {
             return Err(CellError::invalid(format!("fill 1 to {} secrets", fragment_core::swap::PLACEHOLDERS_MAX)));
         }
-        let mut out = Vec::with_capacity(b.names.len());
+        enum ValuePlan {
+            Local(String),
+            External(SecretSource),
+        }
+        struct Plan<'a> {
+            name: &'a str,
+            place: Place,
+            placing: Placing,
+            value: ValuePlan,
+        }
+        let cache_revision = self.external_cache.borrow().revision();
+        let mut plans = Vec::with_capacity(b.names.len());
+        let mut batches: Vec<(String, Vec<String>)> = Vec::new();
         for name in &b.names {
             // a grant from before lives were kept, bound to this life first;
             // from here to the value's open nothing yields
@@ -1034,18 +1108,87 @@ impl VaultCell {
                 return Err(CellError::new(ErrorCode::Forbidden, format!("{name} goes to {}, not {}", s.hosts.join(", "), b.host)));
             }
             let (placing, _) = rules::placing(&s.place).map_err(|e| CellError::host(format!("a stored secret's place: {e}")))?;
-            let sealed = row["sealed"].as_str().unwrap_or_default().to_string();
-            let opened = crate::keys::open(&self.env, &self.scope(), &sealed).await?;
-            if let Some(resealed) = opened.resealed {
-                // only over the value opened: its person may have set another meanwhile
-                self.sql().exec("UPDATE secrets SET sealed = ? WHERE name = ? AND sealed = ?", vec![resealed.into(), name.as_str().into(), sealed.into()])?;
-            }
-            let value = String::from_utf8(opened.plaintext).map_err(|_| CellError::host("a secret that is not text"))?;
-            let (secret, signed) = match placing {
-                Placing::Fill(_) => (value, false),
-                Placing::Nip98 => (self.sign(&value, b)?, true),
+            let value = match s.from {
+                Some(from) => {
+                    if let Some((_, refs)) = batches.iter_mut().find(|(src, _)| src == &from.source) {
+                        if !refs.contains(&from.reference) {
+                            refs.push(from.reference.clone());
+                        }
+                    } else {
+                        batches.push((from.source.clone(), vec![from.reference.clone()]));
+                    }
+                    ValuePlan::External(from)
+                }
+                None => ValuePlan::Local(row["sealed"].as_str().unwrap_or_default().to_string()),
             };
-            out.push(Filled(secret, s.place, signed));
+            plans.push(Plan { name: name.as_str(), place: s.place, placing, value });
+        }
+        let mut resolved = Vec::with_capacity(batches.len());
+        for (source, refs) in batches {
+            let answer = self.resolve(&source, refs, cache_revision).await?;
+            resolved.push((source, answer));
+        }
+        let mut external_values: Vec<(String, String, String)> = Vec::new();
+        if !resolved.is_empty() {
+            self.check_cache_revision(cache_revision)?;
+            for (source, answer) in &resolved {
+                self.check_link(source, &answer.sealed)?;
+            }
+            // Re-verify every bound secret row after adapter awaits so revokes,
+            // host changes, agent removals, or rebinds never leak a value.
+            for plan in &plans {
+                let ValuePlan::External(from) = &plan.value else { continue };
+                let rows = self.rows("SELECT secret FROM secrets WHERE name = ?", vec![plan.name.into()])?;
+                let row = rows.first().ok_or_else(sources::not_connected)?;
+                let s: Bound = stored(row)?;
+                if !s.agents.contains(&b.agent)
+                    || rules::life_use(&s.lives.agents, &b.agent, &b.life) != LifeUse::Its
+                    || !s.hosts.contains(&b.host)
+                    || s.place != plan.place
+                    || s.from.as_ref() != Some(from)
+                {
+                    return Err(sources::not_connected());
+                }
+            }
+            let now_ms = js::now_ms();
+            for (source, answer) in &resolved {
+                for (reference, value) in &answer.values {
+                    if !value.live_for(now_ms, 0) {
+                        return Err(sources::not_connected());
+                    }
+                    external_values.push((source.clone(), reference.clone(), value.text().to_owned()));
+                }
+            }
+            let mut cache = self.external_cache.borrow_mut();
+            for (source, answer) in resolved {
+                answer.remember(&source, &mut cache, now_ms);
+            }
+        }
+        let mut out = Vec::with_capacity(plans.len());
+        for plan in plans {
+            let (value, external) = match plan.value {
+                ValuePlan::Local(sealed) => {
+                    let opened = crate::keys::open(&self.env, &self.scope(), &sealed).await?;
+                    if let Some(resealed) = opened.resealed {
+                        // only over the value opened: its person may have set another meanwhile
+                        self.sql().exec("UPDATE secrets SET sealed = ? WHERE name = ? AND sealed = ?", vec![resealed.into(), plan.name.into(), sealed.into()])?;
+                    }
+                    (String::from_utf8(opened.plaintext).map_err(|_| CellError::host("a secret that is not text"))?, false)
+                }
+                ValuePlan::External(from) => {
+                    let value = external_values
+                        .iter()
+                        .find(|(src, reference, _)| src == &from.source && reference == &from.reference)
+                        .map(|(_, _, text)| text.clone())
+                        .ok_or_else(sources::not_connected)?;
+                    (value, true)
+                }
+            };
+            let (secret, signed) = match plan.placing {
+                Placing::Fill(_) => (value, false),
+                Placing::Nip98 => (self.sign(&value, b, external)?, true),
+            };
+            out.push(Filled(secret, plan.place, signed));
         }
         serde_json::to_string(&Fills { secrets: out }).map_err(|e| CellError::host(e.to_string()))
     }
@@ -1055,8 +1198,8 @@ impl VaultCell {
     /// secret binds an app's key (`binds_alone`), and none that signs
     /// (`fragment_core::vault::check`). No refusal names the secret or its
     /// hosts: an app's run is read by whoever may read the app, and both are
-    /// its person's to know. A value opens here and goes to the app's egress
-    /// alone.
+    /// its person's to know. A value opens (or resolves) here and goes to
+    /// the app's egress alone.
     async fn lent(&self, LendAsk(app, life, key, host): LendAsk) -> CellResult<String> {
         let want = AppUse { app, key };
         // its life's alone: a name made again is lent none (the same words,
@@ -1086,13 +1229,39 @@ impl VaultCell {
         if s.hosts.is_empty() || !s.hosts.contains(&host) || s.place.sign.is_some() {
             return Err(CellError::new(ErrorCode::Forbidden, format!("{} is lent toward other hosts than this fetch's", want.key)));
         }
-        let sealed = row["sealed"].as_str().unwrap_or_default().to_string();
-        let opened = crate::keys::open(&self.env, &self.scope(), &sealed).await?;
-        if let Some(resealed) = opened.resealed {
-            // only over the value opened: its person may have set another meanwhile
-            self.sql().exec("UPDATE secrets SET sealed = ? WHERE name = ? AND sealed = ?", vec![resealed.into(), name.into(), sealed.into()])?;
-        }
-        let value = String::from_utf8(opened.plaintext).map_err(|_| CellError::host("a secret that is not text"))?;
+        let value = match s.from {
+            Some(from) => {
+                let cache_revision = self.external_cache.borrow().revision();
+                let answer = self.resolve(&from.source, vec![from.reference.clone()], cache_revision).await?;
+                self.check_cache_revision(cache_revision)?;
+                self.check_link(&from.source, &answer.sealed)?;
+                let rows = self.rows("SELECT secret FROM secrets WHERE name = ?", vec![name.into()])?;
+                let row = rows.first().ok_or_else(lends_none)?;
+                let after: Bound = stored(row)?;
+                if !after.apps.contains(&want)
+                    || rules::life_use(&after.lives.apps, &want.app, &life) != LifeUse::Its
+                    || !after.hosts.contains(&host)
+                    || after.place.sign.is_some()
+                    || after.from.as_ref() != Some(&from)
+                {
+                    return Err(lends_none());
+                }
+                let now_ms = js::now_ms();
+                let value = answer.values.first().filter(|(_, v)| v.live_for(now_ms, 0)).map(|(_, v)| v.text().to_owned()).ok_or_else(sources::not_connected)?;
+                let mut cache = self.external_cache.borrow_mut();
+                answer.remember(&from.source, &mut cache, now_ms);
+                value
+            }
+            None => {
+                let sealed = row["sealed"].as_str().unwrap_or_default().to_string();
+                let opened = crate::keys::open(&self.env, &self.scope(), &sealed).await?;
+                if let Some(resealed) = opened.resealed {
+                    // only over the value opened: its person may have set another meanwhile
+                    self.sql().exec("UPDATE secrets SET sealed = ? WHERE name = ? AND sealed = ?", vec![resealed.into(), name.into(), sealed.into()])?;
+                }
+                String::from_utf8(opened.plaintext).map_err(|_| CellError::host("a secret that is not text"))?
+            }
+        };
         serde_json::to_string(&Lent(value, s.hosts)).map_err(|e| CellError::host(e.to_string()))
     }
 
@@ -1188,7 +1357,7 @@ impl VaultCell {
     /// A NIP-98 event over `b`'s request, by the Nostr key `key`, as it goes
     /// in `Authorization: Nostr {}`: made now, its URL the request's to its
     /// host.
-    fn sign(&self, key: &str, b: &FillAsk) -> CellResult<String> {
+    fn sign(&self, key: &str, b: &FillAsk, external: bool) -> CellResult<String> {
         let url = url::Url::parse(&b.url).map_err(|e| CellError::invalid(format!("a signed request's URL: {e}")))?;
         if url.scheme() != "https" || url.host_str() != Some(b.host.as_str()) {
             return Err(CellError::invalid(format!("a signed request goes over https to {}, not {}", b.host, b.url)));
@@ -1202,7 +1371,13 @@ impl VaultCell {
                 return Err(CellError::invalid("a signed request's body hash is 64 hex"));
             }
         }
-        let keys = fragment_nip98::Keys::from_secret_hex(key).ok_or_else(|| CellError::host("a stored Nostr key that is no key"))?;
+        let keys = fragment_nip98::Keys::from_secret_hex(key).ok_or_else(|| {
+            if external {
+                CellError::invalid(format!("an external Nostr key: {}", rules::NOSTR_KEY))
+            } else {
+                CellError::host("a stored Nostr key that is no key")
+            }
+        })?;
         let header = keys.header_for_payload(&method, url.as_str(), b.body_sha256.as_deref(), js::now_ms() / 1000);
         let event = header.strip_prefix("Nostr ").ok_or_else(|| CellError::host("a NIP-98 header is `Nostr <event>`"))?;
         Ok(event.to_string())
@@ -1217,6 +1392,7 @@ impl VaultCell {
         }
         let removed = !self.rows("SELECT name FROM secrets WHERE name = ?", vec![name.into()])?.is_empty();
         self.sql().exec("DELETE FROM secrets WHERE name = ?", vec![name.into()])?;
+        self.external_cache.borrow_mut().invalidate();
         serde_json::to_string(&SecretRemoved { name: name.to_string(), removed }).map_err(|e| CellError::host(e.to_string()))
     }
 
@@ -1453,7 +1629,7 @@ impl VaultCell {
         // table (Codex, #1345)
         let held = || -> CellResult<bool> {
             let own = self.rows("SELECT provider FROM own_keys WHERE sealed IS NOT NULL LIMIT 1", vec![]).is_ok_and(|r| !r.is_empty());
-            Ok(own || !self.rows("SELECT name FROM secrets LIMIT 1", vec![])?.is_empty() || !js::kv_list(&self.raw, ASK_KEY)?.is_empty() || self.holds_held()?)
+            Ok(own || !self.rows("SELECT name FROM secrets LIMIT 1", vec![])?.is_empty() || !js::kv_list(&self.raw, ASK_KEY)?.is_empty() || self.holds_held()? || self.has_links()?)
         };
         match route {
             "view" => Ok(format!("{{\"wiped\":{},\"held\":{}}}", self.wiped.get(), held()?)),
@@ -1467,7 +1643,9 @@ impl VaultCell {
                 // (kept apart from them), in the same turn
                 self.set_aside()?;
                 self.wipe_tables()?;
+                // its asks and links too, kept apart from its tables, in the same turn
                 self.forget_asks()?;
+                self.forget_links()?;
                 assert!(!held()?, "a wiped vault holds nothing");
                 Ok(format!("{{\"wiped\":true,\"held\":{had}}}"))
             }

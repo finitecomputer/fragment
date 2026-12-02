@@ -1592,3 +1592,32 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   agents' image built natively for each, pushed to a public registry by
   digest with its provenance attested, and the install steps download it
   from there.
+
+## The 1Password SDK loads its Wasm from a staged Workers shim
+
+- **Where:** `xtask/src/vault_adapter.rs`, `adapters/1password/`.
+- **Why:** the pinned SDK's Node wrapper reads bytes from disk and
+  compiles a Wasm module at runtime. Workers accepts a precompiled Wasm
+  import. The build checks the four-line loader and rewrites a copy
+  under `target/`, leaving the installed package intact.
+- **Risk:** a change in the SDK's loader stops the adapter build until
+  the new wrapper is reviewed and exercised under workerd.
+- **Delete when:** the SDK ships a Workers-compatible entry point
+  ([1Password/onepassword-sdk-js#184](https://github.com/1Password/onepassword-sdk-js/issues/184)).
+
+## Missing or unusable external vault fields are not negatively cached
+
+- **Shortcut:** `VaultCell::resolve` (`cell/src/vault/sources.rs`) caches
+  valid resolved values for 5 minutes and pauses a source for 60 seconds
+  on whole-call `auth` or `limited` errors, but does not negatively cache
+  per-field misses (`null`) or invalid values (whitespace, >4,096 bytes).
+- **Why:** keeps the in-memory cache simple so a person fixing a field
+  in 1Password sees it work immediately on the next attempt without
+  waiting out a negative TTL.
+- **Risk:** an agent retrying a broken binding in a tight loop pays a
+  full adapter sign-in and resolve per attempt and can eat into the
+  Service Account's rate limit for sibling fields (which then trips the
+  60-second rate-limit cooldown).
+- **Delete when:** real-world usage shows repeated broken-binding retries
+  or bounded per-ref negative caching (invalidated on vault mutations
+  and reconnect) is added.

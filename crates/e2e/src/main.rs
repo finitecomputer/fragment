@@ -549,6 +549,7 @@ pub struct Suite {
     macrofiche: Option<devstack::codestore::Macrofiche>,
     /// The model route's vendor boundary, text and images: Workers AI, scripted.
     pub ai: Fake<fragment_fakes::workers_ai::WorkersAi>,
+    pub vault_adapter: Fake<fragment_fakes::vault_adapter::VaultAdapter>,
     pub push: Fake<fragment_fakes::push::PushService>,
     /// The platform's mail: Email Sending, faked; what was sent is read here.
     pub mail: Fake<fragment_fakes::mail::Mailer>,
@@ -1071,6 +1072,8 @@ impl Suite {
             // and, shaped as the private tier, its tiers to the fake's
             // OpenAI-compatible face as Finite Private (lanes/upstream.rs)
             ai_url: Some(self.ai.node().url.clone()),
+            vault_sources: vec![devstack::vault::descriptor(&devstack::repo_root(), devstack::vault::PROTOTYPE_SOURCE)?],
+            vault_adapter_url: Some(self.vault_adapter.node().url.clone()),
             ai_gateway: None,
             models: match self.shape {
                 Shape::PrivateTier => Some(private_tier_models(&self.ai.node().url).to_string()),
@@ -1971,6 +1974,7 @@ fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun) -> 
         store,
         macrofiche,
         ai: Fake::of(hidden, "Workers AI", fragment_fakes::workers_ai::WorkersAi::start(0)?),
+        vault_adapter: Fake::of(hidden, "vault adapter", fragment_fakes::vault_adapter::VaultAdapter::start(0)?),
         push: Fake::of(hidden, "push service", fragment_fakes::push::PushService::start()?),
         mail: Fake::of(hidden, "mail", fragment_fakes::mail::Mailer::start(0, false)?),
         stripe: Fake::of(hidden, "Stripe", fragment_fakes::stripe::Stripe::start(0, STRIPE_KEY)?),

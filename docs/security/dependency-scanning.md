@@ -22,6 +22,7 @@ its own workflow, `.github/workflows/audit.yml`. It was added for FIN-576.
 | `images/Cargo.lock` | what runs on computers: the bridge, the stub, Hermes' boot, the SimpleX door | cargo-deny, RustSec |
 | `bench/search/Cargo.lock` | the search index benchmark (never shipped) | cargo-deny, RustSec |
 | `package-lock.json` | the JavaScript the platform builds and deploys with: wrangler, esbuild, and the Cloudflare Sandbox SDK that the cell bundles | npm audit, GitHub Advisory Database |
+| `adapters/1password/package-lock.json` | the SDK bundled into the private 1Password Worker | npm audit, GitHub Advisory Database |
 | `templates/slides/package-lock.json` | the slides template's build | npm audit, GitHub Advisory Database |
 
 A unit test (`every_tracked_lock_is_audited`) runs on every pull request

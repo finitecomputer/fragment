@@ -701,3 +701,128 @@ test("Settings left open draw Secrets again when an agent is made again under it
   secretsChanged();
   assert.equal(next.replacedBy, undefined);
 });
+
+function onePasswordInfo() {
+  return {
+    source: "1password",
+    title: "1Password",
+    setup_url: "https://developer.1password.com/docs/service-accounts/get-started/",
+    setup_steps: ["Create a Service Account.", "Grant read access to one vault.", "Paste its token below."],
+    token_label: "Service Account token",
+    disconnect_note: "Disconnecting removes the token; bound secrets stay until removed.",
+  };
+}
+
+test("Settings → Secrets hides password managers when none are configured", () => {
+  const { secretsSection } = setup();
+  const none = secretsSection({ secrets: [] }, { sources: [], disabled: [] });
+  assert.equal(walk(none).find((n) => n.dataset?.vaultSources === "1"), undefined);
+  const unread = secretsSection({ secrets: [] }, null);
+  assert.equal(walk(unread).find((n) => n.dataset?.vaultSources === "1"), undefined);
+});
+
+test("external secrets live in Settings → Secrets and use the same revision-guarded edits and removal", async () => {
+  const ext = {
+    ...github(),
+    name: "op-api",
+    hosts: ["api.example.com"],
+    from: { source: "1password", ref: "op://vault-1/item-1/field-1", label: "Example / API Key" },
+    revision: "rev-ext-1",
+  };
+  const sources = { sources: [{ info: onePasswordInfo(), link: { label: "Agents", at: 1700000000000, revision: "link-rev-1" } }], disabled: [] };
+  const { secretsSection, calls } = setup({ secrets: [ext] });
+  const s = secretsSection({ secrets: [ext] }, sources);
+  const card = walk(s).find((n) => n.dataset?.secret === "op-api");
+  assert.ok(card, "external secret appears in the unified Secrets grid");
+  const foot = walk(card).find((n) => n.className === "provider-foot");
+  assert.match(foot.textContent, /1Password/);
+  const sheetText = walk(card).map((n) => n.textContent).join(" ");
+  assert.match(sheetText, /From 1Password: Example \/ API Key/);
+
+  // Updating hosts uses held: revision (keeps from untouched server-side)
+  const hostsForm = walk(card).find((n) => n.className.includes("secret-hosts-form"));
+  walk(hostsForm).find((n) => n.tag === "input").value = "api.example.com, extra.example.com";
+  await hostsForm.onsubmit({ preventDefault() {} });
+  assert.equal(calls[0].method, "PUT");
+  assert.equal(calls[0].path, "/api/vault/op-api");
+  assert.equal(calls[0].body.held, "rev-ext-1");
+  assert.equal(calls[0].body.value, undefined);
+
+  // Removing uses the same two-step DELETE ?held=revision
+  walk(card).find((n) => n.dataset?.action === "remove-secret").onclick();
+  await walk(card).find((n) => n.dataset?.action === "confirm-remove-secret").onclick();
+  assert.equal(calls[1].method, "DELETE");
+  assert.equal(calls[1].path, "/api/vault/op-api?held=rev-ext-1");
+});
+
+test("connecting, adding from 1Password in Add secret, and disconnecting (including disabled retained links) use unified revision-guarded routes", async () => {
+  const calls = [];
+  const vaultApi = async (method, path, body) => {
+    calls.push({ method, path, body });
+    if (method === "GET" && path === "/api/vault/links/1password/items") {
+      return { items: [{ item: "item-1", title: "Example API" }] };
+    }
+    if (method === "GET" && path === "/api/vault/links/1password/items/item-1/fields") {
+      return { fields: [{ ref: "op://vault-1/item-1/field-1", label: "API Key" }], hosts: ["api.example.com"] };
+    }
+    return {};
+  };
+  const { secretsSection, reopened } = setup({ secrets: [] }, [{ fragment: "ada--k3x9" }], vaultApi);
+
+  // Connect disconnected 1Password source
+  const disc = secretsSection({ secrets: [] }, { sources: [{ info: onePasswordInfo() }], disabled: [] });
+  const srcCard = walk(disc).find((n) => n.dataset?.vaultSource === "1password");
+  const tokenInput = walk(srcCard).find((n) => n.dataset?.field === "token");
+  const connectForm = walk(srcCard).find((n) => n.tag === "form");
+  tokenInput.value = "ops_test_token";
+  await connectForm.onsubmit({ preventDefault() {} });
+  assert.equal(calls[0].method, "PUT");
+  assert.equal(calls[0].path, "/api/vault/links/1password");
+  assert.deepEqual(calls[0].body, { token: "ops_test_token" });
+  assert.equal(tokenInput.value, "", "token input cleared after connect");
+  assert.equal(reopened(), 1);
+
+  // Connected: open Add secret from 1Password, pick item & field, save with held: "none"
+  const connected = secretsSection(
+    { secrets: [] },
+    {
+      sources: [{ info: onePasswordInfo(), link: { label: "Agents", at: 1700000000000, revision: "link-rev-1" } }],
+      disabled: [{ source: "legacy", label: "Old Vault", at: 1700000000000, revision: "legacy-rev-1" }],
+    },
+  );
+  const connCard = walk(connected).find((n) => n.dataset?.vaultSource === "1password");
+  walk(connCard).find((n) => n.dataset?.action === "add-from-source").onclick();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  const dialog = walk(connected).find((n) => n.dataset?.addSecret === "1");
+  const form = walk(dialog).find((n) => n.tag === "form");
+  const itemSelect = walk(form).find((n) => n.dataset?.field === "item");
+  const fieldSelect = walk(form).find((n) => n.dataset?.field === "field");
+  const nameInput = walk(form).find((n) => n.dataset?.field === "name");
+  const hostsInput = walk(form).find((n) => n.dataset?.field === "hosts");
+  itemSelect.value = "item-1";
+  await itemSelect.onchange();
+  fieldSelect.value = "op://vault-1/item-1/field-1";
+  fieldSelect.onchange();
+  assert.equal(nameInput.value, "example-api");
+  assert.equal(hostsInput.value, "api.example.com");
+  await form.onsubmit({ preventDefault() {} });
+  const putCall = calls.find((c) => c.method === "PUT" && c.path === "/api/vault/example-api");
+  assert.deepEqual(putCall?.body, {
+    from: { source: "1password", ref: "op://vault-1/item-1/field-1", label: "Example API / API Key" },
+    hosts: ["api.example.com"],
+    agents: ["ada--k3x9"],
+    held: "none",
+  });
+
+  // Two-step disconnect on connected source and disabled retained link both pass ?held=<revision>
+  walk(connCard).find((n) => n.dataset?.action === "disconnect-source").onclick();
+  await walk(connCard).find((n) => n.dataset?.action === "confirm-disconnect-source").onclick();
+  assert.ok(calls.some((c) => c.method === "DELETE" && c.path === "/api/vault/links/1password?held=link-rev-1"));
+
+  const disabledCard = walk(connected).find((n) => n.dataset?.vaultSourceDisabled === "legacy");
+  walk(disabledCard).find((n) => n.dataset?.action === "disconnect-source").onclick();
+  await walk(disabledCard).find((n) => n.dataset?.action === "confirm-disconnect-source").onclick();
+  assert.ok(calls.some((c) => c.method === "DELETE" && c.path === "/api/vault/links/legacy?held=legacy-rev-1"));
+});

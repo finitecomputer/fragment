@@ -352,6 +352,7 @@ fn nodeless(only: Option<Vec<String>>, except: Vec<String>, rung: Rung, shared: 
         fake: Fake::absent("code.storage"),
         store: None,
         macrofiche: None,
+        vault_adapter: Fake::absent("vault adapter"),
         ai: Fake::absent("Workers AI"),
         push: Fake::absent("push service"),
         mail: Fake::absent("mail"),
