@@ -88,7 +88,7 @@ pub fn run(argv: &[String]) -> Result<()> {
     install(&devstack::celld::esbuild()?, &dir.join("bin/esbuild"))?;
     let openbao = devstack::openbao::locate(&root.join(devstack::TOOLS_DIR)).map_err(|e| anyhow::anyhow!("OpenBao: {e}"))?;
     install(&openbao, &dir.join("bin/openbao"))?;
-    let cell = stage_cell(&root, &dir.join("cell"))?;
+    stage_cell(&root, &dir.join("cell"))?;
     let schema = crate::deploy::schema_id(&devstack::read_config(&root.join("cell"))?)?;
     copy_sources(&root, &dir.join("src"))?;
     let mut files = BTreeMap::new();
@@ -115,7 +115,7 @@ pub fn run(argv: &[String]) -> Result<()> {
     fs::write(a.out.join(format!("{name}.sha256")), format!("{sum}  {name}\n"))?;
     println!("box release {version} ({arch}, schema {}, {}): {} files", manifest.schema, manifest.celld, manifest.files.len());
     println!("  directory: {}", dir.display());
-    println!("  cell:      {}", cell.display());
+    println!("  cell:      {}", dir.join("cell").display());
     println!("  tarball:   {} (sha256 {sum})", tarball.display());
     Ok(())
 }
