@@ -3217,6 +3217,27 @@ async fn an_agent_runs_hermes_by_name() {
     assert!(cron.contains("fragment schedule add --routine"), "and says to add a schedule instead: {cron:?}");
 }
 
+/// Goal (FIN-980): tunnels are not allowed on a computer, and the image
+/// ships none. Run by name in an agent's terminal, as an agent following a
+/// skill would, `cloudflared tunnel --url …` and `ngrok http …` start
+/// nothing: each is the image's stand-in (images/hermes/no-tunnel), which
+/// exits 1 saying tunnels and port forwarding are not allowed, why, and to
+/// publish with `fragment deploy` instead.
+#[tokio::test]
+#[ignore = "needs Docker: cargo test -p fragment-bridge --test docker -- --ignored"]
+async fn a_tunnel_by_name_says_to_deploy_instead() {
+    let (fake, _model, chat, c) = hermes_running().await;
+    for (name, run) in [("cloudflared", "cloudflared tunnel --url http://localhost:8080"), ("ngrok", "ngrok http 8080")] {
+        let out = tool_said(&fake, &chat, &c, &format!("run: echo found=$(command -v {name}); {run} 2>&1; echo tunnel-exit=$?")).await;
+        eprintln!("tunnels: {run} said {out:?}");
+        assert_eq!(said(&out, "found"), format!("/usr/local/bin/{name}"), "the image's stand-in, by name: {out:?}");
+        assert_eq!(said(&out, "tunnel-exit"), "1", "{run} starts nothing: {out:?}");
+        for says in [&format!("{name} is not available on this computer"), "tunnels and port forwarding are not allowed here", "your owner's accounts and credit", "fragment deploy"] {
+            assert!(out.contains(says), "{run} says {says:?}: {out:?}");
+        }
+    }
+}
+
 /// Goal (Paul on p5, 2026-10-09: "'other' type your answer for questions
 /// doesn't work very well"): real Hermes' clarify with choices is a card
 /// showing its question, its "Other" answered in words; answered so on the

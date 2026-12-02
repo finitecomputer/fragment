@@ -120,7 +120,10 @@ Stated plainly, so the lab reads it here first:
   or operator keys, but it can carry the real credentials the guest
   does hold (above). And data the agent has read (an email's text, a file) can be sent by
   an injected agent to any host. There is no egress allowlist for
-  computers.
+  computers. Tunnels (cloudflared, ngrok), which would let anyone reach
+  an app beside the agent, are refused by guidance and the image's
+  stand-ins only (docs/computers.md, "Skills and the CLI in our Hermes
+  image"): root can still install one.
 - **No technical approvals.** Hermes' own approvals are off
   (`approvals.mode: off`, decision 16): commands, files and code run
   without asking. Hermes' user has passwordless `sudo` on its computer

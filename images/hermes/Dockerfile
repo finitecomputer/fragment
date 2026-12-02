@@ -457,6 +457,13 @@ for word in "$@"; do
 done
 exec /opt/hermes/bin/hermes "$@"
 EOF
+# Tunnels are not allowed on a computer (FIN-980; boot/src/hermes.rs,
+# `TUNNELS`): a tunnel exposes its owner's accounts and credit to
+# whoever finds the app behind it. The image ships none, and `cloudflared`
+# and `ngrok` by name say so and what does the job instead, `fragment
+# deploy`. A nudge, not a wall: root can still install a real one.
+COPY images/hermes/no-tunnel /usr/local/bin/cloudflared
+COPY images/hermes/no-tunnel /usr/local/bin/ngrok
 # The computer's Python environment, active in every login shell, as each
 # command of Hermes' terminal runs in one (docs/computers.md, "Python in
 # our Hermes image"): `python`, `pip` and `uv pip` are its, and what they
@@ -631,6 +638,15 @@ RUN env | sort > /tmp/env.now \
 COPY --from=simplex --chmod=0700 /simplex-chat /opt/fragment/bin/simplex-chat
 RUN /opt/fragment/bin/simplex-chat --version | grep -q 'v7\.0\.0\.12'
 COPY --from=ours / /
+# The only cloudflared and ngrok on the image's PATH and a login shell's are
+# ours, the stand-in, which says what to do instead: the build fails on a
+# base that ships either (FIN-980).
+RUN for t in cloudflared ngrok; do \
+      for d in $(echo "$PATH" | tr : ' ') /usr/local/bin /usr/bin /bin; do \
+        [ ! -e "$d/$t" ] || [ "$d/$t" = "/usr/local/bin/$t" ] || { echo "the image ships $d/$t" >&2; exit 1; }; \
+      done; \
+      "/usr/local/bin/$t" tunnel 2>&1 | grep -q 'publish it with `fragment deploy`' || exit 1; \
+    done
 # uv by name on every PATH (/usr/local/bin): Hermes' own, the release its
 # PM's lock pins, which the boot makes the Python environment with too.
 RUN uv="$(/opt/hermes/.venv/bin/python -c 'from pm._uv import _toolchain; print(_toolchain(realize=False)[0])')" \

@@ -1660,6 +1660,14 @@ own Bot Mode protocol is off in every profile
   placeholders an agent holds.
 - Hermes' own scheduler is off (decision 38): `hermes cron` refuses,
   pointing at `fragment schedule add --routine`.
+- Tunnels and port forwarding are not allowed (FIN-980): what a tunnel
+  exposes runs beside the agent, with its owner's connections and credit
+  behind the computer's swaps. Every agent is told so each turn
+  (`TUNNELS`, in the relay's hint), even when a skill suggests one, and
+  sent to `fragment deploy` instead. The image ships no tunnel:
+  `cloudflared` and `ngrok` are a stand-in (`images/hermes/no-tunnel`)
+  that exits 1 saying the same. It is a nudge, not a wall: root can
+  still install a real one.
 
 ### Root in our Hermes image
 
