@@ -871,10 +871,11 @@ then what shares it, and in each open window's header, with a globe
 while its link or public opens it.
 
 On a chat one of the owner's agents is in, `fragment members add` says
-"People here can ask your agent for things. It does them as that person,
-and anyone here can see what it finds." (`fragment_core::permit::
-asked_here`), and the sheet shows the agent's lend card: whoever is in a
-chat may ask its agents, which act as them (Who asked: mandates).
+"Anyone here can ask your agent to do anything you can, and see what it
+finds." (`fragment_core::permit::asked_here`), and the sheet shows the
+agent's card saying so: whoever is in its owner's chat may ask it, and
+it acts for its owner (Who asked: mandates, "In a room its owner shared
+it into").
 
 ### Invites by email
 
