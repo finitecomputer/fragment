@@ -53,6 +53,7 @@ use fragment_proto::{ErrorCode, IdentityKind};
 use serde_json::{json, Value};
 use worker::*;
 
+use crate::computer::calls::OwnKeys;
 use crate::config::Config;
 use crate::error::{CellError, CellResult};
 use crate::fragment::json_response;
@@ -210,19 +211,13 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
             let states = connection_states(env, cfg, workos_user(env, cfg, who), Some(&mut listed)).await?;
             // the person's computer keeps them, for its guest's next read; one
             // not made yet has nothing to tell
-            let told = json!({ "connections": states, "accounts": held_of(cfg, &listed) });
-            /// `computer/own-keys`' answer: the own keys it kept before the
-            /// move (M16) and could not hand to their Vault, still owed.
-            #[derive(serde::Deserialize)]
-            struct OwnKeys {
-                providers: Vec<String>,
-            }
+            let told = OwnKeys { connections: Some(states.clone()), accounts: Some(held_of(cfg, &listed)) };
             // their own keys are their Vault's, read once the computer has
-            // handed over any it kept, so one handed meanwhile by another
-            // touch is read too (Codex, #1345); with the hand-over gone, the
-            // two may be asked at once
-            let mut own: Vec<String> = match crate::routed::ask_object::<OwnKeys>(env, "COMPUTER", &computer, "computer/own-keys", &told).await {
-                Ok(keys) => keys.providers,
+            // handed over any it kept (its answer: those it still owes), so
+            // one handed meanwhile by another touch is read too (Codex,
+            // #1345); with the hand-over gone, the two may be asked at once
+            let mut own: Vec<String> = match crate::computer::call(env, &computer, &told).await {
+                Ok(owed) => owed.providers,
                 Err(e) if e.code == ErrorCode::NotFound => vec![],
                 Err(e) => return Err(e),
             };
@@ -567,7 +562,7 @@ async fn revoke_grant(env: &Env, cfg: &Config, api: &str, provider: &str, user: 
 async fn disconnected_told(env: &Env, cfg: &Config, computer: &str, provider: &str, user: Option<String>) -> CellResult<BTreeMap<String, ProviderState>> {
     let mut listed = BTreeMap::new();
     let states = connection_states(env, cfg, std::future::ready(Ok(user)), Some(&mut listed)).await?;
-    match crate::computer::ask(env, computer, "computer/own-keys", &json!({ "connections": states, "accounts": held_of(cfg, &listed) })).await {
+    match crate::computer::tell(env, computer, &OwnKeys { connections: Some(states.clone()), accounts: Some(held_of(cfg, &listed)) }).await {
         Ok(_) => Ok(states),
         Err(e) if e.code == ErrorCode::NotFound => Ok(states),
         Err(e) => {

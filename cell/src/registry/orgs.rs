@@ -631,11 +631,11 @@ impl RegistryCell {
             }
         }
         let computer = fragment_core::computer::default_computer_of(person);
-        match crate::computer::ask(&self.env, &computer, "computer/always-on", &json!({ "on": d.always_on })).await {
+        match crate::computer::tell(&self.env, &computer, &crate::computer::calls::AlwaysOn { on: d.always_on }).await {
             // no computer yet: its making asks for a push, and fails (to be
             // made again) when it cannot (cell/src/orgs.rs, `computer_made`)
             Err(e) if e.code == ErrorCode::NotFound => Ok(()),
-            answered => answered.map(|_| ()),
+            answered => answered,
         }
     }
 

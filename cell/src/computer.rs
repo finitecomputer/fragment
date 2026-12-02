@@ -5459,11 +5459,6 @@ impl ComputerCell {
     }
 }
 
-/// The internal call `path` with `body` on computer `id`.
-pub(crate) async fn ask(env: &Env, id: &str, path: &str, body: &Value) -> CellResult<Value> {
-    crate::routed::ask_object(env, "COMPUTER", id, path, body).await
-}
-
 /// Asks computer `id` `call` (calls.rs): its answer, read as the call's
 /// type, or its refusal as it named it (`routed::call`).
 pub(crate) fn call<'a, C: Call>(env: &'a Env, id: &'a str, call: &'a C) -> impl std::future::Future<Output = CellResult<C::Answer>> + 'a
@@ -5471,6 +5466,19 @@ where
     C::Answer: serde::de::DeserializeOwned,
 {
     crate::routed::call(env, "COMPUTER", id, call)
+}
+
+/// `call`, its answer unread: for a caller that needs only that it was
+/// done (a wake, an unassign), so no decoder of a computer's view comes
+/// into the cell for it.
+pub(crate) async fn tell<C: Call>(env: &Env, id: &str, call: &C) -> CellResult<()> {
+    crate::routed::call_bytes(env, "COMPUTER", id, call).await.map(drop)
+}
+
+/// `call`, its answer read as `A` (`routed::call_as`): a few fields of a
+/// computer's view, or a whole answer kept as it came.
+pub(crate) fn call_as<'a, C: Call, A: serde::de::DeserializeOwned + 'a>(env: &'a Env, id: &'a str, call: &'a C) -> impl std::future::Future<Output = CellResult<A>> + 'a {
+    crate::routed::call_as(env, "COMPUTER", id, call)
 }
 
 /// The own-key sign-in `nonce` names, begun on `computer` (its person's)

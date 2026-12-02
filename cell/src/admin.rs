@@ -18,6 +18,7 @@ use fragment_proto::org::{CompSeat, Comped, NamePayer, NewContentAdmin, SeatKind
 use fragment_proto::{limits, ErrorCode};
 use worker::{console_error, Env, Method, Request, Response};
 
+use crate::computer::calls as computer_calls;
 use crate::config::Config;
 use crate::error::{CellError, CellResult};
 use crate::orgs::{before, body, param};
@@ -175,9 +176,9 @@ async fn person_page(env: &Env, person: &str) -> CellResult<serde_json::Value> {
     let row = ask_registry(env, &admin::Person { person: person.to_string() }).await?;
     let ledger = crate::ledger::ask(env, person, &crate::ledger::Status {}).await.map_err(|e| CellError::new(e.code, e.message))?;
     let id = fragment_core::computer::default_computer_of(person);
-    let (computer, references) = match crate::computer::ask(env, &id, "computer/view", &serde_json::json!({})).await {
-        Ok(v) => (for_operators(v), crate::computer::ask(env, &id, "computer/references", &serde_json::json!({})).await?),
-        Err(e) if e.code == ErrorCode::NotFound => (serde_json::Value::Null, serde_json::Value::Null),
+    let (computer, references) = match crate::computer::call_as::<_, serde_json::Value>(env, &id, &computer_calls::View {}).await {
+        Ok(v) => (for_operators(v), Some(crate::computer::call(env, &id, &computer_calls::References {}).await?)),
+        Err(e) if e.code == ErrorCode::NotFound => (serde_json::Value::Null, None),
         Err(e) => return Err(e),
     };
     Ok(serde_json::json!({ "person": row, "ledger": ledger, "computer": computer, "references": references }))
@@ -193,7 +194,7 @@ async fn pin(env: &Env, by: &str, person: &str, bytes: &[u8]) -> CellResult<serd
     }
     let image = crate::computer::image_named(bytes)?;
     let id = fragment_core::computer::default_computer_of(person);
-    let view = crate::computer::ask(env, &id, "computer/pin", &serde_json::json!({ "image": image })).await.map_err(|e| match e.code {
+    let view = crate::computer::call_as::<_, serde_json::Value>(env, &id, &computer_calls::Pin { image: image.clone() }).await.map_err(|e| match e.code {
         ErrorCode::NotFound => CellError::new(ErrorCode::NotFound, format!("{person} has no computer yet")),
         _ => e,
     })?;
@@ -213,7 +214,7 @@ async fn start_from(env: &Env, by: &str, person: &str, bytes: &[u8]) -> CellResu
     }
     let save = crate::computer::save_named(bytes)?;
     let id = fragment_core::computer::default_computer_of(person);
-    let view = crate::computer::ask(env, &id, "computer/start-from", &serde_json::json!({ "save": save })).await.map_err(|e| match e.code {
+    let view = crate::computer::call_as::<_, serde_json::Value>(env, &id, &computer_calls::StartFrom { save }).await.map_err(|e| match e.code {
         ErrorCode::NotFound => CellError::new(ErrorCode::NotFound, format!("{person} has no computer yet")),
         _ => e,
     })?;

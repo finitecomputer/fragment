@@ -44,6 +44,7 @@ use serde_json::{json, Value};
 use worker::wasm_bindgen::JsValue;
 use worker::*;
 
+use crate::computer::calls::{self as computer_calls, ViewOwner};
 use crate::config::Config;
 use crate::error::{CellError, CellResult};
 use crate::fragment::{json_response, Caller, FragmentCell};
@@ -1140,9 +1141,8 @@ impl PrincipalCell {
                 }
             }
             Source::Save { computer, record } => {
-                let body = json!({ "owner": run.job.person, "record": record, "offset": c.done, "length": length });
-                let req = crate::routed::internal_request("computer/export-read", &body.to_string())?;
-                let mut resp = crate::routed::send(&self.env, "COMPUTER", computer, req).await?;
+                let read = computer_calls::ExportRead { owner: run.job.person.clone(), record: record.clone(), offset: c.done, length };
+                let mut resp = crate::routed::pass(&self.env, "COMPUTER", computer, &read).await?;
                 match resp.status_code() {
                     200 => resp.bytes().await?,
                     404 => return Err(fail(ExportFailure::SourceChanged, format!("its computer's save went away as it was copied ({}): export again", resp.text().await.unwrap_or_default()))),
@@ -1246,8 +1246,8 @@ impl PrincipalCell {
             return Err(fail(ExportFailure::TooMany, format!("{} fragments are shared with them; an export names at most {}", shared.len(), limits::SHARED_MAX)));
         }
         let computer = fragment_core::computer::default_computer_of(&person);
-        let computers = match crate::computer::ask(&self.env, &computer, "computer/view", &json!({})).await {
-            Ok(v) if v["owner"] == person.as_str() => vec![computer],
+        let computers = match crate::computer::call_as::<_, ViewOwner>(&self.env, &computer, &computer_calls::View {}).await {
+            Ok(v) if v.owner == person => vec![computer],
             Ok(_) => vec![],
             Err(e) if e.code == ErrorCode::NotFound => vec![],
             Err(e) => return Err(e.into()),
@@ -1775,7 +1775,8 @@ impl PrincipalCell {
         let person = run.job.person.clone();
         match step {
             CompStep::Facts => {
-                let view = crate::computer::ask(&self.env, &id, "computer/view", &json!({})).await?;
+                // kept whole in its run, as it came
+                let view: Value = crate::computer::call_as(&self.env, &id, &computer_calls::View {}).await?;
                 let mut skipped = vec![];
                 // a save as the computer answers it, each record's file
                 // named by `path` (its own, or one set aside)
@@ -1804,7 +1805,7 @@ impl PrincipalCell {
                 // wake that look runs counts), the last look waking nothing
                 let waited_from = *run.job.computer_waited_from.get_or_insert(js::now_ms());
                 let open = js::now_ms() - waited_from < limits::COMPUTER_WAIT_MAX_MS;
-                let v = crate::computer::ask(&self.env, &id, "computer/export", &json!({ "owner": person, "since": run.job.made_at, "wake": open })).await?;
+                let v = crate::computer::call(&self.env, &id, &computer_calls::Export { owner: person.clone(), since: Some(run.job.made_at), wake: open }).await?;
                 match core::computer_look(v["pending"] == true, js::now_ms() - waited_from, open) {
                     core::ComputerLook::Again => {
                         run.job.wait_until = js::now_ms() + limits::COMPUTER_WAIT_MS;
@@ -1812,7 +1813,7 @@ impl PrincipalCell {
                     }
                     // that look asked it a save: the ask goes, waking nothing
                     core::ComputerLook::GiveUp { drop: true } => {
-                        crate::computer::ask(&self.env, &id, "computer/export", &json!({ "owner": person, "since": run.job.made_at, "wake": false })).await?;
+                        crate::computer::call(&self.env, &id, &computer_calls::Export { owner: person.clone(), since: Some(run.job.made_at), wake: false }).await?;
                     }
                     core::ComputerLook::GiveUp { drop: false } | core::ComputerLook::Done => {}
                 }

@@ -52,6 +52,13 @@ impl Call for View {
     type Answer = ComputerView;
 }
 
+/// Whose a computer is, as its view names it: what an export and a test
+/// fleet's lever read of it (`routed::call_as`).
+#[derive(Deserialize)]
+pub(crate) struct ViewOwner {
+    pub owner: String,
+}
+
 /// An operator's view of the images it runs (orgs.rs, the person page):
 /// the whole references of the one it runs and of the one its next start
 /// runs, which a promotion copies (docs/computers.md, "Preview and
