@@ -1,12 +1,14 @@
 //! The operators' admin (docs/billing.md, "The operator's admin";
-//! decision 59), as far as the registry answers it: people and orgs, a
-//! page at a time; billing's health (its queues, the copies of Stripe's
-//! subscriptions); and the log of what operators did, written in the same
-//! turn as each act (`log_admin`). The router checked who asks.
+//! decision 59), as far as the registry holds it: the rows the operators'
+//! pages read (`Rows`), each read named here with its SQL and answered as
+//! stored, and the log of what operators did, written in the same turn as
+//! each act (`log_admin`, `Note`). The admin Worker turns those rows into
+//! its pages (admin/reads.rs), so no fragment's isolate carries that code
+//! (FIN-983). The router checked who asks.
 
-use fragment_core::org::Status;
-use fragment_proto::org::{AdminHealth, AdminLog, AdminLogEntry, AdminOrg, AdminOrgs, AdminPeople, AdminPerson, AdminSeat, Failing, GlancePerson, GlanceSignedIn, GlanceSignups, OrgRef, SeatKind};
+use fragment_core::glance::{NEW_PEOPLE_MAX, TROUBLE_MAX};
 use serde::Serialize;
+use worker::js_sys::Array;
 
 use super::calls::Call;
 use super::*;
@@ -17,86 +19,197 @@ pub(crate) const ADMIN_PAGE: u32 = 100;
 const ADMIN_LOG_MAX: i64 = 10_000;
 /// A log entry's detail, at most.
 pub(super) const DETAIL_MAX_BYTES: usize = 1_000;
+/// The reads one `Rows` names, at most: the glance names the most, four.
+const READS_MAX: usize = 4;
 
-/// `POST /admin/people`: people by identity after `after`, their latest
-/// email starting with `q` when it is named.
+/// `POST /admin/rows`: rows of the registry's that an operators' page reads,
+/// in one turn, as stored. It answers a JSON array holding each read's rows,
+/// in the order named, each row an object of its columns. Its asker names
+/// reads and the values they bind, never SQL.
 #[derive(Serialize, Deserialize)]
-pub(crate) struct People {
-    pub q: Option<String>,
-    pub after: Option<String>,
+pub(crate) struct Rows {
+    pub reads: Vec<Asked>,
 }
 
-impl Call for People {
-    const PATH: &'static str = "/admin/people";
-    type Answer = AdminPeople;
+impl Call for Rows {
+    const PATH: &'static str = "/admin/rows";
+    /// Each read's rows. Its asker reads them as rows of its own types
+    /// (`crate::ask_registry_as`).
+    type Answer = Vec<Vec<Value>>;
 }
 
-/// `POST /admin/person`: one person, as the list shows them.
+/// A read, and the values its SQL binds, in order, before a page's size
+/// (`Read::page`): text, an integer or null. `Owners` binds none: its
+/// values are the computers named. Made by its constructors below, which
+/// keep each read's values in its SQL's order.
 #[derive(Serialize, Deserialize)]
-pub(crate) struct Person {
-    pub person: String,
+pub(crate) struct Asked {
+    pub read: Read,
+    pub binds: Vec<Value>,
 }
 
-impl Call for Person {
-    const PATH: &'static str = "/admin/person";
-    type Answer = AdminPerson;
+/// The operators' reads of the registry's rows.
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum Read {
+    /// People by identity after the one named: a page.
+    People,
+    /// People whose latest email is LIKE the pattern named, by identity
+    /// after the one named: a page.
+    PeopleLike,
+    /// The person named.
+    Person,
+    /// The newest people, `NEW_PEOPLE_MAX`.
+    Newest,
+    /// When each of the newest people made their first agent.
+    FirstAgents,
+    /// People made since each of three times, and ever; people who signed
+    /// in since each of two.
+    Signups,
+    /// Orgs by id after the one named, a page, each with its invoiced mark
+    /// (`invoiced`, when set).
+    Orgs,
+    /// Billing's counts: orgs, seats, queued pushes, Stripe's newest event
+    /// and the oldest copy of a subscription.
+    Billing,
+    /// Pushes tried and failed, the most tries first, at most 50.
+    Failing,
+    /// The people whose computer each computer named is (at most
+    /// `TROUBLE_MAX`), their ids and latest emails.
+    Owners,
+    /// The log's entries before the number named, newest first: a page.
+    Log,
 }
 
-/// `POST /admin/orgs`: orgs by id after `after`.
-#[derive(Serialize, Deserialize)]
-pub(crate) struct Orgs {
-    pub after: Option<String>,
+/// A person as the operators' pages show them, and the WHERE that follows.
+macro_rules! person_select {
+    () => {
+        "SELECT i.id, i.created_at,
+  (SELECT email FROM subjects WHERE identity = i.id ORDER BY signed_in_at DESC LIMIT 1) AS email,
+  (SELECT MAX(signed_in_at) FROM subjects WHERE identity = i.id) AS last_sign_in,
+  m.id AS member, m.org, o.name AS org_name, o.status, m.seat, m.comped, m.admin, m.sleeps
+  FROM identities i LEFT JOIN org_members m ON m.person = i.id LEFT JOIN orgs o ON o.id = m.org"
+    };
 }
 
-impl Call for Orgs {
-    const PATH: &'static str = "/admin/orgs";
-    type Answer = AdminOrgs;
+impl Read {
+    /// Its statement: each `?` a value its asker binds, then, for a page,
+    /// its size.
+    fn sql(self) -> &'static str {
+        match self {
+            Read::People => concat!(person_select!(), " WHERE i.kind = 'person' AND i.id > ? ORDER BY i.id LIMIT ?"),
+            Read::PeopleLike => concat!(
+                person_select!(),
+                " WHERE i.kind = 'person' AND i.id > ? AND i.id IN (SELECT identity FROM subjects WHERE email LIKE ? ESCAPE '\\') ORDER BY i.id LIMIT ?"
+            ),
+            Read::Person => concat!(person_select!(), " WHERE i.kind = 'person' AND i.id = ?"),
+            Read::Newest => concat!(person_select!(), " WHERE i.kind = 'person' ORDER BY i.created_at DESC, i.id LIMIT ?"),
+            Read::FirstAgents => {
+                "SELECT owner, MIN(created_at) AS at FROM identities WHERE kind = 'agent' AND owner IN
+               (SELECT id FROM identities WHERE kind = 'person' ORDER BY created_at DESC, id LIMIT ?) GROUP BY owner"
+            }
+            Read::Signups => {
+                "SELECT (SELECT COUNT(*) FROM identities WHERE kind = 'person' AND created_at >= ?) AS hour,
+                        (SELECT COUNT(*) FROM identities WHERE kind = 'person' AND created_at >= ?) AS today,
+                        (SELECT COUNT(*) FROM identities WHERE kind = 'person' AND created_at >= ?) AS week,
+                        (SELECT COUNT(*) FROM identities WHERE kind = 'person') AS total,
+                        (SELECT COUNT(DISTINCT identity) FROM subjects WHERE signed_in_at >= ?) AS day_in,
+                        (SELECT COUNT(DISTINCT identity) FROM subjects WHERE signed_in_at >= ?) AS week_in"
+            }
+            Read::Orgs => {
+                "SELECT o.id, o.name, o.created_at, o.status, o.customer, o.subscription, o.period_end, o.cancel_at_end,
+               (SELECT COUNT(*) FROM org_members WHERE org = o.id AND admin = 1 AND person IS NOT NULL) AS admins,
+               (SELECT COUNT(*) FROM org_members WHERE org = o.id AND seat IS NOT NULL AND comped = 0) AS paid_seats,
+               (SELECT COUNT(*) FROM org_members WHERE org = o.id AND seat IS NOT NULL AND comped = 1) AS comped_seats,
+               (SELECT COUNT(*) FROM org_members WHERE org = o.id AND person IS NULL) AS pending
+             FROM orgs o WHERE o.id > ? ORDER BY o.id LIMIT ?"
+            }
+            Read::Billing => {
+                "SELECT (SELECT COUNT(*) FROM orgs WHERE status IN ('trialing', 'active', 'past_due')) AS paying,
+                        (SELECT COUNT(*) FROM orgs WHERE subscription IS NOT NULL AND status NOT IN ('trialing', 'active', 'past_due')) AS lapsed,
+                        (SELECT COUNT(*) FROM org_members WHERE seat IS NOT NULL AND comped = 0) AS seats_paid,
+                        (SELECT COUNT(*) FROM org_members WHERE seat IS NOT NULL AND comped = 1) AS seats_comped,
+                        (SELECT COUNT(*) FROM plan_syncs) AS plans,
+                        (SELECT COUNT(*) FROM quantity_syncs) AS quantities,
+                        (SELECT MAX(event_at) FROM orgs) AS last_event,
+                        (SELECT MIN(synced_at) FROM orgs WHERE subscription IS NOT NULL) AS oldest"
+            }
+            Read::Failing => {
+                "SELECT 'plan' AS queue, person AS target, tries, due FROM plan_syncs WHERE tries > 0
+                 UNION ALL SELECT 'quantity' AS queue, org AS target, tries, due FROM quantity_syncs WHERE tries > 0
+                 UNION ALL SELECT 'cancel' AS queue, subscription AS target, tries, due FROM stripe_cancels WHERE tries > 0
+                 ORDER BY tries DESC LIMIT 50"
+            }
+            Read::Owners => {
+                "SELECT i.id, (SELECT email FROM subjects WHERE identity = i.id ORDER BY signed_in_at DESC LIMIT 1) AS email FROM identities i WHERE i.kind = 'person'"
+            }
+            Read::Log => "SELECT n, at, operator, action, target, detail FROM admin_log WHERE n < ? ORDER BY n DESC LIMIT ?",
+        }
+    }
+
+    /// A page's size, bound last: the registry's bound, never its asker's.
+    fn page(self) -> Option<u32> {
+        match self {
+            Read::People | Read::PeopleLike | Read::Orgs | Read::Log => Some(ADMIN_PAGE),
+            Read::Newest | Read::FirstAgents => Some(NEW_PEOPLE_MAX),
+            Read::Person | Read::Signups | Read::Billing | Read::Failing | Read::Owners => None,
+        }
+    }
 }
 
-/// `POST /admin/health`.
-#[derive(Serialize, Deserialize)]
-pub(crate) struct Health {}
+impl Asked {
+    fn of(read: Read, binds: Vec<Value>) -> Asked {
+        Asked { read, binds }
+    }
 
-impl Call for Health {
-    const PATH: &'static str = "/admin/health";
-    type Answer = AdminHealth;
-}
+    /// People after `after`, those whose latest email is LIKE `like` when
+    /// it is named (`fragment_core::org::like_prefix`).
+    pub(crate) fn people(after: &str, like: Option<String>) -> Asked {
+        match like {
+            Some(like) => Asked::of(Read::PeopleLike, vec![after.into(), like.into()]),
+            None => Asked::of(Read::People, vec![after.into()]),
+        }
+    }
 
-/// `POST /admin/glance`: the operators' glance, as far as the registry
-/// answers it (signups, sign-ins, the newest people), at `now_ms`, the day
-/// starting at `day_start` (both checked by the router:
-/// `fragment_core::glance::day_start`), and whose each of `computers` is
-/// (at most `glance::TROUBLE_MAX`: those in trouble).
-#[derive(Serialize, Deserialize)]
-pub(crate) struct Glance {
-    pub now_ms: i64,
-    pub day_start: i64,
-    pub computers: Vec<String>,
-}
+    pub(crate) fn person(person: &str) -> Asked {
+        Asked::of(Read::Person, vec![person.into()])
+    }
 
-#[derive(Serialize, Deserialize)]
-pub(crate) struct Glanced {
-    pub signups: GlanceSignups,
-    pub signed_in: GlanceSignedIn,
-    pub new_people: Vec<GlancePerson>,
-    /// Each of the computers named that is a person's: (computer, person, their email).
-    pub owners: Vec<(String, String, Option<String>)>,
-}
+    pub(crate) fn newest() -> Asked {
+        Asked::of(Read::Newest, vec![])
+    }
 
-impl Call for Glance {
-    const PATH: &'static str = "/admin/glance";
-    type Answer = Glanced;
-}
+    pub(crate) fn first_agents() -> Asked {
+        Asked::of(Read::FirstAgents, vec![])
+    }
 
-/// `POST /admin/log`: the entries before `before`, newest first.
-#[derive(Serialize, Deserialize)]
-pub(crate) struct Log {
-    pub before: Option<u64>,
-}
+    /// Signups at `now_ms`, the day starting at `day_start` (checked by the
+    /// glance: `fragment_core::glance::day_start`).
+    pub(crate) fn signups(now_ms: i64, day_start: i64) -> Asked {
+        use fragment_core::glance::{DAY_MS, WEEK_MS};
+        Asked::of(Read::Signups, vec![(now_ms - 3_600_000).into(), day_start.into(), (now_ms - WEEK_MS).into(), (now_ms - DAY_MS).into(), (now_ms - WEEK_MS).into()])
+    }
 
-impl Call for Log {
-    const PATH: &'static str = "/admin/log";
-    type Answer = AdminLog;
+    pub(crate) fn orgs(after: &str) -> Asked {
+        Asked::of(Read::Orgs, vec![after.into()])
+    }
+
+    pub(crate) fn billing() -> Asked {
+        Asked::of(Read::Billing, vec![])
+    }
+
+    pub(crate) fn failing() -> Asked {
+        Asked::of(Read::Failing, vec![])
+    }
+
+    pub(crate) fn owners(computers: Vec<String>) -> Asked {
+        Asked::of(Read::Owners, computers.into_iter().map(Value::String).collect())
+    }
+
+    /// The log's entries before `before` (`None`: the newest).
+    pub(crate) fn log(before: Option<u64>) -> Asked {
+        Asked::of(Read::Log, vec![before.map_or(i64::MAX, |n| n as i64).into()])
+    }
 }
 
 /// `POST /admin/note`: an act of an operator's done elsewhere (a grant on
@@ -118,41 +231,13 @@ impl Call for Note {
     type Answer = ();
 }
 
-#[derive(Deserialize)]
-struct PersonRow {
-    id: String,
-    created_at: i64,
-    email: Option<String>,
-    last_sign_in: Option<i64>,
-    member: Option<String>,
-    org: Option<String>,
-    org_name: Option<String>,
-    status: Option<String>,
-    seat: Option<String>,
-    comped: Option<i64>,
-    admin: Option<i64>,
-    sleeps: Option<i64>,
-}
-
-const PERSON_SELECT: &str = "SELECT i.id, i.created_at,
-  (SELECT email FROM subjects WHERE identity = i.id ORDER BY signed_in_at DESC LIMIT 1) AS email,
-  (SELECT MAX(signed_in_at) FROM subjects WHERE identity = i.id) AS last_sign_in,
-  m.id AS member, m.org, o.name AS org_name, o.status, m.seat, m.comped, m.admin, m.sleeps
-  FROM identities i LEFT JOIN org_members m ON m.person = i.id LEFT JOIN orgs o ON o.id = m.org";
-
-impl PersonRow {
-    fn wire(self) -> CellResult<AdminPerson> {
-        let comped = self.comped.unwrap_or(0) != 0;
-        let status = self.status.as_deref().and_then(Status::parse);
-        let seat = match (&self.member, self.seat.as_deref()) {
-            (Some(id), Some(s)) => {
-                let kind = SeatKind::parse(s).ok_or_else(|| CellError::host(format!("org_members.seat of {id} is {s:?}")))?;
-                Some(AdminSeat { id: id.clone(), kind, comped, good: comped || status.is_some_and(Status::is_good), sleeps: self.sleeps.unwrap_or(0) != 0 })
-            }
-            _ => None,
-        };
-        let org = self.org.zip(self.org_name).map(|(id, name)| OrgRef { id, name });
-        Ok(AdminPerson { npub: self.id, email: self.email, joined_at: self.created_at, last_sign_in_at: self.last_sign_in, org, admin: self.admin.unwrap_or(0) != 0, seat })
+/// A value a read binds: text, an integer or null.
+fn bound(v: Value) -> CellResult<SqlStorageValue> {
+    match v {
+        Value::String(s) => Ok(s.into()),
+        Value::Number(n) => n.as_i64().map(SqlStorageValue::Integer).ok_or_else(|| CellError::invalid("a read binds integers, not fractions")),
+        Value::Null => Ok(SqlStorageValue::Null),
+        _ => Err(CellError::invalid("a read binds text, an integer or null")),
     }
 }
 
@@ -175,234 +260,71 @@ impl RegistryCell {
         self.exec("DELETE FROM admin_log WHERE n <= ?", vec![SqlStorageValue::Integer(n - ADMIN_LOG_MAX)])
     }
 
-    fn people(&self, b: People) -> CellResult<AdminPeople> {
-        let after = b.after.unwrap_or_default();
-        let limit = SqlStorageValue::Integer(ADMIN_PAGE.into());
-        let rows = match b.q.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
-            Some(q) => self.rows::<PersonRow>(
-                &format!("{PERSON_SELECT} WHERE i.kind = 'person' AND i.id > ? AND i.id IN (SELECT identity FROM subjects WHERE email LIKE ? ESCAPE '\\') ORDER BY i.id LIMIT ?"),
-                vec![after.as_str().into(), fragment_core::org::like_prefix(q).into(), limit],
-            )?,
-            None => self.rows::<PersonRow>(&format!("{PERSON_SELECT} WHERE i.kind = 'person' AND i.id > ? ORDER BY i.id LIMIT ?"), vec![after.as_str().into(), limit])?,
-        };
-        assert!(rows.len() <= ADMIN_PAGE as usize, "a page is bounded");
-        let next = (rows.len() == ADMIN_PAGE as usize).then(|| rows.last().map(|r| r.id.clone())).flatten();
-        Ok(AdminPeople { people: rows.into_iter().map(PersonRow::wire).collect::<CellResult<_>>()?, next })
+    /// Each read's rows (`Rows`), in one turn, as one JSON array: the rows
+    /// are the storage's own objects, written as JSON as they came, so the
+    /// registry decodes none of them.
+    fn rows_of(&self, b: Rows) -> CellResult<Response> {
+        if b.reads.len() > READS_MAX {
+            return Err(CellError::invalid(format!("a call names at most {READS_MAX} reads")));
+        }
+        let all = Array::new();
+        for asked in b.reads {
+            all.push(&self.read(asked)?);
+        }
+        crate::json_response::json_passed(js::json_of(&all)?.into_bytes())
     }
 
-    fn person(&self, b: Person) -> CellResult<AdminPerson> {
-        self.row::<PersonRow>(&format!("{PERSON_SELECT} WHERE i.kind = 'person' AND i.id = ?"), vec![b.person.as_str().into()])?
-            .ok_or_else(|| CellError::new(ErrorCode::NotFound, format!("no person {}", b.person)))?
-            .wire()
-    }
-
-    fn orgs_page(&self, b: Orgs) -> CellResult<AdminOrgs> {
-        #[derive(Deserialize)]
-        struct Row {
-            id: String,
-            name: String,
-            created_at: i64,
-            status: Option<String>,
-            customer: Option<String>,
-            subscription: Option<String>,
-            period_end: Option<i64>,
-            cancel_at_end: i64,
-            admins: u64,
-            paid_seats: u64,
-            comped_seats: u64,
-            pending: u64,
+    fn read(&self, Asked { read, binds }: Asked) -> CellResult<JsValue> {
+        if read == Read::Owners {
+            return self.owners(binds);
         }
-        let rows = self.rows::<Row>(
-            "SELECT o.id, o.name, o.created_at, o.status, o.customer, o.subscription, o.period_end, o.cancel_at_end,
-               (SELECT COUNT(*) FROM org_members WHERE org = o.id AND admin = 1 AND person IS NOT NULL) AS admins,
-               (SELECT COUNT(*) FROM org_members WHERE org = o.id AND seat IS NOT NULL AND comped = 0) AS paid_seats,
-               (SELECT COUNT(*) FROM org_members WHERE org = o.id AND seat IS NOT NULL AND comped = 1) AS comped_seats,
-               (SELECT COUNT(*) FROM org_members WHERE org = o.id AND person IS NULL) AS pending
-             FROM orgs o WHERE o.id > ? ORDER BY o.id LIMIT ?",
-            vec![b.after.unwrap_or_default().into(), SqlStorageValue::Integer(ADMIN_PAGE.into())],
-        )?;
-        let next = (rows.len() == ADMIN_PAGE as usize).then(|| rows.last().map(|r| r.id.clone())).flatten();
-        let mut orgs = Vec::with_capacity(rows.len());
-        // bounded: a page of ADMIN_PAGE orgs, a mark's one read each
-        for r in rows {
-            let invoiced = self.invoiced(&r.id)?;
-            orgs.push(AdminOrg {
-                id: r.id,
-                name: r.name,
-                created_at: r.created_at,
-                status: r.status,
-                customer: r.customer,
-                subscription: r.subscription,
-                period_end: r.period_end,
-                cancel_at_end: r.cancel_at_end != 0,
-                admins: r.admins,
-                paid_seats: r.paid_seats,
-                comped_seats: r.comped_seats,
-                pending: r.pending,
-                invoiced,
-            });
+        let sql = read.sql();
+        let mut values = binds.into_iter().map(bound).collect::<CellResult<Vec<_>>>()?;
+        // its asker's values, then a page's size: every `?` bound once
+        let named = sql.bytes().filter(|b| *b == b'?').count() - usize::from(read.page().is_some());
+        if values.len() != named {
+            return Err(CellError::invalid(format!("this read binds {named} values, not {}", values.len())));
         }
-        Ok(AdminOrgs { orgs, next })
-    }
-
-    fn health(&self) -> CellResult<AdminHealth> {
-        #[derive(Deserialize)]
-        struct Row {
-            paying: u64,
-            lapsed: u64,
-            seats_paid: u64,
-            seats_comped: u64,
-            plans: u64,
-            quantities: u64,
-            last_event: Option<i64>,
-            oldest: Option<i64>,
-        }
-        let r = self
-            .row::<Row>(
-                "SELECT (SELECT COUNT(*) FROM orgs WHERE status IN ('trialing', 'active', 'past_due')) AS paying,
-                        (SELECT COUNT(*) FROM orgs WHERE subscription IS NOT NULL AND status NOT IN ('trialing', 'active', 'past_due')) AS lapsed,
-                        (SELECT COUNT(*) FROM org_members WHERE seat IS NOT NULL AND comped = 0) AS seats_paid,
-                        (SELECT COUNT(*) FROM org_members WHERE seat IS NOT NULL AND comped = 1) AS seats_comped,
-                        (SELECT COUNT(*) FROM plan_syncs) AS plans,
-                        (SELECT COUNT(*) FROM quantity_syncs) AS quantities,
-                        (SELECT MAX(event_at) FROM orgs) AS last_event,
-                        (SELECT MIN(synced_at) FROM orgs WHERE subscription IS NOT NULL) AS oldest",
-                vec![],
-            )?
-            .ok_or_else(|| CellError::host("COUNT answered no row"))?;
-        #[derive(Deserialize)]
-        struct F {
-            queue: String,
-            target: String,
-            tries: u64,
-            due: i64,
-        }
-        let failing = self
-            .rows::<F>(
-                "SELECT 'plan' AS queue, person AS target, tries, due FROM plan_syncs WHERE tries > 0
-                 UNION ALL SELECT 'quantity' AS queue, org AS target, tries, due FROM quantity_syncs WHERE tries > 0
-                 UNION ALL SELECT 'cancel' AS queue, subscription AS target, tries, due FROM stripe_cancels WHERE tries > 0
-                 ORDER BY tries DESC LIMIT 50",
-                vec![],
-            )?
-            .into_iter()
-            .map(|f| Failing { queue: f.queue, target: f.target, tries: f.tries, due: f.due })
-            .collect();
-        Ok(AdminHealth {
-            orgs_paying: r.paying,
-            orgs_lapsed: r.lapsed,
-            seats_paid: r.seats_paid,
-            seats_comped: r.seats_comped,
-            plan_pushes_queued: r.plans,
-            quantity_pushes_queued: r.quantities,
-            failing,
-            last_event_at: r.last_event,
-            oldest_copy_at: r.oldest,
-        })
-    }
-
-    fn glance(&self, b: Glance) -> CellResult<Glanced> {
-        use fragment_core::glance::{DAY_MS, NEW_PEOPLE_MAX, TROUBLE_MAX, WEEK_MS};
-        if b.computers.len() > TROUBLE_MAX {
-            return Err(CellError::invalid(format!("a glance names at most {TROUBLE_MAX} computers")));
-        }
-        #[derive(Deserialize)]
-        struct Counts {
-            hour: u64,
-            today: u64,
-            week: u64,
-            total: u64,
-            day_in: u64,
-            week_in: u64,
-        }
-        let at = |ms: i64| SqlStorageValue::Integer(ms);
-        let c = self
-            .row::<Counts>(
-                "SELECT (SELECT COUNT(*) FROM identities WHERE kind = 'person' AND created_at >= ?) AS hour,
-                        (SELECT COUNT(*) FROM identities WHERE kind = 'person' AND created_at >= ?) AS today,
-                        (SELECT COUNT(*) FROM identities WHERE kind = 'person' AND created_at >= ?) AS week,
-                        (SELECT COUNT(*) FROM identities WHERE kind = 'person') AS total,
-                        (SELECT COUNT(DISTINCT identity) FROM subjects WHERE signed_in_at >= ?) AS day_in,
-                        (SELECT COUNT(DISTINCT identity) FROM subjects WHERE signed_in_at >= ?) AS week_in",
-                vec![at(b.now_ms - 3_600_000), at(b.day_start), at(b.now_ms - WEEK_MS), at(b.now_ms - DAY_MS), at(b.now_ms - WEEK_MS)],
-            )?
-            .ok_or_else(|| CellError::host("COUNT answered no row"))?;
-        let newest = self.rows::<PersonRow>(&format!("{PERSON_SELECT} WHERE i.kind = 'person' ORDER BY i.created_at DESC, i.id LIMIT ?"), vec![SqlStorageValue::Integer(NEW_PEOPLE_MAX.into())])?;
-        assert!(newest.len() <= NEW_PEOPLE_MAX as usize, "the newest are bounded");
-        #[derive(Deserialize)]
-        struct FirstAgent {
-            owner: String,
-            at: i64,
-        }
-        let agents = self.rows::<FirstAgent>(
-            "SELECT owner, MIN(created_at) AS at FROM identities WHERE kind = 'agent' AND owner IN
-               (SELECT id FROM identities WHERE kind = 'person' ORDER BY created_at DESC, id LIMIT ?) GROUP BY owner",
-            vec![SqlStorageValue::Integer(NEW_PEOPLE_MAX.into())],
-        )?;
-        let mut new_people = Vec::with_capacity(newest.len());
-        for row in newest {
-            let p = row.wire()?;
-            let agent_at = agents.iter().find(|a| a.owner == p.npub).map(|a| a.at);
-            let computer = fragment_core::computer::default_computer_of(&p.npub);
-            new_people.push(GlancePerson { npub: p.npub, email: p.email, joined_at: p.joined_at, last_sign_in_at: p.last_sign_in_at, seat: p.seat, agent_at, computer, computer_up: None });
-        }
-        // whose: a person's computer's id is its owner's hash, so each
-        // person is hashed (a few thousand: microseconds each) when any
-        // computer is named
-        let mut owners = Vec::new();
-        if !b.computers.is_empty() {
-            #[derive(Deserialize)]
-            struct Id {
-                id: String,
-                email: Option<String>,
-            }
-            let people = self.rows::<Id>(
-                "SELECT i.id, (SELECT email FROM subjects WHERE identity = i.id ORDER BY signed_in_at DESC LIMIT 1) AS email FROM identities i WHERE i.kind = 'person'",
-                vec![],
-            )?;
-            for p in people {
-                let computer = fragment_core::computer::default_computer_of(&p.id);
-                if b.computers.contains(&computer) {
-                    owners.push((computer, p.id, p.email));
+        values.extend(read.page().map(|n| SqlStorageValue::Integer(n.into())));
+        seat_log::refuse(sql)?;
+        let rows = self.state.storage().sql().exec(sql, values)?.collect::<Result<Array>>()?;
+        if read == Read::Orgs {
+            // bounded: a page of ADMIN_PAGE orgs, a mark's one read each
+            for row in rows.iter() {
+                if let Some(mark) = self.invoiced(&js::text_property(&row, "id")?)? {
+                    js::set_property(&row, "invoiced", &js::to_js(&mark))?;
                 }
             }
         }
-        Ok(Glanced {
-            signups: GlanceSignups { hour: c.hour, today: c.today, week: c.week, total: c.total },
-            signed_in: GlanceSignedIn { day: c.day_in, week: c.week_in },
-            new_people,
-            owners,
-        })
+        Ok(rows.into())
     }
 
-    fn log_page(&self, b: Log) -> CellResult<AdminLog> {
-        #[derive(Deserialize)]
-        struct Row {
-            n: u64,
-            at: i64,
-            operator: String,
-            action: String,
-            target: String,
-            detail: String,
+    /// Whose each computer named is: a person's computer's id is its
+    /// owner's hash (`default_computer_of`), so each person is hashed (a
+    /// few thousand: microseconds each) when any computer is named.
+    fn owners(&self, computers: Vec<Value>) -> CellResult<JsValue> {
+        if computers.len() > TROUBLE_MAX {
+            return Err(CellError::invalid(format!("a read names at most {TROUBLE_MAX} computers")));
         }
-        let before = b.before.map_or(i64::MAX, |n| n as i64);
-        let rows = self.rows::<Row>(
-            "SELECT n, at, operator, action, target, detail FROM admin_log WHERE n < ? ORDER BY n DESC LIMIT ?",
-            vec![SqlStorageValue::Integer(before), SqlStorageValue::Integer(ADMIN_PAGE.into())],
-        )?;
-        let next = (rows.len() == ADMIN_PAGE as usize).then(|| rows.last().map(|r| r.n)).flatten();
-        let entries = rows.into_iter().map(|r| AdminLogEntry { n: r.n, at: r.at, operator: r.operator, action: r.action, target: r.target, detail: r.detail }).collect();
-        Ok(AdminLog { entries, next })
+        let computers = computers.into_iter().map(|c| c.as_str().map(str::to_string).ok_or_else(|| CellError::invalid("a computer is named by its id"))).collect::<CellResult<Vec<_>>>()?;
+        let found = Array::new();
+        if computers.is_empty() {
+            return Ok(found.into());
+        }
+        let sql = Read::Owners.sql();
+        seat_log::refuse(sql)?;
+        for row in self.state.storage().sql().exec(sql, vec![])? {
+            let row = row?;
+            if computers.contains(&fragment_core::computer::default_computer_of(&js::text_property(&row, "id")?)) {
+                found.push(&row);
+            }
+        }
+        Ok(found.into())
     }
 
     pub(super) fn admin_route(&self, path: &str, bytes: &[u8]) -> Option<CellResult<Response>> {
         Some(match path {
-            People::PATH => reply::<People>(body(bytes).and_then(|b| self.people(b))),
-            Person::PATH => reply::<Person>(body(bytes).and_then(|b| self.person(b))),
-            Orgs::PATH => reply::<Orgs>(body(bytes).and_then(|b| self.orgs_page(b))),
-            Health::PATH => reply::<Health>(self.health()),
-            Glance::PATH => reply::<Glance>(body(bytes).and_then(|b| self.glance(b))),
-            Log::PATH => reply::<Log>(body(bytes).and_then(|b| self.log_page(b))),
+            Rows::PATH => body(bytes).and_then(|b| self.rows_of(b)),
             Note::PATH => reply::<Note>(body::<Note>(bytes).and_then(|b| match (&b.request, fragment_core::ledger::org::Payer::parse(&b.target)) {
                 (Some(request), Some(fragment_core::ledger::org::Payer::Org(org))) => self.org_noted(&org, request, &b),
                 _ => self.log_admin(&b.by, &b.action, &b.target, &b.detail),
