@@ -142,8 +142,11 @@ hold a real key or token, and never ask anyone for one.
 
 `GOOGLE_OAUTH_ACCESS_TOKEN` is set while your owner has Google connected
 (in Settings): load the `google-workspace-finite` skill for anything
-Google. Each service they connect has its own skill, and you call its
-API with `fragment connection call`. `not_connected` means your owner
+Google. When your owner grants several accounts for a provider, run
+`fragment connection accounts <provider>` to list them and pass `--account`
+to `fragment connection call` (or `GOOGLE_ACCOUNT=...` to `gws`). Each
+service they connect has its own skill, and you call its API with
+`fragment connection call`. `not_connected` means your owner
 has not connected it, or left you out: ask them to, and it reaches you
 within seconds. `PERPLEXITY_API_KEY`, `XAI_API_KEY` and the other keys
 go as each provider's SDK sends them.

@@ -951,9 +951,19 @@ label.settings-line { cursor: pointer; }
 .provider-account-row { display: flex; flex-direction: column; gap: 4px; }
 .provider-account-row .provider-head { display: flex; align-items: flex-start; gap: 12px; }
 .provider-account-row .provider-identity { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; }
+.provider-account-nickname { font: var(--type-control); color: var(--text-primary); overflow-wrap: anywhere; }
+.provider-account-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.provider-account-default { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px; background: var(--bg-active); font: var(--type-body-sm); color: var(--text-primary); }
+.provider-nickname-form { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
+.provider-nickname-form[hidden] { display: none; }
+.provider-nickname-form input { font: var(--type-field); height: 30px; min-width: 0; width: 200px; max-width: 100%; padding: 0 8px; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--bg-card); color: var(--text-primary); }
 .provider-account-row .provider-state { display: inline; width: auto; height: auto; font: var(--type-body-sm); color: var(--text-secondary); }
 .provider-account-row .provider-state.connected { color: var(--success); }
 .provider-account-row .provider-state.needs_reauthorization, .provider-account-row .provider-state.disconnecting { color: var(--danger-text); }
+.provider-agent-accounts { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 6px; }
+.provider-account-chip { font: var(--type-body-sm); padding: 3px 10px; border: 1px solid var(--border-strong); border-radius: 999px; background: transparent; color: var(--text-secondary); cursor: pointer; }
+.provider-account-chip[aria-pressed="true"] { border-color: var(--success); background: var(--surface-muted); color: var(--text-primary); }
+.provider-account-chip:disabled { opacity: .6; }
 .provider-account-pick { font: var(--type-field); height: 30px; max-width: 220px; margin: 0 0 6px auto; padding: 0 6px; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--bg-card); color: var(--text-primary); }
 .provider-block { padding: 14px 0 0; margin-top: 8px; border-top: 1px solid var(--border-strong); }
 .provider-block.dim { opacity: .5; }

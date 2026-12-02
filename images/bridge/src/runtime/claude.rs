@@ -323,6 +323,8 @@ struct Proc {
     started: bool,
     /// What it was started with (`--model`, `--effort`: `flags`).
     flags: ClaudeSettings,
+    /// Credential environment variables it was started with.
+    env_vars: Vec<(String, String)>,
 }
 
 /// One question of an `AskUserQuestion` call, shown as a card.
@@ -1168,6 +1170,59 @@ pub fn agents_md(agent: &Agent) -> String {
 /// only from v2.1.277). An agent's own `CLAUDE.md` is never written over.
 pub const CLAUDE_MD: &str = "@AGENTS.md\n";
 
+/// The credential environment variables a Claude process is started with
+/// (first occurrence per variable name wins, matching Hermes' `credential_vars`).
+fn credential_env_vars(agent: &Agent) -> Vec<(String, String)> {
+    let mut vars: Vec<(String, String)> = Vec::new();
+    for cred in &agent.credentials {
+        for e in cred.env.iter().filter(|e| !withheld(e)) {
+            if !vars.iter().any(|(n, _)| n == e) {
+                vars.push((e.clone(), cred.placeholder.clone()));
+            }
+        }
+    }
+    vars
+}
+
+/// Writes the agent's multi-account connections catalog (`FRAGMENT_CONNECTIONS_FILE`)
+/// atomically inside `cwd` when its contents changed, without following any
+/// guest-controlled symlinks (`create_new` with a random name + `fchown` on the
+/// open file descriptor + atomic rename).
+fn write_connections_file(cwd: &Path, agent: &Agent, run_as: Option<(u32, u32)>) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::io::AsRawFd;
+    let path = cwd.join(crate::runtime::CLAUDE_CONNECTIONS_FILE);
+    let text = crate::runtime::connections_json(agent);
+    let unchanged = std::fs::symlink_metadata(&path)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+        && std::fs::read_to_string(&path).ok().as_deref() == Some(text.as_str());
+    if !unchanged {
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
+            ^ TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let tmp = cwd.join(format!("{}.{}-{:016x}.tmp", crate::runtime::CLAUDE_CONNECTIONS_FILE, std::process::id(), nonce));
+        let write_result = (|| -> std::io::Result<()> {
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+            f.write_all(text.as_bytes())?;
+            if let Some((uid, gid)) = run_as {
+                // SAFETY: `f` is an open file descriptor we created with O_CREAT|O_EXCL.
+                if unsafe { libc::fchown(f.as_raw_fd(), uid, gid) } != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            drop(f);
+            std::fs::rename(&tmp, &path)?;
+            Ok(())
+        })();
+        if write_result.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        write_result?;
+    }
+    Ok(path)
+}
+
 /// The agent's working directory, made ready for its `claude`: its own
 /// (`run_as`'s), with its `AGENTS.md` as it is now and a `CLAUDE.md` that
 /// reads it if it has none.
@@ -1186,6 +1241,7 @@ pub fn prepare(cwd: &Path, agent: &Agent, run_as: Option<(u32, u32)>) -> std::io
         std::fs::write(&claude, CLAUDE_MD)?;
         own(&claude)?;
     }
+    write_connections_file(cwd, agent, run_as)?;
     Ok(())
 }
 
@@ -1195,11 +1251,14 @@ pub fn prepare(cwd: &Path, agent: &Agent, run_as: Option<(u32, u32)>) -> std::io
 #[allow(clippy::too_many_arguments)]
 async fn begin(cfg: &ClaudeConfig, ts: &TurnStart, cwd: &Path, id: &str, proc: &mut Option<Proc>, turn: &mut Option<Turn>, events: &mpsc::Sender<Event>, lease: Lease) {
     let message = message(ts);
-    // its agent asks another model or effort now (`agent.json`'s `claude`):
+    let _ = write_connections_file(cwd, &ts.agent, cfg.run_as);
+    // its agent asks another model or effort now (`agent.json`'s `claude`),
+    // or its credential env vars changed (e.g. default account switched):
     // the process it idles in stops between turns, and this turn resumes
     // the session on the new ones
     let flags = flags(cfg, &ts.agent);
-    if let Some(p) = proc.take_if(|p| p.flags != flags) {
+    let env_vars = credential_env_vars(&ts.agent);
+    if let Some(p) = proc.take_if(|p| p.flags != flags || p.env_vars != env_vars) {
         crate::ev!("claude.flags_changed", { "turn": ts.turn, "from": p.flags, "to": flags });
         stop(p).await;
     }
@@ -1248,13 +1307,14 @@ fn spawn(cfg: &ClaudeConfig, agent: &Agent, cwd: &Path, id: &str, resume: bool) 
     c.current_dir(cwd);
     // its terminal's `fragment` acts as the agent, for its owner, as a
     // Hermes agent's does (its profile's environment)
-    c.env("FRAGMENT_AS_AGENT", &agent.fragment).env("FRAGMENT_FOR", &agent.owner);
+    c.env("FRAGMENT_AS_AGENT", &agent.fragment)
+        .env("FRAGMENT_FOR", &agent.owner)
+        .env("FRAGMENT_CONNECTIONS_FILE", cwd.join(crate::runtime::CLAUDE_CONNECTIONS_FILE));
     // the agent's connections, as every runtime's tools get them: a
     // placeholder its computer's egress swaps (never a model's key)
-    for cred in &agent.credentials {
-        for e in cred.env.iter().filter(|e| !withheld(e)) {
-            c.env(e, &cred.placeholder);
-        }
+    let env_vars = credential_env_vars(agent);
+    for (e, placeholder) in &env_vars {
+        c.env(e, placeholder);
     }
     c.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     let mut child = c.spawn().map_err(|e| match e.kind() {
@@ -1293,7 +1353,7 @@ fn spawn(cfg: &ClaudeConfig, agent: &Agent, cwd: &Path, id: &str, resume: bool) 
         }
     });
     crate::ev!("claude.start", { "agent": agent.fragment, "session": id, "resume": resume });
-    Ok(Proc { child, stdin, lines, stderr, resumed: resume, started: false, flags })
+    Ok(Proc { child, stdin, lines, stderr, resumed: resume, started: false, flags, env_vars })
 }
 
 async fn write(stdin: &mut ChildStdin, v: &Value) -> std::io::Result<()> {

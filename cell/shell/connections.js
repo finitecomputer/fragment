@@ -137,12 +137,13 @@ export function createConnections({ api, el, section, named, seg, computer, getA
   const notAllowed = (p, missing) => el("span", "provider-detail provider-missing", `Not allowed: ${[...new Set(missing.map((s) => scopeName(p, s)))].join(", ")}`);
   // An account of several, for people: its label, or the provider's name.
   const accountLabel = (p, a) => a.account ?? `A ${providerLabel(p)} account`;
+  const accountDisplay = (p, a) => (a.nickname ? `${a.nickname} · ${accountLabel(p, a)}` : accountLabel(p, a));
   // A connection that takes several accounts: each of the person's, oldest
-  // first, with its label and state, what it was not allowed with a
-  // Reconnect to add (that account), and its own Disconnect. One whose
-  // disconnect did not finish (Pipes holds it still) says so, with
-  // Disconnect again, and nothing else.
-  function accountsList(p) {
+  // first, with its optional nickname, default badge, label and state, what
+  // it was not allowed with a Reconnect to add (that account), and its own
+  // Rename, Make default and Disconnect. One whose disconnect did not finish
+  // (Pipes holds it still) says so, with Disconnect again, and nothing else.
+  function accountsList(p, theirs) {
     const list = el("div", "provider-accounts");
     for (const a of p.accounts) {
       const item = el("div", "provider-account-row");
@@ -151,7 +152,20 @@ export function createConnections({ api, el, section, named, seg, computer, getA
       const head = el("div", "provider-head");
       const who = el("div", "provider-identity");
       const stateName = a.disconnecting ? "Disconnecting didn't finish" : PROVIDER_STATE[a.state] ?? a.state;
-      who.append(el("span", "provider-account", accountLabel(p, a)), el("span", `provider-state ${a.disconnecting ? "disconnecting" : a.state}`, stateName));
+      if (!a.disconnecting && a.nickname) {
+        const nick = el("span", "provider-account-nickname", a.nickname);
+        nick.dataset.nickname = a.nickname;
+        who.append(nick);
+      }
+      who.append(el("span", "provider-account", accountLabel(p, a)));
+      const meta = el("span", "provider-account-meta");
+      meta.append(el("span", `provider-state ${a.disconnecting ? "disconnecting" : a.state}`, stateName));
+      if (!a.disconnecting && a.default && theirs.length >= 2) {
+        const def = el("span", "provider-account-default", "Default");
+        def.dataset.default = "true";
+        meta.append(def);
+      }
+      who.append(meta);
       if (!a.disconnecting && a.access) who.append(accessSaid(a.access));
       const actions = el("div", "settings-actions");
       const said = el("span", "muted provider-detail provider-said");
@@ -175,18 +189,96 @@ export function createConnections({ api, el, section, named, seg, computer, getA
       }
       if (a.state === "connected" && a.access === "read") actions.append(allowChanges(p, said, { account: a.id }));
       if (a.state === "connected" && a.access === "write") details.push(readOnlyHow());
-      actions.append(disconnectButton(p, said, a));
+      if (a.state === "connected" && theirs.length >= 2 && !a.default) {
+        const setDef = el("button", "quiet", "Make default");
+        setDef.type = "button";
+        setDef.dataset.action = "set-default";
+        setDef.onclick = async () => {
+          const visit = asks.now("settings");
+          setDef.disabled = true;
+          said.textContent = "";
+          openSheet = { provider: p.provider, visit };
+          try {
+            await api("PUT", `/api/connections/${encodeURIComponent(p.provider)}/accounts/${encodeURIComponent(a.id)}`, { default: true });
+            await reopenSettings();
+          } catch (e) {
+            said.textContent = e.message;
+            setDef.disabled = false;
+          }
+        };
+        actions.append(setDef);
+      }
+      // Inline nickname editor (optional, max 40 chars)
+      const nickForm = el("form", "provider-nickname-form");
+      nickForm.hidden = true;
+      const nickInput = el("input");
+      nickInput.type = "text";
+      nickInput.maxLength = 40;
+      nickInput.placeholder = "Nickname (e.g. Work, Personal)";
+      nickInput.setAttribute("aria-label", `Nickname for ${accountLabel(p, a)}`);
+      nickInput.value = a.nickname ?? "";
+      const nickSave = el("button", "quiet", "Save");
+      nickSave.type = "submit";
+      nickForm.append(nickInput, nickSave);
+      if (a.nickname) {
+        const nickClear = el("button", "quiet", "Clear");
+        nickClear.type = "button";
+        nickClear.dataset.action = "clear-nickname";
+        nickClear.onclick = async () => {
+          const visit = asks.now("settings");
+          nickClear.disabled = true;
+          nickSave.disabled = true;
+          said.textContent = "";
+          openSheet = { provider: p.provider, visit };
+          try {
+            await api("PUT", `/api/connections/${encodeURIComponent(p.provider)}/accounts/${encodeURIComponent(a.id)}`, { nickname: null });
+            await reopenSettings();
+          } catch (e) {
+            said.textContent = e.message;
+            nickClear.disabled = false;
+            nickSave.disabled = false;
+          }
+        };
+        nickForm.append(nickClear);
+      }
+      nickForm.onsubmit = async (e) => {
+        e.preventDefault();
+        const visit = asks.now("settings");
+        nickSave.disabled = true;
+        said.textContent = "";
+        openSheet = { provider: p.provider, visit };
+        const value = nickInput.value.trim();
+        try {
+          await api("PUT", `/api/connections/${encodeURIComponent(p.provider)}/accounts/${encodeURIComponent(a.id)}`, { nickname: value || null });
+          await reopenSettings();
+        } catch (err) {
+          said.textContent = err.message;
+          nickSave.disabled = false;
+        }
+      };
+      const rename = el("button", "quiet", a.nickname ? "Rename" : "Nickname");
+      rename.type = "button";
+      rename.dataset.action = "nickname";
+      rename.onclick = () => {
+        nickForm.hidden = !nickForm.hidden;
+        if (!nickForm.hidden) {
+          nickInput.focus();
+          nickInput.select();
+        }
+      };
+      actions.append(rename, disconnectButton(p, said, a));
       head.append(who, actions);
-      item.append(head, ...details, said);
+      item.append(head, nickForm, ...details, said);
       list.append(item);
     }
     return list;
   }
-  // Which of the person's accounts an agent uses there: Default (the oldest
-  // connected) first, then each of theirs, its state said where it is not
-  // connected, and the agent's saved pick as it is stored, gone or not, so
-  // a pick the platform refuses (one to reconnect) is never shown as another.
-  // Shown with two or more accounts, or a saved pick to change.
+  // Which of the person's accounts an agent uses by default: Default (the
+  // owner's chosen default, else oldest connected) first, then each of
+  // theirs, its state said where it is not connected, and the agent's saved
+  // pick as it is stored, gone or not, so a pick the platform refuses (one
+  // to reconnect) is never shown as another. Shown with two or more accounts,
+  // or a saved pick to change.
   function accountPick(p, a, theirs) {
     const pick = el("select", "provider-account-pick");
     pick.dataset.agent = a.fragment;
@@ -196,26 +288,77 @@ export function createConnections({ api, el, section, named, seg, computer, getA
       o.value = value;
       pick.append(o);
     };
-    const first = theirs.find((c) => c.state === "connected");
-    option("", first ? `Default (${accountLabel(p, first)})` : "Default");
-    for (const c of theirs) option(c.id, c.state === "connected" ? accountLabel(p, c) : `${accountLabel(p, c)} (needs reconnecting)`);
+    const existingSet = a.accountSets?.[p.provider];
+    const choices = Array.isArray(existingSet) ? theirs.filter((c) => existingSet.includes(c.id)) : theirs;
+    const first = choices.find((c) => c.default && c.state === "connected") ?? choices.find((c) => c.state === "connected");
+    option("", first ? `Default (${accountDisplay(p, first)})` : "Default");
+    for (const c of choices) option(c.id, c.state === "connected" ? accountDisplay(p, c) : `${accountDisplay(p, c)} (needs reconnecting)`);
     const mine = a.accounts?.[p.provider];
-    if (mine && !theirs.some((c) => c.id === mine)) option(mine, "An account no longer connected (the default is used)");
+    if (mine && !choices.some((c) => c.id === mine)) option(mine, "An account no longer connected (the default is used)");
     pick.value = mine ?? "";
     pick.onchange = async () => {
       const visit = asks.now("settings");
       pick.disabled = true;
-      // Default is no pick: the agent follows it
+      openSheet = { provider: p.provider, visit };
+      // Default is no pick: the agent follows the owner's default
       const account = pick.value || null;
+      const payload = { account };
+      if (Array.isArray(existingSet)) {
+        if (existingSet.length === theirs.length && account === null) payload.accounts = null;
+        else payload.accounts = existingSet;
+      }
       let refused = null;
       try {
-        computerIs(await api("PUT", `/api/computers/${seg(computer().computer)}/agents/${seg(a.fragment)}/accounts/${encodeURIComponent(p.provider)}`, { account }));
+        computerIs(await api("PUT", `/api/computers/${seg(computer().computer)}/agents/${seg(a.fragment)}/accounts/${encodeURIComponent(p.provider)}`, payload));
       } catch (e) {
         refused = e;
       }
       await reopenSettings(refused && asks.current(visit) ? ["That was not changed", refused.message] : null);
     };
     return pick;
+  }
+  // Per-account access toggles for an agent when two or more accounts are
+  // connected: lets the owner allow one, several, or all accounts for that
+  // agent while keeping un-narrowed agents automatically open to new ones.
+  function agentAccountsToggle(p, a, theirs) {
+    const wrap = el("div", "provider-agent-accounts");
+    wrap.dataset.agent = a.fragment;
+    const explicitSet = a.accountSets?.[p.provider];
+    const legacyPick = a.accounts?.[p.provider];
+    const current = new Set(
+      Array.isArray(explicitSet)
+        ? explicitSet
+        : legacyPick && theirs.some((c) => c.id === legacyPick)
+          ? [legacyPick]
+          : theirs.map((c) => c.id),
+    );
+    for (const c of theirs) {
+      const on = current.has(c.id);
+      const chip = el("button", "provider-account-chip", c.nickname || accountLabel(p, c));
+      chip.type = "button";
+      chip.dataset.agent = a.fragment;
+      chip.dataset.accountId = c.id;
+      chip.setAttribute("aria-pressed", String(on));
+      chip.title = accountDisplay(p, c);
+      chip.onclick = async () => {
+        const visit = asks.now("settings");
+        for (const b of wrap.querySelectorAll("button")) b.disabled = true;
+        openSheet = { provider: p.provider, visit };
+        const nextIds = theirs.map((x) => x.id).filter((id) => (id === c.id ? !on : current.has(id)));
+        const nextDefault = legacyPick && nextIds.includes(legacyPick) ? legacyPick : null;
+        const allOn = nextIds.length === theirs.length && nextDefault === null;
+        const payload = allOn ? { account: null, accounts: null } : { account: nextDefault, accounts: nextIds };
+        let refused = null;
+        try {
+          computerIs(await api("PUT", `/api/computers/${seg(computer().computer)}/agents/${seg(a.fragment)}/accounts/${encodeURIComponent(p.provider)}`, payload));
+        } catch (e) {
+          refused = e;
+        }
+        await reopenSettings(refused && asks.current(visit) ? ["That was not changed", refused.message] : null);
+      };
+      wrap.append(chip);
+    }
+    return wrap;
   }
   // ---- the section (Skyler's design, 2026-11-04): a card per provider, in
   // two groups (the person's own accounts and keys; the platform's keys,
@@ -472,7 +615,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     const more = el("div", "provider-details");
     more.append(...new Set(details));
     if (more.childElementCount) inner.append(more);
-    if (several && p.accounts.length) inner.append(accountsList(p));
+    if (several && p.accounts.length) inner.append(accountsList(p, theirs));
     // which agents may use it: all by default; one narrowed to a list uses
     // those; of two or more accounts, or a pick saved, which each uses
     if (agents.length) {
@@ -522,7 +665,10 @@ export function createConnections({ api, el, section, named, seg, computer, getA
         };
         line.append(face, use, flip);
         who.append(line);
-        if (allowed && several && (theirs.length >= 2 || a.accounts?.[p.provider])) who.append(accountPick(p, a, theirs));
+        if (allowed && several && (theirs.length >= 2 || a.accounts?.[p.provider] || Array.isArray(a.accountSets?.[p.provider]))) {
+          if (theirs.length >= 2 || Array.isArray(a.accountSets?.[p.provider])) who.append(agentAccountsToggle(p, a, theirs));
+          if (theirs.length >= 2 || a.accounts?.[p.provider]) who.append(accountPick(p, a, theirs));
+        }
       }
       inner.append(who);
     }

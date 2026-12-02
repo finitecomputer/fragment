@@ -669,8 +669,10 @@ fn write_whole(path: &Path, text: &str, ids: Option<(u32, u32)>) {
 /// computer's swap fills them on the way to their providers.
 fn write_credentials(a: &Agent, home: &Path, ids: Option<(u32, u32)>) {
     let dir = hermes::profile_dir(home, &a.fragment);
-    write_whole(&dir.join(hermes::CREDENTIALS_FILE), &hermes::credentials_sh(a), ids);
-    write_whole(&dir.join(".env"), &hermes::profile_env(a), ids);
+    let connections = dir.join(hermes::CONNECTIONS_FILE);
+    write_whole(&connections, &fragment_bridge::runtime::connections_json(a), ids);
+    write_whole(&dir.join(hermes::CREDENTIALS_FILE), &hermes::credentials_sh_at(a, Some(&connections)), ids);
+    write_whole(&dir.join(".env"), &hermes::profile_env_at(a, Some(&connections)), ids);
 }
 
 /// An agent's work directory (`/data/work/<profile>`, the hermes user's:

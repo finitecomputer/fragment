@@ -86,6 +86,8 @@ pub(super) const SWAP_CHECKS: &[&str] = &[
     "on the same keys, the calls their rows do not deny go on: Browser Use's start on the very path whose list is denied, ElevenLabs' speech, Firecrawl's scrape",
     "an operator key its provider echoes back reaches the guest named as its provider ({{name}}), never as the key",
     "over plain http a provider's host is not caught (HTTPS alone is): the call goes out as it came, with its placeholder, and no key is put on it",
+    "an un-narrowed agent receives distinct account-bound placeholders for all connected accounts (env on default only) and can use both accounts in the same session",
+    "per-agent account narrowing (accountSets) allows only the chosen subset and refuses narrowed-away account placeholders with 403",
 ];
 
 /// What one call of a charge's unit is charged (`<vendor>:<unit>`).
@@ -131,6 +133,11 @@ pub(super) fn placeholder(s: &Suite, id: &str, agent: &str, provider: &str) -> S
     let kind = if [SWAP_CONNECTION, SEVERAL, ORG_CONNECTION].contains(&provider) { fragment_core::catalog::Kind::Connection } else { fragment_core::catalog::Kind::Operator };
     let tag = fragment_core::swap::TagKey::derive(&s.host_secret).tag(id, agent, provider);
     fragment_core::swap::Placeholder::new(kind, provider, &tag).text()
+}
+
+pub(super) fn account_placeholder(s: &Suite, id: &str, agent: &str, provider: &str, account: &str) -> String {
+    let tag = fragment_core::swap::TagKey::derive(&s.host_secret).account_tag(id, agent, provider, account);
+    fragment_core::swap::Placeholder::new(fragment_core::catalog::Kind::Connection, provider, &tag).text()
 }
 
 /// The upstream fake's last request, after `before` of them.
@@ -251,7 +258,46 @@ pub(super) fn swap_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn 
     let swapped = |s: &Suite| s.workos.tokens(SEVERAL).last().is_some_and(|t| s.upstream.seen().last().is_some_and(|seen| seen["host"] == SEVERAL_HOST && seen["auth"]["authorization"] == format!("Bearer {t}")));
     let said = say(s, 121, &fetch(s))?;
     s.ok(SWAP_CHECKS[28], listed == [work.clone(), home.clone()] && said.starts_with("fetched 200") && whose(s).as_deref() == Some(work.as_str()) && swapped(s), json!({ "listed": listed, "said": said }));
+    // one single agent holds and swaps BOTH accounts simultaneously (FIN-184)
+    let work_ph = account_placeholder(s, w.id, w.agent, SEVERAL, &work);
+    let home_ph = account_placeholder(s, w.id, w.agent, SEVERAL, &home);
+    let given = say(s, 230, "credentials")?;
+    let said_work = say(s, 231, &format!("fetch https://{SEVERAL_HOST}/v1/me with {work_ph}"))?;
+    let who_work = whose(s);
+    let swapped_work = swapped(s);
+    let said_home = say(s, 232, &format!("fetch https://{SEVERAL_HOST}/v1/me with {home_ph}"))?;
+    let who_home = whose(s);
+    let swapped_home = swapped(s);
+    s.ok(
+        SWAP_CHECKS[50],
+        given.contains(&work_ph)
+            && given.contains(&home_ph)
+            && said_work.starts_with("fetched 200")
+            && who_work.as_deref() == Some(work.as_str())
+            && swapped_work
+            && said_home.starts_with("fetched 200")
+            && who_home.as_deref() == Some(home.as_str())
+            && swapped_home,
+        json!({ "given": given, "work": [said_work, who_work], "home": [said_home, who_home] }),
+    );
+    // per-agent account narrowing (accountSets): allow only `work`, refuse `home`
     let picked = format!("/api/computers/{}/agents/{}/accounts/{SEVERAL}", w.id, w.agent);
+    let bad_set = api.signed(w.owner, "PUT", &picked, Some(&json!({ "account": home, "accounts": [work] })))?;
+    let narrowed = api.signed(w.owner, "PUT", &picked, Some(&json!({ "account": null, "accounts": [work] })))?;
+    let shown_set = narrowed.body["agents"].as_array().and_then(|l| l.iter().find(|a| a["fragment"] == w.agent)).map(|a| a["accountSets"][SEVERAL].clone()).unwrap_or(Value::Null);
+    let ok_work = say(s, 233, &format!("fetch https://{SEVERAL_HOST}/v1/me with {work_ph}"))?;
+    let minted_before = s.workos.tokens(SEVERAL).len();
+    let denied_home = say(s, 234, &format!("fetch https://{SEVERAL_HOST}/v1/me with {home_ph}"))?;
+    s.ok(
+        SWAP_CHECKS[51],
+        bad_set.status == 400
+            && narrowed.status == 200
+            && shown_set == json!([work])
+            && ok_work.starts_with("fetched 200")
+            && denied_home.starts_with("fetched 403")
+            && s.workos.tokens(SEVERAL).len() == minted_before,
+        json!({ "badSet": bad_set.status, "narrowed": narrowed.status, "shownSet": shown_set, "okWork": ok_work, "deniedHome": denied_home }),
+    );
     let pick = api.signed(w.owner, "PUT", &picked, Some(&json!({ "account": home })))?;
     let shown = pick.body["agents"].as_array().and_then(|l| l.iter().find(|a| a["fragment"] == w.agent)).map(|a| a["accounts"][SEVERAL].clone()).unwrap_or(Value::Null);
     let said = say(s, 122, &fetch(s))?;

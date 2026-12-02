@@ -1159,7 +1159,14 @@ enum VaultCmd {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum ConnectionCmd {
+    /// List the connected accounts this agent may use for a multi-account
+    /// provider (email, nickname, default, access, scopes — never tokens).
+    Accounts {
+        /// The connection's name, as Settings' Connections lists it (e.g. google)
+        provider: String,
+    },
     /// Call the connected service's API: the service's placeholder is
     /// found in the environment and sent as a bearer token, which the
     /// computer swaps for a short-lived one on the way to that service's
@@ -1203,6 +1210,10 @@ enum ConnectionCmd {
         /// computer: any token of the service's)
         #[arg(long)]
         env: Option<String>,
+        /// Target a specific connected account by email, nickname, or id
+        /// when this agent has access to several accounts for `provider`
+        #[arg(long)]
+        account: Option<String>,
         /// Seconds the call may take (default 120; a large file takes more)
         #[arg(long)]
         timeout: Option<u64>,
@@ -1678,8 +1689,12 @@ fn run(cli: Cli) -> Result<()> {
             return Ok(());
         }
         // a connected service's API, never the platform's: no host, no key
-        Cmd::Connection { sub: ConnectionCmd::Call { provider, method, url, params, body, content_type, query, variables, headers, out, env, timeout } } => {
-            let status = connected::run(connected::Call { provider, method, url, params, body, query, variables, content_type, headers, out, env, timeout }).map_err(|e| usage(format!("{e:#}")))?;
+        Cmd::Connection { sub: ConnectionCmd::Accounts { provider } } => {
+            let status = connected::run_accounts(&provider).map_err(|e| usage(format!("{e:#}")))?;
+            std::process::exit(status);
+        }
+        Cmd::Connection { sub: ConnectionCmd::Call { provider, method, url, params, body, content_type, query, variables, headers, out, env, account, timeout } } => {
+            let status = connected::run(connected::Call { provider, method, url, params, body, query, variables, content_type, headers, out, env, account, timeout }).map_err(|e| usage(format!("{e:#}")))?;
             std::process::exit(status);
         }
         Cmd::Operator { sub: OperatorCmd::Key { path } } => {

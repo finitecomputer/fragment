@@ -40,6 +40,47 @@ const REFUSAL_MAX_BYTES: usize = 16 << 10;
 /// The most redirects one call follows.
 const REDIRECTS_MAX: usize = 10;
 
+/// Environment variable pointing to the computer's multi-account connections
+/// catalog (`connections.json`), containing placeholders and metadata.
+pub const CONNECTIONS_FILE_ENV: &str = "FRAGMENT_CONNECTIONS_FILE";
+/// Environment variable selecting a specific account for `fragment connection call`.
+pub const CONNECTION_ACCOUNT_ENV: &str = "FRAGMENT_CONNECTION_ACCOUNT";
+
+/// One entry in `FRAGMENT_CONNECTIONS_FILE` for a multi-account provider.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct CatalogAccount {
+    pub id: String,
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub nickname: Option<String>,
+    #[serde(default)]
+    pub default: bool,
+    #[serde(default)]
+    pub access: Option<String>,
+    #[serde(default)]
+    pub granted: Vec<String>,
+    #[serde(default)]
+    pub placeholder: String,
+}
+
+impl CatalogAccount {
+    fn label(&self) -> String {
+        match (self.nickname.as_deref(), self.account.as_deref()) {
+            (Some(n), Some(a)) if !n.is_empty() && !a.is_empty() => format!("{n} ({a})"),
+            (Some(n), _) if !n.is_empty() => n.to_string(),
+            (_, Some(a)) if !a.is_empty() => a.to_string(),
+            _ => self.id.clone(),
+        }
+    }
+
+    fn matches(&self, selector_lower: &str) -> bool {
+        self.id.trim().eq_ignore_ascii_case(selector_lower)
+            || self.account.as_deref().is_some_and(|a| a.trim().eq_ignore_ascii_case(selector_lower))
+            || self.nickname.as_deref().is_some_and(|n| n.trim().eq_ignore_ascii_case(selector_lower))
+    }
+}
+
 /// What `fragment connection call` was asked.
 #[derive(Debug, Clone, Default)]
 pub struct Call {
@@ -62,6 +103,9 @@ pub struct Call {
     /// The environment variable that holds the token, over the provider's
     /// placeholder (off a computer: any token of the provider's).
     pub env: Option<String>,
+    /// Select a specific account by email, nickname, or account id when the
+    /// agent has access to several accounts for `provider`.
+    pub account: Option<String>,
     /// Seconds the call may take, over `TIMEOUT_S`.
     pub timeout: Option<u64>,
 }
@@ -99,6 +143,8 @@ impl Refused {
 fn hint(code: &str, status: u16, provider: &str) -> String {
     match (code, status) {
         ("not_connected", _) => format!("your owner has not connected {provider} (or must again), or left it out of what you may use: ask them to connect it in Settings, under Connections"),
+        ("unknown_account", _) => format!("run `fragment connection accounts {provider}` to see the accounts you may use, or ask your owner in Settings, under Connections"),
+        ("ambiguous_account", _) => format!("run `fragment connection accounts {provider}` and pass the exact email address or account id"),
         ("forbidden", _) => format!("your owner narrowed your connections and left {provider} out, connected it read only (a change refused while reads work: they allow changes in Settings, under Connections), or the call went to a host that is not {provider}'s"),
         ("redirected", _) => "the address answered a redirect that is not followed: more than ten in a row, or one to plain http, which a token that is no placeholder never goes over".into(),
         ("insufficient_scope", _) => format!("the connection lacks this permission: your owner connected {provider} read only, or left this part out (they allow it in Settings, under Connections)"),
@@ -109,11 +155,99 @@ fn hint(code: &str, status: u16, provider: &str) -> String {
     }
 }
 
+fn is_placeholder(provider: &str, v: &str) -> bool {
+    PLACEHOLDER_PREFIXES.iter().any(|p| {
+        v.strip_prefix(p)
+            .and_then(|rest| rest.strip_prefix(provider))
+            .and_then(|rest| rest.strip_prefix('_'))
+            .is_some_and(|tag| !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_hexdigit()))
+    })
+}
+
+/// Reads the multi-account connection catalog (`FRAGMENT_CONNECTIONS_FILE`)
+/// for `provider`. Returns empty when no catalog file is present.
+pub fn catalog_accounts(provider: &str, vars: &[(String, String)]) -> Result<Vec<CatalogAccount>, Refused> {
+    let Some(path) = vars.iter().find(|(n, _)| n == CONNECTIONS_FILE_ENV).map(|(_, v)| v.trim()).filter(|v| !v.is_empty()) else {
+        return Ok(vec![]);
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(Refused::new(0, "not_connected", format!("cannot read {CONNECTIONS_FILE_ENV}: {e}"))),
+    };
+    let v: Value = serde_json::from_str(&text).map_err(|e| Refused::new(0, "not_connected", format!("invalid {CONNECTIONS_FILE_ENV}: {e}")))?;
+    let Some(arr) = v.get("providers").and_then(|p| p.get(provider)).and_then(Value::as_array) else {
+        return Ok(vec![]);
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Ok(a) = serde_json::from_value::<CatalogAccount>(item.clone()) {
+            out.push(a);
+        }
+    }
+    Ok(out)
+}
+
+/// JSON output for `fragment connection accounts <provider>` (never includes
+/// raw placeholders).
+pub fn accounts_json(provider: &str, vars: &[(String, String)]) -> Result<Value, Refused> {
+    let accounts: Vec<Value> = catalog_accounts(provider, vars)?
+        .into_iter()
+        .map(|a| {
+            let mut o = json!({ "id": a.id, "default": a.default });
+            if let Some(account) = a.account {
+                o["account"] = Value::String(account);
+            }
+            if let Some(nickname) = a.nickname {
+                o["nickname"] = Value::String(nickname);
+            }
+            if let Some(access) = a.access {
+                o["access"] = Value::String(access);
+            }
+            if !a.granted.is_empty() {
+                o["granted"] = json!(a.granted);
+            }
+            o
+        })
+        .collect();
+    Ok(json!({ "provider": provider, "accounts": accounts }))
+}
+
+/// Resolves an explicit account selector (email, nickname, or account id)
+/// against `FRAGMENT_CONNECTIONS_FILE`. Never silently falls back to the
+/// default account on a miss or ambiguity.
+pub fn select_account(provider: &str, selector: &str, vars: &[(String, String)]) -> Result<(String, bool), Refused> {
+    let sel = selector.trim();
+    if sel.is_empty() {
+        return Err(Refused::new(0, "unknown_account", format!("--account for {provider} cannot be empty")));
+    }
+    let accts = catalog_accounts(provider, vars)?;
+    let exact: Vec<&CatalogAccount> = accts.iter().filter(|a| a.matches(sel)).collect();
+    match exact.as_slice() {
+        [one] => {
+            let p = one.placeholder.trim();
+            if is_placeholder(provider, p) {
+                Ok((p.to_string(), true))
+            } else {
+                Err(Refused::new(0, "not_connected", format!("account {sel:?} for {provider} has no valid placeholder")))
+            }
+        }
+        many if many.len() > 1 => {
+            let names = many.iter().map(|a| a.label()).collect::<Vec<_>>().join(", ");
+            Err(Refused::new(0, "ambiguous_account", format!("account {sel:?} for {provider} matches several accounts: {names}; pass the exact email or account id")))
+        }
+        _ => {
+            let avail = if accts.is_empty() { "none".to_string() } else { accts.iter().map(|a| a.label()).collect::<Vec<_>>().join(", ") };
+            Err(Refused::new(0, "unknown_account", format!("account {sel:?} matched no allowed {provider} account (available: {avail})")))
+        }
+    }
+}
+
 /// The provider's token for this agent: the variable `env` names, else the
 /// one whose value is the provider's placeholder. The second is whether it
 /// is a placeholder (worthless anywhere but this computer's egress).
 pub fn token(provider: &str, env: Option<&str>, vars: &[(String, String)]) -> Result<(String, bool), Refused> {
-    let placeholder = |v: &str| PLACEHOLDER_PREFIXES.iter().any(|p| v.strip_prefix(p).and_then(|rest| rest.strip_prefix(provider)).and_then(|rest| rest.strip_prefix('_')).is_some_and(|tag| !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_hexdigit())));
+    let placeholder = |v: &str| is_placeholder(provider, v);
     if let Some(name) = env {
         let value = vars.iter().find(|(n, _)| n == name).map(|(_, v)| v.trim().to_string()).filter(|v| !v.is_empty());
         return value.map(|v| (v.clone(), placeholder(&v))).ok_or_else(|| Refused::new(0, "not_connected", format!("{name} is not set")));
@@ -275,7 +409,17 @@ pub fn send(call: &Call, vars: &[(String, String)], stdin: &mut dyn Read, spill:
     }
     let more = headers(&call.headers)?;
     let sent = body(call, stdin)?;
-    let (token, placeholder) = match token(&call.provider, call.env.as_deref(), vars) {
+    if call.env.is_some() && call.account.is_some() {
+        return Err(anyhow!("--account and --env cannot be used together"));
+    }
+    let env_account = vars.iter().find(|(n, _)| n == CONNECTION_ACCOUNT_ENV).map(|(_, v)| v.as_str());
+    let resolved = match (call.env.as_deref(), call.account.as_deref(), env_account) {
+        (Some(env), _, _) => token(&call.provider, Some(env), vars),
+        (None, Some(sel), _) => select_account(&call.provider, sel, vars),
+        (None, None, Some(sel)) => select_account(&call.provider, sel, vars),
+        (None, None, None) => token(&call.provider, None, vars),
+    };
+    let (token, placeholder) = match resolved {
         Ok(t) => t,
         Err(refused) => return Ok(Err(refused)),
     };
@@ -434,6 +578,22 @@ pub fn deliver(answer: &Answer) -> Vec<u8> {
                 line["note"] = json!("the answer is too long to print, so it is saved: read the part you need, or ask the provider for less (fields, a page size)");
             }
             format!("{line}\n").into_bytes()
+        }
+    }
+}
+
+/// `fragment connection accounts`: prints the JSON catalog of allowed
+/// accounts for `provider` (without raw placeholders).
+pub fn run_accounts(provider: &str) -> Result<i32> {
+    let vars: Vec<(String, String)> = std::env::vars_os().filter_map(|(n, v)| Some((n.into_string().ok()?, v.into_string().ok()?))).collect();
+    match accounts_json(provider, &vars) {
+        Ok(v) => {
+            println!("{}", serde_json::to_string_pretty(&v)?);
+            Ok(0)
+        }
+        Err(refused) => {
+            eprintln!("{}", refused.said(provider));
+            Ok(1)
         }
     }
 }
@@ -824,6 +984,81 @@ mod tests {
         assert!(!std::fs::symlink_metadata(&out).unwrap().file_type().is_symlink(), "the link at its path is replaced by the file");
         assert_eq!(std::fs::read(&out).unwrap(), b"downloaded bytes");
         assert_eq!(names(&dir), [".report.pdf.fragment-0000000000000000", ".report.pdf.part", "report.pdf", "victim"], "and what was beside it is as it was");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multi_account_catalog_lists_accounts_and_selects_without_silent_fallback() {
+        let dir = folder("accounts");
+        let file = dir.join("connections.json");
+        let tag_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let tag_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        std::fs::write(
+            &file,
+            json!({
+                "providers": {
+                    "google": [
+                        { "id": "data_1", "account": "work@acme.com", "nickname": "Work", "default": true, "access": "write", "granted": ["gmail"], "placeholder": format!("fcx_google_{tag_a}") },
+                        { "id": "data_2", "account": "me@gmail.com", "nickname": "Personal", "default": false, "access": "read", "granted": [], "placeholder": format!("fcx_google_{tag_b}") }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let env = vars(&[
+            (CONNECTIONS_FILE_ENV, file.to_str().unwrap()),
+            ("GOOGLE_OAUTH_ACCESS_TOKEN", &format!("fcx_google_{tag_a}")),
+        ]);
+        // accounts_json lists metadata and NEVER exposes placeholders
+        let listed = accounts_json("google", &env).unwrap();
+        assert_eq!(listed["accounts"].as_array().unwrap().len(), 2);
+        assert!(listed["accounts"][0].get("placeholder").is_none());
+        assert_eq!(listed["accounts"][0]["nickname"], "Work");
+        assert_eq!(listed["accounts"][1]["account"], "me@gmail.com");
+
+        // select by nickname, email, or id (case-insensitive)
+        assert_eq!(select_account("google", "personal", &env).unwrap().0, format!("fcx_google_{tag_b}"));
+        assert_eq!(select_account("google", "WORK@ACME.COM", &env).unwrap().0, format!("fcx_google_{tag_a}"));
+        assert_eq!(select_account("google", "data_2", &env).unwrap().0, format!("fcx_google_{tag_b}"));
+
+        // unknown or empty explicit selector fails cleanly and never falls back to default
+        let err = select_account("google", "bogus", &env).unwrap_err();
+        assert_eq!(err.code, "unknown_account");
+        assert!(err.message.contains("Work (work@acme.com)"));
+        let empty_call = Call { provider: "google".into(), method: "GET".into(), url: "https://www.googleapis.com/oauth2/v2/userinfo".into(), account: Some("   ".into()), ..Default::default() };
+        let empty_err = send(&empty_call, &env, &mut std::io::empty(), &dir.join("spill")).unwrap().unwrap_err();
+        assert_eq!(empty_err.code, "unknown_account");
+
+        // duplicate nicknames are flagged as ambiguous
+        std::fs::write(
+            &file,
+            json!({
+                "providers": {
+                    "google": [
+                        { "id": "data_1", "account": "a@acme.com", "nickname": "Team", "default": true, "placeholder": format!("fcx_google_{tag_a}") },
+                        { "id": "data_2", "account": "b@acme.com", "nickname": "Team", "default": false, "placeholder": format!("fcx_google_{tag_b}") }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let amb = select_account("google", "team", &env).unwrap_err();
+        assert_eq!(amb.code, "ambiguous_account");
+
+        // send() sends the selected account's placeholder
+        let (server, seen) = provider(|_| Response::json(200, &json!({"ok": true})));
+        let call = Call {
+            provider: "google".into(),
+            method: "GET".into(),
+            url: format!("{}/me", server.url),
+            account: Some("b@acme.com".into()),
+            ..Default::default()
+        };
+        send(&call, &env, &mut std::io::empty(), &dir.join("spill")).unwrap().unwrap();
+        let auth = seen.lock().unwrap()[0].header("authorization").unwrap().to_string();
+        assert_eq!(auth, format!("Bearer fcx_google_{tag_b}"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
