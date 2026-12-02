@@ -68,8 +68,8 @@ click Allow at the Mac. Log in as your organisation's admin.
 In the Tailscale admin console:
 
 - disable key expiry for the Mac;
-- note its tailnet address (Studio A's is `TAILNET_IP`);
-- tag it, if your access rules use tags.
+- note its tailnet address (Studio A's is `TAILNET_IP`). Leave the Mac
+  untagged ([prepare.md](prepare.md#tailscale)).
 
 ```sh
 /Applications/Tailscale.app/Contents/MacOS/Tailscale status
@@ -153,19 +153,28 @@ sudo apt-get install -y build-essential git curl ca-certificates e2fsprogs nftab
   clang lld pkg-config libssl-dev nginx jq
 echo vhost_vsock | sudo tee /etc/modules-load.d/vhost_vsock.conf
 sudo modprobe vhost_vsock
-cat /sys/kernel/mm/transparent_hugepage/enabled   # should show [always]
+echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
+echo 'w /sys/kernel/mm/transparent_hugepage/enabled - - - - always' | sudo tee /etc/tmpfiles.d/thp.conf
 ```
 
-Install Rust as sandcastle's `docs/mac.md` step 5 does: rustup-init,
-checked against its published SHA-256, then the pinned toolchain. Then:
+Transparent huge pages set to `always` keep agents' computers quick to
+start.
+
+The box builds Fragment, celld and the engine from source, so it needs
+Rust. Install it as sandcastle's `docs/mac.md` step 5 does (in
+github.com/finitecomputer/sandcastle, branch `node`): rustup-init,
+checked against its published SHA-256, then the toolchain that file pins.
+Fragment's code runs in celld as WebAssembly, so add that target and
+`worker-build`, the tool that builds it:
 
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo install worker-build --version 0.8.5 --locked
 ```
 
-**Check:** `clang --print-targets | grep wasm32` lists wasm32, and
-`rustc -V` prints the pinned toolchain.
+**Check:** `clang --print-targets | grep wasm32` lists wasm32;
+`rustc -V` prints the toolchain `docs/mac.md` pins; and `cat
+/sys/kernel/mm/transparent_hugepage/enabled` shows `[always]`.
 
 ## Step 4. The sandcastle engine
 
@@ -342,7 +351,8 @@ refuses to.
 
 **Check:**
 
-- `dig +short chat.example.net @1.1.1.1` prints `TAILNET_IP`;
+- from your laptop, `dig +short chat.example.net @1.1.1.1` prints
+  `TAILNET_IP`;
 - `openssl x509 -in /etc/nginx/fragment/fullchain.pem -noout -enddate
   -ext subjectAltName` names all three names;
 - `systemctl list-timers | grep lego` shows the renewal.
@@ -351,7 +361,9 @@ refuses to.
 
 **nginx, in the box.** Write `/etc/nginx/conf.d/fragment.conf`, with your
 names. The stack trusts the host and scheme nginx forwards, so nginx sets
-both on every request:
+both on every request. Fragment reads each request's sender from the
+`CF-Connecting-IP` header, a name it keeps from its hosted version, so
+nginx sets that too:
 
 ```nginx
 map $http_upgrade $connection_upgrade { default upgrade; '' close; }
@@ -449,8 +461,9 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-box-
 
 **tsidp** is Tailscale's OpenID Connect provider. It runs in the box as
 its own tailnet device, `idp`. Download its release binary from
-github.com/tailscale/tsidp, check it against the release's
-`checksums.txt`, and install it as `/usr/local/bin/tsidp`. Then write
+github.com/tailscale/tsidp (release v0.0.18, the one Finite has tested),
+check it against the release's `checksums.txt`, and install it as
+`/usr/local/bin/tsidp`. Then write
 `/etc/systemd/system/tsidp.service`:
 
 ```ini
@@ -460,6 +473,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+Environment=TAILSCALE_USE_WIP_CODE=1
 ExecStart=/usr/local/bin/tsidp -dir /var/lib/tsidp -hostname idp
 StateDirectory=tsidp
 Restart=always
@@ -479,12 +493,9 @@ admin console:
 
 - approve the `idp` device, if your tailnet needs approval;
 - disable its key expiry;
-- add a grant that lets Studio A register clients at tsidp:
-
-```hujson
-{ "src": ["<Studio A, by tag or address>"], "dst": ["<the idp device>"],
-  "app": { "tailscale.com/cap/tsidp": [{ "allow_dcr": true, "users": ["*"], "resources": ["*"] }] } }
-```
+- put its tailnet address in your policy's `hosts`, as `idp`. The grants
+  from [prepare.md](prepare.md#tailscale) then let people sign in there,
+  and let Studio A register the door.
 
 **Register the door at tsidp**, from the box. Its redirect is the door's
 callback. The secret goes straight into a file:
@@ -510,6 +521,7 @@ rm ~/fragment-box/secrets/registration.json
 | The door's client id | from the registration above |
 | The door's client secret | the file `~/fragment-box/secrets/tsidp-client-secret` |
 | The trusted email domains | from [prepare.md](prepare.md#sign-in) |
+| The first operator | their email address, from [prepare.md](prepare.md#sign-in) |
 
 The stack makes the door's own secrets, and its client at the platform,
 at its first start.
@@ -520,41 +532,69 @@ prints the issuer. Step 12 then signs someone in.
 
 ## Step 10. Models
 
-In the box. Write `~/fragment-box/models.jsonc`, a `models` block that
-names every slot ([prepare.md](prepare.md#models)), in the shape of
-`deploy/example.jsonc` in Fragment's checkout. Put the model key in
-`~/fragment-box/secrets/model-key` (mode 0600). The stack checks the
-block when it starts:
-
-- each `base_url` is `https://` and a host name, with no port. An IP
-  address, `localhost` or a LAN name is refused;
-- each slot's `key` is a secret's name, not a path. The one key file's
-  value is given to every slot;
-- each slot on your own server names its `price` (zero, for example).
+In the box. Write `~/fragment-box/models.jsonc`, which names every slot.
+[prepare.md](prepare.md#models) has a complete one to start from, and the
+rules it follows. Put the model key alone in
+`~/fragment-box/secrets/model-key` (mode 0600). If all your models are
+your own, put any word there: your servers ignore it. The stack checks the
+file when it starts, and refuses to start if a slot breaks a rule.
 
 **Your own model servers** need an HTTPS name the box can reach. nginx in
-the box serves `models.example.net` and passes it on:
+the box serves `models.example.net` and passes each request to the right
+server:
 
-1. Add `-d models.example.net` to Step 7's certificate.
+1. Add `-d models.example.net` to Step 7's `lego run`, with
+   `--force-cert-domains` so lego issues a new certificate rather than
+   keeping the one it has. Run it and that step's `install` lines again,
+   and check that `openssl x509 -in /etc/nginx/fragment/fullchain.pem
+   -noout -ext subjectAltName` now names `models.example.net`. Keep
+   `models.example.net` in the renewal timer's command too.
 2. Add `models.example.net` to the box's `/etc/hosts` line (Step 8).
-3. Add an nginx `server` for it that listens on `127.0.0.1:443` only,
-   with `proxy_pass` to the model server:
-   - on Studio A itself: `http://host.lima.internal:<port>`, which is the
-     Mac as the box sees it;
-   - on Studio B: `http://<Studio B's MagicDNS name>:<port>`, over the
-     tailnet, which encrypts it. Have Studio B's server listen on its
-     tailnet address only.
+3. Add this to `/etc/nginx/conf.d/fragment.conf`, with your servers'
+   addresses and ports. It listens on the box's own loopback only. Use
+   Studio B's tailnet address (100.x), not its name: nginx won't start if
+   a name can't be looked up. On Studio A itself, the Mac's address as the
+   box sees it is `host.lima.internal`.
+
+   ```nginx
+   server {   # your own model servers, for the box alone
+       listen 127.0.0.1:443 ssl;
+       http2 on;
+       server_name models.example.net;
+       location / { proxy_pass http://<Studio B's 100.x>:<text server port>; }
+       location /v1/embeddings { proxy_pass http://<Studio B's 100.x>:<embeddings server port>; }
+       location /v1/audio/ { proxy_pass http://<Studio B's 100.x>:<transcription server port>; }
+   }
+   ```
+
+   Leave out a `location` whose server you don't run. Have Studio B's
+   servers listen on its tailnet address only. The tailnet encrypts the
+   traffic between the Macs.
+4. `sudo nginx -t && sudo systemctl reload nginx`.
 
 No public DNS record is needed for `models.example.net`: only the box
 looks it up.
 
 **Check:** each model server answers from the box. The key goes to curl
-on its standard input, never on its command line:
+on its standard input, never on its command line. Text models, at each
+host your models file names (your provider's, or `models.example.net`):
 
 ```sh
 printf 'header = "Authorization: Bearer %s"\n' "$(cat ~/fragment-box/secrets/model-key)" \
   | curl -sS -K - https://<its host>/v1/models | jq -r '.data[].id'
 ```
+
+Embeddings, with your embeddings slot's host and model:
+
+```sh
+printf 'header = "Authorization: Bearer %s"\n' "$(cat ~/fragment-box/secrets/model-key)" \
+  | curl -sS -K - -H 'content-type: application/json' \
+    -d '{"model":"BAAI/bge-m3","input":"hello"}' \
+    https://<its host>/v1/embeddings | jq '.data[0].embedding | length'
+```
+
+It prints the model's dimensions, such as `1024`. Transcription is
+checked by a voice memo in Step 12.
 
 ## Step 11. The stack as a service
 
@@ -574,18 +614,19 @@ export CODESTORAGE_API_URL=http://127.0.0.1:8792 CODESTORAGE_ORG=fragment-box
 export CODESTORAGE_PRIVATE_KEY_FILE=$HOME/fragment-box/secrets/codestore-key.pem
 # The box's settings from Step 9: the platform's URL, the apps' domain,
 # the door's URL, tsidp's issuer, the door's client id and secret file,
-# and the trusted email domains.
+# the trusted email domains and the first operator.
 exec cargo xtask dev --runtime celld --codestore external \
   --real-agent --models "$HOME/fragment-box/models.jsonc"
 ```
 
 ```sh
 chmod 0700 ~/fragment-box/run.sh
-echo $HOME     # the box's home folder, used in the service below
+echo $HOME     # the box's home folder, such as /home/fragment.guest
+id -un; id -gn # the user and group the service runs as
 ```
 
-Write `/etc/systemd/system/fragment-box.service`, with `ExecStart`
-pointing at `run.sh` in that home folder:
+Write `/etc/systemd/system/fragment-box.service`. Use the user and group
+`id` printed, and point `ExecStart` at `run.sh` in that home folder:
 
 ```ini
 [Unit]
@@ -650,7 +691,9 @@ starts it again if it stops. Write
 ```
 
 The VM is already running from Step 2. Stop it, then let the LaunchAgent
-start it:
+start it. Run these in Terminal at the Mac, or over Screen Sharing, as
+`fragment`: a LaunchAgent can't be loaded from an SSH session. macOS may
+ask you to allow a background item; allow it.
 
 ```sh
 limactl stop box
@@ -674,8 +717,9 @@ watching:
    then the door, then arrive at the platform.
 2. Make an agent. It answers, on your model.
 3. Ask it to run `uname -m` on its computer. It says `aarch64`.
-4. Ask it to write a file. The file is still there after the computer
-   sleeps and wakes.
+4. Ask it to write a file. Then, in the box, restart Fragment (`sudo
+   systemctl restart fragment-box`), which stops every computer. Ask the
+   agent again: the file is still there.
 5. Ask it to publish an app. The app opens at
    `https://<name>.apps.example.net`.
 6. Send a voice memo, if you named a transcription model. It is
@@ -686,14 +730,16 @@ watching:
    mkdir -p ~/.local/bin && curl -fsSL https://github.com/finitecomputer/fragment/releases/latest/download/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
    ~/.local/bin/fragment login --host https://chat.example.net
    ```
-8. In the Fragment iOS app, type `https://chat.example.net` as the
-   server, and sign in.
+8. If your people use the Fragment iOS app (Finite tells you how to get
+   it), type `https://chat.example.net` as its server, and sign in.
 9. The operator key works. In the box, install the CLI with the same
-   `curl` line as item 7, then:
+   `curl` line as item 7, and set it up for operator tasks
+   ([operate.md](operate.md#operator-tasks)):
 
    ```sh
-   FRAGMENT_HOST=https://chat.example.net ~/.local/bin/fragment operator people \
-     --key-file ~/src/fragment/target/devstack/operator-key
+   echo 'export FRAGMENT_HOST=https://chat.example.net FRAGMENT_OPERATOR_KEY_FILE=$HOME/src/fragment/target/devstack/operator-key PATH=$HOME/.local/bin:$PATH' >> ~/.profile
+   . ~/.profile
+   fragment operator people
    ```
 
    It lists the people who have signed in.
@@ -702,17 +748,301 @@ watching:
 
 ## Step 13. The first backup and a restore
 
-Set up backups as [operate.md](operate.md#backups) says, and take the
-first one now. Then restore it into a scratch VM on Studio B
-([operate.md](operate.md#restore)), and sign in there.
+Backups use [restic](https://restic.net), a widely used open-source
+backup tool. It encrypts everything in the box before it leaves, sends
+only what changed since the last backup, and checks what it stored.
 
-**Check:** the person from Step 12 signs in on the restored copy, and
-sees their agent's chat and files.
+Fragment's databases are consistent only while it is stopped, and
+macrofiche tidies its repositories while it is idle. So each night a
+timer stops Fragment and macrofiche, takes one snapshot of the box, and
+starts them again: a few minutes down. Then, with Fragment running, old
+snapshots are dropped, the first copy is checked, and the new snapshot
+is copied off site. [operate.md](operate.md#backups) says
+what a backup holds.
+
+Everything in this step runs in the box, as root: `sudo -i`.
+
+1. **Install restic 0.20.0** from its GitHub releases, and check it
+   against the release's `SHA256SUMS`:
+
+   ```sh
+   V=0.20.0
+   cd /tmp
+   curl -fLO https://github.com/restic/restic/releases/download/v$V/restic_${V}_linux_arm64.bz2
+   curl -fLO https://github.com/restic/restic/releases/download/v$V/SHA256SUMS
+   sha256sum -c --ignore-missing SHA256SUMS     # restic_0.20.0_linux_arm64.bz2: OK
+   bunzip2 restic_${V}_linux_arm64.bz2
+   install -m 0755 restic_${V}_linux_arm64 /usr/local/bin/restic
+   restic version
+   ```
+
+   `SHA256SUMS.asc` from the same release is its signature, by restic's
+   release key, `CF8F 18F2 8445 7597 3F79 D4E1 91A6 868B D3F7 A907`.
+
+2. **Make the passphrase:**
+
+   ```sh
+   install -d -m 0700 /etc/fragment-box/backup
+   (umask 077; openssl rand -base64 32 > /etc/fragment-box/backup/password)
+   ```
+
+   Make its offline copy now ([prepare.md](prepare.md#secrets)). No
+   backup can be opened without it.
+
+3. **Let the box reach Studio B.** Give the box's root an SSH key that
+   Studio B's `fragment` user accepts:
+
+   ```sh
+   install -d -m 0700 /root/.ssh
+   ssh-keygen -t ed25519 -N '' -C fragment-box-backup -f /root/.ssh/fragment-backup
+   cat >> /root/.ssh/config <<'EOF'
+   Host studio-b
+     HostName <Studio B's MagicDNS name>
+     User fragment
+     IdentityFile /root/.ssh/fragment-backup
+   EOF
+   cat /root/.ssh/fragment-backup.pub
+   ```
+
+   On Studio B, add that line to `~/.ssh/authorized_keys` of the
+   `fragment` user, and make the folder: `mkdir -p ~/fragment-backups`.
+   Then, in the box, `ssh studio-b true` accepts Studio B's host key and
+   exits 0. On a Linux machine instead of Studio B, its user's home is
+   `/home/<user>`, not `/Users/fragment`: use that in the next item.
+
+4. **Write `/etc/fragment-box/backup/env`** (mode 0600), with your two
+   places from [prepare.md](prepare.md#where-backups-go):
+
+   ```sh
+   # The first copy: Studio B, over the tailnet
+   RESTIC_REPOSITORY=sftp:studio-b:/Users/fragment/fragment-backups/box
+   RESTIC_PASSWORD_FILE=/etc/fragment-box/backup/password
+   RESTIC_CACHE_DIR=/var/cache/restic
+   # The off-site copy: your S3-compatible bucket, and the key for it
+   FRAGMENT_BOX_COPY_TO=s3:https://<the service's S3 endpoint>/<bucket>/box
+   AWS_ACCESS_KEY_ID=<the key's id>
+   AWS_SECRET_ACCESS_KEY=<the key's secret>
+   # The box
+   FRAGMENT_BOX_BACKUP=/etc/fragment-box/backup
+   FRAGMENT_BOX_CHECKOUT=/home/fragment.guest/src/fragment
+   FRAGMENT_BOX_SANDCASTLE=<the folder Step 4 built sandcastle in>
+   FRAGMENT_BOX_CELLD=/home/fragment.guest/fragment-box/bin/celld
+   FRAGMENT_BOX_MACROFICHE=/home/fragment.guest/src/macrofiche
+   FRAGMENT_BOX_PORT=8790
+   FRAGMENT_BOX_STORE_PORT=8792
+   ```
+
+   Some services also need `AWS_DEFAULT_REGION` (Cloudflare R2's is
+   `auto`). With only one place, put it in `RESTIC_REPOSITORY`, leave the
+   off-site lines out, and skip every command below and in
+   [operate.md](operate.md#backups) that names `$FRAGMENT_BOX_COPY_TO`.
+
+5. **Write `/etc/fragment-box/backup/paths`,** what a backup keeps:
+
+   ```
+   # Fragment's data, and its secrets: the host secret seals every person's Vault
+   /home/fragment.guest/src/fragment/cell/.celld/dev
+   /home/fragment.guest/src/fragment/target/devstack
+   # every app's source and history: macrofiche's state (Step 6)
+   /home/fragment.guest/fragment-box/macrofiche/state
+   # the box's settings, secrets and certificate
+   /home/fragment.guest/fragment-box
+   /etc/nginx/fragment
+   /etc/nginx/conf.d/fragment.conf
+   /etc/sandcastle/engine.json
+   /var/lib/tsidp
+   /etc/hosts
+   /etc/tmpfiles.d/thp.conf
+   /etc/modules-load.d/vhost_vsock.conf
+   # the box's services, and this backup's script
+   /etc/systemd/system/*.service
+   /etc/systemd/system/*.timer
+   /usr/local/sbin/fragment-box-backup
+   ```
+
+   Leave out a line for anything your box doesn't have, such as tsidp
+   on a box with no tailnet.
+
+   Then `/etc/fragment-box/backup/exclude`, what it leaves out:
+
+   ```
+   # built again at Steps 5 and 6, from the commits the backup names
+   /home/fragment.guest/fragment-box/bin
+   /home/fragment.guest/fragment-box/macrofiche/git-2.55.0
+   # logs, by name: OpenBao's data folder holds .log files that are data
+   /home/fragment.guest/src/fragment/target/devstack/node-*.log
+   /home/fragment.guest/src/fragment/target/devstack/openbao-*/openbao.log
+   /home/fragment.guest/src/fragment/target/devstack/openbao-*/audit.log
+   ```
+
+6. **Write `/usr/local/sbin/fragment-box-backup`** (mode 0755). It
+   refuses to back up while Fragment or macrofiche runs, or when a path
+   in `paths` matches nothing (restic alone would skip it and still
+   succeed). It records which commits of Fragment, sandcastle, macrofiche
+   and celld wrote the data, beside it. A snapshot restic saved without reading every file is tagged
+   `fragment-box-unfinished`: it is never kept, copied or restored, and
+   the next tidy drops it.
+
+   ```bash
+   #!/bin/bash
+   # The box's backups, with restic (operate.md, "Backups"). Its settings come
+   # from /etc/fragment-box/backup/env, which its systemd units load.
+   #
+   #   fragment-box-backup backup   Fragment stopped: one snapshot of the box
+   #   fragment-box-backup tidy     Fragment running: old snapshots dropped, the
+   #                                repository checked, and copied off site
+   set -euo pipefail
+   conf=$FRAGMENT_BOX_BACKUP
+   snapshots=(--host fragment-box --tag fragment-box)
+   keep=(--keep-daily 7 --keep-weekly 5 --keep-monthly 12)
+
+   case "${1:-}" in
+   backup)
+       # Fragment's databases are whole only while it is stopped, and
+       # macrofiche's repositories while it is
+       for port in "$FRAGMENT_BOX_PORT" "$FRAGMENT_BOX_STORE_PORT"; do
+           if [ -n "$(ss -Hltn "sport = :$port")" ]; then
+               echo "Fragment or macrofiche is running (port $port is open): stop both first" >&2
+               exit 1
+           fi
+       done
+       # every path named must be here: restic skips a missing one, and succeeds
+       while read -r path || [ -n "$path" ]; do
+           case "$path" in '' | '#'*) continue ;; esac
+           if ! compgen -G "$path" > /dev/null; then
+               echo "$path is in $conf/paths, but not on this box" >&2
+               exit 1
+           fi
+       done < "$conf/paths"
+       # the code that wrote this data, kept with it: a restore checks it out
+       commit() { git -c safe.directory="$1" -C "$1" rev-parse HEAD; }
+       fragment=$(commit "$FRAGMENT_BOX_CHECKOUT")
+       sandcastle=$(commit "$FRAGMENT_BOX_SANDCASTLE")
+       macrofiche=$(commit "$FRAGMENT_BOX_MACROFICHE")
+       celld=$(readlink -f "$FRAGMENT_BOX_CELLD")
+       celld_version=$("$celld" --version)
+       printf 'fragment %s\nsandcastle %s\nmacrofiche %s\ncelld %s %s\n' "$fragment" "$sandcastle" "$macrofiche" "$celld" "$celld_version" > "$conf/versions"
+       # a snapshot counts only once restic read every file: one it saved
+       # with files it couldn't read (exit 3) keeps the "unfinished" tag
+       restic backup --host fragment-box --tag fragment-box-unfinished \
+           --files-from "$conf/paths" --exclude-file "$conf/exclude" "$conf"
+       saved=$(restic snapshots --host fragment-box --tag fragment-box-unfinished --json | jq -r 'max_by(.time) | .id')
+       restic tag --set fragment-box "$saved"
+       ;;
+   tidy)
+       restic snapshots --host fragment-box --tag fragment-box-unfinished --json |
+           jq -r '.[].id' | xargs -r restic forget --retry-lock 10m
+       restic forget "${snapshots[@]}" "${keep[@]}" --prune --retry-lock 10m
+       restic check --retry-lock 10m
+       if [ -n "${FRAGMENT_BOX_COPY_TO:-}" ]; then
+           restic -r "$FRAGMENT_BOX_COPY_TO" copy --from-repo "$RESTIC_REPOSITORY" \
+               --from-password-file "$RESTIC_PASSWORD_FILE" "${snapshots[@]}" --retry-lock 10m
+           restic -r "$FRAGMENT_BOX_COPY_TO" forget "${snapshots[@]}" "${keep[@]}" --prune --retry-lock 10m
+       fi
+       ;;
+   *)
+       echo "usage: fragment-box-backup backup|tidy" >&2
+       exit 2
+       ;;
+   esac
+   ```
+
+7. **Write the three units.** `/etc/systemd/system/fragment-box-backup.service`
+   stops Fragment and macrofiche while it runs, and starts them again
+   when it ends, whether the backup worked or not. A backup that takes
+   more than two hours is stopped, so Fragment is never down longer than
+   that:
+
+   ```ini
+   [Unit]
+   Description=Back up the Fragment box (Fragment and macrofiche stopped meanwhile)
+   Conflicts=fragment-box.service macrofiche.service
+   After=fragment-box.service macrofiche.service
+   OnSuccess=macrofiche.service fragment-box.service fragment-box-backup-tidy.service
+   OnFailure=macrofiche.service fragment-box.service
+
+   [Service]
+   Type=oneshot
+   TimeoutStartSec=2h
+   EnvironmentFile=/etc/fragment-box/backup/env
+   ExecStart=/usr/local/sbin/fragment-box-backup backup
+   ```
+
+   `/etc/systemd/system/fragment-box-backup-tidy.service`, which runs
+   after each good backup, with Fragment up:
+
+   ```ini
+   [Unit]
+   Description=Drop old Fragment backups, check them, and copy them off site
+
+   [Service]
+   Type=oneshot
+   TimeoutStartSec=12h
+   EnvironmentFile=/etc/fragment-box/backup/env
+   ExecStart=/usr/local/sbin/fragment-box-backup tidy
+   ```
+
+   and `/etc/systemd/system/fragment-box-backup.timer`, at your quiet
+   hour in your time zone:
+
+   ```ini
+   [Unit]
+   Description=Back up the Fragment box each night
+
+   [Timer]
+   OnCalendar=*-*-* 03:30:00 Europe/London
+
+   [Install]
+   WantedBy=timers.target
+   ```
+
+   `systemd-analyze calendar '*-*-* 03:30:00 Europe/London'` shows when
+   it next runs.
+
+8. **Make the two repositories, and take the first backup:**
+
+   ```sh
+   set -a; . /etc/fragment-box/backup/env; set +a
+   restic init
+   restic -r "$FRAGMENT_BOX_COPY_TO" init --from-repo "$RESTIC_REPOSITORY" \
+     --from-password-file "$RESTIC_PASSWORD_FILE" --copy-chunker-params
+   systemctl daemon-reload
+   systemctl enable --now fragment-box-backup.timer
+   systemctl start fragment-box-backup
+   journalctl -u fragment-box-backup -u fragment-box-backup-tidy -n 40
+   ```
+
+   `systemctl start fragment-box-backup` returns once the snapshot is
+   taken and Fragment is starting again. The first backup copies
+   everything, so it takes longer than later ones. If it is stopped at
+   two hours, take the first one by hand, with no time limit:
+
+   ```sh
+   systemctl stop fragment-box macrofiche
+   fragment-box-backup backup     # with the env loaded, as above
+   systemctl start macrofiche fragment-box
+   fragment-box-backup tidy       # checks it, and copies it off site
+   ```
+
+9. **Restore it once,** into a scratch VM on Studio B, as
+   [operate.md](operate.md#test-a-restore) says.
+
+**Check:**
+
+- `restic snapshots` lists one snapshot, and so does `restic -r
+  "$FRAGMENT_BOX_COPY_TO" snapshots` once the tidy job has finished;
+- `systemctl show -p Result fragment-box-backup fragment-box-backup-tidy`
+  prints `Result=success` twice;
+- `systemctl list-timers fragment-box-backup.timer` shows tonight's run;
+- `https://chat.example.net/` answers `200` again;
+- the test restore lists the person from Step 12, who signs in there
+  and sees their agent's chat and files.
 
 ## Step 14. A reboot on purpose
 
 Reboot Studio A the way you will in future (with FileVault on: `sudo
-fdesetup authrestart`). Time it.
+fdesetup authrestart`, as `fragment`). Have someone at the Mac this
+first time, in case it stops at the unlock or login screen. Time it.
 
 **Check:** with nobody at the Mac, `https://chat.example.net/` answers
 `200` again, and the person from Step 12 is still signed in. If it

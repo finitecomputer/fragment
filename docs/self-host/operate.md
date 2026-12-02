@@ -1,6 +1,8 @@
 # Running Fragment
 
 Day-to-day care of a Fragment box installed with [install.md](install.md).
+The examples use the names from install.md: replace `chat.example.net`
+with your own.
 Commands marked "in the box" run in the Linux VM: open a shell there with
 `limactl shell box` on Studio A, as the `fragment` user.
 
@@ -85,7 +87,8 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/chat.finite.fragment-box
 The first agent turn after a restart takes about 2 minutes, while
 caches warm up. Later turns take a few seconds.
 
-**For a planned reboot:** take a backup, then, with FileVault on, run
+**For a planned reboot:** take a backup
+(`sudo systemctl start fragment-box-backup`), then, with FileVault on, run
 `sudo fdesetup authrestart`. Afterwards, check that
 `https://chat.example.net/` answers `200` from a tailnet device.
 
@@ -102,75 +105,265 @@ systemctl show fragment-box -p NRestarts                       # no higher than 
 df -h /                                                        # under 70% used
 free -m                                                        # memory left in the box
 openssl x509 -in /etc/nginx/fragment/fullchain.pem -noout -enddate   # more than 30 days away
+systemctl show -p Result fragment-box-backup fragment-box-backup-tidy  # Result=success twice
 ```
 
-On the Mac, `memory_pressure | tail -1` should report most memory free,
-and Activity Monitor's Memory Pressure graph should stay green.
+On the Mac, Activity Monitor's Memory Pressure graph should stay green,
+and its Swap Used should stay low. The box holds its memory, so macOS
+shows little memory free: that is expected.
 
 When a number is off, [troubleshoot.md](troubleshoot.md) says what it
 means.
 
 ## Backups
 
-**What a backup holds:**
+[Step 13](install.md#step-13-the-first-backup-and-a-restore) sets them
+up: restic, a passphrase only you hold, a first copy on Studio B, an
+off-site copy in an S3-compatible bucket, and a nightly timer.
 
-- all of Fragment's data: `~/src/fragment/cell/.celld/dev/`;
-- `~/src/fragment/target/devstack/`: the host secret, OpenBao, the
-  operator key and the door's secrets;
-- `~/fragment-box/`: settings, secrets, celld, the certificate's lego
-  folder, and macrofiche with every app's source
-  (`~/fragment-box/macrofiche/state/`);
+**What a backup holds** (`/etc/fragment-box/backup/paths`):
+
+- all of Fragment's data: `~/src/fragment/cell/.celld/dev/`. That is
+  every person's chats, files, apps and Vault, and their agents'
+  computers' saves;
+- `~/src/fragment/target/devstack/`: the host secret, which seals every
+  person's Vault, OpenBao, the operator key and the door's secrets;
+- every app's source and history: macrofiche's state,
+  `~/fragment-box/macrofiche/state/`;
+- `~/fragment-box/`: settings, secrets and the certificate's lego folder,
+  but not `bin/` or macrofiche's git (celld and macrofiche are built
+  again at [Steps 5](install.md#step-5-celld) and
+  [6](install.md#step-6-fragment));
 - `/etc/nginx/fragment/` and `/etc/nginx/conf.d/fragment.conf`;
-- `/var/lib/tsidp/`;
-- `/etc/sandcastle/engine.json`;
-- the systemd units: `/etc/systemd/system/fragment-box.service`,
-  `macrofiche.service`, `tsidp.service`, and the certificate's renewal
-  timer;
-- which commits of Fragment, celld, macrofiche and sandcastle run (`git -C <folder>
-  rev-parse HEAD` in each checkout).
+- `/etc/sandcastle/engine.json` and `/var/lib/tsidp/`;
+- the box's other settings: `/etc/hosts`, `/etc/tmpfiles.d/thp.conf`
+  and `/etc/modules-load.d/vhost_vsock.conf`;
+- the services' files in `/etc/systemd/system/`: Fragment's, tsidp's,
+  the engine's, the certificate's renewal and the backups' own;
+- `/etc/fragment-box/backup/` itself, with `versions`: the commits of
+  Fragment, celld, macrofiche and sandcastle that wrote the data.
 
-**How it runs,** nightly, at a quiet hour:
+Logs and anything built from source are left out
+(`/etc/fragment-box/backup/exclude`).
 
-1. Stop Fragment, then macrofiche: `sudo systemctl stop fragment-box
-   macrofiche`.
-2. Copy the list above with an encrypting backup tool, such as restic,
-   to Studio B over the tailnet and to your off-site copy.
-3. Start them again: `sudo systemctl start macrofiche fragment-box`.
+**The Mac's own files** are outside the box, so its backups can't hold
+them: `~/fragment-box/box.yaml`, `/etc/pf.anchors/fragment-box`, and the
+two launchd files (`/Library/LaunchDaemons/chat.finite.fragment-box-pf.plist`
+and `~/Library/LaunchAgents/chat.finite.fragment-box-vm.plist`). They
+change only when you change the install. Keep a copy of each with your
+offline copies, and update it after any change.
 
-Fragment is down for a few minutes. Never copy Fragment's data or
-macrofiche's state while they run: Fragment's databases are not
-consistent mid-write, and a copy of macrofiche's state taken file by
-file can catch a write half done. Either copy may not restore.
+**How it runs.** At 03:30 each night (the timer's time), systemd stops
+Fragment and macrofiche, takes one snapshot to the first copy, and
+starts them again, whether the backup worked or not. Fragment is down for a few
+minutes. Then, with Fragment running, the tidy job drops snapshots past
+7 daily, 5 weekly and 12 monthly, checks the first copy, and copies the
+new snapshot off site.
 
-**Check:** your backup tool lists last night's backup.
+Never copy Fragment's data or macrofiche's state any other way while
+they run: Fragment's databases are not consistent mid-write, macrofiche
+tidies its repositories while it is idle, and such a copy may not
+restore. The backup script refuses to run while either one's port is
+open.
+
+A backup starts Fragment again even if you had stopped it. To keep it
+stopped overnight (for work on the box), stop the timer too: `sudo
+systemctl stop fragment-box-backup.timer`, and start it again after.
+
+**Take one by hand** (before an upgrade or a planned reboot), in the box:
+
+```sh
+sudo systemctl start fragment-box-backup
+```
+
+It returns once the snapshot is taken. Fragment then starts again, and
+the tidy job copies the snapshot off site.
+
+**Check, each morning** (the [daily health check](#the-daily-health-check)
+includes it): `systemctl show -p Result fragment-box-backup
+fragment-box-backup-tidy` prints `Result=success` twice. To see the
+snapshots, as root in the box:
+
+```sh
+sudo -i
+set -a; . /etc/fragment-box/backup/env; set +a
+restic snapshots                              # the first copy
+restic -r "$FRAGMENT_BOX_COPY_TO" snapshots   # the off-site copy
+```
+
+**If a backup failed:** `journalctl -u fragment-box-backup -u
+fragment-box-backup-tidy -n 100` says why. Fragment was started again
+either way.
+
+- "is in /etc/fragment-box/backup/paths, but not on this box": a path
+  moved or was removed. Correct `paths`.
+- "repository is already locked": another restic run was cut short.
+  When no restic runs (`pgrep restic` prints nothing), `restic unlock`.
+- Studio B or the bucket can't be reached, or the backup was stopped
+  after two hours: check `ssh studio-b true`, and the bucket's key at
+  the storage service.
+- restic couldn't read some files (`exit status 3`): that snapshot is
+  tagged `fragment-box-unfinished`, and is never kept or copied. Fix
+  what the log names, then take a backup by hand.
+
+**Once a month, read part of each copy back**, in the box as root, with
+the env loaded as above. Over a year, every part is read once:
+
+```sh
+restic check --read-data-subset="$(date +%-m)/12"
+restic -r "$FRAGMENT_BOX_COPY_TO" check --read-data-subset="$(date +%-m)/12"
+```
+
+Then [test a restore](#test-a-restore).
 
 ## Restore
 
-Restore onto a box built with [install.md](install.md) Steps 2 to 11, at
-the same commits as the backup, with Fragment stopped:
+Restore when the box's disk or VM is lost, when Fragment's data is
+damaged, or to undo an upgrade that changed how data is stored. On the
+same box, start at **Then restore**.
 
-1. In the box: `sudo systemctl stop fragment-box macrofiche`.
-2. Move the current folders aside first, so nothing newer than the backup
-   stays mixed in with it: `mv ~/src/fragment/cell/.celld/dev
-   ~/src/fragment/cell/.celld/dev.before-restore`, and the same for
-   `~/src/fragment/target/devstack` and `~/fragment-box/macrofiche/state`.
-   Then restore every item in the backup to the same path.
-3. `sudo systemctl daemon-reload && sudo systemctl start macrofiche fragment-box`.
-4. Sign in, and check that a person's agents, chats, files and apps are
-   there.
+**Build the restore target** on the Mac that will run it, from
+[install.md](install.md):
+
+- Steps 0 to 5, as written, at the commits the backup names;
+- Step 6's clone, checking out the commit the backup names;
+- Step 6's macrofiche: its clone at the commit the backup names, its
+  git, and its binary and link. Not its key, config or service: they
+  come from the backup;
+- nginx installed (Step 3), and tsidp's binary installed (Step 9).
+
+Skip everything else in Steps 6 to 11. The DNS records already exist, and
+the certificate, tsidp's state, the models file, `run.sh` and the
+services all come from the backup. Don't register the door at tsidp
+again. Step 3 below shows the commits the backup names.
+
+**Then restore,** in the box as root (`sudo -i`):
+
+1. **restic and its settings.** On a new box, install restic and write
+   `/etc/fragment-box/backup/env` and `password` as in
+   [Step 13](install.md#step-13-the-first-backup-and-a-restore) items 1
+   to 4, with the passphrase from your offline copy. To restore from
+   Studio B, the new box needs its own SSH key there (item 3).
+2. **Stop Fragment, macrofiche, tsidp and the backups,** including one
+   that may be running, and check that all six are stopped:
+
+   ```sh
+   systemctl stop fragment-box-backup.timer fragment-box-backup fragment-box-backup-tidy
+   systemctl stop fragment-box macrofiche tsidp
+   systemctl is-active fragment-box-backup.timer fragment-box-backup fragment-box-backup-tidy fragment-box macrofiche tsidp
+   set -a; . /etc/fragment-box/backup/env; set +a
+   ```
+
+   The third line prints `inactive` six times. Don't go on until it
+   does. On a new restore target the units aren't there yet, and the
+   first line says so: that's expected.
+3. **Pick the snapshot, and check its commits.** From Studio B, use
+   `restic`; if Studio B is lost too, use `restic -r
+   "$FRAGMENT_BOX_COPY_TO"` in each command below.
+
+   ```sh
+   restic snapshots --host fragment-box --tag fragment-box
+   S=<the ID of the snapshot to restore, usually the newest>
+   restic dump "$S" /etc/fragment-box/backup/versions
+   ```
+
+   `versions` names the Fragment, celld, macrofiche and sandcastle
+   commits that wrote the data. The box must run those
+   ([Steps 4](install.md#step-4-the-sandcastle-engine),
+   [5](install.md#step-5-celld) and [6](install.md#step-6-fragment)).
+4. **Move aside the data that's there**, so nothing of it mixes with
+   the restored data:
+
+   ```sh
+   cd /home/fragment.guest
+   for d in src/fragment/cell/.celld/dev src/fragment/target/devstack fragment-box/macrofiche/state; do
+     [ ! -e "$d" ] || mv "$d" "$d.before-restore-$(date +%F-%H%M)"
+   done
+   ls -d src/fragment/cell/.celld/dev src/fragment/target/devstack fragment-box/macrofiche/state   # all three: No such file or directory
+   ```
+
+5. **Restore,** keeping the `env` and `password` you just wrote:
+
+   ```sh
+   restic restore "$S" --target / --ownership-by-name --verify \
+     --exclude /etc/fragment-box/backup/env --exclude /etc/fragment-box/backup/password
+   ```
+
+   It puts every file back at its own path, owned as it was, and reads
+   each back to check it. It prints `Summary: Restored …` and `finished
+   verifying …`, and no errors; if not, run it again before going on.
+   Files it doesn't hold, such as `~/fragment-box/bin/`, stay as they
+   are. If the `fragment` user's id differs on this box (`id -u
+   fragment`), set `client_uid` and `client_gid` in
+   `/etc/sandcastle/engine.json` again
+   ([Step 4](install.md#step-4-the-sandcastle-engine)) and restart the
+   engine.
+6. **On a new Mac,** put back the Mac's own files from your copy. If the
+   Mac's tailnet address differs from the backup's, put the new one in
+   `box.yaml` and the pf rules. Load the pf LaunchDaemon and the VM's
+   LaunchAgent as [Steps 8](install.md#step-8-the-front-door) and
+   [11](install.md#step-11-the-stack-as-a-service) do.
+7. **Start it all again,** in the box:
+
+   ```sh
+   systemctl daemon-reload
+   systemctl restart nginx
+   systemctl enable --now tsidp macrofiche fragment-box
+   systemctl enable --now fragment-box-backup.timer
+   ```
+
+**Check:** `fragment operator people` (as in
+[Step 12](install.md#step-12-first-sign-in-and-a-smoke-test), item 9)
+lists your people. A person signs in as before, and sees their agents,
+chats and files. An app that uses a secret from their Vault still works.
+
+Once you're sure, delete the `.before-restore-*` folders.
 
 **To move Fragment to Studio B** (when Studio A fails):
 
-1. Make sure Studio A's VM is stopped, so two copies never run at once.
-2. Restore onto Studio B as above, with Studio B's tailnet address in its
-   `box.yaml` and pf rules.
-3. Point the three DNS records at Studio B's tailnet address.
+1. Make sure Studio A's VM is stopped, so two copies never run at once:
+   both would be the same `idp` device on the tailnet, and both would
+   back up as the same box.
+2. Build the restore target on Studio B and restore onto it as above,
+   with Studio B's tailnet address in its `box.yaml` and pf rules.
+3. In your tailnet policy, swap the addresses of `studio-a` and
+   `studio-b` under `hosts`
+   ([prepare.md](prepare.md#tailscale)).
+4. Point the three DNS records at Studio B's tailnet address.
+5. Sign in, and check that a person's agents, chats and files are there.
 
-**Test a restore** once a month, into a scratch VM on Studio B. Leave
-tsidp's state out of a test restore: two copies of the `idp` device on one
-tailnet clash. From a test laptop whose hosts file points the platform's
-and door's names at Studio B's tailnet address, sign in and check a
-person's chats and files.
+### Test a restore
+
+Once a month, and once at install, restore the latest backup into a
+scratch VM on Studio B, while Studio A keeps serving:
+
+1. Build the restore target there and restore as above, with two
+   changes, so the scratch box never acts as Studio A:
+   - in step 5, also leave out tsidp's state: add `--exclude
+     /var/lib/tsidp`. Two copies of the `idp` device on one tailnet
+     clash;
+   - in step 7, only `systemctl daemon-reload && systemctl restart nginx
+     && systemctl start fragment-box`. Then make sure tsidp and the
+     backup timer stay off, even after a reboot (a timer there would back
+     up the scratch box as if it were Studio A):
+
+     ```sh
+     systemctl disable --now tsidp fragment-box-backup.timer
+     systemctl is-enabled tsidp fragment-box-backup.timer   # disabled, twice
+     ```
+
+2. In the scratch box, `fragment operator people`, with the restored
+   operator key as in Step 12 item 9, lists the people of Studio A as of
+   the snapshot.
+3. In your tailnet policy, add two temporary grants: from your test
+   laptop to `studio-b` on `tcp:443`, and from `studio-b` to `idp` on
+   `tcp:443`. The restored door signs people in through Studio A's
+   tsidp.
+4. On the test laptop, point the platform's and door's names at Studio
+   B's tailnet address in its hosts file. Sign in, and check a person's
+   chats and files.
+5. Undo the hosts file and the temporary grants, and stop the scratch
+   VM.
 
 ## The certificate
 
@@ -203,8 +396,9 @@ the engine changed with it.
    macrofiche`.
 5. `sudo systemctl restart fragment-box`. Watch the log, sign in once,
    and check that the SELF-FENCE count stays at 0.
-6. If the engine changed, upgrade it only when no agent's computer is
-   awake: restarting the engine stops every awake computer.
+6. If the engine changed: stop Fragment (`sudo systemctl stop
+   fragment-box`), which stops every computer; upgrade the engine as
+   sandcastle's `docs/mac.md` says; then start Fragment again.
 
 Don't edit files under `~/src/fragment` while Fragment starts: it builds
 the agents' system image from that folder.
@@ -222,6 +416,39 @@ Keep the previous Fragment commit, the previous `celld-<commit>` and
 - **If the release notes say a release changed how data is stored,**
   don't check out the older commit. Restore the backup taken before the
   upgrade instead.
+
+## Operator tasks
+
+In the box, with the CLI set up as in
+[install.md Step 12](install.md#step-12-first-sign-in-and-a-smoke-test):
+
+```sh
+fragment operator people                     # everyone who has signed in
+fragment operator people --q ann             # people whose email starts "ann"
+fragment operator person <their npub>        # one person: plan, credit, computer
+fragment operator wipe <their email> --dry-run   # what removing them deletes
+fragment operator wipe <their email> --yes       # remove them and all their data
+```
+
+A wipe can't be undone, except by restoring a backup, which also undoes
+everything since that backup.
+
+Operators also have the operators' page, at
+`https://chat.example.net/admin`, for people's plans and credit.
+
+## Keeping software up to date
+
+Once a month, in a quiet hour, after a backup:
+
+- **macOS** on each Mac, by hand (General > Software Update), then a
+  planned reboot ([After a Mac restarts](#after-a-mac-restarts)).
+- **Tailscale** on each Mac, from its menu.
+- **The box's Debian packages:** in the box, `sudo apt-get update &&
+  sudo apt-get upgrade`, then restart the VM
+  ([Start, stop and restart](#start-stop-and-restart)).
+
+Upgrade Fragment, celld and the engine only as Finite's releases say
+([Upgrades](#upgrades)).
 
 ## Never run these
 
