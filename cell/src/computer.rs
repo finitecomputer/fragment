@@ -885,11 +885,12 @@ impl Count {
     async fn counted(&self, env: &Env, sql: &SqlStorage, mut stored: Stored) -> CellResult<Stored> {
         // its disk's objects by life, FPAC's names alone: what each life wrote
         let mut lives: std::collections::BTreeMap<u64, written::Life> = std::collections::BTreeMap::new();
-        let mut by_life = |name: &str, size: u64| {
+        let mut by_life = |name: &str, size: u64, put_ms: i64| {
             if let Some(epoch) = fpac::object_epoch(name) {
                 let life = lives.entry(epoch).or_default();
                 life.bytes = life.bytes.saturating_add(size);
                 life.objects += 1;
+                life.newest_ms = life.newest_ms.max(put_ms);
             }
         };
         let disk = match &self.disk {
@@ -1987,6 +1988,14 @@ impl ComputerCell {
         counting.set(true);
         Ok(Box::pin(async move {
             let _ends = Ends(counting);
+            // its disk writes' row owed goes before its listing, which may
+            // fail on a disk grown past one pass (Codex on this change's
+            // first head): best effort, tried again after the count
+            if send {
+                if let Err(e) = send_written(&env, &sql, &id, &owner).await {
+                    console_error!("computer written: not sent before its count: {}", e.message);
+                }
+            }
             // a row owed goes before any count after it: the count is the next pass's
             if stored.owed_from_ms.is_none() && js::now_ms() >= stored.due_ms() {
                 stored = count.counted(&env, &sql, stored).await?;
@@ -4251,7 +4260,7 @@ impl ComputerCell {
                 };
                 let owed = stored.owed_batch(&id).map(|b| b.rows);
                 // and its disk's writes, as charged up to and owed
-                let written = written_of(&self.sql())?.map(|w| json!({ "epoch": w.epoch, "bytes": w.bytes, "objects": w.objects, "owed": w.owed_batch(&id).map(|b| b.rows) }));
+                let written = written_of(&self.sql())?.map(|w| json!({ "settled": w.settled, "open": w.open.iter().map(|(e, (b, o))| json!([e, b, o])).collect::<Vec<_>>(), "n": w.n, "owed": w.owed_batch(&id).map(|b| b.rows) }));
                 Ok(json!({ "computer": id, "atMs": stored.at_ms, "savesBytes": stored.saves_bytes, "diskBytes": stored.disk_bytes, "owed": owed, "written": written }))
             }
             // its disk's row (docs/computers.md, "A disk"), as stored

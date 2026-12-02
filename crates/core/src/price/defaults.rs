@@ -176,6 +176,12 @@ pub const DISK_WRITE_BYTES: &str = "disk-writes/byte";
 /// The key a disk's written objects are charged under (`DEFAULT_DISK_WRITES`).
 pub const DISK_WRITE_PUTS: &str = "disk-writes/put";
 
+/// Keys a book carries beyond its catalog's: the model slots' cost keys
+/// (`Models::cost_keys`: OpenRouter's, a transcription's) and the
+/// platform's own (`platform_keys`). A catalog leaves room for them
+/// (`Catalog::priced_once`), so its book stays within `PRICES_MAX`.
+pub const KEYS_RESERVED: usize = 4;
+
 /// The keys the platform prices itself, in every book whatever its
 /// operator keys: a computer's disk writes (`DEFAULT_DISK_WRITES`).
 pub fn platform_keys() -> Vec<KeyPrice> {
