@@ -97,6 +97,8 @@ fn disk_checks(s: &mut Suite, api: &Api) -> Result<()> {
         sleeps_as_it_grows(s, api)?;
     }
     came_up_as_heard(s, api)?;
+    moves(s, api)?;
+    stale_pack(s, api)?;
     let fell_unspent = first_lives(s, api)?;
 
     // its agent, and a chat it is in: its join wakes the computer
@@ -409,6 +411,333 @@ fn pages_refused_once(s: &mut Suite, api: &Api) -> Result<(bool, Value)> {
     let (slept_again, _) = put_to_sleep(s, api, &owner, &id);
     let ok = filled.iter().all(|f| f.starts_with("filled")) && filled_slept && between == "wrote disk/between.txt" && between_slept && wrote == "wrote disk/pages.txt" && deleted == 200 && armed.status == 200 && armed.body["pages"] == true && slept && clean && first_line(&read) == "read disk/pages.txt: asked again" && (!local || last_sleep.as_ref().is_some_and(|l| l["clean"] == true && l["exited"] == true)) && slept_again;
     Ok((ok, json!({ "computer": id, "refused": refused, "filled": filled, "deleted": deleted, "armed": armed.body, "slept": slept, "tookMs": took_ms, "head": after["head"], "read": read, "sleepLine": last_sleep, "sleptAgain": slept_again })))
+}
+
+/// FIN-933 on a disk of its own (its 1.25 GiB of fill would slow every
+/// later check's export of a shared one): a file its last clean sleep
+/// packed (that life's writes are the next wake's pack), rewritten, a
+/// periodic checkpoint after it (past `STALE_PACK_FILL_MIB` landed: 128
+/// segments), then a crash. The wake after reads it as last written, never
+/// the pack's older copy.
+fn stale_pack(s: &mut Suite, api: &Api) -> Result<()> {
+    let owner = api.person()?;
+    let r = api.signed(&owner, "POST", "/api/computers", Some(&json!({})))?;
+    let id = r.body["computer"].as_str().unwrap_or("").to_string();
+    anyhow::ensure!(r.status == 200 && id.starts_with("computer:"), "a computer: {r}");
+    let (agent_name, chat, identity) = agent_in_chat(s, api, &owner, &id, &[])?;
+    let awake = |s: &Suite| s.eventually(WAKE, || phase(api, &owner, &id) == "awake");
+    let _ = awake(s);
+    let view = || api.signed(&owner, "GET", &format!("/api/computers/{id}"), None).map(|r| r.body).unwrap_or(Value::Null);
+    let talk = Talk { api, owner: &owner, chat: &chat, agent: &agent_name, identity: &identity, n: std::cell::Cell::new(0), bound: WAKE };
+    let first = talk.said(s, "write disk/packed.txt first")?;
+    let (slept, _) = put_to_sleep(s, api, &owner, &id);
+    let _ = api.signed(&owner, "POST", &format!("/api/computers/{id}/wake"), Some(&json!({})));
+    let woke = awake(s);
+    let second = talk.said(s, "write disk/packed.txt second")?;
+    let mut filled = vec![];
+    for k in 0..STALE_PACK_FILL_MIB / 256 {
+        filled.push(talk.said(s, &format!("fill-data disk/packed-fill-{k}.bin 256"))?);
+    }
+    // its checkpoint taken and everything landed, by its daemon's own count
+    let mut status = Value::Null;
+    let checkpointed = s.eventually(STALE_PACK_SETTLE, || {
+        status = lever(api, &id, "fpac-status").map(|r| r.body).unwrap_or(Value::Null);
+        status["checkpoints"].as_u64().is_some_and(|c| c > 0) && status["unshipped"] == 0
+    });
+    let before = view()["restored"]["generation"].as_u64().unwrap_or(0);
+    let killed = lever(api, &id, "kill")?;
+    let came_back = s.eventually(WAKE + WAKE, || view()["restored"]["generation"].as_u64().is_some_and(|g| g > before) && phase(api, &owner, &id) == "awake");
+    let read = talk.said(s, "read disk/packed.txt")?;
+    s.ok(
+        STALE_PACK_CHECK,
+        first == "wrote disk/packed.txt" && slept && woke && second == "wrote disk/packed.txt" && filled.iter().all(|f| f.starts_with("filled ")) && checkpointed && killed.status == 200 && came_back && first_line(&read) == "read disk/packed.txt: second",
+        json!({ "read": read, "status": status, "killed": killed.body, "view": view()["restored"] }),
+    );
+    Ok(())
+}
+
+/// FIN-933 (FPAC v0.1.3): a crash wake took a pack's older copy of an
+/// extent its last life rewrote, where that extent's map page was not yet
+/// loaded.
+const STALE_PACK_CHECK: &str = "a file its last clean sleep packed, rewritten, a periodic checkpoint after it, then a crash: the wake after reads it as last written, never the pack's older copy (FIN-933)";
+/// What its life writes after the rewrite: past 128 segments of about
+/// 8 MiB, FPAC's periodic checkpoint (`CHECKPOINT_AFTER_SEGMENTS`).
+const STALE_PACK_FILL_MIB: u32 = 1280;
+/// How long its daemon has to take that checkpoint and land everything.
+const STALE_PACK_SETTLE: Duration = Duration::from_secs(300);
+
+const MOVE_CHECKS: [&str; 11] = [
+    "a computer with saves (made as one before its deployment put computers on disks) moves onto a disk at a sleep whose save worked: one switch, a disk of 20,000 MiB, its head that life's and clean, came up, its move's state gone, its saves set aside and kept",
+    "its next wake mounts the disk and finds the file it wrote on its saves; its sleep after is a disk's (that life's clean head, no save taken)",
+    "an operator's start from a save it had before its move takes it back off its disk: its next wake restores that save, the file there, and its sleeps never move it again; on its disk, a start from any other save is refused",
+    "a move whose copy's job is killed as it runs leaves it on its saves: the next wake restores them, the file there, a try spent",
+    "a move whose final flush can't post a clean head (its route refuses it) leaves it on its saves, a try spent",
+    "a move whose check can't mount the disk (handed no head) leaves it on its saves, a try spent; its three tries spent, its next sleep doesn't move it",
+    "a move whose check finds files not as its copy read them (every hash its manifest holds changed) leaves it on its saves, a try spent",
+    "a move whose isolate went as it ran (the lever's cut, after its copy) is gone on with by its stop's next look, from the step its meta keeps: it moves, its move's state gone",
+    "a move after failed tries deletes what they left under its disk's prefix first, then moves it: its next wake is a disk's, the file there",
+    "its owner's Restart of a computer with saves moves it, after a move that gave way: the start after is a disk's, the file there",
+    "a wake asked as it moves ends that sleep's move, no try spent, its stop looked at once (not at its next minute): it wakes on its saves, the file there, what the move put kept for the next try to delete",
+];
+
+/// A computer with saves on a node whose new computers go on disks: made,
+/// then made one with saves (the lever `fpac-saves`, before its first
+/// start: as one made before its deployment put computers on disks), its
+/// agent in a chat, a file written by its agent on its first life.
+fn saves_computer(s: &Suite, api: &Api) -> Result<(crate::Keys, String, Talker)> {
+    let owner = api.person()?;
+    let r = api.signed(&owner, "POST", "/api/computers", Some(&json!({})))?;
+    let id = r.body["computer"].as_str().unwrap_or("").to_string();
+    let saves = lever(api, &id, "fpac-saves")?;
+    anyhow::ensure!(r.status == 200 && saves.status == 200 && lever(api, &id, "fpac")?.body["disk"] == false, "a computer with saves: {r} {saves}");
+    let (agent, chat, identity) = agent_in_chat(s, api, &owner, &id, &[])?;
+    let _ = s.eventually(WAKE, || phase(api, &owner, &id) == "awake");
+    let talker = Talker { agent, chat, identity, n: std::cell::Cell::new(0) };
+    let wrote = talker.said(s, api, &owner, "write disk/moved.txt one")?;
+    anyhow::ensure!(wrote == "wrote disk/moved.txt", "its first life writes: {wrote}");
+    Ok((owner, id, talker))
+}
+
+/// Its agent and chat, owned: `Talk` for each message, each its own id.
+struct Talker {
+    agent: String,
+    chat: String,
+    identity: String,
+    n: std::cell::Cell<u32>,
+}
+
+impl Talker {
+    fn said(&self, s: &Suite, api: &Api, owner: &crate::Keys, text: &str) -> Result<String> {
+        self.n.set(self.n.get() + 1);
+        let talk = Talk { api, owner, chat: &self.chat, agent: &self.agent, identity: &self.identity, n: std::cell::Cell::new(self.n.get() * 10), bound: WAKE };
+        talk.said(s, text)
+    }
+}
+
+/// A sleep its owner asked for, a move inside it: waited for longer than
+/// `put_to_sleep`'s, as a move cut by its isolate ends at its stop's look.
+fn moving_sleep(s: &Suite, api: &Api, owner: &crate::Keys, id: &str) -> bool {
+    std::thread::sleep(super::computers::QUEUE_DRAIN);
+    s.eventually(MOVE_SLEEP, || api.signed(owner, "POST", &format!("/api/computers/{id}/sleep"), Some(&json!({}))).is_ok_and(|r| r.body["phase"] == "asleep"))
+}
+const MOVE_SLEEP: Duration = Duration::from_secs(240);
+
+/// Its owner's wake, then its agent's read of the file: what it read, and
+/// where that start's `/data` came from.
+fn woke_and_read(s: &Suite, api: &Api, owner: &crate::Keys, id: &str, talker: &Talker) -> Result<(String, Value)> {
+    let before = api.signed(owner, "GET", &format!("/api/computers/{id}"), None)?.body["restored"]["generation"].as_u64().unwrap_or(0);
+    let _ = api.signed(owner, "POST", &format!("/api/computers/{id}/wake"), Some(&json!({})));
+    let _ = s.eventually(WAKE, || phase(api, owner, id) == "awake");
+    let read = talker.said(s, api, owner, "read disk/moved.txt")?;
+    let restored = api.signed(owner, "GET", &format!("/api/computers/{id}"), None)?.body["restored"].clone();
+    anyhow::ensure!(restored["generation"].as_u64().is_some_and(|g| g > before), "a new start: {restored}");
+    Ok((first_line(&read).to_string(), restored))
+}
+
+/// Its row and its move's state (the lever `fpac`).
+fn moved_state(api: &Api, id: &str) -> Value {
+    lever(api, id, "fpac").map(|r| r.body).unwrap_or(Value::Null)
+}
+
+/// A failed move at `step` (the lever `fpac-move-fail`) at its next sleep:
+/// still on its saves, its next wake restoring them, the file there, its
+/// tries one more.
+fn failed_move(s: &Suite, api: &Api, owner: &crate::Keys, id: &str, talker: &Talker, step: &str) -> Result<(bool, Value)> {
+    let tries = moved_state(api, id)["move"]["tries"].as_u64().unwrap_or(0);
+    let armed = lever_with(api, id, json!({ "op": "fpac-move-fail", "step": step }))?;
+    let slept = moving_sleep(s, api, owner, id);
+    let after = moved_state(api, id);
+    let (read, restored) = woke_and_read(s, api, owner, id, talker)?;
+    let ok = armed.status == 200 && slept && after["disk"] == false && after["move"]["tries"] == tries + 1 && after["move"]["life"].is_null() && read == "read disk/moved.txt: one" && restored["from"] != "disk";
+    Ok((ok, json!({ "step": step, "armed": armed.body, "slept": slept, "row": after, "read": read, "restored": restored })))
+}
+
+/// Computers with saves moved onto disks at their sleeps (docs/computers.md,
+/// "A move onto a disk"; FIN-851). Valid: a move, its next wakes a disk's;
+/// a Restart's; with `FRAGMENT_E2E_MOVE_FILL_MIB`, a big one. Invalid:
+/// each step failed (the copy killed, the flush refused, the check
+/// refused, a hash changed), each leaving it on its saves; its tries
+/// spent; a wake as it moves, which it gives way to. Restart: its isolate
+/// gone as it moves, gone on with at its stop's next look. Replay: a move
+/// after failed tries, their leftovers deleted first. The way back: an
+/// operator's start from an old save.
+fn moves(s: &mut Suite, api: &Api) -> Result<()> {
+    let local = !s.hosted();
+    let lines = |s: &Suite, id: &str| move_lines_of(s, id);
+
+    // a move, and the wake after it
+    let (owner, id, talker) = saves_computer(s, api)?;
+    let life = api.signed(&owner, "GET", &format!("/api/computers/{id}"), None)?.body["restored"]["generation"].as_u64().unwrap_or(0);
+    let slept = moving_sleep(s, api, &owner, &id);
+    let row = moved_state(api, &id);
+    let kept = lever(api, &id, "saves")?.body;
+    let saves = kept["aside"].clone();
+    let switched = lines(s, &id).into_iter().find(|l| l["move"] == "switched").unwrap_or(Value::Null);
+    s.ok(
+        MOVE_CHECKS[0],
+        slept && row["disk"] == true && row["volume"] == 20_000u64 << 20 && head_of(&row["head"]).is_some_and(|(e, c)| e == life && c) && row["cameUp"] == true && row["move"]["life"].is_null() && row["move"]["movedAt"].is_i64() && kept["saves"].as_array().is_some_and(Vec::is_empty) && saves.as_array().is_some_and(|l| !l.is_empty()) && (!local || switched["generation"] == life),
+        json!({ "life": life, "row": row, "saves": kept, "line": switched }),
+    );
+    let (read, restored) = woke_and_read(s, api, &owner, &id, &talker)?;
+    let disk_life = restored["generation"].as_u64().unwrap_or(0);
+    let start = lines_of(s, &id).0.into_iter().find(|l| l["generation"] == disk_life).unwrap_or(Value::Null);
+    let slept = moving_sleep(s, api, &owner, &id);
+    let row = moved_state(api, &id);
+    let after = lever(api, &id, "saves")?.body["aside"].clone();
+    s.ok(
+        MOVE_CHECKS[1],
+        read == "read disk/moved.txt: one" && restored["from"] == "disk" && (!local || start["path"] == "disk") && slept && head_of(&row["head"]).is_some_and(|(e, c)| e == disk_life && c) && after == saves,
+        json!({ "read": read, "restored": restored, "line": start, "row": row, "saves": after }),
+    );
+
+    // the way back: an operator's start from the save it had
+    if s.meets(Need::Operator) {
+        let session = api.sign_in("operator@e2e.test")?;
+        let _ = api.approve(&session, &s.operator);
+        let person = api.identity(&owner)?;
+        let newest = saves[0]["number"].as_u64().unwrap_or(0);
+        // on its disk, a save it did not have before its move is refused:
+        // no start would restore it (Codex on FIN-851)
+        let other = api.signed(&s.operator, "POST", &format!("/api/admin/people/{person}/computer/start-from"), Some(&json!({ "save": newest + 100 })))?;
+        let refused = other.status == 400 && other.body["message"].as_str().is_some_and(|m| m.contains("is a disk"));
+        let chosen = api.signed(&s.operator, "POST", &format!("/api/admin/people/{person}/computer/start-from"), Some(&json!({ "save": newest })))?;
+        let row = moved_state(api, &id);
+        let (read, restored) = woke_and_read(s, api, &owner, &id, &talker)?;
+        let slept = moving_sleep(s, api, &owner, &id);
+        let again = moved_state(api, &id);
+        s.ok(
+            MOVE_CHECKS[2],
+            refused && chosen.status == 200 && row["disk"] == false && row["move"]["tries"] == u64::from(fragment_core::computer::moving::TRIES_MAX) && read == "read disk/moved.txt: one" && restored["from"] != "disk" && slept && again["disk"] == false,
+            json!({ "other": other.body, "chosen": chosen.status, "row": row, "read": read, "restored": restored, "after": again }),
+        );
+    } else {
+        s.skip(MOVE_CHECKS[2], "it needs the run's operator key (a hosted run's `--operator-key-file`)");
+    }
+
+    // a try failed at each step, three on one computer (its tries spent)
+    let (owner, id, talker) = saves_computer(s, api)?;
+    let mut tried = vec![];
+    for (step, check) in [("copy", 3), ("flush", 4), ("check", 5)] {
+        let (ok, seen) = failed_move(s, api, &owner, &id, &talker, step)?;
+        if check != 5 {
+            s.ok(MOVE_CHECKS[check], ok, &seen);
+        }
+        tried.push((ok, seen));
+    }
+    let (last_ok, last) = tried.pop().unwrap_or((false, Value::Null));
+    let slept = moving_sleep(s, api, &owner, &id);
+    let row = moved_state(api, &id);
+    let spent = lines(s, &id).into_iter().any(|l| l["move"] == "not now" && l["why"] == "TriesSpent");
+    s.ok(MOVE_CHECKS[5], last_ok && slept && row["disk"] == false && row["move"]["tries"] == 3 && (!local || spent), json!({ "check": last, "slept": slept, "row": row, "toldSpent": spent }));
+
+    // a hash changed; then a move whose isolate goes as it runs, its
+    // leftovers deleted first, gone on with at its stop's next look
+    let (owner, id, talker) = saves_computer(s, api)?;
+    let (ok, seen) = failed_move(s, api, &owner, &id, &talker, "mismatch")?;
+    let found = lines(s, &id).into_iter().any(|l| l["move"] == "failed" && l["why"].as_str().is_some_and(|w| w.contains("found")));
+    s.ok(MOVE_CHECKS[6], ok && (!local || found), json!({ "seen": seen, "lineSaysFound": found }));
+    let leftovers = moved_state(api, &id)["move"]["leftovers"] == true;
+    let armed = lever_with(api, &id, json!({ "op": "fpac-move-fail", "step": "cut" }))?;
+    let slept = moving_sleep(s, api, &owner, &id);
+    let row = moved_state(api, &id);
+    let said = lines(s, &id);
+    let cut = said.iter().position(|l| l["move"] == "under way" && l["why"] == "the lever's cut");
+    let switched = said.iter().rposition(|l| l["move"] == "switched");
+    let deleted = said.iter().any(|l| l["move"] == "leftovers deleted");
+    s.ok(
+        MOVE_CHECKS[7],
+        armed.status == 200 && slept && row["disk"] == true && row["move"]["life"].is_null() && row["move"]["step"].is_null() && (!local || cut.zip(switched).is_some_and(|(c, w)| c < w)),
+        json!({ "row": row, "lineSaysCut": cut, "lineSaysSwitched": switched }),
+    );
+    let (read, restored) = woke_and_read(s, api, &owner, &id, &talker)?;
+    s.ok(
+        MOVE_CHECKS[8],
+        leftovers && slept && row["disk"] == true && row["move"]["leftovers"] == false && (!local || deleted) && read == "read disk/moved.txt: one" && restored["from"] == "disk",
+        json!({ "leftoversBefore": leftovers, "row": row, "linesSayDeleted": deleted, "read": read, "restored": restored }),
+    );
+    let _ = moving_sleep(s, api, &owner, &id);
+
+    // a wake as it moves: the move gives way (the lever's cut leaves its
+    // move under way until its stop's next look, a minute at most)
+    let (owner, id, talker) = saves_computer(s, api)?;
+    let armed = lever_with(api, &id, json!({ "op": "fpac-move-fail", "step": "cut" }))?;
+    std::thread::sleep(super::computers::QUEUE_DRAIN);
+    let asked = api.signed(&owner, "POST", &format!("/api/computers/{id}/sleep"), Some(&json!({})))?;
+    let under = s.eventually(MOVE_SLEEP, || moved_state(api, &id)["move"]["step"].is_string());
+    let (read, restored) = woke_and_read(s, api, &owner, &id, &talker)?;
+    let row = moved_state(api, &id);
+    let said = lines(s, &id);
+    // between its passes (the cut left it to its stop's next look): the
+    // wake asked for that look at once, then the move gave way
+    let asked_look = said.iter().position(|l| l["move"] == "look asked");
+    let gave_way = said.iter().rposition(|l| l["move"] == "not now" && l["why"] == "woken as it moved");
+    let gave_way = asked_look.zip(gave_way).is_some_and(|(a, g)| a < g);
+    s.ok(
+        MOVE_CHECKS[10],
+        armed.status == 200 && asked.status == 200 && under && row["disk"] == false && row["move"]["tries"] == 0 && row["move"]["life"].is_null() && row["move"]["leftovers"] == true && read == "read disk/moved.txt: one" && restored["from"] != "disk" && (!local || gave_way),
+        json!({ "under": under, "row": row, "read": read, "restored": restored, "lineSaysGaveWay": gave_way }),
+    );
+
+    // its owner's Restart moves it
+    let asked = api.signed(&owner, "GET", &format!("/api/computers/{id}"), None)?.body["generation"].as_u64().unwrap_or(0);
+    let (r, view, done) = super::computers::restart_followed(s, api, &owner, &id, asked, MOVE_SLEEP + WAKE)?;
+    let read = first_line(&talker.said(s, api, &owner, "read disk/moved.txt")?).to_string();
+    let row = moved_state(api, &id);
+    s.ok(
+        MOVE_CHECKS[9],
+        r.status == 200 && done && view["restored"]["from"] == "disk" && row["disk"] == true && row["move"]["leftovers"] == false && read == "read disk/moved.txt: one",
+        json!({ "restart": r.status, "view": view["restored"], "row": row, "read": read }),
+    );
+    let _ = moving_sleep(s, api, &owner, &id);
+    big_move(s, api)
+}
+
+/// A big move, asked for by `FRAGMENT_E2E_MOVE_FILL_MIB` (MiB of `/data`,
+/// written 256 MiB a message): too slow for every run, and on a node
+/// whose containers' disks hold it. Its files are text (`fill-data …
+/// text`): its sleep's save compresses them to almost nothing, as a store
+/// that holds no object past about 1 GB (celld's, SQLite's blobs) needs,
+/// while the move copies and checks every byte (FPAC compresses nothing).
+const BIG_MOVE: &str = "a computer with saves whose /data holds FRAGMENT_E2E_MOVE_FILL_MIB MiB moves onto a disk at its sleep: its next wake is a disk's, its files there";
+const BIG_MOVE_SLEEP: Duration = Duration::from_secs(60 * 60);
+
+fn big_move(s: &mut Suite, api: &Api) -> Result<()> {
+    let Some(mib) = std::env::var("FRAGMENT_E2E_MOVE_FILL_MIB").ok().and_then(|m| m.parse::<u32>().ok()).filter(|m| *m > 0) else { return Ok(()) };
+    let (owner, id, talker) = saves_computer(s, api)?;
+    let mut filled = vec![];
+    for i in 0..mib.div_ceil(256) {
+        let n = (mib - i * 256).min(256);
+        filled.push(talker.said(s, api, &owner, &format!("fill-data big/{i}.txt {n} text"))?);
+    }
+    let t0 = std::time::Instant::now();
+    std::thread::sleep(super::computers::QUEUE_DRAIN);
+    let slept = s.eventually(BIG_MOVE_SLEEP, || api.signed(&owner, "POST", &format!("/api/computers/{id}/sleep"), Some(&json!({}))).is_ok_and(|r| r.body["phase"] == "asleep"));
+    let sleep_ms = t0.elapsed().as_millis();
+    let row = moved_state(api, &id);
+    let (read, restored) = woke_and_read(s, api, &owner, &id, &talker)?;
+    // its last file there (its every byte's hash was the move's check)
+    let last_file = mib.div_ceil(256) - 1;
+    let last = talker.said(s, api, &owner, &format!("read big/{last_file}.txt"))?;
+    let said: Vec<Value> = move_lines_of(s, &id).into_iter().filter(|l| l["move"] != "not now" || l["why"] != "NotOnDisks").collect();
+    s.ok(
+        BIG_MOVE,
+        filled.iter().all(|f| f.starts_with("filled ")) && slept && row["disk"] == true && read == "read disk/moved.txt: one" && restored["from"] == "disk" && first_line(&last).starts_with(&format!("read big/{last_file}.txt: big/{last_file}.txt line 000000000000")),
+        json!({ "mib": mib, "sleepMs": sleep_ms, "row": row, "read": read, "restored": restored, "lines": said }),
+    );
+    let _ = moving_sleep(s, api, &owner, &id);
+    Ok(())
+}
+
+/// Its move's lines (`{"computer", "move", ...}`), as the node logs them
+/// (their keys sorted: a line may begin with another).
+fn move_lines_of(s: &Suite, id: &str) -> Vec<Value> {
+    super::vault::logs(s)
+        .lines()
+        .filter(|l| l.contains(r#""move":""#))
+        .filter_map(|l| l.find('{').map(|at| &l[at..]))
+        .filter_map(|l| serde_json::Deserializer::from_str(l).into_iter::<Value>().next().and_then(Result::ok))
+        .filter(|v| v["computer"] == id && v["move"].is_string())
+        .collect()
 }
 
 /// The 256 MiB files a life fills on `pages_refused`'s own disk; a later

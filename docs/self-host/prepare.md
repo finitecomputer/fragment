@@ -31,18 +31,26 @@ The box starts when the `fragment` macOS user logs in. Choose one:
 | | After a reboot | Data at rest |
 |---|---|---|
 | FileVault off, with automatic login of `fragment` | Comes back by itself | Not encrypted |
-| FileVault on | A planned reboot with `sudo fdesetup authrestart` comes back by itself. After an unplanned one (a power cut, a crash), the Mac waits at its unlock screen until a person unlocks it | Encrypted |
+| FileVault on | A planned reboot with `sudo fdesetup authrestart` comes back by itself. After an unplanned one (a power cut, a crash), the Mac waits at its unlock screen until a person at the Mac unlocks it | Encrypted |
+
+With FileVault on, `fragment` must be one of the users who can unlock
+the disk, and you run `fdesetup authrestart` as `fragment`. Screen
+Sharing can't reach the unlock screen: after an unplanned reboot, someone
+must be at the Mac. Whether a Mac logs `fragment` in by itself after
+`authrestart` depends on the Mac, so have someone at it for the first
+planned reboot ([Step 14](install.md#step-14-a-reboot-on-purpose)), and
+rely on it only once that has worked.
 
 **Recommended:** FileVault on, a UPS on each Mac, and `sudo fdesetup
-authrestart` for every planned reboot. Someone must then be able to
-reach the Mac after a power cut.
+authrestart` for every planned reboot.
 
 ### Where models run
 
 Agents need text models. Choose:
 
 - **Hosted and private:** Tinfoil's confidential inference, or Finite
-  Private, which runs on Tinfoil. Either needs a key.
+  Private, which runs on Tinfoil. Either needs a key: from Tinfoil, or
+  from Finite for Finite Private.
 - **Local:** your own OpenAI-compatible model servers on Studio B
   (llama.cpp's server, MLX, LM Studio, Ollama). They cost nothing per
   call.
@@ -52,9 +60,21 @@ Agents need text models. Choose:
 
 ### Where backups go
 
-Choose two places: Studio B, reached over the tailnet, and an encrypted
-copy somewhere else (another building, or a storage service you trust).
-[operate.md](operate.md#backups) says how backups run.
+The box encrypts each backup with a passphrase only you hold, before it
+leaves the box. Choose two places for it:
+
+- **The first copy, close by,** for a fast restore: Studio B, reached
+  over the tailnet by SSH. With one Mac only, any other machine on your
+  network that accepts SSH logins.
+- **The off-site copy, in another building:** a bucket at a storage
+  service that speaks the S3 protocol (Amazon S3, Cloudflare R2,
+  Backblaze B2, Wasabi, or your own MinIO), with an access key that
+  reaches that bucket and nothing else.
+
+Each place needs room for about one copy of the box's data, plus what
+changes each day. Backups are kept for 7 days, then weekly for 5 weeks,
+then monthly for a year. [operate.md](operate.md#backups) says how they
+run.
 
 ## Hardware
 
@@ -80,8 +100,14 @@ copy somewhere else (another building, or a storage service you trust).
   is then 104 GB: 17 agents awake at once, enough for about 50 people.
   Watch memory in the first weeks
   ([operate.md](operate.md#the-daily-health-check)) and adjust.
-- **Disk.** Give the box at least 500 GB. The system image builder alone
-  keeps up to 64 GB, and each person needs about 20 GB more.
+- **Disk.** The box needs 64 GB for building agents' system images, plus
+  about 20 GB per person, and should stay under 70% full. So give it 64
+  GB plus 20 GB per person, plus a half again: about 1.6 TB for 50
+  people, and never less than 500 GB. The box's disk is a file on the
+  Mac's disk that grows as it fills, so the Mac's free space must cover
+  it. You can make it bigger later
+  ([troubleshoot.md](troubleshoot.md#the-boxs-disk-is-more-than-70-full)),
+  but never smaller.
 - **Wired Ethernet** for both Macs.
 - **A UPS** for each Mac. A power cut is a reboot.
 
@@ -104,7 +130,8 @@ advance, since some need a person at the Mac.
   is their real email address at your domain. A GitHub login (such as
   `someone@github`) can't sign in to Fragment.
 - **People's devices are not tagged.** tsidp refuses sign-in from tagged
-  devices.
+  devices. Leave Studio A untagged too: the box's calls to tsidp come
+  from it.
 - **MagicDNS on, and HTTPS certificates on** (admin console, DNS). Note
   that HTTPS certificates are public record, so your tailnet's name is
   too.
@@ -115,10 +142,52 @@ advance, since some need a person at the Mac.
 - **Studio A's tailnet address kept.** Your DNS points at it. If you
   remove and re-add the Mac, it gets a new address. The admin console can
   pin it.
-- **Access rules (grants):**
-  - people reach Studio A on port 443 only;
-  - admins reach both Macs on port 22 (SSH) and 5900 (Screen Sharing);
-  - Studio A may register clients at tsidp ([Step 9](install.md#step-9-sign-in-tsidp-and-the-door)).
+- **Access rules.** Add these to your tailnet policy file (admin console,
+  Access controls). Fill in the `idp` device's address after
+  [Step 9](install.md#step-9-sign-in-tsidp-and-the-door):
+
+  ```hujson
+  "hosts": {
+    "studio-a": "<Studio A's 100.x address>",
+    "studio-b": "<Studio B's 100.x address>",
+    "idp":      "<the idp device's 100.x address>",
+  },
+  "grants": [
+    // people reach Fragment, and sign in at tsidp
+    { "src": ["autogroup:member"], "dst": ["studio-a", "idp"], "ip": ["tcp:443"] },
+    // admins reach both Macs by SSH and Screen Sharing
+    { "src": ["autogroup:admin"], "dst": ["studio-a", "studio-b"], "ip": ["tcp:22", "tcp:5900"] },
+    // Studio A reaches Studio B: the backups, and your model servers' ports
+    { "src": ["studio-a"], "dst": ["studio-b"], "ip": ["tcp:22", "tcp:<model server ports>"] },
+    // Studio A reaches tsidp, and may register clients there
+    { "src": ["studio-a"], "dst": ["idp"], "ip": ["tcp:443"],
+      "app": { "tailscale.com/cap/tsidp": [{ "allow_dcr": true, "users": ["*"], "resources": ["*"] }] } },
+  ],
+  ```
+
+  Remove the policy's allow-all rule (a new tailnet's default lets every
+  device reach every other) and any rule broader than these. Then check
+  from an ordinary person's device: `https://chat.example.net` opens once
+  Fragment runs, and `ssh` to either Mac is refused.
+
+  If Studio B ever takes over from Studio A, swap their addresses under
+  `hosts`.
+
+## Outbound internet
+
+Give both Macs and the box open outbound HTTPS. An outbound proxy, or an
+allow-list of hosts, isn't supported. The box reaches:
+
+- GitHub, Debian's package mirrors, and Rust's servers
+  (`static.rust-lang.org`, `crates.io`), to install and upgrade;
+- the package registries that agents' system image is built from, at the
+  first start and at upgrades;
+- Let's Encrypt and your DNS host's API, for the certificate;
+- your off-site backups' storage service;
+- Tailscale's coordination servers;
+- your hosted model provider, if you use one;
+- the public internet, for the web pages and public services your agents
+  and their apps use.
 
 ## Domain, DNS and the certificate
 
@@ -141,9 +210,6 @@ advance, since some need a person at the Mac.
   A public record that points at a tailnet address works only from the
   tailnet. Keep the door outside the apps' wildcard, or an app named
   `door` could never be reached.
-- **Optional, stronger isolation:** apps on a second domain of their own
-  (such as `*.example-apps.net`). One domain works, with weaker isolation
-  between apps and the platform.
 
 Tailscale's own `ts.net` names can't serve Fragment's apps: they have no
 wildcard certificates. That is why you need your own domain.
@@ -155,8 +221,9 @@ wildcard certificates. That is why you need your own domain.
   `example.org`. Anyone signed in to your tailnet with an address at those
   domains can sign in.
 - **The first operator:** the email address of your Fragment
-  administrator. The operator can grant credit, remove people and read
-  the operators' page.
+  administrator. An operator can see everyone who has signed in, remove a
+  person and their data, and manage people's plans and credit
+  ([operate.md](operate.md#operator-tasks)).
 
 ## Secrets
 
@@ -168,12 +235,13 @@ them.
 |---|---|---|---|
 | The DNS API token | You | `~/fragment-box/secrets/dns-token` | |
 | The model key | You, or Finite for Finite Private | `~/fragment-box/secrets/model-key` | |
-| The host secret | The stack, at its first start | `~/src/fragment/target/devstack/host-secret` | **Yes.** It seals every person's Vault. Lose it and their secrets are lost |
+| The host secret | The stack, at its first start | `~/src/fragment/target/devstack/host-secret` | **Yes.** It seals every person's Vault, the secrets they keep in Fragment for their agents. Lose it and those secrets are lost |
 | OpenBao's state and seal key | The stack | `~/src/fragment/target/devstack/openbao-8802/` | **Yes** |
 | The operator key | The stack | `~/src/fragment/target/devstack/operator-key` | **Yes** |
 | The door's secrets | The stack | `~/src/fragment/target/devstack/` | |
 | tsidp's secret for the door | [Step 9](install.md#step-9-sign-in-tsidp-and-the-door) | `~/fragment-box/secrets/tsidp-client-secret` | |
-| The backups' passphrase | You | Your backup tool | **Yes** |
+| The backups' passphrase | You, at [Step 13](install.md#step-13-the-first-backup-and-a-restore) | `/etc/fragment-box/backup/password` | **Yes.** Without it, no backup can be opened |
+| The off-site bucket's access key | You, at the storage service | `/etc/fragment-box/backup/env` | **Yes,** or make a new key there when you restore |
 | The `fragment` user's macOS password | You | | |
 
 ## Models
@@ -187,13 +255,74 @@ Fragment calls a model for each of these slots. Name every one:
 | `fallback` | When another slot's model fails |
 | `vision` | Reading images |
 | `embeddings` | Search |
-| `transcription` | Voice memos (leave it out, and memos are refused) |
+| `transcription` | Voice memos. Left out, voice memos get placeholder text instead of a transcript |
 
-Each model server must offer the OpenAI-compatible API over HTTPS. A
-server of your own gets an HTTPS name inside the box
-([Step 10](install.md#step-10-models)). Mark a slot `"private": true` when its
-provider keeps your data private. Then voice memos are transcribed only by
-a private model.
+The rules:
+
+- Each model server offers the OpenAI-compatible API over HTTPS, at a
+  host name with no port. A server of your own gets such a name inside the
+  box ([Step 10](install.md#step-10-models)).
+- The box holds one model key, so every slot names the same `key`. Your
+  own servers ignore it.
+- A model Fragment doesn't know names its `price`: zero for your own
+  servers.
+- Mark a slot `"private": true` only when its provider keeps your data
+  private: your own servers, Tinfoil, Finite Private. When a text slot
+  is private, Fragment transcribes voice memos only with a private
+  transcription model, and refuses them otherwise.
+
+This is a complete `~/fragment-box/models.jsonc` for models on your own
+servers, behind `models.example.net` ([Step 10](install.md#step-10-models)).
+Replace each model id with the one your server serves:
+
+```jsonc
+{
+  "models": {
+    "cheap":    { "provider": "openai", "base_url": "https://models.example.net/v1",
+                  "key": "fragment-model-key", "model": "<a fast text model>",
+                  "price": { "input": 0, "output": 0 }, "private": true },
+    "medium":   { "provider": "openai", "base_url": "https://models.example.net/v1",
+                  "key": "fragment-model-key", "model": "<your main text model>",
+                  "price": { "input": 0, "output": 0 }, "private": true },
+    "fallback": { "provider": "openai", "base_url": "https://models.example.net/v1",
+                  "key": "fragment-model-key", "model": "<a text model that reads images>",
+                  "price": { "input": 0, "output": 0 }, "images": true, "private": true },
+    "vision":   { "provider": "openai", "base_url": "https://models.example.net/v1",
+                  "key": "fragment-model-key", "model": "<a text model that reads images>",
+                  "price": { "input": 0, "output": 0 }, "images": true, "private": true },
+    "embeddings": { "provider": "openai", "base_url": "https://models.example.net/v1",
+                    "key": "fragment-model-key", "model": "BAAI/bge-m3",
+                    "dimensions": 1024, "version": "1", "max_input_tokens": 8192,
+                    "price": { "input": 0, "output": 0 }, "private": true },
+    "transcription": { "provider": "openai", "base_url": "https://models.example.net/v1",
+                       "key": "fragment-model-key", "model": "whisper-large-v3",
+                       "price": { "audio_minute": 0 }, "private": true }
+  }
+}
+```
+
+For Tinfoil, a text slot is:
+
+```jsonc
+"medium": { "provider": "openai", "base_url": "https://inference.tinfoil.sh/v1",
+            "key": "fragment-model-key", "model": "deepseek-v4-1-flash",
+            "price": { "input": 0.65, "cached_input": 0.13, "output": 1.45 },
+            "images": true, "private": true },
+```
+
+and its transcription slot is:
+
+```jsonc
+"transcription": { "provider": "openai", "base_url": "https://inference.tinfoil.sh/v1",
+                   "key": "fragment-model-key", "model": "whisper-large-v3-turbo",
+                   "price": { "request": 0.01 }, "private": true }
+```
+
+Prices are in US dollars: per million tokens for text, per minute or per
+request for transcription. For Finite Private, Finite gives you the base
+URL and model ids. If your hosted provider has no embeddings model, run
+one on Studio B (for example Hugging Face's text-embeddings-inference with
+`BAAI/bge-m3`) and keep the rest hosted.
 
 Hosted transcription may write words such as "Thank you." for a silent
 memo.
@@ -227,4 +356,9 @@ You are ready when you have:
 - [ ] the domain, its DNS API token, and the three names planned;
 - [ ] the email domains to trust and the first operator's address;
 - [ ] the model key, or your own model servers running;
-- [ ] somewhere for the backups.
+- [ ] the backups' two places: SSH to Studio B (or another machine),
+      and an S3-compatible bucket off site with an access key for it;
+- [ ] access to Finite's repositories on GitHub: `git ls-remote` works
+      for `https://github.com/finitecomputer/fragment`,
+      `https://github.com/finitecomputer/celld` and
+      `https://github.com/finitecomputer/sandcastle`.
