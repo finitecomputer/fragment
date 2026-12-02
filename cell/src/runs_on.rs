@@ -590,6 +590,25 @@ impl FragmentCell {
         Ok(self.meta(MetaKey::Face)?.and_then(|f| crate::json_text(&f).ok()).unwrap_or_default())
     }
 
+    /// Its life (fragment/calls.rs `LifeOf`): none once ended, or never made.
+    pub(crate) fn life_of(&self) -> CellResult<Option<String>> {
+        if self.created().is_err() {
+            return Ok(None);
+        }
+        self.life_key().map(Some)
+    }
+
+    /// Its life's key, what a grant to it is bound to (FIN-678): the
+    /// identity its agent acts as (made from its npub, `assign`), else its
+    /// npub. Its `life` (`created_at`) orders its own writes; this names it
+    /// to the objects outside it.
+    pub(crate) fn life_key(&self) -> CellResult<String> {
+        match self.meta(MetaKey::AgentIdentity)? {
+            Some(identity) => Ok(identity),
+            None => self.must(MetaKey::Npub),
+        }
+    }
+
     /// Its reach (fragment/calls.rs `ReachOf`).
     pub(crate) fn reach_of(&self) -> CellResult<Reach> {
         self.created()?;
