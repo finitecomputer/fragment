@@ -320,6 +320,8 @@ fn configured_book(providers: &fragment_core::catalog::Catalog, models: &fragmen
     let mut book = models.priced(fragment_core::price::PriceBook::defaults());
     book.keys = providers.key_prices();
     book.keys.extend(models.cost_keys());
+    // the platform's own (a computer's disk writes), whatever its keys
+    book.keys.extend(fragment_core::price::platform_keys());
     book.version = book.version.max(version);
     match book.validate() {
         Ok(()) => book,

@@ -90,6 +90,7 @@ mod stored;
 #[cfg(test)]
 mod testing;
 mod which;
+pub mod written;
 
 pub use awake::awake_batch;
 pub use disk::{disk_clear, disk_filling, delete_read, disk_of_df, disk_of_df_on_disk, fits_any_image, sizes_current, disk_of_sizes, DELETE_REFUSED, read_on_disk, reads_disk_after, restore_floor, restore_found_no_room, restore_writes, room, sizes_of, sizes_read, storage_kinds, ComputerDisk, DISK_READ, DISK_READ_ON_DISK, DISK_SLEEP_ARGV, IMAGE_DISK_MAX, RESTORE_FLOOR_MAX, RESTORE_SLACK_PCT, ROOM_CLEAR_MIN, ROOM_TOLD_MAX, SIZES_DEPTH, SIZES_LISTED_BY_S, SIZES_FILES_MAX, SIZES_FILE_MIN_KIB, SIZES_FOLDERS_MAX, SIZES_PATHS_MAX_BYTES, SIZES_READ_MAX_BYTES, SIZE_LINE_MAX_BYTES, SIZE_PATH_MAX_BYTES};

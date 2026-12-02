@@ -1,6 +1,6 @@
 //! The default book, at list price, each price with its source.
 
-use super::book::{StoragePrices, TokenPrices};
+use super::book::{KeyPrice, StoragePrices, TokenPrices};
 use super::limits::{BP, CREDITS_FEE_BP_DEFAULT};
 use crate::decide::Model;
 
@@ -110,8 +110,9 @@ const fn clef(m: Model) -> (&'static str, TokenPrices) {
 /// The default book's version, informational since a ledger takes any book
 /// whose contents differ from its own (docs/ledger.md; #451). Before, a
 /// ledger took only a newer version, so each change to the defaults
-/// raised it, and each still does: 15 for the operator keys' charges by
-/// their vendors' own numbers (2026-11-21, FIN-616), after 14 for Workers
+/// raised it, and each still does: 16 for a computer's disk writes
+/// (2026-12-02, FIN-783: `DEFAULT_DISK_WRITES`), after 15 for the operator
+/// keys' charges by their vendors' own numbers (2026-11-21, FIN-616), after 14 for Workers
 /// AI's DeepSeek V4.1 Flash, Inkling 2 Small and Gemma 4 26B (2026-11-16),
 /// after 13 for
 /// Firecrawl's credits by the call (2026-11-07), after 12 for Google Places' photos apart from its
@@ -126,7 +127,7 @@ const fn clef(m: Model) -> (&'static str, TokenPrices) {
 /// DeepSeek V4 Flash, past the 2 that finite.place's preview configs
 /// already carried. A deployment's `price_book_version` raises it further (its
 /// operator keys' prices); the book is the higher of the two.
-pub const DEFAULT_BOOK_VERSION: u32 = 15;
+pub const DEFAULT_BOOK_VERSION: u32 = 16;
 /// Workers AI: $0.011 per thousand neurons (spike S4: neurons × $0.000011
 /// matched tokens × the catalog price on every call). Images are priced
 /// in neurons too (crate::media).
@@ -152,6 +153,34 @@ pub const DEFAULT_STORAGE: StoragePrices = StoragePrices { r2: 15_000, sqlite: 2
 /// Workers Standard $0.30 per million requests, plus Durable Objects'
 /// $0.15 per million for the request each one makes of a fragment.
 pub const DEFAULT_REQUESTS: i64 = 450_000;
+/// What a computer's disk writes (docs/ledger.md, "A computer's disk
+/// writes"; FIN-783): each object its guest puts through the platform's
+/// route to R2, as two keys every book prices (`platform_keys`), so a
+/// release whose book lacks them charges nothing rather than reading a
+/// usage kind it does not know. Their list prices, before the margin
+/// (finitecomputer/fpac docs/costs.md, Cloudflare's prices read
+/// 2026-11-19):
+/// - `disk-writes/byte`: Containers' egress, $0.025 a GB in North America
+///   and Europe (developers.cloudflare.com/containers/pricing): every byte
+///   it ships leaves its container. The 1 TB a month the account includes
+///   is not passed on, nor the dearer regions ($0.04, $0.05).
+/// - `disk-writes/put`: R2 Standard's Class A operations, $4.50 a million
+///   (developers.cloudflare.com/r2/pricing): one for each object it puts,
+///   about 128 a GB in bulk (8 MiB segments), many more for a write a
+///   second.
+///
+/// A GB in 128 objects: $0.025576 at list, $0.038364 charged.
+pub const DEFAULT_DISK_WRITES: [(&str, i64, u64); 2] = [(DISK_WRITE_BYTES, 25_000, 1_000_000_000), (DISK_WRITE_PUTS, 4_500_000, 1_000_000)];
+/// The key a disk's written bytes are charged under (`DEFAULT_DISK_WRITES`).
+pub const DISK_WRITE_BYTES: &str = "disk-writes/byte";
+/// The key a disk's written objects are charged under (`DEFAULT_DISK_WRITES`).
+pub const DISK_WRITE_PUTS: &str = "disk-writes/put";
+
+/// The keys the platform prices itself, in every book whatever its
+/// operator keys: a computer's disk writes (`DEFAULT_DISK_WRITES`).
+pub fn platform_keys() -> Vec<KeyPrice> {
+    DEFAULT_DISK_WRITES.iter().map(|(key, micros, per)| KeyPrice { key: key.to_string(), micros: *micros, per: *per }).collect()
+}
 /// Dynamic Workers: $0.002 per unique dynamic worker per day.
 pub const DEFAULT_DYNAMIC_WORKERS: i64 = 2_000;
 /// Browser Rendering (now "Browser Run"): $0.09 per browser hour on
@@ -305,7 +334,7 @@ mod tests {
     fn the_defaults_are_a_valid_book() {
         let book = PriceBook::defaults();
         assert_eq!(book.validate(), Ok(()));
-        assert_eq!(book.version, 15);
+        assert_eq!(book.version, 16);
         assert_eq!(book.models.len(), 15);
         assert_eq!((book.margin_bp, book.credits_fee_bp), (5_000, 500));
     }
@@ -414,6 +443,21 @@ mod tests {
         // what settings shows a person: its calls' charge, for its price's count
         assert_eq!(keyed.key_charge("search"), Some((7_500_000, 1_000)));
         assert_eq!(keyed.key_charge("nonesuch"), None, "a key the book prices not");
+    }
+
+    /// Goal (FIN-783): a disk's writes are charged their list prices with
+    /// the margin in every book, the default one too: a GB in 128 objects
+    /// is $0.038364; a million puts, $6.75.
+    #[test]
+    fn a_disks_writes_at_egress_and_puts() {
+        let book = PriceBook::defaults();
+        let bytes = book.price(&Usage::Key { key: DISK_WRITE_BYTES.into(), units: 1_000_000_000 }).unwrap();
+        let puts = book.price(&Usage::Key { key: DISK_WRITE_PUTS.into(), units: 128 }).unwrap();
+        assert_eq!((bytes.list, bytes.charge), (25_000, 37_500), "egress: $0.025 a GB at list");
+        assert_eq!((puts.list, puts.charge), (576, 864), "Class A: $4.50 a million at list");
+        assert_eq!(bytes.charge + puts.charge, 38_364, "$0.038364 a GB in 128 objects");
+        assert_eq!(book.price(&Usage::Key { key: DISK_WRITE_PUTS.into(), units: 1_000_000 }).unwrap().charge, 6_750_000);
+        assert_eq!(book.key_charge(DISK_WRITE_BYTES), Some((37_500, 1_000_000_000)));
     }
 
     /// Goal: each vendor's own number is charged at its unit's list price

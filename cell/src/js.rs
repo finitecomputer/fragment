@@ -679,9 +679,10 @@ pub async fn blob_list(env: &Env, bucket: &str, prefix: &str) -> CellResult<(Vec
 /// The bytes `bucket` (a binding's name) holds under `prefix`, as R2 lists
 /// them, at most `pages` pages (1000 objects each) and none after
 /// `until_ms` (a page that has not answered by then is given up): none when
-/// that was not the whole of it. A computer's disk is counted so for its
-/// owner's ledger (computer.rs `Count`).
-pub async fn blob_bytes_under(env: &Env, bucket: &str, prefix: &str, pages: usize, until_ms: i64) -> CellResult<Option<u64>> {
+/// that was not the whole of it. Each object is handed to `each` (its key
+/// below `prefix`, its size) as it is listed. A computer's disk is counted
+/// so for its owner's ledger (computer.rs `Count`).
+pub async fn blob_bytes_under(env: &Env, bucket: &str, prefix: &str, pages: usize, until_ms: i64, each: &mut dyn FnMut(&str, u64)) -> CellResult<Option<u64>> {
     assert!(prefix.ends_with('/') && pages > 0, "a prefix of its own, a bounded number of pages");
     let bucket = env.bucket(bucket)?;
     let (mut bytes, mut after) = (0u64, None::<String>);
@@ -696,6 +697,9 @@ pub async fn blob_bytes_under(env: &Env, bucket: &str, prefix: &str, pages: usiz
             futures_util::future::Either::Right(_) => return Ok(None),
         };
         let objects = listed.objects();
+        for o in &objects {
+            each(o.key().strip_prefix(prefix).unwrap_or_default(), o.size());
+        }
         bytes = objects.iter().map(|o| o.size()).fold(bytes, u64::saturating_add);
         if !listed.truncated() {
             return Ok(Some(bytes));
