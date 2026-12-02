@@ -63,10 +63,14 @@ in `~/fragment-box/lima-home/box/lima.yaml`, then restart the VM
 
 Find the first of these that matches:
 
-- **The Mac is at its login or FileVault unlock screen.** The VM starts
-  only once `fragment` is logged in. Log in at the Mac, or over Screen
-  Sharing. For planned reboots, use `sudo fdesetup authrestart`, which
-  unlocks FileVault once by itself.
+- **The Mac is at its FileVault unlock screen.** Someone must unlock it
+  at the Mac: Screen Sharing can't reach that screen. Unlocking as
+  `fragment` logs it in and starts the box. For planned reboots, use
+  `sudo fdesetup authrestart`, which unlocks FileVault once by itself.
+- **The Mac is at its login window** (FileVault off, and automatic login
+  of `fragment` isn't set). The VM starts only once `fragment` is logged
+  in. Log in at the Mac, or over Screen Sharing, and turn on automatic
+  login ([Step 0](install.md#step-0-macos-each-mac)).
 - **The Mac stayed off after a power cut.** Set `sudo pmset -a
   autorestart 1`.
 - **`limactl list` shows `box` as Running, but the tailnet gets no
@@ -163,8 +167,14 @@ The agent reports an error such as "unexpected eof".
 your three names.
 
 **Fix:** set `front_door` in `/etc/sandcastle/engine.json`
-([Step 4](install.md#step-4-the-sandcastle-engine)), then restart the
-engine when no agent's computer is awake.
+([Step 4](install.md#step-4-the-sandcastle-engine)). Then, in the box,
+stop Fragment, restart the engine, and start Fragment again:
+
+```sh
+sudo systemctl stop fragment-box
+sudo systemctl restart sandcastle-engine
+sudo systemctl start fragment-box
+```
 
 ### Every awake agent stopped at once
 
@@ -172,7 +182,8 @@ engine when no agent's computer is awake.
 Restarting the engine stops every awake computer.
 
 **Fix:** none needed. Each computer starts again from its last save the
-next time it's used. Upgrade the engine only when no computer is awake.
+next time it's used. To change the engine on purpose, stop Fragment
+first ([operate.md](operate.md#upgrades)).
 
 ### A computer takes many seconds to start instead of under one
 
@@ -198,19 +209,21 @@ the box needs more memory ([prepare.md](prepare.md#hardware)).
 
 ### Agents can't reach a service on your network
 
-**Cause:** agents' apps and jobs can reach only public internet
+**Cause:** by default, agents' apps and jobs reach only public internet
 addresses. Addresses such as 10.x, 192.168.x, tailnet addresses and
-`.internal` names are refused. This is by design.
+`.internal` names are refused, to keep apps away from your own network.
 
-**Fix:** none on a box. Offer the service at a public address if agents
-need it.
+**Fix:** offer the service at a public address, or ask Finite about
+opening that one service to apps. Every app on the box could then reach
+it.
 
 ## Models
 
 ### Agents answer with nonsense, or repeat what was said
 
 **Cause:** a model slot is missing from `~/fragment-box/models.jsonc`, or
-is still set to `workers_ai`, which a self-hosted box doesn't have.
+uses the provider `workers_ai`. That provider is Cloudflare's, so on your
+box it gives placeholder answers instead of a model's.
 
 **Fix:** name every slot ([prepare.md](prepare.md#models)), then restart
 Fragment.
@@ -271,8 +284,9 @@ expected: the box's memory is a fixed pool.
 64 GB.
 
 **Fix:** in the box, `sudo du -xh --max-depth=2 / | sort -h | tail -20`
-shows what's largest. Contact Finite before the disk fills: a full disk
-stops Fragment.
+shows what's largest. A full disk stops Fragment. The box's disk can't
+simply be grown: plan a restore onto a new, larger box
+([operate.md](operate.md#restore)) before it fills.
 
 ## macOS prompts
 
@@ -283,13 +297,6 @@ extension and VPN configuration. Clicks over Screen Sharing may be
 ignored.
 
 **Fix:** click Allow at the Mac itself.
-
-### `systemsetup -setremotelogin` fails
-
-**Cause:** it needs Full Disk Access for the Terminal.
-
-**Fix:** turn on Remote Login in System Settings > General > Sharing
-instead.
 
 ### macOS asks for access to Desktop or Documents
 

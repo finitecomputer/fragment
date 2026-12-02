@@ -1,6 +1,8 @@
 # Running Fragment
 
 Day-to-day care of a Fragment box installed with [install.md](install.md).
+The examples use the names from install.md: replace `chat.example.net`
+with your own.
 Commands marked "in the box" run in the Linux VM: open a shell there with
 `limactl shell box` on Studio A, as the `fragment` user.
 
@@ -98,8 +100,9 @@ free -m                                                        # memory left in 
 openssl x509 -in /etc/nginx/fragment/fullchain.pem -noout -enddate   # more than 30 days away
 ```
 
-On the Mac, `memory_pressure | tail -1` should report most memory free,
-and Activity Monitor's Memory Pressure graph should stay green.
+On the Mac, Activity Monitor's Memory Pressure graph should stay green,
+and its Swap Used should stay low. The box holds its memory, so macOS
+shows little memory free: that is expected.
 
 When a number is off, [troubleshoot.md](troubleshoot.md) says what it
 means.
@@ -117,9 +120,17 @@ means.
 - `/var/lib/tsidp/`;
 - `/etc/sandcastle/engine.json`;
 - the systemd units: `/etc/systemd/system/fragment-box.service`,
-  `tsidp.service`, and the certificate's renewal timer;
+  `tsidp.service`, `sandcastle-engine.service`, and the certificate's
+  renewal timer;
+- the box's other settings: its `/etc/hosts` line,
+  `/etc/tmpfiles.d/thp.conf` and `/etc/modules-load.d/vhost_vsock.conf`;
 - which commits of Fragment, celld and sandcastle run (`git -C <folder>
   rev-parse HEAD` in each checkout).
+
+And from the Mac: `~/fragment-box/box.yaml`, `/etc/pf.anchors/fragment-box`,
+and the two launchd files
+(`/Library/LaunchDaemons/chat.finite.fragment-box-pf.plist` and
+`~/Library/LaunchAgents/chat.finite.fragment-box-vm.plist`).
 
 **How it runs,** nightly, at a quiet hour:
 
@@ -136,12 +147,28 @@ restore.
 
 ## Restore
 
-Restore onto a box built with [install.md](install.md) Steps 2 to 11, at
-the same commits as the backup, with Fragment stopped:
+**Build the restore target** on the Mac that will run it, from
+[install.md](install.md):
 
-1. In the box: `sudo systemctl stop fragment-box`.
-2. Restore every item in the backup to the same path.
-3. `sudo systemctl daemon-reload && sudo systemctl start fragment-box`.
+- Steps 0 to 5, as written, at the commits the backup names;
+- Step 6's clone, checking out the commit the backup names;
+- nginx installed (Step 3), and tsidp's binary installed (Step 9).
+
+Skip everything else in Steps 6 to 11. The DNS records already exist, and
+the certificate, tsidp's state, the models file, `run.sh` and the
+services all come from the backup. Don't register the door at tsidp
+again.
+
+**Then restore:**
+
+1. Restore every item in the backup to the same path, in the box and on
+   the Mac. If the Mac's tailnet address differs from the backup's, put
+   the new one in `box.yaml` and the pf rules.
+2. On the Mac, load the pf LaunchDaemon and the VM's LaunchAgent as
+   [Steps 8](install.md#step-8-the-front-door) and
+   [11](install.md#step-11-the-stack-as-a-service) do.
+3. In the box: `sudo systemctl daemon-reload && sudo systemctl enable
+   --now tsidp fragment-box && sudo systemctl restart nginx`.
 4. Sign in, and check that a person's agents, chats and files are there.
 
 **To move Fragment to Studio B** (when Studio A fails):
@@ -182,8 +209,9 @@ the engine changed with it.
    binary: the `celld` link names the one in use.
 4. `sudo systemctl restart fragment-box`. Watch the log, sign in once,
    and check that the SELF-FENCE count stays at 0.
-5. If the engine changed, upgrade it only when no agent's computer is
-   awake: restarting the engine stops every awake computer.
+5. If the engine changed: stop Fragment (`sudo systemctl stop
+   fragment-box`), which stops every computer; upgrade the engine as
+   sandcastle's `docs/mac.md` says; then start Fragment again.
 
 Don't edit files under `~/src/fragment` while Fragment starts: it builds
 the agents' system image from that folder.
@@ -198,6 +226,39 @@ and the engine's previous binaries.
 - **If the release notes say a release changed how data is stored,**
   don't check out the older commit. Restore the backup taken before the
   upgrade instead.
+
+## Operator tasks
+
+In the box, with the CLI set up as in
+[install.md Step 12](install.md#step-12-first-sign-in-and-a-smoke-test):
+
+```sh
+fragment operator people                     # everyone who has signed in
+fragment operator people --q ann             # people whose email starts "ann"
+fragment operator person <their npub>        # one person: plan, credit, computer
+fragment operator wipe <their email> --dry-run   # what removing them deletes
+fragment operator wipe <their email> --yes       # remove them and all their data
+```
+
+A wipe can't be undone, except by restoring a backup, which also undoes
+everything since that backup.
+
+Operators also have the operators' page, at
+`https://chat.example.net/admin`, for people's plans and credit.
+
+## Keeping software up to date
+
+Once a month, in a quiet hour, after a backup:
+
+- **macOS** on each Mac, by hand (General > Software Update), then a
+  planned reboot ([After a Mac restarts](#after-a-mac-restarts)).
+- **Tailscale** on each Mac, from its menu.
+- **The box's Debian packages:** in the box, `sudo apt-get update &&
+  sudo apt-get upgrade`, then restart the VM
+  ([Start, stop and restart](#start-stop-and-restart)).
+
+Upgrade Fragment, celld and the engine only as Finite's releases say
+([Upgrades](#upgrades)).
 
 ## Never run these
 
