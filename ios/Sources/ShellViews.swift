@@ -47,6 +47,9 @@ struct SidebarDrawer: View {
     let page: ShellPage
     let api: FragmentAPI
     var newChat: (FragmentSummary) -> Void = { _ in }
+    /// How far it's being pulled out from the screen's left edge while
+    /// closed (the shell's edge swipe): it follows the finger out.
+    var opening: CGFloat = 0
     let navigate: (ShellPage) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dragOffset: CGFloat = 0
@@ -56,16 +59,18 @@ struct SidebarDrawer: View {
         GeometryReader { geometry in
             // The screen's width on a phone; on a wider screen, a column's
             let width = min(480, max(1, geometry.size.width))
+            // open, where its own drag has it; closed, as far as it's pulled out
+            let offset = isPresented ? dragOffset : min(0, opening - width)
             ZStack(alignment: .leading) {
-                if isPresented {
-                    Color.black.opacity(0.25 * max(0, 1 + Double(dragOffset / width)))
+                if isPresented || opening > 0 {
+                    Color.black.opacity(0.25 * max(0, 1 + Double(offset / width)))
                         .ignoresSafeArea()
                         .onTapGesture { close() }
                         .accessibilityHidden(true)
                         .transition(.opacity)
                     SidebarView(library: library, page: page, api: api, newChat: newChat, navigate: navigate)
                         .frame(width: width)
-                        .offset(x: dragOffset)
+                        .offset(x: offset)
                         .transition(.move(edge: .leading))
                         .accessibilityAddTraits(.isModal)
                         .accessibilityAction(.escape) { close() }
@@ -147,6 +152,8 @@ struct SidebarView: View {
     /// A new chat with this agent, opened empty.
     let newChat: (FragmentSummary) -> Void
     let navigate: (ShellPage) -> Void
+    /// Its chats with their last words, by title alone, or none (Settings' Appearance).
+    @AppStorage(Appearance.sidebarChatsKey) private var listing = Appearance.SidebarChats.full
     /// The height of its glass controls: an agent's pill and the round
     /// buttons beside it and at its foot, drawn alike so they stay one size.
     static let control: CGFloat = 44
@@ -175,7 +182,7 @@ struct SidebarView: View {
                 ForEach(library.sidebarAgents) { agent in
                     // its row pinned at the top while its chats scroll under it
                     Section {
-                        ForEach(library.chats.filter { ($0.agents ?? []).first == library.identities[agent.name] }) { chat in
+                        ForEach(listing == .hidden ? [] : library.chats.filter { ($0.agents ?? []).first == library.identities[agent.name] }) { chat in
                             chatRow(chat)
                         }
                     } header: {
@@ -220,9 +227,11 @@ struct SidebarView: View {
                             .disabled(library.creating)
                             .accessibilityLabel("New chat with \(agent.displayTitle)").accessibilityIdentifier("agentNewChat-\(agent.name)")
                         }
+                        // no chats under it: room between one agent and the next
+                        .padding(.bottom, listing == .hidden ? 10 : 0)
                     }
                 }
-                let ungrouped = library.chats.filter { library.agents(in: $0).isEmpty }
+                let ungrouped = listing == .hidden ? [] : library.chats.filter { library.agents(in: $0).isEmpty }
                 if !ungrouped.isEmpty {
                     Text("Shared chats").font(.caption).foregroundStyle(.secondary).padding(.top)
                     ForEach(ungrouped) { chatRow($0) }
@@ -296,11 +305,13 @@ struct SidebarView: View {
                     Spacer(minLength: 4)
                     if let at = chat.previewAt { Text(Date(timeIntervalSince1970: Double(at) / 1000), style: .relative).font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
                 }
-                HStack(spacing: 4) {
-                    if library.agents(in: chat).count > 1 {
-                        ForEach(library.agents(in: chat).prefix(3)) { AgentAvatar(agent: $0, size: 16) }
+                if listing == .full {
+                    HStack(spacing: 4) {
+                        if library.agents(in: chat).count > 1 {
+                            ForEach(library.agents(in: chat).prefix(3)) { AgentAvatar(agent: $0, size: 16) }
+                        }
+                        Text(chat.preview ?? "No messages yet").font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
-                    Text(chat.preview ?? "No messages yet").font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
             }.padding(.horizontal, 12).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
                 .background(page == .chat(chat.name) ? Color.primary.opacity(0.08) : Color.clear, in: RoundedRectangle(cornerRadius: 18, style: .continuous))

@@ -463,6 +463,67 @@ struct BotMark: View {
             .offset(y: old.lift + (new.lift - old.lift) * e)
             .frame(width: size, height: size)
             .onChange(of: motion) { previous, _ in from = previous; changed = time }
+            // the chat's hello face, just let go as its first words went: this
+            // one starts where it was, its size, and shrinks into its place
+            .modifier(FaceLanding(agent: agent?.name))
             .accessibilityHidden(true)
+    }
+}
+
+/// The big face an empty chat shows (`AgentHello`), handed to the working
+/// line's small one as the chat's first words go: where it was on screen,
+/// and when, by its agent's name. Taken once, and only fresh.
+@MainActor enum FaceHandoff {
+    /// Each face shown: where, and when it went (none while it shows).
+    private static var faces: [String: (frame: CGRect, gone: Date?)] = [:]
+    /// Where it shows now (an empty chat, read).
+    static func show(_ agent: String?, at frame: CGRect) {
+        guard let agent, frame.width > 0 else { return }
+        faces[agent] = (frame, nil)
+    }
+    static func leave(_ agent: String?) {
+        guard let agent, let face = faces[agent] else { return }
+        faces[agent] = (face.frame, Date())
+    }
+    /// Its frame, once: still showing (the working line came first), or gone a moment ago.
+    static func take(_ agent: String?) -> CGRect? {
+        guard let agent, let face = faces.removeValue(forKey: agent) else { return nil }
+        if let gone = face.gone, Date().timeIntervalSince(gone) > 1.5 { return nil }
+        return face.frame
+    }
+}
+
+/// A face landing from `from` (a frame on screen): it starts there, that
+/// size, and eases into its own place and size.
+private struct FaceLanding: ViewModifier {
+    /// Taken as it first appears, kept (drawn again each frame, it takes none).
+    @State private var from: CGRect?
+    init(agent: String?) { _from = State(initialValue: FaceHandoff.take(agent)) }
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var progress: Double = 1
+    func body(content: Content) -> some View {
+        if let from, !reduceMotion {
+            content
+                .modifier(FaceFlight(from: from, progress: progress))
+                .onAppear { withAnimation(.smooth(duration: 0.55)) { progress = 0 } }
+        } else { content }
+    }
+}
+
+private struct FaceFlight: ViewModifier, Animatable {
+    let from: CGRect
+    var progress: Double
+    nonisolated var animatableData: Double {
+        get { progress }
+        set { progress = newValue }
+    }
+    func body(content: Content) -> some View {
+        content.visualEffect { [from, progress] view, proxy in
+            let here = proxy.frame(in: .global)
+            let scale = here.width > 0 ? from.width / here.width : 1
+            return view
+                .scaleEffect(1 + (scale - 1) * progress)
+                .offset(x: (from.midX - here.midX) * progress, y: (from.midY - here.midY) * progress)
+        }
     }
 }
