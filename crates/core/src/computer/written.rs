@@ -127,6 +127,13 @@ impl Written {
     /// it. Otherwise, owed: what each life after the settled ones holds past
     /// what was charged of it; then each settled that may be, oldest first.
     pub fn count(before: Option<&Written>, lives: &BTreeMap<u64, Life>, now_ms: i64) -> Written {
+        Written::count_settling(before, lives, now_ms, SETTLE_MS)
+    }
+
+    /// `count`, a life settled `settle_ms` after a newer one was first seen
+    /// (`SETTLE_MS`; a test fleet's lever, less: its disk has nothing a day
+    /// old).
+    pub fn count_settling(before: Option<&Written>, lives: &BTreeMap<u64, Life>, now_ms: i64, settle_ms: i64) -> Written {
         let newest = lives.keys().next_back().copied();
         let Some(b) = before else {
             let open: BTreeMap<u64, Open> = newest.map(|e| (e, Open { bytes: lives[&e].bytes, objects: lives[&e].objects, newer_at: None })).into_iter().collect();
@@ -153,7 +160,7 @@ impl Written {
         // settled, oldest first, its growth charged above: SETTLE_MS after
         // a count first saw a newer life
         while let Some((&epoch, open)) = w.open.iter().next() {
-            let due = open.newer_at.is_some_and(|at| now_ms.saturating_sub(at) >= SETTLE_MS);
+            let due = open.newer_at.is_some_and(|at| now_ms.saturating_sub(at) >= settle_ms);
             if !due && w.open.len() <= OPEN_MAX {
                 break;
             }
@@ -317,6 +324,15 @@ mod tests {
         // the next count lists the late put: charged, then life 9 settles
         let (w, owed) = counted(&w, &lives(&[(9, GB + 16, 129), (10, 1_000_000, 1)]), T + 3 * DAY);
         assert_eq!((owed, w.settled), (Some((16, 1)), 9));
+    }
+
+    /// Goal: a test fleet's count settles at once (its lever's window, 0):
+    /// each life its growth charged, then every life but the newest settled.
+    #[test]
+    fn a_test_fleets_count_settles_at_once() {
+        let start = Written::count(None, &lives(&[(1, GB, 128)]), T);
+        let w = Written::count_settling(Some(&start), &lives(&[(1, GB + 5, 129), (2, 7, 1), (3, 9, 1)]), T + 1, 0);
+        assert_eq!((units(&w.owed_batch(C).unwrap()), w.settled, w.open.keys().copied().collect::<Vec<_>>()), ((21, 3), 2, vec![3]));
     }
 
     /// Goal (replay, restart): its row owed is made again the same until

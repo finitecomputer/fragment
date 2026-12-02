@@ -12,10 +12,15 @@ description = "The fragment platform on Cloudflare Workers: the router and the D
 crate-type = ["cdylib"]
 
 [features]
-# The operators' admin Worker: this crate's build with another `fetch` and
-# no object class exported (src/lib.rs, "Two Workers, one crate"), into
-# build/admin (`cargo xtask build`), deployed from cell/wrangler.admin.jsonc.
-admin = []
+# A Worker apart from the cell: this crate's build with another `fetch` and
+# no object class exported (src/lib.rs, "Workers, one crate").
+apart = []
+# The operators' admin Worker, into build/admin (`cargo xtask build`),
+# deployed from cell/wrangler.admin.jsonc.
+admin = ["apart"]
+# The disks' cleaner Worker (src/cleaner.rs), into build/cleaner, deployed
+# from cell/wrangler.cleaner.jsonc.
+cleaner = ["apart"]
 
 [dependencies]
 # 0.8.5, not 0.8.6: 0.8.6 is younger than the two-week dependency cooldown.

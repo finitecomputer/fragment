@@ -2,7 +2,7 @@
 //! first Worker split from the cell by who uses it (FIN-475). Only the
 //! deployment's operators call it, and nothing in the system reads from
 //! it, so it costs no fragment's isolate anything: this crate built with
-//! the `admin` feature (lib.rs, "Two Workers, one crate"), deployed as its
+//! the `admin` feature (lib.rs, "Workers, one crate"), deployed as its
 //! own Worker from the same run and release (cell/wrangler.admin.jsonc;
 //! xtask/src/deploy.rs). It reaches the cell's objects through bindings to
 //! the cell's script, stamped with its release as any caller's are

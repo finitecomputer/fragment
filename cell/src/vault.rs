@@ -328,8 +328,8 @@ pub(crate) async fn route(env: &Env, signed: &Signed, method: Method, rest: &[&s
     json_bytes(answer)
 }
 
-// exported by the cell's build alone (lib.rs, "Two Workers, one crate")
-#[cfg_attr(not(feature = "admin"), durable_object)]
+// exported by the cell's build alone (lib.rs, "Workers, one crate")
+#[cfg_attr(not(feature = "apart"), durable_object)]
 pub struct VaultCell {
     state: State,
     env: Env,
@@ -338,7 +338,7 @@ pub struct VaultCell {
     wiped: Cell<bool>,
 }
 
-#[cfg(not(feature = "admin"))]
+#[cfg(not(feature = "apart"))]
 impl DurableObject for VaultCell {
     fn new(state: State, env: Env) -> Self {
         let raw: JsValue = state._inner().into();
