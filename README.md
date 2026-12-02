@@ -77,11 +77,12 @@ cargo xtask deploy --config ~/fragment.jsonc
 
 `deploy` refuses, before building anything, when a secret the config
 names is missing, and says which. A step-by-step guide for a fresh
-account is coming. Finite's own preview and production deploy the same
+account is coming; [docs/self-host-cloudflare.md](docs/self-host-cloudflare.md)
+is its outline. Finite's own preview and production deploy the same
 way, from CI ([AGENTS.md](AGENTS.md)).
 
-To run Fragment on machines of your own instead, over a Tailscale tailnet
-or a company network, start at [docs/self-host/](docs/self-host/README.md).
+To run Fragment on Macs of your own instead, for people on a Tailscale
+tailnet, start at [docs/self-host/](docs/self-host/README.md).
 
 ## Try it locally
 
