@@ -5,7 +5,9 @@
 //! docs/self-host.md, seam 1), its secrets bound by name the same way and
 //! read by celld from the node's secrets backend: a file of their values
 //! (`Secrets::Vars`) or OpenBao (openbao.rs, `Secrets::OpenBao`). `xtask
-//! dev` runs it in the foreground; the e2e starts, crashes, and restarts it.
+//! dev` runs it in the foreground; the e2e starts, crashes, and restarts it;
+//! a self-hosted box (crates/box) runs it from a release, outside any
+//! checkout, its project and state in the box's own directory.
 
 use std::fs;
 use std::io::Write;
@@ -24,6 +26,7 @@ pub mod celld;
 pub mod containers;
 mod framing;
 mod front;
+pub mod models;
 pub mod node;
 mod node_release;
 pub mod openbao;
@@ -524,6 +527,10 @@ pub struct Fleet {
     /// The platform's origin (sign-in, the platform session;
     /// `FRAGMENT_PLATFORM_URL`, which every fleet names).
     pub platform_url: String,
+    /// The release this deployment runs (`FRAGMENT_DEPLOY_ID`, a release id:
+    /// `fragment_core::release::valid`): a self-hosted box's, its release's
+    /// version; `None`, the cell's `dev`.
+    pub deploy_id: Option<String>,
     /// Who may grant credit and set plans (`FRAGMENT_OPERATORS`).
     pub operators: Option<String>,
     /// The finite.computer move (`FRAGMENT_MIGRATIONS_MOVER`,
@@ -700,13 +707,16 @@ impl Fleet {
     /// the node's file naming it and the path of the token that reads them
     /// (renewed, or made when it has lapsed). Clear the state first
     /// (`clear_state`), not after.
-    pub fn configure(&self, tools: &Tools, project: &Path) -> Result<()> {
+    /// `tools` (the pinned Node and its wrangler) seed wrangler's store, and
+    /// only it: a celld node's backend needs none (a box has no Node).
+    pub fn configure(&self, tools: Option<&Tools>, project: &Path) -> Result<()> {
         let bound = self.bound();
         // wrangler's store is wrangler's alone: its node is wrangler's
         let on_wrangler = matches!(self.secrets, Secrets::Store);
         write_local_config(project, &bound.cell(), &bound.admin(), &self.images, self.computers, self.doors, on_wrangler)?;
         match &self.secrets {
             Secrets::Store => {
+                let tools = tools.context("wrangler's local Secrets Store is seeded by its own wrangler: name the tools")?;
                 store::seed_local(tools, &state_dir(project), &self.values(&bound)?).map_err(|e| anyhow::anyhow!("seed the local Secrets Store: {e}"))?;
                 // a celld stack's file of values, left from a run before, goes
                 let _ = fs::remove_file(celld::secrets_file(project));
@@ -735,6 +745,10 @@ impl Fleet {
             ("FRAGMENT_JOB_RETRY_DELAY_S", retry.as_str()),
             ("FRAGMENT_DEPLOYED_AT", deployed_at.as_str()),
         ];
+        if let Some(id) = &self.deploy_id {
+            anyhow::ensure!(fragment_core::release::valid(id), "a release id is 1 to {} of letters, digits, `.`, `_` and `-`, not {id:?}", fragment_core::release::ID_MAX_BYTES);
+            vars.push(("FRAGMENT_DEPLOY_ID", id.as_str()));
+        }
         if self.egress_local {
             vars.push(("FRAGMENT_EGRESS_LOCAL", "allow"));
         }

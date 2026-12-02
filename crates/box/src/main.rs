@@ -1,0 +1,85 @@
+//! `fragment-box`: a self-hosted box, run from one release and one config
+//! file (docs/self-host.md, "The box"; the operator's steps:
+//! docs/self-host/install.md and operate.md).
+//!
+//!   fragment-box run --config <file>
+//!                    the box's stack in the foreground, for the unit that
+//!                    runs it (stack.rs); it exits non-zero when its node
+//!                    stops unasked, so the unit restarts it
+//!   fragment-box check --config <file>
+//!                    reads the config, every file it names and this
+//!                    release's files, asks the engine, and says what would
+//!                    run, changing nothing
+//!   fragment-box activate
+//!                    makes this release (the one this binary is part of)
+//!                    current under its prefix, the one it replaces previous
+//!                    (release.rs), having checked every file of it; run it
+//!                    as the prefix's owner, then restart the box
+//!   fragment-box rollback
+//!                    makes the previous release current again, unless the
+//!                    two differ in schema; then restart the box
+//!   fragment-box version
+//!                    this release's version, commit, schema and celld
+
+use fragment_box::{config, release, stack};
+
+use std::path::PathBuf;
+
+use anyhow::{bail, Context, Result};
+
+const USAGE: &str = "usage: fragment-box run --config <file> | check --config <file> | activate | rollback | version";
+
+fn config_arg(args: &[String]) -> Result<PathBuf> {
+    match args {
+        [flag, path] if flag == "--config" => Ok(PathBuf::from(path)),
+        _ => bail!("{USAGE}"),
+    }
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Err(e) = cli(&args) {
+        eprintln!("fragment-box: {e:#}");
+        std::process::exit(1);
+    }
+}
+
+fn cli(args: &[String]) -> Result<()> {
+    let Some((command, rest)) = args.split_first() else { bail!("{USAGE}") };
+    match command.as_str() {
+        "run" => {
+            let config = config::Config::read(&config_arg(rest)?)?;
+            let release = release::Release::this()?;
+            stack::run(&config, &release)
+        }
+        "check" => {
+            let config = config::Config::read(&config_arg(rest)?)?;
+            let release = release::Release::this()?;
+            for line in stack::check(&config, &release)? {
+                println!("{line}");
+            }
+            println!("ok");
+            Ok(())
+        }
+        "activate" if rest.is_empty() => {
+            let release = release::Release::this()?;
+            let prefix = release::Prefix::of(&release)?;
+            println!("{}", prefix.activate(&release).context("activate")?);
+            println!("restart the box to run it: sudo systemctl restart fragment-box");
+            Ok(())
+        }
+        "rollback" if rest.is_empty() => {
+            let release = release::Release::this()?;
+            let prefix = release::Prefix::of(&release)?;
+            println!("{}", prefix.rollback().context("rollback")?);
+            println!("restart the box to run it: sudo systemctl restart fragment-box");
+            Ok(())
+        }
+        "version" if rest.is_empty() => {
+            let r = release::Release::this()?;
+            println!("fragment-box {} ({}, {}, schema {}, {})", r.manifest.version, r.manifest.commit, r.manifest.arch, r.manifest.schema, r.manifest.celld);
+            Ok(())
+        }
+        _ => bail!("{USAGE}"),
+    }
+}

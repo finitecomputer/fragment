@@ -303,9 +303,11 @@ fn catalog_of(d: &Deployment) -> Result<(fragment_core::catalog::Catalog, Provid
     Ok((catalog, keys))
 }
 
-/// Each slot of the model route on an OpenAI-compatible API, and its key's
-/// name in the store.
-pub(crate) type SlotKeys = Vec<(String, String)>;
+// a deployment's `models` as the cell reads them: devstack's (models.rs),
+// which a self-hosted box (crates/box) renders the same way
+pub(crate) use devstack::models::{cell as models_cell, SlotKeys, WORKER_VAR_MAX_BYTES};
+#[cfg(test)]
+use devstack::models::TRANSCRIPTION_UNTIL_NAMED;
 
 /// The deployment's models (`models`, `models_cell`): a config naming
 /// none is read as `{}` (the cell's defaults), so it gets the transcription
@@ -314,72 +316,6 @@ fn models_of(d: &Deployment) -> Result<(Option<Value>, SlotKeys)> {
     let (cell, keys) = models_cell(d.models.as_ref().unwrap_or(&json!({})), false)?;
     Ok((Some(cell), keys))
 }
-
-/// The transcription slot a deployment's `models` is given when it names
-/// none (`models_cell`): Workers AI's Whisper large v3 turbo, at its 46.63
-/// neurons a minute (developers.cloudflare.com/workers-ai/platform/pricing,
-/// read 2026-10-07), where every deployment transcribed before its slot was
-/// its config's. Debt (docs/technical-debt-ledger.md): gone once
-/// fragment-deploy's configs name `models.transcription`.
-pub(crate) const TRANSCRIPTION_UNTIL_NAMED: &str = r#"{"provider": "workers_ai", "model": "@cf/openai/whisper-large-v3-turbo", "price": {"neurons_a_minute": 46.63}}"#;
-
-/// A deployment config's `models`: the cell's (`FRAGMENT_MODELS`, its
-/// routes over its slots, each slot's upstream less its key) and the store
-/// secret each slot on an OpenAI-compatible API names for its key. Such a
-/// slot names one; a Workers AI slot names none. A config naming the four
-/// slots of before 2026-11-17 is read as the routes it meant
-/// (`fragment_core::models::legacy`: debt, docs/technical-debt-ledger.md),
-/// and one naming no `transcription` slot is given
-/// `TRANSCRIPTION_UNTIL_NAMED` (debt too).
-/// Checked as the cell checks them (`fragment_core::models::Models::parse`),
-/// on no local address unless `local` (a local fleet's models file, whose
-/// egress reaches this machine). `cargo xtask dev --real-agent` reads one
-/// too (dev_agent.rs).
-pub(crate) fn models_cell(models: &Value, local: bool) -> Result<(Value, SlotKeys)> {
-    let mut cell = fragment_core::models::legacy(models).map_err(|e| anyhow::anyhow!("{e}"))?;
-    let mut keys = vec![];
-    let Some(top) = cell.as_object_mut() else { bail!("models is an object: its default, routes and slots") };
-    let transcription = fragment_core::transcribe::TRANSCRIPTION;
-    if !top.contains_key(transcription) {
-        top.insert(transcription.into(), serde_json::from_str(TRANSCRIPTION_UNTIL_NAMED).expect("the slot is JSON"));
-    }
-    let mut rows: Vec<(String, String, &mut Value)> = vec![];
-    for (key, value) in top.iter_mut() {
-        if key == fragment_core::embed::EMBEDDINGS || key == transcription {
-            rows.push((key.clone(), key.clone(), value));
-        } else if let Some(slots) = value.as_object_mut().filter(|_| key == "slots") {
-            rows.extend(slots.iter_mut().map(|(name, row)| (format!("slots.{name}"), name.clone(), row)));
-        }
-    }
-    for (at, slot, row) in rows {
-        let key = row.as_object_mut().and_then(|o| o.remove("key"));
-        match (row["provider"].as_str(), key) {
-            (Some("openai"), Some(Value::String(k))) => keys.push((slot, k)),
-            (Some("openai"), Some(_)) => bail!("models.{at}: its key is its secret's name in the store, a string"),
-            (Some("openai"), None) => bail!("models.{at}: an OpenAI-compatible API names its key: its secret's name in the store (cargo xtask secret set <name> --config <file>)"),
-            (Some("workers_ai"), Some(_)) => bail!("models.{at}: only an OpenAI-compatible API (provider openai) names a key"),
-            (Some("workers_ai"), None) => {}
-            (other, _) => bail!(
-                "models.{at}: its provider is workers_ai (a Workers AI model, through the gateway) or openai (an OpenAI-compatible API), not {}",
-                other.map_or("none".to_string(), |p| format!("{p:?}"))
-            ),
-        }
-    }
-    // the order a config's object named them in before (each slot's binding is its name's)
-    keys.sort();
-    let text = cell.to_string();
-    fragment_core::models::Models::parse(Some(&text), &fragment_core::price::PriceBook::defaults(), local).map_err(|e| anyhow::anyhow!("{e}"))?;
-    if text.len() > WORKER_VAR_MAX_BYTES {
-        bail!("models is {} bytes as the cell's FRAGMENT_MODELS, past a Workers variable's {WORKER_VAR_MAX_BYTES}: shorten the slots' bodies", text.len());
-    }
-    Ok((cell, keys))
-}
-
-/// A Workers variable's largest value: 5 KB (developers.cloudflare.com/
-/// workers/platform/limits, Environment variables: "Variable size 5 KB"),
-/// taken as 5,000 bytes. The API refuses an upload past 5,120 ("Text
-/// binding … exceeds the limit of 5.1 kB", code 10054).
-const WORKER_VAR_MAX_BYTES: usize = 5_000;
 
 /// Fields a hard cut took out of the config, and what replaced each: a
 /// config naming one is refused, saying so.
@@ -1227,7 +1163,7 @@ impl Cloudflare<'_> {
 /// same (rollout.rs): an object that ran a newer step refuses older code
 /// (docs/MODEL.md, Schemas), and older code has no class a newer migration
 /// made.
-fn schema_id(cell: &Value) -> Result<String> {
+pub(crate) fn schema_id(cell: &Value) -> Result<String> {
     let lock = fragment_core::migrate::host::platform_lock().map_err(|e| anyhow::anyhow!("the Durable Objects' steps do not apply to a new object: {e}"))?;
     let tag = cell["migrations"].as_array().and_then(|m| m.last()).and_then(|m| m["tag"].as_str()).context("cell/wrangler.jsonc's migrations end with a tag")?;
     Ok(fragment_core::blob::sha256_hex(format!("{lock}migration {tag}\n").as_bytes())[..16].to_string())

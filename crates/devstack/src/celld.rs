@@ -154,7 +154,7 @@ impl Engine {
     /// Checks that the engine answers its health (`GET /v1/health`), so a
     /// stopped engine or a socket this user may not open stops the run at
     /// once, naming it, and not at a computer's first start.
-    fn check(&self) -> Result<()> {
+    pub fn check(&self) -> Result<()> {
         let Engine::Krun(socket) = self else { return Ok(()) };
         match engine_call(socket, "GET", "/v1/health") {
             Ok((200, _)) => Ok(()),
@@ -347,15 +347,22 @@ impl CelldTools {
         if !celld.is_file() {
             bail!("no celld at {} (CELLD_BIN)", celld.display());
         }
-        let esbuild = match std::env::var_os("CELLD_ESBUILD") {
-            Some(e) => PathBuf::from(e),
-            None => worker_build_esbuild()?,
-        };
-        if !esbuild.is_file() {
-            bail!("no esbuild at {} (CELLD_ESBUILD)", esbuild.display());
-        }
-        Ok(CelldTools { celld, esbuild, engine })
+        Ok(CelldTools { celld, esbuild: esbuild()?, engine })
     }
+}
+
+/// The esbuild celld bundles the cell's entry with: `CELLD_ESBUILD`, else
+/// the newest in worker-build's cache. A box's release carries the one its
+/// pack found here (xtask/src/box_pack.rs).
+pub fn esbuild() -> Result<PathBuf> {
+    let esbuild = match std::env::var_os("CELLD_ESBUILD") {
+        Some(e) => PathBuf::from(e),
+        None => worker_build_esbuild()?,
+    };
+    if !esbuild.is_file() {
+        bail!("no esbuild at {} (CELLD_ESBUILD)", esbuild.display());
+    }
+    Ok(esbuild)
 }
 
 /// The newest esbuild in worker-build's cache (`~/.cache/worker-build`),
@@ -399,6 +406,13 @@ fn ready_line(port: u16) -> String {
 /// it says so. It stops on SIGINT, as Ctrl-C stops it; `Node`'s stop and
 /// crash serve it as they serve wrangler's.
 pub fn start(tools: &CelldTools, opts: &NodeOptions) -> Result<(Node, Duration)> {
+    start_within(tools, opts, READY_TIMEOUT)
+}
+
+/// `start`, ready within `ready_within`: a self-hosted box's first start
+/// builds its computer image in the engine's builder (crates/box), which a
+/// slow machine takes past `READY_TIMEOUT` for.
+pub fn start_within(tools: &CelldTools, opts: &NodeOptions, ready_within: Duration) -> Result<(Node, Duration)> {
     let (config, admin) = celld_config(&opts.project)?;
     let secrets = secrets_file(&opts.project);
     anyhow::ensure!(secrets.is_file(), "no secrets file for the celld node at {} (Fleet::configure writes it, with Secrets::Vars or Secrets::OpenBao)", secrets.display());
@@ -441,8 +455,8 @@ pub fn start(tools: &CelldTools, opts: &NodeOptions) -> Result<(Node, Duration)>
             let status = node.reap()?;
             bail!("celld dev exited ({status}) before it was ready:\n{text}");
         }
-        if t0.elapsed() > READY_TIMEOUT {
-            bail!("celld dev on :{runtime} was not ready after {READY_TIMEOUT:?}:\n{text}");
+        if t0.elapsed() > ready_within {
+            bail!("celld dev on :{runtime} was not ready after {ready_within:?}:\n{text}");
         }
         std::thread::sleep(Duration::from_millis(50));
     }

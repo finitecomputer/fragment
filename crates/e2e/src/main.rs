@@ -1074,6 +1074,9 @@ impl Suite {
                 Shape::TwoSites => format!("http://{SUFFIX}:{}", self.port),
                 Shape::Plain | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks => format!("http://127.0.0.1:{}", self.port),
             },
+            // the cell's `dev`: the levers' stand-in releases are ordered
+            // against it (fragment_core::release)
+            deploy_id: None,
             operators: Some(
                 std::iter::once(&self.operator).chain(self.wiper.as_ref()).map(|k| fragment_core::npub::encode(k.pubkey_hex())).collect::<Vec<_>>().join(","),
             ),
@@ -1131,7 +1134,7 @@ impl Suite {
                 None => self.secrets.clone(),
             },
         };
-        fleet.configure(tools, &self.project)?;
+        fleet.configure(Some(tools), &self.project)?;
         let opts = devstack::NodeOptions {
             project: self.project.clone(),
             listener: self.listener.clone().context("a local run holds the node's port")?,
