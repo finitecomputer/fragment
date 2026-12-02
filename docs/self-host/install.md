@@ -160,20 +160,13 @@ echo 'w /sys/kernel/mm/transparent_hugepage/enabled - - - - always' | sudo tee /
 Transparent huge pages set to `always` keep agents' computers quick to
 start.
 
-The box builds Fragment, celld and the engine from source, so it needs
-Rust. Install it as sandcastle's `docs/mac.md` step 5 does (in
+The box builds the engine from source (Step 4), so it needs Rust.
+Install it as sandcastle's `docs/mac.md` step 5 does (in
 github.com/finitecomputer/sandcastle, branch `node`): rustup-init,
 checked against its published SHA-256, then the toolchain that file pins.
-Fragment's code runs in celld as WebAssembly, so add that target and
-`worker-build`, the tool that builds it:
+Fragment and celld come built, in Fragment's release (Step 6).
 
-```sh
-rustup target add wasm32-unknown-unknown
-cargo install worker-build --version 0.8.5 --locked
-```
-
-**Check:** `clang --print-targets | grep wasm32` lists wasm32;
-`rustc -V` prints the toolchain `docs/mac.md` pins; and `cat
+**Check:** `rustc -V` prints the toolchain `docs/mac.md` pins, and `cat
 /sys/kernel/mm/transparent_hugepage/enabled` shows `[always]`.
 
 ## Step 4. The sandcastle engine
@@ -211,41 +204,51 @@ Set these in `/etc/sandcastle/engine.json`:
 
 ## Step 5. celld
 
-celld is the runtime that runs Fragment. In the box, build it from its
-`selfhost` branch. On arm64 Linux, the build must name its target's
-config, which pins the V8 engine it links:
+celld is the runtime that runs Fragment. It comes inside each Fragment
+release, built by Finite for your box's architecture: there is nothing
+to build or install in this step. Step 6 installs it with the rest of the
+release.
 
-```sh
-git clone -b selfhost https://github.com/finitecomputer/celld ~/src/celld && cd ~/src/celld
-git log -1 --format='%h %cs'     # note it: a rollback names this
-cargo --config .cargo/aarch64-unknown-linux-gnu.toml build --release --locked -p celld
-install -D -m 0755 target/release/celld ~/fragment-box/bin/celld-$(git rev-parse --short HEAD)
-ln -sfn celld-$(git rev-parse --short HEAD) ~/fragment-box/bin/celld
-```
-
-**Check:** `~/fragment-box/bin/celld --version` prints `celld` and its V8
-version. A build that stops with "no pinned V8 archive for
-aarch64-unknown-linux-gnu" is missing the `--config`.
+**Check:** after Step 6, `/opt/fragment-box/current/bin/fragment-box
+version` names the celld the release carries.
 
 ## Step 6. Fragment
 
-In the box. Check out the release commit Finite gives you:
+Finite gives you each Fragment release as a file,
+`fragment-box-<version>-linux-aarch64.tar.gz`, and its checksum, the same
+name ending `.sha256`. A release holds everything Fragment runs: Fragment
+itself, celld, OpenBao (which keeps Fragment's own secrets) and the
+sources of the agents' system image. It holds none of your data.
+
+In the box, copy both files into `~/fragment-box/`, then check and unpack
+the release under `/opt/fragment-box/releases/`, and make it current:
 
 ```sh
-git clone https://github.com/finitecomputer/fragment ~/src/fragment && cd ~/src/fragment
-git checkout <the release commit>
+cd ~/fragment-box && sha256sum -c fragment-box-<version>-linux-aarch64.tar.gz.sha256
+sudo install -d -m 0755 /opt/fragment-box/releases
+sudo tar -xzf fragment-box-<version>-linux-aarch64.tar.gz -C /opt/fragment-box/releases
+sudo /opt/fragment-box/releases/<version>/bin/fragment-box activate
 ```
 
-**All of Fragment's data lives inside this folder:**
+`activate` checks every file of the release against the list it shipped
+with, then points `/opt/fragment-box/current` at it.
 
-- `cell/.celld/dev/` holds every person's data, apps' data and
-  computers' saves;
-- `target/devstack/` holds the host secret, OpenBao and the operator key.
+Then make the two folders Fragment keeps its own files in:
 
-Never run `cargo xtask dev --clean`, `cargo clean` or `git clean` here.
-Each one deletes data ([operate.md](operate.md#never-run-these)).
+```sh
+sudo install -d -m 0755 /etc/fragment-box
+sudo install -d -m 0700 -o "$(id -un)" -g "$(id -gn)" /var/lib/fragment-box
+```
 
-**Check:** `cargo xtask build --dev` finishes without an error.
+- `/etc/fragment-box/box.jsonc` holds the box's settings (Step 11).
+- `/var/lib/fragment-box/` holds all of Fragment's data: every person's
+  data, apps' data and computers' saves, and the secrets Fragment makes
+  for itself, among them the host secret, which seals every person's
+  Vault. Nothing replaces or deletes it: a new release, or the one before,
+  runs on the same data.
+
+**Check:** `/opt/fragment-box/current/bin/fragment-box version` prints
+the release's version, and the celld it carries.
 
 ## Step 7. Names, DNS and the certificate
 
@@ -436,21 +439,20 @@ jq -r .client_id ~/fragment-box/secrets/registration.json      # note the client
 rm ~/fragment-box/secrets/registration.json
 ```
 
-**The box's settings.** Step 11 gives the stack these:
+**The box's settings.** Step 11's `box.jsonc` names these:
 
-| Setting | Value |
-|---|---|
-| The platform's URL | `https://chat.example.net` |
-| The apps' domain | `apps.example.net` |
-| The door's URL | `https://door.example.net` |
-| The provider | tsidp's issuer, `https://idp.<tailnet>` |
-| The door's client id | from the registration above |
-| The door's client secret | the file `~/fragment-box/secrets/tsidp-client-secret` |
-| The trusted email domains | from [prepare.md](prepare.md#sign-in) |
-| The first operator | their email address, from [prepare.md](prepare.md#sign-in) |
+| Setting | In `box.jsonc` | Value |
+|---|---|---|
+| The platform's URL | `platform_url` | `https://chat.example.net` |
+| The apps' domain | `fragments` | `apps.example.net` |
+| The door's URL | `door.public_url` | `https://door.example.net` |
+| The provider | `door.provider.issuer` | tsidp's issuer, `https://idp.<tailnet>` |
+| The door's client id | `door.provider.client_id` | from the registration above |
+| The door's client secret | `door.provider.client_secret_file` | the file `~/fragment-box/secrets/tsidp-client-secret`, by its full path |
+| The trusted email domains | `door.vouched_domains` | from [prepare.md](prepare.md#sign-in) |
 
-The stack makes the door's own secrets, and its client at the platform,
-at its first start.
+Fragment makes the door's own secrets, its client at the platform, and an
+operator key, at its first start (Step 12 uses the key).
 
 **Check:** in the box, `curl -s
 https://idp.<tailnet>/.well-known/openid-configuration | jq -r .issuer`
@@ -458,12 +460,13 @@ prints the issuer. Step 12 then signs someone in.
 
 ## Step 10. Models
 
-In the box. Write `~/fragment-box/models.jsonc`, which names every slot.
-[prepare.md](prepare.md#models) has a complete one to start from, and the
-rules it follows. Put the model key alone in
+In the box. Write the `models` block for Step 11's `box.jsonc`, naming
+every slot. [prepare.md](prepare.md#models) has a complete one to start
+from, and the rules it follows. Put the model key alone in
 `~/fragment-box/secrets/model-key` (mode 0600). If all your models are
-your own, put any word there: your servers ignore it. The stack checks the
-file when it starts, and refuses to start if a slot breaks a rule.
+your own, put any word there: your servers ignore it. Fragment checks the
+models when it starts, refuses to start if a slot breaks a rule, and
+names in its log any slot you left out (each use of it then fails).
 
 **Your own model servers** need an HTTPS name the box can reach. nginx in
 the box serves `models.example.net` and passes each request to the right
@@ -524,31 +527,60 @@ checked by a voice memo in Step 12.
 
 ## Step 11. The stack as a service
 
-**In the box,** write `~/fragment-box/run.sh`. It sets the stack's
-settings and runs it:
+**In the box,** write `/etc/fragment-box/box.jsonc`, the box's settings
+(JSON, with `//` comments allowed). Use the values from Steps 6, 9 and 10,
+and the box's home folder (`echo $HOME`, such as `/home/fragment.guest`)
+in each file's path:
 
-```sh
-#!/bin/bash
-set -euo pipefail
-. "$HOME/.cargo/env"
-cd "$HOME/src/fragment"
-export CELLD_BIN=$HOME/fragment-box/bin/celld
-export CELLD_CONTAINER_ENGINE=krun:/var/lib/sandcastle/engine.sock
-export FRAGMENT_DEV_MODEL_KEY_FILE=$HOME/fragment-box/secrets/model-key
-# The box's settings from Step 9: the platform's URL, the apps' domain,
-# the door's URL, tsidp's issuer, the door's client id and secret file,
-# the trusted email domains and the first operator.
-exec cargo xtask dev --runtime celld --real-agent --models "$HOME/fragment-box/models.jsonc"
+```jsonc
+{
+  // where Fragment keeps all of its data (Step 6)
+  "state_dir": "/var/lib/fragment-box",
+  "platform_url": "https://chat.example.net",
+  // each app is <name>.apps.example.net
+  "fragments": "apps.example.net",
+  // Step 9
+  "door": {
+    "public_url": "https://door.example.net",
+    "provider": {
+      "issuer": "https://idp.<tailnet>",
+      "client_id": "<the door's client id>",
+      "client_secret_file": "/home/fragment.guest/fragment-box/secrets/tsidp-client-secret"
+    },
+    "vouched_domains": ["example.com"]
+  },
+  // the engine's socket (Step 4)
+  "engine": "/var/lib/sandcastle/engine.sock",
+  // where apps' source lives (Step 6)
+  "codestore": {
+    "url": "http://127.0.0.1:8792",
+    "org": "fragment-box",
+    "key_file": "/home/fragment.guest/fragment-box/secrets/codestore-key.pem"
+  },
+  // Step 10: the models block, and the file holding each key it names
+  "models": { "cheap": { "provider": "openai", "base_url": "https://models.example.net/v1",
+                         "key": "fragment-model-key", "model": "<a fast text model>",
+                         "price": { "input": 0, "output": 0 }, "private": true } },
+  "model_keys": { "fragment-model-key": "/home/fragment.guest/fragment-box/secrets/model-key" }
+}
 ```
 
+The file holds no secrets: it names the files that do, and each of those
+must be readable by the `fragment` user alone (mode 0600). Fragment
+refuses to start without a provider or a code store, and never stands in
+for either.
+
+Check it, as `fragment`. This reads every file the settings name, checks
+the release's files, and asks the engine, changing nothing:
+
 ```sh
-chmod 0700 ~/fragment-box/run.sh
-echo $HOME     # the box's home folder, such as /home/fragment.guest
+sudo chown root:"$(id -gn)" /etc/fragment-box/box.jsonc && sudo chmod 0640 /etc/fragment-box/box.jsonc
+/opt/fragment-box/current/bin/fragment-box check --config /etc/fragment-box/box.jsonc
 id -un; id -gn # the user and group the service runs as
 ```
 
-Write `/etc/systemd/system/fragment-box.service`. Use the user and group
-`id` printed, and point `ExecStart` at `run.sh` in that home folder:
+Write `/etc/systemd/system/fragment-box.service`, with the user and group
+`id` printed:
 
 ```ini
 [Unit]
@@ -559,7 +591,7 @@ Wants=network-online.target sandcastle-engine.service
 [Service]
 User=fragment
 Group=fragment
-ExecStart=/home/fragment.guest/fragment-box/run.sh
+ExecStart=/opt/fragment-box/current/bin/fragment-box run --config /etc/fragment-box/box.jsonc
 KillMode=control-group
 KillSignal=SIGINT
 TimeoutStopSec=90
@@ -575,8 +607,9 @@ sudo systemctl daemon-reload && sudo systemctl enable --now fragment-box
 journalctl -fu fragment-box      # follow the first start
 ```
 
-The first start builds the agents' system image, and takes much longer
-than later starts, which take about a minute.
+The first start builds the agents' system image from the release, and
+takes much longer than later starts, which take about a minute. Its log
+says `ready` when Fragment answers.
 
 **On the Mac,** a LaunchAgent starts the VM when `fragment` logs in, and
 starts it again if it stops. Write
@@ -659,7 +692,7 @@ watching:
    ([operate.md](operate.md#operator-tasks)):
 
    ```sh
-   echo 'export FRAGMENT_HOST=https://chat.example.net FRAGMENT_OPERATOR_KEY_FILE=$HOME/src/fragment/target/devstack/operator-key PATH=$HOME/.local/bin:$PATH' >> ~/.profile
+   echo 'export FRAGMENT_HOST=https://chat.example.net FRAGMENT_OPERATOR_KEY_FILE=/var/lib/fragment-box/secrets/operator-key PATH=$HOME/.local/bin:$PATH' >> ~/.profile
    . ~/.profile
    fragment operator people
    ```

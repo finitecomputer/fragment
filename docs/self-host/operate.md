@@ -21,9 +21,12 @@ Commands marked "in the box" run in the Linux VM: open a shell there with
 
 | What | Where |
 |---|---|
-| All of Fragment's data | `~/src/fragment/cell/.celld/dev/` |
-| The host secret, OpenBao, the operator key, the door's secrets | `~/src/fragment/target/devstack/` |
-| Settings, secrets, celld | `~/fragment-box/` (`run.sh`, `models.jsonc`, `secrets/`, `bin/`, `lego/`) |
+| All of Fragment's data | `/var/lib/fragment-box/` |
+| The host secret, the operator key, the door's secrets | `/var/lib/fragment-box/secrets/` |
+| OpenBao's state and seal key | `/var/lib/fragment-box/openbao/` |
+| Fragment's settings | `/etc/fragment-box/box.jsonc` |
+| Fragment's releases | `/opt/fragment-box/releases/`; `current` is the one that runs, `previous` the one before |
+| Your secrets for Fragment, the certificate's lego folder | `~/fragment-box/` (`secrets/`, `lego/`) |
 | The certificate | `/etc/nginx/fragment/` |
 | nginx's settings | `/etc/nginx/conf.d/fragment.conf` |
 | tsidp's state | `/var/lib/tsidp/` |
@@ -209,38 +212,50 @@ timer's log, then run its `lego run` command by hand.
 
 ## Upgrades
 
-Finite tells you which release commit to move to, and whether celld or
-the engine changed with it.
+Finite gives you each new release as a file and its checksum
+([install.md Step 6](install.md#step-6-fragment)), and says whether the
+engine changed with it.
 
 1. Take a backup.
-2. In the box:
+2. In the box, copy both files into `~/fragment-box/`, then check, unpack
+   and make the release current:
 
    ```sh
-   cd ~/src/fragment && git fetch && git checkout <the new release commit>
+   cd ~/fragment-box && sha256sum -c fragment-box-<version>-linux-aarch64.tar.gz.sha256
+   sudo tar -xzf fragment-box-<version>-linux-aarch64.tar.gz -C /opt/fragment-box/releases
+   /opt/fragment-box/releases/<version>/bin/fragment-box check --config /etc/fragment-box/box.jsonc
+   sudo /opt/fragment-box/releases/<version>/bin/fragment-box activate
    ```
 
-3. If celld changed, build the new one as in
-   [Step 5](install.md#step-5-celld), at its new commit. Keep the old
-   binary: the `celld` link names the one in use.
-4. `sudo systemctl restart fragment-box`. Watch the log, sign in once,
+   `activate` says whether you can roll back to the release before. When
+   the new release changes how data is stored, you can't: the backup is
+   the way back.
+3. `sudo systemctl restart fragment-box`. Watch the log, sign in once,
    and check that the SELF-FENCE count stays at 0.
-5. If the engine changed: stop Fragment (`sudo systemctl stop
+4. If the engine changed: stop Fragment (`sudo systemctl stop
    fragment-box`), which stops every computer; upgrade the engine as
    sandcastle's `docs/mac.md` says; then start Fragment again.
 
-Don't edit files under `~/src/fragment` while Fragment starts: it builds
-the agents' system image from that folder.
+An upgrade changes `/opt/fragment-box` alone: your data in
+`/var/lib/fragment-box` and your settings stay as they are. Keep the last
+two releases in `/opt/fragment-box/releases/`, and delete older ones.
 
 ## Rolling back
 
-Keep the previous Fragment commit, the previous `celld-<commit>` binary,
-and the engine's previous binaries.
+In the box:
 
-- **To roll back:** stop Fragment, check out the previous commit, point
-  the `celld` link back at the previous binary, and start Fragment.
-- **If the release notes say a release changed how data is stored,**
-  don't check out the older commit. Restore the backup taken before the
-  upgrade instead.
+```sh
+sudo /opt/fragment-box/current/bin/fragment-box rollback
+sudo systemctl restart fragment-box
+```
+
+`rollback` makes the release before current again. It refuses when the
+two releases store data differently, because the newer one may already
+have changed your data. Then restore the backup taken before the upgrade
+instead ([Restore](#restore)).
+
+Keep the engine's previous binaries too, to put them back the same way
+sandcastle's `docs/mac.md` installs them.
 
 ## Operator tasks
 
@@ -277,12 +292,12 @@ Upgrade Fragment, celld and the engine only as Finite's releases say
 
 ## Never run these
 
-In `~/src/fragment`, never run:
+- Never delete, move or edit anything under `/var/lib/fragment-box`. It
+  holds all of Fragment's data, and its `secrets/host-secret` seals every
+  person's Vault: lose it and their secrets are lost.
+- Never run a second `fragment-box run` beside the service: two would
+  share one set of data. Use `systemctl` to stop, start and restart.
+- Never change files under `/opt/fragment-box/releases/`. A release is
+  checked when it's made current, and replaced whole.
 
-- `cargo xtask dev --clean`: it deletes all of Fragment's data, and
-  OpenBao's;
-- `cargo clean`: it deletes the host secret, which seals every person's
-  Vault, so their secrets are lost;
-- `git clean -fdx`: it deletes both.
-
-An upgrade is a checkout of a commit, and nothing more.
+An upgrade is a new release made current, and nothing more.

@@ -47,7 +47,7 @@ the box was short of memory.
 
 **Fix:** in the box, check `df -h /` and `free -m`. Keep Fragment's data
 on the box's own disk, and never copy large files into or out of
-`~/src/fragment/cell/.celld/` while Fragment runs. If it happens more than
+`/var/lib/fragment-box/` while Fragment runs. If it happens more than
 once a week, contact Finite with the log.
 
 ### Studio A answers on port 443 from the office network
@@ -221,11 +221,13 @@ it.
 
 ## Models
 
-### Agents answer with nonsense, or repeat what was said
+### Agents' turns fail, or a voice memo or search fails
 
-**Cause:** a model slot is missing from `~/fragment-box/models.jsonc`, or
-uses the provider `workers_ai`. That provider is Cloudflare's, so on your
-box it gives placeholder answers instead of a model's.
+**Cause:** a model slot is missing from the `models` of
+`/etc/fragment-box/box.jsonc`, or uses the provider `workers_ai`. That
+provider is Cloudflare's, and your box has none, so each use of that slot
+fails. Fragment names each such slot in its log as it starts
+(`journalctl -u fragment-box | grep "left on Workers AI"`).
 
 **Fix:** name every slot ([prepare.md](prepare.md#models)), then restart
 Fragment.
