@@ -541,11 +541,11 @@ the DO removes them from one started from a snapshot.
 A computer made while its image is one its deployment puts on disks
 (`computers.disks`, `FRAGMENT_COMPUTER_DISKS`; preview's setting,
 production's off) is on a disk for good: its `/data` is ext4 on a lazy
-block device, FPAC (github.com/finitecomputer/fpac, at the v0.1.1 our
+block device, FPAC (github.com/finitecomputer/fpac, at the v0.1.2 our
 images pin by its SHA-256), whose bytes are objects in the platform's
-bucket under `disks/<its id's hex>/`. Only new computers: one with saves
-never goes on a disk. Its pin refuses an image the deployment does not
-put on disks.
+bucket under `disks/<its id's hex>/`. A computer with saves moves onto
+one at a sleep (below, "A move onto a disk"). Its pin refuses an image
+the deployment does not put on disks.
 
 - **What it keeps.** Its Computer DO keeps the disk's head (Computer
   step 10, `disk`): the newest checkpoint its daemon posted, whether that
@@ -651,6 +651,70 @@ put on disks.
   flight; two minutes is past what it takes in practice). Each of the
   wipe's calls waits that out within its own time, so an operator's
   `fragment operator wipe --yes` goes on through it.
+
+### A move onto a disk
+
+A computer with saves whose image its deployment puts on disks (preview's
+setting; production's is empty, so no computer there moves) moves onto a
+disk at a sleep (FIN-851). Before the switch its saves are its only
+authority; after it, its disk is, as a computer made on one.
+
+- **When.** At the stop of a sleep whose save worked (an idle sleep, its
+  owner's, a Restart's, an image update's), while its container still
+  runs, before any snapshot. Not while less than `moving::MOVE_MIN_MS`
+  (3 minutes) of its sleep's time is left, nor with an image that has no
+  `/usr/local/bin/computer-move`, nor once three tries failed; none of
+  those spends a try. Each wait says why on its line (`"move": "not
+  now"`).
+- **The copy** (`computer-move copy`, `fragment_bridge::moving`): its
+  route armed for a new disk under its own prefix (that life's epoch, no
+  head), a second FPAC daemon mounts it beside `/data` with its own state
+  and cache, and `/data` is copied onto it: everything but what the hold's
+  answer left out of the save, read as the save reads it (`/data`'s record
+  leaves out every pattern; its work's, only those under `/work/`), each
+  file hashed as it is read, its owner, mode and times kept. An entry gone
+  as the copy reaches it (deleted, or moved to a path it had passed) makes
+  the copy wait for a later sleep, no try spent; a `/data` holding
+  `lost+found`, or another filesystem under it, fails the move rather
+  than leaving a hole.
+  Our Hermes image puts its hold's database copies where a restore's check
+  puts them back, their live files and sidecars never copied, so the disk
+  starts as a restore of that save would; while a database that check
+  reads has no copy this hold (kept live, locked by its owner), the copy
+  waits for a later sleep, no try spent. Its daemon's final flush ships it
+  all and posts a clean head, which the DO keeps apart from any disk row
+  (`move_head`).
+- **The check** (`computer-move check`): its route armed again, handed
+  that head, as the life after it; FPAC's read-only mount (v0.1.2), its
+  own cache, so every byte comes from storage, reads every file back
+  against the copy's manifest: every entry, its kind, size, mode, owner,
+  times and SHA-256 (a link: its target). Anything else fails the move.
+- **The switch** is one transaction: its disk's row with that head, come
+  up (a disk with someone's files, never started over), its lifecycle a
+  disk's, its saves set aside from then (kept apart from the rotation its
+  exports' saves make on its disk; the newest six), its move's state gone; refused if a pin as it
+  moved named an image that mounts no disk. The stop goes on, no
+  snapshot; its next start mounts the disk.
+- **A failed move** (a step's error or time, a head not clean, the check's
+  difference, its isolate gone as it ran: the next look at its stop finds
+  it) spends a try and changes nothing of its saves; its stop goes on as
+  a saves computer's. What the try put under its prefix is deleted at the
+  next try, before anything is put again, and by a wipe. Each line says
+  why (`"move": "failed"`), and the third says its tries are spent.
+- **Its saves** stay a week after it moved (`moving::SAVES_KEPT_MS`), then
+  go at a sleep, their records deleted. In that week an operator's start
+  from one of them takes it back off its disk, in one transaction with
+  the choice (one refused changes nothing): its next wake restores that
+  save, it never moves again by itself, and what its disk holds stays in
+  the bucket until its wipe. A start from any other save, on a disk, is
+  refused: no start would restore it.
+- **What it keeps** is meta its releases before ignore, never a row of
+  `disk` before the switch (`moving.rs`): the start whose stop runs a move,
+  its disk's head, its tries, that a try may have left objects, and when
+  it moved.
+- **What an image does.** It carries `/usr/local/bin/computer-move`, with
+  `copy` and `check --ms <bound>`, each printing one JSON line and exiting
+  0 only when it did all it says; the steps run as root.
 
 ### Saves and what a wake restores
 
