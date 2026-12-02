@@ -221,11 +221,13 @@ private struct TableView: View {
     }
 
     private func item(_ text: String, _ column: Int) -> some View {
-        cell(text).monospacedDigit()
-            .multilineTextAlignment(textAlignment(column))
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: columnMax, alignment: Alignment(horizontal: alignment(column), vertical: .center))
-            .padding(.horizontal, 14).padding(.vertical, 10)
+        AtMost(width: columnMax) {
+            cell(text).monospacedDigit()
+                .multilineTextAlignment(textAlignment(column))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: columnMax, alignment: Alignment(horizontal: alignment(column), vertical: .center))
+        .padding(.horizontal, 14).padding(.vertical, 10)
     }
     private func alignment(_ column: Int) -> HorizontalAlignment {
         switch column < table.align.count ? table.align[column] : .leading {
@@ -240,6 +242,20 @@ private struct TableView: View {
         case .center: .center
         case .trailing: .trailing
         }
+    }
+}
+
+/// Its one view offered at most `width`, however wide it's offered: a
+/// horizontal scroll offers a table no width, and a cell measured so would
+/// be one line tall, its row too short for the lines it wraps to at its
+/// column's width (`frame(maxWidth:)` caps only what it reports).
+private struct AtMost: Layout {
+    let width: CGFloat
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        subviews.first?.sizeThatFits(ProposedViewSize(width: min(proposal.width ?? width, width), height: nil)) ?? .zero
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(width: bounds.width, height: bounds.height))
     }
 }
 

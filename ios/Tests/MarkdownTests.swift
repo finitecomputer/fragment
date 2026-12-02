@@ -1,3 +1,4 @@
+import SwiftUI
 import Testing
 @testable import Fragment
 
@@ -101,5 +102,15 @@ struct MarkdownTests {
         let text = "|https://example.com/docs|ready|\n|---|---|\n|[Guide](https://example.com/guide)|https://example.com/b|"
         #expect(MessageLinks.find(in: text, markdown: true).map(\.absoluteString)
                 == ["https://example.com/docs", "https://example.com/guide", "https://example.com/b"])
+    }
+    /// A cell that wraps makes its row as tall as its lines: the table grows
+    /// with a long cell, never drawing its words over the rows around it.
+    @MainActor @Test func aLongCellMakesItsRowAsTallAsItsLines() {
+        func height(_ cell: String) -> CGFloat {
+            UIHostingController(rootView: MarkdownText(text: "| Bag | Contents |\n|---|---|\n| Daypack | \(cell) |\n| Car | Chairs |"))
+                .sizeThatFits(in: CGSize(width: 390, height: CGFloat.greatestFiniteMagnitude)).height
+        }
+        let long = Array(repeating: "a light jacket, two litres of water,", count: 6).joined(separator: " ")
+        #expect(height(long) - height("Sunscreen") > 60)
     }
 }
