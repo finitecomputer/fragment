@@ -23,6 +23,11 @@
 //!
 //! The version is the commit's (12 hex digits), and `-dirty-<seconds>`
 //! after it when the tree has changes, unless `--version` names one.
+//!
+//! Pack on the box's own distribution (Debian 13 for a Mac's Lima box) or
+//! one with an older glibc, on its architecture: the binaries it builds
+//! and copies link the glibc of the machine they were built on, and a box
+//! with an older one refuses to run them ("GLIBC_2.x not found").
 
 use std::collections::BTreeMap;
 use std::fs;

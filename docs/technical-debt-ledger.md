@@ -1549,8 +1549,9 @@ unfinished design, not debt.
 ## A box's release is packed by hand
 
 - **Shortcut:** a box's release is made by `cargo xtask box pack` on a
-  Linux machine of its architecture, with a celld built there from the
-  fork's default branch (xtask/src/box_pack.rs), and handed to the box's
+  Linux machine of its architecture and of the box's glibc or older
+  (Debian 13 for a Mac's box), with a celld built there from the fork's
+  default branch (xtask/src/box_pack.rs), and handed to the box's
   operator. CI publishes none.
 - **Why:** the box needed to run master with no patch and no checkout
   first (FIN-962); publishing on a tag, with celld built at a pinned
