@@ -211,9 +211,10 @@ private struct TableView: View {
                     }
                 }
             }
+            // round by its background and border alone: a clip on a table
+            // thousands of points tall drew none of its reply (400 rows)
             .background(FragmentStyle.surface, in: RoundedRectangle(cornerRadius: 14))
             .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.primary.opacity(0.1), lineWidth: 0.5))
-            .clipShape(RoundedRectangle(cornerRadius: 14))
         }
         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
         .textSelection(.enabled)
