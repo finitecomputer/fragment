@@ -1193,42 +1193,93 @@ pub fn connections_file(config_dir: &Path, fragment: &str) -> PathBuf {
 
 /// Writes the agent's multi-account connections catalog (`FRAGMENT_CONNECTIONS_FILE`)
 /// atomically under `config_dir` when its contents changed, without following
-/// any guest-controlled symlinks (`create_new` with a random name + `fchown`
-/// on the open file descriptor + atomic rename).
+/// any guest-controlled symlinks: opens `<config_dir>/fragment-connections`
+/// with `O_DIRECTORY | O_NOFOLLOW` (never calling path-based `chown` on the
+/// directory) and creates/fchowns/renames the file strictly through that
+/// directory descriptor (`openat` `O_CREAT | O_EXCL | O_NOFOLLOW` + `fchown`
+/// + `renameat`).
 fn write_connections_file(config_dir: &Path, agent: &Agent, run_as: Option<(u32, u32)>) -> std::io::Result<PathBuf> {
+    use std::ffi::CString;
     use std::io::Write;
-    use std::os::unix::io::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+
+    std::fs::create_dir_all(config_dir)?;
     let dir = config_dir.join(crate::runtime::CLAUDE_CONNECTIONS_DIR);
-    std::fs::create_dir_all(&dir)?;
-    if let Some((uid, gid)) = run_as {
-        let _ = std::os::unix::fs::chown(&dir, Some(uid), Some(gid));
+    let dir_c = CString::new(dir.as_os_str().as_bytes()).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in path"))?;
+    // Create the subdirectory if absent; never chown it (root-owned 0755 is
+    // traversable by the agent user and cannot be abused via a planted symlink).
+    // SAFETY: `dir_c` is a valid NUL-terminated path.
+    if unsafe { libc::mkdir(dir_c.as_ptr(), 0o755) } != 0 {
+        let e = std::io::Error::last_os_error();
+        if e.kind() != std::io::ErrorKind::AlreadyExists {
+            return Err(e);
+        }
     }
+    // Open the directory without following symlinks so all subsequent operations
+    // stay pinned to this real directory inode.
+    // SAFETY: `dir_c` is a valid NUL-terminated path.
+    let raw_dirfd = unsafe { libc::open(dir_c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+    if raw_dirfd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `raw_dirfd` is a valid open file descriptor we just created.
+    let dirfd = unsafe { OwnedFd::from_raw_fd(raw_dirfd) };
+
+    let file_name = format!("{}.json", agent.fragment);
+    let file_c = CString::new(file_name.as_bytes()).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in filename"))?;
     let path = connections_file(config_dir, &agent.fragment);
     let text = crate::runtime::connections_json(agent);
-    let unchanged = std::fs::symlink_metadata(&path)
-        .map(|m| m.file_type().is_file())
-        .unwrap_or(false)
-        && std::fs::read_to_string(&path).ok().as_deref() == Some(text.as_str());
+
+    let unchanged = {
+        // SAFETY: `dirfd` and `file_c` are valid; O_NOFOLLOW rejects symlinks.
+        let existing = unsafe { libc::openat(dirfd.as_raw_fd(), file_c.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+        if existing >= 0 {
+            // SAFETY: `existing` is a newly opened regular/non-symlink fd.
+            let mut f = unsafe { std::fs::File::from_raw_fd(existing) };
+            let is_regular = f.metadata().map(|m| m.is_file()).unwrap_or(false);
+            if is_regular {
+                let mut cur = String::new();
+                use std::io::Read;
+                f.read_to_string(&mut cur).is_ok() && cur == text
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    };
     if !unchanged {
         static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
             ^ TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let tmp = dir.join(format!("{}.{}-{:016x}.tmp", agent.fragment, std::process::id(), nonce));
+        let tmp_name = format!("{}.{}-{:016x}.tmp", agent.fragment, std::process::id(), nonce);
+        let tmp_c = CString::new(tmp_name.as_bytes()).map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "nul in tmp filename"))?;
+        // SAFETY: `dirfd` and `tmp_c` are valid; O_CREAT|O_EXCL|O_NOFOLLOW never follows symlinks.
+        let raw_fd = unsafe { libc::openat(dirfd.as_raw_fd(), tmp_c.as_ptr(), libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC, 0o644) };
+        if raw_fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: `raw_fd` is a newly opened descriptor.
+        let mut f = unsafe { std::fs::File::from_raw_fd(raw_fd) };
         let write_result = (|| -> std::io::Result<()> {
-            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
             f.write_all(text.as_bytes())?;
             if let Some((uid, gid)) = run_as {
-                // SAFETY: `f` is an open file descriptor we created with O_CREAT|O_EXCL.
+                // SAFETY: `f` is an open file descriptor we created with O_CREAT|O_EXCL|O_NOFOLLOW.
                 if unsafe { libc::fchown(f.as_raw_fd(), uid, gid) } != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
             }
             drop(f);
-            std::fs::rename(&tmp, &path)?;
+            // SAFETY: `dirfd`, `tmp_c`, and `file_c` are valid.
+            if unsafe { libc::renameat(dirfd.as_raw_fd(), tmp_c.as_ptr(), dirfd.as_raw_fd(), file_c.as_ptr()) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
             Ok(())
         })();
         if write_result.is_err() {
-            let _ = std::fs::remove_file(&tmp);
+            // SAFETY: best-effort cleanup of the temp file we created inside `dirfd`.
+            unsafe { libc::unlinkat(dirfd.as_raw_fd(), tmp_c.as_ptr(), 0) };
         }
         write_result?;
     }
@@ -1708,6 +1759,14 @@ mod tests {
         let conn = write_connections_file(&cfg_dir, &a, None).expect("connections file");
         assert_eq!(conn, connections_file(&cfg_dir, &a.fragment));
         assert!(conn.is_file());
+        // A symlink planted at the connections directory must be refused without writing through it.
+        let decoy = dir.join("decoy");
+        std::fs::create_dir_all(&decoy).expect("decoy dir");
+        let bad_cfg = dir.join("claude-symlink");
+        std::fs::create_dir_all(&bad_cfg).expect("bad cfg");
+        std::os::unix::fs::symlink(&decoy, bad_cfg.join(crate::runtime::CLAUDE_CONNECTIONS_DIR)).expect("symlink");
+        assert!(write_connections_file(&bad_cfg, &a, None).is_err(), "symlinked catalog dir is refused");
+        assert!(!decoy.join(format!("{}.json", a.fragment)).exists(), "symlink target untouched");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

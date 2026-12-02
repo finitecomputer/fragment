@@ -297,15 +297,21 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     }
     return list;
   }
-  // Short label for an account in chips and dropdown options: its nickname
-  // alone when unique among the provider's accounts, or "Nickname (email)"
-  // when two accounts share the same nickname, else the account's email/label.
-  function chipLabel(p, acct, theirs) {
-    const nick = acct.nickname?.trim();
-    if (!nick) return accountLabel(p, acct);
-    const low = nick.toLowerCase();
-    const dup = theirs.filter((x) => x.nickname?.trim().toLowerCase() === low).length > 1;
-    return dup ? accountDisplay(p, acct) : nick;
+  // Short, always-distinct labels for accounts in chips and dropdown options:
+  // nickname alone when unique, adding the email when labels collide (including
+  // a nickname colliding with another account's email), and appending the
+  // account id if labels still collide (e.g. two accounts with no display email).
+  function shortLabels(p, theirs) {
+    const countOf = (list) => {
+      const m = new Map();
+      for (const s of list) m.set(s.toLowerCase(), (m.get(s.toLowerCase()) ?? 0) + 1);
+      return m;
+    };
+    const base = theirs.map((c) => c.nickname?.trim() || accountLabel(p, c));
+    const baseCounts = countOf(base);
+    const withEmail = theirs.map((c, i) => (baseCounts.get(base[i].toLowerCase()) > 1 ? accountDisplay(p, c) : base[i]));
+    const emailCounts = countOf(withEmail);
+    return new Map(theirs.map((c, i) => [c.id, emailCounts.get(withEmail[i].toLowerCase()) > 1 ? `${withEmail[i]} (${c.id})` : withEmail[i]]));
   }
   // Effective accounts an agent may use at `p`, mirroring the server's
   // `Grants::allowed_accounts`: an explicit `accountSets` list is filtered
@@ -327,12 +333,14 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     }
     return { allowed: theirs, ids: theirs.map((c) => c.id) };
   }
-  // Shared per-(agent, provider) save lock so the switch, account chips, and
-  // default dropdown all disable together while any PUT is in flight. Reset on
-  // each connectionsSection render so freshly rendered controls after a failed
-  // save are never stuck on an earlier render's lock.
+  // Shared per-(agent, provider) save lock: `pendingSaves` survives redraws
+  // triggered by other actions while a PUT for `(fragment, provider)` is still
+  // in flight, and clears in `finally` before `reopenSettings` so retries on
+  // freshly rendered controls always work after a failure.
+  const pendingSaves = new Set();
   let agentLocks = new WeakMap();
   function lockFor(a, provider) {
+    const key = `${a.fragment}\0${provider}`;
     let byProvider = agentLocks.get(a);
     if (!byProvider) {
       byProvider = new Map();
@@ -341,14 +349,19 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     let lock = byProvider.get(provider);
     if (!lock) {
       lock = {
-        busy: false,
         controls: [],
-        add(node) { this.controls.push(node); },
+        add(node) {
+          this.controls.push(node);
+          if (pendingSaves.has(key)) node.disabled = true;
+        },
         take() {
-          if (this.busy) return false;
-          this.busy = true;
+          if (pendingSaves.has(key)) return false;
+          pendingSaves.add(key);
           for (const node of this.controls) node.disabled = true;
           return true;
+        },
+        release() {
+          pendingSaves.delete(key);
         },
       };
       byProvider.set(provider, lock);
@@ -368,11 +381,12 @@ export function createConnections({ api, el, section, named, seg, computer, getA
       o.value = value;
       pick.append(o);
     };
+    const labels = shortLabels(p, theirs);
     const { allowed: choices, ids } = effectiveAllowed(p, a, theirs);
     const first = choices.find((c) => c.default && c.state === "connected") ?? choices.find((c) => c.state === "connected");
-    option("", first ? `Default (${chipLabel(p, first, theirs)})` : "Default");
+    option("", first ? `Default (${labels.get(first.id)})` : "Default");
     for (const c of choices) {
-      const label = chipLabel(p, c, theirs);
+      const label = labels.get(c.id);
       option(c.id, c.state === "connected" ? label : `${label} (needs reconnecting)`);
     }
     const mine = a.accounts?.[p.provider];
@@ -384,17 +398,32 @@ export function createConnections({ api, el, section, named, seg, computer, getA
       if (!lock.take()) return;
       const visit = asks.now("settings");
       openSheet = { provider: p.provider, visit };
-      // Keep the agent's current effective allowed set when changing its
-      // default; only clear both back to unrestricted when every live
-      // account is already allowed and Default is chosen.
+      // Preserve the agent's allowlist policy when changing only its default:
+      // - If an explicit `accountSets` exists, only clear back to unrestricted
+      //   when `Default` is chosen, there are 2+ live accounts, every live
+      //   account is allowed, and no disconnected id was dropped from the set.
+      // - If no explicit set exists, clearing a legacy pin with 2+ accounts
+      //   keeps the single-account restriction; with 1 account it restores
+      //   unrestricted access.
       const account = pick.value || null;
-      const allOn = theirs.every((c) => ids.includes(c.id)) && account === null;
-      const payload = allOn ? { account: null, accounts: null } : { account, accounts: ids };
+      const existingSet = a.accountSets?.[p.provider];
+      let clearAll = false;
+      if (account === null) {
+        if (Array.isArray(existingSet)) {
+          const hasStale = existingSet.some((id) => !theirs.some((c) => c.id === id));
+          clearAll = !hasStale && theirs.length >= 2 && theirs.every((c) => ids.includes(c.id));
+        } else {
+          clearAll = !mine || theirs.length <= 1;
+        }
+      }
+      const payload = clearAll ? { account: null, accounts: null } : { account, accounts: ids };
       let refused = null;
       try {
         computerIs(await api("PUT", `/api/computers/${seg(computer().computer)}/agents/${seg(a.fragment)}/accounts/${encodeURIComponent(p.provider)}`, payload));
       } catch (e) {
         refused = e;
+      } finally {
+        lock.release();
       }
       const failed = refused && asks.current(visit);
       if (failed) openSheet = null;
@@ -410,13 +439,14 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     wrap.dataset.agent = a.fragment;
     wrap.setAttribute("role", "group");
     named(wrap, a.fragment, (t) => `${t}'s ${providerLabel(p)} accounts`, "aria-label");
+    const labels = shortLabels(p, theirs);
     const { ids } = effectiveAllowed(p, a, theirs);
     const current = new Set(ids);
     const legacyPick = a.accounts?.[p.provider];
     const lock = lockFor(a, p.provider);
     for (const c of theirs) {
       const on = current.has(c.id);
-      const baseLabel = chipLabel(p, c, theirs);
+      const baseLabel = labels.get(c.id);
       const chipText = c.state === "connected" ? baseLabel : `${baseLabel} (needs reconnecting)`;
       const chip = el("button", "provider-account-chip", chipText);
       chip.type = "button";
@@ -444,6 +474,8 @@ export function createConnections({ api, el, section, named, seg, computer, getA
           computerIs(await api("PUT", `/api/computers/${seg(computer().computer)}/agents/${seg(a.fragment)}/accounts/${encodeURIComponent(p.provider)}`, payload));
         } catch (e) {
           refused = e;
+        } finally {
+          lock.release();
         }
         const failed = refused && asks.current(visit);
         if (failed) openSheet = null;
@@ -748,6 +780,8 @@ export function createConnections({ api, el, section, named, seg, computer, getA
             computerIs(await api("PUT", `/api/computers/${seg(computer().computer)}/agents/${seg(a.fragment)}/connections`, { connections: list }));
           } catch (e) {
             refused = e;
+          } finally {
+            lock.release();
           }
           // a failure is said by the reload, in the visit it was pressed in,
           // while the agent may use it or not as before (a newer press may
@@ -765,7 +799,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
           const { allowed: allowedList } = effectiveAllowed(p, a, theirs);
           const mine = a.accounts?.[p.provider];
           const showChips = theirs.length >= 2 || Array.isArray(a.accountSets?.[p.provider]);
-          const showPick = allowedList.length >= 2 || (!!mine && (!allowedList.some((c) => c.id === mine) || allowedList.find((c) => c.id === mine)?.state !== "connected"));
+          const showPick = allowedList.length >= 2 || !!mine;
           if (showChips || showPick) {
             const controls = el("div", "provider-agent-controls");
             if (showChips) {

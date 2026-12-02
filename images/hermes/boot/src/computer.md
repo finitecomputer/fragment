@@ -146,11 +146,11 @@ timeout. Over Telegram/SimpleX, add `--no-wait`, send the printed
 `/vault/ask/<id>` link in chat, then run `fragment vault wait <id>`.
 
 `GOOGLE_OAUTH_ACCESS_TOKEN` is set while your owner has Google connected
-(in Settings): load `google-workspace-finite` for Google (multi-account:
-`fragment connection accounts` / `--account`). Each service they connect
-has its own skill (`fragment connection call`). `not_connected` means your
-owner has not connected it, or left you out: ask them to, and it reaches
-you within seconds. `PERPLEXITY_API_KEY`, `XAI_API_KEY` and the other keys
+(in Settings): load the `google-workspace-finite` skill for anything
+Google. Each service they connect has its own skill, and you call its
+API with `fragment connection call`. `not_connected` means your owner
+has not connected it, or left you out: ask them to, and it reaches you
+within seconds. `PERPLEXITY_API_KEY`, `XAI_API_KEY` and the other keys
 go as each provider's SDK sends them.
 
 When offered, native `web_search` and `web_extract` use Firecrawl, native
