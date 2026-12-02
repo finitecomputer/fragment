@@ -53,9 +53,10 @@ In System Settings:
   incoming connections. pf and your tailnet's access rules guard the box.
 - **Users & Groups:** automatic login of `fragment`, if FileVault is off.
 
-**Check:** `pmset -g` shows `sleep 0` and `autorestart 1`, and `ssh
-fragment@<the Mac's LAN address> true` works from another machine on
-your network.
+**Check:** `pmset -g` shows `sleep 0` and `autorestart 1`; `defaults
+read /Library/Preferences/com.apple.SoftwareUpdate
+AutomaticallyInstallMacOSUpdates` prints `0`; and `ssh fragment@<the
+Mac's LAN address> true` works from another machine on your network.
 
 ## Step 1. Tailscale (each Mac)
 
@@ -314,7 +315,6 @@ proxy_send_timeout 3600s;
 client_max_body_size 200m;
 ssl_certificate /etc/nginx/fragment/fullchain.pem;
 ssl_certificate_key /etc/nginx/fragment/key.pem;
-ssl_protocols TLSv1.2 TLSv1.3;
 server {   # the platform and its apps
     listen 8791 ssl default_server;
     listen 127.0.0.1:443 ssl default_server;
