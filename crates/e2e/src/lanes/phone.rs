@@ -405,10 +405,12 @@ fn shell_settings(s: &mut Suite, api: &Api, b: &mut Browser) -> Result<()> {
             b.click(&page, "#e2e-row")?;
         }
         let sheet = shown && b.until(&page, "document.querySelector('dialog.phone-sheet')?.open === true", WAIT);
-        let said = b.eval(&page, "(() => { const d = document.querySelector('dialog.phone-sheet'); return { heading: d?.querySelector('h2')?.textContent, steps: [...d?.querySelectorAll('li') ?? []].map((l) => l.textContent) }; })()")?;
+        let said = b.eval(&page, "(() => { const d = document.querySelector('dialog.phone-sheet'); return { heading: d?.querySelector('h2')?.textContent, steps: [...d?.querySelectorAll('li') ?? []].map((l) => l.textContent), home: [...d?.querySelectorAll('li') ?? []].filter((l) => l.textContent.includes('Add to Home Screen')).map((l) => !!l.querySelector('svg')) }; })()")?;
         s.ok(
             &format!("{label}: the row's Add shows Finite's own steps there"),
-            sheet && said["heading"] == "Put Finite on your phone" && said["steps"].as_array().is_some_and(|l| l.len() == 3 && l[0].as_str().is_some_and(|t| t.starts_with(step))),
+            sheet && said["heading"] == "Put Finite on your phone" && said["steps"].as_array().is_some_and(|l| l.len() == 3 && l[0].as_str().is_some_and(|t| t.starts_with(step)))
+                // an iPhone's Add to Home Screen beside Apple's ⊞, as on an app's page
+                && said["home"].as_array().is_some_and(|h| h.iter().all(|x| x == true) && h.len() == usize::from(agent != ANDROID)),
             &said,
         );
         b.close(page)?;

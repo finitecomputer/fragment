@@ -78,11 +78,11 @@ function finiteSteps() {
     const share = safari >= 27
       ? step("Tap ", icon("pageMenu"), " by the address, then ", strong("Share"), " ", icon("share"), small("No ", icon("pageMenu"), "? Tap ", strong("Share"), ", or ••• first."))
       : step("Tap •••, then ", strong("Share"), " ", icon("share"), small("No •••? Just tap ", strong("Share"), "."));
-    return [share, step("Tap ", strong("View More"), ", then ", strong("Add to Home Screen")), step("Tap ", strong("Add"))];
+    return [share, step("Tap ", strong("View More"), ", then ", strong("Add to Home Screen"), " ", icon("addHome")), step("Tap ", strong("Add"))];
   }
   if (iphone) {
     return [step("Tap ", strong("Share"), " ", icon("share"), small("Can’t see it? Tap ••• first.")),
-      step("Tap ", strong("Add to Home Screen"), small("Can’t see it? Tap ", strong("View More"), " first.")), step("Tap ", strong("Add"))];
+      step("Tap ", strong("Add to Home Screen"), " ", icon("addHome"), small("Can’t see it? Tap ", strong("View More"), " first.")), step("Tap ", strong("Add"))];
   }
   return [step("Tap ⋮ at the top right"), step("Tap ", strong("Add to Home screen")),
     step("Tap ", strong("Install"), ", then ", strong("Install"), " again", small("If your phone asks, tap ", strong("Add to home screen"), "."))];
