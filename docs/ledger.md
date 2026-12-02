@@ -161,8 +161,10 @@ writing, or one its sleep left part shipped), as one row a key under
 where the count started, kept owed and sent as the storage rows are, so
 each byte is charged once. Its first count charges nothing: nothing
 written before a release that counts it, and nothing the platform writes
-by itself, since a move's copy (FIN-851) lands before its computer is on
-a disk and so before its first count. A life the cleaner has deleted from
+by itself: a move's copy (FIN-851) lands before its computer is on a
+disk and so before its first count, and a disk's compaction writes as a
+life its DO marks the platform's as it mints it (`Written::platform`:
+open at the most there could be, so none of it is ever charged). A life the cleaner has deleted from
 is never a credit.
 
 Not metered: a person's own keys (decisions 37 and 60: their provider

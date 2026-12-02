@@ -1551,3 +1551,23 @@ fn a_disks_sleep_whose_final_flush_did_not_finish_ends_unsaved() {
     assert!(matches!(s.note, SaveNote::Says(_)), "it says so: {:?}", s.note);
     assert!(matches!(l.phase, Phase::Asleep { .. }));
 }
+
+/// Goal: a life of the platform's own (a disk's compaction) is minted only
+/// asleep, and takes the next start's number, so the wake after it starts
+/// a later life (whose head the compaction's can't beat). Method: minted
+/// awake, then asleep, then woken.
+#[test]
+fn a_compaction_is_minted_asleep_and_the_next_wake_starts_after_it() {
+    let mut l = Lifecycle::new();
+    let g = started(&mut l, T);
+    assert_eq!(l.mint(), None, "awake: a life runs");
+    let s = l.apply(Event::Alarm, T + 3_000 + IDLE_MS);
+    assert!(s.actions.contains(&Action::Sleep { generation: g }), "{s:?}");
+    l.apply(Event::Asleep { generation: g }, T + 9_000 + IDLE_MS);
+    assert_eq!(l.phase, Phase::ASLEEP);
+    let e = l.mint().expect("asleep, no start due");
+    assert_eq!((e, l.generation(), l.running()), (g + 1, g + 1, None));
+    let s = l.apply(Event::Wake { why: Wake::Tab }, T + 2 * IDLE_MS);
+    assert!(s.actions.contains(&Action::Start { generation: e + 1 }), "{s:?}");
+    assert_eq!(l.running(), Some(e + 1));
+}

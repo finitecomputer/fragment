@@ -56,7 +56,7 @@ use std::collections::BTreeMap;
 use fragment_core::catalog::{self, AccountHost, Kind, Takes};
 use fragment_core::computer::{
     alive, awake_batch, disk_of_df, disk_of_sizes, sizes_read, unplanned_start, reads_disk_after, restore_found_no_room, does_simplex, image_running, notices, said, valid_version, version_running, Action, Alive, Event, Images, Lifecycle, NotChosen, Phase, Plan as Restore, Rules, VaultAsked, Save, SaveNote, Saves, Saving, Socket, Step, Wake, ALARM_LATE_MS, ALIVE_MS, DISK_ALIVE_MS, DISK_DRAIN_MS, DISK_EXIT_WAIT_MS, DISK_READ, HOLD_DEADLINE_MS, HOLD_WAIT_MS, SAVE_DEADLINE_MS,
-    SAVED_DIRS, SLEEP_DEADLINE_MS, START_DEADLINE_MS, STARTS_OWED_MAX, STORED_CLEAN_MS, STORED_EVERY_MS, STORED_LIST_MS, STORED_PASS_MS, Stored,
+    SAVED_DIRS, SLEEP_DEADLINE_MS, START_DEADLINE_MS, STARTS_OWED_MAX, STORED_CLEAN_MS, STORED_COMPACT_MS, STORED_EVERY_MS, STORED_LIST_MS, STORED_PASS_MS, Stored,
 };
 use fragment_core::computer::fpac;
 use fragment_core::computer::written::{self, Written};
@@ -463,6 +463,10 @@ enum MetaKey {
     /// When its alarm last asked its disk's cleaner for a pass (ms): one a
     /// day at most (`clean_due`).
     Cleaned,
+    /// The epoch it last minted for its disk's compaction, a life of the
+    /// platform's own (`compact_ask`): it alone may post a head while none
+    /// runs, until a start comes after it (`fpac::poster`).
+    Compacting,
 }
 
 impl MetaKey {
@@ -506,6 +510,7 @@ impl MetaKey {
             MetaKey::Written => "written",
             MetaKey::CleanAge => "clean_age",
             MetaKey::Cleaned => "cleaned",
+            MetaKey::Compacting => "compacting",
         }
     }
 }
@@ -836,6 +841,118 @@ async fn send_stored(env: &Env, sql: &SqlStorage, id: &str, owner: &str, mut sto
     Ok(stored)
 }
 
+/// Its meta row `k`, through `sql` (the object's own handle, or a task's).
+fn meta_of(sql: &SqlStorage, k: MetaKey) -> CellResult<Option<String>> {
+    let rows: Vec<Value> = sql.exec("SELECT value FROM meta WHERE key = ?", vec![k.key().into()])?.to_array()?;
+    Ok(rows.first().and_then(|r| r["value"].as_str()).map(str::to_string))
+}
+
+fn lifecycle_of(sql: &SqlStorage) -> CellResult<Lifecycle> {
+    match meta_of(sql, MetaKey::Lifecycle)? {
+        Some(text) => {
+            let (life, old) = Lifecycle::read(&text).map_err(|e| CellError::host(format!("the stored lifecycle: {e}")))?;
+            // its phase filled from the flags a release before FIN-395 C
+            // kept: the debt goes once these lines stop
+            // (docs/technical-debt-ledger.md)
+            if old {
+                console_log!("{}", json!({ "computer": meta_of(sql, MetaKey::Id).ok().flatten(), "lifecycle_old_flags": life.phase }));
+            }
+            Ok(life)
+        }
+        None => Ok(Lifecycle::new()),
+    }
+}
+
+/// Its disk (docs/computers.md, "A disk"; Computer step 10), when it is on
+/// one: its volume, its head, the head before its newest life's, and what
+/// its last sleep left unshipped. A row whose head is half there is
+/// corruption, never read as a head.
+fn disk_of(sql: &SqlStorage) -> CellResult<Option<DiskRow>> {
+    let rows: Vec<Value> = sql
+        .exec(
+            "SELECT volume_bytes, head_epoch, head_ck_epoch, head_ck_seq, head_ck_sum, head_clean, back_epoch, back_ck_epoch, back_ck_seq, back_ck_sum, back_clean, slept_unshipped, came_up FROM disk WHERE id = 0",
+            vec![],
+        )?
+        .to_array()?;
+    let Some(r) = rows.first() else { return Ok(None) };
+    let head_of = |p: &str| -> CellResult<Option<fpac::Head>> {
+        let Some(epoch) = r[format!("{p}_epoch")].as_u64() else { return Ok(None) };
+        let ck = (r[format!("{p}_ck_epoch")].as_u64(), r[format!("{p}_ck_seq")].as_u64(), r[format!("{p}_ck_sum")].as_str());
+        let checkpoint = match ck {
+            (None, None, None) => None,
+            (Some(epoch), Some(seq), Some(sum)) => {
+                let mut s = [0u8; 32];
+                hex::decode_to_slice(sum, &mut s).map_err(|_| CellError::host(format!("its disk's {p} names a checkpoint sum that is not one")))?;
+                Some(fpac::CheckpointRef { epoch, seq, sum: s })
+            }
+            _ => return Err(CellError::host(format!("its disk's {p} names half a checkpoint"))),
+        };
+        let head = fpac::Head { epoch, checkpoint, clean: r[format!("{p}_clean")].as_i64() == Some(1) };
+        // stored only as `decide` took it: it reads back as one spelling
+        assert_eq!(fpac::Head::decode(&head.encode()), Some(head), "a stored head is a head");
+        Ok(Some(head))
+    };
+    let volume = r["volume_bytes"].as_u64().ok_or_else(|| CellError::host("its disk names no volume"))?;
+    Ok(Some(DiskRow { volume, head: head_of("head")?, back: head_of("back")?, slept_unshipped: r["slept_unshipped"].as_u64(), came_up: r["came_up"].as_i64() == Some(1) }))
+}
+
+/// Its disk's head and the head before its newest life's, written, unless
+/// it was wiped since (as `set_written_of`).
+fn set_disk_heads_of(sql: &SqlStorage, head: Option<&fpac::Head>, back: Option<&fpac::Head>) -> CellResult<()> {
+    let mut binds = Vec::with_capacity(10);
+    for h in [head, back] {
+        let ck = h.and_then(|h| h.checkpoint);
+        binds.push(h.map_or(SqlStorageValue::Null, |h| SqlStorageValue::from(h.epoch as i64)));
+        binds.push(ck.map_or(SqlStorageValue::Null, |c| SqlStorageValue::from(c.epoch as i64)));
+        binds.push(ck.map_or(SqlStorageValue::Null, |c| SqlStorageValue::from(c.seq as i64)));
+        binds.push(ck.map_or(SqlStorageValue::Null, |c| SqlStorageValue::from(hex::encode(c.sum))));
+        binds.push(SqlStorageValue::from(i64::from(h.is_some_and(|h| h.clean))));
+    }
+    let set = sql.exec(
+        "UPDATE disk SET head_epoch = ?, head_ck_epoch = ?, head_ck_seq = ?, head_ck_sum = ?, head_clean = ?, back_epoch = ?, back_ck_epoch = ?, back_ck_seq = ?, back_ck_sum = ?, back_clean = ? WHERE id = 0 AND NOT EXISTS (SELECT 1 FROM wiped)",
+        binds,
+    )?;
+    if set.rows_written() == 0 {
+        return Err(wiped_computer());
+    }
+    Ok(())
+}
+
+/// A head its disk's life `epoch` posts: the running life's (cell/fpac.mjs,
+/// through `ComputerEgress::disk_head`), or, while none runs, its
+/// compaction's (`compact_within`), until a start comes after it
+/// (`fpac::poster`, the one rule for both). Taken by the head's rules
+/// against the stored one. A new life's first head keeps the one before as
+/// `back` (what a start falls back to past a head that will not mount); a
+/// later head of the same life moves only the head. Answers `{answer}` or
+/// `{refused, status}`.
+fn take_head(sql: &SqlStorage, epoch: u64, line: &str) -> CellResult<Value> {
+    let refused = |why: &str, status: u16| Ok(json!({ "refused": why, "status": status }));
+    let Some(disk) = disk_of(sql)? else { return refused("this computer is on no disk", 404) };
+    let Some(proposed) = fpac::Head::decode(line) else { return refused("a malformed head", 400) };
+    // the poster's life is its props' (the start's) or its minted epoch, the
+    // head's its own word: both must be the life that may post now
+    let life = lifecycle_of(sql)?;
+    let compacting = meta_of(sql, MetaKey::Compacting)?.and_then(|e| e.parse::<u64>().ok());
+    if fpac::poster(life.running(), life.generation(), compacting) != Some(epoch) || proposed.epoch != epoch {
+        return refused("only the running life posts a head", 409);
+    }
+    match fpac::decide(disk.head.as_ref(), epoch, &proposed) {
+        fpac::Decision::Take => {
+            let back = match disk.head {
+                Some(h) if h.epoch < proposed.epoch => Some(h),
+                Some(_) => disk.back,
+                None => None,
+            };
+            set_disk_heads_of(sql, Some(&proposed), back.as_ref())?;
+            assert_eq!(disk_of(sql)?.and_then(|d| d.head), Some(proposed), "the head taken is the head stored");
+            Ok(json!({ "answer": "taken" }))
+        }
+        fpac::Decision::Same => Ok(json!({ "answer": "same" })),
+        fpac::Decision::Refuse(why) => refused(why, 409),
+    }
+}
+
 /// What its disk's writes were charged up to (`Written`): none when it has
 /// no row, or one this release does not read (logged), so its next count
 /// starts afresh and charges nothing. A read that failed is an error.
@@ -939,6 +1056,27 @@ async fn clean_within(env: &Env, mut ask: crate::cleaner::Clean) {
         futures_util::future::Either::Right(_) => format!("not answered in {STORED_CLEAN_MS} ms"),
     };
     console_error!("{}", json!({ "computer": ask.computer, "cleaned": "failed", "error": failed }));
+}
+
+/// Its disk's compaction (`compact_ask`), after its cleaner's pass, waited
+/// on `STORED_COMPACT_MS` at most: the head it answers is posted by the
+/// head's one rule (`take_head`), which refuses it once a start came after
+/// its epoch (a wake meanwhile wins). One that failed, or was not answered
+/// in time, posts nothing: what it put is named by no head.
+async fn compact_within(env: &Env, sql: &SqlStorage, mut ask: crate::cleaner::Compact) {
+    // its turn starts now, after the count's and the pass's (Codex on PR 5)
+    ask.until_ms = js::now_ms() + STORED_COMPACT_MS;
+    let bound = Delay::from(std::time::Duration::from_millis(STORED_COMPACT_MS as u64));
+    let done = match futures_util::future::select(Box::pin(crate::cleaner::ask_compact(env, &ask)), Box::pin(bound)).await {
+        futures_util::future::Either::Left((Ok(done), _)) => done,
+        futures_util::future::Either::Left((Err(e), _)) => return console_error!("{}", json!({ "computer": ask.computer, "compacted": "failed", "epoch": ask.epoch, "error": e.message })),
+        futures_util::future::Either::Right(_) => return console_error!("{}", json!({ "computer": ask.computer, "compacted": "failed", "epoch": ask.epoch, "error": format!("not answered in {STORED_COMPACT_MS} ms") })),
+    };
+    let head = match &done.head {
+        Some(line) => take_head(sql, ask.epoch, line).unwrap_or_else(|e| json!({ "refused": e.message })),
+        None => Value::Null,
+    };
+    console_log!("{}", json!({ "computer": ask.computer, "compacted": done, "epoch": ask.epoch, "head": head }));
 }
 
 /// Ends its storage's turn (`counting`) however its task ends: done,
@@ -1259,8 +1397,7 @@ impl ComputerCell {
     }
 
     fn meta(&self, k: MetaKey) -> CellResult<Option<String>> {
-        let rows = self.rows("SELECT value FROM meta WHERE key = ?", vec![k.key().into()])?;
-        Ok(rows.first().and_then(|r| r["value"].as_str()).map(str::to_string))
+        meta_of(&self.sql(), k)
     }
 
     fn must(&self, k: MetaKey) -> CellResult<String> {
@@ -1272,19 +1409,7 @@ impl ComputerCell {
     }
 
     fn lifecycle(&self) -> CellResult<Lifecycle> {
-        match self.meta(MetaKey::Lifecycle)? {
-            Some(text) => {
-                let (life, old) = Lifecycle::read(&text).map_err(|e| CellError::host(format!("the stored lifecycle: {e}")))?;
-                // its phase filled from the flags a release before FIN-395 C
-                // kept: the debt goes once these lines stop
-                // (docs/technical-debt-ledger.md)
-                if old {
-                    console_log!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "lifecycle_old_flags": life.phase }));
-                }
-                Ok(life)
-            }
-            None => Ok(Lifecycle::new()),
-        }
+        lifecycle_of(&self.sql())
     }
 
     fn saves(&self) -> CellResult<Saves> {
@@ -1974,6 +2099,13 @@ impl ComputerCell {
             console_error!("computer clean: not asked: {}", e.message);
             None
         });
+        // and its compaction, after the pass, in the same turn
+        let compact = clean.as_ref().and_then(|c| {
+            self.compact_ask(&c.computer).unwrap_or_else(|e| {
+                console_error!("computer compact: not asked: {}", e.message);
+                None
+            })
+        });
         let task = match self.count_task(0, true) {
             Ok(task) => Some(task),
             Err(e) => {
@@ -1989,7 +2121,7 @@ impl ComputerCell {
             (None, Some(_)) => self.counting.set(true),
             (Some(_), _) => {}
         }
-        let (retry, env, counting) = (self.stored_retry_ms.clone(), self.env.clone(), self.counting.clone());
+        let (retry, env, counting, sql) = (self.stored_retry_ms.clone(), self.env.clone(), self.counting.clone(), self.sql());
         worker::wasm_bindgen_futures::spawn_local(async move {
             if let Some(task) = task {
                 let bound = Delay::from(std::time::Duration::from_millis(STORED_PASS_MS as u64));
@@ -2009,6 +2141,9 @@ impl ComputerCell {
                 counting.set(true);
                 let _ends = Ends(counting);
                 clean_within(&env, ask).await;
+                if let Some(ask) = compact {
+                    compact_within(&env, &sql, ask).await;
+                }
             }
         });
     }
@@ -2055,6 +2190,30 @@ impl ComputerCell {
             _ => fragment_core::computer::clean::CLEAN_AGE_MS_MIN,
         };
         Ok(Some(crate::cleaner::Clean { computer: id.to_string(), head: head.encode(), back: disk.back.map(|b| b.encode()), age_ms_min, delete: self.cfg.disk_cleaner_deletes, until_ms: js::now_ms() + STORED_CLEAN_MS, charged: Some(written_of(&self.sql())?.map_or(0, |w| w.settled)) }))
+    }
+
+    /// Its disk's compaction (`computer::compact`), asked with its cleaner's
+    /// pass when the deployment's cleaner deletes (a compaction alone only
+    /// adds objects): on a disk counted once at least, asleep with no start
+    /// due, its head a clean sleep's. Mints its epoch (`Lifecycle::mint`),
+    /// marks it the one compacting, and makes its life the platform's in
+    /// what its disk's writes are charged (`Written::platform`), with
+    /// nothing awaited between: no start, no count comes in the middle.
+    fn compact_ask(&self, id: &str) -> CellResult<Option<crate::cleaner::Compact>> {
+        if !self.cfg.disk_cleaner_deletes || self.env.service(crate::cleaner::BINDING).is_err() {
+            return Ok(None);
+        }
+        let Some(head) = self.disk()?.and_then(|d| d.head).filter(|h| h.clean) else { return Ok(None) };
+        let sql = self.sql();
+        // a row with room for its life (a full one would not read back)
+        let Some(mut written) = written_of(&sql)?.filter(Written::has_room) else { return Ok(None) };
+        let mut life = self.lifecycle()?;
+        let Some(epoch) = life.mint() else { return Ok(None) };
+        self.set_meta(MetaKey::Lifecycle, &serde_json::to_string(&life).map_err(|e| CellError::host(e.to_string()))?)?;
+        self.set_meta(MetaKey::Compacting, &epoch.to_string())?;
+        written.platform(epoch);
+        set_written_of(&sql, &written)?;
+        Ok(Some(crate::cleaner::Compact { computer: id.to_string(), head: head.encode(), epoch, until_ms: js::now_ms() + STORED_COMPACT_MS }))
     }
 
     /// A count of what it keeps in the bucket, as a task holding its own
@@ -4028,6 +4187,8 @@ impl ComputerCell {
     /// whose last head will not open leaves it;
     /// `clean-age {ms?}` keeps its disk's cleaner off objects younger than
     /// `ms` alone (none: a day); `clean` makes its cleaner's pass now;
+    /// `compact {ms?}` its disk's compaction now (`compact_ask`), its head
+    /// posted `ms` after the cleaner's answer (a wake meanwhile wins);
     /// `stored {ms?, on?}` reads its count of what it keeps in the bucket as
     /// it stands; `ms` puts its last count that much earlier (a day passing)
     /// and, as `on: true`, has its alarm count and send at once (its pause
@@ -4355,6 +4516,26 @@ impl ComputerCell {
                 let _ends = Ends(self.counting.clone());
                 let done = crate::cleaner::ask(&self.env, &ask).await?;
                 Ok(json!({ "computer": id, "cleaned": done, "delete": ask.delete }))
+            }
+            "compact" => {
+                // its disk's compaction now, as its alarm asks it after a
+                // cleaner's pass: none when one may not run; `ms`, its head
+                // posted that long after its answer (a wake meanwhile wins)
+                if self.counting.get() {
+                    return Err(CellError::invalid("a count or a cleaner's pass is under way: ask again"));
+                }
+                let Some(ask) = self.compact_ask(&id)? else { return Ok(json!({ "computer": id, "compacted": null })) };
+                self.counting.set(true);
+                let _ends = Ends(self.counting.clone());
+                let done = crate::cleaner::ask_compact(&self.env, &ask).await?;
+                if let Some(ms) = b.ms.filter(|ms| *ms > 0) {
+                    Delay::from(std::time::Duration::from_millis(u64::from(ms))).await;
+                }
+                let head = match &done.head {
+                    Some(line) => self.disk_head(ask.epoch, line)?,
+                    None => Value::Null,
+                };
+                Ok(json!({ "computer": id, "epoch": ask.epoch, "compacted": done, "head": head }))
             }
             "stored" => {
                 let stored = match (b.on, b.ms) {
@@ -5044,88 +5225,23 @@ impl ComputerCell {
         }
     }
 
-    /// Made, for `who`, whose computer this is (`default_computer_of`):
-    /// asleep on the deployment's image, its view; made again, the same.
-    /// Its disk (docs/computers.md, "A disk"; Computer step 10), when it is
-    /// on one: its volume, its head, the head before its newest life's, and
-    /// what its last sleep left unshipped. A row whose head is half there
-    /// is corruption, never read as a head.
+    /// Its disk, when it is on one (`disk_of`).
     fn disk(&self) -> CellResult<Option<DiskRow>> {
-        let rows = self.rows(
-            "SELECT volume_bytes, head_epoch, head_ck_epoch, head_ck_seq, head_ck_sum, head_clean, back_epoch, back_ck_epoch, back_ck_seq, back_ck_sum, back_clean, slept_unshipped, came_up FROM disk WHERE id = 0",
-            vec![],
-        )?;
-        let Some(r) = rows.first() else { return Ok(None) };
-        let head_of = |p: &str| -> CellResult<Option<fpac::Head>> {
-            let Some(epoch) = r[format!("{p}_epoch")].as_u64() else { return Ok(None) };
-            let ck = (r[format!("{p}_ck_epoch")].as_u64(), r[format!("{p}_ck_seq")].as_u64(), r[format!("{p}_ck_sum")].as_str());
-            let checkpoint = match ck {
-                (None, None, None) => None,
-                (Some(epoch), Some(seq), Some(sum)) => {
-                    let mut s = [0u8; 32];
-                    hex::decode_to_slice(sum, &mut s).map_err(|_| CellError::host(format!("its disk's {p} names a checkpoint sum that is not one")))?;
-                    Some(fpac::CheckpointRef { epoch, seq, sum: s })
-                }
-                _ => return Err(CellError::host(format!("its disk's {p} names half a checkpoint"))),
-            };
-            let head = fpac::Head { epoch, checkpoint, clean: r[format!("{p}_clean")].as_i64() == Some(1) };
-            // stored only as `decide` took it: it reads back as one spelling
-            assert_eq!(fpac::Head::decode(&head.encode()), Some(head), "a stored head is a head");
-            Ok(Some(head))
-        };
-        let volume = r["volume_bytes"].as_u64().ok_or_else(|| CellError::host("its disk names no volume"))?;
-        Ok(Some(DiskRow { volume, head: head_of("head")?, back: head_of("back")?, slept_unshipped: r["slept_unshipped"].as_u64(), came_up: r["came_up"].as_i64() == Some(1) }))
+        disk_of(&self.sql())
     }
 
     /// Its disk's head and the head before its newest life's, written.
     fn set_disk_heads(&self, head: Option<&fpac::Head>, back: Option<&fpac::Head>) -> CellResult<()> {
-        let mut binds = Vec::with_capacity(10);
-        for h in [head, back] {
-            let ck = h.and_then(|h| h.checkpoint);
-            binds.push(h.map_or(SqlStorageValue::Null, |h| SqlStorageValue::from(h.epoch as i64)));
-            binds.push(ck.map_or(SqlStorageValue::Null, |c| SqlStorageValue::from(c.epoch as i64)));
-            binds.push(ck.map_or(SqlStorageValue::Null, |c| SqlStorageValue::from(c.seq as i64)));
-            binds.push(ck.map_or(SqlStorageValue::Null, |c| SqlStorageValue::from(hex::encode(c.sum))));
-            binds.push(SqlStorageValue::from(i64::from(h.is_some_and(|h| h.clean))));
-        }
-        self.exec(
-            "UPDATE disk SET head_epoch = ?, head_ck_epoch = ?, head_ck_seq = ?, head_ck_sum = ?, head_clean = ?, back_epoch = ?, back_ck_epoch = ?, back_ck_seq = ?, back_ck_sum = ?, back_clean = ? WHERE id = 0",
-            binds,
-        )
+        set_disk_heads_of(&self.sql(), head, back)
     }
 
-    /// A head its disk's life `epoch` posts (cell/fpac.mjs, through
-    /// `ComputerEgress::disk_head`): taken by the head's rules against the
-    /// stored one, from the running life alone. A new life's first head
-    /// keeps the one before as `back` (what a start falls back to past a
-    /// head that will not mount); a later head of the same life moves only
-    /// the head. Answers `{answer}` or `{refused, status}`.
+    /// A head its disk's life `epoch` posts (`take_head`).
     fn disk_head(&self, epoch: u64, line: &str) -> CellResult<Value> {
-        let refused = |why: &str, status: u16| Ok(json!({ "refused": why, "status": status }));
-        let Some(disk) = self.disk()? else { return refused("this computer is on no disk", 404) };
-        let Some(proposed) = fpac::Head::decode(line) else { return refused("a malformed head", 400) };
-        // the route's life is its props' (the start's), the head's its own
-        // word: both must be the life that runs now
-        let running = self.lifecycle()?.running();
-        if running != Some(epoch) || proposed.epoch != epoch {
-            return refused("only the running life posts a head", 409);
-        }
-        match fpac::decide(disk.head.as_ref(), epoch, &proposed) {
-            fpac::Decision::Take => {
-                let back = match disk.head {
-                    Some(h) if h.epoch < proposed.epoch => Some(h),
-                    Some(_) => disk.back,
-                    None => None,
-                };
-                self.set_disk_heads(Some(&proposed), back.as_ref())?;
-                assert_eq!(self.disk()?.and_then(|d| d.head), Some(proposed), "the head taken is the head stored");
-                Ok(json!({ "answer": "taken" }))
-            }
-            fpac::Decision::Same => Ok(json!({ "answer": "same" })),
-            fpac::Decision::Refuse(why) => refused(why, 409),
-        }
+        take_head(&self.sql(), epoch, line)
     }
 
+    /// Made, for `who`, whose computer this is (`default_computer_of`):
+    /// asleep on the deployment's image, its view; made again, the same.
     async fn make(&self, who: &str) -> CellResult<Response> {
         let id = fragment_core::computer::default_computer_of(who);
         match self.meta(MetaKey::Owner)? {

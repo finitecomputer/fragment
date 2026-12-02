@@ -333,6 +333,18 @@ impl Lifecycle {
         self.generation
     }
 
+    /// A life of the platform's own while it sleeps (its disk's compaction,
+    /// `computer::compact`): the next start's number, taken, so every later
+    /// start's is higher and the head's rules fence it out. Only asleep
+    /// with no start due; none otherwise.
+    pub fn mint(&mut self) -> Option<u64> {
+        if !matches!(self.phase, Phase::Asleep { retry: None }) {
+            return None;
+        }
+        self.generation += 1;
+        Some(self.generation)
+    }
+
     /// The running start, when one is running (starting, awake, or going
     /// to sleep): the start a container that runs now belongs to.
     pub fn running(&self) -> Option<u64> {
