@@ -262,6 +262,12 @@ pub struct ProviderView {
     /// another kind, or a connection with no `connection_oauth`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accesses: Option<Vec<ConnectionAccess>>,
+    /// The provider's page where an admin installs its app in their
+    /// account, before anyone there connects (its catalog row's
+    /// `connection_oauth.install`, with the client's id): settings offers
+    /// it beside Connect, a step of its own. None where its row names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install: Option<String>,
     /// The deployment's note on it (its catalog row's `note`), which
     /// settings shows under its name, connected or not: plain text.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -254,6 +254,7 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
                     missing: account.and_then(|a| missing(p.connection_oauth.as_ref(), a)),
                     access: account.and_then(|a| access(p.connection_oauth.as_ref(), a)),
                     accesses: p.connection_oauth.as_ref().map(|o| o.access.offered()),
+                    install: p.connection_oauth.as_ref().and_then(fragment_core::connection_signin::install_url),
                     note: p.note.clone(),
                     scope_names: (!p.scope_names.is_empty()).then(|| p.scope_names.clone()),
                     accounts: p.several().then(|| {
