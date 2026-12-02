@@ -174,15 +174,30 @@ again.
 **To move Fragment to Studio B** (when Studio A fails):
 
 1. Make sure Studio A's VM is stopped, so two copies never run at once.
-2. Restore onto Studio B as above, with Studio B's tailnet address in its
-   `box.yaml` and pf rules.
-3. Point the three DNS records at Studio B's tailnet address.
+2. Build the restore target on Studio B and restore onto it as above,
+   steps 1 to 3, with Studio B's tailnet address in its `box.yaml` and pf
+   rules.
+3. In your tailnet policy, swap the addresses of `studio-a` and
+   `studio-b` under `hosts`
+   ([prepare.md](prepare.md#tailscale)).
+4. Point the three DNS records at Studio B's tailnet address.
+5. Sign in, and check that a person's agents, chats and files are there.
 
-**Test a restore** once a month, into a scratch VM on Studio B. Leave
-tsidp's state out of a test restore: two copies of the `idp` device on one
-tailnet clash. From a test laptop whose hosts file points the platform's
-and door's names at Studio B's tailnet address, sign in and check a
-person's chats and files.
+**Test a restore** once a month, into a scratch VM on Studio B, while
+Studio A keeps serving:
+
+1. Restore as above, but leave tsidp's state out and keep tsidp off in
+   the scratch box (`sudo systemctl disable --now tsidp`): two copies of
+   the `idp` device on one tailnet clash. The restored door signs people
+   in through Studio A's tsidp.
+2. In your tailnet policy, add two temporary grants: from your test
+   laptop to `studio-b` on `tcp:443`, and from `studio-b` to `idp` on
+   `tcp:443`.
+3. On the test laptop, point the platform's and door's names at Studio
+   B's tailnet address in its hosts file. Sign in, and check a person's
+   chats and files.
+4. Undo the hosts file and the temporary grants, and stop the scratch
+   VM.
 
 ## The certificate
 

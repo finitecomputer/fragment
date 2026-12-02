@@ -68,8 +68,8 @@ click Allow at the Mac. Log in as your organisation's admin.
 In the Tailscale admin console:
 
 - disable key expiry for the Mac;
-- note its tailnet address (Studio A's is `TAILNET_IP`);
-- tag it, if your access rules use tags.
+- note its tailnet address (Studio A's is `TAILNET_IP`). Leave the Mac
+  untagged ([prepare.md](prepare.md#tailscale)).
 
 ```sh
 /Applications/Tailscale.app/Contents/MacOS/Tailscale status
@@ -387,8 +387,9 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-box-
 
 **tsidp** is Tailscale's OpenID Connect provider. It runs in the box as
 its own tailnet device, `idp`. Download its release binary from
-github.com/tailscale/tsidp, check it against the release's
-`checksums.txt`, and install it as `/usr/local/bin/tsidp`. Then write
+github.com/tailscale/tsidp (release v0.0.18, the one Finite has tested),
+check it against the release's `checksums.txt`, and install it as
+`/usr/local/bin/tsidp`. Then write
 `/etc/systemd/system/tsidp.service`:
 
 ```ini
@@ -398,6 +399,7 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+Environment=TAILSCALE_USE_WIP_CODE=1
 ExecStart=/usr/local/bin/tsidp -dir /var/lib/tsidp -hostname idp
 StateDirectory=tsidp
 Restart=always
@@ -417,12 +419,9 @@ admin console:
 
 - approve the `idp` device, if your tailnet needs approval;
 - disable its key expiry;
-- add a grant that lets Studio A register clients at tsidp:
-
-```hujson
-{ "src": ["<Studio A, by tag or address>"], "dst": ["<the idp device>"],
-  "app": { "tailscale.com/cap/tsidp": [{ "allow_dcr": true, "users": ["*"], "resources": ["*"] }] } }
-```
+- put its tailnet address in your policy's `hosts`, as `idp`. The grants
+  from [prepare.md](prepare.md#tailscale) then let people sign in there,
+  and let Studio A register the door.
 
 **Register the door at tsidp**, from the box. Its redirect is the door's
 callback. The secret goes straight into a file:
@@ -470,8 +469,12 @@ file when it starts, and refuses to start if a slot breaks a rule.
 the box serves `models.example.net` and passes each request to the right
 server:
 
-1. Add `-d models.example.net` to Step 7's certificate, and run that
-   step's `lego run` and `install` lines again.
+1. Add `-d models.example.net` to Step 7's `lego run`, with
+   `--force-cert-domains` so lego issues a new certificate rather than
+   keeping the one it has. Run it and that step's `install` lines again,
+   and check that `openssl x509 -in /etc/nginx/fragment/fullchain.pem
+   -noout -ext subjectAltName` now names `models.example.net`. Keep
+   `models.example.net` in the renewal timer's command too.
 2. Add `models.example.net` to the box's `/etc/hosts` line (Step 8).
 3. Add this to `/etc/nginx/conf.d/fragment.conf`, with your servers'
    addresses and ports. It listens on the box's own loopback only. Use
@@ -499,12 +502,25 @@ No public DNS record is needed for `models.example.net`: only the box
 looks it up.
 
 **Check:** each model server answers from the box. The key goes to curl
-on its standard input, never on its command line:
+on its standard input, never on its command line. Text models, at each
+host your models file names (your provider's, or `models.example.net`):
 
 ```sh
 printf 'header = "Authorization: Bearer %s"\n' "$(cat ~/fragment-box/secrets/model-key)" \
   | curl -sS -K - https://<its host>/v1/models | jq -r '.data[].id'
 ```
+
+Embeddings, with your embeddings slot's host and model:
+
+```sh
+printf 'header = "Authorization: Bearer %s"\n' "$(cat ~/fragment-box/secrets/model-key)" \
+  | curl -sS -K - -H 'content-type: application/json' \
+    -d '{"model":"BAAI/bge-m3","input":"hello"}' \
+    https://<its host>/v1/embeddings | jq '.data[0].embedding | length'
+```
+
+It prints the model's dimensions, such as `1024`. Transcription is
+checked by a voice memo in Step 12.
 
 ## Step 11. The stack as a service
 
@@ -664,7 +680,8 @@ sees their agent's chat and files.
 ## Step 14. A reboot on purpose
 
 Reboot Studio A the way you will in future (with FileVault on: `sudo
-fdesetup authrestart`). Time it.
+fdesetup authrestart`, as `fragment`). Have someone at the Mac this
+first time, in case it stops at the unlock or login screen. Time it.
 
 **Check:** with nobody at the Mac, `https://chat.example.net/` answers
 `200` again, and the person from Step 12 is still signed in. If it

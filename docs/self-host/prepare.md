@@ -34,9 +34,12 @@ The box starts when the `fragment` macOS user logs in. Choose one:
 | FileVault on | A planned reboot with `sudo fdesetup authrestart` comes back by itself. After an unplanned one (a power cut, a crash), the Mac waits at its unlock screen until a person at the Mac unlocks it | Encrypted |
 
 With FileVault on, `fragment` must be one of the users who can unlock
-the disk, and you run `fdesetup authrestart` as `fragment`. Unlocking the
-disk logs that user in, which starts the box. Screen Sharing can't reach
-the unlock screen: someone must be at the Mac.
+the disk, and you run `fdesetup authrestart` as `fragment`. Screen
+Sharing can't reach the unlock screen: after an unplanned reboot, someone
+must be at the Mac. Whether a Mac logs `fragment` in by itself after
+`authrestart` depends on the Mac, so have someone at it for the first
+planned reboot ([Step 14](install.md#step-14-a-reboot-on-purpose)), and
+rely on it only once that has worked.
 
 **Recommended:** FileVault on, a UPS on each Mac, and `sudo fdesetup
 authrestart` for every planned reboot.
@@ -90,8 +93,9 @@ copy somewhere else (another building, or a storage service you trust).
   GB plus 20 GB per person, plus a half again: about 1.6 TB for 50
   people, and never less than 500 GB. The box's disk is a file on the
   Mac's disk that grows as it fills, so the Mac's free space must cover
-  it. Size it at install: growing it later means a restore onto a new
-  box.
+  it. You can make it bigger later
+  ([troubleshoot.md](troubleshoot.md#the-boxs-disk-is-more-than-70-full)),
+  but never smaller.
 - **Wired Ethernet** for both Macs.
 - **A UPS** for each Mac. A power cut is a reboot.
 
@@ -148,6 +152,11 @@ advance, since some need a person at the Mac.
       "app": { "tailscale.com/cap/tsidp": [{ "allow_dcr": true, "users": ["*"], "resources": ["*"] }] } },
   ],
   ```
+
+  Remove the policy's allow-all rule (a new tailnet's default lets every
+  device reach every other) and any rule broader than these. Then check
+  from an ordinary person's device: `https://chat.example.net` opens once
+  Fragment runs, and `ssh` to either Mac is refused.
 
   If Studio B ever takes over from Studio A, swap their addresses under
   `hosts`.
@@ -232,7 +241,7 @@ Fragment calls a model for each of these slots. Name every one:
 | `fallback` | When another slot's model fails |
 | `vision` | Reading images |
 | `embeddings` | Search |
-| `transcription` | Voice memos (leave it out, and voice memos don't work) |
+| `transcription` | Voice memos. Left out, voice memos get placeholder text instead of a transcript |
 
 The rules:
 
@@ -243,8 +252,10 @@ The rules:
   own servers ignore it.
 - A model Fragment doesn't know names its `price`: zero for your own
   servers.
-- Mark a slot `"private": true` when its provider keeps your data
-  private. Then voice memos are transcribed only by a private model.
+- Mark a slot `"private": true` only when its provider keeps your data
+  private: your own servers, Tinfoil, Finite Private. When a text slot
+  is private, Fragment transcribes voice memos only with a private
+  transcription model, and refuses them otherwise.
 
 This is a complete `~/fragment-box/models.jsonc` for models on your own
 servers, behind `models.example.net` ([Step 10](install.md#step-10-models)).

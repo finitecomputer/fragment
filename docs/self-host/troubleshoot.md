@@ -104,10 +104,12 @@ signs in people, not tagged devices.
 
 ### Registering the door at tsidp is refused
 
-**Cause:** Studio A has no grant to register clients at tsidp.
+**Cause:** your tailnet policy doesn't let Studio A register clients at
+tsidp: the grant is missing, or `hosts` has the wrong address for
+`studio-a` or `idp`.
 
-**Fix:** add the grant from [Step 9](install.md#step-9-sign-in-tsidp-and-the-door),
-then register again.
+**Fix:** check the grants and `hosts` in [prepare.md](prepare.md#tailscale)
+against the admin console's addresses, then register again.
 
 ### People get "too many requests" signing in with the CLI
 
@@ -250,13 +252,14 @@ ignore the key.
 
 **Fix:** none. It does no harm.
 
-### Voice memos are refused
+### Voice memos are refused, or come back as placeholder text
 
-**Cause:** no `transcription` slot is named, or a private slot exists and
-the transcription slot isn't private.
+**Cause:** placeholder text means no `transcription` slot is named. A
+refusal means a text slot is private and the transcription slot isn't.
 
-**Fix:** name a `transcription` slot, marked `"private": true` if any other
-slot is private.
+**Fix:** name a `transcription` slot. If your text slots are private,
+its model must be private too (your own server, or Tinfoil's): mark it
+`"private": true` only if it is.
 
 ## Memory and disk
 
@@ -284,9 +287,11 @@ expected: the box's memory is a fixed pool.
 64 GB.
 
 **Fix:** in the box, `sudo du -xh --max-depth=2 / | sort -h | tail -20`
-shows what's largest. A full disk stops Fragment. The box's disk can't
-simply be grown: plan a restore onto a new, larger box
-([operate.md](operate.md#restore)) before it fills.
+shows what's largest. A full disk stops Fragment, so make the disk bigger
+before it fills, if the Mac has room: stop the VM
+([operate.md](operate.md#start-stop-and-restart)), run `limactl edit box
+--disk <new size in GiB>`, and start it again. In the box, `df -h /` then
+shows the new size.
 
 ## macOS prompts
 
