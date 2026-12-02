@@ -187,26 +187,34 @@ Set these in `/etc/sandcastle/engine.json`:
 - `memory_mib_max`: the computers' budget, the box's memory less 8 GB, in
   MiB ([prepare.md](prepare.md#hardware)).
 - `front_door`: sends the box's own names on port 443 to nginx in the
-  box, so agents can open your platform and apps:
+  box, on a port nginx keeps for agents' computers (8443, Step 8), so
+  agents can open your platform and apps:
 
   ```json
   "front_door": { "hosts": ["chat.example.net", "door.example.net", "*.apps.example.net"],
-                  "ports": { "443": "127.0.0.1:443" } }
+                  "ports": { "443": "127.0.0.1:8443" } }
   ```
 
   An agent's computer reaches these names, on these ports, at that
   address, and nothing else of the box or your network. Its connection
   stays TLS end to end with your certificate. Name 1 to 16 hosts (a full
-  name, or `*.` and a domain; never an address or a bare `*`) and 1 to 8
-  ports. The engine won't start with a `front_door` that breaks these
-  rules, and reads it only when it starts.
+  name, or `*.` and a domain, which also covers every name below it;
+  never an address or a bare `*`) and 1 to 8 ports. A computer whose
+  internet is off can't reach these names either.
+
+  Put `front_door` in `engine.json` before `docs/mac.md` starts the
+  engine. The engine reads it only when it starts, and won't start with
+  a `front_door` that breaks these rules. If the engine is already
+  running, restart it now (`sudo systemctl restart sandcastle-engine`):
+  no agent's computer is awake yet.
 
 **Check:**
 
 - `journalctl -u sandcastle-engine -n 5` says `serving on
   /var/lib/sandcastle/engine.sock`, then `front door:
   chat.example.net, door.example.net, *.apps.example.net; 443 to
-  127.0.0.1:443`;
+  127.0.0.1:8443`. An engine built without `front_door` says neither
+  this nor `no front door`: build it from the commit Finite gives you;
 - the driver's `boot --n 5` (`docs/mac.md` step 6) reports
   `start_to_ready_ms`, and its `exec` says `"pass": true`.
 
@@ -310,6 +318,7 @@ ssl_protocols TLSv1.2 TLSv1.3;
 server {   # the platform and its apps
     listen 8791 ssl default_server;
     listen 127.0.0.1:443 ssl default_server;
+    listen 127.0.0.1:8443 ssl;
     http2 on;
     server_name chat.example.net *.apps.example.net;
     location / { proxy_pass http://127.0.0.1:8790; }
@@ -317,11 +326,22 @@ server {   # the platform and its apps
 server {   # the identity door
     listen 8791 ssl;
     listen 127.0.0.1:443 ssl;
+    listen 127.0.0.1:8443 ssl;
     http2 on;
     server_name door.example.net;
     location / { proxy_pass http://127.0.0.1:8804; }
 }
+server {   # agents' computers (Step 4's front_door): these names, nothing else
+    listen 127.0.0.1:8443 ssl default_server;
+    ssl_reject_handshake on;
+    return 444;
+}
 ```
+
+Port 8443 is the agents' computers' way in. It serves the platform, the
+apps and the door, and refuses every other name, so a server you add
+later (such as Step 10's `models.example.net`) stays out of their reach:
+give it `listen 127.0.0.1:443` alone.
 
 **The box's own calls stay in the box.** Fragment calls the door, and
 agents' computers reach the platform. So in the box, the names resolve to
