@@ -684,18 +684,21 @@ fn kept_checks(s: &mut Suite, api: &Api, owner: &fragment_nip98::Keys, id: &str)
     let set = lever_with(api, id, json!({ "op": "stored-disk", "data": BIG }))?;
     let (big, words) = (view(), said());
     let told = notice(&big, "stored_large");
+    // its line counts its saves too: in core's words, from the bytes set
+    let saves_bytes = set.body["savesBytes"].as_u64().unwrap_or(0);
+    let line = fragment_core::computer::Stored { at_ms: Some(0), saves_bytes, disk_bytes: BIG, owed_from_ms: None }.kept(&fragment_core::price::PriceBook::defaults()).map(|k| k.text);
     s.ok(
         "past twice its disk, its owner's Storage says what it keeps and a month of it, and a notice says so in words, at the deployment's price",
         before["text"].is_string()
             && set.status == 200
-            && big["kept"]["text"] == "45.2 GB, about $1.02 a month"
+            && line.as_deref().is_some_and(|l| big["kept"]["text"] == l && l.ends_with(" a month"))
             && told["bytes"] == BIG
             && told["size"].as_u64().is_some_and(|d| 2 * d < BIG)
             && words["level"] == "info"
             && words["title"] == "Your computer's disk takes 45.2 GB to keep"
             && words["text"].as_str().is_some_and(|t| t.starts_with("More than twice its ") && t.ends_with("About $1.02 a month."))
             && words["actions"].as_array().is_some_and(Vec::is_empty),
-        json!({ "before": before, "set": set.body, "kept": big["kept"], "notice": told, "said": words }),
+        json!({ "before": before, "set": set.body, "kept": big["kept"], "line": line, "notice": told, "said": words }),
     );
     let reset = lever_with(api, id, json!({ "op": "stored-disk", "data": 0 }))?;
     let (small, gone) = (view(), said());
