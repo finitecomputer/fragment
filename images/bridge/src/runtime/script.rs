@@ -52,10 +52,13 @@
 //!   /api/computer`): each credential's provider, its environment variables
 //!   and its placeholder (and `models at <base>` for a provider that serves
 //!   models), `; ` between;
-//! - `fill-data <path> <MiB>`: a file of `<MiB>` MiB (at most 256, bytes that
-//!   do not compress) at `<path>` under the data root, as a download or a
-//!   build would leave one (the lanes' Storage: docs/computers.md, "Room to
-//!   restore"). The reply: `filled <path> <bytes>`, or `fill refused: <why>`;
+//! - `fill-data <path> <MiB> [text]`: a file of `<MiB>` MiB (at most 256,
+//!   bytes that do not compress) at `<path>` under the data root, as a
+//!   download or a build would leave one (the lanes' Storage:
+//!   docs/computers.md, "Room to restore"); with `text`, numbered lines
+//!   instead, which a save's compressor shrinks to almost nothing (a
+//!   stand-in store that holds no big object still saves many GB of them).
+//!   The reply: `filled <path> <bytes>`, or `fill refused: <why>`;
 //! - `write <path> <text>`: the text in the file `<path>` under the data
 //!   root (`/data`), and `read <path>`: that file's text, or `none` (what a
 //!   save kept, and left out);
@@ -237,25 +240,38 @@ pub async fn write_at_stop() {
     }
 }
 
-/// `fill-data <path> <MiB>`: a file of that many MiB under the data root, of
-/// bytes that do not compress, at most `FILL_MIB_MAX`.
+/// `fill-data <path> <MiB> [text]`: a file of that many MiB under the data
+/// root, at most `FILL_MIB_MAX`, of bytes that do not compress, or with
+/// `text` of numbered lines that do.
 async fn fill_data(root: &std::path::Path, rest: &str) -> String {
     const FILL_MIB_MAX: usize = 256;
     let mut words = rest.split_whitespace();
     let (Some(rel), Some(mib)) = (words.next(), words.next().and_then(|n| n.parse::<usize>().ok()).filter(|n| (1..=FILL_MIB_MAX).contains(n))) else {
-        return format!("say `fill-data <path> <MiB>`, at most {FILL_MIB_MAX}");
+        return format!("say `fill-data <path> <MiB> [text]`, at most {FILL_MIB_MAX}");
+    };
+    let text = match words.next() {
+        None => false,
+        Some("text") => true,
+        Some(other) => return format!("fill refused: {other:?} is not `text`"),
     };
     let Some(path) = data_path(root, rel) else { return format!("fill refused: {rel:?} is no path under the data") };
-    // xorshift: the same bytes every time, which no compressor shrinks
-    let mut x = 0x2545_f491_4f6c_dd1d_u64;
-    let bytes: Vec<u8> = (0..mib * 1024 * 1024)
-        .map(|_| {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x as u8
-        })
-        .collect();
+    let len = mib * 1024 * 1024;
+    let bytes: Vec<u8> = match text {
+        // numbered lines, each its own, which a compressor shrinks
+        true => (0..).flat_map(|n: u64| format!("{rel} line {n:012}\n").into_bytes()).take(len).collect(),
+        // xorshift: the same bytes every time, which no compressor shrinks
+        false => {
+            let mut x = 0x2545_f491_4f6c_dd1d_u64;
+            (0..len)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    x as u8
+                })
+                .collect()
+        }
+    };
     let wrote = async {
         if let Some(dir) = path.parent() {
             tokio::fs::create_dir_all(dir).await?;
@@ -1339,6 +1355,11 @@ mod tests {
         assert!(fill_data(&root, "../escape 1").await.starts_with("fill refused"));
         assert!(fill_data(&root, "big.bin 257").await.starts_with("say `fill-data"));
         assert!(fill_data(&root, "big.bin").await.starts_with("say `fill-data"));
+        // text: numbered lines, as many MiB; any other word refused
+        assert_eq!(fill_data(&root, "big/0.txt 1 text").await, "filled big/0.txt 1048576");
+        let text = std::fs::read_to_string(root.join("big/0.txt")).unwrap_or_default();
+        assert!(text.len() == 1024 * 1024 && text.starts_with("big/0.txt line 000000000000\nbig/0.txt line 000000000001\n"), "{}", &text[..60.min(text.len())]);
+        assert!(fill_data(&root, "big/1.txt 1 words").await.starts_with("fill refused"));
         // many files: a thousand a folder, never outside the data, never past its bound
         assert_eq!(fill_files(&root, "many 1001").await, "filled many 1001 files");
         assert_eq!(std::fs::read_to_string(root.join("many/1/1000")).ok().as_deref(), Some("1000\n"));

@@ -562,7 +562,10 @@ fn moves(s: &mut Suite, api: &Api) -> Result<()> {
 
 /// A big move, asked for by `FRAGMENT_E2E_MOVE_FILL_MIB` (MiB of `/data`,
 /// written 256 MiB a message): too slow for every run, and on a node
-/// whose containers' disks hold it.
+/// whose containers' disks hold it. Its files are text (`fill-data …
+/// text`): its sleep's save compresses them to almost nothing, as a store
+/// that holds no object past about 1 GB (celld's, SQLite's blobs) needs,
+/// while the move copies and checks every byte (FPAC compresses nothing).
 const BIG_MOVE: &str = "a computer with saves whose /data holds FRAGMENT_E2E_MOVE_FILL_MIB MiB moves onto a disk at its sleep: its next wake is a disk's, its files there";
 const BIG_MOVE_SLEEP: Duration = Duration::from_secs(60 * 60);
 
@@ -572,7 +575,7 @@ fn big_move(s: &mut Suite, api: &Api) -> Result<()> {
     let mut filled = vec![];
     for i in 0..mib.div_ceil(256) {
         let n = (mib - i * 256).min(256);
-        filled.push(talker.said(s, api, &owner, &format!("fill-data big/{i}.bin {n}"))?);
+        filled.push(talker.said(s, api, &owner, &format!("fill-data big/{i}.txt {n} text"))?);
     }
     let t0 = std::time::Instant::now();
     std::thread::sleep(super::computers::QUEUE_DRAIN);
@@ -580,13 +583,13 @@ fn big_move(s: &mut Suite, api: &Api) -> Result<()> {
     let sleep_ms = t0.elapsed().as_millis();
     let row = moved_state(api, &id);
     let (read, restored) = woke_and_read(s, api, &owner, &id, &talker)?;
-    // its last file there, read whole (bytes, so no text: its every byte's
-    // hash was the move's check)
-    let last = talker.said(s, api, &owner, &format!("read big/{}.bin", mib.div_ceil(256) - 1))?;
+    // its last file there (its every byte's hash was the move's check)
+    let last_file = mib.div_ceil(256) - 1;
+    let last = talker.said(s, api, &owner, &format!("read big/{last_file}.txt"))?;
     let said: Vec<Value> = move_lines_of(s, &id).into_iter().filter(|l| l["move"] != "not now" || l["why"] != "NotOnDisks").collect();
     s.ok(
         BIG_MOVE,
-        filled.iter().all(|f| f.starts_with("filled ")) && slept && row["disk"] == true && read == "read disk/moved.txt: one" && restored["from"] == "disk" && first_line(&last).contains("valid UTF-8"),
+        filled.iter().all(|f| f.starts_with("filled ")) && slept && row["disk"] == true && read == "read disk/moved.txt: one" && restored["from"] == "disk" && first_line(&last).starts_with(&format!("read big/{last_file}.txt: big/{last_file}.txt line 000000000000")),
         json!({ "mib": mib, "sleepMs": sleep_ms, "row": row, "read": read, "restored": restored, "lines": said }),
     );
     let _ = moving_sleep(s, api, &owner, &id);
