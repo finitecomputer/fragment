@@ -55,7 +55,7 @@ use fragment_core::inbox::Answer;
 use fragment_core::manifest::{InboxCheck, InboxDecl};
 use fragment_core::secrets::placeholders;
 use fragment_core::steps::{Fetch, NextStep, Step, StepOutcome, StepResult};
-use fragment_core::{cron::Cron, egress, glob, npub, run_retention};
+use fragment_core::{cron::Cron, egress, glob, npub, permit, run_retention};
 use fragment_proto::ledger::Why;
 use fragment_proto::{
     limits, valid_secret_name, Author, ChannelRecord, ErrorCode, OpKind, Replay, Role, Run, RunList, RunStatus, SetPaused, TriggerDecl, TriggerOn, Via,
@@ -163,7 +163,7 @@ pub(crate) fn permanent(m: impl Into<String>) -> StepFail {
 /// anything else (a bad path, a file too large) is for good.
 fn settle_files(e: CellError) -> StepFail {
     match e.code {
-        ErrorCode::HostFailed | ErrorCode::UpstreamFailed => StepFail::Retry(e.message),
+        ErrorCode::HostFailed | ErrorCode::UpstreamFailed => StepFail::Retry(e.public_message()),
         _ => permanent(e.message),
     }
 }
@@ -938,7 +938,7 @@ impl FragmentCell {
                 let key = format!("{JOB_ID_PREFIX}{}:{index}", run.id);
                 match self.send_push(&key, &who, &payload) {
                     Ok(n) => Ok(json!({ "queued": n })),
-                    Err(e) if e.code == ErrorCode::HostFailed => Err(StepFail::Retry(e.message)),
+                    Err(e) if e.code == ErrorCode::HostFailed => Err(StepFail::Retry(e.public_message())),
                     Err(e) => Err(permanent(e.message)),
                 }
             }
@@ -959,7 +959,7 @@ impl FragmentCell {
             }
             // what the fragment's own page reads, read for its code: who is
             // in it, their names, and who is here
-            Step::Members {} => self.member_list().map(|l| json!(l)).map_err(|e| StepFail::Retry(e.message)),
+            Step::Members {} => self.member_list().map(|l| json!(l)).map_err(|e| StepFail::Retry(e.public_message())),
             Step::Read { fragment, op, input } => self.step_read(run, index, &fragment, &op, input).await,
             Step::People { ids } => {
                 if ids.len() > fragment_core::steps::PEOPLE_MAX {
@@ -967,11 +967,11 @@ impl FragmentCell {
                 }
                 // the fragment's own code shows its members' emails, as its
                 // members see them, and its agents as its page does
-                let emails_of = self.members_among(&ids).map_err(|e| StepFail::Retry(e.message))?;
+                let emails_of = self.members_among(&ids).map_err(|e| StepFail::Retry(e.public_message()))?;
                 match self.people(ids, emails_of).await {
                     Ok(answer) => Ok(json!(answer)),
                     Err(e) if e.code == ErrorCode::InvalidRequest => Err(permanent(e.message)),
-                    Err(e) => Err(StepFail::Retry(e.message)),
+                    Err(e) => Err(StepFail::Retry(e.public_message())),
                 }
             }
             Step::Presence {} => Ok(json!({ "here": self.present() })),
@@ -1005,7 +1005,7 @@ impl FragmentCell {
             // a step's value is a tree (its answers are stored as JSON with the run's)
             Ok(r) => crate::json_text(r.result.get()).map_err(|e| permanent(format!("{op}: its result does not read as JSON: {e}"))),
             Err(e) => match e.code {
-                ErrorCode::HostFailed | ErrorCode::UpstreamFailed => Err(StepFail::Retry(e.message)),
+                ErrorCode::HostFailed | ErrorCode::UpstreamFailed => Err(StepFail::Retry(e.public_message())),
                 _ => Err(permanent(format!("{op}: {}", e.message))),
             },
         }
@@ -1028,11 +1028,11 @@ impl FragmentCell {
         }
         // its hosts and its sealed value read in one statement, so the value
         // opened is the one those hosts were set with
-        let Some(stored) = self.stored_secret(name).map_err(|e| StepFail::Retry(e.message))? else {
+        let Some(stored) = self.stored_secret(name).map_err(|e| StepFail::Retry(e.public_message()))? else {
             return Ok((self.lent(name, url).await?, true));
         };
         fragment_core::secrets::may_fill(&stored.hosts, url, self.cfg.egress_local).map_err(|why| permanent(why.message(name)))?;
-        let secret = self.open_secret(name, &stored.sealed).await.map_err(|e| StepFail::Retry(e.message))?;
+        let secret = self.open_secret(name, &stored.sealed).await.map_err(|e| StepFail::Retry(e.public_message()))?;
         Ok((String::from_utf8(secret).map_err(|_| permanent(format!("secret {name} is not UTF-8 text")))?, false))
     }
 
@@ -1047,7 +1047,7 @@ impl FragmentCell {
     /// lent it while it was its owner's alone to edit is not the new
     /// code's to send): `lends_not`.
     async fn lent(&self, name: &str, url: &url::Url) -> Result<String, StepFail> {
-        let retry = |e: CellError| StepFail::Retry(e.message);
+        let retry = |e: CellError| StepFail::Retry(e.public_message());
         let needs = || permanent(format!("This app needs {name}. Its owner can lend it from their Vault, or an editor can set the app's own."));
         let Some(owner) = self.meta(MetaKey::Owner).map_err(retry)?.filter(|o| npub::is_identity(o)) else {
             return Err(needs());
@@ -1091,7 +1091,7 @@ impl FragmentCell {
     /// answers a query alone (`api_op`'s `reads`). Its `result`; a refusal
     /// fails the step.
     async fn step_read(&self, run: &RunRow, index: u32, fragment: &str, op: &str, input: Value) -> Result<Value, StepFail> {
-        let retry = |e: CellError| StepFail::Retry(e.message);
+        let retry = |e: CellError| StepFail::Retry(e.public_message());
         if !fragment_proto::valid_fragment_name(fragment) || !fragment_proto::valid_op_name(op) {
             return Err(permanent("job.read names a fragment (label--suffix) and one of its queries"));
         }
@@ -1107,7 +1107,7 @@ impl FragmentCell {
         let body = json!({ "id": format!("read:{}:{index}", run.id), "input": input }).to_string();
         let mut resp = routed.ask(&self.env, Method::Post, &format!("/api/reads/{op}"), Some(&body), None).await.map_err(retry)?;
         let status = resp.status_code();
-        let text = resp.text().await.map_err(|e| StepFail::Retry(e.to_string()))?;
+        let text = resp.text().await.map_err(|e| retry(CellError::from(e)))?;
         let answer: Value = crate::json_text(&text).unwrap_or(Value::Null);
         match status {
             200..=299 => Ok(answer["result"].clone()),
@@ -1119,7 +1119,7 @@ impl FragmentCell {
     async fn step_fetch(&self, run: &RunRow, index: u32, f: Fetch) -> Result<Value, StepFail> {
         // a SimpleX connector's call to its own door (cell/door.mjs), never
         // the internet's; any other fragment's fetch of the door's host is refused
-        let blessed = self.blessed().map_err(|e| StepFail::Retry(e.message))?;
+        let blessed = self.blessed().map_err(|e| StepFail::Retry(e.public_message()))?;
         let door = fragment_core::door::door_route(&f.url, blessed.as_deref()).map_err(permanent)?;
         let to_door = door.is_some();
         // a file of its owner's SimpleX app, or for it: between the
@@ -1135,7 +1135,7 @@ impl FragmentCell {
             None => egress::check(&f.url, self.cfg.egress_local, &self.cfg.egress_allow).map_err(permanent)?,
         };
         // a connector bound as a door that is shut sends nothing (doors.rs)
-        if let Some(why) = self.door_shut().map_err(|e| StepFail::Retry(e.message))? {
+        if let Some(why) = self.door_shut().map_err(|e| StepFail::Retry(e.public_message()))? {
             return Err(permanent(why));
         }
         let method = match f.method.to_ascii_uppercase().as_str() {
@@ -1195,7 +1195,7 @@ impl FragmentCell {
         // error page, a debug echo of its headers)
         let redact = |text: String| fragment_core::secrets::redact(text, &filled);
         if !matches!(method, Method::Get | Method::Head) && !f.headers.keys().any(|k| k.eq_ignore_ascii_case(IDEMPOTENCY_HEADER)) {
-            let key = format!("{}-s{index}", self.run_key(run.id).map_err(|e| StepFail::Retry(e.message))?);
+            let key = format!("{}-s{index}", self.run_key(run.id).map_err(|e| StepFail::Retry(e.public_message()))?);
             headers.set(IDEMPOTENCY_HEADER, &key).map_err(|e| permanent(e.to_string()))?;
         }
         headers.set(HOPS_HEADER, &(run.depth + 1).to_string()).map_err(|e| permanent(e.to_string()))?;
@@ -1205,7 +1205,7 @@ impl FragmentCell {
         // runner's or its levers'
         let door = match to_door {
             true => {
-                let retry = |e: CellError| StepFail::Retry(e.message);
+                let retry = |e: CellError| StepFail::Retry(e.public_message());
                 let (name, life) = (self.name().map_err(retry)?, self.must(MetaKey::Npub).map_err(retry)?);
                 let id = fragment_core::door::door_id(&name, &life).ok_or_else(|| permanent(format!("{name} names no door")))?;
                 headers.set(fragment_core::door::CONNECTOR_HEADER, &name).map_err(|e| permanent(e.to_string()))?;
@@ -1218,7 +1218,7 @@ impl FragmentCell {
         let blob = match &f.blob {
             Some(sha) => {
                 let found = match fragment_core::blob::valid_sha(sha) {
-                    true => js::blob_get(&self.env, js::BLOBS, &self.blob_key(sha).map_err(|e| StepFail::Retry(e.message))?, None).await.map_err(|e| StepFail::Retry(e.message))?,
+                    true => js::blob_get(&self.env, js::BLOBS, &self.blob_key(sha).map_err(|e| StepFail::Retry(e.public_message()))?, None).await.map_err(|e| StepFail::Retry(e.public_message()))?,
                     false => None,
                 };
                 let found = found.ok_or_else(|| permanent(format!("{} is none of its blobs", sha.chars().take(64).collect::<String>())))?;
@@ -1250,7 +1250,7 @@ impl FragmentCell {
         // a lent key goes only while its link does not open it, decided in
         // the turn it is sent: its owner's Vault was asked meanwhile
         if lent {
-            if let Some(why) = self.lends_not().map_err(|e| StepFail::Retry(e.message))? {
+            if let Some(why) = self.lends_not().map_err(|e| StepFail::Retry(e.public_message()))? {
                 return Err(permanent(why));
             }
         }
@@ -1328,7 +1328,7 @@ impl FragmentCell {
     /// retried step appends nothing twice, and starts what its record's
     /// triggers did not start before.
     async fn step_publish(&self, run: &RunRow, index: u32, channel: &str, kind: &str, body: Value) -> Result<Value, StepFail> {
-        let retry = |e: CellError| StepFail::Retry(e.message);
+        let retry = |e: CellError| StepFail::Retry(e.public_message());
         // the one check a mutation's records meet too, on its channel's
         // declaration alone
         let decl = self.declared_channel(channel).map_err(retry)?;
@@ -1465,8 +1465,11 @@ impl FragmentCell {
 
     /// A woke trigger (`{"woke": true, "run": op}`, FIN-372) starts its run
     /// at most once per activation of this object, for the first request
-    /// of it that a person or an agent made: one the router signed for
-    /// them, or a page's whose credential resolves to one. Never for an
+    /// of it that a person or an agent made whom the fragment answers (a
+    /// member, or anyone on a public fragment: `permit::wakes`): one the
+    /// router signed for them, or a page's whose credential resolves to
+    /// one. A stranger's request to a members-only fragment, refused by
+    /// its route, starts nothing (FIN-660). Never for an
     /// alarm (it makes no request), the platform's own routes (answered
     /// before the router's), or an anonymous visitor (a share link's
     /// reader, or the card's browser, which opens the page as one), so a
@@ -1489,7 +1492,12 @@ impl FragmentCell {
     }
 
     async fn woke_run(&self, caller: &Caller, name: &str) {
-        let someone = self.identified(caller, name).await.is_ok_and(|c| c.signed.is_some());
+        // someone signed whom the fragment answers: a request its route
+        // refuses starts nothing (`permit::wakes`, FIN-660)
+        let someone = match self.identified(caller, name).await {
+            Ok(c) => c.signed.is_some() && self.facts().and_then(|f| Ok(permit::wakes(f.visibility, self.standing(&c, false)?))).unwrap_or(false),
+            Err(_) => false,
+        };
         // two first requests at once: the first to get here starts it
         if !someone || self.woke.replace(true) {
             return;

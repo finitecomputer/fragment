@@ -45,9 +45,17 @@ Add **What a fix must keep:**, **Out of scope:**, **Open question:** or
 **Where the work is:** (links, not plans) only when there is something to
 say. One problem per ticket: a second one gets its own.
 
-Any ticket can be built, but Paul merges no PR until he has commented on
-its root problem statement. His comment protects The Fragment Way, often
-as "yes, solve this, but don't do X, and line it up with One Right Way".
+Write the problem statement first, as a Linear ticket. A draft PR may
+come with it before Paul has said anything, and that is welcome: once he
+approves the problem, a ready PR can land fast. Paul's approval blesses
+the problem to move forward. It is his comment on the ticket in Linear,
+or his word to the coordinating session, which records it on the ticket.
+Once a problem is approved, its PRs may leave draft. Until then they stay
+drafts, and nothing merges. Merging still takes Paul's word on the
+evidence ("How work lands").
+
+His approval protects The Fragment Way, often as "yes, solve this, but
+don't do X, and line it up with One Right Way".
 He looks for:
 
 - pieces built one at a time that should be one abstraction;

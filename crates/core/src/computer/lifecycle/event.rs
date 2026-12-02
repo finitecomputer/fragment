@@ -92,6 +92,14 @@ pub enum Event {
     /// screen backs off to silence when no one touches it), and a computer
     /// under it sleeps as under no tab (Paul, 2026-11-18).
     TabUsed,
+    /// Its guest worked where no socket of its says so: a move's import
+    /// read its stage, which the platform copies from (docs/migrations.md,
+    /// "Kept awake while it imports"), a minute apart at most. Awake, it is
+    /// held `IDLE_MS`, as a port tab's use holds it; in any other phase it
+    /// is nothing: it starts no computer, and cancels no sleep (one heard
+    /// after its container went, or as its owner put it to sleep, is none
+    /// of a running life's).
+    Worked,
     /// The DO touched the hold of start `generation` and waited: whether
     /// the guest answered `held` in time.
     Held { generation: u64, held: bool },

@@ -459,6 +459,48 @@ fn always_on_never_sleeps_nor_meters() {
     }
 }
 
+/// Goal (FIN-868): a move's import reading its stage after its agent's
+/// turn ended (its copy runs on the platform, so nothing else says so)
+/// holds its computer as a port tab's use does: awake, `IDLE_MS` from each
+/// read; once the reads stop, it sleeps as before. Invalid: a read heard
+/// as its owner put it to sleep, or once asleep, starts nothing and
+/// cancels nothing (Codex: a wake there would boot it again). Method: the
+/// reads, then the alarms as the DO fires them.
+#[test]
+fn an_imports_reads_hold_it_awake_while_it_runs() {
+    const MIN: i64 = 60_000;
+    let mut l = Lifecycle::new();
+    let g = started(&mut l, T);
+    l.apply(Event::Opened { socket: Socket::Keepalive }, T + 4_000);
+    l.apply(Event::Closed { socket: Socket::Keepalive }, T + MIN);
+    // the copy reads on, a minute apart: held past its idle wait
+    let mut at = T + 2 * MIN;
+    while at <= T + 3 * 60 * MIN {
+        let (_, slept) = run_alarms(&mut l, at - 1);
+        assert_eq!(slept, None, "held while it reads (at {})", at - T);
+        assert!(l.apply(Event::Worked, at).actions.is_empty());
+        at += MIN;
+    }
+    // the reads stop: asleep IDLE_MS after the last
+    let last = at - MIN;
+    let (_, slept) = run_alarms(&mut l, last + IDLE_MS + MIN);
+    assert_eq!(slept, Some(last + IDLE_MS), "asleep once its reads stopped");
+    // a read heard as it goes to sleep, or asleep, holds and starts nothing
+    let held = l.held_until_ms();
+    let s = l.apply(Event::Worked, last + IDLE_MS + 1_000);
+    assert!(s.actions.is_empty() && l.held_until_ms() == held && matches!(l.phase, Phase::Sleeping { .. }), "{s:?}");
+    l.apply(Event::Asleep { generation: g }, last + IDLE_MS + 6_000);
+    let s = l.apply(Event::Worked, last + IDLE_MS + 7_000);
+    assert!(s.actions.is_empty() && l.phase == Phase::ASLEEP && !l.wanted(last + IDLE_MS + 8_000), "asleep, a read starts nothing: {s:?}");
+    // its owner's sleep: a read then cancels nothing, and owes no start
+    let mut l = Lifecycle::new();
+    let g = started(&mut l, T);
+    l.apply(Event::Sleep, T + MIN);
+    l.apply(Event::Worked, T + MIN + 1_000);
+    let s = l.apply(Event::Asleep { generation: g }, T + MIN + 6_000);
+    assert!(!s.actions.iter().any(|a| matches!(a, Action::Start { .. })) && l.phase == Phase::ASLEEP, "its owner's sleep stands: {s:?}");
+}
+
 /// Goal: the state survives a restart of its Durable Object (it is kept
 /// whole as JSON) and answers the same after.
 #[test]
@@ -1255,6 +1297,58 @@ fn a_disk_is_never_saved_and_its_sleep_is_its_stop() {
     assert!(stored.get("disk").is_none(), "no disk writes no mark");
     let read: Lifecycle = serde_json::from_value(stored).unwrap();
     assert!(!read.disk());
+}
+
+/// Goal (FIN-851): a computer with saves moves onto a disk at the stop of
+/// a sleep whose save worked, never before; that life ends saved as any
+/// sleep's does, and its next life's sleep is a disk's (its hold, then its
+/// stop: no save). An operator's choice of an old save takes it back off
+/// its disk, only while no start runs. Stored and read back, the mark is
+/// kept.
+#[test]
+fn a_computer_moves_onto_a_disk_at_a_saved_stop() {
+    let mut l = Lifecycle::new();
+    let g = started(&mut l, T);
+    let (_, slept) = run_alarms(&mut l, T + 2 * IDLE_MS);
+    let slept = slept.expect("it sleeps once idle");
+    let (_, _, seq) = save_asked(&l.apply(Event::Held { generation: g, held: true }, slept + 500));
+    let s = l.apply(Event::Saved { generation: g, seq }, slept + 2_000);
+    assert_eq!(s.actions, vec![Action::Stop { generation: g, saved: true }]);
+    l.moved_onto_disk(g);
+    assert!(l.disk());
+    let ended = l.apply(Event::Asleep { generation: g }, slept + 60_000).ended.expect("its life ends");
+    assert_eq!((ended.by, ended.saved), (LifeEnd::Sleep, true), "its sleep saved it");
+    let mut l: Lifecycle = serde_json::from_value(serde_json::to_value(&l).unwrap()).unwrap();
+    assert!(l.disk(), "stored, read back: on its disk");
+    let woke = slept + 3_600_000;
+    let g2 = started(&mut l, woke);
+    let (saves, slept) = run_alarms(&mut l, woke + 2 * IDLE_MS);
+    assert!(saves.is_empty(), "a disk is never saved: {saves:?}");
+    let slept = slept.expect("it sleeps once idle");
+    let s = l.apply(Event::Held { generation: g2, held: true }, slept + 500);
+    assert_eq!(s.actions, vec![Action::Stop { generation: g2, saved: true }], "a disk's sleep: its hold, then its stop");
+    l.apply(Event::Asleep { generation: g2 }, slept + 2_000);
+    l.left_disk();
+    assert!(!l.disk(), "an operator's old save takes it off its disk");
+}
+
+/// Goal: a move is only ever at a stop whose save worked.
+#[test]
+#[should_panic(expected = "a computer moves at the stop of a sleep whose save worked")]
+fn a_computer_never_moves_awake() {
+    let mut l = Lifecycle::new();
+    let g = started(&mut l, T);
+    l.moved_onto_disk(g);
+}
+
+/// Goal: a computer leaves its disk only while no start runs.
+#[test]
+#[should_panic(expected = "a computer leaves its disk while no start runs")]
+fn a_computer_never_leaves_its_disk_running() {
+    let mut l = Lifecycle::new();
+    l.set_disk();
+    started(&mut l, T);
+    l.left_disk();
 }
 
 /// Goal: a disk is saved for its owner's export alone, once, awake under

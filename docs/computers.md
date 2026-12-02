@@ -52,7 +52,9 @@ an image may rely on this:
   A port tab merely open holds nothing (Paul, 2026-11-18: "an open tab,
   without any action touching the agent, should not keep the agent awake
   indefinitely"). An always-on seat's computer never sleeps (decision 25;
-  docs/billing.md).
+  docs/billing.md). A move's import reading its stage holds it awake, as
+  a port tab's use does, a minute apart at most (docs/migrations.md,
+  "Kept awake while it imports").
 - **It is saved** when its work ends (its last keepalive or its last
   port tab closes, and 30 s pass with no keepalive opened again), every
   15 minutes while a keepalive stays open or a port tab is in use
@@ -443,7 +445,13 @@ its owner's Vault: beside the container's start when the start holds its
 guest until it lets it go (a restore's gate; a snapshot's hold, when its
 save was held), and caught before that; before the start when its guest
 runs at once (a fresh start, or a snapshot whose sleep's hold failed), so
-no guest runs with one uncaught. HTTPS to an intercepted host is
+no guest runs with one uncaught. A container takes 128 intercept
+entries, and one past them fails its start: a host costs 2 on each scheme
+it is caught on (IPv4 and IPv6), the platform's own on HTTP alone, each
+catalog and Vault host on HTTP and HTTPS. So a deployment's catalog is
+held to the room the platform's hosts and a person's Vault (8 hosts,
+kept for it; FIN-812 holds a Vault to them) leave, 21 hosts: its config's check refuses one past it, naming how many
+it catches (`fragment_core::computer::egress`). HTTPS to an intercepted host is
 signed by Cloudflare's containers CA, which the runtime puts at
 `/etc/cloudflare/certs/cloudflare-containers-ca.crt`: an image trusts it
 wherever its tools read trust (our Hermes image: the system bundle,
@@ -533,11 +541,11 @@ the DO removes them from one started from a snapshot.
 A computer made while its image is one its deployment puts on disks
 (`computers.disks`, `FRAGMENT_COMPUTER_DISKS`; preview's setting,
 production's off) is on a disk for good: its `/data` is ext4 on a lazy
-block device, FPAC (github.com/finitecomputer/fpac, at the v0.1.0 our
+block device, FPAC (github.com/finitecomputer/fpac, at the v0.1.2 our
 images pin by its SHA-256), whose bytes are objects in the platform's
-bucket under `disks/<its id's hex>/`. Only new computers: one with saves
-never goes on a disk. Its pin refuses an image the deployment does not
-put on disks.
+bucket under `disks/<its id's hex>/`. A computer with saves moves onto
+one at a sleep (below, "A move onto a disk"). Its pin refuses an image
+the deployment does not put on disks.
 
 - **What it keeps.** Its Computer DO keeps the disk's head (Computer
   step 10, `disk`): the newest checkpoint its daemon posted, whether that
@@ -602,8 +610,10 @@ put on disks.
   every minute, until the flush lands and it exits, or what it keeps
   passes from that signal: the unsaved bound its start told its guest
   (`fpac::flush_kept_ms`: never under its exit wait, at most five
-  hours). Its boot waits longer still (`FRAGMENT_DISK_FLUSH_MS`), so the
-  platform's destroy, not the guest, ends one that never lands; a destroy
+  hours). Its boot waits longer still (`FRAGMENT_DISK_FLUSH_MS`), and its
+  daemon asks its storage again until it answers (FPAC v0.1.1: its final
+  checkpoint's map page loads too), so the platform's destroy, not the
+  guest, ends one that never lands; a destroy
   that fails keeps the stop on while its guest's own wait lasts, then its
   life ends and the next start waits for that container to go, as any
   start after a failed destroy does. That one, or any final
@@ -641,6 +651,70 @@ put on disks.
   flight; two minutes is past what it takes in practice). Each of the
   wipe's calls waits that out within its own time, so an operator's
   `fragment operator wipe --yes` goes on through it.
+
+### A move onto a disk
+
+A computer with saves whose image its deployment puts on disks (preview's
+setting; production's is empty, so no computer there moves) moves onto a
+disk at a sleep (FIN-851). Before the switch its saves are its only
+authority; after it, its disk is, as a computer made on one.
+
+- **When.** At the stop of a sleep whose save worked (an idle sleep, its
+  owner's, a Restart's, an image update's), while its container still
+  runs, before any snapshot. Not while less than `moving::MOVE_MIN_MS`
+  (3 minutes) of its sleep's time is left, nor with an image that has no
+  `/usr/local/bin/computer-move`, nor once three tries failed; none of
+  those spends a try. Each wait says why on its line (`"move": "not
+  now"`).
+- **The copy** (`computer-move copy`, `fragment_bridge::moving`): its
+  route armed for a new disk under its own prefix (that life's epoch, no
+  head), a second FPAC daemon mounts it beside `/data` with its own state
+  and cache, and `/data` is copied onto it: everything but what the hold's
+  answer left out of the save, read as the save reads it (`/data`'s record
+  leaves out every pattern; its work's, only those under `/work/`), each
+  file hashed as it is read, its owner, mode and times kept. An entry gone
+  as the copy reaches it (deleted, or moved to a path it had passed) makes
+  the copy wait for a later sleep, no try spent; a `/data` holding
+  `lost+found`, or another filesystem under it, fails the move rather
+  than leaving a hole.
+  Our Hermes image puts its hold's database copies where a restore's check
+  puts them back, their live files and sidecars never copied, so the disk
+  starts as a restore of that save would; while a database that check
+  reads has no copy this hold (kept live, locked by its owner), the copy
+  waits for a later sleep, no try spent. Its daemon's final flush ships it
+  all and posts a clean head, which the DO keeps apart from any disk row
+  (`move_head`).
+- **The check** (`computer-move check`): its route armed again, handed
+  that head, as the life after it; FPAC's read-only mount (v0.1.2), its
+  own cache, so every byte comes from storage, reads every file back
+  against the copy's manifest: every entry, its kind, size, mode, owner,
+  times and SHA-256 (a link: its target). Anything else fails the move.
+- **The switch** is one transaction: its disk's row with that head, come
+  up (a disk with someone's files, never started over), its lifecycle a
+  disk's, its saves set aside from then (kept apart from the rotation its
+  exports' saves make on its disk; the newest six), its move's state gone; refused if a pin as it
+  moved named an image that mounts no disk. The stop goes on, no
+  snapshot; its next start mounts the disk.
+- **A failed move** (a step's error or time, a head not clean, the check's
+  difference, its isolate gone as it ran: the next look at its stop finds
+  it) spends a try and changes nothing of its saves; its stop goes on as
+  a saves computer's. What the try put under its prefix is deleted at the
+  next try, before anything is put again, and by a wipe. Each line says
+  why (`"move": "failed"`), and the third says its tries are spent.
+- **Its saves** stay a week after it moved (`moving::SAVES_KEPT_MS`), then
+  go at a sleep, their records deleted. In that week an operator's start
+  from one of them takes it back off its disk, in one transaction with
+  the choice (one refused changes nothing): its next wake restores that
+  save, it never moves again by itself, and what its disk holds stays in
+  the bucket until its wipe. A start from any other save, on a disk, is
+  refused: no start would restore it.
+- **What it keeps** is meta its releases before ignore, never a row of
+  `disk` before the switch (`moving.rs`): the start whose stop runs a move,
+  its disk's head, its tries, that a try may have left objects, and when
+  it moved.
+- **What an image does.** It carries `/usr/local/bin/computer-move`, with
+  `copy` and `check --ms <bound>`, each printing one JSON line and exiting
+  0 only when it did all it says; the steps run as root.
 
 ### Saves and what a wake restores
 
@@ -1083,8 +1157,8 @@ The deployment's `connectors` (`FRAGMENT_CONNECTORS`;
 and the exact endpoints a computer's relay carries for each: `[{id,
 relayTargets: [{host, port}]}]`, each an exact public DNS name on a
 nonzero port. Absent, the cell's default: `simplex`, with `relay::HOSTS`
-on 443, and `telegram` (a hosted connector, templates/telegram: no
-relay). `[]` is the kill switch: no door is linked, redeemed or checked,
+on 443, `telegram` (a hosted connector, templates/telegram: no
+relay) and `slack` (another, templates/slack). `[]` is the kill switch: no door is linked, redeemed or checked,
 and no relay opens; an owner may still unlink. A computer's relay offer
 and admission read the same policy, for the connectors its agents are
 allowed; the relay's bounds stay the computer's.
@@ -1172,8 +1246,10 @@ any SDK or CLI works unmodified, with no header of ours. The real
 credential is added only at the computer's egress, and only toward the
 provider's own hosts.
 
-- **The catalog** is the deployment's `providers` (`FRAGMENT_PROVIDERS`;
-  `fragment_core::catalog`): each row a provider, its kind (a
+- **The catalog** is the deployment's `providers` (`FRAGMENT_PROVIDERS`,
+  then `FRAGMENT_PROVIDERS_2` and on: each Worker variable a list of whole
+  rows within Cloudflare's 5 KB a variable; `fragment_core::catalog`):
+  each row a provider, its kind (a
   `connection` through WorkOS Pipes, as the person; an `operator` key,
   metered to the agent's owner at its row's `price`, else the price
   book's; or an `own` key the person gives), its
@@ -1652,8 +1728,10 @@ gates it.
 
 ## Billing
 
-Awake time, operator keys' calls and model calls are metered to the
-computer's owner, and its saves are not (docs/ledger.md, "Who pays").
+Awake time, operator keys' calls, model calls, and what it keeps in the
+platform's bucket (its saves and its disk, counted daily) are metered to
+the computer's owner (docs/ledger.md, "Who pays" and "A computer's
+storage").
 Awake time is time the computer was shown up: from its start's `Ready`
 (or, for a start put to sleep before it, that sleep), in the intervals
 the DO hears, each alarm's at least every five minutes and each step of

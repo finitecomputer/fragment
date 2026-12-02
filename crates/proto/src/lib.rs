@@ -144,6 +144,11 @@ pub mod limits {
     /// (the agent never ended it there): its mandate's day and as long
     /// again, then it is forgotten.
     pub const TURN_HELD_MS: i64 = 2 * MANDATE_LIFE_MS;
+    /// How long an ask holds its agent before the agent claims it (Paul,
+    /// 2026-11-27: ten minutes, FIN-825): past it the ask lets go, whatever
+    /// its bridge did with the words, and the agent's claim of it, later,
+    /// opens it again.
+    pub const ASK_UNCLAIMED_MS: i64 = 10 * 60 * 1000;
     /// How long a turn holds from its ask, at the least, however soon its
     /// agent says it ended (cell `opened.rs`): an agent that ends someone
     /// else's turn early is held to it that long. None for now; its length
@@ -835,10 +840,13 @@ pub enum Reason {
     /// A trial is for a seat of one: while the org's subscription is a
     /// trial, it takes no further paid seat (offered, given or accepted).
     TrialSeatOfOne,
+    /// The org pays by invoice, and its prepaid seats are all held or
+    /// offered: an operator raises them.
+    PrepaidSeatsTaken,
 }
 
 impl Reason {
-    pub const ALL: [Reason; 28] = [
+    pub const ALL: [Reason; 29] = [
         Reason::TrialUnknown,
         Reason::TrialEnded,
         Reason::TrialUsed,
@@ -867,6 +875,7 @@ impl Reason {
         Reason::PrivateWhileReaching,
         Reason::UnshareFirst,
         Reason::TrialSeatOfOne,
+        Reason::PrepaidSeatsTaken,
     ];
 
     /// Its name on the wire.
@@ -900,6 +909,7 @@ impl Reason {
             Reason::PrivateWhileReaching => "private_while_reaching",
             Reason::UnshareFirst => "unshare_first",
             Reason::TrialSeatOfOne => "trial_seat_of_one",
+            Reason::PrepaidSeatsTaken => "prepaid_seats_taken",
         }
     }
 
@@ -1068,7 +1078,7 @@ impl Visibility {
     /// keys: FIN-352); anything else anyone with its share link (decision 48).
     pub fn made_from(template: Option<&str>) -> Visibility {
         match template {
-            Some("chat" | "agent" | "sessions" | "telegram" | "simplex") => Visibility::Members,
+            Some("chat" | "agent" | "sessions" | "telegram" | "simplex" | "slack") => Visibility::Members,
             _ => Visibility::Link,
         }
     }
@@ -3193,7 +3203,7 @@ mod tests {
         }
         assert!(!old.reach && value(&Sharing { reach: false, ..private }).get("reach").is_none());
         // a chat and an agent are made members only; the rest by link
-        assert_eq!([Some("chat"), Some("agent"), Some("sessions"), Some("telegram"), Some("simplex")].map(Visibility::made_from), [Visibility::Members; 5]);
+        assert_eq!([Some("chat"), Some("agent"), Some("sessions"), Some("telegram"), Some("simplex"), Some("slack")].map(Visibility::made_from), [Visibility::Members; 6]);
         assert_eq!([None, Some("todo"), Some("brain"), Some("blank"), Some("skills")].map(Visibility::made_from), [Visibility::Link; 5]);
         // a share is the person's and their agents' (Paul, 2026-10-13): no
         // field says otherwise, and one that tries is refused
@@ -3325,6 +3335,7 @@ mod tests {
             (PrivateWhileReaching, "private_while_reaching"),
             (UnshareFirst, "unshare_first"),
             (TrialSeatOfOne, "trial_seat_of_one"),
+            (PrepaidSeatsTaken, "prepaid_seats_taken"),
         ];
         assert_eq!(all.len(), Reason::ALL.len(), "every reason is named here");
         for (reason, wire) in all {

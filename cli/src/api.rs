@@ -468,6 +468,11 @@ impl Client {
         let timeout = timeout_for(body.len() as u64);
         self.send("POST", path, Bytes::from(body), Replay::ById, Signed::Body, timeout, None)
     }
+    /// `post_json_by_id` for a call the server may take up to `timeout` to
+    /// answer (a wipe's: `fragment_core::wipe::CALL_ANSWER_MS`).
+    pub fn post_json_by_id_within(&self, path: &str, v: &impl serde::Serialize, timeout: Duration) -> Result<Resp> {
+        self.send("POST", path, Bytes::from(serde_json::to_vec(v)?), Replay::ById, Signed::Body, timeout, None)
+    }
     pub fn put_json(&self, path: &str, v: &impl serde::Serialize) -> Result<Resp> {
         self.request("PUT", path, Some(serde_json::to_vec(v)?))
     }

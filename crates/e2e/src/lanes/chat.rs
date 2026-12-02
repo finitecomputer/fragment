@@ -371,8 +371,9 @@ fn mic_in_frame(s: &mut Suite, api: &Api, chrome: &mut Browser, owner: &Keys, ch
         s.ok("in the shell's frame, the chat's mic asks its person in the shell, and once they allow it, records at once", false, json!({ "framed": false, "allow": allow }));
         return chrome.close(shell);
     }
-    let origin_allow = json!(format!("clipboard-write; microphone {}", api.site_origin(chat)));
-    let unlent_allow = json!("clipboard-write");
+    let origin_allow = json!(format!("clipboard-write {o}; microphone {o}", o = api.site_origin(chat)));
+    // its clipboard lent at its own origin, the page it lands on (FIN-508)
+    let unlent_allow = json!(format!("clipboard-write {}", api.site_origin(chat)));
     // its origin is the shell page's to know (its `fragment-origin` meta):
     // the frame names it in its policy and navigates, no status read first
     let asked: Vec<String> = chrome
@@ -450,12 +451,13 @@ fn mic_in_frame(s: &mut Suite, api: &Api, chrome: &mut Browser, owner: &Keys, ch
     let offered = chrome.until(&shell, &format!("!!{item}"), wait);
     let says = chrome.eval(&shell, &format!("{item}?.textContent.trim() ?? null"))?;
     shell_shots(chrome, &shell, shots, "mic-off-item", (1280, 860))?;
-    // the shots' widths close a menu: open again
-    chrome.eval(&shell, &format!("({item} || {more}?.click(), true)"))?;
-    chrome.until(&shell, &format!("!!{item}"), wait);
-    chrome.eval(&shell, &format!("({item}?.click(), true)"))?;
+    // its item pressed in the same turn its menu is (re)opened: the shell
+    // closes a menu on resize or blur, and the shots' viewport change
+    // delivers its resize late, so a press in a later turn could find the
+    // menu gone and do nothing (#1580's CI, twice)
+    let pressed = chrome.eval(&shell, &format!("(() => {{ let i = {item}; if (!i || i.closest('[inert]')) {{ {more}?.click(); i = {item}; }} i?.click(); return !!i; }})()"))? == json!(true);
     let neither = s.eventually(wait, || lent(chat) == Some(false) && lent(&other) == Some(false));
-    let unlent = chrome.until(&shell, &format!("document.querySelector({frame_of})?.allow === 'clipboard-write'"), wait);
+    let unlent = chrome.until(&shell, &format!("document.querySelector({frame_of})?.allow === {}", unlent_allow), wait);
     let ready_again = unlent && s.eventually(wait, || chrome.eval_in_frame(&shell, chat, ready).ok() == Some(Value::Bool(true)));
     press_mic(chrome)?;
     let asks_again = chrome.until(&shell, &asking, wait);
@@ -463,8 +465,8 @@ fn mic_in_frame(s: &mut Suite, api: &Api, chrome: &mut Browser, owner: &Keys, ch
     let shut = chrome.until(&shell, &format!("!{dialog}.open"), wait);
     s.ok(
         "the chat's ⋯ in the sidebar offers Turn off microphone (all chats) while lent, which takes the one yes back from both and makes the frame again, naming none; its next press asks again",
-        offered && says.as_str().is_some_and(|t| t.ends_with("Turn off microphone (all chats)")) && neither && unlent && ready_again && asks_again && shut,
-        json!({ "offered": offered, "says": says, "neither": neither, "unlent": unlent, "asks again": asks_again }),
+        offered && pressed && says.as_str().is_some_and(|t| t.ends_with("Turn off microphone (all chats)")) && neither && unlent && ready_again && asks_again && shut,
+        json!({ "offered": offered, "pressed": pressed, "says": says, "neither": neither, "unlent": unlent, "asks again": asks_again }),
     );
     chrome.close(shell)?;
     Ok(())
