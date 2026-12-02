@@ -242,6 +242,11 @@ way T3 Code's secret prompt does: the agent never sees what they give.
   own person's Vault, and their agents may see everything they have
   (decision 44), never a value. The person changes or removes a secret with `fragment vault
   set|list|rm`.
+- **It grants the agent that asked, as it asked**: an answer gives the
+  asking agent the life it asked as (its identity then), and every other
+  agent and app the secret grants keeps its own life (FIN-678), so an
+  Allow never renews a grant to a fragment made again since. An agent made
+  again since it asked is another: its ask ends (409) and grants nothing.
 - **It ends**: saved, declined, or after ten minutes unanswered (or asked
   again by the same agent for the same name). At most 8 wait on a person,
   and their Vault keeps at most 64, ended ones an hour.

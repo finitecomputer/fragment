@@ -1549,6 +1549,7 @@ pub(super) const VAULT_ASK_CHECKS: &[&str] = &[
     "`fragment vault ask --no-wait` returns immediately with a deep link URL and `fragment vault wait <id>` receives the stand-in once answered",
     "an ask that would take its person's Vault past 8 hosts is refused as the agent asks, in the cap's words, and no card is drawn: no one is asked to paste what Save would refuse",
     "an ask for a new secret in a Vault that keeps 64 already is refused as the agent asks, in the Vault's words, and no card is drawn",
+    "an Allow adds the asking agent and keeps every other grant on the life it was given: an app lent the secret, deleted and made again under its name before the Allow, stays the first life's, never the new one's (FIN-678)",
 ];
 
 /// The person's waiting card for `name` (a `vault_ask` notice), once
@@ -1668,6 +1669,14 @@ pub(super) fn vault_ask_checks(
     let list = api.signed(w.owner, "GET", "/api/vault", None)?;
     s.ok(VAULT_ASK_CHECKS[6], d.status == 200 && d.body["state"] == "declined" && reply == "vault-asked declined none" && !list.text.contains("e2e-declined"), json!({ "decline": d.body, "reply": reply, "vault": list.body }));
 
+    // an app lent the secret, then deleted and made again under its name
+    // before the Allow below: the Allow keeps its grant on the first life
+    let again_app = s.named(api, w.owner, "allowkeep")?;
+    let first_app = s.create(api, w.owner, &again_app)?;
+    let lent_first = api.signed(w.owner, "PUT", &format!("/api/vault/{name}/apps/{again_app}"), Some(&json!({ "key": "KEEP_KEY" })))?;
+    let app_gone = api.signed(w.owner, "DELETE", &format!("/api/f/{again_app}"), None)?;
+    let remade_app = s.create(api, w.owner, &again_app)?;
+
     // Existing secret: Allow card widens hosts while keeping the sealed value and lent apps untouched;
     // lending an app while the card is open bumps revision so a stale Allow is refused (409)
     let before_list = api.signed(w.owner, "GET", "/api/vault", None)?;
@@ -1712,11 +1721,22 @@ pub(super) fn vault_ask_checks(
             && reply == format!("vault-asked saved {stand_in}")
             && kept["setAt"].as_i64() == set_at_before
             && kept["hosts"] == json!([host, host2])
-            && kept["apps"] == json!([{ "app": lent_app, "key": "BOT_TOKEN" }])
+            && kept["apps"].as_array().is_some_and(|a| a.contains(&json!({ "app": lent_app, "key": "BOT_TOKEN" })))
             && r2.starts_with("fetched 200")
             && seen2["host"] == host2
             && seen2["auth"]["authorization"] == format!("Bearer {value}"),
         json!({ "card": card, "lent": lent.status, "stale_after_lend": stale_after_lend.status, "overwrite": overwrite.status, "stale": stale.status, "allowed": allowed.body, "reply": reply, "kept": kept, "r2": r2, "seen2": seen2 }),
+    );
+    s.ok(
+        VAULT_ASK_CHECKS[14],
+        lent_first.status == 200
+            && lent_first.body["lives"]["apps"][&again_app] == first_app["npub"]
+            && app_gone.status == 200
+            && remade_app["npub"] != first_app["npub"]
+            && allowed.status == 200
+            && kept["lives"]["apps"][&again_app] == first_app["npub"]
+            && kept["lives"]["agents"][w.agent] == w.identity,
+        json!({ "lent": lent_first.body, "gone": app_gone.status, "first": first_app["npub"], "remade": remade_app["npub"], "kept": kept }),
     );
 
     // Non-blocking two-step flow (`--no-wait` + `wait`) for Telegram/SimpleX bridges

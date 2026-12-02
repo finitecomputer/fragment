@@ -401,9 +401,10 @@ pub(crate) async fn route(env: &Env, signed: &Signed, method: Method, rest: &[&s
 
 /// What an ask carries into its person's Vault: the agent fragment that
 /// asked, what its card calls it (its title, else its label), its
-/// picture, and the ask. A tuple on the wire.
+/// picture, the ask, and the life it asked as (its identity: what an
+/// answer grants, FIN-678). A tuple on the wire.
 #[derive(Serialize, Deserialize)]
-struct Asked(String, String, Option<String>, AskSecret);
+struct Asked(String, String, Option<String>, AskSecret, String);
 
 /// An ask's id: 32 lower-case hex, refused (404) before any route is
 /// built from it.
@@ -452,7 +453,8 @@ async fn asks(env: &Env, signed: &Signed, method: Method, rest: &[&str], body: &
         (Method::Post, []) => {
             let (owner, fragment, title, picture) = asker(env, signed, true).await?;
             let ask: AskSecret = crate::json_body(body)?;
-            let body = serde_json::to_string(&Asked(fragment, title, picture, ask)).map_err(|e| CellError::host(e.to_string()))?;
+            // its life too, its identity as it asks: what an answer grants (FIN-678)
+            let body = serde_json::to_string(&Asked(fragment, title, picture, ask, signed.identity.id.clone())).map_err(|e| CellError::host(e.to_string()))?;
             let made = crate::routed::object_answer(env, "VAULT", &owner, "vault/ask", body).await?;
             tell(env, &owner).await;
             made
@@ -580,10 +582,10 @@ impl VaultCell {
         }
         self.schema.ready()?;
         let answer = match path.trim_start_matches('/').split('/').collect::<Vec<_>>()[..] {
-            ["vault", "put", name] => self.put(name, &crate::json_body(&req.bytes().await?)?, None, None).await?,
+            ["vault", "put", name] => self.put(name, &crate::json_body(&req.bytes().await?)?, None, None, None).await?,
             ["vault", "handoff", name] => {
                 let HandOff(receipt, put) = crate::json_body(&req.bytes().await?)?;
-                self.put(name, &put, Some(&receipt), None).await?
+                self.put(name, &put, Some(&receipt), None, None).await?
             }
             ["vault", "list"] => self.list()?,
             ["vault", "delete", name] => self.delete(name)?,
@@ -623,7 +625,7 @@ impl VaultCell {
     /// turn (two writes with no wait between, which the object commits
     /// together); again, it puts nothing and answers `{}`. Nor does it take
     /// the name of a secret bound to other agents.
-    async fn put(&self, name: &str, put: &PutSecret, receipt: Option<&str>, still: Option<&dyn Fn() -> CellResult<()>>) -> CellResult<String> {
+    async fn put(&self, name: &str, put: &PutSecret, receipt: Option<&str>, still: Option<&dyn Fn() -> CellResult<()>>, given: Option<Lives>) -> CellResult<String> {
         let wiped = || CellError::new(ErrorCode::Forbidden, "this person was wiped: their vault keeps nothing");
         if self.wiped.get() {
             return Err(wiped());
@@ -636,7 +638,7 @@ impl VaultCell {
             if receipt.is_some() {
                 return Err(CellError::invalid("a hand-off carries its value"));
             }
-            return self.place(name, put, still).await;
+            return self.place(name, put, still, given).await;
         };
         // with a value, what is held is not read by the rules
         let checked = rules::check(name, put, None, &self.cfg.providers, self.cfg.egress_local).map_err(|e| CellError::invalid(e.to_string()))?;
@@ -646,7 +648,10 @@ impl VaultCell {
         // the lives it grants, and its seal, first (each may yield): the
         // checks and the write below share one turn, and a wipe that ended
         // meanwhile stops it
-        let lives = self.lives_for(&checked).await?;
+        let lives = match given {
+            Some(lives) => lives,
+            None => self.lives_for(&checked).await?,
+        };
         let sealed = crate::keys::seal(&self.env, &self.scope(), value.as_bytes()).await?;
         if self.wiped.get() {
             return Err(wiped());
@@ -697,14 +702,19 @@ impl VaultCell {
     /// write, so nothing is put or removed between them. One not held is
     /// refused, never made. `still`: what its caller read before the wait,
     /// read again in the turn that writes (an ask's Allow: `answer`).
-    async fn place(&self, name: &str, put: &PutSecret, still: Option<&dyn Fn() -> CellResult<()>>) -> CellResult<String> {
+    /// `given`: the lives its caller grants (an ask's answer: `answer_lives`);
+    /// none, each named fragment's life now.
+    async fn place(&self, name: &str, put: &PutSecret, still: Option<&dyn Fn() -> CellResult<()>>, given: Option<Lives>) -> CellResult<String> {
         let checked = || -> CellResult<(Secret, rules::Checked)> {
             let rows = self.rows("SELECT secret FROM secrets WHERE name = ?", vec![name.into()])?;
             let held: Option<Secret> = rows.first().map(stored).transpose()?;
             let checked = rules::check(name, put, held.as_ref().map(|s| &s.place), &self.cfg.providers, self.cfg.egress_local).map_err(|e| CellError::invalid(e.to_string()))?;
             Ok((held.ok_or_else(|| CellError::host("the rules kept a value for a secret not held"))?, checked))
         };
-        let lives = self.lives_for(&checked()?.1).await?;
+        let lives = match given {
+            Some(lives) => lives,
+            None => self.lives_for(&checked()?.1).await?,
+        };
         if let Some(still) = still {
             still()?;
         }
@@ -1238,7 +1248,7 @@ impl VaultCell {
         if self.wiped.get() {
             return Err(CellError::new(ErrorCode::Forbidden, "this person was wiped: their vault keeps nothing"));
         }
-        let Asked(agent, _, _, a) = &asked;
+        let Asked(agent, _, _, a, _) = &asked;
         rules::ask_ok(a, &self.cfg.providers, self.cfg.egress_local).map_err(|e| CellError::invalid(e.to_string()))?;
         // held to the Vault as it is now, as its answer's write will be, so
         // its person is never asked to answer what that write would refuse:
@@ -1280,7 +1290,7 @@ impl VaultCell {
     /// The ask `id` as `agent`, who made it, reads it; anyone else's is none.
     fn asked(&self, id: &str, agent: &str) -> CellResult<String> {
         match self.ask_row(id)? {
-            Some((Asked(by, _, _, a), expires, state)) if by == agent => self.ask_text(id, &a.name, state, expires),
+            Some((Asked(by, _, _, a, _), expires, state)) if by == agent => self.ask_text(id, &a.name, state, expires),
             _ => Err(CellError::new(ErrorCode::NotFound, format!("no ask {id} of {agent}'s"))),
         }
     }
@@ -1288,6 +1298,9 @@ impl VaultCell {
     /// Its person's answer to the ask `id`: what they pasted (new secret)
     /// or Allow (existing secret, keeping its sealed value), put under the
     /// Vault's own rules (`rules::answered`, then `put`), and the ask saved.
+    /// It grants the asking agent the life it asked as, and keeps each other
+    /// grant's life (`rules::answer_lives`); an agent of its name made again
+    /// since it asked is another, so that ask ends (409) and grants nothing.
     /// One that ended or whose secret changed since the card showed it is
     /// refused (409), and a put refused leaves it waiting, its card saying
     /// why. The put's seal and its read of the lives it grants may yield
@@ -1297,9 +1310,15 @@ impl VaultCell {
     /// 409, nothing written).
     async fn answer(&self, id: &str, a: AnswerAsk) -> CellResult<String> {
         let ended = |state: AskState| CellError::new(ErrorCode::Conflict, format!("this ask is {}: ask your agent to ask again", state.name()));
-        let (Asked(agent, _, _, ask), expires, state) = self.ask_row(id)?.ok_or_else(|| CellError::new(ErrorCode::NotFound, format!("no ask {id}")))?;
+        let (Asked(agent, _, _, ask, life), expires, state) = self.ask_row(id)?.ok_or_else(|| CellError::new(ErrorCode::NotFound, format!("no ask {id}")))?;
         if state != AskState::Waiting {
             return Err(ended(state));
+        }
+        // the agent that asked, as it asked: a fragment of its name made
+        // again since is another, which this ask never named (FIN-678)
+        if self.lives_now(&[agent.as_str()]).await?.get(&agent).cloned().flatten().as_deref() != Some(life.as_str()) {
+            self.end_ask(id, AskState::Expired)?;
+            return Err(CellError::new(ErrorCode::Conflict, format!("{agent} was made again since it asked: ask it to ask again")));
         }
         let changed = || CellError::new(ErrorCode::Conflict, format!("{} changed since its card showed it: look at the card again", ask.name));
         let (held, revision) = self.held_at(&ask.name)?;
@@ -1307,6 +1326,7 @@ impl VaultCell {
             return Err(changed());
         }
         let put = rules::answered(&ask, &agent, held.as_ref(), &a).map_err(|e| CellError::invalid(e.to_string()))?;
+        let lives = rules::answer_lives(held.as_ref(), &put, &agent, &life);
         let still = || -> CellResult<()> {
             match self.ask_row(id)? {
                 Some((_, _, AskState::Waiting)) => {}
@@ -1318,7 +1338,7 @@ impl VaultCell {
                 false => Err(changed()),
             }
         };
-        self.put(&ask.name, &put, None, Some(&still)).await?;
+        self.put(&ask.name, &put, None, Some(&still), Some(lives)).await?;
         self.end_ask(id, AskState::Saved)?;
         self.ask_text(id, &ask.name, AskState::Saved, expires)
     }
@@ -1326,7 +1346,7 @@ impl VaultCell {
     /// Its person's Decline of the ask `id`; again, or
     /// one that ended, it answers as it stands.
     fn decline(&self, id: &str) -> CellResult<String> {
-        let (Asked(_, _, _, ask), expires, state) = self.ask_row(id)?.ok_or_else(|| CellError::new(ErrorCode::NotFound, format!("no ask {id}")))?;
+        let (Asked(_, _, _, ask, _), expires, state) = self.ask_row(id)?.ok_or_else(|| CellError::new(ErrorCode::NotFound, format!("no ask {id}")))?;
         if state != AskState::Waiting {
             return self.ask_text(id, &ask.name, state, expires);
         }
@@ -1342,7 +1362,7 @@ impl VaultCell {
         let mut waiting: Vec<(String, KeptAsk)> = self.kept_asks()?.into_iter().filter(|(_, k)| k.state == AskState::Waiting && k.expires > now).collect();
         waiting.sort_by_key(|(_, k)| k.at);
         let mut notices = Vec::with_capacity(waiting.len());
-        for (id, KeptAsk { ask: Asked(by, title, picture, ask), expires, .. }) in waiting {
+        for (id, KeptAsk { ask: Asked(by, title, picture, ask, _), expires, .. }) in waiting {
             let (held, revision) = self.held_at(&ask.name)?;
             let card = rules::ask_notice(&id, &ask, &by, &title, picture, expires, (held.as_ref(), &revision));
             notices.push(if fields { card } else { rules::linked(card, &rules::ask_url(&self.cfg.platform(), &id)) });

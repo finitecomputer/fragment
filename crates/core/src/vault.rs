@@ -463,6 +463,36 @@ pub fn answered(ask: &AskSecret, agent: &str, held: Option<&Secret>, answer: &An
     }
 }
 
+/// The lives `held` records for those of `agents` and `apps` it already
+/// grants: each keeps the life it was granted (FIN-678), and a name granted
+/// before lives were kept stays without one (it binds as it did). A name
+/// `held` does not grant has none here: its caller names its life.
+pub fn kept_lives(held: Option<&Secret>, agents: &[String], apps: &[AppUse]) -> Lives {
+    let mut kept = Lives::default();
+    let Some(h) = held else { return kept };
+    for a in agents.iter().filter(|a| h.agents.contains(a)) {
+        if let Some(life) = h.lives.agents.get(a) {
+            kept.agents.insert(a.clone(), life.clone());
+        }
+    }
+    for u in apps.iter().filter(|u| h.apps.iter().any(|x| x.app == u.app)) {
+        if let Some(life) = h.lives.apps.get(&u.app) {
+            kept.apps.insert(u.app.clone(), life.clone());
+        }
+    }
+    kept
+}
+
+/// The lives an ask's answer (`answered`'s `put`) grants: the asking
+/// `agent` the life it asked as (`life`, its identity then), and each other
+/// name the secret already grants the life it was granted, so an Allow
+/// adds this agent and never renews a grant to a fragment made again since.
+pub fn answer_lives(held: Option<&Secret>, put: &PutSecret, agent: &str, life: &str) -> Lives {
+    let mut lives = kept_lives(held, &put.agents, &put.apps);
+    lives.agents.insert(agent.to_string(), Some(life.to_string()));
+    lives
+}
+
 /// An ask on its person's card (`GET /api/notices`): `agent_fragment` is the
 /// asking agent's fragment name, `agent` is what its person calls it (its
 /// title, else its label), `picture` its face, and `held` is the secret
@@ -959,6 +989,36 @@ mod tests {
         assert_eq!(allow, strings(&["h7.example.com", "h8.example.com"]));
         assert!(room(&allow, &eight[..7], &eight).is_err(), "Allow adding a ninth host");
         assert_eq!(room(&ask_hosts(&ask("site7", "no new host", &[]), Some(&kept)), &eight[..7], &eight), Ok(()));
+    }
+
+    /// Goal: an ask's answer grants the asking agent the life it asked as,
+    /// and every other name its secret grants keeps its own life: an app or
+    /// agent made again since is never renewed by it; a name from before
+    /// lives were kept stays without one.
+    #[test]
+    fn an_answer_grants_the_asker_its_life_and_keeps_the_rest() {
+        let app = |a: &str| AppUse { app: a.into(), key: "KEY".into() };
+        let mut h = held(&["h0.example.com"], Place::default(), &["old-agent", "legacy-agent"]);
+        h.apps = vec![app("bot--1")];
+        h.lives.agents.insert("old-agent".into(), Some("npub-old-agent-life".into()));
+        h.lives.apps.insert("bot--1".into(), Some("npub-first-bot-life".into()));
+        // an Allow: the asker added beside what the secret grants
+        let put = PutSecret { value: None, hosts: vec![], place: Place::default(), agents: vec!["old-agent".into(), "legacy-agent".into(), "asker".into()], apps: vec![app("bot--1")] };
+        let lives = answer_lives(Some(&h), &put, "asker", "npub-asker-life");
+        assert_eq!(lives.agents.get("asker"), Some(&Some("npub-asker-life".into())));
+        assert_eq!(lives.agents.get("old-agent"), Some(&Some("npub-old-agent-life".into())), "kept, whatever holds the name now");
+        assert_eq!(lives.agents.get("legacy-agent"), None, "granted before lives: still without one");
+        assert_eq!(lives.apps.get("bot--1"), Some(&Some("npub-first-bot-life".into())));
+        // the asker already granted, as another life: the one it asked as
+        h.lives.agents.insert("asker".into(), Some("npub-earlier-asker".into()));
+        h.agents.push("asker".into());
+        assert_eq!(answer_lives(Some(&h), &put, "asker", "npub-asker-life").agents.get("asker"), Some(&Some("npub-asker-life".into())));
+        // a new secret: the asker alone
+        let save = PutSecret { value: Some("v".into()), hosts: vec![], place: Place::default(), agents: vec!["asker".into()], apps: vec![] };
+        let lives = answer_lives(None, &save, "asker", "npub-asker-life");
+        assert_eq!((lives.agents.len(), lives.apps.len()), (1, 0));
+        // kept_lives names nothing a secret does not grant
+        assert!(kept_lives(Some(&h), &["someone-new".into()], &[app("other--2")]).agents.is_empty());
     }
 
     fn held(hosts: &[&str], place: Place, agents: &[&str]) -> Secret {
