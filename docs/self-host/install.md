@@ -619,9 +619,11 @@ starts it again if it stops. Write
 ```
 
 The VM is already running from Step 2. Stop it, then let the LaunchAgent
-start it. Run these in Terminal at the Mac, or over Screen Sharing, as
-`fragment`: a LaunchAgent can't be loaded from an SSH session. macOS may
-ask you to allow a background item; allow it.
+start it. Run these as `fragment`, in Terminal at the Mac, over Screen
+Sharing, or over SSH. A LaunchAgent loads only while `fragment` is logged
+in at the Mac (by automatic login, or by a person), so over SSH check
+`who` lists `fragment` on `console` first. macOS may ask you to allow a
+background item; allow it.
 
 ```sh
 limactl stop box
