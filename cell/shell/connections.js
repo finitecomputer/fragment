@@ -1,6 +1,7 @@
 import { KIND } from "./frame-messages.js";
 import { icon } from "./icons.js";
 import { providerMark } from "./provider-marks.js";
+import { closeOnOutsidePress } from "./dialog.js";
 
 // A provider's name for people: the platform's (`ProviderView.name`), or
 // its id where an older release answered without one (a deploy going out,
@@ -22,31 +23,15 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     set: "Key set",
     not_set: "No key yet",
   };
-  // a connection's scope for people, by its last path segment (Google's
-  // https://www.googleapis.com/auth/<name>), else that segment itself; the
-  // list never names a sign-in scope as missing
-  const SCOPE_NAMES = {
-    "gmail.readonly": "Gmail (read)",
-    "gmail.modify": "Gmail (manage)",
-    "gmail.send": "Gmail (send)",
-    drive: "Drive",
-    "drive.readonly": "Drive (read)",
-    spreadsheets: "Sheets",
-    "spreadsheets.readonly": "Sheets (read)",
-    documents: "Docs",
-    "documents.readonly": "Docs (read)",
-    calendar: "Calendar",
-    "calendar.readonly": "Calendar (read)",
-    "contacts.readonly": "Contacts",
-  };
+  // a connection's scope for people: the name its provider's row gives it
+  // (`scopeNames`). The shell knows no scope of its own: one a row leaves
+  // unnamed is no chip (a sign-in's is never named), and a missing one,
+  // which is never a sign-in's, shows by its last path segment
   // what a connection's account lets its agents do, picked as the person
   // connects it (`access`): its name for people, on a button and as said
   const ACCESS = { read: "read only", write: "read and write" };
   const ACCESS_NAME = { read: "Read only", write: "Read and write" };
-  const scopeName = (scope) => {
-    const last = scope.split("/").pop();
-    return SCOPE_NAMES[last] ?? last;
-  };
+  const scopeName = (p, scope) => p.scopeNames?.[scope] ?? scope.split("/").pop();
   // micro-dollars, to a hundredth of a cent under a dollar (a call is often less than a cent)
   const money = (micros) => (micros / 1_000_000).toLocaleString(undefined, { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: micros < 1_000_000 ? 4 : 2 });
   // Connect: a window opened by the press itself, before any await, and only
@@ -149,7 +134,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     return off;
   }
   // What the person left unticked when they connected an account, in words.
-  const notAllowed = (missing) => el("span", "provider-detail provider-missing", `Not allowed: ${[...new Set(missing.map(scopeName))].join(", ")}`);
+  const notAllowed = (p, missing) => el("span", "provider-detail provider-missing", `Not allowed: ${[...new Set(missing.map((s) => scopeName(p, s)))].join(", ")}`);
   // An account of several, for people: its label, or the provider's name.
   const accountLabel = (p, a) => a.account ?? `A ${providerLabel(p)} account`;
   // A connection that takes several accounts: each of the person's, oldest
@@ -186,7 +171,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
         const again = connectButton(p, "Reconnect to add", said, { account: a.id, access: accessFor(p, a.access) });
         again.dataset.action = "reconnect";
         actions.append(again);
-        details.push(notAllowed(a.missing));
+        details.push(notAllowed(p, a.missing));
       }
       if (a.state === "connected" && a.access === "read") actions.append(allowChanges(p, said, { account: a.id }));
       if (a.state === "connected" && a.access === "write") details.push(readOnlyHow());
@@ -312,13 +297,12 @@ export function createConnections({ api, el, section, named, seg, computer, getA
       st.append(el("span", `provider-light ${lightOf(p)}`));
       return st;
     };
-    // the card: its name, the deployment's note on it and a key's price, its
-    // light, and this month's calls; the whole card opens its sheet
+    // the card: its name, a key's price, its light, and this month's calls;
+    // the whole card opens its sheet, which alone says the row's note (Paul,
+    // 2026-11-20: no explaining on the list)
     const body = el("span", "provider-body");
-    const sub = el("span", "provider-sub");
-    if (p.note) sub.append(el("span", "provider-note", p.note));
-    if (price) sub.append(el("span", "provider-price", `${price} a call`));
-    body.append(el("span", "provider-name", name), sub);
+    body.append(el("span", "provider-name", name));
+    if (price) body.append(el("span", "provider-sub provider-price", `${price} a call`));
     const foot = el("span", "provider-foot", calls ? `${callsSaid(calls)} in ${month}${charge}` : `No calls in ${month}`);
     const open = el("button", "provider-open");
     open.type = "button";
@@ -345,11 +329,11 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     close.onclick = () => sheet.close();
     top.append(tile(true), titled, close);
     const inner = el("div", "provider-sheet-body");
-    if (p.note) inner.append(el("p", "provider-about", p.note));
-    // what a connection's account allows, in words
+    if (p.note) inner.append(el("p", "provider-about provider-note", p.note));
+    // what a connection's account allows, in words: each granted scope its
+    // row names for people
     const granted = !several && p.kind === "connection" && p.state === "connected" ? p.granted ?? [] : [];
-    // (never its sign-in's: openid, email, profile)
-    const scopes = [...new Set(granted.map(scopeName))].filter((g) => !/^(openid|email|profile|userinfo\.\w+)$/.test(g));
+    const scopes = [...new Set(granted.map((g) => p.scopeNames?.[g]).filter(Boolean))];
     if (scopes.length) {
       const chips = el("div", "provider-chips");
       chips.append(...scopes.map((g) => el("span", null, g)));
@@ -390,11 +374,23 @@ export function createConnections({ api, el, section, named, seg, computer, getA
       }
       await reopenSettings();
     };
+    // a provider whose app an admin installs in an account before anyone
+    // there connects (`install`): its page for that, beside a connect, a
+    // step of its own (it comes back to nothing here)
+    const install = () => {
+      const a = el("a", "provider-manage provider-install", `Install in ${name}`);
+      a.href = p.install;
+      a.target = "_blank";
+      a.rel = "noopener";
+      a.dataset.action = "install";
+      return a;
+    };
     // Connect, read only or read and write, as the person picks; connected
     // again as it was where its access is known
     if (p.kind === "connection" && p.state !== "connected" && !(several && p.accounts.some((a) => !a.disconnecting))) {
       const again = p.state === "needs_reauthorization";
       actions.append(...(again && p.access ? [connectButton(p, "Connect again", said, { access: p.access })] : accessButtons(p, again ? "Connect again" : "Connect", said)));
+      if (p.install) details.push(install());
       details.push(said);
     }
     // of several, another while the platform takes more; each account is
@@ -402,6 +398,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     // theirs to use: none they disconnected (which Pipes may hold still)
     const theirs = several ? p.accounts.filter((a) => !a.disconnecting) : [];
     if (several && theirs.length && theirs.length < (p.accountsMax ?? 1)) {
+      if (p.install) details.push(install());
       actions.append(...accessButtons(p, `Add another ${name} account`, said, { add: true }, "add-account"));
       details.push(said);
     }
@@ -411,7 +408,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
       const again = connectButton(p, "Reconnect to add", said, { access: accessFor(p, p.access) });
       again.dataset.action = "reconnect";
       actions.append(again);
-      details.push(notAllowed(p.missing), said);
+      details.push(notAllowed(p, p.missing), said);
     }
     // read only: Allow changes; read and write: how to go back
     if (!several && p.kind === "connection" && p.state === "connected" && p.access === "read") {
@@ -561,9 +558,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     inner.append(block);
     sheet.append(top, inner);
     // closed by its X, Escape or a press outside it (its backdrop)
-    sheet.onclick = (e) => {
-      if (e.target === sheet) sheet.close();
-    };
+    closeOnOutsidePress(sheet);
     sheet.addEventListener("close", () => {
       // (not one a reload took away: its replacement is shown)
       if (openSheet?.provider === p.provider && sheet.isConnected) openSheet = null;
@@ -585,7 +580,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
 }
 
 // Home reads and writes share the agent.json writer with model settings.
-export function createAgentHomes({ el, icon, named, actionLine, settingLabel, modelOption, savePick, agents, chats, own, labelOf, byName, titleOf, agentsOwnChat, agentJson, writeAgentJson, renderChats }) {
+export function createAgentHomes({ el, icon, named, actionLine, settingLabel, modelOption, savePick, agents, chats, own, labelOf, byName, titleOf, agentsOwnChat, agentJson, writeAgentJson, renderChats, readDoor = async () => null, now = () => Date.now() }) {
   // An agent's SimpleX chat: the person's chat labelled `<label>-simplex`,
   // which the agent's computer makes for them as its SimpleX is linked, and
   // which mirrors their SimpleX app both ways (docs/bridge.md, "SimpleX").
@@ -598,6 +593,66 @@ export function createAgentHomes({ el, icon, named, actionLine, settingLabel, mo
     return chats().find((f) => own(f) && labelOf(f.name) === `${labelOf(agent)}-simplex` && !!id && (f.agents ?? []).includes(id)) ?? null;
   };
   const simplexAgentOf = (name) => [...agents().values()].find((a) => simplexChatOf(a.fragment)?.name === name)?.fragment ?? null;
+  // ---- the chat bound as an agent's SimpleX door (a connector set up
+  // from Settings), found as its computer's bridge finds it (images/bridge
+  // api.rs `door_candidates`), so a SimpleX home offered here is the chat
+  // its routines run in: of the person's own chats it is in, those
+  // labelled as SimpleX chats (`…-simplex`, `…-simplex-<n>`, as Settings
+  // labels a connector), its own label's first, then by name, at most
+  // HOME_DOORS_MAX; the first whose binding (`GET …/door`, `readDoor`) is
+  // its SimpleX door. Each agent read alone, the first time something asks
+  // (its pick drawn, its home SimpleX); a look that failed is asked again
+  // DOOR_LOOK_AGAIN_MS after, as the page draws again; `forgetDoors` (a
+  // binding Settings made) has them read anew. ----
+  const HOME_DOORS_MAX = 8;
+  const DOOR_LOOK_AGAIN_MS = 30_000;
+  const simplexLabelled = (label) => /-simplex(-\d+)?$/.test(label);
+  // each agent's look: {door, failed, at}, or one under way
+  const doorLooks = new Map();
+  const looking = new Set();
+  function doorCandidates(agent) {
+    const id = [...agents().values()].find((a) => a.fragment === agent)?.identity;
+    const sx = `${labelOf(agent)}-simplex`;
+    const mine = (f) => !labelOf(f.name).startsWith(sx);
+    return chats()
+      .filter((f) => own(f) && f.kind === "chat" && !!id && (f.agents ?? []).includes(id) && simplexLabelled(labelOf(f.name)))
+      .sort((a, b) => mine(a) - mine(b) || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+      .slice(0, HOME_DOORS_MAX);
+  }
+  function lookForDoor(agent) {
+    const was = doorLooks.get(agent);
+    if (looking.has(agent) || (was && (!was.failed || now() - was.at < DOOR_LOOK_AGAIN_MS))) return;
+    looking.add(agent);
+    (async () => {
+      let failed = false;
+      for (const c of doorCandidates(agent)) {
+        try {
+          const b = await readDoor(c.name);
+          if (b?.door === "simplex" && b.agent === agent) return { door: c.name, failed: false };
+        } catch {
+          failed = true;
+        }
+      }
+      return { door: null, failed };
+    })().then((look) => {
+      looking.delete(agent);
+      doorLooks.set(agent, { ...look, at: now() });
+      renderChats();
+      paintHomes();
+    });
+  }
+  function forgetDoors() {
+    doorLooks.clear();
+    paintHomes();
+  }
+  // The chat its SimpleX home is, as its bridge picks it (api.rs
+  // `home_chat`): the chat bound as its SimpleX door, else its computer's
+  // SimpleX chat, else none (its door looked for while unknown)
+  const simplexHomeOf = (agent) => {
+    lookForDoor(agent);
+    const door = doorLooks.get(agent)?.door;
+    return (door ? (chats().find((f) => f.name === door) ?? null) : null) ?? simplexChatOf(agent);
+  };
   function chatTitle(name) {
     const agent = byName(name)?.title === SIMPLEX_TITLE ? simplexAgentOf(name) : null;
     return agent ? `${titleOf(agent)} · ${SIMPLEX_TITLE}` : titleOf(name);
@@ -657,7 +712,7 @@ export function createAgentHomes({ el, icon, named, actionLine, settingLabel, mo
   }
   // the chat an agent's home names: its SimpleX chat when picked and there,
   // else its own chat
-  const homeChatOf = (agent) => (homes.get(agent) === "simplex" && simplexChatOf(agent)) || agentsOwnChat(agent);
+  const homeChatOf = (agent) => (homes.get(agent) === "simplex" && simplexHomeOf(agent)) || agentsOwnChat(agent);
   function homeMark(f) {
     const agent = [...agents().values()].find((a) => homes.has(a.fragment) && homeChatOf(a.fragment)?.name === f.name)?.fragment;
     if (!agent) return [];
@@ -718,7 +773,8 @@ export function createAgentHomes({ el, icon, named, actionLine, settingLabel, mo
     return [settingLabel("Reaches you in", pick), unread];
   }
   // A home pick shows its agent's home as the shell knows it (`homes`),
-  // with its own chat and, once it has one, its SimpleX chat to pick; while
+  // with its own chat and, once it has one (`simplexHomeOf`: its computer's,
+  // or the chat bound as its SimpleX door), its SimpleX chat to pick; while
   // its home is unknown it waits (or says its read failed), and while its own
   // pick saves it is left be.
   function paintHome(pick) {
@@ -729,18 +785,20 @@ export function createAgentHomes({ el, icon, named, actionLine, settingLabel, mo
     if (!home || pick.dataset.saving) return;
     const chat = agentsOwnChat(agent);
     const options = [modelOption("", chat ? chatTitle(chat.name) : "Its chat")];
-    if (home === "simplex" || simplexChatOf(agent)) options.push(modelOption("simplex", SIMPLEX_TITLE));
+    // (its door looked for either way: its bell reads the same)
+    const simplex = simplexHomeOf(agent);
+    if (home === "simplex" || simplex) options.push(modelOption("simplex", SIMPLEX_TITLE));
     pick.replaceChildren(...options);
     pick.value = pick.dataset.was = home === "simplex" ? "simplex" : "";
     pick.disabled = false;
     pick.dataset.read = "1";
   }
   const paintHomes = () => document.querySelectorAll("select[data-home-for]").forEach(paintHome);
-  return { chatTitle, homeMark, loadHomes, homePicker, paintHomes, setHome, simplexChatOf };
+  return { chatTitle, homeMark, loadHomes, homePicker, paintHomes, setHome, simplexChatOf, forgetDoors };
 }
 
 // The computer port UI owns its frame-message listener and origin checks.
-export function createSimplex({ api, el, section, actionLine, named, seg, computer, getSeat, titleOf, frameOf, pressSetup, openSetup, simplexChatOf, openChat, notice, setHome }) {
+export function createSimplex({ api, el, actionLine, named, seg, computer, titleOf, frameOf, pressSetup, openSetup, simplexChatOf, openChat, notice, setHome, markOffer, refresh }) {
   // ---- an agent's SimpleX: its link page, a port of its computer's own
   // origin as its screen is, through a ticket (docs/bridge.md, "SimpleX"):
   // the one-time QR code, and whom it is linked to. Shown in the connector
@@ -757,7 +815,7 @@ export function createSimplex({ api, el, section, actionLine, named, seg, comput
       frame.dataset.simplex = agent;
       frame.addEventListener("load", () => nameSimplex(frame));
       // its invitation's QR code, whole, on a wide screen (connector-setup.js)
-      openSetup({ pressed, frame, agent, title: "SimpleX", tall: true, onClose: refreshSimplex });
+      openSetup({ pressed, frame, agent, title: "SimpleX", tall: true, onClose: refresh });
     } catch (e) {
       notice("SimpleX did not open", e.message);
     } finally {
@@ -801,99 +859,97 @@ export function createSimplex({ api, el, section, actionLine, named, seg, comput
     frame.contentWindow?.postMessage(reply, e.origin);
   };
   addEventListener("message", onMessage);
-  // Settings' SimpleX: each agent's link, on an always-on computer. Only on
-  // a computer whose image does SimpleX (its view's `simplex`: its bridge
-  // said so); on any other, the section is hidden, nav link and all. It
-  // follows the view while Settings are shown (`refreshSimplex`), with
-  // nothing else on the page redrawn.
-  function simplexSection() {
-    const s = section("SimpleX");
-    s.id = "settings-simplex";
-    fillSimplex(s);
-    return s;
-  }
-  const simplexKey = (c) => JSON.stringify([!!c?.simplex, !!c?.alwaysOn, (c?.agents ?? []).map((a) => [a.fragment, simplexChatOf(a.fragment)?.name ?? null]), getSeat()?.good, getSeat()?.kind, getSeat()?.sleeps]);
-  // A computer's view read again (its list's socket told of a change): the
-  // section shown, changed or hidden as the view now says.
-  function refreshSimplex() {
-    const s = document.getElementById("settings-simplex");
-    if (s && s.dataset.key !== simplexKey(computer())) fillSimplex(s);
-  }
-  function fillSimplex(s) {
-    const c = computer();
-    s.replaceChildren(...s.querySelectorAll(":scope > h2"));
-    s.dataset.key = simplexKey(c);
-    s.hidden = !c?.simplex;
-    const jump = document.querySelector('.settings-nav-link[data-section="settings-simplex"]');
-    if (jump) jump.hidden = s.hidden;
-    if (s.hidden) return;
-    const agents = c.agents ?? [];
-    // what it is, a word each (Paul, 2026-10-31), beside Telegram's
-    // "Less secure" (templates/telegram): not in the heading, which names
-    // its nav link
-    const tags = el("div", "connector-tags");
-    const secure = el("span", "role-tag connector-tag", "Secure");
-    secure.title = "End-to-end encrypted to your computer";
-    tags.append(el("span", "role-tag connector-tag", "Experimental"), secure);
-    s.append(tags, el("p", "muted", "Message your agents from SimpleX Chat."));
-    if (!agents.length) {
-      s.append(el("p", "muted", "Make an agent first."));
-      return;
+  // An agent's SimpleX on its computer, where its computer keeps it: an
+  // always-on computer whose image does SimpleX (its view's `simplex`: its
+  // bridge said so), with its links and a moved chat to keep there
+  // (FIN-463), until they move to doors (D4). Its row: Set up, its
+  // computer's link page, and Open once it has its SimpleX chat (its
+  // computer makes one as its link is made: the list says so, never a
+  // guess). Anywhere else, none: Settings' SimpleX is its connector's
+  // (createConnector's `SIMPLEX`), on every seat.
+  const onComputer = () => !!(computer()?.simplex && computer()?.alwaysOn);
+  function computerRow(a) {
+    if (!onComputer()) return null;
+    const go = el("button", "row", "Set up");
+    go.type = "button";
+    go.dataset.simplexFor = a.fragment;
+    go.dataset.simplexComputer = "";
+    go.onclick = () => openSimplex(a.fragment);
+    const actions = [go];
+    const chat = simplexChatOf(a.fragment);
+    if (chat) {
+      const open = el("button", "row", "Open");
+      open.type = "button";
+      open.dataset.simplexOpen = chat.name;
+      open.onclick = () => openChat(chat.name);
+      actions.unshift(open);
     }
-    if (!c.alwaysOn) {
-      // an always-on seat whose holder let its computer sleep (Billing's
-      // checkbox) is told how to take it back; anyone else, what keeps it on
-      const seat = getSeat();
-      const chose = seat?.good && seat.kind === "seat_always_on" && seat.sleeps;
-      s.append(el("p", "muted", chose ? 'SimpleX needs your computer to stay on. Turn off "Let my computer sleep when nothing is open" in Billing.' : "SimpleX works while your computer stays on, which the always-on plan does."));
-      return;
-    }
-    // Set up, and Open once it has its SimpleX chat (its computer makes
-    // one as its link is made: the list says so, never a guess)
-    for (const a of agents) {
-      const go = el("button", "row", "Set up");
-      go.type = "button";
-      go.dataset.simplexFor = a.fragment;
-      go.onclick = () => openSimplex(a.fragment);
-      const actions = [go];
-      const chat = simplexChatOf(a.fragment);
-      if (chat) {
-        const open = el("button", "row", "Open");
-        open.type = "button";
-        open.dataset.simplexOpen = chat.name;
-        open.onclick = () => openChat(chat.name);
-        actions.unshift(open);
-      }
-      s.append(actionLine(named(el("span"), a.fragment), ...actions));
-    }
+    return markOffer(actionLine(named(el("span"), a.fragment), ...actions), a.fragment, "doors");
   }
-  return { simplexSection, refreshSimplex, nameSimplex, dispose: () => removeEventListener("message", onMessage) };
+  // what its rows are drawn from: a change redraws the section
+  const computerKey = () => JSON.stringify([onComputer(), (computer()?.agents ?? []).map((a) => [a.fragment, simplexChatOf(a.fragment)?.name ?? null])]);
+  return { computerRow, computerKey, nameSimplex, dispose: () => removeEventListener("message", onMessage) };
 }
 
-// Settings' Telegram (templates/telegram/README.md): each agent's Telegram
-// chat, a connector of the person's own and a hosted door (docs/api.md, "An
+// Settings' connectors, Telegram's, Slack's and SimpleX's (templates/telegram,
+// templates/slack, templates/simplex: their READMEs): each agent's chat on that messenger,
+// a connector of the person's own and a hosted door (docs/api.md, "An
 // agent's doors"), for an agent whose runtime takes one (agent-runtimes.js
-// `doors`). Its row: Set up, its connector's own setup page in the connector
-// setup dialog (connector-setup.js), a connector made first and bound as
-// the agent's door when it has none; and, with one, Open, its chat.
-// Setting up again is how a person reconnects (a new token, on that page).
+// `doors`), on any seat. Its row: Set up, its connector's own setup page in
+// the connector setup dialog (connector-setup.js), a connector made first
+// and bound as the agent's door when it has none; and, with one, Open, its
+// chat. Setting up again is how a person reconnects (a new token, a new
+// link, on that page). Where its computer keeps an agent's SimpleX
+// (createSimplex `computerRow`), its row is that one instead.
 // Which chat is whose is read, never assumed: each of the person's own
 // chats with reach (a door is reach: reach.rs) and each this page bound,
-// its door as its owner reads it (`GET /api/f/{name}/door`), as Settings
-// opens, as the list's chats with reach change, and again as Set up is
-// pressed, the list read anew first (another tab may have made one since,
-// which this page's list may not show yet). Its doors are the latest
-// read's, whole, or none: while that read failed (or the list was not
-// read) its rows say Try again, which reads the list again first.
+// its door as its owner reads it (`GET /api/f/{name}/door`), once for
+// every connector, as Settings opens, as the list's chats with reach
+// change, and again as Set up is pressed, the list read anew first
+// (another tab may have made one since, which this page's list may not
+// show yet). Its doors are the latest read's, whole, or none: while that
+// read failed (or the list was not read) its rows say Try again, which
+// reads the list again first.
 // A connector Set up makes whose binding is refused (a 4xx) is deleted
 // again; one whose binding's answer was lost is read: bound to its agent,
 // it is set up; bound to another meanwhile (its owner, elsewhere), kept as
 // theirs; not bound, deleted; unreadable, kept (its row finds it once its
 // door reads). So a press never deletes one it could not account for.
-export function createTelegram({ api, el, section, actionLine, named, seg, computer, fragments, listed, own, connectorLabel, markOffer, framed, pressSetup, openSetup, openChat, notice, load }) {
-  const DOOR = "telegram";
-  const TITLE = "Telegram";
-  const SETUP = "/setup.html";
+
+// Each connector: its door (its template's), its name, its section's line,
+// what it is (a tag each, beside "Experimental": Paul, 2026-10-31,
+// literally so), and its setup page for an agent (`name`, as Settings
+// names it). Telegram's offers a bot its owner's Vault holds (`vault`: its
+// host); SimpleX's page shows a QR code, and Slack's first step two
+// fields under its link and its line (`tall`).
+export const TELEGRAM = {
+  door: "telegram",
+  title: "Telegram",
+  said: "Message your agents from Telegram.",
+  tag: ["Less secure", "Telegram's servers can read these messages"],
+  setup: () => "/setup.html",
+  vault: { host: "api.telegram.org", key: "TELEGRAM_BOT_TOKEN" },
+};
+// Slack's page makes the agent's own Slack app, named as Settings names
+// the agent (`name`).
+export const SLACK = {
+  door: "slack",
+  title: "Slack",
+  said: "Bring your agents into your team's Slack.",
+  tag: ["Less secure", "Slack's servers, and everyone in a room it's in, can read these messages"],
+  setup: (name) => `/setup.html?name=${encodeURIComponent(name)}`,
+  tall: true,
+};
+export const SIMPLEX = {
+  door: "simplex",
+  title: "SimpleX",
+  said: "Message your agents from SimpleX Chat.",
+  tag: ["Secure", "SimpleX's servers can't read these messages"],
+  setup: (name) => `/setup.html?name=${encodeURIComponent(name)}`,
+  tall: true,
+};
+
+export function createConnectors({ api, el, section, actionLine, named, seg, computer, fragments, listed, own, connectorLabel, markOffer, framed, frameOf, originAt, pressSetup, openSetup, openChat, notice, load, titleOf, computerRow = () => null, computerKey = () => "", doorsRead = () => {} }) {
   // each read connector's door by its name ({door, agent}, or null), as the
   // latest read says; null while it has not answered whole
   let doors = null;
@@ -901,12 +957,12 @@ export function createTelegram({ api, el, section, actionLine, named, seg, compu
   const bound = new Set();
   // the chats with reach the last read asked about
   let asked = "";
-  // the agents whose Set up is under way
+  // each Set up under way: its door and its agent
   const making = new Set();
   const agentsNow = () => computer()?.agents ?? [];
   const reaching = () => [...new Set([...fragments().filter((f) => own(f) && f.kind === "chat" && f.sharing?.reach === true).map((f) => f.name), ...bound])].sort();
   // Its doors read now; whether that read answered whole (and is the latest).
-  async function readTelegram() {
+  async function readDoors() {
     const mine = ++reads;
     // a list not read is no word that no chat is a connector
     if (!listed()) {
@@ -920,108 +976,148 @@ export function createTelegram({ api, el, section, actionLine, named, seg, compu
     if (mine !== reads) return false;
     const whole = answers.every(([, b]) => b !== undefined);
     doors = whole ? new Map(answers) : null;
+    // what reads a binding (an agent's SimpleX home) reads it again
+    doorsRead();
     return whole;
   }
-  // the connector bound as `agent`'s Telegram door, if any
-  const boundOf = (agent) => [...(doors ?? [])].find(([, b]) => b?.door === DOOR && b.agent === agent)?.[0] ?? null;
+  // the connector bound as `agent`'s `door`, if any
+  const boundOf = (door, agent) => [...(doors ?? [])].find(([, b]) => b?.door === door && b.agent === agent)?.[0] ?? null;
   // its setup page, offering the bot token its owner's Vault holds for
-  // `agent` (a bot moved from finite.computer, FIN-463 F11): a secret bound
-  // to it toward api.telegram.org alone. A Vault not read offers none
-  async function openConnector(pressed, name, agent) {
-    const vault = await api("GET", "/api/vault").then((v) => v.secrets ?? [], () => []);
-    const bot = vault.find((v) => v.hosts?.length === 1 && v.hosts[0] === "api.telegram.org" && v.agents?.includes(agent));
-    const src = bot ? `${SETUP}?vault=${encodeURIComponent(bot.name)}` : SETUP;
-    openSetup({ pressed, src: framed(name, src), name, agent, title: TITLE, onClose: () => refreshTelegram(true) });
+  // `agent` where its kind takes one (Telegram's, a bot moved from
+  // finite.computer, FIN-463 F11): a secret bound to it toward that host
+  // alone. A Vault not read offers none
+  async function openConnector(kind, pressed, name, agent) {
+    const vault = kind.vault ? await api("GET", "/api/vault").then((v) => v.secrets ?? [], () => []) : [];
+    const bot = vault.find((v) => v.hosts?.length === 1 && v.hosts[0] === kind.vault.host && v.agents?.includes(agent));
+    const page = kind.setup(titleOf(agent));
+    const src = bot ? `${page}${page.includes("?") ? "&" : "?"}vault=${encodeURIComponent(bot.name)}` : page;
+    const frame = frameOf(framed(name, src), `${kind.title} setup`, name);
+    const opened = openSetup({ pressed, src: framed(name, src), name, agent, frame, title: kind.title, tall: !!kind.tall, onClose: () => { offers.delete(frame); refreshConnectors(true); } });
+    // the offer its page's Use it asks the shell to lend (`onVaultLend`)
+    if (opened && bot) offers.set(frame, { name, bot, key: kind.vault.key });
   }
+  // Each setup frame's offer: the Vault bot Settings found for its agent
+  // and the connector it opened. A page may not write a Vault (its routes
+  // are its person's alone, docs/secrets.md), since a page runs its
+  // authors' code with its visitor's session; so its Use it asks here
+  // (`KIND.vaultLend`), and the shell lends only what it offered that
+  // frame, to that connector, under the name its code fills, and nothing
+  // else of the secret changes (`PUT /api/vault/{secret}/apps/{app}`; FIN-615,
+  // PR 12: a person's secret never moves). The connector's own token of
+  // that name goes, or it would fill first. The page names nothing it
+  // could change.
+  const offers = new Map();
+  const onVaultLend = async (e) => {
+    if (e.data?.fragment !== KIND.vaultLend) return;
+    const frame = [...offers.keys()].find((f) => f.contentWindow === e.source);
+    const offer = frame && offers.get(frame);
+    if (!offer || e.origin !== originAt(offer.name)) return;
+    const reply = { fragment: KIND.vaultLend, nonce: e.data.nonce, ok: false };
+    const { bot, name, key } = offer;
+    try {
+      await api("PUT", `/api/vault/${seg(bot.name)}/apps/${seg(name)}`, { key });
+      await api("DELETE", `/api/f/${seg(name)}/secrets/${key}`);
+      reply.ok = true;
+    } catch (err) {
+      reply.status = err.status;
+      reply.error = err.message;
+    }
+    frame.contentWindow?.postMessage(reply, e.origin);
+  };
+  addEventListener("message", onVaultLend);
   // Its binding, as `POST …/door` answers or, its answer lost, as its door
   // reads: the binding to `agent`; a refusal, or no binding, throws (the
   // connector deleted), and so do a read that fails and a binding to
   // another agent (`keep`: the connector is left be).
-  async function bind(name, agent) {
+  async function bind(door, name, agent) {
     try {
       return await api("POST", `/api/f/${seg(name)}/door`, { act: "link", agent });
     } catch (e) {
       if (e.status >= 400 && e.status < 500) throw e;
       const now = await api("GET", `/api/f/${seg(name)}/door`).then((r) => r.bound ?? null, () => undefined);
       if (now === undefined) throw Object.assign(new Error("Couldn't tell whether it was set up. Try again."), { keep: true });
-      if (now?.door === DOOR && now.agent === agent) return now;
+      if (now?.door === door && now.agent === agent) return now;
       if (now) throw Object.assign(new Error("It was linked to another agent meanwhile."), { keep: true });
       throw e;
     }
   }
-  async function setUp(agent) {
-    if (making.has(agent)) return;
-    making.add(agent);
+  async function setUp(kind, agent) {
+    const key = `${kind.door} ${agent}`;
+    if (making.has(key)) return;
+    making.add(key);
     const pressed = pressSetup();
-    refreshTelegram();
+    refreshConnectors();
     let made = null;
     try {
       // the list read anew, then its doors: a connector another tab made is
       // found, whatever this page's list said (a list that fails, none made)
       await load().catch(() => {});
-      if (!(await readTelegram())) throw new Error("Couldn't read your Telegram chats. Try again.");
-      const connector = boundOf(agent);
+      if (!(await readDoors())) throw new Error(`Couldn't read your ${kind.title} chats. Try again.`);
+      const connector = boundOf(kind.door, agent);
       if (connector) {
-        await openConnector(pressed, connector, agent);
+        await openConnector(kind, pressed, connector, agent);
         return;
       }
-      made = await api("POST", "/api/fragments", { label: connectorLabel(agent, DOOR), template: DOOR });
+      made = await api("POST", "/api/fragments", { label: connectorLabel(agent, kind.door), template: kind.door });
       bound.add(made.name);
-      const door = await bind(made.name, agent);
+      const door = await bind(kind.door, made.name, agent);
       reads++;
       doors = new Map(doors ?? []);
       doors.set(made.name, { door: door.door, agent: door.agent });
       // the list read first, so its chat is under its agent as its setup opens
       await load().catch(() => {});
-      await openConnector(pressed, made.name, agent);
+      await openConnector(kind, pressed, made.name, agent);
     } catch (e) {
       if (made && !e.keep) {
         bound.delete(made.name);
         await api("DELETE", `/api/f/${seg(made.name)}`).catch(() => {});
       }
-      notice("Telegram was not set up", e.message);
+      notice(`${kind.title} was not set up`, e.message);
     } finally {
-      making.delete(agent);
-      await refreshTelegram();
+      making.delete(key);
+      await refreshConnectors();
     }
   }
   // Try again: the list first when it was not read, then the doors
   async function again() {
     if (!listed()) await load().catch(() => {});
-    await refreshTelegram(true);
+    await refreshConnectors(true);
   }
-  function telegramSection() {
-    const s = section(TITLE);
-    s.id = "settings-telegram";
+  const sectionId = (kind) => `settings-${kind.door}`;
+  function sectionOf(kind) {
+    const s = section(kind.title);
+    s.id = sectionId(kind);
     // hidden, nav link and all, with none of its rows shown (agent-runtimes.js `renderOffers`)
     s.dataset.offers = "";
-    fillTelegram(s);
+    fill(kind, s);
     return s;
   }
-  const telegramKey = () => JSON.stringify([agentsNow().map((a) => a.fragment), doors && [...doors], [...making]]);
-  function fillTelegram(s) {
+  const keyOf = (kind) => JSON.stringify([agentsNow().map((a) => a.fragment), doors && [...doors], [...making], kind === SIMPLEX ? computerKey() : ""]);
+  function fill(kind, s) {
     s.replaceChildren(...s.querySelectorAll(":scope > h2"));
-    s.dataset.key = telegramKey();
-    // what it is, a word each, as on its setup page (Paul, 2026-10-31):
-    // less secure, literally, as Telegram's servers read its messages
+    s.dataset.key = keyOf(kind);
     const tags = el("div", "connector-tags");
-    const less = el("span", "role-tag connector-tag", "Less secure");
-    less.title = "Telegram's servers can read these messages";
-    tags.append(el("span", "role-tag connector-tag", "Experimental"), less);
-    s.append(tags, el("p", "muted", doors ? "Message your agents from Telegram." : "Couldn't read your Telegram chats."));
+    const what = el("span", "role-tag connector-tag", kind.tag[0]);
+    what.title = kind.tag[1];
+    tags.append(el("span", "role-tag connector-tag", "Experimental"), what);
+    s.append(tags, el("p", "muted", doors ? kind.said : `Couldn't read your ${kind.title} chats.`));
     const rows = agentsNow().map((a) => {
-      const connector = boundOf(a.fragment);
-      const busy = making.has(a.fragment);
+      // an agent whose SimpleX is a connector's (its computer's moved into
+      // one: docs/bridge.md, "SimpleX") has that connector's row
+      const its = kind === SIMPLEX && !boundOf(kind.door, a.fragment) ? computerRow(a) : null;
+      if (its) return its;
+      const connector = boundOf(kind.door, a.fragment);
+      const busy = making.has(`${kind.door} ${a.fragment}`);
       const go = el("button", "row", busy ? "Setting up…" : doors ? "Set up" : "Try again");
       go.type = "button";
       go.disabled = busy;
-      go.dataset.telegramFor = a.fragment;
-      go.onclick = () => (doors ? setUp(a.fragment) : again());
+      go.dataset[`${kind.door}For`] = a.fragment;
+      go.onclick = () => (doors ? setUp(kind, a.fragment) : again());
       const actions = [go];
       if (connector) {
         const open = el("button", "row", "Open");
         open.type = "button";
-        open.dataset.telegramOpen = connector;
+        open.dataset[`${kind.door}Open`] = connector;
         open.onclick = () => openChat(connector);
         actions.unshift(open);
       }
@@ -1029,17 +1125,20 @@ export function createTelegram({ api, el, section, actionLine, named, seg, compu
     });
     s.append(...rows);
     s.hidden = !rows.some((r) => !r.hidden);
-    const jump = document.querySelector('.settings-nav-link[data-section="settings-telegram"]');
+    const jump = document.querySelector(`.settings-nav-link[data-section="${sectionId(kind)}"]`);
     if (jump) jump.hidden = s.hidden;
   }
-  // The section drawn again as its view and doors now say, while Settings
-  // show it; its doors read first when asked (`read`) or when the list's
-  // chats with reach changed since they were.
-  async function refreshTelegram(read = false) {
-    if (!document.getElementById("settings-telegram")) return;
-    if (read || (listed() && JSON.stringify(reaching()) !== asked)) await readTelegram();
-    const s = document.getElementById("settings-telegram");
-    if (s && s.dataset.key !== telegramKey()) fillTelegram(s);
+  // The sections drawn again as their view and doors now say, while
+  // Settings show them; the doors read first when asked (`read`) or when
+  // the list's chats with reach changed since they were.
+  async function refreshConnectors(read = false) {
+    const shown = [TELEGRAM, SLACK, SIMPLEX].filter((kind) => document.getElementById(sectionId(kind)));
+    if (!shown.length) return;
+    if (read || (listed() && JSON.stringify(reaching()) !== asked)) await readDoors();
+    for (const kind of shown) {
+      const s = document.getElementById(sectionId(kind));
+      if (s && s.dataset.key !== keyOf(kind)) fill(kind, s);
+    }
   }
-  return { telegramSection, refreshTelegram, readTelegram };
+  return { telegramSection: () => sectionOf(TELEGRAM), slackSection: () => sectionOf(SLACK), simplexSection: () => sectionOf(SIMPLEX), refreshConnectors, readConnectors: readDoors };
 }

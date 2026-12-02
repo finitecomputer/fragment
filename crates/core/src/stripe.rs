@@ -95,6 +95,22 @@ pub fn ours(metadata: &BTreeMap<String, String>, deployment: &str) -> bool {
     metadata.get(META_DEPLOYMENT).is_some_and(|d| d == deployment)
 }
 
+/// The Stripe customer a Checkout `buyer` opens for their org is made on,
+/// a seat's or a credit pack's: the org's own (`org_customer`) only when
+/// the buyer is the person whose Checkout bought its last subscription
+/// (`last_payer`), else none, and Checkout makes the buyer one of their
+/// own from their email. The org's customer is its payer's: its address,
+/// which Stripe's tax keeps current from what a Checkout on it is given,
+/// and its email, which its invoices and receipts go to, are theirs
+/// (docs/billing.md). Which ledger a pack credits is its metadata's,
+/// whoever's customer it is made on.
+pub fn checkout_customer<'a>(buyer: &str, last_payer: Option<&str>, org_customer: Option<&'a str>) -> Option<&'a str> {
+    match last_payer {
+        Some(payer) if payer == buyer => org_customer,
+        Some(_) | None => None,
+    }
+}
+
 // ------------------------------------------------------------- signatures
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,6 +251,10 @@ pub struct Subscription {
     pub trial_end: Option<i64>,
     #[serde(default)]
     pub cancel_at_period_end: bool,
+    /// When it is set to cancel, at a time (Stripe's flexible billing
+    /// mode keeps this fixed when its trial's end moves).
+    #[serde(default)]
+    pub cancel_at: Option<i64>,
 }
 
 /// What a Checkout Session says of itself.
@@ -398,6 +418,73 @@ pub fn push(snapshot: &Snapshot, want: u64) -> Push {
     quantity_form(snapshot, want).map_or(Push::Nothing, Push::Quantity)
 }
 
+/// A day, in Stripe's seconds.
+pub const DAY_S: i64 = 24 * 3600;
+/// How far from now an operator may set a running trial's end (FIN-898):
+/// a few more weeks, never a seat given for good by a slip of the date.
+/// Stripe's own limit is two years.
+pub const TRIAL_END_AHEAD_MAX_S: i64 = 90 * DAY_S;
+/// How near its end a trial is left alone: Stripe may be ending it (a
+/// charge, or a cancel), and a move landing after that would start a
+/// second trial on a subscription just paid.
+pub const TRIAL_END_SETTLING_S: i64 = 3600;
+
+/// Why a running trial's end is not moved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrialEndRefused {
+    /// The subscription is in no trial: it pays, lapsed or ended.
+    NotTrialing(Status),
+    /// Its payer canceled it (in the portal): it ends then however its
+    /// trial moves.
+    Canceling,
+    /// It ends within `TRIAL_END_SETTLING_S`, or ended and Stripe is not
+    /// done with it.
+    Ending,
+    /// The end asked is not in the future.
+    Past,
+    /// The end asked is more than `TRIAL_END_AHEAD_MAX_S` from now.
+    TooFar,
+}
+
+impl TrialEndRefused {
+    pub fn message(self) -> String {
+        match self {
+            TrialEndRefused::NotTrialing(s) => format!("its subscription is {}, not in a trial: only a running trial's end moves", s.as_str()),
+            TrialEndRefused::Canceling => "it is set to cancel (its payer canceled it in the portal): they resume it there first, or comp them a seat".into(),
+            TrialEndRefused::Ending => "its trial ends within the hour, and Stripe may be ending it now: once it has, comp them a seat instead".into(),
+            TrialEndRefused::Past => "a trial's end is in the future".into(),
+            TrialEndRefused::TooFar => format!("a trial's end is at most {} days from now", TRIAL_END_AHEAD_MAX_S / DAY_S),
+        }
+    }
+}
+
+/// The form for `POST /v1/subscriptions/<id>` that ends `snapshot`'s
+/// running trial at `at` (seconds) instead, earlier or later, charging
+/// nothing now: at its new end Stripe charges a card added meanwhile, or
+/// cancels it, as at any trial's end. None when it ends then already.
+/// `cancel_at` is the subscription's own (`Subscription::cancel_at`).
+pub fn trial_end_form(snapshot: &Snapshot, cancel_at: Option<i64>, at: i64, now_s: i64) -> Result<Option<Form>, TrialEndRefused> {
+    if snapshot.status != Status::Trialing {
+        return Err(TrialEndRefused::NotTrialing(snapshot.status));
+    }
+    if snapshot.trial_end == Some(at) {
+        return Ok(None);
+    }
+    if snapshot.cancel_at_period_end || cancel_at.is_some() {
+        return Err(TrialEndRefused::Canceling);
+    }
+    if snapshot.trial_end.is_none_or(|end| end <= now_s + TRIAL_END_SETTLING_S) {
+        return Err(TrialEndRefused::Ending);
+    }
+    if at <= now_s {
+        return Err(TrialEndRefused::Past);
+    }
+    if at > now_s + TRIAL_END_AHEAD_MAX_S {
+        return Err(TrialEndRefused::TooFar);
+    }
+    Ok(Some(Form::new().push("trial_end", at.to_string()).push("proration_behavior", "none")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -525,6 +612,65 @@ mod tests {
         assert_eq!(push(&at("active"), 1), Push::Quantity(quantity_form(&at("active"), 1).unwrap()));
     }
 
+    /// Valid: an operator moves a running trial's end later (FIN-898's
+    /// month more) or earlier (a mistake undone), up to the cap; Stripe
+    /// charges nothing now.
+    #[test]
+    fn a_running_trial_ends_when_an_operator_says() {
+        let now = 1_000_000;
+        let snap = subscription("trialing", json!([item("si_a", SEAT_LOOKUP_KEY, 1, 10)])).snapshot().unwrap();
+        let later = trial_end_form(&snap, None, now + 30 * DAY_S, now).unwrap().unwrap();
+        assert_eq!(later.pairs().iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>(), [format!("trial_end={}", now + 30 * DAY_S), "proration_behavior=none".into()]);
+        assert!(trial_end_form(&snap, None, now + 1, now).unwrap().is_some(), "earlier, a second from now");
+        assert!(trial_end_form(&snap, None, now + TRIAL_END_AHEAD_MAX_S, now).unwrap().is_some(), "at the cap");
+    }
+
+    /// Replay: the end it has already changes nothing, so a second click
+    /// asks Stripe nothing.
+    #[test]
+    fn a_trial_that_ends_then_already_needs_no_change() {
+        let snap = subscription("trialing", json!([item("si_a", SEAT_LOOKUP_KEY, 1, 10)])).snapshot().unwrap();
+        assert_eq!(trial_end_form(&snap, None, 1_700_000_000, 1_000_000), Ok(None));
+    }
+
+    /// Invalid: a subscription in no trial, an end not in the future, and
+    /// one past the cap.
+    #[test]
+    fn a_trial_end_is_refused_outside_a_trial_or_its_window() {
+        let now = 1_000_000;
+        for s in ["active", "past_due", "canceled", "unpaid"] {
+            let snap = subscription(s, json!([item("si_a", SEAT_LOOKUP_KEY, 1, 10)])).snapshot().unwrap();
+            let refused = trial_end_form(&snap, None, now + DAY_S, now).unwrap_err();
+            assert_eq!(refused, TrialEndRefused::NotTrialing(snap.status), "{s}");
+            assert!(refused.message().contains(s), "{s}: {}", refused.message());
+        }
+        let snap = subscription("trialing", json!([item("si_a", SEAT_LOOKUP_KEY, 1, 10)])).snapshot().unwrap();
+        assert_eq!(trial_end_form(&snap, None, now, now), Err(TrialEndRefused::Past));
+        assert_eq!(trial_end_form(&snap, None, now - DAY_S, now), Err(TrialEndRefused::Past));
+        assert_eq!(trial_end_form(&snap, None, now + TRIAL_END_AHEAD_MAX_S + 1, now), Err(TrialEndRefused::TooFar));
+        assert!(TrialEndRefused::TooFar.message().contains("90 days"));
+    }
+
+    /// Invalid: a trial its payer canceled (at its end, or at a time of
+    /// Stripe's flexible mode, which a move would not carry), and one
+    /// within the hour of its end, which Stripe may be ending now (a move
+    /// then could start a second trial on a subscription just paid).
+    #[test]
+    fn a_trial_canceled_or_ending_now_is_left_alone() {
+        let now = 1_000_000;
+        let mut snap = subscription("trialing", json!([item("si_a", SEAT_LOOKUP_KEY, 1, 10)])).snapshot().unwrap();
+        assert_eq!(trial_end_form(&snap, Some(1_700_000_000), now + DAY_S, now), Err(TrialEndRefused::Canceling));
+        snap.cancel_at_period_end = true;
+        assert_eq!(trial_end_form(&snap, None, now + DAY_S, now), Err(TrialEndRefused::Canceling));
+        assert!(TrialEndRefused::Canceling.message().contains("portal"));
+        snap.cancel_at_period_end = false;
+        let end = 1_700_000_000;
+        assert_eq!(trial_end_form(&snap, None, end + DAY_S, end - TRIAL_END_SETTLING_S), Err(TrialEndRefused::Ending));
+        assert_eq!(trial_end_form(&snap, None, end + DAY_S, end + 60), Err(TrialEndRefused::Ending), "past its end, Stripe not yet done");
+        assert!(trial_end_form(&snap, None, end + DAY_S, end - TRIAL_END_SETTLING_S - 1).unwrap().is_some(), "an hour and a second before");
+        assert!(TrialEndRefused::Ending.message().contains("hour"));
+    }
+
     #[test]
     fn only_the_always_on_seat_is_for_sale_and_events_are_four() {
         assert_eq!(for_sale(SeatKind::SeatAlwaysOn), Ok(SeatKind::SeatAlwaysOn));
@@ -535,5 +681,31 @@ mod tests {
         let o = offer();
         assert_eq!((o.kind, o.seat_micros, o.included_micros, o.pack_micros), (SeatKind::SeatAlwaysOn, 200_000_000, crate::ledger::SEAT_ALWAYS_ON_INCLUDED, 25_000_000));
         assert_eq!(EVENTS.len(), 4);
+    }
+
+    /// Valid: the org's last payer buys again on its own customer.
+    #[test]
+    fn the_orgs_last_payer_buys_on_its_customer() {
+        assert_eq!(checkout_customer("ann", Some("ann"), Some("cus_org")), Some("cus_org"));
+    }
+
+    /// Invalid: anyone else in the org, an admin or a seat's holder, buys
+    /// on a customer of their own, as does anyone once the org's payer is
+    /// forgotten; an org with no customer (comped) lends none.
+    #[test]
+    fn anyone_but_the_last_payer_buys_on_a_customer_of_their_own() {
+        assert_eq!(checkout_customer("fay", Some("ann"), Some("cus_org")), None, "a seat's holder");
+        assert_eq!(checkout_customer("ann", None, Some("cus_org")), None, "no payer kept");
+        assert_eq!(checkout_customer("ann", Some("ann"), None), None, "no customer to lend");
+        assert_eq!(checkout_customer("fay", None, None), None);
+    }
+
+    /// Becoming invalid: the org's customer was its payer's; once another
+    /// person's Checkout pays for it, the first buys on one of their own.
+    #[test]
+    fn a_new_payer_takes_the_orgs_customer_from_the_last() {
+        assert_eq!(checkout_customer("ann", Some("ann"), Some("cus_org")), Some("cus_org"));
+        assert_eq!(checkout_customer("ann", Some("dee"), Some("cus_org")), None);
+        assert_eq!(checkout_customer("dee", Some("dee"), Some("cus_org")), Some("cus_org"));
     }
 }

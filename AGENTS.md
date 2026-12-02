@@ -21,13 +21,74 @@ platform concept.
 - `docs/published-fragments.md`: primitives that must stay expressible.
 - `docs/technical-debt-ledger.md`: the only place shortcuts may live;
   include the condition for removing each one.
-- Engineering style: `/Users/futurepaul/dev/finite/engineering-style/engineering-style.md`
-  on the Mac: hard cuts, limits, release assertions, typed errors, and
-  valid/invalid/replay/restart tests. Tooling is Rust.
+- Engineering style: `docs/engineering-style.md`: hard cuts, limits,
+  release assertions, typed errors, and valid/invalid/replay/restart tests.
+  Tooling is Rust.
+
+## How work is asked for
+
+A Linear ticket is a problem statement: what hurts, for whom, and why it
+matters. It is not a plan or a list of PRs. Plans, research and notes go
+in its comments or outside the repo, never in a commit.
+
+Its title names the problem, not the fix ("People can't delete a chat",
+not "Allow deleting chats"). Its description has these bold lead-ins, in
+this order, as the team's "Problem statement" template in Linear does:
+
+- **The problem:** what hurts, in one to three plain sentences.
+- **Who it hurts:** who runs into it, and when.
+- **Why it matters:** what it costs if left, and how often.
+- **How we know:** the evidence: a report, logs, steps, file:line refs.
+- **Done when:** an outcome someone can check, not a task list.
+
+Add **What a fix must keep:**, **Out of scope:**, **Open question:** or
+**Where the work is:** (links, not plans) only when there is something to
+say. One problem per ticket: a second one gets its own.
+
+Write the problem statement first, as a Linear ticket. A draft PR may
+come with it before Paul has said anything, and that is welcome: once he
+approves the problem, a ready PR can land fast. Paul's approval blesses
+the problem to move forward. It is his comment on the ticket in Linear,
+or his word to the coordinating session, which records it on the ticket.
+Once a problem is approved, its PRs may leave draft. Until then they stay
+drafts, and nothing merges. Merging still takes Paul's word on the
+evidence ("How work lands").
+
+His approval protects The Fragment Way, often as "yes, solve this, but
+don't do X, and line it up with One Right Way".
+He looks for:
+
+- pieces built one at a time that should be one abstraction;
+- a regression in quality;
+- work that is sloppy or not ready;
+- complication nobody needed, and gold plating.
+
+The patterns are emergent, named as Paul finds them. So far:
+
+- **One Right Way:** one permission decision for every caller
+  (`fragment_core::permit`).
+- **One Pipe:** every paid call goes through one gateway and is billed
+  there, with no hooks scattered elsewhere.
+- **Untangle:** a typical change lands in one place, and state is derived
+  from its one authority, never a copy kept in sync.
+
+Say in the PR which pattern your change follows, or that it follows none.
+In Paul's words:
+
+- "find a simple understandable core model from which the right things
+  emerge. don't let codex trick you into making 10,000 little edge case
+  edits" (2026-11-23)
+- "if two PRs are meaningless without each other, why aren't they one PR?
+  … avoid xeno's paradoxes!" (2026-11-24)
+
+If a rule here fights the task in front of you, say so plainly, and get
+Paul's sign-off before you break it.
 
 ## Where things live
 
-- `cell/`: Rust Worker and JS shims; `cell/shell/`: platform pages.
+- `cell/`: Rust Worker and JS shims; `cell/shell/`: platform pages. The
+  same crate built with `--features admin` is the operators' admin
+  Worker (`cell/src/admin.rs`, `cell/wrangler.admin.jsonc`).
 - `cli/`: CLI; `xtask/`: build, check, dev, e2e, deployment tooling.
 - `crates/proto`: wire types; `crates/core`: pure logic and state machines;
   `crates/nip98`: authentication; `crates/templates`: release assets;
@@ -63,6 +124,10 @@ supports wasm32 (Apple's does not; `brew install llvm`, Nix, or
   (`crates/proto/wire.lock`) from `crates/proto`'s routes and types.
   Check fails on a change an older client would feel; retire a fact in
   `crates/proto/wire.retired` only once its clients are gone.
+- `cargo xtask skills-catalog`: write the index of Hermes'
+  optional skills (`cell/shell/optional-skills-hermes.json`) from the pinned
+  Hermes image, through Docker. Run it when the pin moves; a host test
+  fails while the catalog names another image (its tag or its digest).
 - `cargo xtask dev [--clean] [--real-agent [--models <config>]]`: dev stack
   at :8790, fragments at `http://<name>.fragment.localhost:8790/`.
   Default vendors are fakes. `--real-agent` calls real text models using
@@ -103,12 +168,16 @@ tests faster than CI does, so run them here. Work is ready only when you
 can show evidence that it does what it claims and breaks nothing else.
 "It compiles" and "the tests I wrote pass" are not evidence.
 
-Put an evidence pack in the PR body and in your report:
+The PR body follows `.github/pull_request_template.md`. A bot closes a
+PR whose body doesn't; fix the body and reopen it. #1540 is a good
+example. Under "Why this design", and in your report, put an evidence
+pack:
 
 - **What and why:** what changed and why, in plain words. Say whether it
   touches the wire, stored rows or money.
 - **What ran:** each command with its result and counts, on the final head
-  merged with current `master`:
+  merged with `master` as it was when the proof started; name both SHAs.
+  `master` moving while a proof runs doesn't restart it:
   - `cargo xtask check`.
   - `cargo xtask e2e --only …` for every section that covers a changed file.
     Grep `crates/e2e` for each file and run every lane that uses it.
@@ -123,7 +192,16 @@ Put an evidence pack in the PR body and in your report:
     that you watched it fail.
   - Anything a person sees comes with screenshots of the real app against
     a dev stack: web at 1280 and 390 px, iOS from the simulator, light and
-    dark where it matters. Nothing staged or mocked.
+    dark where it matters. Nothing staged or mocked. Attach them to the PR
+    with the gh CLI, which uploads images and videos; a screenshot that
+    stays on your machine isn't evidence, and none goes in the repo:
+
+    ```sh
+    gh pr create --title "…" --body "…" --attach './after.png#The new sheet'
+    gh pr edit 123 --attach ./after-390-dark.png     # appended to the body
+    gh pr comment 123 --body "Before and after:" \
+      --attach ./before.png --attach ./after.png
+    ```
   - When only the real platform can tell, run a hosted check against
     preview (`cargo xtask e2e --hosted`, preview account only).
 - **Gaps:** what you didn't verify and what could still go wrong. Never
@@ -134,8 +212,43 @@ hit blocks: wrong money, lost or wrong data, a crash, a broken or slowed
 call, or a security hole. Fix those, and file anything else in Linear. A
 second round only checks the fixes, and there is no third.
 
-Keep PRs small and many. Ten small proven PRs land faster and safer than
-one large one.
+Keep PRs small, and each one whole: one thing that stands on its own,
+something a person can use or a step that is safe and useful by itself.
+If two PRs mean nothing without each other, they are one PR. Split when
+a piece stands alone, or must wait (a deletion after a migration has
+run). A plan that grows a PR each review round is a smell; merge the
+pieces back.
+
+### Hit every surface
+
+The most common gap is a change that works where it was tested and is
+missing everywhere else. Before you call it done, say which of these
+applied:
+
+- **Clients:** the web shell (`cell/shell/`), the iOS app and the CLI.
+- **Runtimes:** Hermes and Claude. Each offers only what it supports
+  (`cell/shell/agent-runtimes.js`), so decide for each one, even when the
+  answer is "not here".
+- **The agent:** can an agent do it too (a skill, the CLI), or only a
+  person?
+- **The wire:** `crates/proto`, then `cargo xtask wire`. Older clients
+  must still read every answer.
+- **Self-host:** celld looks like Cloudflare to the cell; there are no
+  runtime shims in `cell/`.
+- **Reverse states:** every way in needs a way out and a way to see it:
+  archive and unarchive, link and unlink, delete. A one-way door is a bug.
+
+### Ways to hurt yourself
+
+- **Killing by pattern.** `pkill -f` and `pgrep` match your own shell,
+  whose command holds the pattern, and other sessions' stacks. Kill only a
+  PID you started, or a dev stack by its own process group.
+- **The shared dev port.** :8790 is Paul's `cargo xtask dev`. Run yours on
+  another port.
+- **Printing what is secret.** Never print a secret, a deploy config or
+  the CLI's config (it holds a key), not even to check it.
+- **Sweeping commits.** Never run `git add -A`, since a dev stack's files
+  sit beside yours, or `cargo fmt`, which reformats all of `cell/`.
 
 ## How work lands
 
@@ -154,10 +267,17 @@ one large one.
 
 ## Rules and approvals
 
+- When a documented decision changes, rewrite its text; don't append
+  another account of the new behavior. Most code changes need no doc
+  change: agents can read the code.
 - Prefer an idiomatic Cloudflare feature, standard crate or maintained
   library when it simplifies the stack. Bespoke code needs its reason
   beside it (comment, decision or debt entry). A build step is welcome
   when it buys significant simplification or safety.
+- Shell, templates and platform pages load no script, stylesheet or font
+  from another domain (a security hole and a privacy leak): serve it
+  ourselves in the release's files, async if it helps. `cargo xtask
+  check` enforces it (`xtask/src/remote_loads.rs`).
 - Each runtime offers what it supports: the UI shows only what an agent's
   runtime can do (`cell/shell/agent-runtimes.js`), and we don't build
   parity across runtimes.

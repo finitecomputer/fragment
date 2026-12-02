@@ -106,13 +106,16 @@ pub struct Seen {
     pub dials: u64,
     pub closes: Vec<u16>,
     pub interrupted: u64,
+    /// Every `interrupt_inbound` heard, a turn running for it or not.
+    pub interrupts_heard: u64,
     /// Ops it sent, in order.
     pub ops: Vec<String>,
     /// While away it does not dial.
     pub away: bool,
     /// While deaf it stays on its socket and drops every inbound unheard
-    /// and unacked (a gateway that dies before it takes a turn).
+    /// and unacked (a gateway that dies before it takes a turn), counted.
     pub deaf: bool,
+    pub dropped: u64,
     /// Its turns' wait between drafts (ms).
     pub turn_ms: u64,
     /// How long an approval waits for its answer (Hermes'
@@ -344,13 +347,17 @@ async fn serve(seen: Arc<Mutex<Seen>>, ws: net::ClientWs, addr: std::net::Socket
                     }
                 }
                 Some("interrupt_inbound") => {
+                    seen.lock().unwrap().interrupts_heard += 1;
                     let chat = f["chat_id"].as_str().unwrap_or("").to_string();
                     if let Some(tx) = gw.turns.lock().unwrap().get(&chat) {
                         let _ = tx.send(Heard::Interrupt);
                     }
                 }
                 Some("inbound") => {
-                    if seen.lock().unwrap().deaf {
+                    if seen.lock().map(|mut s| {
+                        s.dropped += u64::from(s.deaf);
+                        s.deaf
+                    }).unwrap() {
                         continue;
                     }
                     let event = f["event"].clone();
@@ -664,6 +671,31 @@ async fn turn(gw: &Gateway, event: Value, mut rx: mpsc::UnboundedReceiver<Heard>
             gw.act(react("👀", true)).await;
             return;
         }
+        if text.contains("then call") {
+            // `… then call`: the clarify answered, the model's next response
+            // is a tool call alone: its intent on the activity socket (as
+            // Hermes' post_api_request says it), then the tool runs until an
+            // interrupt stops it
+            let base = Base { host: gw.addr.ip().to_string(), port: gw.addr.port(), prefix: String::new() };
+            let mut activity = net::connect_ws(&base, "/relay/activity", &[("authorization", bearer(&gw.id, &gw.secret))]).await.unwrap();
+            activity.next().await.unwrap().unwrap();
+            let frame = json!({ "turn": mid, "response": "r1", "call": { "position": 0, "tool_call_id": "call1", "tool": "terminal", "args": "{}" } });
+            activity.send(Message::text(frame.to_string())).await.unwrap();
+            assert_eq!(activity.next().await.unwrap().unwrap().into_text().unwrap(), "called");
+            activity.close(None).await.unwrap();
+            gw.seen.lock().unwrap().ops.push("called".into());
+            // the tool runs: an interrupt stops it
+            loop {
+                match rx.recv().await {
+                    Some(Heard::Interrupt) | None => break,
+                    _ => {}
+                }
+            }
+            gw.seen.lock().unwrap().interrupted += 1;
+            done();
+            gw.act(react("👀", true)).await;
+            return;
+        }
         reply = format!("{reply} (chose: {})", chose.unwrap_or_default());
     }
     if gw.seen.lock().unwrap().dead {
@@ -741,6 +773,13 @@ async fn http(gw: &Gateway, method: &str, path: &str, content_type: Option<&str>
 /// that of `id` and `secret`: whether it was taken.
 pub async fn upload_to(addr: std::net::SocketAddr, id: &str, secret: &str, bytes: &[u8]) -> bool {
     http_to(addr, id, secret, "POST", "/relay/media", Some("image/png"), bytes).await.is_some()
+}
+
+/// A file the relay hosts at `url` (`/relay/media/<id>`), fetched as Hermes
+/// fetches an inbound's media, its token that of `id` and `secret`.
+pub async fn download_from(addr: std::net::SocketAddr, id: &str, secret: &str, url: &str) -> Option<Vec<u8>> {
+    let path = url.split_once("/relay/media/").map(|(_, m)| format!("/relay/media/{m}"))?;
+    http_to(addr, id, secret, "GET", &path, None, &[]).await
 }
 
 async fn http_to(addr: std::net::SocketAddr, id: &str, secret: &str, method: &str, path: &str, content_type: Option<&str>, body: &[u8]) -> Option<Vec<u8>> {

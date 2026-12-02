@@ -1,9 +1,11 @@
 import Foundation
 import Observation
 import UIKit
+import WebKit
 import ImageIO
 import UniformTypeIdentifiers
 import Synchronization
+import SwiftUI
 import Testing
 @testable import Fragment
 
@@ -57,6 +59,74 @@ struct ShellTests {
         #expect(!session.read)
         session.beginEmpty()
         #expect(session.read)
+    }
+
+    /// The sidebar's New chat makes a chat with its agent, listed and shown
+    /// at once as empty, and takes the one readied for them if there is one.
+    /// An answer to an agent's question that isn't taken (here refused, as
+    /// one to a question no longer kept is) is said, and the question is
+    /// open again: never dropped without a word (chat.js `answer`).
+    @Test func aRefusedAnswerIsSaidAndTheQuestionOpensAgain() async throws {
+        let chat = FragmentSummary(name: "talk--q1", kind: "chat")
+        let route = "POST /api/f/\(chat.name)/channels/chat"
+        let stub = Stub { seen, _ in seen.route == route ? (403, #"{"error":"forbidden","message":"That question is gone."}"#) : (404, "{}") }
+        let api = try stub.api()
+        defer { try? ChatDraftStore.removeAccount(api: api) }
+        let session = ChatSession(fragment: chat, api: api)
+        let question = ChannelRecord(channel: "work", seq: 7, at: 0, principal: "npub1agent", kind: "message",
+                                     body: .object(["kind": .string("turn.prompt"), "turn": .string("t1"), "prompt": .string("p1")]))
+        await session.answer(question, option: "words", words: "purple")
+        #expect(stub.seen.filter { $0.route == route }.count == 1)
+        #expect(session.answering[question.id] == nil)
+        #expect(session.error == "Your answer was not sent: That question is gone.")
+    }
+
+    @Test func aChatStartedFromTheSidebarIsListedAndShownEmpty() async throws {
+        let stub = Stub { seen, _ in
+            switch seen.route {
+            case "POST /api/fragments": return (200, #"{"name":"mobile-chat--x1","npub":"npub1c"}"#)
+            case "GET /api/f/moss--a1/status": return (200, #"{"npub":"npub1moss"}"#)
+            case "PUT /api/f/mobile-chat--x1/members/npub1moss": return (200, "{}")
+            default: return (404, "{}")
+            }
+        }
+        let api = try stub.api()
+        defer { try? ChatDraftStore.removeAccount(api: api) }
+        let library = Library(), agent = FragmentSummary(name: "moss--a1", kind: "agent")
+        library.readyChat(with: agent, api: api)
+        let chat = try await library.startChat(with: agent, api: api)
+        #expect(chat.name == "mobile-chat--x1" && chat.agents == ["npub1moss"])
+        #expect(library.fragments.first?.name == chat.name && library.unfinishedChat == nil)
+        #expect(library.focusOnOpen == chat.name, "it opens ready to write in")
+        #expect(try library.session(for: chat, api: api).read)
+        #expect(stub.seen.filter { $0.route == "POST /api/fragments" }.count == 1)
+    }
+
+    /// While the sidebar's New chat starts a chat, Home's send waits, and
+    /// another New chat too (`creating`, as Home's own send holds them): two
+    /// starts for one agent would share one readied chat.
+    @Test func aChatStartingFromTheSidebarHoldsHomesSend() async throws {
+        let gate = Gate()
+        let stub = Stub { seen, _ in
+            switch seen.route {
+            case "POST /api/fragments": return (200, #"{"name":"mobile-chat--x2","npub":"npub1c"}"#)
+            case "GET /api/f/moss--a1/status": return (200, #"{"npub":"npub1moss"}"#)
+            case "PUT /api/f/mobile-chat--x2/members/npub1moss": gate.pass(); return (200, "{}")
+            default: return (404, "{}")
+            }
+        }
+        let api = try stub.api()
+        defer { try? ChatDraftStore.removeAccount(api: api) }
+        let library = Library(), agent = FragmentSummary(name: "moss--a1", kind: "agent")
+        library.fragments = [agent]
+        library.home.text = "hello"
+        #expect(library.canLaunch)
+        let starting = Task { try await library.startChat(with: agent, api: api) }
+        try await waitUntil("the join is asked") { stub.seen.contains { $0.route == "PUT /api/f/mobile-chat--x2/members/npub1moss" } }
+        #expect(library.creating && !library.canLaunch, "Home's send waits")
+        gate.open()
+        _ = try await starting.value
+        #expect(!library.creating && library.canLaunch, "and goes once the chat is made")
     }
 
     /// A chat readied as a memo records is the one its message takes: made
@@ -398,6 +468,98 @@ struct ShellTests {
         #expect(try route("mailto:someone@example.com", clicked: true) == .leave)
     }
 
+    /// An address leaving the sheet that opens another app names it for
+    /// "Open in …?": the person's own where they choose a default app,
+    /// FaceTime and the App Store by name, any other by its scheme. The web
+    /// names none: it leaves unasked.
+    @Test func aSheetNamesTheAppAnAddressOpens() throws {
+        func opener(_ raw: String) throws -> String? { WebLinks.opener(try #require(URL(string: raw))) }
+        for raw in ["https://example.com/", "http://example.com/", "HTTPS://example.com/"] { #expect(try opener(raw) == nil, "\(raw) asks nothing") }
+        for (raw, app) in [("tel:+15555550100", "your phone app"), ("SMS:+15555550100", "your messaging app"),
+                           ("mailto:someone@example.com", "your email app"), ("maps://?q=x", "your maps app"),
+                           ("facetime:someone@example.com", "FaceTime"), ("itms-apps://apps.apple.com/app/id1", "the App Store"),
+                           ("someapp://do/thing", "\u{201C}someapp\u{201D}")] {
+            #expect(try opener(raw) == app)
+        }
+    }
+
+    /// A page's way to another app opens it only once its person says so,
+    /// in a real web view: a script's `click()` on a link (WebKit reports it
+    /// as a tap), a new window's link, `window.open` and a script's own
+    /// navigation are each asked, and only a yes hands the address on. The
+    /// web leaves unasked, a script's redirect too (FIN-681).
+    @Test func aSheetsPageOpensAnotherAppOnlyOnceItsPersonSays() async throws {
+        let fragment = try #require(URL(string: "http://notes.fragment.localhost:8790/"))
+        @MainActor final class Seen { var asked: [String] = []; var opened: [String] = [] }
+        /// What a page of the fragment running `script` asks and hands on,
+        /// its person answering `yes`, once `events` have come (or 20 s: a
+        /// test run's first web view starts its web process cold).
+        func run(_ script: String, yes: Bool = false, events: Int = 1) async throws -> Seen {
+            let seen = Seen()
+            let coordinator = WebContent.Coordinator(origin: fragment, platform: try #require(URL(string: "http://127.0.0.1:8790")),
+                                                     page: WebPage(), openLink: { _ in false }, loading: .constant(true), error: .constant(nil))
+            coordinator.lets = { _, url in seen.asked.append(url.absoluteString); return yes }
+            coordinator.handOff = { seen.opened.append($0.absoluteString) }
+            let configuration = WKWebViewConfiguration()
+            // a new window without a tap, which iOS would otherwise block before the sheet sees it
+            configuration.preferences.javaScriptCanOpenWindowsAutomatically = true
+            let web = WKWebView(frame: .zero, configuration: configuration)
+            web.navigationDelegate = coordinator; web.uiDelegate = coordinator
+            web.loadHTMLString("""
+                <!doctype html><a id="call" href="tel:+15555550100">Call</a>
+                <a id="text" target="_blank" href="sms:+15555550100">Text</a><script>\(script)</script>
+                """, baseURL: fragment)
+            for _ in 0..<400 where seen.asked.count + seen.opened.count < events { try await Task.sleep(for: .milliseconds(50)) }
+            withExtendedLifetime((web, coordinator)) {}
+            return seen
+        }
+        // what is asked, and what is handed on: a script's click, its person saying No, then Open
+        let clicked = try await run(#"document.getElementById("call").click()"#)
+        #expect([clicked.asked, clicked.opened] == [["tel:+15555550100"], []], "a script's click is asked, and No opens nothing")
+        let allowed = try await run(#"document.getElementById("call").click()"#, yes: true, events: 2)
+        #expect([allowed.asked, allowed.opened] == [["tel:+15555550100"], ["tel:+15555550100"]], "Open hands it on")
+        let window = try await run(#"document.getElementById("text").click()"#)
+        #expect([window.asked, window.opened] == [["sms:+15555550100"], []], "a new window's link is asked")
+        let opened = try await run(#"window.open("someapp://do/thing")"#)
+        #expect([opened.asked, opened.opened] == [["someapp://do/thing"], []], "window.open is asked")
+        let navigated = try await run(#"location.href = "mailto:someone@example.com""#)
+        #expect([navigated.asked, navigated.opened] == [["mailto:someone@example.com"], []], "a script's navigation is asked")
+        let web = try await run(#"location.href = "https://example.com/paid""#)
+        #expect([web.asked, web.opened] == [[], ["https://example.com/paid"]], "the web leaves unasked")
+    }
+
+    /// The sheet's question always answers, and one shows at a time, in a
+    /// window of the test host: a second asked while one shows, or while
+    /// one goes away, is Cancel at once; one taken away unanswered (its
+    /// sheet swiped down) answers Cancel; and the next is asked again.
+    @Test(.timeLimit(.minutes(1))) func aSheetsQuestionAlwaysAnswersOneAtATime() async throws {
+        let scene = try #require(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        let sheet = UIViewController()
+        window.rootViewController = sheet
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        let web = WKWebView()
+        sheet.view.addSubview(web)
+        let call = try #require(URL(string: "tel:+15555550100"))
+        /// Asked, and shown: its answer to come.
+        func shown() async throws -> Task<Bool, Never> {
+            let asked = Task { await WebContent.Coordinator.asksToOpen(web, call) }
+            for _ in 0..<200 where !(sheet.presentedViewController is UIAlertController) { try await Task.sleep(for: .milliseconds(50)) }
+            let alert = try #require(sheet.presentedViewController as? UIAlertController)
+            #expect(alert.title == "Open in your phone app?" && alert.message == "tel:+15555550100" && alert.actions.map(\.title) == ["Cancel", "Open"])
+            return asked
+        }
+        let first = try await shown()
+        #expect(await WebContent.Coordinator.asksToOpen(web, call) == false, "a second while one shows: Cancel at once")
+        sheet.dismiss(animated: true)
+        #expect(await WebContent.Coordinator.asksToOpen(web, call) == false, "a second while one goes away: Cancel at once")
+        #expect(await first.value == false, "taken away unanswered: Cancel")
+        let next = try await shown()
+        sheet.dismiss(animated: false)
+        #expect(await next.value == false, "and the next was asked")
+    }
+
     /// A message's links are the URLs its words link, as drawn: Markdown
     /// targets whole (parentheses, a final `!`), `<autolinks>`, and bare
     /// URLs, which end before trailing punctuation.
@@ -720,26 +882,17 @@ struct ShellTests {
         #expect(again === library.sessions["draft-3"])
     }
 
-    @Test func renameKeepsTheManifestAndDeploysIt() async throws {
+    @Test func renameSetsItsFaceAndCommitsNothing() async throws {
         let stub = Stub { seen, _ in
-            switch seen.route {
-            case "GET /api/f/talk--c1/manifest": (200, #"{"name":"talk--c1","meta":{"title":"Old","template":"chat"},"channels":{"chat":{}}}"#)
-            case "POST /api/f/talk--c1/files": (200, #"{"commit":"abc"}"#)
-            case "POST /api/f/talk--c1/deploy": (200, #"{"live":"abc","canonical":"https://talk--c1.finite.test/"}"#)
-            default: (404, "{}")
-            }
+            seen.route == "PUT /api/f/talk--c1/face" ? (200, #"{"title":"A name to keep"}"#) : (404, "{}")
         }
         let api = try stub.api()
         let chat = FragmentSummary(name: "talk--c1", kind: "chat")
         await #expect(throws: APIError.self) { try await api.rename(chat, title: "   ") }
         #expect(stub.seen.isEmpty)
         try await api.rename(chat, title: "  A name to keep ")
-        #expect(stub.seen.map(\.route) == ["GET /api/f/talk--c1/manifest", "POST /api/f/talk--c1/files", "POST /api/f/talk--c1/deploy"])
-        let file = stub.seen[1].json["files"].array.first
-        #expect(file?["path"].string == "fragment.json")
-        let manifest = try JSONDecoder().decode(JSONValue.self, from: Data(try #require(file?["text"].string).utf8))
-        #expect(manifest["meta"] == .object(["title": .string("A name to keep"), "template": .string("chat")]))
-        #expect(manifest["channels"] == .object(["chat": .object([:])]))
+        #expect(stub.seen.map(\.route) == ["PUT /api/f/talk--c1/face"])
+        #expect(stub.seen[0].json == .object(["title": .string("A name to keep")]))
     }
 
     @Test func archivingIsThePersonsOwnView() async throws {
@@ -799,11 +952,9 @@ struct ShellTests {
             case "GET /api/fragments": (200, list)
             case "GET /api/f/moss--a1/status": (200, #"{"npub":"npub1moss","urls":{"canonical":"https://moss--a1.finite.test/"}}"#)
             case "GET /api/f/trip--c1/channels/chat", "GET /api/f/named--c2/channels/chat": (200, first)
-            case "GET /api/f/trip--c1/manifest": (200, #"{"template":"chat","meta":{"title":"New chat"}}"#)
-            // renamed on the web after the list was read
-            case "GET /api/f/named--c2/manifest": (200, #"{"template":"chat","meta":{"title":"Our plans"}}"#)
-            case "POST /api/f/trip--c1/files": (200, #"{"commit":"c1"}"#)
-            case "POST /api/f/trip--c1/deploy": (200, #"{"deployed":true}"#)
+            case "PUT /api/f/trip--c1/face": (200, #"{"title":"Plan a weekend trip to the coast with the whole…"}"#)
+            // renamed on the web after the list was read: its title is no longer untitled
+            case "PUT /api/f/named--c2/face": (409, #"{"error":"conflict","message":"its title is no longer \"New chat\""}"#)
             default: (404, #"{"error":"not_found","message":"no route \#(seen.route)"}"#)
             }
         }
@@ -811,12 +962,10 @@ struct ShellTests {
         let library = Library()
         await library.load(api)
         await library.load(api)
-        let writes = stub.seen.filter { $0.method == "POST" }
-        #expect(writes.map(\.path) == ["/api/f/trip--c1/files", "/api/f/trip--c1/deploy"])
-        let files = try #require(writes.first?.json)
-        #expect(files["message"].string == "its title, from its first message")
-        let manifest = try JSONDecoder().decode(JSONValue.self, from: Data((files["files"].array.first?["text"].string ?? "").utf8))
-        #expect(manifest["meta"]["title"].string == "Plan a weekend trip to the coast with the whole…" && manifest["template"].string == "chat")
+        let writes = stub.seen.filter { $0.method == "PUT" }
+        #expect(writes.map(\.path).sorted() == ["/api/f/named--c2/face", "/api/f/trip--c1/face"], "each once: one renamed meanwhile is not asked again")
+        let trip = try #require(writes.first { $0.path == "/api/f/trip--c1/face" }?.json)
+        #expect(trip == .object(["title": .string("Plan a weekend trip to the coast with the whole…"), "was": .string("New chat")]))
         #expect(stub.seen.filter { $0.path == "/api/f/trip--c1/channels/chat" }.count == 1, "once a session")
         #expect(stub.seen.first { $0.path == "/api/f/trip--c1/channels/chat" }?.query == ["after": "0", "limit": "20"])
         // another's chat, and one with nothing said, are never read for it
@@ -832,16 +981,13 @@ struct ShellTests {
             switch seen.route {
             case "GET /api/fragments": (200, list)
             case "GET /api/f/nel--c1/channels/chat": (200, page)
-            case "GET /api/f/nel--c1/manifest": (200, #"{"template":"chat","meta":{"title":"New chat"}}"#)
-            case "POST /api/f/nel--c1/files": (200, #"{"commit":"c1"}"#)
-            case "POST /api/f/nel--c1/deploy": (200, #"{"deployed":true}"#)
+            case "PUT /api/f/nel--c1/face": (200, #"{"title":"x"}"#)
             default: (404, #"{"error":"not_found","message":"no route"}"#)
             }
         }
         await Library().load(try stub.api())
-        let files = try #require(stub.seen.first { $0.route == "POST /api/f/nel--c1/files" }?.json)
-        let manifest = try JSONDecoder().decode(JSONValue.self, from: Data((files["files"].array.first?["text"].string ?? "").utf8))
-        #expect(manifest["meta"]["title"].string == "x\u{85}", "as the web writes it")
+        let face = try #require(stub.seen.first { $0.route == "PUT /api/f/nel--c1/face" }?.json)
+        #expect(face["title"].string == "x\u{85}", "as the web writes it")
     }
 
     /// The web's semantics, code point for code point: lines split on LF

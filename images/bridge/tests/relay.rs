@@ -28,7 +28,7 @@ fn bound_port() -> std::net::TcpListener {
 
 fn relay(port: &std::net::TcpListener, dir: &std::path::Path) -> Box<Relay> {
     let listen = port.local_addr().unwrap();
-    Box::new(Relay { config: RelayConfig { listen, gateway_id: "computer-test".into(), secret: SECRET.into(), media_dir: dir.join("relay-media"), media_max_bytes: fragment_bridge::limits::SCRATCH_MAX_BYTES, media_local: true }, listener: port.try_clone().unwrap() })
+    Box::new(Relay { config: RelayConfig { listen, gateway_id: "computer-test".into(), secret: SECRET.into(), media_dir: dir.join("relay-media"), media_max_bytes: fragment_bridge::limits::SCRATCH_MAX_BYTES, media_local: true, home: None }, listener: port.try_clone().unwrap() })
 }
 
 fn replies(w: &World, chat: &str) -> Vec<Value> {
@@ -79,10 +79,54 @@ async fn a_reply_with_steps_and_drafts() {
     hermes.with(|s| {
         let e = &s.heard[0];
         assert_eq!(e["source"]["profile"], "juniper--k3x9", "routed to the agent's profile");
-        assert_eq!(e["source"]["chat_id"], wire::chat_id(&chat, "juniper--k3x9"));
+        assert_eq!(e["source"]["chat_id"], wire::chat_id(&chat, "juniper--k3x9", None));
         assert_eq!(e["source"]["user_name"], "paul");
         assert_eq!(e["message_id"], turn);
     });
+    bridge.stop().await;
+}
+
+/// Goal (FIN-508, a session per room): what an agent's door heard in two
+/// rooms of its chat reaches Hermes as two chats of their own (each its
+/// own session), each said by its speaker by name, door and room, told
+/// where it is and what was said there just before; its owner's words on
+/// the chat's page stay the chat's own. The same record unstamped (no
+/// door's: `author`), in a chat that is no door of the agent's, is its
+/// carrier's, in no room.
+#[tokio::test]
+async fn each_room_of_a_door_is_a_chat_of_its_own_to_hermes() {
+    let (fake, bridge, hermes, _dir) = setup("relay-rooms", &["juniper"]).await;
+    let door = fake.connector("slack", "juniper", Some("slack"));
+    let plain = fake.connector("plain", "juniper", None);
+    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 3).await;
+    let heard = |room: &str, from: &str, who: &str, text: &str| {
+        json!({ "text": text, "to": ["npub1juniper"], "heard": { "via": "slack", "from": from, "name": who },
+                "room": { "id": room, "name": format!("#{}", room.to_lowercase()) }, "context": [{ "name": "Sam", "text": "deploy started" }] })
+    };
+    let turn = |chat: &str, said: &Value| records::turn_id("juniper--k3x9", chat, "chat", said["seq"].as_u64().unwrap());
+    let ended = |w: &World, chat: &str, t: &str| w.bodies(chat, "work", "turn.end").iter().any(|e| e["turn"] == t);
+    let a = fake.say_as_door(&door, "npub1slack", heard("C0123", "U0456", "Maple", "is it green?"));
+    fake.until(WAIT, "the first room's turn", |w| ended(w, &door, &turn(&door, &a))).await;
+    let b = fake.say_as_door(&door, "npub1slack", heard("D0789", "U0789", "Rowan", "hello"));
+    fake.until(WAIT, "the second room's turn", |w| ended(w, &door, &turn(&door, &b))).await;
+    let c = fake.say(&door, "npub1paul", json!({ "text": "from the page" }));
+    fake.until(WAIT, "the page's turn", |w| ended(w, &door, &turn(&door, &c))).await;
+    let d = fake.say(&plain, "npub1plain", heard("C0123", "U0456", "Maple", "not through a door"));
+    fake.until(WAIT, "the plain chat's turn", |w| ended(w, &plain, &turn(&plain, &d))).await;
+    hermes.with(|s| {
+        let of = |t: &str| s.heard.iter().find(|e| e["message_id"] == t).cloned().expect("heard");
+        let (a, b, c, d) = (of(&turn(&door, &a)), of(&turn(&door, &b)), of(&turn(&door, &c)), of(&turn(&plain, &d)));
+        assert_eq!(a["source"]["chat_id"], wire::chat_id(&door, "juniper--k3x9", Some("C0123")));
+        assert_eq!(b["source"]["chat_id"], wire::chat_id(&door, "juniper--k3x9", Some("D0789")));
+        assert_eq!(c["source"]["chat_id"], wire::chat_id(&door, "juniper--k3x9", None), "the page's: the chat's own");
+        assert_eq!(d["source"]["chat_id"], wire::chat_id(&plain, "juniper--k3x9", None), "no door: no room");
+        assert_eq!((a["source"]["user_name"].as_str(), a["source"]["user_id"].as_str()), (Some("Maple · Slack · #c0123"), Some("slack:U0456")));
+        assert_eq!(d["source"]["user_id"], "npub1plain", "its carrier's");
+        let context = |e: &Value| e["context"].as_array().into_iter().flatten().filter_map(|i| i["text"].as_str()).collect::<Vec<_>>().join("\n");
+        assert!(context(&a).contains("You are in Slack #c0123") && context(&a).contains("Maple is not your owner.") && context(&a).contains("> Sam: deploy started"), "{}", context(&a));
+        assert!(!context(&c).contains("You are in"), "the page's turn is told no room: {}", context(&c));
+    });
+    fake.with(|w| assert_eq!(replies(w, &door).iter().find(|r| r["turn"] == turn(&door, &a)).map(|r| r["text"].clone()), Some(json!("echo: [Maple · Slack · #c0123] is it green?"))));
     bridge.stop().await;
 }
 
@@ -421,8 +465,61 @@ async fn a_card_answered_by_a_message_through_the_relay() {
     fake.until(WAIT, "the second turn's end", |w| !work_of(w, &chat, &again, "turn.end").is_empty()).await;
     let told = format!("[paul sent a file: 'basil.png' (image/png). It is on your computer at: {}]", dir.join("media").join(&sha).display());
     hermes.with(|s| assert_eq!(s.heard.last().map(|e| e["text"].clone()), Some(json!(told)), "where the file is, in its answer's words: {:?}", s.heard));
+    hermes.with(|s| assert!(s.heard.last().is_some_and(|e| e.get("media").is_none()), "a picture is its words alone, as the clarify takes words: {:?}", s.heard.last()));
     fake.with(|w| assert_eq!(w.bodies(&chat, "work", "turn.start").len(), 2, "the answer started no turn"));
     assert_eq!(std::fs::read(dir.join("media").join(&sha)).expect("the file"), b"a photo of basil");
+    bridge.stop().await;
+}
+
+/// Goal (Austin, 2026-11-17: a voice memo sent as the answer to a question
+/// in words reached Hermes as its file's line alone, so Hermes never
+/// transcribed it and the agent did, itself): an answer in words that is a
+/// voice memo comes to Hermes with its audio as its media, as a turn's
+/// start's does, which Hermes transcribes and answers its clarify with;
+/// its words still name where the file is. Method: the scripted gateway's
+/// card, "Other" pressed with no words, a WAV said as the answer; what
+/// Hermes heard last, and its media fetched as Hermes fetches it.
+#[tokio::test]
+async fn a_voice_memo_answer_brings_hermes_its_audio() {
+    let (fake, bridge, hermes, dir) = setup("relay-voice-answer", &["juniper"]).await;
+    let chat = fake.chat("talk", &["juniper"]);
+    let bytes = bytes::Bytes::from_static(b"RIFF a voice memo saying blue");
+    let sha = records::hex(&<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+    fake.with(|w| w.fragments.get_mut(&chat).unwrap().blobs.insert(sha.clone(), ("audio/wav".into(), bytes.clone())));
+    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    let asked = fake.say(&chat, &person("paul"), json!({ "text": "clarify a color" }));
+    let turn = records::turn_id("juniper--k3x9", &chat, "chat", asked["seq"].as_u64().unwrap());
+    fake.until(WAIT, "the clarify's card", |w| !work_of(w, &chat, &turn, "turn.prompt").is_empty()).await;
+    let p = fake.with(|w| work_of(w, &chat, &turn, "turn.prompt")[0].clone());
+    fake.say(&chat, &person("paul"), json!({ "kind": "prompt_response", "prompt": p["prompt"], "option": "other" }));
+    fake.until(WAIT, "the chat told whose answer it waits for", |w| !work_of(w, &chat, &turn, "turn.asked").is_empty()).await;
+    fake.say(&chat, &person("paul"), json!({ "attachments": [{ "sha256": sha, "size": bytes.len(), "type": "audio/wav", "name": "voice-memo.wav" }] }));
+    fake.until(WAIT, "the turn's end", |w| !work_of(w, &chat, &turn, "turn.end").is_empty()).await;
+    let heard = hermes.with(|s| s.heard.last().cloned()).expect("Hermes heard the answer");
+    let told = format!("[paul sent a file: 'voice-memo.wav' (audio/wav). It is on your computer at: {}]", dir.join("media").join(&sha).display());
+    assert_eq!(heard["text"], json!(told), "its words still name the file: {heard}");
+    let media = heard["media"].as_array().cloned().unwrap_or_default();
+    assert_eq!(media.len(), 1, "its audio is its media: {heard}");
+    assert_eq!(media[0]["mime"], "audio/wav", "{heard}");
+    let url = media[0]["url"].as_str().unwrap_or("");
+    assert_eq!(heard["media_urls"], json!([url]), "{heard}");
+    let addr: std::net::SocketAddr = url.strip_prefix("http://").and_then(|r| r.split_once('/')).and_then(|(a, _)| a.parse().ok()).expect("the relay's own address");
+    assert_eq!(support::hermes::download_from(addr, "computer-test", SECRET, url).await.as_deref(), Some(&bytes[..]), "the memo itself, at {url}");
+    fake.with(|w| assert_eq!(w.bodies(&chat, "work", "turn.start").len(), 1, "the answer started no turn"));
+
+    // words typed with a memo are a written answer: Hermes would answer a
+    // clarify heard in audio with the audio's words alone
+    let asked = fake.say(&chat, &person("paul"), json!({ "text": "clarify again" }));
+    let again = records::turn_id("juniper--k3x9", &chat, "chat", asked["seq"].as_u64().unwrap());
+    fake.until(WAIT, "the second card", |w| !work_of(w, &chat, &again, "turn.prompt").is_empty()).await;
+    let p = fake.with(|w| work_of(w, &chat, &again, "turn.prompt")[0].clone());
+    fake.say(&chat, &person("paul"), json!({ "kind": "prompt_response", "prompt": p["prompt"], "option": "other" }));
+    fake.until(WAIT, "the chat told whose answer it waits for", |w| !work_of(w, &chat, &again, "turn.asked").is_empty()).await;
+    fake.say(&chat, &person("paul"), json!({ "text": "Basilio", "attachments": [{ "sha256": sha, "size": bytes.len(), "type": "audio/wav", "name": "voice-memo.wav" }] }));
+    fake.until(WAIT, "the second turn's end", |w| !work_of(w, &chat, &again, "turn.end").is_empty()).await;
+    let heard = hermes.with(|s| s.heard.last().cloned()).expect("Hermes heard the answer");
+    assert_eq!(heard["text"], json!(format!("Basilio\n{told}")), "its words, then where the memo is: {heard}");
+    assert!(heard.get("media").is_none(), "words with it: no audio to answer with instead: {heard}");
     bridge.stop().await;
 }
 
@@ -444,6 +541,104 @@ async fn stop_interrupts_hermes() {
         assert!(replies(w, &chat).is_empty());
     });
     hermes.with(|s| assert_eq!(s.interrupted, 1));
+    bridge.stop().await;
+}
+
+/// Goal (FIN-720): a turn the bridge lets go (gone quiet past its bound)
+/// is interrupted at Hermes before it is forgotten, so it works on no
+/// more as no one's ask once its proof is gone; the turn ends as quiet.
+#[tokio::test]
+async fn a_let_go_turn_is_interrupted_at_hermes() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let dir = support::dir("relay-let-go");
+    let port = bound_port();
+    let listen = port.local_addr().unwrap();
+    let quiet = fragment_bridge::engine::Settings { turn_idle_ms: 800, ..support::settings() };
+    let bridge = support::start(support::config(&fake.url(), &dir, quiet), relay(&port, &dir));
+    let hermes = Hermes::spawn(listen, "computer-test", SECRET);
+    hermes.with(|s| s.turn_ms = 20_000);
+    let chat = fake.chat("talk", &["juniper"]);
+    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    fake.say(&chat, &person("paul"), json!({ "text": "slow please" }));
+    fake.until(WAIT, "the quiet turn let go", |w| w.bodies(&chat, "work", "turn.end").iter().any(|b| b["error"] == "the agent stopped answering")).await;
+    let interrupted = async {
+        while hermes.with(|s| s.interrupted) == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_millis(WAIT), interrupted).await.expect("Hermes heard the interrupt");
+    bridge.stop().await;
+}
+
+/// Goal (FIN-720): a let-go turn's interrupt survives Hermes' socket
+/// dropping: lost then, it is sent again at Hermes' next dial.
+#[tokio::test]
+async fn a_let_go_turns_interrupt_is_sent_again_at_the_next_dial() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let dir = support::dir("relay-let-go-redial");
+    let port = bound_port();
+    let listen = port.local_addr().unwrap();
+    let quiet = fragment_bridge::engine::Settings { turn_idle_ms: 800, ..support::settings() };
+    let bridge = support::start(support::config(&fake.url(), &dir, quiet), relay(&port, &dir));
+    let hermes = Hermes::spawn(listen, "computer-test", SECRET);
+    hermes.with(|s| s.turn_ms = 20_000);
+    let chat = fake.chat("talk", &["juniper"]);
+    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    let said = fake.say(&chat, &person("paul"), json!({ "text": "slow please" }));
+    let turn = records::turn_id("juniper--k3x9", &chat, "chat", said["seq"].as_u64().unwrap());
+    fake.until(WAIT, "its first draft", |w| w.drafts.iter().any(|d| d.2 == turn)).await;
+    // away: its socket closes, so the let-go turn's interrupt is lost
+    hermes.with(|s| s.away = true);
+    fake.until(WAIT, "the quiet turn let go", |w| w.bodies(&chat, "work", "turn.end").iter().any(|b| b["error"] == "the agent stopped answering")).await;
+    assert_eq!(hermes.with(|s| s.interrupts_heard), 0, "Hermes was away");
+    hermes.with(|s| s.away = false);
+    let interrupted = async {
+        while hermes.with(|s| s.interrupts_heard) == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_millis(WAIT), interrupted).await.expect("Hermes heard the interrupt once it dialed again");
+    bridge.stop().await;
+}
+
+/// Goal (FIN-720): a turn let go before Hermes took it is never handed
+/// again. Its start was on Hermes' socket when the socket dropped; let go
+/// while Hermes was away, its proof is closed, and at the next dial Hermes
+/// would hear it for the first time and run it as no one's ask (beside
+/// another's open turn). It is dropped there, its chat interrupted, and
+/// the next message runs.
+#[tokio::test]
+async fn a_let_go_turn_hermes_never_took_is_not_handed_again() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let dir = support::dir("relay-let-go-untaken");
+    let port = bound_port();
+    let listen = port.local_addr().unwrap();
+    let quiet = fragment_bridge::engine::Settings { turn_idle_ms: 800, ..support::settings() };
+    let bridge = support::start(support::config(&fake.url(), &dir, quiet), relay(&port, &dir));
+    let hermes = Hermes::spawn(listen, "computer-test", SECRET);
+    let chat = fake.chat("talk", &["juniper"]);
+    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    support::until(WAIT, "Hermes dialed", || hermes.with(|s| s.dials >= 1)).await;
+    // handed to a Hermes that drops it unacked, then its socket closes
+    hermes.with(|s| s.deaf = true);
+    let said = fake.say(&chat, &person("paul"), json!({ "text": "never taken" }));
+    let turn = records::turn_id("juniper--k3x9", &chat, "chat", said["seq"].as_u64().unwrap());
+    support::until(WAIT, "its start on Hermes' socket", || hermes.with(|s| s.dropped >= 1)).await;
+    hermes.with(|s| s.away = true);
+    fake.until(WAIT, "the quiet turn let go", |w| !work_of(w, &chat, &turn, "turn.end").is_empty()).await;
+    let heard = hermes.with(|s| s.interrupts_heard);
+    hermes.with(|s| {
+        s.deaf = false;
+        s.away = false;
+    });
+    support::until(WAIT, "its interrupt at the next dial", || hermes.with(|s| s.dials >= 2 && s.interrupts_heard > heard)).await;
+    hermes.with(|s| assert_eq!(s.heard.iter().filter(|e| e["text"] == "never taken").count(), 0, "the let-go turn was never handed again"));
+    fake.say(&chat, &person("paul"), json!({ "text": "and now?" }));
+    fake.until(WAIT, "the next message answered", |w| replies(w, &chat).len() == 1).await;
+    hermes.with(|s| {
+        assert_eq!(s.heard.iter().filter(|e| e["text"] == "never taken").count(), 0, "nor after");
+        assert_eq!(s.heard.iter().filter(|e| e["text"] == "and now?").count(), 1);
+    });
     bridge.stop().await;
 }
 
@@ -861,7 +1056,7 @@ async fn a_replys_file_is_kept_until_its_post() {
     let port = bound_port();
     let listen = port.local_addr().unwrap();
     let media = dir.join("relay-media");
-    let config = RelayConfig { listen, gateway_id: "computer-test".into(), secret: SECRET.into(), media_dir: media.clone(), media_max_bytes: 100, media_local: true };
+    let config = RelayConfig { listen, gateway_id: "computer-test".into(), secret: SECRET.into(), media_dir: media.clone(), media_max_bytes: 100, media_local: true, home: None };
     let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), Box::new(Relay { config, listener: port.try_clone().unwrap() }));
     let _hermes = Hermes::spawn(listen, "computer-test", SECRET);
     let chat = fake.chat("talk", &["juniper"]);
@@ -1063,7 +1258,7 @@ async fn an_image_sent_by_url_is_fetched() {
     let dir = support::dir("relay-image-url-public");
     let port = bound_port();
     let listen = port.local_addr().unwrap();
-    let config = RelayConfig { listen, gateway_id: "computer-test".into(), secret: SECRET.into(), media_dir: dir.join("relay-media"), media_max_bytes: fragment_bridge::limits::SCRATCH_MAX_BYTES, media_local: false };
+    let config = RelayConfig { listen, gateway_id: "computer-test".into(), secret: SECRET.into(), media_dir: dir.join("relay-media"), media_max_bytes: fragment_bridge::limits::SCRATCH_MAX_BYTES, media_local: false, home: None };
     let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), Box::new(Relay { config, listener: port }));
     let _hermes = Hermes::spawn(listen, "computer-test", SECRET);
     let chat = fake.chat("talk", &["juniper"]);
@@ -1405,6 +1600,77 @@ async fn progress_without_observations_is_no_step() {
     fake.with(|w| {
         assert!(w.bodies(&chat, "work", "turn.step").is_empty());
         assert_eq!(replies(w, &chat).len(), 1);
+    });
+    bridge.stop().await;
+}
+
+/// A clarify answered (by a voice memo, or in words), then the model's next
+/// response a tool call alone (its intent, `Called`, on the activity
+/// socket), then a Stop while the tool runs: what Hermes heard. A voice
+/// answer's question is open until the turn goes on (`Inflight::hearing`),
+/// and a call is the turn going on, so the Stop says no `skip` to a clarify
+/// no longer waiting (Hermes would take it as a message: the council on
+/// this change, 2026-11-17).
+async fn stop_while_a_call_runs_after_an_answer(answer_by_voice: bool) -> Vec<Value> {
+    let (fake, bridge, hermes, _dir) = setup(if answer_by_voice { "relay-call-voice" } else { "relay-call-words" }, &["juniper"]).await;
+    let chat = fake.chat("talk", &["juniper"]);
+    let bytes = bytes::Bytes::from_static(b"RIFF a voice memo saying blue");
+    let sha = records::hex(&<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+    fake.with(|w| w.fragments.get_mut(&chat).unwrap().blobs.insert(sha.clone(), ("audio/wav".into(), bytes.clone())));
+    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    let asked = fake.say(&chat, &person("paul"), json!({ "text": "clarify a color then call" }));
+    let turn = records::turn_id("juniper--k3x9", &chat, "chat", asked["seq"].as_u64().unwrap());
+    fake.until(WAIT, "the clarify's card", |w| !work_of(w, &chat, &turn, "turn.prompt").is_empty()).await;
+    let p = fake.with(|w| work_of(w, &chat, &turn, "turn.prompt")[0].clone());
+    fake.say(&chat, &person("paul"), json!({ "kind": "prompt_response", "prompt": p["prompt"], "option": "other" }));
+    fake.until(WAIT, "the chat told whose answer it waits for", |w| !work_of(w, &chat, &turn, "turn.asked").is_empty()).await;
+    if answer_by_voice {
+        fake.say(&chat, &person("paul"), json!({ "attachments": [{ "sha256": sha, "size": bytes.len(), "type": "audio/wav", "name": "voice-memo.wav" }] }));
+    } else {
+        fake.say(&chat, &person("paul"), json!({ "text": "blue" }));
+    }
+    fake.until(WAIT, "the call's intent posted", |w| !work_of(w, &chat, &turn, "turn.call").is_empty()).await;
+    fake.say(&chat, &person("paul"), json!({ "kind": "stop", "turn": turn }));
+    fake.until(WAIT, "the turn's end", |w| !work_of(w, &chat, &turn, "turn.end").is_empty()).await;
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let heard = hermes.with(|s| s.heard.clone());
+    bridge.stop().await;
+    heard
+}
+
+/// Goal: a Stop while a tool runs after a written answer says no `skip`.
+#[tokio::test]
+async fn a_stop_after_a_written_answer_and_a_call_says_no_skip() {
+    let heard = stop_while_a_call_runs_after_an_answer(false).await;
+    assert!(!heard.iter().any(|e| e["text"] == wire::STOP_WORDS), "no stray skip: {heard:?}");
+}
+
+/// Goal: as after a written answer, after a voice answer Hermes heard.
+#[tokio::test]
+async fn a_stop_after_a_voice_answer_and_a_call_says_no_skip() {
+    let heard = stop_while_a_call_runs_after_an_answer(true).await;
+    assert!(!heard.iter().any(|e| e["text"] == wire::STOP_WORDS), "a stray `skip` reached Hermes after its clarify was answered: {:?}", heard.iter().map(|e| e["text"].clone()).collect::<Vec<_>>());
+}
+
+/// Goal: what Hermes sends from a room's conversation once its turn is
+/// done (a background file) is a reply in that room, as its turn's were,
+/// so the door routes it there and no other conversation quotes it.
+#[tokio::test]
+async fn a_rooms_background_file_is_a_reply_in_that_room() {
+    let (fake, bridge, _hermes, _dir) = setup("room-background-file", &["juniper"]).await;
+    let chat = fake.connector("slack", "juniper", Some("slack"));
+    fake.until(WAIT, "the bridge to follow", |w| w.live_sockets() >= 2).await;
+    let said = fake.say_as_door(&chat, "npub1slack", json!({
+        "text": "send media outside turn", "to": ["npub1juniper"],
+        "heard": { "via": "slack", "from": "U123", "name": "Maple" },
+        "room": { "id": "D0001", "name": "DM" }
+    }));
+    let parent = records::turn_id("juniper--k3x9", &chat, "chat", said["seq"].as_u64().expect("a seq"));
+    fake.until(WAIT, "the room's turn to end", |w| !work_of(w, &chat, &parent, "turn.end").is_empty()).await;
+    fake.until(WAIT, "the room's background file", |w| replies(w, &chat).iter().any(|r| r.get("attachments").is_some())).await;
+    fake.with(|w| {
+        let r = replies(w, &chat).into_iter().find(|r| r.get("attachments").is_some()).expect("the file");
+        assert_eq!(r["room"], "D0001", "a background file stays in its room: {r:?}");
     });
     bridge.stop().await;
 }

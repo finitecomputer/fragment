@@ -324,6 +324,36 @@ pub fn jobs(s: &mut Suite, api: &Api) -> Result<()> {
         moved["output"] == json!({ "status": 302, "location": "http://127.0.0.1:1/private" }) && upstream.hits("/moved").len() == 1,
         &moved,
     );
+    // the platform's call marker (cell fragment/calls.rs), forged by a
+    // fragment's own code: its job's fetch reaches the platform as any
+    // client's does. Its inbox, the one door that passes a client's own
+    // headers on (unsigned, by its token), passes none of the platform's:
+    // the forged delivery is a delivery (marked, the fragment would answer
+    // it `no call`). And no outside path names a call.
+    let (forger, made) = jobs_fragment(s, api, &owner, "forger", |_| {})?;
+    let forger_token = made["inboxToken"].as_str().unwrap_or("").to_string();
+    let forge = |id: &str, url: String, headers: Value, body: Value| {
+        let r = api.op(&owner, &forger, "forge", id, json!({ "url": url, "method": "POST", "headers": headers, "body": body }))?;
+        anyhow::Ok(settle(api, &owner, &forger, started(&r), &["succeeded", "held"], long))
+    };
+    let delivered = forge(
+        "forge-inbox",
+        format!("{}/api/f/{forger}/inbox", api.base),
+        json!({ "x-fragment-call": "1", "x-fragment-inbox-token": forger_token }),
+        json!({ "source": "forged", "payload": { "items": ["marked"] } }),
+    )?;
+    let finish = forge("forge-finish", format!("{}/call/job/finish", api.base), json!({ "x-fragment-call": "1" }), json!({ "run": 1, "attempt": 1, "error": "forged" }))?;
+    let said = |v: &Value| v["output"]["text"].as_str().unwrap_or("").to_string();
+    let kept = records(api, &owner, &forger, "inbox");
+    s.ok(
+        "a fragment's own job cannot forge a platform call: the call marker it sends its own inbox is dropped (the delivery is a record), and no path names a call (404)",
+        delivered["output"]["status"] == 200
+            && kept.len() == 1
+            && kept[0]["body"]["source"] == "forged"
+            && finish["output"]["status"] == 404
+            && ![&delivered, &finish].iter().any(|v| said(v).contains("no call")),
+        json!({ "delivered": delivered, "finish": finish, "inbox": kept }),
+    );
 
     // held, then replayed after the cause is fixed
     let r = api.op(&owner, &name, "fragile", "f1", json!({}))?;
@@ -383,6 +413,20 @@ pub fn jobs(s: &mut Suite, api: &Api) -> Result<()> {
         "a step that keeps failing runs out of retries, and the job sees why",
         careful["output"]["caught"] == true && careful["output"]["message"].as_str().is_some_and(|m| m.contains("503")) && upstream.hits("/down").len() == 5,
         &careful,
+    );
+    // a step the platform keeps failing (a fragment whose facts lost its
+    // repository): once its retries run out, the job reads a sentence and
+    // a reference, never its storage's words (`CellError::public_message`)
+    let (leery, _) = jobs_fragment(s, api, &owner, "jobsleery", |_| {})?;
+    let r = api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": leery, "op": "forget-repo" })))?;
+    s.ok("(a test hook loses a fragment's repository from its facts)", r.status == 200, &r);
+    // (a file it has: a path with none is answered before its repository is asked)
+    let r = api.op(&owner, &leery, "leery", "l1", json!({ "path": "app.mjs" }))?;
+    let caught = settle(api, &owner, &leery, started(&r), &["succeeded", "held"], Duration::from_secs(90));
+    s.ok(
+        "a step the platform keeps failing runs out of retries, and the job reads a sentence and a reference, not its storage's words",
+        caught["output"]["caught"] == true && caught["output"]["message"].as_str().is_some_and(|m| m.contains("(reference ") && !m.contains("has no repo")),
+        &caught,
     );
     // a step runs at least once: each try of a POST names the step, the same key every time
     let keys: Vec<String> = upstream.hits("/down").into_iter().map(|h| h.idempotency).collect();
@@ -502,9 +546,192 @@ pub fn jobs(s: &mut Suite, api: &Api) -> Result<()> {
         &list,
     );
     secret_hosts(s, api, &owner, &upstream)?;
+    lent(s, api, &upstream)?;
     inbox_secret(s, api, &owner)?;
     inbox_hmac(s, api, &owner)?;
-    channel_run_inputs(s, api, &owner)
+    launched_across_lives(s, api, &owner)?;
+    queued_before_a_card(s, api, &owner)?;
+    channel_run_inputs(s, api, &owner)?;
+    reads_as_owner(s, api)
+}
+
+/// Goal (FIN-615, PR 16b): an app reads another fragment's query as its
+/// viewer, its owner in person, while it is theirs alone: no one else in it
+/// (`Sharing::only_you`) and its code never written at anyone else's ask
+/// (`others_wrote`); what its owner may read there, a query alone. Method:
+/// Ana's dashboard and her notes (both members only, no one else in them)
+/// and Carl's own app. Valid: the dashboard's job reads her notes' items, as
+/// hers; again once Ben, a viewer, has left. Invalid: a mutation of her
+/// notes is refused (queries alone), and Carl's app (hers to read nowhere)
+/// refuses her; while Ben is in her dashboard, her agent's run for her, and
+/// after Carl edited its code and left, it reads none of her apps, saying
+/// why in plain words; and asked by Carl, who can't see her notes, the
+/// route tells a mutation from a missing operation by nothing.
+fn reads_as_owner(s: &mut Suite, api: &Api) -> Result<()> {
+    let long = Duration::from_secs(40);
+    let (ana, ben, carl) = (api.person()?, api.person()?, api.person()?);
+    let ((dash, _), (notes, _), (carls, _)) = (jobs_fragment(s, api, &ana, "dash", |_| {})?, jobs_fragment(s, api, &ana, "notes", |_| {})?, jobs_fragment(s, api, &carl, "carls", |_| {})?);
+    for (keys, name) in [(&ana, &dash), (&ana, &notes), (&carl, &carls)] {
+        let r = api.signed(keys, "PUT", &format!("/api/f/{name}/visibility"), Some(&json!({ "visibility": "members" })))?;
+        anyhow::ensure!(r.status == 200, "{name} members only: {r}");
+    }
+    let saved = api.op(&ana, &notes, "save", "s1", json!({ "texts": ["alpha"], "source": "notes" }))?;
+    anyhow::ensure!(saved.status == 200, "a note saved: {saved}");
+    let read = |id: &str, target: &str, op: &str| -> Result<Value> {
+        let r = api.op(&ana, &dash, "reads", id, json!({ "fragment": target, "op": op, "input": {} }))?;
+        anyhow::ensure!(r.status == 200, "the read started: {r}");
+        Ok(settle(api, &ana, &dash, started(&r), &["succeeded", "held"], long))
+    };
+    let hers = read("r1", &notes, "items")?;
+    s.ok(
+        "her app, hers alone, reads her other app's query as her: its result whole",
+        hers["status"] == "succeeded" && hers["output"] == json!([{ "text": "alpha", "source": "notes" }]),
+        &hers,
+    );
+    let (mutation, theirs) = (read("r2", &notes, "save")?, read("r3", &carls, "items")?);
+    s.ok(
+        "a mutation is refused (it reads queries alone), and an app she can't read refuses her",
+        mutation["status"] == "held" && mutation["error"].as_str().is_some_and(|e| e.contains("is no query")) && theirs["status"] == "held" && api.op(&ana, &notes, "items", "q2", json!({}))?.body["result"] == json!([{ "text": "alpha", "source": "notes" }]),
+        json!({ "mutation": mutation, "theirs": theirs }),
+    );
+    let alone = |run: &Value| run["status"] == "held" && run["error"].as_str().is_some_and(|e| e.contains("This app can read your other apps only while it's yours alone."));
+    let ben_id = api.identity(&ben)?;
+    let joined = api.share(&dash, &ben_id, "viewer")?;
+    anyhow::ensure!(joined.status == 200, "Ben in her dashboard: {joined}");
+    let shared = read("r4", &notes, "items")?;
+    s.ok("once someone else is in it, it reads none of her apps, and says why", alone(&shared), &shared);
+    let left = api.signed(&ana, "DELETE", &format!("/api/f/{dash}/members/{ben_id}"), None)?;
+    anyhow::ensure!(left.status == 200, "Ben removed: {left}");
+    let again = read("r5", &notes, "items")?;
+    s.ok("Ben gone (a viewer, who wrote none of its code), it reads her notes again", again["status"] == "succeeded" && again["output"] == hers["output"], &again);
+    // her own agent's run for her: capped where it reads, so as itself
+    let (agent, _) = api.own_agent(&ana)?;
+    let ana_id = api.identity(&ana)?;
+    let r = api.signed(&agent, "POST", &format!("/api/f/{dash}/ops/reads?for={ana_id}"), Some(&json!({ "id": "r6", "input": { "fragment": notes, "op": "items", "input": {} } })))?;
+    anyhow::ensure!(r.status == 200, "her agent's read started: {r}");
+    let agents = settle(api, &ana, &dash, started(&r), &["succeeded", "held"], long);
+    s.ok("her agent's run, for her, reads none of her apps (she reads as herself, in person)", alone(&agents), &agents);
+    // Carl, its editor: a write refused writes nothing, and leaves no mark
+    let carl_id = api.identity(&carl)?;
+    let (carl_in, carl_out) = (|| api.share(&dash, &carl_id, "editor"), || api.signed(&ana, "DELETE", &format!("/api/f/{dash}/members/{carl_id}"), None));
+    anyhow::ensure!(carl_in()?.status == 200, "Carl in her dashboard");
+    let refused = api.signed(&carl, "POST", &format!("/api/f/{dash}/files"), Some(&json!({ "files": [] })))?;
+    anyhow::ensure!(carl_out()?.status == 200, "Carl removed");
+    let unwritten = read("r7", &notes, "items")?;
+    s.ok("an editor's write refused (400) leaves no mark: gone, it reads her notes again", refused.status == 400 && unwritten["status"] == "succeeded", json!({ "refused": refused.status, "run": unwritten }));
+    // Carl wrote its code: even gone, it reads none again
+    anyhow::ensure!(carl_in()?.status == 200, "Carl in her dashboard again");
+    let wrote = api.signed(&carl, "POST", &format!("/api/f/{dash}/files"), Some(&json!({ "files": [{ "path": "site/carl.txt", "text": "Carl's\n" }] })))?;
+    anyhow::ensure!(wrote.status == 200, "Carl wrote a file: {wrote}");
+    anyhow::ensure!(carl_out()?.status == 200, "Carl removed again");
+    let others = read("r8", &notes, "items")?;
+    s.ok("once someone else wrote its code, it reads none of her apps, even with them gone", alone(&others), &others);
+    // the same through the app's own job: Dave, an editor of her second dashboard
+    let (dash2, _) = jobs_fragment(s, api, &ana, "dash2", |_| {})?;
+    let r = api.signed(&ana, "PUT", &format!("/api/f/{dash2}/visibility"), Some(&json!({ "visibility": "members" })))?;
+    anyhow::ensure!(r.status == 200, "{dash2} members only: {r}");
+    let dave = api.person()?;
+    let dave_id = api.identity(&dave)?;
+    anyhow::ensure!(api.share(&dash2, &dave_id, "editor")?.status == 200, "Dave in her second dashboard");
+    let put = api.op(&dave, &dash2, "put_file", "d1", json!({ "path": "site/dave.txt", "text": "Dave's\n" }))?;
+    anyhow::ensure!(put.status == 200, "Dave's job started: {put}");
+    let put = settle(api, &dave, &dash2, started(&put), &["succeeded", "held"], long);
+    anyhow::ensure!(api.signed(&ana, "DELETE", &format!("/api/f/{dash2}/members/{dave_id}"), None)?.status == 200, "Dave removed");
+    let r = api.op(&ana, &dash2, "reads", "r9", json!({ "fragment": notes, "op": "items", "input": {} }))?;
+    anyhow::ensure!(r.status == 200, "the read started: {r}");
+    let by_job = settle(api, &ana, &dash2, started(&r), &["succeeded", "held"], long);
+    s.ok("code someone else wrote through the app's own job counts as theirs too", put["status"] == "succeeded" && alone(&by_job), json!({ "put": put, "read": by_job }));
+    // the route, asked by someone who can't see her notes: no kind told
+    let asked = |op: &str| api.signed(&carl, "POST", &format!("/api/f/{notes}/reads/{op}"), Some(&json!({ "id": "c1", "input": {} })));
+    let (mutation, missing) = (asked("save")?, asked("no_such_op")?);
+    s.ok(
+        "asked by Carl, who can't see her notes, a mutation and a missing operation answer alike",
+        mutation.status == missing.status && mutation.status >= 400 && !mutation.message().contains("is no query"),
+        json!({ "mutation": [mutation.status, mutation.message()], "missing": [missing.status, missing.message()] }),
+    );
+    Ok(())
+}
+
+/// Goal: a run queued while the alarm's pass works starts before that
+/// pass's card shot (a browser's seconds), never after it (#1467's full
+/// e2e: a brain's run, queued as a pass began its shot, waited it out and
+/// started with a later run, which took its pages from it). The pass held
+/// where it chooses the shot (`hold-card`), the app deployed so its card
+/// is due, and a run queued, then let go: the run starts before the card
+/// is made. The hold goes on before the deploy wants the card, so no pass
+/// shoots it unheld, and the fragment's first card is the one the held
+/// pass chose about. Set after the deploy, the hold raced the deploy's own
+/// pass (armed 50 ms on): when that pass came first, it shot the card
+/// unheld, and the test took that card for the held pass's.
+fn queued_before_a_card(s: &mut Suite, api: &Api, owner: &Keys) -> Result<()> {
+    const LABEL: &str = "a run queued while the alarm's pass works starts before that pass's card shot, never after it";
+    if !s.shoots_cards() {
+        s.skip_card(LABEL);
+        return Ok(());
+    }
+    let wait = Duration::from_secs(30);
+    let name = s.named(api, owner, "cardwait")?;
+    let c = s.create(api, owner, &name)?;
+    let hold = |on: Option<bool>| -> Value {
+        let mut extra = json!({});
+        if let Some(on) = on {
+            extra["on"] = json!(on);
+        }
+        super::ledger::lever(api, &name, "hold-card", extra).map(|r| r.body).unwrap_or(Value::Null)
+    };
+    let first_card = || events(api, owner, &name).iter().position(|e| e["kind"] == "card.made");
+    hold(Some(true));
+    ship(s, &c, JOBS_APP, JOBS_JSON);
+    let held = s.eventually(wait, || hold(None)["waiting"] == true);
+    let queued = api.op(owner, &name, "count_up", "card-wait", json!({ "n": 1 }))?;
+    let id = queued.body["result"]["run"].as_i64().unwrap_or(0);
+    hold(Some(false));
+    let run = settle(api, owner, &name, id, &["succeeded", "held", "failed", "blocked"], Duration::from_secs(60));
+    let shot = s.eventually(Duration::from_secs(60), || first_card().is_some());
+    let ev = events(api, owner, &name);
+    let started = ev.iter().position(|e| e["kind"] == "run.started" && e["data"]["run"] == id);
+    let card = ev.iter().position(|e| e["kind"] == "card.made");
+    s.ok(
+        LABEL,
+        held && shot && run["status"] == "succeeded" && started.is_some() && card.is_some() && started < card,
+        json!({ "held": held, "shot": shot, "run": run["status"], "startedAt": started, "cardAt": card }),
+    );
+    Ok(())
+}
+
+/// Goal: a launch answers only into the life it was asked for (the review
+/// of #1467). The alarm starts queued runs in one `createBatch`, and
+/// while it waits for the answer the fragment may be deleted and its name
+/// made again: the new life's first run has the same id and attempt as the
+/// old one's. Its batch held as it answers (`hold-launch`), the old life
+/// deleted, the name made again and a run queued there, then let go: that
+/// run starts and succeeds, never marked started by the old batch.
+fn launched_across_lives(s: &mut Suite, api: &Api, owner: &Keys) -> Result<()> {
+    let wait = Duration::from_secs(30);
+    let (name, _) = jobs_fragment(s, api, owner, "relaunched", |_| {})?;
+    let hold = |on: Option<bool>| -> Value {
+        let mut extra = json!({});
+        if let Some(on) = on {
+            extra["on"] = json!(on);
+        }
+        super::ledger::lever(api, &name, "hold-launch", extra).map(|r| r.body).unwrap_or(Value::Null)
+    };
+    hold(Some(true));
+    let old = api.op(owner, &name, "count_up", "relaunched-old", json!({ "n": 1 }))?;
+    let held = s.eventually(wait, || hold(None)["waiting"] == true);
+    let deleted = api.signed(owner, "DELETE", &format!("/api/f/{name}"), None)?;
+    let c = s.create(api, owner, &name)?;
+    ship(s, &c, JOBS_APP, JOBS_JSON);
+    let new = api.op(owner, &name, "count_up", "relaunched-new", json!({ "n": 1 }))?;
+    hold(Some(false));
+    let (old_id, new_id) = (old.body["result"]["run"].as_i64(), new.body["result"]["run"].as_i64());
+    let run = settle(api, owner, &name, new_id.unwrap_or(0), &["succeeded", "held", "failed", "blocked"], Duration::from_secs(90));
+    s.ok(
+        "a fragment deleted and made again while its alarm's launch waits for its batch's answer: the new life's run, its id the old one's, starts and succeeds, never marked started by the old batch",
+        held && deleted.status == 200 && old_id.is_some() && old_id == new_id && run["status"] == "succeeded",
+        json!({ "held": held, "deleted": deleted.status, "old": old.body, "new": new.body, "run": run }),
+    );
+    Ok(())
 }
 
 /// Goal: an inbox whose code names a secret header (a webhook's own, as
@@ -627,6 +854,164 @@ fn inbox_hmac(s: &mut Suite, api: &Api, owner: &Keys) -> Result<()> {
 /// own, whose secret names the fake's host; a fetch to the same fake by
 /// another name, and to a host it names over http; neither reaches
 /// anything, and each fails its step saying why.
+/// Goal: an app fills `{{KEY}}` from its owner's Vault, bound to it as KEY
+/// (FIN-615, PR 12; docs/secrets.md, "A person's Vault"), where it holds no
+/// secret of its own by that name, and the value never reaches its code:
+/// not in its answer however the vendor writes it back, its run, or a log.
+/// Method: an app of Ada's with no `API_KEY` of its own, before and after
+/// she lends it one, run by her and by an editor who isn't her; then each
+/// way it is not lent (another host, another person's app, its link open,
+/// a second binding), and its own coming first.
+fn lent(s: &mut Suite, api: &Api, upstream: &Upstream) -> Result<()> {
+    let long = Duration::from_secs(40);
+    let (ada, bob, ben) = (api.person()?, api.person()?, api.person()?);
+    let lent_value = format!("sk-lent-{}", &Keys::generate().pubkey_hex()[..20]);
+    let (name, _) = jobs_fragment(s, api, &ada, "lent", |_| {})?;
+    // a key is lent only where its owner and the people named are, as one
+    // of its own is held (FIN-352)
+    let private = |keys: &Keys, app: &str| -> Result<()> {
+        let r = api.signed(keys, "PUT", &format!("/api/f/{app}/visibility"), Some(&json!({ "visibility": "members" })))?;
+        anyhow::ensure!(r.status == 200, "{app} made members only: {r}");
+        Ok(())
+    };
+    private(&ada, &name)?;
+    let spell = |keys: &Keys, app: &str, id: &str, host: &str| -> Result<Value> {
+        let url = upstream.url("/spell/{{API_KEY}}").replace("127.0.0.1", host);
+        let r = api.op(keys, app, "spell", id, json!({ "url": url }))?;
+        Ok(settle(api, keys, app, started(&r), &["succeeded", "held"], long))
+    };
+    let needs = |run: &Value| run["status"] == "held" && run["error"].as_str().is_some_and(|e| e.contains("This app needs API_KEY. Its owner can lend it from their Vault, or an editor can set the app's own."));
+    let before = spell(&ada, &name, "lent-none", "127.0.0.1")?;
+    s.ok("an app with no API_KEY of its own, and none lent, fails its fetch saying so", needs(&before), &before);
+
+    let vault = |keys: &Keys, secret: &str, body: Value| api.signed(keys, "PUT", &format!("/api/vault/{secret}"), Some(&body));
+    let binds = |app: &str| json!([{ "app": app, "key": "API_KEY" }]);
+    let set = vault(&ada, "jobs-key", json!({ "value": lent_value, "hosts": ["127.0.0.1"], "agents": [], "apps": binds(&name) }))?;
+    s.ok(
+        "its owner lends it a secret of her Vault as API_KEY, for this app alone, answered with its binding, never its value",
+        set.status == 200 && set.body["apps"] == binds(&name) && set.body["agents"] == json!([]) && !set.text.contains(&lent_value),
+        &set,
+    );
+    let ran = spell(&ada, &name, "lent-ada", "127.0.0.1")?;
+    // the vendor wrote the value back in each spelling (`spellings`): the
+    // app's code reads each as its placeholder, and none of them
+    let forms = spellings(&[&lent_value, &format!("Bearer {lent_value}")]);
+    let unread = |run: &Value| {
+        let text = run["output"]["text"].as_str().unwrap_or("");
+        run["status"] == "succeeded" && text.lines().count() == forms.len() && text.lines().all(|l| l.contains("{{API_KEY}}")) && forms.iter().all(|f| !text.contains(f.as_str())) && !run.to_string().contains(&lent_value)
+    };
+    let hit = upstream.hits(&format!("/spell/{lent_value}"));
+    s.ok(
+        "its fetch is filled from her Vault, and a vendor that writes the value back (each spelling) reaches the app's code as {{API_KEY}}, never the value",
+        unread(&ran) && hit.len() == 1 && hit[0].authorization == format!("Bearer {lent_value}"),
+        json!({ "run": ran, "hits": hit.len() }),
+    );
+    let ben_id = api.identity(&ben)?;
+    let joined = api.share(&name, &ben_id, "editor")?;
+    anyhow::ensure!(joined.status == 200, "ben joins as an editor: {joined}");
+    let by_ben = spell(&ben, &name, "lent-ben", "127.0.0.1")?;
+    s.ok(
+        "an editor who isn't its owner runs it with the key she lent it (her grant to the app), never seeing the value",
+        unread(&by_ben) && upstream.hits(&format!("/spell/{lent_value}")).len() == 2,
+        &by_ben,
+    );
+    let elsewhere = spell(&ada, &name, "lent-elsewhere", "localhost")?;
+    s.ok(
+        "toward a host its Vault doesn't name, nothing is lent, and the step fails naming no host (a viewer reads it)",
+        elsewhere["status"] == "held" && elsewhere["error"].as_str().is_some_and(|e| e.contains("lent toward other hosts") && !e.contains("127.0.0.1") && !e.contains("localhost")) && upstream.hits(&format!("/spell/{lent_value}")).len() == 2,
+        &elsewhere,
+    );
+    let second = vault(&ada, "jobs-key-2", json!({ "value": "other-value", "hosts": ["127.0.0.1"], "agents": [], "apps": binds(&name) }))?;
+    s.ok("a second secret of hers binding the same app's API_KEY is refused (409), and nothing is written", second.status == 409 && !api.signed(&ada, "GET", "/api/vault", None)?.text.contains("jobs-key-2"), &second);
+
+    // another person's app, named in her Vault: it asks its own owner's
+    let (bobs, _) = jobs_fragment(s, api, &bob, "lent-bob", |_| {})?;
+    private(&bob, &bobs)?;
+    let named = vault(&ada, "for-bob", json!({ "value": "not-bobs", "hosts": ["127.0.0.1"], "agents": [], "apps": binds(&bobs) }))?;
+    anyhow::ensure!(named.status == 200, "her Vault names his app: {named}");
+    let bob_ran = spell(&bob, &bobs, "lent-bob", "127.0.0.1")?;
+    s.ok("another person's app named in her Vault is lent nothing of hers: it asks its own owner's Vault alone", needs(&bob_ran) && upstream.hits("/spell/not-bobs").is_empty(), &bob_ran);
+
+    // its link open: lent nothing until it is members only again (FIN-352)
+    let at = |v: &str| api.signed(&ada, "PUT", &format!("/api/f/{name}/visibility"), Some(&json!({ "visibility": v })));
+    let link = at("link")?;
+    let linked = spell(&ada, &name, "lent-link", "127.0.0.1")?;
+    let back = at("members")?;
+    s.ok(
+        "while its link opens it, it is lent nothing, and says to make it members only",
+        link.status == 200 && back.status == 200 && linked["status"] == "held" && linked["error"].as_str().is_some_and(|e| e.contains("shared by link or public")) && upstream.hits(&format!("/spell/{lent_value}")).len() == 2,
+        &linked,
+    );
+    // its own comes first
+    let own_value = format!("sk-own-{}", &Keys::generate().pubkey_hex()[..20]);
+    let own = set_secret(api, &ada, &name, &own_value, &["127.0.0.1"])?;
+    anyhow::ensure!(own.status == 200, "its own API_KEY: {own}");
+    let mine = spell(&ada, &name, "lent-own", "127.0.0.1")?;
+    s.ok(
+        "an API_KEY of the app's own fills first, and her Vault is not asked",
+        mine["status"] == "succeeded" && upstream.hits(&format!("/spell/{own_value}")).len() == 1 && upstream.hits(&format!("/spell/{lent_value}")).len() == 2,
+        &mine,
+    );
+    // a connector lent a key, then given other code (a fork's): what it was
+    // lent while its owner's alone to edit is not the new code's to send,
+    // as its own secrets go then (plane.rs)
+    let connector = s.named(api, &ada, "lent-tg")?;
+    let made = api.create_with(&ada, json!({ "name": connector, "template": "telegram" }))?;
+    anyhow::ensure!(made.status == 200, "a Telegram connector: {made}");
+    s.owned(&made.body, &ada);
+    let tg_value = format!("sk-tg-{}", &Keys::generate().pubkey_hex()[..20]);
+    let lent_tg = vault(&ada, "tg-key", json!({ "value": tg_value, "hosts": ["127.0.0.1"], "agents": [], "apps": binds(&connector) }))?;
+    anyhow::ensure!(lent_tg.status == 200, "lent to the connector: {lent_tg}");
+    ship(s, &made.body, JOBS_APP, JOBS_JSON);
+    private(&ada, &connector)?;
+    let unmade = spell(&ada, &connector, "lent-unmade", "127.0.0.1")?;
+    s.ok(
+        "a connector that ran other code is lent nothing its owner's Vault lent it as one, and says so",
+        unmade["status"] == "held" && unmade["error"].as_str().is_some_and(|e| e.contains("was a connector")) && upstream.hits(&format!("/spell/{tg_value}")).is_empty(),
+        &unmade,
+    );
+    // a grant is its life's (FIN-678): the app deleted and made again under
+    // its name is lent nothing its owner lent the one before, until she
+    // sets the secret again, for this one
+    let (again, first) = jobs_fragment(s, api, &ada, "lent-again", |_| {})?;
+    private(&ada, &again)?;
+    let again_value = format!("sk-again-{}", &Keys::generate().pubkey_hex()[..20]);
+    let lent_again = vault(&ada, "again-key", json!({ "value": again_value, "hosts": ["127.0.0.1"], "agents": [], "apps": binds(&again) }))?;
+    let before_delete = spell(&ada, &again, "again-first", "127.0.0.1")?;
+    let deleted = api.signed(&ada, "DELETE", &format!("/api/f/{again}"), None)?;
+    let remade = s.create(api, &ada, &again)?;
+    ship(s, &remade, JOBS_APP, JOBS_JSON);
+    private(&ada, &again)?;
+    let after = spell(&ada, &again, "again-remade", "127.0.0.1")?;
+    let hits = upstream.hits(&format!("/spell/{again_value}")).len();
+    s.ok(
+        "an app deleted and made again under its name is lent nothing its owner lent the one before (the grant names the life it was set for)",
+        lent_again.status == 200
+            && lent_again.body["lives"]["apps"][&again] == first["npub"]
+            && before_delete["status"] == "succeeded"
+            && deleted.status == 200
+            && remade["npub"] != first["npub"]
+            && needs(&after)
+            && hits == 1,
+        json!({ "lent": lent_again.body, "before": before_delete, "deleted": deleted.status, "after": after, "hits": hits }),
+    );
+    let set_again = vault(&ada, "again-key", json!({ "hosts": ["127.0.0.1"], "agents": [], "apps": binds(&again) }))?;
+    let now_its = spell(&ada, &again, "again-set", "127.0.0.1")?;
+    s.ok(
+        "set again by its owner, with no value, the secret is the new life's, and its fetch is filled",
+        set_again.status == 200 && set_again.body["lives"]["apps"][&again] == remade["npub"] && now_its["status"] == "succeeded" && upstream.hits(&format!("/spell/{again_value}")).len() == 2,
+        json!({ "set": set_again.body, "run": now_its }),
+    );
+
+    let logs = super::vault::logs(s);
+    s.ok(
+        "no lent value is in any node log",
+        !logs.is_empty() && !logs.contains(&lent_value) && !logs.contains(&tg_value) && !logs.contains(&again_value),
+        format!("{} bytes of logs", logs.len()),
+    );
+    Ok(())
+}
+
 fn secret_hosts(s: &mut Suite, api: &Api, owner: &Keys, upstream: &Upstream) -> Result<()> {
     let long = Duration::from_secs(40);
     let (name, _) = jobs_fragment(s, api, owner, "secret-hosts", |_| {})?;
@@ -731,6 +1116,11 @@ fn channel_run_inputs(s: &mut Suite, api: &Api, owner: &Keys) -> Result<()> {
             && as_editor.body.get("withheld").is_none(),
         &as_editor,
     );
+    s.ok(
+        "the record a run is handed is as it was before records said who wrote them: no `author` (FIN-615), so an app's input schema reads it as ever",
+        as_editor.body["input"]["record"].is_object() && as_editor.body["input"]["record"].get("author").is_none(),
+        &as_editor,
+    );
     let mut without: Value = serde_json::from_slice(JOBS_JSON)?;
     if let Some(channels) = without["channels"].as_object_mut() {
         channels.remove("alarms");
@@ -748,9 +1138,10 @@ fn channel_run_inputs(s: &mut Suite, api: &Api, owner: &Keys) -> Result<()> {
 /// schedules its editors add at run time, each appending a record to one of
 /// its channels as the fragment itself, where its channel trigger runs a
 /// job from it. Viewers list them and add none; each bound refused with a
-/// typed error; the same one added again is that one; an install keeps
-/// them; due (the `cron-now` lever), one fires once; paused it fires
-/// nothing, resumed it fires again; removed, it fires no more; and a
+/// typed error (a record that relays someone among them); the same one
+/// added again is that one; an install keeps them; due (the `cron-now`
+/// lever), one fires once; paused it fires nothing, resumed it fires
+/// again; removed, it fires no more; and a
 /// fragment keeps at most 32.
 /// An installed trigger: each install of new code runs its operation once,
 /// as the fragment; asked again, nothing more; cut short by an outage, once
@@ -978,6 +1369,34 @@ fn future_rows(s: &mut Suite, api: &Api) -> Result<()> {
     Ok(())
 }
 
+/// A channel trigger's `kinds` (FIN-747): it starts a run for a record
+/// whose body's `kind` is one of them, a string, and for no other: not
+/// another kind, none, nor a number or a boolean that reads as one of
+/// them; listed in its manifest's order. A run is started as its record is
+/// appended, so the runs are there once the posts are answered.
+fn trigger_kinds(s: &mut Suite, api: &Api) -> Result<()> {
+    let owner = api.person()?;
+    let (name, _) = jobs_fragment(s, api, &owner, "kinds", |m| {
+        m["channels"]["pings"] = json!({ "read": "viewer", "post": "owner" });
+        m["triggers"].as_array_mut().expect("the fixture's triggers").push(json!({ "channel": "pings", "kinds": ["turn.prompt", "1"], "run": "tick" }));
+    })?;
+    let listed = api.signed(&owner, "GET", &format!("/api/f/{name}/triggers"), None)?;
+    let mine = listed.body["triggers"].as_array().and_then(|l| l.iter().find(|t| t["channel"] == "pings").cloned()).unwrap_or_default();
+    let mut posted = vec![];
+    for (i, body) in [json!({ "kind": 1 }), json!({ "kind": true }), json!({ "kind": "turn.start" }), json!({ "text": "no kind" }), json!({ "kind": "1" }), json!({ "kind": "turn.prompt" })].into_iter().enumerate() {
+        let r = api.signed(&owner, "POST", &format!("/api/f/{name}/channels/pings"), Some(&json!({ "id": format!("k{i}"), "body": body })))?;
+        posted.push(r.status);
+    }
+    let ticked: Vec<Value> = runs(api, &owner, &name, "&op=tick").into_iter().filter(|r| r["trigger"] == "pings").collect();
+    let seqs: Vec<i64> = records(api, &owner, &name, "pings").iter().filter(|r| r["body"]["kind"] == "1" || r["body"]["kind"] == "turn.prompt").filter_map(|r| r["seq"].as_i64()).collect();
+    s.ok(
+        "a channel trigger that names kinds starts a run for a record of one of them alone, by its body's kind as a string, and lists them in order",
+        mine["kinds"] == json!(["turn.prompt", "1"]) && posted.iter().all(|s| *s == 200) && ticked.len() == 2 && seqs.len() == 2,
+        json!({ "trigger": mine, "posted": posted, "runs": ticked, "matching": seqs }),
+    );
+    Ok(())
+}
+
 fn scheduled_records(s: &mut Suite, api: &Api, long: Duration) -> Result<()> {
     let (owner, editor, viewer, stranger) = (api.person()?, api.person()?, api.person()?, api.person()?);
     let (name, c) = jobs_fragment(s, api, &owner, "schedules", |m| {
@@ -989,7 +1408,7 @@ fn scheduled_records(s: &mut Suite, api: &Api, long: Duration) -> Result<()> {
     for (who, role) in [(&editor, "editor"), (&viewer, "viewer")] {
         api.share(&name, who.pubkey_hex(), role)?;
     }
-    let (own, editor_id) = (api.status(&owner, &name)?.body["npub"].as_str().unwrap_or("").to_string(), api.identity(&editor)?);
+    let (own, editor_id, own_owner) = (api.status(&owner, &name)?.body["npub"].as_str().unwrap_or("").to_string(), api.identity(&editor)?, api.identity(&owner)?);
     let path = format!("/api/f/{name}/schedules");
     let list = || api.signed(&owner, "GET", &path, None).ok().and_then(|r| r.body["schedules"].as_array().cloned()).unwrap_or_default();
     let add = |who: &Keys, cron: &str, channel: &str, record: Value| api.signed(who, "POST", &path, Some(&json!({ "cron": cron, "channel": channel, "record": record })));
@@ -1003,6 +1422,8 @@ fn scheduled_records(s: &mut Suite, api: &Api, long: Duration) -> Result<()> {
         json!([seen.body, added.body, stranger_seen.body]),
     );
     let big = json!({ "t": "w".repeat(limits::RECORD_SCHEDULE_BODY_MAX_BYTES) });
+    // the fragment's own key is no member, so a computer's bridge would take it as an agent's owner's
+    let relaying = json!({ "text": "water the plants", "relayed": { "via": "simplex", "for": editor_id, "agent": name } });
     let refusals = [
         ("not five fields", "0 * * *", "pings", water.clone(), 400, "five fields"),
         ("every 5 minutes", "*/5 * * * *", "pings", water.clone(), 400, "at most every 15 minutes"),
@@ -1012,6 +1433,9 @@ fn scheduled_records(s: &mut Suite, api: &Api, long: Duration) -> Result<()> {
         ("a channel that takes no posts", "0 * * * *", "feed", water.clone(), 400, "takes no posts"),
         ("a channel only one kind of member posts on", "0 * * * *", "work", water.clone(), 400, "only its members of one kind"),
         ("a channel only its owner posts on", "0 * * * *", "desk", water.clone(), 403, "needs the owner role"),
+        ("a record that relays someone, as a post would be", "0 0 1 1 *", "pings", relaying, 403, "relays no one"),
+        // the fragment's own key is asked nothing: a fire would answer for no one (docs/api.md, Questions and answers)
+        ("a record that answers a question", "0 0 1 1 *", "pings", json!({ "kind": "prompt_response", "option": "yes", "answers": { "channel": "pings", "seq": 1 } }), 403, "answers no question"),
     ];
     let (mut each, mut said) = (true, vec![]);
     for (why, cron, channel, record, status, says) in refusals {
@@ -1043,9 +1467,9 @@ fn scheduled_records(s: &mut Suite, api: &Api, long: Duration) -> Result<()> {
             && first["nextAt"].as_i64().is_some_and(|n| n > now_ms()),
         &r,
     );
-    let again = add(&owner, " 0 0 1 1  * ", "pings", json!({ "payload": "water the plants", "source": "schedule" }))?;
+    let again = add(&editor, " 0 0 1 1  * ", "pings", json!({ "payload": "water the plants", "source": "schedule" }))?;
     s.ok(
-        "the same schedule added again is that one, added once (its cron's spacing and its record's key order aside)",
+        "the same schedule added again by its asker is that one, added once (its cron's spacing and its record's key order aside)",
         again.status == 200 && again.body["replayed"] == true && again.body["schedule"]["id"] == id && list().len() == 1,
         &again,
     );
@@ -1097,6 +1521,57 @@ fn scheduled_records(s: &mut Suite, api: &Api, long: Duration) -> Result<()> {
         json!({ "viewer": by_viewer.body, "removed": rm.body, "again": gone.status }),
     );
 
+    // whose ask it is (FIN-720): its maker's, checked again at each fire
+    let theirs = json!({ "source": "schedule", "payload": "the editor's" });
+    let r = add(&editor, "0 0 1 1 *", "pings", theirs.clone())?;
+    let sid = r.body["schedule"]["id"].as_i64().unwrap_or(0);
+    let before = pinged().len();
+    cron_now(api, &name)?;
+    let fired = s.eventually(long, || pinged().len() == before + 1);
+    let rec = pinged().last().cloned().unwrap_or_default();
+    s.ok(
+        "a schedule is its maker's ask: due, its record is the fragment's, written for them (its asker)",
+        r.status == 200 && fired && rec["principal"] == own.as_str() && rec["author"] == "platform" && rec["asker"] == editor_id.as_str() && rec["body"] == theirs,
+        &rec,
+    );
+    // one kept from before askers (its asker unset) is its maker's all the same
+    let legacy = api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": name, "op": "legacy-schedule", "schedule": sid })))?;
+    let before = pinged().len();
+    cron_now(api, &name)?;
+    let fired = s.eventually(long, || pinged().len() == before + 1);
+    let rec = pinged().last().cloned().unwrap_or_default();
+    s.ok(
+        "one kept from before askers is its maker's ask: it fires written for them",
+        legacy.body["schedules"] == 1 && fired && rec["author"] == "platform" && rec["asker"] == editor_id.as_str() && rec["body"] == theirs,
+        json!({ "lever": legacy.body, "record": rec }),
+    );
+    let out = api.signed(&owner, "DELETE", &format!("/api/f/{name}/members/{editor_id}"), None)?;
+    let before = pinged().len();
+    let lever = cron_now(api, &name)?;
+    std::thread::sleep(Duration::from_secs(3));
+    let unfired = events(api, &owner, &name).into_iter().rev().find(|e| e["kind"] == "schedule.unfired").unwrap_or_default();
+    s.ok(
+        "its maker gone from the fragment, it fires no more for them (one from before askers too), saying why; it is kept, for its owner to remove",
+        out.status == 200 && pinged().len() == before && unfired["data"]["schedule"] == sid && unfired.to_string().contains("no longer in this fragment") && list().iter().any(|x| x["id"] == sid),
+        json!({ "removed": out.status, "lever": lever.body, "pinged": pinged().len() - before, "event": unfired }),
+    );
+    // the owner's identical one is theirs: it fires, for them
+    let mine = add(&owner, "0 0 1 1 *", "pings", theirs.clone())?;
+    let oid = mine.body["schedule"]["id"].as_i64().unwrap_or(0);
+    cron_now(api, &name)?;
+    let fired = s.eventually(long, || pinged().len() == before + 1);
+    let rec = pinged().last().cloned().unwrap_or_default();
+    s.ok(
+        "its owner's identical one, added after its maker left, is theirs and not a replay of the departed maker's: it fires, for them",
+        mine.status == 200 && mine.body["replayed"] == false && oid != sid && fired && rec["asker"] == own_owner.as_str() && list().len() == 2,
+        json!({ "added": mine.body, "record": rec }),
+    );
+    api.share(&name, editor.pubkey_hex(), "editor")?;
+    cron_now(api, &name)?;
+    let back = s.eventually(long, || pinged().len() == before + 3);
+    let gone = [sid, oid].map(|id| api.signed(&owner, "DELETE", &format!("{path}/{id}"), None).map(|r| r.status).unwrap_or(0));
+    s.ok("back in, the maker's fires for them again, beside the owner's; its owner removes both", back && gone == [200, 200] && list().is_empty(), json!({ "removed": gone }));
+
     // at most 32 a fragment; the same one again at the bound is still that one
     let filled: Vec<i64> = (1..=limits::RECORD_SCHEDULES_MAX).filter_map(|n| add(&editor, "0 0 1 1 *", "pings", json!({ "n": n })).ok().and_then(|r| r.body["schedule"]["id"].as_i64())).collect();
     let (over, still) = (add(&editor, "0 0 1 1 *", "pings", json!({ "n": 0 }))?, add(&editor, "0 0 1 1 *", "pings", json!({ "n": 1 }))?);
@@ -1145,6 +1620,10 @@ pub fn triggers(s: &mut Suite, api: &Api, cron: Option<Result<Option<Cron>, Stri
     s.ok("the inbox's job runs as the fragment itself", done["status"] == "succeeded" && done["via"] == "channel" && done["principal"] == own.as_str(), &done);
     let items = api.op(&owner, &name, "items", "q", json!({}))?;
     s.ok("and saved what was delivered", items.body["result"] == json!([{ "text": "from the inbox", "source": "github" }]), &items);
+    // its token posts, and asks nothing of what runs here: the quiet
+    // question is a door's of its own connector (Codex's check of 5038d9523)
+    let asked = api.call(Call { method: "POST", url: format!("{}/api/f/{name}/inbox/quiet", api.base), body: Some(b"{}".to_vec()), content_type: Some("application/json"), extra: vec![("x-fragment-inbox-token", token.clone())], ..Call::default() })?;
+    s.ok("an inbox's token asks nothing of what runs there (its quiet question is a door's)", asked.status == 404 && asked.body.get("busy").is_none(), &asked);
     let recs = records(api, &owner, &name, "inbox");
     s.ok("the inbox channel keeps the delivery", recs.len() == 1 && recs[0]["body"]["source"] == "github" && recs[0]["principal"] == "inbox", json!(recs));
     let r = api.call(Call {
@@ -1187,6 +1666,16 @@ pub fn triggers(s: &mut Suite, api: &Api, cron: Option<Result<Option<Cron>, Stri
         json!(pings.iter().map(|r| (r["depth"].clone(), r["status"].clone())).collect::<Vec<_>>()),
     );
     s.ok("the event log says a loop was stopped", events(api, &owner, &name).iter().any(|e| e["kind"] == "cycle.detected"), "no cycle.detected");
+    // a page's counts are every run's, of its op's alone when it names one:
+    // the SimpleX move's way back counts its connector's unfinished intake
+    // so, however many newer runs are past its page (Codex's round on #1541)
+    let page = api.signed(&owner, "GET", &format!("/api/f/{name}/runs?op=ping&limit=1"), None)?;
+    let of = |status: &str| pings.iter().filter(|r| r["status"] == status).count() as u64;
+    s.ok(
+        "a page of one run counts every run of its op by status, and its op's alone",
+        page.body["runs"].as_array().map(Vec::len) == Some(1) && page.body["counts"] == json!({ "blocked": of("blocked"), "succeeded": of("succeeded") }) && of("succeeded") > 1,
+        json!({ "counts": page.body["counts"], "pings": pings.len() }),
+    );
 
     // held runs pause an operation's triggers at the count, not one
     // before; calls still work
@@ -1316,6 +1805,33 @@ pub fn triggers(s: &mut Suite, api: &Api, cron: Option<Result<Option<Cron>, Stri
     let r = api.signed(&owner, "GET", &format!("/api/f/{busy}/triggers"), None)?;
     s.ok("the triggers list shows the pause on the trigger", r.body["paused"] == json!(["tick"]) && r.body["triggers"][0]["paused"] == true, &r);
 
+    // a connector's own code is no loop: its inbox's deliveries past the
+    // hourly count each start a run, and its relay is never paused (the
+    // SimpleX door spike: a busy hour paused `intake`, and the connector
+    // said nothing until its owner unpaused it). Telegram's, its updates
+    // none of a paired account's, so each run only looks and ends.
+    let telegram = s.named(api, &owner, "tgpace")?;
+    let made = api.create_with(&owner, json!({ "name": telegram, "template": "telegram" }))?;
+    anyhow::ensure!(made.status == 200, "making a Telegram connector: {made}");
+    s.owned(&made.body, &owner);
+    const HOOK: &str = "e2e0c0ffee5ec4e7a9f0b1c2d3e4f5061728394a5b6c7d8e9f001122334455";
+    let r = api.signed(&owner, "PUT", &format!("/api/f/{telegram}/secrets/TELEGRAM_WEBHOOK_SECRET"), Some(&json!({ "value": HOOK, "hosts": ["api.telegram.org"] })))?;
+    anyhow::ensure!(r.status == 200, "its webhook's secret: {r}");
+    let mut taken = 0;
+    for update in 0..=limits::TRIGGERED_RUNS_PER_HOUR {
+        let body = json!({ "update_id": update }).to_string().into_bytes();
+        let extra = vec![("x-telegram-bot-api-secret-token", HOOK.to_string())];
+        let r = api.call(Call { method: "POST", url: format!("{}/api/f/{telegram}/inbox", api.base), body: Some(body), content_type: Some("application/json"), extra, ..Call::default() })?;
+        taken += usize::from(r.status == 200);
+    }
+    let intakes = runs(api, &owner, &telegram, "&op=intake");
+    let r = api.signed(&owner, "GET", &format!("/api/f/{telegram}/runs?limit=1"), None)?;
+    s.ok(
+        "a connector's triggers past the hourly count each start a run, and its relay is never paused",
+        taken as u64 == limits::TRIGGERED_RUNS_PER_HOUR + 1 && intakes.len() as u64 == limits::TRIGGERED_RUNS_PER_HOUR + 1 && intakes.iter().all(|r| r["status"] != "blocked") && r.body["paused"] == json!([]),
+        json!({ "taken": taken, "runs": intakes.len(), "blocked": intakes.iter().filter(|r| r["status"] == "blocked").count(), "paused": r.body["paused"] }),
+    );
+
     // a live commit with no app says nothing about the next code: the
     // pause outlasts it, and the next good deploy comes back paused
     s.commit(&busy_c, &[("app.mjs", None)]);
@@ -1369,6 +1885,7 @@ pub fn triggers(s: &mut Suite, api: &Api, cron: Option<Result<Option<Cron>, Stri
     woke_trigger(s, api, long)?;
     future_rows(s, api)?;
     scheduled_records(s, api, long)?;
+    trigger_kinds(s, api)?;
 
     // cron, last: its fragment was deployed before the sections ahead of
     // this one, so a full run has passed a minute boundary by now; alone,

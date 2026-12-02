@@ -25,7 +25,7 @@
 //! same fragment's other origin, its members and visibility the same, so it
 //! is no sharing here. Temporary: docs/technical-debt-ledger.md.
 
-use fragment_proto::{ErrorCode, Reason};
+use fragment_proto::{ErrorCode, LinkShut, Reason};
 
 use crate::error::{CellError, CellResult};
 use crate::fragment::{FragmentCell, MetaKey};
@@ -56,11 +56,24 @@ impl FragmentCell {
         self.set_meta(MetaKey::ReachTold, "1")
     }
 
-    /// Its link or public, refused while it has reach.
-    pub(crate) fn share_while_private(&self) -> CellResult<()> {
-        match self.reaches()? {
-            true => Err(CellError::new(ErrorCode::Forbidden, PRIVATE).because(Reason::PrivateWhileReaching)),
-            false => Ok(()),
+    /// Why its link and public stay shut, if they do (FIN-615 PR 18): the
+    /// one reason its visibility refuses them with (`link_refused`), its
+    /// status says (`linkShut`) and its share sheet shows. An agent's own
+    /// page is its owner's alone (alone.rs); one with reach is shared by
+    /// name only (above).
+    pub(crate) fn link_shut(&self) -> CellResult<Option<LinkShut>> {
+        Ok(match self.alone()? {
+            Some(_) => Some(LinkShut::Alone),
+            None => self.reaches()?.then_some(LinkShut::Reach),
+        })
+    }
+
+    /// Its link or public, refused while they stay shut (`link_shut`).
+    pub(crate) fn link_refused(&self) -> CellResult<()> {
+        match self.link_shut()? {
+            Some(LinkShut::Alone) => Err(CellError::new(ErrorCode::Forbidden, crate::alone::AGENT)),
+            Some(LinkShut::Reach) => Err(CellError::new(ErrorCode::Forbidden, PRIVATE).because(Reason::PrivateWhileReaching)),
+            None => Ok(()),
         }
     }
 
@@ -76,8 +89,10 @@ impl FragmentCell {
 /// `GET /api/admin/people/{person}/reach`, an operator's: of the fragments
 /// `person` owns, how many of each kind have reach, and how many of those
 /// are open by their link or public (from before the rule: they keep
-/// serving, and stay so until made members only). Counts alone, no
-/// names; `fragment operator reach` sums them over everyone.
+/// serving, and stay so until made members only); and by name, each agent
+/// fragment shared past them and their own agents (from before FIN-544,
+/// alone.rs), for its cleanup. Counts alone for the rest, no other names;
+/// `fragment operator reach` sums them over everyone.
 pub(crate) async fn census(env: &worker::Env, person: &str) -> CellResult<serde_json::Value> {
     use std::collections::BTreeMap;
     if !fragment_core::npub::is_identity(person) {
@@ -85,12 +100,15 @@ pub(crate) async fn census(env: &worker::Env, person: &str) -> CellResult<serde_
     }
     let owned: Vec<String> = crate::principal::ask(env, person, &crate::principal::calls::List::default()).await?.fragments.into_iter().filter(|f| f.role == fragment_proto::Role::Owner).map(|f| f.name).collect();
     let asked = futures_util::future::join_all(owned.iter().map(|name| crate::fragment::call(env, name, &crate::fragment::calls::ReachOf {}))).await;
-    let (mut reaching, mut beyond, mut unanswered) = (BTreeMap::<&str, u64>::new(), BTreeMap::<&str, u64>::new(), 0u64);
-    for answer in asked {
+    let (mut reaching, mut beyond, mut shared, mut unanswered) = (BTreeMap::<&str, u64>::new(), BTreeMap::<&str, u64>::new(), Vec::<&str>::new(), 0u64);
+    for (name, answer) in owned.iter().zip(asked) {
         let Ok(a) = answer else {
             unanswered += 1;
             continue;
         };
+        if a.shared {
+            shared.push(name);
+        }
         if a.reach {
             *reaching.entry(a.kind.as_str()).or_default() += 1;
             if a.beyond {
@@ -98,5 +116,5 @@ pub(crate) async fn census(env: &worker::Env, person: &str) -> CellResult<serde_
             }
         }
     }
-    Ok(serde_json::json!({ "owned": owned.len(), "reaching": reaching, "beyond": beyond, "unanswered": unanswered }))
+    Ok(serde_json::json!({ "owned": owned.len(), "reaching": reaching, "beyond": beyond, "sharedAgents": shared, "unanswered": unanswered }))
 }

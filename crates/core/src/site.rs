@@ -210,10 +210,17 @@ pub fn file_etag(last_commit: &str) -> String {
 }
 
 /// A page served with Open Graph tags: its body also follows the live
-/// commit's `fragment.json` (its `meta`), so the tag names the live pin
-/// too, and is weak (the page is made, not stored).
-pub fn page_etag(last_commit: &str, live: &str) -> String {
-    format!("W/\"{last_commit}.{live}\"")
+/// commit's `fragment.json` (its `meta`) and the fragment's name (`og`,
+/// `og_tag`), which moves with no commit, so the tag names both too, and
+/// is weak (the page is made, not stored).
+pub fn page_etag(last_commit: &str, live: &str, og: &str) -> String {
+    format!("W/\"{last_commit}.{live}.{og}\"")
+}
+
+/// A word naming the Open Graph tags a page carries (`inject_og`) beyond
+/// its live commit: its title, which its face sets with no commit.
+pub fn og_tag(title: Option<&str>) -> String {
+    format!("{:016x}", content_hash(title.unwrap_or("").as_bytes()))
 }
 
 /// A hash of bytes compiled into the cell (the browser library, the
@@ -254,6 +261,10 @@ pub fn not_modified(if_none_match: &str, etag: &str) -> bool {
 /// one place a page's token is (`?view=` sets it and goes on without it).
 pub const VIEW_COOKIE: &str = "fragview";
 
+/// An unsigned visitor's cookie on a fragment's origin: a random value
+/// whose hash names its anonymous principal.
+pub const ANON_COOKIE: &str = "fragment_anon";
+
 /// A query without its `view` pairs, each other pair as it came (not
 /// encoded again), or `None` when nothing is left: where a navigation that
 /// brought the share link goes on to, and what an app's `fetch` is handed,
@@ -287,6 +298,27 @@ pub fn cookie<'a>(header: &'a str, name: &str) -> Option<&'a str> {
         let (k, v) = pair.split_once('=')?;
         (k.trim() == name).then(|| v.trim())
     })
+}
+
+/// A platform cookie's name: `__Host-` first wherever it can be (https,
+/// `Path=/`). Every fragment's page shares its domain with the others,
+/// and may set a cookie for all of it; a browser takes a `__Host-` cookie
+/// only host-only and Secure, so none such can stand in for the
+/// platform's own or another fragment's. Plain http (the dev stack's
+/// `*.fragment.localhost`) can hold no such cookie, so there it is the
+/// plain name.
+pub fn cookie_name(base: &str, secure: bool, path: &str) -> String {
+    if secure && path == "/" {
+        format!("__Host-{base}")
+    } else {
+        base.to_string()
+    }
+}
+
+/// A platform cookie's value on an origin, read under the name it is set
+/// by there (`cookie_name`, at `Path=/`) and no other.
+pub fn origin_cookie<'a>(header: &'a str, base: &str, secure: bool) -> Option<&'a str> {
+    cookie(header, &cookie_name(base, secure, "/"))
 }
 
 /// The path a browser returns to after signing in, from the `return=` it
@@ -336,7 +368,7 @@ fn plain_start(path: &[u8]) -> bool {
 }
 
 /// `bytes` with each `%XX` decoded; a malformed escape stays as it is.
-fn percent_decoded(bytes: &[u8]) -> Vec<u8> {
+pub(crate) fn percent_decoded(bytes: &[u8]) -> Vec<u8> {
     let hex = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -621,19 +653,22 @@ mod tests {
     fn entity_tags() {
         let file = file_etag("3f9a1c2e3f9a1c2e3f9a1c2e3f9a1c2e3f9a1c2e");
         assert_eq!(file, "\"3f9a1c2e3f9a1c2e3f9a1c2e3f9a1c2e3f9a1c2e\"");
-        let page = page_etag("aaaa", "bbbb");
-        assert_eq!(page, "W/\"aaaa.bbbb\"");
+        let page = page_etag("aaaa", "bbbb", "t");
+        assert_eq!(page, "W/\"aaaa.bbbb.t\"");
         for header in [file.as_str(), &format!("W/{file}"), &format!("\"x\", {file}"), &format!(" {file} ,\"y\""), "*"] {
             assert!(not_modified(header, &file), "{header}");
         }
-        for header in ["W/\"aaaa.bbbb\"", "\"aaaa.bbbb\"", "\"zz\", W/\"aaaa.bbbb\""] {
+        for header in ["W/\"aaaa.bbbb.t\"", "\"aaaa.bbbb.t\"", "\"zz\", W/\"aaaa.bbbb.t\""] {
             assert!(not_modified(header, &page), "{header}");
         }
         for header in ["", "\"3f9a1c2e\"", "\"aaaa.cccc\"", "W/\"aaaa\"", "3f9a1c2e3f9a1c2e3f9a1c2e3f9a1c2e3f9a1c2e", "**"] {
             assert!(!not_modified(header, &file) && !not_modified(header, &page), "{header}");
         }
-        // a tag names a live pin: another deploy is another tag
-        assert!(!not_modified(&page_etag("aaaa", "bbbb"), &page_etag("aaaa", "cccc")));
+        // a tag names a live pin: another deploy is another tag; and its
+        // name: a rename, with no deploy, is another tag too
+        assert!(!not_modified(&page_etag("aaaa", "bbbb", "t"), &page_etag("aaaa", "cccc", "t")));
+        assert!(!not_modified(&page_etag("aaaa", "bbbb", &og_tag(Some("Garden"))), &page_etag("aaaa", "bbbb", &og_tag(Some("Meals")))));
+        assert_ne!(og_tag(None), og_tag(Some("x")));
     }
 
     /// Goal: the build-time hash is FNV-1a 64 (so its tags are stable
@@ -648,11 +683,32 @@ mod tests {
         assert_eq!(hash_etag(0xaf63_dc4c_8601_ec8c), "\"af63dc4c8601ec8c\"");
     }
 
+    /// Goal: over https a fragment's origin reads its platform cookies
+    /// (the share link's, an anonymous visitor's, a site session's) only
+    /// under their `__Host-` names, which a browser holds host-only and
+    /// Secure, so a cookie set for the whole domain never stands in for
+    /// one; over plain http, where no such name can be held, the plain
+    /// one. Method: a header carrying both names, read each way.
+    #[test]
+    fn origin_cookies_are_host_only_over_https() {
+        for base in [VIEW_COOKIE, ANON_COOKIE, "fragment_site"] {
+            let host = format!("__Host-{base}");
+            assert_eq!(cookie_name(base, true, "/"), host);
+            assert_eq!(cookie_name(base, false, "/"), base);
+            let both = format!("{base}=domain-wide; {host}=own");
+            assert_eq!(origin_cookie(&both, base, true), Some("own"), "{base}");
+            assert_eq!(origin_cookie(&format!("{base}=domain-wide"), base, true), None, "{base}: the plain name is nobody's over https");
+            assert_eq!(origin_cookie(&both, base, false), Some("domain-wide"), "{base}: plain http reads the plain name");
+        }
+        // a cookie under a narrower path cannot be `__Host-`
+        assert_eq!(cookie_name("fragment_x", true, "/__op"), "fragment_x");
+    }
+
     #[test]
     fn cookies_and_og() {
         assert_eq!(cookie("a=1; fragview=tok; b=2", "fragview"), Some("tok"));
         assert_eq!(cookie("a=1", "fragview"), None);
-        let meta = Meta { title: Some("T<x>".into()), role: None, description: None, image: None };
+        let meta = Meta { title: Some("T<x>".into()), description: None, image: None };
         let out = inject_og("<html><head></head></html>", "n", &meta, "https://n/__preview.svg");
         assert!(out.contains(r#"og:title" content="T&lt;x&gt;""#) && out.contains("__preview.svg"));
         assert_eq!(inject_og(&out, "n", &meta, "x"), out);
@@ -662,7 +718,7 @@ mod tests {
         // its title as every reader shows it: trimmed; none, or only spaces,
         // its label; its name in full, when that is its title, as such
         let og = |title: Option<&str>| {
-            let meta = Meta { title: title.map(str::to_string), role: None, description: None, image: None };
+            let meta = Meta { title: title.map(str::to_string), description: None, image: None };
             let out = inject_og("<head></head>", "juniper--k3x9", &meta, "x");
             out.split(r#"og:title" content=""#).nth(1).and_then(|r| r.split('"').next()).unwrap_or("").to_string()
         };

@@ -13,6 +13,15 @@ step Fragment 6 installed_forward_only ca46b28bd2c487d0
 step Fragment 7 making df7c73337a08c512
 step Fragment 8 newest b439b2eb5ec07074
 step Fragment 9 inbox_forward_only ece226038ced1436
+step Fragment 10 face_forward_only c83644ba432a03d7
+step Fragment 11 record_author 290ff9dff6040cbf
+step Fragment 12 pending_code a323b22a2f946eb7
+step Fragment 13 ended_doors 6b677d38c0350a38
+step Fragment 14 trigger_kinds e4accb2c78ba5f08
+step Fragment 15 askers 14b4892acdccbe6a
+step Fragment 16 carried_asks fb079586722eb2c1
+step Fragment 17 asks 7081acc901c95835
+step Fragment 18 owner_ask ce03b0eb0765b1cb
 step Registry 1 baseline fd5a79e5c834a15d
 step Registry 2 connection_signins e9d1f862c2e3e4ed
 step Registry 3 trial_hold_attempts 07e123e05a049abe
@@ -24,21 +33,37 @@ step Registry 8 org_content 67159e5ef6e0243b
 step Registry 9 key_sessions 68cfc8333a9ff162
 step Registry 10 comp_until 192cf4964b4e7e5c
 step Registry 11 connection_signin_access dd677fc210bb157d
+step Registry 12 move_comps_open 2965dccf5375484f
+step Registry 13 wipe_revokes d9ef2f7acd486947
+step Registry 14 wipe_revokes_ended 7abcfff5a657f8e7
+step Registry 15 connection_imports 862960381fb11120
+step Registry 16 site_signins_by_fragment d3140ee480634970
+step Registry 17 site_lives 72cfce28f7369f0d
+step Registry 18 access_asks c9c3db9d29bef9b9
 step Principal 1 baseline 28b4d4bf3f8cdb71
 step Principal 2 listed 09e5aab70c4f7f61
 step Principal 3 memberships_dock 607987fd7686be8b
 step Principal 4 memberships_pinned e55965f09c24b2e1
+step Principal 5 microphone ba1fffd2665f9d35
 step Ledger 1 baseline 6d5c6ebad64a53b2
+step Ledger 2 uses b9ed112a7c91d546
+step Ledger 3 spend_slots 50a6b5e96c1ded82
 step Computer 1 baseline 0f429c07654198e6
 step Computer 2 agent_accounts 55b329a8b0da4bbd
 step Computer 3 key_hour 6c22fff2c2414701
 step Computer 4 key_caps 3a6f4f9976a3efe3
 step Computer 5 grants_forward_only 88b35e74ad3f41fe
+step Computer 6 grants_owed a3e6ebc05fade9e1
+step Computer 7 uses_owed 0c7771bd82064913
+step Computer 8 key_hour_gone ef34ecfeb9814b7f
+step Computer 9 key_calls d0b9981c9fb6d1b7
+step Computer 10 disk 4418fb3fcc27563c
 step SearchIndex 1 baseline 500e1cc281039770
 step SearchIndex 2 fences 203375fb20518981
 step Vault 1 baseline ecff84048657043f
 step Vault 2 claims b4b34835457aa761
 step Vault 3 receipts aab376e7e37d5735
+step Vault 4 own_keys 0f4a7b23fc8ee018
 step Migrations 1 baseline dcdbff021844dd7c
 step Migrations 2 opened_manifest 8ba2596d7c018f5c
 step Migrations 3 routine_generation ad1b55b48c743941
@@ -47,6 +72,9 @@ step Migrations 5 people_comped edd3cbbee6194f4f
 step Migrations 6 withdrawn_why 4d666c2bbef4f282
 step Migrations 7 waiting_forward_only 18ed5cf065932299
 
+Fragment table asks: CREATE TABLE asks ( agent TEXT NOT NULL, channel TEXT NOT NULL, seq INTEGER NOT NULL, asker TEXT NOT NULL, proven INTEGER NOT NULL, at INTEGER NOT NULL, turn TEXT, until INTEGER, carried TEXT, PRIMARY KEY (agent, channel, seq))
+Fragment index asks_turn: CREATE INDEX asks_turn ON asks (agent, turn) WHERE turn IS NOT NULL
+Fragment table asks_told: CREATE TABLE asks_told ( agent TEXT PRIMARY KEY, fragment TEXT, handed INTEGER NOT NULL, version INTEGER NOT NULL, gate INTEGER NOT NULL, told INTEGER NOT NULL, attempts INTEGER NOT NULL, next_at INTEGER NOT NULL)
 Fragment table blobs: CREATE TABLE blobs ( sha TEXT PRIMARY KEY, size INTEGER NOT NULL, uploaded_at INTEGER NOT NULL, seen_at INTEGER NOT NULL, mime TEXT)
 Fragment table charges: CREATE TABLE charges ( ref TEXT PRIMARY KEY, run INTEGER NOT NULL, micros INTEGER NOT NULL, held INTEGER NOT NULL, at INTEGER NOT NULL)
 Fragment index charges_run: CREATE INDEX charges_run ON charges (run)
@@ -57,6 +85,7 @@ Fragment table code_channel_newest: CREATE TABLE code_channel_newest (channel TE
 Fragment table code_channels: CREATE TABLE code_channels (channel TEXT PRIMARY KEY, read TEXT NOT NULL, post TEXT, signed_in INTEGER NOT NULL DEFAULT 0)
 Fragment table code_op_descriptions: CREATE TABLE code_op_descriptions (op TEXT PRIMARY KEY, description TEXT NOT NULL)
 Fragment table code_ops: CREATE TABLE code_ops (op TEXT PRIMARY KEY, kind TEXT NOT NULL, role TEXT NOT NULL, input TEXT, ephemeral INTEGER NOT NULL DEFAULT 0)
+Fragment table code_trigger_kinds: CREATE TABLE code_trigger_kinds ( idx INTEGER NOT NULL, n INTEGER NOT NULL CHECK (typeof(n) = 'integer' AND n >= 0), kind TEXT NOT NULL CHECK (typeof(kind) = 'text'), PRIMARY KEY (idx, n), UNIQUE (idx, kind))
 Fragment table code_triggers: CREATE TABLE code_triggers (idx INTEGER PRIMARY KEY, kind TEXT NOT NULL, target TEXT NOT NULL, run TEXT NOT NULL, from_kind TEXT)
 Fragment index code_triggers_on: CREATE INDEX code_triggers_on ON code_triggers (kind, target)
 Fragment table delivery_outbox: CREATE TABLE delivery_outbox ( id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL CHECK (kind IN ('record', 'push')), sub INTEGER, channel TEXT, seq INTEGER, who TEXT, body TEXT, after_sub INTEGER NOT NULL DEFAULT 0, upto_sub INTEGER NOT NULL DEFAULT 0, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL)
@@ -64,6 +93,7 @@ Fragment index delivery_outbox_due: CREATE INDEX delivery_outbox_due ON delivery
 Fragment index delivery_outbox_waiting: CREATE INDEX delivery_outbox_waiting ON delivery_outbox (id) WHERE attempts > 0
 Fragment table ended: CREATE TABLE ended ( incarnation INTEGER PRIMARY KEY, name TEXT NOT NULL, npub TEXT NOT NULL, facet TEXT NOT NULL, ended_at INTEGER NOT NULL, stored INTEGER NOT NULL DEFAULT 1, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, search INTEGER NOT NULL DEFAULT 0)
 Fragment table ended_agents: CREATE TABLE ended_agents ( incarnation INTEGER PRIMARY KEY, identity TEXT NOT NULL, computer TEXT, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL)
+Fragment table ended_doors: CREATE TABLE ended_doors ( incarnation INTEGER PRIMARY KEY, door TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL)
 Fragment table ended_errors: CREATE TABLE ended_errors ( incarnation INTEGER NOT NULL, part TEXT NOT NULL, error TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (incarnation, part))
 Fragment table ended_index: CREATE TABLE ended_index ( incarnation INTEGER NOT NULL, principal TEXT NOT NULL, version INTEGER NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL, PRIMARY KEY (incarnation, principal))
 Fragment index ended_index_due: CREATE INDEX ended_index_due ON ended_index (next_at)
@@ -72,9 +102,10 @@ Fragment table file_commits: CREATE TABLE file_commits (key TEXT PRIMARY KEY, sh
 Fragment table index_outbox: CREATE TABLE index_outbox ( principal TEXT PRIMARY KEY, role TEXT, version INTEGER NOT NULL, attempts INTEGER NOT NULL, next_at INTEGER NOT NULL)
 Fragment table invites: CREATE TABLE invites ( email TEXT PRIMARY KEY, role TEXT NOT NULL, expires_at INTEGER NOT NULL, created_by TEXT NOT NULL, created_at INTEGER NOT NULL)
 Fragment table joined_outbox: CREATE TABLE joined_outbox ( principal TEXT PRIMARY KEY, owner TEXT NOT NULL, added_at INTEGER NOT NULL, attempts INTEGER NOT NULL, next_at INTEGER NOT NULL)
+Fragment table lent_once: CREATE TABLE lent_once ( ask TEXT PRIMARY KEY, agent TEXT NOT NULL, asker TEXT NOT NULL, what TEXT NOT NULL, after INTEGER NOT NULL, request INTEGER)
 Fragment table listed: CREATE TABLE listed ( channel TEXT NOT NULL, principal TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL, kind TEXT NOT NULL, fields TEXT NOT NULL, last INTEGER NOT NULL, PRIMARY KEY (channel, principal))
 Fragment table making: CREATE TABLE making (key TEXT PRIMARY KEY, run INTEGER NOT NULL, attempt INTEGER NOT NULL, at INTEGER NOT NULL)
-Fragment table members: CREATE TABLE members ( principal TEXT PRIMARY KEY, role TEXT NOT NULL, added_by TEXT NOT NULL, added_at INTEGER NOT NULL, kind TEXT, owner TEXT)
+Fragment table members: CREATE TABLE members ( principal TEXT PRIMARY KEY, role TEXT NOT NULL, added_by TEXT NOT NULL, added_at INTEGER NOT NULL, kind TEXT, owner TEXT, lend INTEGER)
 Fragment index members_owner: CREATE INDEX members_owner ON members (owner) WHERE owner IS NOT NULL
 Fragment table meta: CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)
 Fragment table meter_batches: CREATE TABLE meter_batches (id INTEGER PRIMARY KEY AUTOINCREMENT, sent_at INTEGER)
@@ -84,19 +115,20 @@ Fragment index meter_rows_batch: CREATE INDEX meter_rows_batch ON meter_rows (ba
 Fragment table newest: CREATE TABLE newest ( channel TEXT NOT NULL, principal TEXT NOT NULL, kind TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY (channel, principal, kind))
 Fragment table op_breakers: CREATE TABLE op_breakers (op TEXT PRIMARY KEY, reset_at INTEGER NOT NULL)
 Fragment table own_commits: CREATE TABLE own_commits (sha TEXT PRIMARY KEY, depth INTEGER NOT NULL, at INTEGER NOT NULL)
+Fragment table owner_asks: CREATE TABLE owner_asks ( seq INTEGER PRIMARY KEY, agent TEXT NOT NULL, asker TEXT NOT NULL, asks TEXT NOT NULL, what TEXT NOT NULL, about TEXT NOT NULL, key TEXT, until INTEGER NOT NULL, answer TEXT, done INTEGER)
 Fragment table paid: CREATE TABLE paid ( key TEXT PRIMARY KEY, run INTEGER NOT NULL, result TEXT NOT NULL, usage TEXT, settled INTEGER NOT NULL, at INTEGER NOT NULL)
 Fragment index paid_run: CREATE INDEX paid_run ON paid (run)
 Fragment table paused_ops: CREATE TABLE paused_ops (op TEXT PRIMARY KEY, by TEXT NOT NULL, at INTEGER NOT NULL)
-Fragment table pending: CREATE TABLE pending ( seq INTEGER PRIMARY KEY AUTOINCREMENT, ledger_id TEXT NOT NULL UNIQUE, op TEXT NOT NULL, principal TEXT NOT NULL, depth INTEGER NOT NULL, tries INTEGER NOT NULL, next_at INTEGER NOT NULL, at INTEGER NOT NULL)
+Fragment table pending: CREATE TABLE pending ( seq INTEGER PRIMARY KEY AUTOINCREMENT, ledger_id TEXT NOT NULL UNIQUE, op TEXT NOT NULL, principal TEXT NOT NULL, depth INTEGER NOT NULL, tries INTEGER NOT NULL, next_at INTEGER NOT NULL, at INTEGER NOT NULL, code TEXT)
 Fragment index pending_due: CREATE INDEX pending_due ON pending (next_at)
 Fragment table pointers: CREATE TABLE pointers ( ref TEXT NOT NULL, path TEXT NOT NULL, sha TEXT NOT NULL, size INTEGER NOT NULL, PRIMARY KEY (ref, path))
 Fragment table push_subs: CREATE TABLE push_subs ( id INTEGER PRIMARY KEY AUTOINCREMENT, endpoint TEXT NOT NULL UNIQUE, p256dh TEXT NOT NULL, auth TEXT NOT NULL, who TEXT NOT NULL, principal TEXT NOT NULL, created_at INTEGER NOT NULL)
-Fragment table record_schedules: CREATE TABLE record_schedules ( id INTEGER PRIMARY KEY AUTOINCREMENT, cron TEXT NOT NULL, channel TEXT NOT NULL, body TEXT NOT NULL, created_by TEXT NOT NULL, created_at INTEGER NOT NULL, next_at INTEGER, last_at INTEGER)
+Fragment table record_schedules: CREATE TABLE record_schedules ( id INTEGER PRIMARY KEY AUTOINCREMENT, cron TEXT NOT NULL, channel TEXT NOT NULL, body TEXT NOT NULL, created_by TEXT NOT NULL, created_at INTEGER NOT NULL, next_at INTEGER, last_at INTEGER, asker TEXT)
 Fragment index record_schedules_due: CREATE INDEX record_schedules_due ON record_schedules (next_at) WHERE next_at IS NOT NULL
-Fragment table records: CREATE TABLE records ( channel TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL, principal TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, op TEXT, idx INTEGER, outboxed INTEGER NOT NULL DEFAULT 1, PRIMARY KEY (channel, seq))
+Fragment table records: CREATE TABLE records ( channel TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL, principal TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, op TEXT, idx INTEGER, outboxed INTEGER NOT NULL DEFAULT 1, author TEXT, asker TEXT, carried TEXT, PRIMARY KEY (channel, seq))
 Fragment index records_effect: CREATE UNIQUE INDEX records_effect ON records (op, idx) WHERE op IS NOT NULL
-Fragment table runs: CREATE TABLE runs ( id INTEGER PRIMARY KEY AUTOINCREMENT, op TEXT NOT NULL, via TEXT NOT NULL, trigger TEXT, principal TEXT NOT NULL, role TEXT NOT NULL, depth INTEGER NOT NULL, call_id TEXT, input_sha TEXT, input TEXT NOT NULL, status TEXT NOT NULL, attempt INTEGER NOT NULL, output TEXT, error TEXT, created_at INTEGER NOT NULL, launched_at INTEGER, finished_at INTEGER, code TEXT)
-Fragment index runs_call: CREATE UNIQUE INDEX runs_call ON runs (principal, call_id) WHERE call_id IS NOT NULL
+Fragment table runs: CREATE TABLE runs ( id INTEGER PRIMARY KEY AUTOINCREMENT, op TEXT NOT NULL, via TEXT NOT NULL, trigger TEXT, principal TEXT NOT NULL, role TEXT NOT NULL, depth INTEGER NOT NULL, call_id TEXT, input_sha TEXT, input TEXT NOT NULL, status TEXT NOT NULL, attempt INTEGER NOT NULL, output TEXT, error TEXT, created_at INTEGER NOT NULL, launched_at INTEGER, finished_at INTEGER, code TEXT, asker TEXT, acting_for TEXT)
+Fragment index runs_asked: CREATE UNIQUE INDEX runs_asked ON runs (principal, call_id, COALESCE(asker, '')) WHERE call_id IS NOT NULL
 Fragment index runs_status: CREATE INDEX runs_status ON runs (status, op)
 Fragment table schedules: CREATE TABLE schedules (idx INTEGER PRIMARY KEY, op TEXT NOT NULL, cron TEXT NOT NULL, next_at INTEGER NOT NULL)
 Fragment table search_forget: CREATE TABLE search_forget (source TEXT PRIMARY KEY, next_at INTEGER NOT NULL)
@@ -109,7 +141,15 @@ Fragment table sent: CREATE TABLE sent (key TEXT PRIMARY KEY, at INTEGER NOT NUL
 Fragment table steps: CREATE TABLE steps ( run INTEGER NOT NULL, attempt INTEGER NOT NULL, idx INTEGER NOT NULL, kind TEXT NOT NULL, value TEXT, error TEXT, CHECK ((value IS NULL) <> (error IS NULL)), PRIMARY KEY (run, attempt, idx))
 Fragment table subs: CREATE TABLE subs ( id INTEGER PRIMARY KEY AUTOINCREMENT, principal TEXT NOT NULL, channel TEXT NOT NULL, url TEXT NOT NULL, created_at INTEGER NOT NULL)
 Fragment table tree: CREATE TABLE tree ( ref TEXT NOT NULL, path TEXT NOT NULL, size INTEGER NOT NULL, mode TEXT NOT NULL, last_commit TEXT NOT NULL, PRIMARY KEY (ref, path))
+Fragment table turn_lives: CREATE TABLE turn_lives (life TEXT PRIMARY KEY, computer TEXT NOT NULL, generation INTEGER NOT NULL, at INTEGER NOT NULL)
+Fragment table turn_places: CREATE TABLE turn_places (place TEXT PRIMARY KEY, version INTEGER NOT NULL)
+Fragment table turns: CREATE TABLE turns ( turn TEXT PRIMARY KEY, place TEXT NOT NULL, asker TEXT NOT NULL, mandate TEXT, until INTEGER NOT NULL, life TEXT NOT NULL, at INTEGER NOT NULL)
 
+Registry table access_ask_days: CREATE TABLE access_ask_days ( who TEXT NOT NULL, kind TEXT NOT NULL, day INTEGER NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (who, kind, day))
+Registry table access_asks: CREATE TABLE access_asks ( fragment TEXT NOT NULL, requester TEXT NOT NULL, life TEXT NOT NULL, owner TEXT NOT NULL, title TEXT NOT NULL, asked_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, dismissed_at INTEGER, PRIMARY KEY (fragment, requester))
+Registry index access_asks_expiry: CREATE INDEX access_asks_expiry ON access_asks (expires_at)
+Registry index access_asks_owner: CREATE INDEX access_asks_owner ON access_asks (owner, asked_at)
+Registry index access_asks_requester: CREATE INDEX access_asks_requester ON access_asks (requester)
 Registry table admin_log: CREATE TABLE admin_log ( n INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, operator TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL, detail TEXT NOT NULL)
 Registry table agent_fragments: CREATE TABLE agent_fragments ( identity TEXT PRIMARY KEY, fragment TEXT NOT NULL)
 Registry table checkouts: CREATE TABLE checkouts ( session TEXT PRIMARY KEY, org TEXT NOT NULL, person TEXT NOT NULL, kind TEXT NOT NULL, at INTEGER NOT NULL)
@@ -121,11 +161,13 @@ Registry index cli_misses_since: CREATE INDEX cli_misses_since ON cli_misses (si
 Registry table connection_account_fences: CREATE TABLE connection_account_fences ( issuer TEXT NOT NULL, subject TEXT NOT NULL, provider TEXT NOT NULL, identifier TEXT NOT NULL, fenced_at INTEGER NOT NULL, PRIMARY KEY (issuer, subject, provider, identifier))
 Registry table connection_disconnects: CREATE TABLE connection_disconnects ( issuer TEXT NOT NULL, subject TEXT NOT NULL, provider TEXT NOT NULL, account TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (issuer, subject, provider, account))
 Registry table connection_fences: CREATE TABLE connection_fences ( issuer TEXT NOT NULL, subject TEXT NOT NULL, provider TEXT NOT NULL, fenced_at INTEGER NOT NULL, PRIMARY KEY (issuer, subject, provider))
+Registry table connection_imports: CREATE TABLE connection_imports ( id INTEGER PRIMARY KEY, issuer TEXT NOT NULL, subject TEXT NOT NULL, until INTEGER NOT NULL)
 Registry table connection_signins: CREATE TABLE connection_signins ( state TEXT PRIMARY KEY, session TEXT NOT NULL, provider TEXT NOT NULL, issuer TEXT NOT NULL, subject TEXT NOT NULL, config TEXT NOT NULL, sealed TEXT NOT NULL, expires_at INTEGER NOT NULL, intent TEXT NOT NULL DEFAULT 'connect', account TEXT, access TEXT NOT NULL DEFAULT 'read')
 Registry index connection_signins_expires: CREATE INDEX connection_signins_expires ON connection_signins (expires_at)
 Registry index connection_signins_session: CREATE INDEX connection_signins_session ON connection_signins (session)
 Registry table consents: CREATE TABLE consents ( identity TEXT NOT NULL, fragment TEXT NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (identity, fragment))
 Registry index consents_at: CREATE INDEX consents_at ON consents (identity, at)
+Registry index consents_fragment: CREATE INDEX consents_fragment ON consents (fragment)
 Registry table e2e_days: CREATE TABLE e2e_days ( day INTEGER PRIMARY KEY, people INTEGER NOT NULL, paid_calls INTEGER NOT NULL)
 Registry table identities: CREATE TABLE identities ( id TEXT PRIMARY KEY, kind TEXT NOT NULL, owner TEXT, created_at INTEGER NOT NULL, held TEXT)
 Registry index identities_owner: CREATE INDEX identities_owner ON identities (owner) WHERE owner IS NOT NULL
@@ -165,11 +207,14 @@ Registry table public_addresses: CREATE TABLE public_addresses ( label TEXT PRIM
 Registry table quantity_syncs: CREATE TABLE quantity_syncs ( org TEXT PRIMARY KEY, since INTEGER NOT NULL, due INTEGER NOT NULL, tries INTEGER NOT NULL)
 Registry table redemptions: CREATE TABLE redemptions ( hash TEXT PRIMARY KEY, session TEXT NOT NULL, fragment TEXT NOT NULL, return_to TEXT NOT NULL, expires_at INTEGER NOT NULL, embedder TEXT)
 Registry index redemptions_expires: CREATE INDEX redemptions_expires ON redemptions (expires_at)
+Registry index redemptions_fragment: CREATE INDEX redemptions_fragment ON redemptions (fragment)
 Registry index redemptions_session: CREATE INDEX redemptions_session ON redemptions (session, expires_at)
 Registry table sessions: CREATE TABLE sessions ( hash TEXT PRIMARY KEY, identity TEXT NOT NULL, fragment TEXT, parent TEXT, workos_sid TEXT, created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER, embedder TEXT, device_key TEXT)
 Registry index sessions_device_key: CREATE UNIQUE INDEX sessions_device_key ON sessions (device_key) WHERE device_key IS NOT NULL
 Registry index sessions_expires: CREATE INDEX sessions_expires ON sessions (expires_at)
+Registry index sessions_fragment: CREATE INDEX sessions_fragment ON sessions (fragment) WHERE fragment IS NOT NULL
 Registry index sessions_parent_fragment: CREATE INDEX sessions_parent_fragment ON sessions (parent, fragment, created_at) WHERE parent IS NOT NULL
+Registry table site_lives: CREATE TABLE site_lives ( fragment TEXT PRIMARY KEY, life INTEGER NOT NULL )
 Registry table stripe_cancels: CREATE TABLE stripe_cancels ( subscription TEXT PRIMARY KEY, org TEXT NOT NULL, why TEXT NOT NULL, since INTEGER NOT NULL, due INTEGER NOT NULL, tries INTEGER NOT NULL)
 Registry index stripe_cancels_org: CREATE INDEX stripe_cancels_org ON stripe_cancels (org)
 Registry table subjects: CREATE TABLE subjects ( issuer TEXT NOT NULL, subject TEXT NOT NULL, identity TEXT NOT NULL, linked_at INTEGER NOT NULL, email TEXT NOT NULL, signed_in_at INTEGER NOT NULL, PRIMARY KEY (issuer, subject))
@@ -178,6 +223,7 @@ Registry index subjects_identity: CREATE INDEX subjects_identity ON subjects (id
 Registry table trial_codes: CREATE TABLE trial_codes ( id TEXT PRIMARY KEY, code TEXT NOT NULL UNIQUE, name TEXT NOT NULL, kind TEXT NOT NULL, days INTEGER NOT NULL, capacity INTEGER NOT NULL, expires_at INTEGER, active INTEGER NOT NULL, revision INTEGER NOT NULL, created_at INTEGER NOT NULL, created_by TEXT NOT NULL)
 Registry table trial_uses: CREATE TABLE trial_uses ( person TEXT PRIMARY KEY, code TEXT NOT NULL, at INTEGER NOT NULL, expires_at INTEGER NOT NULL, subscription TEXT, attempts TEXT)
 Registry index trial_uses_code: CREATE INDEX trial_uses_code ON trial_uses (code, expires_at)
+Registry table wipe_revokes: CREATE TABLE wipe_revokes ( identity TEXT NOT NULL, provider TEXT NOT NULL, account TEXT NOT NULL, tries INTEGER NOT NULL, first_ms INTEGER NOT NULL, ended INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (identity, provider, account))
 Registry table wiped_agents: CREATE TABLE wiped_agents ( identity TEXT NOT NULL, agent TEXT NOT NULL, PRIMARY KEY (identity, agent))
 Registry table wiped_orgs: CREATE TABLE wiped_orgs ( identity TEXT NOT NULL, org TEXT NOT NULL, ended INTEGER NOT NULL, canceled INTEGER NOT NULL, lapsed INTEGER NOT NULL, PRIMARY KEY (identity, org))
 Registry table wipes: CREATE TABLE wipes ( identity TEXT PRIMARY KEY, done INTEGER NOT NULL, started_at INTEGER NOT NULL, by TEXT NOT NULL, finished_at INTEGER)
@@ -188,7 +234,8 @@ Principal table export_parts: CREATE TABLE export_parts (export TEXT NOT NULL, p
 Principal table export_tail: CREATE TABLE export_tail (export TEXT NOT NULL, n INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (export, n))
 Principal table exports: CREATE TABLE exports ( id TEXT PRIMARY KEY, person TEXT NOT NULL, state TEXT NOT NULL, started_at INTEGER NOT NULL, ready_at INTEGER, expires_at INTEGER, size INTEGER, error TEXT, job TEXT, upload TEXT, requests INTEGER NOT NULL DEFAULT 0, downloads INTEGER NOT NULL DEFAULT 0, gone_at INTEGER, metered INTEGER NOT NULL DEFAULT 0)
 Principal table listed: CREATE TABLE listed (fragment TEXT PRIMARY KEY, records TEXT NOT NULL)
-Principal table memberships: CREATE TABLE memberships ( fragment TEXT PRIMARY KEY, role TEXT, incarnation INTEGER NOT NULL, version INTEGER NOT NULL, sharing TEXT, face TEXT, archived INTEGER NOT NULL DEFAULT 0, searched TEXT, dock INTEGER NOT NULL DEFAULT 1, pinned INTEGER NOT NULL DEFAULT 0)
+Principal table memberships: CREATE TABLE memberships ( fragment TEXT PRIMARY KEY, role TEXT, incarnation INTEGER NOT NULL, version INTEGER NOT NULL, sharing TEXT, face TEXT, archived INTEGER NOT NULL DEFAULT 0, searched TEXT, dock INTEGER NOT NULL DEFAULT 1, pinned INTEGER NOT NULL DEFAULT 0, microphone INTEGER NOT NULL DEFAULT 0)
+Principal table person_own: CREATE TABLE person_own (name TEXT PRIMARY KEY, value INTEGER NOT NULL)
 Principal table search_entries: CREATE TABLE search_entries ( id INTEGER PRIMARY KEY, fragment TEXT NOT NULL, n INTEGER NOT NULL, channel TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL, text TEXT NOT NULL, UNIQUE (fragment, n))
 Principal index search_entries_at: CREATE INDEX search_entries_at ON search_entries (at, id)
 Principal trigger search_entries_added: CREATE TRIGGER search_entries_added AFTER INSERT ON search_entries BEGIN INSERT INTO search_text (rowid, text) VALUES (new.id, new.text); END
@@ -206,19 +253,19 @@ Ledger index entries_at: CREATE INDEX entries_at ON entries (at_ms)
 Ledger table head: CREATE TABLE head (id INTEGER PRIMARY KEY CHECK (id = 1), ledger TEXT NOT NULL)
 Ledger table meta: CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)
 Ledger table spend: CREATE TABLE spend (month INTEGER NOT NULL, fragment TEXT NOT NULL, micros INTEGER NOT NULL, PRIMARY KEY (month, fragment))
+Ledger table spend_slots: CREATE TABLE spend_slots (slot INTEGER PRIMARY KEY, micros INTEGER NOT NULL)
+Ledger table uses: CREATE TABLE uses (month INTEGER NOT NULL, agent TEXT NOT NULL, provider TEXT NOT NULL, calls INTEGER NOT NULL, micros INTEGER NOT NULL, PRIMARY KEY (month, agent, provider))
 Ledger table wiped: CREATE TABLE wiped (at INTEGER NOT NULL)
 
-Computer table agent_accounts: CREATE TABLE agent_accounts (agent TEXT NOT NULL, provider TEXT NOT NULL, account TEXT NOT NULL, PRIMARY KEY (agent, provider))
-Computer table agents: CREATE TABLE agents (fragment TEXT PRIMARY KEY, identity TEXT NOT NULL, owner TEXT NOT NULL, added_at INTEGER NOT NULL, connections TEXT NOT NULL DEFAULT 'null')
+Computer table agents: CREATE TABLE agents (fragment TEXT PRIMARY KEY, identity TEXT NOT NULL, owner TEXT NOT NULL, added_at INTEGER NOT NULL)
 Computer table awake: CREATE TABLE awake (from_ms INTEGER PRIMARY KEY, to_ms INTEGER NOT NULL)
-Computer table key_caps: CREATE TABLE key_caps (provider TEXT PRIMARY KEY, micros INTEGER NOT NULL)
-Computer table key_hour: CREATE TABLE key_hour (provider TEXT NOT NULL, slot INTEGER NOT NULL, micros INTEGER NOT NULL, PRIMARY KEY (provider, slot))
+Computer table disk: CREATE TABLE disk ( id INTEGER PRIMARY KEY CHECK (id = 0), volume_bytes INTEGER NOT NULL, head_epoch INTEGER, head_ck_epoch INTEGER, head_ck_seq INTEGER, head_ck_sum TEXT, head_clean INTEGER NOT NULL DEFAULT 0, back_epoch INTEGER, back_ck_epoch INTEGER, back_ck_seq INTEGER, back_ck_sum TEXT, back_clean INTEGER NOT NULL DEFAULT 0, slept_unshipped INTEGER, came_up INTEGER NOT NULL DEFAULT 0 )
+Computer table key_calls: CREATE TABLE key_calls (provider TEXT PRIMARY KEY, hour INTEGER NOT NULL, used INTEGER NOT NULL)
 Computer table meta: CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)
 Computer table own_keys: CREATE TABLE own_keys (provider TEXT PRIMARY KEY, sealed TEXT NOT NULL, set_at INTEGER NOT NULL)
 Computer table own_signins: CREATE TABLE own_signins (nonce TEXT PRIMARY KEY, provider TEXT NOT NULL, sealed TEXT NOT NULL, expires_at INTEGER NOT NULL)
 Computer table sessions: CREATE TABLE sessions (hash TEXT PRIMARY KEY, identity TEXT NOT NULL, expires_at INTEGER NOT NULL)
 Computer table tickets: CREATE TABLE tickets (hash TEXT PRIMARY KEY, port INTEGER NOT NULL, identity TEXT NOT NULL, expires_at INTEGER NOT NULL)
-Computer table uses: CREATE TABLE uses (month INTEGER NOT NULL, provider TEXT NOT NULL, agent TEXT NOT NULL, calls INTEGER NOT NULL, micros INTEGER NOT NULL, PRIMARY KEY (month, provider, agent))
 Computer table wiped: CREATE TABLE wiped (at INTEGER NOT NULL)
 
 SearchIndex table chunk_words: CREATE VIRTUAL TABLE chunk_words USING fts5( title, heading, context, body, content = '', contentless_delete = 1, tokenize = 'unicode61 remove_diacritics 2')
@@ -232,6 +279,8 @@ SearchIndex index sections_source: CREATE INDEX sections_source ON sections (sou
 SearchIndex table sources: CREATE TABLE sources ( source TEXT PRIMARY KEY, revision TEXT NOT NULL, title TEXT NOT NULL, at TEXT, fields TEXT NOT NULL, chunks INTEGER NOT NULL)
 SearchIndex table vectors: CREATE TABLE vectors (chunk INTEGER PRIMARY KEY, code BLOB NOT NULL, q BLOB NOT NULL)
 
+Vault table own_keys: CREATE TABLE own_keys (provider TEXT PRIMARY KEY, sealed TEXT, set_at INTEGER NOT NULL)
+Vault table own_signins: CREATE TABLE own_signins (nonce TEXT PRIMARY KEY, provider TEXT NOT NULL, sealed TEXT NOT NULL, expires_at INTEGER NOT NULL)
 Vault table receipts: CREATE TABLE receipts ( key TEXT PRIMARY KEY, at INTEGER NOT NULL )
 Vault table secrets: CREATE TABLE secrets (name TEXT PRIMARY KEY, sealed TEXT NOT NULL, secret TEXT NOT NULL, claim TEXT)
 Vault table wiped: CREATE TABLE wiped (at INTEGER NOT NULL)

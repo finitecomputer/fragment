@@ -95,6 +95,12 @@ pub struct Config {
     /// container snapshot and wake from their image and backup (local
     /// workerd takes no snapshots).
     pub computer_snapshots: bool,
+    /// `FRAGMENT_COMPUTER_DISKS` (the deploy config's `computers.disks`):
+    /// the images, by name, whose `/data` is an FPAC disk (docs/computers.md,
+    /// "A disk"). A computer made pinned to one of them is made on a disk;
+    /// none else, and none made before. Unset or empty: none (production
+    /// today).
+    pub computer_disks: Vec<String>,
     /// `FRAGMENT_COMPUTER_UNSAVED_MAX_MS` (the deploy config's
     /// `computers.unsaved_max_ms`): how long a computer whose sleep's save
     /// keeps failing stays awake before it sleeps unsaved. See
@@ -122,9 +128,6 @@ pub struct Config {
     /// loopback, link-local, localhost or the platform's own
     /// (`fragment_core::egress::Allow`). Unset: none, public only.
     pub egress_allow: fragment_core::egress::Allow,
-    /// `FRAGMENT_BLOB_GRACE_S`: how long a blob no branch names is kept
-    /// (default 7 days: a rollback within it still has its bytes).
-    pub blob_grace_ms: i64,
     /// The shortest wait before a delivery, or a card's shot, is tried
     /// again (10 s; the wait grows with the delivery's age, and a shot's
     /// doubles), and the longest (an hour). `FRAGMENT_DELIVERY_RETRY_S`
@@ -206,7 +209,8 @@ pub struct Config {
     /// deployed after its own restarts onto it (fragment_core::release
     /// `restarts`). A Worker variable, as the release is.
     pub deployed_at: Option<u64>,
-    /// `FRAGMENT_PROVIDERS`: the provider catalog (`fragment_core::catalog`),
+    /// `FRAGMENT_PROVIDERS` (and its parts after it, `providers`): the
+    /// provider catalog (`fragment_core::catalog`),
     /// every credential a computer's guest may use: the WorkOS Pipes
     /// connections, the operator's keys (each bound as
     /// `secrets_store::operator_key` names it, and each priced, which is the
@@ -243,10 +247,15 @@ fn var(env: &Env, name: &str) -> Option<String> {
     env.var(name).ok().map(|v| v.to_string().trim().to_string()).filter(|s| !s.is_empty())
 }
 
-/// The provider catalog (`FRAGMENT_PROVIDERS`): a deployment whose is
-/// malformed is refused at its first request (the deploy checks it first).
+/// The provider catalog (`FRAGMENT_PROVIDERS`, then `FRAGMENT_PROVIDERS_2`
+/// and on, while there is a next: `catalog::part_var`): a deployment whose
+/// is malformed is refused at its first request (the deploy checks it
+/// first). None by default.
 fn providers(env: &Env) -> fragment_core::catalog::Catalog {
-    var(env, "FRAGMENT_PROVIDERS").map(|v| fragment_core::catalog::Catalog::parse(&v).unwrap_or_else(|e| panic!("FRAGMENT_PROVIDERS: {e}"))).unwrap_or_default()
+    use fragment_core::catalog::{part_var, Catalog, PROVIDERS_MAX};
+    // a part holds one row at least
+    let parts: Vec<String> = (1..=PROVIDERS_MAX).map_while(|n| var(env, &part_var(n))).collect();
+    Catalog::parse_parts(parts.iter().map(String::as_str)).unwrap_or_else(|e| panic!("FRAGMENT_PROVIDERS: {e}"))
 }
 
 /// Where this fleet runs, as its levers see it (`levers::fleet_of`): its
@@ -310,6 +319,7 @@ static CONFIG: OnceLock<Config> = OnceLock::new();
 fn configured_book(providers: &fragment_core::catalog::Catalog, models: &fragment_core::models::Models, version: u32) -> fragment_core::price::PriceBook {
     let mut book = models.priced(fragment_core::price::PriceBook::defaults());
     book.keys = providers.key_prices();
+    book.keys.extend(models.cost_keys());
     book.version = book.version.max(version);
     match book.validate() {
         Ok(()) => book,
@@ -387,6 +397,7 @@ impl Config {
             host_label_suffix,
             computer_image: var(env, "FRAGMENT_COMPUTER_IMAGE"),
             computer_snapshots: var(env, "FRAGMENT_COMPUTER_SNAPSHOTS").as_deref() != Some("off"),
+            computer_disks: var(env, "FRAGMENT_COMPUTER_DISKS").map(|v| v.split(',').map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).collect()).unwrap_or_default(),
             computer_unsaved_max_ms: var(env, "FRAGMENT_COMPUTER_UNSAVED_MAX_MS")
                 .map(|v| v.parse::<i64>().ok().filter(|ms| *ms >= 0).unwrap_or_else(|| panic!("FRAGMENT_COMPUTER_UNSAVED_MAX_MS is a whole number of ms, not {v:?}")))
                 .unwrap_or(fragment_core::computer::UNSAVED_MAX_MS_DEFAULT),
@@ -403,7 +414,6 @@ impl Config {
             poll_interval_ms: var(env, "FRAGMENT_POLL_INTERVAL_S").and_then(|s| s.parse::<i64>().ok()).filter(|s| *s >= 1).unwrap_or(300) * 1000,
             egress_local,
             egress_allow,
-            blob_grace_ms: var(env, "FRAGMENT_BLOB_GRACE_S").and_then(|s| s.parse::<i64>().ok()).filter(|s| *s >= 1).unwrap_or(7 * 24 * 3600) * 1000,
             delivery_retry_s: pinned_retry_s.unwrap_or(10),
             delivery_retry_max_s: pinned_retry_s.unwrap_or(3600),
             workos: crate::keys::bound(env, fragment_core::secrets_store::WORKOS_CLIENT).then(|| WorkOsConfig {
@@ -465,13 +475,13 @@ impl Config {
         }
     }
 
-    /// Whether the signer (its key, 64 hex, if it signed, and its identity)
-    /// is one of the deployment's operators.
-    pub fn is_operator(&self, key: Option<&str>, identity: &str) -> CellResult<bool> {
+    /// The keys (64 hex) the deployment lists as its operators, for
+    /// `permit::operator`: none when it lists none.
+    pub fn operators(&self) -> CellResult<&[String]> {
         match &self.operators {
-            None => Ok(false),
+            None => Ok(&[]),
             Some(Err(e)) => Err(CellError::host(format!("FRAGMENT_OPERATORS: {e}"))),
-            Some(Ok(listed)) => Ok(listed.iter().any(|l| Some(l.as_str()) == key || fragment_core::npub::identity_of(l) == identity)),
+            Some(Ok(listed)) => Ok(listed),
         }
     }
 
@@ -602,6 +612,18 @@ impl Config {
         if arrived.host_str().and_then(|host| self.address_of_host(host)).is_some() {
             return arrived.origin().ascii_serialization();
         }
+        // A request that came by a host neither the platform's nor under
+        // the suffix (a box's loopback port, where its own CLI calls past
+        // the door in front of it) names links on the platform's scheme
+        // and port, which a device opens; it has none of its own to give.
+        let platform;
+        let arrived = match arrived.host_str() {
+            Some(host) if !self.is_platform_host(host) && self.subdomain(host).is_none() => {
+                platform = url::Url::parse(&self.platform_url).expect("FRAGMENT_PLATFORM_URL is an origin (checked as the isolate starts)");
+                &platform
+            }
+            _ => arrived,
+        };
         let port = arrived.port().map(|p| format!(":{p}")).unwrap_or_default();
         let host = name;
         let branch = self.host_label_suffix.as_deref().unwrap_or("");

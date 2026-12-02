@@ -76,7 +76,7 @@ impl RegistryCell {
         }
         let (intent, account) = b.intent.columns();
         self.exec("INSERT INTO connection_signins (state, session, provider, issuer, subject, config, sealed, expires_at, intent, account, access) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            vec![sha(&state).into(), live.hash.into(), b.provider.as_str().into(), issuer.into(), subject.into(), sha(&serde_json::to_string(o).expect("OAuth config serializes")).into(), sealed.into(), (now + roundtrip::TTL_S * 1000).into(), intent.into(), account.map_or(SqlStorageValue::Null, |a| a.into()), b.access.word().into()])?;
+            vec![sha(&state).into(), live.hash.into(), b.provider.as_str().into(), issuer.into(), subject.into(), sha(&connection_signin::fingerprint(o)).into(), sealed.into(), (now + roundtrip::TTL_S * 1000).into(), intent.into(), account.map_or(SqlStorageValue::Null, |a| a.into()), b.access.word().into()])?;
         Ok(ConnectionBegun { state, challenge: own_signin::challenge(&verifier) })
     }
 
@@ -106,7 +106,7 @@ impl RegistryCell {
     async fn finish_taken(&self, b: FinishConnectionIn, o: &ConnectionOAuth, pending: Pending, id: u64) -> CellResult<ConnectionFinished> {
         use ConnectionFinished::*;
         let issuer = keys::workos(&self.env, self.cfg).await?.issuer();
-        if pending.config != sha(&serde_json::to_string(o).expect("OAuth config serializes")) || pending.issuer != issuer { return Ok(NotUnderWay); }
+        if pending.config != sha(&connection_signin::fingerprint(o)) || pending.issuer != issuer { return Ok(NotUnderWay); }
         let Some(code) = b.code.filter(|c| own_signin::valid_code(c)) else { return Ok(Declined) };
         let scope = format!("{}:connection:{}", keys::scope("Registry", &self.state), sha(&b.state));
         let verifier = keys::open(&self.env, &scope, &pending.sealed).await?;
@@ -122,7 +122,7 @@ impl RegistryCell {
         let Some(access) = fragment_proto::computer::ConnectionAccess::of_word(&pending.access) else { return Ok(NotUnderWay) };
         // an access its row no longer offers (read only, gone since) finishes nothing
         let Some(grant) = o.access.of(access) else { return Ok(NotUnderWay) };
-        let tokens = match connection_signin::tokens(&answer, &grant.scopes) {
+        let tokens = match connection_signin::tokens_of(&answer, &grant.scopes, &connection_signin::scopes_named(o)) {
             Ok(tokens) => tokens,
             Err(connection_signin::Refused::NoScopes) => return Ok(NoScopes),
             Err(connection_signin::Refused::Invalid) => return Ok(Failed),
@@ -182,15 +182,35 @@ impl RegistryCell {
         if !self.finishing.borrow_mut().may_import(id) { return Ok(NotUnderWay); }
         // An import that fails, or whose outcome is unknown (a timeout, a
         // 5xx), leaves a disconnect's lasting fence standing: it may yet
-        // land at Pipes, and is never taken for a connection. Of several,
+        // land at Pipes, and is never taken for a connection. A wipe waits
+        // it out by its row, written in this turn before it is sent (the
+        // output gate holds the request until the row is stored) and
+        // deleted only at a known answer, so a restart of this Registry
+        // meanwhile keeps it (`connection_signin::IMPORT_SENT`; FIN-588).
+        // Of several,
         // one whose outcome is unknown keeps its turn a while (no answer, or
         // an error, keeps it too), so no other decides on a list that lacks it.
-        if let Some(t) = &turn {
-            t.uncertain.set(Some(js::now_ms() + accounts::UNCERTAIN_HOLD_MS));
+        let now = js::now_ms();
+        self.exec(connection_signin::IMPORTS_PAST, vec![now.into()])?;
+        #[derive(Deserialize)]
+        struct Sent {
+            id: i64,
         }
-        let imported = keys::pipes_import(&self.env, api, &b.provider, &pending.subject, tokens.keeping(metadata), label.as_deref(), import.as_ref().map(|i: &Import| (i, identifier.as_deref()))).await?;
-        if let Some(t) = turn.as_ref().filter(|_| imported != Imported::Failed) {
-            t.uncertain.set(None);
+        let sent = self.row::<Sent>(connection_signin::IMPORT_SENT, vec![pending.issuer.as_str().into(), pending.subject.as_str().into(), (now + connection_signin::IMPORT_HELD_MS).into()])?
+            .ok_or_else(|| CellError::host("an import's row went unwritten"))?.id;
+        if let Some(t) = &turn {
+            t.uncertain.set(Some(now + accounts::UNCERTAIN_HOLD_MS));
+        }
+        let imported = keys::pipes_import(&self.env, api, &b.provider, &pending.subject, tokens.keeping(metadata), label.as_deref(), import.as_ref().map(|i: &Import| (i, identifier.as_deref()))).await;
+        match &imported {
+            Ok(i) if *i != Imported::Failed => self.exec(connection_signin::IMPORT_KNOWN, vec![sent.into()])?,
+            _ => self.exec(connection_signin::IMPORT_UNKNOWN, vec![(js::now_ms() + accounts::UNCERTAIN_HOLD_MS).into(), sent.into()])?,
+        }
+        let imported = imported?;
+        if imported != Imported::Failed {
+            if let Some(t) = &turn {
+                t.uncertain.set(None);
+            }
         }
         match imported {
             Imported::Done => {}

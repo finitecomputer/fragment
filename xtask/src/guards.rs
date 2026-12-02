@@ -81,11 +81,14 @@ mod tests {
         assert_eq!(uses(&files, "keys::connection_exchange("), only("registry/connection_signin.rs", 1));
         assert_eq!(uses(&files, "keys::pipes_import("), only("registry/connection_signin.rs", 1));
         assert!(uses(&files, "pipes_authorize(").is_empty(), "no legacy authorization bypass");
-        let computer = &files["computer.rs"];
-        assert!(computer.contains("#[derive(serde::Serialize)]\npub(crate) struct SignedIn {"), "SignedIn is Serialize only");
-        assert_eq!(uses(&files, "SignedIn { computer"), only("computer.rs", 1), "a SignedIn is made in SignedIn::of alone");
-        assert!(computer.contains("pub(crate) fn of(bound: crate::auth::Bound,"), "from a Bound");
+        // an own key's sign-in is its person's Vault's (M16): a SignedIn derives nothing
+        let vault = &files["vault.rs"];
+        assert!(vault.contains("makes one, from its `Bound`: its fields are private.\npub(crate) struct SignedIn {\n    person: String,"), "SignedIn derives nothing, its fields private");
+        assert_eq!(uses(&files, "SignedIn { person"), only("vault.rs", 1), "a SignedIn is made in SignedIn::of alone");
+        assert!(vault.contains("pub(crate) fn of(bound: crate::auth::Bound,"), "from a Bound");
+        // one begun before the move is its computer's, asked through vault.rs `signed_in` alone
         assert_eq!(uses(&files, "\"computer/signed-in\""), only("computer.rs", 2), "the computer's signed-in is asked through signed_in alone (and answered by the computer)");
+        assert_eq!(uses(&files, "computer::signed_in("), only("vault.rs", 1), "the computer's signed-in is asked for a sign-in its person's Vault holds none of");
         assert!(Path::new(&crate::devstack::repo_root().join("crates/core/src/roundtrip.rs")).exists());
     }
 
@@ -95,7 +98,8 @@ mod tests {
     /// drops a table, an index or a trigger, but the test levers that plant
     /// the shapes the runner must tell apart (schema.rs, its
     /// `schema-unversion` dropping what later steps made, columns too, and
-    /// a list's `before-searched`). A `CREATE TABLE IF NOT EXISTS` in a module, as
+    /// putting back step 1's index a later step replaced, and a list's
+    /// `before-searched`). A `CREATE TABLE IF NOT EXISTS` in a module, as
     /// every object's schema was until 2026-10-19, never reaches an object
     /// made before it. Method: the cell's source, read.
     #[test]
@@ -107,7 +111,7 @@ mod tests {
                 *found.entry(file).or_default() += n;
             }
         }
-        let levers = BTreeMap::from([("principal.rs".to_string(), 2), ("schema.rs".to_string(), 8)]);
+        let levers = BTreeMap::from([("principal.rs".to_string(), 2), ("schema.rs".to_string(), 9)]);
         assert_eq!(found, levers, "a schema changes by a step of its class's (crates/core/src/migrate.rs says how), not in the cell");
     }
 
@@ -119,7 +123,8 @@ mod tests {
     /// added (computer.rs, jobs.rs); a job step's results and a file's
     /// content, the facet's arguments and a step's answer (jobs.rs,
     /// files.rs); the queues' messages, whose JSON stays `to_value`'s, keys
-    /// sorted, byte for byte across releases (meter.rs, deliveries.rs); and
+    /// sorted, byte for byte across releases (meter.rs, pipe.rs,
+    /// deliveries.rs); and
     /// the rare calls whose body is a `Value` so `computer::ask` stays one
     /// copy (an own key's sign-in: a body type of its own is about 1.4 KB
     /// more of the Wasm; computer.rs). clippy cannot hold this:
@@ -129,7 +134,7 @@ mod tests {
     fn a_type_is_made_a_value_only_to_be_edited() {
         // the name alone: `to_value::<T>(…)` is one too
         let made = uses(&cell_sources(), "to_value");
-        let edited = BTreeMap::from([("computer.rs", 2), ("deliveries.rs", 1), ("files.rs", 1), ("jobs.rs", 2), ("meter.rs", 2)].map(|(f, n)| (f.to_string(), n)));
+        let edited = BTreeMap::from([("computer.rs", 2), ("deliveries.rs", 1), ("files.rs", 1), ("jobs.rs", 2), ("meter.rs", 1), ("pipe.rs", 1)].map(|(f, n)| (f.to_string(), n)));
         assert_eq!(made, edited, "write the type as JSON once (Response::from_json, routed::ask_object, js::to_js), not as a Value written out again");
     }
 
@@ -149,8 +154,13 @@ mod tests {
         assert_eq!(uses(&files, "durable_object("), only("routed.rs", 1), "an object is reached through routed::send alone");
         assert_eq!(uses(&files, "fetch_with_request("), only("routed.rs", 1), "and called there alone, stamped");
         let objects = [("fragment.rs", "FragmentCell"), ("registry.rs", "RegistryCell"), ("principal.rs", "PrincipalCell"), ("ledger.rs", "LedgerCell"), ("computer.rs", "ComputerCell"), ("search_index.rs", "SearchIndexCell"), ("vault.rs", "VaultCell"), ("migrations.rs", "MigrationsCell")];
+        // the admin Worker's build exports no class (cell/src/lib.rs, "Two
+        // Workers, one crate"): each is an object in the cell's build alone
+        assert!(uses(&files, "#[durable_object").is_empty(), "every class's macro is cfg'd to the cell's build");
         for (file, class) in objects {
             let text = &files[file];
+            assert!(text.contains(&format!("#[cfg_attr(not(feature = \"admin\"), durable_object)]\npub struct {class} {{")), "{class} is exported by the cell's build alone");
+            assert!(text.contains(&format!("#[cfg(not(feature = \"admin\"))]\nimpl DurableObject for {class} {{")), "{class} is an object in the cell's build alone");
             let at = text.find(&format!("impl DurableObject for {class} {{")).unwrap_or_else(|| panic!("{class} is a Durable Object"));
             let fetch = text[at..].find("    async fn fetch(&self, req: Request) -> Result<Response> {\n").unwrap_or_else(|| panic!("{class} answers fetch")) + at;
             let first = text[fetch..].lines().nth(1).unwrap_or_default();
@@ -203,6 +213,9 @@ mod tests {
         for name in ["TURN_IDLE_MS_MAX", "PROMPT_TTL_MS_DEFAULT"] {
             assert_eq!(constant(&shell, "const", name, " = "), constant(&bridge, "pub const", name, ": u64 = "), "the shell's {name} is the bridge's");
         }
+        // and the cell's, whose inbox says whether a member is at work in it
+        let jobs = std::fs::read_to_string(root.join("cell/src/jobs.rs")).expect("the cell's jobs read");
+        assert_eq!(constant(&jobs, "const", "TURN_IDLE_MS_MAX", ": i64 = "), constant(&bridge, "pub const", "TURN_IDLE_MS_MAX", ": u64 = "), "the cell's TURN_IDLE_MS_MAX is the bridge's");
         let settings = std::fs::read_to_string(root.join("cell/shell/agent-settings.js")).expect("the shell's agent settings read");
         let computer = std::fs::read_to_string(root.join("cell/src/computer.rs")).expect("the cell's computer reads");
         assert_eq!(constant(&settings, "const", "ROLE_MAX_CHARS", " = "), fragment_proto::limits::ROLE_MAX_CHARS as i64);
@@ -216,14 +229,32 @@ mod tests {
     /// workspace of its own), takes a message's files as the platform
     /// bounds them: its `ATTACHMENT_MAX_BYTES` is proto's `BLOB_MAX_BYTES`
     /// (a computer's files never meet a zone's limit) and its
-    /// `ATTACHMENTS_MAX` is `FILES_PER_MESSAGE`. Its `HERMES_MEDIA_MAX_BYTES`
-    /// is Hermes' own, and no platform limit. Method: its file, read and
-    /// evaluated.
+    /// `ATTACHMENTS_MAX` is `FILES_PER_MESSAGE`; it asks a chat of at most
+    /// `HELD_IDS_MAX` post ids at once, as the platform answers. Its
+    /// `HERMES_MEDIA_MAX_BYTES` is Hermes' own, and no platform limit.
+    /// Method: its file, read and evaluated.
     #[test]
     fn the_bridge_takes_files_as_the_platform_bounds_them() {
         let bridge = std::fs::read_to_string(crate::devstack::repo_root().join("images/bridge/src/limits.rs")).expect("the bridge's limits read");
         assert_eq!(constant(&bridge, "pub const", "ATTACHMENT_MAX_BYTES", ": u64 = "), fragment_proto::limits::BLOB_MAX_BYTES as i64);
         assert_eq!(constant(&bridge, "pub const", "ATTACHMENTS_MAX", ": usize = "), i64::from(fragment_proto::limits::FILES_PER_MESSAGE));
+        assert_eq!(constant(&bridge, "pub const", "HELD_IDS_MAX", ": usize = "), fragment_proto::limits::HELD_IDS_MAX as i64);
+    }
+
+    /// Goal: a SimpleX door carries a reply's files as the platform bounds a
+    /// message's (cell/door-rules.mjs `REPLY_FILES_MAX`, templates/simplex
+    /// `FILES_MAX`: `FILES_PER_MESSAGE`), and its runner opens as many XFTP
+    /// relays at once as a computer may (images/simplex-door `RELAYS_MAX`:
+    /// `fragment_core::relay::OPEN_MAX`; images/ is a workspace of its own).
+    /// Method: each copy, read and evaluated.
+    #[test]
+    fn a_door_carries_files_as_the_platform_bounds_them() {
+        let root = crate::devstack::repo_root();
+        let read = |p: &str| std::fs::read_to_string(root.join(p)).unwrap_or_else(|e| panic!("{p}: {e}"));
+        let files = i64::from(fragment_proto::limits::FILES_PER_MESSAGE);
+        assert_eq!(constant(&read("cell/door-rules.mjs"), "export const", "REPLY_FILES_MAX", " = "), files);
+        assert_eq!(constant(&read("templates/simplex/app.mjs"), "const", "FILES_MAX", " = "), files);
+        assert_eq!(constant(&read("images/simplex-door/src/files.rs"), "pub const", "RELAYS_MAX", ": usize = "), fragment_core::relay::OPEN_MAX as i64);
     }
 
     /// The sizes a file bound has been written as: 25 MiB (the old bound,
@@ -317,5 +348,40 @@ mod tests {
         assert_eq!(file_bounds(r#"{"limits":{"uploadMaxBytes":100000000,"filesPerMessage":8}}"#), 1, "a key that names it");
         assert_eq!(file_bounds("let size = 100_000_000; // bytes"), 1);
         assert_eq!(file_bounds("let sha = \"9f1e8a\"; let x = \"1e8ab\";"), 0, "an exponent's spelling inside a hash");
+    }
+
+    /// Goal: a run's Workflow is made with a fresh subrequest budget (the
+    /// D2b depth spike on Cloudflare: a Workflow keeps the budget of the
+    /// call that made it, and a call a busy object makes after it awaited
+    /// may take another request's deeper one; runs started behind other
+    /// calls lost 2 hops a generation, until a run's call into another
+    /// object failed or `createBatch` made nothing). So queued runs start
+    /// from the alarm alone, its first call out, all in one `createBatch`:
+    /// `launch_queued` is called once, by the alarm, as its first await,
+    /// and its own first await is that batch. Method: the cell's source,
+    /// read; a line comment is not code.
+    #[test]
+    fn queued_runs_start_first_in_the_alarm() {
+        let files = cell_sources();
+        let code = |text: &str| text.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
+        // a function's code, from its signature to its closing brace at its indent
+        let body = |file: &str, sig: &str| -> String {
+            let text = code(&files[file]);
+            let at = text.find(sig).unwrap_or_else(|| panic!("{file} has {sig}"));
+            let end = text[at..].find("\n    }\n").unwrap_or_else(|| panic!("{sig} ends"));
+            text[at..at + end].to_string()
+        };
+        let before_first_await = |f: &str| f[..f.find(".await").expect("it awaits")].to_string();
+        assert_eq!(
+            uses(&files, "launch_queued("),
+            BTreeMap::from([("fragment.rs".to_string(), 1), ("jobs.rs".to_string(), 1)]),
+            "made in jobs.rs, called by the alarm alone: a request arms the alarm (`arm_launch`)"
+        );
+        let alarm = before_first_await(&body("fragment.rs", "async fn alarm(&self) -> Result<Response> {"));
+        assert!(alarm.trim_end().ends_with("self.launch_queued()"), "the alarm's first await is the launch:\n{alarm}");
+        let launch = before_first_await(&body("jobs.rs", "pub(crate) async fn launch_queued(&self) -> usize {"));
+        let last = launch.lines().last().unwrap_or_default();
+        assert!(last.contains("js::jobs_create_batch("), "the launch's first await is its one createBatch:\n{launch}");
+        assert_eq!(uses(&files, "js::jobs_create_batch("), only("jobs.rs", 1), "and no other Workflow is made");
     }
 }

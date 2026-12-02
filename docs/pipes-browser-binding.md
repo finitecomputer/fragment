@@ -41,6 +41,51 @@ back to WorkOS's own authorize URL. The routes are docs/api.md's
   unverified email dropped, and shown to its person, never used for
   access.
 
+## Install first
+
+Some providers authorize no one in an account their app is not
+installed in, and their authorization cannot install it. monday.com is
+one: for an app in no marketplace, shared by its install link, its
+`force_install_if_needed` screen offered no install (preview,
+2026-12-02), and its staff say install and authorization are two
+steps whose install link takes no return address. Such a row names
+its install page (`connection_oauth.install`; monday's
+`https://auth.monday.com/oauth2/authorize?response_type=install`), to
+which the platform adds the client's id (`connection_signin::install_url`).
+Settings links to it beside Connect, in a window of its own: an admin
+installs the app there once, and anyone in that account then connects
+in one press. Nothing comes back from it, so it starts no attempt and
+binds nothing.
+
+## Pipes' own binding
+
+WorkOS Pipes binds an authorization to its session too, when asked
+(https://workos.com/docs/pipes/securing-authorizations): an authorize
+request (`POST /data-integrations/{slug}/authorize`) with a
+`code_challenge` answers `completion: "finish_required"`, the person
+returns to `return_to` with a one-time `connect_code`, and Pipes saves the
+account only when the server sends that code and the verifier to
+`POST /data-integrations/finish`. It is the guarantee this flow gives,
+which came first: `08e6d07e3`, 2026-10-20; WorkOS's Node SDK gained
+`finishConnection` on 2026-10-30 (workos/workos-node#1745).
+
+Fragment keeps its own flow because a Pipes authorize request cannot
+choose its scopes. Its body takes `account_display_name`, `user_id`,
+`organization_id`, `connection_owner`, `return_to`, `code_challenge`,
+`code_challenge_method`, `config`, `connection_intent` and
+`connected_account_id`, and nothing for scopes
+(https://workos.com/docs/reference/pipes/connected-account/get-authorize-url).
+Scopes are the provider's configuration, with an override per
+organization at the finest, so read only or read and write, picked as a
+person connects ([Access](#access)), needs the authorization request to
+be Fragment's. The import the flow ends with is WorkOS's documented one,
+`POST /user_management/users/{user_id}/connected_accounts/{slug}`.
+
+Revisit this when WorkOS lets an authorize request name its scopes.
+Pipes' own binding could then replace this flow, the second copy of the
+OAuth client's secret in the store, and a deploy's case of that secret
+missing.
+
 ## Access
 
 A person picks, as they connect, what their agents may do with the

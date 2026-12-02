@@ -24,6 +24,16 @@ export class App extends DurableObject {
     return this.ctx.storage.sql.exec("SELECT text, source FROM items ORDER BY id").toArray();
   }
 
+  // Another app's query, as this app's owner (`job.read`): its result whole.
+  async reads({ fragment, op, input }, job) {
+    return await job.read(fragment, op, input ?? {});
+  }
+
+  // A file of the caller's, written by the app's own job (`job.files.write`).
+  async put_file({ path, text }, job) {
+    return await job.files.write(path, text);
+  }
+
   // An inbox's answer (`inbox.answer`, where a test declares it): a URL
   // check's challenge said back, else the platform's own answer.
   handshake({ record }) {
@@ -99,10 +109,27 @@ export class App extends DurableObject {
     }
   }
 
+  // A file's stat the platform may fail, caught by the job.
+  async leery({ path }, job) {
+    try {
+      await job.files.stat(path);
+      return { caught: false };
+    } catch (e) {
+      return { caught: true, name: e.name, message: e.message };
+    }
+  }
+
   // What a fetch answered, as the job sees it.
   async probe({ url }, job) {
     const r = await job.fetch(url);
     return { status: r.status, location: r.headers.get("location") };
+  }
+
+  // A fetch as asked, its headers and body too, answered whole: the
+  // fragment's own code reaching the platform as any client does.
+  async forge({ url, method, headers, body }, job) {
+    const r = await job.fetch(url, { method, headers, body });
+    return { status: r.status, text: r.text() };
   }
 
   // Starts another job and answers its run.

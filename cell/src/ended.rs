@@ -10,7 +10,7 @@
 //!
 //! The ended life's rows live in tables of their own: the ended lives
 //! (one row each, until all is cleaned), the lists each has still to
-//! tell, a wipe's repo, and an agent fragment's agent (its `computer` none
+//! tell, its repo, and an agent fragment's agent (its `computer` none
 //! once that runs it no more), `migrate::FRAGMENT.kept` (crates/core/
 //! migrations/fragment). The delete keeps them while it drops the life's
 //! own and makes them again empty, as the life's steps made them
@@ -30,13 +30,37 @@
 //! still running it. A computer gone (its owner's wipe) is done, as an
 //! agent unassigned already is (`fragment_core::ended::agent_left`).
 //!
-//! A delete keeps the life's code.storage repo (made again, the name finds
-//! it). A wipe's end of a life (`end_life_wiped`: docs/api.md, Operators)
-//! is the same end with its repo recorded beside it (`ended_repos`), which
-//! the alarm deletes with the rest, retried as the rest are: the life is
-//! cleaned up only once its repo is gone too. It records no agent: the wipe
-//! empties the computer before (its `computer` step) and the registry's
-//! rows after (`registry`).
+//! **Its code.storage repo goes with it** (Paul, 2026-11-18: a delete is
+//! when the files are really gone), when the repo is named by the life's
+//! own key (`fragment_core::ended::repo_goes`; its `RepoOfLife` mark). Its
+//! end records the repo beside it (`ended_repos`), which the alarm deletes
+//! with the rest, retried as the rest are: the life is cleaned up only
+//! once its repo is gone too. A name made again before that delete gets a
+//! fresh repo of its own (`fragment_core::codestorage::repo_name`), so
+//! the delete never reaches it. A blessed fragment's repo is made at its
+//! first file (`seed::Making::SeedsLater`): one whose life ended while
+//! code.storage made it is recorded by that seed (`end_repo_of_no_life`).
+//!
+//! A repo named by its owner (a life made before repos were named by its
+//! key) stays with a delete: an older release, rolled back to, names a
+//! repo so, and its create of the name would find one whose delete was
+//! still to come (FIN-538). Those wait for a sweep once no rollback can
+//! reach such a release (FIN-540; docs/technical-debt-ledger.md). Nor does
+//! a delete reach copies an agent's computer synced, or exports people
+//! downloaded.
+//!
+//! **A SimpleX connector's door goes with it.** Its end records its door
+//! (`ended_doors`, Fragment step 13), which the alarm ends (cell/door.mjs
+//! `/door/end`: its container, its saves in the bucket, its object's
+//! storage), retried as the rest are. A life that installs other code is
+//! no door from then on and records its door the same way (plane.rs). A
+//! name made again is another life, so another door, never this one.
+//!
+//! A wipe's end of a life (`end_life_wiped`: docs/api.md, Operators) is the
+//! same end, its repo recorded however it is named (a wiped person never
+//! makes the name again), and no agent recorded: the wipe empties the
+//! computer before (its `computer` step) and the registry's rows after
+//! (`registry`).
 //!
 //! **A try that fails** is told apart (`fragment_core::ended`): a part
 //! already gone is done (a repo code.storage says is gone, or was never
@@ -56,7 +80,7 @@
 //! refuses every change (one from before its table had a column master
 //! writes) holds no wipe.
 
-use fragment_core::ended::{self as rules, Failure};
+use fragment_core::ended::{self as rules, End, Failure};
 use fragment_core::npub;
 use fragment_core::seed::Stage;
 use fragment_core::wipe::{LifeLeft, LIVES_SHOWN_MAX};
@@ -79,27 +103,44 @@ const PART_LISTS: &str = "lists";
 const PART_STORED: &str = "stored";
 const PART_REPO: &str = "repo";
 const PART_AGENT: &str = "agent";
+const PART_DOOR: &str = "door";
 
 /// Each ended life, oldest first, and what it has left: its lists still to
 /// tell, its app's database or blobs (`stored`), its repo (`repos`), its
-/// agent (`agents`), the most failed tries of a part left (`tries`), and
-/// the last error of a part left (`part: error`). `attempts` is the stored
+/// agent (`agents`), its door (`doors`; none where `ended_doors` is not,
+/// `doors_table`), the most failed tries of a part left (`tries`), and the
+/// last error of a part left (`part: error`). `attempts` is the stored
 /// part's own count.
-const LIVES_LEFT: &str = "SELECT e.incarnation, e.name, e.stored, e.attempts,
+fn lives_left(doors_table: bool) -> String {
+    let (doors, door_tries, door_error) = match doors_table {
+        true => (
+            "(SELECT COUNT(*) FROM ended_doors d WHERE d.incarnation = e.incarnation)",
+            "(SELECT COALESCE(MAX(d.attempts), 0) FROM ended_doors d WHERE d.incarnation = e.incarnation)",
+            "OR (x.part = 'door' AND EXISTS (SELECT 1 FROM ended_doors d WHERE d.incarnation = e.incarnation))",
+        ),
+        false => ("0", "0", ""),
+    };
+    format!(
+        "SELECT e.incarnation, e.name, e.stored, e.attempts,
   (SELECT COUNT(*) FROM ended_index i WHERE i.incarnation = e.incarnation) AS lists,
   (SELECT COUNT(*) FROM ended_repos r WHERE r.incarnation = e.incarnation) AS repos,
   (SELECT COUNT(*) FROM ended_agents a WHERE a.incarnation = e.incarnation) AS agents,
+  {doors} AS doors,
   MAX(CASE WHEN e.stored = 1 THEN e.attempts ELSE 0 END,
       (SELECT COALESCE(MAX(i.attempts), 0) FROM ended_index i WHERE i.incarnation = e.incarnation),
       (SELECT COALESCE(MAX(r.attempts), 0) FROM ended_repos r WHERE r.incarnation = e.incarnation),
-      (SELECT COALESCE(MAX(a.attempts), 0) FROM ended_agents a WHERE a.incarnation = e.incarnation)) AS tries,
+      (SELECT COALESCE(MAX(a.attempts), 0) FROM ended_agents a WHERE a.incarnation = e.incarnation),
+      {door_tries}) AS tries,
   (SELECT x.part || ': ' || x.error FROM ended_errors x WHERE x.incarnation = e.incarnation AND (
       (x.part = 'stored' AND e.stored = 1)
       OR (x.part = 'lists' AND EXISTS (SELECT 1 FROM ended_index i WHERE i.incarnation = e.incarnation))
       OR (x.part = 'repo' AND EXISTS (SELECT 1 FROM ended_repos r WHERE r.incarnation = e.incarnation))
-      OR (x.part = 'agent' AND EXISTS (SELECT 1 FROM ended_agents a WHERE a.incarnation = e.incarnation)))
+      OR (x.part = 'agent' AND EXISTS (SELECT 1 FROM ended_agents a WHERE a.incarnation = e.incarnation))
+      {door_error})
     ORDER BY x.at DESC LIMIT 1) AS error
-FROM ended e ORDER BY e.incarnation";
+FROM ended e ORDER BY e.incarnation"
+    )
+}
 
 /// Ended lives one pass clears the storage of.
 const CLEARED_PER_PASS: i64 = 4;
@@ -110,10 +151,14 @@ const REPOS_PER_PASS: i64 = 4;
 /// Ended lives' agents one pass takes off their computers and out of the
 /// registry's names (two calls each, at most).
 const AGENTS_PER_PASS: i64 = 4;
+/// Ended connectors' doors one pass ends (one call each).
+const DOORS_PER_PASS: i64 = 4;
 
-/// A life a delete ended: whose list it tells first.
+/// A life a delete ended: whose list it tells first, and its npub (what
+/// the registry's rows of it name: its requests for access).
 pub(crate) struct Ended {
     pub(crate) owner: String,
+    pub(crate) life: String,
 }
 
 /// A list an ended life has still to tell.
@@ -126,11 +171,19 @@ struct Untold {
     name: String,
 }
 
-/// An ended life's repo, still to delete (a wipe's).
+/// An ended life's repo, still to delete.
 #[derive(Deserialize)]
 struct EndedRepo {
     incarnation: i64,
     repo: String,
+    attempts: i64,
+}
+
+/// An ended connector's door, still to end.
+#[derive(Deserialize)]
+struct EndedDoor {
+    incarnation: i64,
+    door: String,
     attempts: i64,
 }
 
@@ -161,22 +214,43 @@ impl FragmentCell {
     /// Ends this life in one synchronous step, with no await: a crash
     /// leaves the life whole, or ended with all its cleanup recorded, and
     /// a delete asked again after an error records nothing twice.
-    /// Records what the alarm cleans after (an agent fragment's agent
-    /// among it), stops the app, closes the sockets, and drops the life's
-    /// tables, made again empty.
+    /// Records what the alarm cleans after (its repo, and an agent
+    /// fragment's agent, among it), stops the app, closes the sockets, and
+    /// drops the life's tables, made again empty.
     pub(crate) fn end_life(&self) -> CellResult<Ended> {
-        self.end(true)
+        self.end(End::Delete)
+    }
+
+    /// A wipe's end of this life (docs/api.md, Operators): `end_life`, with
+    /// no agent recorded, as the wipe empties its computer and the
+    /// registry's names itself.
+    pub(crate) fn end_life_wiped(&self) -> CellResult<Ended> {
+        self.end(End::Wipe)
     }
 
     /// `end_life`, its agent recorded to leave its computer and the
-    /// registry's names (`agent`), or not (a wipe's, which empties both).
-    fn end(&self, agent: bool) -> CellResult<Ended> {
-        let [name, created_at, owner, npub, version, identity, computer, search] =
-            self.metas([MetaKey::Name, MetaKey::CreatedAt, MetaKey::Owner, MetaKey::Npub, MetaKey::IndexVersion, MetaKey::AgentIdentity, MetaKey::Computer, MetaKey::Search])?;
+    /// registry's names (a delete's), or not (a wipe's, which empties
+    /// both), and its repo recorded when it goes (`rules::repo_goes`).
+    fn end(&self, by: End) -> CellResult<Ended> {
+        let [name, created_at, owner, npub, version, identity, computer, search, repo, of_life, door_template] = self.metas([
+            MetaKey::Name,
+            MetaKey::CreatedAt,
+            MetaKey::Owner,
+            MetaKey::Npub,
+            MetaKey::IndexVersion,
+            MetaKey::AgentIdentity,
+            MetaKey::Computer,
+            MetaKey::Search,
+            MetaKey::Repo,
+            MetaKey::RepoOfLife,
+            MetaKey::DoorTemplate,
+        ])?;
         let name = name.ok_or_else(|| missing(MetaKey::Name))?;
         let incarnation: i64 = created_at.and_then(|c| c.parse().ok()).ok_or_else(|| missing(MetaKey::CreatedAt))?;
         let owner = owner.ok_or_else(|| missing(MetaKey::Owner))?;
         let npub = npub.ok_or_else(|| missing(MetaKey::Npub))?;
+        // a SimpleX connector's door, ended by the alarm (`clear_doors`)
+        let door = door_template.filter(|t| t == fragment_core::door::SIMPLEX).and_then(|_| fragment_core::door::door_id(&name, &npub));
         // newer than every change this life sent: each list takes it
         let version = version.and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) + 1;
         let facet = self.app_facet()?;
@@ -184,13 +258,16 @@ impl FragmentCell {
         self.exec(
             "INSERT INTO ended (incarnation, name, npub, facet, ended_at, next_at) VALUES (?, ?, ?, ?, ?, ?)
              ON CONFLICT (incarnation) DO NOTHING",
-            vec![SqlStorageValue::Integer(incarnation), name.as_str().into(), npub.into(), facet.as_str().into(), now.clone(), now.clone()],
+            vec![SqlStorageValue::Integer(incarnation), name.as_str().into(), npub.as_str().into(), facet.as_str().into(), now.clone(), now.clone()],
         )?;
         // its search index, if it may have written one, ends with it
         // (searchable.rs); recorded where step 5 made the column (an object
         // that refuses its schema still ends, its tables as they are)
         if search.is_some() && self.ended_records_search()? {
             self.exec("UPDATE ended SET search = 1 WHERE incarnation = ?", vec![SqlStorageValue::Integer(incarnation)])?;
+        }
+        if let Some(door) = &door {
+            self.door_ends(incarnation, door)?;
         }
         // every member's list, and any a change still waits for (a member
         // removed whose list was not told yet)
@@ -200,11 +277,24 @@ impl FragmentCell {
              ON CONFLICT (incarnation, principal) DO NOTHING",
             vec![SqlStorageValue::Integer(incarnation), SqlStorageValue::Integer(version), now],
         )?;
+        // its repo, deleted by the alarm: a wipe's always, a delete's when
+        // named by this life's key (an owner-named one stays: FIN-538); a
+        // life whose repo was not made (a blessed fragment's, made at its
+        // first file: `seed::Making::SeedsLater`) records none here,
+        // and its seed records one it makes after (`end_repo_of_no_life`)
+        let repo = repo.filter(|_| rules::repo_goes(by, of_life.is_some()));
+        if let Some(repo) = &repo {
+            assert!(!repo.is_empty(), "a made repo has a name");
+            self.exec(
+                "INSERT INTO ended_repos (incarnation, repo, next_at) VALUES (?, ?, ?) ON CONFLICT (incarnation) DO NOTHING",
+                vec![SqlStorageValue::Integer(incarnation), repo.as_str().into(), SqlStorageValue::Integer(js::now_ms())],
+            )?;
+        }
         // an agent fragment's agent, whose key was this life's alone: it
         // ran on its owner's one computer (decision 13), named while it is
         // assigned. Unassigned since, that computer is asked all the same
         // (a no-op): nothing else reaches its row once this life is gone
-        if let (true, Some(identity)) = (agent, identity) {
+        if let (End::Delete, Some(identity)) = (by, identity) {
             let computer = computer.unwrap_or_else(|| fragment_core::computer::default_computer_of(&owner));
             self.exec(
                 "INSERT INTO ended_agents (incarnation, identity, computer, next_at) VALUES (?, ?, ?, ?) ON CONFLICT (incarnation) DO NOTHING",
@@ -219,34 +309,39 @@ impl FragmentCell {
             let _ = ws.close(Some(4004), Some("the fragment was deleted"));
         }
         crate::schema::remake(self.sql(), &fragment_core::migrate::FRAGMENT)?;
+        // its open request count, held in memory, ends with it (the stored
+        // one names its life, which no later life counts: meter.rs)
+        *self.meter_open.borrow_mut() = Some(None);
         assert!(self.meta(MetaKey::CreatedAt)?.is_none(), "an ended life leaves no fragment");
-        Ok(Ended { owner })
-    }
-
-    /// A wipe's end of this life (docs/api.md, Operators): `end_life`, and
-    /// its repo recorded for the alarm to delete, in the same synchronous
-    /// step (no await): a crash leaves the life whole, or ended with its
-    /// repo's delete recorded. A delete keeps its repo; a wipe never does.
-    pub(crate) fn end_life_wiped(&self) -> CellResult<Ended> {
-        let [created_at, repo] = self.metas([MetaKey::CreatedAt, MetaKey::Repo])?;
-        let incarnation: i64 = created_at.and_then(|c| c.parse().ok()).ok_or_else(|| missing(MetaKey::CreatedAt))?;
-        // a life whose repo was not made yet (its template seeds after the
-        // create's answer, publish.rs `seeds_later`) records none
-        if let Some(repo) = &repo {
-            assert!(!repo.is_empty(), "a made repo has a name");
-            self.exec(
-                "INSERT INTO ended_repos (incarnation, repo, next_at) VALUES (?, ?, ?) ON CONFLICT (incarnation) DO NOTHING",
-                vec![SqlStorageValue::Integer(incarnation), repo.as_str().into(), SqlStorageValue::Integer(js::now_ms())],
-            )?;
-        }
-        let ended = self.end(false)?;
-        assert_eq!(self.ended_repo_rows(incarnation)?, u64::from(repo.is_some()), "the ended life's repo, if it had one, is recorded beside it");
-        Ok(ended)
+        assert_eq!(self.ended_repo_rows(incarnation)?, u64::from(repo.is_some()), "the ended life's repo, if it goes, is recorded beside it");
+        Ok(Ended { owner, life: npub })
     }
 
     fn ended_repo_rows(&self, incarnation: i64) -> CellResult<u64> {
         let rows = self.rows("SELECT COUNT(*) AS n FROM ended_repos WHERE incarnation = ?", vec![SqlStorageValue::Integer(incarnation)])?;
         rows.first().and_then(|r| r["n"].as_u64()).ok_or_else(|| CellError::host("COUNT answered no row"))
+    }
+
+    /// A repo a seed made for the life `life`, which ended while
+    /// code.storage made it (publish.rs `seed_step`): its end recorded no
+    /// repo, so this records it for the alarm to delete, as an end records
+    /// one (`ended.repo-of-no-life`), in one synchronous step. The repo is
+    /// that life's alone (named by its key): no life made since has it.
+    /// Its life's row, if already cleaned up and forgotten, is made again
+    /// with nothing left but the repo, so the object's storage is kept
+    /// (`forget_ended`) and a wipe waits for it.
+    pub(crate) async fn end_repo_of_no_life(&self, life: i64, name: &str, repo: &str) -> CellResult<()> {
+        assert!(!repo.is_empty(), "a made repo has a name");
+        assert!(self.meta(MetaKey::CreatedAt)?.and_then(|at| at.parse::<i64>().ok()) != Some(life), "only an ended life's repo is recorded as one of no life");
+        let (inc, now) = (SqlStorageValue::Integer(life), SqlStorageValue::Integer(js::now_ms()));
+        self.exec(
+            "INSERT INTO ended (incarnation, name, npub, facet, ended_at, stored, next_at) VALUES (?, ?, '', '', ?, 0, ?) ON CONFLICT (incarnation) DO NOTHING",
+            vec![inc.clone(), name.into(), now.clone(), now.clone()],
+        )?;
+        self.exec("INSERT INTO ended_repos (incarnation, repo, next_at) VALUES (?, ?, ?) ON CONFLICT (incarnation) DO NOTHING", vec![inc, repo.into(), now])?;
+        assert_eq!(self.ended_repo_rows(life)?, 1, "the ended life's repo is recorded");
+        console_log!("{}", json!({ "event": "ended.repo-of-no-life", "fragment": name, "repo": repo, "incarnation": life }));
+        self.schedule().await
     }
 
     /// How many ended lives this object has still to clean up (a wipe asks:
@@ -257,9 +352,12 @@ impl FragmentCell {
 
     /// When an ended life's cleanup is next due, if one has any left.
     pub(crate) fn ended_due_at(&self) -> CellResult<Option<i64>> {
+        let doors = if self.ended_records_doors()? { " UNION ALL SELECT MIN(next_at) FROM ended_doors" } else { "" };
         let rows = self.rows(
-            "SELECT MIN(at) AS at FROM (SELECT MIN(next_at) AS at FROM ended_index UNION ALL SELECT MIN(next_at) FROM ended WHERE stored = 1
-               UNION ALL SELECT MIN(next_at) FROM ended_repos UNION ALL SELECT MIN(next_at) FROM ended_agents)",
+            &format!(
+                "SELECT MIN(at) AS at FROM (SELECT MIN(next_at) AS at FROM ended_index UNION ALL SELECT MIN(next_at) FROM ended WHERE stored = 1
+               UNION ALL SELECT MIN(next_at) FROM ended_repos UNION ALL SELECT MIN(next_at) FROM ended_agents{doors})"
+            ),
             vec![],
         )?;
         Ok(rows.first().and_then(|r| r["at"].as_i64()))
@@ -275,6 +373,7 @@ impl FragmentCell {
         self.clear_ended().await;
         self.clear_repos().await;
         self.clear_agents().await;
+        self.clear_doors().await;
         self.forget_ended().await;
     }
 
@@ -346,6 +445,25 @@ impl FragmentCell {
         Ok(!self.rows("SELECT 1 FROM pragma_table_info('ended') WHERE name = 'search'", vec![])?.is_empty())
     }
 
+    /// Whether it records its connectors' doors to end (`ended_doors`,
+    /// Fragment step 13): an object that refuses its schema may not.
+    fn ended_records_doors(&self) -> CellResult<bool> {
+        Ok(!self.rows("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ended_doors'", vec![])?.is_empty())
+    }
+
+    /// Records the door of this connector's life `incarnation` for the
+    /// alarm to end (`clear_doors`): its life's end, or other code
+    /// installed (no door again). Once a life: recorded again, nothing.
+    pub(crate) fn door_ends(&self, incarnation: i64, door: &str) -> CellResult<()> {
+        if !self.ended_records_doors()? {
+            return Ok(());
+        }
+        self.exec(
+            "INSERT INTO ended_doors (incarnation, door, next_at) VALUES (?, ?, ?) ON CONFLICT (incarnation) DO NOTHING",
+            vec![SqlStorageValue::Integer(incarnation), door.into(), SqlStorageValue::Integer(js::now_ms())],
+        )
+    }
+
     /// Deletes the app facet's database and the blobs of each ended life
     /// due, at most `BLOB_PAGES_PER_PASS` pages of blobs each: one with
     /// more is due again at once.
@@ -392,7 +510,7 @@ impl FragmentCell {
         }
     }
 
-    /// Deletes the repos of the ended lives due (a wipe's), at most
+    /// Deletes the repos of the ended lives due, at most
     /// `REPOS_PER_PASS`, and forgets each one code.storage says is gone
     /// (deleted now, before, or never there).
     async fn clear_repos(&self) {
@@ -424,6 +542,46 @@ impl FragmentCell {
             };
             if let Err(e) = wrote {
                 console_error!("the ended life {}'s repo row did not write ({:?}): {}", r.incarnation, e.code, e.message);
+            }
+        }
+    }
+
+    /// The connectors' doors due to end, at most `DOORS_PER_PASS`: each
+    /// one's container, saves and storage (cell/door.mjs `/door/end`); its
+    /// row goes once its door answers it has ended. An end asked again
+    /// ends it again, so a try cut after the door ended is harmless.
+    async fn clear_doors(&self) {
+        match self.ended_records_doors() {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => return console_error!("the ended doors did not read ({:?}): {}", e.code, e.message),
+        }
+        let due: Vec<EndedDoor> = match self.typed(
+            "SELECT incarnation, door, attempts FROM ended_doors WHERE next_at <= ? ORDER BY next_at LIMIT ?",
+            vec![SqlStorageValue::Integer(js::now_ms()), SqlStorageValue::Integer(DOORS_PER_PASS)],
+        ) {
+            Ok(due) => due,
+            Err(e) => return console_error!("the ended doors did not read ({:?}): {}", e.code, e.message),
+        };
+        assert!(due.len() as i64 <= DOORS_PER_PASS, "a pass ends a bounded batch of doors");
+        for d in due {
+            let inc = SqlStorageValue::Integer(d.incarnation);
+            // its connector's life over (or other code installed: a door
+            // no more, for good): its last end
+            let wrote = match crate::doors::end_door(&self.env, &d.door, true).await {
+                Ok(()) => {
+                    console_log!("{}", json!({ "event": "ended.door-ended", "door": d.door, "incarnation": d.incarnation }));
+                    self.exec("DELETE FROM ended_doors WHERE incarnation = ?", vec![inc])
+                }
+                Err(failure) => {
+                    let update = "UPDATE ended_doors SET attempts = ?, next_at = ? WHERE incarnation = ?";
+                    self.failed_part(d.incarnation, PART_DOOR, d.attempts, &failure, update, vec![inc]).map(|after| {
+                        console_error!("the ended life {}'s door {} did not end (try {}, held: {}): {}", d.incarnation, d.door, after.attempts, rules::held(after.attempts), failure.message());
+                    })
+                }
+            };
+            if let Err(e) = wrote {
+                console_error!("the ended life {}'s door row did not write ({:?}): {}", d.incarnation, e.code, e.message);
             }
         }
     }
@@ -488,11 +646,19 @@ impl FragmentCell {
     /// lets the object's storage go whole, as a delete's did before it
     /// answered.
     async fn forget_ended(&self) {
+        let doors = match self.ended_records_doors() {
+            Ok(true) => "AND NOT EXISTS (SELECT 1 FROM ended_doors d WHERE d.incarnation = ended.incarnation)",
+            Ok(false) => "",
+            Err(e) => return console_error!("the ended lives were not forgotten ({:?}): {}", e.code, e.message),
+        };
         let forgot = self.rows(
-            "DELETE FROM ended WHERE stored = 0 AND NOT EXISTS (SELECT 1 FROM ended_index i WHERE i.incarnation = ended.incarnation)
+            &format!(
+                "DELETE FROM ended WHERE stored = 0 AND NOT EXISTS (SELECT 1 FROM ended_index i WHERE i.incarnation = ended.incarnation)
                AND NOT EXISTS (SELECT 1 FROM ended_repos r WHERE r.incarnation = ended.incarnation)
                AND NOT EXISTS (SELECT 1 FROM ended_agents a WHERE a.incarnation = ended.incarnation)
-             RETURNING name, incarnation, ended_at",
+               {doors}
+             RETURNING name, incarnation, ended_at"
+            ),
             vec![],
         );
         let forgot = match forgot {
@@ -529,11 +695,11 @@ impl FragmentCell {
     }
 
     /// The test lever `ended` (ops.rs): each ended life, and what is left
-    /// of its cleanup (`lists`, `stored`, `repos`, `agents`, the most failed `tries`
+    /// of its cleanup (`lists`, `stored`, `repos`, `agents`, `doors`, the most failed `tries`
     /// of a part left, whether one is `held`, and its last `error`). It
     /// answers on an object with no life.
     pub(crate) fn ended_view(&self) -> CellResult<Value> {
-        let lives = self.rows(&format!("{LIVES_LEFT} LIMIT ?"), vec![SqlStorageValue::Integer(LIVES_SHOWN_MAX as i64)])?;
+        let lives = self.rows(&format!("{} LIMIT ?", lives_left(self.ended_records_doors()?)), vec![SqlStorageValue::Integer(LIVES_SHOWN_MAX as i64)])?;
         let lives: Vec<Value> = lives
             .into_iter()
             .map(|mut l| {
@@ -557,7 +723,7 @@ impl FragmentCell {
             tries: i64,
             error: Option<String>,
         }
-        let rows: Vec<Row> = self.typed(&format!("{LIVES_LEFT} LIMIT ?"), vec![SqlStorageValue::Integer(LIVES_SHOWN_MAX as i64)])?;
+        let rows: Vec<Row> = self.typed(&format!("{} LIMIT ?", lives_left(self.ended_records_doors()?)), vec![SqlStorageValue::Integer(LIVES_SHOWN_MAX as i64)])?;
         assert!(rows.len() <= LIVES_SHOWN_MAX, "a bounded few lives");
         Ok(rows
             .into_iter()
@@ -583,11 +749,14 @@ impl FragmentCell {
 
     /// A wipe's call is the retry: every part of every ended life here is
     /// due now, held ones too (`fragment_core::ended`), one try a call.
-    fn ended_due_now(&self) -> CellResult<()> {
+    pub(crate) fn ended_due_now(&self) -> CellResult<()> {
         let now = SqlStorageValue::Integer(js::now_ms());
         self.exec("UPDATE ended_index SET next_at = ?1 WHERE next_at > ?1", vec![now.clone()])?;
         self.exec("UPDATE ended SET next_at = ?1 WHERE stored = 1 AND next_at > ?1", vec![now.clone()])?;
         self.exec("UPDATE ended_repos SET next_at = ?1 WHERE next_at > ?1", vec![now.clone()])?;
+        if self.ended_records_doors()? {
+            self.exec("UPDATE ended_doors SET next_at = ?1 WHERE next_at > ?1", vec![now.clone()])?;
+        }
         self.exec("UPDATE ended_agents SET next_at = ?1 WHERE next_at > ?1", vec![now])
     }
 
@@ -620,7 +789,7 @@ impl FragmentCell {
             console_log!("{}", json!({ "event": "wipe.fragment-ended", "fragment": name, "owner": owner }));
             self.tell_ended(Some(&ended.owner)).await;
             if let Some(name) = &name {
-                self.forget_invites(name).await;
+                self.forget_invites(name, &ended.life).await;
             }
         }
         // the lists the wipe empties itself: tried once (just now, or

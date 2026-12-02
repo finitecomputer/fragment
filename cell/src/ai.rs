@@ -22,8 +22,9 @@
 //!
 //! Who pays (docs/cloudflare-v1.md, decision 26): every paid step bills the
 //! fragment's owner, on their ledger, capped when the run's principal is
-//! not that owner nor an agent of theirs (a run does not record whom an
-//! agent asked for, so an agent of the owner's counts as the owner).
+//! not that owner nor an agent of theirs asked by them: an agent and its
+//! owner are one, and a run another person asked for names them
+//! (`runs.asker`, FIN-720), whose ask is capped as theirs would be.
 //!
 //! A paid step asks the gate first (ledger.rs `may`: the owner's standing,
 //! and the fragment's cap when it is capped, as this isolate heard them
@@ -84,7 +85,7 @@ fn ledger_fail(e: LedgerError) -> StepFail {
 }
 
 fn retry(e: CellError) -> StepFail {
-    StepFail::Retry(e.message)
+    StepFail::Retry(e.public_message())
 }
 
 /// A paid step's place on its payer's ledger.
@@ -135,7 +136,7 @@ impl FragmentCell {
         }
         let agents: Vec<Agent> =
             self.typed("SELECT owner FROM members WHERE principal = ? AND kind = 'agent'", vec![run.principal.as_str().into()]).map_err(retry)?;
-        let by_owner = run.principal == owner || agents.first().is_some_and(|a| a.owner.as_deref() == Some(owner.as_str()));
+        let by_owner = run.asker.is_none() && (run.principal == owner || agents.first().is_some_and(|a| a.owner.as_deref() == Some(owner.as_str())));
         let key = self.step_ref(run, index)?;
         debug_assert!(key.starts_with(&format!("{fragment}@{created}/")), "a step's key is its fragment's life's");
         Ok(Paying {
@@ -243,7 +244,7 @@ impl FragmentCell {
         let key = format!("{JOB_ID_PREFIX}{}:{index}", run.id);
         let message = format!("{} run {}: generated {path}", run.op, run.id);
         let writes = [FileWrite { path: target, bytes: Some(content) }];
-        let tip = match self.commit(&key, &writes, &Default::default(), &message, &run.principal, run.depth).await.map_err(retry)? {
+        let tip = match self.commit(&key, &writes, &Default::default(), &message, &run.principal, run.acting_for(), run.depth).await.map_err(retry)? {
             Wrote::Commit(tip) => tip,
             Wrote::Conflict(why) => return Err(permanent(why)),
         };
@@ -490,13 +491,15 @@ impl FragmentCell {
             self.reused(&p, &kept);
             return Ok(kept.result);
         }
-        let tier = bounds::tier_named(t.model.as_deref()).map_err(|why| permanent(why.message()))?;
+        // the route it names (one of the deployment's: `models.routes`), else the default
+        let models = &crate::config::Config::from_env(&self.env).models;
+        let route = models.step_route(t.model.as_deref()).map_err(|e| permanent(format!("model names {}", e.message())))?;
         let body = bounds::text_body(t).map_err(|why| permanent(why.message()))?;
         let drafting = bounds::draft_of(t).map(|d| self.drafting(run, d)).transpose()?;
-        // where the deployment runs the tier (Workers AI, or an
+        // where the deployment runs the route (Workers AI, or an
         // OpenAI-compatible API: Finite Private on Finite's own), streamed
-        let models = &crate::config::Config::from_env(&self.env).models;
-        let bounded = models.capped(bounds::Named::Tier(tier)).and_then(|m| bounds::bound(m, body, true)).map_err(|why| permanent(why.message()))?;
+        let named = bounds::Named::Route(u8::try_from(route).expect("at most ROUTES_MAX routes"));
+        let bounded = bounds::bound(models.capped(named), body, true).map_err(|why| permanent(why.message()))?;
         self.gate(&p).await?;
         let read = match self.read_text(&p, &bounded, drafting.as_ref()).await {
             Ok(read) => read,
@@ -508,14 +511,14 @@ impl FragmentCell {
                 return Err(failed);
             }
         };
-        let usage = bounds::usage_of(read.model, &read.used);
+        let usage = read.upstream.used(read.model, &read.used);
         if usage.is_none() {
             self.event("ai.cost-missing", &format!("{}: the model reported no usage; the step is charged nothing", p.reference), json!({ "ref": p.reference, "logId": read.log_id }));
         }
         // how long it took (docs/api.md, AI): kept with what it bought
         let timing = json!({ "first_ms": read.first_ms, "ms": read.ms, "model": read.model, "calls": read.calls, "tries": tried });
         let a = &read.answer;
-        let result = json!({ "text": a.content, "message": a.message(), "finish_reason": a.finish_reason, "model": read.model, "tier": tier, "usage": read.used, "timing": timing });
+        let result = json!({ "text": a.content, "message": a.message(), "finish_reason": a.finish_reason, "model": read.model, "tier": models.name_of(named), "usage": read.used, "timing": timing });
         self.keep(&p, &result, usage, read.log_id.as_deref()).await?;
         self.test_countdown(MetaKey::TestFailAfterPaid, "the step failed after its paid call").map_err(retry)?;
         Ok(result)
@@ -596,7 +599,7 @@ impl FragmentCell {
             self.put_draft(d, Some(&answer.content), None);
         }
         let used = stream.usage().cloned().unwrap_or(Value::Null);
-        Ok(Read { answer, used, log_id, first_ms, ms, calls, model })
+        Ok(Read { answer, used, log_id, first_ms, ms, calls, model, upstream })
     }
 
     /// One draft to the channel's live readers: whether it went (none past
@@ -621,6 +624,8 @@ struct Read {
     calls: u32,
     /// The model that answered: its tier's, or the fallback.
     model: &'static str,
+    /// Where it runs: OpenRouter says what a call cost (`Upstream::used`).
+    upstream: &'static fragment_core::models::Upstream,
 }
 
 /// Where a text step's drafts go, and who drafts them.

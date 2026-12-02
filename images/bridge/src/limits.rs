@@ -49,6 +49,23 @@ pub const MESSAGE_TEXT_MAX_BYTES: usize = 32 * 1024;
 /// past it.
 pub const QUOTE_TEXT_MAX_BYTES: usize = 4096;
 
+/// A room's context (docs/chat-records.md, "A message heard in a room"):
+/// what was said there just before a message, as the agent's door sends
+/// it. Its newest lines are read, at most this many, each one's text cut
+/// to `ROOM_CONTEXT_LINE_MAX_BYTES`: a turn in a room is told them all
+/// (note.rs, `place`), within `PLACE_NOTE_MAX_BYTES`.
+pub const ROOM_CONTEXT_LINES_MAX: usize = 20;
+pub const ROOM_CONTEXT_LINE_MAX_BYTES: usize = 640;
+/// A name a door gives (a room's, a speaker's), at most this many
+/// characters, on one line.
+pub const ROOM_NAME_MAX_CHARS: usize = 60;
+/// What a turn in a room is told of it (note.rs, `place`), at most: where
+/// it is, whose words they are, and the room's context.
+pub const PLACE_NOTE_MAX_BYTES: usize = 20 * 1024;
+/// Where it is and whose words they are, at most: the line a queued turn
+/// keeps in the state (engine.rs, `Turn::place`; its context it does not).
+pub const PLACE_LINE_MAX_BYTES: usize = 1024;
+
 /// A reply's text posted as one record, at most: under the platform's
 /// 64 KiB body cap with room for the turn, attachments, and `to`.
 pub const REPLY_TEXT_MAX_BYTES: usize = 56 * 1024;
@@ -189,6 +206,9 @@ pub const NOTE_MAX_BYTES: usize = 4096;
 pub const MESSAGE_AGE_TOLD_MS: u64 = 5 * 60_000;
 /// That line, at most (its longest, a continuation's in days, is under 150).
 pub const AGE_NOTE_MAX_BYTES: usize = 256;
+/// The line telling an agent its computer's disk is filling (note.rs,
+/// `disk`), at most.
+pub const DISK_NOTE_MAX_BYTES: usize = 400;
 pub const NOTE_ASKED_MAX_CHARS: usize = 300;
 pub const NOTE_LATE_ASKED_MAX_CHARS: usize = 1500;
 pub const NOTE_TOOL_MAX_CHARS: usize = 40;
@@ -198,10 +218,6 @@ pub const NOTE_REPLY_MAX_CHARS: usize = 200;
 pub const NOTE_STEPS_MAX: usize = 8;
 pub const NOTE_CARDS_MAX: usize = 3;
 pub const NOTE_REPLIES_MAX: usize = 2;
-/// A turn whose agent's memory of its chat is behind (a rollback of
-/// `/data`: note.rs, "forgotten") is told of the newest this many of its
-/// turns there that another life ran; the rest are counted.
-pub const NOTE_FORGOTTEN_MAX: usize = 4;
 /// A chat continued from its owner's Session Archive (docs/chat-records.md,
 /// "History"): its agent's first turn there is told what was said, at most
 /// this (the record's summary and newest messages, the oldest dropped first
@@ -209,6 +225,26 @@ pub const NOTE_FORGOTTEN_MAX: usize = 4;
 /// this many records (the shell posts it first).
 pub const HISTORY_NOTE_MAX_BYTES: usize = 24 * 1024;
 pub const HISTORY_SCAN_RECORDS: u32 = 8;
+/// A runtime that forgot a chat (a rollback or a loss of `/data`: note.rs,
+/// `recap`) is told the chat in the same bound as a continued one
+/// (`HISTORY_NOTE_MAX_BYTES`, the oldest dropped first past it): each
+/// message on a line of at most this, its sayer's name at most this many
+/// characters (a file's too).
+pub const RECAP_MESSAGE_MAX_BYTES: usize = HISTORY_NOTE_MAX_BYTES / 4;
+pub const RECAP_NAME_MAX_CHARS: usize = 60;
+/// Its read of the chat goes back in pages of this many records, at most
+/// this many: a chat's long messages fill a page of 100 past one answer
+/// (`ANSWER_MAX_BYTES`), and a page of these is one answer even when every
+/// record is a long reply, escaped twice over (or a record at the
+/// platform's own most, proto's `RECORD_BODY_MAX_BYTES`). The names of
+/// whoever else said them are read in this long, or told as `Someone`.
+pub const RECAP_PAGE_RECORDS: u32 = 16;
+pub const RECAP_SCAN_RECORDS: usize = 192;
+pub const NAMES_READ_MS_MAX: u64 = 1_500;
+/// The last of a note's time (`NOTE_READ_MS_MAX`) that the names never
+/// take: the recap is told with what it has (each name it lacks
+/// `Someone`), never dropped for a name.
+pub const RECAP_SPARE_MS: u64 = 1_000;
 /// The journal a note or a late card's answer reads, at most: pages of
 /// this many records, back from the turn's claim on `work` (to the agent's
 /// turn before it, or to the card) and back from the chat's tail (to that
@@ -313,10 +349,30 @@ pub const LIVE_PING_MS: u64 = 30_000;
 /// platform then counts it closed, and its computer would sleep under the
 /// turn that holds it.
 pub const KEEPALIVE_PING_MS: u64 = 15_000;
+/// Work left running (load.rs) holds the computer at most this long after
+/// its agents' work last did: what a forgotten loop costs, at most.
+pub const LEFT_RUNNING_HOLD_MS: u64 = 2 * 60 * 60 * 1000;
+/// A card only this life can take (a sign-in's code) holds the computer
+/// at most this long while open, or to its expiry if sooner: a person
+/// signs in within minutes.
+pub const COMPUTER_CARD_HOLD_MS: u64 = 10 * 60 * 1000;
+/// The counters are read every slice; the computer works while one of its
+/// last `LOAD_SLICES` was over a floor (a pause in the work holds on).
+pub const LOAD_SLICE_MS: u64 = 20_000;
+pub const LOAD_SLICES: usize = 6;
+/// The floors: CPU in thousandths of a core, network both ways. Measured
+/// in the Hermes image (#1349): idle at most 29 and 1,700 B/s; a busy loop
+/// about 1,000; a 200 KB/s download only 7–11 of CPU.
+pub const LOAD_CPU_FLOOR_PERMILLE: u64 = 50;
+pub const LOAD_NET_FLOOR_BYTES_PER_S: u64 = 50_000;
 
 /// A post the platform did not take is tried this many times, waiting a
 /// jittered backoff between (ids make every retry the same record).
 pub const POST_TRIES_MAX: u32 = 10;
+
+/// Post ids one ask of a chat's `held` names, at most: the platform's
+/// `fragment_proto::limits::HELD_IDS_MAX` (xtask's guards hold it so).
+pub const HELD_IDS_MAX: usize = 256;
 
 /// A catch-up reads at most this many pages (1000 records each) before it
 /// goes live; `__live`'s own paging reads the rest.
@@ -328,6 +384,7 @@ pub const CATCHUP_PAGE_RECORDS: u32 = 1000;
 /// names are reused before they are read again (sooner when one of the
 /// computer's agents joins it).
 pub const VIEW_TTL_MS: u64 = 30_000;
+
 
 /// Joins of the computer's agents to fragments remembered at once, each for
 /// a view's life (`VIEW_TTL_MS`): past it they are forgotten, and a view
@@ -346,8 +403,16 @@ pub const TASKS_BACKLOG_MS: u64 = 60 * 60 * 1000;
 pub const HOME_CHAT_WAIT_MS: u64 = 10 * 60 * 1000;
 const _: () = assert!(HOME_CHAT_WAIT_MS < TASKS_BACKLOG_MS);
 
+/// The chats whose members a routine's home reads, at most, to find the
+/// chat bound as its agent's SimpleX door (api.rs, `door_candidates`): one
+/// read each, those labelled as its SimpleX chat first, so one is the
+/// usual; as a routine fires, at most every 15 minutes a schedule.
+pub const HOME_DOORS_MAX: usize = 8;
+
 /// `GET /api/computer` is read again this often while awake, so an agent
-/// assigned to the computer meanwhile is followed within it.
+/// assigned to the computer meanwhile is followed within it
+/// (`BRIDGE_COMPUTER_EVERY_MS`: the stub image's is shorter, for the
+/// platform's lanes that wait on a read; images/stub/Dockerfile).
 pub const COMPUTER_EVERY_MS: u64 = 60 * 1000;
 
 /// The agent's fragments are listed again this often while awake (a new
@@ -360,8 +425,15 @@ pub const DISCOVER_EVERY_MS: u64 = 5 * 60 * 1000;
 /// this, under the platform's 5 s.
 pub const SHUTDOWN_MS_MAX: u64 = 3_000;
 
-/// The state file is at most this many bytes (cursors and open turns only).
+/// The state file is at most this many bytes (cursors and open turns only),
+/// and so is its log (store.rs).
 pub const STATE_FILE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// The state's log may hold at least this many bytes before the state is
+/// written whole again, or the snapshot's size if more (store.rs, `room`):
+/// thousands of steps of a few hundred bytes each, between compactions of
+/// a state of a few KiB.
+pub const STATE_LOG_FLOOR_BYTES: usize = 1024 * 1024;
 
 /// The engine's inbox holds at most this many inputs; a follower waits for
 /// room (back pressure, never a drop).
@@ -378,13 +450,24 @@ const _: () = assert!(RECONNECT_MS_MIN < RECONNECT_MS_MAX);
 const _: () = assert!(PROMPT_TTL_MS_MIN <= PROMPT_TTL_MS_DEFAULT && PROMPT_TTL_MS_DEFAULT <= PROMPT_TTL_MS_MAX);
 const _: () = assert!(SHUTDOWN_MS_MAX < 5_000, "the platform kills the guest 5 s after SIGTERM");
 const _: () = assert!(QUEUED_PER_CHAT_MAX < TURNS_OPEN_MAX);
+const _: () = assert!(STATE_LOG_FLOOR_BYTES < STATE_FILE_MAX_BYTES, "a small state's log has room before its bound");
 const _: () = assert!(LIVE_PING_MS > HTTP_TIMEOUT_MS);
 const _: () = assert!(CARD_READ_MS_MAX > HTTP_TIMEOUT_MS, "one hung call fits a card's read");
 const _: () = assert!(2 * KEEPALIVE_PING_MS < 60_000, "a cut keepalive is opened again well within the platform's idle hold (20 minutes)");
 const _: () = assert!(NOTE_MAX_BYTES < MESSAGE_TEXT_MAX_BYTES, "a note is small beside the message it comes with");
-const _: () = assert!(2 * NOTE_MAX_BYTES + 2 < MESSAGE_TEXT_MAX_BYTES, "a cut turn's note and a forgotten one's, together, are small beside it too");
+const _: () = assert!(DISK_NOTE_MAX_BYTES + AGE_NOTE_MAX_BYTES + NOTE_MAX_BYTES + HISTORY_NOTE_MAX_BYTES + 6 <= MESSAGE_TEXT_MAX_BYTES, "a turn's notes together (its disk, its age, a cut turn's or a card's, a chat's history or a recap) are told in no more than a message holds");
+const _: () = assert!(RECAP_MESSAGE_MAX_BYTES + 1024 < HISTORY_NOTE_MAX_BYTES, "a recap's newest line fits beside its head and where the rest is (under 1 KiB: note.rs, `recap`)");
+const _: () = assert!(RECAP_PAGE_RECORDS as usize * (2 * REPLY_TEXT_MAX_BYTES + 1024) < ANSWER_MAX_BYTES, "a page of the longest replies is one answer");
+const _: () = assert!(RECAP_PAGE_RECORDS <= NOTE_PAGE_RECORDS && RECAP_PAGE_RECORDS as usize <= RECAP_SCAN_RECORDS && RECAP_SCAN_RECORDS + NOTE_SCAN_RECORDS_MAX <= HISTORY_RECORDS_MAX);
+const _: () = assert!(RECAP_SCAN_RECORDS.div_ceil(RECAP_PAGE_RECORDS as usize) + NOTE_SCAN_RECORDS_MAX / (NOTE_PAGE_RECORDS as usize) < HISTORY_PAGES_MAX, "a recap's reads (the chat, `work`, and the channel list's one page) are one budget");
+const _: () = assert!(NAMES_READ_MS_MAX < NOTE_READ_MS_MAX && RECAP_SPARE_MS < NOTE_READ_MS_MAX, "names are a note's detail");
 const _: () = assert!(HISTORY_NOTE_MAX_BYTES <= MESSAGE_TEXT_MAX_BYTES, "a chat's history is told in no more than a message holds");
-const _: () = assert!(NOTE_FORGOTTEN_MAX >= 1, "a forgotten turn is named");
+// a line: "> ", its name (at most 4 bytes a character, and a mark of
+// 11: note.rs `sayer`), ": ", its text, a newline; and its header
+const _: () = assert!(ROOM_CONTEXT_LINES_MAX * (ROOM_CONTEXT_LINE_MAX_BYTES + 4 * ROOM_NAME_MAX_CHARS + 20) + 1024 <= PLACE_NOTE_MAX_BYTES, "a room's context is told whole");
+const _: () = assert!(2 * 4 * ROOM_NAME_MAX_CHARS + 4 * 32 + 160 <= PLACE_LINE_MAX_BYTES, "a room's line holds both names and a door's at their bound");
+const _: () = assert!(TURNS_OPEN_MAX * PLACE_LINE_MAX_BYTES <= STATE_FILE_MAX_BYTES / 8, "every open turn's room line is a small part of the state");
+const _: () = assert!(PLACE_NOTE_MAX_BYTES <= HISTORY_NOTE_MAX_BYTES, "a turn in a room is told its room in place of a chat's history or recap (driver.rs, `note_for`)");
 const _: () = assert!(NOTE_PAGE_RECORDS as usize <= NOTE_SCAN_RECORDS_MAX && NOTE_PAGE_RECORDS <= CATCHUP_PAGE_RECORDS);
 const _: () = assert!(2 * NOTE_SCAN_RECORDS_MAX <= HISTORY_RECORDS_MAX && 2 * NOTE_SCAN_RECORDS_MAX / NOTE_PAGE_RECORDS as usize + 2 <= HISTORY_PAGES_MAX, "a read's bounds hold both scans");
 const _: () = assert!(HOPS_MAX >= 1, "an agent's record is one hop at least");

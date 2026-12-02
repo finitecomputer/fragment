@@ -10,11 +10,11 @@
 //! answer alike for everyone who may see the fragment, so the fragment asks
 //! the registry only when its answer depends on who is asking.
 //!
-//! Calls from inside the platform (a run's Workflow, the app's `Files`
-//! capability, the other objects' typed calls: fragment/calls.rs) are not
-//! routed requests: they carry no caller and no URL, and the supervisor
-//! answers them before it decodes a `Routed`. `internal_request` builds
-//! the untyped ones, for Rust and for `entry.mjs`.
+//! Calls from inside the platform (the typed calls of fragment/calls.rs,
+//! a run's Workflow's and the app's capabilities' among them, and a
+//! computer's routes) are not routed requests: they carry no caller and
+//! no URL, and the supervisor answers them before it decodes a `Routed`.
+//! `internal_request` builds them, for Rust and for `entry.mjs`.
 //!
 //! Every call into a platform object goes out through `send` (or
 //! `send_again`), here alone (xtask's guard), stamped with this release,
@@ -50,15 +50,33 @@ pub struct Signed {
     /// signed URL named in `for`, which the router honors on an agent's
     /// request to a fragment only (`crate::acting_for`). The fragment acts
     /// with the lower of that identity's role and the agent's cap
-    /// (`fragment_core::access`).
+    /// (`fragment_core::permit`), or, where that identity is not in and the
+    /// agent is, as the agent itself (`FragmentCell::as_whom`).
     #[serde(default, rename = "for", skip_serializing_if = "Option::is_none")]
     pub acting_for: Option<String>,
+    /// A mandate proves `acting_for` asked the agent
+    /// (`fragment_core::mandate`, checked by the router): then it may be
+    /// anyone, not only the agent's owner.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mandated: bool,
+    /// That mandate's text, as it came: what a post it makes keeps, so an
+    /// agent of the same owner's it asks there carries the same ask
+    /// (FIN-615, PR 16a; channels.rs `mandated`). None from a router
+    /// before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mandate: Option<String>,
 }
 
 impl Signed {
     /// Who signed, acting as themselves.
     pub fn new(identity: Identity, key: Option<String>) -> Signed {
-        Signed { identity, key, acting_for: None }
+        Signed { identity, key, acting_for: None, mandated: false, mandate: None }
+    }
+
+    /// Whom an agent's request acts for when that is not its owner, proven
+    /// by a mandate: another person, as themselves (FIN-720).
+    pub fn other_asker(&self) -> Option<&str> {
+        self.acting_for.as_deref().filter(|a| self.owner.as_deref() != Some(*a))
     }
 }
 
@@ -165,8 +183,10 @@ impl Routed {
                 if !npub::is_identity(&signed.id) || signed.key.as_deref().is_some_and(|k| !npub::is_hex_key(k)) {
                     return Err(CellError::host("the router named a malformed signer"));
                 }
-                // the router honors `for` for an agent only, naming an identity
-                if signed.acting_for.as_deref().is_some_and(|f| !npub::is_identity(f) || signed.kind != IdentityKind::Agent || signed.owner.is_none()) {
+                // the router honors `for` for an agent only, naming its
+                // owner, and a mandate's asker for the agent it names
+                let unproven = |f: &str| !signed.mandated && fragment_core::permit::may_act_for(signed.kind, signed.owner.as_deref(), f).is_err();
+                if signed.acting_for.as_deref().is_some_and(|f| !npub::is_identity(f) || unproven(f)) || (signed.mandated && (signed.acting_for.is_none() || signed.kind != IdentityKind::Agent)) {
                     return Err(CellError::host("the router named a malformed `for`"));
                 }
                 Some(signed)
@@ -221,13 +241,7 @@ impl Routed {
 /// `None`: the route needs none. A fragment's typed calls carry their own
 /// (fragment/calls.rs).
 fn marker(path: &str) -> CellResult<Option<(&'static str, &'static str)>> {
-    if path.starts_with("job/") {
-        Ok(Some((crate::jobs::JOB_HEADER, "1")))
-    } else if path.starts_with("cap/files/") {
-        Ok(Some((crate::files::CAP_HEADER, "files")))
-    } else if path.starts_with("cap/search/") {
-        Ok(Some((crate::files::CAP_HEADER, "search")))
-    } else if path.starts_with("call/") {
+    if path.starts_with("call/") {
         Ok(Some((crate::fragment::calls::HEADER, "1")))
     } else if path.starts_with("computer/") {
         Ok(Some((crate::computer::INTERNAL_HEADER, "1")))
@@ -235,10 +249,11 @@ fn marker(path: &str) -> CellResult<Option<(&'static str, &'static str)>> {
         Ok(Some((crate::wipe::WIPE_HEADER, "1")))
     } else if path.starts_with("vault/") {
         Ok(Some((crate::vault::VAULT_HEADER, "1")))
-    } else if path.starts_with("index/") || path.starts_with("migrations/") {
+    } else if path.starts_with("index/") || path.starts_with("migrations/") || path.starts_with("door/") {
         // a search index is called by its fragment's supervisor alone:
         // the router never names one; the move's object is the router's
-        // alone (its routes check who asks before they call it)
+        // alone (its routes check who asks before they call it); a SimpleX
+        // door is called by the platform alone (cell/door.mjs)
         Ok(None)
     } else {
         Err(CellError::host(format!("{path} is not an internal route")))
@@ -246,8 +261,8 @@ fn marker(path: &str) -> CellResult<Option<(&'static str, &'static str)>> {
 }
 
 /// A call into a platform object from inside the platform: `path`
-/// (`job/advance`, `cap/files/read`, `index/search`), with a JSON body,
-/// marked as that route expects.
+/// (`call/job/advance`, `computer/view`, `index/search`), with a JSON
+/// body, marked as that route expects.
 pub(crate) fn internal_request(path: &str, body: &str) -> CellResult<Request> {
     let headers = Headers::new();
     headers.set("content-type", "application/json")?;
@@ -256,6 +271,24 @@ pub(crate) fn internal_request(path: &str, body: &str) -> CellResult<Request> {
     }
     let mut init = RequestInit::new();
     init.with_method(Method::Post).with_headers(headers).with_body(Some(body.into()));
+    Ok(Request::new_with_init(&format!("https://fragment.internal/{path}"), &init)?)
+}
+
+/// `internal_request`, its body a stream (or none) and its `headers` the
+/// caller's: a SimpleX door's import, a computer's handover answer passed
+/// on (simplex_move.rs), always through a stream of its own
+/// (`js::passed_on`, Cloudflare's reorder).
+pub(crate) fn internal_stream(path: &str, method: Method, headers: &[(&str, &str)], body: Option<worker::wasm_bindgen::JsValue>) -> CellResult<Request> {
+    let body = body.map(crate::js::passed_on);
+    let h = Headers::new();
+    for (k, v) in headers {
+        h.set(k, v)?;
+    }
+    if let Some((header, value)) = marker(path)? {
+        h.set(header, value)?;
+    }
+    let mut init = RequestInit::new();
+    init.with_method(method).with_headers(h).with_body(body);
     Ok(Request::new_with_init(&format!("https://fragment.internal/{path}"), &init)?)
 }
 
@@ -408,7 +441,7 @@ const PROBE_HEADER: &str = "x-fragment-probe";
 /// at a deploy), and an object of each other class named for the probe, a
 /// name no fragment, person or computer has (`__`). One that never existed
 /// is made by the probe, its schema's steps run and nothing more.
-const PROBED: [(&str, &str, &str); 8] = [
+const PROBED: [(&str, &str, &str); 9] = [
     ("Registry", "REGISTRY", crate::registry::NAME),
     ("Principal", "PRINCIPAL", "__probe"),
     ("Ledger", "LEDGER", "__probe"),
@@ -418,6 +451,8 @@ const PROBED: [(&str, &str, &str); 8] = [
     ("Vault", "VAULT", "__probe"),
     // one object, the move's (migrations.rs): its own name, as the registry's
     ("Migrations", "MIGRATIONS", crate::migrations::NAME),
+    // a SimpleX door's (cell/door.mjs): JavaScript, its own release check
+    ("SimplexDoor", "SIMPLEX_DOOR", "__probe"),
 ];
 
 /// An object's answer to a deploy's probe, the second thing its `fetch`
@@ -517,15 +552,17 @@ pub(crate) async fn objects(env: &Env, cfg: &Config) -> CellResult<Response> {
     Ok(Response::from_json(&body)?.with_status(if all { 200 } else { 503 }))
 }
 
-/// `internal_request` for `entry.mjs` (the job driver, the `Files`
-/// capability and a computer's reports to itself), stamped with the
-/// release of `env` (the caller's), so the JavaScript names no header. A
-/// class with a static method, because worker-build exports classes by
-/// name and a free function only as a method of the Worker's entrypoint.
-#[wasm_bindgen(wasm_bindgen = worker::wasm_bindgen)]
+/// `internal_request` for `entry.mjs` (the job driver's and the `Files`
+/// and `Search` capabilities' calls, and a computer's reports to itself),
+/// stamped with the release of `env` (the caller's), so the JavaScript
+/// names no header. A class with a static method, because worker-build
+/// exports classes by name and a free function only as a method of the
+/// Worker's entrypoint.
+// exported by the cell's build alone (lib.rs, "Two Workers, one crate")
+#[cfg_attr(not(feature = "admin"), wasm_bindgen(wasm_bindgen = worker::wasm_bindgen))]
 pub struct InternalRoute;
 
-#[wasm_bindgen]
+#[cfg_attr(not(feature = "admin"), wasm_bindgen)]
 impl InternalRoute {
     pub fn request(env: JsValue, path: &str, body: &str) -> Result<worker::web_sys::Request, JsValue> {
         let env: Env = env.unchecked_into();
@@ -533,5 +570,16 @@ impl InternalRoute {
         stamp(&req, &env).map_err(|e| JsValue::from_str(&e.message))?;
         // the handle, not JavaScript's `Request.clone()` (which tees the body)
         Ok(Clone::clone(req.inner()))
+    }
+
+    /// What a refusal the fragment answered (`headers`, `body`) says to
+    /// the app's own code, for its `Files` and `Search` capabilities
+    /// (`error::app_said`): the platform's own failure as a fixed sentence
+    /// and a reference, else nothing, and the app reads its body's own.
+    /// The JavaScript names no header here either.
+    pub fn refused(headers: JsValue, body: &str) -> Option<String> {
+        let headers: worker::web_sys::Headers = headers.unchecked_into();
+        let mark = headers.get(crate::error::PLATFORM_REFUSAL).ok().flatten();
+        crate::error::app_said(mark.as_deref(), body)
     }
 }

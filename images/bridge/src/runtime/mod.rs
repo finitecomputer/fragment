@@ -55,10 +55,13 @@ pub fn named(agent_json: Option<&[u8]>) -> Option<String> {
     let v: serde_json::Value = serde_json::from_slice(agent_json?).ok()?;
     match &v["runtime"] {
         serde_json::Value::Null => None,
-        serde_json::Value::String(s) => Some(crate::records::cut_bytes(s, 64)),
-        other => Some(crate::records::cut_bytes(&other.to_string(), 64)),
+        serde_json::Value::String(s) => Some(crate::records::cut_bytes(s, RUNTIME_NAMED_MAX_BYTES)),
+        other => Some(crate::records::cut_bytes(&other.to_string(), RUNTIME_NAMED_MAX_BYTES)),
     }
 }
+
+/// What `named` keeps of an `agent.json`'s `runtime`, at most.
+pub const RUNTIME_NAMED_MAX_BYTES: usize = 64;
 
 /// What an agent's `agent.json` asks of Claude Code (`"claude": {"model",
 /// "effort"}`; Paul, 2026-11-02): each none, Claude Code's own, and each
@@ -348,22 +351,18 @@ pub struct TurnStart {
     /// (crate::note), by the driver, before the runtime hears of the turn;
     /// `None` when that turn ended any other way. Every runtime is handed
     /// it: Relay as the inbound's read-only `context`, the scripted agent
-    /// echoes it. It also says what the agent no longer remembers of this
-    /// chat (`forgotten`).
+    /// echoes it. It also tells the chat, when the runtime's memory of it
+    /// is behind (crate::seen).
     pub note: Option<String>,
     /// How old its message is, in plain words, when it is handed long after
     /// it was said (crate::note, `age`): the driver puts it first in
     /// `note`, before a card's or a cut turn's. Its own field, as `note`
     /// set by the engine means a card's, in the cut note's place.
     pub age: Option<String>,
-    /// The agent's turns in this chat that another life ran since the
-    /// `/data` this life restored (their claims answered 409: a rollback
-    /// sent the cursor back), the newest at most `NOTE_FORGOTTEN_MAX`, and
-    /// how many more: in no memory of the runtime's, so the note says what
-    /// they were (crate::note, "forgotten"). Said once, at the agent's
-    /// first turn in the chat after them.
-    pub forgotten: Vec<String>,
-    pub forgotten_more: u32,
+    /// Its computer's disk is filling (crate::note, `disk`): told once at
+    /// each agent's next turn after each read that finds it so; the driver
+    /// puts it first in `note`.
+    pub disk: Option<String>,
     /// Its text is a command of the runtime's menu (`/<name> <args>`), said
     /// to it as it is; a message's never is.
     pub command: bool,
@@ -381,6 +380,26 @@ pub struct TurnStart {
     /// `continue_turn`): its note is that turn's, by its id (driver.rs,
     /// `cut_note`); said by the computer, never as its asker's words.
     pub continues: Option<String>,
+    /// The room of the agent's door it was said in (docs/chat-records.md,
+    /// "A message heard in a room"), by the door's id for it: a runtime
+    /// keeps a conversation per room of a chat (`conversation`), so one
+    /// room's talk never sits in another's.
+    pub room: Option<String>,
+    /// What it is told of that room (note.rs, `place`): where it is, whose
+    /// words they are, and what was said there just before. The driver
+    /// puts it in `note`, before the journal's.
+    pub place: Option<String>,
+}
+
+impl TurnStart {
+    /// The conversation its runtime keeps it in: its chat's, or, said in a
+    /// room of the agent's door, that room's (`<chat>/<room>`).
+    pub fn conversation(&self) -> String {
+        match &self.room {
+            Some(room) => format!("{}/{room}", self.fragment),
+            None => self.fragment.clone(),
+        }
+    }
 }
 
 /// What the bridge asks of a runtime.
@@ -403,9 +422,14 @@ pub enum Command {
     /// them something to answer in words (`Event::Asked`): the answer,
     /// handed to the running turn at once, never a turn of its own. `seq`
     /// is the message's record (a fresh message id). Its words, its files
-    /// or both: `attached`, which the driver puts in its words and takes off
-    /// (`Attached`): a runtime never sees them here.
-    Tell { turn: String, seq: u64, by: String, by_name: String, text: String, attached: Option<Attached> },
+    /// or both: `attached`, which the driver downloads, names in its words
+    /// and takes off (`Attached`): a runtime never sees them here, but gets
+    /// the downloaded files as `files`, as a turn's start does
+    /// (`TurnStart::files`). `voice`: the answer is a voice memo alone (no
+    /// words, every file audio), which a runtime that hears audio answers
+    /// with what it hears (the relay's), its question open until the turn
+    /// goes on (`Turn::hearing`).
+    Tell { turn: String, seq: u64, by: String, by_name: String, text: String, attached: Option<Attached>, files: Vec<LocalFile>, voice: bool },
     /// A command of the menu said in the agent's chat at once, beside
     /// whatever turn runs there, no turn of its own (`How::Steer` into the
     /// running turn `turn`, `How::Aside`): `/<name> <args>`, its id the
@@ -455,11 +479,17 @@ pub enum Event {
     /// next message in its chat, which the bridge hands it (`Command::Tell`)
     /// instead of queueing it as a turn behind this one.
     Asked { turn: String },
+    /// The runtime holds the turn in its own memory now (Relay: Hermes
+    /// acked its inbound; Claude Code: its process was given the message;
+    /// the scripted agent: at once): the marker of its memory may name it
+    /// (crate::seen; the driver's, never the engine's).
+    Taken { turn: String },
     /// The turn is over.
     End { turn: String, outcome: crate::records::Outcome },
     /// Something the runtime said with no turn running (a reminder it set):
-    /// posted as a turn of its own in that chat.
-    Say { agent: String, fragment: String, text: String, files: Vec<LocalFile> },
+    /// posted as a turn of its own in that chat, in the room of the agent's
+    /// door its conversation is (`TurnStart::room`), if one.
+    Say { agent: String, fragment: String, text: String, files: Vec<LocalFile>, room: Option<String> },
     /// A notice of the runtime's about the agent's work in a chat, neither a
     /// step nor a reply (it seems stuck, its context was compressed, it
     /// updated its memory): the agent's turn running there, or, with none,
@@ -536,10 +566,22 @@ pub trait Runtime: Send + 'static {
     fn menu(&self) -> &'static [MenuItem] {
         &[]
     }
+    /// Where it keeps an agent's memory of its chats, by the agent's
+    /// fragment: the bridge keeps what it last handed it in each chat there
+    /// (crate::seen), so a rollback or a loss of that memory takes the
+    /// marker too, and the turn after is told the chat. `None`: it keeps
+    /// none, and is never told one.
+    fn memory(&self) -> Option<Memory> {
+        None
+    }
     /// Runs until `shutdown` turns true (then returns promptly: the whole
     /// bridge has `limits::SHUTDOWN_MS_MAX`), or fails for good.
     fn run(self: Box<Self>, io: RuntimeIo) -> RuntimeFuture;
 }
+
+/// Where a runtime keeps an agent's memory of its chats, by the agent's
+/// fragment (`Runtime::memory`).
+pub type Memory = std::sync::Arc<dyn Fn(&str) -> PathBuf + Send + Sync>;
 
 #[cfg(test)]
 mod tests {
@@ -584,7 +626,7 @@ mod tests {
     /// `RUNTIMES_MAX`; one runtime alone is the default's.
     #[test]
     fn runtimes_are_named_once() {
-        let script = || -> Box<dyn Runtime> { Box::new(script::Script { config: script::ScriptConfig { pace: std::time::Duration::ZERO, scratch: PathBuf::from("/tmp/x"), data: PathBuf::from("/tmp/y") } }) };
+        let script = || -> Box<dyn Runtime> { Box::new(script::Script { config: script::ScriptConfig { pace: std::time::Duration::ZERO, scratch: PathBuf::from("/tmp/x"), data: PathBuf::from("/tmp/y"), memory: None } }) };
         let one: Runtimes = script().into();
         assert_eq!(one.into_inner().iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), vec![DEFAULT]);
         assert!(std::panic::catch_unwind(|| Runtimes::new().with("a", script()).with("a", script())).is_err(), "twice");

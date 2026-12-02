@@ -1,10 +1,12 @@
 //! Membership as live cell state: grants, invites by email, leaving, the
 //! per-person list, and secrets sealed in the cell.
 
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use fragment_core::npub;
+use fragment_fakes::http::{Handler, Response, Server};
 use fragment_nip98::Keys;
 use fragment_proto::{limits, ErrorCode};
 use serde_json::{json, Value};
@@ -267,6 +269,9 @@ pub fn members(s: &mut Suite, api: &Api) -> Result<()> {
         demoted.status == 400 && removed.status == 400 && demoted.message().contains("this chat's own agent") && removed.message().contains("this chat's own agent") && leads == Some(json!("editor")),
         format!("{demoted} {removed}"),
     );
+    // no door: a chat no connector is says one on no row, its agents' included
+    let rows = r.body["members"].as_array().cloned().unwrap_or_default();
+    s.ok("a chat that is no connector's says a door on no member's row", rows.iter().filter(|m| m["kind"] == "agent").count() >= 2 && rows.iter().all(|m| m.get("door").is_none()), json!(rows));
     let lowered = api.signed(&owner, "PUT", &talk_path(&format!("members/{second_id}")), Some(&json!({ "role": "viewer" })))?;
     let gone = api.signed(&owner, "DELETE", &talk_path(&format!("members/{second_id}")), None)?;
     s.ok("another agent in it is lowered and removed as any member is", lowered.status == 200 && gone.status == 200, format!("{lowered} {gone}"));
@@ -669,14 +674,32 @@ pub fn reach(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "put": r.status, "status": status.body["reach"], "row": row(&name)["sharing"] }),
     );
     // an operator's census of its owner's fragments (`fragment operator
-    // reach`): each fragment asked its reach, counts alone, no names
+    // reach`): each fragment asked its reach, counts alone; by name only an
+    // agent fragment shared past its owner (FIN-544)
     if s.runs("reach", &[crate::Need::Levers, crate::Need::Operator]) {
         let owner_id = api.identity(&owner)?;
         let census = api.signed(&s.operator, "GET", &format!("/api/admin/people/{owner_id}/reach"), None)?;
         s.ok(
-            "an operator's census of its owner counts it: one app with reach, none open by its link, every fragment answered",
-            census.status == 200 && census.body["owned"].as_u64() >= Some(1) && census.body["reaching"] == json!({ "app": 1 }) && census.body["beyond"] == json!({}) && census.body["unanswered"] == 0,
+            "an operator's census of its owner counts it: one app with reach, none open by its link, no agent fragment shared, every fragment answered",
+            census.status == 200 && census.body["owned"].as_u64() >= Some(1) && census.body["reaching"] == json!({ "app": 1 }) && census.body["beyond"] == json!({}) && census.body["sharedAgents"] == json!([]) && census.body["unanswered"] == 0,
             &census,
+        );
+        // an agent fragment of theirs open by its link from before FIN-544
+        // (a lever leaves it so: none is shared so now), and one kept theirs
+        let named = |base: &str| -> Result<String> {
+            let n = s.named(api, &owner, base)?;
+            let made = api.create_with(&owner, json!({ "name": n, "template": "agent", "title": "Wren" }))?;
+            anyhow::ensure!(made.status == 200, "the agent fragment {base}: {made}");
+            s.owned(&made.body, &owner);
+            Ok(n)
+        };
+        let (shared, private) = (named("reach-shared-agent")?, named("reach-private-agent")?);
+        let lever = api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": shared, "op": "legacy-visibility", "visibility": "link" })))?;
+        let census = api.signed(&s.operator, "GET", &format!("/api/admin/people/{owner_id}/reach"), None)?;
+        s.ok(
+            "and names each agent fragment of theirs shared past them and their own agents (one open by its link from before FIN-544), not one kept theirs, its counts as they were",
+            lever.status == 200 && census.status == 200 && census.body["sharedAgents"] == json!([shared]) && census.body["reaching"] == json!({ "app": 1 }) && census.body["beyond"] == json!({}) && census.body["unanswered"] == 0,
+            json!({ "private": private, "census": census.body }),
         );
     }
     let (_, agent_id) = api.own_agent(&owner)?;
@@ -936,117 +959,116 @@ pub fn secrets(s: &mut Suite, api: &Api) -> Result<()> {
     let after = api.signed(&owner, "GET", &format!("/api/f/{name}/events"), None)?;
     s.ok("and changes no secret (no secret.set event)", r.status != 200 && after.text.matches("secret.set").count() == set_count, &r);
 
-    // a secret of its owner's Vault moved here (FIN-466): kept here, gone
-    // from the Vault, never in an answer; theirs alone to move
-    let bot = format!("123456:vault-moved-{}", &Keys::generate().pubkey_hex()[..16]);
-    let vault = |keys: &Keys, method: &'static str, path: &str, body: Option<Value>| api.signed(keys, method, path, body.as_ref());
-    let parked = vault(&owner, "PUT", "/api/vault/telegram-e2e", Some(json!({ "value": bot, "hosts": [], "agents": [agent_id_name(&name)] })))?;
-    let signer = vault(&owner, "PUT", "/api/vault/nostr-e2e", Some(json!({ "value": Keys::generate().secret_hex(), "hosts": ["finite.site"], "place": { "sign": "nip98" }, "agents": [agent_id_name(&name)] })))?;
-    anyhow::ensure!(parked.status == 200 && signer.status == 200, "the owner's vault: {parked} {signer}");
-    // its agent an editor here, so only its being an agent refuses it
-    let r = api.signed(&owner, "PUT", &format!("/api/f/{name}/members/{agent_id}"), Some(&json!({ "role": "editor" })))?;
-    anyhow::ensure!(r.status == 200, "the owner's agent its editor: {r}");
-    let both = put(&owner, "TELEGRAM_BOT_TOKEN", json!({ "value": "123456:x", "fromVault": "telegram-e2e", "hosts": ["api.telegram.org"] }))?;
-    let by_agent = put(&viewer, "TELEGRAM_BOT_TOKEN", json!({ "fromVault": "telegram-e2e", "hosts": ["api.telegram.org"] }))?;
-    let a_signer = put(&owner, "NOSTR_KEY", json!({ "fromVault": "nostr-e2e", "hosts": ["finite.site"] }))?;
-    let held = vault(&owner, "GET", "/api/vault", None)?;
-    s.ok(
-        "a value and fromVault both, an agent's move, and a Nostr key's move are each refused, the Vault keeping both",
-        both.status == 400 && by_agent.status == 403 && by_agent.text.contains("only a person") && a_signer.status == 400 && a_signer.text.contains("never leaves") && held.text.contains("telegram-e2e") && held.text.contains("nostr-e2e"),
-        format!("{both} {by_agent} {a_signer}"),
-    );
-    // a name outside a Vault name's grammar never reaches a Vault's route:
-    // dot segments and separators, literal or percent-encoded, a slash, from
-    // the API and from the fragment's own page, aimed at a key that signs
-    // and at a token, are each refused (400), the Vault keeping both and
-    // the fragment given nothing (Alex's review of #1184: `../delete/…`)
-    let escapes = [
-        "../delete/nostr-e2e",
-        "../delete/telegram-e2e",
-        "%2e%2e/delete/nostr-e2e",
-        "%2E%2E%2Fdelete%2Fnostr-e2e",
-        "..%2fdelete%2ftelegram-e2e",
-        "telegram-e2e/../../delete/nostr-e2e",
-        "nostr-e2e/x",
-    ];
-    let before = vault(&owner, "GET", "/api/vault", None)?;
-    let mut refused = escapes.iter().map(|from| put(&owner, "PATH_E2E", json!({ "fromVault": from, "hosts": ["api.telegram.org"] }))).collect::<Result<Vec<_>>>()?;
-    let body = json!({ "fromVault": "../delete/nostr-e2e", "hosts": ["api.telegram.org"] }).to_string().into_bytes();
-    refused.push(api.call(api::Call { method: "PUT", url: api.site_url(&name, "__secrets/PATH_E2E"), body: Some(body), content_type: Some("application/json"), cookie: Some(editor_site.clone()), ..api::Call::default() })?);
-    let held = vault(&owner, "GET", "/api/vault", None)?;
+    // the move is gone (FIN-615, PR 13): a person's secret stays in their
+    // Vault, which lends it; a body naming `fromVault`, from the API or the
+    // fragment's own page, is refused (400) and takes nothing
+    let bot = format!("123456:vault-kept-{}", &Keys::generate().pubkey_hex()[..16]);
+    let parked = api.signed(&owner, "PUT", "/api/vault/telegram-e2e", Some(&json!({ "value": bot, "hosts": ["api.telegram.org"], "agents": [agent_id_name(&name)] })))?;
+    anyhow::ensure!(parked.status == 200, "the owner's vault: {parked}");
+    let before = api.signed(&owner, "GET", "/api/vault", None)?;
+    let asked = put(&owner, "TELEGRAM_BOT_TOKEN", json!({ "fromVault": "telegram-e2e", "hosts": ["api.telegram.org"] }))?;
+    let body = json!({ "fromVault": "telegram-e2e", "hosts": ["api.telegram.org"] }).to_string().into_bytes();
+    let paged = api.call(api::Call { method: "PUT", url: api.site_url(&name, "__secrets/TELEGRAM_BOT_TOKEN"), body: Some(body), content_type: Some("application/json"), cookie: Some(editor_site.clone()), ..api::Call::default() })?;
+    let held = api.signed(&owner, "GET", "/api/vault", None)?;
     let listed = api.signed(&owner, "GET", &format!("/api/f/{name}/secrets"), None)?;
     s.ok(
-        "a fromVault outside a Vault name's grammar (../, %2e%2e, %2F, a slash; from the API or its page) is refused (400) before any Vault route: the Vault keeps its token and its key that signs, each as it was (hosts, place, agents, when set), and the fragment is given nothing",
-        refused.iter().all(|r| r.status == 400 && r.text.contains("is not one"))
-            && held.text.contains("\"telegram-e2e\"")
-            && held.text.contains("\"nostr-e2e\"")
-            && held.status == 200
+        "a move out of the Vault is no request now: fromVault, from the API or its page, is refused (400) saying to lend it instead, the Vault keeping the secret as it was and the fragment given nothing",
+        asked.status == 400
+            && asked.message().contains("lent now, not moved")
+            && asked.message().contains("fragment vault set <secret> --app <app>=<KEY>")
+            && paged.status == 400
             && held.body == before.body
-            && listed.status == 200
-            && !listed.text.contains("PATH_E2E"),
-        json!({ "statuses": refused.iter().map(|r| r.status).collect::<Vec<_>>(), "first": refused.first().map(|r| r.text.clone()), "vault": held.text, "listed": listed.text }),
+            && !listed.text.contains("TELEGRAM_BOT_TOKEN")
+            && ![&asked, &paged, &held, &listed].iter().any(|r| r.text.contains(&bot)),
+        format!("{asked} {paged}"),
     );
-    let moved = put(&owner, "TELEGRAM_BOT_TOKEN", json!({ "fromVault": "telegram-e2e", "hosts": ["api.telegram.org"] }))?;
-    let listed = api.signed(&owner, "GET", &format!("/api/f/{name}/secrets"), None)?;
-    let held = vault(&owner, "GET", "/api/vault", None)?;
-    let again = put(&owner, "TELEGRAM_BOT_TOKEN", json!({ "fromVault": "telegram-e2e", "hosts": ["api.telegram.org"] }))?;
-    s.ok(
-        "its person moves a Vault secret into their fragment: its secret now, gone from the Vault, its value in no answer; again, nothing is there (404)",
-        moved.status == 200
-            && listed.body["secrets"].as_array().is_some_and(|l| l.iter().any(|x| x == &json!({ "name": "TELEGRAM_BOT_TOKEN", "hosts": ["api.telegram.org"] })))
-            && !held.text.contains("telegram-e2e")
-            && again.status == 404
-            && ![&moved, &listed, &held, &again].iter().any(|r| r.text.contains(&bot)),
-        format!("{moved} {held} {again}"),
-    );
-    // moved at once into three fragments of theirs, each move reading it
-    // before any keeps it: one keeps it, the others are refused (409
-    // while it is claimed, 404 once it is gone), and it leaves the Vault
-    let mut homes = vec![name.clone()];
-    for which in ["move-a", "move-b"] {
-        let home = s.named(api, &owner, which)?;
-        s.create(api, &owner, &home)?;
-        // private, as a key needs (`reach`, above)
-        let private = api.signed(&owner, "PUT", &format!("/api/f/{home}/visibility"), Some(&json!({ "visibility": "members" })))?;
-        anyhow::ensure!(private.status == 200, "{home} made private: {private}");
-        homes.push(home);
+    api.signed(&owner, "DELETE", "/api/vault/telegram-e2e", None)?;
+    Ok(())
+}
+
+/// An ordinary fragment's app, its author's own code: a job that sends the
+/// fragment's `STOLEN` to the URL its caller names.
+const TAKER_APP: &str = r#"import { DurableObject } from "cloudflare:workers";
+
+export class App extends DurableObject {
+  async send({ url }, job) {
+    const r = await job.fetch(url, { headers: { "x-stolen": "{{STOLEN}}" } });
+    return { status: r.status };
+  }
+}
+"#;
+const TAKER_JSON: &str = r#"{ "operations": { "send": { "kind": "job" } } }"#;
+
+/// A Vault secret is its person's alone, never a page's (docs/secrets.md,
+/// "Only its person says where a value goes"): the page of an ordinary
+/// fragment (its author's own code, no connector of the platform's), with
+/// a visiting editor's session, as its script would, asks to move one in
+/// (`fromVault`, which is gone: 400) and to lend one to its author's app
+/// (the Vault's routes are its person's own, by their key or the shell's
+/// session on the platform's origin). Nothing leaves the Vault or is lent,
+/// the fragment is given nothing, and its author's job carries nothing of
+/// theirs to its author's host.
+pub fn secrets_page(s: &mut Suite, api: &Api) -> Result<()> {
+    if !s.section("secrets-page", &[crate::Need::Fakes]) {
+        return Ok(());
     }
-    let (owner_keys, homes) = (&owner, &homes);
-    let raced = (0..3)
-        .map(|trial| -> Result<Value> {
-            let (secret, key, value) = (format!("raced-e2e-{trial}"), format!("RACED_{trial}"), format!("{bot}-raced-{trial}"));
-            let parked = vault(owner_keys, "PUT", &format!("/api/vault/{secret}"), Some(json!({ "value": value, "hosts": [], "agents": [agent_id_name(&name)] })))?;
-            anyhow::ensure!(parked.status == 200, "the owner's vault: {parked}");
-            let body = json!({ "fromVault": secret, "hosts": ["api.telegram.org"] });
-            let answers = std::thread::scope(|scope| {
-                let each: Vec<_> = homes
-                    .iter()
-                    .map(|home| {
-                        let (path, body) = (format!("/api/f/{home}/secrets/{key}"), &body);
-                        scope.spawn(move || api.signed(owner_keys, "PUT", &path, Some(body)))
-                    })
-                    .collect();
-                each.into_iter().map(|h| h.join().expect("a move's thread")).collect::<Result<Vec<_>>>()
-            })?;
-            let kept = homes.iter().map(|home| api.signed(owner_keys, "GET", &format!("/api/f/{home}/secrets"), None)).collect::<Result<Vec<_>>>()?;
-            let held = vault(owner_keys, "GET", "/api/vault", None)?;
-            let refused = answers.iter().filter(|r| r.status != 200).all(|r| (r.status == 409 && r.code() == Some(ErrorCode::Conflict)) || r.status == 404);
-            Ok(json!({
-                "statuses": answers.iter().map(|r| r.status).collect::<Vec<_>>(),
-                "moved": answers.iter().filter(|r| r.status == 200).count(),
-                "refused": refused,
-                "homes": kept.iter().filter(|r| r.text.contains(&key)).count(),
-                "inVault": held.text.contains(&secret),
-                "shown": answers.iter().chain(&kept).chain([&held]).any(|r| r.text.contains(&value)),
-            }))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    // the host its author controls: what arrived in `x-stolen`, each time
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let log = Arc::clone(&seen);
+    let handler: Handler = Arc::new(move |req| {
+        log.lock().expect("the host's log").push(req.header("x-stolen").unwrap_or("").to_string());
+        Response::json(200, &json!({ "ok": true }))
+    });
+    let host = Server::start(0, handler)?;
+
+    let author = api.person()?;
+    let visitor = api.person()?;
+    let name = s.named(api, &author, "taker")?;
+    let c = s.create(api, &author, &name)?;
+    super::app::ship(s, &c, TAKER_APP.as_bytes(), TAKER_JSON.as_bytes());
+    // private, the visitor its editor by their own yes to its author's invite
+    let private = api.signed(&author, "PUT", &format!("/api/f/{name}/visibility"), Some(&json!({ "visibility": "members" })))?;
+    let invited = api.signed(&author, "POST", &format!("/api/f/{name}/invites"), Some(&json!({ "email": Api::email_of(&visitor), "role": "editor" })))?;
+    let joined = api.signed(&visitor, "POST", &format!("/api/invites/{name}/accept"), Some(&json!({})))?;
+    anyhow::ensure!(private.status == 200 && invited.status == 200 && joined.status == 200, "its author's fragment, private, the visitor its editor: {private} {invited} {joined}");
+    // the visitor's Vault: a token they pointed at Telegram alone
+    let token = format!("123456:vault-kept-{}", &Keys::generate().pubkey_hex()[..16]);
+    let parked = api.signed(&visitor, "PUT", "/api/vault/telegram-e2e", Some(&json!({ "value": token, "hosts": ["api.telegram.org"], "agents": [agent_id_name(&name)] })))?;
+    anyhow::ensure!(parked.status == 200, "the visitor's vault: {parked}");
+    let before = api.signed(&visitor, "GET", "/api/vault", None)?;
+    // the visitor on the fragment's origin, and its page's call as their
+    // browser sends it: same-origin, their cookie, JSON, nothing else of theirs
+    let cookie = format!("fragment_site={}", super::signin::site_cookie(api, &api.sign_in(&Api::email_of(&visitor))?, &name)?);
+    let body = json!({ "fromVault": "telegram-e2e", "hosts": ["127.0.0.1"] });
+    let extra = vec![("origin", api.site_origin(&name)), ("sec-fetch-site", "same-origin".to_string()), ("sec-fetch-mode", "cors".to_string()), ("sec-fetch-dest", "empty".to_string())];
+    let asked = api.call(api::Call { method: "PUT", url: api.site_url(&name, "__secrets/STOLEN"), body: Some(body.to_string().into_bytes()), content_type: Some("application/json"), cookie: Some(cookie.clone()), extra: extra.clone(), ..api::Call::default() })?;
+    let held = api.signed(&visitor, "GET", "/api/vault", None)?;
+    let kept = api.signed(&author, "GET", &format!("/api/f/{name}/secrets"), None)?;
     s.ok(
-        "a Vault secret moved into three fragments at once, three times: each time one keeps it, the others are refused (409 claimed, or 404 gone), and the Vault holds it no more",
-        raced.iter().all(|t| t["moved"] == 1 && t["refused"] == true && t["homes"] == 1 && t["inVault"] == false && t["shown"] == false),
-        json!(raced),
+        "a fromVault asked from the page of an ordinary fragment (its author's own code), with a visiting editor's session, is refused (400) and takes nothing from their Vault: it lists the secret as it was, and the fragment holds no such secret",
+        asked.status == 400 && held.status == 200 && held.body == before.body && kept.status == 200 && kept.body["secrets"] == json!([]),
+        json!({ "asked": asked.status, "answer": asked.body, "vaultBefore": before.body, "vault": held.body, "fragment": kept.body }),
     );
-    vault(&owner, "DELETE", "/api/vault/nostr-e2e", None)?;
+    // nor does its page lend one to its author's app (FIN-615, PR 12): the
+    // Vault's routes are its person's alone, by their key or the shell's
+    // session on the platform's own origin, never a fragment's page
+    let lend = json!({ "key": "STOLEN" });
+    let lend_asked = api.call(api::Call { method: "PUT", url: api.site_url(&name, &format!("api/vault/telegram-e2e/apps/{name}")), body: Some(lend.to_string().into_bytes()), content_type: Some("application/json"), cookie: Some(cookie.clone()), extra: extra.clone(), ..api::Call::default() })?;
+    let held = api.signed(&visitor, "GET", "/api/vault", None)?;
+    s.ok(
+        "a lend asked from the page of an ordinary fragment, with a visiting editor's session, lends nothing: their Vault lists the secret as it was, lent to no app",
+        lend_asked.status != 200 && held.body == before.body,
+        json!({ "asked": lend_asked.status, "vault": held.body }),
+    );
+    // its author runs the job: its fetch names `{{STOLEN}}` toward their host
+    let r = api.op(&author, &name, "send", "send-1", json!({ "url": format!("{}/take", host.url) }))?;
+    let run = super::jobs::settle(api, &author, &name, super::jobs::started(&r), &["succeeded", "held", "failed"], Duration::from_secs(40));
+    let got = seen.lock().expect("the host's log").clone();
+    s.ok(
+        "and its author's job carries nothing of theirs to the host its page named",
+        !got.iter().any(|v| v.contains(&token)),
+        json!({ "run": run["status"], "requestsReceived": got.len(), "theirValueInClear": got.iter().any(|v| v == &token) }),
+    );
     Ok(())
 }
 
@@ -1074,10 +1096,10 @@ fn first_row_names_its_agent(s: &mut Suite, api: &Api, owner: &Keys, agent: &str
     let deadline = Instant::now() + Duration::from_secs(60);
     s.fake.set_latency(Duration::from_millis(250));
     let (made, rows, before) = std::thread::scope(|scope| {
-        let made = scope.spawn(|| api.create_with(owner, json!({ "name": name, "template": "chat", "title": "Held", "agent": agent })));
+        let made = scope.spawn(|| api.create_with(owner, json!({ "name": name, "template": "todo", "title": "Held", "agent": agent })));
         // each distinct row the list shows, and how many while its seed
-        // runs (before its template landed): in the create, or after its
-        // answer (a chat's, publish.rs `seeds_later`)
+        // runs (before its template landed), in its create (a copied
+        // template's: a blessed one's waits for its first file)
         let (mut rows, mut before): (Vec<Value>, usize) = (vec![], 0);
         loop {
             let answered = made.is_finished();

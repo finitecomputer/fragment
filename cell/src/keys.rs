@@ -36,7 +36,7 @@ const JWT_TTL_MAX_S: i64 = 900;
 const CODESTORAGE_SCOPES: [&str; 4] = ["git:read", "git:write", "repo:write", "org:read"];
 /// A WorkOS call's deadline, its answer read whole, and how much of it is
 /// read (its answers are a user, a token, or a link: a few KiB).
-const VENDOR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub(crate) const VENDOR_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const VENDOR_ANSWER_MAX_BYTES: usize = 64 * 1024;
 /// A glance's query to Workers Observability: its deadline (the queries run
 /// together, so the page waits about this at most), and its answer read
@@ -334,8 +334,15 @@ pub async fn pipes_accounts(env: &Env, api: &str, user: &str) -> CellResult<Valu
     }
     let key = required(env, store::WORKOS_KEY).await?;
     let (status, answer) = post_json(&format!("{api}/user_management/users/{user}/data_providers?supports_multiple_connections=true"), Method::Get, Some(&key), None, "WorkOS").await?;
+    // a user WorkOS no longer knows (deleted there) holds no account: so a
+    // wipe of their person finishes (`connections::wipe`), and their
+    // connections read as none
+    if status == 404 {
+        return Ok(json!({ "object": "list", "data": [] }));
+    }
     if status != 200 {
-        return Err(CellError::new(ErrorCode::UpstreamFailed, format!("WorkOS did not list the connected accounts ({status}): {}", answer["message"].as_str().unwrap_or("no reason given"))));
+        crate::error::vendor_said("WorkOS", "list connected accounts", status, answer["message"].as_str().unwrap_or_default());
+        return Err(CellError::new(ErrorCode::UpstreamFailed, format!("WorkOS did not list the connected accounts ({status})")));
     }
     Ok(answer)
 }
@@ -355,7 +362,10 @@ pub async fn pipes_state(env: &Env, api: &str, provider: &str, user: &str) -> Ce
     match status {
         200 => Ok(fragment_core::connection_accounts::described(&answer)),
         404 => Ok(PipesAccount::none()),
-        s => Err(CellError::new(ErrorCode::UpstreamFailed, format!("WorkOS did not say whether {provider} is connected ({s}): {}", answer["message"].as_str().unwrap_or("no reason given")))),
+        s => {
+            crate::error::vendor_said("WorkOS", "connected account", s, answer["message"].as_str().unwrap_or_default());
+            Err(CellError::new(ErrorCode::UpstreamFailed, format!("WorkOS did not say whether {provider} is connected ({s})")))
+        }
     }
 }
 
@@ -476,7 +486,10 @@ pub async fn pipes_delete(env: &Env, api: &str, provider: &str, user: &str, acco
     let (status, answer) = post_json(&format!("{api}/user_management/users/{user}/connected_accounts/{provider}{one}"), Method::Delete, Some(&key), None, "WorkOS").await?;
     match status {
         200 | 204 | 404 => Ok(()),
-        s => Err(CellError::new(ErrorCode::UpstreamFailed, format!("WorkOS did not disconnect {provider} ({s}): {}", answer["message"].as_str().unwrap_or("no reason given")))),
+        s => {
+            crate::error::vendor_said("WorkOS", "disconnect", s, answer["message"].as_str().unwrap_or_default());
+            Err(CellError::new(ErrorCode::UpstreamFailed, format!("WorkOS did not disconnect {provider} ({s})")))
+        }
     }
 }
 
@@ -489,13 +502,20 @@ pub async fn pipes_delete(env: &Env, api: &str, provider: &str, user: &str, acco
 /// other sends the token alone, as before. No redirects or retries, and
 /// nothing of its answer is kept: the request carries a credential.
 pub async fn connection_revoke(env: &Env, provider: &str, revoke: &str, form: &str) -> CellResult<bool> {
+    Ok(connection_revoke_answer(env, provider, revoke, form).await?.0 == 200)
+}
+
+/// `connection_revoke`'s request, answered whole: (status, the provider's
+/// answer as JSON, none when it is not), for a wipe, which reads it
+/// (`fragment_core::wipe_connections::revoked`). Nothing of it is logged.
+pub async fn connection_revoke_answer(env: &Env, provider: &str, revoke: &str, form: &str) -> CellResult<(u16, Value)> {
     use fragment_core::catalog::ClientAuth;
     let client = Config::from_env(env).providers.get(provider).filter(|p| p.client_auth == ClientAuth::Basic).and_then(|p| p.connection_oauth.as_ref());
     let authorization = match client {
         Some(o) => fragment_core::connection_signin::client_authorization(ClientAuth::Basic, &o.client_id, &required(env, &store::connection_secret(provider)).await?),
         None => None,
     };
-    Ok(confidential_request(revoke, Method::Post, "application/x-www-form-urlencoded", authorization.as_deref(), form).await?.0 == 200)
+    confidential_request(revoke, Method::Post, "application/x-www-form-urlencoded", authorization.as_deref(), form).await
 }
 
 /// Whether the deployment binds the operator's key `name`
@@ -523,6 +543,18 @@ pub async fn model_key(env: &Env, slot: &str) -> CellResult<String> {
 /// while a rotation is under way (a guest reads its placeholders again
 /// within seconds). Only the platform holds them.
 pub async fn tag_keys(env: &Env) -> CellResult<Vec<fragment_core::swap::TagKey>> {
+    derived(env, fragment_core::swap::TagKey::derive).await
+}
+
+/// The keys mandates are marked with (`mandate::MandateKey`), derived from
+/// the host secret as tags' are: the current one's first (the one a place
+/// marks with), then the previous one's while a rotation is under way.
+pub async fn mandate_keys(env: &Env) -> CellResult<Vec<fragment_core::mandate::MandateKey>> {
+    derived(env, fragment_core::mandate::MandateKey::derive).await
+}
+
+/// A key derived from each host secret, the current one's first.
+async fn derived<K>(env: &Env, derive: fn(&str) -> K) -> CellResult<Vec<K>> {
     let hosts = host_secrets(env).await?;
     if hosts.is_empty() {
         return Err(sealing(SealError::NoHostSecret));
@@ -530,5 +562,5 @@ pub async fn tag_keys(env: &Env) -> CellResult<Vec<fragment_core::swap::TagKey>>
     if hosts.iter().any(|h| h.len() < fragment_core::seal::HOST_SECRET_MIN_BYTES) {
         return Err(sealing(SealError::WeakHostSecret));
     }
-    Ok(hosts.iter().map(|h| fragment_core::swap::TagKey::derive(h)).collect())
+    Ok(hosts.iter().map(|h| derive(h)).collect())
 }

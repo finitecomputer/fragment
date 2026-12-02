@@ -7,6 +7,7 @@
 
 mod support;
 
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -16,6 +17,8 @@ use fragment_bridge::runtime::script::{Script, ScriptConfig};
 use support::fake::{person, Fake, World};
 
 const WAIT: u64 = 8_000;
+/// The scripted agent's pace between drafts, as `support::script`'s.
+const PACE: Duration = Duration::from_millis(15);
 
 /// New modes are optional on the wire; when present, every model id and
 /// effort must be safe before the boot writes a profile from the view.
@@ -81,6 +84,8 @@ fn replies(w: &World, chat: &str) -> Vec<Value> {
 #[tokio::test]
 async fn a_reply() {
     let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    // its computer's start, which each word on its turns names
+    fake.with(|w| w.computer["generation"] = json!(7));
     let chat = fake.chat("talk", &["juniper"]);
     let dir = support::dir("a-reply");
     let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
@@ -100,6 +105,351 @@ async fn a_reply() {
         assert_eq!(w.bodies(&chat, "work", "turn.end")[0]["outcome"], "idle");
     });
     fake.until(WAIT, "the keepalive held, then let go", |w| w.keepalive_log.first() == Some(&true) && w.keepalive_open == 0).await;
+    // its agent's fragment was told the turn ran, whose ask it was, and that
+    // it ended, each as this one bridge life of its computer's start: its
+    // first word takes the agent's turns (FIN-720)
+    fake.until(WAIT, "the turn told ended", |w| w.turns.len() == 3).await;
+    fake.with(|w| {
+        let lives: BTreeSet<&str> = w.turns.iter().filter_map(|(_, _, v)| v["life"].as_str()).collect();
+        assert!(lives.len() == 1 && lives.iter().all(|l| fragment_bridge::records::valid_life(l)), "one life told them all: {lives:?}");
+        let told: Vec<(&str, &str, Value)> = w.turns.iter().map(|(a, m, v)| (a.as_str(), m.as_str(), without_life(v))).collect();
+        assert_eq!(
+            told,
+            vec![
+                ("juniper--k3x9", "DELETE", json!({ "generation": 7, "turn": null })),
+                ("juniper--k3x9", "PUT", json!({ "generation": 7, "turn": turn, "place": chat, "asker": "npub1paul", "mandate": null })),
+                ("juniper--k3x9", "DELETE", json!({ "generation": 7, "turn": turn })),
+            ]
+        );
+    });
+    bridge.stop().await;
+}
+
+/// Goal (FIN-720): someone else's ask heard live carries no proof (the
+/// platform gives a mandate only beside a record read over its API), so
+/// its turn's record is read once for it, and its agent's fragment is told
+/// the turn as theirs with that proof; its owner's own needs none.
+#[tokio::test]
+async fn someone_elses_ask_is_told_with_its_proof() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    fake.with(|w| w.mandates = true);
+    let chat = fake.chat("talk", &["juniper"]);
+    fake.add_member(&chat, &person("skyler"), "editor");
+    let dir = support::dir("proof-read");
+    let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
+    following(&fake, 2).await;
+    let said = fake.say(&chat, &person("skyler"), json!({ "text": "hello juniper" }));
+    let turn = turn_of("juniper", &chat, seq(&said));
+    fake.until(WAIT, "skyler's turn told", |w| w.turns.iter().any(|(_, m, v)| m == "PUT" && v["turn"] == turn)).await;
+    fake.with(|w| {
+        let opened = w.turns.iter().find(|(_, m, v)| m == "PUT" && v["turn"] == turn).map(|(_, _, v)| without_life(v)).unwrap_or_default();
+        assert_eq!(opened, json!({ "generation": 0, "turn": turn, "place": chat, "asker": "npub1skyler", "mandate": format!("fm1.npub1skyler.{}", seq(&said)) }));
+    });
+    let mine = fake.say(&chat, &person("paul"), json!({ "text": "and mine" }));
+    let mine = turn_of("juniper", &chat, seq(&mine));
+    fake.until(WAIT, "paul's turn told", |w| w.turns.iter().any(|(_, m, v)| m == "PUT" && v["turn"] == mine)).await;
+    fake.with(|w| {
+        let opened = w.turns.iter().find(|(_, m, v)| m == "PUT" && v["turn"] == mine).map(|(_, _, v)| v.clone()).unwrap_or_default();
+        assert_eq!(opened["mandate"], Value::Null, "its owner's: `for` is theirs, no proof read");
+    });
+    bridge.stop().await;
+}
+
+/// A turns call's body, without the bridge life it names.
+fn without_life(v: &Value) -> Value {
+    let mut v = v.clone();
+    if let Some(o) = v.as_object_mut() {
+        o.remove("life");
+    }
+    v
+}
+
+/// The agent's other turns its fragment held open as `turn`'s runtime first
+/// spoke (its first draft or reply).
+fn ran_beside(w: &World, turn: &str) -> Option<Vec<String>> {
+    w.ran_beside.iter().find(|(t, _)| t == turn).map(|(_, b)| b.clone())
+}
+
+/// Goal (FIN-720): no turn reaches its runtime while one its agent ended
+/// may still be held open, whose mandate would sign the new turn's calls.
+/// Skyler's turn ends and its close is slow to land; Paul's turn, asked
+/// right after, runs only once Skyler's is closed.
+#[tokio::test]
+async fn an_ended_turn_is_closed_before_the_next_runs() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let chat = fake.chat("talk", &["juniper"]);
+    fake.add_member(&chat, &person("skyler"), "editor");
+    let dir = support::dir("turn-closed-first");
+    let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
+    following(&fake, 2).await;
+    fake.with(|w| w.turn_close_delay_ms = 600);
+    let first = fake.say(&chat, &person("skyler"), json!({ "text": "first" }));
+    let skylers = turn_of("juniper", &chat, seq(&first));
+    fake.until(WAIT, "skyler's turn ended", |w| w.bodies(&chat, "work", "turn.end").iter().any(|b| b["turn"] == skylers)).await;
+    let next = fake.say(&chat, &person("paul"), json!({ "text": "next" }));
+    let pauls = turn_of("juniper", &chat, seq(&next));
+    fake.until(WAIT, "paul's turn ran", |w| ran_beside(w, &pauls).is_some()).await;
+    fake.with(|w| assert_eq!(ran_beside(w, &pauls), Some(vec![]), "skyler's turn was closed first: {:?}", w.turns));
+    bridge.stop().await;
+}
+
+/// Goal (FIN-720): a close the platform refused is told again, at a step
+/// after and before the agent's next turn runs: Skyler's close fails, and
+/// so do its next tries, and Paul's turn runs only once it lands.
+#[tokio::test]
+async fn a_refused_close_is_told_again_before_the_next_turn_runs() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let chat = fake.chat("talk", &["juniper"]);
+    fake.add_member(&chat, &person("skyler"), "editor");
+    let dir = support::dir("turn-close-retried");
+    let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
+    following(&fake, 2).await;
+    fake.with(|w| w.fail_turn_closes = 3);
+    let first = fake.say(&chat, &person("skyler"), json!({ "text": "first" }));
+    let skylers = turn_of("juniper", &chat, seq(&first));
+    fake.until(WAIT, "skyler's turn ended", |w| w.bodies(&chat, "work", "turn.end").iter().any(|b| b["turn"] == skylers)).await;
+    let next = fake.say(&chat, &person("paul"), json!({ "text": "next" }));
+    let pauls = turn_of("juniper", &chat, seq(&next));
+    fake.until(WAIT * 4, "paul's turn answered", |w| w.bodies(&chat, "work", "turn.end").iter().any(|b| b["turn"] == pauls)).await;
+    fake.with(|w| {
+        let refused = w.turns.iter().filter(|(_, m, _)| m == "REFUSED").count();
+        assert_eq!(refused, 3, "its closes refused: {:?}", w.turns);
+        assert_eq!(ran_beside(w, &pauls), Some(vec![]), "paul's turn ran only once skyler's closed: {:?}", w.turns);
+        assert!(!w.turns_open.contains_key(&skylers), "and it is closed: {:?}", w.turns_open);
+    });
+    bridge.stop().await;
+}
+
+/// Goal (FIN-720): while an ended turn's close is refused past its tries,
+/// the agent's next turn does not run: it ends, saying why (ask again), so
+/// no call of Paul's is signed with Skyler's mandate.
+#[tokio::test]
+async fn a_turn_does_not_run_while_an_ended_one_is_held() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let chat = fake.chat("talk", &["juniper"]);
+    fake.add_member(&chat, &person("skyler"), "editor");
+    let dir = support::dir("turn-held-fails-closed");
+    let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
+    following(&fake, 2).await;
+    fake.with(|w| w.fail_turn_closes = 1_000);
+    let first = fake.say(&chat, &person("skyler"), json!({ "text": "first" }));
+    let skylers = turn_of("juniper", &chat, seq(&first));
+    fake.until(WAIT, "skyler's turn ended", |w| w.bodies(&chat, "work", "turn.end").iter().any(|b| b["turn"] == skylers)).await;
+    let next = fake.say(&chat, &person("paul"), json!({ "text": "next" }));
+    let pauls = turn_of("juniper", &chat, seq(&next));
+    fake.until(WAIT * 4, "paul's turn ended unrun", |w| w.bodies(&chat, "work", "turn.end").iter().any(|b| b["turn"] == pauls)).await;
+    fake.with(|w| {
+        let end = w.bodies(&chat, "work", "turn.end").into_iter().find(|b| b["turn"] == pauls).unwrap_or_default();
+        assert_eq!(end["outcome"], "error", "{end}");
+        assert!(end["error"].as_str().is_some_and(|e| e.contains("Ask me again")), "saying why: {end}");
+        // its only words are the bridge's, saying why: its runtime never had it
+        let said: Vec<String> = replies(w, &chat).iter().filter(|r| r["turn"] == pauls).filter_map(|r| r["text"].as_str().map(str::to_string)).collect();
+        assert!(said.iter().all(|t| !t.starts_with("echo:")), "it never ran: {said:?}");
+    });
+    bridge.stop().await;
+}
+
+/// Goal (FIN-720): a refused close is told again at a later step (a tick's
+/// too), no new turn needed: while any other turn of the agent's runs, an
+/// ended one held open would sign its calls.
+#[tokio::test]
+async fn a_refused_close_is_told_again_at_a_later_step() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let chat = fake.chat("talk", &["juniper"]);
+    fake.add_member(&chat, &person("skyler"), "editor");
+    let dir = support::dir("turn-close-ticked");
+    let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
+    following(&fake, 2).await;
+    fake.with(|w| w.fail_turn_closes = 1);
+    let first = fake.say(&chat, &person("skyler"), json!({ "text": "first" }));
+    let skylers = turn_of("juniper", &chat, seq(&first));
+    fake.until(WAIT, "skyler's turn ended", |w| w.bodies(&chat, "work", "turn.end").iter().any(|b| b["turn"] == skylers)).await;
+    fake.until(WAIT * 2, "its close told again, and taken", |w| w.turns.iter().any(|(_, m, _)| m == "REFUSED") && !w.turns_open.contains_key(&skylers)).await;
+    bridge.stop().await;
+}
+
+/// Goal (FIN-720): an open whose answer was lost is still told ended:
+/// Skyler's turn told open, the platform's answer lost (as a refusal), and
+/// the turn stopped before it runs; it is told ended, so Paul's turn runs
+/// with no turn of Skyler's held beside it.
+#[tokio::test]
+async fn an_open_whose_answer_was_lost_is_still_told_ended() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let chat = fake.chat("talk", &["juniper"]);
+    fake.add_member(&chat, &person("skyler"), "editor");
+    let dir = support::dir("turn-open-lost");
+    let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
+    following(&fake, 2).await;
+    fake.with(|w| w.lose_turn_opens = 1);
+    let first = fake.say(&chat, &person("skyler"), json!({ "text": "first" }));
+    let skylers = turn_of("juniper", &chat, seq(&first));
+    fake.until(WAIT, "skyler's turn held open, its answer lost", |w| w.turns_open.contains_key(&skylers)).await;
+    fake.say(&chat, &person("skyler"), json!({ "kind": "stop", "turn": skylers }));
+    fake.until(WAIT * 2, "skyler's turn told ended", |w| !w.turns_open.contains_key(&skylers)).await;
+    let next = fake.say(&chat, &person("paul"), json!({ "text": "next" }));
+    let pauls = turn_of("juniper", &chat, seq(&next));
+    fake.until(WAIT * 2, "paul's turn ran", |w| ran_beside(w, &pauls).is_some()).await;
+    fake.with(|w| assert_eq!(ran_beside(w, &pauls), Some(vec![]), "no turn of skyler's beside paul's: {:?}", w.turns));
+    bridge.stop().await;
+}
+
+/// Goal (FIN-720): a turn's close is sent only once its open's answer is
+/// back, so it never lands before the open it ends: Skyler's turn is
+/// stopped while its open is still on its way, and is closed after it,
+/// held open nowhere.
+#[tokio::test]
+async fn a_turn_stopped_while_told_open_is_closed_after_its_open() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let chat = fake.chat("talk", &["juniper"]);
+    fake.add_member(&chat, &person("skyler"), "editor");
+    let dir = support::dir("turn-stopped-opening");
+    let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
+    following(&fake, 2).await;
+    fake.with(|w| w.turn_open_delay_ms = 800);
+    let first = fake.say(&chat, &person("skyler"), json!({ "text": "first" }));
+    let skylers = turn_of("juniper", &chat, seq(&first));
+    fake.until(WAIT, "skyler's turn claimed", |w| w.bodies(&chat, "work", "turn.start").iter().any(|b| b["turn"] == skylers)).await;
+    fake.say(&chat, &person("skyler"), json!({ "kind": "stop", "turn": skylers }));
+    fake.until(WAIT, "its open taken", |w| w.turns.iter().any(|(_, m, v)| m == "PUT" && v["turn"] == skylers)).await;
+    fake.until(WAIT * 2, "then its close", |w| !w.turns_open.contains_key(&skylers) && w.turns.iter().any(|(_, m, v)| m == "DELETE" && v["turn"] == skylers)).await;
+    fake.with(|w| {
+        let order: Vec<&str> = w.turns.iter().filter(|(_, _, v)| v["turn"] == skylers).map(|(_, m, _)| m.as_str()).collect();
+        assert_eq!(order.first(), Some(&"PUT"), "the open landed first: {order:?}");
+    });
+    bridge.stop().await;
+}
+
+/// Goal (FIN-720): a new bridge life takes its agent's turns: one the last
+/// life left open (a crash) is forgotten at this life's first word, even
+/// when the start's own word was refused (which life speaks is the cell's:
+/// `mandate::heard`).
+#[tokio::test]
+async fn a_new_life_takes_its_agents_turns() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let chat = fake.chat("talk", &["juniper"]);
+    let old = "0".repeat(32);
+    fake.with(|w| {
+        w.turns_open.insert("stale0000000000000000000".into(), ("juniper--k3x9".into(), old.clone()));
+        w.turn_lives.insert("juniper--k3x9".into(), vec![(old.clone(), 0)]);
+        w.fail_turn_closes = 1;
+    });
+    let dir = support::dir("life-takes-turns");
+    let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
+    following(&fake, 2).await;
+    let said = fake.say(&chat, &person("paul"), json!({ "text": "hi" }));
+    let pauls = turn_of("juniper", &chat, seq(&said));
+    fake.until(WAIT * 2, "paul's turn ran", |w| ran_beside(w, &pauls).is_some()).await;
+    fake.with(|w| {
+        assert_eq!(w.turns.first().map(|(_, m, _)| m.as_str()), Some("REFUSED"), "the start's word refused: {:?}", w.turns);
+        assert_eq!(ran_beside(w, &pauls), Some(vec![]), "the last life's turn forgotten at this life's first word: {:?}", w.turns);
+    });
+    bridge.stop().await;
+}
+
+/// Goal (FIN-720): a turn stopped while its claim is in flight is never
+/// told open: its proof would sign its agent's other calls as Skyler's.
+/// It is held from its claim, and told open only while still held. Paul's
+/// next message in the chat is claimed in the same lane after it, so once
+/// his turn has run, Skyler's would have been told.
+#[tokio::test]
+async fn a_turn_stopped_while_claimed_is_never_told_open() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let chat = fake.chat("talk", &["juniper"]);
+    fake.add_member(&chat, &person("skyler"), "editor");
+    let dir = support::dir("stopped-while-claimed");
+    let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
+    following(&fake, 2).await;
+    fake.with(|w| w.work_post_delay_ms = 2_000);
+    let first = fake.say(&chat, &person("skyler"), json!({ "text": "first" }));
+    let skylers = turn_of("juniper", &chat, seq(&first));
+    fake.until(WAIT, "skyler's claim on its way", |w| w.calls.iter().any(|c| c.starts_with("POST") && c.ends_with("/channels/work"))).await;
+    fake.say(&chat, &person("skyler"), json!({ "kind": "stop", "turn": skylers }));
+    let next = fake.say(&chat, &person("paul"), json!({ "text": "next" }));
+    let pauls = turn_of("juniper", &chat, seq(&next));
+    fake.until(WAIT * 3, "paul's turn ran, claimed after skyler's", |w| ran_beside(w, &pauls).is_some()).await;
+    fake.with(|w| {
+        assert!(!w.turns.iter().any(|(_, m, v)| m == "PUT" && v["turn"] == skylers.as_str()), "skyler's stopped turn never told open: {:?}", w.turns);
+        assert_eq!(ran_beside(w, &pauls), Some(vec![]));
+    });
+    bridge.stop().await;
+}
+
+/// Goal (FIN-720): a turn let go while it is made ready never reaches its
+/// runtime: its proof is its own. Juniper's turn is told open, then, while
+/// its file downloads, Juniper leaves the chat: the turn is let go and told
+/// ended, and its download over, it is not run (its `fetch` never made),
+/// though no ended turn is held. Before, it ran as no one's ask. Juniper's
+/// next turn, in another chat, comes after it in its runtime's lane: once
+/// that one is answered, the let-go one would have run.
+#[tokio::test]
+async fn a_turn_let_go_while_made_ready_never_runs() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let chat = fake.chat("talk", &["juniper"]);
+    let other = fake.chat("other", &["juniper"]);
+    let bytes = bytes::Bytes::from_static(b"hello file");
+    let sha = records::hex(&<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+    fake.with(|w| {
+        w.fragments.get_mut(&chat).unwrap().blobs.insert(sha.clone(), ("text/plain".into(), bytes.clone()));
+        w.blob_get_delay_ms = 3_000;
+    });
+    let dir = support::dir("let-go-made-ready");
+    let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
+    following(&fake, 3).await;
+    let text = format!("fetch {}/ran-after-let-go with x in x-test", fake.url());
+    let said = fake.say(&chat, &person("paul"), json!({ "text": text, "attachments": [{ "sha256": sha, "size": bytes.len(), "type": "text/plain", "name": "a.txt" }] }));
+    let turn = turn_of("juniper", &chat, seq(&said));
+    fake.until(WAIT, "its turn told open, its file downloading", |w| w.turns_open.contains_key(&turn) && w.calls.iter().any(|c| c.contains("/blobs/"))).await;
+    fake.with(|w| w.fragments.get_mut(&chat).unwrap().members.retain(|m| m.principal != "npub1juniper"));
+    fake.drop_sockets();
+    fake.until(WAIT, "the turn let go and told ended", |w| !w.turns_open.contains_key(&turn) && w.turns.iter().any(|(_, m, v)| m == "DELETE" && v["turn"] == turn.as_str())).await;
+    fake.say(&other, &person("paul"), json!({ "text": "hi" }));
+    fake.until(WAIT * 2, "its next turn answered, behind the let-go one", |w| replies(w, &other).len() == 1).await;
+    fake.with(|w| assert!(!w.calls.iter().any(|c| c.contains("/ran-after-let-go")), "never run: {:?}", w.calls));
+    bridge.stop().await;
+}
+
+/// Goal (FIN-720): a retired bridge life runs no turn. A life of a newer
+/// start holds the agent's turns, so this one's word is refused (409), each
+/// naming its start: its own start's take, and its turn's open, the turn
+/// asked again and never run. Before, a retired word was answered as heard,
+/// and the turn ran with no proof held for it.
+#[tokio::test]
+async fn a_retired_life_runs_no_turn() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let chat = fake.chat("talk", &["juniper"]);
+    fake.with(|w| {
+        w.turn_lives.insert("juniper--k3x9".into(), vec![("f".repeat(32), 5)]);
+        w.computer["generation"] = json!(4);
+    });
+    let dir = support::dir("life-retired");
+    let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
+    following(&fake, 2).await;
+    let said = fake.say(&chat, &person("paul"), json!({ "text": "hi" }));
+    let pauls = turn_of("juniper", &chat, seq(&said));
+    let refused = |w: &World| w.turns.iter().filter(|(_, m, v)| m == "RETIRED" && v["turn"] == pauls.as_str()).count();
+    fake.until(WAIT * 3, "its open refused, and asked again", |w| refused(w) >= 2).await;
+    fake.with(|w| {
+        assert!(w.turns.iter().any(|(_, m, v)| m == "RETIRED" && v["turn"].is_null() && v["generation"] == 4), "its start's take refused, naming its start: {:?}", w.turns);
+        assert_eq!(ran_beside(w, &pauls), None, "never ran: {:?}", w.turns);
+        assert!(replies(w, &chat).is_empty());
+    });
+    bridge.stop().await;
+}
+
+/// Goal (FIN-720): on a platform from before the turns route (404), a
+/// turn is told nothing and runs as ever: a new image never stalls on an
+/// older cell.
+#[tokio::test]
+async fn a_platform_from_before_is_told_no_turns() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    fake.with(|w| w.no_turns = true);
+    let chat = fake.chat("talk", &["juniper"]);
+    let dir = support::dir("no-turns");
+    let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
+    following(&fake, 2).await;
+    fake.say(&chat, &person("paul"), json!({ "text": "hi" }));
+    fake.until(WAIT, "a reply", |w| !replies(w, &chat).is_empty() && !w.bodies(&chat, "work", "turn.end").is_empty()).await;
+    fake.with(|w| assert!(w.turns.is_empty(), "told nothing: {:?}", w.turns));
     bridge.stop().await;
 }
 
@@ -700,6 +1050,57 @@ async fn catch_up_after_a_restart_without_a_duplicate() {
     bridge.stop().await;
 }
 
+/// Goal (security; valid, invalid and restart): a record relaying the
+/// agent's owner, carried by a key that is none of the chat's members, is
+/// its owner's only in a chat whose members mark the agent's row as that
+/// door (`door`, a connector's binding while open): a hosted connector's,
+/// its row marked only after the bridge read one of its records with no
+/// door marked (an unlink, and a link again moments later, the agent a
+/// member throughout), read live or caught up by a new life, is asked as
+/// its owner.
+/// The same record in a chat that is no door of its (a record an editor
+/// scheduled, fired as the chat's own key before the bridge read it), or
+/// from a connector whose platform marks no row (one before `door`), is
+/// asked by its carrier, never as its owner.
+#[tokio::test]
+async fn a_relayed_record_is_its_owners_only_through_its_door() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let chat = fake.chat("talk", &["juniper"]);
+    let door = fake.connector("tgdoor", "juniper", None);
+    let old = fake.connector("olddoor", "juniper", None);
+    let relayed = |text: &str| json!({ "text": text, "to": ["npub1juniper"], "relayed": { "via": "telegram", "for": "npub1paul", "agent": "juniper--k3x9" } });
+    let asker = |w: &World, chat: &str, said: &Value| w.bodies(chat, "work", "turn.start").into_iter().find(|t| t["turn"] == turn_of("juniper", chat, seq(said))).map(|t| t["asker"].clone());
+    // appended before the bridge reads the chat: a forgery its cursor is behind
+    let forged = fake.say(&chat, "npub1talkk3x9", relayed("forged"));
+    let dir = support::dir("relayed-door");
+    let cfg = support::config(&fake.url(), &dir, support::settings());
+    let bridge = support::start(cfg.clone(), support::script());
+    following(&fake, 4).await;
+    // read while no door is marked (unlinked: what came before its unlink,
+    // read after): its carrier's, and the chat's view knows its key now
+    let stale = fake.say(&door, "npub1tgdoor", relayed("said before the unlink"));
+    fake.until(WAIT, "the stale relay's turn", |w| asker(w, &door, &stale).is_some()).await;
+    fake.with(|w| assert_eq!(asker(w, &door, &stale), Some(json!("npub1tgdoor")), "no door marked: its carrier's"));
+    // its owner links it again at once, the agent a member throughout: its row says so
+    fake.with(|w| w.fragments.get_mut(&door).unwrap().members.iter_mut().find(|m| m.principal == "npub1juniper").unwrap().door = Some("telegram".into()));
+    let live = fake.say(&door, "npub1tgdoor", relayed("from telegram"));
+    let unmarked = fake.say(&old, "npub1olddoor", relayed("from an older platform"));
+    fake.until(WAIT, "the three turns", |w| asker(w, &chat, &forged).is_some() && asker(w, &door, &live).is_some() && asker(w, &old, &unmarked).is_some()).await;
+    fake.with(|w| {
+        assert_eq!(asker(w, &chat, &forged), Some(json!("npub1talkk3x9")), "the chat's own key: its own message, never its owner's");
+        assert_eq!(asker(w, &door, &live), Some(json!("npub1paul")), "its door's, bound since the chat was read: its owner's");
+        assert_eq!(asker(w, &old, &unmarked), Some(json!("npub1olddoor")), "no row says a door: its carrier's");
+    });
+    // a new life, one more said through the door meanwhile
+    bridge.stop().await;
+    fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+    let later = fake.say(&door, "npub1tgdoor", relayed("while it slept"));
+    let bridge = support::start(cfg, support::script());
+    fake.until(WAIT, "its turn", |w| asker(w, &door, &later).is_some()).await;
+    fake.with(|w| assert_eq!(asker(w, &door, &later), Some(json!("npub1paul")), "a new life reads its door again"));
+    bridge.stop().await;
+}
+
 /// Goal (lesson 5): when the API drops every socket (a deploy) or goes
 /// down a while, the bridge comes back on its own and answers what was
 /// said meanwhile, once.
@@ -772,7 +1173,7 @@ async fn agents_the_image_makes_ready() {
     let mut cfg = support::config(&fake.url(), &dir, support::settings());
     cfg.agents_file = Some(file.clone());
     // a pace that makes `slow` take five seconds: a turn that runs through the change
-    let script = Box::new(Script { config: ScriptConfig { pace: Duration::from_millis(250), scratch: std::env::temp_dir().join("bridge-test-script"), data: std::env::temp_dir().join("bridge-test-data") } });
+    let script = Box::new(Script { config: ScriptConfig { pace: Duration::from_millis(250), scratch: std::env::temp_dir().join("bridge-test-script"), data: std::env::temp_dir().join("bridge-test-data"), memory: None } });
     let bridge = support::start(cfg, script);
     following(&fake, 2).await;
     let slow = fake.say(&talk, &person("paul"), json!({ "text": "slow, while maple arrives" }));
@@ -1024,7 +1425,7 @@ async fn names_hold_past_one_people_call() {
     fake.with(|w| {
         let f = w.fragments.get_mut(&crowd).expect("the chat");
         for i in 0..63 {
-            f.members.push(support::fake::Member { principal: person(&format!("p{i}")), role: "editor".into(), kind: "person".into(), added_at: 100 + i });
+            f.members.push(support::fake::Member { principal: person(&format!("p{i}")), role: "editor".into(), kind: "person".into(), added_at: 100 + i, door: None });
             w.names.insert(person(&format!("p{i}")), format!("p{i}@example.test"));
         }
     });
@@ -1129,7 +1530,8 @@ async fn a_routine_is_a_turn() {
 /// (`<label>-chat`) with no agent.json; its SimpleX chat, the one its link
 /// names (its `link.json`), once agent.json's `home` says `simplex`. A home
 /// that cannot be read (its owner's list refused) loses no fire: it is read
-/// again, and the routine runs once. A restart reads the fires again and
+/// again, and the routine runs once; a look for a SimpleX door that fails
+/// leaves it to its link's chat. A restart reads the fires again and
 /// runs none twice; its link let go, `simplex` is its own chat; one with no
 /// chat of its own at all runs nowhere.
 #[tokio::test]
@@ -1142,7 +1544,7 @@ async fn a_routine_with_no_chat_runs_at_home() {
     // its link, bound, naming its SimpleX chat (no core runs here)
     let linked = |phase: link::Phase| {
         let l = link::Link { phase, ..Default::default() };
-        let saved = run::Saved { identity: "npub1juniper".into(), generation: 1, link: l, used: Default::default(), abandoned: Default::default(), receiving: Default::default(), sending: Default::default(), chat: Some(simplex.clone()) };
+        let saved = run::Saved { identity: "npub1juniper".into(), generation: 1, link: l, used: Default::default(), abandoned: Default::default(), receiving: Default::default(), sending: Default::default(), chat: Some(simplex.clone()), moved: None, carried: vec![] };
         run::store(&dir.join("simplex").join("juniper--k3x9"), &saved).expect("its link's file");
     };
     linked(link::Phase::Linked { contact: 3, name: "paul".into() });
@@ -1168,6 +1570,14 @@ async fn a_routine_with_no_chat_runs_at_home() {
         w.append("juniper--k3x9", "tasks", "npub1paul", home("check the shelf"));
     });
     fake.until(WAIT * 2, "the routine whose home was read again", |w| said(w, &simplex).len() == 2).await;
+    // its look for a SimpleX door failing (every chat's members), its link
+    // standing: its link's chat all the same, never held
+    fake.with(|w| {
+        w.fail_members = 1000;
+        w.append("juniper--k3x9", "tasks", "npub1paul", home("check the stove"));
+    });
+    fake.until(WAIT, "the routine in its link's chat while its door's look fails", |w| said(w, &simplex).len() == 3).await;
+    fake.with(|w| w.fail_members = 0);
     // maple has no chat of its own: its routine runs nowhere
     fake.with(|w| w.append("maple--k3x9", "tasks", "npub1paul", home("nowhere to go")));
     tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1182,9 +1592,76 @@ async fn a_routine_with_no_chat_runs_at_home() {
     bridge.stop().await;
     fake.with(|w| {
         assert_eq!(said(w, &own), ["echo: [your routine] water the plants", "echo: [your routine] feed the cat"]);
-        assert_eq!(said(w, &simplex), ["echo: [your routine] call mom", "echo: [your routine] check the shelf"], "nothing again after a restart");
+        assert_eq!(said(w, &simplex), ["echo: [your routine] call mom", "echo: [your routine] check the shelf", "echo: [your routine] check the stove"], "nothing again after a restart");
         let maples: Vec<Value> = w.fragments.values().flat_map(|f| f.channels.get("work").map(|c| c.records.clone()).unwrap_or_default()).filter(|r| r["body"]["kind"] == "turn.start" && r["body"]["agent"] == "npub1maple").collect();
         assert!(maples.is_empty(), "maple's routine ran nowhere: {maples:?}");
+    });
+}
+
+/// Goal (D3's review): an agent whose SimpleX is a door (a connector its
+/// owner bound from Settings, templates/simplex), its home SimpleX, runs a
+/// routine that names no chat in that door's chat, as it would in its
+/// computer's SimpleX chat. Valid: its connector bound as its `simplex`
+/// door, over a SimpleX chat of its label kept from before. Invalid: a
+/// connector bound as another door (`telegram`), or one whose door is not
+/// open (its row says none): its own chat. A members read that fails loses
+/// no fire: read again, and run once; one chat's that keeps failing is
+/// passed over for the door. A restart runs none twice and finds the door
+/// again.
+#[tokio::test]
+async fn a_routine_with_no_chat_runs_in_its_simplex_doors_chat() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper", "maple"]).await;
+    let own = fake.chat_named("juniper-chat--h6j7", &["juniper"]);
+    let telegram = fake.connector("juniper-telegram", "juniper", Some("telegram"));
+    let shut = fake.connector("juniper-simplex-2", "juniper", None);
+    let door = fake.connector("juniper-simplex", "juniper", Some("simplex"));
+    // a chat of its SimpleX label from before (its computer's, unlinked), read first
+    let retained = fake.chat_named("juniper-simplex--a1a1", &["juniper"]);
+    let maples = fake.chat_named("maple-chat--m2n3", &["maple"]);
+    let maple_tg = fake.connector("maple-simplex", "maple", Some("telegram"));
+    let dir = support::dir("routine-door-home");
+    let config = || support::config(&fake.url(), &dir, support::settings());
+    fake.with(|w| {
+        for agent in ["juniper--k3x9", "maple--k3x9"] {
+            w.fragments.get_mut(agent).expect("its fragment").files.insert("agent.json".into(), bytes::Bytes::from(r#"{"tier":"cheap","home":"simplex"}"#));
+        }
+    });
+    let bridge = support::start(config(), support::script());
+    following(&fake, 4).await;
+    let home = |text: &str| json!({ "kind": "routine", "text": text });
+    let said = |w: &World, chat: &str| replies(w, chat).iter().filter_map(|r| r["text"].as_str().map(str::to_string)).collect::<Vec<_>>();
+    fake.with(|w| w.append("juniper--k3x9", "tasks", "npub1paul", home("call mom")));
+    fake.until(WAIT, "the routine in its SimpleX door's chat", |w| said(w, &door).len() == 1).await;
+    // its members unread at first: read again, and run once
+    fake.with(|w| {
+        w.fail_members = 2;
+        w.append("juniper--k3x9", "tasks", "npub1paul", home("check the shelf"));
+    });
+    fake.until(WAIT * 2, "the routine whose door was read again", |w| said(w, &door).len() == 2).await;
+    // the chat read before it failing each time: passed over, its door found
+    fake.with(|w| {
+        w.fail_members_of.insert(retained.clone(), 1000);
+        w.append("juniper--k3x9", "tasks", "npub1paul", home("take out the bins"));
+    });
+    fake.until(WAIT, "the routine past a chat whose members fail", |w| said(w, &door).len() == 3).await;
+    fake.with(|w| w.fail_members_of.clear());
+    // maple's only connector is a Telegram door: its own chat
+    fake.with(|w| w.append("maple--k3x9", "tasks", "npub1paul", home("water the plants")));
+    fake.until(WAIT, "maple's routine in its own chat", |w| said(w, &maples).len() == 1).await;
+    bridge.stop().await;
+    // a restart: the fires read again run nothing twice, and its door is found again
+    let bridge = support::start(config(), support::script());
+    following(&fake, 4).await;
+    fake.with(|w| w.append("juniper--k3x9", "tasks", "npub1paul", home("feed the cat")));
+    fake.until(WAIT, "the routine in its door's chat after a restart", |w| said(w, &door).len() == 4).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    bridge.stop().await;
+    fake.with(|w| {
+        assert_eq!(said(w, &door), ["echo: [your routine] call mom", "echo: [your routine] check the shelf", "echo: [your routine] take out the bins", "echo: [your routine] feed the cat"], "each once");
+        for chat in [&own, &telegram, &shut, &maple_tg, &retained] {
+            assert!(said(w, chat).is_empty(), "nothing in {chat}");
+        }
+        assert_eq!(said(w, &maples), ["echo: [your routine] water the plants"]);
     });
 }
 
@@ -1255,7 +1732,7 @@ async fn a_routine_waits_for_its_simplex_chat() {
     let dir = support::dir("routine-waits");
     // its link, bound, naming its SimpleX chat (no core runs here), whose making the platform refuses for now
     let l = link::Link { phase: link::Phase::Linked { contact: 3, name: "paul".into() }, ..Default::default() };
-    let saved = run::Saved { identity: "npub1juniper".into(), generation: 1, link: l, used: Default::default(), abandoned: Default::default(), receiving: Default::default(), sending: Default::default(), chat: Some(simplex.clone()) };
+    let saved = run::Saved { identity: "npub1juniper".into(), generation: 1, link: l, used: Default::default(), abandoned: Default::default(), receiving: Default::default(), sending: Default::default(), chat: Some(simplex.clone()), moved: None, carried: vec![] };
     run::store(&dir.join("simplex").join("juniper--k3x9"), &saved).expect("its link's file");
     fake.with(|w| {
         w.refuse_makes = true;
@@ -1693,6 +2170,9 @@ async fn said_and_ended(fake: &Fake, chat: &str, text: &str) -> String {
 
 /// Two turns, a save after the first, a crash after the second; then the
 /// save put back (or the state removed), a new life, and a third message.
+/// Its runtime forgot the chat (another life ran turn two, and turn one
+/// too when the state is gone): the third turn is told the chat, both
+/// sides, oldest first, with turn two's tool, from the records alone.
 async fn rollback_case(name: &str, lose_it_all: bool) {
     let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
     let chat = fake.chat("talk", &["juniper"]);
@@ -1700,13 +2180,13 @@ async fn rollback_case(name: &str, lose_it_all: bool) {
     let cfg = support::config(&fake.url(), &dir, support::settings());
     let runs = support::Runs::default();
 
-    let bridge = support::start_killable(cfg.clone(), support::counting(support::script(), &runs));
+    let bridge = support::start_killable(cfg.clone(), support::counting(support::script_remembering(&dir, PACE), &runs));
     following(&fake, 2).await;
     let t1 = said_and_ended(&fake, &chat, "one").await;
     // the save: /data as it is after turn one (its end was written to the
     // state before it was posted)
     let saved = support::save_state(&dir);
-    let t2 = said_and_ended(&fake, &chat, "two").await;
+    let t2 = said_and_ended(&fake, &chat, "two, with a tool").await;
     bridge.kill().await;
     fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
 
@@ -1716,7 +2196,7 @@ async fn rollback_case(name: &str, lose_it_all: bool) {
     } else {
         support::restore_state(&dir, &saved);
     }
-    let bridge = support::start_killable(cfg, support::counting(support::script(), &runs));
+    let bridge = support::start_killable(cfg, support::counting(support::script_remembering(&dir, PACE), &runs));
     let t3 = said_and_ended(&fake, &chat, "three").await;
     assert_eq!(runs.all(), vec![t1.clone(), t2.clone(), t3.clone()], "each turn ran once");
     fake.with(|w| {
@@ -1725,7 +2205,12 @@ async fn rollback_case(name: &str, lose_it_all: bool) {
             assert_eq!(ends.len(), 1, "{t}: one end");
             assert_eq!(ends[0]["outcome"], "idle", "{t}: its own life's end stands");
         }
-        assert_eq!(replies(w, &chat).len(), 3, "one reply each");
+        assert_eq!(replies(w, &chat).iter().filter(|r| r.get("interim").is_none()).count(), 3, "one answer each");
+        let told = replies(w, &chat).into_iter().find(|r| r["turn"] == t3.as_str()).and_then(|r| r["text"].as_str().map(str::to_string)).unwrap_or_default();
+        let note = told.strip_prefix("echo: [paul] three\n\n(told: ").and_then(|n| n.strip_suffix(')')).unwrap_or_else(|| panic!("{name}: three is told the chat: {told:?}"));
+        assert!(note.starts_with("Your memory of this chat is behind"), "{name}: {note}");
+        let chat_said = "\nYour owner: one\nYou: echo: [paul] one\nYour owner: two, with a tool\nYour tools: search two, with a tool (ok)\nYou: Let me look.\nYou: echo: [paul] two, with a tool";
+        assert!(note.ends_with(chat_said), "{name}: turn one's question and reply, then turn two's, its tool before its words: {note}");
     });
     bridge.stop().await;
 }
@@ -1742,6 +2227,256 @@ async fn a_rollback_runs_nothing_twice() {
 #[tokio::test]
 async fn a_lost_state_runs_nothing_twice() {
     rollback_case("lost-state", true).await;
+}
+
+/// The reply a turn was answered with (its first), or none.
+fn reply_text(w: &World, chat: &str, turn: &str) -> String {
+    replies(w, chat).into_iter().find(|r| r["turn"] == turn).and_then(|r| r["text"].as_str().map(str::to_string)).unwrap_or_default()
+}
+
+/// Whether `told` is `asked`'s echo told the chat, ending with `chat_said`.
+fn told_the_chat(told: &str, asked: &str, chat_said: &str) -> bool {
+    told.starts_with(&format!("echo: [paul] {asked}\n\n(told: Your memory of this chat is behind")) && told.ends_with(&format!("{chat_said})"))
+}
+
+/// Goal (FIN-543): a runtime's memory lost alone, the bridge's state kept
+/// (a Hermes profile gone, and its `state.db` with it), is noticed: the
+/// marker went with it (crate::seen), so the agent's next turn in a chat
+/// it took turns in is told the chat, and the turn after is told nothing.
+/// A chat it never took a turn in is told nothing; a memory lost after a
+/// `/new` it ran has nothing since to be told; nothing runs twice. Before
+/// the marker, only a bridge state gone back beside the memory noticed
+/// (its claims answered 409), and this turn was told nothing.
+#[tokio::test]
+async fn a_memory_lost_alone_is_told_the_chat() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let chat = fake.chat("talk", &["juniper"]);
+    let quiet = fake.chat("quiet", &["juniper"]);
+    let dir = support::dir("memory-lost");
+    let cfg = support::config(&fake.url(), &dir, support::settings());
+    // its menu its own (`/new`), so no counting wrapper: each turn's
+    // records say it ran once
+    let start = |cfg: &fragment_bridge::driver::Config| support::start_killable(cfg.clone(), support::script_remembering(&dir, PACE));
+    let lose = |bridge: support::Running| async {
+        bridge.kill().await;
+        fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+        support::lose_memory(&dir);
+    };
+
+    let bridge = start(&cfg);
+    following(&fake, 3).await;
+    let t1 = said_and_ended(&fake, &chat, "one").await;
+    let t2 = said_and_ended(&fake, &chat, "two").await;
+    lose(bridge).await;
+    let bridge = start(&cfg);
+    following(&fake, 3).await;
+    let t3 = said_and_ended(&fake, &chat, "three").await;
+    let t4 = said_and_ended(&fake, &chat, "four").await;
+    let q = said_and_ended(&fake, &quiet, "first here").await;
+    // a `/new` it ran, then its memory lost again: nothing since to tell
+    let new = fake.say(&chat, &person("paul"), json!({ "kind": "command", "command": "new" }));
+    let new = turn_of("juniper", &chat, seq(&new));
+    fake.until(WAIT, "the /new's end", |w| !ends_of(w, &chat, &new).is_empty()).await;
+    lose(bridge).await;
+    let bridge = start(&cfg);
+    following(&fake, 3).await;
+    let t5 = said_and_ended(&fake, &chat, "five").await;
+    fake.with(|w| {
+        for (c, t) in [(&chat, &t1), (&chat, &t2), (&chat, &t3), (&chat, &t4), (&quiet, &q), (&chat, &new), (&chat, &t5)] {
+            let starts = w.bodies(c, "work", "turn.start").into_iter().filter(|s| s["turn"] == t.as_str()).count();
+            assert_eq!((starts, ends_of(w, c, t).len()), (1, 1), "{t}: ran once");
+        }
+        let told = reply_text(w, &chat, &t3);
+        assert!(told_the_chat(&told, "three", "\nYour owner: one\nYou: echo: [paul] one\nYour owner: two\nYou: echo: [paul] two"), "{told}");
+        assert_eq!(reply_text(w, &chat, &t4), "echo: [paul] four", "told once");
+        assert_eq!(reply_text(w, &quiet, &q), "echo: [paul] first here", "a chat it never took a turn in");
+        assert_eq!(reply_text(w, &chat, &t5), "echo: [paul] five", "nothing since its /new");
+    });
+    bridge.stop().await;
+}
+
+/// What the scripted runtime's memory's marker names in `chat` (the
+/// bridge's seen.rs), if anything.
+fn marker(dir: &std::path::Path, chat: &str) -> Option<String> {
+    std::fs::read_to_string(dir.join("memory/juniper--k3x9/fragment-seen").join(chat)).ok()
+}
+
+/// Goal (M17; Codex on #1358): a runtime behind whose recap did not read
+/// (the chat answered too slowly) keeps its marker, so the turn after is
+/// told the chat once the chat answers; one told moves it.
+#[tokio::test]
+async fn a_recap_that_did_not_read_is_told_at_the_next_turn() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let chat = fake.chat("talk", &["juniper"]);
+    let dir = support::dir("recap-unread");
+    let cfg = support::config(&fake.url(), &dir, support::settings());
+    let bridge = support::start_killable(cfg.clone(), support::script_remembering(&dir, PACE));
+    following(&fake, 2).await;
+    let one = said_and_ended(&fake, &chat, "one").await;
+    assert_eq!(marker(&dir, &chat).as_deref(), Some(one.as_str()), "handed: the marker names it");
+    bridge.kill().await;
+    fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+    support::lose_memory(&dir);
+    let bridge = support::start_killable(cfg, support::script_remembering(&dir, PACE));
+    following(&fake, 2).await;
+    // the recap's pages answer past the note's time
+    fake.with(|w| w.recap_page_delay_ms = fragment_bridge::limits::NOTE_READ_MS_MAX + 1_000);
+    let two = said_and_ended(&fake, &chat, "two").await;
+    assert_eq!(marker(&dir, &chat), None, "not told: its marker stays as it was");
+    fake.with(|w| w.recap_page_delay_ms = 0);
+    let three = said_and_ended(&fake, &chat, "three").await;
+    fake.with(|w| {
+        assert_eq!(reply_text(w, &chat, &two), "echo: [paul] two", "the recap did not read in time");
+        let told = reply_text(w, &chat, &three);
+        assert!(told_the_chat(&told, "three", "\nYour owner: one\nYou: echo: [paul] one\nYour owner: two\nYou: echo: [paul] two"), "{told}");
+    });
+    assert_eq!(marker(&dir, &chat).as_deref(), Some(three.as_str()), "told: the marker moves");
+    bridge.stop().await;
+}
+
+/// Goal (M17; Alex's bot on #1358): a turn that was to tell a runtime
+/// behind the chat, ended by its runtime without taking it, keeps the
+/// marker, so the next turn it takes is told the chat; one ended untaken
+/// while its memory was current moves it (the turn never reached it).
+#[tokio::test]
+async fn a_recap_its_runtime_never_took_is_told_again() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let chat = fake.chat("talk", &["juniper"]);
+    let dir = support::dir("recap-untaken");
+    let cfg = support::config(&fake.url(), &dir, support::settings());
+    let start = |cfg: &fragment_bridge::driver::Config| support::start_killable(cfg.clone(), support::refusing(support::script_remembering(&dir, PACE)));
+    let bridge = start(&cfg);
+    following(&fake, 2).await;
+    let one = said_and_ended(&fake, &chat, "remember the codeword zebra").await;
+    let refused = said_and_ended(&fake, &chat, "refuse this one").await;
+    assert_eq!(marker(&dir, &chat).as_deref(), Some(refused.as_str()), "untaken, its memory current: it never reached it");
+    bridge.kill().await;
+    fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+    support::lose_memory(&dir);
+    let bridge = start(&cfg);
+    following(&fake, 2).await;
+    let untaken = said_and_ended(&fake, &chat, "refuse again").await;
+    assert_eq!(marker(&dir, &chat), None, "the recap was never heard: no marker");
+    let asked = said_and_ended(&fake, &chat, "what was the codeword?").await;
+    fake.with(|w| {
+        assert!(ends_of(w, &chat, &untaken)[0]["outcome"] == "error", "it ended untaken");
+        let told = reply_text(w, &chat, &asked);
+        assert!(told_the_chat(&told, "what was the codeword?", "\nYour owner: refuse again"), "{told}");
+        assert!(told.contains("\nYour owner: remember the codeword zebra\nYou: echo: [paul] remember the codeword zebra\n"), "{told}");
+    });
+    assert_eq!(marker(&dir, &chat).as_deref(), Some(asked.as_str()));
+    let _ = one;
+    bridge.stop().await;
+}
+
+/// Goal (M17; Codex on #1358, round 2): a runtime whose journal reads
+/// back too far to say whether it is behind (another agent's records fill
+/// `work`) keeps its marker, so the turn after, nearer, is told the chat.
+#[tokio::test]
+async fn a_marker_stays_when_the_journal_cannot_say() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let chat = fake.chat("talk", &["juniper"]);
+    let dir = support::dir("marker-unknown");
+    let cfg = support::config(&fake.url(), &dir, support::settings());
+    let bridge = support::start_killable(cfg.clone(), support::script_remembering(&dir, PACE));
+    following(&fake, 2).await;
+    let one = said_and_ended(&fake, &chat, "one").await;
+    bridge.kill().await;
+    fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+    support::lose_memory(&dir);
+    // more of another's records on `work` than a note reads back
+    fake.with(|w| {
+        for i in 0..fragment_bridge::limits::NOTE_SCAN_RECORDS_MAX + 50 {
+            w.append(&chat, "work", "npub1rowan", json!({ "kind": "rowan.busy", "n": i }));
+        }
+    });
+    let bridge = support::start_killable(cfg, support::script_remembering(&dir, PACE));
+    following(&fake, 2).await;
+    let two = said_and_ended(&fake, &chat, "two").await;
+    assert_eq!(marker(&dir, &chat), None, "it could not say: its marker stays");
+    let three = said_and_ended(&fake, &chat, "three").await;
+    fake.with(|w| {
+        assert_eq!(reply_text(w, &chat, &two), "echo: [paul] two");
+        let told = reply_text(w, &chat, &three);
+        assert!(told_the_chat(&told, "three", "\nYour owner: two\nYou: echo: [paul] two"), "{told}");
+    });
+    assert_eq!(marker(&dir, &chat).as_deref(), Some(three.as_str()));
+    let _ = one;
+    bridge.stop().await;
+}
+
+/// Goal (M17; Codex on #1358): a turn handed while the computer is held
+/// (claimed as the hold came) moves its runtime's marker only once the hold
+/// is gone, so a save never holds a marker newer than the runtime's own
+/// copies, which the hold took first (docs/computers.md, "The hold").
+#[tokio::test]
+async fn a_marker_waits_for_the_hold_to_go() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let chat = fake.chat("talk", &["juniper"]);
+    let dir = support::dir("marker-held");
+    let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script_remembering(&dir, PACE));
+    following(&fake, 2).await;
+    let one = said_and_ended(&fake, &chat, "one").await;
+    assert_eq!(marker(&dir, &chat).as_deref(), Some(one.as_str()));
+    // a claim in flight as the hold comes: the turn is handed under it
+    fake.with(|w| w.work_post_delay_ms = 1_500);
+    let route = format!("POST /api/f/{chat}/channels/work");
+    let posts = fake.with(|w| w.calls.iter().filter(|c| **c == route).count());
+    let two = fake.say(&chat, &person("paul"), json!({ "text": "two" }));
+    let two = turn_of("juniper", &chat, seq(&two));
+    fake.until(WAIT, "its claim's post, in flight", |w| w.calls.iter().filter(|c| **c == route).count() > posts).await;
+    support::hold(&dir);
+    fake.with(|w| w.work_post_delay_ms = 0);
+    fake.until(WAIT, "the turn handed under the hold, ended", |w| !ends_of(w, &chat, &two).is_empty()).await;
+    support::until(WAIT, "its answer to the hold", || support::held(&dir)).await;
+    assert_eq!(marker(&dir, &chat).as_deref(), Some(one.as_str()), "held: the marker waits");
+    support::unhold(&dir);
+    support::until(WAIT, "the marker, once the hold is gone", || marker(&dir, &chat).as_deref() == Some(two.as_str())).await;
+    bridge.stop().await;
+}
+
+/// Goal (FIN-530): a computer that lost its `/data` reads its chats again,
+/// and each chat the agent took turns in is told the chat at its next turn
+/// there, even one no one wrote in before the computer slept: its marker
+/// is on the disk (none there), not in the life that read the chat. Before
+/// the marker, which chats were owed it lived in that life alone, and a
+/// sleep lost it.
+#[tokio::test]
+async fn a_chat_read_again_is_told_after_a_sleep() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let talk = fake.chat("talk", &["juniper"]);
+    let other = fake.chat("other", &["juniper"]);
+    let dir = support::dir("read-again-sleep");
+    let cfg = support::config(&fake.url(), &dir, support::settings());
+    let runs = support::Runs::default();
+    let start = |cfg: &fragment_bridge::driver::Config| support::start_killable(cfg.clone(), support::counting(support::script_remembering(&dir, PACE), &runs));
+
+    let bridge = start(&cfg);
+    following(&fake, 3).await;
+    let a1 = said_and_ended(&fake, &talk, "one in talk").await;
+    let b1 = said_and_ended(&fake, &other, "one in other").await;
+    bridge.kill().await;
+    fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+    // a new computer: no state, no memory; it reads both chats again
+    support::lose_state(&dir);
+    let bridge = start(&cfg);
+    following(&fake, 3).await;
+    let a2 = said_and_ended(&fake, &talk, "two in talk").await;
+    // it sleeps before anyone writes in the other chat
+    bridge.stop().await;
+    let bridge = start(&cfg);
+    following(&fake, 3).await;
+    let b2 = said_and_ended(&fake, &other, "two in other").await;
+    let a3 = said_and_ended(&fake, &talk, "three in talk").await;
+    assert_eq!(runs.all(), vec![a1, b1, a2.clone(), b2.clone(), a3.clone()], "each turn ran once");
+    fake.with(|w| {
+        let told = reply_text(w, &talk, &a2);
+        assert!(told_the_chat(&told, "two in talk", "\nYour owner: one in talk\nYou: echo: [paul] one in talk"), "{told}");
+        let told = reply_text(w, &other, &b2);
+        assert!(told_the_chat(&told, "two in other", "\nYour owner: one in other\nYou: echo: [paul] one in other"), "a sleep later: {told}");
+        assert_eq!(reply_text(w, &talk, &a3), "echo: [paul] three in talk", "told once");
+    });
+    bridge.stop().await;
 }
 
 /// Goal : a turn a crash cut short ends once, as an error, and is
@@ -1805,9 +2540,10 @@ async fn a_turn_cut_by_a_crash_ends_once_whatever_state_wakes() {
 /// asked, and the step it had recorded; the turn after that is told nothing.
 /// The cut's note is the same whether the next life wakes with the state
 /// the crash left (the turn running), one from before the cut turn, or
-/// none; with none, the turn it ran before the cut is in no state either,
-/// and is told after it, as forgotten (never the cut turn twice). The
-/// scripted agent echoes what it is told, so the stub's lanes see it.
+/// none; with a save from before it, or none, its runtime's memory went
+/// back too (crate::seen), and the chat before the cut turn is told after
+/// it (never the cut turn twice). The scripted agent echoes what it is
+/// told, so the stub's lanes see it.
 #[tokio::test]
 async fn the_turn_after_a_cut_one_is_told_what_was_cut() {
     let mut told: Vec<String> = Vec::new();
@@ -1819,7 +2555,7 @@ async fn the_turn_after_a_cut_one_is_told_what_was_cut() {
         let runs = support::Runs::default();
         let pace = Duration::from_millis(100);
 
-        let bridge = support::start_killable(cfg.clone(), support::counting(support::script_paced(pace), &runs));
+        let bridge = support::start_killable(cfg.clone(), support::counting(support::script_remembering(&dir, pace), &runs));
         following(&fake, 2).await;
         let one = said_and_ended(&fake, &chat, "one").await;
         let before = support::save_state(&dir);
@@ -1834,7 +2570,7 @@ async fn the_turn_after_a_cut_one_is_told_what_was_cut() {
             _ => support::lose_state(&dir),
         }
 
-        let bridge = support::start_killable(cfg, support::counting(support::script_paced(pace), &runs));
+        let bridge = support::start_killable(cfg, support::counting(support::script_remembering(&dir, pace), &runs));
         // phase 4: the cut turn's continuation is the turn after it
         let cont = records::continuation_id(&cut);
         fake.until(WAIT, "its continuation's end", |w| !ends_of(w, &chat, &cont).is_empty()).await;
@@ -1853,12 +2589,13 @@ async fn the_turn_after_a_cut_one_is_told_what_was_cut() {
             assert_eq!(text(&after), "echo: [paul] and after", "{wakes}: said once");
             note
         });
-        // what a lost state forgot follows the cut's note: "one", ran by the
-        // life the crash ended, which no state woke with
+        // a runtime's memory that went back with the save, or was lost: the
+        // chat before the cut turn's request follows the cut's note ("one"),
+        // never that request again
         let (cut_note, forgot) = note.split_once("\n\nYour memory of this chat is behind").map_or((note.clone(), None), |(c, f)| (c.to_string(), Some(f.to_string())));
         match wakes {
-            "none" => assert!(forgot.as_deref().is_some_and(|f| f.contains("You were asked: “one”") && !f.contains("a slow tool please")), "{wakes}: {note}"),
-            _ => assert_eq!(forgot, None, "{wakes}: the state remembered the rest: {note}"),
+            "none" | "before" => assert!(forgot.as_deref().is_some_and(|f| f.ends_with("\nYour owner: one\nYou: echo: [paul] one") && !f.contains("a slow tool please")), "{wakes}: {note}"),
+            _ => assert_eq!(forgot, None, "{wakes}: its memory holds the rest: {note}"),
         }
         told.push(cut_note);
         bridge.stop().await;
@@ -1953,8 +2690,8 @@ async fn an_end_a_crash_kept_from_the_platform_is_posted_by_the_next_life() {
 /// Goal : a message said while the computer was down is answered once
 /// by the next life, even one that wakes with an older save, and the turn
 /// that save does not know is not run again for it. That turn is in no
-/// memory of the runtime's: the answer is told what it was (forgotten,
-/// docs/bridge.md "What a rollback forgot"), once.
+/// memory of the runtime's: the answer is told the chat (docs/bridge.md,
+/// "What a runtime forgot"), once.
 #[tokio::test]
 async fn said_while_it_was_down_is_answered_once_after_a_rollback() {
     let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
@@ -1963,7 +2700,7 @@ async fn said_while_it_was_down_is_answered_once_after_a_rollback() {
     let cfg = support::config(&fake.url(), &dir, support::settings());
     let runs = support::Runs::default();
 
-    let bridge = support::start_killable(cfg.clone(), support::counting(support::script(), &runs));
+    let bridge = support::start_killable(cfg.clone(), support::counting(support::script_remembering(&dir, PACE), &runs));
     following(&fake, 2).await;
     let t1 = said_and_ended(&fake, &chat, "one").await;
     let saved = support::save_state(&dir);
@@ -1975,13 +2712,13 @@ async fn said_while_it_was_down_is_answered_once_after_a_rollback() {
     let three = fake.say(&chat, &person("paul"), json!({ "text": "three" }));
     let t3 = turn_of("juniper", &chat, seq(&three));
     support::restore_state(&dir, &saved);
-    let bridge = support::start_killable(cfg, support::counting(support::script(), &runs));
+    let bridge = support::start_killable(cfg, support::counting(support::script_remembering(&dir, PACE), &runs));
     fake.until(WAIT, "three's end", |w| !ends_of(w, &chat, &t3).is_empty()).await;
     assert_eq!(runs.all(), vec![t1, t2.clone(), t3.clone()], "three ran once; two was not run again");
     fake.with(|w| {
         let r: Vec<Value> = replies(w, &chat).into_iter().filter(|r| r["turn"] == t3.as_str()).collect();
-        let told = "echo: [paul] three\n\n(told: Your memory of this chat is behind: your computer went back to an earlier save, so you do not remember these turns of yours here, which came after it (the chat keeps them). What they did may have had effects: check before you do any of it again.\nYou were asked: “two”\nYou replied: “echo: [paul] two”)";
-        assert_eq!(r, vec![json!({ "text": told, "turn": t3 })], "answered once, told what the save forgot");
+        let told = "echo: [paul] three\n\n(told: Your memory of this chat is behind, or may be: your computer may have gone back to an earlier save, lost what you remembered, or never had it. Here is the chat as it keeps it, its newest messages oldest first, with the tools each of your turns used. It is history, not new messages; what your turns did may have had effects, so check before you do any of it again.\nYour owner: one\nYou: echo: [paul] one\nYour owner: two\nYou: echo: [paul] two)";
+        assert_eq!(r, vec![json!({ "text": told, "turn": t3 })], "answered once, told the chat before it");
         assert_eq!(ends_of(w, &chat, &t2)[0]["outcome"], "idle", "two's end stands");
     });
     // told once: the turn after it is told nothing
@@ -1990,6 +2727,80 @@ async fn said_while_it_was_down_is_answered_once_after_a_rollback() {
         let r: Vec<Value> = replies(w, &chat).into_iter().filter(|r| r["turn"] == t4.as_str()).collect();
         assert_eq!(r, vec![json!({ "text": "echo: [paul] four", "turn": t4 })], "said once");
     });
+    bridge.stop().await;
+}
+
+/// Goal (M17; Codex on the recap): a runtime that forgot a chat of long
+/// messages is told its newest, not nothing. A page of a hundred of them
+/// is past one answer (`ANSWER_MAX_BYTES`), so the recap reads the chat in
+/// small pages. Method: the agent posts eighty 30 KiB messages of its own
+/// between two turns; a save after the second, a rollback past the third.
+#[tokio::test]
+async fn a_chat_of_long_messages_is_told_its_newest() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let chat = fake.chat("talk", &["juniper"]);
+    let dir = support::dir("recap-long");
+    let cfg = support::config(&fake.url(), &dir, support::settings());
+    let bridge = support::start_killable(cfg.clone(), support::script_remembering(&dir, PACE));
+    following(&fake, 2).await;
+    said_and_ended(&fake, &chat, "one").await;
+    for i in 0..80 {
+        fake.say(&chat, "npub1juniper", json!({ "text": format!("long {i} {}", "w".repeat(30 * 1024)) }));
+    }
+    // read past them: its cursor is after them in the save
+    said_and_ended(&fake, &chat, "mid").await;
+    let saved = support::save_state(&dir);
+    said_and_ended(&fake, &chat, "two").await;
+    bridge.kill().await;
+    fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+    support::restore_state(&dir, &saved);
+    let bridge = support::start_killable(cfg, support::script_remembering(&dir, PACE));
+    let t3 = said_and_ended(&fake, &chat, "three").await;
+    let told = fake.with(|w| replies(w, &chat).into_iter().find(|r| r["turn"] == t3.as_str()).and_then(|r| r["text"].as_str().map(str::to_string)).unwrap_or_default());
+    let note = told.strip_prefix("echo: [paul] three\n\n(told: ").and_then(|n| n.strip_suffix(')')).unwrap_or_else(|| panic!("three is told the chat: {:?}", &told[..told.len().min(300)]));
+    assert!(note.starts_with("Your memory of this chat is behind") && note.contains("\nEarlier messages are on the chat's record: `fragment channel talk--k3x9 chat`.\n"), "{}", &note[..note.len().min(600)]);
+    assert!(note.contains("\nYou: long 79 www") && note.ends_with("\nYour owner: mid\nYou: echo: [paul] mid\nYour owner: two\nYou: echo: [paul] two"), "the newest, long ones cut: {}", &note[note.len().saturating_sub(600)..]);
+    assert!(note.len() <= fragment_bridge::limits::HISTORY_NOTE_MAX_BYTES, "{}", note.len());
+    bridge.stop().await;
+}
+
+/// Goal (M17; Codex on the recap, both rounds): names that answer too
+/// slowly cost a recap its names, never the recap, even when its read of
+/// the chat took most of the note's time. In a chat with another person,
+/// the recap is told with what they said as `Someone`'s when the chat's
+/// names (`__people`) answer past the note's whole time
+/// (`NOTE_READ_MS_MAX`), its chat read answering past the names' own
+/// bound short of it. Method: a loss of the state, the names and the
+/// recap's pages slowed once the new life has read the chat's members (its
+/// view is fresh for `VIEW_TTL_MS`).
+#[tokio::test]
+async fn a_recap_is_told_when_names_answer_slowly() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let chat = fake.chat("talk", &["juniper"]);
+    fake.add_member(&chat, &person("skyler"), "editor");
+    let dir = support::dir("recap-names");
+    let cfg = support::config(&fake.url(), &dir, support::settings());
+    let bridge = support::start_killable(cfg.clone(), support::script_remembering(&dir, PACE));
+    following(&fake, 2).await;
+    said_and_ended(&fake, &chat, "one").await;
+    let said = fake.say(&chat, &person("skyler"), json!({ "text": "skyler here" }));
+    let t2 = turn_of("juniper", &chat, seq(&said));
+    fake.until(WAIT, "skyler's turn's end", |w| !ends_of(w, &chat, &t2).is_empty()).await;
+    bridge.kill().await;
+    fake.until(WAIT, "its sockets closed", |w| w.live_sockets() == 0).await;
+    support::lose_state(&dir);
+    let posted = fake.with(|w| work_posts(w, &chat));
+    let bridge = support::start_killable(cfg, support::script_remembering(&dir, PACE));
+    // the new life has read both turns again (each claim and lost end a 409)
+    fake.until(WAIT, "both turns read again", |w| work_posts(w, &chat) >= posted + 4).await;
+    let note_ms = fragment_bridge::limits::NOTE_READ_MS_MAX;
+    fake.with(|w| {
+        w.people_delay_ms = note_ms + 2_000;
+        w.recap_page_delay_ms = note_ms - fragment_bridge::limits::NAMES_READ_MS_MAX + 300;
+    });
+    let t3 = said_and_ended(&fake, &chat, "three").await;
+    let told = fake.with(|w| replies(w, &chat).into_iter().find(|r| r["turn"] == t3.as_str()).and_then(|r| r["text"].as_str().map(str::to_string)).unwrap_or_default());
+    assert!(told.contains("\n\n(told: Your memory of this chat is behind") && told.contains("\nYour owner: one\nYou: echo: [paul] one\nSomeone: skyler here\nYou: echo: [skyler] skyler here"), "{told}");
     bridge.stop().await;
 }
 
@@ -2116,6 +2927,52 @@ async fn it_answers_the_hold_once_no_claim_is_in_flight() {
     fake.until(WAIT, "the claimed turn's end", |w| !ends_of(w, &chat, &t).is_empty()).await;
     assert_eq!(runs.all(), vec![t], "the turn claimed before the hold ran, once");
     support::unhold(&dir);
+    bridge.stop().await;
+}
+
+/// Goal (F14): a running bridge writes what each step changed, appended to
+/// its log, never its whole state, until a hold: then the state is written
+/// whole into the snapshot before the hold is answered, and so is each
+/// write while held, so the save holds the state whole in `state.json`,
+/// which an older bridge, rolled back to, reads. A restart reads it all
+/// back.
+#[tokio::test]
+async fn it_writes_what_changed_and_is_whole_when_held() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let chat = fake.chat("talk", &["juniper"]);
+    let dir = support::dir("writes-what-changed");
+    let state = dir.join("bridge");
+    let cfg = support::config(&fake.url(), &dir, support::settings());
+    let runs = support::Runs::default();
+    let bridge = support::start(cfg.clone(), support::counting(support::script(), &runs));
+    following(&fake, 2).await;
+    let snapshot = std::fs::read(state.join("state.json")).expect("written whole as it started");
+    let t1 = said_and_ended(&fake, &chat, "one").await;
+    let t2 = said_and_ended(&fake, &chat, "two").await;
+    let (steps, log_bytes) = support::logged(&state);
+    eprintln!("two turns: {steps} steps logged, {log_bytes} bytes; the snapshot {} bytes", snapshot.len());
+    assert!(steps >= 4, "each turn's steps appended: {steps}");
+    assert_eq!(std::fs::read(state.join("state.json")).expect("a snapshot"), snapshot, "and never the whole state");
+    // held: the state goes whole into the snapshot before the answer
+    let snapshot_alone = || -> fragment_bridge::engine::State { serde_json::from_slice(&std::fs::read(state.join("state.json")).expect("a snapshot")).expect("a state") };
+    support::hold(&dir);
+    support::until(WAIT, "its answer to the hold", || support::held(&dir)).await;
+    assert_eq!(snapshot_alone(), fragment_bridge::store::load(&state).expect("reads"), "held, the snapshot alone is the state");
+    assert!(snapshot_alone().cursors.values().any(|c| *c >= 2), "and holds both turns' reading");
+    // a message while held: recorded whole in the snapshot
+    let three = fake.say(&chat, &person("paul"), json!({ "text": "three" }));
+    let t3 = turn_of("juniper", &chat, seq(&three));
+    support::until(WAIT, "three read while held", || std::fs::read_to_string(state.join("state.json")).is_ok_and(|s| s.contains(&t3))).await;
+    assert_eq!(snapshot_alone(), fragment_bridge::store::load(&state).expect("reads"), "every write while held is whole");
+    support::unhold(&dir);
+    fake.until(WAIT, "three's end once the hold goes", |w| !ends_of(w, &chat, &t3).is_empty()).await;
+    assert!(support::logged(&state).0 > 0, "the hold gone, its steps appended again");
+    bridge.stop().await;
+    // a restart reads it back: nothing runs again
+    let bridge = support::start(cfg, support::counting(support::script(), &runs));
+    following(&fake, 2).await;
+    let t4 = said_and_ended(&fake, &chat, "four").await;
+    assert_eq!(runs.all(), vec![t1, t2, t3, t4], "each turn ran once, across the restart");
     bridge.stop().await;
 }
 
@@ -2417,4 +3274,129 @@ async fn a_late_card_with_unavailable_history_runs_nothing() {
         });
         bridge.stop().await;
     }
+}
+
+/// Goal (security, Alex on #1494: quotes fail closed): a quote is told
+/// only in the room its words were said in, by what the quoted record
+/// itself says: the agent's reply names its turn's room (`room`), a door's
+/// message its `room`. So a reply said in Boss's DM is never quoted to the
+/// chat's own conversation nor to #public, even with its door unlinked and
+/// every read of the chat's journal failing (nothing else is read to
+/// tell); in the DM it is, as its own words.
+#[tokio::test]
+async fn a_quote_is_told_only_in_the_room_its_words_were_said_in() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let door = fake.connector("slackq", "juniper", Some("slack"));
+    let reply_for = |w: &World, said: &Value| {
+        let t = turn_of("juniper", &door, seq(said));
+        w.bodies(&door, "chat", "reply").into_iter().find(|r| r["turn"] == t)
+    };
+    let heard = |text: &str, from: &str, room: &str, reply_to: Option<u64>| {
+        let mut b = json!({ "text": text, "to": ["npub1juniper"], "heard": { "via": "slack", "from": from, "name": from }, "room": { "id": room, "name": room } });
+        if let Some(q) = reply_to {
+            b["reply_to"] = json!(q);
+        }
+        b
+    };
+    let dir = support::dir("room-quotes");
+    let bridge = support::start(support::config(&fake.url(), &dir, support::settings()), support::script());
+    following(&fake, 2).await;
+
+    let dm = fake.say_as_door(&door, "npub1slackq", heard("secret salary 999k", "Boss", "D0001", None));
+    fake.until(WAIT, "the DM's reply", |w| reply_for(w, &dm).is_some()).await;
+    let dm_reply = fake.with(|w| {
+        let reply = reply_for(w, &dm).expect("its reply");
+        assert_eq!(reply["room"], "D0001", "a reply names its room");
+        let t = turn_of("juniper", &door, seq(&dm));
+        w.records(&door, "chat").into_iter().find(|r| r["body"]["turn"] == t).map(|r| r["seq"].as_u64().expect("a seq")).expect("its seq")
+    });
+
+    // its door unlinked, and every read of the journal failing
+    fake.with(|w| {
+        w.fragments.get_mut(&door).expect("the chat").members.iter_mut().find(|m| m.principal == "npub1juniper").expect("its row").door = None;
+        w.fail_history_reads = 1_000;
+    });
+    let root = fake.say(&door, &person("paul"), json!({ "text": "root check", "to": ["npub1juniper"], "reply_to": dm_reply }));
+    fake.until(WAIT, "the chat's reply", |w| reply_for(w, &root).is_some()).await;
+    fake.with(|w| {
+        let text = reply_for(w, &root).expect("its reply")["text"].as_str().expect("words").to_string();
+        assert!(text.starts_with("echo: ") && !text.contains("999k") && !text.contains("quoting"), "the DM's reply is never the chat's quote: {text}");
+    });
+
+    // bound again: #public is told nothing of it, the DM is
+    fake.with(|w| {
+        w.fragments.get_mut(&door).expect("the chat").members.iter_mut().find(|m| m.principal == "npub1juniper").expect("its row").door = Some("slack".into());
+        w.fail_history_reads = 0;
+    });
+    let public = fake.say_as_door(&door, "npub1slackq", heard("status?", "Maple", "C0123", Some(dm_reply)));
+    fake.until(WAIT, "#public's reply", |w| reply_for(w, &public).is_some()).await;
+    let same = fake.say_as_door(&door, "npub1slackq", heard("and?", "Boss", "D0001", Some(dm_reply)));
+    fake.until(WAIT, "the DM's next reply", |w| reply_for(w, &same).is_some()).await;
+    fake.with(|w| {
+        let public = reply_for(w, &public).expect("its reply")["text"].as_str().expect("words").to_string();
+        assert!(!public.contains("999k") && !public.contains("quoting"), "another room's words: {public}");
+        let same = reply_for(w, &same).expect("its reply")["text"].as_str().expect("words").to_string();
+        assert!(same.contains("(quoting itself: echo:") && same.contains("secret salary 999k"), "its own room's: {same}");
+    });
+    bridge.stop().await;
+}
+
+/// Goal (restart): a turn in a room never marks the chat's own
+/// conversation current. Its runtime's memory lost, a room's message first
+/// leaves the owner's next message still told what it missed, and the
+/// room is told none of it.
+#[tokio::test]
+async fn a_room_turn_never_spares_the_chats_own_conversation_its_recap() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let chat = fake.connector("slack", "juniper", Some("slack"));
+    let dir = support::dir("room-marker");
+    let cfg = support::config(&fake.url(), &dir, support::settings());
+    let bridge = support::start_killable(cfg.clone(), support::script_remembering(&dir, PACE));
+    following(&fake, 2).await;
+    let owner = said_and_ended(&fake, &chat, "remember the private codeword zebra").await;
+    assert_eq!(marker(&dir, &chat).as_deref(), Some(owner.as_str()));
+    bridge.kill().await;
+    fake.until(WAIT, "the old sockets closed", |w| w.live_sockets() == 0).await;
+    support::lose_memory(&dir);
+    let bridge = support::start_killable(cfg, support::script_remembering(&dir, PACE));
+    following(&fake, 2).await;
+    let heard = fake.say_as_door(&chat, "npub1slack", json!({
+        "text": "slack says hi", "to": ["npub1juniper"],
+        "heard": { "via": "slack", "from": "U123", "name": "Maple" }, "room": { "id": "C0001", "name": "#public" }
+    }));
+    let room = turn_of("juniper", &chat, seq(&heard));
+    fake.until(WAIT, "the room turn's end", |w| !ends_of(w, &chat, &room).is_empty()).await;
+    let ask = said_and_ended(&fake, &chat, "what was the codeword?").await;
+    fake.with(|w| {
+        assert!(!reply_text(w, &chat, &room).contains("zebra"), "the room is told none of the chat's own");
+        let reply = reply_text(w, &chat, &ask);
+        assert!(reply.contains("remember the private codeword zebra"), "the chat's own conversation is told what it missed (marker {:?}): {reply}", marker(&dir, &chat));
+    });
+    bridge.stop().await;
+}
+
+/// Goal (security): a room's turn is no turn the chat's own conversation
+/// missed. Its memory whole, the owner's next message after a Slack DM's
+/// turn is told no recap, and none of the DM's words.
+#[tokio::test]
+async fn a_rooms_turn_is_never_the_chats_own_conversation_behind() {
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let chat = fake.connector("slack", "juniper", Some("slack"));
+    let dir = support::dir("room-not-behind");
+    let cfg = support::config(&fake.url(), &dir, support::settings());
+    let bridge = support::start_killable(cfg, support::script_remembering(&dir, PACE));
+    following(&fake, 2).await;
+    said_and_ended(&fake, &chat, "hello there").await;
+    let heard = fake.say_as_door(&chat, "npub1slack", json!({
+        "text": "my salary is 999k", "to": ["npub1juniper"],
+        "heard": { "via": "slack", "from": "U123", "name": "Maple" }, "room": { "id": "D0001", "name": "DM" }
+    }));
+    let dm = turn_of("juniper", &chat, seq(&heard));
+    fake.until(WAIT, "the DM turn's end", |w| !ends_of(w, &chat, &dm).is_empty()).await;
+    let ask = said_and_ended(&fake, &chat, "anything new?").await;
+    fake.with(|w| {
+        let reply = reply_text(w, &chat, &ask);
+        assert!(!reply.contains("999k") && !reply.contains("memory of this chat is behind"), "a room's turn reached the chat's own conversation: {reply:?}");
+    });
+    bridge.stop().await;
 }

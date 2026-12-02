@@ -24,6 +24,7 @@
 //! tries in all (`fragment_core::backoff::claim_retry_ms`). Past them it
 //! waits on its person's next sign-in, which tries it afresh.
 
+use fragment_core::permit::{self, Reserved, Sharer};
 use fragment_core::{backoff, levers, mail};
 use fragment_proto::{limits, ErrorCode, Identity, IdentityKind, Reason, Role};
 use futures_util::future::join_all;
@@ -80,7 +81,9 @@ impl Call for NoticesOf {
 
 /// `POST /invites/answer`: the asker's yes (`yes`) or no to `fragment`'s
 /// invite waiting on an email of theirs. Answers the role they hold there
-/// after a yes, none after a no; 404 when none waits (taken back,
+/// after a yes, none after a no, and the name's life as it read it before
+/// the fragment claimed it (`life`, which a member's mint after a yes
+/// names: calls.rs `Mint::life`); 404 when none waits (taken back,
 /// answered, run out). One call for both: the cell's Wasm carries one
 /// round trip, not two.
 #[derive(Serialize, Deserialize)]
@@ -91,9 +94,16 @@ pub(crate) struct AnswerInvite {
     pub yes: bool,
 }
 
+/// `AnswerInvite`'s answer.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct InviteAnswered {
+    pub role: Option<Role>,
+    pub life: u64,
+}
+
 impl Call for AnswerInvite {
     const PATH: &'static str = "/invites/answer";
-    type Answer = Option<Role>;
+    type Answer = InviteAnswered;
 }
 
 /// `POST /invites/forget`: `fragment`'s owner took back its invite waiting
@@ -104,6 +114,10 @@ impl Call for AnswerInvite {
 pub(crate) struct ForgetInvite {
     pub email: Option<String>,
     pub fragment: String,
+    /// The ended life (its npub), whose requests for access go with it
+    /// (registry/asks.rs `asks_met`); none, the requests stay.
+    #[serde(default)]
+    pub life: Option<String>,
 }
 
 impl Call for ForgetInvite {
@@ -191,7 +205,8 @@ impl RegistryCell {
             return Err(e);
         }
         self.tell_invitee(&i.email).await;
-        Ok(())
+        // a request for access from whoever signs in as the email is answered
+        self.asks_met(&i.fragment, super::asks::Met::Invited(&i.email)).await
     }
 
     /// Counts a mail in `sharer`'s day, or refuses it (429), counting
@@ -234,7 +249,7 @@ impl RegistryCell {
         }
     }
 
-    async fn tell_person(&self, person: &str) {
+    pub(super) async fn tell_person(&self, person: &str) {
         // their notices changed (the one frame: `GET /api/notices` again)
         if let Err(e) = crate::principal::ask(&self.env, person, &crate::principal::calls::Changed {}).await {
             console_error!("{}", serde_json::json!({ "invites-told": person, "failed": e.message, "code": e.code }));
@@ -246,14 +261,14 @@ impl RegistryCell {
     /// them (Paul, 2026-10-22: "It can already publish for you and edit
     /// your own stuff! Why shouldn't it be able to handle 'skyler invited
     /// me to edit a fragment, do you see it?'"), as an agent shares for its
-    /// owner (`access::agent_shares`). Any other agent is 403; a person
+    /// owner (`permit::agent_shares`). Any other agent is 403; a person
     /// naming `for`, 400.
-    fn invitee_by(&self, by: &By, acting_for: Option<&str>) -> CellResult<Identity> {
+    pub(super) fn invitee_by(&self, by: &By, acting_for: Option<&str>) -> CellResult<Identity> {
         let who = self.by(by)?;
         match (who.kind, who.owner.as_deref()) {
             (IdentityKind::Person, _) if acting_for.is_none() => Ok(who),
             (IdentityKind::Person, _) => Err(CellError::invalid("a person answers their own invites: `for` is an agent's, acting for its owner")),
-            (IdentityKind::Agent, Some(owner)) if acting_for == Some(owner) && who.held.is_none() => self.stored_identity(owner, "an agent's owner"),
+            (IdentityKind::Agent, Some(owner)) if permit::agent_may_ask(Reserved::Sharing, Sharer::of(Some(owner), acting_for, who.held)).is_ok() => self.stored_identity(owner, "an agent's owner"),
             (IdentityKind::Agent, _) => Err(CellError::new(
                 ErrorCode::Forbidden,
                 "an agent reads and answers its owner's invites only acting for them (`for` its owner), and not held below them",
@@ -297,7 +312,8 @@ impl RegistryCell {
     /// seat, lapsed or ending by itself soon (Pay again for its admin, and
     /// Payment and invoices for whoever pays, where seats are sold), then
     /// their invites; on a local fleet, one to a `must-answer…` fragment as
-    /// one that must be answered (`fragment_core::levers::must_answer_invite`).
+    /// one that must be answered (`fragment_core::levers::must_answer_invite`);
+    /// then the requests for access to their fragments, the newest first.
     /// A seat's lapse and its return are told their pages by their ledger,
     /// whose standing follows the seat (`ledger.rs` `told`).
     fn notices_of(&self, b: NoticesOf) -> CellResult<fragment_proto::notice::NoticeList> {
@@ -317,7 +333,9 @@ impl RegistryCell {
             n.must_answer = levers::must_answer_invite(fleet, s("fragment"));
             n
         });
-        Ok(fragment_proto::notice::NoticeList { notices: seat.into_iter().chain(invites).collect() })
+        // the requests for access to their fragments (asks.rs)
+        let asked = self.asked_of(&b.person)?;
+        Ok(fragment_proto::notice::NoticeList { notices: seat.into_iter().chain(invites).chain(asked).collect() })
     }
 
     /// The email of `person`'s that `fragment`'s invite waits on for their
@@ -349,9 +367,11 @@ impl RegistryCell {
     /// fragment deleted) is forgotten, a yes to it 404; one it cannot take
     /// or be told of now (full, or unreachable) is kept, and its refusal
     /// answered.
-    async fn answer_invite(&self, b: AnswerInvite) -> CellResult<Option<Role>> {
+    async fn answer_invite(&self, b: AnswerInvite) -> CellResult<InviteAnswered> {
         let who = self.invitee_by(&b.by, b.acting_for.as_deref())?;
         let email = self.invite_to(&who.id, &b.fragment)?;
+        // read before the fragment claims it: the life that claim is made in
+        let life = self.site_life(&b.fragment)?;
         let answer = InviteAnswer { email: email.clone(), identity: who.id.clone(), agents: self.agents_of(&who.id)?, yes: b.yes };
         let met = match crate::fragment::call(&self.env, &b.fragment, &answer).await {
             Ok(met) => Some(met),
@@ -364,8 +384,8 @@ impl RegistryCell {
         self.forget(&email, &b.fragment)?;
         self.tell_person(&who.id).await;
         match (b.yes, met) {
-            (false, _) => Ok(None),
-            (true, Some(met)) => met.map(Some).ok_or_else(|| CellError::host(format!("{}'s claim named no role", b.fragment))),
+            (false, _) => Ok(InviteAnswered { role: None, life }),
+            (true, Some(met)) => Ok(InviteAnswered { role: Some(met.ok_or_else(|| CellError::host(format!("{}'s claim named no role", b.fragment)))?), life }),
             (true, None) => Err(CellError::new(ErrorCode::NotFound, format!("the invite to {} is gone: it was taken back, or it was deleted", b.fragment)).because(Reason::Gone)),
         }
     }
@@ -379,6 +399,11 @@ impl RegistryCell {
             None => {
                 self.exec("DELETE FROM invite_claims WHERE fragment = ?", vec![f.fragment.as_str().into()])?;
                 let gone = self.rows::<EmailRow>("DELETE FROM invites_waiting WHERE fragment = ? RETURNING email", vec![f.fragment.as_str().into()])?;
+                // its life ended: no request for access to that life waits
+                // either (a newer life's stays: `fragment_core::registry::asks`)
+                if let Some(life) = &f.life {
+                    self.asks_met(&f.fragment, super::asks::Met::Ended(life)).await?;
+                }
                 gone.into_iter().take(limits::INVITES_MAX).map(|r| r.email).collect()
             }
         };

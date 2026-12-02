@@ -157,6 +157,8 @@ struct HomeView: View {
     let refresh: () async -> Void
     /// Something stands over the launcher, so the keyboard waits for it to go.
     let covered: Bool
+    /// The app's opening, in steps (`LaunchIntro`).
+    var intro: LaunchIntro? = nil
     @State private var results = SearchResults()
     @State private var searching = false
     @State private var searchError: String?
@@ -165,7 +167,14 @@ struct HomeView: View {
     /// off, so a sheet closing there never hands Home the keyboard unseen.
     @State private var shown = false
     @State private var logoY: CGFloat?
+    /// The composer's top on screen, as a message is sent from it.
+    @State private var composerTop: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var cardY: CGFloat?
+    /// The logo pressed (squeezed in) and let go (sprung back, past its
+    /// size and settling), as a touch on it does.
+    @State private var logoPressed = false
+    @State private var logoBounces = 0
     private var home: HomeDraft { library.home }
     private var query: String { home.words }
     private var canStart: Bool { library.canLaunch }
@@ -174,12 +183,33 @@ struct HomeView: View {
 
     var body: some View {
         ZStack {
-            DesktopWallpaper().glassLogo(size: 136, y: expanded ? cardY : logoY)
+            // (the app opening: held where the splash's grew, until let go)
+            DesktopWallpaper().glassLogo(size: 136, scale: logoPressed ? 0.86 : 1, y: expanded ? cardY : logoY, paused: covered,
+                                         held: intro?.logoFree == false ? intro?.middle : nil)
             VStack(spacing: 0) {
                 // The logo sits midway between the top bar and the card.
                 // 7 past the bar's own 9 under its buttons: the sides' 16 by eye.
                 if expanded { Color.clear.frame(height: 7) }
-                else { Spacer(minLength: 16).onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).midY } action: { logoY = $0 } }
+                else {
+                    Spacer(minLength: 16).onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).midY } action: { logoY = $0 }
+                        // the logo, drawn in the wallpaper behind, centered here:
+                        // touched, it bounces
+                        .overlay {
+                            Color.clear.frame(width: 136, height: 136).contentShape(Circle())
+                                .gesture(DragGesture(minimumDistance: 0)
+                                    .onChanged { _ in
+                                        guard !logoPressed else { return }
+                                        withAnimation(.easeOut(duration: 0.12)) { logoPressed = true }
+                                    }
+                                    .onEnded { _ in
+                                        logoBounces += 1
+                                        withAnimation(.spring(duration: 0.55, bounce: 0.6)) { logoPressed = false }
+                                    })
+                                .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.7), trigger: logoPressed) { _, pressed in pressed }
+                                .sensoryFeedback(.impact(flexibility: .soft, intensity: 0.5), trigger: logoBounces)
+                                .accessibilityHidden(true)
+                        }
+                }
                 VStack(spacing: 0) {
                     // the chat's own composer: Return is a new line, Send starts the chat
                     ComposerBar(text: Binding(get: { home.text }, set: { home.text = $0 }), enabled: canStart,
@@ -190,6 +220,7 @@ struct HomeView: View {
                                 attach: { home.hold($0, $1) }, room: home.room, memo: { launchMemo($0) },
                                 send: { await launch() }, editable: !home.launching, recordingChanged: recordingChanged,
                                 chrome: false, recordFirst: true, canRecord: library.agent != nil, focused: $focused)
+                        .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).minY } action: { composerTop = $0 }
                         // 16 to the card's edge with the composer's own 6: its round
                         // action as far from the card's right as from its top
                         .padding(.horizontal, 10).padding(.top, 10).padding(.bottom, library.agent == nil ? 4 : -1) // 8 with the agents' own 3
@@ -235,6 +266,11 @@ struct HomeView: View {
                 }
                 .glassEffect(.regular, in: .rect(cornerRadius: 26))
                 .frame(maxWidth: 620).padding(.horizontal, 16)
+                // the app opening: it rises in below the logo, just after the top bar
+                .opacity(intro?.pageShown == false ? 0 : 1)
+                .scaleEffect(intro?.pageShown == false ? 0.92 : 1, anchor: .top)
+                .offset(y: intro?.pageShown == false ? 32 : 0)
+                .animation(.spring(duration: 0.6, bounce: 0.3), value: intro?.pageShown)
                 .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).midY } action: { cardY = $0 }
                 // Centered until the keyboard rises, then resting just above it.
                 if focused || expanded { Color.clear.frame(height: 16) } else { Spacer(minLength: 16) }
@@ -281,6 +317,9 @@ struct HomeView: View {
     }
     private func launch() async {
         guard canStart else { return }
+        // its words rise from here to their place in the chat (`StartingChat`)
+        let words = home.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        library.launchFlight = words.isEmpty ? nil : MessageFlight(text: words, from: reduceMotion ? nil : composerTop, began: .now)
         dismissKeyboard()
         await start()
     }
@@ -356,6 +395,8 @@ struct ComposerBar: View {
     var canRecord = true
     /// Whether its field has the keyboard, read and set: none, its own affair.
     var focused: Binding<Bool>? = nil
+    /// Told as Send is pressed, before the keyboard starts to go (`ComposerView`).
+    var sending: () -> Void = {}
     @State private var importer = false
     @State private var photos = false
     @State private var picked: [PhotosPickerItem] = []
@@ -386,7 +427,7 @@ struct ComposerBar: View {
                          attachPhotos: { if roomy() { photos = true } }, attachFiles: { if roomy() { importer = true } },
                          pasteImages: { paste($0) }, record: { recordVoice() },
                          send: send, stop: stop, steer: steer(voice.recording), hasAttachments: !attached.isEmpty, editable: editable, chrome: chrome,
-                         recordFirst: recordFirst, canRecord: canRecord, focused: focused)
+                         recordFirst: recordFirst, canRecord: canRecord, focused: focused, sending: sending)
         }
         .fileImporter(isPresented: $importer, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
             switch result {
@@ -524,6 +565,8 @@ struct ComposerView: View {
     var recordFirst = false
     var canRecord = true
     var focused: Binding<Bool>? = nil
+    /// Told as Send is pressed, before the keyboard starts to go.
+    var sending: () -> Void = {}
     @Environment(\.dynamicTypeSize) private var type
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var typed: Bool { !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || hasAttachments || recording }
@@ -542,7 +585,9 @@ struct ComposerView: View {
         }
         .buttonStyle(.plain)
         .padding(6)
-        .modifier(ComposerChrome(shown: chrome))
+        // the keyboard down: tucked into the screen's rounded foot; up, the
+        // full width above it (where it is decided by the keyboard itself)
+        .modifier(ComposerChrome(shown: chrome, tucks: focused != nil))
     }
     @ViewBuilder private var leading: some View {
         Menu {
@@ -584,7 +629,7 @@ struct ComposerView: View {
         if recordFirst { launcherAction } else { Button {
             guard canSend else { return }
             submitting = true
-            if !stops { putKeyboardAway() }
+            if !stops { sending(); putKeyboardAway() }
             Task {
                 let pressed = ContinuousClock.now
                 await (stops ? stop() : send())
@@ -705,12 +750,31 @@ struct ComposerLayout: Layout {
 /// The composer's own glass surface and margins, when it is not inside one.
 private struct ComposerChrome: ViewModifier {
     let shown: Bool
+    /// Whether it may tuck: with the keyboard down, narrower and lower, its
+    /// corners concentric with the screen's, as iOS's own bars sit in its
+    /// rounded foot.
+    var tucks = false
+    /// Where its corners meet the screen's: 28 in from the sides and the
+    /// screen's foot, the screen's corner (about 55) less its own (28).
+    static let pocket: CGFloat = 27
+    /// A foot inset past this is the keyboard's, not the home indicator's.
+    static let keyboardAbove: CGFloat = 80
+    @State private var footInset: CGFloat = 0
     func body(content: Content) -> some View {
         if shown {
+            // Down, by the keyboard's own place (the inset at the foot), never
+            // by the field's focus, which leaves and returns at other times
+            // than the keyboard does (switching apps): so it moves with the
+            // keyboard, in its animation, and never sits under it or apart
+            // from it. A screen with no rounded foot (no inset) keeps its margins.
+            let tucked = tucks && footInset > 0 && footInset < Self.keyboardAbove
             content.glassEffect(.regular, in: .rect(cornerRadius: 28))
                 .frame(maxWidth: 660)
-                .padding(.horizontal, 12).padding(.top, 8).padding(.bottom, 8)
+                .padding(.horizontal, tucked ? Self.pocket : 12).padding(.top, 8)
+                // lower into the inset at the foot, `pocket` from the screen's edge
+                .padding(.bottom, tucked ? Self.pocket - footInset : 8)
                 .frame(maxWidth: .infinity)
+                .onGeometryChange(for: CGFloat.self) { $0.safeAreaInsets.bottom } action: { footInset = $0 }
         } else { content }
     }
 }
