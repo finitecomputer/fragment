@@ -408,6 +408,9 @@ fn default_interrupt(cmd: &mut Command) {
     }
 }
 
+/// How often a node that is not ready yet says it is still starting.
+const STARTING_SAID_EVERY: Duration = Duration::from_secs(60);
+
 /// What `celld dev` says once it serves (`  ready  http://127.0.0.1:<port>`,
 /// with NO_COLOR).
 fn ready_line(port: u16) -> String {
@@ -464,10 +467,17 @@ pub fn start_within(tools: &CelldTools, opts: &NodeOptions, ready_within: Durati
     let child = spawn_node(cmd, opts, out, heard.clone())?;
     let mut node = Node { child, own_group: opts.own_group, what: "celld dev", base: format!("http://127.0.0.1:{port}"), port, log: log.clone(), reaped: false, _front: front };
     let ready = ready_line(runtime);
+    // a minute's line while it starts: a first start builds the computer
+    // images in the engine, minutes of a log that says nothing otherwise
+    let mut said = Duration::ZERO;
     loop {
         let text = fs::read(&log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
         if text.contains(&ready) {
             break;
+        }
+        if t0.elapsed() >= said + STARTING_SAID_EVERY {
+            said += STARTING_SAID_EVERY;
+            println!("celld dev: still starting after {} min (a first start builds the computer images in the engine; its log: {})", said.as_secs() / 60, log.display());
         }
         if crate::exited_unreaped(node.child.id(), false)? {
             let status = node.reap()?;
