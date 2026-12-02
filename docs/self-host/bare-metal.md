@@ -588,8 +588,17 @@ loads it at every boot. Its program is `/bin/sh -c 'sleep 20; /sbin/pfctl
 -a com.apple/fragment-box -f /etc/pf.anchors/fragment-box; /sbin/pfctl
 -E'`, with `RunAtLoad` true. The testbed's runs the same, proven.
 
+Load nginx's new configuration, and pf's for the first time:
+
+```sh
+sudo nginx -t && sudo systemctl restart nginx                 # in the VM
+sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-box-pf.plist   # on the Mac
+```
+
 **Check:**
 
+- `sudo pfctl -a com.apple/fragment-box -s nat` on the Mac shows the
+  `rdr` line;
 - from a tailnet device, `curl -sS -o /dev/null -w '%{http_code}\n'
   https://chat.example.net/` prints 502 before the stack runs (nginx
   answering, TLS verified) and 200 after Step 11;
@@ -657,16 +666,34 @@ A deployment config whose `models` block names every slot (checklist,
 Models), as `~/fragment-box/models.jsonc`, and the model key in
 `~/fragment-box/secrets/model-key` (0600).
 
-Each `base_url` is https on a host name with no port, or this VM's own
-`http://127.0.0.1:<port>`; nothing else is accepted (Gotcha 20).
+The box command (`--real-agent --models`) checks the block as a deploy
+does:
 
-- **A model server on Studio B:** a name under the box's domain
-  (`models.example.net`, to B's tailnet address), with B serving TLS for
-  it. Not yet run.
-- **A model server on Studio A itself:** the VM reaches the Mac as
-  `host.lima.internal`, which isn't accepted. Forward it to the VM's
-  loopback first. Not yet run on master. The testbed did it through a
-  celld change Paul closed (#1318).
+- Each `base_url` is https on a host name, with no port. A loopback or
+  LAN address is refused (xtask/src/dev_agent.rs, `models_of`). Only
+  `FRAGMENT_MODELS_FILE` takes `http://127.0.0.1`, and it runs no Hermes.
+- Each slot's `key` is a secret's name, not a path. Dev binds the one
+  key file's value to every slot.
+- Each slot on your own server names its `price` (zero, say). A model the
+  price book doesn't know, with no price, is refused.
+
+So a model server of the client's own gets an https name the VM can
+reach. The way proposed here is not yet run: nginx in the VM serves
+`models.example.net` and proxies it on.
+
+1. Add `-d models.example.net` to Step 7's certificate.
+2. Add `models.example.net` to the VM's `/etc/hosts` line (Step 8).
+3. Add an nginx `server` for it, listening on `127.0.0.1:443`, whose
+   `proxy_pass` is the model server:
+   - on Studio A itself: `http://host.lima.internal:<port>`, the Mac as
+     the VM sees it;
+   - on Studio B: `http://<B's MagicDNS name>:<port>`, over the tailnet,
+     which encrypts it. Studio B's server listens on its tailnet address
+     only.
+
+No public DNS record is needed: only the VM resolves the name. The
+testbed reached a Whisper server on its Mac through a celld change Paul
+closed (#1318), so this path is new.
 
 **Check:** each server answers from the VM. The key goes in curl's
 config on standard input, never on its command line:
@@ -719,6 +746,7 @@ exec cargo xtask dev --runtime celld --real-agent --models "$HOME/fragment-box/m
 ```
 
 ```sh
+chmod 0700 ~/fragment-box/run.sh
 sudo systemctl daemon-reload && sudo systemctl enable --now fragment-box
 ```
 
@@ -940,7 +968,8 @@ Each one is something we hit, with what to do.
     - The box command binds one key to every slot. Hosts that need
       different keys can't be mixed; a local server ignores the key.
     - A slot left on `workers_ai` answers from the echo fake.
-    - `base_url` takes https on a name, or the VM's `127.0.0.1`.
+    - `base_url` takes https on a host name, nothing else: not
+      loopback, not `host.lima.internal`, not a LAN address (Step 10).
     - Tinfoil's Whisper writes "Thank you." on silence.
 21. **Certificates expire.** Let's Encrypt's last 90 days or less. Renew
     on a timer and check its date daily (B7).
