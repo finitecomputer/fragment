@@ -21,8 +21,10 @@ serde_json = "1"
 sha2 = "0.10"
 fragment-core = { path = "../core" }
 fragment-devstack = { path = "../devstack" }
-# the built-in code store: code.storage's contract over a file of the
-# box's, until a box runs its own store (docs/self-host.md, seam 5)
-fragment-fakes = { path = "../fakes" }
 fragment-identity-door = { path = "../identity-door" }
 fragment-nip98 = { path = "../nip98" }
+
+[dev-dependencies]
+# a P-256 org key made for a test (stack.rs), never one a box runs with:
+# a box runs no fake
+fragment-fakes = { path = "../fakes" }

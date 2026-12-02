@@ -5,7 +5,8 @@
 //! - OpenBao, the node's secrets backend, on loopback (seam 12);
 //! - the identity door in front of the config's OpenID Connect provider,
 //!   on loopback, reached at its public URL (seam 4);
-//! - the code store: the built-in one, or the config's (seam 5);
+//! - nothing of the code store's: it is the config's, a service of its own
+//!   (seam 5);
 //! - `celld dev` on the release's cell, its computers on the box's
 //!   sandcastle engine (seams 1 and 2), behind the front door on the
 //!   platform's port.
@@ -36,8 +37,6 @@ use crate::release::Release;
 
 /// The cell's client at the door: its `WORKOS_CLIENT`.
 pub const DOOR_CLIENT: &str = "client_fragment_box";
-/// The built-in code store's org.
-pub const BOX_ORG: &str = "fragment-box";
 /// The image new computers are pinned to, by its name in the node's config.
 pub const COMPUTER_IMAGE: &str = "hermes";
 /// The first start builds the computer image in the engine's builder: a
@@ -56,12 +55,10 @@ const DEFAULT_PLAN: &str = "seat";
 /// the owner's alone (0700; each secret 0600):
 ///
 /// - `secrets/`: the host secret, which seals every person's Vault; the
-///   operator key; the door's secret and its client's; the built-in code
-///   store's org key;
+///   operator key; the door's secret and its client's;
 /// - `openbao/`: OpenBao's data and its seal key;
 /// - `node/`: the cell's project as celld runs it, every person's data in
 ///   `node/.celld/dev`, the release's cell linked in as `node/cell`;
-/// - `codestore/`: the built-in code store's repos;
 /// - `logs/`: each start's node log.
 ///
 /// Back all of it up, with the box stopped. Only `logs/` can be lost.
@@ -78,9 +75,6 @@ impl State {
     }
     pub fn node(&self) -> PathBuf {
         self.root.join("node")
-    }
-    pub fn codestore(&self) -> PathBuf {
-        self.root.join("codestore")
     }
     pub fn logs(&self) -> PathBuf {
         self.root.join("logs")
@@ -100,7 +94,7 @@ impl State {
         dirs.create(&self.root).with_context(|| format!("make {}", self.root.display()))?;
         let mode = fs::metadata(&self.root)?.permissions().mode();
         anyhow::ensure!(mode & 0o077 == 0, "state_dir {} is open to others (mode {:o}): chmod 700 it, its owner the box's user", self.root.display(), mode & 0o777);
-        for dir in [self.secrets(), self.openbao(), self.node(), self.codestore(), self.logs()] {
+        for dir in [self.secrets(), self.openbao(), self.node(), self.logs()] {
             dirs.create(&dir).with_context(|| format!("make {}", dir.display()))?;
         }
         Ok(())
@@ -183,8 +177,6 @@ pub fn computer_image(release: &Release, config: &Config) -> serde_json::Value {
 pub struct Plan {
     pub fleet: devstack::Fleet,
     pub door: fragment_identity_door::Config,
-    /// The built-in store's options, or none: the config's own store.
-    pub builtin_store: Option<fragment_fakes::codestorage::Options>,
 }
 
 /// The box's deployment, from its config and release, its own secrets made
@@ -196,20 +188,7 @@ pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
     let client_secret = state.secret("door-client-secret", || devstack::random_hex(32))?;
     let client = fragment_identity_door::Client::with_secret(DOOR_CLIENT, &client_secret, &[&format!("{}/auth/callback", config.platform_url)]).map_err(|e| anyhow::anyhow!("the door's client: {e}"))?;
     let door = fragment_identity_door::Config::new(config.door_listen(), &config.door_url, door_secret.into_bytes(), provider, vouched, vec![client]).map_err(|e| anyhow::anyhow!("door: {e}"))?;
-    let (store_url, store_org, store_key, builtin_store) = match &config.codestore {
-        Some(s) => (s.url.clone(), s.org.clone(), read_secret(&s.key_file).context("codestore.key_file")?, None),
-        None => {
-            let key = state.secret("codestore-org-key.pem", fragment_fakes::codestorage::generate_org_key_pem)?;
-            let opts = fragment_fakes::codestorage::Options {
-                org: BOX_ORG.into(),
-                org_key_pem: Some(key.clone()),
-                state_file: Some(state.codestore().join("codestorage.json")),
-                port: config.ports.codestore,
-                ..Default::default()
-            };
-            (format!("http://127.0.0.1:{}", config.ports.codestore), BOX_ORG.into(), key, Some(opts))
-        }
-    };
+    let store_key = store_key(config)?;
     let operator = state.secret("operator-key", || fragment_nip98::Keys::generate().secret_hex())?;
     let operator = fragment_nip98::Keys::from_secret_hex(operator.trim()).with_context(|| format!("{} holds an operator key (64 hex)", state.operator_key().display()))?;
     let operators: Vec<String> = std::iter::once(fragment_core::npub::encode(operator.pubkey_hex())).chain(config.operators.iter().cloned()).collect();
@@ -220,9 +199,9 @@ pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
     }
     let fleet = devstack::Fleet {
         host_secret: state.secret("host-secret", || devstack::random_hex(32))?,
-        codestorage_org: store_org,
+        codestorage_org: config.codestore.org.clone(),
         codestorage_key_pem: store_key,
-        codestorage_url: store_url,
+        codestorage_url: config.codestore.url.clone(),
         host_suffix: config.fragments.clone(),
         host_label_suffix: None,
         poll_interval_s: POLL_INTERVAL_S,
@@ -269,7 +248,15 @@ pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
         // set once OpenBao runs (`run`)
         secrets: devstack::Secrets::Vars,
     };
-    Ok(Plan { fleet, door, builtin_store })
+    Ok(Plan { fleet, door })
+}
+
+/// The code store's org key, read from its file and checked as the cell
+/// signs with it: a P-256 key in PKCS#8 PEM.
+fn store_key(config: &Config) -> Result<String> {
+    let pem = read_secret(&config.codestore.key_file).context("codestore.key_file")?;
+    fragment_core::codestorage::OrgKey::from_pem(&pem).map_err(|e| anyhow::anyhow!("codestore.key_file {}: {e}", config.codestore.key_file.display()))?;
+    Ok(pem)
 }
 
 /// The runtime and its engine: the release's celld and esbuild, and the
@@ -290,8 +277,7 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     for slot in &config.workers_ai_slots {
         println!("fragment-box: models.{slot} is left on Workers AI, which no box has: each call to it fails");
     }
-    let Plan { mut fleet, door, builtin_store } = plan(config, release, &state)?;
-    let _store = builtin_store.map(fragment_fakes::codestorage::CodeStorage::start).transpose().context("the built-in code store")?;
+    let Plan { mut fleet, door } = plan(config, release, &state)?;
     let door = fragment_identity_door::Door::start(door).map_err(|e| anyhow::anyhow!("the identity door: {e}"))?;
     let (bao, bao_took) = devstack::openbao::OpenBao::start(&release.bin("openbao"), devstack::openbao::Options { dir: state.openbao(), port: config.ports.openbao, audit: false })
         .map_err(|e| anyhow::anyhow!("OpenBao: {e}"))?;
@@ -308,10 +294,7 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     println!("  fragments: <name>.{}", config.fragments);
     println!("  computers: on the engine at {} ({})", config.engine.display(), if config.computer_image.is_some() { "the config's image" } else { "this release's image" });
     println!("  secrets:   OpenBao at 127.0.0.1:{} (ready in {bao_took:.1?})", config.ports.openbao);
-    match &config.codestore {
-        Some(s) => println!("  code:      {} (org {})", s.url, s.org),
-        None => println!("  code:      the built-in store, {}", state.codestore().display()),
-    }
+    println!("  code:      {} (org {})", config.codestore.url, config.codestore.org);
     println!("  state:     {}", state.root.display());
     println!("  node log:  {}", node.log.display());
     let _door = door;
@@ -350,9 +333,7 @@ pub fn check(config: &Config, release: &Release) -> Result<Vec<String>> {
     for k in &config.model_keys {
         read_secret(&k.file).with_context(|| format!("model_keys.{}", k.name))?;
     }
-    if let Some(s) = &config.codestore {
-        read_secret(&s.key_file).context("codestore.key_file")?;
-    }
+    store_key(config)?;
     let mut said = vec![
         format!("release {} ({}, schema {}, {})", release.manifest.version, release.manifest.commit, release.manifest.schema, release.manifest.celld),
         format!("platform {}, fragments <name>.{}, door {}", config.platform_url, config.fragments, config.door_url),
@@ -398,8 +379,8 @@ mod tests {
     /// A config whose secret files exist, under `root`.
     fn config(root: &Path) -> Config {
         use std::os::unix::fs::PermissionsExt as _;
-        for f in ["provider-secret", "model-key"] {
-            fs::write(root.join(f), "s3cret\n").unwrap();
+        for (f, value) in [("provider-secret", "s3cret\n".to_string()), ("model-key", "s3cret\n".to_string()), ("codestore-key.pem", fragment_fakes::codestorage::generate_org_key_pem())] {
+            fs::write(root.join(f), value).unwrap();
             fs::set_permissions(root.join(f), fs::Permissions::from_mode(0o600)).unwrap();
         }
         let text = crate::config::tests::config_text(crate::config::tests::MODELS)
@@ -430,7 +411,7 @@ mod tests {
         for absent in ["FRAGMENT_EGRESS_LOCAL", "FRAGMENT_AI_URL", "FRAGMENT_MAIL_URL", "STRIPE", "FRAGMENT_TEST_SECRET", "FRAGMENT_PROVIDERS", "s3cret"] {
             assert!(!vars.contains(absent), "{absent} in {vars}");
         }
-        for present in ["FRAGMENT_PLATFORM_URL=https://chat.example.net", "FRAGMENT_HOST_SUFFIX=apps.example.net", "WORKOS_API_URL=https://door.example.net", "FRAGMENT_DEPLOY_ID=r1", "FRAGMENT_COMPUTER_IMAGE=hermes", "FRAGMENT_POLL_INTERVAL_S=300"] {
+        for present in ["CODESTORAGE_API_URL=http://127.0.0.1:8792", "CODESTORAGE_ORG=fragment-box", "FRAGMENT_PLATFORM_URL=https://chat.example.net", "FRAGMENT_HOST_SUFFIX=apps.example.net", "WORKOS_API_URL=https://door.example.net", "FRAGMENT_DEPLOY_ID=r1", "FRAGMENT_COMPUTER_IMAGE=hermes", "FRAGMENT_POLL_INTERVAL_S=300"] {
             assert!(vars.contains(present), "{present} not in {vars}");
         }
         // apps' jobs: the box's own services are refused before a fetch
@@ -450,7 +431,7 @@ mod tests {
         assert_eq!(images["hermes"]["build_context"], json!(release.src().display().to_string()));
         assert!(local.get("build").is_none());
         // its secrets, made once, kept
-        let secrets: Vec<String> = ["host-secret", "operator-key", "door-secret", "door-client-secret", "codestore-org-key.pem"].iter().map(|n| fs::read_to_string(state.secrets().join(n)).unwrap()).collect();
+        let secrets: Vec<String> = ["host-secret", "operator-key", "door-secret", "door-client-secret"].iter().map(|n| fs::read_to_string(state.secrets().join(n)).unwrap()).collect();
         let again = plan(&config, &release, &state).unwrap();
         assert_eq!(again.fleet.host_secret, secrets[0]);
         assert_eq!(again.fleet.workos.as_ref().unwrap().api_key, secrets[3]);

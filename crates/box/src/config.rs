@@ -17,7 +17,9 @@
 //!   },
 //!   "engine": "/var/lib/sandcastle/engine.sock",
 //!   "models": { "cheap": { "provider": "openai", "base_url": "https://…/v1", "key": "model-key", "model": "…" } },
-//!   "model_keys": { "model-key": "/etc/fragment-box/model-key" }
+//!   "model_keys": { "model-key": "/etc/fragment-box/model-key" },
+//!   "codestore": { "url": "http://127.0.0.1:8792", "org": "fragment-box",
+//!                  "key_file": "/etc/fragment-box/codestore-key.pem" }
 //! }
 //! ```
 
@@ -37,22 +39,24 @@ pub const OPERATORS_MAX: usize = 16;
 /// The ports the box's services listen on, on loopback: the platform's
 /// (its front door, which the TLS proxy in front of the box sends
 /// requests to), the identity door's (the same proxy's, for the door's
-/// name), OpenBao's and the built-in code store's. Nothing but the TLS
-/// proxy is ever pointed at them.
+/// name) and OpenBao's. Nothing but the TLS proxy is ever pointed at the
+/// first two.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Ports {
     pub platform: u16,
     pub door: u16,
     pub openbao: u16,
-    pub codestore: u16,
 }
 
 impl Default for Ports {
     fn default() -> Ports {
-        Ports { platform: 8790, door: 8804, openbao: 8802, codestore: 8792 }
+        Ports { platform: 8790, door: 8804, openbao: 8802 }
     }
 }
+
+/// An org's name at most, as a code store's token names it.
+pub const ORG_BYTES_MAX: usize = 64;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,7 +72,7 @@ struct Raw {
     #[serde(default)]
     model_keys: BTreeMap<String, PathBuf>,
     computer_image: Option<String>,
-    codestore: Option<RawStore>,
+    codestore: RawStore,
     #[serde(default)]
     ports: Ports,
 }
@@ -90,8 +94,10 @@ struct RawStore {
     key_file: PathBuf,
 }
 
-/// An external code store (code.storage's contract): its API, its org,
-/// and the file of the org's signing key (PKCS#8 P-256, in PEM).
+/// The code store apps' source lives in (code.storage's contract: the
+/// box's own, beside it, or code.storage itself): its API, its org, and
+/// the file of the org's signing key (PKCS#8 P-256, in PEM). A box runs
+/// no stand-in for one: a config without it is refused.
 #[derive(Debug, Clone)]
 pub struct Store {
     pub url: String,
@@ -125,8 +131,7 @@ pub struct Config {
     /// A registry reference new computers run, pinned by its digest; `None`
     /// is the release's own image, built in the engine's builder.
     pub computer_image: Option<String>,
-    /// `None`: the built-in store, under the state directory.
-    pub codestore: Option<Store>,
+    pub codestore: Store,
     pub ports: Ports,
 }
 
@@ -234,7 +239,7 @@ impl Config {
             anyhow::ensure!(fragment_core::npub::parse(o).is_some(), "operators: {o:?} is no npub");
         }
         let ports = raw.ports;
-        let all = [ports.platform, ports.door, ports.openbao, ports.codestore];
+        let all = [ports.platform, ports.door, ports.openbao];
         for (i, p) in all.iter().enumerate() {
             anyhow::ensure!(*p != 0, "ports: each is a port, 1 to 65535");
             anyhow::ensure!(!all[..i].contains(p), "ports: {p} is named twice");
@@ -253,15 +258,15 @@ impl Config {
         if let Some(image) = &raw.computer_image {
             anyhow::ensure!(pinned_reference(image), "computer_image: a registry reference pinned by its digest (`<name>@sha256:<64 hex>`), not {image:?}");
         }
-        let codestore = match raw.codestore {
-            None => None,
-            Some(s) => {
-                origin("codestore.url", &s.url).map(drop).or_else(|_| local_origin(&s.url)).context("codestore.url")?;
-                anyhow::ensure!(!s.org.is_empty() && s.org.len() <= 64, "codestore.org: its org, 1 to 64 bytes");
-                anyhow::ensure!(s.key_file.is_absolute(), "codestore.key_file: an absolute path");
-                Some(Store { url: s.url.trim_end_matches('/').to_string(), org: s.org, key_file: s.key_file })
-            }
-        };
+        let s = raw.codestore;
+        origin("codestore.url", &s.url).map(drop).or_else(|_| local_origin(&s.url)).context("codestore.url")?;
+        anyhow::ensure!(
+            !s.org.is_empty() && s.org.len() <= ORG_BYTES_MAX && s.org.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            "codestore.org: 1 to {ORG_BYTES_MAX} letters, digits, - and _, not {:?}",
+            s.org
+        );
+        anyhow::ensure!(s.key_file.is_absolute(), "codestore.key_file: an absolute path, not {}", s.key_file.display());
+        let codestore = Store { url: s.url.trim_end_matches('/').to_string(), org: s.org, key_file: s.key_file };
         Ok(Config {
             state_dir: raw.state_dir,
             platform_url: raw.platform_url.trim_end_matches('/').to_string(),
@@ -339,7 +344,8 @@ pub(crate) mod tests {
                          "vouched_domains": ["example.com"] }},
               "engine": "/var/lib/sandcastle/engine.sock",
               "models": {models},
-              "model_keys": {{ "box-model-key": "/etc/fragment-box/model-key" }}
+              "model_keys": {{ "box-model-key": "/etc/fragment-box/model-key" }},
+              "codestore": {{ "url": "http://127.0.0.1:8792", "org": "fragment-box", "key_file": "/etc/fragment-box/codestore-key.pem" }}
             }}"#
         )
     }
@@ -358,7 +364,8 @@ pub(crate) mod tests {
             assert!(c.model_keys.iter().all(|k| k.name == "box-model-key" && k.file == Path::new("/etc/fragment-box/model-key")));
             assert!(!c.models.contains("box-model-key"), "the cell's models name no key: {}", c.models);
             assert!(c.workers_ai_slots.is_empty(), "{:?}", c.workers_ai_slots);
-            assert!(c.codestore.is_none() && c.computer_image.is_none());
+            assert_eq!((c.codestore.url.as_str(), c.codestore.org.as_str()), ("http://127.0.0.1:8792", "fragment-box"));
+            assert!(c.computer_image.is_none());
         }
         // a slot left unnamed, or on Workers AI, is said, never faked
         let unnamed: String = MODELS.lines().filter(|l| !l.contains("\"fallback\"") && !l.contains("\"vision\"") && !l.contains("\"embeddings\"")).collect::<Vec<_>>().join("\n").replace("\"request\": 0 } },", "\"request\": 0 } }");
@@ -388,6 +395,12 @@ pub(crate) mod tests {
         refused(ok.replace("\"engine\"", "\"ports\": { \"door\": 8790 }, \"engine\""), "named twice");
         refused(ok.replace("\"engine\"", "\"operators\": [\"alice\"], \"engine\""), "npub");
         refused(ok.replace("\"engine\"", "\"surprise\": 1, \"engine\""), "surprise");
+        // a box runs no stand-in store: no codestore, no box
+        let start = ok.find(",\n              \"codestore\"").unwrap();
+        let end = ok[start..].find("}\n").unwrap() + start + 1;
+        refused(format!("{}{}", &ok[..start], &ok[end..]), "codestore");
+        refused(ok.replace("\"org\": \"fragment-box\"", "\"org\": \"a b\""), "codestore.org");
+        refused(ok.replace("http://127.0.0.1:8792", "http://store.example.net"), "codestore.url");
         // on one machine, http on its own names
         let local = ok.replace("https://chat.example.net", "http://chat.localhost:9790").replace("https://door.example.net", "http://door.localhost:9804");
         assert_eq!(Config::parse(&local).unwrap().platform_url, "http://chat.localhost:9790");
