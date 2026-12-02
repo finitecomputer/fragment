@@ -98,8 +98,8 @@ const BOT_STARTS = ["xoxb-", "xoxe.xoxb-"];
 /// bot token (`"token"`), is the wrong kind: which it is, and where in
 /// Slack the right one is; null when it isn't, or is empty (Connect asks
 /// for that). While it's typed (`typing`), a bot token's start isn't wrong
-/// yet. Paul, 2026-12-02, on preview (FIN-943): "is app token == signing
-/// secret?"
+/// yet. FIN-943: on preview, Slack's app-level token was taken for the
+/// signing secret.
 export function wrongKind(field, value, typing = false) {
   const v = value.trim();
   if (!v) return null;

@@ -69,7 +69,7 @@ const settled = async () => {
 };
 
 const NEW = { bot: null, verified: false, paired: null, pairing: null, answered: [] };
-const PAIRED = { ...NEW, bot: { name: "juniper", team: "Acme" }, verified: true, paired: { user: "U0E2EPAUL", name: "Paul" } };
+const PAIRED = { ...NEW, bot: { name: "juniper", team: "Acme" }, verified: true, paired: { user: "U0E2EROBIN", name: "Robin" } };
 
 // a page opened by its owner (new, or as `state` says); its calls and fetches kept
 async function opened(state = NEW) {
