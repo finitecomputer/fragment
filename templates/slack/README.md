@@ -17,11 +17,16 @@ from Settings, its secrets theirs, a fork no door again.
     below, and this chat's inbox as the app's Request URL for
     `app_mention` and `message.im`. Its owner picks the workspace and
     installs it (a workspace that needs an admin's approval asks one).
-    Slack's free plan installs at most 10 apps.
-  - Its bot token (OAuth & Permissions) and signing secret (Basic
-    Information), pasted, each set as this fragment's secret toward
-    `slack.com` (`PUT __secrets/{KEY}`: written, never read back, never
-    through its code or a model). `connect` checks the token
+    Slack's free plan installs at most 10 apps. Socket Mode stays off:
+    its events come to the Request URL, so it has no app-level token.
+  - Its signing secret (Basic Information → App Credentials, where Slack
+    opens the app it made) and bot token (OAuth & Permissions → Bot User
+    OAuth Token, once installed), pasted, each field saying where it is.
+    A value of another kind is refused as it's pasted, saying which it
+    is and where the right one is (FIN-943: an app-level token, `xapp-`,
+    pasted as the signing secret). Each is set as this fragment's secret
+    toward `slack.com` (`PUT __secrets/{KEY}`: written, never read back,
+    never through its code or a model). `connect` checks the token
     (`auth.test`) and keeps its workspace and bot user.
   - Slack's check of the Request URL: the inbox takes a delivery only
     signed by the signing secret (`fragment.json` `inbox`, `hmac`), and

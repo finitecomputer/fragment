@@ -11,7 +11,8 @@
 
 use std::collections::BTreeMap;
 
-use fragment_proto::vault::{AppUse, Lives, Place, PutSecret};
+use fragment_proto::notice::{Notice, NoticeAction, NoticeField, NoticeLevel, Until};
+use fragment_proto::vault::{AnswerAsk, AppUse, AskSecret, Lives, Place, PutSecret, Secret};
 
 use crate::catalog::{self, Catalog, Half, Placement};
 
@@ -78,7 +79,8 @@ pub fn row(name: &str, hosts: Vec<String>, placement: Placement) -> catalog::Pro
 
 /// A secret that passed, in the form the Vault stores: its hosts, agents
 /// and apps sorted and each once, its place as given (its default spelled
-/// out).
+/// out). `renew`, the agents of an edit it grants as they are now
+/// (`PutSecret::renew`), sorted and each once: never stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Checked {
     pub hosts: Vec<String>,
@@ -86,6 +88,7 @@ pub struct Checked {
     pub placing: Placing,
     pub agents: Vec<String>,
     pub apps: Vec<AppUse>,
+    pub renew: Vec<String>,
 }
 
 /// Why a secret is refused, typed; each says what to do instead.
@@ -97,6 +100,8 @@ pub enum VaultError {
     Place(String),
     Agents(String),
     Apps(String),
+    /// An agent's ask, or its person's answer to one.
+    Ask(String),
 }
 
 impl std::fmt::Display for VaultError {
@@ -108,6 +113,7 @@ impl std::fmt::Display for VaultError {
             VaultError::Place(why) => write!(f, "where a secret goes: {why}"),
             VaultError::Agents(why) => write!(f, "a secret's agents: {why}"),
             VaultError::Apps(why) => write!(f, "a secret's apps: {why}"),
+            VaultError::Ask(why) => write!(f, "an ask: {why}"),
         }
     }
 }
@@ -221,7 +227,16 @@ pub fn check(name: &str, put: &PutSecret, held: Option<&Place>, catalog: &Catalo
     let mut agents = put.agents.clone();
     agents.sort();
     agents.dedup();
-    Ok(Checked { hosts, place, apps: apps(&put.apps, &placing)?, placing, agents })
+    if !put.renew.is_empty() && put.held.is_none() {
+        return Err(VaultError::Agents("renew is for an edit naming the revision it read (held): set again without it, every agent named is granted as it is now".into()));
+    }
+    if let Some(bad) = put.renew.iter().find(|a| !agents.contains(a)) {
+        return Err(VaultError::Agents(format!("{bad:?} is renewed but not one of the agents it names")));
+    }
+    let mut renew = put.renew.clone();
+    renew.sort();
+    renew.dedup();
+    Ok(Checked { hosts, place, apps: apps(&put.apps, &placing)?, placing, agents, renew })
 }
 
 /// The apps a put binds, checked: at most `APPS_MAX`, each an app's
@@ -360,6 +375,265 @@ fn kept(name: &str, held: Option<&Place>, placing: &Placing) -> Result<(), Vault
     }
 }
 
+/// How long an ask waits on its person's card.
+pub const ASK_TTL_MS: i64 = 10 * 60_000;
+/// How long an ask that ended is still read by its agent (a CLI that
+/// polled late learns how it ended), then forgotten.
+pub const ASK_KEPT_MS: i64 = 60 * 60_000;
+/// The most asks waiting on one person at once.
+pub const ASKS_MAX: usize = 8;
+/// The most asks one person's Vault keeps, waiting or ended (an ask made
+/// again ends the one before it, kept an hour): past it, another waits.
+pub const ASKS_KEPT_MAX: usize = 64;
+/// An ask's reason, at most, in characters.
+pub const WHY_MAX_CHARS: usize = 200;
+
+/// May an agent ask its person for `ask`? Its name a secret's (`name_ok`),
+/// its reason one short line, its hosts a secret's (`host_ok`, at most
+/// `HOSTS_MAX`). Whether its person keeps one of that name is not asked
+/// here: the agent learns nothing of secrets it is not given, and its card
+/// tells its person (`ask_notice`).
+pub fn ask_ok(ask: &AskSecret, catalog: &Catalog, local: bool) -> Result<(), VaultError> {
+    name_ok(&ask.name, catalog)?;
+    let why = ask.why.trim();
+    if why.is_empty() || ask.why.chars().count() > WHY_MAX_CHARS || ask.why.chars().any(char::is_control) {
+        return Err(VaultError::Ask(format!("say why in one line of 1 to {WHY_MAX_CHARS} characters")));
+    }
+    if ask.hosts.len() > HOSTS_MAX {
+        return Err(VaultError::Hosts(format!("at most {HOSTS_MAX}, not {}", ask.hosts.len())));
+    }
+    if let Some(bad) = ask.hosts.iter().find(|h| !host_ok(h, local)) {
+        return Err(VaultError::Hosts(format!("{bad:?} is not one: an exact public DNS name, lower case, with no scheme, port, path or wildcard")));
+    }
+    Ok(())
+}
+
+/// Whether `id` has a Vault ask id's form: 32 lower-case hex characters.
+pub fn ask_id_ok(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The platform-origin URL where the person can open a Vault ask directly
+/// (`/vault/ask/{id}`), reachable from any chat bridge (Telegram, SimpleX).
+pub fn ask_url(platform: &str, id: &str) -> String {
+    format!("{}/vault/ask/{id}", platform.trim_end_matches('/'))
+}
+
+fn join_unique(base: &[String], extra: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(base.len() + extra.len());
+    out.extend(base.iter().cloned());
+    out.extend(extra.iter().cloned());
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// The hosts an answer to `ask` puts its secret toward: the ones asked,
+/// and, for one `held` already (an Allow), its own beside them. The Vault
+/// holds them to its cap (`room`) as the ask is made, so its person never
+/// answers a card whose answer would be refused.
+pub fn ask_hosts(ask: &AskSecret, held: Option<&Secret>) -> Vec<String> {
+    join_unique(held.map(|h| h.hosts.as_slice()).unwrap_or_default(), &ask.hosts)
+}
+
+/// What `agent`'s ask puts in its person's Vault as they answer it:
+/// - when `held` is `None`: a new secret with the pasted value (`!allow`),
+///   toward the hosts asked, in the default place, for `agent` alone;
+/// - when `held` is `Some(h)`: an Allow (`allow: true`, no value) keeping
+///   the existing sealed value, place and lent apps, adding `agent`, and
+///   unioning any asked hosts (checked against `HOSTS_MAX` and `AGENTS_MAX`).
+///
+/// An ask never overwrites an existing secret's value or drops lent apps.
+pub fn answered(ask: &AskSecret, agent: &str, held: Option<&Secret>, answer: &AnswerAsk) -> Result<PutSecret, VaultError> {
+    match held {
+        None => {
+            if answer.allow {
+                return Err(VaultError::Ask(format!("{} is not in your vault yet: paste its value to save it", ask.name)));
+            }
+            let value = answer.value.as_deref().map(str::trim).filter(|v| !v.is_empty()).ok_or_else(|| VaultError::Ask("paste the secret first".into()))?;
+            let hosts = ask_hosts(ask, None);
+            Ok(PutSecret { value: Some(value.to_string()), hosts, place: Place::default(), agents: vec![agent.to_string()], apps: vec![], held: None, renew: vec![] })
+        }
+        Some(h) => {
+            if !answer.allow {
+                return Err(VaultError::Ask(format!("you already keep {}: allow it to keep its saved value, or replace it in Settings → Secrets", ask.name)));
+            }
+            if answer.value.is_some() {
+                return Err(VaultError::Ask("Allow keeps the saved secret: it takes no value".into()));
+            }
+            let hosts = ask_hosts(ask, Some(h));
+            if hosts.len() > HOSTS_MAX {
+                return Err(VaultError::Hosts(format!("at most {HOSTS_MAX}, not {}", hosts.len())));
+            }
+            let agents = join_unique(&h.agents, &[agent.to_string()]);
+            if agents.len() > AGENTS_MAX {
+                return Err(VaultError::Agents(format!("at most {AGENTS_MAX}, not {}", agents.len())));
+            }
+            Ok(PutSecret { value: None, hosts, place: h.place.clone(), agents, apps: h.apps.clone(), held: None, renew: vec![] })
+        }
+    }
+}
+
+/// The lives `held` records for those of `agents` and `apps` it already
+/// grants: each keeps the life it was granted (FIN-678), and a name granted
+/// before lives were kept stays without one (it binds as it did). A name
+/// `held` does not grant has none here: its caller names its life.
+pub fn kept_lives(held: Option<&Secret>, agents: &[String], apps: &[AppUse]) -> Lives {
+    let mut kept = Lives::default();
+    let Some(h) = held else { return kept };
+    for a in agents.iter().filter(|a| h.agents.contains(a)) {
+        if let Some(life) = h.lives.agents.get(a) {
+            kept.agents.insert(a.clone(), life.clone());
+        }
+    }
+    for u in apps.iter().filter(|u| h.apps.iter().any(|x| x.app == u.app)) {
+        if let Some(life) = h.lives.apps.get(&u.app) {
+            kept.apps.insert(u.app.clone(), life.clone());
+        }
+    }
+    kept
+}
+
+/// The lives an ask's answer (`answered`'s `put`) grants: the asking
+/// `agent` the life it asked as (`life`, its identity then), and each other
+/// name the secret already grants the life it was granted, so an Allow
+/// adds this agent and never renews a grant to a fragment made again since.
+pub fn answer_lives(held: Option<&Secret>, put: &PutSecret, agent: &str, life: &str) -> Lives {
+    let mut lives = kept_lives(held, &put.agents, &put.apps);
+    lives.agents.insert(agent.to_string(), Some(life.to_string()));
+    lives
+}
+
+/// The agents and apps an edit of `held` (`checked`) grants as they are
+/// now: each `held` does not grant yet, and each agent it renews.
+fn granted_now<'a>(held: Option<&Secret>, checked: &'a Checked) -> (Vec<&'a str>, Vec<&'a str>) {
+    let agents = checked.agents.iter().filter(|a| checked.renew.contains(a) || !held.is_some_and(|h| h.agents.contains(a)));
+    let apps = checked.apps.iter().filter(|u| !held.is_some_and(|h| h.apps.iter().any(|x| x.app == u.app)));
+    (agents.map(String::as_str).collect(), apps.map(|u| u.app.as_str()).collect())
+}
+
+/// The fragments whose lives an edit of `held` (`checked`) asks for: those
+/// it grants as they are now (`edit_lives`).
+pub fn edit_asks<'a>(held: Option<&Secret>, checked: &'a Checked) -> Vec<&'a str> {
+    let (agents, apps) = granted_now(held, checked);
+    agents.into_iter().chain(apps).collect()
+}
+
+/// The lives an edit of a kept secret grants (Settings: one naming the
+/// revision it read): each agent and app `held` already grants keeps its
+/// life (`kept_lives`), so a fragment made again since stays without it;
+/// each it adds, and each agent it renews (its person turning it on
+/// again), the life `now` names for it (its fragment's now, `edit_asks`).
+pub fn edit_lives(held: Option<&Secret>, checked: &Checked, now: &BTreeMap<String, Option<String>>) -> Lives {
+    let mut lives = kept_lives(held, &checked.agents, &checked.apps);
+    let (agents, apps) = granted_now(held, checked);
+    for a in agents {
+        lives.agents.insert(a.to_string(), now.get(a).cloned().flatten());
+    }
+    for u in apps {
+        lives.apps.insert(u.to_string(), now.get(u).cloned().flatten());
+    }
+    lives
+}
+
+/// An ask on its person's card (`GET /api/notices`): `agent_fragment` is the
+/// asking agent's fragment name, `agent` is what its person calls it (its
+/// title, else its label), `picture` its face, and `held` is the secret
+/// currently kept under `ask.name` beside its revision (`"none"` if none).
+/// - a new secret (`None`): the masked field, Save (carrying `{ held }`),
+///   and Decline;
+/// - one already kept (`Some`): no field, Allow (carrying `{ allow: true,
+///   held }`) and Decline, saying what an Allow adds (this agent, new
+///   hosts); Decline alone when that would pass the secret's limits.
+pub fn ask_notice(
+    id: &str,
+    ask: &AskSecret,
+    agent_fragment: &str,
+    agent: &str,
+    picture: Option<String>,
+    expires_at: i64,
+    held: (Option<&Secret>, &str),
+) -> Notice {
+    let route = format!("/api/vault/asks/{id}");
+    let decline = NoticeAction::post("Decline", format!("{route}/decline"), serde_json::json!({}));
+    let (title, detail, field, actions) = match held {
+        (None, revision) => {
+            let goes = match ask.hosts.is_empty() {
+                true => format!("It goes nowhere until you say where, and {agent} never sees it."),
+                false => format!("Only {} would receive it. {agent} gets a stand-in to send there, never the secret itself.", ask.hosts.join(", ")),
+            };
+            (
+                format!("{agent} asks for {}", ask.name),
+                goes,
+                Some(NoticeField { placeholder: "Paste it here".into() }),
+                vec![NoticeAction::post_field("Save", route, serde_json::json!({ "held": revision })), decline],
+            )
+        }
+        (Some(secret), revision) => {
+            let shares = !secret.agents.iter().any(|a| a == agent_fragment);
+            let hosts = join_unique(&secret.hosts, &ask.hosts);
+            let new_hosts: Vec<&str> = hosts.iter().filter(|h| !secret.hosts.contains(h)).map(String::as_str).collect();
+            let title = format!("{agent} asks to use {}", ask.name);
+            let kept = match secret.hosts.is_empty() {
+                true => format!("You already keep {}, parked: sent nowhere yet.", ask.name),
+                false => format!("You already keep {} for {}.", ask.name, secret.hosts.join(", ")),
+            };
+            if hosts.len() > HOSTS_MAX || secret.agents.len() + usize::from(shares) > AGENTS_MAX {
+                let detail = format!("{kept} Allowing this would pass its limit of {HOSTS_MAX} hosts and {AGENTS_MAX} agents: decline it, or change {} in Settings → Secrets.", ask.name);
+                (title, detail, None, vec![decline])
+            } else {
+                let mut grants = Vec::new();
+                if shares {
+                    grants.push(format!("shares it with {agent}"));
+                }
+                if !new_hosts.is_empty() {
+                    grants.push(format!("sends it to {} too", new_hosts.join(", ")));
+                }
+                let does = match grants.is_empty() {
+                    true => "Allowing changes nothing saved.".to_string(),
+                    false => format!("Allowing {}.", grants.join(" and ")),
+                };
+                let other_agents = secret.agents.iter().any(|a| a != agent_fragment);
+                let has_apps = !secret.apps.is_empty();
+                let others = match (!new_hosts.is_empty(), other_agents, has_apps) {
+                    (true, true, true) => " Your other agents and apps that use it can send there too.",
+                    (true, true, false) => " Your other agents that use it can send there too.",
+                    (true, false, true) => " Your apps that use it can send there too.",
+                    _ => "",
+                };
+                let detail = format!("{kept} {does}{others} {agent} gets a stand-in, never the secret itself.");
+                let allow = NoticeAction::post("Allow", route, serde_json::json!({ "allow": true, "held": revision }));
+                (title, detail, None, vec![allow, decline])
+            }
+        }
+    };
+    Notice {
+        id: format!("vault_ask:{id}"),
+        kind: "vault_ask".into(),
+        level: NoticeLevel::Info,
+        title,
+        text: Some(ask.why.trim().to_string()),
+        detail: Some(detail),
+        until: Some(Until { at: expires_at, said: "Expires".into() }),
+        actions,
+        must_answer: false,
+        image: picture,
+        field,
+    }
+}
+
+/// An ask's card (`ask_notice`) for a client that draws no field and may
+/// hide a card's words behind its main action (`GET /api/notices` without
+/// `field=1`: iOS today): no field, and in place of Save or Allow, Open,
+/// the ask's own page (`ask_url`), which draws the whole card. A grant is
+/// never pressed from a card that may not show what it grants.
+pub fn linked(mut notice: Notice, url: &str) -> Notice {
+    let decline = notice.actions.pop();
+    assert!(decline.as_ref().is_some_and(|d| d.label == "Decline"), "an ask's card ends with its Decline");
+    notice.field = None;
+    notice.actions = std::iter::once(NoticeAction::open("Open", url)).chain(decline).collect();
+    notice
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,7 +667,7 @@ mod tests {
     }
 
     fn put(value: &str, hosts: &[&str], place: Place, agents: &[&str]) -> PutSecret {
-        PutSecret { value: Some(value.into()), hosts: hosts.iter().map(|h| h.to_string()).collect(), place, agents: agents.iter().map(|a| a.to_string()).collect(), apps: vec![] }
+        PutSecret { value: Some(value.into()), hosts: hosts.iter().map(|h| h.to_string()).collect(), place, agents: agents.iter().map(|a| a.to_string()).collect(), apps: vec![], held: None, renew: vec![] }
     }
 
     const AGENT: &str = "ada--k3x9";
@@ -711,5 +985,263 @@ mod tests {
             assert!(name_form(bad).is_err(), "{bad:?}");
         }
         assert_eq!(name_form("telegram-bot"), Ok(()));
+    }
+    fn ask(name: &str, why: &str, hosts: &[&str]) -> AskSecret {
+        AskSecret { name: name.into(), why: why.into(), hosts: hosts.iter().map(|h| h.to_string()).collect() }
+    }
+
+    /// Goal: an agent asks for a secret by a Vault name, in one short line,
+    /// toward a secret's hosts. Method: each part valid, then each wrong.
+    #[test]
+    fn an_ask_names_a_secret_why_in_a_line_and_a_secrets_hosts() {
+        assert!(ask_ok(&ask("github", "To push your shop's code", &["api.github.com"]), &catalog(), false).is_ok());
+        assert!(ask_ok(&ask("github", "Kept for later", &[]), &catalog(), false).is_ok(), "no hosts: parked, as a put may be");
+        for (bad, what) in [
+            (ask("openrouter", "a key the deployment offers", &[]), "name"),
+            (ask("GitHub", "x", &[]), "name"),
+            (ask("github", "", &[]), "why"),
+            (ask("github", "   ", &[]), "why"),
+            (ask("github", &"x".repeat(WHY_MAX_CHARS + 1), &[]), "why"),
+            (ask("github", "two\nlines", &[]), "why"),
+            (ask("github", "x", &["https://api.github.com"]), "hosts"),
+            (ask("github", "x", &["*.github.com"]), "hosts"),
+            (ask("github", "x", &["api.fragment.internal"]), "hosts"),
+            (ask("github", "x", &["a.example.com"; 9]), "hosts"),
+        ] {
+            assert!(ask_ok(&bad, &catalog(), false).is_err(), "{what}: {bad:?}");
+        }
+        assert!(ask_ok(&ask("github", &"é".repeat(WHY_MAX_CHARS), &[]), &catalog(), false).is_ok(), "counted in characters, not bytes");
+    }
+
+    #[test]
+    fn an_ask_is_held_to_the_vaults_hosts_as_its_answer_would_be() {
+        use crate::computer::egress::VAULT_HOSTS_MAX;
+        let eight: Vec<String> = (0..VAULT_HOSTS_MAX).map(|i| format!("h{i}.example.com")).collect();
+        // a new secret toward a ninth host: refused as the ask is made, in the cap's words
+        let new = ask_hosts(&ask("ninth", "a ninth", &["h8.example.com"]), None);
+        assert_eq!(new, strings(&["h8.example.com"]));
+        let refused = room(&new, &eight, &eight).expect_err("a ninth host").to_string();
+        assert!(refused.contains("at most 8 hosts") && refused.contains("would make 9"), "{refused}");
+        // a catalog's host is one of the eight too
+        assert!(room(&ask_hosts(&ask("router", "a catalog host", &["openrouter.ai"]), None), &eight, &eight).is_err());
+        // one toward a host the Vault goes to already costs nothing
+        assert_eq!(room(&ask_hosts(&ask("again", "same host", &["h0.example.com"]), None), &eight, &eight), Ok(()));
+        // an Allow's hosts are the kept secret's and the asked ones together
+        let kept = held(&["h7.example.com"], Place::default(), &["other"]);
+        let allow = ask_hosts(&ask("site7", "and a ninth", &["h8.example.com"]), Some(&kept));
+        assert_eq!(allow, strings(&["h7.example.com", "h8.example.com"]));
+        assert!(room(&allow, &eight[..7], &eight).is_err(), "Allow adding a ninth host");
+        assert_eq!(room(&ask_hosts(&ask("site7", "no new host", &[]), Some(&kept)), &eight[..7], &eight), Ok(()));
+    }
+
+    /// Goal: an ask's answer grants the asking agent the life it asked as,
+    /// and every other name its secret grants keeps its own life: an app or
+    /// agent made again since is never renewed by it; a name from before
+    /// lives were kept stays without one.
+    #[test]
+    fn an_answer_grants_the_asker_its_life_and_keeps_the_rest() {
+        let app = |a: &str| AppUse { app: a.into(), key: "KEY".into() };
+        let mut h = held(&["h0.example.com"], Place::default(), &["old-agent", "legacy-agent"]);
+        h.apps = vec![app("bot--1")];
+        h.lives.agents.insert("old-agent".into(), Some("npub-old-agent-life".into()));
+        h.lives.apps.insert("bot--1".into(), Some("npub-first-bot-life".into()));
+        // an Allow: the asker added beside what the secret grants
+        let put = PutSecret { value: None, hosts: vec![], place: Place::default(), agents: vec!["old-agent".into(), "legacy-agent".into(), "asker".into()], apps: vec![app("bot--1")], held: None, renew: vec![] };
+        let lives = answer_lives(Some(&h), &put, "asker", "npub-asker-life");
+        assert_eq!(lives.agents.get("asker"), Some(&Some("npub-asker-life".into())));
+        assert_eq!(lives.agents.get("old-agent"), Some(&Some("npub-old-agent-life".into())), "kept, whatever holds the name now");
+        assert_eq!(lives.agents.get("legacy-agent"), None, "granted before lives: still without one");
+        assert_eq!(lives.apps.get("bot--1"), Some(&Some("npub-first-bot-life".into())));
+        // the asker already granted, as another life: the one it asked as
+        h.lives.agents.insert("asker".into(), Some("npub-earlier-asker".into()));
+        h.agents.push("asker".into());
+        assert_eq!(answer_lives(Some(&h), &put, "asker", "npub-asker-life").agents.get("asker"), Some(&Some("npub-asker-life".into())));
+        // a new secret: the asker alone
+        let save = PutSecret { value: Some("v".into()), hosts: vec![], place: Place::default(), agents: vec!["asker".into()], apps: vec![], held: None, renew: vec![] };
+        let lives = answer_lives(None, &save, "asker", "npub-asker-life");
+        assert_eq!((lives.agents.len(), lives.apps.len()), (1, 0));
+        // kept_lives names nothing a secret does not grant
+        assert!(kept_lives(Some(&h), &["someone-new".into()], &[app("other--2")]).agents.is_empty());
+    }
+
+    /// Goal: a Settings edit keeps each grant it leaves as it was (a
+    /// fragment made again since stays without the secret), grants each
+    /// name it adds the life that name holds now, and grants an agent it
+    /// renews (its person turning it on again) the life it holds now; a
+    /// renew outside an edit, or of an agent it does not name, is refused.
+    #[test]
+    fn an_edit_keeps_what_it_leaves_and_grants_what_it_adds_or_renews_now() {
+        let app = |a: &str| AppUse { app: a.into(), key: "KEY".into() };
+        let mut h = held(&["h0.example.com"], Place::default(), &["kept--k3x9", "remade--k3x9"]);
+        h.apps = vec![app("bot--b4t2")];
+        h.lives.agents.insert("kept--k3x9".into(), Some("npub-first-life".into()));
+        h.lives.agents.insert("remade--k3x9".into(), Some("npub-old-life".into()));
+        h.lives.apps.insert("bot--b4t2".into(), Some("npub-first-bot".into()));
+        let edit = |renew: &[&str]| PutSecret {
+            held: Some("rev1".into()),
+            renew: renew.iter().map(|a| a.to_string()).collect(),
+            apps: vec![app("bot--b4t2")],
+            ..keep(&["h0.example.com"], Place::default(), &["kept--k3x9", "remade--k3x9", "added--k3x9"])
+        };
+        let checked = check("github", &edit(&[]), Some(&Place::default()), &catalog(), false).expect("an edit");
+        assert_eq!(edit_asks(Some(&h), &checked), vec!["added--k3x9"], "only what it adds");
+        let now: BTreeMap<String, Option<String>> = [("added--k3x9".to_string(), Some("npub-added-now".to_string()))].into();
+        let lives = edit_lives(Some(&h), &checked, &now);
+        assert_eq!(lives.agents.get("kept--k3x9"), Some(&Some("npub-first-life".into())), "kept, though a fragment of its name may be another now");
+        assert_eq!(lives.agents.get("remade--k3x9"), Some(&Some("npub-old-life".into())), "made again since: still without it");
+        assert_eq!(lives.agents.get("added--k3x9"), Some(&Some("npub-added-now".into())));
+        assert_eq!(lives.apps.get("bot--b4t2"), Some(&Some("npub-first-bot".into())));
+        // its person turns the agent made again since on: it, as it is now
+        let renewed = check("github", &edit(&["remade--k3x9"]), Some(&Place::default()), &catalog(), false).expect("a renew");
+        assert_eq!(edit_asks(Some(&h), &renewed), vec!["added--k3x9", "remade--k3x9"]);
+        let now: BTreeMap<String, Option<String>> = [("added--k3x9".to_string(), Some("npub-added-now".to_string())), ("remade--k3x9".to_string(), Some("npub-new-life".to_string()))].into();
+        let lives = edit_lives(Some(&h), &renewed, &now);
+        assert_eq!(lives.agents.get("remade--k3x9"), Some(&Some("npub-new-life".into())));
+        assert_eq!(lives.agents.get("kept--k3x9"), Some(&Some("npub-first-life".into())), "the others keep theirs");
+        // a renew is an edit's, of an agent it names
+        let outside = PutSecret { held: None, ..edit(&["remade--k3x9"]) };
+        assert!(matches!(check("github", &outside, Some(&Place::default()), &catalog(), false), Err(VaultError::Agents(e)) if e.contains("held")));
+        assert!(matches!(check("github", &edit(&["someone--k3x9"]), Some(&Place::default()), &catalog(), false), Err(VaultError::Agents(e)) if e.contains("not one of the agents")));
+    }
+
+    fn held(hosts: &[&str], place: Place, agents: &[&str]) -> Secret {
+        Secret {
+            name: "github".into(),
+            hosts: hosts.iter().map(|h| h.to_string()).collect(),
+            place,
+            agents: agents.iter().map(|a| a.to_string()).collect(),
+            apps: vec![],
+            lives: Default::default(),
+            set_at: 1,
+            revision: None,
+        }
+    }
+
+    #[test]
+    fn ask_id_and_url_follow_their_forms() {
+        let id = "0123456789abcdef0123456789abcdef";
+        assert!(ask_id_ok(id));
+        for bad in ["", "0123", &"A".repeat(32), &"g".repeat(32), "../0123456789abcdef0123456789abc"] {
+            assert!(!ask_id_ok(bad), "{bad:?}");
+        }
+        assert_eq!(ask_url("https://finite.chat/", id), format!("https://finite.chat/vault/ask/{id}"));
+        assert_eq!(ask_url("https://finite.chat", id), format!("https://finite.chat/vault/ask/{id}"));
+    }
+
+    /// Goal: an answer makes a new secret for the asking agent alone when none
+    /// is held, and an Allow for an existing secret keeps its sealed value,
+    /// place and lent apps while adding the asking agent and unioning hosts.
+    /// Method: new, shared to second agent (with lent apps preserved), widened
+    /// with new host, and every invalid mix.
+    #[test]
+    fn an_answer_makes_a_new_secret_or_allows_an_existing_one_without_overwriting() {
+        let new_ans = AnswerAsk { held: "none".into(), value: Some(" ghp_abc \n".into()), allow: false };
+        let new = answered(&ask("github", "push", &["uploads.github.com", "api.github.com"]), AGENT, None, &new_ans).expect("answered");
+        assert_eq!(new, PutSecret { value: Some("ghp_abc".into()), hosts: vec!["api.github.com".into(), "uploads.github.com".into()], place: Place::default(), agents: vec![AGENT.into()], apps: vec![], held: None, renew: vec![] }, "trimmed as a paste ends");
+        assert!(check("github", &new, None, &catalog(), false).is_ok());
+
+        for blank in [None, Some(String::new()), Some("  \n".into())] {
+            let bad = AnswerAsk { held: "none".into(), value: blank.clone(), allow: false };
+            assert!(matches!(answered(&ask("github", "push", &[]), AGENT, None, &bad), Err(VaultError::Ask(_))), "{blank:?}");
+        }
+        assert!(matches!(
+            answered(&ask("github", "push", &[]), AGENT, None, &AnswerAsk { held: "none".into(), value: None, allow: true }),
+            Err(VaultError::Ask(_))
+        ), "cannot Allow when no secret exists");
+
+        // existing secret: second agent allowed, keeping value, place and lent apps, adding agent & unioning hosts
+        let custom_place = Place { header: Some("x-token".into()), format: Some("Token {}".into()), ..Place::default() };
+        let lent = vec![AppUse { app: APP.into(), key: "BOT_TOKEN".into() }];
+        let mut existing = held(&["api.github.com"], custom_place.clone(), &[AGENT]);
+        existing.apps = lent.clone();
+        let allow_ans = AnswerAsk { held: "rev1".into(), value: None, allow: true };
+        let shared = answered(&ask("github", "upload", &["uploads.github.com"]), "bea--k3x9", Some(&existing), &allow_ans).expect("allowed");
+        assert_eq!(shared, PutSecret {
+            value: None,
+            hosts: vec!["api.github.com".into(), "uploads.github.com".into()],
+            place: custom_place.clone(),
+            agents: vec![AGENT.into(), "bea--k3x9".into()],
+            apps: lent,
+            held: None,
+            renew: vec![],
+        });
+        assert!(check("github", &shared, Some(&existing.place), &catalog(), false).is_ok());
+
+        // existing secret: refuses overwrite (allow: false) or value on Allow
+        assert!(matches!(
+            answered(&ask("github", "rotate", &[]), AGENT, Some(&existing), &AnswerAsk { held: "rev1".into(), value: Some("new_val".into()), allow: false }),
+            Err(VaultError::Ask(_))
+        ));
+        assert!(matches!(
+            answered(&ask("github", "share", &[]), "bea--k3x9", Some(&existing), &AnswerAsk { held: "rev1".into(), value: Some("new_val".into()), allow: true }),
+            Err(VaultError::Ask(_))
+        ));
+        // exceeding host cap on union is refused
+        let eight = held(&["a.example.com", "b.example.com", "c.example.com", "d.example.com", "e.example.com", "f.example.com", "g.example.com", "h.example.com"], Place::default(), &[AGENT]);
+        assert!(matches!(
+            answered(&ask("github", "more", &["i.example.com"]), "bea--k3x9", Some(&eight), &allow_ans),
+            Err(VaultError::Hosts(_))
+        ));
+    }
+
+    /// Goal: the card says who asks, why, where it goes, and that the
+    /// agent never sees it: Save + masked field for a new secret, and
+    /// Allow + Decline (no field, carrying held revision) when the secret
+    /// already exists (sharing to another agent, widening hosts, or
+    /// changing nothing). Method: every card variant on the wire.
+    #[test]
+    fn the_card_says_who_why_where_and_carries_the_field_or_allow() {
+        let id = "0123456789abcdef0123456789abcdef";
+        let n = ask_notice(id, &ask("github", "To push your shop's code", &["api.github.com"]), AGENT, "Juniper", Some("/p".into()), 9, (None, "none"));
+        assert_eq!(n.title, "Juniper asks for github");
+        assert_eq!(n.text.as_deref(), Some("To push your shop's code"));
+        assert_eq!(n.detail.as_deref(), Some("Only api.github.com would receive it. Juniper gets a stand-in to send there, never the secret itself."));
+        assert_eq!(n.until, Some(Until { at: 9, said: "Expires".into() }));
+        assert_eq!(n.actions[0].body, Some(serde_json::json!({ "held": "none" })));
+        assert!(n.field.is_some() && n.actions[0].field && n.actions[0].post.as_deref() == Some("/api/vault/asks/0123456789abcdef0123456789abcdef"));
+        assert!(!n.actions[1].field && n.actions[1].post.as_deref() == Some("/api/vault/asks/0123456789abcdef0123456789abcdef/decline"));
+
+        let open = linked(n.clone(), "https://finite.chat/vault/ask/a1");
+        assert!(open.field.is_none() && open.title == n.title && open.detail == n.detail, "{open:?}");
+        assert_eq!(open.actions.iter().map(|a| (a.label.as_str(), a.open.as_deref(), a.post.is_some())).collect::<Vec<_>>(), [("Open", Some("https://finite.chat/vault/ask/a1"), false), ("Decline", None, true)]);
+        let parked = ask_notice(id, &ask("github", "Kept for later", &[]), AGENT, "Juniper", None, 9, (None, "none"));
+        assert_eq!(parked.detail.as_deref(), Some("It goes nowhere until you say where, and Juniper never sees it."));
+
+        // Another agent asking for an existing secret (same hosts): Allow + Decline, no field
+        let existing = held(&["api.github.com"], Place::default(), &[AGENT]);
+        let share = ask_notice(id, &ask("github", "Review PRs", &["api.github.com"]), "bea--k3x9", "Bea", None, 9, (Some(&existing), "rev1"));
+        assert_eq!(share.title, "Bea asks to use github");
+        assert!(share.field.is_none());
+        assert_eq!(share.actions.len(), 2);
+        assert_eq!(share.actions[0].label, "Allow");
+        assert!(!share.actions[0].field);
+        assert_eq!(share.actions[0].body, Some(serde_json::json!({ "allow": true, "held": "rev1" })));
+        assert_eq!(share.actions[1].label, "Decline");
+        assert_eq!(share.detail.as_deref(), Some("You already keep github for api.github.com. Allowing shares it with Bea. Bea gets a stand-in, never the secret itself."));
+
+        // Another agent asking for an existing secret + new host: calls out new host & other agents
+        let widen = ask_notice(id, &ask("github", "Upload release", &["uploads.github.com"]), "bea--k3x9", "Bea", None, 9, (Some(&existing), "rev1"));
+        assert_eq!(widen.detail.as_deref(), Some("You already keep github for api.github.com. Allowing shares it with Bea and sends it to uploads.github.com too. Your other agents that use it can send there too. Bea gets a stand-in, never the secret itself."));
+
+        // Widening hosts on a secret also lent to an app calls out apps too
+        let mut lent_existing = existing.clone();
+        lent_existing.apps.push(AppUse { app: APP.into(), key: "BOT_TOKEN".into() });
+        let widen_lent = ask_notice(id, &ask("github", "Upload release", &["uploads.github.com"]), "bea--k3x9", "Bea", None, 9, (Some(&lent_existing), "rev1"));
+        assert!(widen_lent.detail.as_deref().is_some_and(|d| d.contains("other agents and apps")), "{:?}", widen_lent.detail);
+
+        // Same agent asking to widen hosts
+        let same_widen = ask_notice(id, &ask("github", "Upload release", &["uploads.github.com"]), AGENT, "Juniper", None, 9, (Some(&existing), "rev1"));
+        assert!(same_widen.detail.as_deref().is_some_and(|d| d.contains("Allowing sends it to uploads.github.com too.") && !d.contains("other agents")), "{:?}", same_widen.detail);
+        assert_eq!(same_widen.actions[0].label, "Allow");
+
+        // Same agent already has secret and host: Allow changes nothing
+        let same_have = ask_notice(id, &ask("github", "Need token", &["api.github.com"]), AGENT, "Juniper", None, 9, (Some(&existing), "rev1"));
+        assert!(same_have.field.is_none() && same_have.actions[0].label == "Allow");
+        assert!(same_have.detail.as_deref().is_some_and(|d| d.contains("Allowing changes nothing saved.")), "{:?}", same_have.detail);
+
+        // Host cap exceeded: Decline alone
+        let eight = held(&["a.example.com", "b.example.com", "c.example.com", "d.example.com", "e.example.com", "f.example.com", "g.example.com", "h.example.com"], Place::default(), &[AGENT]);
+        let capped = ask_notice(id, &ask("github", "One more", &["i.example.com"]), "bea--k3x9", "Bea", None, 9, (Some(&eight), "rev8"));
+        assert!(capped.field.is_none() && capped.actions.len() == 1 && capped.actions[0].label == "Decline");
     }
 }
