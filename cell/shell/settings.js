@@ -250,9 +250,10 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
       read("/api/connections"),
       read("/api/ledger/uses"),
       read("/api/vault"),
+      read("/api/vault/sources"),
     ]), readConnectors()]);
     if (lost()) return;
-    const [ledger, mySeat, linked, uses, vault] = reads.map((r) => r.value ?? null);
+    const [ledger, mySeat, linked, uses, vault, vaultSources] = reads.map((r) => r.value ?? null);
     // what failed on its way is read again by itself once these render
     const settle = () => readAgain(ticket, reads.filter((r) => r.error));
     if (mySeat) setGuest(mySeat.guest);
@@ -358,7 +359,7 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
     const drawn = agentsDrawn(linked);
     const agents = section("Agents", ...drawn.out);
     const connections = connectionsSection(linked, uses);
-    const secrets = secretsSection ? secretsSection(vault) : null;
+    const secrets = secretsSection ? secretsSection(vault, vaultSources) : null;
     const skills = skillsSection();
     if (lost()) return;
     drawnAgents = { section: agents, linked, roster: rosterOf(), cards: drawn.cards };

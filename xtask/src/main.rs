@@ -180,6 +180,7 @@ mod markdown_dom;
 mod continue_js;
 mod rollout;
 mod schema_lock;
+mod vault_adapter;
 mod skills_catalog;
 mod wire;
 // CI's freshness of its cached builds, compiled by itself with rustc
@@ -190,6 +191,7 @@ mod secret;
 mod stripe;
 
 const DEV_PORT: u16 = 8790;
+const DEV_VAULT_PORT: u16 = 8791;
 const DEV_CODESTORAGE_PORT: u16 = 8792;
 const DEV_WORKOS_PORT: u16 = 8794;
 /// The Workers AI fake behind the model route (`FRAGMENT_AI_URL`): dev
@@ -258,12 +260,13 @@ fn build() -> Result<()> {
     build::cell()
 }
 
-/// `cargo xtask build [--dev]`.
+/// `cargo xtask build [--dev | --vault-adapter]`.
 fn build_cmd(args: &[String]) -> Result<()> {
     match args {
         [] => build(),
+        [adapter] if adapter == "--vault-adapter" => vault_adapter::dry_run(&devstack::Tools::locate()?),
         [dev] if dev == "--dev" => build::cell_as(build::Profile::Dev),
-        _ => bail!("build takes --dev alone, not {args:?}"),
+        _ => bail!("build takes --dev or --vault-adapter alone, not {args:?}"),
     }
 }
 
@@ -283,18 +286,20 @@ fn dev_models() -> Result<String> {
 struct DevArgs {
     clean: bool,
     real_agent: bool,
+    real_vault: bool,
     models: Option<std::path::PathBuf>,
     celld: bool,
     codestore: devstack::codestore::Kind,
 }
 
 fn dev_args(args: &[String]) -> Result<DevArgs> {
-    let mut out = DevArgs { clean: false, real_agent: false, models: None, celld: false, codestore: devstack::codestore::Kind::Fake };
+    let mut out = DevArgs { clean: false, real_agent: false, real_vault: false, models: None, celld: false, codestore: devstack::codestore::Kind::Fake };
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--clean" => out.clean = true,
             "--real-agent" => out.real_agent = true,
+            "--real-vault" => out.real_vault = true,
             "--models" => out.models = Some(it.next().context("--models names a deployment's config")?.into()),
             "--runtime" => {
                 out.celld = match it.next().map(String::as_str) {
@@ -304,7 +309,7 @@ fn dev_args(args: &[String]) -> Result<DevArgs> {
                 }
             }
             "--codestore" => out.codestore = devstack::codestore::Kind::parse(it.next().map(String::as_str).unwrap_or_default())?,
-            other => bail!("dev takes --clean, --real-agent, --models <config>, --runtime <wrangler|celld> and --codestore <fake|macrofiche|external>, not {other:?}"),
+            other => bail!("dev takes --clean, --real-agent, --real-vault, --models <config>, --runtime <wrangler|celld> and --codestore <fake|macrofiche|external>, not {other:?}"),
         }
     }
     if out.models.is_some() && !out.real_agent {
@@ -315,12 +320,23 @@ fn dev_args(args: &[String]) -> Result<DevArgs> {
 
 fn dev(args: &[String]) -> Result<()> {
     let args = dev_args(args)?;
+    let port = if args.real_vault { DEV_VAULT_PORT } else { DEV_PORT };
+    // Distinct loopback hostnames keep `fragment_session` cookies separate
+    // when `--real-vault` runs beside regular dev (browsers share cookies
+    // across ports on the same host).
+    let platform_host = if args.real_vault { "vault.localhost" } else { "127.0.0.1" };
+    let platform_url = format!("http://{platform_host}:{port}");
+    let host_suffix = if args.real_vault { "vault.fragment.localhost" } else { "fragment.localhost" };
+    // The password manager prototype can run beside the normal dev
+    // stack, so its vendor fakes take their own free loopback ports.
+    let fake_port = |default| if args.real_vault { 0 } else { default };
     // the runtime: wrangler's local workerd, or celld (docs/self-host.md,
     // seam 1), located first: a missing CELLD_BIN stops the run at once
     let celld = args.celld.then(devstack::celld::CelldTools::locate).transpose()?;
     if args.real_agent && celld.as_ref().is_some_and(|c| !c.engine.computers()) {
         bail!("--real-agent runs computers on our Hermes image, and this celld node runs none: set CELLD_CONTAINER_ENGINE=krun:<the engine's socket> (docs/self-host.md, seam 2)");
     }
+    anyhow::ensure!(!args.real_vault || celld.is_none(), "--real-vault uses the private Workers service binding under wrangler dev");
     // its models and key are read before anything builds
     let real = args.real_agent.then(|| dev_agent::RealAgent::read(args.models.as_deref())).transpose()?;
     // a self-hosted stack's own models (FRAGMENT_MODELS_FILE; docs/self-host.md, seam 3)
@@ -333,12 +349,23 @@ fn dev(args: &[String]) -> Result<()> {
     // the pinned Node and node_modules first: one that cannot be had stops
     // the run before a build
     let tools = devstack::Tools::locate()?;
-    // dev's build, as wrangler's rebuild makes it (cell/wrangler.jsonc)
-    build::cell_as(build::Profile::Dev)?;
+    // `--real-vault` keeps its own staged project, Wrangler state, fakes and
+    // sealing key so it can run beside regular dev without sharing persisted
+    // Vaults or sending a real Service Account token to the loopback fake.
+    let state_dir = if args.real_vault { devstack::repo_root().join("target/devstack/real-vault") } else { devstack::repo_root().join("target/devstack") };
+    let secret_name = |name: &str| if args.real_vault { format!("real-vault/{name}") } else { name.to_string() };
+    let project = if args.real_vault {
+        build::cell()?;
+        devstack::stage_project(&state_dir.join("cell"))?
+    } else {
+        // dev's build, as wrangler's rebuild makes it (cell/wrangler.jsonc)
+        build::cell_as(build::Profile::Dev)?;
+        devstack::cell_dir()
+    };
     let clean = args.clean;
-    let state = devstack::repo_root().join("target/devstack/codestorage.json");
-    let macrofiche_dir = devstack::repo_root().join("target/devstack/macrofiche");
-    let workos_users = devstack::repo_root().join("target/devstack/workos.json");
+    let state = state_dir.join("codestorage.json");
+    let macrofiche_dir = state_dir.join("macrofiche");
+    let workos_users = state_dir.join("workos.json");
     if clean {
         // the fake's and dev's own macrofiche's repos, never an external
         // store's, wherever it keeps them
@@ -350,11 +377,12 @@ fn dev(args: &[String]) -> Result<()> {
         }
         let _ = std::fs::remove_file(&workos_users);
         // the node's state too, before the fleet seeds its local store again
-        devstack::clear_state(&devstack::cell_dir())?;
+        devstack::clear_state(&project)?;
     }
-    let store = dev_codestore(args.codestore)?;
+    let store = dev_codestore(args.codestore, &state_dir, &secret_name("codestorage-org-key.pem"), fake_port(DEV_CODESTORAGE_PORT))?;
     // sign-in: a real WorkOS environment when its files are named (its
-    // redirect URI must include http://127.0.0.1:8790/auth/callback); else
+    // redirect URI must include <platform_url>/auth/callback, i.e.
+    // http://127.0.0.1:8790/auth/callback or http://vault.localhost:8791/auth/callback); else
     // on celld the identity door, as a self-hosted box signs people in;
     // else the WorkOS fake
     let read = |var: &str| -> Result<Option<String>> {
@@ -373,23 +401,23 @@ fn dev(args: &[String]) -> Result<()> {
             (vars, None)
         }
         _ => {
-            let fake = dev_workos_fake(&devstack::cell_dir(), &workos_users, DEV_WORKOS_PORT)?;
+            let fake = dev_workos_fake(&project, &workos_users, fake_port(DEV_WORKOS_PORT))?;
             (devstack::WorkOsVars { client_id: DEV_WORKOS_CLIENT.into(), api_key: DEV_WORKOS_KEY.into(), api_url: Some(fake.url.clone()) }, Some(fake))
         }
     };
     // an operator key no person holds, the dev node's own, so a person is
     // wiped here as on a deployment (`fragment operator wipe`), and signs in
     // again as a new one: a fresh agent's first run
-    let operator_file = devstack::repo_root().join("target/devstack/operator-key");
-    let operator = devstack::dev_secret("operator-key", || fragment_nip98::Keys::generate().secret_hex())?;
+    let operator_file = state_dir.join("operator-key");
+    let operator = devstack::dev_secret(&secret_name("operator-key"), || fragment_nip98::Keys::generate().secret_hex())?;
     let operator = fragment_nip98::Keys::from_secret_hex(operator.trim()).with_context(|| format!("{} holds an operator key (64 hex)", operator_file.display()))?;
-    let ai = fragment_fakes::workers_ai::WorkersAi::start(DEV_AI_PORT)?;
+    let ai = fragment_fakes::workers_ai::WorkersAi::start(fake_port(DEV_AI_PORT))?;
     // the cell's own secrets: wrangler's local store, or on celld its node's
     // backend, a file of their values or OpenBao (docs/self-host.md, seam 12)
     let openbao = dev_openbao(celld.is_some(), clean, DEV_OPENBAO_PORT)?;
-    let mailer = fragment_fakes::mail::Mailer::start(DEV_MAIL_PORT, true)?;
-    let stripe = fragment_fakes::stripe::Stripe::start(DEV_STRIPE_PORT, DEV_STRIPE_KEY)?;
-    stripe.set_endpoint(&format!("http://127.0.0.1:{DEV_PORT}/api/stripe/webhook"), DEV_STRIPE_WEBHOOK);
+    let mailer = fragment_fakes::mail::Mailer::start(fake_port(DEV_MAIL_PORT), true)?;
+    let stripe = fragment_fakes::stripe::Stripe::start(fake_port(DEV_STRIPE_PORT), DEV_STRIPE_KEY)?;
+    stripe.set_endpoint(&format!("{platform_url}/api/stripe/webhook"), DEV_STRIPE_WEBHOOK);
     let workos_label = match (&workos.api_url, &door) {
         (Some(u), Some(d)) => format!("the identity door at {u}, signing people in at {} (the OpenID Connect fake: sign in as any email)", d.provider.url),
         (Some(u), None) => format!("{u} (the fake)"),
@@ -410,12 +438,15 @@ fn dev(args: &[String]) -> Result<()> {
     if let Some(key) = firecrawl_key.clone() {
         operator_key_values.push(("firecrawl".to_string(), key));
     }
+    let fake_vault = (!args.real_vault).then(|| fragment_fakes::vault_adapter::VaultAdapter::start(0)).transpose()?;
+    let vault_source = devstack::vault::PROTOTYPE_SOURCE;
+    let vault_sources = vec![devstack::vault::descriptor(&devstack::repo_root(), vault_source)?];
     let fleet = devstack::Fleet {
-        host_secret: devstack::dev_secret("host-secret", || devstack::random_hex(32))?,
+        host_secret: devstack::dev_secret(&secret_name("host-secret"), || devstack::random_hex(32))?,
         codestorage_org: store.org.clone(),
         codestorage_key_pem: store.key_pem.clone(),
         codestorage_url: store.url.clone(),
-        host_suffix: "fragment.localhost".into(),
+        host_suffix: host_suffix.into(),
         host_label_suffix: None,
         // A dev fragment's pins move by its own moves, the CLI's refresh, and this poll.
         poll_interval_s: 10,
@@ -426,6 +457,8 @@ fn dev(args: &[String]) -> Result<()> {
         // --real-agent puts the text tiers on real models
         ai_url: Some(ai.url.clone()),
         ai_gateway: None,
+        vault_sources,
+        vault_adapter_url: fake_vault.as_ref().map(|fake| fake.url.clone()),
         // and a plain stack's, the cell's defaults with its transcriptions
         // on the fake's Whisper (`dev_models`)
         models: Some(match named {
@@ -453,7 +486,7 @@ fn dev(args: &[String]) -> Result<()> {
         // dev's glance reads no logs: it says they are not configured
         observability: None,
         // the CLI's host: sign-in and approvals happen where it points
-        platform_url: format!("http://127.0.0.1:{DEV_PORT}"),
+        platform_url: platform_url.clone(),
         inbox_url: None,
         // dev's one release, the cell's `dev`
         deploy_id: None,
@@ -502,28 +535,38 @@ fn dev(args: &[String]) -> Result<()> {
             (Some(_), Some((bao, _))) => devstack::Secrets::OpenBao(bao.target()),
         },
     };
-    fleet.configure(Some(&tools), &devstack::cell_dir())?;
+    fleet.configure(Some(&tools), &project)?;
+    let mut services = vec![];
+    if args.real_vault {
+        let path = devstack::local_config(&project);
+        let mut cell = devstack::read_jsonc(&path)?;
+        let cell_name = cell["name"].as_str().context("the local cell config has a Worker name")?;
+        let name = vault_adapter::worker_name(cell_name, vault_source);
+        services.push(vault_adapter::build(&tools, vault_source, &name)?);
+        vault_adapter::bind(&mut cell, vault_source, &name)?;
+        std::fs::write(path, serde_json::to_vec_pretty(&cell)?)?;
+    }
     // the cell's token, renewed while the stack runs (each start renews it too)
     let _renewer = openbao.as_ref().map(|(bao, _)| devstack::openbao::Renewer::start(bao.target(), devstack::openbao::RENEW_EVERY));
     let opts = devstack::NodeOptions {
-        project: devstack::cell_dir(),
-        listener: devstack::hold_port(DEV_PORT)?,
-        log_dir: devstack::repo_root().join("target/devstack"),
+        project: project.clone(),
+        listener: devstack::hold_port(port)?,
+        log_dir: state_dir,
         // in the terminal's group: Ctrl-C stops it with xtask
         own_group: false,
     };
     let (node, took) = match &celld {
-        None => devstack::Node::start(&tools, &opts)?,
+        None => devstack::Node::start_with_services(&tools, &opts, &services)?,
         Some(celld) => devstack::celld::start(celld, &opts)?,
     };
-    println!("fragment dev: {} (ready in {took:.1?}; Ctrl-C stops it)", node.base);
+    println!("fragment dev: {platform_url} (ready in {took:.1?}; Ctrl-C stops it)");
     match &celld {
         None => println!("  runtime:      wrangler dev (workerd)"),
         Some(c) if c.engine.computers() => println!("  runtime:      celld dev ({}): computers on {}, no cards, no icons drawn (docs/self-host.md)", c.celld.display(), c.engine.value()),
         Some(c) => println!("  runtime:      celld dev ({}): no computers, no cards, no icons drawn (docs/self-host.md)", c.celld.display()),
     }
     println!("  node log:     {}", node.log.display());
-    println!("  fragments:    http://<name>.fragment.localhost:{DEV_PORT}/");
+    println!("  fragments:    http://<name>.{host_suffix}:{port}/");
     println!("  code.storage: {}", store.said);
     match &real {
         Some(r) => {
@@ -549,11 +592,11 @@ fn dev(args: &[String]) -> Result<()> {
             bao.layout().dir.display(),
             bao.layout().log().display()
         ),
-        None if celld.is_some() => println!("  secrets:      celld's file of their values ({}, FRAGMENT_SECRETS_BACKEND=vars: `celld dev`'s alone)", devstack::celld::secrets_file(&devstack::cell_dir()).display()),
+        None if celld.is_some() => println!("  secrets:      celld's file of their values ({}, FRAGMENT_SECRETS_BACKEND=vars: `celld dev`'s alone)", devstack::celld::secrets_file(&project).display()),
         None => println!("  secrets:      wrangler's local Secrets Store"),
     }
 
-    println!("  sign-in:      http://127.0.0.1:{DEV_PORT}/ via {workos_label}");
+    println!("  sign-in:      {platform_url}/ via {workos_label}");
     if workos_fake.is_some() {
         println!("  connections:  {DEV_CONNECTION} (the WorkOS fake's stand-in: connects at once, nothing real)");
     }
@@ -561,8 +604,12 @@ fn dev(args: &[String]) -> Result<()> {
     if firecrawl_key.is_some() {
         println!("  firecrawl:    api.firecrawl.dev (operator key from {DEV_FIRECRAWL_KEY_FILE_ENV})");
     }
-    println!("  try one:      cargo xtask try todo | inbox   (in another terminal)");
-    println!("  wipe someone: fragment --host http://127.0.0.1:{DEV_PORT} operator wipe <email> --yes --key-file {}", operator_file.display());
+    if args.real_vault {
+        println!("  vault setup:  {platform_url}/settings");
+    } else {
+        println!("  try one:      cargo xtask try todo | inbox   (in another terminal)");
+    }
+    println!("  wipe someone: fragment --host {platform_url} operator wipe <email> --yes --key-file {}", operator_file.display());
     // Ctrl-C stops the node, and xtask outlives it to remove the containers
     // it left (wrangler's teardown removes its computers, not their
     // sidecars), and notes it: a stop asked for
@@ -572,6 +619,7 @@ fn dev(args: &[String]) -> Result<()> {
     // (`on_termination`; Ctrl-C, outlived here, still reaches the node
     // itself). A stop asked for, so it exits 0 (devstack's watch.rs)
     let engine = celld.as_ref().map(|c| c.engine.clone());
+    let cleanup_project = project.clone();
     devstack::signals::on_termination(move |signal| {
         use std::io::Write;
         // its terminal may be gone (SIGHUP): a print that fails is no reason
@@ -579,8 +627,8 @@ fn dev(args: &[String]) -> Result<()> {
         let mut out = std::io::stdout();
         let _ = writeln!(out, "\nsignal {signal}: dev stopped its node and browsers, and removes its containers");
         let removed = match &engine {
-            Some(engine) => engine.remove(&devstack::cell_dir()),
-            None => devstack::containers::remove(&devstack::cell_dir()).map(|r| r.containers),
+            Some(engine) => engine.remove(&cleanup_project),
+            None => devstack::containers::remove(&cleanup_project).map(|r| r.containers),
         };
         let _ = match removed {
             Ok(n) => writeln!(out, "removed {n} containers the dev node left"),
@@ -604,8 +652,8 @@ fn dev(args: &[String]) -> Result<()> {
     // the runtime's own containers: wrangler's in Docker, or celld's VMs on
     // its krun engine (a node that stops reaps its own)
     let removed = match &celld {
-        Some(c) => c.engine.remove(&devstack::cell_dir())?,
-        None => devstack::containers::remove(&devstack::cell_dir())?.containers,
+        Some(c) => c.engine.remove(&project)?,
+        None => devstack::containers::remove(&project)?.containers,
     };
     println!("removed {removed} containers the dev node left");
     end.result()
@@ -628,17 +676,16 @@ struct DevStore {
     macrofiche: Option<devstack::codestore::Macrofiche>,
 }
 
-fn dev_codestore(kind: devstack::codestore::Kind) -> Result<DevStore> {
+fn dev_codestore(kind: devstack::codestore::Kind, state_dir: &Path, key_name: &str, port: u16) -> Result<DevStore> {
     use devstack::codestore::{ExternalStore, Kind, Macrofiche, MacroficheOptions};
-    let root = devstack::repo_root();
     match kind {
         Kind::Fake => {
-            let key = devstack::dev_secret("codestorage-org-key.pem", fragment_fakes::codestorage::generate_org_key_pem)?;
+            let key = devstack::dev_secret(key_name, fragment_fakes::codestorage::generate_org_key_pem)?;
             let fake = fragment_fakes::codestorage::CodeStorage::start(fragment_fakes::codestorage::Options {
                 org: DEV_ORG.into(),
                 org_key_pem: Some(key.clone()),
-                state_file: Some(root.join("target/devstack/codestorage.json")),
-                port: DEV_CODESTORAGE_PORT,
+                state_file: Some(state_dir.join("codestorage.json")),
+                port,
                 ..Default::default()
             })?;
             let said = format!("{} (the fake)", fake.url);
@@ -646,13 +693,13 @@ fn dev_codestore(kind: devstack::codestore::Kind) -> Result<DevStore> {
         }
         Kind::Macrofiche => {
             let bin = devstack::codestore::macrofiche_bin()?;
-            let key = devstack::dev_secret("codestorage-org-key.pem", fragment_fakes::codestorage::generate_org_key_pem)?;
+            let key = devstack::dev_secret(key_name, fragment_fakes::codestorage::generate_org_key_pem)?;
             let opts = MacroficheOptions {
-                dir: root.join("target/devstack/macrofiche"),
-                port: DEV_CODESTORAGE_PORT,
+                dir: state_dir.join("macrofiche"),
+                port,
                 org: DEV_ORG.into(),
                 key_pem: key.clone(),
-                log_dir: root.join("target/devstack"),
+                log_dir: state_dir.to_path_buf(),
             };
             let (m, took) = Macrofiche::start(&bin, &opts)?;
             let said = format!("{} (macrofiche {}, ready in {took:.1?}; its state {}, its log {})", m.url, bin.display(), opts.state().display(), m.log.display());
@@ -1176,7 +1223,7 @@ fn main() -> Result<()> {
         Some("stripe") => deploy::stripe(&args[1..]),
         Some("image") => image::image(&args[1..]),
         Some("cli-release") => cli_release::run(&args[1..]),
-        _ => bail!("usage: cargo xtask build [--dev] | dev [--clean] | try <template> [name] | e2e [--build-only | --no-build] [--only | --except <section>[,...] | --shard <k>/<n>] [--rehearse] | e2e --hosted --config <file> --branch <name> [--dry-run | --sweep] | check | audit | box pack --celld <path> --computer-image <ref> [--cli <version>] [--out <dir>] [--version <id>] | schema-lock | wire | skills-catalog | secret set <name> | gen <name> | list --config <file> | deploy --config <file> [--branch <name>] [--pinned-only] [--no-build] | image push <image> | copy <image> | disk <reference> --from <reference> --repository <name> --tag <tag> [--summary <file>] | teardown --config <file> --branch <name>"),
+        _ => bail!("usage: cargo xtask build [--dev | --vault-adapter] | dev [--clean] [--real-vault] | try <template> [name] | e2e [--build-only | --no-build] [--only | --except <section>[,...] | --shard <k>/<n>] [--rehearse] | e2e --hosted --config <file> --branch <name> [--dry-run | --sweep] | check | audit | box pack --celld <path> --computer-image <ref> [--cli <version>] [--out <dir>] [--version <id>] | schema-lock | wire | skills-catalog | secret set <name> | gen <name> | list --config <file> | deploy --config <file> [--branch <name>] [--pinned-only] [--no-build] | image push <image> | copy <image> | disk <reference> --from <reference> --repository <name> --tag <tag> [--summary <file>] | teardown --config <file> --branch <name>"),
     }
 }
 
