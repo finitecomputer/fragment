@@ -8,7 +8,7 @@
 import { DurableObject, WorkerEntrypoint, WorkflowEntrypoint } from "cloudflare:workers";
 import { DirectoryBackup, DirectoryBackupGateway as SandboxGateway, SandboxBackupError, SandboxFileError } from "@cloudflare/sandbox";
 import { readAgain, restoreChecked } from "./backups.mjs";
-import { CLOCK_LOOK_MS, REAL_CLOCK, after, movedClock } from "./clock.mjs";
+import { REAL_CLOCK, after, movedClock } from "./clock.mjs";
 import { intercept, interceptSwap, settled, startIntercepted } from "./intercepts.mjs";
 import { fpacRoute } from "./fpac.mjs";
 import { relay } from "./relay.mjs";
@@ -669,8 +669,16 @@ class ContainerHost {
   async snapshot(generation, name, ms, slowMs) {
     if (generation !== this.#generation) throw new Error(`start ${generation} is not the running one`);
     if (slowMs > 0) {
+      // the made-up one ends at its hold's end or its bound, whichever
+      // comes first on its clock: known now, so a move past both ends it
+      // as that much time would
       this.#heldUntil = this.#clock.now() + slowMs;
-      return bounded("the snapshot", ms, () => this.#unheld().then(() => `lever-${name}`), this.#clock);
+      if (slowMs <= ms) {
+        await this.#unheld();
+        return `lever-${name}`;
+      }
+      await new Promise((r) => after(ms, this.#clock, r));
+      throw new Overdue("the snapshot", ms);
     }
     const s = await bounded("the snapshot", ms, () => this.#c.snapshotContainer({ name }), this.#clock);
     return s.id;
@@ -698,15 +706,11 @@ class ContainerHost {
     return !this.#runs;
   }
 
-  // Once the lever's snapshot no longer holds the container (at once if
-  // none does), on its clock. Bounded: its clock never runs slower than
-  // real time, so it ends by the hold's end.
-  async #unheld() {
-    for (;;) {
-      const left = this.#heldUntil - this.#clock.now();
-      if (left <= 0) return;
-      await new Promise((r) => setTimeout(r, this.#clock.looks ? Math.min(left, CLOCK_LOOK_MS) : left));
-    }
+  // Once the lever's snapshot no longer holds the container (a timer's
+  // turn on, if none does), on its clock (`after`: one timer where no
+  // lever moves it).
+  #unheld() {
+    return new Promise((r) => after(Math.max(0, this.#heldUntil - this.#clock.now()), this.#clock, r));
   }
 
   // The runtime's idle stop put `ms` past its last use, start `generation`'s

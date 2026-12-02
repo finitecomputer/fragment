@@ -518,6 +518,15 @@ impl Clock {
         js::now_ms() + self.offset_ms
     }
 
+    /// `real`, a time another object gave (real time, as every object but
+    /// this keeps), on this clock: what it compares that time with reads it
+    /// so. Taken with the offset as it stands, a time from before a later
+    /// move reads later than it was, never earlier: a record's wake is
+    /// owed, not taken up; an export waits for a newer save, not an older.
+    fn own(self, real: i64) -> i64 {
+        real + self.offset_ms
+    }
+
     /// `meter`, as its owner's ledger is handed it: its rows' times (on
     /// this clock) less the lever's offset, so the ledger's own checks of
     /// time (`CLOCK_SKEW_MS`, a row's month) read real time, as every
@@ -4345,6 +4354,8 @@ impl ComputerCell {
                 v["stallUnhold"] = json!(self.meta(MetaKey::StallUnhold)?.is_some());
                 // a lever's slow snapshot not yet taken (taken as it begins)
                 v["slowSnapshot"] = json!(self.meta(MetaKey::SlowSnapshot)?.is_some());
+                // a lever's slow tell not yet taken (taken as its wait begins)
+                v["slowTell"] = json!(self.meta(MetaKey::SlowTell)?.is_some());
                 // its clock, and when its alarm fires on it (a test that
                 // moves it reads its deadlines here)
                 v["now"] = json!(self.now());
@@ -4553,7 +4564,8 @@ impl ComputerCell {
                     // a disk keeps no save of its own: one taken awake for this
                     // export (docs/computers.md, "A disk"), it waking it; one
                     // that won't wake has none to give
-                    let since = b.since.unwrap_or(0);
+                    // its export's beginning, on its clock (`Clock::own`)
+                    let since = b.since.map_or(0, |since| self.clock().own(since));
                     if let Some(save) = saves.all().iter().find(|s| !s.unusable && s.at_ms >= since) {
                         return json_response(&json!({ "save": of(save), "setAside": null }));
                     }
@@ -4601,8 +4613,9 @@ impl ComputerCell {
                 let b: WakeBody = body_json(&mut req).await?;
                 self.must(MetaKey::Id)?;
                 // work for its guest, unless taken up already (docs/computers.md, Lifecycle)
-                if let Some(at_ms) = b.at.filter(|_| matches!(b.why, Wake::Record | Wake::Joined)) {
-                    self.drive(Event::Posted { at_ms }).await?;
+                if let Some(at) = b.at.filter(|_| matches!(b.why, Wake::Record | Wake::Joined)) {
+                    // its record's time, on its clock (`Clock::own`)
+                    self.drive(Event::Posted { at_ms: self.clock().own(at) }).await?;
                 }
                 self.wake(b.why).await?;
                 json_response(&self.view().await?)

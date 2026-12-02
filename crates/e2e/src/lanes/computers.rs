@@ -1291,20 +1291,8 @@ fn bound_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
     let before = newest_save(api, c.id);
     let bound = Duration::from_secs(5);
     let hang = lever_with(api, c.id, json!({ "op": "hang-backups", "ms": bound.as_millis() as u64 }))?;
-    // its bound passes on its clock, moved on through it once its save's
-    // backups hang, its sleep still waiting
     let t0 = std::time::Instant::now();
-    let (r, hung) = std::thread::scope(|scope| {
-        let sleeping = scope.spawn(|| api.signed(c.owner, "POST", &path("/sleep"), Some(&json!({}))));
-        let hanging = s.eventually(Duration::from_secs(30), || {
-            let v = saves_of(api, c.id);
-            v["phase"]["phase"] == "sleeping" && v["saving"]["step"] == "save" && v["saving"]["held"] == true
-        });
-        let waited = !sleeping.is_finished();
-        let moved = hanging && clock_on(api, c.id, bound.as_millis() as i64).is_ok();
-        (sleeping.join().expect("the sleep's request"), hanging && waited && moved)
-    });
-    let r = r?;
+    let r = api.signed(c.owner, "POST", &path("/sleep"), Some(&json!({})))?;
     let took = t0.elapsed();
     let kept = lever(api, c.id, "saves")?;
     let why = r.body["why"].as_str().unwrap_or("");
@@ -1322,7 +1310,7 @@ fn bound_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
             && newest_save(api, c.id) == before
             && kept.body["unsavedSince"].is_i64()
             && kept.body["hangBackups"].as_u64() == Some(bound.as_millis() as u64)
-            && hung
+            && took >= bound
             && took < bound + Duration::from_secs(30),
         format!("answered in {took:.1?}; {r} / {kept}"),
     );
@@ -1577,21 +1565,20 @@ fn cancel_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str)
     // its let-go took the stall: past its look (no save under way), its
     // command not sent yet
     let stalling = s.eventually(Duration::from_secs(30), || saves_of(api, c.id)["stallUnhold"] == false);
+    let stalled_at = std::time::Instant::now();
     let gate_again = lever_with(api, c.id, json!({ "op": "hold-saves", "on": true }))?;
     // its owner's sleep: its request is given up on here, as a page's would
     // be, and its save waits at the gate
     let _ = api.impatient(Duration::from_secs(3)).signed(c.owner, "POST", &format!("/api/computers/{}/sleep", c.id), Some(&json!({})));
-    // the sleep begun as the let-go stalls, the stall's time passes (its
-    // clock moved on through it): the let-go goes on
-    let asked = s.eventually(Duration::from_secs(30), || saves_of(api, c.id)["phase"]["phase"] == "sleeping");
-    let stalled = clock_on(api, c.id, UNHOLD_STALL.as_millis() as i64)?;
     let mut sleeping = Value::Null;
-    let held = s.eventually(Duration::from_secs(40), || {
+    let held = s.eventually(UNHOLD_STALL + Duration::from_secs(40), || {
         sleeping = saves_of(api, c.id);
         sleeping["phase"]["phase"] == "sleeping" && sleeping["saving"]["step"] == "save" && sleeping["saving"]["held"] == true
     });
     // past the stalled let-go, wherever it landed: a message now
-    std::thread::sleep(QUEUE_DRAIN);
+    if let Some(left) = (UNHOLD_STALL + QUEUE_DRAIN).checked_sub(stalled_at.elapsed()) {
+        std::thread::sleep(left);
+    }
     let before = replies().len();
     say(42, "are you held?")?;
     let quiet = !s.eventually(Duration::from_secs(10), || replies().len() > before);
@@ -1607,14 +1594,13 @@ fn cancel_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str)
             && saved
             && stalling
             && gate_again.status == 200
-            && asked
             && held
             && quiet
             && let_go.status == 200
             && answered
             && replies().last().is_some_and(|r| r["body"]["text"].as_str().is_some_and(|t| t.contains("are you held?")))
             && after["generation"].as_u64() > woke["generation"].as_u64(),
-        json!({ "settling": settling, "stalled": stalled, "sleeping": sleeping, "quiet": quiet, "after": after }),
+        json!({ "settling": settling, "sleeping": sleeping, "quiet": quiet, "after": after }),
     );
     // asleep, as the checks after it begin
     std::thread::sleep(QUEUE_DRAIN);
@@ -1937,9 +1923,29 @@ fn recovery_checks(s: &mut Suite, api: &Api, c: &Crashing, stranger: &crate::Key
     let second_failed = unsaved_since();
     let second_free = free_since().filter(|free| *free >= t2 && second_failed.is_some_and(|since| *free <= since));
     let stops = notice(&r.body, "unsaved")["stopsAt"].as_i64().unwrap_or(i64::MAX);
-    let before_bound = saves_of(api, c.id);
-    let (then, alarm) = (before_bound["now"].as_i64().unwrap_or(i64::MAX), before_bound["alarm"].as_i64().unwrap_or(i64::MAX));
-    let awake_till_then = before_bound["phase"]["phase"] == "awake" && then < stops && alarm <= stops;
+    // each alarm before it in turn (a failed save's retry, a meter's): its
+    // clock moved on to it, it is still awake once that alarm ran
+    let mut before_bound = saves_of(api, c.id);
+    let mut looked = vec![];
+    let awake_till_then = loop {
+        let (now, alarm) = (before_bound["now"].as_i64().unwrap_or(i64::MAX), before_bound["alarm"].as_i64().unwrap_or(i64::MAX));
+        if before_bound["phase"]["phase"] != "awake" || now >= stops || looked.len() >= 8 {
+            break false;
+        }
+        if alarm >= stops {
+            break alarm == stops;
+        }
+        looked.push(alarm);
+        if alarm > now {
+            clock_on(api, c.id, alarm - now)?;
+        }
+        // that alarm ran: its next is later, or it changed
+        s.eventually(Duration::from_secs(30), || {
+            before_bound = saves_of(api, c.id);
+            before_bound["alarm"].as_i64().is_none_or(|next| next > alarm) || before_bound["phase"]["phase"] != "awake"
+        });
+    };
+    let then = before_bound["now"].as_i64().unwrap_or(i64::MAX);
     let moved = match awake_till_then {
         true => clock_on(api, c.id, stops - then)?,
         false => Value::Null,
@@ -1961,7 +1967,7 @@ fn recovery_checks(s: &mut Suite, api: &Api, c: &Crashing, stranger: &crate::Key
             && pending["pending"] == true
             && pending["save"] == newest["number"]
             && pending["endedAt"].as_i64().is_some_and(|at| at >= stops - 1_000),
-        format!("stops at {stops}, its clock at {then} with its alarm at {alarm}, moved {moved}, asleep by {asleep_at}; {v}"),
+        format!("stops at {stops}, its alarms before it {looked:?}, its clock at {then}, moved {moved}, asleep by {asleep_at}; {before_bound} / {v}"),
     );
     // its awake time, as its owner's ledger has it (each interval's
     // reference ends with where it starts): none in either free window
@@ -2049,7 +2055,9 @@ fn recovery_checks(s: &mut Suite, api: &Api, c: &Crashing, stranger: &crate::Key
     // alarm made the start while the restart's request still waits
     let (pressed, made, waited, told) = std::thread::scope(|scope| {
         let pressing = scope.spawn(|| api.patient(slow + Duration::from_secs(60)).signed(c.owner, "POST", &path("/restart"), Some(&json!({ "generation": asleep }))));
-        let made = s.eventually(c.wake, || view()["generation"].as_u64() == Some(asleep + 1));
+        // the start made, and the request's tell waiting (the lever taken
+        // as its wait begins)
+        let made = s.eventually(c.wake, || view()["generation"].as_u64() == Some(asleep + 1) && saves_of(api, c.id)["slowTell"] == false);
         let waited = !pressing.is_finished();
         let told = clock_on(api, c.id, slow.as_millis() as i64).is_ok();
         (pressing.join().expect("the restart's request"), made, waited, told)
