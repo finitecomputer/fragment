@@ -23,11 +23,19 @@
 //! - **An end** (in the append's step): its `turn.end` closes that turn's
 //!   ask and every one it never claimed, each held until its ask's hold
 //!   passed (`limits::TURN_HOLD_MS`); a turn it claims later opens again.
+//! - **Unclaimed** (FIN-825): an ask its agent hasn't claimed within
+//!   `limits::ASK_UNCLAIMED_MS` of its hand-off lets go (its `until`, set
+//!   as it opens), whatever its bridge did with the words; its claim,
+//!   later, opens it again.
 //! - **Told**: each change is a new version of the agent's asks here, and
 //!   its agent fragment is told all of them that are open, one turn an
 //!   asker, each with the place's mandate for it (`calls::TurnsIn`), which
 //!   its egress reads (runs_on.rs `asked`). One not taken is told again
 //!   from the alarm (`flush_asks`), doubling its wait.
+//! - **A room its owner shared it into** (FIN-896): in a chat of its
+//!   owner's (their door's too), anyone's ask is told as its owner's, with
+//!   no one else's mandate (`mandate::told_as`): it acts for them, as if
+//!   they had asked. Who said the words stays in this place's rows.
 //! - **Fail closed, never lost**: someone else's ask reaches its agent
 //!   only once its agent fragment took it. Its sockets hold what they are
 //!   sent meanwhile (live.rs), its reads wait (`asks_settled`: 502 until
@@ -37,7 +45,7 @@
 
 use fragment_core::mandate::{self, Asked, Mandate};
 use fragment_core::npub;
-use fragment_proto::{limits, valid_op_id, Author, ChannelRecord, ErrorCode};
+use fragment_proto::{limits, valid_op_id, Author, ChannelRecord, ErrorCode, FragmentKind};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use worker::*;
@@ -218,8 +226,16 @@ impl FragmentCell {
         let Some(turn) = body["turn"].as_str().filter(|t| body["kind"] == "turn.end" && valid_op_id(t)) else { return Ok(()) };
         let now = js::now_ms();
         let closed = self.rows(
-            "UPDATE asks SET until = MAX(?, at + ?) WHERE agent = ? AND until IS NULL AND (turn IS NULL OR turn = ?) RETURNING seq",
-            vec![SqlStorageValue::Integer(now), SqlStorageValue::Integer(limits::TURN_HOLD_MS), r.principal.as_str().into(), turn.into()],
+            "UPDATE asks SET until = MIN(COALESCE(until, MAX(?, at + ?)), MAX(?, at + ?)) WHERE agent = ? AND (until IS NULL OR (turn IS NULL AND until > ?)) AND (turn IS NULL OR turn = ?) RETURNING seq",
+            vec![
+                SqlStorageValue::Integer(now),
+                SqlStorageValue::Integer(limits::TURN_HOLD_MS),
+                SqlStorageValue::Integer(now),
+                SqlStorageValue::Integer(limits::TURN_HOLD_MS),
+                r.principal.as_str().into(),
+                SqlStorageValue::Integer(now),
+                turn.into(),
+            ],
         )?;
         if !closed.is_empty() {
             self.asks_changed(&r.principal, false)?;
@@ -282,18 +298,27 @@ impl FragmentCell {
         }
         // whom its `to` named is read from the record: one trimmed since
         // lets no one else's go (it is not known whom it named)
+        let now = js::now_ms();
         let open: Vec<Let> = if said_kept {
             self.typed(
-                "SELECT agent FROM asks WHERE channel = ? AND seq = ? AND agent != ? AND turn IS NULL AND until IS NULL",
-                vec![CHAT.into(), SqlStorageValue::Integer(seq), agent.as_str().into()],
+                "SELECT agent FROM asks WHERE channel = ? AND seq = ? AND agent != ? AND turn IS NULL AND (until IS NULL OR until > ?)",
+                vec![CHAT.into(), SqlStorageValue::Integer(seq), agent.as_str().into(), SqlStorageValue::Integer(now)],
             )?
         } else {
             vec![]
         };
         for other in open.into_iter().filter(|o| !named.contains(&o.agent)) {
             self.exec(
-                "UPDATE asks SET until = MAX(?, at + ?) WHERE channel = ? AND seq = ? AND agent = ?",
-                vec![SqlStorageValue::Integer(js::now_ms()), SqlStorageValue::Integer(limits::TURN_HOLD_MS), CHAT.into(), SqlStorageValue::Integer(seq), other.agent.as_str().into()],
+                "UPDATE asks SET until = MIN(COALESCE(until, MAX(?, at + ?)), MAX(?, at + ?)) WHERE channel = ? AND seq = ? AND agent = ?",
+                vec![
+                    SqlStorageValue::Integer(now),
+                    SqlStorageValue::Integer(limits::TURN_HOLD_MS),
+                    SqlStorageValue::Integer(now),
+                    SqlStorageValue::Integer(limits::TURN_HOLD_MS),
+                    CHAT.into(),
+                    SqlStorageValue::Integer(seq),
+                    other.agent.as_str().into(),
+                ],
             )?;
             self.asks_changed(&other.agent, false)?;
         }
@@ -335,10 +360,16 @@ impl FragmentCell {
     }
 
     /// `agent`'s ask of record `seq` of `chat`, opened (`claimed`: by that
-    /// turn), as `ask_of` says whose it is.
+    /// turn), as `ask_of` says whose it is. One not claimed yet holds until
+    /// `limits::ASK_UNCLAIMED_MS` from now (FIN-825: whatever its bridge
+    /// did with the words), and its claim, later, opens it again.
     fn open_ask(&self, agent: &str, seq: i64, ask: &Ask, claimed: Option<&str>) -> CellResult<()> {
+        let until = match claimed {
+            Some(_) => SqlStorageValue::Null,
+            None => SqlStorageValue::Integer(js::now_ms() + self.ask_unclaimed_ms()?),
+        };
         self.exec(
-            "INSERT INTO asks (agent, channel, seq, asker, proven, at, turn, carried) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
+            "INSERT INTO asks (agent, channel, seq, asker, proven, at, turn, carried, until) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING",
             vec![
                 agent.into(),
                 CHAT.into(),
@@ -348,8 +379,18 @@ impl FragmentCell {
                 SqlStorageValue::Integer(ask.at),
                 claimed.map_or(SqlStorageValue::Null, Into::into),
                 ask.carried.as_deref().map_or(SqlStorageValue::Null, Into::into),
+                until,
             ],
         )
+    }
+
+    /// How long an ask its agent hasn't claimed holds it: on test fleets,
+    /// what the `unclaimed` lever set (ops.rs `test_fragment`).
+    fn ask_unclaimed_ms(&self) -> CellResult<i64> {
+        if !self.cfg.test_hooks {
+            return Ok(limits::ASK_UNCLAIMED_MS);
+        }
+        Ok(self.meta(MetaKey::TestUnclaimedMs)?.and_then(|v| v.parse().ok()).unwrap_or(limits::ASK_UNCLAIMED_MS))
     }
 
     /// The agent members, in the order they joined (the first is the
@@ -425,7 +466,8 @@ impl FragmentCell {
     /// An agent left: its asks here close now, told as any change is.
     pub(crate) fn asks_let_go(&self, agent: &str) -> CellResult<()> {
         let agent = npub::display(agent);
-        let closed = self.rows("UPDATE asks SET until = ? WHERE agent = ? AND until IS NULL RETURNING seq", vec![SqlStorageValue::Integer(js::now_ms()), agent.as_str().into()])?;
+        let now = js::now_ms();
+        let closed = self.rows("UPDATE asks SET until = ? WHERE agent = ? AND (until IS NULL OR until > ?) RETURNING seq", vec![SqlStorageValue::Integer(now), agent.as_str().into(), SqlStorageValue::Integer(now)])?;
         if !closed.is_empty() {
             self.asks_changed(&agent, false)?;
         }
@@ -443,8 +485,11 @@ impl FragmentCell {
         match told {
             Ok(version) => {
                 let _ = self.exec("UPDATE asks_told SET told = MAX(told, ?), attempts = 0 WHERE agent = ?", vec![SqlStorageValue::Integer(version), agent.as_str().into()]);
+                // an ended turn's ask is kept `ENDED_KEPT_MS`; one never
+                // claimed, though it let go, until `TURN_HELD_MS`, so its
+                // claim, however late, opens it again with its words trimmed
                 let _ = self.exec(
-                    "DELETE FROM asks WHERE agent = ? AND ((until IS NOT NULL AND at < ?) OR at < ?)",
+                    "DELETE FROM asks WHERE agent = ? AND ((turn IS NOT NULL AND until IS NOT NULL AND at < ?) OR at < ?)",
                     vec![agent.as_str().into(), SqlStorageValue::Integer(js::now_ms() - ENDED_KEPT_MS), SqlStorageValue::Integer(js::now_ms() - limits::TURN_HELD_MS)],
                 );
             }
@@ -465,7 +510,8 @@ impl FragmentCell {
 
     /// The call that tells `t`'s agent fragment its open asks here: one
     /// turn an asker (its newest ask's), with the place's mandate for it
-    /// when its words prove it, held while any of its asks is. Answers the
+    /// when its words prove it, held while any of its asks is; in a chat of
+    /// its owner's, each its owner's (`mandate::told_as`). Answers the
     /// version told.
     async fn told_to(&self, t: Told) -> CellResult<i64> {
         let fragment = match t.fragment {
@@ -482,16 +528,23 @@ impl FragmentCell {
         let (place, place_key, now) = (self.name()?, self.must(MetaKey::Npub)?, js::now_ms());
         // the version and its asks read in one step, after the awaits above
         let version = self.told_of(&t.agent)?.map_or(t.version, |t| t.version);
+        // a room its owner shared it into (FIN-896): one of their chats,
+        // their door's too; there anyone's ask is told as its owner's
+        let owner = self.agent_members()?.into_iter().find(|m| npub::display(&m.principal) == t.agent).and_then(|m| m.owner).map(|o| npub::display(&o));
+        let room = self.kind()? == FragmentKind::Chat && owner.as_deref() == Some(npub::display(&self.must(MetaKey::Owner)?).as_str());
+        let owner = owner.unwrap_or_default();
         // one an asker, every asker (past the most an agent fragment holds,
-        // one more, which it holds as no one's)
+        // one more, which it holds as no one's), its owner's first, never
+        // the one cut
         let open: Vec<Open> = self.typed(
-            "SELECT asker, MAX(seq) AS seq, MAX(COALESCE(until, at + ?)) AS until FROM asks WHERE agent = ? AND channel = ? AND (until IS NULL OR until > ?) AND at >= ? GROUP BY asker ORDER BY seq DESC LIMIT ?",
+            "SELECT asker, MAX(seq) AS seq, MAX(COALESCE(until, at + ?)) AS until FROM asks WHERE agent = ? AND channel = ? AND (until IS NULL OR until > ?) AND at >= ? GROUP BY asker ORDER BY asker = ? DESC, seq DESC LIMIT ?",
             vec![
                 SqlStorageValue::Integer(limits::TURN_HELD_MS),
                 t.agent.as_str().into(),
                 CHAT.into(),
                 SqlStorageValue::Integer(now),
                 SqlStorageValue::Integer(now - limits::TURN_HELD_MS),
+                owner.as_str().into(),
                 SqlStorageValue::Integer(limits::TURNS_HELD_MAX + 1),
             ],
         )?;
@@ -502,19 +555,30 @@ impl FragmentCell {
             proved.push(p.into_iter().next().ok_or_else(|| CellError::host("an ask read twice in one step is there both times"))?);
         }
         let keys = if proved.iter().any(|p| p.proven == 1) { crate::keys::mandate_keys(&self.env).await? } else { vec![] };
-        let turns: Vec<PlaceTurn> = open
+        let mut turns: Vec<PlaceTurn> = open
             .iter()
             .zip(&proved)
             .map(|(o, p)| {
+                let (asker, keeps) = mandate::told_as(&o.asker, &owner, room);
                 // a carried ask names its own words' place, record and day (`Mandate::carried`)
                 let made = match &p.carried {
                     Some(text) => mandate::kept(text).and_then(|m| m.carried(&t.agent)),
                     None => Mandate::of_record(&o.asker, &t.agent, &place_key, CHAT, o.seq, p.at),
                 };
-                let mandate = made.filter(|_| p.proven == 1).map(|m| m.text(&keys[0]));
-                PlaceTurn { turn: mandate::turn_id(&fragment, &place, CHAT, o.seq), asker: o.asker.clone(), mandate, until: o.until }
+                let mandate = made.filter(|_| p.proven == 1 && keeps).map(|m| m.text(&keys[0]));
+                PlaceTurn { turn: mandate::turn_id(&fragment, &place, CHAT, o.seq), asker: asker.to_string(), mandate, until: o.until }
             })
             .collect();
+        // in a room, however many people asked, their asks are one: its
+        // owner's (its owner's own proven ask beside it, with their
+        // mandate), held while the last of them is, so they never crowd
+        // what its agent fragment holds (`turns_in`, `TURNS_HELD_MAX`)
+        if room {
+            let until = turns.iter().filter(|p| p.mandate.is_none()).map(|p| p.until).max();
+            let mut first = true;
+            turns.retain(|p| p.mandate.is_some() || std::mem::replace(&mut first, false));
+            turns.iter_mut().filter(|p| p.mandate.is_none()).for_each(|p| p.until = until.unwrap_or(p.until));
+        }
         crate::fragment::call(&self.env, &fragment, &TurnsIn { agent: t.agent.clone(), place, version, turns }).await?;
         Ok(version)
     }

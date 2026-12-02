@@ -105,6 +105,18 @@ their Vault and never move, and an app's own stay with the app).
   that secret's row beside the catalog (`Catalog::with`). A request to
   those hosts carrying no placeholder goes on as it came, its own
   `Authorization` (a git remote's basic auth) untouched.
+- **At most 8 hosts** (`fragment_core::vault::room`): a computer's egress
+  takes 128 intercept entries, each host 2 (caught on HTTPS), so the
+  platform's own, the catalog's (at most 43) and a Vault within its 8
+  always fit at a start, with room for 8 more a running container gains
+  (`fragment_core::computer::egress`). A secret that
+  would send the Vault to a ninth distinct host is refused (400), with a
+  value or without, in words that say so; a host another secret goes to
+  costs nothing more. A catalog's host counts as any other, since a
+  computer registers each Vault host as its own, so a deploy that changes
+  the catalog never moves a Vault over its share. A Vault over the cap from
+  before it is refused only a host it does not go to yet, so each secret
+  may still be set again as it is, or narrowed.
 - **An app uses one by the name its code fills** (FIN-615, PR 12): its
   person binds it to an app of theirs as `{app, key}` (`apps`; `fragment
   vault set … --app <fragment>=<KEY>`), and that app's `job.fetch` fills
@@ -122,6 +134,25 @@ their Vault and never move, and an app's own stay with the app).
   use the key toward its hosts (the binding is its owner's grant to that
   app), so the CLI says so where it binds one. An app's inbox-verification
   keys stay its own.
+- **A grant is its life's, not its name's** (FIN-678; Paul, 2026-12-01:
+  what is bound to a fragment or agent is bound to its life, its npub).
+  Its person names agents and apps by their fragments' names; as a secret
+  is set or lent, the Vault asks each named fragment its life (the
+  identity its agent acts as, else its npub: `LifeOf`) and keeps it in
+  `lives` (`agents` and `apps` each their own, so a lend to an app never
+  renews an agent's grant of the same name), null for a name no fragment
+  holds then. Each use names the life asking: the computer an agent's
+  identity, an app its npub (`fragment_core::vault::life_use`). A fragment
+  deleted and made again under the name uses none of it until its person
+  sets the secret again; it fails as one not granted (an agent's request
+  403, an app's job "needs" the key). A grant from before lives were kept
+  binds to the first life that uses it, the one holding the name (as the
+  release before gave it), so no agent or app loses one; a delete marks
+  each such grant to its name as the ended life's (`vault/ended`,
+  `fragment_core::vault::ended`), so the name made again binds none. That
+  mark is best effort, as the invites' forget is. A job's fills and its
+  send ask as the life its run began in, and a step whose life ended
+  meanwhile keeps nothing.
 - **A Nostr key signs, never leaves** (`place: {"sign": "nip98"}`): the
   Vault answers a fresh NIP-98 event over the request as it goes (its
   https URL, method and body's SHA-256) in `Authorization: Nostr …`, and

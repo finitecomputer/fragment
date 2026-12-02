@@ -795,6 +795,15 @@ Exactly one of these holds:
 
 `type: "pong"`. 
 
+### `Lives`
+
+out. The life each agent and app a secret names was granted in (FIN-678), each grant's own: its fragment's npub (an agent's identity) as the secret was set, or null where no fragment held the name then. Only that life uses it: a fragment made again under the name is another, and uses it once its person sets the secret again. A name missing here was granted before lives were kept: it binds to the first life that uses it, if that life began before the secret's value was set.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `agents` | `map` of `string` or `null` | optional |  |
+| `apps` | `map` of `string` or `null` | optional |  |
+
 ### `Mailbox`
 
 out. `GET /api/migrations/mover/mailbox`: what the mover is told to do, oldest first, at most `MAILBOX_MAX`. A command stays until a report on it is taken, so reading again is the retry.
@@ -1127,7 +1136,7 @@ in, closed. `PUT /api/vault/{secret}`: a secret set (or set again), whole. Only 
 
 out, open. A refusal's cause, for the people who read it: billing's, seats', orgs' and reach's. Open: a reason a reader does not know reads as none.
 
-Values: `trial_unknown`, `trial_ended`, `trial_used`, `trial_taken`, `trial_not_here`, `not_sold`, `stripe_refused`, `holds_seat`, `org_pays`, `no_seat`, `not_payer`, `pays`, `last_admin`, `step_down_first`, `payer_only`, `gone`, `org_not_paying`, `not_admin`, `not_an_email`, `already_offered`, `org_full`, `admins_full`, `too_many_offers`, `offers_per_day`, `last_paid_seat`, `private_while_reaching`, `unshare_first`, `trial_seat_of_one`.
+Values: `trial_unknown`, `trial_ended`, `trial_used`, `trial_taken`, `trial_not_here`, `not_sold`, `stripe_refused`, `holds_seat`, `org_pays`, `no_seat`, `not_payer`, `pays`, `last_admin`, `step_down_first`, `payer_only`, `gone`, `org_not_paying`, `not_admin`, `not_an_email`, `already_offered`, `org_full`, `admins_full`, `too_many_offers`, `offers_per_day`, `last_paid_seat`, `private_while_reaching`, `unshare_first`, `trial_seat_of_one`, `prepaid_seats_taken`.
 
 ### `Report`
 
@@ -1224,6 +1233,7 @@ out. A secret as its person reads it: everything but its value.
 | `agents` | `array` of `string` | required |  |
 | `apps` | `array` of [`AppUse`](#appuse) | optional |  |
 | `hosts` | `array` of `string` | required |  |
+| `lives` | [`Lives`](#lives) | required | The life each agent and app it names was granted in (FIN-678); none in a secret kept before lives were. |
 | `name` | `string` | required |  |
 | `place` | [`Place`](#place) | required |  |
 | `setAt` | `integer` | required | When its value was set, in ms since the epoch. |

@@ -297,6 +297,9 @@ fn catalog_of(d: &Deployment) -> Result<(fragment_core::catalog::Catalog, Provid
         rows.push(serde_json::from_value(row).with_context(|| format!("providers: {name}"))?);
     }
     let catalog = fragment_core::catalog::Catalog::of(rows).map_err(|e| anyhow::anyhow!("providers: {e}"))?;
+    // every computer registers each host it catches: one past the egress's
+    // room fails every start (fragment_core::computer::egress)
+    fragment_core::computer::egress::catalog_fits(catalog.intercepts().len()).map_err(|e| anyhow::anyhow!("providers: {e}"))?;
     Ok((catalog, keys))
 }
 
@@ -373,7 +376,9 @@ pub(crate) fn models_cell(models: &Value, local: bool) -> Result<(Value, SlotKey
 }
 
 /// A Workers variable's largest value: 5 KB (developers.cloudflare.com/
-/// workers/platform/limits, Environment variables), taken as 5,000 bytes.
+/// workers/platform/limits, Environment variables: "Variable size 5 KB"),
+/// taken as 5,000 bytes. The API refuses an upload past 5,120 ("Text
+/// binding … exceeds the limit of 5.1 kB", code 10054).
 const WORKER_VAR_MAX_BYTES: usize = 5_000;
 
 /// Fields a hard cut took out of the config, and what replaced each: a
@@ -785,9 +790,11 @@ fn container_classes(cell: &Value) -> Vec<String> {
 
 /// What the cell would refuse at its first request, refused before a
 /// deploy: the provider catalog, a default image it has, its store
-/// secrets' names, and its models (`models_of`, through `bound`).
+/// secrets' names, and its models (`models_of`, through `bound`); and a
+/// variable Cloudflare would refuse at the upload (`config_vars`).
 fn checked(d: Deployment) -> Result<Deployment> {
     check_names(&bound(&d)?)?;
+    config_vars(&d)?;
     if let Some(c) = &d.computers {
         if !c.images.contains_key(&c.default_image) {
             bail!("computers: the default image {:?} is not one of its images", c.default_image);
@@ -844,17 +851,21 @@ struct Args {
     /// CI's preview-only, input-resolved images, by name (image.rs,
     /// `IMAGES`), each at most once; never applied to production.
     preview_images: Vec<(String, String)>,
+    /// `--no-build` (`Shipped::Built`): CI's deploy ships the build its
+    /// e2e ran, as it was made, and builds nothing.
+    no_build: bool,
 }
 
 fn args(rest: &[String]) -> Result<Args> {
-    let usage = || anyhow::anyhow!("usage: cargo xtask deploy --config <file> [--branch <name>] [--pinned-only] [--preview-image <image>=<sha256:…>]… | teardown --config <file> --branch <name>");
-    let (mut config, mut branch, mut pinned_only, mut preview_images) = (None, None, false, Vec::<(String, String)>::new());
+    let usage = || anyhow::anyhow!("usage: cargo xtask deploy --config <file> [--branch <name>] [--pinned-only] [--no-build] [--preview-image <image>=<sha256:…>]… | teardown --config <file> --branch <name>");
+    let (mut config, mut branch, mut pinned_only, mut no_build, mut preview_images) = (None, None, false, false, Vec::<(String, String)>::new());
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--config" => config = Some(PathBuf::from(it.next().ok_or_else(usage)?)),
             "--branch" => branch = Some(it.next().ok_or_else(usage)?.clone()),
             "--pinned-only" => pinned_only = true,
+            "--no-build" => no_build = true,
             "--preview-image" => {
                 let (name, digest) = it.next().ok_or_else(usage)?.split_once('=').ok_or_else(usage)?;
                 anyhow::ensure!(crate::image::by_name(name).is_some(), "--preview-image {name:?}: preview follows {}", crate::image::IMAGES.map(|i| i.name).join(", "));
@@ -865,7 +876,73 @@ fn args(rest: &[String]) -> Result<Args> {
         }
     }
     anyhow::ensure!(preview_images.is_empty() || (branch.as_deref() == Some("preview") && pinned_only), "--preview-image requires --branch preview --pinned-only; production uses its config's pins");
-    Ok(Args { config: config.ok_or_else(usage)?, branch, pinned_only, preview_images })
+    Ok(Args { config: config.ok_or_else(usage)?, branch, pinned_only, preview_images, no_build })
+}
+
+/// The cell a deploy uploads, from `cell/build`: the release's it builds
+/// first, or (`--no-build`) the one built already, of this very commit.
+enum Shipped {
+    Builds,
+    /// CI's: the release's build its e2e ran (ci.yml, `e2e-build`'s
+    /// artifact), shipped as it was made. A build of another commit, or of
+    /// a tree with changes, is refused (built.rs, `release_from`): its
+    /// bytes would deploy under this commit's release.
+    Built { commit: String },
+}
+
+impl Shipped {
+    /// What the deploy of the checkout at `root` ships, built already
+    /// (`--no-build`) and checked before anything is read or made, so
+    /// another commit's build stops it at once.
+    fn of(no_build: bool, root: &Path, build: &Path) -> Result<Shipped> {
+        if !no_build {
+            return Ok(Shipped::Builds);
+        }
+        let commit = crate::build::checkout_commit_at(root).context("--no-build ships a commit's build, and this checkout is none's (its tree has changes, or it is no git checkout): commit them, or deploy without --no-build")?;
+        let shipped = Shipped::Built { commit };
+        let mark = shipped.check(root, build)?;
+        println!(
+            "deploy: ships {} as it was built, from {}, and builds nothing: its {} files, each as {} lists it (SHA-256 {})",
+            build.display(),
+            mark.made_from.as_deref().unwrap_or_default(),
+            mark.files,
+            devstack::built::FILES,
+            mark.files_sha256
+        );
+        Ok(shipped)
+    }
+
+    /// That `build` holds what this deploy uploads: the release's finished
+    /// build, every file as it wrote it; built already, this commit's, and
+    /// the checkout at `root` still that commit and nothing else (one
+    /// switched meanwhile would render another commit's config around it).
+    fn check(&self, root: &Path, build: &Path) -> Result<devstack::built::Mark> {
+        Ok(match self {
+            Shipped::Builds => devstack::built::release(build)?,
+            Shipped::Built { commit } => {
+                let now = crate::build::checkout_commit_at(root);
+                anyhow::ensure!(
+                    now.as_deref() == Some(commit.as_str()),
+                    "deploy: the checkout was {commit}, whose build this deploy ships, and is now {}: it changed under the deploy, which stops here, before the Worker is deployed; deploy again from one commit",
+                    now.as_deref().unwrap_or("none's (its tree has changes)")
+                );
+                devstack::built::release_from(build, commit)?
+            }
+        })
+    }
+
+    /// The release this deploy deploys as: the commit of the build it
+    /// ships, checked again now, never HEAD read anew; or, building, the
+    /// checkout's.
+    fn release(&self, root: &Path, build: &Path) -> Result<Release> {
+        match self {
+            Shipped::Builds => release_at(root),
+            Shipped::Built { commit } => {
+                self.check(root, build)?;
+                release_of(&short_commit(root, commit)?, false)
+            }
+        }
+    }
 }
 
 /// Override, in memory, the preview's pin of image `name` with master's
@@ -1208,14 +1285,24 @@ struct Release {
     deployed_at: u64,
 }
 
-/// This deploy's release, from the tree's commit and the clock.
-fn this_release() -> Result<Release> {
-    let out = Command::new("git").args(["rev-parse", "--short=12", "HEAD"]).current_dir(devstack::repo_root()).output()?;
-    anyhow::ensure!(out.status.success(), "git rev-parse HEAD");
-    let dirty = Command::new("git").args(["status", "--porcelain"]).current_dir(devstack::repo_root()).output()?;
-    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+/// The release of the checkout at `root`, from its commit and the clock.
+fn release_at(root: &Path) -> Result<Release> {
+    let sha = short_commit(root, "HEAD")?;
+    let dirty = Command::new("git").args(["status", "--porcelain"]).current_dir(root).output()?;
+    release_of(&sha, !dirty.stdout.is_empty())
+}
+
+/// `rev`'s commit as a release names it: `git rev-parse --short=12`.
+fn short_commit(root: &Path, rev: &str) -> Result<String> {
+    let out = Command::new("git").args(["rev-parse", "--short=12", rev]).current_dir(root).output()?;
+    anyhow::ensure!(out.status.success(), "git rev-parse {rev}");
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// A release of commit `sha` (whether its tree has changes too), now.
+fn release_of(sha: &str, dirty: bool) -> Result<Release> {
     let at_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
-    let id = deploy_id(&sha, !dirty.stdout.is_empty(), at_s);
+    let id = deploy_id(sha, dirty, at_s);
     anyhow::ensure!(fragment_core::release::valid(&id), "the deploy's id {id:?} is a release's (fragment_core::release::valid)");
     anyhow::ensure!(fragment_core::release::deployed(&at_s.to_string()) == Some(at_s), "the deploy's second {at_s} is a deploy time (fragment_core::release::deployed)");
     let cli_version = std::env::var("FRAGMENT_RELEASED_CLI_VERSION").ok().filter(|v| !v.is_empty());
@@ -1310,7 +1397,10 @@ pub fn stripe(rest: &[String]) -> Result<()> {
 }
 
 pub fn deploy(rest: &[String]) -> Result<()> {
-    let Args { config, branch, pinned_only: pinned, preview_images } = args(rest)?;
+    let Args { config, branch, pinned_only: pinned, preview_images, no_build } = args(rest)?;
+    let root = devstack::repo_root();
+    let build = devstack::cell_dir().join("build");
+    let shipped = Shipped::of(no_build, &root, &build)?;
     let mut d = load(&config)?;
     for (name, digest) in &preview_images {
         preview_image(&mut d, name, digest)?;
@@ -1343,8 +1433,11 @@ pub fn deploy(rest: &[String]) -> Result<()> {
         crate::prepare::until_ready(&mut api, &mut crate::prepare::Wall::new(), &pinned, crate::prepare::DEPLOY_LIMIT)
             .context("deploy: refused before anything was built or changed; deploy again once the image is ready")?;
     }
-    crate::build()?;
-    let release = this_release()?;
+    if let Shipped::Builds = shipped {
+        crate::build()?;
+    }
+    // before the config is rendered and anything remote changes
+    let release = shipped.release(&root, &build)?;
     let deploy_id = &release.id;
     let dir = devstack::repo_root().join("target/deploy").join(&n.cell);
     fs::create_dir_all(&dir)?;
@@ -1413,9 +1506,8 @@ pub fn deploy(rest: &[String]) -> Result<()> {
     // the release's build, finished, as wrangler reads it: never one a
     // `cargo xtask dev` rebuilt meanwhile, and none rebuilds it until every
     // try has read it (devstack's built.rs)
-    let build = devstack::cell_dir().join("build");
     let reading = devstack::built::reading(&build)?;
-    devstack::built::release(&build)?;
+    shipped.check(&root, &build)?;
     if !admin_made {
         let bare = dir.join("admin-bare.json");
         fs::write(&bare, serde_json::to_string_pretty(&admin_bare(&admin))?)?;
@@ -1482,7 +1574,6 @@ pub fn deploy(rest: &[String]) -> Result<()> {
 /// the store `store_id`. No value of a secret is in it.
 fn worker_config(d: &Deployment, n: &Names, store_id: &str, release: &Release, root: &Path) -> Result<Value> {
     let bound = bound_for(d, n.label_suffix.as_deref())?;
-    let (catalog, _) = catalog_of(d)?;
     let platform_url = format!("https://{}", n.platform_host);
     let mut cell = devstack::read_config(&root.join("cell"))?;
     let schema = schema_id(&cell)?;
@@ -1597,6 +1688,31 @@ fn worker_config(d: &Deployment, n: &Names, store_id: &str, release: &Release, r
     if let Some(api) = &d.codestorage.api {
         v.insert("CODESTORAGE_API_URL".into(), json!(api));
     }
+    v.extend(config_vars(d)?);
+    if let Some(allow) = egress_allow(d, n)? {
+        v.insert("FRAGMENT_EGRESS_ALLOW".into(), json!(allow));
+    }
+    // the account whose logs the glance reads, with the key bound beside
+    // it, and this deployment's Worker, whose lines alone it counts
+    if d.observability_read.is_some() {
+        v.insert("FRAGMENT_ACCOUNT_ID".into(), json!(d.account_id));
+        v.insert("FRAGMENT_WORKER_NAME".into(), json!(n.cell));
+    }
+    vars_fit(v)?;
+    c.insert("vars".into(), vars);
+    anyhow::ensure!(!c.contains_key("secrets_store_secrets"), "cell/wrangler.jsonc binds no secrets of its own: a deployment's are bound here");
+    c.insert("secrets_store_secrets".into(), devstack::store::bindings_json(store_id, &bound.cell()));
+    // its `ADMIN` binding names this deployment's admin Worker, never another's
+    devstack::pair_admin(&mut cell, &mut devstack::read_admin_config(&root.join("cell"))?, &n.admin)?;
+    Ok(cell)
+}
+
+/// The cell's variables its deployment's config alone says: all but its
+/// release's, its names' (`Names`), its egress allowlist (checked against
+/// them) and its logs' account. `checked` writes them too, so a config
+/// whose variable Cloudflare would refuse is refused before it merges.
+fn config_vars(d: &Deployment) -> Result<serde_json::Map<String, Value>> {
+    let mut v = serde_json::Map::new();
     if !d.operators.is_empty() {
         v.insert("FRAGMENT_OPERATORS".into(), json!(d.operators.join(",")));
     }
@@ -1619,9 +1735,6 @@ fn worker_config(d: &Deployment, n: &Names, store_id: &str, release: &Release, r
     }
     if let Some(n) = d.upload_max_bytes {
         v.insert("FRAGMENT_UPLOAD_MAX_BYTES".into(), json!(n.to_string()));
-    }
-    if let Some(allow) = egress_allow(d, n)? {
-        v.insert("FRAGMENT_EGRESS_ALLOW".into(), json!(allow));
     }
     if let Some(f) = &d.mail_from {
         v.insert("FRAGMENT_MAIL_FROM".into(), json!(f.trim()));
@@ -1646,27 +1759,34 @@ fn worker_config(d: &Deployment, n: &Names, store_id: &str, release: &Release, r
             v.insert("FRAGMENT_COMPUTER_DISKS".into(), json!(computers.disks.join(",")));
         }
     }
-    if !catalog.is_empty() {
-        v.insert("FRAGMENT_PROVIDERS".into(), Value::String(serde_json::to_string(&catalog.as_configured())?));
+    // the catalog in parts, each a variable's (`catalog::part_var`)
+    let (catalog, _) = catalog_of(d)?;
+    for (i, part) in catalog.parts(WORKER_VAR_MAX_BYTES).map_err(|e| anyhow::anyhow!("providers: {e}"))?.into_iter().enumerate() {
+        v.insert(fragment_core::catalog::part_var(i + 1), Value::String(part));
     }
     if let Some(version) = d.price_book_version {
         v.insert("FRAGMENT_PRICE_BOOK_VERSION".into(), json!(version.to_string()));
     }
-    // the account whose logs the glance reads, with the key bound beside
-    // it, and this deployment's Worker, whose lines alone it counts
-    if d.observability_read.is_some() {
-        v.insert("FRAGMENT_ACCOUNT_ID".into(), json!(d.account_id));
-        v.insert("FRAGMENT_WORKER_NAME".into(), json!(n.cell));
-    }
     if let Some(c) = &d.connectors {
         v.insert("FRAGMENT_CONNECTORS".into(), json!(serde_json::to_string(c)?));
     }
-    c.insert("vars".into(), vars);
-    anyhow::ensure!(!c.contains_key("secrets_store_secrets"), "cell/wrangler.jsonc binds no secrets of its own: a deployment's are bound here");
-    c.insert("secrets_store_secrets".into(), devstack::store::bindings_json(store_id, &bound.cell()));
-    // its `ADMIN` binding names this deployment's admin Worker, never another's
-    devstack::pair_admin(&mut cell, &mut devstack::read_admin_config(&root.join("cell"))?, &n.admin)?;
-    Ok(cell)
+    vars_fit(&v)?;
+    Ok(v)
+}
+
+/// Each of a Worker's variables within `WORKER_VAR_MAX_BYTES`, or the first
+/// past it refused, named: Cloudflare refuses the upload (code 10054).
+fn vars_fit(vars: &serde_json::Map<String, Value>) -> Result<()> {
+    for (name, value) in vars {
+        let bytes = match value {
+            Value::String(s) => s.len(),
+            other => other.to_string().len(),
+        };
+        if bytes > WORKER_VAR_MAX_BYTES {
+            bail!("the Worker variable {name} is {bytes} bytes, past the {WORKER_VAR_MAX_BYTES} one may hold (Cloudflare's limit is 5 KB a variable: developers.cloudflare.com/workers/platform/limits)");
+        }
+    }
+    Ok(())
 }
 
 /// The admin Worker's config (cell/wrangler.admin.jsonc), rendered beside
@@ -1806,8 +1926,8 @@ pub fn hosted_e2e_args(rest: &[String]) -> Result<Vec<String>> {
 /// the deployment's own blob grace and left: R2 refuses to delete a bucket
 /// with objects in it. Irreversible: ask before running it.
 pub fn teardown(rest: &[String]) -> Result<()> {
-    let Args { config, branch, pinned_only, preview_images } = args(rest)?;
-    anyhow::ensure!(!pinned_only, "--pinned-only is a deploy's: a teardown builds nothing");
+    let Args { config, branch, pinned_only, preview_images, no_build } = args(rest)?;
+    anyhow::ensure!(!pinned_only && !no_build, "--pinned-only and --no-build are a deploy's: a teardown builds nothing");
     anyhow::ensure!(preview_images.is_empty(), "--preview-image is a deploy's");
     let d = load(&config)?;
     anyhow::ensure!(branch.is_some(), "teardown removes a branch deployment: name its --branch");
@@ -1997,7 +2117,7 @@ mod tests {
         with_cli.cli_version = Some("0.15.10".into());
         let named = worker_config(&deployment(None, None), &n, "0f0e0d0c", &with_cli, &devstack::repo_root()).unwrap();
         assert_eq!(named["vars"]["FRAGMENT_CLI_VERSION"], "0.15.10");
-        let release = this_release().unwrap();
+        let release = release_at(&devstack::repo_root()).unwrap();
         assert!(fragment_core::release::valid(&release.id) && release.deployed_at > 1_792_615_843, "this tree's, made now");
     }
 
@@ -2470,6 +2590,62 @@ mod tests {
         }
     }
 
+    /// A config naming every connection's row, each with its deployment's
+    /// facts, beside the example's keys; and those rows' names.
+    fn every_connection_row() -> (Value, Vec<String>) {
+        let root = devstack::repo_root();
+        let mut config = read_json(&root.join("deploy/example.jsonc")).unwrap();
+        let mut rows: Vec<String> = fs::read_dir(root.join(devstack::rows::DIR)).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "jsonc")).map(|p| p.file_stem().unwrap().to_str().unwrap().to_string()).collect();
+        rows.sort();
+        assert!(rows.len() >= 9, "every connection: {rows:?}");
+        let providers = config["providers"].as_array_mut().unwrap();
+        providers.retain(|p| p.get("row").is_none());
+        providers.extend(rows.iter().map(|name| json!({ "row": name, "key": format!("fragment-{name}-oauth-secret"), "client_id": format!("{name}-client") })));
+        (config, rows)
+    }
+
+    /// Goal: a deployment naming every connection's row, each with its
+    /// deployment's facts, beside the example's keys, deploys: within a
+    /// computer's egress room (fragment_core::computer::egress), each of its
+    /// Worker's variables within what Cloudflare takes (it refused
+    /// preview's catalog, code 10054, once it named Linear's beside
+    /// Google's), and the catalog read back from them as the cell reads it
+    /// (cell/src/config.rs `providers`) the deployment's whole.
+    #[test]
+    fn every_connection_row_deploys_within_a_workers_variable() {
+        use fragment_core::catalog::{part_var, Catalog, PROVIDERS_MAX};
+        let (config, rows) = every_connection_row();
+        let root = devstack::repo_root();
+        let d = load(&config_file("every-connection-row", &config)).unwrap();
+        let cell = worker_config(&d, &names(&d, Some("preview")).unwrap(), "0f0e0d0c", &test_release(), &root).unwrap();
+        let vars = cell["vars"].as_object().unwrap();
+        for (name, value) in vars {
+            let bytes = value.as_str().map_or_else(|| value.to_string().len(), str::len);
+            assert!(bytes <= WORKER_VAR_MAX_BYTES, "{name} is {bytes} bytes, past a Workers variable's {WORKER_VAR_MAX_BYTES}");
+        }
+        let parts: Vec<&str> = (1..=PROVIDERS_MAX).map_while(|n| vars.get(&part_var(n)).and_then(Value::as_str)).collect();
+        assert!(parts.len() > 1, "more than one variable holds: {} part(s)", parts.len());
+        let (catalog, _) = catalog_of(&d).unwrap();
+        assert!(rows.iter().all(|r| catalog.get(r).is_some_and(|p| p.connection_oauth.is_some())), "every connection, connected through the browser");
+        assert_eq!(Catalog::parse_parts(parts).unwrap(), catalog, "the cell reads the catalog whole, in order");
+    }
+
+    /// Goal: a config one of whose Worker variables Cloudflare would refuse
+    /// is refused by the check every load runs (`secret list --config` too,
+    /// so before it merges), naming the variable; one just within loads.
+    #[test]
+    fn a_variable_cloudflare_would_refuse_is_refused_at_load() {
+        let mut config = read_json(&devstack::repo_root().join("deploy/example.jsonc")).unwrap();
+        let npub = format!("npub1{}", "q".repeat(58));
+        // 80 of 63 characters and 79 commas: 5,119 bytes
+        config["operators"] = json!(vec![npub.clone(); 80]);
+        let refused = load(&config_file("variable-too-long", &config)).err().map(|e| format!("{e:#}")).unwrap_or_default();
+        assert!(refused.contains("the Worker variable FRAGMENT_OPERATORS is 5119 bytes, past the 5000"), "{refused}");
+        // 78: 4,991 bytes
+        config["operators"] = json!(vec![npub; 78]);
+        assert!(load(&config_file("variable-within", &config)).is_ok());
+    }
+
     /// A provider's note: the example's (its google row's, commented out)
     /// loads once uncommented and is kept as written; one over its 280
     /// characters is refused at load, naming its row.
@@ -2712,6 +2888,26 @@ mod tests {
         assert!(checked(deployment(None, None)).is_ok());
     }
 
+    /// Goal: a deployment whose catalog would leave a computer's egress no
+    /// room for the platform's hosts and a full Vault's is refused by the
+    /// check every load runs (`secret list --config` too), naming how many
+    /// it catches; one at the most loads. A host two rows name counts once,
+    /// as a computer registers it once.
+    #[test]
+    fn a_catalog_past_the_egress_room_is_refused_at_load() {
+        use fragment_core::computer::egress::CATALOG_HOSTS_MAX;
+        let caught = |n: usize| -> Vec<Value> { (0..n).map(|i| json!({ "name": format!("p{i}"), "kind": "operator", "key": format!("k{i}"), "hosts": [format!("h{i}.test"), "shared.test"], "placements": [{ "header": "x-api-key" }], "env": [format!("P{i}_KEY")] })).collect() };
+        let with = |rows: Vec<Value>| {
+            let mut d = deployment(None, None);
+            d.providers = rows;
+            d
+        };
+        // n rows, n hosts of their own and one they share
+        assert!(checked(with(caught(CATALOG_HOSTS_MAX - 1))).is_ok());
+        let refused = checked(with(caught(CATALOG_HOSTS_MAX))).map(|_| ()).unwrap_err().to_string();
+        assert!(refused.contains(&format!("providers: they catch {} hosts, and a computer's egress has room for at most {CATALOG_HOSTS_MAX}", CATALOG_HOSTS_MAX + 1)), "{refused}");
+    }
+
     /// A deployment's SimpleX doors (cell/door.mjs): none named, no door
     /// container deployed; the door's image built from the tree, its paths
     /// made the repo's, beside the computers' or alone; kept at a digest,
@@ -2851,8 +3047,102 @@ mod tests {
         assert!(deploy_with(&v, "pinned-only-no-computers", &["--pinned-only"]).contains(read_the_token), "no computers, no image");
 
         let path = config_file("pinned-only-teardown", &v);
-        let refused = teardown(&["--config", path.to_str().unwrap(), "--branch", "preview", "--pinned-only"].map(String::from)).err().map(|e| e.to_string()).unwrap_or_default();
-        assert!(refused.contains("--pinned-only is a deploy's"), "{refused}");
+        for flag in ["--pinned-only", "--no-build"] {
+            let refused = teardown(&["--config", path.to_str().unwrap(), "--branch", "preview", flag].map(String::from)).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(refused.contains("--pinned-only and --no-build are a deploy's"), "{flag}: {refused}");
+        }
+    }
+
+    /// A scratch checkout of one commit, and a build directory beside it
+    /// (outside it, as `cell/build` is ignored), under target/xtask-tests:
+    /// (the checkout, the build, its commit).
+    fn scratch_checkout(name: &str) -> (PathBuf, PathBuf, String) {
+        let base = devstack::repo_root().join("target/xtask-tests").join(name);
+        let _ = fs::remove_dir_all(&base);
+        let (repo, build) = (base.join("repo"), base.join("build"));
+        fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q"]);
+        fs::write(repo.join("file"), "a").unwrap();
+        git_in(&repo, &["add", "file"]);
+        git_in(&repo, &["commit", "-q", "-m", "A"]);
+        let commit = git_in(&repo, &["rev-parse", "HEAD"]);
+        (repo, build, commit)
+    }
+
+    fn git_in(repo: &Path, args: &[&str]) -> String {
+        let out = Command::new("git").args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]).args(args).current_dir(repo).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A finished release build in `build`, made from `made_from`.
+    fn mark_build(build: &Path, made_from: Option<&str>) {
+        fs::create_dir_all(build.join("assets")).unwrap();
+        fs::write(build.join(devstack::built::WASM), b"\0asm release").unwrap();
+        fs::write(build.join("assets/shell.3f9a2c1b4d5e.js"), b"shell").unwrap();
+        devstack::built::building(build, devstack::built::RELEASE).unwrap().finish(made_from).unwrap();
+    }
+
+    /// Goal: CI's deploy (`--no-build`) ships the build its e2e ran, and
+    /// only when that build is of the commit it deploys: its release is
+    /// that commit's, and nothing else may run under it. Valid: the
+    /// release's build of this commit, checked as the deploy starts and
+    /// again as wrangler reads it (a replay). Invalid: another commit's
+    /// build (an artifact of another run), and a build of a tree with
+    /// changes. A deploy that builds takes the release's build it made,
+    /// whatever its commit, as before.
+    #[test]
+    fn a_deploy_that_builds_nothing_ships_its_own_commits_build() {
+        let parse = |args: &[&str]| super::args(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        assert!(parse(&["--config", "preview.jsonc", "--branch", "preview", "--pinned-only", "--no-build"]).no_build);
+        assert!(!parse(&["--config", "preview.jsonc", "--branch", "preview", "--pinned-only"]).no_build);
+        let nowhere = Path::new("/nonexistent");
+        assert!(matches!(Shipped::of(false, nowhere, nowhere).unwrap(), Shipped::Builds), "a deploy that builds checks its build once built");
+
+        let (repo, build, this) = scratch_checkout("no-build");
+        let other = "d".repeat(40);
+        mark_build(&build, Some(&this));
+        let built = Shipped::of(true, &repo, &build).unwrap();
+        assert!(matches!(&built, Shipped::Built { commit } if *commit == this));
+        assert_eq!(built.check(&repo, &build).unwrap(), built.check(&repo, &build).unwrap());
+        mark_build(&build, Some(&other));
+        let refused = format!("{:#}", built.check(&repo, &build).unwrap_err());
+        assert!(refused.contains(&format!("build of {other}, not of {this}")), "{refused}");
+        assert!(Shipped::of(true, &repo, &build).is_err(), "nor does one start");
+        Shipped::Builds.check(&repo, &build).unwrap();
+        mark_build(&build, None);
+        let refused = format!("{:#}", built.check(&repo, &build).unwrap_err());
+        assert!(refused.contains("no commit (its tree had changes)"), "{refused}");
+        fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+    }
+
+    /// Goal: a deploy that builds nothing deploys as the commit whose build
+    /// it checked, never as one HEAD names later (Codex review of #1640: a
+    /// checkout switched while the deploy waits for its images would ship
+    /// A's bytes as release B). Valid: the release is the checked commit's,
+    /// asked again (a replay). Invalid: the checkout moved to another
+    /// commit, or back at it with changes not committed: refused before the
+    /// config is rendered, and as wrangler reads the build. Restart: the
+    /// checkout clean at that commit again deploys as it.
+    #[test]
+    fn a_deploy_that_builds_nothing_deploys_as_the_commit_it_checked() {
+        let (repo, build, a) = scratch_checkout("no-build-release");
+        mark_build(&build, Some(&a));
+        let shipped = Shipped::of(true, &repo, &build).unwrap();
+        assert_eq!(shipped.release(&repo, &build).unwrap().id, a[..12]);
+        assert_eq!(shipped.release(&repo, &build).unwrap().id, a[..12]);
+
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "B"]);
+        let moved = shipped.release(&repo, &build);
+        assert!(moved.is_err(), "A's build deployed as {:?}", moved.map(|r| r.id));
+        assert!(shipped.check(&repo, &build).is_err(), "nor read by wrangler");
+
+        git_in(&repo, &["checkout", "-q", &a]);
+        fs::write(repo.join("file"), "changed").unwrap();
+        assert!(shipped.release(&repo, &build).is_err(), "A with changes is not A");
+        git_in(&repo, &["checkout", "-q", "--", "file"]);
+        assert_eq!(shipped.release(&repo, &build).unwrap().id, a[..12]);
+        fs::remove_dir_all(repo.parent().unwrap()).unwrap();
     }
 
     /// Only a pinned preview deploy may override its images, each named
@@ -3141,6 +3431,11 @@ mod tests {
         refused(json!({ "transcription": plain }), "models.transcription: base_url:");
         refused(json!({ "transcription": { "provider": "workers_ai", "model": "@cf/openai/whisper-large-v3-turbo" } }), "models.transcription: price is {\"neurons_a_minute\"");
         refused(json!({ "transcription": { "provider": "workers_ai", "model": "@cf/openai/whisper-large-v3-turbo", "price": { "neurons_a_minute": 46.63 }, "key": "k" } }), "models.transcription: only an OpenAI-compatible API (provider openai) names a key");
+        refused(json!({ "transcription": { "provider": "workers_ai", "model": "@cf/openai/whisper-large-v3-turbo", "price": { "neurons_a_minute": 46.63 }, "private": true } }), "models.transcription: Workers AI and OpenRouter are not private");
+        // Tinfoil's Whisper, private, at its price a request: as preview names it
+        let mut ears = json!({ "provider": "openai", "base_url": "https://inference.tinfoil.sh/v1", "model": "whisper-large-v3-turbo", "price": { "request": 0.01 }, "private": true });
+        ears["key"] = json!("fragment-tinfoil-api-key");
+        assert_eq!(with(json!({ "transcription": ears })), "", "a private slot on a confidential API");
         // a private tier whose fallback is not private is refused before anything is made (Paul, 2026-10-22)
         let mut private = row(json!({ "private": true }));
         private["vision"] = private["cheap"].clone();

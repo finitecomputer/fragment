@@ -414,6 +414,20 @@ pub fn jobs(s: &mut Suite, api: &Api) -> Result<()> {
         careful["output"]["caught"] == true && careful["output"]["message"].as_str().is_some_and(|m| m.contains("503")) && upstream.hits("/down").len() == 5,
         &careful,
     );
+    // a step the platform keeps failing (a fragment whose facts lost its
+    // repository): once its retries run out, the job reads a sentence and
+    // a reference, never its storage's words (`CellError::public_message`)
+    let (leery, _) = jobs_fragment(s, api, &owner, "jobsleery", |_| {})?;
+    let r = api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": leery, "op": "forget-repo" })))?;
+    s.ok("(a test hook loses a fragment's repository from its facts)", r.status == 200, &r);
+    // (a file it has: a path with none is answered before its repository is asked)
+    let r = api.op(&owner, &leery, "leery", "l1", json!({ "path": "app.mjs" }))?;
+    let caught = settle(api, &owner, &leery, started(&r), &["succeeded", "held"], Duration::from_secs(90));
+    s.ok(
+        "a step the platform keeps failing runs out of retries, and the job reads a sentence and a reference, not its storage's words",
+        caught["output"]["caught"] == true && caught["output"]["message"].as_str().is_some_and(|m| m.contains("(reference ") && !m.contains("has no repo")),
+        &caught,
+    );
     // a step runs at least once: each try of a POST names the step, the same key every time
     let keys: Vec<String> = upstream.hits("/down").into_iter().map(|h| h.idempotency).collect();
     s.ok(
@@ -956,8 +970,45 @@ fn lent(s: &mut Suite, api: &Api, upstream: &Upstream) -> Result<()> {
         unmade["status"] == "held" && unmade["error"].as_str().is_some_and(|e| e.contains("was a connector")) && upstream.hits(&format!("/spell/{tg_value}")).is_empty(),
         &unmade,
     );
+    // a grant is its life's (FIN-678): the app deleted and made again under
+    // its name is lent nothing its owner lent the one before, until she
+    // sets the secret again, for this one
+    let (again, first) = jobs_fragment(s, api, &ada, "lent-again", |_| {})?;
+    private(&ada, &again)?;
+    let again_value = format!("sk-again-{}", &Keys::generate().pubkey_hex()[..20]);
+    let lent_again = vault(&ada, "again-key", json!({ "value": again_value, "hosts": ["127.0.0.1"], "agents": [], "apps": binds(&again) }))?;
+    let before_delete = spell(&ada, &again, "again-first", "127.0.0.1")?;
+    let deleted = api.signed(&ada, "DELETE", &format!("/api/f/{again}"), None)?;
+    let remade = s.create(api, &ada, &again)?;
+    ship(s, &remade, JOBS_APP, JOBS_JSON);
+    private(&ada, &again)?;
+    let after = spell(&ada, &again, "again-remade", "127.0.0.1")?;
+    let hits = upstream.hits(&format!("/spell/{again_value}")).len();
+    s.ok(
+        "an app deleted and made again under its name is lent nothing its owner lent the one before (the grant names the life it was set for)",
+        lent_again.status == 200
+            && lent_again.body["lives"]["apps"][&again] == first["npub"]
+            && before_delete["status"] == "succeeded"
+            && deleted.status == 200
+            && remade["npub"] != first["npub"]
+            && needs(&after)
+            && hits == 1,
+        json!({ "lent": lent_again.body, "before": before_delete, "deleted": deleted.status, "after": after, "hits": hits }),
+    );
+    let set_again = vault(&ada, "again-key", json!({ "hosts": ["127.0.0.1"], "agents": [], "apps": binds(&again) }))?;
+    let now_its = spell(&ada, &again, "again-set", "127.0.0.1")?;
+    s.ok(
+        "set again by its owner, with no value, the secret is the new life's, and its fetch is filled",
+        set_again.status == 200 && set_again.body["lives"]["apps"][&again] == remade["npub"] && now_its["status"] == "succeeded" && upstream.hits(&format!("/spell/{again_value}")).len() == 2,
+        json!({ "set": set_again.body, "run": now_its }),
+    );
+
     let logs = super::vault::logs(s);
-    s.ok("no lent value is in any node log", !logs.is_empty() && !logs.contains(&lent_value) && !logs.contains(&tg_value), format!("{} bytes of logs", logs.len()));
+    s.ok(
+        "no lent value is in any node log",
+        !logs.is_empty() && !logs.contains(&lent_value) && !logs.contains(&tg_value) && !logs.contains(&again_value),
+        format!("{} bytes of logs", logs.len()),
+    );
     Ok(())
 }
 

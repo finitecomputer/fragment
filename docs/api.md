@@ -70,7 +70,7 @@ person's fragment so labelled.
 | `POST /api/test/keys` | `{fragment, op, plaintext \| sealed}` |
 | `POST /api/test/list` | `{identity, op}` |
 | `POST /api/test/fragment` | `{fragment, op, …}` |
-| `POST /api/test/computer` | `{computer, op, times?, on?, ms?, freeze?, offsetMs?, generation?, agent?, row?, provider?, key?, total?, free?, save?, head?, epoch?}` (`fpac` reads a disk's row and its last fallback; `fpac-head {head}`, asleep, makes `head` its newest; `fpac-objects {epoch}` lists what that life put in the bucket; `fpac-status` reads its running daemon's count, which `kill` reads too, just before its signal) |
+| `POST /api/test/computer` | `{computer, op, times?, on?, ms?, freeze?, offsetMs?, generation?, agent?, row?, provider?, key?, total?, free?, data?, save?, head?, epoch?}` (`fpac` reads a disk's row and its last fallback; `fpac-head {head}`, asleep, makes `head` its newest; `fpac-objects {epoch}` lists what that life put in the bucket; `fpac-status` reads its running daemon's count, which `kill` reads too, just before its signal; `stored {ms?, on?}` reads its count of what it keeps; `ms` puts its last count that much earlier and, as `on: true`, has its alarm count and send at once; `on: false` counts here instead, keeping the row owed) |
 | `POST /api/test/door` | `{door, op, agent?, key?, text?, n?, message?, files?, bytes?, type?, sha?}`: a SimpleX door's (cell/door.mjs; `door` a connector's door id, `fragment_core::door::door_id`, or a fragment's name for a door the lever starts): `start`, `state`, `link`, `unlink`, `reply` (`files` as its connector names them), `deliveries`, `deliver` (`message` as its runner delivers one, on to its connector's inbox), `file` (`bytes`, base64, typed `type`, held as its runner gives a file → `{sha256, size}`; or `sha`: what it holds under that name, hashed again → `{sha256, size, type}`), `stop`, `kill`, `rollback`, `corrupt`, `lose`, `files` (its files' keys in the bucket, ended or not); an ended door answers all but `start` and `files` 410; on a preview, `e2e-` doors alone |
 | `POST /api/test/export` | `{identity, op, steps?}` |
 | `POST /api/test/mail` | `{to, subject, text}` → `{messageId}` |
@@ -226,7 +226,9 @@ read back hands nothing. Its claim of a record there (its `turn.start`
 on `work`) opens that record's ask again, and the other agents' asks of
 it they never claimed close; its `turn.end` closes that
 turn's ask and each it never claimed, each held at least
-`TURN_HOLD_MS` from its words. Each change is a new version, and the
+`TURN_HOLD_MS` from its words. One it has not claimed within
+`ASK_UNCLAIMED_MS` of its hand-off (ten minutes) lets go, whatever its
+bridge did with the words, and its claim, later, opens it again. Each change is a new version, and the
 agent's fragment is told all its open asks there (one turn an asker,
 with the place's mandate for it; an agent's own words with none), an
 older version changing nothing. Someone else's ask reaches its agent
@@ -245,6 +247,13 @@ that ask carried on, by the same words and day; on anyone else's ask, and
 another owner's agent's words, the posting agent's own, unproven, lending
 nothing (Ben's ask would otherwise reach what another of its agents' cap,
 grants and lend reach). An agent removed has its asks there closed.
+**In a room its owner shared it into** (FIN-896: a chat of its owner's
+it is in, their door's chat too), anyone's ask is told as its owner's,
+with no one else's mandate (`mandate::told_as`): the agent acts for its
+owner, with their grants and keys, as if they had asked, and who said
+the words stays in the chat's own records. Sharing it there warns its
+owner once (`permit::asked_here`: the share sheet's card for it, the
+CLI's invite, the Slack door's setup). In an app, as above.
 A computer's own word on its turns (`/api/computer/turns`) opens nothing;
 a turn it told before the release that brought this one still holds, until
 its bridge ends it or a new bridge life starts.
@@ -476,7 +485,9 @@ Its API decides again on every call. The admin is a Worker of its own
 route as they came, and it decides who asks. A wipe and the ledger's
 commands stay the cell's. `fragment operator
 people|person|pin|start-from|simplex-move|orgs|comp|uncomp|trials|health|log|credit|budget|payer`
-calls the same.
+calls the same. The page's org view sets an org's invoiced mark, comps a seat
+into it, and credits it, sets its budget and names its payer, through the
+same routes.
 
 | method & path | who | body → answer |
 | --- | --- | --- |
@@ -486,7 +497,7 @@ calls the same.
 | `PUT /api/admin/people/{npub}/computer/image` | the same | `{image}` → `ComputerView`, pinned as its owner's `PUT /api/computers/{id}/image` pins it; logged (`pin`). An image the deployment lacks 400; no computer 404 |
 | `POST /api/admin/people/{npub}/simplex-move` | the same | `{agent, act: "plan" \| "go" \| "back"}`: the move of an agent's SimpleX link from its person's computer into a SimpleX connector of theirs, on a door of its own (docs/bridge.md, "SimpleX"; cell/src/simplex_move.rs), the same contact in their app, its databases carried. `plan` → `{blocked?, record, awake, link}`, nothing changed (the CLI words the next step from `record.step`). `go` takes its next steps, each recorded in its computer's object, so again it goes on from where it stopped: the connector made and bound as the person (as Settings' Set up does), its inbox's secret set; its computer's link handed over and its save given to the door (its SHA-256 checked as stored), the agent's computer door closed; the connector's `connect`; once the door is linked, its `check`, and the person's old SimpleX chat archived → `{record: {step: "done", …}}`. A staged chat (finite.computer's, never kept) stops at `offered`: its person keeps it, or starts a new chat, on the connector's setup page. `back`, from wherever it stopped: its door's planned stop (once what it took reached its connector: 409 until then) and newest save placed on its computer (its door key taken again; what its door took and had not sent is sent from there), then the connector, once it has published what its door delivered (409 until then), unbound and archived, its history kept, and the old chat unarchived. Its computer asleep, 409 (an always-on computer wakes by itself: ask again); a link not bound, one busy (its agent working in that chat, files or messages on their way), one too large for a door's save, or a deployment that runs no doors, 409 or 413 with its reason, nothing changed. Logged (`simplex-move`) |
 | `POST /api/admin/people/{npub}/computer/start-from` | the same | `{save}` (a save's `number`, as its view lists it) → `ComputerView`: its next start restores that save, and each newer save is set aside (its `setAside`: when), kept `SET_ASIDE_KEPT_MS` (30 days) past the rotation and read by its owner's export, never restored by a start (docs/computers.md, "Saves and what a wake restores"). One that won't wake is asleep after it, its strikes counted anew, so its next wake or restart starts it; nothing starts by itself. Again, the same. Logged (`start-from`, with the saves set aside). Running (starting, awake or going to sleep) 409; a save it does not keep, or one found unusable, 400; no computer 404 |
-| `GET /api/admin/orgs?after=` | the same | → `AdminOrgs {orgs: [AdminOrg {id, name, createdAt, status, customer, subscription, periodEnd, cancelAtEnd, admins, paidSeats, compedSeats, pending}], next}` |
+| `GET /api/admin/orgs?after=` | the same | → `AdminOrgs {orgs: [AdminOrg {id, name, createdAt, status, customer, subscription, periodEnd, cancelAtEnd, admins, paidSeats, compedSeats, pending, invoiced?}], next}` |
 | `GET /api/admin/health` | the same | → `AdminHealth {orgsPaying, orgsLapsed, seatsPaid, seatsComped, planPushesQueued, quantityPushesQueued, failing: [{queue, target, tries, due}], lastEventAt, oldestCopyAt}` |
 | `GET /api/admin/glance?dayStart=` | the same | → `AdminGlance {at, signups: {hour, today, week, total}, signedIn: {day, week}, newPeople: [{npub, email, joinedAt, lastSignInAt, seat, agentAt, computer, computerUp}], logs: {state: "notConfigured"} \| {state: "failed", why} \| {state: "read", at, whyKept?, computersAwakeNow, computersAwakeToday, computersAwakeWeek, fragmentsAwakeNow, fragmentsAwakeToday, trouble: [{computer, kind: wont_wake \| saves_failing \| disk_filling, lines, npub, email, why?: {at, text}}], whyUnread?}}`: the registry's people (signups since `dayStart`, the operator's midnight, at most a day and an hour ago, else 400; unnamed, UTC's), and what the deployment's Workers Logs say, its own Worker's lines alone (`FRAGMENT_WORKER_NAME`: an account holds other deployments), read with its read-only key (`observability_read`; docs/secrets.md), which the admin Worker alone holds, three queries at once, and never from a person's own objects (`fragment_core::glance`). A read is kept two minutes in the admin's cache (`LOGS_FRESH_MS`; its data center's) and answered with when it was read (`at`); past that it is read again, and a read that fails stands on the one kept, up to an hour old (`LOGS_KEPT_MS`), with why (`whyKept`). The newest 50 people; trouble in the last day, the most lines first, a failed save's row with `why`: the reason its newest line gave, and when, if that line is among the day's newest such lines read (`fragment_core::glance::WHYS_READ_MAX`; the platform's words, short, a person's paths left out: `glance::why`; when those lines can't be read, `whyUnread` says why, and the rest stands). A fleet with test levers counts its e2e people too |
 | `GET /api/admin/log?before=` | the same | → `AdminLog {entries: [{n, at, operator, action, target, detail}], next}`, newest first: every comp, trial code, pin and ledger command; the newest 10,000 kept |
@@ -539,13 +550,46 @@ idempotent and recorded done only once whole:
 - `pictures`: their picture, unless another identity set the same.
 - `billing`: their place in their org; an org left with no one or no admin
   ends; Stripe cancels what they pay for (docs/billing.md, "A wipe").
+- `connections` (FIN-588, `fragment_core::wipe_connections`): each
+  account Pipes holds for their WorkOS user at each connection of the
+  catalog, by its Pipes id (never an account-less call, which could reach
+  the next person's account under the same WorkOS user). First every
+  connection is fenced for them (429 while an import of theirs may still
+  land at Pipes: each is recorded before it is sent and kept until Pipes
+  answers it, or, unknown (a timeout, a fault, or a restart of the
+  registry), up to about two and a half minutes after it was sent, or a
+  minute past its end; the call fails the step and a later one tries
+  again and lists afresh), then Pipes lists their accounts, and the
+  registry confirms the wipe still stands at this step before anything is
+  acted on (`registry` waits the same). Each grant is revoked at its
+  provider where its row names `revoke`, with an access token Pipes
+  vends for that account (Pipes vends no refresh token; Google revoking an
+  access token ends the refresh token with it). Only a 200 from the
+  provider, Pipes' 404, or a well-formed Pipes answer that it holds no
+  active token (`{active: false}`, `needs_reauthorization` or
+  `not_installed`) counts as the grant gone; an unreadable vend, or
+  Google's 400 `invalid_token` (the access token may have expired while
+  its refresh token lives), is a failure. Then how it ended is recorded,
+  and only then its account deleted at Pipes, so a call that runs out of
+  time after the revoke, or a delete that fails, resumes at the delete. A
+  revoke that fails keeps its account (its token is what the next call
+  revokes with), says so in the step's `note`, and leaves the step not
+  done; once it has failed in 5 calls over at least a day, the account is
+  given up: deleted at Pipes, the `note` (of the call whose delete
+  answered) and the log saying its grant may be left at the provider. A
+  call out of time before an account's vend counts no failure. Each
+  account starts within the call's time, its vend and revoke then run on
+  (each within its vendor timeout), and its delete starts within the
+  call's time too; a wipe the release before left unfinished (any step
+  before `registry`) runs this step too.
 - `registry`: every row naming them or their agents. The wipe's own row
   stays, and so do orgs' governance logs naming them by npub (never by
   email): each org they were in the content of (Org content) records them
   an admin no more, their waiting offers withdrawn, by the operator.
 
-A wipe leaves what is not the platform's to delete: their WorkOS user and
-its Pipes connections, a container snapshot until Cloudflare expires it,
+A wipe leaves what is not the platform's to delete: their WorkOS user
+(its Pipes connections are deleted: `connections`), a container snapshot
+until Cloudflare expires it,
 Workflow history and logs for their retention, code.storage's soft-deleted
 repos, their org's Stripe customer and invoices, what they wrote in
 others' fragments, and a push they subscribed to on a public fragment
@@ -726,7 +770,21 @@ shared with them (they or an agent of theirs is a member). Any other
 fragment learns who they are only once they say yes on the platform's page
 (unframed, a form token, a button armed after 800 ms); until then they are
 a visitor there. The yes is kept per person and fragment (their newest
-1000) until they sign out of it there (`POST __signout`).
+1000) until they sign out of it there (`POST __signout`), or the fragment
+is deleted.
+
+A fragment's site and frame sessions, their redemptions and its yeses are
+its life's alone (`fragment_core::site_signin`). Any create of its name
+forgets them before the new life is written, and the registry counts the
+name's lives: a sign-in as a member, or after an invite's yes, is minted
+only for the life that knew the person, and a delete forgets only its own
+life's rows, never a newer one's. A name made again knows no one an
+earlier life knew until they sign in again, or say yes again: the yes
+page names the life it asked about, and a yes to it once the name was
+made again is refused (409), as is one naming none (400: a page from
+before pages named it); a site or frame request whose session the
+registry answered in another life of the name is nobody's there. The
+iPhone app's yes names no life yet (docs/technical-debt-ledger.md).
 
 ### Opening a fragment by its URL (docs/cloudflare-v1.md, R4)
 
@@ -734,7 +792,8 @@ A top-level GET or HEAD navigation whose `Accept` names `text/html`, that
 no session admits (401), goes to `<platform>/auth/fragment?name=&return=`
 (`302`, `no-store`). Any other platform refusal a browser navigates to on a
 fragment's origin is a small page with the refusal's status ("You need to
-sign in", "You don't have access to X", "This link has changed"); an API
+sign in", "You don't have access to X" with Request access: Asking for
+access, "This link has changed"); an API
 call, fetch, operation, socket, or a request not asking for HTML keeps the
 JSON error. An app's own answers pass as they are (the fragment marks its
 refusals with `x-fragment-refusal`, dropped before any answer leaves).
@@ -812,10 +871,11 @@ then what shares it, and in each open window's header, with a globe
 while its link or public opens it.
 
 On a chat one of the owner's agents is in, `fragment members add` says
-"People here can ask your agent for things. It does them as that person,
-and anyone here can see what it finds." (`fragment_core::permit::
-asked_here`), and the sheet shows the agent's lend card: whoever is in a
-chat may ask its agents, which act as them (Who asked: mandates).
+"Anyone here can ask your agent to do anything you can, and see what it
+finds." (`fragment_core::permit::asked_here`), and the sheet shows the
+agent's card saying so: whoever is in its owner's chat may ask it, and
+it acts for its owner (Who asked: mandates, "In a room its owner shared
+it into").
 
 ### Invites by email
 
@@ -872,6 +932,57 @@ Decline, and the page a sign-in to its fragment shows first
 `{type: "changed"}` on `GET /api/fragments/watch`, as for any notice
 (`invited`, sent before FIN-458, no more).
 
+### Asking for access
+
+Someone signed in who is not in a fragment asks its owner for it
+(FIN-502). The fragment's "You don't have access to X" page links to
+`<platform>/auth/fragment/ask?name=&return=`, the platform's page: an
+invite to it waiting on their emails sends them to it
+(`/auth/fragment`); someone in it already (or whose agent is) is told so,
+with the way in. Otherwise the page says its owner sees their email, with
+Request access (a sharing page's protections: unframed, a form token
+bound to the session and this fragment, armed after `form::DELAY_MS`, a
+POST from the platform's origin alone). The requester never learns who
+owns it.
+
+- The fragment names its owner, and the registry keeps the request
+  against them and the fragment's life (its npub: a name made again is
+  another life, whose owner hears a request anew), as
+  `fragment_core::registry::asks` says: one a fragment and person, waiting
+  `ACCESS_ASK_TTL_S`. It is a notice of the owner's (Notices): its title,
+  "<email> asked for access to it.", with Share as viewer and Share as
+  editor (their own `POST /api/f/<name>/invites` to that email, at that
+  role: Invites by email) and Dismiss. Their pages are told.
+- The owner is mailed who asked for what, with a link to the platform's
+  page, at most `ACCESS_ASK_MAILS_DAILY_MAX` a day; past it, the request
+  is their notice alone. A mail the service does not send is logged; the
+  request stands.
+- An invite to the requester's email answers it: the request is gone
+  (dismissed ones too). So does the end of the life it asked (its own
+  requests, never a newer life's), and a request from the name's next
+  life ends any its earlier lives left. An invite that came while the
+  page was open is shown when it is sent, and nothing is kept.
+- The page names the life it shows (its npub, a hidden field): sent after
+  the name was deleted and made again, it asks no one (404), so a new
+  owner of the name never learns who asked the old one; one naming none
+  is refused (400). The fragment holds its plane's lock while the
+  registry keeps a request, so its delete waits for it: a life's end
+  forgets every request of that life.
+- Dismissed, it leaves the owner's notices, and stays `ACCESS_ASK_QUIET_S`
+  so asking again tells them nothing. The requester is never told: asking
+  again, waiting or dismissed, is answered as asked already.
+- A person asks at most `ACCESS_ASKS_DAILY_MAX` times a day, and a fragment
+  holds at most `ACCESS_ASKS_PER_FRAGMENT_MAX` (429). A person's wipe takes
+  their requests, those to fragments of theirs, and their counts. Only a person asks,
+  with their session; a request gives them nothing until an invite of the
+  owner's and their own yes (decision 63).
+
+| method & path | who | answer |
+| --- | --- | --- |
+| `GET /auth/fragment/ask?name=&return=` | a person signed in on the platform (signed out: sign-in first) | the page above: an invite waiting, → `/auth/fragment` (302); in it already, a page saying so (200) |
+| `POST /auth/fragment/ask?name=&return=` | that page's form (`form`) | the request kept, then a page: "Request sent", or "Asked already" when one was kept (waiting, or dismissed); refused, a page with its status and words. Another origin, or a missing or stale token, 403 |
+| `POST /api/access-requests/{fragment}/dismiss` | the fragment's owner (their session or a key), or their agent acting `for` them | `{requester}` (the npub that asked; another field, or no identity, 400) → `{ok, dismissed}`; none waiting from them on the caller: 404 (`reason: gone`) |
+
 ### Who has access to what
 
 `GET /api/access` (a person, signed or with the shell's session; an agent
@@ -894,7 +1005,7 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 
 | method & path | who | body → answer |
 | --- | --- | --- |
-| `POST /api/fragments` | a person who is not a guest; an agent for its owner (the owner's, billed to them, its maker an editor) | `{label \| name, visibility?, template?, title?, agent?}` (Names) → `{name, npub, owner, visibility, viewToken, inboxToken, repo, canonical}`. `agent`, one of the maker's own agents (its identity), is an editor from the first moment, in every list row of it, its computer told it joined, as `PUT members/{agent}` adds one after, once its template is installed (a template that fails to land tells it when a retry lands it); anyone else's is 403, and nothing is made; with a connector's template (`telegram`, whose only editor is its owner) it is 400, and nothing is made. A guest is 403 `forbidden` (`Spend::Create`), however asked, and past the overdraft 402 `budget_used_up`; a ledger that does not answer refuses none. `visibility` defaults to `link`, but `members` for a chat, an agent or a session archive (`Visibility::made_from`). The fragment's own key is made in its cell, sealed. With `template` (`blank`, `todo`, `inbox`, `calories`, `doc`; any other is 400 and nothing is made), the template's files are main's first commit (its `fragment.json` stamped with the name, and `title`, a default its face, made with `title`, has already) and live once the create answers; one that fails to land is retried by the alarm (`template.failed`). `agent`, `chat`, `brain`, `skills`, `sessions`, `telegram`, `simplex` are blessed (decision 40): no repo until its first file (Names), whose seed makes main's first commit `{"template"}`, and the release serves the rest (Apps; a session archive, which `fragment session import` makes: templates/sessions/README.md). `board`, `notes`, `slides` are the CLI's only. A `title` (1 to `TITLE_MAX_CHARS`) needs a `template` (400): it is the face's from its making (An agent's name and picture). A blessed template's `repo` is `""`: made at its first file (Names); its agent's computer is told it joined once the release's install stands. Its waits, in `Server-Timing` (`<part>;dur=<ms>`): `ledger`, `object` and, an agent's, `agent`; then its object's `identity` (with `agent`), `key`, `repo`, `manifest`, `list`, `seed` (with `template`), `joined` (with `agent` and no `template`: its computer told; a template's seed tells it once it lands) and `alarm` (a blessed template's: `identity` with `agent`, `key`, `manifest`, `install`, `list` and `alarm`) |
+| `POST /api/fragments` | a person who is not a guest; an agent for its owner (the owner's, billed to them, its maker an editor) | `{label \| name, visibility?, template?, title?, agent?}` (Names) → `{name, npub, owner, visibility, viewToken, inboxToken, repo, canonical}`. `agent`, one of the maker's own agents (its identity), is an editor from the first moment, in every list row of it, its computer told it joined, as `PUT members/{agent}` adds one after, once its template is installed (a template that fails to land tells it when a retry lands it); anyone else's is 403, and nothing is made; with a connector's template (`telegram`, whose only editor is its owner) it is 400, and nothing is made. A guest is 403 `forbidden` (`Spend::Create`), however asked, and past the overdraft 402 `budget_used_up`; a ledger that does not answer refuses none. `visibility` defaults to `link`, but `members` for a chat, an agent or a session archive (`Visibility::made_from`). The fragment's own key is made in its cell, sealed. With `template` (`blank`, `todo`, `inbox`, `calories`, `doc`; any other is 400 and nothing is made), the template's files are main's first commit (its `fragment.json` stamped with the name, and `title`, a default its face, made with `title`, has already) and live once the create answers; one that fails to land is retried by the alarm (`template.failed`). `agent`, `chat`, `brain`, `skills`, `sessions`, `telegram`, `simplex`, `slack` are blessed (decision 40): no repo until its first file (Names), whose seed makes main's first commit `{"template"}`, and the release serves the rest (Apps; a session archive, which `fragment session import` makes: templates/sessions/README.md). `board`, `notes`, `slides` are the CLI's only. A `title` (1 to `TITLE_MAX_CHARS`) needs a `template` (400): it is the face's from its making (An agent's name and picture). A blessed template's `repo` is `""`: made at its first file (Names); its agent's computer is told it joined once the release's install stands. Its waits, in `Server-Timing` (`<part>;dur=<ms>`): `ledger`, `object` and, an agent's, `agent`; then its object's `identity` (with `agent`), `key`, `repo`, `manifest`, `list`, `seed` (with `template`), `joined` (with `agent` and no `template`: its computer told; a template's seed tells it once it lands) and `alarm` (a blessed template's: `identity` with `agent`, `key`, `manifest`, `install`, `list` and `alarm`) |
 | `GET /api/fragments` | any signer | → `FragmentList` (docs/wire, `fragments.list`): a `ListedFragment` row for each fragment they hold a role on. `limits` (`UploadLimits`), what a message of theirs may carry. An agent's `?for=<id>` lists that identity's, as the agent acts with them, with the agent's own `limits` |
 | `GET /api/fragments/watch` | any signer; the shell's session with the platform's exact `Origin` | a WebSocket of `ListWatchFrame`s (docs/wire, `fragments.watch`). A fragment's page is refused like no one (401). At most `LIST_WATCHERS_MAX` a list (429). Not for `for` |
 | `PUT /api/fragments/{name}/archived` | any signer with a role on it | `SetArchived` → `Archived` (docs/wire): their own view, in their list's row only. It goes when they leave, or the fragment is made again. No role, none, or a bare label 404; a bad body 400. Not for `for` |
@@ -942,13 +1053,13 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 | `POST /api/f/{name}/replay` | editor | `{run}` → `{ok, run, attempt}`: a `held` or `blocked` run again |
 | `POST /api/f/{name}/pause` | editor | `{op, paused}` → `{ok, op, paused}`: its triggers stop or start; calls are never paused |
 | `GET /api/f/{name}/triggers` | viewer | → `{triggers: [{cron \| channel \| files \| installed, run, from?, kinds?, paused, said?, nextAt?}], paused}`: a cron one says its schedule in words (`said`, as a `Schedule`'s) |
-| `GET /api/f/{name}/schedules` | viewer | → `{schedules: [Schedule]}`, oldest first (Scheduled records) |
+| `GET /api/f/{name}/schedules` | viewer | → `{schedules: [Schedule]}`, oldest first, each one whose channel the asker may read (Scheduled records) |
 | `POST /api/f/{name}/schedules` | editor holding the channel's post role | `{cron, channel, record}` → `{schedule, replayed}`; a `record` with `relayed`, or that answers a question, 403; past the overdraft 402 |
-| `PUT /api/f/{name}/schedules/{id}` | editor | `{paused}` → `{schedule}`; a resume past the overdraft 402 |
+| `PUT /api/f/{name}/schedules/{id}` | editor | `{paused}` → `{schedule}`; a resume past the overdraft 402; one whose channel the asker may not read 404 |
 | `DELETE /api/f/{name}/schedules/{id}` | editor | → `{ok, removed}`; none 404 |
 | `GET /api/f/{name}/database?table=&offset=` | the owner (never an agent) | its app's database, for an export (`__dump`, cell/platform.mjs). No `table`: `{schema: [{type, name, table, sql}], tables}`, the platform's own tables left out. A `table`: `{table, offset, rows, next}`, at most 1000 rows and about 4 MiB from `offset`, each a JSON object (a blob `{"$base64"}`); not in the schema 404. No app code: 404 `no_code` |
 | `POST /api/f/{name}/inbox` | the inbox token, or the secret its code's `inbox` names (Apps) | the token in `x-fragment-inbox-token` or `?t=`, or, when its code names an inbox, its secret in its header or its HMAC signature (and no token: 403 otherwise, saying why a signature is refused); JSON `{source?, payload}` (any other JSON, or text, is the payload), at most 64 KiB → `{ok, seq, runs}`, or its `answer` query's. Bad token 403; `INBOX_PENDING_MAX` pending 429 |
-| `POST /api/f/{name}/subscriptions` | a member who may read the channel | `{channel, url}` → `{id, channel, url}`: each new record POSTed to `url` as `{type: "record", fragment, channel, record}` (unsigned: the URL is the capability; egress-checked; at most 32 a fragment; a 404 or 410 drops it; a removed member's go). `{channel, wake: true}` in place of `url`, from a computer's egress alone (400 from anywhere else), wakes its computer instead (docs/computers.md) |
+| `POST /api/f/{name}/subscriptions` | a member who may read the channel | `{channel, url}` → `{id, channel, url}`: each new record POSTed to `url` as `{type: "record", fragment, channel, record}` (unsigned: the URL is the capability; egress-checked; at most 32 a fragment; a 404 or 410 drops it; a removed member's go; each record is sent only while its subscriber, as itself, reads the channel as declared then: its role, lowered by its hold where it is an agent beside its person, asked when it subscribes, when the outbox queues the record, and again by the queue's consumer before each send and retry; one lowered or held, or a channel raised or dropped by a deploy, is sent nothing, the subscription kept: `fragment_core::subscription`). `{channel, wake: true}` in place of `url`, from a computer's egress alone (400 from anywhere else), wakes its computer instead (docs/computers.md) |
 | `GET /api/f/{name}/subscriptions` | a member (the owner sees all) | → `{subscriptions: [{id, principal, channel, url, createdAt}]}` |
 | `DELETE /api/f/{name}/subscriptions/{id}` | its subscriber, or the owner | → `{ok, removed}` |
 | `GET /api/f/{name}/channels` | viewer | → `{channels: [{name, read, post, signedIn, from, listed, seq}]}`: `events`, `ops`, `inbox`, and the app's (Apps) |
@@ -1325,8 +1436,15 @@ does not ship is never answered from its repo (Serving).
   blessed template's changed release, at the fragment's next request; its
   input `{ref: "live", commit, code}`); `{"woke": true, "run": op}` (at
   most once per activation of the fragment's object, at the first request
-  of it a person or an agent makes: signed, or a page's session; never an
-  alarm, the platform's own calls, or an anonymous visitor; and only when
+  of it a person or an agent makes: signed, or a page's session, by
+  someone the fragment answers at its floor for reading (a member, a
+  person whose agent is one, or anyone signed on a public fragment; never
+  by the share link alone: `fragment_core::permit::wakes`), so a stranger
+  to a members-only or link fragment starts nothing. That is the
+  fragment's floor, not each route's check: a route that needs more can
+  refuse the request that woke it (a signed nonmember's `status` on a
+  public fragment is 403, its wake already started). Never an alarm, the
+  platform's own calls, or an anonymous visitor; and only when
   there is something to catch up: `main` moved since the operation's last
   triggered run started, or that run did not succeed, with none queued or
   running; its input `{}`, its run's `via` `woke`).
@@ -1789,13 +1907,22 @@ model's count, else estimated).
 `models.transcription` slot (`fragment_core::transcribe`), no chat slot:
 a Workers AI model, sent Whisper's catalog input (the audio as base64, its
 voice-activity filter on), or a model on an OpenAI-compatible API, sent
-OpenAI's form at `<base_url>/audio/transcriptions` with the slot's key and
-`response_format` `verbose_json` (a model that answers no `verbose_json`,
-OpenAI's token-billed gpt-4o transcription models, refuses each call; its
-refusal is passed on). Each names its price, a minute of audio
-(docs/ledger.md). A deployment that names none transcribes nothing (404).
-A call to an OpenAI-compatible API, chat, embeddings or transcription,
-follows no redirect: one is the call not answered.
+OpenAI's form at `<base_url>/audio/transcriptions` with the slot's key.
+Each names its price (docs/ledger.md): Workers AI's a minute of audio, an
+OpenAI-compatible API's a minute, a request, or both. One priced by the
+minute is asked for `verbose_json`, whose length it is charged by (a model
+that answers none, OpenAI's token-billed gpt-4o transcription models,
+refuses each call; its refusal is passed on); one that is not, for
+`json`. A deployment that names none transcribes nothing (404). A slot may
+be private (`"private": true`; never Workers AI or OpenRouter): a
+deployment with a private route transcribes only on a private slot, else
+refuses each memo (403), never sending it to one that is not. An answer
+with no letter or digit (Whisper's " ." over noise) is no words,
+`{"text": ""}`, as Workers AI's voice-activity filter hears it. Whisper on
+an OpenAI-compatible server (Tinfoil's) has no such filter, so over
+silence it may still answer words ("Thank you."; FIN-910). A call to
+an OpenAI-compatible API, chat, embeddings or transcription, follows no
+redirect: a 3xx is that API's answer, passed on.
 `language` and `prompt` pass on, OpenAI's other fields do not. A form that
 is none, another model or format is 400; audio past
 `transcribe::BODY_MAX_BYTES` 413. Its payer is the agent's owner, under no
@@ -1803,8 +1930,8 @@ fragment's cap, charged by the audio's length its model reports. A first
 try answering 429, 408 or 5xx, or nothing within 15 s, is made once more; a
 429 passed on carries `retry-after: 5`. Every answer carries
 `x-fragment-answer-shape` (the model's own answer's top-level keys and
-small `usage`, never its words). An answer in another shape is 502,
-charged nothing.
+small `usage`, never its words). An answer in another shape, with no
+text, is 502, charged nothing, whatever its slot's price.
 
 ### Ledger (docs/ledger.md)
 
@@ -1877,28 +2004,32 @@ person whose Checkout made the subscription (`OrgView.payer`,
 `MySeat.pays`): while it lives no other admin removes them (403), only
 they open the portal, and their leaving, stepping down or moving is 409
 (cancel it first). The registry is the one writer of a seat holder's plan
-and seat, pushed to their ledger and computer.
+and seat, pushed to their ledger and computer. Every change to a seat is
+an entry in its org's governance log (`seat-…`, read by operators with
+its content: Org content; docs/billing.md, "Seat history").
 
 | method & path | who | body → answer |
 | --- | --- | --- |
-| `GET /api/seat` | a person | → `SeatStatus {seat: SeatView? {id, org: {id, name}, kind, comped, good, sleeps, admin}, org?, admin, pays, offered: [OfferedSeat {id, org, kind?, admin, comped, from?, email}], guest, offer?: {kind, seatMicros, includedMicros, packMicros}}`: `guest` whether they are one (`fragment_core::permit::guest`); `offer`, what is sold (`fragment_core::stripe::offer`), null where nothing is (no Stripe) |
+| `GET /api/seat` | a person | → `SeatStatus {seat: SeatView? {id, org: {id, name}, kind, comped, good, sleeps, admin, trialEnds?}, org?, admin, invoiced, pays, offered: [OfferedSeat {id, org, kind?, admin, comped, from?, email}], guest, offer?: {kind, seatMicros, includedMicros, packMicros}}`: `guest` whether they are one (`fragment_core::permit::guest`); `offer`, what is sold (`fragment_core::stripe::offer`), null where nothing is (no Stripe) |
 | `PUT /api/seat` | a seat's holder | `{sleeps}` → `MySeat`: whether their always-on computer may sleep; no seat 400 |
 | `POST /api/seat/offers/{id}/accept` | whom the offer names (anyone else 404) | `{}` or none → `MySeat`, the offer theirs. From another org, a move: 409 for that org's last admin while others are in it, or its payer while its subscription lives; alone there, it ends. An admin's offer of an org that pays for nothing is 400; of a seat while its org is a trial, 400 `trial_seat_of_one` (it waits until the org pays). Again: the same answer |
 | `POST /api/seat/offers/{id}/decline` | the same | `{}` or none → `MySeat`; answered already 404 |
 | `POST /api/seat/leave` | a holder who is no admin | `{}` or none → `MySeat`: their seat canceled. The payer 409; an admin 400 (step down first); in no org 400 |
-| `GET /api/org` | an org's admin | → `OrgView {id, name, createdAt, members: [OrgMember {id, person?, email, admin, seat?, comped, addedAt}], payer?}`; anyone else 403 |
-| `POST /api/org/seats` | an org's admin, while it pays (else 400) | `{email, kind?}` → `{seat: OrgMember, created, mailed}`: a paid seat offered to the email, billed from the offer. A member holding a seat 409; a person being wiped 404; an email `org::OFFERS_PER_EMAIL_MAX` orgs offer to 400; past 50 offers mailed by the org that UTC day 429; a further paid seat while its subscription is a trial (a seat of one) 400 `trial_seat_of_one`. Again: `created: false` |
-| `DELETE /api/org/seats/{id}` | an org's admin | → `OrgMember` as it was: the seat or its offer gone. The payer's own seat 403 to others; the last paid seat 400 (cancel in the portal) |
+| `GET /api/org` | an org's admin | → `OrgView {id, name, createdAt, members: [OrgMember {id, person?, email, admin, seat?, comped, addedAt}], payer?, invoiced?: {seats?, at}, trialEnd?}`: `invoiced`, its operator's mark that it pays Finite by invoice (docs/billing.md, "An org paid by invoice"), when it has no `payer`; `trialEnd`, when its running trial ends (seconds), while it is in one; anyone else 403 |
+| `POST /api/org/seats` | an org's admin, while it pays (else 400), by card or by invoice | `{email, kind?}` → `{seat: OrgMember, created, mailed}`: a paid seat offered to the email, billed from the offer; while its org is paid by invoice, a comp, past its prepaid seats (held or offered) 400 `prepaid_seats_taken`. A member holding a seat 409; a person being wiped 404; an email `org::OFFERS_PER_EMAIL_MAX` orgs offer to 400; past 50 offers mailed by the org that UTC day 429; a further paid seat while its subscription is a trial (a seat of one) 400 `trial_seat_of_one`. Again: `created: false` |
+| `DELETE /api/org/seats/{id}` | an org's admin | → `OrgMember` as it was: the seat or its offer gone. The payer's own seat 403 to others; the last paid seat 400 (cancel in the portal); a comp 400, but while its org is paid by invoice, when the comp ends |
 | `POST /api/org/admins` | the same, while it pays | `{email}` → `{admin, created, mailed}`: an admin's place offered (theirs only by their yes); at most 10, offers counted |
 | `DELETE /api/org/admins/{id}` | the same | → `OrgMember` as it was. The last admin who said yes 409; the payer 403 to others, and 409 to themselves while it lives |
-| `POST /api/admin/seats` | operators | `CompSeat {email, kind, org?}` → `Comped {seat, org, created, mailed}`: in `org` (none: 404), else the person's org, else a new org of one. A person's comp is theirs at once; an email no one signs in with is offered it. Holding a seat already 409 (the same comp answers again, `created: false`); in another org than named 409 |
+| `POST /api/admin/seats` | operators | `CompSeat {email, kind, org?}` → `Comped {seat, org, created, mailed}`: in `org` (none: 404), else the person's org, else a new org of one. A person's comp is theirs at once; an email no one signs in with is offered it, and so is someone in another org than the one named (FIN-562: they move by accepting it). Holding a seat already 409 (the same comp answers again, `created: false`) |
 | `PATCH /api/admin/seats/{id}` | the same | `{kind}` → `OrgMember`; a paid seat 400 |
 | `DELETE /api/admin/seats/{id}` | the same | → `OrgMember` as it was: the comp ends; none 404 |
 | `GET /api/admin/orgs/{id}` | the same | → `OrgView` |
+| `PUT /api/admin/orgs/{org}/invoiced` | the same | `SetInvoiced {id, invoiced, seats?}` → `OrgView`: the org marked paid by invoice (`seats`, 1 to 200: the seats it prepaid for; none, no cap), its paid seats (its subscription ended) made comps, its seats changed, or the mark cleared (its seats, held or offered, stay: its admins add no more), logged in its governance log (`invoiced`, `invoiced-cleared`) and the operators' (`org-invoiced`), once by `id` (again, the org as it is now; another body 409). An org whose subscription has not ended 409 (cancel it first); seats named with a clear 400 |
 | `POST /api/admin/trials` | the same | `NewTrialCode {name, kind?, days (1-30), capacity (1-10,000), expiresAt?, code?}` → `TrialCode {id, code, name, kind, days, capacity, expiresAt, active, revision, createdAt, createdBy, subscribed, open, uses}`: `kind` only `seat_always_on`; no `code`, one is made (16 of A-Z less I and O, and 2-9, in fours); taken 409 |
 | `GET /api/admin/trials` | the same | → `{codes: [TrialCode]}`, newest first |
 | `GET /api/admin/trials/{id}` | the same | → `TrialCode` with `uses: [{person, email, at, status}]` |
 | `PATCH /api/admin/trials/{id}` | the same | `{revision, capacity?, active?, code?, expiresAt?}` → `TrialCode`, when `revision` is still its (409); `capacity` never below those taken (400) |
+| `PUT /api/admin/orgs/{org}/trial` | the same | `SetTrialEnd {trialEnd}` → `OrgView`: its running trial's end (seconds), earlier or later, at most 90 days from now, set on its Stripe subscription (`proration_behavior=none`), whose webhook writes the registry's copy (the answer's `trialEnd` is Stripe's), logged in the operators' log (`trial-end`) before Stripe is asked; the end it has already asks Stripe nothing. An org in no trial (no subscription, or one that pays or ended), one set to cancel (its payer canceled it in the portal), one whose trial ends within the hour (Stripe may be ending it), an end not in the future or past the cap 400; no such org 404 |
 | `POST /api/admin/orgs/{org}/payer` | the same | `NamePayer {id, person}` → `PayerNamed {org, person, email?, seq}`: whom the org's credit is invoiced to (an email they sign in with, or their npub; else 404), logged in the org's governance log and the operators', once by `id` (another body 409). It gives them no power |
 
 ### Org content (decisions 69 to 71)
@@ -1934,9 +2065,9 @@ by email. A client's `id` makes a call idempotent (another body 409).
 | `POST /api/orgs/{org}/content-admin-offers/{offer}/decline` | the same | `{}` or none → `ContentOffer`; accepted 409 |
 | `DELETE /api/orgs/{org}/content-admin-offers/{offer}` | its content admins | → `ContentOffer`, `answer: withdrawn`; answered 409, expired 404 |
 | `DELETE /api/orgs/{org}/content-admins/{person}` | the same | → `ContentPerson`: an admin no more, still in its content, their offers withdrawn. The last admin 409 |
-| `GET /api/orgs/{org}/content?before=` | the same | → `OrgContent {org, people, offers, log: [GovernanceEntry {seq, at, actor, action, subject?, request, detail}], next?}`, the log newest first, `LOG_PAGE` a page |
+| `GET /api/orgs/{org}/content?before=` | the same | → `OrgContent {org, people, offers, log: [GovernanceEntry {seq, at, actor, action, subject?, request, detail}], next?}`, the log newest first, `LOG_PAGE` a page, its seat history (`seat-…`, billing's) left out |
 | `POST /api/admin/orgs/{org}/content-admin-offers` | operators, while it has no content admin (else 403) | `NewContentAdmin` → `ContentOffer`, logged there and in the operators' log |
-| `GET /api/admin/orgs/{org}/content?before=` | the same | → `OrgContent` |
+| `GET /api/admin/orgs/{org}/content?before=` | the same | → `OrgContent`, its seat history in its log |
 
 ### Billing (docs/billing.md, "Stripe" and "Trials")
 
@@ -2091,7 +2222,11 @@ routine is one, on its own agent fragment's `tasks` (decision 38).
   acts for them (Who asked: mandates). One made before has none: its
   maker (`created_by`) is its asker.
 - Viewers list them; editors add, pause, resume and remove them (an agent
-  on its own fragment is its editor: no special case).
+  on its own fragment is its editor: no special case). A schedule holds
+  the record it appends, so it is shown, listed or answered by a pause or
+  resume, only to a role that may read its channel; one on a channel no
+  longer declared, to the owner alone (`fragment_core::schedule::shown`).
+  To anyone else it is not there (a pause or resume: 404).
 - **Bounds** (`fragment_core::schedule`), each a typed refusal: `cron` five
   fields read as triggers' are (weekdays by name too), at most every
   `RECORD_SCHEDULE_EVERY_MIN_MINUTES` (each fire wakes and costs its owner;
@@ -2351,9 +2486,9 @@ included, is 403. No answer names a value.
 
 | method & path | who | body → answer |
 | --- | --- | --- |
-| `GET /api/vault` | a person | → `SecretList {secrets: [{name, hosts, place, agents, apps?, setAt}]}`, by name |
-| `PUT /api/vault/{secret}` | a person | `PutSecret {value?, hosts, place?, agents, apps?}` → `Secret {name, hosts, place, agents, apps?, setAt}`: set, or set again whole. `{secret}` 1 to 32 of `a-z0-9-`, none a catalog key's (a connection's name may be one: its placeholder is `fcx_`, the secret's `fck_`). `value` 1 to 4096 printable characters with no space, or with `place.sign` a Nostr secret key as 64 hex. No `value`: the one held is kept and all else set, `setAt` unchanged; 400 for a secret not held, and between `place.sign` and any other place. `hosts` 0 to 8 exact public DNS names (none: parked, it fills nothing). `place` one of `{header, format?}`, `{query}`, `{basic: "user"\|"password"}`, `{sign: "nip98"}`, held to the catalog's placement rules; none, `Authorization: Bearer {}`. `agents` 0 to 16 agent fragments' names; `apps` 0 to 16 `{app, key}`, an app's fragment name once each and the name its code fills (`^[A-Z][A-Z0-9_]{0,63}$`), none for `place.sign`; at least one agent or app. An app's `{key}` bound by another secret already: 409. On a fleet that lets jobs reach its own network (dev, the e2e), `hosts` may name a local address or name too, never an `.internal` one. At most 64 secrets (400 past it); anything else wrong 400, nothing written |
-| `PUT /api/vault/{secret}/apps/{app}` | a person | `LendSecret {key}` → `Secret`: lent to that app under `key`, the name its code fills, in place of any name it had for it; nothing else of the secret changes (its value, hosts, place, agents, other apps, `setAt`), so a lend never puts back what its person changed meanwhile. A secret not held 404; one that signs, or a `key` or `{app}` of another form, 400; that app's `key` lent by another secret, 409 |
+| `GET /api/vault` | a person | → `SecretList {secrets: [{name, hosts, place, agents, apps?, lives?, setAt}]}`, by name. `lives` (`{agents, apps}`, each grant's own): each agent and app named, the life it was granted in (its fragment's npub, or null where none held the name then); only that life uses it (docs/secrets.md, "A person's Vault"), and a name missing there was granted before lives were kept |
+| `PUT /api/vault/{secret}` | a person | `PutSecret {value?, hosts, place?, agents, apps?}` → `Secret {name, hosts, place, agents, apps?, lives?, setAt}`: set, or set again whole, granted to the life each agent and app named holds now (`lives`). `{secret}` 1 to 32 of `a-z0-9-`, none a catalog key's (a connection's name may be one: its placeholder is `fcx_`, the secret's `fck_`). `value` 1 to 4096 printable characters with no space, or with `place.sign` a Nostr secret key as 64 hex. No `value`: the one held is kept and all else set, `setAt` unchanged; 400 for a secret not held, and between `place.sign` and any other place. `hosts` 0 to 8 exact public DNS names (none: parked, it fills nothing). `place` one of `{header, format?}`, `{query}`, `{basic: "user"\|"password"}`, `{sign: "nip98"}`, held to the catalog's placement rules; none, `Authorization: Bearer {}`. `agents` 0 to 16 agent fragments' names; `apps` 0 to 16 `{app, key}`, an app's fragment name once each and the name its code fills (`^[A-Z][A-Z0-9_]{0,63}$`), none for `place.sign`; at least one agent or app. An app's `{key}` bound by another secret already: 409. On a fleet that lets jobs reach its own network (dev, the e2e), `hosts` may name a local address or name too, never an `.internal` one. At most 64 secrets, and at most 8 distinct hosts across them, a catalog's host counted as any other (400 past either; a host already in the Vault costs nothing more, and a Vault over 8 from before the cap is refused only a host that would leave it over 8); anything else wrong 400, nothing written |
+| `PUT /api/vault/{secret}/apps/{app}` | a person | `LendSecret {key}` → `Secret`: lent to that app under `key`, the name its code fills, in place of any name it had for it, granted to the life that app holds now; nothing else of the secret changes (its value, hosts, place, agents, other apps, `setAt`), so a lend never puts back what its person changed meanwhile. A secret not held 404; one that signs, or a `key` or `{app}` of another form, 400; that app's `key` lent by another secret, 409 |
 | `DELETE /api/vault/{secret}` | a person | → `SecretRemoved {name, removed}` |
 
 ## The shell
@@ -2437,8 +2572,10 @@ the person's computer's (docs/computers.md, "What its owner is told"),
 then the registry's: their seat, lapsed ("Your seat lapsed", Pay again
 for its admin where seats are sold) or a Stripe trial in its last three
 days ("Your trial ends on November 16", Payment and invoices for whoever
-pays; the date on UTC's calendar), and each invite waiting on an email of
-theirs (Invites by email), then the move's, an offer to bring an old
+pays; the date on UTC's calendar), each invite waiting on an email of
+theirs (Invites by email), and each request for access to a fragment of
+theirs, the newest `ACCESS_ASKS_NOTICED_MAX` (Asking for access), then the
+move's, an offer to bring an old
 agent over (docs/migrations.md, "The offer"). A seat's lapse and return
 are told their pages by their ledger, whose standing follows the seat.
 The ledger tells their pages when what it says changes (its standing, or
@@ -2468,7 +2605,7 @@ in place. Their pages are told when notices change (`watch`'s `changed`).
 
 | method & path | who | answer |
 | --- | --- | --- |
-| `GET /api/notices` | a person (an agent 403) | → `NoticeList {notices: [Notice]}`: their ledger's (their agents stopped for want of credit), their computer's (none while they have none), then the registry's (their seat, then their invites), then the move's offers |
+| `GET /api/notices` | a person (an agent 403) | → `NoticeList {notices: [Notice]}`: their ledger's (their agents stopped for want of credit), their computer's (none while they have none), then the registry's (their seat, their invites, then the requests for access to their fragments), then the move's offers |
 
 ## The finite.computer move (docs/migrations.md)
 
@@ -2599,7 +2736,7 @@ nor speak through one (`fragment_core::door`):
   operation or job publishes none (400), but a hosted door's.
 - **A hosted door** is a fragment made from a blessed connector template
   (`blessed::CONNECTORS`: `telegram`, templates/telegram; `simplex`,
-  templates/simplex) that has never
+  templates/simplex; `slack`, templates/slack) that has never
   run other code (another install unbinds it for good and removes its
   secrets, `door.unmade`). Only its owner
   edits or shares it: anyone else, an agent for its owner included, is at

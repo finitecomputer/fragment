@@ -1,7 +1,7 @@
 //! A deployment's provider catalog (decisions 22 and 37; docs/computers.md,
 //! "Connections and operator keys"): every credential its computers'
 //! guests may use, one typed row per provider, from the deployment's
-//! configuration (`FRAGMENT_PROVIDERS`). A row says
+//! configuration (`FRAGMENT_PROVIDERS`, in parts: `part_var`). A row says
 //!
 //! - what the provider is: a `connection` (WorkOS Pipes, acting as the
 //!   person), an `operator` key (the operator's, metered at its price), or
@@ -39,6 +39,20 @@ use serde::{Deserialize, Serialize};
 
 /// The most providers a deployment offers.
 pub const PROVIDERS_MAX: usize = 64;
+
+/// The Worker variable holding the `n`th part of a deployment's catalog
+/// (`Catalog::parts`, from 1): `FRAGMENT_PROVIDERS`, then
+/// `FRAGMENT_PROVIDERS_2`, `FRAGMENT_PROVIDERS_3`, … A Workers variable
+/// holds 5 KB (developers.cloudflare.com/workers/platform/limits), and one
+/// list of every connection's row is longer: Cloudflare refused preview's
+/// once it named Linear's (code 10054, 2026-11-30).
+pub fn part_var(n: usize) -> String {
+    assert!(n >= 1, "parts count from 1");
+    match n {
+        1 => "FRAGMENT_PROVIDERS".into(),
+        n => format!("FRAGMENT_PROVIDERS_{n}"),
+    }
+}
 /// The most hosts one provider names.
 pub const HOSTS_MAX: usize = 16;
 /// The most places one provider's credential may go.
@@ -723,6 +737,9 @@ pub enum CatalogError {
     Deny { provider: String, why: String },
     /// Charges on a row that is no operator key, too many, or one malformed.
     Charges { provider: String, why: String },
+    /// A row longer, as configured, than a part of the catalog holds
+    /// (`Catalog::parts`).
+    TooLong { provider: String, bytes: usize, max: usize },
 }
 
 impl std::fmt::Display for CatalogError {
@@ -746,6 +763,7 @@ impl std::fmt::Display for CatalogError {
             CatalogError::Names { provider, why } => write!(f, "{provider}'s names: {why}"),
             CatalogError::Deny { provider, why } => write!(f, "{provider}'s deny: {why}"),
             CatalogError::Charges { provider, why } => write!(f, "{provider}'s charges: {why}"),
+            CatalogError::TooLong { provider, bytes, max } => write!(f, "{provider}'s row is {bytes} bytes, past the {max} a Workers variable holds: shorten it"),
         }
     }
 }
@@ -961,10 +979,49 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// The catalog `json` (`FRAGMENT_PROVIDERS`) names: a list of rows.
+    /// The catalog `json` names: a list of rows.
     pub fn parse(json: &str) -> Result<Catalog, CatalogError> {
-        let rows: Vec<Provider> = serde_json::from_slice(json.as_bytes()).map_err(|e| CatalogError::Shape(e.to_string()))?;
+        Catalog::parse_parts([json])
+    }
+
+    /// The catalog its `parts` (`part_var`'s, in order) name together: each
+    /// a list of rows, their rows one catalog's, checked as one.
+    pub fn parse_parts<'a>(parts: impl IntoIterator<Item = &'a str>) -> Result<Catalog, CatalogError> {
+        let mut rows: Vec<Provider> = vec![];
+        for json in parts {
+            let part: Vec<Provider> = serde_json::from_slice(json.as_bytes()).map_err(|e| CatalogError::Shape(e.to_string()))?;
+            rows.extend(part);
+        }
         Catalog::of(rows)
+    }
+
+    /// The rows as a deployment names them (`as_configured`), in order, as
+    /// the fewest JSON lists of at most `max_bytes` each that hold them,
+    /// every row whole in one: the values of `part_var(1)`, `part_var(2)`,
+    /// … (`parse_parts` reads them back). None for an empty catalog. A row
+    /// longer alone than `max_bytes` is refused, naming it.
+    pub fn parts(&self, max_bytes: usize) -> Result<Vec<String>, CatalogError> {
+        let mut parts: Vec<String> = vec![];
+        let mut part = String::new();
+        for p in self.as_configured() {
+            let row = serde_json::to_string(&p).expect("a row serializes");
+            // `[row]` alone, or `,row]` after the part's rows
+            if row.len() + 2 > max_bytes {
+                return Err(CatalogError::TooLong { provider: p.name, bytes: row.len() + 2, max: max_bytes });
+            }
+            if !part.is_empty() && part.len() + 1 + row.len() + 1 > max_bytes {
+                part.push(']');
+                parts.push(std::mem::take(&mut part));
+            }
+            part.push(if part.is_empty() { '[' } else { ',' });
+            part.push_str(&row);
+        }
+        if !part.is_empty() {
+            part.push(']');
+            parts.push(part);
+        }
+        assert!(parts.iter().all(|p| p.len() <= max_bytes), "each part fits");
+        Ok(parts)
     }
 
     /// `rows`, checked, each operator key with its price (its own, or the
@@ -1129,7 +1186,7 @@ impl Catalog {
         }
     }
 
-    /// The rows as a deployment names them (its Worker's `FRAGMENT_PROVIDERS`):
+    /// The rows as a deployment names them (its Worker's, in `parts`):
     /// each default left out (a row's charges and calls an hour, as the
     /// book's for its name), so the variable stays the size of its config
     /// and the cell's parse fills them in again.
@@ -1897,4 +1954,35 @@ mod tests {
         assert!(matches!(parse(row("operator", json!([charge(json!({ "calls": ["FETCH /x"] }))]))), Err(CatalogError::Shape(_))), "a call is one a deny could name");
     }
 
+    /// Goal: a catalog longer than a Workers variable holds is written in
+    /// parts, each within it and every row whole in one, and reads back as
+    /// the catalog it was; one that fits is the one list it always was.
+    /// Invalid: a row longer alone than a part holds, named; and a row in
+    /// two parts, which are one catalog.
+    #[test]
+    fn a_catalog_is_written_in_parts_each_within_a_variable() {
+        let rows: Vec<serde_json::Value> = (0..12)
+            .map(|i| json!({ "name": format!("own-{i}"), "kind": "own", "hosts": [format!("api.own-{i}.test")], "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": [format!("OWN_{i}_KEY")] }))
+            .collect();
+        let c = parse(json!(rows)).unwrap();
+        let whole = serde_json::to_string(&c.as_configured()).unwrap();
+        assert_eq!(c.parts(whole.len()).unwrap(), vec![whole.clone()], "one that fits is one list, as it was");
+        assert_eq!(Catalog::parse(&whole).unwrap(), c);
+        let max = whole.len() / 3;
+        let parts = c.parts(max).unwrap();
+        assert!(parts.len() > 3 && parts.iter().all(|p| p.len() <= max), "{} parts of at most {max} bytes", parts.len());
+        for p in &parts {
+            assert!(!serde_json::from_str::<Vec<Provider>>(p).unwrap().is_empty(), "each a list of whole rows: {p}");
+        }
+        assert_eq!(Catalog::parse_parts(parts.iter().map(String::as_str)).unwrap(), c, "read back whole, in order");
+        assert!(Catalog::default().parts(max).unwrap().is_empty() && Catalog::parse_parts([]).unwrap().is_empty(), "none for none");
+        // a part holds `[row]` at least: the longest row alone, or refused
+        let longest = c.as_configured().iter().map(|p| serde_json::to_string(p).unwrap().len()).max().unwrap();
+        assert_eq!(c.parts(longest + 2).unwrap().len(), 12, "one row a part");
+        let refused = c.parts(longest + 1).unwrap_err();
+        assert!(matches!(&refused, CatalogError::TooLong { provider, bytes, max } if provider == "own-10" && *bytes == longest + 2 && *max == longest + 1), "{refused}");
+        assert!(matches!(Catalog::parse_parts([parts[0].as_str(), parts[0].as_str()]), Err(CatalogError::Duplicate(_))), "a row in two parts is named twice");
+        assert!(matches!(Catalog::parse_parts([parts[0].as_str(), "{}"]), Err(CatalogError::Shape(_))), "each part is a list");
+        assert_eq!((part_var(1), part_var(2), part_var(12)), ("FRAGMENT_PROVIDERS".to_string(), "FRAGMENT_PROVIDERS_2".to_string(), "FRAGMENT_PROVIDERS_12".to_string()));
+    }
 }

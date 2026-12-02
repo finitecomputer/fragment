@@ -226,6 +226,15 @@ impl FragmentCell {
         )
     }
 
+    /// The places of the turns it holds now (`turn_rows`), each once: what
+    /// the `turns` test lever reads (ops.rs `test_fragment`).
+    pub(crate) fn turn_places_held(&self) -> CellResult<Vec<String>> {
+        let mut places: Vec<String> = self.turn_rows(js::now_ms())?.into_iter().map(|r| r.place).collect();
+        places.sort_unstable();
+        places.dedup();
+        Ok(places)
+    }
+
     /// The turns a place holds open for this agent (`TurnsIn`): the one
     /// word on them, its place's own (FIN-720), replacing what it said
     /// before; an older version than the one held changes nothing. Its
@@ -525,10 +534,11 @@ impl FragmentCell {
                 if !valid_channel_name(&b.channel) {
                     return Err(CellError::invalid("a channel name must match ^[a-z][a-z0-9_-]{0,63}$"));
                 }
-                let Some(role) = self.member_role(&b.identity)? else {
+                if self.member_role(&b.identity)?.is_none() {
                     return Err(CellError::new(ErrorCode::Forbidden, "only a member subscribes to a channel"));
-                };
-                if role < self.channel_read_role(&b.channel)? {
+                }
+                self.channel_read_role(&b.channel)?;
+                if !self.may_read(&b.identity, &b.channel, crate::subscriptions::Hold::Registry).await? {
                     return Err(CellError::new(ErrorCode::Forbidden, format!("that agent's role may not read {}", b.channel)));
                 }
                 let id = self.add_subscription(&b.identity, &b.channel, &wake_url(&b.computer))?;
@@ -578,6 +588,25 @@ impl FragmentCell {
     pub(crate) fn face_of(&self) -> CellResult<Named> {
         self.created()?;
         Ok(self.meta(MetaKey::Face)?.and_then(|f| crate::json_text(&f).ok()).unwrap_or_default())
+    }
+
+    /// Its life (fragment/calls.rs `LifeOf`): none once ended, or never made.
+    pub(crate) fn life_of(&self) -> CellResult<Option<String>> {
+        if self.created().is_err() {
+            return Ok(None);
+        }
+        self.life_key().map(Some)
+    }
+
+    /// Its life's key, what a grant to it is bound to (FIN-678): the
+    /// identity its agent acts as (made from its npub, `assign`), else its
+    /// npub. Its `life` (`created_at`) orders its own writes; this names it
+    /// to the objects outside it.
+    pub(crate) fn life_key(&self) -> CellResult<String> {
+        match self.meta(MetaKey::AgentIdentity)? {
+            Some(identity) => Ok(identity),
+            None => self.must(MetaKey::Npub),
+        }
     }
 
     /// Its reach (fragment/calls.rs `ReachOf`).

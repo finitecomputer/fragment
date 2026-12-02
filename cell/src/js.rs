@@ -285,7 +285,8 @@ impl Facet {
         init.set_status(resp.status());
         init.set_headers(&headers);
         let copy = worker_sys::web_sys::Response::new_with_opt_readable_stream_and_init(resp.body().as_ref(), &init).map_err(|e| CellError::host(js_message(&e)))?;
-        Ok(worker::Response::from(copy))
+        // the app's answer is never the platform's refusal, whatever it sent
+        Ok(crate::error::foreign(worker::Response::from(copy))?)
     }
 
     /// Calls a platform method on the facet (a job's `__job`). An
@@ -674,6 +675,35 @@ pub async fn blob_delete(env: &Env, bucket: &str, keys: &[String]) -> CellResult
 pub async fn blob_list(env: &Env, bucket: &str, prefix: &str) -> CellResult<(Vec<String>, bool)> {
     let listed = env.bucket(bucket)?.list().prefix(prefix).execute().await?;
     Ok((listed.objects().iter().map(|o| o.key()).collect(), listed.truncated()))
+}
+
+/// The bytes `bucket` (a binding's name) holds under `prefix`, as R2 lists
+/// them, at most `pages` pages (1000 objects each) and none after
+/// `until_ms` (a page that has not answered by then is given up): none when
+/// that was not the whole of it. A computer's disk is counted so for its
+/// owner's ledger (computer.rs `Count`).
+pub async fn blob_bytes_under(env: &Env, bucket: &str, prefix: &str, pages: usize, until_ms: i64) -> CellResult<Option<u64>> {
+    assert!(prefix.ends_with('/') && pages > 0, "a prefix of its own, a bounded number of pages");
+    let bucket = env.bucket(bucket)?;
+    let (mut bytes, mut after) = (0u64, None::<String>);
+    for _ in 0..pages {
+        let mut listing = bucket.list().prefix(prefix);
+        if let Some(a) = after.take() {
+            listing = listing.start_after(a);
+        }
+        let left = u64::try_from(until_ms - now_ms()).unwrap_or(0);
+        let listed = match futures_util::future::select(Box::pin(listing.execute()), Box::pin(worker::Delay::from(std::time::Duration::from_millis(left)))).await {
+            futures_util::future::Either::Left((listed, _)) => listed?,
+            futures_util::future::Either::Right(_) => return Ok(None),
+        };
+        let objects = listed.objects();
+        bytes = objects.iter().map(|o| o.size()).fold(bytes, u64::saturating_add);
+        if !listed.truncated() {
+            return Ok(Some(bytes));
+        }
+        after = Some(objects.last().map(|o| o.key()).ok_or_else(|| CellError::host("R2 listed an empty page with more after it"))?);
+    }
+    Ok(None)
 }
 
 /// Deletes what `bucket` (a binding's name) holds under `prefix`, at most

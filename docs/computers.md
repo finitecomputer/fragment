@@ -52,7 +52,9 @@ an image may rely on this:
   A port tab merely open holds nothing (Paul, 2026-11-18: "an open tab,
   without any action touching the agent, should not keep the agent awake
   indefinitely"). An always-on seat's computer never sleeps (decision 25;
-  docs/billing.md).
+  docs/billing.md). A move's import reading its stage holds it awake, as
+  a port tab's use does, a minute apart at most (docs/migrations.md,
+  "Kept awake while it imports").
 - **It is saved** when its work ends (its last keepalive or its last
   port tab closes, and 30 s pass with no keepalive opened again), every
   15 minutes while a keepalive stays open or a port tab is in use
@@ -316,6 +318,12 @@ with its actions' routes (Restart, OK `…/notices/seen`, Later
 `…/notices/later`, Get help), and the shell
 draws them over every chat and Settings with no code of its own for any.
 
+What it keeps in the bucket is no notice, however much: its owner's
+Storage says it all the time (`kept`: its saves and its disk together, as
+its last daily count found, and a month of them at the deployment's
+price; docs/ledger.md, "A computer's storage"). Paul, 2026-12-02: "too
+minimal to bother the user about".
+
 - **One way back: Restart** (`POST /api/computers/{id}/restart`): the
   sleep and fresh start above. It names the start its owner saw, so
   pressed twice it restarts once, and the ledger is asked first, as for a
@@ -443,7 +451,35 @@ its owner's Vault: beside the container's start when the start holds its
 guest until it lets it go (a restore's gate; a snapshot's hold, when its
 save was held), and caught before that; before the start when its guest
 runs at once (a fresh start, or a snapshot whose sleep's hold failed), so
-no guest runs with one uncaught. HTTPS to an intercepted host is
+no guest runs with one uncaught. A container takes 128 intercept
+entries, and one past them fails its start: a host costs 2 on each scheme
+it is caught on (IPv4 and IPv6), the platform's own on HTTP alone, each
+catalog and Vault host on HTTPS alone. An intercept is never taken back
+while its container runs, so a Vault host moved, or a catalog host a
+deploy adds (a takeover's), is registered beside the old one until it
+stops. So a deployment's catalog is held to the room the platform's
+hosts, a person's Vault (8 hosts, which each secret's put holds it to:
+docs/secrets.md) and 8 more such gains leave, 43 hosts: its config's
+check refuses one past it, naming how many it catches
+(`fragment_core::computer::egress`). So a start has room, unless its
+Vault was over 8 hosts from before the cap. Past the gains, a new host
+goes uncaught until the next start (FIN-612), and a takeover that can't
+register one fails until its container stops.
+
+Catalog and Vault hosts were caught on plain HTTP too until 2026-12-01,
+so that a call to `http://` was swapped and sent on over HTTPS, and
+FIN-812's first design (#1427) kept that, weighing HTTPS alone and
+setting it aside. It is reversed: at 4 entries a host, every catalog host
+caught by every computer, the connection rollout's 32 hosts alone took all
+128, with no room for a Vault. On HTTPS alone a host costs 2. A container
+started before the change keeps its plain-HTTP entries through a
+takeover, so a deploy that adds catalog hosts waits until those have
+stopped (each computer's next sleep or wake starts fresh). A guest's
+SDK calls its provider over HTTPS; a plain-HTTP call to a provider's host
+now goes out uncaught, carrying its placeholder, and fails at the
+provider. No credential crosses the internet either way: a guest holds
+none, only placeholders, and the swap sends a credential over HTTPS
+alone. HTTPS to an intercepted host is
 signed by Cloudflare's containers CA, which the runtime puts at
 `/etc/cloudflare/certs/cloudflare-containers-ca.crt`: an image trusts it
 wherever its tools read trust (our Hermes image: the system bundle,
@@ -533,7 +569,7 @@ the DO removes them from one started from a snapshot.
 A computer made while its image is one its deployment puts on disks
 (`computers.disks`, `FRAGMENT_COMPUTER_DISKS`; preview's setting,
 production's off) is on a disk for good: its `/data` is ext4 on a lazy
-block device, FPAC (github.com/finitecomputer/fpac, at the v0.1.0 our
+block device, FPAC (github.com/finitecomputer/fpac, at the v0.1.1 our
 images pin by its SHA-256), whose bytes are objects in the platform's
 bucket under `disks/<its id's hex>/`. Only new computers: one with saves
 never goes on a disk. Its pin refuses an image the deployment does not
@@ -602,8 +638,10 @@ put on disks.
   every minute, until the flush lands and it exits, or what it keeps
   passes from that signal: the unsaved bound its start told its guest
   (`fpac::flush_kept_ms`: never under its exit wait, at most five
-  hours). Its boot waits longer still (`FRAGMENT_DISK_FLUSH_MS`), so the
-  platform's destroy, not the guest, ends one that never lands; a destroy
+  hours). Its boot waits longer still (`FRAGMENT_DISK_FLUSH_MS`), and its
+  daemon asks its storage again until it answers (FPAC v0.1.1: its final
+  checkpoint's map page loads too), so the platform's destroy, not the
+  guest, ends one that never lands; a destroy
   that fails keeps the stop on while its guest's own wait lasts, then its
   life ends and the next start waits for that container to go, as any
   start after a failed destroy does. That one, or any final
@@ -1090,8 +1128,8 @@ The deployment's `connectors` (`FRAGMENT_CONNECTORS`;
 and the exact endpoints a computer's relay carries for each: `[{id,
 relayTargets: [{host, port}]}]`, each an exact public DNS name on a
 nonzero port. Absent, the cell's default: `simplex`, with `relay::HOSTS`
-on 443, and `telegram` (a hosted connector, templates/telegram: no
-relay). `[]` is the kill switch: no door is linked, redeemed or checked,
+on 443, `telegram` (a hosted connector, templates/telegram: no
+relay) and `slack` (another, templates/slack). `[]` is the kill switch: no door is linked, redeemed or checked,
 and no relay opens; an owner may still unlink. A computer's relay offer
 and admission read the same policy, for the connectors its agents are
 allowed; the relay's bounds stay the computer's.
@@ -1179,8 +1217,10 @@ any SDK or CLI works unmodified, with no header of ours. The real
 credential is added only at the computer's egress, and only toward the
 provider's own hosts.
 
-- **The catalog** is the deployment's `providers` (`FRAGMENT_PROVIDERS`;
-  `fragment_core::catalog`): each row a provider, its kind (a
+- **The catalog** is the deployment's `providers` (`FRAGMENT_PROVIDERS`,
+  then `FRAGMENT_PROVIDERS_2` and on: each Worker variable a list of whole
+  rows within Cloudflare's 5 KB a variable; `fragment_core::catalog`):
+  each row a provider, its kind (a
   `connection` through WorkOS Pipes, as the person; an `operator` key,
   metered to the agent's owner at its row's `price`, else the price
   book's; or an `own` key the person gives), its
@@ -1215,8 +1255,9 @@ provider's own hosts.
   its guest's request), and the Vault takes one only where its person said
   nothing since. Until then its views list the keys it still owes. A
   sign-in begun there finishes from there.
-- **The intercept** catches the catalog's hosts on HTTPS and HTTP, sends
-  on over HTTPS, and swaps each placeholder where its row says it goes
+- **The intercept** catches the catalog's hosts on HTTPS (a plain-HTTP
+  call goes out uncaught: "Environment", above), sends on over HTTPS, and
+  swaps each placeholder where its row says it goes
   (`swap::Plan`). It refuses the request, reaching no provider, for a
   placeholder sent to a host not its provider's, in a place its row does
   not name, forged or naming an agent not on this computer now, of a
@@ -1659,8 +1700,10 @@ gates it.
 
 ## Billing
 
-Awake time, operator keys' calls and model calls are metered to the
-computer's owner, and its saves are not (docs/ledger.md, "Who pays").
+Awake time, operator keys' calls, model calls, and what it keeps in the
+platform's bucket (its saves and its disk, counted daily) are metered to
+the computer's owner (docs/ledger.md, "Who pays" and "A computer's
+storage").
 Awake time is time the computer was shown up: from its start's `Ready`
 (or, for a start put to sleep before it, that sleep), in the intervals
 the DO hears, each alarm's at least every five minutes and each step of

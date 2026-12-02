@@ -209,7 +209,7 @@ fn app_microphone(s: &mut Suite, api: &Api, (owner, owner_session): (&fragment_n
     let buttons = chrome.eval(&shell, "[document.getElementById('ask-cancel').textContent, document.getElementById('ask-go').textContent]")?;
     s.ok(
         "an app's window is lent no microphone (its policy names none, and its page's request is refused); its ask as it loads opens the shell's one dialog, saying the app is shared with them",
-        up && allow == json!("clipboard-write") && said.as_str().is_some_and(|t| t.starts_with("mic:refused")) && asked && title.as_str().is_some_and(|t| t.starts_with("Let ") && t.ends_with(", an app shared with you, use your microphone?")) && buttons == json!(["Not now", "Allow"]),
+        up && allow == json!(format!("clipboard-write {}", api.site_origin(&app))) && said.as_str().is_some_and(|t| t.starts_with("mic:refused")) && asked && title.as_str().is_some_and(|t| t.starts_with("Let ") && t.ends_with(", an app shared with you, use your microphone?")) && buttons == json!(["Not now", "Allow"]),
         json!({ "up": up, "allow": allow, "said": said, "asked": asked, "title": title, "buttons": buttons }),
     );
     let armed = chrome.until(&shell, "!document.getElementById('ask-go').disabled", wait);
@@ -252,7 +252,8 @@ fn app_microphone(s: &mut Suite, api: &Api, (owner, owner_session): (&fragment_n
     chrome.front(&shell)?;
     let armed_again = chrome.until(&shell, "!document.getElementById('ask-go').disabled", wait);
     chrome.click(&shell, "#ask-go")?;
-    let lent_allow = serde_json::to_string(&format!("clipboard-write; microphone {}", api.site_origin(&app)))?;
+    let lent_allow = serde_json::to_string(&format!("clipboard-write {o}; microphone {o}", o = api.site_origin(&app)))?;
+    let clipboard_only = format!("clipboard-write {}", api.site_origin(&app));
     let relent = chrome.until(&shell, &format!("document.querySelector({})?.allow === {lent_allow}", frame_of(&app)), wait);
     let live = s.eventually(wait, || chrome.eval_in_frame(&shell, &app, "document.getElementById('mic').textContent.startsWith('mic:live')").ok() == Some(json!(true)));
     let kept = row_of(&app)["microphone"] == json!(true);
@@ -269,7 +270,7 @@ fn app_microphone(s: &mut Suite, api: &Api, (owner, owner_session): (&fragment_n
     let reloaded = chrome.until(&other, &format!("document.querySelector({})?.allow === {lent_allow}", frame_of(&app)), wait);
     s.ok(
         "its window in another tab, made before the yes, is not made again under their hand, and its Reload makes it with the yes",
-        other_up && other_asked && untouched == json!("clipboard-write") && reloaded,
+        other_up && other_asked && untouched == clipboard_only.as_str() && reloaded,
         json!({ "up": other_up, "asked there": other_asked, "untouched": untouched, "reloaded": reloaded }),
     );
     // its window's More: the microphone taken back, in both tabs
@@ -279,17 +280,19 @@ fn app_microphone(s: &mut Suite, api: &Api, (owner, owner_session): (&fragment_n
     let item = "[...document.querySelectorAll('[role=menuitem]')].find((b) => b.textContent.includes('Turn off microphone'))";
     let offered = chrome.until(&shell, &format!("!!{item}"), wait);
     super::chat::shell_shots(&mut chrome, &shell, &shots, "mic-off-app", (1280, 860))?;
-    chrome.eval(&shell, &format!("({item} || {more}?.click(), true)"))?;
-    chrome.until(&shell, &format!("!!{item}"), wait);
-    chrome.eval(&shell, &format!("({item}?.click(), true)"))?;
-    let unlent = chrome.until(&shell, &format!("document.querySelector({})?.allow === 'clipboard-write'", frame_of(&app)), wait);
+    // its item pressed in the same turn its menu is (re)opened: the shell
+    // closes a menu on resize or blur, and the shots' viewport change
+    // delivers its resize late, so a press in a later turn could find the
+    // menu gone and do nothing (#1580's CI, twice)
+    let pressed = chrome.eval(&shell, &format!("(() => {{ let i = {item}; if (!i || i.closest('[inert]')) {{ {more}?.click(); i = {item}; }} i?.click(); return !!i; }})()"))? == json!(true);
+    let unlent = chrome.until(&shell, &format!("document.querySelector({})?.allow === {}", frame_of(&app), serde_json::to_string(&clipboard_only)?), wait);
     let taken = s.eventually(wait, || row_of(&app)["microphone"].is_null());
-    let elsewhere = chrome.until(&other, &format!("document.querySelector({})?.allow === 'clipboard-write'", frame_of(&app)), wait);
+    let elsewhere = chrome.until(&other, &format!("document.querySelector({})?.allow === {}", frame_of(&app), serde_json::to_string(&clipboard_only)?), wait);
     let refused_again = elsewhere && s.eventually(wait, || chrome.eval_in_frame(&other, &app, "document.getElementById('mic').textContent.startsWith('mic:refused')").ok() == Some(json!(true)));
     s.ok(
         "its window's ⋯ offers Turn off microphone while it is lent, which takes the yes back and makes its frame again, lent none, in this tab and the other",
-        offered && unlent && taken && elsewhere && refused_again,
-        json!({ "offered": offered, "unlent": unlent, "taken": taken, "elsewhere": elsewhere, "refused again": refused_again }),
+        offered && pressed && unlent && taken && elsewhere && refused_again,
+        json!({ "offered": offered, "pressed": pressed, "unlent": unlent, "taken": taken, "elsewhere": elsewhere, "refused again": refused_again }),
     );
     chrome.close(other)?;
     chrome.close(shell)?;
@@ -305,7 +308,7 @@ fn app_microphone(s: &mut Suite, api: &Api, (owner, owner_session): (&fragment_n
     let allow = allow_of(&mut chrome, &shell, "#frames", &app)?;
     s.ok(
         "an app at a chat's address (`/?chat=`), framed in the middle column, is lent no microphone either",
-        framed && allow.as_str().is_some_and(|a| !a.contains("microphone")),
+        framed && allow == json!(format!("clipboard-write {}", api.site_origin(&app))),
         json!({ "framed": framed, "allow": allow }),
     );
     chrome.close(shell)?;
@@ -345,7 +348,7 @@ fn app_microphone(s: &mut Suite, api: &Api, (owner, owner_session): (&fragment_n
     let after = allow_of(&mut chrome, &apps, "#stack", &chat)?;
     s.ok(
         "a chat of the release's (its row says so) is lent no microphone until its person's yes; their one yes for chats lends every chat of theirs, and its window then names the chat's own origin",
-        window && before == json!("clipboard-write") && yes.status == 200 && both && window_again && after == json!(format!("clipboard-write; microphone {}", api.site_origin(&chat))),
+        window && before == json!(format!("clipboard-write {}", api.site_origin(&chat))) && yes.status == 200 && both && window_again && after == json!(format!("clipboard-write {o}; microphone {o}", o = api.site_origin(&chat))),
         json!({ "reaches": reaches, "before": before, "yes": yes.status, "both": both, "after": after }),
     );
     chrome.close(apps)?;
@@ -528,6 +531,28 @@ fn over_http(s: &mut Suite, api: &Api, (owner_session, guest_session, stranger_s
         "a public fragment answers a frame with no session as it answers a stranger, shown in its own pages and the platform's",
         public.status == 200 && public.text.contains("inside open") && public.header("content-security-policy") == format!("frame-ancestors 'self' {platform}"),
         format!("{public} {:?}", public.header("content-security-policy")),
+    );
+    // ---- with no Fetch Metadata (a browser from before 2023, a scan)
+    let bare = |path: &str| api.call(Call { method: "GET", url: api.site_url(n.open, path), cookie: Some(String::new()), ..Call::default() });
+    let (embedded, refused) = (bare("")?, bare("__signin?token=0")?);
+    s.ok(
+        "with no Fetch Metadata, a published fragment's own page names no frame-ancestors, so a publisher's page may still embed it, while the platform's own answer on its host (a refused redemption) may be framed by its own pages and the platform's alone",
+        embedded.status == 200
+            && embedded.text.contains("inside open")
+            && !embedded.header("content-security-policy").contains("frame-ancestors")
+            && refused.status >= 400
+            && refused.header("content-security-policy") == format!("frame-ancestors 'self' {platform}"),
+        format!("{embedded} {:?} / {refused} {:?}", embedded.header("content-security-policy"), refused.header("content-security-policy")),
+    );
+    let (files, preview) = (bare("__files")?, bare("__preview.svg")?);
+    let policies = |r: &Reply| r.headers.get_all("content-security-policy").iter().map(|v| v.to_str().unwrap_or("?").to_string()).collect::<Vec<_>>();
+    s.ok(
+        "with no Fetch Metadata, the platform's own answers on a fragment's host (its files view, its preview image) may be framed by its own pages and the platform's alone, each in the one policy it sends",
+        files.status == 200
+            && policies(&files) == [format!("frame-ancestors 'self' {platform}")]
+            && preview.status == 200
+            && policies(&preview) == [format!("sandbox; frame-ancestors 'self' {platform}")],
+        format!("{files} {:?} / {preview} {:?}", policies(&files), policies(&preview)),
     );
     Ok(())
 }

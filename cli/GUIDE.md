@@ -240,7 +240,7 @@ lists their templates:
 folder, from the platform's own templates: one of `blank`, `todo`,
 `inbox`, `calories`, `doc` is copied in as its first commit (`board`,
 `notes`, `slides` are `new`'s and `init`'s alone); a blessed one, `agent`, `chat`, `brain`,
-`skills`, `sessions`, `telegram`, `simplex`, runs the platform's current release and is named in its
+`skills`, `sessions`, `telegram`, `simplex`, `slack`, runs the platform's current release and is named in its
 `fragment.json`. Either way `--title` gives it its own title, over the
 template's: its name, set by `fragment rename` after. Any other is
 refused, naming them.
@@ -1071,9 +1071,14 @@ copied there on the platform, never through your disk. Each folder or
 file kept gets a note under `--notes`, laid out as the home, as
 `fragment offload` leaves one (`<name>.offloaded.md`, a folder's at most
 10,000 files and 1 GB): `fragment offload --back <note>` brings it back,
-checked against the old file's CRC-32. A storage fragment holds at most
-19,984 files: one that fills says what is left; run it again with
-`--store` naming another, and it goes on. Cut off, run it again: it
+checked against the old file's CRC-32. A file storage can't hold where
+it was (a path past 300 bytes, or one git refuses, such as a worktree's
+`.git` file) is kept alone under `.long/`, by another name if git refuses
+its own; its note is still where it was. A storage fragment holds at most
+19,984 files and 15 GiB (a blob at its own size), what a person's export
+takes of one fragment: one that fills says what is left; run it again
+with `--store` naming another, and it goes on. A single file past 15 GiB
+is refused, by its name, before anything is written. Cut off, run it again: it
 keeps only what no note names yet. A file its notes keep counts only as
 the same bytes; a home that differs from them (another copy of it) is
 refused before anything is written: keep it beside, with `--notes`
@@ -1110,7 +1115,9 @@ brain), or that you only view; a link, a folder holding one, a folder
 of more than 10,000 files, a file whose name says it may hold a
 password or key (`.env`, a private key) or a folder holding one, and
 anything in the runtime's own home (`$HERMES_HOME`: its memory, skills
-and sessions) or holding it. One move or back works in a folder at a
+and sessions) or holding it. A fragment holds at most 19,984 files and
+15 GiB, what a person's export takes of one: a move past that is refused
+before anything is written; make another and move it there. One move or back works in a folder at a
 time. A file that changes after its copy is made stays where it is. What
 is stored is paid from the fragment's owner's ledger, as any fragment's
 blobs are (Your ledger).
