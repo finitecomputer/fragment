@@ -275,8 +275,9 @@ fn moved_home_files(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, home
     let wait = std::time::Duration::from_secs(90);
     let root = s.dir("sessions-ui-moved");
     moved_home(&root)?;
-    let layout = concat!(env!("CARGO_MANIFEST_DIR"), "/../../templates/skills/skills/productivity/import-agent-home/profiles/finite-computer.layout.json");
-    let imported = s.cli_json(api, home, &["session", "import", root.to_str().expect("utf-8 path"), "--layout", layout, "--json"])?;
+    // the move's own layout, as the import skill names it
+    let layout = crate::devstack::repo_root().join("templates/skills/skills/productivity/import-agent-home/profiles/finite-computer.layout.json");
+    let imported = s.cli_json(api, home, &["session", "import", root.to_str().expect("utf-8 path"), "--layout", layout.to_str().expect("utf-8 path"), "--json"])?;
     let counted = json!({ "store": 3, "unread": 0, "kept": 3, "beside_chats": 2, "in_folder": 1, "left": 0, "not_imported": 0, "own_copies": 0, "not_moved": 1 });
     s.ok("a moved home's import says where its chat files went, by count: each of the store's kept, the one never moved said", imported["files"] == counted && imported["archive"] == name, &imported);
 
@@ -402,7 +403,7 @@ pub fn sessions(s: &mut Suite, api: &Api) -> Result<()> {
     let refused: Vec<&str> = first["refused"].as_array().into_iter().flatten().filter_map(|r| r["id"].as_str()).collect();
     s.ok(
         "an export's chats are imported into an archive made for its person, the one past the limit refused alone",
-        first["made"] == true && first["added"] == 3 && refused == ["e2e_huge"] && first["holds"] == json!({ "chat": 2, "cron": 1, "subagent": 0 }),
+        first["made"] == true && first["added"] == 3 && refused == ["e2e_huge"] && first["holds"] == json!({ "chat": 2, "cron": 1, "subagent": 0, "files": 0 }),
         &first,
     );
     // every fragment has its search (the search section checks what it holds)
@@ -468,7 +469,7 @@ pub fn sessions(s: &mut Suite, api: &Api) -> Result<()> {
     let reset = serde_json::from_slice::<Session>(&file(&keys, "sessions/hermes-20261002_090000_reset1.json")?.bytes).ok();
     s.ok(
         "Hermes' own database is imported as Hermes joins its conversations, by its better read",
-        from_hermes["added"] == 6 && reset.is_some_and(|r| r.parts.len() == 2 && r.reader == 20),
+        from_hermes["added"] == 6 && reset.is_some_and(|r| r.parts.len() == 2 && r.reader == 21),
         &from_hermes,
     );
 
