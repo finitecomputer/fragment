@@ -43,8 +43,9 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-      # The newest Xcode 26 on the image: the app targets iOS 26 and treats
-      # warnings as errors, so it builds with the Xcode its developers use.
+      # The newest Xcode 26 on the image (26.6 on 2026-12-02, when the
+      # team's Mac had 26.5): the app targets iOS 26. It treats warnings as
+      # errors, so a newer Xcode's new warning shows here first.
       - name: Xcode 26
         run: |
           xcode=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
