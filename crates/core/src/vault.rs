@@ -79,7 +79,8 @@ pub fn row(name: &str, hosts: Vec<String>, placement: Placement) -> catalog::Pro
 
 /// A secret that passed, in the form the Vault stores: its hosts, agents
 /// and apps sorted and each once, its place as given (its default spelled
-/// out).
+/// out). `renew`, the agents of an edit it grants as they are now
+/// (`PutSecret::renew`), sorted and each once: never stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Checked {
     pub hosts: Vec<String>,
@@ -87,6 +88,7 @@ pub struct Checked {
     pub placing: Placing,
     pub agents: Vec<String>,
     pub apps: Vec<AppUse>,
+    pub renew: Vec<String>,
 }
 
 /// Why a secret is refused, typed; each says what to do instead.
@@ -225,7 +227,16 @@ pub fn check(name: &str, put: &PutSecret, held: Option<&Place>, catalog: &Catalo
     let mut agents = put.agents.clone();
     agents.sort();
     agents.dedup();
-    Ok(Checked { hosts, place, apps: apps(&put.apps, &placing)?, placing, agents })
+    if !put.renew.is_empty() && put.held.is_none() {
+        return Err(VaultError::Agents("renew is for an edit naming the revision it read (held): set again without it, every agent named is granted as it is now".into()));
+    }
+    if let Some(bad) = put.renew.iter().find(|a| !agents.contains(a)) {
+        return Err(VaultError::Agents(format!("{bad:?} is renewed but not one of the agents it names")));
+    }
+    let mut renew = put.renew.clone();
+    renew.sort();
+    renew.dedup();
+    Ok(Checked { hosts, place, apps: apps(&put.apps, &placing)?, placing, agents, renew })
 }
 
 /// The apps a put binds, checked: at most `APPS_MAX`, each an app's
@@ -441,7 +452,7 @@ pub fn answered(ask: &AskSecret, agent: &str, held: Option<&Secret>, answer: &An
             }
             let value = answer.value.as_deref().map(str::trim).filter(|v| !v.is_empty()).ok_or_else(|| VaultError::Ask("paste the secret first".into()))?;
             let hosts = ask_hosts(ask, None);
-            Ok(PutSecret { value: Some(value.to_string()), hosts, place: Place::default(), agents: vec![agent.to_string()], apps: vec![], held: None })
+            Ok(PutSecret { value: Some(value.to_string()), hosts, place: Place::default(), agents: vec![agent.to_string()], apps: vec![], held: None, renew: vec![] })
         }
         Some(h) => {
             if !answer.allow {
@@ -458,9 +469,71 @@ pub fn answered(ask: &AskSecret, agent: &str, held: Option<&Secret>, answer: &An
             if agents.len() > AGENTS_MAX {
                 return Err(VaultError::Agents(format!("at most {AGENTS_MAX}, not {}", agents.len())));
             }
-            Ok(PutSecret { value: None, hosts, place: h.place.clone(), agents, apps: h.apps.clone(), held: None })
+            Ok(PutSecret { value: None, hosts, place: h.place.clone(), agents, apps: h.apps.clone(), held: None, renew: vec![] })
         }
     }
+}
+
+/// The lives `held` records for those of `agents` and `apps` it already
+/// grants: each keeps the life it was granted (FIN-678), and a name granted
+/// before lives were kept stays without one (it binds as it did). A name
+/// `held` does not grant has none here: its caller names its life.
+pub fn kept_lives(held: Option<&Secret>, agents: &[String], apps: &[AppUse]) -> Lives {
+    let mut kept = Lives::default();
+    let Some(h) = held else { return kept };
+    for a in agents.iter().filter(|a| h.agents.contains(a)) {
+        if let Some(life) = h.lives.agents.get(a) {
+            kept.agents.insert(a.clone(), life.clone());
+        }
+    }
+    for u in apps.iter().filter(|u| h.apps.iter().any(|x| x.app == u.app)) {
+        if let Some(life) = h.lives.apps.get(&u.app) {
+            kept.apps.insert(u.app.clone(), life.clone());
+        }
+    }
+    kept
+}
+
+/// The lives an ask's answer (`answered`'s `put`) grants: the asking
+/// `agent` the life it asked as (`life`, its identity then), and each other
+/// name the secret already grants the life it was granted, so an Allow
+/// adds this agent and never renews a grant to a fragment made again since.
+pub fn answer_lives(held: Option<&Secret>, put: &PutSecret, agent: &str, life: &str) -> Lives {
+    let mut lives = kept_lives(held, &put.agents, &put.apps);
+    lives.agents.insert(agent.to_string(), Some(life.to_string()));
+    lives
+}
+
+/// The agents and apps an edit of `held` (`checked`) grants as they are
+/// now: each `held` does not grant yet, and each agent it renews.
+fn granted_now<'a>(held: Option<&Secret>, checked: &'a Checked) -> (Vec<&'a str>, Vec<&'a str>) {
+    let agents = checked.agents.iter().filter(|a| checked.renew.contains(a) || !held.is_some_and(|h| h.agents.contains(a)));
+    let apps = checked.apps.iter().filter(|u| !held.is_some_and(|h| h.apps.iter().any(|x| x.app == u.app)));
+    (agents.map(String::as_str).collect(), apps.map(|u| u.app.as_str()).collect())
+}
+
+/// The fragments whose lives an edit of `held` (`checked`) asks for: those
+/// it grants as they are now (`edit_lives`).
+pub fn edit_asks<'a>(held: Option<&Secret>, checked: &'a Checked) -> Vec<&'a str> {
+    let (agents, apps) = granted_now(held, checked);
+    agents.into_iter().chain(apps).collect()
+}
+
+/// The lives an edit of a kept secret grants (Settings: one naming the
+/// revision it read): each agent and app `held` already grants keeps its
+/// life (`kept_lives`), so a fragment made again since stays without it;
+/// each it adds, and each agent it renews (its person turning it on
+/// again), the life `now` names for it (its fragment's now, `edit_asks`).
+pub fn edit_lives(held: Option<&Secret>, checked: &Checked, now: &BTreeMap<String, Option<String>>) -> Lives {
+    let mut lives = kept_lives(held, &checked.agents, &checked.apps);
+    let (agents, apps) = granted_now(held, checked);
+    for a in agents {
+        lives.agents.insert(a.to_string(), now.get(a).cloned().flatten());
+    }
+    for u in apps {
+        lives.apps.insert(u.to_string(), now.get(u).cloned().flatten());
+    }
+    lives
 }
 
 /// An ask on its person's card (`GET /api/notices`): `agent_fragment` is the
@@ -594,7 +667,7 @@ mod tests {
     }
 
     fn put(value: &str, hosts: &[&str], place: Place, agents: &[&str]) -> PutSecret {
-        PutSecret { value: Some(value.into()), hosts: hosts.iter().map(|h| h.to_string()).collect(), place, agents: agents.iter().map(|a| a.to_string()).collect(), apps: vec![], held: None }
+        PutSecret { value: Some(value.into()), hosts: hosts.iter().map(|h| h.to_string()).collect(), place, agents: agents.iter().map(|a| a.to_string()).collect(), apps: vec![], held: None, renew: vec![] }
     }
 
     const AGENT: &str = "ada--k3x9";
@@ -961,6 +1034,76 @@ mod tests {
         assert_eq!(room(&ask_hosts(&ask("site7", "no new host", &[]), Some(&kept)), &eight[..7], &eight), Ok(()));
     }
 
+    /// Goal: an ask's answer grants the asking agent the life it asked as,
+    /// and every other name its secret grants keeps its own life: an app or
+    /// agent made again since is never renewed by it; a name from before
+    /// lives were kept stays without one.
+    #[test]
+    fn an_answer_grants_the_asker_its_life_and_keeps_the_rest() {
+        let app = |a: &str| AppUse { app: a.into(), key: "KEY".into() };
+        let mut h = held(&["h0.example.com"], Place::default(), &["old-agent", "legacy-agent"]);
+        h.apps = vec![app("bot--1")];
+        h.lives.agents.insert("old-agent".into(), Some("npub-old-agent-life".into()));
+        h.lives.apps.insert("bot--1".into(), Some("npub-first-bot-life".into()));
+        // an Allow: the asker added beside what the secret grants
+        let put = PutSecret { value: None, hosts: vec![], place: Place::default(), agents: vec!["old-agent".into(), "legacy-agent".into(), "asker".into()], apps: vec![app("bot--1")], held: None, renew: vec![] };
+        let lives = answer_lives(Some(&h), &put, "asker", "npub-asker-life");
+        assert_eq!(lives.agents.get("asker"), Some(&Some("npub-asker-life".into())));
+        assert_eq!(lives.agents.get("old-agent"), Some(&Some("npub-old-agent-life".into())), "kept, whatever holds the name now");
+        assert_eq!(lives.agents.get("legacy-agent"), None, "granted before lives: still without one");
+        assert_eq!(lives.apps.get("bot--1"), Some(&Some("npub-first-bot-life".into())));
+        // the asker already granted, as another life: the one it asked as
+        h.lives.agents.insert("asker".into(), Some("npub-earlier-asker".into()));
+        h.agents.push("asker".into());
+        assert_eq!(answer_lives(Some(&h), &put, "asker", "npub-asker-life").agents.get("asker"), Some(&Some("npub-asker-life".into())));
+        // a new secret: the asker alone
+        let save = PutSecret { value: Some("v".into()), hosts: vec![], place: Place::default(), agents: vec!["asker".into()], apps: vec![], held: None, renew: vec![] };
+        let lives = answer_lives(None, &save, "asker", "npub-asker-life");
+        assert_eq!((lives.agents.len(), lives.apps.len()), (1, 0));
+        // kept_lives names nothing a secret does not grant
+        assert!(kept_lives(Some(&h), &["someone-new".into()], &[app("other--2")]).agents.is_empty());
+    }
+
+    /// Goal: a Settings edit keeps each grant it leaves as it was (a
+    /// fragment made again since stays without the secret), grants each
+    /// name it adds the life that name holds now, and grants an agent it
+    /// renews (its person turning it on again) the life it holds now; a
+    /// renew outside an edit, or of an agent it does not name, is refused.
+    #[test]
+    fn an_edit_keeps_what_it_leaves_and_grants_what_it_adds_or_renews_now() {
+        let app = |a: &str| AppUse { app: a.into(), key: "KEY".into() };
+        let mut h = held(&["h0.example.com"], Place::default(), &["kept--k3x9", "remade--k3x9"]);
+        h.apps = vec![app("bot--b4t2")];
+        h.lives.agents.insert("kept--k3x9".into(), Some("npub-first-life".into()));
+        h.lives.agents.insert("remade--k3x9".into(), Some("npub-old-life".into()));
+        h.lives.apps.insert("bot--b4t2".into(), Some("npub-first-bot".into()));
+        let edit = |renew: &[&str]| PutSecret {
+            held: Some("rev1".into()),
+            renew: renew.iter().map(|a| a.to_string()).collect(),
+            apps: vec![app("bot--b4t2")],
+            ..keep(&["h0.example.com"], Place::default(), &["kept--k3x9", "remade--k3x9", "added--k3x9"])
+        };
+        let checked = check("github", &edit(&[]), Some(&Place::default()), &catalog(), false).expect("an edit");
+        assert_eq!(edit_asks(Some(&h), &checked), vec!["added--k3x9"], "only what it adds");
+        let now: BTreeMap<String, Option<String>> = [("added--k3x9".to_string(), Some("npub-added-now".to_string()))].into();
+        let lives = edit_lives(Some(&h), &checked, &now);
+        assert_eq!(lives.agents.get("kept--k3x9"), Some(&Some("npub-first-life".into())), "kept, though a fragment of its name may be another now");
+        assert_eq!(lives.agents.get("remade--k3x9"), Some(&Some("npub-old-life".into())), "made again since: still without it");
+        assert_eq!(lives.agents.get("added--k3x9"), Some(&Some("npub-added-now".into())));
+        assert_eq!(lives.apps.get("bot--b4t2"), Some(&Some("npub-first-bot".into())));
+        // its person turns the agent made again since on: it, as it is now
+        let renewed = check("github", &edit(&["remade--k3x9"]), Some(&Place::default()), &catalog(), false).expect("a renew");
+        assert_eq!(edit_asks(Some(&h), &renewed), vec!["added--k3x9", "remade--k3x9"]);
+        let now: BTreeMap<String, Option<String>> = [("added--k3x9".to_string(), Some("npub-added-now".to_string())), ("remade--k3x9".to_string(), Some("npub-new-life".to_string()))].into();
+        let lives = edit_lives(Some(&h), &renewed, &now);
+        assert_eq!(lives.agents.get("remade--k3x9"), Some(&Some("npub-new-life".into())));
+        assert_eq!(lives.agents.get("kept--k3x9"), Some(&Some("npub-first-life".into())), "the others keep theirs");
+        // a renew is an edit's, of an agent it names
+        let outside = PutSecret { held: None, ..edit(&["remade--k3x9"]) };
+        assert!(matches!(check("github", &outside, Some(&Place::default()), &catalog(), false), Err(VaultError::Agents(e)) if e.contains("held")));
+        assert!(matches!(check("github", &edit(&["someone--k3x9"]), Some(&Place::default()), &catalog(), false), Err(VaultError::Agents(e)) if e.contains("not one of the agents")));
+    }
+
     fn held(hosts: &[&str], place: Place, agents: &[&str]) -> Secret {
         Secret {
             name: "github".into(),
@@ -994,7 +1137,7 @@ mod tests {
     fn an_answer_makes_a_new_secret_or_allows_an_existing_one_without_overwriting() {
         let new_ans = AnswerAsk { held: "none".into(), value: Some(" ghp_abc \n".into()), allow: false };
         let new = answered(&ask("github", "push", &["uploads.github.com", "api.github.com"]), AGENT, None, &new_ans).expect("answered");
-        assert_eq!(new, PutSecret { value: Some("ghp_abc".into()), hosts: vec!["api.github.com".into(), "uploads.github.com".into()], place: Place::default(), agents: vec![AGENT.into()], apps: vec![], held: None }, "trimmed as a paste ends");
+        assert_eq!(new, PutSecret { value: Some("ghp_abc".into()), hosts: vec!["api.github.com".into(), "uploads.github.com".into()], place: Place::default(), agents: vec![AGENT.into()], apps: vec![], held: None, renew: vec![] }, "trimmed as a paste ends");
         assert!(check("github", &new, None, &catalog(), false).is_ok());
 
         for blank in [None, Some(String::new()), Some("  \n".into())] {
@@ -1020,6 +1163,7 @@ mod tests {
             agents: vec![AGENT.into(), "bea--k3x9".into()],
             apps: lent,
             held: None,
+            renew: vec![],
         });
         assert!(check("github", &shared, Some(&existing.place), &catalog(), false).is_ok());
 

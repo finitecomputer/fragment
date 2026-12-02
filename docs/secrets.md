@@ -243,7 +243,17 @@ way T3 Code's secret prompt does: the agent never sees what they give.
   (decision 44), never a value. The person changes or removes a secret in
   Settings → Secrets, each change or removal made only onto the secret as
   its sheet shows it (`held`, 409 otherwise, and the sheet is drawn again
-  from what the Vault holds), or with `fragment vault set|list|rm`.
+  from what the Vault holds), or with `fragment vault set|list|rm`. Such a
+  change keeps each grant it leaves on the life it was given, and grants an
+  agent it adds the life that agent holds now. An agent made again since
+  shows as without access, and only its person turning it on again
+  (`renew`) grants it as it is now. The CLI's set again grants each named
+  fragment the life it holds now.
+- **It grants the agent that asked, as it asked**: an answer gives the
+  asking agent the life it asked as (its identity then), and every other
+  agent and app the secret grants keeps its own life (FIN-678), so an
+  Allow never renews a grant to a fragment made again since. An agent made
+  again since it asked is another: its ask ends (409) and grants nothing.
 - **It ends**: saved, declined, or after ten minutes unanswered (or asked
   again by the same agent for the same name). At most 8 wait on a person,
   and their Vault keeps at most 64, ended ones an hour.

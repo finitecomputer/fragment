@@ -20,6 +20,25 @@ export function parseHosts(raw) {
   return [...new Set(String(raw ?? "").split(/[\s,]+/).map((h) => h.trim().toLowerCase()).filter(Boolean))];
 }
 
+// Whether `sec` grants `fragment` as its agent is now (FIN-678): named in
+// its agents, and granted the life that agent acts as now (`identity`, the
+// computer's view says), or no life recorded (a grant from before lives,
+// bound by its first use). An agent made again since holds another life,
+// so it has no access until its person turns it on again (`renew`).
+export function grantsNow(sec, fragment, identity) {
+  if (!(sec.agents ?? []).includes(fragment)) return false;
+  const life = sec.lives?.agents?.[fragment];
+  if (life === undefined) return true;
+  return life !== null && life === identity;
+}
+
+// Whether `fragment`, an agent `sec` names, is one made again since it was
+// granted: on the computer (`agents`) as another life than its grant's.
+function remadeIn(sec, agents, fragment) {
+  const now = agents.find((a) => a.fragment === fragment);
+  return !!now && (sec.agents ?? []).includes(fragment) && !grantsNow(sec, fragment, now.identity);
+}
+
 function formatDate(ms) {
   if (!Number.isFinite(ms) || ms <= 0) return null;
   return new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
@@ -128,7 +147,7 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
     const body = el("span", "provider-body");
     const sub = el("span", "provider-sub", active ? sec.hosts.join(", ") : "Parked — sent nowhere yet");
     body.append(el("span", "provider-name", sec.name), sub);
-    const count = sec.agents?.length ?? 0;
+    const count = (sec.agents ?? []).filter((f) => !remadeIn(sec, agents, f)).length;
     const appCount = sec.apps?.length ?? 0;
     const whoParts = [];
     if (count || !appCount) whoParts.push(`${count} ${count === 1 ? "agent" : "agents"}`);
@@ -254,7 +273,9 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
       const who = el("div", "provider-block provider-agents");
       who.append(el("h4", null, "Which agents may use it"));
       for (const fragment of listedAgents) {
-        const allowed = (sec.agents ?? []).includes(fragment);
+        // granted to a fragment of its name made again since: not this one
+        const remade = remadeIn(sec, agents, fragment);
+        const allowed = (sec.agents ?? []).includes(fragment) && !remade;
         const row = el("div", "provider-agent");
         const face = el("span", "settings-agent-name");
         face.dataset.agentFace = fragment;
@@ -278,7 +299,9 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
               const next = allowed ? now.agents.filter((x) => x !== fragment) : [...new Set([...now.agents, fragment])];
               const apps = now.apps ?? [];
               if (!next.length && !apps.length) throw new Error("Keep at least one agent, or remove the secret instead.");
-              return api("PUT", path, { hosts: now.hosts, place: now.place, agents: next, ...(apps.length ? { apps } : {}), held: now.revision });
+              // turned on again: granted as it is now, its old grant not kept
+              const renew = remade ? { renew: [fragment] } : {};
+              return api("PUT", path, { hosts: now.hosts, place: now.place, agents: next, ...(apps.length ? { apps } : {}), ...renew, held: now.revision });
             });
             await reopenSettings();
           } catch (e) {
@@ -286,7 +309,13 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
             await failed(e, "That was not changed", visit);
           }
         };
-        row.append(face, flip);
+        if (remade) {
+          const note = el("span", "use", "Made again since: no access");
+          note.dataset.remade = fragment;
+          row.append(face, note, flip);
+        } else {
+          row.append(face, flip);
+        }
         who.append(row);
       }
       inner.append(who);

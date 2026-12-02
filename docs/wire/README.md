@@ -1203,6 +1203,7 @@ in, closed. `PUT /api/vault/{secret}`: a secret set (or set again), whole. Only 
 | `held` | `string` or `null` | optional | The secret as its writer last read it (`Secret::revision`), or `none` for a name not kept: one that changed since is refused (409) and nothing is written. None, it is set whatever is held. |
 | `hosts` | `array` of `string` | required | The only hosts it is ever sent to (exact DNS names); none, it is parked and fills nothing. |
 | `place` | [`Place`](#place) | optional | Where it goes on a request; none, `Authorization: Bearer {}`. |
+| `renew` | `array` of `string` | optional | With `held`, agents of `agents` it grants as they are now though it names them already: an agent made again since, which its person turns on again (Settings). Every other agent and app it grants already keeps the life it was granted, and each it adds is granted the life it holds now (docs/secrets.md, "A person's Vault"). |
 | `value` | `string` or `null` | optional | The value: a printable token, or, for `place.sign`, a Nostr secret key as 64 hex. None, the value it holds is kept: a secret it does not hold yet, or one that would go from signing to filling or back, is refused (400). |
 
 ### `Reason`

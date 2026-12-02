@@ -120,6 +120,7 @@ bound PutDraft.text default null
 bound PutSecret.apps default []
 bound PutSecret.held default null
 bound PutSecret.place default {}
+bound PutSecret.renew default []
 bound PutSecret.value default null
 bound Report.bytes default null
 bound Report.bytes range u64
@@ -469,6 +470,7 @@ field PutSecret.apps optional array<AppUse>
 field PutSecret.held optional string|null
 field PutSecret.hosts required array<string>
 field PutSecret.place optional Place
+field PutSecret.renew optional array<string>
 field PutSecret.value optional string|null
 field Report.bytes optional integer|null
 field Report.command required string

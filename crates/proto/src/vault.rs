@@ -40,6 +40,14 @@ pub struct PutSecret {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub held: Option<String>,
+    /// With `held`, agents of `agents` it grants as they are now though it
+    /// names them already: an agent made again since, which its person
+    /// turns on again (Settings). Every other agent and app it grants
+    /// already keeps the life it was granted, and each it adds is granted
+    /// the life it holds now (docs/secrets.md, "A person's Vault").
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
+    pub renew: Vec<String>,
 }
 
 /// An app of its person's that may use a secret, and the name its code

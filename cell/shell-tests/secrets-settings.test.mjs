@@ -648,3 +648,29 @@ test("edits preserve lent apps on every PUT and allow removing the last agent wh
     held: "rev1",
   });
 });
+
+test("an agent made again since it was granted shows without access, and only turning it on grants it as it is now (FIN-678)", async () => {
+  // bea--k3x9 was granted as an earlier life of its name; ada--k3x9 as the one it is
+  const remade = () => ({ ...github(), agents: ["ada--k3x9", "bea--k3x9"], lives: { agents: { "ada--k3x9": "npub-ada", "bea--k3x9": "npub-bea-before" }, apps: {} } });
+  const agents = [{ fragment: "ada--k3x9", identity: "npub-ada" }, { fragment: "bea--k3x9", identity: "npub-bea-now" }];
+  const { secretsSection, calls } = setup({ secrets: [remade()] }, agents);
+  const page = secretsSection({ secrets: [remade()] });
+  const card = walk(page).find((n) => n.dataset?.secret === "github");
+  assert.equal(walk(card).find((n) => n.className === "provider-foot")?.textContent, "1 agent", "the agent made again is not counted");
+  assert.equal(walk(card).find((n) => n.dataset?.agent === "ada--k3x9").getAttribute("aria-pressed"), "true");
+  const bea = walk(card).find((n) => n.dataset?.agent === "bea--k3x9");
+  assert.equal(bea.getAttribute("aria-pressed"), "false", "made again since: no access");
+  assert.equal(walk(card).find((n) => n.dataset?.remade)?.dataset.remade, "bea--k3x9");
+  assert.equal(walk(card).find((n) => n.dataset?.remade === "ada--k3x9"), undefined);
+  // an edit of its hosts names the agents as they are, and renews none
+  const hostsForm = walk(card).find((n) => n.className.includes("secret-hosts-form"));
+  walk(hostsForm).find((n) => n.tag === "input").value = "api.github.com, uploads.github.com";
+  await hostsForm.onsubmit({ preventDefault() {} });
+  assert.deepEqual(calls[0].body, { hosts: ["api.github.com", "uploads.github.com"], place: {}, agents: ["ada--k3x9", "bea--k3x9"], held: "rev1" });
+  // turning it on renews it: granted as it is now
+  await bea.onclick();
+  assert.deepEqual(calls[1].body, { hosts: ["api.github.com"], place: {}, agents: ["ada--k3x9", "bea--k3x9"], renew: ["bea--k3x9"], held: "rev1" });
+  // turning off an agent granted as it is renews nothing
+  await walk(card).find((n) => n.dataset?.agent === "ada--k3x9").onclick();
+  assert.deepEqual(calls[2].body, { hosts: ["api.github.com"], place: {}, agents: ["bea--k3x9"], held: "rev1" });
+});
