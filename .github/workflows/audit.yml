@@ -1,7 +1,8 @@
 # The dependency scan (FIN-576; docs/security/dependency-scanning.md):
 # `cargo xtask audit` (xtask/src/audit.rs), cargo-deny's advisories check
-# on each Rust workspace's lock with its deny.toml, and npm audit on each
-# package-lock.json by the pinned Node's npm, held to the ignore list in
+# on each Rust workspace's lock with its deny.toml, npm audit on each
+# package-lock.json by the pinned Node's npm, and pnpm audit on each
+# pnpm-lock.yaml by the pinned pnpm, held to the ignore list in
 # xtask/src/audit.rs. A finding not on those lists fails the run.
 #
 # Its own workflow, not a step of ci.yml's `check`: an advisory published
@@ -27,6 +28,7 @@ on:
       - "**/Cargo.lock"
       - "**/Cargo.toml"
       - "**/package-lock.json"
+      - "**/pnpm-lock.yaml"
       - "**/package.json"
       - "**/deny.toml"
       - "xtask/src/audit.rs"
@@ -54,7 +56,7 @@ jobs:
       - uses: taiki-e/install-action@cfdb7ed4ccc7c7dce37759eae89dc5674b469b39 # v2.90.3
         with:
           tool: cargo-deny@0.20.2
-      # xtask's own build, and the pinned Node it runs npm audit on
+      # xtask's own build, and the pinned Node and pnpm it audits with
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           shared-key: audit
@@ -63,7 +65,7 @@ jobs:
       - uses: actions/cache/restore@v4
         with:
           path: target/tools
-          key: node-${{ runner.os }}-${{ hashFiles('crates/devstack/src/node_release.rs') }}
+          key: node-${{ runner.os }}-${{ hashFiles('crates/devstack/src/node_release.rs', 'crates/devstack/src/pnpm_release.rs') }}
       # `cargo xtask audit`, with xtask built from the committed lock
       # (--locked); the scan itself runs cargo-deny --locked on each lock
       - run: cargo run --locked --package xtask -- audit

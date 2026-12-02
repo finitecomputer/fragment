@@ -14,9 +14,11 @@ fragment-core = { path = "../core" }
 fragment-proto = { path = "../proto" }
 serde_json = "1"
 # the pinned Node (src/node.rs): fetched over HTTPS, checked by its
-# SHA-256, unpacked from its .tar.gz
+# SHA-256, unpacked from its .tar.gz; and the pinned pnpm (src/pnpm.rs),
+# checked by its npm integrity (SHA-512, base64)
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 sha2 = "0.10"
+base64 = "0.22"
 flate2 = "1"
 tar = { version = "0.4", default-features = false }
 # termination signals (src/signals.rs): signal-hook's handler and the

@@ -53,9 +53,10 @@
 //!                    crates/proto makes and its lock breaks nothing
 //!                    master's holds (xtask/src/wire/), then host tests and
 //!                    clippy, warnings denied
-//!   audit            every Cargo.lock and package-lock.json against the
-//!                    advisory databases: cargo-deny (RustSec) with each
-//!                    workspace's deny.toml, npm audit on the pinned Node,
+//!   audit            every Cargo.lock, package-lock.json and pnpm-lock.yaml
+//!                    against the advisory databases: cargo-deny (RustSec)
+//!                    with each workspace's deny.toml, npm audit on the
+//!                    pinned Node and pnpm audit on the pinned pnpm,
 //!                    each ignore with its reason (xtask/src/audit.rs,
 //!                    docs/security/dependency-scanning.md); CI's audit.yml
 //!                    runs it, never `check`
