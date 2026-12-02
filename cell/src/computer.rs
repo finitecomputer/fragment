@@ -78,8 +78,6 @@ use worker::*;
 
 use crate::ReadJson;
 use crate::config::Config;
-
-mod moving;
 use crate::error::{CellError, CellResult};
 use crate::fragment::{body_json, json_response};
 use crate::js;
@@ -452,20 +450,6 @@ enum MetaKey {
     /// One `moved` is never started on its computer again (`simplexMoved`
     /// in its guest's view), whatever a save restored there says.
     SimplexMoves,
-    /// A move onto a disk under way (moving.rs): the start whose stop runs
-    /// it, `<generation>`. Its disk's route takes that life's heads.
-    MoveLife,
-    /// The move's disk's head, as the head's rules took it.
-    MoveHead,
-    /// Its moves that failed (`moving::TRIES_MAX` at most).
-    MoveTries,
-    /// A move's try may have left objects under its disk's prefix: the
-    /// next try deletes them first, and a wipe does.
-    MoveLeftovers,
-    /// When it moved onto its disk (ms): its saves from before go a week on.
-    MovedAt,
-    /// The test lever `fpac-move-fail`: the step its next move fails at.
-    MoveFail,
     /// What it last counted of what it keeps in the bucket, and the row
     /// that count left owed to its owner's ledger (`fragment_core::computer::Stored`).
     Stored,
@@ -508,12 +492,6 @@ impl MetaKey {
             MetaKey::FailRestore => "fail_restore",
             MetaKey::Sizes => "sizes",
             MetaKey::SimplexMoves => "simplex_moves",
-            MetaKey::MoveLife => "move_life",
-            MetaKey::MoveHead => "move_head",
-            MetaKey::MoveTries => "move_tries",
-            MetaKey::MoveLeftovers => "move_leftovers",
-            MetaKey::MovedAt => "moved_at",
-            MetaKey::MoveFail => "move_fail",
             MetaKey::Stored => "stored",
         }
     }
@@ -677,13 +655,6 @@ pub struct ComputerCell {
     failing_reads: std::cell::Cell<u32>,
     /// The e2e's lever `fail-set`: the step, and how many more sets to it fail.
     failing_sets: RefCell<(String, u32)>,
-    /// The start whose stop runs a move onto a disk in this isolate now
-    /// (moving.rs): a stop of it asked again waits for that one. In memory
-    /// only: one an isolate took with it is found cut (`MoveLife`).
-    moving: std::cell::Cell<Option<u64>>,
-    /// While a move runs, the life its disk's route runs as and the head
-    /// it hands (`move_props`). In memory only.
-    move_route: RefCell<Option<(u64, Option<String>)>>,
     /// A count of what it keeps in the bucket is under way (`count_task`):
     /// one at a time.
     counting: Rc<std::cell::Cell<bool>>,
@@ -728,8 +699,6 @@ impl DurableObject for ComputerCell {
             uses_due_ms: Rc::new(std::cell::Cell::new(0)),
             failing_reads: std::cell::Cell::new(0),
             failing_sets: RefCell::default(),
-            moving: std::cell::Cell::new(None),
-            move_route: RefCell::new(None),
             counting: Rc::new(std::cell::Cell::new(false)),
             stored_retry_ms: Rc::new(std::cell::Cell::new(0)),
         }
@@ -1151,9 +1120,6 @@ struct TestLever {
     /// `fpac-objects`': the life whose objects it lists.
     #[serde(default)]
     epoch: Option<u64>,
-    /// `fpac-move-fail`'s: the step its next move fails at.
-    #[serde(default)]
-    step: Option<String>,
 }
 
 /// `computer/tab` (entry.mjs, `port`): a port tab opened, closed, or used
@@ -1723,11 +1689,6 @@ impl ComputerCell {
                         // what it keeps, it goes (`stop_disk`), looked at each minute
                         let id = self.meta(MetaKey::Id).ok().flatten().unwrap_or_default();
                         reported.extend(self.stop_disk(generation, &id, true).await);
-                    } else if self.move_cut(generation) {
-                        // a move an isolate before began and never ended: its
-                        // stop goes on here, the move failed (moving.rs)
-                        let saved = matches!(self.lifecycle().map(|l| l.saving()), Ok(Some(Saving::Stop { saved: true, .. })));
-                        reported.extend(self.stop(generation, saved, until_ms).await);
                     }
                 }
                 Action::Meter { from_ms, to_ms } => {
@@ -2188,8 +2149,7 @@ impl ComputerCell {
     /// writes under (its epoch, the generation), and the head it opens
     /// from, as stored now. Null for a computer on no disk.
     fn disk_props(&self, id: &str, generation: u64) -> CellResult<JsValue> {
-        // on no disk, a move's while one runs (moving.rs), else none
-        let Some(disk) = self.disk()? else { return self.move_props(id) };
+        let Some(disk) = self.disk()? else { return Ok(JsValue::NULL) };
         let prefix = fpac::disk_prefix(id).ok_or_else(|| CellError::host(format!("{id} names no disk")))?;
         let name = prefix.trim_start_matches("disks/").trim_end_matches('/').to_string();
         let mut props = json!({ "prefix": prefix, "name": name, "epoch": generation, "volume": disk.volume, "head": disk.head.map(|h| h.encode()) });
@@ -3148,12 +3108,6 @@ impl ComputerCell {
         if self.lifecycle().is_ok_and(|l| l.disk()) {
             return self.stop_disk(generation, &id, false).await;
         }
-        // its move onto a disk, after its save (moving.rs)
-        let switched = match self.try_move(generation, &id, saved, until_ms).await {
-            moving::Moved::Under => return None,
-            moving::Moved::Switched => true,
-            moving::Moved::No => false,
-        };
         let t0 = js::now_ms();
         let mut exited = None;
         if self.container_running().await {
@@ -3163,8 +3117,7 @@ impl ComputerCell {
             let fresh = saves.as_ref().is_some_and(Saves::fresh);
             // the lever's `slow-snapshot` takes one where the runtime takes none
             let snapshots = self.cfg.computer_snapshots || (self.cfg.test_hooks && self.meta(MetaKey::SlowSnapshot).ok().flatten().is_some());
-            // none once it moved: its disk is what it wakes on
-            if let (true, true, false, false, Some(save)) = (saved, snapshots, fresh, switched, newest) {
+            if let (true, true, false, Some(save)) = (saved, snapshots, fresh, newest) {
                 self.snapshot(generation, &save.id, until_ms).await;
             }
             let _ = self.call("signal", &[g.clone(), JsValue::from_f64(15.0)]).await;
@@ -3279,8 +3232,6 @@ impl ComputerCell {
         if let Err(e) = kept_row {
             console_error!("{}", json!({ "computer": id, "slept": "unkept", "generation": generation, "error": e.message }));
         }
-        // the saves it had before it moved onto its disk, a week on
-        self.trim_moved().await;
         // a final flush that posted no clean head: its last moments' writes
         // may not have shipped, and its life ends unsaved, saying so
         Some(if clean { Event::Asleep { generation } } else { Event::AsleepUnshipped { generation } })
@@ -3789,8 +3740,7 @@ impl ComputerCell {
         let mut settle_ms = 0;
         // then its disk's, every life's objects (docs/computers.md, "A
         // disk"): at most `WIPE_PAGES_PER_CALL` pages more
-        // a move's tries too (moving.rs), and a disk it went back from
-        let on_disk = self.disk()?.is_some() || self.meta(MetaKey::MoveLeftovers)?.is_some();
+        let on_disk = self.disk()?.is_some();
         if let (false, true, Some(prefix)) = (more, on_disk, id.as_deref().and_then(fpac::disk_prefix)) {
             // its last list is one begun once any put its route took has had
             // `WIPE_SETTLE_MS` to land since its container was gone: one that
@@ -3860,8 +3810,7 @@ impl ComputerCell {
         let (keys, more) = js::blob_list(&self.env, js::BLOBS, &self.backups_prefix()).await?;
         // its disk's objects, one page (`diskMore` past it)
         // its disk's objects, a computer on one alone (Codex on #1552)
-        let listed = self.disk().is_ok_and(|d| d.is_some()) || self.meta(MetaKey::MoveLeftovers).ok().flatten().is_some();
-        let disk = match self.meta(MetaKey::Id)?.as_deref().and_then(fpac::disk_prefix).filter(|_| listed) {
+        let disk = match self.meta(MetaKey::Id)?.as_deref().and_then(fpac::disk_prefix).filter(|_| self.disk().is_ok_and(|d| d.is_some())) {
             Some(prefix) => Some(js::blob_list(&self.env, js::BLOBS, &prefix).await?),
             None => None,
         };
@@ -4250,14 +4199,8 @@ impl ComputerCell {
                     // when this isolate last heard its guest read its view
                     "heard": self.heard_ms.get(),
                     "fell": self.meta(MetaKey::DiskFell)?.and_then(|j| crate::json_text::<Value>(&j).ok()),
-                    "move": self.move_view()?,
                 }))
             }
-            // its next move onto a disk fails at `step` (moving.rs)
-            "fpac-move-fail" => self.move_fail_lever(b.step.as_deref()),
-            // a computer with saves, as one made before its deployment put
-            // computers on disks: made on a disk, never started (moving.rs)
-            "fpac-saves" => self.saves_lever(),
             // what one life of its disk put in the bucket, as the bucket
             // lists it (a test's evidence of what shipped, apart from the
             // head's rules): at most a page of names
@@ -4961,8 +4904,7 @@ impl ComputerCell {
     /// the head. Answers `{answer}` or `{refused, status}`.
     fn disk_head(&self, epoch: u64, line: &str) -> CellResult<Value> {
         let refused = |why: &str, status: u16| Ok(json!({ "refused": why, "status": status }));
-        // on no disk, a move's while one runs (moving.rs)
-        let Some(disk) = self.disk()? else { return self.move_head(epoch, line) };
+        let Some(disk) = self.disk()? else { return refused("this computer is on no disk", 404) };
         let Some(proposed) = fpac::Head::decode(line) else { return refused("a malformed head", 400) };
         // the route's life is its props' (the start's), the head's its own
         // word: both must be the life that runs now
@@ -5055,18 +4997,7 @@ impl ComputerCell {
         if self.lifecycle()?.running().is_some() {
             return Err(CellError::new(ErrorCode::Conflict, "it is running: a save is chosen only while it is asleep or won't wake"));
         }
-        // one it had before it moved onto its disk takes it off, in the
-        // same transaction (moving.rs)
-        let now = js::now_ms();
-        let chosen = match self.way_back(&id, number, now)? {
-            Some(chosen) => chosen,
-            // a disk's start restores no save: a choice would answer and
-            // change nothing (Codex on FIN-851)
-            None if self.lifecycle()?.disk() => {
-                return Err(CellError::invalid("its /data is a disk, which no start restores a save onto: only a save it had before it moved onto its disk takes it back off"));
-            }
-            None => self.update_saves(|s| s.choose(number, now))?,
-        };
+        let chosen = self.update_saves(|s| s.choose(number, js::now_ms()))?;
         let lost = chosen.map_err(|e| match e {
             NotChosen::NotKept { kept } => CellError::invalid(format!("it keeps no save {number}: it keeps {kept:?}")),
             NotChosen::Unusable => CellError::invalid(format!("save {number} was found unusable: no start restores it")),

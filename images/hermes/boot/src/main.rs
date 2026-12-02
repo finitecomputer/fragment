@@ -130,8 +130,7 @@ fn main() {
         Some("check-restore") => check_restore(),
         Some("quick-check") => quick_check(&args[2..]),
         Some("sqlite-report") => sqlite_report(&args[2..]),
-        Some("move") => move_step(&args[2..]),
-        _ => fail("hermes-boot pre-init | main | readahead | screen-start | build-info | copy | check-restore | quick-check | sqlite-report | move"),
+        _ => fail("hermes-boot pre-init | main | readahead | screen-start | build-info | copy | check-restore | quick-check | sqlite-report"),
     }
 }
 
@@ -154,24 +153,6 @@ fn copy(args: &[String]) -> ! {
         }
         Err(e) => {
             println!("{e}");
-            std::process::exit(1);
-        }
-    }
-}
-
-/// `move copy|check --ms <bound>`, the image's `/usr/local/bin/computer-move`
-/// (fragment_bridge::moving): run by the platform as root at a sleep that
-/// moves the computer onto a disk. The last hold's copies of its databases
-/// go where `check-restore` would put them back (each live file and its
-/// sidecars, which the save left out, never copied), and the staging
-/// itself never moves: the disk starts as a restore of that save would.
-fn move_step(args: &[String]) -> ! {
-    match held::move_puts(Path::new(held::DATA), Path::new(held::STAGING)) {
-        Ok((puts, skip)) => fragment_bridge::moving::main(args, &skip, &puts),
-        // a database kept live this hold: a later sleep's hold copies it
-        Err(e @ held::HeldError::Copy { .. }) if args.first().is_some_and(|a| a == "copy") => fragment_bridge::moving::waits(&e.to_string()),
-        Err(e) => {
-            println!("{}", serde_json::json!({ "move": "failed", "why": format!("the held copies: {e}") }));
             std::process::exit(1);
         }
     }

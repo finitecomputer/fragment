@@ -365,31 +365,6 @@ pub fn put_back(data: &Path, staging: &Path) -> Result<Vec<PathBuf>, HeldError> 
     Ok(put)
 }
 
-/// What a move onto a disk puts where `put_back` would (docs/computers.md,
-/// "A move onto a disk"): each copy the staging's manifest names, at its
-/// live path under `data`, its live file's sidecars never moved (the save
-/// left them out, as it did the live file); and the staging, which never
-/// moves. Refused while a database a restore's check reads (`databases`,
-/// as `check-restore` finds them) has no copy this hold: kept live, as its
-/// owner held it locked, it could be torn, and a move has no check that
-/// falls back past it (Codex on FIN-851); a later sleep's hold copies it.
-pub fn move_puts(data: &Path, staging: &Path) -> Result<(Vec<fragment_bridge::moving::Put>, Vec<String>), HeldError> {
-    let skip = staging.strip_prefix(data).ok().and_then(Path::to_str).map(str::to_string).into_iter().collect();
-    let manifest = read_manifest(data, staging)?.unwrap_or(Manifest { copies: vec![] });
-    for db in databases(data, &[staging, &data.join("work"), &data.join("simplex")])? {
-        if !manifest.copies.iter().any(|c| Path::new(&c.path) == db) {
-            return Err(HeldError::Copy { path: db, why: "kept live by this hold (no copy of it): a move waits for a hold that copies it".into() });
-        }
-    }
-    let mut puts = Vec::with_capacity(manifest.copies.len());
-    for c in &manifest.copies {
-        let to = Path::new(&c.path).strip_prefix(data).ok().and_then(Path::to_str).ok_or_else(|| HeldError::Manifest(format!("{} is not under {}", c.path, data.display())))?.to_string();
-        let replaces = SIDECARS.iter().map(|s| format!("{to}{s}")).collect();
-        puts.push(fragment_bridge::moving::Put { from: staging.join(&c.file), to, replaces, uid: c.uid, gid: c.gid, mode: c.mode });
-    }
-    Ok((puts, skip))
-}
-
 /// `PRAGMA quick_check` on each of `dbs`: the first that fails, and why. A
 /// database that will not open fails it too. The caller is the user who
 /// owns them (opening one creates its `-wal` and `-shm` as the opener's).
@@ -700,48 +675,6 @@ mod tests {
         let found = databases(&root, &[&root.join("work")]).unwrap();
         assert_eq!(found, vec![root.join("hermes/odd.db/inner.db"), root.join("hermes/profiles/a/state.db"), root.join("hermes/state.db")]);
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// Goal (FIN-851): a move onto a disk puts each held copy where a
-    /// restore's check puts it back: the disk's database is the copy (the
-    /// rows it had, not the live file's since), the staging never moved;
-    /// the move's own check reads it all back, and the database passes
-    /// its check there.
-    #[test]
-    fn a_move_puts_the_held_copies_where_a_restore_would() {
-        use std::time::{Duration, Instant};
-        let root = dir("move");
-        let (data, disk) = (root.join("data"), root.join("disk"));
-        let staging = data.join("held-copies");
-        std::fs::create_dir_all(data.join("hermes")).unwrap();
-        std::fs::create_dir_all(&disk).unwrap();
-        db(&data.join("hermes/state.db"), 5);
-        make_staging(&staging, None).unwrap();
-        let manifest = copy_all(&[data.join("hermes/state.db")], &staging).unwrap();
-        // the live database moves on after its hold's copy
-        db(&data.join("hermes/state.db"), 3);
-        let (puts, skip) = move_puts(&data, &staging).unwrap();
-        assert_eq!((puts.len(), skip.as_slice()), (1, ["held-copies".to_string()].as_slice()));
-        let out = fragment_bridge::moving::left_out(&data, &answer(&data, &manifest.copies)).unwrap();
-        let far = Instant::now() + Duration::from_secs(60);
-        let mut listed = vec![];
-        let (copied, put) = fragment_bridge::moving::copy_tree(&data, &disk, &out, &skip, &puts, &mut listed, far).unwrap();
-        assert_eq!(copied.puts, 1);
-        assert!(!disk.join("held-copies").exists(), "the staging never moves");
-        fragment_bridge::moving::check_tree(&disk, &mut &listed[..], &put, far).unwrap();
-        assert_eq!(count(&disk.join("hermes/state.db")), 5, "the hold's copy, not the live file");
-        quick_check(&[disk.join("hermes/state.db")]).unwrap();
-        // a database its hold did not copy (kept live, its copy locked, or
-        // made after it): no move until a hold copies it
-        let e = move_puts(&data, &data.join("no-staging")).unwrap_err().to_string();
-        assert!(e.contains("state.db") && e.contains("kept live"), "{e}");
-        db(&data.join("hermes/later.db"), 1);
-        assert!(move_puts(&data, &staging).unwrap_err().to_string().contains("later.db"));
-        // none to copy, none put
-        let empty = dir("move-empty");
-        assert_eq!(move_puts(&empty, &empty.join("held-copies")).unwrap().0, vec![]);
-        let _ = std::fs::remove_dir_all(&root);
-        let _ = std::fs::remove_dir_all(&empty);
     }
 
     /// Valid: a SimpleX core's databases are passed over as the hold's copy

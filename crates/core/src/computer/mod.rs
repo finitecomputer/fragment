@@ -84,7 +84,6 @@ mod held;
 mod images;
 mod lifecycle;
 mod limits;
-pub mod moving;
 mod notices;
 pub mod origin;
 mod saves;
