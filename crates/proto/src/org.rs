@@ -123,8 +123,9 @@ pub struct MySeat {
 }
 
 /// `GET /api/seat`'s answer: `MySeat`, whether they are a guest
-/// (`fragment_core::permit::guest`), and what is sold, for a page to show:
-/// none where nothing is (no Stripe: billing off, every seat a comp).
+/// (`fragment_core::permit::guest`), what is sold, for a page to show:
+/// none where nothing is (no Stripe: billing off, every seat a comp), and
+/// the flags on for them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SeatStatus {
@@ -132,6 +133,11 @@ pub struct SeatStatus {
     pub mine: MySeat,
     pub guest: bool,
     pub offer: Option<Offer>,
+    /// The features on for them that ship dark elsewhere (FIN-940,
+    /// `fragment_core::flags`), by name: their deployment's, for them or
+    /// their org. None from a platform before flags.
+    #[serde(default)]
+    pub flags: Vec<String>,
 }
 
 /// What is sold (decision 25; `fragment_core::stripe::offer`), in
@@ -422,6 +428,25 @@ pub struct AdminHealth {
     /// The oldest copy of a subscription (ms): the reconcile keeps it
     /// within a day.
     pub oldest_copy_at: Option<i64>,
+}
+
+/// The deployment's flags (`GET /api/admin/flags`; FIN-940): every flag
+/// its release knows, and whom it is on for, as its config says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminFlags {
+    pub flags: Vec<AdminFlag>,
+}
+
+/// A flag: on for `everyone`, or for the `people` (identities) and `orgs`
+/// (ids) it names; off when none of them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AdminFlag {
+    pub name: String,
+    pub everyone: bool,
+    pub people: Vec<String>,
+    pub orgs: Vec<String>,
 }
 
 /// The operators' glance (`GET /api/admin/glance`): who joined and signed

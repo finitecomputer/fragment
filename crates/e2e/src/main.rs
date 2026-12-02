@@ -1101,6 +1101,9 @@ impl Suite {
             door_internet: self.links_simplex(),
             computer_unsaved_max_ms: Some(if self.shape == Shape::Disks { DISKS_UNSAVED_MAX_MS } else { UNSAVED_MAX_MS }),
             computer_disks: (self.shape == Shape::Disks).then(|| "stub".into()),
+            // every flag off, as production's: a lane that proves a flag's
+            // feature asks for a node with it on
+            flags: None,
             providers: Some({
                 let mut rows = swap_providers(Some(self.openrouter.node().oauth()))?;
                 // the identity door has no Pipes: a self-hosted box's catalog

@@ -240,6 +240,11 @@
   // or a mailto address, linked from the shell's notice. Without it, the
   // shell shows them what to tell whoever runs the deployment.
   // "support_url": "mailto:help@example.dev",
+  // Features this deployment runs that ship dark elsewhere (feature flags,
+  // FIN-940): each flag's name, and `true` (on for everyone) or
+  // `{"people": [npub…], "orgs": [org id…]}` (on for those alone).
+  // Operators read them in /admin's Health. Left out: every flag off.
+  // "flags": { "computer_per_agent": true },
   // One file a person may send, at most, in bytes: the zone's request body
   // limit on its Cloudflare plan. Without it, a Free or Pro zone's 100 MB.
   // "upload_max_bytes": 200000000,

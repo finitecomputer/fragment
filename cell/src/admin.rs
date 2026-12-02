@@ -71,6 +71,9 @@ pub async fn route(mut req: Request, env: &Env) -> CellResult<Response> {
     match (req.method(), rest) {
         (Method::Get, ["health"]) => json_answer(&ask_registry(env, &admin::Health {}).await?),
         (Method::Get, ["glance"]) => json_answer(&crate::glance::glance(env, cfg, url).await?),
+        // the deployment's flags, read-only: a config's change turns one
+        // on or off (fragment_core::flags)
+        (Method::Get, ["flags"]) => json_answer(&admin_flags(cfg)),
         (Method::Post, ["seats"]) => {
             let comp: CompSeat = body(&bytes)?;
             let mut comped = ask_registry(env, &CompSeatCall { by, comp }).await?;
@@ -163,6 +166,13 @@ pub async fn route(mut req: Request, env: &Env) -> CellResult<Response> {
         }
         (m, _) => Err(CellError::new(ErrorCode::NotFound, format!("no route {} /api/admin/{}", m.as_ref(), rest.join("/")))),
     }
+}
+
+/// Every flag this release knows, and whom its deployment's config turns
+/// it on for.
+fn admin_flags(cfg: &Config) -> fragment_proto::org::AdminFlags {
+    let flags = cfg.flags.every().into_iter().map(|(f, s)| fragment_proto::org::AdminFlag { name: f.name().into(), everyone: s.everyone, people: s.people.into_iter().collect(), orgs: s.orgs.into_iter().collect() });
+    fragment_proto::org::AdminFlags { flags: flags.collect() }
 }
 
 /// A person's page for operators: as the list shows them, their ledger,
