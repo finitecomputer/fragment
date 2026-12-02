@@ -111,6 +111,12 @@ pub fn check(o: &ConnectionOAuth) -> Result<(), String> {
             return Err("the revocation endpoint has no query: the token is its form's".into());
         }
     }
+    if let Some(i) = &o.install {
+        catalog::row_url(i, true)?;
+        if url::Url::parse(i).expect("checked").query_pairs().any(|(k, _)| k == "client_id") {
+            return Err("the install page names no client_id: it is the deployment's, added to its query".into());
+        }
+    }
     let bounded = |g: &Grant| (1..=SCOPES_MAX).contains(&g.scopes.len()) && g.scopes.iter().all(|s| token(s, SCOPE_MAX_BYTES) && !s.contains(['"', '\\']));
     if !token(&o.client_id, 256) || !o.access.read.as_ref().is_none_or(bounded) || !bounded(&o.access.write) {
         return Err("a connection needs a client id, and 1–32 bounded OAuth scopes for each access it names (write, and read where its provider has a read-only scope)".into());
@@ -149,6 +155,15 @@ pub fn authorize_url(o: &ConnectionOAuth, grant: &Grant, callback: &str, challen
         .append_pair("response_type", "code").append_pair("scope", &grant.scopes.join(" "))
         .append_pair("state", state).append_pair("code_challenge", challenge).append_pair("code_challenge_method", "S256");
     u.into()
+}
+
+/// The provider's page where an admin installs the client's app in their
+/// account (its row's `install`), before anyone there connects: its
+/// query with the client's id. None where the row names none.
+pub fn install_url(o: &ConnectionOAuth) -> Option<String> {
+    let mut u = url::Url::parse(o.install.as_deref()?).expect("catalog checked");
+    u.query_pairs_mut().append_pair("client_id", &o.client_id);
+    Some(u.into())
 }
 
 pub fn exchange_form(o: &ConnectionOAuth, callback: &str, code: &str, verifier: &str, secret: &str) -> String {
@@ -549,7 +564,7 @@ mod tests {
     fn config() -> ConnectionOAuth {
         let grant = |scopes: &[&str]| Grant { scopes: scopes.iter().map(|s| s.to_string()).collect() };
         let access = catalog::Access { read: Some(grant(&["mail.read", "files.read"])), write: grant(&["mail.read", "mail.send", "files.read"]) };
-        ConnectionOAuth { authorize: "https://accounts.example/authorize?access_type=offline&prompt=consent".into(), exchange: "https://accounts.example/token".into(), client_id: "client".into(), access, revoke: None }
+        ConnectionOAuth { authorize: "https://accounts.example/authorize?access_type=offline&prompt=consent".into(), exchange: "https://accounts.example/token".into(), client_id: "client".into(), access, revoke: None, install: None }
     }
 
     fn id_token(claims: Value) -> Value {
@@ -938,6 +953,32 @@ mod tests {
         assert!(check(&bad).is_err());
     }
 
+    /// A provider whose app an admin installs in their account before
+    /// anyone there connects (monday.com's, for an app not in its
+    /// marketplace): its install page, with the client's id, is a step of
+    /// its own; the authorization is as any other's, its row's own query
+    /// kept. A row names no client id there, and no install page is any
+    /// other row's.
+    #[test]
+    fn an_install_page_names_the_client_and_leaves_the_authorization_as_it_was() {
+        let mut o = config();
+        assert_eq!(install_url(&o), None, "a row with no install page offers none");
+        o.authorize = "https://auth.monday.com/oauth2/authorize?force_install_if_needed=true".into();
+        o.install = Some("https://auth.monday.com/oauth2/authorize?response_type=install".into());
+        assert!(check(&o).is_ok());
+        assert_eq!(install_url(&o).as_deref(), Some("https://auth.monday.com/oauth2/authorize?response_type=install&client_id=client"));
+        let callback = "https://platform.example/api/connections/monday-com/callback";
+        let u = url::Url::parse(&authorize_url(&o, &o.access.write, callback, "challenge", "state")).unwrap();
+        let q: Vec<(String, String)> = u.query_pairs().into_owned().collect();
+        let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
+        assert_eq!(q, [pair("force_install_if_needed", "true"), pair("client_id", "client"), pair("redirect_uri", callback), pair("response_type", "code"), pair("scope", "mail.read mail.send files.read"), pair("state", "state"), pair("code_challenge", "challenge"), pair("code_challenge_method", "S256")]);
+        for refused in ["https://auth.monday.com/oauth2/authorize?response_type=install&client_id=another", "http://auth.monday.com/install", "https://auth.monday.com/install#x", "not a url"] {
+            let mut bad = o.clone();
+            bad.install = Some(refused.into());
+            assert!(check(&bad).is_err(), "{refused}");
+        }
+    }
+
     #[test]
     fn authorize_and_exchange_bind_the_same_client_callback_and_challenge() {
         let o = config();
@@ -1075,7 +1116,7 @@ mod tests {
         assert_eq!(account_label(&answer, "client").as_deref(), Some("ada@acme.com"));
         // no read-only scope: read and write alone, and no access to tell
         let access = catalog::Access { read: None, write: Grant { scopes: requested.clone() } };
-        let o = ConnectionOAuth { authorize: "https://login.salesforce.com/services/oauth2/authorize?prompt=login%20consent".into(), exchange: "https://login.salesforce.com/services/oauth2/token".into(), client_id: "client".into(), access, revoke: None };
+        let o = ConnectionOAuth { authorize: "https://login.salesforce.com/services/oauth2/authorize?prompt=login%20consent".into(), exchange: "https://login.salesforce.com/services/oauth2/token".into(), client_id: "client".into(), access, revoke: None, install: None };
         assert!(check(&o).is_ok());
         assert_eq!((o.access.offered(), access_of(&o, &granted.scopes)), (vec![ConnectionAccess::Write], None));
     }
@@ -1146,7 +1187,7 @@ mod tests {
         let sign = ["openid", "email", "profile", "offline_access"].map(String::from);
         let grant = |scopes: &[&str]| Grant { scopes: sign.iter().cloned().chain(scopes.iter().map(|s| g(s))).collect() };
         let access = catalog::Access { read: Some(grant(&["User.Read", "Mail.Read", "Calendars.Read", "Files.Read", "Contacts.Read"])), write: grant(&["User.Read", "Mail.ReadWrite", "Mail.Send", "Calendars.ReadWrite", "Files.ReadWrite", "Contacts.ReadWrite"]) };
-        let o = ConnectionOAuth { authorize: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?prompt=select_account".into(), exchange: "https://login.microsoftonline.com/common/oauth2/v2.0/token".into(), client_id: "client".into(), access, revoke: None };
+        let o = ConnectionOAuth { authorize: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?prompt=select_account".into(), exchange: "https://login.microsoftonline.com/common/oauth2/v2.0/token".into(), client_id: "client".into(), access, revoke: None, install: None };
         assert!(check(&o).is_ok());
         let answer = |scopes: &[&str]| {
             let mut a = id_token(json!({ "aud": "client", "sub": "AAAAAAAAAAAAAAAAAAAAAIkzqFVrSaSaFHy782bbtaQ", "email": "ada@contoso.com", "preferred_username": "ada@contoso.com", "name": "Ada" }));
@@ -1234,7 +1275,7 @@ mod tests {
     fn a_grant_of_more_than_was_asked_connects_with_nothing_missing() {
         let linear = |scope: &str| Grant { scopes: vec![scope.into()] };
         let access = catalog::Access { read: Some(linear("read")), write: linear("write") };
-        let o = ConnectionOAuth { authorize: "https://linear.app/oauth/authorize?actor=user&prompt=consent".into(), exchange: "https://api.linear.app/oauth/token".into(), client_id: "client".into(), access, revoke: Some("https://api.linear.app/oauth/revoke".into()) };
+        let o = ConnectionOAuth { authorize: "https://linear.app/oauth/authorize?actor=user&prompt=consent".into(), exchange: "https://api.linear.app/oauth/token".into(), client_id: "client".into(), access, revoke: Some("https://api.linear.app/oauth/revoke".into()), install: None };
         assert!(check(&o).is_ok());
         let asked = |access: ConnectionAccess| -> Vec<(String, String)> {
             url::Url::parse(&authorize_url(&o, o.access.of(access).unwrap(), "https://platform.example/api/connections/linear/callback", "challenge", "state")).unwrap().query_pairs().into_owned().collect()

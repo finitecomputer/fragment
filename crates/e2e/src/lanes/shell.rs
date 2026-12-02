@@ -4873,6 +4873,12 @@ fn access_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &s
     let wait = std::time::Duration::from_secs(30);
     let row = format!("#settings-connections [data-provider={provider:?}]");
     let said = b.eval(page, &format!("[document.querySelector('{row} .provider-access')?.textContent ?? null, document.querySelector('{row} [data-action=allow-changes]')?.textContent ?? null, document.querySelector('{row} .provider-access-how')?.textContent ?? null]"))?;
+    // a provider whose app an admin installs first (its row's `install`):
+    // its install page, beside a connect alone, each as [its row, its words
+    // are "Install in <its name>", where it goes, opened apart]
+    const INSTALLS: &str = "[...document.querySelectorAll('#settings-connections [data-action=install]')].map((a) => { const r = a.closest('[data-provider]'); \
+         return [r.dataset.provider, a.textContent === `Install in ${r.querySelector('.provider-name').textContent}`, a.getAttribute('href'), a.target, a.rel]; })";
+    let installs_connected = b.eval(page, INSTALLS)?;
     sheet_of(b, page, &row)?;
     let (came_back, connected) = connected_in_window(s, b, page, &format!("{row} [data-action=allow-changes]"), provider)?;
     b.reload(page)?;
@@ -4893,6 +4899,13 @@ fn access_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &s
         "not connected, a connection offers a connect for each access, read only and read and write: the person picks, never the platform",
         offered && buttons == json!([["read", "Connect read only"], ["write", "Connect read and write"]]),
         &buttons,
+    );
+    let installs = b.eval(page, INSTALLS)?;
+    let page_at = format!("{}{}?response_type=install&client_id=mock-connection-client", s.workos.url, fragment_fakes::workos::INSTALL_PATH);
+    s.ok(
+        "a connection whose row names an install page links to it beside its connect, in a window of its own, with the client's id; connected, it shows none, and no other row shows one",
+        installs_connected == json!([]) && installs == json!([[provider, true, page_at, "_blank", "noopener"]]),
+        json!({ "connected": installs_connected, "notConnected": installs }),
     );
     Ok(())
 }
