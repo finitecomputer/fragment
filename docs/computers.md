@@ -569,7 +569,7 @@ the DO removes them from one started from a snapshot.
 A computer made while its image is one its deployment puts on disks
 (`computers.disks`, `FRAGMENT_COMPUTER_DISKS`; preview's setting,
 production's off) is on a disk for good: its `/data` is ext4 on a lazy
-block device, FPAC (github.com/finitecomputer/fpac, at the v0.1.2 our
+block device, FPAC (github.com/finitecomputer/fpac, at the v0.1.3 our
 images pin by its SHA-256), whose bytes are objects in the platform's
 bucket under `disks/<its id's hex>/`. A computer with saves moves onto
 one at a sleep (below, "A move onto a disk"). Its pin refuses an image
@@ -650,7 +650,10 @@ the deployment does not put on disks.
   stop has ended. A disk's stop is never its owner's time: its awake
   time is metered to its stop's beginning (docs/ledger.md). A crash loses at most what its daemon had not shipped, about a
   second of synced writes: the next mount replays the life's segments
-  past its last checkpoint.
+  past its last checkpoint, and reads every file as that life last left
+  it (FPAC v0.1.3: a pack the wake fetches only fills its cache where
+  the disk's map agrees; v0.1.2 could hand a crash's next wake a file
+  block as it stood before the crash, FIN-933).
 - **No saves of its own.** A disk is saved only for its owner's export:
   the export asks its computer for a save taken after it began, which is
   taken awake under the hold as any awake save (waking it, so an export
