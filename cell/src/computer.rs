@@ -5210,8 +5210,8 @@ impl ComputerCell {
             Some(_) => crate::keys::pipes_credential(&self.env, api, provider, &user, account.as_deref()).await?,
         };
         if status != 200 {
-            let why = answer["message"].as_str().unwrap_or("no reason given");
-            return Err(CellError::new(ErrorCode::UpstreamFailed, format!("WorkOS refused {provider}'s token ({status}): {why}")));
+            crate::error::vendor_said("WorkOS", "token", status, answer["message"].as_str().unwrap_or_default());
+            return Err(CellError::new(ErrorCode::UpstreamFailed, format!("WorkOS refused {provider}'s token ({status})")));
         }
         if answer["active"] != true {
             // the guest's next read lists the connection no more
@@ -5577,7 +5577,8 @@ impl ComputerCell {
         let every = JsValue::from_f64(fragment_core::computer::TAB_USED_EVERY_MS as f64);
         let out = self.call("port", &[JsValue::from_f64(f64::from(port)), JsValue::from(req.inner()), every]).await?;
         let resp: worker_sys::web_sys::Response = out.dyn_into().map_err(|_| CellError::host("the port answered no Response"))?;
-        Ok(Response::from(resp))
+        // the image's answer is never the platform's refusal, whatever it sent
+        Ok(crate::error::foreign(Response::from(resp))?)
     }
 }
 
@@ -5662,9 +5663,13 @@ async fn send_api(env: &Env, who: &str, method: Method, id: &str, url: String, b
 /// and 41), never by a fragment's, which is one site with this origin.
 pub(crate) async fn serve_host(req: Request, env: &Env, url: &Url, id: &str, signer: Option<String>) -> CellResult<Response> {
     let platform = Config::from_env(env).platform();
+    let reference = crate::error::reference_of(&req)?;
     let answered = match host_answer(req, env, url, id, signer).await {
-        Ok(resp) => resp,
-        Err(e) => e.response()?,
+        // the computer object's own refusal (its sessions' storage, its
+        // port's runtime), said as the edge says one; the image's answer
+        // carries no mark and passes as it is (`error::PLATFORM_REFUSAL`)
+        Ok(resp) => crate::error::public_answer(resp, &reference).await?,
+        Err(e) => e.public_response(&reference)?,
     };
     framed_by(answered, &platform)
 }
@@ -5674,7 +5679,7 @@ pub(crate) async fn serve_host(req: Request, env: &Env, url: &Url, id: &str, sig
 /// would widen a service worker's scope here
 /// (`fragment_core::computer::origin`). A socket's upgrade shows nothing,
 /// and keeps the answer it had.
-fn framed_by(resp: Response, platform: &str) -> CellResult<Response> {
+pub(crate) fn framed_by(resp: Response, platform: &str) -> CellResult<Response> {
     assert!(fragment_core::frames::is_origin(platform), "frame-ancestors names the platform's origin alone");
     if resp.status_code() == 101 {
         return Ok(resp);
@@ -5886,7 +5891,10 @@ impl ComputerEgress {
                 console_log!("{}", json!({ "egress": route, "computer": computer, "method": method, "path": path, "status": r.status_code() }));
             }
         }
-        let resp = answered.or_else(|e| e.response().map_err(CellError::from)).unwrap_or_else(|_| Response::error("egress failed", 500).expect("a plain response"));
+        // the egress's own refusal keeps its message, for this computer's
+        // agent alone (docs/security/error-responses.md), never the
+        // platform's mark; nor does any answer it passes on (`error::foreign`)
+        let resp = answered.or_else(|e| e.unmarked_response().map_err(CellError::from)).and_then(|r| Ok(crate::error::foreign(r)?)).unwrap_or_else(|_| Response::error("egress failed", 500).expect("a plain response"));
         // only the relay route's own answer may tell the shim to pipe
         // (fragment_core::relay::HEADER): any other, a fragment's or an
         // app's passed through among them, is stripped of the family
@@ -5976,7 +5984,10 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
             let mut init = RequestInit::new();
             init.with_method(Method::Get).with_headers(headers);
             let inner = Request::new_with_init("https://computer.internal/keepalive", &init)?;
-            return crate::routed::send(env, "COMPUTER", computer, inner).await;
+            // the computer object's refusal, said to its guest as the edge says one
+            let reference = crate::error::reference_of(&req)?;
+            let answered = crate::routed::send(env, "COMPUTER", computer, inner).await?;
+            return Ok(crate::error::public_answer(answered, &reference).await?);
         }
         _ => {}
     }
@@ -6141,7 +6152,8 @@ async fn egress_codestorage(mut req: Request, env: &Env) -> CellResult<Response>
     if !body.is_empty() {
         init.with_body(Some(js_sys::Uint8Array::from(body.as_slice()).into()));
     }
-    Ok(Fetch::Request(Request::new_with_init(&target, &init)?).send().await?)
+    // code.storage's answer, passed to the guest as it came but the mark
+    Ok(crate::error::foreign(Fetch::Request(Request::new_with_init(&target, &init)?).send().await?)?)
 }
 
 /// The guest's model call (docs/computers.md, Models): `POST

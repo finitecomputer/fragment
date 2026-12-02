@@ -543,13 +543,46 @@ idempotent and recorded done only once whole:
 - `pictures`: their picture, unless another identity set the same.
 - `billing`: their place in their org; an org left with no one or no admin
   ends; Stripe cancels what they pay for (docs/billing.md, "A wipe").
+- `connections` (FIN-588, `fragment_core::wipe_connections`): each
+  account Pipes holds for their WorkOS user at each connection of the
+  catalog, by its Pipes id (never an account-less call, which could reach
+  the next person's account under the same WorkOS user). First every
+  connection is fenced for them (429 while an import of theirs may still
+  land at Pipes: each is recorded before it is sent and kept until Pipes
+  answers it, or, unknown (a timeout, a fault, or a restart of the
+  registry), up to about two and a half minutes after it was sent, or a
+  minute past its end; the call fails the step and a later one tries
+  again and lists afresh), then Pipes lists their accounts, and the
+  registry confirms the wipe still stands at this step before anything is
+  acted on (`registry` waits the same). Each grant is revoked at its
+  provider where its row names `revoke`, with an access token Pipes
+  vends for that account (Pipes vends no refresh token; Google revoking an
+  access token ends the refresh token with it). Only a 200 from the
+  provider, Pipes' 404, or a well-formed Pipes answer that it holds no
+  active token (`{active: false}`, `needs_reauthorization` or
+  `not_installed`) counts as the grant gone; an unreadable vend, or
+  Google's 400 `invalid_token` (the access token may have expired while
+  its refresh token lives), is a failure. Then how it ended is recorded,
+  and only then its account deleted at Pipes, so a call that runs out of
+  time after the revoke, or a delete that fails, resumes at the delete. A
+  revoke that fails keeps its account (its token is what the next call
+  revokes with), says so in the step's `note`, and leaves the step not
+  done; once it has failed in 5 calls over at least a day, the account is
+  given up: deleted at Pipes, the `note` (of the call whose delete
+  answered) and the log saying its grant may be left at the provider. A
+  call out of time before an account's vend counts no failure. Each
+  account starts within the call's time, its vend and revoke then run on
+  (each within its vendor timeout), and its delete starts within the
+  call's time too; a wipe the release before left unfinished (any step
+  before `registry`) runs this step too.
 - `registry`: every row naming them or their agents. The wipe's own row
   stays, and so do orgs' governance logs naming them by npub (never by
   email): each org they were in the content of (Org content) records them
   an admin no more, their waiting offers withdrawn, by the operator.
 
-A wipe leaves what is not the platform's to delete: their WorkOS user and
-its Pipes connections, a container snapshot until Cloudflare expires it,
+A wipe leaves what is not the platform's to delete: their WorkOS user
+(its Pipes connections are deleted: `connections`), a container snapshot
+until Cloudflare expires it,
 Workflow history and logs for their retention, code.storage's soft-deleted
 repos, their org's Stripe customer and invoices, what they wrote in
 others' fragments, and a push they subscribed to on a public fragment
@@ -898,7 +931,7 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 
 | method & path | who | body → answer |
 | --- | --- | --- |
-| `POST /api/fragments` | a person who is not a guest; an agent for its owner (the owner's, billed to them, its maker an editor) | `{label \| name, visibility?, template?, title?, agent?}` (Names) → `{name, npub, owner, visibility, viewToken, inboxToken, repo, canonical}`. `agent`, one of the maker's own agents (its identity), is an editor from the first moment, in every list row of it, its computer told it joined, as `PUT members/{agent}` adds one after, once its template is installed (a template that fails to land tells it when a retry lands it); anyone else's is 403, and nothing is made; with a connector's template (`telegram`, whose only editor is its owner) it is 400, and nothing is made. A guest is 403 `forbidden` (`Spend::Create`), however asked, and past the overdraft 402 `budget_used_up`; a ledger that does not answer refuses none. `visibility` defaults to `link`, but `members` for a chat, an agent or a session archive (`Visibility::made_from`). The fragment's own key is made in its cell, sealed. With `template` (`blank`, `todo`, `inbox`, `calories`, `doc`; any other is 400 and nothing is made), the template's files are main's first commit (its `fragment.json` stamped with the name, and `title`, a default its face, made with `title`, has already) and live once the create answers; one that fails to land is retried by the alarm (`template.failed`). `agent`, `chat`, `brain`, `skills`, `sessions`, `telegram`, `simplex` are blessed (decision 40): no repo until its first file (Names), whose seed makes main's first commit `{"template"}`, and the release serves the rest (Apps; a session archive, which `fragment session import` makes: templates/sessions/README.md). `board`, `notes`, `slides` are the CLI's only. A `title` (1 to `TITLE_MAX_CHARS`) needs a `template` (400): it is the face's from its making (An agent's name and picture). A blessed template's `repo` is `""`: made at its first file (Names); its agent's computer is told it joined once the release's install stands. Its waits, in `Server-Timing` (`<part>;dur=<ms>`): `ledger`, `object` and, an agent's, `agent`; then its object's `identity` (with `agent`), `key`, `repo`, `manifest`, `list`, `seed` (with `template`), `joined` (with `agent` and no `template`: its computer told; a template's seed tells it once it lands) and `alarm` (a blessed template's: `identity` with `agent`, `key`, `manifest`, `install`, `list` and `alarm`) |
+| `POST /api/fragments` | a person who is not a guest; an agent for its owner (the owner's, billed to them, its maker an editor) | `{label \| name, visibility?, template?, title?, agent?}` (Names) → `{name, npub, owner, visibility, viewToken, inboxToken, repo, canonical}`. `agent`, one of the maker's own agents (its identity), is an editor from the first moment, in every list row of it, its computer told it joined, as `PUT members/{agent}` adds one after, once its template is installed (a template that fails to land tells it when a retry lands it); anyone else's is 403, and nothing is made; with a connector's template (`telegram`, whose only editor is its owner) it is 400, and nothing is made. A guest is 403 `forbidden` (`Spend::Create`), however asked, and past the overdraft 402 `budget_used_up`; a ledger that does not answer refuses none. `visibility` defaults to `link`, but `members` for a chat, an agent or a session archive (`Visibility::made_from`). The fragment's own key is made in its cell, sealed. With `template` (`blank`, `todo`, `inbox`, `calories`, `doc`; any other is 400 and nothing is made), the template's files are main's first commit (its `fragment.json` stamped with the name, and `title`, a default its face, made with `title`, has already) and live once the create answers; one that fails to land is retried by the alarm (`template.failed`). `agent`, `chat`, `brain`, `skills`, `sessions`, `telegram`, `simplex`, `slack` are blessed (decision 40): no repo until its first file (Names), whose seed makes main's first commit `{"template"}`, and the release serves the rest (Apps; a session archive, which `fragment session import` makes: templates/sessions/README.md). `board`, `notes`, `slides` are the CLI's only. A `title` (1 to `TITLE_MAX_CHARS`) needs a `template` (400): it is the face's from its making (An agent's name and picture). A blessed template's `repo` is `""`: made at its first file (Names); its agent's computer is told it joined once the release's install stands. Its waits, in `Server-Timing` (`<part>;dur=<ms>`): `ledger`, `object` and, an agent's, `agent`; then its object's `identity` (with `agent`), `key`, `repo`, `manifest`, `list`, `seed` (with `template`), `joined` (with `agent` and no `template`: its computer told; a template's seed tells it once it lands) and `alarm` (a blessed template's: `identity` with `agent`, `key`, `manifest`, `install`, `list` and `alarm`) |
 | `GET /api/fragments` | any signer | → `FragmentList` (docs/wire, `fragments.list`): a `ListedFragment` row for each fragment they hold a role on. `limits` (`UploadLimits`), what a message of theirs may carry. An agent's `?for=<id>` lists that identity's, as the agent acts with them, with the agent's own `limits` |
 | `GET /api/fragments/watch` | any signer; the shell's session with the platform's exact `Origin` | a WebSocket of `ListWatchFrame`s (docs/wire, `fragments.watch`). A fragment's page is refused like no one (401). At most `LIST_WATCHERS_MAX` a list (429). Not for `for` |
 | `PUT /api/fragments/{name}/archived` | any signer with a role on it | `SetArchived` → `Archived` (docs/wire): their own view, in their list's row only. It goes when they leave, or the fragment is made again. No role, none, or a bare label 404; a bad body 400. Not for `for` |
@@ -946,13 +979,13 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 | `POST /api/f/{name}/replay` | editor | `{run}` → `{ok, run, attempt}`: a `held` or `blocked` run again |
 | `POST /api/f/{name}/pause` | editor | `{op, paused}` → `{ok, op, paused}`: its triggers stop or start; calls are never paused |
 | `GET /api/f/{name}/triggers` | viewer | → `{triggers: [{cron \| channel \| files \| installed, run, from?, kinds?, paused, said?, nextAt?}], paused}`: a cron one says its schedule in words (`said`, as a `Schedule`'s) |
-| `GET /api/f/{name}/schedules` | viewer | → `{schedules: [Schedule]}`, oldest first (Scheduled records) |
+| `GET /api/f/{name}/schedules` | viewer | → `{schedules: [Schedule]}`, oldest first, each one whose channel the asker may read (Scheduled records) |
 | `POST /api/f/{name}/schedules` | editor holding the channel's post role | `{cron, channel, record}` → `{schedule, replayed}`; a `record` with `relayed`, or that answers a question, 403; past the overdraft 402 |
-| `PUT /api/f/{name}/schedules/{id}` | editor | `{paused}` → `{schedule}`; a resume past the overdraft 402 |
+| `PUT /api/f/{name}/schedules/{id}` | editor | `{paused}` → `{schedule}`; a resume past the overdraft 402; one whose channel the asker may not read 404 |
 | `DELETE /api/f/{name}/schedules/{id}` | editor | → `{ok, removed}`; none 404 |
 | `GET /api/f/{name}/database?table=&offset=` | the owner (never an agent) | its app's database, for an export (`__dump`, cell/platform.mjs). No `table`: `{schema: [{type, name, table, sql}], tables}`, the platform's own tables left out. A `table`: `{table, offset, rows, next}`, at most 1000 rows and about 4 MiB from `offset`, each a JSON object (a blob `{"$base64"}`); not in the schema 404. No app code: 404 `no_code` |
 | `POST /api/f/{name}/inbox` | the inbox token, or the secret its code's `inbox` names (Apps) | the token in `x-fragment-inbox-token` or `?t=`, or, when its code names an inbox, its secret in its header or its HMAC signature (and no token: 403 otherwise, saying why a signature is refused); JSON `{source?, payload}` (any other JSON, or text, is the payload), at most 64 KiB → `{ok, seq, runs}`, or its `answer` query's. Bad token 403; `INBOX_PENDING_MAX` pending 429 |
-| `POST /api/f/{name}/subscriptions` | a member who may read the channel | `{channel, url}` → `{id, channel, url}`: each new record POSTed to `url` as `{type: "record", fragment, channel, record}` (unsigned: the URL is the capability; egress-checked; at most 32 a fragment; a 404 or 410 drops it; a removed member's go). `{channel, wake: true}` in place of `url`, from a computer's egress alone (400 from anywhere else), wakes its computer instead (docs/computers.md) |
+| `POST /api/f/{name}/subscriptions` | a member who may read the channel | `{channel, url}` → `{id, channel, url}`: each new record POSTed to `url` as `{type: "record", fragment, channel, record}` (unsigned: the URL is the capability; egress-checked; at most 32 a fragment; a 404 or 410 drops it; a removed member's go; each record is sent only while its subscriber, as itself, reads the channel as declared then: its role, lowered by its hold where it is an agent beside its person, asked when it subscribes, when the outbox queues the record, and again by the queue's consumer before each send and retry; one lowered or held, or a channel raised or dropped by a deploy, is sent nothing, the subscription kept: `fragment_core::subscription`). `{channel, wake: true}` in place of `url`, from a computer's egress alone (400 from anywhere else), wakes its computer instead (docs/computers.md) |
 | `GET /api/f/{name}/subscriptions` | a member (the owner sees all) | → `{subscriptions: [{id, principal, channel, url, createdAt}]}` |
 | `DELETE /api/f/{name}/subscriptions/{id}` | its subscriber, or the owner | → `{ok, removed}` |
 | `GET /api/f/{name}/channels` | viewer | → `{channels: [{name, read, post, signedIn, from, listed, seq}]}`: `events`, `ops`, `inbox`, and the app's (Apps) |
@@ -1329,8 +1362,15 @@ does not ship is never answered from its repo (Serving).
   blessed template's changed release, at the fragment's next request; its
   input `{ref: "live", commit, code}`); `{"woke": true, "run": op}` (at
   most once per activation of the fragment's object, at the first request
-  of it a person or an agent makes: signed, or a page's session; never an
-  alarm, the platform's own calls, or an anonymous visitor; and only when
+  of it a person or an agent makes: signed, or a page's session, by
+  someone the fragment answers at its floor for reading (a member, a
+  person whose agent is one, or anyone signed on a public fragment; never
+  by the share link alone: `fragment_core::permit::wakes`), so a stranger
+  to a members-only or link fragment starts nothing. That is the
+  fragment's floor, not each route's check: a route that needs more can
+  refuse the request that woke it (a signed nonmember's `status` on a
+  public fragment is 403, its wake already started). Never an alarm, the
+  platform's own calls, or an anonymous visitor; and only when
   there is something to catch up: `main` moved since the operation's last
   triggered run started, or that run did not succeed, with none queued or
   running; its input `{}`, its run's `via` `woke`).
@@ -2098,7 +2138,11 @@ routine is one, on its own agent fragment's `tasks` (decision 38).
   acts for them (Who asked: mandates). One made before has none: its
   maker (`created_by`) is its asker.
 - Viewers list them; editors add, pause, resume and remove them (an agent
-  on its own fragment is its editor: no special case).
+  on its own fragment is its editor: no special case). A schedule holds
+  the record it appends, so it is shown, listed or answered by a pause or
+  resume, only to a role that may read its channel; one on a channel no
+  longer declared, to the owner alone (`fragment_core::schedule::shown`).
+  To anyone else it is not there (a pause or resume: 404).
 - **Bounds** (`fragment_core::schedule`), each a typed refusal: `cron` five
   fields read as triggers' are (weekdays by name too), at most every
   `RECORD_SCHEDULE_EVERY_MIN_MINUTES` (each fire wakes and costs its owner;
@@ -2627,7 +2671,7 @@ nor speak through one (`fragment_core::door`):
   operation or job publishes none (400), but a hosted door's.
 - **A hosted door** is a fragment made from a blessed connector template
   (`blessed::CONNECTORS`: `telegram`, templates/telegram; `simplex`,
-  templates/simplex) that has never
+  templates/simplex; `slack`, templates/slack) that has never
   run other code (another install unbinds it for good and removes its
   secrets, `door.unmade`). Only its owner
   edits or shares it: anyone else, an agent for its owner included, is at

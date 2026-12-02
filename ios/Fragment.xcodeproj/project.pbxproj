@@ -52,6 +52,7 @@
 		B0CC33D54ED91967CDED0F0D /* AppSharingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FCEF88547BE59E217E5B219 /* AppSharingView.swift */; };
 		C26F2704F9C3B89DD4186C3B /* LaunchScopeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01EF9BE87256547DD6FFAAE4 /* LaunchScopeTests.swift */; };
 		CC7761F962CB619DD2A5BB51 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 934BF3B3E3B9A45CF6843505 /* Assets.xcassets */; };
+		5A1C0D3E7F2B4A6E9C8D1F01 /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 5A1C0D3E7F2B4A6E9C8D1F02 /* LaunchScreen.storyboard */; };
 		DFD930AB7ADCC714D0FC0AEA /* WorkingIndicator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5054A0D255D0C92348C16E30 /* WorkingIndicator.swift */; };
 		E02B466CB158EBADCE90A439 /* ComposerAttachments.swift in Sources */ = {isa = PBXBuildFile; fileRef = 52C5C7B41B30865463389EED /* ComposerAttachments.swift */; };
 		E4358E209B49F024F52BDCAE /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = 811C73B367475E8B5D4DB77F /* AppIcon.icon */; };
@@ -116,6 +117,7 @@
 		8C581195A0FDAC2EA88D081F /* ShellTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShellTests.swift; sourceTree = "<group>"; };
 		92F50038387E161FFC74D67A /* DeviceIdentityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceIdentityTests.swift; sourceTree = "<group>"; };
 		934BF3B3E3B9A45CF6843505 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		5A1C0D3E7F2B4A6E9C8D1F02 /* LaunchScreen.storyboard */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; path = LaunchScreen.storyboard; sourceTree = "<group>"; };
 		98B6FB1CA5638E3B92C0E2CD /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		98C64B1BD04CDB37166AD010 /* WorkingIndicatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkingIndicatorTests.swift; sourceTree = "<group>"; };
 		A419CCC396DDBF76202E0D42 /* AppSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppSettingsView.swift; sourceTree = "<group>"; };
@@ -192,6 +194,7 @@
 				A419CCC396DDBF76202E0D42 /* AppSettingsView.swift */,
 				2FCEF88547BE59E217E5B219 /* AppSharingView.swift */,
 				934BF3B3E3B9A45CF6843505 /* Assets.xcassets */,
+				5A1C0D3E7F2B4A6E9C8D1F02 /* LaunchScreen.storyboard */,
 				51D497BEAA86404DF004EE5F /* AttachmentMedia.swift */,
 				58AF75154D6AAD50D0AC1A89 /* AttachmentViews.swift */,
 				E1EE96A86AB7E82199DDA55C /* AudioPlayback.swift */,
@@ -350,6 +353,7 @@
 			files = (
 				E4358E209B49F024F52BDCAE /* AppIcon.icon in Resources */,
 				CC7761F962CB619DD2A5BB51 /* Assets.xcassets in Resources */,
+				5A1C0D3E7F2B4A6E9C8D1F01 /* LaunchScreen.storyboard in Resources */,
 				9E3CA1CA0F64F5776602A767 /* ThirdPartyNotices.txt in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -452,7 +456,7 @@
 				INFOPLIST_KEY_CFBundleDisplayName = Finite;
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Connect to your local Finite development server.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
-				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = NO;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				PRODUCT_BUNDLE_IDENTIFIER = build.finite.fragment;
 			};
@@ -498,7 +502,7 @@
 				INFOPLIST_FILE = Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = Finite;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
-				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = NO;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				PRODUCT_BUNDLE_IDENTIFIER = build.finite.fragment;
 			};

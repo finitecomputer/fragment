@@ -54,30 +54,53 @@ final class GlassTilt {
         center = eased
         return (tilt, eased)
     }
+
+    /// Held still at `place`, as it is turned now: going on, it goes on from
+    /// there, its time starting again.
+    func hold(place: Double?) -> (tilt: SIMD2<Double>, center: Double?) {
+        center = place
+        last = nil
+        return (tilt, place)
+    }
 }
 
 private struct GlassLogoEffect: ViewModifier {
     let size: CGFloat
     let y: CGFloat?
     let paused: Bool
+    /// Held here (global y) whatever its place, running or not.
+    let held: CGFloat?
+    /// How far the glass may read past a pixel: its samples are held to
+    /// the layer's bounds, so past the screen's size it buys nothing (and a
+    /// logo grown past the screen, `LaunchSplash`, would pad its layer far
+    /// out).
+    private var reach: CGFloat { min(size / 2, 1_000) }
     @State private var tilt = GlassTilt()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var scheme
     private var still: Bool { reduceMotion || paused || scenePhase != .active }
 
     func body(content: Content) -> some View {
         TimelineView(.animation(paused: still)) { timeline in
-            let frame = reduceMotion ? (tilt: SIMD2<Double>.zero, center: y.map(Double.init)) : tilt.frame(timeline.date, place: y.map(Double.init))
-            content.visualEffect { [size] effect, proxy in
+            // Paused (covered), it's held at its place, unseen: its time
+            // stands still, and an eased center would stay where it first was
+            // (above the screen, before its page was laid out), to glide
+            // down from there once uncovered.
+            let frame = reduceMotion ? (tilt: SIMD2<Double>.zero, center: (held ?? y).map(Double.init))
+                : held != nil ? tilt.hold(place: held.map(Double.init))
+                : still ? tilt.hold(place: y.map(Double.init)) : tilt.frame(timeline.date, place: y.map(Double.init))
+            content.visualEffect { [size, reach, scheme] effect, proxy in
                 effect.layerEffect(
                     ShaderLibrary.glassLogo(
                         .float2(proxy.size),
                         .float2(proxy.size.width / 2, frame.center.map { CGFloat($0) - proxy.frame(in: .global).minY } ?? -size),
                         .float(size),
                         .float2(frame.tilt.x, frame.tilt.y),
-                        .image(Image("GlassLogoHeight"))
+                        .image(Image("GlassLogoHeight")),
+                        .float(scheme == .light ? 1 : 0)
                     ),
-                    maxSampleOffset: CGSize(width: size / 2, height: size / 2)
+                    maxSampleOffset: CGSize(width: reach, height: reach)
                 )
             }
         }
@@ -92,7 +115,67 @@ extension View {
     /// The Finite logo as glass refracting this view, turning with the phone.
     /// `y` places its center in global coordinates; it waits for one.
     /// `paused` (covered): it holds still, so it draws no frames under what covers it.
-    func glassLogo(size: CGFloat, y: CGFloat?, paused: Bool = false) -> some View {
-        modifier(GlassLogoEffect(size: size, y: y, paused: paused))
+    /// `held`: kept at that global y instead, until let go to ease to `y`.
+    func glassLogo(size: CGFloat, y: CGFloat?, paused: Bool = false, held: CGFloat? = nil) -> some View {
+        modifier(GlassLogoEffect(size: size, y: y, paused: paused, held: held))
+    }
+}
+
+/// The app's opening: Home's landscape, still, as the launch screen showed
+/// it (`LaunchScreen.storyboard`), while the app reads what it opens on (a
+/// few seconds at most), the glass hand in its middle at Home's size from
+/// the first frame; then the splash gives way to Home beneath, its logo held
+/// there, alike pixel for pixel, and the page comes in around it in steps
+/// (`landed`, `LaunchIntro`).
+struct LaunchSplash: View {
+    let intro: LaunchIntro
+    /// What the app opens on is read (or there's nothing to read).
+    let ready: Bool
+    /// The logo's size, as the page beneath has it, in the screen's middle.
+    let logo: CGFloat
+    /// Read: the page comes in around the logo.
+    let landed: () -> Void
+    let done: () -> Void
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var began = false
+    @State private var waited = false
+    @State private var leaving = false
+    @State private var opacity = 1.0
+
+    var body: some View {
+        GeometryReader { proxy in
+            // filling the screen as the launch screen and Home do: still
+            DesktopWallpaper()
+                .glassLogo(size: logo, y: proxy.frame(in: .global).midY)
+                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .global).midY } action: { intro.middle = $0 }
+        }
+        .ignoresSafeArea()
+        .opacity(opacity)
+        .allowsHitTesting(!leaving)
+        .accessibilityHidden(true)
+        // Its time from when the app is active: before, as it starts, no
+        // frames are drawn, and a page that came in then was never seen.
+        .task(id: scenePhase == .active) {
+            guard scenePhase == .active, !began else { return }
+            began = true
+            // the first read waited for a while at most
+            try? await Task.sleep(for: .seconds(2.4))
+            waited = true
+        }
+        .onChange(of: began && (ready || waited), initial: true) { _, go in if go { leave() } }
+    }
+
+    private func leave() {
+        guard !leaving else { return }
+        leaving = true
+        landed()
+        Task {
+            // Home's own logo beneath, where this one is, goes on from here
+            // (rising with the keyboard as its composer takes it): a blink
+            // of a fade covers the two glasses' slightly different turns
+            withAnimation(.easeOut(duration: 0.12)) { opacity = 0 }
+            try? await Task.sleep(for: .seconds(0.12))
+            done()
+        }
     }
 }
