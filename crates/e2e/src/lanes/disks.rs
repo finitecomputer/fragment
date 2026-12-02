@@ -98,6 +98,7 @@ fn disk_checks(s: &mut Suite, api: &Api) -> Result<()> {
     }
     came_up_as_heard(s, api)?;
     moves(s, api)?;
+    stale_pack(s, api)?;
     let fell_unspent = first_lives(s, api)?;
 
     // its agent, and a chat it is in: its join wakes the computer
@@ -213,35 +214,6 @@ fn disk_checks(s: &mut Suite, api: &Api) -> Result<()> {
     let came_back = s.eventually(WAKE + WAKE, || view()["restored"]["generation"].as_u64().is_some_and(|g| g > before) && phase(api, &owner, &id) == "awake");
     let read = talk.said(s, "read disk/crash.txt")?;
     s.ok(DISK_CHECKS[5], wrote == "wrote disk/crash.txt" && killed.status == 200 && came_back && first_line(&read) == "read disk/crash.txt: synced", json!({ "read": read, "killed": killed.body, "view": view()["restored"] }));
-
-    // FIN-933: a file its last clean sleep packed (that life's writes are
-    // the next wake's pack), rewritten, a periodic checkpoint after it
-    // (past `STALE_PACK_FILL_MIB` landed: 128 segments), then a crash: the
-    // wake after reads it as last written, never the pack's older copy
-    let first = talk.said(s, "write disk/packed.txt first")?;
-    let (slept, _) = put_to_sleep(s, api, &owner, &id);
-    let _ = api.signed(&owner, "POST", &format!("/api/computers/{id}/wake"), Some(&json!({})));
-    let woke = awake(s);
-    let second = talk.said(s, "write disk/packed.txt second")?;
-    let mut filled = vec![];
-    for k in 0..STALE_PACK_FILL_MIB / 256 {
-        filled.push(talk.said(s, &format!("fill-data disk/packed-fill-{k}.bin 256"))?);
-    }
-    // its checkpoint taken and everything landed, by its daemon's own count
-    let mut status = Value::Null;
-    let checkpointed = s.eventually(STALE_PACK_SETTLE, || {
-        status = lever(api, &id, "fpac-status").map(|r| r.body).unwrap_or(Value::Null);
-        status["checkpoints"].as_u64().is_some_and(|c| c > 0) && status["unshipped"] == 0
-    });
-    let before = view()["restored"]["generation"].as_u64().unwrap_or(0);
-    let killed = lever(api, &id, "kill")?;
-    let came_back = s.eventually(WAKE + WAKE, || view()["restored"]["generation"].as_u64().is_some_and(|g| g > before) && phase(api, &owner, &id) == "awake");
-    let read = talk.said(s, "read disk/packed.txt")?;
-    s.ok(
-        STALE_PACK_CHECK,
-        first == "wrote disk/packed.txt" && slept && woke && second == "wrote disk/packed.txt" && filled.iter().all(|f| f.starts_with("filled ")) && checkpointed && killed.status == 200 && came_back && first_line(&read) == "read disk/packed.txt: second",
-        json!({ "read": read, "status": status, "killed": killed.body, "view": view()["restored"] }),
-    );
 
     // a head that will not open: one naming a checkpoint never written
     let (slept, _) = put_to_sleep(s, api, &owner, &id);
@@ -439,6 +411,49 @@ fn pages_refused_once(s: &mut Suite, api: &Api) -> Result<(bool, Value)> {
     let (slept_again, _) = put_to_sleep(s, api, &owner, &id);
     let ok = filled.iter().all(|f| f.starts_with("filled")) && filled_slept && between == "wrote disk/between.txt" && between_slept && wrote == "wrote disk/pages.txt" && deleted == 200 && armed.status == 200 && armed.body["pages"] == true && slept && clean && first_line(&read) == "read disk/pages.txt: asked again" && (!local || last_sleep.as_ref().is_some_and(|l| l["clean"] == true && l["exited"] == true)) && slept_again;
     Ok((ok, json!({ "computer": id, "refused": refused, "filled": filled, "deleted": deleted, "armed": armed.body, "slept": slept, "tookMs": took_ms, "head": after["head"], "read": read, "sleepLine": last_sleep, "sleptAgain": slept_again })))
+}
+
+/// FIN-933 on a disk of its own (its 1.25 GiB of fill would slow every
+/// later check's export of a shared one): a file its last clean sleep
+/// packed (that life's writes are the next wake's pack), rewritten, a
+/// periodic checkpoint after it (past `STALE_PACK_FILL_MIB` landed: 128
+/// segments), then a crash. The wake after reads it as last written, never
+/// the pack's older copy.
+fn stale_pack(s: &mut Suite, api: &Api) -> Result<()> {
+    let owner = api.person()?;
+    let r = api.signed(&owner, "POST", "/api/computers", Some(&json!({})))?;
+    let id = r.body["computer"].as_str().unwrap_or("").to_string();
+    anyhow::ensure!(r.status == 200 && id.starts_with("computer:"), "a computer: {r}");
+    let (agent_name, chat, identity) = agent_in_chat(s, api, &owner, &id, &[])?;
+    let awake = |s: &Suite| s.eventually(WAKE, || phase(api, &owner, &id) == "awake");
+    let _ = awake(s);
+    let view = || api.signed(&owner, "GET", &format!("/api/computers/{id}"), None).map(|r| r.body).unwrap_or(Value::Null);
+    let talk = Talk { api, owner: &owner, chat: &chat, agent: &agent_name, identity: &identity, n: std::cell::Cell::new(0), bound: WAKE };
+    let first = talk.said(s, "write disk/packed.txt first")?;
+    let (slept, _) = put_to_sleep(s, api, &owner, &id);
+    let _ = api.signed(&owner, "POST", &format!("/api/computers/{id}/wake"), Some(&json!({})));
+    let woke = awake(s);
+    let second = talk.said(s, "write disk/packed.txt second")?;
+    let mut filled = vec![];
+    for k in 0..STALE_PACK_FILL_MIB / 256 {
+        filled.push(talk.said(s, &format!("fill-data disk/packed-fill-{k}.bin 256"))?);
+    }
+    // its checkpoint taken and everything landed, by its daemon's own count
+    let mut status = Value::Null;
+    let checkpointed = s.eventually(STALE_PACK_SETTLE, || {
+        status = lever(api, &id, "fpac-status").map(|r| r.body).unwrap_or(Value::Null);
+        status["checkpoints"].as_u64().is_some_and(|c| c > 0) && status["unshipped"] == 0
+    });
+    let before = view()["restored"]["generation"].as_u64().unwrap_or(0);
+    let killed = lever(api, &id, "kill")?;
+    let came_back = s.eventually(WAKE + WAKE, || view()["restored"]["generation"].as_u64().is_some_and(|g| g > before) && phase(api, &owner, &id) == "awake");
+    let read = talk.said(s, "read disk/packed.txt")?;
+    s.ok(
+        STALE_PACK_CHECK,
+        first == "wrote disk/packed.txt" && slept && woke && second == "wrote disk/packed.txt" && filled.iter().all(|f| f.starts_with("filled ")) && checkpointed && killed.status == 200 && came_back && first_line(&read) == "read disk/packed.txt: second",
+        json!({ "read": read, "status": status, "killed": killed.body, "view": view()["restored"] }),
+    );
+    Ok(())
 }
 
 /// FIN-933 (FPAC v0.1.3): a crash wake took a pack's older copy of an
