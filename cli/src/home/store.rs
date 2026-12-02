@@ -337,11 +337,14 @@ fn notes_under(notes: &Path, brought: &dyn Fn(&Path) -> bool) -> Result<Vec<(Pat
             if t.is_dir() {
                 folders.push(e.path());
             } else if t.is_file() && e.file_name().to_str().is_some_and(|n| n.ends_with(NOTE_SUFFIX)) {
-                // every record there is a note, its places held, whatever
-                // else holds its bytes; one that reads as none is refused,
-                // but a home's file brought back
+                // every store-written record (each file carries a zip CRC-32)
+                // is a live note, its places held, whatever else holds its
+                // bytes; a home's own file brought back from its note (whether
+                // plain text or an old `fragment offload` note with no CRC-32:
+                // FIN-757, FIN-769) is that file, not a live note of this store
                 let text = std::fs::read(e.path()).with_context(|| format!("reading {}", e.path().display()))?;
                 match String::from_utf8(text).map_err(anyhow::Error::new).and_then(|t| offload::record_of(&t)) {
+                    Ok(r) if r.files.iter().any(|f| f.crc32.is_none()) && brought(&e.path()) => {}
                     Ok(r) => out.push((e.path(), r)),
                     Err(_) if brought(&e.path()) => {}
                     Err(why) => bail!(coded(Code::Conflict, format!("{} is not a note this import or `fragment offload` wrote ({why:#}): move it aside, then run this again", e.path().display()))),
@@ -404,11 +407,15 @@ fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &
     // paths its parts hold, by fragment
     let mut covered: HashMap<String, Moved> = HashMap::new();
     let mut taken: HashMap<(String, String), String> = HashMap::new();
-    // a file there named as a note is, reading as no note, the home's own
-    // with its bytes, was brought back from its note: it is that file
+    let keep_paths: HashMap<PathBuf, String> = keep.iter().map(|p| (notes.join(p), p.clone())).collect();
+    // a kept file there named as a note is, with the home's bytes, was brought
+    // back from its note: it is that file (even if its bytes hold an old
+    // offload record, FIN-769), never a live note of this store
     let brought = |at: &Path| -> bool {
-        let rel = at.strip_prefix(&notes).ok().and_then(Path::to_str);
-        let sums = rel.and_then(|rel| Some((src.get(rel)?.size, src.sums(rel).ok()??.0)));
+        let Some(rel) = keep_paths.get(at) else {
+            return false;
+        };
+        let sums = src.get(rel).and_then(|e| Some((e.size, src.sums(rel).ok()??.0)));
         sums.is_some_and(|(size, crc32)| brought_back(at, size, crc32))
     };
     let found = notes_under(&notes, &brought)?;
@@ -452,6 +459,17 @@ fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &
             )
         ));
     }
+    // FIN-769: a home path that lands at an existing live note's place cannot
+    // share that path with the note (e.g. a re-import carrying a copy of a
+    // live note): refuse before anything is written, naming the path.
+    for (note, _) in &found {
+        if let Some(clash) = keep_paths.get(note) {
+            bail!(coded(
+                Code::Conflict,
+                format!("{clash} in this home is at an existing note's place ({}): move {clash} aside, then run this again. Nothing was written", note.display())
+            ));
+        }
+    }
 
     let mut held = Held::new(&into, Wants::Write);
     if !held.get(c)?.writes() {
@@ -483,8 +501,25 @@ fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &
     // be another's), checked first
     let mut noted: BTreeSet<PathBuf> = found.into_iter().map(|(note, _)| note).collect();
     for (g, r) in groups.iter().zip(&records) {
-        if !noted.insert(g.note(&notes)) {
-            bail!(coded(Code::InvalidRequest, format!("{}'s note would be {}, a note's place already: nothing was written", g.key, g.note(&notes).display())));
+        let note_path = g.note(&notes);
+        if !noted.insert(note_path.clone()) {
+            bail!(coded(Code::InvalidRequest, format!("{}'s note would be {}, a note's place already: nothing was written", g.key, note_path.display())));
+        }
+        // FIN-769: a note's place cannot also be a kept file's path in this
+        // home (e.g. an old agent cut off mid-offload holding both `foo` and
+        // `foo.offloaded.md`, or a re-import carrying a copy of a live note):
+        // refuse before anything is written, naming the path to move aside.
+        if let Some(clash) = keep_paths.get(&note_path) {
+            bail!(coded(
+                Code::Conflict,
+                format!("{}'s note would be {}, which is also a path in this home ({clash}): move {clash} aside, then run this again. Nothing was written", g.key, note_path.display())
+            ));
+        }
+        if std::fs::symlink_metadata(&note_path).is_ok_and(|m| m.is_dir()) {
+            bail!(coded(
+                Code::Conflict,
+                format!("{}'s note would be {}, where a folder already exists: move it aside, then run this again. Nothing was written", g.key, note_path.display())
+            ));
         }
         for (k, f) in g.files.iter().zip(&r.files) {
             for (part, _) in r.parts(f) {
@@ -1450,5 +1485,88 @@ mod tests {
         let (at, stored) = alone(&dots).at("home").expect("a place");
         assert!(at.starts_with(&format!("{LONG}/")) && stored.as_ref().is_some_and(|s| s.len() == offload::NAME_MAX && s.starts_with("~git")), "{at} {stored:?}");
         assert!(fits(&at, stored.as_deref().unwrap()) && !fits("home/w", ".git"));
+    }
+
+    /// Goal (FIN-769): a home that holds a path at one of its notes' places is
+    /// refused before anything is written, naming the path to move aside, and a
+    /// restored home whose own file is an old offload note can be re-imported
+    /// without "other bytes".
+    #[test]
+    fn a_home_path_at_a_notes_place_is_refused_and_a_restored_old_note_reimports() {
+        // Case 1 (FIN-769): archive holds both `foo` and `foo.offloaded.md`
+        // (an old agent cut off partway through its own offload). Refused
+        // before anything is written, naming `foo.offloaded.md`.
+        let clash_files = vec![
+            ("foo".into(), b"the file".to_vec()),
+            (format!("foo{NOTE_SUFFIX}"), b"an earlier note".to_vec()),
+        ];
+        let s1 = setup(&clash_files);
+        let head1 = s1.mock.branch(STORE, "main");
+        let e1 = keep(&s1.c, &s1.src, vec!["foo".into(), format!("foo{NOTE_SUFFIX}")], STORE, &s1.notes)
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_default();
+        assert!(e1.contains(&format!("foo{NOTE_SUFFIX}")) && e1.contains("move") && e1.contains("Nothing was written"), "{e1}");
+        assert_eq!(s1.mock.branch(STORE, "main"), head1, "nothing committed on clash");
+        assert!(notes_under(&s1.notes, &|_| false).unwrap().is_empty(), "no notes written on clash");
+
+        // Case 2 (FIN-769): store `model.gguf`, then re-import an archive
+        // holding the unchanged model PLUS an exact copy of its live note
+        // `model.gguf.offloaded.md`. Must be refused before anything is
+        // written, keeping the live note intact (never losing the copy).
+        let model = bytes(3 * MIB, 17);
+        let s2 = setup(&[("model.gguf".into(), model.clone())]);
+        keep(&s2.c, &s2.src, vec!["model.gguf".into()], STORE, &s2.notes).unwrap();
+        let live_note_path = s2.notes.join(format!("model.gguf{NOTE_SUFFIX}"));
+        let live_note_bytes = std::fs::read(&live_note_path).unwrap();
+        let head2 = s2.mock.branch(STORE, "main");
+        // Build a second archive containing both `model.gguf` and the exact live note bytes.
+        let zip2 = s2._t.0.join("stage2.zip");
+        fragment_fakes::old_home::zip(
+            &zip2,
+            &[("model.gguf".into(), model.clone()), (format!("model.gguf{NOTE_SUFFIX}"), live_note_bytes.clone())],
+        )
+        .unwrap();
+        s2.mock.seed_stage("old1.p1.2", std::fs::read(&zip2).unwrap());
+        let src2 = crate::home::open_from(Some(&s2.c), Path::new("stage:old1.p1.2"), &layout()).unwrap();
+        let e2 = keep(&s2.c, &src2, vec!["model.gguf".into(), format!("model.gguf{NOTE_SUFFIX}")], STORE, &s2.notes)
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_default();
+        assert!(e2.contains(&format!("model.gguf{NOTE_SUFFIX}")) && e2.contains("Nothing was written"), "{e2}");
+        assert_eq!(s2.mock.branch(STORE, "main"), head2, "nothing committed on live note copy clash");
+        assert_eq!(std::fs::read(&live_note_path).unwrap(), live_note_bytes, "live note untouched");
+
+        // Case 3 (FIN-769): a home holding `dir/old` and its original offload
+        // note `dir/old.offloaded.md` (a valid offload Record with sha256 and
+        // no crc32), kept under folder note `dir.offloaded.md`, restored via
+        // `--back`, and re-imported from the identical archive: must succeed as
+        // already kept (not refused with "other bytes").
+        let old_record = Record {
+            fragment: "elsewhere--x1y2".into(),
+            at: "2026-01-02T030405Z-abcd/home/hermes".into(),
+            from: "/home/hermes/dir/old".into(),
+            part_bytes: 4,
+            dirs: vec![],
+            files: vec![Moved { path: "old".into(), stored: None, size: 3, sha256: Some("a".repeat(64)), crc32: None, mode: 0o644 }],
+        };
+        let said = offload::Said { title: "Moved to storage", came: "was moved off this disk".into() };
+        let old_note = offload::note_text(&old_record, Path::new("/home/hermes/dir/old.offloaded.md"), "old", said).into_bytes();
+        let folder_files = vec![
+            ("dir/old".into(), b"old".to_vec()),
+            (format!("dir/old{NOTE_SUFFIX}"), old_note.clone()),
+        ];
+        let s3 = setup(&folder_files);
+        let first = keep(&s3.c, &s3.src, vec!["dir/old".into(), format!("dir/old{NOTE_SUFFIX}")], STORE, &s3.notes).unwrap();
+        assert_eq!((first.files, first.notes_written), (2, 1));
+        let dir_note = s3.notes.join(format!("dir{NOTE_SUFFIX}"));
+        crate::offload::back(&s3.c, &dir_note).unwrap();
+        assert_eq!(std::fs::read(s3.notes.join("dir/old")).unwrap(), b"old");
+        assert_eq!(std::fs::read(s3.notes.join(format!("dir/old{NOTE_SUFFIX}"))).unwrap(), old_note);
+        // Re-importing the identical archive after restore must count both as already kept.
+        let head3 = s3.mock.branch(STORE, "main");
+        let again = keep(&s3.c, &s3.src, vec!["dir/old".into(), format!("dir/old{NOTE_SUFFIX}")], STORE, &s3.notes).unwrap();
+        assert_eq!((again.files, again.already), (0, 2));
+        assert_eq!(s3.mock.branch(STORE, "main"), head3);
     }
 }
