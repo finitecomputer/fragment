@@ -99,6 +99,8 @@ pub fn cell_as(profile: Profile) -> Result<()> {
     // what `build/` holds is no finished build until this one is, and this
     // build alone writes it, and no reader reads it, until its mark
     let building = devstack::built::building(&out, profile.name())?;
+    // the commit it is made from, as the mark names it (built.rs)
+    let made_from = checkout_commit();
     let local = LocalPaths::here(&dir)?;
     let given = (std::env::var("CARGO_ENCODED_RUSTFLAGS").ok(), std::env::var("RUSTFLAGS").ok());
     let ours: Vec<String> = local.remapped().into_iter().chain(CELL_TARGET_FLAGS.map(String::from)).collect();
@@ -111,14 +113,27 @@ pub fn cell_as(profile: Profile) -> Result<()> {
     anyhow::ensure!(admin.context("run worker-build for the admin Worker")?.success(), "worker-build for the admin Worker (--features admin) failed");
     let admin_size = wasm_built(&dir.join(ADMIN_BUILD), &local, profile, &Wasm::ADMIN)?;
     let (files, bytes) = fragment_templates::write_assets(&out.join("assets")).context("writing the release's files into cell/build/assets")?;
-    building.finish()?;
+    // a commit's build only if its tree held that commit throughout
+    let made_from = made_from.filter(|c| checkout_commit().as_ref() == Some(c));
+    building.finish(made_from.as_deref())?;
     println!(
-        "built the cell ({}) for wasm32 in {:.1?}: {size}; the admin Worker: {admin_size}; and {files} files of the release, {:.2} MB, in its Static Assets",
+        "built the cell ({}) for wasm32 in {:.1?}: {size}; the admin Worker: {admin_size}; and {files} files of the release, {:.2} MB, in its Static Assets; from {}",
         profile.name(),
         t0.elapsed(),
-        bytes as f64 / 1e6
+        bytes as f64 / 1e6,
+        made_from.as_deref().unwrap_or("no commit (the tree has changes)")
     );
     Ok(())
+}
+
+/// The commit the checkout holds, in full, when its tree is that commit's
+/// and nothing else (`git status` lists nothing): what a build of it is
+/// made from, and a deploy that builds nothing ships (deploy.rs,
+/// `--no-build`). None otherwise, or outside a git checkout.
+pub fn checkout_commit() -> Option<String> {
+    let git = |args: &[&str]| Command::new("git").args(args).current_dir(devstack::repo_root()).stderr(Stdio::null()).output().ok().filter(|o| o.status.success()).map(|o| o.stdout);
+    let head = String::from_utf8(git(&["rev-parse", "--verify", "HEAD"])?).ok()?.trim().to_string();
+    git(&["status", "--porcelain"])?.is_empty().then_some(head)
 }
 
 /// A Worker this crate builds (cell/src/lib.rs, "Two Workers, one crate"),

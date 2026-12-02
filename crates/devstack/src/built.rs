@@ -2,8 +2,10 @@
 //! deploy uploads and the e2e stages, or `cargo xtask dev`'s, which only
 //! `wrangler dev` under it serves (xtask/src/build.rs, `Profile`). Each
 //! build removes the mark before it starts and writes it when it is done,
-//! naming its profile and its Wasm's SHA-256, so a build that failed, is
-//! under way, or was overwritten by another leaves no mark that passes.
+//! naming its profile, its Wasm's SHA-256 and the commit it was made from,
+//! so a build that failed, is under way, or was overwritten by another
+//! leaves no mark that passes, and a deploy that builds nothing ships only
+//! its own commit's (`release_from`: CI's, the build its e2e ran).
 //!
 //! `cargo xtask dev`'s rebuild, the e2e and a deploy share one `build/`,
 //! so a lock beside it (`build.lock`, outside it: no copy or upload holds
@@ -27,7 +29,10 @@ pub const MARK: &str = "built";
 pub const WASM: &str = "index_bg.wasm";
 /// The profile of the build a deploy and the e2e take, and no other.
 pub const RELEASE: &str = "release";
-/// The most a mark may hold: a profile's name and a hash.
+/// The commit a mark names when its build was made from none: the tree
+/// had changes, or was no git checkout.
+pub const NO_COMMIT: &str = "-";
+/// The most a mark may hold: a profile's name, a hash and a commit.
 const MARK_MAX_BYTES: u64 = 256;
 /// The most Wasm a mark is checked against: far over any build's (the
 /// release's is held to 8 MB, dev's is about 7.7 MB).
@@ -37,10 +42,13 @@ const WASM_MAX_BYTES: u64 = 64 << 20;
 pub enum BuiltError {
     /// No mark: no build, or one that failed or is under way.
     Unmarked { dir: PathBuf },
-    /// A mark that is not `<profile> <sha256>`.
+    /// A mark that is not `<profile> <sha256> <commit>`.
     Malformed { file: PathBuf },
     /// A build of another profile: `cargo xtask dev`'s, most likely.
     NotRelease { dir: PathBuf, profile: String },
+    /// The release's build, made from another commit than the one asked
+    /// for, or from none (`None`: a tree with changes).
+    OtherCommit { dir: PathBuf, made_from: Option<String>, wanted: String },
     /// The Wasm is not the one its build marked: another build overwrote it.
     Moved { dir: PathBuf, marked: String, actual: String },
     TooLarge { file: PathBuf, max: u64 },
@@ -52,9 +60,13 @@ impl fmt::Display for BuiltError {
         const BUILD: &str = "run `cargo xtask build`, with no `cargo xtask dev` rebuilding the cell meanwhile";
         match self {
             BuiltError::Unmarked { dir } => write!(f, "{} holds no finished build of the cell: {BUILD}", dir.display()),
-            BuiltError::Malformed { file } => write!(f, "{} is not a build's mark (`<profile> <sha256>`): {BUILD}", file.display()),
+            BuiltError::Malformed { file } => write!(f, "{} is not a build's mark (`<profile> <sha256> <commit>`): {BUILD}", file.display()),
             BuiltError::NotRelease { dir, profile } => {
                 write!(f, "{} holds the cell's {profile} build (`cargo xtask dev`'s), not the release's: only the release's is deployed or staged; {BUILD}", dir.display())
+            }
+            BuiltError::OtherCommit { dir, made_from, wanted } => {
+                let made_from = made_from.as_deref().unwrap_or("no commit (its tree had changes)");
+                write!(f, "{} holds the release's build of {made_from}, not of {wanted}: a deploy that builds nothing ships its own commit's build alone", dir.display())
             }
             BuiltError::Moved { dir, marked, actual } => write!(f, "{}/{WASM} is {actual}, not the {marked} its build marked (another build wrote over it): {BUILD}", dir.display()),
             BuiltError::TooLarge { file, max } => write!(f, "{} is over {max} bytes", file.display()),
@@ -132,9 +144,10 @@ pub fn building(dir: &Path, profile: &'static str) -> Result<Building, BuiltErro
 
 impl Building {
     /// The build is done writing: its mark names the Wasm it wrote, which
-    /// no other build could replace meanwhile; then it lets `dir` go.
-    pub fn finish(self) -> Result<(), BuiltError> {
-        mark(&self.dir, self.profile)
+    /// no other build could replace meanwhile, and the commit it was made
+    /// from (`None`: none, its tree had changes); then it lets `dir` go.
+    pub fn finish(self, made_from: Option<&str>) -> Result<(), BuiltError> {
+        mark(&self.dir, self.profile, made_from)
     }
 }
 
@@ -160,15 +173,31 @@ fn clear(dir: &Path) -> Result<(), BuiltError> {
     }
 }
 
-/// After a build of `profile` finished writing `dir`.
-fn mark(dir: &Path, profile: &str) -> Result<(), BuiltError> {
+/// A commit's name as git gives it: 40 hex digits (SHA-1), or 64 (SHA-256).
+fn is_commit(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// After a build of `profile` from `made_from` finished writing `dir`.
+fn mark(dir: &Path, profile: &str, made_from: Option<&str>) -> Result<(), BuiltError> {
     assert!(!profile.is_empty() && !profile.contains(char::is_whitespace), "a profile is one word");
-    let line = format!("{profile} {}\n", wasm_sha256(dir)?);
+    assert!(made_from.is_none_or(is_commit), "a build is made from a commit, named in full, or from none");
+    let line = format!("{profile} {} {}\n", wasm_sha256(dir)?, made_from.unwrap_or(NO_COMMIT));
     fs::write(dir.join(MARK), line).map_err(|source| BuiltError::Io { what: format!("write {}", dir.join(MARK).display()), source })
 }
 
-/// The profile of the finished build in `dir`, its Wasm the one it marked.
-pub fn profile(dir: &Path) -> Result<String, BuiltError> {
+/// The finished build in `dir`, as its mark names it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Mark {
+    pub profile: String,
+    /// Its Wasm's SHA-256, which `dir` holds still.
+    pub wasm_sha256: String,
+    /// The commit it was made from; `None` when its tree had changes.
+    pub made_from: Option<String>,
+}
+
+/// The finished build in `dir`, its Wasm the one it marked.
+pub fn mark_of(dir: &Path) -> Result<Mark, BuiltError> {
     let file = dir.join(MARK);
     let text = match read_bounded(&file, MARK_MAX_BYTES) {
         Err(BuiltError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => return Err(BuiltError::Unmarked { dir: dir.to_path_buf() }),
@@ -176,25 +205,37 @@ pub fn profile(dir: &Path) -> Result<String, BuiltError> {
     };
     let text = String::from_utf8(text).map_err(|_| BuiltError::Malformed { file: file.clone() })?;
     let mut words = text.split_whitespace();
-    let (Some(profile), Some(marked), None) = (words.next(), words.next(), words.next()) else {
+    let (Some(profile), Some(marked), Some(made_from), None) = (words.next(), words.next(), words.next(), words.next()) else {
         return Err(BuiltError::Malformed { file });
     };
-    if marked.len() != 64 || !marked.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if marked.len() != 64 || !marked.bytes().all(|b| b.is_ascii_hexdigit()) || !(made_from == NO_COMMIT || is_commit(made_from)) {
         return Err(BuiltError::Malformed { file });
     }
     let actual = wasm_sha256(dir)?;
     if actual != marked {
         return Err(BuiltError::Moved { dir: dir.to_path_buf(), marked: marked.into(), actual });
     }
-    Ok(profile.to_string())
+    Ok(Mark { profile: profile.to_string(), wasm_sha256: actual, made_from: (made_from != NO_COMMIT).then(|| made_from.to_string()) })
 }
 
 /// That `dir` holds the release's finished build: what a deploy uploads
 /// and the e2e stages, never `cargo xtask dev`'s.
-pub fn release(dir: &Path) -> Result<(), BuiltError> {
-    match profile(dir)? {
-        p if p == RELEASE => Ok(()),
-        profile => Err(BuiltError::NotRelease { dir: dir.to_path_buf(), profile }),
+pub fn release(dir: &Path) -> Result<Mark, BuiltError> {
+    let mark = mark_of(dir)?;
+    match mark.profile == RELEASE {
+        true => Ok(mark),
+        false => Err(BuiltError::NotRelease { dir: dir.to_path_buf(), profile: mark.profile }),
+    }
+}
+
+/// That `dir` holds the release's finished build made from `commit`, and
+/// no other: what a deploy that builds nothing ships (CI's deploy, of the
+/// build its e2e ran).
+pub fn release_from(dir: &Path, commit: &str) -> Result<Mark, BuiltError> {
+    let mark = release(dir)?;
+    match mark.made_from.as_deref() == Some(commit) {
+        true => Ok(mark),
+        false => Err(BuiltError::OtherCommit { dir: dir.to_path_buf(), made_from: mark.made_from, wanted: commit.to_string() }),
     }
 }
 
@@ -219,7 +260,7 @@ mod tests {
         let dir = scratch("release");
         fs::write(dir.join(WASM), b"\0asm release").unwrap();
         assert!(matches!(release(&dir), Err(BuiltError::Unmarked { .. })));
-        mark(&dir, RELEASE).unwrap();
+        mark(&dir, RELEASE, Some(&"a".repeat(40))).unwrap();
         release(&dir).unwrap();
         release(&dir).unwrap();
 
@@ -228,8 +269,8 @@ mod tests {
         assert!(matches!(moved, BuiltError::Moved { .. }), "{moved}");
         assert!(moved.to_string().contains("cargo xtask build"), "{moved}");
 
-        mark(&dir, "devstack").unwrap();
-        assert_eq!(profile(&dir).unwrap(), "devstack");
+        mark(&dir, "devstack", None).unwrap();
+        assert_eq!(mark_of(&dir).unwrap().profile, "devstack");
         let dev = release(&dir).unwrap_err();
         assert!(matches!(&dev, BuiltError::NotRelease { profile, .. } if profile == "devstack"), "{dev}");
         assert!(dev.to_string().contains("not the release's"), "{dev}");
@@ -238,12 +279,64 @@ mod tests {
         clear(&dir).unwrap();
         assert!(matches!(release(&dir), Err(BuiltError::Unmarked { .. })));
 
-        for bad in ["", "release", "release abc", &format!("release {} extra", "a".repeat(64)), &format!("release {}", "g".repeat(64))] {
+        let sha = "a".repeat(64);
+        for bad in [
+            "",
+            "release",
+            "release abc -",
+            &format!("release {sha}"),
+            &format!("release {sha} - extra"),
+            &format!("release {} -", "g".repeat(64)),
+            &format!("release {sha} {}", "a".repeat(12)),
+            &format!("release {sha} {}", "g".repeat(40)),
+        ] {
             fs::write(dir.join(MARK), bad).unwrap();
             assert!(matches!(release(&dir), Err(BuiltError::Malformed { .. })), "{bad:?}");
         }
         fs::write(dir.join(MARK), "x".repeat(MARK_MAX_BYTES as usize + 1)).unwrap();
         assert!(matches!(release(&dir), Err(BuiltError::TooLarge { .. })));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Goal: a deploy that builds nothing (CI's, of the build its e2e ran)
+    /// ships its own commit's build, never another's. Valid: the release's
+    /// build of this commit, named in full, as SHA-1 or SHA-256, checked
+    /// again unchanged (a replay). Invalid: another commit's, a build of
+    /// a tree with changes (no commit), this commit's under dev's profile,
+    /// and a build of it that another overwrote (unmarked). Restart: a
+    /// rebuild of the same commit passes again.
+    #[test]
+    fn a_build_that_ships_unbuilt_is_its_own_commits() {
+        let dir = scratch("commit");
+        let (this, other, sha256) = ("c".repeat(40), "d".repeat(40), "e".repeat(64));
+        fs::write(dir.join(WASM), b"\0asm release").unwrap();
+        mark(&dir, RELEASE, Some(&this)).unwrap();
+        let shipped = release_from(&dir, &this).unwrap();
+        assert_eq!(shipped, release_from(&dir, &this).unwrap());
+        assert_eq!(shipped.made_from.as_deref(), Some(this.as_str()));
+        assert_eq!(shipped.wasm_sha256, wasm_sha256(&dir).unwrap());
+        mark(&dir, RELEASE, Some(&sha256)).unwrap();
+        release_from(&dir, &sha256).unwrap();
+
+        mark(&dir, RELEASE, Some(&other)).unwrap();
+        release(&dir).unwrap();
+        let wrong = release_from(&dir, &this).unwrap_err();
+        assert!(matches!(&wrong, BuiltError::OtherCommit { made_from: Some(m), wanted, .. } if *m == other && *wanted == this), "{wrong}");
+        assert!(wrong.to_string().contains(&format!("of {other}, not of {this}")), "{wrong}");
+
+        mark(&dir, RELEASE, None).unwrap();
+        assert_eq!(fs::read_to_string(dir.join(MARK)).unwrap().split_whitespace().nth(2), Some(NO_COMMIT));
+        let changed = release_from(&dir, &this).unwrap_err();
+        assert!(matches!(&changed, BuiltError::OtherCommit { made_from: None, .. }), "{changed}");
+        assert!(changed.to_string().contains("no commit (its tree had changes)"), "{changed}");
+
+        mark(&dir, "devstack", Some(&this)).unwrap();
+        assert!(matches!(release_from(&dir, &this), Err(BuiltError::NotRelease { .. })));
+        clear(&dir).unwrap();
+        assert!(matches!(release_from(&dir, &this), Err(BuiltError::Unmarked { .. })));
+
+        mark(&dir, RELEASE, Some(&this)).unwrap();
+        release_from(&dir, &this).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 }
