@@ -236,6 +236,46 @@ jq '.manifest | {layout, zip_bytes, files, left_more, left: (.left // [] | group
 - **Another error:** wait a minute and run it again, up to five times.
   Still failing: tell your owner it's paused, as above, and stop.
 
+**Asked again after your upgrade finished.** Finite's team may start
+your upgrade again after it finished, to bring the files your owner and
+the old agent sent each other in their chats, which the first time
+couldn't. It's that when an earlier import's `progress.md` (in a
+`~/home-import-<n>/` folder step 0 set aside) names a stage of this same
+old agent and says it sent `done`. This lists the earlier imports of it:
+
+```sh
+stage="<the stage>" && old="${stage%%.*}" && grep -lE -- "(^|[^A-Za-z0-9_-])${old}\.p[0-9]" "$HOME"/home-import-*/progress.md 2>/dev/null
+```
+
+Everything else came over the first time and stays as it is. Do only
+this, writing each step in `progress.md` as you finish it, and skip the
+rest of this skill.
+
+**First, bring the chats again, with their files.** It replaces each
+chat the first time brought with the same chat and its files, and adds
+nothing twice. Run it in the background without `notify`, and wait for it
+as step 2 says:
+
+```sh
+stage="<the stage>" && fragment session import "stage:$stage" --layout "${HERMES_SKILL_DIR}/profiles/finite-computer.layout.json" --json > "$HOME/home-import/chats.json"
+```
+
+**Then check every file came:**
+
+```sh
+jq -e '.files | . != null and .kept == .store' "$HOME/home-import/chats.json" && jq '.files' "$HOME/home-import/chats.json"
+```
+
+- **It says `true`:** write `report.md`, two sentences for your owner:
+  the files from your old chats are back in History, beside the chats
+  they came in (`beside_chats`), and the rest in "Files from your old
+  agent" (`in_folder`). Send `done` (ok), as below, then tell your owner
+  the same in plain words.
+- **Anything else:** some files didn't come. End with `ok: false`, as
+  below, its `why` `chat files: <kept> of <store> kept`, and tell your
+  owner only that some of their old chats' files are still on their way,
+  and Finite's team will finish it. Ask them to do nothing.
+
 The layout is the manifest's `layout`, its file
 `${HERMES_SKILL_DIR}/profiles/<layout>.layout.json`. The manifest's `left`
 is what the old platform kept back, by kind (each file is listed in

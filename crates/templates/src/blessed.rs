@@ -601,6 +601,44 @@ mod tests {
         std::fs::remove_dir_all(&home).unwrap();
     }
 
+    /// Goal (FIN-789): staff's second stage of a finished upgrade is told
+    /// apart from a new one, and its done is ok only when every chat file
+    /// the stage held was kept. Method: the skill's own blocks, as its agent
+    /// runs them. Valid: an earlier import of the same old agent is found.
+    /// Invalid: another old agent's (a prefix of this one's id) is not; an
+    /// import that kept fewer than the stage held, or a CLI that counts no
+    /// files, is not ok. Replay: the same check again answers the same.
+    #[test]
+    fn the_import_skill_tells_a_finished_upgrade_asked_again() {
+        let home = std::env::temp_dir().join(format!("import-skill-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(&home).unwrap();
+        let put = |path: &str, text: &str| {
+            let p = home.join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        };
+        let earlier = import_block("${old}\\.p").replace("<the stage>", "u_ab12.p1.2");
+        assert!(!run_in(&home, &earlier), "no earlier import: a new upgrade");
+        put("home-import-1/progress.md", "stage u_ab1.p1.1; sent done (ok)\nstage xu_ab12.p1.1");
+        assert!(!run_in(&home, &earlier), "another old agent's, whose id holds this one's");
+        put("home-import-2/progress.md", "stage u_ab12.p1.1\n- sent done (ok), report written");
+        assert!(run_in(&home, &earlier), "this old agent's, finished");
+        assert!(run_in(&home, &earlier), "replay");
+
+        let check = import_block(".kept == .store");
+        for (answer, ok) in [
+            (r#"{"files":{"store":3,"kept":3,"beside_chats":2,"in_folder":1}}"#, true),
+            (r#"{"files":{"store":0,"kept":0}}"#, true),
+            (r#"{"files":{"store":3,"kept":2,"left":1}}"#, false),
+            (r#"{"added":4}"#, false),
+        ] {
+            put("home-import/chats.json", answer);
+            assert_eq!(run_in(&home, &check), ok, "{answer}");
+        }
+        std::fs::remove_dir_all(&home).unwrap();
+    }
+
     /// Goal: a big move never tells the agent to reply to its owner mid-turn
     /// before `fragment home files --store` runs (FIN-701). A reply ends the
     /// agent's turn in Hermes, so steps 3 to 8 never run and nothing wakes it.
