@@ -3869,7 +3869,8 @@ impl ComputerCell {
     /// {on}` is its owner's plan changing (the plan itself does not reach a
     /// computer yet); `expire-sign-ins` puts every own-key sign-in under way
     /// past its time (its owner's Vault's, and any begun here before the
-    /// move); `legacy-grants {agent, row?}` makes an agent's row from
+    /// move); `vault-wipe-as-before` wipes its owner's Vault as a release
+    /// from before asks did, leaving its asks; `legacy-grants {agent, row?}` makes an agent's row from
     /// before the grants' move owed, as step 6 keeps one its fragment had not
     /// taken (`fragment_core::grants::Owed`), then reads what is owed;
     /// `legacy-own-key {provider, key?}` and `legacy-sign-in {provider}`
@@ -4027,6 +4028,12 @@ impl ComputerCell {
                 let here = self.rows("SELECT COUNT(*) AS n FROM own_signins", vec![])?.first().and_then(|r| r["n"].as_u64()).unwrap_or(0);
                 let vault = crate::vault::expire_sign_ins(&self.env, &self.must(MetaKey::Owner)?).await?;
                 Ok(json!({ "computer": id, "expiredSignIns": here + vault }))
+            }
+            "vault-wipe-as-before" => {
+                // its owner's Vault wiped as a release from before asks
+                // wipes it (a rollback's): the tables alone, the asks left
+                let left = crate::vault::wipe_as_before(&self.env, &self.must(MetaKey::Owner)?).await?;
+                Ok(json!({ "computer": id, "asksLeft": left }))
             }
             "legacy-own-key" | "legacy-sign-in" => {
                 // as a release before the move kept them (a computer from
