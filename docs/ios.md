@@ -130,7 +130,13 @@ reports main-frame HTTP errors, and supports swipe dismissal; each opening is a
 new redemption. It holds that fragment's pages alone (`WebLinks`): a link, a new
 window or a script's navigation to another address leaves it, a fragment of the
 person's opening in the app as a chat's link opens one (its own redemption) and
-anything else in the system's browser; the platform's own page, where a page whose
+any other web address in the system's browser. Another scheme (`mailto:`, `tel:`,
+`sms:`, an app's own links) goes to its app only once the person says so: "Open in
+your phone app?", naming the app (`WebLinks.opener`; theirs where they choose a
+default) and showing the address, tapped or not, as WebKit reports a script's click
+as a tap. One question shows at a time, and one that can't show, or goes unanswered,
+opens nothing.
+The platform's own page, where a page whose
 sign-in ended is sent, is said so, and Try again asks for a new redemption.
 Reload reloads the page it is at, never the spent redemption. Share gives that
 page's address alone: its origin and path, with no query, hash, user, password or

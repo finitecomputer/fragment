@@ -668,6 +668,50 @@ final class DevStackUITests: XCTestCase {
         }
     }
 
+    /// A page's link to another app opens it only once its person says so,
+    /// in the app's own question naming the app and the address: a tapped
+    /// link asks, and so does a page's script clicking its own link with no
+    /// tap (WebKit reports that click as a tap). Cancel opens nothing; Open
+    /// hands it to its app, here Messages, which the simulator has.
+    func testAnAppsPageAsksBeforeOpeningAnotherApp() async throws {
+        let platform = try await DevPlatform.start()
+        let shop = try await platform.app(template: "blank", title: "Corner shop", page: Self.shopPage)
+        let pushy = try await platform.app(template: "blank", title: "Pushy shop", page: Self.pushyPage)
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-test", "--pair-server", platform.base.absoluteString]
+        app.launch()
+        try await pair(app, platform)
+
+        open(app, shop)
+        let link = app.webViews.links["Text the shop"]
+        XCTAssertTrue(link.waitForExistence(timeout: 20), "the shop's page loads")
+        link.tap()
+        let asked = app.alerts["Open in your messaging app?"]
+        XCTAssertTrue(asked.waitForExistence(timeout: 5), "a tapped sms: link asks first")
+        XCTAssertTrue(asked.staticTexts["sms:+15555550100"].exists, "showing where it goes")
+        screenshot(app, "Open in your messaging app, tapped")
+        asked.buttons["Cancel"].tap()
+        XCTAssertTrue(asked.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(link.exists, "Cancel stays on the page")
+        link.tap()
+        XCTAssertTrue(asked.waitForExistence(timeout: 5))
+        asked.buttons["Open"].tap()
+        let messages = XCUIApplication(bundleIdentifier: "com.apple.MobileSMS")
+        XCTAssertTrue(messages.wait(for: .runningForeground, timeout: 15), "Open hands it to Messages")
+        app.activate()
+        close(app, "Corner shop", shop)
+
+        // no tap: the page's own script clicks its link as it loads
+        open(app, pushy)
+        let pushed = app.alerts["Open in your phone app?"]
+        XCTAssertTrue(pushed.waitForExistence(timeout: 20), "a script's click is asked, as a tap is")
+        XCTAssertTrue(pushed.staticTexts["tel:+15555550123"].exists)
+        screenshot(app, "Open in your phone app, a script's click")
+        pushed.buttons["Cancel"].tap()
+        XCTAssertTrue(pushed.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.webViews.staticTexts["Pushy shop"].exists, "Cancel stays on the page")
+    }
+
     /// Connect, its code approved at `/cli` by the person, then Home.
     private func pair(_ app: XCUIApplication, _ platform: DevPlatform) async throws {
         let connect = app.buttons["pairAccount"].firstMatch
@@ -701,6 +745,22 @@ final class DevStackUITests: XCTestCase {
         XCTAssertTrue(app.buttons["app-\(name)"].waitForExistence(timeout: 10), "it closed")
         XCTAssertTrue(app.webViews.firstMatch.waitForNonExistence(timeout: 10))
     }
+
+    /// A page with a link to text a phone number.
+    static let shopPage = """
+    <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Corner shop</title>
+    <style>body{font:17px -apple-system,system-ui,sans-serif;margin:24px}a{display:inline-block;padding:12px 0}</style></head><body>
+    <h1>Corner shop</h1><p>Open till late.</p><p><a href="sms:+15555550100">Text the shop</a></p>
+    </body></html>
+    """
+    /// A page whose script clicks its own call link a moment after it loads, no tap at all.
+    static let pushyPage = """
+    <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pushy shop</title>
+    <style>body{font:17px -apple-system,system-ui,sans-serif;margin:24px}</style></head><body>
+    <h1>Pushy shop</h1><p><a id="call" href="tel:+15555550123">Call us</a></p>
+    <script>setTimeout(() => document.getElementById("call").click(), 1500)</script>
+    </body></html>
+    """
 
     /// A page that keeps its notes in localStorage, as many agents' apps do.
     static let notesPage = """
