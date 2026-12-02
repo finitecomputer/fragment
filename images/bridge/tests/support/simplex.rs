@@ -63,10 +63,15 @@ impl Lab {
         let context = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/simplex");
         // built unless it is here already and the run says it built its
         // images (CI's Docker lane builds the two computer images ahead,
-        // never this one: a fresh runner has none)
+        // never this one: a fresh runner has none); once a run, since a
+        // docker-container builder's `--load` sends the whole image to
+        // Docker on every build, cached or not
+        static BUILT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
         let have = docker(&["image", "inspect", "--format", "{{.Id}}", LAB_IMAGE]).is_ok();
         if !have || std::env::var("FRAGMENT_DOCKER_SKIP_BUILD").is_err() {
-            docker(&["build", "--platform", "linux/amd64", "-q", "-f", &context.join("lab.Dockerfile").to_string_lossy(), "-t", LAB_IMAGE, &context.to_string_lossy()]).expect("the lab's image builds");
+            BUILT.get_or_init(|| {
+                docker(&["build", "--load", "--platform", "linux/amd64", "-q", "-f", &context.join("lab.Dockerfile").to_string_lossy(), "-t", LAB_IMAGE, &context.to_string_lossy()]).expect("the lab's image builds");
+            });
         }
         let prefix = format!("sxlab-{name}-{}", std::process::id());
         let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(&prefix);
@@ -123,7 +128,7 @@ impl Lab {
     pub async fn start_old(&mut self, name: &str) -> Api {
         let context = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/simplex");
         if docker(&["image", "inspect", "--format", "{{.Id}}", OLD_IMAGE]).is_err() || std::env::var("FRAGMENT_DOCKER_SKIP_BUILD").is_err() {
-            docker(&["build", "--platform", "linux/amd64", "-q", "-f", &context.join("old.Dockerfile").to_string_lossy(), "-t", OLD_IMAGE, &context.to_string_lossy()]).expect("the old core's image builds");
+            docker(&["build", "--load", "--platform", "linux/amd64", "-q", "-f", &context.join("old.Dockerfile").to_string_lossy(), "-t", OLD_IMAGE, &context.to_string_lossy()]).expect("the old core's image builds");
         }
         let data = self.db_dir(name);
         for sub in ["files", "tmp"] {
