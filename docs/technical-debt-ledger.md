@@ -3,7 +3,9 @@
 Shortcuts are allowed only through this ledger (engineering style §1).
 Each entry says what the shortcut is, where and why, its risk, and the
 condition that deletes it. An entry without a delete condition is
-unfinished design, not debt.
+unfinished design, not debt. Code kept for older releases, moves or
+rollbacks also names the date by which it goes (AGENTS.md, "Rules and
+approvals").
 
 ## A deleted fragment's owner-named repo stays at code.storage
 
