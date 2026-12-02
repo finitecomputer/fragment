@@ -989,10 +989,14 @@ const SETTINGS_UNAPPLIED: &str = "The Worker version was deployed, but Wrangler 
 
 /// Wrangler's (4.145), when it uploaded a Worker it had just made and then
 /// read it back (`GET …/workers/workers/<name>`, for its triggers) before
-/// Cloudflare's API answered for it: a 404 for the Worker it made. Seen
+/// Cloudflare's API answered for it: a 404 (`[code: 10007]`) for the
+/// Worker it made. Seen
 /// 2026-12-01 on the cleaner's first deploy to a branch copy (the admin's
 /// first on preview, 2026-11-21, was read back in time). The upload
-/// landed, so the same deploy run again finishes it (`deploy_whole`).
+/// landed, so the same deploy run again finishes it (`deploy_whole`): a
+/// second version of the same Worker, the same script and config, which
+/// for one that binds no object changes nothing but the version's id (the
+/// cell's own rollout runs its deploy again the same way).
 const NEW_WORKER_UNSEEN: &str = "This Worker does not exist on your account.";
 
 /// Tries of a Worker's whole `wrangler deploy` (`deploy_whole`): again
@@ -1005,7 +1009,8 @@ const WHOLE_TRIES: u32 = 3;
 fn new_worker_unseen(output: &str, name: &str) -> bool {
     let plain = without_ansi(output);
     let uploaded = format!("Uploaded {name} (");
-    plain.lines().any(|l| l.trim_start().starts_with(&uploaded)) && plain.contains(NEW_WORKER_UNSEEN)
+    let read_back = format!("/workers/workers/{name})");
+    plain.lines().any(|l| l.trim_start().starts_with(&uploaded)) && plain.contains(&read_back) && plain.contains(NEW_WORKER_UNSEEN) && plain.contains("[code: 10007]")
 }
 
 /// A Worker's whole `wrangler deploy` on `config`, one that binds no object
@@ -2086,6 +2091,8 @@ mod tests {
         assert!(!new_worker_unseen(&raced.replace("Uploaded fragment-cleanpr2--cleaner (1.49 sec)\n", ""), "fragment-cleanpr2--cleaner"), "nothing uploaded");
         let refused = "Uploaded fragment-cleanpr2--cleaner (1.49 sec)\n✘ [ERROR] A request to the Cloudflare API failed.\n  Authentication error [code: 10000]\n";
         assert!(!new_worker_unseen(refused, "fragment-cleanpr2--cleaner"), "any other error");
+        let elsewhere = raced.replace("/workers/workers/fragment-cleanpr2--cleaner)", "/workers/scripts/fragment-cleanpr2--cleaner/settings)");
+        assert!(!new_worker_unseen(&elsewhere, "fragment-cleanpr2--cleaner"), "a 404 from another of its reads");
     }
 
     /// A try's output is passed through whole, and only its end is kept
