@@ -131,7 +131,12 @@ pub fn cell_as(profile: Profile) -> Result<()> {
 /// made from, and a deploy that builds nothing ships (deploy.rs,
 /// `--no-build`). None otherwise, or outside a git checkout.
 pub fn checkout_commit() -> Option<String> {
-    let git = |args: &[&str]| Command::new("git").args(args).current_dir(devstack::repo_root()).stderr(Stdio::null()).output().ok().filter(|o| o.status.success()).map(|o| o.stdout);
+    checkout_commit_at(&devstack::repo_root())
+}
+
+/// `checkout_commit` of the checkout at `root`.
+pub fn checkout_commit_at(root: &Path) -> Option<String> {
+    let git = |args: &[&str]| Command::new("git").args(args).current_dir(root).stderr(Stdio::null()).output().ok().filter(|o| o.status.success()).map(|o| o.stdout);
     let head = String::from_utf8(git(&["rev-parse", "--verify", "HEAD"])?).ok()?.trim().to_string();
     git(&["status", "--porcelain"])?.is_empty().then_some(head)
 }

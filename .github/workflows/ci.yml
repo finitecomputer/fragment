@@ -228,10 +228,12 @@ jobs:
       # mode. Kept as long as GitHub lets a run's failed jobs be run again
       # (30 days): a shard run again reuses this job's artifact, not a
       # build, and production's deploy ships master's (`proven`). First the
-      # cell's mark: its profile, its Wasm's SHA-256 and the commit it was
-      # made from (devstack's built.rs), as the deploy prints them
+      # cell's mark: its profile, the SHA-256 of the list of its every file
+      # (built-files) and the commit it was made from (devstack's built.rs),
+      # as the deploy prints them, and the two Workers' Wasm in that list
       - run: |
           cat cell/build/built
+          grep -E "  (admin/)?index_bg\.wasm$" cell/build/built-files
           mkdir -p "$RUNNER_TEMP/pack/target/debug"
           strip --strip-debug -o "$RUNNER_TEMP/pack/target/debug/xtask" target/debug/xtask
           tar --zstd -cf "$RUNNER_TEMP/e2e-build.tar.zst" -C "$RUNNER_TEMP/pack" target/debug/xtask -C "$GITHUB_WORKSPACE" target/release/fragment target/release/fragment-e2e cell/build
