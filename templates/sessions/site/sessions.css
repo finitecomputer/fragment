@@ -19,3 +19,5 @@ details.kind > summary { cursor: pointer; color: var(--text-secondary); font-siz
 .msg .archive-file { display: block; margin-top: 6px; }
 .msg img.archive-file { max-width: min(360px, 100%); border-radius: 10px; }
 .msg.user img.archive-file { margin-left: auto; }
+.msg .archive-left { color: var(--text-tertiary); font-size: 13px; }
+.msg.user .archive-left { text-align: right; }

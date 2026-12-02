@@ -16,6 +16,7 @@
 //! made or anything written.
 
 mod chats;
+mod files;
 mod hermes;
 mod search;
 
@@ -46,7 +47,8 @@ pub enum SessionCmd {
     Import {
         path: PathBuf,
         /// Only conversations of these kinds: chat, cron (a scheduled
-        /// job's runs), subagent (side tasks). All of them unless named
+        /// job's runs), subagent (side tasks), files (a home's chat files
+        /// no conversation names). All of them unless named
         #[arg(long = "kind", value_name = "KIND")]
         kinds: Vec<String>,
         /// Where the agent's home keeps its Hermes home, when PATH is a
@@ -88,6 +90,12 @@ pub struct Imported {
     pub holds: BTreeMap<String, usize>,
     /// What it did to the archive's search (search.rs).
     pub search: search::Searched,
+    /// Where the files of the home's chats went (files.rs), read from a
+    /// home: each of the chat client's files kept beside the chat that
+    /// names it or in the folder, or said and left; counted, so the import
+    /// is checked against the old disk.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<files::Counted>,
 }
 
 #[derive(Debug, Serialize)]
@@ -241,7 +249,7 @@ fn clear_stale_spools(tmp: &Path) {
 /// `fragment session import`.
 pub fn run(c: &Client, sub: SessionCmd) -> Result<Imported> {
     let SessionCmd::Import { path, kinds, layout } = sub;
-    let kinds: BTreeSet<Kind> = kinds.iter().map(|k| Kind::known(k).ok_or_else(|| usage(format!("--kind is chat, cron or subagent, not {k:?}")))).collect::<Result<_>>()?;
+    let kinds: BTreeSet<Kind> = kinds.iter().map(|k| Kind::known(k).ok_or_else(|| usage(format!("--kind is chat, cron, subagent or files, not {k:?}")))).collect::<Result<_>>()?;
     if let Some(mode) = c.agent() {
         if mode.acting_for.is_none() {
             return Err(usage(format!("a session archive is a person's: {} imports into its owner's, acting for them (FRAGMENT_FOR)", mode.agent)));
@@ -256,7 +264,7 @@ pub fn run(c: &Client, sub: SessionCmd) -> Result<Imported> {
     // on a platform computer (as its agent), its own Hermes home's
     // databases are its chats here already; a person's own Hermes is theirs
     let own = c.agent().and(std::env::var_os("HERMES_HOME")).filter(|h| !h.is_empty()).map(PathBuf::from);
-    let problems = read(source(Some(c), &path, layout.as_deref())?, &mut spool, upload_max, own.as_deref())?;
+    let (problems, files) = read(source(Some(c), &path, layout.as_deref())?, &mut spool, upload_max, own.as_deref())?;
     let (archive, made) = archive(c, &list)?;
     let written = write(c, &archive, &spool)?;
     let mut holds: BTreeMap<String, usize> = Kind::KNOWN.iter().map(|k| (k.as_str().to_string(), 0)).collect();
@@ -265,19 +273,20 @@ pub fn run(c: &Client, sub: SessionCmd) -> Result<Imported> {
     }
     let search = search::sync(c, &archive, &spool);
     let refused = std::mem::take(&mut spool.refused);
-    Ok(Imported { archive, made, added: written.added, updated: written.updated, unchanged: written.unchanged, refused, problems, holds, search })
+    Ok(Imported { archive, made, added: written.added, updated: written.updated, unchanged: written.unchanged, refused, problems, holds, search, files })
 }
 
 /// What `source` names, read into `spool`; what could not be read at all,
-/// each in a sentence. `own`: this platform computer's Hermes home, whose
-/// databases are refused.
-fn read(source: Source, spool: &mut Spool, upload_max: u64, own: Option<&Path>) -> Result<Vec<String>> {
+/// each in a sentence; and, from a home, where its chats' files went.
+/// `own`: this platform computer's Hermes home, whose databases are
+/// refused.
+fn read(source: Source, spool: &mut Spool, upload_max: u64, own: Option<&Path>) -> Result<(Vec<String>, Option<files::Counted>)> {
     Ok(match source {
-        Source::Export(root) => chats::read(&root, spool, upload_max)?,
+        Source::Export(root) => (chats::read(&root, spool, upload_max)?, None),
         Source::Hermes(db) => {
             // a conversation it cannot read whole is refused, in the spool
-            hermes::read(&db, spool, own)?;
-            Vec::new()
+            hermes::read(&db, spool, own, None)?;
+            (Vec::new(), None)
         }
         Source::Home(home, db) => {
             // a zip's database is copied out with what SQLite reads beside
@@ -292,8 +301,9 @@ fn read(source: Source, spool: &mut Spool, upload_max: u64, own: Option<&Path>) 
             if let Some(home) = own {
                 hermes::refuse_shared(&local, home)?;
             }
-            hermes::read(&local, spool, own)?;
-            Vec::new()
+            let mut files = files::HomeFiles::new(&home, &db, upload_max);
+            hermes::read(&local, spool, own, Some(&mut files))?;
+            (Vec::new(), Some(files.counted))
         }
     })
 }
@@ -564,13 +574,26 @@ pub fn print(r: &Imported) {
     // kinds a newer CLI filed, kept as they are: named, not counted as these
     let others: Vec<String> = r.holds.iter().filter(|(k, n)| Kind::known(k).is_none() && **n > 0).map(|(k, n)| format!("{n} {k}")).collect();
     let others = if others.is_empty() { String::new() } else { format!(", and {} (kept as a newer CLI filed them)", others.join(", ")) };
+    let folders = r.holds.get("files").copied().unwrap_or(0);
+    let folders = if folders > 0 { format!(", {}", noun(folders, "folder of files", "folders of files")) } else { String::new() };
     println!(
-        "It holds {}: {}, {}, {}{others}.",
+        "It holds {}: {}, {}, {}{folders}{others}.",
         noun(holds, "conversation", "conversations"),
         noun(r.holds["chat"], "chat", "chats"),
         noun(r.holds["cron"], "scheduled run", "scheduled runs"),
         noun(r.holds["subagent"], "side task", "side tasks")
     );
+    if let Some(f) = &r.files {
+        if f.store + f.own_copies + f.not_moved > 0 {
+            println!(
+                "Files from its chats: {} of the old chat files kept ({} beside their chats, {} in \"{}\"), {} too large or empty to keep (they stay with the old home's files), {} in conversations not imported; {} of the agent's own files kept beside the chats that sent them; {} named that didn't come over.",
+                f.kept, f.beside_chats, f.in_folder, files::FOLDER_TITLE, f.left, f.not_imported, f.own_copies, f.not_moved
+            );
+        }
+        if f.unread > 0 {
+            println!("  {} of the old chat files left unread: their names say they may hold a password or key.", f.unread);
+        }
+    }
     match &r.search {
         search::Searched::Skipped { why } => println!("Search: skipped ({why}); the next import puts it right."),
         search::Searched::Written { written, unchanged, unresolved, left_out, refused, refused_count } => {
@@ -862,6 +885,146 @@ mod tests {
         write(&c, NAME, &again).unwrap();
         assert_eq!(mock.requests(NAME, "POST commit-pack") - packs, 2, "a conversation and its index, and no file again");
         assert_eq!(mock.paths(NAME, "main").iter().filter(|p| p.starts_with("media/")).count(), 1);
+    }
+
+    /// A home as a move stages one (layout `finite-computer`), whose chats
+    /// name their files: a person's PDF (Hermes' note names its store
+    /// path); a report the agent sent twice, in two chats a month apart,
+    /// whose workspace copy changed since (each chat's sent bytes are the
+    /// store copy saved nearest its reply); a chart the store has no copy
+    /// of (the workspace's); a sheet that never came over; a voice note no
+    /// chat names; and a key no import reads.
+    fn a_moved_home() -> (TempDir, [Vec<u8>; 5]) {
+        use std::time::{Duration, UNIX_EPOCH};
+        let dir = tempdir();
+        let t = 1_790_000_000i64;
+        let [pdf, sent, sent_before, chart, voice] = [&b"%PDF q3"[..], b"report as sent", b"report a month before", b"\x89PNG chart", b"OggS voice"].map(<[u8]>::to_vec);
+        let sum = |b: &[u8]| blob::sha256_hex(b);
+        let put = |path: &str, bytes: &[u8], at: i64| {
+            let p = dir.join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, bytes).unwrap();
+            std::fs::File::options().write(true).open(&p).unwrap().set_modified(UNIX_EPOCH + Duration::from_secs(at as u64)).unwrap();
+        };
+        put(&format!("agent/attachments/{}/Q3_report.pdf", sum(&pdf)), &pdf, t);
+        put(&format!("agent/attachments/{}/report.docx", sum(&sent)), &sent, t + 65);
+        put(&format!("agent/attachments/{}/report.docx", sum(&sent_before)), &sent_before, t - 30 * 86_400 + 12);
+        put(&format!("agent/attachments/{}/voice.ogg", sum(&voice)), &voice, t + 600);
+        put(&format!("agent/attachments/{}/server.key", "cd".repeat(32)), b"-----BEGIN KEY", t);
+        put("workspace/out/report.docx", b"report edited since", t + 3_000);
+        put("workspace/plot.png", &chart, t + 100);
+        let pdf_at = format!("/data/agent/attachments/{}/Q3_report.pdf", sum(&pdf));
+        std::fs::create_dir_all(dir.join("agent/hermes-home")).unwrap();
+        hermes::tests::database(
+            &dir.join("agent/hermes-home/state.db"),
+            &format!(
+                r#"
+                INSERT INTO sessions VALUES ('c1','finitechat',NULL,NULL,'m',NULL,NULL,{t},NULL,NULL,'Q3',NULL,NULL);
+                INSERT INTO messages (session_id,role,content,timestamp) VALUES ('c1','user','[The user sent a document: ''Q3 report.pdf''. It is saved at: {pdf_at}. Its text is not inlined here.]
+
+what is in this?',{t});
+                INSERT INTO messages (session_id,role,content,timestamp) VALUES ('c1','assistant','Here you go.
+
+MEDIA:/data/workspace/out/report.docx',{t1});
+                INSERT INTO messages (session_id,role,content,timestamp) VALUES ('c1','assistant','And the chart: **MEDIA:/data/workspace/plot.png**',{t2});
+                INSERT INTO messages (session_id,role,content,timestamp) VALUES ('c1','assistant','MEDIA:/data/workspace/gone.xlsx',{t3});
+                INSERT INTO sessions VALUES ('c0','finitechat',NULL,NULL,'m',NULL,NULL,{t0},NULL,NULL,'Draft',NULL,NULL);
+                INSERT INTO messages (session_id,role,content,timestamp) VALUES ('c0','assistant','A first draft: `MEDIA:/data/workspace/example.png` is how I send one.
+MEDIA:/data/workspace/out/report.docx',{t0});
+                "#,
+                t1 = t + 60,
+                t2 = t + 90,
+                t3 = t + 120,
+                t0 = t - 30 * 86_400,
+            ),
+        );
+        (dir, [pdf, sent, sent_before, chart, voice])
+    }
+
+    fn import_home(dir: &Path) -> (Spool, files::Counted) {
+        let layout = "../templates/skills/skills/productivity/import-agent-home/profiles/finite-computer.layout.json";
+        let mut spool = Spool::new(BTreeSet::new()).unwrap();
+        let (problems, counted) = read(source(None, dir, Some(layout)).unwrap(), &mut spool, fragment_proto::limits::BLOB_MAX_BYTES, None).unwrap();
+        assert!(problems.is_empty() && spool.refused.is_empty(), "{problems:?}");
+        (spool, counted.expect("a home's files are counted"))
+    }
+
+    fn held_files(m: &Message) -> Vec<(String, String)> {
+        m.attachments.iter().map(|a| (a.name.clone(), a.sha256.clone())).collect()
+    }
+
+    /// Goal (FIN-789, FIN-790): each file a moved home's chats name comes
+    /// with the chat that names it, a sent file as the bytes it was sent
+    /// as; a tag for a file that never came over says so in place of its
+    /// path; the store's other files come in a folder of their own; and
+    /// the counts add up to the store's. Invalid: a tag in inline code is
+    /// an example (kept as text, fetched never); a key is never read.
+    #[test]
+    fn a_moved_homes_chat_files_come_with_their_chats() {
+        let (dir, [pdf, sent, sent_before, chart, voice]) = a_moved_home();
+        let (spool, counted) = import_home(&dir);
+        let all = hermes::tests::spooled(&spool);
+        let by = |id: &str| all.iter().find(|s| s.id == id).unwrap_or_else(|| panic!("{id} in {all:#?}"));
+        let sum = |b: &[u8]| blob::sha256_hex(b);
+
+        let q3 = by("c1");
+        assert_eq!(held_files(&q3.messages[0]), [("Q3_report.pdf".to_string(), sum(&pdf))], "the person's file, beside their words");
+        assert!(q3.messages[0].text.as_deref().unwrap().contains("It is saved at"), "their words as Hermes kept them");
+        assert_eq!((q3.messages[1].text.as_deref(), held_files(&q3.messages[1])), (Some("Here you go."), vec![("report.docx".to_string(), sum(&sent))]), "the report as it was sent then, its tag cut");
+        assert_eq!((q3.messages[2].text.as_deref(), held_files(&q3.messages[2])), (Some("And the chart:"), vec![("plot.png".to_string(), sum(&chart))]), "the agent's own copy, the store holding none");
+        assert_eq!((q3.messages[3].text.as_deref(), q3.messages[3].attachments.len()), (None, 0));
+        assert_eq!(q3.messages[3].files_left, [session::FileLeft { name: "gone.xlsx".into(), why: session::FileLeft::NOT_MOVED.into() }], "said, never its path");
+        assert!(q3.messages[3].said(), "a message of a file left is still said");
+
+        let draft = by("c0");
+        assert_eq!(held_files(&draft.messages[0]), [("report.docx".to_string(), sum(&sent_before))], "a month before, the copy sent then");
+        assert_eq!(draft.messages[0].text.as_deref(), Some("A first draft: `MEDIA:/data/workspace/example.png` is how I send one."), "an example in code stays as written");
+
+        let folder: Vec<&Session> = all.iter().filter(|s| s.kind == Kind::Files).collect();
+        assert_eq!(folder.len(), 1, "{all:#?}");
+        assert_eq!((folder[0].id.as_str(), folder[0].title.as_str()), ("files", files::FOLDER_TITLE));
+        assert_eq!(folder[0].messages.iter().flat_map(held_files).collect::<Vec<_>>(), [("voice.ogg".to_string(), sum(&voice))], "only the file no chat names, and never the key");
+
+        assert_eq!(
+            counted,
+            files::Counted { store: 4, unread: 1, kept: 4, beside_chats: 3, in_folder: 1, left: 0, not_imported: 0, own_copies: 1, not_moved: 1 },
+            "store = kept + left + not imported"
+        );
+        for b in [&pdf, &sent, &sent_before, &chart, &voice] {
+            assert!(spool.media.keys().any(|p| p.starts_with(&format!("media/{}.", sum(b)))), "spooled once: {}", sum(b));
+        }
+    }
+
+    /// Goal: a chat already archived without its files (Hermes' read 20)
+    /// is replaced by the read that holds them, which brings each file up
+    /// once; the same import again writes nothing.
+    #[test]
+    fn chats_archived_before_their_files_are_put_right() {
+        let (dir, _) = a_moved_home();
+        let (mock, c) = archive();
+        let before: Vec<Session> = {
+            let (spool, _) = import_home(&dir);
+            hermes::tests::spooled(&spool).into_iter().filter(|s| s.kind == Kind::Chat).map(|mut s| {
+                s.reader = 20;
+                for m in &mut s.messages {
+                    m.attachments.clear();
+                    m.files_left.clear();
+                }
+                s
+            }).collect()
+        };
+        assert_eq!(write(&c, NAME, &spooled(before)).unwrap().added, 2);
+        assert!(media_held(&mock).is_empty());
+        let (spool, _) = import_home(&dir);
+        let w = write(&c, NAME, &spool).unwrap();
+        assert_eq!((w.added, w.updated), (1, 2), "the folder added, both chats put right");
+        assert_eq!(media_held(&mock).len(), 5);
+        let q3: Session = serde_json::from_slice(&mock.file_at(NAME, "main", &session::session_path("hermes-c1")).unwrap()).unwrap();
+        assert_eq!(q3.reader, hermes::READER);
+        assert_eq!(q3.messages[1].attachments.len(), 1);
+        let (spool, _) = import_home(&dir);
+        let w = write(&c, NAME, &spool).unwrap();
+        assert_eq!((w.added, w.updated, w.unchanged), (0, 0, 3), "the same again writes nothing");
     }
 
     fn picture(n: u8) -> (session::Attachment, Vec<u8>) {

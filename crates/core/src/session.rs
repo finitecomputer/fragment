@@ -86,6 +86,10 @@ pub enum Kind {
     Cron,
     /// A side task the agent ran on its own (a delegate, a tool's run).
     Subagent,
+    /// The files an agent's home kept from its chats that no conversation
+    /// names (its chat client's store, FIN-789): one conversation of them
+    /// a home, a folder the archive's page shows apart.
+    Files,
     /// A kind this reader does not know, by its name: never one of the
     /// known kinds' (`parse` makes those the known kind).
     Other(String),
@@ -93,13 +97,14 @@ pub enum Kind {
 
 impl Kind {
     /// The kinds this reader files.
-    pub const KNOWN: [Kind; 3] = [Kind::Chat, Kind::Cron, Kind::Subagent];
+    pub const KNOWN: [Kind; 4] = [Kind::Chat, Kind::Cron, Kind::Subagent, Kind::Files];
 
     pub fn as_str(&self) -> &str {
         match self {
             Kind::Chat => "chat",
             Kind::Cron => "cron",
             Kind::Subagent => "subagent",
+            Kind::Files => "files",
             Kind::Other(name) => name,
         }
     }
@@ -188,6 +193,31 @@ impl Attachment {
     }
 }
 
+/// A file a message named whose bytes the archive does not keep: the name
+/// it went by (never its old path), and why (`FileLeft::NOT_MOVED`,
+/// `FileLeft::TOO_LARGE`, `FileLeft::EMPTY`; a later reader may say
+/// another).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileLeft {
+    pub name: String,
+    pub why: String,
+}
+
+impl FileLeft {
+    /// No copy of it came over.
+    pub const NOT_MOVED: &'static str = "not-moved";
+    /// Past what the archive keeps of one file, or of an import's files:
+    /// it stays with the rest of the old home's files.
+    pub const TOO_LARGE: &'static str = "too-large";
+    /// It holds nothing.
+    pub const EMPTY: &'static str = "empty";
+}
+
+/// The files one message says it left, at most.
+pub const FILES_LEFT_MAX: usize = 64;
+/// A reason's name, at most.
+const WHY_MAX_BYTES: usize = 32;
+
 /// One message of a conversation, in its order.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Message {
@@ -213,6 +243,10 @@ pub struct Message {
     /// The files it held, whose bytes the archive keeps.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<Attachment>,
+    /// The files it named whose bytes the archive does not keep: said, in
+    /// place of the path its origin wrote.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files_left: Vec<FileLeft>,
 }
 
 impl Message {
@@ -236,13 +270,19 @@ impl Message {
             a.name = bounded(&a.name);
             a.path = media_path(&a.sha256, &a.name);
         }
+        self.files_left.truncate(FILES_LEFT_MAX);
+        for f in &mut self.files_left {
+            f.name = bounded(&f.name);
+            f.why = f.why.chars().filter(|c| c.is_ascii_lowercase() || *c == '-').take(WHY_MAX_BYTES).collect();
+        }
+        self.files_left.retain(|f| !f.name.is_empty() && !f.why.is_empty());
         self
     }
 
     /// Whether a person wrote it or the agent said it to them: what a
     /// conversation's count and preview are made of.
     pub fn said(&self) -> bool {
-        let anything = self.text.as_deref().is_some_and(|t| !t.trim().is_empty()) || !self.attachments.is_empty();
+        let anything = self.text.as_deref().is_some_and(|t| !t.trim().is_empty()) || !self.attachments.is_empty() || !self.files_left.is_empty();
         matches!(self.role.as_str(), "user" | "assistant") && anything && !self.summary && self.tool_calls.is_empty()
     }
 }
@@ -675,6 +715,12 @@ pub fn iso(seconds: f64) -> Option<String> {
 /// An RFC 3339 time (as the old Finite's export wrote them: a fraction of
 /// any length, `Z` or an offset) as `iso` writes it, or `None`.
 pub fn normal_iso(text: &str) -> Option<String> {
+    seconds_of(text).and_then(iso)
+}
+
+/// An RFC 3339 time (as `normal_iso` reads one) in seconds since the epoch,
+/// or `None`.
+pub fn seconds_of(text: &str) -> Option<f64> {
     let b = text.as_bytes();
     let digits = |r: std::ops::Range<usize>| -> Option<i64> { b.get(r.clone()).filter(|d| d.iter().all(u8::is_ascii_digit)).map(|_| text[r].parse().unwrap()) };
     if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') || b[13] != b':' || b[16] != b':' {
@@ -706,7 +752,7 @@ pub fn normal_iso(text: &str) -> Option<String> {
         _ => return None,
     };
     let days = days_from_civil(y, mo as u32, d as u32);
-    iso((days * 86_400 + h * 3600 + mi * 60 + s - offset) as f64 + fraction)
+    Some((days * 86_400 + h * 3600 + mi * 60 + s - offset) as f64 + fraction)
 }
 
 /// (year, month 1-12, day 1-31) → days since 1970-01-01 (Hinnant's

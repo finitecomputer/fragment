@@ -22,14 +22,14 @@ import reads are cli/src/session/.
   | `format` | `session-archive/1` |
   | `id` | its id where it came from (Hermes': the session it began as) |
   | `origin` | where it came from: `hermes` |
-  | `reader` | which read made it: 11 the old Finite's export (10 before it read the files messages held), 20 Hermes' own database (a later, better or fixed read takes a higher number: An import) |
+  | `reader` | which read made it: 11 the old Finite's export (10 before it read the files messages held), 21 Hermes' own database (20 before it read the files its messages name) (a later, better or fixed read takes a higher number: An import) |
   | `agent` | the agent it was with, as its origin named it (optional) |
-  | `kind` | `chat` (a person's conversation with the agent), `cron` (a scheduled job's run), `subagent` (a side task the agent ran); a later version may file another (a name of a lower-case letter, then letters, digits, `_` and `-`, at most 32 bytes): an earlier one keeps that conversation and its kind's index as written, and lists the kinds it knows |
+  | `kind` | `chat` (a person's conversation with the agent), `cron` (a scheduled job's run), `subagent` (a side task the agent ran), `files` (the files an agent's home kept from its chats that no conversation names: a folder, "Files from your old agent", a file a message); a later version may file another (a name of a lower-case letter, then letters, digits, `_` and `-`, at most 32 bytes): an earlier one keeps that conversation and its kind's index as written, and lists the kinds it knows |
   | `title` | its own, else the first line its person said (80 characters), else `Untitled` |
   | `source`, `with`, `model` | where it was said (`telegram`, `cli`), whom with, on which model, as its origin named them (optional) |
   | `started_at`, `ended_at` | when it began, and when it was last said (its last message's time, else its end) |
   | `parts` | its origin's own records it joins, in order (Hermes starts a new session each time it compresses a long conversation) |
-  | `messages` | `[{role, at?, text?, tool?, call?, tool_calls?: [{id?, name, arguments}], reasoning?, summary?, attachments?}]`, in the order they were said |
+  | `messages` | `[{role, at?, text?, tool?, call?, tool_calls?: [{id?, name, arguments}], reasoning?, summary?, attachments?, files_left?}]`, in the order they were said |
 
   Times are UTC, `YYYY-MM-DDTHH:MM:SS.sssZ`, so they sort as text. A
   message's `role` is `user`, `assistant`, `tool` or `system`; `tool` is
@@ -41,7 +41,12 @@ import reads are cli/src/session/.
   however many messages hold it; at most what the platform takes from a
   person (its `limits`), and counted toward the
   archive's bytes); one whose bytes did not is a mark in its text
-  (`[image]`, `[audio]`, `[video]`, `[file]`), as its origin left it.
+  (`[image]`, `[audio]`, `[video]`, `[file]`), as its origin left it, or
+  one of its `files_left`, `{name, why}`: a file it named that the
+  archive doesn't keep, said by its name in place of its old path, `why`
+  `not-moved` (no copy came over), `too-large` (past what the archive
+  keeps; it stays with the old home's files) or `empty` (a later version
+  may say another; at most 64 a message).
   A tool's output and an assistant's reasoning are cut to 2,000
   characters and a call's arguments to 1,000, saying how many more there
   were (`… [N more characters not kept]`); what a person and the agent
@@ -216,6 +221,26 @@ archive's index, the markers dropped).
   sessions is refused whole. On a platform computer (the CLI as its
   agent) its own databases (its Hermes root's, any profile's) are
   refused: their conversations are chats here already.
+- **An agent's home** (a move's stage, a zip, or a folder with a layout:
+  cli/src/session/files.rs): its Hermes database as above, and the files
+  its messages name with them (FIN-789, FIN-790). A person's file is
+  named by the path Hermes' note gives it in their message, in the chat
+  client's store (the folder `attachments/` beside the Hermes home, each
+  file at `<its SHA-256>/<its name>`); a file the agent sent by its
+  `MEDIA:<path>` tag, which Hermes cut from what it showed, as it is cut
+  here: the store's copy, the bytes as they were sent (its SHA-256 the
+  agent's own copy's, else the one of its name saved nearest the reply,
+  within 15 minutes), else the agent's own copy (at most 32 MiB), else
+  said (`not-moved`). A tag in a fenced block, inline code or a quote is
+  an example, kept as written. The store's files no message names are
+  the folder (`files`, its id `files-<the old agent>` from a stage, else
+  `files`; past 5,000 files, more of them). What one import keeps of a
+  home's files is at most half an archive, each conversation's counted,
+  and one file at most the platform's upload limit: past either, said
+  (`too-large`). An import says where they all went, by count: the
+  store's files, each kept beside a chat or in the folder, left, or
+  named only by conversations it left out (`--kind`), and those whose
+  names say they may hold a secret, unread.
 
 Another agent runtime's sessions (Claude Code's, Codex's) are another
 read into the same format.
