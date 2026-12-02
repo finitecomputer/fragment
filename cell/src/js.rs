@@ -728,6 +728,55 @@ pub async fn blob_delete_under(env: &Env, bucket: &str, prefix: &str, pages: usi
     Ok((deleted, true))
 }
 
+/// The synchronous key-value storage of the Durable Object whose state is
+/// `state` (`storage.kv`, a SQLite-backed object's): one transaction with
+/// its SQL, nothing awaited, so a read, a check and a write stay one turn.
+/// workers-rs 0.8.5 binds no `kv`, so it is called by name, as
+/// `transaction_sync` calls `transactionSync`. Its keys sit outside the
+/// object's tables and its schema's steps: a release that never wrote one
+/// never reads one, so what is kept here needs no step a rollback would
+/// refuse (the Vault's asks, docs/secrets.md "An agent asks").
+fn kv(state: &JsValue) -> CellResult<JsValue> {
+    get(&get(state, "storage")?, "kv")
+}
+
+/// `storage.kv.get(key)`: the string kept under `key`, or none.
+pub fn kv_get(state: &JsValue, key: &str) -> CellResult<Option<String>> {
+    let v = call(&kv(state)?, "get", &[JsValue::from_str(key)]).map_err(|e| CellError::host(format!("kv.get: {}", js_message(&e))))?;
+    if v.is_undefined() || v.is_null() {
+        return Ok(None);
+    }
+    v.as_string().map(Some).ok_or_else(|| CellError::host(format!("kv.get {key}: not a string")))
+}
+
+/// `storage.kv.put(key, value)`.
+pub fn kv_put(state: &JsValue, key: &str, value: &str) -> CellResult<()> {
+    call(&kv(state)?, "put", &[JsValue::from_str(key), JsValue::from_str(value)]).map(|_| ()).map_err(|e| CellError::host(format!("kv.put: {}", js_message(&e))))
+}
+
+/// `storage.kv.delete(key)`.
+pub fn kv_delete(state: &JsValue, key: &str) -> CellResult<()> {
+    call(&kv(state)?, "delete", &[JsValue::from_str(key)]).map(|_| ()).map_err(|e| CellError::host(format!("kv.delete: {}", js_message(&e))))
+}
+
+/// `storage.kv.list({ prefix })`: each key under `prefix` and its string,
+/// in key order.
+pub fn kv_list(state: &JsValue, prefix: &str) -> CellResult<Vec<(String, String)>> {
+    let options = Object::new();
+    set(&options, "prefix", prefix);
+    let listed = call(&kv(state)?, "list", &[options.into()]).map_err(|e| CellError::host(format!("kv.list: {}", js_message(&e))))?;
+    let each = js_sys::try_iter(&listed).map_err(|e| CellError::host(format!("kv.list: {}", js_message(&e))))?.ok_or_else(|| CellError::host("kv.list: not iterable"))?;
+    let mut out = vec![];
+    for entry in each {
+        let pair: Array = entry.map_err(|e| CellError::host(format!("kv.list: {}", js_message(&e))))?.dyn_into().map_err(|_| CellError::host("kv.list: an entry is no pair"))?;
+        let (Some(key), Some(value)) = (pair.get(0).as_string(), pair.get(1).as_string()) else {
+            return Err(CellError::host(format!("kv.list {prefix}: an entry not of strings")));
+        };
+        out.push((key, value));
+    }
+    Ok(out)
+}
+
 /// Runs `f` as one `storage.transactionSync` of the Durable Object whose
 /// state is `state` (workers-rs 0.8.5 has no synchronous transaction): it
 /// commits when `f` answers `Ok`, and rolls back when `f` answers `Err`,

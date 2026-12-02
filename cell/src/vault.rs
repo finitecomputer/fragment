@@ -441,7 +441,26 @@ pub struct VaultCell {
     cfg: &'static Config,
     schema: crate::schema::Schema,
     wiped: Cell<bool>,
+    /// Its state as JavaScript has it, for what workers-rs binds no way to
+    /// (`storage.kv`: its asks).
+    raw: JsValue,
 }
+
+/// An ask as its person's Vault keeps it: the key `ask:<id>` of the
+/// Vault's key-value storage (`js::kv_*`), not a table's row. So the
+/// Vault's schema has no step for asks, and a release from before them,
+/// which never reads these keys, still serves the Vault after a rollback
+/// (docs/secrets.md, "An agent asks"). At most `rules::ASKS_KEPT_MAX`.
+#[derive(Serialize, Deserialize)]
+struct KeptAsk {
+    ask: Asked,
+    at: i64,
+    expires: i64,
+    state: AskState,
+}
+
+/// The prefix of each kept ask's key.
+const ASK_KEY: &str = "ask:";
 
 #[cfg(not(feature = "admin"))]
 impl DurableObject for VaultCell {
@@ -452,7 +471,7 @@ impl DurableObject for VaultCell {
         let schema = crate::schema::Schema::start(&raw, sql.clone(), &fragment_core::migrate::VAULT, &state.id().to_string());
         let wiped = schema.wiped(&sql);
         let cfg = Config::from_env(&env);
-        VaultCell { state, env, cfg, schema, wiped: Cell::new(wiped) }
+        VaultCell { state, env, cfg, schema, wiped: Cell::new(wiped), raw }
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
@@ -951,9 +970,45 @@ impl VaultCell {
     /// Asks that waited past their time, ended so; and those ended an
     /// hour, forgotten. Each ask's read and write runs it first.
     fn expire(&self, now: i64) -> CellResult<()> {
-        self.sql().exec("UPDATE asks SET state = 'expired' WHERE state = 'waiting' AND expires <= ?", vec![SqlStorageValue::Integer(now)])?;
-        self.sql().exec("DELETE FROM asks WHERE state != 'waiting' AND expires <= ?", vec![SqlStorageValue::Integer(now - rules::ASK_KEPT_MS)])?;
+        for (id, mut kept) in self.kept_asks()? {
+            let state = if kept.state == AskState::Waiting && kept.expires <= now { AskState::Expired } else { kept.state };
+            if state != AskState::Waiting && kept.expires <= now - rules::ASK_KEPT_MS {
+                js::kv_delete(&self.raw, &format!("{ASK_KEY}{id}"))?;
+            } else if state != kept.state {
+                kept.state = state;
+                self.keep_ask(&id, &kept)?;
+            }
+        }
         Ok(())
+    }
+
+    /// Every ask kept, by its id.
+    fn kept_asks(&self) -> CellResult<Vec<(String, KeptAsk)>> {
+        js::kv_list(&self.raw, ASK_KEY)?
+            .into_iter()
+            .map(|(key, text)| {
+                let kept = crate::json_text(&text).map_err(|e| CellError::host(format!("a kept ask: {e}")))?;
+                Ok((key.strip_prefix(ASK_KEY).unwrap_or(&key).to_string(), kept))
+            })
+            .collect()
+    }
+
+    /// The ask `id`, if kept.
+    fn kept_ask(&self, id: &str) -> CellResult<Option<KeptAsk>> {
+        js::kv_get(&self.raw, &format!("{ASK_KEY}{id}"))?.map(|text| crate::json_text(&text).map_err(|e| CellError::host(format!("a kept ask: {e}")))).transpose()
+    }
+
+    /// `kept` under the ask `id`, in place of what was.
+    fn keep_ask(&self, id: &str, kept: &KeptAsk) -> CellResult<()> {
+        let text = serde_json::to_string(kept).map_err(|e| CellError::host(format!("an ask's JSON: {e}")))?;
+        js::kv_put(&self.raw, &format!("{ASK_KEY}{id}"), &text)
+    }
+
+    /// The ask `id`, ended `state` (saved, declined).
+    fn end_ask(&self, id: &str, state: AskState) -> CellResult<()> {
+        let mut kept = self.kept_ask(id)?.ok_or_else(|| CellError::new(ErrorCode::NotFound, format!("no ask {id}")))?;
+        kept.state = state;
+        self.keep_ask(id, &kept)
     }
 
     /// The secret held under `name` and which one it is: its revision, the
@@ -970,10 +1025,7 @@ impl VaultCell {
     fn ask_row(&self, id: &str) -> CellResult<Option<(Asked, i64, AskState)>> {
         let now = js::now_ms();
         self.expire(now)?;
-        let Some(row) = self.rows("SELECT ask, expires, state FROM asks WHERE id = ?", vec![id.into()])?.into_iter().next() else { return Ok(None) };
-        let asked: Asked = crate::json_text(row["ask"].as_str().unwrap_or_default()).map_err(|e| CellError::host(format!("a stored ask: {e}")))?;
-        let state = row["state"].as_str().and_then(AskState::named).ok_or_else(|| CellError::host(format!("a stored ask's state: {}", row["state"])))?;
-        Ok(Some((asked, row["expires"].as_i64().unwrap_or(0), state)))
+        Ok(self.kept_ask(id)?.map(|k| (k.ask, k.expires, k.state)))
     }
 
     /// `SecretAsk`'s JSON, with its platform-origin deep link (`url`).
@@ -1006,15 +1058,15 @@ impl VaultCell {
         self.room(&a.name, &rules::ask_hosts(a, held.as_ref()))?;
         let now = js::now_ms();
         self.expire(now)?;
-        let kept = self.rows("SELECT COUNT(*) AS n FROM asks", vec![])?.first().and_then(|r| r["n"].as_u64()).unwrap_or(0);
-        if kept >= rules::ASKS_KEPT_MAX as u64 {
+        let kept = self.kept_asks()?;
+        if kept.len() >= rules::ASKS_KEPT_MAX {
             return Err(CellError::new(ErrorCode::RateLimited, format!("your person's vault keeps {} asks: wait an hour for the ended ones to go", rules::ASKS_KEPT_MAX)));
         }
         let mut waiting = 0;
-        for row in self.rows("SELECT id, ask FROM asks WHERE state = 'waiting'", vec![])? {
-            let Asked(by, _, _, other) = crate::json_text(row["ask"].as_str().unwrap_or_default()).map_err(|e| CellError::host(format!("a stored ask: {e}")))?;
-            if by == *agent && other.name == a.name {
-                self.sql().exec("UPDATE asks SET state = 'expired' WHERE id = ?", vec![row["id"].as_str().unwrap_or_default().into()])?;
+        for (id, mut other) in kept.into_iter().filter(|(_, k)| k.state == AskState::Waiting) {
+            if other.ask.0 == *agent && other.ask.3.name == a.name {
+                other.state = AskState::Expired;
+                self.keep_ask(&id, &other)?;
             } else {
                 waiting += 1;
             }
@@ -1024,12 +1076,9 @@ impl VaultCell {
         }
         let id = hex::encode(js::random_bytes::<16>());
         let expires = now + rules::ASK_TTL_MS;
-        let text = serde_json::to_string(&asked).map_err(|e| CellError::host(format!("an ask's JSON: {e}")))?;
-        self.sql().exec(
-            "INSERT INTO asks (id, ask, at, expires, state) VALUES (?, ?, ?, ?, 'waiting')",
-            vec![id.as_str().into(), text.as_str().into(), SqlStorageValue::Integer(now), SqlStorageValue::Integer(expires)],
-        )?;
-        self.ask_text(&id, &a.name, AskState::Waiting, expires)
+        let name = a.name.clone();
+        self.keep_ask(&id, &KeptAsk { ask: asked, at: now, expires, state: AskState::Waiting })?;
+        self.ask_text(&id, &name, AskState::Waiting, expires)
     }
 
     /// The ask `id` as `agent`, who made it, reads it; anyone else's is none.
@@ -1073,7 +1122,7 @@ impl VaultCell {
             }
         };
         self.put(&ask.name, &put, None, Some(&still)).await?;
-        self.sql().exec("UPDATE asks SET state = 'saved' WHERE id = ?", vec![id.into()])?;
+        self.end_ask(id, AskState::Saved)?;
         self.ask_text(id, &ask.name, AskState::Saved, expires)
     }
 
@@ -1084,7 +1133,7 @@ impl VaultCell {
         if state != AskState::Waiting {
             return self.ask_text(id, &ask.name, state, expires);
         }
-        self.sql().exec("UPDATE asks SET state = 'declined' WHERE id = ?", vec![id.into()])?;
+        self.end_ask(id, AskState::Declined)?;
         self.ask_text(id, &ask.name, AskState::Declined, expires)
     }
 
@@ -1093,27 +1142,27 @@ impl VaultCell {
     /// link (`rules::linked`).
     fn notices(&self, fields: bool) -> CellResult<String> {
         let now = js::now_ms();
-        let rows = self.rows("SELECT id, ask, expires FROM asks WHERE state = 'waiting' AND expires > ? ORDER BY at", vec![SqlStorageValue::Integer(now)])?;
-        let mut notices = Vec::with_capacity(rows.len());
-        for row in rows {
-            let Asked(by, title, picture, ask) = crate::json_text(row["ask"].as_str().unwrap_or_default()).map_err(|e| CellError::host(format!("a stored ask: {e}")))?;
+        let mut waiting: Vec<(String, KeptAsk)> = self.kept_asks()?.into_iter().filter(|(_, k)| k.state == AskState::Waiting && k.expires > now).collect();
+        waiting.sort_by_key(|(_, k)| k.at);
+        let mut notices = Vec::with_capacity(waiting.len());
+        for (id, KeptAsk { ask: Asked(by, title, picture, ask), expires, .. }) in waiting {
             let (held, revision) = self.held_at(&ask.name)?;
-            let id = row["id"].as_str().unwrap_or_default();
-            let card = rules::ask_notice(id, &ask, &by, &title, picture, row["expires"].as_i64().unwrap_or(0), (held.as_ref(), &revision));
-            notices.push(if fields { card } else { rules::linked(card, &rules::ask_url(&self.cfg.platform(), id)) });
+            let card = rules::ask_notice(&id, &ask, &by, &title, picture, expires, (held.as_ref(), &revision));
+            notices.push(if fields { card } else { rules::linked(card, &rules::ask_url(&self.cfg.platform(), &id)) });
         }
         serde_json::to_string(&fragment_proto::notice::NoticeList { notices }).map_err(|e| CellError::host(e.to_string()))
     }
     /// A wipe's calls (docs/api.md, Operators; wipe.rs): `view` →
     /// `{wiped, held}`; `end` → `{wiped, held}`: every table made again
-    /// empty, with the row that says it was wiped, in one step. Again, it
-    /// changes nothing.
+    /// empty, with the row that says it was wiped, and every ask it keeps
+    /// deleted, in one step. Again, it changes nothing.
     fn wipe(&self, route: &str) -> CellResult<String> {
-        // a secret, or an own key: a vault that refuses its schema may be
-        // one from before its own keys' step, with no such table (Codex, #1345)
+        // a secret, an own key, or an ask kept: a vault that refuses its
+        // schema may be one from before its own keys' step, with no such
+        // table (Codex, #1345)
         let held = || -> CellResult<bool> {
             let own = self.rows("SELECT provider FROM own_keys WHERE sealed IS NOT NULL LIMIT 1", vec![]).is_ok_and(|r| !r.is_empty());
-            Ok(own || !self.rows("SELECT name FROM secrets LIMIT 1", vec![])?.is_empty())
+            Ok(own || !self.rows("SELECT name FROM secrets LIMIT 1", vec![])?.is_empty() || !js::kv_list(&self.raw, ASK_KEY)?.is_empty())
         };
         match route {
             "view" => Ok(format!("{{\"wiped\":{},\"held\":{}}}", self.wiped.get(), held()?)),
@@ -1121,6 +1170,10 @@ impl VaultCell {
                 let had = held()?;
                 let sql = self.sql();
                 crate::schema::remake(sql.clone(), &fragment_core::migrate::VAULT)?;
+                // its asks too, kept apart from its tables, in the same turn
+                for (key, _) in js::kv_list(&self.raw, ASK_KEY)? {
+                    js::kv_delete(&self.raw, &key)?;
+                }
                 if !self.wiped.get() {
                     sql.exec("INSERT INTO wiped (at) VALUES (?)", vec![SqlStorageValue::Integer(js::now_ms())])?;
                 }
