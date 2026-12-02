@@ -711,6 +711,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "fpac-remote"
+version = "0.1.1"
+source = "git+https://github.com/finitecomputer/fpac?rev=ac0ce658b9be1ba490e10944f924ebc8a5a00b35#ac0ce658b9be1ba490e10944f924ebc8a5a00b35"
+dependencies = [
+ "sha2",
+ "thiserror 2.0.20",
+]
+
+[[package]]
+name = "fpac-store"
+version = "0.1.1"
+source = "git+https://github.com/finitecomputer/fpac?rev=ac0ce658b9be1ba490e10944f924ebc8a5a00b35#ac0ce658b9be1ba490e10944f924ebc8a5a00b35"
+dependencies = [
+ "fpac-format",
+ "fpac-remote",
+ "thiserror 2.0.20",
+]
+
+[[package]]
 name = "fragment-cli"
 version = "0.15.0"
 dependencies = [
@@ -754,6 +773,8 @@ dependencies = [
  "base64",
  "bech32",
  "fpac-format",
+ "fpac-remote",
+ "fpac-store",
  "fragment-nip98",
  "fragment-proto",
  "futures-util",

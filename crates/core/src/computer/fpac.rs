@@ -241,6 +241,14 @@ pub enum Decision {
     Refuse(&'static str),
 }
 
+/// The life that may post its disk's head now: the one running, or, while
+/// none runs, the platform's own compaction (`compacting`, the epoch its
+/// Durable Object minted for it) so long as no start came since (its
+/// `generation` still that epoch: a wake's start is later, and wins).
+pub fn poster(running: Option<u64>, generation: u64, compacting: Option<u64>) -> Option<u64> {
+    running.or(compacting.filter(|&c| c == generation))
+}
+
 /// Whether the platform takes `proposed` over `current`, from the life
 /// `running` (the start generation it minted). Only the running life may
 /// move the head; within a life the checkpoint only moves forward, and the
@@ -388,6 +396,18 @@ mod tests {
             assert_eq!(Head::decode(&bad), None, "{bad:?}");
         }
         assert!(Head::decode(&format!("{HEAD_NUMBER_MAX} - - -")).is_some(), "the largest number is a number");
+    }
+
+    // Goal: the head is posted by the life that runs, or, while none runs,
+    // by the platform's compaction until a start comes after it; never by
+    // an old life whose container outlived its end. Method: each case.
+    #[test]
+    fn a_head_is_posted_by_the_running_life_or_the_compaction_until_a_wake() {
+        assert_eq!(poster(Some(7), 7, None), Some(7), "the running life");
+        assert_eq!(poster(Some(8), 8, Some(7)), Some(8), "a wake after the compaction: the wake's alone");
+        assert_eq!(poster(None, 7, Some(7)), Some(7), "asleep, the compaction minted last");
+        assert_eq!(poster(None, 8, Some(7)), None, "a start came since (and ended): the compaction is fenced");
+        assert_eq!(poster(None, 7, None), None, "asleep: no life posts, not even the last one's container");
     }
 
     // Goal: the platform moves the head only by the head's rules: FPAC's
