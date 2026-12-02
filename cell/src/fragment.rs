@@ -767,12 +767,14 @@ pub(crate) fn call<'a, C: Call>(env: &'a Env, name: &'a str, call: &'a C) -> imp
 where
     C::Answer: DeserializeOwned,
 {
+    const { assert!(crate::routed::routed_under(C::PATH, "/call/"), "a fragment's calls are its /call/… routes") };
     crate::routed::call(env, "FRAGMENT", name, call)
 }
 
 /// `call`, its answer passed on as the fragment made it, unread: its
 /// status, headers and body (`routed::pass`).
 pub(crate) fn pass<'a, C: Call>(env: &'a Env, name: &'a str, call: &C) -> impl std::future::Future<Output = CellResult<Response>> + 'a {
+    const { assert!(crate::routed::routed_under(C::PATH, "/call/"), "a fragment's calls are its /call/… routes") };
     crate::routed::pass(env, "FRAGMENT", name, call)
 }
 

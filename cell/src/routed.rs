@@ -404,6 +404,24 @@ pub(crate) trait Call: Serialize {
     type Answer;
 }
 
+/// Whether `path` begins with `prefix`, at compile time: each object's
+/// asker holds its calls to that object's own routes (`fragment::call`
+/// to `/call/…`), so a call of another object's cannot compile against it.
+pub(crate) const fn routed_under(path: &str, prefix: &str) -> bool {
+    let (path, prefix) = (path.as_bytes(), prefix.as_bytes());
+    if path.len() < prefix.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i < prefix.len() {
+        if path[i] != prefix[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// Asks the object `name` of `binding` `call`: its answer, read as the
 /// call's type, or its refusal as it named it. Asked again while it refuses
 /// this release (`send_again`). The round trip is one copy for every call

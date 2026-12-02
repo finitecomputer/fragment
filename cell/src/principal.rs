@@ -755,6 +755,9 @@ pub(crate) fn pass<'a, C: Call>(env: &'a Env, identity: &'a str, call: &C) -> im
 }
 
 fn body<C: Call>(call: &C) -> CellResult<String> {
+    // a call of another object's (a fragment's `/call/…`, a computer's
+    // `/computer/…`) cannot compile against a list
+    const { assert!(!crate::routed::routed_under(C::PATH, "/call/") && !crate::routed::routed_under(C::PATH, "/computer/"), "a list's calls are its own routes") };
     serde_json::to_string(call).map_err(|e| CellError::host(format!("{}'s body: {e}", C::PATH)))
 }
 
