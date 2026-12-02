@@ -202,6 +202,13 @@ pub(crate) async fn expire_sign_ins(env: &Env, person: &str) -> CellResult<u64> 
     crate::routed::ask_object(env, "VAULT", person, "vault/expire-sign-ins", &()).await
 }
 
+/// `person`'s Vault wiped as a release from before asks wipes it (a test
+/// fleet's lever, through their computer's: a rollback's wipe): its tables
+/// made again, its asks left. How many it left.
+pub(crate) async fn wipe_as_before(env: &Env, person: &str) -> CellResult<u64> {
+    crate::routed::ask_object(env, "VAULT", person, "vault/wipe-as-before", &()).await
+}
+
 /// An own-key sign-in coming back to the browser that began it, for its
 /// person, whose Vault began it. It is a finished round trip, so only `of`
 /// makes one, from its `Bound`: its fields are private.
@@ -503,6 +510,12 @@ impl VaultCell {
 
     async fn route(&self, mut req: Request) -> CellResult<Response> {
         let path = req.path();
+        // a release from before asks, rolled back to, wipes the tables
+        // alone and leaves the asks kept beside them: a wiped Vault deletes
+        // any it still keeps, before anything reads it
+        if self.wiped.get() {
+            self.forget_asks()?;
+        }
         // a wipe ends a vault that refuses its schema too
         if let Some(route) = path.strip_prefix("/wipe/") {
             // only a wipe's orchestrator sets the header (routed.rs `marker`)
@@ -538,6 +551,11 @@ impl VaultCell {
             ["vault", "own-handover"] => self.hand_over(crate::json_body(&req.bytes().await?)?).await?,
             ["vault", "sign-in", provider] => self.sign_in(provider).await?,
             ["vault", "signed-in", provider] => self.signed_in(provider, &crate::json_body::<String>(&req.bytes().await?)?).await?,
+            ["vault", "wipe-as-before"] if self.cfg.test_hooks => {
+                // as a release from before asks wipes: the tables alone
+                self.wipe_tables()?;
+                js::kv_list(&self.raw, ASK_KEY)?.len().to_string()
+            }
             ["vault", "expire-sign-ins"] if self.cfg.test_hooks => {
                 // as ten minutes would leave them: each row stays, refused by its expiry
                 self.sql().exec("UPDATE own_signins SET expires_at = ?", vec![SqlStorageValue::Integer(js::now_ms())])?;
@@ -982,6 +1000,26 @@ impl VaultCell {
         Ok(())
     }
 
+    /// Every table made again empty, with the row that says it was wiped:
+    /// a wipe's, its asks apart (`forget_asks`).
+    fn wipe_tables(&self) -> CellResult<()> {
+        let sql = self.sql();
+        crate::schema::remake(sql.clone(), &fragment_core::migrate::VAULT)?;
+        if !self.wiped.get() {
+            sql.exec("INSERT INTO wiped (at) VALUES (?)", vec![SqlStorageValue::Integer(js::now_ms())])?;
+        }
+        self.wiped.set(true);
+        Ok(())
+    }
+
+    /// Every ask kept, deleted.
+    fn forget_asks(&self) -> CellResult<()> {
+        for (key, _) in js::kv_list(&self.raw, ASK_KEY)? {
+            js::kv_delete(&self.raw, &key)?;
+        }
+        Ok(())
+    }
+
     /// Every ask kept, by its id.
     fn kept_asks(&self) -> CellResult<Vec<(String, KeptAsk)>> {
         js::kv_list(&self.raw, ASK_KEY)?
@@ -1168,16 +1206,9 @@ impl VaultCell {
             "view" => Ok(format!("{{\"wiped\":{},\"held\":{}}}", self.wiped.get(), held()?)),
             "end" => {
                 let had = held()?;
-                let sql = self.sql();
-                crate::schema::remake(sql.clone(), &fragment_core::migrate::VAULT)?;
+                self.wipe_tables()?;
                 // its asks too, kept apart from its tables, in the same turn
-                for (key, _) in js::kv_list(&self.raw, ASK_KEY)? {
-                    js::kv_delete(&self.raw, &key)?;
-                }
-                if !self.wiped.get() {
-                    sql.exec("INSERT INTO wiped (at) VALUES (?)", vec![SqlStorageValue::Integer(js::now_ms())])?;
-                }
-                self.wiped.set(true);
+                self.forget_asks()?;
                 assert!(!held()?, "a wiped vault holds nothing");
                 Ok(format!("{{\"wiped\":true,\"held\":{had}}}"))
             }
