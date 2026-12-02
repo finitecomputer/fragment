@@ -160,11 +160,14 @@ macOS 15 on.
 The agent reports an error such as "unexpected eof".
 
 **Cause:** the engine's `front_door` setting is missing, or doesn't name
-your three names.
+your three names. Or the engine was built before it had the setting, and
+ignores it: its start says neither `front door:` nor `no front door`
+(`journalctl -u sandcastle-engine | grep 'front door'`).
 
 **Fix:** set `front_door` in `/etc/sandcastle/engine.json`
 ([Step 4](install.md#step-4-the-sandcastle-engine)), then restart the
-engine when no agent's computer is awake.
+engine when no agent's computer is awake. If its start doesn't name the
+door, build the engine again from sandcastle's `node` branch first.
 
 ### Every awake agent stopped at once
 

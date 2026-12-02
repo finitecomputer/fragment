@@ -193,10 +193,19 @@ Set these in `/etc/sandcastle/engine.json`:
                   "ports": { "443": "127.0.0.1:443" } }
   ```
 
+  An agent's computer reaches these names, on these ports, at that
+  address, and nothing else of the box or your network. Its connection
+  stays TLS end to end with your certificate. Name 1 to 16 hosts (a full
+  name, or `*.` and a domain; never an address or a bare `*`) and 1 to 8
+  ports. The engine won't start with a `front_door` that breaks these
+  rules, and reads it only when it starts.
+
 **Check:**
 
 - `journalctl -u sandcastle-engine -n 5` says `serving on
-  /var/lib/sandcastle/engine.sock`;
+  /var/lib/sandcastle/engine.sock`, then `front door:
+  chat.example.net, door.example.net, *.apps.example.net; 443 to
+  127.0.0.1:443`;
 - the driver's `boot --n 5` (`docs/mac.md` step 6) reports
   `start_to_ready_ms`, and its `exec` says `"pass": true`.
 
@@ -599,7 +608,9 @@ watching:
 4. Ask it to write a file. The file is still there after the computer
    sleeps and wakes.
 5. Ask it to publish an app. The app opens at
-   `https://<name>.apps.example.net`.
+   `https://<name>.apps.example.net`. Then ask the agent to open
+   `https://chat.example.net` and the app's share link in its own
+   computer's browser. Both load.
 6. Send a voice memo, if you named a transcription model. It is
    transcribed.
 7. Install the Fragment CLI on the laptop, and sign in with it:
