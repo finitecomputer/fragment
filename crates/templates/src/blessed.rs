@@ -604,10 +604,14 @@ mod tests {
     /// Goal (FIN-789): staff's second stage of a finished upgrade is told
     /// apart from a new one, and its done is ok only when every chat file
     /// the stage held was kept. Method: the skill's own blocks, as its agent
-    /// runs them. Valid: an earlier import of the same old agent is found.
-    /// Invalid: another old agent's (a prefix of this one's id) is not; an
-    /// import that kept fewer than the stage held, or a CLI that counts no
-    /// files, is not ok. Replay: the same check again answers the same.
+    /// runs them. Valid: an earlier import of the same old agent is found,
+    /// and its old chats' database is as that import's survey found it.
+    /// Invalid: another old agent's (one whose id holds this one's) is not;
+    /// an old agent that ran since (given back, then moved again: its
+    /// database another size), or no survey saying its size, is a new
+    /// upgrade; an import that kept fewer than the stage held, left some
+    /// unread, or a CLI that counts no files, is not ok. Replay: the same
+    /// check again answers the same.
     #[test]
     fn the_import_skill_tells_a_finished_upgrade_asked_again() {
         let home = std::env::temp_dir().join(format!("import-skill-again-{}", std::process::id()));
@@ -626,11 +630,27 @@ mod tests {
         assert!(run_in(&home, &earlier), "this old agent's, finished");
         assert!(run_in(&home, &earlier), "replay");
 
+        // the old agent hasn't run since: its chats' database as that import found it
+        let bin = home.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake = bin.join("fragment");
+        std::fs::write(&fake, "#!/bin/sh\nprintf '{\"sessions\":{\"path\":\"agent/hermes-home/state.db\",\"bytes\":%s}}' \"$STATE_DB_BYTES\"\n").unwrap();
+        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let unchanged = import_block("--slurpfile was").replace("<the stage>", "u_ab12.p1.2").replace("<n>", "2");
+        let with = |bytes: &str| format!("export PATH=\"$HOME/bin:$PATH\" STATE_DB_BYTES={bytes} HERMES_SKILL_DIR=/skills; mkdir -p \"$HOME/home-import\"; {unchanged}");
+        assert!(!run_in(&home, &with("4096")), "no earlier survey: a new upgrade");
+        put("home-import-2/survey.json", r#"{"sessions":{"path":"agent/hermes-home/state.db","bytes":4096}}"#);
+        assert!(run_in(&home, &with("4096")), "the same database: the old agent hasn't run since");
+        assert!(!run_in(&home, &with("8192")), "it ran again (given back, then moved again): a new upgrade");
+        put("home-import-2/survey.json", r#"{"memories":[]}"#);
+        assert!(!run_in(&home, &with("4096")), "a survey that found no database: a new upgrade");
+
         let check = import_block(".kept == .store");
         for (answer, ok) in [
-            (r#"{"files":{"store":3,"kept":3,"beside_chats":2,"in_folder":1}}"#, true),
-            (r#"{"files":{"store":0,"kept":0}}"#, true),
-            (r#"{"files":{"store":3,"kept":2,"left":1}}"#, false),
+            (r#"{"files":{"store":3,"unread":0,"kept":3,"beside_chats":2,"in_folder":1}}"#, true),
+            (r#"{"files":{"store":0,"unread":0,"kept":0}}"#, true),
+            (r#"{"files":{"store":3,"unread":0,"kept":2,"left":1}}"#, false),
+            (r#"{"files":{"store":0,"unread":2,"kept":0}}"#, false),
             (r#"{"added":4}"#, false),
         ] {
             put("home-import/chats.json", answer);
