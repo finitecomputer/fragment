@@ -23,7 +23,7 @@ use anyhow::{Context, Result};
 use fragment_nip98::Keys;
 use serde_json::{json, Value};
 
-use super::computers::{agent_replies, lever, newest_save, phase, AGENT_JSON, CHAT_JSON, QUEUE_DRAIN};
+use super::computers::{agent_replies, lever, lever_with, newest_save, phase, AGENT_JSON, CHAT_JSON, QUEUE_DRAIN};
 use super::jobs::records;
 use crate::api::{now_s, Api, Call};
 use crate::{Need, Suite};
@@ -212,6 +212,18 @@ pub fn wipe(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("a wipe confirmed for someone else is refused (409)", r.status == 409 && r.message().contains("dry run"), &r);
     let r = wipe_call(api, &wiper, &email, &json!({}))?;
     s.ok("a wipe with no confirmation is refused (400)", r.status == 400, &r);
+    // a Vault wiped by a release from before asks (a rollback's): that
+    // release remakes its tables but never reads the asks kept beside them,
+    // so it leaves them; this release's next touch deletes them
+    if scripted {
+        let r = lever_with(api, &computer, json!({ "op": "vault-wipe-as-before" }))?;
+        let after_old = dry_run(api, &wiper, &email)?;
+        s.ok(
+            "a Vault wiped by a release from before asks keeps its ask, and this release's next touch deletes it: the dry run finds the Vault holds nothing",
+            r.status == 200 && r.body["asksLeft"].as_u64().is_some_and(|n| n >= 1) && after_old.status == 200 && after_old.body["found"]["vault"] == false,
+            format!("{r} {after_old}"),
+        );
+    }
     let r = dry_run(api, &wiper, &agent_id)?;
     s.ok("an agent is wiped with its person, never alone (400)", r.status == 400 && r.message().contains("agent"), &r);
     let r = dry_run(api, &wiper, "nobody-here@e2e.test")?;

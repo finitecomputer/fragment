@@ -231,7 +231,9 @@ way T3 Code's secret prompt does: the agent never sees what they give.
 - **Kept beside the Vault's tables, not in them**: each ask is a key of the
   Vault's own key-value storage (`ask:<id>`), so its schema has no step
   for asks. A release from before them never reads those keys and, rolled
-  back to, serves the Vault as it was. A wipe deletes them with the rest.
+  back to, serves the Vault as it was. A wipe deletes them with the rest;
+  one by such a release leaves them, and the Vault, wiped, deletes them
+  before anything reads it again.
   The agent's CLI then reads its computer's view, which arms the egress
   for the new hosts, and prints the stand-in (`fck_<name>_<tag>`).
 
