@@ -35,6 +35,7 @@ use crate::api::{url_enc, Api, Call, Reply};
 use crate::browser::{Browser, Page};
 use crate::Suite;
 
+mod ask_access;
 mod at_signin;
 mod label;
 
@@ -1090,5 +1091,6 @@ fn run(s: &mut Suite, api: &Api) -> Result<()> {
     );
     drop(chrome);
     label::only_you_label(s, api)?;
-    at_signin::invite_asked_first(s, api, &owner)
+    at_signin::invite_asked_first(s, api, &owner)?;
+    ask_access::requests(s, api, &owner, &owner_session)
 }

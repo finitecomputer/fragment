@@ -154,9 +154,11 @@ const AGENTS_PER_PASS: i64 = 4;
 /// Ended connectors' doors one pass ends (one call each).
 const DOORS_PER_PASS: i64 = 4;
 
-/// A life a delete ended: whose list it tells first.
+/// A life a delete ended: whose list it tells first, and its npub (what
+/// the registry's rows of it name: its requests for access).
 pub(crate) struct Ended {
     pub(crate) owner: String,
+    pub(crate) life: String,
 }
 
 /// A list an ended life has still to tell.
@@ -256,7 +258,7 @@ impl FragmentCell {
         self.exec(
             "INSERT INTO ended (incarnation, name, npub, facet, ended_at, next_at) VALUES (?, ?, ?, ?, ?, ?)
              ON CONFLICT (incarnation) DO NOTHING",
-            vec![SqlStorageValue::Integer(incarnation), name.as_str().into(), npub.into(), facet.as_str().into(), now.clone(), now.clone()],
+            vec![SqlStorageValue::Integer(incarnation), name.as_str().into(), npub.as_str().into(), facet.as_str().into(), now.clone(), now.clone()],
         )?;
         // its search index, if it may have written one, ends with it
         // (searchable.rs); recorded where step 5 made the column (an object
@@ -312,7 +314,7 @@ impl FragmentCell {
         *self.meter_open.borrow_mut() = Some(None);
         assert!(self.meta(MetaKey::CreatedAt)?.is_none(), "an ended life leaves no fragment");
         assert_eq!(self.ended_repo_rows(incarnation)?, u64::from(repo.is_some()), "the ended life's repo, if it goes, is recorded beside it");
-        Ok(Ended { owner })
+        Ok(Ended { owner, life: npub })
     }
 
     fn ended_repo_rows(&self, incarnation: i64) -> CellResult<u64> {
@@ -787,7 +789,7 @@ impl FragmentCell {
             console_log!("{}", json!({ "event": "wipe.fragment-ended", "fragment": name, "owner": owner }));
             self.tell_ended(Some(&ended.owner)).await;
             if let Some(name) = &name {
-                self.forget_invites(name).await;
+                self.forget_invites(name, &ended.life).await;
             }
         }
         // the lists the wipe empties itself: tried once (just now, or

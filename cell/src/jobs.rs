@@ -909,6 +909,11 @@ impl FragmentCell {
                 // the args come from the app's realm: the job sees why, and may catch it
                 Err(why) => Err(permanent(format!("step {index} ({}): {why}", call.kind))),
             };
+            // its life ended while it ran (the name deleted, maybe made
+            // again): nothing of it is kept in another's (FIN-678)
+            if self.meta(MetaKey::CreatedAt)?.as_deref() != Some(call.incarnation.as_str()) {
+                return Ok(json!({ "stop": true }));
+            }
             let outcome = match out {
                 Ok(v) => StepOutcome::Value(v),
                 Err(StepFail::Permanent(m)) => StepOutcome::Error(clip(&m)),
@@ -1056,7 +1061,8 @@ impl FragmentCell {
             return Err(permanent(format!("{name}: {why}")));
         }
         let host = url.host_str().unwrap_or_default().trim_end_matches('.');
-        match crate::vault::lent(&self.env, &owner, &self.name().map_err(retry)?, name, host).await {
+        // its life's alone: the life its owner lent it to (FIN-678)
+        match crate::vault::lent(&self.env, &owner, &self.name().map_err(retry)?, &self.life_key().map_err(retry)?, name, host).await {
             Ok(crate::vault::Lent(value, hosts)) => {
                 fragment_core::secrets::may_fill(&hosts, url, self.cfg.egress_local).map_err(|why| permanent(why.message(name)))?;
                 Ok(value)
@@ -1166,8 +1172,15 @@ impl FragmentCell {
         let mut filled: BTreeMap<String, String> = BTreeMap::new();
         let mut lent = false;
         let names: Vec<String> = f.headers.values().flat_map(|v| placeholders(v)).map(str::to_string).chain(in_url.iter().cloned()).collect();
+        // the life its run was let in as (`current_run`): each fill asks as
+        // it, and a name deleted and made again meanwhile is asked nothing
+        // for it, nor sent anything (FIN-678: what was lent the new life is
+        // the new life's)
+        let life = self.life().map_err(|e| StepFail::Retry(e.message))?;
+        let same_life = |when: &str| self.same_life(life, when).map_err(|e| StepFail::Retry(e.message));
         for name in names {
             if let std::collections::btree_map::Entry::Vacant(slot) = filled.entry(name) {
+                same_life("while its secrets were filled")?;
                 let (secret, was_lent) = self.fill(slot.key(), &url).await?;
                 lent |= was_lent;
                 slot.insert(secret);
@@ -1247,6 +1260,7 @@ impl FragmentCell {
             init.with_body(Some(body));
         }
         let to = if door.is_some() { format!("https://{}/job{}", fragment_core::door::DOOR_HOST, url.path()) } else { url.as_str().to_string() };
+        same_life("before its fetch was sent")?;
         // a lent key goes only while its link does not open it, decided in
         // the turn it is sent: its owner's Vault was asked meanwhile
         if lent {
