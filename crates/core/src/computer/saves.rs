@@ -632,7 +632,7 @@ impl Saves {
             s.set_aside_ms = Some(now_ms);
             self.aside.push(s);
         }
-        self.aside.sort_by_key(|s| std::cmp::Reverse(s.number));
+        newest_first(&mut self.aside);
         self.snapshot = None;
         let dropped = self.trim_aside(now_ms);
         self.let_go(dropped.into_iter().flat_map(|s| s.records).collect())
@@ -694,13 +694,13 @@ impl Saves {
                 self.aside.push(s);
             }
         }
-        restorable.sort_by_key(|s| std::cmp::Reverse(s.number));
+        newest_first(&mut restorable);
         for mut s in restorable.split_off(restorable.len().min(SAVES_KEPT + 1)) {
             s.set_aside_ms = Some(now_ms);
             self.aside.push(s);
         }
         self.saves = restorable;
-        self.aside.sort_by_key(|s| std::cmp::Reverse(s.number));
+        newest_first(&mut self.aside);
         if self.snapshot.as_ref().is_some_and(|s| s.save != id) {
             self.snapshot = None;
         }
@@ -886,6 +886,12 @@ impl Saves {
     pub fn views(&self) -> Vec<ComputerSave> {
         self.every_save().into_iter().map(Save::view).collect()
     }
+}
+
+/// Saves newest first: one sort for every list of them, so the cell's Wasm
+/// holds one copy of it.
+fn newest_first(saves: &mut [Save]) {
+    saves.sort_by_key(|s| std::cmp::Reverse(s.number));
 }
 
 #[cfg(test)]

@@ -64,7 +64,9 @@ impl ComputerCell {
         self.meta(MetaKey::MoveLife).ok().flatten().and_then(|g| g.parse().ok())
     }
 
-    /// Start `generation`'s move's step, and when the move began.
+    /// Start `generation`'s move's step, and when the move began. Out of
+    /// line: `arm` and the disk routes each read it.
+    #[inline(never)]
     fn move_step(&self, generation: u64) -> Option<(Step, i64)> {
         (self.move_life() == Some(generation)).then(|| self.meta(MetaKey::MoveStep).ok().flatten().and_then(|k| moving::read_step(&k))).flatten()
     }
@@ -123,7 +125,7 @@ impl ComputerCell {
         }
         let g = JsValue::from_f64(generation as f64);
         // an image from before the move's steps never moves, no try spent
-        if self.move_exec(&g, &json!(["sh", "-c", moving::HAS_MOVE])).await.0 != Some(0) {
+        if self.move_sh(&g, moving::HAS_MOVE).await.0 != Some(0) {
             move_said(id, generation, "not now", "its image has no computer-move", 0);
             return None;
         }
@@ -163,7 +165,7 @@ impl ComputerCell {
         }
         // the lever's `copy`: its job killed as it runs
         if self.move_lever().as_deref() == Some("copy") {
-            self.move_kill(&g, Step::Copy).await;
+            self.move_kill(&g, (id, generation), Step::Copy).await;
         }
         Some((Step::Copy, began))
     }
@@ -178,7 +180,7 @@ impl ComputerCell {
         }
         let ms = (began + moving::MOVE_MAX_MS - moving::JOB_SLACK_MS - js::now_ms()).max(1);
         let g = JsValue::from_f64(generation as f64);
-        match self.move_exec(&g, &json!(["sh", "-c", moving::start_script(step, ms)])).await {
+        match self.move_sh(&g, &moving::start_script(step, ms)).await {
             (Some(0), _) => Ok(()),
             (exit, out) => Err(format!("its {} did not start: exit {exit:?}: {}", step.word(), out.chars().take(300).collect::<String>())),
         }
@@ -195,7 +197,7 @@ impl ComputerCell {
         let pass_until = until_ms - AFTER_SNAPSHOT_MS - SNAPSHOT_MIN_MS;
         // bounded: by this pass's time, each turn a poll's wait
         loop {
-            let (exit, out) = self.move_exec(&g, &json!(["sh", "-c", moving::status_script(step)])).await;
+            let (exit, out) = self.move_sh(&g, &moving::status_script(step)).await;
             let said = moving::answer(&out, step.done());
             let now = js::now_ms();
             // a wake asked as it moves (not its owner's Restart, whose start
@@ -207,7 +209,7 @@ impl ComputerCell {
             // ends 0 whatever it finds): its job may run on, so it is
             // killed, seen gone, before its stop goes on (Codex on FIN-851)
             if exit != Some(0) {
-                let killed = self.move_kill(&g, step).await;
+                let killed = self.move_kill(&g, (id, generation), step).await;
                 let why = format!("its {}'s status was not read: {}", step.word(), out.chars().take(200).collect::<String>());
                 match woken {
                     true => self.move_gives_way(generation, id, &why, now - began),
@@ -216,13 +218,13 @@ impl ComputerCell {
                 return if killed { Moved::No } else { Moved::Unkilled };
             }
             if woken && (matches!(said, Said::Running) || matches!(said, Said::Done(_)) && step == Step::Copy) {
-                let killed = !matches!(said, Said::Running) || self.move_kill(&g, step).await;
+                let killed = !matches!(said, Said::Running) || self.move_kill(&g, (id, generation), step).await;
                 self.move_gives_way(generation, id, "woken as it moved", now - began);
                 return if killed { Moved::No } else { Moved::Unkilled };
             }
             match said {
                 Said::Running if now >= began + moving::MOVE_MAX_MS => {
-                    let killed = self.move_kill(&g, step).await;
+                    let killed = self.move_kill(&g, (id, generation), step).await;
                     self.move_failed(generation, id, &format!("its {} ran past the move's {} minutes", step.word(), moving::MOVE_MAX_MS / 60_000));
                     return if killed { Moved::No } else { Moved::Unkilled };
                 }
@@ -241,7 +243,7 @@ impl ComputerCell {
                     return Moved::No;
                 }
                 Said::Done(said) if step == Step::Copy => {
-                    console_log!("{}", json!({ "computer": id, "move": "copied", "generation": generation, "said": said }));
+                    move_did(id, generation, "copied", &said);
                     // the lever's `cut`: as if this isolate went here; the
                     // next look goes on from its step
                     if self.move_lever().as_deref() == Some("cut") {
@@ -250,7 +252,7 @@ impl ComputerCell {
                         return Moved::Under;
                     }
                     if self.move_lever().as_deref() == Some("mismatch") {
-                        self.move_exec(&g, &json!(["sh", "-c", LEVER_MISMATCH])).await;
+                        self.move_sh(&g, LEVER_MISMATCH).await;
                     }
                     if self.move_head_checked(generation).is_none() {
                         self.move_failed(generation, id, "its final flush posted no clean head");
@@ -267,7 +269,7 @@ impl ComputerCell {
                     step = Step::Check;
                 }
                 Said::Done(said) => {
-                    console_log!("{}", json!({ "computer": id, "move": "checked", "generation": generation, "said": said }));
+                    move_did(id, generation, "checked", &said);
                     let switched = match self.move_head_checked(generation) {
                         Some(head) => self.switch(generation, &head),
                         None => Err(CellError::host("its head changed as it was checked")),
@@ -275,7 +277,7 @@ impl ComputerCell {
                     return match switched {
                         Ok(()) => {
                             // one line per move (lesson 14)
-                            console_log!("{}", json!({ "computer": id, "move": "switched", "generation": generation, "head": head_line(self), "ms": js::now_ms() - began }));
+                            move_said(id, generation, "switched", &head_line(self).unwrap_or_default(), js::now_ms() - began);
                             Moved::Switched
                         }
                         Err(e) => {
@@ -290,10 +292,10 @@ impl ComputerCell {
 
     /// `step`'s job killed, with every process of its group: whether it was
     /// seen to end.
-    async fn move_kill(&self, g: &JsValue, step: Step) -> bool {
-        let (exit, out) = self.move_exec(g, &json!(["sh", "-c", moving::kill_script(step)])).await;
+    async fn move_kill(&self, g: &JsValue, (id, generation): (&str, u64), step: Step) -> bool {
+        let (exit, out) = self.move_sh(g, &moving::kill_script(step)).await;
         if exit != Some(0) {
-            console_error!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "move": "job outlived its kill", "step": step.word(), "exit": exit, "out": out.chars().take(300).collect::<String>() }));
+            move_said(id, generation, "job outlived its kill", &format!("its {}: exit {exit:?}: {}", step.word(), out.chars().take(300).collect::<String>()), 0);
         }
         exit == Some(0)
     }
@@ -320,11 +322,12 @@ impl ComputerCell {
         head.filter(|h| h.epoch == generation && h.clean && h.checkpoint.is_some())
     }
 
-    /// One short run of `argv` in its container (`MARK_EXEC_MS`): its exit
-    /// (none when it was cut short) and its output's last bytes.
-    async fn move_exec(&self, g: &JsValue, argv: &Value) -> (Option<i64>, String) {
+    /// One short run of `sh -c <script>` in its container (`MARK_EXEC_MS`):
+    /// its exit (none when it was cut short) and its output's last bytes.
+    async fn move_sh(&self, g: &JsValue, script: &str) -> (Option<i64>, String) {
         let keep = JsValue::from_f64(moving::ANSWER_KEEP_BYTES as f64);
-        match self.call("exec", &[g.clone(), js::to_js(argv), JsValue::from_f64(MARK_EXEC_MS as f64), keep]).await.and_then(|o| js::from_js(&o).map_err(CellError::host)) {
+        let argv = js::to_js(&json!(["sh", "-c", script]));
+        match self.call("exec", &[g.clone(), argv, JsValue::from_f64(MARK_EXEC_MS as f64), keep]).await.and_then(|o| js::from_js(&o).map_err(CellError::host)) {
             Ok(out) => (out["exitCode"].as_i64(), out["output"].as_str().unwrap_or_default().to_string()),
             Err(e) => (None, e.message),
         }
@@ -335,6 +338,7 @@ impl ComputerCell {
     /// for its copy, that life, handed no head (a new disk); for its check,
     /// the life after it, handed the copy's head (the lever's `check`: none).
     /// From its meta, so an isolate that takes over arms it the same.
+    #[inline(never)]
     pub(super) fn move_props(&self, id: &str, generation: u64) -> CellResult<JsValue> {
         let Some((step, _)) = self.move_step(generation) else { return Ok(JsValue::NULL) };
         let prefix = fpac::disk_prefix(id).ok_or_else(|| CellError::host(format!("{id} names no disk")))?;
@@ -392,7 +396,12 @@ impl ComputerCell {
             .and_then(|()| self.delete_meta(MetaKey::MoveLife))
             .and_then(|()| self.delete_meta(MetaKey::MoveStep))
             .and_then(|()| self.delete_meta(MetaKey::MoveHead));
-        console_error!("{}", json!({ "computer": id, "move": "failed", "generation": generation, "why": why, "tries": tries, "givenUp": tries >= moving::TRIES_MAX, "kept": kept.err().map(|e| e.message) }));
+        // its tries the number; the last says they are spent
+        let spent = if tries >= moving::TRIES_MAX { " (its tries are spent)" } else { "" };
+        move_said(id, generation, "failed", &format!("{why}{spent}"), i64::from(tries));
+        if let Err(e) = kept {
+            move_said(id, generation, "state not kept", &e.message, i64::from(tries));
+        }
     }
 
     /// The switch (rule B): in one transaction, its disk's row with the
@@ -543,7 +552,16 @@ impl ComputerCell {
 /// number (the time it had left, or objects deleted). Not async, so each
 /// caller's state machine holds no encoder of its own.
 fn move_said(id: &str, generation: u64, what: &str, why: &str, n: i64) {
-    console_log!("{}", json!({ "computer": id, "move": what, "generation": generation, "why": why, "n": n }));
+    let line = json!({ "computer": id, "move": what, "generation": generation, "why": why, "n": n });
+    match what {
+        "failed" | "job outlived its kill" | "state not kept" | "look not asked" => console_error!("{line}"),
+        _ => console_log!("{line}"),
+    }
+}
+
+/// A step's answer on its line (`copied`, `checked`): what its job said.
+fn move_did(id: &str, generation: u64, what: &str, said: &Value) {
+    console_log!("{}", json!({ "computer": id, "move": what, "generation": generation, "said": said }));
 }
 
 /// The head stored, for the switch's line.
