@@ -1148,7 +1148,11 @@ impl FragmentCell {
         // the app facet's capabilities: each call one of its subrequests,
         // to a fragment that is
         if calls::CAPABILITIES.contains(&path) {
-            self.facet_calls_lever()?;
+            if let Some(limit) = self.facet_calls_lever()? {
+                // the runtime's refusal, not the platform's: unmarked, so the
+                // app reads its words, as it reads Cloudflare's own throw
+                return Ok(limit.unmarked_response()?);
+            }
             self.name()?;
         }
         match path {
@@ -1187,6 +1191,7 @@ impl FragmentCell {
                 })
             }
             Report::PATH => reply::<Report>(self.delivery_report(&decode(body)?)),
+            calls::Deliverable::PATH => reply::<calls::Deliverable>(self.deliverable(decode(body)?).await),
             calls::Acked::PATH => reply::<calls::Acked>(self.meter_acked(&decode(body)?).await),
             Whose::PATH => reply::<Whose>(self.whose(&decode::<Whose>(body)?.principal)),
             Routine::PATH => reply::<Routine>(self.move_routine(decode(body)?).await),
@@ -1448,7 +1453,7 @@ impl FragmentCell {
             (Method::Get, ["api", "search", "status"]) => self.search_status(&caller).await,
             (Method::Post, ["api", "subscriptions"]) => {
                 let body: Value = body_json(&mut req).await?;
-                self.subscribe(&caller, &body)
+                self.subscribe(&caller, &body).await
             }
             (Method::Get, ["api", "subscriptions"]) => self.subscriptions(&caller),
             (Method::Delete, ["api", "subscriptions", id]) => self.unsubscribe(&caller, id),

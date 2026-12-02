@@ -1,6 +1,6 @@
 // fpac.mjs: a computer's disk route (docs/computers.md, "A disk"): what
 // its guest's FPAC daemon calls at fpac.fragment.internal, by FPAC's
-// contract (finitecomputer/fpac, docs/contract.md, at the v0.1.1 the
+// contract (finitecomputer/fpac, docs/contract.md, at the v0.1.2 the
 // images pin). Apart from entry.mjs, which imports what only workerd has,
 // so node's runner tries it against a stand-in bucket (fpac.test.mjs).
 //
