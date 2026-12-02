@@ -87,6 +87,7 @@ pub mod webpush;
 pub mod site;
 pub mod steps;
 pub mod stripe;
+pub mod subscription;
 pub mod wipe;
 pub mod wipe_connections;
 pub mod swap;
