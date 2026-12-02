@@ -297,6 +297,9 @@ fn catalog_of(d: &Deployment) -> Result<(fragment_core::catalog::Catalog, Provid
         rows.push(serde_json::from_value(row).with_context(|| format!("providers: {name}"))?);
     }
     let catalog = fragment_core::catalog::Catalog::of(rows).map_err(|e| anyhow::anyhow!("providers: {e}"))?;
+    // every computer registers each host it catches: one past the egress's
+    // room fails every start (fragment_core::computer::egress)
+    fragment_core::computer::egress::catalog_fits(catalog.intercepts().len()).map_err(|e| anyhow::anyhow!("providers: {e}"))?;
     Ok((catalog, keys))
 }
 
@@ -2502,15 +2505,9 @@ mod tests {
         }
     }
 
-    /// Goal: a deployment naming every connection's row, each with its
-    /// deployment's facts, beside the example's keys, deploys: each of its
-    /// Worker's variables within what Cloudflare takes (it refused
-    /// preview's catalog, code 10054, once it named Linear's beside
-    /// Google's), and the catalog read back from them as the cell reads it
-    /// (cell/src/config.rs `providers`) the deployment's whole.
-    #[test]
-    fn every_connection_row_deploys_within_a_workers_variable() {
-        use fragment_core::catalog::{part_var, Catalog, PROVIDERS_MAX};
+    /// A config naming every connection's row, each with its deployment's
+    /// facts, beside the example's keys; and those rows' names.
+    fn every_connection_row() -> (Value, Vec<String>) {
         let root = devstack::repo_root();
         let mut config = read_json(&root.join("deploy/example.jsonc")).unwrap();
         let mut rows: Vec<String> = fs::read_dir(root.join(devstack::rows::DIR)).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "jsonc")).map(|p| p.file_stem().unwrap().to_str().unwrap().to_string()).collect();
@@ -2519,6 +2516,21 @@ mod tests {
         let providers = config["providers"].as_array_mut().unwrap();
         providers.retain(|p| p.get("row").is_none());
         providers.extend(rows.iter().map(|name| json!({ "row": name, "key": format!("fragment-{name}-oauth-secret"), "client_id": format!("{name}-client") })));
+        (config, rows)
+    }
+
+    /// Goal: a deployment naming every connection's row, each with its
+    /// deployment's facts, beside the example's keys, deploys: within a
+    /// computer's egress room (fragment_core::computer::egress), each of its
+    /// Worker's variables within what Cloudflare takes (it refused
+    /// preview's catalog, code 10054, once it named Linear's beside
+    /// Google's), and the catalog read back from them as the cell reads it
+    /// (cell/src/config.rs `providers`) the deployment's whole.
+    #[test]
+    fn every_connection_row_deploys_within_a_workers_variable() {
+        use fragment_core::catalog::{part_var, Catalog, PROVIDERS_MAX};
+        let (config, rows) = every_connection_row();
+        let root = devstack::repo_root();
         let d = load(&config_file("every-connection-row", &config)).unwrap();
         let cell = worker_config(&d, &names(&d, Some("preview")).unwrap(), "0f0e0d0c", &test_release(), &root).unwrap();
         let vars = cell["vars"].as_object().unwrap();
@@ -2789,6 +2801,26 @@ mod tests {
         d.computers = Some(Computers { default_image: "hermes".into(), images: BTreeMap::new(), unsaved_max_ms: None, disks: vec![] });
         assert!(checked(d).is_err());
         assert!(checked(deployment(None, None)).is_ok());
+    }
+
+    /// Goal: a deployment whose catalog would leave a computer's egress no
+    /// room for the platform's hosts and a full Vault's is refused by the
+    /// check every load runs (`secret list --config` too), naming how many
+    /// it catches; one at the most loads. A host two rows name counts once,
+    /// as a computer registers it once.
+    #[test]
+    fn a_catalog_past_the_egress_room_is_refused_at_load() {
+        use fragment_core::computer::egress::CATALOG_HOSTS_MAX;
+        let caught = |n: usize| -> Vec<Value> { (0..n).map(|i| json!({ "name": format!("p{i}"), "kind": "operator", "key": format!("k{i}"), "hosts": [format!("h{i}.test"), "shared.test"], "placements": [{ "header": "x-api-key" }], "env": [format!("P{i}_KEY")] })).collect() };
+        let with = |rows: Vec<Value>| {
+            let mut d = deployment(None, None);
+            d.providers = rows;
+            d
+        };
+        // n rows, n hosts of their own and one they share
+        assert!(checked(with(caught(CATALOG_HOSTS_MAX - 1))).is_ok());
+        let refused = checked(with(caught(CATALOG_HOSTS_MAX))).map(|_| ()).unwrap_err().to_string();
+        assert!(refused.contains(&format!("providers: they catch {} hosts, and a computer's egress has room for at most {CATALOG_HOSTS_MAX}", CATALOG_HOSTS_MAX + 1)), "{refused}");
     }
 
     /// A deployment's SimpleX doors (cell/door.mjs): none named, no door
@@ -3220,6 +3252,11 @@ mod tests {
         refused(json!({ "transcription": plain }), "models.transcription: base_url:");
         refused(json!({ "transcription": { "provider": "workers_ai", "model": "@cf/openai/whisper-large-v3-turbo" } }), "models.transcription: price is {\"neurons_a_minute\"");
         refused(json!({ "transcription": { "provider": "workers_ai", "model": "@cf/openai/whisper-large-v3-turbo", "price": { "neurons_a_minute": 46.63 }, "key": "k" } }), "models.transcription: only an OpenAI-compatible API (provider openai) names a key");
+        refused(json!({ "transcription": { "provider": "workers_ai", "model": "@cf/openai/whisper-large-v3-turbo", "price": { "neurons_a_minute": 46.63 }, "private": true } }), "models.transcription: Workers AI and OpenRouter are not private");
+        // Tinfoil's Whisper, private, at its price a request: as preview names it
+        let mut ears = json!({ "provider": "openai", "base_url": "https://inference.tinfoil.sh/v1", "model": "whisper-large-v3-turbo", "price": { "request": 0.01 }, "private": true });
+        ears["key"] = json!("fragment-tinfoil-api-key");
+        assert_eq!(with(json!({ "transcription": ears })), "", "a private slot on a confidential API");
         // a private tier whose fallback is not private is refused before anything is made (Paul, 2026-10-22)
         let mut private = row(json!({ "private": true }));
         private["vision"] = private["cheap"].clone();

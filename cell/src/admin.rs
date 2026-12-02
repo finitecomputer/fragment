@@ -14,7 +14,7 @@
 //! checks that itself, as every route of its own did in the cell.
 
 use fragment_core::mail::PRODUCT;
-use fragment_proto::org::{CompSeat, Comped, NamePayer, NewContentAdmin, SeatKind, SetInvoiced, SetSeatKind};
+use fragment_proto::org::{CompSeat, Comped, NamePayer, NewContentAdmin, SeatKind, SetInvoiced, SetSeatKind, SetTrialEnd};
 use fragment_proto::{limits, ErrorCode};
 use worker::{console_error, Env, Method, Request, Response};
 
@@ -22,6 +22,7 @@ use crate::config::Config;
 use crate::error::{CellError, CellResult};
 use crate::orgs::{before, body, param};
 use crate::registry::admin;
+use crate::registry::billing::TrialEnd;
 use crate::registry::content::{ContentOf, MarkInvoiced, NominatePayer, OfferAdmin};
 use crate::registry::orgs::{CompKind, CompSeatCall, EndComp, OrgOf};
 use crate::registry::trials::{TrialChange, TrialGet, TrialList, TrialNew};
@@ -153,6 +154,12 @@ pub async fn route(mut req: Request, env: &Env) -> CellResult<Response> {
         (Method::Put, ["orgs", org, "invoiced"]) => {
             let set: SetInvoiced = body(&bytes)?;
             json_answer(&ask_registry(env, &MarkInvoiced { operator: by, org: org.to_string(), set }).await?)
+        }
+        // when an org's running trial ends, moved on its Stripe subscription
+        // (FIN-898; docs/billing.md, "Trials"), in the operators' log
+        (Method::Put, ["orgs", org, "trial"]) => {
+            let set: SetTrialEnd = body(&bytes)?;
+            json_answer(&ask_registry(env, &TrialEnd { operator: by, org: org.to_string(), set }).await?)
         }
         (m, _) => Err(CellError::new(ErrorCode::NotFound, format!("no route {} /api/admin/{}", m.as_ref(), rest.join("/")))),
     }

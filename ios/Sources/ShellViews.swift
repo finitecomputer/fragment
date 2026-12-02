@@ -47,6 +47,9 @@ struct SidebarDrawer: View {
     let page: ShellPage
     let api: FragmentAPI
     var newChat: (FragmentSummary) -> Void = { _ in }
+    /// How far it's being pulled out from the screen's left edge while
+    /// closed (the shell's edge swipe): it follows the finger out.
+    var opening: CGFloat = 0
     let navigate: (ShellPage) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dragOffset: CGFloat = 0
@@ -56,16 +59,18 @@ struct SidebarDrawer: View {
         GeometryReader { geometry in
             // The screen's width on a phone; on a wider screen, a column's
             let width = min(480, max(1, geometry.size.width))
+            // open, where its own drag has it; closed, as far as it's pulled out
+            let offset = isPresented ? dragOffset : min(0, opening - width)
             ZStack(alignment: .leading) {
-                if isPresented {
-                    Color.black.opacity(0.25 * max(0, 1 + Double(dragOffset / width)))
+                if isPresented || opening > 0 {
+                    Color.black.opacity(0.25 * max(0, 1 + Double(offset / width)))
                         .ignoresSafeArea()
                         .onTapGesture { close() }
                         .accessibilityHidden(true)
                         .transition(.opacity)
                     SidebarView(library: library, page: page, api: api, newChat: newChat, navigate: navigate)
                         .frame(width: width)
-                        .offset(x: dragOffset)
+                        .offset(x: offset)
                         .transition(.move(edge: .leading))
                         .accessibilityAddTraits(.isModal)
                         .accessibilityAction(.escape) { close() }
@@ -147,6 +152,8 @@ struct SidebarView: View {
     /// A new chat with this agent, opened empty.
     let newChat: (FragmentSummary) -> Void
     let navigate: (ShellPage) -> Void
+    /// Its chats with their last words, by title alone, or none (Settings' Appearance).
+    @AppStorage(Appearance.sidebarChatsKey) private var listing = Appearance.SidebarChats.full
     /// The height of its glass controls: an agent's pill and the round
     /// buttons beside it and at its foot, drawn alike so they stay one size.
     static let control: CGFloat = 44
@@ -175,7 +182,7 @@ struct SidebarView: View {
                 ForEach(library.sidebarAgents) { agent in
                     // its row pinned at the top while its chats scroll under it
                     Section {
-                        ForEach(library.chats.filter { ($0.agents ?? []).first == library.identities[agent.name] }) { chat in
+                        ForEach(listing == .hidden ? [] : library.chats.filter { ($0.agents ?? []).first == library.identities[agent.name] }) { chat in
                             chatRow(chat)
                         }
                     } header: {
@@ -220,9 +227,11 @@ struct SidebarView: View {
                             .disabled(library.creating)
                             .accessibilityLabel("New chat with \(agent.displayTitle)").accessibilityIdentifier("agentNewChat-\(agent.name)")
                         }
+                        // no chats under it: room between one agent and the next
+                        .padding(.bottom, listing == .hidden ? 10 : 0)
                     }
                 }
-                let ungrouped = library.chats.filter { library.agents(in: $0).isEmpty }
+                let ungrouped = listing == .hidden ? [] : library.chats.filter { library.agents(in: $0).isEmpty }
                 if !ungrouped.isEmpty {
                     Text("Shared chats").font(.caption).foregroundStyle(.secondary).padding(.top)
                     ForEach(ungrouped) { chatRow($0) }
@@ -296,11 +305,13 @@ struct SidebarView: View {
                     Spacer(minLength: 4)
                     if let at = chat.previewAt { Text(Date(timeIntervalSince1970: Double(at) / 1000), style: .relative).font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
                 }
-                HStack(spacing: 4) {
-                    if library.agents(in: chat).count > 1 {
-                        ForEach(library.agents(in: chat).prefix(3)) { AgentAvatar(agent: $0, size: 16) }
+                if listing == .full {
+                    HStack(spacing: 4) {
+                        if library.agents(in: chat).count > 1 {
+                            ForEach(library.agents(in: chat).prefix(3)) { AgentAvatar(agent: $0, size: 16) }
+                        }
+                        Text(chat.preview ?? "No messages yet").font(.caption).foregroundStyle(.secondary).lineLimit(1)
                     }
-                    Text(chat.preview ?? "No messages yet").font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
             }.padding(.horizontal, 12).padding(.vertical, 8).frame(maxWidth: .infinity, alignment: .leading)
                 .background(page == .chat(chat.name) ? Color.primary.opacity(0.08) : Color.clear, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
@@ -326,26 +337,34 @@ struct AppsLibraryView: View {
     let api: FragmentAPI
     @State private var sheet: AppsLibrarySheet?
     @State private var query = ""
+    /// Chosen anew each visit; the sort is kept (`Library.appsKept`).
+    @State private var listing = AppsListing()
     let open: (FragmentSummary) -> Void
     /// A new chat that starts on building an app.
     let startApp: () -> Void
     static let addApp = FragmentSummary(name: "add-app", kind: "app", title: "Add an app")
-    /// The apps whose name or preview has every word searched for.
-    private var found: [FragmentSummary] {
-        let words = query.split(whereSeparator: \.isWhitespace)
-        guard !words.isEmpty else { return library.shownApps }
-        return library.shownApps.filter { app in
-            words.allSatisfy { app.displayTitle.localizedStandardContains($0) || (app.preview ?? "").localizedStandardContains($0) }
-        }
-    }
+    /// What the listing shows of their apps, searched for every word of the query.
+    private var shown: AppsShown { listing.shown(library.allApps, sort: library.appsKept.sort, opened: library.appsKept.opened, query: query) }
+    private var sort: Binding<AppsSort> { Binding(get: { library.appsKept.sort }, set: { library.sort($0, api: api) }) }
     var body: some View {
+        let shown = shown
         ZStack {
             DesktopWallpaper()
             List {
                 Section {
-                    ForEach(found) { app in
+                    ForEach(shown.rows) { app in
                         appRow(app, symbol: app.kind == "brain" ? "brain" : "app")
                     }
+                }
+                if shown.rows.isEmpty && query.isEmpty && shown.changed {
+                    ContentUnavailableView {
+                        Label("No Matching Apps", systemImage: "line.3.horizontal.decrease.circle")
+                    } description: {
+                        Text("None of your apps match these filters.")
+                    } actions: {
+                        Button("Reset Filters") { listing = AppsListing() }.accessibilityIdentifier("resetAppsFilters")
+                    }
+                    .listRowBackground(Color.clear)
                 }
                 if query.isEmpty {
                     Section {
@@ -357,12 +376,15 @@ struct AppsLibraryView: View {
             .scrollContentBackground(.hidden)
             // its first card close under the bar, not a header's height down
             .contentMargins(.top, 12, for: .scrollContent)
-            .overlay { if found.isEmpty && !query.isEmpty { ContentUnavailableView.search(text: query) } }
+            .overlay { if shown.rows.isEmpty && !query.isEmpty { ContentUnavailableView.search(text: query) } }
         }
         // the system's glass search field, floating at the foot
         .searchable(text: $query, prompt: "Search apps")
+        .task { library.readAppsKept(api) }
         .toolbar {
             DefaultToolbarItem(kind: .search, placement: .bottomBar)
+            // up top beside +: one more item at the foot would shrink the search field to a button
+            ToolbarItem(placement: .topBarTrailing) { listingMenu(shown) }
             ToolbarItem(placement: .topBarTrailing) {
                 Button("Build an app", systemImage: "plus", action: startApp).accessibilityIdentifier("buildApp")
             }
@@ -380,6 +402,39 @@ struct AppsLibraryView: View {
             .presentationDetents([.large])
         }
     }
+    /// Sort and filters: a filter offered only when it
+    /// has something to split (`AppsListing`), its icon filled while one
+    /// narrows or widens what is shown.
+    private func listingMenu(_ shown: AppsShown) -> some View {
+        Menu {
+            Section("Sort By") {
+                Picker("Sort By", selection: sort) { ForEach(AppsSort.allCases) { Text($0.title).tag($0) } }
+                    .pickerStyle(.inline)
+            }
+            Section("Show") {
+                if shown.kinds {
+                    Picker("Kind", selection: $listing.kind) { ForEach(AppsKind.allCases) { Text($0.title).tag($0) } }
+                        .pickerStyle(.menu)
+                }
+                if shown.owners {
+                    Picker("Owner", selection: $listing.owner) { ForEach(AppsOwner.allCases) { Text($0.title).tag($0) } }
+                        .pickerStyle(.menu)
+                    if listing.owner == .shared {
+                        Picker("Access", selection: $listing.access) { ForEach(AppsAccess.allCases) { Text($0.title).tag($0) } }
+                            .pickerStyle(.menu)
+                    }
+                }
+                Toggle("Show Hidden", systemImage: "eye.slash", isOn: $listing.hidden)
+                Toggle("Show Archived", systemImage: "archivebox", isOn: $listing.archived)
+            }
+            if shown.changed {
+                Button("Reset Filters", systemImage: "arrow.counterclockwise") { listing = AppsListing() }
+            }
+        } label: {
+            Label("Sort and Filter", systemImage: shown.changed ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
+        }
+        .accessibilityIdentifier("appsListing")
+    }
     private func appRow(_ app: FragmentSummary, symbol: String) -> some View {
         HStack(spacing: 8) {
             Button { open(app) } label: {
@@ -389,6 +444,12 @@ struct AppsLibraryView: View {
                         Text(app.displayTitle).font(.body.weight(.medium))
                         if let preview = app.preview, !preview.isEmpty {
                             Text(preview).font(.caption).foregroundStyle(.secondary).lineLimit(2)
+                        }
+                        // shown only when asked for (Show Hidden, Show Archived): said so
+                        if app.archived == true {
+                            Text("\(Image(systemName: "archivebox")) Archived").font(.caption).foregroundStyle(.secondary)
+                        } else if app.dock == false {
+                            Text("\(Image(systemName: "eye.slash")) Hidden").font(.caption).foregroundStyle(.secondary)
                         }
                     }
                     Spacer(minLength: 8)

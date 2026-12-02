@@ -796,6 +796,14 @@ impl Saves {
         self.disk
     }
 
+    /// The bytes its saves keep in the bucket, set aside or not: each
+    /// record's archive, as its `DirectoryBackup` record says its size
+    /// (what its owner is charged for, `Stored`). Records let go of and not
+    /// deleted yet are the platform's, not counted.
+    pub fn stored_bytes(&self) -> u64 {
+        self.saves.iter().chain(&self.aside).flat_map(|s| &s.records).filter_map(|r| r["size"].as_u64()).fold(0, u64::saturating_add)
+    }
+
     /// The record `id` was deleted.
     pub fn forgot(&mut self, id: &str) {
         self.forgetting.retain(|r| r["id"] != id);
@@ -1320,6 +1328,26 @@ mod tests {
         assert!(s.overtaken(2, 2), "set aside, it is still that start's newest");
         assert!(!s.overtaken(2, 4) && !s.overtaken(3, 2), "one asked after it, or another start's");
         assert_eq!(s.current().map(|c| c.id.as_str()), Some("b1"));
+    }
+
+    /// Goal (FIN-783): what its saves keep in the bucket, as its owner is
+    /// charged for it: every record of each save kept, set aside or not;
+    /// none of a save pushed out (its delete is the platform's), and
+    /// nothing for a record that names no size.
+    #[test]
+    fn its_saves_stored_bytes_are_every_kept_records() {
+        let sized = |id: &str, size: u64| vec![json!({ "id": id, "dir": "/data", "size": size }), json!({ "id": format!("{id}w"), "dir": "/data/work", "size": 1 })];
+        let mut s = Saves::default();
+        assert_eq!(s.stored_bytes(), 0);
+        for (n, size) in [10, 20, 30, 40].into_iter().enumerate() {
+            s.saved(1, sized(&format!("b{n}"), size), n as u64 + 1, T + n as i64, true);
+        }
+        assert_eq!(s.stored_bytes(), 20 + 30 + 40 + 3, "the newest three, the first pushed out");
+        s.choose(2, T + 10).expect("an older save chosen");
+        assert_eq!(s.aside().len(), 2, "the two newer set aside");
+        assert_eq!(s.stored_bytes(), 20 + 30 + 40 + 3, "set aside, still kept");
+        s.saved(2, rec("b9"), 5, T + 20, true);
+        assert_eq!(s.stored_bytes(), 20 + 30 + 40 + 3, "a record with no size counts nothing");
     }
 
     #[test]

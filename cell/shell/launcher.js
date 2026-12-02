@@ -823,6 +823,29 @@ export function createLauncher(shell) {
 
   return {
     open: openSearch,
+    // Words typed elsewhere (the desktop's Ask for an app), to `identity`
+    // (the agent that window names): sent as this input's Enter sends
+    // them, a new chat's first message, or, before their agent runs, put
+    // in their first chat's composer; one not sent opens the launcher on
+    // them, saying why. Says "sent", "busy" (the launcher's own message is
+    // on its way, or waiting: a message not sent, its files, opened here
+    // to finish first, never mixed with these words, which stay where they
+    // were typed) or "none" (no agent to ask). A first chat's words waiting
+    // (`firstChatDraft`) are left as they are, for the launcher's next
+    // opening: these words never touch them.
+    send(text, identity) {
+      if (dialog.open || launching || closingSearch) return "busy";
+      if (pendingLaunch || launchFiles.length) {
+        openSearch(null);
+        return "busy";
+      }
+      launchPick = identity;
+      searchTrigger = null;
+      input.value = text;
+      if (!canSend()) return "none";
+      startFromSearch();
+      return "sent";
+    },
     agentsRead() {
       if (dialog.open && !launching) { $("search-send").disabled = !sendable(); renderPick(); sayWhom(); }
     },

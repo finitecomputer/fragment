@@ -87,6 +87,10 @@ async fn operator(env: &Env, cfg: &Config, req: &Request, url: &Url, body: &[u8]
     }
 }
 
+// the CLI waits for a call that began its `connections` step by the
+// deadline, then listed, vended and revoked, each within the vendor's time
+const _: () = assert!(rules::CALL_ANSWER_MS >= rules::CALL_BUDGET_MS + 3 * crate::keys::VENDOR_TIMEOUT.as_millis() as i64, "the CLI waits out a wipe call's longest unit");
+
 /// `/api/people/{person}/wipe`.
 pub(crate) async fn route(mut req: Request, env: &Env, cfg: &Config, url: &Url, person: &str) -> CellResult<Response> {
     let body = read_body(&mut req, limits::BODY_MAX_BYTES).await?;
@@ -319,6 +323,13 @@ async fn run_step(env: &Env, facts: &WipeFacts, step: Step, deadline: i64) -> Ce
         Step::Billing => {
             let b = ask_registry(env, &WipeBilling { identity: person.to_string() }).await?;
             Ok(Did { done: b.done, deleted: b.orgs, note: b.note, ..Did::default() })
+        }
+        // each account Pipes holds for their WorkOS user, its grant revoked
+        // and then deleted (connections.rs `wipe`; FIN-588), while the
+        // registry still names that user: done once none is left
+        Step::Connections => {
+            let w = crate::connections::wipe(env, Config::from_env(env), person, deadline).await?;
+            Ok(Did { done: w.done(), deleted: w.deleted, note: w.note(), ..Did::default() })
         }
         // its rows go as the registry records it done (`WipeStep`)
         Step::Registry => Ok(Did::finished(0)),

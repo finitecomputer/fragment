@@ -254,19 +254,23 @@ shape, so any server that answers that API serves it.
   ```
 
 - **Transcription**, `transcription`: `POST <base_url>/audio/transcriptions`,
-  OpenAI's form, asked for `verbose_json`, whose `duration` (or OpenAI's
-  `usage` of type `duration`) is the length charged, so its server answers
-  that format (every Whisper server does); its `price` dollars a minute of
-  audio, by the second.
+  OpenAI's form; its `price` dollars a minute of audio (by the second), a
+  request, or both. A slot priced by the minute asks for `verbose_json`,
+  whose `duration` (or OpenAI's `usage` of type `duration`) is the length
+  charged, so its server answers that format (every Whisper server does);
+  one that is not asks for `json`. A box whose routes are private marks
+  its slot `"private": true` too, or its memos are refused, never sent to
+  a model that is not.
 
   ```jsonc
   "transcription": { "provider": "openai", "base_url": "http://127.0.0.1:8082/v1", "key": "local-key",
-                     "model": "whisper-large-v3", "price": { "audio_minute": 0 } }
+                     "model": "whisper-large-v3", "price": { "request": 0 }, "private": true }
   ```
 
   The code names no transcription model. A config that names none is given
   Workers AI's Whisper for now (the debt ledger), which a box without
-  Workers AI cannot run: its agents' voice memos fail.
+  Workers AI cannot run, and a box whose routes are private refuses: its
+  agents' voice memos fail.
 
 Not yet: a job's decisions (`ai.decide`, Clef) and its image step
 (`ai.image`, FLUX) still name Workers AI's models in code; they become
@@ -662,6 +666,7 @@ app's own trust and tailnet).
 | Feature | Inbound need | Alternative |
 |---|---|---|
 | A fragment's inbox (apps' webhooks, the `inbox` template) | `POST /api/f/<name>/inbox` | poll from a cron trigger, or expose that path alone through a tunnel (not checked) |
+| Slack connector | its events into the chat's inbox | **off on self-host**, as Telegram's is (below) |
 | Telegram connector | its webhook into the chat's inbox | **off on self-host:** a self-hosted stack's connectors are SimpleX alone (`FRAGMENT_CONNECTORS`; devstack's `celld::connectors`), and its door is refused. `getUpdates` long-polling from the computer is not built. The shell offers Telegram by an agent's runtime, not by the deployment's policy: with computers on celld (seam 2) Settings still shows the row, and hiding it is a wire change, not made |
 | Public and "anyone with the link" sharing | visitors outside the tailnet | "public" means the tailnet |
 | Stripe | `/api/stripe/webhook` | left out |
