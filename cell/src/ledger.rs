@@ -747,10 +747,24 @@ impl Store for SqlStore {
     }
 }
 
+/// How this ledger's $200 seat's awake time is let off (`SeatAwake`):
+/// bounded where its deployment turns the `computer_per_agent` flag on for
+/// its payer (FIN-940), else waived whole, as before a computer per agent.
+/// An org's ledger pays no seat's awake time: waived, as every ledger's
+/// was.
+fn seat_awake(cfg: &Config, payer: Option<&Payer>) -> core::SeatAwake {
+    match payer {
+        Some(Payer::Person(p)) if cfg.flags.on(fragment_core::flags::Flag::ComputerPerAgent, fragment_core::flags::For::Person(p)) => core::SeatAwake::Bounded,
+        _ => core::SeatAwake::Waived,
+    }
+}
+
 /// What this cell keeps of its ledger: an org's terms when it is an org's,
 /// and its head as last written, bound as an org's then
-/// (`Ledger::bind_org`); no head until a call has written one (`head`).
-fn stored(store: &SqlStore) -> CellResult<(Option<core::org::OrgTerms>, Option<Ledger>)> {
+/// (`Ledger::bind_org`), and its seat's awake time as its deployment says
+/// (`seat_awake`, which a new head is bound to too); no head until a call
+/// has written one (`head`).
+fn stored(store: &SqlStore, cfg: &Config) -> CellResult<(Option<core::org::OrgTerms>, Option<Ledger>, core::SeatAwake)> {
     // an org's terms are never in its head (an older release's sweep
     // rewrites the head it reads): that it is an org's is its name, kept
     // as its first call named it, and its budget a row of its own
@@ -758,20 +772,23 @@ fn stored(store: &SqlStore) -> CellResult<(Option<core::org::OrgTerms>, Option<L
     let budget: Vec<Json> = store.rows("SELECT value FROM meta WHERE key = 'org_budget'", vec![]);
     let rows: Vec<Json> = store.rows("SELECT ledger AS value FROM head WHERE id = 1", vec![]);
     store.checked()?;
-    let org = match payer.first().and_then(|p| Payer::parse(&p.value)) {
+    let payer = payer.first().and_then(|p| Payer::parse(&p.value));
+    let seat_awake = seat_awake(cfg, payer.as_ref());
+    let org = match payer {
         Some(Payer::Org(_)) => {
             let budget = budget.first().map(|b| b.value.parse::<i64>().map_err(|e| CellError::host(format!("the org's budget row: {e}")))).transpose()?;
             Some(core::org::OrgTerms::of(budget.unwrap_or(0)))
         }
         _ => None,
     };
-    let Some(row) = rows.into_iter().next() else { return Ok((org, None)) };
+    let Some(row) = rows.into_iter().next() else { return Ok((org, None, seat_awake)) };
     let mut ledger: Ledger = crate::json_text(&row.value).map_err(|e| CellError::host(format!("the ledger's head does not read as it was written: {e}")))?;
     if let Some(terms) = org {
         ledger.bind_org(terms);
     }
+    ledger.bind_seat_awake(seat_awake);
     ledger.assert_valid();
-    Ok((org, Some(ledger)))
+    Ok((org, Some(ledger), seat_awake))
 }
 
 /// The head as this cell keeps it (`stored`), or a new one: an org's, with
@@ -779,14 +796,17 @@ fn stored(store: &SqlStore) -> CellResult<(Option<core::org::OrgTerms>, Option<L
 /// (`Ledger::new`), then the deployment's default plan for new people
 /// (decision 25: `FRAGMENT_DEFAULT_PLAN`).
 fn head(store: &mut SqlStore, cfg: &Config, now_ms: i64) -> CellResult<Ledger> {
-    let (org, ledger) = stored(store)?;
+    let (org, ledger, seat_awake) = stored(store, cfg)?;
     if let Some(ledger) = ledger {
         return Ok(ledger);
     }
     if org.is_some() {
-        return Ok(Ledger::new_org(now_ms));
+        let mut ledger = Ledger::new_org(now_ms);
+        ledger.bind_seat_awake(seat_awake);
+        return Ok(ledger);
     }
     let mut ledger = Ledger::new(now_ms);
+    ledger.bind_seat_awake(seat_awake);
     if cfg.default_plan != Plan::Guest {
         let set = SetPlan { id: DEFAULT_PLAN_ID.into(), plan: cfg.default_plan };
         ledger.set_plan(store, &set, now_ms).map_err(|why| CellError::host(format!("a new ledger refused its default plan: {}", why.message())))?;
@@ -914,7 +934,7 @@ impl LedgerCell {
         let offset = self.offset_ms()?;
         let now = js::now_ms() + offset;
         let store = SqlStore::new(self.sql());
-        let Some(ledger) = stored(&store)?.1 else {
+        let Some(ledger) = stored(&store, self.cfg)?.1 else {
             return self.mutate(move |l, s, now| op(l, s, now)).await;
         };
         let answer = op(&ledger, &store, now);
@@ -1126,7 +1146,7 @@ impl LedgerCell {
                 let store = SqlStore::new(self.sql());
                 let spent = spending(&store, now, offset);
                 if stepped || spent.0 >= core::said::SPENDING_MICROS {
-                    if let Some(ledger) = stored(&store)?.1 {
+                    if let Some(ledger) = stored(&store, self.cfg)?.1 {
                         self.left.set(Some(ledger.told_key(now, self.cfg.stripe().is_ok(), spent)));
                         self.told();
                     }

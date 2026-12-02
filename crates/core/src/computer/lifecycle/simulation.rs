@@ -38,7 +38,7 @@ fn simulated_interleavings_keep_the_invariants() {
         *seed
     }
     // the sim's bound is shorter than the default, so it is reached
-    let rules = Rules { unsaved_max_ms: 10 * 60_000 };
+    let rules = Rules { unsaved_max_ms: 10 * 60_000, ..Rules::default() };
     let mut reached = [0u32; 22];
     // the images deploys pin, one after another and back
     let deployed = [IMAGE, "registry/stub@sha256:2", "registry/stub@sha256:3"];

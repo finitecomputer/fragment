@@ -1922,24 +1922,38 @@ pub fn billing_page(s: &mut Suite, api: &Api) -> Result<()> {
         ledger(api, &gus),
     );
     // a $200 seat's awake time this month, all their computers together (a
-    // computer per agent): one line in Billing, the ledger's own count
-    let awake = b.until(&page, "!!document.querySelector('#settings-page [data-awake]')", wait);
-    let line = b.eval(&page, "document.querySelector('#settings-page [data-awake]')?.innerText ?? ''")?;
-    for (width, height, mobile, scheme) in [(1280, 800, false, "light"), (1280, 800, false, "dark"), (390, 844, true, "light"), (390, 844, true, "dark")] {
-        b.viewport(&page, width, height, mobile)?;
-        b.color_scheme(&page, scheme)?;
-        b.eval(&page, "(document.querySelector('#settings-page [data-awake]')?.scrollIntoView({ block: 'center' }), true)")?;
-        std::thread::sleep(Duration::from_millis(400));
-        let _ = b.screenshot(&page, &shots.join(format!("billing-awake-{width}-{scheme}.png")));
+    // computer per agent, where its flag is on: FIN-940): one line in
+    // Billing, the ledger's own count; off, its awake time waived whole, as
+    // before, no line and no bound
+    if s.flag_on(fragment_core::flags::Flag::ComputerPerAgent) {
+        let awake = b.until(&page, "!!document.querySelector('#settings-page [data-awake]')", wait);
+        let line = b.eval(&page, "document.querySelector('#settings-page [data-awake]')?.innerText ?? ''")?;
+        for (width, height, mobile, scheme) in [(1280, 800, false, "light"), (1280, 800, false, "dark"), (390, 844, true, "light"), (390, 844, true, "dark")] {
+            b.viewport(&page, width, height, mobile)?;
+            b.color_scheme(&page, scheme)?;
+            b.eval(&page, "(document.querySelector('#settings-page [data-awake]')?.scrollIntoView({ block: 'center' }), true)")?;
+            std::thread::sleep(Duration::from_millis(400));
+            let _ = b.screenshot(&page, &shots.join(format!("billing-awake-{width}-{scheme}.png")));
+        }
+        b.viewport(&page, 1280, 800, false)?;
+        b.color_scheme(&page, "light")?;
+        let counted = ledger(api, &gus)["awake"].clone();
+        s.ok(
+            "a $200 seat's Billing says its computers' awake hours included this month, as its ledger counts them (744 a month, all their computers together)",
+            awake && line.as_str().is_some_and(|t| t.contains("Computers awake") && t.contains("of 744 hours included this month")) && counted["includedMs"] == 744 * 3_600_000_i64,
+            json!({ "line": line, "awake": counted }),
+        );
+    } else {
+        // Billing drawn (its pack's line), and no awake line in it
+        let drawn = b.until(&page, "!!document.querySelector('#settings-page') && document.getElementById('settings-page').innerText.includes('Billing')", wait);
+        let line = b.eval(&page, "document.querySelector('#settings-page [data-awake]')?.innerText ?? null")?;
+        let counted = ledger(api, &gus);
+        s.ok(
+            "the computer_per_agent flag off: a $200 seat's Billing says nothing of awake hours, its ledger naming no bound (its awake time waived whole, as before a computer per agent)",
+            drawn && line.is_null() && counted.get("awake").is_none_or(Value::is_null) && counted["plan"] == "seat_always_on",
+            json!({ "line": line, "ledger": counted }),
+        );
     }
-    b.viewport(&page, 1280, 800, false)?;
-    b.color_scheme(&page, "light")?;
-    let counted = ledger(api, &gus)["awake"].clone();
-    s.ok(
-        "a $200 seat's Billing says its computers' awake hours included this month, as its ledger counts them (744 a month, all their computers together)",
-        awake && line.as_str().is_some_and(|t| t.contains("Computers awake") && t.contains("of 744 hours included this month")) && counted["includedMs"] == 744 * 3_600_000_i64,
-        json!({ "line": line, "awake": counted }),
-    );
     b.close(page)?;
     // ---- Checkout's return settles once for every load of settings (#461
     // review): its POST held before it is sent, and settings opened again

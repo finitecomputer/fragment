@@ -13,11 +13,16 @@ pub struct Rules {
     /// A sleep whose save keeps failing keeps its container this long at
     /// most, then sleeps unsaved (docs/computers.md, Lifecycle).
     pub unsaved_max_ms: i64,
+    /// An always-on computer's awake time is metered as any computer's,
+    /// its seat's ledger letting it off within the seat's pooled bound:
+    /// the `computer_per_agent` flag (FIN-940) for its owner. Off, it is
+    /// not metered (decision 25 as it was: one computer a person).
+    pub meter_always_on: bool,
 }
 
 impl Default for Rules {
     fn default() -> Rules {
-        Rules { unsaved_max_ms: UNSAVED_MAX_MS_DEFAULT }
+        Rules { unsaved_max_ms: UNSAVED_MAX_MS_DEFAULT, meter_always_on: false }
     }
 }
 

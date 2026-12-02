@@ -76,10 +76,16 @@ pub fn quote(items: &[Planned], book: &PriceBook, models: &Models, payer: &Ledge
 }
 
 /// The awake time a $200 seat's month still includes, as its ledger's
-/// status says it (`awake`: what its rows have used of the bound); none on
-/// any other plan.
+/// status says it (`awake`: what its rows have used of the bound); all of
+/// it where its status names no bound (its awake time waived whole:
+/// `SeatAwake::Waived`, the `computer_per_agent` flag off); none on any
+/// other plan.
 pub fn awake_left(payer: &LedgerStatus) -> i64 {
-    payer.awake.map_or(0, |a| (a.included_ms - a.used_ms).max(0))
+    match (payer.plan, payer.awake) {
+        (_, Some(a)) => (a.included_ms - a.used_ms).max(0),
+        (Plan::SeatAlwaysOn, None) => i64::MAX,
+        (_, None) => 0,
+    }
 }
 
 fn quote_one(item: &Planned, book: &PriceBook, models: &Models, plan: Plan, left: &mut i64, counted: &[String]) -> Quoted {
@@ -376,6 +382,7 @@ mod tests {
             (seat - 3 * half, vec![hour(None), hour(Some(2))], vec![1, 2]),
         ] {
             let mut payer = Payer::on(Plan::SeatAlwaysOn);
+            payer.ledger.bind_seat_awake(crate::ledger::SeatAwake::Bounded);
             // six hours into the month, its rows its own month's
             payer.now = T0 + 6 * crate::ledger::HOUR_MS;
             payer.ledger.money.awake_waived_ms = used;
@@ -386,6 +393,18 @@ mod tests {
                 assert_eq!(q.charge_micros, Some(*c), "used {used}: {items:?} quoted what the ledger charged");
             }
             assert_eq!(total, charged.iter().sum::<i64>(), "used {used}: the quote's total");
+            // the flag off (`SeatAwake::Waived`, master's before it): the
+            // same seat's awake time is quoted and charged nothing, its
+            // status naming no bound, whatever its head counted
+            let mut waived = Payer::on(Plan::SeatAlwaysOn);
+            waived.now = payer.now;
+            waived.ledger.money.awake_waived_ms = used;
+            assert_eq!(waived.status().awake, None, "no bound is told");
+            let (quoted, total) = quote(&items, &waived.book.clone(), &models, &waived.status(), &counted());
+            let charged: i64 = calls.iter().map(|c| waived.charged(&row, *c)).sum();
+            assert_eq!((total, charged), (0, 0), "used {used}: waived whole");
+            assert!(quoted.iter().all(|q| q.charge_micros == Some(0)));
+            assert_eq!(waived.ledger.money.awake_waived_ms, used, "and counted nowhere");
         }
     }
 

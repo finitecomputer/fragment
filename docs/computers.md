@@ -11,7 +11,13 @@ between a runtime and the platform is the bridge (docs/bridge.md).
 
 ## What a computer is
 
-- One per agent (a computer per agent, 2026-11-24): Add agent and the
+- One per agent (a computer per agent, 2026-11-24), where the
+  `computer_per_agent` flag (FIN-940, `fragment_core::flags`) is on for
+  its person: on in preview, off in production until its new computers
+  wake fast there (FPAC). Off, every agent runs on its person's own
+  computer, as before: `POST /api/computers {agent}` makes or answers
+  theirs, no team folder is made, and a $200 seat's awake time is waived
+  whole (docs/ledger.md). On, Add agent and the
   first run make each new agent a computer of its own, `computer:<24
   hex>`, its id derived from the agent's identity by the function that
   derives a person's (`fragment_core::computer::default_computer_of`), so
@@ -1779,13 +1785,13 @@ gates it.
 Awake time, operator keys' calls, model calls, and what it keeps in the
 platform's bucket (its saves and its disk, counted daily) are metered to
 the computer's owner (docs/ledger.md, "Who pays" and "A computer's
-storage").
-
-Awake time, operator keys' calls and model calls are metered to the
-computer's owner, and its saves are not (docs/ledger.md, "Who pays"). A
-$200 seat's awake time is included up to one computer-month (744 hours)
+storage"). A $200 seat's always-on computer's awake time is not metered,
+and its seat's ledger waives the rest of its awake time whole (decision
+25), but where the `computer_per_agent` flag is on for its owner: there
+the seat's awake time is included up to one computer-month (744 hours)
 a month, all its person's computers together, its always-on one's hours
-metered and counted too; past it, it is charged from their credit
+metered and counted too (the lifecycle's `Rules::meter_always_on`); past
+it, it is charged from their credit
 (`fragment_core::ledger::SEAT_AWAKE_INCLUDED_MS`). The seat's always-on
 computer is their computer from before, else their first agent's own,
 each push telling the other it is not before it tells the seat's it is

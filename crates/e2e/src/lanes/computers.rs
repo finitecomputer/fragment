@@ -37,6 +37,8 @@ use serde_json::{json, Value};
 
 use sha2::{Digest, Sha256};
 
+use fragment_core::flags::Flag;
+
 use super::jobs::{events, records};
 use super::ledger::{charged, entries, quiet, usage};
 use crate::api::{Api, Call, Socket};
@@ -3755,7 +3757,9 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
         }
     }
     deleted_agent_leaves(s, api, &owner, &id, &chat_name, chat["viewToken"].as_str().unwrap_or(""), &identity)?;
-    own_computers(s, api, scripted, wake)?;
+    if !s.flag_on(Flag::ComputerPerAgent) {
+        their_computer_while_the_flag_is_off(s, api)?;
+    }
 
     // its ports, on its own origin, for its owner
     let r = api.signed(&stranger, "POST", &format!("/api/computers/{id}/ports/6080/ticket"), Some(&json!({})))?;
@@ -4254,7 +4258,6 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
         s.ok(dns, !dropping.is_empty() && asked == 0 && r.body["phase"] == "asleep", json!({ "sidecars": dropping.len(), "asked": asked }));
     }
     made_while_its_seat_sync_fails(s, &api)?;
-    seat_of_an_agents_own(s, &api)?;
 
     // at zero credit agents stop, and no wake starts (decision 27): an
     // operator makes its owner a guest
@@ -4278,6 +4281,83 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
     let v = api.signed(&owner, "GET", &format!("/api/computers/{id}"), None)?;
     s.ok("nor does its owner's restart: the ledger refuses it too, and it stays asleep", r.status == 403 && r.text.contains("a guest pays for nothing") && v.body["phase"] == "asleep", &r);
     start_line_checks(s, &id);
+    a_computer_per_agent(s, &api, scripted, wake)
+}
+
+/// A computer per agent (#1537) where its flag is on (FIN-940): locally,
+/// on a node started with `computer_per_agent` on, then the run's node
+/// again (as the disks lane does); hosted, as the deployment's config has
+/// it (`E2E_FLAGS`), or skipped.
+fn a_computer_per_agent(s: &mut Suite, api: &Api, scripted: bool, wake: Duration) -> Result<()> {
+    if s.flag_on(Flag::ComputerPerAgent) {
+        own_computers(s, api, scripted, wake)?;
+        return seat_of_an_agents_own(s, api);
+    }
+    if s.hosted() {
+        for label in PER_AGENT {
+            s.skip(label, "the deployment's computer_per_agent flag is off (E2E_FLAGS)");
+        }
+        return Ok(());
+    }
+    s.stop()?;
+    let on = s.start_flagged(r#"{"computer_per_agent": true}"#)?;
+    let checked = own_computers(s, &on, scripted, wake).and_then(|()| seat_of_an_agents_own(s, &on));
+    s.stop()?;
+    s.start(false)?;
+    checked
+}
+
+/// The checks a computer per agent makes (`own_computers`,
+/// `seat_of_an_agents_own`), each said once when they are skipped.
+const PER_AGENT: [&str; 4] = [
+    "an agent's own computer is made by its agent fragment's name, asleep, its id its key's",
+    "each agent runs on its own computer, alone",
+    "an ask crosses computers: the asked agent's own computer wakes and answers, its answer signed by it on the asker's tasks, taken by the asker's computer once its question vouches for it, the hand-off counted",
+    "a $200 seat of a person whose agent has a computer of its own keeps that one always on",
+];
+
+/// The `computer_per_agent` flag off (FIN-940; production's): an agent
+/// named to `POST /api/computers` gets no computer of its own, but its
+/// person's, made or found, as before a computer per agent; the agent runs
+/// there beside their others, and their list is that one computer.
+/// Invalid: a stranger naming it still gets their own computer, never one
+/// of the agent's. Replay: made again, the same.
+fn their_computer_while_the_flag_is_off(s: &mut Suite, api: &Api) -> Result<()> {
+    let owner = api.person()?;
+    let owner_id = api.identity(&owner)?;
+    let theirs = fragment_core::computer::default_computer_of(&owner_id);
+    let mut agents = vec![];
+    for label in ["elm", "ash"] {
+        let name = s.named(api, &owner, label)?;
+        let made = s.create(api, &owner, &name)?;
+        s.commit(&made, &[("fragment.json", Some(KIND_AGENT_JSON))]);
+        s.deploy(&made);
+        members_only(api, &owner, &name)?;
+        agents.push((name, made["npub"].as_str().unwrap_or("").to_string()));
+    }
+    let make = |of: &str| api.signed(&owner, "POST", "/api/computers", Some(&json!({ "agent": of })));
+    let (first, again) = (make(&agents[0].0)?, make(&agents[1].0)?);
+    let stranger = api.person()?;
+    let strangers = api.signed(&stranger, "POST", "/api/computers", Some(&json!({ "agent": agents[0].0 })))?;
+    let stranger_id = api.identity(&stranger)?;
+    s.ok(
+        "the computer_per_agent flag off: an agent named gets its person's own computer, made again the same, never one of its own",
+        first.status == 200
+            && first.body["computer"] == theirs.as_str()
+            && again.body["computer"] == theirs.as_str()
+            && agents.iter().all(|(_, key)| first.body["computer"] != fragment_core::computer::default_computer_of(key).as_str())
+            && strangers.body["computer"] == fragment_core::computer::default_computer_of(&stranger_id).as_str(),
+        json!({ "first": first.body, "again": again.body, "stranger": strangers.body }),
+    );
+    for (name, _) in &agents {
+        api.signed(&owner, "PUT", &format!("/api/computers/{theirs}/agents/{name}"), Some(&json!({})))?;
+    }
+    let listed = api.signed(&owner, "GET", "/api/computers", None)?;
+    let ids: Vec<&str> = listed.body["computers"].as_array().into_iter().flatten().filter_map(|c| c["computer"].as_str()).collect();
+    let on_it = listed.body["computers"][0]["agents"].as_array().map(Vec::len);
+    s.ok("both run on it, beside each other, and their list is that one computer", listed.status == 200 && ids == [theirs.as_str()] && on_it == Some(2), &listed);
+    let seat = api.signed(&owner, "GET", "/api/seat", None)?;
+    s.ok("their pages are told no flag", seat.status == 200 && seat.body["flags"] == json!([]), &seat.body);
     Ok(())
 }
 

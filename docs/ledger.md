@@ -113,8 +113,13 @@ A self-hosted node's celld honors `allowUnconfirmed` the same way from
 finitecomputer/celld#33 (no gate waits on such a write); one without it holds
 the answer for the count as for any write.
 
-**A $200 seat's awake time** (decision 25) is included up to one
-computer-month a month, all its person's computers together (Paul,
+**A $200 seat's awake time** (decision 25) is waived whole, its rows
+charged nothing and counted nowhere, and its always-on computer's not
+metered, but where the `computer_per_agent` flag (FIN-940) is on for its
+person: the cell binds each ledger it reads to one way or the other
+(`Ledger::bind_seat_awake`, never written in the head), so a flag turned
+off waives the rest of the month whole. Where it is on, it is included
+up to one computer-month a month, all its person's computers together (Paul,
 2026-11-20 and 11-23; a computer per agent): `SEAT_AWAKE_INCLUDED_MS`,
 744 hours, a 31-day month of one computer, so one computer that never
 sleeps is never charged. An always-on computer's hours are metered and

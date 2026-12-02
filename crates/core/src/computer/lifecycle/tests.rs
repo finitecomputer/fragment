@@ -445,23 +445,45 @@ fn the_owner_puts_it_to_sleep() {
     assert!(l.apply(Event::Sleep, T + 10_000).actions.is_empty(), "asleep, a sleep does nothing");
 }
 
-/// Goal: an always-on computer never sleeps (decision 25), and its awake
-/// time is metered as any computer's: its seat's ledger lets it off within
-/// the seat's monthly bound, all its person's computers together (a
-/// computer per agent), so another computer's hours never ride free.
+/// Goal: an always-on computer never sleeps and its awake time is not
+/// metered (decision 25), under the default rules (the
+/// `computer_per_agent` flag off).
 #[test]
-fn always_on_never_sleeps_and_meters() {
+fn always_on_never_sleeps_nor_meters() {
     let mut l = Lifecycle::new();
     let s = l.apply(Event::AlwaysOn { on: true }, T);
     assert_eq!(s.actions, vec![Action::Start { generation: 1 }]);
     l.apply(Event::Ready { generation: 1 }, T + 3_000);
-    let mut metered = 0;
     for i in 1..20 {
         let s = l.apply(Event::Alarm, T + i * IDLE_MS);
+        assert!(s.actions.is_empty(), "{s:?}");
+    }
+}
+
+/// Goal: where its rules meter it (`Rules::meter_always_on`: the
+/// `computer_per_agent` flag on), an always-on computer still never sleeps
+/// (decision 25), and its awake time is metered as any computer's: its
+/// seat's ledger lets it off within the seat's monthly bound, all its
+/// person's computers together (a computer per agent), so another
+/// computer's hours never ride free. The rule is never stored: a step
+/// under the default rules meters it no more.
+#[test]
+fn always_on_meters_where_its_rules_say() {
+    let rules = Rules { meter_always_on: true, ..Rules::default() };
+    let mut l = Lifecycle::new();
+    let s = l.apply_with(Event::AlwaysOn { on: true }, T, &rules);
+    assert_eq!(s.actions, vec![Action::Start { generation: 1 }]);
+    l.apply_with(Event::Ready { generation: 1 }, T + 3_000, &rules);
+    let mut metered = 0;
+    for i in 1..20 {
+        let s = l.apply_with(Event::Alarm, T + i * IDLE_MS, &rules);
         assert!(s.actions.iter().all(|a| matches!(a, Action::Meter { .. })), "nothing but its meter: {s:?}");
         metered += s.actions.iter().map(|a| match a { Action::Meter { from_ms, to_ms } => to_ms - from_ms, _ => 0 }).sum::<i64>();
     }
     assert_eq!(metered, T + 19 * IDLE_MS - (T + 3_000), "every awake moment from its start's ready, once");
+    let read = Lifecycle::read(&serde_json::to_string(&l).expect("it serializes")).expect("it reads").0;
+    assert!(!read.meter_always_on, "the rule is the step's, never kept");
+    assert!(l.apply(Event::Alarm, T + 20 * IDLE_MS).actions.is_empty(), "the default rules meter it no more");
 }
 
 /// Goal (FIN-868): a move's import reading its stage after its agent's
@@ -1050,7 +1072,7 @@ fn a_wake_never_cancels_its_owners_sleep_nor_a_stop() {
     assert_eq!(owed(&mut l, &s, T + IDLE_MS + 5_000).actions, vec![Action::Start { generation: g + 1 }]);
     // its stop begun, its saves failed past their bound
     let (mut l, g, _) = idle_sleep(true);
-    let s = l.apply_with(Event::SaveFailed { generation: g, seq: 1, why: "no room".into() }, T + IDLE_MS + 1_000, &Rules { unsaved_max_ms: 0 });
+    let s = l.apply_with(Event::SaveFailed { generation: g, seq: 1, why: "no room".into() }, T + IDLE_MS + 1_000, &Rules { unsaved_max_ms: 0, ..Rules::default() });
     assert_eq!(s.actions.last(), Some(&Action::Stop { generation: g, saved: false }), "{s:?}");
     woken(&mut l, T + IDLE_MS + 2_000);
     // stored in its stop by a release before saves were its own (no save step)
@@ -1434,7 +1456,7 @@ fn a_disks_sleep_never_stops_with_writes_unshipped() {
     late.set_disk();
     let g = started(&mut late, T);
     let (_, slept) = run_alarms(&mut late, T + 2 * IDLE_MS);
-    let s = late.apply_with(Event::Held { generation: g, held: false }, slept.expect("it sleeps") + 45_500, &Rules { unsaved_max_ms: 0 });
+    let s = late.apply_with(Event::Held { generation: g, held: false }, slept.expect("it sleeps") + 45_500, &Rules { unsaved_max_ms: 0, ..Rules::default() });
     assert_eq!(s.actions.iter().filter(|a| matches!(a, Action::Stop { saved: false, .. })).count(), 1, "{s:?}");
     assert!(matches!(s.note, SaveNote::Says(_)), "it says so: {:?}", s.note);
 }
@@ -1479,7 +1501,7 @@ fn a_disks_stop_kept_for_its_final_flush_is_never_its_owners_time() {
     let g = started(&mut late, T);
     let (_, slept) = run_alarms(&mut late, T + 2 * IDLE_MS);
     let stop = slept.expect("it sleeps") + 45_500;
-    let s = late.apply_with(Event::Held { generation: g, held: false }, stop, &Rules { unsaved_max_ms: 0 });
+    let s = late.apply_with(Event::Held { generation: g, held: false }, stop, &Rules { unsaved_max_ms: 0, ..Rules::default() });
     assert_eq!(s.actions.iter().filter(|a| matches!(a, Action::Stop { saved: false, .. })).count(), 1, "{s:?}");
     let mut all = meters(&s.actions);
     all.extend(through(&mut late, stop, 10, Event::AsleepUnshipped { generation: g }));

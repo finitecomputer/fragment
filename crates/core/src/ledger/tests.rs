@@ -91,6 +91,14 @@ impl World {
         w
     }
 
+    /// `seat`'s, its seat's awake time bounded (`SeatAwake::Bounded`: the
+    /// `computer_per_agent` flag on).
+    fn bounded() -> World {
+        let mut w = World::seat();
+        w.ledger.bind_seat_awake(SeatAwake::Bounded);
+        w
+    }
+
     fn apply(&mut self, op: &Op) -> Result<Outcome, Refused> {
         apply(&mut self.ledger, &mut self.store, op, self.now, &mut self.book)
     }
@@ -804,7 +812,7 @@ fn charged_by(w: &mut World, batch: &str, rows: Vec<MeterRow>) -> i64 {
 /// first hour.
 #[test]
 fn a_seats_included_awake_time_is_pooled_and_bounded() {
-    let mut w = World::seat();
+    let mut w = World::bounded();
     w.ok(plan("p2", Plan::SeatAlwaysOn));
     w.now = T0 + 20 * DAY_MS;
     let hours = |n: i64| n * HOUR_MS;
@@ -826,7 +834,7 @@ fn a_seats_included_awake_time_is_pooled_and_bounded() {
     let now = w.now;
     assert_eq!(charged_by(&mut w, "b4", vec![awake_row("a:5", one, hours(1), now)]), 0);
     // a $100 seat's awake time is charged from its first hour, and says no bound
-    let mut seat = World::seat();
+    let mut seat = World::bounded();
     let at = seat.now;
     assert_eq!(charged_by(&mut seat, "b1", vec![awake_row("a:1", one, hours(1), at)]), hour);
     assert_eq!(seat.status().awake, None);
@@ -839,7 +847,7 @@ fn a_seats_included_awake_time_is_pooled_and_bounded() {
 /// row's reference is refused and spends nothing.
 #[test]
 fn a_replayed_row_never_spends_included_hours_twice() {
-    let mut w = World::seat();
+    let mut w = World::bounded();
     w.ok(plan("p2", Plan::SeatAlwaysOn));
     let rows = vec![awake_row("a:1", "computer:0a1b", 700 * HOUR_MS, T0), awake_row("a:2", "computer:2c3d", 43 * HOUR_MS, T0)];
     assert_eq!(charged_by(&mut w, "b1", rows.clone()), 0);
@@ -861,7 +869,7 @@ fn a_replayed_row_never_spends_included_hours_twice() {
 /// bound, kept for them), then November whole the same way.
 #[test]
 fn one_computer_is_never_charged_for_being_awake() {
-    let mut w = World::seat();
+    let mut w = World::bounded();
     w.ok(plan("p2", Plan::SeatAlwaysOn));
     let five = 5 * 60_000;
     let rows_from = |start: i64, n: i64| -> Vec<MeterRow> { (0..n).map(|i| awake_row(&format!("awake:0a1b:{}", start + i * five), "computer:0a1b", five, start + i * five)).collect() };
@@ -898,7 +906,7 @@ fn a_row_counts_in_the_months_its_time_falls_in() {
     let december = Month::parse("2026-12").expect("a month").start_ms();
     let january = Month::parse("2027-01").expect("a month").start_ms();
     assert_eq!((january - december) / DAY_MS, 31);
-    let mut w = World::seat();
+    let mut w = World::bounded();
     w.ok(plan("p2", Plan::SeatAlwaysOn));
     let quarter = 15 * 60_000;
     // rows of an hour, each ending at a quarter past, from December's first quarter past
@@ -939,7 +947,7 @@ fn a_row_counts_in_the_months_its_time_falls_in() {
 fn a_rows_minutes_ahead_of_the_month_are_not_charged_against_it() {
     let january = Month::parse("2027-01").expect("a month").start_ms();
     let february = Month::parse("2027-02").expect("a month").start_ms();
-    let mut w = World::seat();
+    let mut w = World::bounded();
     // the ledger in January's last minutes
     w.now = february - 3 * 60_000;
     w.ok(plan("p2", Plan::SeatAlwaysOn));
@@ -960,14 +968,36 @@ fn a_rows_minutes_ahead_of_the_month_are_not_charged_against_it() {
 /// with none of it used yet.
 #[test]
 fn a_head_from_before_the_bound_reads() {
-    let mut w = World::seat();
+    let mut w = World::bounded();
     w.ok(plan("p2", Plan::SeatAlwaysOn));
     let mut head = serde_json::to_value(&w.ledger).expect("a head serializes");
     let money = head["money"].as_object_mut().expect("its money");
     assert!(money.remove("awake_waived_ms").is_some(), "a head keeps the count");
-    let read: Ledger = serde_json::from_value(head).expect("an older head reads");
+    let mut read: Ledger = serde_json::from_value(head).expect("an older head reads");
+    read.bind_seat_awake(SeatAwake::Bounded);
     read.assert_valid();
     assert_eq!(read.status(&w.store, w.now, &w.book).awake.map(|a| a.used_ms), Some(0));
+}
+
+/// The `computer_per_agent` flag off (`SeatAwake::Waived`, every ledger's
+/// way before a computer per agent; decision 25): a $200 seat's awake time
+/// is waived whole, however many hours and computers, counted nowhere and
+/// told as no bound, and the waiver is never written in the head, so a
+/// head read back is bound again by its reader. Valid: two computers' rows
+/// past 744 hours. Replay: the same batch is the same answer.
+#[test]
+fn a_seats_awake_time_is_waived_whole_while_its_flag_is_off() {
+    let mut w = World::seat();
+    w.ok(plan("p2", Plan::SeatAlwaysOn));
+    w.now = T0 + 20 * DAY_MS;
+    let hours = |n: i64| n * HOUR_MS;
+    let rows = vec![awake_row("a:1", "computer:0a1b", hours(500), w.now), awake_row("a:2", "computer:2c3d", hours(400), w.now)];
+    assert_eq!(charged_by(&mut w, "both", rows.clone()), 0, "900 hours on two computers, waived whole");
+    assert_eq!(charged_by(&mut w, "both", rows), 0, "a replay too");
+    assert_eq!((w.ledger.money.awake_waived_ms, w.ledger.money.awake_waived_before_ms), (0, 0), "counted nowhere");
+    assert_eq!(w.ledger.status(&w.store, w.now, &w.book).awake, None, "no bound is told");
+    let head = serde_json::to_value(&w.ledger).expect("a head serializes");
+    assert!(head.get("seat_awake").is_none(), "the waiver is the reader's, never the head's");
 }
 
 // Sweeps

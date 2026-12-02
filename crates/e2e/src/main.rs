@@ -548,6 +548,13 @@ pub struct Suite {
     door_url: Option<String>,
     /// The next node's shape (`start_as_browsers_see_it`).
     shape: Shape,
+    /// The run's feature flags (`E2E_FLAGS`, the deploy config's `flags`
+    /// as JSON; FIN-940): each node's, and a hosted deployment's as its
+    /// config has them. None: every flag off, as production's.
+    flags: Option<String>,
+    /// The running node's flags, as it started (`start_flagged` gives one
+    /// others): what `flag_on` reads.
+    node_flags: Option<String>,
     /// Where the node's secrets are (`FRAGMENT_E2E_SECRETS`, `secrets_of`):
     /// wrangler's local store, or celld's secrets backend.
     secrets: devstack::Secrets,
@@ -964,6 +971,22 @@ impl Suite {
         started
     }
 
+    /// Whether `flag` is on for the deployment: the running node's flags
+    /// (a hosted run's, as `E2E_FLAGS` says its config has them).
+    pub fn flag_on(&self, flag: fragment_core::flags::Flag) -> bool {
+        let flags = if self.hosted() { self.flags.as_deref() } else { self.node_flags.as_deref() };
+        flags.map(|f| fragment_core::flags::Flags::parse(f).expect("E2E_FLAGS are a deploy config's flags")).is_some_and(|f| f.on(flag, fragment_core::flags::For::Deployment))
+    }
+
+    /// Starts the node with `flags` (the deploy config's `flags` as JSON)
+    /// in place of the run's: a lane that proves a flag's feature.
+    pub fn start_flagged(&mut self, flags: &str) -> Result<Api> {
+        let run = self.flags.replace(flags.to_string());
+        let started = self.start(false);
+        self.flags = run;
+        started
+    }
+
     /// Starts the node with its stub's new computers on disks
     /// (`Shape::Disks`).
     pub fn start_on_disks(&mut self) -> Result<Api> {
@@ -1001,6 +1024,8 @@ impl Suite {
             // before the fleet seeds the local store in it again
             devstack::clear_state(&self.project)?;
         }
+        // its flags: the run's, or a lane's (`start_flagged`)
+        self.node_flags = self.flags.clone();
         let fleet = devstack::Fleet {
             host_secret: self.host_secret.clone(),
             codestorage_org: ORG.into(),
@@ -1101,9 +1126,10 @@ impl Suite {
             door_internet: self.links_simplex(),
             computer_unsaved_max_ms: Some(if self.shape == Shape::Disks { DISKS_UNSAVED_MAX_MS } else { UNSAVED_MAX_MS }),
             computer_disks: (self.shape == Shape::Disks).then(|| "stub".into()),
-            // every flag off, as production's: a lane that proves a flag's
-            // feature asks for a node with it on
-            flags: None,
+            // the run's (`E2E_FLAGS`), none by default, as production's: a
+            // lane that proves a flag's feature asks for a node with it on
+            // (`start_flagged`)
+            flags: self.node_flags.clone(),
             providers: Some({
                 let mut rows = swap_providers(Some(self.openrouter.node().oauth()))?;
                 // the identity door has no Pipes: a self-hosted box's catalog
@@ -1751,6 +1777,8 @@ fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun) -> 
         ram,
         shape: Shape::Plain,
         door_url: None,
+        flags: std::env::var("E2E_FLAGS").ok().filter(|f| !f.trim().is_empty()),
+        node_flags: None,
         secrets,
         containers_removed: false,
         node_computers,

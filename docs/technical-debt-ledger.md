@@ -1460,6 +1460,31 @@ unfinished design, not debt.
   (a Use it of its own in the setup dialog's note, or a lend token a tab
   carries), or every supported browser signs in the frame.
 
+## A computer per agent ships dark: the `computer_per_agent` flag
+
+- **Shortcut:** a computer per agent (#1537) is on only where its
+  deployment's `flags` turn `computer_per_agent` on for a person
+  (FIN-940): preview's config, not production's. Off, `POST
+  /api/computers {agent}` answers the person's own computer, the shell
+  makes no team folder, an always-on computer's awake time is not
+  metered (`Rules::meter_always_on`) and a $200 seat's is waived whole
+  (`SeatAwake::Waived`). The rest of #1537 runs either way, as it reads
+  only what a flag on made: every one of a person's computers listed,
+  wiped and exported, an own computer's agent kept to it, and the seat's
+  push choosing between theirs and their first agent's own.
+- **Why:** Paul, 2026-12-02: a computer per agent lands on master now, on
+  in preview, and reaches production once new computers wake fast there
+  (FPAC step 3): with each agent's computer of its own, a person's agents
+  would otherwise wait on cold starts.
+- **Risk:** two ways of a new agent's computer and of a seat's awake
+  time stay in the code: each check is one `flags.on` at the four places
+  above. A flag turned off after it was on leaves the own computers made
+  meanwhile running; the seat's awake time is waived whole from then.
+- **Delete when:** production turns it on for everyone and keeps it a
+  release: the flag, its four checks, `SeatAwake::Waived`,
+  `Rules::meter_always_on` and this entry go, and the deploy configs'
+  `flags` entry with them.
+
 ## Computers from before a computer per agent run several agents
 
 - **Shortcut:** since a computer per agent (2026-11-24), Add agent and the

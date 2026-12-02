@@ -1014,9 +1014,34 @@ pub struct Ledger {
     /// own row of the budget (`bind_org`).
     #[serde(skip)]
     org: Option<org::OrgTerms>,
+    /// How a $200 seat's awake time is let off here, never written in the
+    /// head either: the cell binds it as it reads one, from its deployment's
+    /// `computer_per_agent` flag for the payer (`bind_seat_awake`; FIN-940).
+    #[serde(skip)]
+    seat_awake: SeatAwake,
+}
+
+/// How a $200 seat's awake time is let off (decision 25), as the
+/// `computer_per_agent` flag (`fragment_core::flags`) says for its payer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SeatAwake {
+    /// Whole, every hour of it, its rows charged nothing and counted
+    /// nowhere: one computer a person (decision 13), and every ledger's
+    /// way while the flag is off.
+    #[default]
+    Waived,
+    /// Up to `SEAT_AWAKE_INCLUDED_MS` a month, pooled across its person's
+    /// computers (a computer per agent), the rest charged (`charge_for`).
+    Bounded,
 }
 
 impl Ledger {
+    /// How its seat's awake time is let off (`SeatAwake`), as the cell's
+    /// deployment says for this payer: bound as a head is read, never kept.
+    pub fn bind_seat_awake(&mut self, seat_awake: SeatAwake) {
+        self.seat_awake = seat_awake;
+    }
+
     /// A new person's ledger: a guest with no credit.
     pub fn new(now_ms: i64) -> Ledger {
         let money = Money {
@@ -1033,7 +1058,7 @@ impl Ledger {
             read_only: false,
             totals: Totals::default(),
         };
-        let ledger = Ledger { money, org: None };
+        let ledger = Ledger { money, org: None, seat_awake: SeatAwake::default() };
         ledger.assert_valid();
         ledger
     }
@@ -1153,7 +1178,9 @@ impl Ledger {
             standing: money.standing(),
             price_book: book.version,
             fragments,
-            awake: (money.plan == Plan::SeatAlwaysOn).then_some(AwakeIncluded { used_ms: money.awake_waived_ms, included_ms: SEAT_AWAKE_INCLUDED_MS }),
+            // only where its seat's hours are bounded: whole, there is no
+            // figure to tell (and a quote reads none as all of them)
+            awake: (money.plan == Plan::SeatAlwaysOn && self.seat_awake == SeatAwake::Bounded).then_some(AwakeIncluded { used_ms: money.awake_waived_ms, included_ms: SEAT_AWAKE_INCLUDED_MS }),
         }
     }
 
@@ -1172,7 +1199,9 @@ impl Ledger {
     }
 
     /// A usage's price and its charge here (`row_charge`). A $200 seat's
-    /// awake row counts in the bound of each month its time falls in: it
+    /// awake row, its awake time waived whole (`SeatAwake::Waived`), is
+    /// charged nothing and counted nowhere. Bounded, it counts in the bound
+    /// of each month its time falls in: it
     /// ends at `at_ms` and lasted its `ms`, so a row across a month's start
     /// is two parts, the earlier counted in the month before (kept for rows
     /// heard late), and a part in an older month, or in the next (a clock
@@ -1180,8 +1209,9 @@ impl Ledger {
     /// one computer is never charged for being awake, whatever its rows
     /// straddle. Nothing is changed when it is not priced.
     fn charge_for(&mut self, usage: &Usage, book: &PriceBook, at_ms: i64) -> Result<(Priced, i64), PriceError> {
-        let (Usage::Awake { instance, ms }, Plan::SeatAlwaysOn) = (usage, self.money.plan) else {
-            let (priced, charge, _) = row_charge(usage, book, self.money.plan, 0)?;
+        let (Usage::Awake { instance, ms }, Plan::SeatAlwaysOn, SeatAwake::Bounded) = (usage, self.money.plan, self.seat_awake) else {
+            // waived whole: every hour of a seat's left, so none is charged
+            let (priced, charge, _) = row_charge(usage, book, self.money.plan, i64::MAX)?;
             return Ok((priced, charge));
         };
         let priced = book.price(usage)?;

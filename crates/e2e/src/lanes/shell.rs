@@ -1606,12 +1606,16 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     let comped = api.signed(&s.operator, "POST", "/api/admin/seats", Some(&json!({ "email": email, "kind": "seat_always_on" })))?;
     b.eval(&page, "(document.getElementById('settings').click(), true)")?;
     let box_ = "[...document.querySelectorAll('#settings-page label')].find((l) => l.textContent.includes('Let my computer sleep'))?.querySelector('input')";
-    // the first agent's row is `which`, the Reader's its connector's
+    // the first agent's row is `which`; the Reader's, on a computer of its
+    // own (the computer_per_agent flag on), its connector's, else on the
+    // same computer, `which` too
+    let own = s.flag_on(fragment_core::flags::Flag::ComputerPerAgent);
     let of_first = |row: &str| row.replacen("[data-simplex-for]", &format!("[data-simplex-for={first_agent:?}]"), 1);
-    let readers = CONNECTOR_ROW.replacen("[data-simplex-for]", &format!("[data-simplex-for={:?}]", own_named(api, &session, "reader").unwrap_or_default()), 1);
+    let reader = own_named(api, &session, "reader").unwrap_or_default();
+    let readers = |which: &str| (if own { CONNECTOR_ROW } else { which }).replacen("[data-simplex-for]", &format!("[data-simplex-for={reader:?}]"), 1);
     let row_is = |which: &str| {
-        let (mine, other) = (of_first(which), of_first(if which == CONNECTOR_ROW { COMPUTER_ROW } else { CONNECTOR_ROW }));
-        format!("!!document.querySelector({mine:?}) && !document.querySelector({other:?}) && !!document.querySelector({readers:?})")
+        let (mine, other, theirs) = (of_first(which), of_first(if which == CONNECTOR_ROW { COMPUTER_ROW } else { CONNECTOR_ROW }), readers(which));
+        format!("!!document.querySelector({mine:?}) && !document.querySelector({other:?}) && !!document.querySelector({theirs:?})")
     };
     let kept_on = b.until(&page, &format!("!!({box_}) && !({box_}).checked && {}", row_is(COMPUTER_ROW)), std::time::Duration::from_secs(30));
     b.eval(&page, &format!("({box_}).click(), true"))?;
@@ -1624,7 +1628,11 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     let kept = b.eval(&page, "location.pathname === '/settings' && document.getElementById('build-prompt').value.endsWith('kept as typed')")?;
     b.eval(&page, "(document.getElementById('build-prompt').value = document.getElementById('build-prompt').value.replace('kept as typed', ''), true)")?;
     s.ok(
-        "an always-on computer whose image does SimpleX keeps its agent's SimpleX (its computer's Set up), another agent's on its own computer its connector's still; let sleep from Billing with Settings left open, its connector's; kept on again, its computer's; its image no longer doing it, its connector's, with nothing else on the page redrawn",
+        if own {
+            "an always-on computer whose image does SimpleX keeps its agent's SimpleX (its computer's Set up), another agent's on its own computer its connector's still; let sleep from Billing with Settings left open, its connector's; kept on again, its computer's; its image no longer doing it, its connector's, with nothing else on the page redrawn"
+        } else {
+            "an always-on computer whose image does SimpleX keeps its agents' SimpleX (its computer's Set up), both on it (the computer_per_agent flag off); let sleep from Billing with Settings left open, their connector's; kept on again, its computer's; its image no longer doing it, their connector's, with nothing else on the page redrawn"
+        },
         on.status == 200 && comped.status == 200 && kept_on && sleeps && back && off.status == 200 && off.body["simplex"] == false && followed && kept == json!(true),
         json!({ "on": on.body, "comped": comped.status, "keptOn": kept_on, "sleeps": sleeps, "back": back, "off": off.body, "followed": followed, "kept": kept, "simplex": b.eval(&page, "document.getElementById('settings-simplex')?.innerText ?? ''")? }),
     );
@@ -2741,10 +2749,21 @@ fn faces_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, me: &Person,
     }
     b.viewport(page, 1280, 800, false)?;
     b.color_scheme(page, "light")?;
+    // Add's agent on its own computer where the computer_per_agent flag
+    // is on (FIN-940), else on their one computer, beside their others
+    let per_agent = s.flag_on(fragment_core::flags::Flag::ComputerPerAgent);
+    let alone = match per_agent {
+        true => mine["agents"].as_array().map(Vec::len) == Some(1),
+        false => computers.body["computers"].as_array().map(Vec::len) == Some(1),
+    };
     s.ok(
-        "a computer per agent: Add's agent runs on its own computer, whose card is on the agent's own in Settings (its state and Restart), and Settings has no Computer section of its own",
-        carded && seen["id"] == mine["computer"] && mine["agents"].as_array().map(Vec::len) == Some(1) && seen["headings"].as_array().is_some_and(|h| !h.contains(&json!("Computer"))),
-        json!({ "seen": seen, "computer": mine }),
+        if per_agent {
+            "a computer per agent: Add's agent runs on its own computer, whose card is on the agent's own in Settings (its state and Restart), and Settings has no Computer section of its own"
+        } else {
+            "the computer_per_agent flag off: Add's agent runs on their one computer, whose card is on the agent's own in Settings (its state and Restart), and Settings has no Computer section of its own"
+        },
+        carded && seen["id"] == mine["computer"] && alone && seen["headings"].as_array().is_some_and(|h| !h.contains(&json!("Computer"))),
+        json!({ "seen": seen, "computer": mine, "computers": computers.body["computers"].as_array().map(Vec::len) }),
     );
     // the chat: its header in the shell (the chat's own title), and its page
     open_row(b, page, chat, wait)?;

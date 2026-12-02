@@ -93,10 +93,12 @@ const promptDeck = { hand: APP_PROMPTS.map((_, i) => i).slice(0, PROMPT_HAND), d
 // failed (what an earlier one said stays: a failure is not "none");
 // notices: what they are told, in the server's words (`GET /api/notices`):
 // their computer's, and the invites waiting on their emails;
-// seat: theirs, as Settings last read it (`GET /api/seat`'s; none unread)
+// seat: theirs, as Settings last read it (`GET /api/seat`'s; none unread);
+// flags: the feature flags on for them (`GET /api/seat`'s `flags`, FIN-940:
+// fixed for a release, so read as the page starts; none unread)
 // What a late answer may still do: one latest ask a kind (asks.js)
 const asks = createAsks();
-const state = { me: null, guest: false, fragments: [], limits: null, notices: [], computers: [], computer: null, agents: new Map(), computerFailed: false, current: store.get(CURRENT, null), frames: new Map(), page: null, seat: null, making: null };
+const state = { me: null, guest: false, fragments: [], limits: null, notices: [], computers: [], computer: null, agents: new Map(), computerFailed: false, current: store.get(CURRENT, null), frames: new Map(), page: null, seat: null, flags: new Set(), making: null };
 
 // ---- the API, as this page calls it: the person's platform session ----
 class ApiError extends Error {
@@ -2550,7 +2552,10 @@ function openSettings(push = true, failed = null) { return settings.openSettings
 function reopenSettings(failed = null) { return settings.reopenSettings(failed); }
 function settingsAgentsChanged() { settings.agentsChanged(); }
 function skillsFragment() { return settings.skillsFragment(); }
-function sharedFragment() { return settings.sharedFragment(); }
+// their team folder (~/shared), made with an agent only where each new
+// agent gets a computer of its own (the `computer_per_agent` flag): else
+// none, as before
+function sharedFragment() { return state.flags.has("computer_per_agent") ? settings.sharedFragment() : Promise.resolve(null); }
 $("settings").onclick = () => openSettings().catch((e) => notice("Settings did not open", e.message));
 
 const { connectionsSection } = createConnections({
@@ -2770,6 +2775,7 @@ async function start(open) {
   // they have is unknown, not nothing, so the page waits as it starts
   if (reads.listFailed) throw new ApiError(503, "deploying", UPDATING);
   setGuest(!!mine?.guest);
+  state.flags = new Set(mine?.flags ?? []);
   watchList();
   if (!open && location.pathname === WELCOME) return welcome();
   // the first agent is made at home; settings open as asked, chats or not;

@@ -1248,8 +1248,14 @@ impl ComputerCell {
     }
 
     /// The deployment's rules for its lifecycle.
+    /// Its deployment's rules for its lifecycle: an always-on computer's
+    /// awake time metered toward its seat's pooled bound only where the
+    /// `computer_per_agent` flag is on for its owner (FIN-940); none made
+    /// yet, the flag's off.
     fn rules(&self) -> Rules {
-        Rules { unsaved_max_ms: self.cfg.computer_unsaved_max_ms }
+        let owner = self.meta(MetaKey::Owner).ok().flatten();
+        let meter_always_on = owner.is_some_and(|o| self.cfg.flags.on(fragment_core::flags::Flag::ComputerPerAgent, fragment_core::flags::For::Person(&o)));
+        Rules { unsaved_max_ms: self.cfg.computer_unsaved_max_ms, meter_always_on }
     }
 
     fn host(&self) -> CellResult<JsValue> {
@@ -5712,7 +5718,12 @@ pub(crate) async fn route(env: &Env, who: &str, kind: IdentityKind, method: Meth
         (Method::Get, []) => listed(env, who).await,
         (Method::Post, []) => {
             let asked: MakeComputer = if body.iter().all(u8::is_ascii_whitespace) { MakeComputer::default() } else { crate::json_body(body)? };
-            let Some(fragment) = asked.agent else { return forward(env, who, method, &fragment_core::computer::default_computer_of(who), rest, &[]).await };
+            // an agent's own computer only where the `computer_per_agent`
+            // flag is on for them (FIN-940): off, the agent named runs on
+            // their own computer, made or found, as before a computer per
+            // agent, and nothing of its own is made
+            let own = Config::from_env(env).flags.on(fragment_core::flags::Flag::ComputerPerAgent, fragment_core::flags::For::Person(who));
+            let Some(fragment) = asked.agent.filter(|_| own) else { return forward(env, who, method, &fragment_core::computer::default_computer_of(who), rest, &[]).await };
             if !fragment_proto::valid_fragment_name(&fragment) {
                 return Err(CellError::invalid("agent: an agent fragment of yours, by its name"));
             }

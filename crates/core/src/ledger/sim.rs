@@ -18,7 +18,9 @@
 //!   changes nothing;
 //! - a $200 seat's awake time is let off up to its monthly bound, all its
 //!   computers together, each new row of this month once: a replayed or
-//!   duplicated row never spends included hours twice;
+//!   duplicated row never spends included hours twice; with the
+//!   `computer_per_agent` flag off (some seeds), it is waived whole and
+//!   counted nowhere;
 //! - a twin fed the same operations at the same times, never restarted,
 //!   answers the same and ends in the same state.
 
@@ -254,6 +256,9 @@ struct Sim {
     batches: Vec<(Meter, i64)>,
     serial: u64,
     seat_seq: u64,
+    /// How its seat's awake time is let off: the cell's flag, bound on
+    /// each read of the head (a restart's too), never kept in it.
+    seat_awake: SeatAwake,
     book_version: u32,
     /// The configured book, as the release of the moment has it.
     book: PriceBook,
@@ -266,7 +271,10 @@ fn flash(input: u64, output: u64) -> Usage {
 
 impl Sim {
     fn new(seed: u64) -> Sim {
-        let ledger = Ledger::new(T0);
+        let mut ledger = Ledger::new(T0);
+        // a third of the seeds with the flag off
+        let seat_awake = if seed.is_multiple_of(3) { SeatAwake::Waived } else { SeatAwake::Bounded };
+        ledger.bind_seat_awake(seat_awake);
         let model = Model {
             plan: Plan::Guest,
             seat: SeatState::Active,
@@ -293,6 +301,7 @@ impl Sim {
             batches: Vec::new(),
             serial: 0,
             seat_seq: 0,
+            seat_awake,
             book_version: crate::price::DEFAULT_BOOK_VERSION,
             book: PriceBook::defaults(),
             stats: Stats::default(),
@@ -562,6 +571,11 @@ impl Sim {
             if !counted {
                 continue;
             }
+            // the flag off: let off whole, counted nowhere
+            if self.seat_awake == SeatAwake::Waived {
+                self.stats.awake_waived += 1;
+                continue;
+            }
             let [this, last, _] = awake_parts(row.at_ms, ms as i64, self.model.month);
             let (this_off, last_off) = (this.min(SEAT_AWAKE_INCLUDED_MS - self.model.awake_waived_ms - now), last.min(SEAT_AWAKE_INCLUDED_MS - self.model.awake_waived_before_ms - before));
             now += this_off;
@@ -692,7 +706,9 @@ impl Sim {
 
     fn restart(&mut self) {
         self.stats.restarts += 1;
-        let ledger: Ledger = serde_json::from_str(&serde_json::to_string(&self.ledger).unwrap()).unwrap();
+        let mut ledger: Ledger = serde_json::from_str(&serde_json::to_string(&self.ledger).unwrap()).unwrap();
+        // bound again as the cell binds a head it reads (`bind_seat_awake`)
+        ledger.bind_seat_awake(self.seat_awake);
         let store: Memory = serde_json::from_str(&serde_json::to_string(&self.store.inner).unwrap()).unwrap();
         assert_eq!(ledger, self.ledger, "the head reads back as it was written");
         assert_eq!(store, self.store.inner, "the store reads back as it was written");
