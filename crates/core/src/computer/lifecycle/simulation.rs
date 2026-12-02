@@ -393,7 +393,7 @@ fn simulated_interleavings_keep_the_invariants() {
                 reached[12] += u32::from(lost > 0);
             }
             // what its owner is told is its state's, whatever happened
-            let told = notices(&l, &saves, &images, &rules, None);
+            let told = notices(&l, &saves, &images, &rules);
             for n in &told {
                 match n {
                     ComputerNotice::WontWake { .. } => assert!(matches!(l.phase, Phase::Failed { .. }), "won't wake is told only of one that won't (seed {seed0})"),
@@ -418,21 +418,20 @@ fn simulated_interleavings_keep_the_invariants() {
                         reached[10] += 1;
                     }
                     ComputerNotice::DiskFilling { room, .. } => assert!(*room < ROOM_CLEAR_MIN, "a disk told filling has no clear room (seed {seed0}): {n:?}"),
-                    ComputerNotice::StoredLarge { .. } => panic!("no count is passed here, so none is told (seed {seed0})"),
                 }
             }
             // its owner puts an update off, now and then
             if let Some(ComputerNotice::Update { version, .. }) = told.iter().find(|n| matches!(n, ComputerNotice::Update { .. })) {
                 if rng(&mut seed).is_multiple_of(4) {
                     assert!(images.later(version), "an update told can be put off (seed {seed0})");
-                    assert!(!notices(&l, &saves, &images, &rules, None).iter().any(|n| matches!(n, ComputerNotice::Update { .. })), "put off, it is told no more (seed {seed0})");
+                    assert!(!notices(&l, &saves, &images, &rules).iter().any(|n| matches!(n, ComputerNotice::Update { .. })), "put off, it is told no more (seed {seed0})");
                 }
             }
             // its owner says they saw one, now and then
             if let Some(ComputerNotice::WentBack { life, .. }) = told.last() {
                 if rng(&mut seed).is_multiple_of(5) {
                     assert!(saves.saw(*life), "a loss told can be seen (seed {seed0})");
-                    assert!(!notices(&l, &saves, &images, &rules, None).iter().any(|n| matches!(n, ComputerNotice::WentBack { .. })), "seen, it is told no more (seed {seed0})");
+                    assert!(!notices(&l, &saves, &images, &rules).iter().any(|n| matches!(n, ComputerNotice::WentBack { .. })), "seen, it is told no more (seed {seed0})");
                 }
             }
         }

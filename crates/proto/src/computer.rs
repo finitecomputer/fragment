@@ -794,12 +794,6 @@ pub enum ComputerNotice {
         #[serde(default)]
         room: u64,
     },
-    /// Its disk keeps more in the platform's bucket than twice its size, as
-    /// its daily count last found it (docs/ledger.md, "A computer's
-    /// storage"): `bytes` its disk keeps there, `size` its disk's. Its owner
-    /// pays for what it keeps, so is told; nothing caps it (Paul,
-    /// 2026-12-01). A computer on a disk alone.
-    StoredLarge { bytes: u64, size: u64 },
 }
 
 /// `POST /api/computers/{id}/restart`: the start its owner restarts, as
@@ -950,9 +944,7 @@ mod tests {
         assert_eq!(serde_json::to_value(&update).unwrap(), serde_json::json!({ "kind": "update", "version": "0123456789ab" }));
         let waits = ComputerNotice::Update { version: "0123456789ab".into(), room_first: true };
         assert_eq!(serde_json::to_value(&waits).unwrap(), serde_json::json!({ "kind": "update", "version": "0123456789ab", "roomFirst": true }));
-        let stored = ComputerNotice::StoredLarge { bytes: 45_000_000_000, size: 20_971_520_000 };
-        assert_eq!(serde_json::to_value(&stored).unwrap(), serde_json::json!({ "kind": "stored_large", "bytes": 45_000_000_000u64, "size": 20_971_520_000u64 }));
-        for n in [unsaved, back, quiet, update, waits, stored] {
+        for n in [unsaved, back, quiet, update, waits] {
             assert_eq!(serde_json::from_value::<ComputerNotice>(serde_json::to_value(&n).unwrap()).unwrap(), n);
         }
         // a view from before notices reads as none, at no start

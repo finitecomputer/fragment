@@ -309,12 +309,6 @@ steps; its "no reply yet" waits until it is up):
   its next start runs, until its owner puts that version off. While its
   save may not restore beside the new image, it says to make room first,
   with no Restart (`roomFirst`; below, "An image's share of the disk").
-- `stored_large`: its disk keeps more than twice its size in the bucket,
-  as its last daily count found (docs/ledger.md, "A computer's storage";
-  `Stored::told`): what it keeps, the disk's size, and a month of it at
-  the deployment's price. Told, never capped (Paul, 2026-12-01), with
-  nothing to do. Its owner's Storage says what it keeps all the time
-  (`kept`: its saves and its disk together, and a month of them).
 
 The platform posts none of them in a chat: a chat's records are its
 people's and agents' (docs/chat-records.md). Its owner reads them in words
@@ -323,6 +317,12 @@ Notices): the computer says each one itself (`fragment_core::computer::said`),
 with its actions' routes (Restart, OK `…/notices/seen`, Later
 `…/notices/later`, Get help), and the shell
 draws them over every chat and Settings with no code of its own for any.
+
+What it keeps in the bucket is no notice, however much: its owner's
+Storage says it all the time (`kept`: its saves and its disk together, as
+its last daily count found, and a month of them at the deployment's
+price; docs/ledger.md, "A computer's storage"). Paul, 2026-12-02: "too
+minimal to bother the user about".
 
 - **One way back: Restart** (`POST /api/computers/{id}/restart`): the
   sleep and fresh start above. It names the start its owner saw, so

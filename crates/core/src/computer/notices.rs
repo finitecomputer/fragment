@@ -7,7 +7,6 @@ use crate::computer::images::{version_running, Images};
 use crate::computer::lifecycle::{Lifecycle, Phase, Rules};
 use crate::computer::limits::UNSAVED_NOTICE_FAILURES;
 use crate::computer::saves::{loss_cause, Saves};
-use crate::computer::stored::Stored;
 
 /// A support link is at most this long.
 pub const SUPPORT_URL_MAX_BYTES: usize = 512;
@@ -46,12 +45,9 @@ pub fn support_url_ok(url: &str) -> bool {
 ///   takes the new version anyway;
 /// - `disk_filling`: a read found its disk with at most `ROOM_TOLD_MAX` of
 ///   room (`disk::room`: what a restore of its save leaves), and none since
-///   found clearly more (`disk_clear`);
-/// - `stored_large`: its disk keeps more than twice its size in the bucket,
-///   as its last daily count found (`Stored::told`; `stored`, none where
-///   it is not read).
-pub fn notices(life: &Lifecycle, saves: &Saves, images: &Images, rules: &Rules, stored: Option<&Stored>) -> Vec<ComputerNotice> {
-    let mut out = Vec::with_capacity(6);
+///   found clearly more (`disk_clear`).
+pub fn notices(life: &Lifecycle, saves: &Saves, images: &Images, rules: &Rules) -> Vec<ComputerNotice> {
+    let mut out = Vec::with_capacity(5);
     if let Phase::Failed { why, .. } = &life.phase {
         out.push(ComputerNotice::WontWake { why: why.clone() });
     }
@@ -111,8 +107,7 @@ pub fn notices(life: &Lifecycle, saves: &Saves, images: &Images, rules: &Rules, 
     if let Some(d) = saves.disk.filter(|_| saves.disk_told) {
         out.push(ComputerNotice::DiskFilling { total: d.total, free: d.free, room: crate::computer::disk::room(&d) });
     }
-    out.extend(stored.and_then(Stored::told));
-    assert!(out.len() <= 6, "one notice of each kind at most");
+    assert!(out.len() <= 5, "one notice of each kind at most");
     out
 }
 
@@ -135,7 +130,7 @@ mod tests {
     #[test]
     fn its_owner_is_told_once_what_a_start_went_back_to() {
         let rules = Rules::default();
-        let went_back = |c: &Computer| notices(&c.life, &c.saves, &c.images, &rules, None).into_iter().find(|n| matches!(n, ComputerNotice::WentBack { .. }));
+        let went_back = |c: &Computer| notices(&c.life, &c.saves, &c.images, &rules).into_iter().find(|n| matches!(n, ComputerNotice::WentBack { .. }));
         let mut c = Computer::new();
         c.wake();
         c.sleep(Some("b1"));
@@ -190,7 +185,7 @@ mod tests {
         // what it knows survives a restart of its Durable Object
         let back: Saves = serde_json::from_str(&serde_json::to_string(&c.saves).unwrap()).unwrap();
         assert_eq!(back, c.saves);
-        assert_eq!(notices(&c.life, &back, &c.images, &rules, None), notices(&c.life, &c.saves, &c.images, &rules, None));
+        assert_eq!(notices(&c.life, &back, &c.images, &rules), notices(&c.life, &c.saves, &c.images, &rules));
         // a record stored before notices reads as none told
         let mut v = serde_json::to_value(&c.saves).unwrap();
         for k in ["wentBack", "seen", "fresh"] {
@@ -216,7 +211,7 @@ mod tests {
     #[test]
     fn a_stop_that_lost_nothing_tells_nothing() {
         let rules = Rules::default();
-        let went_back = |c: &Computer| notices(&c.life, &c.saves, &c.images, &rules, None).into_iter().find(|n| matches!(n, ComputerNotice::WentBack { .. }));
+        let went_back = |c: &Computer| notices(&c.life, &c.saves, &c.images, &rules).into_iter().find(|n| matches!(n, ComputerNotice::WentBack { .. }));
         let mut c = Computer::new();
         c.wake();
         c.sleep(Some("b1"));
@@ -319,9 +314,9 @@ mod tests {
         let mut v = serde_json::to_value(&c.saves).unwrap();
         v["ended"].as_object_mut().unwrap().remove("quiet");
         let older: Saves = serde_json::from_value(v).unwrap();
-        assert!(notices(&c.life, &older, &c.images, &rules, None).iter().any(|n| matches!(n, ComputerNotice::WentBack { pending: true, .. })), "told as any loss");
+        assert!(notices(&c.life, &older, &c.images, &rules).iter().any(|n| matches!(n, ComputerNotice::WentBack { pending: true, .. })), "told as any loss");
         let back: Saves = serde_json::from_str(&serde_json::to_string(&c.saves).unwrap()).unwrap();
-        assert_eq!(notices(&c.life, &back, &c.images, &rules, None), notices(&c.life, &c.saves, &c.images, &rules, None), "the same after its Durable Object restarts");
+        assert_eq!(notices(&c.life, &back, &c.images, &rules), notices(&c.life, &c.saves, &c.images, &rules), "the same after its Durable Object restarts");
         // and a lifecycle stored before its work was kept counts none kept,
         // even after a save of its own
         assert!(c.come_up(next).rollback);
@@ -365,11 +360,11 @@ mod tests {
                 generation = next;
             }
         }
-        assert_eq!(notices(&c.life, &c.saves, &c.images, &rules, None), vec![ComputerNotice::WontWake { why: "the image would not pull".into() }]);
+        assert_eq!(notices(&c.life, &c.saves, &c.images, &rules), vec![ComputerNotice::WontWake { why: "the image would not pull".into() }]);
         let s = c.apply(Event::Restart { generation });
-        assert!(notices(&c.life, &c.saves, &c.images, &rules, None).is_empty() && c.life.starting(c.now), "starting again, its start owed");
+        assert!(notices(&c.life, &c.saves, &c.images, &rules).is_empty() && c.life.starting(c.now), "starting again, its start owed");
         let s = c.owed(&s);
         assert!(matches!(s.actions.first(), Some(Action::Start { .. })), "{s:?}");
-        assert!(notices(&c.life, &c.saves, &c.images, &rules, None).is_empty(), "starting again");
+        assert!(notices(&c.life, &c.saves, &c.images, &rules).is_empty(), "starting again");
     }
 }

@@ -3778,39 +3778,32 @@ fn storage_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &
         json!({ "said": said, "posted": posted, "sizes": sizes, "fits": fits, "room": room, "left": left }),
     );
     // what it keeps in the bucket (its daily count, FIN-783): its Storage's
-    // line, and past twice its disk the notice over Settings, as its owner
-    // sees them, at 1280 and 390 px, light and dark; then less again
+    // line, as its owner sees it, at 1280 and 390 px, light and dark; then
+    // less again. No notice, however much (Paul, 2026-12-02)
     let kept_set = super::computers::lever_with(api, &id, json!({ "op": "stored-disk", "data": 45_200_000_000u64 }))?;
     let kept_text = view()["kept"]["text"].as_str().unwrap_or("").to_string();
-    let title = shell(api, session, "GET", "/api/notices", None, &[])
-        .ok()
-        .and_then(|r| r.body["notices"].as_array().and_then(|l| l.iter().find(|n| n["kind"] == "stored_large").and_then(|n| n["title"].as_str().map(str::to_string))))
-        .unwrap_or_default();
     let kept_line = format!("{block}?.querySelector('.storage-kept')?.textContent === {}", json!(format!("Kept: {kept_text}")));
-    let told = format!("!!document.getElementById('computer-notices')?.innerText.includes({})", json!(title));
     let mut kept_shown = vec![];
     for (w, h, mobile) in [(1280, 900, false), (390, 844, true)] {
         b.viewport(page, w, h, mobile)?;
         b.reload(page)?;
-        kept_shown.push(b.until(page, &format!("{kept_line} && {told}"), wait));
+        kept_shown.push(b.until(page, &kept_line, wait));
         for scheme in ["dark", "light"] {
             b.color_scheme(page, scheme)?;
-            b.eval(page, "(scrollTo(0, 0), true)")?;
-            let _ = b.screenshot(page, &shots.join(format!("computer-told-stored-{w}-{scheme}.png")));
             b.eval(page, &format!("({block}?.querySelector('.storage-kept')?.scrollIntoView({{ block: 'center' }}), true)"))?;
             let _ = b.screenshot(page, &shots.join(format!("computer-storage-kept-{w}-{scheme}.png")));
         }
     }
     let kept_reset = super::computers::lever_with(api, &id, json!({ "op": "stored-disk", "data": 0 }))?;
     // keeping less: its line as its view says it now ("nothing yet" when
-    // nothing is kept), and no notice
+    // nothing is kept)
     let kept_after = view()["kept"]["text"].as_str().unwrap_or("").to_string();
     b.reload(page)?;
-    let quiet = b.until(page, &format!("!({told}) && {block}?.querySelector('.storage-kept')?.textContent === {}", json!(format!("Kept: {kept_after}"))), wait);
+    let quiet = b.until(page, &format!("{block}?.querySelector('.storage-kept')?.textContent === {}", json!(format!("Kept: {kept_after}"))), wait);
     s.ok(
-        "Storage says what its computer keeps in the bucket and a month of it; past twice its disk a notice says so over Settings; on a desktop and a phone, light and dark; keeping less, the notice goes",
-        kept_set.status == 200 && kept_text.ends_with(" a month") && !title.is_empty() && kept_shown.iter().all(|k| *k) && kept_reset.status == 200 && quiet,
-        json!({ "kept": kept_text, "title": title, "shown": kept_shown, "reset": kept_reset.status, "after": kept_after, "quiet": quiet }),
+        "Storage says what its computer keeps in the bucket and a month of it, on a desktop and a phone, light and dark; keeping less, it says so",
+        kept_set.status == 200 && kept_text.ends_with(" a month") && kept_shown.iter().all(|k| *k) && kept_reset.status == 200 && quiet,
+        json!({ "kept": kept_text, "shown": kept_shown, "reset": kept_reset.status, "after": kept_after, "quiet": quiet }),
     );
     // no room left (free below a restore's floor): Full, in red; room again after
     let full = super::computers::lever_with(api, &id, json!({ "op": "disk", "total": 20_000_002_048u64, "free": 200_000_000u64 }))?;

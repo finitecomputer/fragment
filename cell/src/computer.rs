@@ -1388,10 +1388,10 @@ impl ComputerCell {
 
     /// What its owner is told of it now (`fragment_core::computer::notices`).
     fn notices(&self) -> CellResult<Vec<ComputerNotice>> {
-        Ok(notices(&self.lifecycle()?, &self.saves()?, &self.images()?, &self.rules(), self.stored_shown().as_ref()))
+        Ok(notices(&self.lifecycle()?, &self.saves()?, &self.images()?, &self.rules()))
     }
 
-    /// Its storage count as its owner is shown it (`kept`, `stored_large`):
+    /// Its storage count as its owner is shown it (`kept`):
     /// best effort, so a read that fails never stops what its notices are
     /// read beside (a wake's events, a view); its billing reads it strictly.
     fn stored_shown(&self) -> Option<Stored> {
@@ -1401,8 +1401,8 @@ impl ComputerCell {
     /// What its owner is told now, in words (FIN-458, `GET /api/notices`).
     fn said(&self) -> CellResult<Vec<fragment_proto::notice::Notice>> {
         let (id, life) = (self.must(MetaKey::Id)?, self.lifecycle()?);
-        let facts = said::Facts { computer: &id, generation: life.generation(), always_on: life.always_on(), support: self.cfg.support_url.as_deref(), now_ms: js::now_ms(), book: &self.cfg.book };
-        Ok(said::said(&notices(&life, &self.saves()?, &self.images()?, &self.rules(), self.stored_shown().as_ref()), &facts))
+        let facts = said::Facts { computer: &id, generation: life.generation(), always_on: life.always_on(), support: self.cfg.support_url.as_deref(), now_ms: js::now_ms() };
+        Ok(said::said(&notices(&life, &self.saves()?, &self.images()?, &self.rules()), &facts))
     }
 
     /// Operator key `provider`'s calls this hour from this computer: its
@@ -1934,7 +1934,7 @@ impl ComputerCell {
                 return console_error!("computer stored: not counted: {}", e.message);
             }
         };
-        // what its owner is shown of it (`kept`, maybe `stored_large`)
+        // what its owner is shown of it (`kept`)
         // changes with a count that lands after its alarm compared what it
         // tells: their open pages read it again, after the count and its
         // send, off their bound (Codex on #1631)
@@ -3749,7 +3749,7 @@ impl ComputerCell {
             phase,
             generation: life.generation(),
             why,
-            notices: notices(&life, &saves, &images, &self.rules(), stored.as_ref()),
+            notices: notices(&life, &saves, &images, &self.rules()),
             agents: self.agents()?,
             origin,
             credential_env: vec![],
@@ -4275,7 +4275,7 @@ impl ComputerCell {
             }
             // its last count's disk bytes, as a test fleet sets them (no
             // test writes a disk tens of GB big): what its owner's view
-            // (`kept`) and notices (`stored_large`) then say. Never under a
+            // (`kept`) then says. Never under a
             // count, which writes its own after it.
             "stored-disk" => {
                 let bytes = b.data.ok_or_else(|| CellError::invalid("stored-disk names its data: the bytes its disk keeps"))?;

@@ -669,43 +669,30 @@ pub(super) fn newest_save(api: &Api, id: &str) -> Value {
 /// its alarm's own count and send. A day and the moments the checks take
 /// may be two rows (a row a day): each is checked by its reference.
 /// What it keeps in the bucket, as its owner reads it (docs/computers.md,
-/// "What its owner is told"): its Storage's line (`kept`), and past twice
-/// its disk, the notice in words (`stored_large`), gone once it keeps
-/// less. Its count's disk bytes set by the lever `stored-disk`: no test
+/// "What its owner is told"): its Storage's line (`kept`), however much
+/// (Paul, 2026-12-02: no notice, its cost too small to bother anyone
+/// about). Its count's disk bytes set by the lever `stored-disk`: no test
 /// writes a disk tens of GB big.
 fn kept_checks(s: &mut Suite, api: &Api, owner: &fragment_nip98::Keys, id: &str) -> Result<()> {
     const BIG: u64 = 45_200_000_000;
     let view = || api.signed(owner, "GET", &format!("/api/computers/{id}"), None).map(|r| r.body).unwrap_or(Value::Null);
-    let said = || {
-        let words = api.signed(owner, "GET", "/api/notices", None).map(|r| r.body).unwrap_or(Value::Null);
-        words["notices"].as_array().into_iter().flatten().find(|n| n["kind"] == "stored_large").cloned().unwrap_or(Value::Null)
-    };
     let before = view()["kept"].clone();
     let set = lever_with(api, id, json!({ "op": "stored-disk", "data": BIG }))?;
-    let (big, words) = (view(), said());
-    let told = notice(&big, "stored_large");
+    let big = view();
     // its line counts its saves too: in core's words, from the bytes set
     let saves_bytes = set.body["savesBytes"].as_u64().unwrap_or(0);
     let line = fragment_core::computer::Stored { at_ms: Some(0), saves_bytes, disk_bytes: BIG, owed_from_ms: None }.kept(&fragment_core::price::PriceBook::defaults()).map(|k| k.text);
     s.ok(
-        "past twice its disk, its owner's Storage says what it keeps and a month of it, and a notice says so in words, at the deployment's price",
-        before["text"].is_string()
-            && set.status == 200
-            && line.as_deref().is_some_and(|l| big["kept"]["text"] == l && l.ends_with(" a month"))
-            && told["bytes"] == BIG
-            && told["size"].as_u64().is_some_and(|d| 2 * d < BIG)
-            && words["level"] == "info"
-            && words["title"] == "Your computer's disk takes 45.2 GB to keep"
-            && words["text"].as_str().is_some_and(|t| t.starts_with("More than twice its ") && t.ends_with("About $1.02 a month."))
-            && words["actions"].as_array().is_some_and(Vec::is_empty),
-        json!({ "before": before, "set": set.body, "kept": big["kept"], "line": line, "notice": told, "said": words }),
+        "its owner's Storage says what its computer keeps and a month of it, at the deployment's price, however much",
+        before["text"].is_string() && set.status == 200 && line.as_deref().is_some_and(|l| big["kept"]["text"] == l && l.ends_with(" a month")),
+        json!({ "before": before, "set": set.body, "kept": big["kept"], "line": line }),
     );
     let reset = lever_with(api, id, json!({ "op": "stored-disk", "data": 0 }))?;
-    let (small, gone) = (view(), said());
+    let small = view();
     s.ok(
-        "keeping less, its notice is gone and its Storage says what it keeps now",
-        reset.status == 200 && notice(&small, "stored_large").is_null() && gone.is_null() && small["kept"] == before,
-        json!({ "kept": small["kept"], "notices": small["notices"], "said": gone }),
+        "keeping less, its Storage says what it keeps now",
+        reset.status == 200 && small["kept"] == before,
+        json!({ "kept": small["kept"] }),
     );
     Ok(())
 }

@@ -675,7 +675,7 @@ mod tests {
 
     /// What its owner is told now.
     fn told(c: &Computer) -> Vec<ComputerNotice> {
-        notices(&c.life, &c.saves, &c.images, &Rules::default(), None)
+        notices(&c.life, &c.saves, &c.images, &Rules::default())
     }
 
     /// Goal: a container that stops unasked while its computer is idle,

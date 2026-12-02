@@ -536,7 +536,7 @@ mod tests {
     #[test]
     fn a_disk_filling_is_told_until_a_read_finds_room() {
         const KB: u64 = 8_192;
-        let told = |s: &Saves| notices(&Lifecycle::new(), s, &Images::default(), &Rules::default(), None);
+        let told = |s: &Saves| notices(&Lifecycle::new(), s, &Images::default(), &Rules::default());
         // a run of reads, each a moment later, with the room each leaves
         // (what is free less the floor: a start's read), and whether it
         // is told after each

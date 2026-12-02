@@ -238,7 +238,7 @@ mod tests {
     #[test]
     fn its_owner_is_told_an_update_is_ready_while_idle() {
         let rules = Rules::default();
-        let told = |c: &Computer| notices(&c.life, &c.saves, &c.images, &rules, None);
+        let told = |c: &Computer| notices(&c.life, &c.saves, &c.images, &rules);
         let update = |c: &Computer| told(c).into_iter().find(|n| matches!(n, ComputerNotice::Update { .. }));
         let ready = |reference: &str| Some(ComputerNotice::Update { version: version_of(reference), room_first: false });
         // deploys' references, each a digest
@@ -313,9 +313,9 @@ mod tests {
         // what it knows survives a restart of its Durable Object
         let back: Images = serde_json::from_str(&serde_json::to_string(&c.images).unwrap()).unwrap();
         assert_eq!(back, c.images);
-        assert_eq!(notices(&c.life, &c.saves, &back, &rules, None), told(&c));
+        assert_eq!(notices(&c.life, &c.saves, &back, &rules), told(&c));
         // a record stored before it looked reads as never looked: nothing told
         let never: Images = serde_json::from_str("{}").unwrap();
-        assert!(never.next().is_none() && notices(&c.life, &c.saves, &never, &rules, None).is_empty());
+        assert!(never.next().is_none() && notices(&c.life, &c.saves, &never, &rules).is_empty());
     }
 }
