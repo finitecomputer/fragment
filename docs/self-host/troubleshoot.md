@@ -42,8 +42,10 @@ The log shows "SELF-FENCE: node lease not renewed within TTL".
 
 **Cause:** celld must write a small record to its disk every few seconds.
 When it can't within 10 seconds, it stops itself so that its data stays
-safe, and the service starts it again. The disk was too slow or full, or
-the box was short of memory.
+safe. Fragment then exits with an error ("the node (celld dev) exited by
+itself"), and systemd starts it again 10 seconds later: `systemctl show
+fragment-box -p NRestarts` counts these restarts. The disk was too slow or
+full, or the box was short of memory.
 
 **Fix:** in the box, check `df -h /` and `free -m`. Keep Fragment's data
 on the box's own disk, and never copy large files into or out of
@@ -146,10 +148,12 @@ dscacheutil -flushcache; sudo killall -HUP mDNSResponder`).
 
 **Cause:** the renewal timer didn't run, or its renewal failed.
 
-**Fix:** in the box, check `systemctl list-timers | grep lego` and the
-timer's log. Run [Step 7](install.md#step-7-names-dns-and-the-certificate)'s
-`lego run` and `install` lines by hand, then `sudo systemctl reload
-nginx`.
+**Fix:** in the box, `systemctl list-timers fragment-box-cert.timer` shows
+whether the timer is on (`sudo systemctl enable --now
+fragment-box-cert.timer` if not), and `journalctl -u fragment-box-cert -n
+50` shows why its last run failed. Fix that, then run it now: `sudo
+systemctl start fragment-box-cert`. See
+[operate.md](operate.md#the-certificate).
 
 ## Agents and computers
 
