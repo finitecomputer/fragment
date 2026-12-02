@@ -342,9 +342,10 @@ fn asker_checks(s: &mut Suite, api: &Api, w: &Swapping, chat: &str, wake: Durati
         json!({ "asked": in_his, "card": elsewhere, "in_his": not_in_his, "always": always.status, "once": once.status, "given": given, "nowhere": events(api, w.owner, w.agent).into_iter().filter(|e| e["kind"] == "ask.nowhere").collect::<Vec<_>>() }),
     );
     // in her own chat, shared with Ben, his ask is hers (FIN-896)
+    let cards_before = open_card(w.owner, &hers, "accounts").len();
     let in_hers = asked_in(s, &hers, &ben, "bens-in-hers", &account)?;
-    let carded = open_card(w.owner, &hers, "accounts").into_iter().any(|c| c["body"]["elsewhere"] != true && c["body"]["asker"] == ben_id.as_str());
-    s.ok(ASKER_CHECKS[10], in_hers.starts_with("fetched 200") && !carded, json!({ "asked": in_hers, "carded": carded }));
+    let cards_after = open_card(w.owner, &hers, "accounts").len();
+    s.ok(ASKER_CHECKS[10], in_hers.starts_with("fetched 200") && cards_after == cards_before, json!({ "asked": in_hers, "cards": [cards_before, cards_after] }));
     // an Allow once bound to its request as that is posted: retention that
     // drops the request passes the grant on to none of theirs after. In an
     // app's chat, as the lane's own (in its owner's chat, his ask is hers)

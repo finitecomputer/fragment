@@ -553,7 +553,7 @@ impl FragmentCell {
         let room = self.kind()? == FragmentKind::Chat && owner.as_deref() == Some(npub::display(&self.must(MetaKey::Owner)?).as_str());
         let owner = owner.unwrap_or_default();
         let keys = if proved.iter().any(|p| p.proven == 1) { crate::keys::mandate_keys(&self.env).await? } else { vec![] };
-        let turns: Vec<PlaceTurn> = open
+        let mut turns: Vec<PlaceTurn> = open
             .iter()
             .zip(&proved)
             .map(|(o, p)| {
@@ -567,6 +567,16 @@ impl FragmentCell {
                 PlaceTurn { turn: mandate::turn_id(&fragment, &place, CHAT, o.seq), asker: asker.to_string(), mandate, until: o.until }
             })
             .collect();
+        // in a room, however many people asked, their asks are one: its
+        // owner's (its owner's own proven ask beside it, with their
+        // mandate), held while the last of them is, so they never crowd
+        // what its agent fragment holds (`turns_in`, `TURNS_HELD_MAX`)
+        if room {
+            let until = turns.iter().filter(|p| p.mandate.is_none()).map(|p| p.until).max();
+            let mut first = true;
+            turns.retain(|p| p.mandate.is_some() || std::mem::replace(&mut first, false));
+            turns.iter_mut().filter(|p| p.mandate.is_none()).for_each(|p| p.until = until.unwrap_or(p.until));
+        }
         crate::fragment::call(&self.env, &fragment, &TurnsIn { agent: t.agent.clone(), place, version, turns }).await?;
         Ok(version)
     }
