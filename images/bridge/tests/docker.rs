@@ -45,15 +45,29 @@ fn repo_dir() -> PathBuf {
     images_dir().parent().expect("the repo").to_path_buf()
 }
 
-/// Builds `dockerfile` (relative to `context`) as `tag`.
+/// Builds `dockerfile` (relative to `context`) as `tag`, once a run (the
+/// tests share it), and checks that `tag` names the image it built.
+/// `--load`: a docker-container builder (`BUILDX_BUILDER`) keeps a build's
+/// result in its own cache otherwise, and the tests would run whatever
+/// `tag` named before. Once: there, `--load` sends the whole image to
+/// Docker on every build, cached or not.
 fn build(context: &std::path::Path, dockerfile: &str, tag: &str) -> Duration {
-    let t = Instant::now();
+    static BUILT: std::sync::Mutex<BTreeMap<String, std::sync::Arc<std::sync::OnceLock<Duration>>>> = std::sync::Mutex::new(BTreeMap::new());
     if std::env::var("FRAGMENT_DOCKER_SKIP_BUILD").is_ok() {
         return Duration::ZERO;
     }
-    let status = Command::new(docker()).args(["build", "--platform", "linux/amd64", "-f", dockerfile, "-t", tag, "."]).current_dir(context).status().expect("docker runs");
-    assert!(status.success(), "docker build {dockerfile}");
-    t.elapsed()
+    let once = BUILT.lock().expect("the builds").entry(tag.to_string()).or_default().clone();
+    *once.get_or_init(|| {
+        let t = Instant::now();
+        let iid = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{}.iid", tag.replace([':', '/'], "-")));
+        let _ = std::fs::remove_file(&iid);
+        let status = Command::new(docker()).args(["build", "--load", "--platform", "linux/amd64", "-f", dockerfile, "-t", tag, "--iidfile"]).arg(&iid).arg(".").current_dir(context).status().expect("docker runs");
+        assert!(status.success(), "docker build {dockerfile}");
+        let built = std::fs::read_to_string(&iid).unwrap_or_default();
+        let named = Command::new(docker()).args(["image", "inspect", tag, "--format", "{{.Id}}"]).output().expect("docker runs");
+        assert!(!built.trim().is_empty() && String::from_utf8_lossy(&named.stdout).trim() == built.trim(), "{tag} is not the image docker build {dockerfile} made ({built:?}): {}", String::from_utf8_lossy(&named.stdout).trim());
+        t.elapsed()
+    })
 }
 
 /// The Hermes image's tag (`FRAGMENT_DOCKER_HERMES_TAG`, so two checkouts
@@ -5562,7 +5576,7 @@ sys.exit(subprocess.run([env.get("SHELL", "/bin/sh"), "-c", sys.argv[2]], env=en
 
     // an image update: /data saved, and restored into another image
     let next = format!("{}-next", hermes_tag());
-    let mut build = Command::new(docker()).args(["build", "-t", &next, "-"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn().expect("docker runs");
+    let mut build = Command::new(docker()).args(["build", "--load", "-t", &next, "-"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn().expect("docker runs");
     {
         use std::io::Write;
         build.stdin.take().expect("its stdin").write_all(format!("FROM {}\nRUN echo next > /opt/fragment/next-image\n", hermes_tag()).as_bytes()).expect("its Dockerfile");
