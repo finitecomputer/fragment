@@ -668,6 +668,35 @@ pub(super) fn newest_save(api: &Api, id: &str) -> Value {
 /// answer leaves them, then sent by its alarm, each once; another day on,
 /// its alarm's own count and send. A day and the moments the checks take
 /// may be two rows (a row a day): each is checked by its reference.
+/// What it keeps in the bucket, as its owner reads it (docs/computers.md,
+/// "What its owner is told"): its Storage's line (`kept`), however much
+/// (Paul, 2026-12-02: no notice, its cost too small to bother anyone
+/// about). Its count's disk bytes set by the lever `stored-disk`: no test
+/// writes a disk tens of GB big.
+fn kept_checks(s: &mut Suite, api: &Api, owner: &fragment_nip98::Keys, id: &str) -> Result<()> {
+    const BIG: u64 = 45_200_000_000;
+    let view = || api.signed(owner, "GET", &format!("/api/computers/{id}"), None).map(|r| r.body).unwrap_or(Value::Null);
+    let before = view()["kept"].clone();
+    let set = lever_with(api, id, json!({ "op": "stored-disk", "data": BIG }))?;
+    let big = view();
+    // its line counts its saves too: in core's words, from the bytes set
+    let saves_bytes = set.body["savesBytes"].as_u64().unwrap_or(0);
+    let line = fragment_core::computer::Stored { at_ms: Some(0), saves_bytes, disk_bytes: BIG, owed_from_ms: None }.kept(&fragment_core::price::PriceBook::defaults()).map(|k| k.text);
+    s.ok(
+        "its owner's Storage says what its computer keeps and a month of it, at the deployment's price, however much",
+        before["text"].is_string() && set.status == 200 && line.as_deref().is_some_and(|l| big["kept"]["text"] == l && l.ends_with(" a month")),
+        json!({ "before": before, "set": set.body, "kept": big["kept"], "line": line }),
+    );
+    let reset = lever_with(api, id, json!({ "op": "stored-disk", "data": 0 }))?;
+    let small = view();
+    s.ok(
+        "keeping less, its Storage says what it keeps now",
+        reset.status == 200 && small["kept"] == before,
+        json!({ "kept": small["kept"] }),
+    );
+    Ok(())
+}
+
 pub(super) fn stored_checks(s: &mut Suite, api: &Api, owner_id: &str, id: &str, on_disk: bool) -> Result<()> {
     const DAY_MS: i64 = fragment_core::computer::STORED_EVERY_MS;
     const ALARM: Duration = Duration::from_secs(30);
@@ -3393,6 +3422,7 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
     );
     // and what its saves keep in the bucket, counted a day on
     stored_checks(s, api, &owner_id, &id, false)?;
+    kept_checks(s, api, &owner, &id)?;
     // a Vault secret bound while it sleeps, for its wake's guest (VAULT_AFTER_WAKE)
     let swapping = Swapping { owner: &owner, stranger: &stranger, id: &id, agent: &agent_name, identity: &identity, month: &month };
     let wake_secret = if fakes && scripted { Some(vault_while_asleep(api, &swapping)?) } else { None };

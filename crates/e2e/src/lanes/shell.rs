@@ -3777,6 +3777,34 @@ fn storage_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &
         made && posted.iter().all(|st| *st == 200) && read && sized.status == 200 && desk && phone && fits["right"] == true && fits["wide"] == true && room_said,
         json!({ "said": said, "posted": posted, "sizes": sizes, "fits": fits, "room": room, "left": left }),
     );
+    // what it keeps in the bucket (its daily count, FIN-783): its Storage's
+    // line, as its owner sees it, at 1280 and 390 px, light and dark; then
+    // less again. No notice, however much (Paul, 2026-12-02)
+    let kept_set = super::computers::lever_with(api, &id, json!({ "op": "stored-disk", "data": 45_200_000_000u64 }))?;
+    let kept_text = view()["kept"]["text"].as_str().unwrap_or("").to_string();
+    let kept_line = format!("{block}?.querySelector('.storage-kept')?.textContent === {}", json!(format!("Kept: {kept_text}")));
+    let mut kept_shown = vec![];
+    for (w, h, mobile) in [(1280, 900, false), (390, 844, true)] {
+        b.viewport(page, w, h, mobile)?;
+        b.reload(page)?;
+        kept_shown.push(b.until(page, &kept_line, wait));
+        for scheme in ["dark", "light"] {
+            b.color_scheme(page, scheme)?;
+            b.eval(page, &format!("({block}?.querySelector('.storage-kept')?.scrollIntoView({{ block: 'center' }}), true)"))?;
+            let _ = b.screenshot(page, &shots.join(format!("computer-storage-kept-{w}-{scheme}.png")));
+        }
+    }
+    let kept_reset = super::computers::lever_with(api, &id, json!({ "op": "stored-disk", "data": 0 }))?;
+    // keeping less: its line as its view says it now ("nothing yet" when
+    // nothing is kept)
+    let kept_after = view()["kept"]["text"].as_str().unwrap_or("").to_string();
+    b.reload(page)?;
+    let quiet = b.until(page, &format!("{block}?.querySelector('.storage-kept')?.textContent === {}", json!(format!("Kept: {kept_after}"))), wait);
+    s.ok(
+        "Storage says what its computer keeps in the bucket and a month of it, on a desktop and a phone, light and dark; keeping less, it says so",
+        kept_set.status == 200 && kept_text.ends_with(" a month") && kept_shown.iter().all(|k| *k) && kept_reset.status == 200 && quiet,
+        json!({ "kept": kept_text, "shown": kept_shown, "reset": kept_reset.status, "after": kept_after, "quiet": quiet }),
+    );
     // no room left (free below a restore's floor): Full, in red; room again after
     let full = super::computers::lever_with(api, &id, json!({ "op": "disk", "total": 20_000_002_048u64, "free": 200_000_000u64 }))?;
     b.reload(page)?;

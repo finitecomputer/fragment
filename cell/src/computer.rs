@@ -879,6 +879,18 @@ impl Count {
     }
 }
 
+/// Tells `owner`'s open pages to read their computers again
+/// (`principal::calls::Changed`), within `TELL_MAX_MS`: best effort.
+async fn tell_changed(env: &Env, owner: &str) -> Result<(), String> {
+    let told = crate::principal::ask(env, owner, &crate::principal::calls::Changed {});
+    let bound = Delay::from(std::time::Duration::from_millis(TELL_MAX_MS));
+    match futures_util::future::select(Box::pin(told), Box::pin(bound)).await {
+        futures_util::future::Either::Left((Ok(()), _)) => Ok(()),
+        futures_util::future::Either::Left((Err(e), _)) => Err(e.message),
+        futures_util::future::Either::Right(_) => Err(format!("no answer in {TELL_MAX_MS} ms: gone on without it")),
+    }
+}
+
 /// Ends a count's turn (`counting`) however its task ends: done, failed, or
 /// dropped by its bound.
 struct Ends(Rc<std::cell::Cell<bool>>);
@@ -1378,6 +1390,13 @@ impl ComputerCell {
     /// What its owner is told of it now (`fragment_core::computer::notices`).
     fn notices(&self) -> CellResult<Vec<ComputerNotice>> {
         Ok(notices(&self.lifecycle()?, &self.saves()?, &self.images()?, &self.rules()))
+    }
+
+    /// Its storage count as its owner is shown it (`kept`):
+    /// best effort, so a read that fails never stops what its notices are
+    /// read beside (a wake's events, a view); its billing reads it strictly.
+    fn stored_shown(&self) -> Option<Stored> {
+        self.stored().inspect_err(|e| console_error!("computer stored: not shown: {}", e.message)).ok()
     }
 
     /// What its owner is told now, in words (FIN-458, `GET /api/notices`).
@@ -1918,11 +1937,25 @@ impl ComputerCell {
                 return console_error!("computer stored: not counted: {}", e.message);
             }
         };
-        let retry = self.stored_retry_ms.clone();
+        // what its owner is shown of it (`kept`)
+        // changes with a count that lands after its alarm compared what it
+        // tells: their open pages read it again, after the count and its
+        // send, off their bound (Codex on #1631)
+        let (retry, env, before) = (self.stored_retry_ms.clone(), self.env.clone(), self.stored_shown().map(|s| (s.at_ms, s.owed_from_ms)));
+        let owner = self.meta(MetaKey::Owner).ok().flatten();
         worker::wasm_bindgen_futures::spawn_local(async move {
             let bound = Delay::from(std::time::Duration::from_millis(STORED_PASS_MS as u64));
             let error = match futures_util::future::select(Box::pin(task), Box::pin(bound)).await {
-                futures_util::future::Either::Left((Ok(_), _)) => return,
+                futures_util::future::Either::Left((Ok(stored), _)) => {
+                    // a count that moved, or rows owed now sent (a send
+                    // that failed before: Codex on #1631)
+                    if let (true, Some(owner)) = (Some((stored.at_ms, stored.owed_from_ms)) != before, owner) {
+                        if let Err(error) = tell_changed(&env, &owner).await {
+                            console_error!("{}", json!({ "told": "owner", "counted": true, "error": error }));
+                        }
+                    }
+                    return;
+                }
                 futures_util::future::Either::Left((Err(e), _)) => e.message,
                 futures_util::future::Either::Right(_) => format!("not done in {STORED_PASS_MS} ms"),
             };
@@ -1998,14 +2031,14 @@ impl ComputerCell {
     /// answers (`vault_usable`): none, logged, when its agents or its Vault
     /// cannot be read, so a start never fails for them.
     async fn vault_hosts(&self) -> Vec<String> {
-        let fragments: Vec<String> = match self.agents() {
-            Ok(agents) => agents.into_iter().map(|a| a.fragment).collect(),
+        let agents: Vec<(String, String)> = match self.agents() {
+            Ok(agents) => agents.into_iter().map(|a| (a.fragment, a.identity)).collect(),
             Err(e) => {
                 console_error!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "vault": "agents", "error": e.message }));
                 return vec![];
             }
         };
-        self.vault_usable(&fragments).await.0.into_iter().flat_map(|u| u.2).collect()
+        self.vault_usable(&agents).await.0.into_iter().flat_map(|u| u.2).collect()
     }
 
     /// Sets its running start `generation`'s egress intercepts again
@@ -2072,16 +2105,17 @@ impl ComputerCell {
         Ok(true)
     }
 
-    /// The Vault secrets each of its agents (`fragments`) may use, and its
-    /// owner's own keys, as its owner's Vault answers (vault.rs `names`). A
-    /// Vault that does not answer is logged and lends none: the catalog's
-    /// other credentials never wait on it.
-    async fn vault_usable(&self, fragments: &[String]) -> crate::vault::Names {
+    /// The Vault secrets each of its agents (`agents`, each its fragment and
+    /// the identity it acts as) may use, and its owner's own keys, as its
+    /// owner's Vault answers (vault.rs `names`). A Vault that does not
+    /// answer is logged and lends none: the catalog's other credentials
+    /// never wait on it.
+    async fn vault_usable(&self, agents: &[(String, String)]) -> crate::vault::Names {
         let owner = match self.meta(MetaKey::Owner) {
-            Ok(Some(owner)) if !fragments.is_empty() => owner,
+            Ok(Some(owner)) if !agents.is_empty() => owner,
             _ => return crate::vault::Names::default(),
         };
-        match crate::vault::names(&self.env, &owner, fragments).await {
+        match crate::vault::names(&self.env, &owner, agents).await {
             Ok(names) => names,
             Err(e) => {
                 console_error!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "vault": "names", "error": e.message }));
@@ -3537,6 +3571,7 @@ impl ComputerCell {
         view.notices = vec![];
         // what takes its disk names its owner's files: theirs to see
         view.sizes = None;
+        view.kept = None;
         // what its XFTP relay carries: its bridge sends its core's files through it
         let targets = self.relay_targets()?;
         view.relay = Some(fragment_proto::computer::RelayOffer { hosts: targets.iter().filter(|t| t.port == fragment_core::relay::PORT).map(|t| t.host.clone()).collect(), port: fragment_core::relay::PORT });
@@ -3555,8 +3590,8 @@ impl ComputerCell {
         let keys = crate::keys::tag_keys(&self.env).await?;
         // each agent's person's Vault's secrets bound to it, as own keys with
         // no variable (FIN-466): their hosts caught before the guest can know one
-        let fragments: Vec<String> = view.agents.iter().map(|a| a.fragment.clone()).collect();
-        let crate::vault::Names(usable, mut own) = self.vault_usable(&fragments).await;
+        let agents: Vec<(String, String)> = view.agents.iter().map(|a| (a.fragment.clone(), a.identity.clone())).collect();
+        let crate::vault::Names(usable, mut own) = self.vault_usable(&agents).await;
         // with any it still owes its owner's Vault: never handed over from its guest's request
         own.extend(self.owed_own()?);
         self.arm_more(usable.iter().flat_map(|u| u.2.iter().cloned()).collect()).await;
@@ -3712,6 +3747,7 @@ impl ComputerCell {
             },
         };
         let images = self.images()?;
+        let stored = self.stored_shown();
         Ok(Unasked(ComputerView {
             computer: id,
             owner: self.must(MetaKey::Owner)?,
@@ -3747,6 +3783,7 @@ impl ComputerCell {
                 }),
             room_first: saves.update_waits(),
             simplex_moved: vec![],
+            kept: stored.and_then(|s| s.kept(&self.cfg.book)),
         }))
     }
 
@@ -4243,6 +4280,25 @@ impl ComputerCell {
                 };
                 let owed = stored.owed_batch(&id).map(|b| b.rows);
                 Ok(json!({ "computer": id, "atMs": stored.at_ms, "savesBytes": stored.saves_bytes, "diskBytes": stored.disk_bytes, "owed": owed }))
+            }
+            // its last count's disk bytes, as a test fleet sets them (no
+            // test writes a disk tens of GB big): what its owner's view
+            // (`kept`) then says. Never under a
+            // count, which writes its own after it.
+            "stored-disk" => {
+                let bytes = b.data.ok_or_else(|| CellError::invalid("stored-disk names its data: the bytes its disk keeps"))?;
+                if self.counting.get() {
+                    return Err(CellError::invalid("a count is under way: ask again"));
+                }
+                let mut stored = self.stored()?;
+                // never the bytes of a row still owed: it is made again the same until taken
+                if stored.owed_from_ms.is_some() {
+                    return Err(CellError::invalid("a row of its count is owed: ask again once it is sent"));
+                }
+                stored.disk_bytes = bytes;
+                stored.at_ms.get_or_insert(js::now_ms());
+                self.set_meta(MetaKey::Stored, &stored.text())?;
+                Ok(json!({ "computer": id, "atMs": stored.at_ms, "savesBytes": stored.saves_bytes, "diskBytes": stored.disk_bytes }))
             }
             // its disk's row (docs/computers.md, "A disk"), as stored
             "fpac" => {
@@ -6359,6 +6415,7 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str)
         if !vaulted.is_empty() {
             let ask = crate::vault::FillAsk {
                 agent: agent.clone(),
+                life: identity.clone(),
                 host: host.clone(),
                 names: vaulted.iter().map(|p| p.provider.clone()).collect(),
                 method: method.as_ref().to_string(),
