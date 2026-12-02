@@ -616,9 +616,11 @@ sudo systemctl daemon-reload && sudo systemctl enable --now fragment-box
 journalctl -fu fragment-box      # follow the first start
 ```
 
-The first start builds the agents' system image from the release, and
-takes much longer than later starts, which take about a minute. Its log
-says `ready` when Fragment answers.
+The first start builds the agents' system image from the release. On a
+Mac that can take an hour or more, and later starts take about a minute.
+Don't restart Fragment while it builds: a restart starts the build's
+current step over. Its log says `still starting after N min` each minute
+while it builds, and `ready` when Fragment answers.
 
 **On the Mac,** a LaunchAgent starts the VM when `fragment` logs in, and
 starts it again if it stops. Write

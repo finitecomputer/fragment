@@ -39,9 +39,13 @@ use crate::release::Release;
 pub const DOOR_CLIENT: &str = "client_fragment_box";
 /// The image new computers are pinned to, by its name in the node's config.
 pub const COMPUTER_IMAGE: &str = "hermes";
-/// The first start builds the computer image in the engine's builder: a
-/// cold build took 449 s on an x86 box, and longer nested on a Mac.
-pub const READY_WITHIN: Duration = Duration::from_secs(3600);
+/// How long a start may take: a first start builds the computer image in
+/// the engine's builder, 485 s on an x86 box and past 15 minutes for one
+/// step alone nested on an M5 Mac (its builder at 4 vCPUs, the most it
+/// takes). A start cut short starts that step over at the next, so the
+/// bound is a safety net, not a limit: the node says each minute it is
+/// still starting (`devstack::celld::start_within`).
+pub const READY_WITHIN: Duration = Duration::from_secs(24 * 3600);
 /// How often a fragment's pins are checked against its store: the cell's
 /// own default, as on a Cloudflare deployment.
 const POLL_INTERVAL_S: u32 = 300;
