@@ -569,7 +569,7 @@ the DO removes them from one started from a snapshot.
 A computer made while its image is one its deployment puts on disks
 (`computers.disks`, `FRAGMENT_COMPUTER_DISKS`; preview's setting,
 production's off) is on a disk for good: its `/data` is ext4 on a lazy
-block device, FPAC (github.com/finitecomputer/fpac, at the v0.1.1 our
+block device, FPAC (github.com/finitecomputer/fpac, at the v0.1.3 our
 images pin by its SHA-256), whose bytes are objects in the platform's
 bucket under `disks/<its id's hex>/`. Only new computers: one with saves
 never goes on a disk. Its pin refuses an image the deployment does not
@@ -650,7 +650,10 @@ put on disks.
   stop has ended. A disk's stop is never its owner's time: its awake
   time is metered to its stop's beginning (docs/ledger.md). A crash loses at most what its daemon had not shipped, about a
   second of synced writes: the next mount replays the life's segments
-  past its last checkpoint.
+  past its last checkpoint, up to the last flush that shipped whole. The
+  packs a wake fetches only fill its cache where the disk's map agrees
+  (FPAC v0.1.3; v0.1.2 could hand a crash's next wake a file block as it
+  stood before the crash, FIN-933, and a page it then wrote keeps that).
 - **No saves of its own.** A disk is saved only for its owner's export:
   the export asks its computer for a save taken after it began, which is
   taken awake under the hold as any awake save (waking it, so an export
@@ -1340,7 +1343,10 @@ provider's own hosts.
   The intercept asks the Vault for it per
   request, plans it beside the catalog's rows, and names each value it
   filled in the answer (`{{name}}`); a Nostr key's is a signature the
-  Vault makes. A Vault's calls are not counted in usage.
+  Vault makes. A Vault's calls are not counted in usage. An agent asks
+  its person for one (`fragment vault ask`; docs/secrets.md, "An agent
+  asks"); once saved, its CLI reads the view, which arms the new hosts,
+  and prints the placeholder.
 
 ### An agent's own model
 

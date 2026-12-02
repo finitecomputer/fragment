@@ -11,15 +11,23 @@
 // its own scopes, space-separated: read only reads the boards, items,
 // updates and users its person sees; read and write adds `boards:write`
 // (items and their columns) and `updates:write` (comments).
-// `force_install_if_needed` sends a person whose account lacks the app to
-// install it (an admin's to do; its note says so). No `revoke`: monday's
-// takes the client's id and secret beside the token. Its skill is
-// monday-finite.
+// monday authorizes no one in an account the app is not installed in, and
+// an admin installs it. `force_install_if_needed` is to install it on the
+// way, but for this app, shared by its install link and in no
+// marketplace, its install screen offered no install (preview,
+// 2026-12-02), as others report of such apps. So an admin installs it
+// first, from that link (`install`: settings' "Install in monday.com"),
+// which comes back to nothing (monday: install and authorization are two
+// steps, its install link takes no return address), and anyone in that
+// account then connects in one press. The flag stays: it asks nothing of
+// an account the app is installed in. No `revoke`: monday's takes the
+// client's id and secret beside the token. Its skill is monday-finite.
 { "name": "monday-com", "kind": "connection", "title": "monday.com",
   "hosts": ["api.monday.com"],
   "placements": [{ "header": "authorization", "format": "Bearer {}" }],
-  "note": "A monday.com admin installs the app in your account the first time anyone connects it.",
+  "note": "Before anyone in your monday.com account connects, an admin there installs the app once: Install in monday.com.",
   "connection_oauth": { "authorize": "https://auth.monday.com/oauth2/authorize?force_install_if_needed=true",
+    "install": "https://auth.monday.com/oauth2/authorize?response_type=install",
     "exchange": "https://auth.monday.com/oauth_ms/oauth/token",
     "access": {
     "read": { "scopes": ["me:read", "boards:read", "updates:read", "users:read"] },

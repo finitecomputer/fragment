@@ -23,7 +23,7 @@ use anyhow::{Context, Result};
 use fragment_nip98::Keys;
 use serde_json::{json, Value};
 
-use super::computers::{agent_replies, lever, newest_save, phase, AGENT_JSON, CHAT_JSON, QUEUE_DRAIN};
+use super::computers::{agent_replies, lever, lever_with, newest_save, phase, AGENT_JSON, CHAT_JSON, QUEUE_DRAIN};
 use super::jobs::records;
 use crate::api::{now_s, Api, Call};
 use crate::{Need, Suite};
@@ -158,6 +158,17 @@ pub fn wipe(s: &mut Suite, api: &Api) -> Result<()> {
     let sentinel = format!("wipe-vault-{}", &Keys::generate().pubkey_hex()[..20]);
     let r = api.signed(&paul, "PUT", "/api/vault/linear", Some(&json!({ "value": sentinel, "hosts": ["api.linear.app"], "agents": [agent_name] })))?;
     s.ok("a secret in their vault", r.status == 200, &r);
+    // and an ask of their agent's, waiting on them (FIN-477): kept beside
+    // the Vault's tables (docs/secrets.md, "An agent asks"), which the wipe
+    // deletes too, so their Vault holds nothing after it (below)
+    if scripted {
+        let said = api.signed(&paul, "POST", &format!("/api/f/{chat_name}/channels/chat"), Some(&json!({ "id": "w-ask", "body": { "text": "vault-ask-nowait wiped-ask api.github.com Read the shop's repos" } })))?;
+        let started = || agent_replies(&records(api, &paul, &chat_name, "chat"), &agent_id).into_iter().filter_map(|r| r["body"]["text"].as_str().map(str::to_string)).find(|t| t.starts_with("vault-ask-started "));
+        let asked = said.status == 200 && s.eventually(wake, || started().is_some());
+        let card = api.signed(&paul, "GET", "/api/notices?field=1", None)?;
+        let waits = card.body["notices"].as_array().is_some_and(|l| l.iter().any(|n| n["title"].as_str().is_some_and(|t| t.contains("wiped-ask"))));
+        s.ok("an ask of their agent's waits on them, its card in their notices", asked && waits, format!("{:?} {card}", started()));
+    }
 
     // ---- the dry run: what a wipe deletes, and nothing changes
     let dry = cli_wipe(s, api, &file, &[&email, "--dry-run"]);
@@ -201,6 +212,18 @@ pub fn wipe(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("a wipe confirmed for someone else is refused (409)", r.status == 409 && r.message().contains("dry run"), &r);
     let r = wipe_call(api, &wiper, &email, &json!({}))?;
     s.ok("a wipe with no confirmation is refused (400)", r.status == 400, &r);
+    // a Vault wiped by a release from before asks (a rollback's): that
+    // release remakes its tables but never reads the asks kept beside them,
+    // so it leaves them; this release's next touch deletes them
+    if scripted {
+        let r = lever_with(api, &computer, json!({ "op": "vault-wipe-as-before" }))?;
+        let after_old = dry_run(api, &wiper, &email)?;
+        s.ok(
+            "a Vault wiped by a release from before asks keeps its ask, and this release's next touch deletes it: the dry run finds the Vault holds nothing",
+            r.status == 200 && r.body["asksLeft"].as_u64().is_some_and(|n| n >= 1) && after_old.status == 200 && after_old.body["found"]["vault"] == false,
+            format!("{r} {after_old}"),
+        );
+    }
     let r = dry_run(api, &wiper, &agent_id)?;
     s.ok("an agent is wiped with its person, never alone (400)", r.status == 400 && r.message().contains("agent"), &r);
     let r = dry_run(api, &wiper, "nobody-here@e2e.test")?;
@@ -323,7 +346,7 @@ pub fn wipe(s: &mut Suite, api: &Api) -> Result<()> {
     let empty = json!({ "count": 0, "names": [], "more": false });
     let f = &after.body["found"];
     s.ok(
-        "wiped: nothing of theirs is left (the dry run by identity)",
+        "wiped: nothing of theirs is left (the dry run by identity), their Vault's asks too",
         after.status == 200
             && after.body["done"] == true
             && after.body["email"].is_null()
