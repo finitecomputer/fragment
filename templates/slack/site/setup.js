@@ -267,7 +267,7 @@ export async function setup(root) {
     }
     // done: what it is, and how to change it
     const now = el("p", "setup-now", `${where}, paired with ${state.paired.name}.`);
-    const invite = el("p", null, `Add it to a channel with /invite ${bot}.`);
+    const invite = el("p", null, `Add it to a channel with /invite ${bot}. Anyone there, or in a DM with it, can ask it to do anything you can.`);
     const unbound = bound === null ? [el("p", null, "Not linked to an agent. Set it up from Settings.")] : [];
     say(now, invite, ...unbound, row(again(), button("Unpair", "quiet", act(() => fragment.call("unpair")))));
   }
