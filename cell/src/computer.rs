@@ -3575,14 +3575,32 @@ impl ComputerCell {
                     let held = all_accounts.get(&p.name).map(Vec::as_slice).unwrap_or_default();
                     let allowed = agent_grants.allowed_accounts(&p.name, held);
                     let active = fragment_core::connection_accounts::active_for(allowed.as_deref(), agent.accounts.get(&p.name).map(String::as_str), held);
+                    if !active.is_empty() {
+                        // Provider-level placeholder populates the standard env var (e.g.
+                        // GOOGLE_OAUTH_ACCESS_TOKEN) so unqualified calls from an already-running
+                        // shell always follow the current owner/agent default at swap time.
+                        let tag = keys[0].tag(&view.computer, &agent.fragment, &p.name);
+                        agent.credentials.push(AgentCredential {
+                            provider: p.name.clone(),
+                            kind: p.kind,
+                            env: p.env.clone(),
+                            placeholder: Placeholder::new(p.kind, &p.name, &tag).text(),
+                            hosts: p.hosts.clone(),
+                            model_base: None,
+                            account_id: None,
+                            account: None,
+                            nickname: None,
+                            default: false,
+                            access: None,
+                            granted: None,
+                        });
+                    }
                     for (acct, is_default) in active {
                         let tag = keys[0].account_tag(&view.computer, &agent.fragment, &p.name, &acct.id);
                         agent.credentials.push(AgentCredential {
                             provider: p.name.clone(),
                             kind: p.kind,
-                            // Only the primary/default account populates the provider's standard env var
-                            // so older running guests (both Hermes and Claude) keep using the default account.
-                            env: if is_default { p.env.clone() } else { vec![] },
+                            env: vec![],
                             placeholder: Placeholder::new(p.kind, &p.name, &tag).text(),
                             hosts: p.hosts.clone(),
                             model_base: None,
@@ -5209,7 +5227,7 @@ impl ComputerCell {
             let (named, target_account) = swap::target_of(&keys, &id, &fragments, &p.provider, &held_ids, &p.tag).ok_or_else(|| {
                 CellError::new(
                     ErrorCode::Forbidden,
-                    format!("this {} placeholder names no agent on this computer: forged, another computer's, or an agent removed from it (read GET /api/computer again)", p.provider),
+                    format!("this {} placeholder names no agent on this computer: forged, another computer's, an agent removed from it, or an account disconnected since (read GET /api/computer again)", p.provider),
                 )
             })?;
             if agent.is_some_and(|a| a != named) {

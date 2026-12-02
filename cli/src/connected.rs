@@ -73,12 +73,6 @@ impl CatalogAccount {
             _ => self.id.clone(),
         }
     }
-
-    fn matches(&self, selector_lower: &str) -> bool {
-        self.id.trim().eq_ignore_ascii_case(selector_lower)
-            || self.account.as_deref().is_some_and(|a| a.trim().eq_ignore_ascii_case(selector_lower))
-            || self.nickname.as_deref().is_some_and(|n| n.trim().eq_ignore_ascii_case(selector_lower))
-    }
 }
 
 /// What `fragment connection call` was asked.
@@ -222,7 +216,19 @@ pub fn select_account(provider: &str, selector: &str, vars: &[(String, String)])
         return Err(Refused::new(0, "unknown_account", format!("--account for {provider} cannot be empty")));
     }
     let accts = catalog_accounts(provider, vars)?;
-    let exact: Vec<&CatalogAccount> = accts.iter().filter(|a| a.matches(sel)).collect();
+    let exact: Vec<&CatalogAccount> = {
+        let by_id: Vec<&CatalogAccount> = accts.iter().filter(|a| a.id.trim().eq_ignore_ascii_case(sel)).collect();
+        if !by_id.is_empty() {
+            by_id
+        } else {
+            let by_email: Vec<&CatalogAccount> = accts.iter().filter(|a| a.account.as_deref().is_some_and(|e| e.trim().eq_ignore_ascii_case(sel))).collect();
+            if !by_email.is_empty() {
+                by_email
+            } else {
+                accts.iter().filter(|a| a.nickname.as_deref().is_some_and(|n| n.trim().eq_ignore_ascii_case(sel))).collect()
+            }
+        }
+    };
     match exact.as_slice() {
         [one] => {
             let p = one.placeholder.trim();
@@ -1046,6 +1052,22 @@ mod tests {
         .unwrap();
         let amb = select_account("google", "team", &env).unwrap_err();
         assert_eq!(amb.code, "ambiguous_account");
+
+        // exact id and email take precedence over another account's nickname
+        std::fs::write(
+            &file,
+            json!({
+                "providers": {
+                    "google": [
+                        { "id": "data_1", "account": "a@acme.com", "nickname": "Work", "default": true, "placeholder": format!("fcx_google_{tag_a}") },
+                        { "id": "data_2", "account": "b@acme.com", "nickname": "data_1", "default": false, "placeholder": format!("fcx_google_{tag_b}") }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(select_account("google", "data_1", &env).unwrap().0, format!("fcx_google_{tag_a}"));
 
         // send() sends the selected account's placeholder
         let (server, seen) = provider(|_| Response::json(200, &json!({"ok": true})));

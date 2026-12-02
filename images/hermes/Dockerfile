@@ -202,9 +202,12 @@ COPY --chmod=0755 <<'EOF' /usr/local/bin/gws
 # gws with the agent's Google connection (images/hermes/Dockerfile).
 # Set GOOGLE_ACCOUNT=<email|nickname|id> to target a specific account when
 # the agent has several connected Google accounts (`FRAGMENT_CONNECTIONS_FILE`).
-if [ -z "$GOOGLE_WORKSPACE_CLI_TOKEN" ]; then
-  if [ -n "${GOOGLE_ACCOUNT+x}" ]; then
-    token="$(python3 -c '
+if [ -n "${GOOGLE_ACCOUNT+x}" ]; then
+  if [ -n "${GOOGLE_WORKSPACE_CLI_TOKEN:-}" ]; then
+    echo "cannot set both GOOGLE_ACCOUNT and GOOGLE_WORKSPACE_CLI_TOKEN; unset one" >&2
+    exit 2
+  fi
+  token="$(python3 -c '
 import json, os, sys
 sel = os.environ.get("GOOGLE_ACCOUNT", "").strip()
 if not sel:
@@ -222,7 +225,11 @@ def label(a):
     n, e, i = a.get("nickname"), a.get("account"), a.get("id")
     if n and e: return f"{n} ({e})"
     return n or e or i or "?"
-exact = [a for a in accts if any((a.get(k) or "").strip().lower() == low for k in ("id", "account", "nickname"))]
+exact = [a for a in accts if (a.get("id") or "").strip().lower() == low]
+if not exact:
+    exact = [a for a in accts if (a.get("account") or "").strip().lower() == low]
+if not exact:
+    exact = [a for a in accts if (a.get("nickname") or "").strip().lower() == low]
 if len(exact) == 1:
     p = exact[0].get("placeholder") or ""
     if not p:
@@ -238,10 +245,9 @@ else:
     print(f"GOOGLE_ACCOUNT={sel!r} matched no allowed Google account (available: {avail})", file=sys.stderr)
     sys.exit(2)
 ')" || exit 2
-    export GOOGLE_WORKSPACE_CLI_TOKEN="$token"
-  elif [ -n "$GOOGLE_OAUTH_ACCESS_TOKEN" ]; then
-    export GOOGLE_WORKSPACE_CLI_TOKEN="$GOOGLE_OAUTH_ACCESS_TOKEN"
-  fi
+  export GOOGLE_WORKSPACE_CLI_TOKEN="$token"
+elif [ -z "${GOOGLE_WORKSPACE_CLI_TOKEN:-}" ] && [ -n "${GOOGLE_OAUTH_ACCESS_TOKEN:-}" ]; then
+  export GOOGLE_WORKSPACE_CLI_TOKEN="$GOOGLE_OAUTH_ACCESS_TOKEN"
 fi
 exec /opt/gws/gws "$@"
 EOF

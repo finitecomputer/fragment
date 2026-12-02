@@ -209,9 +209,10 @@ pub struct Credential {
 /// credentials for one provider).
 pub const CREDENTIALS_MAX: usize = 256;
 
-/// Where a Claude Code agent's multi-account connection catalog is written
-/// inside its working directory (`FRAGMENT_CONNECTIONS_FILE`).
-pub const CLAUDE_CONNECTIONS_FILE: &str = ".fragment-connections.json";
+/// Subdirectory inside a Claude Code agent's config directory where per-agent
+/// multi-account connection catalogs (`FRAGMENT_CONNECTIONS_FILE`) are stored,
+/// keeping them outside the agent's working repository.
+pub const CLAUDE_CONNECTIONS_DIR: &str = "fragment-connections";
 
 /// Serializes an agent's multi-account connection credentials into the JSON
 /// file `FRAGMENT_CONNECTIONS_FILE` points to, read by `fragment connection

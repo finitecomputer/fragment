@@ -141,8 +141,10 @@ the same (docs/computers.md, "An account's own host").
 ## Several accounts
 
 Where a row's `accounts_max` is above 1, a person connects several
-accounts at one provider, and each agent uses one: the person's pick in
-Settings, else the oldest connected. Fragment tells accounts apart by
+accounts at one provider, may nickname them and choose one as the
+default (else oldest connected), and each agent may use all of them by
+default or a subset the owner allows in Settings, with an optional
+per-agent default. Fragment tells accounts apart by
 the ID token's `sub`: a grant of an account already listed reauthorizes
 it, never adds a second. One callback at a time decides at a person's
 accounts at a provider. The lasting fence is the account's own; one

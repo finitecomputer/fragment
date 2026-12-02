@@ -1184,14 +1184,26 @@ fn credential_env_vars(agent: &Agent) -> Vec<(String, String)> {
     vars
 }
 
+/// Where a Claude Code agent's multi-account connections catalog is stored,
+/// under `config_dir` (outside the agent's working repository so `git add`
+/// never picks it up).
+pub fn connections_file(config_dir: &Path, fragment: &str) -> PathBuf {
+    config_dir.join(crate::runtime::CLAUDE_CONNECTIONS_DIR).join(format!("{fragment}.json"))
+}
+
 /// Writes the agent's multi-account connections catalog (`FRAGMENT_CONNECTIONS_FILE`)
-/// atomically inside `cwd` when its contents changed, without following any
-/// guest-controlled symlinks (`create_new` with a random name + `fchown` on the
-/// open file descriptor + atomic rename).
-fn write_connections_file(cwd: &Path, agent: &Agent, run_as: Option<(u32, u32)>) -> std::io::Result<PathBuf> {
+/// atomically under `config_dir` when its contents changed, without following
+/// any guest-controlled symlinks (`create_new` with a random name + `fchown`
+/// on the open file descriptor + atomic rename).
+fn write_connections_file(config_dir: &Path, agent: &Agent, run_as: Option<(u32, u32)>) -> std::io::Result<PathBuf> {
     use std::io::Write;
     use std::os::unix::io::AsRawFd;
-    let path = cwd.join(crate::runtime::CLAUDE_CONNECTIONS_FILE);
+    let dir = config_dir.join(crate::runtime::CLAUDE_CONNECTIONS_DIR);
+    std::fs::create_dir_all(&dir)?;
+    if let Some((uid, gid)) = run_as {
+        let _ = std::os::unix::fs::chown(&dir, Some(uid), Some(gid));
+    }
+    let path = connections_file(config_dir, &agent.fragment);
     let text = crate::runtime::connections_json(agent);
     let unchanged = std::fs::symlink_metadata(&path)
         .map(|m| m.file_type().is_file())
@@ -1201,7 +1213,7 @@ fn write_connections_file(cwd: &Path, agent: &Agent, run_as: Option<(u32, u32)>)
         static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nonce = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(0)
             ^ TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed).wrapping_mul(0x9e37_79b9_7f4a_7c15);
-        let tmp = cwd.join(format!("{}.{}-{:016x}.tmp", crate::runtime::CLAUDE_CONNECTIONS_FILE, std::process::id(), nonce));
+        let tmp = dir.join(format!("{}.{}-{:016x}.tmp", agent.fragment, std::process::id(), nonce));
         let write_result = (|| -> std::io::Result<()> {
             let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
             f.write_all(text.as_bytes())?;
@@ -1241,7 +1253,6 @@ pub fn prepare(cwd: &Path, agent: &Agent, run_as: Option<(u32, u32)>) -> std::io
         std::fs::write(&claude, CLAUDE_MD)?;
         own(&claude)?;
     }
-    write_connections_file(cwd, agent, run_as)?;
     Ok(())
 }
 
@@ -1251,7 +1262,7 @@ pub fn prepare(cwd: &Path, agent: &Agent, run_as: Option<(u32, u32)>) -> std::io
 #[allow(clippy::too_many_arguments)]
 async fn begin(cfg: &ClaudeConfig, ts: &TurnStart, cwd: &Path, id: &str, proc: &mut Option<Proc>, turn: &mut Option<Turn>, events: &mpsc::Sender<Event>, lease: Lease) {
     let message = message(ts);
-    let _ = write_connections_file(cwd, &ts.agent, cfg.run_as);
+    let _ = write_connections_file(&cfg.config_dir, &ts.agent, cfg.run_as);
     // its agent asks another model or effort now (`agent.json`'s `claude`),
     // or its credential env vars changed (e.g. default account switched):
     // the process it idles in stops between turns, and this turn resumes
@@ -1293,6 +1304,7 @@ fn flags(cfg: &ClaudeConfig, agent: &Agent) -> ClaudeSettings {
 /// Starts the session's `claude`: resuming it, or naming it new.
 fn spawn(cfg: &ClaudeConfig, agent: &Agent, cwd: &Path, id: &str, resume: bool) -> Result<Proc, String> {
     prepare(cwd, agent, cfg.run_as).map_err(|e| format!("{}: {e}", cwd.display()))?;
+    let conn_path = write_connections_file(&cfg.config_dir, agent, cfg.run_as).map_err(|e| format!("{}: {e}", cfg.config_dir.display()))?;
     let mut c = as_person(cfg, &cfg.bin);
     c.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"]);
     c.args(["--permission-mode", "bypassPermissions", "--allow-dangerously-skip-permissions", "--permission-prompt-tool", "stdio"]);
@@ -1309,7 +1321,7 @@ fn spawn(cfg: &ClaudeConfig, agent: &Agent, cwd: &Path, id: &str, resume: bool) 
     // Hermes agent's does (its profile's environment)
     c.env("FRAGMENT_AS_AGENT", &agent.fragment)
         .env("FRAGMENT_FOR", &agent.owner)
-        .env("FRAGMENT_CONNECTIONS_FILE", cwd.join(crate::runtime::CLAUDE_CONNECTIONS_FILE));
+        .env("FRAGMENT_CONNECTIONS_FILE", &conn_path);
     // the agent's connections, as every runtime's tools get them: a
     // placeholder its computer's egress swaps (never a model's key)
     let env_vars = credential_env_vars(agent);
@@ -1691,6 +1703,11 @@ mod tests {
         assert!(std::fs::read_to_string(cwd.join("AGENTS.md")).expect("again").contains("You are Rowan the Builder"));
         assert_eq!(std::fs::read_to_string(cwd.join("CLAUDE.md")).expect("its own"), "My own notes.\n", "never written over");
         assert!(NOT_INSTALLED.contains("claude auth login") && NOT_INSTALLED.contains("Install it"), "says what to do");
+        assert!(!cwd.join(".fragment-connections.json").exists(), "cwd stays free of connection catalogs");
+        let cfg_dir = dir.join("claude");
+        let conn = write_connections_file(&cfg_dir, &a, None).expect("connections file");
+        assert_eq!(conn, connections_file(&cfg_dir, &a.fragment));
+        assert!(conn.is_file());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
