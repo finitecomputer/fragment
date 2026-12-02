@@ -83,6 +83,18 @@ struct Named {
     cut: Option<std::ops::Range<usize>>,
 }
 
+/// What one conversation's files came to, counted only once the import
+/// files it (`HomeFiles::settle`): a conversation refused keeps none.
+#[derive(Default)]
+struct Pending {
+    /// The store's files it named that nothing else named before.
+    named: BTreeSet<String>,
+    beside: BTreeSet<String>,
+    left: BTreeSet<String>,
+    own_copies: usize,
+    not_moved: usize,
+}
+
 /// What a file found in the home becomes.
 enum Kept {
     File(Attachment),
@@ -104,9 +116,12 @@ pub struct HomeFiles<'a> {
     read: HashMap<String, Kept>,
     /// The store's files some message names.
     named: BTreeSet<String>,
-    /// The store's files kept beside a chat, and those a chat said it left.
+    /// The store's files kept beside a chat, and those a chat said it left:
+    /// counted once the archive files that chat (`settle`), the last
+    /// conversation's held till then.
     beside: BTreeSet<String>,
     left_beside: BTreeSet<String>,
+    pending: Pending,
     /// The folder conversation's id: one a home.
     folder_id: String,
     pub counted: Counted,
@@ -134,7 +149,7 @@ impl<'a> HomeFiles<'a> {
         }
         let old = src.stage_id().and_then(|s| s.split('.').next()).filter(|o| !o.is_empty());
         let folder_id = old.map_or_else(|| "files".to_string(), |o| format!("files-{o}"));
-        HomeFiles { src, store, by_name, file_max, kept_bytes: 0, read: HashMap::new(), named: BTreeSet::new(), beside: BTreeSet::new(), left_beside: BTreeSet::new(), folder_id, counted }
+        HomeFiles { src, store, by_name, file_max, kept_bytes: 0, read: HashMap::new(), named: BTreeSet::new(), beside: BTreeSet::new(), left_beside: BTreeSet::new(), pending: Pending::default(), folder_id, counted }
     }
 
     fn in_store(&self, e: &Entry) -> bool {
@@ -229,6 +244,7 @@ impl<'a> HomeFiles<'a> {
     /// read or changed): a sent file's tag cut from the reply and the file
     /// held by it, a person's file held by the first message naming it.
     pub fn file(&mut self, messages: &mut [Message], spool: &mut Spool, keep: bool) -> Result<()> {
+        self.pending = Pending::default();
         let mut held: BTreeSet<String> = BTreeSet::new();
         for m in messages.iter_mut() {
             let Some(text) = m.text.clone() else { continue };
@@ -242,7 +258,7 @@ impl<'a> HomeFiles<'a> {
                     match self.sent(&tag.path, at)? {
                         Some(f) => found.push(f),
                         None => {
-                            self.counted.not_moved += usize::from(keep);
+                            self.pending.not_moved += 1;
                             left.push(FileLeft { name: shown_name(&tag.path), why: FileLeft::NOT_MOVED.into() });
                         }
                     }
@@ -257,8 +273,8 @@ impl<'a> HomeFiles<'a> {
                 }
             }
             for (e, own) in found {
-                if self.in_store(e) {
-                    self.named.insert(e.path.clone());
+                if self.in_store(e) && self.named.insert(e.path.clone()) {
+                    self.pending.named.insert(e.path.clone());
                 }
                 if !keep || !held.insert(e.path.clone()) {
                     continue;
@@ -266,9 +282,9 @@ impl<'a> HomeFiles<'a> {
                 match self.keep(e, spool, if own { OWN_COPY_MAX_BYTES } else { u64::MAX })? {
                     Kept::File(a) => {
                         if self.in_store(e) {
-                            self.beside.insert(e.path.clone());
+                            self.pending.beside.insert(e.path.clone());
                         } else {
-                            self.counted.own_copies += 1;
+                            self.pending.own_copies += 1;
                         }
                         if !m.attachments.iter().any(|x| x.sha256 == a.sha256) {
                             m.attachments.push(a);
@@ -276,7 +292,7 @@ impl<'a> HomeFiles<'a> {
                     }
                     Kept::Left(why) => {
                         if self.in_store(e) {
-                            self.left_beside.insert(e.path.clone());
+                            self.pending.left.insert(e.path.clone());
                         }
                         left.push(FileLeft { name: e.path.rsplit('/').next().unwrap_or(&e.path).to_string(), why: why.into() });
                     }
@@ -290,6 +306,24 @@ impl<'a> HomeFiles<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Whether the import filed the conversation `file` last read: only
+    /// then do its files count, as kept beside it or said left there. One
+    /// it didn't file (refused, or a kind not asked for) names none: the
+    /// store's files only it named go to the folder, so none is dropped.
+    pub fn settle(&mut self, filed: bool) {
+        let p = std::mem::take(&mut self.pending);
+        if filed {
+            self.beside.extend(p.beside);
+            self.left_beside.extend(p.left);
+            self.counted.own_copies += p.own_copies;
+            self.counted.not_moved += p.not_moved;
+        } else {
+            for path in p.named {
+                self.named.remove(&path);
+            }
+        }
     }
 
     /// The store's files no message names, as the folder's conversations
@@ -306,15 +340,16 @@ impl<'a> HomeFiles<'a> {
         if spool.wants(&Kind::Files) {
             for (part, files) in rest.chunks(FOLDER_FILES_MAX).enumerate() {
                 let mut messages = Vec::new();
+                let (mut kept, mut left) = (Vec::new(), Vec::new());
                 for e in files {
                     let mut m = Message { role: "assistant".into(), at: e.mtime.and_then(|t| session::iso(t as f64)), ..Default::default() };
                     match self.keep(e, spool, u64::MAX)? {
                         Kept::File(a) => {
-                            in_folder.insert(e.path.clone());
+                            kept.push(e.path.clone());
                             m.attachments.push(a);
                         }
                         Kept::Left(why) => {
-                            too_large.insert(e.path.clone());
+                            left.push(e.path.clone());
                             m.files_left.push(FileLeft { name: e.path.rsplit('/').next().unwrap_or(&e.path).to_string(), why: why.into() });
                         }
                     }
@@ -322,7 +357,7 @@ impl<'a> HomeFiles<'a> {
                 }
                 let id = if part == 0 { self.folder_id.clone() } else { format!("{}-{}", self.folder_id, part + 1) };
                 let started_at = messages.iter().find_map(|m| m.at.clone());
-                spool.add(Session {
+                let filed = spool.add(Session {
                     format: String::new(),
                     id,
                     origin: origin.to_string(),
@@ -338,6 +373,11 @@ impl<'a> HomeFiles<'a> {
                     parts: Vec::new(),
                     messages,
                 })?;
+                // counted once the archive files the folder
+                if filed {
+                    in_folder.extend(kept);
+                    too_large.extend(left);
+                }
             }
         }
         // a store file named in a chat is kept there, or said left there

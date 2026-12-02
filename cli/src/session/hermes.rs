@@ -814,7 +814,7 @@ fn read_in(db: &Connection, spool: &mut Spool, mut files: Option<&mut HomeFiles>
             let keep = spool.wants(&kind);
             files.file(&mut messages, spool, keep)?;
         }
-        spool.add(Session {
+        let filed = spool.add(Session {
             format: String::new(),
             id: root.id.clone(),
             origin: ORIGIN.to_string(),
@@ -830,6 +830,9 @@ fn read_in(db: &Connection, spool: &mut Spool, mut files: Option<&mut HomeFiles>
             parts: chain.iter().map(|&i| rows[i].id.clone()).collect(),
             messages,
         })?;
+        if let Some(files) = files.as_deref_mut() {
+            files.settle(filed);
+        }
     }
     Ok(())
 }

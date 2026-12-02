@@ -191,9 +191,11 @@ impl Spool {
     /// One conversation read: filed and spooled (if of the kinds asked; one
     /// the format refuses is said, and the rest go on), the newer of two
     /// copies of one kept. An import past an archive's limits stops here.
-    pub fn add(&mut self, s: Session) -> Result<()> {
+    /// Whether it was filed (not a kind asked for, refused, or an older
+    /// copy: not).
+    pub fn add(&mut self, s: Session) -> Result<bool> {
         if !self.wants(&s.kind) {
-            return Ok(());
+            return Ok(false);
         }
         let id = s.id.clone();
         let s = s.normalized();
@@ -202,12 +204,12 @@ impl Spool {
             Ok(filed) => filed,
             Err(why) => {
                 self.refused.push(RefusedOne { id: said_id(&id), why: why.to_string() });
-                return Ok(());
+                return Ok(false);
             }
         };
         // a conversation counts its files' bytes too (`Entry::media`)
         let replaced = match self.entries.get(&entry.key) {
-            Some(held) if !entry.newer(held) => return Ok(()),
+            Some(held) if !entry.newer(held) => return Ok(false),
             Some(held) => held.bytes + held.media,
             None => 0,
         };
@@ -217,7 +219,7 @@ impl Spool {
         self.bytes = self.bytes - replaced + entry.bytes + entry.media;
         self.attached.insert(entry.key.clone(), files);
         self.entries.insert(entry.key.clone(), entry);
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -1025,6 +1027,37 @@ MEDIA:/data/workspace/out/report.docx',{t0});
         let (spool, _) = import_home(&dir);
         let w = write(&c, NAME, &spool).unwrap();
         assert_eq!((w.added, w.updated, w.unchanged), (0, 0, 3), "the same again writes nothing");
+    }
+
+    /// Goal: a chat the archive refuses (its file past what a conversation
+    /// holds, though read whole) drops none of its files: the one it named goes to the folder, and
+    /// the counts say so. Invalid: counting it kept beside a chat never
+    /// written.
+    #[test]
+    fn a_refused_chats_files_go_to_the_folder() {
+        let dir = tempdir();
+        let pdf = b"%PDF big chat".to_vec();
+        let sum = blob::sha256_hex(&pdf);
+        std::fs::create_dir_all(dir.join(format!("agent/attachments/{sum}"))).unwrap();
+        std::fs::write(dir.join(format!("agent/attachments/{sum}/big.pdf")), &pdf).unwrap();
+        std::fs::create_dir_all(dir.join("agent/hermes-home")).unwrap();
+        hermes::tests::database(
+            &dir.join("agent/hermes-home/state.db"),
+            &format!(
+                "INSERT INTO sessions VALUES ('big','finitechat',NULL,NULL,'m',NULL,NULL,1790000000,NULL,NULL,'Big',NULL,NULL);
+                 INSERT INTO messages (session_id,role,content,timestamp) VALUES ('big','user','It is saved at: /data/agent/attachments/{sum}/big.pdf ' || hex(zeroblob({half})),1790000000);",
+                half = session::SESSION_MAX_BYTES / 2
+            ),
+        );
+        let layout = "../templates/skills/skills/productivity/import-agent-home/profiles/finite-computer.layout.json";
+        let mut spool = Spool::new(BTreeSet::new()).unwrap();
+        let (_, counted) = read(source(None, &dir, Some(layout)).unwrap(), &mut spool, fragment_proto::limits::BLOB_MAX_BYTES, None).unwrap();
+        let counted = counted.unwrap();
+        assert_eq!(spool.refused.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["big"], "the chat is refused");
+        let all = hermes::tests::spooled(&spool);
+        let folder: Vec<String> = all.iter().filter(|s| s.kind == Kind::Files).flat_map(|s| s.messages.iter().flat_map(|m| m.attachments.iter().map(|a| a.name.clone()))).collect();
+        assert_eq!(folder, ["big.pdf"], "its file, in the folder");
+        assert_eq!((counted.store, counted.kept, counted.beside_chats, counted.in_folder, counted.not_imported), (1, 1, 0, 1, 0), "{counted:?}");
     }
 
     fn picture(n: u8) -> (session::Attachment, Vec<u8>) {
