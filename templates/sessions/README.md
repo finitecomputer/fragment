@@ -228,19 +228,25 @@ archive's index, the markers dropped).
   client's store (the folder `attachments/` beside the Hermes home, each
   file at `<its SHA-256>/<its name>`); a file the agent sent by its
   `MEDIA:<path>` tag, which Hermes cut from what it showed, as it is cut
-  here: the store's copy, the bytes as they were sent (its SHA-256 the
-  agent's own copy's, else the one of its name saved nearest the reply,
-  within 15 minutes), else the agent's own copy (at most 32 MiB), else
-  said (`not-moved`). A tag in a fenced block, inline code or a quote is
-  an example, kept as written. The store's files no message names are
-  the folder (`files`, its id `files-<the old agent>` from a stage, else
-  `files`; past 5,000 files, more of them). What one import keeps of a
-  home's files is at most half an archive, each conversation's counted,
-  and one file at most the platform's upload limit: past either, said
-  (`too-large`). An import says where they all went, by count: the
-  store's files, each kept beside a chat or in the folder, left, or
-  named only by conversations it left out (`--kind`), and those whose
-  names say they may hold a secret, unread.
+  here: the store's copy, the bytes as they were sent (the one of its
+  name saved nearest the reply, within 15 minutes; with no time to go by,
+  the one whose SHA-256 is the agent's own copy's), else the agent's own
+  copy (at most 32 MiB), else said (`not-moved`). A tag in a fenced
+  block, inline code or a quote is an example, kept as written. The
+  store's files no message names, and those only a conversation the
+  archive refused named, are the folder (`files`, its id `files-<the old
+  agent>` from a stage, else `files-<12 hex of its first conversation's
+  id's SHA-256>`; past 5,000 files, more of them). What one import keeps
+  of a home's files is at most half an archive, each conversation's
+  counted, and one file at most the platform's upload limit (and a
+  blob's): past either, said (`too-large`). An import that would pass
+  the archive's limits with them (its bytes, or its files past the
+  20,000 less 100 a person's export takes of a fragment) is made again
+  keeping none of them, each said, so files never cost a person their
+  chats. An import says where they all went, by count: the store's
+  files, each kept beside a chat or in the folder, left, or named only by
+  conversations it left out (`--kind`), and those whose names say they
+  may hold a secret, unread.
 
 Another agent runtime's sessions (Claude Code's, Codex's) are another
 read into the same format.

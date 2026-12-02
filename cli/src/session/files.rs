@@ -39,8 +39,14 @@ use super::Spool;
 use crate::home::source::{Entry, Source};
 
 /// The bytes of files one import keeps in all, each conversation's counted
-/// as the archive counts them: half an archive.
+/// as the archive counts them: half an archive. An import that passes the
+/// archive's limits with them is made again keeping none (`session::run`),
+/// so files never cost a person their chats.
 pub const KEPT_MAX_BYTES: u64 = session::ARCHIVE_MAX_BYTES / 2;
+/// The words of a tag's path with spaces tried, at most, and their bytes:
+/// a long line of prose after a tag is never searched word by word.
+const PATH_WORDS_MAX: usize = 16;
+const PATH_BYTES_MAX: usize = 1024;
 /// The agent's own copy of a file it sent (not the store's), kept beside
 /// its chat, at most: a larger one stays with the old home's files.
 const OWN_COPY_MAX_BYTES: u64 = 32 * 1024 * 1024;
@@ -108,8 +114,10 @@ pub struct HomeFiles<'a> {
     store: Option<String>,
     /// The store's files by their name.
     by_name: HashMap<&'a str, Vec<&'a Entry>>,
-    /// One file's bytes an import sends, at most (the platform's limit).
+    /// One file's bytes an import sends, at most (the platform's limit, and
+    /// a blob's), and all the files' it keeps (`KEPT_MAX_BYTES`, or none).
     file_max: u64,
+    kept_max: u64,
     /// The bytes kept so far, each conversation's counted.
     kept_bytes: u64,
     /// The files kept, by path: read once, however many name them.
@@ -130,9 +138,11 @@ pub struct HomeFiles<'a> {
 impl<'a> HomeFiles<'a> {
     /// The files of `src`, whose Hermes database is `db` (its path in the
     /// home): the store is `attachments/` beside its Hermes home. The
-    /// folder is named for the old agent when `src` is a move's stage, so
-    /// two old agents' folders are two. `file_max`: one file's most.
-    pub fn new(src: &'a Source, db: &str, file_max: u64) -> HomeFiles<'a> {
+    /// folder is named for the old agent when `src` is a move's stage
+    /// (else for its home: `set_home`), so two old agents' folders are two.
+    /// `file_max`: one file's most; `kept_max`: all the files' (none, for an
+    /// import made again within the archive's limits).
+    pub fn new(src: &'a Source, db: &str, file_max: u64, kept_max: u64) -> HomeFiles<'a> {
         let hermes_home = db.rsplit_once('/').map(|(home, _)| home);
         let store = hermes_home.map(|home| match home.rsplit_once('/') {
             Some((parent, _)) => format!("{parent}/attachments/"),
@@ -149,7 +159,16 @@ impl<'a> HomeFiles<'a> {
         }
         let old = src.stage_id().and_then(|s| s.split('.').next()).filter(|o| !o.is_empty());
         let folder_id = old.map_or_else(|| "files".to_string(), |o| format!("files-{o}"));
-        HomeFiles { src, store, by_name, file_max, kept_bytes: 0, read: HashMap::new(), named: BTreeSet::new(), beside: BTreeSet::new(), left_beside: BTreeSet::new(), pending: Pending::default(), folder_id, counted }
+        let file_max = file_max.min(fragment_proto::limits::BLOB_MAX_BYTES);
+        HomeFiles { src, store, by_name, file_max, kept_max, kept_bytes: 0, read: HashMap::new(), named: BTreeSet::new(), beside: BTreeSet::new(), left_beside: BTreeSet::new(), pending: Pending::default(), folder_id, counted }
+    }
+
+    /// The home, by its first conversation's id (Hermes never reuses one):
+    /// the folder of a home that is no move's stage is named for it.
+    pub fn set_home(&mut self, first_session: &str) {
+        if self.src.stage_id().is_none() {
+            self.folder_id = format!("files-{}", &blob::sha256_hex(first_session.as_bytes())[..12]);
+        }
     }
 
     fn in_store(&self, e: &Entry) -> bool {
@@ -184,7 +203,7 @@ impl<'a> HomeFiles<'a> {
         if e.size == 0 {
             return left(FileLeft::EMPTY);
         }
-        if e.size > max.min(self.file_max) || self.kept_bytes + e.size > KEPT_MAX_BYTES {
+        if e.size > max.min(self.file_max) || self.kept_bytes + e.size > self.kept_max {
             return left(FileLeft::TOO_LARGE);
         }
         if let Some(Kept::File(a)) = self.read.get(&e.path) {
@@ -192,9 +211,14 @@ impl<'a> HomeFiles<'a> {
             self.kept_bytes += a.size;
             return Ok(Kept::File(a));
         }
+        let name = bounded_name(e.path.rsplit('/').next().unwrap_or(&e.path));
+        let mut a = Attachment { media_type: media_type(&name), name, size: e.size, sha256: "0".repeat(64), path: String::new() };
+        // what the archive would drop (`Attachment::valid`) is said, never counted kept
+        if !a.valid() {
+            return left(FileLeft::TOO_LARGE);
+        }
         let bytes = self.src.read_max(&e.path, e.size)?;
-        let name = e.path.rsplit('/').next().unwrap_or(&e.path).to_string();
-        let a = Attachment { media_type: media_type(&name), name, size: bytes.len() as u64, sha256: blob::sha256_hex(&bytes), path: String::new() };
+        a.sha256 = blob::sha256_hex(&bytes);
         spool.add_media(&a, &bytes)?;
         self.kept_bytes += a.size;
         self.read.insert(e.path.clone(), Kept::File(a.clone()));
@@ -221,20 +245,20 @@ impl<'a> HomeFiles<'a> {
         }
         let name = sanitized(path.rsplit('/').next().unwrap_or(path));
         let candidates: Vec<&'a Entry> = self.by_name.get(name.as_str()).cloned().unwrap_or_default();
+        // the copy of its name saved nearest the reply: what was sent then
+        // (a report sent twice is two copies; the workspace holds the last)
+        let nearest = at.and_then(|at| candidates.iter().filter_map(|c| Some(((c.mtime? - at).abs(), *c))).filter(|(d, _)| *d <= SENT_WINDOW_SECS).min_by_key(|(d, c)| (*d, c.path.clone())).map(|(_, c)| c));
+        if let Some(c) = nearest {
+            return Ok(Some((c, false)));
+        }
+        // no time to go by: the store copy whose bytes are the agent's own
+        // copy's (the same bytes, kept past the own copy's bound)
         if let Some(e) = own.filter(|e| candidates.iter().any(|c| c.size == e.size)) {
             if let Some(sum) = self.sum(e)? {
                 if let Some(c) = candidates.iter().find(|c| Self::folder_sum(c) == Some(sum.as_str())) {
                     return Ok(Some((c, false)));
                 }
             }
-        }
-        let nearest = match at {
-            Some(at) => candidates.iter().filter_map(|c| Some(((c.mtime? - at).abs(), *c))).filter(|(d, _)| *d <= SENT_WINDOW_SECS).min_by_key(|(d, c)| (*d, c.path.clone())).map(|(_, c)| c),
-            None => None,
-        };
-        let only = (candidates.len() == 1 && at.is_none()).then(|| candidates[0]);
-        if let Some(c) = nearest.or(only) {
-            return Ok(Some((c, false)));
         }
         Ok(own.map(|e| (e, true)))
     }
@@ -405,6 +429,17 @@ fn sanitized(name: &str) -> String {
     }
 }
 
+/// A name as an archive keeps one (`session::FIELD_MAX_CHARS`): a longer
+/// one cut in its middle, its end (its extension) kept.
+fn bounded_name(name: &str) -> String {
+    let n = name.chars().count();
+    if n <= session::FIELD_MAX_CHARS {
+        return name.to_string();
+    }
+    let tail: String = name.chars().skip(n - 16).collect();
+    format!("{}…{tail}", name.chars().take(session::FIELD_MAX_CHARS - 17).collect::<String>())
+}
+
 /// A file's name as a message says it left: the last part of its path.
 fn shown_name(path: &str) -> String {
     let name = path.trim_end_matches('/').rsplit('/').next().unwrap_or(path);
@@ -440,7 +475,11 @@ fn cut(text: &str, cuts: &[std::ops::Range<usize>]) -> String {
     let mut out = String::with_capacity(text.len());
     let mut from = 0;
     for r in cuts {
-        out.push_str(&text[from..r.start]);
+        // ranges in order; one that overlaps the last cuts from where it ends
+        if r.end <= from {
+            continue;
+        }
+        out.push_str(&text[from..r.start.max(from)]);
         from = r.end;
     }
     out.push_str(&text[from..]);
@@ -483,6 +522,8 @@ fn media_tags(text: &str, exists: impl Fn(&str) -> bool) -> Vec<Named> {
         }
         let lower = body.to_ascii_lowercase();
         let mut search = 0;
+        // where the last tag on this line ended: the next one's wrappers start no earlier
+        let mut taken = 0;
         while let Some(found) = lower[search..].find("media:") {
             let at = search + found;
             search = at + "media:".len();
@@ -509,13 +550,14 @@ fn media_tags(text: &str, exists: impl Fn(&str) -> bool) -> Vec<Named> {
             }
             // the tag's span: its wrappers before, then after it wrappers and a full stop
             let lead = before.len() - before.trim_end_matches(wrapper).len();
-            let from = at - before[before.len() - lead..].chars().rev().take(3).map(char::len_utf8).sum::<usize>();
+            let from = (at - before[before.len() - lead..].chars().rev().take(3).map(char::len_utf8).sum::<usize>()).max(taken);
             let after = &body[end..];
             let mut to = end + after.chars().take_while(|c| wrapper(*c)).take(3).map(char::len_utf8).sum::<usize>();
             if body[to..].starts_with('.') && body[to + 1..].chars().next().is_none_or(char::is_whitespace) {
                 to += 1;
             }
             search = to;
+            taken = to;
             out.push(Named { path, cut: Some(start + from..start + to) });
         }
     }
@@ -528,7 +570,7 @@ fn media_tags(text: &str, exists: impl Fn(&str) -> bool) -> Vec<Named> {
 fn path_words(rest: &str, exists: &impl Fn(&str) -> bool) -> (String, usize) {
     let mut ends = Vec::new();
     let mut i = 0;
-    while i < rest.len() {
+    while i < rest.len() && ends.len() < PATH_WORDS_MAX && i <= PATH_BYTES_MAX {
         let end = rest[i..].find([' ', '\t']).map_or(rest.len(), |e| i + e);
         ends.push(end);
         i = end + rest[end..].len() - rest[end..].trim_start_matches([' ', '\t']).len();
@@ -570,7 +612,7 @@ fn store_paths(text: &str) -> Vec<String> {
         if name.is_empty() {
             continue;
         }
-        let begin = text[..at].rfind(|c: char| c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '(' | '[' | '<' | ':' | '=')).map_or(0, |i| i + 1);
+        let begin = text[..at].char_indices().rev().find(|(_, c)| c.is_whitespace() || matches!(c, '\'' | '"' | '`' | '(' | '[' | '<' | ':' | '=')).map_or(0, |(i, c)| i + c.len_utf8());
         let path = format!("{}{MARK}{sum}/{name}", &text[begin..at]);
         if !out.values().any(|p| *p == path) {
             out.insert(at, path);
@@ -602,6 +644,32 @@ mod tests {
         assert!(tags("write `MEDIA:/a/x.png` to send it", &[]).is_empty(), "in inline code");
         assert!(tags("> MEDIA:/a/x.png", &[]).is_empty(), "quoted");
         assert!(tags("social media: great", &[]).is_empty(), "no path");
+    }
+
+    /// Goal: text no reader expects never panics a read: a tag's wrappers
+    /// run into the next tag's, a non-breaking space before a store path, a
+    /// long line of prose after a tag (read in bounded time).
+    #[test]
+    fn odd_text_reads_whole() {
+        let text = r#"MEDIA:"/a/x"****MEDIA:/a/y"#;
+        let found = media_tags(text, |_| false);
+        assert_eq!(found.iter().map(|n| n.path.as_str()).collect::<Vec<_>>(), ["/a/x", "/a/y"]);
+        let cuts: Vec<_> = found.iter().filter_map(|n| n.cut.clone()).collect();
+        assert!(cuts.windows(2).all(|w| w[0].end <= w[1].start), "{cuts:?}");
+        assert_eq!(cut(text, &cuts), "");
+        assert_eq!(cut("abcdef", &[1..4, 2..3, 3..5]), "af", "overlapping cuts");
+        let sum = "ab".repeat(32);
+        let nbsp = format!("saved at\u{a0}/data/agent/attachments/{sum}/x.pdf");
+        assert_eq!(store_paths(&nbsp), [format!("/data/agent/attachments/{sum}/x.pdf")]);
+        let prose = format!("MEDIA:/a/x.png {}", "word ".repeat(200_000));
+        let t = std::time::Instant::now();
+        let asked = std::cell::Cell::new(0);
+        let found = media_tags(&prose, |_| {
+            asked.set(asked.get() + 1);
+            false
+        });
+        assert_eq!((found.len(), found[0].path.as_str()), (1, "/a/x.png"));
+        assert!(asked.get() <= PATH_WORDS_MAX + 2 && t.elapsed() < std::time::Duration::from_secs(2), "{} asked", asked.get());
     }
 
     /// Goal: a person's file is found by the path Hermes' note names, its

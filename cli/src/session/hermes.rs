@@ -732,6 +732,10 @@ fn read_in(db: &Connection, spool: &mut Spool, mut files: Option<&mut HomeFiles>
         bounded(&col(&m, "display_metadata"), CONFIG_READ_BYTES),
     ];
     let at: HashMap<&str, usize> = rows.iter().enumerate().map(|(i, r)| (r.id.as_str(), i)).collect();
+    // the home's files' folder is named for it: its first conversation
+    if let (Some(files), Some(first)) = (files.as_deref_mut(), rows.first()) {
+        files.set_home(&first.id);
+    }
     let mut q = db.prepare(&format!("SELECT {} FROM messages WHERE session_id = ?1 ORDER BY id", message_select.join(", ")))?;
     for chain in chains(&rows) {
         let root = &rows[chain[0]];
