@@ -668,6 +668,7 @@ Everything in this step runs in the box, as root: `sudo -i`.
    Studio B's `fragment` user accepts:
 
    ```sh
+   install -d -m 0700 /root/.ssh
    ssh-keygen -t ed25519 -N '' -C fragment-box-backup -f /root/.ssh/fragment-backup
    cat >> /root/.ssh/config <<'EOF'
    Host studio-b
@@ -681,7 +682,8 @@ Everything in this step runs in the box, as root: `sudo -i`.
    On Studio B, add that line to `~/.ssh/authorized_keys` of the
    `fragment` user, and make the folder: `mkdir -p ~/fragment-backups`.
    Then, in the box, `ssh studio-b true` accepts Studio B's host key and
-   exits 0.
+   exits 0. On a Linux machine instead of Studio B, its user's home is
+   `/home/<user>`, not `/Users/fragment`: use that in the next item.
 
 4. **Write `/etc/fragment-box/backup/env`** (mode 0600), with your two
    places from [prepare.md](prepare.md#where-backups-go):
@@ -703,9 +705,9 @@ Everything in this step runs in the box, as root: `sudo -i`.
    ```
 
    Some services also need `AWS_DEFAULT_REGION` (Cloudflare R2's is
-   `auto`). With no off-site copy, leave the three off-site lines out.
-   With only an off-site copy, put the bucket in `RESTIC_REPOSITORY`
-   instead.
+   `auto`). With only one place, put it in `RESTIC_REPOSITORY`, leave the
+   off-site lines out, and skip every command below and in
+   [operate.md](operate.md#backups) that names `$FRAGMENT_BOX_COPY_TO`.
 
 5. **Write `/etc/fragment-box/backup/paths`,** what a backup keeps:
 
@@ -740,9 +742,12 @@ Everything in this step runs in the box, as root: `sudo -i`.
    ```
 
 6. **Write `/usr/local/sbin/fragment-box-backup`** (mode 0755). It
-   refuses to back up while Fragment runs, or when a path in `paths` is
-   missing (restic alone would skip it and still succeed). It records
-   which commits of Fragment and celld wrote the data, beside it:
+   refuses to back up while Fragment runs, or when a path in `paths`
+   matches nothing (restic alone would skip it and still succeed). It
+   records which commits of Fragment and celld wrote the data, beside
+   it. A snapshot restic saved without reading every file is tagged
+   `fragment-box-unfinished`: it is never kept, copied or restored, and
+   the next tidy drops it.
 
    ```bash
    #!/bin/bash
@@ -760,26 +765,34 @@ Everything in this step runs in the box, as root: `sudo -i`.
    case "${1:-}" in
    backup)
        # Fragment's databases are whole only while it is stopped
-       if ss -Hltn "sport = :$FRAGMENT_BOX_PORT" | grep -q .; then
+       listening=$(ss -Hltn "sport = :$FRAGMENT_BOX_PORT")
+       if [ -n "$listening" ]; then
            echo "Fragment is running (port $FRAGMENT_BOX_PORT is open): stop it first" >&2
            exit 1
        fi
        # every path named must be here: restic skips a missing one, and succeeds
-       while read -r path; do
-           case "$path" in '' | '#'* | *'*'*) continue ;; esac
-           if [ ! -e "$path" ]; then
+       while read -r path || [ -n "$path" ]; do
+           case "$path" in '' | '#'*) continue ;; esac
+           if ! compgen -G "$path" > /dev/null; then
                echo "$path is in $conf/paths, but not on this box" >&2
                exit 1
            fi
        done < "$conf/paths"
        # the code that wrote this data, kept with it: a restore checks it out
-       {
-           echo "fragment $(git -C "$FRAGMENT_BOX_CHECKOUT" rev-parse HEAD)"
-           echo "celld $(readlink -f "$FRAGMENT_BOX_CELLD") $("$FRAGMENT_BOX_CELLD" --version)"
-       } > "$conf/versions"
-       restic backup "${snapshots[@]}" --files-from "$conf/paths" --exclude-file "$conf/exclude" "$conf"
+       fragment=$(git -c safe.directory="$FRAGMENT_BOX_CHECKOUT" -C "$FRAGMENT_BOX_CHECKOUT" rev-parse HEAD)
+       celld=$(readlink -f "$FRAGMENT_BOX_CELLD")
+       celld_version=$("$celld" --version)
+       printf 'fragment %s\ncelld %s %s\n' "$fragment" "$celld" "$celld_version" > "$conf/versions"
+       # a snapshot counts only once restic read every file: one it saved
+       # with files it couldn't read (exit 3) keeps the "unfinished" tag
+       restic backup --host fragment-box --tag fragment-box-unfinished \
+           --files-from "$conf/paths" --exclude-file "$conf/exclude" "$conf"
+       saved=$(restic snapshots --host fragment-box --tag fragment-box-unfinished --json | jq -r 'max_by(.time) | .id')
+       restic tag --set fragment-box "$saved"
        ;;
    tidy)
+       restic snapshots --host fragment-box --tag fragment-box-unfinished --json |
+           jq -r '.[].id' | xargs -r restic forget --retry-lock 10m
        restic forget "${snapshots[@]}" "${keep[@]}" --prune --retry-lock 10m
        restic check --retry-lock 10m
        if [ -n "${FRAGMENT_BOX_COPY_TO:-}" ]; then
@@ -797,7 +810,8 @@ Everything in this step runs in the box, as root: `sudo -i`.
 
 7. **Write the three units.** `/etc/systemd/system/fragment-box-backup.service`
    stops Fragment while it runs, and starts it again when it ends,
-   whether the backup worked or not:
+   whether the backup worked or not. A backup that takes more than two
+   hours is stopped, so Fragment is never down longer than that:
 
    ```ini
    [Unit]
@@ -809,6 +823,7 @@ Everything in this step runs in the box, as root: `sudo -i`.
 
    [Service]
    Type=oneshot
+   TimeoutStartSec=2h
    EnvironmentFile=/etc/fragment-box/backup/env
    ExecStart=/usr/local/sbin/fragment-box-backup backup
    ```
@@ -822,6 +837,7 @@ Everything in this step runs in the box, as root: `sudo -i`.
 
    [Service]
    Type=oneshot
+   TimeoutStartSec=12h
    EnvironmentFile=/etc/fragment-box/backup/env
    ExecStart=/usr/local/sbin/fragment-box-backup tidy
    ```
@@ -851,14 +867,22 @@ Everything in this step runs in the box, as root: `sudo -i`.
    restic -r "$FRAGMENT_BOX_COPY_TO" init --from-repo "$RESTIC_REPOSITORY" \
      --from-password-file "$RESTIC_PASSWORD_FILE" --copy-chunker-params
    systemctl daemon-reload
-   systemctl enable fragment-box-backup.timer
+   systemctl enable --now fragment-box-backup.timer
    systemctl start fragment-box-backup
    journalctl -u fragment-box-backup -u fragment-box-backup-tidy -n 40
    ```
 
    `systemctl start fragment-box-backup` returns once the snapshot is
    taken and Fragment is starting again. The first backup copies
-   everything, so it takes longer than later ones.
+   everything, so it takes longer than later ones. If it is stopped at
+   two hours, take the first one by hand, with no time limit:
+
+   ```sh
+   systemctl stop fragment-box
+   fragment-box-backup backup     # with the env loaded, as above
+   systemctl start fragment-box
+   fragment-box-backup tidy       # checks it, and copies it off site
+   ```
 
 9. **Restore it once,** into Studio B's stopped copy, as
    [operate.md](operate.md#test-a-restore) says.

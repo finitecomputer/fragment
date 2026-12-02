@@ -142,6 +142,10 @@ Never copy Fragment's data any other way while it runs: its databases
 are not consistent mid-write, and such a copy may not restore. The
 backup script refuses to run while Fragment's port is open.
 
+A backup starts Fragment again even if you had stopped it. To keep it
+stopped overnight (for work on the box), stop the timer too: `sudo
+systemctl stop fragment-box-backup.timer`, and start it again after.
+
 **Take one by hand** (before an upgrade or a planned reboot), in the box:
 
 ```sh
@@ -171,8 +175,12 @@ either way.
   moved or was removed. Correct `paths`.
 - "repository is already locked": another restic run was cut short.
   When no restic runs (`pgrep restic` prints nothing), `restic unlock`.
-- Studio B or the bucket can't be reached: check `ssh studio-b true`,
-  and the bucket's key at the storage service.
+- Studio B or the bucket can't be reached, or the backup was stopped
+  after two hours: check `ssh studio-b true`, and the bucket's key at
+  the storage service.
+- restic couldn't read some files (`exit status 3`): that snapshot is
+  tagged `fragment-box-unfinished`, and is never kept or copied. Fix
+  what the log names, then take a backup by hand.
 
 **Once a month, read part of each copy back**, in the box as root, with
 the env loaded as above. Over a year, every part is read once:
@@ -197,27 +205,33 @@ damaged, or to undo an upgrade that changed how data is stored.
    [Step 13](install.md#step-13-the-first-backup-and-a-restore) items 1
    to 4. The passphrase comes from your offline copy. A new VM also needs
    its own SSH key on Studio B (item 3).
-3. **Stop Fragment, tsidp and the backups:**
+3. **Stop Fragment, tsidp and the backups,** including one that may be
+   running, and check that all five are stopped:
 
    ```sh
-   systemctl stop fragment-box-backup.timer fragment-box tsidp
+   systemctl stop fragment-box-backup.timer fragment-box-backup fragment-box-backup-tidy
+   systemctl stop fragment-box tsidp
+   systemctl is-active fragment-box-backup.timer fragment-box-backup fragment-box-backup-tidy fragment-box tsidp
    set -a; . /etc/fragment-box/backup/env; set +a
    ```
 
-4. **Pick the copy, and check its commits.** From Studio B, use
+   The third line prints `inactive` five times. Don't go on until it
+   does.
+
+4. **Pick the snapshot, and check its commits.** From Studio B, use
    `restic`; if Studio B is lost too, use `restic -r
    "$FRAGMENT_BOX_COPY_TO"` in each command below.
 
    ```sh
-   restic snapshots
-   restic dump latest /etc/fragment-box/backup/versions
+   restic snapshots --host fragment-box --tag fragment-box
+   S=<the ID of the snapshot to restore, usually the newest>
+   restic dump "$S" /etc/fragment-box/backup/versions
    ```
 
    `versions` names the Fragment commit and the celld binary that wrote
    the data. Check out that commit
    ([Step 6](install.md#step-6-fragment)) and build that celld
-   ([Step 5](install.md#step-5-celld)) if the box runs others. To restore
-   an older snapshot, name its ID instead of `latest`, here and below.
+   ([Step 5](install.md#step-5-celld)) if the box runs others.
 
 5. **Move aside the data that's there**, so nothing of it mixes with
    the restored data:
@@ -225,18 +239,22 @@ damaged, or to undo an upgrade that changed how data is stored.
    ```sh
    cd /home/fragment.guest/src/fragment
    for d in cell/.celld/dev target/devstack; do
-     [ -e "$d" ] && mv "$d" "$d.before-restore-$(date +%F-%H%M)"
+     [ ! -e "$d" ] || mv "$d" "$d.before-restore-$(date +%F-%H%M)"
    done
+   ls -d cell/.celld/dev target/devstack     # both: No such file or directory
    ```
 
-6. **Restore:**
+6. **Restore,** keeping the `env` and `password` you just wrote:
 
    ```sh
-   restic restore latest --host fragment-box --tag fragment-box --target / --ownership-by-name
+   restic restore "$S" --target / --ownership-by-name --verify \
+     --exclude /etc/fragment-box/backup/env --exclude /etc/fragment-box/backup/password
    ```
 
-   It puts every file back at its own path, owned as it was. Files it
-   doesn't hold, such as `~/fragment-box/bin/`, stay as they are. If the
+   It puts every file back at its own path, owned as it was, and reads
+   each back to check it. It prints `Summary: Restored …` and `finished
+   verifying …`, and no errors; if not, run it again before going on. Files it doesn't
+   hold, such as `~/fragment-box/bin/`, stay as they are. If the
    `fragment` user's id differs on this box (`id -u fragment`), set
    `client_uid` and `client_gid` in `/etc/sandcastle/engine.json` again
    ([Step 4](install.md#step-4-the-sandcastle-engine)) and restart the
@@ -273,18 +291,22 @@ Once a month, and once at install, restore the latest backup into
 Studio B's stopped copy of the install. It checks that the backup opens,
 holds everything, and starts Fragment.
 
-On Studio B's copy (its Fragment and tsidp stopped, its backup timer
-never enabled), follow [Restore](#restore) steps 2 to 7, with two changes:
+First, on Studio B's copy, make sure nothing of it starts by itself,
+not even after a reboot:
 
-- restore without tsidp's state, so it never joins the tailnet as a
-  second `idp` device:
+```sh
+sudo systemctl disable --now fragment-box fragment-box-backup.timer tsidp
+systemctl is-enabled fragment-box fragment-box-backup.timer tsidp   # disabled, three times
+```
 
-  ```sh
-  restic restore latest --host fragment-box --tag fragment-box --target / --ownership-by-name --exclude /var/lib/tsidp
-  ```
+A backup timer left enabled there would back up the test copy as if it
+were Studio A, and tsidp there would join the tailnet as a second `idp`
+device. Then follow [Restore](#restore) steps 2 to 7, with two changes:
 
-- in step 7, restart nginx and start Fragment, but not tsidp. Never
-  enable the backup timer there: its backups would mix with Studio A's.
+- in step 6, also leave out tsidp's state: add `--exclude /var/lib/tsidp`;
+- in step 7, restart nginx and start Fragment only: `systemctl restart
+  nginx && systemctl start fragment-box`. Don't start tsidp or the
+  timer.
 
 **Check,** in that VM: `fragment operator people`, with the restored
 operator key as in Step 12 item 9, lists the people of Studio A as of
