@@ -521,6 +521,7 @@ impl VaultCell {
         if !exists && held >= rules::SECRETS_MAX as u64 {
             return Err(CellError::invalid(format!("a vault keeps at most {} secrets: remove one first", rules::SECRETS_MAX)));
         }
+        self.room(name, &checked.hosts)?;
         self.binds_alone(name, &checked.apps)?;
         let secret = Secret { name: name.to_string(), hosts: checked.hosts, place: checked.place, agents: checked.agents, apps: checked.apps, lives, set_at: js::now_ms() };
         let text = serde_json::to_string(&secret).map_err(|e| CellError::host(format!("a secret's JSON: {e}")))?;
@@ -554,11 +555,26 @@ impl VaultCell {
         };
         let lives = self.lives_for(&checked()?.1).await?;
         let (held, checked) = checked()?;
+        self.room(name, &checked.hosts)?;
         self.binds_alone(name, &checked.apps)?;
         let secret = Secret { name: name.to_string(), hosts: checked.hosts, place: checked.place, agents: checked.agents, apps: checked.apps, lives, set_at: held.set_at };
         let text = serde_json::to_string(&secret).map_err(|e| CellError::host(format!("a secret's JSON: {e}")))?;
         self.sql().exec("UPDATE secrets SET secret = ? WHERE name = ?", vec![text.as_str().into(), name.into()])?;
         Ok(text)
+    }
+
+    /// Whether `name`, going to `hosts`, keeps the Vault within its hosts
+    /// (`rules::room`): read in the turn that writes it.
+    fn room(&self, name: &str, hosts: &[String]) -> CellResult<()> {
+        let (mut others, mut held) = (vec![], vec![]);
+        for r in self.rows("SELECT name, secret FROM secrets", vec![])? {
+            let s: Bound = stored(&r)?;
+            if r["name"].as_str() != Some(name) {
+                others.extend(s.hosts.iter().cloned());
+            }
+            held.extend(s.hosts);
+        }
+        rules::room(hosts, &others, &held).map_err(|e| CellError::invalid(e.to_string()))
     }
 
     /// `name` lent to `app` under `lend.key`, granted to the life `app`

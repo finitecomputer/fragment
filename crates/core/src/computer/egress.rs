@@ -9,7 +9,8 @@
 //! its agents' Vault secrets go to, all at once, so the three shares are
 //! bounded together: the platform's (fixed, here), a deployment's
 //! catalog's (`catalog_fits`, which a deployment's config check runs:
-//! xtask `catalog_of`) and a person's Vault's (`VAULT_HOSTS_MAX`).
+//! xtask `catalog_of`) and a person's Vault's (`VAULT_HOSTS_MAX`, which
+//! each secret's put holds it to: `vault::room`).
 
 /// The most intercept entries one container takes (Cloudflare Containers).
 pub const INTERCEPTS_MAX: usize = 128;
@@ -32,11 +33,11 @@ pub const START_HOSTS: usize = 4;
 pub const BACKUPS_HOSTS: usize = 1;
 /// The platform's share.
 pub const PLATFORM_COST: usize = (START_HOSTS + BACKUPS_HOSTS) * SCHEME_COST;
-/// The hosts kept for a person's Vault, a catalog's counted like any
-/// other: a computer registers each Vault host as its own, so what a
-/// catalog changes never takes a Vault's room. A Vault refusing a host past
-/// them is FIN-812's: until then a Vault may name more, and its computer
-/// may not start.
+/// The most hosts a person's Vault sends secrets to (`vault::room`), a
+/// catalog's counted like any other: a computer registers each Vault host
+/// as its own, so what a catalog changes never takes a Vault's room
+/// (FIN-812). A Vault over it from before the cap may name more, and its
+/// computer may not start until it is narrowed.
 pub const VAULT_HOSTS_MAX: usize = 8;
 /// The hosts a running container may gain past its start: an intercept is
 /// never taken back while it runs, so a Vault host moved (`armSwap`) or a
