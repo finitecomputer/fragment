@@ -886,6 +886,9 @@ struct Count {
     /// How long after a newer life a life's writes settle
     /// (`written::SETTLE_MS`; a test fleet's `clean-age`, less).
     settle_ms: i64,
+    /// Its newest start: every life before it was followed by a newer one,
+    /// whether or not that one wrote.
+    began: u64,
 }
 
 impl Count {
@@ -916,7 +919,7 @@ impl Count {
         // listing (none with no disk listed), from its row as it is now: a
         // row owed sent before the listing is taken (Codex on PR 4)
         if self.disk.is_some() {
-            set_written_of(sql, &Written::count_settling(written_of(sql)?.as_ref(), &lives, now, self.settle_ms))?;
+            set_written_of(sql, &Written::count_settling(written_of(sql)?.as_ref(), &lives, now, self.settle_ms, self.began))?;
         }
         Ok(stored)
     }
@@ -2053,7 +2056,7 @@ impl ComputerCell {
             Some(ms) if self.cfg.test_hooks => ms,
             _ => fragment_core::computer::clean::CLEAN_AGE_MS_MIN,
         };
-        Ok(Some(crate::cleaner::Clean { computer: id.to_string(), head: head.encode(), back: disk.back.map(|b| b.encode()), age_ms_min, delete: self.cfg.disk_cleaner_deletes, until_ms: js::now_ms() + STORED_CLEAN_MS, charged: written_of(&self.sql())?.map(|w| w.settled) }))
+        Ok(Some(crate::cleaner::Clean { computer: id.to_string(), head: head.encode(), back: disk.back.map(|b| b.encode()), age_ms_min, delete: self.cfg.disk_cleaner_deletes, until_ms: js::now_ms() + STORED_CLEAN_MS, charged: Some(written_of(&self.sql())?.map_or(0, |w| w.settled)) }))
     }
 
     /// A count of what it keeps in the bucket, as a task holding its own
@@ -2079,7 +2082,7 @@ impl ComputerCell {
             Some(ms) if self.cfg.test_hooks => ms,
             _ => written::SETTLE_MS,
         };
-        let count = Count { disk: self.lifecycle()?.disk().then(|| fpac::disk_prefix(&id)).flatten(), saves_bytes: self.saves()?.stored_bytes(), settle_ms };
+        let count = Count { disk: self.lifecycle()?.disk().then(|| fpac::disk_prefix(&id)).flatten(), saves_bytes: self.saves()?.stored_bytes(), settle_ms, began: self.lifecycle()?.generation() };
         let (env, sql, counting) = (self.env.clone(), self.sql(), self.counting.clone());
         counting.set(true);
         Ok(Box::pin(async move {
