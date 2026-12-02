@@ -1,0 +1,77 @@
+# The iOS app's build (FIN-936): `xcodebuild build-for-testing` of the
+# Fragment scheme (the app and both test bundles) for the iOS Simulator, on
+# GitHub's macOS runner. On 2026-12-01 two iOS merges in a row left master's
+# app not compiling, and nothing saw it until the next iOS pull request
+# merged master in; this run makes such a break visible on the commit that
+# made it.
+#
+# Its own workflow, not a job of ci.yml: iOS breaking is non-blocking until
+# the app ships (Paul, 2026-12-02). Nothing requires or waits on it: a red
+# run here neither turns a pull request's `check` red nor holds master's
+# preview deploy. It runs:
+#   - on each push to master that changes ios/ (the app builds from ios/
+#     alone: project.yml names nothing outside it), so a merge that breaks
+#     the build shows red on that merge;
+#   - on a pull request that changes ios/ or this file, before it merges;
+#   - by hand (workflow_dispatch).
+# It builds and runs no test: the simulator tests need a booted simulator
+# and are proven on a Mac (ios/README.md, Verification).
+name: ios
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "ios/**"
+      - ".github/workflows/ios.yml"
+  pull_request:
+    paths:
+      - "ios/**"
+      - ".github/workflows/ios.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      # The newest Xcode 26 on the image: the app targets iOS 26 and treats
+      # warnings as errors, so it builds with the Xcode its developers use.
+      - name: Xcode 26
+        run: |
+          xcode=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | sort -V | tail -1)
+          if [ -z "$xcode" ]; then
+            echo "::error::no Xcode 26 on this runner image: $(ls -d /Applications/Xcode*.app | tr '\n' ' ')"
+            exit 1
+          fi
+          sudo xcode-select -s "$xcode"
+          xcodebuild -version
+      # The glass logo's Metal shader needs Xcode's Metal Toolchain, a
+      # separate component since Xcode 26 (ios/README.md, Glass logo).
+      - name: Metal Toolchain
+        run: |
+          if xcrun -f metal >/dev/null 2>&1; then
+            echo "Metal Toolchain present"
+          else
+            xcodebuild -downloadComponent MetalToolchain
+          fi
+      # Packages resolve only as Package.resolved pins them (P256K 0.21.1):
+      # a build never moves a pin. No signing identity: a Simulator build is
+      # signed to run locally.
+      - name: build-for-testing
+        run: |
+          xcodebuild build-for-testing \
+            -project ios/Fragment.xcodeproj \
+            -scheme Fragment \
+            -configuration Debug \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath target/ios \
+            -disableAutomaticPackageResolution
