@@ -255,7 +255,8 @@ informational. The fee is AI Gateway's on credits, so it applies to
   whatever its slots (so a row queued before a deploy changed the slot is
   charged as it was made, rounded once), then the margin and no fee, as an
   operator key's (a vendor billing a card bills none). An answer that says
-  no length, when the slot prices one, is charged nothing, said aloud.
+  no length, when the slot prices one, is charged nothing, said aloud. A
+  memo of digital silence is sent to no model and charged nothing.
 - **Finite Private's price** (decision 61; a decision for Paul): Workers
   AI's GLM-5.3 Flash's ($0.15 in, $0.50 out a million tokens), kept after
   Workers AI retired that model on 2026-11-20. It reports no cached
