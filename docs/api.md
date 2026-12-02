@@ -763,7 +763,21 @@ shared with them (they or an agent of theirs is a member). Any other
 fragment learns who they are only once they say yes on the platform's page
 (unframed, a form token, a button armed after 800 ms); until then they are
 a visitor there. The yes is kept per person and fragment (their newest
-1000) until they sign out of it there (`POST __signout`).
+1000) until they sign out of it there (`POST __signout`), or the fragment
+is deleted.
+
+A fragment's site and frame sessions, their redemptions and its yeses are
+its life's alone (`fragment_core::site_signin`). Any create of its name
+forgets them before the new life is written, and the registry counts the
+name's lives: a sign-in as a member, or after an invite's yes, is minted
+only for the life that knew the person, and a delete forgets only its own
+life's rows, never a newer one's. A name made again knows no one an
+earlier life knew until they sign in again, or say yes again: the yes
+page names the life it asked about, and a yes to it once the name was
+made again is refused (409), as is one naming none (400: a page from
+before pages named it); a site or frame request whose session the
+registry answered in another life of the name is nobody's there. The
+iPhone app's yes names no life yet (docs/technical-debt-ledger.md).
 
 ### Opening a fragment by its URL (docs/cloudflare-v1.md, R4)
 
@@ -2403,9 +2417,9 @@ included, is 403. No answer names a value.
 
 | method & path | who | body → answer |
 | --- | --- | --- |
-| `GET /api/vault` | a person | → `SecretList {secrets: [{name, hosts, place, agents, apps?, setAt}]}`, by name |
-| `PUT /api/vault/{secret}` | a person | `PutSecret {value?, hosts, place?, agents, apps?}` → `Secret {name, hosts, place, agents, apps?, setAt}`: set, or set again whole. `{secret}` 1 to 32 of `a-z0-9-`, none a catalog key's (a connection's name may be one: its placeholder is `fcx_`, the secret's `fck_`). `value` 1 to 4096 printable characters with no space, or with `place.sign` a Nostr secret key as 64 hex. No `value`: the one held is kept and all else set, `setAt` unchanged; 400 for a secret not held, and between `place.sign` and any other place. `hosts` 0 to 8 exact public DNS names (none: parked, it fills nothing). `place` one of `{header, format?}`, `{query}`, `{basic: "user"\|"password"}`, `{sign: "nip98"}`, held to the catalog's placement rules; none, `Authorization: Bearer {}`. `agents` 0 to 16 agent fragments' names; `apps` 0 to 16 `{app, key}`, an app's fragment name once each and the name its code fills (`^[A-Z][A-Z0-9_]{0,63}$`), none for `place.sign`; at least one agent or app. An app's `{key}` bound by another secret already: 409. On a fleet that lets jobs reach its own network (dev, the e2e), `hosts` may name a local address or name too, never an `.internal` one. At most 64 secrets (400 past it); anything else wrong 400, nothing written |
-| `PUT /api/vault/{secret}/apps/{app}` | a person | `LendSecret {key}` → `Secret`: lent to that app under `key`, the name its code fills, in place of any name it had for it; nothing else of the secret changes (its value, hosts, place, agents, other apps, `setAt`), so a lend never puts back what its person changed meanwhile. A secret not held 404; one that signs, or a `key` or `{app}` of another form, 400; that app's `key` lent by another secret, 409 |
+| `GET /api/vault` | a person | → `SecretList {secrets: [{name, hosts, place, agents, apps?, lives?, setAt}]}`, by name. `lives` (`{agents, apps}`, each grant's own): each agent and app named, the life it was granted in (its fragment's npub, or null where none held the name then); only that life uses it (docs/secrets.md, "A person's Vault"), and a name missing there was granted before lives were kept |
+| `PUT /api/vault/{secret}` | a person | `PutSecret {value?, hosts, place?, agents, apps?}` → `Secret {name, hosts, place, agents, apps?, lives?, setAt}`: set, or set again whole, granted to the life each agent and app named holds now (`lives`). `{secret}` 1 to 32 of `a-z0-9-`, none a catalog key's (a connection's name may be one: its placeholder is `fcx_`, the secret's `fck_`). `value` 1 to 4096 printable characters with no space, or with `place.sign` a Nostr secret key as 64 hex. No `value`: the one held is kept and all else set, `setAt` unchanged; 400 for a secret not held, and between `place.sign` and any other place. `hosts` 0 to 8 exact public DNS names (none: parked, it fills nothing). `place` one of `{header, format?}`, `{query}`, `{basic: "user"\|"password"}`, `{sign: "nip98"}`, held to the catalog's placement rules; none, `Authorization: Bearer {}`. `agents` 0 to 16 agent fragments' names; `apps` 0 to 16 `{app, key}`, an app's fragment name once each and the name its code fills (`^[A-Z][A-Z0-9_]{0,63}$`), none for `place.sign`; at least one agent or app. An app's `{key}` bound by another secret already: 409. On a fleet that lets jobs reach its own network (dev, the e2e), `hosts` may name a local address or name too, never an `.internal` one. At most 64 secrets (400 past it); anything else wrong 400, nothing written |
+| `PUT /api/vault/{secret}/apps/{app}` | a person | `LendSecret {key}` → `Secret`: lent to that app under `key`, the name its code fills, in place of any name it had for it, granted to the life that app holds now; nothing else of the secret changes (its value, hosts, place, agents, other apps, `setAt`), so a lend never puts back what its person changed meanwhile. A secret not held 404; one that signs, or a `key` or `{app}` of another form, 400; that app's `key` lent by another secret, 409 |
 | `DELETE /api/vault/{secret}` | a person | → `SecretRemoved {name, removed}` |
 
 ## The shell

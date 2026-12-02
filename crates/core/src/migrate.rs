@@ -157,6 +157,8 @@ pub const REGISTRY: Class = Class {
         step!("wipe_revokes", "registry/0013_wipe_revokes.sql"),
         step!("wipe_revokes_ended", "registry/0014_wipe_revokes_ended.sql"),
         step!("connection_imports", "registry/0015_connection_imports.sql"),
+        step!("site_signins_by_fragment", "registry/0016_site_signins_by_fragment.sql"),
+        step!("site_lives", "registry/0017_site_lives.sql"),
     ],
     variants: &[],
     kept: &[],

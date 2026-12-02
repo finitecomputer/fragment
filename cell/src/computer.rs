@@ -1956,14 +1956,14 @@ impl ComputerCell {
     /// answers (`vault_usable`): none, logged, when its agents or its Vault
     /// cannot be read, so a start never fails for them.
     async fn vault_hosts(&self) -> Vec<String> {
-        let fragments: Vec<String> = match self.agents() {
-            Ok(agents) => agents.into_iter().map(|a| a.fragment).collect(),
+        let agents: Vec<(String, String)> = match self.agents() {
+            Ok(agents) => agents.into_iter().map(|a| (a.fragment, a.identity)).collect(),
             Err(e) => {
                 console_error!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "vault": "agents", "error": e.message }));
                 return vec![];
             }
         };
-        self.vault_usable(&fragments).await.0.into_iter().flat_map(|u| u.2).collect()
+        self.vault_usable(&agents).await.0.into_iter().flat_map(|u| u.2).collect()
     }
 
     /// Sets its running start `generation`'s egress intercepts again
@@ -2027,16 +2027,17 @@ impl ComputerCell {
         Ok(true)
     }
 
-    /// The Vault secrets each of its agents (`fragments`) may use, and its
-    /// owner's own keys, as its owner's Vault answers (vault.rs `names`). A
-    /// Vault that does not answer is logged and lends none: the catalog's
-    /// other credentials never wait on it.
-    async fn vault_usable(&self, fragments: &[String]) -> crate::vault::Names {
+    /// The Vault secrets each of its agents (`agents`, each its fragment and
+    /// the identity it acts as) may use, and its owner's own keys, as its
+    /// owner's Vault answers (vault.rs `names`). A Vault that does not
+    /// answer is logged and lends none: the catalog's other credentials
+    /// never wait on it.
+    async fn vault_usable(&self, agents: &[(String, String)]) -> crate::vault::Names {
         let owner = match self.meta(MetaKey::Owner) {
-            Ok(Some(owner)) if !fragments.is_empty() => owner,
+            Ok(Some(owner)) if !agents.is_empty() => owner,
             _ => return crate::vault::Names::default(),
         };
-        match crate::vault::names(&self.env, &owner, fragments).await {
+        match crate::vault::names(&self.env, &owner, agents).await {
             Ok(names) => names,
             Err(e) => {
                 console_error!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "vault": "names", "error": e.message }));
@@ -3499,8 +3500,8 @@ impl ComputerCell {
         let keys = crate::keys::tag_keys(&self.env).await?;
         // each agent's person's Vault's secrets bound to it, as own keys with
         // no variable (FIN-466): their hosts caught before the guest can know one
-        let fragments: Vec<String> = view.agents.iter().map(|a| a.fragment.clone()).collect();
-        let crate::vault::Names(usable, mut own) = self.vault_usable(&fragments).await;
+        let agents: Vec<(String, String)> = view.agents.iter().map(|a| (a.fragment.clone(), a.identity.clone())).collect();
+        let crate::vault::Names(usable, mut own) = self.vault_usable(&agents).await;
         // with any it still owes its owner's Vault: never handed over from its guest's request
         own.extend(self.owed_own()?);
         self.arm_more(usable.iter().flat_map(|u| u.2.iter().cloned()).collect()).await;
@@ -6283,6 +6284,7 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str)
         if !vaulted.is_empty() {
             let ask = crate::vault::FillAsk {
                 agent: agent.clone(),
+                life: identity.clone(),
                 host: host.clone(),
                 names: vaulted.iter().map(|p| p.provider.clone()).collect(),
                 method: method.as_ref().to_string(),
