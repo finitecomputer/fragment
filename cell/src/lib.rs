@@ -1186,10 +1186,11 @@ async fn site(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: &str, 
     // names it): a session for any other is no one's, so no answer names
     // another page.
     let platform = cfg.platform();
-    let (mut signed, mut framed) = (None, Framed::Stranger);
+    let (mut signed, mut framed, mut site_life) = (None, Framed::Stranger, None);
     if let (true, Some(Credential::Frame(token))) = (fetched.framed, &credential) {
         if let Some(live) = routed::site_session(env, token.clone(), name, true).await? {
             if live.embedder.as_deref() == Some(platform.as_str()) {
+                site_life = live.life;
                 (signed, framed) = (Some(Signed::new(live.identity, None)), Framed::Session);
             }
         }
@@ -1209,7 +1210,12 @@ async fn site(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: &str, 
         Some(_) => req.inner().body().map(worker::wasm_bindgen::JsValue::from),
         None => bytes_body(body),
     };
-    let extra = identity.map(|id| vec![(address::IDENTITY_HEADER.to_string(), id.to_string())]).unwrap_or_default();
+    let mut extra = identity.map(|id| vec![(address::IDENTITY_HEADER.to_string(), id.to_string())]).unwrap_or_default();
+    // the life its frame's identity was answered in: the fragment keeps it
+    // only while that is its own (a name made again since knows no one)
+    if let Some(life) = site_life {
+        extra.push((crate::registry::calls::SITE_LIFE_HEADER.to_string(), life.to_string()));
+    }
     let mut resp = forward(env, &req, body, Forward { routed, inner: format!("/serve/{rest}"), extra }).await?;
     // the fragment's own refusal, never its app's answer
     if resp.headers().has(serve::REFUSAL)? {

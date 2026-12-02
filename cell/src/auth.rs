@@ -453,8 +453,8 @@ pub async fn platform(mut req: Request, env: &Env, ctx: &Context, cfg: &Config, 
                 let Some(token) = cookie_of(&req, SESSION_COOKIE, secure(url), "/")? else { return signed_out() };
                 match mint_for(env, url, Minter::Session(&token), &name, &back, None, Asking::InviteFirst).await? {
                     Minting::Redeem(redeem) => to_signin(env, cfg, url, &name, &redeem).await,
-                    Minting::Ask(who, email, Some(waiting)) => invite::page(&token, &who, email.as_deref(), &name, &back, &address_query(cfg, url), &waiting),
-                    Minting::Ask(who, email, None) => consent_page(&token, &who, email.as_deref(), &name, &back, &address_query(cfg, url)),
+                    Minting::Ask(who, email, Some(waiting), _) => invite::page(&token, &who, email.as_deref(), &name, &back, &address_query(cfg, url), &waiting),
+                    Minting::Ask(who, email, None, life) => consent_page(&token, &who, email.as_deref(), &name, &back, &address_query(cfg, url), life),
                     Minting::SignedOut => signed_out(),
                 }
             }
@@ -463,11 +463,18 @@ pub async fn platform(mut req: Request, env: &Env, ctx: &Context, cfg: &Config, 
             (Method::Post, ["auth", "fragment", "ask"]) => ask::asked(&mut req, env, cfg, url).await,
             (Method::Post, ["auth", "fragment"]) => {
                 let (name, back) = fragment_asked(url)?;
-                let (session, _, _) = match share::poster(&mut req, env, url, &platform, &format!("consent:{name}")).await? {
+                let (session, _, fields) = match share::poster(&mut req, env, url, &platform, &format!("consent:{name}")).await? {
                     Ok(posted) => posted,
                     Err(page) => return Ok(page),
                 };
-                let given = calls::Mint { token: Some(session), key: None, fragment: name.clone(), return_to: back, consent: Consent::Given, embedder: None, invite_first: false };
+                // the life the page asked about: a yes to it holds only while
+                // it is still the name's (`site_signin::still_its_life`); a
+                // page naming none (one shown before pages named it) asks again
+                let Some(life) = fields.get("life").and_then(|l| l.parse::<u64>().ok()) else {
+                    return share::sheet_page(400, "Not signed in", "<p>This page is out of date: open the app again to continue.</p>", false);
+                };
+                let life = Some(life);
+                let given = calls::Mint { token: Some(session), key: None, fragment: name.clone(), return_to: back, consent: Consent::Given, embedder: None, invite_first: false, life };
                 let minted = ask_registry(env, &given).await?;
                 Ok(to_signin(env, cfg, url, &name, minted.redeem.as_deref().ok_or_else(|| CellError::host("a given mint answered no redemption"))?).await?.with_status(303))
             }
@@ -688,7 +695,7 @@ pub(crate) async fn key_session(mut req: Request, env: &Env, cfg: &Config, url: 
     let asking = if asked.consent { Asking::Given } else { Asking::Remembered };
     crate::json_response::json_response(&match mint_for(env, url, Minter::Key(&key), name, &back, None, asking).await? {
         Minting::Redeem(redeem) => serde_json::json!({ "consentRequired": false, "url": format!("{canonical}__signin?token={redeem}") }),
-        Minting::Ask(_, email, _) => serde_json::json!({ "consentRequired": true, "canonical": canonical, "email": email }),
+        Minting::Ask(_, email, _, _) => serde_json::json!({ "consentRequired": true, "canonical": canonical, "email": email }),
         Minting::SignedOut => return Err(CellError::new(ErrorCode::Unauthenticated, "this key is no one's, or was revoked: pair the app again")),
     })
 }
@@ -711,8 +718,9 @@ enum Minting {
     /// Nothing yet: the fragment is not the person's, nor shared with them,
     /// and they have not said yes to it (whom to ask, and their email); or
     /// an invite to it waits on their emails (`Asking::InviteFirst`), for
-    /// their yes (a row of `GET /api/invites`).
-    Ask(Signed, Option<String>, Option<serde_json::Value>),
+    /// their yes (a row of `GET /api/invites`); and the name's life the
+    /// asking read (`Minted::life`), which a yes on its page names.
+    Ask(Signed, Option<String>, Option<serde_json::Value>, u64),
     /// The platform session ended, or never began (the key is no one's).
     SignedOut,
 }
@@ -743,7 +751,7 @@ async fn mint_for(env: &Env, url: &Url, by: Minter<'_>, name: &str, back: &str, 
         Minter::Session(token) => (Some(token.to_string()), None),
         Minter::Key(key) => (None, Some(key.to_string())),
     };
-    let mint = |consent, invite_first| calls::Mint {
+    let mint = |consent, invite_first, life| calls::Mint {
         token: token.clone(),
         key: key.clone(),
         fragment: name.to_string(),
@@ -751,8 +759,9 @@ async fn mint_for(env: &Env, url: &Url, by: Minter<'_>, name: &str, back: &str, 
         consent,
         embedder: embedder.map(str::to_string),
         invite_first,
+        life,
     };
-    let first = mint(if asking == Asking::Given { Consent::Given } else { Consent::Remembered }, asking == Asking::InviteFirst);
+    let first = mint(if asking == Asking::Given { Consent::Given } else { Consent::Remembered }, asking == Asking::InviteFirst, None);
     let minted = match ask_registry(env, &first).await {
         Err(e) if e.code == ErrorCode::Unauthenticated => return Ok(Minting::SignedOut),
         minted => minted?,
@@ -762,14 +771,16 @@ async fn mint_for(env: &Env, url: &Url, by: Minter<'_>, name: &str, back: &str, 
     }
     // silent on their own fragments and those shared with them, which know
     // them already (docs/api.md, Asking first): the fragment is asked that
-    // alone
-    let who = Signed::new(minted.identity, key.clone());
+    // alone, and the member minted only while the name's life is still the
+    // one the first mint read, before the fragment was asked
+    // (`site_signin::still_its_life`)
+    let (who, life) = (Signed::new(minted.identity, key.clone()), minted.life);
     match share::ask::<serde::de::IgnoredAny>(env, url, name, &who, Method::Get, "/signin/known", None).await {
         Ok(_) => {
-            let minted = ask_registry(env, &mint(Consent::Member, false)).await?;
+            let minted = ask_registry(env, &mint(Consent::Member, false, Some(life))).await?;
             Ok(Minting::Redeem(minted.redeem.ok_or_else(|| CellError::host("a member's mint answered no redemption"))?))
         }
-        Err(e) if matches!(e.code, ErrorCode::Forbidden | ErrorCode::Unauthenticated) => Ok(Minting::Ask(who, minted.email, minted.invite)),
+        Err(e) if matches!(e.code, ErrorCode::Forbidden | ErrorCode::Unauthenticated) => Ok(Minting::Ask(who, minted.email, minted.invite, life)),
         Err(e) => Err(e),
     }
 }
@@ -873,7 +884,7 @@ fn frame_note(platform: &str, name: &str, back: &str, why: Unsigned) -> CellResu
 /// sharing page's protections (share.rs): unframed, a form token, a button
 /// that arms after a moment. Its form redirects on to the fragment's
 /// origin, so it has no forms-here rule.
-fn consent_page(session: &str, who: &Signed, email: Option<&str>, name: &str, back: &str, address: &str) -> CellResult<Response> {
+fn consent_page(session: &str, who: &Signed, email: Option<&str>, name: &str, back: &str, address: &str, life: u64) -> CellResult<Response> {
     let label = share::label(name);
     let you = match email {
         Some(e) => esc(e),
@@ -881,7 +892,7 @@ fn consent_page(session: &str, who: &Signed, email: Option<&str>, name: &str, ba
     };
     let body = format!(
         "<p><b>{l}</b> (<code>{n}</code>) is not yours, and no one shared it with you. Continuing lets its author's code know who you are: {you}.</p>\
-         <form method=\"post\" action=\"/auth/fragment?name={qn}&amp;return={qb}{address}\"><input type=\"hidden\" name=\"form\" value=\"{f}\"><button data-arm disabled>Continue as {you}</button></form>\
+         <form method=\"post\" action=\"/auth/fragment?name={qn}&amp;return={qb}{address}\"><input type=\"hidden\" name=\"form\" value=\"{f}\"><input type=\"hidden\" name=\"life\" value=\"{life}\"><button data-arm disabled>Continue as {you}</button></form>\
          <p class=\"hint\">Asked once for each fragment; signing out of it there makes it ask again. Or <a href=\"/\">go back</a>.</p>",
         l = esc(label),
         n = esc(name),
