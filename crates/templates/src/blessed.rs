@@ -604,14 +604,15 @@ mod tests {
     /// Goal (FIN-789): staff's second stage of a finished upgrade is told
     /// apart from a new one, and its done is ok only when every chat file
     /// the stage held was kept. Method: the skill's own blocks, as its agent
-    /// runs them. Valid: an earlier import of the same old agent is found,
-    /// and its old chats' database is as that import's survey found it.
-    /// Invalid: another old agent's (one whose id holds this one's) is not;
-    /// an old agent that ran since (given back, then moved again: its
-    /// database another size), or no survey saying its size, is a new
-    /// upgrade; an import that kept fewer than the stage held, left some
-    /// unread, or a CLI that counts no files, is not ok. Replay: the same
-    /// check again answers the same.
+    /// runs them. Valid: an earlier import of the same old agent that reached
+    /// its report is found; an import that said nothing new since and kept
+    /// every file it read is a repair, done ok. Invalid: another old
+    /// agent's (one whose id holds this one's), or one that never reached
+    /// its report, is not found; an old agent that said things since (given
+    /// back, then moved again) is a new upgrade; an import that kept fewer
+    /// than the stage held, left some unread, set a copy aside, or a CLI
+    /// that counts no files, is not ok. Replay: the same check again
+    /// answers the same.
     #[test]
     fn the_import_skill_tells_a_finished_upgrade_asked_again() {
         let home = std::env::temp_dir().join(format!("import-skill-again-{}", std::process::id()));
@@ -624,37 +625,28 @@ mod tests {
         };
         let earlier = import_block("${old}\\.p").replace("<the stage>", "u_ab12.p1.2");
         assert!(!run_in(&home, &earlier), "no earlier import: a new upgrade");
-        put("home-import-1/progress.md", "stage u_ab1.p1.1; sent done (ok)\nstage xu_ab12.p1.1");
+        put("home-import-1/progress.md", "stage u_ab1.p1.1; sent done\nstage xu_ab12.p1.1");
+        put("home-import-1/report.md", "a report");
         assert!(!run_in(&home, &earlier), "another old agent's, whose id holds this one's");
-        put("home-import-2/progress.md", "stage u_ab12.p1.1\n- sent done (ok), report written");
+        put("home-import-2/progress.md", "stage u_ab12.p1.1\n- sent done");
+        assert!(!run_in(&home, &earlier), "this old agent's, but it never reached its report");
+        put("home-import-2/report.md", "your old agent is here");
         assert!(run_in(&home, &earlier), "this old agent's, finished");
         assert!(run_in(&home, &earlier), "replay");
 
-        // the old agent hasn't run since: its chats' database as that import found it
-        let bin = home.join("bin");
-        std::fs::create_dir_all(&bin).unwrap();
-        let fake = bin.join("fragment");
-        std::fs::write(&fake, "#!/bin/sh\nprintf '{\"sessions\":{\"path\":\"agent/hermes-home/state.db\",\"bytes\":%s}}' \"$STATE_DB_BYTES\"\n").unwrap();
-        std::fs::set_permissions(&fake, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
-        let unchanged = import_block("--slurpfile was").replace("<the stage>", "u_ab12.p1.2").replace("<n>", "2");
-        let with = |bytes: &str| format!("export PATH=\"$HOME/bin:$PATH\" STATE_DB_BYTES={bytes} HERMES_SKILL_DIR=/skills; mkdir -p \"$HOME/home-import\"; {unchanged}");
-        assert!(!run_in(&home, &with("4096")), "no earlier survey: a new upgrade");
-        put("home-import-2/survey.json", r#"{"sessions":{"path":"agent/hermes-home/state.db","bytes":4096}}"#);
-        assert!(run_in(&home, &with("4096")), "the same database: the old agent hasn't run since");
-        assert!(!run_in(&home, &with("8192")), "it ran again (given back, then moved again): a new upgrade");
-        put("home-import-2/survey.json", r#"{"memories":[]}"#);
-        assert!(!run_in(&home, &with("4096")), "a survey that found no database: a new upgrade");
-
+        let since = import_block("'.said_since == 0' ");
         let check = import_block(".kept == .store");
-        for (answer, ok) in [
-            (r#"{"files":{"store":3,"unread":0,"kept":3,"beside_chats":2,"in_folder":1}}"#, true),
-            (r#"{"files":{"store":0,"unread":0,"kept":0}}"#, true),
-            (r#"{"files":{"store":3,"unread":0,"kept":2,"left":1}}"#, false),
-            (r#"{"files":{"store":0,"unread":2,"kept":0}}"#, false),
-            (r#"{"added":4}"#, false),
+        for (answer, repair, ok) in [
+            (r#"{"said_since":0,"set_aside":0,"files":{"store":3,"unread":0,"kept":3,"beside_chats":2,"in_folder":1}}"#, true, true),
+            (r#"{"said_since":0,"set_aside":0,"files":{"store":0,"unread":0,"kept":0}}"#, true, true),
+            (r#"{"said_since":0,"set_aside":0,"files":{"store":3,"unread":0,"kept":2,"left":1}}"#, true, false),
+            (r#"{"said_since":0,"set_aside":0,"files":{"store":0,"unread":2,"kept":0}}"#, true, false),
+            (r#"{"said_since":0,"set_aside":1,"files":{"store":1,"unread":0,"kept":1}}"#, true, false),
+            (r#"{"said_since":4,"set_aside":0,"files":{"store":3,"unread":0,"kept":3}}"#, false, false),
+            (r#"{"added":4}"#, false, false),
         ] {
             put("home-import/chats.json", answer);
-            assert_eq!(run_in(&home, &check), ok, "{answer}");
+            assert_eq!((run_in(&home, &since), run_in(&home, &check)), (repair, ok), "{answer}");
         }
         std::fs::remove_dir_all(&home).unwrap();
     }

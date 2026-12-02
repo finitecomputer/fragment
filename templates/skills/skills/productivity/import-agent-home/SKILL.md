@@ -239,41 +239,43 @@ jq '.manifest | {layout, zip_bytes, files, left_more, left: (.left // [] | group
 **Asked again after your upgrade finished.** Finite's team may start
 your upgrade again after it finished, to bring the files your owner and
 the old agent sent each other in their chats, which the first time
-couldn't. It's that only when both of these hold; otherwise this is a
-new upgrade (the old agent was given back and ran again, or the first
-one didn't finish), and you do the whole skill as usual:
-- An earlier import's `progress.md` (in a `~/home-import-<n>/` folder
-  step 0 set aside) names a stage of this same old agent and says it sent
-  `done` with ok. This lists the earlier imports of it:
+couldn't. It may be that when an earlier import of this same old agent
+reached its report: a `~/home-import-<n>/` folder (step 0 set it aside)
+whose `progress.md` names a stage of this old agent and that holds its
+`report.md`. This lists them:
 
 ```sh
-stage="<the stage>" && old="${stage%%.*}" && grep -lE -- "(^|[^A-Za-z0-9_-])${old}\.p[0-9]" "$HOME"/home-import-*/progress.md 2>/dev/null
+stage="<the stage>" && old="${stage%%.*}" && for p in $(grep -lE -- "(^|[^A-Za-z0-9_-])${old}\.p[0-9]" "$HOME"/home-import-*/progress.md 2>/dev/null); do [ -s "${p%/progress.md}/report.md" ] && echo "${p%/progress.md}"; done | grep .
 ```
 
-- The old agent hasn't run since: its chats' database is the size that
-  import's survey found. This says `true` only then (`<n>` that folder's):
-
-```sh
-stage="<the stage>" earlier="$HOME/home-import-<n>" && fragment home survey "stage:$stage" --layout "${HERMES_SKILL_DIR}/profiles/finite-computer.layout.json" --json > "$HOME/home-import/survey.json" && jq -e --slurpfile was "$earlier/survey.json" '.sessions.bytes != null and .sessions.bytes == $was[0].sessions.bytes' "$HOME/home-import/survey.json"
-```
-
-Then everything else came over the first time and stays as it is. Do
-only this, writing each step in `progress.md` as you finish it, and skip
-the rest of this skill.
-
-**First, bring the chats again, with their files.** It replaces each
-chat the first time brought with the same chat and its files, and adds
-nothing twice. Run it in the background without `notify`, and wait for it
-as step 2 says:
+If it lists one, write in `progress.md` which, and first bring the chats
+again, with their files. It replaces each chat the first time brought
+with the same chat and its files, and adds nothing twice. Run it in the
+background without `notify`, and wait for it as step 2 says:
 
 ```sh
 stage="<the stage>" && fragment session import "stage:$stage" --layout "${HERMES_SKILL_DIR}/profiles/finite-computer.layout.json" --json > "$HOME/home-import/chats.json"
 ```
 
-**Then check every file came:**
+**Then check nothing was said since.** This says `true` when every chat
+it read was there already, as last said then:
 
 ```sh
-jq -e '.files | . != null and .unread == 0 and .kept == .store' "$HOME/home-import/chats.json" && jq '.files' "$HOME/home-import/chats.json"
+jq -e '.said_since == 0' "$HOME/home-import/chats.json"
+```
+
+- **Not `true`:** the old agent said things since that import (it was
+  given back, and ran again). This is a new upgrade: go on with the whole
+  skill as usual, from step 1. Its chats are in already; step 2 adds
+  nothing twice.
+- **`true`:** everything else came over the first time and stays as it
+  is. Do only what follows, writing each step in `progress.md` as you
+  finish it, and skip the rest of this skill.
+
+**Check every file came:**
+
+```sh
+jq -e '.said_since == 0 and .set_aside == 0 and (.files | . != null and .unread == 0 and .kept == .store)' "$HOME/home-import/chats.json" && jq '.files' "$HOME/home-import/chats.json"
 ```
 
 - **It says `true`:** write `report.md`, two sentences for your owner:
@@ -283,10 +285,10 @@ jq -e '.files | . != null and .unread == 0 and .kept == .store' "$HOME/home-impo
   the same in plain words.
 - **Anything else:** some files didn't come, or weren't read. End with
   `ok: false`, as below, its `why` `chat files: <kept> of <store> kept,
-  <unread> unread` (`chat files: not counted` when its answer has no
-  `files`: this computer's `fragment` is older), and tell your
-  owner only that some of their old chats' files are still on their way,
-  and Finite's team will finish it. Ask them to do nothing.
+  <unread> unread, <set_aside> set aside` (`chat files: not counted`
+  when its answer has no `files`: this computer's `fragment` is older),
+  and tell your owner only that some of their old chats' files are still
+  on their way, and Finite's team will finish it. Ask them to do nothing.
 
 The layout is the manifest's `layout`, its file
 `${HERMES_SKILL_DIR}/profiles/<layout>.layout.json`. The manifest's `left`
