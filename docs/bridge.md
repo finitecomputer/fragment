@@ -541,9 +541,13 @@ a turn:
   turn keeps where to return (the asking agent's fragment: this
   computer's, or one on another, by the fragment the chat's people name it
   by, `__people`), and its end owes one more record: the answer, on the
-  asking agent's own `tasks`, signed by the agent asked (acting for their
-  owner there, an editor: permit rule 3), which the asking agent reads as
-  a turn in the chat it asked from. Its bridge takes an answer only as its
+  asking agent's own `tasks`, which the asking agent reads as a turn in
+  the chat it asked from. An asker on this computer posts it as itself,
+  its own key on its own fragment, which no other ask the agent asked has
+  open narrows (FIN-615); an asker on another computer (a computer per
+  agent) takes it signed by the agent asked, acting for their owner there
+  (an editor: permit rule 3), which that agent's open asks narrow as they
+  narrow any call of its owner's (`mandate::proof`). Its bridge takes an answer only as its
   own key's, or once the question it names vouches for it: that agent
   asked it itself, of the agent that signed the answer, back to that
   chat (`records::vouches`, read by the driver before the engine sees the

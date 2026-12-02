@@ -2569,7 +2569,7 @@ fn a_question_is_answered_back_where_it_was_asked() {
     let owed = answers(&end);
     assert_eq!(owed.len(), 1, "one answer: {:?}", end.effects);
     let (by, on, body) = &owed[0];
-    assert_eq!((by.as_str(), on.as_str()), (rowan.fragment.as_str(), juniper.fragment.as_str()), "posted as rowan, the agent asked, on juniper's own tasks");
+    assert_eq!((by.as_str(), on.as_str()), (juniper.fragment.as_str(), juniper.fragment.as_str()), "posted as juniper, on its own tasks, both on this computer: its own key's, which no other ask of rowan's narrows");
     let text = "Rowan answered your question in talk--k3x9 (\"What is the weather?\"):\n\nSunny, 21°C.\n\n(Rowan sent 1 file there.)";
     assert_eq!(*body, json!({ "kind": "answer", "chat": HOME, "text": text, "by": "npub1rowan", "name": "Rowan", "asked": { "fragment": "talk--k3x9", "seq": 1 }, "turn": t.turn, "outcome": "idle", "hop": 2 }), "called by its name, as its chat shows it");
     assert!(e.state().turns.is_empty(), "let go once its end and its answer are posted");
@@ -3813,8 +3813,10 @@ impl World {
             }
         }
         for r in answers {
-            // signed by the agent asked (a computer per agent), back home
-            if r.body["by"].as_str() != Some(r.principal.as_str()) || r.principal == juniper.identity || r.body["chat"] != HOME {
+            // both on this computer: posted as the asker, on its own
+            // `tasks`, as ever (an asker elsewhere takes one the agent asked
+            // signed: `a_teammate_on_another_computer_is_answered_on_its_own_tasks`)
+            if r.principal != juniper.identity || r.body["chat"] != HOME {
                 return Err(format!("A2: an answer by {} for {}", r.principal, r.body["chat"]));
             }
             let woke = records::turn_id(&juniper.fragment, &juniper.fragment, records::TASKS, r.seq);

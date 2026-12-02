@@ -1467,21 +1467,25 @@ unfinished design, not debt.
   (FIN-940): preview's config, not production's. Off, `POST
   /api/computers {agent}` answers the person's own computer, the shell
   makes no team folder, an always-on computer's awake time is not
-  metered (`Rules::meter_always_on`) and a $200 seat's is waived whole
-  (`SeatAwake::Waived`). The rest of #1537 runs either way, as it reads
-  only what a flag on made: every one of a person's computers listed,
+  metered (`Rules::meter_always_on`), a $200 seat's is waived whole
+  (`SeatAwake::Waived`), and their list and notices read their one
+  computer (`computer::theirs`). The rest of #1537 runs either way, as it
+  reads only what a flag on made: every one of a person's computers
   wiped and exported, an own computer's agent kept to it, and the seat's
-  push choosing between theirs and their first agent's own.
+  push choosing between theirs and their first agent's own. An answer
+  between agents on one computer is posted as its asker, as before;
+  across computers, signed by the agent asked.
 - **Why:** Paul, 2026-12-02: a computer per agent lands on master now, on
   in preview, and reaches production once new computers wake fast there
   (FPAC step 3): with each agent's computer of its own, a person's agents
   would otherwise wait on cold starts.
 - **Risk:** two ways of a new agent's computer and of a seat's awake
-  time stay in the code: each check is one `flags.on` at the four places
+  time stay in the code: each check is one `flags.on` at the five places
   above. A flag turned off after it was on leaves the own computers made
-  meanwhile running; the seat's awake time is waived whole from then.
+  meanwhile running, unlisted; the seat's awake time is waived whole from
+  then.
 - **Delete when:** production turns it on for everyone and keeps it a
-  release: the flag, its four checks, `SeatAwake::Waived`,
+  release: the flag, its five checks, `SeatAwake::Waived`,
   `Rules::meter_always_on` and this entry go, and the deploy configs'
   `flags` entry with them.
 

@@ -70,7 +70,10 @@ pub fn check(items: &[Planned]) -> Result<(), QuoteFault> {
 pub fn quote(items: &[Planned], book: &PriceBook, models: &Models, payer: &LedgerStatus, counted: &[String]) -> (Vec<Quoted>, i64) {
     assert_eq!(check(items), Ok(()), "a quote's items are checked before they are priced");
     let mut left = awake_left(payer);
-    let quoted: Vec<Quoted> = items.iter().map(|item| quote_one(item, book, models, payer.plan, &mut left, counted)).collect();
+    // waived whole (its status names no bound: the `computer_per_agent` flag
+    // off), a seat's awake call is nothing past any bound
+    let past = if payer.plan == Plan::SeatAlwaysOn && payer.awake.is_none() { i64::MAX } else { 0 };
+    let quoted: Vec<Quoted> = items.iter().map(|item| quote_one(item, book, models, payer.plan, past, &mut left, counted)).collect();
     let total = quoted.iter().filter_map(|q| q.charge_micros).sum();
     (quoted, total)
 }
@@ -88,7 +91,7 @@ pub fn awake_left(payer: &LedgerStatus) -> i64 {
     }
 }
 
-fn quote_one(item: &Planned, book: &PriceBook, models: &Models, plan: Plan, left: &mut i64, counted: &[String]) -> Quoted {
+fn quote_one(item: &Planned, book: &PriceBook, models: &Models, plan: Plan, past: i64, left: &mut i64, counted: &[String]) -> Quoted {
     let calls = calls_of(item).unwrap_or(1);
     let unknown = |priced_as: Option<String>, why| Quoted { priced_as, each_micros: None, calls, charge_micros: None, unknown: Some(why) };
     let usage = match usage_of(item, models, counted) {
@@ -96,9 +99,10 @@ fn quote_one(item: &Planned, book: &PriceBook, models: &Models, plan: Plan, left
         Err((priced_as, why)) => return unknown(priced_as, why),
     };
     let priced_as = Some(name_of(&usage));
-    // a call's charge past a seat's included hours, and its calls' against
-    // what the seat has left of them
-    match row_charge(&usage, book, plan, 0).and_then(|(_, each, _)| Ok((each, charge_of(&usage, book, plan, calls, each, left)?))) {
+    // a call's charge past a seat's included hours (`past`: none where its
+    // awake time is waived whole), and its calls' against what the seat
+    // has left of them
+    match row_charge(&usage, book, plan, past).and_then(|(_, each, _)| Ok((each, charge_of(&usage, book, plan, calls, each, left)?))) {
         Ok((each, charge)) => Quoted { priced_as, each_micros: Some(each), calls, charge_micros: Some(charge), unknown: None },
         Err(PriceError::NoPrice) => unknown(priced_as, Unquoted::NoPrice),
         Err(PriceError::Invalid(_)) => unknown(priced_as, Unquoted::Invalid),
@@ -345,17 +349,25 @@ mod tests {
 
     /// Goal: the $200 seat's awake time is quoted at nothing within the
     /// hours its month includes, as its ledger charges it; its `eachMicros`
-    /// is a call's charge past them. Method: the same hour on both seats.
+    /// is a call's charge past them (`SeatAwake::Bounded`). Waived whole
+    /// (the `computer_per_agent` flag off), there is nothing past them: a
+    /// call is quoted nothing, as before a computer per agent (decision
+    /// 25). Method: the same hour on each seat.
     #[test]
     fn an_always_on_seats_awake_time_is_quoted_free_within_its_hours() {
         let hour = [usage(json!({ "kind": "awake", "instance": crate::price::INSTANCE, "ms": 3_600_000 }), None)];
         let models = Models::defaults();
         let each = 64_224 * 3 / 2;
-        for (plan, charge) in [(Plan::Seat, each), (Plan::SeatAlwaysOn, 0)] {
+        for (plan, seat_awake, quoted_each, charge) in [
+            (Plan::Seat, crate::ledger::SeatAwake::Waived, each, each),
+            (Plan::SeatAlwaysOn, crate::ledger::SeatAwake::Bounded, each, 0),
+            (Plan::SeatAlwaysOn, crate::ledger::SeatAwake::Waived, 0, 0),
+        ] {
             let mut payer = Payer::on(plan);
+            payer.ledger.bind_seat_awake(seat_awake);
             let (quoted, total) = quote(&hour, &payer.book.clone(), &models, &payer.status(), &counted());
             let charged = payer.charged(&Usage::Awake { instance: crate::price::INSTANCE.into(), ms: 3_600_000 }, 1);
-            assert_eq!((quoted[0].each_micros, total, charged), (Some(each), charge, charge), "{plan:?}");
+            assert_eq!((quoted[0].each_micros, total, charged), (Some(quoted_each), charge, charge), "{plan:?} {seat_awake:?}");
         }
     }
 
@@ -403,7 +415,7 @@ mod tests {
             let (quoted, total) = quote(&items, &waived.book.clone(), &models, &waived.status(), &counted());
             let charged: i64 = calls.iter().map(|c| waived.charged(&row, *c)).sum();
             assert_eq!((total, charged), (0, 0), "used {used}: waived whole");
-            assert!(quoted.iter().all(|q| q.charge_micros == Some(0)));
+            assert!(quoted.iter().all(|q| q.charge_micros == Some(0) && q.each_micros == Some(0)), "nothing a call, as before: {quoted:?}");
             assert_eq!(waived.ledger.money.awake_waived_ms, used, "and counted nowhere");
         }
     }

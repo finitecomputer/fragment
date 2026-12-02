@@ -1134,12 +1134,15 @@ impl Engine {
     /// on its chat's `work` as its agent, or an answer as the agent it is for.
     fn owe(&mut self, agent: &str, fragment: &str, turn: &str, o: Owed) {
         let (agent, fragment, channel) = match &o.to {
-            // an answer, on its asker's own `tasks`, as the agent that
-            // answered, on whatever computer its asker runs (its bridge takes
-            // it once its own question vouches for it: driver.rs `vouched`);
-            // as its asker, which its own bridge takes as ever, when the
-            // asked agent left this computer and its asker stays (#722)
-            Some(to) => (if self.agent(agent).is_some() { agent } else { to.as_str() }, to.as_str(), records::TASKS),
+            // an answer, on its asker's own `tasks`: as its asker while it
+            // runs on this computer, as ever (its own key on its own
+            // fragment, which no other ask the answering agent has open
+            // narrows: FIN-615), and when the asked agent left this
+            // computer and its asker stays (#722); else as the agent that
+            // answered, its asker on another computer (a computer per
+            // agent), whose bridge takes it once its own question vouches
+            // for it (driver.rs `vouched`)
+            Some(to) => (if self.agent(to).is_none() && self.agent(agent).is_some() { agent } else { to.as_str() }, to.as_str(), records::TASKS),
             None => (agent, fragment, records::WORK),
         };
         self.out.push(Effect::Owed { agent: agent.to_string(), fragment: fragment.to_string(), channel, turn: turn.to_string(), id: o.id, body: o.body });

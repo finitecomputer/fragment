@@ -5759,6 +5759,12 @@ struct Runs {
 /// once. An agent's own computer not made yet answers none where asked.
 pub(crate) async fn theirs(env: &Env, who: &str) -> CellResult<Vec<String>> {
     let own = fragment_core::computer::default_computer_of(who);
+    // the `computer_per_agent` flag off for them (FIN-940): their one
+    // computer, as before, with no registry read on every list (an own
+    // computer made while it was on runs on unlisted until it is on again)
+    if !Config::from_env(env).flags.on(fragment_core::flags::Flag::ComputerPerAgent, fragment_core::flags::For::Person(who)) {
+        return Ok(vec![own]);
+    }
     let (agents, on_own) = futures_util::future::join(
         crate::ask_registry(env, &crate::registry::calls::AgentsOf { person: who.to_string() }),
         crate::routed::ask_object::<Runs>(env, "COMPUTER", &own, "computer/agents", &json!({ "owner": who })),
