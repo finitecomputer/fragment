@@ -436,6 +436,19 @@ fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &
             covered.insert(path, f.clone());
         }
     }
+    // FIN-769: existing notes also reserve their restore destinations (both
+    // exact file paths and their ancestor directories), so a later import into
+    // the same `--notes` folder cannot place a new note where an earlier note
+    // needs to restore a file or folder.
+    let mut reserved_paths = keep_paths.clone();
+    let mut reserved_dirs = keep_dirs.clone();
+    for path in covered.keys() {
+        reserved_paths.entry(notes.join(path)).or_insert_with(|| path.clone());
+        for (i, _) in path.match_indices('/') {
+            let dir = &path[..i];
+            reserved_dirs.entry(notes.join(dir)).or_insert_with(|| dir.to_string());
+        }
+    }
     // a path that is a file and a folder of the home both is no home a
     // filesystem held: its notes could not say which comes back
     let folders: BTreeSet<&str> = src.entries().iter().flat_map(|e| e.path.match_indices('/').map(|(i, _)| &e.path[..i])).collect();
@@ -511,11 +524,10 @@ fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &
         if !noted.insert(note_path.clone()) {
             bail!(coded(Code::InvalidRequest, format!("{}'s note would be {}, a note's place already: nothing was written", g.key, note_path.display())));
         }
-        // FIN-769: a note's place cannot also be a kept file's path in this
-        // home (e.g. an old agent cut off mid-offload holding both `foo` and
-        // `foo.offloaded.md`, or a re-import carrying a copy of a live note):
-        // refuse before anything is written, naming the path to move aside.
-        if let Some(clash) = keep_paths.get(&note_path) {
+        // FIN-769: a planned note's place cannot also be a kept file's path in
+        // this home or an existing note's restore destination: refuse before
+        // anything is written, naming the path to move aside.
+        if let Some(clash) = reserved_paths.get(&note_path) {
             bail!(coded(
                 Code::Conflict,
                 format!("{}'s note would be {}, which is also a path in this home ({clash}): move {clash} aside, then run this again. Nothing was written", g.key, note_path.display())
@@ -556,10 +568,11 @@ fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &
         bail!(coded(Code::InvalidRequest, format!("{} would be a note and a folder of notes, a file and a folder both: nothing was written", both.display())));
     }
     // FIN-769: nor may any existing or planned note sit at an ancestor
-    // directory of a kept home file (e.g. `foo` beside `foo.offloaded.md/bar`,
-    // whose folder note is `foo.offloaded.md.offloaded.md`): restoring the
-    // folder first would fail because `foo`'s note occupies that directory.
-    if let Some((note, clash)) = noted.iter().find_map(|n| keep_dirs.get(n).map(|c| (n, c))) {
+    // directory of a kept home file or an existing note's restore destination
+    // (e.g. `foo` beside `foo.offloaded.md/bar`, in one archive or across two
+    // imports): restoring the folder first would fail because `foo`'s note
+    // occupies that directory.
+    if let Some((note, clash)) = noted.iter().find_map(|n| reserved_dirs.get(n).map(|c| (n, c))) {
         bail!(coded(
             Code::Conflict,
             format!("{} would be a note and a folder in this home ({clash}), a file and a folder both: move {clash} aside, then run this again. Nothing was written", note.display())
@@ -1601,5 +1614,47 @@ mod tests {
         assert!(e4.contains(&format!("foo{NOTE_SUFFIX}")) && e4.contains("move") && e4.contains("Nothing was written"), "{e4}");
         assert_eq!(s4.mock.branch(STORE, "main"), head4, "nothing committed on ancestor-dir clash");
         assert!(notes_under(&s4.notes, &|_| false).unwrap().is_empty(), "no notes written on ancestor-dir clash");
+
+        // Case 5 (FIN-769, review regression): two-import directory collision —
+        // import 1 stores `foo.offloaded.md/bar`, then import 2 brings `foo`
+        // into the same notes folder. Must be refused before writing, naming
+        // `foo.offloaded.md`, leaving storage head and notes untouched.
+        let s5 = setup(&[(format!("foo{NOTE_SUFFIX}/bar"), b"inside dir".to_vec())]);
+        keep(&s5.c, &s5.src, vec![format!("foo{NOTE_SUFFIX}/bar")], STORE, &s5.notes).unwrap();
+        let head5 = s5.mock.branch(STORE, "main");
+        let notes5_before: BTreeSet<PathBuf> = notes_under(&s5.notes, &|_| false).unwrap().into_iter().map(|(p, _)| p).collect();
+        let zip5b = s5._t.0.join("stage5b.zip");
+        fragment_fakes::old_home::zip(&zip5b, &[("foo".into(), b"the file".to_vec())]).unwrap();
+        s5.mock.seed_stage("old5.p1.2", std::fs::read(&zip5b).unwrap());
+        let src5b = crate::home::open_from(Some(&s5.c), Path::new("stage:old5.p1.2"), &layout()).unwrap();
+        let e5 = keep(&s5.c, &src5b, vec!["foo".into()], STORE, &s5.notes)
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_default();
+        assert!(e5.contains(&format!("foo{NOTE_SUFFIX}")) && e5.contains("Nothing was written"), "{e5}");
+        assert_eq!(s5.mock.branch(STORE, "main"), head5, "two-import dir clash leaves head untouched");
+        let notes5_after: BTreeSet<PathBuf> = notes_under(&s5.notes, &|_| false).unwrap().into_iter().map(|(p, _)| p).collect();
+        assert_eq!(notes5_after, notes5_before, "two-import dir clash leaves notes untouched");
+
+        // Case 6 (FIN-769, review regression): two-import exact file collision —
+        // import 1 stores `a.offloaded.md` (recorded under `a.offloaded.md.offloaded.md`),
+        // then import 2 brings `a` into the same notes folder (`a`'s planned note is
+        // `a.offloaded.md`). Must be refused before writing, leaving storage head and notes untouched.
+        let s6 = setup(&[(format!("a{NOTE_SUFFIX}"), b"not a note".to_vec())]);
+        keep(&s6.c, &s6.src, vec![format!("a{NOTE_SUFFIX}")], STORE, &s6.notes).unwrap();
+        let head6 = s6.mock.branch(STORE, "main");
+        let notes6_before: BTreeSet<PathBuf> = notes_under(&s6.notes, &|_| false).unwrap().into_iter().map(|(p, _)| p).collect();
+        let zip6c = s6._t.0.join("stage6c.zip");
+        fragment_fakes::old_home::zip(&zip6c, &[("a".into(), b"the file".to_vec())]).unwrap();
+        s6.mock.seed_stage("old6.p1.3", std::fs::read(&zip6c).unwrap());
+        let src6c = crate::home::open_from(Some(&s6.c), Path::new("stage:old6.p1.3"), &layout()).unwrap();
+        let e6 = keep(&s6.c, &src6c, vec!["a".into()], STORE, &s6.notes)
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_default();
+        assert!(e6.contains(&format!("a{NOTE_SUFFIX}")) && e6.contains("Nothing was written"), "{e6}");
+        assert_eq!(s6.mock.branch(STORE, "main"), head6, "two-import exact file clash leaves head untouched");
+        let notes6_after: BTreeSet<PathBuf> = notes_under(&s6.notes, &|_| false).unwrap().into_iter().map(|(p, _)| p).collect();
+        assert_eq!(notes6_after, notes6_before, "two-import exact file clash leaves notes untouched");
     }
 }
