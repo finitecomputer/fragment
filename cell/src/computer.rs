@@ -1063,7 +1063,9 @@ async fn clean_within(env: &Env, mut ask: crate::cleaner::Clean) {
 /// head's one rule (`take_head`), which refuses it once a start came after
 /// its epoch (a wake meanwhile wins). One that failed, or was not answered
 /// in time, posts nothing: what it put is named by no head.
-async fn compact_within(env: &Env, sql: &SqlStorage, ask: crate::cleaner::Compact) {
+async fn compact_within(env: &Env, sql: &SqlStorage, mut ask: crate::cleaner::Compact) {
+    // its turn starts now, after the count's and the pass's (Codex on PR 5)
+    ask.until_ms = js::now_ms() + STORED_COMPACT_MS;
     let bound = Delay::from(std::time::Duration::from_millis(STORED_COMPACT_MS as u64));
     let done = match futures_util::future::select(Box::pin(crate::cleaner::ask_compact(env, &ask)), Box::pin(bound)).await {
         futures_util::future::Either::Left((Ok(done), _)) => done,
@@ -2203,7 +2205,8 @@ impl ComputerCell {
         }
         let Some(head) = self.disk()?.and_then(|d| d.head).filter(|h| h.clean) else { return Ok(None) };
         let sql = self.sql();
-        let Some(mut written) = written_of(&sql)? else { return Ok(None) };
+        // a row with room for its life (a full one would not read back)
+        let Some(mut written) = written_of(&sql)?.filter(Written::has_room) else { return Ok(None) };
         let mut life = self.lifecycle()?;
         let Some(epoch) = life.mint() else { return Ok(None) };
         self.set_meta(MetaKey::Lifecycle, &serde_json::to_string(&life).map_err(|e| CellError::host(e.to_string()))?)?;

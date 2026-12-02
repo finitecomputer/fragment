@@ -17,6 +17,8 @@
 //! cannot tell (a listing past its pages, a kept checkpoint missing,
 //! unreadable or not its sum) deletes nothing and says why.
 
+use std::collections::BTreeMap;
+
 use fragment_core::computer::clean::{self, Skip};
 use fragment_core::computer::compact::{self, Fetched, Step};
 use fragment_core::computer::fpac::{self, Head};
@@ -154,8 +156,20 @@ pub(crate) async fn ask_compact(env: &Env, ask: &Compact) -> CellResult<Compacte
     serde_json::from_slice(&bytes).map_err(|e| CellError::host(format!("the cleaner's answer: {e}")))
 }
 
-/// Fetches what a run named into `fetched`, within the pass's bound.
-async fn fetch(env: &Env, prefix: &str, fetched: &mut Fetched, asks: &[compact::Ask]) -> CellResult<Result<(), String>> {
+/// Fetches what a run named into `fetched`, within the pass's bound,
+/// weighed before any is fetched (`sizes`: each object's bytes, as listed
+/// or put).
+async fn fetch(env: &Env, prefix: &str, fetched: &mut Fetched, asks: &[compact::Ask], sizes: &BTreeMap<String, u64>) -> CellResult<Result<(), String>> {
+    let more: u64 = asks
+        .iter()
+        .map(|a| match a {
+            compact::Ask::Whole(name) => sizes.get(name).copied().unwrap_or(0),
+            compact::Ask::Range { len, .. } => *len as u64,
+        })
+        .sum();
+    if fetched.bytes() + more > compact::FETCHED_BYTES_MAX {
+        return Ok(Err(format!("its reads would pass {} bytes", compact::FETCHED_BYTES_MAX)));
+    }
     for a in asks {
         let body = match a {
             compact::Ask::Whole(name) => js::blob_whole(env, js::BLOBS, &format!("{prefix}{name}"), compact::FETCHED_BYTES_MAX).await?.map(|(b, _)| b),
@@ -171,14 +185,14 @@ async fn fetch(env: &Env, prefix: &str, fetched: &mut Fetched, asks: &[compact::
 
 /// Runs `run` over what is fetched, fetching what it names, `ROUNDS_MAX`
 /// rounds at most.
-async fn rounds<T>(env: &Env, prefix: &str, fetched: &mut Fetched, done: &mut Compacted, run: impl Fn(&Fetched) -> Step<T>) -> CellResult<Result<T, String>> {
+async fn rounds<T>(env: &Env, prefix: &str, sizes: &BTreeMap<String, u64>, fetched: &mut Fetched, done: &mut Compacted, run: impl Fn(&Fetched) -> Step<T>) -> CellResult<Result<T, String>> {
     for _ in 0..compact::ROUNDS_MAX {
         done.rounds += 1;
         match run(fetched) {
             Step::Done(t) => return Ok(Ok(t)),
             Step::Failed(why) => return Ok(Err(why)),
             Step::Needs(asks) => {
-                if let Err(why) = fetch(env, prefix, fetched, &asks).await? {
+                if let Err(why) = fetch(env, prefix, fetched, &asks, sizes).await? {
                     return Ok(Err(why));
                 }
             }
@@ -203,15 +217,17 @@ async fn compaction(env: &Env, ask: &Compact) -> CellResult<Compacted> {
         return skip(done, format!("its prefix lists past {LIST_PAGES} pages"));
     }
     let sizes = compact::segment_sizes(listed.iter().map(|o| (&o.key[prefix.len()..], o.size)));
+    let mut bytes: BTreeMap<String, u64> = listed.iter().map(|o| (o.key[prefix.len()..].to_string(), o.size)).collect();
+    drop(listed);
     let mut fetched = Fetched::default();
-    let moved = match rounds(env, &prefix, &mut fetched, &mut done, |f| compact::pass(f, ask.epoch, &head, &sizes)).await? {
+    let moved = match rounds(env, &prefix, &bytes, &mut fetched, &mut done, |f| compact::pass(f, ask.epoch, &head, &sizes)).await? {
         Ok(Some(m)) => m,
         Ok(None) => return Ok(done),
         Err(why) => return skip(done, why),
     };
     done.segments = moved.segments as u64;
     done.extents = moved.extents.len() as u64;
-    let before = match rounds(env, &prefix, &mut fetched, &mut done, |f| compact::sums(f, ask.epoch, &head, &moved.extents)).await? {
+    let before = match rounds(env, &prefix, &bytes, &mut fetched, &mut done, |f| compact::sums(f, &head, &moved.extents)).await? {
         Ok(b) => b,
         Err(why) => return skip(done, why),
     };
@@ -226,16 +242,19 @@ async fn compaction(env: &Env, ask: &Compact) -> CellResult<Compacted> {
         }
         done.objects += 1;
         done.bytes += body.len() as u64;
+        bytes.insert(name.clone(), body.len() as u64);
     }
+    // its bodies landed: the check reads them back from the bucket alone
+    let compact::Moved { head: new_head, extents, .. } = moved;
     let mut back = Fetched::default();
-    match rounds(env, &prefix, &mut back, &mut done, |f| compact::check(f, ask.epoch, &moved.head, &moved.extents, &before)).await? {
+    match rounds(env, &prefix, &bytes, &mut back, &mut done, |f| compact::check(f, &new_head, &extents, &before)).await? {
         Ok(()) => {}
         Err(why) => return skip(done, format!("its check: {why}")),
     }
     if js::now_ms() >= ask.until_ms {
         return skip(done, "its turn ended before its head".into());
     }
-    done.head = Some(moved.head.encode());
+    done.head = Some(new_head.encode());
     Ok(done)
 }
 

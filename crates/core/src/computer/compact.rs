@@ -6,35 +6,43 @@
 //! awaits (the cleaner Worker, cell/src/cleaner.rs), so it is pure and
 //! taken in rounds: each run reads only what was fetched, and names what
 //! it still needs (`Step::Needs`), which the Worker fetches before the next.
+//! What a pass reads is planned first from the format alone (`plan`): the
+//! head's checkpoint, then its every page, then the live images of the
+//! segments it will move, each piece once; so a pass takes about three
+//! rounds, and holds the pages and the live bytes it moves, no more
+//! (Codex on this change's first head).
 //!
 //! Nothing that exists changes: every object it writes is new, under its
 //! own epoch (put-if-absent), and the head moves only when its Durable
 //! Object takes the one head it posts, by the head's own rules. Before that
-//! post, the pass is checked end to end from the bucket (`sums`, then
-//! `check`): each extent it moved, read through the new head as the bucket
-//! now holds it, must be the bytes the old head named. Any other answer
-//! posts nothing, and the old head stands.
+//! post, the pass is checked end to end from the bucket, by FPAC's format
+//! alone (`sums`, then `check`): each extent it moved, read through the new
+//! head as the bucket now holds it (its checkpoint, page and image, each
+//! against the sum its parent names), must be the bytes the old head named.
+//! Any other answer posts nothing, and the old head stands.
 
 use std::collections::BTreeMap;
 
-use fpac_format::limits::EXTENT_BYTES;
-use fpac_format::SegId;
+use fpac_format::limits::{EXTENT_BYTES, PAGE_EXTENTS, SEGMENT_FIXED_BYTES};
+use fpac_format::{Checkpoint, Loc, SegId};
 use fpac_remote::{Put, RemoteError};
 pub use fpac_store::Ask;
-use fpac_store::{clean, MemCache, OpenInfo, RemoteGate, Store};
+use fpac_store::{clean, OpenInfo, RemoteGate};
 use sha2::{Digest, Sha256};
 
 use super::fpac::{Head, DISK_VOLUME_BYTES};
 
-/// Bytes of live extents one pass moves, at most: what the cleaner
-/// Worker's 128 MB holds beside a disk's map pages, fetched once for the
-/// pass and once again for its check (each at most `PAGE_BYTES_MAX` × its
-/// pages: 13 MB for `DISK_VOLUME_BYTES`).
+/// Bytes of live extents one pass moves, at most. What the cleaner
+/// Worker's 128 MB holds at once, for `DISK_VOLUME_BYTES`' 79 pages: the
+/// pages fetched (13 MB) and the store's map of them (about 16 MB), the
+/// live images fetched, held in its cache and put again (3 × this), and
+/// the pages its checkpoint rewrites (13 MB at most): about 66 MB.
 pub const PASS_BYTES: u64 = 8 << 20;
-/// Rounds of fetches one run takes, at most: an open reads its checkpoint,
-/// then its pages and its replay's segments, then the extents it moves.
+/// Rounds of fetches one run takes, at most: `plan`'s three (the
+/// checkpoint, its pages, the live images), and the store's own open.
 pub const ROUNDS_MAX: u32 = 8;
-/// Bytes a pass holds of the bucket at once, at most.
+/// Bytes a pass holds of the bucket at once, at most: its pages and its
+/// live images, with room.
 pub const FETCHED_BYTES_MAX: u64 = 48 << 20;
 
 const _: () = assert!(PASS_BYTES <= clean::COMPACT_BYTES_MAX && PASS_BYTES < FETCHED_BYTES_MAX);
@@ -72,6 +80,36 @@ impl Fetched {
             Ask::Whole(name) => self.whole.contains_key(name),
             Ask::Range { name, offset, len } => self.whole.contains_key(name) || self.ranges.contains_key(&(name.clone(), *offset, *len)),
         }
+    }
+
+    /// `len` bytes of `name` from `offset` put together from the images
+    /// fetched apart (`plan`'s): only a read that begins at one image
+    /// fetched and ends with another, as a compaction's of a segment's live
+    /// images does; the dead images between read as zeros, which it never
+    /// installs (each it installs is checked against its sum).
+    fn pieced(&self, name: &str, offset: u64, buf: &mut [u8]) -> bool {
+        let image = EXTENT_BYTES as usize;
+        let end = offset + buf.len() as u64;
+        let piece = |at: u64| self.ranges.get(&(name.to_string(), at, image)).and_then(Option::as_ref).filter(|b| b.len() == image);
+        if buf.len() < image || piece(offset).is_none() || piece(end - image as u64).is_none() {
+            return false;
+        }
+        buf.fill(0);
+        for ((_, at, _), body) in self.ranges.range((name.to_string(), offset, 0)..(name.to_string(), end, 0)) {
+            if let Some(b) = body.as_ref().filter(|b| b.len() == image && *at + image as u64 <= end) {
+                let from = (*at - offset) as usize;
+                buf[from..from + image].copy_from_slice(b);
+            }
+        }
+        true
+    }
+
+    fn whole_of(&self, name: &str) -> Option<Option<&[u8]>> {
+        self.whole.get(name).map(Option::as_deref)
+    }
+
+    fn range_of(&self, name: &str, offset: u64, len: usize) -> Option<Option<&[u8]>> {
+        self.ranges.get(&(name.to_string(), offset, len)).map(Option::as_deref)
     }
 }
 
@@ -149,6 +187,7 @@ impl RemoteGate for Gate<'_> {
             None => match self.fetched.ranges.get(&(name.to_string(), offset, buf.len())) {
                 Some(None) => return Ok(None),
                 Some(Some(b)) => b.as_slice(),
+                None if self.fetched.pieced(name, offset, buf) => return Ok(Some(buf.len())),
                 None => return Err(self.need(Ask::Range { name: name.to_string(), offset, len: buf.len() })),
             },
         };
@@ -216,19 +255,95 @@ fn info(epoch: u64, head: &Head) -> OpenInfo {
     OpenInfo { epoch, volume_bytes: DISK_VOLUME_BYTES - DISK_VOLUME_BYTES % u64::from(EXTENT_BYTES), head: Some(store_head(head)), seal: None }
 }
 
+/// A clean head's checkpoint, read from `fetched` and checked against the
+/// sum its head names; none for a disk with no checkpoint yet.
+fn checkpoint_of(fetched: &Fetched, head: &Head) -> Step<Option<Checkpoint>> {
+    let Some(c) = head.checkpoint else { return Step::Done(None) };
+    let name = fpac_format::checkpoint_name(c.epoch, c.seq);
+    match fetched.whole_of(&name) {
+        None => Step::Needs(vec![Ask::Whole(name)]),
+        Some(None) => Step::Failed(format!("{name}, its head's checkpoint, is gone")),
+        Some(Some(b)) if fpac_format::sha256(b) != c.sum => Step::Failed(format!("{name} is not its head's checkpoint")),
+        Some(Some(b)) => fpac_format::decode_checkpoint(b).map_or_else(|e| Step::Failed(format!("{name}: {e}")), |c| Step::Done(Some(c))),
+    }
+}
+
+/// Each live extent the pages of `c` that `want` names map, and where:
+/// each page read from `fetched` and checked against the sum `c` names.
+fn entries_of(fetched: &Fetched, c: &Checkpoint, want: impl Fn(u32) -> bool, mut each: impl FnMut(u64, Loc)) -> Step<()> {
+    let refs: Vec<_> = c.pages.iter().filter(|pr| want(pr.page)).collect();
+    let needs: Vec<Ask> = refs.iter().map(|pr| fpac_store::page_name(pr)).filter(|n| fetched.whole_of(n).is_none()).map(Ask::Whole).collect();
+    if !needs.is_empty() {
+        return Step::Needs(needs);
+    }
+    for pr in refs {
+        let name = fpac_store::page_name(pr);
+        let Some(Some(b)) = fetched.whole_of(&name) else { return Step::Failed(format!("{name}, a page its checkpoint names, is gone")) };
+        if fpac_format::sha256(b) != pr.sum {
+            return Step::Failed(format!("{name} is not the page its checkpoint names"));
+        }
+        match fpac_format::decode_page(b) {
+            Ok((page, entries)) if page == pr.page => {
+                for (i, loc) in entries.into_iter().filter(|(_, l)| !l.is_zero()) {
+                    each(u64::from(page) * u64::from(PAGE_EXTENTS) + u64::from(i), loc);
+                }
+            }
+            Ok((page, _)) => return Step::Failed(format!("{name} is page {page}")),
+            Err(e) => return Step::Failed(format!("{name}: {e}")),
+        }
+    }
+    Step::Done(())
+}
+
+/// What a pass reads, planned from the format alone as FPAC's
+/// `clean::compact` will choose (its rule, mirrored: a segment under
+/// `COMPACT_LIVE_PERCENT_MAX` live, not its own life's, the emptiest first,
+/// within `PASS_BYTES`): the head's checkpoint, every page, then each live
+/// image of the segments it will move, apart (`Fetched::pieced` puts each
+/// segment's read together). Done: the reads not fetched yet (none: all
+/// are). Were the two rules ever to differ, the pass's own reads name what
+/// is missing, a round more.
+fn plan(fetched: &Fetched, epoch: u64, head: &Head, sizes: &BTreeMap<SegId, u64>) -> Step<Vec<Ask>> {
+    let c = match checkpoint_of(fetched, head) {
+        Step::Done(Some(c)) => c,
+        Step::Done(None) => return Step::Done(Vec::new()),
+        Step::Needs(n) => return Step::Needs(n),
+        Step::Failed(why) => return Step::Failed(why),
+    };
+    let mut live: BTreeMap<SegId, Vec<u32>> = BTreeMap::new();
+    match entries_of(fetched, &c, |_| true, |_, loc| live.entry(loc.seg).or_default().push(loc.offset)) {
+        Step::Done(()) => {}
+        Step::Needs(n) => return Step::Needs(n),
+        Step::Failed(why) => return Step::Failed(why),
+    }
+    let images = |seg: &SegId| sizes.get(seg).map_or(0, |b| b.saturating_sub(u64::from(SEGMENT_FIXED_BYTES)) / u64::from(EXTENT_BYTES));
+    let mut chosen: Vec<(SegId, Vec<u32>)> = live.into_iter().filter(|(seg, ext)| seg.epoch != epoch && images(seg) > 0 && (ext.len() as u64) * 100 < images(seg) * clean::COMPACT_LIVE_PERCENT_MAX).collect();
+    chosen.sort_by_key(|(seg, ext)| ((ext.len() as u64) * 1000 / images(seg).max(1), *seg));
+    let (mut moved, mut asks) = (0u64, Vec::new());
+    for (seg, ext) in chosen {
+        if (moved + ext.len() as u64) * u64::from(EXTENT_BYTES) > PASS_BYTES {
+            break;
+        }
+        moved += ext.len() as u64;
+        let name = fpac_format::segment_name(seg);
+        asks.extend(ext.into_iter().map(|offset| Ask::Range { name: name.clone(), offset: u64::from(offset), len: EXTENT_BYTES as usize }).filter(|a| !fetched.has(a)));
+    }
+    Step::Done(asks)
+}
+
 /// One run of a pass as life `epoch` (the platform's, minted while the disk
 /// sleeps) from `head` (its stored head, clean), with `sizes` (each segment
 /// object's bytes, from the bucket's listing): what it moved, none when no
-/// segment was worth it, or what it still needs.
+/// segment was worth it, or what it still needs (`plan`'s first).
 pub fn pass(fetched: &Fetched, epoch: u64, head: &Head, sizes: &BTreeMap<SegId, u64>) -> Step<Option<Moved>> {
     assert!(epoch > head.epoch && head.clean, "a pass is a later life than a clean head's");
+    match plan(fetched, epoch, head, sizes) {
+        Step::Done(asks) if asks.is_empty() => {}
+        Step::Done(asks) | Step::Needs(asks) => return Step::Needs(asks),
+        Step::Failed(why) => return Step::Failed(why),
+    }
     let mut gate = Gate::new(fetched);
-    let mut posts: Vec<fpac_store::Head> = Vec::new();
-    let run = clean::compact(&mut gate, &info(epoch, head), sizes, PASS_BYTES, |h| {
-        posts.push(*h);
-        true
-    })
-    .map_err(|e| e.to_string());
+    let run = clean::compact(&mut gate, &info(epoch, head), sizes, PASS_BYTES, |_| true).map_err(|e| e.to_string());
     match gate.ended(run) {
         Step::Done((c, _)) if c.segments_compacted == 0 => Step::Done(None),
         Step::Done((c, puts)) => {
@@ -250,29 +365,50 @@ pub fn pass(fetched: &Fetched, epoch: u64, head: &Head, sizes: &BTreeMap<SegId, 
     }
 }
 
-/// Each extent of `extents` as `head` names it, read from `fetched` by a
-/// life `epoch` that writes nothing: its SHA-256.
-pub fn sums(fetched: &Fetched, epoch: u64, head: &Head, extents: &[u64]) -> Step<Vec<[u8; 32]>> {
-    let mut gate = Gate::new(fetched);
-    let run = (|| {
-        let mut s = Store::open(&mut gate, &info(epoch, head)).map_err(|e| e.to_string())?;
-        let (mut cache, mut buf) = (MemCache::default(), vec![0u8; EXTENT_BYTES as usize]);
-        // every extent read in the one run, so a round fetches all its misses
-        let (mut out, mut failed) = (Vec::with_capacity(extents.len()), None);
-        for &e in extents {
-            match s.read(&mut gate, &mut cache, e, &mut buf) {
-                Ok(()) => out.push(Sha256::digest(&buf).into()),
-                Err(why) => {
-                    failed.get_or_insert(format!("extent {e}: {why}"));
-                }
-            }
+/// Each extent of `extents` as `head` names it, by FPAC's format alone,
+/// read from `fetched`: its checkpoint and the pages that map them, each
+/// against the sum its parent names, then each image against its own
+/// sum64; its SHA-256 (one the map names nowhere reads as zeros). All the
+/// reads one round needs are named at once.
+pub fn sums(fetched: &Fetched, head: &Head, extents: &[u64]) -> Step<Vec<[u8; 32]>> {
+    let c = match checkpoint_of(fetched, head) {
+        Step::Done(Some(c)) => c,
+        Step::Done(None) => return Step::Failed("a head with no checkpoint maps nothing".into()),
+        Step::Needs(n) => return Step::Needs(n),
+        Step::Failed(why) => return Step::Failed(why),
+    };
+    let wanted: std::collections::BTreeSet<u64> = extents.iter().copied().collect();
+    let pages: std::collections::BTreeSet<u32> = extents.iter().map(|e| (e / u64::from(PAGE_EXTENTS)) as u32).collect();
+    let mut locs: BTreeMap<u64, Loc> = BTreeMap::new();
+    match entries_of(fetched, &c, |p| pages.contains(&p), |e, loc| {
+        if wanted.contains(&e) {
+            locs.insert(e, loc);
         }
-        failed.map_or(Ok(out), Err)
-    })();
-    match gate.ended(run) {
-        Step::Done((out, _)) => Step::Done(out),
-        Step::Needs(n) => Step::Needs(n),
-        Step::Failed(why) => Step::Failed(why),
+    }) {
+        Step::Done(()) => {}
+        Step::Needs(n) => return Step::Needs(n),
+        Step::Failed(why) => return Step::Failed(why),
+    }
+    let image = EXTENT_BYTES as usize;
+    let zeros: [u8; 32] = Sha256::digest(vec![0u8; image]).into();
+    let (mut out, mut needs) = (Vec::with_capacity(extents.len()), Vec::new());
+    for &e in extents {
+        let Some(loc) = locs.get(&e) else {
+            out.push(zeros);
+            continue;
+        };
+        let name = fpac_format::segment_name(loc.seg);
+        match fetched.range_of(&name, u64::from(loc.offset), image) {
+            None => needs.push(Ask::Range { name, offset: u64::from(loc.offset), len: image }),
+            Some(None) => return Step::Failed(format!("{name}, which extent {e} reads from, is gone")),
+            Some(Some(b)) if loc.len != EXTENT_BYTES || b.len() != image || fpac_format::sum64(b) != loc.sum => return Step::Failed(format!("extent {e} is not its sum in {name}")),
+            Some(Some(b)) => out.push(Sha256::digest(b).into()),
+        }
+    }
+    if needs.is_empty() {
+        Step::Done(out)
+    } else {
+        Step::Needs(needs)
     }
 }
 
@@ -280,9 +416,9 @@ pub fn sums(fetched: &Fetched, epoch: u64, head: &Head, extents: &[u64]) -> Step
 /// through its new `head` from what the bucket holds now (`fetched`, read
 /// back after its puts landed, never its own copies), is the bytes the old
 /// head named (`before`, `sums`' answer). Done: the head may be posted.
-pub fn check(fetched: &Fetched, epoch: u64, head: &Head, extents: &[u64], before: &[[u8; 32]]) -> Step<()> {
+pub fn check(fetched: &Fetched, head: &Head, extents: &[u64], before: &[[u8; 32]]) -> Step<()> {
     assert_eq!(extents.len(), before.len(), "a sum for each extent moved");
-    match sums(fetched, epoch + 1, head, extents) {
+    match sums(fetched, head, extents) {
         Step::Done(after) => match extents.iter().zip(before.iter().zip(&after)).find(|(_, (b, a))| b != a) {
             Some((e, _)) => Step::Failed(format!("extent {e} reads otherwise through the new head")),
             None => Step::Done(()),
@@ -294,7 +430,7 @@ pub fn check(fetched: &Fetched, epoch: u64, head: &Head, extents: &[u64], before
 
 #[cfg(test)]
 mod tests {
-    use fpac_store::{Kind, OpenInfo};
+    use fpac_store::{Kind, MemCache, OpenInfo, Store};
 
     use super::*;
 
@@ -444,11 +580,14 @@ mod tests {
         let (moved, rounds) = b.rounds(&mut fetched, |f| pass(f, epoch, head, &b.sizes()));
         let moved = moved.unwrap().expect("a disk with garbage has segments worth moving");
         assert!(rounds <= 5, "its reads took {rounds} rounds");
-        let before = b.rounds(&mut fetched, |f| sums(f, epoch, head, &moved.extents)).0.unwrap();
+        let (before, rounds) = b.rounds(&mut fetched, |f| sums(f, head, &moved.extents));
+        assert_eq!(rounds, 1, "the old head's sums from what the pass read");
+        let before = before.unwrap();
         for (name, body) in &moved.puts {
             assert_eq!(b.put(name, body).unwrap(), Put::Created, "{name} is new");
         }
-        let checked = b.rounds(&mut Fetched::default(), |f| check(f, epoch, &moved.head, &moved.extents, &before)).0;
+        let (checked, rounds) = b.rounds(&mut Fetched::default(), |f| check(f, &moved.head, &moved.extents, &before));
+        assert!(rounds <= 4, "its check took {rounds} rounds: its checkpoint, its pages, its images");
         (moved, checked)
     }
 
@@ -469,6 +608,27 @@ mod tests {
         assert!(moved.head.clean && moved.head.epoch == 3);
         assert!(moved.puts.iter().all(|(n, _)| n.starts_with("e3/")), "new objects under its epoch alone");
         assert!(before.iter().all(|(n, body)| b.0.get(n) == Some(body)), "nothing that was there changed");
+        reads(&mut b, 4, &moved.head, &expected);
+    }
+
+    /// Goal: a pass over a disk whose live data spreads over many map pages
+    /// takes a few rounds however many there are: its checkpoint, every
+    /// page at once, the live images it moves, the store's own open (Codex
+    /// on this change's first head: a page a round passed `ROUNDS_MAX`).
+    /// Method: a disk with garbage across 24 pages, compacted (its rounds
+    /// asserted in `compacted`), then every extent read.
+    #[test]
+    fn a_pass_over_many_pages_takes_a_few_rounds() {
+        let mut b = Bucket::default();
+        let page = u64::from(PAGE_EXTENTS);
+        let all: Vec<u64> = (0..24).flat_map(|p| (0..8).map(move |j| p * page + j)).collect();
+        let h1 = life(&mut b, 1, None, &all);
+        let again: Vec<u64> = all.iter().copied().filter(|e| e % 8 != 0).collect();
+        let h2 = life(&mut b, 2, Some(&h1), &again);
+        let expected: BTreeMap<u64, Vec<u8>> = all.iter().map(|&e| (e, content(e, if e % 8 == 0 { 1 } else { 2 }))).collect();
+        let (moved, checked) = compacted(&mut b, 3, &h2);
+        assert_eq!(checked, Ok(()));
+        assert_eq!(moved.extents, all.iter().copied().filter(|e| e % 8 == 0).collect::<Vec<_>>());
         reads(&mut b, 4, &moved.head, &expected);
     }
 
@@ -514,21 +674,21 @@ mod tests {
         let (head, expected) = disk_with_garbage(&mut b);
         let mut fetched = Fetched::default();
         let moved = b.rounds(&mut fetched, |f| pass(f, 3, &head, &b.sizes())).0.unwrap().unwrap();
-        let before = b.rounds(&mut fetched, |f| sums(f, 3, &head, &moved.extents)).0.unwrap();
+        let before = b.rounds(&mut fetched, |f| sums(f, &head, &moved.extents)).0.unwrap();
         for (name, body) in &moved.puts {
             b.put(name, body).unwrap();
         }
         // bytes that differ from the old head's: the check names the extent
         let mut wrong = before.clone();
         wrong[1] = wrong[0];
-        let checked = b.rounds(&mut Fetched::default(), |f| check(f, 3, &moved.head, &moved.extents, &wrong)).0;
+        let checked = b.rounds(&mut Fetched::default(), |f| check(f, &moved.head, &moved.extents, &wrong)).0;
         assert_eq!(checked, Err(format!("extent {} reads otherwise through the new head", moved.extents[1])));
         // damaged in the bucket after its put
         let seg = moved.puts.iter().find(|(n, _)| n.starts_with("e3/s")).map(|(n, _)| n.clone()).unwrap();
         let body = b.0.get_mut(&seg).unwrap();
         let last = body.len() - 1;
         body[last] ^= 0x40;
-        let checked = b.rounds(&mut Fetched::default(), |f| check(f, 3, &moved.head, &moved.extents, &before)).0;
+        let checked = b.rounds(&mut Fetched::default(), |f| check(f, &moved.head, &moved.extents, &before)).0;
         assert!(checked.is_err(), "a damaged extent: {checked:?}");
         // the old head still reads every byte
         reads(&mut b, 4, &head, &expected);

@@ -206,11 +206,19 @@ impl Written {
         w
     }
 
+    /// Whether it holds room for one more open life (`OPEN_MAX`): a row
+    /// past it would not read back (`read`), so no life of the platform's
+    /// is added to a full one (Codex on PR 5).
+    pub fn has_room(&self) -> bool {
+        self.open.len() < OPEN_MAX
+    }
+
     /// Life `epoch`, the platform's own (its disk's compaction,
-    /// `computer::compact`), newer than any it holds: open at the most
-    /// there could be, so nothing it writes is ever charged; it settles as
-    /// any life does.
+    /// `computer::compact`), newer than any it holds, with room for it
+    /// (`has_room`): open at the most there could be, so nothing it writes
+    /// is ever charged; it settles as any life does.
     pub fn platform(&mut self, epoch: u64) {
+        assert!(self.has_room(), "a row with room for the platform's life");
         assert!(epoch > self.open.last().map_or(self.settled, |(e, _)| *e), "the platform's life is the newest");
         self.open.push((epoch, Open { bytes: u64::MAX, objects: u64::MAX, newer_at: None }));
     }
@@ -459,6 +467,20 @@ mod tests {
         assert_eq!((owed, w.settled), (Some((GB, 128)), 1), "the next life's writes alone");
         let (w, owed) = counted(&w, &lives(&[(2, 6 * GB, 700), (3, GB, 128)]), T + 3 * DAY);
         assert_eq!((owed, w.settled, epochs(&w)), (None, 2, vec![3]), "settled a day after a newer life, as any");
+    }
+
+    /// Goal: a row holding `OPEN_MAX` open lives takes no life of the
+    /// platform's, which would make it one that does not read back; one
+    /// short of it does, and reads back. Method: rows of each size.
+    #[test]
+    fn a_full_row_takes_no_life_of_the_platforms() {
+        let full = Written { open: (1..=OPEN_MAX as u64).map(|e| (e, Open::default())).collect(), ..Written::default() };
+        assert!(!full.has_room());
+        assert_eq!(Written::read(&full.text()).as_ref(), Some(&full), "a full row reads back");
+        let mut short = Written { open: (1..OPEN_MAX as u64).map(|e| (e, Open::default())).collect(), ..Written::default() };
+        assert!(short.has_room());
+        short.platform(OPEN_MAX as u64 + 7);
+        assert_eq!(Written::read(&short.text()), Some(short), "the platform's life added, the row reads back");
     }
 
     /// Goal: a listing, in its names' order (`e10/…` before `e9/…`), sums
