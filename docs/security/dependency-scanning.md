@@ -1,7 +1,7 @@
 # Dependency scanning
 
-Every third-party dependency in the repo's Cargo.lock and
-package-lock.json files is checked against public advisory databases. The
+Every third-party dependency in the repo's Cargo.lock, package-lock.json
+and pnpm-lock.yaml files is checked against public advisory databases. The
 iOS app's Swift packages, and what the Hermes image installs outside a
 lockfile, are not scanned yet (see "Not scanned yet", FIN-638). This runs on every change to master, every day, and on
 any pull request that changes a dependency. A known vulnerability fails the
@@ -21,13 +21,13 @@ its own workflow, `.github/workflows/audit.yml`. It was added for FIN-576.
 | `cell/Cargo.lock` | the production Cloudflare Worker (the cell) | cargo-deny, RustSec |
 | `images/Cargo.lock` | what runs on computers: the bridge, the stub, Hermes' boot, the SimpleX door | cargo-deny, RustSec |
 | `bench/search/Cargo.lock` | the search index benchmark (never shipped) | cargo-deny, RustSec |
-| `package-lock.json` | the JavaScript the platform builds and deploys with: wrangler, esbuild, and the Cloudflare Sandbox SDK that the cell bundles | npm audit, GitHub Advisory Database |
+| `pnpm-lock.yaml` | the JavaScript the platform builds and deploys with: wrangler, esbuild, and the Cloudflare Sandbox SDK that the cell bundles | pnpm audit, GitHub Advisory Database |
 | `templates/slides/package-lock.json` | the slides template's build | npm audit, GitHub Advisory Database |
 
 A unit test (`every_tracked_lock_is_audited`) runs on every pull request
-as part of `cargo xtask check`. It fails if git tracks a `Cargo.lock` or
-`package-lock.json` that the scan does not cover, so a new workspace or
-package cannot be added without being scanned.
+as part of `cargo xtask check`. It fails if git tracks a `Cargo.lock`,
+`package-lock.json` or `pnpm-lock.yaml` that the scan does not cover, so
+a new workspace or package cannot be added without being scanned.
 
 ### Rust: cargo-deny
 
@@ -59,17 +59,20 @@ CI installs cargo-deny 0.20.2 with a checksum-verified release binary. The
 scan refuses to run under any other version. A test checks that the
 workflow and `xtask/src/audit.rs` name the same version.
 
-### JavaScript: npm audit
+### JavaScript: npm audit and pnpm audit
 
-`npm audit --package-lock-only` reads each lockfile and queries the
-[GitHub Advisory Database](https://github.com/advisories). It installs
-nothing and runs no package scripts. It runs on the repo's pinned Node
-release and that release's own npm (`docs/pinned-node.md`), never a
-developer's install. Development dependencies are included
-(`--include=dev`, so a `NODE_ENV=production` in the environment can't drop
-them), because they build and deploy what ships.
+`npm audit --package-lock-only` reads each `package-lock.json`, and
+`pnpm audit` each `pnpm-lock.yaml`, and each queries the npm registry's
+advisories, which are the
+[GitHub Advisory Database](https://github.com/advisories)'s. Neither
+installs anything or runs package scripts. They run on the repo's pinned
+Node release and its own npm, and the pinned pnpm (`docs/pinned-node.md`),
+never a developer's install. Development dependencies are included
+(npm's `--include=dev`, so a `NODE_ENV=production` in the environment
+can't drop them; pnpm includes them unless told `--prod`), because they
+build and deploy what ships.
 
-npm has no ignore file of its own, so the ignore list is `NPM_IGNORED` in
+Neither keeps an ignore file here, so the ignore list is `NPM_IGNORED` in
 `xtask/src/audit.rs`. Each entry names the lockfile, the GHSA id and the
 reason. Any advisory not on the list fails the scan, at any severity. So
 does any entry that no longer matches.
@@ -82,8 +85,8 @@ does any entry that no longer matches.
 - every day at 06:17 UTC, so an advisory published against code that
   hasn't changed is caught within a day;
 - on any pull request that changes a `Cargo.lock`, `Cargo.toml`,
-  `package-lock.json`, `package.json`, `deny.toml`, `xtask/src/audit.rs`
-  or the workflow itself;
+  `package-lock.json`, `pnpm-lock.yaml`, `package.json`, `deny.toml`,
+  `xtask/src/audit.rs` or the workflow itself;
 - by hand (`workflow_dispatch`), and locally with `cargo xtask audit`.
 
 The scan is not part of `cargo xtask check`, and no other job waits for

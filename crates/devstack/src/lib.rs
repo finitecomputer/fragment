@@ -28,6 +28,8 @@ pub mod node;
 mod node_release;
 pub mod openbao;
 mod openbao_release;
+pub mod pnpm;
+mod pnpm_release;
 pub mod rows;
 pub mod shm;
 pub mod signals;
@@ -40,15 +42,18 @@ pub const READY_TIMEOUT: Duration = Duration::from_secs(900);
 /// A graceful stop must finish within this.
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The wrangler the repo pins (package.json; the pinned Node's `npm ci`
-/// installs it). Moving it re-checks what containers.rs leans on in it
+/// The wrangler the repo pins (package.json; the pinned pnpm installs
+/// it). Moving it re-checks what containers.rs leans on in it
 /// and its workerd (docs/technical-debt-ledger.md).
 pub const WRANGLER_VERSION: &str = "4.145.0";
-/// The pinned Node, unpacked (node.rs), under the repo root.
+/// The pinned Node and pnpm, unpacked (node.rs, pnpm.rs), under the repo
+/// root.
 pub const TOOLS_DIR: &str = "target/tools";
 /// The caches every JavaScript process keeps, under the repo root:
 /// `XDG_CACHE_HOME` (miniflare's Chrome for Testing, in `.wrangler/chrome`),
-/// wrangler's own (`wrangler/`), and npm's (`npm/`).
+/// wrangler's own (`wrangler/`), npm's (`npm/`, for `npm audit`) and
+/// pnpm's metadata (`pnpm/`). Not pnpm's store, which every checkout of
+/// the machine shares (pnpm.rs).
 pub const CACHE_DIR: &str = "target/cache";
 
 /// What a branch deployment's name may be (`cargo xtask deploy --branch`,
@@ -371,7 +376,7 @@ pub fn clear_state(project: &Path) -> Result<()> {
 /// What the node runs on: the pinned Node and the wrangler it runs.
 pub struct Tools {
     pub node: node::Node,
-    /// wrangler's entry script, the pinned one npm installed
+    /// wrangler's entry script, the pinned one pnpm installed
     /// (`node_modules/wrangler/bin/wrangler.js`).
     pub wrangler: PathBuf,
     /// `CACHE_DIR`, absolute.
@@ -379,17 +384,17 @@ pub struct Tools {
 }
 
 impl Tools {
-    /// The pinned Node, fetched on first use; node_modules from its own
-    /// `npm ci` when missing or stale; and the wrangler package.json pins,
+    /// The pinned Node, fetched on first use; node_modules from the pinned
+    /// pnpm when missing or stale; and the wrangler package.json pins,
     /// checked by version. Nothing from PATH.
     pub fn locate() -> Result<Tools> {
         let root = repo_root();
         let cache = root.join(CACHE_DIR);
         let node = node::locate(&root.join(TOOLS_DIR))?;
-        node::ensure_modules(&node, &root, &root.join(TOOLS_DIR), &cache)?;
+        pnpm::ensure_modules(&node, &root, &root.join(TOOLS_DIR), &cache)?;
         let wrangler = root.join("node_modules/wrangler/bin/wrangler.js");
         if !wrangler.is_file() {
-            bail!("no wrangler at {} (npm ci installs it: remove node_modules, and the next run installs it again)", wrangler.display());
+            bail!("no wrangler at {} (pnpm installs it: remove node_modules, and the next run installs it again)", wrangler.display());
         }
         let tools = Tools { node, wrangler, cache };
         let out = tools

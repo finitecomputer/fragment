@@ -1,6 +1,7 @@
-//! The Node.js every JavaScript tool here runs on, named explicitly: npm
-//! (`npm ci`), wrangler (`dev`, `deploy`, and its bundle of the Sandbox
-//! SDK), and every process those start. Never the first `node` on PATH: a
+//! The Node.js every JavaScript tool here runs on, named explicitly:
+//! wrangler (`dev`, `deploy`, and its bundle of the Sandbox SDK), the
+//! lifecycle scripts pnpm runs (pnpm.rs), npm (`npm audit`), and every
+//! process those start. Never the first `node` on PATH: a
 //! machine's own (once Hermes' v26 alpha, under which miniflare's unpack of
 //! Chrome hung and left a half-extracted cache behind) is never picked up.
 //!
@@ -12,11 +13,7 @@
 //! always whole. Its source of truth is the pin, a new pin is a new name,
 //! and a directory whose node does not answer the pin is refused, named,
 //! for removal. There is no other Node: a machine the pin has no tarball
-//! for runs nothing.
-//!
-//! node_modules is the pinned npm's `npm ci` of package-lock.json, run
-//! again whenever package.json, package-lock.json or the Node differ from
-//! what its stamp (`node_modules/.fragment-npm-ci`) records.
+//! for runs nothing. node_modules is pnpm's (pnpm.rs).
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
@@ -44,10 +41,8 @@ pub const UNPACK_BYTES_MAX: u64 = 1 << 30;
 pub const VARS_CLEARED: [&str; 2] = ["NODE_OPTIONS", "NODE_PATH"];
 /// A Node's own npm, from the directory above its `bin/`.
 const NPM_CLI: &str = "lib/node_modules/npm/bin/npm-cli.js";
-/// What node_modules was installed from (`ensure_modules`).
-const STAMP: &str = ".fragment-npm-ci";
 
-/// Why there is no Node to run, or no node_modules for it.
+/// Why there is no Node to run.
 #[derive(Debug)]
 pub enum NodeError {
     /// No tarball is pinned for this machine.
@@ -60,7 +55,6 @@ pub enum NodeError {
     Io { what: String, source: io::Error },
     /// `target/tools`' copy of the pin does not answer as the pin.
     Corrupt { dir: PathBuf, detail: String },
-    Npm { detail: String },
 }
 
 impl fmt::Display for NodeError {
@@ -75,7 +69,6 @@ impl fmt::Display for NodeError {
             NodeError::Unpack { file, detail } => write!(f, "unpacking {file}: {detail}"),
             NodeError::Io { what, source } => write!(f, "{what}: {source}"),
             NodeError::Corrupt { dir, detail } => write!(f, "{} is not the pinned Node v{NODE_VERSION} ({detail}): remove it, and the next run fetches it again", dir.display()),
-            NodeError::Npm { detail } => write!(f, "npm ci: {detail}"),
         }
     }
 }
@@ -143,9 +136,16 @@ impl Node {
     /// nothing of this process's own cargo package (`outside_cargo`):
     /// wrangler dev builds the cell with a `cargo run` of xtask.
     pub fn command(&self, cache: &Path) -> Result<Command, NodeError> {
+        self.running(&self.node, cache)
+    }
+
+    /// `program`, with no arguments yet, in that same environment: a tool
+    /// that starts JavaScript of its own on this Node (pnpm, whose
+    /// packages' lifecycle scripts run `node`).
+    pub fn running(&self, program: &Path, cache: &Path) -> Result<Command, NodeError> {
         assert!(cache.is_absolute(), "a cache directory is named absolutely: its processes run elsewhere");
         let path = self.path(std::env::var_os("PATH").as_deref())?;
-        let mut cmd = crate::outside_cargo(&self.node);
+        let mut cmd = crate::outside_cargo(program);
         cmd.env("PATH", path).env("XDG_CACHE_HOME", cache);
         for var in VARS_CLEARED {
             cmd.env_remove(var);
@@ -389,59 +389,6 @@ fn unpack(bytes: &[u8], top: &str, into: &Path) -> Result<u32, NodeError> {
         return Err(failed("no entries".into()));
     }
     Ok(count)
-}
-
-/// What node_modules is installed from: the pin, package.json and
-/// package-lock.json.
-fn stamp(root: &Path) -> Result<String, NodeError> {
-    let mut text = format!("node v{NODE_VERSION}\n");
-    for file in ["package.json", "package-lock.json"] {
-        let path = root.join(file);
-        let bytes = fs::read(&path).map_err(io_error(format!("read {}", path.display())))?;
-        text.push_str(&format!("{file} sha256 {}\n", sha256_hex(&bytes)));
-    }
-    Ok(text)
-}
-
-/// `npm ci` at `root` with `node`'s own npm, when node_modules is missing
-/// or its stamp records another Node, package.json or lockfile. npm's cache
-/// is `cache/npm`. `npm ci` never writes the lockfile; that it did not is
-/// checked.
-pub fn ensure_modules(node: &Node, root: &Path, tools: &Path, cache: &Path) -> Result<(), NodeError> {
-    let wanted = stamp(root)?;
-    let stamp_path = root.join("node_modules").join(STAMP);
-    let current = || fs::read_to_string(&stamp_path).ok();
-    if current().as_deref() == Some(wanted.as_str()) {
-        return Ok(());
-    }
-    let _lock = lock(tools)?;
-    // another run may have installed it while this one waited
-    if current().as_deref() == Some(wanted.as_str()) {
-        return Ok(());
-    }
-    eprintln!("npm ci with Node v{NODE_VERSION} ({}): node_modules is missing or was installed from another lockfile or Node", node.node.display());
-    let lockfile = root.join("package-lock.json");
-    let before = fs::read(&lockfile).map_err(io_error(format!("read {}", lockfile.display())))?;
-    let status = node
-        .script(&node.npm_cli, cache)?
-        .args(["ci", "--no-audit", "--no-fund"])
-        .env("npm_config_cache", cache.join("npm"))
-        .env("npm_config_update_notifier", "false")
-        .current_dir(root)
-        .stdin(Stdio::null())
-        .status()
-        .map_err(io_error(format!("run {} {} ci", node.node.display(), node.npm_cli.display())))?;
-    if !status.success() {
-        return Err(NodeError::Npm { detail: format!("failed: {status}") });
-    }
-    let after = fs::read(&lockfile).map_err(io_error(format!("read {}", lockfile.display())))?;
-    if before != after {
-        return Err(NodeError::Npm { detail: "it rewrote package-lock.json (git diff shows how); nothing should".into() });
-    }
-    // written last: an npm ci that fails or is cut short leaves no stamp
-    fs::write(&stamp_path, &wanted).map_err(io_error(format!("write {}", stamp_path.display())))?;
-    assert_eq!(current().as_deref(), Some(wanted.as_str()), "node_modules' stamp reads back as written");
-    Ok(())
 }
 
 #[cfg(test)]

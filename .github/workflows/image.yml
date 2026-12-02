@@ -94,14 +94,15 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      # the pinned Node xtask runs wrangler on, unpacked: ci.yml's key, read
-      # only (on a miss xtask fetches it, checked by its SHA-256). No Rust
+      # the pinned Node xtask runs wrangler on and the pinned pnpm, unpacked:
+      # ci.yml's key, read only (on a miss xtask fetches them, each checked
+      # by its hash). No Rust
       # cache: xtask alone builds in minutes, and the e2e's cache, which
       # holds it, is gigabytes to restore.
       - uses: actions/cache/restore@v4
         with:
           path: target/tools
-          key: node-${{ runner.os }}-${{ hashFiles('crates/devstack/src/node_release.rs') }}
+          key: node-${{ runner.os }}-${{ hashFiles('crates/devstack/src/node_release.rs', 'crates/devstack/src/pnpm_release.rs') }}
       - name: build and push
         if: inputs.from == ''
         env:

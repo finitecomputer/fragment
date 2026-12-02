@@ -1,0 +1,12 @@
+# pnpm's settings for node_modules, which the pinned pnpm installs from
+# package.json and pnpm-lock.yaml (crates/devstack/src/pnpm.rs,
+# docs/pinned-node.md). The repo root is the one project: no `packages`.
+#
+# The two packages whose install scripts run, as npm ran them before pnpm:
+# each puts its native binary where its JavaScript shim was
+# (node_modules/esbuild/bin/esbuild, workerd's bin/workerd). Every other
+# package's scripts are refused, and a new one fails the install until it
+# is named here.
+allowBuilds:
+  esbuild: true
+  workerd: true

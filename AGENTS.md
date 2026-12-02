@@ -153,9 +153,10 @@ supports wasm32 (Apple's does not; `brew install llvm`, Nix, or
   `deploy --config <file> [--branch <name>]`, `image push|copy`.
   Read `xtask/src/main.rs` and the module before running them.
 
-xtask supplies its pinned Node and npm; don't install Node or run system
-`npm ci`. All JavaScript tools come through `package.json` on that Node,
-never a developer's install. Pin changes: `docs/pinned-node.md`.
+xtask supplies its pinned Node and pnpm; don't install Node or run a
+system `npm` or `pnpm` install. All JavaScript tools come through
+`package.json` on that Node, never a developer's install. Pin changes:
+`docs/pinned-node.md`.
 A file the cell serves belongs in the release assets built by
 `crates/templates` into `cell/build/assets`, not `include_bytes!`.
 Dev and e2e use separate state; failed e2e logs remain in `target/e2e/`.

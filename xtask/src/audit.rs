@@ -8,11 +8,12 @@
 //! `CARGO_DENY_VERSION` (CI installs that release, audit.yml), refused at
 //! any other: a version's findings are its own.
 //!
-//! JavaScript: npm audit (GitHub's advisory database), on each
-//! package-lock.json (`NPM_LOCKS`), run by the pinned Node's own npm
-//! (docs/pinned-node.md) with `--package-lock-only`: it reads the lock and
-//! installs nothing. npm has no ignore list, so `NPM_IGNORED` is that list,
-//! here, each entry with its lock and its reason.
+//! JavaScript: the npm registry's advisories (GitHub's advisory database),
+//! on each package-lock.json (`NPM_LOCKS`) by the pinned Node's own npm
+//! audit with `--package-lock-only`, and on each pnpm-lock.yaml
+//! (`PNPM_LOCKS`) by the pinned pnpm's audit (docs/pinned-node.md): each
+//! reads the lock and installs nothing. Neither keeps an ignore list here,
+//! so `NPM_IGNORED` is that list, each entry with its lock and its reason.
 //!
 //! Every finding fails the run but an ignored one, and an ignore entry no
 //! longer found fails it too (deny.toml's `unused-ignored-advisory`, and
@@ -42,9 +43,14 @@ pub const RUST_WORKSPACES: [&str; 4] = [".", "cell", "images", "bench/search"];
 
 /// Each directory with a package-lock.json. A test holds this to the locks
 /// git tracks.
-pub const NPM_LOCKS: [&str; 2] = [".", "templates/slides"];
+pub const NPM_LOCKS: [&str; 1] = ["templates/slides"];
 
-/// An npm advisory a lock may hold for now: its GitHub advisory id, and why.
+/// Each directory with a pnpm-lock.yaml. A test holds this to the locks git
+/// tracks.
+pub const PNPM_LOCKS: [&str; 1] = ["."];
+
+/// An advisory a JavaScript lock may hold for now: its GitHub advisory id,
+/// and why.
 pub struct Ignored {
     pub lock: &'static str,
     pub id: &'static str,
@@ -94,17 +100,25 @@ pub fn run(args: &[String]) -> Result<()> {
             failed.push(format!("{ws}/Cargo.lock: {e:#}"));
         }
     }
-    let node = fragment_devstack::node::locate(&root.join(fragment_devstack::TOOLS_DIR))?;
+    let tools = root.join(fragment_devstack::TOOLS_DIR);
+    let node = fragment_devstack::node::locate(&tools)?;
+    let pnpm = fragment_devstack::pnpm::locate(&tools)?;
     let cache = root.join(fragment_devstack::CACHE_DIR);
     for lock in NPM_LOCKS {
         if let Err(e) = npm(&node, &cache, &root, lock) {
             failed.push(format!("{lock}/package-lock.json: {e:#}"));
         }
     }
-    if !failed.is_empty() {
-        bail!("{} of {} locks have findings (docs/security/dependency-scanning.md says how each is handled):\n  {}", failed.len(), RUST_WORKSPACES.len() + NPM_LOCKS.len(), failed.join("\n  "));
+    for lock in PNPM_LOCKS {
+        if let Err(e) = pnpm_lock(&node, &pnpm, &cache, &root, lock) {
+            failed.push(format!("{lock}/pnpm-lock.yaml: {e:#}"));
+        }
     }
-    println!("audit: {} Cargo.lock and {} package-lock.json files hold no advisory but their ignore lists'", RUST_WORKSPACES.len(), NPM_LOCKS.len());
+    let locks = RUST_WORKSPACES.len() + NPM_LOCKS.len() + PNPM_LOCKS.len();
+    if !failed.is_empty() {
+        bail!("{} of {locks} locks have findings (docs/security/dependency-scanning.md says how each is handled):\n  {}", failed.len(), failed.join("\n  "));
+    }
+    println!("audit: {locks} locks (Cargo.lock, package-lock.json, pnpm-lock.yaml) hold no advisory but their ignore lists'");
     Ok(())
 }
 
@@ -162,12 +176,38 @@ fn npm(node: &fragment_devstack::node::Node, cache: &Path, root: &Path, lock: &s
         .context("run npm audit")?;
     // npm exits 1 when it finds any advisory; its report says which
     let report: Value = serde_json::from_slice(&out.stdout).with_context(|| format!("npm audit ({}) printed no JSON report", out.status))?;
-    let found = advisories(&report)?;
-    let verdict = judge(lock, &found, NPM_IGNORED);
-    for (id, package) in &found {
+    held(&format!("{lock}/package-lock.json"), lock, &advisories(&report)?)
+}
+
+/// pnpm audit's arguments: its report as JSON. It audits dev dependencies
+/// unless told not to (`--prod`), NODE_ENV=production or not.
+const PNPM_AUDIT_ARGS: [&str; 3] = ["audit", "--json", "--config.update-notifier=false"];
+
+/// One pnpm-lock.yaml, by pnpm audit (the lock alone: no node_modules),
+/// held to `NPM_IGNORED`.
+fn pnpm_lock(node: &fragment_devstack::node::Node, pnpm: &fragment_devstack::pnpm::Pnpm, cache: &Path, root: &Path, lock: &str) -> Result<()> {
+    let out = node
+        .running(&pnpm.bin, cache)?
+        .args(PNPM_AUDIT_ARGS)
+        .current_dir(root.join(lock))
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit())
+        .output()
+        .context("run pnpm audit")?;
+    // pnpm exits 1 when it finds any advisory, and prints no report when
+    // the registry does not answer (its error is on stderr, above)
+    let report: Value = serde_json::from_slice(&out.stdout).with_context(|| format!("pnpm audit ({}) printed no JSON report", out.status))?;
+    held(&format!("{lock}/pnpm-lock.yaml"), lock, &pnpm_advisories(&report)?)
+}
+
+/// A lock's advisories (`file` names it), each printed, held to
+/// `NPM_IGNORED`'s entries for `lock`.
+fn held(file: &str, lock: &str, found: &BTreeSet<(String, String)>) -> Result<()> {
+    let verdict = judge(lock, found, NPM_IGNORED);
+    for (id, package) in found {
         match NPM_IGNORED.iter().find(|i| i.lock == lock && i.id == id) {
-            Some(i) => println!("audit: {lock}/package-lock.json: ignored {id} in {package}: {}", i.reason),
-            None => println!("audit: {lock}/package-lock.json: FOUND   {id} in {package}"),
+            Some(i) => println!("audit: {file}: ignored {id} in {package}: {}", i.reason),
+            None => println!("audit: {file}: FOUND   {id} in {package}"),
         }
     }
     let mut problems = Vec::new();
@@ -179,7 +219,7 @@ fn npm(node: &fragment_devstack::node::Node, cache: &Path, root: &Path, lock: &s
         problems.push(format!("NPM_IGNORED names advisories this lock no longer holds; remove them: {}", verdict.stale.join(", ")));
     }
     ensure!(problems.is_empty(), "{}", problems.join("; "));
-    println!("audit: {lock}/package-lock.json: no advisory but NPM_IGNORED's");
+    println!("audit: {file}: no advisory but NPM_IGNORED's");
     Ok(())
 }
 
@@ -200,6 +240,23 @@ fn advisories(report: &Value) -> Result<BTreeSet<(String, String)>> {
             let id = url.rsplit('/').next().filter(|id| id.starts_with("GHSA-")).with_context(|| format!("an advisory on {package} names no GHSA id: {url}"))?;
             found.insert((id.to_string(), package.clone()));
         }
+    }
+    Ok(found)
+}
+
+/// Each advisory pnpm audit's report names, with the package it is in: its
+/// `advisories`, keyed by the registry's own number, each naming its
+/// GitHub advisory id and its package (`module_name`).
+fn pnpm_advisories(report: &Value) -> Result<BTreeSet<(String, String)>> {
+    if let Some(error) = report.get("error") {
+        bail!("pnpm audit failed: {error}");
+    }
+    let advisories = report.get("advisories").and_then(Value::as_object).with_context(|| format!("pnpm audit's report has no advisories map: {report:.200}"))?;
+    let mut found = BTreeSet::new();
+    for (key, advisory) in advisories {
+        let package = advisory.get("module_name").and_then(Value::as_str).with_context(|| format!("advisory {key} names no package"))?;
+        let id = advisory.get("github_advisory_id").and_then(Value::as_str).filter(|id| id.starts_with("GHSA-")).with_context(|| format!("advisory {key} on {package} names no GHSA id"))?;
+        found.insert((id.to_string(), package.to_string()));
     }
     Ok(found)
 }
@@ -238,13 +295,15 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).lines().map(dir).collect()
     }
 
-    /// Goal: no lock goes unscanned. Valid: each Cargo.lock and
-    /// package-lock.json git tracks is in its list. Invalid: a new
-    /// workspace or package whose lock nothing audits, or a listed one gone.
+    /// Goal: no lock goes unscanned. Valid: each Cargo.lock,
+    /// package-lock.json and pnpm-lock.yaml git tracks is in its list.
+    /// Invalid: a new workspace or package whose lock nothing audits, or a
+    /// listed one gone.
     #[test]
     fn every_tracked_lock_is_audited() {
         assert_eq!(tracked("Cargo.lock"), RUST_WORKSPACES.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>());
         assert_eq!(tracked("package-lock.json"), NPM_LOCKS.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>());
+        assert_eq!(tracked("pnpm-lock.yaml"), PNPM_LOCKS.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>());
     }
 
     /// Each workspace's deny.toml exists, checks advisories, and fails on
@@ -293,6 +352,7 @@ mod tests {
     fn npm_audit_includes_dev_dependencies() {
         assert!(NPM_AUDIT_ARGS.contains(&"--include=dev"), "{NPM_AUDIT_ARGS:?}");
         assert!(NPM_AUDIT_ARGS.contains(&"--package-lock-only"), "{NPM_AUDIT_ARGS:?}");
+        assert!(!PNPM_AUDIT_ARGS.iter().any(|a| ["--prod", "-P", "--production"].contains(a)), "{PNPM_AUDIT_ARGS:?}");
     }
 
     /// CI installs the cargo-deny release the run requires.
@@ -309,7 +369,7 @@ mod tests {
     fn npm_ignores_are_well_formed() {
         let mut seen = BTreeSet::new();
         for i in NPM_IGNORED {
-            assert!(NPM_LOCKS.contains(&i.lock), "{}: no lock {}", i.id, i.lock);
+            assert!(NPM_LOCKS.contains(&i.lock) || PNPM_LOCKS.contains(&i.lock), "{}: no lock {}", i.id, i.lock);
             assert!(i.id.starts_with("GHSA-") && i.id.len() == 19, "not a GHSA id: {}", i.id);
             assert!(!i.reason.trim().is_empty(), "{} has no reason", i.id);
             assert!(seen.insert((i.lock, i.id)), "{} is listed twice for {}", i.id, i.lock);
@@ -345,6 +405,23 @@ mod tests {
         assert!(advisories(&json!({ "auditReportVersion": 1, "advisories": {} })).is_err());
         let odd = report(json!({ "x": { "via": [{ "url": "https://example.com/advisory/1" }] } }));
         assert!(advisories(&odd).is_err());
+    }
+
+    /// pnpm's report (npm's older form): each advisory's GHSA id and package.
+    /// Invalid: pnpm's own failure, a report with no advisories map, an
+    /// advisory with no GHSA id. Each is an error, never a clean lock.
+    #[test]
+    fn reads_advisories_from_pnpm_s_report() {
+        let r = json!({ "advisories": {
+            "1243078": { "module_name": "undici", "github_advisory_id": "GHSA-aaaa-bbbb-cccc", "url": "https://github.com/advisories/GHSA-aaaa-bbbb-cccc" },
+            "1243066": { "module_name": "zod", "github_advisory_id": "GHSA-dddd-eeee-ffff" }
+        }, "metadata": {} });
+        let want: BTreeSet<(String, String)> = [("GHSA-aaaa-bbbb-cccc", "undici"), ("GHSA-dddd-eeee-ffff", "zod")].map(|(a, b)| (a.into(), b.into())).into();
+        assert_eq!(pnpm_advisories(&r).unwrap(), want);
+        assert!(pnpm_advisories(&json!({ "advisories": {}, "metadata": {} })).unwrap().is_empty(), "a clean lock");
+        assert!(pnpm_advisories(&json!({ "error": { "code": "ERR_PNPM_AUDIT_BAD_RESPONSE" } })).is_err());
+        assert!(pnpm_advisories(&json!({ "auditReportVersion": 2, "vulnerabilities": {} })).is_err());
+        assert!(pnpm_advisories(&json!({ "advisories": { "1": { "module_name": "x", "github_advisory_id": "CVE-2026-1" } } })).is_err());
     }
 
     /// Valid: everything found is ignored for this lock. Invalid: a new

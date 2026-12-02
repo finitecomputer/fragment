@@ -58,6 +58,12 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+# pnpm's store (crates/devstack/src/pnpm.rs) inside target/cache, so the
+# JavaScript caches' entry (`js-cache-…`, below) carries the packages
+# node_modules is installed from
+env:
+  PNPM_CONFIG_STORE_DIR: ${{ github.workspace }}/target/cache/pnpm-store
+
 jobs:
   # A push to master or production: whether a run of this workflow (by its
   # id, not its name) already proved what it holds. A job can only need
@@ -146,19 +152,19 @@ jobs:
             cell/target
           cache-bin: false
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
-      # the pinned Node `node --check` runs on, unpacked, and the npm cache
-      # its `npm ci` installs node_modules from, which the build of the
-      # platform's files runs for esbuild (crates/templates/bundle.rs,
-      # docs/pinned-node.md): the e2e's keys, which `e2e-build` saves from
-      # master
+      # the pinned Node `node --check` runs on and the pinned pnpm,
+      # unpacked, and pnpm's store it installs node_modules from, which the
+      # build of the platform's files does for esbuild
+      # (crates/templates/bundle.rs, docs/pinned-node.md): the e2e's keys,
+      # which `e2e-build` saves from master
       - uses: actions/cache/restore@v4
         with:
           path: target/tools
-          key: node-${{ runner.os }}-${{ hashFiles('crates/devstack/src/node_release.rs') }}
+          key: node-${{ runner.os }}-${{ hashFiles('crates/devstack/src/node_release.rs', 'crates/devstack/src/pnpm_release.rs') }}
       - uses: actions/cache/restore@v4
         with:
           path: target/cache
-          key: js-cache-${{ runner.os }}-${{ hashFiles('crates/devstack/src/node_release.rs', 'package-lock.json') }}
+          key: js-cache-${{ runner.os }}-${{ hashFiles('crates/devstack/src/node_release.rs', 'crates/devstack/src/pnpm_release.rs', 'pnpm-lock.yaml') }}
       # the schema lock master holds, which this tree's keeps step for
       # step (xtask/src/schema_lock.rs): a pull request's base, or what a
       # push moved on from
@@ -256,17 +262,17 @@ jobs:
           name: e2e-build
           path: ${{ runner.temp }}
       - run: tar --zstd -xf "$RUNNER_TEMP/e2e-build.tar.zst"
-      # the pinned Node and the JavaScript caches, as the build restored
+      # the pinned Node and pnpm and the JavaScript caches, as the build restored
       # them (.github/actions/e2e-build says what each holds)
       - uses: actions/cache/restore@v4
         with:
           path: target/tools
-          key: node-${{ runner.os }}-${{ hashFiles('crates/devstack/src/node_release.rs') }}
+          key: node-${{ runner.os }}-${{ hashFiles('crates/devstack/src/node_release.rs', 'crates/devstack/src/pnpm_release.rs') }}
       - id: js
         uses: actions/cache/restore@v4
         with:
           path: target/cache
-          key: js-cache-${{ runner.os }}-${{ hashFiles('crates/devstack/src/node_release.rs', 'package-lock.json') }}
+          key: js-cache-${{ runner.os }}-${{ hashFiles('crates/devstack/src/node_release.rs', 'crates/devstack/src/pnpm_release.rs', 'pnpm-lock.yaml') }}
       # the builder the computer images build in, and the Actions runtime
       # its cache needs, handed to the images' step alone, as the build's
       # are (.github/actions/e2e-build says why each)
@@ -409,7 +415,7 @@ jobs:
       - uses: actions/cache/restore@v4
         with:
           path: target/tools
-          key: node-${{ runner.os }}-${{ hashFiles('crates/devstack/src/node_release.rs') }}
+          key: node-${{ runner.os }}-${{ hashFiles('crates/devstack/src/node_release.rs', 'crates/devstack/src/pnpm_release.rs') }}
       - run: command -v skopeo > /dev/null || { sudo apt-get update -q && sudo apt-get install -y -q skopeo; }
       - id: probe
         run: |
@@ -569,7 +575,7 @@ jobs:
       - uses: actions/cache/restore@v4
         with:
           path: target/tools
-          key: node-${{ runner.os }}-${{ hashFiles('crates/devstack/src/node_release.rs') }}
+          key: node-${{ runner.os }}-${{ hashFiles('crates/devstack/src/node_release.rs', 'crates/devstack/src/pnpm_release.rs') }}
       - run: worker-build --version | grep -qF "$WORKER_BUILD_VERSION" || cargo install worker-build --version "$WORKER_BUILD_VERSION" --locked
       # the two files the config reads by path, at the paths a CI config
       # names (deploy/example.jsonc): the token, its DNS token too, and the

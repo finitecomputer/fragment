@@ -1,6 +1,6 @@
 {
   "private": true,
-  "description": "The JavaScript the platform needs from npm: wrangler (dev, deploy), the Sandbox SDK's helpers the cell's shim bundles, and esbuild, which bundles the shell's and the blessed chat's pages (crates/templates/build.rs). Exact pins; npm ci.",
+  "description": "The JavaScript the platform needs from npm: wrangler (dev, deploy), the Sandbox SDK's helpers the cell's shim bundles, and esbuild, which bundles the shell's and the blessed chat's pages (crates/templates/build.rs). Exact pins, locked in pnpm-lock.yaml and installed by the pinned pnpm (docs/pinned-node.md).",
   "devDependencies": {
     "esbuild": "0.28.1",
     "wrangler": "4.145.0"
