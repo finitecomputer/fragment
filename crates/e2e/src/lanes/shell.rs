@@ -4907,6 +4907,16 @@ fn access_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &s
         installs_connected == json!([]) && installs == json!([[provider, true, page_at, "_blank", "noopener"]]),
         json!({ "connected": installs_connected, "notConnected": installs }),
     );
+    // its sheet, the install page beside its connects, at 1280 and 390 px
+    sheet_of(b, page, &row)?;
+    let _ = b.screenshot(page, &s.scratch.join("shell-ui/desktop-connection-install.png"));
+    close_sheets(b, page)?;
+    b.viewport(page, 390, 844, true)?;
+    b.eval(page, &format!("(document.querySelector('{row}').scrollIntoView(), true)"))?;
+    sheet_of(b, page, &row)?;
+    let _ = b.screenshot(page, &s.scratch.join("shell-ui/phone-390-connection-install.png"));
+    close_sheets(b, page)?;
+    b.viewport(page, 1280, 800, false)?;
     Ok(())
 }
 
