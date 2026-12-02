@@ -254,25 +254,29 @@ owner, with their grants and keys, as if they had asked, and who said
 the words stays in the chat's own records. Sharing it there warns its
 owner once (`permit::asked_here`: the share sheet's card for it, the
 CLI's invite, the Slack door's setup). In an app, as above.
-A computer's own word on its turns (`/api/computer/turns`) opens nothing;
-a turn it told before the release that brought this one still holds, until
-its bridge ends it or a new bridge life starts.
+A computer tells nothing of its turns: no route takes its word on them.
 
-**Every call that is not its presence is held** to those turns. The
-egress signs the agent's presence in its chats as it came
-(`mandate::presence`, one list: its own fragment; `__live`, `__people`;
-its fragment list; a fragment's status, members, channels and
-subscriptions, read; a channel's pages, newest and posts, drafts,
-blobs), never `for` anyone. A wake subscription never reaches it: the
-egress asks the fragment for it itself. Any other call, `for` its
-owner or as itself, carries the proof its open turns hold
-(`mandate::proof`): none open, or only its owner's, as it came (`for`
-its owner with their newest mandate in its place); one other person's,
-each proven, their newest mandate in place of `for` (refused, 400, where
-`for` is not honored); more than one other person's, or one unproven,
-the agent as itself in those turns' places alone, and 403 anywhere else.
-The invites waiting on its owner's email take `for` and no mandate:
-there its owner's own ask keeps `for`, and anyone else's is 403. A
+**Every call that is not its presence is held** to those turns, and its
+computer says only what a call is for: `for=<its owner>`, their work, or
+none, its own (anyone else in `for` is 403). The egress signs the agent's
+presence in its chats as it came, as itself (`mandate::presence`, one
+list: its own fragment; `__live`, `__people`; its fragment list; a
+fragment's status, members, channels and subscriptions, read; a channel's
+pages and newest; posts and drafts on `chat` and `work`, where it speaks;
+blobs), unless its computer names its owner there: then it is their work.
+A wake subscription never reaches it: the egress asks the fragment for it
+itself. Its open turns then say whose any other call may be
+(`mandate::signs`, the one rule, over `mandate::proof`). One other
+person's, each proven: their newest mandate in place of `for`, whatever
+its computer said (refused, 400, where `for` is not honored). More than
+one other person's, or one unproven: the agent as itself in those turns'
+places alone, and 403 anywhere else. None open, or only its owner's: its
+owner's work goes `for` its owner (by their newest mandate while their
+turn is open, so what it says there carries their ask on), and so does a
+call to a route that takes whom it acts for (`mandate::honors_for`),
+named or not; anything else as itself. The invites waiting on its
+owner's email take `for` and no mandate: there it goes `for` its owner
+while no one else's turn is open, and on anyone else's is 403. A
 fragment's site (`/f/…`) takes neither `for` nor a mandate (one is 400
 there): on someone else's ask the agent reaches one only in their turns'
 places, as itself, and 403 anywhere else. Since
@@ -2491,7 +2495,7 @@ authorization is browser-bound (docs/pipes-browser-binding.md).
 
 | method & path | who | body → answer |
 | --- | --- | --- |
-| `GET /api/connections` | a person | → `Providers {providers: [{provider, name, kind, state, hosts, env, price?, signIn?, models?, account?, granted?, missing?, access?, note?, scopeNames?, accounts?, accountsMax?, charged?}]}`, in catalog order. `scopeNames` is a connection's scopes for people, as its row names them (`{scope: name}`): settings shows a granted scope by its name there and no other, and a missing one it leaves out by its last path segment. `name` what people call it (xAI, Google Places: the one source of every client's words for it). `state`: a connection's `connected`, `needs_reauthorization` or `not_connected`; an operator key's `offered`; an own key's `set` or `not_set`. `price` an operator key's `{micros, per}` at list; `charged` what its calls are charged, `{micros, per}`, its price in the answering release's book with the book's margin (what settings shows); `signIn` an own key's `{manage}`; `models` an own key's provider's `[{id, name}]`; `account` a connection's display email (shown, never trusted); `granted` its scopes; `missing` what its access asks for beyond them ([partial grants](pipes-browser-binding.md#partial-grants)); `access` what its grant lets agents do, `read` or `write`, and `accesses` what a connection offers to pick, `[read, write]`, or `[write]` where its provider has no read-only scope (then no `access`: the account's own permissions are its limit) ([access](pipes-browser-binding.md#access)); `note` the row's note; for a row taking several accounts, `accounts: [{id, account?, state, granted?, missing?, access?, disconnecting?}]` oldest first and `accountsMax` ([several accounts](pipes-browser-binding.md#several-accounts)). Reading it tells their computer the states |
+| `GET /api/connections` | a person | → `Providers {providers: [{provider, name, kind, state, hosts, env, price?, signIn?, models?, account?, granted?, missing?, access?, accesses?, install?, note?, scopeNames?, accounts?, accountsMax?, charged?}]}`, in catalog order. `scopeNames` is a connection's scopes for people, as its row names them (`{scope: name}`): settings shows a granted scope by its name there and no other, and a missing one it leaves out by its last path segment. `name` what people call it (xAI, Google Places: the one source of every client's words for it). `state`: a connection's `connected`, `needs_reauthorization` or `not_connected`; an operator key's `offered`; an own key's `set` or `not_set`. `price` an operator key's `{micros, per}` at list; `charged` what its calls are charged, `{micros, per}`, its price in the answering release's book with the book's margin (what settings shows); `signIn` an own key's `{manage}`; `models` an own key's provider's `[{id, name}]`; `account` a connection's display email (shown, never trusted); `granted` its scopes; `missing` what its access asks for beyond them ([partial grants](pipes-browser-binding.md#partial-grants)); `access` what its grant lets agents do, `read` or `write`, and `accesses` what a connection offers to pick, `[read, write]`, or `[write]` where its provider has no read-only scope (then no `access`: the account's own permissions are its limit) ([access](pipes-browser-binding.md#access)); `install` the provider's page where an admin installs its app in their account before anyone there connects, with the client's id ([install first](pipes-browser-binding.md#install-first)); `note` the row's note; for a row taking several accounts, `accounts: [{id, account?, state, granted?, missing?, access?, disconnecting?}]` oldest first and `accountsMax` ([several accounts](pipes-browser-binding.md#several-accounts)). Reading it tells their computer the states |
 | `POST /api/connections/{provider}/authorize` | the shell's session (a signed key 403) | a connection's `{access: "read" \| "write"}`, the access the person picked of those its row offers (none, or `read` where it offers `write` alone, 400: never assumed), and beside it, on a row of several accounts, `{add: true}` (400 at `accounts_max`) or `{account: "<id>"}` (not theirs 404); an own key's `{}` → `{provider, url}` and a host-only state cookie. A connection's state, its session binding and S256 verifier are kept ten minutes; an own key's sign-in uses their Vault, `fragment_own_key` and PKCE. No `connection_oauth`: `not_connected`, no vendor call. Not offered 404; a provider with no sign-in 400 |
 | `GET /api/connections/{provider}/callback?code=&state=` | the browser that began it, on the platform host, with its state cookie and the **same live session** | → HTML with no credentials: the code exchanged once and the grant imported into the person's Pipes account with exactly the scopes it holds (an own key's sealed in their Vault); of several accounts, a grant of one already connected (its ID token's `sub`) reauthorizes it. A failure is 303 to `?refused=<word>`: `elsewhere`, `signed-out`, `declined`, `not-under-way`, `code-refused`, `no-scopes`, `one-account`, `account-limit`, `finishing`, `no-key`. Another host 404 |
 | `DELETE /api/connections/{provider}[?account=<id>]` | a person | → `{provider, account?, state, revoked}`: a connection disconnected (of several, the one named; none named with several 400; `account` on a row of one 400; an id not theirs 404). The account is fenced first, so no connect begun before lands after (while one is importing: 429, asked again); its grant revoked at the row's `revoke` endpoint (RFC 7009) when it names one, then deleted at Pipes; the computer told. `revoked`: the provider answered 200. Another kind 400 |

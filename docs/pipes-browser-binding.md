@@ -41,6 +41,22 @@ back to WorkOS's own authorize URL. The routes are docs/api.md's
   unverified email dropped, and shown to its person, never used for
   access.
 
+## Install first
+
+Some providers authorize no one in an account their app is not
+installed in, and their authorization cannot install it. monday.com is
+one: for an app in no marketplace, shared by its install link, its
+`force_install_if_needed` screen offered no install (preview,
+2026-12-02), and its staff say install and authorization are two
+steps whose install link takes no return address. Such a row names
+its install page (`connection_oauth.install`; monday's
+`https://auth.monday.com/oauth2/authorize?response_type=install`), to
+which the platform adds the client's id (`connection_signin::install_url`).
+Settings links to it beside Connect, in a window of its own: an admin
+installs the app there once, and anyone in that account then connects
+in one press. Nothing comes back from it, so it starts no attempt and
+binds nothing.
+
 ## Pipes' own binding
 
 WorkOS Pipes binds an authorization to its session too, when asked

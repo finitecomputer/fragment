@@ -3,7 +3,9 @@
 Self-hosting runs master's cell on other implementations of the interfaces
 it is written against. It lands on master seam by seam: each is switched
 on by configuration, and master's Cloudflare path is unchanged. Where this
-disagrees with `docs/cloudflare-v1.md`, that doc wins.
+disagrees with `docs/cloudflare-v1.md`, that doc wins. An operator setting
+up a box starts at [self-host/README.md](self-host/README.md); this is the
+engineering reference behind it.
 
 ## The rule: one cell, interfaces, placement as configuration
 
