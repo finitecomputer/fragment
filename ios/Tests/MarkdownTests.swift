@@ -45,4 +45,35 @@ struct MarkdownTests {
         let blocks = MarkdownBlock.parse("| a | b |\n|---|---|\n" + rows)
         #expect(blocks.count == 1 && blocks[0].kind == .paragraph)
     }
+    /// A table as wide as one can be, one with Markdown in its cells, and
+    /// malformed ones: each read without a word lost, past what the web
+    /// leaves out too (a row's cells past its header's columns).
+    @Test func wideMarkedAndMalformedTablesKeepTheirWords() {
+        // 64 columns is a table; 65 is its text, whole
+        let wide = (1...64).map { "c\($0)" }
+        let row = "| " + wide.joined(separator: " | ") + " |"
+        guard case .table(let table) = MarkdownBlock.parse(row + "\n|" + String(repeating: "---|", count: 64) + "\n" + row).first?.kind else {
+            Issue.record("no wide table"); return
+        }
+        #expect(table.header == wide && table.rows == [wide])
+        let wider = "| " + (1...65).map { "c\($0)" }.joined(separator: " | ") + " |\n|" + String(repeating: "---|", count: 65)
+        #expect(MarkdownBlock.parse(wider).map(\.text) == [wider])
+        // Markdown in cells is the cell's text, for its own spans to draw
+        let marked = MarkdownBlock.parse("| **Bold** | `a|b` | [link](https://example.com) |\n|:-:|---|--:|\n| *it* \\| ok | ~~gone~~ | 3 |")
+        guard case .table(let cells) = marked.first?.kind else { Issue.record("no marked table"); return }
+        #expect(cells.header == ["**Bold**", "`a|b`", "[link](https://example.com)"])
+        #expect(cells.align == [.center, .leading, .trailing])
+        #expect(cells.rows == [["*it* | ok", "~~gone~~", "3"]])
+        // malformed: short and long rows; a separator of another count, or a
+        // code span left open, keep their text; a blank line ends a table
+        guard case .table(let ragged) = MarkdownBlock.parse("| a | b |\n|---|---|\n| 1 |\n| 1 | 2 | 3 |").first?.kind else {
+            Issue.record("no ragged table"); return
+        }
+        #expect(ragged.rows == [["1", ""], ["1", "2"]])
+        for text in ["| a | b | c |\n|---|---|\n| 1 | 2 | 3 |", "| `open | b |\n|---|---|\n| 1 | 2 |", "|\n|:|\n||"] {
+            #expect(MarkdownBlock.parse(text).map(\.text) == [text], "\(text)")
+        }
+        let ended = MarkdownBlock.parse("| a |\n|---|\n| 1 |\n\n| 2 |")
+        #expect(ended.count == 2 && ended[1].kind == .paragraph && ended[1].text == "| 2 |")
+    }
 }
