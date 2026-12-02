@@ -300,36 +300,53 @@ fn disk_checks(s: &mut Suite, api: &Api) -> Result<()> {
     wiped(s, api, &owner, &id)
 }
 
-/// How many fresh disks `pages_refused` runs its sleep on: one, or
-/// `FRAGMENT_E2E_PAGES_RUNS` (at most `PAGES_RUNS_MAX`), its proof that the
-/// check holds run after run (FIN-934: ten in a row).
+/// How many times `pages_refused` runs: once, or `FRAGMENT_E2E_PAGES_RUNS`
+/// (at most `PAGES_RUNS_MAX`), its proof that the check holds run after run
+/// (FIN-934: ten in a row).
 const PAGES_RUNS_MAX: usize = 20;
+/// Fresh disks one run tries, at most, for a sleep whose final checkpoint
+/// loads the deleted file's pages (`pages_refused`).
+const PAGES_TRIES: usize = 3;
 
 /// A sleep whose storage refuses only the map pages its final checkpoint
-/// loads (DISK_CHECKS[15]), on a disk of its own each run: on the lane's
-/// shared disk, the lives before it could leave the deleted file's pages
-/// loaded (ext4 putting another check's small file in them, by which CPU
-/// wrote it), and its sleep then loaded none and tested nothing (FIN-934:
-/// one run in five).
+/// loads (DISK_CHECKS[15]). Its premise, that the life deleting a file never
+/// loaded that file's map pages, is ext4's to keep or not: a punch at a
+/// file's unaligned end, or a block of its metadata, loads a page in that
+/// life, and then its sleep loads none, ending in seconds and testing
+/// nothing (FIN-934: one run in five on the lane's shared disk, one in ten
+/// on a disk of its own). So each run asserts its premise: on a fresh disk
+/// each try, up to `PAGES_TRIES`, until a stop holds the refusal; every
+/// try's sleep, held or not, is clean, and its write read back.
 fn pages_refused(s: &mut Suite, api: &Api) -> Result<()> {
     let runs = std::env::var("FRAGMENT_E2E_PAGES_RUNS").ok().and_then(|n| n.parse::<usize>().ok()).filter(|n| (1..=PAGES_RUNS_MAX).contains(n)).unwrap_or(1);
     let (mut failed, mut last) = (vec![], Value::Null);
     for n in 1..=runs {
-        let (ok, facts) = pages_refused_once(s, api)?;
+        let mut tries = vec![];
+        let held = loop {
+            let (sound, facts) = pages_refused_once(s, api)?;
+            let held = sound && facts["tookMs"].as_u64().is_some_and(|ms| ms >= PAGES_REFUSE_MS);
+            tries.push(facts);
+            // an unsound sleep fails at once; one whose stop loaded no page
+            // tries a fresh disk
+            if held || !sound || tries.len() == PAGES_TRIES {
+                break held;
+            }
+        };
         if runs > 1 {
-            println!("      (refused pages, run {n} of {runs}: {}, {} ms)", if ok { "held" } else { "FAILED" }, facts["tookMs"]);
+            println!("      (refused pages, run {n} of {runs}: {} after {} {})", if held { "held" } else { "FAILED" }, tries.len(), if tries.len() == 1 { "try" } else { "tries" });
         }
-        if !ok {
-            failed.push(facts.clone());
+        last = json!({ "tries": tries });
+        if !held {
+            failed.push(last.clone());
         }
-        last = facts;
     }
     s.ok(DISK_CHECKS[15], failed.is_empty(), json!({ "runs": runs, "failed": failed, "last": last }));
     Ok(())
 }
 
-/// One run of `pages_refused`, on a new person's computer: whether it held,
-/// and what it saw.
+/// One try of `pages_refused`, on a new person's computer: whether its
+/// sleep was sound (clean, its head clean, its write read back), and what it
+/// saw (`tookMs`: whether its stop held the refusal).
 fn pages_refused_once(s: &mut Suite, api: &Api) -> Result<(bool, Value)> {
     let local = !s.hosted();
     let owner = api.person()?;
@@ -377,7 +394,7 @@ fn pages_refused_once(s: &mut Suite, api: &Api) -> Result<(bool, Value)> {
     let read = talk.said(s, "read disk/pages.txt")?;
     let last_sleep = lines(s).1.into_iter().rev().find(|l| l["sleep"]["generation"] == life).map(|l| l["sleep"].clone());
     let (slept_again, _) = put_to_sleep(s, api, &owner, &id);
-    let ok = filled.iter().all(|f| f.starts_with("filled")) && filled_slept && between == "wrote disk/between.txt" && between_slept && wrote == "wrote disk/pages.txt" && deleted == 200 && armed.status == 200 && armed.body["pages"] == true && slept && took_ms >= PAGES_REFUSE_MS && clean && first_line(&read) == "read disk/pages.txt: asked again" && (!local || last_sleep.as_ref().is_some_and(|l| l["clean"] == true && l["exited"] == true)) && slept_again;
+    let ok = filled.iter().all(|f| f.starts_with("filled")) && filled_slept && between == "wrote disk/between.txt" && between_slept && wrote == "wrote disk/pages.txt" && deleted == 200 && armed.status == 200 && armed.body["pages"] == true && slept && clean && first_line(&read) == "read disk/pages.txt: asked again" && (!local || last_sleep.as_ref().is_some_and(|l| l["clean"] == true && l["exited"] == true)) && slept_again;
     Ok((ok, json!({ "computer": id, "filled": filled, "deleted": deleted, "armed": armed.body, "slept": slept, "tookMs": took_ms, "head": after["head"], "read": read, "sleepLine": last_sleep, "sleptAgain": slept_again })))
 }
 
