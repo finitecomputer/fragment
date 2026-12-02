@@ -704,10 +704,39 @@ pub(super) fn stored_checks(s: &mut Suite, api: &Api, owner_id: &str, id: &str, 
         first && owed.status == 200 && kept && storage && owed_refs.first().is_some_and(|r| r.starts_with(&prefix)),
         &owed,
     );
+    // a disk's writes since its first count, from the same listing (FIN-783):
+    // their bytes and their puts owed too, no more than it keeps
+    let written = owed.body["written"].clone();
+    let written_rows = written["owed"].as_array().cloned().unwrap_or_default();
+    let units_of = |key: &str| written_rows.iter().find(|r| r["usage"]["key"] == key).and_then(|r| r["usage"]["units"].as_u64());
+    let (wrote, puts) = (units_of(fragment_core::price::DISK_WRITE_BYTES), units_of(fragment_core::price::DISK_WRITE_PUTS));
+    let written_refs = refs(&written["owed"]);
+    let written_before = (entries(api, owner_id, &format!("written:{id}:")).len(), entries(api, owner_id, &format!("puts:{id}:")).len());
+    if on_disk {
+        s.ok(
+            "a day on, its disk's writes since its first count are owed too, from the same listing: their bytes (no more than it keeps) and their puts",
+            wrote.is_some_and(|b| b > 0 && b <= disk) && puts.is_some_and(|p| p > 0) && written_refs.len() == 2 && written_refs.iter().all(|r| r.starts_with(&format!("written:{id}:")) || r.starts_with(&format!("puts:{id}:"))),
+            &written,
+        );
+    } else {
+        s.ok("with no disk, nothing of disk writes is counted", written.is_null(), &written);
+    }
     arm()?;
-    let sent = s.eventually(ALARM, || state()["owed"].is_null());
+    let sent = s.eventually(ALARM, || state()["owed"].is_null() && state()["written"]["owed"].is_null());
     let charged = entries(api, owner_id, &prefix);
     s.ok("its alarm sends the rows owed: each once in its owner's ledger, charged as storage", sent && once(&charged, &owed_refs, before), json!({ "owed": owed_refs, "charged": charged }));
+    if on_disk {
+        // each once, at the book's price with its margin: egress for the bytes, R2's puts for the objects
+        let book = fragment_core::price::PriceBook::defaults();
+        let price = |key: &str, units: u64| book.price(&fragment_core::price::Usage::Key { key: key.into(), units }).map(|p| p.charge).ok();
+        let (bytes_rows, puts_rows) = (entries(api, owner_id, &format!("written:{id}:")), entries(api, owner_id, &format!("puts:{id}:")));
+        let charged_once = |rows: &[Value], before: usize, want: Option<i64>| rows.len() == before + 1 && rows.last().is_some_and(|e| e["entry"]["charge"].as_i64() == want && want.is_some_and(|w| w > 0));
+        s.ok(
+            "its alarm sends its disk writes' rows too: each once in its owner's ledger, at egress's price for the bytes and R2's puts' for the objects, with the margin",
+            sent && charged_once(&bytes_rows, written_before.0, wrote.and_then(|b| price(fragment_core::price::DISK_WRITE_BYTES, b))) && charged_once(&puts_rows, written_before.1, puts.and_then(|p| price(fragment_core::price::DISK_WRITE_PUTS, p))),
+            json!({ "bytes": bytes_rows, "puts": puts_rows, "wrote": wrote, "objects": puts }),
+        );
+    }
     let (at, before) = (state()["atMs"].as_i64().unwrap_or(i64::MAX), charged.len());
     // a day on again: asked again only while its alarm's turn still holds
     // (a disk's cleaner's pass after the send), which leaves its last count

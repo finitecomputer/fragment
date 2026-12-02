@@ -115,10 +115,15 @@ pub fn kept(head: &Head, back: Option<&Head>, names: &[&str]) -> Result<Vec<Kept
 /// What a pass deletes: of `objects` (each its name under the disk's prefix
 /// and its age by R2's record, ms), those none of the `kept` checkpoints
 /// (as read and checked) needs, by FPAC's rule from the oldest of the two
-/// heads' lives on; at most `DELETES_MAX`, in the listing's order.
-pub fn plan(head: &Head, back: Option<&Head>, kept: &[Checkpoint], objects: &[(String, i64)], age_ms_min: i64) -> Vec<String> {
+/// heads' lives on, and from the first life whose writes may not all be
+/// charged yet (`charged`: every life up to it charged whole,
+/// `written::Written::settled`; none, a disk never counted, charges
+/// nothing it holds): an object is charged before it may go; at most
+/// `DELETES_MAX`, in the listing's order.
+pub fn plan(head: &Head, back: Option<&Head>, charged: Option<u64>, kept: &[Checkpoint], objects: &[(String, i64)], age_ms_min: i64) -> Vec<String> {
     assert!(!kept.is_empty(), "a pass plans from the checkpoints it kept");
-    let floor = back.map_or(head.epoch, |b| b.epoch.min(head.epoch));
+    let heads = back.map_or(head.epoch, |b| b.epoch.min(head.epoch));
+    let floor = charged.map_or(heads, |c| heads.min(c.saturating_add(1)));
     let aged: Vec<(String, u64)> = objects.iter().map(|(n, age)| (n.clone(), u64::try_from(*age).unwrap_or(0))).collect();
     let mut deletes = fpac_format::plan_deletes(kept, floor, &aged, u64::try_from(age_ms_min).unwrap_or(u64::MAX));
     deletes.truncate(DELETES_MAX);
@@ -246,14 +251,22 @@ mod tests {
         .iter()
         .map(|(n, a)| (n.to_string(), *a))
         .collect();
-        let mut planned = plan(&h, Some(&b), &read, &objects, DAY);
+        let mut planned = plan(&h, Some(&b), None, &read, &objects, DAY);
         planned.sort();
         assert_eq!(planned, vec!["e4/c1", "e4/s3"]);
         // without back, its life goes too: what back is kept for
-        let without = plan(&h, None, &read[..3], &objects, DAY);
+        let without = plan(&h, None, None, &read[..3], &objects, DAY);
         assert!(without.contains(&"e5/c1".to_string()) && without.contains(&"e4/s2".to_string()), "{without:?}");
+        // a life whose writes are not all charged yet keeps all it holds,
+        // however old, until its count settles it (the coordinator, 12-02:
+        // a late write survives a pass until it is charged)
+        let unsettled = plan(&h, Some(&b), Some(3), &read, &objects, DAY);
+        assert_eq!(unsettled, Vec::<String>::new(), "life 4 not settled: kept whole");
+        let mut settled = plan(&h, Some(&b), Some(4), &read, &objects, DAY);
+        settled.sort();
+        assert_eq!(settled, vec!["e4/c1", "e4/s3"], "settled: as before");
         // bounded
         let many: Vec<(String, i64)> = (1..=DELETES_MAX as u64 + 5).map(|s| (format!("e3/s{s}"), DAY)).collect();
-        assert_eq!(plan(&h, Some(&b), &read, &many, DAY).len(), DELETES_MAX);
+        assert_eq!(plan(&h, Some(&b), None, &read, &many, DAY).len(), DELETES_MAX);
     }
 }

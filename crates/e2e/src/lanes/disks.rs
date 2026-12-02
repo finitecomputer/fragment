@@ -224,6 +224,9 @@ fn disk_checks(s: &mut Suite, api: &Api) -> Result<()> {
     let (slept, _) = put_to_sleep(s, api, &owner, &id);
     let heads = row();
     let aged = lever_with(api, &id, json!({ "op": "clean-age", "ms": 0 }))?;
+    // its writes counted first, settled at once on this fleet (as a day
+    // later): the cleaner deletes nothing whose writes are not charged yet
+    let charged = lever_with(api, &id, json!({ "op": "stored", "ms": fragment_core::computer::STORED_EVERY_MS, "on": false }))?;
     let first = lever(api, &id, "clean")?.body;
     let again = lever(api, &id, "clean")?.body;
     lever(api, &id, "clean-age")?;
@@ -252,7 +255,7 @@ fn disk_checks(s: &mut Suite, api: &Api) -> Result<()> {
     };
     s.ok(
         CLEAN_CHECK,
-        slept && aged.status == 200 && done["skipped"].is_null() && passes && woke && reads.iter().all(|(ok, _)| *ok),
+        slept && aged.status == 200 && charged.status == 200 && charged.body["written"]["settled"].is_u64() && done["skipped"].is_null() && passes && woke && reads.iter().all(|(ok, _)| *ok),
         json!({ "heads": { "head": heads["head"], "back": heads["back"] }, "first": first, "again": again, "opened": opened, "reads": reads.iter().map(|(_, r)| r).collect::<Vec<_>>() }),
     );
 

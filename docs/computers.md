@@ -1693,10 +1693,11 @@ gates it.
 
 ## Billing
 
-Awake time, operator keys' calls, model calls, and what it keeps in the
-platform's bucket (its saves and its disk, counted daily) are metered to
-the computer's owner (docs/ledger.md, "Who pays" and "A computer's
-storage").
+Awake time, operator keys' calls, model calls, what it keeps in the
+platform's bucket (its saves and its disk, counted daily), and what its
+disk writes there (its bytes and its puts, from the same count) are
+metered to the computer's owner (docs/ledger.md, "Who pays", "A
+computer's storage" and "A computer's disk writes").
 Awake time is time the computer was shown up: from its start's `Ready`
 (or, for a start put to sleep before it, that sleep), in the intervals
 the DO hears, each alarm's at least every five minutes and each step of

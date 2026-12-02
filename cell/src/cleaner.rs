@@ -52,6 +52,13 @@ pub struct Clean {
     /// no count of the disk lists before then, and the pass deletes only
     /// well within it (`clean::may_delete`), whenever the DO stops waiting.
     pub until_ms: i64,
+    /// Every life up to it charged whole for its writes
+    /// (`written::Written::settled`; 0, a disk never counted): no object of
+    /// a later life goes yet, so each is charged before it may. None from a
+    /// cell before disk writes were charged (a rollback of the cell alone):
+    /// it plans, and deletes nothing (Codex on PR 4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub charged: Option<u64>,
 }
 
 /// What a pass found and did.
@@ -131,11 +138,14 @@ async fn pass(env: &Env, ask: &Clean) -> CellResult<Cleaned> {
         }
     }
     let aged: Vec<(String, i64)> = listed.iter().map(|o| (o.key[prefix.len()..].to_string(), now - o.uploaded_ms)).collect();
-    let planned = clean::plan(&head, back.as_ref(), &read, &aged, ask.age_ms_min);
+    let planned = clean::plan(&head, back.as_ref(), ask.charged, &read, &aged, ask.age_ms_min);
     let named: std::collections::HashSet<&str> = planned.iter().map(String::as_str).collect();
     done.planned = planned.len() as u64;
     done.planned_bytes = listed.iter().filter(|o| named.contains(&o.key[prefix.len()..])).map(|o| o.size).sum();
     if ask.delete && !planned.is_empty() {
+        if ask.charged.is_none() {
+            return Ok(Cleaned { skipped: Some("its cell charges no disk writes: nothing deleted".into()), ..done });
+        }
         if !clean::may_delete(js::now_ms(), ask.until_ms) {
             return Ok(Cleaned { skipped: Some("its turn was ending: nothing deleted".into()), ..done });
         }
