@@ -241,6 +241,11 @@ pub struct Config {
     /// `FRAGMENT_SWAP_UPSTREAM` (the e2e only): a swapped request goes here,
     /// its host in `x-fragment-upstream-host`, instead of to its host.
     pub swap_upstream: Option<String>,
+    /// `FRAGMENT_FLAGS` (the deploy config's `flags`; FIN-940): the
+    /// features this deployment runs that ship dark elsewhere, and whom
+    /// each is on for (`fragment_core::flags`). Every flag's check asks
+    /// `flags.on`. Unset: none on.
+    pub flags: fragment_core::flags::Flags,
 }
 
 fn var(env: &Env, name: &str) -> Option<String> {
@@ -468,6 +473,8 @@ impl Config {
             deploy_id: deploy_id(env),
             cli_version: var(env, "FRAGMENT_CLI_VERSION").filter(|v| fragment_core::release::cli_version(v).is_some()),
             deployed_at: deployed_at(env),
+            // deploy checked it: one this release can't read is a broken deploy
+            flags: var(env, "FRAGMENT_FLAGS").map_or_else(fragment_core::flags::Flags::none, |v| fragment_core::flags::Flags::parse(&v).unwrap_or_else(|e| panic!("FRAGMENT_FLAGS: {e}"))),
             book: configured_book(&providers, &models, var(env, "FRAGMENT_PRICE_BOOK_VERSION").map(|v| v.parse().unwrap_or_else(|_| panic!("FRAGMENT_PRICE_BOOK_VERSION is a whole number"))).unwrap_or(1)),
             providers,
             models,

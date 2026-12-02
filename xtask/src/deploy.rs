@@ -158,6 +158,14 @@ struct Deployment {
     /// it): a ledger takes a key's price added or changed at its next call,
     /// whatever the version (#451).
     price_book_version: Option<u32>,
+    /// The features this deployment runs that ship dark elsewhere
+    /// (`FRAGMENT_FLAGS`; FIN-940, `fragment_core::flags`): an object of flag
+    /// names, each `true` (on for everyone), `false`, or `{"people": [npub…],
+    /// "orgs": [id…]}` (on for those alone). A name this release doesn't
+    /// know is refused, so a flag removed with its feature leaves no entry
+    /// behind. Unnamed: off.
+    #[serde(default)]
+    flags: Option<Value>,
     /// A branch deployment's test levers (`FRAGMENT_TEST_SECRET`, docs/secrets.md):
     /// the file of a secret of 32 bytes or more, with which the hosted e2e
     /// signs its people in and pulls its levers there. Only a `--branch`
@@ -1770,6 +1778,11 @@ fn config_vars(d: &Deployment) -> Result<serde_json::Map<String, Value>> {
     if let Some(c) = &d.connectors {
         v.insert("FRAGMENT_CONNECTORS".into(), json!(serde_json::to_string(c)?));
     }
+    if let Some(f) = &d.flags {
+        let text = f.to_string();
+        fragment_core::flags::Flags::parse(&text).map_err(|e| anyhow::anyhow!("flags: {e}"))?;
+        v.insert("FRAGMENT_FLAGS".into(), Value::String(text));
+    }
     vars_fit(&v)?;
     Ok(v)
 }
@@ -2150,6 +2163,7 @@ mod tests {
             connectors: None,
             providers: vec![],
             price_book_version: None,
+            flags: None,
             test_secret_file: None,
         }
     }
@@ -2978,6 +2992,16 @@ mod tests {
         assert_eq!(images["next"]["build_context"], json!(devstack::repo_root().join(".")));
         assert_eq!(cell["vars"]["FRAGMENT_COMPUTER_IMAGE"], "hermes", "new computers start on stable");
         assert!(cell["vars"].get("FRAGMENT_COMPUTER_DISKS").is_none(), "no disks unless named");
+        assert!(cell["vars"].get("FRAGMENT_FLAGS").is_none(), "no flags unless named");
+        // a flag named is the cell's as written; one this release doesn't
+        // know (left behind after its removal) is refused before a deploy
+        let mut flagged = v.clone();
+        flagged["flags"] = json!({ "computer_per_agent": true });
+        let d_flagged = load(&config_file("flags-on", &flagged)).unwrap();
+        let cell_flagged = worker_config(&d_flagged, &names(&d_flagged, Some("preview")).unwrap(), "0f0e0d0c", &test_release(), &devstack::repo_root()).unwrap();
+        assert_eq!(cell_flagged["vars"]["FRAGMENT_FLAGS"], r#"{"computer_per_agent":true}"#);
+        flagged["flags"] = json!({ "computer_per_agnet": true });
+        assert!(load(&config_file("flags-unknown", &flagged)).err().is_some_and(|e| format!("{e:#}").contains("flags: no flag \"computer_per_agnet\"")));
         // new computers of an image named go on disks; a name not among
         // its images is refused
         let mut on = v.clone();

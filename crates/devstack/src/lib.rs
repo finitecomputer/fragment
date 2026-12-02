@@ -583,6 +583,10 @@ pub struct Fleet {
     /// run's disk lane's node, on a runtime that gives a container FUSE
     /// and loop devices (krun's).
     pub computer_disks: Option<String>,
+    /// The features it runs that ship dark elsewhere (`FRAGMENT_FLAGS`,
+    /// `fragment_core::flags`: the deploy config's `flags` as JSON). None:
+    /// every flag off, as a deployment that names none.
+    pub flags: Option<String>,
     /// What a computer's swap offers: the provider catalog
     /// (`FRAGMENT_PROVIDERS`, `fragment_core::catalog`'s JSON: connections,
     /// operator keys and own keys, each with its hosts, placements,
@@ -819,6 +823,9 @@ impl Fleet {
         }
         if let Some(d) = &self.computer_disks {
             vars.push(("FRAGMENT_COMPUTER_DISKS", d.as_str()));
+        }
+        if let Some(f) = &self.flags {
+            vars.push(("FRAGMENT_FLAGS", f.as_str()));
         }
         let unsaved = self.computer_unsaved_max_ms.map(|ms| ms.to_string());
         if let Some(ms) = &unsaved {
