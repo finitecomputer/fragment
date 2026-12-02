@@ -159,8 +159,8 @@ pub(super) fn swap_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn 
     s.ok(SWAP_CHECKS[0], given.starts_with("credentials: ") && every_key, &given);
     s.ok(SWAP_CHECKS[1], !given.contains(SWAP_CONNECTION_ENV) && !given.contains(SWAP_OWN_ENV), &given);
     let seen_before = s.upstream.seen().len();
-    let said = say(s, 102, &format!("fetch http://{SWAP_CONNECTION_HOST}/drive/v3/files with ${SWAP_CONNECTION_ENV}"))?;
-    let made = say(s, 103, &format!("fetch http://{SWAP_CONNECTION_HOST}/drive/v3/files with {}", placeholder(s, w.id, w.agent, SWAP_CONNECTION)))?;
+    let said = say(s, 102, &format!("fetch https://{SWAP_CONNECTION_HOST}/drive/v3/files with ${SWAP_CONNECTION_ENV}"))?;
+    let made = say(s, 103, &format!("fetch https://{SWAP_CONNECTION_HOST}/drive/v3/files with {}", placeholder(s, w.id, w.agent, SWAP_CONNECTION)))?;
     s.ok(
         SWAP_CHECKS[2],
         said.contains("fetch failed: no credential") && made.starts_with("fetched 403") && made.contains("not_connected") && made.contains("connect google first") && s.upstream.seen().len() == seen_before,
@@ -185,7 +185,7 @@ pub(super) fn swap_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn 
     );
 
     // a header: the connection's bearer token
-    let said = say(s, 105, &format!("fetch http://{SWAP_CONNECTION_HOST}/drive/v3/files with ${SWAP_CONNECTION_ENV}"))?;
+    let said = say(s, 105, &format!("fetch https://{SWAP_CONNECTION_HOST}/drive/v3/files with ${SWAP_CONNECTION_ENV}"))?;
     let seen = s.upstream.seen().last().cloned().unwrap_or_default();
     let tokens = s.workos.tokens(SWAP_CONNECTION).split_off(minted_before);
     s.ok(
@@ -194,12 +194,12 @@ pub(super) fn swap_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn 
         json!({ "said": said, "seen": seen, "tokens": tokens }),
     );
     s.ok(SWAP_CHECKS[5], seen["agent"].is_null(), &seen);
-    let said = say(s, 106, &format!("fetch http://{SWAP_CONNECTION_HOST}/redirect with ${SWAP_CONNECTION_ENV}"))?;
+    let said = say(s, 106, &format!("fetch https://{SWAP_CONNECTION_HOST}/redirect with ${SWAP_CONNECTION_ENV}"))?;
     let asked = s.workos.tokens(SWAP_CONNECTION).len() == minted_before + 2;
     // its account needs authorizing again: the next request is refused, no token held
     s.workos.connect(&email, SWAP_CONNECTION, false);
     let seen_before = s.upstream.seen().len();
-    let stopped = say(s, 119, &format!("fetch http://{SWAP_CONNECTION_HOST}/drive/v3/files with {}", placeholder(s, w.id, w.agent, SWAP_CONNECTION)))?;
+    let stopped = say(s, 119, &format!("fetch https://{SWAP_CONNECTION_HOST}/drive/v3/files with {}", placeholder(s, w.id, w.agent, SWAP_CONNECTION)))?;
     s.workos.connect(&email, SWAP_CONNECTION, true);
     let again = api.signed(w.owner, "GET", "/api/connections", None)?;
     s.ok(
@@ -220,7 +220,7 @@ pub(super) fn swap_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn 
     s.workos.connect(&email, SWAP_CONNECTION, true);
     let (minted, seen_before) = (s.workos.tokens(SWAP_CONNECTION).len(), s.upstream.seen().len());
     let fenced = api.signed(w.owner, "GET", "/api/connections", None)?;
-    let refused = say(s, 120, &format!("fetch http://{SWAP_CONNECTION_HOST}/drive/v3/files with {}", placeholder(s, w.id, w.agent, SWAP_CONNECTION)))?;
+    let refused = say(s, 120, &format!("fetch https://{SWAP_CONNECTION_HOST}/drive/v3/files with {}", placeholder(s, w.id, w.agent, SWAP_CONNECTION)))?;
     s.ok(
         SWAP_CHECKS[27],
         off.status == 200
@@ -245,7 +245,7 @@ pub(super) fn swap_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn 
     let r = api.signed(w.owner, "GET", "/api/connections", None)?;
     let listed: Vec<String> = r.body["providers"].as_array().and_then(|l| l.iter().find(|x| x["provider"] == SEVERAL)).and_then(|x| x["accounts"].as_array()).map(|l| l.iter().filter_map(|a| a["id"].as_str().map(str::to_string)).collect()).unwrap_or_default();
     let work = listed.first().cloned().unwrap_or_default();
-    let fetch = |s: &Suite| format!("fetch http://{SEVERAL_HOST}/v1/me with {}", placeholder(s, w.id, w.agent, SEVERAL));
+    let fetch = |s: &Suite| format!("fetch https://{SEVERAL_HOST}/v1/me with {}", placeholder(s, w.id, w.agent, SEVERAL));
     let whose = |s: &Suite| s.workos.tokens(SEVERAL).last().and_then(|t| s.workos.token_account(t));
     let swapped = |s: &Suite| s.workos.tokens(SEVERAL).last().is_some_and(|t| s.upstream.seen().last().is_some_and(|seen| seen["host"] == SEVERAL_HOST && seen["auth"]["authorization"] == format!("Bearer {t}")));
     let said = say(s, 121, &fetch(s))?;
@@ -274,7 +274,7 @@ pub(super) fn swap_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn 
     // the owner's read tells the computer at once, as above
     let r = api.signed(w.owner, "GET", "/api/connections", None)?;
     anyhow::ensure!(state_of(&r, ORG_CONNECTION) == "connected", "the account host's connection connected: {r}");
-    let fetch = |s: &Suite, host: &str| format!("fetch http://{host}/services/data/v62.0/sobjects with {}", placeholder(s, w.id, w.agent, ORG_CONNECTION));
+    let fetch = |s: &Suite, host: &str| format!("fetch https://{host}/services/data/v62.0/sobjects with {}", placeholder(s, w.id, w.agent, ORG_CONNECTION));
     let swapped_at = |s: &Suite, host: &str| s.workos.tokens(ORG_CONNECTION).last().is_some_and(|t| s.upstream.seen().last().is_some_and(|seen| seen["host"] == host && seen["auth"]["authorization"] == format!("Bearer {t}")));
     let at_own = say(s, 164, &fetch(s, &own))?;
     let own_swapped = swapped_at(s, &own);
@@ -315,14 +315,14 @@ pub(super) fn swap_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn 
     anyhow::ensure!(gone.status == 200, "the account host's checks cleared: {gone}");
 
     // the operator's keys: a bearer token, a header of the provider's own, a query parameter
-    let said = say(s, 107, "fetch http://api.perplexity.ai/search with $PERPLEXITY_API_KEY")?;
+    let said = say(s, 107, "fetch https://api.perplexity.ai/search with $PERPLEXITY_API_KEY")?;
     let seen = s.upstream.seen().last().cloned().unwrap_or_default();
     s.ok(SWAP_CHECKS[7], said.starts_with("fetched 200") && seen["host"] == "api.perplexity.ai" && seen["auth"]["authorization"] == format!("Bearer {}", key_value("perplexity")), json!({ "said": said, "seen": seen }));
-    let said = say(s, 108, "fetch http://api.elevenlabs.io/v1/music with $ELEVENLABS_API_KEY in xi-api-key")?;
+    let said = say(s, 108, "fetch https://api.elevenlabs.io/v1/music with $ELEVENLABS_API_KEY in xi-api-key")?;
     let seen = s.upstream.seen().last().cloned().unwrap_or_default();
     s.ok(SWAP_CHECKS[8], said.starts_with("fetched 200") && seen["host"] == "api.elevenlabs.io" && seen["auth"]["xi-api-key"] == key_value("elevenlabs"), json!({ "said": said, "seen": seen }));
     // text to speech on the same key, its body as it came (FIN-443): charged below by its characters
-    let said = say(s, 124, &format!("fetch http://api.elevenlabs.io/v1/text-to-speech/e2e-voice with $ELEVENLABS_API_KEY in xi-api-key posting {SPOKEN}"))?;
+    let said = say(s, 124, &format!("fetch https://api.elevenlabs.io/v1/text-to-speech/e2e-voice with $ELEVENLABS_API_KEY in xi-api-key posting {SPOKEN}"))?;
     let spoken_seen = s.upstream.seen().last().cloned().unwrap_or_default();
     let spoken_sent = said.starts_with("fetched 200")
         && spoken_seen["host"] == "api.elevenlabs.io"
@@ -333,10 +333,10 @@ pub(super) fn swap_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn 
     // refused by its provider: answered (under 500), so counted, but nothing made
     let mut refused_said = vec![];
     for (n, code) in [(125, 400), (126, 429)] {
-        refused_said.push(say(s, n, &format!("fetch http://api.elevenlabs.io/v1/text-to-speech/e2e-voice?e2e_status={code} with $ELEVENLABS_API_KEY in xi-api-key posting {SPOKEN}"))?);
+        refused_said.push(say(s, n, &format!("fetch https://api.elevenlabs.io/v1/text-to-speech/e2e-voice?e2e_status={code} with $ELEVENLABS_API_KEY in xi-api-key posting {SPOKEN}"))?);
     }
     let refused_sent = refused_said.iter().zip(["fetched 400", "fetched 429"]).all(|(said, code)| said.starts_with(code));
-    let said = say(s, 109, "fetch http://places.googleapis.com/v1/places:searchText?fields=name with $GOOGLE_PLACES_API_KEY in query key")?;
+    let said = say(s, 109, "fetch https://places.googleapis.com/v1/places:searchText?fields=name with $GOOGLE_PLACES_API_KEY in query key")?;
     let seen = s.upstream.seen().last().cloned().unwrap_or_default();
     s.ok(
         SWAP_CHECKS[9],
@@ -344,11 +344,11 @@ pub(super) fn swap_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn 
         json!({ "said": said, "seen": seen }),
     );
     // a place's details (FIN-445): charged below nothing, its tier its field mask's
-    let said = say(s, 138, "fetch http://places.googleapis.com/v1/places/ChIJe2e?fields=rating with $GOOGLE_PLACES_API_KEY in query key")?;
+    let said = say(s, 138, "fetch https://places.googleapis.com/v1/places/ChIJe2e?fields=rating with $GOOGLE_PLACES_API_KEY in query key")?;
     let seen = s.upstream.seen().last().cloned().unwrap_or_default();
     let detail_sent = said.starts_with("fetched 200") && seen["host"] == "places.googleapis.com" && seen["path"] == "/v1/places/ChIJe2e";
     // its photo, answered as JSON (`skipHttpRedirect`; a redirect is charged nothing)
-    let said = say(s, 142, "fetch http://places.googleapis.com/v1/places/ChIJe2e/photos/AUe2e/media?maxWidthPx=400&skipHttpRedirect=true with $GOOGLE_PLACES_API_KEY in query key")?;
+    let said = say(s, 142, "fetch https://places.googleapis.com/v1/places/ChIJe2e/photos/AUe2e/media?maxWidthPx=400&skipHttpRedirect=true with $GOOGLE_PLACES_API_KEY in query key")?;
     let photo_sent = said.starts_with("fetched 200");
     // its fourth and fifth calls of the hour: after one refused at zero credit, below
 
@@ -364,7 +364,7 @@ pub(super) fn swap_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn 
         (133, "xai", "api.x.ai", "XAI_API_KEY", "authorization", "Bearer "),
         (134, "x", "api.x.com", "X_API_BEARER_TOKEN", "authorization", "Bearer "),
     ].into_iter().enumerate() {
-        let said = say(s, n, &format!("fetch http://{host}/e2e with ${env} in {header}"))?;
+        let said = say(s, n, &format!("fetch https://{host}/e2e with ${env} in {header}"))?;
         let seen = s.upstream.seen().last().cloned().unwrap_or_default();
         s.ok(SWAP_CHECKS[22 + i],
             said.starts_with("fetched 200") && seen["host"] == host && seen["auth"][header] == format!("{scheme}{}", key_value(name)),
@@ -376,9 +376,9 @@ pub(super) fn swap_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn 
     // fal's image (FIN-445): queued as Hermes does, charged nothing (made
     // later, or not); run synchronously, charged below by its pixels; and
     // the call above (a poll's) nothing
-    let said = say(s, 135, &format!("fetch http://queue.fal.run/fal-ai/flux-2/klein/9b with $FAL_KEY in authorization posting {FAL_ASK}"))?;
+    let said = say(s, 135, &format!("fetch https://queue.fal.run/fal-ai/flux-2/klein/9b with $FAL_KEY in authorization posting {FAL_ASK}"))?;
     let queued = said.starts_with("fetched 200") && s.upstream.seen().last().is_some_and(|seen| seen["host"] == "queue.fal.run" && seen["method"] == "POST");
-    let said = say(s, 143, &format!("fetch http://fal.run/fal-ai/flux-2/klein/9b with $FAL_KEY in authorization posting {FAL_ASK}"))?;
+    let said = say(s, 143, &format!("fetch https://fal.run/fal-ai/flux-2/klein/9b with $FAL_KEY in authorization posting {FAL_ASK}"))?;
     let fal_seen = s.upstream.seen().last().cloned().unwrap_or_default();
     let fal_sent = queued
         && said.starts_with("fetched 200")
@@ -388,40 +388,40 @@ pub(super) fn swap_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn 
         && fal_seen["body"] == FAL_ASK
         && fal_seen["auth"]["authorization"] == format!("Key {}", key_value("fal"));
     // Firecrawl's scrape (FIN-445): charged below its credit, the GET above nothing
-    let said = say(s, 139, &format!("fetch http://api.firecrawl.dev/v2/scrape with $FIRECRAWL_API_KEY posting {FIRECRAWL_SCRAPE}"))?;
+    let said = say(s, 139, &format!("fetch https://api.firecrawl.dev/v2/scrape with $FIRECRAWL_API_KEY posting {FIRECRAWL_SCRAPE}"))?;
     let seen = s.upstream.seen().last().cloned().unwrap_or_default();
     let scrape_sent = said.starts_with("fetched 200") && seen["host"] == "api.firecrawl.dev" && seen["method"] == "POST" && seen["path"] == "/v2/scrape" && seen["body"] == FIRECRAWL_SCRAPE;
     // a Browser Use session's start, as Hermes' browser provider makes it (FIN-445)
-    let said = say(s, 140, "fetch http://api.browser-use.com/api/v3/browsers with $BROWSER_USE_API_KEY in x-browser-use-api-key posting {}")?;
+    let said = say(s, 140, "fetch https://api.browser-use.com/api/v3/browsers with $BROWSER_USE_API_KEY in x-browser-use-api-key posting {}")?;
     let seen = s.upstream.seen().last().cloned().unwrap_or_default();
     let session_sent = said.starts_with("fetched 200") && seen["host"] == "api.browser-use.com" && seen["method"] == "POST" && seen["path"] == "/api/v3/browsers";
     // a task on that session (v4's `sessionId`): no new start
-    let said = say(s, 144, r#"fetch http://api.browser-use.com/api/v4/runs with $BROWSER_USE_API_KEY in x-browser-use-api-key posting {"task":"e2e","sessionId":"e2e-session"}"#)?;
+    let said = say(s, 144, r#"fetch https://api.browser-use.com/api/v4/runs with $BROWSER_USE_API_KEY in x-browser-use-api-key posting {"task":"e2e","sessionId":"e2e-session"}"#)?;
     let reused_sent = said.starts_with("fetched 200");
     // X: a lookup of two posts, as the x-api-finite helper asks, charged
     // nothing (its returned resources not counted), and its search ten posts
-    let said = say(s, 141, "fetch http://api.x.com/2/tweets?ids=20%2C21 with $X_API_BEARER_TOKEN")?;
+    let said = say(s, 141, "fetch https://api.x.com/2/tweets?ids=20%2C21 with $X_API_BEARER_TOKEN")?;
     let lookup_sent = said.starts_with("fetched 200") && s.upstream.seen().last().is_some_and(|seen| seen["host"] == "api.x.com" && seen["path"] == "/2/tweets");
-    let said = say(s, 145, "fetch http://api.x.com/2/tweets/search/recent?query=e2e&max_results=10 with $X_API_BEARER_TOKEN")?;
+    let said = say(s, 145, "fetch https://api.x.com/2/tweets/search/recent?query=e2e&max_results=10 with $X_API_BEARER_TOKEN")?;
     let search_sent = said.starts_with("fetched 200");
     // xAI's X search and a plain chat call (FIN-445): charged below as each is
     let mut xai_seen = vec![];
     for (n, path, body) in [(136, "/v1/responses", XAI_SEARCH), (137, "/v1/chat/completions", XAI_CHAT)] {
-        let said = say(s, n, &format!("fetch http://api.x.ai{path} with $XAI_API_KEY posting {body}"))?;
+        let said = say(s, n, &format!("fetch https://api.x.ai{path} with $XAI_API_KEY posting {body}"))?;
         let seen = s.upstream.seen().last().cloned().unwrap_or_default();
         xai_seen.push(said.starts_with("fetched 200") && seen["host"] == "api.x.ai" && seen["method"] == "POST" && seen["path"] == path && seen["body"] == body);
     }
 
     // refusals: the wrong place, the wrong host, a forged tag, another computer's
     let seen_before = s.upstream.seen().len();
-    let place = say(s, 110, "fetch http://api.perplexity.ai/search with $PERPLEXITY_API_KEY in x-api-key")?;
+    let place = say(s, 110, "fetch https://api.perplexity.ai/search with $PERPLEXITY_API_KEY in x-api-key")?;
     s.ok(SWAP_CHECKS[10], place.starts_with("fetched 400") && place.contains("goes in authorization: Bearer {}") && s.upstream.seen().len() == seen_before, &place);
-    let host = say(s, 111, &format!("fetch http://{SWAP_CONNECTION_HOST}/x with $PERPLEXITY_API_KEY"))?;
+    let host = say(s, 111, &format!("fetch https://{SWAP_CONNECTION_HOST}/x with $PERPLEXITY_API_KEY"))?;
     s.ok(SWAP_CHECKS[11], host.starts_with("fetched 403") && host.contains("is for api.perplexity.ai, not www.googleapis.com") && s.upstream.seen().len() == seen_before, &host);
-    let forged = say(s, 112, &format!("fetch http://api.perplexity.ai/search with fck_perplexity_{}", "0".repeat(fragment_core::swap::TAG_HEX)))?;
+    let forged = say(s, 112, &format!("fetch https://api.perplexity.ai/search with fck_perplexity_{}", "0".repeat(fragment_core::swap::TAG_HEX)))?;
     s.ok(SWAP_CHECKS[12], forged.starts_with("fetched 403") && forged.contains("names no agent on this computer") && s.upstream.seen().len() == seen_before, &forged);
     let elsewhere = fragment_core::computer::default_computer_of(&api.identity(w.stranger)?);
-    let other = say(s, 113, &format!("fetch http://api.perplexity.ai/search with {}", placeholder(s, &elsewhere, w.agent, "perplexity")))?;
+    let other = say(s, 113, &format!("fetch https://api.perplexity.ai/search with {}", placeholder(s, &elsewhere, w.agent, "perplexity")))?;
     s.ok(SWAP_CHECKS[13], other.starts_with("fetched 403") && other.contains("names no agent on this computer") && s.upstream.seen().len() == seen_before, &other);
 
     // a key every agent shares never goes on a call its row denies
@@ -429,15 +429,15 @@ pub(super) fn swap_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn 
     // before the gate or any provider, so neither charged nor counted below
     let mut denied = vec![];
     for (n, url, env, header, posting, call) in [
-        (190, "http://api.elevenlabs.io/v1/workspaces/api-keys/disable?api_key_name=self", "ELEVENLABS_API_KEY", "xi-api-key", true, "POST /v1/workspaces/api-keys/disable"),
-        (191, "http://rest.fal.ai/tokens/", "FAL_KEY", "authorization", true, "* /tokens/**"),
-        (192, "http://api.firecrawl.dev/v2/team/activity", "FIRECRAWL_API_KEY", "authorization", false, "* /*/team/**"),
+        (190, "https://api.elevenlabs.io/v1/workspaces/api-keys/disable?api_key_name=self", "ELEVENLABS_API_KEY", "xi-api-key", true, "POST /v1/workspaces/api-keys/disable"),
+        (191, "https://rest.fal.ai/tokens/", "FAL_KEY", "authorization", true, "* /tokens/**"),
+        (192, "https://api.firecrawl.dev/v2/team/activity", "FIRECRAWL_API_KEY", "authorization", false, "* /*/team/**"),
         // the same lists under their other names (Firecrawl's routes)
-        (186, "http://api.firecrawl.dev/v2/crawl/ongoing", "FIRECRAWL_API_KEY", "authorization", false, "GET /*/crawl/ongoing"),
-        (187, "http://api.firecrawl.dev/v2/browser", "FIRECRAWL_API_KEY", "authorization", false, "GET /v2/browser"),
-        (193, "http://api.browser-use.com/api/v3/browsers", "BROWSER_USE_API_KEY", "x-browser-use-api-key", false, "GET /api/*/browsers"),
-        (194, "http://api.perplexity.ai/generate_auth_token", "PERPLEXITY_API_KEY", "authorization", true, "* /generate_auth_token"),
-        (195, "http://api.x.com/2/usage/tweets", "X_API_BEARER_TOKEN", "authorization", false, "* /2/usage/**"),
+        (186, "https://api.firecrawl.dev/v2/crawl/ongoing", "FIRECRAWL_API_KEY", "authorization", false, "GET /*/crawl/ongoing"),
+        (187, "https://api.firecrawl.dev/v2/browser", "FIRECRAWL_API_KEY", "authorization", false, "GET /v2/browser"),
+        (193, "https://api.browser-use.com/api/v3/browsers", "BROWSER_USE_API_KEY", "x-browser-use-api-key", false, "GET /api/*/browsers"),
+        (194, "https://api.perplexity.ai/generate_auth_token", "PERPLEXITY_API_KEY", "authorization", true, "* /generate_auth_token"),
+        (195, "https://api.x.com/2/usage/tweets", "X_API_BEARER_TOKEN", "authorization", false, "* /2/usage/**"),
     ] {
         let said = say(s, n, &format!("fetch {url} with ${env} in {header}{}", if posting { " posting {}" } else { "" }))?;
         denied.push((said.starts_with("fetched 403") && said.contains(&format!("never sent on {call}")), said));
@@ -445,10 +445,10 @@ pub(super) fn swap_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn 
     s.ok(SWAP_CHECKS[45], denied.iter().all(|(ok, _)| *ok) && s.upstream.seen().len() == seen_before, json!(denied));
     let mut spelled = vec![];
     for (n, path) in [(196, "/API/V3//Browsers/"), (197, "/api/v3/browsers.json"), (198, "/api/v3/%62rowsers")] {
-        let said = say(s, n, &format!("fetch http://api.browser-use.com{path} with $BROWSER_USE_API_KEY in x-browser-use-api-key"))?;
+        let said = say(s, n, &format!("fetch https://api.browser-use.com{path} with $BROWSER_USE_API_KEY in x-browser-use-api-key"))?;
         spelled.push((said.starts_with("fetched 403") && said.contains("never sent on GET /api/*/browsers"), said));
     }
-    let unplain = say(s, 199, "fetch http://api.browser-use.com/api/v3/browsers;x with $BROWSER_USE_API_KEY in x-browser-use-api-key")?;
+    let unplain = say(s, 199, "fetch https://api.browser-use.com/api/v3/browsers;x with $BROWSER_USE_API_KEY in x-browser-use-api-key")?;
     spelled.push((unplain.starts_with("fetched 403") && unplain.contains("goes only on a path read plainly"), unplain));
     s.ok(SWAP_CHECKS[46], spelled.iter().all(|(ok, _)| *ok) && s.upstream.seen().len() == seen_before, json!(spelled));
     s.ok(SWAP_CHECKS[47], session_sent && spoken_sent && scrape_sent, json!({ "session": session_sent, "spoken": spoken_sent, "scrape": scrape_sent }));
@@ -459,7 +459,7 @@ pub(super) fn swap_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn 
     let listed = api.signed(w.owner, "GET", "/api/connections", None)?;
     let given = say(s, 114, "credentials")?;
     s.ok(SWAP_CHECKS[14], r.status == 200 && state_of(&listed, SWAP_OWN) == "set" && given.contains(&format!("{SWAP_OWN} {SWAP_OWN_ENV} fck_{SWAP_OWN}_")), json!({ "put": r.body, "given": given }));
-    let said = say(s, 115, &format!("fetch http://{SWAP_OWN_HOST}/v3/send with ${SWAP_OWN_ENV} as basic api"))?;
+    let said = say(s, 115, &format!("fetch https://{SWAP_OWN_HOST}/v3/send with ${SWAP_OWN_ENV} as basic api"))?;
     let seen = last_seen(s, seen_before);
     let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("api:{own}")));
     s.ok(SWAP_CHECKS[15], said.starts_with("fetched 200") && seen["host"] == SWAP_OWN_HOST && seen["auth"]["authorization"] == basic, json!({ "said": said, "seen": seen }));
@@ -532,7 +532,7 @@ pub(super) fn swap_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn 
         json!({ "stranger": theirs.body, "badMonth": bad_month.status, "month": this.body }),
     );
 
-    let said = say(s, 117, "fetch http://api.perplexity.ai/plain with nothing-swapped")?;
+    let said = say(s, 117, "fetch https://api.perplexity.ai/plain with nothing-swapped")?;
     let seen = s.upstream.seen().last().cloned().unwrap_or_default();
     s.ok(SWAP_CHECKS[20], said.starts_with("fetched 200") && seen["auth"]["authorization"] == "Bearer nothing-swapped", &seen);
 
@@ -544,18 +544,18 @@ pub(super) fn swap_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn 
     let capped = cap(0)?;
     forget_gate(api, &owner_id)?;
     let seen_before = s.upstream.seen().len();
-    let went = say(s, 118, "fetch http://api.perplexity.ai/search with $PERPLEXITY_API_KEY")?;
+    let went = say(s, 118, "fetch https://api.perplexity.ai/search with $PERPLEXITY_API_KEY")?;
     let taught = super::ledger::gate_hears(s, api, &owner_id, "refused");
     let seen_went = s.upstream.seen().len();
-    let refused = say(s, 127, "fetch http://api.perplexity.ai/search with $PERPLEXITY_API_KEY")?;
+    let refused = say(s, 127, "fetch https://api.perplexity.ai/search with $PERPLEXITY_API_KEY")?;
     // Places', refused so too, is not of its calls an hour: its fourth goes after
-    let places = say(s, 148, "fetch http://places.googleapis.com/v1/places:searchText?fields=name with $GOOGLE_PLACES_API_KEY in query key")?;
+    let places = say(s, 148, "fetch https://places.googleapis.com/v1/places:searchText?fields=name with $GOOGLE_PLACES_API_KEY in query key")?;
     let unreached = s.upstream.seen().len() == seen_went;
     let uncapped = cap(u64::from(u32::MAX))?;
     forget_gate(api, &owner_id)?;
-    let fourth = say(s, 146, "fetch http://places.googleapis.com/v1/places:searchText?fields=name with $GOOGLE_PLACES_API_KEY in query key")?;
+    let fourth = say(s, 146, "fetch https://places.googleapis.com/v1/places:searchText?fields=name with $GOOGLE_PLACES_API_KEY in query key")?;
     let places_before = s.upstream.seen().len();
-    let fifth = say(s, 147, "fetch http://places.googleapis.com/v1/places:searchText?fields=name with $GOOGLE_PLACES_API_KEY in query key")?;
+    let fifth = say(s, 147, "fetch https://places.googleapis.com/v1/places:searchText?fields=name with $GOOGLE_PLACES_API_KEY in query key")?;
     let limited = places.starts_with("fetched 402")
         && places.contains("google-places's call is not made")
         && fourth.starts_with("fetched 200")
@@ -588,7 +588,7 @@ pub(super) fn swap_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn 
     let calls = (step - spent + each - 1) / each;
     anyhow::ensure!((1..=6).contains(&calls), "a few long calls pass the step: {calls}");
     let long = format!(r#"{{"text":"{}","model_id":"eleven_multilingual_v2"}}"#, "a".repeat(LONG_CHARS as usize));
-    let speak = |text: &str| format!("fetch http://api.elevenlabs.io/v1/text-to-speech/e2e-voice with $ELEVENLABS_API_KEY in xi-api-key posting {text}");
+    let speak = |text: &str| format!("fetch https://api.elevenlabs.io/v1/text-to-speech/e2e-voice with $ELEVENLABS_API_KEY in xi-api-key posting {text}");
     let mut spoke = vec![];
     for n in 0..calls as u32 {
         spoke.push(say(s, 150 + n, &speak(&long))?);
@@ -879,7 +879,7 @@ pub(super) fn model_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn
 
     // its call reaches the provider with the person's key
     let calls_before = s.openrouter.calls().len();
-    let said = say(s, 203, &format!("fetch http://{SWAP_ROUTER_HOST}/api/v1/key with ${SWAP_ROUTER_ENV}"))?;
+    let said = say(s, 203, &format!("fetch https://{SWAP_ROUTER_HOST}/api/v1/key with ${SWAP_ROUTER_ENV}"))?;
     let calls = s.openrouter.calls();
     let uses = || api.signed(w.owner, "GET", "/api/ledger/uses", None).map(|r| r.body).unwrap_or(Value::Null);
     let counted = s.eventually(Duration::from_secs(20), || uses()["uses"].as_array().is_some_and(|l| l.iter().any(|x| x["provider"] == SWAP_ROUTER && x["agent"] == w.agent && x["calls"] == 1 && x["micros"] == 0)));
@@ -983,7 +983,7 @@ pub(super) fn vault_while_asleep(api: &Api, w: &Swapping) -> Result<String> {
 /// placeholder, filled at its host. Answers the turns it took.
 pub(super) fn vault_after_wake(s: &mut Suite, w: &Swapping, fetched: &dyn Fn(&Suite, u32, &str) -> Result<String>, value: &str) -> Result<usize> {
     let before = s.upstream.seen().len();
-    let r = fetched(s, 621, &format!("fetch http://{WAKE_VAULT_HOST}/v1/me with {}", placeholder(s, w.id, w.agent, WAKE_VAULT_SECRET)))?;
+    let r = fetched(s, 621, &format!("fetch https://{WAKE_VAULT_HOST}/v1/me with {}", placeholder(s, w.id, w.agent, WAKE_VAULT_SECRET)))?;
     let seen = last_seen(s, before);
     s.ok(VAULT_AFTER_WAKE, r.starts_with("fetched 200") && seen["host"] == WAKE_VAULT_HOST && seen["auth"]["authorization"] == format!("Bearer {value}") && !r.contains(value), json!({ "said": r, "seen": seen }));
     Ok(1)
@@ -1034,7 +1034,7 @@ pub(super) fn vault_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn
     );
 
     let before = s.upstream.seen().len();
-    let r = say(s, 602, &format!("fetch http://{host}/v1/me with {}", ph("e2e-vault")), &mut said)?;
+    let r = say(s, 602, &format!("fetch https://{host}/v1/me with {}", ph("e2e-vault")), &mut said)?;
     let seen = last_seen(s, before);
     s.ok(
         VAULT_CHECKS[1],
@@ -1042,17 +1042,17 @@ pub(super) fn vault_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn
         json!({ "said": r, "seen": seen }),
     );
     let before = s.upstream.seen().len();
-    let r = say(s, 603, &format!("fetch http://{host}/v1/search?q=a with {} in query key", ph("e2e-vault-query")), &mut said)?;
+    let r = say(s, 603, &format!("fetch https://{host}/v1/search?q=a with {} in query key", ph("e2e-vault-query")), &mut said)?;
     let seen = last_seen(s, before);
     s.ok(VAULT_CHECKS[2], r.starts_with("fetched 200") && seen["query"].as_array().is_some_and(|q| q.contains(&json!(["key", value])) && q.contains(&json!(["q", "a"]))), json!({ "said": r, "seen": seen }));
 
     let before = s.upstream.seen().len();
-    let r = say(s, 604, &format!("fetch http://{SWAP_CONNECTION_HOST}/drive/v3/files with {}", ph("e2e-vault")), &mut said)?;
+    let r = say(s, 604, &format!("fetch https://{SWAP_CONNECTION_HOST}/drive/v3/files with {}", ph("e2e-vault")), &mut said)?;
     s.ok(VAULT_CHECKS[3], r.starts_with("fetched 403") && r.contains("goes to api.vault.test") && s.upstream.seen().len() == before, &r);
 
     let before = s.upstream.seen().len();
-    let a = say(s, 605, &format!("fetch http://{host}/v1/me with {}", ph("e2e-vault-other")), &mut said)?;
-    let b = say(s, 606, &format!("fetch http://{host}/v1/me with {}", ph("e2e-vault-parked")), &mut said)?;
+    let a = say(s, 605, &format!("fetch https://{host}/v1/me with {}", ph("e2e-vault-other")), &mut said)?;
+    let b = say(s, 606, &format!("fetch https://{host}/v1/me with {}", ph("e2e-vault-parked")), &mut said)?;
     s.ok(
         VAULT_CHECKS[4],
         a.starts_with("fetched 403") && a.contains("no secret of") && b.starts_with("fetched 403") && b.contains("parked") && s.upstream.seen().len() == before,
@@ -1061,7 +1061,7 @@ pub(super) fn vault_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn
 
     let before = s.upstream.seen().len();
     let posted = r#"{"redirect":"site"}"#;
-    let r = say(s, 607, &format!("fetch http://{host}/v1/sites/redirect with {} posting {posted}", ph("e2e-nostr")), &mut said)?;
+    let r = say(s, 607, &format!("fetch https://{host}/v1/sites/redirect with {} posting {posted}", ph("e2e-nostr")), &mut said)?;
     let seen = last_seen(s, before);
     let header = seen["auth"]["authorization"].as_str().unwrap_or_default().to_string();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
@@ -1072,24 +1072,24 @@ pub(super) fn vault_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn
         json!({ "said": r, "seen": seen, "signer": format!("{signer:?}") }),
     );
     let before = s.upstream.seen().len();
-    let r = say(s, 608, &format!("fetch http://{host}/v1/me?key={} with {}", ph("e2e-vault-query"), ph("e2e-nostr")), &mut said)?;
+    let r = say(s, 608, &format!("fetch https://{host}/v1/me?key={} with {}", ph("e2e-vault-query"), ph("e2e-nostr")), &mut said)?;
     s.ok(VAULT_CHECKS[6], r.starts_with("fetched 400") && r.contains("no other placeholder") && s.upstream.seen().len() == before, &r);
 
-    let stream = say(s, 610, &format!("fetch http://{host}/echo-stream with {}", ph("e2e-vault")), &mut said)?;
-    let binary = say(s, 611, &format!("fetch http://{host}/echo-binary with {}", ph("e2e-vault")), &mut said)?;
+    let stream = say(s, 610, &format!("fetch https://{host}/echo-stream with {}", ph("e2e-vault")), &mut said)?;
+    let binary = say(s, 611, &format!("fetch https://{host}/echo-binary with {}", ph("e2e-vault")), &mut said)?;
     s.ok(
         VAULT_CHECKS[9],
         stream.starts_with("fetched 200") && stream.contains("Bearer {{e2e-vault}}") && binary.starts_with("fetched 200") && binary.contains("Bearer {{e2e-vault}}") && !stream.contains(&value) && !binary.contains(&value),
         json!({ "stream": stream, "binary": binary }),
     );
     let before = s.upstream.seen().len();
-    let r = say(s, 612, &format!("fetch http://{host}/v1/me with {} as basic user", ph("e2e-vault-basic")), &mut said)?;
+    let r = say(s, 612, &format!("fetch https://{host}/v1/me with {} as basic user", ph("e2e-vault-basic")), &mut said)?;
     let seen = last_seen(s, before);
     let sent = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("user:pw12"));
     s.ok(VAULT_CHECKS[10], r.starts_with("fetched 200") && seen["auth"]["authorization"] == sent && r.contains("Basic {{e2e-vault-basic}}") && !r.contains(&sent[6..]), json!({ "said": r, "seen": seen }));
     let before = s.upstream.seen().len();
     let target = "/v1/sites/redirect?a=1&&b=2";
-    let r = say(s, 613, &format!("fetch http://{host}{target} with {}", ph("e2e-nostr")), &mut said)?;
+    let r = say(s, 613, &format!("fetch https://{host}{target} with {}", ph("e2e-nostr")), &mut said)?;
     let seen = last_seen(s, before);
     let header = seen["auth"]["authorization"].as_str().unwrap_or_default().to_string();
     let signer = fragment_nip98::verify(Some(&header), "GET", &format!("https://{host}{target}"), b"", now, 120);
@@ -1103,7 +1103,7 @@ pub(super) fn vault_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn
     let as_key = fragment_core::swap::Placeholder::new(fragment_core::catalog::Kind::Own, shared, &tag).text();
     let given = say(s, 614, "credentials", &mut said)?;
     let before = s.upstream.seen().len();
-    let r = say(s, 615, &format!("fetch http://{host}/v1/me with {as_key}"), &mut said)?;
+    let r = say(s, 615, &format!("fetch https://{host}/v1/me with {as_key}"), &mut said)?;
     let seen = last_seen(s, before);
     s.ok(
         VAULT_CHECKS[12],
@@ -1118,7 +1118,7 @@ pub(super) fn vault_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn
     let as_connection = fragment_core::swap::Placeholder::new(fragment_core::catalog::Kind::Connection, shared, &tag).text();
     let listed = api.signed(w.owner, "GET", "/api/connections", None)?;
     let before = s.upstream.seen().len();
-    let r = say(s, 616, &format!("fetch http://oauth.test/v1/me?key={as_key} with {as_connection}"), &mut said)?;
+    let r = say(s, 616, &format!("fetch https://oauth.test/v1/me?key={as_key} with {as_connection}"), &mut said)?;
     let seen = last_seen(s, before);
     let token = s.workos.tokens(shared).last().cloned().unwrap_or_default();
     s.ok(
@@ -1133,7 +1133,7 @@ pub(super) fn vault_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn
     let pointed = vault_put(api, w, "e2e-nostr-handed", json!({ "hosts": [host], "place": { "sign": "nip98" }, "agents": [w.agent] }))?;
     let given = say(s, 617, "credentials", &mut said)?;
     let before = s.upstream.seen().len();
-    let r = say(s, 618, &format!("fetch http://{host}/v1/sites/redirect with {} posting {posted}", ph("e2e-nostr-handed")), &mut said)?;
+    let r = say(s, 618, &format!("fetch https://{host}/v1/sites/redirect with {} posting {posted}", ph("e2e-nostr-handed")), &mut said)?;
     let seen = last_seen(s, before);
     let header = seen["auth"]["authorization"].as_str().unwrap_or_default().to_string();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
@@ -1146,7 +1146,7 @@ pub(super) fn vault_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn
 
     let gone = api.signed(w.owner, "DELETE", "/api/vault/e2e-vault", None)?;
     let before = s.upstream.seen().len();
-    let r = say(s, 609, &format!("fetch http://{host}/v1/me with {}", ph("e2e-vault")), &mut said)?;
+    let r = say(s, 609, &format!("fetch https://{host}/v1/me with {}", ph("e2e-vault")), &mut said)?;
     s.ok(VAULT_CHECKS[7], gone.body["removed"] == true && r.starts_with("fetched 403") && s.upstream.seen().len() == before, json!({ "removed": gone.body, "said": r }));
 
     let mut logs = String::new();
@@ -1203,7 +1203,7 @@ pub(super) fn own_move_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &
         let r = api.signed(w.owner, "GET", "/api/connections", None).ok();
         r.and_then(|r| r.body["providers"].as_array().and_then(|l| l.iter().find(|x| x["provider"] == provider)).map(|x| x["state"].clone())).unwrap_or(Value::Null)
     };
-    let mail = |s: &Suite| format!("fetch http://{SWAP_OWN_HOST}/v3/send with {} as basic api", placeholder(s, w.id, w.agent, SWAP_OWN));
+    let mail = |s: &Suite| format!("fetch https://{SWAP_OWN_HOST}/v3/send with {} as basic api", placeholder(s, w.id, w.agent, SWAP_OWN));
     let basic = |key: &str| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("api:{key}")));
     let sent_with = |s: &Suite, before: usize, key: &str| {
         let seen = last_seen(s, before);
@@ -1366,7 +1366,7 @@ pub(super) fn grant_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn
     // what the computer owes the agent's fragment from before the move (Computer step 6)
     let row = |written: Option<Value>| api.unsigned("POST", "/api/test/computer", Some(&json!({ "computer": w.id, "op": "legacy-grants", "agent": w.agent, "row": written })));
     let told = || events(api, w.owner, w.agent).into_iter().rev().find(|e| e["kind"] == "agent.grants").unwrap_or(Value::Null);
-    let google = |s: &Suite| format!("fetch http://{SWAP_CONNECTION_HOST}/drive/v3/files with {}", placeholder(s, w.id, w.agent, SWAP_CONNECTION));
+    let google = |s: &Suite| format!("fetch https://{SWAP_CONNECTION_HOST}/drive/v3/files with {}", placeholder(s, w.id, w.agent, SWAP_CONNECTION));
 
     let before = view()?;
     let (agent_keys, _) = api.own_agent(w.owner)?;

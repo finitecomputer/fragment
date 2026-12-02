@@ -400,7 +400,7 @@ impl Phone {
     pub(super) fn start(dir: &Path, name: &str) -> Result<Phone> {
         if docker(&["image", "inspect", "--format", "{{.Id}}", LAB_IMAGE]).is_err() {
             let context: PathBuf = fragment_devstack::repo_root().join("images/bridge/tests/simplex");
-            docker(&["build", "--platform", "linux/amd64", "-q", "-f", &context.join("lab.Dockerfile").to_string_lossy(), "-t", LAB_IMAGE, &context.to_string_lossy()])?;
+            docker(&["build", "--load", "--platform", "linux/amd64", "-q", "-f", &context.join("lab.Dockerfile").to_string_lossy(), "-t", LAB_IMAGE, &context.to_string_lossy()])?;
         }
         for sub in ["files", "tmp"] {
             std::fs::create_dir_all(dir.join(sub))?;
