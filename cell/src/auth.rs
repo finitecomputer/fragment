@@ -364,8 +364,16 @@ async fn begin(env: &Env, cfg: &Config, url: &Url, trip: Trip) -> CellResult<Res
 async fn callback(req: &Request, env: &Env, cfg: &Config, url: &Url) -> CellResult<Response> {
     let workos = crate::keys::workos(env, cfg).await?;
     if let Some(error) = query(url, "error") {
+        // why, in the words of this browser's own sign-in's provider (the
+        // identity door's explanations, WorkOS's); a link's that no sign-in
+        // here began are its maker's, and the logs' alone
+        // (`public_error::oauth_description`)
         let why = query(url, "error_description").unwrap_or_default();
-        return page(400, "Sign-in did not finish", &format!("<p>WorkOS said <code>{}</code>: {}</p><p><a href=\"/auth/login\">Try again</a></p>", esc(&error), esc(&why)));
+        crate::error::vendor_said("WorkOS", "sign-in redirect", 400, &format!("{error}: {why}"));
+        let bound = trip_bound(req, url, &[Trip::SignIn, Trip::Switch])?.is_some();
+        let named = fragment_core::public_error::oauth_error(&error).map(|c| format!(" (<code>{c}</code>)")).unwrap_or_default();
+        let said = fragment_core::public_error::oauth_description(&why, bound).map(|w| format!("<p>{}</p>", esc(&w))).unwrap_or_default();
+        return page(400, "Sign-in did not finish", &format!("<p>The sign-in was not completed{named}.</p>{said}<p><a href=\"/auth/login\">Try again</a></p>"));
     }
     let Some(bound) = trip_bound(req, url, &[Trip::SignIn, Trip::Switch])? else {
         return page(400, "Sign-in did not start here", "<p>This sign-in began in another browser, or too long ago.</p><form method=\"get\" action=\"/auth/login\"><button type=\"submit\">Start again</button></form>");
@@ -884,8 +892,10 @@ fn consent_page(session: &str, who: &Signed, email: Option<&str>, name: &str, ba
 /// (`/auth/frame`). A link to open the fragment in a tab of its own, and a
 /// word to the page around it (`{fragment: "signin-blocked", name, why:
 /// "cookies"}`; the platform's own notes say the other whys). It holds
-/// nothing but the link, so any page may frame it, and the word goes to
-/// whichever page that is: it names only the fragment that page framed.
+/// nothing but the link, so any page may frame it (`frame-ancestors *`,
+/// said so that the host's floor, `framing_floor`, leaves it framable),
+/// and the word goes to whichever page that is: it names only the
+/// fragment that page framed.
 fn blocked(cfg: &Config, url: &Url, name: &str, back: &str) -> CellResult<Response> {
     let label = esc(share::label(name));
     let open = format!("{}__signin?return={}", cfg.canonical(url, name), enc(back));
@@ -898,6 +908,7 @@ fn blocked(cfg: &Config, url: &Url, name: &str, back: &str) -> CellResult<Respon
     let h = Headers::new();
     h.set("content-type", "text/html; charset=utf-8")?;
     h.set("cache-control", "no-store")?;
+    h.set("content-security-policy", "frame-ancestors *")?;
     Ok(Response::ok(html(&format!("{} is signed out here", share::label(name)), &body))?.with_headers(h))
 }
 

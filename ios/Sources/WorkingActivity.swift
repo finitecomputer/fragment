@@ -150,8 +150,17 @@ struct OpenCard: Equatable {
 /// (a reload, its chat backlog first); here a turn is first seen by its
 /// earliest record, as a live page meets it: the one difference, in ties
 /// between turns alone.
+/// What came of a question (`turn.prompt`): its closing, if it has one,
+/// and whether its turn was stopped (chat.js `promptNode`).
+struct PromptState: Equatable {
+    var closing: ChannelRecord?
+    var stopped = false
+}
+
 struct WorkingActivity: Equatable {
     var rows: [ChatItem] = []
+    /// Each question's state, by its record's id.
+    var prompts: [String: PromptState] = [:]
     var cards: [String: ToolCard] = [:]
     var hints: [WorkingHint] = []
     /// The `work` kinds of a turn this reads (docs/chat-records.md); any
@@ -179,6 +188,13 @@ struct WorkingActivity: Equatable {
         let replies = Dictionary(grouping: messages.filter { $0.turn != nil }) { TurnKey(agent: $0.principal, id: $0.turn!) }
         let work = Dictionary(grouping: records.filter { $0.channel == "work" && $0.turn != nil && Self.turnKinds.contains($0.body["kind"].string ?? "") }) {
             TurnKey(agent: $0.principal, id: $0.turn!)
+        }
+        for own in work.values {
+            let closings = Dictionary(own.filter { $0.body["kind"].string == "turn.prompt.closed" }.compactMap { r in r.body["prompt"].string.map { ($0, r) } }, uniquingKeysWith: { first, _ in first })
+            let stopped = own.contains { $0.body["kind"].string == "turn.end" && ($0.body["outcome"].string == "stopped" || $0.body["status"].string == "stopped") }
+            for prompt in own where prompt.body["kind"].string == "turn.prompt" {
+                prompts[prompt.id] = PromptState(closing: prompt.body["prompt"].string.flatMap { closings[$0] }, stopped: stopped)
+            }
         }
         enum Place: Int { case message, turn, draft, hint }
         struct Item {
