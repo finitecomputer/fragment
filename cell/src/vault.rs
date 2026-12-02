@@ -1315,9 +1315,15 @@ impl VaultCell {
             return Err(ended(state));
         }
         // the agent that asked, as it asked: a fragment of its name made
-        // again since is another, which this ask never named (FIN-678)
+        // again since is another, which this ask never named (FIN-678). It
+        // ends the ask, read again after the lookup's wait in the turn that
+        // writes, so an end meanwhile (a Decline) stands as it was given.
         if self.lives_now(&[agent.as_str()]).await?.get(&agent).cloned().flatten().as_deref() != Some(life.as_str()) {
-            self.end_ask(id, AskState::Expired)?;
+            match self.ask_row(id)? {
+                Some((_, _, AskState::Waiting)) => self.end_ask(id, AskState::Expired)?,
+                Some((_, _, state)) => return Err(ended(state)),
+                None => return Err(CellError::new(ErrorCode::NotFound, format!("no ask {id}"))),
+            }
             return Err(CellError::new(ErrorCode::Conflict, format!("{agent} was made again since it asked: ask it to ask again")));
         }
         let changed = || CellError::new(ErrorCode::Conflict, format!("{} changed since its card showed it: look at the card again", ask.name));
