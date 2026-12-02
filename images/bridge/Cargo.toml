@@ -23,11 +23,6 @@ doc = false
 [dependencies]
 base64.workspace = true
 bytes.workspace = true
-# a move onto a disk (moving.rs): what the save leaves out, read as the
-# save reads it (gitignore, ripgrep's), and its walk (walkdir, already in
-# the lock through it)
-ignore.workspace = true
-walkdir = "2"
 futures-util.workspace = true
 hmac.workspace = true
 http-body-util.workspace = true
