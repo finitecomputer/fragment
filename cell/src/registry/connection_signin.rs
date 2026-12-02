@@ -76,7 +76,7 @@ impl RegistryCell {
         }
         let (intent, account) = b.intent.columns();
         self.exec("INSERT INTO connection_signins (state, session, provider, issuer, subject, config, sealed, expires_at, intent, account, access) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            vec![sha(&state).into(), live.hash.into(), b.provider.as_str().into(), issuer.into(), subject.into(), sha(&serde_json::to_string(o).expect("OAuth config serializes")).into(), sealed.into(), (now + roundtrip::TTL_S * 1000).into(), intent.into(), account.map_or(SqlStorageValue::Null, |a| a.into()), b.access.word().into()])?;
+            vec![sha(&state).into(), live.hash.into(), b.provider.as_str().into(), issuer.into(), subject.into(), sha(&connection_signin::fingerprint(o)).into(), sealed.into(), (now + roundtrip::TTL_S * 1000).into(), intent.into(), account.map_or(SqlStorageValue::Null, |a| a.into()), b.access.word().into()])?;
         Ok(ConnectionBegun { state, challenge: own_signin::challenge(&verifier) })
     }
 
@@ -106,7 +106,7 @@ impl RegistryCell {
     async fn finish_taken(&self, b: FinishConnectionIn, o: &ConnectionOAuth, pending: Pending, id: u64) -> CellResult<ConnectionFinished> {
         use ConnectionFinished::*;
         let issuer = keys::workos(&self.env, self.cfg).await?.issuer();
-        if pending.config != sha(&serde_json::to_string(o).expect("OAuth config serializes")) || pending.issuer != issuer { return Ok(NotUnderWay); }
+        if pending.config != sha(&connection_signin::fingerprint(o)) || pending.issuer != issuer { return Ok(NotUnderWay); }
         let Some(code) = b.code.filter(|c| own_signin::valid_code(c)) else { return Ok(Declined) };
         let scope = format!("{}:connection:{}", keys::scope("Registry", &self.state), sha(&b.state));
         let verifier = keys::open(&self.env, &scope, &pending.sealed).await?;

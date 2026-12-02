@@ -642,11 +642,23 @@ export function createConnections({ api, el, section, named, seg, computer, getA
       }
       await reopenSettings();
     };
+    // a provider whose app an admin installs in an account before anyone
+    // there connects (`install`): its page for that, beside a connect, a
+    // step of its own (it comes back to nothing here)
+    const install = () => {
+      const a = el("a", "provider-manage provider-install", `Install in ${name}`);
+      a.href = p.install;
+      a.target = "_blank";
+      a.rel = "noopener";
+      a.dataset.action = "install";
+      return a;
+    };
     // Connect, read only or read and write, as the person picks; connected
     // again as it was where its access is known
     if (p.kind === "connection" && p.state !== "connected" && !(several && p.accounts.some((a) => !a.disconnecting))) {
       const again = p.state === "needs_reauthorization";
       actions.append(...(again && p.access ? [connectButton(p, "Connect again", said, { access: p.access })] : accessButtons(p, again ? "Connect again" : "Connect", said)));
+      if (p.install) details.push(install());
       details.push(said);
     }
     // of several, another while the platform takes more; each account is
@@ -654,6 +666,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     // theirs to use: none they disconnected (which Pipes may hold still)
     const theirs = several ? p.accounts.filter((a) => !a.disconnecting) : [];
     if (several && theirs.length && theirs.length < (p.accountsMax ?? 1)) {
+      if (p.install) details.push(install());
       actions.append(...accessButtons(p, `Add another ${name} account`, said, { add: true }, "add-account"));
       details.push(said);
     }

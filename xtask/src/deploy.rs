@@ -2604,6 +2604,29 @@ mod tests {
         (config, rows)
     }
 
+    /// Goal: monday.com's connect, from its row as a deployment names it.
+    /// Its install page, with the client's id, is a step of its own: an
+    /// app in no marketplace is installed in an account from there alone,
+    /// by an admin, and comes back to nothing. Its authorization is any
+    /// row's, its own query (`force_install_if_needed`) first.
+    #[test]
+    fn monday_coms_connect_offers_its_install_page_beside_its_authorization() {
+        use fragment_core::connection_signin::{authorize_url, install_url};
+        let (config, _) = every_connection_row();
+        let d = load(&config_file("monday-com-connect", &config)).unwrap();
+        let (catalog, _) = catalog_of(&d).unwrap();
+        let o = catalog.get("monday-com").and_then(|p| p.connection_oauth.as_ref()).unwrap();
+        assert_eq!(install_url(o).as_deref(), Some("https://auth.monday.com/oauth2/authorize?response_type=install&client_id=monday-com-client"));
+        let callback = "https://finite.example/api/connections/monday-com/callback";
+        let asked = |scopes: &str| {
+            format!("https://auth.monday.com/oauth2/authorize?force_install_if_needed=true&client_id=monday-com-client&redirect_uri=https%3A%2F%2Ffinite.example%2Fapi%2Fconnections%2Fmonday-com%2Fcallback&response_type=code&scope={scopes}&state=state&code_challenge=challenge&code_challenge_method=S256")
+        };
+        assert_eq!(authorize_url(o, o.access.read.as_ref().unwrap(), callback, "challenge", "state"), asked("me%3Aread+boards%3Aread+updates%3Aread+users%3Aread"));
+        assert_eq!(authorize_url(o, &o.access.write, callback, "challenge", "state"), asked("me%3Aread+boards%3Aread+boards%3Awrite+updates%3Aread+updates%3Awrite+users%3Aread"));
+        let others: Vec<&String> = catalog.providers().iter().filter(|p| p.connection_oauth.as_ref().is_some_and(|o| o.install.is_some())).map(|p| &p.name).collect();
+        assert_eq!(others, ["monday-com"], "no other row has an install page");
+    }
+
     /// Goal: a deployment naming every connection's row, each with its
     /// deployment's facts, beside the example's keys, deploys: within a
     /// computer's egress room (fragment_core::computer::egress), each of its
