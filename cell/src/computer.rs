@@ -5465,19 +5465,41 @@ pub(crate) fn call<'a, C: Call>(env: &'a Env, id: &'a str, call: &'a C) -> impl 
 where
     C::Answer: serde::de::DeserializeOwned,
 {
+    computer_call::<C>();
     crate::routed::call(env, "COMPUTER", id, call)
+}
+
+/// A computer's calls are its `/computer/…` routes: a call of another
+/// object's does not build against its askers.
+const fn computer_call<C: Call>() {
+    const { assert!(crate::routed::routed_under(C::PATH, "/computer/"), "a computer's calls are its /computer/… routes") };
 }
 
 /// `call`, its answer unread: for a caller that needs only that it was
 /// done (a wake, an unassign), so no decoder of a computer's view comes
 /// into the cell for it.
 pub(crate) async fn tell<C: Call>(env: &Env, id: &str, call: &C) -> CellResult<()> {
-    crate::routed::call_bytes(env, "COMPUTER", id, call).await.map(drop)
+    bytes(env, id, call).await.map(drop)
+}
+
+/// `call`'s answer as its bytes, unread (`routed::call_bytes`): a view
+/// passed on to its guest as the computer wrote it.
+pub(crate) async fn bytes<C: Call>(env: &Env, id: &str, call: &C) -> CellResult<Vec<u8>> {
+    computer_call::<C>();
+    crate::routed::call_bytes(env, "COMPUTER", id, call).await
+}
+
+/// `call`, its answer passed on as the computer made it (`routed::pass`):
+/// a save's bytes, read by its export.
+pub(crate) fn pass<'a, C: Call>(env: &'a Env, id: &'a str, call: &C) -> impl std::future::Future<Output = CellResult<Response>> + 'a {
+    computer_call::<C>();
+    crate::routed::pass(env, "COMPUTER", id, call)
 }
 
 /// `call`, its answer read as `A` (`routed::call_as`): a few fields of a
 /// computer's view, or a whole answer kept as it came.
 pub(crate) fn call_as<'a, C: Call, A: serde::de::DeserializeOwned + 'a>(env: &'a Env, id: &'a str, call: &'a C) -> impl std::future::Future<Output = CellResult<A>> + 'a {
+    computer_call::<C>();
     crate::routed::call_as(env, "COMPUTER", id, call)
 }
 
@@ -5812,7 +5834,7 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
             let number = |key: &str| url.query_pairs().find(|(k, _)| k == key).and_then(|(_, v)| v.parse::<u64>().ok());
             let disk = calls::GuestDisk { mount_ms: number("diskMountMs"), misses: number("diskMisses"), refetches: number("diskRefetches") };
             // its view, passed on to its guest as the computer wrote it
-            return crate::json_response::json_bytes(crate::routed::call_bytes(env, "COMPUTER", computer, &calls::Guest { simplex, disk, epoch }).await?);
+            return crate::json_response::json_bytes(bytes(env, computer, &calls::Guest { simplex, disk, epoch }).await?);
         }
         // a bridge from before FIN-615 PR 8 tells its turns here, and takes
         // a 404 as nothing to tell (its `unknown_ok`): answered so, never

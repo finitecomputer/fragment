@@ -1142,7 +1142,7 @@ impl PrincipalCell {
             }
             Source::Save { computer, record } => {
                 let read = computer_calls::ExportRead { owner: run.job.person.clone(), record: record.clone(), offset: c.done, length };
-                let mut resp = crate::routed::pass(&self.env, "COMPUTER", computer, &read).await?;
+                let mut resp = crate::computer::pass(&self.env, computer, &read).await?;
                 match resp.status_code() {
                     200 => resp.bytes().await?,
                     404 => return Err(fail(ExportFailure::SourceChanged, format!("its computer's save went away as it was copied ({}): export again", resp.text().await.unwrap_or_default()))),
