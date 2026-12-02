@@ -277,6 +277,8 @@ pub fn run(c: &Client, sub: SessionCmd) -> Result<Imported> {
     // passes the archive's limits with them is made again keeping none
     // (each then said, not kept), as an import before them was
     let import = |kept_max: u64| -> Result<Done> {
+        // the list as it is now: an archive the first try made is found
+        let list: FragmentList = c.call_as(c.get("/api/fragments")?)?;
         let mut spool = Spool::new(kinds.clone())?;
         let (problems, files) = read(source(Some(c), &path, layout.as_deref())?, &mut spool, upload_max, own.as_deref(), kept_max)?;
         let (archive, made) = archive(c, &list)?;
@@ -1005,14 +1007,18 @@ MEDIA:/data/workspace/out/report.docx',{t0});
     }
 
     fn import_home(dir: &Path) -> (Spool, files::Counted) {
-        import_home_keeping(dir, files::KEPT_MAX_BYTES)
+        let (spool, counted) = import_home_keeping(dir, files::KEPT_MAX_BYTES);
+        assert!(spool.refused.is_empty(), "{:?}", spool.refused.iter().map(|r| &r.why).collect::<Vec<_>>());
+        (spool, counted)
     }
 
+    /// A home read as an import reads it, keeping at most `kept_max` bytes
+    /// of its files: its conversations refused or not.
     fn import_home_keeping(dir: &Path, kept_max: u64) -> (Spool, files::Counted) {
         let layout = "../templates/skills/skills/productivity/import-agent-home/profiles/finite-computer.layout.json";
         let mut spool = Spool::new(BTreeSet::new()).unwrap();
         let (problems, counted) = read(source(None, dir, Some(layout)).unwrap(), &mut spool, fragment_proto::limits::BLOB_MAX_BYTES, None, kept_max).unwrap();
-        assert!(problems.is_empty() && spool.refused.is_empty(), "{problems:?}");
+        assert!(problems.is_empty(), "{problems:?}");
         (spool, counted.expect("a home's files are counted"))
     }
 
@@ -1073,6 +1079,24 @@ MEDIA:/data/workspace/out/report.docx',{t0});
         assert_eq!((counted.store, counted.kept, counted.left, counted.not_imported), (4, 0, 4, 0));
     }
 
+    /// Goal: a `MEDIA:` tag of a huge path (no spaces, half a million
+    /// parts) is read in bounded time, and said not moved.
+    #[test]
+    fn a_huge_path_reads_quickly() {
+        let dir = tempdir();
+        std::fs::create_dir_all(dir.join("agent/attachments")).unwrap();
+        std::fs::create_dir_all(dir.join("agent/hermes-home")).unwrap();
+        hermes::tests::database(
+            &dir.join("agent/hermes-home/state.db"),
+            "INSERT INTO sessions VALUES ('h','finitechat',NULL,NULL,'m',NULL,NULL,1790000000,NULL,NULL,'Huge',NULL,NULL);
+             INSERT INTO messages (session_id,role,content,timestamp) VALUES ('h','assistant','MEDIA:/' || replace(hex(zeroblob(500000)), '00', 'a/') || 'x.png',1790000000);",
+        );
+        let t = std::time::Instant::now();
+        let (_, counted) = import_home(&dir);
+        assert!(t.elapsed() < std::time::Duration::from_secs(10), "{:?}", t.elapsed());
+        assert_eq!(counted.not_moved, 1);
+    }
+
     /// Goal: two homes imported into one archive keep a folder each, named
     /// for its home; the same home again is the same folder.
     #[test]
@@ -1086,6 +1110,18 @@ MEDIA:/data/workspace/out/report.docx',{t0});
         assert_eq!((a.len(), b.len()), (1, 1));
         assert_ne!(a, b, "a folder each");
         assert_eq!(folder(&first), a, "the same home, the same folder");
+        // homes with no conversation: each named for its store's files
+        let bare = |name: &str| {
+            let dir = tempdir();
+            std::fs::create_dir_all(dir.join(format!("agent/attachments/{}", "ab".repeat(32)))).unwrap();
+            std::fs::write(dir.join(format!("agent/attachments/{}/{name}", "ab".repeat(32))), name).unwrap();
+            std::fs::create_dir_all(dir.join("agent/hermes-home")).unwrap();
+            hermes::tests::database(&dir.join("agent/hermes-home/state.db"), "");
+            folder(&dir)
+        };
+        let (c, d) = (bare("one.pdf"), bare("two.pdf"));
+        assert_eq!((c.len(), d.len()), (1, 1));
+        assert_ne!(c, d, "two homes with no conversation keep a folder each");
     }
 
     /// Goal: a chat already archived without its files (Hermes' read 20)
@@ -1157,10 +1193,8 @@ MEDIA:/data/workspace/out/report.docx',{t0});
                 half = session::SESSION_MAX_BYTES / 2
             ),
         );
-        let layout = "../templates/skills/skills/productivity/import-agent-home/profiles/finite-computer.layout.json";
-        let mut spool = Spool::new(BTreeSet::new()).unwrap();
-        let (_, counted) = read(source(None, &dir, Some(layout)).unwrap(), &mut spool, fragment_proto::limits::BLOB_MAX_BYTES, None, files::KEPT_MAX_BYTES).unwrap();
-        let counted = counted.unwrap();
+        // budget for that one file alone: the refused chat's charge is given back
+        let (spool, counted) = import_home_keeping(&dir, pdf.len() as u64);
         assert_eq!(spool.refused.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(), ["big"], "the chat is refused");
         let all = hermes::tests::spooled(&spool);
         let folder: Vec<String> = all.iter().filter(|s| s.kind == Kind::Files).flat_map(|s| s.messages.iter().flat_map(|m| m.attachments.iter().map(|a| a.name.clone()))).collect();

@@ -47,6 +47,9 @@ pub const KEPT_MAX_BYTES: u64 = session::ARCHIVE_MAX_BYTES / 2;
 /// a long line of prose after a tag is never searched word by word.
 const PATH_WORDS_MAX: usize = 16;
 const PATH_BYTES_MAX: usize = 1024;
+/// An old path's parts a tail is looked up by, at most: the home's own
+/// paths are this deep at most, so a longer one is matched by its last.
+const TAIL_PARTS_MAX: usize = 32;
 /// The agent's own copy of a file it sent (not the store's), kept beside
 /// its chat, at most: a larger one stays with the old home's files.
 const OWN_COPY_MAX_BYTES: u64 = 32 * 1024 * 1024;
@@ -93,6 +96,8 @@ struct Named {
 /// files it (`HomeFiles::settle`): a conversation refused keeps none.
 #[derive(Default)]
 struct Pending {
+    /// The bytes it kept, charged to `kept_bytes`: given back if refused.
+    bytes: u64,
     /// The store's files it named that nothing else named before.
     named: BTreeSet<String>,
     beside: BTreeSet<String>,
@@ -157,8 +162,11 @@ impl<'a> HomeFiles<'a> {
             }
             counted.unread = src.skipped.iter().filter(|e| e.path.starts_with(store.as_str())).count();
         }
+        // named for the old agent of a stage; else, until `set_home` names
+        // it for the home's first conversation, for its store's files
         let old = src.stage_id().and_then(|s| s.split('.').next()).filter(|o| !o.is_empty());
-        let folder_id = old.map_or_else(|| "files".to_string(), |o| format!("files-{o}"));
+        let listed: Vec<&str> = store.as_deref().map(|s| src.under(s).map(|e| e.path.as_str()).collect()).unwrap_or_default();
+        let folder_id = old.map_or_else(|| format!("files-{}", &blob::sha256_hex(listed.join("\n").as_bytes())[..12]), |o| format!("files-{o}"));
         let file_max = file_max.min(fragment_proto::limits::BLOB_MAX_BYTES);
         HomeFiles { src, store, by_name, file_max, kept_max, kept_bytes: 0, read: HashMap::new(), named: BTreeSet::new(), beside: BTreeSet::new(), left_beside: BTreeSet::new(), pending: Pending::default(), folder_id, counted }
     }
@@ -181,9 +189,10 @@ impl<'a> HomeFiles<'a> {
     fn find(&self, path: &str) -> Option<&'a Entry> {
         let path = path.strip_prefix("~/").unwrap_or(path);
         let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
-        if parts.contains(&"..") {
+        if parts.contains(&"..") || path.len() > 4 * PATH_BYTES_MAX {
             return None;
         }
+        let parts = &parts[parts.len().saturating_sub(TAIL_PARTS_MAX)..];
         (0..parts.len().saturating_sub(1)).find_map(|i| self.src.get(&parts[i..].join("/")))
     }
 
@@ -305,6 +314,7 @@ impl<'a> HomeFiles<'a> {
                 }
                 match self.keep(e, spool, if own { OWN_COPY_MAX_BYTES } else { u64::MAX })? {
                     Kept::File(a) => {
+                        self.pending.bytes += a.size;
                         if self.in_store(e) {
                             self.pending.beside.insert(e.path.clone());
                         } else {
@@ -344,6 +354,7 @@ impl<'a> HomeFiles<'a> {
             self.counted.own_copies += p.own_copies;
             self.counted.not_moved += p.not_moved;
         } else {
+            self.kept_bytes -= p.bytes;
             for path in p.named {
                 self.named.remove(&path);
             }
