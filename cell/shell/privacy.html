@@ -44,42 +44,40 @@
 <ul>
 <li><strong>Cloudflare:</strong> hosting, storage, your computer, some AI models, and our email.</li>
 <li><strong>code.storage:</strong> stores your apps' files.</li>
-<li><strong>WorkOS:</strong> sign-in, and the services you connect.</li>
+<li><strong>WorkOS:</strong> sign-in, and the accounts you connect (such as Google).</li>
 <li><strong>Stripe:</strong> payments.</li>
 <li><strong>OpenRouter:</strong> only if you turn on its models: sends your agents' requests to them, with zero data retention.</li>
 <li><strong>Tool services:</strong> when your agent uses one of these tools, the request goes to that service: X, Firecrawl, fal, Browser Use, Perplexity, xAI, ElevenLabs.</li>
-<li><strong>Services you connect:</strong> only the ones you connect (see "Connected services" below).</li>
+<li><strong>Google:</strong> only if you connect your Google account (see below).</li>
 <li><strong>Your browser's push service:</strong> only if you turn on notifications. The message is encrypted for your device.</li>
 </ul>
 
 <p>Your agents can also visit websites and use other services when you ask them to. Those see what your agent sends them.</p>
 
-<h2>Connected services</h2>
-
-<p>You can connect services you already use, such as Google, Microsoft 365, Linear or monday.com, so your agents can work with them. None is connected until you connect it. When you connect one, you approve access on the service's own page, and where it offers the choice, you pick read only or read and write. We use it only so your agents can do the work you give them, including tasks you've set them to run later.</p>
-
-<ul>
-<li><strong>What they can use:</strong> what you allowed when you connected. With read and write, they can also create or change things there when you ask.</li>
-<li><strong>Where it goes:</strong> the parts of a service's data a request needs go to the AI model running your agent. By default that's Finite Private: models we run on trusted execution environments, secure hardware where even we can't see the requests or the data in them. If you turn on other models, your requests go through OpenRouter, with zero data retention; if you connect a model account of your own, they go to that provider under your terms with them.</li>
-<li><strong>What we keep:</strong> WorkOS holds the sign-in tokens that let your agents reach the service; we don't hand them to your agents or your browser. We keep only what your agent saves for you, such as a chat, a file or an app, until you delete it.</li>
-<li><strong>Who can see it:</strong> people at Finite don't read data from your connected services, unless you ask us to for support, or we must for security or by law.</li>
-<li><strong>Deleting it:</strong> disconnect the service in Settings. That deletes its sign-in tokens and, where the service supports it, revokes our access there too. You can also remove Finite's access in the service's own settings. Delete what your agents saved from your computer, or email support@finite.computer and we'll delete it within 30 days.</li>
-</ul>
-
-<p>We don't share data from your connected services otherwise, sell it, use it for advertising, or train AI models on it.</p>
-
 <h2>Google data</h2>
 
-<p>Everything under "Connected services" applies to your Google data. If you connect Google, your agents can use your Gmail, Calendar, Drive, Docs, Sheets, Slides and contacts, as you allow. With read and write, they can also send mail you ask them to send, and create or change events and files.</p>
+<p>If you connect Google, your agents use it only to do what you ask. When you connect, you choose read only or read and write, and Google shows you exactly what you're allowing.</p>
+
+<ul>
+<li><strong>What they can use:</strong> your Gmail, Calendar, Drive, Docs, Sheets, Slides and contacts, as you allow. With read and write, they can also send mail you ask them to send, and create or change events and files.</li>
+<li><strong>Where it goes:</strong> the parts of your Google data a request needs go to the AI model running your agent. By default that's Finite Private: models we run on trusted execution environments, secure hardware where even we can't see the requests or the data in them. If you turn on other models, your requests go through OpenRouter, with zero data retention; if you connect a model account of your own, they go to that provider under your terms with them.</li>
+<li><strong>What we keep:</strong> WorkOS holds the sign-in tokens that let your agents reach Google; we don't hand them to your agents or your browser. We keep only what your agent saves for you, such as a chat, a file or an app, until you delete it.</li>
+<li><strong>Who can see it:</strong> people at Finite don't read your Google data, unless you ask us to for support, or we must for security or by law.</li>
+<li><strong>Deleting it:</strong> disconnect Google in Settings to revoke our access. Delete what your agents saved from your computer, or email support@finite.computer and we'll delete it.</li>
+</ul>
 
 <p>We don't share your Google data otherwise, sell it, use it for advertising, or train AI models on it. Our use of information received from Google APIs adheres to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including the Limited Use requirements.</p>
+
+<h2>Other connected services</h2>
+
+<p>If you connect another service, such as monday.com, your agents use its data to do what you ask. The parts of it a request needs go to the AI model running your agent, the same way as Google data above.</p>
 
 <h2>Your choices</h2>
 
 <ul>
 <li><strong>Download</strong> everything that's yours from Settings → Your data.</li>
-<li><strong>Disconnect</strong> a connected service in Settings.</li>
-<li><strong>Delete</strong> your account and everything in it by emailing support@finite.computer; we'll delete it within 30 days. We keep payment records only as the law requires.</li>
+<li><strong>Disconnect</strong> a connected account in Settings.</li>
+<li><strong>Delete</strong> your account and everything in it by emailing support@finite.computer. We keep payment records only as the law requires.</li>
 </ul>
 
 <h2>Cookies</h2>
