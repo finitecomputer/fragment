@@ -387,6 +387,18 @@ sudo systemctl start fragment-box-cert          # run it now
 **To add a name,** add it to `LEGO_DOMAINS` in `/etc/fragment-box/cert.env`
 and run the service now: lego gets a new certificate with every name.
 
+**To renew now, before it's due** (if the certificate's key may have
+leaked), run the script once with lego told to renew. It gets a new key
+and certificate, and gives them to nginx:
+
+```sh
+sudo systemd-run --wait --pipe -p EnvironmentFile=/etc/fragment-box/cert.env \
+  -E LEGO_RENEW_FORCE=true -E LEGO_NO_RANDOM_SLEEP=true /usr/local/sbin/fragment-box-cert
+```
+
+Let's Encrypt issues at most 5 certificates for the same names each
+week, so keep this for when it's needed.
+
 **If the daily health check shows the service failed,** or the expiry
 date is less than 14 days away, read its log: lego says what went wrong
 (often the DNS token, expired or without access to the zone). Fix it, and
