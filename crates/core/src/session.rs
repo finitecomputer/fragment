@@ -48,6 +48,10 @@ pub const SESSIONS_MAX: usize = 18_000;
 pub const ARCHIVE_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 const _: () = assert!(SESSIONS_MAX + 2_000 <= crate::export::limits::FILES_MAX, "an archive's files fit its person's export");
 const _: () = assert!(2 * ARCHIVE_MAX_BYTES <= crate::export::limits::FRAGMENT_MAX_BYTES, "an archive's bytes fit its person's export");
+/// The files an archive holds, at most (its conversations, the files they
+/// hold, its indexes and manifest): what a person's export takes of one
+/// fragment's files, less a margin for an agent's own.
+pub const FILES_MAX: usize = crate::export::limits::FILES_MAX - 100;
 /// One conversation's file: one larger is refused, and the rest imported.
 pub const SESSION_MAX_BYTES: usize = 8 * 1024 * 1024;
 /// A tool's output, an assistant's reasoning, and a tool call's arguments

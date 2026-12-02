@@ -318,8 +318,10 @@ fn moved_home_files(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, home
         b.eval_in_frame(page, name, "[...document.querySelectorAll('ul.sessions a')].some((a) => a.querySelector('strong')?.textContent === 'Files from your old agent' && a.querySelector('small')?.textContent.endsWith('1 file'))").is_ok_and(|v| v == true)
     });
     s.ok("the archive's list shows the files no chat names, a folder of their own", foldered, b.eval_in_frame(page, name, "document.body.innerText.slice(0, 400)").unwrap_or_default());
-    b.eval_in_frame(page, name, "(location.href = './?s=hermes-files', true)")?;
-    let folder = "?s=hermes-files";
+    // the folder is named for its home: its first conversation's id
+    let folder = format!("?s=hermes-files-{}", &hex::encode(sha2::Sha256::digest(b"e2e_moved"))[..12]);
+    b.eval_in_frame(page, name, &format!("(location.href = './{folder}', true)"))?;
+    let folder = folder.as_str();
     let opened = s.eventually(wait, || b.eval_in_frame(page, folder, "[...document.querySelectorAll('a.archive-file')].map((a) => a.textContent).join() === 'voice.ogg'").is_ok_and(|v| v == true));
     let shown = b.eval_in_frame(page, folder, "({ title: document.querySelector('.archive-head h1')?.textContent, continues: !!document.querySelector('.archive-continue') })")?;
     s.ok("the folder opens its file, and offers no Continue", opened && shown == json!({ "title": "Files from your old agent", "continues": false }), &shown);
