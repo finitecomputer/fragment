@@ -694,3 +694,89 @@ fn an_attachment_is_withheld_on_sight() {
     let brain = d.files("brain");
     assert!(brain.contains_key("Notes/b.md") && brain.contains_key("Notes/m.md") && !brain.keys().any(|p| p.contains(".pdf")), "{brain:?}");
 }
+
+/// Goal (FIN-902): when `survey.json` or `stage.json` carries
+/// `restricted_folders` for the old organization Brain, `start` leaves those
+/// folders (and their assets) out by default unless `--include-restricted`
+/// explicitly opts in, `copied` persists those facts into `<id>.json` so a
+/// later manual setup without `survey.json` still honors them, and a missing
+/// `--restricted-file` fails closed.
+#[test]
+fn restricted_folders_default_out_and_survive_copied() {
+    let d = Dir::new("restricted-default-out");
+    let secret_note = "---\nresource: raw/assets/board.pdf\n---\nboard minutes";
+    let at10 = Old {
+        sequence: 10,
+        folders: vec![("General", "g", true), ("Leadership", "l", true), ("Notes", "n", true)],
+        pages: vec![("General/a.md", "a", 1, "a1"), ("Leadership/m.md", "m", 1, secret_note), ("Notes/n.md", "n", 1, "n1")],
+    };
+    let survey = json!({
+        "restricted_folders": [{
+            "brain": OLD,
+            "members": 8,
+            "folders": [{
+                "path": "Leadership",
+                "access": "restricted",
+                "readers": ["alice@org.test", "bob@org.test"]
+            }]
+        }]
+    });
+    d.put("survey.json", &survey.to_string());
+    d.stage("founder", &at10, &[]);
+    d.put("founder/Leadership/raw/assets/board.pdf", "board-pdf");
+    // `copied --restricted-file` persists restricted_folders into founder.json
+    d.run(&["copied", "--restricted-file", "survey.json", OLD, "founder.json", "founder"]).unwrap();
+    let founder_json: Value = serde_json::from_str(&d.read("founder.json").unwrap()).unwrap();
+    assert_eq!(founder_json["restricted_folders"][0]["folders"][0]["path"], "Leadership");
+
+    // 1. Default `start` (without `--restricted-file`, reading founder.json) leaves Leadership out
+    d.lay();
+    let started = d.run(&["start", OLD, "founder.json", "brain", "founder"]).unwrap();
+    assert_eq!(started["shared"], json!(["General", "Notes"]));
+    assert_eq!(started["not shared"], json!(["Leadership"]));
+    assert_eq!(started["restricted_left_out"], json!(["Leadership"]));
+    assert_eq!(started["withheld"], json!(["Leadership/raw/assets/board.pdf"]));
+    assert!(!d.files("brain").keys().any(|p| p.starts_with("Leadership/")), "restricted folder removed from push");
+
+    // Teammate catch-up never brings the restricted folder back in
+    let at20 = Old {
+        sequence: 20,
+        folders: vec![("General", "g", true), ("Leadership", "l", true), ("Notes", "n", true)],
+        pages: vec![("General/a.md", "a", 2, "a2"), ("Leadership/m.md", "m", 2, "m2"), ("Notes/n.md", "n", 1, "n1")],
+    };
+    d.copy("t20", &at20, &[]);
+    let caught = d.catch_up("t20");
+    assert_eq!(caught["updated"], 1);
+    assert_eq!(caught["unshared"], json!(["Leadership"]));
+    assert!(!d.files("brain").keys().any(|p| p.starts_with("Leadership/")));
+
+    // 2. Explicit `--include-restricted` allows creating a separate private brain for that folder
+    let p = Dir::new("restricted-opt-in");
+    p.put("stage.json", &json!({"stage": "old.p1.1", "manifest": survey}).to_string());
+    p.copy("founder", &at10, &[]);
+    p.put("founder/Leadership/raw/assets/board.pdf", "board-pdf");
+    p.lay();
+    let private_started = p
+        .run(&[
+            "start",
+            "--restricted-file",
+            "stage.json",
+            "--include-restricted",
+            "Leadership",
+            OLD,
+            "founder.json",
+            "brain",
+            "founder",
+            "General",
+            "Notes",
+        ])
+        .unwrap();
+    assert_eq!(private_started["shared"], json!(["Leadership"]));
+    assert!(private_started.get("restricted_left_out").is_none(), "opted-in folder not in restricted_left_out: {private_started}");
+    assert_eq!(p.read("brain/Leadership/m.md").as_deref(), Some(secret_note));
+    assert!(p.read("brain/General/a.md").is_none());
+
+    // 3. Missing --restricted-file fails closed
+    let err = p.run(&["start", "--restricted-file", "does-not-exist.json", OLD, "founder.json", "brain", "founder"]).unwrap_err();
+    assert!(err.starts_with("STOP:"), "{err}");
+}

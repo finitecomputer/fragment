@@ -19,8 +19,11 @@ choice.
   (`personal`, or `organization` for a team's). A move's stage adds its
   `versions` there too: the old brain's own record of which version of
   each page the copy holds, and which folders the old agent could read.
-  `finite-computer.brains.py`, beside this profile, reads it ("Brains, as
-  brains"); you never need to.
+  A move's stage manifest (and `survey.json`) may also carry
+  `restricted_folders`: organization Brain folders whose audience on the
+  old Finite was narrower than the full team, with their access mode and
+  readers. `finite-computer.brains.py`, beside this profile, reads both
+  ("Brains, as brains"); you never need to.
 - `sites/<site>.json`: a site's old address (`url`), whether it was
   public (`visibility`), the folder it served (`path`), and whether it was
   a single-page app (`spa`).
@@ -116,12 +119,20 @@ in only what changed since ("Once you are in the real one"):
 ```sh
 W="$HOME/home-import/work/brains/<id>" H="$HOME/home-import/home/workspace/finitebrain/<id>" && \
 { fragment home extract <source> workspace/finitebrain/<id>.json --to "$HOME/home-import/home" --layout <L> || true; } && \
-python3 -I "<profiles>/finite-computer.brains.py" start <id> "$H.json" "$W" "$H" <each folder left out, quoted>
+python3 -I "<profiles>/finite-computer.brains.py" start --restricted-file "$HOME/home-import/survey.json" <id> "$H.json" "$W" "$H" <each folder left out, quoted>
 ```
 
 End it with each folder you leave out ("If no one brings it over"), as
 `ls` names it; for a brain you keep whole, with none. Never remove one
-yourself: it does, with or without versions. It shares only the folders
+yourself: it does, with or without versions. When `survey.json` (or the
+copy's `<id>.json`) carries `restricted_folders` for `<id>`, `start`
+leaves those restricted folders out automatically (`restricted_left_out`)
+unless you pass `--include-restricted "<folder>"` (use that only when
+making a separate private brain for that folder's readers, or if your
+owner explicitly confirms everyone in the brain may read it). If no
+`survey.json` is on disk (for example, a manual setup later from a kept
+copy), omit `--restricted-file`: `start` still reads any
+`restricted_folders` saved inside `$H.json`. It shares only the folders
 the brain holds now: a folder made later in the old brain, or one left
 out, never comes in by a catch-up. It takes out of the push (`removed`)
 each folder left out, one your old agent couldn't read, and the assets
@@ -178,7 +189,7 @@ C="$HOME/old-finite-brains/<id>" H="$HOME/home-import/home/workspace/finitebrain
 fragment home extract <source> workspace/finitebrain/<id> --to "$HOME/home-import/home" --layout <L> && \
 mkdir -p "$C" && \
 tar -C "$H" --exclude=AGENTS.md --exclude=_index.md --exclude=.keep --exclude=_wiki --exclude='*/.*' -cf - . | tar -C "$C" -xf - && \
-{ fragment home extract <source> workspace/finitebrain/<id>.json --to "$HOME/home-import/home" --layout <L> && cp "$H.json" "$C.json" && python3 -I "<profiles>/finite-computer.brains.py" copied <id> "$C.json" "$H" || echo "no versions: this copy is compared by hand"; } && \
+{ fragment home extract <source> workspace/finitebrain/<id>.json --to "$HOME/home-import/home" --layout <L> && cp "$H.json" "$C.json" && python3 -I "<profiles>/finite-computer.brains.py" copied --restricted-file "$HOME/home-import/survey.json" <id> "$C.json" "$H" || echo "no versions: this copy is compared by hand"; } && \
 ls "$C" && find "$C" -type f | wc -l
 ```
 
@@ -289,11 +300,20 @@ wait for each answer:
    accepts that invite, and you catch it up as above instead.
 2. **Who should read which folders?** On the old Finite a folder could be
    kept to some of the team; here everyone a brain is shared with reads
-   all of it. Name its folders (`ls "$HOME/old-finite-brains/<id>"`), and
-   ask which, if any, only some should read. Leave those out of the new
-   brain (each can be a brain of its own, made the same way, keeping
-   just that folder, for those people), and never copy from a narrower
-   brain into a wider one.
+   all of it. Check `restricted_folders` for `<id>` in
+   `$HOME/home-import/survey.json` or `$HOME/old-finite-brains/<id>.json`
+   first. When restricted folders are listed there, show your owner the
+   exact split upfront: which folders were team-wide, and which were
+   restricted (naming each folder and its listed readers). Propose
+   leaving the restricted folders out of the team-wide brain (which
+   `finite-computer.brains.py start` does by default) and making a
+   separate private brain for each restricted folder (or group with the
+   same readers) using `--include-restricted "<folder>"` and inviting
+   only those readers. When no `restricted_folders` are listed, name its
+   folders (`ls "$HOME/old-finite-brains/<id>"`) and ask which, if any,
+   only some should read. Leave those out of the new brain (each can be
+   a brain of its own, made the same way, keeping just that folder, for
+   those people), and never copy from a narrower brain into a wider one.
 
 Then make it as above, from the copy: the same steps, with `H` the
 copy's folder (`$HOME/old-finite-brains/<id>`, so its name file is
