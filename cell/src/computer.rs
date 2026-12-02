@@ -898,12 +898,10 @@ impl Count {
     /// nothing but the whole of it.
     async fn counted(&self, env: &Env, sql: &SqlStorage, mut stored: Stored) -> CellResult<Stored> {
         // its disk's objects by life, FPAC's names alone: what each life wrote
-        let mut lives: std::collections::BTreeMap<u64, written::Life> = std::collections::BTreeMap::new();
+        let mut lives = Vec::new();
         let mut by_life = |name: &str, size: u64| {
             if let Some(epoch) = fpac::object_epoch(name) {
-                let life = lives.entry(epoch).or_default();
-                life.bytes = life.bytes.saturating_add(size);
-                life.objects += 1;
+                written::Life::add(&mut lives, epoch, size);
             }
         };
         let disk = match &self.disk {
