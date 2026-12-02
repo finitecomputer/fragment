@@ -650,10 +650,10 @@ put on disks.
   stop has ended. A disk's stop is never its owner's time: its awake
   time is metered to its stop's beginning (docs/ledger.md). A crash loses at most what its daemon had not shipped, about a
   second of synced writes: the next mount replays the life's segments
-  past its last checkpoint, and reads every file as that life last left
-  it (FPAC v0.1.3: a pack the wake fetches only fills its cache where
-  the disk's map agrees; v0.1.2 could hand a crash's next wake a file
-  block as it stood before the crash, FIN-933).
+  past its last checkpoint, up to the last flush that shipped whole. The
+  packs a wake fetches only fill its cache where the disk's map agrees
+  (FPAC v0.1.3; v0.1.2 could hand a crash's next wake a file block as it
+  stood before the crash, FIN-933, and a page it then wrote keeps that).
 - **No saves of its own.** A disk is saved only for its owner's export:
   the export asks its computer for a save taken after it began, which is
   taken awake under the hold as any awake save (waking it, so an export
