@@ -73,6 +73,8 @@ bound LiveOut.result.message default null
 bound LiveOut.result.status default null
 bound LiveOut.result.status range u16
 bound LiveOut.subscribed.next range i64
+bound Lives.agents default {}
+bound Lives.apps default {}
 bound Manifest.attempt range u32
 bound Manifest.bytes range u64
 bound Manifest.files range u64
@@ -137,6 +139,7 @@ bound RosterAgent.sites default []
 bound RosterTaken.bound range u32
 bound RosterTaken.withdrawn range u32
 bound Secret.apps default []
+bound Secret.lives default {}
 bound Secret.setAt range i64
 bound SecretAsk.expiresAt range i64
 bound Seen.unread range u32
@@ -363,6 +366,8 @@ field LiveOut.subscribed.channel required string
 field LiveOut.subscribed.more required boolean
 field LiveOut.subscribed.next required integer
 field LiveOut.subscribed.type required "subscribed"
+field Lives.agents optional map<string|null>
+field Lives.apps optional map<string|null>
 field Mailbox.commands required array<Command>
 field Manifest.attempt required integer
 field Manifest.bytes required integer
@@ -496,6 +501,7 @@ field SearchAnswer.messages required array<MessageHit>
 field Secret.agents required array<string>
 field Secret.apps optional array<AppUse>
 field Secret.hosts required array<string>
+field Secret.lives required Lives
 field Secret.name required string
 field Secret.place required Place
 field Secret.setAt required integer
@@ -949,6 +955,7 @@ type LiveOut.result.#1.503.error out enum open
 type LiveOut.result.#1.507 out object
 type LiveOut.result.#1.507.error out enum open
 type LiveOut.subscribed out object
+type Lives out object
 type Mailbox out object
 type Manifest both object
 type Mark out enum

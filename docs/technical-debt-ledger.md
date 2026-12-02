@@ -38,6 +38,23 @@ unfinished design, not debt.
 - **Delete when:** the Vault tells an ask's end on a socket the agent's CLI
   holds (as the list's watch tells a page), and the CLI waits on it.
 
+## The app's yes to a fragment names no life
+
+- **Shortcut:** a yes given on the platform's own page ("Continue to X as
+  you?") names the life of the name it asked about, and holds only while
+  that is still the name's (`Mint::life`, `site_signin::still_its_life`;
+  FIN-678). The iPhone app asks the person itself and then signs
+  `POST /api/f/{name}/session` with `consent: true`, which names no life,
+  so its yes is taken for whatever life holds the name as it is sent.
+- **Why:** naming the life there is a change to that route's body and to
+  the app, which shows its own confirmation; the platform's page was
+  fixed first (Codex on #1548).
+- **Risk:** someone who leaves the app's confirmation open while its
+  fragment is deleted and its name made again by someone else, then says
+  yes, signs in to the new fragment, which learns who they are.
+- **Delete when:** the app sends the life its first ask answered (the
+  route's answer carries it), and the route refuses a yes naming none.
+
 ## Seats held before their history began have no entry
 
 - **Shortcut:** an org's seat history (docs/billing.md, "Seat history")

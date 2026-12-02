@@ -572,7 +572,11 @@ impl RegistryCell {
         let members = rows.into_iter().map(|r| r.m.wire(r.latest)).collect::<CellResult<Vec<_>>>()?;
         let invoiced = self.invoiced(&org_row.id)?;
         let payer = self.payer_of(&org_row.id)?;
-        Ok(OrgView { id: org_row.id, name: org_row.name, created_at: org_row.created_at, members, payer, invoiced })
+        let trial_end = match org_row.status()? {
+            Some(Status::Trialing) => self.trial_end_of(&org_row.id)?,
+            _ => None,
+        };
+        Ok(OrgView { id: org_row.id, name: org_row.name, created_at: org_row.created_at, members, payer, invoiced, trial_end })
     }
 
     fn sync_seat(&self, b: SyncSeat) -> CellResult<()> {
