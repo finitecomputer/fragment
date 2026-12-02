@@ -528,16 +528,23 @@ impl FragmentCell {
         let (place, place_key, now) = (self.name()?, self.must(MetaKey::Npub)?, js::now_ms());
         // the version and its asks read in one step, after the awaits above
         let version = self.told_of(&t.agent)?.map_or(t.version, |t| t.version);
+        // a room its owner shared it into (FIN-896): one of their chats,
+        // their door's too; there anyone's ask is told as its owner's
+        let owner = self.agent_members()?.into_iter().find(|m| npub::display(&m.principal) == t.agent).and_then(|m| m.owner).map(|o| npub::display(&o));
+        let room = self.kind()? == FragmentKind::Chat && owner.as_deref() == Some(npub::display(&self.must(MetaKey::Owner)?).as_str());
+        let owner = owner.unwrap_or_default();
         // one an asker, every asker (past the most an agent fragment holds,
-        // one more, which it holds as no one's)
+        // one more, which it holds as no one's), its owner's first, never
+        // the one cut
         let open: Vec<Open> = self.typed(
-            "SELECT asker, MAX(seq) AS seq, MAX(COALESCE(until, at + ?)) AS until FROM asks WHERE agent = ? AND channel = ? AND (until IS NULL OR until > ?) AND at >= ? GROUP BY asker ORDER BY seq DESC LIMIT ?",
+            "SELECT asker, MAX(seq) AS seq, MAX(COALESCE(until, at + ?)) AS until FROM asks WHERE agent = ? AND channel = ? AND (until IS NULL OR until > ?) AND at >= ? GROUP BY asker ORDER BY asker = ? DESC, seq DESC LIMIT ?",
             vec![
                 SqlStorageValue::Integer(limits::TURN_HELD_MS),
                 t.agent.as_str().into(),
                 CHAT.into(),
                 SqlStorageValue::Integer(now),
                 SqlStorageValue::Integer(now - limits::TURN_HELD_MS),
+                owner.as_str().into(),
                 SqlStorageValue::Integer(limits::TURNS_HELD_MAX + 1),
             ],
         )?;
@@ -547,11 +554,6 @@ impl FragmentCell {
                 self.typed("SELECT proven, at, carried FROM asks WHERE agent = ? AND channel = ? AND seq = ?", vec![t.agent.as_str().into(), CHAT.into(), SqlStorageValue::Integer(o.seq)])?;
             proved.push(p.into_iter().next().ok_or_else(|| CellError::host("an ask read twice in one step is there both times"))?);
         }
-        // a room its owner shared it into (FIN-896): one of their chats,
-        // their door's too; there anyone's ask is told as its owner's
-        let owner = self.agent_members()?.into_iter().find(|m| npub::display(&m.principal) == t.agent).and_then(|m| m.owner).map(|o| npub::display(&o));
-        let room = self.kind()? == FragmentKind::Chat && owner.as_deref() == Some(npub::display(&self.must(MetaKey::Owner)?).as_str());
-        let owner = owner.unwrap_or_default();
         let keys = if proved.iter().any(|p| p.proven == 1) { crate::keys::mandate_keys(&self.env).await? } else { vec![] };
         let mut turns: Vec<PlaceTurn> = open
             .iter()
