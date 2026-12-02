@@ -185,7 +185,7 @@ rm -rf -- "$H" "$H.json" "$N" "$N.json" && \
 fragment home extract <source> workspace/finitebrain/<id> --to "$HOME/home-import/home" --layout <L> && \
 mkdir -p "$N" "$HOME/old-finite-brains" && \
 tar -C "$H" --exclude=AGENTS.md --exclude=_index.md --exclude=.keep --exclude=_wiki --exclude='*/.*' -cf - . | tar -C "$N" -xf - && \
-{ fragment home extract <source> workspace/finitebrain/<id>.json --to "$HOME/home-import/home" --layout <L> && cp "$H.json" "$N.json" && python3 -I "<profiles>/finite-computer.brains.py" copied <id> "$N.json" "$H" || echo "no versions: this copy is compared by hand"; } && \
+if E="$(fragment home extract <source> workspace/finitebrain/<id>.json --to "$HOME/home-import/home" --layout <L> 2>&1)"; then cp "$H.json" "$N.json" && { J="$(python3 -I "<profiles>/finite-computer.brains.py" copied <id> "$N.json" "$H" 2>&1)" && printf '%s\n' "$J" || case "$J" in *"NO VERSIONS"*) echo "no versions: this copy is compared by hand" ;; *) printf '%s\n' "$J" >&2; false ;; esac; }; else case "$E" in *"is no file or folder of this home"*) echo "no versions: this copy is compared by hand" ;; *) printf '%s\n' "$E" >&2; false ;; esac; fi && \
 rm -rf -- "$C" "$C.json" && mv -- "$N" "$C" && { [ ! -e "$N.json" ] || mv -- "$N.json" "$C.json"; } && \
 ls "$C" && find "$C" -type f | wc -l
 ```

@@ -663,10 +663,12 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
 
         // Fake `fragment home extract <stage_dir> <rel> --to <dest> --layout <L>`
+        // Matches real CLI stderr when absent, and simulates a transient read
+        // failure on `<id>.json` when `FAKE_FAIL_JSON=1`.
         let fake_fragment = bin.join("fragment");
         std::fs::write(
             &fake_fragment,
-            "#!/bin/sh\nset -eu\n[ \"$1\" = home ] && [ \"$2\" = extract ]\nsrc=\"$3\"\nrel=\"$4\"\ndest=\"$6\"\n[ -e \"$src/$rel\" ] || exit 1\nmkdir -p \"$(dirname \"$dest/$rel\")\"\ncp -R -- \"$src/$rel\" \"$dest/$rel\"\n",
+            "#!/bin/sh\nset -eu\n[ \"$1\" = home ] && [ \"$2\" = extract ]\nsrc=\"$3\"\nrel=\"$4\"\ndest=\"$6\"\nif [ \"${FAKE_FAIL_JSON:-0}\" = 1 ] && [ \"${rel%.json}\" != \"$rel\" ]; then echo \"stage read failed: 502 Bad Gateway\" >&2; exit 1; fi\nif [ ! -e \"$src/$rel\" ]; then echo \"\\\"$rel\\\" is no file or folder of this home\" >&2; exit 2; fi\nmkdir -p \"$(dirname \"$dest/$rel\")\"\ncp -R -- \"$src/$rel\" \"$dest/$rel\"\n",
         )
         .unwrap();
         std::fs::set_permissions(&fake_fragment, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -676,7 +678,7 @@ mod tests {
         let helper_bytes = bytes_of(skills, skills.file("skills/productivity/import-agent-home/profiles/finite-computer.brains.py").unwrap());
         std::fs::write(profiles.join("finite-computer.brains.py"), helper_bytes).unwrap();
         let path_env = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
-        let run_copy = |stage: &std::path::Path| -> bool {
+        let run_copy_env = |stage: &std::path::Path, fail_json: bool| -> bool {
             let script = block
                 .replace("<id>", "team-brain")
                 .replace("<source>", &stage.display().to_string())
@@ -687,11 +689,13 @@ mod tests {
                 .arg(&script)
                 .env("HOME", &home)
                 .env("PATH", &path_env)
+                .env("FAKE_FAIL_JSON", if fail_json { "1" } else { "0" })
                 .current_dir(&home)
                 .output()
                 .unwrap();
             out.status.success()
         };
+        let run_copy = |stage: &std::path::Path| run_copy_env(stage, false);
 
         let put = |base: &std::path::Path, rel: &str, text: &str| {
             let p = base.join(rel);
@@ -750,6 +754,16 @@ mod tests {
         assert_eq!(std::fs::read_to_string(home.join("old-finite-brains/team-brain/Field Notes/a.md")).unwrap(), "v2");
         let still_v2: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(home.join("old-finite-brains/team-brain.json")).unwrap()).unwrap();
         assert_eq!(still_v2["versions"]["sequence"], 2);
+
+        // Invalid: transient read failure fetching `<id>.json` fails the block
+        // and leaves BOTH the existing pages and prior version record intact
+        let stage_v2b = root.join("stage-v2b");
+        put(&stage_v2b, "workspace/finitebrain/team-brain/Field Notes/a.md", "v2b-uncommitted");
+        put(&stage_v2b, "workspace/finitebrain/team-brain.json", "{}");
+        assert!(!run_copy_env(&stage_v2b, true), "failed read of <id>.json must fail the block");
+        assert_eq!(std::fs::read_to_string(home.join("old-finite-brains/team-brain/Field Notes/a.md")).unwrap(), "v2", "prior pages intact after json read error");
+        let still_v2_after_json_err: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(home.join("old-finite-brains/team-brain.json")).unwrap()).unwrap();
+        assert_eq!(still_v2_after_json_err["versions"]["sequence"], 2, "prior version record intact after json read error");
 
         // Valid: new stage without `<id>.json` removes any stale `<id>.json` instead of pairing old versions with new files
         let stage_no_json = root.join("stage-no-json");
