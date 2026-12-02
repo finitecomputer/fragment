@@ -134,8 +134,8 @@ pub struct SeatStatus {
     pub guest: bool,
     pub offer: Option<Offer>,
     /// The features on for them that ship dark elsewhere (FIN-940,
-    /// `fragment_core::flags`), by name: their deployment's, for them or
-    /// their org. None from a platform before flags.
+    /// `fragment_core::flags`), by name: their deployment's, for everyone
+    /// or for them. None from a platform before flags.
     #[serde(default)]
     pub flags: Vec<String>,
 }
@@ -438,15 +438,14 @@ pub struct AdminFlags {
     pub flags: Vec<AdminFlag>,
 }
 
-/// A flag: on for `everyone`, or for the `people` (identities) and `orgs`
-/// (ids) it names; off when none of them.
+/// A flag: on for `everyone`, or for the `people` (identities) it names;
+/// off when neither.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AdminFlag {
     pub name: String,
     pub everyone: bool,
     pub people: Vec<String>,
-    pub orgs: Vec<String>,
 }
 
 /// The operators' glance (`GET /api/admin/glance`): who joined and signed

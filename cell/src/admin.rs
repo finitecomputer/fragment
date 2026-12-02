@@ -171,7 +171,7 @@ pub async fn route(mut req: Request, env: &Env) -> CellResult<Response> {
 /// Every flag this release knows, and whom its deployment's config turns
 /// it on for.
 fn admin_flags(cfg: &Config) -> fragment_proto::org::AdminFlags {
-    let flags = cfg.flags.every().into_iter().map(|(f, s)| fragment_proto::org::AdminFlag { name: f.name().into(), everyone: s.everyone, people: s.people.into_iter().collect(), orgs: s.orgs.into_iter().collect() });
+    let flags = cfg.flags.every().into_iter().map(|(f, s)| fragment_proto::org::AdminFlag { name: f.name().into(), everyone: s.everyone, people: s.people.into_iter().collect() });
     fragment_proto::org::AdminFlags { flags: flags.collect() }
 }
 

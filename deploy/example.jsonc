@@ -242,7 +242,7 @@
   // "support_url": "mailto:help@example.dev",
   // Features this deployment runs that ship dark elsewhere (feature flags,
   // FIN-940): each flag's name, and `true` (on for everyone) or
-  // `{"people": [npub…], "orgs": [org id…]}` (on for those alone).
+  // `{"people": [npub…]}` (on for them alone).
   // Operators read them in /admin's Health. Left out: every flag off.
   // "flags": { "computer_per_agent": true },
   // One file a person may send, at most, in bytes: the zone's request body

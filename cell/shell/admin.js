@@ -465,8 +465,7 @@ async function health() {
 // whom a flag is on for, in words
 function flagScope(g) {
   if (g.everyone) return "everyone";
-  const named = [...g.people, ...g.orgs];
-  return named.length ? named.join(", ") : "no one (off)";
+  return g.people.length ? g.people.join(", ") : "no one (off)";
 }
 
 let logNext = null;

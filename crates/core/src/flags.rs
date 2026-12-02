@@ -1,6 +1,6 @@
 //! Feature flags (FIN-940): one way to ship a merged feature dark and turn
-//! it on for a deployment, or only for some people or orgs, without a code
-//! change. A deployment's config names the flags that are on (`flags`,
+//! it on for a deployment, or only for some people, without a code change.
+//! A deployment's config names the flags that are on (`flags`,
 //! xtask/src/deploy.rs), rendered as the cell's `FRAGMENT_FLAGS`; a local
 //! stack (dev, the e2e, a self-hosted one) is handed the same JSON. Every
 //! place a flag decides asks `Flags::on`, and a flag that is off for them
@@ -14,6 +14,12 @@
 //! need this stand-in all the same; and its beta names no price. This is
 //! that stand-in alone, behind the one function a later move to Flagship
 //! would change.
+//!
+//! Not for orgs yet: a flag on for an org is on only where its check knows
+//! the org, and the first flag's checks (a computer, a ledger, the router
+//! making a computer) know their person alone, so it would be on in some
+//! places and off in others for the same person. A flag whose checks all
+//! know the org adds it here.
 //!
 //! A flag is turned on or off by changing its deployment's config and
 //! deploying it: one deploy, with no code change, and the config's history
@@ -54,38 +60,25 @@ impl Flag {
     }
 }
 
-/// The most people and orgs one flag may name: the config's variable is
-/// at most 5 KB (a Worker's), and a feature for more of them is on for
-/// everyone.
-pub const NAMED_MAX: usize = 50;
+/// The most people one flag may name: the config's variable is at most
+/// 5 KB (a Worker's), and a feature for more of them is on for everyone.
+pub const PEOPLE_MAX: usize = 50;
 
-/// Whom a flag is on for: everyone, or the people and orgs it names.
+/// Whom a flag is on for: everyone, or the people it names.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Scope {
     pub everyone: bool,
     /// People, each by their identity (an npub).
     pub people: BTreeSet<String>,
-    /// Orgs, each by its id (`org::valid_org_id`).
-    pub orgs: BTreeSet<String>,
 }
 
-/// Who a flag is asked about: the deployment as a whole, or a person, and
-/// the org they act in when the caller knows it. A flag on for some people
-/// or orgs is off for the deployment as a whole.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct For<'a> {
-    pub person: Option<&'a str>,
-    pub org: Option<&'a str>,
-}
-
-impl<'a> For<'a> {
+/// Who a flag is asked about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum For<'a> {
     /// The deployment as a whole: on only where a flag is on for everyone.
-    pub const DEPLOYMENT: For<'static> = For { person: None, org: None };
-
+    Deployment,
     /// A person, by their identity.
-    pub fn person(person: &'a str) -> For<'a> {
-        For { person: Some(person), org: None }
-    }
+    Person(&'a str),
 }
 
 /// A deployment's flags: those on, and for whom. Any flag not named is
@@ -102,10 +95,10 @@ impl Flags {
     }
 
     /// Flags as a config names them: a JSON object of flag names, each
-    /// `true` (on for everyone), `false` (off), or `{people?, orgs?}` (on
-    /// for those alone, at most `NAMED_MAX` of them). A name this release
-    /// doesn't know, any other value, a person who isn't an identity or an
-    /// org id that isn't one is refused, naming it.
+    /// `true` (on for everyone), `false` (off), or `{"people": [npub…]}`
+    /// (on for them alone, at most `PEOPLE_MAX`). A name this release
+    /// doesn't know, any other value, or a person who isn't an identity is
+    /// refused, naming it.
     pub fn parse(json: &str) -> Result<Flags, String> {
         let value: Value = serde_json::from_str(json).map_err(|e| format!("flags are a JSON object: {e}"))?;
         let Value::Object(entries) = value else { return Err("flags are a JSON object of flag names".into()) };
@@ -117,18 +110,18 @@ impl Flags {
                 Value::Bool(false) => continue,
                 Value::Bool(true) => Scope { everyone: true, ..Scope::default() },
                 Value::Object(o) => scope_of(&name, o)?,
-                _ => return Err(format!("flag {name}: true, false or {{\"people\", \"orgs\"}}")),
+                _ => return Err(format!("flag {name}: true, false or {{\"people\": [npub…]}}")),
             };
             on.insert(flag, scope);
         }
         Ok(Flags { on })
     }
 
-    /// Whether `flag` is on for `who`: on for everyone, or for the person,
-    /// or the org they act in, it names.
+    /// Whether `flag` is on for `who`: on for everyone, or for the person
+    /// it names.
     pub fn on(&self, flag: Flag, who: For<'_>) -> bool {
         let Some(scope) = self.on.get(&flag) else { return false };
-        scope.everyone || who.person.is_some_and(|p| scope.people.contains(p)) || who.org.is_some_and(|o| scope.orgs.contains(o))
+        scope.everyone || matches!(who, For::Person(p) if scope.people.contains(p))
     }
 
     /// The flags on for `who`, in `Flag::ALL`'s order: what a person's
@@ -145,26 +138,23 @@ impl Flags {
     }
 }
 
-/// A flag on for some: its people and orgs, checked.
+/// A flag on for some: its people, checked.
 fn scope_of(name: &str, o: serde_json::Map<String, Value>) -> Result<Scope, String> {
     let mut scope = Scope::default();
     for (key, list) in o {
-        let Value::Array(items) = list else { return Err(format!("flag {name}: {key} is a list")) };
-        let names = items.iter().map(|i| i.as_str().map(str::to_string).ok_or_else(|| format!("flag {name}: {key} lists strings"))).collect::<Result<Vec<_>, _>>()?;
-        match key.as_str() {
-            "people" => match names.iter().find(|p| !crate::npub::is_identity(p)) {
-                Some(p) => return Err(format!("flag {name}: {p:?} is no person's identity (an npub)")),
-                None => scope.people.extend(names),
-            },
-            "orgs" => match names.iter().find(|o| !crate::org::valid_org_id(o)) {
-                Some(o) => return Err(format!("flag {name}: {o:?} is no org's id")),
-                None => scope.orgs.extend(names),
-            },
-            other => return Err(format!("flag {name}: {other:?} is neither people nor orgs")),
+        if key != "people" {
+            return Err(format!("flag {name}: {key:?} is not people (a flag is on for everyone or for people)"));
+        }
+        let Value::Array(items) = list else { return Err(format!("flag {name}: people is a list")) };
+        for item in items {
+            match item.as_str().filter(|p| crate::npub::is_identity(p)) {
+                Some(p) => scope.people.insert(p.to_string()),
+                None => return Err(format!("flag {name}: {item} is no person's identity (an npub)")),
+            };
         }
     }
-    if scope.people.len() + scope.orgs.len() > NAMED_MAX {
-        return Err(format!("flag {name} names more than {NAMED_MAX} people and orgs: turn it on for everyone"));
+    if scope.people.len() > PEOPLE_MAX {
+        return Err(format!("flag {name} names more than {PEOPLE_MAX} people: turn it on for everyone"));
     }
     Ok(scope)
 }
@@ -173,43 +163,44 @@ fn scope_of(name: &str, o: serde_json::Map<String, Value>) -> Result<Scope, Stri
 mod tests {
     use super::*;
 
-    fn ana() -> String {
-        crate::npub::encode(&"a".repeat(64))
+    fn person(c: char) -> String {
+        crate::npub::encode(&c.to_string().repeat(64))
     }
 
     /// Goal: a flag named true is on for everyone, as the deployment and
     /// for any person; a flag named nowhere, or false, is off for all.
     #[test]
     fn a_flag_is_on_for_everyone_or_off() {
-        let ana = ana();
+        let ana = person('a');
         let on = Flags::parse(r#"{"computer_per_agent": true}"#).expect("valid");
-        assert!(on.on(Flag::ComputerPerAgent, For::DEPLOYMENT));
-        assert!(on.on(Flag::ComputerPerAgent, For::person(&ana)));
+        assert!(on.on(Flag::ComputerPerAgent, For::Deployment));
+        assert!(on.on(Flag::ComputerPerAgent, For::Person(&ana)));
         for off in [Flags::none(), Flags::parse("{}").expect("valid"), Flags::parse(r#"{"computer_per_agent": false}"#).expect("valid")] {
-            assert!(!off.on(Flag::ComputerPerAgent, For::DEPLOYMENT));
-            assert!(!off.on(Flag::ComputerPerAgent, For { person: Some(&ana), org: Some("org-0123456789abcdef") }));
+            assert!(!off.on(Flag::ComputerPerAgent, For::Deployment));
+            assert!(!off.on(Flag::ComputerPerAgent, For::Person(&ana)));
+            assert!(off.on_for(For::Person(&ana)).is_empty());
         }
     }
 
-    /// Goal: a flag on for some is on for the person or org it names and
-    /// no one else, and off for the deployment as a whole.
+    /// Goal: a flag on for some people is on for them and no one else, and
+    /// off for the deployment as a whole.
     #[test]
     fn a_flag_on_for_some_is_on_for_them_alone() {
-        let (ana, org) = (ana(), "org-0123456789abcdef");
-        let some = Flags::parse(&format!(r#"{{"computer_per_agent": {{"people": ["{ana}"], "orgs": ["{org}"]}}}}"#)).expect("valid");
-        assert!(some.on(Flag::ComputerPerAgent, For::person(&ana)));
-        assert!(some.on(Flag::ComputerPerAgent, For { person: Some("npub1other"), org: Some(org) }));
-        assert!(!some.on(Flag::ComputerPerAgent, For::person("npub1other")));
-        assert!(!some.on(Flag::ComputerPerAgent, For::DEPLOYMENT));
-        assert_eq!(some.on_for(For::person(&ana)), vec![Flag::ComputerPerAgent]);
-        assert!(some.on_for(For::person("npub1other")).is_empty());
-        assert_eq!(some.every(), vec![(Flag::ComputerPerAgent, Scope { everyone: false, people: [ana.clone()].into(), orgs: [org.to_string()].into() })]);
+        let (ana, ben) = (person('a'), person('b'));
+        let some = Flags::parse(&format!(r#"{{"computer_per_agent": {{"people": ["{ana}"]}}}}"#)).expect("valid");
+        assert!(some.on(Flag::ComputerPerAgent, For::Person(&ana)));
+        assert!(!some.on(Flag::ComputerPerAgent, For::Person(&ben)));
+        assert!(!some.on(Flag::ComputerPerAgent, For::Deployment));
+        assert_eq!(some.on_for(For::Person(&ana)), vec![Flag::ComputerPerAgent]);
+        assert!(some.on_for(For::Person(&ben)).is_empty());
+        assert_eq!(some.every(), vec![(Flag::ComputerPerAgent, Scope { everyone: false, people: [ana].into() })]);
         assert_eq!(Flags::none().every(), vec![(Flag::ComputerPerAgent, Scope::default())], "every flag is listed, off ones too");
     }
 
     /// Invalid: a flag this release doesn't know (one left behind after its
-    /// removal), a value that is neither, a person or org that isn't one,
-    /// an unknown key, and more named than `NAMED_MAX`.
+    /// removal), a value that is neither, a person who isn't an identity
+    /// (a 64-hex key included: a list names identities), orgs (not yet:
+    /// the module's docs), and more people than `PEOPLE_MAX`.
     #[test]
     fn a_config_this_release_cannot_read_is_refused() {
         let refused = |json: &str, says: &str| {
@@ -219,13 +210,14 @@ mod tests {
         refused(r#"{"computer_per_agnet": true}"#, "no flag \"computer_per_agnet\"");
         refused(r#"{"computer_per_agent": "on"}"#, "true, false");
         refused(r#"{"computer_per_agent": {"people": ["ana"]}}"#, "no person's identity");
-        refused(r#"{"computer_per_agent": {"orgs": ["acme"]}}"#, "no org's id");
-        refused(r#"{"computer_per_agent": {"teams": []}}"#, "neither people nor orgs");
-        refused(r#"{"computer_per_agent": {"people": "x"}}"#, "is a list");
+        refused(&format!(r#"{{"computer_per_agent": {{"people": ["{}"]}}}}"#, "a".repeat(64)), "no person's identity");
+        refused(r#"{"computer_per_agent": {"people": [7]}}"#, "no person's identity");
+        refused(r#"{"computer_per_agent": {"orgs": ["org-0123456789abcdef"]}}"#, "is not people");
+        refused(r#"{"computer_per_agent": {"people": "x"}}"#, "people is a list");
         refused("[]", "JSON object");
         refused("{", "JSON object");
-        let many = (0..=NAMED_MAX).map(|i| format!("\"org-{i:016x}\"")).collect::<Vec<_>>().join(",");
-        refused(&format!(r#"{{"computer_per_agent": {{"orgs": [{many}]}}}}"#), "more than");
+        let many = (0..=PEOPLE_MAX).map(|i| format!("\"{}\"", crate::npub::encode(&format!("{i:064x}")))).collect::<Vec<_>>().join(",");
+        refused(&format!(r#"{{"computer_per_agent": {{"people": [{many}]}}}}"#), "more than");
     }
 
     /// Every name parses back to its flag, and names are unique.
