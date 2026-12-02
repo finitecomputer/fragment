@@ -78,13 +78,15 @@
 //!                    input, or a file once), make a host secret, or list names
 //!                    and times; --local <state dir> for wrangler's local store
 //!                    instead (xtask/src/secret.rs)
-//!   deploy --config <file> [--branch <name>] [--pinned-only] [--preview-image <image>=<sha256:…>]…
+//!   deploy --config <file> [--branch <name>] [--pinned-only] [--no-build] [--preview-image <image>=<sha256:…>]…
 //!                    build and deploy to Cloudflare from a deployment's config
 //!                    (deploy/example.jsonc), once its secrets are all in the
 //!                    store: a branch gets a complete copy of its own at
 //!                    <branch>.<zone> (xtask/src/deploy.rs); --pinned-only
 //!                    (CI's) refuses a config that builds a computer image
-//!                    rather than keeping it at its digest
+//!                    rather than keeping it at its digest; --no-build (CI's)
+//!                    ships the release's build cell/build holds, refused
+//!                    unless it was made from this very commit
 //!                    --preview-image (hermes, door) requires --branch preview
 //!                    --pinned-only, and changes only its in-memory pins
 //!   image preview --output <file> [--build | --dry-run] [--summary <file>]
@@ -972,7 +974,7 @@ fn main() -> Result<()> {
         Some("stripe") => deploy::stripe(&args[1..]),
         Some("image") => image::image(&args[1..]),
         Some("cli-release") => cli_release::run(&args[1..]),
-        _ => bail!("usage: cargo xtask build [--dev] | dev [--clean] | try <template> [name] | e2e [--build-only | --no-build] [--only | --except <section>[,...] | --shard <k>/<n>] [--rehearse] | e2e --hosted --config <file> --branch <name> [--dry-run | --sweep] | check | audit | schema-lock | wire | skills-catalog | secret set <name> | gen <name> | list --config <file> | deploy --config <file> [--branch <name>] [--pinned-only] | image push <image> | copy <image> | disk <reference> --from <reference> --repository <name> --tag <tag> [--summary <file>] | teardown --config <file> --branch <name>"),
+        _ => bail!("usage: cargo xtask build [--dev] | dev [--clean] | try <template> [name] | e2e [--build-only | --no-build] [--only | --except <section>[,...] | --shard <k>/<n>] [--rehearse] | e2e --hosted --config <file> --branch <name> [--dry-run | --sweep] | check | audit | schema-lock | wire | skills-catalog | secret set <name> | gen <name> | list --config <file> | deploy --config <file> [--branch <name>] [--pinned-only] [--no-build] | image push <image> | copy <image> | disk <reference> --from <reference> --repository <name> --tag <tag> [--summary <file>] | teardown --config <file> --branch <name>"),
     }
 }
 

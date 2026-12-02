@@ -9,15 +9,18 @@
 //! its agents' Vault secrets go to, all at once, so the three shares are
 //! bounded together: the platform's (fixed, here), a deployment's
 //! catalog's (`catalog_fits`, which a deployment's config check runs:
-//! xtask `catalog_of`) and a person's Vault's (`VAULT_HOSTS_MAX`).
+//! xtask `catalog_of`) and a person's Vault's (`VAULT_HOSTS_MAX`, which
+//! each secret's put holds it to: `vault::room`).
 
 /// The most intercept entries one container takes (Cloudflare Containers).
 pub const INTERCEPTS_MAX: usize = 128;
 /// What one host costs on one scheme: an entry over IPv4 and one over IPv6.
 pub const SCHEME_COST: usize = 2;
 /// The schemes a swap host (a catalog's or a Vault's) is caught on:
-/// HTTP and HTTPS (intercepts.mjs `swapped`).
-pub const SWAP_SCHEMES: usize = 2;
+/// HTTPS alone (intercepts.mjs `swapped`), as a provider's SDK calls it.
+/// Caught on HTTP too, a host cost twice as much, and the connection
+/// catalog outgrew the room (docs/computers.md, "Environment").
+pub const SWAP_SCHEMES: usize = 1;
 /// What one swap host costs.
 pub const HOST_COST: usize = SWAP_SCHEMES * SCHEME_COST;
 /// The platform's own hosts a start registers, each on HTTP alone
@@ -30,18 +33,26 @@ pub const START_HOSTS: usize = 4;
 pub const BACKUPS_HOSTS: usize = 1;
 /// The platform's share.
 pub const PLATFORM_COST: usize = (START_HOSTS + BACKUPS_HOSTS) * SCHEME_COST;
-/// The hosts kept for a person's Vault, a catalog's counted like any
-/// other: a computer registers each Vault host as its own, so what a
-/// catalog changes never takes a Vault's room. A Vault refusing a host past
-/// them is FIN-812's: until then a Vault may name more, and its computer
-/// may not start.
+/// The most hosts a person's Vault sends secrets to (`vault::room`), a
+/// catalog's counted like any other: a computer registers each Vault host
+/// as its own, so what a catalog changes never takes a Vault's room
+/// (FIN-812). A Vault over it from before the cap may name more, and its
+/// computer may not start until it is narrowed.
 pub const VAULT_HOSTS_MAX: usize = 8;
+/// The hosts a running container may gain past its start: an intercept is
+/// never taken back while it runs, so a Vault host moved (`armSwap`) or a
+/// catalog host a deploy adds (a takeover's `arm`) is registered beside the
+/// old one until it stops. Kept free at a start, so a few such changes in
+/// one life still fit; past them the new host goes uncaught until the next
+/// start (FIN-612).
+pub const RUNNING_GAIN_HOSTS: usize = 8;
 /// The most hosts a deployment's catalog may catch: what is left once the
-/// platform's share and a full Vault's are counted.
-pub const CATALOG_HOSTS_MAX: usize = (INTERCEPTS_MAX - PLATFORM_COST - VAULT_HOSTS_MAX * HOST_COST) / HOST_COST;
+/// platform's share, a full Vault's and a running container's gain are
+/// counted.
+pub const CATALOG_HOSTS_MAX: usize = (INTERCEPTS_MAX - PLATFORM_COST - (VAULT_HOSTS_MAX + RUNNING_GAIN_HOSTS) * HOST_COST) / HOST_COST;
 
-// the three shares fit one container, or this crate doesn't build
-const _: () = assert!(PLATFORM_COST + (CATALOG_HOSTS_MAX + VAULT_HOSTS_MAX) * HOST_COST <= INTERCEPTS_MAX);
+// the shares fit one container, or this crate doesn't build
+const _: () = assert!(PLATFORM_COST + (CATALOG_HOSTS_MAX + VAULT_HOSTS_MAX + RUNNING_GAIN_HOSTS) * HOST_COST <= INTERCEPTS_MAX);
 
 /// Whether a catalog catching `hosts` hosts (`Catalog::intercepts`, as a
 /// computer registers them) leaves every computer's egress room for the
@@ -51,7 +62,7 @@ pub fn catalog_fits(hosts: usize) -> Result<(), String> {
         return Ok(());
     }
     Err(format!(
-        "they catch {hosts} hosts, and a computer's egress has room for at most {CATALOG_HOSTS_MAX}: {INTERCEPTS_MAX} entries, {HOST_COST} a host, beside the platform's {PLATFORM_COST} and a Vault's {VAULT_HOSTS_MAX} hosts (fragment_core::computer::egress). Past it, every computer would fail to start"
+        "they catch {hosts} hosts, and a computer's egress has room for at most {CATALOG_HOSTS_MAX}: {INTERCEPTS_MAX} entries, {HOST_COST} a host, beside the platform's {PLATFORM_COST}, a Vault's {VAULT_HOSTS_MAX} hosts and {RUNNING_GAIN_HOSTS} a running container may gain (fragment_core::computer::egress). Past it, computers would fail to start"
     ))
 }
 
@@ -60,10 +71,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_catalog_fits_up_to_what_the_platform_and_a_full_vault_leave() {
-        assert_eq!(CATALOG_HOSTS_MAX, 21);
+    fn a_catalog_fits_up_to_what_the_platform_a_full_vault_and_a_running_gain_leave() {
+        assert_eq!(CATALOG_HOSTS_MAX, 43);
         assert_eq!(catalog_fits(CATALOG_HOSTS_MAX), Ok(()));
         let refused = catalog_fits(CATALOG_HOSTS_MAX + 1).unwrap_err();
-        assert!(refused.contains("they catch 22 hosts") && refused.contains("room for at most 21"), "{refused}");
+        assert!(refused.contains("they catch 44 hosts") && refused.contains("room for at most 43"), "{refused}");
     }
 }

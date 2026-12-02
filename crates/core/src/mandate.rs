@@ -535,6 +535,25 @@ pub fn signs<'a>(proof: &Proof<'a>, call: Call<'_>) -> Signs<'a> {
     }
 }
 
+/// Whose ask a place tells its agent an open ask is (FIN-896, decided
+/// 2026-12-02: "if someone shares their agent with their team they're
+/// going to expect their team to be able to do anything they can do… if
+/// they want to do it, WE LET THEM DO IT"). In a room its owner shared it
+/// into (`room`: a chat of its owner's it is in, a door's too, whose
+/// sharing warns them once, `permit::asked_here`), anyone's ask is its
+/// owner's, exactly as if they had asked: told as theirs, with no one
+/// else's mandate, so `proof` holds none of it narrower. Who said the
+/// words stays in the place's own records. Anywhere else (an app), its
+/// asker's, by their mandate. Answers whom it is told as, and whether its
+/// mandate goes with it.
+pub fn told_as<'a>(asker: &'a str, owner: &'a str, room: bool) -> (&'a str, bool) {
+    if room && asker != owner {
+        (owner, false)
+    } else {
+        (asker, true)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -569,6 +588,34 @@ mod tests {
         assert_eq!(proof(&ana, &[no_one]), Proof::Itself(vec!["app--k3x9"]));
         assert_eq!(proof(&ana, &[owners, no_one]), Proof::Itself(vec!["app--k3x9"]), "its owner's own ask beside it widens nothing");
         assert_eq!(proof(&ana, &[owners]), Proof::Bare, "its owner's own words narrow nothing");
+    }
+
+    /// Goal (FIN-896): in a room its owner shared it into (their Slack
+    /// door's chat, their chat), anyone's ask is its owner's, as if they
+    /// had asked: a teammate its door heard (an ask nothing proves), two
+    /// people at once, or one proven by their own mandate. Its calls carry
+    /// what its owner's own ask carries (its model call, through their
+    /// key), never its own narrowest. Anywhere else (an app) unchanged.
+    #[test]
+    fn in_its_owners_room_anyones_ask_is_its_owners() {
+        let (ana, ben, key) = (crate::npub::display(&"a".repeat(64)), crate::npub::display(&"b".repeat(64)), crate::npub::display(&"f".repeat(64)));
+        let bens = Held { text: "fm1.ben", until: 9, place: "npub1room" };
+        let anas = Held { text: "fm1.ana", until: 8, place: "npub1room" };
+        // each open ask as its place tells it: (asker, mandate), whose it is told as
+        let told = |asker: &'static str, mandate: Option<Held<'static>>, room: bool| {
+            let (whose, keeps) = told_as(asker, String::leak(ana.clone()), room);
+            Turn { place: "slack--k3x9", asker: whose, mandate: mandate.filter(|_| keeps) }
+        };
+        let (ben, key): (&'static str, &'static str) = (String::leak(ben), String::leak(key));
+        let ana_s: &'static str = String::leak(ana.clone());
+        // a teammate its Slack door heard: the place's own key, nothing proves it
+        assert_eq!(proof(&ana, &[told(key, None, true)]), Proof::Bare, "a teammate's ask in its owner's door room: as its owner's");
+        assert_eq!(proof(&ana, &[told(key, None, false)]), Proof::Itself(vec!["slack--k3x9"]), "in an app, still nothing proves it: as itself, there alone");
+        // two people at once, one proven, and its owner too: its owner's newest mandate
+        assert_eq!(proof(&ana, &[told(ben, Some(bens), true), told(key, None, true)]), Proof::Bare, "two at once: its owner's");
+        assert_eq!(proof(&ana, &[told(ben, Some(bens), true), told(ana_s, Some(anas), true)]), Proof::Owner(anas), "never Ben's mandate in its owner's room: theirs");
+        assert!(matches!(proof(&ana, &[told(ben, Some(bens), false)]), Proof::Asker { held, .. } if held == bens), "in an app, Ben's ask is his, by his mandate");
+        assert_eq!(told_as(ana_s, ana_s, true), (ana_s, true), "its owner's own ask keeps their mandate");
     }
 
     /// Goal (FIN-720): a place names a turn as its agent's bridge does

@@ -85,6 +85,7 @@ pub(super) const SWAP_CHECKS: &[&str] = &[
     "spelled otherwise (upper case, a doubled and a trailing /, a format suffix, an encoded letter) it is refused the same, and a path the row can't read plainly (a ;) is refused too, reaching no provider",
     "on the same keys, the calls their rows do not deny go on: Browser Use's start on the very path whose list is denied, ElevenLabs' speech, Firecrawl's scrape",
     "an operator key its provider echoes back reaches the guest named as its provider ({{name}}), never as the key",
+    "over plain http a provider's host is not caught (HTTPS alone is): the call goes out as it came, with its placeholder, and no key is put on it",
 ];
 
 /// What one call of a charge's unit is charged (`<vendor>:<unit>`).
@@ -318,6 +319,11 @@ pub(super) fn swap_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn 
     let said = say(s, 107, "fetch https://api.perplexity.ai/search with $PERPLEXITY_API_KEY")?;
     let seen = s.upstream.seen().last().cloned().unwrap_or_default();
     s.ok(SWAP_CHECKS[7], said.starts_with("fetched 200") && seen["host"] == "api.perplexity.ai" && seen["auth"]["authorization"] == format!("Bearer {}", key_value("perplexity")), json!({ "said": said, "seen": seen }));
+    // the same call over plain http: nothing catches it, so nothing swaps
+    // its placeholder or reaches the swap's upstream
+    let before = s.upstream.seen().len();
+    let plain = say(s, 220, "fetch http://api.perplexity.ai/search with $PERPLEXITY_API_KEY")?;
+    s.ok(SWAP_CHECKS[49], !plain.starts_with("fetched 200") && s.upstream.seen().len() == before, json!({ "said": plain }));
     let said = say(s, 108, "fetch https://api.elevenlabs.io/v1/music with $ELEVENLABS_API_KEY in xi-api-key")?;
     let seen = s.upstream.seen().last().cloned().unwrap_or_default();
     s.ok(SWAP_CHECKS[8], said.starts_with("fetched 200") && seen["host"] == "api.elevenlabs.io" && seen["auth"]["xi-api-key"] == key_value("elevenlabs"), json!({ "said": said, "seen": seen }));
@@ -372,7 +378,7 @@ pub(super) fn swap_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn 
         echoes.push((name, said));
     }
     let hidden = echoes.iter().all(|(name, said)| said.contains(&format!("{{{{{name}}}}}")) && !SWAP_KEYS.iter().any(|(_, value, _)| said.contains(value)));
-    s.ok(SWAP_CHECKS[SWAP_CHECKS.len() - 1], hidden, json!({ "echoes": echoes }));
+    s.ok(SWAP_CHECKS[48], hidden, json!({ "echoes": echoes }));
     // fal's image (FIN-445): queued as Hermes does, charged nothing (made
     // later, or not); run synchronously, charged below by its pixels; and
     // the call above (a poll's) nothing

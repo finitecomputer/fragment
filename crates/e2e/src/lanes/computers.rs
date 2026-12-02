@@ -86,13 +86,13 @@ const ASKER_CHECKS: &[&str] = &[
     "its owner's Always here turns accounts on in that chat's lend, as its switch does, and their next asks are given the account",
     "its owner switches spend off and accounts on in that chat: their next ask of the paid tool asks its owner, reaching no provider, and is given the account; switched back, it asks again, and its owner's No closes the card, lending nothing",
     "where its owner is not in the chat they ask in (the agent in their own chat without her), the card goes to its owner's own chat with the agent, naming theirs and offering no Always here (refused, 400), and her Allow once there lends it to their next ask in theirs",
-    "in its owner's own chat (a chat as a person makes one), shared with them, their ask asks her on a card there, which they both read",
+    "in its owner's own chat (a chat as a person makes one), shared with them, their ask is hers, as if she had asked (FIN-896): given her account, with no card",
     "its owner asks it in her own chat to delete her app, and they ask it to delete her board: each a confirm card for her where it was asked, the app and the board kept; her own delete, then Yes, closes the card. While her turns are open in two chats, her ask asks in neither (409): a confirm names what it is about",
     "its owner's invites are answered for its owner alone: its owner's own ask lists them (`for`, which they take, kept), and theirs is refused",
     "its computer has no word on its turns (the place opens them): the route it told them on is gone, and its call for its owner on their ask still goes as them",
     "nor can it say their turn is its owner's: its call for its owner on their ask still goes as them",
     "on their ask, its call as itself is held to them too: refused in its owner's app where they are no member, though the agent is, by its API and by its site; its owner's same asks go, for its owner by its API (its route takes whom it acts for) and as the agent on its site",
-    "an Allow once is bound to their next words as they are posted: in a chat that keeps two records, those words pushed out by their ask after lend that ask nothing, and it asks its owner again",
+    "an Allow once is bound to their next words as they are posted: in an app's chat that keeps two records, those words pushed out by their ask after lend that ask nothing, and it asks its owner again",
     "fail closed, never lost: while the agent's fragment refuses the chat's word, their ask is not handed to the agent (the chat's events say so); once it takes it, it is answered, as theirs",
     "app code's words, said in an app's chat for whoever called it, are an ask no one proves: the agent's call for its owner on them is refused outside that app, and lends no one its owner's reach",
     "on them it acts in that app alone, as itself (a bridge from before telling that turn on its old route answered 404, nothing to tell); and its owner's next ask is its owner's again, narrowing nothing",
@@ -342,21 +342,18 @@ fn asker_checks(s: &mut Suite, api: &Api, w: &Swapping, chat: &str, wake: Durati
             && given.starts_with("fetched 200"),
         json!({ "asked": in_his, "card": elsewhere, "in_his": not_in_his, "always": always.status, "once": once.status, "given": given, "nowhere": events(api, w.owner, w.agent).into_iter().filter(|e| e["kind"] == "ask.nowhere").collect::<Vec<_>>() }),
     );
+    // in her own chat, shared with Ben, his ask is hers (FIN-896)
+    let cards_before = open_card(w.owner, &hers, "accounts").len();
     let in_hers = asked_in(s, &hers, &ben, "bens-in-hers", &account)?;
-    let shared = open_card(w.owner, &hers, "accounts").into_iter().find(|c| c["body"]["elsewhere"] != true && c["body"]["asker"] == ben_id.as_str()).unwrap_or(Value::Null);
-    let bens_view = open_card(&ben, &hers, "accounts").into_iter().any(|c| c["seq"] == shared["seq"]);
-    let no = answer(w.owner, &hers, &shared["seq"], "no")?;
-    s.ok(
-        ASKER_CHECKS[10],
-        asked_its_owner(&in_hers) && shared["body"]["asks"] == owner_id.as_str() && shared["body"]["asker"] == ben_id.as_str() && bens_view && no.status == 200,
-        json!({ "asked": in_hers, "card": shared, "bens_view": bens_view, "no": no.status }),
-    );
+    let cards_after = open_card(w.owner, &hers, "accounts").len();
+    s.ok(ASKER_CHECKS[10], in_hers.starts_with("fetched 200") && cards_after == cards_before, json!({ "asked": in_hers, "cards": [cards_before, cards_after] }));
     // an Allow once bound to its request as that is posted: retention that
-    // drops the request passes the grant on to none of theirs after
+    // drops the request passes the grant on to none of theirs after. In an
+    // app's chat, as the lane's own (in its owner's chat, his ask is hers)
     let kept = s.named(api, w.owner, "asker-kept")?;
-    let r = api.create_with(w.owner, json!({ "name": kept, "template": "chat" }))?;
-    anyhow::ensure!(r.status == 200, "the chat that keeps two: {r}");
-    s.owned(&r.body, w.owner);
+    let k = s.create(api, w.owner, &kept)?;
+    s.commit(&k, &[("fragment.json", Some(CHAT_JSON))]);
+    s.deploy(&k);
     let r = api.signed(w.owner, "PUT", &format!("/api/f/{kept}/members/{}", w.identity), Some(&json!({ "role": "editor" })))?;
     anyhow::ensure!(r.status == 200, "the agent in the chat that keeps two: {r}");
     let r = api.share(&kept, &ben_id, "editor")?;
@@ -689,6 +686,35 @@ pub(super) fn newest_save(api: &Api, id: &str) -> Value {
 /// answer leaves them, then sent by its alarm, each once; another day on,
 /// its alarm's own count and send. A day and the moments the checks take
 /// may be two rows (a row a day): each is checked by its reference.
+/// What it keeps in the bucket, as its owner reads it (docs/computers.md,
+/// "What its owner is told"): its Storage's line (`kept`), however much
+/// (Paul, 2026-12-02: no notice, its cost too small to bother anyone
+/// about). Its count's disk bytes set by the lever `stored-disk`: no test
+/// writes a disk tens of GB big.
+fn kept_checks(s: &mut Suite, api: &Api, owner: &fragment_nip98::Keys, id: &str) -> Result<()> {
+    const BIG: u64 = 45_200_000_000;
+    let view = || api.signed(owner, "GET", &format!("/api/computers/{id}"), None).map(|r| r.body).unwrap_or(Value::Null);
+    let before = view()["kept"].clone();
+    let set = lever_with(api, id, json!({ "op": "stored-disk", "data": BIG }))?;
+    let big = view();
+    // its line counts its saves too: in core's words, from the bytes set
+    let saves_bytes = set.body["savesBytes"].as_u64().unwrap_or(0);
+    let line = fragment_core::computer::Stored { at_ms: Some(0), saves_bytes, disk_bytes: BIG, owed_from_ms: None }.kept(&fragment_core::price::PriceBook::defaults()).map(|k| k.text);
+    s.ok(
+        "its owner's Storage says what its computer keeps and a month of it, at the deployment's price, however much",
+        before["text"].is_string() && set.status == 200 && line.as_deref().is_some_and(|l| big["kept"]["text"] == l && l.ends_with(" a month")),
+        json!({ "before": before, "set": set.body, "kept": big["kept"], "line": line }),
+    );
+    let reset = lever_with(api, id, json!({ "op": "stored-disk", "data": 0 }))?;
+    let small = view();
+    s.ok(
+        "keeping less, its Storage says what it keeps now",
+        reset.status == 200 && small["kept"] == before,
+        json!({ "kept": small["kept"] }),
+    );
+    Ok(())
+}
+
 pub(super) fn stored_checks(s: &mut Suite, api: &Api, owner_id: &str, id: &str, on_disk: bool) -> Result<()> {
     const DAY_MS: i64 = fragment_core::computer::STORED_EVERY_MS;
     const ALARM: Duration = Duration::from_secs(30);
@@ -3419,6 +3445,7 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
     );
     // and what its saves keep in the bucket, counted a day on
     stored_checks(s, api, &owner_id, &id, false)?;
+    kept_checks(s, api, &owner, &id)?;
     // a Vault secret bound while it sleeps, for its wake's guest (VAULT_AFTER_WAKE)
     let swapping = Swapping { owner: &owner, stranger: &stranger, id: &id, agent: &agent_name, identity: &identity, month: &month };
     let wake_secret = if fakes && scripted { Some(vault_while_asleep(api, &swapping)?) } else { None };

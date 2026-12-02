@@ -9,7 +9,9 @@
 //! only they say where its value goes: with a value, or keeping the one it
 //! holds where that value means the same (`kept`).
 
-use fragment_proto::vault::{AppUse, Place, PutSecret};
+use std::collections::BTreeMap;
+
+use fragment_proto::vault::{AppUse, Lives, Place, PutSecret};
 
 use crate::catalog::{self, Catalog, Half, Placement};
 
@@ -258,11 +260,87 @@ pub fn lend(held: &[AppUse], place: &Place, app: &str, key: &str) -> Result<Vec<
     self::apps(&apps, &placing)
 }
 
+/// How a life may use a secret granted to its fragment's name (FIN-678;
+/// Paul, 2026-12-01: what is bound to a fragment or agent is bound to its
+/// life, its npub, not its name). The name is its person's word for it;
+/// the life is who uses it, as a membership names an identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LifeUse {
+    /// The life it was granted in.
+    Its,
+    /// Granted before lives were kept: bound to this life, the first that
+    /// uses it, as it does (the life that held the name then, as master's
+    /// release gave it). A life of the name's that ends first marks it as
+    /// that life's (`ended`), so none made after binds it.
+    Binds,
+    /// Another life of the name (one made again since), or a name no
+    /// fragment held as it was granted: none until its person sets it again.
+    Not,
+}
+
+/// How `life` (an agent's identity, an app's npub) may use the grant to
+/// `name` that `lives` records: `Lives::agents` for an agent's use,
+/// `Lives::apps` for an app's, each grant's own, so a lend to an app never
+/// renews an agent's grant of the same name.
+pub fn life_use(lives: &BTreeMap<String, Option<String>>, name: &str, life: &str) -> LifeUse {
+    match lives.get(name) {
+        None => LifeUse::Binds,
+        Some(Some(granted)) if granted == life => LifeUse::Its,
+        Some(_) => LifeUse::Not,
+    }
+}
+
+/// A life of `name` ended (`life`, its key): each grant to the name a
+/// secret holds from before lives were kept (`agents`, `apps`, its
+/// `lives`) is marked as that life's, so no life made after binds it
+/// (Codex on #1548: a replacement's first use bound one). A grant already
+/// bound keeps its life. Whether anything was marked.
+pub fn ended(agents: &[String], apps: &[AppUse], lives: &mut Lives, name: &str, life: &str) -> bool {
+    let mut marked = false;
+    if agents.iter().any(|a| a == name) && !lives.agents.contains_key(name) {
+        lives.agents.insert(name.to_string(), Some(life.to_string()));
+        marked = true;
+    }
+    if apps.iter().any(|a| a.app == name) && !lives.apps.contains_key(name) {
+        lives.apps.insert(name.to_string(), Some(life.to_string()));
+        marked = true;
+    }
+    marked
+}
+
+impl Checked {
+    /// The fragments it grants: its agents, then its apps.
+    pub fn named(&self) -> (Vec<&str>, Vec<&str>) {
+        (self.agents.iter().map(String::as_str).collect(), self.apps.iter().map(|a| a.app.as_str()).collect())
+    }
+}
+
 /// The secret of `held` (each a secret's name and its apps) that binds
 /// `app`'s `key`, other than `name`'s: an app's key is filled by one secret
 /// of its person's, so a put that would bind a second is refused.
 pub fn binds_already<'a>(name: &str, apps: &[AppUse], held: impl IntoIterator<Item = (&'a str, &'a [AppUse])>) -> Option<(&'a str, AppUse)> {
     held.into_iter().filter(|(other, _)| *other != name).find_map(|(other, theirs)| apps.iter().find(|a| theirs.contains(a)).map(|a| (other, a.clone())))
+}
+
+/// Whether a secret going to `hosts` keeps its person's Vault within
+/// `egress::VAULT_HOSTS_MAX` distinct hosts, the catalog's counted like any
+/// other (a computer registers each Vault host as its own, so a catalog's
+/// change never moves a Vault over its share: `computer::egress`).
+/// `others`: the hosts the Vault's other secrets go to; `held`: every host
+/// it goes to now, this secret's too. A Vault over the cap from before it
+/// is refused only a host it does not go to yet, so each secret may still
+/// be set again as it is, and fewer hosts are always fine.
+pub fn room(hosts: &[String], others: &[String], held: &[String]) -> Result<(), VaultError> {
+    use crate::computer::egress::VAULT_HOSTS_MAX;
+    let after: std::collections::BTreeSet<&String> = others.iter().chain(hosts).collect();
+    let new = hosts.iter().any(|h| !held.contains(h));
+    if after.len() <= VAULT_HOSTS_MAX || !new {
+        return Ok(());
+    }
+    Err(VaultError::Hosts(format!(
+        "your vault sends secrets to at most {VAULT_HOSTS_MAX} hosts, and this would make {}: take a host off another secret, or remove one, first",
+        after.len()
+    )))
 }
 
 /// May `name`, set again with no value, keep the one it holds (placed as
@@ -288,6 +366,30 @@ mod tests {
 
     fn catalog() -> Catalog {
         Catalog::parse(r#"[{"name": "openrouter", "kind": "own", "hosts": ["openrouter.ai"], "placements": [{"header": "authorization", "format": "Bearer {}"}], "env": ["OPENROUTER_API_KEY"]}]"#).expect("a catalog")
+    }
+
+    fn strings(l: &[&str]) -> Vec<String> {
+        l.iter().map(|h| h.to_string()).collect()
+    }
+
+    #[test]
+    fn a_vault_sends_to_at_most_eight_hosts() {
+        use crate::computer::egress::VAULT_HOSTS_MAX;
+        let eight: Vec<String> = (0..VAULT_HOSTS_MAX).map(|i| format!("h{i}.example.com")).collect();
+        let ninth = strings(&["h8.example.com"]);
+        // eight across its other secrets: a ninth host is refused, and says why
+        let refused = room(&ninth, &eight, &eight).expect_err("a ninth host");
+        assert!(refused.to_string().contains("at most 8 hosts") && refused.to_string().contains("would make 9"), "{refused}");
+        // one it goes to already costs nothing more; a catalog's host counts as any other
+        assert_eq!(room(&strings(&["h0.example.com", "h1.example.com"]), &eight, &eight), Ok(()));
+        assert!(room(&strings(&["openrouter.ai"]), &eight, &eight).is_err(), "a catalog's host is one of the eight");
+        // the secret that went to h7 moved to h8: still eight
+        assert_eq!(room(&ninth, &eight[..7], &eight), Ok(()));
+        // a Vault over the cap from before it: set again as it is, or with fewer, is fine
+        let twelve: Vec<String> = (0..12).map(|i| format!("h{i}.example.com")).collect();
+        assert_eq!(room(&twelve[..2], &twelve[2..], &twelve), Ok(()));
+        assert_eq!(room(&twelve[..1], &twelve[2..], &twelve), Ok(()));
+        assert!(room(&strings(&["new.example.com"]), &twelve[2..], &twelve).is_err(), "a host it does not go to yet");
     }
 
     fn put(value: &str, hosts: &[&str], place: Place, agents: &[&str]) -> PutSecret {
@@ -480,6 +582,68 @@ mod tests {
         let put: PutSecret = serde_json::from_str(r#"{"hosts":["api.telegram.org"],"agents":[],"apps":[{"app":"tg--k3x9","key":"TELEGRAM_BOT_TOKEN"}]}"#).expect("a put with apps");
         assert_eq!(put.apps, vec![app(APP, "TELEGRAM_BOT_TOKEN")]);
         assert!(serde_json::from_str::<PutSecret>(r#"{"hosts":[],"agents":[],"apps":[{"app":"tg--k3x9","key":"K","as":"x"}]}"#).is_err(), "an app's binding is its two fields");
+    }
+
+    /// Goal: a secret granted to an agent or app is used by the life it was
+    /// granted in, never by a fragment made again under its name (FIN-678;
+    /// Codex on #1548: a replacement agent inherited a Vault grant). A grant
+    /// from before lives were kept binds to the first life that uses it,
+    /// so no agent is cut off by the release. Method: each case of
+    /// `life_use`, on lives as a put keeps them.
+    #[test]
+    fn a_grant_is_its_lifes_and_a_name_made_again_uses_none() {
+        let (old, new) = ("npub1old", "npub1new");
+        let lives: BTreeMap<String, Option<String>> = [(AGENT.to_string(), Some(old.to_string())), (APP.to_string(), None)].into();
+        assert_eq!(life_use(&lives, AGENT, old), LifeUse::Its, "the live agent keeps using it");
+        assert_eq!(life_use(&lives, AGENT, new), LifeUse::Not, "the agent made again under its name uses none of it");
+        assert_eq!(life_use(&lives, APP, new), LifeUse::Not, "a name no fragment held as it was granted: none, whatever is made since");
+        assert_eq!(life_use(&BTreeMap::new(), AGENT, new), LifeUse::Binds, "granted before lives were kept: the first life that uses it");
+        let checked = check("linear", &with_apps(put("v", &["api.linear.app"], Place::default(), &[AGENT, "bo--k3x9"]), &[app(APP, "LINEAR"), app(AGENT, "LINEAR")]), None, &catalog(), false).expect("agents and apps");
+        assert_eq!(checked.named(), (vec![AGENT, "bo--k3x9"], vec![AGENT, APP]), "its agents and its apps, each grant's own");
+        // a name both an agent and an app: a lend renews the app's grant alone
+        let mut both = fragment_proto::vault::Lives::default();
+        both.agents.insert(AGENT.into(), Some(old.into()));
+        both.apps.insert(AGENT.into(), Some(new.into()));
+        assert_eq!(life_use(&both.agents, AGENT, new), LifeUse::Not, "the agent made again uses no agent grant a lend to its app renewed");
+        assert_eq!(life_use(&both.apps, AGENT, new), LifeUse::Its);
+    }
+
+    /// Goal: a grant from before lives were kept stays usable by the life
+    /// holding its name (no agent or app loses one with the release), and
+    /// once a life of the name ends, it is that life's: the name made again
+    /// binds none of it (Codex on #1548). A grant bound already keeps its
+    /// life, and another name's is untouched. Method: `ended` on a secret
+    /// from before lives, then `life_use` for the next life.
+    #[test]
+    fn a_grant_from_before_lives_is_its_ended_lifes_and_never_the_next() {
+        let (old, new) = ("npub1old", "npub1new");
+        let agents = vec![AGENT.to_string(), "bo--k3x9".to_string()];
+        let apps = vec![app(APP, "LINEAR")];
+        let mut lives = Lives::default();
+        assert_eq!(life_use(&lives.agents, AGENT, old), LifeUse::Binds, "before any end: the life holding the name binds it");
+        assert!(ended(&agents, &apps, &mut lives, AGENT, old));
+        assert_eq!(life_use(&lives.agents, AGENT, new), LifeUse::Not, "the agent made again binds none of it");
+        assert_eq!(life_use(&lives.agents, "bo--k3x9", new), LifeUse::Binds, "another agent's grant is untouched");
+        assert!(ended(&agents, &apps, &mut lives, APP, old));
+        assert_eq!(life_use(&lives.apps, APP, new), LifeUse::Not);
+        lives.agents.insert("bo--k3x9".into(), Some(new.into()));
+        assert!(!ended(&agents, &apps, &mut lives, "bo--k3x9", old), "a grant bound already keeps its life");
+        assert_eq!(life_use(&lives.agents, "bo--k3x9", new), LifeUse::Its);
+        assert!(!ended(&agents, &apps, &mut lives, "zed--k3x9", old), "a name it doesn't grant: nothing");
+    }
+
+    /// Goal: a secret kept before lives reads with none, and one with lives
+    /// writes them as `{name: npub | null}` (the wire's lock: added).
+    #[test]
+    fn a_secret_from_before_lives_reads_with_none_and_writes_them_since() {
+        let row: fragment_proto::vault::Secret = serde_json::from_str(r#"{"name":"linear","hosts":["api.linear.app"],"place":{},"agents":["ada--k3x9"],"setAt":7}"#).expect("an older row");
+        assert!(row.lives.is_empty());
+        assert!(serde_json::to_string(&row).expect("json").contains(r#""lives":{}"#), "none, written as none");
+        let lives = fragment_proto::vault::Lives { agents: [(AGENT.to_string(), Some("npub1old".to_string()))].into(), apps: [(APP.to_string(), None)].into() };
+        let lived = fragment_proto::vault::Secret { lives, ..row };
+        let text = serde_json::to_string(&lived).expect("json");
+        assert!(text.contains(r#""lives":{"agents":{"ada--k3x9":"npub1old"},"apps":{"tg--k3x9":null}}"#), "{text}");
+        assert_eq!(serde_json::from_str::<fragment_proto::vault::Secret>(&text).expect("read back"), lived);
     }
 
     fn keep(hosts: &[&str], place: Place, agents: &[&str]) -> PutSecret {
