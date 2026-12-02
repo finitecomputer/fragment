@@ -73,13 +73,26 @@ export function manifest(agent, inbox) {
 /// its Basic Information, which the step says.
 export const createLink = (m) => `https://api.slack.com/apps?new_app=1&manifest_json=${encodeURIComponent(JSON.stringify(m))}`;
 
-// What a value pasted is, by its start, as Slack's tokens start: a bot's
-// (`xoxb-`), an app-level one (`xapp-`, for Socket Mode, which this door
-// doesn't use: the app's events come to its Request URL), a person's
-// (`xoxp-`), or another (`xoxe.`, `xoxe-`: a refresh or a configuration
-// token). A signing secret has no start of its own, so none is asked of it.
-const TOKENS = [[/^xoxb-/, "the bot token"], [/^xapp-/, "the app-level token"], [/^xoxp-/, "a user token"], [/^xox[a-z][-.]/, "another Slack token"]];
-const BOT_START = "xoxb-";
+// What a value pasted is. Slack's tokens, by their start: a bot's (`xoxb-`,
+// or `xoxe.xoxb-` where its owner turned token rotation on), an app-level
+// one (`xapp-`, for Socket Mode, which this door doesn't use: the app's
+// events come to its Request URL), a person's (`xoxp-`), or another
+// (`xoxe-`: a refresh or a configuration token). And the App Credentials
+// beside the Signing Secret, by their shape: its Client ID (digits, a dot,
+// digits), App ID (A, then 8 to 12 capitals or digits) and Verification
+// Token (24 letters or digits). A signing secret, 32 hex digits, is none
+// of these, so none is asked of it.
+const KINDS = [
+  [/^(?:xoxe\.)?xoxb-/, "the bot token"],
+  [/^xapp-/, "the app-level token"],
+  [/^(?:xoxe\.)?xoxp-/, "a user token"],
+  [/^xox[a-z][-.]/, "another Slack token"],
+  [/^\d+\.\d+$/, "the Client ID"],
+  [/^A[0-9A-Z]{8,12}$/, "the App ID"],
+  [/^[A-Za-z0-9]{24}$/, "the Verification Token"],
+];
+const BOT = KINDS[0][1];
+const BOT_STARTS = ["xoxb-", "xoxe.xoxb-"];
 
 /// Why `value`, pasted as the app's signing secret (`"signing"`) or its
 /// bot token (`"token"`), is the wrong kind: which it is, and where in
@@ -90,9 +103,9 @@ const BOT_START = "xoxb-";
 export function wrongKind(field, value, typing = false) {
   const v = value.trim();
   if (!v) return null;
-  const kind = TOKENS.find(([start]) => start.test(v))?.[1];
+  const kind = KINDS.find(([shape]) => shape.test(v))?.[1];
   if (field === "signing") return kind ? `That's ${kind}; we need the Signing Secret, under Basic Information → App Credentials.` : null;
-  if (v.startsWith(BOT_START) || (typing && BOT_START.startsWith(v))) return null;
+  if (kind === BOT || (typing && BOT_STARTS.some((start) => start.startsWith(v)))) return null;
   return `That's ${kind ?? "not a bot token"}; we need the Bot User OAuth Token (xoxb-…), under OAuth & Permissions.`;
 }
 

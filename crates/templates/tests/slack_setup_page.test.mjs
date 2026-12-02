@@ -55,6 +55,8 @@ const BOT_TOKEN = "xoxb-e2e-slack-bot-token";
 const APP_TOKEN = "xapp-e2e-app-level-token";
 const USER_TOKEN = "xoxp-e2e-user-token";
 const SIGNING = "0f1e2d3c4b5a69788796a5b4c3d2e1f0";
+const ROTATED_BOT_TOKEN = "xoxe.xoxb-1-e2e-rotating-bot-token";
+const CLIENT_ID = "1790000000001.1790000000002";
 
 const SIGNING_WHERE = "Signing secret: Basic Information → App Credentials → Signing Secret. Press Show, then copy it.";
 const TOKEN_WHERE = "Bot token: install the app from OAuth & Permissions, then copy its Bot User OAuth Token (xoxb-…).";
@@ -171,14 +173,27 @@ test("any other value of the wrong kind is refused at once, either way round, wi
   for (const [field, value, said] of [
     ["Signing secret", BOT_TOKEN, NOT_A_SECRET("the bot token")],
     ["Signing secret", USER_TOKEN, NOT_A_SECRET("a user token")],
-    ["Signing secret", "xoxe.xoxp-1-e2e-refresh", NOT_A_SECRET("another Slack token")],
+    ["Signing secret", ROTATED_BOT_TOKEN, NOT_A_SECRET("the bot token")],
+    ["Signing secret", "xoxe-1-e2e-refresh-token", NOT_A_SECRET("another Slack token")],
+    // App Credentials' other values, beside the Signing Secret
+    ["Signing secret", CLIENT_ID, NOT_A_SECRET("the Client ID")],
+    ["Signing secret", "A0E2EAPP123", NOT_A_SECRET("the App ID")],
+    ["Signing secret", "e2eVerificationToken0123", NOT_A_SECRET("the Verification Token")],
     ["Bot token", APP_TOKEN, NOT_A_BOT_TOKEN("the app-level token")],
     ["Bot token", USER_TOKEN, NOT_A_BOT_TOKEN("a user token")],
+    ["Bot token", "xoxe-1-e2e-refresh-token", NOT_A_BOT_TOKEN("another Slack token")],
     ["Bot token", SIGNING, NOT_A_BOT_TOKEN("not a bot token")],
+    ["Bot token", CLIENT_ID, NOT_A_BOT_TOKEN("the Client ID")],
     ["Bot token", "  xapp-e2e-padded  ", NOT_A_BOT_TOKEN("the app-level token")],
   ]) {
     assert.deepEqual(w.paste(field, value), { text: said, error: true, invalid: true }, `${value} as ${field}`);
   }
+  // a bot token of an app whose owner turned token rotation on is its bot token too
+  assert.deepEqual(w.paste("Bot token", ROTATED_BOT_TOKEN), { text: TOKEN_WHERE, error: false, invalid: false });
+  // the Client ID as its signing secret, with a right bot token: Connect writes neither
+  w.paste("Signing secret", CLIENT_ID);
+  await w.press("Connect");
+  assert.deepEqual([w.field("Signing secret").said, w.secrets(), w.calls.filter((c) => c !== "state")], [{ text: NOT_A_SECRET("the Client ID"), error: true, invalid: true }, [], []]);
   // typed by hand, a bot token's start isn't yet wrong; Connect says so
   assert.deepEqual(w.paste("Bot token", "xox"), { text: TOKEN_WHERE, error: false, invalid: false });
   w.paste("Signing secret", SIGNING);
