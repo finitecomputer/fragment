@@ -25,9 +25,7 @@ runs:
     # the e2e build's tools: cargo's home (the registry, and worker-build
     # in ~/.cargo/bin; its version is in the key) and what worker-build
     # fetches (wasm-bindgen at the lockfile's version, wasm-opt, esbuild).
-    # Saved when asked, even from a red run; `deploy` restores it (its key
-    # shared, not the job's: the same inputs there). Its builds are the
-    # next step's.
+    # Saved when asked, even from a red run. Its builds are the next step's.
     - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       with:
         shared-key: e2e-tools-worker-build-${{ inputs.worker-build-version }}
