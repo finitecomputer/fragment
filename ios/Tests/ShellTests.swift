@@ -61,6 +61,24 @@ struct ShellTests {
 
     /// The sidebar's New chat makes a chat with its agent, listed and shown
     /// at once as empty, and takes the one readied for them if there is one.
+    /// An answer to an agent's question that isn't taken (here refused, as
+    /// one to a question no longer kept is) is said, and the question is
+    /// open again: never dropped without a word (chat.js `answer`).
+    @Test func aRefusedAnswerIsSaidAndTheQuestionOpensAgain() async throws {
+        let chat = FragmentSummary(name: "talk--q1", kind: "chat")
+        let route = "POST /api/f/\(chat.name)/channels/chat"
+        let stub = Stub { seen, _ in seen.route == route ? (403, #"{"error":"forbidden","message":"That question is gone."}"#) : (404, "{}") }
+        let api = try stub.api()
+        defer { try? ChatDraftStore.removeAccount(api: api) }
+        let session = ChatSession(fragment: chat, api: api)
+        let question = ChannelRecord(channel: "work", seq: 7, at: 0, principal: "npub1agent", kind: "message",
+                                     body: .object(["kind": .string("turn.prompt"), "turn": .string("t1"), "prompt": .string("p1")]))
+        await session.answer(question, option: "words", words: "purple")
+        #expect(stub.seen.filter { $0.route == route }.count == 1)
+        #expect(session.answering[question.id] == nil)
+        #expect(session.error == "Your answer was not sent: That question is gone.")
+    }
+
     @Test func aChatStartedFromTheSidebarIsListedAndShownEmpty() async throws {
         let stub = Stub { seen, _ in
             switch seen.route {
