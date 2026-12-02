@@ -216,6 +216,12 @@ trial's end Stripe charges a card added meanwhile in the portal; with
 none it cancels the subscription (cancel, not pause: Pay again is already
 the way back for any lapsed org). One trial per person ever, for a seat
 of one.
+An operator moves a running trial's end, earlier or later, at most 90
+days from now (`PUT /api/admin/orgs/{org}/trial`, FIN-898): set on its
+Stripe subscription, charging nothing then; its webhook writes the
+registry's copy, as any change of Stripe's, so Stripe stays the one record
+of when it ends. A trial its payer
+canceled, or in its last hour (Stripe may be ending it), is not moved.
 While it runs, its org adds no further paid seat and no offer of one is
 accepted (`fragment_core::org::seating`, 400 `trial_seat_of_one`); an
 offer waits until the org pays, and an admin's place is offered as ever.
@@ -226,8 +232,8 @@ Decision 59: `/admin`, served to an operator's session alone (to anyone
 else, the 404 of a missing path), and `/api/admin/*`. People (comp a seat,
 end a comp, grant credit), invites (a comped seat, or a mailed trial),
 trial codes (a change is compare-and-set, its capacity never below the
-places taken), orgs (an org's invoiced mark, a seat comped into it, its
-own credit, budget and payer, through the routes `fragment operator` uses),
+places taken), orgs (an org's invoiced mark, its running trial's end, a seat comped
+into it, its own credit, budget and payer, through the routes `fragment operator` uses),
 billing's health, and an audit log of every write. A comp into an org for
 someone in another org offers it to them: they move by their own yes
 (FIN-562).

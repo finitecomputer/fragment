@@ -45,6 +45,7 @@ use crate::js;
 pub(crate) const PROFILES_MAX: usize = 64;
 
 pub(crate) mod admin;
+pub(crate) mod asks;
 pub(crate) mod billing;
 pub(crate) mod calls;
 pub(crate) mod content;
@@ -59,7 +60,7 @@ mod signin;
 mod connection_signin;
 pub(crate) mod wipe;
 use calls::{
-    Active, AddKey, AgentForgotten, ApproveKey, Begin, By, Call, CheckKey, CliBegin, CliCodeOf, EndSession, Exchange, ForgetAgent, Hold, Logout, Lookup, Mint, Picture, PictureOf, Profile, Profiles,
+    Active, AddKey, AgentForgotten, ApproveKey, Begin, By, Call, CheckKey, CliBegin, CliCodeOf, EndSession, Exchange, ForgetAgent, ForgetSite, Hold, Logout, Lookup, Mint, Picture, PictureOf, Profile, Profiles,
     ProfilesAnswer, Redeem, RegisterAgent, Resolve, RevokeKey, Session, SetPicture, SubjectOf, TestHook, View, WipeBegin, WipeBilling, WipeLook, WipeStep,
     DownFor, TEST_DOWN_FOR_MAX, TEST_HOLD_MAX_MS,
 };
@@ -846,6 +847,9 @@ impl RegistryCell {
         if let Some(answer) = self.invites_route(&path, &bytes).await {
             return answer;
         }
+        if let Some(answer) = self.asks_route(&path, &bytes).await {
+            return answer;
+        }
         if let Some(answer) = self.trials_route(&path, &bytes) {
             return answer;
         }
@@ -880,6 +884,7 @@ impl RegistryCell {
             Exchange::PATH => reply::<Exchange>(self.exchange(body(&bytes)?).await),
             Session::PATH => reply::<Session>(self.session(body(&bytes)?)),
             EndSession::PATH => reply::<EndSession>(self.end_site_session(body(&bytes)?)),
+            ForgetSite::PATH => reply::<ForgetSite>(self.forget_site(body(&bytes)?)),
             Logout::PATH => reply::<Logout>(self.logout(body(&bytes)?)),
             Mint::PATH => reply::<Mint>(self.mint(body(&bytes)?).await),
             Redeem::PATH => reply::<Redeem>(self.redeem(body(&bytes)?)),
@@ -890,6 +895,8 @@ impl RegistryCell {
             WipeBegin::PATH => reply::<WipeBegin>(self.wipe_begin(body(&bytes)?)),
             WipeStep::PATH => reply::<WipeStep>(self.wipe_step(body(&bytes)?)),
             WipeBilling::PATH => reply::<WipeBilling>(self.wipe_billing(body(&bytes)?).await),
+            calls::WipeConnections::PATH => reply::<calls::WipeConnections>(self.wipe_connections(body(&bytes)?)),
+            calls::WipeRevokeNoted::PATH => reply::<calls::WipeRevokeNoted>(self.wipe_revoke_noted(body(&bytes)?)),
             p => Err(CellError::new(ErrorCode::NotFound, format!("no route {p}"))),
         }
     }

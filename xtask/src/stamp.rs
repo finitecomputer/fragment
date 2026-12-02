@@ -1,6 +1,6 @@
 //! Which of a CI run's cached builds cargo may take as built
-//! (.github/workflows/ci.yml: e2e-shard restores and records them, deploy
-//! restores them). Cargo takes a crate of ours as built when none of its
+//! (.github/actions/e2e-build restores and records them, for ci.yml's
+//! `e2e-build`). Cargo takes a crate of ours as built when none of its
 //! sources is newer than its last build's start (the mtime it gives the
 //! build's dep-info), and every file of a fresh checkout is newer than
 //! every cached build. So the builds are cached with a record of the tree

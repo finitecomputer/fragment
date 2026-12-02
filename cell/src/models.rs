@@ -448,7 +448,7 @@ pub(crate) async fn run_form(env: &Env, model: &str, fields: &Value, payer: &str
         Some(_) => workers_ai(env, cfg, model, fields, &Metadata { user_id: opaque(payer), agent_id: None }).await?,
         None => {
             let fields = fields.as_object().ok_or_else(|| CellError::host("a form's fields are an object"))?;
-            js::ai_run_form(env.as_ref(), model, fields).await.map_err(|e| CellError::new(ErrorCode::UpstreamFailed, format!("the model did not answer: {}", e.message)))?
+            js::ai_run_form(env.as_ref(), model, fields).await.map_err(|e| unanswered("run-form", &e.message))?
         }
     };
     let status = resp.status_code();
@@ -502,7 +502,7 @@ async fn keyed_as(key: &str, base_url: &str, path: &str, content_type: &str, bod
     let mut init = RequestInit::new();
     init.with_method(Method::Post).with_headers(h).with_body(Some(body)).with_redirect(RequestRedirect::Manual);
     let req = Request::new_with_init(&format!("{base_url}{path}"), &init)?;
-    Fetch::Request(req).send().await.map_err(|e| CellError::new(ErrorCode::UpstreamFailed, format!("the model did not answer: {e}")))
+    Fetch::Request(req).send().await.map_err(|e| unanswered("fetch", &e.to_string()))
 }
 
 /// Makes a bounded call: `input` to Workers AI's `model`, through the AI
@@ -529,13 +529,22 @@ async fn workers_ai(env: &Env, cfg: &Config, model: &str, input: &Value, meta: &
         let mut init = RequestInit::new();
         init.with_method(Method::Post).with_headers(h).with_body(Some(input.to_string().into()));
         let req = Request::new_with_init(&format!("{url}/run/{model}"), &init)?;
-        return Fetch::Request(req).send().await.map_err(|e| CellError::new(ErrorCode::UpstreamFailed, format!("the model did not answer: {e}")));
+        return Fetch::Request(req).send().await.map_err(|e| unanswered("fetch", &e.to_string()));
     }
     let Some(gateway) = &cfg.ai_gateway_id else {
         return Err(CellError::host("this deployment has no model route: set AI_GATEWAY_ID (its AI Gateway)"));
     };
     let options = json!({ "gateway": { "id": gateway, "metadata": metadata, "collectLog": false }, "extraHeaders": headers });
-    js::ai_run(env.as_ref(), model, input, &options).await.map_err(|e| CellError::new(ErrorCode::UpstreamFailed, format!("the model did not answer: {}", e.message)))
+    js::ai_run(env.as_ref(), model, input, &options).await.map_err(|e| unanswered("run", &e.message))
+}
+
+/// A model call that got no answer: the binding's exception, or the
+/// fetch's failure, names the runtime's or the gateway's internals, so it
+/// goes to the logs alone (`error::vendor_said`, status 0: none came) and
+/// the refusal says only that (docs/security/error-responses.md).
+fn unanswered(call: &str, said: &str) -> CellError {
+    crate::error::vendor_said("models", call, 0, said);
+    CellError::new(ErrorCode::UpstreamFailed, "the model did not answer")
 }
 
 /// An answer's body, at most `ANSWER_MAX_BYTES` (read no further).
@@ -775,9 +784,10 @@ pub(crate) async fn embedded(env: &Env, inputs: &[String], payer: &str, agent: O
 /// `POST /api/models/v1/audio/transcriptions`: an agent's transcription
 /// (the module's doc), signed by the agent; OpenAI's multipart shape, its
 /// `model` `whisper`, run on the deployment's transcription slot. Its owner
-/// pays, after its answer. A deployment that names no slot answers 404,
-/// and audio past `transcribe::AUDIO_MAX_BYTES` is 413, before anything is
-/// sent.
+/// pays, after its answer. A deployment that names no slot answers 404, one
+/// with a private route and a slot that is not private 403
+/// (`Models::transcription_refused`), and audio past
+/// `transcribe::AUDIO_MAX_BYTES` is 413, before anything is sent.
 pub(crate) async fn transcription_route(mut req: Request, env: &Env, url: &Url, after: &dyn Background) -> CellResult<Response> {
     let body = read_body(&mut req, transcribe::BODY_MAX_BYTES).await?;
     let agent = crate::signer_for(env, &req, url, &body).await?;
@@ -789,6 +799,10 @@ pub(crate) async fn transcription_route(mut req: Request, env: &Env, url: &Url, 
     let Some(slot) = &cfg.models.transcription else {
         return Err(CellError::new(ErrorCode::NotFound, "this deployment transcribes nothing: its models name no transcription slot (models.transcription)"));
     };
+    // a private route's memo goes to a private model, or nowhere
+    if let Some(why) = cfg.models.transcription_refused() {
+        return Err(CellError::new(ErrorCode::Forbidden, why));
+    }
     let content_type = req.headers().get("content-type")?.unwrap_or_default();
     let malformed = |m: multipart::Malformed| CellError::invalid(m.message());
     let boundary = multipart::boundary(&content_type).map_err(malformed)?;
@@ -801,10 +815,10 @@ pub(crate) async fn transcription_route(mut req: Request, env: &Env, url: &Url, 
     let format = bounded.format;
     let sent = match &slot.upstream {
         Upstream::WorkersAi { model } => Sent::WorkersAi { model, input: transcribe::workers_ai_input(&bounded) },
-        Upstream::Openai { base_url, model, .. } => {
+        Upstream::Openai { base_url, .. } => {
             // the platform's own: 128 random bits no audio carries
             let boundary = format!("fragment-{}", js::random_hex::<16>());
-            let form = transcribe::openai_form(&bounded, model, &boundary).ok_or_else(|| CellError::host("a form's boundary was found in its audio: send it again"))?;
+            let form = transcribe::openai_form(slot, &bounded, &boundary).ok_or_else(|| CellError::host("a form's boundary was found in its audio: send it again"))?;
             Sent::Openai { base_url, content_type: format!("multipart/form-data; boundary={boundary}"), form }
         }
     };

@@ -66,9 +66,9 @@ pub(super) const QUEUE_DRAIN: Duration = Duration::from_secs(3);
 
 /// The app `asker_checks` asks: it tells whom it was told (`whoami`), and
 /// has an op for editors and up (`backstage`).
-const WHOAMI_APP: &[u8] = include_bytes!("../../fixtures/chat.mjs");
-const WHOAMI_JSON: &[u8] = include_bytes!("../../fixtures/chat.json");
-const FORMAT_MJS: &[u8] = include_bytes!("../../fixtures/format.mjs");
+pub(super) const WHOAMI_APP: &[u8] = include_bytes!("../../fixtures/chat.mjs");
+pub(super) const WHOAMI_JSON: &[u8] = include_bytes!("../../fixtures/chat.json");
+pub(super) const FORMAT_MJS: &[u8] = include_bytes!("../../fixtures/format.mjs");
 const SAYS_APP: &[u8] = include_bytes!("../../fixtures/says.mjs");
 const SAYS_JSON: &[u8] = include_bytes!("../../fixtures/says.json");
 
@@ -204,8 +204,8 @@ fn asker_checks(s: &mut Suite, api: &Api, w: &Swapping, chat: &str, wake: Durati
         json!({ "made": made.status, "fire": fire(), "said": said, "removed": removed.status }),
     );
 
-    let paid = format!("fetch http://api.perplexity.ai/search with {}", placeholder(s, w.id, w.agent, "perplexity"));
-    let account = format!("fetch http://{SWAP_CONNECTION_HOST}/drive/v3/files with {}", placeholder(s, w.id, w.agent, SWAP_CONNECTION));
+    let paid = format!("fetch https://api.perplexity.ai/search with {}", placeholder(s, w.id, w.agent, "perplexity"));
+    let account = format!("fetch https://{SWAP_CONNECTION_HOST}/drive/v3/files with {}", placeholder(s, w.id, w.agent, SWAP_CONNECTION));
     // one ask (docs/api.md, "One ask"): the platform's cards in a chat, and
     // their closings, as whoever reads it sees them
     let cards = |reader: &crate::Keys, place: &str, kind: &str| records(api, reader, place, "work").into_iter().filter(|r| r["author"] == "platform" && r["body"]["kind"] == kind).collect::<Vec<_>>();
@@ -668,6 +668,35 @@ pub(super) fn newest_save(api: &Api, id: &str) -> Value {
 /// answer leaves them, then sent by its alarm, each once; another day on,
 /// its alarm's own count and send. A day and the moments the checks take
 /// may be two rows (a row a day): each is checked by its reference.
+/// What it keeps in the bucket, as its owner reads it (docs/computers.md,
+/// "What its owner is told"): its Storage's line (`kept`), however much
+/// (Paul, 2026-12-02: no notice, its cost too small to bother anyone
+/// about). Its count's disk bytes set by the lever `stored-disk`: no test
+/// writes a disk tens of GB big.
+fn kept_checks(s: &mut Suite, api: &Api, owner: &fragment_nip98::Keys, id: &str) -> Result<()> {
+    const BIG: u64 = 45_200_000_000;
+    let view = || api.signed(owner, "GET", &format!("/api/computers/{id}"), None).map(|r| r.body).unwrap_or(Value::Null);
+    let before = view()["kept"].clone();
+    let set = lever_with(api, id, json!({ "op": "stored-disk", "data": BIG }))?;
+    let big = view();
+    // its line counts its saves too: in core's words, from the bytes set
+    let saves_bytes = set.body["savesBytes"].as_u64().unwrap_or(0);
+    let line = fragment_core::computer::Stored { at_ms: Some(0), saves_bytes, disk_bytes: BIG, owed_from_ms: None }.kept(&fragment_core::price::PriceBook::defaults()).map(|k| k.text);
+    s.ok(
+        "its owner's Storage says what its computer keeps and a month of it, at the deployment's price, however much",
+        before["text"].is_string() && set.status == 200 && line.as_deref().is_some_and(|l| big["kept"]["text"] == l && l.ends_with(" a month")),
+        json!({ "before": before, "set": set.body, "kept": big["kept"], "line": line }),
+    );
+    let reset = lever_with(api, id, json!({ "op": "stored-disk", "data": 0 }))?;
+    let small = view();
+    s.ok(
+        "keeping less, its Storage says what it keeps now",
+        reset.status == 200 && small["kept"] == before,
+        json!({ "kept": small["kept"] }),
+    );
+    Ok(())
+}
+
 pub(super) fn stored_checks(s: &mut Suite, api: &Api, owner_id: &str, id: &str, on_disk: bool) -> Result<()> {
     const DAY_MS: i64 = fragment_core::computer::STORED_EVERY_MS;
     const ALARM: Duration = Duration::from_secs(30);
@@ -1459,7 +1488,7 @@ fn crash_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str) 
     // a model turn and a key turn, each run once
     let before = runs(s, api, c.owner, c.owner_id, c.id);
     let think = say(50, "think before the crash")?;
-    let fetch = say(51, "fetch http://api.perplexity.ai/search with $PERPLEXITY_API_KEY")?;
+    let fetch = say(51, "fetch https://api.perplexity.ai/search with $PERPLEXITY_API_KEY")?;
     let answered = s.eventually(c.wake, || replied(seq_of(&think)).is_some() && replied(seq_of(&fetch)).is_some());
     let once = Runs { model_calls: before.model_calls + 1, model_rows: before.model_rows + 1, key_rows: before.key_rows + 1, uses: before.uses + 1 };
     // the key's meter and use land just after the provider answered
@@ -3294,7 +3323,7 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
             &r,
         );
         let seen_before = s.upstream.seen().len();
-        let said = fetched(s, 29, &format!("fetch http://{SWAP_CONNECTION_HOST}/drive/v3/files with {}", placeholder(s, &id, &agent_name, SWAP_CONNECTION)))?;
+        let said = fetched(s, 29, &format!("fetch https://{SWAP_CONNECTION_HOST}/drive/v3/files with {}", placeholder(s, &id, &agent_name, SWAP_CONNECTION)))?;
         replies_so_far += 1;
         s.ok("narrowed, it is refused a provider its owner has", said.starts_with("fetched 403") && said.contains("may not use google") && s.upstream.seen().len() == seen_before, &said);
         let r = allow(&owner, Value::Null)?;
@@ -3331,6 +3360,8 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
             let sx = super::simplex_settings::Agent { owner: &owner, computer: &id, agent: &agent_name, chat: &chat_name, identity: &identity, wake };
             replies_so_far += super::simplex_settings::checks(s, api, &sx, &fetched)?;
             replies_so_far += telegram_checks(s, api, &doors, &fetched, wake)?;
+            // Slack's connector, its rooms and outside speakers (FIN-508)
+            super::slack::checks(s, api, &super::slack::Agent { owner: &owner, owner_id: &owner_id, agent: &agent_name, identity: &identity, wake })?;
             // SimpleX's connector, on a door (run by name: its stack builds the door's image)
             let sx = super::simplex_door::Agent { owner: &owner, owner_id: &owner_id, computer: &id, agent: &agent_name, identity: &identity, wake };
             super::simplex_door::connector(s, api, &sx)?;
@@ -3391,6 +3422,7 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
     );
     // and what its saves keep in the bucket, counted a day on
     stored_checks(s, api, &owner_id, &id, false)?;
+    kept_checks(s, api, &owner, &id)?;
     // a Vault secret bound while it sleeps, for its wake's guest (VAULT_AFTER_WAKE)
     let swapping = Swapping { owner: &owner, stranger: &stranger, id: &id, agent: &agent_name, identity: &identity, month: &month };
     let wake_secret = if fakes && scripted { Some(vault_while_asleep(api, &swapping)?) } else { None };
@@ -3542,7 +3574,7 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
     // fenced: decision 44); removed from the computer, its tags are refused
     if fakes && scripted {
         let theirs = placeholder(s, &id, &maple_name, "perplexity");
-        let said = fetched(s, 24, &format!("fetch http://api.perplexity.ai/search with {theirs}"))?;
+        let said = fetched(s, 24, &format!("fetch https://api.perplexity.ai/search with {theirs}"))?;
         replies_so_far += 1;
         let uses = || api.signed(&owner, "GET", "/api/ledger/uses", None).map(|r| r.body).unwrap_or(Value::Null);
         let maples = |u: &Value| u["uses"].as_array().is_some_and(|l| l.iter().any(|x| x["provider"] == "perplexity" && x["agent"] == maple_name.as_str() && x["calls"] == 1));
@@ -3550,7 +3582,7 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
         s.ok("another agent's placeholder on the same computer is that agent's: its call is counted as the second agent's", said.starts_with("fetched 200") && counted, json!({ "said": said, "uses": uses() }));
         let r = api.signed(&owner, "DELETE", &format!("/api/computers/{id}/agents/{maple_name}"), None)?;
         let seen_before = s.upstream.seen().len();
-        let said = fetched(s, 25, &format!("fetch http://api.perplexity.ai/search with {theirs}"))?;
+        let said = fetched(s, 25, &format!("fetch https://api.perplexity.ai/search with {theirs}"))?;
         replies_so_far += 1;
         s.ok(
             "an agent removed from the computer: its tags are refused, reaching no provider",

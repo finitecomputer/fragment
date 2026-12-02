@@ -25,6 +25,23 @@ unfinished design, not debt.
   repos no live fragment names (FIN-540), and `repo_goes` takes every
   deleted life's repo.
 
+## The app's yes to a fragment names no life
+
+- **Shortcut:** a yes given on the platform's own page ("Continue to X as
+  you?") names the life of the name it asked about, and holds only while
+  that is still the name's (`Mint::life`, `site_signin::still_its_life`;
+  FIN-678). The iPhone app asks the person itself and then signs
+  `POST /api/f/{name}/session` with `consent: true`, which names no life,
+  so its yes is taken for whatever life holds the name as it is sent.
+- **Why:** naming the life there is a change to that route's body and to
+  the app, which shows its own confirmation; the platform's page was
+  fixed first (Codex on #1548).
+- **Risk:** someone who leaves the app's confirmation open while its
+  fragment is deleted and its name made again by someone else, then says
+  yes, signs in to the new fragment, which learns who they are.
+- **Delete when:** the app sends the life its first ask answered (the
+  route's answer carries it), and the route refuses a yes naming none.
+
 ## Seats held before their history began have no entry
 
 - **Shortcut:** an org's seat history (docs/billing.md, "Seat history")
@@ -1399,7 +1416,8 @@ unfinished design, not debt.
   lands first and the configs follow.
 - **Risk:** a model named in tooling, not config, until the configs
   name it; a box's models file without the slot is given a model its node
-  cannot run.
+  cannot run; and a deployment with a private route refuses every memo on
+  it, as it is not private, until its config names a private slot.
 - **Delete when:** fragment-deploy's `preview.jsonc` and
   `production.jsonc` name `models.transcription`, and production runs a
   release that reads it (no rollback past it). Then `models_cell` adds
