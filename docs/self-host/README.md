@@ -1,45 +1,86 @@
-# Self-hosting Fragment: which guide
+# Fragment on your own Macs
 
-Fragment runs the same cell everywhere. Where it runs is the choice:
+These guides are for the person who installs and runs Fragment for an
+organisation: on one or two Apple silicon Mac Studios, for people who
+reach it over the organisation's Tailscale tailnet.
 
-> "we'll eventually have two guides: self-hosting guide (baremetal),
-> self-hosting guide (cloudflare). the baremetal one splits into three
-> paths: public internet (not a priority right now), tailnet (priority,
-> what this first client will use), and private intranet (higher priority
-> than public internet)." (Paul, 2026-12-02)
+Read them in this order:
 
-| You have | Read | State on 2026-12-02 |
-|---|---|---|
-| Machines of your own (Mac Studios, a Linux server), and your people on a Tailscale tailnet | [bare-metal.md](bare-metal.md), **Path 1: tailnet** | Proven on a two-Mac testbed since 2026-11-16, from a patched dev stack. Not yet a released install: read "Ready before the first client" first |
-| Machines of your own on a company network with no Tailscale | [bare-metal.md](bare-metal.md), **Path 2: private intranet** | Designed, not run |
-| Machines of your own, reachable from the internet | [bare-metal.md](bare-metal.md), **Path 3: public internet** | An outline. Not recommended (below) |
-| Your own Cloudflare account | [cloudflare.md](cloudflare.md) | The same deploy finite.chat uses. Not yet proven from an empty account (FIN-338) |
+1. [prepare.md](prepare.md): what to have ready, and the decisions you
+   make before you start.
+2. [install.md](install.md): the install, step by step, with a check
+   after each step.
+3. [operate.md](operate.md): starting and stopping, restarts after a
+   reboot, the daily health check, backups, restore and upgrades.
+4. [troubleshoot.md](troubleshoot.md): what you see when something is
+   wrong, why, and what to do.
 
-## How to choose
+## What you get
 
-- **Your data never leaves your machines:** bare metal. Your agents'
-  computers are microVMs on your hardware, and your secrets sit in
-  OpenBao on your box. Models are the exception unless you run your own
-  (bare-metal.md, "Models").
-- **You want Cloudflare's reach and none of the hardware:** Cloudflare.
-  Fragment runs in your account exactly as it does on finite.chat, with
-  every feature, including public sharing.
-- **You need outsiders to use your apps:** Cloudflare, or finite.chat.
-  A bare-metal box runs only its own people's work:
+- **Fragment on your own hardware.** Your people's chats, agents, apps
+  and secrets are stored on your Mac, not in anyone's cloud.
+- **Reached only over your tailnet.** People open
+  `https://chat.<your domain>` from any device signed in to your tailnet.
+  Nothing is reachable from the internet.
+- **Sign-in with your tailnet identity.** People sign in as the person
+  their device is signed in to Tailscale as. There are no separate
+  passwords.
+- **An agent's own computer.** Each agent gets a small Linux machine, a
+  microVM on your Mac, where it keeps its files and runs its tools.
+- **Your choice of models.** Hosted models with a key you hold, or models
+  you run yourself, or a mix. Model calls are the one thing that leaves
+  your machines, and only when you choose a hosted model.
 
-  > "I don't like the risk of public apps running on their box, so I
-  > don't think Cloudflare Tunnel is the move. that would be fine for
-  > webhooks but not for apps." (Paul, 2026-11-17)
+## What a self-hosted Fragment doesn't do
 
-## The documents
+Tell your people before they start. On a box of your own:
 
-- [bare-metal.md](bare-metal.md): the operator's playbook for your own
-  machines. It has a checklist of what to have ready, the install with a
-  check after each step, the gotchas we hit, and how we set a box up for
-  you over a remote session.
-- [cloudflare.md](cloudflare.md): the outline for your own Cloudflare
-  account, pointing to the deploy docs.
-- [../self-host.md](../self-host.md): the engineering reference behind
-  bare metal. It lists each seam where self-hosting swaps an
-  implementation, every binding on celld, and what differs from
-  Cloudflare. Read it when a step here says "why".
+- **No outsiders.** An app shared "publicly" is shared with your tailnet.
+  People outside it can't open it.
+- **No connections to outside accounts** that need a sign-in, such as
+  Google or Linear. A person can still add their own OpenRouter key.
+- **No email.** Fragment sends no mail, so an invite by email to someone
+  new is refused. People join by signing in over the tailnet.
+- **No Telegram or Slack.** An agent can be reached by SimpleX instead.
+- **No inbound webhooks and no payments.** Apps can't receive calls from
+  outside services. Seats and credit are given by your operator, not
+  bought.
+- **No AI images or video, no drawn app icons, and no link preview
+  cards.**
+- **Voice memos** transcribe only if you name a transcription model
+  ([prepare.md](prepare.md#models)).
+
+## How it fits together
+
+```
+Mac Studio A: serves Fragment                Mac Studio B: the spare
+macOS                                        macOS
+├─ Tailscale (the Mac app)                   ├─ Tailscale
+├─ pf: tailnet :443 → :8791, nothing else    ├─ model servers, if you run your own
+└─ a Linux VM, "box" (Lima, Debian 13)       ├─ the backups' first copy
+   ├─ nginx: TLS for your names              └─ a stopped copy of A's install
+   ├─ the stack (one systemd service)
+   │  ├─ celld: Fragment's runtime and all its data
+   │  ├─ the identity door            :8804, VM only
+   │  └─ OpenBao (secrets)            :8802, VM only
+   ├─ macrofiche: every app's source, :8792, VM only
+   ├─ the sandcastle engine: one microVM per agent's computer
+   └─ tsidp: sign-in, as its own tailnet device "idp"
+```
+
+Words these guides use:
+
+- **The box:** the Linux VM on Studio A that runs everything Fragment
+  needs.
+- **The stack:** Fragment's services in the box, run as one systemd
+  service, `fragment-box`.
+- **celld:** the runtime that runs Fragment in the box and stores its
+  data.
+- **macrofiche:** the code store. It keeps every app's source and
+  history as git, in the box, as a service of its own.
+- **A computer:** an agent's own Linux machine, a microVM started by the
+  sandcastle engine.
+- **The door:** the identity door. It signs people in through tsidp,
+  Tailscale's OpenID Connect provider.
+- **The platform:** the site people use, at `https://chat.<your domain>`.
+  Each app is a fragment at `https://<name>.apps.<your domain>`.
