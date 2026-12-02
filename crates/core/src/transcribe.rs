@@ -42,6 +42,13 @@
 //! names none adds Workers AI's Whisper for now (xtask/src/deploy.rs;
 //! docs/technical-debt-ledger.md).
 //!
+//! Silence is no words, as Workers AI's filter hears it, wherever the slot
+//! runs: a memo of digital silence is answered `{"text": ""}` before
+//! anything is sent, and charged nothing (`crate::silence`), and an answer
+//! with no letter or digit in it (Whisper's " ." over noise) is no words
+//! (`answer`). Whisper on an OpenAI-compatible server (Tinfoil's vLLM) has
+//! no filter: it writes words over silence ("Thank you.").
+//!
 //! A call is charged after its answer at the length its model reports
 //! (`usage_of`; docs/ledger.md), nothing held before it. A first try that
 //! fails fast for want of capacity is made once more (`again`). What
@@ -395,13 +402,20 @@ pub fn shape(model: &Value) -> Value {
 }
 
 /// The client's answer from its model's: its content type and body, or
-/// `None` when the answer carries no text.
+/// `None` when the answer carries no text. A text with no letter or digit
+/// in it is no words: Whisper's answer to noise is often " ." alone.
 pub fn answer(format: Format, model: &Value) -> Option<(&'static str, Vec<u8>)> {
     let text = model["text"].as_str()?.trim();
-    Some(match format {
+    Some(said(format, if text.chars().any(char::is_alphanumeric) { text } else { "" }))
+}
+
+/// The client's answer saying `text`, in its format: its content type and
+/// body.
+pub fn said(format: Format, text: &str) -> (&'static str, Vec<u8>) {
+    match format {
         Format::Json => ("application/json", json!({ "text": text }).to_string().into_bytes()),
         Format::Text => ("text/plain; charset=utf-8", text.as_bytes().to_vec()),
-    })
+    }
 }
 
 #[cfg(test)]
@@ -641,6 +655,16 @@ mod tests {
         assert_eq!((answer(Format::Text, &wrapped), usage_of(&workers_ai(), &wrapped)), (None, None));
         let verbose = json!({ "task": "transcribe", "language": "english", "duration": 2.0, "text": "hello", "segments": [] });
         assert_eq!(answer(Format::Json, &verbose), Some(("application/json", br#"{"text":"hello"}"#.to_vec())), "verbose_json's text");
+        // Whisper's answers to noise with no word in them (vLLM 0.24 with
+        // Tinfoil's model, 2026-12-01) are no words; a word, a number or
+        // another script's is said
+        for noise in [" .", "...", " ♪ ", "-", ""] {
+            assert_eq!(answer(Format::Json, &json!({ "text": noise })), Some(("application/json", br#"{"text":""}"#.to_vec())), "{noise:?}");
+            assert_eq!(answer(Format::Text, &json!({ "text": noise })).unwrap().1, b"", "{noise:?}");
+        }
+        for said in ["Thank you.", "9", "¿Sí?", "谢谢"] {
+            assert_eq!(answer(Format::Json, &json!({ "text": said })).unwrap().1, json!({ "text": said }).to_string().into_bytes(), "{said:?}");
+        }
     }
 
     /// The shape a transcription's answer names: the keys, and a `usage` of

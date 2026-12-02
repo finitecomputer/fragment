@@ -46,8 +46,10 @@
 //! the fake's face), is where an agent's voice memo goes: OpenAI's form at
 //! the slot's `base_url`, its model and its key, never Workers AI's and
 //! never the route's name; answered in OpenAI's shape, charged at the
-//! slot's dollars a minute by the second and its request's price; a fast refusal for capacity tried once more and
-//! charged once; a redirect from it never followed; a refusal of the
+//! slot's dollars a minute by the second and its request's price; a memo
+//! of digital silence, in each recorder's container, no words, sent to no
+//! model and charged nothing; a fast refusal for capacity tried once more
+//! and charged once; a redirect from it never followed; a refusal of the
 //! request passed through, charged nothing.
 //!
 //! What `open_ears_checks` proves, on the same tiers with Workers AI's
@@ -89,6 +91,15 @@ const TINFOIL: &str = fragment_fakes::workers_ai::TINFOIL_FLASH;
 const ROUTED_DEEP: &str = fragment_fakes::workers_ai::OPENROUTER_DEEPSEEK;
 /// The self-hosted Whisper the node's transcription slot names.
 const TRANSCRIBER: &str = fragment_fakes::workers_ai::OPENAI_TRANSCRIBE_MODEL;
+/// Memos of digital silence as each recorder writes them, which Whisper
+/// with no voice-activity filter hears as "Thank you." (fragment_core's
+/// silence.rs, whose tests read them too).
+const SILENT_MEMOS: [(&str, &[u8]); 4] = [
+    ("WebM/Opus", include_bytes!("../../fixtures/memo-silent-chrome.webm")),
+    ("fragmented MP4/AAC", include_bytes!("../../fixtures/memo-silent-safari.m4a")),
+    ("Ogg/Opus", include_bytes!("../../fixtures/memo-silent-opus.ogg")),
+    ("MP4/AAC, Apple's encoder", include_bytes!("../../fixtures/memo-silent-apple.m4a")),
+];
 /// How long a call the fake holds back hangs: past the impatient caller's
 /// wait, as a stalled stream is past Hermes' 20 s.
 const HANG: Duration = Duration::from_secs(15);
@@ -235,6 +246,22 @@ fn transcription_checks(s: &mut Suite, api: &Api) -> Result<()> {
     let r = transcription_call(api, &hand, &[("model", "whisper"), ("response_format", "text")], &memo)?;
     s.ok("asked for text, it answers the text alone", r.status == 200 && r.text == "hello from a voice memo", json!({ "status": r.status, "answer": r.text }));
     s.eventually(wait, || aig().len() == before + 2);
+
+    // ---- a memo of digital silence: no words, before anything is sent
+    let (calls, before) = (s.ai.calls().len(), quiet(api, &owner_id, "aig:"));
+    let mut heard = Vec::new();
+    for (what, audio) in SILENT_MEMOS {
+        let r = transcription_call(api, &hand, &[("model", "whisper")], audio)?;
+        heard.push(json!({ "memo": what, "status": r.status, "answer": r.text }));
+    }
+    let r = transcription_call(api, &hand, &[("model", "whisper"), ("response_format", "text")], SILENT_MEMOS[0].1)?;
+    heard.push(json!({ "memo": "as text", "status": r.status, "answer": r.text }));
+    let empty = |h: &Value| h["status"] == 200 && h["answer"] == if h["memo"] == "as text" { "" } else { r#"{"text":""}"# };
+    s.ok(
+        "a memo of digital silence (WebM/Opus, Ogg/Opus, MP4/AAC, fragmented or Apple's) is no words, as Workers AI's filter hears it: answered empty, sent to no model (where Whisper would make up \"Thank you.\"), charged nothing",
+        heard.iter().all(empty) && s.ai.calls().len() == calls && aig().len() == before,
+        json!({ "heard": heard, "calls": s.ai.calls().len() - calls, "entries": aig() }),
+    );
 
     // ---- its API short of capacity a moment: asked once more, charged once
     let (calls, before) = (s.ai.calls().len(), quiet(api, &owner_id, "aig:"));

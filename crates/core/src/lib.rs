@@ -80,6 +80,7 @@ pub mod seed;
 pub mod secrets;
 pub mod session;
 pub mod session_search;
+pub mod silence;
 pub mod secrets_store;
 pub mod webpush;
 pub mod site;
