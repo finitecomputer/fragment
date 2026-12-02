@@ -556,7 +556,11 @@ fn dev(args: &[String]) -> Result<()> {
                 node.wait()?;
             } else {
                 println!("OpenBao exited ({status}) with no stop asked: dev stops its node");
-                node.stop()?;
+                // past its stop's time it is killed; the sweep below runs
+                // either way
+                if let Err(e) = node.stop() {
+                    println!("the node did not stop cleanly: {e:#}");
+                }
             }
             DevEnded::OpenBao { status }
         }
@@ -570,11 +574,11 @@ fn dev(args: &[String]) -> Result<()> {
         None => devstack::containers::remove(&devstack::cell_dir())?.containers,
     };
     println!("removed {removed} containers the dev node left");
-    let tail = match &ended {
-        DevEnded::Node { .. } => (log.display().to_string(), log_tail(&log)),
-        DevEnded::OpenBao { .. } => (openbao.as_ref().map(|b| b.layout().log().display().to_string()).unwrap_or_default(), openbao.as_ref().map(|b| b.log_tail()).unwrap_or_default()),
+    let log = match &ended {
+        DevEnded::Node { .. } => log,
+        DevEnded::OpenBao { .. } => openbao.as_ref().map(|b| b.layout().log()).unwrap_or(log),
     };
-    dev_end(asked, &ended, &tail)
+    dev_end(asked, &ended, &log)
 }
 
 /// How often `xtask dev` looks whether its node or OpenBao has exited.
@@ -582,6 +586,10 @@ const DEV_WATCH_EVERY: std::time::Duration = std::time::Duration::from_millis(25
 
 /// The lines of a log a failed run shows: the reason is near its end.
 const DEV_LOG_TAIL_LINES: usize = 30;
+
+/// The bytes of a log's end read for them, at most: a box's node log
+/// grows with every request for as long as the node runs.
+const DEV_LOG_TAIL_BYTES: u64 = 16 * 1024;
 
 /// What ended a dev stack's run.
 #[derive(Debug)]
@@ -604,29 +612,39 @@ impl DevEnded {
 /// How a dev stack's run ends, once its node has stopped: a stop asked for
 /// (Ctrl-C, or a service manager's SIGINT to the whole group) is a clean
 /// end; anything else fails, whatever the process's own status, so a
-/// supervisor restarts the stack (systemd's `Restart=on-failure`). `tail`:
-/// the log that says why, and its last lines.
-fn dev_end(asked: bool, ended: &DevEnded, tail: &(String, String)) -> Result<()> {
+/// supervisor restarts the stack (systemd's `Restart=on-failure`), with
+/// the end of `log`, the process's own, which says why.
+fn dev_end(asked: bool, ended: &DevEnded, log: &Path) -> Result<()> {
     if asked {
         return Ok(());
     }
-    let (log, lines) = tail;
+    let lines = log_tail(log);
+    let log = log.display();
     match ended {
         DevEnded::Node { what, status } => bail!("the node ({what}) exited by itself ({status}), with no stop asked: dev exits non-zero, so its supervisor restarts it. The end of its log, {log}:\n{lines}"),
         DevEnded::OpenBao { status } => bail!("OpenBao exited by itself ({status}), with no stop asked, so dev stopped its node and exits non-zero, so its supervisor restarts it. The end of its log, {log}:\n{lines}"),
     }
 }
 
-/// The last `DEV_LOG_TAIL_LINES` lines of a log, or why it can't be read.
+/// The last `DEV_LOG_TAIL_LINES` lines of a log, from its last
+/// `DEV_LOG_TAIL_BYTES` alone, or why it can't be read.
 fn log_tail(log: &Path) -> String {
-    match std::fs::read(log) {
-        Ok(bytes) => {
-            let text = String::from_utf8_lossy(&bytes);
-            let lines: Vec<&str> = text.lines().collect();
-            lines[lines.len().saturating_sub(DEV_LOG_TAIL_LINES)..].join("\n")
+    use std::io::{Read, Seek, SeekFrom};
+    let read = || -> std::io::Result<String> {
+        let mut f = std::fs::File::open(log)?;
+        let len = f.metadata()?.len();
+        f.seek(SeekFrom::Start(len.saturating_sub(DEV_LOG_TAIL_BYTES)))?;
+        let mut bytes = Vec::new();
+        f.take(DEV_LOG_TAIL_BYTES).read_to_end(&mut bytes)?;
+        let text = String::from_utf8_lossy(&bytes);
+        let mut lines: Vec<&str> = text.lines().collect();
+        // a read that starts mid-file starts mid-line: that line goes
+        if len > DEV_LOG_TAIL_BYTES && !lines.is_empty() {
+            lines.remove(0);
         }
-        Err(e) => format!("(unread: {e})"),
-    }
+        Ok(lines[lines.len().saturating_sub(DEV_LOG_TAIL_LINES)..].join("\n"))
+    };
+    read().unwrap_or_else(|e| format!("(unread: {e})"))
 }
 
 /// The dev stack's OpenBao (docs/self-host.md, seam 12), where the cell's
@@ -1086,16 +1104,47 @@ mod tests {
         use super::{dev_end, DevEnded};
         let exit = |code: i32| std::process::ExitStatus::from_raw(code << 8);
         let killed = std::process::ExitStatus::from_raw(9);
-        let tail = ("target/devstack/node.log".to_string(), "SELF-FENCE: node lease not renewed within TTL".to_string());
+        // a long-running node's log: far more than the end that is read
+        let dir = fragment_devstack::repo_root().join(format!("target/tmp/dev-end-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory for the log");
+        let log = dir.join("node.log");
+        let mut text: String = (0..20_000).map(|i| format!("request {i}: 200\n")).collect();
+        text.push_str("SELF-FENCE: node lease not renewed within TTL\n");
+        std::fs::write(&log, &text).expect("write the log");
+        let missing = dir.join("gone.log");
         for status in [exit(0), exit(3), killed] {
-            assert!(dev_end(true, &DevEnded::Node { what: "celld dev", status }, &tail).is_ok(), "asked, {status}");
-            assert!(dev_end(true, &DevEnded::OpenBao { status }, &tail).is_ok(), "asked, OpenBao {status}");
-            let e = dev_end(false, &DevEnded::Node { what: "celld dev", status }, &tail).expect_err("unasked fails").to_string();
+            assert!(dev_end(true, &DevEnded::Node { what: "celld dev", status }, &log).is_ok(), "asked, {status}");
+            assert!(dev_end(true, &DevEnded::OpenBao { status }, &log).is_ok(), "asked, OpenBao {status}");
+            let e = dev_end(false, &DevEnded::Node { what: "celld dev", status }, &log).expect_err("unasked fails").to_string();
             assert!(e.contains("the node (celld dev) exited by itself") && e.contains(&status.to_string()), "{e}");
-            assert!(e.contains("target/devstack/node.log") && e.contains("SELF-FENCE"), "names its log and its end: {e}");
-            let e = dev_end(false, &DevEnded::OpenBao { status }, &tail).expect_err("unasked fails").to_string();
+            assert!(e.contains(&log.display().to_string()) && e.ends_with("SELF-FENCE: node lease not renewed within TTL"), "names its log and ends with its end: {e}");
+            assert!(e.contains("request 19999: 200") && !e.contains("request 19900: 200"), "its last lines alone: {e}");
+            let e = dev_end(false, &DevEnded::OpenBao { status }, &log).expect_err("unasked fails").to_string();
             assert!(e.contains("OpenBao exited by itself") && e.contains("dev stopped its node"), "{e}");
+            let e = dev_end(false, &DevEnded::Node { what: "celld dev", status }, &missing).expect_err("unasked fails").to_string();
+            assert!(e.contains("(unread: "), "a log that can't be read still fails the run, saying so: {e}");
         }
+        std::fs::remove_dir_all(&dir).expect("remove the log");
+    }
+
+    /// Goal: a log's end is read from its last bytes alone, whole lines
+    /// only, however long the log; a short log is read whole.
+    #[test]
+    fn a_log_tail_reads_only_the_end() {
+        let dir = fragment_devstack::repo_root().join(format!("target/tmp/log-tail-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a directory for the logs");
+        let long = dir.join("long.log");
+        let text: String = (0..100_000).map(|i| format!("line {i}\n")).collect();
+        std::fs::write(&long, &text).expect("write the long log");
+        let tail = super::log_tail(&long);
+        let lines: Vec<&str> = tail.lines().collect();
+        assert_eq!(lines.len(), super::DEV_LOG_TAIL_LINES);
+        assert_eq!(lines.last(), Some(&"line 99999"));
+        assert_eq!(lines.first(), Some(&format!("line {}", 100_000 - super::DEV_LOG_TAIL_LINES).as_str()));
+        let short = dir.join("short.log");
+        std::fs::write(&short, "one\ntwo\n").expect("write the short log");
+        assert_eq!(super::log_tail(&short), "one\ntwo");
+        std::fs::remove_dir_all(&dir).expect("remove the logs");
     }
 
     /// `cargo xtask dev`'s flags: each alone and together; an unknown one,

@@ -741,10 +741,6 @@ impl OpenBao {
         Ok(status)
     }
 
-    /// The last lines of its log, for an error.
-    pub fn log_tail(&self) -> String {
-        tail(&self.layout.log())
-    }
 
     /// Starts it again on the same state, after `down`: unsealed by its
     /// static seal, never initialised again.
