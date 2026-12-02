@@ -408,6 +408,13 @@ fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &
     let mut covered: HashMap<String, Moved> = HashMap::new();
     let mut taken: HashMap<(String, String), String> = HashMap::new();
     let keep_paths: HashMap<PathBuf, String> = keep.iter().map(|p| (notes.join(p), p.clone())).collect();
+    let mut keep_dirs: HashMap<PathBuf, String> = HashMap::new();
+    for p in &keep {
+        for (i, _) in p.match_indices('/') {
+            let dir = &p[..i];
+            keep_dirs.entry(notes.join(dir)).or_insert_with(|| dir.to_string());
+        }
+    }
     // a kept file there named as a note is, with the home's bytes, was brought
     // back from its note: it is that file (even if its bytes hold an old
     // offload record, FIN-769), never a live note of this store
@@ -459,9 +466,8 @@ fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &
             )
         ));
     }
-    // FIN-769: a home path that lands at an existing live note's place cannot
-    // share that path with the note (e.g. a re-import carrying a copy of a
-    // live note): refuse before anything is written, naming the path.
+    // FIN-769: a home file that lands at an existing live note's place cannot
+    // share that path with the note: refuse before anything is written.
     for (note, _) in &found {
         if let Some(clash) = keep_paths.get(note) {
             bail!(coded(
@@ -548,6 +554,16 @@ fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &
     }
     if let Some(both) = noted.iter().find_map(|n| n.ancestors().skip(1).find(|up| noted.contains(*up))) {
         bail!(coded(Code::InvalidRequest, format!("{} would be a note and a folder of notes, a file and a folder both: nothing was written", both.display())));
+    }
+    // FIN-769: nor may any existing or planned note sit at an ancestor
+    // directory of a kept home file (e.g. `foo` beside `foo.offloaded.md/bar`,
+    // whose folder note is `foo.offloaded.md.offloaded.md`): restoring the
+    // folder first would fail because `foo`'s note occupies that directory.
+    if let Some((note, clash)) = noted.iter().find_map(|n| keep_dirs.get(n).map(|c| (n, c))) {
+        bail!(coded(
+            Code::Conflict,
+            format!("{} would be a note and a folder in this home ({clash}), a file and a folder both: move {clash} aside, then run this again. Nothing was written", note.display())
+        ));
     }
     let total = groups.len();
     for (n, (g, r)) in groups.iter().zip(&records).enumerate() {
@@ -1568,5 +1584,22 @@ mod tests {
         let again = keep(&s3.c, &s3.src, vec!["dir/old".into(), format!("dir/old{NOTE_SUFFIX}")], STORE, &s3.notes).unwrap();
         assert_eq!((again.files, again.already), (0, 2));
         assert_eq!(s3.mock.branch(STORE, "main"), head3);
+
+        // Case 4 (FIN-769): archive holds `foo` and `foo.offloaded.md/bar`
+        // (an ancestor directory at `foo`'s planned note place). Refused before
+        // anything is written, naming `foo.offloaded.md`, leaving head and notes untouched.
+        let dir_clash_files = vec![
+            ("foo".into(), b"the file".to_vec()),
+            (format!("foo{NOTE_SUFFIX}/bar"), b"inside dir".to_vec()),
+        ];
+        let s4 = setup(&dir_clash_files);
+        let head4 = s4.mock.branch(STORE, "main");
+        let e4 = keep(&s4.c, &s4.src, vec!["foo".into(), format!("foo{NOTE_SUFFIX}/bar")], STORE, &s4.notes)
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_default();
+        assert!(e4.contains(&format!("foo{NOTE_SUFFIX}")) && e4.contains("move") && e4.contains("Nothing was written"), "{e4}");
+        assert_eq!(s4.mock.branch(STORE, "main"), head4, "nothing committed on ancestor-dir clash");
+        assert!(notes_under(&s4.notes, &|_| false).unwrap().is_empty(), "no notes written on ancestor-dir clash");
     }
 }
