@@ -196,7 +196,7 @@ fn run(s: &mut Suite, api: &Api) -> Result<()> {
         "the owner's sheet of a chat their agent is in has its lend card: anyone in it can ask their agent, which spends their credit and uses none of their accounts and keys until they say; an app it is in, an app without it, and a chat without it have none",
         joined.status == 200
             && card(&carded)
-            && carded.text.contains("People here can ask ")
+            && carded.text.contains("Anyone here can ask ")
             && switches(&carded, true, false)
             && [&r, &without, &bare].iter().all(|r| r.status == 200 && !card(r)),
         json!([joined.status, carded.status, bare.status, without.status]),
