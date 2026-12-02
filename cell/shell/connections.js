@@ -567,7 +567,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
 }
 
 // Home reads and writes share the agent.json writer with model settings.
-export function createAgentHomes({ el, icon, named, actionLine, settingLabel, modelOption, savePick, agents, chats, own, labelOf, byName, titleOf, agentsOwnChat, agentJson, writeAgentJson, renderChats, readDoor = async () => null, now = () => Date.now() }) {
+export function createAgentHomes({ el, icon, named, actionLine, settingLabel, modelOption, savePick, agents, chats, own, labelOf, byName, titleOf, agentsOwnChat, agentJson, writeAgentJson, renderChats, readDoor = async () => null, onHomeChange = () => {}, now = () => Date.now() }) {
   // An agent's SimpleX chat: the person's chat labelled `<label>-simplex`,
   // which the agent's computer makes for them as its SimpleX is linked, and
   // which mirrors their SimpleX app both ways (docs/bridge.md, "SimpleX").
@@ -626,6 +626,7 @@ export function createAgentHomes({ el, icon, named, actionLine, settingLabel, mo
       doorLooks.set(agent, { ...look, at: now() });
       renderChats();
       paintHomes();
+      onHomeChange();
     });
   }
   function forgetDoors() {
@@ -696,10 +697,25 @@ export function createAgentHomes({ el, icon, named, actionLine, settingLabel, mo
     homes.set(agent, home === "simplex" ? "simplex" : "chat");
     renderChats();
     paintHomes();
+    onHomeChange();
   }
   // the chat an agent's home names: its SimpleX chat when picked and there,
   // else its own chat
   const homeChatOf = (agent) => (homes.get(agent) === "simplex" && simplexHomeOf(agent)) || agentsOwnChat(agent);
+  // FIN-702: the chat a move runs in for `agent`, matching the bridge
+  // (`driver.rs` `home_of(..., prefer_own=true)` and `api.rs` `home_chat`):
+  // the owner's `<label>-chat` with this agent in it first, else its home
+  // chat (its SimpleX door or computer SimpleX chat when it has no own chat,
+  // reading `agent.json` if unknown so `onHomeChange` redraws `/move`).
+  const moveChatOf = (agent) => {
+    const id = [...agents().values()].find((a) => a.fragment === agent)?.identity;
+    const has = (f) => !!f && !!id && (f.agents ?? []).includes(id);
+    const ownChat = chats().find((f) => own(f) && labelOf(f.name) === `${labelOf(agent)}-chat` && has(f)) ?? null;
+    if (ownChat) return ownChat;
+    if (!homes.has(agent) && own(byName(agent) ?? {})) readHome(agent);
+    const home = homeChatOf(agent);
+    return has(home) ? home : null;
+  };
   function homeMark(f) {
     const agent = [...agents().values()].find((a) => homes.has(a.fragment) && homeChatOf(a.fragment)?.name === f.name)?.fragment;
     if (!agent) return [];
@@ -781,7 +797,7 @@ export function createAgentHomes({ el, icon, named, actionLine, settingLabel, mo
     pick.dataset.read = "1";
   }
   const paintHomes = () => document.querySelectorAll("select[data-home-for]").forEach(paintHome);
-  return { chatTitle, homeChatOf, homeMark, loadHomes, homePicker, paintHomes, setHome, simplexChatOf, forgetDoors };
+  return { chatTitle, homeChatOf, moveChatOf, homeMark, loadHomes, homePicker, paintHomes, setHome, simplexChatOf, forgetDoors };
 }
 
 // The computer port UI owns its frame-message listener and origin checks.

@@ -1113,12 +1113,13 @@ const { faceControls, renderAgentFaces, agentSettings, addAgentForm, agentJson, 
 // what each agent's runtime offers beyond its chats (agent-runtimes.js),
 // from its agent.json as Settings reads it
 const { loadRuntimes, offers, markOffer } = createRuntimes({ agentJson: (agent) => agentJson(agent), agents: () => state.agents, own, byName });
-const { chatTitle, homeChatOf, homeMark, loadHomes, homePicker, paintHomes, setHome, simplexChatOf, forgetDoors } = createAgentHomes({
+const { chatTitle, moveChatOf, homeMark, loadHomes, homePicker, paintHomes, setHome, simplexChatOf, forgetDoors } = createAgentHomes({
   el, icon, named, actionLine, settingLabel, modelOption, savePick,
   agents: () => state.agents, chats, own, labelOf, byName, titleOf, agentsOwnChat,
   agentJson: (agent) => agentJson(agent), writeAgentJson, renderChats,
   // a connector's binding, as its owner reads it (a deleted one binds nothing)
   readDoor: (name) => api("GET", `/api/f/${seg(name)}/door`).then((r) => r.bound ?? null, (e) => (e.status === 404 ? null : Promise.reject(e))),
+  onHomeChange: () => movePage.redraw(),
 });
 
 // Each time the middle column is given a view (a chat, settings, Apps,
@@ -2457,9 +2458,10 @@ const movePage = createMovePage($("move-page"), {
   identityOf: (fragment) => [...state.agents.values()].find((a) => a.fragment === fragment)?.identity ?? null,
   chatOf: (identity) => {
     const agent = [...state.agents.values()].find((a) => a.identity === identity);
-    // FIN-702: matches the bridge (`home_of` with `prefer_own`): the agent's
-    // own chat first, falling back to its home only if it has no own chat.
-    return agent ? (agentsOwnChat(agent.fragment) ?? homeChatOf(agent.fragment))?.name ?? null : null;
+    // FIN-702: matches the bridge (`home_of` with `prefer_own` and `home_chat`):
+    // the agent's own `<label>-chat` (requiring membership) first, falling back
+    // to its home chat only if it has no own chat.
+    return agent ? moveChatOf(agent.fragment)?.name ?? null : null;
   },
   revealChat: (name) => {
     if (name && byName(name)?.archived) setArchived(name, false);

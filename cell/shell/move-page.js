@@ -434,5 +434,9 @@ export function createMovePage(root, h) {
     timer = null;
   }
 
-  return { open, close };
+  function redraw() {
+    if (shown) draw();
+  }
+
+  return { open, close, redraw };
 }

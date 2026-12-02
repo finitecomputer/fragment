@@ -208,3 +208,53 @@ test("a binding's read that fails is passed over for the next; with none found, 
   await settle();
   assert.deepEqual([v.homes.homeMark(door).length, v.doorReads.length], [1, 2], "a while after, as the list draws again");
 });
+
+// FIN-702: moveChatOf ignores a same-label `<label>-chat` that does not
+// include the target agent, falls back to the SimpleX door once async home +
+// door lookups resolve, and notifies `onHomeChange` so `/move` redraws.
+test("moveChatOf requires agent membership and notifies onHomeChange when SimpleX door resolves", async () => {
+  const staleOwn = { name: "maple-chat--old1", kind: "chat", agents: ["npub1earlier"] };
+  const door = chat("maple-simplex-2--d1d2");
+  let changes = 0;
+  let resolveDoor;
+  const doorPromise = new Promise((r) => { resolveDoor = r; });
+  const reads = [];
+  globalThis.document = { querySelectorAll: () => [] };
+  const homes = createAgentHomes({
+    el: (tag, cls, text) => new Node(tag, cls, text),
+    icon: () => new Node("svg"),
+    named: (n) => n,
+    actionLine: () => new Node("div"),
+    settingLabel: () => new Node("label"),
+    modelOption: (value, text) => Object.assign(new Node("option", null, text), { value }),
+    savePick: async () => {},
+    agents: () => new Map([[AGENT.identity, AGENT]]),
+    chats: () => [staleOwn, door],
+    own: () => true,
+    labelOf: (name) => name.split("--")[0],
+    byName: () => ({}),
+    titleOf: () => "Maple",
+    agentsOwnChat: () => staleOwn,
+    agentJson: () => new Promise((done) => { reads.push((j) => done(j)); }),
+    writeAgentJson: async () => {},
+    renderChats: () => {},
+    readDoor: () => doorPromise,
+    onHomeChange: () => { changes += 1; },
+  });
+
+  // Before agent.json or door resolve: never returns staleOwn (wrong agent)
+  assert.equal(homes.moveChatOf(AGENT.fragment), null, "same-label chat without target agent is ignored");
+  assert.equal(reads.length, 1, "kicked off agent.json home read");
+
+  // agent.json resolves to simplex -> fires onHomeChange; moveChatOf kicks off door lookup
+  reads[0]({ home: "simplex" });
+  await settle();
+  assert.equal(changes, 1, "onHomeChange fired on homeIs");
+  assert.equal(homes.moveChatOf(AGENT.fragment), null, "still null while door lookup is pending");
+
+  // Door lookup resolves -> fires onHomeChange again, and moveChatOf returns the SimpleX door
+  resolveDoor(ITS);
+  await settle();
+  assert.equal(changes, 2, "onHomeChange fired when door lookup resolved");
+  assert.equal(homes.moveChatOf(AGENT.fragment)?.name, door.name);
+});

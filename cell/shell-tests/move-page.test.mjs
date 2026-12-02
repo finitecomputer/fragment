@@ -702,3 +702,22 @@ test("Use an existing agent: reveals its chat once Yes lands, never on failure",
   await settle();
   assert.deepEqual(p.revealed, ["pip-chat--a1b2"], "revealed once Yes landed");
 });
+
+// FIN-702: on a fresh `/move` load, a completed move whose only chat is a
+// SimpleX door renders initially while the door lookup is pending (`chatOf`
+// returns null), then redraws via `ui.redraw()` once the door resolves so
+// "Open chat" appears without reopening `/move`.
+test("completed move with pending SimpleX door lookup gains Open chat when redraw runs", async (t) => {
+  const own = { agents: ["pip--a1b2"], ids: new Map([["pip--a1b2", "npub1pip"]]), chats: new Map() };
+  const p = page(t, own);
+  p.ui.open();
+  p.next("GET", "/api/migrations/offers").ok({ offers: [offer("a", "moved", "Upgraded.", { agent: "npub1pip" })] });
+  await settle();
+  assert.deepEqual(p.rows()[0].buttons, [], "no Open chat yet while door lookup is pending");
+  // Door lookup resolves and shell invokes movePage.redraw()
+  own.chats.set("npub1pip", "pip-simplex--d1d2");
+  p.ui.redraw();
+  assert.deepEqual(p.rows()[0].buttons, ["Open chat"], "Open chat appears on completed row after redraw");
+  p.button("Open chat").onclick();
+  assert.deepEqual(p.opened, ["pip-simplex--d1d2"]);
+});
