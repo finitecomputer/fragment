@@ -171,9 +171,10 @@ cargo install worker-build --version 0.8.5 --locked
 
 The engine starts each agent's computer as a microVM. In the box, follow
 sandcastle's `docs/mac.md` (github.com/finitecomputer/sandcastle, branch
-`node`), steps 4 to 6:
+`main`), steps 4 to 6:
 
-- build sandcastle from `node`, and libkrun and libkrunfw at its pins;
+- build sandcastle from `main` at the commit Finite gives you, and
+  libkrun and libkrunfw at its pins;
 - install them owned by root under `/opt/sandcastle`;
 - run the engine as the `sandcastle-engine` systemd service.
 
