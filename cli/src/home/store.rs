@@ -393,7 +393,7 @@ fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &
     std::fs::create_dir_all(notes).with_context(|| format!("making {}", notes.display()))?;
     let notes = notes.canonicalize().with_context(|| format!("finding {}", notes.display()))?;
     let list: fragment_proto::FragmentList = c.call_as(c.get("/api/fragments")?)?;
-    let part_bytes = crate::session::store_part_bytes(&list, c.agent().is_some());
+    let part_bytes = crate::session::store_part_bytes(&list, c.agent().is_some())?;
 
     // this notes folder's own place in storage: its name, never `LONG`,
     // where any notes folder's long names are kept, nor one git refuses
@@ -1546,5 +1546,22 @@ mod tests {
         crate::offload::back(&s2.c, &shared_second.join(format!("work{NOTE_SUFFIX}"))).unwrap();
         assert_eq!(std::fs::read(shared_first.join("work/videos/big.mp4")).unwrap(), big);
         assert_eq!(std::fs::read(shared_second.join("work/videos/big.mp4")).unwrap(), big);
+
+        // Case 4 (review regression): an older cell advertising a below-default
+        // person upload limit (2 MiB) WITHOUT `storePartBytes`: neither agent
+        // nor person writes anything, so switching callers can never leave a
+        // second representation behind.
+        let s3 = setup(&files);
+        s3.mock.omit_store_part_bytes(true);
+        let agent3 = Client::new(
+            &s3.mock.url,
+            crate::api::Signer::Agent(crate::api::AgentMode { agent: "juniper--k3x9".into(), acting_for: Some("id:owner".into()) }),
+        );
+        let agent3_src = crate::home::open_from(Some(&agent3), Path::new("stage:old1.p1.1"), &layout()).unwrap();
+        let err_agent = format!("{:#}", keep(&agent3, &agent3_src, vec!["work/videos/big.mp4".into()], STORE, &s3.notes).unwrap_err());
+        assert!(err_agent.contains("storePartBytes") && err_agent.contains("nothing was written"), "{err_agent}");
+        let err_person = format!("{:#}", keep(&s3.c, &s3.src, vec!["work/videos/big.mp4".into()], STORE, &s3.notes).unwrap_err());
+        assert!(err_person.contains("storePartBytes") && err_person.contains("nothing was written"), "{err_person}");
+        assert!(s3.mock.paths(STORE, "main").is_empty(), "nothing written to storage on older cell without storePartBytes: {:?}", s3.mock.paths(STORE, "main"));
     }
 }

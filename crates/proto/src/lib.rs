@@ -1718,8 +1718,8 @@ pub struct UploadLimits {
     /// every caller (person and agent alike) so a run resumed by someone
     /// else writes the same part paths (FIN-758): the deployment's person
     /// upload limit, capped at `limits::UPLOAD_MAX_BYTES_DEFAULT`.
-    /// Add-only: absent from an older platform, where clients fall back to
-    /// `upload_max.min(UPLOAD_MAX_BYTES_DEFAULT)`.
+    /// Add-only: absent from an older platform, where `--store` refuses
+    /// before writing rather than risking mismatched part paths.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub store_part_bytes: Option<u64>,

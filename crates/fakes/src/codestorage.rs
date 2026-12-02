@@ -220,6 +220,10 @@ struct State {
     /// (`advertise_upload_max`); none, as an older platform's.
     #[serde(skip)]
     upload_max: Option<u64>,
+    /// Omit `storePartBytes` from `limits` (`omit_store_part_bytes`), simulating
+    /// an older platform that advertises `uploadMaxBytes` without it.
+    #[serde(skip)]
+    omit_store_part: bool,
     /// The host's blob store once a test keeps one (`keep_blobs`, with
     /// `host_routes`): a fragment's status then answers (its threshold
     /// 1 MiB), and `PUT`, `HEAD` and `GET /api/f/{name}/blobs/{sha}` keep
@@ -645,11 +649,13 @@ impl Inner {
                 return Response::json(200, &match st.upload_max {
                     Some(n) => {
                         let upload_max = if is_agent { fragment_proto::limits::BLOB_MAX_BYTES } else { n };
-                        let store_part = n.min(fragment_proto::limits::UPLOAD_MAX_BYTES_DEFAULT);
-                        json!({
-                            "fragments": fragments,
-                            "limits": { "uploadMaxBytes": upload_max, "filesPerMessage": 8, "storePartBytes": store_part }
-                        })
+                        let limits = if st.omit_store_part {
+                            json!({ "uploadMaxBytes": upload_max, "filesPerMessage": 8 })
+                        } else {
+                            let store_part = n.min(fragment_proto::limits::UPLOAD_MAX_BYTES_DEFAULT);
+                            json!({ "uploadMaxBytes": upload_max, "filesPerMessage": 8, "storePartBytes": store_part })
+                        };
+                        json!({ "fragments": fragments, "limits": limits })
                     }
                     None => json!({ "fragments": fragments }),
                 });
@@ -1592,6 +1598,11 @@ impl CodeStorage {
     /// `host_routes`) advertises from now on; None, none.
     pub fn advertise_upload_max(&self, bytes: Option<u64>) {
         self.with(|st| st.upload_max = bytes);
+    }
+
+    /// Omit `storePartBytes` from advertised `limits` (an older platform).
+    pub fn omit_store_part_bytes(&self, omit: bool) {
+        self.with(|st| st.omit_store_part = omit);
     }
 
     /// The host routes keep a blob store from now on: a fragment's status
