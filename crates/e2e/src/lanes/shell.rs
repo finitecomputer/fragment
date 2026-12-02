@@ -10351,37 +10351,38 @@ fn add_agent_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session:
     Ok(())
 }
 
-/// Settings' Computer, its Screens row: a button for each agent with a
-/// screen, three here (the first agent, the Reader and Wren). Its words
-/// stay readable however many buttons it has: at a desktop's width the
-/// buttons go under them once they don't fit beside them, never squeezing
-/// them to a letter a line (preview, 2026-11-30: three agents' buttons
-/// did); on a phone they stack under them. Every button stays in the row,
-/// under its words.
+/// Settings' Screen rows: since each agent's computer is on its card (a
+/// computer per agent, the flag on or off), each agent with a screen has a
+/// Screen row of its own there, three here (the first agent, the Reader and
+/// Wren). Each row's words stay readable beside or above its button, never
+/// squeezed to a letter a line (preview, 2026-11-30: three agents' buttons
+/// in one row did), at a desktop's width and a phone's, and its button
+/// stays in its row.
 fn screens_row_ui(s: &mut Suite, b: &mut Browser, page: &Page, shots: &std::path::Path) -> Result<()> {
     let wait = std::time::Duration::from_secs(30);
     b.viewport(page, 1280, 900, false)?;
     b.click(page, "#settings")?;
-    // the row: the buttons it shows, its words' width and lines, and
-    // whether each button is inside it and under its words
+    // each button's row: the buttons shown, the narrowest row's words'
+    // width and the most lines of any, and whether each button is inside
+    // its own row
     let measure = "(() => { const shown = [...document.querySelectorAll('#settings-page [data-screen-for]')].filter((n) => n.checkVisibility()); \
-        const row = shown[0]?.closest('.settings-line'); const sub = row?.querySelector('.settings-sub'); if (!sub) return null; \
-        const r = row.getBoundingClientRect(), w = sub.getBoundingClientRect(); \
-        return { width: innerWidth, buttons: shown.length, words: Math.round(w.width), lines: Math.round(w.height / parseFloat(getComputedStyle(sub).lineHeight)), \
-          inside: shown.every((n) => { const x = n.getBoundingClientRect(); return x.left >= r.left - 1 && x.right <= r.right + 1 && x.top >= r.top - 1 && x.bottom <= r.bottom + 1; }), \
-          under: shown.every((n) => n.getBoundingClientRect().top >= w.bottom) }; })()";
+        const rows = shown.map((n) => { const row = n.closest('.settings-line'); const sub = row?.querySelector('.settings-sub'); if (!sub) return null; \
+          const r = row.getBoundingClientRect(), w = sub.getBoundingClientRect(), x = n.getBoundingClientRect(); \
+          return { words: Math.round(w.width), lines: Math.round(w.height / parseFloat(getComputedStyle(sub).lineHeight)), inside: x.left >= r.left - 1 && x.right <= r.right + 1 && x.top >= r.top - 1 && x.bottom <= r.bottom + 1 }; }); \
+        if (!rows.length || rows.some((r) => !r)) return null; \
+        return { width: innerWidth, buttons: shown.length, words: Math.min(...rows.map((r) => r.words)), lines: Math.max(...rows.map((r) => r.lines)), inside: rows.every((r) => r.inside) }; })()";
     let mut seen = vec![];
     let mut readable = true;
     for (width, height, mobile) in [(1280, 900, false), (390, 844, true)] {
         b.viewport(page, width, height, mobile)?;
-        readable &= b.until(page, &format!("(() => {{ const m = {measure}; return !!m && m.width === {width} && m.buttons === 3 && m.words >= 150 && m.lines <= 3 && m.inside && m.under; }})()"), wait);
+        readable &= b.until(page, &format!("(() => {{ const m = {measure}; return !!m && m.width === {width} && m.buttons === 3 && m.words >= 150 && m.lines <= 3 && m.inside; }})()"), wait);
         seen.push(b.eval(page, measure)?);
         b.eval(page, "(document.querySelector('#settings-page [data-screen-for]')?.closest('.settings-line')?.scrollIntoView({ block: 'center' }), true)")?;
         let _ = b.screenshot(page, &shots.join(format!("settings-screens-{width}.png")));
     }
     b.viewport(page, 1280, 900, false)?;
     s.ok(
-        "Settings' Screens row with three agents' buttons keeps its words readable, at least 150 px wide in at most three lines, at a desktop's width and a phone's, every button inside the row and under its words",
+        "Settings' Screen rows, one on each of three agents' cards, keep their words readable, at least 150 px wide in at most three lines, at a desktop's width and a phone's, each button inside its row",
         readable,
         json!(seen),
     );
@@ -10589,21 +10590,26 @@ fn threads_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &
         json!({ "start": start, "stoppable": stoppable, "ended": ended, "byOwner": by_owner }),
     );
 
-    // cut by a restart: Lost, said until the answer is in. The Reader's own
-    // computer is restarted (a computer per agent: its turn runs there, its
-    // asker's on another), which cuts its turn; its asker's turn that asked
-    // waits on its own card still (its words hold "approve"), answered after,
-    // and then its answer's turn's
+    // cut by a restart: Lost, said until the answer is in. The Reader's
+    // computer is restarted, which cuts its turn. On a computer of its own
+    // (the computer_per_agent flag on), its asker's turn that asked runs on
+    // another and waits on its own card still (its words hold "approve"),
+    // answered after, and then its answer's turn's; on their one computer
+    // (the flag off), that turn was cut too, its card closed: its answer's
+    // turn's alone
+    let per_agent = s.flag_on(fragment_core::flags::Flag::ComputerPerAgent);
     say("thread-2", json!({ "text": "ask reader approve once more" }))?;
     let needs = state_is(b, "you");
     let computer = computer_running(&shell(api, session, "GET", "/api/computers", None, &[])?.body, reader_id)["computer"].as_str().unwrap_or("").to_string();
-    // the Reader's turns in the pair chat as it is killed. The restarted
-    // computer ends each as lost once it reaches it, after a rollback only
-    // once it has claimed again every turn before it
-    let pair_work = || shell(api, session, "GET", &format!("/api/f/{pair}/channels/work?before={}&limit=200", i64::MAX), None, &[]).map(|r| r.body["records"].as_array().cloned().unwrap_or_default()).unwrap_or_default();
+    // the turns killed as they wait: the Reader's in the pair chat on its
+    // own computer, else the first agent's own that asked, whose card waits
+    // too. The restarted computer ends each as lost once it reaches it,
+    // after a rollback only once it has claimed again every turn before it
+    let (cut_chat, cut_agent) = if per_agent { (pair.to_string(), reader_id.to_string()) } else { (chat.to_string(), first_id.to_string()) };
+    let pair_work = || shell(api, session, "GET", &format!("/api/f/{cut_chat}/channels/work?before={}&limit=200", i64::MAX), None, &[]).map(|r| r.body["records"].as_array().cloned().unwrap_or_default()).unwrap_or_default();
     let ended = |w: &[Value], turn: &Value| w.iter().any(|r| r["body"]["kind"] == "turn.end" && r["body"]["turn"] == *turn);
     let before = pair_work();
-    let open: Vec<Value> = before.iter().filter(|r| r["principal"] == reader_id && r["body"]["kind"] == "turn.start" && !ended(&before, &r["body"]["turn"])).map(|r| r["body"]["turn"].clone()).collect();
+    let open: Vec<Value> = before.iter().filter(|r| r["principal"] == cut_agent.as_str() && r["body"]["kind"] == "turn.start" && !ended(&before, &r["body"]["turn"])).map(|r| r["body"]["turn"].clone()).collect();
     let view = || shell(api, session, "GET", &format!("/api/computers/{computer}"), None, &[]).map(|r| r.body).unwrap_or(Value::Null);
     let generation = view()["generation"].as_u64().unwrap_or(0);
     let killed = super::computers::lever(api, &computer, "kill")?;
@@ -10625,8 +10631,9 @@ fn threads_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &
         let w = pair_work();
         open.iter().all(|t| ended(&w, t))
     });
-    // its asker's card (the turn that asked), then its answer's turn's
-    let answered = cut && answer_own(s)? && answer_own(s)?;
+    // its asker's card (the turn that asked, on its own computer), then its
+    // answer's turn's
+    let answered = cut && answer_own(s)? && (!per_agent || answer_own(s)?);
     let then_gone = gone(b);
     s.ok(
         "cut by a restart, its line says Lost (never dropped) until its asker has answered in the chat, then goes",
