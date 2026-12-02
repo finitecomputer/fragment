@@ -26,11 +26,12 @@ struct MarkdownBlock: Identifiable, Equatable {
             defer { i += 1 }
             if code == nil, MarkdownTable.starts(all, at: i) {
                 // its header and separator rows, then its rows: to a blank
-                // line or a line with no pipe (cell/markdown.mjs `tableAt`)
+                // line, a line with no pipe, or another block (cell/markdown.mjs)
                 append(.paragraph)
                 var rows = [all[i], all[i + 1]]
                 i += 2
-                while i < all.count, all[i].contains("|"), !all[i].trimmingCharacters(in: .whitespaces).isEmpty { rows.append(all[i]); i += 1 }
+                while i < all.count, all[i].contains("|"), !all[i].trimmingCharacters(in: .whitespaces).isEmpty,
+                      !MarkdownTable.interrupts(all[i]) { rows.append(all[i]); i += 1 }
                 i -= 1
                 lines = rows
                 if let table = MarkdownTable(rows: rows) { append(.table(table)) } else { append(.paragraph) }
@@ -86,8 +87,21 @@ struct MarkdownTable: Equatable {
         }
     }
 
+    /// A line that ends a table's rows (markdown.mjs `interrupts`): a fence,
+    /// a heading, a rule, a quote, or a list's first item.
+    private static let interrupting = try! NSRegularExpression(pattern: #"^ {0,3}(?:`{3,}|~{3,}|#{1,6}(?:[ \t]|$)|([-*_])(?:[ \t]*\1){2,}[ \t]*$|>|(?:[-*+]|1[.)])[ \t]+\S)"#)
+    /// The blocks the web reads before a table (markdown.mjs `blocks`), past
+    /// those: indented code, a comment, any list item (`ITEM`).
+    private static let opening = try! NSRegularExpression(pattern: #"^(?: {4}| {0,3}(?:<!--|(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)))"#)
+
+    static func interrupts(_ line: String) -> Bool { matches(interrupting, line) }
+    private static func matches(_ pattern: NSRegularExpression, _ line: String) -> Bool {
+        pattern.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)) != nil
+    }
+
     static func starts(_ lines: [String], at i: Int) -> Bool {
-        guard i + 1 < lines.count, lines[i].contains("|"), lines[i + 1].contains("-") else { return false }
+        guard i + 1 < lines.count, lines[i].contains("|"), lines[i + 1].contains("-"),
+              !interrupts(lines[i]), !matches(opening, lines[i]) else { return false }
         let separators = cells(lines[i + 1])
         guard separators.count <= columnsMax, separators.allSatisfy(isSeparator) else { return false }
         return cells(lines[i]).count == separators.count
@@ -167,9 +181,7 @@ struct MarkdownText: View {
         Self.spans(source).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
     }
     /// Its inline formatting and links.
-    static func spans(_ source: String) -> Text {
-        Text(MessageLinks.linked((try? AttributedString(markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(source)))
-    }
+    static func spans(_ source: String) -> Text { Text(MessageLinks.spans(source)) }
 }
 
 /// A table in a reply: its header in bold over its rows, lines between them, on
@@ -248,9 +260,13 @@ enum MessageLinks {
     /// as typed, bare URLs alone.
     static func find(in text: String, markdown: Bool) -> [URL] {
         let shown: [AttributedString] = markdown
-            ? MarkdownBlock.parse(text).compactMap { block in
-                if case .code = block.kind { return nil }
-                return linked((try? AttributedString(markdown: block.text, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(block.text))
+            ? MarkdownBlock.parse(text).flatMap { block -> [AttributedString] in
+                switch block.kind {
+                case .code: []
+                // a table's are its cells', each as `TableView` draws it
+                case .table(let table): (table.header + table.rows.joined()).map(spans)
+                default: [spans(block.text)]
+                }
             }
             : [linked(AttributedString(text))]
         var found: [URL] = []
@@ -262,6 +278,11 @@ enum MessageLinks {
             }
         }
         return found
+    }
+
+    /// A reply's inline Markdown, its bare URLs linked too: as it's drawn.
+    static func spans(_ source: String) -> AttributedString {
+        linked((try? AttributedString(markdown: source, options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace))) ?? AttributedString(source))
     }
 
     /// `text` with its bare URLs linked too, every link underlined: links

@@ -76,4 +76,22 @@ struct MarkdownTests {
         let ended = MarkdownBlock.parse("| a |\n|---|\n| 1 |\n\n| 2 |")
         #expect(ended.count == 2 && ended[1].kind == .paragraph && ended[1].text == "| 2 |")
     }
+    /// A table's rows end at another block, as the web's do: a heading
+    /// right after one keeps its words, pipe and all; and a list item, a
+    /// heading, a quote or an indented line never starts one.
+    @Test func blocksEndATableAndNeverStartOne() {
+        let blocks = MarkdownBlock.parse("| a |\n|---|\n| 1 |\n## Next steps | Retry safely\n> quoted | too")
+        #expect(blocks.map(\.kind) == [.table(MarkdownTable(rows: ["| a |", "|---|", "| 1 |"])!), .heading, .quote])
+        #expect(blocks.dropFirst().map(\.text) == ["Next steps | Retry safely", "quoted | too"])
+        for text in ["- a | b\n|---|---|", "## a | b\n|---|---|", "> a | b\n|---|---|", "    a | b\n|---|---|"] {
+            #expect(!MarkdownBlock.parse(text).contains { if case .table = $0.kind { true } else { false } }, "\(text)")
+        }
+    }
+    /// A table's links are its cells' as drawn, so Copy Link and Share Link
+    /// take the link a tap opens, never a row's pipes and the next cell.
+    @Test func aTablesLinksAreItsCells() {
+        let text = "|https://example.com/docs|ready|\n|---|---|\n|[Guide](https://example.com/guide)|https://example.com/b|"
+        #expect(MessageLinks.find(in: text, markdown: true).map(\.absoluteString)
+                == ["https://example.com/docs", "https://example.com/guide", "https://example.com/b"])
+    }
 }
