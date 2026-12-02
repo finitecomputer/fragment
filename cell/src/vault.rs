@@ -359,15 +359,16 @@ pub(crate) async fn hand_off(env: &Env, person: &str, name: &str, receipt: &str,
 }
 
 /// Removes `name` from `person`'s Vault: its answer, a `SecretRemoved`.
-pub(crate) async fn delete(env: &Env, person: &str, name: &str) -> CellResult<Vec<u8>> {
-    ask(env, person, &op_path("delete", name)?, None).await
+pub(crate) async fn delete(env: &Env, person: &str, name: &str, held: Option<&str>) -> CellResult<Vec<u8>> {
+    let body = serde_json::to_string(&held).map_err(|e| CellError::host(e.to_string()))?;
+    crate::routed::object_answer(env, "VAULT", person, &op_path("delete", name)?, body).await
 }
 
 /// `/api/vault[/{name}]`, signed by `signed`: the person's own, never an
 /// agent's (their agents use its secrets, never set or list them). The
 /// router finds their Vault, hands it the body as it came, and passes its
 /// answer on.
-pub(crate) async fn route(env: &Env, signed: &Signed, method: Method, rest: &[&str], body: &[u8]) -> CellResult<Response> {
+pub(crate) async fn route(env: &Env, url: &Url, signed: &Signed, method: Method, rest: &[&str], body: &[u8]) -> CellResult<Response> {
     // an ask's routes are a POST, or under an id: `PUT` and `DELETE
     // /api/vault/asks` stay a secret named `asks`'
     if rest.first() == Some(&"asks") && (method == Method::Post || rest.len() > 1) {
@@ -383,7 +384,10 @@ pub(crate) async fn route(env: &Env, signed: &Signed, method: Method, rest: &[&s
             let raw: Box<RawValue> = crate::json_body(body)?;
             put(env, person, name, &raw).await?
         }
-        (Method::Delete, [name]) => delete(env, person, name).await?,
+        (Method::Delete, [name]) => {
+            let held = url.query_pairs().find(|(k, _)| k == "held").map(|(_, v)| v.into_owned());
+            delete(env, person, name, held.as_deref()).await?
+        }
         (Method::Put, [name, "apps", app]) => {
             // of its form before any route is built (`op_path`)
             if !fragment_proto::valid_fragment_name(app) {
@@ -588,7 +592,7 @@ impl VaultCell {
                 self.put(name, &put, Some(&receipt), None, None).await?
             }
             ["vault", "list"] => self.list()?,
-            ["vault", "delete", name] => self.delete(name)?,
+            ["vault", "delete", name] => self.delete(name, crate::json_body::<Option<String>>(&req.bytes().await?)?.as_deref())?,
             ["vault", "names"] => self.names(&crate::json_body(&req.bytes().await?)?)?,
             ["vault", "ask"] => self.ask(crate::json_body(&req.bytes().await?)?)?,
             ["vault", "asked", id] => self.asked(id, &crate::json_body::<String>(&req.bytes().await?)?)?,
@@ -621,10 +625,14 @@ impl VaultCell {
     }
 
     /// `put` checked, sealed and kept under `name`: its `Secret` as JSON;
-    /// with no value, `place`. A hand-off's (`receipt`) is put once, its receipt kept in the same
-    /// turn (two writes with no wait between, which the object commits
-    /// together); again, it puts nothing and answers `{}`. Nor does it take
-    /// the name of a secret bound to other agents.
+    /// with no value, `place`. With `put.held`, only onto the secret as its
+    /// writer read it (a new one, for `none`): one changed since is refused
+    /// (409), nothing written, checked before sealing and again in the turn
+    /// that writes. A hand-off's (`receipt`) is put once, its receipt kept
+    /// in the same turn (two writes with no wait between, which the object
+    /// commits together); again, it puts nothing and answers `{}`. Nor does
+    /// it take the name of a secret bound to other agents.
+    /// The lives it grants: `lives_granted`.
     async fn put(&self, name: &str, put: &PutSecret, receipt: Option<&str>, still: Option<&dyn Fn() -> CellResult<()>>, given: Option<Lives>) -> CellResult<String> {
         let wiped = || CellError::new(ErrorCode::Forbidden, "this person was wiped: their vault keeps nothing");
         if self.wiped.get() {
@@ -634,6 +642,7 @@ impl VaultCell {
         if receipt.map(received).transpose()? == Some(true) {
             return Ok("{}".into());
         }
+        self.still_held(name, put.held.as_deref())?;
         let Some(value) = put.value.as_deref() else {
             if receipt.is_some() {
                 return Err(CellError::invalid("a hand-off carries its value"));
@@ -648,15 +657,14 @@ impl VaultCell {
         // the lives it grants, and its seal, first (each may yield): the
         // checks and the write below share one turn, and a wipe that ended
         // meanwhile stops it
-        let lives = match given {
-            Some(lives) => lives,
-            None => self.lives_for(&checked).await?,
-        };
+        let kept: Option<Secret> = self.rows("SELECT secret FROM secrets WHERE name = ?", vec![name.into()])?.first().map(stored).transpose()?;
+        let lives = self.lives_granted(kept.as_ref(), &checked, put, given).await?;
         let sealed = crate::keys::seal(&self.env, &self.scope(), value.as_bytes()).await?;
         if self.wiped.get() {
             return Err(wiped());
         }
         // what its caller read before the wait, read again in the turn that writes
+        self.still_held(name, put.held.as_deref())?;
         if let Some(still) = still {
             still()?;
         }
@@ -678,7 +686,7 @@ impl VaultCell {
         }
         self.room(name, &checked.hosts)?;
         self.binds_alone(name, &checked.apps)?;
-        let secret = Secret { name: name.to_string(), hosts: checked.hosts, place: checked.place, agents: checked.agents, apps: checked.apps, lives, set_at: js::now_ms() };
+        let secret = Secret { name: name.to_string(), hosts: checked.hosts, place: checked.place, agents: checked.agents, apps: checked.apps, lives, set_at: js::now_ms(), revision: None };
         let text = serde_json::to_string(&secret).map_err(|e| CellError::host(format!("a secret's JSON: {e}")))?;
         // a value set again ends any claim a move left (the move is gone,
         // FIN-615 PR 13; a release before it, rolled back to, reads the
@@ -686,12 +694,23 @@ impl VaultCell {
         // move's claim column")
         self.sql().exec(
             "INSERT INTO secrets (name, sealed, secret) VALUES (?, ?, ?) ON CONFLICT (name) DO UPDATE SET sealed = excluded.sealed, secret = excluded.secret, claim = NULL",
-            vec![name.into(), sealed.into(), text.as_str().into()],
+            vec![name.into(), sealed.as_str().into(), text.as_str().into()],
         )?;
         if let Some(r) = receipt {
             self.sql().exec("INSERT INTO receipts (key, at) VALUES (?, ?)", vec![r.into(), SqlStorageValue::Integer(js::now_ms())])?;
         }
-        Ok(text)
+        answered(&sealed, &text)
+    }
+
+    /// With `read`, verifies `name` still holds that revision (`"none"` for
+    /// none), or refuses (409) so nothing is written over a change since.
+    fn still_held(&self, name: &str, read: Option<&str>) -> CellResult<()> {
+        let Some(read) = read else { return Ok(()) };
+        match self.held_at(name)?.1 == read {
+            true => Ok(()),
+            false if read == "none" => Err(CellError::new(ErrorCode::Conflict, format!("you already keep {name}: open it to change it"))),
+            false => Err(CellError::new(ErrorCode::Conflict, format!("{name} changed since you read it: look at it again"))),
+        }
     }
 
     /// `name`, set again with no value: the value held kept as it is, never
@@ -700,31 +719,33 @@ impl VaultCell {
     /// Checked once to name them, and again in one turn with its write,
     /// after their lives are read: nothing yields between that read and
     /// write, so nothing is put or removed between them. One not held is
-    /// refused, never made. `still`: what its caller read before the wait,
-    /// read again in the turn that writes (an ask's Allow: `answer`).
-    /// `given`: the lives its caller grants (an ask's answer: `answer_lives`);
-    /// none, each named fragment's life now.
+    /// refused, never made. What its caller read before the wait is read
+    /// again in the turn that writes: the revision it names (`held`), and
+    /// `still` (an ask's Allow: `answer`). The lives it grants:
+    /// `lives_granted`.
     async fn place(&self, name: &str, put: &PutSecret, still: Option<&dyn Fn() -> CellResult<()>>, given: Option<Lives>) -> CellResult<String> {
-        let checked = || -> CellResult<(Secret, rules::Checked)> {
-            let rows = self.rows("SELECT secret FROM secrets WHERE name = ?", vec![name.into()])?;
+        let checked = || -> CellResult<(Secret, rules::Checked, String)> {
+            let rows = self.rows("SELECT sealed, secret FROM secrets WHERE name = ?", vec![name.into()])?;
             let held: Option<Secret> = rows.first().map(stored).transpose()?;
+            let sealed = rows.first().and_then(|r| r["sealed"].as_str()).unwrap_or_default().to_string();
             let checked = rules::check(name, put, held.as_ref().map(|s| &s.place), &self.cfg.providers, self.cfg.egress_local).map_err(|e| CellError::invalid(e.to_string()))?;
-            Ok((held.ok_or_else(|| CellError::host("the rules kept a value for a secret not held"))?, checked))
+            Ok((held.ok_or_else(|| CellError::host("the rules kept a value for a secret not held"))?, checked, sealed))
         };
-        let lives = match given {
-            Some(lives) => lives,
-            None => self.lives_for(&checked()?.1).await?,
+        let lives = {
+            let (held, checked, _) = checked()?;
+            self.lives_granted(Some(&held), &checked, put, given).await?
         };
+        self.still_held(name, put.held.as_deref())?;
         if let Some(still) = still {
             still()?;
         }
-        let (held, checked) = checked()?;
+        let (held, checked, sealed) = checked()?;
         self.room(name, &checked.hosts)?;
         self.binds_alone(name, &checked.apps)?;
-        let secret = Secret { name: name.to_string(), hosts: checked.hosts, place: checked.place, agents: checked.agents, apps: checked.apps, lives, set_at: held.set_at };
+        let secret = Secret { name: name.to_string(), hosts: checked.hosts, place: checked.place, agents: checked.agents, apps: checked.apps, lives, set_at: held.set_at, revision: None };
         let text = serde_json::to_string(&secret).map_err(|e| CellError::host(format!("a secret's JSON: {e}")))?;
         self.sql().exec("UPDATE secrets SET secret = ? WHERE name = ?", vec![text.as_str().into(), name.into()])?;
-        Ok(text)
+        answered(&sealed, &text)
     }
 
     /// Whether the Vault has room for one more secret (`rules::SECRETS_MAX`).
@@ -751,24 +772,26 @@ impl VaultCell {
     }
 
     /// `name` lent to `app` under `lend.key`, granted to the life `app`
-    /// holds now, nothing else of it changed: its `Secret`'s JSON. Read and
-    /// written in one turn after that life is read (nothing yields between
-    /// them), so what its person set meanwhile stands, and one not held is
-    /// 404, never made.
+    /// holds now, nothing else of it changed: its `Secret`'s JSON with its
+    /// new revision. Read and written in one turn after that life is read
+    /// (nothing yields between them), so what its person set meanwhile
+    /// stands, and one not held is 404, never made.
     async fn lend(&self, name: &str, app: &str, lend: LendSecret) -> CellResult<String> {
         if !fragment_proto::valid_fragment_name(app) {
             return Err(CellError::invalid("a secret is lent to an app by its fragment's name (label--suffix)"));
         }
         let mut lives = self.lives_now(&[app]).await?;
-        let rows = self.rows("SELECT secret FROM secrets WHERE name = ?", vec![name.into()])?;
+        let rows = self.rows("SELECT sealed, secret FROM secrets WHERE name = ?", vec![name.into()])?;
         let mut held: Secret = rows.first().map(stored).transpose()?.ok_or_else(|| CellError::new(ErrorCode::NotFound, format!("no secret {name} in your vault (GET /api/vault lists them)")))?;
+        let sealed = rows.first().and_then(|r| r["sealed"].as_str()).unwrap_or_default().to_string();
         held.apps = rules::lend(&held.apps, &held.place, app, &lend.key).map_err(|e| CellError::invalid(e.to_string()))?;
+        held.revision = None;
         // the app's grant alone: an agent's of the same name keeps its own life
         held.lives.apps.append(&mut lives);
         self.binds_alone(name, &held.apps)?;
         let text = serde_json::to_string(&held).map_err(|e| CellError::host(format!("a secret's JSON: {e}")))?;
         self.sql().exec("UPDATE secrets SET secret = ? WHERE name = ?", vec![text.as_str().into(), name.into()])?;
-        Ok(text)
+        answered(&sealed, &text)
     }
 
     /// `apps`, refused (409) where another secret held binds one of them
@@ -786,12 +809,15 @@ impl VaultCell {
         }
     }
 
-    /// Every secret held, by name, as `SecretList`'s JSON: the texts kept,
-    /// never a value.
+    /// Every secret held, by name, as `SecretList`'s JSON: what each says
+    /// and its revision, never a value.
     fn list(&self) -> CellResult<String> {
-        let rows = self.rows("SELECT secret FROM secrets ORDER BY name", vec![])?;
+        let rows = self.rows("SELECT sealed, secret FROM secrets ORDER BY name", vec![])?;
         assert!(rows.len() <= rules::SECRETS_MAX, "a vault keeps at most SECRETS_MAX secrets");
-        let texts: Vec<&str> = rows.iter().filter_map(|r| r["secret"].as_str()).collect();
+        let mut texts = Vec::with_capacity(rows.len());
+        for row in &rows {
+            texts.push(answered(row["sealed"].as_str().unwrap_or_default(), row["secret"].as_str().unwrap_or_default())?);
+        }
         Ok(format!("{{\"secrets\":[{}]}}", texts.join(",")))
     }
 
@@ -1066,6 +1092,25 @@ impl VaultCell {
         Ok(lives)
     }
 
+    /// The lives a write grants: `given` (an ask's answer); else, for one
+    /// naming the revision it read (`held`: Settings), each name `kept`
+    /// already grants keeps its life, and each it adds or renews is granted
+    /// its life now (`rules::edit_lives`), so an edit renews a grant to a
+    /// fragment made again since only when its person turns it on again;
+    /// else (the CLI's set again) each named fragment's life now
+    /// (`lives_for`). Its caller checks `held` again in the turn that
+    /// writes, so `kept` is the secret as that write finds it.
+    async fn lives_granted(&self, kept: Option<&Secret>, checked: &rules::Checked, put: &PutSecret, given: Option<Lives>) -> CellResult<Lives> {
+        if let Some(lives) = given {
+            return Ok(lives);
+        }
+        if put.held.is_none() {
+            return self.lives_for(checked).await;
+        }
+        let now = self.lives_now(&rules::edit_asks(kept, checked)).await?;
+        Ok(rules::edit_lives(kept, checked, &now))
+    }
+
     /// The lives a checked secret grants (`lives_now`): its agents' and its
     /// apps', each grant's own, every fragment asked once.
     async fn lives_for(&self, checked: &rules::Checked) -> CellResult<Lives> {
@@ -1147,7 +1192,12 @@ impl VaultCell {
     }
 
     /// `name` removed: `SecretRemoved`'s JSON.
-    fn delete(&self, name: &str) -> CellResult<String> {
+    fn delete(&self, name: &str, held: Option<&str>) -> CellResult<String> {
+        if let Some(read) = held {
+            if self.held_at(name)?.1 != read {
+                return Err(CellError::new(ErrorCode::Conflict, format!("{name} changed since you read it: look at it again")));
+            }
+        }
         let removed = !self.rows("SELECT name FROM secrets WHERE name = ?", vec![name.into()])?.is_empty();
         self.sql().exec("DELETE FROM secrets WHERE name = ?", vec![name.into()])?;
         serde_json::to_string(&SecretRemoved { name: name.to_string(), removed }).map_err(|e| CellError::host(e.to_string()))
@@ -1413,6 +1463,13 @@ fn revision_of(sealed: &str) -> String {
 /// A kept secret's revision: its seal and what it says, together.
 fn revision_at(row: &Value) -> String {
     revision_of(&format!("{}\n{}", row["sealed"].as_str().unwrap_or_default(), row["secret"].as_str().unwrap_or_default()))
+}
+/// `text` (a stored `Secret` JSON object, with no `revision` field) beside
+/// `sealed`, as its caller reads it: with its revision, as hex.
+fn answered(sealed: &str, text: &str) -> CellResult<String> {
+    let rev = revision_of(&format!("{sealed}\n{text}"));
+    let prefix = text.trim_end().strip_suffix('}').ok_or_else(|| CellError::host("a stored secret is not a JSON object"))?;
+    Ok(format!("{prefix},\"revision\":\"{rev}\"}}"))
 }
 
 /// A use by another life of the name's (one made again since) than the one

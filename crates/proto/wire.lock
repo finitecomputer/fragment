@@ -118,7 +118,9 @@ bound Place.query default null
 bound Place.sign default null
 bound PutDraft.text default null
 bound PutSecret.apps default []
+bound PutSecret.held default null
 bound PutSecret.place default {}
+bound PutSecret.renew default []
 bound PutSecret.value default null
 bound Report.bytes default null
 bound Report.bytes range u64
@@ -140,6 +142,7 @@ bound RosterTaken.bound range u32
 bound RosterTaken.withdrawn range u32
 bound Secret.apps default []
 bound Secret.lives default {}
+bound Secret.revision default null
 bound Secret.setAt range i64
 bound SecretAsk.expiresAt range i64
 bound Seen.unread range u32
@@ -464,8 +467,10 @@ field PutDraft.text optional string|null
 field PutDraft.turn required string
 field PutSecret.agents required array<string>
 field PutSecret.apps optional array<AppUse>
+field PutSecret.held optional string|null
 field PutSecret.hosts required array<string>
 field PutSecret.place optional Place
+field PutSecret.renew optional array<string>
 field PutSecret.value optional string|null
 field Report.bytes optional integer|null
 field Report.command required string
@@ -504,6 +509,7 @@ field Secret.hosts required array<string>
 field Secret.lives required Lives
 field Secret.name required string
 field Secret.place required Place
+field Secret.revision optional string|null
 field Secret.setAt required integer
 field SecretAsk.expiresAt required integer
 field SecretAsk.id required string
@@ -602,6 +608,7 @@ field vault.lend.path.app required string
 field vault.lend.path.secret required string
 field vault.put.path.secret required string
 field vault.remove.path.secret required string
+field vault.remove.query.held optional string
 other Author other
 other FragmentKind other
 route channels.draft PUT /api/f/{name}/channels/{channel}/draft

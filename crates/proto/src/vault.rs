@@ -34,6 +34,20 @@ pub struct PutSecret {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
     pub apps: Vec<AppUse>,
+    /// The secret as its writer last read it (`Secret::revision`), or
+    /// `none` for a name not kept: one that changed since is refused (409)
+    /// and nothing is written. None, it is set whatever is held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub held: Option<String>,
+    /// With `held`, agents of `agents` it grants as they are now though it
+    /// names them already: an agent made again since, which its person
+    /// turns on again (Settings). Every other agent and app it grants
+    /// already keeps the life it was granted, and each it adds is granted
+    /// the life it holds now (docs/secrets.md, "A person's Vault").
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
+    pub renew: Vec<String>,
 }
 
 /// An app of its person's that may use a secret, and the name its code
@@ -111,6 +125,12 @@ pub struct Secret {
     pub lives: Lives,
     /// When its value was set, in ms since the epoch.
     pub set_at: i64,
+    /// Which one it is (a new value, or a change to its hosts, place,
+    /// agents or apps, makes another), in every answer that reads it: what
+    /// a `PutSecret::held` names. Never kept with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub revision: Option<String>,
 }
 
 /// The life each agent and app a secret names was granted in (FIN-678),

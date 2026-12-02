@@ -240,8 +240,15 @@ way T3 Code's secret prompt does: the agent never sees what they give.
   write would refuse. So a refusal can tell an agent its person's Vault is
   full, or that it keeps a name: an ask reaches only the asking agent's
   own person's Vault, and their agents may see everything they have
-  (decision 44), never a value. The person changes or removes a secret with `fragment vault
-  set|list|rm`.
+  (decision 44), never a value. The person changes or removes a secret in
+  Settings → Secrets, each change or removal made only onto the secret as
+  its sheet shows it (`held`, 409 otherwise, and the sheet is drawn again
+  from what the Vault holds), or with `fragment vault set|list|rm`. Such a
+  change keeps each grant it leaves on the life it was given, and grants an
+  agent it adds the life that agent holds now. An agent made again since
+  shows as without access, and only its person turning it on again
+  (`renew`) grants it as it is now. The CLI's set again grants each named
+  fragment the life it holds now.
 - **It grants the agent that asked, as it asked**: an answer gives the
   asking agent the life it asked as (its identity then), and every other
   agent and app the secret grants keeps its own life (FIN-678), so an

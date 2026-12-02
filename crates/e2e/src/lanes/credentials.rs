@@ -1550,6 +1550,7 @@ pub(super) const VAULT_ASK_CHECKS: &[&str] = &[
     "an ask that would take its person's Vault past 8 hosts is refused as the agent asks, in the cap's words, and no card is drawn: no one is asked to paste what Save would refuse",
     "an ask for a new secret in a Vault that keeps 64 already is refused as the agent asks, in the Vault's words, and no card is drawn",
     "an Allow adds the asking agent and keeps every other grant on the life it was given: an app lent the secret, deleted and made again under its name before the Allow, stays the first life's, never the new one's (FIN-678)",
+    "a Settings edit (one naming the revision it read) keeps each grant on the life it was given, so the app made again stays without it; `renew` grants an agent it names as it is now, and is refused (400) without `held` or for an agent it does not name (FIN-678)",
 ];
 
 /// The person's waiting card for `name` (a `vault_ask` notice), once
@@ -1737,6 +1738,33 @@ pub(super) fn vault_ask_checks(
             && kept["lives"]["apps"][&again_app] == first_app["npub"]
             && kept["lives"]["agents"][w.agent] == w.identity,
         json!({ "lent": lent_first.body, "gone": app_gone.status, "first": first_app["npub"], "remade": remade_app["npub"], "kept": kept }),
+    );
+    // Settings' edits: whole, onto the revision its sheet read
+    let settings = |held: Option<&Value>, renew: &[&str]| {
+        let mut put = json!({ "hosts": kept["hosts"], "place": kept["place"], "agents": kept["agents"], "apps": kept["apps"] });
+        if let Some(held) = held {
+            put["held"] = held.clone();
+        }
+        if !renew.is_empty() {
+            put["renew"] = json!(renew);
+        }
+        api.signed(w.owner, "PUT", &format!("/api/vault/{name}"), Some(&put))
+    };
+    let edited = settings(Some(&kept["revision"]), &[])?;
+    let renewed = settings(Some(&edited.body["revision"]), &[w.agent])?;
+    let unheld = settings(None, &[w.agent])?;
+    let unnamed = settings(Some(&renewed.body["revision"]), &["someone--k3x9"])?;
+    s.ok(
+        VAULT_ASK_CHECKS[15],
+        edited.status == 200
+            && edited.body["lives"]["apps"][&again_app] == first_app["npub"]
+            && edited.body["lives"]["agents"][w.agent] == w.identity
+            && renewed.status == 200
+            && renewed.body["lives"]["agents"][w.agent] == w.identity
+            && renewed.body["lives"]["apps"][&again_app] == first_app["npub"]
+            && unheld.status == 400
+            && unnamed.status == 400,
+        json!({ "edited": edited.body, "renewed": renewed.body, "unheld": [unheld.status, &unheld.body], "unnamed": [unnamed.status, &unnamed.body] }),
     );
 
     // Non-blocking two-step flow (`--no-wait` + `wait`) for Telegram/SimpleX bridges
