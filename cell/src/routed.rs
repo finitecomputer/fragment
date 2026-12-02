@@ -430,8 +430,21 @@ pub(crate) async fn call<C: Call>(env: &Env, binding: &str, name: &str, call: &C
 where
     C::Answer: DeserializeOwned,
 {
-    let bytes = object_answer(env, binding, name, C::PATH.trim_start_matches('/'), call_body(call)?).await?;
+    call_as::<C, C::Answer>(env, binding, name, call).await
+}
+
+/// `call`, its answer read as `A`: the few fields of it a caller reads
+/// (so no decoder of a whole answer it never reads, a computer's view,
+/// comes into the cell), or, as a `Value`, a whole answer kept as it came.
+pub(crate) async fn call_as<C: Call, A: DeserializeOwned>(env: &Env, binding: &str, name: &str, call: &C) -> CellResult<A> {
+    let bytes = call_bytes(env, binding, name, call).await?;
     serde_json::from_slice(&bytes).map_err(|e| CellError::host(format!("{binding} {name}'s answer to {}: {e}", C::PATH)))
+}
+
+/// `call`'s answer as its bytes, unread: for a caller that passes it on
+/// as it came (a computer's view, to its guest).
+pub(crate) async fn call_bytes<C: Call>(env: &Env, binding: &str, name: &str, call: &C) -> CellResult<Vec<u8>> {
+    object_answer(env, binding, name, C::PATH.trim_start_matches('/'), call_body(call)?).await
 }
 
 /// `call`, its answer passed on as the object made it, unread: its status,
