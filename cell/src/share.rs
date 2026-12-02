@@ -25,6 +25,7 @@
 //!   GET  /api/invites                    the invites waiting on a person's emails
 //!   POST /api/invites/<name>/accept      their yes: a member now
 //!   POST /api/invites/<name>/decline     their no: it waits no more
+//!   POST /api/access-requests/<name>/dismiss   an owner's no to a request for access (FIN-502)
 //!
 //! A fragment's page (its author's code, or an agent's) is cross-site from
 //! the platform on fragment.club, but one site
@@ -51,7 +52,7 @@ use std::collections::BTreeMap;
 
 use fragment_core::{form, npub};
 use fragment_proto::{
-    limits, Access, AccessMember, AccessRow, CreateInvite, ErrorCode, FragmentKind, IdentityKind, Invite, InviteAccepted, InviteList, ListedFragment, Member, MemberList, Role, SetRole,
+    limits, Access, AccessMember, AccessRow, CreateInvite, ErrorCode, FragmentKind, IdentityKind, Invite, InviteAccepted, InviteList, Lend, LinkShut, ListedFragment, Member, MemberList, Role, SetRole,
     SetVisibility, Shared, Visibility,
 };
 use futures_util::future::{join, join_all};
@@ -141,6 +142,8 @@ const SCRIPT: &str = r#"<script>(() => {
     m.classList.toggle("up", m.querySelector(".menu-panel").getBoundingClientRect().bottom > innerHeight);
   });
   document.addEventListener("click", (e) => { if (!e.target.closest("details.menu")) shut(); });
+  // a switch sends its card at once
+  for (const s of document.querySelectorAll("input[data-send]")) s.addEventListener("change", () => s.form.requestSubmit());
   // the invite's role menu says what is chosen, and closes on a choice
   for (const m of document.querySelectorAll("[data-invite-role]")) m.addEventListener("change", (e) => {
     m.querySelector("[data-label]").textContent = e.target.closest("label").textContent;
@@ -345,7 +348,7 @@ struct SheetStatus {
     title: Option<String>,
     view_token: Option<String>,
     reach: Option<bool>,
-    npub: String,
+    link_shut: Option<LinkShut>,
 }
 
 /// Emails and pictures for identities, asked of the registry
@@ -467,8 +470,9 @@ struct Sheet {
     /// The invites waiting: the owner's only.
     invites: Vec<Invite>,
     visibility: Visibility,
-    /// What it is: inviting someone to a chat warns (`talks_to_owners_agent`).
-    kind: FragmentKind,
+    /// The person's own agents in it, each with what they lend it here
+    /// for someone else's ask (the lend card; members.rs `set_lend`).
+    lends: Vec<(String, Lend)>,
     /// Its title, else its label.
     title: String,
     /// A chat's own agent, its lead (the first agent in it): it stays an
@@ -478,14 +482,14 @@ struct Sheet {
     link: Option<String>,
     /// Its address, which opens it for the people in it.
     canonical: String,
-    /// It holds a key or a door, so it has no share link and is not public
-    /// (reach.rs): the sheet shows With link and Public unavailable, says
-    /// once that the people added can use its keys, and its Copy link is
-    /// its address, never the share link.
+    /// It holds a key or a door (reach.rs): the sheet says once that the
+    /// people added can use its keys.
     reach: bool,
-    /// An agent's own, its owner's alone (alone.rs): by its kind, or its
-    /// own key among its members, as it is once it has run as an agent.
-    alone: bool,
+    /// Why its link and public stay shut, as the fragment says (its status's
+    /// `linkShut`, reach.rs `link_shut`): the sheet shows them unavailable,
+    /// saying why, and its Copy link is its address, never the share link.
+    /// An agent's own (`Alone`) also adds no one.
+    shut: Option<LinkShut>,
     profiles: BTreeMap<String, Profile>,
     /// The page's form token.
     form: String,
@@ -533,9 +537,13 @@ async fn load(env: &Env, cfg: &Config, url: &Url, name: &str, who: &Signed, sess
     // an agent in with its person is no entry of its own (decision 64):
     // its person is the one, "with their agents", never named
     let all = members.members;
-    let alone = kind == FragmentKind::Agent || all.iter().any(|m| m.principal == status.npub);
     let with_agents: Vec<String> = all.iter().filter(|m| with_their_person(m, &all)).filter_map(|m| m.owner.clone()).collect();
     let members: Vec<Member> = all.iter().filter(|m| !with_their_person(m, &all)).cloned().collect();
+    // the list says a lend to its owner alone, of their own agents; one
+    // matters in a chat, the one place an agent hears (no agent hears an
+    // app's records)
+    let lends: Vec<(String, Lend)> = all.iter().filter(|_| kind == FragmentKind::Chat).filter(|m| m.owner.as_deref() == Some(who.id.as_str())).filter_map(|m| Some((m.principal.clone(), m.lend?))).collect();
+    let named = named_ids(&members).into_iter().chain(lends.iter().map(|(a, _)| a.clone())).collect();
     // an agent by its title and picture, as the shell shows it, read
     // beside the owner's invites (the sheet waits on both, not one by one)
     let invites = async {
@@ -544,7 +552,7 @@ async fn load(env: &Env, cfg: &Config, url: &Url, name: &str, who: &Signed, sess
             _ => Ok(vec![]),
         }
     };
-    let (invites, profiles) = join(invites, profiles(env, named_ids(&members))).await;
+    let (invites, profiles) = join(invites, profiles(env, named)).await;
     let invites = invites?;
     Ok(Sheet {
         me: who.id.clone(),
@@ -553,13 +561,13 @@ async fn load(env: &Env, cfg: &Config, url: &Url, name: &str, who: &Signed, sess
         with_agents,
         invites,
         visibility,
-        kind,
+        lends,
         title,
         chat_agent,
         link,
         canonical,
         reach: status.reach == Some(true),
-        alone,
+        shut: status.link_shut,
         profiles,
         form: form::issue(session, &purpose("share", name), js::now_ms()),
     })
@@ -682,13 +690,12 @@ fn render(sheet: &Sheet, flash: Option<Flash>) -> String {
     // that means, then its address and Copy
     out += "<section><h2>Link</h2><div class=\"link-card\">";
     let (path, named, means) = general(sheet.visibility);
-    // an agent's own is its owner's alone (alone.rs): no switch, but one
-    // to close a link from before the rule
-    let alone = sheet.alone;
+    // its link and public, shut for the fragment's own reason (reach.rs
+    // `link_shut`), show unavailable, saying why; an agent's own is its
+    // owner's alone: no switch, but one to close a link from before the rule
+    let alone = sheet.shut == Some(LinkShut::Alone);
     let alone_now = alone && sheet.visibility == Visibility::Members;
-    // with reach, or an agent's, With link and Public show, unavailable,
-    // saying why (reach.rs)
-    let locked = |v: Visibility| (sheet.reach || alone) && v != Visibility::Members;
+    let locked = |v: Visibility| sheet.shut.is_some() && v != Visibility::Members;
     let why = if alone { crate::alone::AGENT } else { REACH_LINE };
     if sheet.owner() && !alone_now {
         let option = |v: Visibility| {
@@ -705,14 +712,14 @@ fn render(sheet: &Sheet, flash: Option<Flash>) -> String {
     } else {
         out += &format!("<div class=\"access-now\">{}<span>{named}</span></div>", svg("i", path));
     }
-    let note = if alone_now || (sheet.owner() && sheet.reach && !alone) { why } else { means };
+    let note = if alone_now || (sheet.owner() && sheet.shut == Some(LinkShut::Reach)) { why } else { means };
     out += &format!("<p class=\"hint\" data-link-note>{note}</p>");
     // the share link: its owner's, while it is what opens it. With reach,
     // Copy link never gives it, though one from before the rule still
     // opens it: the sheet gives it to no one more (reach.rs); New link, in
     // its field, still ends it
     let shared = sheet.link.as_deref().filter(|_| sheet.visibility == Visibility::Link);
-    let copied = shared.filter(|_| !sheet.reach && !alone).unwrap_or(&sheet.canonical);
+    let copied = shared.filter(|_| sheet.shut.is_none()).unwrap_or(&sheet.canonical);
     let rotate = match sheet.owner() && shared.is_some() && !alone {
         true => action_form(
             sheet,
@@ -755,12 +762,6 @@ fn render(sheet: &Sheet, flash: Option<Flash>) -> String {
             ),
             "add",
         );
-        // whoever comes into a chat can talk to the owner's agent in it
-        // (Paul, 2026-10-23: the design, and this its safeguard; 10-24:
-        // only on a chat, one short line, and no other paragraph here)
-        if fragment_core::permit::talks_to_owners_agent(sheet.kind, &sheet.members) {
-            out += &format!("<p class=\"hint trust\">{}</p>", fragment_core::permit::TRUST_WARNING);
-        }
         if sheet.reach {
             out += &format!("<p class=\"hint keys\">{KEYS_LINE}</p>");
         }
@@ -802,6 +803,25 @@ fn render(sheet: &Sheet, flash: Option<Flash>) -> String {
     // owner cannot)
     if !sheet.owner() {
         out += "<p class=\"hint\">Only its owner changes who has access.</p>";
+    }
+    // the person's own agents here: what of theirs each uses when someone
+    // else asks it (Paul, 2026-11-24: spend "on"; accounts off)
+    for (agent, lend) in &sheet.lends {
+        let named = name_of(agent, sheet.profiles.get(agent));
+        let switch = |field: &str, on: bool, words: &str, like: &str| {
+            format!(
+                "<label class=\"switch\"><span>{words}<small>{like}</small></span><input type=\"checkbox\" name=\"{field}\" value=\"on\"{} data-send data-arm disabled></label>",
+                if on { " checked" } else { "" }
+            )
+        };
+        let inner = format!(
+            "{}<p class=\"hint\">{}</p>{}{}",
+            hidden("agent", agent),
+            esc(&fragment_core::permit::asked_here(&named)),
+            switch("spend", lend.spend, "Spend my credit on paid tools", "Images, video, search"),
+            switch("accounts", lend.accounts, "Use my accounts and keys", "Gmail, Calendar, Drive, my Vault"),
+        );
+        out += &format!("<section><h2>{} for others</h2>{}</section>", esc(&named), action_form(sheet, "lend", &inner, "lend"));
     }
     if sheet.role.is_some_and(|r| r != Role::Owner) {
         out += &format!("<footer>{}</footer>", action_form(sheet, "leave", "<button class=\"quiet\" data-confirm=\"Leave it?\" data-arm disabled>Leave</button>", "leave"));
@@ -912,6 +932,10 @@ async fn share_post(mut req: Request, env: &Env, cfg: &Config, url: &Url, name: 
             Ok(m) => ask(env, url, name, &who, Method::Delete, &format!("/api/members/{m}"), None).await,
             Err(e) => Err(e),
         },
+        "lend" => match field("agent") {
+            a if npub::is_identity(a) => ask(env, url, name, &who, Method::Put, &format!("/api/members/{a}/lend"), body(&Lend { spend: field("spend") == "on", accounts: field("accounts") == "on" })).await,
+            a => Err(CellError::invalid(format!("{a:?} is no agent of yours here"))),
+        },
         "uninvite" => match field("email") {
             email if fragment_core::mail::valid_address(email) => ask(env, url, name, &who, Method::Delete, &format!("/api/invites/{}", enc(email)), None).await,
             _ => Err(CellError::invalid("name an invite by its email")),
@@ -1013,12 +1037,39 @@ pub(crate) async fn invites(mut req: Request, env: &Env, url: &Url, rest: &[&str
         (Method::Post, [_, "accept" | "decline"]) if !empty => Err(CellError::invalid("this takes no body (or {})")),
         (Method::Post, [fragment, verb @ ("accept" | "decline")]) => {
             let (fragment, yes) = (crate::named_fragment(fragment)?, *verb == "accept");
-            match (ask_registry(env, &AnswerInvite { by, acting_for, fragment: fragment.clone(), yes }).await?, yes) {
+            match (ask_registry(env, &AnswerInvite { by, acting_for, fragment: fragment.clone(), yes }).await?.role, yes) {
                 // its page, which the person's client opens (FIN-458)
                 (Some(role), true) => crate::json_answer(&InviteAccepted { open: Some(crate::config::Config::from_env(env).canonical(url, &fragment)), fragment, role }),
                 (None, false) => crate::json_answer(&json!({ "ok": true, "declined": fragment })),
                 _ => Err(CellError::host("the registry's answer to an invite's yes or no named no role, or one after a no")),
             }
+        }
+        (m, _) => Err(CellError::new(ErrorCode::NotFound, format!("no route {} {}", m.as_ref(), url.path()))),
+    }
+}
+
+/// `POST /api/access-requests/<fragment>/dismiss` (`{requester}`, their
+/// identity): a fragment's owner dismisses a request for access to it (its
+/// notice's Dismiss: registry/asks.rs, FIN-502). Their agent dismisses for
+/// them, acting `for` them, as it answers their invites. None waiting from
+/// them: 404 (`reason: gone`).
+pub(crate) async fn dismiss_request(mut req: Request, env: &Env, url: &Url, rest: &[&str]) -> CellResult<Response> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Dismissed {
+        requester: String,
+    }
+    let bytes = crate::read_body(&mut req, limits::BODY_MAX_BYTES).await?;
+    let (by, acting_for) = (crate::orgs::signed_by(env, &req, url, &bytes)?, crate::acting_for(url)?);
+    match (req.method(), rest) {
+        (Method::Post, [fragment, "dismiss"]) => {
+            let asked: Dismissed = serde_json::from_slice(&bytes).map_err(|e| CellError::invalid(format!("body: {e}")))?;
+            if !npub::is_identity(&asked.requester) {
+                return Err(CellError::invalid("requester is the identity (npub) that asked"));
+            }
+            let fragment = crate::named_fragment(fragment)?;
+            ask_registry(env, &crate::registry::asks::DismissAsk { by, acting_for, fragment, requester: asked.requester.clone() }).await?;
+            crate::json_answer(&json!({ "ok": true, "dismissed": asked.requester }))
         }
         (m, _) => Err(CellError::new(ErrorCode::NotFound, format!("no route {} {}", m.as_ref(), url.path()))),
     }

@@ -25,7 +25,7 @@ include!("blessed_names.rs");
 /// doors"): a fragment made from one is its owner's alone to edit, and may
 /// be bound as their agent's door of its name while it runs no other code
 /// (cell/src/doors.rs).
-pub const CONNECTORS: &[&str] = &["simplex", "telegram"];
+pub const CONNECTORS: &[&str] = &["simplex", "telegram", "slack"];
 
 /// A blessed template, when `name` is one: named statics, never
 /// `crate::ALL`, so a binary links only the index of the templates it
@@ -40,6 +40,7 @@ pub fn template(name: &str) -> Option<&'static Template> {
         "shared" => Some(&crate::SHARED),
         "telegram" => Some(&crate::TELEGRAM),
         "simplex" => Some(&crate::SIMPLEX),
+        "slack" => Some(&crate::SLACK),
         _ => None,
     }
 }
@@ -323,6 +324,29 @@ mod tests {
         assert!(CONNECTORS.iter().all(|c| fragment_proto::Visibility::made_from(Some(c)) == fragment_proto::Visibility::Members), "{CONNECTORS:?}");
     }
 
+    /// Goal (FIN-747): every door shows its agent's questions one way, as
+    /// the computer's own SimpleX shows one. Method: every connector
+    /// carries the one question module (the same bytes: Telegram's is a
+    /// link to SimpleX's), imports it, and runs its mirror on its agent's
+    /// questions on `work` alone (`kinds`), not each step of its turns.
+    #[test]
+    fn every_connector_asks_one_way() {
+        let question = |c: &str| {
+            let t = template(c).unwrap();
+            bytes_of(t, t.file("applib/question.mjs").unwrap_or_else(|| panic!("{c} carries the question module")))
+        };
+        for c in CONNECTORS {
+            assert_eq!(question(c), question(CONNECTORS[0]), "{c}'s question module is the one");
+            let t = template(c).unwrap();
+            let app = String::from_utf8(bytes_of(t, t.file("app.mjs").unwrap())).unwrap();
+            assert!(app.contains(r#"import { asked } from "./applib/question.mjs";"#), "{c} words its questions with it");
+            let m = manifest(c, &bytes_of(t, manifest_file(c).unwrap())).unwrap();
+            let asks: Vec<_> = m.triggers.iter().filter(|t| t.on == fragment_proto::TriggerOn::Channel("work".into())).collect();
+            assert_eq!(asks.len(), 1, "{c} has one trigger on work");
+            assert_eq!((asks[0].run.as_str(), asks[0].from, asks[0].kinds.as_slice()), ("mirror", Some(fragment_proto::IdentityKind::Agent), &["turn.prompt".to_string()][..]), "{c}'s mirror runs on its agent's questions alone");
+        }
+    }
+
     /// The named statics are the templates under templates/ of those names,
     /// and only the blessed ones are named.
     #[test]
@@ -413,6 +437,7 @@ mod tests {
         assert!(names.contains("gws-slides"), "the connected Google Slides service skill");
         assert!(names.contains("import-agent-home"), "an agent's home brought over (FIN-463)");
         assert!(names.contains("disk-space-finite"), "room made on a filling disk, files moved to storage");
+        assert!(names.contains("team-rooms"), "what a turn in a door's room is told cites it (FIN-508: images/bridge note.rs `place`)");
         // a connection's skill is its docs and its quirks, and no code: the
         // one caller is `fragment connection call` (FIN-509)
         assert!(connections.iter().any(|(_, c)| c == "google"), "Google's skill names its connection");

@@ -51,8 +51,7 @@ fn person(workos_id: &str, olds: &[&str]) -> RosterPerson {
 }
 
 pub fn moves(s: &mut Suite, api: &Api) -> Result<()> {
-    // its wipes reach each person's computer (the wipe's computer step)
-    if !s.section_using("move", &[Need::Fakes, Need::Deployment, Need::Levers, Need::Move], &[Need::Computers]) {
+    if !s.section("move", &[Need::Fakes, Need::Deployment, Need::Levers, Need::Move]) {
         return Ok(());
     }
     let mover = Mover::new(&api.base, s.mover.clone());
@@ -817,7 +816,8 @@ pub fn move_import(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("no value handed off is in any node's log", ![token.as_str(), key.as_str(), NSEC].iter().any(|v| logged.contains(v)), "a value was logged");
     let stage = format!("{old}.p1.1");
     let agent_npub = agent["npub"].as_str().unwrap_or("").to_string();
-    let routine = || records(api, &owner, &agent_name, "tasks").into_iter().find(|r| r["body"]["kind"] == "routine" && r["body"]["text"].as_str().is_some_and(|t| t.contains(&stage)));
+    let routines = || records(api, &owner, &agent_name, "tasks").into_iter().filter(|r| r["body"]["kind"] == "routine" && r["body"]["text"].as_str().is_some_and(|t| t.contains(&stage))).collect::<Vec<_>>();
+    let routine = || routines().into_iter().next();
     let landed = s.eventually(Duration::from_secs(30), || routine().is_some());
     let r = routine().unwrap_or_default();
     s.ok(
@@ -839,6 +839,26 @@ pub fn move_import(s: &mut Suite, api: &Api) -> Result<()> {
     let opened = fetched(s, 1, &format!("fetch {base}/open with {agent_name} in x-fragment-agent posting {{}}"))?;
     let zip = fetched(s, 2, &format!("fetch {base}/zip with {agent_name} in x-fragment-agent"))?;
     s.ok("the agent opens its stage and reads its zip through its own egress (NIP-98 as itself)", opened.starts_with("fetched 200:") && opened.contains(STAGE_FORMAT) && zip.starts_with("fetched 200:"), format!("{opened} | {}", zip.chars().take(40).collect::<String>()));
+    // FIN-868: its read is its import's word, so its egress holds its
+    // computer awake while it runs (a copy left running after its turn
+    // ended is held so; the turn's own close holds it here too, so the log
+    // line is what shows the read's hold)
+    let held = format!(r#"{{"computer":"{id}","import":"held"}}"#);
+    let logged = s.eventually(Duration::from_secs(20), || super::vault::logs(s).contains(&held));
+    s.ok("its read of its stage holds its computer awake while it runs, through its own egress", logged && !super::vault::logs(s).contains(r#""import":"hold failed""#), &held);
+    // then nothing reads it for an hour (its agent replied before its copy
+    // ended, or the copy stopped): its routine again, with no one's nudge;
+    // the object's clock put back after
+    let clock = |offset: i64| api.unsigned("POST", "/api/test/migrations", Some(&json!({ "op": "clock", "offsetMs": offset })));
+    let quiet = clock(HOUR_MS)?;
+    let again = s.eventually(Duration::from_secs(30), || routines().len() == 2);
+    let both = routines();
+    let back = clock(0)?;
+    s.ok(
+        "an import whose stage nothing reads for an hour gets its routine again, under a key of its own, still importing",
+        quiet.status == 200 && back.status == 200 && again && both.iter().all(|r| r["principal"] == agent_npub.as_str() && r["body"]["text"] == both[0]["body"]["text"]) && both[0]["seq"] != both[1]["seq"],
+        json!({ "routines": both }),
+    );
 
     // the old agent's Nostr key, handed off, signs its sites' calls at finite.site (the agent brings them over itself)
     let site = fragment_core::migrations::NOSTR_KEY_HOST;
@@ -846,7 +866,7 @@ pub fn move_import(s: &mut Suite, api: &Api) -> Result<()> {
     let signer = fragment_core::swap::Placeholder::new(fragment_core::catalog::Kind::Own, &ns_name, &tag).text();
     let given = fetched(s, 5, "credentials")?;
     let before = s.upstream.seen().len();
-    let listed = fetched(s, 6, &format!("fetch http://{site}/api/v1/sites with {signer}"))?;
+    let listed = fetched(s, 6, &format!("fetch https://{site}/api/v1/sites with {signer}"))?;
     let seen = s.upstream.seen().get(before..).and_then(|l| l.last().cloned()).unwrap_or_default();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
     let old_key = fragment_nip98::Keys::from_secret_hex(&fragment_core::npub::secret_hex(NSEC).context("NIP-19's example key")?).context("a key")?;
@@ -860,7 +880,7 @@ pub fn move_import(s: &mut Suite, api: &Api) -> Result<()> {
     // a git remote's own basic auth, as finite.site mints it, carries no placeholder: the Vault signs nothing over it
     let minted = format!("fs-minted-{tag}");
     let before = s.upstream.seen().len();
-    let cloned = fetched(s, 7, &format!("fetch http://{site}/a/b.git/info/refs?service=git-upload-pack with {minted} as basic git"))?;
+    let cloned = fetched(s, 7, &format!("fetch https://{site}/a/b.git/info/refs?service=git-upload-pack with {minted} as basic git"))?;
     let seen = s.upstream.seen().get(before..).and_then(|l| l.last().cloned()).unwrap_or_default();
     let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{minted}")));
     s.ok(
@@ -1002,7 +1022,7 @@ pub fn move_comp(s: &mut Suite, api: &Api) -> Result<()> {
     // a visit cut off at its seat: the next gives it, with no end
     let joy = api.person()?;
     let joy_people = vec![RosterPerson { workos_id: s.workos.user(&Api::email_of(&joy)).id, email: format!("{run}-j1@old.test"), agents: vec![agent(&format!("{run}-j1"))] }];
-    anyhow::ensure!(mover.push(&Roster { snapshot: format!("{run}-s2"), observed_ms: 1_800_000_000_000, people: [people.to_vec(), joy_people].concat() })?.status == 200, "the roster");
+    anyhow::ensure!(mover.push(&Roster { snapshot: format!("{run}-s2"), observed_ms: 1_800_000_000_000, people: [people.to_vec(), joy_people.clone()].concat() })?.status == 200, "the roster");
     let down = api.unsigned("POST", "/api/test/registry", Some(&json!({ "downFor": { "path": "/orgs/comp", "times": 1 } })))?;
     anyhow::ensure!(down.status == 200, "the registry's next comp refused: {down}");
     let cut = visit(api, &joy)?;
@@ -1026,6 +1046,40 @@ pub fn move_comp(s: &mut Suite, api: &Api) -> Result<()> {
     let held = ends(api, &ivy) == json!([soon]) && seat(api, &ivy)["seat"]["kind"] == "seat";
     let ended = s.eventually(Duration::from_secs(30), || seat(api, &ivy)["seat"].is_null());
     s.ok("an operator's comp with an end holds until then, and then ends by itself", r.status == 200 && held && ended, seat(api, &ivy));
+    // invited to an org first (paid by invoice: its admin's offers are
+    // comps), then Upgrade before accepting: the move's comp is their own
+    // seat, the org's offer still waits, and accepting it moves them in
+    let admin = api.person()?;
+    let made = api.signed(&s.operator, "POST", "/api/admin/seats", Some(&json!({ "email": Api::email_of(&admin), "kind": "seat_always_on" })))?;
+    let org = made.body["org"]["id"].as_str().unwrap_or_default().to_string();
+    let marked = api.signed(&s.operator, "PUT", &format!("/api/admin/orgs/{org}/invoiced"), Some(&json!({ "id": format!("{run}-invoiced"), "invoiced": true, "seats": 5 })))?;
+    anyhow::ensure!(made.status == 200 && marked.status == 200, "an org paid by invoice: {made} {marked}");
+    let kim = api.person()?;
+    let made_guest = api.signed(&s.operator, "POST", &format!("/api/ledger/{}/plan", api.identity(&kim)?), Some(&json!({ "id": format!("{run}-kim-guest"), "plan": "guest" })))?;
+    anyhow::ensure!(made_guest.status == 200, "kim a guest: {made_guest}");
+    let kim_people = vec![RosterPerson { workos_id: s.workos.user(&Api::email_of(&kim)).id, email: format!("{run}-k1@old.test"), agents: vec![agent(&format!("{run}-k1"))] }];
+    anyhow::ensure!(mover.push(&Roster { snapshot: format!("{run}-s3"), observed_ms: 1_800_000_000_000, people: [people.to_vec(), joy_people, kim_people].concat() })?.status == 200, "the roster");
+    let offered = api.signed(&admin, "POST", "/api/org/seats", Some(&json!({ "email": Api::email_of(&kim) })))?;
+    let offer = offered.body["seat"]["id"].as_str().unwrap_or_default().to_string();
+    let first = visit(api, &kim)?;
+    let own = s.eventually(crate::lanes::billing::PUSHED, || seat(api, &kim)["guest"] == false && ledger(api, &kim)["plan"] == "seat");
+    let mine = seat(api, &kim);
+    s.ok(
+        "invited to an org first, then Upgrade before accepting: the move's comp is given, a `seat` in an org of their own (not a guest), and the org's offer still waits",
+        offered.status == 200 && offered.body["seat"]["comped"] == true && first.status == 200 && first.body["comp"] == true && own
+            && mine["seat"]["kind"] == "seat" && mine["seat"]["comped"] == true && mine["org"]["id"].is_string() && mine["org"]["id"] != org.as_str()
+            && mine["offered"].as_array().is_some_and(|o| o.iter().any(|o| o["id"] == offer.as_str())) && visit(api, &kim)?.body["comp"] == false,
+        json!({ "offered": offered.body, "visit": [first.status, first.body], "seat": mine, "ledger": ledger(api, &kim) }),
+    );
+    let yes = super::billing::answer(api, &kim, &offer, "accept")?;
+    let moved = s.eventually(crate::lanes::billing::PUSHED, || ledger(api, &kim)["plan"] == "seat_always_on" && ledger(api, &kim)["seat"] == "active");
+    let after = seat(api, &kim);
+    s.ok(
+        "...then they accept the org's offer: in the org, always-on and comped, their own org left; opened again, nothing more is given",
+        yes.status == 200 && moved && after["seat"]["org"]["id"] == org.as_str() && after["seat"]["kind"] == "seat_always_on" && after["seat"]["comped"] == true
+            && after["offered"] == json!([]) && purchased(api, &kim) == 0 && visit(api, &kim)?.body["comp"] == false,
+        json!({ "accepted": [yes.status, yes.body], "seat": after, "ledger": ledger(api, &kim) }),
+    );
     Ok(())
 }
 
@@ -1081,11 +1135,55 @@ fn move_page_ui(s: &mut Suite, api: &Api, b: &mut crate::browser::Browser, mover
         json!(picked),
     );
 
-    // Upgrade
+    // the routines on the person's one agent's `tasks` (its hello is one),
+    // and the names of their agents and chats
+    let mine = || -> Result<(Vec<Value>, Vec<String>, Vec<String>)> {
+        let list = super::shell::shell(api, session, "GET", "/api/fragments", None, &[])?;
+        let named = |kind: &str| -> Vec<String> { list.body["fragments"].as_array().into_iter().flatten().filter(|f| f["kind"] == kind).filter_map(|f| f["name"].as_str().map(str::to_string)).collect() };
+        let (agents, chats) = (named("agent"), named("chat"));
+        let routines = match agents.as_slice() {
+            [agent] => {
+                let read = super::shell::shell(api, session, "GET", &format!("/api/f/{agent}/channels/tasks"), None, &[])?;
+                let records = read.body["records"].as_array().filter(|_| read.status == 200).with_context(|| format!("its tasks: {read}"))?;
+                records.iter().filter(|r| r["body"]["kind"] == "routine").cloned().collect()
+            }
+            _ => vec![],
+        };
+        Ok((routines, agents, chats))
+    };
+    let under_way = |r: &Value| r["body"]["text"].as_str().is_some_and(|t| t.contains("your upgrade is under way"));
+
+    // Upgrade, its Yes never landing (the page's own call for it refused,
+    // so the server never hears it; FIN-817): its new agent is made, in its
+    // chat, and nothing tells its person their upgrade is under way
+    b.eval(&page, "(() => { let n = 1; const f = window.fetch; window.fetch = (u, o) => (String(u).endsWith('/yes') && n-- > 0 ? Promise.reject(new TypeError('Failed to fetch')) : f(u, o)); return true; })()")?;
     b.eval(&page, "(document.querySelector('#move-page button.primary').click(), true)")?;
     let making = b.until(&page, &format!("/^Preparing Juniper's upgrade/.test({said})"), agent_wait);
     let _ = b.screenshot(&page, &shots.join("move-making-1280-light.png"));
+    let refused = b.until(&page, &format!("!!document.querySelector('#move-page .form-error') && !document.querySelector('#move-page button.primary').disabled && {row}?.dataset.state === 'open'"), agent_wait);
+    let (routines, agents, chats) = mine()?;
+    s.ok(
+        "Upgrade whose Yes never lands: its new agent is made, in its one chat, the page says so, to try again; the move still open, and its chat says nothing of an upgrade under way (no hello)",
+        refused && agents.len() == 1 && chats.len() == 1 && routines.is_empty(),
+        json!({ "agents": agents, "chats": chats, "routines": routines, "error": b.eval(&page, "document.querySelector('#move-page .form-error')?.textContent")? }),
+    );
+
+    // Upgrade again: the same agent, its Yes, then its hello (asked after
+    // the Yes, never waited for by the page: it may land after the row says
+    // asked)
+    b.eval(&page, "(document.querySelector('#move-page button.primary').click(), true)")?;
     let asked = b.until(&page, &format!("{row}?.dataset.state === 'asked'"), agent_wait);
+    let (mut routines, mut again) = (vec![], vec![]);
+    s.eventually(wait, || {
+        let Ok((r, a, _)) = mine() else { return false };
+        (routines, again) = (r, a);
+        !routines.is_empty()
+    });
+    s.ok(
+        "Upgrade again goes on with that agent, never a second: its Yes lands, and only then its hello, the move's, said once",
+        asked && again == agents && routines.len() == 1 && routines.iter().all(under_way),
+        json!({ "agents": again, "routines": routines }),
+    );
     let moves = api.signed(&s.operator, "GET", "/api/admin/migrations", None)?;
     let m = moves.body["moves"].as_array().and_then(|ms| ms.iter().find(|m| m["old"] == old)).cloned().unwrap_or_default();
     let ledger = super::shell::shell(api, session, "GET", "/api/ledger", None, &[])?;
@@ -1354,6 +1452,9 @@ fn check_by_keys(b: &mut crate::browser::Browser, page: &crate::browser::Page, s
 /// The room a move-big computer has: less than its stage, more than what
 /// its import keeps on the disk.
 const BIG_ROOM: u64 = 24 * 1024 * 1024;
+/// A git worktree's `.git` file in the old home: a path git refuses, so
+/// storage does (FIN-863).
+const WORKTREE_GIT: &str = "workspace/candidate-1/.git";
 
 /// A move bigger than its new computer can hold (2026-11-18: an old
 /// agent's 47 GB import failed on a computer with about 10 GB free). The
@@ -1381,15 +1482,28 @@ pub fn move_big(s: &mut Suite, api: &Api) -> Result<()> {
     // the old home: the fixture, and work larger than the computer's room
     let pattern = |n: usize, seed: u32| -> Vec<u8> { (0..n as u32).map(|i| (i.wrapping_mul(2_654_435_761) ^ seed).rotate_right(11) as u8).collect() };
     let zip_at = s.dir("move-big-stage").join("stage.zip");
+    // a file too deep for its own place in storage (FIN-755): an old
+    // export's run logs, past a repo path's 300 bytes where it was; one
+    // whose name is too long even for the short place (250 bytes); one
+    // named as a note is (FIN-757); and the old agent's own note, kept in
+    // its folder
+    let deep_dir = format!("workspace/finite-export-v2/run-1/stage/{}", (0..6).map(|i| format!("{i}{}", "d".repeat(49))).collect::<Vec<_>>().join("/"));
+    let (deep, deep_long, deep_noted) = (format!("{deep_dir}/trace.bin"), format!("{deep_dir}/{}", "n".repeat(250)), format!("{deep_dir}/log.offloaded.md"));
     let extra = [
+        (deep.as_str(), pattern(3 * MIB, 6)),
+        (deep_long.as_str(), pattern(4096, 7)),
+        (deep_noted.as_str(), b"# a run's log, named as a note is\n".to_vec()),
+        ("agent/hermes-home/old.offloaded.md", b"# Moved to storage\n\nthe old agent's own note\n".to_vec()),
         ("workspace/videos/trip.mp4", pattern(40 * MIB, 1)),
         ("workspace/photos/garden.jpg", pattern(3 * MIB, 2)),
         ("workspace/datasets/readings.csv", pattern(6 * MIB, 3)),
         // what the files' pick leaves: weights larger than the computer's
-        // room, a project's history (a hidden folder), a key file
+        // room, a project's history (a hidden folder), a worktree's `.git`
+        // file (each at a path git refuses, FIN-863), a key file
         ("workspace/models/llama.gguf", pattern(30 * MIB, 4)),
         ("workspace/projects/app/.git/HEAD", b"ref: refs/heads/main\n".to_vec()),
         ("workspace/projects/app/.git/objects/ab/cdef", pattern(4096, 5)),
+        (WORKTREE_GIT, b"gitdir: /home/hermes/workspace/projects/app/.git/worktrees/candidate-1\n".to_vec()),
         ("workspace/projects/app/.env", b"TOKEN=not-read".to_vec()),
     ];
     let files = fragment_fakes::old_home::stage(&crate::devstack::repo_root(), &zip_at, &extra)?;
@@ -1451,6 +1565,10 @@ pub fn move_big(s: &mut Suite, api: &Api) -> Result<()> {
     let (mut whole, mut bad) = (vec![], vec![]);
     for (path, want) in &files {
         let Some(rel) = path.strip_prefix("workspace/") else { continue };
+        // past a repo path in the files too: left for storage, never asked for here
+        if path.starts_with(&deep_dir) {
+            continue;
+        }
         match file(&format!("files/{rel}"))? {
             r if r.status == 200 && r.bytes == *want => whole.push(rel),
             r if r.status == 404 => {}
@@ -1476,6 +1594,32 @@ pub fn move_big(s: &mut Suite, api: &Api) -> Result<()> {
     let store = |s: &Suite| run(s, &["home", "files", &source, "--layout", &layout, "--into", &name, "--store", &storage, "--notes", &notes_arg, "--json"]);
     let all = store(s)?;
     let stored = &all["stored"];
+    let note_of = |p: &str| notes.join(format!("{p}.offloaded.md"));
+    let record = |note: &std::path::Path| -> Option<Value> {
+        let text = std::fs::read_to_string(note).ok()?;
+        let start = text.rfind("\n```json\n")? + "\n```json\n".len();
+        let end = text[start..].find("\n```\n")? + start;
+        serde_json::from_str(&text[start..end]).ok()
+    };
+    // a file's own note, where it was, found by its record (a name too
+    // long for `<name>.offloaded.md` has one named short)
+    let note_for = |p: &str| -> Option<std::path::PathBuf> {
+        let from = format!("/{p}");
+        let dir = notes.join(p.rsplit_once('/').map_or("", |(d, _)| d));
+        std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|n| n.to_string_lossy().ends_with(".offloaded.md") && record(n).is_some_and(|r| r["from"].as_str().is_some_and(|f| f.ends_with(&from))))
+    };
+    // where a note says its first file is in storage: its record's `at`, and
+    // the file's path from it (or the name it is kept by, FIN-863)
+    let kept_at = |p: &str| -> Option<String> {
+        let r = record(&note_for(p)?)?;
+        let f = &r["files"][0];
+        Some(format!("{}/{}", r["at"].as_str()?, f["stored"].as_str().or(f["path"].as_str())?))
+    };
+    let deeps = [deep.as_str(), deep_long.as_str(), deep_noted.as_str()];
+    // at paths git refuses (FIN-863), each kept alone too
+    let refused = [WORKTREE_GIT, "workspace/projects/app/.git/HEAD", "workspace/projects/app/.git/objects/ab/cdef"];
+    let deep_at: std::collections::BTreeMap<&str, String> = deeps.iter().chain(&refused).map(|p| (*p, kept_at(p).unwrap_or_default())).collect();
+    let deep_notes: Vec<Option<std::path::PathBuf>> = deeps.iter().map(|p| note_for(p)).collect();
     // count and hash every file of the stage: each in one place, whole, but those never read
     let read = |fragment: &str, path: &str| api.signed(&owner, "GET", &format!("/api/f/{fragment}/file?path={}", crate::api::url_enc(path)), None);
     let (mut here, mut there, mut unread, mut wrong) = (0, 0, 0, vec![]);
@@ -1484,7 +1628,7 @@ pub fn move_big(s: &mut Suite, api: &Api) -> Result<()> {
             Some(rel) => Some(read(&name, &format!("files/{rel}"))?),
             None => None,
         };
-        let in_storage = read(&storage, &format!("home/{path}"))?;
+        let in_storage = read(&storage, &deep_at.get(path.as_str()).cloned().unwrap_or_else(|| format!("home/{path}")))?;
         let files_status = in_files.as_ref().map_or(404, |r| r.status);
         match (in_files.is_some_and(|r| r.status == 200 && r.bytes == *want), in_storage.status == 200 && in_storage.bytes == *want) {
             (true, false) => here += 1,
@@ -1499,7 +1643,6 @@ pub fn move_big(s: &mut Suite, api: &Api) -> Result<()> {
         wrong.is_empty() && here + there + unread == manifest as usize && unread == 1 && there >= 10 && stored["files"].as_u64() == Some(there as u64) && all["unread"] == 1,
         json!({ "here": here, "there": there, "unread": unread, "manifest": manifest, "wrong": wrong, "stored": stored }),
     );
-    let note_of = |p: &str| notes.join(format!("{p}.offloaded.md"));
     // the work kept is one note (within a note's bounds), larger than the room
     let weights = note_of("workspace");
     let left = String::from_utf8_lossy(&read(&name, "left-behind.md")?.bytes).to_string();
@@ -1519,6 +1662,34 @@ pub fn move_big(s: &mut Suite, api: &Api) -> Result<()> {
         "a note comes back as `fragment offload` brings one back, each file checked against the old one; one larger than the computer's room does not, and its note stays",
         agent_back.status.success() && std::fs::read(notes.join("agent/hermes-home/SOUL.md")).ok() == Some(soul) && !note_of("agent").exists() && !too_big.status.success() && weights.is_file(),
         format!("{} | {}", String::from_utf8_lossy(&agent_back.stdout), String::from_utf8_lossy(&too_big.stdout)),
+    );
+    // each back: trace.bin by its note, the others by where they were
+    let mut deep_backs = Vec::new();
+    for (p, note) in deeps.iter().zip(&deep_notes) {
+        let want = files.iter().find(|(f, _)| f.as_str() == *p).map(|(_, b)| b.clone());
+        let out = back(s, &if *p == deep { note.clone().unwrap_or_default() } else { notes.join(p) });
+        let ok = out.status.success() && want.is_some() && std::fs::read(notes.join(p)).ok() == want && note.as_ref().is_some_and(|n| !n.exists());
+        deep_backs.push(json!({ "ok": ok, "note": note.as_ref().map(|n| n.display().to_string()), "out": String::from_utf8_lossy(&out.stdout), "err": String::from_utf8_lossy(&out.stderr) }));
+    }
+    let short = |p: &str, under: &str, most: usize| deep_at[p].strip_prefix(under).is_some_and(|rest| rest.len() <= most + 1 + p.rsplit('/').next().unwrap_or_default().len());
+    s.ok(
+        "a file too deep for its own place is kept whole under a short one (a shorter one for a long name, its note named short), its note where it was, and comes back there by its own name (one named as a note is too), checked against the old one",
+        short(&deep, "home/.long/", 24) && short(&deep_noted, "home/.long/", 24) && short(&deep_long, ".long/", 16) && deep_backs.iter().all(|b| b["ok"] == true),
+        json!({ "at": deep_at, "backs": deep_backs }),
+    );
+    // each back by where it was
+    let mut git_backs = Vec::new();
+    for p in refused {
+        let want = files.iter().find(|(f, _)| f.as_str() == p).map(|(_, b)| b.clone());
+        let note = note_for(p);
+        let out = back(s, &notes.join(p));
+        let ok = out.status.success() && want.is_some() && std::fs::read(notes.join(p)).ok() == want && note.as_ref().is_some_and(|n| n == &note_of(p) && !n.exists());
+        git_backs.push(json!({ "ok": ok, "at": deep_at[p], "out": String::from_utf8_lossy(&out.stdout), "err": String::from_utf8_lossy(&out.stderr) }));
+    }
+    s.ok(
+        "a file at a path git refuses (a worktree's `.git` file, a project's history) is kept whole under a short place, the `.git` file by another name, its note where it was, and comes back there by its own name, checked against the old one",
+        refused.iter().all(|p| short(p, "home/.long/", 24)) && deep_at[WORKTREE_GIT].ends_with("/~git") && git_backs.iter().all(|b| b["ok"] == true),
+        json!({ "backs": git_backs }),
     );
     let again = store(s)?;
     s.ok(

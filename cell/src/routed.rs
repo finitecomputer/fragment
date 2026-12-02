@@ -54,12 +54,29 @@ pub struct Signed {
     /// agent is, as the agent itself (`FragmentCell::as_whom`).
     #[serde(default, rename = "for", skip_serializing_if = "Option::is_none")]
     pub acting_for: Option<String>,
+    /// A mandate proves `acting_for` asked the agent
+    /// (`fragment_core::mandate`, checked by the router): then it may be
+    /// anyone, not only the agent's owner.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mandated: bool,
+    /// That mandate's text, as it came: what a post it makes keeps, so an
+    /// agent of the same owner's it asks there carries the same ask
+    /// (FIN-615, PR 16a; channels.rs `mandated`). None from a router
+    /// before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mandate: Option<String>,
 }
 
 impl Signed {
     /// Who signed, acting as themselves.
     pub fn new(identity: Identity, key: Option<String>) -> Signed {
-        Signed { identity, key, acting_for: None }
+        Signed { identity, key, acting_for: None, mandated: false, mandate: None }
+    }
+
+    /// Whom an agent's request acts for when that is not its owner, proven
+    /// by a mandate: another person, as themselves (FIN-720).
+    pub fn other_asker(&self) -> Option<&str> {
+        self.acting_for.as_deref().filter(|a| self.owner.as_deref() != Some(*a))
     }
 }
 
@@ -166,8 +183,10 @@ impl Routed {
                 if !npub::is_identity(&signed.id) || signed.key.as_deref().is_some_and(|k| !npub::is_hex_key(k)) {
                     return Err(CellError::host("the router named a malformed signer"));
                 }
-                // the router honors `for` for an agent only, naming its owner
-                if signed.acting_for.as_deref().is_some_and(|f| !npub::is_identity(f) || fragment_core::permit::may_act_for(signed.kind, signed.owner.as_deref(), f).is_err()) {
+                // the router honors `for` for an agent only, naming its
+                // owner, and a mandate's asker for the agent it names
+                let unproven = |f: &str| !signed.mandated && fragment_core::permit::may_act_for(signed.kind, signed.owner.as_deref(), f).is_err();
+                if signed.acting_for.as_deref().is_some_and(|f| !npub::is_identity(f) || unproven(f)) || (signed.mandated && (signed.acting_for.is_none() || signed.kind != IdentityKind::Agent)) {
                     return Err(CellError::host("the router named a malformed `for`"));
                 }
                 Some(signed)
@@ -252,6 +271,24 @@ pub(crate) fn internal_request(path: &str, body: &str) -> CellResult<Request> {
     }
     let mut init = RequestInit::new();
     init.with_method(Method::Post).with_headers(headers).with_body(Some(body.into()));
+    Ok(Request::new_with_init(&format!("https://fragment.internal/{path}"), &init)?)
+}
+
+/// `internal_request`, its body a stream (or none) and its `headers` the
+/// caller's: a SimpleX door's import, a computer's handover answer passed
+/// on (simplex_move.rs), always through a stream of its own
+/// (`js::passed_on`, Cloudflare's reorder).
+pub(crate) fn internal_stream(path: &str, method: Method, headers: &[(&str, &str)], body: Option<worker::wasm_bindgen::JsValue>) -> CellResult<Request> {
+    let body = body.map(crate::js::passed_on);
+    let h = Headers::new();
+    for (k, v) in headers {
+        h.set(k, v)?;
+    }
+    if let Some((header, value)) = marker(path)? {
+        h.set(header, value)?;
+    }
+    let mut init = RequestInit::new();
+    init.with_method(method).with_headers(h).with_body(body);
     Ok(Request::new_with_init(&format!("https://fragment.internal/{path}"), &init)?)
 }
 
@@ -533,5 +570,16 @@ impl InternalRoute {
         stamp(&req, &env).map_err(|e| JsValue::from_str(&e.message))?;
         // the handle, not JavaScript's `Request.clone()` (which tees the body)
         Ok(Clone::clone(req.inner()))
+    }
+
+    /// What a refusal the fragment answered (`headers`, `body`) says to
+    /// the app's own code, for its `Files` and `Search` capabilities
+    /// (`error::app_said`): the platform's own failure as a fixed sentence
+    /// and a reference, else nothing, and the app reads its body's own.
+    /// The JavaScript names no header here either.
+    pub fn refused(headers: JsValue, body: &str) -> Option<String> {
+        let headers: worker::web_sys::Headers = headers.unchecked_into();
+        let mark = headers.get(crate::error::PLATFORM_REFUSAL).ok().flatten();
+        crate::error::app_said(mark.as_deref(), body)
     }
 }

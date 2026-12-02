@@ -19,17 +19,19 @@ pub const WORKER_BUILD_VERSION: &str = "0.8.5";
 /// the release's Static Assets, not its data (cell/src/assets.rs); what
 /// grows it past this is a choice, made by moving this number (its history
 /// and when it comes down: the debt ledger's "The cell's Wasm budget raised
-/// to 7.5 MB").
-pub const CELL_WASM_MAX_BYTES: u64 = 7_500_000;
+/// to 8 MB").
+pub const CELL_WASM_MAX_BYTES: u64 = 8_000_000;
 
 /// The most the operators' admin Worker's Wasm may be, raw: the same
 /// crate's other build (cell/src/lib.rs, "Two Workers, one crate"), which
 /// holds only what the admin's routes reach of it: 0.70 MB with its first
 /// route, most of it what every caller carries (the deployment's settings,
-/// NIP-98, serde), and 1.09 MB with all of the admin's (2026-11-20). Far
+/// NIP-98, serde), and 1.09 MB with all of the admin's (2026-11-20), 1.2 MB
+/// by 2026-11-27. Generous since then (Paul, 2026-11-27: one Worker for
+/// operators, not one per fragment, so it isn't squeezed), yet still far
 /// under the cell's: a route that reaches an object's own code, not only
 /// its calls, carries that object into the admin, which this refuses.
-pub const ADMIN_WASM_MAX_BYTES: u64 = 1_200_000;
+pub const ADMIN_WASM_MAX_BYTES: u64 = 2_000_000;
 
 /// The admin Worker's build, in the cell's `build/` (so a build's lock,
 /// mark and the e2e's staged copy hold both: devstack's built.rs), beside
@@ -97,6 +99,8 @@ pub fn cell_as(profile: Profile) -> Result<()> {
     // what `build/` holds is no finished build until this one is, and this
     // build alone writes it, and no reader reads it, until its mark
     let building = devstack::built::building(&out, profile.name())?;
+    // the commit it is made from, as the mark names it (built.rs)
+    let made_from = checkout_commit();
     let local = LocalPaths::here(&dir)?;
     let given = (std::env::var("CARGO_ENCODED_RUSTFLAGS").ok(), std::env::var("RUSTFLAGS").ok());
     let ours: Vec<String> = local.remapped().into_iter().chain(CELL_TARGET_FLAGS.map(String::from)).collect();
@@ -109,14 +113,32 @@ pub fn cell_as(profile: Profile) -> Result<()> {
     anyhow::ensure!(admin.context("run worker-build for the admin Worker")?.success(), "worker-build for the admin Worker (--features admin) failed");
     let admin_size = wasm_built(&dir.join(ADMIN_BUILD), &local, profile, &Wasm::ADMIN)?;
     let (files, bytes) = fragment_templates::write_assets(&out.join("assets")).context("writing the release's files into cell/build/assets")?;
-    building.finish()?;
+    // a commit's build only if its tree held that commit throughout
+    let made_from = made_from.filter(|c| checkout_commit().as_ref() == Some(c));
+    building.finish(made_from.as_deref())?;
     println!(
-        "built the cell ({}) for wasm32 in {:.1?}: {size}; the admin Worker: {admin_size}; and {files} files of the release, {:.2} MB, in its Static Assets",
+        "built the cell ({}) for wasm32 in {:.1?}: {size}; the admin Worker: {admin_size}; and {files} files of the release, {:.2} MB, in its Static Assets; from {}",
         profile.name(),
         t0.elapsed(),
-        bytes as f64 / 1e6
+        bytes as f64 / 1e6,
+        made_from.as_deref().unwrap_or("no commit (the tree has changes)")
     );
     Ok(())
+}
+
+/// The commit the checkout holds, in full, when its tree is that commit's
+/// and nothing else (`git status` lists nothing): what a build of it is
+/// made from, and a deploy that builds nothing ships (deploy.rs,
+/// `--no-build`). None otherwise, or outside a git checkout.
+pub fn checkout_commit() -> Option<String> {
+    checkout_commit_at(&devstack::repo_root())
+}
+
+/// `checkout_commit` of the checkout at `root`.
+pub fn checkout_commit_at(root: &Path) -> Option<String> {
+    let git = |args: &[&str]| Command::new("git").args(args).current_dir(root).stderr(Stdio::null()).output().ok().filter(|o| o.status.success()).map(|o| o.stdout);
+    let head = String::from_utf8(git(&["rev-parse", "--verify", "HEAD"])?).ok()?.trim().to_string();
+    git(&["status", "--porcelain"])?.is_empty().then_some(head)
 }
 
 /// A Worker this crate builds (cell/src/lib.rs, "Two Workers, one crate"),
@@ -557,19 +579,19 @@ mod tests {
     /// even when the rounded MB is identical. Extreme sizes never wrap.
     #[test]
     fn the_cell_is_held_to_its_budget() {
-        assert_eq!(super::CELL_WASM_MAX_BYTES, 7_500_000);
+        assert_eq!(super::CELL_WASM_MAX_BYTES, 8_000_000);
         for (size, expected) in [
-            (0, "0 bytes of Wasm (0.00 MB; budget 7500000 bytes; remaining bytes: 7500000)"),
-            (7_499_999, "7499999 bytes of Wasm (7.50 MB; budget 7500000 bytes; remaining bytes: 1)"),
-            (7_500_000, "7500000 bytes of Wasm (7.50 MB; budget 7500000 bytes; remaining bytes: 0)"),
+            (0, "0 bytes of Wasm (0.00 MB; budget 8000000 bytes; remaining bytes: 8000000)"),
+            (7_999_999, "7999999 bytes of Wasm (8.00 MB; budget 8000000 bytes; remaining bytes: 1)"),
+            (8_000_000, "8000000 bytes of Wasm (8.00 MB; budget 8000000 bytes; remaining bytes: 0)"),
         ] {
             assert_eq!(super::within_budget(&super::Wasm::CELL, size).unwrap(), expected);
         }
         let refused = super::within_budget(&super::Wasm::CELL, super::CELL_WASM_MAX_BYTES + 1).unwrap_err().to_string();
-        assert!(refused.starts_with("cell/build/index_bg.wasm is 7500001 bytes, over its budget of 7500000 bytes (excess bytes: 1;"), "{refused}");
+        assert!(refused.starts_with("cell/build/index_bg.wasm is 8000001 bytes, over its budget of 8000000 bytes (excess bytes: 1;"), "{refused}");
         assert!(refused.contains("CELL_WASM_MAX_BYTES") && refused.contains("Static Assets"), "{refused}");
         let refused = super::within_budget(&super::Wasm::CELL, u64::MAX).unwrap_err().to_string();
-        assert!(refused.starts_with("cell/build/index_bg.wasm is 18446744073709551615 bytes, over its budget of 7500000 bytes (excess bytes: 18446744073702051615;"), "{refused}");
+        assert!(refused.starts_with("cell/build/index_bg.wasm is 18446744073709551615 bytes, over its budget of 8000000 bytes (excess bytes: 18446744073701551615;"), "{refused}");
     }
 
     /// The admin Worker is held to its own budget, far under the cell's,

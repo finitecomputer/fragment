@@ -73,6 +73,9 @@ pub(crate) struct Face {
     /// An agent fragment's agent (its key's npub); none kept before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<String>,
+    /// It runs the release's chat template: its page is the platform's.
+    #[serde(default, rename = "chatRelease", skip_serializing_if = "std::ops::Not::not")]
+    pub chat_release: bool,
 }
 
 /// `GET /api/fragments`'s answer, whole: the router passes it on. An
@@ -104,6 +107,9 @@ pub(crate) enum Own {
     Archived,
     Dock,
     Pinned,
+    /// Their yes to its page's use of their microphone: a release chat's is
+    /// their one for every such chat (principal.rs `set_own`).
+    Microphone,
 }
 
 impl Call for SetOwn {

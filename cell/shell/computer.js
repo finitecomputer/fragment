@@ -594,13 +594,26 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
   function storageBlock(c, card) {
     const parts = storageParts(c);
     card.storageDrawn = storageKey(c);
-    card.storage = parts ? storageDrawn(c, parts) : line("Storage", "Measured after your computer next saves.");
+    card.storage = parts ? storageDrawn(c, parts) : storageUnread(c);
     return card.storage;
   }
-  // what its Storage is drawn from: its parts, and whether it is awake
-  // (its Delete buttons)
+  // what its Storage is drawn from: its parts, whether it is awake (its
+  // Delete buttons), and what it keeps
   function storageKey(c) {
-    return JSON.stringify([storageParts(c), c?.phase === "awake"]);
+    return JSON.stringify([storageParts(c), c?.phase === "awake", c?.kept?.text ?? null]);
+  }
+  // before its disk's first read: that it isn't measured yet, and what it
+  // keeps all the same (a count needs no read of its disk: Codex on #1631)
+  function storageUnread(c) {
+    const block = line("Storage", "Measured after your computer next saves.");
+    const kept = keptLine(c);
+    if (kept) block.append(kept);
+    return block;
+  }
+  // what it keeps in the platform's bucket and a month of it, in the
+  // server's words (`kept`, from its daily count); none before its first
+  function keptLine(c) {
+    return typeof c?.kept?.text === "string" ? el("span", "storage-kept", `Kept: ${c.kept.text}`) : null;
   }
   function storageDrawn(c, parts) {
     const block = el("div", "settings-line storage");
@@ -643,6 +656,8 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     }
     const when = new Date(parts.at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
     block.append(el("span", "storage-at", `Measured ${when}`));
+    const kept = keptLine(c);
+    if (kept) block.append(kept);
     return block;
   }
   function deleteControl(c, f) {

@@ -74,7 +74,7 @@ mod sim;
 mod tests;
 
 const HOUR_MS: i64 = 3_600_000;
-const DAY_MS: i64 = 24 * HOUR_MS;
+pub const DAY_MS: i64 = 24 * HOUR_MS;
 
 /// A seat's included credit each month, and the always-on seat's
 /// (decision 25).
@@ -144,18 +144,16 @@ impl Month {
         format!("{:04}-{:02}", 1970 + self.0 / 12, self.0 % 12 + 1)
     }
 
+    /// Its days, each counted from 1970-01-01 (UTC): the first to the
+    /// next month's first.
+    pub fn days(self) -> std::ops::Range<i64> {
+        let first = |m: Month| crate::session::days_from_civil(1970 + i64::from(m.0 / 12), m.0 % 12 + 1, 1);
+        first(self)..first(Month(self.0 + 1))
+    }
+
     /// Its first moment, in ms since 1970 (`of`'s inverse at a month's start).
     pub fn start_ms(self) -> i64 {
-        let (y, m) = (1970 + i64::from(self.0 / 12), i64::from(self.0 % 12) + 1);
-        // days from 1970-01-01 to the first of the month (H. Hinnant's
-        // days_from_civil, the inverse of `cron::civil`)
-        let y = if m <= 2 { y - 1 } else { y };
-        let era = y.div_euclid(400);
-        let yoe = y - era * 400;
-        let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5;
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-        let days = era * 146_097 + doe - 719_468;
-        let ms = days * DAY_MS;
+        let ms = self.days().start * DAY_MS;
         assert_eq!(Month::of(ms), self, "a month starts in itself");
         ms
     }
@@ -980,14 +978,15 @@ fn available(money: &Money) -> i64 {
 }
 
 /// Whether `spend` may start on these means. Making a fragment is a write
-/// to one of the payer's own: it goes as a write does, but a guest, whose
-/// fragments would be billed nothing, makes none.
+/// to one of the payer's own: it goes as a write does, but a guest
+/// (`permit::guest`: no plan, or a canceled seat) makes none (decision
+/// 49). A ledger with no plan of its own pays for nothing.
 fn gate(money: &Money, spend: Spend) -> Result<(), Refused> {
+    if spend == Spend::Create && crate::permit::guest(money.plan, money.seat) {
+        return Err(Refused::GuestCreates);
+    }
     if money.plan == Plan::Guest {
-        return Err(match spend {
-            Spend::Create => Refused::GuestCreates,
-            Spend::AgentTurn | Spend::AiStep | Spend::Wake | Spend::Write => Refused::GuestPayer,
-        });
+        return Err(Refused::GuestPayer);
     }
     allowed(money.standing(), spend)
 }

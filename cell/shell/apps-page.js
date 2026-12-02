@@ -118,6 +118,10 @@ const SHOT_WAIT_MS = 180_000;
 const CARD_READS_MAX = 6;
 // how many names a row says of who has access
 const NAMES_SHOWN = 2;
+// how long a row the dock's settings opened the page at is kept in view,
+// and how long its flash lasts (shell.css `.app-row.flash`)
+const AIM_HELD_MS = 5_000;
+const FLASH_MS = 1_200;
 
 // The Apps page's cards (`GET /api/f/<name>/card`), read with the page's
 // session as the dock's are: every one on a visit's open; afterwards a new
@@ -258,6 +262,8 @@ export function createAppsPage(page, h, shelf = "apps") {
   // (`ACCESS_FILTERS`), kept across visits
   let tab = null;
   let accessFilter = "any";
+  // the row the dock's settings opened the page at (`aim`)
+  let aimed = null;
 
   const say = (name, text) => {
     if (text) said.set(name, text);
@@ -426,12 +432,19 @@ export function createAppsPage(page, h, shelf = "apps") {
   // what the list says of who is in each of theirs: a change asks again
   const sharingOf = () => JSON.stringify(h.state.fragments.filter((f) => onShelf(f) && owns(f)).map((f) => [f.name, f.sharing ?? null]));
 
-  // who may open one of the person's own, at a glance
+  // who may open one of the person's own, at a glance: "Only you" or
+  // "Shared" (the list's word, `sharedWord`, current as the list is: the
+  // access view, read after, can lag it), then what shares it: its link,
+  // its people (the access view's), its invites
   function whoLine(f) {
     const line = h.el("span", "app-row-access");
     const row = access?.fragments?.find((r) => r.name === f.name);
-    const [glyph, general] = GENERAL[row?.sharing?.visibility ?? f.sharing?.visibility] ?? GENERAL.members;
-    line.append(h.icon(glyph), general);
+    const visibility = f.sharing?.visibility ?? row?.sharing?.visibility;
+    const [glyph, general] = GENERAL[visibility] ?? GENERAL.members;
+    const word = h.sharedWord(f);
+    line.append(h.icon(glyph), word ?? general);
+    if (word !== "Shared") return line;
+    if (visibility === "link" || visibility === "public") line.append(` · ${general}`);
     if (!row) {
       const n = (f.sharing?.guests ?? 0) + (f.sharing?.invites ?? 0);
       if (n) line.append(` · ${n} ${n === 1 ? "other" : "others"}`);
@@ -443,7 +456,6 @@ export function createAppsPage(page, h, shelf = "apps") {
     const more = names.length - NAMES_SHOWN + (row.more ?? 0);
     if (names.length) line.append(` · ${names.slice(0, NAMES_SHOWN).join(", ")}${more > 0 ? ` +${more}` : ""}`);
     else if (!row.members && row.sharing?.guests) line.append(` · ${row.sharing.guests} ${row.sharing.guests === 1 ? "other" : "others"}`);
-    else line.append(" · Only you");
     const invited = row.invites?.length ?? row.sharing?.invites ?? 0;
     if (invited) line.append(` · ${invited} invited`);
     return line;
@@ -539,6 +551,12 @@ export function createAppsPage(page, h, shelf = "apps") {
     const item = h.el("article", "app-row");
     item.dataset.key = name;
     item.dataset.fragment = name;
+    // its flash goes on where it was in a row drawn anew
+    const since = aimed?.name === name ? Date.now() - aimed.at : FLASH_MS;
+    if (since < FLASH_MS) {
+      item.classList.add("flash");
+      item.style.animationDelay = `-${since}ms`;
+    }
     const art = button("", "open", () => h.openApp(name));
     art.className = "app-row-art";
     art.setAttribute("aria-label", `Open ${h.titleOf(name)}`);
@@ -895,6 +913,7 @@ export function createAppsPage(page, h, shelf = "apps") {
     mountEditors();
     const input = typing && page.querySelector(`[data-delete-confirm="${CSS.escape(typing)}"] input`);
     if (input && document.activeElement !== input) input.focus();
+    hold();
   }
 
   async function setDock(name, dock) {
@@ -981,9 +1000,34 @@ export function createAppsPage(page, h, shelf = "apps") {
     render();
   }
 
+  // The row of `name` (the dock's settings for it): its tab chosen, its
+  // Appearance open where they may change it, and the row flashed once,
+  // kept in view and focused while the rows above it fill in (their
+  // addresses, their cards), until the person scrolls, presses or types,
+  // or AIM_HELD_MS. One this page does not list, nothing.
+  function aim(name) {
+    const f = h.state.fragments.find((x) => x.name === name);
+    if (!f || !onShelf(f)) return;
+    tab = owns(f) ? "mine" : "shared";
+    accessFilter = "any";
+    if (!f.archived && edits(f)) expanded.set(name, "appearance");
+    aimed = { name, at: Date.now(), held: true };
+  }
+  function hold() {
+    if (!aimed?.held || Date.now() - aimed.at > AIM_HELD_MS) return;
+    const item = page.querySelector(`.app-row[data-fragment="${CSS.escape(aimed.name)}"]`);
+    if (!item) return;
+    item.scrollIntoView({ block: "start" });
+    // focus nowhere, or on what the page hid (the dock's settings pressed)
+    const at = document.activeElement;
+    if (!at || at === document.body || !at.checkVisibility()) item.querySelector(".app-row-title")?.focus({ preventScroll: true });
+  }
+  for (const type of ["wheel", "touchmove", "pointerdown", "keydown"]) page.addEventListener(type, () => { if (aimed) aimed.held = false; }, { passive: true });
+
   return {
-    // shown at `/apps`: the list as it is, who has access, and each card
-    async open() {
+    // shown at `/apps`: the list as it is, who has access, and each card;
+    // `focus`, an app's name: its row shown (`aim`, `reveal`)
+    async open(focus = null) {
       shown = true;
       asks.ask(ask);
       // preview presentation is a visit's; a Dock or archive mutation is
@@ -992,6 +1036,8 @@ export function createAppsPage(page, h, shelf = "apps") {
       shots.clear();
       page.replaceChildren();
       cards.opened();
+      aimed = null;
+      if (focus) aim(focus);
       render();
       const reading = cards.load(true).catch(() => {});
       const urls = loadAddresses(true);
@@ -1003,6 +1049,7 @@ export function createAppsPage(page, h, shelf = "apps") {
     close() {
       shown = false;
       asks.ask(ask);
+      aimed = null;
       cards.closed();
       shots.clear();
       for (const editor of iconEditors.values()) editor.dispose();

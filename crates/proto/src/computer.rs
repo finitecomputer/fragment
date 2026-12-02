@@ -482,11 +482,23 @@ pub struct ComputerView {
     /// and files. Its owner's view only; absent before the first read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sizes: Option<ComputerSizes>,
+    /// What it keeps in the platform's bucket, as its last daily count
+    /// found it (docs/ledger.md, "A computer's storage"), and a month of it
+    /// in its owner's words. Its owner's view only; absent before its first
+    /// count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<ComputerKept>,
     /// Whether its update waits for room (docs/computers.md, "An image's
     /// share of the disk"): its save may not restore beside a newer image,
     /// or its disk is told filling. Its owner makes room first.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub room_first: bool,
+    /// The guest's view only: its agents whose SimpleX link moved into a
+    /// door of their own (docs/bridge.md, "SimpleX"): its bridge starts
+    /// none of their cores again, whatever its own files say (a save from
+    /// before the move, restored, holds no mark of it).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub simplex_moved: Vec<String>,
 }
 
 /// What takes a computer's disk (docs/computers.md, "Room to
@@ -494,6 +506,18 @@ pub struct ComputerView {
 /// before it was kept), its biggest folders to a few levels below it, its
 /// caches too, and its biggest files, each the biggest first, their paths
 /// below `/data`, read after a save at `at`.
+/// What a computer keeps in the bucket (`ComputerView::kept`): its saves'
+/// archives and its disk's objects together (`bytes`), counted at `at`
+/// (ms), and the line its owner reads (`text`: "3.1 GB, about $0.07 a
+/// month"), in the platform's words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputerKept {
+    pub at: i64,
+    pub bytes: u64,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ComputerSizes {
@@ -621,6 +645,9 @@ pub enum RestoreSource {
     /// Nothing: a computer never saved (its first start, or one whose saves
     /// all failed).
     Nothing,
+    /// Its disk (docs/computers.md, "A disk"): `/data` mounted as it was
+    /// at its last flush, nothing restored.
+    Disk,
 }
 
 /// How one of a computer's lives (a start that came up) ended.

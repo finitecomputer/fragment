@@ -89,6 +89,22 @@ pub mod limits {
     pub const INVITE_MAILS_DAILY_MAX: u32 = 50;
     /// Invites waiting on one email, across the fleet's fragments.
     pub const INVITES_PER_EMAIL_MAX: usize = 100;
+    /// How long a request for access to a fragment waits on its owner
+    /// (FIN-502): as long as an invite waits on its person.
+    pub const ACCESS_ASK_TTL_S: i64 = INVITE_TTL_S;
+    /// How long after its owner dismissed it a request asked again tells
+    /// them nothing (no notice, no mail).
+    pub const ACCESS_ASK_QUIET_S: i64 = 7 * 24 * 3600;
+    /// Requests for access one person may make in a day, across fragments.
+    pub const ACCESS_ASKS_DAILY_MAX: u32 = 20;
+    /// Requests waiting on one fragment's owner (dismissed ones counted
+    /// while they keep a request asked again quiet).
+    pub const ACCESS_ASKS_PER_FRAGMENT_MAX: usize = 50;
+    /// Mails about requests one owner is sent in a day; past it, the
+    /// request is their notice alone.
+    pub const ACCESS_ASK_MAILS_DAILY_MAX: u32 = 20;
+    /// Requests an owner's notices show, the newest first.
+    pub const ACCESS_ASKS_NOTICED_MAX: usize = 20;
     /// A storage token's lifetime.
     pub const STORAGE_TOKEN_TTL_S: i64 = 900;
     /// A file path in the repo.
@@ -130,8 +146,35 @@ pub mod limits {
     /// A mandate's text, at most: its names are each bounded, so one the
     /// platform makes is about half this.
     pub const MANDATE_MAX_BYTES: usize = 1024;
+    /// How long a card the platform asks on stays answerable (docs/api.md,
+    /// "One ask"): a mandate's day, as its asker's request lasts.
+    pub const ASK_LIFE_MS: i64 = MANDATE_LIFE_MS;
+    /// The platform's cards open in one chat at once: past it an agent's
+    /// next ask there is refused (429) until one is answered or runs out.
+    pub const ASKS_OPEN_MAX: u64 = 8;
+    /// Open turns an agent fragment holds as its places open them (cell
+    /// runs_on.rs `turn_opened`): past it a turn is refused, and its ask
+    /// waits.
+    pub const TURNS_HELD_MAX: i64 = 64;
+    /// How long an agent fragment holds a turn its place never said ended
+    /// (the agent never ended it there): its mandate's day and as long
+    /// again, then it is forgotten.
+    pub const TURN_HELD_MS: i64 = 2 * MANDATE_LIFE_MS;
+    /// How long an ask holds its agent before the agent claims it (Paul,
+    /// 2026-11-27: ten minutes, FIN-825): past it the ask lets go, whatever
+    /// its bridge did with the words, and the agent's claim of it, later,
+    /// opens it again.
+    pub const ASK_UNCLAIMED_MS: i64 = 10 * 60 * 1000;
+    /// How long a turn holds from its ask, at the least, however soon its
+    /// agent says it ended (cell `opened.rs`): an agent that ends someone
+    /// else's turn early is held to it that long. None for now; its length
+    /// is Paul's to choose.
+    pub const TURN_HOLD_MS: i64 = 0;
     /// Records per page of a channel read.
     pub const CHANNEL_PAGE: usize = 1000;
+    /// Post ids one `channels.held` ask names, at most (the bridge's
+    /// copy, `HELD_IDS_MAX`, held to it by xtask's guards).
+    pub const HELD_IDS_MAX: usize = 256;
     /// A page of a channel on the live socket also ends at about this many
     /// bytes of record frames (a record is at most `RECORD_BODY_MAX_BYTES`).
     pub const CHANNEL_PAGE_MAX_BYTES: usize = 1024 * 1024;
@@ -228,6 +271,9 @@ pub mod limits {
     pub const APP_MODULES_MAX_BYTES: usize = 4 * 1024 * 1024;
     /// Triggers per fragment.
     pub const TRIGGERS_MAX: usize = 32;
+    /// The kinds of record one channel trigger starts runs for, at most
+    /// (`TriggerDecl::kinds`): as many as a channel lists.
+    pub const TRIGGER_KINDS_MAX: usize = LISTED_KINDS_MAX;
     /// Paths a fragment.json names as kept for good (`immutable`).
     pub const IMMUTABLE_MAX: usize = 16;
     /// How many hops a chain of triggered runs may take (a mutation's record
@@ -612,6 +658,10 @@ pub const VALID_KIND_JS: &str = r#"export function validKind(kind) {
   return typeof kind === "string" && /^[a-z][a-z0-9._-]{0,63}$/.test(kind);
 }"#;
 
+/// The message of the one `not_found` a fragment never made, or deleted,
+/// answers whatever it is asked (cell/src/fragment.rs `not_created`).
+pub const NOT_CREATED: &str = "no such fragment";
+
 /// Every refusal the platform answers with, as `{"error": code, "message"}`.
 ///
 /// Open (`x-fragment-open`, docs/wire): a code this reader does not know
@@ -806,10 +856,13 @@ pub enum Reason {
     /// A trial is for a seat of one: while the org's subscription is a
     /// trial, it takes no further paid seat (offered, given or accepted).
     TrialSeatOfOne,
+    /// The org pays by invoice, and its prepaid seats are all held or
+    /// offered: an operator raises them.
+    PrepaidSeatsTaken,
 }
 
 impl Reason {
-    pub const ALL: [Reason; 28] = [
+    pub const ALL: [Reason; 29] = [
         Reason::TrialUnknown,
         Reason::TrialEnded,
         Reason::TrialUsed,
@@ -838,6 +891,7 @@ impl Reason {
         Reason::PrivateWhileReaching,
         Reason::UnshareFirst,
         Reason::TrialSeatOfOne,
+        Reason::PrepaidSeatsTaken,
     ];
 
     /// Its name on the wire.
@@ -871,6 +925,7 @@ impl Reason {
             Reason::PrivateWhileReaching => "private_while_reaching",
             Reason::UnshareFirst => "unshare_first",
             Reason::TrialSeatOfOne => "trial_seat_of_one",
+            Reason::PrepaidSeatsTaken => "prepaid_seats_taken",
         }
     }
 
@@ -1045,7 +1100,7 @@ impl Visibility {
     /// keys: FIN-352); anything else anyone with its share link (decision 48).
     pub fn made_from(template: Option<&str>) -> Visibility {
         match template {
-            Some("chat" | "agent" | "sessions" | "telegram" | "simplex") => Visibility::Members,
+            Some("chat" | "agent" | "sessions" | "telegram" | "simplex" | "slack") => Visibility::Members,
             _ => Visibility::Link,
         }
     }
@@ -1192,6 +1247,12 @@ pub struct FragmentStatus {
     #[serde(default, skip_serializing_if = "is_default")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
     pub reach: bool,
+    /// Why its link and public stay shut, if they do (`LinkShut`): the
+    /// reason its visibility refuses them with, which its share sheet
+    /// shows. Left out while they may open it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub link_shut: Option<LinkShut>,
     /// Editors and up see the inbox token.
     pub inbox_token: Option<String>,
     pub urls: Urls,
@@ -1332,6 +1393,26 @@ pub struct ListedFragment {
     #[serde(default, skip_serializing_if = "is_default")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
     pub pinned: bool,
+    /// The signer lets its page use their microphone: their own yes, asked
+    /// in the shell once (docs/api.md, "One ask"; `PUT
+    /// /api/fragments/{name}/microphone`), one for every chat on the
+    /// release's chat template. Left out while false.
+    #[serde(default, skip_serializing_if = "is_default")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
+    pub microphone: bool,
+    /// It runs the release's chat template, its page the platform's code,
+    /// as its face says (its blessed release): `microphone` is then the
+    /// signer's one yes for every such chat. Left out while false.
+    #[serde(default, rename = "chatRelease", skip_serializing_if = "is_default")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
+    pub chat_release: bool,
+    /// Its signer's own and theirs alone (`Sharing::only_you`): the label
+    /// "Only you", which a row they own without it reads as "Shared"
+    /// (FIN-615 PR 18). Derived as the row is read, never kept; left out
+    /// while false, and on a row they don't own.
+    #[serde(default, rename = "onlyYou", skip_serializing_if = "is_default")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
+    pub only_you: bool,
     /// An agent's list `for` someone: whether that someone owns it (beside
     /// the role the agent acts with there), as no name says any more.
     #[serde(default, skip_serializing_if = "is_default")]
@@ -1388,6 +1469,23 @@ pub struct Archived {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SetDock {
     pub dock: bool,
+}
+
+/// `PUT /api/fragments/{name}/microphone`: the signer's own yes (or its
+/// taking back) to a fragment's page using their microphone; on a chat of
+/// the release's chat template, their one yes for every such chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SetMicrophone {
+    pub microphone: bool,
+}
+
+/// Its answer: the fragment, and whether its page is lent the microphone now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Microphone {
+    pub name: String,
+    pub microphone: bool,
 }
 
 /// `PUT /api/fragments/{name}/pinned`: the signer's own choice of whether
@@ -1485,6 +1583,19 @@ pub struct Sharing {
     pub reach: bool,
 }
 
+/// Why a fragment's link and public stay shut (FIN-615 PR 18): the one
+/// reason, decided in its own cell (`FragmentCell::link_shut`), that its
+/// visibility refuses them with, its status says and its share sheet shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub enum LinkShut {
+    /// An agent's own page: its owner's alone (FIN-544).
+    Alone,
+    /// It holds a key or a door, so it is shared by name only (FIN-352).
+    Reach,
+}
+
 impl Sharing {
     /// Whether anyone but its owner and their own agents is in it, or is
     /// invited (a row sent before invites were counted may have some).
@@ -1497,6 +1608,15 @@ impl Sharing {
     /// role, are not beyond).
     pub fn beyond(&self) -> bool {
         self.visibility != Visibility::Members
+    }
+
+    /// Whether it is its owner's alone ("Only you", FIN-615: the label PR
+    /// 18 shows): no link opens it and no one else is in it or invited, so
+    /// no one but its owner and their own agents reads it or changes its
+    /// code. What an app must be to read its owner's other apps as them
+    /// (PR 16b, `job.read`).
+    pub fn only_you(&self) -> bool {
+        !self.beyond() && !self.with_others()
     }
 }
 
@@ -1641,6 +1761,48 @@ pub struct Member {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub door: Option<String>,
+    /// An agent member's lend here (the lend card), to its owner alone:
+    /// what of theirs it may use for someone else's ask. Add-only: absent
+    /// from an older platform.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub lend: Option<Lend>,
+}
+
+/// What an agent's owner lends it for someone else's ask in one place (the
+/// lend card, FIN-720): working there as the one who asked, with no more
+/// than their own role, is always lent; these two are the owner's to
+/// choose. A place keeps each agent member's on its row, set by the
+/// agent's owner; one never set is `Lend::DEFAULT`.
+/// `PUT /api/f/{name}/members/{agent}/lend` sets it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct Lend {
+    /// The owner's credit, for paid tools (an operator's keys).
+    pub spend: bool,
+    /// The owner's accounts and keys: their connections, their own keys,
+    /// their Vault's secrets.
+    pub accounts: bool,
+}
+
+impl Lend {
+    /// A place's lend until its agent's owner sets one: spend on, as
+    /// before; accounts off.
+    pub const DEFAULT: Lend = Lend { spend: true, accounts: false };
+    /// What the owner's own ask lends: everything of theirs.
+    pub const OWNER: Lend = Lend { spend: true, accounts: true };
+    /// What no one's proven ask lends: nothing of the owner's.
+    pub const NONE: Lend = Lend { spend: false, accounts: false };
+
+    /// As a stored row writes it: 0 to 3.
+    pub fn bits(self) -> u8 {
+        u8::from(self.spend) + 2 * u8::from(self.accounts)
+    }
+
+    pub fn from_bits(bits: u8) -> Option<Lend> {
+        (bits <= 3).then_some(Lend { spend: bits & 1 == 1, accounts: bits & 2 == 2 })
+    }
 }
 
 /// `GET /api/f/<name>/members` (viewer).
@@ -1891,16 +2053,10 @@ pub struct Rotated {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PutSecret {
-    /// The value; empty with `fromVault`.
-    #[serde(default)]
     pub value: String,
     /// At least one, at most `SECRET_HOSTS_MAX`, each as a URL names it
     /// (`fragment_core::secrets::secret_host`).
     pub hosts: Vec<String>,
-    /// In place of `value`: a secret of the caller's own Vault (FIN-466),
-    /// moved here: kept here, gone from the Vault. A person's alone.
-    #[serde(default, rename = "fromVault", skip_serializing_if = "Option::is_none")]
-    pub from_vault: Option<String>,
 }
 
 /// A secret as `GET /api/f/<name>/secrets` (editor) shows it: its name and
@@ -2205,11 +2361,16 @@ pub struct ChannelRecord {
     /// The JSON text the cell stored, passed through as it is: the cell
     /// neither parses a body it just wrote nor one it reads back.
     pub body: Box<RawValue>,
-    /// Proof that the agent reading it was asked by its owner (docs/api.md,
-    /// "Who asked: mandates"): on a channel read by an agent member as
-    /// itself, a record its owner wrote (or a door relayed for them)
-    /// carries one, which its calls carry in place of `for`. Absent
-    /// elsewhere.
+    /// Whose ask the platform wrote it for, when it wrote it for someone: a
+    /// schedule's fire, its maker's (FIN-720). Absent on any other record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub asker: Option<String>,
+    /// Proof that its asker asked the agent reading it (docs/api.md, "Who
+    /// asked: mandates"): on a channel read by an agent member as itself,
+    /// a record a person wrote to it (or a door relayed for them, or a
+    /// schedule fired for them) carries one, which its calls carry in
+    /// place of `for`. Absent elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub mandate: Option<String>,
@@ -2240,6 +2401,24 @@ pub struct PutDraft {
     /// At most `limits::RECORD_BODY_MAX_BYTES`.
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub text: Option<String>,
+}
+
+/// `POST /api/f/<name>/channels/<channel>/held`: the post ids (each one a
+/// `PostRecord::id`) the asker wonders whether it posted there, at most
+/// `limits::HELD_IDS_MAX`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PostsHeldAsk {
+    pub ids: Vec<String>,
+}
+
+/// Its answer: those of them the channel holds as the asker's own posts,
+/// in the order asked. It never answers of another poster's.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PostsHeld {
+    pub held: Vec<String>,
 }
 
 /// A post's answer: the record, and whether this id had posted it before.
@@ -2373,6 +2552,13 @@ pub struct TriggerDecl {
     /// "agent"`). None: every record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<IdentityKind>,
+    /// A channel trigger's kinds of record: only a record whose body's
+    /// `kind` is one of these starts a run (a chat's agents' questions:
+    /// `"kinds": ["turn.prompt"]` on `work`), at most
+    /// `limits::TRIGGER_KINDS_MAX`, each `valid_listed_kind`. Empty: every
+    /// record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kinds: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2649,6 +2835,20 @@ pub mod wipe;
 mod tests {
     use super::*;
 
+    /// Goal: "Only you" (FIN-615, PR 16b's `job.read`, PR 18's label) is
+    /// members only with no one else in it or invited. Method: each way
+    /// past it, one at a time.
+    #[test]
+    fn only_you_is_members_only_with_no_one_else_in_or_invited() {
+        let alone = Sharing { visibility: Visibility::Members, members: 3, guests: 0, invites: Some(0), reach: false };
+        assert!(alone.only_you(), "its owner and their own agents alone");
+        assert!(!Sharing { guests: 1, ..alone }.only_you(), "someone else in it");
+        assert!(!Sharing { invites: Some(1), ..alone }.only_you(), "someone invited");
+        assert!(!Sharing { invites: None, ..alone }.only_you(), "a row from before invites were counted");
+        assert!(!Sharing { visibility: Visibility::Link, ..alone }.only_you(), "its link opens it");
+        assert!(!Sharing { visibility: Visibility::Public, ..alone }.only_you(), "public");
+    }
+
     /// Goal: a storage token says whether it writes, add-only. Method: a
     /// host before `?access=read` names no `write` (it minted writers'
     /// alone), a read token says false; `access` is read or left out.
@@ -2839,6 +3039,7 @@ mod tests {
             author: None,
             kind: "said".into(),
             body: RawValue::from_string(stored.into()).unwrap(),
+            asker: None,
             mandate: None,
         };
         let text = serde_json::to_string(&record).unwrap();
@@ -2959,7 +3160,7 @@ mod tests {
         fn value(v: &impl Serialize) -> Value {
             serde_json::to_value(v).unwrap()
         }
-        let listed = FragmentList { fragments: vec![ListedFragment { name: "notes-k3x9".into(), role: Role::Owner, kind: FragmentKind::App, title: None, picture: None, agent_role: None, identity: None, agents: vec![], preview: None, preview_at: None, unread: 0, sharing: None, archived: false, dock: true, pinned: false, owned: false, listed: vec![] }], limits: None };
+        let listed = FragmentList { fragments: vec![ListedFragment { name: "notes-k3x9".into(), role: Role::Owner, kind: FragmentKind::App, title: None, picture: None, agent_role: None, identity: None, agents: vec![], preview: None, preview_at: None, unread: 0, sharing: None, archived: false, dock: true, pinned: false, microphone: false, chat_release: false, only_you: false, owned: false, listed: vec![] }], limits: None };
         assert_eq!(value(&listed), serde_json::json!({ "fragments": [{ "name": "notes-k3x9", "role": "owner", "kind": "app" }] }));
         // the limits a person's client checks its files against, when the platform names them
         let limited = FragmentList { fragments: vec![], limits: Some(UploadLimits { upload_max_bytes: limits::UPLOAD_MAX_BYTES_DEFAULT, files_per_message: limits::FILES_PER_MESSAGE }) };
@@ -2967,7 +3168,7 @@ mod tests {
         assert_eq!(serde_json::from_value::<FragmentList>(value(&limited)).unwrap(), limited);
         let sharing = Sharing { visibility: Visibility::Link, members: 3, guests: 1, invites: Some(2), reach: false };
         let listed = FragmentList {
-            fragments: vec![ListedFragment { name: "todo-k3x9".into(), role: Role::Owner, kind: FragmentKind::Chat, title: Some("Todo".into()), picture: None, agent_role: None, identity: None, agents: vec!["npub1juniper".into()], preview: Some("hi".into()), preview_at: Some(1_760_000_000_000), unread: 3, sharing: Some(sharing), archived: true, dock: true, pinned: false, owned: false, listed: vec![ListedRecord { channel: "work".into(), principal: "npub1juniper".into(), kind: "turn.asked".into(), fields: [("asks".to_string(), "npub1me".to_string())].into(), at: 1_760_000_000_001 }] }],
+            fragments: vec![ListedFragment { name: "todo-k3x9".into(), role: Role::Owner, kind: FragmentKind::Chat, title: Some("Todo".into()), picture: None, agent_role: None, identity: None, agents: vec!["npub1juniper".into()], preview: Some("hi".into()), preview_at: Some(1_760_000_000_000), unread: 3, sharing: Some(sharing), archived: true, dock: true, pinned: false, microphone: false, chat_release: false, only_you: false, owned: false, listed: vec![ListedRecord { channel: "work".into(), principal: "npub1juniper".into(), kind: "turn.asked".into(), fields: [("asks".to_string(), "npub1me".to_string())].into(), at: 1_760_000_000_001 }] }],
             limits: None,
         };
         assert_eq!(
@@ -2996,6 +3197,15 @@ mod tests {
         for refused in [serde_json::json!({}), serde_json::json!({ "pinned": "yes" }), serde_json::json!({ "pinned": null })] {
             assert!(serde_json::from_value::<SetPinned>(refused.clone()).is_err(), "{refused}");
         }
+        // the microphone, as pinned: left out while not lent
+        let lent = ListedFragment { microphone: true, ..read.clone() };
+        assert_eq!(value(&lent), serde_json::json!({ "name": "notes-k3x9", "role": "viewer", "kind": "app", "microphone": true }));
+        let chat = ListedFragment { chat_release: true, ..read.clone() };
+        assert_eq!(value(&chat), serde_json::json!({ "name": "notes-k3x9", "role": "viewer", "kind": "app", "chatRelease": true }));
+        assert!(!serde_json::from_value::<ListedFragment>(value(&read)).unwrap().chat_release);
+        assert!(!serde_json::from_value::<ListedFragment>(value(&read)).unwrap().microphone);
+        assert_eq!(value(&SetMicrophone { microphone: true }), serde_json::json!({ "microphone": true }));
+        assert!(serde_json::from_value::<SetMicrophone>(serde_json::json!({ "microphone": "yes" })).is_err());
         assert_eq!(value(&SetDock { dock: false }), serde_json::json!({ "dock": false }));
         assert_eq!(value(&Docked { name: "notes-k3x9".into(), dock: true }), serde_json::json!({ "name": "notes-k3x9", "dock": true }));
         for refused in [serde_json::json!({}), serde_json::json!({ "dock": "no" }), serde_json::json!({ "dock": null })] {
@@ -3022,7 +3232,7 @@ mod tests {
         }
         assert!(!old.reach && value(&Sharing { reach: false, ..private }).get("reach").is_none());
         // a chat and an agent are made members only; the rest by link
-        assert_eq!([Some("chat"), Some("agent"), Some("sessions"), Some("telegram"), Some("simplex")].map(Visibility::made_from), [Visibility::Members; 5]);
+        assert_eq!([Some("chat"), Some("agent"), Some("sessions"), Some("telegram"), Some("simplex"), Some("slack")].map(Visibility::made_from), [Visibility::Members; 6]);
         assert_eq!([None, Some("todo"), Some("brain"), Some("blank"), Some("skills")].map(Visibility::made_from), [Visibility::Link; 5]);
         // a share is the person's and their agents' (Paul, 2026-10-13): no
         // field says otherwise, and one that tries is refused
@@ -3154,6 +3364,7 @@ mod tests {
             (PrivateWhileReaching, "private_while_reaching"),
             (UnshareFirst, "unshare_first"),
             (TrialSeatOfOne, "trial_seat_of_one"),
+            (PrepaidSeatsTaken, "prepaid_seats_taken"),
         ];
         assert_eq!(all.len(), Reason::ALL.len(), "every reason is named here");
         for (reason, wire) in all {

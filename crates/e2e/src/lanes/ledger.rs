@@ -81,14 +81,21 @@ const BROWSER_MEMOS: [(&str, &[u8]); 4] = [
 const MEMO_SECONDS: (f64, f64) = (1.9, 2.2);
 
 /// Whether `milli` thousandths of a neuron is what the route charges for
-/// `lo..=hi` seconds of audio (fragment_core::transcribe::usage_of).
+/// `lo..=hi` seconds of audio (fragment_core::transcribe::usage_of), on
+/// Workers AI's Whisper at its price (`crate::whisper_slot`).
 fn charged_for(milli: u64, (lo, hi): (f64, f64)) -> bool {
-    let at = |seconds: f64| fragment_core::transcribe::usage_of(&json!({ "transcription_info": { "duration": seconds } }));
+    let at = |seconds: f64| fragment_core::transcribe::usage_of(&whisper(), &json!({ "text": "", "transcription_info": { "duration": seconds } }));
     match (at(lo), at(hi)) {
         (Some(Usage::Neurons { milli: lo }), Some(Usage::Neurons { milli: hi })) => (lo..=hi).contains(&milli),
         _ => false,
     }
 }
+/// The transcription slot the node names, and a deployment the hosted lane
+/// meets: Workers AI's Whisper at its price (`crate::whisper_slot`).
+pub(super) fn whisper() -> fragment_core::transcribe::Slot {
+    fragment_core::transcribe::slot_of(&mut json!({ "transcription": crate::whisper_slot() })).expect("the e2e's slot is a deployment's").expect("named")
+}
+
 /// Its decisions (fragment_core::decide).
 const DECIDE_ROUTE: &str = "/api/models/v1/decide";
 const GLM: &str = "@cf/zai-org/glm-5.3";
@@ -445,6 +452,28 @@ pub fn ledger_lane(s: &mut Suite, api: &Api) -> Result<()> {
         skipped,
         json!({ "cards": super::site::cards(api, &guest_app), "events": super::site::event_kinds(api, &guest, &guest_app), "skipsBefore": skips_before }),
     );
+    // a canceled seat makes no new fragment (`permit::guest`), but an app
+    // made before is written to and shot as before: its card is a write's
+    if s.shoots_cards() {
+        let lapsed = api.person()?;
+        let comped = api.signed(&s.operator, "POST", "/api/admin/seats", Some(&json!({ "email": Api::email_of(&lapsed), "kind": "seat" })))?;
+        let seat = comped.body["seat"]["id"].as_str().unwrap_or("").to_string();
+        anyhow::ensure!(comped.status == 200 && s.eventually(wait, || ledger(api, &lapsed)["seat"] == "active"), "a comped seat: {comped}");
+        let app = s.named(api, &lapsed, "ledger-lapsed")?;
+        let c = s.create(api, &lapsed, &app)?;
+        ship(s, &c, LEDGER_APP, LEDGER_JSON);
+        landed(s, api, &lapsed, &app, wait);
+        let ended = api.signed(&s.operator, "DELETE", &format!("/api/admin/seats/{seat}"), None)?;
+        anyhow::ensure!(ended.status == 200 && s.eventually(wait, || ledger(api, &lapsed)["seat"] == "canceled"), "its comp ended: {ended}");
+        s.commit(&c, &[("notes/lapsed.md", Some(b"a canceled seat deploys"))]);
+        let live = s.deploy(&c);
+        let card = super::site::card_showing(s, api, &lapsed, &app, &live);
+        s.ok(
+            "a canceled seat's app, made before, still gets its deploy's preview card (a write's, not a new fragment's)",
+            card.is_some(),
+            json!({ "ledger": ledger(api, &lapsed), "events": super::site::event_kinds(api, &lapsed, &app) }),
+        );
+    }
 
     // ---- an AI step: gated, then charged after it from the usage it reported
     let name = s.named(api, &owner, "ledger")?;
@@ -1381,7 +1410,7 @@ fn transcription_form(fields: &[(&str, &str)], audio: &[u8]) -> Vec<u8> {
 }
 
 /// A transcription, signed by `keys`: the form's fields and its audio.
-fn transcription_call(api: &Api, keys: &Keys, fields: &[(&str, &str)], audio: &[u8]) -> Result<Reply> {
+pub(super) fn transcription_call(api: &Api, keys: &Keys, fields: &[(&str, &str)], audio: &[u8]) -> Result<Reply> {
     api.call(Call {
         method: "POST",
         url: format!("{}{TRANSCRIBE_ROUTE}", api.base),
@@ -1745,7 +1774,10 @@ fn meters(s: &mut Suite, api: &Api, wait: Duration) -> Result<()> {
 /// (`BROWSER_MEMOS`: WebM/Opus, MP4/AAC fragmented and plain, Ogg/Opus),
 /// which the route sends on as it came, printing what it heard, each
 /// charged at its length (`MEMO_SECONDS`; on the fakes, which decode no
-/// audio, its bytes at 16 kbps). Five paid calls.
+/// audio, its bytes at 16 kbps). Five paid calls. A deployment whose slot
+/// is an OpenAI-compatible API's (preview's, Tinfoil's Whisper) is charged
+/// at that slot's own price (`transcribe::COST`), which the lane does not
+/// know: it checks the charge was made, and prints it.
 pub fn transcribe_lane(s: &mut Suite, api: &Api) -> Result<()> {
     if !s.section("transcribe", &[crate::Need::Models, crate::Need::Levers]) {
         return Ok(());
@@ -1761,14 +1793,17 @@ pub fn transcribe_lane(s: &mut Suite, api: &Api) -> Result<()> {
     let r = transcription_call(api, hand, &[("model", "whisper"), ("response_format", "json")], &memo)?;
     let shape = r.headers.get("x-fragment-answer-shape").and_then(|v| v.to_str().ok()).unwrap_or("(none)").to_string();
     println!("      (transcribed: {} {}; Whisper's answer: {shape})", r.status, r.text.chars().take(200).collect::<String>());
-    let heard = |e: &Value| charged(e).is_some() && usage(e)["kind"] == "neurons" && usage(e)["milli"].as_u64().is_some_and(|m| (1_400..=1_700).contains(&m));
+    // Workers AI's Whisper at its neurons a minute, or an
+    // OpenAI-compatible slot at its own price
+    let own_price = |e: &Value| charged(e).is_some_and(|c| c > 0) && usage(e)["kind"] == "key" && usage(e)["key"] == fragment_core::transcribe::COST;
+    let heard = |e: &Value| own_price(e) || (charged(e).is_some() && usage(e)["kind"] == "neurons" && usage(e)["milli"].as_u64().is_some_and(|m| (1_400..=1_700).contains(&m)));
     s.eventually(Duration::from_secs(60), || !entries(api, &owner_id, "aig:").is_empty());
     let aig = entries(api, &owner_id, "aig:");
     for e in &aig {
         println!("      (its charge: usage {} charge {:?})", usage(e), charged(e));
     }
     s.ok(
-        "the model route transcribes a memo on the deployment's Whisper, answered in OpenAI's shape and charged at the 2 s it heard, in neurons",
+        "the model route transcribes a memo on the deployment's Whisper, answered in OpenAI's shape and charged at the 2 s it heard in neurons, or at its slot's own price",
         r.status == 200 && r.body["text"].is_string() && aig.len() == 1 && aig.iter().all(heard),
         json!({ "status": r.status, "answer": r.text.chars().take(300).collect::<String>(), "shape": shape, "entries": aig }),
     );
@@ -1790,7 +1825,7 @@ pub fn transcribe_lane(s: &mut Suite, api: &Api) -> Result<()> {
             false => MEMO_SECONDS,
         };
         let newest = aig.iter().find(|e| !earlier.contains(e));
-        let charged_its_length = newest.is_some_and(|e| charged(e).is_some() && usage(e)["kind"] == "neurons" && usage(e)["milli"].as_u64().is_some_and(|m| charged_for(m, seconds)));
+        let charged_its_length = newest.is_some_and(|e| own_price(e) || (charged(e).is_some() && usage(e)["kind"] == "neurons" && usage(e)["milli"].as_u64().is_some_and(|m| charged_for(m, seconds))));
         s.ok(
             &format!("a memo in {browser} is heard on the deployment's Whisper, and charged at its length ({:.2} to {:.2} s)", seconds.0, seconds.1),
             r.status == 200 && r.body["text"].is_string() && aig.len() == before + 1 && charged_its_length,
@@ -1810,7 +1845,7 @@ mod tests {
     /// on the fakes, Whisper's 2 s.
     #[test]
     fn a_memo_is_charged_at_its_length() {
-        let milli = |seconds: f64| match fragment_core::transcribe::usage_of(&json!({ "transcription_info": { "duration": seconds } })) {
+        let milli = |seconds: f64| match fragment_core::transcribe::usage_of(&whisper(), &json!({ "text": "", "transcription_info": { "duration": seconds } })) {
             Some(Usage::Neurons { milli }) => milli,
             other => panic!("{seconds} s is {other:?}"),
         };

@@ -16,6 +16,7 @@ tbody tr { cursor: pointer; }
 tbody tr:hover { background: #8881; }
 aside { border: 1px solid #8884; border-radius: .5rem; padding: .75rem; margin: .75rem 0; }
 aside h2 { font-size: 1rem; margin: 0 0 .5rem; }
+aside h3 { font-size: .95rem; margin: 1rem 0 .25rem; }
 dl { display: grid; grid-template-columns: max-content 1fr; gap: .2rem 1rem; }
 dt { opacity: .7; }
 code, .mono { font-family: ui-monospace, monospace; font-size: .9em; }

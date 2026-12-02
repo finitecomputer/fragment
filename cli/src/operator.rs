@@ -25,6 +25,9 @@ const WIPE_CALLS_MAX: u32 = 60;
 /// Calls in a row that may finish no step before the wipe stops, saying
 /// what it waits for: it is run again later, where it stopped.
 const WIPE_STALLED_MAX: u32 = 15;
+// a disk's settle is waited out within the platform's calls (each its
+// whole budget then): those calls in a row outlast it (Codex on #1552)
+const _: () = assert!(WIPE_STALLED_MAX as i64 * fragment_core::wipe::CALL_BUDGET_MS > 2 * fragment_core::computer::fpac::WIPE_SETTLE_MS, "a wipe's stalled calls outlast its disk's settle");
 /// The pause between two calls that finished no step.
 const WIPE_PAUSE: Duration = Duration::from_secs(2);
 
@@ -76,7 +79,9 @@ pub fn wipe(c: &api::Client, person: &str, mut said: impl FnMut(u32, &WipeReport
     let mut last = first;
     // bounded: WIPE_CALLS_MAX calls
     for call in 1..=WIPE_CALLS_MAX {
-        let report: WipeReport = c.call_as(c.post_json_by_id(&path, &ask)?)?;
+        // a call answers within its budget and one unit, which may be slow
+        let within = Duration::from_millis(fragment_core::wipe::CALL_ANSWER_MS as u64);
+        let report: WipeReport = c.call_as(c.post_json_by_id_within(&path, &ask, within)?)?;
         said(call, &report);
         if report.done {
             return Ok((report, call));
