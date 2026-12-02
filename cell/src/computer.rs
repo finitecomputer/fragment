@@ -6248,9 +6248,10 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str)
     let sent = match limited.is_empty() {
         true => fetch.await,
         false => {
-            let (sent, counted) = futures_util::future::join(fetch, call(env, computer, &calls::Called { providers: limited.clone() })).await;
+            let called = calls::Called { providers: limited };
+            let (sent, counted) = futures_util::future::join(fetch, call(env, computer, &called)).await;
             if let Err(e) = counted {
-                console_error!("{}", json!({ "event": "pipe.uncounted", "computer": computer, "providers": limited, "error": e.message }));
+                console_error!("{}", json!({ "event": "pipe.uncounted", "computer": computer, "providers": called.providers, "error": e.message }));
             }
             sent
         }

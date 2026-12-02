@@ -211,7 +211,7 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
             let states = connection_states(env, cfg, workos_user(env, cfg, who), Some(&mut listed)).await?;
             // the person's computer keeps them, for its guest's next read; one
             // not made yet has nothing to tell
-            let told = OwnKeys { connections: Some(states.clone()), accounts: Some(held_of(cfg, &listed)) };
+            let told = OwnKeys { connections: Some(states), accounts: Some(held_of(cfg, &listed)) };
             // their own keys are their Vault's, read once the computer has
             // handed over any it kept (its answer: those it still owes), so
             // one handed meanwhile by another touch is read too (Codex,
@@ -221,6 +221,7 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
                 Err(e) if e.code == ErrorCode::NotFound => vec![],
                 Err(e) => return Err(e),
             };
+            let states = told.connections.unwrap_or_default();
             own.extend(crate::vault::names(env, who, &[]).await?.1);
             let providers = cfg
                 .providers
@@ -562,9 +563,10 @@ async fn revoke_grant(env: &Env, cfg: &Config, api: &str, provider: &str, user: 
 async fn disconnected_told(env: &Env, cfg: &Config, computer: &str, provider: &str, user: Option<String>) -> CellResult<BTreeMap<String, ProviderState>> {
     let mut listed = BTreeMap::new();
     let states = connection_states(env, cfg, std::future::ready(Ok(user)), Some(&mut listed)).await?;
-    match crate::computer::tell(env, computer, &OwnKeys { connections: Some(states.clone()), accounts: Some(held_of(cfg, &listed)) }).await {
-        Ok(_) => Ok(states),
-        Err(e) if e.code == ErrorCode::NotFound => Ok(states),
+    let told = OwnKeys { connections: Some(states), accounts: Some(held_of(cfg, &listed)) };
+    match crate::computer::tell(env, computer, &told).await {
+        Ok(_) => Ok(told.connections.unwrap_or_default()),
+        Err(e) if e.code == ErrorCode::NotFound => Ok(told.connections.unwrap_or_default()),
         Err(e) => {
             console_error!("{}", json!({ "connection-disconnect": provider, "computer-not-told": e.message }));
             Err(CellError::new(e.code, format!("{provider} is disconnected, but your computer could not be told yet: disconnect again ({})", e.message)))
