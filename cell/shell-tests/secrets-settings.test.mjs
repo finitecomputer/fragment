@@ -38,6 +38,10 @@ class Node {
   replaceChildren(...c) {
     this.children = [...c];
   }
+  replaceWith(n) {
+    this.replacedBy = n;
+    this.isConnected = false;
+  }
   setAttribute(k, v) {
     this.attrs[k] = v;
   }
@@ -673,4 +677,27 @@ test("an agent made again since it was granted shows without access, and only tu
   // turning off an agent granted as it is renews nothing
   await walk(card).find((n) => n.dataset?.agent === "ada--k3x9").onclick();
   assert.deepEqual(calls[2].body, { hosts: ["api.github.com"], place: {}, agents: ["bea--k3x9"], held: "rev1" });
+});
+
+test("Settings left open draw Secrets again when an agent is made again under its name, and only then (FIN-678)", () => {
+  const sec = () => ({ ...github(), agents: ["ada--k3x9", "bea--k3x9"], lives: { agents: { "ada--k3x9": "npub-ada", "bea--k3x9": "npub-bea-before" }, apps: {} } });
+  const agents = [{ fragment: "ada--k3x9", identity: "npub-ada" }, { fragment: "bea--k3x9", identity: "npub-bea-before" }];
+  const { secretsSection, secretsChanged } = setup({ secrets: [sec()] }, agents);
+  const page = secretsSection({ secrets: [sec()] });
+  const switchOf = (root, f) => walk(root).find((n) => n.dataset?.agent === f);
+  assert.equal(switchOf(page, "bea--k3x9").getAttribute("aria-pressed"), "true");
+  // the computer read again, no agent changed: nothing drawn again
+  secretsChanged();
+  assert.equal(page.replacedBy, undefined);
+  // bea made again under its name: the computer's view names another identity
+  agents[1] = { fragment: "bea--k3x9", identity: "npub-bea-now" };
+  secretsChanged();
+  const next = page.replacedBy;
+  assert.ok(next, "drawn again in place");
+  assert.equal(switchOf(next, "bea--k3x9").getAttribute("aria-pressed"), "false", "the new bea has no access");
+  assert.equal(walk(next).find((n) => n.dataset?.remade)?.dataset.remade, "bea--k3x9");
+  assert.equal(walk(next).find((n) => n.className === "provider-foot")?.textContent, "1 agent");
+  // once per change
+  secretsChanged();
+  assert.equal(next.replacedBy, undefined);
 });

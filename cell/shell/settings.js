@@ -48,7 +48,7 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
   const { person, setPerson, isGuest, setGuest, setSeat, support, seatIs, switchForm, noSeatSaid } = account;
   const { at, path: SETTINGS, isOpen, enter, entered } = navigation;
   const { hideNotice, noticeCurrent, notice } = notices;
-  const { computerSection, connectionsSection, secretsSection, simplexSection, telegramSection, slackSection, readConnectors } = sections;
+  const { computerSection, connectionsSection, secretsSection, secretsChanged, simplexSection, telegramSection, slackSection, readConnectors } = sections;
   const { getComputer, getAgents, faceControls, agentSettings, addAgentForm, renderAgentFaces, paintHomes } = agents;
   // ---- settings: the person's account, credit, computer and agents ----
   const usd = (micros) => (micros / 1_000_000).toLocaleString(undefined, { style: "currency", currency: "USD" });
@@ -422,6 +422,7 @@ export function createSettings({ api, $, asks, account, navigation, notices, sec
   // is under them moves, as that is a change, while a card's own reads
   // never move anything.
   function agentsChanged() {
+    secretsChanged?.();
     const d = drawnAgents;
     if (!isOpen() || !d?.section.isConnected) return;
     const roster = rosterOf();

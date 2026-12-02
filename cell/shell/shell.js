@@ -2518,7 +2518,7 @@ const settings = createSettings({
     },
     entered: () => { renderHeading(); renderChats(); leaveSidebar(); } },
   notices: { hideNotice, noticeCurrent: (gen) => asks.current(gen), notice },
-  sections: { computerSection, connectionsSection: (...args) => connectionsSection(...args), secretsSection: (...args) => secretsSection(...args), simplexSection, telegramSection, slackSection, readConnectors },
+  sections: { computerSection, connectionsSection: (...args) => connectionsSection(...args), secretsSection: (...args) => secretsSection(...args), secretsChanged: () => secretsChanged(), simplexSection, telegramSection, slackSection, readConnectors },
   agents: { getComputer: () => state.computer, getAgents: () => state.agents, faceControls, agentSettings, addAgentForm, renderAgentFaces, paintHomes },
   releaseInfo: () => ({ mine: release.mine, deployed: DEPLOYED }),
   allFragments: () => state.fragments, own, freeLabel, load, named, openApp, openFiles, openSkills: () => openSkills(), markOffer,
@@ -2539,7 +2539,7 @@ const { connectionsSection } = createConnections({
   asks, isOpen: () => state.page === "Settings", reopenSettings,
 });
 
-const { secretsSection } = createSecrets({
+const { secretsSection, secretsChanged } = createSecrets({
   api, el, section, named, computer: () => state.computer,
   asks, isOpen: () => state.page === "Settings", reopenSettings,
 });

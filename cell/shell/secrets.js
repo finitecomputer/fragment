@@ -103,9 +103,15 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
     return entry;
   }
 
+  // The section as last drawn, the Vault it was drawn from, and the
+  // identities it drew the computer's agents as (`livesOf`)
+  let drawn = null;
+  const livesOf = () => (computer()?.agents ?? []).map((a) => `${a.fragment} ${a.identity}`).join(" ");
+
   function secretsSection(vault) {
     const s = section("Secrets");
     s.id = "settings-secrets";
+    drawn = { section: s, vault, lives: livesOf() };
     lines = el("div", "secret-lines");
     if (!vault) {
       s.append(el("p", "muted", "Your secrets could not be read."), lines);
@@ -576,5 +582,16 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
     return { button, dialog };
   }
 
-  return { secretsSection };
+  // The computer's agents read again while Settings are shown (settings.js
+  // `agentsChanged`): one made again under its name holds another identity,
+  // so the section is drawn again in place, from the Vault as it was read,
+  // and no switch or count shows the old agent's access as the new one's
+  // (FIN-678). A sheet open in it opens again (`openSheet`).
+  function secretsChanged() {
+    const d = drawn;
+    if (!d?.section.isConnected || !isOpen() || livesOf() === d.lives) return;
+    d.section.replaceWith(secretsSection(d.vault));
+  }
+
+  return { secretsSection, secretsChanged };
 }
