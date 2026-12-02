@@ -86,6 +86,14 @@ struct MarkdownTests {
         for text in ["- a | b\n|---|---|", "## a | b\n|---|---|", "> a | b\n|---|---|", "    a | b\n|---|---|"] {
             #expect(!MarkdownBlock.parse(text).contains { if case .table = $0.kind { true } else { false } }, "\(text)")
         }
+        // a heading as this reads one, past six marks; a list's marker is
+        // ASCII digits alone, as the web's is
+        let deep = MarkdownBlock.parse("| a |\n|---|\n| 1 |\n####### Next steps | Retry safely")
+        #expect(deep.map(\.kind).last == .heading && deep.last?.text == "Next steps | Retry safely")
+        guard case .table(let arabic) = MarkdownBlock.parse("\u{661}. Step | Status\n|---|---|").first?.kind else {
+            Issue.record("no table under a non-ASCII digit"); return
+        }
+        #expect(arabic.header == ["\u{661}. Step", "Status"])
     }
     /// A table's links are its cells' as drawn, so Copy Link and Share Link
     /// take the link a tap opens, never a row's pipes and the next cell.

@@ -88,11 +88,12 @@ struct MarkdownTable: Equatable {
     }
 
     /// A line that ends a table's rows (markdown.mjs `interrupts`): a fence,
-    /// a heading, a rule, a quote, or a list's first item.
-    private static let interrupting = try! NSRegularExpression(pattern: #"^ {0,3}(?:`{3,}|~{3,}|#{1,6}(?:[ \t]|$)|([-*_])(?:[ \t]*\1){2,}[ \t]*$|>|(?:[-*+]|1[.)])[ \t]+\S)"#)
+    /// a heading (any run of `#`, as `parse` reads one, past the web's six),
+    /// a rule, a quote, or a list's first item.
+    private static let interrupting = try! NSRegularExpression(pattern: #"^ {0,3}(?:`{3,}|~{3,}|#+(?:[ \t]|$)|([-*_])(?:[ \t]*\1){2,}[ \t]*$|>|(?:[-*+]|1[.)])[ \t]+\S)"#)
     /// The blocks the web reads before a table (markdown.mjs `blocks`), past
-    /// those: indented code, a comment, any list item (`ITEM`).
-    private static let opening = try! NSRegularExpression(pattern: #"^(?: {4}| {0,3}(?:<!--|(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)))"#)
+    /// those: indented code, a comment, any list item (`ITEM`, ASCII digits).
+    private static let opening = try! NSRegularExpression(pattern: #"^(?: {4}| {0,3}(?:<!--|(?:[-*+]|[0-9]{1,9}[.)])(?:[ \t]|$)))"#)
 
     static func interrupts(_ line: String) -> Bool { matches(interrupting, line) }
     private static func matches(_ pattern: NSRegularExpression, _ line: String) -> Bool {
