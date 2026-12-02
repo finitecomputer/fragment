@@ -195,7 +195,7 @@ impl ComputerCell {
         let pass_until = until_ms - AFTER_SNAPSHOT_MS - SNAPSHOT_MIN_MS;
         // bounded: by this pass's time, each turn a poll's wait
         loop {
-            let (_, out) = self.move_exec(&g, &json!(["sh", "-c", moving::status_script(step)])).await;
+            let (exit, out) = self.move_exec(&g, &json!(["sh", "-c", moving::status_script(step)])).await;
             let said = moving::answer(&out, step.done());
             let now = js::now_ms();
             // a wake asked as it moves (not its owner's Restart, whose start
@@ -203,6 +203,18 @@ impl ComputerCell {
             // move gives way, no try spent, and its stop goes on to that
             // start; unless its check is done, its switch at once
             let woken = matches!(self.lifecycle().map(|l| l.phase), Ok(Phase::Sleeping { owes_start: true, restarting: false, .. }));
+            // its status unread (the read cut short or refused: its script
+            // ends 0 whatever it finds): its job may run on, so it is
+            // killed, seen gone, before its stop goes on (Codex on FIN-851)
+            if exit != Some(0) {
+                let killed = self.move_kill(&g, step).await;
+                let why = format!("its {}'s status was not read: {}", step.word(), out.chars().take(200).collect::<String>());
+                match woken {
+                    true => self.move_gives_way(generation, id, &why, now - began),
+                    false => self.move_failed(generation, id, &why),
+                }
+                return if killed { Moved::No } else { Moved::Unkilled };
+            }
             if woken && (matches!(said, Said::Running) || matches!(said, Said::Done(_)) && step == Step::Copy) {
                 let killed = !matches!(said, Said::Running) || self.move_kill(&g, step).await;
                 self.move_gives_way(generation, id, "woken as it moved", now - began);

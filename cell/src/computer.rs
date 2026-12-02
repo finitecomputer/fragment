@@ -4283,7 +4283,7 @@ impl ComputerCell {
                 let argv = js::to_js(&json!(["sh", "-c", DISK_STATUS]));
                 let out = js::from_js(&self.call("exec", &[JsValue::from_f64(generation as f64), argv, JsValue::from_f64(DISK_STATUS_EXEC_MS as f64)]).await?).map_err(CellError::host)?;
                 let status = fpac::Status::read(out["output"].as_str().unwrap_or_default());
-                Ok(json!({ "computer": id, "generation": generation, "unshipped": status.map(|s| s.unshipped_bytes), "misses": status.map(|s| s.misses), "refetches": status.map(|s| s.refetches) }))
+                Ok(json!({ "computer": id, "generation": generation, "unshipped": status.map(|s| s.unshipped_bytes), "misses": status.map(|s| s.misses), "refetches": status.map(|s| s.refetches), "checkpoints": status.and_then(|s| s.checkpoints) }))
             }
             // a head that will not open, its newest, the one it had kept as
             // the head before: asleep only, as a life's last post leaves it

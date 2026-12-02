@@ -214,6 +214,35 @@ fn disk_checks(s: &mut Suite, api: &Api) -> Result<()> {
     let read = talk.said(s, "read disk/crash.txt")?;
     s.ok(DISK_CHECKS[5], wrote == "wrote disk/crash.txt" && killed.status == 200 && came_back && first_line(&read) == "read disk/crash.txt: synced", json!({ "read": read, "killed": killed.body, "view": view()["restored"] }));
 
+    // FIN-933: a file its last clean sleep packed (that life's writes are
+    // the next wake's pack), rewritten, a periodic checkpoint after it
+    // (past `STALE_PACK_FILL_MIB` landed: 128 segments), then a crash: the
+    // wake after reads it as last written, never the pack's older copy
+    let first = talk.said(s, "write disk/packed.txt first")?;
+    let (slept, _) = put_to_sleep(s, api, &owner, &id);
+    let _ = api.signed(&owner, "POST", &format!("/api/computers/{id}/wake"), Some(&json!({})));
+    let woke = awake(s);
+    let second = talk.said(s, "write disk/packed.txt second")?;
+    let mut filled = vec![];
+    for k in 0..STALE_PACK_FILL_MIB / 256 {
+        filled.push(talk.said(s, &format!("fill-data disk/packed-fill-{k}.bin 256"))?);
+    }
+    // its checkpoint taken and everything landed, by its daemon's own count
+    let mut status = Value::Null;
+    let checkpointed = s.eventually(STALE_PACK_SETTLE, || {
+        status = lever(api, &id, "fpac-status").map(|r| r.body).unwrap_or(Value::Null);
+        status["checkpoints"].as_u64().is_some_and(|c| c > 0) && status["unshipped"] == 0
+    });
+    let before = view()["restored"]["generation"].as_u64().unwrap_or(0);
+    let killed = lever(api, &id, "kill")?;
+    let came_back = s.eventually(WAKE + WAKE, || view()["restored"]["generation"].as_u64().is_some_and(|g| g > before) && phase(api, &owner, &id) == "awake");
+    let read = talk.said(s, "read disk/packed.txt")?;
+    s.ok(
+        STALE_PACK_CHECK,
+        first == "wrote disk/packed.txt" && slept && woke && second == "wrote disk/packed.txt" && filled.iter().all(|f| f.starts_with("filled ")) && checkpointed && killed.status == 200 && came_back && first_line(&read) == "read disk/packed.txt: second",
+        json!({ "read": read, "status": status, "killed": killed.body, "view": view()["restored"] }),
+    );
+
     // a head that will not open: one naming a checkpoint never written
     let (slept, _) = put_to_sleep(s, api, &owner, &id);
     let good = row()["head"].clone();
@@ -338,6 +367,16 @@ fn disk_checks(s: &mut Suite, api: &Api) -> Result<()> {
     );
     wiped(s, api, &owner, &id)
 }
+
+/// FIN-933 (FPAC v0.1.3): a crash wake took a pack's older copy of an
+/// extent its last life rewrote, where that extent's map page was not yet
+/// loaded.
+const STALE_PACK_CHECK: &str = "a file its last clean sleep packed, rewritten, a periodic checkpoint after it, then a crash: the wake after reads it as last written, never the pack's older copy (FIN-933)";
+/// What its life writes after the rewrite: past 128 segments of about
+/// 8 MiB, FPAC's periodic checkpoint (`CHECKPOINT_AFTER_SEGMENTS`).
+const STALE_PACK_FILL_MIB: u32 = 1280;
+/// How long its daemon has to take that checkpoint and land everything.
+const STALE_PACK_SETTLE: Duration = Duration::from_secs(300);
 
 const MOVE_CHECKS: [&str; 11] = [
     "a computer with saves (made as one before its deployment put computers on disks) moves onto a disk at a sleep whose save worked: one switch, a disk of 20,000 MiB, its head that life's and clean, came up, its move's state gone, its saves set aside and kept",
