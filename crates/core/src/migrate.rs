@@ -159,6 +159,7 @@ pub const REGISTRY: Class = Class {
         step!("connection_imports", "registry/0015_connection_imports.sql"),
         step!("site_signins_by_fragment", "registry/0016_site_signins_by_fragment.sql"),
         step!("site_lives", "registry/0017_site_lives.sql"),
+        step!("access_asks", "registry/0018_access_asks.sql"),
     ],
     variants: &[],
     kept: &[],
