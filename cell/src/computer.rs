@@ -1899,13 +1899,15 @@ impl ComputerCell {
         // changes with a count that lands after its alarm compared what it
         // tells: their open pages read it again, after the count and its
         // send, off their bound (Codex on #1631)
-        let (retry, env, before) = (self.stored_retry_ms.clone(), self.env.clone(), self.stored_shown().and_then(|s| s.at_ms));
+        let (retry, env, before) = (self.stored_retry_ms.clone(), self.env.clone(), self.stored_shown().map(|s| (s.at_ms, s.owed_from_ms)));
         let owner = self.meta(MetaKey::Owner).ok().flatten();
         worker::wasm_bindgen_futures::spawn_local(async move {
             let bound = Delay::from(std::time::Duration::from_millis(STORED_PASS_MS as u64));
             let error = match futures_util::future::select(Box::pin(task), Box::pin(bound)).await {
                 futures_util::future::Either::Left((Ok(stored), _)) => {
-                    if let (true, Some(owner)) = (stored.at_ms != before, owner) {
+                    // a count that moved, or rows owed now sent (a send
+                    // that failed before: Codex on #1631)
+                    if let (true, Some(owner)) = (Some((stored.at_ms, stored.owed_from_ms)) != before, owner) {
                         if let Err(error) = tell_changed(&env, &owner).await {
                             console_error!("{}", json!({ "told": "owner", "counted": true, "error": error }));
                         }
