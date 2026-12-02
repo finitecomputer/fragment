@@ -161,20 +161,26 @@ Transparent huge pages set to `always` keep agents' computers quick to
 start.
 
 The box builds Fragment, celld and the engine from source, so it needs
-Rust. Install it as sandcastle's `docs/mac.md` step 5 does (in
-github.com/finitecomputer/sandcastle, branch `node`): rustup-init,
-checked against its published SHA-256, then the toolchain that file pins.
-Fragment's code runs in celld as WebAssembly, so add that target and
-`worker-build`, the tool that builds it:
+Rust: rustup-init, checked against its published SHA-256, then the
+pinned toolchain. The `~/.profile` line puts Rust on the path of every
+later shell in the box. Fragment's code runs in celld as WebAssembly, so
+add that target and `worker-build`, the tool that builds it:
 
 ```sh
+curl -fsSLo /tmp/rustup-init https://static.rust-lang.org/rustup/archive/1.29.1/aarch64-unknown-linux-gnu/rustup-init
+echo "15f6e4ce9f583b929c996c91562bad6d4454f3281de858b02cdfdef615fac433  /tmp/rustup-init" | sha256sum -c
+chmod +x /tmp/rustup-init
+/tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.99.0 --target aarch64-unknown-linux-musl
+echo '. "$HOME/.cargo/env"' >> ~/.profile
+. ~/.cargo/env
 rustup target add wasm32-unknown-unknown
 cargo install worker-build --version 0.8.5 --locked
 ```
 
 **Check:** `clang --print-targets | grep wasm32` lists wasm32;
-`rustc -V` prints the toolchain `docs/mac.md` pins; and `cat
-/sys/kernel/mm/transparent_hugepage/enabled` shows `[always]`.
+`rustc -V` prints `rustc 1.99.0`; in a new `limactl shell box`, `cargo
+-V` works; and `cat /sys/kernel/mm/transparent_hugepage/enabled` shows
+`[always]`.
 
 ## Step 4. The sandcastle engine
 
