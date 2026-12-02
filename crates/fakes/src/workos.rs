@@ -469,6 +469,9 @@ fn basic_client(req: &Request, form: &HashMap<String, String>) -> bool {
 /// `ok` and its team. Its id and its secret.
 pub const SLACK_CLIENT: (&str, &str) = ("mock-slack-client", "mock-slack-secret");
 
+/// The stand-in provider's install page (`installing_connection_oauth`).
+pub const INSTALL_PATH: &str = "/test-oauth/install";
+
 /// The suffix the stand-in provider's accounts' own hosts are under: its
 /// token answer names `https://<account>.<this>` (`instance_url`), as
 /// Salesforce's names its org's.
@@ -478,6 +481,16 @@ impl WorkOs {
     pub fn connection_oauth(&self) -> Value {
         let access = json!({ "read": { "scopes": CONNECTION_SCOPES }, "write": { "scopes": CONNECTION_WRITE_SCOPES } });
         json!({ "authorize": format!("{}/test-oauth/authorize", self.url), "exchange": format!("{}/test-oauth/token", self.url), "client_id": "mock-connection-client", "access": access, "revoke": format!("{}/test-oauth/revoke", self.url) })
+    }
+
+    /// The stand-in provider's connection as one whose app an admin
+    /// installs in their account before anyone there connects (monday.com's,
+    /// for an app in no marketplace): its install page beside it
+    /// (`INSTALL_PATH`), which settings links to and no lane opens.
+    pub fn installing_connection_oauth(&self) -> Value {
+        let mut o = self.connection_oauth();
+        o["install"] = format!("{}{INSTALL_PATH}?response_type=install", self.url).into();
+        o
     }
 
     /// The stand-in provider's connection through its client that
