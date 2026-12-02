@@ -851,17 +851,21 @@ struct Args {
     /// CI's preview-only, input-resolved images, by name (image.rs,
     /// `IMAGES`), each at most once; never applied to production.
     preview_images: Vec<(String, String)>,
+    /// `--no-build` (`Shipped::Built`): CI's deploy ships the build its
+    /// e2e ran, as it was made, and builds nothing.
+    no_build: bool,
 }
 
 fn args(rest: &[String]) -> Result<Args> {
-    let usage = || anyhow::anyhow!("usage: cargo xtask deploy --config <file> [--branch <name>] [--pinned-only] [--preview-image <image>=<sha256:…>]… | teardown --config <file> --branch <name>");
-    let (mut config, mut branch, mut pinned_only, mut preview_images) = (None, None, false, Vec::<(String, String)>::new());
+    let usage = || anyhow::anyhow!("usage: cargo xtask deploy --config <file> [--branch <name>] [--pinned-only] [--no-build] [--preview-image <image>=<sha256:…>]… | teardown --config <file> --branch <name>");
+    let (mut config, mut branch, mut pinned_only, mut no_build, mut preview_images) = (None, None, false, false, Vec::<(String, String)>::new());
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--config" => config = Some(PathBuf::from(it.next().ok_or_else(usage)?)),
             "--branch" => branch = Some(it.next().ok_or_else(usage)?.clone()),
             "--pinned-only" => pinned_only = true,
+            "--no-build" => no_build = true,
             "--preview-image" => {
                 let (name, digest) = it.next().ok_or_else(usage)?.split_once('=').ok_or_else(usage)?;
                 anyhow::ensure!(crate::image::by_name(name).is_some(), "--preview-image {name:?}: preview follows {}", crate::image::IMAGES.map(|i| i.name).join(", "));
@@ -872,7 +876,73 @@ fn args(rest: &[String]) -> Result<Args> {
         }
     }
     anyhow::ensure!(preview_images.is_empty() || (branch.as_deref() == Some("preview") && pinned_only), "--preview-image requires --branch preview --pinned-only; production uses its config's pins");
-    Ok(Args { config: config.ok_or_else(usage)?, branch, pinned_only, preview_images })
+    Ok(Args { config: config.ok_or_else(usage)?, branch, pinned_only, preview_images, no_build })
+}
+
+/// The cell a deploy uploads, from `cell/build`: the release's it builds
+/// first, or (`--no-build`) the one built already, of this very commit.
+enum Shipped {
+    Builds,
+    /// CI's: the release's build its e2e ran (ci.yml, `e2e-build`'s
+    /// artifact), shipped as it was made. A build of another commit, or of
+    /// a tree with changes, is refused (built.rs, `release_from`): its
+    /// bytes would deploy under this commit's release.
+    Built { commit: String },
+}
+
+impl Shipped {
+    /// What the deploy of the checkout at `root` ships, built already
+    /// (`--no-build`) and checked before anything is read or made, so
+    /// another commit's build stops it at once.
+    fn of(no_build: bool, root: &Path, build: &Path) -> Result<Shipped> {
+        if !no_build {
+            return Ok(Shipped::Builds);
+        }
+        let commit = crate::build::checkout_commit_at(root).context("--no-build ships a commit's build, and this checkout is none's (its tree has changes, or it is no git checkout): commit them, or deploy without --no-build")?;
+        let shipped = Shipped::Built { commit };
+        let mark = shipped.check(root, build)?;
+        println!(
+            "deploy: ships {} as it was built, from {}, and builds nothing: its {} files, each as {} lists it (SHA-256 {})",
+            build.display(),
+            mark.made_from.as_deref().unwrap_or_default(),
+            mark.files,
+            devstack::built::FILES,
+            mark.files_sha256
+        );
+        Ok(shipped)
+    }
+
+    /// That `build` holds what this deploy uploads: the release's finished
+    /// build, every file as it wrote it; built already, this commit's, and
+    /// the checkout at `root` still that commit and nothing else (one
+    /// switched meanwhile would render another commit's config around it).
+    fn check(&self, root: &Path, build: &Path) -> Result<devstack::built::Mark> {
+        Ok(match self {
+            Shipped::Builds => devstack::built::release(build)?,
+            Shipped::Built { commit } => {
+                let now = crate::build::checkout_commit_at(root);
+                anyhow::ensure!(
+                    now.as_deref() == Some(commit.as_str()),
+                    "deploy: the checkout was {commit}, whose build this deploy ships, and is now {}: it changed under the deploy, which stops here, before the Worker is deployed; deploy again from one commit",
+                    now.as_deref().unwrap_or("none's (its tree has changes)")
+                );
+                devstack::built::release_from(build, commit)?
+            }
+        })
+    }
+
+    /// The release this deploy deploys as: the commit of the build it
+    /// ships, checked again now, never HEAD read anew; or, building, the
+    /// checkout's.
+    fn release(&self, root: &Path, build: &Path) -> Result<Release> {
+        match self {
+            Shipped::Builds => release_at(root),
+            Shipped::Built { commit } => {
+                self.check(root, build)?;
+                release_of(&short_commit(root, commit)?, false)
+            }
+        }
+    }
 }
 
 /// Override, in memory, the preview's pin of image `name` with master's
@@ -1215,14 +1285,24 @@ struct Release {
     deployed_at: u64,
 }
 
-/// This deploy's release, from the tree's commit and the clock.
-fn this_release() -> Result<Release> {
-    let out = Command::new("git").args(["rev-parse", "--short=12", "HEAD"]).current_dir(devstack::repo_root()).output()?;
-    anyhow::ensure!(out.status.success(), "git rev-parse HEAD");
-    let dirty = Command::new("git").args(["status", "--porcelain"]).current_dir(devstack::repo_root()).output()?;
-    let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
+/// The release of the checkout at `root`, from its commit and the clock.
+fn release_at(root: &Path) -> Result<Release> {
+    let sha = short_commit(root, "HEAD")?;
+    let dirty = Command::new("git").args(["status", "--porcelain"]).current_dir(root).output()?;
+    release_of(&sha, !dirty.stdout.is_empty())
+}
+
+/// `rev`'s commit as a release names it: `git rev-parse --short=12`.
+fn short_commit(root: &Path, rev: &str) -> Result<String> {
+    let out = Command::new("git").args(["rev-parse", "--short=12", rev]).current_dir(root).output()?;
+    anyhow::ensure!(out.status.success(), "git rev-parse {rev}");
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// A release of commit `sha` (whether its tree has changes too), now.
+fn release_of(sha: &str, dirty: bool) -> Result<Release> {
     let at_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
-    let id = deploy_id(&sha, !dirty.stdout.is_empty(), at_s);
+    let id = deploy_id(sha, dirty, at_s);
     anyhow::ensure!(fragment_core::release::valid(&id), "the deploy's id {id:?} is a release's (fragment_core::release::valid)");
     anyhow::ensure!(fragment_core::release::deployed(&at_s.to_string()) == Some(at_s), "the deploy's second {at_s} is a deploy time (fragment_core::release::deployed)");
     let cli_version = std::env::var("FRAGMENT_RELEASED_CLI_VERSION").ok().filter(|v| !v.is_empty());
@@ -1317,7 +1397,10 @@ pub fn stripe(rest: &[String]) -> Result<()> {
 }
 
 pub fn deploy(rest: &[String]) -> Result<()> {
-    let Args { config, branch, pinned_only: pinned, preview_images } = args(rest)?;
+    let Args { config, branch, pinned_only: pinned, preview_images, no_build } = args(rest)?;
+    let root = devstack::repo_root();
+    let build = devstack::cell_dir().join("build");
+    let shipped = Shipped::of(no_build, &root, &build)?;
     let mut d = load(&config)?;
     for (name, digest) in &preview_images {
         preview_image(&mut d, name, digest)?;
@@ -1350,8 +1433,11 @@ pub fn deploy(rest: &[String]) -> Result<()> {
         crate::prepare::until_ready(&mut api, &mut crate::prepare::Wall::new(), &pinned, crate::prepare::DEPLOY_LIMIT)
             .context("deploy: refused before anything was built or changed; deploy again once the image is ready")?;
     }
-    crate::build()?;
-    let release = this_release()?;
+    if let Shipped::Builds = shipped {
+        crate::build()?;
+    }
+    // before the config is rendered and anything remote changes
+    let release = shipped.release(&root, &build)?;
     let deploy_id = &release.id;
     let dir = devstack::repo_root().join("target/deploy").join(&n.cell);
     fs::create_dir_all(&dir)?;
@@ -1420,9 +1506,8 @@ pub fn deploy(rest: &[String]) -> Result<()> {
     // the release's build, finished, as wrangler reads it: never one a
     // `cargo xtask dev` rebuilt meanwhile, and none rebuilds it until every
     // try has read it (devstack's built.rs)
-    let build = devstack::cell_dir().join("build");
     let reading = devstack::built::reading(&build)?;
-    devstack::built::release(&build)?;
+    shipped.check(&root, &build)?;
     if !admin_made {
         let bare = dir.join("admin-bare.json");
         fs::write(&bare, serde_json::to_string_pretty(&admin_bare(&admin))?)?;
@@ -1841,8 +1926,8 @@ pub fn hosted_e2e_args(rest: &[String]) -> Result<Vec<String>> {
 /// the deployment's own blob grace and left: R2 refuses to delete a bucket
 /// with objects in it. Irreversible: ask before running it.
 pub fn teardown(rest: &[String]) -> Result<()> {
-    let Args { config, branch, pinned_only, preview_images } = args(rest)?;
-    anyhow::ensure!(!pinned_only, "--pinned-only is a deploy's: a teardown builds nothing");
+    let Args { config, branch, pinned_only, preview_images, no_build } = args(rest)?;
+    anyhow::ensure!(!pinned_only && !no_build, "--pinned-only and --no-build are a deploy's: a teardown builds nothing");
     anyhow::ensure!(preview_images.is_empty(), "--preview-image is a deploy's");
     let d = load(&config)?;
     anyhow::ensure!(branch.is_some(), "teardown removes a branch deployment: name its --branch");
@@ -2032,7 +2117,7 @@ mod tests {
         with_cli.cli_version = Some("0.15.10".into());
         let named = worker_config(&deployment(None, None), &n, "0f0e0d0c", &with_cli, &devstack::repo_root()).unwrap();
         assert_eq!(named["vars"]["FRAGMENT_CLI_VERSION"], "0.15.10");
-        let release = this_release().unwrap();
+        let release = release_at(&devstack::repo_root()).unwrap();
         assert!(fragment_core::release::valid(&release.id) && release.deployed_at > 1_792_615_843, "this tree's, made now");
     }
 
@@ -2962,8 +3047,102 @@ mod tests {
         assert!(deploy_with(&v, "pinned-only-no-computers", &["--pinned-only"]).contains(read_the_token), "no computers, no image");
 
         let path = config_file("pinned-only-teardown", &v);
-        let refused = teardown(&["--config", path.to_str().unwrap(), "--branch", "preview", "--pinned-only"].map(String::from)).err().map(|e| e.to_string()).unwrap_or_default();
-        assert!(refused.contains("--pinned-only is a deploy's"), "{refused}");
+        for flag in ["--pinned-only", "--no-build"] {
+            let refused = teardown(&["--config", path.to_str().unwrap(), "--branch", "preview", flag].map(String::from)).err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(refused.contains("--pinned-only and --no-build are a deploy's"), "{flag}: {refused}");
+        }
+    }
+
+    /// A scratch checkout of one commit, and a build directory beside it
+    /// (outside it, as `cell/build` is ignored), under target/xtask-tests:
+    /// (the checkout, the build, its commit).
+    fn scratch_checkout(name: &str) -> (PathBuf, PathBuf, String) {
+        let base = devstack::repo_root().join("target/xtask-tests").join(name);
+        let _ = fs::remove_dir_all(&base);
+        let (repo, build) = (base.join("repo"), base.join("build"));
+        fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init", "-q"]);
+        fs::write(repo.join("file"), "a").unwrap();
+        git_in(&repo, &["add", "file"]);
+        git_in(&repo, &["commit", "-q", "-m", "A"]);
+        let commit = git_in(&repo, &["rev-parse", "HEAD"]);
+        (repo, build, commit)
+    }
+
+    fn git_in(repo: &Path, args: &[&str]) -> String {
+        let out = Command::new("git").args(["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false"]).args(args).current_dir(repo).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A finished release build in `build`, made from `made_from`.
+    fn mark_build(build: &Path, made_from: Option<&str>) {
+        fs::create_dir_all(build.join("assets")).unwrap();
+        fs::write(build.join(devstack::built::WASM), b"\0asm release").unwrap();
+        fs::write(build.join("assets/shell.3f9a2c1b4d5e.js"), b"shell").unwrap();
+        devstack::built::building(build, devstack::built::RELEASE).unwrap().finish(made_from).unwrap();
+    }
+
+    /// Goal: CI's deploy (`--no-build`) ships the build its e2e ran, and
+    /// only when that build is of the commit it deploys: its release is
+    /// that commit's, and nothing else may run under it. Valid: the
+    /// release's build of this commit, checked as the deploy starts and
+    /// again as wrangler reads it (a replay). Invalid: another commit's
+    /// build (an artifact of another run), and a build of a tree with
+    /// changes. A deploy that builds takes the release's build it made,
+    /// whatever its commit, as before.
+    #[test]
+    fn a_deploy_that_builds_nothing_ships_its_own_commits_build() {
+        let parse = |args: &[&str]| super::args(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>()).unwrap();
+        assert!(parse(&["--config", "preview.jsonc", "--branch", "preview", "--pinned-only", "--no-build"]).no_build);
+        assert!(!parse(&["--config", "preview.jsonc", "--branch", "preview", "--pinned-only"]).no_build);
+        let nowhere = Path::new("/nonexistent");
+        assert!(matches!(Shipped::of(false, nowhere, nowhere).unwrap(), Shipped::Builds), "a deploy that builds checks its build once built");
+
+        let (repo, build, this) = scratch_checkout("no-build");
+        let other = "d".repeat(40);
+        mark_build(&build, Some(&this));
+        let built = Shipped::of(true, &repo, &build).unwrap();
+        assert!(matches!(&built, Shipped::Built { commit } if *commit == this));
+        assert_eq!(built.check(&repo, &build).unwrap(), built.check(&repo, &build).unwrap());
+        mark_build(&build, Some(&other));
+        let refused = format!("{:#}", built.check(&repo, &build).unwrap_err());
+        assert!(refused.contains(&format!("build of {other}, not of {this}")), "{refused}");
+        assert!(Shipped::of(true, &repo, &build).is_err(), "nor does one start");
+        Shipped::Builds.check(&repo, &build).unwrap();
+        mark_build(&build, None);
+        let refused = format!("{:#}", built.check(&repo, &build).unwrap_err());
+        assert!(refused.contains("no commit (its tree had changes)"), "{refused}");
+        fs::remove_dir_all(repo.parent().unwrap()).unwrap();
+    }
+
+    /// Goal: a deploy that builds nothing deploys as the commit whose build
+    /// it checked, never as one HEAD names later (Codex review of #1640: a
+    /// checkout switched while the deploy waits for its images would ship
+    /// A's bytes as release B). Valid: the release is the checked commit's,
+    /// asked again (a replay). Invalid: the checkout moved to another
+    /// commit, or back at it with changes not committed: refused before the
+    /// config is rendered, and as wrangler reads the build. Restart: the
+    /// checkout clean at that commit again deploys as it.
+    #[test]
+    fn a_deploy_that_builds_nothing_deploys_as_the_commit_it_checked() {
+        let (repo, build, a) = scratch_checkout("no-build-release");
+        mark_build(&build, Some(&a));
+        let shipped = Shipped::of(true, &repo, &build).unwrap();
+        assert_eq!(shipped.release(&repo, &build).unwrap().id, a[..12]);
+        assert_eq!(shipped.release(&repo, &build).unwrap().id, a[..12]);
+
+        git_in(&repo, &["commit", "-q", "--allow-empty", "-m", "B"]);
+        let moved = shipped.release(&repo, &build);
+        assert!(moved.is_err(), "A's build deployed as {:?}", moved.map(|r| r.id));
+        assert!(shipped.check(&repo, &build).is_err(), "nor read by wrangler");
+
+        git_in(&repo, &["checkout", "-q", &a]);
+        fs::write(repo.join("file"), "changed").unwrap();
+        assert!(shipped.release(&repo, &build).is_err(), "A with changes is not A");
+        git_in(&repo, &["checkout", "-q", "--", "file"]);
+        assert_eq!(shipped.release(&repo, &build).unwrap().id, a[..12]);
+        fs::remove_dir_all(repo.parent().unwrap()).unwrap();
     }
 
     /// Only a pinned preview deploy may override its images, each named
