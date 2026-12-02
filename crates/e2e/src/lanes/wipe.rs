@@ -158,6 +158,17 @@ pub fn wipe(s: &mut Suite, api: &Api) -> Result<()> {
     let sentinel = format!("wipe-vault-{}", &Keys::generate().pubkey_hex()[..20]);
     let r = api.signed(&paul, "PUT", "/api/vault/linear", Some(&json!({ "value": sentinel, "hosts": ["api.linear.app"], "agents": [agent_name] })))?;
     s.ok("a secret in their vault", r.status == 200, &r);
+    // and an ask of their agent's, waiting on them (FIN-477): kept beside
+    // the Vault's tables (docs/secrets.md, "An agent asks"), which the wipe
+    // deletes too, so their Vault holds nothing after it (below)
+    if scripted {
+        let said = api.signed(&paul, "POST", &format!("/api/f/{chat_name}/channels/chat"), Some(&json!({ "id": "w-ask", "body": { "text": "vault-ask-nowait wiped-ask api.github.com Read the shop's repos" } })))?;
+        let started = || agent_replies(&records(api, &paul, &chat_name, "chat"), &agent_id).into_iter().filter_map(|r| r["body"]["text"].as_str().map(str::to_string)).find(|t| t.starts_with("vault-ask-started "));
+        let asked = said.status == 200 && s.eventually(wake, || started().is_some());
+        let card = api.signed(&paul, "GET", "/api/notices?field=1", None)?;
+        let waits = card.body["notices"].as_array().is_some_and(|l| l.iter().any(|n| n["title"].as_str().is_some_and(|t| t.contains("wiped-ask"))));
+        s.ok("an ask of their agent's waits on them, its card in their notices", asked && waits, format!("{:?} {card}", started()));
+    }
 
     // ---- the dry run: what a wipe deletes, and nothing changes
     let dry = cli_wipe(s, api, &file, &[&email, "--dry-run"]);
@@ -323,7 +334,7 @@ pub fn wipe(s: &mut Suite, api: &Api) -> Result<()> {
     let empty = json!({ "count": 0, "names": [], "more": false });
     let f = &after.body["found"];
     s.ok(
-        "wiped: nothing of theirs is left (the dry run by identity)",
+        "wiped: nothing of theirs is left (the dry run by identity), their Vault's asks too",
         after.status == 200
             && after.body["done"] == true
             && after.body["email"].is_null()
