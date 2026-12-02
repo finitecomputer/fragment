@@ -71,6 +71,9 @@ pub async fn route(mut req: Request, env: &Env) -> CellResult<Response> {
     match (req.method(), rest) {
         (Method::Get, ["health"]) => json_answer(&ask_registry(env, &admin::Health {}).await?),
         (Method::Get, ["glance"]) => json_answer(&crate::glance::glance(env, cfg, url).await?),
+        // the deployment's flags, read-only: a config's change turns one
+        // on or off (fragment_core::flags)
+        (Method::Get, ["flags"]) => json_answer(&admin_flags(cfg)),
         (Method::Post, ["seats"]) => {
             let comp: CompSeat = body(&bytes)?;
             let mut comped = ask_registry(env, &CompSeatCall { by, comp }).await?;
@@ -165,6 +168,13 @@ pub async fn route(mut req: Request, env: &Env) -> CellResult<Response> {
     }
 }
 
+/// Every flag this release knows, and whom its deployment's config turns
+/// it on for.
+fn admin_flags(cfg: &Config) -> fragment_proto::org::AdminFlags {
+    let flags = cfg.flags.every().into_iter().map(|(f, s)| fragment_proto::org::AdminFlag { name: f.name().into(), everyone: s.everyone, people: s.people.into_iter().collect() });
+    fragment_proto::org::AdminFlags { flags: flags.collect() }
+}
+
 /// A person's page for operators: as the list shows them, their ledger,
 /// their computer, and the whole references of the image it runs and of
 /// the one its next start runs (both `null` without a computer).
@@ -180,7 +190,21 @@ async fn person_page(env: &Env, person: &str) -> CellResult<serde_json::Value> {
         Err(e) if e.code == ErrorCode::NotFound => (serde_json::Value::Null, serde_json::Value::Null),
         Err(e) => return Err(e),
     };
-    Ok(serde_json::json!({ "person": row, "ledger": ledger, "computer": computer, "references": references }))
+    // each of their agents' own computers (a computer per agent), named by
+    // its agent, whose npub the computer routes below take in place of
+    // theirs: none for an agent on their computer from before
+    let on_theirs = |a: &str| computer["agents"].as_array().is_some_and(|l| l.iter().any(|x| x["identity"] == a));
+    let agents = ask_registry(env, &crate::registry::calls::AgentsOf { person: person.to_string() }).await?.agents;
+    let mut own = vec![];
+    // bounded: their agents are
+    for agent in agents.into_iter().filter(|a| !on_theirs(a)) {
+        match crate::computer::ask(env, &fragment_core::computer::default_computer_of(&agent), "computer/view", &serde_json::json!({})).await {
+            Ok(v) => own.push(serde_json::json!({ "agent": agent, "computer": for_operators(v) })),
+            Err(e) if e.code == ErrorCode::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(serde_json::json!({ "person": row, "ledger": ledger, "computer": computer, "references": references, "agentComputers": own }))
 }
 
 /// An operator pins a person's computer to another of the deployment's

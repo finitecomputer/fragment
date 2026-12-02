@@ -240,6 +240,12 @@ pub struct Lifecycle {
     /// and asks again, and is heard (Codex on #1552).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     saved_asked_ms: Option<i64>,
+    /// Whether its awake time is metered while always on: the rules' as
+    /// the event being applied took them (`Rules::meter_always_on`), set
+    /// for that event alone and cleared after it, so never stored, and a
+    /// lifecycle read back is the one kept.
+    #[serde(skip)]
+    meter_always_on: bool,
 }
 
 impl Default for Lifecycle {
@@ -309,6 +315,7 @@ impl Lifecycle {
             disk: false,
             export_due_ms: None,
             saved_asked_ms: None,
+            meter_always_on: false,
         }
     }
 
@@ -442,9 +449,12 @@ impl Lifecycle {
     }
 
     /// Awake time `[from, to)`, but what falls in the unsaved window, and
-    /// none while always on.
+    /// none while always on, but where its rules meter that too
+    /// (`Rules::meter_always_on`: its seat's ledger lets off a
+    /// computer-month a month, all its person's computers together, so its
+    /// hours count in that bound, `ledger::SEAT_AWAKE_INCLUDED_MS`).
     fn meter_span(&self, from: i64, to: i64, step: &mut Step) {
-        if from < to && !self.always_on {
+        if from < to && (self.meter_always_on || !self.always_on) {
             let (free_from, free_to) = self.unmetered.unwrap_or((to, to));
             assert!(free_from <= free_to, "a window runs forward");
             if from < free_from.min(to) {
@@ -509,6 +519,7 @@ impl Lifecycle {
     /// Applies `event` at `now_ms`, under the deployment's `rules`.
     pub fn apply_with(&mut self, event: Event, now_ms: i64, rules: &Rules) -> Step {
         assert!(rules.unsaved_max_ms >= 0, "a bound is a span of time");
+        self.meter_always_on = rules.meter_always_on;
         let mut step = Step::default();
         // what was metered, or passed over as silence, as this event came
         let metered_before = self.metered_to_ms;
@@ -1031,6 +1042,7 @@ impl Lifecycle {
             Some(Saving::Stop { since_ms, .. }) => at.min(since_ms + ((now_ms - since_ms) / STOP_LOOK_MS + 1) * STOP_LOOK_MS),
             _ => at,
         });
+        self.meter_always_on = false;
         self.assert_valid();
         step
     }

@@ -309,7 +309,7 @@ mod tests {
     /// meters the same. Method: one computer's alarms, every meter kept.
     #[test]
     fn the_time_kept_for_failed_saves_is_free() {
-        let rules = Rules { unsaved_max_ms: 10 * 60_000 };
+        let rules = Rules { unsaved_max_ms: 10 * 60_000, ..Rules::default() };
         let mut l = Lifecycle::new();
         let g = started(&mut l, T);
         let mut metered: Vec<(i64, i64)> = vec![];
@@ -521,7 +521,7 @@ mod tests {
     /// case's meters, against the times each try began and ended.
     #[test]
     fn the_whole_failing_try_is_free() {
-        let rules = Rules { unsaved_max_ms: 10 * 60_000 };
+        let rules = Rules { unsaved_max_ms: 10 * 60_000, ..Rules::default() };
         let meters = |s: &Step| s.actions.iter().filter_map(|a| if let Action::Meter { from_ms, to_ms } = a { Some((*from_ms, *to_ms)) } else { None }).collect::<Vec<_>>();
         // a computer awake since T + 3 s, its owner's sleep at `slept`: its
         // hold answers, and its save is `seq`

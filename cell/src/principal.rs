@@ -821,7 +821,7 @@ fn listed(r: Listed) -> CellResult<ListedFragment> {
         None => None,
     };
     let face = r.face.as_deref().and_then(|f| crate::json_text::<Face>(f).ok());
-    let (kind, title, picture, agent_role, agents, chat_release) = face.map_or((FragmentKind::App, None, None, None, Vec::new(), false), |f| (f.kind, f.title, f.picture, f.role, f.agents, f.chat_release));
+    let (kind, title, picture, agent_role, agents, chat_release, identity) = face.map_or((FragmentKind::App, None, None, None, Vec::new(), false, None), |f| (f.kind, f.title, f.picture, f.role, f.agents, f.chat_release, f.identity));
     let preview = r.said.as_deref().map(search::preview).filter(|p| !p.is_empty()).map(str::to_string);
     let preview_at = preview.as_ref().and(r.said_at);
     let unread = u32::try_from(r.unread).ok().filter(|n| *n <= limits::LISTED_UNREAD_MAX);
@@ -832,7 +832,8 @@ fn listed(r: Listed) -> CellResult<ListedFragment> {
         None => vec![],
     };
     assert!(listed.len() <= limits::LISTED_POSTERS_MAX, "a row carries what it took, a bounded number");
+    let identity = identity.filter(|i| kind == FragmentKind::Agent && npub::is_identity(i));
     // the label, read off the one test as the row is read (FIN-615 PR 18)
     let only_you = r.role == Role::Owner && sharing.as_ref().is_some_and(Sharing::only_you);
-    Ok(ListedFragment { name: r.name, role: r.role, kind, title, picture, agent_role, agents, preview, preview_at, unread, sharing, archived: r.archived != 0, dock: r.dock != 0, pinned: r.pinned != 0, microphone: r.microphone != 0, chat_release, only_you, owned: false, listed })
+    Ok(ListedFragment { name: r.name, role: r.role, kind, title, picture, agent_role, identity, agents, preview, preview_at, unread, sharing, archived: r.archived != 0, dock: r.dock != 0, pinned: r.pinned != 0, microphone: r.microphone != 0, chat_release, only_you, owned: false, listed })
 }

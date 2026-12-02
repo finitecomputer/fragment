@@ -56,7 +56,7 @@
 
 use std::collections::BTreeMap;
 
-use fragment_proto::ledger::{FragmentSpend, GrantCredit, LedgerStatus, OrgBudget, Plan, SeatState, SetFragmentCap, SetOverdraft, SetPlan, SetSeat, Standing, Why};
+use fragment_proto::ledger::{AwakeIncluded, FragmentSpend, GrantCredit, LedgerStatus, OrgBudget, Plan, SeatState, SetFragmentCap, SetOverdraft, SetPlan, SetSeat, Standing, Why};
 use fragment_proto::ErrorCode;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -80,6 +80,12 @@ pub const DAY_MS: i64 = 24 * HOUR_MS;
 /// (decision 25).
 pub const SEAT_INCLUDED: i64 = 50 * USD;
 pub const SEAT_ALWAYS_ON_INCLUDED: i64 = 100 * USD;
+/// The $200 seat's awake time included each month, pooled across its
+/// person's computers (Paul, 2026-11-20 and 11-23: "up to one full month
+/// of a computer awake"): a 31-day month of today's one size, so one
+/// computer that never sleeps never passes it. Past it, awake time is
+/// charged at the book's price, from credit, with no cap or question.
+pub const SEAT_AWAKE_INCLUDED_MS: i64 = 744 * HOUR_MS;
 /// How far below zero a person's fragments keep taking writes, until an
 /// operator sets another (decision 27).
 pub const OVERDRAFT_DEFAULT: i64 = 2 * USD;
@@ -117,6 +123,7 @@ pub const SWEEP_EVERY_MS: i64 = DAY_MS;
 pub const STATUS_FRAGMENTS: usize = 50;
 
 const _: () = assert!(SEAT_INCLUDED <= SEAT_ALWAYS_ON_INCLUDED, "the larger seat includes more");
+const _: () = assert!(SEAT_AWAKE_INCLUDED_MS == 31 * DAY_MS, "the seat includes the longest month of one computer awake");
 const _: () = assert!(OVERDRAFT_DEFAULT <= OVERDRAFT_MAX && CAP_DEFAULT <= CAP_MAX, "the defaults are within their limits");
 
 /// A UTC month, counted from January 1970 (month 0).
@@ -142,6 +149,13 @@ impl Month {
     pub fn days(self) -> std::ops::Range<i64> {
         let first = |m: Month| crate::session::days_from_civil(1970 + i64::from(m.0 / 12), m.0 % 12 + 1, 1);
         first(self)..first(Month(self.0 + 1))
+    }
+
+    /// Its first moment, in ms since 1970 (`of`'s inverse at a month's start).
+    pub fn start_ms(self) -> i64 {
+        let ms = self.days().start * DAY_MS;
+        assert_eq!(Month::of(ms), self, "a month starts in itself");
+        ms
     }
 
     /// The month `label` (`YYYY-MM`, `label`'s inverse) names.
@@ -776,13 +790,46 @@ pub fn included(plan: Plan, seat: SeatState) -> i64 {
 }
 
 /// What a row of `usage` is charged on a ledger of `plan`, priced with
-/// `book`: its price, and the charge it draws. A $200 seat's awake time is
-/// not metered (decision 25; one computer per person, decision 13). A
-/// ledger's rows and a quote's items (`quote`) are charged by this alone.
-pub fn row_charge(usage: &Usage, book: &PriceBook, plan: Plan) -> Result<(Priced, i64), PriceError> {
+/// `book`, while `awake_left_ms` of the seat's included awake time is left
+/// (`SEAT_AWAKE_INCLUDED_MS`): its price, the charge it draws, and the
+/// awake time it was let off. A $200 seat's awake time is waived up to its
+/// bound, pooled across its person's computers (decision 25), and the rest
+/// of a row past it is charged at the book's price; every other row is
+/// charged its price. A ledger's rows and a quote's items (`quote`) are
+/// charged by this alone.
+pub fn row_charge(usage: &Usage, book: &PriceBook, plan: Plan, awake_left_ms: i64) -> Result<(Priced, i64, i64), PriceError> {
     let priced = book.price(usage)?;
-    let waived = matches!(usage, Usage::Awake { .. }) && plan == Plan::SeatAlwaysOn;
-    Ok((priced, if waived { 0 } else { priced.charge }))
+    let Usage::Awake { instance, ms } = usage else { return Ok((priced, priced.charge, 0)) };
+    if plan != Plan::SeatAlwaysOn {
+        return Ok((priced, priced.charge, 0));
+    }
+    // a row's time is bounded by `Usage::validate`, far inside an i64
+    let left = u64::try_from(awake_left_ms.max(0)).expect("a time left is not negative");
+    let waived = (*ms).min(left);
+    let over = *ms - waived;
+    let charge = match over {
+        0 => 0,
+        over => book.price(&Usage::Awake { instance: instance.clone(), ms: over })?.charge,
+    };
+    assert!(charge <= priced.charge, "the part past the bound costs at most the whole row");
+    Ok((priced, charge, i64::try_from(waived).expect("a row's time fits an i64")))
+}
+
+/// An awake row's time (`ms`, ending at `at_ms`) in the months of a
+/// ledger at `month`: its part in `month`, in the month before it, and the
+/// rest (an older month's, or the next one's: a row's clock may run up to
+/// `CLOCK_SKEW_MS` ahead), which sum to it.
+pub fn awake_parts(at_ms: i64, ms: i64, month: Month) -> [i64; 3] {
+    assert!(ms >= 0, "a row lasts no less than nothing");
+    let start = at_ms - ms;
+    let this = month.start_ms();
+    let before = Month(month.0.saturating_sub(1)).start_ms().min(this);
+    let next = Month(month.0.saturating_add(1)).start_ms().max(this);
+    let within = |from: i64, to: i64| (at_ms.min(to) - start.max(from)).max(0);
+    let (now, last) = (within(this, next), within(before, this));
+    let parts = [now, last, ms - now - last];
+    assert!(parts.iter().all(|p| *p >= 0), "a row's parts are all of it");
+    parts
 }
 
 /// A person's standing, from their plan, seat, balance, and whether the
@@ -823,6 +870,14 @@ struct Money {
     /// This month's included credit as granted, and what is left of it.
     included_granted: i64,
     included_left: i64,
+    /// The seat's awake time let off this month (`SEAT_AWAKE_INCLUDED_MS`),
+    /// all its person's computers together, and the month before's, kept
+    /// for rows of it heard late. A head kept before the bound holds none:
+    /// its month counts from then.
+    #[serde(default)]
+    awake_waived_ms: i64,
+    #[serde(default)]
+    awake_waived_before_ms: i64,
     /// Purchased credit left; below zero while the person owes.
     purchased_left: i64,
     /// Set at the overdraft, cleared above zero.
@@ -849,6 +904,10 @@ impl Money {
         self.totals.expired += self.included_left;
         self.included_left = 0;
         self.included_granted = 0;
+        // the seat's included awake time is each month's own, too: the
+        // month just ended's kept for its late rows, an older one's none
+        self.awake_waived_before_ms = if month.0 == self.month.0 + 1 { self.awake_waived_ms } else { 0 };
+        self.awake_waived_ms = 0;
         self.month = month;
         self.entitle();
         self.latch();
@@ -895,6 +954,8 @@ impl Money {
         assert!(self.included_left >= 0, "included credit is never overspent");
         assert!(self.included_left <= self.included_granted, "included credit never carries past its month");
         assert!(self.included_granted <= SEAT_ALWAYS_ON_INCLUDED, "a month includes at most the largest seat's credit");
+        assert!((0..=SEAT_AWAKE_INCLUDED_MS).contains(&self.awake_waived_ms), "a month lets off at most the seat's included awake time");
+        assert!((0..=SEAT_AWAKE_INCLUDED_MS).contains(&self.awake_waived_before_ms), "so did the month before");
         assert!(self.purchased_left >= 0 || self.included_left == 0, "a debt is paid from included credit as it arrives");
         assert!((0..=OVERDRAFT_MAX).contains(&self.overdraft), "an overdraft is within its limit");
         let balance = self.balance();
@@ -953,9 +1014,34 @@ pub struct Ledger {
     /// own row of the budget (`bind_org`).
     #[serde(skip)]
     org: Option<org::OrgTerms>,
+    /// How a $200 seat's awake time is let off here, never written in the
+    /// head either: the cell binds it as it reads one, from its deployment's
+    /// `computer_per_agent` flag for the payer (`bind_seat_awake`; FIN-940).
+    #[serde(skip)]
+    seat_awake: SeatAwake,
+}
+
+/// How a $200 seat's awake time is let off (decision 25), as the
+/// `computer_per_agent` flag (`fragment_core::flags`) says for its payer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SeatAwake {
+    /// Whole, every hour of it, its rows charged nothing and counted
+    /// nowhere: one computer a person (decision 13), and every ledger's
+    /// way while the flag is off.
+    #[default]
+    Waived,
+    /// Up to `SEAT_AWAKE_INCLUDED_MS` a month, pooled across its person's
+    /// computers (a computer per agent), the rest charged (`charge_for`).
+    Bounded,
 }
 
 impl Ledger {
+    /// How its seat's awake time is let off (`SeatAwake`), as the cell's
+    /// deployment says for this payer: bound as a head is read, never kept.
+    pub fn bind_seat_awake(&mut self, seat_awake: SeatAwake) {
+        self.seat_awake = seat_awake;
+    }
+
     /// A new person's ledger: a guest with no credit.
     pub fn new(now_ms: i64) -> Ledger {
         let money = Money {
@@ -966,11 +1052,13 @@ impl Ledger {
             month: Month::of(now_ms),
             included_granted: 0,
             included_left: 0,
+            awake_waived_ms: 0,
+            awake_waived_before_ms: 0,
             purchased_left: 0,
             read_only: false,
             totals: Totals::default(),
         };
-        let ledger = Ledger { money, org: None };
+        let ledger = Ledger { money, org: None, seat_awake: SeatAwake::default() };
         ledger.assert_valid();
         ledger
     }
@@ -1090,6 +1178,9 @@ impl Ledger {
             standing: money.standing(),
             price_book: book.version,
             fragments,
+            // only where its seat's hours are bounded: whole, there is no
+            // figure to tell (and a quote reads none as all of them)
+            awake: (money.plan == Plan::SeatAlwaysOn && self.seat_awake == SeatAwake::Bounded).then_some(AwakeIncluded { used_ms: money.awake_waived_ms, included_ms: SEAT_AWAKE_INCLUDED_MS }),
         }
     }
 
@@ -1107,9 +1198,37 @@ impl Ledger {
         self.money.roll(Month::of(now_ms));
     }
 
-    /// A usage's price, and its charge here (`row_charge`).
-    fn charge_for(&self, usage: &Usage, book: &PriceBook) -> Result<(Priced, i64), PriceError> {
-        row_charge(usage, book, self.money.plan)
+    /// A usage's price and its charge here (`row_charge`). A $200 seat's
+    /// awake row, its awake time waived whole (`SeatAwake::Waived`), is
+    /// charged nothing and counted nowhere. Bounded, it counts in the bound
+    /// of each month its time falls in: it
+    /// ends at `at_ms` and lasted its `ms`, so a row across a month's start
+    /// is two parts, the earlier counted in the month before (kept for rows
+    /// heard late), and a part in an older month, or in the next (a clock
+    /// ahead), let off whole (counted in none: in the person's favour). So
+    /// one computer is never charged for being awake, whatever its rows
+    /// straddle. Nothing is changed when it is not priced.
+    fn charge_for(&mut self, usage: &Usage, book: &PriceBook, at_ms: i64) -> Result<(Priced, i64), PriceError> {
+        let (Usage::Awake { instance, ms }, Plan::SeatAlwaysOn, SeatAwake::Bounded) = (usage, self.money.plan, self.seat_awake) else {
+            // waived whole: every hour of a seat's left, so none is charged
+            let (priced, charge, _) = row_charge(usage, book, self.money.plan, i64::MAX)?;
+            return Ok((priced, charge));
+        };
+        let priced = book.price(usage)?;
+        let parts = awake_parts(at_ms, i64::try_from(*ms).expect("a row's time is bounded"), self.money.month);
+        // this month's, the month before's, and the rest (an older month's or
+        // the next's): each let off up to what its bound has left
+        let left = [SEAT_AWAKE_INCLUDED_MS - self.money.awake_waived_ms, SEAT_AWAKE_INCLUDED_MS - self.money.awake_waived_before_ms, i64::MAX];
+        let waived: [i64; 3] = std::array::from_fn(|i| parts[i].min(left[i].max(0)));
+        let over: i64 = parts.iter().zip(&waived).map(|(p, w)| p - w).sum();
+        let charge = match over {
+            0 => 0,
+            over => book.price(&Usage::Awake { instance: instance.clone(), ms: u64::try_from(over).expect("over is a part of the row") })?.charge,
+        };
+        assert!(charge <= priced.charge, "a row's part past the bound costs at most the whole row");
+        self.money.awake_waived_ms += waived[0];
+        self.money.awake_waived_before_ms += waived[1];
+        Ok((priced, charge))
     }
 
     /// A charge to the balance, counted in its fragment's month.
@@ -1312,7 +1431,7 @@ impl Ledger {
             // another body under this reference, or a record from before
             Some(_) => return Err(Refused::ConflictingBody),
         }
-        let (priced, charge) = self.charge_for(&row.usage, book)?;
+        let (priced, charge) = self.charge_for(&row.usage, book, row.at_ms)?;
         // a row counts in its own month: a late one from last month does
         // not spend this month's cap
         self.charge(store, charge, row.fragment.as_deref(), Month::of(row.at_ms));

@@ -31,6 +31,7 @@ pub mod ended;
 pub mod egress;
 pub mod export;
 pub mod face;
+pub mod flags;
 pub mod searchable;
 pub mod search_index;
 pub mod facet;

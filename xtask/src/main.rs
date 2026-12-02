@@ -435,6 +435,9 @@ fn dev(args: &[String]) -> Result<()> {
         door_internet: true,
         computer_unsaved_max_ms: None,
         computer_disks: None,
+        // a developer's own (their shell's `FRAGMENT_FLAGS`, the deploy
+        // config's `flags` as JSON); none, every flag off
+        flags: std::env::var("FRAGMENT_FLAGS").ok().filter(|f| !f.trim().is_empty()),
         // with the WorkOS fake (dev's default), its stand-in provider; a real
         // WorkOS environment has no such provider, so then none
         providers: Some(dev_providers(workos_fake.as_ref().map(|f| f.connection_oauth()))),

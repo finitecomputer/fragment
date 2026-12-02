@@ -1460,6 +1460,58 @@ unfinished design, not debt.
   (a Use it of its own in the setup dialog's note, or a lend token a tab
   carries), or every supported browser signs in the frame.
 
+## A computer per agent ships dark: the `computer_per_agent` flag
+
+- **Shortcut:** a computer per agent (#1537) is on only where its
+  deployment's `flags` turn `computer_per_agent` on for a person
+  (FIN-940): preview's config, not production's. Off, `POST
+  /api/computers {agent}` answers the person's own computer, the shell
+  makes no team folder, an always-on computer's awake time is not
+  metered (`Rules::meter_always_on`), a $200 seat's is waived whole
+  (`SeatAwake::Waived`), and their list and notices read their one
+  computer (`computer::theirs`). The rest of #1537 runs either way, as it
+  reads only what a flag on made: every one of a person's computers
+  wiped and exported, an own computer's agent kept to it, and the seat's
+  push choosing between theirs and their first agent's own. An answer
+  between agents on one computer is posted as its asker, as before;
+  across computers, signed by the agent asked.
+- **Why:** Paul, 2026-12-02: a computer per agent lands on master now, on
+  in preview, and reaches production once new computers wake fast there
+  (FPAC step 3): with each agent's computer of its own, a person's agents
+  would otherwise wait on cold starts.
+- **Risk:** two ways of a new agent's computer and of a seat's awake
+  time stay in the code: each check is one `flags.on` at the five places
+  above. A flag turned off after it was on leaves the own computers made
+  meanwhile running, unlisted; the seat's awake time is waived whole from
+  then.
+- **Delete when:** production turns it on for everyone and keeps it a
+  release: the flag, its five checks, `SeatAwake::Waived`,
+  `Rules::meter_always_on` and this entry go, and the deploy configs'
+  `flags` entry with them.
+
+## Computers from before a computer per agent run several agents
+
+- **Shortcut:** since a computer per agent (2026-11-24), Add agent and the
+  first run make each new agent a computer of its own (its id the agent's
+  identity's, `fragment_core::computer::may_run`). A person's computer
+  from before, its id derived from them, runs on as it was: the agents
+  put on it then (at most 16), its saves, its always-on seat. So the
+  platform keeps both shapes: the multi-agent code of the bridge and the
+  boot, an agent's fragment taking either computer at its assign, `POST
+  /api/computers` with no agent making the person's own, and the lists
+  (computers, notices, wipe, export, the glance) walking theirs and their
+  agents' own.
+- **Why:** moving an agent's files off a shared disk is its own work, of
+  its own risk (copy a save, prune it, a way back: the plan's PR 2), and
+  never breaking an existing agent comes first (Paul, 2026-10-21).
+- **Risk:** two agents on one computer from before still share its disk,
+  its restarts and its always-on time; one agent's big build fills
+  another's disk there. Each walk above pays one call more a computer.
+- **Delete when:** every computer from before runs one agent, moved by
+  the operator's move (the plan's PR 2). Then the hard cut: the bridge's
+  and the boot's multi-agent code, the person's own computer's making,
+  and this entry go (decisions 13 and 14 rewritten).
+
 ## A Vault row keeps the move's claim column
 
 - **Shortcut:** the move of a secret out of a Vault (`fromVault`) is gone

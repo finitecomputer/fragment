@@ -372,6 +372,9 @@ fn nodeless(only: Option<Vec<String>>, except: Vec<String>, rung: Rung, shared: 
         ram: None,
         shape: Shape::Plain,
         door_url: None,
+        // the deployment's, as its config has them (`Suite::flag_on`)
+        flags: std::env::var("E2E_FLAGS").ok().filter(|f| !f.trim().is_empty()),
+        node_flags: None,
         secrets: devstack::Secrets::Store,
         containers_removed: false,
         node_computers: false,

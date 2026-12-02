@@ -54,7 +54,11 @@
       <button>Make a code</button></form>
     <table><thead><tr><th>Code</th><th>Name</th><th>Trial</th><th>Used</th><th>Open</th><th>On</th><th></th></tr></thead><tbody id="trial-rows"></tbody></table>
   </section>
-  <section id="health" hidden><dl id="health-facts"></dl><table><thead><tr><th>Queue</th><th>For</th><th>Tries</th><th>Due</th></tr></thead><tbody id="failing-rows"></tbody></table></section>
+  <section id="health" hidden><dl id="health-facts"></dl><table><thead><tr><th>Queue</th><th>For</th><th>Tries</th><th>Due</th></tr></thead><tbody id="failing-rows"></tbody></table>
+    <h2>Flags</h2>
+    <p>Each is turned on or off by the deployment's config, then a deploy.</p>
+    <table><thead><tr><th>Flag</th><th>On for</th></tr></thead><tbody id="flag-rows"></tbody></table>
+  </section>
   <section id="log" hidden>
     <table><thead><tr><th>#</th><th>When</th><th>Operator</th><th>Did</th><th>To</th><th>Detail</th></tr></thead><tbody id="log-rows"></tbody></table>
     <button id="log-more" hidden>More</button>

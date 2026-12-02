@@ -70,6 +70,9 @@ pub(crate) struct Face {
     /// Its agent members, the first added first (`limits::LISTED_AGENTS_MAX`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agents: Vec<String>,
+    /// An agent fragment's agent (its key's npub); none kept before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
     /// It runs the release's chat template: its page is the platform's.
     #[serde(default, rename = "chatRelease", skip_serializing_if = "std::ops::Not::not")]
     pub chat_release: bool,

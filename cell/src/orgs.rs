@@ -92,7 +92,9 @@ async fn seat_itself(env: &Env, cfg: &Config, bytes: &[u8], by: By, method: Meth
                     permit::guest(ledger.plan, ledger.seat)
                 }
             };
-            json_answer(&SeatStatus { mine, guest, offer: cfg.stripe().is_ok().then(fragment_core::stripe::offer) })
+            // the flags on for them (FIN-940), as the platform asks them
+            let flags = cfg.flags.on_for(fragment_core::flags::For::Person(&person)).into_iter().map(|f| f.name().to_string()).collect();
+            json_answer(&SeatStatus { mine, guest, offer: cfg.stripe().is_ok().then(fragment_core::stripe::offer), flags })
         }
         Method::Put => {
             let set: SetSleeps = body(bytes)?;

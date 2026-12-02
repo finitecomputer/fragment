@@ -122,7 +122,7 @@ impl Computer {
             }
             None => {
                 assert!(self.saves.save_failed(g));
-                self.apply_with(Event::SaveFailed { generation: g, seq, why: "no room".into() }, &Rules { unsaved_max_ms: 0 })
+                self.apply_with(Event::SaveFailed { generation: g, seq, why: "no room".into() }, &Rules { unsaved_max_ms: 0, ..Rules::default() })
             }
         };
         assert!(s.actions.contains(&Action::Stop { generation: g, saved: save.is_some() }), "{s:?}");

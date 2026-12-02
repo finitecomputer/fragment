@@ -58,7 +58,10 @@ fn posts_to(w: &World, path: &str) -> usize {
 
 /// Goal: juniper's question is rowan's turn in their chat, like any
 /// message; once that turn is over, juniper (whose own turn, and CLI, are
-/// long gone) is woken at home by an answer on its own `tasks`: a turn of
+/// long gone) is woken at home by an answer on its own `tasks`, posted as
+/// juniper, both on this computer (an asker on another computer takes one
+/// the agent asked signed, once its question vouches for it: the engine's
+/// `a_teammate_on_another_computer_is_answered_on_its_own_tasks`): a turn of
 /// its owner's business, told what rowan said. One run each.
 #[tokio::test]
 async fn an_answer_wakes_its_asker_after_it_has_gone() {
