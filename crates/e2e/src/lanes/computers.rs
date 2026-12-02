@@ -706,8 +706,11 @@ pub(super) fn stored_checks(s: &mut Suite, api: &Api, owner_id: &str, id: &str, 
     let charged = entries(api, owner_id, &prefix);
     s.ok("its alarm sends the rows owed: each once in its owner's ledger, charged as storage", sent && once(&charged, &owed_refs, before), json!({ "owed": owed_refs, "charged": charged }));
     let (at, before) = (state()["atMs"].as_i64().unwrap_or(i64::MAX), charged.len());
-    lever_with(api, id, json!({ "op": "stored", "ms": DAY_MS }))?;
-    let counted = s.eventually(ALARM, || {
+    // a day on again: asked again while its alarm's turn still holds (a
+    // disk's cleaner's pass after the send), which moves nothing, until its
+    // last count is a day earlier
+    let moved = s.eventually(ALARM, || lever_with(api, id, json!({ "op": "stored", "ms": DAY_MS })).is_ok_and(|r| r.body["atMs"].as_i64().is_some_and(|a| a < at)));
+    let counted = moved && s.eventually(ALARM, || {
         let now = state();
         now["atMs"].as_i64().is_some_and(|a| a > at) && now["owed"].is_null()
     });
