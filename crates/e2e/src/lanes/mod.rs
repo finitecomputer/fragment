@@ -40,6 +40,7 @@ mod icons;
 pub mod hermes;
 mod home;
 mod identities;
+mod idor;
 mod isolation;
 pub(crate) mod jobs;
 mod keys;
@@ -95,6 +96,7 @@ const LANES: &[Lane] = &[
     control::lockdown,
     keys::keys,
     members::members,
+    idor::idor,
     identities::identities,
     signin::signin,
     door::door,
@@ -242,7 +244,7 @@ pub const SHARDS: [&[&str]; 5] = [
     ],
     &[
         "ledger", "chat-seed", "ai", "share", "signin", "sync", "slides", "push", "move-big", "connections", "board", "doc", "appfiles", "vault",
-        "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload",
+        "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload", "idor",
     ],
 ];
 

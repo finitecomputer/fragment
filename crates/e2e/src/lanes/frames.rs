@@ -531,6 +531,28 @@ fn over_http(s: &mut Suite, api: &Api, (owner_session, guest_session, stranger_s
         public.status == 200 && public.text.contains("inside open") && public.header("content-security-policy") == format!("frame-ancestors 'self' {platform}"),
         format!("{public} {:?}", public.header("content-security-policy")),
     );
+    // ---- with no Fetch Metadata (a browser from before 2023, a scan)
+    let bare = |path: &str| api.call(Call { method: "GET", url: api.site_url(n.open, path), cookie: Some(String::new()), ..Call::default() });
+    let (embedded, refused) = (bare("")?, bare("__signin?token=0")?);
+    s.ok(
+        "with no Fetch Metadata, a published fragment's own page names no frame-ancestors, so a publisher's page may still embed it, while the platform's own answer on its host (a refused redemption) may be framed by its own pages and the platform's alone",
+        embedded.status == 200
+            && embedded.text.contains("inside open")
+            && !embedded.header("content-security-policy").contains("frame-ancestors")
+            && refused.status >= 400
+            && refused.header("content-security-policy") == format!("frame-ancestors 'self' {platform}"),
+        format!("{embedded} {:?} / {refused} {:?}", embedded.header("content-security-policy"), refused.header("content-security-policy")),
+    );
+    let (files, preview) = (bare("__files")?, bare("__preview.svg")?);
+    let policies = |r: &Reply| r.headers.get_all("content-security-policy").iter().map(|v| v.to_str().unwrap_or("?").to_string()).collect::<Vec<_>>();
+    s.ok(
+        "with no Fetch Metadata, the platform's own answers on a fragment's host (its files view, its preview image) may be framed by its own pages and the platform's alone, each in the one policy it sends",
+        files.status == 200
+            && policies(&files) == [format!("frame-ancestors 'self' {platform}")]
+            && preview.status == 200
+            && policies(&preview) == [format!("sandbox; frame-ancestors 'self' {platform}")],
+        format!("{files} {:?} / {preview} {:?}", policies(&files), policies(&preview)),
+    );
     Ok(())
 }
 
