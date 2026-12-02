@@ -537,6 +537,14 @@ fn dev(args: &[String]) -> Result<()> {
         }
         std::thread::sleep(DEV_WATCH_EVERY);
     };
+    // a SIGTERM or SIGHUP: `on_termination`'s thread killed what dev
+    // started, and ends the process itself once it has cleaned up, with 0
+    if devstack::signals::terminating() {
+        // bounded by that thread, which exits the process
+        loop {
+            std::thread::park();
+        }
+    }
     let what = node.what();
     let log = node.log.clone();
     let ended = match bao_exit {

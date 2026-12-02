@@ -26,6 +26,17 @@ static OUTLIVED: AtomicBool = AtomicBool::new(false);
 /// Whether a Ctrl-C has come since `outlive_interrupt`: set by its handler.
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
+/// Whether `on_termination`'s signal has come: set before it kills what
+/// the process started, so a thread that sees one of them exit knows why.
+static TERMINATING: AtomicBool = AtomicBool::new(false);
+
+/// Whether the process is ending on a termination signal
+/// (`on_termination`): its own thread kills what the process started and
+/// then ends the process, so no other thread need act on those exits.
+pub fn terminating() -> bool {
+    TERMINATING.load(Ordering::SeqCst)
+}
+
 /// `outlive_interrupt`'s SIGINT handler: it only notes the signal (an
 /// atomic store is async-signal-safe).
 extern "C" fn note_interrupt(_: libc::c_int) {
@@ -69,6 +80,7 @@ pub fn on_termination(then: impl FnOnce(i32) + Send + 'static) -> Result<()> {
     std::thread::Builder::new().name("termination".into()).spawn(move || {
         // nothing closes the iterator: this returns on a signal
         let Some(signal) = signals.forever().next() else { return };
+        TERMINATING.store(true, Ordering::SeqCst);
         crate::kill_started();
         ending.store(true, Ordering::SeqCst);
         then(signal);
@@ -292,7 +304,7 @@ mod tests {
     /// outlives it only if it inherited the ignore.
     fn outliving_child(wait: Duration) {
         let interrupt = outlive_interrupt().expect("outlived");
-        on_termination(|signal| println!("work ran for {signal}")).expect("handled");
+        on_termination(|signal| println!("work ran for {signal}; terminating: {}", terminating())).expect("handled");
         let again = outlive_interrupt();
         println!("ready; again: {}", again.map_or_else(|e| e.to_string(), |_| "outlived twice".into()));
         let t0 = Instant::now();
@@ -351,7 +363,7 @@ mod tests {
         signal(&c, libc::SIGTERM);
         let (status, rest) = ended(c, out);
         assert_eq!(status.code(), Some(128 + libc::SIGTERM), "{status:?} {rest}");
-        assert!(rest.contains(&format!("work ran for {}\n", libc::SIGTERM)), "{rest}");
+        assert!(rest.contains(&format!("work ran for {}; terminating: true\n", libc::SIGTERM)), "set before the work runs: {rest}");
     }
 
     /// Goal: a process started ignoring Ctrl-C (a background job) keeps
