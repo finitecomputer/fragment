@@ -311,8 +311,11 @@ fn menu_of(b: &mut Browser, api: &Api, name: &str, agent: &str) -> Result<(Page,
     if listed {
         b.click(&page, &art)?;
     }
+    // pressed once the window has come to rest: while it slides in, the
+    // point aimed at is another of its buttons by the time it is pressed
     let more = "#stack button[aria-label='More']";
-    let windowed = listed && b.until(&page, &format!("!!document.querySelector({more:?})?.checkVisibility()"), WAIT);
+    let settled = "document.getAnimations().every((a) => a.playState !== 'running' || a.effect?.getComputedTiming().iterations === Infinity)";
+    let windowed = listed && b.until(&page, &format!("!!document.querySelector({more:?})?.checkVisibility() && {settled}"), WAIT);
     if windowed {
         b.click(&page, more)?;
     }
