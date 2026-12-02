@@ -369,6 +369,26 @@ fn brought_back(at: &Path, size: u64, crc32: u32) -> bool {
     std::fs::symlink_metadata(at).is_ok_and(|m| m.is_file() && m.len() == size) && std::fs::File::open(at).and_then(same).unwrap_or(false)
 }
 
+/// Whether `path` in storage is an alternate representation (whole file or
+/// `.part-MMMM-of-NNNN` slice) of `base`: a prior interrupted run under
+/// another upload limit may have written it before crashing without a note
+/// (FIN-758).
+fn is_part_of(path: &str, base: &str) -> bool {
+    if path == base {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix(base).and_then(|s| s.strip_prefix(".part-")) else {
+        return false;
+    };
+    let Some((i_str, n_str)) = rest.split_once("-of-") else {
+        return false;
+    };
+    let (Ok(i), Ok(n)) = (i_str.parse::<u64>(), n_str.parse::<u64>()) else {
+        return false;
+    };
+    n >= 2 && (1..=n).contains(&i) && n <= offload::PARTS_MAX && format!("{i:04}") == i_str && format!("{n:04}") == n_str
+}
+
 /// What a part is in git once kept: a blob's pointer, whose blob must be
 /// in the store, or its own bytes.
 enum Kept {
@@ -522,27 +542,48 @@ fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &
             .zip(&r.files)
             .flat_map(|(k, f)| r.parts(f).into_iter().enumerate().map(move |(i, (path, len))| (k, f, i as u64 * part_bytes, path, len)))
             .collect();
+        // Parts left at `main` by an earlier interrupted run under a different
+        // upload limit (e.g. an agent started, a person resumed: FIN-758):
+        // alternate representations of this group's files that no existing or
+        // planned note owns (`taken`), removed alongside committing the new
+        // parts so they never stay orphaned against the fragment's limits.
+        let bases: Vec<String> = r.files.iter().map(|f| format!("{}/{}", r.at, f.stored.as_deref().unwrap_or(&f.path))).collect();
+        let mut stale: Vec<String> = there
+            .keys()
+            .filter(|p| !taken.contains_key(&(into.clone(), (*p).clone())) && bases.iter().any(|b| is_part_of(p, b)))
+            .cloned()
+            .collect();
+        stale.sort();
         let new = parts.iter().filter(|p| !there.contains_key(&p.3)).count();
         if new > files_max {
             bail!(coded(Code::TooLarge, format!("{} is {new} parts, more than a storage fragment holds ({files_max}): it is not kept", g.key)));
         }
         // its bytes once kept: each part's, in place of what its path holds
-        // now (a run cut off wrote some), each path once
-        let replaced: u64 = parts.iter().filter_map(|p| sizes.get(&p.3)).sum();
+        // now (a run cut off wrote some) and any stale parts from another
+        // upload limit it replaces, each path once
+        let replaced: u64 = parts.iter().filter_map(|p| sizes.get(&p.3)).sum::<u64>() + stale.iter().filter_map(|p| sizes.get(p)).sum::<u64>();
         let bytes_after = bytes_held - replaced + parts.iter().map(|p| p.4).sum::<u64>();
-        if there.len() + new > files_max || bytes_after > bytes_max {
+        if there.len() + new > files_max + stale.len() || bytes_after > bytes_max {
             let rest = &groups[n..];
             done.more = Some(More { files: rest.iter().map(|g| g.files.len()).sum(), bytes: rest.iter().flat_map(|g| &g.files).map(|k| k.size).sum() });
             break;
         }
         // its parts, a window at a time: the blobs copied (or uploaded),
-        // the small ones read, then committed
+        // the small ones read, then committed; stale parts from another
+        // upload limit are deleted first so the fragment never exceeds its cap
         let mut kept: Vec<(String, u64, Kept)> = Vec::with_capacity(parts.len());
         // each file's CRC-32 as its parts were kept, in order, to check
         // against the zip's own of the old file before its note
         let mut sums: HashMap<&str, crc32fast::Hasher> = HashMap::new();
         let (mut batch, mut batch_bytes) = (Vec::new(), 0usize);
         let message = format!("home store: {}", g.key);
+        for path in &stale {
+            batch.push(Change::Delete { path: RepoPath::parse(path).expect("existing repo path") });
+            if batch.len() >= BATCH_FILES {
+                head = commit(c, &mut held, &author, head, &message, &batch)?;
+                (batch, batch_bytes) = (Vec::new(), 0);
+            }
+        }
         for window in parts.chunks(WINDOW) {
             let made = part_bytes_of(src, &blobs, &into, window)?;
             for ((file, _, _, path, len), (bytes, k, crc)) in window.iter().zip(made) {
@@ -584,6 +625,12 @@ fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &
                     bail!("{path}'s blob {sha} is not in {into}'s store (http {}); no note was written for {}", found.status, g.key);
                 }
             }
+        }
+        for path in &stale {
+            if there.contains_key(path) {
+                bail!("{path} was not removed from {into} when replacing it; no note was written for {}", g.key);
+            }
+            sizes.remove(path);
         }
         sizes.extend(kept.iter().map(|(path, len, _)| (path.clone(), *len)));
         bytes_held = bytes_after;
@@ -1450,5 +1497,91 @@ mod tests {
         let (at, stored) = alone(&dots).at("home").expect("a place");
         assert!(at.starts_with(&format!("{LONG}/")) && stored.as_ref().is_some_and(|s| s.len() == offload::NAME_MAX && s.starts_with("~git")), "{at} {stored:?}");
         assert!(fits(&at, stored.as_deref().unwrap()) && !fits("home/w", ".git"));
+    }
+
+    /// Goal (FIN-758): if a store run writes a file's parts under one caller's
+    /// upload limit and stops before its note, resuming under another upload
+    /// limit (e.g. an agent starts, a person resumes — or vice versa) removes
+    /// the replaced parts instead of leaving orphans in the storage fragment,
+    /// while never touching a real file owned by a note or another group.
+    #[test]
+    fn resuming_under_another_upload_limit_removes_replaced_parts() {
+        assert!(is_part_of("home/big.mp4", "home/big.mp4"));
+        assert!(is_part_of("home/big.mp4.part-0001-of-0002", "home/big.mp4"));
+        assert!(is_part_of("home/big.mp4.part-0002-of-0002", "home/big.mp4"));
+        assert!(!is_part_of("home/big.mp4.part-0001-of-0001", "home/big.mp4"));
+        assert!(!is_part_of("home/big.mp4.part-0003-of-0002", "home/big.mp4"));
+        assert!(!is_part_of("home/big.mp4.part-1-of-2", "home/big.mp4"));
+        assert!(!is_part_of("home/big.mp4.extra", "home/big.mp4"));
+
+        // Case 1: agent (4 MiB parts -> 2 parts) stops after writing parts but
+        // before its note; person (2 MiB parts -> 3 parts) resumes and removes
+        // the 2 stale parts.
+        let big = bytes(5 * MIB + 3, 11);
+        let files = vec![
+            ("work/videos/big.mp4".into(), big.clone()),
+            ("work/videos/other.txt".into(), b"keep me".to_vec()),
+        ];
+        let s = setup(&files);
+        // First run with 4 MiB upload limit writes 2 parts for big.mp4, then
+        // simulate crash before note by removing the video's note.
+        s.mock.advertise_upload_max(Some(4 * MIB as u64));
+        keep(&s.c, &s.src, vec!["work/videos/big.mp4".into(), "work/videos/other.txt".into()], STORE, &s.notes).unwrap();
+        let paths_first = s.mock.paths(STORE, "main");
+        assert!(paths_first.iter().any(|p| p == "home/work/videos/big.mp4.part-0001-of-0002"), "{paths_first:?}");
+        assert!(paths_first.iter().any(|p| p == "home/work/videos/big.mp4.part-0002-of-0002"), "{paths_first:?}");
+        // Remove the note to simulate crash after commit, before note publish.
+        for (note, _) in notes_under(&s.notes, &|_| false).unwrap() {
+            std::fs::remove_file(note).unwrap();
+        }
+        // Resume with 2 MiB upload limit (3 parts): stale 2-part slices must go.
+        s.mock.advertise_upload_max(Some(2 * MIB as u64));
+        keep(&s.c, &s.src, vec!["work/videos/big.mp4".into(), "work/videos/other.txt".into()], STORE, &s.notes).unwrap();
+        let paths_second = s.mock.paths(STORE, "main");
+        assert!(!paths_second.iter().any(|p| p.ends_with("-of-0002")), "stale 2-part slices removed: {paths_second:?}");
+        for i in 1..=3 {
+            assert!(paths_second.iter().any(|p| p == &format!("home/work/videos/big.mp4.part-{i:04}-of-0003")), "new part {i}: {paths_second:?}");
+        }
+        assert_eq!(kept_by_notes(&s).get("work/videos/big.mp4"), Some(&big));
+
+        // Case 2: crash before note after 3 parts (2 MiB limit), then resume
+        // with 8 MiB limit (single unsplit file): all 3 stale parts removed.
+        for (note, _) in notes_under(&s.notes, &|_| false).unwrap() {
+            std::fs::remove_file(note).unwrap();
+        }
+        s.mock.advertise_upload_max(Some(8 * MIB as u64));
+        keep(&s.c, &s.src, vec!["work/videos/big.mp4".into(), "work/videos/other.txt".into()], STORE, &s.notes).unwrap();
+        let paths_third = s.mock.paths(STORE, "main");
+        assert!(!paths_third.iter().any(|p| p.contains(".part-")), "all stale parts removed: {paths_third:?}");
+        assert!(paths_third.iter().any(|p| p == "home/work/videos/big.mp4"), "single whole file kept: {paths_third:?}");
+        assert_eq!(kept_by_notes(&s).get("work/videos/big.mp4"), Some(&big));
+
+        // Case 3: crash before note after single whole file (8 MiB limit), then
+        // resume with 2 MiB limit (3 parts): stale unsplit file removed.
+        for (note, _) in notes_under(&s.notes, &|_| false).unwrap() {
+            std::fs::remove_file(note).unwrap();
+        }
+        s.mock.advertise_upload_max(Some(2 * MIB as u64));
+        keep(&s.c, &s.src, vec!["work/videos/big.mp4".into(), "work/videos/other.txt".into()], STORE, &s.notes).unwrap();
+        let paths_fourth = s.mock.paths(STORE, "main");
+        assert!(!paths_fourth.iter().any(|p| p == "home/work/videos/big.mp4"), "stale unsplit file removed: {paths_fourth:?}");
+        for i in 1..=3 {
+            assert!(paths_fourth.iter().any(|p| p == &format!("home/work/videos/big.mp4.part-{i:04}-of-0003")), "new part {i}: {paths_fourth:?}");
+        }
+        let (note, _) = notes_under(&s.notes, &|_| false).unwrap().into_iter().next().unwrap();
+        crate::offload::back(&s.c, &note).unwrap();
+        assert_eq!(std::fs::read(s.notes.join("work/videos/big.mp4")).unwrap(), big);
+
+        // Case 4: a real file in the home literally named like another file's
+        // part is owned by `taken` and never deleted as stale.
+        let literal = b"real archive file".to_vec();
+        let tricky = vec![
+            ("work/v/a.bin".into(), bytes(5 * MIB + 1, 13)),
+            ("work/v/a.bin.part-0001-of-0002".into(), literal.clone()),
+        ];
+        let s2 = setup(&tricky);
+        s2.mock.advertise_upload_max(Some(2 * MIB as u64));
+        keep(&s2.c, &s2.src, vec!["work/v/a.bin".into(), "work/v/a.bin.part-0001-of-0002".into()], STORE, &s2.notes).unwrap();
+        assert_eq!(kept_by_notes(&s2).get("work/v/a.bin.part-0001-of-0002"), Some(&literal));
     }
 }
