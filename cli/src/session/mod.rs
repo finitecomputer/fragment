@@ -90,6 +90,14 @@ pub struct Imported {
     pub holds: BTreeMap<String, usize>,
     /// What it did to the archive's search (search.rs).
     pub search: search::Searched,
+    /// Conversations it read that the archive didn't hold, or held as last
+    /// said earlier (its folders of files aside): what was said since the
+    /// archive's copies. None means the source said nothing new since.
+    pub said_since: usize,
+    /// Conversations it read whose copy the archive keeps instead (newer,
+    /// or as new and better, with other bytes): this import's copy, and the
+    /// files only it held, set aside.
+    pub set_aside: usize,
     /// Where the files of the home's chats went (files.rs), read from a
     /// home: each of the chat client's files kept beside the chat that
     /// names it or in the folder, or said and left; counted, so the import
@@ -288,7 +296,7 @@ pub fn run(c: &Client, sub: SessionCmd) -> Result<Imported> {
     }
     let search = search::sync(c, &archive, &spool);
     let refused = std::mem::take(&mut spool.refused);
-    Ok(Imported { archive, made, added: written.added, updated: written.updated, unchanged: written.unchanged, refused, problems, holds, search, files })
+    Ok(Imported { archive, made, added: written.added, updated: written.updated, unchanged: written.unchanged, refused, problems, holds, search, said_since: written.said_since, set_aside: written.set_aside, files })
 }
 
 /// An import read and written: what `run` says of it.
@@ -487,6 +495,8 @@ struct Written {
     added: usize,
     updated: usize,
     unchanged: usize,
+    said_since: usize,
+    set_aside: usize,
     entries: BTreeMap<String, Entry>,
 }
 
@@ -496,7 +506,21 @@ fn write(c: &Client, name: &str, spool: &Spool) -> Result<Written> {
     let author = Author::writer(&c.writer_id());
     let h = held(&storage, &blobs)?;
     let incoming: Vec<(Entry, PathBuf)> = spool.entries.values().map(|e| (e.clone(), spool.path(&e.key))).collect();
-    let mut merge = session::merge(&h.indexed, &h.keys(), found(c, name, &storage, &h)?, incoming).map_err(too_much)?;
+    let unindexed = found(c, name, &storage, &h)?;
+    // against the archive's copies, as the merge reads them: what was said
+    // since them, and what of this import's it keeps its own copy of instead
+    let (mut said_since, mut set_aside) = (0, 0);
+    let stored = h.keys();
+    let prior: BTreeMap<&String, &Entry> = h.indexed.iter().filter(|(k, _)| stored.contains(*k)).chain(unindexed.iter().filter(|e| stored.contains(&e.key)).map(|e| (&e.key, e))).collect();
+    for (e, _) in &incoming {
+        match prior.get(&e.key) {
+            None if e.kind != Kind::Files => said_since += 1,
+            Some(held) if e.kind != Kind::Files && e.said_later(held) => said_since += 1,
+            Some(held) if held.sha256 != e.sha256 && !e.newer(held) => set_aside += 1,
+            _ => {}
+        }
+    }
+    let mut merge = session::merge(&h.indexed, &stored, unindexed, incoming).map_err(too_much)?;
     let (added, updated, unchanged) = (merge.added, merge.updated, merge.unchanged);
     let mut head = h.head.clone();
 
@@ -575,7 +599,7 @@ fn write(c: &Client, name: &str, spool: &Spool) -> Result<Written> {
     if wrote {
         crate::sync::refresh_pins(c, name, crate::codestorage::MAIN);
     }
-    Ok(Written { added, updated, unchanged, entries })
+    Ok(Written { added, updated, unchanged, said_since, set_aside, entries })
 }
 
 /// One commit of `changes` on `head`: on another head when another writer
@@ -604,6 +628,9 @@ pub fn print(r: &Imported) {
     }
     for p in &r.problems {
         println!("  could not read: {p}");
+    }
+    if r.set_aside > 0 {
+        println!("  {} kept as the archive holds them already (a newer copy): this import's copies set aside.", r.set_aside);
     }
     let holds: usize = r.holds.values().sum();
     let noun = |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
@@ -1084,6 +1111,7 @@ MEDIA:/data/workspace/out/report.docx',{t0});
         let (spool, _) = import_home(&dir);
         let w = write(&c, NAME, &spool).unwrap();
         assert_eq!((w.added, w.updated), (1, 2), "the folder added, both chats put right");
+        assert_eq!((w.said_since, w.set_aside), (0, 0), "nothing said since the chats archived before, nothing set aside");
         assert_eq!(media_held(&mock).len(), 5);
         let q3: Session = serde_json::from_slice(&mock.file_at(NAME, "main", &session::session_path("hermes-c1")).unwrap()).unwrap();
         assert_eq!(q3.reader, hermes::READER);
@@ -1091,6 +1119,22 @@ MEDIA:/data/workspace/out/report.docx',{t0});
         let (spool, _) = import_home(&dir);
         let w = write(&c, NAME, &spool).unwrap();
         assert_eq!((w.added, w.updated, w.unchanged), (0, 0, 3), "the same again writes nothing");
+        assert_eq!((w.said_since, w.set_aside), (0, 0));
+
+        // the old agent ran again and said something: said since
+        let db = rusqlite::Connection::open(dir.join("agent/hermes-home/state.db")).unwrap();
+        db.execute_batch("INSERT INTO messages (session_id,role,content,timestamp) VALUES ('c1','user','one more thing',1790090000);").unwrap();
+        drop(db);
+        let (spool, _) = import_home(&dir);
+        let w = write(&c, NAME, &spool).unwrap();
+        assert_eq!((w.said_since, w.updated), (1, 1), "a chat said in since is said since");
+
+        // a copy the archive keeps instead: an older read of what it holds
+        let mut older = hermes::tests::spooled(&spool).into_iter().find(|s| s.id == "c0").unwrap();
+        older.reader = 20;
+        older.messages[0].attachments.clear();
+        let w = write(&c, NAME, &spooled(vec![older])).unwrap();
+        assert_eq!((w.said_since, w.set_aside, w.unchanged), (0, 1, 1), "the archive's copy kept, this one set aside");
     }
 
     /// Goal: a chat the archive refuses (its file past what a conversation

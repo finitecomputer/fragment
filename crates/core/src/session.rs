@@ -532,6 +532,11 @@ impl Entry {
     pub fn newer(&self, held: &Entry) -> bool {
         (self.when(), self.reader, self.media) > (held.when(), held.reader, held.media)
     }
+
+    /// Whether this copy was last said later than `held` was: said in since.
+    pub fn said_later(&self, held: &Entry) -> bool {
+        self.when() > held.when()
+    }
 }
 
 /// A kind's index: its conversations, newest first.
