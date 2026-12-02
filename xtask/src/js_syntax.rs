@@ -230,9 +230,29 @@ pub fn test(node: &Node, cache: &Path, root: &Path, tests: &[&str]) -> Result<()
     assert!(SHELL_TESTS.iter().all(|t| tests.contains(t)), "a walk that misses one of {SHELL_TESTS:?} is broken, not clean");
     // the shell's modules are modules with no `type` to say so (the shell
     // serves them as such): Node parses them as such, and would say so
-    let status = node.command(cache)?.args(["--test", "--disable-warning=MODULE_TYPELESS_PACKAGE_JSON"]).args(tests).current_dir(root).status().context("start node --test")?;
+    let status = node.command(cache)?.args(["--test", "--disable-warning=MODULE_TYPELESS_PACKAGE_JSON"]).args(tests).env(EGRESS_BUDGET_VAR, egress_budget()).current_dir(root).status().context("start node --test")?;
     ensure!(status.success(), "JavaScript tests failed (node --test on Node v{NODE_VERSION}): {status}");
     Ok(())
+}
+
+/// What cell/intercepts.test.mjs reads to check a start registers what
+/// the egress budget counts (`fragment_core::computer::egress`), so its
+/// numbers have that one source.
+const EGRESS_BUDGET_VAR: &str = "FRAGMENT_EGRESS_BUDGET";
+
+fn egress_budget() -> String {
+    use fragment_core::computer::egress::*;
+    serde_json::json!({
+        "interceptsMax": INTERCEPTS_MAX,
+        "schemeCost": SCHEME_COST,
+        "swapSchemes": SWAP_SCHEMES,
+        "startHosts": START_HOSTS,
+        "backupsHosts": BACKUPS_HOSTS,
+        "vaultHostsMax": VAULT_HOSTS_MAX,
+        "runningGainHosts": RUNNING_GAIN_HOSTS,
+        "catalogHostsMax": CATALOG_HOSTS_MAX,
+    })
+    .to_string()
 }
 
 /// One file's `node --check`: `None` when it parses, else Node's report
@@ -329,10 +349,10 @@ mod tests {
         assert_eq!(kind("cell/shell/shell.js"), Some(InputType::Module));
         // the Worker's backups' checks, a SimpleX door's object and its rules, a computer's disk route and its intercepts (each beside
         // the module it tests), the shell's tests, and the board's, brain's
-        // and the SimpleX and Telegram connectors' apps' and their question's
+        // and the SimpleX, Slack and Telegram connectors' apps' and their question's
         // and SimpleX's setup page's, and the slides' build's and presenter's (beside the
         // templates crate: a file under templates/ would ship with its template)
-        assert_eq!(tests(&found), [&["cell/backups.test.mjs", "cell/door-rules.test.mjs", "cell/door.test.mjs", "cell/fpac.test.mjs", "cell/intercepts.test.mjs"], SHELL_TESTS, &["crates/templates/tests/board_app.test.mjs", "crates/templates/tests/brain_app.test.mjs", "crates/templates/tests/door_question.test.mjs", "crates/templates/tests/simplex_connector.test.mjs", "crates/templates/tests/simplex_setup_page.test.mjs", "crates/templates/tests/slides_build.test.mjs", "crates/templates/tests/slides_present.test.mjs", "crates/templates/tests/telegram_connect.test.mjs"]].concat());
+        assert_eq!(tests(&found), [&["cell/backups.test.mjs", "cell/door-rules.test.mjs", "cell/door.test.mjs", "cell/fpac.test.mjs", "cell/intercepts.test.mjs"], SHELL_TESTS, &["crates/templates/tests/board_app.test.mjs", "crates/templates/tests/brain_app.test.mjs", "crates/templates/tests/door_question.test.mjs", "crates/templates/tests/setup_page_copy.test.mjs", "crates/templates/tests/simplex_connector.test.mjs", "crates/templates/tests/simplex_setup_page.test.mjs", "crates/templates/tests/slack_connector.test.mjs", "crates/templates/tests/slides_build.test.mjs", "crates/templates/tests/slides_present.test.mjs", "crates/templates/tests/telegram_connect.test.mjs"]].concat());
         // sorted, each once, so two changes conflict only where they add
         // beside each other (no count to bump)
         assert!(SHELL_TESTS.windows(2).all(|w| w[0] < w[1]), "SHELL_TESTS is sorted, each once");

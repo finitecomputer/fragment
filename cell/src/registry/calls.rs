@@ -437,6 +437,62 @@ impl Call for WipeBilling {
     type Answer = WipeBilled;
 }
 
+/// `POST /wipe/connections`: the `connections` step of a wipe of
+/// `identity` may act (registry/wipe.rs `wipe_connections`): in one turn,
+/// its wipe stands before that step (`wipe_connections::may_end`), every
+/// connection of the catalog fenced for their WorkOS user (refused, 429,
+/// while an import of theirs is under way), and their WorkOS user (none:
+/// they have no connection) with what each account's revokes failed so
+/// far. The step asks it before it lists their accounts at Pipes and
+/// again after, and acts only on a list made between the two.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct WipeConnections {
+    pub identity: String,
+    pub issuer: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct WipeConnectionsFenced {
+    pub subject: Option<String>,
+    pub failures: Vec<WipeRevokeFailures>,
+}
+
+/// What a wipe's earlier calls kept of an account (`wipe_revokes`): its
+/// failed revokes, and how its revoke ended (`wipe_connections::Ended::code`).
+#[derive(Serialize, Deserialize, Clone)]
+pub(crate) struct WipeRevokeFailures {
+    pub provider: String,
+    pub account: String,
+    pub tries: u32,
+    pub first_ms: i64,
+    #[serde(default)]
+    pub ended: i64,
+}
+
+impl Call for WipeConnections {
+    const PATH: &'static str = "/wipe/connections";
+    type Answer = WipeConnectionsFenced;
+}
+
+/// `POST /wipe/revoke-noted`: in this call of a wipe's `connections`
+/// step, an account's revoke failed (`ended` none: counted, the first's
+/// time kept), or ended so (`wipe_connections::Ended::code`, 1 or 2: kept
+/// until its delete), while the wipe stands at that step. Answers what is
+/// kept of it.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct WipeRevokeNoted {
+    pub identity: String,
+    pub provider: String,
+    pub account: String,
+    #[serde(default)]
+    pub ended: Option<i64>,
+}
+
+impl Call for WipeRevokeNoted {
+    const PATH: &'static str = "/wipe/revoke-noted";
+    type Answer = WipeRevokeFailures;
+}
+
 /// `POST /test`: the levers of a fleet with a test secret
 /// (`FRAGMENT_TEST_SECRET`; cell/src/levers.rs).
 #[derive(Serialize, Deserialize)]
@@ -838,7 +894,18 @@ pub(crate) struct LiveSession {
     /// page its answers may show in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub embedder: Option<String>,
+    /// A fragment's session: the name's life as the registry counted it as
+    /// it answered (`site_signin::LIFE_OF`). The router passes it with a
+    /// frame's identity it resolved, and the fragment drops that identity
+    /// once it is not its own life's (`SITE_LIFE_HEADER`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub life: Option<u64>,
 }
+
+/// The name's life a router-resolved identity was answered in (`LiveSession::life`):
+/// a fragment whose own life (`MetaKey::SiteLife`, 0 before the count) is
+/// another treats the request as nobody's. Only the router sets it.
+pub(crate) const SITE_LIFE_HEADER: &str = "x-fragment-site-life";
 
 impl Call for Session {
     const PATH: &'static str = "/session";
@@ -860,6 +927,30 @@ pub(crate) struct EndSession {
 impl Call for EndSession {
     const PATH: &'static str = "/session/end";
     type Answer = ();
+}
+
+/// `POST /session/forget`: a fragment's name begins a life (its create,
+/// before the life is written: `ended` none) or ended one (its delete,
+/// naming the life it counted). The registry forgets every site and frame
+/// session, unspent redemption and remembered yes the name keys
+/// (`fragment_core::site_signin`): a create always, counting the name's
+/// next life in the same turn; a delete only while its life is still the
+/// name's, so a life made since keeps its own. Answers the name's life.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ForgetSite {
+    pub fragment: String,
+    pub ended: Option<u64>,
+}
+
+/// The name's life as the registry counts it (`site_signin::LIFE_OF`).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SiteLife {
+    pub life: u64,
+}
+
+impl Call for ForgetSite {
+    const PATH: &'static str = "/session/forget";
+    type Answer = SiteLife;
 }
 
 /// `POST /logout`: the platform session ends, and every site session made
@@ -919,6 +1010,16 @@ pub(crate) struct Mint {
     /// person is asked to accept it rather than signed in as a stranger.
     #[serde(default)]
     pub invite_first: bool,
+    /// A member's mint (`Consent::Member`): the name's life (`Minted::life`,
+    /// or an invite's answer) read before the fragment was asked whether it
+    /// knows them. It mints only while that is still the name's life
+    /// (`site_signin::still_its_life`). A yes on the platform's page
+    /// (`Consent::Given`) names the life the page asked about, and holds
+    /// only while it is still the name's; the app's yes, which shows the
+    /// person no page of ours, names none (docs/technical-debt-ledger.md).
+    /// Any other mint names none.
+    #[serde(default)]
+    pub life: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -935,6 +1036,10 @@ pub(crate) struct Minted {
     /// that route passes it (registry/invites.rs `waiting_on`).
     #[serde(default)]
     pub invite: Option<serde_json::Value>,
+    /// The name's life as the mint read it, before anything else: what a
+    /// member's mint after it names (`Mint::life`). No default: an answer
+    /// without it is no answer (0 is a life, one no create counted).
+    pub life: u64,
 }
 
 impl Call for Mint {

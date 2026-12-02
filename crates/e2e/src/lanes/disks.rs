@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use serde_json::{json, Value};
 
-use super::computers::{agent_replies, lever, lever_with, members_only, phase, put_to_sleep, told, AGENT_JSON, CHAT_JSON};
+use super::computers::{agent_replies, lever, lever_with, members_only, phase, put_to_sleep, stored_checks, told, AGENT_JSON, CHAT_JSON};
 use crate::api::Api;
 use crate::{Need, Suite};
 
@@ -139,6 +139,8 @@ fn disk_checks(s: &mut Suite, api: &Api) -> Result<()> {
     } else {
         s.skip(DISK_CHECKS[9], "it reads the node's logs, which a hosted run has none of; core's a_disks_sleep_reads_one_df_and_walks_nothing pins the command");
     }
+    // what its disk keeps in the bucket, counted a day on (it has no saves)
+    stored_checks(s, api, &api.identity(&owner)?, &id, true)?;
 
     let _ = api.signed(&owner, "POST", &format!("/api/computers/{id}/wake"), Some(&json!({})));
     let woke = awake(s);
@@ -292,8 +294,84 @@ fn disk_checks(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "atStop": at_stop, "armed": armed.body, "slept": slept, "tookMs": took_ms, "head": after["head"], "read": read, "sleepLine": last_sleep, "sleptAgain": slept_again }),
     );
 
-    // FPAC v0.1.1: a life fills two files in its work, the second's map
-    // pages past the region the lane's other writes reuse. Those pages are
+    // a sleep whose storage refuses the map pages its final checkpoint
+    // loads, on a disk of its own (`pages_refused`)
+    pages_refused(s, api)?;
+    wiped(s, api, &owner, &id)
+}
+
+/// How many times `pages_refused` runs: once, or `FRAGMENT_E2E_PAGES_RUNS`
+/// (at most `PAGES_RUNS_MAX`), its proof that the check holds run after run
+/// (FIN-934: ten in a row).
+const PAGES_RUNS_MAX: usize = 20;
+/// Fresh disks one run tries, at most, for a sleep whose final checkpoint
+/// loads the deleted file's pages (`pages_refused`).
+const PAGES_TRIES: usize = 3;
+
+/// A sleep whose storage refuses only the map pages its final checkpoint
+/// loads (DISK_CHECKS[15]). Its premise, that the life deleting a file never
+/// loaded that file's map pages, is ext4's to keep or not: a punch at a
+/// file's unaligned end, or a block of its metadata, loads a page in that
+/// life, and then its sleep loads none, ending in seconds and testing
+/// nothing (FIN-934: one run in five on the lane's shared disk, one in ten
+/// on a disk of its own). So each run asserts its premise: on a fresh disk
+/// each try, up to `PAGES_TRIES`, until a stop holds the refusal; every
+/// try's sleep, held or not, is clean, and its write read back.
+fn pages_refused(s: &mut Suite, api: &Api) -> Result<()> {
+    let runs = std::env::var("FRAGMENT_E2E_PAGES_RUNS").ok().and_then(|n| n.parse::<usize>().ok()).filter(|n| (1..=PAGES_RUNS_MAX).contains(n)).unwrap_or(1);
+    let (mut failed, mut last) = (vec![], Value::Null);
+    for n in 1..=runs {
+        let mut tries = vec![];
+        let held = loop {
+            let (sound, facts) = pages_refused_once(s, api)?;
+            // held: its life's final checkpoint asked for map pages its
+            // storage refused (the route's lines: the refusal is armed at
+            // its stop alone), and its sleep was still sound, its head clean,
+            // so those loads were answered once the refusal ended. Not its
+            // sleep's time, whose drain comes before the refusal, nor its
+            // stop's, whose refusal is armed a moment before its signal
+            // (Codex on FIN-934). Hosted, with no lines to read, its whole
+            // sleep's time.
+            let held = sound
+                && if s.hosted() {
+                    facts["tookMs"].as_u64().is_some_and(|ms| ms >= PAGES_REFUSE_MS)
+                } else {
+                    facts["refused"].as_u64().is_some_and(|n| n > 0)
+                };
+            tries.push(facts);
+            // an unsound sleep fails at once; one whose stop loaded no page
+            // tries a fresh disk
+            if held || !sound || tries.len() == PAGES_TRIES {
+                break held;
+            }
+        };
+        let held_by = tries.last().map(|t| format!("{} page gets refused, its stop {} ms", t["refused"], t["sleepLine"]["stopMs"])).unwrap_or_default();
+        println!("      (refused pages, run {n} of {runs}: {} after {} {}; {held_by})", if held { "held" } else { "FAILED" }, tries.len(), if tries.len() == 1 { "try" } else { "tries" });
+        last = json!({ "tries": tries });
+        if !held {
+            failed.push(last.clone());
+        }
+    }
+    s.ok(DISK_CHECKS[15], failed.is_empty(), json!({ "runs": runs, "failed": failed, "last": last }));
+    Ok(())
+}
+
+/// One try of `pages_refused`, on a new person's computer: whether its
+/// sleep was sound (clean, its head clean, its write read back), and what it
+/// saw (`tookMs`: whether its stop held the refusal).
+fn pages_refused_once(s: &mut Suite, api: &Api) -> Result<(bool, Value)> {
+    let local = !s.hosted();
+    let owner = api.person()?;
+    let r = api.signed(&owner, "POST", "/api/computers", Some(&json!({})))?;
+    let id = r.body["computer"].as_str().unwrap_or("").to_string();
+    anyhow::ensure!(r.status == 200 && id.starts_with("computer:"), "a computer: {r}");
+    let (agent_name, chat, identity) = agent_in_chat(s, api, &owner, &id, &[])?;
+    let _ = s.eventually(WAKE, || phase(api, &owner, &id) == "awake");
+    let row = || lever(api, &id, "fpac").map(|r| r.body).unwrap_or(Value::Null);
+    let view = || api.signed(&owner, "GET", &format!("/api/computers/{id}"), None).map(|r| r.body).unwrap_or(Value::Null);
+    let lines = |s: &Suite| lines_of(s, &id);
+    let talk = Talk { api, owner: &owner, chat: &chat, agent: &agent_name, identity: &identity, n: std::cell::Cell::new(0), bound: WAKE };
+    // FPAC v0.1.1: a life fills two files in its work. Those pages are
     // its boot's (written in its first minute), which the next open loads,
     // so a life between writes a little else, its checkpoint naming its
     // own boot's pages alone. The one after deletes the second file from
@@ -327,17 +405,15 @@ fn disk_checks(s: &mut Suite, api: &Api) -> Result<()> {
     let clean = head_of(&after["head"]).is_some_and(|(e, c)| e == life && c);
     let read = talk.said(s, "read disk/pages.txt")?;
     let last_sleep = lines(s).1.into_iter().rev().find(|l| l["sleep"]["generation"] == life).map(|l| l["sleep"].clone());
+    let refused = if local { pages_refused_of(s, &id, life) } else { 0 };
     let (slept_again, _) = put_to_sleep(s, api, &owner, &id);
-    s.ok(
-        DISK_CHECKS[15],
-        filled.iter().all(|f| f.starts_with("filled")) && filled_slept && between == "wrote disk/between.txt" && between_slept && wrote == "wrote disk/pages.txt" && deleted == 200 && armed.status == 200 && armed.body["pages"] == true && slept && took_ms >= PAGES_REFUSE_MS && clean && first_line(&read) == "read disk/pages.txt: asked again" && (!local || last_sleep.as_ref().is_some_and(|l| l["clean"] == true && l["exited"] == true)) && slept_again,
-        json!({ "filled": filled, "deleted": deleted, "armed": armed.body, "slept": slept, "tookMs": took_ms, "head": after["head"], "read": read, "sleepLine": last_sleep, "sleptAgain": slept_again }),
-    );
-    wiped(s, api, &owner, &id)
+    let ok = filled.iter().all(|f| f.starts_with("filled")) && filled_slept && between == "wrote disk/between.txt" && between_slept && wrote == "wrote disk/pages.txt" && deleted == 200 && armed.status == 200 && armed.body["pages"] == true && slept && clean && first_line(&read) == "read disk/pages.txt: asked again" && (!local || last_sleep.as_ref().is_some_and(|l| l["clean"] == true && l["exited"] == true)) && slept_again;
+    Ok((ok, json!({ "computer": id, "refused": refused, "filled": filled, "deleted": deleted, "armed": armed.body, "slept": slept, "tookMs": took_ms, "head": after["head"], "read": read, "sleepLine": last_sleep, "sleptAgain": slept_again })))
 }
 
-/// The 256 MiB files a life fills; a later life deletes the last, whose
-/// map pages (256 MiB of the volume each) lie past the lane's other writes.
+/// The 256 MiB files a life fills on `pages_refused`'s own disk; a later
+/// life deletes the last, whose map pages (256 MiB of the volume each) no
+/// other check's writes share.
 /// Its punches are a few dozen segments, far under the count after which
 /// a periodic checkpoint would load its pages before the stop (FPAC's
 /// `CHECKPOINT_AFTER_SEGMENTS`; a GiB's punches reached it).
@@ -954,6 +1030,19 @@ fn head_of(v: &Value) -> Option<(u64, bool)> {
 
 /// Its start lines' `start`s and its sleep lines, as the node logs them
 /// (docs/computers.md, "The start line" and "The sleep line").
+/// The map pages' gets its disk's route refused life `epoch` of computer
+/// `id` under the lever's outage (cell/fpac.mjs's `fpacRefused` lines): how
+/// many. A later life's refused open is not that life's.
+fn pages_refused_of(s: &Suite, id: &str, epoch: u64) -> usize {
+    let logs = super::vault::logs(s);
+    let marker = r#"{"fpacRefused":"#;
+    logs.lines()
+        .filter_map(|l| l.find(marker).map(|at| &l[at..]))
+        .filter_map(|l| serde_json::Deserializer::from_str(l).into_iter::<Value>().next().and_then(Result::ok))
+        .filter(|v| v["fpacRefused"]["computer"] == id && v["fpacRefused"]["epoch"] == epoch && v["fpacRefused"]["page"] == true)
+        .count()
+}
+
 fn lines_of(s: &Suite, id: &str) -> (Vec<Value>, Vec<Value>) {
     let logs = super::vault::logs(s);
     let of = |marker: &str| -> Vec<Value> {

@@ -318,6 +318,12 @@ with its actions' routes (Restart, OK `…/notices/seen`, Later
 `…/notices/later`, Get help), and the shell
 draws them over every chat and Settings with no code of its own for any.
 
+What it keeps in the bucket is no notice, however much: its owner's
+Storage says it all the time (`kept`: its saves and its disk together, as
+its last daily count found, and a month of them at the deployment's
+price; docs/ledger.md, "A computer's storage"). Paul, 2026-12-02: "too
+minimal to bother the user about".
+
 - **One way back: Restart** (`POST /api/computers/{id}/restart`): the
   sleep and fresh start above. It names the start its owner saw, so
   pressed twice it restarts once, and the ledger is asked first, as for a
@@ -445,7 +451,35 @@ its owner's Vault: beside the container's start when the start holds its
 guest until it lets it go (a restore's gate; a snapshot's hold, when its
 save was held), and caught before that; before the start when its guest
 runs at once (a fresh start, or a snapshot whose sleep's hold failed), so
-no guest runs with one uncaught. HTTPS to an intercepted host is
+no guest runs with one uncaught. A container takes 128 intercept
+entries, and one past them fails its start: a host costs 2 on each scheme
+it is caught on (IPv4 and IPv6), the platform's own on HTTP alone, each
+catalog and Vault host on HTTPS alone. An intercept is never taken back
+while its container runs, so a Vault host moved, or a catalog host a
+deploy adds (a takeover's), is registered beside the old one until it
+stops. So a deployment's catalog is held to the room the platform's
+hosts, a person's Vault (8 hosts, which each secret's put holds it to:
+docs/secrets.md) and 8 more such gains leave, 43 hosts: its config's
+check refuses one past it, naming how many it catches
+(`fragment_core::computer::egress`). So a start has room, unless its
+Vault was over 8 hosts from before the cap. Past the gains, a new host
+goes uncaught until the next start (FIN-612), and a takeover that can't
+register one fails until its container stops.
+
+Catalog and Vault hosts were caught on plain HTTP too until 2026-12-01,
+so that a call to `http://` was swapped and sent on over HTTPS, and
+FIN-812's first design (#1427) kept that, weighing HTTPS alone and
+setting it aside. It is reversed: at 4 entries a host, every catalog host
+caught by every computer, the connection rollout's 32 hosts alone took all
+128, with no room for a Vault. On HTTPS alone a host costs 2. A container
+started before the change keeps its plain-HTTP entries through a
+takeover, so a deploy that adds catalog hosts waits until those have
+stopped (each computer's next sleep or wake starts fresh). A guest's
+SDK calls its provider over HTTPS; a plain-HTTP call to a provider's host
+now goes out uncaught, carrying its placeholder, and fails at the
+provider. No credential crosses the internet either way: a guest holds
+none, only placeholders, and the swap sends a credential over HTTPS
+alone. HTTPS to an intercepted host is
 signed by Cloudflare's containers CA, which the runtime puts at
 `/etc/cloudflare/certs/cloudflare-containers-ca.crt`: an image trusts it
 wherever its tools read trust (our Hermes image: the system bundle,
@@ -1094,8 +1128,8 @@ The deployment's `connectors` (`FRAGMENT_CONNECTORS`;
 and the exact endpoints a computer's relay carries for each: `[{id,
 relayTargets: [{host, port}]}]`, each an exact public DNS name on a
 nonzero port. Absent, the cell's default: `simplex`, with `relay::HOSTS`
-on 443, and `telegram` (a hosted connector, templates/telegram: no
-relay). `[]` is the kill switch: no door is linked, redeemed or checked,
+on 443, `telegram` (a hosted connector, templates/telegram: no
+relay) and `slack` (another, templates/slack). `[]` is the kill switch: no door is linked, redeemed or checked,
 and no relay opens; an owner may still unlink. A computer's relay offer
 and admission read the same policy, for the connectors its agents are
 allowed; the relay's bounds stay the computer's.
@@ -1221,8 +1255,9 @@ provider's own hosts.
   its guest's request), and the Vault takes one only where its person said
   nothing since. Until then its views list the keys it still owes. A
   sign-in begun there finishes from there.
-- **The intercept** catches the catalog's hosts on HTTPS and HTTP, sends
-  on over HTTPS, and swaps each placeholder where its row says it goes
+- **The intercept** catches the catalog's hosts on HTTPS (a plain-HTTP
+  call goes out uncaught: "Environment", above), sends on over HTTPS, and
+  swaps each placeholder where its row says it goes
   (`swap::Plan`). It refuses the request, reaching no provider, for a
   placeholder sent to a host not its provider's, in a place its row does
   not name, forged or naming an agent not on this computer now, of a
@@ -1665,8 +1700,10 @@ gates it.
 
 ## Billing
 
-Awake time, operator keys' calls and model calls are metered to the
-computer's owner, and its saves are not (docs/ledger.md, "Who pays").
+Awake time, operator keys' calls, model calls, and what it keeps in the
+platform's bucket (its saves and its disk, counted daily) are metered to
+the computer's owner (docs/ledger.md, "Who pays" and "A computer's
+storage").
 Awake time is time the computer was shown up: from its start's `Ready`
 (or, for a start put to sleep before it, that sleep), in the intervals
 the DO hears, each alarm's at least every five minutes and each step of

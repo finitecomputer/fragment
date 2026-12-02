@@ -19,6 +19,229 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     }
 }
 
+/// How the app looks, kept on this iPhone (Settings' Appearance): light,
+/// dark or as the system is, and the face the agent's words are set in.
+enum Appearance {
+    static let themeKey = "appearance.theme"
+    static let agentFontKey = "appearance.agentFont"
+    static let sidebarChatsKey = "appearance.sidebarChats"
+
+    /// What the sidebar lists of the person's chats: each with its last
+    /// words, its title alone, or none (search and History still find them).
+    enum SidebarChats: String, CaseIterable, Identifiable {
+        case full, titles, hidden
+        var id: String { rawValue }
+        var label: String { switch self { case .full: "Full"; case .titles: "Titles"; case .hidden: "Hidden" } }
+        var icon: String { switch self { case .full: "text.alignleft"; case .titles: "list.bullet"; case .hidden: "eye.slash" } }
+        var note: String {
+            switch self {
+            case .full: "Each chat in the sidebar shows its title and its last message."
+            case .titles: "Each chat in the sidebar shows its title alone."
+            case .hidden: "The sidebar lists no chats: your agents, search and History are still there."
+            }
+        }
+    }
+    static let bubbleKey = "appearance.bubble"
+
+    /// The person's own message bubbles: the app's soft grey, or one of the
+    /// system's colours with white words on it.
+    enum Bubble: String, CaseIterable, Identifiable {
+        case standard, blue, green, purple, orange, pink, graphite
+        var id: String { rawValue }
+        var label: String { rawValue == "standard" ? "Default" : rawValue.capitalized }
+        /// Light: the colour itself, darkened where needed so white words
+        /// on it reach 3:1 (WCAG's floor for large text and UI). Dark: a quiet
+        /// tint of it, near the grey bubble's depth, white words well clear.
+        var fill: Color {
+            func pair(_ light: (Int, Int, Int), _ dark: (Int, Int, Int)) -> Color {
+                Color(uiColor: UIColor { traits in
+                    let (r, g, b) = traits.userInterfaceStyle == .dark ? dark : light
+                    return UIColor(red: CGFloat(r) / 255, green: CGFloat(g) / 255, blue: CGFloat(b) / 255, alpha: 1)
+                })
+            }
+            switch self {
+            case .standard: return FragmentStyle.bubble
+            case .blue: return pair((0, 122, 255), (41, 65, 92))          // 4.0:1, 10.5:1
+            case .green: return pair((41, 158, 71), (41, 92, 54))         // 3.5:1, 7.8:1
+            case .purple: return pair((175, 82, 222), (75, 41, 92))       // 4.1:1, 11.9:1
+            case .orange: return pair((201, 118, 0), (92, 71, 41))        // 3.5:1, 8.8:1
+            case .pink: return pair((255, 45, 85), (92, 41, 51))          // 3.7:1, 11.5:1
+            case .graphite: return pair((137, 137, 142), (74, 74, 78))    // 3.5:1, 8.8:1
+            }
+        }
+        /// Its name in a sentence ("a blue chat bubble").
+        var named: String { self == .standard ? "the default" : (self == .orange ? "an " : "a ") + rawValue }
+        /// Its words: the page's own on the grey, white on a colour.
+        var text: Color { self == .standard ? .primary : .white }
+    }
+
+    /// `change` under a still picture of the screen as it was, which then
+    /// fades away: the new look dissolves in, slow and soft, where the
+    /// system's own switch of light and dark is instant.
+    @MainActor static func crossfade(_ change: () -> Void) {
+        let window = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows).first { $0.isKeyWindow }
+        guard let window, let still = window.snapshotView(afterScreenUpdates: false) else { change(); return }
+        still.isUserInteractionEnabled = false
+        window.addSubview(still)
+        change()
+        let slow = !UIAccessibility.isReduceMotionEnabled
+        UIView.animate(withDuration: slow ? 0.7 : 0.25, delay: 0.05, options: [.curveEaseInOut]) { still.alpha = 0 } completion: { _ in
+            still.removeFromSuperview()
+        }
+    }
+
+    enum Theme: String, CaseIterable, Identifiable {
+        case system, light, dark
+        var id: String { rawValue }
+        var label: String { switch self { case .system: "System"; case .light: "Light"; case .dark: "Dark" } }
+        var icon: String { switch self { case .system: "circle.lefthalf.filled"; case .light: "sun.max"; case .dark: "moon" } }
+        /// None: the system's own, following it as it changes.
+        var scheme: ColorScheme? { switch self { case .system: nil; case .light: .light; case .dark: .dark } }
+    }
+
+    /// The agent's words: New York, San Francisco or SF Mono, the system's
+    /// own faces (a code block stays mono whichever).
+    enum AgentFont: String, CaseIterable, Identifiable {
+        case serif, standard, mono
+        var id: String { rawValue }
+        var label: String { switch self { case .serif: "Serif"; case .standard: "Default"; case .mono: "Mono" } }
+        var design: Font.Design { switch self { case .serif: .serif; case .standard: .default; case .mono: .monospaced } }
+        /// Its words' size: mono's letters run wider, so it's set a size down.
+        var body: Font { self == .mono ? .subheadline : .body }
+        var heading: Font { self == .mono ? .headline : .title3 }
+    }
+}
+
+/// Settings' Appearance page: the theme and the agent's font, kept on this
+/// iPhone (`Appearance`).
+struct AppearanceSettings: View {
+    @AppStorage(Appearance.themeKey) private var theme = Appearance.Theme.system
+    @AppStorage(Appearance.agentFontKey) private var agentFont = Appearance.AgentFont.standard
+    @AppStorage(Appearance.sidebarChatsKey) private var sidebarChats = Appearance.SidebarChats.full
+    @AppStorage(Appearance.bubbleKey) private var bubble = Appearance.Bubble.standard
+    var body: some View {
+        List {
+            Section("Theme") {
+                // a new theme dissolves in over the old, never at once
+                GlassSegments(selection: Binding(get: { theme }, set: { new in Appearance.crossfade { theme = new } }),
+                              options: Appearance.Theme.allCases) { option in
+                    Label(option.label, systemImage: option.icon)
+                }
+                .accessibilityIdentifier("appearanceTheme")
+            }
+            Section {
+                // each named in its own face
+                GlassSegments(selection: $agentFont, options: Appearance.AgentFont.allCases) { option in
+                    Text(option.label).font(.system(.subheadline, design: option.design, weight: .medium))
+                }
+                .accessibilityIdentifier("appearanceAgentFont")
+            } header: { Text("Agent's font") } footer: {
+                // how a reply reads, in the face picked
+                Text("How your agent's replies will read.")
+                    .font(agentFont.body).fontDesign(agentFont.design).padding(.top, 6)
+            }
+            Section("Your bubbles") {
+                VStack(alignment: .trailing, spacing: 14) {
+                    // each colour a swatch; the one picked ringed
+                    HStack(spacing: 0) {
+                        ForEach(Appearance.Bubble.allCases) { option in
+                            Button { withAnimation(.snappy(duration: 0.25)) { bubble = option } } label: {
+                                Circle().fill(option.fill).frame(width: 30, height: 30)
+                                    .overlay { if option == .standard { Circle().strokeBorder(.secondary.opacity(0.4), lineWidth: 0.5) } }
+                                    .padding(4)
+                                    .overlay { if option == bubble { Circle().strokeBorder(Color(.label), lineWidth: 2) } }
+                                    .frame(maxWidth: .infinity, minHeight: 44).contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(option.label)
+                            .accessibilityAddTraits(option == bubble ? .isSelected : [])
+                            .accessibilityIdentifier("bubble-\(option.id)")
+                        }
+                    }
+                    .sensoryFeedback(.selection, trigger: bubble)
+                    // how one of theirs will look
+                    Text("This is \(bubble.named) chat bubble")
+                        .foregroundStyle(bubble.text).padding(.horizontal, 14).padding(.vertical, 10)
+                        .bubbleGlass(bubble)
+                        .contentTransition(.opacity)
+                }
+                .padding(.vertical, 6)
+            }
+            Section {
+                GlassSegments(selection: $sidebarChats, options: Appearance.SidebarChats.allCases) { option in
+                    Label(option.label, systemImage: option.icon)
+                }
+                .accessibilityIdentifier("appearanceSidebarChats")
+            } header: { Text("Sidebar chats") } footer: { Text(sidebarChats.note) }
+        }
+        .scrollContentBackground(.hidden).background(FragmentStyle.background)
+        .navigationTitle("Appearance").navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+extension View {
+    /// A person's bubble: its colour, with a soft sheen across its top and a
+    /// fine rim lit from above, so it reads as a little glassy. Drawn, not the
+    /// system's glass, which would be heavy in a long chat's rows.
+    func bubbleGlass(_ bubble: Appearance.Bubble) -> some View {
+        background {
+            let shape = RoundedRectangle(cornerRadius: 20)
+            shape.fill(bubble.fill)
+                .overlay {
+                    shape.fill(LinearGradient(colors: [.white.opacity(0.22), .white.opacity(0.05), .clear],
+                                              startPoint: .top, endPoint: .center))
+                }
+                .overlay {
+                    shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.4), .white.opacity(0.06), .white.opacity(0.14)],
+                                                      startPoint: .top, endPoint: .bottom), lineWidth: 0.75)
+                }
+        }
+    }
+}
+
+/// A segmented control in glass, taller than the system's: a pill under the
+/// option picked, sliding to the one tapped. Its own, as the system's can't
+/// show an icon beside a word, or each word in its own face.
+struct GlassSegments<Option: Hashable & Identifiable, Content: View>: View {
+    @Binding var selection: Option
+    let options: [Option]
+    @ViewBuilder let label: (Option) -> Content
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Namespace private var pill
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(options) { option in
+                let picked = option == selection
+                Button {
+                    withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) { selection = option }
+                } label: {
+                    label(option)
+                        .font(.subheadline.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8)
+                        // the one picked, plain to see: reversed out of a solid pill
+                        .foregroundStyle(picked ? Color(.systemBackground) : Color.primary)
+                        .frame(maxWidth: .infinity, minHeight: 44)
+                        .background {
+                            if picked {
+                                Capsule().fill(Color(.label))
+                                    .shadow(color: .black.opacity(0.18), radius: 4, y: 2)
+                                    .matchedGeometryEffect(id: "pill", in: pill)
+                            }
+                        }
+                        .contentShape(.capsule)
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(picked ? .isSelected : [])
+            }
+        }
+        .padding(4)
+        .glassEffect(.regular, in: .capsule)
+        .sensoryFeedback(.selection, trigger: selection)
+        .listRowBackground(Color.clear)
+        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
+    }
+}
+
 struct SettingsView: View {
     let library: Library
     let api: FragmentAPI
@@ -34,12 +257,12 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 4) { Text("Finite.Computer").font(.headline); Text("A computer of your own.").font(.subheadline).foregroundStyle(.secondary) }
                 }.padding(.vertical, 8)
             }
-            // the notices, while there are any: how many, on a red badge, as
-            // iOS Settings has a waiting update; a tap opens them all
-            TimelineView(.periodic(from: .now, by: 15)) { context in
-                let count = library.noticeCount(at: Int64(context.date.timeIntervalSince1970 * 1000))
-                if count > 0 {
-                    Section {
+            Section {
+                // the notices: how many, on a red badge, as iOS Settings has a
+                // waiting update, a tap opening them all; none, a quiet page
+                TimelineView(.periodic(from: .now, by: 15)) { context in
+                    let count = library.noticeCount(at: Int64(context.date.timeIntervalSince1970 * 1000))
+                    if count > 0 {
                         Button(action: showNotices) {
                             HStack {
                                 Label("Notices", systemImage: "bell").padding(.vertical, 4)
@@ -53,10 +276,12 @@ struct SettingsView: View {
                         }
                         .buttonStyle(.plain)
                         .accessibilityValue("\(count)").accessibilityIdentifier("noticesRow")
+                    } else {
+                        NavigationLink { NoticesEmpty() } label: {
+                            Label("Notices", systemImage: "bell").padding(.vertical, 4)
+                        }.accessibilityIdentifier("noticesRow")
                     }
                 }
-            }
-            Section {
                 NavigationLink { AppManagementList(library: library, api: api) } label: {
                     Label("Apps", systemImage: "app.badge").padding(.vertical, 4)
                 }.accessibilityIdentifier("settings-Apps")
@@ -65,6 +290,9 @@ struct SettingsView: View {
                         Label(section.rawValue, systemImage: section.icon).padding(.vertical, 4)
                     }.accessibilityIdentifier("settings-\(section.id)")
                 }
+                NavigationLink { AppearanceSettings() } label: {
+                    Label("Appearance", systemImage: "circle.lefthalf.filled").padding(.vertical, 4)
+                }.accessibilityIdentifier("settings-Appearance")
             }
             Section {
                 Button("Account connection", systemImage: "person.crop.circle.badge.checkmark", action: connect).accessibilityIdentifier("accountConnection")

@@ -7,6 +7,8 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A37B8DEA568E48C5CCC9758D /* AppsListing.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1986410B6EF9BC4D18A30D2D /* AppsListing.swift */; };
+		2126FA371198DB33853AF528 /* AppsListingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 211BB5A2D5A6C83BC70871CC /* AppsListingTests.swift */; };
 		14BFAE9F23A2421BD48B9714 /* GlassLogo.metal in Sources */ = {isa = PBXBuildFile; fileRef = 245E621C60208EAE05093CCE /* GlassLogo.metal */; };
 		F315F52A8970FB632AC8293E /* GlassLogo.swift in Sources */ = {isa = PBXBuildFile; fileRef = 82AB1F5D56356CABBC928AA9 /* GlassLogo.swift */; };
 		08013A491653D5236024FE71 /* AppAppearanceView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B84A48915AD6415232B1F460 /* AppAppearanceView.swift */; };
@@ -52,6 +54,7 @@
 		B0CC33D54ED91967CDED0F0D /* AppSharingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FCEF88547BE59E217E5B219 /* AppSharingView.swift */; };
 		C26F2704F9C3B89DD4186C3B /* LaunchScopeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 01EF9BE87256547DD6FFAAE4 /* LaunchScopeTests.swift */; };
 		CC7761F962CB619DD2A5BB51 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 934BF3B3E3B9A45CF6843505 /* Assets.xcassets */; };
+		5A1C0D3E7F2B4A6E9C8D1F01 /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 5A1C0D3E7F2B4A6E9C8D1F02 /* LaunchScreen.storyboard */; };
 		DFD930AB7ADCC714D0FC0AEA /* WorkingIndicator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5054A0D255D0C92348C16E30 /* WorkingIndicator.swift */; };
 		E02B466CB158EBADCE90A439 /* ComposerAttachments.swift in Sources */ = {isa = PBXBuildFile; fileRef = 52C5C7B41B30865463389EED /* ComposerAttachments.swift */; };
 		E4358E209B49F024F52BDCAE /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = 811C73B367475E8B5D4DB77F /* AppIcon.icon */; };
@@ -81,6 +84,8 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		1986410B6EF9BC4D18A30D2D /* AppsListing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppsListing.swift; sourceTree = "<group>"; };
+		211BB5A2D5A6C83BC70871CC /* AppsListingTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppsListingTests.swift; sourceTree = "<group>"; };
 		245E621C60208EAE05093CCE /* GlassLogo.metal */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.metal; path = GlassLogo.metal; sourceTree = "<group>"; };
 		82AB1F5D56356CABBC928AA9 /* GlassLogo.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GlassLogo.swift; sourceTree = "<group>"; };
 		014FC5154C974ED4F457D381 /* FragmentWebSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FragmentWebSheet.swift; sourceTree = "<group>"; };
@@ -116,6 +121,7 @@
 		8C581195A0FDAC2EA88D081F /* ShellTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShellTests.swift; sourceTree = "<group>"; };
 		92F50038387E161FFC74D67A /* DeviceIdentityTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceIdentityTests.swift; sourceTree = "<group>"; };
 		934BF3B3E3B9A45CF6843505 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		5A1C0D3E7F2B4A6E9C8D1F02 /* LaunchScreen.storyboard */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; path = LaunchScreen.storyboard; sourceTree = "<group>"; };
 		98B6FB1CA5638E3B92C0E2CD /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		98C64B1BD04CDB37166AD010 /* WorkingIndicatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkingIndicatorTests.swift; sourceTree = "<group>"; };
 		A419CCC396DDBF76202E0D42 /* AppSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppSettingsView.swift; sourceTree = "<group>"; };
@@ -191,7 +197,9 @@
 				C665A34A78C1B7DD934F0A8F /* AppSettingsAPI.swift */,
 				A419CCC396DDBF76202E0D42 /* AppSettingsView.swift */,
 				2FCEF88547BE59E217E5B219 /* AppSharingView.swift */,
+				1986410B6EF9BC4D18A30D2D /* AppsListing.swift */,
 				934BF3B3E3B9A45CF6843505 /* Assets.xcassets */,
+				5A1C0D3E7F2B4A6E9C8D1F02 /* LaunchScreen.storyboard */,
 				51D497BEAA86404DF004EE5F /* AttachmentMedia.swift */,
 				58AF75154D6AAD50D0AC1A89 /* AttachmentViews.swift */,
 				E1EE96A86AB7E82199DDA55C /* AudioPlayback.swift */,
@@ -225,6 +233,7 @@
 			isa = PBXGroup;
 			children = (
 				0A44398C694D0FA2138E5A64 /* AppSettingsTests.swift */,
+				211BB5A2D5A6C83BC70871CC /* AppsListingTests.swift */,
 				E4BEB794306116A056154019 /* AudioFixtures.swift */,
 				92F50038387E161FFC74D67A /* DeviceIdentityTests.swift */,
 				D8B11860501F69BE73ECB3D0 /* DraftTests.swift */,
@@ -350,6 +359,7 @@
 			files = (
 				E4358E209B49F024F52BDCAE /* AppIcon.icon in Resources */,
 				CC7761F962CB619DD2A5BB51 /* Assets.xcassets in Resources */,
+				5A1C0D3E7F2B4A6E9C8D1F01 /* LaunchScreen.storyboard in Resources */,
 				9E3CA1CA0F64F5776602A767 /* ThirdPartyNotices.txt in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -362,6 +372,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				5938CA76ED5569461BA445AB /* AppSettingsTests.swift in Sources */,
+				2126FA371198DB33853AF528 /* AppsListingTests.swift in Sources */,
 				570C05B8E9DF9D149A184E68 /* AudioFixtures.swift in Sources */,
 				A8A038F320ECBCC025021D8B /* DeviceIdentityTests.swift in Sources */,
 				F8EBB41899022F0D4E70C646 /* DraftTests.swift in Sources */,
@@ -401,6 +412,7 @@
 				48CB6E8D2ED7B6FD4CFC7BF1 /* AppSettingsAPI.swift in Sources */,
 				73DEE42439F9219AE3FE0A67 /* AppSettingsView.swift in Sources */,
 				B0CC33D54ED91967CDED0F0D /* AppSharingView.swift in Sources */,
+				A37B8DEA568E48C5CCC9758D /* AppsListing.swift in Sources */,
 				190B9D2A8895D666891A6249 /* AttachmentMedia.swift in Sources */,
 				76034E48976F7F9C3BF13519 /* AttachmentViews.swift in Sources */,
 				5F5991BCFC45570730C2649C /* AudioPlayback.swift in Sources */,
@@ -452,7 +464,7 @@
 				INFOPLIST_KEY_CFBundleDisplayName = Finite;
 				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "Connect to your local Finite development server.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
-				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = NO;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				PRODUCT_BUNDLE_IDENTIFIER = build.finite.fragment;
 			};
@@ -498,7 +510,7 @@
 				INFOPLIST_FILE = Info.plist;
 				INFOPLIST_KEY_CFBundleDisplayName = Finite;
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
-				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = NO;
 				INFOPLIST_KEY_UISupportedInterfaceOrientations = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
 				PRODUCT_BUNDLE_IDENTIFIER = build.finite.fragment;
 			};
