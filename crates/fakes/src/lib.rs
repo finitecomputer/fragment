@@ -25,5 +25,6 @@ pub mod slack;
 pub mod stripe;
 pub mod telegram;
 pub mod upstream;
+pub mod vault_adapter;
 pub mod workers_ai;
 pub mod workos;

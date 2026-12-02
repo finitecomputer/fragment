@@ -19,6 +19,11 @@ pub struct PutSecret {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub value: Option<String>,
+    /// An external field held in a connected password manager, instead of a
+    /// local `value` (choose at most one; neither keeps whatever is held).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub from: Option<SecretSource>,
     /// The only hosts it is ever sent to (exact DNS names); none, it is
     /// parked and fills nothing.
     pub hosts: Vec<String>,
@@ -125,6 +130,11 @@ pub struct Secret {
     pub lives: Lives,
     /// When its value was set, in ms since the epoch.
     pub set_at: i64,
+    /// When set, the secret resolves from a connected external password
+    /// manager instead of a locally sealed value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub from: Option<SecretSource>,
     /// Which one it is (a new value, or a change to its hosts, place,
     /// agents or apps, makes another), in every answer that reads it: what
     /// a `PutSecret::held` names. Never kept with it.
@@ -273,4 +283,118 @@ pub struct AnswerAsk {
     #[serde(default, skip_serializing_if = "crate::is_default")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
     pub replace: bool,
+}
+
+/// The external field a secret resolves from when its agent or app uses it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SecretSource {
+    pub source: String,
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub label: String,
+}
+
+/// Setup instructions installed by the deployment for one source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SourceInfo {
+    pub source: String,
+    pub title: String,
+    pub setup_url: String,
+    pub setup_steps: Vec<String>,
+    pub token_label: String,
+    pub disconnect_note: String,
+}
+
+/// A configured source, with connection metadata when linked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Source {
+    pub info: SourceInfo,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub link: Option<Link>,
+}
+
+/// A retained connection for a source this deployment no longer offers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DisabledLink {
+    pub source: String,
+    pub label: String,
+    pub at: i64,
+    pub revision: String,
+}
+
+/// The password managers available in the person's Settings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Sources {
+    pub sources: Vec<Source>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = [])))]
+    pub disabled: Vec<DisabledLink>,
+}
+
+/// The safe part of a connection, as seen by its person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Link {
+    pub label: String,
+    pub at: i64,
+    pub revision: String,
+}
+
+/// Connect a source using its setup token. Its derived Debug contains the token for the wire checker. Never log one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct Connect {
+    pub token: String,
+}
+
+/// Whether a connection was removed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct LinkRemoved {
+    pub removed: bool,
+}
+
+/// The available items from the connected vault.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Items {
+    pub items: Vec<Item>,
+}
+
+/// An item title and the opaque ID used to browse its fields.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Item {
+    pub item: String,
+    pub title: String,
+}
+
+/// Bindable fields and optional website host hints for one item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Fields {
+    pub fields: Vec<Field>,
+    pub hosts: Vec<String>,
+}
+
+/// A field label and the opaque reference used to bind it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Field {
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub label: String,
+}
+
+/// The service binding for an enabled source, named by its catalog id.
+pub fn source_binding(source: &str) -> String {
+    format!("VAULT_SOURCE_{}", source.replace('-', "_").to_ascii_uppercase())
 }
