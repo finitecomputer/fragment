@@ -186,6 +186,19 @@ pub struct OrgView {
     /// It pays Finite by invoice (`None`: it does not).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub invoiced: Option<Invoiced>,
+    /// When its running trial ends, seconds since the epoch (`None`: it is
+    /// in no trial).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trial_end: Option<i64>,
+}
+
+/// `PUT /api/admin/orgs/{org}/trial`: when an org's running trial ends, an
+/// operator's (FIN-898): seconds since the epoch, earlier or later than
+/// its end now, at most 90 days from now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetTrialEnd {
+    pub trial_end: i64,
 }
 
 /// An org's invoiced mark (docs/billing.md, "An org paid by invoice"): an
