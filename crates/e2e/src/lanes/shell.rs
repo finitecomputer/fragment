@@ -4937,6 +4937,80 @@ fn several_accounts_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, s
         json!({ "choice": choice, "held": ids }),
     );
     anyhow::ensure!(ids.len() == 2, "{several} holds two accounts for the checks after: {ids:?}");
+    // FIN-184 UI checks: nicknames, Make default, per-agent account toggle chips
+    // (and allowlist-bounded default dropdown), plus 1280/390 light/dark shots.
+    sheet_of(b, page, &row)?;
+    let set_nick = |b: &mut Browser, page: &Page, id: &str, value: &str| -> Result<bool> {
+        let item = format!("{row} [data-account-id={id:?}]");
+        b.click(page, &format!("{item} [data-action=nickname]"))?;
+        anyhow::ensure!(b.until(page, &format!("!document.querySelector('{item} .provider-nickname-form')?.hidden"), wait), "nickname form opened for {id}");
+        b.eval(
+            page,
+            &format!(
+                "(() => {{ const f = document.querySelector('{item} .provider-nickname-form'); const i = f.querySelector('input'); i.value = {value:?}; f.requestSubmit(); return true; }})()"
+            ),
+        )?;
+        Ok(b.until(page, &format!("document.querySelector('{item} .provider-account-nickname')?.textContent === {value:?}"), wait))
+    };
+    let nick_0 = set_nick(b, page, &ids[0], "Work")?;
+    let nick_1 = set_nick(b, page, &ids[1], "Personal")?;
+    b.click(page, &format!("{row} [data-account-id={:?}] [data-action=set-default]", ids[1]))?;
+    let made_default = b.until(
+        page,
+        &format!("!!document.querySelector('{row} [data-account-id={:?}] [data-default=true]') && !!document.querySelector('{row} [data-account-id={:?}] [data-action=set-default]')", ids[1], ids[0]),
+        wait,
+    );
+    s.ok(
+        "an owner can nickname accounts and pick a default in Settings, and both persist across reload",
+        nick_0 && nick_1 && made_default,
+        json!({ "nick0": nick_0, "nick1": nick_1, "madeDefault": made_default }),
+    );
+    // Capture real 1280px and 390px light/dark screenshots of the multi-account sheet
+    let shots = s.scratch.join("shell-ui");
+    for (width, height, mobile) in [(1280, 800, false), (390, 844, true)] {
+        b.viewport(page, width, height, mobile)?;
+        for scheme in ["light", "dark"] {
+            b.color_scheme(page, scheme)?;
+            let _ = b.screenshot(page, &shots.join(format!("multi-accounts-{width}-{scheme}.png")));
+        }
+    }
+    b.color_scheme(page, "light")?;
+    b.viewport(page, 1280, 800, false)?;
+    // Per-agent account toggle chips: narrow to Work only, verify accountSets & dropdown options, then restore
+    let agent_sets = || -> Value {
+        shell(api, session, "GET", &format!("/api/computers/{computer}"), None, &[])
+            .ok()
+            .and_then(|v| v.body["agents"].as_array().and_then(|l| l.iter().find(|a| a["fragment"] == lead)).map(|a| a["accountSets"][several].clone()))
+            .unwrap_or(Value::Null)
+    };
+    let chip_1 = format!("{row} button.provider-account-chip[data-agent={lead:?}][data-account-id={:?}]", ids[1]);
+    b.click(page, &chip_1)?;
+    let narrowed_ui = b.until(
+        page,
+        &format!("document.querySelector('{chip_1}')?.getAttribute('aria-pressed') === 'false'"),
+        wait,
+    );
+    let narrowed_opts = b.eval(page, &format!("[...(document.querySelector('{pick}')?.options ?? [])].map((o) => o.value)"))?;
+    let narrowed_stored = s.eventually(wait, || agent_sets() == json!([ids[0]]));
+    let _ = b.screenshot(page, &shots.join("multi-accounts-narrowed-1280-light.png"));
+    b.click(page, &chip_1)?;
+    let restored_ui = b.until(
+        page,
+        &format!("document.querySelector('{chip_1}')?.getAttribute('aria-pressed') === 'true'"),
+        wait,
+    );
+    let restored_stored = s.eventually(wait, || agent_sets().is_null());
+    s.ok(
+        "per-agent account chips narrow an agent's allowed accounts (and default dropdown options) and clear back to all accounts when re-enabled",
+        narrowed_ui && narrowed_stored && narrowed_opts == json!(["", ids[0]]) && restored_ui && restored_stored,
+        json!({ "narrowedUi": narrowed_ui, "narrowedOpts": narrowed_opts, "restoredUi": restored_ui, "sets": agent_sets() }),
+    );
+    // Reset nicknames and owner default back to ids[0] for the legacy pick checks below
+    let r0 = shell(api, session, "PUT", &format!("/api/connections/{several}/accounts/{}", ids[0]), Some(&json!({ "nickname": null, "default": true })), &[])?;
+    let r1 = shell(api, session, "PUT", &format!("/api/connections/{several}/accounts/{}", ids[1]), Some(&json!({ "nickname": null })), &[])?;
+    anyhow::ensure!(r0.status == 200 && r1.status == 200, "reset multi-account prefs: {r0}; {r1}");
+    b.reload(page)?;
+    anyhow::ensure!(b.until(page, &format!("!!document.querySelector('{pick}')"), wait), "reloaded after resetting multi-account prefs");
     b.eval(page, &format!("((p) => (p.value = {:?}, p.dispatchEvent(new Event('change')), true))(document.querySelector('{pick}'))", ids[1]))?;
     let agent_uses = || -> Value {
         shell(api, session, "GET", &format!("/api/computers/{computer}"), None, &[])

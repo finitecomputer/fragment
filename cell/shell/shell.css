@@ -947,12 +947,16 @@ label.settings-line { cursor: pointer; }
 .provider-manage { font: var(--type-body-sm); color: var(--text-secondary); }
 .provider-key { display: flex; gap: 8px; flex-wrap: wrap; }
 .provider-key input { font: var(--type-field); height: 32px; min-width: 0; width: 220px; max-width: 100%; padding: 0 10px; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--bg-card); color: var(--text-primary); }
-.provider-accounts { display: flex; flex-direction: column; gap: 8px; margin: 0 0 8px; padding-left: 12px; border-left: 2px solid var(--border-strong); }
-.provider-account-row { display: flex; flex-direction: column; gap: 4px; }
-.provider-account-row .provider-head { display: flex; align-items: flex-start; gap: 12px; }
-.provider-account-row .provider-identity { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; }
+.provider-accounts { display: flex; flex-direction: column; gap: 10px; margin: 0 0 10px; padding-left: 12px; border-left: 2px solid var(--border-strong); }
+.provider-account-row { display: flex; flex-direction: column; gap: 6px; padding-bottom: 10px; border-bottom: 1px solid var(--border-strong); }
+.provider-account-row:last-child { padding-bottom: 0; border-bottom: 0; }
+.provider-account-row .provider-head { display: flex; flex-direction: column; align-items: stretch; gap: 6px; }
+.provider-account-row .provider-identity { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; min-width: 0; }
+.provider-account-row .settings-actions { justify-content: flex-start; gap: 6px; margin-top: 0; }
+.provider-account-row .settings-actions .quiet { min-height: 28px; height: auto; padding: 3px 10px; font: var(--type-body-sm); }
+.provider-account-row [data-action=disconnect] { color: var(--danger-text); }
 .provider-account-nickname { font: var(--type-control); color: var(--text-primary); overflow-wrap: anywhere; }
-.provider-account-meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.provider-account-meta { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px; }
 .provider-account-default { display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px; background: var(--bg-active); font: var(--type-body-sm); color: var(--text-primary); }
 .provider-nickname-form { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 2px; }
 .provider-nickname-form[hidden] { display: none; }
