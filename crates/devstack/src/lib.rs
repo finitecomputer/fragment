@@ -33,6 +33,7 @@ pub mod shm;
 pub mod signals;
 pub mod store;
 mod tree;
+pub mod watch;
 
 /// A node must announce "ready" within this: wrangler builds the computer
 /// images first (a cold build of the stub compiles its bridge in Docker).
