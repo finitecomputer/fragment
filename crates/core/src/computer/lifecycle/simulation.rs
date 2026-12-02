@@ -37,12 +37,14 @@ fn simulated_interleavings_keep_the_invariants() {
         *seed ^= *seed << 17;
         *seed
     }
-    // the sim's bound is shorter than the default, so it is reached
-    let rules = Rules { unsaved_max_ms: 10 * 60_000, ..Rules::default() };
     let mut reached = [0u32; 22];
     // the images deploys pin, one after another and back
     let deployed = [IMAGE, "registry/stub@sha256:2", "registry/stub@sha256:3"];
     for seed0 in 1..=8u64 {
+        // the sim's bound is shorter than the default, so it is reached;
+        // half the seeds meter an always-on computer's awake time too (the
+        // `computer_per_agent` flag on), under the same invariants
+        let rules = Rules { unsaved_max_ms: 10 * 60_000, meter_always_on: seed0.is_multiple_of(2) };
         let mut seed = seed0.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let mut l = Lifecycle::new();
         let mut saves = Saves::default();

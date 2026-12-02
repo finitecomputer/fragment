@@ -241,8 +241,9 @@ pub struct Lifecycle {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     saved_asked_ms: Option<i64>,
     /// Whether its awake time is metered while always on: the rules' as
-    /// the event being applied took them (`Rules::meter_always_on`), never
-    /// stored.
+    /// the event being applied took them (`Rules::meter_always_on`), set
+    /// for that event alone and cleared after it, so never stored, and a
+    /// lifecycle read back is the one kept.
     #[serde(skip)]
     meter_always_on: bool,
 }
@@ -1041,6 +1042,7 @@ impl Lifecycle {
             Some(Saving::Stop { since_ms, .. }) => at.min(since_ms + ((now_ms - since_ms) / STOP_LOOK_MS + 1) * STOP_LOOK_MS),
             _ => at,
         });
+        self.meter_always_on = false;
         self.assert_valid();
         step
     }

@@ -482,7 +482,7 @@ fn always_on_meters_where_its_rules_say() {
     }
     assert_eq!(metered, T + 19 * IDLE_MS - (T + 3_000), "every awake moment from its start's ready, once");
     let read = Lifecycle::read(&serde_json::to_string(&l).expect("it serializes")).expect("it reads").0;
-    assert!(!read.meter_always_on, "the rule is the step's, never kept");
+    assert_eq!(read, l, "the rule is the step's, never kept: read back, the same lifecycle");
     assert!(l.apply(Event::Alarm, T + 20 * IDLE_MS).actions.is_empty(), "the default rules meter it no more");
 }
 
