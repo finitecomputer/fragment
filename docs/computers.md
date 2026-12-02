@@ -674,13 +674,19 @@ authority; after it, its disk is, as a computer made on one.
   (`moving::MOVE_MAX_MS`, 60 minutes from its beginning, which fails it);
   each job is told to end 30 s before that.
 - **A wake gives way.** A wake asked as it moves (anything but its
-  owner's Restart, whose start waits for it) kills the step's job and
-  ends that sleep's move, no try spent; its start follows at once.
+  owner's Restart, whose start waits for it) kills the step's job (`kill
+  -KILL -<pid>`, its whole group, seen gone; dash takes no `--` there) and
+  ends that sleep's move, no try spent, unless its check is done (its
+  switch is at once); its start follows. A wake between passes asks for
+  its stop's look at once. A kill not seen to end its job leaves the stop
+  no snapshot.
 - **Room.** Each step's daemon gets a cache sized to what the container's
   disk has free once FPAC's unshipped budget (4 GiB), its headroom (2
   GiB) and 512 MiB more are left: at most 2 GiB, at least 256 MiB
   (`--cache-max`, so FPAC's own floor of three budgets free, 14 GiB, is
-  not asked). With less, the copy waits for a later sleep, no try spent.
+  not asked); the copy leaves its 512 MiB for what it writes beside its
+  disk, which its check, after it, may use. With less, either step waits
+  for a later sleep, no try spent.
   On a container of about 17.4 GB free under Hermes' image, a `/data` up
   to about 10 GB moves.
 - **The copy** (`computer-move copy`, `fragment_bridge::moving`): its

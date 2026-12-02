@@ -490,9 +490,12 @@ pub fn check_tree(root: &Path, manifest: &mut dyn BufRead, puts: &[Entry], deadl
 
 /// The cache a move's daemon is given for `free` bytes free on its disk,
 /// its unshipped budget `unshipped` (FPAC keeps that and its headroom free
-/// beside the cache): none when that leaves less than `CACHE_MIN_BYTES`.
-pub fn cache_for(free: u64, unshipped: u64) -> Option<u64> {
-    let room = free.checked_sub(unshipped + FPAC_HEADROOM_BYTES + ROOM_SLACK_BYTES)?;
+/// beside the cache) and `slack` more: none when that leaves less than
+/// `CACHE_MIN_BYTES`. The copy leaves `ROOM_SLACK_BYTES` for what it
+/// writes beside its disk (its manifest, its daemon's state), which its
+/// check, after it, may use (Codex on FIN-851).
+pub fn cache_for(free: u64, unshipped: u64, slack: u64) -> Option<u64> {
+    let room = free.checked_sub(unshipped + FPAC_HEADROOM_BYTES + slack)?;
     (room >= CACHE_MIN_BYTES).then(|| room.min(CACHE_MAX_BYTES) / (64 << 10) * (64 << 10))
 }
 
@@ -544,9 +547,10 @@ fn mount(places: &Places, name: &str, dir: &Path, read_only: bool, deadline: Ins
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
     let unshipped = UNSHIPPED_BYTES.unwrap_or(FPAC_UNSHIPPED_BYTES);
+    let slack = if read_only { 0 } else { ROOM_SLACK_BYTES };
     let free = free_bytes(&places.caches)?;
-    let Some(cache_max) = cache_for(free, unshipped) else {
-        let needs = unshipped + FPAC_HEADROOM_BYTES + ROOM_SLACK_BYTES + CACHE_MIN_BYTES;
+    let Some(cache_max) = cache_for(free, unshipped, slack) else {
+        let needs = unshipped + FPAC_HEADROOM_BYTES + slack + CACHE_MIN_BYTES;
         return Err(Unmounted::Room(format!("the container's disk has {free} bytes free, and a move's disk needs {needs}")));
     };
     let out = File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
@@ -658,9 +662,12 @@ pub fn check(places: &Places, deadline: Instant) -> Result<Value, String> {
     for f in ["copy-cache", "copy-cache.shadow"] {
         let _ = std::fs::remove_file(places.caches.join(f));
     }
-    let daemon = mount(places, "check", &places.check, true, deadline).map_err(|e| match e {
-        Unmounted::Room(why) | Unmounted::Failed(why) => why,
-    })?;
+    let daemon = match mount(places, "check", &places.check, true, deadline) {
+        Ok(d) => d,
+        // too little room even with the copy's slack: a later sleep, no try
+        Err(Unmounted::Room(why)) => return Ok(json!({ "move": "waits", "why": why })),
+        Err(Unmounted::Failed(why)) => return Err(why),
+    };
     let mount_ms = t0.elapsed().as_millis() as u64;
     let read = check_tree(&places.check, &mut manifest, &puts, deadline);
     let stopped = daemon.stop(true, deadline);
@@ -859,13 +866,17 @@ mod tests {
     fn a_moves_cache_fits_the_room_its_disk_has() {
         let gib = 1u64 << 30;
         let four = FPAC_UNSHIPPED_BYTES;
-        assert_eq!(cache_for(20 * gib, four), Some(CACHE_MAX_BYTES), "room to spare: the most");
-        let least = four + FPAC_HEADROOM_BYTES + ROOM_SLACK_BYTES + CACHE_MIN_BYTES;
-        assert_eq!(cache_for(least, four), Some(CACHE_MIN_BYTES), "just enough: the least");
-        assert_eq!(cache_for(least - 1, four), None, "less: none");
-        assert_eq!(cache_for(0, four), None);
+        let slack = ROOM_SLACK_BYTES;
+        assert_eq!(cache_for(20 * gib, four, slack), Some(CACHE_MAX_BYTES), "room to spare: the most");
+        let least = four + FPAC_HEADROOM_BYTES + slack + CACHE_MIN_BYTES;
+        assert_eq!(cache_for(least, four, slack), Some(CACHE_MIN_BYTES), "just enough: the least");
+        assert_eq!(cache_for(least - 1, four, slack), None, "less: none");
+        assert_eq!(cache_for(0, four, slack), None);
+        // the check after a copy admitted at its least, its manifest and
+        // state written meanwhile (under the slack), still mounts
+        assert_eq!(cache_for(least - (slack / 2), four, 0), Some(CACHE_MIN_BYTES + slack / 2));
         let low = 512 << 20;
-        assert!(cache_for(least - 1, low).is_some(), "a lower budget asks less room");
+        assert!(cache_for(least - 1, low, slack).is_some(), "a lower budget asks less room");
         // the largest /data a 17.4 GB container moves, each budget
         let largest = |unshipped: u64| 17_400_000_000u64 - (unshipped + FPAC_HEADROOM_BYTES + ROOM_SLACK_BYTES + CACHE_MIN_BYTES);
         assert!((9_000_000_000..11_000_000_000).contains(&largest(four)), "{}", largest(four));

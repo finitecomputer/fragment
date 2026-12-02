@@ -110,10 +110,13 @@ pub fn status_script(step: Step) -> String {
     format!("p=$(cat {JOBS}/{w}.pid 2>/dev/null); s=$(awk '{{print $3}}' /proc/$p/stat 2>/dev/null); cat {JOBS}/{w}.out 2>/dev/null; if [ -n \"$p\" ] && [ -n \"$s\" ] && [ \"$s\" != Z ]; then echo {RUNNING}; fi; true")
 }
 
-/// `sh -c` that kills `step`'s job and every process of its session.
+/// `sh -c` that kills `step`'s job and every process of its group, and
+/// exits 0 only once its job is seen gone (within 3 s). `kill -KILL -<pid>`:
+/// Debian's dash refuses `--` there, and BusyBox takes this form too
+/// (Codex on FIN-851).
 pub fn kill_script(step: Step) -> String {
     let w = step.word();
-    format!("p=$(cat {JOBS}/{w}.pid 2>/dev/null) && kill -KILL -- -$p 2>/dev/null; true")
+    format!("p=$(cat {JOBS}/{w}.pid 2>/dev/null); [ -n \"$p\" ] || exit 0; kill -KILL -$p 2>/dev/null; i=0; while [ $i -lt 30 ]; do s=$(awk '{{print $3}}' /proc/$p/stat 2>/dev/null); if [ -z \"$s\" ] || [ \"$s\" = Z ]; then exit 0; fi; sleep 0.1; i=$((i+1)); done; exit 1")
 }
 
 /// Why a sleep does not move.
@@ -272,7 +275,8 @@ mod tests {
         assert_eq!(answer(&run(status_script(Step::Copy)).1, "copied"), Said::Running);
         let child = std::fs::read_to_string(dir.join("child.pid")).unwrap();
         assert!(alive(&child));
-        // killed: it and its child gone, and it said nothing
+        // killed: it and its child gone, and it said nothing (its kill
+        // exits 0 only once it saw it gone)
         assert!(run(kill_script(Step::Copy)).0);
         std::thread::sleep(Duration::from_millis(300));
         assert!(!alive(&child), "its group went with it");

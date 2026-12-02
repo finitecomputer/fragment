@@ -350,7 +350,7 @@ const MOVE_CHECKS: [&str; 11] = [
     "a move whose isolate went as it ran (the lever's cut, after its copy) is gone on with by its stop's next look, from the step its meta keeps: it moves, its move's state gone",
     "a move after failed tries deletes what they left under its disk's prefix first, then moves it: its next wake is a disk's, the file there",
     "its owner's Restart of a computer with saves moves it, after a move that gave way: the start after is a disk's, the file there",
-    "a wake asked as it moves ends that sleep's move, no try spent: it wakes on its saves, the file there, what the move put kept for the next try to delete",
+    "a wake asked as it moves ends that sleep's move, no try spent, its stop looked at once (not at its next minute): it wakes on its saves, the file there, what the move put kept for the next try to delete",
 ];
 
 /// A computer with saves on a node whose new computers go on disks: made,
@@ -539,7 +539,12 @@ fn moves(s: &mut Suite, api: &Api) -> Result<()> {
     let under = s.eventually(MOVE_SLEEP, || moved_state(api, &id)["move"]["step"].is_string());
     let (read, restored) = woke_and_read(s, api, &owner, &id, &talker)?;
     let row = moved_state(api, &id);
-    let gave_way = lines(s, &id).into_iter().any(|l| l["move"] == "not now" && l["why"] == "woken as it moved");
+    let said = lines(s, &id);
+    // between its passes (the cut left it to its stop's next look): the
+    // wake asked for that look at once, then the move gave way
+    let asked_look = said.iter().position(|l| l["move"] == "look asked");
+    let gave_way = said.iter().rposition(|l| l["move"] == "not now" && l["why"] == "woken as it moved");
+    let gave_way = asked_look.zip(gave_way).is_some_and(|(a, g)| a < g);
     s.ok(
         MOVE_CHECKS[10],
         armed.status == 200 && asked.status == 200 && under && row["disk"] == false && row["move"]["tries"] == 0 && row["move"]["life"].is_null() && row["move"]["leftovers"] == true && read == "read disk/moved.txt: one" && restored["from"] != "disk" && (!local || gave_way),

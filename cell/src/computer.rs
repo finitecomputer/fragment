@@ -1759,6 +1759,8 @@ impl ComputerCell {
         if let Some(why) = self.drive(Event::Wake { why }).await? {
             return Err(CellError::new(ErrorCode::WontWake, why));
         }
+        // a move onto a disk under way gives way to it (moving.rs)
+        self.move_look_now().await;
         Ok(())
     }
 
@@ -3153,10 +3155,12 @@ impl ComputerCell {
             return self.stop_disk(generation, &id, false).await;
         }
         // its move onto a disk, after its save (moving.rs)
-        let switched = match self.try_move(generation, &id, saved, until_ms).await {
+        // none once it moved (its disk is what it wakes on), nor with a
+        // move's job not seen to end
+        let snapshot = match self.try_move(generation, &id, saved, until_ms).await {
             moving::Moved::Under => return None,
-            moving::Moved::Switched => true,
-            moving::Moved::No => false,
+            moving::Moved::Switched | moving::Moved::Unkilled => false,
+            moving::Moved::No => true,
         };
         let t0 = js::now_ms();
         let mut exited = None;
@@ -3167,8 +3171,7 @@ impl ComputerCell {
             let fresh = saves.as_ref().is_some_and(Saves::fresh);
             // the lever's `slow-snapshot` takes one where the runtime takes none
             let snapshots = self.cfg.computer_snapshots || (self.cfg.test_hooks && self.meta(MetaKey::SlowSnapshot).ok().flatten().is_some());
-            // none once it moved: its disk is what it wakes on
-            if let (true, true, false, false, Some(save)) = (saved, snapshots, fresh, switched, newest) {
+            if let (true, true, false, true, Some(save)) = (saved, snapshots, fresh, snapshot, newest) {
                 self.snapshot(generation, &save.id, until_ms).await;
             }
             let _ = self.call("signal", &[g.clone(), JsValue::from_f64(15.0)]).await;

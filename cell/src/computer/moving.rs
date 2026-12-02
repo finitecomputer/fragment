@@ -37,6 +37,10 @@ pub(super) enum Moved {
     Under,
     /// It moved: its stop goes on with no snapshot, its next start a disk's.
     Switched,
+    /// No move, its job's kill not seen to end it: its stop goes on with no
+    /// snapshot, which that job could still be writing beside (its destroy
+    /// ends it; Codex on FIN-851).
+    Unkilled,
 }
 
 // a move's container is kept past its bound (`arm`'s idle), within the
@@ -159,7 +163,7 @@ impl ComputerCell {
         }
         // the lever's `copy`: its job killed as it runs
         if self.move_lever().as_deref() == Some("copy") {
-            self.move_exec(&g, &json!(["sh", "-c", moving::kill_script(Step::Copy)])).await;
+            self.move_kill(&g, Step::Copy).await;
         }
         Some((Step::Copy, began))
     }
@@ -191,22 +195,24 @@ impl ComputerCell {
         let pass_until = until_ms - AFTER_SNAPSHOT_MS - SNAPSHOT_MIN_MS;
         // bounded: by this pass's time, each turn a poll's wait
         loop {
-            // a wake asked as it moves (not its owner's Restart, whose start
-            // waits for it): the move gives way, no try spent, and its stop
-            // goes on to that start
-            if matches!(self.lifecycle().map(|l| l.phase), Ok(Phase::Sleeping { owes_start: true, restarting: false, .. })) {
-                self.move_exec(&g, &json!(["sh", "-c", moving::kill_script(step)])).await;
-                self.move_gives_way(generation, id, "woken as it moved", js::now_ms() - began);
-                return Moved::No;
-            }
             let (_, out) = self.move_exec(&g, &json!(["sh", "-c", moving::status_script(step)])).await;
             let said = moving::answer(&out, step.done());
             let now = js::now_ms();
+            // a wake asked as it moves (not its owner's Restart, whose start
+            // waits for it), read after its status (Codex on FIN-851): the
+            // move gives way, no try spent, and its stop goes on to that
+            // start; unless its check is done, its switch at once
+            let woken = matches!(self.lifecycle().map(|l| l.phase), Ok(Phase::Sleeping { owes_start: true, restarting: false, .. }));
+            if woken && (matches!(said, Said::Running) || matches!(said, Said::Done(_)) && step == Step::Copy) {
+                let killed = !matches!(said, Said::Running) || self.move_kill(&g, step).await;
+                self.move_gives_way(generation, id, "woken as it moved", now - began);
+                return if killed { Moved::No } else { Moved::Unkilled };
+            }
             match said {
                 Said::Running if now >= began + moving::MOVE_MAX_MS => {
-                    self.move_exec(&g, &json!(["sh", "-c", moving::kill_script(step)])).await;
+                    let killed = self.move_kill(&g, step).await;
                     self.move_failed(generation, id, &format!("its {} ran past the move's {} minutes", step.word(), moving::MOVE_MAX_MS / 60_000));
-                    return Moved::No;
+                    return if killed { Moved::No } else { Moved::Unkilled };
                 }
                 Said::Running if now + moving::POLL_MS as i64 >= pass_until => {
                     move_said(id, generation, "under way", step.word(), now - began);
@@ -214,11 +220,11 @@ impl ComputerCell {
                 }
                 Said::Running => Delay::from(Duration::from_millis(moving::POLL_MS)).await,
                 // nothing switched: no try spent, its state gone
-                Said::Waits(why) if step == Step::Copy => {
-                    self.move_gives_way(generation, id, &why, now - began);
+                Said::Waits(why) => {
+                    self.move_gives_way(generation, id, &format!("its {}: {why}", step.word()), now - began);
                     return Moved::No;
                 }
-                Said::Waits(why) | Said::Failed(why) => {
+                Said::Failed(why) => {
                     self.move_failed(generation, id, &format!("its {}: {why}", step.word()));
                     return Moved::No;
                 }
@@ -267,6 +273,32 @@ impl ComputerCell {
                     };
                 }
             }
+        }
+    }
+
+    /// `step`'s job killed, with every process of its group: whether it was
+    /// seen to end.
+    async fn move_kill(&self, g: &JsValue, step: Step) -> bool {
+        let (exit, out) = self.move_exec(g, &json!(["sh", "-c", moving::kill_script(step)])).await;
+        if exit != Some(0) {
+            console_error!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "move": "job outlived its kill", "step": step.word(), "exit": exit, "out": out.chars().take(300).collect::<String>() }));
+        }
+        exit == Some(0)
+    }
+
+    /// A wake asked between a move's passes (none runs in this isolate): its
+    /// stop is looked at now, not at its next minute, so the move gives way
+    /// at once (Codex on FIN-851).
+    pub(super) async fn move_look_now(&self) {
+        let woken = match self.lifecycle().map(|l| l.phase) {
+            Ok(Phase::Sleeping { generation, owes_start: true, restarting: false, .. }) => Some(generation),
+            _ => None,
+        };
+        let Some(generation) = woken.filter(|g| self.move_under_way(*g) && !self.moving.get()) else { return };
+        let id = self.meta(MetaKey::Id).ok().flatten().unwrap_or_default();
+        match self.alarm_by(js::now_ms()).await {
+            Ok(()) => move_said(&id, generation, "look asked", "woken as it moved", 0),
+            Err(e) => move_said(&id, generation, "look not asked", &e.message, 0),
         }
     }
 
