@@ -9,9 +9,10 @@
 //! row (`written`), which that release never reads.
 //!
 //! A life is charged what reached the bucket at each count, then again its
-//! growth, until it is settled: a newer life has begun and nothing has
-//! landed in it for `SETTLE_MS` (a put in flight as its life ended, or its
-//! sleep's last, lands within minutes; Codex on this change's first head). Lives
+//! growth, until it is settled: `SETTLE_MS` after a count first saw a newer
+//! life (a put in flight as its life ended, or its sleep's last, lands
+//! within minutes of that newer life's start, so before it; Codex on this
+//! change's first heads), at a count that charged its growth first. Lives
 //! settled are never counted again, so a cleaner's deletes are no credit.
 //!
 //! What the platform writes by itself is never its owner's: a disk's first
@@ -24,8 +25,8 @@ use std::collections::BTreeMap;
 use crate::ledger::{Meter, MeterRow};
 use crate::price::{Usage, DISK_WRITE_BYTES, DISK_WRITE_PUTS};
 
-/// A life is settled once a newer one has begun and nothing has landed in it
-/// for this long: never counted again.
+/// A life is settled this long after a count first saw a newer one: never
+/// counted again.
 pub const SETTLE_MS: i64 = 24 * 3_600_000;
 /// Lives kept open at most (a computer started this many times in a day):
 /// past them, the oldest are settled as they stand.
@@ -34,12 +35,20 @@ pub const OPEN_MAX: usize = 256;
 const TIME_MAX_MS: i64 = 253_402_300_799_999;
 
 /// What a count's listing found of one life (its epoch's objects): their
-/// bytes, their number, and when the newest of them landed (R2's record).
+/// bytes and their number.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Life {
     pub bytes: u64,
     pub objects: u64,
-    pub newest_ms: i64,
+}
+
+/// An open life: what of it was charged, and when a count first saw a
+/// newer life (none yet: it may be the one writing).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Open {
+    pub bytes: u64,
+    pub objects: u64,
+    pub newer_at: Option<i64>,
 }
 
 /// A count's row still owed to its owner's ledger: its number (its
@@ -59,7 +68,7 @@ pub struct Owed {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Written {
     pub settled: u64,
-    pub open: BTreeMap<u64, (u64, u64)>,
+    pub open: BTreeMap<u64, Open>,
     pub n: u64,
     pub owed: Option<Owed>,
 }
@@ -83,23 +92,29 @@ impl Written {
         let mut open = BTreeMap::new();
         for life in parts {
             let f: Vec<&str> = life.split(':').collect();
-            if f.len() != 3 || open.len() >= OPEN_MAX {
+            if f.len() != 4 || open.len() >= OPEN_MAX {
                 return None;
             }
             let epoch: u64 = f[0].parse().ok()?;
-            if epoch <= settled || open.insert(epoch, (f[1].parse().ok()?, f[2].parse().ok()?)).is_some() {
+            let newer_at = match f[3] {
+                "-" => None,
+                t => Some(t.parse::<i64>().ok().filter(|at| (0..=TIME_MAX_MS).contains(at))?),
+            };
+            if epoch <= settled || open.insert(epoch, Open { bytes: f[1].parse().ok()?, objects: f[2].parse().ok()?, newer_at }).is_some() {
                 return None;
             }
         }
         Some(Written { settled, open, n, owed })
     }
 
-    /// Its meta row: `<settled> <n> <owed: bytes:objects:at, or -> <epoch:bytes:objects>…`.
+    /// Its meta row: `<settled> <n> <owed: bytes:objects:at, or ->
+    /// <epoch:bytes:objects:newer_at, or ->…`.
     pub fn text(&self) -> String {
         let owed = self.owed.map_or("-".to_string(), |o| format!("{}:{}:{}", o.bytes, o.objects, o.at_ms));
         let mut t = format!("{} {} {owed}", self.settled, self.n);
-        for (epoch, (bytes, objects)) in &self.open {
-            t.push_str(&format!(" {epoch}:{bytes}:{objects}"));
+        for (epoch, o) in &self.open {
+            let newer = o.newer_at.map_or("-".to_string(), |at| at.to_string());
+            t.push_str(&format!(" {epoch}:{}:{}:{newer}", o.bytes, o.objects));
         }
         t
     }
@@ -114,7 +129,7 @@ impl Written {
     pub fn count(before: Option<&Written>, lives: &BTreeMap<u64, Life>, now_ms: i64) -> Written {
         let newest = lives.keys().next_back().copied();
         let Some(b) = before else {
-            let open: BTreeMap<u64, (u64, u64)> = newest.map(|e| (e, (lives[&e].bytes, lives[&e].objects))).into_iter().collect();
+            let open: BTreeMap<u64, Open> = newest.map(|e| (e, Open { bytes: lives[&e].bytes, objects: lives[&e].objects, newer_at: None })).into_iter().collect();
             return Written { settled: newest.map_or(0, |e| e - 1), open, n: 0, owed: None };
         };
         if b.owed.is_some() {
@@ -124,16 +139,22 @@ impl Written {
         let (mut bytes, mut objects) = (0u64, 0u64);
         for (epoch, life) in lives.range(b.settled.saturating_add(1)..) {
             let charged = w.open.entry(*epoch).or_default();
-            bytes = bytes.saturating_add(life.bytes.saturating_sub(charged.0));
-            objects = objects.saturating_add(life.objects.saturating_sub(charged.1));
-            *charged = (charged.0.max(life.bytes), charged.1.max(life.objects));
+            bytes = bytes.saturating_add(life.bytes.saturating_sub(charged.bytes));
+            objects = objects.saturating_add(life.objects.saturating_sub(charged.objects));
+            charged.bytes = charged.bytes.max(life.bytes);
+            charged.objects = charged.objects.max(life.objects);
         }
-        // settled, oldest first: a newer life began, and nothing landed in
-        // it for SETTLE_MS (or nothing of it is listed: deleted, so old)
-        while let Some((&epoch, _)) = w.open.iter().next() {
-            let quiet = lives.get(&epoch).is_none_or(|l| now_ms.saturating_sub(l.newest_ms) >= SETTLE_MS);
-            let older = newest.is_some_and(|n| epoch < n);
-            if !(older && quiet) && w.open.len() <= OPEN_MAX {
+        // a newer life seen: each before it starts toward settling now
+        for (epoch, open) in w.open.iter_mut() {
+            if newest.is_some_and(|n| *epoch < n) {
+                open.newer_at.get_or_insert(now_ms);
+            }
+        }
+        // settled, oldest first, its growth charged above: SETTLE_MS after
+        // a count first saw a newer life
+        while let Some((&epoch, open)) = w.open.iter().next() {
+            let due = open.newer_at.is_some_and(|at| now_ms.saturating_sub(at) >= SETTLE_MS);
+            if !due && w.open.len() <= OPEN_MAX {
                 break;
             }
             w.open.remove(&epoch);
@@ -191,9 +212,9 @@ mod tests {
         (l, s)
     }
 
-    /// Lives as listed: (epoch, bytes, objects, newest landed at).
-    fn lives(l: &[(u64, u64, u64, i64)]) -> BTreeMap<u64, Life> {
-        l.iter().map(|&(e, bytes, objects, newest_ms)| (e, Life { bytes, objects, newest_ms })).collect()
+    /// Lives as listed: (epoch, bytes, objects).
+    fn lives(l: &[(u64, u64, u64)]) -> BTreeMap<u64, Life> {
+        l.iter().map(|&(e, bytes, objects)| (e, Life { bytes, objects })).collect()
     }
 
     /// A batch's units under each key.
@@ -220,11 +241,11 @@ mod tests {
         let book = PriceBook::defaults();
         let (mut l, mut s) = ledger();
         // before this release: lives 1 to 3 wrote 5 GB; counted, charged nothing
-        let mut w = Written::count(None, &lives(&[(1, 2 * GB, 300, T - 9 * DAY), (2, GB, 100, T - 5 * DAY), (3, 2 * GB, 200, T)]), T);
-        assert_eq!((w.settled, w.open.clone(), w.owed), (2, BTreeMap::from([(3, (2 * GB, 200))]), None));
+        let mut w = Written::count(None, &lives(&[(1, 2 * GB, 300), (2, GB, 100), (3, 2 * GB, 200)]), T);
+        assert_eq!((w.settled, w.open.clone(), w.owed), (2, BTreeMap::from([(3, Open { bytes: 2 * GB, objects: 200, newer_at: None })]), None));
         assert_eq!(w.owed_batch(C), None);
         // life 3 writes a GB more in 128 objects, life 4 a GB in 128
-        let now = lives(&[(1, 2 * GB, 300, T - 9 * DAY), (2, GB, 100, T - 5 * DAY), (3, 3 * GB, 328, T + DAY / 2), (4, GB, 128, T + DAY)]);
+        let now = lives(&[(1, 2 * GB, 300), (2, GB, 100), (3, 3 * GB, 328), (4, GB, 128)]);
         w = Written::count(Some(&w), &now, T + DAY);
         let batch = w.owed_batch(C).expect("owed");
         assert_eq!(units(&batch), (2 * GB, 256));
@@ -232,7 +253,7 @@ mod tests {
         let charged = l.meter(&mut s, &batch, T + DAY, &book).expect("charged");
         assert_eq!(charged.charged, 2 * 38_364, "$0.038364 a GB in 128 objects");
         w.took();
-        // nothing new: nothing owed, and life 3, quiet a day with life 4 after it, settles
+        // nothing new: nothing owed, and life 3, a day after life 4 was first seen, settles
         let (w, owed) = counted(&w, &now, T + 2 * DAY);
         assert_eq!((owed, w.settled, w.open.keys().copied().collect::<Vec<_>>(), w.n), (None, 3, vec![4], 1));
     }
@@ -244,9 +265,9 @@ mod tests {
     /// a moved /data of 5 GB.
     #[test]
     fn a_moved_computers_first_count_charges_nothing_for_the_copy() {
-        let mut w = Written::count(None, &lives(&[(7, 5 * GB, 640, T)]), T);
+        let mut w = Written::count(None, &lives(&[(7, 5 * GB, 640)]), T);
         assert_eq!((w.owed, w.owed_batch(C)), (None, None), "the copy is the platform's");
-        w = Written::count(Some(&w), &lives(&[(7, 5 * GB, 640, T), (8, 100_000_000, 12, T + DAY)]), T + DAY);
+        w = Written::count(Some(&w), &lives(&[(7, 5 * GB, 640), (8, 100_000_000, 12)]), T + DAY);
         assert_eq!(units(&w.owed_batch(C).unwrap()), (100_000_000, 12), "its own life after it, charged");
     }
 
@@ -261,26 +282,41 @@ mod tests {
         let mut w = Written::count(None, &lives(&[]), T);
         assert_eq!((w.settled, w.open.len()), (0, 0), "a new disk: all it writes is its own");
         // life 1 writing: 300 MB in 40 so far
-        let (next, owed) = counted(&w, &lives(&[(1, 300_000_000, 40, T)]), T + 60_000);
+        let (next, owed) = counted(&w, &lives(&[(1, 300_000_000, 40)]), T + 60_000);
         assert_eq!(owed, Some((300_000_000, 40)));
         w = next;
         // its sleep died midway with 50 MB in 7 more shipped; life 2 began; a
         // put of life 1 still in flight lands after this count saw life 2
-        let (next, owed) = counted(&w, &lives(&[(1, 350_000_000, 47, T + 120_000), (2, 10_000_000, 3, T + 180_000)]), T + 200_000);
+        let (next, owed) = counted(&w, &lives(&[(1, 350_000_000, 47), (2, 10_000_000, 3)]), T + 200_000);
         assert_eq!(owed, Some((60_000_000, 10)));
         w = next;
-        let late = lives(&[(1, 358_000_000, 48, T + 210_000), (2, 10_000_000, 3, T + 180_000)]);
+        let late = lives(&[(1, 358_000_000, 48), (2, 10_000_000, 3)]);
         let (next, owed) = counted(&w, &late, T + DAY);
         assert_eq!(owed, Some((8_000_000, 1)), "the late put, charged");
         w = next;
-        assert_eq!(w.settled, 0, "life 1 was not quiet a day yet");
+        assert_eq!(w.settled, 0, "life 2 was first seen less than a day ago");
         // a day later, nothing new: life 1 settles; life 2, the newest, stays open
         let (next, owed) = counted(&w, &late, T + 2 * DAY);
         assert_eq!((owed, next.settled, next.open.keys().copied().collect::<Vec<_>>()), (None, 1, vec![2]));
         w = next;
         // a cleaner deleted life 1's objects: no credit; and it is never counted again
-        let (next, owed) = counted(&w, &lives(&[(1, 900_000_000, 90, T + 3 * DAY), (2, 1_000_000, 1, T + 180_000)]), T + 3 * DAY);
-        assert_eq!((owed, next.open[&2]), (None, (10_000_000, 3)), "settled lives are past, shrinkage no credit");
+        let (next, owed) = counted(&w, &lives(&[(1, 900_000_000, 90), (2, 1_000_000, 1)]), T + 3 * DAY);
+        assert_eq!((owed, next.open[&2].bytes, next.open[&2].objects), (None, 10_000_000, 3), "settled lives are past, shrinkage no credit");
+    }
+
+    /// Goal (Codex on the second head): a life idle a day, whose last put
+    /// lands behind the listing's cursor at the count that first sees a
+    /// newer life, is not settled at that count: the next count, a day on,
+    /// charges the put before it settles.
+    #[test]
+    fn a_late_put_behind_the_cursor_is_charged_before_its_life_settles() {
+        let start = Written::count(None, &lives(&[(9, GB, 128)]), T);
+        // idle a day; then life 10 begins as a last put of life 9 is in flight
+        let (w, owed) = counted(&start, &lives(&[(9, GB, 128), (10, 1_000_000, 1)]), T + 2 * DAY);
+        assert_eq!((owed, w.settled, w.open[&9].newer_at), (Some((1_000_000, 1)), 8, Some(T + 2 * DAY)), "not settled: a newer life only now seen");
+        // the next count lists the late put: charged, then life 9 settles
+        let (w, owed) = counted(&w, &lives(&[(9, GB + 16, 129), (10, 1_000_000, 1)]), T + 3 * DAY);
+        assert_eq!((owed, w.settled), (Some((16, 1)), 9));
     }
 
     /// Goal (replay, restart): its row owed is made again the same until
@@ -292,8 +328,8 @@ mod tests {
     fn its_row_owed_is_the_same_until_taken() {
         let book = PriceBook::defaults();
         let (mut l, mut s) = ledger();
-        let start = Written::count(None, &lives(&[(1, GB, 128, T)]), T);
-        let now = lives(&[(1, GB, 128, T), (2, GB, 128, T + DAY)]);
+        let start = Written::count(None, &lives(&[(1, GB, 128)]), T);
+        let now = lives(&[(1, GB, 128), (2, GB, 128)]);
         let w = Written::count(Some(&start), &now, T + DAY);
         // cut before its write, counted again: the same row
         assert_eq!(Written::count(Some(&start), &now, T + DAY).owed_batch(C), w.owed_batch(C));
@@ -306,13 +342,13 @@ mod tests {
         let replayed = l.meter(&mut s, &again.owed_batch(C).unwrap(), T + DAY + 60_000, &book).unwrap();
         assert_eq!((first.charged, replayed.rows_new), (38_364, first.rows_new), "the same answer: charged once");
         // still owed, a later count adds nothing over it
-        assert_eq!(Written::count(Some(&w), &lives(&[(1, GB, 128, T), (2, 2 * GB, 256, T + DAY)]), T + 2 * DAY), w);
+        assert_eq!(Written::count(Some(&w), &lives(&[(1, GB, 128), (2, 2 * GB, 256)]), T + 2 * DAY), w);
         // taken: its next row takes the next number
         let mut taken = w.clone();
         taken.took();
         assert_eq!((taken.n, taken.owed), (1, None));
         assert_eq!(Written::read(&taken.text()), Some(taken));
-        for bad in ["", "1", "1 2", "1 2 x", "1 2 3:4", "1 2 - 1:2:3", "1 2 - 5:2", "1 2 - 5:2:3 5:2:3", "1 2 3:4:-5", "1 2 3:4:253402300800000"] {
+        for bad in ["", "1", "1 2", "1 2 x", "1 2 3:4", "1 2 - 1:2:3:-", "1 2 - 5:2:3", "1 2 - 5:2:3:- 5:2:3:-", "1 2 - 5:2:3:x", "1 2 3:4:-5", "1 2 3:4:253402300800000"] {
             assert_eq!(Written::read(bad), None, "{bad:?}");
         }
         assert_eq!(Written::read("4 0 -"), Some(Written { settled: 4, ..Written::default() }));

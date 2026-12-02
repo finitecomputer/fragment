@@ -873,8 +873,6 @@ struct Count {
     /// Its disk's prefix, when it is on one.
     disk: Option<String>,
     saves_bytes: u64,
-    /// What its disk's writes were charged up to (`written_of`).
-    written: Option<Written>,
 }
 
 impl Count {
@@ -885,12 +883,11 @@ impl Count {
     async fn counted(&self, env: &Env, sql: &SqlStorage, mut stored: Stored) -> CellResult<Stored> {
         // its disk's objects by life, FPAC's names alone: what each life wrote
         let mut lives: std::collections::BTreeMap<u64, written::Life> = std::collections::BTreeMap::new();
-        let mut by_life = |name: &str, size: u64, put_ms: i64| {
+        let mut by_life = |name: &str, size: u64| {
             if let Some(epoch) = fpac::object_epoch(name) {
                 let life = lives.entry(epoch).or_default();
                 life.bytes = life.bytes.saturating_add(size);
                 life.objects += 1;
-                life.newest_ms = life.newest_ms.max(put_ms);
             }
         };
         let disk = match &self.disk {
@@ -903,9 +900,10 @@ impl Count {
         stored.count(now, self.saves_bytes, disk);
         set_stored_of(sql, &stored)?;
         // and what its disk's lives wrote since the last count, from the same
-        // listing (none with no disk listed)
+        // listing (none with no disk listed), from its row as it is now: a
+        // row owed sent before the listing is taken (Codex on PR 4)
         if self.disk.is_some() {
-            set_written_of(sql, &Written::count(self.written.as_ref(), &lives, now))?;
+            set_written_of(sql, &Written::count(written_of(sql)?.as_ref(), &lives, now))?;
         }
         Ok(stored)
     }
@@ -1983,7 +1981,7 @@ impl ComputerCell {
             stored.at_ms = stored.at_ms.map(|at| at - back_ms);
             self.set_meta(MetaKey::Stored, &stored.text())?;
         }
-        let count = Count { disk: self.lifecycle()?.disk().then(|| fpac::disk_prefix(&id)).flatten(), saves_bytes: self.saves()?.stored_bytes(), written: written_of(&self.sql())? };
+        let count = Count { disk: self.lifecycle()?.disk().then(|| fpac::disk_prefix(&id)).flatten(), saves_bytes: self.saves()?.stored_bytes() };
         let (env, sql, counting) = (self.env.clone(), self.sql(), self.counting.clone());
         counting.set(true);
         Ok(Box::pin(async move {
@@ -4260,7 +4258,7 @@ impl ComputerCell {
                 };
                 let owed = stored.owed_batch(&id).map(|b| b.rows);
                 // and its disk's writes, as charged up to and owed
-                let written = written_of(&self.sql())?.map(|w| json!({ "settled": w.settled, "open": w.open.iter().map(|(e, (b, o))| json!([e, b, o])).collect::<Vec<_>>(), "n": w.n, "owed": w.owed_batch(&id).map(|b| b.rows) }));
+                let written = written_of(&self.sql())?.map(|w| json!({ "settled": w.settled, "open": w.open.iter().map(|(e, o)| json!([e, o.bytes, o.objects, o.newer_at])).collect::<Vec<_>>(), "n": w.n, "owed": w.owed_batch(&id).map(|b| b.rows) }));
                 Ok(json!({ "computer": id, "atMs": stored.at_ms, "savesBytes": stored.saves_bytes, "diskBytes": stored.disk_bytes, "owed": owed, "written": written }))
             }
             // its disk's row (docs/computers.md, "A disk"), as stored
