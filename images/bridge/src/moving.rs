@@ -13,7 +13,7 @@
 //!   databases, copied whole under the hold) go where a restore's check
 //!   would put them back. The daemon's SIGTERM then ships everything and
 //!   posts a clean head.
-//! - `check`: a read-only FPAC mount of that head (FPAC v0.1.2, its own
+//! - `check`: a read-only FPAC mount of that head (FPAC v0.1.2 on, its own
 //!   state and cache, so every byte comes from storage), read back against
 //!   the manifest: every entry, its kind, size, mode, owner, times and
 //!   SHA-256 (a link: its target). Anything else fails the move.
@@ -85,7 +85,7 @@ const CHUNK_BYTES: usize = 1 << 20;
 /// A mount is waited for this long at most (`disk::MOUNT_MS_MAX`).
 const MOUNT_MS_MAX: u64 = 100_000;
 /// The unshipped budget the move's daemons are run with (`fpac mount
-/// --unshipped-max`, FPAC v0.1.3 on): `None` while the pinned FPAC has no
+/// --unshipped-max`, FPAC v0.1.4 on): `None` while the pinned FPAC has no
 /// such flag, its own 4 GiB (`FPAC_UNSHIPPED_BYTES`).
 const UNSHIPPED_BYTES: Option<u64> = None;
 const FPAC_UNSHIPPED_BYTES: u64 = 4 << 30;

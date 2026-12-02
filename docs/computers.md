@@ -739,7 +739,7 @@ authority; after it, its disk is, as a computer made on one.
   all and posts a clean head, which the DO keeps apart from any disk row
   (`move_head`).
 - **The check** (`computer-move check`): its route armed again, handed
-  that head, as the life after it; FPAC's read-only mount (v0.1.2), its
+  that head, as the life after it; FPAC's read-only mount (since v0.1.2), its
   own cache, so every byte comes from storage, reads every file back
   against the copy's manifest: every entry, its kind, size, mode, owner,
   times and SHA-256 (a link: its target). Anything else fails the move.
