@@ -160,10 +160,10 @@ struct Deployment {
     price_book_version: Option<u32>,
     /// The features this deployment runs that ship dark elsewhere
     /// (`FRAGMENT_FLAGS`; FIN-940, `fragment_core::flags`): an object of flag
-    /// names, each `true` (on for everyone), `false`, or `{"people": [npub…],
-    /// "orgs": [id…]}` (on for those alone). A name this release doesn't
-    /// know is refused, so a flag removed with its feature leaves no entry
-    /// behind. Unnamed: off.
+    /// names, each `true` (on for everyone), `false`, or `{"people":
+    /// [npub…]}` (on for them alone). A name this release doesn't know is
+    /// refused, so a flag removed with its feature leaves no entry behind.
+    /// Unnamed: off.
     #[serde(default)]
     flags: Option<Value>,
     /// A branch deployment's test levers (`FRAGMENT_TEST_SECRET`, docs/secrets.md):
