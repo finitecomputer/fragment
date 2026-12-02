@@ -142,6 +142,46 @@ pub fn vault(s: &mut Suite, api: &Api) -> Result<()> {
     }
     s.ok("refused puts with no value leave the secret each named as it was", held(api, "nostr-kept")? == kept_before && held(api, "linear")?["place"] == json!({ "header": "x-api-key", "format": "{}" }), held(api, "nostr-kept")?);
 
+    // with `held`, a put lands only on the secret as its writer read it
+    // (Settings → Secrets): a new one for `none`
+    let read = held(api, "linear")?;
+    let rev = read["revision"].clone();
+    let place = json!({ "header": "x-api-key" });
+    let wider = json!({ "hosts": ["api.linear.app", "uploads.linear.app"], "place": place, "agents": agents, "held": rev });
+    let stale = put(api, &ada, "linear", &json!({ "hosts": ["api.linear.app", "uploads.linear.app"], "place": place, "agents": agents, "held": "0".repeat(64) }))?;
+    let taken = put(api, &ada, "linear", &json!({ "value": sentinel(), "hosts": [], "agents": agents, "held": "none" }))?;
+    let unchanged = held(api, "linear")? == read;
+    let onto = put(api, &ada, "linear", &wider)?;
+    let behind = put(api, &ada, "linear", &json!({ "hosts": ["api.linear.app"], "place": place, "agents": agents, "held": rev }))?;
+    let widened = held(api, "linear")?;
+    let fresh = put(api, &ada, "k-held", &json!({ "value": "v", "hosts": [], "agents": agents, "held": "none" }))?;
+    s.ok(
+        "a put that names the revision it read lands only on that one: a stale one, or `none` for a name kept, is refused (409) and nothing is written; `none` makes a new one; its answer names the revision a list then reads",
+        rev.as_str().is_some_and(|r| r.len() == 64)
+            && stale.status == 409
+            && taken.status == 409
+            && unchanged
+            && onto.status == 200
+            && behind.status == 409
+            && widened["hosts"] == json!(["api.linear.app", "uploads.linear.app"])
+            && widened["revision"] != rev
+            && onto.body["revision"] == widened["revision"]
+            && fresh.status == 200,
+        format!("{stale} {taken} {onto} {behind} {fresh}"),
+    );
+    // as it was, for the checks after
+    put(api, &ada, "linear", &json!({ "hosts": ["api.linear.app"], "place": place, "agents": agents, "held": widened["revision"] }))?;
+    // a removal that names the revision it read the same
+    let k_rev = held(api, "k-held")?["revision"].as_str().unwrap_or_default().to_string();
+    let stale_rm = api.signed(&ada, "DELETE", &format!("/api/vault/k-held?held={}", "0".repeat(64)), None)?;
+    let kept = names(api, &ada)?.1.iter().any(|n| n == "k-held");
+    let removed = api.signed(&ada, "DELETE", &format!("/api/vault/k-held?held={k_rev}"), None)?;
+    s.ok(
+        "a removal that names the revision it read removes only that one: a stale one is refused (409) and the secret stays",
+        stale_rm.status == 409 && kept && removed.status == 200 && removed.body["removed"] == true && !names(api, &ada)?.1.iter().any(|n| n == "k-held"),
+        format!("{stale_rm} {removed}"),
+    );
+
     // who: their own agent, and another person
     let a = api.signed(&agent, "GET", "/api/vault", None)?;
     let p = put(api, &agent, "mine", &json!({ "value": "v", "hosts": ["api.linear.app"], "agents": agents }))?;
@@ -160,20 +200,38 @@ pub fn vault(s: &mut Suite, api: &Api) -> Result<()> {
         format!("{b} {gone}"),
     );
 
-    // a lend: one app's name for a secret, and nothing else of it
+    // a lend: one app's name for a secret, and nothing else of it; advances revision so a concurrent Settings edit cannot wipe it
     let lend = |keys: &Keys, secret: &str, app: &str, key: &str| api.signed(keys, "PUT", &format!("/api/vault/{secret}/apps/{app}"), Some(&json!({ "key": key })));
     let linear_before = held(api, "linear")?;
     let lent = lend(&ada, "linear", "dash--k3x9", "LINEAR")?;
     let renamed = lend(&ada, "linear", "dash--k3x9", "LINEAR_KEY")?;
     let linear_after = held(api, "linear")?;
+    let stale_after_lend = put(api, &ada, "linear", &json!({ "hosts": ["api.linear.app"], "place": linear_before["place"], "agents": agents, "held": linear_before["revision"] }))?;
+    let stale_rm_after_lend = api.signed(&ada, "DELETE", &format!("/api/vault/linear?held={}", linear_before["revision"].as_str().unwrap_or_default()), None)?;
+    let still_lent = held(api, "linear")?;
+    let keep_apps = put(
+        api,
+        &ada,
+        "linear",
+        &json!({ "hosts": ["api.linear.app"], "place": linear_after["place"], "agents": agents, "apps": linear_after["apps"], "held": linear_after["revision"] }),
+    )?;
+    let linear_after = held(api, "linear")?;
     s.ok(
-        "a person lends a secret to an app: its binding alone changes (its hosts, place, agents and setAt as they were), and lent again under another name it is named once",
+        "a person lends a secret to an app: its binding alone changes (its hosts, place, agents and setAt as they were), its revision advances so stale puts/deletes are 409, and lent again under another name it is named once",
         lent.status == 200
             && lent.body["apps"] == json!([{ "app": "dash--k3x9", "key": "LINEAR" }])
+            && lent.body["revision"].as_str().is_some_and(|r| r.len() == 64 && r != linear_before["revision"].as_str().unwrap_or_default())
             && renamed.body["apps"] == json!([{ "app": "dash--k3x9", "key": "LINEAR_KEY" }])
+            && renamed.body["revision"] == still_lent["revision"]
+            && renamed.body["revision"] != lent.body["revision"]
+            && stale_after_lend.status == 409
+            && stale_rm_after_lend.status == 409
+            && still_lent["apps"] == json!([{ "app": "dash--k3x9", "key": "LINEAR_KEY" }])
+            && keep_apps.status == 200
+            && linear_after["apps"] == json!([{ "app": "dash--k3x9", "key": "LINEAR_KEY" }])
             && ["hosts", "place", "agents", "setAt"].iter().all(|f| linear_after[*f] == linear_before[*f])
             && !lent.text.contains(&rotated),
-        format!("{lent} {renamed}"),
+        format!("{lent} {renamed} {stale_after_lend} {stale_rm_after_lend} {keep_apps}"),
     );
     let (signer, missing, by_agent, bad_app) = (lend(&ada, "nostr-ada", "dash--k3x9", "NOSTR")?, lend(&ada, "nothing-here", "dash--k3x9", "K")?, lend(&agent, "linear", "dash--k3x9", "K")?, lend(&ada, "linear", "dash", "K")?);
     s.ok(
