@@ -1465,12 +1465,19 @@ impl ComputerCell {
     /// the two within `TELL_MAX_MS` together: a slow owner, as the lane makes one.
     async fn tell_owner_after(&self, lever: Option<MetaKey>) {
         let Ok(Some(owner)) = self.meta(MetaKey::Owner) else { return };
-        if let Some(key) = lever {
-            self.lever_wait(key, SLOW_TELL_MAX_MS).await;
-        }
-        if let Err(error) = tell_changed(&self.env, &owner).await {
-            console_error!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "told": "owner", "error": error }));
-        }
+        let told = async {
+            if let Some(key) = lever {
+                self.lever_wait(key, SLOW_TELL_MAX_MS).await;
+            }
+            crate::principal::ask(&self.env, &owner, &crate::principal::calls::Changed {}).await
+        };
+        let bound = Delay::from(std::time::Duration::from_millis(TELL_MAX_MS));
+        let error = match futures_util::future::select(Box::pin(told), Box::pin(bound)).await {
+            futures_util::future::Either::Left((Ok(()), _)) => return,
+            futures_util::future::Either::Left((Err(e), _)) => e.message,
+            futures_util::future::Either::Right(_) => format!("no answer in {TELL_MAX_MS} ms: gone on without it"),
+        };
+        console_error!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "told": "owner", "error": error }));
     }
 
     /// `answer`, when asked for and still empty, takes the view as its
@@ -1888,11 +1895,23 @@ impl ComputerCell {
                 return console_error!("computer stored: not counted: {}", e.message);
             }
         };
-        let retry = self.stored_retry_ms.clone();
+        // what its owner is shown of it (`kept`, maybe `stored_large`)
+        // changes with a count that lands after its alarm compared what it
+        // tells: their open pages read it again, after the count and its
+        // send, off their bound (Codex on #1631)
+        let (retry, env, before) = (self.stored_retry_ms.clone(), self.env.clone(), self.stored_shown().and_then(|s| s.at_ms));
+        let owner = self.meta(MetaKey::Owner).ok().flatten();
         worker::wasm_bindgen_futures::spawn_local(async move {
             let bound = Delay::from(std::time::Duration::from_millis(STORED_PASS_MS as u64));
             let error = match futures_util::future::select(Box::pin(task), Box::pin(bound)).await {
-                futures_util::future::Either::Left((Ok(_), _)) => return,
+                futures_util::future::Either::Left((Ok(stored), _)) => {
+                    if let (true, Some(owner)) = (stored.at_ms != before, owner) {
+                        if let Err(error) = tell_changed(&env, &owner).await {
+                            console_error!("{}", json!({ "told": "owner", "counted": true, "error": error }));
+                        }
+                    }
+                    return;
+                }
                 futures_util::future::Either::Left((Err(e), _)) => e.message,
                 futures_util::future::Either::Right(_) => format!("not done in {STORED_PASS_MS} ms"),
             };
@@ -1937,12 +1956,6 @@ impl ComputerCell {
             // a row owed goes before any count after it: the count is the next pass's
             if stored.owed_from_ms.is_none() && js::now_ms() >= stored.due_ms() {
                 stored = count.counted(&env, &sql, stored).await?;
-                // what its owner is shown of it changed (`kept`, maybe
-                // `stored_large`) after its alarm compared what it tells:
-                // their open pages read it again, best effort
-                if let Err(error) = tell_changed(&env, &owner).await {
-                    console_error!("{}", json!({ "computer": id, "told": "owner", "counted": true, "error": error }));
-                }
             }
             if send {
                 stored = send_stored(&env, &sql, &id, &owner, stored).await?;
