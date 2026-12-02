@@ -309,8 +309,8 @@ refuses to.
 
 - `systemctl is-active macrofiche` prints `active`;
 - `curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8792/api/repos`
-  prints `401`: macrofiche answers, and refuses a call Fragment didn't
-  sign.
+  prints `401` within a few seconds of the start: macrofiche answers, and
+  refuses a call Fragment didn't sign.
 
 ## Step 7. Names, DNS and the certificate
 

@@ -150,7 +150,11 @@ Restore onto a box built with [install.md](install.md) Steps 2 to 11, at
 the same commits as the backup, with Fragment stopped:
 
 1. In the box: `sudo systemctl stop fragment-box macrofiche`.
-2. Restore every item in the backup to the same path.
+2. Move the current folders aside first, so nothing newer than the backup
+   stays mixed in with it: `mv ~/src/fragment/cell/.celld/dev
+   ~/src/fragment/cell/.celld/dev.before-restore`, and the same for
+   `~/src/fragment/target/devstack` and `~/fragment-box/macrofiche/state`.
+   Then restore every item in the backup to the same path.
 3. `sudo systemctl daemon-reload && sudo systemctl start macrofiche fragment-box`.
 4. Sign in, and check that a person's agents, chats, files and apps are
    there.
@@ -191,10 +195,12 @@ the engine changed with it.
 3. If celld changed, build the new one as in
    [Step 5](install.md#step-5-celld), at its new commit. Keep the old
    binary: the `celld` link names the one in use.
-4. If macrofiche changed, build the new one as in
-   [Step 6](install.md#step-6-fragment), at its new commit, and keep the
-   old binary: the `macrofiche` link names the one in use. Then `sudo
-   systemctl stop fragment-box && sudo systemctl restart macrofiche`.
+4. If macrofiche changed, stop Fragment and macrofiche first (`sudo
+   systemctl stop fragment-box macrofiche`): building it replaces the git
+   it runs. Build the new one as in [Step 6](install.md#step-6-fragment),
+   at its new commit, its git included, and keep the old binary: the
+   `macrofiche` link names the one in use. Then `sudo systemctl start
+   macrofiche`.
 5. `sudo systemctl restart fragment-box`. Watch the log, sign in once,
    and check that the SELF-FENCE count stays at 0.
 6. If the engine changed, upgrade it only when no agent's computer is
@@ -208,9 +214,11 @@ the agents' system image from that folder.
 Keep the previous Fragment commit, the previous `celld-<commit>` and
 `macrofiche-<commit>` binaries, and the engine's previous binaries.
 
-- **To roll back:** stop Fragment, check out the previous commit, point
-  the `celld` link (and the `macrofiche` link, if it changed) back at the
-  previous binary, restart macrofiche if it changed, and start Fragment.
+- **To roll back:** stop Fragment, check out the previous commit, and
+  point the `celld` link back at the previous binary. If macrofiche
+  changed, stop it too, point the `macrofiche` link back, and build its
+  git again at the previous macrofiche commit (Step 6's `cargo xtask
+  engine` line), then start macrofiche. Start Fragment.
 - **If the release notes say a release changed how data is stored,**
   don't check out the older commit. Restore the backup taken before the
   upgrade instead.
