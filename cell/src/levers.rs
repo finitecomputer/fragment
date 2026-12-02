@@ -8,7 +8,7 @@
 //!   POST /api/test/ledger   {identity, op, …}: a lever on that person's ledger
 //!   POST /api/test/keys     {fragment, op, …}: seal or open as that fragment
 //!   POST /api/test/fragment {fragment, op, …}: a lever on that fragment
-//!   POST /api/test/computer {computer, op, …}: a lever on that computer (kill, saves, fail-saves, hang-backups, alive-check, always-on, fail-restore, fpac, fpac-head)
+//!   POST /api/test/computer {computer, op, …}: a lever on that computer (kill, saves, fail-saves, hang-backups, alive-check, always-on, fail-restore, fpac, fpac-head, clock)
 //!   POST /api/test/registry {…}: a lever on the registry (the whole deployment's)
 //!   POST /api/test/mail     {to, subject, text}: one message, as the platform sends it
 //!
@@ -200,7 +200,7 @@ pub async fn route(mut req: Request, env: &Env, cfg: &Config, rest: &[&str]) -> 
             /// `times` is `fail-saves`', `fail-starts`' and
             /// `fail-takeover-destroys`', `on` is `always-on`'s, `ms` is
             /// `hang-backups`', `alive-check`'s, `slow-tell`'s, `slow-start-tell`'s,
-            /// `stall-failing-start`'s and `alarm-in`'s, `freeze` is `alive-check`'s,
+            /// `stall-failing-start`'s, `alarm-in`'s and `clock`'s, `freeze` is `alive-check`'s,
             /// `generation` is `exit`'s, `agent`
             /// and `row` are `legacy-grants`', `provider` is `legacy-own-key`'s
             /// and `legacy-sign-in`'s, `key` is `legacy-own-key`'s,

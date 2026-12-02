@@ -69,6 +69,12 @@ pub(crate) async fn invoke(obj: &JsValue, method: &str, args: &[JsValue]) -> Cel
     settle(out).await.map_err(|e| CellError::host(format!("{method}: {}", js_message(&e))))
 }
 
+/// `obj.method(...args)` for a method that answers at once (no promise),
+/// its answer as it is: a computer's `ContainerHost`'s `clock`.
+pub(crate) fn invoke_now(obj: &JsValue, method: &str, args: &[JsValue]) -> CellResult<JsValue> {
+    call(obj, method, args).map_err(|e| CellError::host(format!("{method}: {}", js_message(&e))))
+}
+
 /// `obj[key]`.
 pub(crate) fn property(obj: &JsValue, key: &str) -> CellResult<JsValue> {
     get(obj, key)

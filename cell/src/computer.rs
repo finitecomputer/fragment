@@ -56,12 +56,12 @@ use std::collections::BTreeMap;
 use fragment_core::catalog::{self, AccountHost, Kind, Takes};
 use fragment_core::computer::{
     alive, awake_batch, disk_of_df, disk_of_sizes, sizes_read, unplanned_start, reads_disk_after, restore_found_no_room, does_simplex, image_running, notices, said, valid_version, version_running, Action, Alive, Event, Images, Lifecycle, NotChosen, Phase, Plan as Restore, Rules, VaultAsked, Save, SaveNote, Saves, Saving, Socket, Step, Wake, ALARM_LATE_MS, ALIVE_MS, DISK_ALIVE_MS, DISK_DRAIN_MS, DISK_EXIT_WAIT_MS, DISK_READ, HOLD_DEADLINE_MS, HOLD_WAIT_MS, SAVE_DEADLINE_MS,
-    SAVED_DIRS, SLEEP_DEADLINE_MS, START_DEADLINE_MS, STARTS_OWED_MAX, STORED_LIST_MS, STORED_PASS_MS, Stored,
+    SAVED_DIRS, SLEEP_DEADLINE_MS, START_DEADLINE_MS, STARTS_OWED_MAX, STORED_LIST_MS, STORED_PASS_MS, TAKE_OVER_RETRY_MS, Stored,
 };
 use fragment_core::computer::fpac;
 use fragment_core::computer::start_line::{self, DiskFacts, Facts, SleepFacts, Starts, Woke};
 use fragment_core::ledger::uses::{self, Used};
-use fragment_core::ledger::{Month, Spend};
+use fragment_core::ledger::{Meter, Month, Spend};
 use fragment_core::own_signin;
 use fragment_core::price::Usage;
 use fragment_core::swap::{self, Placeholder, Plan};
@@ -248,12 +248,15 @@ const SLOW_TELL_MAX_MS: u64 = 30_000;
 const TELL_MAX_MS: u64 = 3_000;
 /// The lever's `stall-failing-start` waits at most this.
 const STALL_FAILING_START_MAX_MS: u64 = 10 * 60_000;
-/// A takeover that failed (`take_over`) is tried again by an alarm within
-/// this: each try is one destroy, or one adopt, of a container, never a
-/// tight loop past a deadline already gone.
-const TAKE_OVER_RETRY_MS: i64 = 60_000;
 /// The lever's `fail-starts` and `fail-takeover-destroys` count at most this.
 const LEVER_FAILS_MAX: u32 = 10;
+/// The lever's `clock` moves a computer's clock on by at most this at once:
+/// longer than any deadline a test drives (a start's, 15 minutes), and a
+/// day at most, so a slip in a test never puts it years ahead.
+const CLOCK_MOVE_MAX_MS: u32 = 24 * 3_600_000;
+/// A wait on a clock the lever may move (`wait_clock`) looks at it again
+/// this often, so a move ends it within this.
+const CLOCK_LOOK_MS: i64 = 100;
 /// A pass of deletes of the records let go of (`forget`) ends within this:
 /// an R2 delete answers in well under a second, and what a pass leaves is
 /// the next save's, as a delete that failed is.
@@ -453,6 +456,10 @@ enum MetaKey {
     /// What it last counted of what it keeps in the bucket, and the row
     /// that count left owed to its owner's ledger (`fragment_core::computer::Stored`).
     Stored,
+    /// How far the test lever `clock` moved its clock on from real time,
+    /// in ms (`ComputerCell::now`). Only ever grows; read on a local test
+    /// fleet alone.
+    Clock,
 }
 
 impl MetaKey {
@@ -493,7 +500,35 @@ impl MetaKey {
             MetaKey::Sizes => "sizes",
             MetaKey::SimplexMoves => "simplex_moves",
             MetaKey::Stored => "stored",
+            MetaKey::Clock => "clock",
         }
+    }
+}
+
+/// A computer's clock (`ComputerCell::clock`), as a task of its own holds
+/// it (a count of what it keeps, a hand-over of its uses): its offset from
+/// real time, which only the lever moves.
+#[derive(Clone, Copy)]
+struct Clock {
+    offset_ms: i64,
+}
+
+impl Clock {
+    fn now(self) -> i64 {
+        js::now_ms() + self.offset_ms
+    }
+
+    /// `meter`, as its owner's ledger is handed it: its rows' times (on
+    /// this clock) less the lever's offset, so the ledger's own checks of
+    /// time (`CLOCK_SKEW_MS`, a row's month) read real time, as every
+    /// other object keeps. Its references keep this clock's times: names,
+    /// which nothing compares. A row taken before a later move reads
+    /// earlier than it was, never later.
+    fn real(self, mut meter: Meter) -> Meter {
+        for row in &mut meter.rows {
+            row.at_ms -= self.offset_ms;
+        }
+        meter
     }
 }
 
@@ -663,6 +698,9 @@ pub struct ComputerCell {
     /// again no sooner than this (`stored_due`). In memory only: a new
     /// activation tries at once.
     stored_retry_ms: Rc<std::cell::Cell<i64>>,
+    /// Its clock's offset from real time (`MetaKey::Clock`), as this
+    /// isolate read it or the lever moved it (`clock`): none until read.
+    clock_offset: std::cell::Cell<Option<i64>>,
 }
 
 #[cfg(not(feature = "admin"))]
@@ -701,6 +739,7 @@ impl DurableObject for ComputerCell {
             failing_sets: RefCell::default(),
             counting: Rc::new(std::cell::Cell::new(false)),
             stored_retry_ms: Rc::new(std::cell::Cell::new(0)),
+            clock_offset: std::cell::Cell::new(None),
         }
     }
 
@@ -743,7 +782,7 @@ impl DurableObject for ComputerCell {
             Ok(false) => false,
         };
         if unarmed {
-            self.alarm_by(js::now_ms() + TAKE_OVER_RETRY_MS).await.map_err(|e| worker::Error::RustError(e.message))?;
+            self.alarm_by(self.now() + TAKE_OVER_RETRY_MS).await.map_err(|e| worker::Error::RustError(e.message))?;
         }
         if let Err(e) = made {
             console_error!("computer alarm: its id unread, again in {TAKE_OVER_RETRY_MS} ms: {}", e.message);
@@ -807,9 +846,10 @@ fn set_stored_of(sql: &SqlStorage, stored: &Stored) -> CellResult<()> {
 /// Sends the row `stored` owes to `owner`'s ledger, and forgets it once the
 /// ledger has it, charged now or before, or refused for good (logged: a
 /// refusal changed nothing there). A ledger that did not answer keeps it
-/// owed, sent again `STORED_RETRY_MS` later (`stored_due`).
-async fn send_stored(env: &Env, sql: &SqlStorage, id: &str, owner: &str, mut stored: Stored) -> CellResult<Stored> {
-    let Some(batch) = stored.owed_batch(id) else { return Ok(stored) };
+/// owed, sent again `STORED_RETRY_MS` later (`stored_due`). Its row's
+/// time in real time (`Clock::real`).
+async fn send_stored(env: &Env, sql: &SqlStorage, id: &str, owner: &str, mut stored: Stored, clock: Clock) -> CellResult<Stored> {
+    let Some(batch) = stored.owed_batch(id).map(|b| clock.real(b)) else { return Ok(stored) };
     match crate::ledger::ask(env, owner, &batch).await {
         Ok(metered) if metered.refused.is_empty() => {}
         Ok(metered) => console_error!("computer stored: {} refused: {:?}", batch.batch, metered.refused.first().map(|r| &r.why)),
@@ -827,6 +867,8 @@ struct Count {
     /// Its disk's prefix, when it is on one.
     disk: Option<String>,
     saves_bytes: u64,
+    /// Its computer's clock, which its count's time reads.
+    clock: Clock,
 }
 
 impl Count {
@@ -836,12 +878,13 @@ impl Count {
     /// nothing but the whole of it.
     async fn counted(&self, env: &Env, sql: &SqlStorage, mut stored: Stored) -> CellResult<Stored> {
         let disk = match &self.disk {
+            // the listing's own bound is real time, as js.rs reads it
             Some(prefix) => js::blob_bytes_under(env, js::BLOBS, prefix, STORED_LIST_PAGES, js::now_ms() + STORED_LIST_MS)
                 .await?
                 .ok_or_else(|| CellError::host(format!("its disk was not listed whole in one pass ({STORED_LIST_PAGES} pages, {STORED_LIST_MS} ms): not counted this time")))?,
             None => 0,
         };
-        stored.count(js::now_ms(), self.saves_bytes, disk);
+        stored.count(self.clock.now(), self.saves_bytes, disk);
         set_stored_of(sql, &stored)?;
         Ok(stored)
     }
@@ -1257,7 +1300,60 @@ impl ComputerCell {
         if host.is_undefined() {
             return Err(CellError::host("this Durable Object has no container host (entry.mjs's Computer class)"));
         }
+        // its steps' bounds read its clock: told it before each call where
+        // it moves (a new isolate's host knows only real time)
+        if self.clock_moves() {
+            js::invoke_now(&host, "clock", &[JsValue::from_f64(self.clock().offset_ms as f64)])?;
+        }
         Ok(host)
+    }
+
+    /// Whether its clock can move: on a local test fleet alone (the lever
+    /// `clock`). A preview's computers bill real time, and production has no
+    /// levers.
+    fn clock_moves(&self) -> bool {
+        self.cfg.test_hooks && !self.cfg.levers_scoped
+    }
+
+    /// Its clock (docs/api.md, Test levers): real time, which a local test
+    /// fleet's lever `clock` moves on, so a test drives its deadlines rather
+    /// than wait them out (the engineering style's gates: the clock is one
+    /// a test shims). Whatever it decides by reads it: its lifecycle's
+    /// events and alarms, its saves' and counts' times, its tickets, the
+    /// levers' waits (`wait_clock`), and its container host's bounds
+    /// (entry.mjs `clock`). Elsewhere it is real time, read from nothing.
+    fn clock(&self) -> Clock {
+        if !self.clock_moves() {
+            return Clock { offset_ms: 0 };
+        }
+        if let Some(offset_ms) = self.clock_offset.get() {
+            return Clock { offset_ms };
+        }
+        // a read that failed is real time, read again next time
+        let Ok(kept) = self.meta(MetaKey::Clock) else { return Clock { offset_ms: 0 } };
+        let offset_ms = kept.map_or(0, |ms| ms.parse::<i64>().expect("the clock's offset is the lever's whole ms"));
+        assert!(offset_ms >= 0, "a computer's clock only moves on");
+        self.clock_offset.set(Some(offset_ms));
+        Clock { offset_ms }
+    }
+
+    /// Now, on its clock (`clock`).
+    fn now(&self) -> i64 {
+        self.clock().now()
+    }
+
+    /// Waits until its clock is `ms` on (the levers' waits), looking at it
+    /// every `CLOCK_LOOK_MS`, so the lever's move ends it at once. Bounded:
+    /// the clock never runs slower than real time, so it ends within `ms`.
+    async fn wait_clock(&self, ms: i64) {
+        let until = self.now() + ms;
+        loop {
+            let left = until - self.now();
+            if left <= 0 {
+                return;
+            }
+            Delay::from(std::time::Duration::from_millis(left.min(CLOCK_LOOK_MS) as u64)).await;
+        }
     }
 
     async fn call(&self, method: &str, args: &[JsValue]) -> CellResult<JsValue> {
@@ -1296,7 +1392,7 @@ impl ComputerCell {
     /// `drive_with`, its answer taken as its start is owed when `answer` is
     /// asked for (an owner's restart: `drive_events`).
     async fn drive_answering(&self, first: Option<Event>, asked: bool, mut answer: Option<&mut Option<Unasked>>) -> CellResult<Option<String>> {
-        let told = (self.notices()?, phase_told(&self.lifecycle()?));
+        let told = (self.notices()?, phase_told(&self.lifecycle()?, self.now()));
         // a deploy since its last look is news, told as any change is
         self.look_logged().await;
         let mut refused = self.drive_events(first, answer.as_deref_mut()).await;
@@ -1304,13 +1400,13 @@ impl ComputerCell {
             // bounded: the lifecycle owes at most STARTS_OWED_MAX in a row
             for _ in 0..STARTS_OWED_MAX {
                 let Ok(said) = &refused else { break };
-                if !self.lifecycle()?.start_due(js::now_ms()) {
+                if !self.lifecycle()?.start_due(self.now()) {
                     break;
                 }
                 let said = said.clone();
                 refused = self.drive_events(Some(Event::Alarm), None).await.map(|again| said.or(again));
             }
-            if refused.is_ok() && self.lifecycle()?.start_due(js::now_ms()) {
+            if refused.is_ok() && self.lifecycle()?.start_due(self.now()) {
                 // past the lifecycle's own bound: its alarm makes the next
                 console_error!("{}", json!({ "computer": self.meta(MetaKey::Id)?, "starts": "owed past the bound", "max": STARTS_OWED_MAX }));
             }
@@ -1323,7 +1419,7 @@ impl ComputerCell {
         // what its owner is told changed (its notices, or its phase): their
         // open pages read it again (whatever the events did, a step that
         // failed half way included)
-        if self.notices().and_then(|n| Ok((n, phase_told(&self.lifecycle()?)))).is_ok_and(|now| now != told) {
+        if self.notices().and_then(|n| Ok((n, phase_told(&self.lifecycle()?, self.now())))).is_ok_and(|now| now != told) {
             self.tell_owner().await;
         }
         refused
@@ -1343,13 +1439,15 @@ impl ComputerCell {
     }
 
     /// A lever's wait (`key`'s ms, at most `max_ms`), taken once: the wait
-    /// `slow-tell` and `stall-failing-start` put where they say.
+    /// `slow-tell` and `stall-failing-start` put where they say. On its
+    /// clock (`wait_clock`): a test that has seen what it waits for there
+    /// moves the clock on, rather than wait it out.
     async fn lever_wait(&self, key: MetaKey, max_ms: u64) {
         let Ok(Some(ms)) = self.meta(key) else { return };
         let _ = self.delete_meta(key);
         let ms = ms.parse::<u64>().unwrap_or(0).min(max_ms);
         console_log!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "lever": key.key(), "waits": ms }));
-        Delay::from(std::time::Duration::from_millis(ms)).await;
+        self.wait_clock(ms as i64).await;
     }
 
     /// What its owner is told of it now (`fragment_core::computer::notices`).
@@ -1367,7 +1465,7 @@ impl ComputerCell {
     /// What its owner is told now, in words (FIN-458, `GET /api/notices`).
     fn said(&self) -> CellResult<Vec<fragment_proto::notice::Notice>> {
         let (id, life) = (self.must(MetaKey::Id)?, self.lifecycle()?);
-        let facts = said::Facts { computer: &id, generation: life.generation(), always_on: life.always_on(), support: self.cfg.support_url.as_deref(), now_ms: js::now_ms() };
+        let facts = said::Facts { computer: &id, generation: life.generation(), always_on: life.always_on(), support: self.cfg.support_url.as_deref(), now_ms: self.now() };
         Ok(said::said(&notices(&life, &self.saves()?, &self.images()?, &self.rules()), &facts))
     }
 
@@ -1387,7 +1485,7 @@ impl ComputerCell {
     /// limit, no check.
     fn within_hour(&self, provider: &catalog::Provider) -> CellResult<()> {
         let Some(max) = provider.calls_an_hour else { return Ok(()) };
-        self.key_hour(&provider.name)?.take(max, js::now_ms()).map_err(|wait| {
+        self.key_hour(&provider.name)?.take(max, self.now()).map_err(|wait| {
             let minutes = wait.div_euclid(60_000) + 1;
             CellError::new(ErrorCode::RateLimited, format!("{} takes at most {max} calls an hour from this computer: try again in about {minutes} minutes", provider.name)).retry_after(wait.unsigned_abs())
         })
@@ -1404,7 +1502,7 @@ impl ComputerCell {
         for row in providers.iter().filter_map(|p| self.cfg.providers.get(p)).filter(|row| row.calls_an_hour.is_some()) {
             let mut hourly = self.key_hour(&row.name)?;
             // sent already: counted whatever the hour has had
-            let _ = hourly.take(u32::MAX, js::now_ms());
+            let _ = hourly.take(u32::MAX, self.now());
             self.exec(
                 "INSERT INTO key_calls (provider, hour, used) VALUES (?, ?, ?) ON CONFLICT (provider) DO UPDATE SET hour = excluded.hour, used = excluded.used",
                 vec![row.name.as_str().into(), hourly.hour.into(), i64::from(hourly.used).into()],
@@ -1488,7 +1586,7 @@ impl ComputerCell {
     /// make the start and its `Ready` while the request awaited that).
     async fn drive_events(&self, first: Option<Event>, mut answer: Option<&mut Option<Unasked>>) -> CellResult<Option<String>> {
         // a sleep's steps these events lead to end by then (`snapshot_ms`)
-        let until_ms = js::now_ms() + SLEEP_STEPS_MS;
+        let until_ms = self.now() + SLEEP_STEPS_MS;
         let mut queue: Vec<Event> = first.into_iter().collect();
         if let Some(exited) = self.take_over().await? {
             // the event that brought this isolate up applies after the exit
@@ -1507,10 +1605,10 @@ impl ComputerCell {
         // unhold), or at a start or a sleep's end
         while let Some(event) = queue.pop() {
             let mut life = self.lifecycle()?;
-            let was = phase_told(&life);
+            let was = phase_told(&life, self.now());
             let logged = json!(event);
             let applied = event.clone();
-            let now = js::now_ms();
+            let now = self.now();
             // an owner's restart it takes asks its start as it applies
             self.starts.borrow_mut().applying(&applied, &life, now);
             let mut step = life.apply_with(event, now, &rules);
@@ -1524,7 +1622,7 @@ impl ComputerCell {
             }
             console_log!("{line}");
             // the start under way came up, took a turn, or ended: its line
-            log_start(self.starts.borrow_mut().after(&applied, &life, js::now_ms()));
+            log_start(self.starts.borrow_mut().after(&applied, &life, self.now()));
             self.set_meta(MetaKey::Lifecycle, &serde_json::to_string(&life).map_err(|e| CellError::host(e.to_string()))?)?;
             // in the same write as the lifecycle (nothing awaits between), and
             // before its actions: the start it may make reads how this life ended
@@ -1537,7 +1635,7 @@ impl ComputerCell {
                 SaveNote::Clear => self.delete_meta(MetaKey::SaveNote)?,
             }
             if let Some(slot) = answer.as_deref_mut().filter(|slot| slot.is_none()) {
-                if life.starting(js::now_ms()) {
+                if life.starting(self.now()) {
                     *slot = Some(self.view_unasked()?);
                 }
             }
@@ -1548,7 +1646,7 @@ impl ComputerCell {
             // never a task of its own: background work on a lifecycle route
             // slowed container destroys (#1343)
             let start = step.actions.iter().find_map(|a| if let Action::Start { generation } = a { Some(*generation) } else { None });
-            if let Some(g) = start.filter(|_| phase_told(&life) != was) {
+            if let Some(g) = start.filter(|_| phase_told(&life, self.now()) != was) {
                 self.tell_owner_after(Some(MetaKey::SlowStartTell)).await;
                 // what came in as it was told (its owner's sleep, a newer
                 // wake) may have ended this start: then none is made
@@ -1583,7 +1681,15 @@ impl ComputerCell {
         if self.adopted.get() {
             return Ok(None);
         }
-        let _taking = self.taking_over.lock().await;
+        let _taking = match self.taking_over.try_lock() {
+            Some(taking) => taking,
+            None => {
+                // an event that comes as another takes it over waits for
+                // that (a test sees it here, then lets the other end)
+                console_log!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "take_over": "waits" }));
+                self.taking_over.lock().await
+            }
+        };
         if self.adopted.get() {
             // the event it waited for took it over (what that asked is
             // stored: nothing awaits between this lock's release and it)
@@ -1594,19 +1700,27 @@ impl ComputerCell {
             self.adopted.set(true);
         }
         if let Err(e) = &found {
-            let at = js::now_ms() + TAKE_OVER_RETRY_MS;
+            let now = self.now();
+            let at = now + TAKE_OVER_RETRY_MS;
             let kept = self.alarm_by(at).await;
-            console_error!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "take_over": e.message, "again_by": at, "alarm": kept.err().map(|e| e.message) }));
+            console_error!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "take_over": e.message, "at": now, "again_by": at, "alarm": kept.err().map(|e| e.message) }));
         }
         found
     }
 
     /// The DO's alarm fires by `at`: one due sooner stays.
     async fn alarm_by(&self, at: i64) -> CellResult<()> {
-        if self.state.storage().get_alarm().await?.is_some_and(|set| set <= at) {
+        if self.alarm_due().await?.is_some_and(|set| set <= at) {
             return Ok(());
         }
         self.alarm_at(Some(at)).await
+    }
+
+    /// When its alarm is set to fire, on its clock (the runtime keeps it in
+    /// real time).
+    async fn alarm_due(&self) -> CellResult<Option<i64>> {
+        let offset_ms = self.clock().offset_ms;
+        Ok(self.state.storage().get_alarm().await?.map(|real| real + offset_ms))
     }
 
     /// A new isolate's first look (lesson 6): a container its lifecycle says
@@ -1673,7 +1787,9 @@ impl ComputerCell {
         };
         let storage = self.state.storage();
         match at {
-            Some(ms) => storage.set_alarm(ScheduledTime::new(js_sys::Date::new(&JsValue::from_f64(ms as f64)))).await?,
+            // `at` is on its clock, the runtime's alarm in real time: one the
+            // lever's move left due fires at once
+            Some(ms) => storage.set_alarm(ScheduledTime::new(js_sys::Date::new(&JsValue::from_f64((ms - self.clock().offset_ms) as f64)))).await?,
             None => storage.delete_alarm().await?,
         }
         Ok(())
@@ -1725,7 +1841,7 @@ impl ComputerCell {
     /// credit, no wakes). A computer already up is not asked about. A
     /// ledger that does not answer lets it wake (docs/ledger.md).
     async fn wake(&self, why: Wake) -> CellResult<()> {
-        let asked = js::now_ms();
+        let asked = self.now();
         if !matches!(self.lifecycle()?.phase, Phase::Awake { .. } | Phase::Starting { .. }) {
             self.may_start(json!(why)).await?;
             // what the start it brings counts its time from (a read that
@@ -1812,16 +1928,16 @@ impl ComputerCell {
     /// of its own, holding its own handles, which a computer gone mid-way
     /// leaves to the next look: taken once by its id, nothing counts twice.
     fn uses_later(&self) {
-        if self.wiped.get() || js::now_ms() < self.uses_due_ms.get() {
+        if self.wiped.get() || self.now() < self.uses_due_ms.get() {
             return;
         }
         self.uses_due_ms.set(i64::MAX);
         let (Ok(Some(id)), Ok(Some(owner))) = (self.meta(MetaKey::Id), self.meta(MetaKey::Owner)) else { return };
-        let (sql, env, due) = (self.sql(), self.env.clone(), self.uses_due_ms.clone());
+        let (sql, env, due, clock) = (self.sql(), self.env.clone(), self.uses_due_ms.clone(), self.clock());
         worker::wasm_bindgen_futures::spawn_local(async move {
             if let Err(e) = hand_over_uses(&sql, &env, &id, &owner).await {
                 console_error!("{}", json!({ "computer": id, "uses_owed": "failed", "error": e.message }));
-                due.set(js::now_ms() + USES_RETRY_MS);
+                due.set(clock.now() + USES_RETRY_MS);
             }
         });
     }
@@ -1842,7 +1958,7 @@ impl ComputerCell {
         let Some((first, _)) = intervals.first().copied() else { return Ok(()) };
         let last = intervals.last().map_or(first, |(from, _)| *from);
         let (meter, too_long) = awake_batch(&id, &intervals);
-        if let Some(meter) = meter {
+        if let Some(meter) = meter.map(|m| self.clock().real(m)) {
             let metered = crate::ledger::ask(&self.env, &owner, &meter).await.map_err(CellError::from)?;
             for r in &metered.refused {
                 // a row the ledger refused changed nothing there: it is logged, not kept
@@ -1871,7 +1987,7 @@ impl ComputerCell {
         if self.wiped.get() || self.meta(MetaKey::Id)?.is_none() || self.meta(MetaKey::Owner)?.is_none() {
             return Ok(None);
         }
-        let now = js::now_ms();
+        let now = self.now();
         let stored = self.stored()?;
         let due = if self.counting.get() { now + STORED_PASS_MS } else if stored.owed_from_ms.is_some() { i64::MIN } else { stored.due_ms() };
         Ok(Some(due.max(self.stored_retry_ms.get()).max(now)))
@@ -1885,13 +2001,13 @@ impl ComputerCell {
     /// wrote nothing it would not write again, and is tried again after
     /// `STORED_RETRY_MS`.
     fn count_stored_later(&self) {
-        if !self.stored_due().is_ok_and(|due| due.is_some_and(|at| at <= js::now_ms())) {
+        if !self.stored_due().is_ok_and(|due| due.is_some_and(|at| at <= self.now())) {
             return;
         }
         let task = match self.count_task(0, true) {
             Ok(task) => task,
             Err(e) => {
-                self.stored_retry_ms.set(js::now_ms() + STORED_RETRY_MS);
+                self.stored_retry_ms.set(self.now() + STORED_RETRY_MS);
                 return console_error!("computer stored: not counted: {}", e.message);
             }
         };
@@ -1899,7 +2015,7 @@ impl ComputerCell {
         // changes with a count that lands after its alarm compared what it
         // tells: their open pages read it again, after the count and its
         // send, off their bound (Codex on #1631)
-        let (retry, env, before) = (self.stored_retry_ms.clone(), self.env.clone(), self.stored_shown().map(|s| (s.at_ms, s.owed_from_ms)));
+        let (retry, env, before, clock) = (self.stored_retry_ms.clone(), self.env.clone(), self.stored_shown().map(|s| (s.at_ms, s.owed_from_ms)), self.clock());
         let owner = self.meta(MetaKey::Owner).ok().flatten();
         worker::wasm_bindgen_futures::spawn_local(async move {
             let bound = Delay::from(std::time::Duration::from_millis(STORED_PASS_MS as u64));
@@ -1917,7 +2033,7 @@ impl ComputerCell {
                 futures_util::future::Either::Left((Err(e), _)) => e.message,
                 futures_util::future::Either::Right(_) => format!("not done in {STORED_PASS_MS} ms"),
             };
-            retry.set(js::now_ms() + STORED_RETRY_MS);
+            retry.set(clock.now() + STORED_RETRY_MS);
             console_error!("computer stored: not counted: {error}");
         });
     }
@@ -1928,7 +2044,7 @@ impl ComputerCell {
     async fn count_stored(&self, back_ms: i64, send: bool) -> CellResult<Stored> {
         let counted = self.count_task(back_ms, send)?.await;
         if counted.is_err() {
-            self.stored_retry_ms.set(js::now_ms() + STORED_RETRY_MS);
+            self.stored_retry_ms.set(self.now() + STORED_RETRY_MS);
         }
         counted
     }
@@ -1950,17 +2066,18 @@ impl ComputerCell {
             stored.at_ms = stored.at_ms.map(|at| at - back_ms);
             self.set_meta(MetaKey::Stored, &stored.text())?;
         }
-        let count = Count { disk: self.lifecycle()?.disk().then(|| fpac::disk_prefix(&id)).flatten(), saves_bytes: self.saves()?.stored_bytes() };
+        let clock = self.clock();
+        let count = Count { disk: self.lifecycle()?.disk().then(|| fpac::disk_prefix(&id)).flatten(), saves_bytes: self.saves()?.stored_bytes(), clock };
         let (env, sql, counting) = (self.env.clone(), self.sql(), self.counting.clone());
         counting.set(true);
         Ok(Box::pin(async move {
             let _ends = Ends(counting);
             // a row owed goes before any count after it: the count is the next pass's
-            if stored.owed_from_ms.is_none() && js::now_ms() >= stored.due_ms() {
+            if stored.owed_from_ms.is_none() && clock.now() >= stored.due_ms() {
                 stored = count.counted(&env, &sql, stored).await?;
             }
             if send {
-                stored = send_stored(&env, &sql, &id, &owner, stored).await?;
+                stored = send_stored(&env, &sql, &id, &owner, stored, clock).await?;
             }
             Ok(stored)
         }))
@@ -2189,7 +2306,7 @@ impl ComputerCell {
         let mut props = json!({ "prefix": prefix, "name": name, "epoch": generation, "volume": disk.volume, "head": disk.head.map(|h| h.encode()) });
         // the lever's outage (`fpac-refuse-at-stop`): its route answers 503
         // until then, to map pages' gets alone when `refusePages`
-        if let Some((until, pages)) = self.refuse_until.get().filter(|(u, _)| *u > js::now_ms()) {
+        if let Some((until, pages)) = self.refuse_until.get().filter(|(u, _)| *u > self.now()) {
             props["refuseUntil"] = json!(until);
             props["refusePages"] = json!(pages);
         }
@@ -2209,7 +2326,7 @@ impl ComputerCell {
     /// restored, and logs it (P7).
     async fn start(&self, generation: u64) -> Event {
         let id = self.meta(MetaKey::Id).ok().flatten().unwrap_or_default();
-        log_start(self.starts.borrow_mut().begin(&id, generation, js::now_ms()));
+        log_start(self.starts.borrow_mut().begin(&id, generation, self.now()));
         // lesson 6: a container a new isolate found running is never ours to
         // reuse half-known, nor is an earlier start's that is not gone yet:
         // it goes before this one starts. One that outlives its destroy (a
@@ -2259,7 +2376,7 @@ impl ComputerCell {
             Ok(()) => {
                 // (a disk's guest that read its view kept it as come up:
                 // `computer/guest`)
-                let came_up = |s: &mut Saves| s.came_up(generation, from, save_id.as_deref(), planned.reference.as_deref(), js::now_ms()).map(|r| (r, s.rollbacks()));
+                let came_up = |s: &mut Saves| s.came_up(generation, from, save_id.as_deref(), planned.reference.as_deref(), self.now()).map(|r| (r, s.rollbacks()));
                 match self.update_saves(came_up) {
                     // one line per start that came up (lesson 14): what it restored
                     Ok(Some((restored, rollbacks))) => console_log!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "restored": restored, "rollbacks": rollbacks })),
@@ -2334,7 +2451,7 @@ impl ComputerCell {
                 // strike as any failed start, its save kept current
                 self.starts.borrow_mut().failing(generation, start_line::Failed::NoRoom);
                 let id = save_id.expect("only a start from a save restores one");
-                let set = self.update_saves(|s| s.too_big(&id, js::now_ms()));
+                let set = self.update_saves(|s| s.too_big(&id, self.now()));
                 let older = matches!(set, Ok(Some(_)));
                 console_log!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "save": "no_room", "id": id, "generation": generation, "why": why, "setAside": older }));
                 for record in set.ok().flatten().unwrap_or_default() {
@@ -2495,7 +2612,7 @@ impl ComputerCell {
         if self.wiped.get() {
             return Err(wiped_computer().into());
         }
-        let started_ms = js::now_ms();
+        let started_ms = self.now();
         // every intercept registered before the container starts, all at
         // once: its guest's first call never races them (entry.mjs `start`)
         let args = [g.clone(), planned.image.as_str().into(), snapshot_js, env, js::to_js(&size), id.as_str().into(), js::to_js(&hosts), self.codestorage_through_egress(), JsValue::from_f64(RUNTIME_IDLE_MS as f64), disk];
@@ -2535,7 +2652,7 @@ impl ComputerCell {
         match &planned.plan {
             Restore::Backup => {
                 self.exec_ready(&g).await?;
-                self.starts.borrow_mut().up(generation, js::now_ms());
+                self.starts.borrow_mut().up(generation, self.now());
                 let save = planned.save.as_ref().expect("a start from the save has its records");
                 // the lever's `fail-restore`: a restore of this save stops for
                 // want of room, as the sandbox runtime's guard stops one on a
@@ -2543,9 +2660,9 @@ impl ComputerCell {
                 let lever = self.meta(MetaKey::FailRestore)?.is_some_and(|n| n == save.number.to_string());
                 // a directory's record before any inside it, as it was taken;
                 // together within `RESTORE_MS`, each given what is left
-                let until = js::now_ms() + RESTORE_MS;
+                let until = self.now() + RESTORE_MS;
                 for record in &save.records {
-                    let left = JsValue::from_f64((until - js::now_ms()).max(1) as f64);
+                    let left = JsValue::from_f64((until - self.now()).max(1) as f64);
                     let restored = match lever {
                         true => Err(CellError::host(format!("restore stopped with ~203 MB free, below the 268435456 byte floor (the test lever's fail-restore of save {})", save.number))),
                         false => self.call("restore", &[g.clone(), js::to_js(record), left]).await,
@@ -2579,13 +2696,13 @@ impl ComputerCell {
                 // start's slowest moment (FIN-462)
                 self.read_disk(generation, false).await;
                 self.mark(&g, RESTORED_MARK, MARK_EXEC_MS).await.map_err(|e| CellError::host(format!("opening the restore gate: {}", e.message)))?;
-                self.starts.borrow_mut().data(generation, js::now_ms());
+                self.starts.borrow_mut().data(generation, self.now());
             }
             Restore::Snapshot { .. } => {
                 // its sleep held the guest before it took the snapshot: a
                 // container started from it must not wake held
                 self.exec_ready(&g).await?;
-                self.starts.borrow_mut().up(generation, js::now_ms());
+                self.starts.borrow_mut().up(generation, self.now());
                 // its disk, before its guest is let go (as a restore's)
                 self.read_disk(generation, false).await;
                 // unless its owner's sleep held it meanwhile (`lets_go`), as
@@ -2613,7 +2730,7 @@ impl ComputerCell {
     /// that save did), a line of its own. Best effort: a read that fails is
     /// logged and changes nothing.
     async fn read_disk(&self, generation: u64, sizes: bool) -> Option<fragment_core::computer::ComputerDisk> {
-        let at = js::now_ms();
+        let at = self.now();
         let (read, bound, keep) = if sizes { (sizes_read(&self.left_out.borrow()), SIZES_READ_MS, fragment_core::computer::SIZES_READ_MAX_BYTES) } else { (DISK_READ.to_string(), DISK_READ_MS, 4096) };
         // on a disk, its /data is a filesystem of its own (Codex on #1552),
         // whose used bytes are its data: its own count, never a walk's
@@ -2660,7 +2777,7 @@ impl ComputerCell {
     /// that command alone, no walk beside it), its used bytes its data, kept
     /// and told as any read's (`read_disk`'s line). Best effort, as a read is.
     async fn measure_asleep(&self, generation: u64) {
-        let at = js::now_ms();
+        let at = self.now();
         let argv = js::to_js(&fragment_core::computer::DISK_SLEEP_ARGV);
         let read = self.call("exec", &[JsValue::from_f64(generation as f64), argv, JsValue::from_f64(DISK_READ_MS as f64), JsValue::from_f64(4096.0)]).await.and_then(|o| js::from_js(&o).map_err(CellError::host));
         let (out, exit, failed) = match read {
@@ -2686,10 +2803,10 @@ impl ComputerCell {
     /// A disk's boot that found its head would not mount says so before
     /// it exits (`computer/disk-unusable`): answered at once as `Unusable`.
     async fn heard_from(&self, generation: u64, started_ms: i64, bound_ms: i64) -> Result<i64, Unstarted> {
-        let waiting = js::now_ms();
+        let waiting = self.now();
         // bounded: `alive` answers `Dead` once `bound_ms` pass
         loop {
-            let now = js::now_ms();
+            let now = self.now();
             let unusable = self.disk_unusable.borrow_mut().take_if(|(g, _, _)| *g == generation);
             if let Some((_, why, found)) = unusable {
                 if let Some(handed) = self.disk_handed.borrow_mut().as_mut().filter(|h| h.0 == generation) {
@@ -2753,7 +2870,7 @@ impl ComputerCell {
             let mut life = self.lifecycle()?;
             let event = Event::StartFailing { generation };
             let logged = json!(event);
-            let step = life.apply_with(event, js::now_ms(), &self.rules());
+            let step = life.apply_with(event, self.now(), &self.rules());
             assert!(step.actions.is_empty() && step.ended.is_none(), "a start's failing asks for nothing");
             console_log!("{}", json!({ "computer": self.meta(MetaKey::Id)?, "event": logged, "phase": life.phase }));
             self.set_meta(MetaKey::Lifecycle, &serde_json::to_string(&life).map_err(|e| CellError::host(e.to_string()))?)
@@ -2827,12 +2944,12 @@ impl ComputerCell {
             let why = if matches!(self.lifecycle().map(|l| l.phase), Ok(Phase::Sleeping { restarting: true, .. })) { "restarting" } else { "asleep" };
             let _ = self.call("closeTabs", &[why.into()]).await;
         }
-        let t0 = js::now_ms();
+        let t0 = self.now();
         // its mark's bound counts the wait for an unhold under way (at most
         // `UNMARK_EXEC_MS`): the hold's steps stay within `HOLD_STEPS_MS`
         let marked = {
             let _marking = self.marking.lock().await;
-            self.mark(&g, HOLD_MARK, (MARK_EXEC_MS - (js::now_ms() - t0)).max(1)).await
+            self.mark(&g, HOLD_MARK, (MARK_EXEC_MS - (self.now() - t0)).max(1)).await
         };
         if let Err(e) = marked {
             // a guest the DO cannot mark is saved as it is
@@ -2848,7 +2965,7 @@ impl ComputerCell {
         let held = polled["ok"] == true;
         // one line per hold; one unanswered says what the guest said of it
         let unheld = if held { None } else { Some(self.unheld(&g).await) };
-        console_log!("{}", json!({ "computer": id, "hold": generation, "held": held, "sleep": sleeping, "ms": js::now_ms() - t0, "tries": polled["tries"], "last": polled["last"], "unheld": unheld }));
+        console_log!("{}", json!({ "computer": id, "hold": generation, "held": held, "sleep": sleeping, "ms": self.now() - t0, "tries": polled["tries"], "last": polled["last"], "unheld": unheld }));
         Event::Held { generation, held }
     }
 
@@ -2872,7 +2989,7 @@ impl ComputerCell {
         // filesystem's own count, one `df`, never a walk of its files, which
         // grows with them (nothing in a sleep may)
         self.measure_asleep(generation).await;
-        let t0 = js::now_ms();
+        let t0 = self.now();
         let argv = js::to_js(&json!(["sh", "-c", DISK_STATUS]));
         let mut last = None;
         // bounded: at most `DISK_DRAIN_MS`, each read within its own bound
@@ -2882,12 +2999,12 @@ impl ComputerCell {
                 last = Some(status);
             }
             let wanted = self.lifecycle().ok().and_then(|l| l.saving()) == Some(asked);
-            if last.is_some_and(|s| s.unshipped_bytes == 0) || js::now_ms() - t0 >= DISK_DRAIN_MS || !wanted {
+            if last.is_some_and(|s| s.unshipped_bytes == 0) || self.now() - t0 >= DISK_DRAIN_MS || !wanted {
                 break;
             }
             Delay::from(std::time::Duration::from_millis(DISK_DRAIN_EVERY_MS)).await;
         }
-        let waited = js::now_ms() - t0;
+        let waited = self.now() - t0;
         *self.disk_drained.borrow_mut() = Some((generation, last, waited));
         console_log!("{}", json!({ "computer": id, "drain": generation, "ms": waited, "unshipped": last.map(|s| s.unshipped_bytes) }));
         // held only once it saw nothing left to ship: a disk never stops
@@ -2914,7 +3031,7 @@ impl ComputerCell {
     async fn save(&self, generation: u64, held: bool, seq: u64) -> Event {
         let g = JsValue::from_f64(generation as f64);
         let id = self.meta(MetaKey::Id).ok().flatten().unwrap_or_default();
-        let t0 = js::now_ms();
+        let t0 = self.now();
         if let Some(n) = self.meta(MetaKey::FailSaves).ok().flatten().and_then(|n| n.parse::<u32>().ok()).filter(|n| *n > 0) {
             let left = if n > 1 { self.set_meta(MetaKey::FailSaves, &(n - 1).to_string()) } else { self.delete_meta(MetaKey::FailSaves) };
             if let Err(e) = left {
@@ -2931,11 +3048,11 @@ impl ComputerCell {
         // its backups together within `BACKUPS_MS` (the lever's
         // `hang-backups`: its own), each given what is left
         let budget = self.meta(MetaKey::HangBackups).ok().flatten().and_then(|ms| ms.parse::<i64>().ok()).filter(|ms| (1..=BACKUPS_MS).contains(ms)).unwrap_or(BACKUPS_MS);
-        let mut until = js::now_ms() + budget;
+        let mut until = self.now() + budget;
         // the lever's `hold-saves`: held here, within its backups' budget,
         // until the lever lets it go (a test posts as a sleep saves), looked
         // at every 100 ms
-        while self.meta(MetaKey::HoldSaves).ok().flatten().is_some() && js::now_ms() < until {
+        while self.meta(MetaKey::HoldSaves).ok().flatten().is_some() && self.now() < until {
             Delay::from(std::time::Duration::from_millis(100)).await;
         }
         // each record's stored bytes and time, by what it holds
@@ -2950,11 +3067,11 @@ impl ComputerCell {
                 _ => ("work", fragment_core::computer::work_left_out(&left_out)),
             };
             let exclude = js::to_js(&json!(exclude));
-            let t = js::now_ms();
+            let t = self.now();
             let left = JsValue::from_f64((until - t).max(1) as f64);
             match self.call("backup", &[g.clone(), dir.into(), exclude, left]).await.and_then(|r| js::from_js(&r).map_err(CellError::host)) {
                 Ok(record) => {
-                    took[name] = json!({ "bytes": record["size"], "ms": js::now_ms() - t });
+                    took[name] = json!({ "bytes": record["size"], "ms": self.now() - t });
                     records.push(record);
                     // its home is in, the copies its guest made under the
                     // hold with it: an awake save lets go of its hold before
@@ -2965,7 +3082,7 @@ impl ComputerCell {
                     }
                 }
                 Err(e) => {
-                    console_log!("{}", json!({ "computer": id, "save": seq, "generation": generation, "dir": dir, "failed": e.message, "ms": js::now_ms() - t0 }));
+                    console_log!("{}", json!({ "computer": id, "save": seq, "generation": generation, "dir": dir, "failed": e.message, "ms": self.now() - t0 }));
                     match self.update_saves(|s| s.let_go(std::mem::take(&mut records))) {
                         Ok(lost) => self.forget(lost).await,
                         Err(kept) => console_error!("{}", json!({ "computer": id, "save": seq, "unforgotten": kept.message })),
@@ -2978,7 +3095,7 @@ impl ComputerCell {
         // a newer save of its start was kept as this one ran (its owner's
         // sleep, once its guest went on): never kept ahead of it
         if self.saves().is_ok_and(|s| s.overtaken(generation, seq)) {
-            console_log!("{}", json!({ "computer": id, "save": seq, "generation": generation, "overtaken": true, "ms": js::now_ms() - t0 }));
+            console_log!("{}", json!({ "computer": id, "save": seq, "generation": generation, "overtaken": true, "ms": self.now() - t0 }));
             match self.update_saves(|s| s.let_go(records)) {
                 Ok(lost) => self.forget(lost).await,
                 Err(kept) => console_error!("{}", json!({ "computer": id, "save": seq, "unforgotten": kept.message })),
@@ -2989,7 +3106,7 @@ impl ComputerCell {
             Ok(save) => {
                 // one line per save (lesson 14): which, how big, how long,
                 // and its home's and its work's apart
-                console_log!("{}", json!({ "computer": id, "saved": save.number, "id": save.id, "generation": generation, "held": held, "leftOut": left_out, "bytes": bytes, "ms": js::now_ms() - t0, "home": took["home"], "work": took["work"] }));
+                console_log!("{}", json!({ "computer": id, "saved": save.number, "id": save.id, "generation": generation, "held": held, "leftOut": left_out, "bytes": bytes, "ms": self.now() - t0, "home": took["home"], "work": took["work"] }));
                 Event::Saved { generation, seq }
             }
             Err(e) => {
@@ -3009,13 +3126,13 @@ impl ComputerCell {
         let event = Event::HomeSaved { generation, seq };
         let logged = json!(event);
         let applied = self.lifecycle().and_then(|mut life| {
-            let step = life.apply_with(event, js::now_ms(), &self.rules());
+            let step = life.apply_with(event, self.now(), &self.rules());
             // (whether it lets go, not its actions: their encoder costs the Wasm)
             console_log!("{}", json!({ "computer": self.meta(MetaKey::Id)?, "event": logged, "phase": life.phase, "unhold": !step.actions.is_empty() }));
             self.set_meta(MetaKey::Lifecycle, &serde_json::to_string(&life).map_err(|e| CellError::host(e.to_string()))?)?;
             Ok(step)
         });
-        let t = js::now_ms();
+        let t = self.now();
         match applied {
             Ok(step) => {
                 assert!(step.ended.is_none() && step.note == SaveNote::Same, "a save's home ends no life and says nothing of its saves");
@@ -3027,7 +3144,7 @@ impl ComputerCell {
             // held on to its end, as before: its end lets go
             Err(e) => console_error!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "save": seq, "homeSaved": "untold", "error": e.message })),
         }
-        js::now_ms() - t
+        self.now() - t
     }
 
     /// What the held guest of start `g` names as left out of its save (its
@@ -3060,7 +3177,7 @@ impl ComputerCell {
     /// no await between): it is the newest save, and the ones it pushed out
     /// of the newest `SAVES_KEPT` are let go of (`forget`). Answers it.
     async fn keep_save(&self, generation: u64, records: Vec<Value>, seq: u64, held: bool) -> CellResult<Save> {
-        let at = js::now_ms();
+        let at = self.now();
         let lost = self.update_saves(|s| s.saved(generation, records, seq, at, held))?;
         let saves = self.saves()?;
         let save = saves.all().first().cloned().ok_or_else(|| CellError::host("no save after one was kept"))?;
@@ -3080,10 +3197,10 @@ impl ComputerCell {
             console_error!("{}", json!({ "computer": id, "unforgotten": record["id"] }));
         }
         let pending = self.saves().map(|s| s.forgetting().to_vec()).unwrap_or_default();
-        let until = js::now_ms() + FORGET_PASS_MS;
+        let until = self.now() + FORGET_PASS_MS;
         // bounded: at most FORGETTING_MAX, within FORGET_PASS_MS
         for (i, record) in pending.iter().enumerate() {
-            let left = until - js::now_ms();
+            let left = until - self.now();
             if left <= 0 {
                 console_log!("{}", json!({ "computer": id, "forget": "deferred", "records": pending.len() - i, "why": format!("the pass's {} s ran out: the next save's pass deletes them", FORGET_PASS_MS / 1000) }));
                 break;
@@ -3142,7 +3259,7 @@ impl ComputerCell {
         if self.lifecycle().is_ok_and(|l| l.disk()) {
             return self.stop_disk(generation, &id, false).await;
         }
-        let t0 = js::now_ms();
+        let t0 = self.now();
         let mut exited = None;
         if self.container_running().await {
             let saves = self.saves().ok();
@@ -3169,7 +3286,7 @@ impl ComputerCell {
         }
         // one line per stop (lesson 14): whether its guest went on its
         // signal, whether the destroy took, and how long the stop took
-        console_log!("{}", json!({ "computer": id, "stopped": generation, "saved": saved, "exited": exited, "gone": gone, "ms": js::now_ms() - t0 }));
+        console_log!("{}", json!({ "computer": id, "stopped": generation, "saved": saved, "exited": exited, "gone": gone, "ms": self.now() - t0 }));
         Some(Event::Asleep { generation })
     }
 
@@ -3186,13 +3303,13 @@ impl ComputerCell {
     /// (FIN-783).
     async fn stop_disk(&self, generation: u64, id: &str, look: bool) -> Option<Event> {
         let g = JsValue::from_f64(generation as f64);
-        let t0 = js::now_ms();
+        let t0 = self.now();
         let mut exited = false;
         // what its start's guest was told it waits (`flush_kept_for`), and
         // its first signal's time, a stop kept for its flush already begun
         let kept = self.flush_kept_for(generation);
         let mut signalled = self.flushing_since(generation);
-        let within = |since: i64| fpac::flush_wait_ms(since, js::now_ms(), kept) > 0;
+        let within = |since: i64| fpac::flush_wait_ms(since, self.now(), kept) > 0;
         if self.container_running().await {
             if signalled.is_none() && !look {
                 // the lever's outage of its route, from this signal
@@ -3206,7 +3323,7 @@ impl ComputerCell {
                 }
                 // kept for its flush only once its signal went: one unsent is
                 // waited for, then destroyed, as before
-                let now = js::now_ms();
+                let now = self.now();
                 if self.call("signal", &[g.clone(), JsValue::from_f64(15.0)]).await.ok().and_then(|r| r.as_bool()) == Some(true) {
                     match self.set_meta(MetaKey::DiskFlushing, &format!("{generation} {now}")) {
                         Ok(()) => signalled = Some(now),
@@ -3219,14 +3336,14 @@ impl ComputerCell {
             // a look waits for nothing; a stop, its exit wait, never past what it keeps
             let wait = match (look, signalled) {
                 (true, _) => 0,
-                (false, Some(since)) => fpac::flush_wait_ms(since, js::now_ms(), kept),
+                (false, Some(since)) => fpac::flush_wait_ms(since, self.now(), kept),
                 (false, None) => DISK_EXIT_WAIT_MS,
             };
             exited = wait > 0 && self.call("exited", &[JsValue::from_f64(wait as f64)]).await.ok().and_then(|r| r.as_bool()) == Some(true);
             match signalled {
                 Some(since) if !exited && within(since) => {
                     // one line per look while it flushes (lesson 14)
-                    console_log!("{}", json!({ "computer": id, "disk": "flushing", "generation": generation, "ms": js::now_ms() - since }));
+                    console_log!("{}", json!({ "computer": id, "disk": "flushing", "generation": generation, "ms": self.now() - since }));
                     return None;
                 }
                 // a look at a stop that signalled nothing yet: its own stop's
@@ -3248,7 +3365,7 @@ impl ComputerCell {
             // destroy that failed does (`earlier_runs`, `StartBlocked`: no
             // strike at first, and nothing starts beside it): bounded, its
             // queued wake kept
-            if signalled.is_some_and(|since| js::now_ms() < since.saturating_add(fpac::guest_flush_ms(kept))) {
+            if signalled.is_some_and(|since| self.now() < since.saturating_add(fpac::guest_flush_ms(kept))) {
                 return None;
             }
         }
@@ -3260,7 +3377,7 @@ impl ComputerCell {
         // its final flush posts a clean head of its own life
         let clean = self.disk().ok().flatten().and_then(|d| d.head).is_some_and(|h| h.epoch == generation && h.clean);
         // its stop's time from its first signal, a stop kept for its flush too
-        let facts = SleepFacts { generation, unshipped: status.map(|s| s.unshipped_bytes), misses: status.map(|s| s.misses), refetches: status.map(|s| s.refetches), drain_ms, stop_ms: js::now_ms() - signalled.unwrap_or(t0), exited, clean };
+        let facts = SleepFacts { generation, unshipped: status.map(|s| s.unshipped_bytes), misses: status.map(|s| s.misses), refetches: status.map(|s| s.refetches), drain_ms, stop_ms: self.now() - signalled.unwrap_or(t0), exited, clean };
         console_log!("{}", start_line::sleep_line(id, &facts));
         let kept_row = self.exec("UPDATE disk SET slept_unshipped = ? WHERE id = 0", vec![facts.unshipped.map_or(SqlStorageValue::Null, |u| SqlStorageValue::from(u as i64))]);
         if let Err(e) = kept_row {
@@ -3301,7 +3418,7 @@ impl ComputerCell {
         let _ = self.delete_meta(MetaKey::RefuseAtStop);
         let (ms, pages) = asked.strip_suffix(" pages").map_or((asked.as_str(), false), |ms| (ms, true));
         let Ok(ms) = ms.parse::<i64>() else { return };
-        self.refuse_until.set(Some((js::now_ms() + ms, pages)));
+        self.refuse_until.set(Some((self.now() + ms, pages)));
         let hosts = self.armed.borrow().as_ref().filter(|(a, _)| *a == generation).map(|(_, h)| h.clone()).unwrap_or_default();
         match self.arm(generation, id, hosts).await {
             Ok(true) => console_log!("{}", json!({ "computer": id, "lever": "fpac-refuse-at-stop", "generation": generation, "ms": ms, "pages": pages })),
@@ -3335,14 +3452,14 @@ impl ComputerCell {
         // what a slow save would leave it; `slow-snapshot`, where the
         // runtime takes none, one made up that takes its ms
         let lever = |key| if self.cfg.test_hooks { self.take_ms(key) } else { None };
-        let (t0, bound) = (js::now_ms(), lever(MetaKey::SnapshotBound).unwrap_or_else(|| snapshot_ms(until_ms, js::now_ms())));
+        let (t0, bound) = (self.now(), lever(MetaKey::SnapshotBound).unwrap_or_else(|| snapshot_ms(until_ms, self.now())));
         let slow = if self.cfg.computer_snapshots { 0 } else { lever(MetaKey::SlowSnapshot).unwrap_or(0) };
         let taken = self.call("snapshot", &[g, name.into(), JsValue::from_f64(bound as f64), JsValue::from_f64(slow as f64)]).await.map(|s| s.as_string());
         let reference = self.saves().ok().and_then(|s| s.image_of(generation).map(str::to_string));
         match (taken, reference) {
             (Ok(Some(snapshot)), Some(reference)) => match self.update_saves(|s| s.snapshotted(save, &snapshot, &reference)) {
                 // one line per snapshot (lesson 14): how long it took, of what it was given
-                Ok(true) => console_log!("{}", json!({ "computer": id, "snapshot": "kept", "generation": generation, "ms": js::now_ms() - t0, "bound": bound })),
+                Ok(true) => console_log!("{}", json!({ "computer": id, "snapshot": "kept", "generation": generation, "ms": self.now() - t0, "bound": bound })),
                 Ok(false) => console_log!("{}", json!({ "computer": id, "snapshot": "unkept", "generation": generation, "why": "its save is no longer the current one" })),
                 Err(e) => console_error!("{}", json!({ "computer": id, "snapshot": "unkept", "generation": generation, "error": e.message })),
             },
@@ -3581,7 +3698,7 @@ impl ComputerCell {
     /// answering is logged and reads as nothing connected, asked again
     /// shortly.
     async fn connection_states(&self, owner: &str) -> BTreeMap<String, ProviderState> {
-        let now = js::now_ms();
+        let now = self.now();
         if let Some((states, until)) = self.states.borrow().as_ref() {
             if *until > now {
                 return states.clone();
@@ -3655,7 +3772,7 @@ impl ComputerCell {
         self.exec("DELETE FROM own_signins WHERE nonce = ?", vec![key.into()])?;
         let unknown = || CellError::invalid("this sign-in is not one under way here (finished already, expired, or never made): connect again from settings");
         let row = rows.first().ok_or_else(unknown)?;
-        if row["provider"] != provider || row["expires_at"].as_i64().is_none_or(|t| t <= js::now_ms()) {
+        if row["provider"] != provider || row["expires_at"].as_i64().is_none_or(|t| t <= self.now()) {
             return Err(unknown());
         }
         let sealed = row["sealed"].as_str().ok_or_else(|| CellError::host("a sign-in kept with no verifier"))?;
@@ -3674,7 +3791,7 @@ impl ComputerCell {
     fn view_unasked(&self) -> CellResult<Unasked> {
         let id = self.must(MetaKey::Id)?;
         let life = self.lifecycle()?;
-        let phase = life.shown(js::now_ms());
+        let phase = life.shown(self.now());
         let why = match &life.phase {
             Phase::Failed { why, .. } => Some(why.clone()),
             _ => None,
@@ -3750,7 +3867,7 @@ impl ComputerCell {
     async fn wipe(&self) -> CellResult<Value> {
         let id = self.meta(MetaKey::Id)?;
         if !self.wiped.get() {
-            self.sql().exec("INSERT INTO wiped (at) VALUES (?)", vec![js::now_ms().into()])?;
+            self.sql().exec("INSERT INTO wiped (at) VALUES (?)", vec![self.now().into()])?;
             self.wiped.set(true);
             console_log!("{}", json!({ "computer": id, "wipe": "marked" }));
         }
@@ -3764,7 +3881,7 @@ impl ComputerCell {
         // then (no put its route takes after it). The wipe's own write, as
         // its mark is: past `exec`, which refuses a wiped computer's writes
         if self.meta(MetaKey::WipeGone)?.is_none() {
-            self.sql().exec("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING", vec![MetaKey::WipeGone.key().into(), js::now_ms().to_string().into()])?;
+            self.sql().exec("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO NOTHING", vec![MetaKey::WipeGone.key().into(), self.now().to_string().into()])?;
         }
         let records = self.saves()?.every_record();
         // bounded: a computer's records are (Saves::every_record), each
@@ -3784,7 +3901,7 @@ impl ComputerCell {
             // landed after an earlier list, or whose own delete failed, goes
             // too (Codex on #1552); until then, more (the next call lists again)
             let gone = self.meta(MetaKey::WipeGone)?.and_then(|t| t.parse::<i64>().ok()).unwrap_or(i64::MAX);
-            let left = fpac::wipe_settle_left(gone, js::now_ms());
+            let left = fpac::wipe_settle_left(gone, self.now());
             let (disk_objects, disk_more) = js::blob_delete_under(&self.env, js::BLOBS, &prefix, WIPE_PAGES_PER_CALL).await?;
             objects += disk_objects;
             more = disk_more || left > 0;
@@ -4002,8 +4119,38 @@ impl ComputerCell {
             "alarm-in" => {
                 // its alarm fires in `ms`, whatever its lifecycle asked for
                 let ms = b.ms.ok_or_else(|| CellError::invalid("alarm-in names its ms"))?;
-                self.alarm_at(Some(js::now_ms() + i64::from(ms))).await?;
+                self.alarm_at(Some(self.now() + i64::from(ms))).await?;
                 Ok(json!({ "computer": id }))
+            }
+            "clock" => {
+                // its clock moves on `ms` (none: read as it is), as that
+                // much time passing would: what fell due by then is due,
+                // its alarm fires at once for it, and a wait on it ends
+                // (`wait_clock`, its host's bounds); a local fleet's alone
+                if !self.clock_moves() {
+                    return Err(CellError::new(ErrorCode::Forbidden, "a computer's clock moves on a local fleet alone: a preview's bill real time"));
+                }
+                if let Some(ms) = b.ms {
+                    if !(1..=CLOCK_MOVE_MAX_MS).contains(&ms) {
+                        return Err(CellError::invalid(format!("clock moves on 1 to {CLOCK_MOVE_MAX_MS} ms")));
+                    }
+                    // its alarm stays where it was on its clock: set again, the
+                    // runtime's comes `ms` sooner
+                    let due = self.alarm_due().await?;
+                    let offset_ms = self.clock().offset_ms + i64::from(ms);
+                    self.set_meta(MetaKey::Clock, &offset_ms.to_string())?;
+                    self.clock_offset.set(Some(offset_ms));
+                    // its host told at once (`host` tells it the clock): a
+                    // wait under way there (a snapshot's hold, a bound)
+                    // ends at its next look, not at its next call
+                    self.host()?;
+                    if let Some(at) = due {
+                        self.alarm_at(Some(at)).await?;
+                    }
+                    console_log!("{}", json!({ "computer": id, "lever": "clock", "ms": ms, "offset": offset_ms }));
+                }
+                assert!(self.clock().offset_ms >= i64::from(b.ms.unwrap_or(0)), "a clock moved on is at least that far on");
+                Ok(json!({ "computer": id, "now": self.now(), "offset": self.clock().offset_ms, "alarm": self.alarm_due().await? }))
             }
             "stall-failing-start" | "stall-takeover" | "stall-unhold" => {
                 // its next start that fails waits `ms` between storing that
@@ -4023,7 +4170,7 @@ impl ComputerCell {
                 // every own-key sign-in under way is past its time, as ten
                 // minutes would leave it: its owner's Vault's, and any begun
                 // here before the move; each row stays, refused by its expiry
-                self.exec("UPDATE own_signins SET expires_at = ?", vec![js::now_ms().into()])?;
+                self.exec("UPDATE own_signins SET expires_at = ?", vec![self.now().into()])?;
                 let here = self.rows("SELECT COUNT(*) AS n FROM own_signins", vec![])?.first().and_then(|r| r["n"].as_u64()).unwrap_or(0);
                 let vault = crate::vault::expire_sign_ins(&self.env, &self.must(MetaKey::Owner)?).await?;
                 Ok(json!({ "computer": id, "expiredSignIns": here + vault }))
@@ -4041,7 +4188,7 @@ impl ComputerCell {
                         let sealed = crate::keys::seal(&self.env, &scope, key.as_bytes()).await?;
                         self.exec(
                             "INSERT INTO own_keys (provider, sealed, set_at) VALUES (?, ?, ?) ON CONFLICT (provider) DO UPDATE SET sealed = excluded.sealed, set_at = excluded.set_at",
-                            vec![provider.into(), sealed.into(), js::now_ms().into()],
+                            vec![provider.into(), sealed.into(), self.now().into()],
                         )?;
                     }
                     return Ok(json!({ "computer": id, "held": self.owed_own()? }));
@@ -4052,7 +4199,7 @@ impl ComputerCell {
                 let sealed = crate::keys::seal(&self.env, &scope, verifier.as_bytes()).await?;
                 self.exec(
                     "INSERT INTO own_signins (nonce, provider, sealed, expires_at) VALUES (?, ?, ?, ?)",
-                    vec![own_signin::nonce_key(&nonce).into(), provider.into(), sealed.into(), (js::now_ms() + own_signin::SIGNIN_TTL_MS).into()],
+                    vec![own_signin::nonce_key(&nonce).into(), provider.into(), sealed.into(), (self.now() + own_signin::SIGNIN_TTL_MS).into()],
                 )?;
                 let url = own_signin::authorize_url(o, &crate::connections::callback_url(self.cfg, provider), &own_signin::challenge(&verifier), &nonce);
                 Ok(json!({ "computer": id, "nonce": nonce, "url": url }))
@@ -4167,7 +4314,7 @@ impl ComputerCell {
                 // kept and told as one is (`read_disk`): a test fleet's
                 // computers share their host's disk, which never fills
                 let (total, free) = b.total.zip(b.free).filter(|(t, f)| *t > 0 && f <= t).ok_or_else(|| CellError::invalid("disk names its total and free bytes, free at most total"))?;
-                let d = fragment_core::computer::ComputerDisk { total, free, at: js::now_ms(), generation: self.lifecycle()?.generation(), data: b.data };
+                let d = fragment_core::computer::ComputerDisk { total, free, at: self.now(), generation: self.lifecycle()?.generation(), data: b.data };
                 let kept = self.update_saves(|s| s.measured(d))?;
                 console_log!("{}", json!({ "computer": id, "lever": "disk", "total": total, "free": free, "data": b.data, "kept": kept }));
                 Ok(json!({ "computer": id, "disk": d, "kept": kept }))
@@ -4185,6 +4332,7 @@ impl ComputerCell {
                 // test waits for its bridge to take a lever's read so)
                 v["heard"] = json!(self.heard_ms.get());
                 v["heldUntil"] = json!(life.held_until_ms());
+                v["saveDue"] = json!(life.save_due_ms());
                 v["phase"] = json!(life.phase);
                 v["failures"] = json!(life.failures());
                 // a container runs for this object, whichever start's
@@ -4195,6 +4343,13 @@ impl ComputerCell {
                 v["hangBackups"] = json!(self.meta(MetaKey::HangBackups)?.and_then(|n| n.parse::<i64>().ok()).unwrap_or(0));
                 v["holdSaves"] = json!(self.meta(MetaKey::HoldSaves)?.is_some());
                 v["stallUnhold"] = json!(self.meta(MetaKey::StallUnhold)?.is_some());
+                // a lever's slow snapshot not yet taken (taken as it begins)
+                v["slowSnapshot"] = json!(self.meta(MetaKey::SlowSnapshot)?.is_some());
+                // its clock, and when its alarm fires on it (a test that
+                // moves it reads its deadlines here)
+                v["now"] = json!(self.now());
+                v["offset"] = json!(self.clock().offset_ms);
+                v["alarm"] = json!(self.alarm_due().await?);
                 Ok(v)
             }
             "stored" => {
@@ -4202,7 +4357,7 @@ impl ComputerCell {
                     // counted here, its row kept owed as after a send that failed (its alarm pauses)
                     (Some(false), ms) => {
                         let stored = self.count_stored(ms.map_or(0, i64::from), false).await?;
-                        self.stored_retry_ms.set(js::now_ms() + STORED_RETRY_MS);
+                        self.stored_retry_ms.set(self.now() + STORED_RETRY_MS);
                         stored
                     }
                     // its alarm's to count and send, at once
@@ -4214,7 +4369,7 @@ impl ComputerCell {
                             self.set_meta(MetaKey::Stored, &stored.text())?;
                         }
                         self.stored_retry_ms.set(0);
-                        self.alarm_by(js::now_ms()).await?;
+                        self.alarm_by(self.now()).await?;
                         stored
                     }
                     // the count as it stands, nothing moved
@@ -4238,7 +4393,7 @@ impl ComputerCell {
                     return Err(CellError::invalid("a row of its count is owed: ask again once it is sent"));
                 }
                 stored.disk_bytes = bytes;
-                stored.at_ms.get_or_insert(js::now_ms());
+                stored.at_ms.get_or_insert(self.now());
                 self.set_meta(MetaKey::Stored, &stored.text())?;
                 Ok(json!({ "computer": id, "atMs": stored.at_ms, "savesBytes": stored.saves_bytes, "diskBytes": stored.disk_bytes }))
             }
@@ -4339,7 +4494,7 @@ impl ComputerCell {
                 }
                 Ok(json!({ "computer": id, "owed": months }))
             }
-            op => Err(CellError::invalid(format!("no computer lever {op:?}: kill, saves, fail-saves, hang-backups, alive-check, slow-tell, stall-failing-start, stall-takeover, fail-starts, fail-takeover-destroys, fail-restore, damage-restores, damage-stored, alarm-in, always-on, disk, legacy-grants, legacy-own-key, legacy-sign-in or legacy-uses"))),
+            op => Err(CellError::invalid(format!("no computer lever {op:?}: kill, saves, fail-saves, hang-backups, alive-check, slow-tell, stall-failing-start, stall-takeover, fail-starts, fail-takeover-destroys, fail-restore, damage-restores, damage-stored, alarm-in, clock, always-on, disk, legacy-grants, legacy-own-key, legacy-sign-in or legacy-uses"))),
         }
     }
 
@@ -4513,7 +4668,7 @@ impl ComputerCell {
                 self.must(MetaKey::Id)?;
                 // the owner just read their connections: believed as fresh
                 if let Some(states) = b.connections {
-                    *self.states.borrow_mut() = Some((states, js::now_ms() + STATES_TTL_MS));
+                    *self.states.borrow_mut() = Some((states, self.now() + STATES_TTL_MS));
                     *self.accounts.borrow_mut() = b.accounts.unwrap_or_default();
                     self.states_told.set(self.states_told.get() + 1);
                 }
@@ -4525,7 +4680,7 @@ impl ComputerCell {
             }
             "computer/redeem" => {
                 let b: Redeem = body_json(&mut req).await?;
-                let now = js::now_ms();
+                let now = self.now();
                 let rows = self.rows("SELECT port, identity, expires_at FROM tickets WHERE hash = ?", vec![sha_hex(&b.ticket).into()])?;
                 self.exec("DELETE FROM tickets WHERE hash = ? OR expires_at < ?", vec![sha_hex(&b.ticket).into(), now.into()])?;
                 let Some(t) = rows.first().filter(|t| t["expires_at"].as_i64().unwrap_or(0) >= now) else {
@@ -4557,7 +4712,7 @@ impl ComputerCell {
                         self.exec("UPDATE disk SET came_up = 1 WHERE id = 0", vec![])?;
                     }
                     // its guest is alive: what a start that waits for it waits for
-                    let now = js::now_ms();
+                    let now = self.now();
                     self.heard_ms.set(Some(now));
                     let disk = Some(DiskFacts { mount_ms: b.disk.mount_ms, misses: b.disk.misses, refetches: b.disk.refetches, slept_unshipped: None }).filter(|d| d.mount_ms.is_some() || d.misses.is_some() || d.refetches.is_some());
                     log_start(self.starts.borrow_mut().heard(now, disk));
@@ -4578,7 +4733,7 @@ impl ComputerCell {
                 let spent = fragment_core::relay::parse_spent(self.meta(MetaKey::RelayDay)?.as_deref());
                 let (open, kept) = {
                     let mut leases = self.relays.borrow_mut();
-                    (leases.open(&lease, js::now_ms(), spent), leases.spent())
+                    (leases.open(&lease, self.now(), spent), leases.spent())
                 };
                 // a lapsed lease counted as it lapsed
                 if kept != spent {
@@ -4599,7 +4754,7 @@ impl ComputerCell {
                 let spent = fragment_core::relay::parse_spent(self.meta(MetaKey::RelayDay)?.as_deref());
                 let kept = {
                     let mut leases = self.relays.borrow_mut();
-                    leases.close(&b.lease, b.bytes, js::now_ms(), spent);
+                    leases.close(&b.lease, b.bytes, self.now(), spent);
                     leases.spent()
                 };
                 if kept != spent {
@@ -4799,7 +4954,7 @@ impl ComputerCell {
                 // assigned again
                 self.exec(
                     "INSERT INTO agents (fragment, identity, owner, added_at) VALUES (?, ?, ?, ?) ON CONFLICT (fragment) DO UPDATE SET identity = excluded.identity",
-                    vec![(*fragment).into(), identity.into(), who.as_str().into(), js::now_ms().into()],
+                    vec![(*fragment).into(), identity.into(), who.as_str().into(), self.now().into()],
                 )?;
                 let view = self.view().await?;
                 // it comes in where its person is (decision 64), once both the
@@ -4889,7 +5044,7 @@ impl ComputerCell {
                 let id = self.must(MetaKey::Id)?;
                 let origin = self.cfg.computer_origin(&id).ok_or_else(|| CellError::host(format!("{id} is no computer's id")))?;
                 let ticket = js::random_hex::<24>();
-                let expires_at = js::now_ms() + TICKET_TTL_MS;
+                let expires_at = self.now() + TICKET_TTL_MS;
                 self.exec(
                     "INSERT INTO tickets (hash, port, identity, expires_at) VALUES (?, ?, ?, ?)",
                     vec![sha_hex(&ticket).into(), i64::from(port).into(), who.as_str().into(), expires_at.into()],
@@ -4994,7 +5149,7 @@ impl ComputerCell {
                 self.set_meta(MetaKey::Id, &id)?;
                 self.set_meta(MetaKey::Owner, who)?;
                 self.set_meta(MetaKey::Image, &image)?;
-                self.set_meta(MetaKey::CreatedAt, &js::now_ms().to_string())?;
+                self.set_meta(MetaKey::CreatedAt, &self.now().to_string())?;
                 // made on a disk while its image is one the deployment puts
                 // on disks (`computers.disks`): new computers only, for good
                 if self.cfg.computer_disks.contains(&image) {
@@ -5053,7 +5208,7 @@ impl ComputerCell {
         if self.lifecycle()?.running().is_some() {
             return Err(CellError::new(ErrorCode::Conflict, "it is running: a save is chosen only while it is asleep or won't wake"));
         }
-        let chosen = self.update_saves(|s| s.choose(number, js::now_ms()))?;
+        let chosen = self.update_saves(|s| s.choose(number, self.now()))?;
         let lost = chosen.map_err(|e| match e {
             NotChosen::NotKept { kept } => CellError::invalid(format!("it keeps no save {number}: it keeps {kept:?}")),
             NotChosen::Unusable => CellError::invalid(format!("save {number} was found unusable: no start restores it")),
@@ -5143,10 +5298,10 @@ impl ComputerCell {
         let mut own: Vec<&str> = b.placeholders.iter().filter_map(|p| self.cfg.providers.named(&p.provider, p.connection)).filter(|p| p.kind == Kind::Own).map(|p| p.name.as_str()).collect();
         own.sort_unstable();
         own.dedup();
-        let asked_at = js::now_ms();
+        let asked_at = self.now();
         let grants = async {
             let grants = self.grants_of(agent, &identity, None).await?;
-            Ok::<_, CellError>((grants, Some(js::now_ms() - asked_at)))
+            Ok::<_, CellError>((grants, Some(self.now() - asked_at)))
         };
         // each wait timed from one start (`grantsMs`, `ownMs`): asked side by
         // side, the request waits the longer, never the two added
@@ -5156,7 +5311,7 @@ impl ComputerCell {
             }
             self.hand_over_logged().await;
             let keys = crate::vault::own_keys(&self.env, &owner, &own).await?;
-            Ok((keys, Some(js::now_ms() - asked_at)))
+            Ok((keys, Some(self.now() - asked_at)))
         };
         let ((grants, grants_ms), (keys, own_ms)) = futures_util::future::try_join(grants, keys).await?;
         let mut secrets = vec![];
@@ -5594,7 +5749,7 @@ impl ComputerCell {
         let who = match (req.headers().get(SESSION_HEADER)?, req.headers().get(SIGNER_HEADER)?) {
             (Some(session), _) => {
                 let rows = self.rows("SELECT identity, expires_at FROM sessions WHERE hash = ?", vec![sha_hex(&session).into()])?;
-                rows.first().filter(|r| r["expires_at"].as_i64().unwrap_or(0) >= js::now_ms()).and_then(|r| r["identity"].as_str().map(str::to_string))
+                rows.first().filter(|r| r["expires_at"].as_i64().unwrap_or(0) >= self.now()).and_then(|r| r["identity"].as_str().map(str::to_string))
             }
             (None, Some(signer)) => Some(signer),
             (None, None) => None,
@@ -6530,6 +6685,6 @@ fn target_fragment(path: &str) -> Option<String> {
 /// What its owner's pages show of its phase, and so are told of as it
 /// changes: the phase its view shows (`Lifecycle::shown`), and the stored
 /// one, as a start due (shown starting before its alarm) is made.
-fn phase_told(life: &Lifecycle) -> (std::mem::Discriminant<Phase>, ComputerPhase) {
-    (std::mem::discriminant(&life.phase), life.shown(js::now_ms()))
+fn phase_told(life: &Lifecycle, now_ms: i64) -> (std::mem::Discriminant<Phase>, ComputerPhase) {
+    (std::mem::discriminant(&life.phase), life.shown(now_ms))
 }

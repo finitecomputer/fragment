@@ -372,6 +372,12 @@ impl Lifecycle {
         self.held_until_ms
     }
 
+    /// When a save is asked for (`save_due_ms`): the settle after work
+    /// ended, or a failed save's next try.
+    pub fn save_due_ms(&self) -> Option<i64> {
+        self.save_due_ms
+    }
+
     fn hold(&mut self, until_ms: i64) {
         self.held_until_ms = self.held_until_ms.max(until_ms);
     }
