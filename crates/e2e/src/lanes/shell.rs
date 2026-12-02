@@ -3802,12 +3802,15 @@ fn storage_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &
         }
     }
     let kept_reset = super::computers::lever_with(api, &id, json!({ "op": "stored-disk", "data": 0 }))?;
+    // keeping less: its line as its view says it now ("nothing yet" when
+    // nothing is kept), and no notice
+    let kept_after = view()["kept"]["text"].as_str().unwrap_or("").to_string();
     b.reload(page)?;
-    let quiet = b.until(page, &format!("!({told}) && / a month$/.test({block}?.querySelector('.storage-kept')?.textContent)"), wait);
+    let quiet = b.until(page, &format!("!({told}) && {block}?.querySelector('.storage-kept')?.textContent === {}", json!(format!("Kept: {kept_after}"))), wait);
     s.ok(
         "Storage says what its computer keeps in the bucket and a month of it; past twice its disk a notice says so over Settings; on a desktop and a phone, light and dark; keeping less, the notice goes",
         kept_set.status == 200 && kept_text.ends_with(" a month") && !title.is_empty() && kept_shown.iter().all(|k| *k) && kept_reset.status == 200 && quiet,
-        json!({ "kept": kept_text, "title": title, "shown": kept_shown }),
+        json!({ "kept": kept_text, "title": title, "shown": kept_shown, "reset": kept_reset.status, "after": kept_after, "quiet": quiet }),
     );
     // no room left (free below a restore's floor): Full, in red; room again after
     let full = super::computers::lever_with(api, &id, json!({ "op": "disk", "total": 20_000_002_048u64, "free": 200_000_000u64 }))?;

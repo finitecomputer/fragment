@@ -847,6 +847,18 @@ impl Count {
     }
 }
 
+/// Tells `owner`'s open pages to read their computers again
+/// (`principal::calls::Changed`), within `TELL_MAX_MS`: best effort.
+async fn tell_changed(env: &Env, owner: &str) -> Result<(), String> {
+    let told = crate::principal::ask(env, owner, &crate::principal::calls::Changed {});
+    let bound = Delay::from(std::time::Duration::from_millis(TELL_MAX_MS));
+    match futures_util::future::select(Box::pin(told), Box::pin(bound)).await {
+        futures_util::future::Either::Left((Ok(()), _)) => Ok(()),
+        futures_util::future::Either::Left((Err(e), _)) => Err(e.message),
+        futures_util::future::Either::Right(_) => Err(format!("no answer in {TELL_MAX_MS} ms: gone on without it")),
+    }
+}
+
 /// Ends a count's turn (`counting`) however its task ends: done, failed, or
 /// dropped by its bound.
 struct Ends(Rc<std::cell::Cell<bool>>);
@@ -1342,14 +1354,21 @@ impl ComputerCell {
 
     /// What its owner is told of it now (`fragment_core::computer::notices`).
     fn notices(&self) -> CellResult<Vec<ComputerNotice>> {
-        Ok(notices(&self.lifecycle()?, &self.saves()?, &self.images()?, &self.rules(), Some(&self.stored()?)))
+        Ok(notices(&self.lifecycle()?, &self.saves()?, &self.images()?, &self.rules(), self.stored_shown().as_ref()))
+    }
+
+    /// Its storage count as its owner is shown it (`kept`, `stored_large`):
+    /// best effort, so a read that fails never stops what its notices are
+    /// read beside (a wake's events, a view); its billing reads it strictly.
+    fn stored_shown(&self) -> Option<Stored> {
+        self.stored().inspect_err(|e| console_error!("computer stored: not shown: {}", e.message)).ok()
     }
 
     /// What its owner is told now, in words (FIN-458, `GET /api/notices`).
     fn said(&self) -> CellResult<Vec<fragment_proto::notice::Notice>> {
         let (id, life) = (self.must(MetaKey::Id)?, self.lifecycle()?);
         let facts = said::Facts { computer: &id, generation: life.generation(), always_on: life.always_on(), support: self.cfg.support_url.as_deref(), now_ms: js::now_ms(), book: &self.cfg.book };
-        Ok(said::said(&notices(&life, &self.saves()?, &self.images()?, &self.rules(), Some(&self.stored()?)), &facts))
+        Ok(said::said(&notices(&life, &self.saves()?, &self.images()?, &self.rules(), self.stored_shown().as_ref()), &facts))
     }
 
     /// Operator key `provider`'s calls this hour from this computer: its
@@ -1446,19 +1465,12 @@ impl ComputerCell {
     /// the two within `TELL_MAX_MS` together: a slow owner, as the lane makes one.
     async fn tell_owner_after(&self, lever: Option<MetaKey>) {
         let Ok(Some(owner)) = self.meta(MetaKey::Owner) else { return };
-        let told = async {
-            if let Some(key) = lever {
-                self.lever_wait(key, SLOW_TELL_MAX_MS).await;
-            }
-            crate::principal::ask(&self.env, &owner, &crate::principal::calls::Changed {}).await
-        };
-        let bound = Delay::from(std::time::Duration::from_millis(TELL_MAX_MS));
-        let error = match futures_util::future::select(Box::pin(told), Box::pin(bound)).await {
-            futures_util::future::Either::Left((Ok(()), _)) => return,
-            futures_util::future::Either::Left((Err(e), _)) => e.message,
-            futures_util::future::Either::Right(_) => format!("no answer in {TELL_MAX_MS} ms: gone on without it"),
-        };
-        console_error!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "told": "owner", "error": error }));
+        if let Some(key) = lever {
+            self.lever_wait(key, SLOW_TELL_MAX_MS).await;
+        }
+        if let Err(error) = tell_changed(&self.env, &owner).await {
+            console_error!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "told": "owner", "error": error }));
+        }
     }
 
     /// `answer`, when asked for and still empty, takes the view as its
@@ -1925,6 +1937,12 @@ impl ComputerCell {
             // a row owed goes before any count after it: the count is the next pass's
             if stored.owed_from_ms.is_none() && js::now_ms() >= stored.due_ms() {
                 stored = count.counted(&env, &sql, stored).await?;
+                // what its owner is shown of it changed (`kept`, maybe
+                // `stored_large`) after its alarm compared what it tells:
+                // their open pages read it again, best effort
+                if let Err(error) = tell_changed(&env, &owner).await {
+                    console_error!("{}", json!({ "computer": id, "told": "owner", "counted": true, "error": error }));
+                }
             }
             if send {
                 stored = send_stored(&env, &sql, &id, &owner, stored).await?;
@@ -3657,6 +3675,7 @@ impl ComputerCell {
             },
         };
         let images = self.images()?;
+        let stored = self.stored_shown();
         Ok(Unasked(ComputerView {
             computer: id,
             owner: self.must(MetaKey::Owner)?,
@@ -3666,7 +3685,7 @@ impl ComputerCell {
             phase,
             generation: life.generation(),
             why,
-            notices: notices(&life, &saves, &images, &self.rules(), Some(&self.stored()?)),
+            notices: notices(&life, &saves, &images, &self.rules(), stored.as_ref()),
             agents: self.agents()?,
             origin,
             credential_env: vec![],
@@ -3692,7 +3711,7 @@ impl ComputerCell {
                 }),
             room_first: saves.update_waits(),
             simplex_moved: vec![],
-            kept: self.stored()?.kept(&self.cfg.book),
+            kept: stored.and_then(|s| s.kept(&self.cfg.book)),
         }))
     }
 
@@ -4198,6 +4217,10 @@ impl ComputerCell {
                     return Err(CellError::invalid("a count is under way: ask again"));
                 }
                 let mut stored = self.stored()?;
+                // never the bytes of a row still owed: it is made again the same until taken
+                if stored.owed_from_ms.is_some() {
+                    return Err(CellError::invalid("a row of its count is owed: ask again once it is sent"));
+                }
                 stored.disk_bytes = bytes;
                 stored.at_ms.get_or_insert(js::now_ms());
                 self.set_meta(MetaKey::Stored, &stored.text())?;

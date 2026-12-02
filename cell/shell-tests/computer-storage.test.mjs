@@ -144,6 +144,13 @@ test("a view that lands while Settings shows draws its Storage again; the same v
   c = { ...view(0, true), kept: { at: 20, bytes: 3.1e9, text: "3.1 GB, about $0.07 a month" } };
   ui.renderComputer();
   assert.equal(storage().querySelector(".storage-kept")?.textContent, "Kept: 3.1 GB, about $0.07 a month");
+  // its disk not read yet: not measured, and what it keeps all the same
+  // (Codex on #1631)
+  c = { computer: "computer:aa", phase: "awake", generation: 3, notices: [], kept: { at: 20, bytes: 4e6, text: "4 MB, under a cent a month" } };
+  ui.renderComputer();
+  const unread = walk(page).find((n) => n.querySelector?.(".storage-kept"));
+  assert.equal(unread?.querySelector(".storage-kept")?.textContent, "Kept: 4 MB, under a cent a month");
+  assert.ok(walk(page).some((n) => n.textContent === "Measured after your computer next saves."));
   ui.dispose();
 });
 
