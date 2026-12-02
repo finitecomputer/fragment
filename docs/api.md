@@ -70,7 +70,7 @@ person's fragment so labelled.
 | `POST /api/test/keys` | `{fragment, op, plaintext \| sealed}` |
 | `POST /api/test/list` | `{identity, op}` |
 | `POST /api/test/fragment` | `{fragment, op, …}` |
-| `POST /api/test/computer` | `{computer, op, times?, on?, ms?, freeze?, offsetMs?, generation?, agent?, row?, provider?, key?, total?, free?, data?, save?, head?, epoch?}` (`fpac` reads a disk's row and its last fallback; `fpac-head {head}`, asleep, makes `head` its newest; `fpac-objects {epoch}` lists what that life put in the bucket; `fpac-status` reads its running daemon's count, which `kill` reads too, just before its signal; `stored {ms?, on?}` reads its count of what it keeps; `ms` puts its last count that much earlier and, as `on: true`, has its alarm count and send at once; `on: false` counts here instead, keeping the row owed; `clock {ms?}`, a local fleet's alone (403 on a branch, whose computers bill real time), moves the computer's clock on `ms` as that much time passing would, and reads `{now, offset, alarm}` on it: everything the computer decides by reads its clock (its lifecycle, its alarm, its saves' and counts' times, the levers' waits, its container host's bounds), so a test drives a deadline rather than wait it out; `saves` reads its `now` and `alarm` too) |
+| `POST /api/test/computer` | `{computer, op, times?, on?, ms?, freeze?, offsetMs?, generation?, agent?, row?, provider?, key?, total?, free?, data?, save?, head?, epoch?, step?}` (`fpac` reads a disk's row, its last fallback and its move's state; `fpac-head {head}`, asleep, makes `head` its newest; `fpac-objects {epoch}` lists what that life put in the bucket; `fpac-status` reads its running daemon's count, which `kill` reads too, just before its signal; `fpac-saves`, on a computer made on a disk and never started, makes it one with saves, as one made before its deployment put computers on disks; `fpac-move-fail {step}` fails its next move onto a disk at `copy`, `flush`, `mismatch`, `check` or `cut`; `stored {ms?, on?}` reads its count of what it keeps; `ms` puts its last count that much earlier and, as `on: true`, has its alarm count and send at once; `on: false` counts here instead, keeping the row owed; `clock {ms?}`, a local fleet's alone (403 on a branch, whose computers bill real time), moves the computer's clock on `ms` as that much time passing would, and reads `{now, offset, alarm}` on it: everything the computer decides by reads its clock (its lifecycle, its alarm, its saves' and counts' times, the levers' waits, its container host's bounds), so a test drives a deadline rather than wait it out; `saves` reads its `now` and `alarm` too) |
 | `POST /api/test/door` | `{door, op, agent?, key?, text?, n?, message?, files?, bytes?, type?, sha?}`: a SimpleX door's (cell/door.mjs; `door` a connector's door id, `fragment_core::door::door_id`, or a fragment's name for a door the lever starts): `start`, `state`, `link`, `unlink`, `reply` (`files` as its connector names them), `deliveries`, `deliver` (`message` as its runner delivers one, on to its connector's inbox), `file` (`bytes`, base64, typed `type`, held as its runner gives a file → `{sha256, size}`; or `sha`: what it holds under that name, hashed again → `{sha256, size, type}`), `stop`, `kill`, `rollback`, `corrupt`, `lose`, `files` (its files' keys in the bucket, ended or not); an ended door answers all but `start` and `files` 410; on a preview, `e2e-` doors alone |
 | `POST /api/test/export` | `{identity, op, steps?}` |
 | `POST /api/test/mail` | `{to, subject, text}` → `{messageId}` |
@@ -254,25 +254,29 @@ owner, with their grants and keys, as if they had asked, and who said
 the words stays in the chat's own records. Sharing it there warns its
 owner once (`permit::asked_here`: the share sheet's card for it, the
 CLI's invite, the Slack door's setup). In an app, as above.
-A computer's own word on its turns (`/api/computer/turns`) opens nothing;
-a turn it told before the release that brought this one still holds, until
-its bridge ends it or a new bridge life starts.
+A computer tells nothing of its turns: no route takes its word on them.
 
-**Every call that is not its presence is held** to those turns. The
-egress signs the agent's presence in its chats as it came
-(`mandate::presence`, one list: its own fragment; `__live`, `__people`;
-its fragment list; a fragment's status, members, channels and
-subscriptions, read; a channel's pages, newest and posts, drafts,
-blobs), never `for` anyone. A wake subscription never reaches it: the
-egress asks the fragment for it itself. Any other call, `for` its
-owner or as itself, carries the proof its open turns hold
-(`mandate::proof`): none open, or only its owner's, as it came (`for`
-its owner with their newest mandate in its place); one other person's,
-each proven, their newest mandate in place of `for` (refused, 400, where
-`for` is not honored); more than one other person's, or one unproven,
-the agent as itself in those turns' places alone, and 403 anywhere else.
-The invites waiting on its owner's email take `for` and no mandate:
-there its owner's own ask keeps `for`, and anyone else's is 403. A
+**Every call that is not its presence is held** to those turns, and its
+computer says only what a call is for: `for=<its owner>`, their work, or
+none, its own (anyone else in `for` is 403). The egress signs the agent's
+presence in its chats as it came, as itself (`mandate::presence`, one
+list: its own fragment; `__live`, `__people`; its fragment list; a
+fragment's status, members, channels and subscriptions, read; a channel's
+pages and newest; posts and drafts on `chat` and `work`, where it speaks;
+blobs), unless its computer names its owner there: then it is their work.
+A wake subscription never reaches it: the egress asks the fragment for it
+itself. Its open turns then say whose any other call may be
+(`mandate::signs`, the one rule, over `mandate::proof`). One other
+person's, each proven: their newest mandate in place of `for`, whatever
+its computer said (refused, 400, where `for` is not honored). More than
+one other person's, or one unproven: the agent as itself in those turns'
+places alone, and 403 anywhere else. None open, or only its owner's: its
+owner's work goes `for` its owner (by their newest mandate while their
+turn is open, so what it says there carries their ask on), and so does a
+call to a route that takes whom it acts for (`mandate::honors_for`),
+named or not; anything else as itself. The invites waiting on its
+owner's email take `for` and no mandate: there it goes `for` its owner
+while no one else's turn is open, and on anyone else's is 403. A
 fragment's site (`/f/…`) takes neither `for` nor a mandate (one is 400
 there): on someone else's ask the agent reaches one only in their turns'
 places, as itself, and 403 anywhere else. Since

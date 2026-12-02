@@ -91,6 +91,12 @@ RUN apk add --no-cache e2fsprogs \
 COPY --from=fpac --chmod=0755 /fpac /usr/local/bin/fpac
 COPY --from=docker.io/cloudflare/sandbox:1.0.0 /usr/local/bin/sandbox-shim /usr/local/bin/sandbox-shim
 COPY --from=build /fragment-bridge /usr/local/bin/fragment-bridge
+# A move onto a disk's steps (docs/computers.md, "A move onto a disk"),
+# which the platform runs at a sleep: the bridge's (moving.rs).
+COPY --chmod=755 <<'EOF' /usr/local/bin/computer-move
+#!/bin/sh
+exec /usr/local/bin/fragment-bridge move "$@"
+EOF
 COPY --from=cli /out/fragment /usr/local/bin/fragment
 COPY images/stub/screen /opt/fragment/screen
 # A Claude agent's Claude Code, as the platform's lanes see one: not
