@@ -103,6 +103,6 @@ pub use limits::{
     WONT_WAKE_RETRY_MS,
 };
 pub use notices::{notices, support_url_ok, SUPPORT_URL_MAX_BYTES};
-pub use stored::Stored;
+pub use stored::{kept_monthly, Stored};
 pub use saves::{Plan, Running, Save, Saves, Snapshot, Starting, NotChosen, VaultAsked, WentBack, FORGETTING_MAX, SAVE_RECORDS_MAX};
 pub use which::default_computer_of;

@@ -77,6 +77,11 @@ jobs:
   # production, a run red or still running) they run as on any push.
   # Should this job fail, no shard runs, `e2e` is red, and nothing deploys.
   #
+  # Proven on production, it names master's run of this very commit that
+  # kept its build (`build-run`: `e2e-build`'s artifact, kept 30 days),
+  # whose cell production's deploy ships; with none, `e2e-build` builds
+  # it here. Master's run always builds its own.
+  #
   # `check` runs on every push, proven or not: besides the tree's own
   # checks it holds the tree's schema lock to the one at what the push
   # moved from (`github.event.before`; xtask/src/schema_lock.rs), which no
@@ -96,10 +101,13 @@ jobs:
       contents: read # the commits' trees and parents
     outputs:
       proven: ${{ steps.ask.outputs.proven }}
+      build-run: ${{ steps.ask.outputs.build-run }}
     steps:
       # the runs the API's filters find, each fetched and held to the rules
       # above again; every one found is printed, with its state
-      - id: ask
+      # (xtask/src/ci_gate.rs runs this step)
+      - name: find the run that proved this tree
+        id: ask
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -112,6 +120,7 @@ jobs:
           if [ "$GITHUB_REF" = refs/heads/production ]; then
             ids+=$'\n'$(gh api -X GET "$repo/actions/workflows/$workflow/runs" -f head_sha="$GITHUB_SHA" -f branch=master -f event=push -f per_page=100 --jq '.workflow_runs[].id')
           fi
+          proven=false build=
           for id in $(sort -u <<< "$ids"); do
             run=$(gh api "$repo/actions/runs/$id")
             jq -r '"\(.html_url), attempt \(.run_attempt): \(.event) of \(.head_sha) (\(.head_repository.full_name) \(.head_branch)), \(.status) \(.conclusion // "")"' <<< "$run"
@@ -119,11 +128,23 @@ jobs:
             head=$(jq -r .head_sha <<< "$run")
             [ "$head" = "$GITHUB_SHA" ] || [ "$(gh api "$repo/git/commits/$head" --jq .tree.sha)" = "$tree" ] || continue
             echo "master's run of $head proved this tree: $GITHUB_SHA's e2e need not run again"
-            echo proven=true >> "$GITHUB_OUTPUT"
-            exit 0
+            proven=true
+            [ "$GITHUB_REF" = refs/heads/production ] || break
+            # production ships the build of this very commit a run kept
+            [ "$head" = "$GITHUB_SHA" ] || continue
+            kept=$(gh api -X GET "$repo/actions/runs/$id/artifacts" -f name=e2e-build --jq '[.artifacts[] | select(.expired | not)] | length') || kept=0
+            [[ $kept =~ ^[1-9][0-9]*$ ]] || continue
+            echo "it kept its build of $GITHUB_SHA, which the deploy ships: e2e-build need not run"
+            build=$id
+            break
           done
-          echo "no run of this workflow proved $GITHUB_SHA's tree: testing it first"
-          echo proven=false >> "$GITHUB_OUTPUT"
+          if [ "$proven" = false ]; then
+            echo "no run of this workflow proved $GITHUB_SHA's tree: testing it first"
+          elif [ "$GITHUB_REF" = refs/heads/production ] && [ -z "$build" ]; then
+            echo "no run of $GITHUB_SHA kept its build: e2e-build builds it for the deploy"
+          fi
+          echo "proven=$proven" >> "$GITHUB_OUTPUT"
+          echo "build-run=$build" >> "$GITHUB_OUTPUT"
 
   # on every run, a proven push's too (`proven`, above, says why)
   check:
@@ -174,18 +195,19 @@ jobs:
   # (.github/actions/e2e-build): the cell, the CLI and the suite, and the
   # stub's images, their layers into the Actions cache. Every shard runs
   # what it built (an artifact), where each built it all for itself before,
-  # 7 to 10 minutes apiece. It saves this commit's builds, the stub's layers
-  # and the tools on master's pushes, a proven one's too (its shards skip):
-  # later runs (master's next push, production's, a run by hand) and
-  # `deploy` restore master's newest. A proven push elsewhere (production's
-  # promotion) builds nothing: no shard runs, and it saves nothing. Never
-  # after `proven` fails.
+  # 7 to 10 minutes apiece, and `deploy` ships the cell they ran. It saves
+  # this commit's builds, the stub's layers and the tools on master's
+  # pushes, a proven one's too (its shards skip): later runs (master's next
+  # push, production's, a run by hand) restore master's newest. A proven
+  # push to production whose commit master's run built and kept
+  # (`proven`'s build-run) builds nothing: no shard runs, its deploy ships
+  # that build, and it saves nothing. Never after `proven` fails.
   e2e-build:
     needs: proven
     if: >-
       ${{ !cancelled() && github.event_name != 'pull_request'
       && (needs.proven.result == 'skipped' || needs.proven.result == 'success')
-      && (needs.proven.outputs.proven != 'true' || github.ref == 'refs/heads/master') }}
+      && needs.proven.outputs.build-run == '' }}
     runs-on: ubuntu-latest
     # a hang's guard, not a pace: about 4 minutes from the last master's
     # cache, more when a push rebuilds more, and a new Rust release builds
@@ -200,19 +222,23 @@ jobs:
         with:
           save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
           worker-build-version: ${{ env.WORKER_BUILD_VERSION }}
-      # what a shard runs, for shards that run: xtask (its debug info
-      # stripped: most of its 200 MB), the CLI, the suite and the built
-      # cell, in a tarball (35 MB), as an artifact keeps no file's mode.
-      # Kept as long as GitHub lets a run's failed jobs be run again (30
-      # days): a shard run again reuses this job's artifact, not a build
-      - if: needs.proven.outputs.proven != 'true'
-        run: |
+      # what a shard runs, and what the deploy ships: xtask (its debug
+      # info stripped: most of its 200 MB), the CLI, the suite and the
+      # built cell, in a tarball (35 MB), as an artifact keeps no file's
+      # mode. Kept as long as GitHub lets a run's failed jobs be run again
+      # (30 days): a shard run again reuses this job's artifact, not a
+      # build, and production's deploy ships master's (`proven`). First the
+      # cell's mark: its profile, the SHA-256 of the list of its every file
+      # (built-files) and the commit it was made from (devstack's built.rs),
+      # as the deploy prints them, and the two Workers' Wasm in that list
+      - run: |
+          cat cell/build/built
+          grep -E "  (admin/)?index_bg\.wasm$" cell/build/built-files
           mkdir -p "$RUNNER_TEMP/pack/target/debug"
           strip --strip-debug -o "$RUNNER_TEMP/pack/target/debug/xtask" target/debug/xtask
           tar --zstd -cf "$RUNNER_TEMP/e2e-build.tar.zst" -C "$RUNNER_TEMP/pack" target/debug/xtask -C "$GITHUB_WORKSPACE" target/release/fragment target/release/fragment-e2e cell/build
           ls -l "$RUNNER_TEMP/e2e-build.tar.zst"
-      - if: needs.proven.outputs.proven != 'true'
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: e2e-build
           path: ${{ runner.temp }}/e2e-build.tar.zst
@@ -471,24 +497,27 @@ jobs:
   # and readable by the team, as a secret is not. Every computer image is
   # pinned by digest (`--pinned-only`): this job builds none; preview's
   # separate image job resolves its input-keyed pin before it can start
-  # (xtask/src/deploy.rs, `pinned_only`, says why).
+  # (xtask/src/deploy.rs, `pinned_only`, says why). Nor does it build the
+  # cell: it ships the one `e2e-build` built and the e2e ran (below).
   deploy:
-    needs: [proven, check, e2e, preview-image, cli-version, cli-release]
+    needs: [proven, check, e2e-build, e2e, preview-image, cli-version, cli-release]
     if: >-
       ${{ !cancelled() && github.event_name == 'push'
       && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/production')
       && needs.check.result == 'success'
+      && (needs.e2e-build.result == 'success' || needs.proven.outputs.build-run != '')
       && (github.ref == 'refs/heads/production' || needs.preview-image.result == 'success')
       && ((needs.proven.result == 'success' && needs.proven.outputs.proven == 'true')
       || needs.e2e.result == 'success') }}
     runs-on: ubuntu-latest
     # the deploy waits up to 20 minutes for its images to be ready on
-    # Cloudflare's network before it builds (xtask/src/prepare.rs,
+    # Cloudflare's network before it changes anything (xtask/src/prepare.rs,
     # DEPLOY_LIMIT), and, after wrangler's deploy, up to 10 to finish one
     # whose Worker is live and 7 for every object class to answer it, and
     # 7 more for the release before when it rolls back (rollout.rs)
     timeout-minutes: 60
     permissions:
+      actions: read # the build it ships, another run's on production (`proven`)
       contents: read
     environment: ${{ github.ref_name == 'production' && 'production' || 'preview' }}
     # one deploy at a time to each, never cancelled mid-way
@@ -496,8 +525,6 @@ jobs:
       group: deploy-${{ github.ref_name }}
       cancel-in-progress: false
     env:
-      # xtask/src/build.rs, WORKER_BUILD_VERSION
-      WORKER_BUILD_VERSION: 0.8.5
       # the environment's config, in fragment-deploy's checkout (below)
       CONFIG_FILE: ${{ github.ref_name == 'production' && 'production' || 'preview' }}.jsonc
     steps:
@@ -528,49 +555,24 @@ jobs:
           at=$(git -C deploy-config rev-parse --short HEAD)
           test -s "deploy-config/$CONFIG_FILE" || { echo "::error::finitecomputer/fragment-deploy has no $CONFIG_FILE at its root on main ($at)"; exit 1; }
           echo "$GITHUB_REF_NAME deploys with finitecomputer/fragment-deploy's $CONFIG_FILE at $at"
-      - id: rust
-        uses: dtolnay/rust-toolchain@stable
+      # The cell it ships, built already, and the xtask that deploys it:
+      # `e2e-build`'s artifact, this run's, whose cell the e2e ran, or on a
+      # proven production push that of master's run of this very commit
+      # (`proven`'s build-run). Nothing compiles here: xtask's --no-build
+      # refuses a build made from any other commit than the checkout's
+      # (xtask/src/deploy.rs, `Shipped`), whose release it deploys as.
+      - uses: actions/download-artifact@v4
         with:
-          targets: wasm32-unknown-unknown
-      # the e2e's caches, restored and never saved here: a deploy builds what
-      # its build does (xtask in target/debug, the cell's wasm32 builds, with
-      # worker-build and its tools). Every input of each but save-if is the
-      # e2e build's own (.github/actions/e2e-build), as the paths are part
-      # of a cache's version. Its builds are this commit's when `e2e-build`
-      # saved them (a master push's: on a proven push it runs beside this
-      # job, and so mostly after its restore), and their mtimes are made
-      # as there: the cell's
-      # crates are then all fresh, and the Wasm this ships is made from the
-      # compile the e2e ran. On production they are master's newest (a
-      # branch reads the default branch's caches), as its build saves none;
-      # what changed since then is rebuilt.
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-        with:
-          shared-key: e2e-tools-worker-build-${{ env.WORKER_BUILD_VERSION }}
-          workspaces: |
-            . -> target
-            cell -> target
-          cache-targets: false
-          cache-directories: ~/.cache/worker-build
-          save-if: false
-      - uses: actions/cache/restore@v4
-        with:
-          path: |
-            target/built-tree
-            target/debug
-            target/release
-            cell/target
-          key: e2e-builds-${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-${{ github.sha }}
-          restore-keys: e2e-builds-${{ runner.os }}-${{ steps.rust.outputs.cachekey }}-
-      # as the e2e build's (.github/actions/e2e-build)
-      - run: |
-          rustc --edition 2021 -O -o "$RUNNER_TEMP/stamp" xtask/src/stamp.rs
-          "$RUNNER_TEMP/stamp" restore target/built-tree "$RUNNER_TEMP/stamp-state"
+          name: e2e-build
+          path: ${{ runner.temp }}
+          run-id: ${{ needs.proven.outputs.build-run || github.run_id }}
+          github-token: ${{ github.token }}
+      - run: tar --zstd -xf "$RUNNER_TEMP/e2e-build.tar.zst" target/debug/xtask cell/build
+      # the pinned Node, which runs wrangler (xtask installs node_modules)
       - uses: actions/cache/restore@v4
         with:
           path: target/tools
           key: node-${{ runner.os }}-${{ hashFiles('crates/devstack/src/node_release.rs') }}
-      - run: worker-build --version | grep -qF "$WORKER_BUILD_VERSION" || cargo install worker-build --version "$WORKER_BUILD_VERSION" --locked
       # the two files the config reads by path, at the paths a CI config
       # names (deploy/example.jsonc): the token, its DNS token too, and the
       # preview's test secret, each 0600. printf is the shell's own, so no
@@ -608,7 +610,7 @@ jobs:
             args=(--branch preview)
             for pin in $PREVIEW_IMAGES; do args+=(--preview-image "$pin"); done
           fi
-          cargo xtask deploy --config "deploy-config/$CONFIG_FILE" --pinned-only "${args[@]}"
+          target/debug/xtask deploy --config "deploy-config/$CONFIG_FILE" --pinned-only --no-build "${args[@]}"
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           # `<image>=sha256:…` pairs (preview-image, above)

@@ -318,6 +318,12 @@ with its actions' routes (Restart, OK `…/notices/seen`, Later
 `…/notices/later`, Get help), and the shell
 draws them over every chat and Settings with no code of its own for any.
 
+What it keeps in the bucket is no notice, however much: its owner's
+Storage says it all the time (`kept`: its saves and its disk together, as
+its last daily count found, and a month of them at the deployment's
+price; docs/ledger.md, "A computer's storage"). Paul, 2026-12-02: "too
+minimal to bother the user about".
+
 - **One way back: Restart** (`POST /api/computers/{id}/restart`): the
   sleep and fresh start above. It names the start its owner saw, so
   pressed twice it restarts once, and the ledger is asked first, as for a
