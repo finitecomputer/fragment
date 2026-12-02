@@ -232,6 +232,41 @@ mod tests {
         stat[stat.rfind(')')? + 2..].chars().next()
     }
 
+    /// A pidfd on `pid` (pidfd_open(2)): it names that process alone, even
+    /// once its pid is free for another, and polls readable once the
+    /// process has exited (a zombie, or gone).
+    #[cfg(target_os = "linux")]
+    fn pidfd(pid: u32) -> std::os::fd::OwnedFd {
+        let pid = libc::pid_t::try_from(pid).expect("a pid");
+        // SAFETY: pidfd_open(2) with no flags: a new descriptor, or -1
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0) };
+        assert!(fd >= 0, "a pidfd on {pid}: {}", std::io::Error::last_os_error());
+        // SAFETY: the descriptor just opened, owned by nothing else
+        unsafe { std::os::fd::FromRawFd::from_raw_fd(libc::c_int::try_from(fd).expect("a descriptor")) }
+    }
+
+    /// Whether the process `fd` names has exited by `until`. A SIGKILL ends
+    /// a process when it next runs, not when it is sent, so this waits for
+    /// the exit itself (poll(2) on its pidfd) rather than looking once.
+    #[cfg(target_os = "linux")]
+    fn exited_by(fd: &std::os::fd::OwnedFd, until: Instant) -> bool {
+        // bounded: each round polls until `until`, again only if a signal
+        // cut it short
+        loop {
+            let left = until.saturating_duration_since(Instant::now()).as_millis();
+            let mut poll = libc::pollfd { fd: std::os::fd::AsRawFd::as_raw_fd(fd), events: libc::POLLIN, revents: 0 };
+            // SAFETY: poll(2) on one pollfd of ours
+            match unsafe { libc::poll(&mut poll, 1, libc::c_int::try_from(left).unwrap_or(libc::c_int::MAX)) } {
+                0 => return false,
+                n if n > 0 => return true,
+                _ => {
+                    let e = std::io::Error::last_os_error();
+                    assert_eq!(e.kind(), std::io::ErrorKind::Interrupted, "poll a pidfd: {e}");
+                }
+            }
+        }
+    }
+
     /// Goal (FIN-457): a second signal while what the process started is
     /// being killed (each stopped, then SIGKILLed: tree.rs) does not end
     /// the process early, which would leave them stopped for good, holding
@@ -239,8 +274,12 @@ mod tests {
     /// started a tree (a process that detaches another, as miniflare starts
     /// Chrome) is sent SIGTERM; a `ps` of its own sends it the second from
     /// inside the walk, once the tree's root is stopped (its second call:
-    /// the first found the root). None of the tree is left, stopped or not,
-    /// and the child ends as the first signal would have it.
+    /// the first found the root). Each of the tree exits, and the child ends
+    /// as the first signal would have it. Each is waited for, by a pidfd
+    /// opened before any signal: the child exits once it has sent the
+    /// SIGKILLs, which may be before a loaded machine runs the killed to
+    /// their exit, and a look at /proc then found one running (FIN-916).
+    /// One left stopped never exits.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_second_signal_while_the_started_are_killed_leaves_none() {
@@ -272,14 +311,21 @@ mod tests {
         let (c, out, ready) = spawn(TEST, "tree", false);
         let tree: Vec<u32> = ready.trim_start_matches("ready; ").split_whitespace().map(|p| p.parse().expect("a pid")).collect();
         assert_eq!(tree.len(), 3, "{ready}");
+        // the tree runs until the child is signalled (or its WAIT is up)
+        let fds: Vec<_> = tree.iter().map(|&pid| pidfd(pid)).collect();
         signal(&c, libc::SIGTERM);
         let (status, rest) = ended(c, out);
         let calls = std::fs::read_to_string(shim(std::process::id()).join("calls")).unwrap_or_default();
         let _ = std::fs::remove_dir_all(shim(std::process::id()));
-        let left: Vec<(u32, char)> = tree.iter().filter_map(|&pid| state(pid).filter(|s| *s != 'Z').map(|s| (pid, s))).collect();
-        for &(pid, _) in &left {
-            // SAFETY: kill(2) on a process this test's child started, still there
-            unsafe { libc::kill(libc::pid_t::try_from(pid).expect("a pid"), libc::SIGKILL) };
+        let until = Instant::now() + WAIT;
+        let mut left = Vec::new();
+        for (&pid, fd) in tree.iter().zip(&fds) {
+            if !exited_by(fd, until) {
+                left.push((pid, state(pid)));
+                // SAFETY: pidfd_send_signal(2) on a pidfd of ours, to the
+                // process this test's child started that it names
+                unsafe { libc::syscall(libc::SYS_pidfd_send_signal, std::os::fd::AsRawFd::as_raw_fd(fd), libc::SIGKILL, std::ptr::null::<libc::siginfo_t>(), 0) };
+            }
         }
         assert!(left.is_empty(), "left behind (pid, state): {left:?}; the child: {status:?} {rest}");
         assert!(calls.trim().parse::<u32>().is_ok_and(|n| n >= 2), "the second signal was sent from inside the walk: {calls:?}");
