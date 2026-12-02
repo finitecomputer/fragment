@@ -1342,14 +1342,14 @@ impl ComputerCell {
 
     /// What its owner is told of it now (`fragment_core::computer::notices`).
     fn notices(&self) -> CellResult<Vec<ComputerNotice>> {
-        Ok(notices(&self.lifecycle()?, &self.saves()?, &self.images()?, &self.rules()))
+        Ok(notices(&self.lifecycle()?, &self.saves()?, &self.images()?, &self.rules(), Some(&self.stored()?)))
     }
 
     /// What its owner is told now, in words (FIN-458, `GET /api/notices`).
     fn said(&self) -> CellResult<Vec<fragment_proto::notice::Notice>> {
         let (id, life) = (self.must(MetaKey::Id)?, self.lifecycle()?);
-        let facts = said::Facts { computer: &id, generation: life.generation(), always_on: life.always_on(), support: self.cfg.support_url.as_deref(), now_ms: js::now_ms() };
-        Ok(said::said(&notices(&life, &self.saves()?, &self.images()?, &self.rules()), &facts))
+        let facts = said::Facts { computer: &id, generation: life.generation(), always_on: life.always_on(), support: self.cfg.support_url.as_deref(), now_ms: js::now_ms(), book: &self.cfg.book };
+        Ok(said::said(&notices(&life, &self.saves()?, &self.images()?, &self.rules(), Some(&self.stored()?)), &facts))
     }
 
     /// Operator key `provider`'s calls this hour from this computer: its
@@ -3481,6 +3481,7 @@ impl ComputerCell {
         view.notices = vec![];
         // what takes its disk names its owner's files: theirs to see
         view.sizes = None;
+        view.kept = None;
         // what its XFTP relay carries: its bridge sends its core's files through it
         let targets = self.relay_targets()?;
         view.relay = Some(fragment_proto::computer::RelayOffer { hosts: targets.iter().filter(|t| t.port == fragment_core::relay::PORT).map(|t| t.host.clone()).collect(), port: fragment_core::relay::PORT });
@@ -3665,7 +3666,7 @@ impl ComputerCell {
             phase,
             generation: life.generation(),
             why,
-            notices: notices(&life, &saves, &images, &self.rules()),
+            notices: notices(&life, &saves, &images, &self.rules(), Some(&self.stored()?)),
             agents: self.agents()?,
             origin,
             credential_env: vec![],
@@ -3691,6 +3692,7 @@ impl ComputerCell {
                 }),
             room_first: saves.update_waits(),
             simplex_moved: vec![],
+            kept: self.stored()?.kept(&self.cfg.book),
         }))
     }
 
@@ -4185,6 +4187,21 @@ impl ComputerCell {
                 };
                 let owed = stored.owed_batch(&id).map(|b| b.rows);
                 Ok(json!({ "computer": id, "atMs": stored.at_ms, "savesBytes": stored.saves_bytes, "diskBytes": stored.disk_bytes, "owed": owed }))
+            }
+            // its last count's disk bytes, as a test fleet sets them (no
+            // test writes a disk tens of GB big): what its owner's view
+            // (`kept`) and notices (`stored_large`) then say. Never under a
+            // count, which writes its own after it.
+            "stored-disk" => {
+                let bytes = b.data.ok_or_else(|| CellError::invalid("stored-disk names its data: the bytes its disk keeps"))?;
+                if self.counting.get() {
+                    return Err(CellError::invalid("a count is under way: ask again"));
+                }
+                let mut stored = self.stored()?;
+                stored.disk_bytes = bytes;
+                stored.at_ms.get_or_insert(js::now_ms());
+                self.set_meta(MetaKey::Stored, &stored.text())?;
+                Ok(json!({ "computer": id, "atMs": stored.at_ms, "savesBytes": stored.saves_bytes, "diskBytes": stored.disk_bytes }))
             }
             // its disk's row (docs/computers.md, "A disk"), as stored
             "fpac" => {

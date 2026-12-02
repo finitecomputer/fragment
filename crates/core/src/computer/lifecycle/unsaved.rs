@@ -640,13 +640,13 @@ mod tests {
     #[test]
     fn its_owner_is_told_while_saves_fail_and_when_it_stops() {
         let rules = Rules::default();
-        let unsaved = |c: &Computer| notices(&c.life, &c.saves, &c.images, &rules).into_iter().find(|n| matches!(n, ComputerNotice::Unsaved { .. }));
+        let unsaved = |c: &Computer| notices(&c.life, &c.saves, &c.images, &rules, None).into_iter().find(|n| matches!(n, ComputerNotice::Unsaved { .. }));
         let mut c = Computer::new();
         c.wake();
         c.sleep(Some("b1"));
         let r = c.wake();
         let g = r.generation;
-        assert!(notices(&c.life, &c.saves, &c.images, &rules).is_empty(), "nothing to tell");
+        assert!(notices(&c.life, &c.saves, &c.images, &rules, None).is_empty(), "nothing to tell");
         // a turn, and its end's save fails: once is a blip
         c.apply(Event::Opened { socket: Socket::Keepalive });
         c.apply(Event::Closed { socket: Socket::Keepalive });

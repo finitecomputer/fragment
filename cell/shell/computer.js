@@ -564,10 +564,10 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     shown.storage = parts ? storageDrawn(c, parts) : line("Storage", "Measured after your computer next saves.");
     return shown.storage;
   }
-  // what its Storage is drawn from: its parts, and whether it is awake
-  // (its Delete buttons)
+  // what its Storage is drawn from: its parts, whether it is awake (its
+  // Delete buttons), and what it keeps
   function storageKey(c) {
-    return JSON.stringify([storageParts(c), c?.phase === "awake"]);
+    return JSON.stringify([storageParts(c), c?.phase === "awake", c?.kept?.text ?? null]);
   }
   function storageDrawn(c, parts) {
     const block = el("div", "settings-line storage");
@@ -610,6 +610,9 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     }
     const when = new Date(parts.at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
     block.append(el("span", "storage-at", `Measured ${when}`));
+    // what it keeps in the platform's bucket and a month of it, in the
+    // server's words (`kept`, from its daily count)
+    if (typeof c.kept?.text === "string") block.append(el("span", "storage-kept", `Kept: ${c.kept.text}`));
     return block;
   }
   function deleteControl(c, f) {

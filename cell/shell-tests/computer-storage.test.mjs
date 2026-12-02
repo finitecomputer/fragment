@@ -138,6 +138,12 @@ test("a view that lands while Settings shows draws its Storage again; the same v
   assert.notEqual(storage(), first, "drawn again");
   assert.deepEqual([left().textContent, left().className.includes("storage-low"), storage().querySelector(".storage-bar").attrs["aria-label"]], ["Full", true, "14.0 GB used, full"]);
   assert.equal(walk(page).filter((n) => n.dataset.storage === "").length, 1, "once");
+  // what it keeps in the bucket: no line before its first count, then the
+  // server's words, drawn again as they land
+  assert.ok(!storage().querySelector(".storage-kept"), "nothing counted: no line");
+  c = { ...view(0, true), kept: { at: 20, bytes: 3.1e9, text: "3.1 GB, about $0.07 a month" } };
+  ui.renderComputer();
+  assert.equal(storage().querySelector(".storage-kept")?.textContent, "Kept: 3.1 GB, about $0.07 a month");
   ui.dispose();
 });
 

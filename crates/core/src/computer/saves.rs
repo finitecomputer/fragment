@@ -1450,7 +1450,7 @@ mod tests {
         let Some(Action::Start { generation }) = s.actions.first().cloned() else { panic!("a record wakes it: {s:?}") };
         let r = c.come_up(generation);
         assert_eq!((r.save.as_deref(), r.rollback), (Some("b1"), true), "{r:?}");
-        let told = notices(&c.life, &c.saves, &c.images, &rules).into_iter().find(|n| matches!(n, ComputerNotice::WentBack { .. }));
+        let told = notices(&c.life, &c.saves, &c.images, &rules, None).into_iter().find(|n| matches!(n, ComputerNotice::WentBack { .. }));
         let b1_at = c.saves.all().iter().find(|s| s.id == "b1").map(|s| s.at_ms);
         assert!(
             matches!(told, Some(ComputerNotice::WentBack { life: l, pending: false, save: Some(1), saved_at, unchanged: false, .. }) if l == life && saved_at == b1_at),
@@ -1544,7 +1544,7 @@ mod tests {
         assert_eq!(c.saves.full_why(Some(IMAGE), false), Some(Full::Aside));
         let r = c.come_up(g);
         assert_eq!((r.save.as_deref(), r.rollback), (Some("b1"), true));
-        let told = notices(&c.life, &c.saves, &c.images, &rules).into_iter().find(|n| matches!(n, ComputerNotice::WentBack { .. }));
+        let told = notices(&c.life, &c.saves, &c.images, &rules, None).into_iter().find(|n| matches!(n, ComputerNotice::WentBack { .. }));
         assert!(matches!(told, Some(ComputerNotice::WentBack { life: l, save: Some(1), too_big: true, pending: false, .. }) if l == life), "{told:?}");
         assert!(c.saves.aside().iter().all(|s| s.too_big && s.set_aside_ms.is_some()) && c.saves.aside().len() == 2 && !c.saves.all().iter().any(|s| s.too_big));
         // its saves after it keep them, outside the rotation
@@ -1607,7 +1607,7 @@ mod tests {
         c.apply(Event::Closed { socket: Socket::Keepalive });
         let life = c.life.generation();
         let g = c.crash();
-        let pending = notices(&c.life, &c.saves, &c.images, &rules).into_iter().find(|n| matches!(n, ComputerNotice::WentBack { .. }));
+        let pending = notices(&c.life, &c.saves, &c.images, &rules, None).into_iter().find(|n| matches!(n, ComputerNotice::WentBack { .. }));
         assert!(matches!(pending, Some(ComputerNotice::WentBack { pending: true, save: Some(2), .. })), "{pending:?}");
         assert!(c.saves.saw(life));
         assert_eq!(c.saves.too_big("b2", c.now), Some(vec![]));
@@ -1615,14 +1615,14 @@ mod tests {
         let s = c.owed(&s);
         let Some(Action::Start { generation }) = s.actions.first().cloned() else { panic!("{s:?}") };
         assert_eq!(c.come_up(generation).save.as_deref(), Some("b1"));
-        let told = notices(&c.life, &c.saves, &c.images, &rules).into_iter().find(|n| matches!(n, ComputerNotice::WentBack { .. }));
+        let told = notices(&c.life, &c.saves, &c.images, &rules, None).into_iter().find(|n| matches!(n, ComputerNotice::WentBack { .. }));
         assert!(matches!(told, Some(ComputerNotice::WentBack { life: l, pending: false, save: Some(1), too_big: true, .. }) if l == life), "{told:?}");
         // the pending notice's OK, heard only now: the farther one stays told
         assert!(c.saves.saw(life));
-        let still = notices(&c.life, &c.saves, &c.images, &rules).into_iter().find(|n| matches!(n, ComputerNotice::WentBack { .. }));
+        let still = notices(&c.life, &c.saves, &c.images, &rules, None).into_iter().find(|n| matches!(n, ComputerNotice::WentBack { .. }));
         assert_eq!(still, told, "its own OK alone hides it");
         assert!(c.saves.saw_notice(life, true));
-        assert!(notices(&c.life, &c.saves, &c.images, &rules).into_iter().all(|n| !matches!(n, ComputerNotice::WentBack { .. })));
+        assert!(notices(&c.life, &c.saves, &c.images, &rules, None).into_iter().all(|n| !matches!(n, ComputerNotice::WentBack { .. })));
     }
 
     /// Goal (Codex on this PR): a life's work is in the save it ended with,

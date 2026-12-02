@@ -27,9 +27,13 @@
 //! disk that did not fit a pass) is charged as one row a day of
 //! it (`owed_batch`), each within what a ledger row holds.
 
+use fragment_proto::computer::{ComputerKept, ComputerNotice};
+
+use crate::computer::fpac::DISK_VOLUME_BYTES;
 use crate::computer::limits::STORED_EVERY_MS;
 use crate::ledger::{Meter, MeterRow, BATCH_ROWS_MAX};
-use crate::price::{StorageClass, Usage};
+use crate::notice::{size, usd};
+use crate::price::{PriceBook, StorageClass, Usage, STORAGE_BYTE_HOURS_PER};
 
 const HOUR_MS: u128 = 3_600_000;
 /// The latest time a count keeps (Unix ms, the year 9999): its days added
@@ -56,7 +60,39 @@ pub struct Stored {
     pub owed_from_ms: Option<i64>,
 }
 
+/// What `bytes` kept a month costs its owner (µ$, to the nearest), at
+/// `book`'s R2 price with its margin: the price its daily rows charge, a
+/// month of them (the book's GB-month, `STORAGE_BYTE_HOURS_PER`). None
+/// when the book prices no R2 storage.
+pub fn kept_monthly(bytes: u64, book: &PriceBook) -> Option<i64> {
+    const GB: u128 = 1_000_000_000;
+    let gb_month = book.price(&Usage::Storage { class: StorageClass::R2, byte_hours: STORAGE_BYTE_HOURS_PER }).ok()?.charge;
+    i64::try_from((u128::from(bytes) * u128::try_from(gb_month).ok()? + GB / 2) / GB).ok()
+}
+
 impl Stored {
+    /// Its owner is told when its disk keeps more than twice the disk's
+    /// size, as its last count found (`ComputerNotice::StoredLarge`; Paul,
+    /// 2026-12-01: told, never capped). A computer with no disk keeps none.
+    pub fn told(&self) -> Option<ComputerNotice> {
+        (self.at_ms.is_some() && self.disk_bytes > 2 * DISK_VOLUME_BYTES).then_some(ComputerNotice::StoredLarge { bytes: self.disk_bytes, size: DISK_VOLUME_BYTES })
+    }
+
+    /// What it keeps, as its owner reads it (`ComputerView::kept`): its
+    /// last count's bytes, its saves' and its disk's together, and a month
+    /// of them at `book`'s price; none before its first count. Under half
+    /// a cent a month is said so, never "$0.00".
+    pub fn kept(&self, book: &PriceBook) -> Option<ComputerKept> {
+        let at = self.at_ms?;
+        let bytes = self.saves_bytes.saturating_add(self.disk_bytes);
+        let text = match kept_monthly(bytes, book) {
+            Some(month) if month < 5_000 => format!("{}, under a cent a month", size(bytes)),
+            Some(month) => format!("{}, about {} a month", size(bytes), usd(month)),
+            None => size(bytes),
+        };
+        Some(ComputerKept { at, bytes, text })
+    }
+
     /// What a meta row says (`text`'s form only), none for any other (its
     /// next count starts afresh, charging nothing for the time before).
     pub fn read(text: &str) -> Option<Stored> {
@@ -157,6 +193,38 @@ mod tests {
     const C: &str = "computer:0123456789abcdef01234567";
     const GB: u64 = 1_000_000_000;
     const DAY: i64 = STORED_EVERY_MS;
+
+    /// Goal (Paul, 2026-12-01: told, never capped): its owner is told when
+    /// its disk keeps more than twice the disk's size, by its last count;
+    /// not at twice, not before its first count, never for saves alone;
+    /// and what a month of it costs is a month of its daily rows.
+    #[test]
+    fn its_owner_is_told_past_twice_its_disk_and_what_a_month_costs() {
+        let twice = 2 * DISK_VOLUME_BYTES;
+        let at = |disk_bytes| Stored { at_ms: Some(T), saves_bytes: 0, disk_bytes, owed_from_ms: None };
+        assert_eq!(at(twice + 1).told(), Some(ComputerNotice::StoredLarge { bytes: twice + 1, size: DISK_VOLUME_BYTES }));
+        assert_eq!(at(twice).told(), None, "at twice: not told");
+        assert_eq!(Stored { at_ms: None, ..at(10 * twice) }.told(), None, "never counted: not told");
+        assert_eq!(Stored { saves_bytes: 10 * twice, ..at(0) }.told(), None, "saves alone: no disk");
+        let book = PriceBook::defaults();
+        assert_eq!(kept_monthly(GB, &book), Some(22_500), "a GB-month at R2's price with its margin");
+        let day = book.price(&Usage::Storage { class: StorageClass::R2, byte_hours: 30 * GB * 24 }).unwrap().charge;
+        assert_eq!(kept_monthly(30 * GB, &book), Some(30 * day), "a month is thirty of its daily rows");
+        assert_eq!(kept_monthly(1, &book), Some(0));
+        assert!(kept_monthly(u64::MAX, &book).is_some_and(|m| m > 0), "past what one row may say, still a month's price");
+    }
+
+    /// Goal: its owner reads what it keeps, saves and disk together, and a
+    /// month of it in the platform's words; nothing before its first count.
+    #[test]
+    fn its_owner_reads_what_it_keeps_and_a_month_of_it() {
+        let book = PriceBook::defaults();
+        let at = |saves_bytes, disk_bytes| Stored { at_ms: Some(T), saves_bytes, disk_bytes, owed_from_ms: None };
+        assert_eq!(at(GB, 2_100_000_000).kept(&book), Some(ComputerKept { at: T, bytes: 3_100_000_000, text: "3.1 GB, about $0.07 a month".into() }));
+        assert_eq!(at(0, 45_200_000_000).kept(&book).map(|k| k.text), Some("45.2 GB, about $1.02 a month".into()));
+        assert_eq!(at(50_000_000, 0).kept(&book).map(|k| k.text), Some("50 MB, under a cent a month".into()));
+        assert_eq!(Stored { at_ms: None, ..at(GB, GB) }.kept(&book), None);
+    }
 
     /// A seat holder's ledger.
     fn ledger() -> (Ledger, Memory) {

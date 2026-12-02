@@ -668,6 +668,45 @@ pub(super) fn newest_save(api: &Api, id: &str) -> Value {
 /// answer leaves them, then sent by its alarm, each once; another day on,
 /// its alarm's own count and send. A day and the moments the checks take
 /// may be two rows (a row a day): each is checked by its reference.
+/// What it keeps in the bucket, as its owner reads it (docs/computers.md,
+/// "What its owner is told"): its Storage's line (`kept`), and past twice
+/// its disk, the notice in words (`stored_large`), gone once it keeps
+/// less. Its count's disk bytes set by the lever `stored-disk`: no test
+/// writes a disk tens of GB big.
+fn kept_checks(s: &mut Suite, api: &Api, owner: &fragment_nip98::Keys, id: &str) -> Result<()> {
+    const BIG: u64 = 45_200_000_000;
+    let view = || api.signed(owner, "GET", &format!("/api/computers/{id}"), None).map(|r| r.body).unwrap_or(Value::Null);
+    let said = || {
+        let words = api.signed(owner, "GET", "/api/notices", None).map(|r| r.body).unwrap_or(Value::Null);
+        words["notices"].as_array().into_iter().flatten().find(|n| n["kind"] == "stored_large").cloned().unwrap_or(Value::Null)
+    };
+    let before = view()["kept"].clone();
+    let set = lever_with(api, id, json!({ "op": "stored-disk", "data": BIG }))?;
+    let (big, words) = (view(), said());
+    let told = notice(&big, "stored_large");
+    s.ok(
+        "past twice its disk, its owner's Storage says what it keeps and a month of it, and a notice says so in words, at the deployment's price",
+        before["text"].is_string()
+            && set.status == 200
+            && big["kept"]["text"] == "45.2 GB, about $1.02 a month"
+            && told["bytes"] == BIG
+            && told["size"].as_u64().is_some_and(|d| 2 * d < BIG)
+            && words["level"] == "info"
+            && words["title"] == "Your computer's disk takes 45.2 GB to keep"
+            && words["text"].as_str().is_some_and(|t| t.starts_with("More than twice its ") && t.ends_with("About $1.02 a month."))
+            && words["actions"].as_array().is_some_and(Vec::is_empty),
+        json!({ "before": before, "set": set.body, "kept": big["kept"], "notice": told, "said": words }),
+    );
+    let reset = lever_with(api, id, json!({ "op": "stored-disk", "data": 0 }))?;
+    let (small, gone) = (view(), said());
+    s.ok(
+        "keeping less, its notice is gone and its Storage says what it keeps now",
+        reset.status == 200 && notice(&small, "stored_large").is_null() && gone.is_null() && small["kept"] == before,
+        json!({ "kept": small["kept"], "notices": small["notices"], "said": gone }),
+    );
+    Ok(())
+}
+
 pub(super) fn stored_checks(s: &mut Suite, api: &Api, owner_id: &str, id: &str, on_disk: bool) -> Result<()> {
     const DAY_MS: i64 = fragment_core::computer::STORED_EVERY_MS;
     const ALARM: Duration = Duration::from_secs(30);
@@ -3391,6 +3430,7 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
     );
     // and what its saves keep in the bucket, counted a day on
     stored_checks(s, api, &owner_id, &id, false)?;
+    kept_checks(s, api, &owner, &id)?;
     // a Vault secret bound while it sleeps, for its wake's guest (VAULT_AFTER_WAKE)
     let swapping = Swapping { owner: &owner, stranger: &stranger, id: &id, agent: &agent_name, identity: &identity, month: &month };
     let wake_secret = if fakes && scripted { Some(vault_while_asleep(api, &swapping)?) } else { None };

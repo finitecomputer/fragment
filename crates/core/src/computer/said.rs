@@ -8,7 +8,9 @@ use fragment_proto::notice::{Notice, NoticeAction, NoticeLevel};
 use serde_json::{Map, Value};
 
 use crate::computer::limits::SET_ASIDE_KEPT_MS;
-use crate::notice::{size, span};
+use crate::computer::stored::kept_monthly;
+use crate::notice::{size, span, usd};
+use crate::price::PriceBook;
 
 /// What the words need of the computer beyond its notices.
 pub struct Facts<'a> {
@@ -19,6 +21,9 @@ pub struct Facts<'a> {
     /// Where its owner gets help when it won't start (`support_url_ok`).
     pub support: Option<&'a str>,
     pub now_ms: i64,
+    /// The deployment's prices: what it keeps costs a month
+    /// (`stored::kept_monthly`).
+    pub book: &'a PriceBook,
 }
 
 /// `told` (`notices`, in its order), in words.
@@ -140,6 +145,15 @@ fn one(n: &ComputerNotice, f: &Facts) -> Notice {
             text: Some(if *room == 0 { "It may not start again until there is room. Ask your agent to move big files to storage." } else { "Ask your agent to move big files to storage." }.into()),
             ..notice("disk_filling".into(), "disk_filling", NoticeLevel::Warn, if *room == 0 { "Your computer is full".into() } else { format!("Your computer is almost full ({} left)", size(*room)) })
         },
+        // told, not capped (Paul, 2026-12-01), and nothing to do: what it
+        // keeps and what that costs
+        ComputerNotice::StoredLarge { bytes, size: disk } => Notice {
+            text: Some(match kept_monthly(*bytes, f.book) {
+                Some(month) => format!("More than twice its {} size, as older copies of its files add up. About {} a month.", size(*disk), usd(month)),
+                None => format!("More than twice its {} size, as older copies of its files add up.", size(*disk)),
+            }),
+            ..notice("stored_large".into(), "stored_large", NoticeLevel::Info, format!("Your computer's disk takes {} to keep", size(*bytes)))
+        },
     }
 }
 
@@ -168,9 +182,10 @@ mod tests {
     use serde_json::json;
 
     const MIN: i64 = 60_000;
+    static BOOK: std::sync::LazyLock<PriceBook> = std::sync::LazyLock::new(PriceBook::defaults);
 
     fn facts() -> Facts<'static> {
-        Facts { computer: "computer:0123456789abcdef01234567", generation: 7, always_on: false, support: Some("mailto:help@example.com"), now_ms: 100 * MIN }
+        Facts { computer: "computer:0123456789abcdef01234567", generation: 7, always_on: false, support: Some("mailto:help@example.com"), now_ms: 100 * MIN, book: &BOOK }
     }
 
     fn post(n: &Notice) -> Vec<(String, String, serde_json::Value)> {
@@ -259,6 +274,12 @@ mod tests {
         let full = &said(&[ComputerNotice::DiskFilling { total: 20_000_002_048, free: 2_100_000_000, room: 0 }], &f)[0];
         assert_eq!(full.title, "Your computer is full");
         assert_eq!(full.text.as_deref(), Some("It may not start again until there is room. Ask your agent to move big files to storage."));
+
+        // what its disk keeps, and a month of it at the book's price
+        let kept = &said(&[ComputerNotice::StoredLarge { bytes: 45_200_000_000, size: crate::computer::fpac::DISK_VOLUME_BYTES }], &f)[0];
+        assert_eq!((kept.kind.as_str(), kept.level, kept.title.as_str()), ("stored_large", NoticeLevel::Info, "Your computer's disk takes 45.2 GB to keep"));
+        assert_eq!(kept.text.as_deref(), Some("More than twice its 21.0 GB size, as older copies of its files add up. About $1.02 a month."));
+        assert!(kept.actions.is_empty() && !kept.must_answer);
     }
 
     /// Goal: a client keys its rows by id: unique among one computer's
@@ -270,6 +291,7 @@ mod tests {
             ComputerNotice::Update { version: "0123456789ab".into(), room_first: false },
             ComputerNotice::Update { version: "0123456789ab".into(), room_first: true },
             ComputerNotice::DiskFilling { total: 2, free: 1, room: 0 },
+            ComputerNotice::StoredLarge { bytes: 3, size: 1 },
         ];
         let ids: Vec<String> = said(&told, &facts()).into_iter().map(|n| n.id).collect();
         let unique: std::collections::BTreeSet<&String> = ids.iter().collect();
