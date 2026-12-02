@@ -87,7 +87,8 @@ fn exit_within(child: &mut Child, wait: Duration) -> Option<ExitStatus> {
 fn run(celld: &Path, out_dir: &Path, end: &str, stop: Stop) -> (ExitStatus, String) {
     let out_path = out_dir.join(format!("{end}-{stop:?}.log"));
     let out = fs::File::create(&out_path).expect("the run's output file");
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_xtask"));
+    // as the test runs, never compiled in (xtask/src/built_paths.rs)
+    let mut cmd = Command::new(std::env::var_os("CARGO_BIN_EXE_xtask").expect("cargo names the xtask binary for its tests"));
     cmd.args(["dev", "--runtime", "celld"])
         .current_dir(fragment_devstack::repo_root())
         .env("CELLD_BIN", celld)
