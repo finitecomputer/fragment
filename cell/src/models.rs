@@ -71,8 +71,7 @@
 //! AI model on the same transport, sent Whisper's input, or an
 //! OpenAI-compatible API, sent OpenAI's form at `<base_url>/audio/
 //! transcriptions` with the slot's key; charged at the length its model
-//! heard, at the slot's price (`fragment_core::transcribe`); a memo of
-//! digital silence is no words, sent nowhere. A deployment
+//! heard, at the slot's price (`fragment_core::transcribe`). A deployment
 //! that names none transcribes nothing. It names no fragment: its agent's
 //! owner pays, under no fragment's cap, as a call through the model
 //! intercept does.
@@ -85,7 +84,7 @@
 
 use fragment_core::models::{self as bounds, Bounded, Model, Named, Stream, Tried, Tries, Upstream};
 use fragment_core::price::Usage;
-use fragment_core::{decide, embed, multipart, silence, transcribe};
+use fragment_core::{decide, embed, multipart, transcribe};
 use fragment_proto::{valid_fragment_name, ErrorCode, IdentityKind};
 use futures_util::future::LocalBoxFuture;
 use futures_util::StreamExt;
@@ -779,9 +778,7 @@ pub(crate) async fn embedded(env: &Env, inputs: &[String], payer: &str, agent: O
 /// pays, after its answer. A deployment that names no slot answers 404, one
 /// with a private route and a slot that is not private 403
 /// (`Models::transcription_refused`), and audio past
-/// `transcribe::AUDIO_MAX_BYTES` is 413, before anything is sent. A memo of
-/// digital silence (`fragment_core::silence`) is answered with no words,
-/// sent to no model and charged nothing.
+/// `transcribe::AUDIO_MAX_BYTES` is 413, before anything is sent.
 pub(crate) async fn transcription_route(mut req: Request, env: &Env, url: &Url, after: &dyn Background) -> CellResult<Response> {
     let body = read_body(&mut req, transcribe::BODY_MAX_BYTES).await?;
     let agent = crate::signer_for(env, &req, url, &body).await?;
@@ -807,15 +804,6 @@ pub(crate) async fn transcription_route(mut req: Request, env: &Env, url: &Url, 
         Err(why) => return Err(CellError::invalid(why.message())),
     };
     let format = bounded.format;
-    // digital silence is no words, as Workers AI's filter hears it: sent to
-    // no model (Whisper without one writes "Thank you."), charged nothing
-    if silence::silent(bounded.audio) {
-        console_log!("{}", json!({ "event": "model.transcribe-silent", "bytes": bounded.audio.len() }));
-        let (kind, out) = transcribe::said(format, "");
-        let mut resp = Response::from_bytes(out)?;
-        resp.headers_mut().set("content-type", kind)?;
-        return Ok(resp);
-    }
     let sent = match &slot.upstream {
         Upstream::WorkersAi { model } => Sent::WorkersAi { model, input: transcribe::workers_ai_input(&bounded) },
         Upstream::Openai { base_url, .. } => {

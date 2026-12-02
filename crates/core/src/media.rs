@@ -452,7 +452,7 @@ pub fn video_of(bytes: Vec<u8>) -> Result<Video, AnswerFault> {
 
 /// One ISO media box at `at` in `b`: its type and its contents' range, or
 /// `None` when its header does not read or it runs past `end`.
-pub(crate) fn mp4_box(b: &[u8], at: usize, end: usize) -> Option<([u8; 4], std::ops::Range<usize>)> {
+fn mp4_box(b: &[u8], at: usize, end: usize) -> Option<([u8; 4], std::ops::Range<usize>)> {
     let head = b.get(at..at.checked_add(8)?)?;
     let size = u32::from_be_bytes([head[0], head[1], head[2], head[3]]) as u64;
     let kind = [head[4], head[5], head[6], head[7]];

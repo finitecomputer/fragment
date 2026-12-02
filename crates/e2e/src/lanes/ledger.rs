@@ -84,7 +84,7 @@ const MEMO_SECONDS: (f64, f64) = (1.9, 2.2);
 /// `lo..=hi` seconds of audio (fragment_core::transcribe::usage_of), on
 /// Workers AI's Whisper at its price (`crate::whisper_slot`).
 fn charged_for(milli: u64, (lo, hi): (f64, f64)) -> bool {
-    let at = |seconds: f64| fragment_core::transcribe::usage_of(&whisper(), &json!({ "transcription_info": { "duration": seconds } }));
+    let at = |seconds: f64| fragment_core::transcribe::usage_of(&whisper(), &json!({ "text": "", "transcription_info": { "duration": seconds } }));
     match (at(lo), at(hi)) {
         (Some(Usage::Neurons { milli: lo }), Some(Usage::Neurons { milli: hi })) => (lo..=hi).contains(&milli),
         _ => false,
@@ -1845,7 +1845,7 @@ mod tests {
     /// on the fakes, Whisper's 2 s.
     #[test]
     fn a_memo_is_charged_at_its_length() {
-        let milli = |seconds: f64| match fragment_core::transcribe::usage_of(&whisper(), &json!({ "transcription_info": { "duration": seconds } })) {
+        let milli = |seconds: f64| match fragment_core::transcribe::usage_of(&whisper(), &json!({ "text": "", "transcription_info": { "duration": seconds } })) {
             Some(Usage::Neurons { milli }) => milli,
             other => panic!("{seconds} s is {other:?}"),
         };

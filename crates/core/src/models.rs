@@ -3870,7 +3870,7 @@ mod tests {
         let mut priced = m.priced(book.clone());
         priced.keys.extend(keys);
         assert_eq!(priced.validate(), Ok(()));
-        let minute = crate::transcribe::usage_of(m.transcription.as_ref().unwrap(), &json!({ "duration": 60.0 })).unwrap();
+        let minute = crate::transcribe::usage_of(m.transcription.as_ref().unwrap(), &json!({ "text": "hi", "duration": 60.0 })).unwrap();
         assert_eq!(priced.price(&minute).unwrap().list, 6_000, "a minute at $0.006");
         let openai = |extra: Value| {
             let mut v = local.clone();

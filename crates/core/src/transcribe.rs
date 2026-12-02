@@ -42,12 +42,11 @@
 //! names none adds Workers AI's Whisper for now (xtask/src/deploy.rs;
 //! docs/technical-debt-ledger.md).
 //!
-//! Silence is no words, as Workers AI's filter hears it, wherever the slot
-//! runs: a memo of digital silence is answered `{"text": ""}` before
-//! anything is sent, and charged nothing (`crate::silence`), and an answer
-//! with no letter or digit in it (Whisper's " ." over noise) is no words
-//! (`answer`). Whisper on an OpenAI-compatible server (Tinfoil's vLLM) has
-//! no filter: it writes words over silence ("Thank you.").
+//! An answer with no letter or digit in it (Whisper's " ." over noise) is
+//! no words (`answer`), as Workers AI's voice-activity filter hears it.
+//! Whisper on an OpenAI-compatible server (Tinfoil's, vLLM 0.24) has no
+//! such filter and reports no no-speech probability, so over silence it
+//! may still write words ("Thank you."; FIN-910).
 //!
 //! A call is charged after its answer at the length its model reports
 //! (`usage_of`; docs/ledger.md), nothing held before it. A first try that
@@ -355,17 +354,17 @@ pub fn openai_form(slot: &Slot, b: &Bounded<'_>, boundary: &str) -> Option<Vec<u
 /// What a call cost, from its model's answer: its audio's length, where
 /// the slot's kind says it (Whisper's `transcription_info.duration` on
 /// Workers AI; OpenAI's `usage` of type `duration`, else `verbose_json`'s
-/// `duration`), at the slot's price, and its request's price. A slot that
-/// prices no minute needs no length, and is charged for an answer that
-/// carries its text (`answer`'s), never for one in another shape. An
-/// answer that does not say a length when its price needs it, or says what
-/// no audio is, is `None`: charged nothing, said aloud (cell/src/models.rs;
-/// decision 62).
+/// `duration`), at the slot's price, and its request's price. Only an
+/// answer that carries its text (`answer`'s) is charged: one in another
+/// shape is answered 502, whatever its slot prices. A slot that prices no
+/// minute needs no length. An answer that does not say a length when its
+/// price needs it, or says what no audio is, is `None`: charged nothing,
+/// said aloud (cell/src/models.rs; decision 62).
 pub fn usage_of(slot: &Slot, answer: &Value) -> Option<Usage> {
+    answer["text"].as_str()?;
     // exact, in sixtieths of a micro-dollar: a request at USD_A_MINUTE_MAX
     // is 6 * 10^7
     if let Price::Usd { micros_a_minute: 0, micros_a_request } = slot.price {
-        answer["text"].as_str()?;
         return Some(Usage::Key { key: COST.to_string(), units: 60 * micros_a_request as u64 });
     }
     let seconds = match &slot.upstream {
@@ -406,16 +405,11 @@ pub fn shape(model: &Value) -> Value {
 /// in it is no words: Whisper's answer to noise is often " ." alone.
 pub fn answer(format: Format, model: &Value) -> Option<(&'static str, Vec<u8>)> {
     let text = model["text"].as_str()?.trim();
-    Some(said(format, if text.chars().any(char::is_alphanumeric) { text } else { "" }))
-}
-
-/// The client's answer saying `text`, in its format: its content type and
-/// body.
-pub fn said(format: Format, text: &str) -> (&'static str, Vec<u8>) {
-    match format {
+    let text = if text.chars().any(char::is_alphanumeric) { text } else { "" };
+    Some(match format {
         Format::Json => ("application/json", json!({ "text": text }).to_string().into_bytes()),
         Format::Text => ("text/plain; charset=utf-8", text.as_bytes().to_vec()),
-    }
+    })
 }
 
 #[cfg(test)]
@@ -575,10 +569,10 @@ mod tests {
         let minute = usage_of(&w, &json!({ "text": "hi", "transcription_info": { "duration": 60.0 } })).unwrap();
         assert_eq!(minute, Usage::Neurons { milli: 46_630 });
         assert_eq!(book.price(&minute).unwrap().list, 513, "46.63 neurons at $0.011 a thousand: $0.000513 (512.93 µ$, rounded up)");
-        assert_eq!(usage_of(&w, &json!({ "transcription_info": { "duration": 1.5 } })), Some(Usage::Neurons { milli: 1_166 }), "a part counted whole");
-        assert_eq!(usage_of(&w, &json!({ "transcription_info": { "duration": 0.0 } })), Some(Usage::Neurons { milli: 0 }));
-        assert_eq!(usage_of(&w, &json!({ "duration": 60.0, "usage": { "type": "duration", "seconds": 60 } })), None, "Workers AI's length is its catalog's field alone");
-        for bad in [json!({}), json!({ "transcription_info": { "duration": "60" } }), json!({ "transcription_info": { "duration": -1.0 } }), json!({ "transcription_info": { "duration": 90_000.0 } })] {
+        assert_eq!(usage_of(&w, &json!({ "text": "", "transcription_info": { "duration": 1.5 } })), Some(Usage::Neurons { milli: 1_166 }), "a part counted whole");
+        assert_eq!(usage_of(&w, &json!({ "text": "", "transcription_info": { "duration": 0.0 } })), Some(Usage::Neurons { milli: 0 }));
+        assert_eq!(usage_of(&w, &json!({ "text": "hi", "duration": 60.0, "usage": { "type": "duration", "seconds": 60 } })), None, "Workers AI's length is its catalog's field alone");
+        for bad in [json!({ "text": "hi" }), json!({ "text": "hi", "transcription_info": { "duration": "60" } }), json!({ "text": "hi", "transcription_info": { "duration": -1.0 } }), json!({ "text": "hi", "transcription_info": { "duration": 90_000.0 } })] {
             assert_eq!(usage_of(&w, &bad), None, "{bad}");
         }
         let o = openai();
@@ -592,18 +586,18 @@ mod tests {
         assert_eq!(keyed.price(&minute).unwrap().charge, 9_000, "with the margin, no credits fee (a vendor billing a card bills none)");
         assert_eq!(usage_of(&o, &json!({ "text": "hi", "duration": 2.04, "segments": [] })), Some(cost(18_000)), "verbose_json's duration, a part of a second counted whole");
         assert_eq!(keyed.price(&cost(18_000)).unwrap().list, 300);
-        assert_eq!(usage_of(&o, &json!({ "duration": 5.0, "usage": { "type": "duration", "seconds": 2 } })), Some(cost(12_000)), "its usage first");
+        assert_eq!(usage_of(&o, &json!({ "text": "hi", "duration": 5.0, "usage": { "type": "duration", "seconds": 2 } })), Some(cost(12_000)), "its usage first");
         // rounded once, by the book, from the exact cost: a second at
         // $0.005 a minute is 83.3 µ$ at list and exactly 125 µ$ with the margin
         let fiver = slot(json!({ "provider": "openai", "base_url": "http://127.0.0.1:8000/v1", "model": "m", "price": { "audio_minute": 0.005 } })).unwrap().unwrap();
-        let second = keyed.price(&usage_of(&fiver, &json!({ "duration": 1.0 })).unwrap()).unwrap();
+        let second = keyed.price(&usage_of(&fiver, &json!({ "text": "hi", "duration": 1.0 })).unwrap()).unwrap();
         assert_eq!((second.list, second.charge), (84, 125));
         let odd = slot(json!({ "provider": "openai", "base_url": "http://127.0.0.1:8000/v1", "model": "m", "price": { "audio_minute": 0.0001 } })).unwrap().unwrap();
-        assert_eq!(usage_of(&odd, &json!({ "duration": 1.0 })), Some(cost(100)), "$0.0001 a minute: 100 sixtieths of a micro-dollar a second");
+        assert_eq!(usage_of(&odd, &json!({ "text": "hi", "duration": 1.0 })), Some(cost(100)), "$0.0001 a minute: 100 sixtieths of a micro-dollar a second");
         let free = slot(json!({ "provider": "openai", "base_url": "http://127.0.0.1:8000/v1", "model": "m", "price": { "audio_minute": 0 } })).unwrap().unwrap();
         assert_eq!(usage_of(&free, &json!({ "text": "hi", "duration": 30.0 })), Some(cost(0)), "a box's own, at zero");
         let day = slot(json!({ "provider": "openai", "base_url": "http://127.0.0.1:8000/v1", "model": "m", "price": { "audio_minute": USD_A_MINUTE_MAX } })).unwrap().unwrap();
-        let most = usage_of(&day, &json!({ "duration": DURATION_MAX_SECONDS })).unwrap();
+        let most = usage_of(&day, &json!({ "text": "hi", "duration": DURATION_MAX_SECONDS })).unwrap();
         assert!(most.validate().is_ok() && keyed.price(&most).is_ok(), "a day at the dearest price is a charge the book takes: {most:?}");
         // a request's price: no length needed, whatever the answer says
         let t = tinfoil();
@@ -614,9 +608,14 @@ mod tests {
             assert_eq!(usage_of(&t, &other), None, "an answer in another shape (502) is charged nothing: {other}");
         }
         let both = slot(json!({ "provider": "openai", "base_url": "https://a.example/v1", "model": "m", "price": { "audio_minute": 0.006, "request": 0.001 } })).unwrap().unwrap();
-        assert_eq!(usage_of(&both, &json!({ "duration": 2.04 })), Some(cost(18_000 + 60_000)), "3 s at $0.006 a minute and a request at $0.001");
+        assert_eq!(usage_of(&both, &json!({ "text": "hi", "duration": 2.04 })), Some(cost(18_000 + 60_000)), "3 s at $0.006 a minute and a request at $0.001");
+        // an answer with no text is answered 502 (`answer`) and charged
+        // nothing, whatever its slot prices
+        for (slot, heard) in [(&both, json!({ "duration": 2.04 })), (&o, json!({ "duration": 2.0 })), (&w, json!({ "transcription_info": { "duration": 2.0 } }))] {
+            assert_eq!((answer(Format::Json, &heard), usage_of(slot, &heard)), (None, None), "{heard}");
+        }
         assert_eq!(usage_of(&both, &json!({ "text": "hi" })), None, "a minute's price needs the length: none said, charged nothing, said aloud");
-        for bad in [json!({ "text": "hi" }), json!({ "usage": { "type": "tokens", "input_tokens": 10 } }), json!({ "duration": f64::NAN }), json!({ "duration": 90_000 }), json!({ "transcription_info": { "duration": 2.0 } })] {
+        for bad in [json!({ "text": "hi" }), json!({ "text": "hi", "usage": { "type": "tokens", "input_tokens": 10 } }), json!({ "text": "hi", "duration": f64::NAN }), json!({ "text": "hi", "duration": 90_000 }), json!({ "text": "hi", "transcription_info": { "duration": 2.0 } })] {
             assert_eq!(usage_of(&o, &bad), None, "{bad}");
         }
     }
