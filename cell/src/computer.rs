@@ -532,11 +532,19 @@ impl Clock {
     /// time (`CLOCK_SKEW_MS`, a row's month) read real time, as every
     /// other object keeps. Its references keep this clock's times: names,
     /// which nothing compares. A row taken before a later move reads
-    /// earlier than it was, never later.
+    /// earlier than it was, never later. Its batch is named by the offset
+    /// too, as `awake_batch` names a guarded one: a batch sent again after
+    /// a move is another batch, never one id with another body (which the
+    /// ledger refuses for good, so its rows would stay queued); its rows'
+    /// references charge each once. With no offset, the batch as it was.
     fn real(self, mut meter: Meter) -> Meter {
+        if self.offset_ms == 0 {
+            return meter;
+        }
         for row in &mut meter.rows {
             row.at_ms -= self.offset_ms;
         }
+        meter.batch = format!("{}:clock{}", meter.batch, self.offset_ms);
         meter
     }
 }

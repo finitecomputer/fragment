@@ -677,6 +677,11 @@ fn newest_saved_at(api: &Api, id: &str) -> Option<i64> {
     real_at(&v, &v["saves"][0]["atMs"])
 }
 
+/// A sleep's stop, once its alarm began it, ends within this on its
+/// clock: its signal, its guest's exit, its destroy (as master's real wait
+/// past the unsaved bound allowed it).
+const STOP_ENDS_WITHIN: i64 = 30_000;
+
 /// A save, once asked for, is taken within this: its hold, its backups, its
 /// let-go (each bounded by the cell well within it).
 const SAVE_TAKEN: Duration = Duration::from_secs(30);
@@ -1966,7 +1971,10 @@ fn recovery_checks(s: &mut Suite, api: &Api, c: &Crashing, stranger: &crate::Key
             && pending["cause"] == "unsaved"
             && pending["pending"] == true
             && pending["save"] == newest["number"]
-            && pending["endedAt"].as_i64().is_some_and(|at| at >= stops - 1_000),
+            // the stop the alarm at that time began, its own steps (a signal,
+            // an exit, a destroy) its only time past it: never put off to a
+            // later alarm
+            && pending["endedAt"].as_i64().is_some_and(|at| at >= stops - 1_000 && at <= stops + STOP_ENDS_WITHIN),
         format!("stops at {stops}, its alarms before it {looked:?}, its clock at {then}, moved {moved}, asleep by {asleep_at}; {before_bound} / {v}"),
     );
     // its awake time, as its owner's ledger has it (each interval's
