@@ -29,11 +29,13 @@
 
 // the admin Worker's build reaches a part of the crate by design (and
 // leaves the macros' imports unused), and the cell's build lints the
-// whole ("Two Workers, one crate", below)
-#![cfg_attr(feature = "admin", allow(dead_code, unused_imports))]
+// whole ("Workers, one crate", below)
+#![cfg_attr(feature = "apart", allow(dead_code, unused_imports))]
 
 // public: only the admin Worker's build calls its router (`fetch` below)
 pub mod admin;
+// public: only the cleaner Worker's build calls its route (`fetch` below)
+pub mod cleaner;
 mod across;
 mod ai;
 mod address;
@@ -150,12 +152,14 @@ const SEEN_BODY_MAX_BYTES: usize = 1024;
 const LLMS_TXT: &fragment_templates::File = &fragment_templates::SKILL_MD;
 const LLMS_FULL_TXT: &fragment_templates::File = &fragment_templates::GUIDE_MD;
 
-// Two Workers, one crate (M19, FIN-475: the platform split by who uses
+// Workers, one crate (M19, FIN-475: the platform split by who uses
 // it). The cell is this crate's default build: its router (`fetch`,
 // `queue`) and every object class. The operators' admin is the same crate
 // built with the `admin` feature, a Worker of its own (admin.rs): its
 // `fetch` is the admin's router, and it exports no class, reaching the
-// cell's objects through bindings to the cell's script. Only the exports
+// cell's objects through bindings to the cell's script. The disks' cleaner
+// is another (`cleaner`, cleaner.rs: FIN-783), which binds the bucket alone.
+// Each is `apart`: a build that exports no class. Only the exports
 // differ, each cfg'd here or at its class (its export and its object
 // impl: "exported by the cell's build alone"), never the code they call:
 // link-time optimization keeps in each Wasm only what its exports reach,
@@ -166,7 +170,7 @@ const LLMS_FULL_TXT: &fragment_templates::File = &fragment_templates::GUIDE_MD;
 // crate compiled twice per build (xtask/src/build.rs). In the admin's
 // build most of the crate is code it never reaches by design: the cell's
 // build lints all of it, the admin's router included (public above).
-#[cfg(not(feature = "admin"))]
+#[cfg(not(feature = "apart"))]
 #[event(queue)]
 async fn queue(batch: MessageBatch<Value>, env: Env, _ctx: Context) -> Result<()> {
     // a branch deployment's queue is named for its branch after this
@@ -176,7 +180,7 @@ async fn queue(batch: MessageBatch<Value>, env: Env, _ctx: Context) -> Result<()
     deliveries::consume(batch, env).await
 }
 
-#[cfg(not(feature = "admin"))]
+#[cfg(not(feature = "apart"))]
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     let url = fragment_nip98::arrived_url(req.url()?, req.headers().get("x-forwarded-proto")?.as_deref());
@@ -215,6 +219,19 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         Err(e) => e.response(),
     }
 }
+
+/// The cleaner Worker's `fetch` (cleaner.rs): a sleeping computer's pass.
+#[cfg(feature = "cleaner")]
+#[event(fetch)]
+async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
+    match cleaner::route(req, &env).await {
+        Ok(resp) => Ok(resp),
+        Err(e) => e.response(),
+    }
+}
+
+#[cfg(all(feature = "admin", feature = "cleaner"))]
+compile_error!("the admin and the cleaner are Workers of their own: build one at a time");
 
 /// A request body of at most `max` bytes, read as it arrives: a declared
 /// length over `max` is refused unread, and a body without one (chunked)

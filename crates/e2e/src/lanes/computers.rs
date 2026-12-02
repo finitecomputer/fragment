@@ -671,6 +671,9 @@ pub(super) fn newest_save(api: &Api, id: &str) -> Value {
 pub(super) fn stored_checks(s: &mut Suite, api: &Api, owner_id: &str, id: &str, on_disk: bool) -> Result<()> {
     const DAY_MS: i64 = fragment_core::computer::STORED_EVERY_MS;
     const ALARM: Duration = Duration::from_secs(30);
+    // the longest its alarm's turn holds: a count, then its disk's
+    // cleaner's pass (cell/src/computer.rs `counting`), and some
+    const TURN: Duration = Duration::from_millis((fragment_core::computer::STORED_PASS_MS + fragment_core::computer::STORED_CLEAN_MS) as u64 + 10_000);
     // the count as it stands, read alone; its alarm armed at once, apart
     let state = || lever(api, id, "stored").map(|r| r.body).unwrap_or(Value::Null);
     let arm = || lever_with(api, id, json!({ "op": "stored", "on": true }));
@@ -681,7 +684,16 @@ pub(super) fn stored_checks(s: &mut Suite, api: &Api, owner_id: &str, id: &str, 
     arm()?;
     let first = s.eventually(ALARM, || state()["atMs"].is_i64());
     let before = entries(api, owner_id, &prefix).len();
-    let owed = lever_with(api, id, json!({ "op": "stored", "ms": DAY_MS, "on": false }))?;
+    // a day on, counted here: asked again while its alarm's turn still
+    // holds (a disk's cleaner's pass follows its count), which counts
+    // nothing and moves nothing (cell/src/computer.rs `counting`)
+    let ask = || lever_with(api, id, json!({ "op": "stored", "ms": DAY_MS, "on": false }));
+    let mut owed = ask()?;
+    let t0 = std::time::Instant::now();
+    while owed.status == 200 && owed.body["owed"].as_array().is_none_or(Vec::is_empty) && t0.elapsed() < TURN {
+        std::thread::sleep(Duration::from_secs(1));
+        owed = ask()?;
+    }
     let rows = owed.body["owed"].clone();
     let owed_refs = refs(&rows);
     let (saves, disk) = (owed.body["savesBytes"].as_u64().unwrap_or(0), owed.body["diskBytes"].as_u64().unwrap_or(0));
@@ -697,8 +709,18 @@ pub(super) fn stored_checks(s: &mut Suite, api: &Api, owner_id: &str, id: &str, 
     let charged = entries(api, owner_id, &prefix);
     s.ok("its alarm sends the rows owed: each once in its owner's ledger, charged as storage", sent && once(&charged, &owed_refs, before), json!({ "owed": owed_refs, "charged": charged }));
     let (at, before) = (state()["atMs"].as_i64().unwrap_or(i64::MAX), charged.len());
-    lever_with(api, id, json!({ "op": "stored", "ms": DAY_MS }))?;
-    let counted = s.eventually(ALARM, || {
+    // a day on again: asked again only while its alarm's turn still holds
+    // (a disk's cleaner's pass after the send), which leaves its last count
+    // where it was; moved, it is exactly a day earlier
+    let shift = || lever_with(api, id, json!({ "op": "stored", "ms": DAY_MS }));
+    let t0 = std::time::Instant::now();
+    let mut moved = shift()?;
+    while moved.status == 200 && moved.body["atMs"].as_i64() == Some(at) && t0.elapsed() < TURN {
+        std::thread::sleep(Duration::from_secs(1));
+        moved = shift()?;
+    }
+    let moved = moved.status == 200 && moved.body["atMs"].as_i64() == Some(at - DAY_MS);
+    let counted = moved && s.eventually(ALARM, || {
         let now = state();
         now["atMs"].as_i64().is_some_and(|a| a > at) && now["owed"].is_null()
     });
