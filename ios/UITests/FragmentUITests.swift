@@ -581,93 +581,6 @@ final class DevStackUITests: XCTestCase {
         screenshot(app, "Notes after disconnect")
     }
 
-    /// Your Apps sorts and filters what it lists: by name, newest opened on
-    /// this iPhone, whose it is, apps or brains, and the hidden and archived
-    /// when asked for, each said so on its row.
-    func testYourAppsSortsAndFilters() async throws {
-        let platform = try await DevPlatform.start()
-        let zebra = try await platform.app(template: "blank", title: "Zebra board", page: nil)
-        let apple = try await platform.app(template: "todo", title: "Apple list", page: nil)
-        let brain = try await platform.app(template: "brain", title: "Recipes brain", page: nil)
-        let hidden = try await platform.app(template: "blank", title: "Quiet notes", page: nil)
-        try await platform.put("api/fragments/\(hidden)/dock", ["dock": false])
-        let archived = try await platform.app(template: "blank", title: "Old archive", page: nil)
-        try await platform.put("api/fragments/\(archived)/archived", ["archived": true])
-        // someone else's, shared with them to edit
-        let friend = try await DevPlatform.start()
-        let shared = try await friend.app(template: "todo", title: "Shared budget", page: nil)
-        try await friend.invite(platform.email, to: shared, role: "editor")
-        try await platform.accept(shared)
-
-        let app = XCUIApplication()
-        app.launchArguments = ["--ui-test", "--pair-server", platform.base.absoluteString]
-        app.launch()
-        try await pair(app, platform)
-        app.buttons["yourApps"].tap()
-        XCTAssertTrue(app.navigationBars["Your Apps"].waitForExistence(timeout: 10))
-        let row = { (name: String) in app.buttons["app-\(name)"] }
-        XCTAssertTrue(row(shared).waitForExistence(timeout: 20), "theirs and shared with them, together")
-        for name in [zebra, apple, brain] { XCTAssertTrue(row(name).exists, "\(name) is listed") }
-        XCTAssertFalse(row(hidden).exists, "hidden from the dock: not listed")
-        XCTAssertFalse(row(archived).exists, "archived: not listed")
-        // one row at most: Sort and Filter shares the bar's row with +, and
-        // the list starts under the bar, nothing between
-        let bar = app.navigationBars["Your Apps"].frame, menu = app.buttons["appsListing"].frame
-        XCTAssertTrue(menu.minY >= bar.minY && menu.maxY <= bar.maxY, "Sort and Filter, in the bar's row: \(menu) in \(bar)")
-        let top = [zebra, apple, brain, shared].map { row($0).frame }.min { $0.minY < $1.minY }!
-        XCTAssertLessThan(top.minY - bar.maxY, top.height, "the first row right under the bar: \(top), bar \(bar)")
-        screenshot(app, "Your Apps")
-
-        choose(app, "Name", shot: "Sort and Filter menu")
-        let byName = [apple, brain, shared, zebra].map { row($0).frame.minY }
-        XCTAssertEqual(byName, byName.sorted(), "by name: Apple, Recipes, Shared, Zebra")
-        screenshot(app, "Sorted by name")
-
-        choose(app, "Owner", "Shared with Me", shot: "Owner menu")
-        XCTAssertTrue(row(shared).waitForExistence(timeout: 5))
-        XCTAssertFalse(row(zebra).exists, "theirs: not shared with them")
-        choose(app, "Access", "Can View")
-        XCTAssertTrue(app.buttons["resetAppsFilters"].waitForExistence(timeout: 5), "none they can only view: Reset Filters")
-        screenshot(app, "None they can only view")
-        app.buttons["resetAppsFilters"].tap()
-        XCTAssertTrue(row(zebra).waitForExistence(timeout: 5), "reset: every one again")
-
-        choose(app, "Kind", "Brains")
-        XCTAssertTrue(row(brain).waitForExistence(timeout: 5))
-        XCTAssertFalse(row(apple).exists, "brains alone")
-        screenshot(app, "Brains")
-        choose(app, "Reset Filters")
-
-        choose(app, "Show Hidden")
-        choose(app, "Show Archived")
-        XCTAssertTrue(row(hidden).waitForExistence(timeout: 5) && row(archived).exists, "hidden and archived, asked for")
-        XCTAssertTrue(row(hidden).label.contains("Hidden") && row(archived).label.contains("Archived"), "each said so: \(row(hidden).label); \(row(archived).label)")
-        screenshot(app, "Hidden and archived shown")
-        choose(app, "Reset Filters")
-
-        // opened on this iPhone, it heads Recently Opened
-        row(zebra).tap()
-        close(app, "Zebra board", zebra)
-        choose(app, "Recently Opened")
-        XCTAssertLessThan(row(zebra).frame.minY, row(apple).frame.minY, "the one opened first")
-        screenshot(app, "Recently opened")
-    }
-
-    /// Picks `items` in turn from Your Apps' sort and filter menu (a
-    /// filter's own menu, then its choice), `shot` taken of the menu open
-    /// before its last choice.
-    private func choose(_ app: XCUIApplication, _ items: String..., shot: String? = nil) {
-        let menu = app.buttons["appsListing"]
-        XCTAssertTrue(menu.waitForExistence(timeout: 5), "Sort and Filter")
-        menu.tap()
-        for (i, item) in items.enumerated() {
-            let button = app.buttons[item].firstMatch
-            XCTAssertTrue(button.waitForExistence(timeout: 5), "\(item), in the menu")
-            if let shot, i == items.count - 1 { screenshot(app, shot) }
-            button.tap()
-        }
-    }
-
     /// A page's link to another app opens it only once its person says so,
     /// in the app's own question naming the app and the address: a tapped
     /// link asks, and so does a page's script clicking its own link with no
@@ -831,21 +744,6 @@ private struct DevPlatform {
         return name
     }
 
-    /// Their own view of one of theirs (`PUT /api/fragments/{name}/dock`, `…/archived`).
-    func put(_ path: String, _ body: [String: Any]) async throws {
-        _ = try await shell(path, body, method: "PUT")
-    }
-
-    /// `email` invited to one of theirs (`POST /api/f/{name}/invites`).
-    func invite(_ email: String, to name: String, role: String) async throws {
-        _ = try await shell("api/f/\(name)/invites", ["email": email, "role": role])
-    }
-
-    /// Their invite to `name` accepted (`POST /api/invites/{fragment}/accept`).
-    func accept(_ name: String) async throws {
-        _ = try await shell("api/invites/\(name)/accept", [:])
-    }
-
     /// One of `name`'s operations, called as the person (`POST /api/f/{name}/ops/{op}`).
     func call(_ name: String, _ op: String, _ input: [String: String]) async throws {
         _ = try await shell("api/f/\(name)/ops/\(op)", ["id": UUID().uuidString, "input": input])
@@ -879,15 +777,15 @@ private struct DevPlatform {
     }
 
     /// One of the shell's own calls on the person's session.
-    private func shell(_ path: String, _ body: [String: Any], method: String = "POST") async throws -> [String: Any] {
+    private func shell(_ path: String, _ body: [String: Any]) async throws -> [String: Any] {
         var request = URLRequest(url: base.appending(path: path))
-        request.httpMethod = method
+        request.httpMethod = "POST"
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         for (name, value) in ["content-type": "application/json", "cookie": "fragment_session=\(session)", "x-fragment-shell": "1",
                               "sec-fetch-site": "same-origin", "origin": Self.origin(base)] { request.setValue(value, forHTTPHeaderField: name) }
         let (data, response) = try await Self.http.http(request)
         guard (200..<300).contains(response.statusCode) else {
-            throw URLError(.badServerResponse, userInfo: [NSLocalizedDescriptionKey: "\(method) /\(path): \(response.statusCode) \(String(decoding: data, as: UTF8.self))"])
+            throw URLError(.badServerResponse, userInfo: [NSLocalizedDescriptionKey: "POST /\(path): \(response.statusCode) \(String(decoding: data, as: UTF8.self))"])
         }
         return (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }

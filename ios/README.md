@@ -63,12 +63,8 @@ A physical phone reaches a platform over HTTPS; Release builds take nothing else
   agent hero menus and chat-row context menus can add more agents, and a group composer addresses one or all.
 - Your Apps is a native list over the shared photo background, with Add an app. Add opens the built-in app
   prompt sheet; choosing an idea returns a draft to the launcher.
-  Its Sort and Filter menu, beside the search, sorts by the list's order, name, or
-  most recently opened on this iPhone (the choice and the opens kept per account
-  beside its drafts, as no list row says when an app was used), and filters by kind, by Made by Me or
-  Shared with Me (with Can Edit or Can View) once something is shared, and can
-  show hidden and archived apps, each marked on its row. Settings → Manage Apps
-  lists every app too; each app in Your Apps has a settings button. App Settings covers
+  The top-right Manage Apps button opens a searchable list including hidden and
+  archived apps; each visible app also has a settings button. App Settings covers
   naming, personal show/hide/archive, sharing links, member permissions and
   invitations, icon generation/upload/removal, and preview generation.
   No duplicate suggestions/empty state in the app library itself.

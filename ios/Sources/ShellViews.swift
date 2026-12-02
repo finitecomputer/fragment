@@ -337,34 +337,26 @@ struct AppsLibraryView: View {
     let api: FragmentAPI
     @State private var sheet: AppsLibrarySheet?
     @State private var query = ""
-    /// Chosen anew each visit; the sort is kept (`Library.appsKept`).
-    @State private var listing = AppsListing()
     let open: (FragmentSummary) -> Void
     /// A new chat that starts on building an app.
     let startApp: () -> Void
     static let addApp = FragmentSummary(name: "add-app", kind: "app", title: "Add an app")
-    /// What the listing shows of their apps, searched for every word of the query.
-    private var shown: AppsShown { listing.shown(library.allApps, sort: library.appsKept.sort, opened: library.appsKept.opened, query: query) }
-    private var sort: Binding<AppsSort> { Binding(get: { library.appsKept.sort }, set: { library.sort($0, api: api) }) }
+    /// The apps whose name or preview has every word searched for.
+    private var found: [FragmentSummary] {
+        let words = query.split(whereSeparator: \.isWhitespace)
+        guard !words.isEmpty else { return library.shownApps }
+        return library.shownApps.filter { app in
+            words.allSatisfy { app.displayTitle.localizedStandardContains($0) || (app.preview ?? "").localizedStandardContains($0) }
+        }
+    }
     var body: some View {
-        let shown = shown
         ZStack {
             DesktopWallpaper()
             List {
                 Section {
-                    ForEach(shown.rows) { app in
+                    ForEach(found) { app in
                         appRow(app, symbol: app.kind == "brain" ? "brain" : "app")
                     }
-                }
-                if shown.rows.isEmpty && query.isEmpty && shown.changed {
-                    ContentUnavailableView {
-                        Label("No Matching Apps", systemImage: "line.3.horizontal.decrease.circle")
-                    } description: {
-                        Text("None of your apps match these filters.")
-                    } actions: {
-                        Button("Reset Filters") { listing = AppsListing() }.accessibilityIdentifier("resetAppsFilters")
-                    }
-                    .listRowBackground(Color.clear)
                 }
                 if query.isEmpty {
                     Section {
@@ -376,15 +368,12 @@ struct AppsLibraryView: View {
             .scrollContentBackground(.hidden)
             // its first card close under the bar, not a header's height down
             .contentMargins(.top, 12, for: .scrollContent)
-            .overlay { if shown.rows.isEmpty && !query.isEmpty { ContentUnavailableView.search(text: query) } }
+            .overlay { if found.isEmpty && !query.isEmpty { ContentUnavailableView.search(text: query) } }
         }
         // the system's glass search field, floating at the foot
         .searchable(text: $query, prompt: "Search apps")
-        .task { library.readAppsKept(api) }
         .toolbar {
             DefaultToolbarItem(kind: .search, placement: .bottomBar)
-            // up top beside +: one more item at the foot would shrink the search field to a button
-            ToolbarItem(placement: .topBarTrailing) { listingMenu(shown) }
             ToolbarItem(placement: .topBarTrailing) {
                 Button("Build an app", systemImage: "plus", action: startApp).accessibilityIdentifier("buildApp")
             }
@@ -402,39 +391,6 @@ struct AppsLibraryView: View {
             .presentationDetents([.large])
         }
     }
-    /// Sort and filters: a filter offered only when it
-    /// has something to split (`AppsListing`), its icon filled while one
-    /// narrows or widens what is shown.
-    private func listingMenu(_ shown: AppsShown) -> some View {
-        Menu {
-            Section("Sort By") {
-                Picker("Sort By", selection: sort) { ForEach(AppsSort.allCases) { Text($0.title).tag($0) } }
-                    .pickerStyle(.inline)
-            }
-            Section("Show") {
-                if shown.kinds {
-                    Picker("Kind", selection: $listing.kind) { ForEach(AppsKind.allCases) { Text($0.title).tag($0) } }
-                        .pickerStyle(.menu)
-                }
-                if shown.owners {
-                    Picker("Owner", selection: $listing.owner) { ForEach(AppsOwner.allCases) { Text($0.title).tag($0) } }
-                        .pickerStyle(.menu)
-                    if listing.owner == .shared {
-                        Picker("Access", selection: $listing.access) { ForEach(AppsAccess.allCases) { Text($0.title).tag($0) } }
-                            .pickerStyle(.menu)
-                    }
-                }
-                Toggle("Show Hidden", systemImage: "eye.slash", isOn: $listing.hidden)
-                Toggle("Show Archived", systemImage: "archivebox", isOn: $listing.archived)
-            }
-            if shown.changed {
-                Button("Reset Filters", systemImage: "arrow.counterclockwise") { listing = AppsListing() }
-            }
-        } label: {
-            Label("Sort and Filter", systemImage: shown.changed ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
-        }
-        .accessibilityIdentifier("appsListing")
-    }
     private func appRow(_ app: FragmentSummary, symbol: String) -> some View {
         HStack(spacing: 8) {
             Button { open(app) } label: {
@@ -444,12 +400,6 @@ struct AppsLibraryView: View {
                         Text(app.displayTitle).font(.body.weight(.medium))
                         if let preview = app.preview, !preview.isEmpty {
                             Text(preview).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                        }
-                        // shown only when asked for (Show Hidden, Show Archived): said so
-                        if app.archived == true {
-                            Text("\(Image(systemName: "archivebox")) Archived").font(.caption).foregroundStyle(.secondary)
-                        } else if app.dock == false {
-                            Text("\(Image(systemName: "eye.slash")) Hidden").font(.caption).foregroundStyle(.secondary)
                         }
                     }
                     Spacer(minLength: 8)
