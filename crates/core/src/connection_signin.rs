@@ -166,6 +166,17 @@ pub fn install_url(o: &ConnectionOAuth) -> Option<String> {
     Some(u.into())
 }
 
+/// What an attempt under way keeps of its row's authorization, hashed
+/// (the cell's `begin_connection`), so a callback after the row changed
+/// under it finishes nothing: its `connection_oauth` as JSON, but for its
+/// install page, which neither the authorization nor the exchange reads.
+/// A row's install page, named or changed by a deploy, leaves an attempt
+/// begun before it to finish, and a row that names none hashes as it did
+/// before the field was.
+pub fn fingerprint(o: &ConnectionOAuth) -> String {
+    serde_json::to_string(&ConnectionOAuth { install: None, ..o.clone() }).expect("OAuth config serializes")
+}
+
 pub fn exchange_form(o: &ConnectionOAuth, callback: &str, code: &str, verifier: &str, secret: &str) -> String {
     url::form_urlencoded::Serializer::new(String::new()).append_pair("grant_type", "authorization_code")
         .append_pair("client_id", &o.client_id).append_pair("client_secret", secret).append_pair("redirect_uri", callback)
@@ -977,6 +988,30 @@ mod tests {
             bad.install = Some(refused.into());
             assert!(check(&bad).is_err(), "{refused}");
         }
+    }
+
+    /// An attempt begun before a deploy that names, or changes, a row's
+    /// install page finishes after it: the fingerprint it keeps is the
+    /// row's authorization as it was before the field was, install page
+    /// aside. One that changes what the authorization asks still finishes
+    /// nothing.
+    #[test]
+    fn an_install_page_leaves_an_attempt_under_way_to_finish() {
+        let o = config();
+        let before = serde_json::to_string(&o).unwrap();
+        assert!(!before.contains("install"), "a row naming none serializes as before the field was: {before}");
+        assert_eq!(fingerprint(&o), before);
+        let mut installs = o.clone();
+        installs.install = Some("https://accounts.example/install".into());
+        assert_eq!(fingerprint(&installs), before, "named");
+        installs.install = Some("https://accounts.example/install?again=1".into());
+        assert_eq!(fingerprint(&installs), before, "changed");
+        let mut asks = o.clone();
+        asks.authorize.push_str("&another=1");
+        assert_ne!(fingerprint(&asks), before);
+        asks = o.clone();
+        asks.access.write.scopes.push("mail.delete".into());
+        assert_ne!(fingerprint(&asks), before);
     }
 
     #[test]
