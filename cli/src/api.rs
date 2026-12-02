@@ -534,7 +534,13 @@ impl Client {
             }
             if !(200..300).contains(&status) {
                 let mut body = Vec::new();
-                let _ = resp.take(REFUSAL_MAX_BYTES).read_to_end(&mut body);
+                if let Err(e) = resp.take(REFUSAL_MAX_BYTES).read_to_end(&mut body) {
+                    if self.verbose {
+                        eprintln!("{what} -> retry after error body read failure ({}ms [retries={attempt}])", t0.elapsed().as_millis());
+                    }
+                    last = Some(e.to_string());
+                    continue;
+                }
                 return Err(anyhow::Error::new(Resp { status, body }.refusal()).context(format!("{path}, {range}")));
             }
             if status != 206 {
@@ -1123,5 +1129,50 @@ mod tests {
         assert!(!valid_content_range("bytes 10-19/19", 10, 19), "total must exceed end");
         assert!(!valid_content_range("bytes 10-20/100", 10, 19));
         assert!(!valid_content_range("items 10-19/100", 10, 19));
+
+        // 8. Truncated 502 refusal retries and succeeds when next attempt returns valid 206
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicU32::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let h = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let n = hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let mut req = [0u8; 2048];
+                    let _ = stream.read(&mut req);
+                    if n == 0 {
+                        // Declares 100 bytes but closes immediately after 5 bytes
+                        let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 100\r\nConnection: close\r\n\r\nerror");
+                    } else {
+                        let _ = stream.write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 10-19/100\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789");
+                    }
+                    let _ = stream.flush();
+                }
+            }
+        });
+        let c = Client::new(&format!("http://{addr}"), crate::auth::fixed(7));
+        assert_eq!(c.get_range("/zip", 10, 10).unwrap(), b"0123456789");
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "retried truncated 502");
+        h.join().unwrap();
+
+        // 9. Complete refusal returns immediately after 1 request (no retry)
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicU32::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let h = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                hits_srv.fetch_add(1, Ordering::SeqCst);
+                let mut req = [0u8; 2048];
+                let _ = stream.read(&mut req);
+                let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 5\r\nConnection: close\r\n\r\nerror");
+                let _ = stream.flush();
+            }
+        });
+        let c = Client::new(&format!("http://{addr}"), crate::auth::fixed(7));
+        assert!(c.get_range("/zip", 10, 10).is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "complete refusal does not retry");
+        h.join().unwrap();
     }
 }
