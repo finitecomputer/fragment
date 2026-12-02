@@ -105,6 +105,10 @@ pub enum Cmd {
     /// The contact's newest `count` items, or with `before`, the `count`
     /// just older than that item (a catch-up's next page back).
     Chat { contact: ContactId, count: u16, before: Option<i64> },
+    /// The contact's `count` items just newer than item `after`, oldest
+    /// first: a SimpleX door reads its owner's messages on from its cursor
+    /// so (images/simplex-door), the core's database its queue.
+    ChatAfter { contact: ContactId, after: i64, count: u16 },
     /// Receive a file a contact sent (`/freceive`): over XFTP, once its
     /// description is ready (`FileReady`); done, `FileDone`.
     Receive { file: FileId },
@@ -146,6 +150,10 @@ pub enum Cmd {
     /// The user's contact address deleted (`/delete_address`): no one
     /// connects through it again.
     DeleteAddress,
+    /// Its chat items expire a day after they are made (`/ttl day`): a
+    /// SimpleX door's, whose chat in Fragment is the record, so its
+    /// databases, and every save of them, stay a day's size.
+    ExpireDay,
 }
 
 /// What the link puts on its owner's message while its agent works on it
@@ -271,6 +279,10 @@ impl Cmd {
                     None => format!("/_get chat @{contact} count={count}"),
                 }
             }
+            Cmd::ChatAfter { contact, after, count } => {
+                assert!(*contact > 0 && *after >= 0 && *count > 0, "a read on names a contact, a cursor and a count");
+                format!("/_get chat @{contact} after={after} count={count}")
+            }
             Cmd::Receive { file } => {
                 assert!(*file > 0, "a receive names a file");
                 format!("/freceive {file}")
@@ -320,6 +332,7 @@ impl Cmd {
                 format!("/_delete #{group} full notify=on")
             }
             Cmd::DeleteAddress => "/delete_address".into(),
+            Cmd::ExpireDay => "/ttl day".into(),
         }
     }
 
@@ -729,6 +742,13 @@ fn item(info: &Value, ci: &Value) -> Option<Item> {
     Some(Item { id, contact, received, content, shared, at: cut(meta["itemTs"].as_str().unwrap_or(""), 64).into(), file })
 }
 
+/// A sender's id as the core's JSON names it (`itemSharedMsgId`), from the
+/// bytes its database keeps: simplexmq's `strEncode`, URL-safe base64,
+/// padded. What a handover asks its chat of and its door skips by.
+pub fn shared_id(bytes: &[u8]) -> String {
+    base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE, bytes)
+}
+
 /// A path the core names in its files folder: relative, one name or a few,
 /// none of them `.` or `..`.
 pub fn file_path_ok(p: &str) -> bool {
@@ -916,6 +936,7 @@ mod tests {
         assert_eq!(Cmd::Conns { again: true }.line(), "/_get chats 1 pcc=on");
         assert_eq!(Cmd::Chat { contact: 3, count: 20, before: None }.line(), "/_get chat @3 count=20");
         assert_eq!(Cmd::Chat { contact: 3, count: 20, before: Some(41) }.line(), "/_get chat @3 before=41 count=20");
+        assert_eq!(Cmd::ChatAfter { contact: 3, after: 41, count: 32 }.line(), "/_get chat @3 after=41 count=32");
         assert_eq!(Cmd::Receive { file: 7 }.line(), "/freceive 7");
         assert_eq!(Cmd::CancelFile { file: 7 }.line(), "/fcancel 7");
         // its answer, a receiving file cancelled: nothing waits on it (the
@@ -955,6 +976,8 @@ mod tests {
         assert_eq!(Cmd::LeaveGroup { group: 2 }.line(), "/_leave #2");
         assert_eq!(Cmd::DeleteGroup { group: 2 }.line(), "/_delete #2 full notify=on");
         assert_eq!(Cmd::DeleteAddress.line(), "/delete_address");
+        // a SimpleX door's expiry (images/simplex-door)
+        assert_eq!(Cmd::ExpireDay.line(), "/ttl day");
     }
 
     /// Goal: `valid_name` is the core's `mkValidName`, by the core's own

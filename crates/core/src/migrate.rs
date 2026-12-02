@@ -69,7 +69,9 @@ pub struct Class {
     /// hold, each with the statement that makes it step 1's.
     pub variants: &'static [Variant],
     /// The tables a life's end keeps (`remake`): the ended lives', or the
-    /// one row a wipe leaves. Every other table is the life's.
+    /// one row a wipe leaves. Every other table is the life's. Each is
+    /// made by one of its steps: step 1's every object holds, a later
+    /// step's those that ran it.
     pub kept: &'static [&'static str],
 }
 
@@ -118,6 +120,15 @@ pub const FRAGMENT: Class = Class {
         step!("making", "fragment/0007_making.sql"),
         step!("newest", "fragment/0008_newest.sql"),
         step!("inbox_forward_only", "fragment/0009_inbox_forward_only.sql"),
+        step!("face_forward_only", "fragment/0010_face_forward_only.sql"),
+        step!("record_author", "fragment/0011_record_author.sql"),
+        step!("pending_code", "fragment/0012_pending_code.sql"),
+        step!("ended_doors", "fragment/0013_ended_doors.sql"),
+        step!("trigger_kinds", "fragment/0014_trigger_kinds.sql"),
+        step!("askers", "fragment/0015_askers.sql"),
+        step!("carried_asks", "fragment/0016_carried_asks.sql"),
+        step!("asks", "fragment/0017_asks.sql"),
+        step!("owner_ask", "fragment/0018_owner_ask.sql"),
     ],
     variants: &[Variant {
         name: "members",
@@ -125,7 +136,7 @@ pub const FRAGMENT: Class = Class {
         fix: "ALTER TABLE members DROP COLUMN people_only",
         why: "people-only shares (#116, 2026-10-03) until they went (#313, 2026-10-13): unread and unwritten since, at its default",
     }],
-    kept: &["ended", "ended_index", "ended_repos", "ended_agents", "ended_errors"],
+    kept: &["ended", "ended_index", "ended_repos", "ended_agents", "ended_doors", "ended_errors"],
 };
 
 pub const REGISTRY: Class = Class {
@@ -142,6 +153,13 @@ pub const REGISTRY: Class = Class {
         step!("key_sessions", "registry/0009_key_sessions.sql"),
         step!("comp_until", "registry/0010_comp_until.sql"),
         step!("connection_signin_access", "registry/0011_connection_signin_access.sql"),
+        step!("move_comps_open", "registry/0012_move_comps_open.sql"),
+        step!("wipe_revokes", "registry/0013_wipe_revokes.sql"),
+        step!("wipe_revokes_ended", "registry/0014_wipe_revokes_ended.sql"),
+        step!("connection_imports", "registry/0015_connection_imports.sql"),
+        step!("site_signins_by_fragment", "registry/0016_site_signins_by_fragment.sql"),
+        step!("site_lives", "registry/0017_site_lives.sql"),
+        step!("access_asks", "registry/0018_access_asks.sql"),
     ],
     variants: &[],
     kept: &[],
@@ -149,14 +167,14 @@ pub const REGISTRY: Class = Class {
 
 pub const PRINCIPAL: Class = Class {
     name: "Principal",
-    steps: &[step!("baseline", "principal/0001_baseline.sql"), step!("listed", "principal/0002_listed.sql"), step!("memberships_dock", "principal/0003_memberships_dock.sql"), step!("memberships_pinned", "principal/0004_memberships_pinned.sql")],
+    steps: &[step!("baseline", "principal/0001_baseline.sql"), step!("listed", "principal/0002_listed.sql"), step!("memberships_dock", "principal/0003_memberships_dock.sql"), step!("memberships_pinned", "principal/0004_memberships_pinned.sql"), step!("microphone", "principal/0005_microphone.sql")],
     variants: &[],
     kept: &["wiped"],
 };
 
-pub const LEDGER: Class = Class { name: "Ledger", steps: &[step!("baseline", "ledger/0001_baseline.sql")], variants: &[], kept: &["wiped"] };
+pub const LEDGER: Class = Class { name: "Ledger", steps: &[step!("baseline", "ledger/0001_baseline.sql"), step!("uses", "ledger/0002_uses.sql"), step!("spend_slots", "ledger/0003_spend_slots.sql")], variants: &[], kept: &["wiped"] };
 
-pub const COMPUTER: Class = Class { name: "Computer", steps: &[step!("baseline", "computer/0001_baseline.sql"), step!("agent_accounts", "computer/0002_agent_accounts.sql"), step!("key_hour", "computer/0003_key_hour.sql"), step!("key_caps", "computer/0004_key_caps.sql"), step!("grants_forward_only", "computer/0005_grants_forward_only.sql")], variants: &[], kept: &["wiped"] };
+pub const COMPUTER: Class = Class { name: "Computer", steps: &[step!("baseline", "computer/0001_baseline.sql"), step!("agent_accounts", "computer/0002_agent_accounts.sql"), step!("key_hour", "computer/0003_key_hour.sql"), step!("key_caps", "computer/0004_key_caps.sql"), step!("grants_forward_only", "computer/0005_grants_forward_only.sql"), step!("grants_owed", "computer/0006_grants_owed.sql"), step!("uses_owed", "computer/0007_uses_owed.sql"), step!("key_hour_gone", "computer/0008_key_hour_gone.sql"), step!("key_calls", "computer/0009_key_calls.sql"), step!("disk", "computer/0010_disk.sql")], variants: &[], kept: &["wiped"] };
 
 /// A fragment life's search index: its end releases its storage whole
 /// (`deleteAll`), so it keeps nothing.
@@ -164,7 +182,7 @@ pub const SEARCH_INDEX: Class = Class { name: "SearchIndex", steps: &[step!("bas
 
 /// A person's Vault (FIN-466): its secrets; a wipe empties it and keeps
 /// the row that says so.
-pub const VAULT: Class = Class { name: "Vault", steps: &[step!("baseline", "vault/0001_baseline.sql"), step!("claims", "vault/0002_claims.sql"), step!("receipts", "vault/0003_receipts.sql")], variants: &[], kept: &["wiped"] };
+pub const VAULT: Class = Class { name: "Vault", steps: &[step!("baseline", "vault/0001_baseline.sql"), step!("claims", "vault/0002_claims.sql"), step!("receipts", "vault/0003_receipts.sql"), step!("own_keys", "vault/0004_own_keys.sql")], variants: &[], kept: &["wiped"] };
 
 /// Every platform class, as the lock lists them.
 /// The finite.computer move's one object (docs/migrations.md): removable
@@ -495,11 +513,14 @@ fn object(statement: &str) -> Object {
 /// it holds but `class.kept` (the ended lives', or a wipe's mark), and
 /// makes each again as the object holds it now, with its indexes and
 /// triggers. A wipe's or a delete's, in the caller's one synchronous step.
-/// Answers the tables made again.
+/// Answers the tables made again. A kept table of step 1's it must hold;
+/// one a later step makes it keeps where it holds it (an object that
+/// refuses its schema ends at its version, short of that step).
 pub fn remake(db: &impl Db, class: &Class) -> Result<Vec<String>, SchemaError> {
     let store = |error: String| SchemaError::Store { class: class.name, error };
     let found = objects(db, class)?;
-    for kept in class.kept {
+    let first = declared(class.steps[0].sql);
+    for kept in class.kept.iter().filter(|k| first.iter().any(|o| o.kind == "table" && o.name == **k)) {
         if !found.iter().any(|o| o.kind == "table" && o.name == *kept) {
             return Err(store(format!("it lacks {kept}, a table its life's end keeps")));
         }
@@ -879,6 +900,91 @@ mod tests {
         assert_eq!(db.count("SELECT COUNT(*) FROM org_members"), 1);
     }
 
+    /// Goal: the move's comps last until staff end them (FIN-463, Paul
+    /// 2026-11-19): a Registry holding comps the move gave with an end
+    /// (step 10's `until_ms`, 30 days on) loses those ends at its next
+    /// start, however the comp was made (a new org of one, or a seat in
+    /// the org its person was in); an operator's comp keeps its own end,
+    /// even on a row the move comped before (ended, then comped again or
+    /// given an offer's end by a merge). A log that forgot entries since
+    /// the move began (its oldest after 2026-11-10) leaves rows Migrations
+    /// added the move's. Method: the Registry as it stood before, its rows
+    /// as that release wrote them, then the class as declared, twice; once
+    /// with its log whole, once with its oldest entries gone.
+    #[test]
+    fn the_moves_comps_lose_their_end() {
+        const MOVE_BEGAN: i64 = 1_794_268_800_000;
+        let before = REGISTRY.steps.iter().position(|s| s.name == "connection_signin_access").expect("step 11") + 1;
+        let steps: &'static [Step] = REGISTRY.steps;
+        let old = Class { name: REGISTRY.name, steps: &steps[..before], variants: REGISTRY.variants, kept: REGISTRY.kept };
+        let members = "INSERT INTO org_members (id, org, person, email, admin, seat, comped, sleeps, added_at, added_by, until_ms) VALUES
+               ('mem-new', 'org-a', 'npub1ada', 'ada@x.test', 1, 'seat', 1, 0, 1, 'migrations', 2000),
+               ('mem-in', 'org-b', 'npub1bea', 'bea@x.test', 0, 'seat', 1, 0, 1, 'npub1admin', 2000),
+               ('mem-unlogged', 'org-c', 'npub1cy', 'cy@x.test', 1, 'seat', 1, 0, 1, 'migrations', 2000),
+               ('mem-op', 'org-d', 'npub1dee', 'dee@x.test', 1, 'seat', 1, 0, 1, 'npub1op', 3000),
+               ('mem-again', 'org-e', 'npub1eve', 'eve@x.test', 1, 'seat', 1, 0, 1, 'migrations', 4000),
+               ('mem-merged', 'org-h', 'npub1hal', 'hal@x.test', 1, 'seat', 1, 0, 1, 'migrations', 5000),
+               ('mem-paid', 'org-f', 'npub1fay', 'fay@x.test', 1, 'seat_always_on', 0, 0, 1, 'npub1fay', NULL),
+               ('mem-open', 'org-g', 'npub1gus', 'gus@x.test', 1, 'seat', 1, 0, 1, 'npub1op', NULL);";
+        // each the move's comp, or an operator's after it: `at` is a day's
+        // offset from the move's start (negative: before it)
+        let log = |day: i64| {
+            let at = |d: i64| MOVE_BEGAN + (day + d) * 86_400_000;
+            format!(
+                "INSERT INTO admin_log (at, operator, action, target, detail) VALUES
+                   ({}, 'npub1op', 'trial-new', 'trial-1', 'a trial before the move'),
+                   ({}, 'migrations', 'comp', 'mem-new', 'seat for ada@x.test in ada@x.test'),
+                   ({}, 'migrations', 'comp', 'mem-in', 'seat for bea@x.test in Bea''s'),
+                   ({}, 'npub1op', 'comp', 'mem-op', 'seat for dee@x.test in dee@x.test'),
+                   ({}, 'migrations', 'comp', 'mem-again', 'seat for eve@x.test in eve@x.test'),
+                   ({}, 'npub1op', 'comp-end', 'mem-again', 'seat of eve@x.test'),
+                   ({}, 'npub1op', 'comp', 'mem-again', 'seat for eve@x.test in eve@x.test'),
+                   ({}, 'migrations', 'comp', 'mem-merged', 'seat for hal@x.test in hal@x.test'),
+                   ({}, 'npub1op', 'comp-end', 'mem-merged', 'seat of hal@x.test'),
+                   ({}, 'npub1op', 'comp', 'mem-offered', 'seat for hal@y.test in hal@x.test'),
+                   ({}, 'npub1op', 'comp', 'mem-open', 'seat for gus@x.test in gus@x.test');",
+                at(-1), at(0), at(0), at(0), at(0), at(1), at(2), at(0), at(1), at(2), at(0)
+            )
+        };
+        let ends = |db: &Lite| -> Vec<(String, Option<i64>)> {
+            let rows = db.rows("SELECT id, until_ms FROM org_members ORDER BY id").expect("the members");
+            rows.iter().map(|r| (r["id"].as_str().unwrap_or_default().to_string(), r["until_ms"].as_i64())).collect()
+        };
+        let want = |unlogged: Option<i64>| -> Vec<(String, Option<i64>)> {
+            [
+                ("mem-again", Some(4000)),
+                ("mem-in", None),
+                ("mem-merged", Some(5000)),
+                ("mem-new", None),
+                ("mem-op", Some(3000)),
+                ("mem-open", None),
+                ("mem-paid", None),
+                ("mem-unlogged", unlogged),
+            ]
+            .into_iter()
+            .map(|(id, end)| (id.to_string(), end))
+            .collect()
+        };
+        // its log whole (its oldest entry before the move): only what it
+        // logged as the move's comp is the move's
+        let whole = Lite::new();
+        assert_eq!(migrated(&whole, &old, 1), Ok(Ran::Made { version: before as u32 }));
+        whole.exec(&format!("{members}\n{}", log(0))).expect("the rows the move's release wrote");
+        let ran = migrated(&whole, &REGISTRY, 2);
+        assert_eq!(ends(&whole), want(Some(2000)), "the move's comps have no end; an operator's keep theirs");
+        assert_eq!(ran, Ok(Ran::Migrated { from: before as u32, version: REGISTRY.steps.len() as u32 }));
+        assert_eq!(whole.count("SELECT COUNT(*) FROM admin_log"), 11, "the log as it was");
+        assert_eq!(migrated(&whole, &REGISTRY, 3), Ok(Ran::Current { version: REGISTRY.steps.len() as u32 }));
+        assert_eq!(ends(&whole), want(Some(2000)), "a restart changes nothing");
+        // its oldest entries forgotten (its oldest after the move began): a
+        // row Migrations added with nothing logged is the move's too
+        let forgot = Lite::new();
+        assert_eq!(migrated(&forgot, &old, 1), Ok(Ran::Made { version: before as u32 }));
+        forgot.exec(&format!("{members}\n{}\nDELETE FROM admin_log WHERE action = 'trial-new';", log(1))).expect("the rows, the log's oldest gone");
+        migrated(&forgot, &REGISTRY, 2).expect("migrated");
+        assert_eq!(ends(&forgot), want(None), "a row Migrations added, its log forgotten, is the move's");
+    }
+
     /// Goal: every object a deployment holds is adopted: each class's
     /// schema as the code each deployment ran made it, copied from git
     /// (crates/core/migrations/deployed/<commit>/<class>.sql): #271's
@@ -888,7 +994,7 @@ mod tests {
     /// before versions). Method: each run bare, then migrated.
     #[test]
     fn every_deployed_schema_is_adopted() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations/deployed");
+        let root = std::path::PathBuf::from("migrations/deployed");
         let mut commits: Vec<String> = std::fs::read_dir(&root).expect("the deployed schemas").map(|e| e.expect("an entry").file_name().to_string_lossy().into_owned()).collect();
         commits.sort();
         assert_eq!(commits, ["035ee8e8", "33e323cd", "76adcb35", "7b84dcd3", "e62d9991"]);
@@ -991,13 +1097,37 @@ mod tests {
         assert_eq!(db.count("SELECT COUNT(*) FROM meta"), 1, "nothing dropped");
     }
 
+    /// Goal: an object short of the step that makes a kept table (one
+    /// that refuses its schema ends at its version) is remade all the
+    /// same, keeping the kept tables it holds; once it holds that table,
+    /// its rows are kept too. Method: the fragment at step 1, then at
+    /// every step, an ended life's rows in its kept tables, and `remake`.
+    #[test]
+    fn remake_keeps_a_later_steps_kept_table_where_it_ran() {
+        let later: Vec<&str> = FRAGMENT.kept.iter().copied().filter(|k| !declared(FRAGMENT.steps[0].sql).iter().any(|o| o.name == *k)).collect();
+        assert_eq!(later, ["ended_doors"], "the fragment's one kept table of a later step");
+        let short = Lite::new();
+        migrated(&short, &with(ONE), 1).expect("v1");
+        short.exec("INSERT INTO ended (incarnation, name, npub, facet, ended_at, next_at) VALUES (1, 'a', 'npub1a', 'f', 1, 1)").expect("an ended life");
+        let tables = short.transaction(|db| remake(db, &FRAGMENT)).expect("remade short of step 13");
+        assert!(!tables.contains(&"ended_doors".to_string()) && !tables.contains(&"ended".to_string()), "{tables:?}");
+        assert_eq!(short.count("SELECT COUNT(*) FROM ended"), 1, "its ended life is kept");
+        assert_eq!(short.count("SELECT COUNT(*) FROM sqlite_master WHERE name = 'ended_doors'"), 0, "and nothing made it");
+
+        let whole = Lite::new();
+        migrated(&whole, &FRAGMENT, 1).expect("the newest");
+        whole.exec("INSERT INTO ended_doors (incarnation, door, next_at) VALUES (1, 'door-1', 1)").expect("an ended door");
+        whole.transaction(|db| remake(db, &FRAGMENT)).expect("remade");
+        assert_eq!(whole.count("SELECT COUNT(*) FROM ended_doors"), 1, "its ended door is kept");
+    }
+
     /// Goal: each class's declaration holds: steps named as their files
     /// are, every file under its directory declared in order, each
-    /// variant a shape of a step 1 object, and each kept table one step 1
-    /// makes. Method: the migrations directory, read.
+    /// variant a shape of a step 1 object, and each kept table one of its
+    /// steps makes. Method: the migrations directory, read.
     #[test]
     fn every_class_declares_its_files_in_order() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+        let root = std::path::PathBuf::from("migrations");
         for class in CLASSES {
             let dir = root.join(class.name.to_ascii_lowercase());
             let mut files: Vec<String> = std::fs::read_dir(&dir).expect("its directory").map(|e| e.expect("an entry").file_name().to_string_lossy().into_owned()).collect();
@@ -1008,8 +1138,10 @@ mod tests {
                 assert_eq!(std::fs::read_to_string(dir.join(file)).expect("the file"), step.sql, "{file} is the step's text");
             }
             let made = declared(class.steps[0].sql);
+            let newest = Lite::new();
+            migrated(&newest, class, 1).expect("every step applies");
             for kept in class.kept {
-                assert!(made.iter().any(|o| o.kind == "table" && o.name == *kept), "{}: step 1 makes {kept}", class.name);
+                assert_eq!(newest.count(&format!("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = '{kept}'")), 1, "{}: a step makes {kept}", class.name);
             }
             for v in class.variants {
                 let d = made.iter().find(|o| o.name == v.name).expect("a variant of step 1's object");

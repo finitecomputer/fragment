@@ -38,6 +38,9 @@ pub struct Member {
     pub role: String,
     pub kind: String,
     pub added_at: i64,
+    /// On a connector bound as this agent's door, the door, as the
+    /// platform's list says it on the bound agent's row.
+    pub door: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -91,6 +94,40 @@ pub struct World {
     pub log: Vec<String>,
     /// While down every request is 503 and every upgrade refused.
     pub down: bool,
+    /// What each agent's fragment was told of its turns (`/api/computer/turns`):
+    /// (agent, `PUT` or `DELETE`, body), in order.
+    pub turns: Vec<(String, String, Value)>,
+    /// A platform from before the turns route: it sends the call on to
+    /// its API, which has no such route (404).
+    pub no_turns: bool,
+    /// The turns each agent's fragment holds open, as told: turn → (agent,
+    /// the bridge life that told it).
+    pub turns_open: BTreeMap<String, (String, String)>,
+    /// Each agent's bridge lives heard, each with its computer's start,
+    /// the first heard first: the last heard of the latest start speaks for
+    /// its turns, and every other is retired, as is a new one of an earlier
+    /// start (cell runs_on.rs `turn_life`, `mandate::heard`).
+    pub turn_lives: HashMap<String, Vec<(String, u64)>>,
+    /// Each turn whose runtime spoke (its first draft or reply), with the
+    /// agent's other turns its fragment held open then (whose mandates its
+    /// calls would carry).
+    pub ran_beside: Vec<(String, Vec<String>)>,
+    /// The next this many turn closes (one turn, or all of an agent's) are
+    /// refused 503, as a platform that failed one.
+    pub fail_turn_closes: u32,
+    /// The next this many turn opens are taken, and their answers lost (503).
+    pub lose_turn_opens: u32,
+    /// A turn's close waits this long before the platform takes it.
+    pub turn_close_delay_ms: u64,
+    /// A turn's open waits this long before the platform takes it (as the
+    /// cell's waits on the mandate keys).
+    pub turn_open_delay_ms: u64,
+    /// Each blob read answers this late (a slow download).
+    pub blob_get_delay_ms: u64,
+    /// Pages read over the API give an agent a mandate beside each record
+    /// a person other than its owner wrote (`fm1.<principal>.<seq>`, the
+    /// fake's), as the platform gives one; live frames carry none.
+    pub mandates: bool,
     pub fail_posts: u32,
     /// A blob upload past this many bytes is refused 413, as a computer's
     /// egress that reads a body whole refuses one past 32 MiB.
@@ -104,8 +141,16 @@ pub struct World {
     /// answer 503, as a platform that failed one read does.
     pub fail_computer_reads: u32,
     pub fail_lists: u32,
+    /// The next this many reads of any fragment's members answer 503.
+    pub fail_members: u32,
+    /// The next this many reads of each fragment's members named here
+    /// answer 503.
+    pub fail_members_of: BTreeMap<String, u32>,
     /// The next this many reads of any agent's `agent.json` answer 503.
     pub fail_agent_json: u32,
+    /// The next this many listings of a fragment's files (`GET files`),
+    /// by fragment, answer 503.
+    pub fail_files: BTreeMap<String, u32>,
     /// The next this many reads of a page of 100 records (a note's, or a
     /// late card answer's) answer 503, as a deploying platform does.
     pub fail_history_reads: u32,
@@ -115,12 +160,28 @@ pub struct World {
     pub refused_closures: u32,
     /// Fragments whose `GET …/channels` answers 500, every time.
     pub broken: Vec<String>,
+    /// The next this many asks of a channel's `held` answer 503.
+    pub fail_held: u32,
+    /// The next this many tries of relayed posts on this channel, a replay
+    /// or another body under one's id among them: appended once and
+    /// answered 503, as a platform that took a message and went down
+    /// before its poster heard, past its every try.
+    pub lose_relayed: Option<(String, u32)>,
     /// Each post to a `work` channel (a claim, among others) is answered
     /// this much later: a claim held in flight.
     pub work_post_delay_ms: u64,
+    /// Each read of a fragment's names (`__people`) is answered this much
+    /// later: a slow platform.
+    pub people_delay_ms: u64,
+    /// Each read of a page of `RECAP_PAGE_RECORDS` records (a recap's read
+    /// of its chat) is answered this much later.
+    pub recap_page_delay_ms: u64,
     /// Each post to a `chat` channel (a reply, among others) is answered
     /// this much later: a fragment's lane of posts held.
     pub chat_post_delay_ms: u64,
+    /// Every call is answered at least this much later: the platform's
+    /// hop from a computer, which the fake on this host otherwise hides.
+    pub hop_ms: u64,
     /// Records per `__live` page (the platform's is 1000).
     pub page: usize,
     /// Each agent's door, by its fragment: the nonce of the link ticket its
@@ -191,6 +252,15 @@ impl World {
     }
 
     /// Appends a record and sends it to every socket live on its channel.
+    /// `turn` of `agent` spoke: the first time, what else was held open.
+    fn ran(&mut self, agent: &str, turn: &str) {
+        if turn.is_empty() || self.ran_beside.iter().any(|(t, _)| t == turn) {
+            return;
+        }
+        let beside: Vec<String> = self.turns_open.iter().filter(|(t, (a, _))| a == agent && t.as_str() != turn).map(|(t, _)| t.clone()).collect();
+        self.ran_beside.push((turn.to_string(), beside));
+    }
+
     pub fn append(&mut self, fragment: &str, channel: &str, principal: &str, body: Value) -> Value {
         self.append_aged(fragment, channel, principal, body, 0)
     }
@@ -198,11 +268,20 @@ impl World {
     /// `append`, its time `ago_ms` before now: a message that waited (an
     /// outage's backlog).
     pub fn append_aged(&mut self, fragment: &str, channel: &str, principal: &str, body: Value, ago_ms: i64) -> Value {
+        self.append_by(fragment, channel, principal, None, body, ago_ms)
+    }
+
+    /// `append_aged`, stamped as the platform stamps who wrote it
+    /// (`author`: docs/chat-records.md, "Who wrote a record").
+    pub fn append_by(&mut self, fragment: &str, channel: &str, principal: &str, author: Option<&str>, body: Value, ago_ms: i64) -> Value {
         let at = self.now() - ago_ms;
         let f = self.fragments.get_mut(fragment).expect("a fragment of the fake");
         let c = f.channels.get_mut(channel).expect("a channel of the fragment");
         let seq = c.records.len() as u64 + 1;
-        let record = json!({ "channel": channel, "seq": seq, "at": at, "principal": principal, "kind": "message", "body": body });
+        let mut record = json!({ "channel": channel, "seq": seq, "at": at, "principal": principal, "kind": "message", "body": body });
+        if let Some(author) = author {
+            record["author"] = json!(author);
+        }
         c.records.push(record.clone());
         self.log.push(format!("record {fragment} {channel} {seq}"));
         let mut frame = record.clone();
@@ -253,8 +332,8 @@ fn agent_fragment(identity: &str) -> Frag {
     let label = identity.trim_start_matches("npub1");
     let title = label.get(..1).map(|c| c.to_uppercase() + &label[1..]).unwrap_or_default();
     let mut f = Frag { kind: "agent".into(), title, ..Frag::default() };
-    f.members.push(Member { principal: "npub1paul".into(), role: "owner".into(), kind: "person".into(), added_at: 1 });
-    f.members.push(Member { principal: identity.into(), role: "editor".into(), kind: "agent".into(), added_at: 2 });
+    f.members.push(Member { principal: "npub1paul".into(), role: "owner".into(), kind: "person".into(), added_at: 1, door: None });
+    f.members.push(Member { principal: identity.into(), role: "editor".into(), kind: "agent".into(), added_at: 2, door: None });
     f.channels.insert("tasks".into(), Chan { post: Some("editor".into()), ..Chan::default() });
     f
 }
@@ -324,9 +403,12 @@ impl Fake {
         let sig = agent_key(label).sign_raw(&t.digest(), &[0u8; 32]).expect("signed");
         t.sig = fragment_bridge::records::hex(&sig.to_bytes());
         self.with(|w| {
-            if act == "link" || act == "adopt" {
+            // a way back opens it again, as a link does
+            if act == "link" || act == "adopt" || act == "back" {
                 w.door_tickets.insert(agent, nonce);
-            } else {
+            } else if act != "handover" {
+                // a handover leaves it open: the platform closes it once the
+                // door holds the link
                 w.door_tickets.remove(&agent);
                 w.doors.remove(&agent);
             }
@@ -345,12 +427,33 @@ impl Fake {
         let name = name.to_string();
         self.with(|w| {
             let mut f = Frag { kind: "chat".into(), ..Frag::default() };
-            f.members.push(Member { principal: "npub1paul".into(), role: "owner".into(), kind: "person".into(), added_at: 1 });
+            f.members.push(Member { principal: "npub1paul".into(), role: "owner".into(), kind: "person".into(), added_at: 1, door: None });
             for (i, a) in agents.iter().enumerate() {
-                f.members.push(Member { principal: format!("npub1{a}"), role: "editor".into(), kind: "agent".into(), added_at: 10 + i as i64 });
+                f.members.push(Member { principal: format!("npub1{a}"), role: "editor".into(), kind: "agent".into(), added_at: 10 + i as i64, door: None });
             }
             f.channels.insert("chat".into(), Chan { post: Some("viewer".into()), ..Chan::default() });
             f.channels.insert("work".into(), Chan { post: Some("editor".into()), ..Chan::default() });
+            w.fragments.insert(name.clone(), f);
+        });
+        name
+    }
+
+    /// A connector `<label>--k3x9` of paul's, bound as agent `agent`'s
+    /// `door` door, as the platform binds one (docs/api.md, "An agent's
+    /// doors"): the agent a viewer of its chat, which takes its posts on
+    /// `chat` and `work`, its row of the members saying the door (`None`:
+    /// as a platform before it says nothing). Its own key, which its
+    /// records relaying paul are by, is none of its members: say,
+    /// `npub1<label>`.
+    pub fn connector(&self, label: &str, agent: &str, door: Option<&str>) -> String {
+        let name = format!("{label}--k3x9");
+        self.with(|w| {
+            let at = w.now();
+            let mut f = Frag { kind: "chat".into(), ..Frag::default() };
+            f.members.push(Member { principal: "npub1paul".into(), role: "owner".into(), kind: "person".into(), added_at: 1, door: None });
+            f.members.push(Member { principal: format!("npub1{agent}"), role: "viewer".into(), kind: "agent".into(), added_at: at, door: door.map(str::to_string) });
+            f.channels.insert("chat".into(), Chan { post: Some("viewer".into()), ..Chan::default() });
+            f.channels.insert("work".into(), Chan { post: Some("viewer".into()), ..Chan::default() });
             w.fragments.insert(name.clone(), f);
         });
         name
@@ -362,7 +465,7 @@ impl Fake {
         let name = format!("{label}--k3x9");
         self.with(|w| {
             let mut f = Frag { kind: "skills".into(), ..Frag::default() };
-            f.members.push(Member { principal: "npub1paul".into(), role: "owner".into(), kind: "person".into(), added_at: 1 });
+            f.members.push(Member { principal: "npub1paul".into(), role: "owner".into(), kind: "person".into(), added_at: 1, door: None });
             for (path, text) in files {
                 f.files.insert(path.to_string(), Bytes::from(text.to_string()));
             }
@@ -406,7 +509,7 @@ impl Fake {
     pub fn join(&self, fragment: &str, label: &str) {
         self.with(|w| {
             let at = w.now();
-            w.fragments.get_mut(fragment).expect("a fragment").members.push(Member { principal: format!("npub1{label}"), role: "editor".into(), kind: "agent".into(), added_at: at });
+            w.fragments.get_mut(fragment).expect("a fragment").members.push(Member { principal: format!("npub1{label}"), role: "editor".into(), kind: "agent".into(), added_at: at, door: None });
             w.append(&format!("{label}--k3x9"), "tasks", "npub1paul", json!({ "kind": "joined", "fragment": fragment }));
         });
     }
@@ -414,13 +517,19 @@ impl Fake {
     pub fn add_member(&self, fragment: &str, principal: &str, role: &str) {
         self.with(|w| {
             let at = w.now();
-            w.fragments.get_mut(fragment).expect("a fragment").members.push(Member { principal: principal.into(), role: role.into(), kind: "person".into(), added_at: at });
+            w.fragments.get_mut(fragment).expect("a fragment").members.push(Member { principal: principal.into(), role: role.into(), kind: "person".into(), added_at: at, door: None });
         });
     }
 
     /// `principal` says `body` in `fragment`'s `chat`.
     pub fn say(&self, fragment: &str, principal: &str, body: Value) -> Value {
         self.with(|w| w.append(fragment, "chat", principal, body))
+    }
+
+    /// `say`, as an open hosted door's own release code publishes it: the
+    /// platform stamps it the door's (`author: door`).
+    pub fn say_as_door(&self, fragment: &str, principal: &str, body: Value) -> Value {
+        self.with(|w| w.append_by(fragment, "chat", principal, Some("door"), body, 0))
     }
 
     /// `say`, as said `ago` before now: one that waited.
@@ -521,11 +630,15 @@ async fn handle(mut req: Request<Incoming>, world: Arc<Mutex<World>>) -> Respons
         if w.down {
             return refuse(StatusCode::SERVICE_UNAVAILABLE, "the fake is down");
         }
-        match method {
-            Method::POST if path.ends_with("/channels/work") => w.work_post_delay_ms,
-            Method::POST if path.ends_with("/channels/chat") => w.chat_post_delay_ms,
-            _ => 0,
-        }
+        w.hop_ms
+            + match method {
+                Method::POST if path.ends_with("/channels/work") => w.work_post_delay_ms,
+                Method::POST if path.ends_with("/channels/chat") => w.chat_post_delay_ms,
+                Method::GET if path.ends_with("/__people") => w.people_delay_ms,
+                Method::GET if path.contains("/blobs/") => w.blob_get_delay_ms,
+                Method::GET if path.contains("/channels/") && query(&q, "limit") == [fragment_bridge::limits::RECAP_PAGE_RECORDS.to_string()] => w.recap_page_delay_ms,
+                _ => 0,
+            }
     };
     if delay_ms > 0 {
         tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
@@ -698,6 +811,61 @@ async fn handle(mut req: Request<Incoming>, world: Arc<Mutex<World>>) -> Respons
         };
     }
 
+    // its agent's turns, as the agent (the platform's `computer/turns`)
+    if p.as_slice() == ["api", "computer", "turns"] && matches!(method, Method::PUT | Method::DELETE) {
+        let body = req.into_body().collect().await.map(|b| b.to_bytes()).unwrap_or_default();
+        let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let delay = {
+            let mut w = world.lock().unwrap();
+            if w.no_turns {
+                return refuse(StatusCode::NOT_FOUND, "no route /api/computer/turns");
+            }
+            if method == Method::DELETE && w.fail_turn_closes > 0 {
+                w.fail_turn_closes -= 1;
+                w.turns.push((agent, "REFUSED".into(), v));
+                return refuse(StatusCode::SERVICE_UNAVAILABLE, "a close refused, as asked");
+            }
+            match (method.clone(), v["turn"].is_string()) {
+                (Method::DELETE, true) => w.turn_close_delay_ms,
+                (Method::PUT, true) => w.turn_open_delay_ms,
+                _ => 0,
+            }
+        };
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
+        let mut w = world.lock().unwrap();
+        // as one bridge life of its computer's start: a new one of that
+        // start or a later one takes the agent's turns (every other life's
+        // forgotten), and a retired one's word is refused, changing nothing
+        let (life, start) = (v["life"].as_str().unwrap_or("").to_string(), v["generation"].as_u64().unwrap_or(0));
+        let lives = w.turn_lives.entry(agent.clone()).or_default();
+        let newest = lives.iter().max_by_key(|(_, g)| *g).cloned();
+        if newest.as_ref().is_none_or(|(l, _)| *l != life) {
+            if lives.iter().any(|(l, _)| *l == life) || newest.is_some_and(|(_, g)| g > start) {
+                w.turns.push((agent, "RETIRED".into(), v));
+                return refuse(StatusCode::CONFLICT, "this bridge life was retired: a newer one runs this agent's turns");
+            }
+            lives.push((life.clone(), start));
+            w.turns_open.retain(|_, (a, l)| *a != agent || *l == life);
+        }
+        match (method.clone(), v["turn"].as_str()) {
+            (Method::PUT, Some(turn)) => {
+                w.turns_open.insert(turn.to_string(), (agent.clone(), life));
+                if w.lose_turn_opens > 0 {
+                    w.lose_turn_opens -= 1;
+                    w.turns.push((agent, "LOST".into(), v));
+                    return refuse(StatusCode::SERVICE_UNAVAILABLE, "an open taken, its answer lost, as asked");
+                }
+            }
+            (Method::DELETE, Some(turn)) => {
+                w.turns_open.remove(turn);
+            }
+            _ => {}
+        }
+        w.turns.push((agent, method.to_string(), v));
+        return answer(StatusCode::OK, json!({ "ok": true }));
+    }
     // a chat an agent makes for its owner, as the platform makes one: theirs,
     // the agent its maker and an editor, told so on its own `tasks`
     if p.as_slice() == ["api", "fragments"] && method == Method::POST {
@@ -715,8 +883,8 @@ async fn handle(mut req: Request<Incoming>, world: Arc<Mutex<World>>) -> Respons
         }
         let at = w.now();
         let mut f = Frag { kind: "chat".into(), title: v["title"].as_str().unwrap_or("").to_string(), ..Frag::default() };
-        f.members.push(Member { principal: owner.clone(), role: "owner".into(), kind: "person".into(), added_at: at });
-        f.members.push(Member { principal: me.clone(), role: "editor".into(), kind: "agent".into(), added_at: at });
+        f.members.push(Member { principal: owner.clone(), role: "owner".into(), kind: "person".into(), added_at: at, door: None });
+        f.members.push(Member { principal: me.clone(), role: "editor".into(), kind: "agent".into(), added_at: at, door: None });
         f.channels.insert("chat".into(), Chan { post: Some("viewer".into()), ..Chan::default() });
         f.channels.insert("work".into(), Chan { post: Some("editor".into()), ..Chan::default() });
         w.fragments.insert(name.to_string(), f);
@@ -778,15 +946,22 @@ async fn handle(mut req: Request<Incoming>, world: Arc<Mutex<World>>) -> Respons
             let at = w.now();
             let f = w.fragments.get_mut(&fragment).unwrap();
             if !f.members.iter().any(|m| m.principal == who) {
-                f.members.push(Member { principal: who.clone(), role: added.clone(), kind: if agent_fragment.is_some() { "agent" } else { "person" }.into(), added_at: at });
+                f.members.push(Member { principal: who.clone(), role: added.clone(), kind: if agent_fragment.is_some() { "agent" } else { "person" }.into(), added_at: at, door: None });
                 if let Some(a) = agent_fragment {
                     w.append(&a, "tasks", &who, json!({ "kind": "joined", "fragment": fragment }));
                 }
             }
             answer(StatusCode::OK, json!({ "principal": who, "role": added }))
         }
+        (Method::GET, ["members"]) if w.fail_members > 0 || w.fail_members_of.get(&fragment).is_some_and(|n| *n > 0) => {
+            match w.fail_members_of.get_mut(&fragment).filter(|n| **n > 0) {
+                Some(n) => *n -= 1,
+                None => w.fail_members -= 1,
+            }
+            answer(StatusCode::SERVICE_UNAVAILABLE, json!({ "error": "unavailable", "message": "the fake's members, refused" }))
+        }
         (Method::GET, ["members"]) => {
-            let list: Vec<Value> = f.members.iter().map(|m| json!({ "principal": m.principal, "role": m.role, "kind": m.kind, "addedAt": m.added_at, "addedBy": "npub1paul" })).collect();
+            let list: Vec<Value> = f.members.iter().map(|m| json!({ "principal": m.principal, "role": m.role, "kind": m.kind, "addedAt": m.added_at, "addedBy": "npub1paul", "door": m.door })).collect();
             answer(StatusCode::OK, json!({ "members": list }))
         }
         (Method::GET, ["subscriptions"]) => {
@@ -804,6 +979,18 @@ async fn handle(mut req: Request<Incoming>, world: Arc<Mutex<World>>) -> Respons
             w.fragments.get_mut(&fragment).unwrap().subscriptions.push(s.clone());
             answer(StatusCode::OK, s)
         }
+        (Method::POST, ["channels", _, "held"]) if w.fail_held > 0 => {
+            w.fail_held -= 1;
+            refuse(StatusCode::SERVICE_UNAVAILABLE, "deploying")
+        }
+        // which of the ids asked it holds as posts (the platform answers of
+        // the asker's own alone; the fake's posts are its agents')
+        (Method::POST, ["channels", channel, "held"]) => {
+            let Some(c) = f.channels.get(*channel) else { return refuse(StatusCode::NOT_FOUND, "no such channel") };
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let held: Vec<Value> = v["ids"].as_array().into_iter().flatten().filter(|id| id.as_str().is_some_and(|id| c.ids.contains_key(id))).cloned().collect();
+            answer(StatusCode::OK, json!({ "held": held }))
+        }
         (Method::GET, ["channels", _]) if w.fail_history_reads > 0 && query(&q, "limit").first().is_some_and(|l| *l == "100") => {
             w.fail_history_reads -= 1;
             refuse(StatusCode::SERVICE_UNAVAILABLE, "deploying")
@@ -812,7 +999,13 @@ async fn handle(mut req: Request<Incoming>, world: Arc<Mutex<World>>) -> Respons
             let Some(c) = f.channels.get(*channel) else { return refuse(StatusCode::NOT_FOUND, "no such channel") };
             let after: u64 = query(&q, "after").first().and_then(|a| a.parse().ok()).unwrap_or(0);
             let limit: usize = query(&q, "limit").first().and_then(|a| a.parse().ok()).unwrap_or(1000).min(1000);
-            let page: Vec<Value> = c.records.iter().filter(|r| r["seq"].as_u64().unwrap_or(0) > after).take(limit).cloned().collect();
+            let mut page: Vec<Value> = c.records.iter().filter(|r| r["seq"].as_u64().unwrap_or(0) > after).take(limit).cloned().collect();
+            if w.mandates {
+                let owner = w.agent_owner(&agent);
+                for r in page.iter_mut().filter(|r| r["principal"] != me.as_str() && r["principal"].as_str() != owner.as_deref() && r["author"].is_null()) {
+                    r["mandate"] = json!(format!("fm1.{}.{}", r["principal"].as_str().unwrap_or(""), r["seq"]));
+                }
+            }
             let next = page.last().and_then(|r| r["seq"].as_u64()).unwrap_or(after);
             answer(StatusCode::OK, json!({ "channel": channel, "records": page, "next": next }))
         }
@@ -836,6 +1029,18 @@ async fn handle(mut req: Request<Incoming>, world: Arc<Mutex<World>>) -> Respons
                 if r["agent"] != agent.as_str() || !door::verify(&key, &digest, r["sig"].as_str().unwrap_or("")) {
                     return refuse(StatusCode::FORBIDDEN, "a relayed record is signed by its agent's door");
                 }
+            }
+            if body.get("relayed").is_some() && w.lose_relayed.as_ref().is_some_and(|(on, n)| *on == channel && *n > 0) {
+                let taken = c.ids.contains_key(&id);
+                if let Some((_, n)) = &mut w.lose_relayed {
+                    *n -= 1;
+                }
+                if !taken {
+                    let record = w.append(&fragment, &channel, &me, body.clone());
+                    let seq = record["seq"].as_u64().unwrap();
+                    w.fragments.get_mut(&fragment).unwrap().channels.get_mut(&channel).unwrap().ids.insert(id, (seq, body));
+                }
+                return refuse(StatusCode::SERVICE_UNAVAILABLE, "taken, and its answer lost, as asked");
             }
             if let Some((seq, old)) = c.ids.get(&id) {
                 if *old == body {
@@ -862,6 +1067,9 @@ async fn handle(mut req: Request<Incoming>, world: Arc<Mutex<World>>) -> Respons
             if lost == Some(false) {
                 return refuse(StatusCode::SERVICE_UNAVAILABLE, "a failed post on this channel, as asked");
             }
+            if channel == "chat" {
+                w.ran(&agent, body["turn"].as_str().unwrap_or(""));
+            }
             let record = w.append(&fragment, &channel, &me, body.clone());
             let seq = record["seq"].as_u64().unwrap();
             w.fragments.get_mut(&fragment).unwrap().channels.get_mut(&channel).unwrap().ids.insert(id, (seq, body));
@@ -874,6 +1082,7 @@ async fn handle(mut req: Request<Incoming>, world: Arc<Mutex<World>>) -> Respons
             let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
             let turn = v["turn"].as_str().unwrap_or("").to_string();
             let text = v["text"].as_str().map(str::to_string);
+            w.ran(&agent, &turn);
             w.drafts.push((fragment.clone(), me.clone(), turn.clone(), text.clone()));
             w.log.push(format!("draft {fragment} {turn} {}", if text.is_some() { "text" } else { "null" }));
             let at = w.now();
@@ -902,6 +1111,10 @@ async fn handle(mut req: Request<Incoming>, world: Arc<Mutex<World>>) -> Respons
             (Some((ty, bytes)), _) => net::respond(StatusCode::OK, ty, bytes.clone()),
             (None, _) => refuse(StatusCode::NOT_FOUND, "no such blob"),
         },
+        (Method::GET, ["files"]) if w.fail_files.get(&fragment).is_some_and(|n| *n > 0) => {
+            *w.fail_files.get_mut(&fragment).expect("counted") -= 1;
+            refuse(StatusCode::SERVICE_UNAVAILABLE, "deploying")
+        }
         (Method::GET, ["files"]) => {
             // a file's version moves with its bytes, as a commit's does
             let version = |b: &Bytes| format!("c{}", &fragment_bridge::records::hex(&<sha2::Sha256 as sha2::Digest>::digest(b))[..12]);

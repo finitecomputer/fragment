@@ -19,8 +19,8 @@
 //! not read (`reader`), or when the answer is someone's (`answers_someone`,
 //! and the app's own routes).
 
-use fragment_core::access::Purpose;
-use fragment_core::site::VIEW_COOKIE;
+use fragment_core::permit::Action;
+use fragment_core::site::{ANON_COOKIE, VIEW_COOKIE};
 use fragment_core::{npub, site};
 use fragment_proto::{valid_repo_path, ErrorCode, OpCall, Role, Visibility};
 use fragment_templates::{blessed, File, CLIENT_CSS, CLIENT_JS, FILES_CSS, FILES_JS, MARKDOWN_JS, SW_JS};
@@ -41,7 +41,16 @@ use fragment_core::gather::Gathered;
 /// app that sent it would only get its own fragment's refusal page, which
 /// a redirect of its own gets it anyway.
 pub(crate) const REFUSAL: &str = "x-fragment-refusal";
-const ANON_COOKIE: &str = "fragment_anon";
+/// Marks the app's own answer (`app_owned`): its code's, and its site's
+/// pages and files, its own or its blessed template's. The router's
+/// `framing_floor` leaves who may frame one to the app
+/// (`answer_headers::Answered::FragmentApp`), and takes the mark off every
+/// answer. Every other answer here (the files view, `__file`, the preview
+/// image, the browser's scripts, an error) is the platform's, and gets the
+/// platform's floor. A header, since the answer passes `updating::answer`
+/// before the floor; an app that sends it gains nothing: its answers are
+/// marked anyway.
+pub(crate) const APP_ANSWER: &str = "x-fragment-app-answer";
 const VIEW_COOKIE_AGE_S: i64 = 7 * 24 * 3600;
 const ANON_COOKIE_AGE_S: i64 = 365 * 24 * 3600;
 /// Pages up to this size get Open Graph tags from `meta`.
@@ -56,9 +65,11 @@ struct Origin {
 }
 
 impl Origin {
-    fn cookie(&self, name: &str, value: &str, max_age_s: i64) -> String {
-        let secure = if self.secure { "; Secure" } else { "" };
-        format!("{name}={value}; Path=/; Max-Age={max_age_s}; HttpOnly; SameSite=Lax{secure}")
+    /// One of the origin's own cookies, `__Host-` over https as its
+    /// sessions are (`auth::set_cookie`), so no other fragment's page or
+    /// answer can set one in its place.
+    fn cookie(&self, base: &str, value: &str, max_age_s: i64) -> String {
+        crate::auth::set_cookie(base, value, "/", max_age_s, self.secure)
     }
 }
 
@@ -143,6 +154,14 @@ fn content_file(resp: Response) -> CellResult<Response> {
     Ok(resp.with_headers(h))
 }
 
+/// The app's own answer, marked (`APP_ANSWER`). Cloned: a facet's answer
+/// has immutable headers.
+fn app_owned(resp: Response) -> CellResult<Response> {
+    let h = resp.headers().clone();
+    h.set(APP_ANSWER, "1")?;
+    Ok(resp.with_headers(h))
+}
+
 fn with_cookies(mut resp: Response, cookies: &[String]) -> CellResult<Response> {
     for c in cookies {
         resp.headers_mut().append("set-cookie", c)?;
@@ -178,7 +197,7 @@ impl FragmentCell {
         let origin = Origin { secure: caller.url.scheme() == "https" };
         let cookies = req.headers().get("cookie")?.unwrap_or_default();
         let via_query = url.query_pairs().any(|(k, v)| k == "view" && eq_ct(&v, &facts.view_token));
-        let via_cookie = site::cookie(&cookies, VIEW_COOKIE).is_some_and(|v| eq_ct(v, &facts.view_token));
+        let via_cookie = site::origin_cookie(&cookies, VIEW_COOKIE, origin.secure).is_some_and(|v| eq_ct(v, &facts.view_token));
         let link = via_query || via_cookie;
         let mut set = vec![];
         if via_query {
@@ -194,7 +213,7 @@ impl FragmentCell {
             }
         }
         let path: String = rest.split('/').map(decode_segment).collect::<Vec<_>>().join("/");
-        let anon = site::cookie(&cookies, ANON_COOKIE).filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())).map(anon_principal);
+        let anon = site::origin_cookie(&cookies, ANON_COOKIE, origin.secure).filter(|v| v.len() == 64 && v.bytes().all(|b| b.is_ascii_hexdigit())).map(anon_principal);
         // who a socket connected as is asked again later (live.rs)
         let credential = if path == "__live" { caller.unresolved.clone() } else { None };
         // what a socket's accept waited on, for its client (`Server-Timing`)
@@ -207,6 +226,9 @@ impl FragmentCell {
             caller
         };
         laps.lap("identity");
+        if path == "__live" && self.cfg.test_hooks {
+            self.held_live().await?;
+        }
         let resp = if let Some(op) = path.strip_prefix("__op/") {
             if req.method() != Method::Post {
                 return Err(CellError::invalid("call an operation with POST"));
@@ -226,7 +248,7 @@ impl FragmentCell {
                     anon_principal(&fresh)
                 }
             };
-            let result = self.call_op(caller, &facts, &principal, link, op, body).await?;
+            let result = self.call_op(caller, &facts, &principal, link, op, body, false).await?;
             json_response(&result)?
         } else if path == "__search" {
             // its own index, asked from its page as the asker, who pays for
@@ -358,11 +380,12 @@ impl FragmentCell {
             // router took only this fragment's own, lib.rs `own_page_socket`);
             // the CLI's and a computer's sign, and read a refusal's status
             let page = req.headers().get("origin")?.is_some() && !matches!(credential, Some(Credential::Key(_)));
+            // the share link it came by as it holds now, in the step that
+            // accepts the socket: one rotated while who it is was asked
+            // (the await above) opens nothing by it
+            let link = link && self.facts()?.view_token == facts.view_token;
             match self.live(&req, caller, credential, &principal, link) {
                 Ok(resp) => {
-                    // a page following this fragment may soon post to a computer's
-                    // channel (an agent's own socket wakes no computer it runs on)
-                    self.prewake(&principal);
                     laps.lap("accept");
                     laps.stamp(resp)?
                 }
@@ -467,7 +490,7 @@ impl FragmentCell {
         // the share link's token is the platform's, never the app's to read
         let query = url.query().and_then(site::query_without_view).map(|q| format!("?{q}")).unwrap_or_default();
         let target = format!("{}{path}{query}", self.cfg.canonical(&caller.url, &facts.name));
-        facet.fetch(Request::new_with_init(&target, &init)?).await
+        facet.fetch(Request::new_with_init(&target, &init)?).await.and_then(app_owned)
     }
 
     /// The change feed for `fragment sync --watch`: a frame per external
@@ -477,7 +500,7 @@ impl FragmentCell {
             return Err(CellError::invalid("__watch is a WebSocket; send Upgrade: websocket"));
         }
         let standing = self.standing(caller, link)?;
-        decide(facts.visibility, standing, Purpose::Read, Role::Viewer)?;
+        decide(facts.visibility, standing, Action::Read(Role::Viewer))?;
         let pair = WebSocketPair::new()?;
         let who = match caller.principal() {
             Some(p) if as_themselves(standing) => format!("p:{p}"),
@@ -536,7 +559,7 @@ impl FragmentCell {
             }
             "__files" => {
                 if !req.headers().get("accept")?.is_some_and(|a| a.contains("application/json")) {
-                    return Ok(Response::ok(files_page(name, &self.title_now(name)?))?.with_headers(headers("text/html; charset=utf-8", "no-store")?));
+                    return Ok(Response::ok(files_page(name, &self.title()?.unwrap_or_else(|| name.to_string())))?.with_headers(headers("text/html; charset=utf-8", "no-store")?));
                 }
                 // a path on both is the one `__file` reads (`content_pins`),
                 // with its version (`commit`: `__file?path=&v=`, FIN-340)
@@ -561,7 +584,7 @@ impl FragmentCell {
                         None => json!({ "path": path, "size": size }),
                     })
                     .collect();
-                let mut answer = json!({ "type": "files", "count": files.len(), "files": files, "title": self.title_now(name)? });
+                let mut answer = json!({ "type": "files", "count": files.len(), "files": files, "title": self.title()?.unwrap_or_else(|| name.to_string()) });
                 // the files view's layer (FIN-372): its search, and what its manifest says
                 if self.search_indexed()? {
                     answer["searchable"] = json!(true);
@@ -628,28 +651,38 @@ impl FragmentCell {
         // a fragment whose page is the files view (its manifest's
         // `files.page`, FIN-372), with its Open Graph tags as a page's
         if path.is_empty() && self.files_live()?.is_some_and(|f| f.page) {
-            let mut page = files_page(name, &self.title_now(name)?);
-            if let Some(meta) = self.meta(MetaKey::MetaLive)? {
-                let meta: fragment_core::manifest::Meta = crate::json_text(&meta).map_err(|e| CellError::host(format!("the stored meta does not decode: {e}")))?;
+            let mut page = files_page(name, &self.title()?.unwrap_or_else(|| name.to_string()));
+            if let Some(meta) = self.og()? {
                 page = site::inject_og(&page, name, &meta, &format!("{}__preview.svg", self.cfg.canonical(&caller.url, name)));
             }
             let h = headers("text/html; charset=utf-8", "no-store")?;
             return Ok(if head { Response::empty()?.with_headers(h) } else { Response::from_html(page)?.with_headers(h) });
         }
         // a blessed template's fragment: its site is the platform release's (decision 40)
-        if let Some(installed) = self.meta(MetaKey::Blessed)? {
+        let blessed_site = self.meta(MetaKey::Blessed)?;
+        if let Some(installed) = &blessed_site {
             let (t, release) = installed.split_once('@').unwrap_or((installed.as_str(), ""));
             for candidate in site::site_candidates(path) {
                 if let Some(file) = blessed::site_file(t, &candidate) {
-                    return self.blessed_page(req, caller, facts, file, release, public).await;
+                    return self.blessed_page(req, caller, facts, file, release, public).await.and_then(app_owned);
                 }
             }
         }
+        // and only the release's: none of its own files is a page of its
+        // site (a path the release does not ship goes on as none was found,
+        // to its code's routes, else a 404). Its code's name says its pages
+        // are the platform's (shell.js, alerts-sw.js), and its repo holds
+        // only its face and data, read at `__file` (inert): a page of its
+        // own here would run as whoever opened it, written by any of its
+        // editors or anyone with a write token. None, not inert, so a path
+        // of the origin answers no bytes that the release did not ship.
         let mut found = None;
-        for candidate in site::site_candidates(path) {
-            if let Some(row) = self.tree_row("live", &candidate)? {
-                found = Some(row);
-                break;
+        if blessed_site.is_none() {
+            for candidate in site::site_candidates(path) {
+                if let Some(row) = self.tree_row("live", &candidate)? {
+                    found = Some(row);
+                    break;
+                }
             }
         }
         let Some(row) = found else {
@@ -680,25 +713,23 @@ impl FragmentCell {
         let pointer = if crate::blobs::maybe_pointer(row.size) { self.pointer("live", &row.path)? } else { None };
         // Only a page gets Open Graph tags, so only a page reads `meta`.
         let page = pointer.is_none() && mime.starts_with("text/html") && row.size <= OG_MAX_BYTES;
-        let stored = if page { self.meta(MetaKey::MetaLive)? } else { None };
-        let og: Option<fragment_core::manifest::Meta> = match stored {
-            Some(text) => Some(crate::json_text(&text).map_err(|e| CellError::host(format!("the stored meta does not decode: {e}")))?),
-            None => None,
-        };
+        let og = if page { self.og()? } else { None };
         // Revalidation is answered here, before code.storage is asked for
         // anything: the tree row already names the bytes.
-        let etag = match og {
-            Some(_) => site::page_etag(&row.last_commit, live),
+        let etag = match &og {
+            Some(meta) => site::page_etag(&row.last_commit, live, &site::og_tag(meta.title.as_deref())),
             None => site::file_etag(&row.last_commit),
         };
+        // the fragment's own file, its 304 too: a 304's headers join the
+        // cached answer's, so it names the framing the answer did
         if let Some(resp) = not_modified(req, &etag, cache)? {
-            return Ok(resp);
+            return app_owned(resp);
         }
         let with_etag = |mut resp: Response| -> CellResult<Response> {
             resp.headers_mut().set("content-type", mime)?;
             resp.headers_mut().set("cache-control", cache)?;
             resp.headers_mut().set("etag", &etag)?;
-            Ok(resp)
+            app_owned(resp)
         };
         if head {
             let size = pointer.map_or(row.size, |(_, size)| size);
@@ -745,13 +776,10 @@ impl FragmentCell {
         // the release's own files: kept for good by the platform's hash alone
         let cache = site::cache_control(site::hashed(path), public);
         let page = mime.starts_with("text/html");
-        let og: Option<fragment_core::manifest::Meta> = match page.then(|| self.meta(MetaKey::MetaLive)).transpose()?.flatten() {
-            Some(text) => Some(crate::json_text(&text).map_err(|e| CellError::host(format!("the stored meta does not decode: {e}")))?),
-            None => None,
-        };
+        let og = if page { self.og()? } else { None };
         let live = facts.pin_live.as_deref().unwrap_or("");
-        let etag = match og {
-            Some(_) => format!("\"b-{release}-{}\"", &live[..live.len().min(12)]),
+        let etag = match &og {
+            Some(meta) => format!("\"b-{release}-{}-{}\"", &live[..live.len().min(12)], site::og_tag(meta.title.as_deref())),
             None => format!("\"b-{release}\""),
         };
         if let Some(resp) = not_modified(req, &etag, cache)? {
@@ -846,14 +874,17 @@ impl FragmentCell {
             .transpose()
     }
 
-    /// Its title now: as its manifest at main names it (a rename lands
-    /// there first), else as live's does, else its name.
-    fn title_now(&self, name: &str) -> CellResult<String> {
-        let [main, live] = self.metas([MetaKey::ManifestMain, MetaKey::MetaLive])?;
-        let at = |text: Option<String>, meta: fn(&Value) -> &Value| -> Option<String> {
-            let v: Value = crate::json_text(&text?).ok()?;
-            meta(&v)["title"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string)
+    /// The Open Graph tags its pages carry (`site::inject_og`), when its
+    /// live manifest has a `meta` or its face a title: that `meta`, titled
+    /// as its face is (a rename moves no commit: `site::og_tag` names it in
+    /// a page's tag).
+    fn og(&self) -> CellResult<Option<fragment_core::manifest::Meta>> {
+        let stored = self.meta(MetaKey::MetaLive)?;
+        let mut meta: fragment_core::manifest::Meta = match &stored {
+            Some(text) => crate::json_text(text).map_err(|e| CellError::host(format!("the stored meta does not decode: {e}")))?,
+            None => Default::default(),
         };
-        Ok(at(main, |v| &v["meta"]).or_else(|| at(live, |v| v)).unwrap_or_else(|| name.to_string()))
+        meta.title = self.title()?;
+        Ok((stored.is_some() || meta.title.is_some()).then_some(meta))
     }
 }

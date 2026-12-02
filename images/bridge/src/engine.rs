@@ -31,10 +31,10 @@
 //!   next turn in that chat is told what was cut (P5): its note is built
 //!   from the chat's journal alone, before its claim (note.rs), so it is
 //!   said once, and the same in any life.
-//! - A turn another life claimed (409) ran after this life's `/data` was
-//!   saved, so its runtime remembers none of it: the agent's next turn in
-//!   that chat is told what those turns were (`TurnStart::forgotten`,
-//!   note.rs "forgotten"), once in this life.
+//! - Whether a runtime remembers a chat is its memory's to say, not this
+//!   state's: the driver compares the marker beside it with the journal's
+//!   newest turn of the agent's there (crate::seen), and a turn whose
+//!   runtime is behind is told the chat (note.rs `recap`).
 //! - A turn is claimed only while the runtime can take it (`Connected`),
 //!   so a turn waits, unclaimed, for a runtime that is still starting.
 //! - Every turn gets both records: a turn refused, or stopped while it
@@ -170,10 +170,17 @@ pub const CONTINUE_NOTICE: &str = "Picking up where it left off after a restart"
 /// computer's bridge does not run (its image carries none by that name).
 pub fn refused_runtime(runtime: &str) -> String {
     if crate::runtime::valid_name(runtime) {
-        format!("this computer doesn't run {runtime} agents")
+        format!("{REFUSED_RUNTIME}{runtime} agents")
     } else {
-        "this computer doesn't run this agent's runtime".to_string()
+        format!("{REFUSED_RUNTIME}this agent's runtime")
     }
+}
+const REFUSED_RUNTIME: &str = "this computer doesn't run ";
+
+/// Whether a turn's end's error is a refusal: the turn never reached a
+/// runtime (note.rs passes over it).
+pub fn refusal(error: &str) -> bool {
+    matches!(error, REFUSED_QUEUED | REFUSED_BUSY) || error.starts_with(REFUSED_RUNTIME) || error == refused_deep() || error == refused_budget()
 }
 
 /// Why an agent's hand-off is refused a turn: the chat's agents started as
@@ -187,7 +194,7 @@ pub fn refused_budget() -> String {
     )
 }
 
-/// What the bridge keeps across restarts (`/data/bridge/state.json`): a
+/// What the bridge keeps across restarts (`/data/bridge`, store.rs): a
 /// cache of where to read from and what it has in hand, never the
 /// authority on which turns have run (the journal is).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -355,6 +362,10 @@ pub struct Prompt {
     pub computer: Vec<String>,
     pub expires_at: u64,
     pub closed: bool,
+    /// Until when it holds the computer (0, never): an option for the
+    /// computer is this life's alone (`COMPUTER_CARD_HOLD_MS`). Never kept.
+    #[serde(skip)]
+    pub holds_until: u64,
     /// Its owner's answer, held from the runtime until its closure is on
     /// `work` (`Effect::Fence`). A restart ends its turn, so never kept.
     #[serde(skip)]
@@ -396,6 +407,21 @@ pub struct Turn {
     pub cause: Cause,
     pub asker: String,
     pub asker_name: String,
+    /// App code wrote what started it (`Ask::Code`): its asker is no one,
+    /// whoever its principal names. A state from before holds none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_code: bool,
+    /// The proof of whose ask it is, as its cause's record carried it
+    /// (`Record::mandate`), told to its agent's fragment as its claim is
+    /// answered (`Told`). A state from before holds none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mandate: Option<String>,
+    /// Started by another agent of this computer's words in its chat (a
+    /// hand-off): no ask of that agent's own, but the ask of the turn they
+    /// were said in, carried on as that turn was told it ("" no one's, as
+    /// when that turn is not known). A state from before holds none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handed_ask: Option<String>,
     pub text: String,
     pub attachments: Vec<AttachmentRef>,
     /// Where its attachments' blobs are, when not its chat's: an answer's
@@ -441,6 +467,14 @@ pub struct Turn {
     /// turn not queued, and a turn's end clears this.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub asking: bool,
+    /// Its question was answered by a voice memo alone (`Command::Tell`'s
+    /// `voice`), which its runtime hears or not: one it hears nothing in
+    /// leaves its question open, and says nothing (Hermes' clarify keeps
+    /// waiting). So it is `asking` still until the turn goes on (its next
+    /// event: a draft, a reply, a step, a card, a question, its end), and
+    /// its asker's next message meanwhile answers it again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hearing: bool,
     /// Its text is a command of the runtime's menu, said to it as it is
     /// (`TurnStart::command`). A state from before commands holds none.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -467,6 +501,20 @@ pub struct Turn {
     /// lands as that life's own (`posted`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub continue_after: bool,
+    /// Said in a room of the agent's door (docs/chat-records.md, "A message
+    /// heard in a room"): the room's id, its runtime's conversation there
+    /// (`TurnStart::room`), and what it is told of it (`place`). A state
+    /// from before rooms holds none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+    /// What was said in its room just before its message (note.rs,
+    /// `said_before`), told after `place`: in memory alone, as each is up
+    /// to `PLACE_NOTE_MAX_BYTES` and a state holds `TURNS_OPEN_MAX` turns. A
+    /// turn queued across a restart runs told its room and asker, not this.
+    #[serde(skip)]
+    pub before: Option<String>,
     #[serde(skip)]
     pub open: Option<OpenReply>,
 }
@@ -476,6 +524,9 @@ pub struct Turn {
 enum Ask<'a> {
     /// A message (a person's, or an agent's hand-off).
     Message,
+    /// A message app code wrote (`Record::by_code`): heard as one, asked by
+    /// no one, and so said on its turn's start (`turn.start`'s `code`).
+    Code,
     /// A routine (its agent's cron), asked as its owner.
     Routine,
     /// A command of the runtime's menu, its text said as it is.
@@ -486,6 +537,14 @@ enum Ask<'a> {
 }
 
 impl Turn {
+    /// A hand-off's: whose ask its words were on, as its start names it
+    /// (`records::carrying`): the asker the mandate its place gave says, else
+    /// the one this computer saw it said in; none for any other turn.
+    fn carried(&self) -> Option<&str> {
+        let ask = self.handed_ask.as_deref()?;
+        Some(self.mandate.as_deref().and_then(records::mandate_asker).unwrap_or(ask))
+    }
+
     /// This life's claim was answered, and the runtime has it.
     fn active(&self) -> bool {
         matches!(self.phase, Phase::Running | Phase::Waiting)
@@ -502,6 +561,11 @@ pub struct ChatView {
     pub people: Vec<String>,
     /// What to call its writers, by identity.
     pub names: BTreeMap<String, String>,
+    /// The door this chat is of the agent reading it, as the agent's own row
+    /// of its members says (`door`: a connector bound as the agent's door,
+    /// while open: docs/api.md, "An agent's doors"): `telegram`, …. None for
+    /// any other chat, and from a platform before the row said it.
+    pub door: Option<String>,
 }
 
 impl ChatView {
@@ -515,6 +579,11 @@ impl ChatView {
 pub enum Input {
     /// The computer's agents, as `GET /api/computer` lists them now.
     Agents(Vec<Agent>),
+    /// Its disk, as a view of `GET /api/computer` says it (none: not read
+    /// yet): the read's time, its room, and whether it is told filling. A
+    /// read older than the newest it was told changes nothing: a view read
+    /// before another may answer after it (Codex on #1425).
+    Disk(Option<crate::api::Disk>),
     /// A record of a followed channel, read as `agent`, with the chat's view
     /// (a `chat` record's admission needs it; a `tasks` record's does not).
     /// A record from before `since` (ms; when the agent joined the chat) is
@@ -524,7 +593,7 @@ pub enum Input {
     /// held, with the chat's journal read for it (`work` back to the card's
     /// turn, `chat` back to the card, the turn's cause), or why it could
     /// not be, finally (`Engine::card_record`).
-    CardRecord { agent: String, fragment: String, record: Record, view: Option<ChatView>, since: i64, history: Result<crate::history::Journal, crate::history::Unavailable> },
+    CardRecord { agent: String, fragment: String, record: Record, view: Option<ChatView>, since: i64, history: Box<Result<crate::history::Journal, crate::history::Unavailable>> },
     /// What a runtime said, by its name (`with_runtime`).
     Runtime { runtime: String, event: Event },
     /// The platform's answer to a live answer's closure (`Effect::Fence`).
@@ -542,6 +611,9 @@ pub enum Input {
     Posted { turn: String, id: String, kept: bool },
     /// Time passed: expiries, quiet turns, and claims to try again.
     Tick,
+    /// A slice of the computer's counters from `from` (ms) to now, over a
+    /// floor or not; none under the platform's hold (load.rs).
+    Slice { from: u64, over: Option<bool> },
     /// The agent is no longer in the fragment (403 or 404 there).
     Gone { agent: String, fragment: String },
     /// The agents whose SimpleX link is bound now (simplex/run.rs), each
@@ -549,10 +621,30 @@ pub enum Input {
     /// its owner's phone (`mirror`). Their relayed records are honored with
     /// or without it.
     Relaying(BTreeMap<String, Option<String>>),
+    /// The computer's agents not ready yet for the runtime their
+    /// `agent.json` names now (ready.rs, `unready`): theirs, their turns
+    /// wait, none claimed, until they are ready.
+    Unready(BTreeSet<String>),
     /// An open card's option answered on the agent's computer (its `/answer`
     /// page: screen.rs), never in a record: `reply` names the request the
     /// answer goes back to (`Effect::ComputerAnswered`).
     ComputerAnswer { agent: String, turn: String, prompt: String, option: String, words: String, reply: u64 },
+}
+
+/// A turn as its agent's fragment is told it runs (docs/api.md, "Who
+/// asked: mandates"): where, whose ask (its owner's for its own words, a
+/// routine, or another agent of this computer's answer; `None` for app
+/// code's words, no one's), and its proof. The agent's calls for its owner
+/// then carry whose ask they are.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Told {
+    pub place: String,
+    pub asker: Option<String>,
+    pub mandate: Option<String>,
+    /// Someone else's ask heard with no proof (a record heard live: the
+    /// platform gives a mandate only beside a record read over its API):
+    /// its record, which the driver reads once for it before telling.
+    pub unproven: Option<Cause>,
 }
 
 /// What the engine asks the driver to do, in order.
@@ -563,8 +655,9 @@ pub enum Effect {
     Post { agent: String, fragment: String, channel: &'static str, id: String, body: Value, files: Vec<LocalFile> },
     /// A turn's claim: its `turn.start` on `work` as this life, posted in
     /// its fragment's order unless the computer is held, and answered back
-    /// as `Input::Claimed`. The runtime hears of the turn only after.
-    Claim { agent: String, fragment: String, turn: String, id: String, body: Value },
+    /// as `Input::Claimed`; told, before that answer, to its agent's
+    /// fragment (`told`). The runtime hears of the turn only after.
+    Claim { agent: String, fragment: String, turn: String, id: String, body: Value, told: Told },
     /// A live card answer's closure on `work`, posted in its fragment's
     /// order and answered back as `Input::Fenced`: the runtime has the
     /// answer only once the journal holds it, so a life rolled back to
@@ -643,19 +736,29 @@ pub struct Engine {
     /// prompt (`Effect::Fence`): one not answered is posted again at a tick.
     fencing: BTreeSet<(String, String)>,
     agents: Vec<Agent>,
+    /// Its disk as the newest read it was told says it (`Input::Disk`),
+    /// and the read each agent was last told of: an agent is told at its
+    /// next turn after each read that finds it filling, once (docs/bridge.md,
+    /// "An agent is told to make room"). Never saved: a new life tells each
+    /// again.
+    disk: Option<crate::api::Disk>,
+    disk_told: BTreeMap<String, i64>,
     views: HashMap<String, ChatView>,
     keepalive: bool,
+    /// Its agents' work held the computer at the last step: a turn queued
+    /// or running, or a runtime's own work.
+    busy: bool,
+    /// Work left running (docs/bridge.md): the last `LOAD_SLICES` slices
+    /// (start, `Input::Slice`'s `over`); when this life's agents' work last
+    /// stopped holding the computer; whether it holds it now. Never saved:
+    /// a wake's own start never holds a computer woken for a look.
+    slices: VecDeque<(u64, Option<bool>)>,
+    left_from: Option<u64>,
+    left: bool,
     /// Turns that ran here and ended lately, oldest first (at most
     /// `ENDED_HOPS_MAX`, each for `ENDED_HOPS_MS`): a reply of one read after
     /// it was let go is one hop past it (`hop_of`). Never written to `/data`.
     ended: VecDeque<EndedTurn>,
-    /// Per agent and chat, its turns there another life ran since this
-    /// life's `/data` was saved (each claim answered 409), the newest at
-    /// most `NOTE_FORGOTTEN_MAX`, and how many more: its runtime remembers
-    /// none of them, so its next turn there is told (`TurnStart::forgotten`)
-    /// and the entry goes. Never written to `/data`: a life that restores
-    /// the same old `/data` reads them again, and is told again.
-    forgotten: BTreeMap<(String, String), (VecDeque<String>, u32)>,
     /// Cut turns another life ran (claims answered 409) that may be
     /// continued once their lost end is this life's, which the journal
     /// decides then (`Effect::ReadCut`). Never written to `/data`: a life
@@ -680,6 +783,15 @@ pub struct Engine {
     /// Never written to `/data`: the bridge reads it from each link's file
     /// as it starts.
     relaying: BTreeMap<String, Option<String>>,
+    /// The agents not ready for their runtime yet (`Input::Unready`): no turn
+    /// of theirs is claimed. Never written to `/data`: the driver says it
+    /// with each read of the computer.
+    unready: BTreeSet<String>,
+    /// Turns claimed as this life's while their agent was not ready (its
+    /// claim was in flight as it became so), each with its claim's seq:
+    /// handed once it is (`Input::Unready`). Never written to `/data`: a
+    /// life that ends meanwhile leaves them cut, as any claimed turn.
+    parked: BTreeMap<String, Option<u64>>,
     /// Per agent and chat, its turn there the runtime's notices belong to
     /// (the one running, else the last this life handed there) and how many
     /// it posted, the one used last at the back (at most
@@ -733,6 +845,9 @@ struct EndedTurn {
     fragment: String,
     hop: u32,
     at: u64,
+    /// Whose ask it was, as it was told (`Told::asker`): a hand-off read
+    /// after it is let go carries it on.
+    asked: Option<String>,
 }
 
 pub fn cursor_key(agent: &str, fragment: &str, channel: &str) -> String {
@@ -769,15 +884,22 @@ impl Engine {
             claiming: BTreeSet::new(),
             fencing: BTreeSet::new(),
             agents: Vec::new(),
+            disk: None,
+            disk_told: BTreeMap::new(),
             views: HashMap::new(),
             keepalive: false,
+            busy: false,
+            slices: VecDeque::new(),
+            left_from: None,
+            left: false,
             ended: VecDeque::new(),
-            forgotten: BTreeMap::new(),
             unread_cuts: BTreeSet::new(),
             reading_cuts: BTreeMap::new(),
             closed_late: BTreeSet::new(),
             published: BTreeSet::new(),
             relaying: BTreeMap::new(),
+            unready: BTreeSet::new(),
+            parked: BTreeMap::new(),
             noticed: VecDeque::new(),
             helpers_said: BTreeMap::new(),
             helpers_n: 0,
@@ -876,6 +998,9 @@ impl Engine {
             self.end(id, Outcome::Error(LOST.into()), Closed::Expired);
         }
         assert!(self.state.turns.values().all(|t| matches!(t.phase, Phase::Queued | Phase::Ended)), "a recovered life holds only queued and ended turns");
+        // an earlier life's turns, ended here, are no work of this life's
+        self.busy = false;
+        self.left_from = None;
         self.pump_all();
         self.finish()
     }
@@ -884,9 +1009,15 @@ impl Engine {
     pub fn step(&mut self, input: Input, now: u64) -> Step {
         self.begin(now);
         match input {
-            Input::Agents(agents) => self.set_agents(agents),
+            Input::Agents(agents) => {
+                // what each agent was told of its disk, for agents still here
+                self.disk_told.retain(|told, _| agents.iter().any(|a| a.fragment == *told));
+                self.set_agents(agents)
+            }
+            Input::Disk(Some(read)) if self.disk.is_none_or(|newest| read.at >= newest.at) => self.disk = Some(read),
+            Input::Disk(_) => {}
             Input::Record { agent, fragment, record, view, since } => self.record(&agent, &fragment, record, view, since),
-            Input::CardRecord { agent, fragment, record, view, since, history } => self.card_record(&agent, &fragment, record, view, since, history),
+            Input::CardRecord { agent, fragment, record, view, since, history } => self.card_record(&agent, &fragment, record, view, since, *history),
             Input::Runtime { runtime, event } => self.runtime(&runtime, event),
             Input::Claimed { turn, answer } => self.claimed(&turn, answer),
             Input::CutRead { turn, waited } => self.cut_read(&turn, waited),
@@ -895,10 +1026,17 @@ impl Engine {
             Input::Tick => self.tick(),
             Input::Gone { agent, fragment } => self.gone(&agent, &fragment),
             Input::ComputerAnswer { agent, turn, prompt, option, words, reply } => self.computer_answer(&agent, &turn, &prompt, &option, words, reply),
+            Input::Slice { from, over } => {
+                if self.slices.len() == limits::LOAD_SLICES {
+                    self.slices.pop_front();
+                }
+                self.slices.push_back((from, over));
+            }
             Input::Relaying(agents) => {
                 assert!(agents.len() <= limits::AGENTS_MAX, "the bridge runs at most so many agents");
                 self.relaying = agents;
             }
+            Input::Unready(agents) => self.set_unready(agents),
         }
         self.finish()
     }
@@ -913,9 +1051,28 @@ impl Engine {
     fn finish(&mut self) -> Step {
         let working = self.runtimes.values().any(|r| r.working);
         let busy = working || self.state.turns.values().any(|t| t.phase == Phase::Queued || (t.phase == Phase::Running && !t.asking));
-        if busy != self.keepalive {
-            self.keepalive = busy;
-            self.out.push(Effect::Keepalive(busy));
+        // a card only this life can take holds it too; it waits on a
+        // person, so work left running counts from its start
+        let card = self.state.turns.values().any(|t| t.active() && t.prompts.iter().any(|p| !p.closed && self.now < p.holds_until));
+        if self.busy && !busy {
+            self.left_from = Some(self.now);
+        }
+        self.busy = busy;
+        // only slices wholly after the agents' work count, and a save's
+        // (none) keep a hold as it was
+        let window = limits::LOAD_SLICES as u64 * limits::LOAD_SLICE_MS;
+        let fresh = |start: u64| start + window + limits::LOAD_SLICE_MS > self.now;
+        let working = |from: u64| self.slices.iter().any(|&(start, over)| over == Some(true) && start >= from && fresh(start));
+        let saving = self.slices.back().is_some_and(|&(start, over)| over.is_none() && start + 2 * limits::LOAD_SLICE_MS > self.now);
+        let left = !busy && self.left_from.is_some_and(|from| self.now < from + limits::LEFT_RUNNING_HOLD_MS && (working(from) || (saving && self.left)));
+        if left != self.left {
+            self.left = left;
+            crate::ev!("keepalive.left", { "hold": left, "from": self.left_from });
+        }
+        let hold = busy || card || left;
+        if hold != self.keepalive {
+            self.keepalive = hold;
+            self.out.push(Effect::Keepalive(hold));
         }
         assert!(self.state.turns.len() <= limits::TURNS_OPEN_MAX, "admission bounds the open turns");
         // the format it holds: 3 only while a turn holds a return
@@ -1052,27 +1209,27 @@ impl Engine {
             return;
         }
         match record.channel.as_str() {
-            // its owner's words through one of its doors (docs/chat-records.md,
-            // "A relayed message") are their message, as theirs, whichever
-            // door and whoever carried them: the platform takes such a record
-            // only through a door its owner opened, so no door need be linked
-            // on this computer. Another agent of the chat carrying them is a
-            // hand-off from that agent at most, never its owner.
-            records::CHAT if self.relayed_for(&agent, fragment, &record) => {
-                let via = records::relayed(&record.body).map(|r| r.via).unwrap_or_default();
-                crate::ev!("relayed", { "agent": agent.fragment, "fragment": fragment, "seq": record.seq, "via": via });
-                let as_owner = Record { principal: agent.owner.clone(), ..record };
-                self.said(&agent, fragment, &as_owner);
+            records::CHAT => {
+                // what the platform wrote for someone (a schedule's fire,
+                // for its maker) is their words, as theirs: its turn is
+                // their ask, and they answer and stop it (FIN-720)
+                let record = match record.written_for().filter(|a| *a != agent.identity).map(str::to_string) {
+                    Some(principal) => Record { principal, ..record },
+                    None => record,
+                };
+                // the agent's own words are not for it
+                if let Some(record) = self.whose(&agent, fragment, record).filter(|r| r.principal != agent.identity) {
+                    self.said(&agent, fragment, &record);
+                }
             }
-            // the agent's own words are not for it
-            records::CHAT if record.principal != agent.identity => self.said(&agent, fragment, &record),
             records::TASKS if fragment == agent.fragment => {
                 // Only the agent's own fragment (its cron, the platform's
                 // `joined`: by the fragment's key, whose npub is the agent's
                 // identity) and its owner ask it anything here. Another
                 // agent, though it acts for the owner and may post here,
                 // starts no routine: it would start a turn no hop counts.
-                if record.principal != agent.owner && record.principal != agent.identity {
+                // Nor does app code, whoever it names: it speaks for no one.
+                if record.by_code() || (record.principal != agent.owner && record.principal != agent.identity) {
                     crate::ev!("task.ignored", { "agent": agent.fragment, "seq": record.seq, "principal": record.principal, "why": "only the agent's owner, or its own fragment, asks it on tasks" });
                     return;
                 }
@@ -1109,7 +1266,7 @@ impl Engine {
         let names = self.views.get(fragment).map(|v| v.names.clone()).unwrap_or_default();
         let name = |p: &str| names.get(p).cloned().unwrap_or_else(|| "someone".into());
         let resolved = history.and_then(|j| crate::cards::resolve(&a, &record, &j.work, &j.chat, j.cause.as_ref(), name, self.now));
-        let (seq, at, asker) = (record.seq, record.at, record.principal.clone());
+        let (seq, at, asker, mandate) = (record.seq, record.at, record.principal.clone(), record.mandate.clone());
         self.record(agent, fragment, record, view, since);
         match resolved {
             Ok(None) => {}
@@ -1127,8 +1284,10 @@ impl Engine {
                 // a question another turn asks meanwhile
                 let cause = Cause { fragment: fragment.to_string(), channel: records::CHAT.to_string(), seq };
                 let id = records::turn_id(agent, fragment, records::CHAT, seq);
-                let m = Message { text: fresh.text, to: vec![a.identity.clone()], attachments: Vec::new(), turn: None, hop: 0, reply_to: None, return_to: None, attachments_in: None };
-                self.admit(&a, fragment, cause, at, &asker, name(&asker), &m, 0, Ask::Message);
+                // in its card's room (`Fresh::room`): that room's conversation
+                let room = fresh.room.map(|id| records::Room { id, name: String::new(), context: Vec::new() });
+                let m = Message { text: fresh.text, to: vec![a.identity.clone()], room, ..Message::default() };
+                self.admit(&a, fragment, cause, at, (&asker, mandate), name(&asker), &m, 0, Ask::Message);
                 if let Some(t) = self.state.turns.get_mut(&id).filter(|t| t.phase == Phase::Queued) {
                     t.note = Some(fresh.note);
                     t.late = Some(fresh.late);
@@ -1152,33 +1311,155 @@ impl Engine {
     }
 
     /// Whether `record` relays `agent`'s owner through `agent`'s own door,
-    /// carried by the agent itself or by a key that is none of the chat's
-    /// members (a hosted connector publishes as its own fragment's key), as
-    /// the chat's page reads it.
+    /// carried by that door (docs/api.md, "An agent's doors"):
+    ///
+    /// - **the agent itself**: its SimpleX door's, which the platform took
+    ///   only signed by the door key its owner's ticket registered;
+    /// - **a hosted door**: a key none of the chat's members (a connector
+    ///   publishes as its own fragment), in a chat whose members mark the
+    ///   agent's row as that door (`ChatView::door`), whose `via` it is.
+    ///
+    /// Any other key that is none of the chat's members (the chat's own,
+    /// firing a record one of its editors scheduled, which the platform
+    /// took until it refused relaying schedules; or one no one holds)
+    /// speaks for no one: the record is its carrier's, without the mark,
+    /// and is logged as such.
     fn relayed_for(&self, agent: &Agent, fragment: &str, record: &Record) -> bool {
-        let member = |v: &ChatView| v.agents.contains(&record.principal) || v.people.contains(&record.principal);
-        let carrier = record.principal == agent.identity || self.views.get(fragment).is_some_and(|v| !member(v));
-        carrier && records::relayed(&record.body).is_some_and(|r| r.for_ == agent.owner && r.agent == agent.fragment)
+        let Some(r) = records::relayed(&record.body).filter(|r| r.for_ == agent.owner && r.agent == agent.fragment) else { return false };
+        if record.principal == agent.identity {
+            return true;
+        }
+        let door = self.door_carried(fragment, record, &r.via);
+        if !door {
+            crate::ev!("relayed.untrusted", { "agent": agent.fragment, "fragment": fragment, "seq": record.seq, "principal": record.principal, "via": r.via, "why": "carried by a key none of the chat's members, in a chat whose members mark no such door on its agent's row: its carrier's, never its owner's" });
+        }
+        door
+    }
+
+    /// Whether `record` was carried by the agent's hosted door `via`: a key
+    /// none of the chat's members (a connector publishes as its own
+    /// fragment), in a chat whose members mark the agent's row as that door
+    /// (`ChatView::door`).
+    fn door_carried(&self, fragment: &str, record: &Record, via: &str) -> bool {
+        let Some(v) = self.views.get(fragment) else { return false };
+        let member = v.agents.contains(&record.principal) || v.people.contains(&record.principal);
+        !member && v.door.as_deref() == Some(via)
+    }
+
+    /// Whether this chat is the agent's door `via`, as its members list
+    /// marks the agent's row (`ChatView::door`).
+    fn door_here(&self, fragment: &str, via: &str) -> bool {
+        self.views.get(fragment).is_some_and(|v| v.door.as_deref() == Some(via))
+    }
+
+    /// Whose words a `chat` record is, as the agent's door says
+    /// (docs/chat-records.md):
+    ///
+    /// - **its owner's**, relayed through one of its doors ("A relayed
+    ///   message"), whichever door: the platform takes such a record only
+    ///   through a door its owner opened, so no door need be linked on this
+    ///   computer. Only a carrier that is that door counts (`relayed_for`);
+    ///   another agent of the chat carrying them is a hand-off from that
+    ///   agent at most, never its owner.
+    /// - **someone outside the platform**, heard in a room of its hosted
+    ///   door ("A message heard in a room"): asked as them
+    ///   (`Heard::asker`), never as the door's key.
+    ///
+    /// Who spoke, and in which room, is honored by one rule: the platform
+    /// stamped the record a door's (`Record::by_door`: what an open hosted
+    /// door's own release publishes, never app code, a schedule or a
+    /// person's post), relaying no one, in a chat that is the agent's door
+    /// `heard.via` names. A relayed message keeps its room only when so
+    /// stamped too. From anyone else, a record is read without them: its
+    /// carrier's own words. One a door wrote naming someone heard, but in
+    /// no room it can read, is none: never run in the chat's own
+    /// conversation, which is its owner's.
+    fn whose(&self, agent: &Agent, fragment: &str, mut record: Record) -> Option<Record> {
+        let relayed = self.relayed_for(agent, fragment, &record);
+        // (the agent's own words are never someone it heard: it carries
+        // its owner's alone, as their door: `relayed_for`)
+        let door = record.by_door() && record.principal != agent.identity;
+        let heard = records::heard(&record.body).filter(|h| door && records::relayed(&record.body).is_none() && self.door_here(fragment, &h.via));
+        if door && record.body.get("heard").is_some() && (heard.is_none() || records::room(&record.body).is_none()) {
+            crate::ev!("heard.dropped", { "agent": agent.fragment, "fragment": fragment, "seq": record.seq, "why": "a door's message naming someone heard, in no room the bridge can read: never its owner's conversation" });
+            return None;
+        }
+        if let Value::Object(o) = &mut record.body {
+            if !(door && (relayed || heard.is_some())) {
+                o.remove("room");
+                o.remove("context");
+            }
+            if heard.is_none() {
+                o.remove("heard");
+            }
+        }
+        if relayed {
+            let via = records::relayed(&record.body).map(|r| r.via).unwrap_or_default();
+            crate::ev!("relayed", { "agent": agent.fragment, "fragment": fragment, "seq": record.seq, "via": via });
+            record.principal = agent.owner.clone();
+        }
+        if let Some(h) = heard {
+            crate::ev!("heard", { "agent": agent.fragment, "fragment": fragment, "seq": record.seq, "via": h.via });
+            record.principal = h.asker();
+            // someone heard is no one on the platform: no mandate is theirs
+            // (FIN-720), whatever came beside the record
+            record.mandate = None;
+        }
+        Some(record)
     }
 
     fn said(&mut self, agent: &Agent, fragment: &str, record: &Record) {
-        match records::said(&record.body) {
+        let said = records::said(&record.body);
+        // App code's words (docs/chat-records.md, "Who wrote a record") are
+        // heard as a message alone, and as no one's: they answer no
+        // question, and stop and command nothing, under whoever's name.
+        let code = record.by_code();
+        if code && !matches!(said, Said::Message(_) | Said::Other) {
+            crate::ev!("said.ignored", { "agent": agent.fragment, "fragment": fragment, "seq": record.seq, "why": "app code wrote it: it answers, stops and commands nothing" });
+            return;
+        }
+        match said {
             Said::Message(m) => {
                 let view = self.views.get(fragment).cloned().unwrap_or_default();
                 let hop = self.addressed(agent, fragment, &view, &record.principal, &m);
-                if hop == Some(0) && self.told(agent, fragment, &record.principal, &view, &m, record.seq) {
+                if hop == Some(0) && !code && self.told(agent, fragment, &record.principal, &view, &m, record.seq) {
                     return;
                 }
                 if let Some(hop) = hop {
-                    let asker_name = view.names.get(&record.principal).cloned().unwrap_or_else(|| "someone".into());
+                    let (asker_name, place) = self.speaker(agent, &view, record, &m);
                     let cause = Cause { fragment: fragment.to_string(), channel: record.channel.clone(), seq: record.seq };
-                    self.admit(agent, fragment, cause, record.at, &record.principal, asker_name, &m, hop, Ask::Message);
+                    let id = records::turn_id(&agent.fragment, &cause.fragment, &cause.channel, cause.seq);
+                    self.admit(agent, fragment, cause, record.at, (&record.principal, record.mandate.clone()), asker_name, &m, hop, if code { Ask::Code } else { Ask::Message });
+                    // said in a room (its room the message's: `admit`): told
+                    // where, once handed, after this
+                    if let (Some((line, before)), Some(t)) = (place, self.state.turns.get_mut(&id)) {
+                        t.place = Some(line);
+                        t.before = before;
+                    }
                 }
             }
             Said::Stop { turn } => self.stop(agent, fragment, &record.principal, turn.as_deref()),
             Said::PromptResponse { prompt, option, text, card } => self.answer(agent, fragment, &record.principal, &prompt, &option, text, card.as_ref(), record.seq),
             Said::Command(c) => self.command(agent, fragment, record, c),
             Said::Other => {}
+        }
+    }
+
+    /// What a message's asker is called (`whose` said whose it is), and,
+    /// said in a room of the agent's door, what its turn is told of it
+    /// (note.rs, `place`). App code's words are no one's, and in no room.
+    fn speaker(&self, agent: &Agent, view: &ChatView, record: &Record, m: &Message) -> (String, Option<(String, Option<String>)>) {
+        if record.by_code() {
+            return (records::CODE_SAYS.to_string(), None);
+        }
+        let name = m.heard.as_ref().map(|h| h.name.clone()).or_else(|| view.names.get(&record.principal).cloned()).unwrap_or_else(|| "someone".into());
+        let via = m.heard.as_ref().map(|h| h.via.clone()).or_else(|| records::relayed(&record.body).map(|r| r.via));
+        match (&m.room, via) {
+            (Some(room), Some(via)) => {
+                let place = crate::note::place(&name, record.principal == agent.owner, &via, room);
+                (crate::note::speaker(&name, &via, room), Some((place, crate::note::said_before(room))))
+            }
+            _ => (name, None),
         }
     }
 
@@ -1210,14 +1491,17 @@ impl Engine {
         let has_args = !c.args.is_empty();
         let running = self.state.turns.values().find(|t| t.agent == agent.fragment && t.fragment == fragment && t.active()).map(|t| t.id.clone());
         match item.how {
-            _ if refused.is_some() => self.admit(agent, fragment, cause, record.at, &record.principal, asker_name, &as_command, 0, Ask::Refused(refused.unwrap_or_default())),
-            How::Stop => self.stop_all(&agent.fragment, fragment),
+            _ if refused.is_some() => self.admit(agent, fragment, cause, record.at, (&record.principal, record.mandate.clone()), asker_name, &as_command, 0, Ask::Refused(refused.unwrap_or_default())),
+            How::Stop => self.stop_all(&agent.fragment, fragment, false),
             How::Restart => {
-                self.stop_all(&agent.fragment, fragment);
-                self.admit(agent, fragment, cause, record.at, &record.principal, asker_name, &as_command, 0, Ask::Command);
+                // a reset is of the chat's own conversation, where a
+                // command runs (in no room): a room's turns, each in its
+                // own conversation, run on
+                self.stop_all(&agent.fragment, fragment, true);
+                self.admit(agent, fragment, cause, record.at, (&record.principal, record.mandate.clone()), asker_name, &as_command, 0, Ask::Command);
             }
-            How::Message if has_args => self.admit(agent, fragment, cause, record.at, &record.principal, asker_name, &as_message, 0, Ask::Message),
-            How::Steer if has_args && running.is_none() => self.admit(agent, fragment, cause, record.at, &record.principal, asker_name, &as_message, 0, Ask::Message),
+            How::Message if has_args => self.admit(agent, fragment, cause, record.at, (&record.principal, record.mandate.clone()), asker_name, &as_message, 0, Ask::Message),
+            How::Steer if has_args && running.is_none() => self.admit(agent, fragment, cause, record.at, (&record.principal, record.mandate.clone()), asker_name, &as_message, 0, Ask::Message),
             How::Steer | How::Aside if has_args => {
                 let id = records::turn_id(&agent.fragment, &cause.fragment, &cause.channel, cause.seq);
                 let turn = running.filter(|_| item.how == How::Steer);
@@ -1227,15 +1511,23 @@ impl Engine {
                 let runtime = self.runtime_of(&agent.fragment);
                 self.out.push(Effect::Runtime { runtime, command: Command::Aside { agent: agent.fragment.clone(), fragment: fragment.to_string(), chat_name: label(fragment).to_string(), simplex, turn, id, by: record.principal.clone(), by_name: asker_name, text } });
             }
-            _ => self.admit(agent, fragment, cause, record.at, &record.principal, asker_name, &as_command, 0, Ask::Command),
+            _ => self.admit(agent, fragment, cause, record.at, (&record.principal, record.mandate.clone()), asker_name, &as_command, 0, Ask::Command),
         }
     }
 
     /// The agent's owner stopped it in this chat (`How::Stop`): its turn
     /// running there is stopped, whoever asked it, and its waiting ones end
     /// stopped, never run.
-    fn stop_all(&mut self, agent: &str, fragment: &str) {
-        let mut mine: Vec<(u64, String, Phase)> = self.state.turns.values().filter(|t| t.agent == agent && t.fragment == fragment && t.phase != Phase::Ended).map(|t| (t.order, t.id.clone(), t.phase)).collect();
+    /// The agent's unfinished turns in the chat stopped, oldest first: every
+    /// one (`/stop`), or `root_only` those of the chat's own conversation,
+    /// in no room (`/new`).
+    fn stop_all(&mut self, agent: &str, fragment: &str, root_only: bool) {
+        let mut mine: Vec<(u64, String, Phase)> = self
+            .state
+            .turns
+            .values()
+            .filter(|t| t.agent == agent && t.fragment == fragment && t.phase != Phase::Ended && (!root_only || t.room.is_none()))
+            .map(|t| (t.order, t.id.clone(), t.phase)).collect();
         mine.sort_by_key(|(order, _, _)| *order);
         for (_, id, phase) in mine {
             crate::ev!("turn.stopped", { "turn": id, "phase": format!("{phase:?}").to_lowercase(), "by": "command" });
@@ -1252,7 +1544,7 @@ impl Engine {
                 let cause = Cause { fragment: agent.fragment.clone(), channel: record.channel.clone(), seq: record.seq };
                 let m = Message { text, ..Message::default() };
                 let owner = agent.owner.clone();
-                self.admit(agent, &chat, cause, record.at, &owner, "your routine".into(), &m, 0, Ask::Routine);
+                self.admit(agent, &chat, cause, record.at, (&owner, record.mandate.clone()), "your routine".into(), &m, 0, Ask::Routine);
             }
             Task::Joined { fragment } => self.out.push(Effect::Discover { agent: agent.fragment.clone(), joined: fragment }),
             // Only its own bridge answers it (as itself, `owe_answer`): a
@@ -1261,8 +1553,11 @@ impl Engine {
             // owner's business in that chat still (`who_answers`: their
             // Stop, their words to a question it asks), and no fewer hops
             // deep than the turn that answered, so a callback resets no
-            // depth and spends that chat's budget.
-            Task::Answer { chat, text, by, name, hop, refused, files, asked } if record.principal == agent.identity => {
+            // depth and spends that chat's budget. Its bridge posts it
+            // signed as the agent; what the platform appends under the
+            // fragment's key (a schedule firing) names the agent too, but
+            // no bridge wrote it, so it answers nothing.
+            Task::Answer { chat, text, by, name, hop, refused, files, asked } if record.principal == agent.identity && !record.by_platform() => {
                 let cause = Cause { fragment: agent.fragment.clone(), channel: record.channel.clone(), seq: record.seq };
                 // what the asked agent sent: blobs of the chat it was asked
                 // in, which this agent, its asker, reads as itself (#721)
@@ -1271,7 +1566,7 @@ impl Engine {
                 // end saying why: no runtime hears it, so nothing asks again
                 let ask = if refused { Ask::Refused(&text) } else { Ask::Message };
                 let hop = if refused { 0 } else { hop.clamp(1, limits::HOPS_MAX) };
-                self.admit(agent, &chat, cause, record.at, &by, name, &m, hop, ask);
+                self.admit(agent, &chat, cause, record.at, (&by, None), name, &m, hop, ask);
             }
             Task::Answer { .. } => crate::ev!("task.ignored", { "agent": agent.fragment, "seq": record.seq, "why": "only the agent's own bridge posts its answers" }),
             Task::Other => {}
@@ -1374,7 +1669,7 @@ impl Engine {
     /// platform's time); `hop` past zero is a hand-off from another agent,
     /// which the chat's budget counts.
     #[allow(clippy::too_many_arguments)]
-    fn admit(&mut self, agent: &Agent, fragment: &str, cause: Cause, at: i64, asker: &str, asker_name: String, m: &Message, hop: u32, ask: Ask) {
+    fn admit(&mut self, agent: &Agent, fragment: &str, cause: Cause, at: i64, (asker, mandate): (&str, Option<String>), asker_name: String, m: &Message, hop: u32, ask: Ask) {
         let id = records::turn_id(&agent.fragment, &cause.fragment, &cause.channel, cause.seq);
         if self.state.turns.contains_key(&id) {
             // The cursor makes this impossible; a state that says otherwise
@@ -1382,7 +1677,7 @@ impl Engine {
             panic!("turn {id} admitted twice: the cursor of {} is behind its turns", cursor_key(&agent.fragment, &cause.fragment, &cause.channel));
         }
         let routine = ask == Ask::Routine;
-        assert!(ask == Ask::Message || hop == 0, "a routine or a command is its owner's ask, no hand-off");
+        assert!(matches!(ask, Ask::Message | Ask::Code) || hop == 0, "a routine or a command is its owner's ask, no hand-off");
         let waiting = self.state.turns.values().filter(|t| t.agent == agent.fragment && t.fragment == fragment && t.phase == Phase::Queued).count();
         let refusal = if let Ask::Refused(why) = ask {
             Some(why.to_string())
@@ -1407,6 +1702,11 @@ impl Engine {
             Some(Return { agent: asking.fragment.clone(), chat: chat.clone(), name, by: agent.identity.clone(), said: String::new(), files: 0, narrated: String::new() })
         });
         self.state.admitted += 1;
+        // another agent of this computer's words in a chat: the ask of the
+        // turn they were said in, carried on (FIN-720), never its owner's
+        // by being theirs
+        let handed_ask = (ask == Ask::Message && cause.channel == records::CHAT && self.agents.iter().any(|a| a.identity == asker))
+            .then(|| self.ask_said_in(asker, fragment, m.turn.as_deref()).unwrap_or_default());
         let turn = Turn {
             id: id.clone(),
             agent: agent.fragment.clone(),
@@ -1414,6 +1714,9 @@ impl Engine {
             cause,
             asker: asker.to_string(),
             asker_name,
+            by_code: ask == Ask::Code,
+            mandate,
+            handed_ask,
             text: records::cut_bytes(&m.text, limits::MESSAGE_TEXT_MAX_BYTES),
             attachments: m.attachments.clone(),
             attachments_in: m.attachments_in.clone(),
@@ -1432,6 +1735,7 @@ impl Engine {
             stop_requested: false,
             owed: Vec::new(),
             asking: false,
+            hearing: false,
             command: matches!(ask, Ask::Command | Ask::Refused(_)),
             reply_to: m.reply_to,
             note: None,
@@ -1439,6 +1743,11 @@ impl Engine {
             ret,
             continues: None,
             continue_after: false,
+            // said in a room of its door (`whose` kept it): its own
+            // conversation there
+            room: m.room.as_ref().map(|r| r.id.clone()),
+            place: None,
+            before: None,
             open: None,
         };
         self.dirty = true;
@@ -1455,7 +1764,7 @@ impl Engine {
                 // refused) are posted and not kept: a crash before they land
                 // loses them.
                 crate::ev!("owed.unkept", { "turn": id, "why": "the computer holds as many turns as it may" });
-                let start = records::turn_start(&id, asker, &agent.identity, &turn.cause, &self.life);
+                let start = records::carrying(records::turn_start_in(&id, asker, turn.by_code, &agent.identity, &turn.cause, &self.life, turn.room.as_deref()), turn.carried());
                 self.post(&agent.fragment, fragment, records::WORK, records::work_id(&id, "start"), start, Vec::new());
                 self.post(&agent.fragment, fragment, records::WORK, records::work_id(&id, "end"), records::turn_end(&id, &outcome), Vec::new());
                 if let Some(answer) = self.answer_of(&id, &turn, &outcome, true) {
@@ -1485,7 +1794,7 @@ impl Engine {
         let life = self.life.clone();
         let t = self.state.turns.get_mut(id).expect("held");
         assert_eq!(t.phase, Phase::Queued, "a turn ends unrun only from the queue");
-        let start = Owed { id: records::work_id(id, "start"), body: records::turn_start(id, &t.asker, &identity, &t.cause, &life), to: None };
+        let start = Owed { id: records::work_id(id, "start"), body: records::carrying(records::turn_start_in(id, &t.asker, t.by_code, &identity, &t.cause, &life, t.room.as_deref()), t.carried()), to: None };
         let end = Owed { id: records::work_id(id, "end"), body: records::turn_end(id, &outcome), to: None };
         t.phase = Phase::Ended;
         t.owed = vec![start.clone(), end.clone()];
@@ -1674,6 +1983,9 @@ impl Engine {
             cause: cut.cause,
             asker: cut.asker,
             asker_name: CONTINUE_ASKER.into(),
+            by_code: cut.by_code,
+            mandate: cut.mandate,
+            handed_ask: cut.handed_ask,
             text: CONTINUE_TEXT.into(),
             attachments: Vec::new(),
             attachments_in: None,
@@ -1696,6 +2008,7 @@ impl Engine {
             stop_requested: false,
             owed: Vec::new(),
             asking: false,
+            hearing: false,
             command: false,
             reply_to: None,
             note: None,
@@ -1703,6 +2016,10 @@ impl Engine {
             ret: None,
             continues: Some(cut.id),
             continue_after: false,
+            // in its cut turn's room: the same conversation
+            room: cut.room,
+            place: cut.place,
+            before: cut.before,
             open: None,
         };
         self.state.turns.insert(id, turn);
@@ -1720,13 +2037,16 @@ impl Engine {
     /// answered, so a life that ends meanwhile leaves it for the next to
     /// claim (a 409 then, if this claim had landed).
     fn pump(&mut self, agent: &str, fragment: &str) {
+        if self.unready.contains(agent) {
+            return;
+        }
         let runtime = self.runtime_of(agent);
         match self.runtimes.get(&runtime) {
             Some(r) if r.connected => {}
             Some(_) => return,
             None => return self.refuse_queued(agent, fragment, &runtime),
         }
-        let busy = self.state.turns.values().any(|t| t.agent == agent && t.fragment == fragment && (t.active() || self.claiming.contains(&t.id)));
+        let busy = self.state.turns.values().any(|t| t.agent == agent && t.fragment == fragment && (t.active() || self.claiming.contains(&t.id) || self.parked.contains_key(&t.id)));
         if busy || self.settling(agent, fragment) {
             return;
         }
@@ -1734,11 +2054,53 @@ impl Engine {
         let Some(id) = next else { return };
         let identity = self.agent(agent).expect("a held turn's agent is on this computer").identity.clone();
         let t = &self.state.turns[&id];
-        let body = records::turn_start(&id, &t.asker, &identity, &t.cause, &self.life);
+        let body = records::carrying(records::turn_start_in(&id, &t.asker, t.by_code, &identity, &t.cause, &self.life, t.room.as_deref()), t.carried());
         let fragment = t.fragment.clone();
+        let told = self.told_as(t);
         self.claiming.insert(id.clone());
         crate::ev!("turn.claiming", { "turn": id, "agent": agent, "fragment": fragment });
-        self.out.push(Effect::Claim { agent: agent.to_string(), fragment, turn: id.clone(), id: records::work_id(&id, "start"), body });
+        self.out.push(Effect::Claim { agent: agent.to_string(), fragment, turn: id.clone(), id: records::work_id(&id, "start"), body, told });
+    }
+
+    /// Whose ask the turn `named` was, that agent `poster` (an identity of
+    /// this computer's) said words in, in `fragment`: its own turn there,
+    /// running, or ended a moment ago (its replies read after it is let
+    /// go, as `hop_of` reads its hop); none such, no one's.
+    fn ask_said_in(&self, poster: &str, fragment: &str, named: Option<&str>) -> Option<String> {
+        let (named, poster) = (named?, self.agents.iter().find(|a| a.identity == poster)?);
+        let its_own_here = |agent: &str, place: &str| agent == poster.fragment && place == fragment;
+        if let Some(t) = self.state.turns.get(named).filter(|t| its_own_here(&t.agent, &t.fragment)) {
+            return self.told_as(t).asker;
+        }
+        let fresh = |e: &&EndedTurn| self.now.saturating_sub(e.at) <= limits::ENDED_HOPS_MS;
+        self.ended.iter().rev().filter(fresh).find(|e| e.id == named && its_own_here(&e.agent, &e.fragment)).and_then(|e| e.asked.clone())
+    }
+
+    /// How a turn is told to its agent's fragment (`Told`): its owner's ask
+    /// for what is theirs or one entity's with them (their words, a routine,
+    /// another agent of this computer's answer: they are all its owner's
+    /// agents); a hand-off as the ask it carries on; no one's for app
+    /// code's words; anyone else's as them, with the proof its cause carried.
+    fn told_as(&self, t: &Turn) -> Told {
+        // a hand-off is the ask it carries on: proven by the mandate its
+        // place gave this agent beside the words (its owner's own ask,
+        // carried on between its agents: FIN-615 PR 16a; its agent's
+        // fragment checks it, and it names whose ask it is), read once for
+        // it when heard live with none; else held unproven
+        if let Some(asker) = &t.handed_ask {
+            let unproven = t.mandate.is_none().then(|| t.cause.clone());
+            return Told { place: t.fragment.clone(), asker: (!asker.is_empty()).then(|| asker.clone()), mandate: t.mandate.clone(), unproven };
+        }
+        let owner = self.agent(&t.agent).map(|a| a.owner.clone()).unwrap_or_default();
+        let ours = t.asker == owner || self.agents.iter().any(|a| a.identity == t.asker);
+        let asker = match (t.by_code, ours) {
+            (true, _) => None,
+            (false, true) => Some(owner),
+            (false, false) => Some(t.asker.clone()),
+        };
+        let mandate = t.mandate.clone().filter(|_| !t.by_code);
+        let unproven = (!t.by_code && !ours && mandate.is_none()).then(|| t.cause.clone());
+        Told { place: t.fragment.clone(), asker, mandate, unproven }
     }
 
     /// Whether a turn of the agent's that a restart cut in the chat is not
@@ -1769,6 +2131,28 @@ impl Engine {
         }
     }
 
+    /// The agents not ready for their runtime now (`Input::Unready`): those
+    /// ready again hand their parked turns, and their queues move. Said
+    /// after the roster (`Input::Agents`), so a turn starts on the runtime
+    /// its agent names now.
+    fn set_unready(&mut self, agents: BTreeSet<String>) {
+        assert!(agents.len() <= limits::AGENTS_MAX, "the bridge runs at most so many agents");
+        let ready: Vec<String> = self.unready.difference(&agents).cloned().collect();
+        self.unready = agents;
+        let parked: Vec<(String, Option<u64>)> = self.parked.iter().filter(|(id, _)| self.state.turns.get(*id).is_none_or(|t| !self.unready.contains(&t.agent))).map(|(id, seq)| (id.clone(), *seq)).collect();
+        for (id, seq) in parked {
+            self.parked.remove(&id);
+            // stopped, or its agent gone, while parked: nothing to hand
+            if self.state.turns.get(&id).is_some_and(|t| t.phase == Phase::Queued && self.agent(&t.agent).is_some()) {
+                self.hand(&id, seq);
+            }
+        }
+        let chats: BTreeSet<(String, String)> = self.state.turns.values().filter(|t| ready.contains(&t.agent)).map(|t| (t.agent.clone(), t.fragment.clone())).collect();
+        for (agent, fragment) in chats {
+            self.pump(&agent, &fragment);
+        }
+    }
+
     /// Every chat's queue moves (a claim may be due in any).
     fn pump_all(&mut self) {
         let chats: BTreeSet<(String, String)> = self.state.turns.values().map(|t| (t.agent.clone(), t.fragment.clone())).collect();
@@ -1788,6 +2172,12 @@ impl Engine {
         }
         assert!(self.state.turns.get(id).is_some_and(|t| t.phase == Phase::Queued), "a turn being claimed is held, queued: {id}");
         match answer {
+            // its agent stopped being ready while its claim was in flight:
+            // claimed, it waits until its agent is ready again
+            ClaimAnswer::Ours { seq } if self.state.turns.get(id).is_some_and(|t| self.unready.contains(&t.agent)) => {
+                crate::ev!("turn.parked", { "turn": id, "why": "its agent is not ready for its runtime yet" });
+                self.parked.insert(id.to_string(), seq);
+            }
             ClaimAnswer::Ours { seq } => self.hand(id, seq),
             ClaimAnswer::Theirs => {
                 // It owes its end as lost (a 409 itself when that life ended
@@ -1808,15 +2198,6 @@ impl Engine {
                 let (agent, fragment) = (t.agent.clone(), t.fragment.clone());
                 self.dirty = true;
                 crate::ev!("turn.lost", { "turn": id, "agent": agent, "why": "another life claimed it" });
-                // that life ran it after this /data was saved: the runtime
-                // remembers nothing of it, and its next turn here is told
-                let (newest, more) = self.forgotten.entry((agent.clone(), fragment.clone())).or_default();
-                newest.push_back(id.to_string());
-                if newest.len() > limits::NOTE_FORGOTTEN_MAX {
-                    newest.pop_front();
-                    *more = more.saturating_add(1);
-                }
-                assert!(newest.len() <= limits::NOTE_FORGOTTEN_MAX, "a note names its newest forgotten turns");
                 self.owe(&agent, &fragment, id, end);
                 self.owe_answer(id, &Outcome::Error(LOST.into()), false);
                 self.pump(&agent, &fragment);
@@ -1851,9 +2232,6 @@ impl Engine {
             crate::ev!("turn.refused", { "turn": id, "agent": agent, "fragment": fragment, "why": "its runtime is none this bridge runs", "runtime": runtime });
             return self.end(id, Outcome::Error(refused_runtime(&runtime)), Closed::Expired);
         };
-        // what another life ran here that the runtime does not remember,
-        // told once: this turn takes it
-        let (forgotten, forgotten_more) = self.forgotten.remove(&(agent.clone(), fragment.clone())).map(|(newest, more)| (Vec::from(newest), more)).unwrap_or_default();
         // the menu, once a life in each chat, as the agent first runs there
         if !menu.is_empty() && self.published.insert((agent.clone(), fragment.clone())) {
             self.post(&agent, &fragment, records::WORK, records::menu_id(&self.life), records::commands(&a.identity, menu), Vec::new());
@@ -1879,6 +2257,17 @@ impl Engine {
         // driver puts it first in the note); its own note stays a card's,
         // which takes the cut note's place (driver.rs, `note_for`)
         let age = crate::note::age(t.said_at, now, t.routine || t.command, t.continues.is_some());
+        // a disk filling is told to each agent at its next turn after each
+        // read that finds it so, first in the note; never to a command
+        let command = t.command;
+        let disk = match self.disk {
+            Some(crate::api::Disk { at, room, filling: true }) if !command && self.disk_told.get(&agent) != Some(&at) => {
+                self.disk_told.insert(agent.clone(), at);
+                Some(crate::note::disk(room))
+            }
+            _ => None,
+        };
+        let t = self.state.turns.get_mut(id).expect("checked");
         let start = TurnStart {
             turn: id.to_string(),
             agent: a,
@@ -1896,13 +2285,17 @@ impl Engine {
             claim_seq,
             note: t.note.clone(),
             age,
-            forgotten,
-            forgotten_more,
+            disk,
             command: t.command,
             reply_to: t.reply_to,
             quote: None,
             simplex,
             continues,
+            room: t.room.clone(),
+            place: t.place.as_ref().map(|line| match &t.before {
+                Some(before) => format!("{line}\n{before}"),
+                None => line.clone(),
+            }),
         };
         crate::ev!("turn.handed", { "turn": id, "agent": agent, "fragment": t.fragment, "command": t.command, "runtime": runtime });
         self.handed.insert(id.to_string(), runtime.clone());
@@ -1932,24 +2325,37 @@ impl Engine {
             return false;
         }
         let text = records::cut_bytes(&m.text, limits::MESSAGE_TEXT_MAX_BYTES);
-        let by_name = view.names.get(principal).cloned().unwrap_or_else(|| "someone".into());
+        let by_name = m.heard.as_ref().map(|h| h.name.clone()).or_else(|| view.names.get(principal).cloned()).unwrap_or_else(|| "someone".into());
         let attached = (!m.attachments.is_empty()).then(|| Attached { agent: agent.fragment.clone(), fragment: fragment.to_string(), by_name: by_name.clone(), refs: m.attachments.clone() });
         let mine = |t: &&Turn| t.agent == agent.fragment && t.fragment == fragment;
-        if let Some((id, answers)) = self.state.turns.values().filter(mine).find(|t| t.asking && t.active()).map(|t| (t.id.clone(), self.who_answers(t))) {
-            if answers != principal {
+        // words said in one room answer only a question asked in it: a turn
+        // in a room is told nothing of another's, nor of the chat's own
+        // (docs/chat-records.md, "A message heard in a room")
+        let room = m.room.as_ref().map(|r| r.id.as_str());
+        let here = |t: &&Turn| t.room.as_deref() == room;
+        if let Some((id, answers, here)) = self.state.turns.values().filter(mine).find(|t| t.asking && t.active()).map(|t| (t.id.clone(), self.who_answers(t), here(&t))) {
+            if answers != principal || !here {
                 return false;
             }
+            // a voice memo alone: no words, every file audio (Austin,
+            // 2026-11-17: words typed with a memo are a written answer, as
+            // they were, since Hermes answers a clarify heard in audio with
+            // the audio's words alone)
+            // within Hermes' media cap, as the relay hosts it: a larger one
+            // is its file's line, a written answer
+            let voice = text.trim().is_empty() && !m.attachments.is_empty() && m.attachments.iter().all(|a| a.media_type.starts_with("audio/") && a.size <= limits::HERMES_MEDIA_MAX_BYTES);
             let t = self.state.turns.get_mut(&id).expect("found");
-            t.asking = false;
+            t.asking = voice;
+            t.hearing = voice;
             t.last_ms = self.now;
             self.dirty = true;
-            crate::ev!("turn.told", { "turn": id, "seq": seq, "files": m.attachments.len() });
-            self.tell_runtime(&id, Command::Tell { turn: id.clone(), seq, by: principal.to_string(), by_name, text, attached });
+            crate::ev!("turn.told", { "turn": id, "seq": seq, "files": m.attachments.len(), "voice": voice });
+            self.tell_runtime(&id, Command::Tell { turn: id.clone(), seq, by: principal.to_string(), by_name, text, attached, files: Vec::new(), voice });
             return true;
         }
         // its card that takes words, the oldest open one: its owner's alone
-        // to answer, as its options are
-        let carded = self.state.turns.values().filter(mine).filter(|t| t.phase == Phase::Waiting).find_map(|t| t.prompts.iter().find(|p| !p.closed && !p.words.is_empty()).map(|p| (t.id.clone(), p.id.clone(), p.words[0].clone())));
+        // to answer, as its options are, in words said where it was asked
+        let carded = self.state.turns.values().filter(mine).filter(|t| t.phase == Phase::Waiting).filter(here).find_map(|t| t.prompts.iter().find(|p| !p.closed && !p.words.is_empty()).map(|p| (t.id.clone(), p.id.clone(), p.words[0].clone())));
         let Some((id, prompt, option)) = carded else { return false };
         if principal != agent.owner {
             return false;
@@ -1972,6 +2378,15 @@ impl Engine {
         }
     }
 
+    /// Whether `principal` stops turn `t`: whoever its question waits for
+    /// (`who_answers`), and, in a chat that is one of the agent's doors
+    /// (where people outside the platform ask it, on its owner's
+    /// computer), the agent's owner, whoever asked.
+    fn stops(&self, agent: &Agent, t: &Turn, principal: &str) -> bool {
+        let door = self.views.get(&t.fragment).is_some_and(|v| v.door.is_some());
+        self.who_answers(t) == principal || (door && principal == agent.owner)
+    }
+
     fn stop(&mut self, agent: &Agent, fragment: &str, principal: &str, named: Option<&str>) {
         let target = self
             .state
@@ -1985,14 +2400,14 @@ impl Engine {
                 None => t.active(),
             })
             .min_by_key(|t| t.phase == Phase::Ended)
-            .map(|t| (t.id.clone(), self.who_answers(t), t.phase));
-        let Some((id, answers, phase)) = target else {
+            .map(|t| (t.id.clone(), self.stops(agent, t, principal), t.phase));
+        let Some((id, stops, phase)) = target else {
             // a cut turn another life ran whose journal is being read
             // (`ReadCut`), its lost end this life's: stopped, it is never
             // continued, whatever the read says
             if let Some((id, cut)) = named.and_then(|id| self.reading_cuts.get(id).filter(|t| t.agent == agent.fragment && t.fragment == fragment).map(|t| (id.to_string(), t))) {
-                if self.who_answers(cut) != principal {
-                    crate::ev!("stop.ignored", { "turn": id, "why": "only the turn's asker (its owner, for a routine's or an answer's) stops it" });
+                if !self.stops(agent, cut, principal) {
+                    crate::ev!("stop.ignored", { "turn": id, "why": "only the turn's asker (its owner, for a routine's or an answer's, or in its door) stops it" });
                     return;
                 }
                 self.reading_cuts.remove(&id);
@@ -2005,8 +2420,8 @@ impl Engine {
             crate::ev!("stop.ignored", { "agent": agent.fragment, "fragment": fragment, "why": "no such turn" });
             return;
         };
-        if answers != principal {
-            crate::ev!("stop.ignored", { "turn": id, "why": "only the turn's asker (its owner, for a routine's or an answer's) stops it" });
+        if !stops {
+            crate::ev!("stop.ignored", { "turn": id, "why": "only the turn's asker (its owner, for a routine's or an answer's, or in its door) stops it" });
             return;
         }
         match phase {
@@ -2210,7 +2625,7 @@ impl Engine {
                 Event::Draft { turn, .. } | Event::Reply { turn, .. } | Event::Attachment { turn, .. } | Event::Retract { turn, .. } | Event::Interim { turn, .. } => Some(turn.clone()),
                 Event::Called { turn, .. } | Event::Step { turn, .. } | Event::Prompt { turn, .. } | Event::Asked { turn } | Event::End { turn, .. } => Some(turn.clone()),
                 Event::Child { change: ChildChange::Started { turn, .. }, .. } => Some(turn.clone()),
-                Event::Connected(_) | Event::Working(_) | Event::Say { .. } | Event::Notice { .. } | Event::Child { change: ChildChange::Ended, .. } => None,
+                Event::Connected(_) | Event::Working(_) | Event::Say { .. } | Event::Notice { .. } | Event::Child { change: ChildChange::Ended, .. } | Event::Taken { .. } => None,
             }
         };
         if let Some(id) = turn_of(&event) {
@@ -2219,7 +2634,17 @@ impl Engine {
                 return;
             }
             match self.state.turns.get_mut(&id) {
-                Some(t) if t.active() => t.last_ms = self.now,
+                Some(t) if t.active() => {
+                    t.last_ms = self.now;
+                    // it went on from a voice answer: heard (its question,
+                    // if it asks again, is a new one: `Event::Asked`)
+                    if t.hearing {
+                        t.hearing = false;
+                        t.asking = false;
+                        self.dirty = true;
+                        crate::ev!("turn.heard", { "turn": id });
+                    }
+                }
                 _ => {
                     crate::ev!("runtime.stale", { "turn": id, "why": "the bridge holds no running turn by that id" });
                     return;
@@ -2227,6 +2652,8 @@ impl Engine {
             }
         }
         match event {
+            // the driver's (crate::seen), which keeps it from here
+            Event::Taken { .. } => {}
             Event::Working(working) => self.runtimes.get_mut(from).expect("checked").working = working,
             Event::Connected(connected) => {
                 let r = self.runtimes.get_mut(from).expect("checked");
@@ -2307,7 +2734,7 @@ impl Engine {
                 if t.ret.is_some() {
                     crate::ev!("turn.asked_back", { "turn": turn });
                     let (by, by_name) = (t.asker.clone(), t.asker_name.clone());
-                    self.tell_runtime(&turn, Command::Tell { turn: turn.clone(), seq: ASKED_BACK_SEQ, by, by_name, text: ASKED_BACK.into(), attached: None });
+                    self.tell_runtime(&turn, Command::Tell { turn: turn.clone(), seq: ASKED_BACK_SEQ, by, by_name, text: ASKED_BACK.into(), attached: None, files: Vec::new(), voice: false });
                     return;
                 }
                 let t = self.state.turns.get_mut(&turn).expect("checked");
@@ -2320,7 +2747,7 @@ impl Engine {
                 }
             }
             Event::End { turn, outcome } => self.end(&turn, outcome, Closed::Expired),
-            Event::Say { agent, fragment, text, files } => {
+            Event::Say { agent, fragment, text, files, room } => {
                 if self.agent(&agent).is_none() || (text.trim().is_empty() && files.is_empty()) {
                     return;
                 }
@@ -2328,7 +2755,13 @@ impl Engine {
                 self.dirty = true;
                 let turn = records::said_turn_id(&agent, &self.life, self.state.said);
                 crate::ev!("said", { "agent": agent, "fragment": fragment, "turn": turn });
-                self.post(&agent, &fragment, records::CHAT, records::reply_id(&turn, 1), records::reply(&text, &turn, &[], 0, false), files);
+                let mut body = records::reply(&text, &turn, &[], 0, false);
+                // said in a room's conversation: the room's, as its turns'
+                // replies are (docs/chat-records.md, "An agent's reply")
+                if let Some(room) = room.filter(|r| records::valid_token(r, 64)) {
+                    body["room"] = Value::String(room);
+                }
+                self.post(&agent, &fragment, records::CHAT, records::reply_id(&turn, 1), body, files);
             }
             Event::Notice { agent, fragment, category, text } => self.notice(&agent, &fragment, category, &text),
             Event::Child { child, change: ChildChange::Started { turn, goal } } => self.child_started(&turn, &child, &goal),
@@ -2505,11 +2938,20 @@ impl Engine {
             }
         }
         self.dirty = true;
-        let (agent, fragment, n, hop) = (t.agent.clone(), t.fragment.clone(), t.replies, t.hop);
-        // A reply that names another agent of the chat hands off to it.
+        let (agent, fragment, n, hop, room) = (t.agent.clone(), t.fragment.clone(), t.replies, t.hop, t.room.clone());
+        // A reply that names another agent of the chat hands off to it; one
+        // in a room hands off to no one, whom the room does not hold
         let words = records::mentions(&open.text);
-        let to: Vec<String> = self.agents.iter().filter(|a| a.fragment != agent && view.agents.contains(&a.identity) && words.iter().any(|w| answers_to(a, w))).map(|a| a.identity.clone()).collect();
-        let body = records::reply(&open.text, id, &to, hop + 1, interim);
+        let to: Vec<String> = match room {
+            Some(_) => Vec::new(),
+            None => self.agents.iter().filter(|a| a.fragment != agent && view.agents.contains(&a.identity) && words.iter().any(|w| answers_to(a, w))).map(|a| a.identity.clone()).collect(),
+        };
+        let mut body = records::reply(&open.text, id, &to, hop + 1, interim);
+        // said in a room: which, so a quote of it is told only there
+        // (driver.rs, `quote_of`)
+        if let Some(room) = room {
+            body["room"] = Value::String(room);
+        }
         crate::ev!("reply.posted", { "turn": id, "n": n, "files": open.files.len(), "to": to.len(), "interim": interim });
         self.post(&agent, &fragment, records::CHAT, records::reply_id(id, n), body, open.files);
         self.draft(&agent, &fragment, id, None);
@@ -2543,7 +2985,9 @@ impl Engine {
         let expires_at = self.now + ttl;
         let t = self.state.turns.get_mut(id).expect("checked");
         let Some(owner) = self.agents.iter().find(|a| a.fragment == t.agent).map(|a| a.owner.clone()) else { return };
-        t.prompts.push(Prompt { id: prompt.clone(), options: options.iter().map(|o| o.id.clone()).collect(), words: options.iter().filter(|o| o.words && !o.computer).map(|o| o.id.clone()).collect(), computer: options.iter().filter(|o| o.computer).map(|o| o.id.clone()).collect(), expires_at, closed: false, held: None });
+        let computer: Vec<String> = options.iter().filter(|o| o.computer).map(|o| o.id.clone()).collect();
+        let holds_until = if computer.is_empty() { 0 } else { expires_at.min(self.now + limits::COMPUTER_CARD_HOLD_MS) };
+        t.prompts.push(Prompt { id: prompt.clone(), options: options.iter().map(|o| o.id.clone()).collect(), words: options.iter().filter(|o| o.words && !o.computer).map(|o| o.id.clone()).collect(), computer, expires_at, closed: false, holds_until, held: None });
         t.phase = Phase::Waiting;
         self.dirty = true;
         let (agent, fragment) = (t.agent.clone(), t.fragment.clone());
@@ -2560,6 +3004,7 @@ impl Engine {
             open.held = false;
         }
         self.seal(id, false);
+        let asked = self.state.turns.get(id).and_then(|t| self.told_as(t).asker);
         let t = self.state.turns.get_mut(id).expect("ending a held turn");
         assert!(t.active(), "a turn's run ends once: {id} is {:?}", t.phase);
         // a live answer still held goes with it: the runtime never had it
@@ -2572,7 +3017,7 @@ impl Engine {
         let (agent, fragment, hop) = (t.agent.clone(), t.fragment.clone(), t.hop);
         self.dirty = true;
         // its replies may be read after it is let go: one hop past it
-        self.ended.push_back(EndedTurn { id: id.to_string(), agent: agent.clone(), fragment: fragment.clone(), hop, at: self.now });
+        self.ended.push_back(EndedTurn { id: id.to_string(), agent: agent.clone(), fragment: fragment.clone(), hop, at: self.now, asked });
         while self.ended.len() > limits::ENDED_HOPS_MAX {
             self.ended.pop_front();
         }

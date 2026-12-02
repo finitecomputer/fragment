@@ -176,13 +176,93 @@ final class FragmentUITests: XCTestCase {
         XCTAssertFalse(app.staticTexts["pairingCode"].exists)
     }
 
+    /// The sidebar, against a real platform as the notices' tests are (a dev
+    /// stack's person with an agent, signed by a key it approved ahead): an
+    /// agent's round New chat opens a chat with them at once, empty and
+    /// ready to write in, listed under them; the search at its foot opens
+    /// Home; a swipe to the left closes it, over the page it was opened on.
+    func testTheSidebarStartsAChatWithAnAgentSearchesAndClosesByASwipe() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let server = env["FRAGMENT_UITEST_SERVER"], let key = env["FRAGMENT_UITEST_KEY"] else {
+            throw XCTSkip("no dev stack named (FRAGMENT_UITEST_SERVER, FRAGMENT_UITEST_KEY)")
+        }
+        XCUIDevice.shared.appearance = .light
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-test", "--ui-test-saved-account", server, "--ui-test-key", key]
+        app.launch()
+        if app.buttons["Continue"].waitForExistence(timeout: 3) { app.buttons["Continue"].tap() }
+        let show = app.buttons["sidebar"]
+        XCTAssertTrue(show.waitForExistence(timeout: 30), "Home, signed in")
+        show.tap()
+        let newChat = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "agentNewChat-")).firstMatch
+        XCTAssertTrue(newChat.waitForExistence(timeout: 30), "an agent's New chat")
+        let agent = String(newChat.identifier.dropFirst("agentNewChat-".count))
+        XCTAssertTrue(app.buttons["agentMenu-\(agent)"].exists, "beside its pill")
+        XCTAssertTrue(app.buttons["sidebarSearch"].exists, "search at the foot")
+        let chats = app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@", "sidebarChat-"))
+        let before = Set(chats.allElementsBoundByIndex.map(\.identifier))
+        screenshot(app, "Sidebar")
+
+        newChat.tap()
+        XCTAssertTrue(newChat.waitForNonExistence(timeout: 5), "the sidebar goes")
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 30), "the new chat opens ready to write in")
+        XCTAssertTrue(app.textViews["composer"].exists)
+        XCTAssertFalse(app.buttons["homeSettings"].exists, "a chat, not Home")
+        screenshot(app, "A new chat, empty")
+        show.tap()
+        XCTAssertTrue(newChat.waitForExistence(timeout: 10))
+        let made = Set(chats.allElementsBoundByIndex.map(\.identifier)).subtracting(before)
+        XCTAssertEqual(made.count, 1, "one chat more, listed")
+        XCTAssertTrue(app.staticTexts["No messages yet"].exists, "listed empty")
+
+        app.buttons["sidebarSearch"].tap()
+        XCTAssertTrue(newChat.waitForNonExistence(timeout: 5), "the sidebar goes")
+        XCTAssertTrue(app.buttons["homeSettings"].waitForExistence(timeout: 10), "search opens Home")
+
+        show.tap()
+        XCTAssertTrue(newChat.waitForExistence(timeout: 10))
+        app.swipeLeft()
+        XCTAssertTrue(newChat.waitForNonExistence(timeout: 5), "a swipe to the left closes it")
+        XCTAssertTrue(app.buttons["homeSettings"].exists, "over the page it was opened on")
+    }
+
+    /// At the largest text size, as above: an agent's name wraps and its
+    /// pill grows, so two agents named alike are told apart. A pill held to
+    /// one control's height cut a name to its first word.
+    func testAtTheLargestTextSizeAnAgentsNameWrapsBesideItsNewChat() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let server = env["FRAGMENT_UITEST_SERVER"], let key = env["FRAGMENT_UITEST_KEY"] else {
+            throw XCTSkip("no dev stack named (FRAGMENT_UITEST_SERVER, FRAGMENT_UITEST_KEY)")
+        }
+        XCUIDevice.shared.appearance = .light
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-test", "--ui-test-saved-account", server, "--ui-test-key", key,
+                               "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        app.launch()
+        if app.buttons["Continue"].waitForExistence(timeout: 3) { app.buttons["Continue"].tap() }
+        XCTAssertTrue(app.buttons["sidebar"].waitForExistence(timeout: 30), "Home, signed in")
+        app.buttons["sidebar"].tap()
+        let pills = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", "agentMenu-"))
+        XCTAssertTrue(pills.firstMatch.waitForExistence(timeout: 30), "an agent's pill")
+        screenshot(app, "Sidebar, the largest text")
+        // the longest name: one like "Turbo Quasar 486" takes two lines or more at this size
+        guard let pill = pills.allElementsBoundByIndex.max(by: { $0.label.count < $1.label.count }), pill.label.count >= 12 else {
+            throw XCTSkip("no agent named long enough to wrap")
+        }
+        let newChat = app.buttons["agentNewChat-" + pill.identifier.dropFirst("agentMenu-".count)]
+        XCTAssertGreaterThan(pill.frame.height, newChat.frame.height * 1.5, "its name wraps, the pill grows")
+        XCTAssertTrue(newChat.isHittable, "its New chat beside it")
+    }
+
     /// What the person is told (FIN-458), against a real platform: a dev
     /// stack (`cargo xtask dev`, its port forwarded to this Mac) whose
     /// person's computer has an update ready and saves that fail, signed as
-    /// that person by a key it approved ahead. Its notices show over Home in
-    /// the server's words, the warning saying when it stops and the platform's
-    /// own words, each with its actions; Later is the update's, and the
-    /// update goes. Named by `TEST_RUNNER_FRAGMENT_UITEST_SERVER` and
+    /// that person by a key it approved ahead. Its notices stack over Home;
+    /// a tap fans them out, in the server's words, the warning saying when it
+    /// stops and the platform's own words, each with its actions, and the X
+    /// folds them back. They're Home's alone: Your Apps has none, and Settings
+    /// has a Notices row counting them that opens them too. Later is the update's,
+    /// and the update goes; one left, the fan stays, "1 Notice". Named by `TEST_RUNNER_FRAGMENT_UITEST_SERVER` and
     /// `TEST_RUNNER_FRAGMENT_UITEST_KEY` (the key's 64 hex); skipped without.
     func testTheComputersNoticesShowAndTheirActionsWork() throws {
         let env = ProcessInfo.processInfo.environment
@@ -197,7 +277,12 @@ final class FragmentUITests: XCTestCase {
         if app.buttons["Continue"].waitForExistence(timeout: 3) { app.buttons["Continue"].tap() }
         let notice = { (id: String) in app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", "notice:\(id)")).firstMatch }
         let update = notice("update:"), unsaved = notice("unsaved")
-        XCTAssertTrue(update.waitForExistence(timeout: 30), "the update ready is told")
+        let stack = app.descendants(matching: .any)["noticesStack"], close = app.buttons["noticesClose"]
+        let fan = { stack.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.4)).tap() }
+        XCTAssertTrue(stack.waitForExistence(timeout: 30), "the two told, stacked")
+        screenshot(app, "Notices stacked")
+        fan()
+        XCTAssertTrue(update.waitForExistence(timeout: 10), "fanned: the update ready")
         XCTAssertTrue(unsaved.waitForExistence(timeout: 10), "and the saves failing")
         XCTAssertTrue(app.staticTexts["An update is ready for your computer"].exists)
         XCTAssertTrue(app.staticTexts["Your computer can't save right now"].exists)
@@ -211,17 +296,55 @@ final class FragmentUITests: XCTestCase {
         screenshot(app, "Notices, dark")
         XCUIDevice.shared.appearance = .light
         _ = XCTWaiter.wait(for: [XCTestExpectation(description: "light, drawn")], timeout: 2)
-        // over a page pushed on Home too (Codex on #1151): Your Apps
+        close.tap()
+        XCTAssertTrue(close.waitForNonExistence(timeout: 5), "the X folds them back")
+        // Home's alone: none over a page pushed on it (Your Apps)
         app.buttons["yourApps"].tap()
         XCTAssertTrue(app.navigationBars["Your Apps"].waitForExistence(timeout: 5))
-        XCTAssertTrue(unsaved.waitForExistence(timeout: 5), "the notices stay over a pushed page")
-        screenshot(app, "Over Your Apps")
+        XCTAssertFalse(stack.exists, "no band over Your Apps")
         app.navigationBars["Your Apps"].buttons.element(boundBy: 0).tap()
-        XCTAssertTrue(update.waitForExistence(timeout: 5), "and back on Home")
+        XCTAssertTrue(stack.waitForExistence(timeout: 5), "and back on Home")
+        // Settings: a row, counting them, opens them
+        app.buttons["homeSettings"].tap()
+        let row = app.buttons["noticesRow"]
+        XCTAssertTrue(row.waitForExistence(timeout: 5), "Settings' Notices row")
+        XCTAssertFalse(stack.exists, "no band over Settings")
+        screenshot(app, "Settings' Notices row")
+        row.tap()
+        XCTAssertTrue(app.staticTexts["2 Notices"].waitForExistence(timeout: 5), "counted in the title")
+        XCTAssertTrue(update.buttons["Later"].waitForExistence(timeout: 5))
         update.buttons["Later"].tap()
         XCTAssertTrue(update.waitForNonExistence(timeout: 20), "Later: the update is told no more")
+        XCTAssertTrue(app.staticTexts["1 Notice"].waitForExistence(timeout: 5), "one left: the fan stays, counting it")
         XCTAssertTrue(unsaved.exists, "the other stays")
         screenshot(app, "After Later")
+        close.tap()
+        XCTAssertTrue(close.waitForNonExistence(timeout: 5))
+    }
+
+    /// At the largest text size, as above: a notice's title still shows, and
+    /// Home's own bar stays on the screen. Its main action, on one line
+    /// beside the title, once took the title's room and pushed the page
+    /// past the screen's edges, the sidebar's button and Your Apps with it.
+    func testAtTheLargestTextSizeANoticeKeepsItsTitleAndThePageItsBar() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let server = env["FRAGMENT_UITEST_SERVER"], let key = env["FRAGMENT_UITEST_KEY"] else {
+            throw XCTSkip("no dev stack named (FRAGMENT_UITEST_SERVER, FRAGMENT_UITEST_KEY)")
+        }
+        XCUIDevice.shared.appearance = .light
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-test", "--ui-test-saved-account", server, "--ui-test-key", key,
+                               "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXXXL"]
+        app.launch()
+        if app.buttons["Continue"].waitForExistence(timeout: 3) { app.buttons["Continue"].tap() }
+        let title = app.staticTexts["Your computer can't save right now"]
+        XCTAssertTrue(title.waitForExistence(timeout: 30), "the saves failing, told")
+        let screen = app.windows.firstMatch.frame
+        screenshot(app, "Notices, the largest text")
+        XCTAssertGreaterThan(title.frame.width, screen.width / 3, "its title has room")
+        for bar in ["sidebar", "yourApps"] {
+            XCTAssertTrue(screen.contains(app.buttons[bar].frame), "\(bar) on the screen")
+        }
     }
 
     /// An invite (FIN-458), against a real platform as above: someone shared
@@ -240,6 +363,9 @@ final class FragmentUITests: XCTestCase {
         if app.buttons["Continue"].waitForExistence(timeout: 3) { app.buttons["Continue"].tap() }
         let invite = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", "notice:invite:")).firstMatch
         XCTAssertTrue(invite.waitForExistence(timeout: 30), "the invite is told")
+        // one notice, one line: a tap opens its words and its other answers
+        invite.coordinate(withNormalizedOffset: CGVector(dx: 0.2, dy: 0.5)).tap()
+        XCTAssertTrue(invite.buttons["Decline"].waitForExistence(timeout: 5), "opened")
         XCTAssertTrue(app.staticTexts[title].exists, "titled as it was sent")
         XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label ENDSWITH %@", "invited you to edit it.")).firstMatch.exists, "from whom, and as what")
         XCTAssertTrue(invite.buttons["Accept"].exists && invite.buttons["Decline"].exists)
@@ -248,6 +374,32 @@ final class FragmentUITests: XCTestCase {
         XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 30), "Accept opens the app its answer names")
         screenshot(app, "Invite accepted")
         XCTAssertTrue(invite.waitForNonExistence(timeout: 10), "and the invite is told no more")
+    }
+
+    /// An invite accepted from the full screen, beside another notice, as
+    /// above: someone shared a chat titled `TEST_RUNNER_FRAGMENT_UITEST_FAN_INVITE`
+    /// with a person who has another notice too. Accept folds the fan and
+    /// shows the chat; the fan, left up, hid it while another stayed.
+    func testAnInviteAcceptedFromTheFanShowsItsPage() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let server = env["FRAGMENT_UITEST_SERVER"], let key = env["FRAGMENT_UITEST_KEY"], let title = env["FRAGMENT_UITEST_FAN_INVITE"] else {
+            throw XCTSkip("no dev stack or invite beside another notice named (FRAGMENT_UITEST_SERVER, FRAGMENT_UITEST_KEY, FRAGMENT_UITEST_FAN_INVITE)")
+        }
+        XCUIDevice.shared.appearance = .light
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-test", "--ui-test-saved-account", server, "--ui-test-key", key]
+        app.launch()
+        if app.buttons["Continue"].waitForExistence(timeout: 3) { app.buttons["Continue"].tap() }
+        let stack = app.descendants(matching: .any)["noticesStack"], close = app.buttons["noticesClose"]
+        XCTAssertTrue(stack.waitForExistence(timeout: 30), "the invite and another, stacked")
+        stack.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.4)).tap()
+        let invite = app.descendants(matching: .any).matching(NSPredicate(format: "identifier BEGINSWITH %@", "notice:invite:"))
+            .containing(NSPredicate(format: "label == %@", title)).firstMatch
+        XCTAssertTrue(invite.buttons["Accept"].waitForExistence(timeout: 10), "fanned: the invite, with Accept")
+        invite.buttons["Accept"].tap()
+        XCTAssertTrue(close.waitForNonExistence(timeout: 20), "the fan folds")
+        XCTAssertTrue(app.navigationBars[title].waitForExistence(timeout: 30), "and the chat its answer names shows")
+        screenshot(app, "Invite accepted from the fan")
     }
 
     /// Notices that must be answered (FIN-458) show alone over the whole app,
@@ -429,6 +581,137 @@ final class DevStackUITests: XCTestCase {
         screenshot(app, "Notes after disconnect")
     }
 
+    /// Your Apps sorts and filters what it lists: by name, newest opened on
+    /// this iPhone, whose it is, apps or brains, and the hidden and archived
+    /// when asked for, each said so on its row.
+    func testYourAppsSortsAndFilters() async throws {
+        let platform = try await DevPlatform.start()
+        let zebra = try await platform.app(template: "blank", title: "Zebra board", page: nil)
+        let apple = try await platform.app(template: "todo", title: "Apple list", page: nil)
+        let brain = try await platform.app(template: "brain", title: "Recipes brain", page: nil)
+        let hidden = try await platform.app(template: "blank", title: "Quiet notes", page: nil)
+        try await platform.put("api/fragments/\(hidden)/dock", ["dock": false])
+        let archived = try await platform.app(template: "blank", title: "Old archive", page: nil)
+        try await platform.put("api/fragments/\(archived)/archived", ["archived": true])
+        // someone else's, shared with them to edit
+        let friend = try await DevPlatform.start()
+        let shared = try await friend.app(template: "todo", title: "Shared budget", page: nil)
+        try await friend.invite(platform.email, to: shared, role: "editor")
+        try await platform.accept(shared)
+
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-test", "--pair-server", platform.base.absoluteString]
+        app.launch()
+        try await pair(app, platform)
+        app.buttons["yourApps"].tap()
+        XCTAssertTrue(app.navigationBars["Your Apps"].waitForExistence(timeout: 10))
+        let row = { (name: String) in app.buttons["app-\(name)"] }
+        XCTAssertTrue(row(shared).waitForExistence(timeout: 20), "theirs and shared with them, together")
+        for name in [zebra, apple, brain] { XCTAssertTrue(row(name).exists, "\(name) is listed") }
+        XCTAssertFalse(row(hidden).exists, "hidden from the dock: not listed")
+        XCTAssertFalse(row(archived).exists, "archived: not listed")
+        // one row at most: Sort and Filter shares the bar's row with +, and
+        // the list starts under the bar, nothing between
+        let bar = app.navigationBars["Your Apps"].frame, menu = app.buttons["appsListing"].frame
+        XCTAssertTrue(menu.minY >= bar.minY && menu.maxY <= bar.maxY, "Sort and Filter, in the bar's row: \(menu) in \(bar)")
+        let top = [zebra, apple, brain, shared].map { row($0).frame }.min { $0.minY < $1.minY }!
+        XCTAssertLessThan(top.minY - bar.maxY, top.height, "the first row right under the bar: \(top), bar \(bar)")
+        screenshot(app, "Your Apps")
+
+        choose(app, "Name", shot: "Sort and Filter menu")
+        let byName = [apple, brain, shared, zebra].map { row($0).frame.minY }
+        XCTAssertEqual(byName, byName.sorted(), "by name: Apple, Recipes, Shared, Zebra")
+        screenshot(app, "Sorted by name")
+
+        choose(app, "Owner", "Shared with Me", shot: "Owner menu")
+        XCTAssertTrue(row(shared).waitForExistence(timeout: 5))
+        XCTAssertFalse(row(zebra).exists, "theirs: not shared with them")
+        choose(app, "Access", "Can View")
+        XCTAssertTrue(app.buttons["resetAppsFilters"].waitForExistence(timeout: 5), "none they can only view: Reset Filters")
+        screenshot(app, "None they can only view")
+        app.buttons["resetAppsFilters"].tap()
+        XCTAssertTrue(row(zebra).waitForExistence(timeout: 5), "reset: every one again")
+
+        choose(app, "Kind", "Brains")
+        XCTAssertTrue(row(brain).waitForExistence(timeout: 5))
+        XCTAssertFalse(row(apple).exists, "brains alone")
+        screenshot(app, "Brains")
+        choose(app, "Reset Filters")
+
+        choose(app, "Show Hidden")
+        choose(app, "Show Archived")
+        XCTAssertTrue(row(hidden).waitForExistence(timeout: 5) && row(archived).exists, "hidden and archived, asked for")
+        XCTAssertTrue(row(hidden).label.contains("Hidden") && row(archived).label.contains("Archived"), "each said so: \(row(hidden).label); \(row(archived).label)")
+        screenshot(app, "Hidden and archived shown")
+        choose(app, "Reset Filters")
+
+        // opened on this iPhone, it heads Recently Opened
+        row(zebra).tap()
+        close(app, "Zebra board", zebra)
+        choose(app, "Recently Opened")
+        XCTAssertLessThan(row(zebra).frame.minY, row(apple).frame.minY, "the one opened first")
+        screenshot(app, "Recently opened")
+    }
+
+    /// Picks `items` in turn from Your Apps' sort and filter menu (a
+    /// filter's own menu, then its choice), `shot` taken of the menu open
+    /// before its last choice.
+    private func choose(_ app: XCUIApplication, _ items: String..., shot: String? = nil) {
+        let menu = app.buttons["appsListing"]
+        XCTAssertTrue(menu.waitForExistence(timeout: 5), "Sort and Filter")
+        menu.tap()
+        for (i, item) in items.enumerated() {
+            let button = app.buttons[item].firstMatch
+            XCTAssertTrue(button.waitForExistence(timeout: 5), "\(item), in the menu")
+            if let shot, i == items.count - 1 { screenshot(app, shot) }
+            button.tap()
+        }
+    }
+
+    /// A page's link to another app opens it only once its person says so,
+    /// in the app's own question naming the app and the address: a tapped
+    /// link asks, and so does a page's script clicking its own link with no
+    /// tap (WebKit reports that click as a tap). Cancel opens nothing; Open
+    /// hands it to its app, here Messages, which the simulator has.
+    func testAnAppsPageAsksBeforeOpeningAnotherApp() async throws {
+        let platform = try await DevPlatform.start()
+        let shop = try await platform.app(template: "blank", title: "Corner shop", page: Self.shopPage)
+        let pushy = try await platform.app(template: "blank", title: "Pushy shop", page: Self.pushyPage)
+        let app = XCUIApplication()
+        app.launchArguments = ["--ui-test", "--pair-server", platform.base.absoluteString]
+        app.launch()
+        try await pair(app, platform)
+
+        open(app, shop)
+        let link = app.webViews.links["Text the shop"]
+        XCTAssertTrue(link.waitForExistence(timeout: 20), "the shop's page loads")
+        link.tap()
+        let asked = app.alerts["Open in your messaging app?"]
+        XCTAssertTrue(asked.waitForExistence(timeout: 5), "a tapped sms: link asks first")
+        XCTAssertTrue(asked.staticTexts["sms:+15555550100"].exists, "showing where it goes")
+        screenshot(app, "Open in your messaging app, tapped")
+        asked.buttons["Cancel"].tap()
+        XCTAssertTrue(asked.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(link.exists, "Cancel stays on the page")
+        link.tap()
+        XCTAssertTrue(asked.waitForExistence(timeout: 5))
+        asked.buttons["Open"].tap()
+        let messages = XCUIApplication(bundleIdentifier: "com.apple.MobileSMS")
+        XCTAssertTrue(messages.wait(for: .runningForeground, timeout: 15), "Open hands it to Messages")
+        app.activate()
+        close(app, "Corner shop", shop)
+
+        // no tap: the page's own script clicks its link as it loads
+        open(app, pushy)
+        let pushed = app.alerts["Open in your phone app?"]
+        XCTAssertTrue(pushed.waitForExistence(timeout: 20), "a script's click is asked, as a tap is")
+        XCTAssertTrue(pushed.staticTexts["tel:+15555550123"].exists)
+        screenshot(app, "Open in your phone app, a script's click")
+        pushed.buttons["Cancel"].tap()
+        XCTAssertTrue(pushed.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.webViews.staticTexts["Pushy shop"].exists, "Cancel stays on the page")
+    }
+
     /// Connect, its code approved at `/cli` by the person, then Home.
     private func pair(_ app: XCUIApplication, _ platform: DevPlatform) async throws {
         let connect = app.buttons["pairAccount"].firstMatch
@@ -462,6 +745,22 @@ final class DevStackUITests: XCTestCase {
         XCTAssertTrue(app.buttons["app-\(name)"].waitForExistence(timeout: 10), "it closed")
         XCTAssertTrue(app.webViews.firstMatch.waitForNonExistence(timeout: 10))
     }
+
+    /// A page with a link to text a phone number.
+    static let shopPage = """
+    <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Corner shop</title>
+    <style>body{font:17px -apple-system,system-ui,sans-serif;margin:24px}a{display:inline-block;padding:12px 0}</style></head><body>
+    <h1>Corner shop</h1><p>Open till late.</p><p><a href="sms:+15555550100">Text the shop</a></p>
+    </body></html>
+    """
+    /// A page whose script clicks its own call link a moment after it loads, no tap at all.
+    static let pushyPage = """
+    <!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Pushy shop</title>
+    <style>body{font:17px -apple-system,system-ui,sans-serif;margin:24px}</style></head><body>
+    <h1>Pushy shop</h1><p><a id="call" href="tel:+15555550123">Call us</a></p>
+    <script>setTimeout(() => document.getElementById("call").click(), 1500)</script>
+    </body></html>
+    """
 
     /// A page that keeps its notes in localStorage, as many agents' apps do.
     static let notesPage = """
@@ -532,6 +831,21 @@ private struct DevPlatform {
         return name
     }
 
+    /// Their own view of one of theirs (`PUT /api/fragments/{name}/dock`, `…/archived`).
+    func put(_ path: String, _ body: [String: Any]) async throws {
+        _ = try await shell(path, body, method: "PUT")
+    }
+
+    /// `email` invited to one of theirs (`POST /api/f/{name}/invites`).
+    func invite(_ email: String, to name: String, role: String) async throws {
+        _ = try await shell("api/f/\(name)/invites", ["email": email, "role": role])
+    }
+
+    /// Their invite to `name` accepted (`POST /api/invites/{fragment}/accept`).
+    func accept(_ name: String) async throws {
+        _ = try await shell("api/invites/\(name)/accept", [:])
+    }
+
     /// One of `name`'s operations, called as the person (`POST /api/f/{name}/ops/{op}`).
     func call(_ name: String, _ op: String, _ input: [String: String]) async throws {
         _ = try await shell("api/f/\(name)/ops/\(op)", ["id": UUID().uuidString, "input": input])
@@ -565,15 +879,15 @@ private struct DevPlatform {
     }
 
     /// One of the shell's own calls on the person's session.
-    private func shell(_ path: String, _ body: [String: Any]) async throws -> [String: Any] {
+    private func shell(_ path: String, _ body: [String: Any], method: String = "POST") async throws -> [String: Any] {
         var request = URLRequest(url: base.appending(path: path))
-        request.httpMethod = "POST"
+        request.httpMethod = method
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         for (name, value) in ["content-type": "application/json", "cookie": "fragment_session=\(session)", "x-fragment-shell": "1",
                               "sec-fetch-site": "same-origin", "origin": Self.origin(base)] { request.setValue(value, forHTTPHeaderField: name) }
         let (data, response) = try await Self.http.http(request)
         guard (200..<300).contains(response.statusCode) else {
-            throw URLError(.badServerResponse, userInfo: [NSLocalizedDescriptionKey: "POST /\(path): \(response.statusCode) \(String(decoding: data, as: UTF8.self))"])
+            throw URLError(.badServerResponse, userInfo: [NSLocalizedDescriptionKey: "\(method) /\(path): \(response.statusCode) \(String(decoding: data, as: UTF8.self))"])
         }
         return (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }

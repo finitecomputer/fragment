@@ -80,6 +80,9 @@ names is missing, and says which. A step-by-step guide for a fresh
 account is coming. Finite's own preview and production deploy the same
 way, from CI ([AGENTS.md](AGENTS.md)).
 
+To run Fragment on machines of your own instead, over a Tailscale tailnet
+or a company network, start at [docs/self-host/](docs/self-host/README.md).
+
 ## Try it locally
 
 One-time setup:

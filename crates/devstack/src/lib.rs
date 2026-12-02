@@ -29,6 +29,8 @@ pub mod node;
 mod node_release;
 pub mod openbao;
 mod openbao_release;
+pub mod rows;
+pub mod shm;
 pub mod signals;
 pub mod store;
 mod tree;
@@ -57,9 +59,32 @@ pub const CACHE_DIR: &str = "target/cache";
 /// (`fragment_proto::limits::LABEL_ROOM_MIN_BYTES`).
 pub use fragment_proto::valid_branch;
 
+/// The repo this process works in, found as it runs. Cargo takes a crate
+/// as built wherever its checkout sits, so a target directory kept from
+/// another checkout (cloned into a new worktree, restored at another
+/// mount, shared by two checkouts) holds this crate with that checkout's
+/// path compiled in, and the xtask linked with it checked, built and
+/// deployed that checkout from this one (xtask/src/built_paths.rs keeps
+/// such paths out of the workspace). So, in order:
+/// - the checkout cargo says it runs this process for: `cargo run` and
+///   `cargo test` set `CARGO_MANIFEST_DIR` to the package's folder as it
+///   is now, and what they start inherits it (the e2e, from xtask);
+/// - the checkout whose `target/` holds this executable, for one run by
+///   hand, which cargo tells nothing;
+/// - the checkout this crate was built in, for a binary run from outside
+///   any checkout, as before.
 pub fn repo_root() -> PathBuf {
-    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
-    here.parent().and_then(Path::parent).expect("crates/devstack sits two levels below the repo root").to_path_buf()
+    let told = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
+    let executable = std::env::current_exe().ok();
+    let built = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let found = [told.as_deref(), executable.as_deref(), Some(built)].into_iter().flatten().find_map(checkout_above);
+    found.expect("a fragment checkout holds this process: run it through cargo, or from a checkout's target directory")
+}
+
+/// The checkout `path` is in: the nearest folder at or above it that
+/// holds this crate where the repo does.
+fn checkout_above(path: &Path) -> Option<PathBuf> {
+    path.ancestors().find(|dir| dir.join("crates/devstack/Cargo.toml").is_file()).map(Path::to_path_buf)
 }
 
 pub fn cell_dir() -> PathBuf {
@@ -109,15 +134,80 @@ pub fn strip_comments(text: &str) -> String {
 
 /// A project's wrangler config, parsed.
 pub fn read_config(project: &Path) -> Result<serde_json::Value> {
-    let path = project.join("wrangler.jsonc");
-    let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+    read_jsonc(&project.join("wrangler.jsonc"))
+}
+
+/// A JSONC file, parsed.
+fn read_jsonc(path: &Path) -> Result<serde_json::Value> {
+    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     serde_json::from_str(&strip_comments(&text)).with_context(|| format!("parse {}", path.display()))
 }
 
+/// The admin Worker's config, beside the cell's in its project
+/// (cell/src/admin.rs).
+pub const ADMIN_CONFIG: &str = "wrangler.admin.jsonc";
+/// The cell's binding to the admin Worker (cell/wrangler.jsonc `services`).
+pub const ADMIN_BINDING: &str = "ADMIN";
+
+/// The project's admin Worker's config (`ADMIN_CONFIG`), parsed.
+pub fn read_admin_config(project: &Path) -> Result<serde_json::Value> {
+    read_jsonc(&project.join(ADMIN_CONFIG))
+}
+
+/// The cell's config and the admin Worker's, rendered for one deployment
+/// (a local node's, a deploy's) whose admin Worker is named `admin_name`:
+/// the cell's `ADMIN` binding names it; and it takes what it shares with
+/// the cell from the cell's config, so the two cannot drift: the cell's
+/// compatibility date; every one of the cell's object bindings, by its
+/// name and class, bound to the cell's script (as `cell` names it now:
+/// render the cell's name first); and the bindings its routes read as the
+/// cell's did (`ADMIN_SHARES`), the move's stage bucket among them when
+/// the cell binds it.
+pub fn pair_admin(cell: &mut serde_json::Value, admin: &mut serde_json::Value, admin_name: &str) -> Result<()> {
+    let cell_name = cell["name"].as_str().context("the cell's config names its Worker")?.to_string();
+    let services = cell["services"].as_array_mut().context("the cell's config binds its admin Worker (`services`)")?;
+    let [service] = services.as_mut_slice() else { bail!("the cell's config binds one service, its admin Worker, not {}", services.len()) };
+    anyhow::ensure!(service["binding"] == ADMIN_BINDING, "the cell's one service binding is {ADMIN_BINDING}, not {}", service["binding"]);
+    service["service"] = serde_json::json!(admin_name);
+    let date = cell["compatibility_date"].clone();
+    anyhow::ensure!(date.is_string(), "the cell's config names its compatibility date");
+    let mut bindings = cell["durable_objects"]["bindings"].as_array().context("the cell's config binds its objects")?.clone();
+    for b in &mut bindings {
+        let b = b.as_object_mut().context("an object binding is an object")?;
+        anyhow::ensure!(!b.contains_key("script_name"), "the cell binds its own classes, not another script's: {b:?}");
+        b.insert("script_name".into(), serde_json::json!(cell_name));
+    }
+    let stage: Vec<serde_json::Value> = cell["r2_buckets"].as_array().into_iter().flatten().filter(|b| b["binding"] == ADMIN_BUCKET).cloned().collect();
+    let shared: Vec<(&str, serde_json::Value)> = ADMIN_SHARES.iter().filter_map(|k| cell.get(*k).map(|v| (*k, v.clone()))).collect();
+    let a = admin.as_object_mut().context("the admin Worker's config is an object")?;
+    for key in ["compatibility_date", "durable_objects", "r2_buckets"].iter().chain(&ADMIN_SHARES) {
+        anyhow::ensure!(!a.contains_key(*key), "the admin Worker's config names no {key}: it takes the cell's");
+    }
+    a.insert("name".into(), serde_json::json!(admin_name));
+    a.insert("compatibility_date".into(), date);
+    a.insert("durable_objects".into(), serde_json::json!({ "bindings": bindings }));
+    for (key, value) in shared {
+        a.insert(key.into(), value);
+    }
+    if !stage.is_empty() {
+        a.insert("r2_buckets".into(), serde_json::json!(stage));
+    }
+    Ok(())
+}
+
+/// The cell's bindings the admin Worker's routes read as the cell's did,
+/// taken whole: the platform's mail (a trial code's, a comp's) and the
+/// release's files (its page, `admin.html`, read by the index both carry).
+const ADMIN_SHARES: [&str; 2] = ["send_email", "assets"];
+/// The cell's one bucket the admin reads: the move's stages, its staff's
+/// view of a move (cell/src/migrations.rs `admin`).
+const ADMIN_BUCKET: &str = "STAGE";
+
 /// The cell's shim, as a staged copy needs it: `entry.mjs` and each module
-/// it imports from beside it (a deploy runs it from the source tree, so
-/// only a staged copy can miss one: `the_staged_shim_holds_what_it_imports`).
-pub const SHIM_FILES: [&str; 2] = ["entry.mjs", "backup-reads.mjs"];
+/// it imports from beside it, and theirs (a deploy runs it from the source
+/// tree, so only a staged copy can miss one:
+/// `the_staged_shim_holds_what_it_imports`).
+pub const SHIM_FILES: [&str; 7] = ["entry.mjs", "backups.mjs", "intercepts.mjs", "fpac.mjs", "relay.mjs", "door.mjs", "door-rules.mjs"];
 
 /// A copy of the built cell project at `dir`: its config (without its
 /// `build` step: a staged copy has no source to build), its shim, and its
@@ -144,6 +234,7 @@ pub fn stage_project(dir: &Path) -> Result<PathBuf> {
     config.as_object_mut().context("a wrangler config is an object")?.remove("build");
     absolute_images(&mut config, &from)?;
     fs::write(dir.join("wrangler.jsonc"), serde_json::to_string_pretty(&config)?)?;
+    fs::copy(from.join(ADMIN_CONFIG), dir.join(ADMIN_CONFIG)).with_context(|| format!("stage {ADMIN_CONFIG}"))?;
     for shim in SHIM_FILES {
         fs::copy(from.join(shim), dir.join(shim)).with_context(|| format!("stage {shim}"))?;
     }
@@ -177,6 +268,29 @@ pub fn absolute_images(config: &mut serde_json::Value, from: &Path) -> Result<()
     Ok(())
 }
 
+/// The computers' container class (cell/src/computer.rs): in a local
+/// node's config only when it runs computers (`Fleet::computers`).
+/// `wrangler dev` builds every image its config names as it starts (the
+/// stub's two, 7 to 20 s of every boot when all of it is cached), which a
+/// node whose run makes no computer needs none of.
+pub const COMPUTER_CLASS: &str = "Computer";
+
+/// The SimpleX door's container class (cell/door.mjs): in a local node's
+/// config only when it runs doors (`Fleet::doors`). Its image (SimpleX's
+/// core and its runner, built from source) would be every stack's cost; a
+/// node without it still has the door's object, which says it runs none.
+pub const DOOR_CLASS: &str = "SimplexDoor";
+
+/// `config` less the container class `class`: a node's that runs none of
+/// its containers (`COMPUTER_CLASS`, `DOOR_CLASS`) builds none of its images.
+fn without_class(config: &mut serde_json::Value, class: &str) -> Result<()> {
+    let Some(containers) = config.get_mut("containers").and_then(|c| c.as_array_mut()) else { return Ok(()) };
+    let before = containers.len();
+    containers.retain(|c| c["class_name"] != class);
+    anyhow::ensure!(containers.len() + 1 >= before, "one {class} container class at most");
+    Ok(())
+}
+
 /// Bindings `wrangler dev` always runs against Cloudflare itself: it starts
 /// a remote session for them as it boots, which takes a login and an
 /// account, so a local node runs without them. The model route's AI
@@ -190,15 +304,30 @@ pub fn local_config(project: &Path) -> PathBuf {
     project.join("wrangler.local.jsonc")
 }
 
+/// Where its admin Worker's is, beside it (and its `.dev.vars`, which a
+/// node reads beside each Worker's config: both Workers get the same).
+pub fn admin_local_config(project: &Path) -> PathBuf {
+    project.join("wrangler.admin.local.jsonc")
+}
+
 /// The project's config as a local node runs it (`local_config`): less the
 /// remote-only bindings, its secrets bound by name (`secrets`, each a
 /// binding and its secret's name) in the local node's store (wrangler's,
 /// or celld's backend), as a deploy binds them in the account's, `images`
-/// beside its own computer images, and every one built from a Dockerfile
-/// of its own (`containers::scope_images`), so that no other stack's
-/// teardown removes its computers.
-fn write_local_config(project: &Path, secrets: &[(String, &str)], images: &[(String, serde_json::Value)]) -> Result<PathBuf> {
+/// beside its own computer images, and, for a wrangler node (`own_images`),
+/// every one built from a Dockerfile of its own (`containers::scope_images`),
+/// so that no other stack's teardown removes its computers. A celld node's
+/// are the images' own: celld names its containers itself, and an image
+/// labeled for a project would be a new image every run, which its krun
+/// engine loads again and keeps (docs/self-host.md, seam 2).
+fn write_local_config(project: &Path, secrets: &[(String, &str)], admin_secrets: &[(String, &str)], images: &[(String, serde_json::Value)], computers: bool, doors: bool, own_images: bool) -> Result<PathBuf> {
     let mut config = read_config(project)?;
+    for (runs, class) in [(computers, COMPUTER_CLASS), (doors, DOOR_CLASS)] {
+        if !runs {
+            without_class(&mut config, class)?;
+        }
+    }
+    anyhow::ensure!(computers || images.is_empty(), "computer images beside the config's own are for a node that runs computers");
     if !images.is_empty() {
         let named = config["containers"][0]["images"].as_object_mut().context("the config's computer container names its images")?;
         for (name, image) in images {
@@ -206,13 +335,23 @@ fn write_local_config(project: &Path, secrets: &[(String, &str)], images: &[(Str
         }
     }
     absolute_images(&mut config, project)?;
-    containers::scope_images(&mut config, project)?;
+    if own_images {
+        containers::scope_images(&mut config, project)?;
+    }
     let obj = config.as_object_mut().context("a wrangler config is an object")?;
     for b in REMOTE_ONLY_BINDINGS {
         obj.remove(b);
     }
     anyhow::ensure!(!obj.contains_key("secrets_store_secrets"), "{} binds no secrets of its own: the fleet's are bound here", project.join("wrangler.jsonc").display());
     obj.insert("secrets_store_secrets".into(), store::bindings_json(store::LOCAL_STORE_ID, secrets));
+    // the admin Worker, under its checked-in name, as the cell is
+    let mut admin = read_admin_config(project)?;
+    let admin_name = admin["name"].as_str().context("the admin Worker's config names it")?.to_string();
+    pair_admin(&mut config, &mut admin, &admin_name)?;
+    if !admin_secrets.is_empty() {
+        admin["secrets_store_secrets"] = store::bindings_json(store::LOCAL_STORE_ID, admin_secrets);
+    }
+    fs::write(admin_local_config(project), serde_json::to_string_pretty(&admin)?)?;
     let path = local_config(project);
     fs::write(&path, serde_json::to_string_pretty(&config)?)?;
     Ok(path)
@@ -352,8 +491,6 @@ pub struct Fleet {
     pub egress_local: bool,
     /// The first retry delay of a failed job step (it doubles each time).
     pub job_retry_delay_s: u32,
-    /// How long a blob no branch names is kept (`None`: the cell's 7 days).
-    pub blob_grace_s: Option<u32>,
     /// One file a person may send, at most (`FRAGMENT_UPLOAD_MAX_BYTES`;
     /// `None`: the cell's default, a zone's).
     pub upload_max_bytes: Option<u64>,
@@ -364,7 +501,7 @@ pub struct Fleet {
     pub ai_gateway: Option<String>,
     /// Where the model route's names run (`FRAGMENT_MODELS`:
     /// `fragment_core::models::Models`' JSON, each slot an upstream; `None`:
-    /// every one on Workers AI), and the key of each that runs on an
+    /// every route on Workers AI, and no transcription), and the key of each that runs on an
     /// OpenAI-compatible API (`ModelKey`).
     pub models: Option<String>,
     pub model_keys: Vec<ModelKey>,
@@ -414,6 +551,13 @@ pub struct Fleet {
     /// `cargo xtask dev --real-agent`.
     pub images: Vec<(String, serde_json::Value)>,
     pub computer_snapshots: bool,
+    /// Whether it runs computers (`COMPUTER_CLASS`'s container, and its
+    /// images built as the node starts): dev's always, an e2e run's when a
+    /// section it runs makes them.
+    pub computers: bool,
+    /// Whether it runs SimpleX doors (`DOOR_CLASS`'s container, and its
+    /// image built as the node starts): the e2e's door lane's alone.
+    pub doors: bool,
     /// Whether computers reach the internet (`FRAGMENT_COMPUTER_INTERNET`,
     /// `off` when not). Locally, workerd's networking sidecar answers a
     /// container's DNS: with internet on, it asks public DNS first for
@@ -425,11 +569,21 @@ pub struct Fleet {
     /// depend on public DNS (#1017: every save of a boot failed when it did
     /// not answer). `cargo xtask dev`'s are on, as a deployment's are.
     pub computer_internet: bool,
+    /// Whether SimpleX doors reach the internet (`FRAGMENT_DOOR_INTERNET`,
+    /// `off` when not), as `computer_internet` says of computers: the e2e's
+    /// are off but for a run whose door links to SimpleX's servers for real
+    /// (its `simplex-link`); `cargo xtask dev`'s are on.
+    pub door_internet: bool,
     /// How long a computer whose sleep's save keeps failing stays awake
     /// before it sleeps unsaved (`FRAGMENT_COMPUTER_UNSAVED_MAX_MS`; `None`:
     /// the cell's thirty minutes). The e2e's is short, so its lane sees the
     /// bound run out.
     pub computer_unsaved_max_ms: Option<u64>,
+    /// The images whose new computers go on a disk
+    /// (`FRAGMENT_COMPUTER_DISKS`, docs/computers.md "A disk"): an e2e
+    /// run's disk lane's node, on a runtime that gives a container FUSE
+    /// and loop devices (krun's).
+    pub computer_disks: Option<String>,
     /// What a computer's swap offers: the provider catalog
     /// (`FRAGMENT_PROVIDERS`, `fragment_core::catalog`'s JSON: connections,
     /// operator keys and own keys, each with its hosts, placements,
@@ -549,7 +703,9 @@ impl Fleet {
     /// (`clear_state`), not after.
     pub fn configure(&self, tools: &Tools, project: &Path) -> Result<()> {
         let bound = self.bound();
-        write_local_config(project, &bound.cell(), &self.images)?;
+        // wrangler's store is wrangler's alone: its node is wrangler's
+        let on_wrangler = matches!(self.secrets, Secrets::Store);
+        write_local_config(project, &bound.cell(), &bound.admin(), &self.images, self.computers, self.doors, on_wrangler)?;
         match &self.secrets {
             Secrets::Store => {
                 store::seed_local(tools, &state_dir(project), &self.values(&bound)?).map_err(|e| anyhow::anyhow!("seed the local Secrets Store: {e}"))?;
@@ -582,10 +738,6 @@ impl Fleet {
         ];
         if self.egress_local {
             vars.push(("FRAGMENT_EGRESS_LOCAL", "allow"));
-        }
-        let grace = self.blob_grace_s.map(|g| g.to_string());
-        if let Some(g) = &grace {
-            vars.push(("FRAGMENT_BLOB_GRACE_S", g.as_str()));
         }
         let uploads = self.upload_max_bytes.map(|n| n.to_string());
         if let Some(n) = &uploads {
@@ -663,6 +815,12 @@ impl Fleet {
         if !self.computer_internet {
             vars.push(("FRAGMENT_COMPUTER_INTERNET", "off"));
         }
+        if !self.door_internet {
+            vars.push(("FRAGMENT_DOOR_INTERNET", "off"));
+        }
+        if let Some(d) = &self.computer_disks {
+            vars.push(("FRAGMENT_COMPUTER_DISKS", d.as_str()));
+        }
         let unsaved = self.computer_unsaved_max_ms.map(|ms| ms.to_string());
         if let Some(ms) = &unsaved {
             vars.push(("FRAGMENT_COMPUTER_UNSAVED_MAX_MS", ms.as_str()));
@@ -678,6 +836,29 @@ impl Fleet {
         }
         write_dev_vars(project, &vars)
     }
+}
+
+/// `program`, started as a shell would start it: without what cargo told
+/// this process about its own package. `cargo xtask` is a `cargo run`,
+/// which sets `CARGO_MANIFEST_DIR`, `CARGO_MANIFEST_PATH` and
+/// `CARGO_PKG_*` for xtask, and a cargo started with them takes them for
+/// its own environment. A build script that reads one is rerun when it
+/// changes (ring's reads `CARGO_MANIFEST_DIR` and `CARGO_PKG_NAME`), so
+/// every build by hand after one of xtask's, and the other way round,
+/// built ring again, and reqwest and every crate of ours above them; and
+/// since `CARGO_MANIFEST_DIR` names the checkout, no build of them was
+/// good in another checkout. For cargo, and for what runs cargo:
+/// worker-build, and wrangler, whose build command for the cell is a
+/// `cargo run` of xtask (cell/wrangler.jsonc; `node::Node::command`).
+pub fn outside_cargo(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let mut cmd = Command::new(program);
+    for (name, _) in std::env::vars_os() {
+        let own_package = name.to_str().is_some_and(|n| n.starts_with("CARGO_PKG_") || n.starts_with("CARGO_MANIFEST_"));
+        if own_package {
+            cmd.env_remove(name);
+        }
+    }
+    cmd
 }
 
 /// Random hex from the OS.
@@ -889,6 +1070,9 @@ const RUNTIME_NAMED_WAIT: Duration = Duration::from_secs(30);
 /// (`node::VARS_CLEARED`). So wrangler never gets it.
 const WRANGLER_VARS_CLEARED: [&str; 1] = ["VSCODE_INSPECTOR_OPTIONS"];
 
+/// wrangler's switch for miniflare's local trace store (`Node::start`).
+const LOCAL_TRACES: &str = "X_LOCAL_OBSERVABILITY";
+
 /// A process this one started and stops itself (OpenBao): a termination
 /// signal's `kill_started` reaches it as it reaches every process below
 /// this one (tree.rs), so it needs no list of its own.
@@ -905,6 +1089,35 @@ impl std::ops::DerefMut for Started {
     fn deref_mut(&mut self) -> &mut Child {
         &mut self.0
     }
+}
+
+/// Makes the process `cmd` starts die with this one (Linux's parent-death
+/// signal, SIGKILL), however this one ends: a run killed outright leaves
+/// no node or OpenBao running, holding its ports and the run's state in RAM
+/// (`shm`) after the next run's start has swept it. It fires when the
+/// thread that spawns exits, so it is for processes started, as the node
+/// and OpenBao are, on a thread that lives as long as the process.
+pub fn dies_with_this_process(cmd: &mut Command) {
+    #[cfg(target_os = "linux")]
+    {
+        let parent = std::process::id() as libc::pid_t;
+        // SAFETY: prctl and getppid are async-signal-safe, and the closure
+        // allocates nothing.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                // this process ended between the fork and the prctl
+                if libc::getppid() != parent {
+                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                Ok(())
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = cmd;
 }
 
 /// Spawns `cmd` (`Started`); refused once the process is ending, when
@@ -953,7 +1166,9 @@ impl Node {
         let heard = Arc::new(front::Heard::default());
         let front = front::Front::serve(opts.listener.try_clone()?, heard.clone(), out.clone())?;
         let mut cmd = tools.wrangler()?;
-        cmd.arg("dev").arg("-c").arg(&config);
+        // the cell first, the Worker its port serves; the admin Worker
+        // beside it, in the same runtime, reached by the cell's binding
+        cmd.arg("dev").arg("-c").arg(&config).arg("-c").arg(admin_local_config(&opts.project));
         // its own port (its proxy's, which nothing here dials: the front
         // door goes to the runtime) and its inspector's, each of its own
         // picking (`0`): one picked for it and let go before it bound could
@@ -968,6 +1183,15 @@ impl Node {
         cmd.current_dir(&opts.project)
             .env("WRANGLER_LOG_PATH", &opts.log_dir)
             .env("WRANGLER_REGISTRY_PATH", opts.project.join(".wrangler/registry"));
+        // miniflare's local trace store: every invocation's trace in a
+        // SQLite of the node's state, for wrangler's local explorer, which
+        // nothing here reads. On this box's SSD it was most of what a node
+        // wrote (2026-11-19: a `computers` e2e run's workerd, 9.8 GB with
+        // it, 1.2 GB without). Off unless the caller's environment says
+        // otherwise (`X_LOCAL_OBSERVABILITY=true cargo xtask dev`).
+        if std::env::var_os(LOCAL_TRACES).is_none() {
+            cmd.env(LOCAL_TRACES, "false");
+        }
         for var in WRANGLER_VARS_CLEARED {
             cmd.env_remove(var);
         }
@@ -1124,6 +1348,83 @@ impl Drop for Node {
 
 #[cfg(test)]
 mod tests {
+    /// Goal: the cargo xtask starts is told nothing of xtask's own package,
+    /// so it builds as cargo run by hand does. Before, it inherited what
+    /// `cargo xtask` (a `cargo run`) sets for xtask, and ring's build
+    /// script, which reads `CARGO_MANIFEST_DIR` and `CARGO_PKG_NAME`, was
+    /// rerun whenever a build by hand followed one of xtask's or the other
+    /// way round: ring, reqwest and every crate of ours above them, built
+    /// again. Method: `env` started as xtask starts cargo, from this test,
+    /// for which `cargo test` sets the same variables. Valid: every other
+    /// variable is passed on, cargo's own settings among them.
+    #[test]
+    fn what_is_started_outside_cargo_is_told_nothing_of_this_package() {
+        for set in ["CARGO_MANIFEST_DIR", "CARGO_PKG_NAME", "CARGO_PKG_VERSION_MAJOR"] {
+            assert!(std::env::var_os(set).is_some(), "cargo sets {set} for this test, as it does for xtask");
+        }
+        let out = super::outside_cargo("env").env("CARGO_TERM_COLOR", "never").output().expect("env runs");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let names: Vec<&str> = text.lines().filter_map(|l| l.split_once('=')).map(|(name, _)| name).collect();
+        let own: Vec<&&str> = names.iter().filter(|n| n.starts_with("CARGO_PKG_") || n.starts_with("CARGO_MANIFEST_")).collect();
+        assert!(own.is_empty(), "passed on: {own:?}");
+        for kept in ["PATH", "HOME", "CARGO_TERM_COLOR"] {
+            assert!(names.contains(&kept), "{kept} is passed on: {names:?}");
+        }
+    }
+
+    /// Goal: a local node's config holds the container classes it runs,
+    /// and no other: wrangler builds every image its config names as it
+    /// boots. Valid: computers and doors, either, or neither (no image at
+    /// all). Invalid: computer images beside the config's own (dev's
+    /// Hermes) for a node that runs no computers. Method: the checked-in
+    /// config, written as a staged copy is.
+    #[test]
+    fn a_node_config_holds_only_the_containers_it_runs() {
+        let dir = std::env::temp_dir().join(format!("devstack-classes-{}", super::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = super::read_config(&super::cell_dir()).unwrap();
+        super::absolute_images(&mut config, &super::cell_dir()).unwrap();
+        std::fs::write(dir.join("wrangler.jsonc"), config.to_string()).unwrap();
+        std::fs::copy(super::cell_dir().join(super::ADMIN_CONFIG), dir.join(super::ADMIN_CONFIG)).unwrap();
+        let classes = |computers, doors| {
+            let path = super::write_local_config(&dir, &[], &[], &[], computers, doors, true).unwrap();
+            let config: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            config["containers"].as_array().unwrap().iter().map(|c| c["class_name"].as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(classes(true, true), [super::COMPUTER_CLASS, super::DOOR_CLASS]);
+        assert_eq!(classes(true, false), [super::COMPUTER_CLASS]);
+        assert_eq!(classes(false, true), [super::DOOR_CLASS]);
+        assert!(classes(false, false).is_empty(), "no container, so no image built at boot");
+        let hermes = [("hermes".to_string(), serde_json::json!({ "dockerfile": "/x/Dockerfile", "build_context": "/x" }))];
+        assert!(super::write_local_config(&dir, &[], &[], &hermes, false, false, true).is_err(), "a computer image for a node with no computers");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Goal: a wrangler node builds each image from a Dockerfile of the
+    /// project's own (labeled for it), and a celld node from the image's
+    /// own, so its krun engine is given the same image by every run.
+    /// Method: the checked-in config, written for each.
+    #[test]
+    fn only_a_wrangler_node_labels_its_images() {
+        let dir = std::env::temp_dir().join(format!("devstack-labels-{}", super::random_hex(6)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = super::read_config(&super::cell_dir()).unwrap();
+        super::absolute_images(&mut config, &super::cell_dir()).unwrap();
+        let source = config["containers"][0]["images"]["stub"]["dockerfile"].as_str().unwrap().to_string();
+        std::fs::write(dir.join("wrangler.jsonc"), config.to_string()).unwrap();
+        std::fs::copy(super::cell_dir().join(super::ADMIN_CONFIG), dir.join(super::ADMIN_CONFIG)).unwrap();
+        let stub = |own_images| {
+            let path = super::write_local_config(&dir, &[], &[], &[], true, false, own_images).unwrap();
+            let config: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+            config["containers"][0]["images"]["stub"]["dockerfile"].as_str().unwrap().to_string()
+        };
+        let wrangler = stub(true);
+        assert!(wrangler.starts_with(&super::containers::images_dir(&dir).display().to_string()), "{wrangler}");
+        assert!(std::fs::read_to_string(&wrangler).unwrap().contains(super::containers::PROJECT_LABEL));
+        assert_eq!(stub(false), source, "celld's: the image's own Dockerfile");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// Goal: a staged cell (dev's, the e2e's) holds every module its shim
     /// imports from beside it, as the source tree a deploy runs from does
     /// (a module left out failed the e2e's build: "Could not resolve
@@ -1131,17 +1432,72 @@ mod tests {
     /// relative imports, read, against `SHIM_FILES`.
     #[test]
     fn the_staged_shim_holds_what_it_imports() {
-        let entry = std::fs::read_to_string(super::cell_dir().join("entry.mjs")).expect("entry.mjs reads");
-        let mut beside: Vec<String> = entry
-            .lines()
-            .filter(|l| l.trim_start().starts_with("import ") || l.trim_start().starts_with("export ") && l.contains(" from "))
-            .filter_map(|l| l.split(" from \"./").nth(1))
-            .filter_map(|rest| rest.split('"').next())
-            .filter(|path| !path.starts_with("build/"))
-            .map(str::to_string)
-            .collect();
-        beside.insert(0, "entry.mjs".into());
-        assert_eq!(beside, super::SHIM_FILES, "SHIM_FILES is entry.mjs and what it imports from beside it");
+        let imports = |file: &str| -> Vec<String> {
+            let text = std::fs::read_to_string(super::cell_dir().join(file)).unwrap_or_else(|e| panic!("{file} reads: {e}"));
+            text.lines()
+                .filter(|l| l.trim_start().starts_with("import ") || l.trim_start().starts_with("export ") && l.contains(" from "))
+                .filter_map(|l| l.split(" from \"./").nth(1))
+                .filter_map(|rest| rest.split('"').next())
+                .filter(|path| !path.starts_with("build/"))
+                .map(str::to_string)
+                .collect()
+        };
+        // entry.mjs, then what each staged module imports from beside it,
+        // in the order first met (a module's own imports included: door.mjs's)
+        let mut beside = vec!["entry.mjs".to_string()];
+        let mut at = 0;
+        // bounded: each file enters once, and the cell has a handful
+        while at < beside.len() {
+            for i in imports(&beside[at]) {
+                if !beside.contains(&i) {
+                    beside.push(i);
+                }
+            }
+            at += 1;
+            assert!(at < 32, "the shim's modules are few");
+        }
+        assert_eq!(beside, super::SHIM_FILES, "SHIM_FILES is entry.mjs and what it imports from beside it, and theirs");
+    }
+
+    /// Goal: the admin Worker reaches every one of the cell's objects, by
+    /// the cell's own bindings' names and classes in the cell's script,
+    /// under the cell's compatibility date, and the cell's binding names
+    /// the admin, for whatever names a deployment gives the two; a config
+    /// out of that shape is refused, never guessed at. Method: the
+    /// checked-in configs, paired under a branch's names, then broken.
+    #[test]
+    fn the_admin_takes_the_cells_objects_from_the_cells_config() {
+        let cell_dir = super::cell_dir();
+        let mut cell = super::read_config(&cell_dir).unwrap();
+        cell["name"] = serde_json::json!("fragment-b");
+        let mut admin = super::read_admin_config(&cell_dir).unwrap();
+        assert!(admin.get("durable_objects").is_none() && admin.get("compatibility_date").is_none(), "the checked-in admin config names neither: the cell's are written in");
+        super::pair_admin(&mut cell, &mut admin, "fragment-b--admin").unwrap();
+        assert_eq!(cell["services"], serde_json::json!([{ "binding": super::ADMIN_BINDING, "service": "fragment-b--admin" }]));
+        assert_eq!(admin["name"], "fragment-b--admin");
+        assert_eq!(admin["compatibility_date"], cell["compatibility_date"]);
+        let ours = cell["durable_objects"]["bindings"].as_array().unwrap();
+        let theirs = admin["durable_objects"]["bindings"].as_array().unwrap();
+        assert!(ours.len() >= 8 && ours.len() == theirs.len(), "every class");
+        for (o, t) in ours.iter().zip(theirs) {
+            assert_eq!((&t["name"], &t["class_name"], &t["script_name"]), (&o["name"], &o["class_name"], &serde_json::json!("fragment-b")), "{t}");
+        }
+        assert!(admin.get("migrations").is_none(), "the admin defines no class");
+        assert_eq!((&admin["send_email"], &admin["assets"]), (&cell["send_email"], &cell["assets"]), "the mail and the release's files, as the cell's");
+        assert_eq!(admin["r2_buckets"], serde_json::json!([{ "binding": "STAGE", "bucket_name": "fragment-migrations-stage" }]), "the move's stages alone, not the blobs");
+        // refused: paired twice (the admin's config already names the cell's),
+        // a cell with no binding to it, or one with another service too
+        let mut again = admin.clone();
+        assert!(super::pair_admin(&mut cell, &mut again, "fragment-b--admin").unwrap_err().to_string().contains("names no compatibility_date"));
+        let mut lone = cell.clone();
+        lone.as_object_mut().unwrap().remove("services");
+        assert!(super::pair_admin(&mut lone, &mut super::read_admin_config(&cell_dir).unwrap(), "a").is_err());
+        let mut two = cell.clone();
+        two["services"].as_array_mut().unwrap().push(serde_json::json!({ "binding": "OTHER", "service": "x" }));
+        assert!(super::pair_admin(&mut two, &mut super::read_admin_config(&cell_dir).unwrap(), "a").unwrap_err().to_string().contains("one service"));
+        let mut foreign = super::read_config(&cell_dir).unwrap();
+        foreign["durable_objects"]["bindings"][0]["script_name"] = serde_json::json!("elsewhere");
+        assert!(super::pair_admin(&mut foreign, &mut super::read_admin_config(&cell_dir).unwrap(), "a").unwrap_err().to_string().contains("its own classes"));
     }
 
 

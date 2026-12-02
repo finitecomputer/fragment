@@ -20,7 +20,7 @@ fn bytes_of(n: usize, seed: u8) -> Vec<u8> {
 }
 
 pub fn blobs(s: &mut Suite, api: &Api) -> Result<()> {
-    if !s.section("blobs", &[crate::Need::Fakes]) {
+    if !s.section("blobs", &[crate::Need::Fakes, crate::Need::Levers]) {
         return Ok(());
     }
     let home = s.dir("blobs-home");
@@ -104,6 +104,16 @@ pub fn blobs(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("bytes that are not what they claim are refused", r.status == 400 && r.message().contains("hash to"), &r);
     let r = api.signed(&keys, "HEAD", &blob_path(&claimed), None)?;
     s.ok("and not kept", r.status == 404, &r);
+    // the store's own put: bytes that are not the hash they're named by are
+    // never kept under it, even for a moment a step could end in (Codex's
+    // round on 6f714bbde); the hash's own bytes are
+    let lever = |text: &str, sha: &str| api.unsigned("POST", "/api/test/blob-put", Some(&json!({ "text": text, "sha": sha })));
+    let (bad, good) = (lever("not these bytes", &sha256_hex(b"other bytes"))?, lever("these bytes", &sha256_hex(b"these bytes"))?);
+    s.ok(
+        "the blob store keeps no bytes under a hash that isn't theirs, as it stores them; its own bytes it keeps",
+        bad.status == 200 && bad.body["kept"] == false && bad.body["digest"] == sha256_hex(b"not these bytes") && good.body["kept"] == true,
+        json!({ "bad": bad.body, "good": good.body }),
+    );
     let tagged = bytes_of(1024, 7);
     let r = put_tagged(Some(&keys), &sha256_hex(&tagged), Some(&sha256_hex(&tagged)), tagged.clone())?;
     let stored = api.signed(&keys, "GET", &blob_path(&sha256_hex(&tagged)), None)?;
@@ -116,6 +126,10 @@ pub fn blobs(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("one whose payload tag names any other hash is 401", r.status == 401, &r);
     let r = put(None, &sha256_hex(&wrong), wrong.clone())?;
     s.ok("an unsigned upload is 401", r.status == 401, &r);
+    // a fragment never made: not found, as any read of it is
+    let url = format!("{}/api/f/{}--k3x9/blobs/{}", api.base, s.name("blobs-unmade"), sha256_hex(&wrong));
+    let r = api.call(Call { method: "PUT", url: url.clone(), body: Some(wrong.clone()), extra: vec![("authorization", keys.header_for_payload("PUT", &url, None, now_s()))], ..Call::default() })?;
+    s.ok("an upload to a fragment never made is 404", r.status == 404, &r);
 
     // a person's upload is at most what the platform tells its clients
     // (`limits` on the list: this fleet's own `UPLOAD_MAX_BYTES`); an
@@ -140,11 +154,14 @@ pub fn blobs(s: &mut Suite, api: &Api) -> Result<()> {
     let r = api.signed(&api.person()?, "GET", &blob_path(&sha), None)?;
     s.ok("a stranger cannot read a blob", r.status == 403, &r);
 
-    // a new version: the old bytes go once no branch names them
+    // a new version: the old bytes go once no branch names them for the
+    // grace period (a week here too: a test lever ages them past it, and
+    // brings in the poll pass that collects)
     let v2 = bytes_of(2 * 1024 * 1024, 2);
     std::fs::write(dir.join("site/clip.bin"), &v2)?;
     s.cli(api, &home, &["deploy", &name, "--dir", &dir_s]);
-    let gone = s.eventually(Duration::from_secs(30), || api.signed(&keys, "HEAD", &blob_path(&sha), None).is_ok_and(|r| r.status == 404));
+    let aged = || api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": name, "op": "age-blobs" }))).is_ok_and(|r| r.status == 200);
+    let gone = s.eventually(Duration::from_secs(30), || aged() && api.signed(&keys, "HEAD", &blob_path(&sha), None).is_ok_and(|r| r.status == 404));
     s.ok("a blob no branch names is deleted after its grace period", gone, "");
     let r = api.signed(&keys, "HEAD", &blob_path(&sha256_hex(&v2)), None)?;
     s.ok("the current version's bytes stay", r.status == 200 && r.header("content-length") == v2.len().to_string(), &r);

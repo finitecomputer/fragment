@@ -11,9 +11,10 @@ its home; everything that uses it reads it from there.
 |---|---|---|
 | The deployment's own: the host secret, the code.storage org key, WorkOS's client id and API key, Stripe's restricted key and webhook secret, a read-only Workers Observability key (the operators' glance reads the account's Workers Logs with it: an account API token with Workers Observability Read and nothing else), each model slot's key on an OpenAI-compatible API, each operator key, each connection's OAuth client secret | the account's Cloudflare Secrets Store, bound to the platform Worker by name (below) | Paul, or the coordinating session, with `cargo xtask secret`; deleting one is Paul's alone |
 | A fragment's secret (an app's API key, a webhook signing key) | the fragment's Durable Object, sealed | its editors (docs/api.md), who may set and list secrets but never read one; a connector's, its owner alone (`cell/src/doors.rs`), and removed when it installs other code (a fork: Paul, 2026-10-31) |
-| A person's own key for an `own` provider | their computer's Durable Object, sealed | the person; one with a sign-in is exchanged by the platform and sealed at once, never pasted; revoking it is the person's, at the provider |
-| A person's secret for their agents (a token, a bot's, a Nostr key) | their Vault, a Durable Object of theirs, sealed (below) | the person alone, never an agent: `PUT /api/vault/{secret}` (docs/api.md, "A person's Vault"); or the platform's own code for them (`vault::put`: FIN-463's hand-off) |
-| A sign-in under way (its PKCE verifier) | sealed in the computer (an own key's) or the registry (a connection's), until used or ten minutes pass | no one |
+| A SimpleX connector's inbox secret, as its door delivers with it | the connector's door (cell/door.mjs), in its Durable Object's own storage, unsealed, as a webhook's sender holds one: given by the connector's `connect`, filled at the egress, never told back | its owner, setting the connector's `SIMPLEX_DOOR_SECRET` and connecting again |
+| A person's own key for an `own` provider | their Vault, sealed (below; M16: a computer from before hands its own over once) | the person; one with a sign-in is exchanged by the platform and sealed at once, never pasted; revoking it is the person's, at the provider |
+| A person's secret for their agents and apps (a token, a bot's, a Nostr key) | their Vault, a Durable Object of theirs, sealed (below) | the person alone, never an agent: `PUT /api/vault/{secret}` (docs/api.md, "A person's Vault"); or the platform's own code for them (`vault::put`: FIN-463's hand-off) |
+| A sign-in under way (its PKCE verifier) | sealed in the person's Vault (an own key's; one begun before the move, in their computer) or the registry (a connection's), until used or ten minutes pass | no one |
 | A fragment's nostr key (an agent's too) and its push key | made and sealed in the fragment's Durable Object, opened only to sign | no one |
 | A person's connections (Google, …) | WorkOS Pipes, which holds and refreshes them; a computer's swap asks it for a short-lived token on each call (decision 22) | the person (docs/pipes-browser-binding.md) |
 | Browser sessions | the registry, as SHA-256 hashes; the tokens only in HttpOnly cookies | no one |
@@ -67,15 +68,21 @@ only from that computer's egress, toward that provider.
   (#814).
 - **Agents hold no key.** Model calls go through the platform's model
   route, which adds a deployment key toward that API alone; operator keys
-  and connections are swapped in at the computer's egress.
+  and connections are swapped in at the computer's egress. Each operator
+  key is locked at its vendor (scopes and a spend limit where offered),
+  and its catalog row's `deny` names the account-wide calls the vendor
+  can't scope away, which the swap never sends it on (docs/computers.md,
+  "Calls an operator key never goes on").
 
 ## A person's Vault
 
-FIN-466: a person keeps secrets on the platform, and their agents use
-them without holding them. One `Vault` Durable Object a person, named by
-their identity (cell/src/vault.rs), holds each by its name: its value
-sealed for that object, the hosts it may go to, where it goes on a
-request, and the agents that may use it (Paul, 2026-11-09: per agent).
+FIN-466: a person keeps secrets on the platform, and their agents and
+apps use them without holding them. One `Vault` Durable Object a person,
+named by their identity (cell/src/vault.rs), holds each by its name: its
+value sealed for that object, the hosts it may go to, where it goes on an
+agent's request, and the agents and apps that may use it (Paul,
+2026-11-09: per agent; 2026-11-21, option B: a person's secrets live in
+their Vault and never move, and an app's own stay with the app).
 
 - **A value goes in and never comes out.** No answer, list, log, event or
   wipe report names one; the person who set it cannot read it back.
@@ -98,13 +105,82 @@ request, and the agents that may use it (Paul, 2026-11-09: per agent).
   that secret's row beside the catalog (`Catalog::with`). A request to
   those hosts carrying no placeholder goes on as it came, its own
   `Authorization` (a git remote's basic auth) untouched.
+- **At most 8 hosts** (`fragment_core::vault::room`): a computer's egress
+  takes 128 intercept entries, each host 2 (caught on HTTPS), so the
+  platform's own, the catalog's (at most 43) and a Vault within its 8
+  always fit at a start, with room for 8 more a running container gains
+  (`fragment_core::computer::egress`). A secret that
+  would send the Vault to a ninth distinct host is refused (400), with a
+  value or without, in words that say so; a host another secret goes to
+  costs nothing more. A catalog's host counts as any other, since a
+  computer registers each Vault host as its own, so a deploy that changes
+  the catalog never moves a Vault over its share. A Vault over the cap from
+  before it is refused only a host it does not go to yet, so each secret
+  may still be set again as it is, or narrowed.
+- **An app uses one by the name its code fills** (FIN-615, PR 12): its
+  person binds it to an app of theirs as `{app, key}` (`apps`; `fragment
+  vault set … --app <fragment>=<KEY>`), and that app's `job.fetch` fills
+  `{{KEY}}` with it where the app holds no secret of its own by that
+  name. Its own comes first, so a team's or an org's app keeps its keys
+  with no Vault of anyone's, and an app that holds its keys waits on no
+  hop. Otherwise the app asks its owner's Vault (`vault/lent`), never
+  another's, which answers only the one secret bound to that app as KEY
+  (one secret binds an app's key: 409 for a second), toward one of its
+  hosts, and the app checks its fetch against those hosts as against its
+  own secret's; its answer and failures name the value as `{{KEY}}`, as
+  for its own. A Nostr key is no app's (it signs, and never leaves). An
+  app shared by link or public is lent nothing while its link opens it
+  (a key is reach: FIN-352). Whoever edits the app's code can make it
+  use the key toward its hosts (the binding is its owner's grant to that
+  app), so the CLI says so where it binds one. An app's inbox-verification
+  keys stay its own.
+- **A grant is its life's, not its name's** (FIN-678; Paul, 2026-12-01:
+  what is bound to a fragment or agent is bound to its life, its npub).
+  Its person names agents and apps by their fragments' names; as a secret
+  is set or lent, the Vault asks each named fragment its life (the
+  identity its agent acts as, else its npub: `LifeOf`) and keeps it in
+  `lives` (`agents` and `apps` each their own, so a lend to an app never
+  renews an agent's grant of the same name), null for a name no fragment
+  holds then. Each use names the life asking: the computer an agent's
+  identity, an app its npub (`fragment_core::vault::life_use`). A fragment
+  deleted and made again under the name uses none of it until its person
+  sets the secret again; it fails as one not granted (an agent's request
+  403, an app's job "needs" the key). A grant from before lives were kept
+  binds to the first life that uses it, the one holding the name (as the
+  release before gave it), so no agent or app loses one; a delete marks
+  each such grant to its name as the ended life's (`vault/ended`,
+  `fragment_core::vault::ended`), so the name made again binds none. That
+  mark is best effort, as the invites' forget is. A job's fills and its
+  send ask as the life its run began in, and a step whose life ended
+  meanwhile keeps nothing.
 - **A Nostr key signs, never leaves** (`place: {"sign": "nip98"}`): the
   Vault answers a fresh NIP-98 event over the request as it goes (its
   https URL, method and body's SHA-256) in `Authorization: Nostr …`, and
   such a request carries no other placeholder.
 - **Echoes are hidden**: an answer to a request a Vault filled is read
-  whole (not an event stream, at most 8 MiB) and each value it echoes
-  named `{{name}}`, as a job's fetch names its own.
+  whole (text, at most 8 MiB) and each value it echoes named `{{name}}`,
+  as a job's fetch names its own; one that streams as it is made (an event
+  stream, newline-delimited JSON, audio, video, an image, octet-stream) is
+  named as it streams, each value's own bytes. The operator's keys on the
+  request are named first, in a pass of their own, so a value its person
+  chose never cuts into one (`secrets::redact_passes`).
+- **Their own keys are its too** (M16), each its own kind (Paul,
+  2026-11-18): one per `own` provider of the catalog, used by every agent
+  of theirs not narrowed from it, as before. Its person sets or removes
+  one (`PUT`/`DELETE /api/connections/{provider}/key`, or a sign-in's
+  finish, whose verifier the Vault keeps sealed ten minutes); a removal is
+  kept as one. Their computer's swap asks the Vault for the key as each
+  request goes, beside its ask of the agent's fragment, and the view lists
+  which they hold. Neither asks a computer.
+- **A computer from before the move hands its own keys over** once, at
+  its owner's next read of it or of their connections, or its agent's
+  next call through one (never a start, an exit, a takeover or its
+  guest's request): it opens each, sends it to their Vault in one
+  hop between the two, logs only providers and counts, and deletes it
+  whether the Vault took it or not. The Vault takes one only where its
+  person set or removed none since, so a key sent late, or again, never
+  replaces what they said. One the Vault did not answer for stays owed. A
+  sign-in begun on a computer before the move finishes from there.
 - **A wipe empties it** with their ledger, and keeps the row that says so.
 - **An old finite.computer agent's keys come in once** (FIN-463 F11;
   docs/migrations.md, "The secrets hand-off"): on its person's Yes, the
@@ -112,17 +188,83 @@ request, and the agents that may use it (Paul, 2026-11-09: per agent).
   (`vault/handoff`), and keeps a receipt in the same turn, so a retry
   never puts back one they removed or moved since. A hand-off never
   takes the name of another agent's secret.
-- **A secret moves out once, whole**: its person may move one into a
-  fragment they edit as that fragment's secret (`fromVault` on `PUT
-  /api/f/{name}/secrets/{KEY}`; `fragment secret set … --from-vault`), as
-  a Telegram bot's token moves into its connector. The Vault claims the
-  value for that one destination as the move reads it; the fragment keeps
-  it, then the Vault removes it, for its claimant alone. So it has one
-  home and is never lost between: a move into anywhere else is refused
-  (409) while the claim stands, and the same move again finishes one cut
-  short. A claim has no clock; setting the secret again with a value, or
-  removing it, ends it (`fragment_core::vault::Claimed`); set again with
-  no value, the value claimed is the one held, and its claim stands. A Nostr key never moves.
+- **It never moves out** (Paul, 2026-11-21, option B; FIN-615, PR 13): a
+  person's secret stays in their Vault, which lends it where it is used.
+  No route copies a value out of it (`fromVault` is gone: a body naming
+  it is 400).
+- **Its person's word, never a page's**: a lend is asked from the
+  platform's own pages (the shell's session on its own origin) or their
+  own key, never from a fragment's page. A page runs its authors' code
+  with its visitor's session, and an author may be the visitor's own
+  agent, so a page's call says nothing of what they want. The Telegram
+  connector's setup page asks Settings to lend its bot instead
+  (`vault-lend`, frame-messages.js): Settings lends only the bot it
+  offered that frame, to that connector, and the Vault keeps it.
+
+### An agent asks
+
+An agent that needs a secret asks its person for it (`fragment vault ask
+<name> --why "…" [--to <host>]`; docs/api.md, "A person's Vault"), the
+way T3 Code's secret prompt does: the agent never sees what they give.
+
+- **The card is the platform's.** The ask waits in the person's Vault and
+  shows as one of their notices (`vault/notices`), in the band the shell
+  draws above their chat, and at its own link on the platform
+  (`SecretAsk.url`, `/vault/ask/{id}`): an agent chatting through Telegram
+  or SimpleX asks with `--no-wait`, sends the link, and waits with
+  `fragment vault wait <id>`. A client that draws no field (iOS today)
+  is sent that link (Open) in place of the field and the grant, so
+  nothing is granted from a card that may hide what it grants. A chat, an
+  app or a fork of either draws no part of the card, so no app code ever
+  has the field.
+- **The paste goes to the Vault alone**: from the shell's page to `POST
+  /api/vault/asks/{id}`, sealed there in the same turn, never in a chat's
+  records, a log or an answer. The page keeps it in its input only while
+  that card shows (a card whose grant changed is a new, empty field), and
+  empties it once posted.
+- **Only the person asked answers**, from their own session; an agent,
+  theirs or another's, is refused, and anyone else finds no ask.
+- **A new secret, or one already kept.** For a new name (`held: "none"`)
+  the card has the masked field, Save and Decline: Save makes the secret
+  toward the hosts asked, for the asking agent alone. For a name the
+  person keeps, it has Allow and Decline and no field, and says what an
+  Allow adds (this agent, new hosts, and that its other agents could send
+  there too): Allow keeps the sealed value and its place. Either answer
+  carries the secret's revision as the card showed it (`held`); one that
+  changed since is refused (409), checked again after a seal. An ask is
+  checked as its answer's write will be, and refused as the agent asks,
+  in the same words, with no card drawn, when that write would be: a new
+  secret in a Vault that keeps 64, an Allow past a secret's own 8 hosts or
+  16 agents, or either taking the Vault past its 8 hosts (above: every
+  distinct one, the catalog's too). No one is asked to answer what the
+  write would refuse. So a refusal can tell an agent its person's Vault is
+  full, or that it keeps a name: an ask reaches only the asking agent's
+  own person's Vault, and their agents may see everything they have
+  (decision 44), never a value. The person changes or removes a secret in
+  Settings → Secrets, each change or removal made only onto the secret as
+  its sheet shows it (`held`, 409 otherwise, and the sheet is drawn again
+  from what the Vault holds), or with `fragment vault set|list|rm`. Such a
+  change keeps each grant it leaves on the life it was given, and grants an
+  agent it adds the life that agent holds now. An agent made again since
+  shows as without access, and only its person turning it on again
+  (`renew`) grants it as it is now. The CLI's set again grants each named
+  fragment the life it holds now.
+- **It grants the agent that asked, as it asked**: an answer gives the
+  asking agent the life it asked as (its identity then), and every other
+  agent and app the secret grants keeps its own life (FIN-678), so an
+  Allow never renews a grant to a fragment made again since. An agent made
+  again since it asked is another: its ask ends (409) and grants nothing.
+- **It ends**: saved, declined, or after ten minutes unanswered (or asked
+  again by the same agent for the same name). At most 8 wait on a person,
+  and their Vault keeps at most 64, ended ones an hour.
+- **Kept beside the Vault's tables, not in them**: each ask is a key of the
+  Vault's own key-value storage (`ask:<id>`), so its schema has no step
+  for asks. A release from before them never reads those keys and, rolled
+  back to, serves the Vault as it was. A wipe deletes them with the rest;
+  one by such a release leaves them, and the Vault, wiped, deletes them
+  before anything reads it again.
+  The agent's CLI then reads its computer's view, which arms the egress
+  for the new hosts, and prints the stand-in (`fck_<name>_<tag>`).
 
 ## The Secrets Store
 
@@ -176,7 +318,11 @@ bytes or more), uploaded as the Worker secret `FRAGMENT_TEST_SECRET` on a
 honours none at run time. The hosted e2e sends it in
 `x-fragment-test-secret` to the platform's host alone. It reaches only
 e2e people (`<name>@e2e.test`) and `e2e-…` fragments, within a daily
-limit, so one that leaked touches no one real. Rotate it by changing the
+limit; the levers that add a member or post as one act for e2e people
+and their agents alone, on fragments e2e people own, so one that leaked
+adds no real person anywhere and posts as no one real. Other fragment
+levers check only the `e2e-` label, which is not reserved (docs/api.md,
+Test levers). Rotate it by changing the
 file and deploying the branch. Dropping the file from the config leaves
 the Worker secret as it was: remove it with `wrangler secret delete
 FRAGMENT_TEST_SECRET --name fragment-<branch>`.

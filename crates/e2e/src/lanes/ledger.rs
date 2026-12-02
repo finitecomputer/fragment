@@ -81,14 +81,21 @@ const BROWSER_MEMOS: [(&str, &[u8]); 4] = [
 const MEMO_SECONDS: (f64, f64) = (1.9, 2.2);
 
 /// Whether `milli` thousandths of a neuron is what the route charges for
-/// `lo..=hi` seconds of audio (fragment_core::transcribe::usage_of).
+/// `lo..=hi` seconds of audio (fragment_core::transcribe::usage_of), on
+/// Workers AI's Whisper at its price (`crate::whisper_slot`).
 fn charged_for(milli: u64, (lo, hi): (f64, f64)) -> bool {
-    let at = |seconds: f64| fragment_core::transcribe::usage_of(&json!({ "transcription_info": { "duration": seconds } }));
+    let at = |seconds: f64| fragment_core::transcribe::usage_of(&whisper(), &json!({ "text": "", "transcription_info": { "duration": seconds } }));
     match (at(lo), at(hi)) {
         (Some(Usage::Neurons { milli: lo }), Some(Usage::Neurons { milli: hi })) => (lo..=hi).contains(&milli),
         _ => false,
     }
 }
+/// The transcription slot the node names, and a deployment the hosted lane
+/// meets: Workers AI's Whisper at its price (`crate::whisper_slot`).
+pub(super) fn whisper() -> fragment_core::transcribe::Slot {
+    fragment_core::transcribe::slot_of(&mut json!({ "transcription": crate::whisper_slot() })).expect("the e2e's slot is a deployment's").expect("named")
+}
+
 /// Its decisions (fragment_core::decide).
 const DECIDE_ROUTE: &str = "/api/models/v1/decide";
 const GLM: &str = "@cf/zai-org/glm-5.3";
@@ -445,6 +452,28 @@ pub fn ledger_lane(s: &mut Suite, api: &Api) -> Result<()> {
         skipped,
         json!({ "cards": super::site::cards(api, &guest_app), "events": super::site::event_kinds(api, &guest, &guest_app), "skipsBefore": skips_before }),
     );
+    // a canceled seat makes no new fragment (`permit::guest`), but an app
+    // made before is written to and shot as before: its card is a write's
+    if s.shoots_cards() {
+        let lapsed = api.person()?;
+        let comped = api.signed(&s.operator, "POST", "/api/admin/seats", Some(&json!({ "email": Api::email_of(&lapsed), "kind": "seat" })))?;
+        let seat = comped.body["seat"]["id"].as_str().unwrap_or("").to_string();
+        anyhow::ensure!(comped.status == 200 && s.eventually(wait, || ledger(api, &lapsed)["seat"] == "active"), "a comped seat: {comped}");
+        let app = s.named(api, &lapsed, "ledger-lapsed")?;
+        let c = s.create(api, &lapsed, &app)?;
+        ship(s, &c, LEDGER_APP, LEDGER_JSON);
+        landed(s, api, &lapsed, &app, wait);
+        let ended = api.signed(&s.operator, "DELETE", &format!("/api/admin/seats/{seat}"), None)?;
+        anyhow::ensure!(ended.status == 200 && s.eventually(wait, || ledger(api, &lapsed)["seat"] == "canceled"), "its comp ended: {ended}");
+        s.commit(&c, &[("notes/lapsed.md", Some(b"a canceled seat deploys"))]);
+        let live = s.deploy(&c);
+        let card = super::site::card_showing(s, api, &lapsed, &app, &live);
+        s.ok(
+            "a canceled seat's app, made before, still gets its deploy's preview card (a write's, not a new fragment's)",
+            card.is_some(),
+            json!({ "ledger": ledger(api, &lapsed), "events": super::site::event_kinds(api, &lapsed, &app) }),
+        );
+    }
 
     // ---- an AI step: gated, then charged after it from the usage it reported
     let name = s.named(api, &owner, "ledger")?;
@@ -868,9 +897,11 @@ pub fn ledger_lane(s: &mut Suite, api: &Api) -> Result<()> {
     );
     gate_waits_on_no_ledger(s, api, &hand, &owner_id)?;
     cap_mid_stream(s, api, wait)?;
+    reads_write_nothing(s, api, &operator)?;
+    racing_calls(s, api, wait)?;
     fallback(s, api, &hand, &owner_id, wait)?;
     let r = api.signed(&hand, "POST", route, Some(&json!({ "model": "high", "messages": [{ "role": "user", "content": "hi" }] })))?;
-    s.ok("the high tier is refused, saying why (decision 23)", r.status == 400 && r.message().contains("high tier is off"), &r);
+    s.ok("a model that is no route's and no model's id (high) is refused, naming those it may (400)", r.status == 400 && r.message().contains("GET /v1/models lists them"), &r);
     by_id(s, api, &hand, &owner, &owner_id, wait)?;
     vision(s, api, wait)?;
     transcription(s, api, wait)?;
@@ -884,15 +915,13 @@ pub fn ledger_lane(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("a call names only a fragment its agent is in", r.status == 403, &r);
     api.signed(&owner, "PUT", &format!("/api/f/{name}/members/{}", fragment_core::npub::encode(hand.pubkey_hex())), Some(&json!({ "role": "editor" })))?;
     api.signed(&owner, "PUT", &format!("/api/f/{name}/cap"), Some(&json!({ "id": "c4", "micros": 1_000 })))?;
-    let for_visitor = || api.signed(&hand, "POST", &format!("{route}?fragment={}&for={}", url_enc(&name), url_enc(&visitor_id)), Some(&chat(false)));
-    forget_gate(api, &owner_id)?;
-    let first = for_visitor()?;
-    let taught = gate_hears(s, api, &owner_id, "refused");
-    let r = for_visitor()?;
+    // `for` names only the agent's own owner (permit::may_act_for): a turn
+    // naming anyone else is refused as it is signed, before any fragment
+    let r = api.signed(&hand, "POST", &format!("{route}?fragment={}&for={}", url_enc(&name), url_enc(&visitor_id)), Some(&chat(false)))?;
     s.ok(
-        "an agent turn for someone else in a fragment past its cap: the first, its gate cold, goes on; the next is refused, 402",
-        first.status == 200 && taught && r.status == 402 && r.message().contains("cap this month"),
-        json!({ "first": first.status, "taught": taught, "next": r.body }),
+        "an agent turn naming someone other than its owner (`for`) is refused, 403",
+        r.status == 403 && r.message().contains("its own owner"),
+        &r,
     );
     let r = api.signed(&hand, "POST", &format!("{route}?fragment={}&for={}", url_enc(&name), url_enc(&owner_id)), Some(&chat(false)))?;
     s.ok("and one for its owner goes on", r.status == 200, &r);
@@ -1010,7 +1039,7 @@ fn by_id(s: &mut Suite, api: &Api, hand: &Keys, owner: &Keys, owner_id: &str, wa
         &r,
     );
     let r = api.call(Call { method: "POST", url: format!("{}{MODEL_ROUTE}", api.base), body: Some(say(GLM).to_string().into_bytes()), content_type: Some("application/json"), keys: Some(hand), extra: vec![("x-fragment-tier", "cheapest".into())], ..Call::default() })?;
-    s.ok("a tier said that is none is refused (400)", r.status == 400 && r.message().contains("x-fragment-tier names a tier"), &r);
+    s.ok("a route said that is none is refused, naming the routes (400)", r.status == 400 && r.message().contains("x-fragment-tier names one of this deployment's routes: cheap, medium"), &r);
     let r = api.signed(hand, "GET", MODELS_ROUTE, None)?;
     let listed: Vec<&str> = r.body["data"].as_array().into_iter().flatten().filter_map(|m| m["id"].as_str()).collect();
     s.ok(
@@ -1093,6 +1122,101 @@ fn cap_mid_stream(s: &mut Suite, api: &Api, wait: Duration) -> Result<()> {
         "a cap reached mid-stream: the stream, begun with its gate cold, ends whole ([DONE]) and is charged once; the refusal heard beside it stops the next call (402) before its vendor call",
         streamed.status == 200 && streamed.text.contains("data: [DONE]") && taught && charged && next.status == 402 && s.ai.calls().len() == calls,
         json!({ "taught": taught, "charged": aig().len() - before, "next": next.body }),
+    );
+    Ok(())
+}
+
+/// What a ledger has written (the `writes` lever): its rows since its
+/// activation began, as SQLite counts them, and whether it holds a head.
+fn writes(api: &Api, identity: &str) -> Result<Value> {
+    let r = api.unsigned("POST", "/api/test/ledger", Some(&json!({ "identity": identity, "op": "writes" })))?;
+    anyhow::ensure!(r.status == 200 && r.body["rows"].is_u64(), "the writes lever on {identity}: {r}");
+    Ok(r.body)
+}
+
+/// A read writes nothing (F14): a ledger's first call makes it, writing
+/// its head; after that its gate (`may-spend`) and its status read the
+/// head as last written and answer, writing no row, head or alarm. Its
+/// person has no fragment, so nothing of theirs is metered while it is
+/// counted, and is a guest, whose creates their ledger's gate refuses,
+/// asked each time (a create's gate keeps no answer).
+fn reads_write_nothing(s: &mut Suite, api: &Api, operator: &Keys) -> Result<()> {
+    let reader = api.person()?;
+    let reader_id = api.identity(&reader)?;
+    let unmade = writes(api, &reader_id)?;
+    let first = ledger(api, &reader);
+    let made = writes(api, &reader_id)?;
+    s.ok(
+        "a ledger's first call, a read of its status, makes it: its head written, a new person's default plan (a seat here)",
+        unmade["head"] == false && made["head"] == true && made["rows"].as_u64() > unmade["rows"].as_u64() && first["plan"] == "seat",
+        json!({ "unmade": unmade, "made": made, "first": first }),
+    );
+    let guest = api.signed(operator, "POST", &format!("/api/ledger/{reader_id}/plan"), Some(&json!({ "id": "reader-guest", "plan": "guest" })))?;
+    anyhow::ensure!(guest.status == 200, "the reader made a guest: {guest}");
+    let name = s.named(api, &reader, "ledger-reader")?;
+    let before = writes(api, &reader_id)?;
+    let mut answers = Vec::new();
+    // bounded: three of each
+    for _ in 0..3 {
+        let create = api.create(&reader, &name)?;
+        answers.push((create.status, create.error().to_string(), ledger(api, &reader)));
+    }
+    let after = writes(api, &reader_id)?;
+    let refused = answers.iter().all(|(status, error, _)| *status == 403 && error == "forbidden");
+    let same = answers.iter().all(|(_, _, read)| *read == answers[0].2) && answers[0].2["plan"] == "guest";
+    s.ok(
+        "then its reads write nothing: three creates its gate refuses (`may-spend`) and three reads of its status leave every row as it was, each answering as the first",
+        refused && same && after["rows"] == before["rows"] && after["head"] == true,
+        json!({ "before": before, "after": after, "answers": answers.iter().map(|(status, _, read)| json!([status, read])).collect::<Vec<_>>() }),
+    );
+    // its alarm lost (a sweep that failed, its retry unset too): the sweep
+    // rolls each month, and a month's credit pays a debt, so a read sets it
+    // again, as a change would
+    let lost = api.unsigned("POST", "/api/test/ledger", Some(&json!({ "identity": reader_id, "op": "lose-alarm" })))?;
+    let without = writes(api, &reader_id)?;
+    let read = ledger(api, &reader);
+    let with = writes(api, &reader_id)?;
+    s.ok(
+        "a ledger whose alarm was lost has it set again by its next read, so its sweep still rolls each month; the read answers as before",
+        lost.status == 200 && without["alarm"] == false && with["alarm"] == true && read == answers[0].2,
+        json!({ "without": without, "with": with, "read": read }),
+    );
+    Ok(())
+}
+
+/// Two paid calls racing (F14: the gate reads, writing nothing): a
+/// payer's agent's two model calls at once, the gate cold, the payer's
+/// ledger asked beside each, are each charged once, and the balance moves
+/// by both charges and nothing else.
+fn racing_calls(s: &mut Suite, api: &Api, wait: Duration) -> Result<()> {
+    let payer = api.person()?;
+    let payer_id = api.identity(&payer)?;
+    let hand = Keys::generate();
+    let reg = "/api/identities";
+    let r = api.signed(&payer, "POST", reg, Some(&json!({ "kind": "agent", "proof": api.proof(&hand, "POST", reg, &payer) })))?;
+    anyhow::ensure!(r.status == 200, "an agent of the payer's: {r}");
+    let before = ledger(api, &payer);
+    forget_gate(api, &payer_id)?;
+    let call = || api.signed(&hand, "POST", MODEL_ROUTE, Some(&hello()));
+    let (a, b) = std::thread::scope(|t| {
+        let a = t.spawn(call);
+        let b = t.spawn(call);
+        (a.join().expect("a racing call's thread"), b.join().expect("a racing call's thread"))
+    });
+    let (a, b) = (a?, b?);
+    let aig = || entries(api, &payer_id, "aig:");
+    let both = s.eventually(wait, || aig().len() == 2);
+    let charges: Vec<i64> = aig().iter().filter_map(charged).collect();
+    let after = ledger(api, &payer);
+    s.ok(
+        "two paid calls racing, the gate cold and the payer's ledger asked beside each: each is charged once, and the balance moves by both charges and nothing else",
+        a.status == 200
+            && b.status == 200
+            && both
+            && charges.len() == 2
+            && charges.iter().all(|c| *c > 0)
+            && m(&before, "balanceMicros") - m(&after, "balanceMicros") == charges.iter().sum::<i64>(),
+        json!({ "calls": [a.status, b.status], "charges": charges, "before": before, "after": after }),
     );
     Ok(())
 }
@@ -1286,7 +1410,7 @@ fn transcription_form(fields: &[(&str, &str)], audio: &[u8]) -> Vec<u8> {
 }
 
 /// A transcription, signed by `keys`: the form's fields and its audio.
-fn transcription_call(api: &Api, keys: &Keys, fields: &[(&str, &str)], audio: &[u8]) -> Result<Reply> {
+pub(super) fn transcription_call(api: &Api, keys: &Keys, fields: &[(&str, &str)], audio: &[u8]) -> Result<Reply> {
     api.call(Call {
         method: "POST",
         url: format!("{}{TRANSCRIBE_ROUTE}", api.base),
@@ -1613,6 +1737,26 @@ fn meters(s: &mut Suite, api: &Api, wait: Duration) -> Result<()> {
         acked && new.len() == 1 && new[0]["entry"]["row"]["usage"]["count"].as_i64() >= Some(3) && m(&after, "charged") - m(&before, "charged") == charged,
         json!({ "before": before, "after": after, "new": new }),
     );
+    // a life's end takes its open minute's count with it: the name made
+    // again counts only its own requests, never the deleted life's
+    let held = 10;
+    for _ in 0..held {
+        api.op(&owner, &name, "notes", "q", json!({}))?;
+    }
+    let open = lever(api, &name, "meter", json!({}))?.body;
+    let deleted = api.signed(&owner, "DELETE", &format!("/api/f/{name}"), None)?;
+    s.create(api, &owner, &name)?;
+    let again = lever(api, &name, "meter", json!({}))?.body;
+    let counted = |state: &Value| -> i64 {
+        let open: i64 = state["counted"].as_array().into_iter().flatten().filter_map(|m| m["count"].as_i64()).sum();
+        let closed: i64 = state["rows"].as_array().into_iter().flatten().filter(|r| r["ref"].as_str().is_some_and(|r| r.starts_with("req:"))).filter_map(|r| r["usage"]["count"].as_i64()).sum();
+        open + closed
+    };
+    s.ok(
+        "a fragment deleted with its minute's requests still counting: the name made again counts none of them",
+        counted(&open) >= held && deleted.status == 200 && counted(&again) < held,
+        json!({ "before the delete": open, "deleted": deleted.status, "made again": again }),
+    );
     let _ = c;
     Ok(())
 }
@@ -1630,7 +1774,10 @@ fn meters(s: &mut Suite, api: &Api, wait: Duration) -> Result<()> {
 /// (`BROWSER_MEMOS`: WebM/Opus, MP4/AAC fragmented and plain, Ogg/Opus),
 /// which the route sends on as it came, printing what it heard, each
 /// charged at its length (`MEMO_SECONDS`; on the fakes, which decode no
-/// audio, its bytes at 16 kbps). Five paid calls.
+/// audio, its bytes at 16 kbps). Five paid calls. A deployment whose slot
+/// is an OpenAI-compatible API's (preview's, Tinfoil's Whisper) is charged
+/// at that slot's own price (`transcribe::COST`), which the lane does not
+/// know: it checks the charge was made, and prints it.
 pub fn transcribe_lane(s: &mut Suite, api: &Api) -> Result<()> {
     if !s.section("transcribe", &[crate::Need::Models, crate::Need::Levers]) {
         return Ok(());
@@ -1646,14 +1793,17 @@ pub fn transcribe_lane(s: &mut Suite, api: &Api) -> Result<()> {
     let r = transcription_call(api, hand, &[("model", "whisper"), ("response_format", "json")], &memo)?;
     let shape = r.headers.get("x-fragment-answer-shape").and_then(|v| v.to_str().ok()).unwrap_or("(none)").to_string();
     println!("      (transcribed: {} {}; Whisper's answer: {shape})", r.status, r.text.chars().take(200).collect::<String>());
-    let heard = |e: &Value| charged(e).is_some() && usage(e)["kind"] == "neurons" && usage(e)["milli"].as_u64().is_some_and(|m| (1_400..=1_700).contains(&m));
+    // Workers AI's Whisper at its neurons a minute, or an
+    // OpenAI-compatible slot at its own price
+    let own_price = |e: &Value| charged(e).is_some_and(|c| c > 0) && usage(e)["kind"] == "key" && usage(e)["key"] == fragment_core::transcribe::COST;
+    let heard = |e: &Value| own_price(e) || (charged(e).is_some() && usage(e)["kind"] == "neurons" && usage(e)["milli"].as_u64().is_some_and(|m| (1_400..=1_700).contains(&m)));
     s.eventually(Duration::from_secs(60), || !entries(api, &owner_id, "aig:").is_empty());
     let aig = entries(api, &owner_id, "aig:");
     for e in &aig {
         println!("      (its charge: usage {} charge {:?})", usage(e), charged(e));
     }
     s.ok(
-        "the model route transcribes a memo on the deployment's Whisper, answered in OpenAI's shape and charged at the 2 s it heard, in neurons",
+        "the model route transcribes a memo on the deployment's Whisper, answered in OpenAI's shape and charged at the 2 s it heard in neurons, or at its slot's own price",
         r.status == 200 && r.body["text"].is_string() && aig.len() == 1 && aig.iter().all(heard),
         json!({ "status": r.status, "answer": r.text.chars().take(300).collect::<String>(), "shape": shape, "entries": aig }),
     );
@@ -1675,7 +1825,7 @@ pub fn transcribe_lane(s: &mut Suite, api: &Api) -> Result<()> {
             false => MEMO_SECONDS,
         };
         let newest = aig.iter().find(|e| !earlier.contains(e));
-        let charged_its_length = newest.is_some_and(|e| charged(e).is_some() && usage(e)["kind"] == "neurons" && usage(e)["milli"].as_u64().is_some_and(|m| charged_for(m, seconds)));
+        let charged_its_length = newest.is_some_and(|e| own_price(e) || (charged(e).is_some() && usage(e)["kind"] == "neurons" && usage(e)["milli"].as_u64().is_some_and(|m| charged_for(m, seconds))));
         s.ok(
             &format!("a memo in {browser} is heard on the deployment's Whisper, and charged at its length ({:.2} to {:.2} s)", seconds.0, seconds.1),
             r.status == 200 && r.body["text"].is_string() && aig.len() == before + 1 && charged_its_length,
@@ -1695,7 +1845,7 @@ mod tests {
     /// on the fakes, Whisper's 2 s.
     #[test]
     fn a_memo_is_charged_at_its_length() {
-        let milli = |seconds: f64| match fragment_core::transcribe::usage_of(&json!({ "transcription_info": { "duration": seconds } })) {
+        let milli = |seconds: f64| match fragment_core::transcribe::usage_of(&whisper(), &json!({ "text": "", "transcription_info": { "duration": seconds } })) {
             Some(Usage::Neurons { milli }) => milli,
             other => panic!("{seconds} s is {other:?}"),
         };

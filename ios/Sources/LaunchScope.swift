@@ -9,9 +9,12 @@ struct LaunchScope: Sendable {
     let keychainService: String
     let supportFolder: String
     let loopbackOnly: Bool
+    /// Whether it opens on the splash (`LaunchSplash`): a UI test's opens
+    /// on the app at once, with nothing to wait out.
+    var splashes = true
 
     static let app = LaunchScope(keychainService: "build.finite.fragment.device", supportFolder: "Finite", loopbackOnly: false)
-    static let uiTest = LaunchScope(keychainService: "build.finite.fragment.device.ui-test", supportFolder: "Finite-UITest", loopbackOnly: true)
+    static let uiTest = LaunchScope(keychainService: "build.finite.fragment.device.ui-test", supportFolder: "Finite-UITest", loopbackOnly: true, splashes: false)
     static let current: LaunchScope = {
         #if DEBUG
         if ProcessInfo.processInfo.arguments.contains("--ui-test") { return .uiTest }

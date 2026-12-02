@@ -116,10 +116,14 @@ pub struct MySeat {
     #[serde(default)]
     pub pays: bool,
     pub offered: Vec<OfferedSeat>,
+    /// Their org pays Finite by invoice (an operator's mark, `Invoiced`):
+    /// its seats are comps, and no card pays for it.
+    #[serde(default)]
+    pub invoiced: bool,
 }
 
 /// `GET /api/seat`'s answer: `MySeat`, whether they are a guest
-/// (`fragment_core::org::guest`), and what is sold, for a page to show:
+/// (`fragment_core::permit::guest`), and what is sold, for a page to show:
 /// none where nothing is (no Stripe: billing off, every seat a comp).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -175,9 +179,50 @@ pub struct OrgView {
     pub created_at: i64,
     pub members: Vec<OrgMember>,
     /// Who pays: the person whose Checkout made its subscription (`None`:
-    /// comped only, or never paid). Only they step down as its admin.
+    /// comped only, never paid, or paid by invoice). Only they step down
+    /// as its admin.
     #[serde(default)]
     pub payer: Option<String>,
+    /// It pays Finite by invoice (`None`: it does not).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invoiced: Option<Invoiced>,
+    /// When its running trial ends, seconds since the epoch (`None`: it is
+    /// in no trial).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trial_end: Option<i64>,
+}
+
+/// `PUT /api/admin/orgs/{org}/trial`: when an org's running trial ends, an
+/// operator's (FIN-898): seconds since the epoch, earlier or later than
+/// its end now, at most 90 days from now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetTrialEnd {
+    pub trial_end: i64,
+}
+
+/// An org's invoiced mark (docs/billing.md, "An org paid by invoice"): an
+/// operator's, set while it pays Finite directly, outside Stripe. Its
+/// admins' seats are comps while it is set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Invoiced {
+    /// The seats it prepaid for, held or offered (`None`: no cap).
+    pub seats: Option<u64>,
+    /// When an operator set it, ms.
+    pub at: i64,
+}
+
+/// `PUT /api/admin/orgs/{org}/invoiced`: an operator marks an org paid by
+/// invoice (`invoiced`, its prepaid `seats` when named), or clears the
+/// mark, once by `id`. Clearing it keeps its seats.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SetInvoiced {
+    pub id: String,
+    pub invoiced: bool,
+    #[serde(default)]
+    pub seats: Option<u64>,
 }
 
 /// `POST /api/admin/seats`: an operator comps a seat of `kind` for
@@ -337,6 +382,9 @@ pub struct AdminOrg {
     pub paid_seats: u64,
     pub comped_seats: u64,
     pub pending: u64,
+    /// It pays Finite by invoice (`None`: it does not).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invoiced: Option<Invoiced>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -443,6 +491,14 @@ pub enum GlanceLogs {
     Failed { why: String },
     #[serde(rename_all = "camelCase")]
     Read {
+        /// When these numbers were read (ms): a read is kept a short while
+        /// (`fragment_core::glance::LOGS_FRESH_MS`), so this is how old they
+        /// are, which the page shows.
+        at: i64,
+        /// Why a newer read failed, when these are a kept one standing in
+        /// for it (a 429 under the account's query limit).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why_kept: Option<String>,
         /// Distinct computers whose lines say they are awake: in the last
         /// ten minutes (an awake one logs at least every five), since
         /// `dayStart`, in the last seven days.
@@ -456,6 +512,10 @@ pub enum GlanceLogs {
         /// Computers whose lines in the last day say they are in trouble,
         /// the most lines first.
         trouble: Vec<GlanceTrouble>,
+        /// Why the reasons saves failed (`GlanceTrouble::why`) were not
+        /// read, when they were not: the rest stands without them.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why_unread: Option<String>,
     },
 }
 
@@ -470,6 +530,21 @@ pub struct GlanceTrouble {
     /// Whose it is, and their email, when a person's computer.
     pub npub: Option<String>,
     pub email: Option<String>,
+    /// For `saves_failing`: the reason its newest failed save gave, and
+    /// when, if that line is among the newest read
+    /// (`fragment_core::glance::WHYS_READ_MAX`); none for another kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub why: Option<TroubleWhy>,
+}
+
+/// Why a computer's save failed, as its line said: the platform's words,
+/// short, with a person's paths left out (`fragment_core::glance::why`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TroubleWhy {
+    /// When it was logged (ms).
+    pub at: i64,
+    pub text: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -479,8 +554,8 @@ pub enum TroubleKind {
     WontWake,
     /// A save of it failed.
     SavesFailing,
-    /// Its disk had less than `fragment_core::computer::DISK_TOLD_FREE_MAX`
-    /// free.
+    /// Its disk had less than `fragment_core::computer::ROOM_TOLD_MAX` of
+    /// room (docs/computers.md, "Room to restore").
     DiskFilling,
 }
 

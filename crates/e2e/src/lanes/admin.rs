@@ -1,21 +1,30 @@
 //! The operators' admin (docs/api.md, Operators; decision 59): people and
 //! orgs a page at a time, searched by email; a person's page with their
 //! ledger and computer; their computer pinned to another image and back
-//! (docs/computers.md, "Preview and production"); billing's health; a
-//! trial mailed; and the log of what operators did. An operator key no person holds reaches it, as a
+//! (docs/computers.md, "Preview and production"); a computer that won't
+//! wake, its newest save too big for its disk, started from an older save
+//! (docs/computers.md, "Saves and what a wake restores"); billing's health;
+//! a trial mailed; and the log of what operators did. An operator key no person holds reaches it, as a
 //! wipe's does; no one else. Its page, `/admin`, is an operator's session's
 //! alone: to anyone else it is the 404 of a path that is not there. Valid
 //! and invalid.
+
+use std::io::Read;
+use std::path::Path;
+use std::time::Duration;
 
 use anyhow::Result;
 use fragment_nip98::Keys;
 use serde_json::{json, Value};
 
+use super::computers::{lever, lever_with, notice, QUEUE_DRAIN};
+
 use crate::api::{Api, Call, Reply};
 use crate::{Need, Suite};
 
 pub fn admin(s: &mut Suite, api: &Api) -> Result<()> {
-    if !s.section("admin", &[Need::Deployment, Need::Operator]) {
+    // its operator's pin of a person's computer, where the run makes them
+    if !s.section_using("admin", &[Need::Deployment, Need::Operator], &[Need::Computers]) {
         return Ok(());
     }
     let op_session = api.sign_in("operator@e2e.test")?;
@@ -176,6 +185,13 @@ pub fn admin(s: &mut Suite, api: &Api) -> Result<()> {
             json!({ "cli": format!("{back:?}"), "pins": pins }),
         );
     }
+    if s.runs("admin", &[Need::Computers, Need::Levers]) {
+        start_from_checks(s, api, &operator, &home, &path)?;
+    } else {
+        for label in START_FROM_CHECKS {
+            s.skip(label, "this deployment makes no computers, or pulls no levers");
+        }
+    }
     let stranger = api.person()?;
     let refused = [
         get(&stranger, "/people")?,
@@ -216,6 +232,139 @@ pub fn admin(s: &mut Suite, api: &Api) -> Result<()> {
     Ok(())
 }
 
+const START_FROM_CHECKS: [&str; 7] = [
+    "an operator's start from a save is refused while its computer runs (409)",
+    "a computer whose starts keep failing, not for room (the lever's fail-starts), fails each start, a strike each, and won't wake",
+    "an operator starts it from the older save it keeps: asleep, its strikes counted anew, its newer save set aside, and its owner told nothing more of a computer that won't wake",
+    "a save it does not keep, or a body naming anything else, is refused (400); anyone else, 403",
+    "`fragment operator start-from` with the operator key's file, again, changes nothing (its time set aside kept), and the log holds both, with the save set aside",
+    "its owner's export copies the save its next start restores and, beside it, the one set aside, each record as stored",
+    "its next wake comes up from the save chosen, a rollback, and its owner is told where it went back to",
+];
+
+/// A computer that won't wake, started again from an older save by an
+/// operator (`POST /api/admin/people/{npub}/computer/start-from`;
+/// docs/computers.md, "Saves and what a wake restores"): the lever's
+/// `fail-starts` fails its starts, a strike each, so it ends `wont_wake`
+/// (a save too big for its disk falls back by itself: `computer-room`,
+/// computers.rs); the choice sets the newer
+/// save aside (kept, exported, never restored), and the next wake comes up
+/// from the save chosen. Valid, invalid (running, a save not kept, a field
+/// it does not know, anyone else), replay (the CLI's same choice).
+fn start_from_checks(s: &mut Suite, api: &Api, operator: &Keys, home: &Path, key_file: &str) -> Result<()> {
+    const WAKE: Duration = Duration::from_secs(90);
+    let una = api.person()?;
+    let una_id = api.identity(&una)?;
+    let made = api.signed(&una, "POST", "/api/computers", Some(&json!({})))?;
+    let id = made.body["computer"].as_str().unwrap_or("").to_string();
+    let view = || api.signed(&una, "GET", &format!("/api/computers/{id}"), None).map(|r| r.body).unwrap_or(Value::Null);
+    let choose = |keys: &Keys, body: Value| api.signed(keys, "POST", &format!("/api/admin/people/{una_id}/computer/start-from"), Some(&body));
+    let wake = || api.signed(&una, "POST", &format!("/api/computers/{id}/wake"), Some(&json!({})));
+    let awake = |s: &Suite| s.eventually(WAKE, || view()["phase"] == "awake");
+    let asleep = |s: &Suite| {
+        std::thread::sleep(QUEUE_DRAIN);
+        s.eventually(WAKE, || api.signed(&una, "POST", &format!("/api/computers/{id}/sleep"), Some(&json!({}))).is_ok_and(|r| r.body["phase"] == "asleep"))
+    };
+    // two lives, each saved as it slept: save 1, and save 2 of the life
+    // that came up from it
+    let _ = wake();
+    let up = made.status == 200 && awake(s);
+    let running = choose(operator, json!({ "save": 1 }))?;
+    s.ok(START_FROM_CHECKS[0], up && running.status == 409, &running);
+    let mut saved = asleep(s);
+    let _ = wake();
+    saved &= awake(s) && view()["restored"]["save"].is_string() && asleep(s);
+    let saves = lever(api, &id, "saves")?.body["saves"].clone();
+    let (newest, older) = (saves[0].clone(), saves[1].clone());
+    anyhow::ensure!(saved && newest["number"] == 2 && older["number"] == 1, "two saves, 2 of the life that came up from 1: {saves}");
+    // its starts keep failing (not for room, which falls back by itself)
+    let failing = lever_with(api, &id, json!({ "op": "fail-starts", "times": fragment_core::computer::STARTS_FAILED_MAX }))?;
+    let _ = wake();
+    let mut gave_up = Value::Null;
+    let stuck = s.eventually(Duration::from_secs(180), || {
+        gave_up = view();
+        gave_up["phase"] == "wont_wake"
+    });
+    let why = notice(&gave_up, "wont_wake")["why"].as_str().unwrap_or("").to_string();
+    s.ok(START_FROM_CHECKS[1], failing.status == 200 && stuck && why.contains("the test lever"), &gave_up);
+    // the operator chooses save 1
+    let chosen = choose(operator, json!({ "save": 1 }))?;
+    let levered = lever(api, &id, "saves")?.body;
+    let set_aside = chosen.body["saves"][0]["setAside"].clone();
+    s.ok(
+        START_FROM_CHECKS[2],
+        chosen.status == 200
+            && chosen.body["phase"] == "asleep"
+            && notice(&chosen.body, "wont_wake").is_null()
+            && levered["failures"] == 0
+            && chosen.body["saves"][0]["number"] == 2
+            && set_aside.is_i64()
+            && chosen.body["saves"][1]["number"] == 1
+            && chosen.body["saves"][1].get("setAside").is_none(),
+        json!({ "chosen": chosen.body, "failures": levered["failures"] }),
+    );
+    let not_kept = choose(operator, json!({ "save": 9 }))?;
+    let unknown = choose(operator, json!({ "save": 1, "image": "stub" }))?;
+    let stranger = api.person()?;
+    let theirs = choose(&stranger, json!({ "save": 1 }))?;
+    s.ok(START_FROM_CHECKS[3], not_kept.status == 400 && unknown.status == 400 && theirs.status == 403, format!("{not_kept} / {unknown} / {theirs}"));
+    let again = s.cli_json(api, home, &["operator", "start-from", &una_id, "1", "--key-file", key_file, "--json"]);
+    let log = api.signed(operator, "GET", "/api/admin/log", None)?;
+    let logged: Vec<&Value> = log.body["entries"].as_array().into_iter().flatten().filter(|e| e["action"] == "start-from" && e["target"] == una_id.as_str()).collect();
+    s.ok(
+        START_FROM_CHECKS[4],
+        again.as_ref().is_ok_and(|v| v["phase"] == "asleep" && v["saves"] == chosen.body["saves"]) && logged.len() == 2 && logged.iter().all(|e| e["detail"] == "save 1; set aside 2"),
+        json!({ "cli": format!("{again:?}"), "logged": logged }),
+    );
+    // its owner's export: the newest save, the one set aside
+    let exported = exported_save(s, api, &una, &id, &older, &newest)?;
+    s.ok(START_FROM_CHECKS[5], exported["ok"] == true, &exported);
+    // its next wake: from save 1, a rollback, told
+    let _ = wake();
+    let back = awake(s);
+    let v = view();
+    let told = notice(&v, "went_back");
+    s.ok(
+        START_FROM_CHECKS[6],
+        back && v["restored"]["save"] == older["id"] && v["restored"]["rollback"] == true && told["pending"] == false && told["save"] == 1 && told["savedAt"] == older["atMs"],
+        &v,
+    );
+    let _ = lever_with(api, &id, json!({ "op": "fail-starts", "times": 0 }));
+    Ok(())
+}
+
+/// `keys`' export, made and read: whether its computer `id`'s save is
+/// `save`, and the one set aside beside it `set_aside` (each as the `saves`
+/// lever lists it), each of their records as stored (`{ok, export, save,
+/// setAside, records}`).
+pub(super) fn exported_save(s: &Suite, api: &Api, keys: &Keys, id: &str, save: &Value, set_aside: &Value) -> Result<Value> {
+    let pressed = api.signed(keys, "POST", "/api/export", None)?;
+    let mut export = Value::Null;
+    let built = s.eventually(Duration::from_secs(120), || {
+        export = api.signed(keys, "GET", "/api/export", None).map(|r| r.body["export"].clone()).unwrap_or(Value::Null);
+        export["state"] != "building"
+    });
+    let download = api.signed(keys, "GET", &format!("/api/export/{}/download", export["id"].as_str().unwrap_or("")), None)?;
+    let mut files = std::collections::BTreeMap::new();
+    for entry in tar::Archive::new(download.bytes.as_slice()).entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.to_string_lossy().to_string();
+        let mut bytes = vec![];
+        entry.read_to_end(&mut bytes)?;
+        files.insert(path, bytes);
+    }
+    let root = fragment_core::export::ROOT;
+    let hex = id.strip_prefix("computer:").unwrap_or("");
+    let meta: Value = files.get(&format!("{root}/computers/{hex}/meta.json")).and_then(|b| serde_json::from_slice(b).ok()).unwrap_or(Value::Null);
+    let stored = |s: &Value, path: fn(&str, &str) -> String| {
+        let records = s["records"].as_array().cloned().unwrap_or_default();
+        !records.is_empty() && records.iter().all(|r| files.get(&path(id, r["dir"].as_str().unwrap_or("/data"))).is_some_and(|b| fragment_core::blob::sha256_hex(b) == r["sha256"].as_str().unwrap_or("-")))
+    };
+    let both = stored(save, fragment_core::export::save_path) && stored(set_aside, fragment_core::export::set_aside_path);
+    let ok = pressed.status == 200 && built && export["state"] == "ready" && meta["save"]["id"] == save["id"] && meta["setAside"]["id"] == set_aside["id"] && both;
+    Ok(json!({ "ok": ok, "export": export, "save": meta["save"], "setAside": meta["setAside"], "stored": both }))
+}
+
 /// The admin's page (`/admin`) in Chrome, with an operator's own session:
 /// a person who holds a key the deployment lists (decision 59). It lists
 /// people and comps a seat, makes a trial code, shows the orgs, billing's
@@ -244,14 +393,16 @@ pub fn admin_page(s: &mut Suite, api: &Api) -> Result<()> {
         let script = crate::OBSERVABILITY_SCRIPT;
         s.observability.log(now - 30_000, json!({ "$workers.scriptName": script, "computer": computer, "phase": { "phase": "awake" } }));
         s.observability.log(now - 20_000, json!({ "$workers.scriptName": script, "computer": computer, "phase": { "phase": "failed" } }));
+        s.observability.log(now - 10_000, json!({ "$workers.scriptName": script, "computer": computer, "event": { "event": "save_failed", "generation": 1, "seq": 1, "why": "backup '/data': No space left on device (os error 28)" } }));
     }
     let page = b.open(&format!("{}/admin", api.base))?;
     let tiles = b.until(&page, "document.querySelectorAll('#tiles .tile').length === 5 && /Updated/.test(document.getElementById('glance-at').textContent)", wait);
     let shown = b.eval(&page, "[...document.querySelectorAll('#tiles .tile')].map(t => t.querySelector('.label').textContent + ': ' + t.querySelector('.big').textContent)")?;
     let me = b.eval(&page, "document.getElementById('me').textContent")?;
     s.ok("an operator's session opens the admin's page on its glance: five tiles, and says who they are", tiles && me == "operator@e2e.test", &shown);
-    // the glance as an operator sees it, for review
-    let _ = b.screenshot(&page, &s.dir("admin-page").join("glance.png"));
+    // the glance as an operator sees it, for review (`dir` clears it: once)
+    let shots = s.dir("admin-page");
+    let _ = b.screenshot(&page, &shots.join("glance.png"));
     if !s.hosted() {
         let day = b.eval(&page, "(() => { const d = new Date(); d.setHours(0, 0, 0, 0); return d.getTime(); })()")?;
         let read = api.signed(&s.operator, "GET", &format!("/api/admin/glance?dayStart={day}"), None)?;
@@ -270,11 +421,40 @@ pub fn admin_page(s: &mut Suite, api: &Api) -> Result<()> {
             rows && before == json!(awake.to_string()),
             json!({ "page": shown, "glance": read.body["logs"] }),
         );
-        // no cache: a computer awake since, and the glance read again
+        let said = b.until(
+            &page,
+            &format!("[...document.querySelectorAll('#trouble-rows tr')].some(r => r.textContent.includes({glancer_email:?}) && r.textContent.includes('a save failed') && /^disk full · \\d{{4}}-\\d\\d-\\d\\d \\d\\d:\\d\\d · backup '\\/data': No space left on device \\(os error 28\\)$/.test(r.querySelector('.why')?.textContent))"),
+            wait,
+        );
+        s.ok("its trouble says why a save failed: the kind's short label, when, and the reason its newest line gave", said, b.eval(&page, "document.getElementById('trouble-rows').innerText")?);
+        // the glance says how old the logs' numbers are (a read is kept
+        // two minutes: `fragment_core::glance::LOGS_FRESH_MS`)
+        let aged = b.until(&page, "/^Updated .* · logs read just now; again each minute\\.$/.test(document.getElementById('glance-at').textContent)", wait);
+        s.ok("it says when the logs' numbers were read", aged, b.eval(&page, "document.getElementById('glance-at').textContent")?);
+        // the trouble rows as an operator sees them, wide and narrow, light
+        // and dark, for review
+        for scheme in ["light", "dark"] {
+            b.color_scheme(&page, scheme)?;
+            for (width, height, mobile) in [(1280, 900, false), (390, 844, true)] {
+                b.viewport(&page, width, height, mobile)?;
+                let _ = b.screenshot(&page, &shots.join(format!("glance-trouble-{width}-{scheme}.png")));
+            }
+        }
+        b.color_scheme(&page, "light")?;
+        b.viewport(&page, 1280, 900, false)?;
+        // a computer awake since, and the glance read again within the two
+        // minutes: the read kept, its numbers as they were, saying when
         s.observability.log(now, json!({ "$workers.scriptName": crate::OBSERVABILITY_SCRIPT, "computer": "computer:000000000000000000000a11", "phase": { "phase": "awake" } }));
+        let asked = s.observability.asked().len();
+        // cleared, so its line said again is this read's
+        b.eval(&page, "document.getElementById('glance-at').textContent = ''")?;
         b.click(&page, "#tabs button[data-tab=glance]")?;
-        let again = b.until(&page, &format!("[...document.querySelectorAll('#tiles .tile')].find(t => t.querySelector('.label').textContent === 'Computers awake now')?.querySelector('.big').textContent === '{}'", awake + 1), wait);
-        s.ok("read again, the glance asks afresh: a computer awake since counts", again, tile(&mut b)?);
+        let again = b.until(&page, "/^Updated .* · logs read (just now|a minute ago); again each minute\\.$/.test(document.getElementById('glance-at').textContent)", wait);
+        s.ok(
+            "read again within two minutes, the glance asks the logs nothing and shows the read it kept, saying when it was read: a computer awake since counts at the next read",
+            again && tile(&mut b)? == before && s.observability.asked().len() == asked,
+            json!({ "tile": tile(&mut b)?, "asked": s.observability.asked().len() - asked, "at": b.eval(&page, "document.getElementById('glance-at').textContent")? }),
+        );
         b.eval(&page, &format!("[...document.querySelectorAll('#trouble-rows tr')].find(r => r.textContent.includes({glancer_email:?})).click()"))?;
         let opened = b.until(&page, &format!("!document.getElementById('people').hidden && !document.getElementById('person').hidden && document.getElementById('person').textContent.includes({glancer_email:?})"), wait);
         s.ok("a person in trouble opens their page", opened, b.eval(&page, "document.getElementById('person').textContent")?);
@@ -313,6 +493,7 @@ pub fn admin_page(s: &mut Suite, api: &Api) -> Result<()> {
     b.click(&page, "#tabs button[data-tab=orgs]")?;
     let orgs = b.until(&page, &format!("[...document.querySelectorAll('#org-rows tr')].some(r => r.textContent.includes({email:?}))"), wait);
     s.ok("its orgs list holds the comp's new org of one", orgs, "");
+    org_acts(s, api, &mut b, &page, &email, &shots)?;
     b.click(&page, "#tabs button[data-tab=health]")?;
     let health = b.until(&page, "document.querySelectorAll('#health-facts dt').length >= 8", wait);
     s.ok("it shows billing's health", health, "");
@@ -329,11 +510,121 @@ pub fn admin_page(s: &mut Suite, api: &Api) -> Result<()> {
     Ok(())
 }
 
-/// The operators' glance (`GET /api/admin/glance`): the registry's people
-/// and the logs' numbers, read afresh each time, from lines planted in the
-/// Workers Observability fake (a local run's); an operator's alone. Valid,
-/// invalid (another caller, a day that is not today), and the logs' read
-/// failing (the registry's numbers stay). Hosted, it answers its shape.
+/// An org's own acts on the admin's page (docs/billing.md, "An org paid by
+/// invoice", "An org's own credit"), each through the route the CLI uses:
+/// the org of one `email`'s comp made is marked paid by invoice with its
+/// prepaid seats, a seat is comped into it for someone in another org (an
+/// offer: FIN-562), it is credited under a payment's id, its budget set
+/// and its payer named, and the mark cleared (its seats stay). Each reads
+/// back from the API as the page said.
+fn org_acts(s: &mut Suite, api: &Api, b: &mut crate::browser::Browser, page: &crate::browser::Page, email: &str, shots: &std::path::Path) -> Result<()> {
+    let wait = std::time::Duration::from_secs(15);
+    let status = |b: &mut crate::browser::Browser| b.eval(page, "document.getElementById('status').textContent");
+    b.eval(page, &format!("[...document.querySelectorAll('#org-rows tr')].find(r => r.textContent.includes({email:?})).click()"))?;
+    let opened = b.until(page, &format!("!document.getElementById('org').hidden && document.querySelector('#org h2')?.textContent === {email:?} && /paid by invoice/.test(document.getElementById('org').textContent)"), wait);
+    let org = b.eval(page, "document.querySelector('#org dl dd').textContent")?.as_str().unwrap_or("").to_string();
+    s.ok("an org opens with its id, whether it is paid by invoice, its credit, and its acts", opened && fragment_core::org::valid_org_id(&org), b.eval(page, "document.getElementById('org').innerText")?);
+    // the form's own submit, as a press is (each form is the org view's, in order)
+    let submit = |b: &mut crate::browser::Browser, n: usize, values: &[&str]| -> Result<()> {
+        let values = serde_json::to_string(values)?;
+        b.eval(page, &format!("(() => {{ const f = document.querySelectorAll('#org form')[{n}]; const v = {values}; [...f.elements].filter(e => e.tagName !== 'BUTTON').forEach((e, i) => {{ if (v[i] !== undefined) e.value = v[i]; }}); f.requestSubmit(); }})()"))?;
+        Ok(())
+    };
+    submit(b, 0, &["3"])?;
+    let marked = b.until(page, "/is paid by invoice, 3 prepaid seats/.test(document.getElementById('status').textContent) && /yes: 1 of 3 prepaid seats taken/.test(document.getElementById('org').textContent)", wait);
+    let view = api.signed(&s.operator, "GET", &format!("/api/admin/orgs/{org}"), None)?;
+    s.ok("it marks the org paid by invoice with 3 prepaid seats, and says so", marked && view.body["invoiced"]["seats"] == 3, json!([status(b)?, view.body["invoiced"]]));
+    // the org's view as an operator sees it, wide and narrow, light and dark
+    for scheme in ["light", "dark"] {
+        b.color_scheme(page, scheme)?;
+        for (width, height, mobile) in [(1280, 900, false), (390, 844, true)] {
+            b.viewport(page, width, height, mobile)?;
+            b.eval(page, "document.getElementById('org').scrollIntoView()")?;
+            let _ = b.screenshot(page, &shots.join(format!("org-invoiced-{width}-{scheme}.png")));
+        }
+    }
+    b.color_scheme(page, "light")?;
+    b.viewport(page, 1280, 900, false)?;
+    // someone in another org: offered its seat, not moved
+    let elsewhere = api.person()?;
+    let theirs = api.signed(&s.operator, "POST", "/api/admin/seats", Some(&json!({ "email": Api::email_of(&elsewhere), "kind": "seat" })))?;
+    anyhow::ensure!(theirs.status == 200, "a comp of their own: {theirs}");
+    submit(b, 1, &[&Api::email_of(&elsewhere), "seat_always_on"])?;
+    // mailed too, where the deployment sends mail
+    let offered = b.until(page, &format!("/^comped: {} in {email}, offered: theirs once they accept it(, mailed)?$/.test(document.getElementById('status').textContent)", regex_text(&Api::email_of(&elsewhere))), wait);
+    let seat = api.signed(&elsewhere, "GET", "/api/seat", None)?;
+    s.ok(
+        "it comps a seat into the org for someone in another org: offered it, they stay where they are",
+        offered && seat.body["org"]["id"] == theirs.body["org"]["id"] && seat.body["offered"].as_array().into_iter().flatten().any(|o| o["org"]["id"] == org.as_str() && o["comped"] == true),
+        json!([status(b)?, seat.body]),
+    );
+    // its seat history (docs/billing.md, "Seat history"), newest first: the
+    // comp offered them, then the one that made the org, each by staff
+    let rows = "[...document.querySelectorAll('#org h3 + table tbody tr')].map(t => [...t.cells].map(c => c.textContent))";
+    let history = b.until(
+        page,
+        &format!(
+            "(() => {{ const r = {rows}; return r.length === 2 && r.every(c => c[1] === 'offered' && c[3] === 'none → always-on comped, offered' && c[4].startsWith('staff, ')) && r[0][2] === {:?} && r[1][2] === {email:?}; }})()",
+            Api::email_of(&elsewhere)
+        ),
+        wait,
+    );
+    s.ok("its seat history lists each change to its seats, newest first: whose, the seat as it was and became, and who made it", history, b.eval(page, rows)?);
+    for scheme in ["light", "dark"] {
+        b.color_scheme(page, scheme)?;
+        for (width, height, mobile) in [(1280, 900, false), (390, 844, true)] {
+            b.viewport(page, width, height, mobile)?;
+            b.eval(page, "document.querySelector('#org h3').scrollIntoView()")?;
+            let _ = b.screenshot(page, &shots.join(format!("org-seat-history-{width}-{scheme}.png")));
+        }
+    }
+    b.color_scheme(page, "light")?;
+    b.viewport(page, 1280, 900, false)?;
+    let payment = format!("inv-{}", &Keys::generate().pubkey_hex()[..10]);
+    submit(b, 2, &["12.50", "an invoice paid", &payment])?;
+    let credited = b.until(page, &format!("document.getElementById('status').textContent === 'credited {email} $12.50' && /\\$12\\.50 left/.test(document.getElementById('org').textContent)"), wait);
+    submit(b, 3, &["40"])?;
+    let budgeted = b.until(page, &format!("document.getElementById('status').textContent === \"{email}'s budget is $40 a month\" && /of its \\$40\\.00 budget/.test(document.getElementById('org').textContent)"), wait);
+    let ledger = api.signed(&s.operator, "GET", &format!("/api/admin/orgs/{org}/ledger"), None)?;
+    s.ok(
+        "it credits the org under the payment's id, and sets its budget: its ledger says so",
+        credited && budgeted && ledger.body["balanceMicros"] == 12_500_000 && ledger.body["budgetMicros"] == 40_000_000,
+        json!([status(b)?, ledger.body]),
+    );
+    // a person who signs in (the comp's email waits on its yes, no one's yet)
+    let payer = Api::email_of(&elsewhere);
+    submit(b, 4, &[&payer])?;
+    let named = b.until(page, &format!("document.getElementById('status').textContent === \"{email}'s credit is invoiced to {payer}\""), wait);
+    let content = api.signed(&s.operator, "GET", &format!("/api/admin/orgs/{org}/content"), None)?;
+    let logged = |action: &str| content.body["log"].as_array().into_iter().flatten().filter(|e| e["action"] == action).count();
+    s.ok(
+        "it names who the org's credit is invoiced to; its governance log holds the mark, the grant, the budget and the payer, once each",
+        named && logged("invoiced") == 1 && logged("ledger-grant") == 1 && logged("ledger-budget") == 1 && logged("payer-named") == 1,
+        json!([status(b)?, content.body["log"]]),
+    );
+    b.eval(page, "window.confirm = () => true")?;
+    b.eval(page, "[...document.querySelectorAll('#org button')].find(x => x.textContent === 'Clear the mark').click()")?;
+    let cleared = b.until(page, &format!("document.getElementById('status').textContent === \"{email} is no longer paid by invoice: its seats stay; its admins can't add more\" && /paid by invoiceno/.test(document.querySelector('#org dl').textContent)"), wait);
+    let view = api.signed(&s.operator, "GET", &format!("/api/admin/orgs/{org}"), None)?;
+    let seats = view.body["members"].as_array().map_or(0, |m| m.iter().filter(|m| m["seat"].is_string()).count());
+    s.ok("it clears the mark, saying its seats stay: the org's seat and the offer are there still", cleared && view.body["invoiced"].is_null() && seats == 2, json!([status(b)?, view.body]));
+    Ok(())
+}
+
+/// `text`, matched as itself in a JavaScript regular expression.
+fn regex_text(text: &str) -> String {
+    text.chars().flat_map(|c| if ".+*?^$()[]{}|\\/".contains(c) { vec!['\\', c] } else { vec![c] }).collect()
+}
+
+/// The operators' glance (`GET /api/admin/glance`), the admin Worker's:
+/// the registry's people, and the logs' numbers from lines planted in the
+/// Workers Observability fake (a local run's), kept a short while and
+/// answered with when they were read; an operator's alone. Valid, replay
+/// (read again within the while: nothing asked, the same read and its
+/// time), invalid (another caller, a day that is not today), and the
+/// logs' read failing (the registry's numbers stay). Each case after the
+/// first names a day of its own (a millisecond apart), which no kept read
+/// answers. Hosted, it answers its shape.
 fn glance(s: &mut Suite, api: &Api, operator: &Keys, ivy: &Keys, ivy_id: &str, ivy_email: &str) -> Result<()> {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as i64;
     let day = now - 3_600_000;
@@ -345,6 +636,7 @@ fn glance(s: &mut Suite, api: &Api, operator: &Keys, ivy: &Keys, ivy_id: &str, i
     }
     let theirs = fragment_core::computer::default_computer_of(ivy_id);
     let stranger = "computer:00000000000000000000beef".to_string();
+    let saver = "computer:0000000000000000000005a7".to_string();
     // the node's Worker's lines, and another deployment's in the same
     // account (a branch's), which name the same person's computer (a hash
     // of them) and are never counted
@@ -361,11 +653,18 @@ fn glance(s: &mut Suite, api: &Api, operator: &Keys, ivy: &Keys, ivy_id: &str, i
     for ago in [10_000, 20_000] {
         s.observability.log(now - ago, of(ours, json!({ "computer": theirs, "phase": { "phase": "failed", "why": "its container kept stopping" } })));
     }
-    s.observability.log(now - 30_000, of(ours, json!({ "computer": stranger, "disk": { "total": 20_000_000_000_u64, "free": 1_000_000_000_u64 }, "generation": 3 })));
+    s.observability.log(now - 30_000, of(ours, json!({ "computer": stranger, "disk": { "total": 20_000_000_000_u64, "free": 1_000_000_000_u64, "room": 731_564_544_u64 }, "generation": 3 })));
+    // its saves failed twice: the newest says why, naming a person's file
+    // (its phase left out of the lines, so it counts as awake nowhere)
+    let failed = |seq: u64, why: &str| json!({ "computer": saver, "event": { "event": "save_failed", "generation": 2, "seq": seq, "why": why } });
+    s.observability.log(now - 40_000, of(ours, failed(1, "its container is not running")));
+    s.observability.log(now - 15_000, of(ours, failed(2, "backup '/data': open /data/home/Tax Return.pdf: Permission denied (os error 13)")));
     s.observability.log(now - 5_000, of(foreign, json!({ "computer": "computer:0000000000000000000f0e1d", "phase": { "phase": "awake" } })));
     s.observability.log(now - 5_000, of(foreign, json!({ "computer": theirs, "phase": { "phase": "failed" } })));
-    s.observability.log(now - 5_000, of(foreign, json!({ "computer": theirs, "event": { "event": "save_failed" } })));
+    s.observability.log(now - 5_000, of(foreign, json!({ "computer": theirs, "event": { "event": "save_failed", "why": "another deployment's" } })));
+    s.observability.log(now - 1_000, of(foreign, json!({ "computer": saver, "event": { "event": "save_failed", "why": "another deployment's" } })));
     s.observability.log(now - 5_000, of(foreign, json!({ "$workers.entrypoint": "Fragment", "$workers.durableObjectId": "frag-elsewhere" })));
+    let asked_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as i64;
     let r = ask(operator, day)?;
     let b = &r.body;
     let listed = b["newPeople"].as_array().into_iter().flatten().find(|p| p["npub"] == ivy_id).cloned().unwrap_or(Value::Null);
@@ -384,22 +683,39 @@ fn glance(s: &mut Suite, api: &Api, operator: &Keys, ivy: &Keys, ivy_id: &str, i
     let read = &b["logs"];
     let trouble = read["trouble"].as_array().cloned().unwrap_or_default();
     s.ok(
-        "its logs' numbers, of this deployment's Worker's lines alone: computers awake now (a line in ten minutes), today and this week, fragments that ran, and computers in trouble, each named with its person when it is one's (another deployment's lines about the same person's computer count for nothing)",
+        "its logs' numbers, of this deployment's Worker's lines alone: computers awake now (a line in ten minutes), today and this week, fragments that ran, and computers in trouble, each named with its person when it is one's, a failed save with why its newest did, a person's file left out (another deployment's lines about the same computers count for nothing)",
         read["state"] == "read"
             && read["computersAwakeNow"] == 1
             && read["computersAwakeToday"] == 1
             && read["computersAwakeWeek"] == 2
             && read["fragmentsAwakeNow"] == 2
             && trouble.first() == Some(&json!({ "computer": theirs, "kind": "wont_wake", "lines": 2, "npub": ivy_id, "email": ivy_email }))
-            && trouble.get(1) == Some(&json!({ "computer": stranger, "kind": "disk_filling", "lines": 1, "npub": null, "email": null }))
-            && trouble.len() == 2,
+            && trouble.get(1) == Some(&json!({ "computer": saver, "kind": "saves_failing", "lines": 2, "npub": null, "email": null, "why": { "at": now - 15_000, "text": "backup …: Permission denied (os error 13)" } }))
+            && trouble.get(2) == Some(&json!({ "computer": stranger, "kind": "disk_filling", "lines": 1, "npub": null, "email": null }))
+            && trouble.len() == 3
+            && read.get("whyUnread").is_none(),
         read,
     );
     let asked = s.observability.asked();
+    let questions = fragment_core::glance::Question::ALL.len();
     s.ok(
-        "each read asks afresh: one query a question, with the account's read-only key, each of this deployment's Worker",
-        asked.len() == fragment_core::glance::Question::ALL.len() && asked.iter().all(|q| q["queryId"] == fragment_core::glance::QUERY_ID && q["parameters"]["filters"][0]["value"] == crate::OBSERVABILITY_SCRIPT),
-        json!(asked.len()),
+        "its read asks one query a question, with the account's read-only key, each of this deployment's Worker, and says when it read them",
+        asked.len() == questions
+            && asked.iter().all(|q| q["queryId"] == fragment_core::glance::QUERY_ID && q["parameters"]["filters"][0]["value"] == crate::OBSERVABILITY_SCRIPT)
+            && read["at"].as_i64().is_some_and(|at| (asked_at..=b["at"].as_i64().unwrap_or(0)).contains(&at))
+            && read.get("whyKept").is_none(),
+        json!({ "asked": asked.len(), "at": read["at"], "asked at": asked_at }),
+    );
+    // replay: within the while the read is kept, a load asks nothing and
+    // answers the same read, with when it was read; the registry's numbers,
+    // read every load, count a person who joined since
+    api.person()?;
+    let again = ask(operator, day)?;
+    let total = |r: &Value| r["signups"]["total"].as_u64().unwrap_or(0);
+    s.ok(
+        "read again at once, the glance asks the logs nothing: the same numbers and trouble, read when they were, and the registry's read anew (a person who joined since counted)",
+        again.status == 200 && s.observability.asked().len() == questions && again.body["logs"] == *read && again.body["at"].as_i64() >= b["at"].as_i64() && total(&again.body) == total(b) + 1,
+        json!({ "asked": s.observability.asked().len(), "logs": again.body["logs"], "signups": [&b["signups"], &again.body["signups"]] }),
     );
     let person = ask(ivy, day)?;
     let tomorrow = ask(operator, now + 3_600_000)?;
@@ -412,16 +728,39 @@ fn glance(s: &mut Suite, api: &Api, operator: &Keys, ivy: &Keys, ivy_id: &str, i
         person.status == 403 && [&tomorrow, &stale, &least, &most].iter().all(|r| r.status == 400),
         json!([person.status, tomorrow.status, stale.status, least.status, most.status]),
     );
-    s.observability.fail_next(403, "Authentication error");
-    let failed = ask(operator, day)?;
+    // why saves failed is the lines themselves, which may run past the
+    // cell's bound on an answer: its read failing alone takes nothing else
+    s.observability.fail_next_events(400, "too many events to answer");
+    let partial = ask(operator, day - 1)?;
+    let logs = &partial.body["logs"];
+    let rows = logs["trouble"].as_array().cloned().unwrap_or_default();
     s.ok(
-        "when the logs refuse their key, the glance says why and keeps the registry's numbers; whether a computer came up is unknown",
+        "when only why saves failed can't be read, the logs' numbers and trouble stand, no row says why, and the glance says why not",
+        partial.status == 200
+            && logs["state"] == "read"
+            && logs["computersAwakeWeek"] == read["computersAwakeWeek"]
+            && rows.iter().map(|t| (&t["computer"], &t["kind"])).eq(trouble.iter().map(|t| (&t["computer"], &t["kind"])))
+            && rows.iter().all(|t| t.get("why").is_none())
+            && logs["whyUnread"].as_str().is_some_and(|w| w.contains("SaveWhys") && w.contains("too many events to answer"))
+            && s.observability.asked().len() == 2 * questions,
+        logs,
+    );
+    s.observability.fail_next(403, "Authentication error");
+    let before = s.observability.asked().len();
+    let failed = ask(operator, day - 2)?;
+    // the read stops at the refusal: the questions in flight then, and
+    // no more (the fake records the refused one in none of them, so a read
+    // that went on records the other eight)
+    let asked = s.observability.asked().len() - before;
+    s.ok(
+        "when the logs refuse their key, the glance says why and keeps the registry's numbers; whether a computer came up is unknown; and the read stops at the refusal, never asking every question",
         failed.status == 200
             && failed.body["logs"]["state"] == "failed"
             && failed.body["logs"]["why"].as_str().is_some_and(|w| w.contains("Authentication error"))
-            && failed.body["signups"] == b["signups"]
-            && failed.body["newPeople"].as_array().into_iter().flatten().all(|p| p["computerUp"].is_null()),
-        &failed,
+            && failed.body["signups"] == again.body["signups"]
+            && failed.body["newPeople"].as_array().into_iter().flatten().all(|p| p["computerUp"].is_null())
+            && asked + 1 < questions,
+        json!({ "asked": asked, "glance": failed.body }),
     );
     Ok(())
 }

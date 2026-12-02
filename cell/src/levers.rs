@@ -8,7 +8,7 @@
 //!   POST /api/test/ledger   {identity, op, …}: a lever on that person's ledger
 //!   POST /api/test/keys     {fragment, op, …}: seal or open as that fragment
 //!   POST /api/test/fragment {fragment, op, …}: a lever on that fragment
-//!   POST /api/test/computer {computer, op, …}: a lever on that computer (kill, saves, fail-saves, hang-backups, alive-check, always-on)
+//!   POST /api/test/computer {computer, op, …}: a lever on that computer (kill, saves, fail-saves, hang-backups, alive-check, always-on, fail-restore, fpac, fpac-head)
 //!   POST /api/test/registry {…}: a lever on the registry (the whole deployment's)
 //!   POST /api/test/mail     {to, subject, text}: one message, as the platform sends it
 //!
@@ -27,7 +27,13 @@
 //! people's ledgers and computers; the registry's (the whole deployment's)
 //! and the mail lever (a preview's mail is real) are no route; and a day makes at most `levers::E2E_PEOPLE_DAILY_MAX` e2e
 //! people and lends them at most `levers::E2E_PAID_CALLS_DAILY_MAX` paid
-//! calls. A secret that leaked spends that much, and touches no one real.
+//! calls. A fragment lever that acts as or for someone (`member` adds them
+//! with no yes of theirs, `records` posts as them: `levers::acting_for`)
+//! acts there only for an e2e person or their agent, on a fragment an e2e
+//! person owns (`acts_for_e2e`). The fragment's other levers check its
+//! label alone: they reach any fragment labelled `e2e-…`, which a label
+//! does not reserve, though they act as no one. A secret that leaked
+//! spends that much, and adds no real person anywhere nor posts as one.
 
 use fragment_core::{levers, npub};
 use fragment_proto::computer::valid_computer_id;
@@ -38,9 +44,9 @@ use worker::*;
 
 use crate::config::Config;
 use crate::error::{CellError, CellResult};
-use crate::fragment::calls::{FragmentLever, KeysLever};
+use crate::fragment::calls::{Call, FragmentLever, KeysLever, Whose};
 use crate::registry::calls;
-use crate::{ask_registry, check_name, json_answer, ledger, no_route, read_body};
+use crate::{ask_registry, check_name, json_answer, ledger, no_route, read_body, ReadJson};
 
 /// The ledger command that makes an e2e person a seat: one id, so signing
 /// the same person in again sets nothing twice.
@@ -176,20 +182,31 @@ pub async fn route(mut req: Request, env: &Env, cfg: &Config, rest: &[&str]) -> 
                 return Err(CellError::new(ErrorCode::Forbidden, format!("on a preview, the fragment levers reach the e2e's own fragments ({}…) alone", levers::E2E_LABEL_PREFIX)));
             }
             let lever: serde_json::Value = serde_json::from_slice(&body).map_err(|e| CellError::invalid(format!("body: {e}")))?;
+            if cfg.levers_scoped && *hook == "fragment" {
+                let op = lever["op"].as_str().unwrap_or_default();
+                if let Some(field) = levers::acting_for(op) {
+                    let named = lever[field].as_str().ok_or_else(|| CellError::invalid(format!("{op} names its `{field}`")))?;
+                    acts_for_e2e(env, &target.fragment, named).await?;
+                }
+            }
             match *hook {
                 "keys" => crate::fragment::pass(env, &target.fragment, &KeysLever(lever)).await,
                 _ => crate::fragment::pass(env, &target.fragment, &FragmentLever(lever)).await,
             }
         }
         (Method::Post, ["computer"]) => {
-            /// `{computer, op, times?, on?, ms?, freeze?, offsetMs?,
-            /// generation?, agent?, row?}`: a lever on that computer (computer.rs, `lever`):
+            /// `{computer, op, times?, on?, ms?, freeze?,
+            /// generation?, agent?, row?, provider?, key?, month?, total?, free?, data?, save?}`: a lever on that computer (computer.rs, `lever`):
             /// `times` is `fail-saves`', `fail-starts`' and
             /// `fail-takeover-destroys`', `on` is `always-on`'s, `ms` is
-            /// `hang-backups`', `alive-check`'s, `slow-tell`'s,
+            /// `hang-backups`', `alive-check`'s, `slow-tell`'s, `slow-start-tell`'s,
             /// `stall-failing-start`'s and `alarm-in`'s, `freeze` is `alive-check`'s,
-            /// `offsetMs` is `clock`'s, `generation` is `exit`'s, `agent`
-            /// and `row` are `legacy-grants`'.
+            /// `generation` is `exit`'s, `agent`
+            /// and `row` are `legacy-grants`', `provider` is `legacy-own-key`'s
+            /// and `legacy-sign-in`'s, `key` is `legacy-own-key`'s,
+            /// `row` and `month` `legacy-uses`', `total`, `free` and `data` are `disk`'s,
+            /// `save` is `fail-restore`'s, `path` is `damage`'s, `head` is
+            /// `fpac-head`'s.
             #[derive(Deserialize)]
             #[serde(deny_unknown_fields)]
             struct TestComputer {
@@ -203,14 +220,37 @@ pub async fn route(mut req: Request, env: &Env, cfg: &Config, rest: &[&str]) -> 
                 ms: Option<u32>,
                 #[serde(default)]
                 freeze: Option<bool>,
-                #[serde(default, rename = "offsetMs")]
-                offset_ms: Option<i64>,
                 #[serde(default)]
                 generation: Option<u64>,
                 #[serde(default)]
                 agent: Option<String>,
                 #[serde(default)]
                 row: Option<serde_json::Value>,
+                #[serde(default)]
+                provider: Option<String>,
+                #[serde(default)]
+                key: Option<String>,
+                #[serde(default)]
+                month: Option<String>,
+                #[serde(default)]
+                total: Option<u64>,
+                #[serde(default)]
+                free: Option<u64>,
+                /// `disk`'s: what its `/data` restores to.
+                #[serde(default)]
+                data: Option<u64>,
+                /// `fail-restore`'s: the number of the save whose restores fail.
+                #[serde(default)]
+                save: Option<u64>,
+                /// `damage`'s: its bridge's path whose next `times` answers come damaged.
+                #[serde(default)]
+                path: Option<String>,
+                /// `fpac-head`'s: a head its disk takes as its newest.
+                #[serde(default)]
+                head: Option<String>,
+                /// `fpac-objects`': the life whose objects it lists.
+                #[serde(default)]
+                epoch: Option<u64>,
             }
             let t: TestComputer = serde_json::from_slice(&body).map_err(|e| CellError::invalid(format!("body: {e}")))?;
             if !valid_computer_id(&t.computer) {
@@ -229,7 +269,7 @@ pub async fn route(mut req: Request, env: &Env, cfg: &Config, rest: &[&str]) -> 
                 let generation = t.generation.ok_or_else(|| CellError::invalid("exit names its generation"))?;
                 return json_answer(&crate::computer::ask(env, &t.computer, "computer/exited", &serde_json::json!({ "generation": generation })).await?);
             }
-            let asked = serde_json::json!({ "op": t.op, "times": t.times, "on": t.on, "ms": t.ms, "freeze": t.freeze, "offsetMs": t.offset_ms, "agent": t.agent, "row": t.row });
+            let asked = serde_json::json!({ "op": t.op, "times": t.times, "on": t.on, "ms": t.ms, "freeze": t.freeze, "agent": t.agent, "row": t.row, "provider": t.provider, "key": t.key, "month": t.month, "total": t.total, "free": t.free, "data": t.data, "save": t.save, "path": t.path, "head": t.head, "epoch": t.epoch });
             json_answer(&crate::computer::ask(env, &t.computer, "computer/test", &asked).await?)
         }
         // the registry is the whole deployment's: a preview's is everyone's
@@ -243,6 +283,47 @@ pub async fn route(mut req: Request, env: &Env, cfg: &Config, rest: &[&str]) -> 
             json_answer(&ask_registry(env, &hook).await?)
         }
         // the move's object is the whole deployment's, as the registry is
+        (Method::Post, ["door"]) => {
+            /// `{door, op, …}`: a lever on that SimpleX door (cell/door.mjs,
+            /// its `lever`): its object's own, its body passed on whole.
+            #[derive(Deserialize)]
+            struct TestDoor {
+                door: String,
+            }
+            let asked: TestDoor = serde_json::from_slice(&body).map_err(|e| CellError::invalid(format!("body: {e}")))?;
+            // a connector's door (its name and its life's digits), or one
+            // the lever starts by a fragment's name alone
+            let of = fragment_core::door::door_of(&asked.door).ok_or_else(|| CellError::invalid("door: a connector's door (fragment_core::door::door_id), or a fragment's name"))?;
+            if cfg.levers_scoped && !levers::is_e2e_fragment(of) {
+                return Err(CellError::new(ErrorCode::Forbidden, "on a preview, the door lever reaches e2e doors alone"));
+            }
+            let text = std::str::from_utf8(&body).map_err(|_| CellError::invalid("body: not UTF-8"))?;
+            crate::routed::send(env, "SIMPLEX_DOOR", &asked.door, crate::routed::internal_request("door/lever", text)?).await
+        }
+        // the blob store's put (`js::blob_put`) of `text` named by `sha`,
+        // under a test key of its own, and whether anything was kept
+        // there: never, for bytes `sha` does not name, whatever comes of
+        // the step after (Codex's round on 6f714bbde)
+        (Method::Post, ["blob-put"]) if cfg.levers_scoped => Err(no_route("/api/test/blob-put")),
+        (Method::Post, ["blob-put"]) => {
+            #[derive(Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct TestBlobPut {
+                text: String,
+                sha: String,
+            }
+            let t: TestBlobPut = serde_json::from_slice(&body).map_err(|e| CellError::invalid(format!("body: {e}")))?;
+            if !fragment_core::blob::valid_sha(&t.sha) {
+                return Err(CellError::invalid("sha: a SHA-256 in hex"));
+            }
+            let key = format!("test/blob-put/{}", t.sha);
+            let source = worker::web_sys::Response::new_with_opt_buffer_source(Some(&js_sys::Uint8Array::from(t.text.as_bytes()))).map_err(|_| CellError::host("a body of bytes"))?;
+            let stream = source.body().ok_or_else(|| CellError::host("a body of bytes"))?;
+            let digest = crate::js::blob_put(env, &key, stream, t.text.len() as u64, &t.sha).await?;
+            let kept = crate::js::blob_head(env, &key).await?.is_some();
+            crate::js::blob_delete(env, crate::js::BLOBS, &[key]).await?;
+            json_answer(&serde_json::json!({ "digest": digest, "kept": kept }))
+        }
         (Method::Post, ["migrations"]) if cfg.levers_scoped => Err(no_route("/api/test/migrations")),
         (Method::Post, ["migrations"]) => crate::migrations::lever(env, cfg, &body).await,
         // a preview's mail goes out for real: only the fake's is a test's
@@ -287,6 +368,28 @@ async fn sign_in(env: &Env, asked: SignIn) -> CellResult<SignedIn> {
     let paid_calls = cap["max"].as_u64().ok_or_else(|| CellError::host(format!("the ledger's paid-calls cap: {cap}")))?;
     assert!(asked.paid_calls.is_none_or(|asked| asked == paid_calls), "the ledger holds the cap it was given");
     Ok(SignedIn { session: signed.token, identity: signed.identity, created: signed.created, paid_calls })
+}
+
+/// On a branch deployment, whether a fragment lever that acts as or for
+/// `named` (an npub, a key or an email: `levers::acting_for`) may: the
+/// fragment's owner and `named` are each an e2e person or one's agent
+/// (`levers::acts_for`), or a 403 that says why.
+async fn acts_for_e2e(env: &Env, fragment: &str, named: &str) -> CellResult<()> {
+    let mut whose = crate::fragment::pass(env, fragment, &Whose { principal: String::new() }).await?;
+    if whose.status_code() != 200 {
+        return Err(CellError::new(ErrorCode::NotFound, format!("no fragment {fragment}")));
+    }
+    let whose: <Whose as Call>::Answer = whose.read_json().await?;
+    let owner_is_e2e = person_is_e2e(env, &whose.owner).await?;
+    let named_is_e2e = owner_is_e2e && person_is_e2e(env, named).await?;
+    levers::acts_for(owner_is_e2e, named_is_e2e).map_err(|why| CellError::new(ErrorCode::Forbidden, why.message()))
+}
+
+/// Whether the person behind `who` (an npub, a key or an email; an
+/// agent's owner) is an e2e person.
+async fn person_is_e2e(env: &Env, who: &str) -> CellResult<bool> {
+    let found = ask_registry(env, &calls::Lookup { who: who.to_string() }).await?;
+    is_e2e(env, levers::person_behind(&found.id, found.owner.as_deref())).await
 }
 
 /// Whether the registry knows `identity` as an e2e person.

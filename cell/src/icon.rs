@@ -45,10 +45,12 @@ fn refused(r: Refusal) -> CellError {
 }
 
 /// Whether the caller spends here as the fragment's owner: they, or an
-/// agent of theirs. Anyone else's making is held to the fragment's cap,
-/// as a job's AI step is (ai.rs `paying`; docs/ledger.md, Caps).
+/// agent of theirs asked by no one else (FIN-720). Anyone else's making is
+/// held to the fragment's cap, as a job's AI step is (ai.rs `paying`;
+/// docs/ledger.md, Caps).
 fn spends_as_owner(caller: &Caller, owner: &str) -> bool {
-    caller.principal() == Some(owner) || (caller.kind() == Some(IdentityKind::Agent) && caller.owner() == Some(owner))
+    let theirs = caller.signed.as_ref().is_none_or(|s| s.other_asker().is_none());
+    theirs && (caller.principal() == Some(owner) || (caller.kind() == Some(IdentityKind::Agent) && caller.owner() == Some(owner)))
 }
 
 /// A making's or an upload's own name in its meter rows: when it started
@@ -194,7 +196,7 @@ impl FragmentCell {
         let meta: Value = self.meta(MetaKey::MetaLive)?.and_then(|m| crate::json_text(&m).ok()).unwrap_or(Value::Null);
         let name = self.name()?;
         let label = fragment_proto::split_fragment_name(&name).map_or(name.as_str(), |(label, _)| label).to_string();
-        let title = meta["title"].as_str().map(str::to_string).or(self.shown_as()?.1).unwrap_or(label);
+        let title = self.shown_as()?.1.or(meta["title"].as_str().map(str::to_string)).unwrap_or(label);
         let input = icon::subject_input(&title, meta["description"].as_str(), hint);
         let named = match crate::models::run(&self.env, icon::SUBJECT_MODEL, &input, owner, None).await {
             Ok((200, bytes, _)) => {

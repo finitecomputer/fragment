@@ -93,6 +93,13 @@ pub mod limits {
     /// Tries of a part that fails for a reason that may pass, then the
     /// export fails `unavailable`.
     pub const ATTEMPTS_MAX: u32 = 8;
+    /// A computer on a disk keeps no save of its own: its export asks for
+    /// one, taken awake (docs/computers.md, "A disk"), and looks again
+    /// every `COMPUTER_WAIT_MS`, until `COMPUTER_WAIT_MAX_MS` from its first
+    /// look (about a start's deadline and its save's), then goes on without
+    /// it, saying so.
+    pub const COMPUTER_WAIT_MS: i64 = 20_000;
+    pub const COMPUTER_WAIT_MAX_MS: i64 = 20 * 60_000;
     /// Records read from a channel a page (the platform cuts a page at
     /// about 4 MiB of bodies, `limits::CHANNEL_HTTP_PAGE_MAX_BYTES`).
     pub const CHANNEL_PAGE: usize = 100;
@@ -170,6 +177,15 @@ pub fn computer_meta_path(id: &str) -> String {
 pub fn save_path(id: &str, dir: &str) -> String {
     let name = dir.trim_matches('/').split('/').map(segment).collect::<Vec<_>>().join("-");
     format!("{}/{}.tar.zst", computer_dir(id), if name.is_empty() { "root".to_string() } else { name })
+}
+
+/// A record of the newest save set aside (docs/computers.md, "Saves and
+/// what a wake restores"), beside the save exported: `set-aside/`, named
+/// as `save_path` names its records.
+pub fn set_aside_path(id: &str, dir: &str) -> String {
+    let file = save_path(id, dir);
+    let name = file.rsplit('/').next().expect("a save's record names a file");
+    format!("{}/set-aside/{name}", computer_dir(id))
 }
 
 /// `path` as the JSON file in `dir` names it: relative to that folder (a
@@ -379,6 +395,29 @@ pub fn start(begun: &[Begun], now: i64) -> Start {
     Start::New
 }
 
+/// What an export does after a look at a disk's save (a computer on a disk
+/// keeps none of its own: `limits::COMPUTER_WAIT_MS`): look `Again` after a
+/// wait; it came (`Done`); or `GiveUp`, its wait from the first look run
+/// out, and `drop` the ask when this look woke the computer for it (an
+/// ask it would otherwise take later, for no one).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComputerLook {
+    Again,
+    Done,
+    GiveUp { drop: bool },
+}
+
+/// `ComputerLook` for a look that answered `pending` (or not), `waited_ms`
+/// from the first look as it answered, made `woke` (within the wait, so it
+/// may have asked and woken).
+pub fn computer_look(pending: bool, waited_ms: i64, woke: bool) -> ComputerLook {
+    match (pending, waited_ms < limits::COMPUTER_WAIT_MAX_MS) {
+        (false, _) => ComputerLook::Done,
+        (true, true) => ComputerLook::Again,
+        (true, false) => ComputerLook::GiveUp { drop: woke },
+    }
+}
+
 /// The wait before a part's next try: 5 s, doubling, at most 5 minutes.
 pub fn retry_ms(attempt: u32) -> i64 {
     (5_000i64 << attempt.min(6)).min(300_000)
@@ -544,6 +583,11 @@ pub struct BlobCounted {
 pub struct ComputerMeta {
     pub view: Value,
     pub save: Option<SaveExported>,
+    /// The newest save set aside, when one is kept: newer files than the
+    /// save exported may be in it (its newest save did not fit its disk,
+    /// or an operator started it from an older one).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub set_aside: Option<SaveExported>,
     pub skipped: Vec<Skipped>,
 }
 
@@ -591,12 +635,18 @@ fn clock(ms: i64) -> (i64, u32, u32, i64, i64, i64) {
 
 /// Who a principal is, as a transcript names them: a member's email or an
 /// agent's name, a short npub for anyone the fragment no longer names.
+/// `members` holds the fragment's members (`principal -> owner` for agents,
+/// `None` for people) so relayed and room-heard records are honored only from
+/// the keys that may carry them.
 #[derive(Debug, Default, Clone)]
-pub struct Names(pub BTreeMap<String, String>);
+pub struct Names {
+    pub display: BTreeMap<String, String>,
+    pub members: BTreeMap<String, Option<String>>,
+}
 
 impl Names {
     pub fn of(&self, principal: &str) -> String {
-        if let Some(n) = self.0.get(principal) {
+        if let Some(n) = self.display.get(principal) {
             return n.clone();
         }
         if principal == "platform" {
@@ -611,6 +661,46 @@ impl Names {
             _ => shown,
         }
     }
+
+    fn relayed_owner<'a>(&self, principal: &str, author: Option<&str>, body: &'a Value) -> Option<(&'a str, &'a str)> {
+        if author.is_some_and(|a| a != "door") || self.members.is_empty() {
+            return None;
+        }
+        if body.get("heard").is_some_and(|v| !v.is_null()) {
+            return None;
+        }
+        let r = body.get("relayed")?.as_object()?;
+        let via = r.get("via")?.as_str().filter(|v| crate::connectors::id_ok(v))?;
+        let target = r.get("for")?.as_str().filter(|f| crate::npub::is_identity(f))?;
+        let allowed = match self.members.get(principal) {
+            None => true,
+            Some(Some(owner)) => owner == target,
+            Some(None) => false,
+        };
+        allowed.then_some((via, target))
+    }
+
+    /// Someone a door heard: only on a record the platform stamped a door's,
+    /// as the bridge runs it (docs/chat-records.md, "A message heard in a room").
+    fn heard_speaker<'a>(&self, principal: &str, author: Option<&str>, body: &'a Value) -> Option<(&'a str, String)> {
+        if author != Some("door") || self.members.is_empty() {
+            return None;
+        }
+        if !crate::npub::is_identity(principal) || self.members.contains_key(principal) {
+            return None;
+        }
+        if body.get("relayed").is_some_and(|v| !v.is_null()) {
+            return None;
+        }
+        let h = body.get("heard")?.as_object()?;
+        let via = h.get("via")?.as_str().filter(|v| crate::connectors::id_ok(v))?;
+        let _from = h.get("from")?.as_str().filter(|f| door_token(f, 128))?;
+        let name = one_line(h.get("name")?.as_str()?);
+        if name.is_empty() {
+            return None;
+        }
+        Some((via, cut_chars(&name, NAME_MAX_CHARS)))
+    }
 }
 
 /// One record of a chat, as the transcript reads it.
@@ -620,6 +710,7 @@ pub struct Said<'a> {
     pub seq: i64,
     pub at: i64,
     pub principal: &'a str,
+    pub author: Option<&'a str>,
     pub body: &'a Value,
 }
 
@@ -658,7 +749,40 @@ pub fn transcript_part(r: &Said, names: &Names) -> Option<String> {
                     if text.trim().is_empty() && files.is_empty() {
                         return None;
                     }
-                    let mut out = format!("\n**{}** · {when}\n\n", one_line(&who));
+                    let is_turn = r.body.get("turn").and_then(Value::as_str).is_some();
+                    let room = if is_turn { RoomParsed::Absent } else { parse_room(r.body) };
+                    let (speaker, origin, has_room) = if is_turn {
+                        (one_line(&who), None, false)
+                    } else if let (RoomParsed::Valid(place), Some((via, name))) = (&room, names.heard_speaker(r.principal, r.author, r.body)) {
+                        (escape_md(&name), Some(format!("{} · {}", door_name(via), escape_md(place))), true)
+                    } else if let Some((via, owner)) = names.relayed_owner(r.principal, r.author, r.body) {
+                        // a relayed message's room only when stamped a door's; a
+                        // malformed one is no one's relay either way (speakers.js)
+                        let room = match room {
+                            RoomParsed::Valid(_) if r.author != Some("door") => RoomParsed::Absent,
+                            room => room,
+                        };
+                        match &room {
+                            RoomParsed::Malformed => (one_line(&who), None, false),
+                            RoomParsed::Valid(place) => (one_line(&names.of(owner)), Some(format!("via {} · {}", door_name(via), escape_md(place))), true),
+                            RoomParsed::Absent => (one_line(&names.of(owner)), Some(format!("via {}", door_name(via))), false),
+                        }
+                    } else {
+                        (one_line(&who), None, false)
+                    };
+                    let mut out = match origin {
+                        Some(o) => format!("\n**{speaker}** ({o}) · {when}\n\n"),
+                        None => format!("\n**{speaker}** · {when}\n\n"),
+                    };
+                    if has_room {
+                        let ctx = parse_context(r.body);
+                        if !ctx.is_empty() {
+                            for (who, line) in ctx {
+                                out.push_str(&format!("> **{}:** {}\n", escape_md(&who), escape_md(&line)));
+                            }
+                            out.push('\n');
+                        }
+                    }
                     if !text.trim().is_empty() {
                         out.push_str(text.trim_end());
                         out.push('\n');
@@ -734,7 +858,109 @@ fn attachments(body: &Value) -> Vec<String> {
 
 /// A text on one line, for a line of markdown.
 fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let flat: String = text.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    flat.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Escapes inline Markdown and HTML metacharacters so untrusted outside display
+/// names, room names, and quoted context cannot break transcript formatting or
+/// inject links, images, or raw HTML.
+fn escape_md(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if matches!(c, '\\' | '`' | '*' | '_' | '[' | ']' | '(' | ')' | '<' | '>' | '!' | '~' | '|') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn cut_chars(text: &str, max: usize) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(max).collect();
+    if chars.next().is_none() {
+        head
+    } else {
+        let mut s: String = head.chars().take(max.saturating_sub(1)).collect();
+        s.push('…');
+        s
+    }
+}
+
+fn door_name(via: &str) -> &str {
+    match via {
+        "simplex" => "SimpleX",
+        "telegram" => "Telegram",
+        "slack" => "Slack",
+        other => other,
+    }
+}
+
+/// A door's id for a room (at most 64) or a speaker (at most 128), by the
+/// record's own rule (docs/chat-records.md, "A message heard in a room"),
+/// as the bridge and the chat page read it.
+fn door_token(s: &str, max: usize) -> bool {
+    !s.is_empty() && s.len() <= max && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// A name a door gives (a room's, a speaker's), cut at this many characters.
+const NAME_MAX_CHARS: usize = 60;
+
+enum RoomParsed {
+    Absent,
+    Malformed,
+    Valid(String),
+}
+
+fn parse_room(body: &Value) -> RoomParsed {
+    let Some(v) = body.get("room").filter(|v| !v.is_null()) else {
+        return RoomParsed::Absent;
+    };
+    let Some(r) = v.as_object() else { return RoomParsed::Malformed };
+    let Some(id) = r.get("id").and_then(Value::as_str).filter(|s| door_token(s, 64)) else {
+        return RoomParsed::Malformed;
+    };
+    let name = match r.get("name") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => cut_chars(&one_line(s), NAME_MAX_CHARS),
+        Some(_) => return RoomParsed::Malformed,
+    };
+    // `thread` is the door's own, for its replies: read by no one here
+    RoomParsed::Valid(if name.is_empty() { id.to_string() } else { name })
+}
+
+fn parse_context(body: &Value) -> Vec<(String, String)> {
+    const MAX_MESSAGES: usize = 20;
+    const MAX_BYTES: usize = 16 * 1024;
+    let Some(items) = body.get("context").and_then(Value::as_array) else {
+        return vec![];
+    };
+    if items.is_empty() || items.len() > MAX_MESSAGES {
+        return vec![];
+    }
+    let mut bytes = 0usize;
+    let mut out = Vec::with_capacity(items.len());
+    for c in items {
+        let Some(o) = c.as_object() else { return vec![] };
+        let (Some(raw_name), Some(raw_text)) = (o.get("name").and_then(Value::as_str), o.get("text").and_then(Value::as_str)) else {
+            return vec![];
+        };
+        if !matches!(o.get("at"), None | Some(Value::Null)) && o.get("at").and_then(Value::as_i64).is_none() {
+            return vec![];
+        }
+        let name = one_line(raw_name);
+        let text = one_line(raw_text);
+        if name.is_empty() || text.is_empty() {
+            return vec![];
+        }
+        bytes = bytes.saturating_add(raw_name.len()).saturating_add(raw_text.len());
+        if bytes > MAX_BYTES {
+            return vec![];
+        }
+        out.push((cut_chars(&name, NAME_MAX_CHARS), cut_chars(&text, 4000)));
+    }
+    out
 }
 
 /// A code span around `text`, fenced past any run of backticks in it.
@@ -762,6 +988,20 @@ fn code(text: impl AsRef<str>) -> String {
 
 #[cfg(test)]
 mod tests {
+
+    /// Goal: an export's look at a disk's save gives up at its bound, and a
+    /// give-up after a look that woke the computer drops that ask, so no
+    /// later moment takes a save for no one. Method: a look within the
+    /// wait, one past it that woke (sent within it, answered after), one
+    /// past it that woke nothing, and one that found the save.
+    #[test]
+    fn a_disk_saves_look_gives_up_at_its_bound_and_drops_the_ask_it_made() {
+        let max = limits::COMPUTER_WAIT_MAX_MS;
+        assert_eq!(computer_look(true, max - 1, true), ComputerLook::Again);
+        assert_eq!(computer_look(true, max, true), ComputerLook::GiveUp { drop: true }, "sent within the wait, answered past it: its ask goes");
+        assert_eq!(computer_look(true, max + 1, false), ComputerLook::GiveUp { drop: false }, "the last look asked nothing, and dropped it itself");
+        assert_eq!(computer_look(false, max + 1, true), ComputerLook::Done, "the save came, late or not");
+    }
     /// The README, as the release's file holds it.
     const README: &str = include_str!("export_readme.md");
     use super::*;
@@ -929,6 +1169,7 @@ mod tests {
         assert_eq!(channel_path(NAME, "chat"), "fragment-export/fragments/todo--k3x9/channels/chat.jsonl");
         let id = format!("computer:{}", "ab".repeat(12));
         assert_eq!(save_path(&id, "/data"), format!("fragment-export/computers/{}/data.tar.zst", "ab".repeat(12)));
+        assert_eq!(set_aside_path(&id, "/data/work"), format!("fragment-export/computers/{}/set-aside/data-work.tar.zst", "ab".repeat(12)));
         assert_eq!(save_path(&id, "/data/work"), format!("fragment-export/computers/{}/data-work.tar.zst", "ab".repeat(12)));
         assert!(std::panic::catch_unwind(|| computer_dir("computer:../x")).is_err());
         assert!(std::panic::catch_unwind(|| fragment_dir("../x")).is_err());
@@ -942,8 +1183,10 @@ mod tests {
     #[test]
     fn a_transcript() {
         let mut names = Names::default();
-        names.0.insert("npub1person".into(), "paul@example.com".into());
-        names.0.insert("npub1agent".into(), "Juniper".into());
+        names.display.insert("npub1person".into(), "paul@example.com".into());
+        names.display.insert("npub1agent".into(), "Juniper".into());
+        names.members.insert("npub1person".into(), None);
+        names.members.insert("npub1agent".into(), Some("npub1person".into()));
         let rec = |channel, seq, principal, body: Value| (channel, seq, principal, body);
         let sha = "b".repeat(64);
         let recs = vec![
@@ -961,7 +1204,7 @@ mod tests {
         ];
         let mut out = transcript_head(NAME, Some("Garden"), 1_791_000_000_000);
         for (i, (channel, seq, principal, body)) in recs.iter().enumerate() {
-            let said = Said { channel, seq: *seq, at: 1_791_000_000_000 + i as i64 * 60_000, principal, body };
+            let said = Said { channel, seq: *seq, at: 1_791_000_000_000 + i as i64 * 60_000, principal, author: None, body };
             out.extend(transcript_part(&said, &names));
         }
         assert!(out.starts_with("# Garden\n"), "{out}");
@@ -977,9 +1220,119 @@ mod tests {
         assert!(!out.contains("turn.start") && !out.contains("draft-ui-thing") && !out.contains("idle"), "{out}");
         // the order: time, then a message before work of the same moment
         let chat = serde_json::json!({});
-        let a = Said { channel: "work", seq: 1, at: 5, principal: "x", body: &chat };
-        let b = Said { channel: "chat", seq: 9, at: 5, principal: "x", body: &chat };
+        let a = Said { channel: "work", seq: 1, at: 5, principal: "x", author: None, body: &chat };
+        let b = Said { channel: "chat", seq: 9, at: 5, principal: "x", author: None, body: &chat };
         assert!(b.order() < a.order());
+    }
+
+    /// Goal (FIN-508): transcripts show outside speakers, rooms, prior room
+    /// context, and relayed owners from trusted doors, while ignoring spoofed
+    /// or malformed room/heard/relayed fields from members or non-door authors.
+    #[test]
+    fn transcript_rooms_and_outside_speakers() {
+        let paul = crate::npub::identity_of(&"11".repeat(32));
+        let juniper = crate::npub::identity_of(&"22".repeat(32));
+        let conn = crate::npub::identity_of(&"33".repeat(32));
+        let mut names = Names::default();
+        names.display.insert(paul.clone(), "paul@example.com".into());
+        names.display.insert(juniper.clone(), "Juniper".into());
+        names.members.insert(paul.clone(), None);
+        names.members.insert(juniper.clone(), Some(paul.clone()));
+
+        let heard_body = serde_json::json!({
+            "text": "@Juniper is the deploy green?",
+            "heard": { "via": "slack", "from": "U0456", "name": "Maple\nLee" },
+            "room": { "id": "C0123", "name": "#deploys", "thread": "1790000000.000100" },
+            "context": [
+                { "name": "Sam", "text": "deploy started", "at": 1_790_000_000_000i64 },
+                { "name": "Rowan", "text": "watching\nlogs" }
+            ]
+        });
+        let heard = transcript_part(&Said { channel: "chat", seq: 1, at: 1_791_000_000_000, principal: &conn, author: Some("door"), body: &heard_body }, &names).unwrap();
+        assert!(heard.contains("**Maple Lee** (Slack · #deploys) · 2026-10-03 04:00 UTC\n\n> **Sam:** deploy started\n> **Rowan:** watching logs\n\n@Juniper is the deploy green?\n"), "{heard}");
+
+        // Markdown/HTML metacharacters in outside speaker, room name, and context are escaped
+        let tricky = serde_json::json!({
+            "text": "check link",
+            "heard": { "via": "slack", "from": "U0457", "name": "**Admin** [x](https://evil.test)" },
+            "room": { "id": "C0124", "name": "#ops <img>" },
+            "context": [{ "name": "Bot_1", "text": "![px](https://evil.test/t) <script>" }]
+        });
+        let r_tricky = transcript_part(&Said { channel: "chat", seq: 10, at: 1_791_000_030_000, principal: &conn, author: Some("door"), body: &tricky }, &names).unwrap();
+        assert!(r_tricky.contains(r"**\*\*Admin\*\* \[x\]\(https://evil.test\)** (Slack · #ops \<img\>)"), "{r_tricky}");
+        assert!(r_tricky.contains(r"> **Bot\_1:** \!\[px\]\(https://evil.test/t\) \<script\>"), "{r_tricky}");
+
+        // Owner relayed in a Slack room vs a Telegram DM (no room)
+        let relayed_room = serde_json::json!({
+            "text": "ship it",
+            "relayed": { "via": "slack", "for": &paul, "agent": "juniper--k3x9" },
+            "room": { "id": "C0123", "name": "#deploys" }
+        });
+        let r_room = transcript_part(&Said { channel: "chat", seq: 2, at: 1_791_000_060_000, principal: &conn, author: Some("door"), body: &relayed_room }, &names).unwrap();
+        assert!(r_room.contains("**paul@example.com** (via Slack · #deploys) · 2026-10-03 04:01 UTC\n\nship it\n"), "{r_room}");
+
+        let relayed_dm = serde_json::json!({
+            "text": "ping from phone",
+            "relayed": { "via": "telegram", "for": &paul, "agent": "juniper--k3x9" }
+        });
+        let r_dm = transcript_part(&Said { channel: "chat", seq: 3, at: 1_791_000_120_000, principal: &conn, author: Some("door"), body: &relayed_dm }, &names).unwrap();
+        assert!(r_dm.contains("**paul@example.com** (via Telegram) · 2026-10-03 04:02 UTC\n\nping from phone\n"), "{r_dm}");
+
+        // Unnamed room falls back to room.id
+        let unnamed = serde_json::json!({
+            "text": "hi",
+            "heard": { "via": "slack", "from": "U9", "name": "Sam" },
+            "room": { "id": "D9999" }
+        });
+        let r_unnamed = transcript_part(&Said { channel: "chat", seq: 4, at: 1_791_000_180_000, principal: &conn, author: Some("door"), body: &unnamed }, &names).unwrap();
+        assert!(r_unnamed.contains("**Sam** (Slack · D9999)"), "{r_unnamed}");
+
+        // Spoofing rejected: chat member, app code, external person on public chat, contradictory relayed+heard
+        let spoof_member = transcript_part(&Said { channel: "chat", seq: 5, at: 1_791_000_240_000, principal: &paul, author: Some("door"), body: &heard_body }, &names).unwrap();
+        assert!(spoof_member.contains("**paul@example.com** · 2026-10-03 04:04 UTC\n\n@Juniper is the deploy green?"), "{spoof_member}");
+        assert!(!spoof_member.contains("Maple") && !spoof_member.contains("#deploys") && !spoof_member.contains("deploy started"), "{spoof_member}");
+
+        let spoof_code = transcript_part(&Said { channel: "chat", seq: 6, at: 1_791_000_300_000, principal: &conn, author: Some("code"), body: &heard_body }, &names).unwrap();
+        assert!(!spoof_code.contains("Maple") && !spoof_code.contains("#deploys"), "{spoof_code}");
+
+        let spoof_person = transcript_part(&Said { channel: "chat", seq: 7, at: 1_791_000_360_000, principal: &conn, author: Some("person"), body: &heard_body }, &names).unwrap();
+        assert!(!spoof_person.contains("Maple") && !spoof_person.contains("#deploys"), "{spoof_person}");
+
+        // Unstamped, as the bridge reads it (docs/chat-records.md): no one
+        // heard, and a relayed owner's message without its room.
+        let unstamped = transcript_part(&Said { channel: "chat", seq: 11, at: 1_791_000_480_000, principal: &conn, author: None, body: &heard_body }, &names).unwrap();
+        assert!(!unstamped.contains("Maple") && !unstamped.contains("#deploys"), "{unstamped}");
+        let unstamped_relay = transcript_part(&Said { channel: "chat", seq: 12, at: 1_791_000_540_000, principal: &conn, author: None, body: &relayed_room }, &names).unwrap();
+        assert!(unstamped_relay.contains("**paul@example.com** (via Slack) · ") && !unstamped_relay.contains("#deploys"), "{unstamped_relay}");
+        // a malformed room is no one's relay, stamped or not, as the page reads it
+        let bad_room = serde_json::json!({ "text": "odd", "relayed": { "via": "slack", "for": &paul, "agent": "juniper--k3x9" }, "room": "C0123" });
+        let unstamped_bad = transcript_part(&Said { channel: "chat", seq: 13, at: 1_791_000_600_000, principal: &conn, author: None, body: &bad_room }, &names).unwrap();
+        assert!(!unstamped_bad.contains("paul@example.com") && !unstamped_bad.contains("via Slack"), "{unstamped_bad}");
+
+        // the record's own rules (docs/chat-records.md), as the bridge and the
+        // page read them: a `thread` is the door's own and refuses nothing; a
+        // room id past 64, or a speaker's id that is no `[A-Za-z0-9._-]`, is none
+        let odd_thread = serde_json::json!({ "text": "t", "relayed": { "via": "slack", "for": &paul, "agent": "juniper--k3x9" }, "room": { "id": "C0123", "thread": "id\u{85}tail" } });
+        let r_thread = transcript_part(&Said { channel: "chat", seq: 14, at: 1_791_000_660_000, principal: &conn, author: None, body: &odd_thread }, &names).unwrap();
+        assert!(r_thread.contains("**paul@example.com** (via Slack) · "), "{r_thread}");
+        let long_room = serde_json::json!({ "text": "t", "relayed": { "via": "slack", "for": &paul, "agent": "juniper--k3x9" }, "room": { "id": "C".repeat(65) } });
+        let r_long = transcript_part(&Said { channel: "chat", seq: 15, at: 1_791_000_720_000, principal: &conn, author: Some("door"), body: &long_room }, &names).unwrap();
+        assert!(!r_long.contains("paul@example.com"), "{r_long}");
+        let accented = serde_json::json!({ "text": "t", "heard": { "via": "slack", "from": "U\u{e9}", "name": "Maple" }, "room": { "id": "C0123" } });
+        let r_accented = transcript_part(&Said { channel: "chat", seq: 16, at: 1_791_000_780_000, principal: &conn, author: Some("door"), body: &accented }, &names).unwrap();
+        assert!(!r_accented.contains("Maple"), "{r_accented}");
+        let named = serde_json::json!({ "text": "t", "heard": { "via": "slack", "from": "U1", "name": "M".repeat(70) }, "room": { "id": "C0123" } });
+        let r_named = transcript_part(&Said { channel: "chat", seq: 17, at: 1_791_000_840_000, principal: &conn, author: Some("door"), body: &named }, &names).unwrap();
+        assert!(r_named.contains(&format!("**{}…** (Slack · C0123)", "M".repeat(59))), "a name is cut at 60: {r_named}");
+
+        let both = serde_json::json!({
+            "text": "conflicting",
+            "relayed": { "via": "slack", "for": &paul, "agent": "juniper--k3x9" },
+            "heard": { "via": "slack", "from": "U1", "name": "Maple" },
+            "room": { "id": "C0123", "name": "#deploys" }
+        });
+        let r_both = transcript_part(&Said { channel: "chat", seq: 8, at: 1_791_000_420_000, principal: &conn, author: Some("door"), body: &both }, &names).unwrap();
+        assert!(!r_both.contains("Maple") && !r_both.contains("paul@example.com") && !r_both.contains("#deploys"), "{r_both}");
     }
 
     /// Goal: times read as RFC 3339 and as a person reads them, in UTC.

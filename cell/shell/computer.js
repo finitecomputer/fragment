@@ -24,6 +24,44 @@ export function untilSaid(u, now) {
 // A platform path's image (a notice's `image`) on `img`: read as the shell
 // reads the API, with its header (the session's cookie alone is no caller
 // for `/api/…`), and shown from its bytes; one that won't load goes.
+// Bytes as its notices say them (fragment_core's `notice::size`): GB to a
+// tenth, under one in whole MB (at least 1).
+export function storageSize(n) {
+  if (n >= 1e9) {
+    const tenths = Math.round((n * 10) / 1e9);
+    return `${Math.floor(tenths / 10)}.${tenths % 10} GB`;
+  }
+  return `${Math.max(1, Math.round(n / 1e6))} MB`;
+}
+
+// The kinds Storage names, in its words (proto's `StorageKind`).
+export const STORAGE_KINDS = { projects: "Projects", downloads: "Downloads", browser: "Browser data", agents: "Agents", caches: "Caches" };
+
+// Settings → Computer → Storage (docs/computers.md, "Room to restore"), as
+// its owner's view last said it: what takes its disk (`used`: all of
+// `/data` as its summary read it, else what its save keeps at full size),
+// the room left before it may not start again from that save, each kind's
+// share (what the kinds leave out of `used` as Other), its biggest files,
+// and when it was measured. Null before its first read after a save; what
+// a view carries that is not as its wire says is left out.
+export function storageParts(c) {
+  const d = c?.disk;
+  const bytes = (n) => typeof n === "number" && Number.isFinite(n) && n >= 0;
+  if (!d || !bytes(d.data) || !bytes(d.room)) return null;
+  const sizes = c.sizes && typeof c.sizes === "object" ? c.sizes : {};
+  const list = (l) => (Array.isArray(l) ? l : []);
+  const kinds = list(sizes.kinds).filter((k) => Object.hasOwn(STORAGE_KINDS, k?.kind) && bytes(k.bytes) && k.bytes > 0).map((k) => ({ kind: k.kind, label: STORAGE_KINDS[k.kind], bytes: k.bytes }));
+  const listed = kinds.reduce((a, k) => a + k.bytes, 0);
+  const whole = bytes(sizes.total) ? sizes.total : d.data;
+  const other = whole - listed;
+  if (other >= 1e6) kinds.push({ kind: "other", label: "Other", bytes: other });
+  const files = list(sizes.files).filter((f) => typeof f?.path === "string" && f.path && bytes(f.bytes)).slice(0, 5).map((f) => {
+    const at = f.path.lastIndexOf("/");
+    return { path: f.path, name: f.path.slice(at + 1), folder: at > 0 ? f.path.slice(0, at) : "", bytes: f.bytes };
+  });
+  return { used: Math.max(whole, listed), left: d.room, full: d.room === 0, filling: !!d.filling, kinds, files, at: Number.isFinite(sizes.at) ? sizes.at : d.at };
+}
+
 export function platformImage(img, path) {
   img.dataset.src = path;
   if (!globalThis.location || typeof fetch !== "function") return;
@@ -36,11 +74,8 @@ export function platformImage(img, path) {
     .catch(() => img.remove?.());
 }
 
-export function createComputer({ api, el, seg, named, section, line, actionLine, computer, notices, agents, computerFailed, setupPending, made, computerIs, openScreen, markOffer, reads, load, openPage, timers = globalThis, now = () => Date.now() }) {
+export function createComputer({ api, el, seg, named, section, line, actionLine, computer, notices, agents, computerFailed, setupPending, made, computerIs, openScreen, markOffer, reads, load, openPage, focusedNotice = () => null, clearFocusedNotice = () => {}, timers = globalThis, now = () => Date.now() }) {
   // ---- the computer: awake while the person is here, and its updates ----
-  let woke = 0;
-  // asking for a wake as the person arrives or focuses a chat hides the
-  // computer's start (decision 39's pre-wake, from the shell)
   // The person's computer, made once (making it again is the same one:
   // docs/api.md).
   let making = null;
@@ -49,19 +84,31 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     making.catch(() => { making = null; });
     return making;
   }
+  // The pre-wake races the computer's start against what the person is
+  // about to ask of it. Each sign that they mean to use their agent (a
+  // chat picked, shell.js `pickChat`, from an alert with the shell open or
+  // the launcher's results too; the launcher opened in the shell,
+  // launcher.js `openedByPerson`) is their own
+  // wake (`POST …/wake`), held the idle wait as every wake is
+  // (docs/computers.md, "It stays awake"). A page left open, or loaded
+  // again, asks nothing, so it sleeps; nor does a page's own ask (a
+  // framed page's, or its presence). Their agent's
+  // desktop is woken by its own port. One ask a minute at most: the wait
+  // is twenty, so signs closer than that are one sign.
   // A computer that won't start is not woken by the person's presence: its
   // starts kept failing, so the next is theirs to ask for (Restart, in its
   // notice), never one every visit pays for unasked. While the first run
   // makes the agent, its computer starts once it is in its chat (the
   // platform's `joined`), with the agent assigned, not before.
+  const PREWAKE_AGAIN_MS = 60_000;
+  let woke = -Infinity;
   function prewake() {
     if (setupPending()) return;
     const c = computer();
-    if (!c || document.hidden || Date.now() - woke < 60_000 || ["awake", "starting", "wont_wake"].includes(c.phase)) return;
-    woke = Date.now();
+    if (!c || document.hidden || c.phase === "wont_wake" || now() - woke < PREWAKE_AGAIN_MS) return;
+    woke = now();
     api("POST", `/api/computers/${seg(c.computer)}/wake`, {}).then(computerIs).catch(() => {});
   }
-  document.addEventListener("visibilitychange", prewake);
   // ---- what the person is told (FIN-458, `GET /api/notices`): each
   // notice in the server's own words, the most pressing first, drawn the
   // same way whatever its kind, with its actions. Each owner tells this
@@ -103,7 +150,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
   // buttons, painted again as the computer changes (`paintSettings`); its
   // buttons only when the restart's step changed, so a Restart now asked
   // stays until pressed or cancelled.
-  const shown = { section: null, state: null, asks: null, said: null, painted: null };
+  const shown = { section: null, state: null, asks: null, said: null, painted: null, storage: null, storageDrawn: null };
   // a button with its icon before its words; `words`, the span its words
   // are in (a named one: renderNames rewrites only its text)
   const iconed = (name, words, cls = "quiet") => {
@@ -175,6 +222,36 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       cover.focus();
     }
   }
+  // Each notice's secret field (`n.field`: a Vault ask's), by the notice's
+  // id and what its action that takes it posts (a Vault ask's, the secret
+  // its card showed held): one input for as long as that card shows, moved
+  // into each redraw of its row, so what the person pasted survives a
+  // redraw (a countdown's minute) and goes only with that card's action.
+  // A card that says something new (a secret set meanwhile: its grant
+  // changed) is a new, empty field, never the paste meant for the last.
+  // Masked, never read but by that action, and gone with its card.
+  const fields = new Map();
+  const fieldKey = (n) => `${n.id}\n${JSON.stringify((n.actions ?? []).find((x) => x.field)?.body ?? null)}`;
+  let autoFocused = null;
+  function fieldOf(n) {
+    let input = fields.get(fieldKey(n));
+    if (!input) {
+      input = el("input", "notice-field");
+      Object.assign(input, { type: "password", value: "", autocomplete: "off", spellcheck: false, placeholder: n.field.placeholder ?? "" });
+      input.setAttribute("aria-label", n.title);
+      input.dataset.lpignore = "true";
+      fields.set(fieldKey(n), input);
+    }
+    input.disabled = pending.has(n.id);
+    // Enter is the action that takes it (Save)
+    input.onkeydown = (e) => {
+      const a = e.key === "Enter" ? (n.actions ?? []).find((x) => x.field) : null;
+      if (!a) return;
+      e.preventDefault();
+      act(n, a);
+    };
+    return input;
+  }
   // the countdowns as last drawn, each its line and its time (`countdown`)
   let counting = [];
   let tick = null;
@@ -182,6 +259,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
   // the platform's own words small, and its actions, the first the main one.
   function noticeRow(n) {
     const row = el("div", n.level === "warn" ? "computer-notice warn" : "computer-notice");
+    if (focusedNotice() === n.id) row.classList.add("focused");
     row.dataset.kind = n.kind;
     row.dataset.id = n.id;
     const copy = el("div", "notice-copy");
@@ -195,6 +273,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     }
     if (failed.has(n.id)) copy.append(el("p", null, failed.get(n.id).said));
     if (n.detail) copy.append(el("p", "notice-detail", n.detail));
+    if (n.field) copy.append(fieldOf(n));
     (n.actions ?? []).forEach((a, i) => actions.append(actionOf(n, a, i === 0)));
     // its picture (an agent's), a platform path; one that won't load goes
     if (n.image) {
@@ -256,12 +335,23 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     // the start the server named, so a stale row's press restarts nothing newer
     if (restarts(a)) return restartComputer(a.body?.generation);
     if (pending.has(n.id)) return;
+    // an action that takes its notice's field sends what it holds as `value`
+    // (a client of before posts none, and the server refuses the empty)
+    const input = a.field ? fields.get(fieldKey(n)) : null;
+    if (a.field && !input?.value.trim()) {
+      failed.set(n.id, { said: "Paste it first.", refused: false, title: n.title, level: n.level });
+      renderComputer();
+      input?.focus();
+      return;
+    }
     pending.add(n.id);
     failed.delete(n.id);
     renderComputer();
     let answer = null;
     try {
-      answer = await api("POST", a.post, a.body ?? {});
+      answer = await api("POST", a.post, input ? { ...(a.body ?? {}), value: input.value } : (a.body ?? {}));
+      // taken: no copy of it stays in the page
+      if (input) input.value = "";
     } catch (e) {
       const refused = !!e?.status;
       failed.set(n.id, { said: refused ? e.message : "Couldn't do that. Try again.", refused, title: n.title, level: n.level });
@@ -269,6 +359,10 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     // as a change told this page: only the cards whose rows it touched read again
     await load(true).catch(() => {});
     pending.delete(n.id);
+    if (focusedNotice() === n.id && !failed.has(n.id) && !(notices() ?? []).some((x) => x.id === n.id)) {
+      autoFocused = null;
+      clearFocusedNotice(true);
+    }
     // drawn again whatever the read came to (failed: as the last read said)
     renderComputer();
     if (typeof answer?.open === "string") openPage(answer.open);
@@ -356,8 +450,29 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     // a read that failed, its notices' too: what the last said stays, under its line
     const own = reads().updating ? ["deploying"] : computerFailed() || reads().listFailed || reads().noticesFailed ? ["refresh"] : [];
     const refusals = gone.filter(([, f]) => f.refused).map(([id, f]) => refusalRow(id, f));
+    // a field whose notice is not drawn goes, with whatever it held
+    for (const key of fields.keys()) if (!told.some((n) => n.field && fieldKey(n) === key)) fields.delete(key);
+    // the field the person is typing in keeps their focus through the redraw
+    const typing = [...fields.values()].find((i) => i === document.activeElement);
     const rows = [...[...own, ...(restart ? ["restart"] : [])].map(pageRow), ...told.filter((n) => !n.mustAnswer).map(noticeRow), ...refusals];
     box.replaceChildren(...rows);
+    const want = focusedNotice();
+    if (typing) {
+      typing.focus();
+    } else if (want && autoFocused !== want) {
+      const target = rows.find((r) => r.dataset.id === want);
+      if (target) {
+        autoFocused = want;
+        target.scrollIntoView?.({ block: "nearest" });
+        const hit = target.querySelector("input") ?? target.querySelector("button");
+        hit?.focus?.();
+      }
+    }
+    // gone only from notices read as they are (a failed read shows none)
+    if (want && !own.length && !pending.has(want) && !told.some((n) => n.id === want)) {
+      autoFocused = null;
+      clearFocusedNotice(false);
+    }
     box.hidden = !rows.length;
     drawAsked(told.find((n) => n.mustAnswer && !answeredHere(n)), own);
     countdown();
@@ -452,8 +567,14 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
         ? [
             stateLine(c),
             line("Version", c.version ?? c.latest ?? c.image),
+            storageBlock(c),
             ...(behind
-              ? [line("Latest version", c.latest), el("p", "muted", `Restart to get the latest version.${c.alwaysOn ? "" : " It also updates by itself the next time your computer sleeps."}`)]
+              ? [
+                  line("Latest version", c.latest),
+                  // its update waits for room (docs/computers.md, "An image's
+                  // share of the disk"): no restart offered to get it
+                  el("p", "muted", c.roomFirst ? "Make room first to get the latest version: ask your agent to move big files to storage." : `Restart to get the latest version.${c.alwaysOn ? "" : " It also updates by itself the next time your computer sleeps."}`),
+                ]
               : []),
             ...(c.why ? [el("p", "settings-warning", c.why)] : []),
           ]
@@ -502,6 +623,108 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     shown.section = computer;
     return computer;
   }
+  // Storage: a bar of what takes its disk by kind, the room left, the
+  // biggest files; asleep, awake or not waking alike (its view keeps it)
+  // (drawn again by `paintSettings` once a view that says otherwise lands)
+  function storageBlock(c) {
+    const parts = storageParts(c);
+    shown.storageDrawn = storageKey(c);
+    shown.storage = parts ? storageDrawn(c, parts) : storageUnread(c);
+    return shown.storage;
+  }
+  // what its Storage is drawn from: its parts, whether it is awake (its
+  // Delete buttons), and what it keeps
+  function storageKey(c) {
+    return JSON.stringify([storageParts(c), c?.phase === "awake", c?.kept?.text ?? null]);
+  }
+  // before its disk's first read: that it isn't measured yet, and what it
+  // keeps all the same (a count needs no read of its disk: Codex on #1631)
+  function storageUnread(c) {
+    const block = line("Storage", "Measured after your computer next saves.");
+    const kept = keptLine(c);
+    if (kept) block.append(kept);
+    return block;
+  }
+  // what it keeps in the platform's bucket and a month of it, in the
+  // server's words (`kept`, from its daily count); none before its first
+  function keptLine(c) {
+    return typeof c?.kept?.text === "string" ? el("span", "storage-kept", `Kept: ${c.kept.text}`) : null;
+  }
+  function storageDrawn(c, parts) {
+    const block = el("div", "settings-line storage");
+    block.dataset.storage = "";
+    const head = el("div", "storage-head");
+    const left = parts.full ? "Full" : `${storageSize(parts.left)} left`;
+    head.append(el("span", "settings-key", "Storage"), el("span", parts.filling || parts.full ? "storage-left storage-low" : "storage-left", left));
+    const whole = parts.used + parts.left || 1;
+    const bar = el("div", "storage-bar");
+    bar.setAttribute("role", "img");
+    bar.setAttribute("aria-label", `${storageSize(parts.used)} used, ${parts.full ? "full" : `${storageSize(parts.left)} left`}`);
+    const legend = el("div", "storage-legend");
+    for (const k of parts.kinds) {
+      const piece = el("span", `storage-piece storage-${k.kind}`);
+      piece.style.width = `${(100 * k.bytes) / whole}%`;
+      bar.append(piece);
+      const key = el("span", `storage-kind storage-${k.kind}`);
+      key.dataset.kind = k.kind;
+      key.append(el("span", "storage-name", k.label), el("span", "storage-size", storageSize(k.bytes)));
+      legend.append(key);
+    }
+    block.append(head, bar, legend);
+    if (parts.files.length) {
+      const files = el("div", "storage-files");
+      files.append(el("span", "storage-files-title", "Biggest files"));
+      for (const f of parts.files) {
+        const row = el("div", "storage-file");
+        row.dataset.path = f.path;
+        const name = el("span", "storage-file-name", f.name);
+        name.title = f.path;
+        row.append(name, el("span", "storage-file-folder", f.folder), el("span", "storage-size", storageSize(f.bytes)));
+        // Delete: a file of its work, awake alone (the platform removes it
+        // in its container, no agent asked), asked once
+        // never one whose path holds a `?`: GNU lists a newline as one, so it
+        // may name another file (Codex on #1429)
+        if (c.phase === "awake" && f.path.startsWith("work/") && !f.path.includes("?")) row.append(deleteControl(c, f));
+        files.append(row);
+      }
+      block.append(files);
+    }
+    const when = new Date(parts.at).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+    block.append(el("span", "storage-at", `Measured ${when}`));
+    const kept = keptLine(c);
+    if (kept) block.append(kept);
+    return block;
+  }
+  function deleteControl(c, f) {
+    const box = el("span", "storage-file-actions");
+    const ask = el("button", "quiet", "Delete");
+    ask.type = "button";
+    ask.dataset.action = "storage-delete";
+    ask.onclick = () => {
+      const cancel = el("button", "quiet", "Cancel");
+      cancel.type = "button";
+      cancel.onclick = () => box.replaceChildren(ask);
+      const sure = el("button", "danger", "Delete");
+      sure.type = "button";
+      sure.dataset.action = "storage-delete-sure";
+      sure.onclick = () => {
+        sure.disabled = cancel.disabled = true;
+        sure.textContent = "Deleting…";
+        // its view, its Storage drawn again from it (`paintSettings`)
+        api("POST", `/api/computers/${seg(c.computer)}/files/delete`, { path: f.path })
+          .then((v) => {
+            computerIs(v);
+            // its view unchanged (its read after the delete did not answer in
+            // time): still drawn here, so said here (Codex on #1429)
+            if (box.isConnected) box.replaceChildren(el("span", "muted", "Deleted"));
+          })
+          .catch((e) => box.replaceChildren(ask, el("span", "form-error", `Couldn't delete it: ${e?.message ?? e}`)));
+      };
+      box.replaceChildren(cancel, sure);
+    };
+    box.append(ask);
+    return box;
+  }
   function stateLine(c) {
     const l = line("State", stateSaid(c, active(follow.op())));
     shown.state = l.querySelector(".settings-value");
@@ -511,6 +734,8 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     const c = computer();
     if (shown.state?.isConnected && c) shown.state.textContent = stateSaid(c, active(follow.op()));
     if (shown.asks?.isConnected && restartSaid() !== shown.painted) paintAsks(shown.asks);
+    // its Storage, as the view that landed says it (Codex on #1428)
+    if (shown.storage?.isConnected && c && storageKey(c) !== shown.storageDrawn) shown.storage.replaceWith(storageBlock(c));
   }
   // what settings' Restart says now: nothing but its button, the restart's
   // step, or why its ask failed
@@ -551,7 +776,6 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     asks.replaceChildren(go);
   }
   return { computerOf, prewake, renderComputer, restartComputer, computerSection, dispose: () => {
-    document.removeEventListener("visibilitychange", prewake);
     document.removeEventListener("visibilitychange", followVisibility);
     if (tick !== null) timers.clearTimeout(tick);
     raised.disconnect();

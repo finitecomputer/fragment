@@ -17,9 +17,13 @@ WORKDIR /src
 COPY images/Cargo.toml images/Cargo.lock ./
 COPY images/bridge bridge
 COPY images/hermes/boot hermes/boot
+# the SimpleX door's runner, a member of the workspace (its manifest and an
+# empty source, for cargo to read; this image builds none of it)
+COPY images/simplex-door/Cargo.toml simplex-door/Cargo.toml
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \
-    find bridge -type f -exec touch {} + \
+    mkdir -p simplex-door/src && echo 'fn main() {}' > simplex-door/src/main.rs \
+ && find bridge -type f -exec touch {} + \
  && cargo build --release --locked -p fragment-bridge \
  && cp target/release/fragment-bridge /fragment-bridge \
  && cp target/release/fake-claude /fake-claude
@@ -71,10 +75,20 @@ RUN --mount=type=cache,id=stub-cli-registry,target=/usr/local/cargo/registry \
  && cargo build --release --locked -p fragment-cli \
  && mkdir -p /out && cp target/release/fragment /out/
 
-# busybox for the few commands the Computer DO runs in a container (`true`
-# while it polls, `touch` for the restore marker); sandbox-shim for its
-# DirectoryBackup.
-FROM busybox:1.37-musl
+# A computer's disk's daemon (docs/computers.md, "A disk"): fpac v0.1.3's
+# static x86_64 build, named by its SHA-256 (FPAC's docs/release.md), as
+# our Hermes image takes it.
+FROM alpine:3.20 AS fpac
+ADD --checksum=sha256:11c1ace2e1fa3116604b79ee7e8478943092e5aaef3bf3746cacb085474faa0d https://github.com/finitecomputer/fpac/releases/download/v0.1.3/fpac-11c1ace2e1fa3116604b79ee7e8478943092e5aaef3bf3746cacb085474faa0d /fpac
+
+# Alpine's busybox for the few commands the Computer DO runs in a container
+# (`true` while it polls, `touch` for the restore marker), and its mke2fs
+# for a new disk's ext4 (1.47's assume_storage_prezeroed); sandbox-shim for
+# its DirectoryBackup.
+FROM alpine:3.20
+RUN apk add --no-cache e2fsprogs \
+ && mke2fs -V 2>&1 | grep -Eq '^mke2fs 1\.(4[7-9]|[5-9][0-9])'
+COPY --from=fpac --chmod=0755 /fpac /usr/local/bin/fpac
 COPY --from=docker.io/cloudflare/sandbox:1.0.0 /usr/local/bin/sandbox-shim /usr/local/bin/sandbox-shim
 COPY --from=build /fragment-bridge /usr/local/bin/fragment-bridge
 COPY --from=cli /out/fragment /usr/local/bin/fragment
@@ -107,8 +121,14 @@ ARG STUB_VERSION=1
 RUN echo "$STUB_VERSION" > /opt/fragment/screen/version.txt
 # Its answer to a save's hold names `*.scratch` as what the save leaves out
 # (docs/computers.md, "The hold"): nothing it keeps another way, only so the
-# platform's lanes can see a save leave out what a guest names.
+# platform's lanes can see a save leave out what a guest names. It reads its
+# computer's view every 5 s, where an image's bridge reads it every minute
+# (images/bridge limits.rs `COMPUTER_EVERY_MS`): the lanes that wait on a
+# read (a filling disk told to its agent, an agent's new runtime followed)
+# wait seconds, not a minute each. A read is one small call.
 ENV BRIDGE_RUNTIME=script \
+    BRIDGE_MOUNTS_DISK=1 \
+    BRIDGE_COMPUTER_EVERY_MS=5000 \
     BRIDGE_HELD_LEAVE_OUT=*.scratch \
     BRIDGE_STATE_DIR=/data/bridge \
     BRIDGE_MEDIA_DIR=/tmp/bridge-media \
@@ -122,5 +142,7 @@ ENV BRIDGE_RUNTIME=script \
 # layer cannot be swapped for a restored one (EXDEV under overlayfs)
 RUN mkdir -p /run/computer
 EXPOSE 6080
-# PID 1 is the bridge: it handles SIGTERM itself (gone within 3 s).
+# PID 1 is the bridge: it handles SIGTERM itself (gone within 3 s), and on a
+# disk (BRIDGE_MOUNTS_DISK) mounts /data before it runs and makes its final
+# flush before it exits.
 ENTRYPOINT ["/usr/local/bin/fragment-bridge", "run"]

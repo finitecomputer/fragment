@@ -23,7 +23,7 @@ use anyhow::{Context, Result};
 use fragment_nip98::Keys;
 use serde_json::{json, Value};
 
-use super::computers::{agent_replies, lever, newest_save, phase, AGENT_JSON, CHAT_JSON, QUEUE_DRAIN};
+use super::computers::{agent_replies, lever, lever_with, newest_save, phase, AGENT_JSON, CHAT_JSON, QUEUE_DRAIN};
 use super::jobs::records;
 use crate::api::{now_s, Api, Call};
 use crate::{Need, Suite};
@@ -36,7 +36,7 @@ const PNG: &[u8] = b"\x89PNG\r\n\x1a\n-a-wiped-picture";
 
 /// The operator key's file, as `fragment operator key` writes one: its
 /// secret's 64 hex, readable by its owner only.
-fn key_file(s: &Suite, keys: &Keys) -> Result<std::path::PathBuf> {
+pub(super) fn key_file(s: &Suite, keys: &Keys) -> Result<std::path::PathBuf> {
     let dir = s.dir("wipe-operator");
     let path = dir.join("operator.key");
     std::fs::write(&path, format!("{}\n", keys.secret_hex()))?;
@@ -50,7 +50,7 @@ fn key_file(s: &Suite, keys: &Keys) -> Result<std::path::PathBuf> {
 
 /// The `data` of `fragment operator wipe …` signed with the operator key's
 /// file, or why it failed.
-fn cli_wipe(s: &Suite, api: &Api, file: &std::path::Path, args: &[&str]) -> Result<Value> {
+pub(super) fn cli_wipe(s: &Suite, api: &Api, file: &std::path::Path, args: &[&str]) -> Result<Value> {
     let home = s.dir("wipe-cli");
     let path = file.to_string_lossy().to_string();
     let mut all = vec!["operator", "wipe"];
@@ -104,6 +104,7 @@ pub fn wipe(s: &mut Suite, api: &Api) -> Result<()> {
     let agent = s.create(api, &paul, &agent_name)?;
     s.commit(&agent, &[("fragment.json", Some(AGENT_JSON)), ("SOUL.md", Some(b"the old soul\n"))]);
     s.deploy(&agent);
+    super::computers::members_only(api, &paul, &agent_name)?;
     let r = api.signed(&paul, "PUT", &format!("/api/computers/{computer}/agents/{agent_name}"), Some(&json!({})))?;
     let agent_id = r.body["agents"][0]["identity"].as_str().unwrap_or("").to_string();
     let chat_name = s.named(api, &paul, "chat")?;
@@ -157,6 +158,17 @@ pub fn wipe(s: &mut Suite, api: &Api) -> Result<()> {
     let sentinel = format!("wipe-vault-{}", &Keys::generate().pubkey_hex()[..20]);
     let r = api.signed(&paul, "PUT", "/api/vault/linear", Some(&json!({ "value": sentinel, "hosts": ["api.linear.app"], "agents": [agent_name] })))?;
     s.ok("a secret in their vault", r.status == 200, &r);
+    // and an ask of their agent's, waiting on them (FIN-477): kept beside
+    // the Vault's tables (docs/secrets.md, "An agent asks"), which the wipe
+    // deletes too, so their Vault holds nothing after it (below)
+    if scripted {
+        let said = api.signed(&paul, "POST", &format!("/api/f/{chat_name}/channels/chat"), Some(&json!({ "id": "w-ask", "body": { "text": "vault-ask-nowait wiped-ask api.github.com Read the shop's repos" } })))?;
+        let started = || agent_replies(&records(api, &paul, &chat_name, "chat"), &agent_id).into_iter().filter_map(|r| r["body"]["text"].as_str().map(str::to_string)).find(|t| t.starts_with("vault-ask-started "));
+        let asked = said.status == 200 && s.eventually(wake, || started().is_some());
+        let card = api.signed(&paul, "GET", "/api/notices?field=1", None)?;
+        let waits = card.body["notices"].as_array().is_some_and(|l| l.iter().any(|n| n["title"].as_str().is_some_and(|t| t.contains("wiped-ask"))));
+        s.ok("an ask of their agent's waits on them, its card in their notices", asked && waits, format!("{:?} {card}", started()));
+    }
 
     // ---- the dry run: what a wipe deletes, and nothing changes
     let dry = cli_wipe(s, api, &file, &[&email, "--dry-run"]);
@@ -200,6 +212,18 @@ pub fn wipe(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("a wipe confirmed for someone else is refused (409)", r.status == 409 && r.message().contains("dry run"), &r);
     let r = wipe_call(api, &wiper, &email, &json!({}))?;
     s.ok("a wipe with no confirmation is refused (400)", r.status == 400, &r);
+    // a Vault wiped by a release from before asks (a rollback's): that
+    // release remakes its tables but never reads the asks kept beside them,
+    // so it leaves them; this release's next touch deletes them
+    if scripted {
+        let r = lever_with(api, &computer, json!({ "op": "vault-wipe-as-before" }))?;
+        let after_old = dry_run(api, &wiper, &email)?;
+        s.ok(
+            "a Vault wiped by a release from before asks keeps its ask, and this release's next touch deletes it: the dry run finds the Vault holds nothing",
+            r.status == 200 && r.body["asksLeft"].as_u64().is_some_and(|n| n >= 1) && after_old.status == 200 && after_old.body["found"]["vault"] == false,
+            format!("{r} {after_old}"),
+        );
+    }
     let r = dry_run(api, &wiper, &agent_id)?;
     s.ok("an agent is wiped with its person, never alone (400)", r.status == 400 && r.message().contains("agent"), &r);
     let r = dry_run(api, &wiper, "nobody-here@e2e.test")?;
@@ -234,6 +258,10 @@ pub fn wipe(s: &mut Suite, api: &Api) -> Result<()> {
         // the repo a fragment made before 2026-10-07 kept: named as the
         // fragment's host was, without its owner
         let old = app_name.clone();
+        // the lever names the fragment's own old name alone: naming another
+        // fragment's repo, its end would delete that one
+        let other = api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": app_name, "op": "repo", "repo": repos[0] })))?;
+        s.ok("the lever refuses another fragment's repo (400): it names only this fragment's own old name", other.status == 400, &other);
         s.seed_repo(&old, &[("index.html", b"<p>the old app</p>\n")]);
         let r = api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": app_name, "op": "repo", "repo": old })))?;
         s.ok("their app's repo is one named as before repos were their owner's (a lever)", r.status == 200 && r.body["repo"] == old.as_str(), &r);
@@ -329,7 +357,7 @@ pub fn wipe(s: &mut Suite, api: &Api) -> Result<()> {
     let empty = json!({ "count": 0, "names": [], "more": false });
     let f = &after.body["found"];
     s.ok(
-        "wiped: nothing of theirs is left (the dry run by identity)",
+        "wiped: nothing of theirs is left (the dry run by identity), their Vault's asks too",
         after.status == 200
             && after.body["done"] == true
             && after.body["email"].is_null()
@@ -408,16 +436,17 @@ pub fn wipe(s: &mut Suite, api: &Api) -> Result<()> {
         format!("{made} {files}"),
     );
     if scripted {
-        let named = fragment_core::codestorage::repo_name("", &agent_name, &fresh_id).unwrap_or_default();
-        s.ok("its repo is named for its new owner", s.repo_url(&named).as_deref() == Some(fresh_repo.as_str()), &named);
+        let named = fragment_core::codestorage::repo_name("", &agent_name, made.body["npub"].as_str().unwrap_or_default()).unwrap_or_default();
+        s.ok("its repo is named for its new life", s.repo_url(&named).as_deref() == Some(fresh_repo.as_str()), &named);
     } else {
-        s.skip("its repo is named for its new owner", "it reads code.storage's own record, the fake's");
+        s.skip("its repo is named for its new life", "it reads code.storage's own record, the fake's");
     }
     s.owned(&made.body, &fresh);
     s.commit(&made.body, &[("fragment.json", Some(AGENT_JSON)), ("SOUL.md", Some(b"a new soul\n"))]);
     s.deploy(&made.body);
     let soul = api.signed(&fresh, "GET", &format!("/api/f/{agent_name}/file?path=SOUL.md"), None)?;
     s.ok("its files are the new person's only", soul.status == 200 && soul.text == "a new soul\n", &soul);
+    super::computers::members_only(api, &fresh, &agent_name)?;
     let r = api.signed(&fresh, "PUT", &format!("/api/computers/{fresh_computer}/agents/{agent_name}"), Some(&json!({})))?;
     let fresh_agent = r.body["agents"][0]["identity"].as_str().unwrap_or("").to_string();
     s.ok("a new agent", r.status == 200 && fragment_core::npub::is_identity(&fresh_agent) && fresh_agent != agent_id, &r);

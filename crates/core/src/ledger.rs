@@ -67,13 +67,14 @@ pub mod gate;
 pub mod org;
 pub mod quote;
 pub mod said;
+pub mod uses;
 #[cfg(test)]
 mod sim;
 #[cfg(test)]
 mod tests;
 
 const HOUR_MS: i64 = 3_600_000;
-const DAY_MS: i64 = 24 * HOUR_MS;
+pub const DAY_MS: i64 = 24 * HOUR_MS;
 
 /// A seat's included credit each month, and the always-on seat's
 /// (decision 25).
@@ -134,6 +135,13 @@ impl Month {
     /// `YYYY-MM`, for people.
     pub fn label(self) -> String {
         format!("{:04}-{:02}", 1970 + self.0 / 12, self.0 % 12 + 1)
+    }
+
+    /// Its days, each counted from 1970-01-01 (UTC): the first to the
+    /// next month's first.
+    pub fn days(self) -> std::ops::Range<i64> {
+        let first = |m: Month| crate::session::days_from_civil(1970 + i64::from(m.0 / 12), m.0 % 12 + 1, 1);
+        first(self)..first(Month(self.0 + 1))
     }
 
     /// The month `label` (`YYYY-MM`, `label`'s inverse) names.
@@ -244,6 +252,14 @@ impl<'de> serde::Deserializer<'de> for &mut FieldNames {
     serde::forward_to_deserialize_any! {
         bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit unit_struct newtype_struct seq tuple tuple_struct map enum identifier ignored_any
     }
+}
+
+/// The minute a fragment counts a request in (cell/src/meter.rs): now's
+/// (`now`), but above every minute it closed into a row or folded already,
+/// and never below its open count's. A clock step back then keeps counting
+/// into the open minute, and every count is in a minute a fold takes.
+pub fn request_minute(now: i64, closed: i64, folded: i64, open: Option<i64>) -> i64 {
+    now.max(closed + 1).max(folded + 1).max(open.unwrap_or(i64::MIN))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -901,14 +917,15 @@ fn available(money: &Money) -> i64 {
 }
 
 /// Whether `spend` may start on these means. Making a fragment is a write
-/// to one of the payer's own: it goes as a write does, but a guest, whose
-/// fragments would be billed nothing, makes none.
+/// to one of the payer's own: it goes as a write does, but a guest
+/// (`permit::guest`: no plan, or a canceled seat) makes none (decision
+/// 49). A ledger with no plan of its own pays for nothing.
 fn gate(money: &Money, spend: Spend) -> Result<(), Refused> {
+    if spend == Spend::Create && crate::permit::guest(money.plan, money.seat) {
+        return Err(Refused::GuestCreates);
+    }
     if money.plan == Plan::Guest {
-        return Err(match spend {
-            Spend::Create => Refused::GuestCreates,
-            Spend::AgentTurn | Spend::AiStep | Spend::Wake | Spend::Write => Refused::GuestPayer,
-        });
+        return Err(Refused::GuestPayer);
     }
     allowed(money.standing(), spend)
 }
@@ -970,22 +987,25 @@ impl Ledger {
     /// standing short of `Ok` for want of credit, with a pack to buy when
     /// packs are `sold` and they hold an active seat the registry gave them
     /// (a pack's buyer holds one: `PackBegin`; a deployment's default plan,
-    /// which no registry pushed, `seat_seq` 0, is none). An org's ledger
-    /// tells no one here.
-    pub fn said(&self, now_ms: i64, sold: bool) -> Vec<fragment_proto::notice::Notice> {
+    /// which no registry pushed, `seat_seq` 0, is none); and what its
+    /// agents' calls on shared keys cost in the last hour, past a step
+    /// (`said::spending`; `spent_hour`, `uses::spent_hour` and when it
+    /// falls below the first step, `uses::spent_until`). An org's
+    /// ledger tells no one here.
+    pub fn said(&self, now_ms: i64, sold: bool, spent_hour: (i64, Option<i64>)) -> Vec<fragment_proto::notice::Notice> {
         if self.org.is_some() {
             return vec![];
         }
         let seat = matches!(self.money.plan, Plan::Seat | Plan::SeatAlwaysOn) && self.money.seat == SeatState::Active && self.money.seat_seq > 0;
-        said::standing(self.standing(now_ms), sold && seat).into_iter().collect()
+        said::standing(self.standing(now_ms), sold && seat).into_iter().chain(said::spending(spent_hour.0, spent_hour.1)).collect()
     }
 
     /// What the ledger keeps of what it last told its person (`told` in its
     /// meta): its notices as `said` says them, so whatever changes them is
     /// told to their pages once (`said::news`), its standing or anything
     /// else they say (a seat's Buy credit). As the route answers them.
-    pub fn told_key(&self, now_ms: i64, sold: bool) -> String {
-        serde_json::to_string(&fragment_proto::notice::NoticeList { notices: self.said(now_ms, sold) }).expect("notices serialize")
+    pub fn told_key(&self, now_ms: i64, sold: bool, spent_hour: (i64, Option<i64>)) -> String {
+        serde_json::to_string(&fragment_proto::notice::NoticeList { notices: self.said(now_ms, sold, spent_hour) }).expect("notices serialize")
     }
 
     pub fn standing(&self, now_ms: i64) -> Standing {

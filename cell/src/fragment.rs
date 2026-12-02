@@ -7,8 +7,8 @@
 //! here into a `Caller`. On the control API the router resolved who is
 //! asking; on the site it did not, and the fragment resolves them only
 //! where its answer depends on it (`identified`, `reader`). Calls from
-//! inside the platform (the internal routes below) are answered before
-//! that decode: they carry no caller.
+//! inside the platform (calls.rs, and a computer's routes below) are
+//! answered before that decode: they carry no caller.
 //!
 //! Routes (inner paths; the router maps the public ones onto them):
 //!
@@ -39,24 +39,23 @@
 //!   GET /api/schedules   viewer; POST /api/schedules  PUT|DELETE /api/schedules/<id>   editor (schedules.rs)
 //!   POST   /api/inbox                     the inbox token (no signature)
 //!   *      /serve/<path>                  the site, `__files`, `__file`, `__op`, `__watch`
-//!   POST   /job/advance|effect|finish     a run's Workflow (jobs.rs); never routed from outside
 //!   PUT    /api/cap                       owner: the fragment's monthly cap on the owner's ledger (meter.rs)
-//!   POST   /cap/files/read|list|stat      the app facet's `Files` capability (files.rs); never routed from outside
-//!   POST   /cap/search/upsert|delete|query|status  the app facet's `Search` capability (searchable.rs); never routed from outside
 //!   GET    /api/card                      viewer: the preview card's JPEG (card.rs)
 //!   POST   /api/card  PUT /api/card       editor: a shot again; an upload as the card (card.rs)
-//!   POST   <calls.rs's paths>             the platform's typed calls (`calls::HEADER`); never routed from outside
+//!   POST   <calls.rs's paths>             the platform's typed calls (`calls::HEADER`), a run's
+//!                                         Workflow's and the app facet's capabilities' among them;
+//!                                         never routed from outside
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use fragment_core::access::{self, Decision, Purpose, Standing};
+use fragment_core::permit::{self, Action, Standing, Verdict};
 use fragment_core::npub;
 use fragment_core::seed;
 use fragment_proto::{
-    limits, valid_fragment_name, CodeStatus, Counts, CreateFragment, Created, ErrorCode, FragmentStatus, IdentityKind, Pins, Role, Urls,
+    limits, search, valid_fragment_name, CodeStatus, Counts, CreateFragment, Created, ErrorCode, FragmentStatus, IdentityKind, Pins, Role, Urls,
     Visibility,
 };
 use fragment_templates::blessed;
@@ -74,14 +73,21 @@ use crate::routed::{Credential, Routed, Signed};
 
 pub(crate) mod calls;
 
-use calls::{AgentMade, Call, DoorActor, DoorCheck, FaceOf, FragmentLever, InviteAnswer, KeysLever, Picture, ReachOf, Report, Routine, VisibilityOf, WipeMembership, WipeOwned, Whose};
+use calls::{
+    AgentMade, Call, DoorActor, DoorCheck, FaceOf, FilesList, FilesRead, FilesStat, FragmentLever, InviteAnswer, JobAdvance, JobEffect, JobFinish, KeysLever,
+    Picture, ReachOf, Report, Routine, SearchStatus, VisibilityOf, WipeMembership, WipeOwned, Whose,
+};
 
 /// The alarm fires no sooner than this after it is armed …
 pub(crate) const ALARM_SOON_MS: i64 = 50;
 /// … or than this after it failed.
 const ALARM_RETRY_MS: i64 = 30_000;
+/// The longest a due card's shot waits for queued runs to start first
+/// (`fragment_core::alarm::card_waits`).
+const CARD_WAIT_MAX_MS: i64 = 10_000;
 
-#[durable_object]
+// exported by the cell's build alone (lib.rs, "Two Workers, one crate")
+#[cfg_attr(not(feature = "admin"), durable_object)]
 pub struct FragmentCell {
     pub(crate) state: State,
     pub(crate) raw: JsValue,
@@ -95,6 +101,9 @@ pub struct FragmentCell {
     /// refused (publish.rs). Its stage is in its rows, not here
     /// (`fragment_core::seed`).
     pub(crate) seeding: futures_util::lock::Mutex<()>,
+    /// Serializes an agent's renames: each reads its job, commits it and
+    /// sets its face (members.rs `face_put`).
+    pub(crate) renaming: futures_util::lock::Mutex<()>,
     pub(crate) rate: RefCell<fragment_core::ratelimit::Rate>,
     /// Whether this activation has swept its pending mutations.
     pub(crate) swept: Cell<bool>,
@@ -115,6 +124,10 @@ pub struct FragmentCell {
     pub(crate) live: RefCell<crate::live::LiveMemory>,
     /// The minute it last set the alarm to close a request count for.
     pub(crate) meter_armed: Cell<i64>,
+    /// The open minute's request count (meter.rs `count_request`), as the
+    /// storage's key-value API holds it: not read yet (`None`), none, or
+    /// one.
+    pub(crate) meter_open: RefCell<Option<Option<crate::meter::OpenCount>>>,
     /// A record woke an idle search cursor, and the alarm is not armed for
     /// it yet (search.rs `log_search`; `after_answer` arms it).
     pub(crate) search_woke: Cell<bool>,
@@ -131,15 +144,25 @@ pub struct FragmentCell {
     /// waiting now. In memory: a life's end, which remakes its storage,
     /// leaves it as the test set it.
     pub(crate) test_hold_install: Cell<(bool, bool)>,
-    /// Serializes `launch_queued`: two at once would each start a queued
-    /// run's Workflow and say so.
-    pub(crate) launching: futures_util::lock::Mutex<()>,
+    /// A test fleet's `hold-launch` lever (ops.rs): whether a launch's
+    /// batch, made, waits before it is written (jobs.rs `launch_queued`),
+    /// and whether one is waiting now. In memory, as `test_hold_install`.
+    pub(crate) test_hold_launch: Cell<(bool, bool)>,
+    /// A test fleet's `hold-card` lever (ops.rs): whether the alarm's pass
+    /// waits where it chooses its card's shot (`on_alarm`), and whether one
+    /// is waiting now. In memory, as `test_hold_install`.
+    pub(crate) test_hold_card: Cell<(bool, bool)>,
+    /// A launch is under way (`launch_queued`): one at a time, without an
+    /// await before its `createBatch`; another finding one leaves its runs
+    /// queued for the alarm's next pass.
+    pub(crate) launching: Cell<bool>,
     /// The code version and UTC day it last noted a dynamic worker for.
     pub(crate) dw_noted: RefCell<Option<(String, i64)>>,
     /// Its schema as it started (schema.rs): ready, or refused.
     pub(crate) schema: crate::schema::Schema,
 }
 
+#[cfg(not(feature = "admin"))]
 impl DurableObject for FragmentCell {
     fn new(state: State, env: Env) -> Self {
         let raw: JsValue = state._inner().into();
@@ -156,6 +179,7 @@ impl DurableObject for FragmentCell {
             cfg,
             plane: futures_util::lock::Mutex::new(()),
             seeding: futures_util::lock::Mutex::new(()),
+            renaming: futures_util::lock::Mutex::new(()),
             rate: RefCell::new(rate),
             swept: Cell::new(false),
             woke: Cell::new(false),
@@ -165,11 +189,14 @@ impl DurableObject for FragmentCell {
             app,
             live: RefCell::default(),
             meter_armed: Cell::new(-1),
+            meter_open: RefCell::new(None),
             search_woke: Cell::new(false),
             listed_moved: Cell::new(false),
             later_asked: Cell::new(false),
             test_hold_install: Cell::new((false, false)),
-            launching: futures_util::lock::Mutex::new(()),
+            test_hold_launch: Cell::new((false, false)),
+            test_hold_card: Cell::new((false, false)),
+            launching: Cell::new(false),
             dw_noted: RefCell::new(None),
             schema,
         }
@@ -189,6 +216,11 @@ impl DurableObject for FragmentCell {
     }
 
     async fn alarm(&self) -> Result<Response> {
+        // Queued runs' Workflows start first, before anything here calls out
+        // (`launch_queued`; xtask/src/guards.rs holds this order). The alarm
+        // begins with a fresh subrequest budget, and a Workflow keeps the
+        // budget of the call that made it.
+        self.launch_queued().await;
         if self.schema.refused() {
             // a delete's cleanup goes on, refused or not: it ends in its
             // storage's release, which makes the fragment current (ended.rs)
@@ -272,6 +304,12 @@ pub struct Caller {
 }
 
 impl Caller {
+    /// Someone the platform resolved itself, with no request of theirs at
+    /// hand (a live socket's identity asked again): signed, as themselves.
+    pub(crate) fn of(signed: Signed) -> Caller {
+        Caller { signed: Some(signed), unresolved: None, url: url::Url::parse("https://fragment.internal/").expect("a URL"), site: false }
+    }
+
     /// The caller's identity (an npub), when someone signed or has a session.
     pub fn principal(&self) -> Option<&str> {
         self.signed.as_ref().map(|s| s.id.as_str())
@@ -315,6 +353,15 @@ pub(crate) enum MetaKey {
     InboxToken,
     /// Its code.storage repo.
     Repo,
+    /// Set beside `Repo` when the repo is named by this life's own key
+    /// (`fragment_core::codestorage::repo_name`): only such a repo goes
+    /// with a delete (`fragment_core::ended::repo_goes`). A life made
+    /// before that naming has none: its repo, named by its owner, stays.
+    RepoOfLife,
+    /// The name's life as the registry counted it at this life's create
+    /// (`fragment_core::site_signin`): its delete forgets only this life's
+    /// sign-ins. A life made before that count has none.
+    SiteLife,
     /// Its app facet's name, `app@<incarnation>`: each life of a name has
     /// its own app database (`app_facet`).
     AppFacet,
@@ -323,12 +370,16 @@ pub(crate) enum MetaKey {
     /// When the next pass runs (a day after the last, or within the poll
     /// interval while the fragment is busy: plane.rs `busy`).
     PollAt,
+    /// A queued run's Workflow could not be started: queued runs wait
+    /// until then to be tried again (`runs_due_at`).
+    LaunchRetryAt,
     /// When the pins last may have fallen behind the repo: a storage token
     /// was minted for it, or a move failed to follow (plane.rs `may_lag`).
     OutsideAt,
     /// A template still to commit (publish.rs).
     TemplatePending,
-    /// The title a template's fragment starts with (`TemplatePending`'s).
+    /// The title a copied template's fragment starts with
+    /// (`TemplatePending`'s), stamped into its `fragment.json`.
     TemplateTitle,
     /// The commits the cell pins (plane.rs).
     PinMain,
@@ -358,12 +409,24 @@ pub(crate) enum MetaKey {
     /// The blessed template live runs and its release (`<name>@<release>`,
     /// blessed.rs in crates/templates), when it names one.
     Blessed,
-    /// What its members' lists show of it (`{kind, title, picture?}`), as
-    /// last sent.
+    /// What its members' lists show of it (`{kind, title?, role?,
+    /// picture?}`): its title and an agent's role are kept here alone, set
+    /// at its making and through its face route (members.rs `face_put`).
     Face,
-    /// An agent fragment's picture as live's install read it (`<sha256>
-    /// <type> <commit>`): what `calls::Picture` answers.
+    /// An agent fragment's picture as main's last move read it (`<sha256>
+    /// <type> <commit>`, plane.rs `read_picture`): what `calls::Picture`
+    /// answers.
     Picture,
+    /// An agent's rename whose job commit's answer was lost, and the
+    /// renames before it the job may hold: a JSON array of `[name, sha256
+    /// of the job it wrote]`. The next takes a name for an old one only
+    /// while its job is the one that rename wrote (members.rs `job_says`).
+    Renaming,
+    /// The marks `GET manifest` gave its editors with the title each read
+    /// showed (a JSON array of `[mark, title]`, at most `TITLE_READS_MAX`,
+    /// newest last): a write of `fragment.json` naming one is an older CLI
+    /// renaming it (plane.rs `title_from_read`; the debt ledger).
+    TitleRead,
     /// The channels that list records, their kinds, fields and read
     /// roles, as the rows last carried them (listed.rs `listed_fence`).
     Listed,
@@ -420,6 +483,18 @@ pub(crate) enum MetaKey {
     /// Test fleets: set while a wake waits there, until it has decided
     /// (`woke-held`).
     TestWokeHeld,
+    /// Test fleets: while set, a live socket's upgrade waits after who it
+    /// is was asked (live.rs `held_live`), at most `TEST_HOLD_MAX_MS`.
+    TestHoldLive,
+    /// Test fleets: set while an upgrade waits there (`live-held`).
+    TestLiveHeld,
+    /// Test fleets: while set, this agent fragment refuses its places'
+    /// word on its turns (runs_on.rs `turns_in`), as one that does not
+    /// answer (`refuse-turns`).
+    TestRefuseTurns,
+    /// Test fleets: a shorter time an ask holds its agent unclaimed here
+    /// (asks.rs `ask_unclaimed_ms`, the `unclaimed` lever).
+    TestUnclaimedMs,
     /// The computer this agent fragment runs on (runs_on.rs).
     Computer,
     /// The agent identity its own key holds, once it ran on a computer.
@@ -448,10 +523,12 @@ pub(crate) enum MetaKey {
     /// CONNECTORS`), while it runs no other code: no one but its owner edits
     /// it, and only then may it be a door (doors.rs).
     DoorTemplate,
+    /// A connector that ran other code since (plane.rs), for good: what its
+    /// owner's Vault lent it as one is not the new code's to send (jobs.rs
+    /// `lent`), as its own secrets went then.
+    Unmade,
     /// Its owner's row was told its reach (`Sharing.reach`, reach.rs).
     ReachTold,
-    /// The next time a page may pre-wake the computers its channels wake.
-    PrewakeAt,
     /// Test fleets only: how many more paid AI steps fail just after their
     /// call was paid and kept (`fail-after-paid`), so the step is retried.
     TestFailAfterPaid,
@@ -464,6 +541,9 @@ pub(crate) enum MetaKey {
     TestFailMeterAcks,
     /// The last minute whose request count was closed into a row (meter.rs).
     MeterClosed,
+    /// The last minute whose open request count was folded into its row
+    /// (meter.rs `fold_open`): a count at or below it is never folded again.
+    MeterFolded,
     /// When storage was last sampled (meter.rs).
     StorageSampledAt,
     /// The preview card and its schedule (card.rs: `fragment_core::card::Cards`, as JSON).
@@ -489,6 +569,11 @@ pub(crate) enum MetaKey {
     /// When its last icon makings started (ms, a JSON array, oldest
     /// first): the hour's are counted (`fragment_core::icon::admit`).
     IconMakings,
+    /// Set once someone whose ask was not its owner's wrote its code, or
+    /// was given a token that writes it (`stamp_others`): its code is then
+    /// no longer its owner's alone, so it reads none of their other apps
+    /// (`job.read`, FIN-615 PR 16b), even once no one else is in it.
+    OthersWrote,
 }
 
 impl MetaKey {
@@ -505,8 +590,11 @@ impl MetaKey {
             MetaKey::ViewToken => "view_token",
             MetaKey::InboxToken => "inbox_token",
             MetaKey::Repo => "repo",
+            MetaKey::RepoOfLife => "repo_of_life",
+            MetaKey::SiteLife => "site_life",
             MetaKey::IndexVersion => "index_version",
             MetaKey::PollAt => "poll_at",
+            MetaKey::LaunchRetryAt => "launch_retry_at",
             MetaKey::OutsideAt => "outside_at",
             MetaKey::TemplatePending => "template_pending",
             MetaKey::TemplateTitle => "template_title",
@@ -523,6 +611,8 @@ impl MetaKey {
             MetaKey::Blessed => "blessed",
             MetaKey::Face => "face",
             MetaKey::Picture => "picture",
+            MetaKey::Renaming => "renaming",
+            MetaKey::TitleRead => "title_read",
             MetaKey::Listed => "listed",
             MetaKey::ListedSentAt => "listed_sent_at",
             MetaKey::ListedDue => "listed_due",
@@ -545,6 +635,10 @@ impl MetaKey {
             MetaKey::TestAdvanceHeld => "test_advance_held",
             MetaKey::TestHoldWoke => "test_hold_woke",
             MetaKey::TestWokeHeld => "test_woke_held",
+            MetaKey::TestHoldLive => "test_hold_live",
+            MetaKey::TestLiveHeld => "test_live_held",
+            MetaKey::TestRefuseTurns => "test_refuse_turns",
+            MetaKey::TestUnclaimedMs => "test_unclaimed_ms",
             MetaKey::Computer => "computer",
             MetaKey::AgentIdentity => "agent_identity",
             MetaKey::Grants => "grants",
@@ -553,13 +647,14 @@ impl MetaKey {
             MetaKey::DoorActor => "door_actor",
             MetaKey::InboxSecret => "inbox_secret",
             MetaKey::DoorTemplate => "door_template",
+            MetaKey::Unmade => "unmade",
             MetaKey::ReachTold => "reach_told",
-            MetaKey::PrewakeAt => "prewake_at",
             MetaKey::TestFailAfterPaid => "test_fail_after_paid",
             MetaKey::TestLoseVideoAnswers => "test_lose_video_answers",
             MetaKey::TestFailMeterAcks => "test_fail_meter_acks",
 
             MetaKey::MeterClosed => "meter_closed",
+            MetaKey::MeterFolded => "meter_folded",
             MetaKey::StorageSampledAt => "storage_sampled_at",
             MetaKey::Cards => "cards",
             MetaKey::TestFailCards => "test_fail_cards",
@@ -569,6 +664,7 @@ impl MetaKey {
             MetaKey::TestConnectors => "test_connectors",
             MetaKey::Icon => "icon",
             MetaKey::IconMakings => "icon_makings",
+            MetaKey::OthersWrote => "others_wrote",
         }
     }
 
@@ -601,8 +697,8 @@ pub(crate) struct Facts {
     pub name: String,
     pub visibility: Visibility,
     pub view_token: String,
-    /// Its repo at code.storage: `None` until its template's seed makes
-    /// it, when its create answered first (publish.rs `seeds_later`).
+    /// Its repo at code.storage: `None` until its first writer's seed makes
+    /// it, a blessed template's (`seed::Making::SeedsLater`).
     pub repo: Option<String>,
     pub pin_main: Option<String>,
     pub pin_live: Option<String>,
@@ -634,7 +730,7 @@ pub(crate) fn missing(key: MetaKey) -> CellError {
 }
 
 fn not_created() -> CellError {
-    CellError::new(ErrorCode::NotFound, "no such fragment")
+    CellError::new(ErrorCode::NotFound, fragment_proto::NOT_CREATED)
 }
 
 /// Whether a standing is the caller's own (a membership, or an agent
@@ -643,21 +739,15 @@ pub(crate) fn as_themselves(standing: Standing) -> bool {
     standing.member.is_some() || standing.owns_member_agent
 }
 
-/// The caller's role for `purpose`, or the refusal and why: pure, over the
-/// visibility and standing a request read once. `needs` is the weakest
-/// role that may do it.
-pub(crate) fn decide(visibility: Visibility, standing: Standing, purpose: Purpose, needs: Role) -> CellResult<Role> {
-    let why = || match (needs, visibility) {
-        _ if standing.cap.is_some() => format!("this needs the {} role: an agent acts with the lower of its asker's role and its own (or its owner's), at most editor", needs.as_str()),
-        _ if standing.owns_member_agent && purpose == Purpose::Act => "you read this fragment through your agent's membership; acting here needs your own".to_string(),
-        (Role::Public, Visibility::Link) => "this fragment is shared by link: open it with its share link (?view=)".to_string(),
-        (Role::Public, Visibility::Members) => "this fragment is for its members only".to_string(),
-        _ => format!("this needs the {} role", needs.as_str()),
-    };
-    match access::decide(visibility, standing, purpose, needs) {
-        Decision::Allow(role) => Ok(role),
-        Decision::Unauthenticated => Err(CellError::new(ErrorCode::Unauthenticated, format!("{}; sign in or sign the request", why()))),
-        Decision::Forbidden => Err(CellError::new(ErrorCode::Forbidden, why())),
+/// The caller's role for `action`, or the refusal and why
+/// (`permit::decide`), over the visibility and standing a request read once.
+pub(crate) fn decide(visibility: Visibility, standing: Standing, action: Action) -> CellResult<Role> {
+    match permit::decide(&permit::Facts { visibility, standing, action }) {
+        Verdict::Allow(role) => Ok(role),
+        // what is dangerous asks on a card first (owner_ask.rs `confirm_first`), and
+        // its route's own `require` refuses an agent still
+        Verdict::Ask(_) => Err(CellError::new(ErrorCode::Forbidden, "its owner confirms this, on a card")),
+        Verdict::Refuse(refusal) => Err(CellError::new(if refusal.sign_in { ErrorCode::Unauthenticated } else { ErrorCode::Forbidden }, refusal.message())),
     }
 }
 
@@ -797,7 +887,7 @@ impl FragmentCell {
     /// Appends to the audit trail: the `events` channel, written by the platform.
     pub(crate) fn event(&self, kind: &str, summary: &str, data: Value) {
         let summary: String = summary.chars().take(500).collect();
-        let _ = self.append("events", "platform", kind, &json!({ "summary": summary, "data": data }), None);
+        let _ = self.append("events", "platform", fragment_proto::Author::Platform, kind, &json!({ "summary": summary, "data": data }), None);
     }
 
     /// The fragment's name, or 404 when it was never created (or was deleted).
@@ -847,70 +937,93 @@ impl FragmentCell {
         Ok(rows.first().and_then(|r| r["role"].as_str()).and_then(Role::parse))
     }
 
-    /// What the caller brings, in one statement: their membership, or an
-    /// agent of theirs that is a member (they read what it reads). A
-    /// request reads it once and decides with it (`decide`) as often as
-    /// it asks.
+    /// What the caller brings, in one statement (`permit::Standing`): the
+    /// membership of whom it asks for (an agent's owner, named in `for`;
+    /// else the signer), or an agent of theirs that is a member (they read
+    /// what it reads); an agent's own membership and its person's; and
+    /// whether this is a connector, and the caller its owner in person. The
+    /// rules over them are `permit::decide`'s alone. A request reads it
+    /// once and decides with it as often as it asks.
     pub(crate) fn standing(&self, caller: &Caller, link: bool) -> CellResult<Standing> {
-        let Some(principal) = caller.principal() else {
-            return Ok(Standing { member: None, owns_member_agent: false, link, signed: false, cap: None, held: None });
+        let Some(signed) = caller.signed.as_ref() else {
+            return Ok(Standing { link, ..Standing::default() });
         };
-        if let Some(signed) = caller.signed.as_ref().filter(|s| s.acting_for.is_some()) {
-            let standing = self.standing_for(signed, link)?;
-            return self.only_owner_edits(caller, standing);
+        let asker = signed.acting_for.as_deref().unwrap_or(&signed.id);
+        let person = signed.owner.as_deref();
+        if signed.acting_for.is_some() && person.is_none() {
+            return Err(CellError::host("an agent acting for someone has no owner"));
         }
         #[derive(serde::Deserialize)]
         struct Row {
             role: Option<String>,
             agent: i64,
-        }
-        let rows: Vec<Row> = self.typed(
-            "SELECT (SELECT role FROM members WHERE principal = ?) AS role, EXISTS (SELECT 1 FROM members WHERE owner = ?) AS agent",
-            vec![principal.into(), principal.into()],
-        )?;
-        let row = rows.into_iter().next().expect("a SELECT without FROM answers one row");
-        let mut member = row.role.as_deref().and_then(Role::parse);
-        // as itself, a hold caps an agent in with its person here, a
-        // member who is not the owner (decision 64: the whole entity is
-        // secured; members.rs `entity_of`); never its own memberships, its
-        // owner's chats, its agent fragment, one it holds on its own
-        // (decision 36), where it answers and records its turns
-        if let Some((held, signed)) = caller.signed.as_ref().and_then(|s| Some((s.held?, s))) {
-            let in_with_person = match signed.owner.as_deref() {
-                Some(person) => self.member_role(person)?.is_some_and(|r| r != Role::Owner),
-                None => false,
-            };
-            if in_with_person {
-                member = member.map(|m| m.min(held));
-            }
-        }
-        self.only_owner_edits(caller, Standing { member, owns_member_agent: member.is_none() && row.agent != 0, link, signed: true, cap: None, held: None })
-    }
-
-    /// An agent acting for someone (decision R17), in one statement:
-    /// the asker's standing (their membership, or an agent of theirs that is
-    /// a member), capped by the agent's own membership and its owner's
-    /// (`access::effective_role`).
-    fn standing_for(&self, agent: &Signed, link: bool) -> CellResult<Standing> {
-        let asker = agent.acting_for.as_deref().expect("standing_for is for an agent acting for someone");
-        let owner = agent.owner.as_deref().ok_or_else(|| CellError::host("an agent acting for someone has no owner"))?;
-        #[derive(serde::Deserialize)]
-        struct Row {
-            role: Option<String>,
-            agent: i64,
-            agent_role: Option<String>,
-            owner_role: Option<String>,
+            own_role: Option<String>,
+            person_role: Option<String>,
+            door: Option<String>,
+            owner: Option<String>,
         }
         let rows: Vec<Row> = self.typed(
             "SELECT (SELECT role FROM members WHERE principal = ?) AS role, EXISTS (SELECT 1 FROM members WHERE owner = ?) AS agent, \
-             (SELECT role FROM members WHERE principal = ?) AS agent_role, (SELECT role FROM members WHERE principal = ?) AS owner_role",
-            vec![asker.into(), asker.into(), agent.id.as_str().into(), owner.into()],
+             (SELECT role FROM members WHERE principal = ?) AS own_role, (SELECT role FROM members WHERE principal = ?) AS person_role, \
+             (SELECT value FROM meta WHERE key = ?) AS door, (SELECT value FROM meta WHERE key = ?) AS owner",
+            vec![
+                asker.into(),
+                asker.into(),
+                signed.id.as_str().into(),
+                person.unwrap_or_default().into(),
+                MetaKey::DoorTemplate.key().into(),
+                MetaKey::Owner.key().into(),
+            ],
         )?;
         let row = rows.into_iter().next().expect("a SELECT without FROM answers one row");
         let role = |r: Option<String>| r.as_deref().and_then(Role::parse);
-        let member = role(row.role);
-        let cap = access::Cap { agent: role(row.agent_role), owner: role(row.owner_role) };
-        Ok(Standing { member, owns_member_agent: member.is_none() && row.agent != 0, link, signed: true, cap: Some(cap), held: agent.held })
+        let (member, person_role) = (role(row.role), role(row.person_role));
+        // read only on a connector, where it lifts the viewer ceiling
+        let owner_in_person = match (&row.door, row.owner) {
+            (None, _) => false,
+            (Some(_), Some(owner)) => crate::doors::owner_in_person(signed, &owner),
+            (Some(_), None) => return Err(missing(MetaKey::Owner)),
+        };
+        Ok(Standing {
+            member,
+            owns_member_agent: member.is_none() && row.agent != 0,
+            link,
+            signed: true,
+            cap: signed.acting_for.as_ref().map(|_| permit::Cap { agent: role(row.own_role), owner: person_role }),
+            held: signed.held,
+            // its person is a member here, not its owner (members.rs `entity_of`)
+            beside_person: person_role.is_some_and(|r| r != Role::Owner),
+            connector: row.door.is_some(),
+            owner_in_person,
+            // read only on a connector, of an agent signing as itself
+            door_agent: row.door.is_some() && signed.acting_for.is_none() && signed.kind == fragment_proto::IdentityKind::Agent && self.door_member()?.is_some_and(|(id, _)| id == fragment_core::npub::display(&signed.id)),
+        })
+    }
+
+    /// Whom a request acts as here: as the router named it, but an
+    /// agent's for its owner where its owner holds no membership and it
+    /// holds one is its own (`permit::acts_as_itself`): from here it reads,
+    /// acts and is named as the agent alone, as if it had signed without
+    /// `for`, so an app is never told its owner with the agent's role.
+    /// Anyone else who asked it is themselves here, never the agent (FIN-720).
+    fn as_whom(&self, signed: Option<Signed>) -> CellResult<Option<Signed>> {
+        let Some(mut signed) = signed else { return Ok(None) };
+        let Some(owner) = signed.acting_for.as_deref().filter(|_| signed.other_asker().is_none()) else { return Ok(Some(signed)) };
+        #[derive(serde::Deserialize)]
+        struct Row {
+            owner: Option<String>,
+            agent: Option<String>,
+        }
+        let rows: Vec<Row> = self.typed(
+            "SELECT (SELECT role FROM members WHERE principal = ?) AS owner, (SELECT role FROM members WHERE principal = ?) AS agent",
+            vec![owner.into(), signed.id.as_str().into()],
+        )?;
+        let row = rows.into_iter().next().expect("a SELECT without FROM answers one row");
+        let role = |r: Option<String>| r.as_deref().and_then(Role::parse);
+        if permit::acts_as_itself(role(row.owner), role(row.agent)) {
+            signed.acting_for = None;
+        }
+        Ok(Some(signed))
     }
 
     /// Whether the caller sees the fragment as themselves (a member, or an
@@ -929,16 +1042,23 @@ impl FragmentCell {
     /// `require` over facts the request already read. A route that decides
     /// more than once reads its standing itself and calls `decide`.
     pub(crate) fn admit(&self, facts: &Facts, caller: &Caller, link: bool, needs: Role) -> CellResult<Role> {
-        decide(facts.visibility, self.standing(caller, link)?, Purpose::Read, needs)
+        decide(facts.visibility, self.standing(caller, link)?, Action::Read(needs))
     }
 
     /// The caller with who they are resolved: a site request's credential,
     /// asked of the registry here, once (a stale session is nobody; a key
     /// no one holds is 401; a registry that cannot answer is 503). Any
     /// other caller as it came.
+    ///
+    /// A life made while the registry answered (the name deleted and made
+    /// again meanwhile) knows no one the answer named: its create forgot
+    /// every session after that answer, so the caller is nobody here, and
+    /// signs in again (FIN-678).
     pub(crate) async fn identified<'a>(&self, caller: &'a Caller, name: &str) -> CellResult<Cow<'a, Caller>> {
         let Some(credential) = &caller.unresolved else { return Ok(Cow::Borrowed(caller)) };
+        let life = self.meta(MetaKey::CreatedAt)?;
         let signed = credential.clone().resolve(&self.env, name).await?;
+        let signed = signed.filter(|_| self.meta(MetaKey::CreatedAt).ok().flatten() == life);
         Ok(Cow::Owned(Caller { signed, unresolved: None, url: caller.url.clone(), site: caller.site }))
     }
 
@@ -946,7 +1066,7 @@ impl FragmentCell {
     /// the fragment with `needs` (a page, a file: `public`; a blob:
     /// `viewer`): who they are is resolved only when the anonymous standing
     /// may not read, since no one sees less than that
-    /// (`access::effective_role` only adds to it). A refusal is the
+    /// (`permit::decide` only adds to it). A refusal is the
     /// resolved caller's (401 or 403).
     ///
     /// Asking the registry lets other requests run meanwhile (a deploy's
@@ -972,6 +1092,34 @@ impl FragmentCell {
     /// The signer's identity.
     pub(crate) fn caller_id<'a>(&self, caller: &'a Caller) -> CellResult<&'a str> {
         caller.principal().ok_or_else(|| CellError::new(ErrorCode::Unauthenticated, "sign the request"))
+    }
+
+    /// Before a commit to its code lands (files.rs `commit_in`: the files
+    /// API, a job's or mutation's files, an AI step's) or a token that
+    /// writes its repo is minted: unless the write is at its owner's ask,
+    /// its code is no longer its owner's alone (`MetaKey::OthersWrote`, kept
+    /// for good; FIN-615 PR 16b). `writer` signs it; `asker`, whom an agent
+    /// acts for. Its owner's ask is theirs in person, their own agent's for
+    /// them or as itself, or its own code's (its key: a trigger's, a cron's).
+    pub(crate) fn stamp_others(&self, writer: &str, asker: Option<&str>) -> CellResult<()> {
+        // one with no owner reads no one's apps (`job.read`)
+        let Some(owner) = self.meta(MetaKey::Owner)?.map(|o| npub::display(&o)) else { return Ok(()) };
+        let owners = match asker {
+            Some(asker) => npub::display(asker) == owner,
+            None if npub::display(writer) == owner || writer == self.own_key()? => true,
+            None => {
+                #[derive(serde::Deserialize)]
+                struct Row {
+                    owner: Option<String>,
+                }
+                let rows: Vec<Row> = self.typed("SELECT owner FROM members WHERE principal = ? AND kind = 'agent'", vec![writer.into()])?;
+                rows.first().and_then(|r| r.owner.as_deref()).is_some_and(|o| npub::display(o) == owner)
+            }
+        };
+        if owners {
+            return Ok(());
+        }
+        self.set_meta(MetaKey::OthersWrote, "1")
     }
 
     /// Its schema made current, else refused; and one from before
@@ -1009,6 +1157,16 @@ impl FragmentCell {
             _ => {}
         }
         self.ready()?;
+        // the app facet's capabilities: each call one of its subrequests,
+        // to a fragment that is
+        if calls::CAPABILITIES.contains(&path) {
+            if let Some(limit) = self.facet_calls_lever()? {
+                // the runtime's refusal, not the platform's: unmarked, so the
+                // app reads its words, as it reads Cloudflare's own throw
+                return Ok(limit.unmarked_response()?);
+            }
+            self.name()?;
+        }
         match path {
             KeysLever::PATH if self.cfg.test_hooks => {
                 // this cell's own sealing: the e2e checks that what one
@@ -1029,8 +1187,15 @@ impl FragmentCell {
             DoorCheck::PATH => reply::<DoorCheck>(self.door_check(decode(body)?)),
             DoorActor::PATH => reply::<DoorActor>(self.door_actor(decode(body)?)),
             FaceOf::PATH => reply::<FaceOf>(self.face_of()),
+            calls::LifeOf::PATH => reply::<calls::LifeOf>(self.life_of()),
+            calls::LendOf::PATH => reply::<calls::LendOf>(self.lend_here(&decode(body)?)),
+            calls::AskFor::PATH => reply::<calls::AskFor>(self.ask_for(decode(body)?).await),
+            calls::PostAsk::PATH => reply::<calls::PostAsk>(self.post_ask(decode(body)?).await),
+            calls::LendAnswer::PATH => reply::<calls::LendAnswer>(self.lend_answer(&decode(body)?).await),
+            calls::TurnsIn::PATH => reply::<calls::TurnsIn>(self.turns_in(decode(body)?)),
             ReachOf::PATH => reply::<ReachOf>(self.reach_of()),
             AgentMade::PATH => reply::<AgentMade>(self.agent_with_person(decode(body)?).await),
+            calls::AgentJoined::PATH => reply::<calls::AgentJoined>(self.agent_joined(decode(body)?).await),
             InviteAnswer::PATH => {
                 let answer: InviteAnswer = decode(body)?;
                 reply::<InviteAnswer>(match answer.yes {
@@ -1039,9 +1204,20 @@ impl FragmentCell {
                 })
             }
             Report::PATH => reply::<Report>(self.delivery_report(&decode(body)?)),
+            calls::Deliverable::PATH => reply::<calls::Deliverable>(self.deliverable(decode(body)?).await),
             calls::Acked::PATH => reply::<calls::Acked>(self.meter_acked(&decode(body)?).await),
             Whose::PATH => reply::<Whose>(self.whose(&decode::<Whose>(body)?.principal)),
             Routine::PATH => reply::<Routine>(self.move_routine(decode(body)?).await),
+            JobAdvance::PATH => reply::<JobAdvance>(self.job_advance(decode(body)?).await),
+            JobEffect::PATH => reply::<JobEffect>(self.job_effect(decode(body)?).await),
+            JobFinish::PATH => reply::<JobFinish>(self.job_finish(decode(body)?)),
+            FilesRead::PATH => self.files_read(&decode::<FilesRead>(body)?.path).await,
+            FilesList::PATH => reply::<FilesList>(self.list_main(&decode::<FilesList>(body)?.prefix)),
+            FilesStat::PATH => reply::<FilesStat>(self.stat_main(&decode::<FilesStat>(body)?.path).await),
+            search::Upsert::PATH => self.app_upsert(decode(body)?).await,
+            search::Delete::PATH => self.search_remove(decode(body)?).await,
+            search::Query::PATH => self.app_query(decode(body)?).await,
+            SearchStatus::PATH => self.search_state().await,
             _ => Err(CellError::new(ErrorCode::NotFound, format!("no call {path}"))),
         }
     }
@@ -1057,46 +1233,17 @@ impl FragmentCell {
         if !(req.method() == Method::Delete && path == "/delete") {
             self.ready()?;
         }
-        if let Some(step) = path.strip_prefix("/job/") {
-            // Only this script's Workflow sets the header; the router never passes it.
-            if req.headers().get(crate::jobs::JOB_HEADER)?.is_none() {
-                return Err(CellError::new(ErrorCode::NotFound, format!("no route {path}")));
-            }
-            let step = step.to_string();
-            let bytes = req.bytes().await?;
-            return json_response(&self.job_callback(&step, &bytes).await?);
-        }
         if let Some(route) = path.strip_prefix("/computer/") {
             // Only a computer's routes and egress set the header; the router never passes it.
             if req.headers().get(crate::computer::INTERNAL_HEADER)?.is_none() {
                 return Err(CellError::new(ErrorCode::NotFound, format!("no route {path}")));
             }
             if route == "grants" {
-                return json_response(&self.grants(&req.bytes().await?)?);
+                return json_response(&self.grants(&req.bytes().await?).await?);
             }
             let route = route.to_string();
             let body = req.bytes().await?;
             return json_response(&self.runs_on(&route, &body).await?);
-        }
-        if let Some(op) = path.strip_prefix("/cap/files/") {
-            // Only the `Files` capability sets the header; the router never passes it.
-            if req.headers().get(crate::files::CAP_HEADER)?.as_deref() != Some("files") {
-                return Err(CellError::new(ErrorCode::NotFound, format!("no route {path}")));
-            }
-            self.facet_calls_lever()?;
-            let op = op.to_string();
-            let body: Value = body_json(&mut req).await?;
-            return self.cap_files(&op, &body).await;
-        }
-        if let Some(op) = path.strip_prefix("/cap/search/") {
-            // Only the `Search` capability sets the header (searchable.rs)
-            if req.headers().get(crate::files::CAP_HEADER)?.as_deref() != Some("search") {
-                return Err(CellError::new(ErrorCode::NotFound, format!("no route {path}")));
-            }
-            self.facet_calls_lever()?;
-            let op = op.to_string();
-            let body = req.bytes().await?;
-            return self.cap_search(&op, &body).await;
         }
         // Every route below is the router's: decoded once, from headers only it sets.
         let Routed { name: routed_name, url, signed, credential } = Routed::from_headers(req.headers())?;
@@ -1105,9 +1252,15 @@ impl FragmentCell {
                 return Err(CellError::new(ErrorCode::NotFound, "the app at this address has ended"));
             }
         }
-        let caller = Caller { signed, unresolved: credential, url, site: path.starts_with("/serve/") };
+        // an identity the router resolved in another life of the name (one
+        // made again since) is nobody's here (FIN-678)
+        let signed = match req.headers().get(crate::registry::calls::SITE_LIFE_HEADER)? {
+            Some(answered) if answered != self.meta(MetaKey::SiteLife)?.unwrap_or_else(|| "0".into()) => None,
+            _ => signed,
+        };
+        let caller = Caller { signed: self.as_whom(signed)?, unresolved: credential, url, site: path.starts_with("/serve/") };
         // every request the router hands a fragment is its owner's to pay for
-        self.count_request();
+        self.count_request().await;
         self.meter_soon().await;
         // a fragment on a blessed template runs the release this build
         // serves (decision 40): one installed from an older release (the
@@ -1147,6 +1300,13 @@ impl FragmentCell {
             // asks before it mints a member's redemption (auth.rs
             // `mint_for`); the router maps no outside path here
             (Method::Get, ["signin", "known"]) => json_response(&json!({ "role": self.require(&caller, false, Role::Viewer)? })),
+            // whom someone asking for access asks (auth/ask.rs); the
+            // router maps no outside path here either
+            (Method::Get, ["signin", "asking"]) => self.may_ask_route(&caller),
+            (Method::Post, ["signin", "ask"]) => {
+                let body = body_json(&mut req).await?;
+                self.ask_access(&caller, body).await
+            }
             (Method::Get, ["api", "status"]) => self.status(&caller),
             (Method::Get, ["api", "address"]) => self.address(&caller).await,
             (Method::Put, ["api", "address"]) => {
@@ -1160,6 +1320,10 @@ impl FragmentCell {
                 self.set_member(&caller, who, body).await
             }
             (Method::Delete, ["api", "members", who]) => self.remove_member(&caller, who).await,
+            (Method::Put, ["api", "members", agent, "lend"]) => {
+                let lend: fragment_proto::Lend = body_json(&mut req).await?;
+                self.set_lend(&caller, agent, lend).await
+            }
             (Method::Post, ["api", "invites"]) => {
                 let body = body_json(&mut req).await?;
                 self.create_invite(&caller, body).await
@@ -1217,6 +1381,10 @@ impl FragmentCell {
                 let bytes = req.bytes().await?;
                 self.upload_card(&caller, bytes).await
             }
+            (Method::Put, ["api", "face"]) => {
+                let body = body_json(&mut req).await?;
+                self.face_put(&caller, body).await
+            }
             (Method::Get, ["api", "icon"]) => self.icon_get(&caller, &req).await,
             (Method::Put, ["api", "icon"]) => self.icon_put(&caller, &mut req).await,
             (Method::Delete, ["api", "icon"]) => self.icon_delete(&caller).await,
@@ -1231,13 +1399,18 @@ impl FragmentCell {
             (Method::Get, ["api", "channels"]) => self.channels(&caller),
             (Method::Get, ["api", "channels", channel]) => {
                 let (after, before, limit) = crate::channels::page_query(&caller.url)?;
-                self.channel(&caller, channel, after, before, limit)
+                self.channel(&caller, channel, after, before, limit).await
             }
             (Method::Get, ["api", "channels", channel, "newest"]) => self.newest_api(&caller, channel),
             (Method::Post, ["api", "channels", channel]) => {
                 let body = body_json(&mut req).await?;
                 let channel = channel.to_string();
                 self.post_api(&caller, &channel, body).await
+            }
+            (Method::Post, ["api", "channels", channel, "held"]) => {
+                let body = body_json(&mut req).await?;
+                let channel = channel.to_string();
+                self.held_api(&caller, &channel, body)
             }
             (Method::Put, ["api", "channels", channel, "draft"]) => {
                 let body = body_json(&mut req).await?;
@@ -1247,7 +1420,12 @@ impl FragmentCell {
             (Method::Post, ["api", "ops", op]) => {
                 let body = body_json(&mut req).await?;
                 let op = op.to_string();
-                self.api_op(&caller, &op, body).await
+                self.api_op(&caller, &op, body, false).await
+            }
+            (Method::Post, ["api", "reads", op]) => {
+                let body = body_json(&mut req).await?;
+                let op = op.to_string();
+                self.api_op(&caller, &op, body, true).await
             }
             (Method::Put, ["api", "blobs", sha]) => {
                 let sha = sha.to_string();
@@ -1301,11 +1479,12 @@ impl FragmentCell {
             (Method::Get, ["api", "search", "status"]) => self.search_status(&caller).await,
             (Method::Post, ["api", "subscriptions"]) => {
                 let body: Value = body_json(&mut req).await?;
-                self.subscribe(&caller, &body)
+                self.subscribe(&caller, &body).await
             }
             (Method::Get, ["api", "subscriptions"]) => self.subscriptions(&caller),
             (Method::Delete, ["api", "subscriptions", id]) => self.unsubscribe(&caller, id),
-            (Method::Post, ["api", "inbox"]) => {
+            // a delivery, or (`quiet`) its door's question before it stops
+            (Method::Post, ["api", "inbox", quiet @ ..]) if quiet.is_empty() || quiet == ["quiet"] => {
                 // its code's inbox, else its inbox token
                 let given = match self.meta(MetaKey::InboxSecret)? {
                     Some(stored) => crate::jobs::Admits::Code {
@@ -1319,7 +1498,10 @@ impl FragmentCell {
                 };
                 let hops = req.headers().get(crate::jobs::HOPS_HEADER)?.and_then(|h| h.parse().ok()).unwrap_or(0);
                 let body = req.bytes().await?;
-                self.inbox(given, hops, &body).await
+                match quiet.is_empty() {
+                    true => self.inbox(given, hops, &body).await,
+                    false => self.inbox_quiet(given, &body).await,
+                }
             }
             _ => Err(CellError::new(ErrorCode::NotFound, format!("no route {} {path}", req.method().as_ref()))),
         }
@@ -1353,7 +1535,8 @@ impl FragmentCell {
         let cs_cfg = self.cfg.codestorage();
         let making = match body.template.as_deref() {
             None => seed::Making::Plain,
-            Some(t) if crate::publish::seeds_later(t) => seed::Making::SeedsLater,
+            // the release's code: its repo comes at its first file
+            Some(t) if blessed::template(t).is_some() => seed::Making::SeedsLater,
             Some(_) => seed::Making::SeedsNow,
         };
         // Claim the name before the first await: a concurrent create for the
@@ -1381,39 +1564,53 @@ impl FragmentCell {
                 }
                 None => None,
             };
+            // its face from the start, its own from then on (docs/api.md, "An
+            // agent's name and picture"): the title given, else its blessed
+            // template's; that template's kind, so the owner's list says it is
+            // a chat or an agent at once. A copied template's (an app), or a
+            // blessed one whose manifest did not read, is an app's until its
+            // install says, its title, if none was given, the install's
+            // default. An agent's own is made shared with no one (alone.rs):
+            // refused before anything is made
+            let face = match body.template.as_deref() {
+                Some(t) => {
+                    let blessed = crate::assets::blessed_manifest(&self.env, t).await.ok().and_then(Result::ok);
+                    if blessed.as_ref().is_some_and(|m| m.kind() == fragment_proto::FragmentKind::Agent) && body.visibility.is_some_and(|v| v != Visibility::Members) {
+                        return Err(CellError::new(ErrorCode::Forbidden, crate::alone::AGENT));
+                    }
+                    laps.lap("manifest");
+                    let (kind, title) = blessed.as_ref().map_or((fragment_proto::FragmentKind::App, None), |m| (m.kind(), m.title()));
+                    Some(crate::members::face(kind, body.title.as_deref().map(str::trim).or(title), None, None, false))
+                }
+                None => None,
+            };
+            // its own key, this life's alone, which names its repo
+            let (pubkey, sealed) = crate::keys::nostr_keypair(&self.env, &self.scope()).await?;
+            let fragment_npub = npub::encode(&pubkey);
+            laps.lap("key");
             // its repo, unless its template's seed makes it after the answer
             let repo = match making.repo_first() {
                 true => {
-                    let repo = Cs::new(cs_cfg, &self.env).ensure_repo(&crate::publish::repo_name(self.cfg, &body.name, &owner)?).await?;
+                    let repo = Cs::new(cs_cfg, &self.env).ensure_repo(&crate::publish::repo_name(self.cfg, &body.name, &fragment_npub)?).await?;
                     laps.lap("repo");
                     Some(repo)
                 }
                 false => None,
             };
-            let (pubkey, sealed) = crate::keys::nostr_keypair(&self.env, &self.scope()).await?;
-            laps.lap("key");
-            // a blessed template's face is known now: the owner's list says
-            // it is a chat or an agent from the start, not once it installs
-            // (a read of the release that fails leaves it to the install,
-            // which sets it from the same manifest)
-            let face = match body.template.as_deref() {
-                Some(t) => {
-                    let face = match crate::assets::blessed_manifest(&self.env, t).await {
-                        Ok(Ok(m)) => Some(crate::members::face(m.kind(), body.title.as_deref().map(str::trim).or(m.title()), m.role(), None)),
-                        _ => None,
-                    };
-                    laps.lap("manifest");
-                    face
-                }
-                None => None,
-            };
-            Ok::<_, CellError>((agent, repo, pubkey, sealed, face))
+            // no sign-in of an earlier life of the name's carries into this
+            // one (`fragment_core::site_signin`): the registry forgets them
+            // and counts this life, its last await, so none is made for an
+            // earlier life after it (a member's mint names the life it was
+            // asked about). A registry that cannot answer makes nothing
+            let site = crate::ask_registry(&self.env, &crate::registry::calls::ForgetSite { fragment: body.name.clone(), ended: None }).await?;
+            laps.lap("signins");
+            Ok::<_, CellError>((agent, repo, fragment_npub, sealed, face, site.life))
         };
         // every await of its making is above: what follows is written in
         // one turn, its owner's row and its agent's together, so no list
         // row (this request's, `after_answer`'s, the alarm's) goes out
         // before either is in
-        let (agent, repo, fragment_pub, sealed, face) = match made.await {
+        let (agent, repo, fragment_npub, sealed, face, site_life) = match made.await {
             Ok(r) => r,
             Err(e) => {
                 self.del_meta(MetaKey::Name)?;
@@ -1422,13 +1619,14 @@ impl FragmentCell {
             }
         };
         let now = js::now_ms();
-        let fragment_npub = npub::encode(&fragment_pub);
         let visibility = body.visibility.unwrap_or_else(|| Visibility::made_from(body.template.as_deref()));
         let (view_token, inbox_token) = (js::random_hex::<12>(), js::random_hex::<16>());
         let poll_at = (now + self.cfg.poll_interval_ms).to_string();
         let created_at = now.to_string();
         if let Some(repo) = &repo {
             self.set_meta(MetaKey::Repo, repo)?;
+            // named by this life's key above: a delete takes it
+            self.set_meta(MetaKey::RepoOfLife, "1")?;
         }
         for (k, v) in [
             (MetaKey::Owner, owner.as_str()),
@@ -1440,6 +1638,7 @@ impl FragmentCell {
             (MetaKey::IndexVersion, "0"),
             (MetaKey::PollAt, poll_at.as_str()),
             (MetaKey::AppFacet, format!("{}@{created_at}", js::APP_FACET).as_str()),
+            (MetaKey::SiteLife, site_life.to_string().as_str()),
             // written last: a fragment exists once it has created_at
             (MetaKey::CreatedAt, created_at.as_str()),
         ] {
@@ -1510,7 +1709,7 @@ impl FragmentCell {
                 // did not land is retried by the alarm, and whichever seed
                 // lands it tells its agents they joined
                 seed::Effect::Commit => {
-                    if let Err(e) = self.seed().await {
+                    if let Err(e) = self.seed(seed::Event::Write, None).await {
                         self.event("template.failed", &e.message, json!({ "code": e.code }));
                     }
                     laps.lap("seed");
@@ -1541,7 +1740,7 @@ impl FragmentCell {
             visibility,
             view_token,
             inbox_token,
-            // empty until its seed makes it (publish.rs `seeds_later`)
+            // a blessed template's: empty until its first file makes it
             repo: repo.unwrap_or_default(),
             canonical: self.cfg.canonical(&caller.url, &body.name),
         })?;
@@ -1552,21 +1751,57 @@ impl FragmentCell {
     /// members' lists has been told, its owner's first: the alarm tells
     /// the rest and deletes the app's database and the blobs (ended.rs).
     async fn delete(&self, caller: &Caller) -> CellResult<Response> {
+        // an agent's, for its owner or its asker, asks them to confirm it
+        self.confirm_first(caller, permit::Danger::Delete, None).await?;
         // a life ends between the plane's steps, never inside one: a
         // refresh or install in flight (a seed's, publish.rs) finishes in
         // this life, which its end then clears, and never writes its pins,
         // tree or code into the next; asked again under the lock, which
         // another end may have taken first
-        let (name, ended) = {
+        let (name, ended, site_life, life_key) = {
             let _held = self.plane.lock().await;
             let name = self.name()?;
             self.require(caller, false, Role::Owner)?;
-            (name, self.end_life()?)
+            let site_life = self.meta(MetaKey::SiteLife)?.and_then(|l| l.parse::<u64>().ok());
+            let life_key = self.life_key()?;
+            (name, self.end_life()?, site_life, life_key)
         };
         self.tell_ended(Some(&ended.owner)).await;
-        self.forget_invites(&name).await;
+        self.forget_invites(&name, &ended.life).await;
+        self.forget_signins(&name, site_life).await;
+        self.forget_grants(&ended.owner, &name, &life_key).await;
         self.schedule().await?;
         json_response(&json!({ "ok": true, "deleted": name }))
+    }
+
+    /// The ended life's grants in its owner's Vault (FIN-678): any to its
+    /// name from before lives were kept become this life's (vault.rs
+    /// `ended`), so the name made again binds none. An owner who is no
+    /// person has no Vault. Best effort, as the invites' forget: a Vault
+    /// that does not hear it leaves such a grant for the next life of the
+    /// name to bind, as master's release would have given it.
+    async fn forget_grants(&self, owner: &str, name: &str, life: &str) {
+        if !npub::is_identity(owner) {
+            return;
+        }
+        if let Err(e) = crate::vault::ended(&self.env, owner, name, life).await {
+            console_error!("{name}: its ended life's Vault grants were not marked ({:?}): {}", e.code, e.message);
+        }
+    }
+
+    /// The ended life's site sessions, their redemptions and its people's
+    /// yeses go now (`fragment_core::site_signin`), while `life`, the one it
+    /// counted at its create, is still the name's: a create since forgot
+    /// them itself, and every row after is the newer life's. A life from
+    /// before that count, or a registry that does not answer, leaves them
+    /// for the name's next create, or their own end; nothing answers on
+    /// the name meanwhile.
+    async fn forget_signins(&self, name: &str, life: Option<u64>) {
+        let Some(life) = life else { return };
+        let forget = crate::registry::calls::ForgetSite { fragment: name.to_string(), ended: Some(life) };
+        if let Err(e) = crate::ask_registry(&self.env, &forget).await {
+            console_error!("{name}: its ended life's sign-ins were not forgotten by the registry ({:?}): {}", e.code, e.message);
+        }
     }
 
     pub(crate) fn code_status(&self) -> CellResult<CodeStatus> {
@@ -1577,7 +1812,7 @@ impl FragmentCell {
 
     fn status(&self, caller: &Caller) -> CellResult<Response> {
         let facts = self.facts()?;
-        let role = decide(facts.visibility, self.standing(caller, false)?, Purpose::Read, Role::Viewer)?;
+        let role = decide(facts.visibility, self.standing(caller, false)?, Action::Read(Role::Viewer))?;
         let [npub, owner, inbox_token] = self.metas([MetaKey::Npub, MetaKey::Owner, MetaKey::InboxToken])?;
         json_response(&FragmentStatus {
             kind: self.kind()?,
@@ -1587,7 +1822,7 @@ impl FragmentCell {
             owner: npub::display(&owner.ok_or_else(|| missing(MetaKey::Owner))?),
             role,
             visibility: facts.visibility,
-            // empty until its repo is made (publish.rs `seeds_later`)
+            // empty until its repo is made (`seed::Making::SeedsLater`)
             repo: facts.repo.unwrap_or_default(),
             pins: Pins { main: facts.pin_main, live: facts.pin_live },
             counts: Counts {
@@ -1600,6 +1835,8 @@ impl FragmentCell {
             view_token: self.shares(caller).then_some(facts.view_token),
             // it stays its owner's and their agents' while it has reach (reach.rs)
             reach: self.reaches()?,
+            // why its link and public stay shut: what its share sheet offers
+            link_shut: self.link_shut()?,
             inbox_token: if role >= Role::Editor { Some(inbox_token.ok_or_else(|| missing(MetaKey::InboxToken))?) } else { None },
             urls: Urls { canonical: self.cfg.canonical(&caller.url, &facts.name), platform: self.cfg.platform() },
             blob_min_bytes: Some(fragment_core::blob::BLOB_MIN_BYTES as u64),
@@ -1639,15 +1876,17 @@ impl FragmentCell {
         json_response(&Events { events })
     }
 
-    /// The alarm runs an ended life's cleanup (ended.rs) whether or not a
-    /// life was made since; then the life's index, search, joined and
-    /// delivery outboxes, due schedules (the code's and its records'), queued runs, and the pass: the
-    /// trims, the poll backstop (while the pins may lag), the blob
-    /// collection, running runs checked, and the storage sample. The next
-    /// pass is a day away, or within the poll interval while the fragment
-    /// is busy (`arm`). Last, a preview card due is shot (card.rs): the
-    /// seconds a browser takes hold up only the work that comes due
-    /// meanwhile. Then it re-arms.
+    /// After queued runs' starts (`alarm`), the alarm runs an ended life's
+    /// cleanup (ended.rs) whether or not a life was made since; then the
+    /// life's index, search, joined and delivery outboxes, due schedules
+    /// (the code's and its records'), and the pass: the trims, the poll
+    /// backstop (while the pins may lag), the blob collection, running runs
+    /// checked, and the storage sample. The next pass is a day away, or
+    /// within the poll interval while the fragment is busy (`arm`), and
+    /// soon when runs were queued meanwhile (`launch_due_at`): a run queued
+    /// while this pass works waits for its end. Last, a preview card due is
+    /// shot (card.rs), unless runs were queued meanwhile: they start first,
+    /// in the next pass. Then it re-arms.
     async fn on_alarm(&self) -> CellResult<()> {
         self.drain_ended().await;
         if self.meta(MetaKey::CreatedAt)?.is_none() {
@@ -1669,15 +1908,16 @@ impl FragmentCell {
         }
         self.flush_search().await;
         self.search_forget_due().await;
-        // a template still to land takes its next step (publish.rs `seed`);
-        // a chat made a moment ago takes its first here, its create having
-        // armed this pass at once
-        if let Err(e) = self.seed().await {
+        // a template still to land that the release does not run takes its
+        // next step (publish.rs `seed`); one it runs waits for its first
+        // writer, and asks code.storage nothing here
+        if let Err(e) = self.seed(seed::Event::Alarm, None).await {
             self.event("template.failed", &e.message, json!({ "code": e.code }));
         }
         // after its seed: an agent's notice waits until its template is in
         // (`Stage::joins_wait`)
         self.flush_joined().await;
+        self.flush_asks().await;
         self.drain_deliveries().await;
         if let Err(e) = self.flush_meters(false).await {
             self.event("meter.flush-failed", &e.message, json!({ "code": e.code }));
@@ -1686,7 +1926,6 @@ impl FragmentCell {
         // its own next try and never fails the alarm.
         self.sweep_due().await?;
         self.fire_cron().await?;
-        self.launch_queued().await;
         let poll_at: i64 = self.meta(MetaKey::PollAt)?.and_then(|s| s.parse().ok()).unwrap_or(0);
         if poll_at <= js::now_ms() {
             self.trim_audit()?;
@@ -1702,12 +1941,20 @@ impl FragmentCell {
             if let Err(e) = self.sample_storage(false) {
                 self.event("meter.sample-failed", &e.message, json!({ "code": e.code }));
             }
-            self.launch_queued().await;
             let quiet = crate::plane::QUIET_PASS_MS.max(self.cfg.poll_interval_ms);
             self.set_meta(MetaKey::PollAt, &(js::now_ms() + quiet).to_string())?;
         }
-        if let Err(e) = self.drain_card().await {
-            self.event("card.drain-failed", &e.message, json!({ "code": e.code }));
+        if self.cfg.test_hooks {
+            self.held_card().await;
+        }
+        // A run queued while this pass worked starts before a card's shot
+        // (a browser's seconds, which an object's next alarm waits for): the
+        // shot waits for the next pass, armed at once, which starts the run
+        // first (`launch_queued`), for at most CARD_WAIT_MAX_MS of its due.
+        if !fragment_core::alarm::card_waits(self.launch_waiting()?, self.card_due_at()?, js::now_ms(), CARD_WAIT_MAX_MS) {
+            if let Err(e) = self.drain_card().await {
+                self.event("card.drain-failed", &e.message, json!({ "code": e.code }));
+            }
         }
         self.schedule().await
     }
@@ -1738,7 +1985,7 @@ impl FragmentCell {
     }
 
     /// After the answer: the delivery outbox drained (a computer's wakes
-    /// among it), queued runs' Workflows started, and the alarm armed for a
+    /// among it), the alarm armed for queued runs (`arm_launch`) and for a
     /// search cursor a record woke, none of which the answer waits on. Each
     /// is the alarm's too (the outbox's rows and a woken cursor stay due,
     /// queued runs stay queued), so whatever this cuts short or fails is
@@ -1772,12 +2019,12 @@ impl FragmentCell {
         // waits on no wake
         let t0 = js::now_ms();
         let drain = async { (self.drain_deliveries().await, js::now_ms() - t0) };
-        let launch = async { (self.launch_queued().await, js::now_ms() - t0) };
+        let launch = async { (self.arm_launch().await, js::now_ms() - t0) };
         let ((drained, drain_ms), (launched, launch_ms)) = futures_util::future::join(drain, launch).await;
         laps.took("drain", drain_ms);
         laps.took("launch", launch_ms);
-        if searched || listed || drained.queued + drained.woken + launched > 0 {
-            laps.log("later", json!({ "fragment": self.name().ok(), "listed": listed, "queued": drained.queued, "woken": drained.woken, "launched": launched }));
+        if searched || listed || launched || drained.queued + drained.woken > 0 {
+            laps.log("later", json!({ "fragment": self.name().ok(), "listed": listed, "queued": drained.queued, "woken": drained.woken, "armed": launched }));
         }
     }
 
@@ -1802,9 +2049,12 @@ impl FragmentCell {
             self.set_meta(MetaKey::PollAt, &poll_at.to_string())?;
         }
         let outbox = self.rows("SELECT MIN(next_at) AS at FROM index_outbox", vec![])?.first().and_then(|r| r["at"].as_i64());
-        let due = [outbox, self.listed_due_at()?, self.search_due_at()?, self.search_forget_due_at()?, self.joined_due_at()?, self.runs_due_at()?, self.pending_due_at()?, self.outbox_due_at()?, self.meter_due_at()?, self.card_due_at()?, self.invites_due_at()?, ended, also];
+        let due = [outbox, self.listed_due_at()?, self.search_due_at()?, self.search_forget_due_at()?, self.joined_due_at()?, self.asks_due_at()?, self.runs_due_at()?, self.pending_due_at()?, self.outbox_due_at()?, self.meter_due_at()?, self.card_due_at()?, self.invites_due_at()?, ended, also];
 
-        let at = due.into_iter().flatten().fold(poll_at, i64::min).max(js::now_ms() + min_ms);
+        let now = js::now_ms();
+        let at = due.into_iter().flatten().fold(poll_at, i64::min).max(now + min_ms);
+        // an alarm still to come that is sooner stays (`alarm::to_set`)
+        let Some(at) = fragment_core::alarm::to_set(self.state.storage().get_alarm().await?, at, now, min_ms) else { return Ok(()) };
         self.state.storage().set_alarm(ScheduledTime::new(js_sys::Date::new(&JsValue::from_f64(at as f64)))).await?;
         Ok(())
     }

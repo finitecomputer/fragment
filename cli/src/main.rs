@@ -4,9 +4,11 @@ mod ask;
 mod auth;
 mod blobs;
 mod codestorage;
+mod connected;
 mod home;
 mod mcp;
 mod notice;
+mod offload;
 mod operator;
 mod quote;
 mod search;
@@ -32,7 +34,7 @@ use fragment_proto::{
 };
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::io::Read;
+use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
 const GUIDE: &str = include_str!("../GUIDE.md");
@@ -171,8 +173,20 @@ enum Cmd {
     },
     /// Full-hash audit of the folder against the fragment (no shortcuts)
     Verify { name: String, #[arg(long, default_value = ".")] dir: PathBuf },
-    /// Delete a fragment you own (its cell data and blobs; the repo stays; the name is reusable)
-    Rm { name: String },
+    /// Delete a fragment you own, for everyone in it: its pages, data and
+    /// files go, and its name is free. At a terminal it asks you
+    /// to type its name first, unless --yes
+    Rm {
+        name: String,
+        /// Delete without asking (only a terminal asks)
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Archive a fragment in your own lists (for you alone: no one else's
+    /// change); `fragment unarchive` brings it back
+    Archive { name: String },
+    /// Bring a fragment you archived back into your lists
+    Unarchive { name: String },
     /// Deploy: sync (if --dir), then move the `live` ref to main's tip.
     /// Prints the canonical URL. History is git history (`fragment drafts`).
     Deploy {
@@ -242,7 +256,7 @@ enum Cmd {
     /// charges with, and what you have left this month (an agent: its
     /// owner's). Items one after another, each a name (an operator key, a
     /// part of one, or a model) and its amounts: `fragment quote
-    /// elevenlabs:speech 60000chars`, `fragment quote fal:image 40x
+    /// elevenlabs:character 60000chars`, `fragment quote perplexity:call 40x
     /// 1048576px`, `fragment quote cheap 2000in 500out 40x`. Spends
     /// nothing; with no items, what is left
     Quote {
@@ -303,6 +317,11 @@ enum Cmd {
         #[command(subcommand)]
         sub: Option<InvitesCmd>,
     },
+    /// A connected service, as this agent (on a computer): call its API
+    Connection {
+        #[command(subcommand)]
+        sub: ConnectionCmd,
+    },
     /// Call an operation; prints its result (a retry with the same --id is a replay)
     Call {
         name: String,
@@ -320,6 +339,20 @@ enum Cmd {
     Blob {
         #[command(subcommand)]
         sub: BlobCmd,
+    },
+    /// Move a file or folder off this disk into a members-only fragment
+    /// you edit: copied, read back and checked, and only then removed
+    /// here, a note (`<name>.offloaded.md`) left in its place. `--back`
+    /// brings it back from that note, checked; the fragment keeps its copy
+    Offload {
+        /// The file or folder to move; with --back, its note (or where it was)
+        path: PathBuf,
+        /// The fragment it goes into
+        #[arg(long, required_unless_present = "back", conflicts_with = "back")]
+        into: Option<String>,
+        /// Bring it back from its note
+        #[arg(long)]
+        back: bool,
     },
     /// Search fragments' own indexes by their words and their meaning, as
     /// one (a reader's, in each): each result a section of one of their
@@ -415,7 +448,7 @@ enum Cmd {
     /// Show or set who can see a fragment: public | link | members
     Visibility { name: String, value: Option<String> },
     /// Show or change an agent's name and picture, as every page shows it:
-    /// its agent fragment's title and its avatar.png, put live at once
+    /// its agent fragment's title and its avatar.png, set at once
     Agent {
         /// The agent fragment (`juniper--k3x9`); an agent on a computer
         /// names itself by leaving it out
@@ -535,7 +568,8 @@ enum OperatorCmd {
     },
     /// FIN-352's census: of everyone's fragments, how many of each kind
     /// hold a key or a door, and how many of those are open by their link
-    /// or public. Counts only, no names
+    /// or public; and, by name, each agent fragment shared beyond its
+    /// owner (FIN-544). No other names
     Reach {
         #[arg(long)]
         key_file: Option<PathBuf>,
@@ -565,6 +599,37 @@ enum OperatorCmd {
         #[arg(long)]
         key_file: Option<PathBuf>,
     },
+    /// Move an agent's SimpleX link from its person's computer into a
+    /// SimpleX connector of theirs, on a door of its own: the same contact
+    /// in their SimpleX app, its databases carried, nothing for them to
+    /// do; their old SimpleX chat archived. Alone (or --dry-run) it says
+    /// what it would do next and changes nothing; --yes moves it, going on
+    /// where it stopped; --back takes it back to the computer from
+    /// wherever it stopped
+    SimplexMove {
+        /// The person (an npub)
+        npub: String,
+        /// The agent fragment (`<label>--<suffix>`)
+        agent: String,
+        #[arg(long, conflicts_with_all = ["yes", "back"])]
+        dry_run: bool,
+        #[arg(long, conflicts_with = "back")]
+        yes: bool,
+        #[arg(long)]
+        back: bool,
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+    },
+    /// Start a person's computer from one of the saves it keeps (its
+    /// number, as `person` lists them), while it is asleep or won't wake:
+    /// its next start restores that save, and the newer are set aside, kept
+    /// for a while and exportable, never restored by a start
+    StartFrom {
+        npub: String,
+        save: u64,
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+    },
     /// List orgs, a page at a time: seats, admins, Stripe status
     Orgs {
         #[arg(long)]
@@ -573,7 +638,8 @@ enum OperatorCmd {
         key_file: Option<PathBuf>,
     },
     /// Comp a seat for an email: in --org, else the org its person is in,
-    /// else a new org of one (the email is mailed)
+    /// else a new org of one (the email is mailed). Someone in another org
+    /// than --org is offered it, and moves once they accept it
     Comp {
         email: String,
         /// seat (a computer that sleeps) or always-on
@@ -776,9 +842,36 @@ fn operator_client(host: &Option<String>, verbose: bool, key_file: Option<&std::
 /// The ids a wake's failure names (every one, and why, is on stderr).
 const WAKE_NAMED_MAX: usize = 20;
 
+/// What a SimpleX move does next from the step its record stands at
+/// (`operator simplex-move`; the admin Worker says only the step).
+fn simplex_next(step: &str) -> &'static str {
+    match step {
+        "" => "make its connector, hand its link over, connect its door",
+        "making" => "make its connector by the name its record holds (one a stopped move made: --back first), hand its link over, connect its door",
+        "made" => "hand its link over, connect its door",
+        "imported" => "bind its connector and connect its door",
+        "bound" => "connect its door",
+        "connecting" => "wait for its door to link",
+        "offered" => "nothing: its person keeps it, or starts a new chat, on its connector's setup page",
+        "done" => "nothing: moved",
+        _ => "a step this release does not know",
+    }
+}
+
 /// An admin call's answer as JSON, or its refusal.
 fn admin_answer(c: &api::Client, resp: api::Resp) -> Result<Value> {
     c.call_as::<Value>(resp)
+}
+
+/// A SimpleX move's `go` refused because its connector's name is taken:
+/// made by a move that stopped. Its next step is the move's own, never
+/// `name_taken`'s hint to remove the fragment (the move deletes nothing:
+/// `--back` archives it).
+fn stopped_making(e: anyhow::Error) -> anyhow::Error {
+    match e.downcast_ref::<CodedError>() {
+        Some(ce) if ce.code == Code::NameTaken => anyhow::Error::new(CodedError { code: Code::InvalidRequest, msg: format!("{}: its connector was made by a move that stopped: --back archives it, then --yes", ce.msg) }),
+        _ => e,
+    }
 }
 
 #[derive(Subcommand)]
@@ -794,14 +887,6 @@ enum LedgerCmd {
         /// The grant's id (again: the same grant, made once)
         #[arg(long)]
         id: Option<String>,
-    },
-    /// The most your agents' calls on one of the platform's shared keys
-    /// (by its provider's name: `elevenlabs`) may spend an hour before that
-    /// key pauses, held by your computer (default $5)
-    KeyCap {
-        key: String,
-        /// Dollars an hour, or `default`
-        usd: String,
     },
 }
 
@@ -1016,10 +1101,6 @@ enum SecretCmd {
         /// `--host`: that names the fragment host)
         #[arg(long = "to", required = true, value_name = "HOST")]
         hosts: Vec<String>,
-        /// Move this secret of your Vault here instead (`fragment vault
-        /// list`): kept here, gone from your Vault, no value read
-        #[arg(long = "from-vault", value_name = "SECRET", value_parser = vault_name)]
-        from_vault: Option<String>,
     },
     List { name: String },
     Rm { name: String, key: String },
@@ -1028,16 +1109,22 @@ enum SecretCmd {
 #[derive(Subcommand)]
 enum VaultCmd {
     /// Set a secret, whole: its value (from a hidden prompt, or stdin),
-    /// the agents that may use it, the hosts it may go to, and where it
-    /// goes on a request (`Authorization: Bearer` unless named). With
-    /// `--keep-value`, all but its value: one already in your Vault goes
-    /// where this says, its value kept
+    /// the agents and apps that may use it, the hosts it may go to, and
+    /// where it goes on an agent's request (`Authorization: Bearer` unless
+    /// named; an app's code places it itself). With `--keep-value`, all but
+    /// its value: one already in your Vault goes where this says, its value
+    /// kept
     Set {
         #[arg(value_parser = vault_name)]
         name: String,
         /// An agent that may use it, by its fragment's name (repeat for more)
-        #[arg(long = "agent", required = true, value_name = "AGENT")]
+        #[arg(long = "agent", required_unless_present = "apps", value_name = "AGENT")]
         agents: Vec<String>,
+        /// An app of yours that may use it, as `<fragment>=<KEY>`: its code
+        /// fills it as `{{KEY}}` where it holds no secret of its own by that
+        /// name (repeat for more)
+        #[arg(long = "app", value_name = "APP=KEY", value_parser = app_use)]
+        apps: Vec<fragment_proto::vault::AppUse>,
         /// A host it may be sent to (repeat for more): `api.example.com`,
         /// no scheme, port, or path. None: kept, and sent nowhere
         #[arg(long = "to", value_name = "HOST")]
@@ -1069,6 +1156,182 @@ enum VaultCmd {
         #[arg(value_parser = vault_name)]
         name: String,
     },
+    /// As an agent on a computer: ask your person for a secret. They get a
+    /// card on their page (and a direct link you can share in chat) with a
+    /// masked field for a new secret or Allow/Decline for one they already
+    /// keep; you never see the value. Waits for their answer (at most 10
+    /// minutes) unless `--no-wait` is given, then prints the stand-in to
+    /// send in its place, toward the hosts it works with
+    Ask {
+        #[arg(value_parser = vault_name)]
+        name: String,
+        /// Why you need it, in one line: the card shows it
+        #[arg(long, required = true)]
+        why: String,
+        /// A host it would go to (repeat for more): `api.example.com`, no
+        /// scheme, port, or path. None: kept, and sent nowhere
+        #[arg(long = "to", value_name = "HOST")]
+        hosts: Vec<String>,
+        /// Return immediately after creating the ask, printing its id and
+        /// platform link so you can send the link in chat and wait later
+        /// with `fragment vault wait <id>`
+        #[arg(long)]
+        no_wait: bool,
+    },
+    /// As an agent on a computer: wait for a Vault ask you created with
+    /// `fragment vault ask --no-wait` until your person answers or it
+    /// expires, then print the stand-in
+    Wait {
+        #[arg(value_parser = vault_ask_id)]
+        id: String,
+    },
+}
+
+/// How often `fragment vault ask` / `wait` reads how its ask stands.
+const ASK_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// `fragment vault ask`: the ask made, and unless `--no-wait`, followed
+/// until it ends (`finish_vault_ask`).
+fn vault_ask(c: &api::Client, j: bool, ask: fragment_proto::vault::AskSecret, no_wait: bool) -> Result<()> {
+    use fragment_proto::vault::SecretAsk;
+    let Some(me) = c.agent().map(|m| m.agent.clone()) else {
+        return Err(usage("an agent on a computer asks its person for a secret: your own you set with `fragment vault set`"));
+    };
+    let at: SecretAsk = c.call_as(c.post_json("/api/vault/asks", &ask)?)?;
+    if no_wait {
+        json_exit(j, &json!({ "ask": at }));
+        println!("asked your person for {} (id: {})", at.name, at.id);
+        println!("open: {}", at.url);
+        println!("wait for their answer with: fragment vault wait {}", at.id);
+        return Ok(());
+    }
+    if !j {
+        eprintln!("asked your person for {}: waiting for their answer (at most 10 minutes)\nopen: {}", at.name, at.url);
+    }
+    finish_vault_ask(c, &me, j, at)
+}
+
+/// `fragment vault wait <id>`: poll an existing ask until it ends, then
+/// fetch this agent's stand-in if saved.
+fn vault_wait(c: &api::Client, j: bool, id: &str) -> Result<()> {
+    use fragment_proto::vault::SecretAsk;
+    let Some(me) = c.agent().map(|m| m.agent.clone()) else {
+        return Err(usage("an agent on a computer waits on its own Vault ask"));
+    };
+    let at: SecretAsk = c.call_as(c.get(&format!("/api/vault/asks/{id}"))?)?;
+    finish_vault_ask(c, &me, j, at)
+}
+
+/// Follows `at` until it leaves `waiting`, and, saved, reads the stand-in
+/// this agent's computer gives it (`GET /api/computer`, which also has its
+/// egress catch the new hosts). Every ending is an answer: `--json` says
+/// which; otherwise one not saved exits 1, saying why.
+fn finish_vault_ask(c: &api::Client, me: &str, j: bool, mut at: fragment_proto::vault::SecretAsk) -> Result<()> {
+    use fragment_proto::vault::AskState;
+    let name = at.name.clone();
+    // the platform ends it in ten minutes; this stops reading a minute
+    // after, whatever it says
+    let reads = (fragment_core::vault::ASK_TTL_MS as u128 + 60_000) / ASK_POLL.as_millis();
+    for _ in 0..reads {
+        if at.state != AskState::Waiting {
+            break;
+        }
+        std::thread::sleep(ASK_POLL);
+        at = c.call_as(c.get(&format!("/api/vault/asks/{}", at.id))?)?;
+    }
+    #[derive(serde::Deserialize)]
+    struct View {
+        agents: Vec<Agent>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Agent {
+        fragment: String,
+        #[serde(default)]
+        credentials: Vec<Credential>,
+    }
+    #[derive(serde::Deserialize, Serialize, Clone)]
+    struct Credential {
+        provider: String,
+        // a Vault secret's is `own`; a connection of the same name's is not
+        kind: String,
+        placeholder: String,
+        #[serde(default)]
+        hosts: Vec<String>,
+    }
+    let given = match at.state {
+        AskState::Saved => {
+            let view: View = c.call_as(c.get("/api/computer")?).context("reading this computer's view for the stand-in")?;
+            view.agents.into_iter().find(|a| a.fragment == me).and_then(|a| a.credentials.into_iter().find(|c| c.provider == name && c.kind == "own"))
+        }
+        _ => None,
+    };
+    json_exit(j, &json!({ "ask": at, "placeholder": given.as_ref().map(|g| &g.placeholder), "hosts": given.as_ref().map(|g| &g.hosts) }));
+    match (at.state, given) {
+        (AskState::Saved, Some(g)) => println!("{name} saved: send {} in its place, toward {}. You never see the secret itself", g.placeholder, g.hosts.join(", ")),
+        (AskState::Saved, None) => println!("{name} saved, and sent nowhere yet: ask your person to say where it goes"),
+        (AskState::Declined, _) => return Err(anyhow::Error::new(api::CodedError { code: api::Code::Forbidden, msg: format!("your person declined {name}") })),
+        _ => return Err(anyhow::Error::new(api::CodedError { code: api::Code::Conflict, msg: format!("no answer for {name}: the ask expired, or you asked again since") })),
+    }
+    Ok(())
+}
+
+/// A Vault ask's id: 32 lower-case hex, checked before it goes into a path.
+fn vault_ask_id(id: &str) -> Result<String, String> {
+    match fragment_core::vault::ask_id_ok(id) {
+        true => Ok(id.to_string()),
+        false => Err(format!("{id:?} is not a Vault ask id (32 lower-case hex characters)")),
+    }
+}
+
+#[derive(Subcommand)]
+enum ConnectionCmd {
+    /// Call the connected service's API: the service's placeholder is
+    /// found in the environment and sent as a bearer token, which the
+    /// computer swaps for a short-lived one on the way to that service's
+    /// own hosts. Prints the answer's body; a refusal is one line of JSON
+    /// on stderr ({error, status, message, hint, body}, `body` what the
+    /// service answered, as it came) and exit 1. A redirect is followed,
+    /// the token never to another host. `fragment connection call linear
+    /// POST https://api.linear.app/graphql --query 'query { viewer { name }
+    /// }'`
+    Call {
+        /// The connection's name, as Settings' Connections lists it (linear, google)
+        provider: String,
+        /// GET, POST, PUT, PATCH, DELETE or HEAD
+        method: String,
+        /// The whole address, on one of the service's own hosts
+        url: String,
+        /// A query parameter, name=value, encoded for you (repeat it)
+        #[arg(long = "param", value_name = "NAME=VALUE")]
+        params: Vec<String>,
+        /// The body: JSON as written, @<file>, or - for stdin
+        #[arg(long)]
+        body: Option<String>,
+        /// The body's type, when it is not JSON
+        #[arg(long)]
+        content_type: Option<String>,
+        /// A GraphQL document: sent as {query, variables}, and an answer
+        /// that names errors is a refusal (graphql_errors)
+        #[arg(long)]
+        query: Option<String>,
+        /// The GraphQL document's variables, a JSON object
+        #[arg(long)]
+        variables: Option<String>,
+        /// A header, "Name: value" (repeat it); never Authorization
+        #[arg(long = "header", value_name = "NAME: VALUE")]
+        headers: Vec<String>,
+        /// Save the answer's body to this file, whole or not at all, and
+        /// print where (a download, or an answer too long to read at once)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Read the token from this environment variable instead (off a
+        /// computer: any token of the service's)
+        #[arg(long)]
+        env: Option<String>,
+        /// Seconds the call may take (default 120; a large file takes more)
+        #[arg(long)]
+        timeout: Option<u64>,
+    },
 }
 
 /// A Vault secret's name, of its form (`fragment_core::vault::name_form`)
@@ -1077,11 +1340,16 @@ fn vault_name(name: &str) -> Result<String, String> {
     fragment_core::vault::name_form(name).map(|()| name.to_string()).map_err(|e| e.to_string())
 }
 
+/// An app's use of a Vault secret, as `--app <fragment>=<KEY>` names it.
+fn app_use(given: &str) -> Result<fragment_proto::vault::AppUse, String> {
+    let (app, key) = given.split_once('=').ok_or_else(|| format!("{given:?}: an app is <fragment>=<KEY>, KEY the name its code fills"))?;
+    Ok(fragment_proto::vault::AppUse { app: app.to_string(), key: key.to_string() })
+}
+
 /// A Vault secret's value: from a hidden prompt at a terminal, else stdin
 /// whole, its line end trimmed. Never argv or the environment, which `ps`,
 /// shell history and child processes keep.
 fn vault_value(name: &str) -> Result<String> {
-    use std::io::IsTerminal;
     let value = if std::io::stdin().is_terminal() {
         rpassword::prompt_password(format!("value for {name} (hidden): ")).context("reading the value from the terminal")?
     } else {
@@ -1093,6 +1361,18 @@ fn vault_value(name: &str) -> Result<String> {
         return Err(usage(format!("empty value for {name}: type it at the prompt, or pipe it on stdin")));
     }
     Ok(value)
+}
+
+/// Whether what was typed at `fragment rm`'s prompt is the fragment's name
+/// in full (its line end and spaces aside): anything else deletes nothing.
+fn rm_confirmed(name: &str, typed: &str) -> bool {
+    typed.trim() == name
+}
+
+/// `PUT /api/fragments/{name}/archived`: the caller's own view of it.
+fn set_archived(c: &api::Client, name: &str, archived: bool) -> Result<fragment_proto::Archived> {
+    let name = c.fragment(name)?;
+    c.call_as(c.put_json(&format!("/api/fragments/{name}/archived"), &fragment_proto::SetArchived { archived })?)
 }
 
 /// Where `fragment inbox` reads its token, before stdin.
@@ -1522,6 +1802,11 @@ fn run(cli: Cli) -> Result<()> {
             print!("{}", agent_doc(SKILL, &cli.host));
             return Ok(());
         }
+        // a connected service's API, never the platform's: no host, no key
+        Cmd::Connection { sub: ConnectionCmd::Call { provider, method, url, params, body, content_type, query, variables, headers, out, env, timeout } } => {
+            let status = connected::run(connected::Call { provider, method, url, params, body, query, variables, content_type, headers, out, env, timeout }).map_err(|e| usage(format!("{e:#}")))?;
+            std::process::exit(status);
+        }
         Cmd::Operator { sub: OperatorCmd::Key { path } } => {
             let npub = operator::make_key(&path, write_secret_file)?;
             json_exit(j, &json!({ "npub": npub, "path": path.display().to_string() }));
@@ -1564,6 +1849,7 @@ fn run(cli: Cli) -> Result<()> {
             let c = operator_client(&cli.host, cli.verbose, key_file.as_deref())?;
             let (mut people, mut owned, mut unanswered) = (0u64, 0u64, 0u64);
             let (mut reaching, mut beyond) = (std::collections::BTreeMap::<String, u64>::new(), std::collections::BTreeMap::<String, u64>::new());
+            let mut shared: Vec<String> = vec![];
             let mut after: Option<String> = None;
             loop {
                 let page = admin_answer(&c, c.get(&format!("/api/admin/people?after={}", api::encode_q(after.as_deref().unwrap_or(""))))?)?;
@@ -1578,17 +1864,23 @@ fn run(cli: Cli) -> Result<()> {
                             *into.entry(kind.clone()).or_default() += n.as_u64().unwrap_or(0);
                         }
                     }
+                    // none from a release before it lists them
+                    shared.extend(r["sharedAgents"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
                 }
                 match page["next"].as_str() {
                     Some(next) => after = Some(next.to_string()),
                     None => break,
                 }
             }
-            json_exit(j, &json!({ "people": people, "owned": owned, "reaching": reaching, "beyond": beyond, "unanswered": unanswered }));
+            json_exit(j, &json!({ "people": people, "owned": owned, "reaching": reaching, "beyond": beyond, "sharedAgents": shared, "unanswered": unanswered }));
             let say = |m: &std::collections::BTreeMap<String, u64>| if m.is_empty() { "none".to_string() } else { m.iter().map(|(k, n)| format!("{n} {k}")).collect::<Vec<_>>().join(", ") };
             println!("{people} people, {owned} fragments owned ({unanswered} did not answer)");
             println!("with a key or a door: {}", say(&reaching));
             println!("of those, open by link or public: {}", say(&beyond));
+            println!("agent fragments shared beyond their owner: {}", shared.len());
+            for name in &shared {
+                println!("  {name}");
+            }
             return Ok(());
         }
         Cmd::Operator { sub: OperatorCmd::People { q, after, key_file } } => {
@@ -1638,6 +1930,68 @@ fn run(cli: Cli) -> Result<()> {
             };
             let told = if v["notices"].as_array().is_some_and(|n| n.iter().any(|n| n["kind"] == "update")) { "; its owner is told an update is ready" } else { "" };
             println!("pinned {npub}'s computer to {}: {runs}, its next start runs {}{told}", v["image"].as_str().unwrap_or("?"), v["latest"].as_str().unwrap_or("?"));
+            return Ok(());
+        }
+        Cmd::Operator { sub: OperatorCmd::SimplexMove { npub, agent, dry_run, yes, back, key_file } } => {
+            let c = operator_client(&cli.host, cli.verbose, key_file.as_deref())?;
+            let path = format!("/api/admin/people/{npub}/simplex-move");
+            let ask = |act: &str| -> Result<Value> { admin_answer(&c, c.post_json(&path, &json!({ "agent": agent, "act": act }))?) };
+            if back {
+                let v = ask("back")?;
+                json_exit(j, &v);
+                match v["connector"].as_str() {
+                    Some(c) => println!("{agent}'s SimpleX is on its computer again; {c} unbound and archived, its history kept"),
+                    None => println!("{agent}'s SimpleX is on its computer again; no connector to archive"),
+                }
+                return Ok(());
+            }
+            if dry_run || !yes {
+                let v = ask("plan")?;
+                json_exit(j, &v);
+                println!("{agent}: next, {}", simplex_next(v["record"]["step"].as_str().unwrap_or("")));
+                println!("  its computer {}, its link {}", if v["awake"] == true { "awake" } else { "asleep" }, v["link"]["phase"].as_str().unwrap_or("unread"));
+                if let Some(why) = v["blocked"].as_str() {
+                    println!("  it may not begin: {why}");
+                }
+                if !dry_run {
+                    println!("say --dry-run to only see it, --yes to move it");
+                }
+                return Ok(());
+            }
+            // bounded: a door links within minutes; each ask goes on from its record
+            let t0 = std::time::Instant::now();
+            loop {
+                let v = ask("go").map_err(stopped_making)?;
+                let step = v["record"]["step"].as_str().unwrap_or("?").to_string();
+                if step == "done" || step == "offered" {
+                    json_exit(j, &v);
+                    let into = v["record"]["connector"].as_str().unwrap_or("?");
+                    match step.as_str() {
+                        "done" => println!("{agent}'s SimpleX moved into {into}: the same contact, its old chat archived"),
+                        _ => println!("{agent}'s staged SimpleX chat moved into {into}: its person keeps it, or starts a new chat, on its setup page"),
+                    }
+                    return Ok(());
+                }
+                if !j {
+                    println!("  {step}: {}", simplex_next(&step));
+                }
+                if t0.elapsed() > std::time::Duration::from_secs(15 * 60) {
+                    json_exit(j, &v);
+                    anyhow::bail!("{agent}'s move is at {step} after 15 minutes: --yes again goes on, --back goes back");
+                }
+                std::thread::sleep(std::time::Duration::from_secs(5));
+            }
+        }
+        Cmd::Operator { sub: OperatorCmd::StartFrom { npub, save, key_file } } => {
+            let c = operator_client(&cli.host, cli.verbose, key_file.as_deref())?;
+            let v = admin_answer(&c, c.post_json(&format!("/api/admin/people/{npub}/computer/start-from"), &json!({ "save": save }))?)?;
+            json_exit(j, &v);
+            let aside: Vec<String> = v["saves"].as_array().into_iter().flatten().filter(|s| s["setAside"].is_i64()).filter_map(|s| s["number"].as_u64()).map(|n| n.to_string()).collect();
+            let aside = match aside.is_empty() {
+                true => "nothing set aside".to_string(),
+                false => format!("set aside: {}", aside.join(", ")),
+            };
+            println!("{npub}'s computer starts from save {save} at its next wake ({aside}); it is {}", v["phase"].as_str().unwrap_or("?"));
             return Ok(());
         }
         Cmd::Operator { sub: OperatorCmd::Orgs { after, key_file } } => {
@@ -2088,10 +2442,30 @@ fn run(cli: Cli) -> Result<()> {
             }
             std::process::exit(report.exit_code());
         }
-        Cmd::Rm { name } => {
+        Cmd::Rm { name, yes } => {
+            let name = c.fragment(&name)?;
+            if !yes && std::io::stdin().is_terminal() {
+                eprintln!("Delete {name} for everyone in it? Its pages, data and files go. This can't be undone.");
+                eprint!("Type {name} to delete it: ");
+                let mut typed = String::new();
+                std::io::stdin().read_line(&mut typed)?;
+                if !rm_confirmed(&name, &typed) {
+                    return Err(usage(format!("nothing deleted: that was not {name}")));
+                }
+            }
             c.call(c.delete(&format!("/api/f/{name}"))?)?;
             json_exit(j, &json!({ "deleted": true, "name": name }));
-            println!("deleted fragment {name} (the repo stays; the name is reusable)");
+            println!("deleted {name} for everyone in it: its pages, data and files go, and the name is free.");
+        }
+        Cmd::Archive { name } => {
+            let done = set_archived(&c, &name, true)?;
+            json_exit(j, &done);
+            println!("archived {}: out of your lists, for you alone. `fragment unarchive {}` brings it back.", done.name, done.name);
+        }
+        Cmd::Unarchive { name } => {
+            let done = set_archived(&c, &name, false)?;
+            json_exit(j, &done);
+            println!("unarchived {}: back in your lists.", done.name);
         }
         Cmd::Verify { name, dir } => {
             let report = sync::verify(&c, &name, &dir).map_err(cs_anyhow)?;
@@ -2409,20 +2783,6 @@ fn run(cli: Cli) -> Result<()> {
                 json_exit(j, &json!({ "granted": body }));
                 println!("granted {who} {} ({id})", dollars(micros_of(usd)?));
             }
-            Some(LedgerCmd::KeyCap { key, usd }) => {
-                let micros = match usd.as_str() {
-                    "default" => None,
-                    n => Some(micros_of(n.parse::<f64>().map_err(|_| usage("a key's cap is dollars an hour, or `default`"))?)?),
-                };
-                let mine = c.call(c.get("/api/computers")?)?;
-                let id = mine["computers"][0]["computer"].as_str().ok_or_else(|| usage("you have no computer yet"))?.to_string();
-                let v = c.call(c.post_json(&format!("/api/computers/{id}/key-caps/{key}"), &json!({ "micros": micros }))?)?;
-                json_exit(j, &v);
-                match micros {
-                    Some(m) => println!("{key}: {} an hour", dollars(m)),
-                    None => println!("{key}: back to the default"),
-                }
-            }
         },
         Cmd::Cap { name, usd } => {
             let micros = match usd.as_str() {
@@ -2508,12 +2868,9 @@ fn run(cli: Cli) -> Result<()> {
             println!("New share link: {}", share_link(&st.urls.canonical, &v.view_token));
         }
         Cmd::Secret { sub } => match sub {
-            SecretCmd::Set { name, key, hosts, from_vault } => {
-                let value = match &from_vault {
-                    Some(_) => String::new(),
-                    None => from_env_or_stdin(&key, &format!("value for {key}"))?,
-                };
-                let set = c.call(c.put_json(&format!("/api/f/{name}/secrets/{key}"), &PutSecret { value, hosts, from_vault })?)?;
+            SecretCmd::Set { name, key, hosts } => {
+                let value = from_env_or_stdin(&key, &format!("value for {key}"))?;
+                let set = c.call(c.put_json(&format!("/api/f/{name}/secrets/{key}"), &PutSecret { value, hosts })?)?;
                 // names and hosts only — values never travel back
                 json_exit(j, &json!({ "name": name, "key": key, "set": true, "hosts": set["hosts"] }));
                 println!("secret {key} set on {name}, for {}", set["hosts"].as_array().into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>().join(", "));
@@ -2535,17 +2892,22 @@ fn run(cli: Cli) -> Result<()> {
             }
         },
         Cmd::Vault { sub } => match sub {
-            VaultCmd::Set { name, agents, hosts, header, format, query, basic, sign, keep_value } => {
+            VaultCmd::Set { name, agents, apps, hosts, header, format, query, basic, sign, keep_value } => {
                 use fragment_proto::vault::{Place, PutSecret as PutVault, Secret};
                 let place = Place { header, format, query, basic, sign };
                 let value = if keep_value { None } else { Some(vault_value(&name)?) };
-                let set: Secret = c.call_as(c.put_json(&format!("/api/vault/{name}"), &PutVault { value, hosts, place, agents })?)?;
+                let set: Secret = c.call_as(c.put_json(&format!("/api/vault/{name}"), &PutVault { value, hosts, place, agents, apps, held: None, renew: vec![] })?)?;
                 // what was set, never the value
                 json_exit(j, &set);
                 let kept = if keep_value { ", its value kept" } else { "" };
+                let users = set.agents.iter().cloned().chain(set.apps.iter().map(|a| format!("{} as {}", a.app, a.key))).collect::<Vec<_>>().join(", ");
                 match set.hosts.is_empty() {
-                    true => println!("secret {name} set for {}{kept}: parked, sent to no host", set.agents.join(", ")),
-                    false => println!("secret {name} set for {}{kept}, toward {}", set.agents.join(", "), set.hosts.join(", ")),
+                    true => println!("secret {name} set for {users}{kept}: parked, sent to no host"),
+                    false => println!("secret {name} set for {users}{kept}, toward {}", set.hosts.join(", ")),
+                }
+                // an app's code is its editors' (SHIP IT, 2026-11-26: say so where it is bound)
+                for a in &set.apps {
+                    println!("Anyone who can edit {} can make it use this key.", a.app);
                 }
             }
             VaultCmd::List => {
@@ -2553,7 +2915,8 @@ fn run(cli: Cli) -> Result<()> {
                 json_exit(j, &v);
                 for s in &v.secrets {
                     let to = if s.hosts.is_empty() { "(parked)".to_string() } else { s.hosts.join(" ") };
-                    println!("{}  {}  for {}", s.name, to, s.agents.join(" "));
+                    let users = s.agents.iter().cloned().chain(s.apps.iter().map(|a| format!("{}={}", a.app, a.key))).collect::<Vec<_>>().join(" ");
+                    println!("{}  {}  for {}", s.name, to, users);
                 }
             }
             VaultCmd::Rm { name } => {
@@ -2561,6 +2924,8 @@ fn run(cli: Cli) -> Result<()> {
                 json_exit(j, &v);
                 println!("{}", if v.removed { format!("secret {name} removed") } else { format!("no secret {name}") });
             }
+            VaultCmd::Ask { name, why, hosts, no_wait } => vault_ask(&c, j, fragment_proto::vault::AskSecret { name, why, hosts }, no_wait)?,
+            VaultCmd::Wait { id } => vault_wait(&c, j, &id)?,
         },
         Cmd::Inbox { name, payload, source } => {
             let token = from_env_or_stdin(INBOX_TOKEN_ENV, "inbox token")?;
@@ -2628,7 +2993,7 @@ fn run(cli: Cli) -> Result<()> {
                         let warns = match st.kind {
                             fragment_proto::FragmentKind::Chat => {
                                 let members: MemberList = c.call_as(c.get(&format!("/api/f/{name}/members"))?)?;
-                                fragment_core::access::talks_to_owners_agent(st.kind, &members.members)
+                                fragment_core::permit::talks_to_owners_agent(st.kind, &members.members)
                             }
                             _ => false,
                         };
@@ -2641,7 +3006,7 @@ fn run(cli: Cli) -> Result<()> {
                                 println!("invited {email} as {} on {name}: they were mailed a link, and are in once they accept it, signed in as {email}", i.role.as_str());
                                 println!("  it waits until {}; `fragment invite revoke {name} {email}` takes it back", chrono_like(expires_s));
                                 if warns {
-                                    println!("  {}", fragment_core::access::TRUST_WARNING);
+                                    println!("  {}", fragment_core::permit::asked_here("your agent"));
                                 }
                                 return Ok(());
                             }
@@ -2781,6 +3146,19 @@ fn run(cli: Cli) -> Result<()> {
             json_exit(j, &v);
             println!("{sha}");
         }
+        Cmd::Offload { path, into, back } => match (into, back) {
+            (Some(into), false) => {
+                let moved = offload::offload(&c, &path, &into)?;
+                json_exit(j, &moved);
+                offload::print(&moved);
+            }
+            (None, true) => {
+                let back = offload::back(&c, &path)?;
+                json_exit(j, &back);
+                offload::print_back(&back);
+            }
+            _ => unreachable!("clap requires --into or --back, never both"),
+        },
         Cmd::Mcp { name, write } => {
             // stdout carries the protocol's messages and nothing else
             mcp::serve(&c, &name, write, std::io::stdin().lock(), std::io::stdout().lock())?;
@@ -2861,26 +3239,19 @@ fn run(cli: Cli) -> Result<()> {
             let Some(agent) = agent.or_else(|| c.agent().map(|m| m.agent.clone())) else {
                 return Err(usage("name the agent fragment: `fragment agent juniper--k3x9 --name Frank`"));
             };
-            let files = agent_face_writes(&c, &agent, name.as_deref(), picture.as_deref(), no_picture)?;
-            if !files.is_empty() {
-                // one commit, keyed by what it writes: the same change sent again commits nothing twice
-                let key = format!("agent-face-{}", &hex::encode(<sha2::Sha256 as sha2::Digest>::digest(serde_json::to_vec(&files)?))[..16]);
-                c.call_as::<Value>(c.post_json(&format!("/api/f/{agent}/files"), &json!({ "files": files, "message": "its name and picture", "key": key }))?)?;
-                let Deployed::Live { live_tip, .. } = deploy(&c, &agent, None, None)? else { unreachable!("a deploy of no folder syncs nothing") };
-                refused_live(&c, &agent, &live_tip)?;
-            }
-            // as its list says it: the platform's face of it, a moment after a change
+            let changed = agent_face(&c, &agent, name.as_deref(), picture.as_deref(), no_picture)?;
+            // as its list says it: the platform's face of it
             let list: FragmentList = c.call_as(c.get("/api/fragments")?)?;
             let row = list.fragments.into_iter().find(|f| f.name == agent);
             let shown_name = name.unwrap_or_else(|| fragment_core::face::agent_name(row.as_ref().and_then(|r| r.title.as_deref()), &agent).to_string());
-            let shown_picture = if files.is_empty() { row.and_then(|r| r.picture) } else { None };
-            json_exit(j, &json!({ "agent": agent, "name": shown_name, "picture": shown_picture, "changed": !files.is_empty() }));
+            let shown_picture = if changed { None } else { row.and_then(|r| r.picture) };
+            json_exit(j, &json!({ "agent": agent, "name": shown_name, "picture": shown_picture, "changed": changed }));
             println!("{agent}: {shown_name}");
             match (&picture, no_picture, shown_picture) {
                 (Some(p), _, _) => println!("picture: {} (it shows everywhere within seconds)", p.display()),
                 (None, true, _) => println!("no picture"),
                 (None, false, Some(url)) => println!("picture: {url}"),
-                (None, false, None) if files.is_empty() => println!("no picture"),
+                (None, false, None) if !changed => println!("no picture"),
                 _ => {}
             }
         }
@@ -2927,7 +3298,7 @@ fn run(cli: Cli) -> Result<()> {
             json_exit(j, &json!({ "visibility": visibility }));
             println!("{name}: {}", visibility.as_str());
         }
-        Cmd::Login { .. } | Cmd::Host { .. } | Cmd::Guide | Cmd::Skill | Cmd::New { .. } | Cmd::Operator { .. } => unreachable!(),
+        Cmd::Login { .. } | Cmd::Host { .. } | Cmd::Guide | Cmd::Skill | Cmd::Connection { .. } | Cmd::New { .. } | Cmd::Operator { .. } => unreachable!(),
     }
     Ok(())
 }
@@ -2969,8 +3340,8 @@ fn deploy(c: &api::Client, name: &str, dir: Option<&Path>, note: Option<&str>) -
 }
 
 /// A fragment's status after a deploy to `live_tip`, or the refusal of
-/// what it put live: the deploy installed live (or refused its code, an
-/// agent's picture among it) before it answered.
+/// what it put live: the deploy installed live (or refused its code)
+/// before it answered.
 fn refused_live(c: &api::Client, name: &str, live_tip: &str) -> Result<FragmentStatus> {
     let st: FragmentStatus = c.call_as(c.get(&format!("/api/f/{name}/status"))?)?;
     if let Some(why) = st.code.error.as_deref().filter(|_| st.code.sha.as_deref() != Some(live_tip)) {
@@ -2982,52 +3353,39 @@ fn refused_live(c: &api::Client, name: &str, live_tip: &str) -> Result<FragmentS
     Ok(st)
 }
 
-/// What `fragment agent` writes to an agent fragment for a new name (its
-/// `fragment.json`'s `meta.title`, as live says it now), a new picture
-/// (`avatar.png`, checked here as the platform checks it), or none: the
-/// files of one `POST …/files` (docs/api.md, "An agent's name and
-/// picture").
-fn agent_face_writes(c: &api::Client, agent: &str, name: Option<&str>, picture: Option<&Path>, no_picture: bool) -> Result<Vec<Value>> {
-    let mut files = vec![];
-    if let Some(name) = name.map(str::trim) {
-        if name.is_empty() || name.chars().count() > fragment_proto::limits::TITLE_MAX_CHARS {
-            return Err(usage(format!("a name is 1 to {} characters", fragment_proto::limits::TITLE_MAX_CHARS)));
-        }
-        let mut manifest: Value = c.call_as(c.get(&format!("/api/f/{agent}/manifest"))?)?;
-        anyhow::ensure!(manifest.is_object(), "{agent}'s fragment.json is not an object: {manifest}");
-        let old = manifest["meta"]["title"].as_str().map(str::to_string);
-        manifest["meta"]["title"] = json!(name);
-        files.push(json!({ "path": "fragment.json", "text": format!("{}\n", serde_json::to_string_pretty(&manifest)?) }));
-        // its job says its new name where it said an old one, in the same
-        // commit (docs/api.md, "An agent's name and picture"): its name at
-        // main, and the one the shell's first job gave it
-        if let Some(job) = agent_job(c, agent)? {
-            let olds: Vec<&str> = old.as_deref().into_iter().chain(fragment_core::face::job_first_name(&job)).collect();
-            if let Some(renamed) = fragment_core::face::job_renamed(&job, &olds, name) {
-                files.push(json!({ "path": fragment_core::face::JOB, "text": renamed }));
-            }
-        }
+/// What `fragment agent` changes of an agent (docs/api.md, "An agent's
+/// name and picture"): a new name, its face's title (its cell says it in
+/// its job too); a new picture, its `avatar.png`, or none, a commit (main
+/// shows it, with no deploy). Its picture is checked as the platform
+/// checks it before anything is sent, so a bad file changes nothing.
+/// Whether it asked for any change.
+fn agent_face(c: &api::Client, agent: &str, name: Option<&str>, picture: Option<&Path>, no_picture: bool) -> Result<bool> {
+    let name = name.map(str::trim);
+    if name.is_some_and(|n| n.is_empty() || n.chars().count() > fragment_proto::limits::TITLE_MAX_CHARS) {
+        return Err(usage(format!("a name is 1 to {} characters", fragment_proto::limits::TITLE_MAX_CHARS)));
     }
     let at = fragment_core::face::AGENT_PICTURE;
-    if let Some(path) = picture {
-        let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        fragment_core::face::check_picture(&bytes).map_err(|r| usage(r.message(&path.display().to_string())))?;
-        files.push(json!({ "path": at, "base64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes) }));
-    } else if no_picture {
-        files.push(json!({ "path": at, "delete": true }));
+    let write = match picture {
+        Some(path) => {
+            let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+            fragment_core::face::check_picture(&bytes).map_err(|r| usage(r.message(&path.display().to_string())))?;
+            Some(json!({ "path": at, "base64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes) }))
+        }
+        None if no_picture => Some(json!({ "path": at, "delete": true })),
+        None => None,
+    };
+    if let Some(name) = name {
+        let change = fragment_proto::FaceChange { title: Some(name.to_string()), ..Default::default() };
+        c.call_as::<Value>(c.put_json(&format!("/api/f/{agent}/face"), &change)?)?;
     }
-    Ok(files)
-}
-
-/// An agent's job (`SOUL.md`) at main, as text: none when it has none, or
-/// one past what a rename rewrites, or not text.
-fn agent_job(c: &api::Client, agent: &str) -> Result<Option<String>> {
-    let r = c.get(&format!("/api/f/{agent}/file?path={}", fragment_core::face::JOB))?;
-    if r.status == 404 {
-        return Ok(None);
+    if let Some(write) = &write {
+        // one key a change: its retries commit nothing twice, and a later
+        // change back to this picture commits again
+        let key = format!("agent-picture-{:032x}", rand::random::<u128>());
+        let done = if name.is_some() { "its name was changed; its picture was not" } else { "its picture was not changed" };
+        c.call_as::<Value>(c.post_json(&format!("/api/f/{agent}/files"), &json!({ "files": [write], "message": "its picture", "key": key }))?).context(done)?;
     }
-    anyhow::ensure!(r.ok(), "reading {agent}'s {}: {}", fragment_core::face::JOB, String::from_utf8_lossy(&r.body));
-    Ok((r.body.len() <= fragment_core::face::JOB_RENAME_MAX_BYTES).then(|| String::from_utf8(r.body).ok()).flatten())
+    Ok(name.is_some() || write.is_some())
 }
 
 fn writer_id(c: &api::Client) -> String {
@@ -3244,35 +3602,33 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// Goal: `fragment agent --picture` checks the picture as the platform
-    /// does (fragment_core::face) before anything is sent, and writes the
-    /// one path an agent's picture has. Valid: a PNG becomes its
-    /// `avatar.png`, base64; `--no-picture` deletes it. Invalid: text, and
-    /// a picture past 256 KiB, each refused as usage (exit 2), naming the
-    /// file, with no request made (the host here answers nothing).
+    /// Goal: `fragment agent` refuses what the platform would before
+    /// anything is sent (the host here answers nothing), so a bad picture
+    /// never leaves a rename half done: a blank name, one past 120
+    /// characters, a picture file that is no image, missing, or past 256
+    /// KiB (`face::check_picture`), each usage (exit 2) or an error,
+    /// naming why.
     #[test]
-    fn an_agents_picture_is_checked_before_anything_is_sent() {
+    fn an_agents_name_and_picture_are_checked_before_anything_is_sent() {
         let c = api::Client::new("http://127.0.0.1:9", auth::fixed(7));
+        for name in ["  ", &"n".repeat(fragment_proto::limits::TITLE_MAX_CHARS + 1)] {
+            let err = agent_face(&c, "j--k3x9", Some(name), None, false).unwrap_err();
+            assert_eq!(classify_err(&err), Code::InvalidUsage);
+            assert!(err.to_string().contains("1 to 120 characters"), "{err}");
+        }
+        assert!(!agent_face(&c, "j--k3x9", None, None, false).unwrap(), "nothing asked, nothing sent");
         let dir = std::env::temp_dir().join(format!("fragment-agent-face-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let png = dir.join("me.png");
-        std::fs::write(&png, b"\x89PNG\r\n\x1a\n-a-tiny-picture").unwrap();
-        let writes = agent_face_writes(&c, "j--k3x9", None, Some(&png), false).unwrap();
-        assert_eq!(writes, vec![json!({ "path": "avatar.png", "base64": "iVBORw0KGgotYS10aW55LXBpY3R1cmU=" })]);
-        assert_eq!(agent_face_writes(&c, "j--k3x9", None, None, true).unwrap(), vec![json!({ "path": "avatar.png", "delete": true })]);
-        assert!(agent_face_writes(&c, "j--k3x9", None, None, false).unwrap().is_empty(), "nothing asked, nothing written");
-        let text = dir.join("me.txt");
+        let (text, big) = (dir.join("me.txt"), dir.join("big.png"));
         std::fs::write(&text, "not a picture").unwrap();
-        let big = dir.join("big.png");
         std::fs::write(&big, [&b"\x89PNG"[..], &vec![0u8; fragment_proto::limits::PICTURE_MAX_BYTES]].concat()).unwrap();
         for (file, said) in [(&text, "is not a picture"), (&big, "a picture is at most 262144")] {
-            let err = agent_face_writes(&c, "j--k3x9", None, Some(file), false).unwrap_err();
+            let err = agent_face(&c, "j--k3x9", Some("Frank"), Some(file), false).unwrap_err();
             assert_eq!(classify_err(&err), Code::InvalidUsage, "{}", file.display());
-            let err = agent_face_writes(&c, "j--k3x9", None, Some(file), false).unwrap_err().to_string();
-            assert!(err.contains(&file.display().to_string()) && err.contains(said), "{err}");
+            assert!(err.to_string().contains(&file.display().to_string()) && err.to_string().contains(said), "{err}");
         }
-        let err = agent_face_writes(&c, "j--k3x9", Some("  "), None, false).unwrap_err().to_string();
-        assert!(err.contains("1 to 120 characters"), "{err}");
+        let err = agent_face(&c, "j--k3x9", Some("Frank"), Some(&dir.join("gone.png")), false).unwrap_err().to_string();
+        assert!(err.contains("reading") && err.contains("gone.png"), "{err}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -3298,6 +3654,21 @@ mod tests {
 
         let (err, _) = error_body(&coded(Code::OutcomeUnknown));
         assert!(err.get("id").is_none() && !err["hint"].as_str().unwrap_or("").contains("--id"), "{err}");
+    }
+
+    /// Goal: a SimpleX move refused because its connector's name is taken
+    /// (a move that stopped made it) says `--back`, and never hints that
+    /// the fragment be removed. Invalid: any other refusal keeps its own
+    /// code and hint.
+    #[test]
+    fn a_stopped_making_says_back_never_remove() {
+        let taken = anyhow::Error::new(CodedError { code: Code::NameTaken, msg: "its connector's making: 409 already_exists: juniper-simplex--k3x9 exists".into() });
+        let (err, _) = error_body(&stopped_making(taken));
+        let (message, hint) = (err["message"].as_str().unwrap_or(""), err["hint"].as_str().unwrap_or(""));
+        assert!(message.contains("--back archives it, then --yes"), "{err}");
+        assert!(!hint.contains("fragment rm") && !message.contains("fragment rm"), "{err}");
+        let (err, _) = error_body(&stopped_making(coded(Code::Conflict)));
+        assert_eq!((err["code"].as_str(), err["hint"].as_str()), (Some("conflict"), Some(Code::Conflict.hint())));
     }
 
     /// Goal: `fragment host <url>` changes the host and keeps the config's
@@ -3384,7 +3755,10 @@ mod tests {
         assert!(!parses(&["fragment", "secret", "set", "x--k3x9", "API_KEY", "sk-live-value"]));
         assert!(parses(&["fragment", "vault", "set", "linear", "--agent", "ada--k3x9", "--to", "api.linear.app"]));
         assert!(parses(&["fragment", "vault", "set", "nostr-ada", "--agent", "ada--k3x9", "--to", "finite.site", "--sign", "nip98"]));
-        assert!(!parses(&["fragment", "vault", "set", "linear", "--to", "api.linear.app"]), "a Vault secret names its agents");
+        assert!(!parses(&["fragment", "vault", "set", "linear", "--to", "api.linear.app"]), "a Vault secret names its agents or apps");
+        assert!(parses(&["fragment", "vault", "set", "telegram-ada", "--app", "tg--k3x9=TELEGRAM_BOT_TOKEN", "--to", "api.telegram.org", "--keep-value"]), "an app alone");
+        assert!(parses(&["fragment", "vault", "set", "linear", "--agent", "ada--k3x9", "--app", "dash--k3x9=LINEAR_KEY", "--to", "api.linear.app"]));
+        assert!(!parses(&["fragment", "vault", "set", "linear", "--app", "dash--k3x9", "--to", "api.linear.app"]), "an app names the key its code fills");
         assert!(!parses(&["fragment", "vault", "set", "linear", "lin_api_value", "--agent", "ada--k3x9"]), "no value on argv");
         // a value kept takes a flag of its own, and still names its agents
         assert!(parses(&["fragment", "vault", "set", "nostr-ada--k3x9", "--agent", "ada--k3x9", "--to", "finite.site", "--sign", "nip98", "--keep-value"]));
@@ -3394,14 +3768,36 @@ mod tests {
         for bad in ["../computers/x", "%2e%2e/delete/nostr", "..%2fdelete%2fnostr", "linear/x", "Linear"] {
             assert!(!parses(&["fragment", "vault", "set", bad, "--agent", "ada--k3x9"]), "vault set {bad}");
             assert!(!parses(&["fragment", "vault", "rm", bad]), "vault rm {bad}");
-            assert!(!parses(&["fragment", "secret", "set", "bot", "TOKEN", "--to", "api.telegram.org", "--from-vault", bad]), "--from-vault {bad}");
         }
-        assert!(parses(&["fragment", "vault", "rm", "linear"]) && parses(&["fragment", "secret", "set", "bot", "TOKEN", "--to", "api.telegram.org", "--from-vault", "telegram-bot"]), "a name of its form");
+        assert!(parses(&["fragment", "vault", "rm", "linear"]), "a name of its form");
+        // a person's secret is lent from their Vault, never moved out of it (FIN-615, PR 13)
+        assert!(!parses(&["fragment", "secret", "set", "bot", "TOKEN", "--to", "api.telegram.org", "--from-vault", "telegram-bot"]), "no --from-vault");
         assert!(!parses(&["fragment", "vault", "set", "linear", "--agent", "ada--k3x9", "--header", "x-key", "--query", "key"]), "one place");
         assert!(!parses(&["fragment", "vault", "set", "linear", "--agent", "ada--k3x9", "--format", "Bearer {}"]), "a format is a header's");
         assert!(parses(&["fragment", "vault", "list"]) && parses(&["fragment", "vault", "rm", "linear"]));
+        assert!(parses(&["fragment", "vault", "ask", "github", "--why", "Push code", "--to", "api.github.com"]));
+        assert!(parses(&["fragment", "vault", "ask", "github", "--why", "Push code", "--to", "api.github.com", "--no-wait"]));
+        assert!(parses(&["fragment", "vault", "wait", "0123456789abcdef0123456789abcdef"]));
+        assert!(!parses(&["fragment", "vault", "wait", "not-an-id"]), "vault wait requires 32 lower-case hex");
         assert!(parses(&["fragment", "inbox", "x--k3x9", "--payload", "{}"]));
         assert!(!parses(&["fragment", "inbox", "x--k3x9", "--token", "t0ken", "--payload", "{}"]), "no inbox token on argv");
+    }
+
+    /// Goal: a connected service is called through the `connection` noun
+    /// (`fragment connection call`), as the CLI's other groups are. `api`
+    /// is the platform's word (docs/api.md), and no release or image
+    /// shipped an `api` subcommand, so it is cut, never kept as an alias.
+    /// Method: the command lines clap takes and refuses.
+    #[test]
+    fn a_connected_service_is_called_through_its_connection() {
+        let parses = |args: &[&str]| Cli::try_parse_from(args.iter().copied()).is_ok();
+        let graphql = ["linear", "POST", "https://api.linear.app/graphql", "--query", "query { viewer { name } }"];
+        assert!(parses(&[&["fragment", "connection", "call"][..], &graphql].concat()));
+        assert!(parses(&["fragment", "connection", "call", "google", "GET", "https://www.googleapis.com/drive/v3/files", "--param", "pageSize=5", "--out", "f.json", "--env", "GOOGLE_OAUTH_ACCESS_TOKEN", "--timeout", "600"]));
+        assert!(parses(&["fragment", "connection", "call", "github", "PATCH", "https://api.github.com/repos/o/r/issues/1", "--body", "@b.json", "--header", "Accept: application/vnd.github+json"]));
+        assert!(!parses(&["fragment", "connection", "call", "linear", "POST"]), "a call names its address");
+        assert!(!parses(&["fragment", "connection", "linear", "GET", "https://api.linear.app/graphql"]), "a call is named");
+        assert!(!parses(&[&["fragment", "api"][..], &graphql].concat()), "no `api` subcommand");
     }
 
     /// Goal: a write is one file's text, or several files from a folder in
@@ -3415,6 +3811,24 @@ mod tests {
         assert!(!parses(&["fragment", "write", "x--k3x9", "a.md", "--text", "t", "--dir", "out"]), "--text names no folder");
         assert!(!parses(&["fragment", "write", "x--k3x9", "a.md", "--from", "f", "--dir", "out"]), "--from names no folder");
         assert!(!parses(&["fragment", "write", "x--k3x9", "--dir", "out"]), "a write names its paths");
+    }
+
+    /// Goal: `fragment rm` deletes only what was typed back in full at a
+    /// terminal's prompt, and a script says --yes or is not asked (Paul,
+    /// 2026-11-17). Valid: the name, its line end or spaces aside. Invalid:
+    /// nothing, a bare label, another case, another fragment's name.
+    #[test]
+    fn rm_deletes_only_its_name_typed_back() {
+        for typed in ["garden--k3x9\n", "garden--k3x9", "  garden--k3x9 \r\n"] {
+            assert!(rm_confirmed("garden--k3x9", typed), "{typed:?}");
+        }
+        for typed in ["", "\n", "y\n", "yes\n", "garden\n", "Garden--k3x9\n", "garden--k3x8\n", "garden--k3x9x\n"] {
+            assert!(!rm_confirmed("garden--k3x9", typed), "{typed:?}");
+        }
+        let parses = |args: &[&str]| Cli::try_parse_from(args.iter().copied()).is_ok();
+        assert!(parses(&["fragment", "rm", "garden--k3x9"]) && parses(&["fragment", "rm", "garden--k3x9", "--yes"]));
+        assert!(parses(&["fragment", "archive", "garden--k3x9"]) && parses(&["fragment", "unarchive", "garden"]));
+        assert!(!parses(&["fragment", "archive"]) && !parses(&["fragment", "unarchive", "a--k3x9", "b--k3x9"]), "one fragment each");
     }
 
     /// Goal: GUIDE.md's command reference is the CLI's, not a copy that

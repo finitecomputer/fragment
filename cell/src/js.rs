@@ -285,7 +285,8 @@ impl Facet {
         init.set_status(resp.status());
         init.set_headers(&headers);
         let copy = worker_sys::web_sys::Response::new_with_opt_readable_stream_and_init(resp.body().as_ref(), &init).map_err(|e| CellError::host(js_message(&e)))?;
-        Ok(worker::Response::from(copy))
+        // the app's answer is never the platform's refusal, whatever it sent
+        Ok(crate::error::foreign(worker::Response::from(copy))?)
     }
 
     /// Calls a platform method on the facet (a job's `__job`). An
@@ -368,20 +369,20 @@ fn jobs(env: &JsValue) -> CellResult<JsValue> {
     binding(env, "JOBS", "workflows")
 }
 
-/// Starts a job's Workflow instance; an instance that already exists is
-/// left as it is, so starting twice is harmless.
-pub async fn jobs_create(env: &JsValue, id: &str, params: &serde_json::Value) -> CellResult<()> {
-    let item = Object::new();
-    set(&item, "id", id);
-    set(&item, "params", to_js(params));
-    await_js(call(&jobs(env)?, "createBatch", &[Array::of1(&item).into()]), "createBatch").await?;
+/// Starts jobs' Workflow instances, `(id, params)` each, in one
+/// `createBatch` (at most 100); an instance that already exists is left
+/// as it is, so starting twice is harmless.
+pub async fn jobs_create_batch(env: &JsValue, items: &[(&str, &serde_json::Value)]) -> CellResult<()> {
+    let batch = Array::new();
+    for (id, params) in items {
+        let item = Object::new();
+        set(&item, "id", *id);
+        set(&item, "params", to_js(params));
+        batch.push(&item);
+    }
+    await_js(call(&jobs(env)?, "createBatch", &[batch.into()]), "createBatch").await?;
     Ok(())
 }
-
-/// The Workflows binding rejects `get(id)` for an instance it has no
-/// record of with an Error whose message ends so (`WORKFLOW_ERROR:
-/// instance does not exist`).
-const NO_INSTANCE: &str = "instance does not exist";
 
 /// A Workflow instance's `status()`: `{status, error?, output?}`, or
 /// `None` when the binding has no such instance.
@@ -389,7 +390,7 @@ pub async fn jobs_status(env: &JsValue, id: &str) -> Result<Option<serde_json::V
     let binding = jobs(env).map_err(|e| e.message)?;
     let instance = match settle(call(&binding, "get", &[id.into()]).map_err(|e| js_message(&e))?).await {
         Ok(instance) => instance,
-        Err(e) if js_message(&e).ends_with(NO_INSTANCE) => return Ok(None),
+        Err(e) if fragment_core::steps::no_such_instance(&js_message(&e)) => return Ok(None),
         Err(e) => return Err(js_message(&e)),
     };
     let status = settle(call(&instance, "status", &[]).map_err(|e| js_message(&e))?).await.map_err(|e| js_message(&e))?;
@@ -415,9 +416,14 @@ async fn await_js(v: Result<JsValue, JsValue>, what: &str) -> CellResult<JsValue
 /// store at `key`, each chunk hashed (`crypto.DigestStream`) before it is
 /// handed on: in series, so a sender faster than the store fills nothing
 /// (a `tee`'s branch would hold all the store had not read yet). A body of
-/// another length fails the store. Answers its SHA-256 hex.
-pub async fn blob_put(env: &Env, key: &str, body: ReadableStream, size: u64) -> CellResult<String> {
+/// another length fails the store, and so does one that is not the bytes
+/// `sha` names: R2 checks it as it stores them, so no step, however it
+/// ends, leaves other bytes under that name to be served (Codex's round on
+/// 6f714bbde). Answers its SHA-256 hex, which is not `sha` when R2 refused
+/// it for that.
+pub async fn blob_put(env: &Env, key: &str, body: ReadableStream, size: u64, sha: &str) -> CellResult<String> {
     use futures_util::TryStreamExt;
+    let expected = hex::decode(sha).map_err(|_| CellError::invalid(format!("{sha} is no SHA-256")))?;
     let digest = DigestStream::new(DigestStreamAlgorithm::Sha256);
     let writer = digest.raw().get_writer().map_err(|e| CellError::host(format!("hashing the blob: {}", js_message(&e))))?;
     let hashing = writer.clone();
@@ -428,9 +434,14 @@ pub async fn blob_put(env: &Env, key: &str, body: ReadableStream, size: u64) -> 
             Ok(chunk)
         }
     });
-    blobs(env)?.put(key, worker::FixedLengthStream::wrap(hashed, size)).execute().await.map_err(|e| CellError::host(format!("storing the blob: {e}")))?;
+    let put = blobs(env)?.put(key, worker::FixedLengthStream::wrap(hashed, size)).sha256(expected).execute().await;
     JsFuture::from(writer.close()).await.map_err(|e| CellError::host(format!("hashing the blob: {}", js_message(&e))))?;
-    Ok(hex::encode(digest.digest().await?.to_vec()))
+    let got = hex::encode(digest.digest().await?.to_vec());
+    match put {
+        Ok(_) => Ok(got),
+        Err(_) if got != sha => Ok(got),
+        Err(e) => Err(CellError::host(format!("storing the blob: {e}"))),
+    }
 }
 
 /// Reads a request's body to its end, keeping nothing, when nothing read
@@ -501,9 +512,69 @@ pub fn set_alarm(state: &JsValue, at_ms: i64) -> CellResult<()> {
     Ok(())
 }
 
+/// `storage.put(key, value, { allowUnconfirmed: true })`: a write the
+/// output gate does not hold the answer for, Cloudflare's own option for a
+/// write the answer need not wait on (a crash can lose it); celld honors it
+/// the same way. Settles once the write is in the object's storage.
+pub async fn storage_put_unconfirmed(state: &JsValue, key: &str, value: &JsValue) -> CellResult<()> {
+    let storage = get(state, "storage")?;
+    let options = Object::new();
+    Reflect::set(&options, &JsValue::from_str("allowUnconfirmed"), &JsValue::TRUE).map_err(|e| CellError::host(format!("put options: {}", js_message(&e))))?;
+    let put = call(&storage, "put", &[JsValue::from_str(key), value.clone(), options.into()]).map_err(|e| CellError::host(format!("put: {}", js_message(&e))))?;
+    settle(put).await.map(|_| ()).map_err(|e| CellError::host(format!("put: {}", js_message(&e))))
+}
+
 /// A blob's size, or `None` when absent.
 pub async fn blob_head(env: &Env, key: &str) -> CellResult<Option<u64>> {
     Ok(blobs(env)?.head(key).await?.map(|o| o.size()))
+}
+
+/// An object's size in `bucket` (a binding's name), or `None` when absent.
+pub async fn object_size(env: &Env, bucket: &str, key: &str) -> CellResult<Option<u64>> {
+    Ok(env.bucket(bucket)?.head(key).await?.map(|o| o.size()))
+}
+
+#[wasm_bindgen]
+extern "C" {
+    #[wasm_bindgen(js_name = TransformStream)]
+    type PassThrough;
+    #[wasm_bindgen(constructor, js_class = "TransformStream")]
+    fn new() -> PassThrough;
+    #[wasm_bindgen(js_name = ReadableStream)]
+    type Passed;
+    #[wasm_bindgen(method, js_name = pipeThrough)]
+    fn pipe_through(this: &Passed, through: &PassThrough) -> JsValue;
+}
+
+/// A body one object passes on to another (a `ReadableStream`), piped
+/// through a fresh `TransformStream` of its own. On Cloudflare, a Durable
+/// Object's answer's body passed as it is into a request to a third object
+/// arrives with one 4 KiB chunk moved ahead of the one to three before it,
+/// within its first 28 KiB, in 7 to 17% of such transfers: Cloudflare's
+/// reorder (FIN-775). A stream between them stops it (0 of 565). The
+/// SHA-256 each such body carries, checked where it lands, and its bounded
+/// re-asks stay as the net.
+pub fn passed_on(body: JsValue) -> JsValue {
+    body.unchecked_ref::<Passed>().pipe_through(&PassThrough::new())
+}
+
+/// The SHA-256 (hex) and CRC-32 of a stream's bytes, read to its end:
+/// each chunk summed here for its CRC-32 (a zip's own check of a file,
+/// which nothing native computes), then handed to `crypto.DigestStream`,
+/// in series, as `blob_put` hashes.
+pub async fn digest_and_crc(body: ReadableStream) -> CellResult<(String, u32)> {
+    use futures_util::StreamExt;
+    let digest = DigestStream::new(DigestStreamAlgorithm::Sha256);
+    let writer = digest.raw().get_writer().map_err(|e| CellError::host(format!("hashing the bytes: {}", js_message(&e))))?;
+    let mut crc = crc32fast::Hasher::new();
+    let mut chunks = worker::ByteStream::from(body);
+    while let Some(chunk) = chunks.next().await {
+        let chunk = chunk.map_err(|e| CellError::host(format!("reading the bytes: {e}")))?;
+        crc.update(&chunk);
+        JsFuture::from(writer.write_with_chunk(&js_sys::Uint8Array::from(chunk.as_slice()))).await.map_err(|e| CellError::host(format!("hashing the bytes: {}", js_message(&e))))?;
+    }
+    JsFuture::from(writer.close()).await.map_err(|e| CellError::host(format!("hashing the bytes: {}", js_message(&e))))?;
+    Ok((hex::encode(digest.digest().await?.to_vec()), crc.finalize()))
 }
 
 /// A blob's bytes as a stream: (body, whole size, the served range as
@@ -606,6 +677,35 @@ pub async fn blob_list(env: &Env, bucket: &str, prefix: &str) -> CellResult<(Vec
     Ok((listed.objects().iter().map(|o| o.key()).collect(), listed.truncated()))
 }
 
+/// The bytes `bucket` (a binding's name) holds under `prefix`, as R2 lists
+/// them, at most `pages` pages (1000 objects each) and none after
+/// `until_ms` (a page that has not answered by then is given up): none when
+/// that was not the whole of it. A computer's disk is counted so for its
+/// owner's ledger (computer.rs `Count`).
+pub async fn blob_bytes_under(env: &Env, bucket: &str, prefix: &str, pages: usize, until_ms: i64) -> CellResult<Option<u64>> {
+    assert!(prefix.ends_with('/') && pages > 0, "a prefix of its own, a bounded number of pages");
+    let bucket = env.bucket(bucket)?;
+    let (mut bytes, mut after) = (0u64, None::<String>);
+    for _ in 0..pages {
+        let mut listing = bucket.list().prefix(prefix);
+        if let Some(a) = after.take() {
+            listing = listing.start_after(a);
+        }
+        let left = u64::try_from(until_ms - now_ms()).unwrap_or(0);
+        let listed = match futures_util::future::select(Box::pin(listing.execute()), Box::pin(worker::Delay::from(std::time::Duration::from_millis(left)))).await {
+            futures_util::future::Either::Left((listed, _)) => listed?,
+            futures_util::future::Either::Right(_) => return Ok(None),
+        };
+        let objects = listed.objects();
+        bytes = objects.iter().map(|o| o.size()).fold(bytes, u64::saturating_add);
+        if !listed.truncated() {
+            return Ok(Some(bytes));
+        }
+        after = Some(objects.last().map(|o| o.key()).ok_or_else(|| CellError::host("R2 listed an empty page with more after it"))?);
+    }
+    Ok(None)
+}
+
 /// Deletes what `bucket` (a binding's name) holds under `prefix`, at most
 /// `pages` pages (R2's list, up to 1000 keys each) a call: how many it
 /// deleted, and whether any are left (the caller's to call again). A
@@ -627,6 +727,55 @@ pub async fn blob_delete_under(env: &Env, bucket: &str, prefix: &str, pages: usi
         }
     }
     Ok((deleted, true))
+}
+
+/// The synchronous key-value storage of the Durable Object whose state is
+/// `state` (`storage.kv`, a SQLite-backed object's): one transaction with
+/// its SQL, nothing awaited, so a read, a check and a write stay one turn.
+/// workers-rs 0.8.5 binds no `kv`, so it is called by name, as
+/// `transaction_sync` calls `transactionSync`. Its keys sit outside the
+/// object's tables and its schema's steps: a release that never wrote one
+/// never reads one, so what is kept here needs no step a rollback would
+/// refuse (the Vault's asks, docs/secrets.md "An agent asks").
+fn kv(state: &JsValue) -> CellResult<JsValue> {
+    get(&get(state, "storage")?, "kv")
+}
+
+/// `storage.kv.get(key)`: the string kept under `key`, or none.
+pub fn kv_get(state: &JsValue, key: &str) -> CellResult<Option<String>> {
+    let v = call(&kv(state)?, "get", &[JsValue::from_str(key)]).map_err(|e| CellError::host(format!("kv.get: {}", js_message(&e))))?;
+    if v.is_undefined() || v.is_null() {
+        return Ok(None);
+    }
+    v.as_string().map(Some).ok_or_else(|| CellError::host(format!("kv.get {key}: not a string")))
+}
+
+/// `storage.kv.put(key, value)`.
+pub fn kv_put(state: &JsValue, key: &str, value: &str) -> CellResult<()> {
+    call(&kv(state)?, "put", &[JsValue::from_str(key), JsValue::from_str(value)]).map(|_| ()).map_err(|e| CellError::host(format!("kv.put: {}", js_message(&e))))
+}
+
+/// `storage.kv.delete(key)`.
+pub fn kv_delete(state: &JsValue, key: &str) -> CellResult<()> {
+    call(&kv(state)?, "delete", &[JsValue::from_str(key)]).map(|_| ()).map_err(|e| CellError::host(format!("kv.delete: {}", js_message(&e))))
+}
+
+/// `storage.kv.list({ prefix })`: each key under `prefix` and its string,
+/// in key order.
+pub fn kv_list(state: &JsValue, prefix: &str) -> CellResult<Vec<(String, String)>> {
+    let options = Object::new();
+    set(&options, "prefix", prefix);
+    let listed = call(&kv(state)?, "list", &[options.into()]).map_err(|e| CellError::host(format!("kv.list: {}", js_message(&e))))?;
+    let each = js_sys::try_iter(&listed).map_err(|e| CellError::host(format!("kv.list: {}", js_message(&e))))?.ok_or_else(|| CellError::host("kv.list: not iterable"))?;
+    let mut out = vec![];
+    for entry in each {
+        let pair: Array = entry.map_err(|e| CellError::host(format!("kv.list: {}", js_message(&e))))?.dyn_into().map_err(|_| CellError::host("kv.list: an entry is no pair"))?;
+        let (Some(key), Some(value)) = (pair.get(0).as_string(), pair.get(1).as_string()) else {
+            return Err(CellError::host(format!("kv.list {prefix}: an entry not of strings")));
+        };
+        out.push((key, value));
+    }
+    Ok(out)
 }
 
 /// Runs `f` as one `storage.transactionSync` of the Durable Object whose

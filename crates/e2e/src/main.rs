@@ -78,6 +78,10 @@ enum Shape {
     /// fallback Tinfoil's DeepSeek V4.1 Flash on a key of its own, priced by
     /// its slot, reading images (each the model fake's OpenAI-compatible face).
     PrivateTier,
+    /// As `PrivateTier`, its transcriptions on Workers AI's Whisper, which
+    /// is not private (`private_tier_open_ears_models`): a deployment whose
+    /// config names no private transcription slot, whose memos are refused.
+    PrivateTierOpenEars,
     /// As `Plain`, with no Stripe (no `stripe` in its config): billing
     /// off, as finite.chat launched, every seat an operator's comp.
     SellsNothing,
@@ -95,6 +99,10 @@ enum Shape {
     /// client and key bound as `WORKOS_CLIENT` and `WORKOS_KEY`, and no
     /// Pipes connection in its catalog (Pipes stay absent on self-host).
     Door,
+    /// As `Plain`, each new computer of its stub on a disk
+    /// (`FRAGMENT_COMPUTER_DISKS`; docs/computers.md, "A disk"): the disk
+    /// lane's, on a runtime that gives a container FUSE (krun's).
+    Disks,
 }
 
 /// The identity door's client, as a node shaped `Shape::Door` is bound to it.
@@ -111,13 +119,44 @@ pub const RECOMMENDED_LABEL: &str = "Recommended";
 pub const STANDARD_LABEL: &str = "Standard";
 
 /// `FRAGMENT_MODELS` on a plain node: every slot on Workers AI as unnamed
-/// (`fragment_core::models::Models::defaults`), each tier labelled, so its
-/// Settings offers two routes (Paul, 2026-10-24).
+/// (`fragment_core::models::Models::defaults`), each route labelled, so its
+/// Settings offers two routes (Paul, 2026-10-24), and its transcriptions on
+/// Workers AI's Whisper (`whisper_slot`), as preview's are. Named as configs
+/// named them before routes were a list, and read as a deploy reads one
+/// (`fragment_core::models::legacy`), so the e2e runs today's configs.
 pub fn plain_models() -> Value {
-    json!({
+    listed(json!({
         "cheap": { "provider": "workers_ai", "model": fragment_core::models::CHEAP_MODEL, "label": RECOMMENDED_LABEL },
-        "medium": { "provider": "workers_ai", "model": fragment_core::models::MEDIUM_MODEL, "label": STANDARD_LABEL }
-    })
+        "medium": { "provider": "workers_ai", "model": fragment_core::models::MEDIUM_MODEL, "label": STANDARD_LABEL },
+        "transcription": whisper_slot()
+    }))
+}
+
+/// A transcription slot on Workers AI's Whisper large v3 turbo at its 46.63
+/// neurons a minute (its pricing page, read 2026-10-07), as preview's
+/// config names it: the fake answers it as its catalog says.
+pub fn whisper_slot() -> Value {
+    json!({ "provider": "workers_ai", "model": fragment_fakes::workers_ai::TRANSCRIBE_MODEL, "price": { "neurons_a_minute": WHISPER_NEURONS_A_MINUTE } })
+}
+
+/// `whisper_slot`'s price, neurons a minute of audio.
+pub const WHISPER_NEURONS_A_MINUTE: f64 = 46.63;
+
+/// The transcription slot's key on a node shaped as the private tier
+/// (`Shape::PrivateTier`): a test value, which the model fake asks for of
+/// its transcription model alone.
+pub const TRANSCRIPTION_KEY: &str = "tk_transcribe_e2e";
+
+/// The price of the private tier's transcription slot, dollars a minute of
+/// audio (OpenAI's whisper-1 list, 2026-11-24) and a request: test values,
+/// each part of a slot's price.
+pub const TRANSCRIPTION_AUDIO_MINUTE: f64 = 0.006;
+pub const TRANSCRIPTION_REQUEST: f64 = 0.001;
+
+/// A config's `models` of the shape before routes were a list, as the cell
+/// reads it (xtask's deploy reads it so: `fragment_core::models::legacy`).
+fn listed(old: Value) -> Value {
+    fragment_core::models::legacy(&old).expect("the e2e's models are a deployment's")
 }
 
 /// `plain_models`, its embeddings slot the default model pinned at a
@@ -155,7 +194,11 @@ pub const TINFOIL_KEY: &str = "tk_e2e0c0ffee";
 /// `DEEP_MAX_TOKENS` a call: Private's Tinfoil's DeepSeek V4.1 Flash
 /// (`private_deep`), falling back to Private's Fast; Standard's
 /// OpenRouter's (`standard_deep`, at its own ceiling,
-/// `openrouter_deep_routing`), falling back to Cloudflare.
+/// `openrouter_deep_routing`), falling back to Cloudflare. Its
+/// transcriptions on an OpenAI-compatible API marked private, as Tinfoil's
+/// Whisper is on preview (the fake's face), on a key of their own
+/// (`TRANSCRIPTION_KEY`), at `TRANSCRIPTION_AUDIO_MINUTE` and
+/// `TRANSCRIPTION_REQUEST`.
 pub fn private_tier_models(fake: &str) -> Value {
     let mut private = json!({ "provider": "openai", "base_url": format!("{fake}/v1"), "model": fragment_core::models::FINITE_PRIVATE_FLASH, "private": true });
     let tinfoil = json!({ "provider": "openai", "base_url": format!("{fake}/v1"), "model": fragment_fakes::workers_ai::TINFOIL_FLASH, "price": tinfoil_price(), "images": true, "private": true });
@@ -166,7 +209,18 @@ pub fn private_tier_models(fake: &str) -> Value {
     let mut private_deep = tinfoil.clone();
     private_deep.as_object_mut().unwrap().extend([("reasoning".into(), json!("max")), ("max_tokens".into(), json!(DEEP_MAX_TOKENS)), ("fallback".into(), json!("cheap"))]);
     private.as_object_mut().unwrap().extend([("label".into(), json!("Private (recommended)")), ("reasoning".into(), json!("high")), ("deep".into(), json!("private_deep")), ("fallback".into(), json!("private_deep"))]);
-    json!({ "cheap": private, "medium": standard, "fallback": tinfoil, "vision": vision, "cloudflare": cloudflare, "private_deep": private_deep, "standard_deep": standard_deep })
+    // its transcriptions on a private Whisper server, the fake's
+    // OpenAI-compatible face, at the price its slot names
+    let transcription = json!({ "provider": "openai", "base_url": format!("{fake}/v1"), "model": fragment_fakes::workers_ai::OPENAI_TRANSCRIBE_MODEL, "price": { "audio_minute": TRANSCRIPTION_AUDIO_MINUTE, "request": TRANSCRIPTION_REQUEST }, "private": true });
+    listed(json!({ "cheap": private, "medium": standard, "fallback": tinfoil, "vision": vision, "cloudflare": cloudflare, "private_deep": private_deep, "standard_deep": standard_deep, "transcription": transcription }))
+}
+
+/// `private_tier_models`, its transcriptions on Workers AI's Whisper
+/// (`whisper_slot`), which is not private (`Shape::PrivateTierOpenEars`).
+pub fn private_tier_open_ears_models(fake: &str) -> Value {
+    let mut models = private_tier_models(fake);
+    models["transcription"] = whisper_slot();
+    models
 }
 
 /// The most one call of a Deep slot writes on a node shaped as the private
@@ -193,8 +247,6 @@ pub fn openrouter_deep_routing() -> Value {
 const ORG: &str = "fragment-e2e";
 /// The poll backstop runs this often here (5 minutes in production).
 pub const POLL_S: u32 = 2;
-/// Blobs no branch names are kept this long here (7 days in production).
-pub const BLOB_GRACE_S: u32 = 4;
 /// The fleet's bound on one file a person sends (`upload_max_bytes`):
 /// below a zone's, so a test makes a file past it cheaply, and named, so
 /// the routes and the clients' checks are seen to read the deployment's
@@ -220,6 +272,10 @@ pub const DEFAULT_PLAN: &str = "seat";
 /// (`computers.unsaved_max_ms`; thirty minutes in production): short, so
 /// the computers lane sees the bound run out and its owner told of it.
 pub const UNSAVED_MAX_MS: u64 = 45_000;
+/// The disks lane's node's (`Shape::Disks`): long enough that a stop whose
+/// final flush its storage holds up is kept past its exit wait, within the
+/// bound (the lane's outage at a stop, FIN-783), as on a real deployment.
+pub const DISKS_UNSAVED_MAX_MS: u64 = 600_000;
 /// The WorkOS fake's environment.
 const WORKOS_CLIENT: &str = "client_fragment_e2e";
 const WORKOS_KEY: &str = "sk_test_fragment_e2e";
@@ -312,7 +368,9 @@ pub const SWAP_ROUTER_ENV: &str = "OPENROUTER_API_KEY";
 pub fn swap_providers(router_oauth: Option<Value>) -> Result<Value> {
     let text = std::fs::read_to_string(devstack::repo_root().join("deploy/e2e.jsonc"))?;
     let config: Value = serde_json::from_str(&devstack::strip_comments(&text))?;
-    let mut rows = config["providers"].as_array().cloned().context("deploy/e2e.jsonc names its providers")?;
+    let named = config["providers"].as_array().context("deploy/e2e.jsonc names its providers")?;
+    // a connection named by its row is that row (devstack::rows), as a deploy reads it
+    let mut rows = devstack::rows::resolved(named, &devstack::repo_root())?;
     for r in &mut rows {
         r.as_object_mut().context("a provider is an object")?.remove("key");
         if let (Some(o), true) = (&router_oauth, r["name"] == SWAP_ROUTER) {
@@ -388,11 +446,13 @@ pub enum Mark {
     Head(Option<String>),
 }
 
-/// One section as a dry run plans it: what it needs, and why it would be
-/// skipped (`None`: it would run).
+/// One section as a dry run plans it: what it needs, what it uses where
+/// the run has it (`Suite::section_using`), and why it would be skipped
+/// (`None`: it would run).
 pub struct Planned {
     pub section: String,
     pub needs: Vec<Need>,
+    pub uses: Vec<Need>,
     pub skip: Option<String>,
 }
 
@@ -436,6 +496,8 @@ pub struct Suite {
     skipped: Vec<String>,
     /// The sections that ran, in order: the last is the one running.
     ran: Vec<String>,
+    /// What the section running said it needs and uses (`section_using`).
+    declared: Vec<Need>,
     /// A lane stopped early: the next section to run gets the node back as
     /// the lanes expect it first.
     recovery_due: bool,
@@ -504,6 +566,10 @@ pub struct Suite {
     pub scratch: PathBuf,
     /// The node's own copy of the cell project (never `cell/`, where `xtask dev` runs).
     project: PathBuf,
+    /// On celld, the run's directory in RAM (devstack::shm), where `project`
+    /// is staged, so where `celld dev` keeps its state, and where OpenBao
+    /// keeps its: removed as the run ends, however it ends.
+    ram: Option<devstack::shm::RunDir>,
     /// The identity door a node shaped `Shape::Door` signs people in
     /// through (`start_through_door`).
     door_url: Option<String>,
@@ -515,6 +581,11 @@ pub struct Suite {
     /// Whether the containers the run's nodes left are removed
     /// (`remove_containers`): at its end, or as it drops.
     containers_removed: bool,
+    /// Whether the run's local node runs computers and SimpleX doors (their
+    /// container classes, and their images built as it boots): when a
+    /// section it runs uses them (`node_classes`).
+    node_computers: bool,
+    node_doors: bool,
 }
 
 impl Drop for Suite {
@@ -524,7 +595,13 @@ impl Drop for Suite {
     fn drop(&mut self) {
         drop(self.node.take());
         if let Err(e) = self.remove_containers() {
-            println!("      could not remove this run's containers: {e:#}");
+            println!("      could not remove this run's containers or images: {e:#}");
+        }
+        // its state in RAM goes with it (the field's drop), OpenBao's logs
+        // kept in the scratch first, once OpenBao is stopped
+        if let Some(ram) = &self.ram {
+            drop(self.openbao.take());
+            keep_openbao_logs(ram.path(), &self.scratch);
         }
     }
 }
@@ -549,6 +626,12 @@ impl Suite {
     }
 
     /// Whether the cell's secrets are OpenBao's: celld's node reads them there.
+    /// Whether this run's rung offers `need` (`needs::unmet`), for a
+    /// section that runs a part of itself only where it is offered.
+    pub fn meets(&self, need: Need) -> bool {
+        needs::unmet(&[need], self.rung).is_none()
+    }
+
     pub fn has_openbao(&self) -> bool {
         self.openbao.is_some()
     }
@@ -580,10 +663,43 @@ impl Suite {
         self.celld.is_some()
     }
 
+    /// Whether the run names a real SimpleX link (`simplex-link`): its
+    /// doors then reach the internet (`Fleet::door_internet`).
+    fn links_simplex(&self) -> bool {
+        self.only.as_ref().is_some_and(|only| only.iter().any(|o| o == lanes::simplex_setup::LINK))
+    }
+
+    /// Whether the stack runs SimpleX doors: a deployment whose config names
+    /// them; a local one whose node runs them (`node_doors`: a run of the
+    /// door's lane, which runs by name alone).
+    pub fn runs_doors(&self) -> bool {
+        needs::missing(Need::Doors, self.rung).is_none() && (self.preview.is_some() || self.node_doors)
+    }
+
     /// Whether the local node runs computers: wrangler's always, celld's on
     /// the krun engine alone (docs/self-host.md, seam 2).
+    /// The section asking has said it uses them, or its lone run's node
+    /// would have none (`node_classes`).
     pub fn runs_computers(&self) -> bool {
+        self.declares_computers("runs_computers");
+        self.runtime_runs_computers()
+    }
+
+    /// `runs_computers`, for the node's own boot, which is no section's.
+    fn runtime_runs_computers(&self) -> bool {
         self.celld.as_ref().is_none_or(|c| c.engine.computers())
+    }
+
+    /// The section running said it uses computers (in what it needs, or in
+    /// what it uses where the run has them): `asked` is how it asks for
+    /// one now. One that had not is planned as using none, so run alone
+    /// its node has none, while a whole run's node would let it pass.
+    fn declares_computers(&self, asked: &str) {
+        let section = self.ran.last().map(String::as_str).unwrap_or_default();
+        assert!(
+            uses_computers(&self.declared),
+            "{section} asks for a computer ({asked}) and never said it uses one: name Need::Computers in what it needs, or in what it uses (Suite::section_using)"
+        );
     }
 
     /// Whether the node runs its Worker and every object in one isolate
@@ -632,6 +748,14 @@ impl Suite {
         self.preview.is_none()
     }
 
+    /// Whether `--only` names `name`, a part of a section that runs by name
+    /// alone, the section named beside it: counted as asked, so naming it
+    /// is no unknown name.
+    pub fn names(&mut self, name: &str) -> bool {
+        self.asked.push(name.to_string());
+        self.only.as_ref().is_some_and(|only| only.iter().any(|o| o == name))
+    }
+
     /// A heavy section runs only when `--only` names it (the real-Hermes
     /// lane builds a 3.8 GB image); otherwise it is a skip that says how.
     pub fn section_by_name(&mut self, name: &str, needs: &[Need], why: &str) -> bool {
@@ -647,7 +771,7 @@ impl Suite {
                 (None, None) => format!("{why}: run it by name, cargo xtask e2e --only {name}"),
             };
             match &mut self.plan {
-                Some(plan) => plan.push(Planned { section: name.into(), needs: needs.to_vec(), skip: Some(why) }),
+                Some(plan) => plan.push(Planned { section: name.into(), needs: needs.to_vec(), uses: vec![], skip: Some(why) }),
                 None => self.skip(&format!("the {name} section"), &why),
             }
         }
@@ -663,6 +787,10 @@ impl Suite {
     /// Whether the section `name`, needing `needs`, runs in this suite:
     /// selected, on a rung that has what it needs, and not a dry run.
     pub fn runs(&self, name: &str, needs: &[Need]) -> bool {
+        // the section running, asking whether it has a computer to check
+        if self.plan.is_none() && self.ran.last().is_some_and(|running| running == name) && uses_computers(needs) {
+            self.declares_computers("Suite::runs");
+        }
         self.selected(name) && self.plan.is_none() && needs::unmet(needs, self.rung).is_none()
     }
 
@@ -670,6 +798,13 @@ impl Suite {
     /// It needs `needs`: on a rung without one of them it is a skip that
     /// says which, and a dry run plans it instead.
     pub fn section(&mut self, name: &str, needs: &[Need]) -> bool {
+        self.section_using(name, needs, &[])
+    }
+
+    /// `section`, for one that also uses `uses` where the run has them
+    /// (its checks of them ask `runs`): a local run plans its node with
+    /// them (`node_classes`), so the section finds them there.
+    pub fn section_using(&mut self, name: &str, needs: &[Need], uses: &[Need]) -> bool {
         self.asked.push(name.to_string());
         if !self.selected(name) {
             return false;
@@ -677,7 +812,7 @@ impl Suite {
         let unmet = needs::unmet(needs, self.rung);
         if let Some(plan) = &mut self.plan {
             let skip = unmet.map(|(need, why)| format!("{why} ({})", need.name()));
-            plan.push(Planned { section: name.into(), needs: needs.to_vec(), skip });
+            plan.push(Planned { section: name.into(), needs: needs.to_vec(), uses: uses.to_vec(), skip });
             return false;
         }
         if let Some((need, why)) = unmet {
@@ -686,6 +821,8 @@ impl Suite {
         }
         println!("\n# {name}");
         self.ran.push(name.to_string());
+        self.declared = needs.iter().chain(uses).copied().collect();
+        self.shared.section_starts(name, uses_computers(&self.declared));
         // a section that stopped early leaves Stripe's events as it held
         // them: each starts with them going out (billing-page's early stop
         // once held trials' webhooks back, failing its checks besides)
@@ -766,6 +903,11 @@ impl Suite {
             // a dry run's: it sends nothing
             (Some(preview), _) if self.plan.is_some() => Api::planned(preview, &self.shared),
             (Some(preview), _) => Api::hosted(preview, &self.shared),
+            // a local run's plan (`hosted::plan_local`): it sends nothing
+            (None, rehearsal) if self.plan.is_some() => {
+                let api = Api::planned_local(self.port, SUFFIX, &self.shared);
+                if rehearsal { api.branch(REHEARSAL_BRANCH) } else { api }
+            }
             // a rehearsal's node is shaped as a branch deployment
             (None, true) => Api::new(self.port, SUFFIX, &self.shared).branch(REHEARSAL_BRANCH),
             (None, false) => Api::new(self.port, SUFFIX, &self.shared),
@@ -808,6 +950,15 @@ impl Suite {
         started
     }
 
+    /// Starts the node shaped as the private tier, its transcriptions on a
+    /// slot that is not private (`Shape::PrivateTierOpenEars`).
+    pub fn start_as_private_tier_open_ears(&mut self) -> Result<Api> {
+        self.shape = Shape::PrivateTierOpenEars;
+        let started = self.start(false);
+        self.shape = Shape::Plain;
+        started
+    }
+
     /// Starts the node with no Stripe (`Shape::SellsNothing`): billing off.
     pub fn start_selling_nothing(&mut self) -> Result<Api> {
         self.shape = Shape::SellsNothing;
@@ -835,6 +986,15 @@ impl Suite {
     pub fn start_through_door(&mut self, door_url: &str) -> Result<Api> {
         self.door_url = Some(door_url.to_string());
         self.shape = Shape::Door;
+        let started = self.start(false);
+        self.shape = Shape::Plain;
+        started
+    }
+
+    /// Starts the node with its stub's new computers on disks
+    /// (`Shape::Disks`).
+    pub fn start_on_disks(&mut self) -> Result<Api> {
+        self.shape = Shape::Disks;
         let started = self.start(false);
         self.shape = Shape::Plain;
         started
@@ -880,7 +1040,6 @@ impl Suite {
             poll_interval_s: POLL_S,
             egress_local: true,
             job_retry_delay_s: 1,
-            blob_grace_s: Some(BLOB_GRACE_S),
             upload_max_bytes: Some(UPLOAD_MAX_BYTES),
             // the lower rung: the model route's calls go to the Workers AI fake,
             // and, shaped as the private tier, its tiers to the fake's
@@ -889,13 +1048,15 @@ impl Suite {
             ai_gateway: None,
             models: match self.shape {
                 Shape::PrivateTier => Some(private_tier_models(&self.ai.node().url).to_string()),
-                Shape::Plain | Shape::TwoSites | Shape::SellsNothing | Shape::OneKeyMore | Shape::Door => Some(plain_models().to_string()),
+                Shape::PrivateTierOpenEars => Some(private_tier_open_ears_models(&self.ai.node().url).to_string()),
+                Shape::Plain | Shape::TwoSites | Shape::SellsNothing | Shape::OneKeyMore | Shape::Door | Shape::Disks => Some(plain_models().to_string()),
                 Shape::EmbeddingsRepinned => Some(repinned_models().to_string()),
             },
             model_keys: {
                 let key = |slot: &str, name: &str, value: &str| devstack::ModelKey { slot: slot.into(), name: name.into(), value: value.into() };
+                let ears = matches!(self.shape, Shape::PrivateTier);
                 match self.shape {
-                    Shape::PrivateTier => vec![
+                    Shape::PrivateTier | Shape::PrivateTierOpenEars => vec![
                         key("cheap", "fragment-finite-private-key", FINITE_PRIVATE_KEY),
                         // OpenRouter's, the key the model fake lets in for every model but Tinfoil's
                         key("medium", "fragment-openrouter-key", FINITE_PRIVATE_KEY),
@@ -903,7 +1064,11 @@ impl Suite {
                         key("vision", "fragment-finite-private-key", FINITE_PRIVATE_KEY),
                         key("private_deep", "fragment-tinfoil-api-key", TINFOIL_KEY),
                         key("standard_deep", "fragment-openrouter-key", FINITE_PRIVATE_KEY),
-                    ],
+                        key("transcription", "fragment-transcription-key", TRANSCRIPTION_KEY),
+                    ]
+                    .into_iter()
+                    .filter(|k| ears || k.slot != "transcription")
+                    .collect(),
                     _ => vec![],
                 }
             },
@@ -934,7 +1099,7 @@ impl Suite {
             }),
             platform_url: match self.shape {
                 Shape::TwoSites => format!("http://{SUFFIX}:{}", self.port),
-                Shape::Plain | Shape::PrivateTier | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door => format!("http://127.0.0.1:{}", self.port),
+                Shape::Plain | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks => format!("http://127.0.0.1:{}", self.port),
             },
             operators: Some(
                 std::iter::once(&self.operator).chain(self.wiper.as_ref()).map(|k| fragment_core::npub::encode(k.pubkey_hex())).collect::<Vec<_>>().join(","),
@@ -950,18 +1115,25 @@ impl Suite {
             // on celld, computers only on the krun engine: they need the
             // runtime's egress intercepts and snapshots (docs/self-host.md,
             // seam 2)
-            computer_image: self.runs_computers().then(|| "stub".into()),
+            computer_image: (self.runtime_runs_computers() && self.node_computers).then(|| "stub".into()),
             images: vec![],
             computer_snapshots: false,
-            // a run must not depend on public DNS (devstack::Fleet)
+            // each container class, and its images built at every boot, only
+            // for a run whose sections use it (`node_classes`)
+            computers: self.node_computers,
+            doors: self.node_doors,
+            // a run must not depend on public DNS (devstack::Fleet), but
+            // for a door that links to SimpleX's servers for real
             computer_internet: false,
-            computer_unsaved_max_ms: Some(UNSAVED_MAX_MS),
+            door_internet: self.links_simplex(),
+            computer_unsaved_max_ms: Some(if self.shape == Shape::Disks { DISKS_UNSAVED_MAX_MS } else { UNSAVED_MAX_MS }),
+            computer_disks: (self.shape == Shape::Disks).then(|| "stub".into()),
             providers: Some({
                 let mut rows = swap_providers(Some(self.openrouter.node().oauth()))?;
                 // the identity door has no Pipes: a self-hosted box's catalog
                 // has no connection
                 if self.shape != Shape::Door {
-                    rows.as_array_mut().expect("catalog").push(json!({ "name": "e2e-oauth", "kind": "connection", "hosts": ["oauth.test"], "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": ["E2E_OAUTH_TOKEN"], "connection_oauth": self.workos.node().connection_oauth() }));
+                    rows.as_array_mut().expect("catalog").push(json!({ "name": "e2e-oauth", "kind": "connection", "hosts": ["oauth.test"], "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": ["E2E_OAUTH_TOKEN"], "connection_oauth": self.workos.node().installing_connection_oauth() }));
                     rows.as_array_mut().expect("catalog").push(json!({ "name": SEVERAL, "kind": "connection", "hosts": [SEVERAL_HOST], "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": [SEVERAL_ENV], "connection_oauth": self.workos.node().one_access_connection_oauth(), "accounts_max": SEVERAL_MAX }));
                     rows.as_array_mut().expect("catalog").push(json!({ "name": ORG_CONNECTION, "kind": "connection", "hosts": [ORG_CONNECTION_HOST], "account_host": { "metadata": "instance_url", "under": fragment_fakes::workos::ACCOUNT_HOSTS_UNDER }, "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": [ORG_CONNECTION_ENV], "connection_oauth": self.workos.node().connection_oauth() }));
                     rows.as_array_mut().expect("catalog").push(json!({ "name": BASIC_CONNECTION, "kind": "connection", "hosts": [BASIC_CONNECTION_HOST], "placements": [{ "header": "authorization", "format": "Bearer {}" }], "env": [BASIC_CONNECTION_ENV], "client_auth": "basic", "connection_oauth": self.workos.node().basic_connection_oauth() }));
@@ -1010,7 +1182,7 @@ impl Suite {
     fn suffix(&self) -> &'static str {
         match self.shape {
             Shape::TwoSites => BOATS,
-            Shape::Plain | Shape::PrivateTier | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door => SUFFIX,
+            Shape::Plain | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks => SUFFIX,
         }
     }
 
@@ -1030,6 +1202,13 @@ impl Suite {
     pub fn drop_public_dns(&self) -> Result<Vec<String>> {
         anyhow::ensure!(!self.hosted_rules, "the hosted lane reaches no container: a section that does declares Need::Node");
         devstack::containers::drop_public_dns(&self.project)
+    }
+
+    /// What the guest of `computer` wrote since its container started
+    /// (devstack::containers::guest_log): None while it is asleep.
+    pub fn guest_log(&self, computer: &str) -> Result<Option<String>> {
+        anyhow::ensure!(!self.hosted_rules && !self.on_celld(), "only a local run's computers are Docker's to read: a section that does declares Need::LocalDocker");
+        devstack::containers::guest_log(&self.project, computer)
     }
 
     /// The queries to public DNS `sidecars` dropped since `drop_public_dns`.
@@ -1064,23 +1243,22 @@ impl Suite {
         Ok(())
     }
 
-    /// Removes the containers the run's nodes left (devstack::containers),
-    /// once, its node stopped: none on a hosted run, which starts no node.
-    fn remove_containers(&mut self) -> Result<Option<devstack::containers::Removed>> {
+    /// Removes the containers the run's nodes left, then the images they
+    /// built (devstack::containers), once, its node stopped: none on a
+    /// hosted run, which starts no node. Answers how many of each went.
+    fn remove_containers(&mut self) -> Result<Option<(u32, u32)>> {
         if self.tools.is_none() || self.containers_removed {
+            return Ok(None);
+        }
+        // a wrangler node that ran no container class left none and built
+        // no image: its run asks Docker nothing, on a machine that may
+        // have none running (`node_classes`)
+        if self.celld.is_none() && !self.node_computers && !self.node_doors {
             return Ok(None);
         }
         assert!(self.node.is_none(), "the run's node is stopped before its containers go");
         self.containers_removed = true;
-        // on celld's krun engine, the VMs a node killed outright left (a
-        // node's own stop reaps them)
-        let krun = match &self.celld {
-            Some(c) => c.engine.remove(&self.project)?,
-            None => 0,
-        };
-        let mut removed = devstack::containers::remove(&self.project)?;
-        removed.containers += krun;
-        Ok(Some(removed))
+        Ok(Some(remove_leftovers(&self.project, self.celld.as_ref().map(|c| &c.engine))?))
     }
 
     /// Records who owns a fragment made some other way than `create` (the
@@ -1403,6 +1581,19 @@ impl Suite {
         c
     }
 
+    /// `cli` as an agent's computer whose disk has `room` bytes runs it:
+    /// its HOME and its temporary folder in `home`, and no file it writes
+    /// may grow past `room` (the kernel's `RLIMIT_FSIZE`, the write
+    /// refused: `with_room`).
+    pub fn cli_in_room(&self, api: &Api, home: &Path, room: u64, args: &[&str]) -> Output {
+        let mut c = self.cli_command(api, home, args);
+        let tmp = home.join("tmp");
+        std::fs::create_dir_all(&tmp).expect("a computer's temporary folder");
+        c.env("TMPDIR", &tmp);
+        with_room(&mut c, room);
+        c.output().expect("run the fragment CLI")
+    }
+
     fn cli_command(&self, api: &Api, home: &Path, args: &[&str]) -> Command {
         let mut c = self.bare_cli();
         c.args(args).env("HOME", home).env("FRAGMENT_HOST", &api.base).env_remove("FRAGMENT_OUTPUT");
@@ -1452,14 +1643,53 @@ impl Suite {
     }
 }
 
+/// `c` runs as on a disk of `room` bytes: no file it writes grows past
+/// them (`RLIMIT_FSIZE`), a write past them refused (`EFBIG`, `SIGXFSZ`
+/// ignored), as a full disk refuses one.
+pub fn with_room(c: &mut Command, room: u64) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: between fork and exec, two async-signal-safe calls, no allocation
+    unsafe {
+        c.pre_exec(move || {
+            let limit = libc::rlimit { rlim_cur: room as libc::rlim_t, rlim_max: room as libc::rlim_t };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 || libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 /// The `data` of a `--json` CLI answer (`args`, its command, for errors).
-fn cli_data(args: &[&str], out: &Output) -> Result<Value> {
+pub fn cli_data(args: &[&str], out: &Output) -> Result<Value> {
     let v: Value = serde_json::from_slice(&out.stdout)
         .with_context(|| format!("fragment {args:?}: {}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))?;
     if v["ok"] != true {
         bail!("fragment {args:?}: {v}");
     }
     Ok(v["data"].clone())
+}
+
+/// The lines a node's Workers logged as JSON, read from its log
+/// (`Suite::node_log`), each past what the node puts before it: the
+/// `[<worker>] ` of a node of several Workers (the cell and the admin, in
+/// one `wrangler dev`), or celld's own log line (`<time>  INFO
+/// cell_console: `, then `ERROR ` or `WARN ` for a `console.error` or a
+/// `console.warn`); any other line passed over.
+pub fn logged_json(log: &str) -> Vec<Value> {
+    fn celld(l: &str) -> Option<&str> {
+        let (head, line) = l.split_once(" cell_console: ")?;
+        head.ends_with(" INFO").then(|| line.strip_prefix("ERROR ").or_else(|| line.strip_prefix("WARN ")).unwrap_or(line))
+    }
+    let worker = |name: &str| !name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    log.lines()
+        .map(str::trim)
+        .map(|l| match l.strip_prefix('[').and_then(|r| r.split_once("] ")) {
+            Some((name, line)) if worker(name) => line,
+            _ => celld(l).unwrap_or(l),
+        })
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .collect()
 }
 
 /// Whom `Suite::login` signs in as for a CLI key (its npub): the same
@@ -1490,6 +1720,16 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args = hosted::parse(&args)?;
     match args.hosted {
+        // a wrangler node's (xtask builds no image for a run on celld)
+        None if args.containers => {
+            let (computers, doors) = node_classes(&hosted::plan_local(args.only, args.except, args.shard, local_rung(None, args.rehearse)));
+            for (runs, class) in [(computers, devstack::COMPUTER_CLASS), (doors, devstack::DOOR_CLASS)] {
+                if runs {
+                    println!("{class}");
+                }
+            }
+            Ok(())
+        }
         None => local(args.only, args.except, LocalRun { rehearse: args.rehearse, shard: args.shard }),
         Some(hosted) => hosted::run(args.only, args.except, hosted),
     }
@@ -1577,7 +1817,6 @@ fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun) -> 
             (None, Some(store), Some(m))
         }
     };
-    let project = devstack::stage_project(&scratch.join("cell"))?;
     // the runtime: wrangler dev's workerd, or celld (docs/self-host.md, seam 1)
     let celld = match std::env::var("FRAGMENT_E2E_RUNTIME").as_deref() {
         Err(_) | Ok("wrangler") => None,
@@ -1585,20 +1824,52 @@ fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun) -> 
         Ok("celld") => Some(devstack::celld::CelldTools::locate()?),
         Ok(other) => bail!("FRAGMENT_E2E_RUNTIME is wrangler or celld, not {other}"),
     };
+    // On celld, the project is staged in RAM, and with it the node's state
+    // (devstack::shm): on the home disk, another job's writes stalled every
+    // SQLite call of the node until it fenced itself (FIN-728). The run's
+    // logs stay in its scratch, on disk.
+    let ram = match &celld {
+        Some(_) => Some(devstack::shm::RunDir::claim(&devstack::shm::root(), &run, devstack::shm::ROOM_BYTES, RAM_RUNS)?),
+        None => None,
+    };
+    if let Some(ram) = &ram {
+        // where this run's scratch is, should a later run sweep this one's
+        // RAM (`keep_gone_runs_logs`)
+        std::fs::write(ram.path().join(SCRATCH_NOTE), scratch.display().to_string()).with_context(|| format!("note the scratch in {}", ram.path().display()))?;
+        // celld bundles the project's bare imports (`@cloudflare/sandbox`)
+        // from the repo's node_modules, which esbuild looks for above the
+        // project: staged outside the repo, the run's directory links it
+        // (a link its removal takes, never what it links to)
+        let modules = root.join("node_modules");
+        std::os::unix::fs::symlink(&modules, ram.path().join("node_modules")).with_context(|| format!("link {} into {}", modules.display(), ram.path().display()))?;
+    }
+    let state = ram.as_ref().map_or(scratch.as_path(), |r| r.path()).to_path_buf();
+    let cell = state.join("cell");
     // Ctrl-C (or SIGTERM, SIGHUP) mid-run: the node runs in a process group
     // of its own, which the terminal's signal does not reach, so the run
     // kills it and all else it started (the Chromes: `on_termination`),
     // then removes the containers it left (on celld's krun engine, its VMs)
-    let leftovers = project.clone();
+    // and its state in RAM, keeping OpenBao's logs in its scratch. Installed
+    // before the project is staged, which can wait on a build.
+    let leftovers = cell.clone();
     let engine = celld.as_ref().map(|c| c.engine.clone());
+    let in_ram = ram.as_ref().map(devstack::shm::RunDir::remover);
+    let (logs_from, logs_to) = (state.clone(), scratch.clone());
     devstack::signals::on_termination(move |signal| {
-        println!("\nsignal {signal}: the run stopped its node and browsers, and removes its containers");
-        let krun = engine.as_ref().map_or(Ok(0), |e| e.remove(&leftovers));
-        match devstack::containers::remove(&leftovers).and_then(|r| Ok(r.containers + krun?)) {
-            Ok(n) => println!("      (removed {n} containers of this run)"),
-            Err(e) => println!("      could not remove this run's containers: {e:#}"),
+        println!("\nsignal {signal}: the run stopped its node and browsers, and removes its containers and images");
+        match remove_leftovers(&leftovers, engine.as_ref()) {
+            Ok((containers, images)) => println!("      (removed {containers} containers and {images} images of this run)"),
+            Err(e) => println!("      could not remove this run's containers or images: {e:#}"),
+        }
+        if let Some(in_ram) = &in_ram {
+            keep_openbao_logs(&logs_from, &logs_to);
+            match in_ram.remove() {
+                Ok(()) => println!("      (removed the run's state from RAM)"),
+                Err(e) => println!("      could not remove the run's state from RAM (the next run removes it): {e:#}"),
+            }
         }
     })?;
+    let project = devstack::stage_project(&cell)?;
     if only.as_ref().is_some_and(|o| o.iter().any(|n| n == lanes::hermes::SECTION)) {
         lanes::hermes::stage_images(&project)?;
     }
@@ -1609,18 +1880,24 @@ fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun) -> 
     // the cell's secrets: wrangler's store, or celld's node's backend, a
     // file of their values or OpenBao (celld's default)
     let (secrets, with_openbao) = secrets_of(celld.is_some(), std::env::var("FRAGMENT_E2E_SECRETS").ok().as_deref())?;
-    let openbao = with_openbao.then(|| openbao(&scratch)).transpose()?;
+    // in the run's RAM on celld, beside the node's state: on disk, another
+    // job's writes held a secret's read past its deadline
+    let openbao = with_openbao.then(|| openbao(&state, &scratch)).transpose()?;
+    // until the suite holds OpenBao (its drop keeps them), its logs are
+    // kept should what starts next fail
+    let logs = KeepOpenBaoLogs { state: state.clone(), scratch: scratch.clone(), armed: openbao.is_some() };
     // a local run's people sign in through the WorkOS fake, and pay the fake
     // model; a rehearsal's, through the levers, lent paid calls as on a preview
-    let (rung, shared) = match rehearse {
-        None if celld.is_some() => (needs::Rung::Celld { computers: celld.as_ref().is_some_and(|c| c.engine.computers()) }, api::Run::new(test_secret.clone(), 0)),
-        None => (needs::Rung::Local, api::Run::new(test_secret.clone(), 0)),
-        Some(paid_calls) => {
-            // its computers answer through the scripted model: no real agent
-            let offers = needs::Offers { levers: true, computers: true, models: paid_calls > 0, chrome: browser::chrome().is_some(), real_agent: false, operator: true };
-            (needs::Rung::Hosted(offers), api::Run::signing_in_by_levers(test_secret.clone(), paid_calls))
-        }
+    let rung = local_rung(celld.as_ref(), rehearse);
+    let shared = match rehearse {
+        None => api::Run::new(test_secret.clone(), 0),
+        Some(paid_calls) => api::Run::signing_in_by_levers(test_secret.clone(), paid_calls),
     };
+    // the containers its node runs, by what its sections use; a celld
+    // node keeps its computers' class, which its engine runs or not
+    // (docs/self-host.md, seam 2)
+    let (computers, node_doors) = node_classes(&hosted::plan_local(only.clone(), except.clone(), shard, rung));
+    let node_computers = computers || celld.is_some();
     let hidden = rehearse.is_some();
     let openrouter = fragment_fakes::openrouter::OpenRouter::start()?;
     let listener = devstack::hold_port(0)?;
@@ -1640,6 +1917,7 @@ fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun) -> 
         failed: vec![],
         skipped: vec![],
         ran: vec![],
+        declared: vec![],
         recovery_due: false,
         lost: None,
         cron: None,
@@ -1674,11 +1952,17 @@ fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun) -> 
         cli,
         scratch,
         project,
+        ram,
         shape: Shape::Plain,
         door_url: None,
         secrets,
         containers_removed: false,
+        node_computers,
+        node_doors,
     };
+    // the suite holds OpenBao now, and keeps its logs as it ends
+    let mut logs = logs;
+    logs.armed = false;
     if let Some(k) = s.shard {
         println!("shard {k}/{}: {}", lanes::SHARDS.len(), lanes::SHARDS[k as usize - 1].join(", "));
     }
@@ -1699,15 +1983,123 @@ fn local(only: Option<Vec<String>>, except: Vec<String>, settings: LocalRun) -> 
     finish(&mut s)
 }
 
+/// Removes what a run's nodes left on `project`. A wrangler node's: their
+/// containers and sidecars, then the images they built, labeled for it
+/// (devstack::containers `remove_images`), so a run's images go with it:
+/// each run is a project of its own, whose images no later run uses. A
+/// celld node's: the VMs it left on its krun `engine` (a node's own stop
+/// reaps them; one killed outright did not), and no image: it built them
+/// in that engine (docs/self-host.md, seam 2), under names by their
+/// content that the next run builds again, so Docker is never asked.
+/// Answers how many containers and images.
+fn remove_leftovers(project: &Path, engine: Option<&devstack::celld::Engine>) -> Result<(u32, u32)> {
+    if let Some(engine) = engine {
+        return Ok((engine.remove(project)?, 0));
+    }
+    let containers = devstack::containers::remove(project)?.containers;
+    Ok((containers, devstack::containers::remove_images(project)?))
+}
+
+/// Where a local run runs (its node's, as `local` starts it, celld's
+/// `celld`): wrangler's, or celld's, with the fakes; a rehearsal's, shaped
+/// as a branch deployment's (`rehearse`: the paid calls it may lend).
+fn local_rung(celld: Option<&devstack::celld::CelldTools>, rehearse: Option<u64>) -> needs::Rung {
+    match (rehearse, celld) {
+        (None, Some(c)) => needs::Rung::Celld { computers: c.engine.computers() },
+        (None, None) => needs::Rung::Local,
+        // its computers answer through the scripted model: no real agent
+        (Some(paid_calls), _) => {
+            needs::Rung::Hosted(needs::Offers { levers: true, computers: true, disks: false, doors: false, models: paid_calls > 0, chrome: browser::chrome().is_some(), real_agent: false, operator: true })
+        }
+    }
+}
+
+/// Whether what a section names gives a local node its computers' class:
+/// computers, or this machine's Docker.
+fn uses_computers(needs: &[Need]) -> bool {
+    needs.iter().any(|n| matches!(n, Need::Computers | Need::LocalDocker))
+}
+
+/// The container classes a local node runs, by its run's plan: computers
+/// (`devstack::COMPUTER_CLASS`) when a section it runs needs or uses
+/// computers or this machine's Docker, and SimpleX doors (`DOOR_CLASS`)
+/// when one needs doors. With none, the node's config names no container,
+/// so its boot builds no image.
+fn node_classes(planned: &[Planned]) -> (bool, bool) {
+    let computers = planned.iter().any(|p| p.skip.is_none() && (uses_computers(&p.needs) || uses_computers(&p.uses)));
+    (computers, Need::Doors.used_by(planned))
+}
+
 /// The run's OpenBao (docs/self-host.md, seam 12): the pinned binary, its
 /// state in the run's scratch, on a free loopback port, every request in
 /// its audit log (read at the run's end: `openbao_reads`).
-fn openbao(scratch: &Path) -> Result<devstack::openbao::OpenBao> {
+fn openbao(state: &Path, scratch: &Path) -> Result<devstack::openbao::OpenBao> {
     let bin = devstack::openbao::locate(&devstack::repo_root().join(devstack::TOOLS_DIR))?;
-    let opts = devstack::openbao::Options { dir: scratch.join("openbao"), port: devstack::free_port()?, audit: true };
-    let (bao, took) = devstack::openbao::OpenBao::start(&bin, opts)?;
+    let opts = devstack::openbao::Options { dir: state.join("openbao"), port: devstack::free_port()?, audit: true };
+    let (bao, took) = match devstack::openbao::OpenBao::start(&bin, opts) {
+        Ok(started) => started,
+        Err(e) => {
+            // its log goes with the run's RAM: kept in the scratch first
+            keep_openbao_logs(state, scratch);
+            return Err(anyhow!(e).context(format!("OpenBao did not start (its logs, kept: {})", scratch.join("openbao").display())));
+        }
+    };
     println!("secrets: OpenBao {} at {} (ready in {took:.1?}; every secret read by the celld node)", devstack::openbao::OPENBAO_VERSION, bao.target().addr);
     Ok(bao)
+}
+
+/// A celld run's RAM directories (devstack::shm): named by run ids, and a
+/// gone run's OpenBao logs kept before its directory goes.
+const RAM_RUNS: devstack::shm::Runs = devstack::shm::Runs { is_run: hosted::sweep::is_run, before_removing: keep_gone_runs_logs };
+
+/// In a run's RAM directory: the path of its scratch, on disk.
+const SCRATCH_NOTE: &str = "scratch";
+
+/// A run killed outright kept nothing of its RAM: before a later run's
+/// sweep removes it, its OpenBao logs go to its scratch (`SCRATCH_NOTE`),
+/// as its own end would have put them.
+fn keep_gone_runs_logs(dir: &Path) {
+    let Ok(scratch) = std::fs::read_to_string(dir.join(SCRATCH_NOTE)) else { return };
+    let scratch = PathBuf::from(scratch);
+    if scratch.is_dir() {
+        keep_openbao_logs(dir, &scratch);
+    }
+}
+
+/// OpenBao's own log and its audit log, copied from `state` (the run's RAM)
+/// into `scratch` (`openbao/`), kept for a look after its RAM is removed.
+/// Copied, not written there: OpenBao answers a request only once its audit
+/// log has it, and a log on the busy disk would hold every secret's read.
+/// Nothing to copy when `state` is the scratch (a wrangler run's).
+fn keep_openbao_logs(state: &Path, scratch: &Path) {
+    if state == scratch {
+        return;
+    }
+    let (from, to) = (state.join("openbao"), scratch.join("openbao"));
+    for name in ["openbao.log", "audit.log"] {
+        if !from.join(name).is_file() {
+            continue;
+        }
+        if let Err(e) = std::fs::create_dir_all(&to).and_then(|()| std::fs::copy(from.join(name), to.join(name))) {
+            println!("      could not keep OpenBao's {name} in {}: {e}", to.display());
+        }
+    }
+}
+
+/// OpenBao's logs kept (`keep_openbao_logs`) when this drops armed: a
+/// run's setup failing between OpenBao's start and the suite that holds it.
+struct KeepOpenBaoLogs {
+    state: PathBuf,
+    scratch: PathBuf,
+    armed: bool,
+}
+
+impl Drop for KeepOpenBaoLogs {
+    fn drop(&mut self) {
+        if self.armed {
+            keep_openbao_logs(&self.state, &self.scratch);
+        }
+    }
 }
 
 /// What the run asked of OpenBao, from its audit log: the cell's reads of
@@ -1744,9 +2136,9 @@ fn finish(s: &mut Suite) -> Result<()> {
     // (wrangler's teardown removes the containers alone; a crash, neither)
     let t0 = Instant::now();
     match s.remove_containers() {
-        Ok(Some(r)) => println!("      (removed {} containers of this run in {:.1?})", r.containers, t0.elapsed()),
+        Ok(Some((containers, images))) => println!("      (removed {containers} containers and {images} images of this run in {:.1?})", t0.elapsed()),
         Ok(None) => {}
-        Err(e) => s.fail("the run removes the containers its nodes left", format!("{e:#}")),
+        Err(e) => s.fail("the run removes the containers its nodes left and the images they built", format!("{e:#}")),
     }
     let t0 = Instant::now();
     s.chrome.close();
@@ -1767,6 +2159,17 @@ fn finish(s: &mut Suite) -> Result<()> {
                     s.fail("macrofiche stops at the end of the run", format!("{e:#}"));
                 }
             }
+        }
+    }
+    // on celld, the node's state and OpenBao's, in RAM: gone with the run,
+    // once both are stopped, and before an exit that runs no drop (OpenBao's
+    // logs kept in the scratch, with the run's own)
+    if let Some(ram) = s.ram.take() {
+        keep_openbao_logs(ram.path(), &s.scratch);
+        let t0 = Instant::now();
+        match ram.remove() {
+            Ok(()) => println!("      (the run's state removed from RAM in {:.1?})", t0.elapsed()),
+            Err(e) => s.fail("the run removes its state from RAM", format!("{e:#}")),
         }
     }
     let skipped = match s.hosted() || s.on_celld() || s.store.is_some() {
@@ -1790,4 +2193,59 @@ fn finish(s: &mut Suite) -> Result<()> {
         println!("could not remove {}: {e}", s.scratch.display());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    /// Goal: a local run's node runs the container classes its sections
+    /// use, and no other, so its boot builds no image a run never uses.
+    /// Valid: the whole run and CI's first three shards run computers and
+    /// no door, its last two (lanes/mod.rs SHARDS) neither; a run naming the door's
+    /// lane runs doors; a section that only uses computers where the run
+    /// has them (admin's pin) runs them too; sections that make none run
+    /// neither (no container, no image). Method: the lanes' own plan.
+    #[test]
+    fn a_local_node_runs_only_the_containers_its_sections_use() {
+        let classes = |only: Option<&[&str]>, except: &[&str], shard: Option<u32>| {
+            let only = only.map(|o| o.iter().map(|n| n.to_string()).collect());
+            super::node_classes(&crate::hosted::plan_local(only, except.iter().map(|n| n.to_string()).collect(), shard, crate::needs::Rung::Local))
+        };
+        assert_eq!(classes(None, &[], None), (true, false), "the whole run");
+        for k in 1..=crate::lanes::SHARDS.len() as u32 {
+            assert_eq!(classes(None, &[], Some(k)), (k <= 3, false), "shard {k}: only the first three make computers");
+        }
+        assert_eq!(classes(Some(&["simplex-door"]), &[], None), (false, true));
+        assert_eq!(classes(Some(&["computers", "simplex-door"]), &[], None), (true, true));
+        assert_eq!(classes(Some(&["admin"]), &[], None), (true, false), "admin uses computers where the run makes them");
+        for (section, uses) in [("migrations", "its people's computer's schema"), ("restart", "an own key's computer")] {
+            assert_eq!(classes(Some(&[section]), &[], None), (true, false), "{section} uses computers: {uses}");
+        }
+        assert_eq!(classes(Some(&["auth", "create", "keys"]), &[], None), (false, false));
+        // a wipe finishes on a node with no computers' class (FIN-661)
+        assert_eq!(classes(Some(&["billing", "governance", "move"]), &[], None), (false, false), "their wipes need no computer");
+        assert_eq!(classes(Some(&["chat"]), &[], None), (true, false), "this machine's Docker");
+    }
+
+    /// Goal: a Worker's JSON line is read from a node's log whether the
+    /// node runs one Worker (the line alone) or several (`[<worker>] `
+    /// before it, as wrangler writes it), and nothing else is read as one.
+    /// Method: a log of each kind of line, as written 2026-11-20.
+    #[test]
+    fn a_workers_json_lines_are_read_past_its_name() {
+        let log = "[fragment] {\"egress\":\"swap\",\"status\":200}\n{\"egress\":\"api\"}\n[fragment--admin] {\"n\":1}\n[wrangler:info] Ready on http://127.0.0.1:1\n[1,2] not a line of ours\n[Bad Name] {\"n\":2}\n  [fragment] {\"n\":3}  \n";
+        let read = super::logged_json(log);
+        assert_eq!(read, [serde_json::json!({ "egress": "swap", "status": 200 }), serde_json::json!({ "egress": "api" }), serde_json::json!({ "n": 1 }), serde_json::json!({ "n": 3 })]);
+    }
+
+    /// Goal: on celld (`FRAGMENT_E2E_RUNTIME=celld`) a Worker's JSON line
+    /// is read past celld's own log line, whichever console call wrote it,
+    /// and celld's other lines are not read as one.
+    /// Method: lines as `celld dev` wrote them on 2026-11-24 (its
+    /// `console.error` and `console.warn` with their level before the line).
+    #[test]
+    fn a_workers_json_lines_are_read_past_celld_s_log_line() {
+        let log = "2026-11-24T21:41:57.320083Z  INFO cell_console: {\"egress\":\"swap\",\"grantsMs\":1,\"ownMs\":62}\n2026-11-24T21:41:57.4Z  INFO cell_console: ERROR {\"n\":1}\n2026-11-24T21:41:57.5Z  INFO cell_console: WARN {\"n\":2}\n2026-11-24T21:41:57.6Z  INFO celld::container_krun: {\"event\":\"bridge.boot\"} event=\"container_output\"\n2026-11-24T21:41:57.7Z  INFO cell_console: not json\n";
+        let read = super::logged_json(log);
+        assert_eq!(read, [serde_json::json!({ "egress": "swap", "grantsMs": 1, "ownMs": 62 }), serde_json::json!({ "n": 1 }), serde_json::json!({ "n": 2 })]);
+    }
 }

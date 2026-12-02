@@ -13,9 +13,10 @@ use serde_json::Value;
 
 #[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
 pub struct Meta {
+    /// The title a template's fragment starts with, and a page's Open
+    /// Graph title until its face names one (docs/api.md, "An agent's
+    /// name and picture"): never its face itself.
     pub title: Option<String>,
-    /// An agent's role ("chief of staff"): its face's tag, beside its name.
-    pub role: Option<String>,
     pub description: Option<String>,
     pub image: Option<String>,
 }
@@ -180,14 +181,10 @@ impl Manifest {
         self.kind.unwrap_or_default()
     }
 
-    /// Its title, if its `meta` names one.
+    /// Its title, if its `meta` names one: a default, taken by a face
+    /// that has none.
     pub fn title(&self) -> Option<&str> {
         self.meta.as_ref().and_then(|m| m.title.as_deref())
-    }
-
-    /// Its role, if its `meta` names one (an agent's: `meta.role`).
-    pub fn role(&self) -> Option<&str> {
-        self.meta.as_ref().and_then(|m| m.role.as_deref())
     }
 }
 
@@ -228,7 +225,6 @@ pub fn on_template(own: &Manifest, blessed: &Manifest) -> Result<Manifest, Strin
         let theirs = blessed.meta.clone().unwrap_or_default();
         m.meta = Some(Meta {
             title: mine.title.clone().or(theirs.title),
-            role: mine.role.clone().or(theirs.role),
             description: mine.description.clone().or(theirs.description),
             image: mine.image.clone().or(theirs.image),
         });
@@ -413,12 +409,13 @@ fn listed(name: &str, v: &Value) -> Result<ListedDecl, String> {
 /// One entry of `triggers`: `{"cron" | "channel" | "files": …, "run": op}`
 /// or `{"installed" | "woke": true, "run": op}`, a channel's with an optional
 /// `"from": "person" | "agent"` (only records a member of that kind posted
-/// start runs).
+/// start runs) and `"kinds": [...]` (only records of those kinds: a body's
+/// `kind`, named as a channel's `listed` names them).
 fn trigger(i: usize, v: &Value, m: &Manifest) -> Result<TriggerDecl, String> {
     let at = format!("triggers[{i}]");
     let obj = v.as_object().ok_or_else(|| format!("{at} must be an object"))?;
-    if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "cron" | "channel" | "files" | "installed" | "woke" | "run" | "from")) {
-        return Err(format!("{at} has an unknown key {k:?} (cron, channel, files, installed, woke, run, from)"));
+    if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "cron" | "channel" | "files" | "installed" | "woke" | "run" | "from" | "kinds")) {
+        return Err(format!("{at} has an unknown key {k:?} (cron, channel, files, installed, woke, run, from, kinds)"));
     }
     let text = |k: &str| obj.get(k).map(|v| v.as_str().map(str::to_string).ok_or_else(|| format!("{at}.{k} must be a string"))).transpose();
     let flag = |k: &str| match obj.get(k) {
@@ -462,7 +459,18 @@ fn trigger(i: usize, v: &Value, m: &Manifest) -> Result<TriggerDecl, String> {
         Some(_) if !matches!(on, TriggerOn::Channel(_)) => return Err(format!("{at}.from is a channel trigger's: who posted the record")),
         Some(k) => Some(IdentityKind::parse(&k).ok_or_else(|| format!("{at}.from is person or agent, not {k:?}"))?),
     };
-    Ok(TriggerDecl { on, run, from })
+    let kinds = match obj.get("kinds") {
+        None => vec![],
+        Some(_) if !matches!(on, TriggerOn::Channel(_)) => return Err(format!("{at}.kinds is a channel trigger's: the kinds of record it starts runs for")),
+        Some(v) => {
+            let kinds = names(&format!("{at}.kinds"), Some(v), limits::TRIGGER_KINDS_MAX, valid_listed_kind, KIND_SHAPE)?;
+            if kinds.is_empty() {
+                return Err(format!("{at}.kinds names the kinds of record it starts runs for: at least one"));
+            }
+            kinds
+        }
+    };
+    Ok(TriggerDecl { on, run, from, kinds })
 }
 
 /// `files: {page?, home?, status?, graph?}` (`FilesDecl`): `page` and
@@ -542,8 +550,9 @@ pub fn parse(bytes: &[u8]) -> Result<Manifest, String> {
         None | Some(Value::Null) => {}
         Some(meta @ Value::Object(_)) => {
             m.meta = Some(Meta {
-                title: text(meta, "title", limits::TITLE_MAX_CHARS)?,
-                role: text(meta, "role", limits::ROLE_MAX_CHARS)?,
+                // a default, never a refusal: one past its limit, or no
+                // text, names nothing (a face is set by its route)
+                title: text(meta, "title", limits::TITLE_MAX_CHARS).ok().flatten(),
                 description: text(meta, "description", 400)?,
                 image: text(meta, "image", 500)?,
             })
@@ -655,20 +664,19 @@ mod tests {
         assert!(on_template(&parse(b"{}").unwrap(), &blessed).is_err(), "only a fragment that names a template");
     }
 
-    /// Goal: an agent's role is its `meta.role`, a few words, its own over
-    /// its template's (decision for several agents, Paul, 2026-10-30).
+    /// Goal: a face is its cell's, never its manifest's (the audit's
+    /// move 4): a `meta.title` is a default a face with none takes, and a
+    /// face never refuses an install. Valid: a title up to its limit.
+    /// Invalid: one past it, or no text, names nothing and refuses
+    /// nothing; a `meta.role` (a release before's) is no one's.
     #[test]
-    fn an_agents_role_is_its_meta() {
-        let blessed = parse(br#"{"kind":"agent","meta":{"description":"An agent"}}"#).unwrap();
-        let own = parse(br#"{"template":"agent","meta":{"title":"Rowan","role":"project manager"}}"#).unwrap();
-        let m = on_template(&own, &blessed).unwrap();
-        assert_eq!((m.title(), m.role()), (Some("Rowan"), Some("project manager")));
-        assert_eq!(on_template(&parse(br#"{"template":"agent","meta":{"title":"Rowan"}}"#).unwrap(), &blessed).unwrap().role(), None, "none given, none");
-        let most = "r".repeat(limits::ROLE_MAX_CHARS);
-        assert_eq!(parse(format!(r#"{{"meta":{{"role":"{most}"}}}}"#).as_bytes()).unwrap().role(), Some(most.as_str()));
-        let refused = parse(format!(r#"{{"meta":{{"role":"{most}r"}}}}"#).as_bytes()).unwrap_err();
-        assert_eq!(refused, format!("meta.role is longer than {} characters", limits::ROLE_MAX_CHARS));
-        assert_eq!(parse(br#"{"meta":{"role":7}}"#).unwrap_err(), "meta.role must be a string");
+    fn a_manifests_title_is_a_default_and_refuses_nothing() {
+        let most = "t".repeat(limits::TITLE_MAX_CHARS);
+        assert_eq!(parse(format!(r#"{{"meta":{{"title":"{most}"}}}}"#).as_bytes()).unwrap().title(), Some(most.as_str()));
+        assert_eq!(parse(format!(r#"{{"meta":{{"title":"{most}t","description":"d"}}}}"#).as_bytes()).unwrap().title(), None, "too long: no default");
+        assert_eq!(parse(br#"{"meta":{"title":7}}"#).unwrap().title(), None, "no text: no default");
+        let old = parse(format!(r#"{{"template":"agent","meta":{{"title":"Rowan","role":"{}"}}}}"#, "r".repeat(limits::ROLE_MAX_CHARS + 1)).as_bytes()).unwrap();
+        assert_eq!(old.title(), Some("Rowan"), "a role, even past what a face takes, refuses nothing");
         assert_eq!(crate::face::role(Some("  ")), None, "a role of spaces is none: no blank tag");
         assert_eq!(crate::face::role(Some(" dev ")), Some("dev"));
     }
@@ -774,7 +782,7 @@ mod tests {
             let back = db.rows("SELECT value FROM meta WHERE key = 'inbox_secret'").expect("its row");
             assert_eq!(back[0]["value"].as_str().map(InboxDecl::from_stored), Some(Ok(decl)), "rolled forward, it reads as written");
         }
-        assert_eq!((newest, FRAGMENT.steps[8].name), (9, "inbox_forward_only"));
+        assert!(newest >= 9 && FRAGMENT.steps[8].name == "inbox_forward_only", "the inbox's step is step 9");
     }
 
     #[test]
@@ -805,7 +813,7 @@ mod tests {
         .unwrap();
         assert_eq!(m.operations["digest"], OpDecl { kind: OpKind::Job, role: Role::Editor, input: None, ephemeral: false, description: None });
         assert_eq!(m.triggers.len(), 4);
-        assert_eq!(m.triggers[0], TriggerDecl { on: TriggerOn::Cron("0 9 * * *".into()), run: "digest".into(), from: None });
+        assert_eq!(m.triggers[0], TriggerDecl { on: TriggerOn::Cron("0 9 * * *".into()), run: "digest".into(), from: None, kinds: vec![] });
         assert_eq!(m.triggers[1].on, TriggerOn::Channel("inbox".into()));
         assert_eq!(m.triggers[3].on, TriggerOn::Files("notes/**".into()));
         let back: TriggerDecl = serde_json::from_value(serde_json::to_value(&m.triggers[0]).unwrap()).unwrap();
@@ -873,7 +881,7 @@ mod tests {
     #[test]
     fn a_channel_trigger_may_name_its_posters() {
         let m = parse(br#"{"operations":{"n":{"kind":"job"}},"channels":{"chat":{"post":"viewer"}},"triggers":[{"channel":"chat","from":"agent","run":"n"},{"channel":"chat","run":"n"}]}"#).unwrap();
-        assert_eq!(m.triggers[0], TriggerDecl { on: TriggerOn::Channel("chat".into()), run: "n".into(), from: Some(IdentityKind::Agent) });
+        assert_eq!(m.triggers[0], TriggerDecl { on: TriggerOn::Channel("chat".into()), run: "n".into(), from: Some(IdentityKind::Agent), kinds: vec![] });
         assert_eq!(m.triggers[1].from, None, "no from: every record");
         let wire = serde_json::to_value(&m.triggers[0]).unwrap();
         assert_eq!(wire, serde_json::json!({ "channel": "chat", "run": "n", "from": "agent" }));
@@ -890,6 +898,34 @@ mod tests {
         }
     }
 
+    /// Goal (FIN-747): a channel trigger may start runs only for some kinds
+    /// of record (a connector's mirror: its agent's questions on `work`,
+    /// not each step of its turns). Method: `kinds` beside `from`, as it
+    /// serializes and reads back; empty, too many, twice, misnamed, and on
+    /// a trigger of another kind, refused at deploy.
+    #[test]
+    fn a_channel_trigger_may_name_its_kinds() {
+        let m = parse(br#"{"operations":{"n":{"kind":"job"}},"channels":{"work":{"post":"viewer"}},"triggers":[{"channel":"work","from":"agent","kinds":["turn.prompt"],"run":"n"}]}"#).unwrap();
+        assert_eq!(m.triggers[0], TriggerDecl { on: TriggerOn::Channel("work".into()), run: "n".into(), from: Some(IdentityKind::Agent), kinds: vec!["turn.prompt".into()] });
+        let wire = serde_json::to_value(&m.triggers[0]).unwrap();
+        assert_eq!(wire, serde_json::json!({ "channel": "work", "run": "n", "from": "agent", "kinds": ["turn.prompt"] }));
+        assert_eq!(serde_json::from_value::<TriggerDecl>(wire).unwrap(), m.triggers[0], "it reads back");
+        let nine: Vec<String> = (0..=limits::TRIGGER_KINDS_MAX).map(|i| format!("\"k{i}\"")).collect();
+        let too_many = format!(r#"{{"operations":{{"n":{{"kind":"job"}}}},"channels":{{"work":{{}}}},"triggers":[{{"channel":"work","kinds":[{}],"run":"n"}}]}}"#, nine.join(","));
+        for (bad, says) in [
+            (&br#"{"operations":{"n":{"kind":"job"}},"channels":{"work":{}},"triggers":[{"channel":"work","kinds":[],"run":"n"}]}"#[..], "at least one"),
+            (br#"{"operations":{"n":{"kind":"job"}},"channels":{"work":{}},"triggers":[{"channel":"work","kinds":["a","a"],"run":"n"}]}"#, "twice"),
+            (br#"{"operations":{"n":{"kind":"job"}},"channels":{"work":{}},"triggers":[{"channel":"work","kinds":["no spaces"],"run":"n"}]}"#, "which is no kind"),
+            (br#"{"operations":{"n":{"kind":"job"}},"channels":{"work":{}},"triggers":[{"channel":"work","kinds":"turn.prompt","run":"n"}]}"#, "must be an array"),
+            (br#"{"operations":{"n":{"kind":"job"}},"triggers":[{"cron":"* * * * *","kinds":["x"],"run":"n"}]}"#, "kinds is a channel trigger's"),
+            (br#"{"operations":{"n":{"kind":"job"}},"triggers":[{"installed":true,"kinds":["x"],"run":"n"}]}"#, "kinds is a channel trigger's"),
+            (too_many.as_bytes(), &format!("at most {}", limits::TRIGGER_KINDS_MAX)),
+        ] {
+            let e = parse(bad).expect_err(&String::from_utf8_lossy(bad));
+            assert!(e.contains(says), "{e}");
+        }
+    }
+
     /// Goal: an operation may run once after each install of new code (a
     /// brain re-reading what changed). Method: `"installed": true`, valid
     /// and stored as it serializes; any other value, or beside another
@@ -897,7 +933,7 @@ mod tests {
     #[test]
     fn an_installed_trigger_is_true_and_alone() {
         let m = parse(br#"{"operations":{"n":{"kind":"mutation"}},"triggers":[{"installed":true,"run":"n"}]}"#).unwrap();
-        assert_eq!(m.triggers[0], TriggerDecl { on: TriggerOn::Installed(true), run: "n".into(), from: None });
+        assert_eq!(m.triggers[0], TriggerDecl { on: TriggerOn::Installed(true), run: "n".into(), from: None, kinds: vec![] });
         let wire = serde_json::to_value(&m.triggers[0]).unwrap();
         assert_eq!(wire, serde_json::json!({ "installed": true, "run": "n" }));
         assert_eq!(serde_json::from_value::<TriggerDecl>(wire).unwrap(), m.triggers[0], "it reads back");
@@ -921,7 +957,7 @@ mod tests {
     #[test]
     fn a_woke_trigger_is_true_and_alone() {
         let m = parse(br#"{"operations":{"n":{"kind":"job"}},"triggers":[{"woke":true,"run":"n"}]}"#).unwrap();
-        assert_eq!(m.triggers[0], TriggerDecl { on: TriggerOn::Woke(true), run: "n".into(), from: None });
+        assert_eq!(m.triggers[0], TriggerDecl { on: TriggerOn::Woke(true), run: "n".into(), from: None, kinds: vec![] });
         let wire = serde_json::to_value(&m.triggers[0]).unwrap();
         assert_eq!(wire, serde_json::json!({ "woke": true, "run": "n" }));
         assert_eq!(serde_json::from_value::<TriggerDecl>(wire).unwrap(), m.triggers[0], "it reads back");
@@ -1107,7 +1143,6 @@ mod tests {
             br#"{"operations":{"x":{"kind":"query","rol":"public"}}}"#,
             br#"{"operations":{"x":{"kind":"query","role":"admin"}}}"#,
             br#"{"operations":{"x":{"kind":"query","input":"string"}}}"#,
-            br#"{"meta":{"title":7}}"#,
             br#"{"operations":{"x":{"kind":"query","input":{"pattern":"^a"}}}}"#,
             br#"{"channels":{"events":{}}}"#,
             br#"{"operations":{"fetch":{"kind":"query"}}}"#,

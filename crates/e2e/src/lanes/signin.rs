@@ -106,19 +106,62 @@ pub(super) fn site_cookie(api: &Api, session: &str, name: &str) -> Result<String
 
 /// The yes to "Continue to <name>?", posted from `origin` with the page's
 /// form token (made for `session`'s own cookie, as its page would hold it,
-/// long enough ago that its button has armed).
+/// long enough ago that its button has armed) and the life the page asked
+/// about, read from the page.
 pub(super) fn consent(api: &Api, session: &str, name: &str, origin: &str) -> Result<Reply> {
     let now_ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_millis() as i64;
     let token = form::issue(session, &format!("consent:{name}"), now_ms - form::DELAY_MS - 50);
+    let page = with_session(api, "GET", &format!("/auth/fragment?name={name}&return=/"), session)?;
+    let life = page.text.split_once("name=\"life\" value=\"").and_then(|(_, rest)| rest.split('"').next()).unwrap_or("").to_string();
     api.call(Call {
         method: "POST",
         url: format!("{}/auth/fragment?name={name}&return=/", api.base),
-        body: Some(format!("form={}", url_enc(&token)).into_bytes()),
+        body: Some(format!("form={}&life={}", url_enc(&token), url_enc(&life)).into_bytes()),
         content_type: Some("application/x-www-form-urlencoded"),
         cookie: Some(format!("fragment_session={session}")),
         extra: vec![("origin", origin.to_string())],
         ..Call::default()
     })
+}
+
+/// A yes on "Continue to X?" asked before the name was deleted and made
+/// again by someone else holds for no life: nothing is kept, and the new
+/// fragment learns nothing of them (FIN-678; Codex on #1548). The page
+/// names the life it asked about, and the yes is refused (409) once that
+/// is not the name's; asked again, they see the page again.
+fn yes_to_a_name_made_again(s: &mut Suite, api: &Api) -> Result<()> {
+    let (owner, _) = super::templates::person(api)?;
+    let (_, visitor) = super::templates::person(api)?;
+    let name = api.qualified(&owner, &s.name("yesagain"))?;
+    let made = api.create(&owner, &name)?;
+    anyhow::ensure!(made.status == 200, "making {name}: {made}");
+    let at = format!("/auth/fragment?name={name}&return=/");
+    let page = with_session(api, "GET", &at, &visitor)?;
+    let field = |attr: &str| -> String {
+        let at = page.text.find(attr).map(|i| i + attr.len());
+        at.and_then(|i| page.text[i..].split_once("value=\"")).and_then(|(_, rest)| rest.split('"').next()).unwrap_or("").replace("&amp;", "&")
+    };
+    let (token, life) = (field("name=\"form\""), field("name=\"life\""));
+    std::thread::sleep(Duration::from_millis(form::DELAY_MS as u64 + 100));
+    let deleted = api.signed(&owner, "DELETE", &format!("/api/f/{name}"), None)?;
+    let (stranger, _) = super::templates::person(api)?;
+    let remade = api.create(&stranger, &name)?;
+    let yes = api.call(Call {
+        method: "POST",
+        url: format!("{}{at}", api.base),
+        body: Some(format!("form={}&life={}", url_enc(&token), url_enc(&life)).into_bytes()),
+        content_type: Some("application/x-www-form-urlencoded"),
+        cookie: Some(format!("fragment_session={visitor}")),
+        extra: vec![("origin", api.base.clone())],
+        ..Call::default()
+    })?;
+    let again = with_session(api, "GET", &at, &visitor)?;
+    s.ok(
+        "a yes on a page asked before its name was deleted and made again by someone else is refused (409), and asked again they see the page again, nothing kept",
+        page.status == 200 && page.text.contains("Continue as") && life.parse::<u64>().is_ok() && deleted.status == 200 && remade.status == 200 && yes.status == 409 && again.status == 200 && again.text.contains("Continue as"),
+        format!("page {} life {life:?} deleted {} remade {} yes {yes} again {}", page.status, deleted.status, remade.status, again.status),
+    );
+    Ok(())
 }
 
 /// `__signout`, posted from the fragment's own page with its cookies.
@@ -233,17 +276,26 @@ fn deploying_cases(s: &mut Suite, api: &Api) -> Result<()> {
 }
 
 /// A deploy's probe, `GET /healthz/objects` (docs/api.md, Health), which
-/// `cargo xtask deploy` asks until every object class answers its release:
-/// the Registry's skew hook stands in for an object of another release.
+/// `cargo xtask deploy` asks until every object class answers its release,
+/// and the admin Worker's, `GET /healthz/admin`, asked after it: the same,
+/// from the admin's own Worker through its bindings to the cell's classes.
+/// The Registry's skew hook stands in for an object of another release.
 fn probe_cases(s: &mut Suite, api: &Api) -> Result<()> {
-    let classes = ["Registry", "Principal", "Ledger", "Fragment", "Computer", "SearchIndex", "Vault"];
-    let probe = || api.unsigned("GET", "/healthz/objects", None);
+    let classes = ["Registry", "Principal", "Ledger", "Fragment", "Computer", "SearchIndex", "Vault", "Migrations", "SimplexDoor"];
+    for (probed, worker) in [("/healthz/objects", "the Worker"), ("/healthz/admin", "the admin Worker")] {
+        probe_cases_of(s, api, &classes, probed, worker)?;
+    }
+    Ok(())
+}
+
+fn probe_cases_of(s: &mut Suite, api: &Api, classes: &[&str], probed: &str, worker: &str) -> Result<()> {
+    let probe = || api.unsigned("GET", probed, None);
     // valid: every class's probe object admits the Worker's release, its schema ready
     let r = probe()?;
     let answered = |r: &Reply, of: &[&str]| of.iter().all(|c| r.body["objects"][c]["release"] == r.body["release"]);
     s.ok(
-        "a deploy's probe is answered to anyone: every object class admits the Worker's release (200), the release every answer names",
-        r.status == 200 && answered(&r, &classes) && r.body["release"] == r.header("x-fragment-deploy"),
+        &format!("{probed}: a deploy's probe is answered to anyone: every object class admits {worker}'s release (200), the release every answer names"),
+        r.status == 200 && answered(&r, classes) && r.body["release"] == r.header("x-fragment-deploy"),
         &r,
     );
     // invalid: an object of another release refuses it, and the probe names
@@ -252,13 +304,13 @@ fn probe_cases(s: &mut Suite, api: &Api) -> Result<()> {
     anyhow::ensure!(skew.status == 200, "the skewFor test hook: {skew}");
     let r = probe()?;
     s.ok(
-        "an object of another release fails the probe (503), named with the release it runs: the deploy is not done",
+        &format!("{probed}: an object of another release fails the probe (503), named with the release it runs: the deploy is not done"),
         r.status == 503 && r.body["objects"]["Registry"]["refusedBy"] == "another-release-a-test-hook" && answered(&r, &classes[1..]),
         &r,
     );
     // replay: once that object runs the Worker's release, the probe is 200 again
     let r = probe()?;
-    s.ok("and asked again, that object now of the Worker's release, it is 200", r.status == 200 && answered(&r, &classes), &r);
+    s.ok(&format!("{probed}: and asked again, that object now of {worker}'s release, it is 200"), r.status == 200 && answered(&r, classes), &r);
     Ok(())
 }
 
@@ -383,15 +435,41 @@ fn switch_cases(s: &mut Suite, api: &Api) -> Result<()> {
         &r,
     );
     let back = api.external(&to)?;
-    let done = api.call(Call { method: "GET", url: back.header("location"), cookie: bound, ..Call::default() })?;
+    let done = api.call(Call { method: "GET", url: back.header("location"), cookie: bound.clone(), ..Call::default() })?;
     let ends = done.header("location");
     s.ok(
-        "WorkOS answering it from the session it holds, it signs no one in, and sends the browser to end that session at WorkOS",
-        done.status == 302 && ends == to_logout(&held) && session_set(&done).is_none() && cookie_line(&done, "fragment_switch").contains("Max-Age=0"),
+        "WorkOS answering it from the session it holds, it signs no one in, and sends the browser to end that session at WorkOS, the switch still bound to the browser",
+        done.status == 302 && ends == to_logout(&held) && session_set(&done).is_none() && cookie_line(&done, "fragment_switch").is_empty(),
         &done,
+    );
+    // The page's Continue, pressed while its Refresh had the browser on
+    // its way already: the same authorize again, after that first callback
+    // was answered (its answer lost to the second navigation, or followed)
+    let continues = r.text.contains(&format!("<a href=\"{}\">Continue</a>", to.replace('&', "&amp;")));
+    let again = api.external(&to)?;
+    let twice = api.call(Call { method: "GET", url: again.header("location"), cookie: bound.clone(), ..Call::default() })?;
+    s.ok(
+        "its page's Continue (a link to its Refresh's address), pressed while the browser was already on its way, is the same switch again: answered from the same session, it ends that one too, signing no one in",
+        continues && twice.status == 302 && twice.header("location") == to_logout(&held) && session_set(&twice).is_none(),
+        &twice,
     );
     let out = api.external(&ends)?;
     s.ok("which ends it, and comes back to the platform", out.status == 302 && out.header("location") == home && s.workos.held().is_none(), &out);
+    // pressed once WorkOS ended that session: it asks who is signing in,
+    // and that sign-in spends the switch
+    let asks = api.external(&to)?;
+    let back = api.external(&format!("{to}&login_hint=switch-c@e2e.test"))?;
+    let done = api.call(Call { method: "GET", url: back.header("location"), cookie: bound.clone(), ..Call::default() })?;
+    let c = session_set(&done).context("a switch's Continue someone signed in to sets a session")?;
+    let r = who(api, &c)?;
+    s.ok(
+        "pressed after WorkOS ended that session, WorkOS asks who is signing in, and whoever signs in is signed in, back where the switch began, its binding spent",
+        asks.status == 200 && asks.text.contains("sign in as") && done.status == 302 && done.header("location").ends_with("/settings") && r["email"] == "switch-c@e2e.test" && cookie_line(&done, "fragment_switch").contains("Max-Age=0"),
+        &r,
+    );
+    let back = api.external(&format!("{to}&login_hint=switch-c@e2e.test"))?;
+    let late = api.call(Call { method: "GET", url: back.header("location"), cookie: bound, ..Call::default() })?;
+    s.ok("and once someone signed in to it, the same switch is spent: refused (400), signing no one in", late.status == 400 && session_set(&late).is_none(), &late);
 
     // with none held, WorkOS asks, and whoever signs in is signed in
     let r = switch(api, "/settings", None)?;
@@ -1155,6 +1233,7 @@ pub fn signin(s: &mut Suite, api: &Api) -> Result<()> {
         );
     }
     browser_logout(s, api)?;
+    yes_to_a_name_made_again(s, api)?;
 
     // sign-in's rows: bounded, and swept on the registry's alarm, never on a request
     // (paul is not in f: he says yes to it once, and its redemptions follow)

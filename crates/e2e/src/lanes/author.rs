@@ -13,7 +13,7 @@ use fragment_proto::{limits, ErrorCode};
 use serde_json::{json, Value};
 
 use super::app::ship;
-use crate::api::{Api, Call, Socket};
+use crate::api::{self, Api, Call, Socket};
 use crate::Suite;
 
 const CHAT_APP: &[u8] = include_bytes!("../../fixtures/chat.mjs");
@@ -177,7 +177,7 @@ pub fn live(s: &mut Suite, api: &Api) -> Result<()> {
         return Ok(());
     }
     let owner = api.person()?;
-    let (name, _) = chat(s, api, &owner, "live")?;
+    let (name, c) = chat(s, api, &owner, "live")?;
     api.op(&owner, &name, "say", "l1", json!({ "text": "before" }))?;
 
     let mut a = Socket::open(api, &name, "__live", None, None)?;
@@ -241,6 +241,194 @@ pub fn live(s: &mut Suite, api: &Api) -> Result<()> {
     api.op(&owner, &name, "say", "l3b", json!({ "text": "after waking" }))?;
     let rec = b.until("record", 5)?;
     s.ok("a socket that followed before the object woke still gets records", rec["body"]["text"] == "after waking" && rec["seq"] == 4, &rec);
+    // what a ping brings back before its pong, or how the socket closed
+    let fenced = |sock: &mut Socket| -> (Vec<Value>, Option<String>) {
+        if let Err(e) = sock.send(&json!({ "type": "ping" })) {
+            return (vec![], Some(e.to_string()));
+        }
+        let mut seen = vec![];
+        loop {
+            match sock.next() {
+                Ok(f) if f["type"] == "pong" => return (seen, None),
+                Ok(f) => seen.push(f),
+                Err(e) => return (seen, Some(e.to_string())),
+            }
+        }
+    };
+    // a deploy that changes a channel's read role reopens the fragment's
+    // sockets (4001), never skipping them: the visitor's, past record 4,
+    // reconnects and is refused the room from its cursor while only viewers
+    // read it; the deploy that makes it public again reopens that socket
+    // too, so its subscribe from the cursor resumes, the record posted
+    // meanwhile first: nothing missed
+    let mut raised: Value = serde_json::from_slice(CHAT_JSON)?;
+    raised["channels"]["room"]["read"] = json!("viewer");
+    ship(s, &c, CHAT_APP, raised.to_string().as_bytes());
+    api.op(&owner, &name, "say", "l3c", json!({ "text": "for viewers now" }))?;
+    let (ahead, closed) = fenced(&mut b);
+    let from_cursor = json!({ "type": "subscribe", "channel": "room", "after": 4 });
+    let mut b2 = Socket::open(api, &name, "__live", None, None)?;
+    b2.until("hello", 5)?;
+    b2.send(&from_cursor)?;
+    let refused = b2.until("error", 5)?;
+    ship(s, &c, CHAT_APP, CHAT_JSON);
+    let (_, reopened) = fenced(&mut b2);
+    api.op(&owner, &name, "say", "l3d", json!({ "text": "for everyone again" }))?;
+    let mut b3 = Socket::open(api, &name, "__live", None, None)?;
+    b3.until("hello", 5)?;
+    b3.send(&from_cursor)?;
+    let (missed, again) = (b3.until("record", 5)?, b3.until("record", 5)?);
+    s.ok(
+        "a deploy that makes a channel viewers' reopens a visitor's socket that follows it (4001), not skipping it: refused it from its cursor while so, and the deploy that makes it public again reopens that one too, so it resumes from there, missing nothing",
+        !ahead.iter().any(|f| f["type"] == "record")
+            && closed.as_deref().is_some_and(|c| c.contains("4001"))
+            && refused["message"].as_str().is_some_and(|m| m.contains("viewer"))
+            && reopened.as_deref().is_some_and(|c| c.contains("4001"))
+            && missed["seq"] == 5
+            && missed["body"]["text"] == "for viewers now"
+            && again["seq"] == 6
+            && again["body"]["text"] == "for everyone again",
+        json!({ "ahead": ahead, "closed": closed, "refused": refused, "reopened": reopened, "missed": missed, "again": again }),
+    );
+    // the visitor's socket from here, for presence below
+    b = b3;
+
+    // a socket's role holds only while its decision does (live.rs): Ana, a
+    // member here, and her agent Juniper, editors both, its sockets
+    // following the editors' staff. Ana holds Juniper at viewer. Once who it
+    // is is due to be asked again (a test lever ages the check), each closes
+    // (4001): one that pings at that frame, one that only listens at the
+    // next draft, and another at the next record, none sent before its
+    // close; reconnected, it is a viewer's, and staff is refused it
+    let ana = api.person()?;
+    let (juniper, juniper_id) = super::delegation::agent_of(api, &ana)?;
+    let ana_id = api.identity(&ana)?;
+    for who in [&ana_id, &juniper_id] {
+        let r = api.share(&name, who, "editor")?;
+        anyhow::ensure!(r.status == 200, "{who} an editor here: {r}");
+    }
+    let mut drafted: Value = serde_json::from_slice(CHAT_JSON)?;
+    drafted["channels"]["staff"]["post"] = json!("editor");
+    ship(s, &c, CHAT_APP, drafted.to_string().as_bytes());
+    let hold = |held: Value| api.signed(&ana, "PUT", &format!("/api/identities/{juniper_id}/held"), Some(&json!({ "held": held })));
+    let age = || api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": name, "op": "age-live", "ms": limits::LIVE_IDENTITY_MS })));
+    let following = |what: &str| -> Result<(Socket, Value)> {
+        let mut sock = Socket::open(api, &name, "__live", Some(&juniper), None)?;
+        let hello = sock.until("hello", 5)?;
+        sock.send(&json!({ "type": "subscribe", "channel": "staff", "after": 0 }))?;
+        let followed = sock.until("subscribed", 50)?;
+        anyhow::ensure!(hello["role"] == "editor" && followed["channel"] == "staff", "{what}: Juniper's socket follows staff as an editor: {hello} {followed}");
+        Ok((sock, hello))
+    };
+    // the first frame a listening socket gets: what was sent, or its close
+    let first = |sock: &mut Socket| match sock.next() {
+        Ok(f) => format!("sent {}", f["type"].as_str().unwrap_or("?")),
+        Err(e) => e.to_string(),
+    };
+    let (mut pings, _) = following("its pinging socket")?;
+    let (mut listens, _) = following("its socket that only listens")?;
+    let (held, aged) = (hold(json!("viewer"))?, age()?);
+    let (_, at_its_frame) = fenced(&mut pings);
+    let draft = api.signed(&owner, "PUT", &format!("/api/f/{name}/channels/staff/draft"), Some(&json!({ "turn": "t-staff", "text": "writing" })))?;
+    let at_a_draft = first(&mut listens);
+    let freed = hold(Value::Null)?;
+    let (mut listens_too, _) = following("its next socket that only listens")?;
+    let (held_again, aged_again) = (hold(json!("viewer"))?, age()?);
+    let noted = api.op(&owner, &name, "note", "l3e", json!({ "text": "for editors" }))?;
+    let at_a_record = first(&mut listens_too);
+    let mut viewer = Socket::open(api, &name, "__live", Some(&juniper), None)?;
+    let v_hello = viewer.until("hello", 5)?;
+    viewer.send(&json!({ "type": "subscribe", "channel": "staff", "after": 0 }))?;
+    let refused = viewer.until("error", 5)?;
+    viewer.close();
+    ship(s, &c, CHAT_APP, CHAT_JSON);
+    s.ok(
+        "an agent its owner holds lower keeps no reach its decision no longer gives: once who it is is due, its socket that pings closes at that frame, one that only listens at the next draft, another at the next record (4001), none sent it first; reconnected, it is a viewer's, refused staff",
+        [&held, &aged, &freed, &held_again, &aged_again, &draft, &noted].iter().all(|r| r.status == 200)
+            && at_its_frame.as_deref().is_some_and(|c| c.contains("4001"))
+            && at_a_draft.contains("4001")
+            && at_a_record.contains("4001")
+            && v_hello["role"] == "viewer"
+            && refused["message"].as_str().is_some_and(|m| m.contains("editor")),
+        json!({ "at_its_frame": at_its_frame, "at_a_draft": at_a_draft, "at_a_record": at_a_record, "again": v_hello, "refused": refused }),
+    );
+
+    // a person joining reopens their agent's sockets here: Dana's agent Dee,
+    // an editor here on its own, held at viewer by Dana (which applies only
+    // beside her), follows staff as an editor. Dana accepts an invite as an
+    // editor: Dee's socket closes (4001), sent no staff record after it, and
+    // reconnected Dee is a viewer's, its hold applying now
+    let dana = api.person()?;
+    let (dee, dee_id) = super::delegation::agent_of(api, &dana)?;
+    let r = api.share(&name, &dee_id, "editor")?;
+    anyhow::ensure!(r.status == 200, "Dee an editor here: {r}");
+    let dee_held = api.signed(&dana, "PUT", &format!("/api/identities/{dee_id}/held"), Some(&json!({ "held": "viewer" })))?;
+    let mut d = Socket::open(api, &name, "__live", Some(&dee), None)?;
+    let d_hello = d.until("hello", 5)?;
+    d.send(&json!({ "type": "subscribe", "channel": "staff", "after": 0 }))?;
+    let d_follows = d.until("subscribed", 50)?;
+    let invited = api.signed(&owner, "POST", &format!("/api/f/{name}/invites"), Some(&json!({ "email": Api::email_of(&dana), "role": "editor" })))?;
+    let accepted = api.signed(&dana, "POST", &format!("/api/invites/{name}/accept"), Some(&json!({})))?;
+    let noted = api.op(&owner, &name, "note", "l3f", json!({ "text": "for editors, Dana in" }))?;
+    let at_join = first(&mut d);
+    let mut d2 = Socket::open(api, &name, "__live", Some(&dee), None)?;
+    let d2_hello = d2.until("hello", 5)?;
+    d2.close();
+    s.ok(
+        "a person joining reopens their agent's sockets here (4001), so what they hold it at applies at once: its editor socket is sent no staff record after the join, and it reconnects a viewer",
+        dee_held.status == 200
+            && d_hello["role"] == "editor"
+            && d_follows["channel"] == "staff"
+            && invited.status == 200
+            && accepted.status == 200
+            && noted.status == 200
+            && at_join.contains("4001")
+            && d2_hello["role"] == "viewer",
+        json!({ "held": dee_held.status, "hello": d_hello, "invited": invited.status, "accepted": accepted.status, "at_join": at_join, "again": d2_hello }),
+    );
+
+    // the share link a socket comes by is decided as it opens: Eve, signed
+    // in but no member, opens one on a link-visible chat by its link while
+    // the owner rotates the link (a test lever holds the upgrade after who
+    // she is was asked): it opens nothing by the old link
+    let (linked, _) = chat(s, api, &owner, "live-link")?;
+    let vis = api.signed(&owner, "PUT", &format!("/api/f/{linked}/visibility"), Some(&json!({ "visibility": "link" })))?;
+    let token = api.status(&owner, &linked)?.body["viewToken"].as_str().unwrap_or("").to_string();
+    let eve = api.person()?;
+    let lever = |op: &str, on: Option<bool>| {
+        let mut body = json!({ "fragment": linked, "op": op });
+        if let Some(on) = on {
+            body["on"] = json!(on);
+        }
+        api.unsigned("POST", "/api/test/fragment", Some(&body))
+    };
+    let by_link = format!("__live?view={token}");
+    let before = Socket::open(api, &linked, &by_link, Some(&eve), None).and_then(|mut sock| sock.until("hello", 5)).map(|h| h["role"].clone()).unwrap_or(Value::Null);
+    lever("hold-live", Some(true))?;
+    let (raced, rotated) = std::thread::scope(|scope| -> Result<(String, u16)> {
+        let opening = scope.spawn(|| match Socket::open(api, &linked, &by_link, Some(&eve), None) {
+            Ok(mut sock) => sock.until("hello", 5).map(|h| format!("opened, {}", h["role"])).unwrap_or_else(|e| format!("{e:#}")),
+            Err(e) => format!("refused: {e:#}"),
+        });
+        // until the upgrade waits there, then the link rotated, then on
+        let mut held = false;
+        for _ in 0..200 {
+            if lever("live-held", None)?.body["held"] == true {
+                held = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        anyhow::ensure!(held, "the upgrade waited at the lever");
+        let rotated = api.signed(&owner, "POST", &format!("/api/f/{linked}/rotate"), Some(&json!({ "scopes": ["view"] })))?;
+        lever("hold-live", Some(false))?;
+        Ok((opening.join().unwrap_or_else(|_| "panicked".to_string()), rotated.status))
+    })?;
+    s.ok(
+        "a socket opened by the share link while the link is rotated opens nothing by it: the link it came by is decided as it opens",
+        vis.status == 200 && before == "viewer" && rotated == 200 && raced.starts_with("refused"),
+        json!({ "before": before, "rotated": rotated, "raced": raced }),
+    );
 
     // presence: whole in hello, then one socket's change at a time
     let mut c = Socket::open(api, &name, "__live", Some(&owner), None)?;
@@ -328,7 +516,7 @@ pub fn live(s: &mut Suite, api: &Api) -> Result<()> {
     let own = n.until("presence", 5)?;
     s.ok("a page hears its own change", own == json!({ "type": "presence", "id": n_hello["id"], "principal": n_hello["principal"], "data": { "name": "new" } }), &own);
     n.close();
-    s.ok("a visitor's socket without a cookie gets one, as a call does", set.iter().any(|c| c.starts_with("fragment_anon=") && c.contains("HttpOnly")), format!("{set:?}"));
+    s.ok("a visitor's socket without a cookie gets one, as a call does", set.iter().any(|c| api::plain_set_cookie(c).starts_with("fragment_anon=") && c.contains("HttpOnly")), format!("{set:?}"));
     let timing = Socket::accepted_timing(api, &name, "__live", None)?;
     let parts = crate::api::timing_parts(&timing);
     s.ok("a socket's accept says what it waited on (Server-Timing): who it is, and the accept", ["identity", "accept"].iter().all(|p| parts.iter().any(|w| w == p)), &timing);
@@ -745,18 +933,34 @@ fn apps_cli(s: &mut Suite, api: &Api, home: &std::path::Path, keys: &Keys) -> Re
     s.cli_json(api, home, &["create", &name, "--template", "blank", "--visibility", "public", "--json"])?;
     let before = api.signed(keys, "GET", &format!("/api/f/{name}/manifest"), None)?;
     s.ok("CLI template creation gives the app its own display name instead of Blank", before.body["meta"]["title"].as_str().is_some_and(|t| !t.is_empty() && t != "Blank"), &before.body);
+    // work waiting on main, undeployed; then a rename (FIN-541)
+    let waiting = api.signed(keys, "POST", &format!("/api/f/{name}/files"), Some(&json!({ "message": "not yet", "files": [{ "path": "site/waiting.txt", "text": "not deployed\n" }] })))?;
+    let pins = api.status(keys, &name)?.body["pins"].clone();
     let renamed = s.cli_json(api, home, &["rename", &name, "Meals this week", "--json"])?;
-    let after = api.signed(keys, "GET", &format!("/api/f/{name}/manifest"), None)?;
+    let status = api.status(keys, &name)?;
+    let served = api.page(&name, "waiting.txt", None)?;
+    s.ok(
+        "CLI rename of an app with undeployed work on main deploys none of it (FIN-541): its pins stay, its page serves nothing of main's, and its name changes",
+        waiting.status == 200 && status.body["pins"] == pins && served.status == 404 && status.body["title"] == "Meals this week",
+        json!({ "pins": [pins, status.body["pins"]], "served": served.status, "title": status.body["title"] }),
+    );
+    // its fragment.json as main holds it (`GET manifest` says its face's title)
+    let file = || api.signed(keys, "GET", &format!("/api/f/{name}/file?path=fragment.json"), None).map(|r| r.text);
+    let after = file()?;
     let again = s.cli_json(api, home, &["rename", &name, "Meals this week", "--json"])?;
-    s.ok("CLI rename deploys the name, preserves the other metadata and is safe to repeat", after.body["meta"]["title"] == "Meals this week" && after.body["meta"]["description"] == before.body["meta"]["description"] && renamed["title"] == again["title"], &after.body);
+    s.ok(
+        "CLI rename commits nothing (its fragment.json as it was), and is safe to repeat",
+        !after.is_empty() && file()? == after && renamed["title"] == again["title"] && api.status(keys, &name)?.body["pins"] == pins,
+        json!({ "manifest": after, "renamed": renamed, "again": again }),
+    );
     let mut titles = vec![];
     for title in ["Meal archive", "Meals this week", "Meals this week"] {
         s.cli_json(api, home, &["rename", &name, title, "--json"])?;
-        let manifest = api.signed(keys, "GET", &format!("/api/f/{name}/manifest"), None)?;
         let status = api.status(keys, &name)?;
-        titles.push(json!({ "wanted": title, "main": manifest.body["meta"]["title"], "live": status.body["title"] }));
+        let listed = super::faces::row(api, keys, &name);
+        titles.push(json!({ "wanted": title, "status": status.body["title"], "list": listed["title"] }));
     }
-    s.ok("CLI rename A to B to A and an immediate repeat each change main and the live display name", titles.iter().all(|r| r["wanted"] == r["main"] && r["wanted"] == r["live"]), json!(titles));
+    s.ok("CLI rename A to B to A and an immediate repeat each change the name its status and list show", titles.iter().all(|r| r["wanted"] == r["status"] && r["wanted"] == r["list"]), json!(titles));
     if s.shoots_cards() {
         let receipt = s.cli_json(api, home, &["preview", &name, "--json"])?;
         s.ok("CLI preview asks for a screenshot and returns its completion receipt", receipt["since"].is_i64() && receipt["live"].is_string(), &receipt);
@@ -783,6 +987,89 @@ fn apps_cli(s: &mut Suite, api: &Api, home: &std::path::Path, keys: &Keys) -> Re
     let out = s.bare_cli().args(["new", ".", "--template", "blank"]).current_dir(&scaffold).output()?;
     let local: Value = serde_json::from_slice(&std::fs::read(scaffold.join("fragment.json"))?)?;
     s.ok("CLI new in the current directory uses that folder's name instead of Blank", out.status.success() && local["meta"]["title"] != "Blank", &local);
+    Ok(())
+}
+
+/// `fragment archive`, `unarchive` and `rm` (Paul, 2026-11-17): archiving
+/// is the caller's own list's, and unarchiving brings it back; `rm` is its
+/// owner's alone, a script's as before (no terminal, no question), and at
+/// a terminal only once its name is typed back.
+fn archive_rm_cli(s: &mut Suite, api: &Api, home: &std::path::Path, keys: &Keys) -> Result<()> {
+    let row = |name: &str| -> Result<Value> {
+        let r = api.signed(keys, "GET", "/api/fragments", None)?;
+        Ok(r.body["fragments"].as_array().and_then(|l| l.iter().find(|f| f["name"] == name).cloned()).unwrap_or(Value::Null))
+    };
+    let name = s.named(api, keys, "cli-shelved")?;
+    s.cli_json(api, home, &["create", &name, "--template", "blank", "--json"])?;
+    let archived = s.cli_json(api, home, &["archive", &name, "--json"])?;
+    let listed = row(&name)?;
+    let unarchived = s.cli_json(api, home, &["unarchive", &name, "--json"])?;
+    let back = row(&name)?;
+    s.ok(
+        "fragment archive archives it in the caller's own list, and fragment unarchive brings it back",
+        archived == json!({ "name": name, "archived": true }) && listed["archived"] == true && unarchived == json!({ "name": name, "archived": false }) && back["archived"] != true && back["name"] == name.as_str(),
+        json!({ "archived": archived, "listed": listed, "unarchived": unarchived, "back": back }),
+    );
+
+    // someone else's CLI: refused, and nothing deleted
+    let other = s.dir("cli-home-other");
+    s.login(api, &other);
+    let out = s.cli(api, &other, &["rm", &name, "--yes", "--json"]);
+    let refused: Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+    let kept = api.status(keys, &name)?;
+    s.ok(
+        "fragment rm by anyone but its owner is refused, and deletes nothing",
+        out.status.code() == Some(1) && ["forbidden", "not_found"].contains(&refused["error"]["code"].as_str().unwrap_or_default()) && kept.status == 200,
+        json!({ "refused": refused, "status": kept.status }),
+    );
+
+    // a script (no terminal) is not asked, as before
+    let gone = s.cli_json(api, home, &["rm", &name, "--json"])?;
+    let after = api.status(keys, &name)?;
+    s.ok(
+        "fragment rm from a script (no terminal) deletes its owner's fragment unasked, as before: 404 after, out of their list",
+        gone == json!({ "deleted": true, "name": name }) && after.status == 404 && row(&name)?.is_null(),
+        json!({ "rm": gone, "status": after.status }),
+    );
+
+    // at a terminal (util-linux `script` gives the CLI one): only its name
+    // typed back deletes it
+    if !cfg!(target_os = "linux") {
+        return Ok(());
+    }
+    let asked = s.named(api, keys, "cli-asked")?;
+    s.cli_json(api, home, &["create", &asked, "--template", "blank", "--json"])?;
+    let at_terminal = |typed: &str| -> Result<(Option<i32>, String)> {
+        let mut child = std::process::Command::new("script")
+            .args(["-qec", &format!("'{}' rm {asked}", s.cli.display()), "/dev/null"])
+            .env("HOME", home)
+            .env("FRAGMENT_HOST", &api.base)
+            .env_remove("FRAGMENT_OUTPUT")
+            .env_remove("XDG_CONFIG_HOME")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        child.stdin.take().expect("its stdin is piped").write_all(typed.as_bytes())?;
+        let out = child.wait_with_output()?;
+        Ok((out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned()))
+    };
+    let (wrong_exit, wrong) = at_terminal("Cli asked\n")?;
+    let still = api.status(keys, &asked)?;
+    let (right_exit, right) = at_terminal(&format!("{asked}\n"))?;
+    let after = api.status(keys, &asked)?;
+    s.ok(
+        "fragment rm at a terminal asks for its name typed back: anything else deletes nothing (exit 2); its name deletes it, saying its files go",
+        wrong_exit == Some(2)
+            && wrong.contains(&format!("Type {asked} to delete it"))
+            && wrong.contains("nothing deleted")
+            && still.status == 200
+            && right_exit == Some(0)
+            && right.contains(&format!("deleted {asked} for everyone in it"))
+            && right.contains("data and files go")
+            && after.status == 404,
+        json!({ "wrong": [wrong_exit, wrong, still.status], "right": [right_exit, right, after.status] }),
+    );
     Ok(())
 }
 
@@ -835,6 +1122,7 @@ pub fn cli(s: &mut Suite, api: &Api) -> Result<()> {
     );
     let keys = s.cli_keys(&home).expect("the CLI logged in");
     apps_cli(s, api, &home, &keys)?;
+    archive_rm_cli(s, api, &home, &keys)?;
     let (name, c) = chat(s, api, &keys, "cli")?;
     let r = s.cli_json(api, &home, &["call", &name, "say", "--input", r#"{"text":"from the cli"}"#, "--id", "cli-1", "--json"])?;
     s.ok("fragment call runs an operation", r["result"]["id"] == 1 && r["replayed"] == false, &r);
@@ -940,32 +1228,34 @@ pub fn cli(s: &mut Suite, api: &Api) -> Result<()> {
             && said.body["records"].as_array().is_some_and(|r| r.iter().filter(|r| r["body"]["text"] == "from mcp").count() == 1),
         json!({ "mcp": wrote, "room": said.body }),
     );
-    // a quote of the book's parts (FIN-443 and FIN-445), through the CLI:
-    // each priced as the ledger charges its row, a part counted by its
-    // units, none said, said so; the lines a person reads printed here
-    let asked = ["fal:image", "1x", "1048576px", "xai", "1", "xai:image", "2x", "google-places:photo", "firecrawl:credit", "5credits", "elevenlabs:speech", "200chars", "fal:image"];
+    // a quote of the vendors' units (FIN-616), through the CLI: each priced
+    // as the ledger charges its row, a unit its vendor counts, none said,
+    // said so; the lines a person reads printed here
+    let asked = ["fal:flux-2-klein-9b", "1x", "2units", "xai:tick", "1234500ticks", "perplexity:call", "2x", "firecrawl:credit", "5credits", "elevenlabs:character", "200chars", "fal:flux-2-klein-9b"];
     let said = s.cli(api, &home, &[&["quote"][..], &asked].concat());
     let lines = String::from_utf8_lossy(&said.stdout).into_owned();
     println!("      (fragment quote {}:\n{})", asked.join(" "), lines.lines().map(|l| format!("        {l}")).collect::<Vec<_>>().join("\n"));
     let quoted = s.cli_json(api, &home, &[&["quote"][..], &asked, &["--json"]].concat())?;
     let charge = |key: &str, units: u64| {
-        let (micros, per) = fragment_core::price::default_key_price(key).expect("the book prices each part");
+        let (vendor, unit) = key.split_once(':').expect("a vendor's unit");
+        let c = fragment_core::catalog::default_charges(vendor).into_iter().find(|c| c.unit == unit).expect("the book prices each unit");
+        let (micros, per) = (c.price.micros, c.price.per);
         let book = fragment_core::price::PriceBook { keys: vec![fragment_core::price::KeyPrice { key: key.into(), micros, per }], ..fragment_core::price::PriceBook::defaults() };
-        book.price(&fragment_core::price::Usage::Key { key: key.into(), units }).expect("a part's row is priced").charge
+        book.price(&fragment_core::price::Usage::Key { key: key.into(), units }).expect("a unit's row is priced").charge
     };
-    let expect = [("fal:image", 1_048_576, 1), ("xai", 1, 1), ("xai:image", 1, 2), ("google-places:photo", 1, 1), ("firecrawl:credit", 5, 1), ("elevenlabs:speech", 200, 1)];
+    let expect = [("fal:flux-2-klein-9b", 2, 1), ("xai:tick", 1_234_500, 1), ("perplexity:call", 1, 2), ("firecrawl:credit", 5, 1), ("elevenlabs:character", 200, 1)];
     let items = quoted["items"].as_array().cloned().unwrap_or_default();
     let priced = expect.iter().zip(&items).all(|((key, units, calls), q)| q["pricedAs"] == *key && q["calls"] == *calls && q["eachMicros"].as_i64() == Some(charge(key, *units)) && q["chargeMicros"].as_i64() == Some(charge(key, *units) * *calls));
     let total: i64 = expect.iter().map(|(key, units, calls)| charge(key, *units) * calls).sum();
     s.ok(
-        "fragment quote prices each of the book's parts as the ledger charges its row: fal's image by its pixels, xAI's X search and its image a call, a Places photo, Firecrawl's credits, speech by its characters; a part counted by its units, none said, is said so",
+        "fragment quote prices each vendor's unit as the ledger charges its row: Klein's units, xAI's ticks, Perplexity's searches a call, Firecrawl's credits, speech by its characters; a unit its vendor counts, none said, is said so",
         said.status.success()
-            && items.len() == 7
+            && items.len() == 6
             && priced
-            && items[6] == json!({ "pricedAs": "fal:image", "calls": 1, "unknown": "no_units" })
+            && items[5] == json!({ "pricedAs": "fal:flux-2-klein-9b", "calls": 1, "unknown": "no_units" })
             && quoted["totalMicros"].as_i64() == Some(total)
             && lines.starts_with(&format!("about {} for what is priced; you ", fragment_core::price::dollars(total)))
-            && lines.contains("  fal:image: say each call's units")
+            && lines.contains("  fal:flux-2-klein-9b: say each call's units")
             && lines.lines().next().is_some_and(|l| l.ends_with(" left this month") && l.rsplit_once('.').is_some_and(|(_, cents)| cents.len() == 2 + " left this month".len())),
         json!({ "said": lines, "quoted": quoted }),
     );
@@ -1139,9 +1429,10 @@ pub fn cli(s: &mut Suite, api: &Api) -> Result<()> {
     s.cli_json(api, &home, &["members", "add", &app, &agent, "--role", "editor", "--json"])?;
     let after = invite(&chat);
     let in_app = invite(&app);
-    let warning = fragment_core::access::TRUST_WARNING;
+    let warning = fragment_core::permit::asked_here("your agent");
+    let warning = warning.as_str();
     s.ok(
-        "fragment members add <email> on a chat its owner's agent is in says people in it can talk to their agent; on that chat before the agent is in, and on an app it is in, it does not",
+        "fragment members add <email> on a chat its owner's agent is in says people in it can ask their agent; on that chat before the agent is in, and on an app it is in, it does not",
         before.starts_with("invited ")
             && !before.contains(warning)
             && after.starts_with("invited ")

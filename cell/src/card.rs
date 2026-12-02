@@ -42,7 +42,7 @@
 use std::time::Duration;
 
 use fragment_core::card::{self, Cards, Fault, Heard, Next, Outcome, Pace, Skip, Verdict};
-use fragment_core::site::VIEW_COOKIE;
+use fragment_core::site::{self, VIEW_COOKIE};
 use fragment_core::ledger::{Refused, Spend};
 use fragment_core::price::Usage;
 use fragment_proto::{ErrorCode, PageErrorKind, Role, Visibility};
@@ -97,6 +97,20 @@ impl FragmentCell {
             self.keep_cards(&cards)?;
         }
         Ok(())
+    }
+
+    /// What its page is shot at: live's commit, or, a blessed fragment run
+    /// from the release before its first file (`Stage::runs_release`), its
+    /// template's release (`<template>@<release>`'s), which a platform
+    /// deploy moves as a deploy moves live.
+    pub(crate) fn page_version(&self) -> CellResult<Option<String>> {
+        if let Some(live) = self.meta(MetaKey::PinLive)? {
+            return Ok(Some(live));
+        }
+        if !self.stage()?.runs_release() {
+            return Ok(None);
+        }
+        Ok(self.meta(MetaKey::Blessed)?.and_then(|b| b.split_once('@').map(|(_, release)| release.to_string())))
     }
 
     /// Main moved (plane.rs `interpret`): the card of live as it is is
@@ -202,8 +216,9 @@ impl FragmentCell {
 
     /// The page a shot of this fragment opens now, or why it gets none: its
     /// kind and visibility (`card::visitor`), its own origin, and its
-    /// owner's ledger, asked as a create is (a guest makes nothing; past the
-    /// overdraft, nothing new is made). A ledger that does not answer
+    /// owner's ledger, asked as a write is (a ledger with no plan pays for
+    /// nothing; past the overdraft, nothing is written; a canceled seat's
+    /// app, made before, still gets its card). A ledger that does not answer
     /// refuses none, as for writes.
     async fn card_page(&self) -> CellResult<Result<card::Visit, Skip>> {
         let visitor = match card::visitor(self.kind()?, self.visibility()?) {
@@ -212,9 +227,9 @@ impl FragmentCell {
         };
         let origin = self.cfg.outside_origin(&self.name()?);
         let owner = self.must(MetaKey::Owner)?;
-        match crate::ledger::ask(&self.env, &owner, &MaySpend { spend: Spend::Create, fragment: None, by_owner: true }).await {
+        match crate::ledger::ask(&self.env, &owner, &MaySpend { spend: Spend::Write, fragment: None, by_owner: true }).await {
             Ok(_) => {}
-            Err(e) if matches!(e.refused, Some(Refused::GuestCreates | Refused::GuestPayer | Refused::ReadOnly { .. })) => return Ok(Err(Skip::OwnerPays)),
+            Err(e) if matches!(e.refused, Some(Refused::GuestPayer | Refused::ReadOnly { .. })) => return Ok(Err(Skip::OwnerPays)),
             Err(e) => console_error!("{}", json!({ "event": "card.standing-unknown", "message": e.message })),
         }
         Ok(Ok(card::visit(&origin, visitor, &self.must(MetaKey::ViewToken)?)))
@@ -266,7 +281,7 @@ impl FragmentCell {
             return Err(CellError::new(code, skip.message()));
         }
         // read after the ledger's answer, as one stretch: a deploy meanwhile is the live asked of
-        let Some(live) = self.meta(MetaKey::PinLive)? else {
+        let Some(live) = self.page_version()? else {
             return Err(CellError::invalid("nothing is deployed yet: a card is a shot of the live page"));
         };
         let mut cards = self.cards()?;
@@ -432,13 +447,15 @@ async fn shoot(cdp: &mut Cdp<'_>, page: &card::Visit, deadline: i64) -> Result<V
         cdp.call(&format!("{domain}.enable"), json!({}), deadline).await?;
     }
     // a link holder's share link, as its `?view=` would have left it: the
-    // origin's HttpOnly cookie, so the page opens at a URL with no token.
+    // origin's HttpOnly cookie (`__Host-` over https, at the origin's
+    // root, as serve.rs sets it), so the page opens at a URL with no token.
     // Setting a cookie needs no `Network.enable`, whose events would count
     // toward the shot's messages (`CDP_MESSAGES_MAX`).
     if let Some(token) = &page.view_token {
+        let https = page.url.starts_with("https://");
         let cookie = json!({
-            "name": VIEW_COOKIE, "value": token, "url": page.url,
-            "httpOnly": true, "secure": page.url.starts_with("https://"), "sameSite": "Lax",
+            "name": site::cookie_name(VIEW_COOKIE, https, "/"), "value": token, "url": page.url, "path": "/",
+            "httpOnly": true, "secure": https, "sameSite": "Lax",
         });
         let set = cdp.call("Network.setCookie", cookie, deadline).await?;
         if set["success"] == false {

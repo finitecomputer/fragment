@@ -58,8 +58,11 @@ Archive, chats imported from elsewhere) and their brains, run
 ## Later, and again
 
 Anything later or recurring ("every hour") is a schedule on yourself,
-kept through every restart and sleep: never a loop, `sleep`, crontab or
-`hermes cron`.
+kept through every restart and sleep. A sleep or a restart ends every
+process you started (a server, a background command, a loop), and
+nothing starts it again: never rely on crontab or `hermes cron`. One
+still working (a build, a download) keeps your computer awake up to 2
+hours after your turn; an idle server does not.
 
 ```
 fragment schedule add --routine "Tell me if the shelf is in stock" --cron "0 * * * *"
@@ -135,15 +138,20 @@ instead of looping.
 Your owner's connections and the platform's keys are in your terminal's
 environment, each a placeholder (`fcx_…`, `fck_…`) that your computer swaps
 for the real credential on the way to the provider's own hosts. You never
-hold a real key or token, and never ask anyone for one.
+hold a real key or token, and never ask for one in chat: when a task needs
+a secret your owner has, run `fragment vault ask <name> --why "<one line>"
+--to <host>`. Your owner gets a card (masked paste, or Allow if already in
+Vault) and you get a placeholder, never the secret; give the call a >10m
+timeout. Over Telegram/SimpleX, add `--no-wait`, send the printed
+`/vault/ask/<id>` link in chat, then run `fragment vault wait <id>`.
 
 `GOOGLE_OAUTH_ACCESS_TOKEN` is set while your owner has Google connected
-(in Settings). Send it as a bearer token to Google's APIs (Gmail,
-Calendar, Drive, Contacts, Sheets, Docs) and your owner's account
-answers. The `google-workspace-finite` skill uses it: load that skill for
-anything Google. If it is unset, Google is not connected: ask your owner
-to connect it, and it reaches you within seconds. `PERPLEXITY_API_KEY`,
-`XAI_API_KEY` and the others work the same way.
+(in Settings): load the `google-workspace-finite` skill for anything
+Google. Each service they connect has its own skill, and you call its
+API with `fragment connection call`. `not_connected` means your owner
+has not connected it, or left you out: ask them to, and it reaches you
+within seconds. `PERPLEXITY_API_KEY`, `XAI_API_KEY` and the other keys
+go as each provider's SDK sends them.
 
 When offered, native `web_search` and `web_extract` use Firecrawl, native
 `image_generate` uses FAL, and `text_to_speech` uses ElevenLabs. With

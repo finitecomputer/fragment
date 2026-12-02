@@ -21,8 +21,9 @@ by agent (multiple agents supported), with History, Your Apps and Settings. Chat
 sidebar left, title, search/new chat and Your Apps right; chat actions live in the
 agent hero menus in the sidebar and chat-row context menus, with no chat ellipsis; Your Apps uses a native list over the shared photo background
 and Add an app opens the built-in prompt sheet, without a separate suggestion empty state.
-Your Apps has Manage Apps at top right, with all apps (including hidden and archived)
-searchable in a native sheet. Per-app settings mirror web sharing and permissions,
+Your Apps sorts (list order, name, recently opened on this iPhone) and filters
+(kind, Made by Me or Shared with Me as the web's Apps tabs, hidden and archived)
+from one menu beside its search; Settings has Manage Apps, every app searchable. Per-app settings mirror web sharing and permissions,
 personal show/hide/archive, naming, icons and preview generation.
 Use system typography and system glass controls, a single glass composer with
 aligned 44-point controls and no recipient caption, and actual fragment icons
@@ -56,7 +57,7 @@ The live service uses these routes already (`docs/api.md` is authoritative):
 | Earlier messages | `GET /api/f/{chat}/channels/chat?before=&limit=50`; never advance live cursors from this page |
 | List invalidation | `GET /api/fragments/watch`; refetch the authenticated list on `changed`, a burst as one read 200 ms after (the web's `LIST_SETTLE_MS`) |
 | What the person is told | `GET /api/notices` with every list read (a 404, a platform from before it: none): each notice drawn the same way whatever its `kind`, which is never read; an action posts its `body` to its `post` route, then reads again, or opens its `open` page; `until` is counted down to and the notice dropped as it passes; while an action of a notice is out, every action of it is off; a refused action says the server's words under its notice, and, once the notice is gone (an invite taken back), on a line of its own until OK; one that must be answered (`mustAnswer`) shows alone in a full-screen cover, never in the band, until the read after one of its actions has it no more, a read that failed said in it with Try again (`ios/Sources/Notices.swift`, as the web's band and its cover) |
-| Chat title | A chat of the person's still titled "New chat" with a message: `GET /api/f/{chat}/channels/chat?after=0&limit=20`, then its manifest's `meta.title` from its first line with words (48 characters at most), written and deployed only if the manifest still says "New chat" (the web's `titleFromFirst`) |
+| Chat title | A chat of the person's still titled "New chat" with a message: `GET /api/f/{chat}/channels/chat?after=0&limit=20`, then its face's title from its first line with words (48 characters at most), `PUT /api/f/{chat}/face` with `was: "New chat"`, so a rename made meanwhile is kept (the web's `titleFromFirst`) |
 | Launcher search | `GET /api/search?q=` → fragments by title/label and messages by text, archived included; a message result opens its conversation |
 | Read marker | `PUT /api/fragments/{chat}/seen`, after the visible chat catches up |
 | App URL | `GET /api/f/{name}/status` → `urls.canonical` |
@@ -129,7 +130,13 @@ reports main-frame HTTP errors, and supports swipe dismissal; each opening is a
 new redemption. It holds that fragment's pages alone (`WebLinks`): a link, a new
 window or a script's navigation to another address leaves it, a fragment of the
 person's opening in the app as a chat's link opens one (its own redemption) and
-anything else in the system's browser; the platform's own page, where a page whose
+any other web address in the system's browser. Another scheme (`mailto:`, `tel:`,
+`sms:`, an app's own links) goes to its app only once the person says so: "Open in
+your phone app?", naming the app (`WebLinks.opener`; theirs where they choose a
+default) and showing the address, tapped or not, as WebKit reports a script's click
+as a tap. One question shows at a time, and one that can't show, or goes unanswered,
+opens nothing.
+The platform's own page, where a page whose
 sign-in ended is sent, is said so, and Try again asks for a new redemption.
 Reload reloads the page it is at, never the spent redemption. Share gives that
 page's address alone: its origin and path, with no query, hash, user, password or
@@ -200,8 +207,8 @@ still in flight for one no longer shown is never kept. A chat opened is loading
 shown at its end at once: never as an empty chat, nor its backlog streaming in. No
 turn is said to run while no connection is open, nor until each connection has
 read its `work`, so a catch-up's replayed start never shows as running. Titling
-checks the manifest it read, not its write, as the web's does: a rename landing
-between them is overwritten, as `POST files` takes no expectation. Its view observes what each part draws (rows, drafts,
+asks its face to take the title only while it is "New chat" (`was`), as the
+web's does: a rename landing meanwhile is kept. Its view observes what each part draws (rows, drafts,
 running turns), each set only when it changes, so a reply's words redraw that
 reply alone. Pictures are read once a session, kept by their versioned URL. Links
 in a message are found as the web's renderer finds them (bare http(s) URLs too)

@@ -22,6 +22,9 @@
 //!   POST /auth/fragment?name=&return=      the yes (remembered), then the redemption
 //!   POST /auth/fragment/invite?name=&return=   that invite's yes, then the redemption as a
 //!                                 member; or its no, then the platform's page
+//!   GET  /auth/fragment/ask?name=&return=  "You don't have access to X": a request to its owner
+//!                                 (`ask`, FIN-502); an invite waiting, that invite instead
+//!   POST /auth/fragment/ask?name=&return=  the request, kept against its owner, who is told
 //!   GET  /auth/frame?name=&return=         the same for a frame of the platform's own page (the
 //!                                 shell's tabs), as Fetch Metadata says it is: a frame redemption
 //!                                 bound to the platform's origin; a note in the frame, and a word
@@ -90,6 +93,7 @@ use crate::routed::{Credential, Signed};
 use crate::{share, Fetched};
 use fragment_core::gather::Gathered;
 
+mod ask;
 mod invite;
 
 pub const SESSION_COOKIE: &str = "fragment_session";
@@ -127,7 +131,7 @@ pub(crate) fn trip_spent(trip: Trip, url: &Url) -> String {
 
 /// A round trip coming back to the browser that began it: the only thing
 /// that finishes one. What finishes a round trip takes it by value
-/// (`calls::Exchange::of`, `computer::SignedIn::of`), never a state read
+/// (`calls::Exchange::of`, `vault::SignedIn::of`), never a state read
 /// from a URL. Its fields are private to this module, it is neither
 /// `Clone` nor `Deserialize`, and only `trip_bound` makes one, from the
 /// request's own cookie; xtask's `a_round_trip_is_bound_only_by_its_request`
@@ -170,18 +174,10 @@ pub(crate) fn secure(url: &Url) -> bool {
     url.scheme() == "https"
 }
 
-/// A session cookie's name: `__Host-` first wherever it can be (https,
-/// `Path=/`). Every fragment's page shares its domain (`fragment.boats`)
-/// with the others, and may set a cookie for all of it; a browser takes a
-/// `__Host-` cookie only host-only and Secure, so none such can stand in
-/// for the platform's session or another fragment's. The session is read
-/// under that name only.
+/// A session cookie's name: `__Host-` first wherever it can be
+/// (`site::cookie_name`). The session is read under that name only.
 fn cookie_name(base: &str, secure: bool, path: &str) -> String {
-    if secure && path == "/" {
-        format!("__Host-{base}")
-    } else {
-        base.to_string()
-    }
+    site::cookie_name(base, secure, path)
 }
 
 pub fn set_cookie(base: &str, value: &str, path: &str, max_age_s: i64, secure: bool) -> String {
@@ -372,8 +368,16 @@ async fn begin(env: &Env, cfg: &Config, url: &Url, trip: Trip) -> CellResult<Res
 async fn callback(req: &Request, env: &Env, cfg: &Config, url: &Url) -> CellResult<Response> {
     let workos = crate::keys::workos(env, cfg).await?;
     if let Some(error) = query(url, "error") {
+        // why, in the words of this browser's own sign-in's provider (the
+        // identity door's explanations, WorkOS's); a link's that no sign-in
+        // here began are its maker's, and the logs' alone
+        // (`public_error::oauth_description`)
         let why = query(url, "error_description").unwrap_or_default();
-        return page(400, "Sign-in did not finish", &format!("<p>WorkOS said <code>{}</code>: {}</p><p><a href=\"/auth/login\">Try again</a></p>", esc(&error), esc(&why)));
+        crate::error::vendor_said("WorkOS", "sign-in redirect", 400, &format!("{error}: {why}"));
+        let bound = trip_bound(req, url, &[Trip::SignIn, Trip::Switch])?.is_some();
+        let named = fragment_core::public_error::oauth_error(&error).map(|c| format!(" (<code>{c}</code>)")).unwrap_or_default();
+        let said = fragment_core::public_error::oauth_description(&why, bound).map(|w| format!("<p>{}</p>", esc(&w))).unwrap_or_default();
+        return page(400, "Sign-in did not finish", &format!("<p>The sign-in was not completed{named}.</p>{said}<p><a href=\"/auth/login\">Try again</a></p>"));
     }
     let Some(bound) = trip_bound(req, url, &[Trip::SignIn, Trip::Switch])? else {
         return page(400, "Sign-in did not start here", "<p>This sign-in began in another browser, or too long ago.</p><form method=\"get\" action=\"/auth/login\"><button type=\"submit\">Start again</button></form>");
@@ -398,8 +402,11 @@ async fn callback(req: &Request, env: &Env, cfg: &Config, url: &Url) -> CellResu
             &[set_cookie(SESSION_COOKIE, &token, "/", crate::registry::SESSION_TTL_MS / 1000, secure(url)), spent],
         ),
         // WorkOS signed the browser in again as whoever it last was: that
-        // session ends there, and the next sign-in asks who is signing in
-        calls::Exchanged::Held { workos_sid } => redirect(&workos_logout(workos.api, &workos_sid, &cfg.platform()), &[spent]),
+        // session ends there, and the next sign-in asks who is signing in.
+        // The switch stays bound, unspent (`answered_from_held`): its page's
+        // Continue, pressed while this answer was under way, comes back with
+        // the same state.
+        calls::Exchanged::Held { workos_sid } => redirect(&workos_logout(workos.api, &workos_sid, &cfg.platform()), &[]),
     }
 }
 
@@ -446,19 +453,28 @@ pub async fn platform(mut req: Request, env: &Env, ctx: &Context, cfg: &Config, 
                 let Some(token) = cookie_of(&req, SESSION_COOKIE, secure(url), "/")? else { return signed_out() };
                 match mint_for(env, url, Minter::Session(&token), &name, &back, None, Asking::InviteFirst).await? {
                     Minting::Redeem(redeem) => to_signin(env, cfg, url, &name, &redeem).await,
-                    Minting::Ask(who, email, Some(waiting)) => invite::page(&token, &who, email.as_deref(), &name, &back, &address_query(cfg, url), &waiting),
-                    Minting::Ask(who, email, None) => consent_page(&token, &who, email.as_deref(), &name, &back, &address_query(cfg, url)),
+                    Minting::Ask(who, email, Some(waiting), _) => invite::page(&token, &who, email.as_deref(), &name, &back, &address_query(cfg, url), &waiting),
+                    Minting::Ask(who, email, None, life) => consent_page(&token, &who, email.as_deref(), &name, &back, &address_query(cfg, url), life),
                     Minting::SignedOut => signed_out(),
                 }
             }
             (Method::Post, ["auth", "fragment", "invite"]) => invite::answered(&mut req, env, cfg, url).await,
+            (Method::Get, ["auth", "fragment", "ask"]) => ask::page(&req, env, cfg, url).await,
+            (Method::Post, ["auth", "fragment", "ask"]) => ask::asked(&mut req, env, cfg, url).await,
             (Method::Post, ["auth", "fragment"]) => {
                 let (name, back) = fragment_asked(url)?;
-                let (session, _, _) = match share::poster(&mut req, env, url, &platform, &format!("consent:{name}")).await? {
+                let (session, _, fields) = match share::poster(&mut req, env, url, &platform, &format!("consent:{name}")).await? {
                     Ok(posted) => posted,
                     Err(page) => return Ok(page),
                 };
-                let given = calls::Mint { token: Some(session), key: None, fragment: name.clone(), return_to: back, consent: Consent::Given, embedder: None, invite_first: false };
+                // the life the page asked about: a yes to it holds only while
+                // it is still the name's (`site_signin::still_its_life`); a
+                // page naming none (one shown before pages named it) asks again
+                let Some(life) = fields.get("life").and_then(|l| l.parse::<u64>().ok()) else {
+                    return share::sheet_page(400, "Not signed in", "<p>This page is out of date: open the app again to continue.</p>", false);
+                };
+                let life = Some(life);
+                let given = calls::Mint { token: Some(session), key: None, fragment: name.clone(), return_to: back, consent: Consent::Given, embedder: None, invite_first: false, life };
                 let minted = ask_registry(env, &given).await?;
                 Ok(to_signin(env, cfg, url, &name, minted.redeem.as_deref().ok_or_else(|| CellError::host("a given mint answered no redemption"))?).await?.with_status(303))
             }
@@ -679,7 +695,7 @@ pub(crate) async fn key_session(mut req: Request, env: &Env, cfg: &Config, url: 
     let asking = if asked.consent { Asking::Given } else { Asking::Remembered };
     crate::json_response::json_response(&match mint_for(env, url, Minter::Key(&key), name, &back, None, asking).await? {
         Minting::Redeem(redeem) => serde_json::json!({ "consentRequired": false, "url": format!("{canonical}__signin?token={redeem}") }),
-        Minting::Ask(_, email, _) => serde_json::json!({ "consentRequired": true, "canonical": canonical, "email": email }),
+        Minting::Ask(_, email, _, _) => serde_json::json!({ "consentRequired": true, "canonical": canonical, "email": email }),
         Minting::SignedOut => return Err(CellError::new(ErrorCode::Unauthenticated, "this key is no one's, or was revoked: pair the app again")),
     })
 }
@@ -702,8 +718,9 @@ enum Minting {
     /// Nothing yet: the fragment is not the person's, nor shared with them,
     /// and they have not said yes to it (whom to ask, and their email); or
     /// an invite to it waits on their emails (`Asking::InviteFirst`), for
-    /// their yes (a row of `GET /api/invites`).
-    Ask(Signed, Option<String>, Option<serde_json::Value>),
+    /// their yes (a row of `GET /api/invites`); and the name's life the
+    /// asking read (`Minted::life`), which a yes on its page names.
+    Ask(Signed, Option<String>, Option<serde_json::Value>, u64),
     /// The platform session ended, or never began (the key is no one's).
     SignedOut,
 }
@@ -734,7 +751,7 @@ async fn mint_for(env: &Env, url: &Url, by: Minter<'_>, name: &str, back: &str, 
         Minter::Session(token) => (Some(token.to_string()), None),
         Minter::Key(key) => (None, Some(key.to_string())),
     };
-    let mint = |consent, invite_first| calls::Mint {
+    let mint = |consent, invite_first, life| calls::Mint {
         token: token.clone(),
         key: key.clone(),
         fragment: name.to_string(),
@@ -742,8 +759,9 @@ async fn mint_for(env: &Env, url: &Url, by: Minter<'_>, name: &str, back: &str, 
         consent,
         embedder: embedder.map(str::to_string),
         invite_first,
+        life,
     };
-    let first = mint(if asking == Asking::Given { Consent::Given } else { Consent::Remembered }, asking == Asking::InviteFirst);
+    let first = mint(if asking == Asking::Given { Consent::Given } else { Consent::Remembered }, asking == Asking::InviteFirst, None);
     let minted = match ask_registry(env, &first).await {
         Err(e) if e.code == ErrorCode::Unauthenticated => return Ok(Minting::SignedOut),
         minted => minted?,
@@ -753,14 +771,16 @@ async fn mint_for(env: &Env, url: &Url, by: Minter<'_>, name: &str, back: &str, 
     }
     // silent on their own fragments and those shared with them, which know
     // them already (docs/api.md, Asking first): the fragment is asked that
-    // alone
-    let who = Signed::new(minted.identity, key.clone());
+    // alone, and the member minted only while the name's life is still the
+    // one the first mint read, before the fragment was asked
+    // (`site_signin::still_its_life`)
+    let (who, life) = (Signed::new(minted.identity, key.clone()), minted.life);
     match share::ask::<serde::de::IgnoredAny>(env, url, name, &who, Method::Get, "/signin/known", None).await {
         Ok(_) => {
-            let minted = ask_registry(env, &mint(Consent::Member, false)).await?;
+            let minted = ask_registry(env, &mint(Consent::Member, false, Some(life))).await?;
             Ok(Minting::Redeem(minted.redeem.ok_or_else(|| CellError::host("a member's mint answered no redemption"))?))
         }
-        Err(e) if matches!(e.code, ErrorCode::Forbidden | ErrorCode::Unauthenticated) => Ok(Minting::Ask(who, minted.email, minted.invite)),
+        Err(e) if matches!(e.code, ErrorCode::Forbidden | ErrorCode::Unauthenticated) => Ok(Minting::Ask(who, minted.email, minted.invite, life)),
         Err(e) => Err(e),
     }
 }
@@ -864,7 +884,7 @@ fn frame_note(platform: &str, name: &str, back: &str, why: Unsigned) -> CellResu
 /// sharing page's protections (share.rs): unframed, a form token, a button
 /// that arms after a moment. Its form redirects on to the fragment's
 /// origin, so it has no forms-here rule.
-fn consent_page(session: &str, who: &Signed, email: Option<&str>, name: &str, back: &str, address: &str) -> CellResult<Response> {
+fn consent_page(session: &str, who: &Signed, email: Option<&str>, name: &str, back: &str, address: &str, life: u64) -> CellResult<Response> {
     let label = share::label(name);
     let you = match email {
         Some(e) => esc(e),
@@ -872,7 +892,7 @@ fn consent_page(session: &str, who: &Signed, email: Option<&str>, name: &str, ba
     };
     let body = format!(
         "<p><b>{l}</b> (<code>{n}</code>) is not yours, and no one shared it with you. Continuing lets its author's code know who you are: {you}.</p>\
-         <form method=\"post\" action=\"/auth/fragment?name={qn}&amp;return={qb}{address}\"><input type=\"hidden\" name=\"form\" value=\"{f}\"><button data-arm disabled>Continue as {you}</button></form>\
+         <form method=\"post\" action=\"/auth/fragment?name={qn}&amp;return={qb}{address}\"><input type=\"hidden\" name=\"form\" value=\"{f}\"><input type=\"hidden\" name=\"life\" value=\"{life}\"><button data-arm disabled>Continue as {you}</button></form>\
          <p class=\"hint\">Asked once for each fragment; signing out of it there makes it ask again. Or <a href=\"/\">go back</a>.</p>",
         l = esc(label),
         n = esc(name),
@@ -889,8 +909,10 @@ fn consent_page(session: &str, who: &Signed, email: Option<&str>, name: &str, ba
 /// (`/auth/frame`). A link to open the fragment in a tab of its own, and a
 /// word to the page around it (`{fragment: "signin-blocked", name, why:
 /// "cookies"}`; the platform's own notes say the other whys). It holds
-/// nothing but the link, so any page may frame it, and the word goes to
-/// whichever page that is: it names only the fragment that page framed.
+/// nothing but the link, so any page may frame it (`frame-ancestors *`,
+/// said so that the host's floor, `framing_floor`, leaves it framable),
+/// and the word goes to whichever page that is: it names only the
+/// fragment that page framed.
 fn blocked(cfg: &Config, url: &Url, name: &str, back: &str) -> CellResult<Response> {
     let label = esc(share::label(name));
     let open = format!("{}__signin?return={}", cfg.canonical(url, name), enc(back));
@@ -903,6 +925,7 @@ fn blocked(cfg: &Config, url: &Url, name: &str, back: &str) -> CellResult<Respon
     let h = Headers::new();
     h.set("content-type", "text/html; charset=utf-8")?;
     h.set("cache-control", "no-store")?;
+    h.set("content-security-policy", "frame-ancestors *")?;
     Ok(Response::ok(html(&format!("{} is signed out here", share::label(name)), &body))?.with_headers(h))
 }
 
@@ -919,7 +942,8 @@ pub(crate) fn is_refusal(code: ErrorCode) -> bool {
 /// at once on the person's own fragments and those shared with them, after
 /// asking on anyone else's, and through sign-in first when signed out
 /// (`/auth/fragment`). Anything else says what happened and what to do:
-/// sign in, ask its owner, or, when a `?view=` opened nothing, ask for the
+/// sign in, ask its owner (Request access, the platform's page:
+/// auth/ask.rs), or, when a `?view=` opened nothing, ask for the
 /// new link; the platform's own reason under it. From a frame, where
 /// neither sign-in nor the platform's pages show, its links open a tab.
 pub(crate) fn refused(cfg: &Config, url: &Url, name: &str, rest: &str, framed: bool, e: &CellError) -> CellResult<Response> {
@@ -952,7 +976,9 @@ pub(crate) fn refused(cfg: &Config, url: &Url, name: &str, rest: &str, framed: b
         ("You need to sign in".to_string(), format!("<p>Sign in to open <b>{l}</b>.</p>{why}<p>{sign_in}</p>"))
     } else {
         let sign_out = a(&format!("{base}__signout"), &format!("Sign out of {label}"));
-        (format!("You don't have access to {label}"), format!("<p>Ask {ask} to share it with you.</p>{why}<p>{home} · {sign_out}</p>"))
+        // the platform's page asks its owner (auth/ask.rs), or shows an invite waiting
+        let request = a(&format!("{}/auth/fragment/ask?name={name}&return={}{}", cfg.platform(), enc(&back), address_query(cfg, url)), "Request access");
+        (format!("You don't have access to {label}"), format!("<p>Ask {ask} to share it with you: {request}.</p>{why}<p>{home} · {sign_out}</p>"))
     };
     // A page refused as signed out in a frame says so to the page around
     // it, the platform's alone (`{fragment: "signin-blocked", name, why:

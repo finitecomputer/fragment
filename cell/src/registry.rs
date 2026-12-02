@@ -45,6 +45,7 @@ use crate::js;
 pub(crate) const PROFILES_MAX: usize = 64;
 
 pub(crate) mod admin;
+pub(crate) mod asks;
 pub(crate) mod billing;
 pub(crate) mod calls;
 pub(crate) mod content;
@@ -53,12 +54,13 @@ pub(crate) mod invites;
 pub(crate) mod offers;
 pub(crate) mod orgs;
 pub(crate) mod seats;
+mod seat_log;
 pub(crate) mod trials;
 mod signin;
 mod connection_signin;
 pub(crate) mod wipe;
 use calls::{
-    Active, AddKey, AgentForgotten, ApproveKey, Begin, By, Call, CheckKey, CliBegin, CliCodeOf, EndSession, Exchange, ForgetAgent, Hold, Logout, Lookup, Mint, Picture, PictureOf, Profile, Profiles,
+    Active, AddKey, AgentForgotten, ApproveKey, Begin, By, Call, CheckKey, CliBegin, CliCodeOf, EndSession, Exchange, ForgetAgent, ForgetSite, Hold, Logout, Lookup, Mint, Picture, PictureOf, Profile, Profiles,
     ProfilesAnswer, Redeem, RegisterAgent, Resolve, RevokeKey, Session, SetPicture, SubjectOf, TestHook, View, WipeBegin, WipeBilling, WipeLook, WipeStep,
     DownFor, TEST_DOWN_FOR_MAX, TEST_HOLD_MAX_MS,
 };
@@ -67,7 +69,8 @@ pub use signin::SESSION_TTL_MS;
 /// The fleet's one registry cell.
 pub const NAME: &str = "registry";
 
-#[durable_object]
+// exported by the cell's build alone (lib.rs, "Two Workers, one crate")
+#[cfg_attr(not(feature = "admin"), durable_object)]
 pub struct RegistryCell {
     state: State,
     /// The state as the runtime handed it (what a restart onto a newer
@@ -122,6 +125,7 @@ pub struct RegistryCell {
     schema: crate::schema::Schema,
 }
 
+#[cfg(not(feature = "admin"))]
 impl DurableObject for RegistryCell {
     fn new(state: State, env: Env) -> Self {
         let raw: JsValue = state._inner().into();
@@ -157,6 +161,7 @@ impl DurableObject for RegistryCell {
         if let Some(probed) = crate::routed::probed(&req, &self.schema)? {
             return Ok(probed);
         }
+        seat_log::none_left_open();
         match self.route(req).await {
             Ok(resp) => Ok(resp),
             Err(e) => e.response(),
@@ -169,6 +174,7 @@ impl DurableObject for RegistryCell {
     /// is logged and arms its next itself; failing that too, the alarm
     /// fails and the node retries it.
     async fn alarm(&self) -> Result<Response> {
+        seat_log::none_left_open();
         if self.schema.refused_alarm(&self.state, None).await? {
             return Response::ok("");
         }
@@ -328,6 +334,7 @@ impl RegistryCell {
     /// A statement's rows, each read into `T` (a column that does not fit
     /// its field is a host fault).
     fn rows<T: DeserializeOwned>(&self, q: &str, binds: Vec<SqlStorageValue>) -> CellResult<Vec<T>> {
+        seat_log::refuse(q)?;
         Ok(self.state.storage().sql().exec(q, binds)?.to_array::<T>()?)
     }
 
@@ -338,7 +345,10 @@ impl RegistryCell {
         Ok(rows.pop())
     }
 
+    /// A statement, refused when it writes a seat: those go through their
+    /// log (`seat_exec`).
     fn exec(&self, q: &str, binds: Vec<SqlStorageValue>) -> CellResult<()> {
+        seat_log::refuse(q)?;
         self.state.storage().sql().exec(q, binds)?;
         Ok(())
     }
@@ -598,7 +608,7 @@ impl RegistryCell {
         if agent.kind != IdentityKind::Agent || agent.owner.as_deref() != Some(by.id.as_str()) {
             return Err(CellError::new(ErrorCode::Forbidden, "only an agent's owner holds it"));
         }
-        if b.held.is_some_and(|r| r == Role::Public || r > fragment_core::access::AGENT_ROLE_MAX) {
+        if b.held.is_some_and(|r| r == Role::Public || r > fragment_core::permit::AGENT_ROLE_MAX) {
             return Err(CellError::invalid("an agent is held at viewer or editor"));
         }
         let held = b.held.map_or(SqlStorageValue::Null, |r| r.as_str().into());
@@ -789,6 +799,10 @@ impl RegistryCell {
                 let made = self.rows::<Value>("UPDATE invites_waiting SET role = NULL, title = NULL, sharer = NULL WHERE email = ? RETURNING fragment", vec![email.into()])?;
                 Ok(json!({ "before": made.len() }))
             }
+            TestHook::CompEnds(email) => {
+                let ends = self.rows::<Value>("SELECT until_ms FROM org_members WHERE email = ? AND comped = 1 ORDER BY added_at, id", vec![signin::email_of(&email).unwrap_or_default().into()])?;
+                Ok(json!({ "ends": ends.iter().map(|r| r["until_ms"].clone()).collect::<Vec<_>>() }))
+            }
         }
     }
 
@@ -833,6 +847,9 @@ impl RegistryCell {
         if let Some(answer) = self.invites_route(&path, &bytes).await {
             return answer;
         }
+        if let Some(answer) = self.asks_route(&path, &bytes).await {
+            return answer;
+        }
         if let Some(answer) = self.trials_route(&path, &bytes) {
             return answer;
         }
@@ -867,6 +884,7 @@ impl RegistryCell {
             Exchange::PATH => reply::<Exchange>(self.exchange(body(&bytes)?).await),
             Session::PATH => reply::<Session>(self.session(body(&bytes)?)),
             EndSession::PATH => reply::<EndSession>(self.end_site_session(body(&bytes)?)),
+            ForgetSite::PATH => reply::<ForgetSite>(self.forget_site(body(&bytes)?)),
             Logout::PATH => reply::<Logout>(self.logout(body(&bytes)?)),
             Mint::PATH => reply::<Mint>(self.mint(body(&bytes)?).await),
             Redeem::PATH => reply::<Redeem>(self.redeem(body(&bytes)?)),
@@ -877,6 +895,8 @@ impl RegistryCell {
             WipeBegin::PATH => reply::<WipeBegin>(self.wipe_begin(body(&bytes)?)),
             WipeStep::PATH => reply::<WipeStep>(self.wipe_step(body(&bytes)?)),
             WipeBilling::PATH => reply::<WipeBilling>(self.wipe_billing(body(&bytes)?).await),
+            calls::WipeConnections::PATH => reply::<calls::WipeConnections>(self.wipe_connections(body(&bytes)?)),
+            calls::WipeRevokeNoted::PATH => reply::<calls::WipeRevokeNoted>(self.wipe_revoke_noted(body(&bytes)?)),
             p => Err(CellError::new(ErrorCode::NotFound, format!("no route {p}"))),
         }
     }
