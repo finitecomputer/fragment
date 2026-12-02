@@ -701,6 +701,14 @@ class ContainerHost {
     if (!(ms > 0)) throw new Error("a destroy is bounded");
     this.#destroys++;
     const t0 = this.#clock.now();
+    if (this.#runs && this.#heldUntil - t0 >= ms) {
+      // the lever's snapshot holds it past this bound (known now, on its
+      // clock): it outlives this destroy, which never reaches the runtime,
+      // so no destroy of it is left running into a start after (a move
+      // past both the hold and the bound ends it as that much time would)
+      await new Promise((r) => after(ms, this.#clock, r));
+      return !this.#runs;
+    }
     if (this.#runs) await bounded("the destroy", ms, () => this.#unheld().then(() => this.#c.destroy(reason)), this.#clock).catch(() => {});
     while (this.#runs && this.#clock.now() - t0 < ms) await new Promise((r) => setTimeout(r, 100));
     return !this.#runs;
