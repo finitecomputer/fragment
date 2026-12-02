@@ -104,11 +104,43 @@ final class Library {
     @ObservationIgnored private var held: (page: URL, after: Int)?
     @ObservationIgnored private var settle: Task<Void, Never>?
     @ObservationIgnored private var titling: Set<String> = []
+    /// What this iPhone keeps of Your Apps (`AppsKeptStore`): its sort, and
+    /// when each app was opened. The file is its one authority: an iPad's
+    /// windows each have a library, so it is read as the list is and as
+    /// Your Apps shows, and each change is made to what the file holds.
+    private(set) var appsKept = AppsKept()
+    func readAppsKept(_ api: FragmentAPI) {
+        guard let store = try? AppsKeptStore(api: api) else { return }
+        appsKept = store.load()
+    }
+    /// An app opened on this phone (its sheet shown), kept for Recently
+    /// Opened.
+    func opened(_ app: FragmentSummary, api: FragmentAPI, at when: Date = .now) {
+        guard Self.inYourApps(app) else { return }
+        keep(api) { $0.recording(app.name, at: Int64(when.timeIntervalSince1970 * 1000)) }
+    }
+    /// Your Apps' sort, chosen.
+    func sort(_ sort: AppsSort, api: FragmentAPI) {
+        keep(api) { kept in
+            var kept = kept
+            kept.sort = sort
+            return kept
+        }
+    }
+    /// `change` made to what the file holds, shown at once, and saved. Not
+    /// saved, it still holds for this library: an order is no reason to
+    /// stop an app opening.
+    private func keep(_ api: FragmentAPI, _ change: (AppsKept) -> AppsKept) {
+        let store = try? AppsKeptStore(api: api)
+        appsKept = change(store?.load() ?? appsKept)
+        try? store?.save(appsKept)
+    }
 
     var chats: [FragmentSummary] { fragments.filter { $0.kind == "chat" && $0.archived != true }.sorted { ($0.previewAt ?? 0) > ($1.previewAt ?? 0) } }
-    var allApps: [FragmentSummary] { fragments.filter { ["app", "brain"].contains($0.kind) && $0.name != "add-app" } }
+    /// Whether Your Apps lists it: an app or a brain, never its Add an app.
+    static func inYourApps(_ fragment: FragmentSummary) -> Bool { ["app", "brain"].contains(fragment.kind) && fragment.name != AppsLibraryView.addApp.name }
+    var allApps: [FragmentSummary] { fragments.filter(Self.inYourApps) }
     var apps: [FragmentSummary] { allApps.filter { $0.archived != true } }
-    var shownApps: [FragmentSummary] { apps.filter { $0.dock != false } }
     /// Their own agents first, in their computer's order (its first their
     /// main agent), then any other, in the list's.
     var agents: [FragmentSummary] {
@@ -264,6 +296,8 @@ final class Library {
         return session
     }
     func load(_ api: FragmentAPI) async {
+        // Your Apps' order is there before it first shows
+        readAppsKept(api)
         let requestID = UUID(); loadID = requestID
         begun += 1
         let number = begun
@@ -675,6 +709,8 @@ struct FragmentRoot: View {
         }
         // a fragment an action's answer named, the read after it listing it
         .onChange(of: library.answered) { _, _ in openAnswered() }
+        // every way an app opens (Your Apps, search, a link): Recently Opened
+        .onChange(of: openedApp?.name) { _, _ in if let openedApp { library.opened(openedApp, api: api) } }
         .onChange(of: showingApps) { _, presented in
             if presented { dismissKeyboard() }
         }
