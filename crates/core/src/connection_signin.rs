@@ -62,6 +62,35 @@ pub const TRIM_DISCONNECTS: &str = "DELETE FROM connection_disconnects WHERE iss
 /// Whether a person disconnected an account at a provider: (issuer,
 /// subject, provider, account).
 pub const DISCONNECTED: &str = "SELECT COUNT(*) AS n FROM connection_disconnects WHERE issuer = ? AND subject = ? AND provider = ? AND account = ?";
+/// An import sent to Pipes (FIN-588), written in the turn it is sent,
+/// before it goes: (issuer, subject, until) → its id. `until` is
+/// `IMPORT_HELD_MS` from now, past which it may no longer land. Pipes'
+/// known answer deletes it (`IMPORT_KNOWN`); an unknown one keeps it at
+/// least `UNCERTAIN_HOLD_MS` from then (`IMPORT_UNKNOWN`). A restart of the
+/// Registry, which forgets what `Finishing` held, keeps it too: a wipe
+/// waits while one of the person's is kept (`IMPORTS_HELD`).
+pub const IMPORT_SENT: &str = "INSERT INTO connection_imports (issuer, subject, until) VALUES (?, ?, ?) RETURNING id";
+/// An import Pipes answered with a known outcome (it imported, or was
+/// refused): it lands no later. (id)
+pub const IMPORT_KNOWN: &str = "DELETE FROM connection_imports WHERE id = ?";
+/// An import answered with no known outcome (a timeout, a 5xx, an error):
+/// kept until `UNCERTAIN_HOLD_MS` from its end, or its `until`, the later.
+/// (until, id)
+pub const IMPORT_UNKNOWN: &str = "UPDATE connection_imports SET until = MAX(until, ?) WHERE id = ?";
+/// The imports that may no longer land, gone (now): each import sent
+/// first ends these, so the table holds only the last `IMPORT_HELD_MS`'.
+pub const IMPORTS_PAST: &str = "DELETE FROM connection_imports WHERE until <= ?";
+/// How many imports of a WorkOS user's may still land at Pipes: (issuer,
+/// subject, now).
+pub const IMPORTS_HELD: &str = "SELECT COUNT(*) AS n FROM connection_imports WHERE issuer = ? AND subject = ? AND until > ?";
+/// How many imports of any of a person's WorkOS users may still land at
+/// Pipes: (identity, now).
+pub const IDENTITY_IMPORTS_HELD: &str = "SELECT COUNT(*) AS n FROM connection_imports WHERE (issuer, subject) IN (SELECT issuer, subject FROM subjects WHERE identity = ?) AND until > ?";
+/// How long an import sent may land at Pipes, should no answer say: the
+/// longest it is under way (`DECIDE_WAIT_MS`, more than its at most three
+/// calls to Pipes, each within the vendor's 30 s), then the while one
+/// whose outcome is unknown may still land (`UNCERTAIN_HOLD_MS`).
+pub const IMPORT_HELD_MS: i64 = crate::connection_accounts::DECIDE_WAIT_MS + crate::connection_accounts::UNCERTAIN_HOLD_MS;
 const RESERVED: &[&str] = &["client_id", "redirect_uri", "response_type", "scope", "state", "code_challenge", "code_challenge_method", "code", "code_verifier", "client_secret"];
 
 fn token(s: &str, max: usize) -> bool {
@@ -346,10 +375,14 @@ pub struct Account {
 /// well remove a newer connect's. An import that answered with no known
 /// outcome is no longer under way, and the lasting fence (`FENCE`) holds
 /// against it should it land later.
+/// A wipe (`fence_all`) also waits that import out, by its row
+/// (`IMPORT_SENT`), so a wipe lists the person's accounts only once it
+/// landed or never will (FIN-588).
 /// The Registry keeps it in memory, not a table: each finish runs inside
 /// the Registry and ends with it, so the one a restart starts has none
-/// under way. It holds one entry per finish under way, each gone at its
-/// answer (an exchange and an import, each within its vendor's timeout).
+/// under way; an import it sent before is kept by its row. It holds one
+/// entry per finish under way, each gone at its answer (an exchange and an
+/// import, each within its vendor's timeout).
 #[derive(Debug, Default)]
 pub struct Finishing {
     next: u64,
@@ -416,6 +449,25 @@ impl Finishing {
         for f in self.under_way.iter_mut().filter(|f| f.account == *account && f.step == Step::Exchanging) {
             f.step = Step::Cancelled;
             cancelled += 1;
+        }
+        Ok(cancelled)
+    }
+
+    /// A wipe's fence (FIN-588; `wipe_connections`) of each of a person's
+    /// `accounts` at once, all or none: refused, nothing cancelled, while
+    /// any of them imports, or `held` imports of their WorkOS user's may
+    /// still land at Pipes (`IMPORTS_HELD`: sent, and not known to have
+    /// answered, before a restart too); else each callback exchanging at
+    /// any of them cancelled (how many). Once it answers, no callback begun
+    /// before it lands at Pipes after the wipe lists their accounts there
+    /// (a new one needs a live session, which the wipe's begin ended).
+    pub fn fence_all(&mut self, accounts: &[Account], held: u64) -> Result<usize, Importing> {
+        if held > 0 || self.under_way.iter().any(|f| f.step == Step::Importing && accounts.contains(&f.account)) {
+            return Err(Importing);
+        }
+        let mut cancelled = 0;
+        for a in accounts {
+            cancelled += self.fence(a).expect("none of them imports");
         }
         Ok(cancelled)
     }
@@ -745,6 +797,93 @@ mod tests {
         assert_eq!(f.fence(&a), Ok(0), "once the imports answered, the disconnect goes");
         assert!(f.under_way.is_empty());
         assert_eq!(Finishing::default().fence(&a), Ok(0), "a restarted Registry has none under way");
+    }
+
+    /// Goal: a wipe never lists a person's accounts at Pipes while an
+    /// import of theirs may land after (FIN-588): its fence of every
+    /// connection of theirs is refused while one imports at any, and
+    /// changes nothing then (no callback cancelled); once none does, each
+    /// exchanging is cancelled and imports nothing, and another person's
+    /// is untouched. Method: imports and exchanges at two providers.
+    #[test]
+    fn a_wipes_fence_waits_for_every_import_and_cancels_every_exchange() {
+        let (mail, drive, other) = (account("user-a", "mail"), account("user-a", "drive"), account("user-b", "mail"));
+        let theirs = [mail.clone(), drive.clone()];
+        let mut f = Finishing::default();
+        let (importing, exchanging, others) = (f.begin(drive.clone()), f.begin(mail.clone()), f.begin(other.clone()));
+        assert!(f.may_import(importing));
+        assert_eq!(f.fence_all(&theirs, 0), Err(Importing), "an import at drive refuses the wipe's fence");
+        assert!(f.may_import(exchanging), "a refused fence cancelled nothing: mail's exchange still imports");
+        assert_eq!(f.fence_all(&theirs, 0), Err(Importing));
+        f.end(importing);
+        f.end(exchanging);
+        let late = f.begin(mail.clone());
+        assert_eq!(f.fence_all(&theirs, 1), Err(Importing), "none under way, but an import of theirs held (its row) refuses it too, and cancels nothing");
+        assert_eq!(f.fence_all(&theirs, 0), Ok(1), "no import under way nor held: mail's exchange cancelled");
+        assert!(!f.may_import(late), "it imports nothing after the wipe's fence");
+        assert!(f.may_import(others), "another person's callback imports");
+        assert_eq!(f.fence_all(&[], 0), Ok(0), "no connections: nothing fenced");
+        assert_eq!(Finishing::default().fence_all(&theirs, 0), Ok(0), "a restarted Registry has none under way");
+    }
+
+    /// Goal: an import sent to Pipes may land there until Pipes answers it
+    /// with a known outcome, or, unknown (a timeout or a fault after it was
+    /// sent), until its hold runs out, a restart of the Registry between or
+    /// not (FIN-588): a wipe neither fences, lists nor ends the person
+    /// meanwhile, of one account or several; one Pipes answered holds
+    /// nothing; another person's, or another issuer's, holds none of
+    /// theirs; and past ones go. Method: the import rows on the migrated
+    /// Registry schema, asked by a `Finishing` as a restarted Registry's
+    /// (none under way), either side of each hold.
+    #[test]
+    fn a_wipe_waits_out_an_import_sent_even_across_a_restart() {
+        use crate::connection_accounts::UNCERTAIN_HOLD_MS as HOLD;
+        use rusqlite::{Connection, params};
+        let db = Connection::open_in_memory().unwrap();
+        for step in crate::migrate::REGISTRY.steps {
+            db.execute_batch(step.sql).unwrap();
+        }
+        for (identity, issuer, subject) in [("person-a", "issuer", "user-a"), ("person-b", "issuer", "user-b")] {
+            db.execute("INSERT INTO subjects (issuer, subject, identity, linked_at, email, signed_in_at) VALUES (?, ?, ?, 0, '', 0)", params![issuer, subject, identity]).unwrap();
+        }
+        let sent = |issuer: &str, subject: &str, now: i64| -> i64 {
+            db.execute(IMPORTS_PAST, params![now]).unwrap();
+            db.query_row(IMPORT_SENT, params![issuer, subject, now + IMPORT_HELD_MS], |r| r.get(0)).unwrap()
+        };
+        let held = |subject: &str, now: i64| -> u64 { db.query_row(IMPORTS_HELD, params!["issuer", subject, now], |r| r.get::<_, i64>(0)).unwrap() as u64 };
+        let identity_held = |identity: &str, now: i64| -> u64 { db.query_row(IDENTITY_IMPORTS_HELD, params![identity, now], |r| r.get::<_, i64>(0)).unwrap() as u64 };
+        let theirs = [account("user-a", "mail"), account("user-a", "drive")];
+
+        // sent at 1_000; the Registry restarts before Pipes answers
+        sent("issuer", "user-a", 1_000);
+        let mut restarted = Finishing::default();
+        assert_eq!(restarted.fence_all(&theirs, held("user-a", 2_000)), Err(Importing), "an import a restart cut off may still land: the wipe waits");
+        assert_eq!(identity_held("person-a", 2_000), 1, "and its end waits too");
+        assert_eq!(restarted.fence_all(&theirs, held("user-a", 1_000 + IMPORT_HELD_MS - 1)), Err(Importing), "until it may no longer land");
+        assert_eq!((held("user-b", 2_000), identity_held("person-b", 2_000)), (0, 0), "another person's wipe does not wait for it");
+        sent("other-issuer", "user-b", 2_000);
+        assert_eq!(identity_held("person-b", 2_000), 0, "nor for another issuer's user of the same id");
+        assert_eq!(restarted.fence_all(&theirs, held("user-a", 1_000 + IMPORT_HELD_MS)), Ok(0), "its hold out: the wipe fences, then lists again");
+        assert_eq!(identity_held("person-a", 1_000 + IMPORT_HELD_MS), 0);
+
+        // one Pipes answered, either way, holds nothing once it did
+        let known = sent("issuer", "user-a", 300_000);
+        assert_eq!(held("user-a", 300_000), 1, "an import under way is held");
+        db.execute(IMPORT_KNOWN, params![known]).unwrap();
+        assert_eq!((held("user-a", 300_000), identity_held("person-a", 300_000)), (0, 0), "one Pipes answered holds nothing");
+        assert_eq!(db.query_row("SELECT COUNT(*) FROM connection_imports WHERE until <= 300000", [], |r| r.get::<_, i64>(0)).unwrap(), 0, "past ones went as it was sent");
+
+        // one whose answer was unknown: held from its end, or its send's
+        // hold, the later
+        let early = sent("issuer", "user-a", 400_000);
+        db.execute(IMPORT_UNKNOWN, params![400_000 + 1_000 + HOLD, early]).unwrap();
+        assert_eq!(held("user-a", 400_000 + IMPORT_HELD_MS - 1), 1, "an early unknown end keeps its send's hold");
+        assert_eq!(held("user-a", 400_000 + IMPORT_HELD_MS), 0);
+        let slow = sent("issuer", "user-a", 500_000);
+        let end = 500_000 + IMPORT_HELD_MS;
+        db.execute(IMPORT_UNKNOWN, params![end + HOLD, slow]).unwrap();
+        assert_eq!(restarted.fence_all(&theirs, held("user-a", end + HOLD - 1)), Err(Importing), "a slow unknown end is held from it");
+        assert_eq!(restarted.fence_all(&theirs, held("user-a", end + HOLD)), Ok(0));
     }
 
     #[test]

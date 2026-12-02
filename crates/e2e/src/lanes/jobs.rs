@@ -414,6 +414,20 @@ pub fn jobs(s: &mut Suite, api: &Api) -> Result<()> {
         careful["output"]["caught"] == true && careful["output"]["message"].as_str().is_some_and(|m| m.contains("503")) && upstream.hits("/down").len() == 5,
         &careful,
     );
+    // a step the platform keeps failing (a fragment whose facts lost its
+    // repository): once its retries run out, the job reads a sentence and
+    // a reference, never its storage's words (`CellError::public_message`)
+    let (leery, _) = jobs_fragment(s, api, &owner, "jobsleery", |_| {})?;
+    let r = api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": leery, "op": "forget-repo" })))?;
+    s.ok("(a test hook loses a fragment's repository from its facts)", r.status == 200, &r);
+    // (a file it has: a path with none is answered before its repository is asked)
+    let r = api.op(&owner, &leery, "leery", "l1", json!({ "path": "app.mjs" }))?;
+    let caught = settle(api, &owner, &leery, started(&r), &["succeeded", "held"], Duration::from_secs(90));
+    s.ok(
+        "a step the platform keeps failing runs out of retries, and the job reads a sentence and a reference, not its storage's words",
+        caught["output"]["caught"] == true && caught["output"]["message"].as_str().is_some_and(|m| m.contains("(reference ") && !m.contains("has no repo")),
+        &caught,
+    );
     // a step runs at least once: each try of a POST names the step, the same key every time
     let keys: Vec<String> = upstream.hits("/down").into_iter().map(|h| h.idempotency).collect();
     s.ok(

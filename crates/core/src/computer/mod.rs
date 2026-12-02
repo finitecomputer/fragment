@@ -78,11 +78,13 @@ pub mod start_line;
 
 mod awake;
 mod disk;
+pub mod egress;
 pub mod fpac;
 mod held;
 mod images;
 mod lifecycle;
 mod limits;
+pub mod moving;
 mod notices;
 pub mod origin;
 mod saves;

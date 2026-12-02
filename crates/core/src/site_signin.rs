@@ -27,11 +27,11 @@
 //!   minute); no life answers on the name meanwhile, so no one reads them.
 //!
 //! Each forget is one `DELETE` on an index of its own (registry step
-//! 13), bounded by the people the name's lives knew: a person's site
+//! 16), bounded by the people the name's lives knew: a person's site
 //! sessions on a name are at most `SITE_SESSIONS_PER_FRAGMENT_MAX` of each
 //! kind a platform session, their redemptions `REDEMPTIONS_PER_SESSION_MAX`
 //! a platform session, and their yeses one a name. `site_lives` keeps one
-//! row a name a create has begun (step 14), as `public_addresses` keeps
+//! row a name a create has begun (step 17), as `public_addresses` keeps
 //! one an app.
 
 /// What a name's lives leave the next one: nothing. Each statement binds
