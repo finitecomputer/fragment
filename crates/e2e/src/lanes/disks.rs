@@ -324,7 +324,17 @@ fn pages_refused(s: &mut Suite, api: &Api) -> Result<()> {
         let mut tries = vec![];
         let held = loop {
             let (sound, facts) = pages_refused_once(s, api)?;
-            let held = sound && facts["tookMs"].as_u64().is_some_and(|ms| ms >= PAGES_REFUSE_MS);
+            // held: its life asked for map pages its storage refused (the
+            // route's lines), and its stop, from the signal that armed the
+            // refusal, lasted it out (its sleep line); not its whole sleep's
+            // time, whose drain comes before the refusal (Codex on FIN-934).
+            // Hosted, with no lines to read, its whole sleep's time.
+            let held = sound
+                && if s.hosted() {
+                    facts["tookMs"].as_u64().is_some_and(|ms| ms >= PAGES_REFUSE_MS)
+                } else {
+                    facts["refused"].as_u64().is_some_and(|n| n > 0) && facts["sleepLine"]["stopMs"].as_u64().is_some_and(|ms| ms >= PAGES_REFUSE_MS)
+                };
             tries.push(facts);
             // an unsound sleep fails at once; one whose stop loaded no page
             // tries a fresh disk
@@ -332,9 +342,8 @@ fn pages_refused(s: &mut Suite, api: &Api) -> Result<()> {
                 break held;
             }
         };
-        if runs > 1 {
-            println!("      (refused pages, run {n} of {runs}: {} after {} {})", if held { "held" } else { "FAILED" }, tries.len(), if tries.len() == 1 { "try" } else { "tries" });
-        }
+        let held_by = tries.last().map(|t| format!("{} page gets refused, its stop {} ms", t["refused"], t["sleepLine"]["stopMs"])).unwrap_or_default();
+        println!("      (refused pages, run {n} of {runs}: {} after {} {}; {held_by})", if held { "held" } else { "FAILED" }, tries.len(), if tries.len() == 1 { "try" } else { "tries" });
         last = json!({ "tries": tries });
         if !held {
             failed.push(last.clone());
@@ -393,9 +402,10 @@ fn pages_refused_once(s: &mut Suite, api: &Api) -> Result<(bool, Value)> {
     let clean = head_of(&after["head"]).is_some_and(|(e, c)| e == life && c);
     let read = talk.said(s, "read disk/pages.txt")?;
     let last_sleep = lines(s).1.into_iter().rev().find(|l| l["sleep"]["generation"] == life).map(|l| l["sleep"].clone());
+    let refused = if local { pages_refused_of(s, &id, life) } else { 0 };
     let (slept_again, _) = put_to_sleep(s, api, &owner, &id);
     let ok = filled.iter().all(|f| f.starts_with("filled")) && filled_slept && between == "wrote disk/between.txt" && between_slept && wrote == "wrote disk/pages.txt" && deleted == 200 && armed.status == 200 && armed.body["pages"] == true && slept && clean && first_line(&read) == "read disk/pages.txt: asked again" && (!local || last_sleep.as_ref().is_some_and(|l| l["clean"] == true && l["exited"] == true)) && slept_again;
-    Ok((ok, json!({ "computer": id, "filled": filled, "deleted": deleted, "armed": armed.body, "slept": slept, "tookMs": took_ms, "head": after["head"], "read": read, "sleepLine": last_sleep, "sleptAgain": slept_again })))
+    Ok((ok, json!({ "computer": id, "refused": refused, "filled": filled, "deleted": deleted, "armed": armed.body, "slept": slept, "tookMs": took_ms, "head": after["head"], "read": read, "sleepLine": last_sleep, "sleptAgain": slept_again })))
 }
 
 /// The 256 MiB files a life fills on `pages_refused`'s own disk; a later
@@ -1017,6 +1027,19 @@ fn head_of(v: &Value) -> Option<(u64, bool)> {
 
 /// Its start lines' `start`s and its sleep lines, as the node logs them
 /// (docs/computers.md, "The start line" and "The sleep line").
+/// The map pages' gets its disk's route refused life `epoch` of computer
+/// `id` under the lever's outage (cell/fpac.mjs's `fpacRefused` lines): how
+/// many. A later life's refused open is not that life's.
+fn pages_refused_of(s: &Suite, id: &str, epoch: u64) -> usize {
+    let logs = super::vault::logs(s);
+    let marker = r#"{"fpacRefused":"#;
+    logs.lines()
+        .filter_map(|l| l.find(marker).map(|at| &l[at..]))
+        .filter_map(|l| serde_json::Deserializer::from_str(l).into_iter::<Value>().next().and_then(Result::ok))
+        .filter(|v| v["fpacRefused"]["computer"] == id && v["fpacRefused"]["epoch"] == epoch && v["fpacRefused"]["page"] == true)
+        .count()
+}
+
 fn lines_of(s: &Suite, id: &str) -> (Vec<Value>, Vec<Value>) {
     let logs = super::vault::logs(s);
     let of = |marker: &str| -> Vec<Value> {
