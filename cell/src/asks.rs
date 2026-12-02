@@ -32,6 +32,10 @@
 //!   asker, each with the place's mandate for it (`calls::TurnsIn`), which
 //!   its egress reads (runs_on.rs `asked`). One not taken is told again
 //!   from the alarm (`flush_asks`), doubling its wait.
+//! - **A room its owner shared it into** (FIN-896): in a chat of its
+//!   owner's (their door's too), anyone's ask is told as its owner's, with
+//!   no one else's mandate (`mandate::told_as`): it acts for them, as if
+//!   they had asked. Who said the words stays in this place's rows.
 //! - **Fail closed, never lost**: someone else's ask reaches its agent
 //!   only once its agent fragment took it. Its sockets hold what they are
 //!   sent meanwhile (live.rs), its reads wait (`asks_settled`: 502 until
@@ -41,7 +45,7 @@
 
 use fragment_core::mandate::{self, Asked, Mandate};
 use fragment_core::npub;
-use fragment_proto::{limits, valid_op_id, Author, ChannelRecord, ErrorCode};
+use fragment_proto::{limits, valid_op_id, Author, ChannelRecord, ErrorCode, FragmentKind};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use worker::*;
@@ -506,7 +510,8 @@ impl FragmentCell {
 
     /// The call that tells `t`'s agent fragment its open asks here: one
     /// turn an asker (its newest ask's), with the place's mandate for it
-    /// when its words prove it, held while any of its asks is. Answers the
+    /// when its words prove it, held while any of its asks is; in a chat of
+    /// its owner's, each its owner's (`mandate::told_as`). Answers the
     /// version told.
     async fn told_to(&self, t: Told) -> CellResult<i64> {
         let fragment = match t.fragment {
@@ -523,16 +528,23 @@ impl FragmentCell {
         let (place, place_key, now) = (self.name()?, self.must(MetaKey::Npub)?, js::now_ms());
         // the version and its asks read in one step, after the awaits above
         let version = self.told_of(&t.agent)?.map_or(t.version, |t| t.version);
+        // a room its owner shared it into (FIN-896): one of their chats,
+        // their door's too; there anyone's ask is told as its owner's
+        let owner = self.agent_members()?.into_iter().find(|m| npub::display(&m.principal) == t.agent).and_then(|m| m.owner).map(|o| npub::display(&o));
+        let room = self.kind()? == FragmentKind::Chat && owner.as_deref() == Some(npub::display(&self.must(MetaKey::Owner)?).as_str());
+        let owner = owner.unwrap_or_default();
         // one an asker, every asker (past the most an agent fragment holds,
-        // one more, which it holds as no one's)
+        // one more, which it holds as no one's), its owner's first, never
+        // the one cut
         let open: Vec<Open> = self.typed(
-            "SELECT asker, MAX(seq) AS seq, MAX(COALESCE(until, at + ?)) AS until FROM asks WHERE agent = ? AND channel = ? AND (until IS NULL OR until > ?) AND at >= ? GROUP BY asker ORDER BY seq DESC LIMIT ?",
+            "SELECT asker, MAX(seq) AS seq, MAX(COALESCE(until, at + ?)) AS until FROM asks WHERE agent = ? AND channel = ? AND (until IS NULL OR until > ?) AND at >= ? GROUP BY asker ORDER BY asker = ? DESC, seq DESC LIMIT ?",
             vec![
                 SqlStorageValue::Integer(limits::TURN_HELD_MS),
                 t.agent.as_str().into(),
                 CHAT.into(),
                 SqlStorageValue::Integer(now),
                 SqlStorageValue::Integer(now - limits::TURN_HELD_MS),
+                owner.as_str().into(),
                 SqlStorageValue::Integer(limits::TURNS_HELD_MAX + 1),
             ],
         )?;
@@ -543,19 +555,30 @@ impl FragmentCell {
             proved.push(p.into_iter().next().ok_or_else(|| CellError::host("an ask read twice in one step is there both times"))?);
         }
         let keys = if proved.iter().any(|p| p.proven == 1) { crate::keys::mandate_keys(&self.env).await? } else { vec![] };
-        let turns: Vec<PlaceTurn> = open
+        let mut turns: Vec<PlaceTurn> = open
             .iter()
             .zip(&proved)
             .map(|(o, p)| {
+                let (asker, keeps) = mandate::told_as(&o.asker, &owner, room);
                 // a carried ask names its own words' place, record and day (`Mandate::carried`)
                 let made = match &p.carried {
                     Some(text) => mandate::kept(text).and_then(|m| m.carried(&t.agent)),
                     None => Mandate::of_record(&o.asker, &t.agent, &place_key, CHAT, o.seq, p.at),
                 };
-                let mandate = made.filter(|_| p.proven == 1).map(|m| m.text(&keys[0]));
-                PlaceTurn { turn: mandate::turn_id(&fragment, &place, CHAT, o.seq), asker: o.asker.clone(), mandate, until: o.until }
+                let mandate = made.filter(|_| p.proven == 1 && keeps).map(|m| m.text(&keys[0]));
+                PlaceTurn { turn: mandate::turn_id(&fragment, &place, CHAT, o.seq), asker: asker.to_string(), mandate, until: o.until }
             })
             .collect();
+        // in a room, however many people asked, their asks are one: its
+        // owner's (its owner's own proven ask beside it, with their
+        // mandate), held while the last of them is, so they never crowd
+        // what its agent fragment holds (`turns_in`, `TURNS_HELD_MAX`)
+        if room {
+            let until = turns.iter().filter(|p| p.mandate.is_none()).map(|p| p.until).max();
+            let mut first = true;
+            turns.retain(|p| p.mandate.is_some() || std::mem::replace(&mut first, false));
+            turns.iter_mut().filter(|p| p.mandate.is_none()).for_each(|p| p.until = until.unwrap_or(p.until));
+        }
         crate::fragment::call(&self.env, &fragment, &TurnsIn { agent: t.agent.clone(), place, version, turns }).await?;
         Ok(version)
     }
