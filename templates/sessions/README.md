@@ -80,7 +80,11 @@ fragment's is.
   `reader`: a reader fixed since, so its fixes reach archives made
   before), or as late from as good a read holding more of its files (one
   missing before, found since). The same bytes, an older copy, or one as
-  late from a read no better, write nothing.
+  late from a read no better, write nothing. An import says how many
+  of what it read were said since the archive's copies (`said_since`: new
+  to it, or last said later; its folders aside), and how many it set
+  aside for the archive's own copy (`set_aside`), so a repair can tell
+  that it brought only what was missing.
 - **Files go with what keeps them.** A message's file is read only for a
   conversation of a kind the import asks for; it counts toward the
   archive's bytes with the conversation that keeps it, and goes up only
