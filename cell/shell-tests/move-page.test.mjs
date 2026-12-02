@@ -41,6 +41,7 @@ function page(t, own = { agents: [], ids: new Map(), chats: new Map(), names: ne
   const api = (method, path, body) => new Promise((ok, fail) => calls.push({ method, path, body, ok, fail }));
   let guest = true;
   const opened = [];
+  const revealed = [];
   const ui = createMovePage(root, {
     api, el: (tag, cls, text) => new Node(tag, cls, text), timers,
     setGuest: (g) => (guest = g),
@@ -50,6 +51,7 @@ function page(t, own = { agents: [], ids: new Map(), chats: new Map(), names: ne
     ownAgents: () => own.agents, identityOf: (f) => own.ids.get(f) ?? null,
     named: (node, fragment, make) => ((node.textContent = make(own.names?.get(fragment) ?? fragment)), node),
     chatOf: (identity) => own.chats?.get(identity) ?? null,
+    revealChat: (chat) => revealed.push(chat),
     openChat: (chat) => (opened.push(chat), ui.close()),
   });
   t.after(() => ui.close());
@@ -82,7 +84,7 @@ function page(t, own = { agents: [], ids: new Map(), chats: new Map(), names: ne
     for (const x of walk(li).filter((n) => n.tag === "input" && n.type === "radio")) x.checked = x === r;
     r.onchange();
   };
-  return { ui, root, calls, made, hellos, timers, rows, button, errors, next, opened, guest: () => guest, question, choose };
+  return { ui, root, calls, made, hellos, timers, rows, button, errors, next, opened, revealed, guest: () => guest, question, choose };
 }
 
 const offer = (old, state, said, o = {}) => ({ old, name: `Old ${old}`, state, said, ...o });
@@ -676,4 +678,27 @@ test("an old agent the server no longer offers as Upgrade opens the move (withdr
   await settle();
   assert.equal(p.made.length, 0, "no agent made");
   assert.equal(p.calls.length, 0, "no Yes");
+});
+
+// FIN-702: moving into an existing agent reveals its move chat in the
+// person's sidebar once Yes lands (if they had archived it), never before.
+test("Use an existing agent: reveals its chat once Yes lands, never on failure", async (t) => {
+  const own = { ...pip(), chats: new Map([["npub1pip", "pip-chat--a1b2"]]) };
+  const p = page(t, own);
+  const agents = [["pip--a1b2", { tier: "standard" }]];
+  await opened(p, agents);
+  p.choose("a", "Use Pip");
+  await upgraded(p, agents);
+  assert.deepEqual(p.revealed, [], "nothing revealed while Yes is in flight");
+  p.next("POST", "/api/migrations/offers/a/yes").fail(Object.assign(new Error("refused"), { status: 409 }));
+  await settle();
+  p.next("GET", "/api/migrations/offers").ok({ offers: [offer("a", "open", READY)] });
+  await settle();
+  p.next("GET", "/api/f/pip--a1b2/file?path=agent.json").ok({ tier: "standard" });
+  await settle();
+  assert.deepEqual(p.revealed, [], "nothing revealed when Yes failed");
+  await upgraded(p, agents);
+  p.next("POST", "/api/migrations/offers/a/yes").ok({ state: "asked" });
+  await settle();
+  assert.deepEqual(p.revealed, ["pip-chat--a1b2"], "revealed once Yes landed");
 });

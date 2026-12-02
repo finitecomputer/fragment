@@ -72,7 +72,9 @@ pub const ARCHIVE_KEEP_MS: i64 = 90 * DAY_MS;
 /// Phase 2 moves in flight at once: the rest wait their turn.
 pub const ARCHIVING_MAX: usize = 8;
 /// The routine that starts a stage's import, on its new agent's own
-/// `tasks` with no chat, so it runs in its owner's home (docs/migrations.md;
+/// `tasks` with no chat, so the bridge runs it in the agent's own chat
+/// (`<agent>-chat`, matching `/move`'s "Open chat"; FIN-702), falling back
+/// to its home only if it has no own chat (docs/migrations.md;
 /// docs/chat-records.md, "A routine"). Its person's answers join it with
 /// the page that asks them (F6). The computer's bridge reads its stage
 /// back from these words, to set its SimpleX identity aside before the

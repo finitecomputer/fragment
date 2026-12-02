@@ -1113,7 +1113,7 @@ const { faceControls, renderAgentFaces, agentSettings, addAgentForm, agentJson, 
 // what each agent's runtime offers beyond its chats (agent-runtimes.js),
 // from its agent.json as Settings reads it
 const { loadRuntimes, offers, markOffer } = createRuntimes({ agentJson: (agent) => agentJson(agent), agents: () => state.agents, own, byName });
-const { chatTitle, homeMark, loadHomes, homePicker, paintHomes, setHome, simplexChatOf, forgetDoors } = createAgentHomes({
+const { chatTitle, homeChatOf, homeMark, loadHomes, homePicker, paintHomes, setHome, simplexChatOf, forgetDoors } = createAgentHomes({
   el, icon, named, actionLine, settingLabel, modelOption, savePick,
   agents: () => state.agents, chats, own, labelOf, byName, titleOf, agentsOwnChat,
   agentJson: (agent) => agentJson(agent), writeAgentJson, renderChats,
@@ -2457,9 +2457,17 @@ const movePage = createMovePage($("move-page"), {
   identityOf: (fragment) => [...state.agents.values()].find((a) => a.fragment === fragment)?.identity ?? null,
   chatOf: (identity) => {
     const agent = [...state.agents.values()].find((a) => a.identity === identity);
-    return agent ? agentsOwnChat(agent.fragment)?.name ?? null : null;
+    // FIN-702: matches the bridge (`home_of` with `prefer_own`): the agent's
+    // own chat first, falling back to its home only if it has no own chat.
+    return agent ? (agentsOwnChat(agent.fragment) ?? homeChatOf(agent.fragment))?.name ?? null : null;
   },
-  openChat: (name) => openChat(name),
+  revealChat: (name) => {
+    if (name && byName(name)?.archived) setArchived(name, false);
+  },
+  openChat: (name) => {
+    if (name && byName(name)?.archived) setArchived(name, false);
+    openChat(name);
+  },
 });
 function openMove(push = true) {
   if (push) at(MOVE);

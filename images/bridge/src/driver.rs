@@ -1144,11 +1144,11 @@ async fn feed(api: &Api, agent: &Agent, fragment: &str, record: Record, inbox: &
     // nothing on `tasks` (the engine passes it by): nothing is set aside,
     // and no home is read, for one it wrote.
     let code_task = tasks && record.by_code();
-    if let (true, Some(h)) = (tasks && !code_task && fragment == agent.fragment && record.principal == agent.identity, &shared.simplex) {
-        let routine = record.body.get("kind").and_then(Value::as_str) == Some("routine");
-        if let Some(stage) = record.body.get("text").and_then(Value::as_str).filter(|_| routine).and_then(crate::simplex::stage::of_routine) {
-            h.set_aside_first(&agent.fragment, &stage).await;
-        }
+    let move_stage = (tasks && !code_task && fragment == agent.fragment && record.principal == agent.identity && record.body.get("kind").and_then(Value::as_str) == Some("routine"))
+        .then(|| record.body.get("text").and_then(Value::as_str).and_then(crate::simplex::stage::of_routine))
+        .flatten();
+    if let (Some(stage), Some(h)) = (&move_stage, &shared.simplex) {
+        h.set_aside_first(&agent.fragment, stage).await;
     }
     let (input_view, since) = if tasks {
         // A routine that fired while the computer was gone longer than this
@@ -1187,7 +1187,7 @@ async fn feed(api: &Api, agent: &Agent, fragment: &str, record: Record, inbox: &
         let simplex = shared.mirrors.lock().expect("mirrors").get(&agent.fragment).cloned().flatten();
         let now = i64::try_from(crate::log::now_ms()).expect("ms fit");
         let waited = now.saturating_sub(record.at) >= i64::try_from(limits::HOME_CHAT_WAIT_MS).expect("ms fit");
-        match home_of(api, agent, simplex.as_deref(), waited).await {
+        match home_of(api, agent, simplex.as_deref(), waited, move_stage.is_some()).await {
             Ok(HomeChat::In(chat)) => {
                 crate::ev!("routine.home", { "agent": agent.fragment, "seq": record.seq, "chat": chat });
                 Record { body: records::homed(&record.body, &chat), ..record }
@@ -1230,14 +1230,24 @@ async fn feed(api: &Api, agent: &Agent, fragment: &str, record: Record, inbox: &
 /// else its SimpleX chat while linked (the one its computer's link
 /// mirrors: `simplex`), its owner's list and its own, read as a routine
 /// that names no chat fires (at most every 15 minutes a schedule);
-/// `waited`: the routine fired `limits::HOME_CHAT_WAIT_MS` ago or more. A
-/// read that fails fails it, so the routine is read again, never sent
-/// elsewhere; but for a door's look that failed while its computer's link
-/// stands, which leaves the routine to that link's chat.
-async fn home_of(api: &Api, agent: &Agent, simplex: Option<&str>, waited: bool) -> Result<HomeChat, ApiError> {
-    let home = api.home(&agent.fragment).await?;
+/// `waited`: the routine fired `limits::HOME_CHAT_WAIT_MS` ago or more.
+/// When `prefer_own` is true (a move's import routine, FIN-702), the
+/// agent's own chat (`<agent>-chat`) is picked first so a move into an
+/// existing agent whose home is SimpleX (possibly archived) runs in the
+/// chat `/move`'s "Open chat" opens, falling back to its home only if it
+/// has no own chat. A read that fails fails it, so the routine is read
+/// again, never sent elsewhere; but for a door's look that failed while
+/// its computer's link stands, which leaves the routine to that link's
+/// chat.
+async fn home_of(api: &Api, agent: &Agent, simplex: Option<&str>, waited: bool, prefer_own: bool) -> Result<HomeChat, ApiError> {
     let owners = api.fragments_for(&agent.fragment, &agent.owner).await?;
     let mine = api.fragments(&agent.fragment).await?;
+    if prefer_own {
+        if let chat @ HomeChat::In(_) = api::home_chat(&agent.fragment, api::Home::Chat, None, None, &owners, &mine, false) {
+            return Ok(chat);
+        }
+    }
+    let home = api.home(&agent.fragment).await?;
     let linked = simplex.is_some_and(|c| mine.iter().any(|m| m.name == c));
     let door = match home {
         api::Home::Simplex => match simplex_door(api, agent, &api::door_candidates(&agent.fragment, &owners, &mine)).await {

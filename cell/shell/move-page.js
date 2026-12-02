@@ -42,9 +42,10 @@
 // `addAgent`, `hello` (a move's new agent's, as Add answered it),
 // `setGuest`, `reload` (the list again), `ownAgents` (their
 // agent fragments' names), `identityOf` (an agent fragment's identity, once
-// its computer has it), `named` (a node named after an agent, following
-// its renames), `chatOf` (an agent identity's own chat, of theirs),
-// `openChat`, and `timers`.
+// `named` (a node named after an agent, following its renames), `chatOf`
+// (the chat a move runs in for an agent identity: its own chat first,
+// matching the bridge), `revealChat` (unarchives that chat if archived so
+// it shows in the sidebar), `openChat`, and `timers`.
 
 import { platformImage } from "./computer.js";
 
@@ -379,10 +380,12 @@ export function createMovePage(root, h) {
     for (const { o, name, theirs } of picks) {
       if (!ASKABLE.has(now.find((x) => x.old === o.old)?.state)) continue;
       if (theirs) {
-        // one of theirs: its Yes alone, nothing made or written
+        // one of theirs: its Yes alone, nothing made or written to the agent;
+        // reveal its chat in the person's sidebar if they had archived it (FIN-702)
         doing = { old: o.old, said: `Starting ${o.name}'s upgrade…` };
         draw();
         await api("POST", `/api/migrations/offers/${o.old}/yes`, { agent: theirs.identity });
+        h.revealChat?.(h.chatOf(theirs.identity));
         doing = null;
         await read();
         now = offers ?? [];
