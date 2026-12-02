@@ -511,6 +511,12 @@ mod tests {
     /// A life `epoch` from `head` that writes `writes` and sleeps as FPAC's
     /// daemon does: its clean head.
     fn life(b: &mut Bucket, epoch: u64, head: Option<&Head>, writes: &[u64]) -> Head {
+        life_booting(b, epoch, head, &[], writes)
+    }
+
+    /// `life`, its boot first reading `boot`, as a mount notes what its boot
+    /// reads for its sleep's pack.
+    fn life_booting(b: &mut Bucket, epoch: u64, head: Option<&Head>, boot: &[u64], writes: &[u64]) -> Head {
         let mut s = Store::open(b, &OpenInfo { epoch, volume_bytes: VOLUME, head: head.map(store_head), seal: None }).unwrap();
         let mut cache = MemCache::default();
         let (objs, _) = s.prepare_head();
@@ -521,6 +527,11 @@ mod tests {
             s.checkpoint_landed(&objs);
         }
         s.head_posted();
+        s.record_boot();
+        let mut buf = vec![0u8; EXTENT_BYTES as usize];
+        for &e in boot {
+            s.read(b, &mut cache, e, &mut buf).unwrap();
+        }
         for &e in writes {
             s.write(b, &mut cache, e, 0, &content(e, epoch)).unwrap();
         }
@@ -630,6 +641,49 @@ mod tests {
         assert_eq!(checked, Ok(()));
         assert_eq!(moved.extents, all.iter().copied().filter(|e| e % 8 == 0).collect::<Vec<_>>());
         reads(&mut b, 4, &moved.head, &expected);
+    }
+
+    /// Goal: a wake from the compacted head that takes its boot extents from
+    /// the pack its checkpoint names, before any page (as FPAC's mount
+    /// does), reads every byte as before: the compaction's checkpoint names
+    /// the head's own pack, whose images are the disk's bytes still (a
+    /// compaction moves extents, it changes none), and a packed image of a
+    /// moved extent, its old segment no longer listed, is not taken (Codex
+    /// on this change). Method: a disk whose second life's boot read the
+    /// extents the compaction moves, so its pack holds them; compacted;
+    /// the next open installs the whole pack, then reads every extent.
+    #[test]
+    fn a_wake_through_the_compacted_heads_pack_reads_every_byte() {
+        let mut b = Bucket::default();
+        let all: Vec<u64> = (0..256).collect();
+        let h1 = life(&mut b, 1, None, &all);
+        let survivors: Vec<u64> = all.iter().copied().filter(|e| e % 10 == 0).collect();
+        let again: Vec<u64> = all.iter().copied().filter(|e| e % 10 != 0).collect();
+        let h2 = life_booting(&mut b, 2, Some(&h1), &survivors, &again);
+        let expected: BTreeMap<u64, Vec<u8>> = all.iter().map(|&e| (e, content(e, if e % 10 == 0 { 1 } else { 2 }))).collect();
+        let (moved, checked) = compacted(&mut b, 3, &h2);
+        assert_eq!((checked, moved.extents.clone()), (Ok(()), survivors.clone()));
+        let checkpoint = |h: &Head| {
+            let c = h.checkpoint.expect("a checkpoint");
+            fpac_format::decode_checkpoint(&b.0[&fpac_format::checkpoint_name(c.epoch, c.seq)]).unwrap()
+        };
+        let (before, after) = (checkpoint(&h2), checkpoint(&moved.head));
+        assert!(before.pack.is_some() && after.pack == before.pack, "the compaction's checkpoint names the head's pack");
+        let mut s = Store::open(&mut b, &info(4, &moved.head)).unwrap();
+        let mut cache = MemCache::default();
+        let (name, pr) = s.pack_to_fetch().expect("its checkpoint names a pack");
+        let body = b.0[&name].clone();
+        let v = s.pack_header(&name, &pr, &body).unwrap();
+        let mut installed = 0;
+        for (off, len) in Store::pack_ranges(&v, 0, u64::MAX) {
+            installed += s.pack_install(&mut cache, &v, off, &body[off as usize..(off + len) as usize]).unwrap();
+        }
+        assert!(installed > 0, "the pack's images of extents that did not move are taken");
+        let mut buf = vec![0u8; EXTENT_BYTES as usize];
+        for (e, want) in &expected {
+            s.read(&mut b, &mut cache, *e, &mut buf).unwrap();
+            assert!(buf == *want, "extent {e}");
+        }
     }
 
     /// Goal: a pass stopped anywhere, its head not posted, leaves the old

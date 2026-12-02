@@ -268,7 +268,10 @@ fn disk_checks(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "heads": { "head": heads["head"], "back": heads["back"] }, "first": first, "again": again, "opened": opened, "reads": reads.iter().map(|(_, r)| r).collect::<Vec<_>>() }),
     );
 
-    compact_checks(s, api, &owner, &id, &talk, first["delete"] == true)?;
+    // its compaction's checks come last (`compact_checks`): the files they
+    // write move where ext4 puts later ones, and the checks before them
+    // rely on that layout (the pages a sleep's checkpoint loads)
+    let deletes = first["delete"] == true;
 
     // a head that will not open: one naming a checkpoint never written
     let (slept, _) = put_to_sleep(s, api, &owner, &id);
@@ -392,6 +395,7 @@ fn disk_checks(s: &mut Suite, api: &Api) -> Result<()> {
         filled.iter().all(|f| f.starts_with("filled")) && filled_slept && between == "wrote disk/between.txt" && between_slept && wrote == "wrote disk/pages.txt" && deleted == 200 && armed.status == 200 && armed.body["pages"] == true && slept && took_ms >= PAGES_REFUSE_MS && clean && first_line(&read) == "read disk/pages.txt: asked again" && (!local || last_sleep.as_ref().is_some_and(|l| l["clean"] == true && l["exited"] == true)) && slept_again,
         json!({ "filled": filled, "deleted": deleted, "armed": armed.body, "slept": slept, "tookMs": took_ms, "head": after["head"], "read": read, "sleepLine": last_sleep, "sleptAgain": slept_again }),
     );
+    compact_checks(s, api, &owner, &id, &talk, deletes)?;
     wiped(s, api, &owner, &id)
 }
 
@@ -1038,6 +1042,7 @@ fn compact_checks(s: &mut Suite, api: &Api, owner: &crate::Keys, id: &str, talk:
         Ok(out)
     };
 
+    let woke_a = wake(s);
     let mut filled = again(s, &|_| false)?;
     let kept = talk.said(s, "write disk/churn/kept.txt kept through a compaction")?;
     let (slept_a, _) = put_to_sleep(s, api, owner, id);
@@ -1059,7 +1064,7 @@ fn compact_checks(s: &mut Suite, api: &Api, owner: &crate::Keys, id: &str, talk:
     println!("      (its compaction: {} segments, {} extents moved, {} objects ({} bytes) put, in {} rounds)", c["segments"], c["extents"], c["objects"], c["bytes"], c["rounds"]);
     s.ok(
         COMPACT_CHECK,
-        filled.iter().all(|f| f.starts_with("filled ")) && kept == "wrote disk/churn/kept.txt" && slept_a && woke_b && slept_b
+        woke_a && filled.iter().all(|f| f.starts_with("filled ")) && kept == "wrote disk/churn/kept.txt" && slept_a && woke_b && slept_b
             && c["skipped"].is_null() && c["segments"].as_u64().is_some_and(|n| n > 0) && c["extents"].as_u64().is_some_and(|n| n > 0)
             && epoch > head_of(&before["head"]).map_or(u64::MAX, |(e, _)| e) && taken && platforms
             && woke_c && row()["fell"] == fell && read_c.iter().all(|(ok, _)| *ok),
