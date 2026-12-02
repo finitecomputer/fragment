@@ -282,7 +282,7 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
         // granted to a fragment of its name made again since: not this one
         const remade = remadeIn(sec, agents, fragment);
         const allowed = (sec.agents ?? []).includes(fragment) && !remade;
-        const row = el("div", "provider-agent");
+        const row = el("div", remade ? "provider-agent made-again" : "provider-agent");
         const face = el("span", "settings-agent-name");
         face.dataset.agentFace = fragment;
         const flip = el("button", "provider-switch");
@@ -315,12 +315,12 @@ export function createSecrets({ api, el, section, named, computer, asks, isOpen,
             await failed(e, "That was not changed", visit);
           }
         };
+        row.append(face, flip);
         if (remade) {
+          // on a line of its own, under its name
           const note = el("span", "use", "Made again since: no access");
           note.dataset.remade = fragment;
-          row.append(face, note, flip);
-        } else {
-          row.append(face, flip);
+          row.append(note);
         }
         who.append(row);
       }
