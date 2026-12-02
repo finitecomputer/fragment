@@ -394,6 +394,20 @@ const FACET_MAX_BYTES: u64 = 20 << 20;
 const CELL_REQUESTS_MAX: usize = 512;
 const _: () = assert!(CELL_REQUESTS_MAX as u64 >= 2 * fragment_proto::limits::TRIGGERED_RUNS_PER_HOUR, "an object holds its triggered runs and as many clients");
 
+/// `cmd`'s process takes SIGINT's default disposition, not one inherited.
+fn default_interrupt(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: signal() is async-signal-safe, the one call between fork and exec
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::signal(libc::SIGINT, libc::SIG_DFL) == libc::SIG_ERR {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
 /// What `celld dev` says once it serves (`  ready  http://127.0.0.1:<port>`,
 /// with NO_COLOR).
 fn ready_line(port: u16) -> String {
@@ -442,6 +456,10 @@ pub fn start_within(tools: &CelldTools, opts: &NodeOptions, ready_within: Durati
     cmd.current_dir(&opts.project);
     // its state is the run's, in RAM for the e2e (`shm`): gone with it
     crate::dies_with_this_process(&mut cmd);
+    // Ctrl-C stops it, as its own handler stops it, even when this process
+    // ignores Ctrl-C to outlive it (`signals::outlive_interrupt`, which a
+    // self-hosted box calls before its node starts: crates/box)
+    default_interrupt(&mut cmd);
     let t0 = Instant::now();
     let child = spawn_node(cmd, opts, out, heard.clone())?;
     let mut node = Node { child, own_group: opts.own_group, what: "celld dev", base: format!("http://127.0.0.1:{port}"), port, log: log.clone(), reaped: false, _front: front };

@@ -88,10 +88,10 @@ impl State {
     /// may read.
     pub fn prepare(&self, release: &Release) -> Result<()> {
         use std::os::unix::fs::PermissionsExt as _;
-        anyhow::ensure!(!self.root.starts_with(&release.dir), "state_dir {} is inside the release {}: the box's data lives outside every release", self.root.display(), release.dir.display());
         let mut dirs = fs::DirBuilder::new();
         dirs.recursive(true).mode(0o700);
         dirs.create(&self.root).with_context(|| format!("make {}", self.root.display()))?;
+        outside_releases(&self.root, release)?;
         let mode = fs::metadata(&self.root)?.permissions().mode();
         anyhow::ensure!(mode & 0o077 == 0, "state_dir {} is open to others (mode {:o}): chmod 700 it, its owner the box's user", self.root.display(), mode & 0o777);
         for dir in [self.secrets(), self.openbao(), self.node(), self.logs()] {
@@ -118,6 +118,22 @@ impl State {
         // as every later start reads it: trimmed
         Ok(value)
     }
+}
+
+/// Refuses a state directory that is, by any path (a link included), inside
+/// a release or the directory releases are kept in: a release is replaced
+/// whole, and its data would go with it.
+fn outside_releases(root: &Path, release: &Release) -> Result<()> {
+    let real = fs::canonicalize(root).with_context(|| format!("resolve {}", root.display()))?;
+    let releases = release.dir.parent().unwrap_or(&release.dir);
+    anyhow::ensure!(
+        !real.starts_with(&release.dir) && !real.starts_with(releases),
+        "state_dir {} is inside {} (as {}): the box's data lives outside every release",
+        root.display(),
+        releases.display(),
+        real.display()
+    );
+    Ok(())
 }
 
 /// The release's cell as the box's node runs it, in `node`: `node/cell`,
@@ -259,6 +275,17 @@ fn store_key(config: &Config) -> Result<String> {
     Ok(pem)
 }
 
+/// Whether the code store at `url` answers: its repos' list, asked with no
+/// token, which a store refuses (401) once it serves. Any HTTP answer will
+/// do; no answer at all is the store missing or down.
+fn store_answers(url: &str) -> Result<()> {
+    let http = reqwest::blocking::Client::builder().timeout(Duration::from_secs(10)).build()?;
+    http.get(format!("{url}/api/repos"))
+        .send()
+        .map(drop)
+        .with_context(|| format!("codestore.url {url} does not answer: start the code store (install.md Step 6), or name the one that runs"))
+}
+
 /// The runtime and its engine: the release's celld and esbuild, and the
 /// config's sandcastle engine, which must answer now.
 pub fn celld_tools(config: &Config, release: &Release) -> Result<devstack::celld::CelldTools> {
@@ -277,6 +304,21 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     for slot in &config.workers_ai_slots {
         println!("fragment-box: models.{slot} is left on Workers AI, which no box has: each call to it fails");
     }
+    // From here on a stop (systemd's SIGINT to the unit's group) reaches the
+    // node, which stops its computers, its image builds and itself, while
+    // this process outlives it to remove what it left on the engine; a stop
+    // during the first start's image build ends the build, never leaves it.
+    // Any other termination kills what this process started, then removes
+    // the same. Before anything starts, so nothing is left unwatched.
+    devstack::signals::outlive_interrupt()?;
+    let engine = tools.engine.clone();
+    let project = state.node();
+    devstack::signals::on_termination(move |signal| {
+        println!("fragment-box: signal {signal}: stopped the node; removing the computers it left");
+        if let Err(e) = engine.remove(&project) {
+            println!("fragment-box: could not remove the node's computers: {e:#}");
+        }
+    })?;
     let Plan { mut fleet, door } = plan(config, release, &state)?;
     let door = fragment_identity_door::Door::start(door).map_err(|e| anyhow::anyhow!("the identity door: {e}"))?;
     let (bao, bao_took) = devstack::openbao::OpenBao::start(&release.bin("openbao"), devstack::openbao::Options { dir: state.openbao(), port: config.ports.openbao, audit: false })
@@ -298,19 +340,6 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     println!("  state:     {}", state.root.display());
     println!("  node log:  {}", node.log.display());
     let _door = door;
-    // A stop (systemd's SIGINT to the unit's group) reaches the node,
-    // which stops its computers and itself; this process outlives it to
-    // remove what it left on the engine. Any other termination kills what
-    // it started, then removes the same.
-    devstack::signals::outlive_interrupt()?;
-    let engine = tools.engine.clone();
-    let project = state.node();
-    devstack::signals::on_termination(move |signal| {
-        println!("fragment-box: signal {signal}: stopped the node; removing the computers it left");
-        if let Err(e) = engine.remove(&project) {
-            println!("fragment-box: could not remove the node's computers: {e:#}");
-        }
-    })?;
     let status = node.wait()?;
     let removed = tools.engine.remove(&state.node())?;
     println!("fragment-box: the node exited ({status}); removed {removed} computers it left");
@@ -326,8 +355,11 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
 pub fn check(config: &Config, release: &Release) -> Result<Vec<String>> {
     release.verify()?;
     let state = State { root: config.state_dir.clone() };
-    anyhow::ensure!(!state.root.starts_with(&release.dir), "state_dir {} is inside the release {}", state.root.display(), release.dir.display());
+    if state.root.exists() {
+        outside_releases(&state.root, release)?;
+    }
     celld_tools(config, release)?;
+    store_answers(&config.codestore.url)?;
     let vouched = fragment_identity_door::Vouched::new(&config.vouched_domains).map_err(|e| anyhow::anyhow!("door.vouched_domains: {e}"))?;
     config.provider.read(&vouched).map_err(|e| anyhow::anyhow!("door.provider: {e}"))?;
     for k in &config.model_keys {
@@ -448,6 +480,11 @@ mod tests {
         let release = release(&root);
         let inside = State { root: release.dir.join("state") };
         assert!(inside.prepare(&release).unwrap_err().to_string().contains("outside every release"));
+        let link = root.join("state-link");
+        fs::create_dir_all(release.dir.join("inside")).unwrap();
+        std::os::unix::fs::symlink(release.dir.join("inside"), &link).unwrap();
+        let aliased = State { root: link };
+        assert!(aliased.prepare(&release).unwrap_err().to_string().contains("outside every release"), "a link into a release is inside it");
         let open = State { root: root.join("open") };
         fs::create_dir_all(&open.root).unwrap();
         fs::set_permissions(&open.root, fs::Permissions::from_mode(0o755)).unwrap();

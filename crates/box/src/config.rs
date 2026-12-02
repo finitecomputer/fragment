@@ -247,6 +247,7 @@ impl Config {
         let (models, keys) = fragment_devstack::models::cell(&raw.models, false).context("models")?;
         let mut model_keys = vec![];
         for (slot, name) in keys {
+            anyhow::ensure!(fragment_devstack::store::valid_name(&name), "models: the slot {slot}'s key {name:?} is a secret's name: 1 to 64 letters, digits, - and _");
             let file = raw.model_keys.get(&name).with_context(|| format!("models: the slot {slot} calls with the key {name:?}: name its file in model_keys"))?;
             anyhow::ensure!(file.is_absolute(), "model_keys.{name}: an absolute path, not {}", file.display());
             model_keys.push(ModelKey { slot, name, file: file.clone() });
@@ -395,6 +396,7 @@ pub(crate) mod tests {
         refused(ok.replace("\"engine\"", "\"ports\": { \"door\": 8790 }, \"engine\""), "named twice");
         refused(ok.replace("\"engine\"", "\"operators\": [\"alice\"], \"engine\""), "npub");
         refused(ok.replace("\"engine\"", "\"surprise\": 1, \"engine\""), "surprise");
+        refused(ok.replace("box-model-key", "provider.prod"), "secret's name");
         // a box runs no stand-in store: no codestore, no box
         let start = ok.find(",\n              \"codestore\"").unwrap();
         let end = ok[start..].find("}\n").unwrap() + start + 1;

@@ -392,7 +392,10 @@ Rolling back).
   e2e stages it, with the npm packages its entry imports), `src/` (the
   computer image's build context: `.dockerignore`'s paths, tracked
   files) and `release.json` (version, commit, architecture, schema, celld,
-  each file's SHA-256). The box needs no cargo, Node, Docker or checkout.
+  each file's SHA-256). Its version is the commit's, then 8 hex digits of
+  what it holds, so a repack with another celld is another release. Pack
+  on the box's distribution or an older glibc. The box needs no cargo,
+  Node, Docker or checkout.
 - **Its config** is one JSONC file (crates/box/src/config.rs): the
   platform's URL, the fragments' suffix, the door's URL and its OpenID
   Connect provider (the door's own `provider` block) and vouched domains,
@@ -411,7 +414,9 @@ Rolling back).
   no Stripe, no WorkOS Pipes rows. The cell's `FRAGMENT_EGRESS_LOCAL` is
   never set, `FRAGMENT_DEPLOY_ID` is the release's version, and test
   levers are off. It exits non-zero when its node stops unasked, so its
-  unit restarts it.
+  unit restarts it. It ignores SIGINT from before anything starts, so a
+  stop during the first start's image build stops the build (celld's own
+  handler) and leaves nothing on the engine.
 - **Its data** lives in the state directory, never in a release:
   `secrets/` (host secret, operator key, the door's secret and client
   secret, each made at the first start), `openbao/`, `node/` (the cell's

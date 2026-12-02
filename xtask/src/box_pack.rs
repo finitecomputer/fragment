@@ -21,8 +21,11 @@
 //! - `release.json`: its manifest (version, commit, architecture, schema,
 //!   celld, and every file's SHA-256).
 //!
-//! The version is the commit's (12 hex digits), and `-dirty-<seconds>`
-//! after it when the tree has changes, unless `--version` names one.
+//! The version is the commit's (12 hex digits), `-dirty` after it when
+//! the tree has changes, then 8 hex digits of what the release holds (its
+//! files' SHA-256s), unless `--version` names one: two packs of one commit
+//! with another celld are two releases, never one directory unpacked over
+//! the other on a box.
 //!
 //! Pack on the box's own distribution (Debian 13 for a Mac's Lima box) or
 //! one with an older glibc, on its architecture: the binaries it builds
@@ -69,20 +72,16 @@ pub fn run(argv: &[String]) -> Result<()> {
     let arch = std::env::consts::ARCH;
     let commit = git(&root, &["rev-parse", "HEAD"])?;
     let dirty = !git(&root, &["status", "--porcelain", "--untracked-files=no"])?.is_empty();
-    let version = match a.version {
-        Some(v) => v,
-        None if dirty => format!("{}-dirty-{}", &commit[..12], std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs()),
-        None => commit[..12].to_string(),
-    };
-    anyhow::ensure!(fragment_core::release::valid(&version), "--version is a release id: 1 to {} of letters, digits, `.`, `_` and `-`, not {version:?}", fragment_core::release::ID_MAX_BYTES);
+    if let Some(v) = &a.version {
+        anyhow::ensure!(release::valid_version(v), "--version is a release id that starts with a letter or digit: 1 to {} of letters, digits, `.`, `_` and `-`, not {v:?}", fragment_core::release::ID_MAX_BYTES);
+    }
     let celld_version = celld_version(&a.celld)?;
     // the release's cell, its Wasm held to the budget, and the box's binary
     crate::build::cell()?;
     crate::run(devstack::outside_cargo("cargo").args(["build", "--release", "--locked", "-p", "fragment-box", "--manifest-path"]).arg(root.join("Cargo.toml")))?;
-    let dir = a.out.join(&version);
-    if dir.exists() {
-        fs::remove_dir_all(&dir).with_context(|| format!("clear {}", dir.display()))?;
-    }
+    // staged under a name of this run's, then named for what it holds
+    fs::create_dir_all(&a.out)?;
+    let dir = a.out.join(format!(".staging-{}", devstack::random_hex(6)));
     fs::create_dir_all(dir.join("bin"))?;
     install(&root.join("target/release/fragment-box"), &dir.join("bin/fragment-box"))?;
     install(&a.celld, &dir.join("bin/celld"))?;
@@ -94,8 +93,20 @@ pub fn run(argv: &[String]) -> Result<()> {
     copy_sources(&root, &dir.join("src"))?;
     let mut files = BTreeMap::new();
     release::walk(&dir, &dir, &mut files)?;
+    let version = match a.version {
+        Some(v) => v,
+        None => format!("{}{}-{}", &commit[..12], if dirty { "-dirty" } else { "" }, &contents_key(&files)[..8]),
+    };
     let manifest = Manifest { version: version.clone(), commit, arch: arch.into(), schema, celld: celld_version, files };
     fs::write(dir.join(MANIFEST), serde_json::to_string_pretty(&manifest)?)?;
+    // named for its version: a pack of the same contents again replaces
+    // its own copy here, under --out, and nothing else
+    let staged = dir;
+    let dir = a.out.join(&version);
+    if dir.exists() {
+        fs::remove_dir_all(&dir).with_context(|| format!("clear {}", dir.display()))?;
+    }
+    fs::rename(&staged, &dir).with_context(|| format!("move {} to {}", staged.display(), dir.display()))?;
     // read back as a box reads it
     release::Release::at(&dir)?.verify()?;
     let tarball = a.out.join(format!("fragment-box-{version}-linux-{arch}.tar.gz"));
@@ -107,6 +118,20 @@ pub fn run(argv: &[String]) -> Result<()> {
     println!("  cell:      {}", cell.display());
     println!("  tarball:   {} (sha256 {sum})", tarball.display());
     Ok(())
+}
+
+/// The SHA-256 of a release's files as its manifest lists them (each path
+/// and its SHA-256, in order): what it holds, in hex.
+fn contents_key(files: &BTreeMap<String, String>) -> String {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    for (path, sum) in files {
+        hasher.update(path.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(sum.as_bytes());
+        hasher.update(b"\n");
+    }
+    format!("{:x}", hasher.finalize())
 }
 
 /// `git <args>` in the repo, its output trimmed.
@@ -265,6 +290,18 @@ mod tests {
         }
         assert!(context_paths("*\n!src/*.rs\n").is_err());
         assert!(context_paths("*\n").is_err());
+    }
+
+    /// Goal: a release's name follows what it holds: a file changed (a
+    /// celld swapped) is another release; the same files, the same name.
+    #[test]
+    fn a_release_is_named_for_what_it_holds() {
+        let files: BTreeMap<String, String> = [("bin/celld".to_string(), "a".repeat(64)), ("cell/entry.mjs".to_string(), "b".repeat(64))].into();
+        let mut other = files.clone();
+        other.insert("bin/celld".into(), "c".repeat(64));
+        assert_eq!(contents_key(&files), contents_key(&files.clone()));
+        assert_ne!(contents_key(&files), contents_key(&other));
+        assert_eq!(contents_key(&files).len(), 64);
     }
 
     /// Goal: the npm packages a release carries are the cell's

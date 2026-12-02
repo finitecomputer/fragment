@@ -114,11 +114,12 @@ means.
 
 **What a backup holds:**
 
-- all of Fragment's data: `~/src/fragment/cell/.celld/dev/`;
-- `~/src/fragment/target/devstack/`: the host secret, OpenBao, the
-  operator key and the door's secrets;
-- `~/fragment-box/`: settings, secrets, celld and the certificate's
-  lego folder;
+- all of Fragment's data: `/var/lib/fragment-box/`, with the host
+  secret, OpenBao, the operator key and the door's secrets
+  (`/var/lib/fragment-box/logs/` can be left out);
+- Fragment's settings: `/etc/fragment-box/`;
+- `~/fragment-box/`: your secrets for Fragment and the certificate's lego
+  folder;
 - `/etc/nginx/fragment/` and `/etc/nginx/conf.d/fragment.conf`;
 - `/var/lib/tsidp/`;
 - `/etc/sandcastle/engine.json`;
@@ -127,8 +128,10 @@ means.
   renewal timer;
 - the box's other settings: its `/etc/hosts` line,
   `/etc/tmpfiles.d/thp.conf` and `/etc/modules-load.d/vhost_vsock.conf`;
-- which commits of Fragment, celld and sandcastle run (`git -C <folder>
-  rev-parse HEAD` in each checkout).
+- which releases run: Fragment's (`/opt/fragment-box/current/bin/fragment-box
+  version`, which names its celld too) and sandcastle's (`git -C <folder>
+  rev-parse HEAD` in its checkout). Releases themselves need no backup:
+  keep the release files Finite gave you.
 
 And from the Mac: `~/fragment-box/box.yaml`, `/etc/pf.anchors/fragment-box`,
 and the two launchd files
@@ -153,12 +156,14 @@ restore.
 **Build the restore target** on the Mac that will run it, from
 [install.md](install.md):
 
-- Steps 0 to 5, as written, at the commits the backup names;
-- Step 6's clone, checking out the commit the backup names;
+- Steps 0 to 5, as written, with the engine at the commit the backup
+  names;
+- Step 6's release install, of the release the backup names (its file
+  and checksum);
 - nginx installed (Step 3), and tsidp's binary installed (Step 9).
 
 Skip everything else in Steps 6 to 11. The DNS records already exist, and
-the certificate, tsidp's state, the models file, `run.sh` and the
+the certificate, tsidp's state, Fragment's settings and data and the
 services all come from the backup. Don't register the door at tsidp
 again.
 
@@ -222,7 +227,7 @@ engine changed with it.
 
    ```sh
    cd ~/fragment-box && sha256sum -c fragment-box-<version>-linux-aarch64.tar.gz.sha256
-   sudo tar -xzf fragment-box-<version>-linux-aarch64.tar.gz -C /opt/fragment-box/releases
+   sudo tar --keep-old-files -xzf fragment-box-<version>-linux-aarch64.tar.gz -C /opt/fragment-box/releases
    /opt/fragment-box/releases/<version>/bin/fragment-box check --config /etc/fragment-box/box.jsonc
    sudo /opt/fragment-box/releases/<version>/bin/fragment-box activate
    ```

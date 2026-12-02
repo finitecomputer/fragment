@@ -32,6 +32,13 @@ pub const FILES_MAX: usize = 20_000;
 /// The manifest at most.
 pub const MANIFEST_BYTES_MAX: u64 = 8 << 20;
 
+/// Whether `version` names a release: a release id
+/// (`fragment_core::release::valid`) that starts with a letter or digit, so
+/// it is a directory's own name under `releases/`, never `.` or `..`.
+pub fn valid_version(version: &str) -> bool {
+    fragment_core::release::valid(version) && version.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+}
+
 /// What a release is, written by `cargo xtask box pack`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,7 +75,7 @@ impl Release {
         let meta = fs::metadata(&path).with_context(|| format!("{} is no release: it has no {MANIFEST}", dir.display()))?;
         anyhow::ensure!(meta.len() <= MANIFEST_BYTES_MAX, "{} is past {MANIFEST_BYTES_MAX} bytes", path.display());
         let manifest: Manifest = serde_json::from_slice(&fs::read(&path)?).with_context(|| format!("read {}", path.display()))?;
-        anyhow::ensure!(fragment_core::release::valid(&manifest.version), "{}: its version {:?} is no release id", path.display(), manifest.version);
+        anyhow::ensure!(valid_version(&manifest.version), "{}: its version {:?} is no release id", path.display(), manifest.version);
         anyhow::ensure!(manifest.files.len() <= FILES_MAX, "{}: past {FILES_MAX} files", path.display());
         Ok(Release { dir, manifest })
     }
@@ -299,6 +306,11 @@ mod tests {
         fs::remove_file(a.dir.join("bin/extra")).unwrap();
         prefix.activate(&a).unwrap();
         assert!(prefix.named("current").unwrap().is_some());
+        // a version that is no directory's own name
+        for bad in [".", "..", "-x", ".hidden", "a/b", ""] {
+            assert!(!valid_version(bad), "{bad:?}");
+        }
+        assert!(valid_version("0cfd85cc8a1b-1f2e3d4c") && valid_version("v1.2.3"));
         // a release outside releases/, or not named for its version
         let stray = release(&root.join("elsewhere"), "c3", "s1");
         fs::rename(&stray.dir, root.join("c3")).unwrap();
