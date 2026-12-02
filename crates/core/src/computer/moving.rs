@@ -6,6 +6,12 @@
 //! disk computer, its next wake a disk's. Before that write its saves are
 //! the only authority, and a failed move changes nothing of them.
 //!
+//! Each step runs as a job of its own in the guest (`start_script`), so the
+//! move outlasts the alarm of the sleep it began in: its stop stays open,
+//! as a disk's final flush keeps it (FIN-783), and each look at the stop
+//! reads the job's status (`status_script`) until it ends or the move's own
+//! bound (`MOVE_MAX_MS`) passes.
+//!
 //! Its state is only meta keys a release before it ignores (Paul's rule,
 //! "keep rollback: derive, don't store"): a move under way never puts the
 //! disk in the `disk` table, which a release before would take as a disk
@@ -13,32 +19,102 @@
 
 use serde_json::Value;
 
-use crate::computer::limits::SLEEP_DEADLINE_MS;
+use crate::computer::limits::STOP_LOOK_MS;
 
 /// Tries a computer gets: past them it stays on its saves, and operators
 /// are told (its line).
 pub const TRIES_MAX: u32 = 3;
-/// A move given less than this of its sleep's time waits for a later sleep,
-/// no try spent: a save that took most of the sleep's time leaves none.
-pub const MOVE_MIN_MS: i64 = 3 * 60_000;
-/// A move is given this at most: past it, it failed.
-pub const MOVE_MAX_MS: i64 = 12 * 60_000;
+/// A move, both its steps, ends within this of its beginning, or it failed:
+/// a container's whole `/data` (about 17 GB) copies at the 50 MB/s a
+/// container ships and reads back at 64 MB/s in about 10 minutes.
+pub const MOVE_MAX_MS: i64 = 60 * 60_000;
+/// A step's job is told to end this much before the move's bound, so its
+/// own answer comes before the bound kills it.
+pub const JOB_SLACK_MS: i64 = 30_000;
+/// How often a pass at the stop reads its job's status while it waits.
+pub const POLL_MS: u64 = 2_000;
 /// The saves it had are kept this long after it moved (Paul, 2026-12-01:
 /// "keep old saves 7 days"): an operator's choice of one in that time
 /// takes it back off its disk (`way_back`).
 pub const SAVES_KEPT_MS: i64 = 7 * 24 * 3_600_000;
-/// What the copy's run of the guest is given more than it is told, and the
-/// check's: its own deadline answers first.
-pub const EXEC_SLACK_MS: i64 = 15_000;
 /// The image's steps (images/bridge/src/moving.rs), by their path.
 pub const MOVE: &str = "/usr/local/bin/computer-move";
 /// Whether the image has them: an image from before (no move) is never asked.
 pub const HAS_MOVE: &str = "test -x /usr/local/bin/computer-move";
-/// What one step's answer keeps of its output (its one line).
+/// What one status read keeps of its output (its last lines).
 pub const ANSWER_KEEP_BYTES: usize = 4096;
+/// Where a step's job keeps its output and its pid, in the guest.
+const JOBS: &str = "/run/fpac-move";
+/// What a status read says last while its job still runs.
+const RUNNING: &str = "RUNNING";
 
-const _: () = assert!(MOVE_MIN_MS < MOVE_MAX_MS && MOVE_MIN_MS > 2 * EXEC_SLACK_MS, "a move's least time holds both steps' slack");
-const _: () = assert!(MOVE_MAX_MS > SLEEP_DEADLINE_MS, "a move outlasts a stop's deadline, which asks its stop again: its own isolate answers that it is under way");
+const _: () = assert!(MOVE_MAX_MS > 2 * JOB_SLACK_MS && (POLL_MS as i64) < STOP_LOOK_MS, "a move's bound holds its jobs' slack; a pass polls more often than its stop is looked at");
+
+/// A move's two steps, each a job of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Copy,
+    Check,
+}
+
+impl Step {
+    pub fn word(self) -> &'static str {
+        match self {
+            Step::Copy => "copy",
+            Step::Check => "check",
+        }
+    }
+
+    /// The word its job's last line says when it did all it says.
+    pub fn done(self) -> &'static str {
+        match self {
+            Step::Copy => "copied",
+            Step::Check => "checked",
+        }
+    }
+
+    pub fn of(word: &str) -> Option<Step> {
+        match word {
+            "copy" => Some(Step::Copy),
+            "check" => Some(Step::Check),
+            _ => None,
+        }
+    }
+}
+
+/// A move under way, as its meta keeps it: its step, and when the move began
+/// (its bound counts from there): `<step> <began_ms>`.
+pub fn read_step(kept: &str) -> Option<(Step, i64)> {
+    let (step, began) = kept.split_once(' ')?;
+    Some((Step::of(step)?, began.parse().ok()?))
+}
+
+pub fn write_step(step: Step, began_ms: i64) -> String {
+    format!("{} {began_ms}", step.word())
+}
+
+/// `sh -c` that starts `step`'s job, in a session of its own so it outlives
+/// the exec that starts it, told to end within `ms`: its output (its last
+/// line its answer) and its pid kept under `JOBS`.
+pub fn start_script(step: Step, ms: i64) -> String {
+    let w = step.word();
+    format!("mkdir -p {JOBS} && rm -f {JOBS}/{w}.out {JOBS}/{w}.pid && (setsid {MOVE} {w} --ms {ms} > {JOBS}/{w}.out 2>&1 < /dev/null & echo $! > {JOBS}/{w}.pid)")
+}
+
+/// `sh -c` that reads `step`'s job: its output, then `RUNNING` while its
+/// process lives (not a zombie: a job its parent never reaped has ended).
+/// Whether it lives is read first: a job found ended has said all it says,
+/// where one that ends between the two reads would seem to say nothing.
+pub fn status_script(step: Step) -> String {
+    let w = step.word();
+    format!("p=$(cat {JOBS}/{w}.pid 2>/dev/null); s=$(awk '{{print $3}}' /proc/$p/stat 2>/dev/null); cat {JOBS}/{w}.out 2>/dev/null; if [ -n \"$p\" ] && [ -n \"$s\" ] && [ \"$s\" != Z ]; then echo {RUNNING}; fi; true")
+}
+
+/// `sh -c` that kills `step`'s job and every process of its session.
+pub fn kill_script(step: Step) -> String {
+    let w = step.word();
+    format!("p=$(cat {JOBS}/{w}.pid 2>/dev/null) && kill -KILL -- -$p 2>/dev/null; true")
+}
 
 /// Why a sleep does not move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,8 +128,6 @@ pub enum Stays {
     NotOnDisks,
     /// Its tries are spent.
     TriesSpent,
-    /// Its sleep's time left is less than `MOVE_MIN_MS`.
-    NoTime,
 }
 
 impl Stays {
@@ -64,56 +138,49 @@ impl Stays {
             Stays::OnDisk => "OnDisk",
             Stays::NotOnDisks => "NotOnDisks",
             Stays::TriesSpent => "TriesSpent",
-            Stays::NoTime => "NoTime",
         }
     }
 }
 
 /// Whether a sleep moves: its save worked, it is on no disk, its image is
-/// one its deployment puts on disks, it has tries left and time for one.
-pub fn due(saved: bool, on_disk: bool, image_on_disks: bool, tries: u32, left_ms: i64) -> Result<(), Stays> {
+/// one its deployment puts on disks, and it has tries left.
+pub fn due(saved: bool, on_disk: bool, image_on_disks: bool, tries: u32) -> Result<(), Stays> {
     match () {
         _ if on_disk => Err(Stays::OnDisk),
         _ if !image_on_disks => Err(Stays::NotOnDisks),
         _ if !saved => Err(Stays::Unsaved),
         _ if tries >= TRIES_MAX => Err(Stays::TriesSpent),
-        _ if left_ms < MOVE_MIN_MS => Err(Stays::NoTime),
         _ => Ok(()),
     }
 }
 
-/// A move's two steps' bounds within `budget_ms` (at most `MOVE_MAX_MS`):
-/// the copy, which ships what it writes, three fifths; the check, which
-/// reads it all back, what is left. Each is the guest's own deadline; its
-/// run is given `EXEC_SLACK_MS` more.
-pub fn bounds(budget_ms: i64) -> (i64, i64) {
-    let budget = budget_ms.min(MOVE_MAX_MS);
-    assert!(budget >= MOVE_MIN_MS, "a move is given its least time");
-    let copy = budget * 3 / 5 - EXEC_SLACK_MS;
-    (copy, budget - copy - 2 * EXEC_SLACK_MS)
-}
-
-/// One step's answer, as its run said it (its exit, its output's last line).
+/// A step's job, as a status read finds it (`status_script`'s output).
 #[derive(Debug, Clone, PartialEq)]
 pub enum Said {
-    /// `{"move": <done>, ...}`, exit 0: it did all it says.
+    /// Still running.
+    Running,
+    /// Its last line `{"move": <done>, ...}`: it did all it says.
     Done(Value),
-    /// `{"move": "waits", "why"}`, exit 0: not at this sleep, for a reason
-    /// that passes (a database its hold kept live); no try spent.
+    /// `{"move": "waits", "why"}`: not at this sleep, for a reason that
+    /// passes (too little room, a database its hold kept live, an entry
+    /// gone as it walked); no try spent.
     Waits(String),
-    /// Anything else: why it failed.
+    /// Anything else (its own failure, or a job gone with no word): why.
     Failed(String),
 }
 
-pub fn answer(exit: Option<i64>, output: &str, done: &str) -> Said {
+pub fn answer(output: &str, done: &str) -> Said {
     let line = output.lines().rev().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default();
+    if line == RUNNING {
+        return Said::Running;
+    }
     let said: Option<Value> = serde_json::from_slice(line.as_bytes()).ok();
     let why = |v: &Value| v["why"].as_str().unwrap_or("it said nothing").chars().take(500).collect();
-    match (exit, said) {
-        (Some(0), Some(v)) if v["move"] == done => Said::Done(v),
-        (Some(0), Some(v)) if v["move"] == "waits" => Said::Waits(why(&v)),
-        (_, Some(v)) if v["move"] == "failed" => Said::Failed(why(&v)),
-        (code, _) => Said::Failed(format!("exit {code:?}: {}", line.chars().take(500).collect::<String>())),
+    match said {
+        Some(v) if v["move"] == done => Said::Done(v),
+        Some(v) if v["move"] == "waits" => Said::Waits(why(&v)),
+        Some(v) if v["move"] == "failed" => Said::Failed(why(&v)),
+        _ => Said::Failed(format!("its job ended saying nothing it does: {}", line.chars().take(500).collect::<String>())),
     }
 }
 
@@ -130,48 +197,99 @@ mod tests {
 
     /// Goal: a sleep moves only when its save worked (the way back holds
     /// its newest writes), it is on no disk, its image is its deployment's
-    /// on disks (none in production), and it has a try and the time left;
-    /// whichever holds it back is said.
+    /// on disks (none in production), and it has a try left; whichever
+    /// holds it back is said.
     #[test]
-    fn a_sleep_moves_only_saved_onto_its_deployments_disks_with_tries_and_time() {
-        assert_eq!(due(true, false, true, 0, MOVE_MIN_MS), Ok(()));
-        assert_eq!(due(true, false, true, TRIES_MAX - 1, MOVE_MAX_MS), Ok(()));
-        assert_eq!(due(false, false, true, 0, MOVE_MAX_MS), Err(Stays::Unsaved));
-        assert_eq!(due(true, true, true, 0, MOVE_MAX_MS), Err(Stays::OnDisk));
-        assert_eq!(due(true, false, false, 0, MOVE_MAX_MS), Err(Stays::NotOnDisks), "production: no image on disks");
-        assert_eq!(due(true, false, true, TRIES_MAX, MOVE_MAX_MS), Err(Stays::TriesSpent));
-        assert_eq!(due(true, false, true, 0, MOVE_MIN_MS - 1), Err(Stays::NoTime));
+    fn a_sleep_moves_only_saved_onto_its_deployments_disks_with_tries() {
+        assert_eq!(due(true, false, true, 0), Ok(()));
+        assert_eq!(due(true, false, true, TRIES_MAX - 1), Ok(()));
+        assert_eq!(due(false, false, true, 0), Err(Stays::Unsaved));
+        assert_eq!(due(true, true, true, 0), Err(Stays::OnDisk));
+        assert_eq!(due(true, false, false, 0), Err(Stays::NotOnDisks), "production: no image on disks");
+        assert_eq!(due(true, false, true, TRIES_MAX), Err(Stays::TriesSpent));
     }
 
-    /// Goal: the two steps and their slack fit the budget, never past
-    /// `MOVE_MAX_MS`, the copy the larger.
+    /// Goal: a status read says running while its job lives, its job's own
+    /// answer once it ended (done, waits or its failure), and a failure for
+    /// a job gone with no word (killed, or the container gone).
     #[test]
-    fn both_steps_fit_the_budget() {
-        for budget in [MOVE_MIN_MS, 5 * 60_000, MOVE_MAX_MS, 14 * 60_000] {
-            let (copy, check) = bounds(budget);
-            assert!(copy > 0 && check > 0 && copy > check, "{budget}: {copy} {check}");
-            assert!(copy + check + 2 * EXEC_SLACK_MS <= budget.min(MOVE_MAX_MS), "{budget}");
+    fn a_jobs_status_is_read_by_its_last_line() {
+        let copied = json!({ "move": "copied", "files": 3 }).to_string();
+        assert!(matches!(answer(&format!("noise\n{copied}\n"), "copied"), Said::Done(v) if v["files"] == 3));
+        assert_eq!(answer("RUNNING\n", "copied"), Said::Running);
+        assert_eq!(answer("a daemon's line\nRUNNING", "copied"), Said::Running, "output so far, then running");
+        assert!(matches!(answer(&copied, "checked"), Said::Failed(_)), "another step's word");
+        let failed = json!({ "move": "failed", "step": "check", "why": "work/a: found x, the copy made y" }).to_string();
+        assert_eq!(answer(&failed, "checked"), Said::Failed("work/a: found x, the copy made y".into()));
+        let waits = json!({ "move": "waits", "why": "too little room" }).to_string();
+        assert_eq!(answer(&waits, "copied"), Said::Waits("too little room".into()));
+        assert!(matches!(answer("", "copied"), Said::Failed(w) if w.contains("saying nothing")), "killed: gone with no word");
+    }
+
+    /// Goal: a move's step is kept and read back as one; anything else is
+    /// none; its job's scripts name its step's own files.
+    #[test]
+    fn a_step_reads_back_as_it_was_kept() {
+        for step in [Step::Copy, Step::Check] {
+            assert_eq!(read_step(&write_step(step, 1_234)), Some((step, 1_234)));
+            assert!(start_script(step, 60_000).contains(&format!("{MOVE} {} --ms 60000", step.word())));
+            assert!(status_script(step).contains(&format!("{}.pid", step.word())) && kill_script(step).contains(&format!("{}.pid", step.word())));
+        }
+        for bad in ["", "copy", "copy x", "move 1", "check 1 2"] {
+            assert_eq!(read_step(bad), None, "{bad:?}");
         }
     }
 
-    /// Goal: a step worked only when it exited 0 and its last line says it
-    /// did; one that waits says so with exit 0 (no try spent); its own
-    /// failure is said by its words, anything else by its exit.
+    /// Goal: a step's job outlives the run that starts it (that run ends
+    /// at once), a status read says it runs while it does and its answer
+    /// once it ended, and a kill ends it and every process it started: as
+    /// `sh` runs them in a container, here with a stand-in for the step.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn a_step_is_read_by_its_exit_and_its_last_line() {
-        let failed = |s: Said| matches!(s, Said::Failed(_));
-        let copied = json!({ "move": "copied", "files": 3 }).to_string();
-        assert!(matches!(answer(Some(0), &format!("noise\n{copied}\n"), "copied"), Said::Done(v) if v["files"] == 3));
-        assert!(failed(answer(Some(0), &copied, "checked")), "another step's word");
-        assert!(failed(answer(Some(1), &copied, "copied")), "an exit that failed");
-        assert!(failed(answer(None, &copied, "copied")), "killed");
-        let said = json!({ "move": "failed", "step": "check", "why": "work/a: found x, the copy made y" }).to_string();
-        assert_eq!(answer(Some(1), &said, "checked"), Said::Failed("work/a: found x, the copy made y".into()));
-        assert!(matches!(answer(Some(127), "sh: computer-move: not found", "copied"), Said::Failed(w) if w.contains("127")));
-        assert!(failed(answer(Some(0), "", "copied")));
-        let waits = json!({ "move": "waits", "why": "a database kept live" }).to_string();
-        assert_eq!(answer(Some(0), &waits, "copied"), Said::Waits("a database kept live".into()));
-        assert!(failed(answer(Some(1), &waits, "copied")), "waits only with exit 0");
+    fn a_job_outlives_its_start_and_its_kill_ends_it() {
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!("fragment-move-jobs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let jobs = dir.join("jobs").display().to_string();
+        let step_bin = dir.join("computer-move");
+        // the stand-in: a child that outlives it unless its group is
+        // killed, then its answer once its `--ms` passed
+        std::fs::write(&step_bin, "#!/bin/sh\nsleep 60 &\necho $! > \"$(dirname \"$0\")/child.pid\"\nsleep $(($3 / 1000))\necho '{\"move\":\"copied\",\"files\":1}'\n").unwrap();
+        Command::new("chmod").arg("+x").arg(&step_bin).status().unwrap();
+        let run = |script: String| {
+            let script = script.replace(JOBS, &jobs).replace(MOVE, &step_bin.display().to_string());
+            let out = Command::new("sh").arg("-c").arg(&script).output().unwrap();
+            (out.status.success(), String::from_utf8_lossy(&out.stdout).into_owned())
+        };
+        let alive = |pid: &str| std::path::Path::new(&format!("/proc/{}", pid.trim())).exists() && !std::fs::read_to_string(format!("/proc/{}/stat", pid.trim())).unwrap_or_default().contains(") Z ");
+        // a job whose `--ms` is 30 s: started, its start's run quick
+        let t0 = Instant::now();
+        assert!(run(start_script(Step::Copy, 30_000)).0, "it starts");
+        assert!(t0.elapsed() < Duration::from_secs(5), "its start's run ends at once");
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(answer(&run(status_script(Step::Copy)).1, "copied"), Said::Running);
+        let child = std::fs::read_to_string(dir.join("child.pid")).unwrap();
+        assert!(alive(&child));
+        // killed: it and its child gone, and it said nothing
+        assert!(run(kill_script(Step::Copy)).0);
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!alive(&child), "its group went with it");
+        assert!(matches!(answer(&run(status_script(Step::Copy)).1, "copied"), Said::Failed(w) if w.contains("saying nothing")));
+        // a job that ends: its answer read
+        assert!(run(start_script(Step::Copy, 0)).0);
+        let t0 = Instant::now();
+        let said = loop {
+            let said = answer(&run(status_script(Step::Copy)).1, "copied");
+            if said != Said::Running || t0.elapsed() > Duration::from_secs(10) {
+                break said;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert!(matches!(&said, Said::Done(v) if v["files"] == 1), "its answer: {said:?}");
+        let _ = run(kill_script(Step::Copy));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

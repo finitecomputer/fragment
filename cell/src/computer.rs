@@ -466,6 +466,10 @@ enum MetaKey {
     MovedAt,
     /// The test lever `fpac-move-fail`: the step its next move fails at.
     MoveFail,
+    /// A move's step under way and when the move began
+    /// (`fragment_core::computer::moving::write_step`): its stop stays open
+    /// while it is kept.
+    MoveStep,
     /// What it last counted of what it keeps in the bucket, and the row
     /// that count left owed to its owner's ledger (`fragment_core::computer::Stored`).
     Stored,
@@ -514,6 +518,7 @@ impl MetaKey {
             MetaKey::MoveLeftovers => "move_leftovers",
             MetaKey::MovedAt => "moved_at",
             MetaKey::MoveFail => "move_fail",
+            MetaKey::MoveStep => "move_step",
             MetaKey::Stored => "stored",
         }
     }
@@ -677,13 +682,10 @@ pub struct ComputerCell {
     failing_reads: std::cell::Cell<u32>,
     /// The e2e's lever `fail-set`: the step, and how many more sets to it fail.
     failing_sets: RefCell<(String, u32)>,
-    /// The start whose stop runs a move onto a disk in this isolate now
-    /// (moving.rs): a stop of it asked again waits for that one. In memory
-    /// only: one an isolate took with it is found cut (`MoveLife`).
-    moving: std::cell::Cell<Option<u64>>,
-    /// While a move runs, the life its disk's route runs as and the head
-    /// it hands (`move_props`). In memory only.
-    move_route: RefCell<Option<(u64, Option<String>)>>,
+    /// A pass of a move onto a disk runs in this isolate now (moving.rs):
+    /// a stop asked meanwhile finds it under way. In memory only: the
+    /// move's own state is meta (`MoveStep`), which any isolate goes on with.
+    moving: std::cell::Cell<bool>,
     /// A count of what it keeps in the bucket is under way (`count_task`):
     /// one at a time.
     counting: Rc<std::cell::Cell<bool>>,
@@ -728,8 +730,7 @@ impl DurableObject for ComputerCell {
             uses_due_ms: Rc::new(std::cell::Cell::new(0)),
             failing_reads: std::cell::Cell::new(0),
             failing_sets: RefCell::default(),
-            moving: std::cell::Cell::new(None),
-            move_route: RefCell::new(None),
+            moving: std::cell::Cell::new(false),
             counting: Rc::new(std::cell::Cell::new(false)),
             stored_retry_ms: Rc::new(std::cell::Cell::new(0)),
         }
@@ -1723,9 +1724,9 @@ impl ComputerCell {
                         // what it keeps, it goes (`stop_disk`), looked at each minute
                         let id = self.meta(MetaKey::Id).ok().flatten().unwrap_or_default();
                         reported.extend(self.stop_disk(generation, &id, true).await);
-                    } else if self.move_cut(generation) {
-                        // a move an isolate before began and never ended: its
-                        // stop goes on here, the move failed (moving.rs)
+                    } else if self.move_under_way(generation) {
+                        // a move onto a disk under way keeps its stop open:
+                        // each look follows it (moving.rs)
                         let saved = matches!(self.lifecycle().map(|l| l.saving()), Ok(Some(Saving::Stop { saved: true, .. })));
                         reported.extend(self.stop(generation, saved, until_ms).await);
                     }
@@ -2016,6 +2017,9 @@ impl ComputerCell {
         // what its guest waits, an adoption's arm too (Codex on #1567)
         let idle = match self.flushing_since(generation) {
             Some(_) => fpac::guest_flush_ms(self.flush_kept_for(generation)),
+            // a move onto a disk under way: its container kept past its
+            // bound, whatever its last use (moving.rs)
+            None if self.move_under_way(generation) => fragment_core::computer::moving::MOVE_MAX_MS + RUNTIME_IDLE_MS,
             None => RUNTIME_IDLE_MS,
         };
         let armed = self.call("arm", &[g, id.into(), JsValue::from_f64(idle as f64), js::to_js(&hosts), self.codestorage_through_egress(), disk]).await?;
@@ -2189,7 +2193,7 @@ impl ComputerCell {
     /// from, as stored now. Null for a computer on no disk.
     fn disk_props(&self, id: &str, generation: u64) -> CellResult<JsValue> {
         // on no disk, a move's while one runs (moving.rs), else none
-        let Some(disk) = self.disk()? else { return self.move_props(id) };
+        let Some(disk) = self.disk()? else { return self.move_props(id, generation) };
         let prefix = fpac::disk_prefix(id).ok_or_else(|| CellError::host(format!("{id} names no disk")))?;
         let name = prefix.trim_start_matches("disks/").trim_end_matches('/').to_string();
         let mut props = json!({ "prefix": prefix, "name": name, "epoch": generation, "volume": disk.volume, "head": disk.head.map(|h| h.encode()) });

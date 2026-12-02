@@ -339,17 +339,18 @@ fn disk_checks(s: &mut Suite, api: &Api) -> Result<()> {
     wiped(s, api, &owner, &id)
 }
 
-const MOVE_CHECKS: [&str; 10] = [
+const MOVE_CHECKS: [&str; 11] = [
     "a computer with saves (made as one before its deployment put computers on disks) moves onto a disk at a sleep whose save worked: one switch, a disk of 20,000 MiB, its head that life's and clean, came up, its move's state gone, its saves set aside and kept",
     "its next wake mounts the disk and finds the file it wrote on its saves; its sleep after is a disk's (that life's clean head, no save taken)",
     "an operator's start from a save it had before its move takes it back off its disk: its next wake restores that save, the file there, and its sleeps never move it again; on its disk, a start from any other save is refused",
-    "a move whose copy's run is killed (its bound cut short) leaves it on its saves: the next wake restores them, the file there, a try spent",
+    "a move whose copy's job is killed as it runs leaves it on its saves: the next wake restores them, the file there, a try spent",
     "a move whose final flush can't post a clean head (its route refuses it) leaves it on its saves, a try spent",
     "a move whose check can't mount the disk (handed no head) leaves it on its saves, a try spent; its three tries spent, its next sleep doesn't move it",
     "a move whose check finds files not as its copy read them (every hash its manifest holds changed) leaves it on its saves, a try spent",
-    "a move whose isolate went as it ran is found by its stop's next look: it fails, the stop goes on, and it stays on its saves, a try spent",
+    "a move whose isolate went as it ran (the lever's cut, after its copy) is gone on with by its stop's next look, from the step its meta keeps: it moves, its move's state gone",
     "a move after failed tries deletes what they left under its disk's prefix first, then moves it: its next wake is a disk's, the file there",
-    "its owner's Restart of a computer with saves moves it: the start after is a disk's, the file there",
+    "its owner's Restart of a computer with saves moves it, after a move that gave way: the start after is a disk's, the file there",
+    "a wake asked as it moves ends that sleep's move, no try spent: it wakes on its saves, the file there, what the move put kept for the next try to delete",
 ];
 
 /// A computer with saves on a node whose new computers go on disks: made,
@@ -426,11 +427,13 @@ fn failed_move(s: &Suite, api: &Api, owner: &crate::Keys, id: &str, talker: &Tal
 
 /// Computers with saves moved onto disks at their sleeps (docs/computers.md,
 /// "A move onto a disk"; FIN-851). Valid: a move, its next wakes a disk's;
-/// a Restart's. Invalid: each step failed (the copy killed, the flush
-/// refused, the check refused, a hash changed, its isolate gone), each
-/// leaving it on its saves; its tries spent. Replay: a move after failed
-/// tries, their leftovers deleted first. The way back: an operator's start
-/// from an old save.
+/// a Restart's; with `FRAGMENT_E2E_MOVE_FILL_MIB`, a big one. Invalid:
+/// each step failed (the copy killed, the flush refused, the check
+/// refused, a hash changed), each leaving it on its saves; its tries
+/// spent; a wake as it moves, which it gives way to. Restart: its isolate
+/// gone as it moves, gone on with at its stop's next look. Replay: a move
+/// after failed tries, their leftovers deleted first. The way back: an
+/// operator's start from an old save.
 fn moves(s: &mut Suite, api: &Api) -> Result<()> {
     let local = !s.hosted();
     let lines = |s: &Suite, id: &str| move_lines_of(s, id);
@@ -500,18 +503,25 @@ fn moves(s: &mut Suite, api: &Api) -> Result<()> {
     let spent = lines(s, &id).into_iter().any(|l| l["move"] == "not now" && l["why"] == "TriesSpent");
     s.ok(MOVE_CHECKS[5], last_ok && slept && row["disk"] == false && row["move"]["tries"] == 3 && (!local || spent), json!({ "check": last, "slept": slept, "row": row, "toldSpent": spent }));
 
-    // a hash changed, its isolate gone, then a move: its leftovers first
+    // a hash changed; then a move whose isolate goes as it runs, its
+    // leftovers deleted first, gone on with at its stop's next look
     let (owner, id, talker) = saves_computer(s, api)?;
     let (ok, seen) = failed_move(s, api, &owner, &id, &talker, "mismatch")?;
     let found = lines(s, &id).into_iter().any(|l| l["move"] == "failed" && l["why"].as_str().is_some_and(|w| w.contains("found")));
     s.ok(MOVE_CHECKS[6], ok && (!local || found), json!({ "seen": seen, "lineSaysFound": found }));
-    let (ok, seen) = failed_move(s, api, &owner, &id, &talker, "cut")?;
-    let cut = lines(s, &id).into_iter().any(|l| l["move"] == "failed" && l["why"] == "its isolate went as it ran");
-    s.ok(MOVE_CHECKS[7], ok && (!local || cut), json!({ "seen": seen, "lineSaysCut": cut }));
     let leftovers = moved_state(api, &id)["move"]["leftovers"] == true;
+    let armed = lever_with(api, &id, json!({ "op": "fpac-move-fail", "step": "cut" }))?;
     let slept = moving_sleep(s, api, &owner, &id);
     let row = moved_state(api, &id);
-    let deleted = lines(s, &id).into_iter().any(|l| l["move"] == "leftovers deleted");
+    let said = lines(s, &id);
+    let cut = said.iter().position(|l| l["move"] == "under way" && l["why"] == "the lever's cut");
+    let switched = said.iter().rposition(|l| l["move"] == "switched");
+    let deleted = said.iter().any(|l| l["move"] == "leftovers deleted");
+    s.ok(
+        MOVE_CHECKS[7],
+        armed.status == 200 && slept && row["disk"] == true && row["move"]["life"].is_null() && row["move"]["step"].is_null() && (!local || cut.zip(switched).is_some_and(|(c, w)| c < w)),
+        json!({ "row": row, "lineSaysCut": cut, "lineSaysSwitched": switched }),
+    );
     let (read, restored) = woke_and_read(s, api, &owner, &id, &talker)?;
     s.ok(
         MOVE_CHECKS[8],
@@ -520,16 +530,64 @@ fn moves(s: &mut Suite, api: &Api) -> Result<()> {
     );
     let _ = moving_sleep(s, api, &owner, &id);
 
-    // its owner's Restart moves it
+    // a wake as it moves: the move gives way (the lever's cut leaves its
+    // move under way until its stop's next look, a minute at most)
     let (owner, id, talker) = saves_computer(s, api)?;
+    let armed = lever_with(api, &id, json!({ "op": "fpac-move-fail", "step": "cut" }))?;
+    std::thread::sleep(super::computers::QUEUE_DRAIN);
+    let asked = api.signed(&owner, "POST", &format!("/api/computers/{id}/sleep"), Some(&json!({})))?;
+    let under = s.eventually(MOVE_SLEEP, || moved_state(api, &id)["move"]["step"].is_string());
+    let (read, restored) = woke_and_read(s, api, &owner, &id, &talker)?;
+    let row = moved_state(api, &id);
+    let gave_way = lines(s, &id).into_iter().any(|l| l["move"] == "not now" && l["why"] == "woken as it moved");
+    s.ok(
+        MOVE_CHECKS[10],
+        armed.status == 200 && asked.status == 200 && under && row["disk"] == false && row["move"]["tries"] == 0 && row["move"]["life"].is_null() && row["move"]["leftovers"] == true && read == "read disk/moved.txt: one" && restored["from"] != "disk" && (!local || gave_way),
+        json!({ "under": under, "row": row, "read": read, "restored": restored, "lineSaysGaveWay": gave_way }),
+    );
+
+    // its owner's Restart moves it
     let asked = api.signed(&owner, "GET", &format!("/api/computers/{id}"), None)?.body["generation"].as_u64().unwrap_or(0);
     let (r, view, done) = super::computers::restart_followed(s, api, &owner, &id, asked, MOVE_SLEEP + WAKE)?;
     let read = first_line(&talker.said(s, api, &owner, "read disk/moved.txt")?).to_string();
     let row = moved_state(api, &id);
     s.ok(
         MOVE_CHECKS[9],
-        r.status == 200 && done && view["restored"]["from"] == "disk" && row["disk"] == true && read == "read disk/moved.txt: one",
+        r.status == 200 && done && view["restored"]["from"] == "disk" && row["disk"] == true && row["move"]["leftovers"] == false && read == "read disk/moved.txt: one",
         json!({ "restart": r.status, "view": view["restored"], "row": row, "read": read }),
+    );
+    let _ = moving_sleep(s, api, &owner, &id);
+    big_move(s, api)
+}
+
+/// A big move, asked for by `FRAGMENT_E2E_MOVE_FILL_MIB` (MiB of `/data`,
+/// written 256 MiB a message): too slow for every run, and on a node
+/// whose containers' disks hold it.
+const BIG_MOVE: &str = "a computer with saves whose /data holds FRAGMENT_E2E_MOVE_FILL_MIB MiB moves onto a disk at its sleep: its next wake is a disk's, its files there";
+const BIG_MOVE_SLEEP: Duration = Duration::from_secs(60 * 60);
+
+fn big_move(s: &mut Suite, api: &Api) -> Result<()> {
+    let Some(mib) = std::env::var("FRAGMENT_E2E_MOVE_FILL_MIB").ok().and_then(|m| m.parse::<u32>().ok()).filter(|m| *m > 0) else { return Ok(()) };
+    let (owner, id, talker) = saves_computer(s, api)?;
+    let mut filled = vec![];
+    for i in 0..mib.div_ceil(256) {
+        let n = (mib - i * 256).min(256);
+        filled.push(talker.said(s, api, &owner, &format!("fill-data big/{i}.bin {n}"))?);
+    }
+    let t0 = std::time::Instant::now();
+    std::thread::sleep(super::computers::QUEUE_DRAIN);
+    let slept = s.eventually(BIG_MOVE_SLEEP, || api.signed(&owner, "POST", &format!("/api/computers/{id}/sleep"), Some(&json!({}))).is_ok_and(|r| r.body["phase"] == "asleep"));
+    let sleep_ms = t0.elapsed().as_millis();
+    let row = moved_state(api, &id);
+    let (read, restored) = woke_and_read(s, api, &owner, &id, &talker)?;
+    // its last file there, read whole (bytes, so no text: its every byte's
+    // hash was the move's check)
+    let last = talker.said(s, api, &owner, &format!("read big/{}.bin", mib.div_ceil(256) - 1))?;
+    let said: Vec<Value> = move_lines_of(s, &id).into_iter().filter(|l| l["move"] != "not now" || l["why"] != "NotOnDisks").collect();
+    s.ok(
+        BIG_MOVE,
+        filled.iter().all(|f| f.starts_with("filled ")) && slept && row["disk"] == true && read == "read disk/moved.txt: one" && restored["from"] == "disk" && first_line(&last).contains("valid UTF-8"),
+        json!({ "mib": mib, "sleepMs": sleep_ms, "row": row, "read": read, "restored": restored, "lines": said }),
     );
     let _ = moving_sleep(s, api, &owner, &id);
     Ok(())

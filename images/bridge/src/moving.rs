@@ -84,6 +84,20 @@ pub const ENTRIES_MAX: u64 = 2_000_000;
 const CHUNK_BYTES: usize = 1 << 20;
 /// A mount is waited for this long at most (`disk::MOUNT_MS_MAX`).
 const MOUNT_MS_MAX: u64 = 100_000;
+/// The unshipped budget the move's daemons are run with (`fpac mount
+/// --unshipped-max`, FPAC v0.1.3 on): `None` while the pinned FPAC has no
+/// such flag, its own 4 GiB (`FPAC_UNSHIPPED_BYTES`).
+const UNSHIPPED_BYTES: Option<u64> = None;
+const FPAC_UNSHIPPED_BYTES: u64 = 4 << 30;
+/// What FPAC keeps free on its cache's disk for everything else on it.
+const FPAC_HEADROOM_BYTES: u64 = 2 << 30;
+/// A move's daemon's cache, given (`--cache-max`) so FPAC's own floor of
+/// three budgets free (14 GiB, more than a container with a `/data` past
+/// about 2.4 GB has) is not asked: at most `CACHE_MAX_BYTES`, at least
+/// `CACHE_MIN_BYTES`, with `ROOM_SLACK_BYTES` more left free.
+const CACHE_MAX_BYTES: u64 = 2 << 30;
+const CACHE_MIN_BYTES: u64 = 256 << 20;
+const ROOM_SLACK_BYTES: u64 = 512 << 20;
 /// The new disk's root holds this from its format; never moved or checked.
 const LOST_FOUND: &str = "lost+found";
 /// What a hold's answer is (the cell's `fragment_core::computer::left_out`).
@@ -474,6 +488,39 @@ pub fn check_tree(root: &Path, manifest: &mut dyn BufRead, puts: &[Entry], deadl
     Ok(checked)
 }
 
+/// The cache a move's daemon is given for `free` bytes free on its disk,
+/// its unshipped budget `unshipped` (FPAC keeps that and its headroom free
+/// beside the cache): none when that leaves less than `CACHE_MIN_BYTES`.
+pub fn cache_for(free: u64, unshipped: u64) -> Option<u64> {
+    let room = free.checked_sub(unshipped + FPAC_HEADROOM_BYTES + ROOM_SLACK_BYTES)?;
+    (room >= CACHE_MIN_BYTES).then(|| room.min(CACHE_MAX_BYTES) / (64 << 10) * (64 << 10))
+}
+
+/// What a filesystem holding `dir` has free (statvfs: what an unprivileged
+/// writer may take, as FPAC reads it).
+fn free_bytes(dir: &Path) -> Result<u64, String> {
+    let c = c_path(dir)?;
+    // SAFETY: statvfs fills the struct it is given, for a NUL-ended path.
+    let mut v: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut v) } != 0 {
+        return Err(format!("statvfs {}: {}", dir.display(), std::io::Error::last_os_error()));
+    }
+    Ok((v.f_bavail as u64).saturating_mul(v.f_frsize as u64))
+}
+
+/// Why a move's daemon did not mount.
+enum Unmounted {
+    /// Its cache's disk has too little room: a later sleep, no try spent.
+    Room(String),
+    Failed(String),
+}
+
+impl From<String> for Unmounted {
+    fn from(why: String) -> Unmounted {
+        Unmounted::Failed(why)
+    }
+}
+
 /// A daemon of the move's, its log.
 struct Daemon {
     child: Child,
@@ -486,22 +533,32 @@ fn events(log: &Path) -> Vec<Value> {
 }
 
 /// Starts FPAC on `dir` with its own state (`<root>/<name>-state`) and
-/// cache (`<caches>/<name>-cache`), read-only for the check, and waits for
-/// its mount: a copy's disk must be new.
-fn mount(places: &Places, name: &str, dir: &Path, read_only: bool, deadline: Instant) -> Result<Daemon, String> {
+/// cache (`<caches>/<name>-cache`, sized to the room there, `cache_for`),
+/// read-only for the check, and waits for its mount: a copy's disk must be
+/// new.
+fn mount(places: &Places, name: &str, dir: &Path, read_only: bool, deadline: Instant) -> Result<Daemon, Unmounted> {
     let state = places.root.join(format!("{name}-state"));
     let cache = places.caches.join(format!("{name}-cache"));
     let log = places.root.join(format!("{name}-log"));
     for d in [&state, &places.caches, dir] {
         std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
     }
+    let unshipped = UNSHIPPED_BYTES.unwrap_or(FPAC_UNSHIPPED_BYTES);
+    let free = free_bytes(&places.caches)?;
+    let Some(cache_max) = cache_for(free, unshipped) else {
+        let needs = unshipped + FPAC_HEADROOM_BYTES + ROOM_SLACK_BYTES + CACHE_MIN_BYTES;
+        return Err(Unmounted::Room(format!("the container's disk has {free} bytes free, and a move's disk needs {needs}")));
+    };
     let out = File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
     let mut cmd = Command::new(FPAC);
-    cmd.args(["mount", "--dir"]).arg(dir).arg("--state").arg(&state).arg("--cache").arg(&cache);
+    cmd.args(["mount", "--dir"]).arg(dir).arg("--state").arg(&state).arg("--cache").arg(&cache).arg("--cache-max").arg(cache_max.to_string());
+    if let Some(u) = UNSHIPPED_BYTES {
+        cmd.arg("--unshipped-max").arg(u.to_string());
+    }
     if read_only {
         cmd.arg("--read-only");
     }
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(out).spawn().map_err(|e| format!("{FPAC}: {e}"))?;
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(out).spawn().map_err(|e| Unmounted::Failed(format!("{FPAC}: {e}")))?;
     let t0 = Instant::now();
     // bounded by MOUNT_MS_MAX and the deadline
     loop {
@@ -509,17 +566,17 @@ fn mount(places: &Places, name: &str, dir: &Path, read_only: bool, deadline: Ins
         if ev.iter().any(|e| e["fpac"] == "mounted") {
             if !read_only && !ev.iter().any(|e| e["fpac"] == "opened" && e["new"] == true) {
                 let _ = child.kill();
-                return Err("the move's disk is not new".into());
+                return Err(Unmounted::Failed("the move's disk is not new".into()));
             }
             return Ok(Daemon { child, log });
         }
         if let Ok(Some(status)) = child.try_wait() {
             let why = ev.iter().rev().find(|e| e["fpac"] == "error").and_then(|e| e["why"].as_str()).unwrap_or("it said nothing").to_string();
-            return Err(format!("fpac exited ({status}): {why}"));
+            return Err(Unmounted::Failed(format!("fpac exited ({status}): {why}")));
         }
         if t0.elapsed() > Duration::from_millis(MOUNT_MS_MAX) || Instant::now() > deadline {
             let _ = child.kill();
-            return Err("no mount in time".into());
+            return Err(Unmounted::Failed("no mount in time".into()));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -563,7 +620,12 @@ pub fn copy(places: &Places, skip: &[String], puts: &[Put], deadline: Instant) -
     let answer = std::fs::read_to_string(&places.held).map_err(|e| format!("the hold's answer ({}): {e}", places.held.display()))?;
     let out = left_out(&places.data, &answer)?;
     std::fs::create_dir_all(&places.root).map_err(|e| format!("{}: {e}", places.root.display()))?;
-    let daemon = mount(places, "copy", &places.dest, false, deadline)?;
+    let daemon = match mount(places, "copy", &places.dest, false, deadline) {
+        Ok(d) => d,
+        // too little room for its disk's cache: a later sleep, no try spent
+        Err(Unmounted::Room(why)) => return Ok(json!({ "move": "waits", "why": why })),
+        Err(Unmounted::Failed(why)) => return Err(why),
+    };
     let mount_ms = t0.elapsed().as_millis() as u64;
     let made = (|| {
         let mut manifest = BufWriter::new(File::create(places.manifest()).map_err(|e| format!("the manifest: {e}"))?);
@@ -591,9 +653,14 @@ pub fn check(places: &Places, deadline: Instant) -> Result<Value, String> {
     let t0 = Instant::now();
     let puts: Vec<Entry> = serde_json::from_slice(&std::fs::read(places.puts()).map_err(|e| format!("the puts: {e}"))?).map_err(|e| format!("the puts: {e}"))?;
     let mut manifest = BufReader::new(File::open(places.manifest()).map_err(|e| format!("the manifest: {e}"))?);
-    // the copy's cache goes first: the check's reads all come from storage
-    let _ = std::fs::remove_file(places.caches.join("copy-cache"));
-    let daemon = mount(places, "check", &places.check, true, deadline)?;
+    // the copy's cache goes first: the check's reads all come from storage,
+    // and its room is the check's
+    for f in ["copy-cache", "copy-cache.shadow"] {
+        let _ = std::fs::remove_file(places.caches.join(f));
+    }
+    let daemon = mount(places, "check", &places.check, true, deadline).map_err(|e| match e {
+        Unmounted::Room(why) | Unmounted::Failed(why) => why,
+    })?;
     let mount_ms = t0.elapsed().as_millis() as u64;
     let read = check_tree(&places.check, &mut manifest, &puts, deadline);
     let stopped = daemon.stop(true, deadline);
@@ -781,6 +848,28 @@ mod tests {
         }
         assert!(left_out(root, &"a\n".repeat(PATTERNS_MAX + 1)).is_err());
         assert!(left_out(root, "").unwrap().is_empty());
+    }
+
+    /// Goal: a move's daemon's cache fits what its disk has free: FPAC's
+    /// budget and headroom and some slack left, at most 2 GiB, at least
+    /// 256 MiB, or none (the copy waits for a later sleep). A container of
+    /// 17.4 GB free under Hermes' image moves a `/data` up to about 10 GB
+    /// with FPAC's 4 GiB budget (no `--unshipped-max`), about 14 GB with 512 MiB.
+    #[test]
+    fn a_moves_cache_fits_the_room_its_disk_has() {
+        let gib = 1u64 << 30;
+        let four = FPAC_UNSHIPPED_BYTES;
+        assert_eq!(cache_for(20 * gib, four), Some(CACHE_MAX_BYTES), "room to spare: the most");
+        let least = four + FPAC_HEADROOM_BYTES + ROOM_SLACK_BYTES + CACHE_MIN_BYTES;
+        assert_eq!(cache_for(least, four), Some(CACHE_MIN_BYTES), "just enough: the least");
+        assert_eq!(cache_for(least - 1, four), None, "less: none");
+        assert_eq!(cache_for(0, four), None);
+        let low = 512 << 20;
+        assert!(cache_for(least - 1, low).is_some(), "a lower budget asks less room");
+        // the largest /data a 17.4 GB container moves, each budget
+        let largest = |unshipped: u64| 17_400_000_000u64 - (unshipped + FPAC_HEADROOM_BYTES + ROOM_SLACK_BYTES + CACHE_MIN_BYTES);
+        assert!((9_000_000_000..11_000_000_000).contains(&largest(four)), "{}", largest(four));
+        assert!((13_000_000_000..15_000_000_000).contains(&largest(low)), "{}", largest(low));
     }
 
     /// Goal (Codex on FIN-851): a `/data` that holds `lost+found` is never

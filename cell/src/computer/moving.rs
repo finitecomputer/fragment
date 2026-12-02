@@ -1,7 +1,13 @@
 //! A computer's move onto a disk (docs/computers.md, "A move onto a disk";
-//! `fragment_core::computer::moving`): run inside the stop of a sleep whose
-//! save worked, while its container still runs, before its snapshot. The
-//! image's `computer-move copy` copies `/data` onto a new disk under the
+//! `fragment_core::computer::moving`): begun at the stop of a sleep whose
+//! save worked, while its container still runs, before its snapshot. Each
+//! step is a job of its own in the guest, so the move outlasts the alarm of
+//! the sleep it began in: the stop stays open, as a disk's final flush
+//! keeps it, and each look at it (`Action::Look`, an overdue stop asked
+//! again) follows the job (`move_pass`). Its step is kept in meta
+//! (`MoveStep`), so an isolate that takes over goes on with it.
+//!
+//! `computer-move copy` copies `/data` onto a new disk under the
 //! computer's own prefix, its route armed for that disk alone; its final
 //! flush posts a clean head, which this DO keeps in meta (`MoveHead`), never
 //! in the `disk` table. `computer-move check` mounts that head read-only, as
@@ -11,16 +17,15 @@
 //! authority, a try is spent, and what the try put in the bucket is
 //! deleted at a later sleep's move, before anything is put again.
 
+use std::time::Duration;
+
+use fragment_core::computer::moving::{Said, Step};
 use fragment_core::computer::{fpac, moving, Event, NotChosen, Phase, Saving};
 use serde_json::{json, Value};
 use worker::wasm_bindgen::JsValue;
-use worker::{console_error, console_log, SqlStorageValue};
+use worker::{console_error, console_log, Delay, SqlStorageValue};
 
-use super::{wiped_computer, ComputerCell, MetaKey, AFTER_SNAPSHOT_MS, MARK_EXEC_MS, RUNTIME_IDLE_MS, SNAPSHOT_MIN_MS, WIPE_PAGES_PER_CALL};
-
-// each arm of its route sets its runtime's idle stop to `RUNTIME_IDLE_MS`
-// from then: past any move's whole time
-const _: () = assert!(moving::MOVE_MAX_MS < RUNTIME_IDLE_MS, "a move ends before its runtime's idle stop, set again by each arm");
+use super::{wiped_computer, ComputerCell, MetaKey, AFTER_SNAPSHOT_MS, MARK_EXEC_MS, SNAPSHOT_MIN_MS, WIPE_PAGES_PER_CALL};
 use crate::error::{CellError, CellResult};
 use crate::js;
 
@@ -28,28 +33,18 @@ use crate::js;
 pub(super) enum Moved {
     /// No move: its stop goes on as a saves computer's.
     No,
-    /// A move this isolate runs for this stop: that stop reports.
+    /// A move under way: its stop stays open, looked at again.
     Under,
     /// It moved: its stop goes on with no snapshot, its next start a disk's.
     Switched,
 }
 
-/// How a move's steps ended, but failed.
-enum Stepped {
-    /// The lever's `cut`: as if its isolate went.
-    Cut,
-    /// The guest waits for a later sleep (`moving::Said::Waits`).
-    Waits(String),
-    /// Copied and checked: the head checked, and the copy's line.
-    Done(fpac::Head, Value),
-}
+// a move's container is kept past its bound (`arm`'s idle), within the
+// runtime's cap
+const _: () = assert!(moving::MOVE_MAX_MS + super::RUNTIME_IDLE_MS <= fpac::IDLE_TIMEOUT_MAX_MS, "a move's idle fits the runtime's cap");
 
 /// The test levers' failures (`fpac-move-fail`), taken by the next move.
 const LEVER_STEPS: [&str; 5] = ["copy", "flush", "mismatch", "check", "cut"];
-/// The lever's `copy`: the copy's run is given this, and killed by its bound
-/// (the exec's own kill), whatever it had done: a stub's copy is done in
-/// seconds, so any longer a bound would not cut it.
-const LEVER_KILL_MS: i64 = 1;
 /// The lever's `mismatch`: every file's hash in the copy's manifest made
 /// one no file has, before its check.
 const LEVER_MISMATCH: &str = r#"sed -i 's/"h":"/"h":"0/' /run/fpac-move/manifest.jsonl"#;
@@ -60,48 +55,78 @@ impl ComputerCell {
         self.cfg.test_hooks.then(|| self.meta(MetaKey::MoveFail).ok().flatten()).flatten()
     }
 
-    /// Whether an earlier isolate began start `generation`'s move and went
-    /// before it ended (a stop looked at again finds it: `Action::Look`).
-    pub(super) fn move_cut(&self, generation: u64) -> bool {
-        self.moving.get() != Some(generation) && self.meta(MetaKey::MoveLife).ok().flatten().and_then(|g| g.parse::<u64>().ok()) == Some(generation)
+    /// The start whose move is under way, if one is.
+    fn move_life(&self) -> Option<u64> {
+        self.meta(MetaKey::MoveLife).ok().flatten().and_then(|g| g.parse().ok())
     }
 
-    /// A sleep's move, in its stop (`stop`), its save `saved`, by `until_ms`.
+    /// Start `generation`'s move's step, and when the move began.
+    fn move_step(&self, generation: u64) -> Option<(Step, i64)> {
+        (self.move_life() == Some(generation)).then(|| self.meta(MetaKey::MoveStep).ok().flatten().and_then(|k| moving::read_step(&k))).flatten()
+    }
+
+    /// Whether start `generation`'s move is under way: its stop stays open,
+    /// each look at it a pass (`Action::Look`).
+    pub(super) fn move_under_way(&self, generation: u64) -> bool {
+        self.move_step(generation).is_some()
+    }
+
+    /// A pass of a sleep's move, in its stop (`stop`), its save `saved`,
+    /// within this drive's time (`until_ms`): begun, or followed. One pass
+    /// at a time in an isolate; another meanwhile finds it under way.
     pub(super) async fn try_move(&self, generation: u64, id: &str, saved: bool, until_ms: i64) -> Moved {
-        if self.moving.get() == Some(generation) {
+        if self.moving.get() {
             return Moved::Under;
         }
-        let t0 = js::now_ms();
-        if self.move_cut(generation) {
-            // its copy's daemon may run on; this stop's destroy ends it
-            self.move_failed(generation, id, "its isolate went as it ran", t0);
-            return Moved::No;
+        self.moving.set(true);
+        let moved = self.move_pass(generation, id, saved, until_ms).await;
+        self.moving.set(false);
+        moved
+    }
+
+    async fn move_pass(&self, generation: u64, id: &str, saved: bool, until_ms: i64) -> Moved {
+        // a move of an earlier start whose stop ended another way: a try spent
+        if let Some(life) = self.move_life().filter(|l| *l != generation) {
+            self.move_failed(life, id, "its stop ended as it ran");
         }
+        let step = match self.move_step(generation) {
+            Some(step) => step,
+            None => match self.move_begin(generation, id, saved).await {
+                Some(step) => step,
+                None => return Moved::No,
+            },
+        };
+        let moved = self.move_follow(generation, id, step, until_ms).await;
+        if !matches!(moved, Moved::Under) {
+            let _ = self.delete_meta(MetaKey::MoveFail);
+        }
+        moved
+    }
+
+    /// Its move begun, if it is due: its copy's job started.
+    async fn move_begin(&self, generation: u64, id: &str, saved: bool) -> Option<(Step, i64)> {
         let on_disk = self.lifecycle().is_ok_and(|l| l.disk()) || self.disk().ok().flatten().is_some();
         let on_disks = self.meta(MetaKey::Image).ok().flatten().is_some_and(|image| self.cfg.computer_disks.contains(&image));
         let tries = self.meta(MetaKey::MoveTries).ok().flatten().and_then(|t| t.parse::<u32>().ok()).unwrap_or(0);
-        // what its sleep's steps leave it: a stop's end after it, and a
-        // snapshot's least time should it fail (`snapshot_ms`)
-        let left = |now: i64| until_ms - now - AFTER_SNAPSHOT_MS - SNAPSHOT_MIN_MS;
-        match moving::due(saved, on_disk, on_disks, tries, left(t0)) {
+        match moving::due(saved, on_disk, on_disks, tries) {
             Ok(()) => {}
             // what every sleep of a computer that never moves says: nothing
-            Err(moving::Stays::OnDisk | moving::Stays::NotOnDisks) => return Moved::No,
+            Err(moving::Stays::OnDisk | moving::Stays::NotOnDisks) => return None,
             Err(stays) => {
-                move_said(id, generation, "not now", stays.word(), left(t0));
-                return Moved::No;
+                move_said(id, generation, "not now", stays.word(), 0);
+                return None;
             }
         }
         let g = JsValue::from_f64(generation as f64);
         // an image from before the move's steps never moves, no try spent
-        if self.move_exec(&g, json!(["sh", "-c", moving::HAS_MOVE]), MARK_EXEC_MS).await.0 != Some(0) {
+        if self.move_exec(&g, &json!(["sh", "-c", moving::HAS_MOVE])).await.0 != Some(0) {
             move_said(id, generation, "not now", "its image has no computer-move", 0);
-            return Moved::No;
+            return None;
         }
         // what an earlier try put in the bucket, deleted first: its life
         // ended long since, so nothing of it lands after (`WIPE_SETTLE_MS`)
         if self.meta(MetaKey::MoveLeftovers).ok().flatten().is_some() {
-            let Some(prefix) = fpac::disk_prefix(id) else { return Moved::No };
+            let prefix = fpac::disk_prefix(id)?;
             match js::blob_delete_under(&self.env, js::BLOBS, &prefix, WIPE_PAGES_PER_CALL).await {
                 Ok((objects, false)) => {
                     let _ = self.delete_meta(MetaKey::MoveLeftovers);
@@ -109,120 +134,171 @@ impl ComputerCell {
                 }
                 Ok((objects, true)) => {
                     move_said(id, generation, "not now", "an earlier try's objects are still being deleted", objects as i64);
-                    return Moved::No;
+                    return None;
                 }
                 Err(e) => {
                     move_said(id, generation, "not now", &format!("an earlier try's objects: {}", e.message), 0);
-                    return Moved::No;
+                    return None;
                 }
             }
         }
-        // its time, once those are done
-        let budget = left(js::now_ms());
-        if budget < moving::MOVE_MIN_MS {
-            move_said(id, generation, "not now", moving::Stays::NoTime.word(), budget);
-            return Moved::No;
-        }
         // its state before anything is put: a try from here is spent or switched
-        let begun = self.set_meta(MetaKey::MoveLife, &generation.to_string()).and_then(|()| self.set_meta(MetaKey::MoveLeftovers, "1")).and_then(|()| self.delete_meta(MetaKey::MoveHead));
-        if let Err(e) = begun {
+        let began = js::now_ms();
+        let kept = self
+            .set_meta(MetaKey::MoveLife, &generation.to_string())
+            .and_then(|()| self.set_meta(MetaKey::MoveLeftovers, "1"))
+            .and_then(|()| self.delete_meta(MetaKey::MoveHead))
+            .and_then(|()| self.set_meta(MetaKey::MoveStep, &moving::write_step(Step::Copy, began)));
+        if let Err(e) = kept {
             move_said(id, generation, "not now", &format!("its state was not kept: {}", e.message), 0);
-            return Moved::No;
+            return None;
         }
-        self.moving.set(Some(generation));
-        let lever = self.move_lever();
-        let steps = self.move_steps(generation, id, budget, lever.as_deref()).await;
-        self.moving.set(None);
-        *self.move_route.borrow_mut() = None;
-        if lever.is_some() {
-            let _ = self.delete_meta(MetaKey::MoveFail);
+        if let Err(why) = self.move_start(generation, id, Step::Copy, began).await {
+            self.move_failed(generation, id, &why);
+            return None;
         }
-        let switched = match steps {
-            // the lever's `cut`: as if this isolate went, its state kept
-            Ok(Stepped::Cut) => return Moved::Under,
-            // nothing put: no try spent, its state gone
-            Ok(Stepped::Waits(why)) => {
-                let _ = self.delete_meta(MetaKey::MoveLife);
-                move_said(id, generation, "not now", &why, 0);
-                return Moved::No;
-            }
-            Ok(Stepped::Done(head, copied)) => self.switch(generation, &head).map(|()| copied),
-            Err(why) => Err(CellError::host(why)),
-        };
-        match switched {
-            Ok(copied) => {
-                // one line per move (lesson 14)
-                console_log!("{}", json!({ "computer": id, "move": "switched", "generation": generation, "head": head_line(self), "files": copied["files"], "bytes": copied["bytes"], "ms": js::now_ms() - t0 }));
-                Moved::Switched
-            }
-            Err(e) => {
-                self.move_failed(generation, id, &e.message, t0);
-                Moved::No
-            }
+        // the lever's `copy`: its job killed as it runs
+        if self.move_lever().as_deref() == Some("copy") {
+            self.move_exec(&g, &json!(["sh", "-c", moving::kill_script(Step::Copy)])).await;
         }
+        Some((Step::Copy, began))
     }
 
-    /// The copy and the check, within `budget_ms`, or why not.
-    async fn move_steps(&self, generation: u64, id: &str, budget_ms: i64, lever: Option<&str>) -> Result<Stepped, String> {
-        let g = JsValue::from_f64(generation as f64);
-        let (copy_ms, check_ms) = moving::bounds(budget_ms);
-        self.arm_move(generation, id, generation, None).await?;
-        let exec_ms = if lever == Some("copy") { LEVER_KILL_MS } else { copy_ms + moving::EXEC_SLACK_MS };
-        let (exit, out) = self.move_exec(&g, json!([moving::MOVE, "copy", "--ms", copy_ms.to_string()]), exec_ms).await;
-        let copied = match moving::answer(exit, &out, "copied") {
-            moving::Said::Done(v) => v,
-            moving::Said::Waits(why) => return Ok(Stepped::Waits(why)),
-            moving::Said::Failed(why) => return Err(format!("its copy: {why}")),
-        };
-        console_log!("{}", json!({ "computer": id, "move": "copied", "generation": generation, "said": copied }));
-        if lever == Some("cut") {
-            return Ok(Stepped::Cut);
-        }
-        if lever == Some("mismatch") {
-            self.move_exec(&g, json!(["sh", "-c", LEVER_MISMATCH]), MARK_EXEC_MS).await;
-        }
-        let head = self.meta(MetaKey::MoveHead).ok().flatten().and_then(|l| fpac::Head::decode(&l));
-        let head = head.filter(|h| h.epoch == generation && h.clean && h.checkpoint.is_some()).ok_or("its final flush posted no clean head")?;
-        // as the life after it: a read-only mount opens only an older
-        // life's head, and puts nothing under its own epoch
-        let handed = (lever != Some("check")).then(|| head.encode());
-        self.arm_move(generation, id, generation + 1, handed).await?;
-        let (exit, out) = self.move_exec(&g, json!([moving::MOVE, "check", "--ms", check_ms.to_string()]), check_ms + moving::EXEC_SLACK_MS).await;
-        let checked = match moving::answer(exit, &out, "checked") {
-            moving::Said::Done(v) => v,
-            moving::Said::Waits(why) | moving::Said::Failed(why) => return Err(format!("its check: {why}")),
-        };
-        console_log!("{}", json!({ "computer": id, "move": "checked", "generation": generation, "said": checked }));
-        Ok(Stepped::Done(head, copied))
-    }
-
-    /// Its route armed for the move's disk, as life `epoch`, handed `head`.
-    async fn arm_move(&self, generation: u64, id: &str, epoch: u64, head: Option<String>) -> Result<(), String> {
-        *self.move_route.borrow_mut() = Some((epoch, head));
+    /// `step`'s job started, its route armed for it first (`move_props`).
+    async fn move_start(&self, generation: u64, id: &str, step: Step, began: i64) -> Result<(), String> {
         let hosts = self.armed.borrow().as_ref().filter(|(a, _)| *a == generation).map(|(_, h)| h.clone()).unwrap_or_default();
         match self.arm(generation, id, hosts).await {
-            Ok(true) => Ok(()),
-            Ok(false) => Err("its start is no longer the one running".into()),
-            Err(e) => Err(format!("its disk's route: {}", e.message)),
+            Ok(true) => {}
+            Ok(false) => return Err("its start is no longer the one running".into()),
+            Err(e) => return Err(format!("its disk's route: {}", e.message)),
+        }
+        let ms = (began + moving::MOVE_MAX_MS - moving::JOB_SLACK_MS - js::now_ms()).max(1);
+        let g = JsValue::from_f64(generation as f64);
+        match self.move_exec(&g, &json!(["sh", "-c", moving::start_script(step, ms)])).await {
+            (Some(0), _) => Ok(()),
+            (exit, out) => Err(format!("its {} did not start: exit {exit:?}: {}", step.word(), out.chars().take(300).collect::<String>())),
         }
     }
 
-    /// One run of `argv` in its container, within `ms`: its exit (none
-    /// when it was cut short) and its output's last bytes.
-    async fn move_exec(&self, g: &JsValue, argv: Value, ms: i64) -> (Option<i64>, String) {
+    /// Its move followed, within this drive's time: each job's status read
+    /// every `moving::POLL_MS`, its check started once its copy is done, and
+    /// the switch once its check is. Under way past this pass's time; failed
+    /// past the move's bound.
+    async fn move_follow(&self, generation: u64, id: &str, (mut step, began): (Step, i64), until_ms: i64) -> Moved {
+        let g = JsValue::from_f64(generation as f64);
+        // what this pass may take: a stop's end after it, and a snapshot's
+        // least time should it fail (`snapshot_ms`)
+        let pass_until = until_ms - AFTER_SNAPSHOT_MS - SNAPSHOT_MIN_MS;
+        // bounded: by this pass's time, each turn a poll's wait
+        loop {
+            // a wake asked as it moves (not its owner's Restart, whose start
+            // waits for it): the move gives way, no try spent, and its stop
+            // goes on to that start
+            if matches!(self.lifecycle().map(|l| l.phase), Ok(Phase::Sleeping { owes_start: true, restarting: false, .. })) {
+                self.move_exec(&g, &json!(["sh", "-c", moving::kill_script(step)])).await;
+                self.move_gives_way(generation, id, "woken as it moved", js::now_ms() - began);
+                return Moved::No;
+            }
+            let (_, out) = self.move_exec(&g, &json!(["sh", "-c", moving::status_script(step)])).await;
+            let said = moving::answer(&out, step.done());
+            let now = js::now_ms();
+            match said {
+                Said::Running if now >= began + moving::MOVE_MAX_MS => {
+                    self.move_exec(&g, &json!(["sh", "-c", moving::kill_script(step)])).await;
+                    self.move_failed(generation, id, &format!("its {} ran past the move's {} minutes", step.word(), moving::MOVE_MAX_MS / 60_000));
+                    return Moved::No;
+                }
+                Said::Running if now + moving::POLL_MS as i64 >= pass_until => {
+                    move_said(id, generation, "under way", step.word(), now - began);
+                    return Moved::Under;
+                }
+                Said::Running => Delay::from(Duration::from_millis(moving::POLL_MS)).await,
+                // nothing switched: no try spent, its state gone
+                Said::Waits(why) if step == Step::Copy => {
+                    self.move_gives_way(generation, id, &why, now - began);
+                    return Moved::No;
+                }
+                Said::Waits(why) | Said::Failed(why) => {
+                    self.move_failed(generation, id, &format!("its {}: {why}", step.word()));
+                    return Moved::No;
+                }
+                Said::Done(said) if step == Step::Copy => {
+                    console_log!("{}", json!({ "computer": id, "move": "copied", "generation": generation, "said": said }));
+                    // the lever's `cut`: as if this isolate went here; the
+                    // next look goes on from its step
+                    if self.move_lever().as_deref() == Some("cut") {
+                        let _ = self.delete_meta(MetaKey::MoveFail);
+                        move_said(id, generation, "under way", "the lever's cut", now - began);
+                        return Moved::Under;
+                    }
+                    if self.move_lever().as_deref() == Some("mismatch") {
+                        self.move_exec(&g, &json!(["sh", "-c", LEVER_MISMATCH])).await;
+                    }
+                    if self.move_head_checked(generation).is_none() {
+                        self.move_failed(generation, id, "its final flush posted no clean head");
+                        return Moved::No;
+                    }
+                    if let Err(e) = self.set_meta(MetaKey::MoveStep, &moving::write_step(Step::Check, began)) {
+                        self.move_failed(generation, id, &format!("its step was not kept: {}", e.message));
+                        return Moved::No;
+                    }
+                    if let Err(why) = self.move_start(generation, id, Step::Check, began).await {
+                        self.move_failed(generation, id, &why);
+                        return Moved::No;
+                    }
+                    step = Step::Check;
+                }
+                Said::Done(said) => {
+                    console_log!("{}", json!({ "computer": id, "move": "checked", "generation": generation, "said": said }));
+                    let switched = match self.move_head_checked(generation) {
+                        Some(head) => self.switch(generation, &head),
+                        None => Err(CellError::host("its head changed as it was checked")),
+                    };
+                    return match switched {
+                        Ok(()) => {
+                            // one line per move (lesson 14)
+                            console_log!("{}", json!({ "computer": id, "move": "switched", "generation": generation, "head": head_line(self), "ms": js::now_ms() - began }));
+                            Moved::Switched
+                        }
+                        Err(e) => {
+                            self.move_failed(generation, id, &e.message);
+                            Moved::No
+                        }
+                    };
+                }
+            }
+        }
+    }
+
+    /// The head its copy's final flush posted, if clean and of this life.
+    fn move_head_checked(&self, generation: u64) -> Option<fpac::Head> {
+        let head = self.meta(MetaKey::MoveHead).ok().flatten().and_then(|l| fpac::Head::decode(&l));
+        head.filter(|h| h.epoch == generation && h.clean && h.checkpoint.is_some())
+    }
+
+    /// One short run of `argv` in its container (`MARK_EXEC_MS`): its exit
+    /// (none when it was cut short) and its output's last bytes.
+    async fn move_exec(&self, g: &JsValue, argv: &Value) -> (Option<i64>, String) {
         let keep = JsValue::from_f64(moving::ANSWER_KEEP_BYTES as f64);
-        match self.call("exec", &[g.clone(), js::to_js(&argv), JsValue::from_f64(ms as f64), keep]).await.and_then(|o| js::from_js(&o).map_err(CellError::host)) {
+        match self.call("exec", &[g.clone(), js::to_js(argv), JsValue::from_f64(MARK_EXEC_MS as f64), keep]).await.and_then(|o| js::from_js(&o).map_err(CellError::host)) {
             Ok(out) => (out["exitCode"].as_i64(), out["output"].as_str().unwrap_or_default().to_string()),
             Err(e) => (None, e.message),
         }
     }
 
-    /// The move's disk's props for its route (`disk_props`), while one is
-    /// armed: its own prefix, the life it runs as, the head it is handed.
-    pub(super) fn move_props(&self, id: &str) -> CellResult<JsValue> {
-        let Some((epoch, head)) = self.move_route.borrow().clone() else { return Ok(JsValue::NULL) };
+    /// The move's disk's props for its route (`disk_props`, a computer on no
+    /// disk), while start `generation`'s move is under way: its own prefix;
+    /// for its copy, that life, handed no head (a new disk); for its check,
+    /// the life after it, handed the copy's head (the lever's `check`: none).
+    /// From its meta, so an isolate that takes over arms it the same.
+    pub(super) fn move_props(&self, id: &str, generation: u64) -> CellResult<JsValue> {
+        let Some((step, _)) = self.move_step(generation) else { return Ok(JsValue::NULL) };
         let prefix = fpac::disk_prefix(id).ok_or_else(|| CellError::host(format!("{id} names no disk")))?;
         let name = prefix.trim_start_matches("disks/").trim_end_matches('/').to_string();
+        let (epoch, head) = match step {
+            Step::Copy => (generation, None),
+            Step::Check => (generation + 1, (self.move_lever().as_deref() != Some("check")).then(|| self.meta(MetaKey::MoveHead).ok().flatten()).flatten()),
+        };
         Ok(js::to_js(&json!({ "prefix": prefix, "name": name, "epoch": epoch, "volume": fpac::DISK_VOLUME_BYTES, "head": head })))
     }
 
@@ -254,13 +330,25 @@ impl ComputerCell {
         }
     }
 
+    /// A move that gives way for a later sleep: no try spent, its state
+    /// gone but its leftovers' mark (what it put is deleted at the next try).
+    fn move_gives_way(&self, generation: u64, id: &str, why: &str, ms: i64) {
+        let _ = self.delete_meta(MetaKey::MoveLife).and_then(|()| self.delete_meta(MetaKey::MoveStep)).and_then(|()| self.delete_meta(MetaKey::MoveHead));
+        move_said(id, generation, "not now", why, ms);
+    }
+
     /// A move that failed: a try spent, its state gone but its leftovers'
     /// mark (deleted at the next try). Its line says whether the tries are
-    /// spent: operators read it.
-    fn move_failed(&self, generation: u64, id: &str, why: &str, t0: i64) {
+    /// spent: operators read it. Its job, if it runs on, goes with its
+    /// container at this stop's destroy.
+    fn move_failed(&self, generation: u64, id: &str, why: &str) {
         let tries = self.meta(MetaKey::MoveTries).ok().flatten().and_then(|t| t.parse::<u32>().ok()).unwrap_or(0) + 1;
-        let kept = self.set_meta(MetaKey::MoveTries, &tries.to_string()).and_then(|()| self.delete_meta(MetaKey::MoveLife)).and_then(|()| self.delete_meta(MetaKey::MoveHead));
-        console_error!("{}", json!({ "computer": id, "move": "failed", "generation": generation, "why": why, "tries": tries, "givenUp": tries >= moving::TRIES_MAX, "ms": js::now_ms() - t0, "kept": kept.err().map(|e| e.message) }));
+        let kept = self
+            .set_meta(MetaKey::MoveTries, &tries.to_string())
+            .and_then(|()| self.delete_meta(MetaKey::MoveLife))
+            .and_then(|()| self.delete_meta(MetaKey::MoveStep))
+            .and_then(|()| self.delete_meta(MetaKey::MoveHead));
+        console_error!("{}", json!({ "computer": id, "move": "failed", "generation": generation, "why": why, "tries": tries, "givenUp": tries >= moving::TRIES_MAX, "kept": kept.err().map(|e| e.message) }));
     }
 
     /// The switch (rule B): in one transaction, its disk's row with the
@@ -294,7 +382,7 @@ impl ComputerCell {
             (SET_META, vec![MetaKey::Saves.key().into(), saves.into()]),
             (SET_META, vec![MetaKey::MovedAt.key().into(), now.to_string().into()]),
         ];
-        writes.extend([MetaKey::MoveLife, MetaKey::MoveHead, MetaKey::MoveTries, MetaKey::MoveLeftovers].map(|k| (DELETE_META, vec![k.key().into()])));
+        writes.extend([MetaKey::MoveLife, MetaKey::MoveStep, MetaKey::MoveHead, MetaKey::MoveTries, MetaKey::MoveLeftovers].map(|k| (DELETE_META, vec![k.key().into()])));
         self.write_all(writes)?;
         for record in &lost {
             console_error!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "unforgotten": record["id"] }));
@@ -381,6 +469,7 @@ impl ComputerCell {
     pub(super) fn move_view(&self) -> CellResult<Value> {
         Ok(json!({
             "life": self.meta(MetaKey::MoveLife)?,
+            "step": self.meta(MetaKey::MoveStep)?,
             "head": self.meta(MetaKey::MoveHead)?,
             "tries": self.meta(MetaKey::MoveTries)?.and_then(|t| t.parse::<u32>().ok()).unwrap_or(0),
             "leftovers": self.meta(MetaKey::MoveLeftovers)?.is_some(),

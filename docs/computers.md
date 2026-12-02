@@ -661,11 +661,28 @@ authority; after it, its disk is, as a computer made on one.
 
 - **When.** At the stop of a sleep whose save worked (an idle sleep, its
   owner's, a Restart's, an image update's), while its container still
-  runs, before any snapshot. Not while less than `moving::MOVE_MIN_MS`
-  (3 minutes) of its sleep's time is left, nor with an image that has no
-  `/usr/local/bin/computer-move`, nor once three tries failed; none of
-  those spends a try. Each wait says why on its line (`"move": "not
-  now"`).
+  runs, before any snapshot. Not with an image that has no
+  `/usr/local/bin/computer-move`, nor once three tries failed; neither
+  spends a try. Each wait says why on its line (`"move": "not now"`).
+- **Its stop stays open while it moves,** as a disk's final flush keeps
+  it (FIN-783). Each step runs as a job of its own in the guest (`setsid`,
+  its output and pid under `/run/fpac-move`); the stop's pass reads its
+  status every `moving::POLL_MS` (2 s) within its drive's time, then
+  leaves it to the stop's next look (`STOP_LOOK_MS`) or an overdue stop,
+  in whatever isolate runs it: the step is meta (`move_step`). Its
+  container is armed to idle past the move's bound
+  (`moving::MOVE_MAX_MS`, 60 minutes from its beginning, which fails it);
+  each job is told to end 30 s before that.
+- **A wake gives way.** A wake asked as it moves (anything but its
+  owner's Restart, whose start waits for it) kills the step's job and
+  ends that sleep's move, no try spent; its start follows at once.
+- **Room.** Each step's daemon gets a cache sized to what the container's
+  disk has free once FPAC's unshipped budget (4 GiB), its headroom (2
+  GiB) and 512 MiB more are left: at most 2 GiB, at least 256 MiB
+  (`--cache-max`, so FPAC's own floor of three budgets free, 14 GiB, is
+  not asked). With less, the copy waits for a later sleep, no try spent.
+  On a container of about 17.4 GB free under Hermes' image, a `/data` up
+  to about 10 GB moves.
 - **The copy** (`computer-move copy`, `fragment_bridge::moving`): its
   route armed for a new disk under its own prefix (that life's epoch, no
   head), a second FPAC daemon mounts it beside `/data` with its own state
@@ -695,9 +712,9 @@ authority; after it, its disk is, as a computer made on one.
   exports' saves make on its disk; the newest six), its move's state gone; refused if a pin as it
   moved named an image that mounts no disk. The stop goes on, no
   snapshot; its next start mounts the disk.
-- **A failed move** (a step's error or time, a head not clean, the check's
-  difference, its isolate gone as it ran: the next look at its stop finds
-  it) spends a try and changes nothing of its saves; its stop goes on as
+- **A failed move** (a step's error, its bound passed, a head not clean,
+  the check's difference, its stop ended another way, its container gone)
+  spends a try and changes nothing of its saves; its stop goes on as
   a saves computer's. What the try put under its prefix is deleted at the
   next try, before anything is put again, and by a wipe. Each line says
   why (`"move": "failed"`), and the third says its tries are spent.
@@ -710,11 +727,14 @@ authority; after it, its disk is, as a computer made on one.
   refused: no start would restore it.
 - **What it keeps** is meta its releases before ignore, never a row of
   `disk` before the switch (`moving.rs`): the start whose stop runs a move,
-  its disk's head, its tries, that a try may have left objects, and when
-  it moved.
+  its step and when it began, its disk's head, its tries, that a try may
+  have left objects, and when it moved. A release before this one finds
+  a move under way in none of it: its stop goes on as a saves
+  computer's, and the move's leftovers are deleted at the next try.
 - **What an image does.** It carries `/usr/local/bin/computer-move`, with
-  `copy` and `check --ms <bound>`, each printing one JSON line and exiting
-  0 only when it did all it says; the steps run as root.
+  `copy` and `check --ms <bound>`, each printing one JSON line last
+  (`copied`, `checked`, `waits` or `failed`) and exiting 0 only when it
+  did all it says; the steps run as root.
 
 ### Saves and what a wake restores
 
