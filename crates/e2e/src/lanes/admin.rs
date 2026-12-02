@@ -110,6 +110,23 @@ pub fn admin(s: &mut Suite, api: &Api) -> Result<()> {
         health.status == 200 && health.body["seatsComped"].as_u64().is_some_and(|n| n >= 1) && health.body["failing"] == json!([]),
         &health,
     );
+    // the deployment's flags (FIN-940): every flag this release knows, as
+    // its config has them (the e2e's node: none on, as production's); a
+    // person's pages are told the ones on for them
+    let flags = get(&operator, "/flags")?;
+    let every: Vec<&str> = flags.body["flags"].as_array().into_iter().flatten().filter_map(|f| f["name"].as_str()).collect();
+    let all = fragment_core::flags::Flag::ALL.map(fragment_core::flags::Flag::name);
+    let off = flags.body["flags"].as_array().is_some_and(|l| l.iter().all(|f| f["everyone"] == false && f["people"] == json!([])));
+    let seat = api.signed(&operator, "GET", "/api/seat", None)?;
+    if s.hosted() {
+        s.skip("an operator reads every flag, as the deployment's config has them: each off, and a person's pages told none", "a hosted deployment's flags are its config's");
+    } else {
+        s.ok(
+            "an operator reads every flag, as the deployment's config has them: each off, and a person's pages told none",
+            flags.status == 200 && every == all && off && seat.status == 200 && seat.body["flags"] == json!([]),
+            json!({ "flags": flags.body, "seat": seat.body["flags"] }),
+        );
+    }
 
     // ---- a trial mailed
     let code = api.signed(&operator, "POST", "/api/admin/trials", Some(&json!({ "name": "Admin's", "days": 14, "capacity": 5 })))?;
@@ -196,6 +213,7 @@ pub fn admin(s: &mut Suite, api: &Api) -> Result<()> {
     let refused = [
         get(&stranger, "/people")?,
         get(&stranger, "/health")?,
+        get(&stranger, "/flags")?,
         api.signed(&stranger, "POST", "/api/admin/trials", Some(&json!({ "name": "x", "kind": "seat", "days": 1, "capacity": 1 })))?,
         pin(&stranger, "stub")?,
     ];
@@ -497,6 +515,21 @@ pub fn admin_page(s: &mut Suite, api: &Api) -> Result<()> {
     b.click(&page, "#tabs button[data-tab=health]")?;
     let health = b.until(&page, "document.querySelectorAll('#health-facts dt').length >= 8", wait);
     s.ok("it shows billing's health", health, "");
+    // the deployment's flags beside it, read-only (FIN-940), wide and
+    // narrow, light and dark
+    let flags = b.until(&page, "[...document.querySelectorAll('#flag-rows tr')].some(r => r.textContent.includes('computer_per_agent') && r.textContent.includes('no one (off)'))", wait);
+    for scheme in ["light", "dark"] {
+        b.color_scheme(&page, scheme)?;
+        for (width, height, mobile) in [(1280, 900, false), (390, 844, true)] {
+            b.viewport(&page, width, height, mobile)?;
+            b.eval(&page, "document.getElementById('flag-rows').scrollIntoView({ block: 'center' })")?;
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let _ = b.screenshot(&page, &shots.join(format!("admin-flags-{width}-{scheme}.png")));
+        }
+    }
+    b.color_scheme(&page, "light")?;
+    b.viewport(&page, 1280, 900, false)?;
+    s.ok("its Health lists the deployment's flags, each with whom it is on for (none, here)", flags, b.eval(&page, "document.getElementById('flag-rows').innerText")?);
     b.click(&page, "#tabs button[data-tab=log]")?;
     let log = b.until(&page, &format!("[...document.querySelectorAll('#log-rows tr')].some(r => r.textContent.includes('comp') && r.textContent.includes({email:?}))"), wait);
     s.ok("its log holds the comp, by this operator", log, "");
