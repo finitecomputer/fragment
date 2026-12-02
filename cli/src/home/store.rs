@@ -369,43 +369,52 @@ fn brought_back(at: &Path, size: u64, crc32: u32) -> bool {
     std::fs::symlink_metadata(at).is_ok_and(|m| m.is_file() && m.len() == size) && std::fs::File::open(at).and_then(same).unwrap_or(false)
 }
 
-/// Local journal inside `--notes` recording part paths committed (or about to
-/// be) by an in-progress `home files --store` run before its group's note is
-/// written (FIN-758). Removed once empty. Scopes stale-part cleanup strictly
-/// to this `--notes` folder so resuming under another upload limit can never
-/// delete files owned by a different `--notes` directory sharing the fragment.
-const PENDING_FILE: &str = ".fragment-store-pending.json";
-
+/// Local journal kept *beside* `--notes` (outside the restored-file namespace)
+/// recording `(remote_path -> commit_sha)` for parts actually committed by an
+/// in-progress `home files --store` run before its group's note is written
+/// (FIN-758). Removed once empty. On retry, a stale path is deleted/credited
+/// ONLY when its current `last_commit_sha` on `main` still matches the exact
+/// commit this `--notes` folder wrote, so a pre-commit failure or another
+/// writer's file can never be deleted or credited.
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Pending {
-    /// fragment -> set of remote paths written by an interrupted run for this `--notes` folder.
+    /// fragment -> (remote_path -> commit_sha written by this `--notes` folder).
     #[serde(default)]
-    fragments: BTreeMap<String, BTreeSet<String>>,
+    fragments: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Pending {
-    fn owned(&self, fragment: &str) -> BTreeSet<String> {
+    fn owned(&self, fragment: &str) -> BTreeMap<String, String> {
         self.fragments.get(fragment).cloned().unwrap_or_default()
     }
 
-    fn record(&mut self, fragment: &str, paths: impl IntoIterator<Item = String>) {
-        self.fragments.entry(fragment.to_string()).or_default().extend(paths);
+    fn record(&mut self, fragment: &str, paths: &[String], commit_sha: &str) {
+        let map = self.fragments.entry(fragment.to_string()).or_default();
+        for p in paths {
+            map.insert(p.clone(), commit_sha.to_string());
+        }
     }
 
     fn clear(&mut self, fragment: &str, paths: &[String]) {
-        if let Some(set) = self.fragments.get_mut(fragment) {
+        if let Some(map) = self.fragments.get_mut(fragment) {
             for p in paths {
-                set.remove(p);
+                map.remove(p);
             }
-            if set.is_empty() {
+            if map.is_empty() {
                 self.fragments.remove(fragment);
             }
         }
     }
 }
 
+fn pending_path(notes: &Path) -> PathBuf {
+    let tag = &blob::sha256_hex(notes.to_string_lossy().as_bytes())[..16];
+    let dir = notes.parent().unwrap_or(notes);
+    dir.join(format!(".fragment-store-pending-{tag}.json"))
+}
+
 fn load_pending(notes: &Path) -> Result<Pending> {
-    let path = notes.join(PENDING_FILE);
+    let path = pending_path(notes);
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Pending::default()),
@@ -415,7 +424,7 @@ fn load_pending(notes: &Path) -> Result<Pending> {
 }
 
 fn save_pending(notes: &Path, pending: &Pending) -> Result<()> {
-    let path = notes.join(PENDING_FILE);
+    let path = pending_path(notes);
     if pending.fragments.is_empty() {
         match std::fs::remove_file(&path) {
             Ok(()) => return Ok(()),
@@ -424,7 +433,8 @@ fn save_pending(notes: &Path, pending: &Pending) -> Result<()> {
         }
     }
     let body = serde_json::to_vec_pretty(pending)?;
-    let tmp = notes.join(format!(".{PENDING_FILE}.{:016x}.tmp", rand::random::<u64>()));
+    let dir = path.parent().unwrap_or(notes);
+    let tmp = dir.join(format!(".fragment-store-pending.{:016x}.tmp", rand::random::<u64>()));
     std::fs::write(&tmp, &body).with_context(|| format!("writing {}", tmp.display()))?;
     if let Err(e) = std::fs::rename(&tmp, &path) {
         let _ = std::fs::remove_file(&tmp);
@@ -544,8 +554,8 @@ fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &
     let blobs = Blobs::new(c, &into);
     let author = Author::writer(&c.writer_id());
     let mut head = held.get(c)?.branch_head(MAIN)?;
-    let mut there: HashMap<String, u64> = match &head {
-        Some(rev) => held.get(c)?.list_files(rev)?.entries.into_iter().map(|e| (e.path.as_str().to_string(), e.size)).collect(),
+    let mut there: HashMap<String, (u64, String)> = match &head {
+        Some(rev) => held.get(c)?.list_files(rev)?.entries.into_iter().map(|e| (e.path.as_str().to_string(), (e.size, e.last_commit_sha))).collect(),
         None => HashMap::new(),
     };
     let had_manifest = there.contains_key("fragment.json");
@@ -608,16 +618,21 @@ fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &
             .flat_map(|(k, f)| r.parts(f).into_iter().enumerate().map(move |(i, (path, len))| (k, f, i as u64 * part_bytes, path, len)))
             .collect();
         // Parts left at `main` by an earlier interrupted run of THIS `--notes`
-        // folder under a different upload limit (FIN-758): only paths recorded
-        // in `pending` for this fragment and not owned by any live/planned note
-        // (`taken`) are eligible, so another `--notes` folder's files under the
-        // same prefix are never deleted or credited.
+        // folder under a different upload limit (FIN-758): only paths whose
+        // current `last_commit_sha` on `main` still matches the exact commit
+        // recorded in `pending` for this fragment (and not in `taken`) are
+        // eligible, so a pre-commit failure or another writer's file under the
+        // same prefix can never be deleted or credited.
         let owned_pending = pending.owned(&into);
         let bases: Vec<String> = r.files.iter().map(|f| format!("{}/{}", r.at, f.stored.as_deref().unwrap_or(&f.path))).collect();
         let mut stale: Vec<String> = there
-            .keys()
-            .filter(|p| owned_pending.contains(p.as_str()) && !taken.contains_key(&(into.clone(), (*p).clone())) && bases.iter().any(|b| is_part_of(p, b)))
-            .cloned()
+            .iter()
+            .filter(|(p, (_, commit_sha))| {
+                owned_pending.get(p.as_str()).is_some_and(|want| want == commit_sha)
+                    && !taken.contains_key(&(into.clone(), (*p).clone()))
+                    && bases.iter().any(|b| is_part_of(p, b))
+            })
+            .map(|(p, _)| p.clone())
             .collect();
         stale.sort();
         let new = parts.iter().filter(|p| !there.contains_key(&p.3)).count();
@@ -634,24 +649,28 @@ fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &
             done.more = Some(More { files: rest.iter().map(|g| g.files.len()).sum(), bytes: rest.iter().flat_map(|g| &g.files).map(|k| k.size).sum() });
             break;
         }
-        // Record the part paths we are about to commit before mutating `main`
-        // so an interruption before publishing the note leaves proof of
-        // ownership for a later resume under any upload limit.
-        pending.record(&into, parts.iter().map(|p| p.3.clone()));
-        save_pending(&notes, &pending)?;
         // its parts, a window at a time: the blobs copied (or uploaded),
         // the small ones read, then committed; stale parts from another
-        // upload limit are deleted first so the fragment never exceeds its cap
+        // upload limit are deleted first so the fragment never exceeds its cap.
+        // Each batch records its upserted paths with the exact commit SHA
+        // returned by `commit(...)` only after the commit lands.
         let mut kept: Vec<(String, u64, Kept)> = Vec::with_capacity(parts.len());
         // each file's CRC-32 as its parts were kept, in order, to check
         // against the zip's own of the old file before its note
         let mut sums: HashMap<&str, crc32fast::Hasher> = HashMap::new();
-        let (mut batch, mut batch_bytes) = (Vec::new(), 0usize);
+        let (mut batch, mut batch_bytes, mut batch_deletes, mut batch_upserts) = (Vec::new(), 0usize, Vec::new(), Vec::new());
         let message = format!("home store: {}", g.key);
         for path in &stale {
             batch.push(Change::Delete { path: RepoPath::parse(path).expect("existing repo path") });
+            batch_deletes.push(path.clone());
             if batch.len() >= BATCH_FILES {
+                let prev = head.clone();
                 head = commit(c, &mut held, &author, head, &message, &batch)?;
+                if head != prev && !batch_deletes.is_empty() {
+                    pending.clear(&into, &batch_deletes);
+                    save_pending(&notes, &pending)?;
+                }
+                batch_deletes.clear();
                 (batch, batch_bytes) = (Vec::new(), 0);
             }
         }
@@ -661,15 +680,48 @@ fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &
                 sums.entry(file.path.as_str()).or_default().combine(&crc32fast::Hasher::new_with_initial_len(crc, *len));
                 batch_bytes += bytes.len();
                 batch.push(Change::Upsert { path: RepoPath::parse(path).expect("checked above"), bytes });
+                batch_upserts.push(path.clone());
                 kept.push((path.clone(), *len, k));
                 if batch.len() >= BATCH_FILES || batch_bytes >= BATCH_BYTES {
+                    let prev = head.clone();
                     head = commit(c, &mut held, &author, head, &message, &batch)?;
+                    if head != prev {
+                        if !batch_deletes.is_empty() {
+                            pending.clear(&into, &batch_deletes);
+                        }
+                        if let Some(rev) = head.as_deref() {
+                            if !batch_upserts.is_empty() {
+                                pending.record(&into, &batch_upserts, rev);
+                            }
+                        }
+                        if !batch_deletes.is_empty() || !batch_upserts.is_empty() {
+                            save_pending(&notes, &pending)?;
+                        }
+                    }
+                    batch_deletes.clear();
+                    batch_upserts.clear();
                     (batch, batch_bytes) = (Vec::new(), 0);
                 }
             }
         }
         if !batch.is_empty() {
+            let prev = head.clone();
             head = commit(c, &mut held, &author, head, &message, &batch)?;
+            if head != prev {
+                if !batch_deletes.is_empty() {
+                    pending.clear(&into, &batch_deletes);
+                }
+                if let Some(rev) = head.as_deref() {
+                    if !batch_upserts.is_empty() {
+                        pending.record(&into, &batch_upserts, rev);
+                    }
+                }
+                if !batch_deletes.is_empty() || !batch_upserts.is_empty() {
+                    save_pending(&notes, &pending)?;
+                }
+            }
+            batch_deletes.clear();
+            batch_upserts.clear();
         }
         // proven: each file the old one (its parts' CRC-32, combined, the
         // zip's of it), each part at main, the size it was written, each
@@ -681,14 +733,14 @@ fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &
             }
         }
         let rev = head.clone().ok_or_else(|| anyhow!("{into}'s main has no head after its commit"))?;
-        there = held.get(c)?.list_files(&rev)?.entries.into_iter().map(|e| (e.path.as_str().to_string(), e.size)).collect();
+        there = held.get(c)?.list_files(&rev)?.entries.into_iter().map(|e| (e.path.as_str().to_string(), (e.size, e.last_commit_sha))).collect();
         for (path, len, k) in &kept {
             let want = match k {
                 Kept::Blob(sha) => blob::pointer(sha, *len).len() as u64,
                 Kept::Bytes => *len,
             };
-            if there.get(path) != Some(&want) {
-                bail!("{path} is not in {into} as it was kept ({:?} bytes there, {want} written); no note was written for {}", there.get(path), g.key);
+            if there.get(path).map(|(sz, _)| *sz) != Some(want) {
+                bail!("{path} is not in {into} as it was kept ({:?} bytes there, {want} written); no note was written for {}", there.get(path).map(|(sz, _)| *sz), g.key);
             }
             if let Kept::Blob(sha) = k {
                 let found = c.head(&format!("/api/f/{into}/blobs/{sha}"))?;
@@ -1605,7 +1657,8 @@ mod tests {
         let paths_first = s.mock.paths(STORE, "main");
         assert!(paths_first.iter().any(|p| p == "home/work/videos/big.mp4.part-0001-of-0002"), "{paths_first:?}");
         assert!(paths_first.iter().any(|p| p == "home/work/videos/big.mp4.part-0002-of-0002"), "{paths_first:?}");
-        assert!(s.notes.join(PENDING_FILE).exists(), "pending journal persisted after interrupted run");
+        let canonical_notes = s.notes.canonicalize().unwrap();
+        assert!(pending_path(&canonical_notes).exists(), "pending journal persisted after interrupted run");
         std::fs::remove_dir(&note_blocker).unwrap();
         // Resume with 2 MiB upload limit (3 parts): stale 2-part slices must go.
         s.mock.advertise_upload_max(Some(2 * MIB as u64));
@@ -1615,41 +1668,40 @@ mod tests {
         for i in 1..=3 {
             assert!(paths_second.iter().any(|p| p == &format!("home/work/videos/big.mp4.part-{i:04}-of-0003")), "new part {i}: {paths_second:?}");
         }
-        assert!(!s.notes.join(PENDING_FILE).exists(), "pending journal removed once settled");
+        assert!(!pending_path(&canonical_notes).exists(), "pending journal removed once settled");
         assert_eq!(kept_by_notes(&s).get("work/videos/big.mp4"), Some(&big));
 
-        // Case 2: interrupted after 3 parts (2 MiB limit), then resumed with
-        // 8 MiB limit (single unsplit file): all 3 stale parts removed.
-        for (note, _) in notes_under(&s.notes, &|_| false).unwrap() {
-            std::fs::remove_file(note).unwrap();
-        }
-        std::fs::create_dir_all(&note_blocker).unwrap();
-        s.mock.advertise_upload_max(Some(2 * MIB as u64));
-        assert!(keep(&s.c, &s.src, vec!["work/videos/big.mp4".into(), "work/videos/other.txt".into()], STORE, &s.notes).is_err());
-        std::fs::remove_dir(&note_blocker).unwrap();
-        s.mock.advertise_upload_max(Some(8 * MIB as u64));
-        keep(&s.c, &s.src, vec!["work/videos/big.mp4".into(), "work/videos/other.txt".into()], STORE, &s.notes).unwrap();
-        let paths_third = s.mock.paths(STORE, "main");
+        // Case 2: interrupted after committing 3 parts (2 MiB limit), then
+        // resumed with 8 MiB limit (single unsplit file): all 3 stale parts removed.
+        let s_case2 = setup(&files);
+        let note_blocker2 = s_case2.notes.join(format!("work{NOTE_SUFFIX}"));
+        std::fs::create_dir_all(&note_blocker2).unwrap();
+        s_case2.mock.advertise_upload_max(Some(2 * MIB as u64));
+        assert!(keep(&s_case2.c, &s_case2.src, vec!["work/videos/big.mp4".into(), "work/videos/other.txt".into()], STORE, &s_case2.notes).is_err());
+        std::fs::remove_dir(&note_blocker2).unwrap();
+        s_case2.mock.advertise_upload_max(Some(8 * MIB as u64));
+        keep(&s_case2.c, &s_case2.src, vec!["work/videos/big.mp4".into(), "work/videos/other.txt".into()], STORE, &s_case2.notes).unwrap();
+        let paths_third = s_case2.mock.paths(STORE, "main");
         assert!(!paths_third.iter().any(|p| p.contains(".part-")), "all stale parts removed: {paths_third:?}");
         assert!(paths_third.iter().any(|p| p == "home/work/videos/big.mp4"), "single whole file kept: {paths_third:?}");
-        assert_eq!(kept_by_notes(&s).get("work/videos/big.mp4"), Some(&big));
+        assert_eq!(kept_by_notes(&s_case2).get("work/videos/big.mp4"), Some(&big));
 
-        // Case 3: interrupted after single whole file (8 MiB limit), then
-        // resumed with 2 MiB limit (3 parts): stale unsplit file removed.
-        for (note, _) in notes_under(&s.notes, &|_| false).unwrap() {
-            std::fs::remove_file(note).unwrap();
-        }
-        std::fs::create_dir_all(&note_blocker).unwrap();
-        s.mock.advertise_upload_max(Some(8 * MIB as u64));
-        assert!(keep(&s.c, &s.src, vec!["work/videos/big.mp4".into(), "work/videos/other.txt".into()], STORE, &s.notes).is_err());
-        std::fs::remove_dir(&note_blocker).unwrap();
-        s.mock.advertise_upload_max(Some(2 * MIB as u64));
-        keep(&s.c, &s.src, vec!["work/videos/big.mp4".into(), "work/videos/other.txt".into()], STORE, &s.notes).unwrap();
-        let paths_fourth = s.mock.paths(STORE, "main");
+        // Case 3: interrupted after committing single whole file (8 MiB limit),
+        // then resumed with 2 MiB limit (3 parts): stale unsplit file removed.
+        let s_case3 = setup(&files);
+        let note_blocker3 = s_case3.notes.join(format!("work{NOTE_SUFFIX}"));
+        std::fs::create_dir_all(&note_blocker3).unwrap();
+        s_case3.mock.advertise_upload_max(Some(8 * MIB as u64));
+        assert!(keep(&s_case3.c, &s_case3.src, vec!["work/videos/big.mp4".into(), "work/videos/other.txt".into()], STORE, &s_case3.notes).is_err());
+        std::fs::remove_dir(&note_blocker3).unwrap();
+        s_case3.mock.advertise_upload_max(Some(2 * MIB as u64));
+        keep(&s_case3.c, &s_case3.src, vec!["work/videos/big.mp4".into(), "work/videos/other.txt".into()], STORE, &s_case3.notes).unwrap();
+        let paths_fourth = s_case3.mock.paths(STORE, "main");
         assert!(!paths_fourth.iter().any(|p| p == "home/work/videos/big.mp4"), "stale unsplit file removed: {paths_fourth:?}");
         for i in 1..=3 {
             assert!(paths_fourth.iter().any(|p| p == &format!("home/work/videos/big.mp4.part-{i:04}-of-0003")), "new part {i}: {paths_fourth:?}");
         }
+        assert_eq!(kept_by_notes(&s_case3).get("work/videos/big.mp4"), Some(&big));
         let (note, _) = notes_under(&s.notes, &|_| false).unwrap().into_iter().next().unwrap();
         crate::offload::back(&s.c, &note).unwrap();
         assert_eq!(std::fs::read(s.notes.join("work/videos/big.mp4")).unwrap(), big);
@@ -1708,5 +1760,68 @@ mod tests {
         crate::offload::back(&s3.c, &notes_second.join(format!("b.bin{NOTE_SUFFIX}"))).unwrap();
         assert_eq!(std::fs::read(notes_second.join("a.bin")).unwrap(), second_whole_now_parted);
         assert_eq!(std::fs::read(notes_second.join("b.bin")).unwrap(), second_parted_other);
+
+        // Case 6 (review regression): interrupted BEFORE first commit (e.g.
+        // stage copy fails while planning the same whole path `home/c.bin`
+        // that `first/home` already owns), then retried under a smaller upload
+        // limit: `pending` recorded nothing before commit, so `first/home`'s
+        // `home/c.bin` is untouched and restores its exact bytes.
+        let c_first = bytes(3 * MIB + 3, 31);
+        let c_second = bytes(3 * MIB + 5, 32);
+        let s4 = setup(&[("c.bin".into(), c_first.clone())]);
+        let notes4_first = s4._t.0.join("first/home");
+        let notes4_second = s4._t.0.join("second/home");
+        s4.mock.advertise_upload_max(Some(8 * MIB as u64));
+        keep(&s4.c, &s4.src, vec!["c.bin".into()], STORE, &notes4_first).unwrap();
+        // Seed a stage for `second/home` and break copy so attempt 1 fails BEFORE commit.
+        let zip4b = s4._t.0.join("second4.zip");
+        fragment_fakes::old_home::zip(&zip4b, &[("c.bin".into(), c_second.clone())]).unwrap();
+        s4.mock.seed_stage("old4.p1.1", std::fs::read(&zip4b).unwrap());
+        let src4_second = crate::home::open_from(Some(&s4.c), Path::new("stage:old4.p1.1"), &layout()).unwrap();
+        s4.mock.fail_stage_copies(0, 1);
+        assert!(keep(&s4.c, &src4_second, vec!["c.bin".into()], STORE, &notes4_second).is_err());
+        assert!(!pending_path(&notes4_second.canonicalize().unwrap()).exists(), "no pending entry written on pre-commit failure");
+        // Retry `second/home` with 2 MiB limit (2 parts): `first/home`'s `home/c.bin` must survive.
+        s4.mock.advertise_upload_max(Some(2 * MIB as u64));
+        keep(&s4.c, &src4_second, vec!["c.bin".into()], STORE, &notes4_second).unwrap();
+        assert!(s4.mock.paths(STORE, "main").iter().any(|p| p == "home/c.bin"), "first/home's whole file preserved after second/home pre-commit failure");
+        crate::offload::back(&s4.c, &notes4_first.join(format!("c.bin{NOTE_SUFFIX}"))).unwrap();
+        assert_eq!(std::fs::read(notes4_first.join("c.bin")).unwrap(), c_first);
+
+        // Case 7 (review regression): `second/home` commits `home/d.bin` then
+        // crashes before writing its note; BEFORE `second/home` retries at a
+        // smaller upload limit, `first/home` overwrites `home/d.bin` in a newer
+        // commit. On retry, `last_commit_sha` no longer matches `second/home`'s
+        // pending journal, so `first/home`'s `home/d.bin` is preserved and restores!
+        let d_second = bytes(3 * MIB + 9, 41);
+        let d_first = bytes(3 * MIB + 13, 42);
+        let s5 = setup(&[("d.bin".into(), d_second.clone())]);
+        let notes5_first = s5._t.0.join("first/home");
+        let notes5_second = s5._t.0.join("second/home");
+        std::fs::create_dir_all(notes5_second.join(format!("d.bin{NOTE_SUFFIX}"))).unwrap();
+        s5.mock.advertise_upload_max(Some(8 * MIB as u64));
+        assert!(keep(&s5.c, &s5.src, vec!["d.bin".into()], STORE, &notes5_second).is_err());
+        std::fs::remove_dir(notes5_second.join(format!("d.bin{NOTE_SUFFIX}"))).unwrap();
+        // Another writer (`first/home`) overwrites `home/d.bin` with its own bytes at a newer commit.
+        let zip5_first = s5._t.0.join("first5.zip");
+        fragment_fakes::old_home::zip(&zip5_first, &[("d.bin".into(), d_first.clone())]).unwrap();
+        s5.mock.seed_stage("old5.p1.1", std::fs::read(&zip5_first).unwrap());
+        let src5_first = crate::home::open_from(Some(&s5.c), Path::new("stage:old5.p1.1"), &layout()).unwrap();
+        keep(&s5.c, &src5_first, vec!["d.bin".into()], STORE, &notes5_first).unwrap();
+        // Now `second/home` retries at 2 MiB limit (2 parts): must NOT delete `first/home`'s overwritten `home/d.bin`.
+        s5.mock.advertise_upload_max(Some(2 * MIB as u64));
+        keep(&s5.c, &s5.src, vec!["d.bin".into()], STORE, &notes5_second).unwrap();
+        assert!(s5.mock.paths(STORE, "main").iter().any(|p| p == "home/d.bin"), "overwritten home/d.bin preserved when last_commit_sha changed");
+        crate::offload::back(&s5.c, &notes5_first.join(format!("d.bin{NOTE_SUFFIX}"))).unwrap();
+        assert_eq!(std::fs::read(notes5_first.join("d.bin")).unwrap(), d_first);
+
+        // Case 8 (review regression): a user file literally named
+        // `.fragment-store-pending.json` inside `--notes` containing `{}` is
+        // never touched, overwritten, or deleted when storing another group.
+        let user_dotfile = s5.notes.join(".fragment-store-pending.json");
+        std::fs::create_dir_all(&s5.notes).unwrap();
+        std::fs::write(&user_dotfile, b"{}").unwrap();
+        keep(&s5.c, &s5.src, vec!["d.bin".into()], STORE, &s5.notes).unwrap();
+        assert_eq!(std::fs::read(&user_dotfile).unwrap(), b"{}", "user file named .fragment-store-pending.json inside --notes survives byte-for-byte");
     }
 }
