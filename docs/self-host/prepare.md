@@ -60,9 +60,21 @@ Agents need text models. Choose:
 
 ### Where backups go
 
-Choose two places: Studio B, reached over the tailnet, and an encrypted
-copy somewhere else (another building, or a storage service you trust).
-[operate.md](operate.md#backups) says how backups run.
+The box encrypts each backup with a passphrase only you hold, before it
+leaves the box. Choose two places for it:
+
+- **The first copy, close by,** for a fast restore: Studio B, reached
+  over the tailnet by SSH. With one Mac only, any other machine on your
+  network that accepts SSH logins.
+- **The off-site copy, in another building:** a bucket at a storage
+  service that speaks the S3 protocol (Amazon S3, Cloudflare R2,
+  Backblaze B2, Wasabi, or your own MinIO), with an access key that
+  reaches that bucket and nothing else.
+
+Each place needs room for about one copy of the box's data, plus what
+changes each day. Backups are kept for 7 days, then weekly for 5 weeks,
+then monthly for a year. [operate.md](operate.md#backups) says how they
+run.
 
 ## Hardware
 
@@ -171,6 +183,7 @@ allow-list of hosts, isn't supported. The box reaches:
 - the package registries that agents' system image is built from, at the
   first start and at upgrades;
 - Let's Encrypt and your DNS host's API, for the certificate;
+- your off-site backups' storage service;
 - Tailscale's coordination servers;
 - your hosted model provider, if you use one;
 - the public internet, for the web pages and public services your agents
@@ -229,7 +242,8 @@ them.
 | The operator key | Fragment | `/var/lib/fragment-box/secrets/operator-key` | **Yes** |
 | The door's secrets | Fragment | `/var/lib/fragment-box/secrets/` (`door-secret`, `door-client-secret`) | |
 | tsidp's secret for the door | [Step 9](install.md#step-9-sign-in-tsidp-and-the-door) | `~/fragment-box/secrets/tsidp-client-secret` | |
-| The backups' passphrase | You | Your backup tool | **Yes** |
+| The backups' passphrase | You, at [Step 13](install.md#step-13-the-first-backup-and-a-restore) | `/etc/fragment-box/backup/password` | **Yes.** Without it, no backup can be opened |
+| The off-site bucket's access key | You, at the storage service | `/etc/fragment-box/backup/env` | **Yes,** or make a new key there when you restore |
 | The `fragment` user's macOS password | You | | |
 
 ## Models
@@ -347,7 +361,8 @@ You are ready when you have:
 - [ ] the domain, its DNS API token, and the three names planned;
 - [ ] the email domains to trust, and who your Fragment administrator is;
 - [ ] the model key, or your own model servers running;
-- [ ] somewhere for the backups;
+- [ ] the backups' two places: SSH to Studio B (or another machine),
+      and an S3-compatible bucket off site with an access key for it;
 - [ ] access to Finite's repositories on GitHub: `git ls-remote` works
       for `https://github.com/finitecomputer/fragment`,
       `https://github.com/finitecomputer/celld` and

@@ -331,6 +331,8 @@ pub struct Status {
     pub unshipped_bytes: u64,
     pub misses: u64,
     pub refetches: u64,
+    /// Its life's checkpoints so far (none from a release without them).
+    pub checkpoints: Option<u64>,
 }
 
 impl Status {
@@ -339,7 +341,7 @@ impl Status {
     pub fn read(answer: &str) -> Option<Status> {
         let v: serde_json::Value = serde_json::from_str(answer.trim()).ok()?;
         let n = |key: &str| v.get(key).and_then(serde_json::Value::as_u64);
-        Some(Status { unshipped_bytes: n("unshipped_extents")?.checked_mul(EXTENT_BYTES)?, misses: n("misses")?, refetches: n("fetch_retries")? })
+        Some(Status { unshipped_bytes: n("unshipped_extents")?.checked_mul(EXTENT_BYTES)?, misses: n("misses")?, refetches: n("fetch_retries")?, checkpoints: n("checkpoints") })
     }
 }
 
@@ -441,8 +443,11 @@ mod tests {
     fn a_status_is_read_as_its_daemon_writes_it() {
         // a v0.1.0 daemon's line, cut to what the sleep reads and a few beside
         let line = r#"{"epoch":7,"dirty_extents":2,"unshipped_extents":3,"misses":41,"fetch_retries":1,"fenced":false}"#;
-        assert_eq!(Status::read(line), Some(Status { unshipped_bytes: 3 * EXTENT_BYTES, misses: 41, refetches: 1 }));
+        assert_eq!(Status::read(line), Some(Status { unshipped_bytes: 3 * EXTENT_BYTES, misses: 41, refetches: 1, checkpoints: None }));
         assert_eq!(Status::read(&format!("{line}\n")), Status::read(line), "as `fpac status` prints it");
+        // its checkpoints, where its daemon counts them
+        let counted = r#"{"epoch":7,"unshipped_extents":0,"misses":2,"fetch_retries":0,"checkpoints":3}"#;
+        assert_eq!(Status::read(counted).and_then(|s| s.checkpoints), Some(3));
         for bad in ["", "fpac status: No such file or directory", r#"{"misses":1,"fetch_retries":0}"#, r#"{"unshipped_extents":-1,"misses":1,"fetch_retries":0}"#, r#"{"unshipped_extents":18446744073709551615,"misses":1,"fetch_retries":0}"#] {
             assert_eq!(Status::read(bad), None, "{bad}");
         }
