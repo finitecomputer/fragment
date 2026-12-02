@@ -165,6 +165,8 @@ bound StagePart.bytes range u64
 bound StagePart.n range u32
 bound Until.at range i64
 bound UploadLimits.filesPerMessage range u32
+bound UploadLimits.storePartBytes default null
+bound UploadLimits.storePartBytes range u64
 bound UploadLimits.uploadMaxBytes range u64
 bound Urls.platform default ""
 bound channels.read.query.after range i64
@@ -554,6 +556,7 @@ field StageParts.parts required array<StagePart>
 field Until.at required integer
 field Until.said required string
 field UploadLimits.filesPerMessage required integer
+field UploadLimits.storePartBytes optional integer|null
 field UploadLimits.uploadMaxBytes required integer
 field Urls.canonical required string
 field Urls.platform required string

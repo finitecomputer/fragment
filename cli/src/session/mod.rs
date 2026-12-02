@@ -311,6 +311,23 @@ pub(crate) fn upload_max(list: &FragmentList, agent: bool) -> u64 {
     }
 }
 
+/// One part's bytes for `fragment home files --store`, the same for every
+/// caller (agent and person alike) so a run resumed by someone else writes
+/// the exact same part paths (FIN-758): the platform's `store_part_bytes`
+/// (the deployment's person upload limit, capped at
+/// `UPLOAD_MAX_BYTES_DEFAULT`), bounded by this caller's own `upload_max`.
+/// On an older platform that omits it, falls back to
+/// `upload_max.min(UPLOAD_MAX_BYTES_DEFAULT)`.
+pub(crate) fn store_part_bytes(list: &FragmentList, agent: bool) -> u64 {
+    let caller_max = upload_max(list, agent);
+    let shared = list
+        .limits
+        .and_then(|l| l.store_part_bytes)
+        .filter(|&n| n > 0)
+        .unwrap_or(fragment_proto::limits::UPLOAD_MAX_BYTES_DEFAULT);
+    caller_max.min(shared)
+}
+
 /// Where a path a person names reads from.
 enum Source {
     Export(PathBuf),
@@ -1395,5 +1412,54 @@ mod tests {
         let dir = spool.dir.clone();
         drop(spool);
         assert!(!dir.exists(), "its folder goes with it");
+    }
+
+    /// Goal (FIN-758): `store_part_bytes` chooses the exact same part size
+    /// for an agent and a person on the same deployment (default, lower custom
+    /// zone limit, higher custom zone limit, and older platforms without
+    /// `storePartBytes`), and never exceeds the caller's own upload limit.
+    #[test]
+    fn store_part_bytes_is_identical_across_agent_and_person() {
+        use fragment_proto::{limits, UploadLimits};
+        let list = |l| FragmentList { fragments: vec![], limits: l };
+        let default = limits::UPLOAD_MAX_BYTES_DEFAULT;
+        let blob = limits::BLOB_MAX_BYTES;
+        let custom_low = default / 5;
+        let custom_high = blob;
+
+        // Current platform: default zone limit
+        let person = list(Some(UploadLimits { upload_max_bytes: default, files_per_message: 8, store_part_bytes: Some(default) }));
+        let agent = list(Some(UploadLimits { upload_max_bytes: blob, files_per_message: 8, store_part_bytes: Some(default) }));
+        assert_eq!(store_part_bytes(&person, false), default);
+        assert_eq!(store_part_bytes(&agent, true), default);
+
+        // Current platform: custom lower zone limit (e.g. e2e's 16 MB)
+        let person_low = list(Some(UploadLimits { upload_max_bytes: custom_low, files_per_message: 8, store_part_bytes: Some(custom_low) }));
+        let agent_low = list(Some(UploadLimits { upload_max_bytes: blob, files_per_message: 8, store_part_bytes: Some(custom_low) }));
+        assert_eq!(store_part_bytes(&person_low, false), custom_low);
+        assert_eq!(store_part_bytes(&agent_low, true), custom_low);
+
+        // Current platform: custom higher zone limit (e.g. Enterprise) still capped at default
+        let person_high = list(Some(UploadLimits { upload_max_bytes: custom_high, files_per_message: 8, store_part_bytes: Some(default) }));
+        let agent_high = list(Some(UploadLimits { upload_max_bytes: blob, files_per_message: 8, store_part_bytes: Some(default) }));
+        assert_eq!(store_part_bytes(&person_high, false), default);
+        assert_eq!(store_part_bytes(&agent_high, true), default);
+
+        // Older platform: limits present without storePartBytes
+        let old_person = list(Some(UploadLimits { upload_max_bytes: default, files_per_message: 8, store_part_bytes: None }));
+        let old_agent = list(Some(UploadLimits { upload_max_bytes: blob, files_per_message: 8, store_part_bytes: None }));
+        assert_eq!(store_part_bytes(&old_person, false), default);
+        assert_eq!(store_part_bytes(&old_agent, true), default);
+
+        // Even older platform: no limits field at all
+        let bare = list(None);
+        assert_eq!(store_part_bytes(&bare, false), default);
+        assert_eq!(store_part_bytes(&bare, true), default);
+
+        // Defensive bounds: 0 or > caller_max never exceeds caller's own upload_max
+        let zero = list(Some(UploadLimits { upload_max_bytes: custom_low, files_per_message: 8, store_part_bytes: Some(0) }));
+        assert_eq!(store_part_bytes(&zero, false), custom_low);
+        let over = list(Some(UploadLimits { upload_max_bytes: custom_low, files_per_message: 8, store_part_bytes: Some(blob) }));
+        assert_eq!(store_part_bytes(&over, false), custom_low);
     }
 }

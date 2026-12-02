@@ -3624,6 +3624,16 @@
             "minimum": 0,
             "type": "integer"
           },
+          "storePartBytes": {
+            "default": null,
+            "description": "One part's bytes for `fragment home files --store`, the same for\nevery caller (person and agent alike) so a run resumed by someone\nelse writes the same part paths (FIN-758): the deployment's person\nupload limit, capped at `limits::UPLOAD_MAX_BYTES_DEFAULT`.\nAdd-only: absent from an older platform, where clients fall back to\n`upload_max.min(UPLOAD_MAX_BYTES_DEFAULT)`.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "uploadMaxBytes": {
             "description": "One file's bytes (`limits::UPLOAD_MAX_BYTES_DEFAULT` unless named).",
             "format": "uint64",

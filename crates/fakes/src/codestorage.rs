@@ -641,8 +641,16 @@ impl Inner {
             // owner's, so a bare label resolves (`Client::fragment`)
             if path == "/api/fragments" && m == "GET" {
                 let fragments: Vec<Value> = st.repos.values().map(|r| json!({ "name": r.name, "role": "owner" })).collect();
+                let is_agent = req.header("x-fragment-agent").is_some();
                 return Response::json(200, &match st.upload_max {
-                    Some(n) => json!({ "fragments": fragments, "limits": { "uploadMaxBytes": n, "filesPerMessage": 8 } }),
+                    Some(n) => {
+                        let upload_max = if is_agent { fragment_proto::limits::BLOB_MAX_BYTES } else { n };
+                        let store_part = n.min(fragment_proto::limits::UPLOAD_MAX_BYTES_DEFAULT);
+                        json!({
+                            "fragments": fragments,
+                            "limits": { "uploadMaxBytes": upload_max, "filesPerMessage": 8, "storePartBytes": store_part }
+                        })
+                    }
                     None => json!({ "fragments": fragments }),
                 });
             }

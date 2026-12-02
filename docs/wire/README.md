@@ -1494,6 +1494,7 @@ out. The one statement of what a person's message may carry, as the deployment s
 | field | type | | |
 | --- | --- | --- | --- |
 | `filesPerMessage` | `integer` | required | `limits::FILES_PER_MESSAGE`. |
+| `storePartBytes` | `integer` or `null` | optional | One part's bytes for `fragment home files --store`, the same for every caller (person and agent alike) so a run resumed by someone else writes the same part paths (FIN-758): the deployment's person upload limit, capped at `limits::UPLOAD_MAX_BYTES_DEFAULT`. Add-only: absent from an older platform, where clients fall back to `upload_max.min(UPLOAD_MAX_BYTES_DEFAULT)`. |
 | `uploadMaxBytes` | `integer` | required | One file's bytes (`limits::UPLOAD_MAX_BYTES_DEFAULT` unless named). |
 
 ### `Urls`
