@@ -238,6 +238,80 @@ Each one deletes data ([operate.md](operate.md#never-run-these)).
 
 **Check:** `cargo xtask build --dev` finishes without an error.
 
+**The code store, macrofiche.** Every app's source and history is git,
+kept in the box by macrofiche. It runs as the `fragment` user, as a
+service of its own, so restarting Fragment never restarts it. In the
+box, build it and its own copy of git at the commit Finite gives you:
+
+```sh
+sudo apt-get install -y zlib1g-dev
+git clone https://github.com/finitecomputer/macrofiche ~/src/macrofiche && cd ~/src/macrofiche
+git checkout <the macrofiche commit>
+install -d -m 0700 ~/fragment-box/macrofiche
+cargo xtask engine --prefix "$HOME/fragment-box/macrofiche/git-2.55.0"
+cargo build --release --locked -p macrofiche
+install -D -m 0755 target/release/macrofiche ~/fragment-box/bin/macrofiche-$(git rev-parse --short HEAD)
+ln -sfn macrofiche-$(git rev-parse --short HEAD) ~/fragment-box/bin/macrofiche
+```
+
+Fragment signs every call to macrofiche with the box's code-store key.
+macrofiche holds only the key's public half. Make the pair once:
+
+```sh
+(umask 077; openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
+  -out ~/fragment-box/secrets/codestore-key.pem)
+openssl pkey -in ~/fragment-box/secrets/codestore-key.pem -pubout \
+  -out ~/fragment-box/macrofiche/fragment-box.pub.pem
+echo $HOME     # the box's home folder, used below
+```
+
+Write `~/fragment-box/macrofiche/macrofiche.json`, with that home folder
+in each path:
+
+```json
+{"listen": "127.0.0.1:8792",
+ "state_dir": "/home/fragment.guest/fragment-box/macrofiche/state",
+ "git_prefix": "/home/fragment.guest/fragment-box/macrofiche/git-2.55.0",
+ "orgs": [{"name": "fragment-box",
+           "keys": [{"pem_file": "/home/fragment.guest/fragment-box/macrofiche/fragment-box.pub.pem"}]}]}
+```
+
+Write `/etc/systemd/system/macrofiche.service`:
+
+```ini
+[Unit]
+Description=macrofiche, the box's code store
+After=local-fs.target
+
+[Service]
+User=fragment
+Group=fragment
+ExecStart=/home/fragment.guest/fragment-box/bin/macrofiche serve --config /home/fragment.guest/fragment-box/macrofiche/macrofiche.json
+TimeoutStopSec=30
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+~/fragment-box/bin/macrofiche check --config ~/fragment-box/macrofiche/macrofiche.json
+sudo systemctl daemon-reload && sudo systemctl enable --now macrofiche
+```
+
+Its state folder, `~/fragment-box/macrofiche/state/`, holds every app's
+source. Keep it on the box's own disk, never a shared folder. Only one
+macrofiche can serve it: a second one started on the same folder
+refuses to.
+
+**Check:**
+
+- `systemctl is-active macrofiche` prints `active`;
+- `curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8792/api/repos`
+  prints `401`: macrofiche answers, and refuses a call Fragment didn't
+  sign.
+
 ## Step 7. Names, DNS and the certificate
 
 1. **Create the three DNS records** from [prepare.md](prepare.md#domain-dns-and-the-certificate)
@@ -495,10 +569,14 @@ cd "$HOME/src/fragment"
 export CELLD_BIN=$HOME/fragment-box/bin/celld
 export CELLD_CONTAINER_ENGINE=krun:/var/lib/sandcastle/engine.sock
 export FRAGMENT_DEV_MODEL_KEY_FILE=$HOME/fragment-box/secrets/model-key
+# apps' source: the box's macrofiche (Step 6)
+export CODESTORAGE_API_URL=http://127.0.0.1:8792 CODESTORAGE_ORG=fragment-box
+export CODESTORAGE_PRIVATE_KEY_FILE=$HOME/fragment-box/secrets/codestore-key.pem
 # The box's settings from Step 9: the platform's URL, the apps' domain,
 # the door's URL, tsidp's issuer, the door's client id and secret file,
 # and the trusted email domains.
-exec cargo xtask dev --runtime celld --real-agent --models "$HOME/fragment-box/models.jsonc"
+exec cargo xtask dev --runtime celld --codestore external \
+  --real-agent --models "$HOME/fragment-box/models.jsonc"
 ```
 
 ```sh
@@ -512,8 +590,8 @@ pointing at `run.sh` in that home folder:
 ```ini
 [Unit]
 Description=Fragment
-After=network-online.target sandcastle-engine.service nginx.service tsidp.service
-Wants=network-online.target sandcastle-engine.service
+After=network-online.target sandcastle-engine.service macrofiche.service nginx.service tsidp.service
+Wants=network-online.target sandcastle-engine.service macrofiche.service
 
 [Service]
 User=fragment
@@ -581,8 +659,8 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/chat.finite.fragment-box
 
 **Check:**
 
-- in the box, `systemctl is-active sandcastle-engine nginx tsidp
-  fragment-box` prints `active` four times;
+- in the box, `systemctl is-active sandcastle-engine macrofiche nginx
+  tsidp fragment-box` prints `active` five times;
 - in the box, `journalctl -u fragment-box | grep -c SELF-FENCE` prints
   `0`;
 - `https://chat.example.net/` answers `200` from a tailnet device.

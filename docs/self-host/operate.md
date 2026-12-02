@@ -21,12 +21,13 @@ Commands marked "in the box" run in the Linux VM: open a shell there with
 |---|---|
 | All of Fragment's data | `~/src/fragment/cell/.celld/dev/` |
 | The host secret, OpenBao, the operator key, the door's secrets | `~/src/fragment/target/devstack/` |
-| Settings, secrets, celld | `~/fragment-box/` (`run.sh`, `models.jsonc`, `secrets/`, `bin/`, `lego/`) |
+| Every app's source and history (macrofiche) | `~/fragment-box/macrofiche/state/` |
+| Settings, secrets, celld, macrofiche | `~/fragment-box/` (`run.sh`, `models.jsonc`, `secrets/`, `bin/`, `lego/`, `macrofiche/`) |
 | The certificate | `/etc/nginx/fragment/` |
 | nginx's settings | `/etc/nginx/conf.d/fragment.conf` |
 | tsidp's state | `/var/lib/tsidp/` |
 | The engine's settings | `/etc/sandcastle/engine.json` |
-| The services | `fragment-box`, `sandcastle-engine`, `nginx`, `tsidp` |
+| The services | `fragment-box`, `macrofiche`, `sandcastle-engine`, `nginx`, `tsidp` |
 
 ## Start, stop and restart
 
@@ -41,6 +42,11 @@ journalctl -u fragment-box -n 100      # its recent log
 
 Stopping Fragment stops every awake agent's computer. Each starts again
 from its last save the next time it's used.
+
+macrofiche, which keeps every app's source, is a service of its own:
+restarting Fragment leaves it running. Stop it only with Fragment
+stopped first (`sudo systemctl stop fragment-box macrofiche`), and start
+it before Fragment.
 
 **To restart the whole VM,** stop Fragment in the box first, then on the
 Mac:
@@ -111,26 +117,30 @@ means.
 - all of Fragment's data: `~/src/fragment/cell/.celld/dev/`;
 - `~/src/fragment/target/devstack/`: the host secret, OpenBao, the
   operator key and the door's secrets;
-- `~/fragment-box/`: settings, secrets, celld and the certificate's
-  lego folder;
+- `~/fragment-box/`: settings, secrets, celld, the certificate's lego
+  folder, and macrofiche with every app's source
+  (`~/fragment-box/macrofiche/state/`);
 - `/etc/nginx/fragment/` and `/etc/nginx/conf.d/fragment.conf`;
 - `/var/lib/tsidp/`;
 - `/etc/sandcastle/engine.json`;
 - the systemd units: `/etc/systemd/system/fragment-box.service`,
-  `tsidp.service`, and the certificate's renewal timer;
-- which commits of Fragment, celld and sandcastle run (`git -C <folder>
+  `macrofiche.service`, `tsidp.service`, and the certificate's renewal
+  timer;
+- which commits of Fragment, celld, macrofiche and sandcastle run (`git -C <folder>
   rev-parse HEAD` in each checkout).
 
 **How it runs,** nightly, at a quiet hour:
 
-1. Stop Fragment: `sudo systemctl stop fragment-box`.
+1. Stop Fragment, then macrofiche: `sudo systemctl stop fragment-box
+   macrofiche`.
 2. Copy the list above with an encrypting backup tool, such as restic,
    to Studio B over the tailnet and to your off-site copy.
-3. Start Fragment again: `sudo systemctl start fragment-box`.
+3. Start them again: `sudo systemctl start macrofiche fragment-box`.
 
-Fragment is down for a few minutes. Never copy Fragment's data while it
-runs: its databases are not consistent mid-write, and the copy may not
-restore.
+Fragment is down for a few minutes. Never copy Fragment's data or
+macrofiche's state while they run: Fragment's databases are not
+consistent mid-write, and a copy of macrofiche's state taken file by
+file can catch a write half done. Either copy may not restore.
 
 **Check:** your backup tool lists last night's backup.
 
@@ -139,10 +149,11 @@ restore.
 Restore onto a box built with [install.md](install.md) Steps 2 to 11, at
 the same commits as the backup, with Fragment stopped:
 
-1. In the box: `sudo systemctl stop fragment-box`.
+1. In the box: `sudo systemctl stop fragment-box macrofiche`.
 2. Restore every item in the backup to the same path.
-3. `sudo systemctl daemon-reload && sudo systemctl start fragment-box`.
-4. Sign in, and check that a person's agents, chats and files are there.
+3. `sudo systemctl daemon-reload && sudo systemctl start macrofiche fragment-box`.
+4. Sign in, and check that a person's agents, chats, files and apps are
+   there.
 
 **To move Fragment to Studio B** (when Studio A fails):
 
@@ -180,9 +191,13 @@ the engine changed with it.
 3. If celld changed, build the new one as in
    [Step 5](install.md#step-5-celld), at its new commit. Keep the old
    binary: the `celld` link names the one in use.
-4. `sudo systemctl restart fragment-box`. Watch the log, sign in once,
+4. If macrofiche changed, build the new one as in
+   [Step 6](install.md#step-6-fragment), at its new commit, and keep the
+   old binary: the `macrofiche` link names the one in use. Then `sudo
+   systemctl stop fragment-box && sudo systemctl restart macrofiche`.
+5. `sudo systemctl restart fragment-box`. Watch the log, sign in once,
    and check that the SELF-FENCE count stays at 0.
-5. If the engine changed, upgrade it only when no agent's computer is
+6. If the engine changed, upgrade it only when no agent's computer is
    awake: restarting the engine stops every awake computer.
 
 Don't edit files under `~/src/fragment` while Fragment starts: it builds
@@ -190,11 +205,12 @@ the agents' system image from that folder.
 
 ## Rolling back
 
-Keep the previous Fragment commit, the previous `celld-<commit>` binary,
-and the engine's previous binaries.
+Keep the previous Fragment commit, the previous `celld-<commit>` and
+`macrofiche-<commit>` binaries, and the engine's previous binaries.
 
 - **To roll back:** stop Fragment, check out the previous commit, point
-  the `celld` link back at the previous binary, and start Fragment.
+  the `celld` link (and the `macrofiche` link, if it changed) back at the
+  previous binary, restart macrofiche if it changed, and start Fragment.
 - **If the release notes say a release changed how data is stored,**
   don't check out the older commit. Restore the backup taken before the
   upgrade instead.

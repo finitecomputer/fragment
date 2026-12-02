@@ -172,6 +172,7 @@ them.
 | OpenBao's state and seal key | The stack | `~/src/fragment/target/devstack/openbao-8802/` | **Yes** |
 | The operator key | The stack | `~/src/fragment/target/devstack/operator-key` | **Yes** |
 | The door's secrets | The stack | `~/src/fragment/target/devstack/` | |
+| The code-store key, which Fragment signs its calls to macrofiche with | [Step 6](install.md#step-6-fragment) | `~/fragment-box/secrets/codestore-key.pem` | |
 | tsidp's secret for the door | [Step 9](install.md#step-9-sign-in-tsidp-and-the-door) | `~/fragment-box/secrets/tsidp-client-secret` | |
 | The backups' passphrase | You | Your backup tool | **Yes** |
 | The `fragment` user's macOS password | You | | |

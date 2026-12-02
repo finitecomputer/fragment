@@ -1,6 +1,6 @@
 //! Where a stack's git lives (docs/self-host.md, seam 5): the code.storage
 //! fake (`crates/fakes`, the default, which the caller starts), macrofiche
-//! (github.com/futurepaul/macrofiche, a self-hosted git store that answers
+//! (github.com/finitecomputer/macrofiche, a self-hosted git store that answers
 //! code.storage's API) started here on a state directory, or a store
 //! already running, named as the cell names one in production.
 //!
@@ -113,7 +113,7 @@ impl ExternalStore {
 pub fn macrofiche_bin() -> Result<PathBuf> {
     let bin = std::env::var_os(MACROFICHE_BIN_VAR)
         .map(PathBuf::from)
-        .with_context(|| format!("set {MACROFICHE_BIN_VAR} to a macrofiche binary (github.com/futurepaul/macrofiche: cargo xtask engine, then cargo build --release -p macrofiche)"))?;
+        .with_context(|| format!("set {MACROFICHE_BIN_VAR} to a macrofiche binary (github.com/finitecomputer/macrofiche: cargo xtask engine, then cargo build --release -p macrofiche)"))?;
     if !bin.is_file() {
         bail!("no macrofiche at {} ({MACROFICHE_BIN_VAR})", bin.display());
     }
