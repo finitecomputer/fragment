@@ -83,7 +83,9 @@ pub fn on_termination(then: impl FnOnce(i32) + Send + 'static) -> Result<()> {
         TERMINATING.store(true, Ordering::SeqCst);
         crate::kill_started();
         ending.store(true, Ordering::SeqCst);
-        then(signal);
+        // a panic in the work (a print to a terminal that closed, as its
+        // SIGHUP's) still ends the process, which no other thread would
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || then(signal)));
         std::process::exit(128 + signal);
     })?;
     Ok(())
@@ -364,6 +366,26 @@ mod tests {
         let (status, rest) = ended(c, out);
         assert_eq!(status.code(), Some(128 + libc::SIGTERM), "{status:?} {rest}");
         assert!(rest.contains(&format!("work ran for {}; terminating: true\n", libc::SIGTERM)), "set before the work runs: {rest}");
+    }
+
+    /// Goal: a panic in termination's work (its print to a terminal that
+    /// closed) still ends the process, as the signal would; nothing else
+    /// would end it.
+    #[test]
+    fn a_panic_in_the_work_still_ends_the_process() {
+        const TEST: &str = "signals::tests::a_panic_in_the_work_still_ends_the_process";
+        if std::env::var(CHILD).as_deref() == Ok("panicking") {
+            on_termination(|_| panic!("the work's print failed")).expect("handled");
+            println!("ready; handled");
+            std::thread::sleep(WAIT);
+            println!("no signal came");
+            return;
+        }
+        let (c, out, _) = spawn(TEST, "panicking", &[]);
+        signal(&c, libc::SIGHUP);
+        let (status, rest) = ended(c, out);
+        assert_eq!(status.code(), Some(128 + libc::SIGHUP), "ended as the signal would: {status:?} {rest}");
+        assert!(!rest.contains("no signal came"), "{rest}");
     }
 
     /// Goal: a process started ignoring Ctrl-C (a background job) keeps

@@ -514,15 +514,19 @@ fn dev(args: &[String]) -> Result<()> {
     // itself). A stop asked for, so it exits 0 (`dev_end`)
     let engine = celld.as_ref().map(|c| c.engine.clone());
     devstack::signals::on_termination(move |signal| {
-        println!("\nsignal {signal}: dev stopped its node and browsers, and removes its containers");
+        use std::io::Write;
+        // its terminal may be gone (SIGHUP): a print that fails is no reason
+        // to skip the sweep
+        let mut out = std::io::stdout();
+        let _ = writeln!(out, "\nsignal {signal}: dev stopped its node and browsers, and removes its containers");
         let removed = match &engine {
             Some(engine) => engine.remove(&devstack::cell_dir()),
             None => devstack::containers::remove(&devstack::cell_dir()).map(|r| r.containers),
         };
-        match removed {
-            Ok(n) => println!("removed {n} containers the dev node left"),
-            Err(e) => println!("could not remove the dev node's containers: {e:#}"),
-        }
+        let _ = match removed {
+            Ok(n) => writeln!(out, "removed {n} containers the dev node left"),
+            Err(e) => writeln!(out, "could not remove the dev node's containers: {e:#}"),
+        };
         std::process::exit(0);
     })?;
     let mut openbao = openbao.map(|(bao, _)| bao);
@@ -638,8 +642,9 @@ fn log_tail(log: &Path) -> String {
         f.take(DEV_LOG_TAIL_BYTES).read_to_end(&mut bytes)?;
         let text = String::from_utf8_lossy(&bytes);
         let mut lines: Vec<&str> = text.lines().collect();
-        // a read that starts mid-file starts mid-line: that line goes
-        if len > DEV_LOG_TAIL_BYTES && !lines.is_empty() {
+        // a read that starts mid-file starts mid-line: that line goes,
+        // unless it is all there is
+        if len > DEV_LOG_TAIL_BYTES && lines.len() > 1 {
             lines.remove(0);
         }
         Ok(lines[lines.len().saturating_sub(DEV_LOG_TAIL_LINES)..].join("\n"))
@@ -1141,6 +1146,9 @@ mod tests {
         assert_eq!(lines.len(), super::DEV_LOG_TAIL_LINES);
         assert_eq!(lines.last(), Some(&"line 99999"));
         assert_eq!(lines.first(), Some(&format!("line {}", 100_000 - super::DEV_LOG_TAIL_LINES).as_str()));
+        let one = dir.join("one.log");
+        std::fs::write(&one, "x".repeat(40_000)).expect("write a log of one long line");
+        assert_eq!(super::log_tail(&one).len(), super::DEV_LOG_TAIL_BYTES as usize, "a single long line keeps its end");
         let short = dir.join("short.log");
         std::fs::write(&short, "one\ntwo\n").expect("write the short log");
         assert_eq!(super::log_tail(&short), "one\ntwo");
