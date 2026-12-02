@@ -2519,17 +2519,30 @@ mod tests {
         (config, rows)
     }
 
-    /// Goal: a deployment naming every connection's row beside the
-    /// example's keys is refused by the check every load runs: caught on
-    /// HTTP and HTTPS, its hosts leave a computer's egress no room for the
-    /// platform's and a full Vault's (fragment_core::computer::egress), so
-    /// every computer's start would fail.
+    /// Goal: a deployment naming every connection's row, each with its
+    /// deployment's facts, beside the example's keys, deploys: within a
+    /// computer's egress room (fragment_core::computer::egress), each of its
+    /// Worker's variables within what Cloudflare takes (it refused
+    /// preview's catalog, code 10054, once it named Linear's beside
+    /// Google's), and the catalog read back from them as the cell reads it
+    /// (cell/src/config.rs `providers`) the deployment's whole.
     #[test]
-    fn every_connection_row_is_refused_while_the_egress_has_no_room_for_them() {
-        let (config, _) = every_connection_row();
-        let refused = load(&config_file("every-connection-row", &config)).map(|_| ()).unwrap_err();
-        let room = format!("a computer's egress has room for at most {}", fragment_core::computer::egress::CATALOG_HOSTS_MAX);
-        assert!(format!("{refused:#}").contains(&room), "{refused:#}");
+    fn every_connection_row_deploys_within_a_workers_variable() {
+        use fragment_core::catalog::{part_var, Catalog, PROVIDERS_MAX};
+        let (config, rows) = every_connection_row();
+        let root = devstack::repo_root();
+        let d = load(&config_file("every-connection-row", &config)).unwrap();
+        let cell = worker_config(&d, &names(&d, Some("preview")).unwrap(), "0f0e0d0c", &test_release(), &root).unwrap();
+        let vars = cell["vars"].as_object().unwrap();
+        for (name, value) in vars {
+            let bytes = value.as_str().map_or_else(|| value.to_string().len(), str::len);
+            assert!(bytes <= WORKER_VAR_MAX_BYTES, "{name} is {bytes} bytes, past a Workers variable's {WORKER_VAR_MAX_BYTES}");
+        }
+        let parts: Vec<&str> = (1..=PROVIDERS_MAX).map_while(|n| vars.get(&part_var(n)).and_then(Value::as_str)).collect();
+        assert!(parts.len() > 1, "more than one variable holds: {} part(s)", parts.len());
+        let (catalog, _) = catalog_of(&d).unwrap();
+        assert!(rows.iter().all(|r| catalog.get(r).is_some_and(|p| p.connection_oauth.is_some())), "every connection, connected through the browser");
+        assert_eq!(Catalog::parse_parts(parts).unwrap(), catalog, "the cell reads the catalog whole, in order");
     }
 
     /// Goal: a config one of whose Worker variables Cloudflare would refuse
