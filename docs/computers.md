@@ -445,7 +445,13 @@ its owner's Vault: beside the container's start when the start holds its
 guest until it lets it go (a restore's gate; a snapshot's hold, when its
 save was held), and caught before that; before the start when its guest
 runs at once (a fresh start, or a snapshot whose sleep's hold failed), so
-no guest runs with one uncaught. HTTPS to an intercepted host is
+no guest runs with one uncaught. A container takes 128 intercept
+entries, and one past them fails its start: a host costs 2 on each scheme
+it is caught on (IPv4 and IPv6), the platform's own on HTTP alone, each
+catalog and Vault host on HTTP and HTTPS. So a deployment's catalog is
+held to the room the platform's hosts and a person's Vault (8 hosts,
+kept for it; FIN-812 holds a Vault to them) leave, 21 hosts: its config's check refuses one past it, naming how many
+it catches (`fragment_core::computer::egress`). HTTPS to an intercepted host is
 signed by Cloudflare's containers CA, which the runtime puts at
 `/etc/cloudflare/certs/cloudflare-containers-ca.crt`: an image trusts it
 wherever its tools read trust (our Hermes image: the system bundle,
@@ -1094,8 +1100,8 @@ The deployment's `connectors` (`FRAGMENT_CONNECTORS`;
 and the exact endpoints a computer's relay carries for each: `[{id,
 relayTargets: [{host, port}]}]`, each an exact public DNS name on a
 nonzero port. Absent, the cell's default: `simplex`, with `relay::HOSTS`
-on 443, and `telegram` (a hosted connector, templates/telegram: no
-relay). `[]` is the kill switch: no door is linked, redeemed or checked,
+on 443, `telegram` (a hosted connector, templates/telegram: no
+relay) and `slack` (another, templates/slack). `[]` is the kill switch: no door is linked, redeemed or checked,
 and no relay opens; an owner may still unlink. A computer's relay offer
 and admission read the same policy, for the connectors its agents are
 allowed; the relay's bounds stay the computer's.
