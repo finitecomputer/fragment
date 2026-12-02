@@ -987,6 +987,46 @@ const PUSH_TIMEOUT: &str = "timeout awaiting response headers";
 /// says to run the same `wrangler deploy` again.
 const SETTINGS_UNAPPLIED: &str = "The Worker version was deployed, but Wrangler could not finish applying its Durable Object-managed Container application settings.";
 
+/// Wrangler's (4.145), when it uploaded a Worker it had just made and then
+/// read it back (`GET …/workers/workers/<name>`, for its triggers) before
+/// Cloudflare's API answered for it: a 404 for the Worker it made. Seen
+/// 2026-12-01 on the cleaner's first deploy to a branch copy (the admin's
+/// first on preview, 2026-11-21, was read back in time). The upload
+/// landed, so the same deploy run again finishes it (`deploy_whole`).
+const NEW_WORKER_UNSEEN: &str = "This Worker does not exist on your account.";
+
+/// Tries of a Worker's whole `wrangler deploy` (`deploy_whole`): again
+/// only after `NEW_WORKER_UNSEEN`, a little later each time.
+const WHOLE_TRIES: u32 = 3;
+
+/// Whether a failed `wrangler deploy` of the Worker `name` uploaded it and
+/// then found it not yet answered for (`NEW_WORKER_UNSEEN`): worth running
+/// again, and only then.
+fn new_worker_unseen(output: &str, name: &str) -> bool {
+    let plain = without_ansi(output);
+    let uploaded = format!("Uploaded {name} (");
+    plain.lines().any(|l| l.trim_start().starts_with(&uploaded)) && plain.contains(NEW_WORKER_UNSEEN)
+}
+
+/// A Worker's whole `wrangler deploy` on `config`, one that binds no object
+/// (the disks' cleaner; the admin's bare first upload), run again when it
+/// uploaded a new Worker Cloudflare did not yet answer for
+/// (`new_worker_unseen`), `WHOLE_TRIES` at most; any other failure at once.
+fn deploy_whole(tools: &devstack::Tools, account: &str, config: &Path, name: &str) -> Result<()> {
+    for tried in 1..=WHOLE_TRIES {
+        let (status, output) = run_teed(wrangler(tools, account)?.arg("deploy").arg("-c").arg(config)).with_context(|| format!("could not start wrangler deploy for {name}"))?;
+        if status.success() {
+            return Ok(());
+        }
+        if tried == WHOLE_TRIES || !new_worker_unseen(&output, name) {
+            bail!("{name} could not be deployed ({status})");
+        }
+        println!("deploy: {name} was uploaded, and Cloudflare did not yet answer for it (try {tried} of {WHOLE_TRIES}): deploying it again");
+        std::thread::sleep(Duration::from_secs(5 * u64::from(tried)));
+    }
+    unreachable!("the last try returns")
+}
+
 /// How a `wrangler deploy` that ended with `status` and printed `output`
 /// ended (rollout.rs): done; an image's push that timed out (Docker's words
 /// on a line that names the registry: before any upload, so worth running
@@ -1419,8 +1459,7 @@ pub fn deploy(rest: &[String]) -> Result<()> {
     // before can't undo (a branch's Stripe endpoint made anew, below): it
     // binds the bucket alone, and the cell binds it. An older cell calls it
     // as a newer, the same pass (cleaner.rs `Clean`)
-    let (status, _) = run_teed(wrangler(&tools, &d.account_id)?.arg("deploy").arg("-c").arg(&cleaner_config)).context("could not start wrangler deploy for the cleaner Worker")?;
-    anyhow::ensure!(status.success(), "deploy: the cleaner Worker {} could not be deployed ({status}), and the cell binds it, so the cell was not deployed: nothing of it changed", n.cleaner);
+    deploy_whole(&tools, &d.account_id, &cleaner_config, &n.cleaner).map_err(|e| anyhow::anyhow!("deploy: the cleaner Worker: {e:#}; the cell binds it, so the cell was not deployed: nothing of it changed"))?;
     let mut deploy_cell = wrangler(&tools, &d.account_id)?;
     deploy_cell.arg("deploy").arg("-c").arg(&cell_config);
     // a branch's own Stripe webhook endpoint, made anew (decision 58): its
@@ -1459,8 +1498,7 @@ pub fn deploy(rest: &[String]) -> Result<()> {
         let bare = dir.join("admin-bare.json");
         fs::write(&bare, serde_json::to_string_pretty(&admin_bare(&admin))?)?;
         println!("deploy: no admin Worker {} yet: making it with no object binding first, so the cell may bind it", n.admin);
-        let (status, _) = run_teed(wrangler(&tools, &d.account_id)?.arg("deploy").arg("-c").arg(&bare)).context("could not start wrangler deploy for the admin Worker")?;
-        anyhow::ensure!(status.success(), "deploy: the admin Worker {} could not be made ({status}), and the cell binds it, so the cell was not deployed: nothing of it changed", n.admin);
+        deploy_whole(&tools, &d.account_id, &bare, &n.admin).map_err(|e| anyhow::anyhow!("deploy: the admin Worker could not be made: {e:#}; the cell binds it, so the cell was not deployed: nothing of it changed"))?;
     }
     // `wrangler deploy` on: finished, verified at every object class, or
     // the release before back (rollout.rs)
@@ -2034,6 +2072,20 @@ mod tests {
         let mut none = cell.clone();
         none.as_object_mut().unwrap().remove("migrations");
         assert!(schema_id(&none).is_err(), "a Worker config with no migration names no schema");
+    }
+
+    /// A new Worker's upload that Cloudflare did not yet answer for is
+    /// deployed again; any other failure, or that error with no upload
+    /// before it (another Worker's, or none), is not. The output is the
+    /// cleaner's first deploy's, 2026-12-01, as wrangler printed it.
+    #[test]
+    fn a_new_workers_upload_not_yet_answered_for_is_deployed_again() {
+        let raced = "Total Upload: 385.93 KiB / gzip: 157.57 KiB\nWorker Startup Time: 2 ms\nUploaded fragment-cleanpr2--cleaner (1.49 sec)\n\x1b[31m✘ \x1b[41;31m[\x1b[41;97mERROR\x1b[41;31m]\x1b[0m \x1b[1mA request to the Cloudflare API (/accounts/5ae8/workers/workers/fragment-cleanpr2--cleaner) failed.\x1b[0m\n  This Worker does not exist on your account. [code: 10007]\n";
+        assert!(new_worker_unseen(raced, "fragment-cleanpr2--cleaner"));
+        assert!(!new_worker_unseen(raced, "fragment-cleanpr2--admin"), "another Worker's upload");
+        assert!(!new_worker_unseen(&raced.replace("Uploaded fragment-cleanpr2--cleaner (1.49 sec)\n", ""), "fragment-cleanpr2--cleaner"), "nothing uploaded");
+        let refused = "Uploaded fragment-cleanpr2--cleaner (1.49 sec)\n✘ [ERROR] A request to the Cloudflare API failed.\n  Authentication error [code: 10000]\n";
+        assert!(!new_worker_unseen(refused, "fragment-cleanpr2--cleaner"), "any other error");
     }
 
     /// A try's output is passed through whole, and only its end is kept
