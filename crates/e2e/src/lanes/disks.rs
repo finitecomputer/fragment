@@ -44,7 +44,7 @@ const FILL_MIB: u32 = 64;
 const CLEAN_CHECK: &str = "asleep after many lives, its disk's cleaner (its age floor lowered: a test fleet's disk has nothing a day old) deletes what no kept checkpoint names, a second pass finds nothing more (a plan-only deployment's: plans it, deletes nothing, and plans the same again), and each head the pass planned from opens whole after it, every file read: its `back` (the life before, its segments replayed), then its head";
 
 /// The disks' compaction (FIN-783), checked beside DISK_CHECKS.
-const COMPACT_CHECK: &str = "asleep after a life that wrote three in four of the last life's files again, its disk's compaction (a life of the platform's own, minted after its count's, never charged) moves the live extents of the mostly dead segments into new ones, reads each back from the bucket against the old head before its head is taken, and its next wake opens that head, every file read";
+const COMPACT_CHECK: &str = "asleep after a life that wrote three in four of the last life's files again, its disk's compaction (a life of the platform's own, minted after its count's, never charged) moves the live extents of the mostly dead segments into new ones, reads each back from the bucket against the old head before its head is taken, and its next wake opens that head, every file read; then a whole life on it writes, sleeps clean, and the wake after reads every file";
 const COMPACT_WAKE_CHECK: &str = "a wake during its disk's compaction wins: the compaction's head, posted after the wake began, is refused, and the wake opens the head before it, every file read";
 /// Files a compaction's checks write, a MiB each: three segments' worth.
 const COMPACT_FILES: usize = 24;
@@ -268,10 +268,7 @@ fn disk_checks(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "heads": { "head": heads["head"], "back": heads["back"] }, "first": first, "again": again, "opened": opened, "reads": reads.iter().map(|(_, r)| r).collect::<Vec<_>>() }),
     );
 
-    // its compaction's checks come last (`compact_checks`): the files they
-    // write move where ext4 puts later ones, and the checks before them
-    // rely on that layout (the pages a sleep's checkpoint loads)
-    let deletes = first["delete"] == true;
+    compact_checks(s, api, &owner, &id, &talk, first["delete"] == true)?;
 
     // a head that will not open: one naming a checkpoint never written
     let (slept, _) = put_to_sleep(s, api, &owner, &id);
@@ -395,7 +392,6 @@ fn disk_checks(s: &mut Suite, api: &Api) -> Result<()> {
         filled.iter().all(|f| f.starts_with("filled")) && filled_slept && between == "wrote disk/between.txt" && between_slept && wrote == "wrote disk/pages.txt" && deleted == 200 && armed.status == 200 && armed.body["pages"] == true && slept && took_ms >= PAGES_REFUSE_MS && clean && first_line(&read) == "read disk/pages.txt: asked again" && (!local || last_sleep.as_ref().is_some_and(|l| l["clean"] == true && l["exited"] == true)) && slept_again,
         json!({ "filled": filled, "deleted": deleted, "armed": armed.body, "slept": slept, "tookMs": took_ms, "head": after["head"], "read": read, "sleepLine": last_sleep, "sleptAgain": slept_again }),
     );
-    compact_checks(s, api, &owner, &id, &talk, deletes)?;
     wiped(s, api, &owner, &id)
 }
 
@@ -1042,7 +1038,6 @@ fn compact_checks(s: &mut Suite, api: &Api, owner: &crate::Keys, id: &str, talk:
         Ok(out)
     };
 
-    let woke_a = wake(s);
     let mut filled = again(s, &|_| false)?;
     let kept = talk.said(s, "write disk/churn/kept.txt kept through a compaction")?;
     let (slept_a, _) = put_to_sleep(s, api, owner, id);
@@ -1061,14 +1056,29 @@ fn compact_checks(s: &mut Suite, api: &Api, owner: &crate::Keys, id: &str, talk:
     let fell = after["fell"].clone();
     let woke_c = wake(s);
     let read_c = reads(s)?;
+    // then a whole life on the compacted head: it writes (a file of its own,
+    // and a MiB of churn again), sleeps clean, and the wake after reads every
+    // file, that life's too
+    let life_c = head_of(&row()["head"]).map_or(0, |(e, _)| e);
+    let wrote_c = talk.said(s, "write disk/churn/after.txt written after a compaction")?;
+    let refilled = talk.said(s, &format!("fill-data {} 1", files[1]))?;
+    let (slept_c, _) = put_to_sleep(s, api, owner, id);
+    let head_c = row()["head"].clone();
+    let sleep_c = lines_of(s, id).1.into_iter().rev().find(|l| l["sleep"]["generation"] == life_c).map(|l| l["sleep"].clone());
+    let woke_d = wake(s);
+    let mut read_d = reads(s)?;
+    let after_c = talk.said(s, "read disk/churn/after.txt")?;
+    read_d.push((first_line(&after_c) == "read disk/churn/after.txt: written after a compaction", after_c));
+    let whole_life = life_c > epoch && wrote_c == "wrote disk/churn/after.txt" && refilled.starts_with("filled ") && slept_c
+        && head_of(&head_c) == Some((life_c, true)) && (s.hosted() || sleep_c.as_ref().is_some_and(|l| l["clean"] == true && l["exited"] == true)) && woke_d && read_d.iter().all(|(ok, _)| *ok);
     println!("      (its compaction: {} segments, {} extents moved, {} objects ({} bytes) put, in {} rounds)", c["segments"], c["extents"], c["objects"], c["bytes"], c["rounds"]);
     s.ok(
         COMPACT_CHECK,
-        woke_a && filled.iter().all(|f| f.starts_with("filled ")) && kept == "wrote disk/churn/kept.txt" && slept_a && woke_b && slept_b
+        filled.iter().all(|f| f.starts_with("filled ")) && kept == "wrote disk/churn/kept.txt" && slept_a && woke_b && slept_b
             && c["skipped"].is_null() && c["segments"].as_u64().is_some_and(|n| n > 0) && c["extents"].as_u64().is_some_and(|n| n > 0)
             && epoch > head_of(&before["head"]).map_or(u64::MAX, |(e, _)| e) && taken && platforms
-            && woke_c && row()["fell"] == fell && read_c.iter().all(|(ok, _)| *ok),
-        json!({ "compacted": done, "before": { "head": before["head"], "back": before["back"] }, "after": { "head": after["head"], "back": after["back"] }, "written": written, "reads": read_c.iter().map(|(_, r)| r).collect::<Vec<_>>() }),
+            && woke_c && row()["fell"] == fell && read_c.iter().all(|(ok, _)| *ok) && whole_life,
+        json!({ "compacted": done, "before": { "head": before["head"], "back": before["back"] }, "after": { "head": after["head"], "back": after["back"] }, "written": written, "reads": read_c.iter().map(|(_, r)| r).collect::<Vec<_>>(), "life": { "epoch": life_c, "head": head_c, "sleep": sleep_c, "reads": read_d.iter().map(|(_, r)| r).collect::<Vec<_>>() } }),
     );
 
     // a wake during its compaction: asleep after another life that wrote
