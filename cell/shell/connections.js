@@ -299,8 +299,8 @@ export function createConnections({ api, el, section, named, seg, computer, getA
   }
   // Short, always-distinct labels for accounts in chips and dropdown options:
   // nickname alone when unique, adding the email when labels collide (including
-  // a nickname colliding with another account's email), and appending the
-  // account id if labels still collide (e.g. two accounts with no display email).
+  // a nickname colliding with another account's email), then adding connection
+  // status and appending the account id if rendered labels still collide.
   function shortLabels(p, theirs) {
     const countOf = (list) => {
       const m = new Map();
@@ -311,7 +311,11 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     const baseCounts = countOf(base);
     const withEmail = theirs.map((c, i) => (baseCounts.get(base[i].toLowerCase()) > 1 ? accountDisplay(p, c) : base[i]));
     const emailCounts = countOf(withEmail);
-    return new Map(theirs.map((c, i) => [c.id, emailCounts.get(withEmail[i].toLowerCase()) > 1 ? `${withEmail[i]} (${c.id})` : withEmail[i]]));
+    const plain = new Map(theirs.map((c, i) => [c.id, emailCounts.get(withEmail[i].toLowerCase()) > 1 ? `${withEmail[i]} (${c.id})` : withEmail[i]]));
+    const withStatus = theirs.map((c) => (c.state === "connected" ? plain.get(c.id) : `${plain.get(c.id)} (needs reconnecting)`));
+    const statusCounts = countOf(withStatus);
+    const full = new Map(theirs.map((c, i) => [c.id, statusCounts.get(withStatus[i].toLowerCase()) > 1 ? `${withStatus[i]} (${c.id})` : withStatus[i]]));
+    return { plain, full };
   }
   // Effective accounts an agent may use at `p`, mirroring the server's
   // `Grants::allowed_accounts`: an explicit `accountSets` list is filtered
@@ -381,14 +385,11 @@ export function createConnections({ api, el, section, named, seg, computer, getA
       o.value = value;
       pick.append(o);
     };
-    const labels = shortLabels(p, theirs);
+    const { plain: plainLabels, full: fullLabels } = shortLabels(p, theirs);
     const { allowed: choices, ids } = effectiveAllowed(p, a, theirs);
     const first = choices.find((c) => c.default && c.state === "connected") ?? choices.find((c) => c.state === "connected");
-    option("", first ? `Default (${labels.get(first.id)})` : "Default");
-    for (const c of choices) {
-      const label = labels.get(c.id);
-      option(c.id, c.state === "connected" ? label : `${label} (needs reconnecting)`);
-    }
+    option("", first ? `Default (${plainLabels.get(first.id)})` : "Default");
+    for (const c of choices) option(c.id, fullLabels.get(c.id));
     const mine = a.accounts?.[p.provider];
     if (mine && !choices.some((c) => c.id === mine)) option(mine, "An account no longer connected (the default is used)");
     pick.value = mine ?? "";
@@ -439,16 +440,14 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     wrap.dataset.agent = a.fragment;
     wrap.setAttribute("role", "group");
     named(wrap, a.fragment, (t) => `${t}'s ${providerLabel(p)} accounts`, "aria-label");
-    const labels = shortLabels(p, theirs);
+    const { full: labels } = shortLabels(p, theirs);
     const { ids } = effectiveAllowed(p, a, theirs);
     const current = new Set(ids);
     const legacyPick = a.accounts?.[p.provider];
     const lock = lockFor(a, p.provider);
     for (const c of theirs) {
       const on = current.has(c.id);
-      const baseLabel = labels.get(c.id);
-      const chipText = c.state === "connected" ? baseLabel : `${baseLabel} (needs reconnecting)`;
-      const chip = el("button", "provider-account-chip", chipText);
+      const chip = el("button", "provider-account-chip", labels.get(c.id));
       chip.type = "button";
       chip.dataset.agent = a.fragment;
       chip.dataset.accountId = c.id;

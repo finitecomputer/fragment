@@ -1232,8 +1232,9 @@ fn write_connections_file(config_dir: &Path, agent: &Agent, run_as: Option<(u32,
     let text = crate::runtime::connections_json(agent);
 
     let unchanged = {
-        // SAFETY: `dirfd` and `file_c` are valid; O_NOFOLLOW rejects symlinks.
-        let existing = unsafe { libc::openat(dirfd.as_raw_fd(), file_c.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
+        // SAFETY: `dirfd` and `file_c` are valid; O_NOFOLLOW rejects symlinks and
+        // O_NONBLOCK prevents a planted FIFO from blocking before the regular-file check.
+        let existing = unsafe { libc::openat(dirfd.as_raw_fd(), file_c.as_ptr(), libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC) };
         if existing >= 0 {
             // SAFETY: `existing` is a newly opened regular/non-symlink fd.
             let mut f = unsafe { std::fs::File::from_raw_fd(existing) };
