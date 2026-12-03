@@ -566,7 +566,8 @@ impl From<CellError> for Unstarted {
     }
 }
 
-// exported by the cell's build alone (lib.rs, "Two Workers, one crate")
+// exported by the Computer's own module's build alone (lib.rs, "One Worker,
+// several Wasm modules")
 #[cfg_attr(feature = "computer", durable_object)]
 pub struct ComputerCell {
     state: State,
