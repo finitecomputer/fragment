@@ -46,26 +46,27 @@ function start(platform) {
     root = host.attachShadow({ mode: "closed" });
     const style = document.createElement("style");
     style.textContent = `
-      /* the element under the pointer, or the area being drawn: a faint
-         inner glow, and its edges lit where the pointer is near them (a
-         light at the pointer, \`--x\`, \`--y\`, seen only in a ring inside
-         the edge), moved at once, no easing */
+      /* the element under the pointer, or the area being drawn: an inner
+         glow over the whole of it that pulses, moved at once, no easing */
       .lit, .area { position: fixed; box-sizing: border-box; overflow: hidden; border-radius: 6px; pointer-events: none;
-        box-shadow: inset 0 0 0 1px rgba(245, 158, 11, .4), inset 0 0 10px rgba(245, 158, 11, .16); animation: breathe 2.2s ease-in-out infinite; }
-      .area { border: 2px dashed rgba(245, 158, 11, .95); border-radius: 4px; background: rgba(245, 158, 11, .05); }
-      /* the edge nearest the pointer, lit opposite it: a soft light on that
-         edge (\`--gx\`, \`--gy\`, its shape \`--gw\` by \`--gh\`), brighter
-         the nearer the pointer is (\`--ga\`), clipped to the inside */
-      .lit::before, .area::before { content: ""; position: absolute; inset: 0; border-radius: inherit; opacity: var(--ga, 0);
-        background: radial-gradient(var(--gw, 80px) var(--gh, 22px) at var(--gx, -999px) var(--gy, -999px), rgba(251, 191, 36, .95), rgba(245, 158, 11, .45) 45%, transparent 100%); }
-      @keyframes breathe {
-        0%, 100% { box-shadow: inset 0 0 0 1px rgba(245, 158, 11, .35), inset 0 0 8px rgba(245, 158, 11, .12); }
-        50% { box-shadow: inset 0 0 0 1px rgba(245, 158, 11, .5), inset 0 0 14px rgba(245, 158, 11, .22); }
+        background: rgba(245, 158, 11, .06); box-shadow: inset 0 0 0 1px rgba(245, 158, 11, .55), inset 0 0 14px 2px rgba(245, 158, 11, .4);
+        animation: pulse 1.8s ease-in-out infinite; }
+      .area { border: 2px dashed rgba(245, 158, 11, .95); border-radius: 4px; }
+      @keyframes pulse {
+        0%, 100% { box-shadow: inset 0 0 0 1px rgba(245, 158, 11, .5), inset 0 0 10px 1px rgba(245, 158, 11, .3); }
+        50% { box-shadow: inset 0 0 0 1px rgba(245, 158, 11, .8), inset 0 0 24px 6px rgba(251, 191, 36, .55); }
       }
+      /* a deleted comment's pin going up in smoke (\`puff\`) */
+      .smoke { position: fixed; width: 0; height: 0; pointer-events: none; }
+      .smoke span { position: absolute; left: -9px; top: -9px; width: 18px; height: 18px; border-radius: 50%;
+        background: radial-gradient(circle, rgba(170, 165, 155, .75), rgba(170, 165, 155, 0) 70%); animation: smoke 650ms ease-out forwards; }
+      @keyframes smoke { from { transform: translate(0, 0) scale(.4); opacity: .95; } to { transform: translate(var(--dx), var(--dy)) scale(var(--s)); opacity: 0; } }
+      .pin.gone { animation: gone 260ms ease-in forwards; }
+      @keyframes gone { to { transform: scale(.3); opacity: 0; filter: blur(3px); } }
       /* an area comment's, while comment mode is on: drawn faintly where it is */
       .kept { position: fixed; box-sizing: border-box; border: 1.5px dashed rgba(245, 158, 11, .8); border-radius: 4px; background: rgba(245, 158, 11, .06); pointer-events: none; }
       .kept.resolved { border-color: rgba(120, 120, 120, .5); background: none; }
-      @media (prefers-reduced-motion: reduce) { .lit, .area { animation: none; } }
+      @media (prefers-reduced-motion: reduce) { .lit, .area, .smoke span { animation: none; } .smoke { display: none; } .pin.gone { animation: none; opacity: 0; } }
       /* a map's pin: a round head, its point at the spot (its box's 12, 29:
          the head's centre, and the half diagonal, 17, below it) */
       .pin { position: fixed; width: 24px; height: 24px; margin: -29px 0 0 -12px; padding: 0; border: 0; background: none; cursor: pointer; pointer-events: auto;
@@ -160,39 +161,12 @@ function start(platform) {
     };
   }
 
-  // Its edge nearest the pointer, lit opposite it: the point there, the
-  // light's shape along that edge, and how bright, by how near (within
-  // GLOW_NEAR pixels).
-  const GLOW_NEAR = 48;
-  const GLOW_LONG = 90;
-  const GLOW_DEEP = 26;
-  const glowAt = (box, left, top, e) => {
-    const w = box.offsetWidth;
-    const h = box.offsetHeight;
-    const x = Math.min(Math.max(e.clientX - left, 0), w);
-    const y = Math.min(Math.max(e.clientY - top, 0), h);
-    const edges = [
-      { d: x, gx: 0, gy: y, across: false },
-      { d: w - x, gx: w, gy: y, across: false },
-      { d: y, gx: x, gy: 0, across: true },
-      { d: h - y, gx: x, gy: h, across: true },
-    ];
-    const near = edges.reduce((a, b) => (b.d < a.d ? b : a));
-    const s = box.style;
-    s.setProperty("--gx", `${near.gx}px`);
-    s.setProperty("--gy", `${near.gy}px`);
-    s.setProperty("--gw", `${near.across ? GLOW_LONG : GLOW_DEEP}px`);
-    s.setProperty("--gh", `${near.across ? GLOW_DEEP : GLOW_LONG}px`);
-    s.setProperty("--ga", String(Math.max(0, 1 - near.d / GLOW_NEAR).toFixed(3)));
-  };
-
-  function light(el, e) {
+  function light(el) {
     const box = lit ?? Object.assign(document.createElement("div"), { className: "lit" });
     lit = box;
     if (!box.isConnected) marks().append(box);
     const r = el.getBoundingClientRect();
     Object.assign(box.style, { left: `${r.left}px`, top: `${r.top}px`, width: `${r.width}px`, height: `${r.height}px` });
-    glowAt(box, r.left, r.top, e);
   }
 
   // An area drawn by a drag: from its press to the pointer, the press's
@@ -203,11 +177,10 @@ function start(platform) {
   let drew = false;
   const rectOf = (a, b) => ({ left: Math.min(a.x, b.x), top: Math.min(a.y, b.y), right: Math.max(a.x, b.x), bottom: Math.max(a.y, b.y) });
 
-  function drawArea(r, e) {
+  function drawArea(r) {
     drawn ??= Object.assign(document.createElement("div"), { className: "area" });
     if (!drawn.isConnected) marks().append(drawn);
     Object.assign(drawn.style, { left: `${r.left}px`, top: `${r.top}px`, width: `${r.right - r.left}px`, height: `${r.bottom - r.top}px` });
-    glowAt(drawn, r.left, r.top, e);
   }
 
   // the deepest element whose box holds all of `r`: the area's own; the
@@ -241,13 +214,13 @@ function start(platform) {
     // a press held and moved draws an area
     if (press && (drawn?.isConnected || Math.hypot(e.clientX - press.x, e.clientY - press.y) >= DRAG_MIN)) {
       lit?.remove();
-      drawArea(rectOf(press, { x: e.clientX, y: e.clientY }), e);
+      drawArea(rectOf(press, { x: e.clientX, y: e.clientY }));
       return;
     }
     // a box open: no light, a press only closes it
     if (quiet) return lit?.remove();
     const el = under(e);
-    if (el) light(el, e);
+    if (el) light(el);
     else lit?.remove();
   }
 
@@ -293,6 +266,12 @@ function start(platform) {
     }
   }
 
+  // A map pin as the pointer while picking: amber, its round head and its
+  // point at the hotspot (12, 31), the crosshair where an image is refused.
+  const PIN = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="32" viewBox="0 0 24 32"><path d="M12 31C12 31 2.5 19.6 2.5 11.5a9.5 9.5 0 0 1 19 0C21.5 19.6 12 31 12 31z" fill="#f59e0b" stroke="#fff" stroke-width="2" stroke-linejoin="round"/><circle cx="12" cy="11.5" r="3.4" fill="#fff"/></svg>`;
+  const POINTER = new CSSStyleSheet();
+  POINTER.replaceSync(`*, *::before, *::after { cursor: url("data:image/svg+xml,${encodeURIComponent(PIN)}") 12 31, crosshair !important; }`);
+
   const PRESSES = ["click", "pointerdown", "pointerup", "mousedown", "mouseup", "touchstart", "touchend"];
   function pick(on) {
     if (on === picking) return;
@@ -300,7 +279,10 @@ function start(platform) {
     for (const type of PRESSES) (on ? addEventListener : removeEventListener)(type, onPress, true);
     (on ? addEventListener : removeEventListener)("pointermove", onMove, true);
     (on ? addEventListener : removeEventListener)("keydown", onKey, true);
-    document.documentElement.style.cursor = on ? "crosshair" : "";
+    // the pointer a pin, its point the spot, over the page's own cursors
+    // (a sheet adopted while picking, none of the page's markup touched)
+    const sheets = document.adoptedStyleSheets;
+    document.adoptedStyleSheets = on ? [...sheets.filter((s) => s !== POINTER), POINTER] : sheets.filter((s) => s !== POINTER);
     // a finger draws an area rather than scrolling, while picking
     document.documentElement.style.touchAction = on ? "none" : "";
     if (!on) {
@@ -333,6 +315,7 @@ function start(platform) {
       }
       const pin = document.createElement("button");
       pin.className = "pin";
+      pin.dataset.id = String(p.id);
       pin.type = "button";
       const head = document.createElement("span");
       head.className = "head";
@@ -390,6 +373,31 @@ function start(platform) {
     tell({ fragment: "comment-open", id, x: Math.round(x + 12), y: Math.round(y) });
   }
 
+  // A pin going up in smoke where it stood: a few soft puffs drifting out
+  // and fading, the pin shrinking away under them.
+  function puff(id) {
+    const pin = pinned.find((p) => p.dataset?.id === String(id));
+    if (!pin) return;
+    const at = pin.getBoundingClientRect();
+    const cloud = document.createElement("div");
+    cloud.className = "smoke";
+    Object.assign(cloud.style, { left: `${at.left + at.width / 2}px`, top: `${at.top + at.height / 2}px` });
+    for (let i = 0; i < 7; i++) {
+      const s = document.createElement("span");
+      const a = (i / 7) * Math.PI * 2 + Math.random() * 0.6;
+      const r = 16 + Math.random() * 14;
+      s.style.setProperty("--dx", `${Math.cos(a) * r}px`);
+      s.style.setProperty("--dy", `${Math.sin(a) * r - 10}px`);
+      s.style.setProperty("--s", String(1.4 + Math.random() * 0.9));
+      s.style.animationDelay = `${Math.random() * 60}ms`;
+      cloud.append(s);
+    }
+    const ghost = pin.cloneNode(true);
+    ghost.classList.add("gone");
+    marks().append(ghost, cloud);
+    setTimeout(() => { ghost.remove(); cloud.remove(); }, 800);
+  }
+
   let following = 0;
   function follow(on) {
     clearInterval(following);
@@ -403,6 +411,8 @@ function start(platform) {
     const d = e.data;
     if (d?.fragment !== "comments") return;
     pins = Array.isArray(d.pins) ? d.pins.filter((p) => p && Number.isInteger(p.id) && typeof p.selector === "string" && typeof p.path === "string") : [];
+    // a pin deleted: smoke where it stood, before the pins are drawn anew
+    if (Number.isInteger(d.puff)) puff(d.puff);
     quiet = d.quiet === true;
     if (quiet) lit?.remove();
     pick(d.on === true);

@@ -77,9 +77,11 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
       : [];
     const focus = w.focus;
     w.focus = null;
+    const puff = w.puff;
+    w.puff = null;
     // a box open, the page still takes presses (picking), quietly: a press
     // there closes the box (`comment-dismiss`) and acts on nothing
-    w.frame.contentWindow.postMessage({ fragment: KIND.comments, on: w.on, quiet: !!w.box, pins, ...(Number.isInteger(focus) ? { focus } : {}) }, origin);
+    w.frame.contentWindow.postMessage({ fragment: KIND.comments, on: w.on, quiet: !!w.box, pins, ...(Number.isInteger(focus) ? { focus } : {}), ...(Number.isInteger(puff) ? { puff } : {}) }, origin);
   }
 
   async function load(w) {
@@ -143,6 +145,33 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
     w.box?.remove();
     w.box = null;
     send(w);
+  }
+
+  // A deleted comment's box going up in smoke: it shrinks and blurs away
+  // under a few soft puffs (at once with reduced motion).
+  function vanish(w) {
+    const box = w.box;
+    w.box = null;
+    send(w);
+    if (!box || matchMedia("(prefers-reduced-motion: reduce)").matches) return box?.remove();
+    const host = box.parentElement;
+    const r = box.getBoundingClientRect();
+    const room = host.getBoundingClientRect();
+    const cloud = el("div", "comment-smoke");
+    Object.assign(cloud.style, { left: `${r.left - room.left + r.width / 2}px`, top: `${r.top - room.top + r.height / 2}px` });
+    for (let i = 0; i < 10; i++) {
+      const s = el("span");
+      const a = (i / 10) * Math.PI * 2 + Math.random() * 0.5;
+      const d = 40 + Math.random() * 50;
+      s.style.setProperty("--dx", `${Math.cos(a) * d}px`);
+      s.style.setProperty("--dy", `${Math.sin(a) * d * 0.6 - 18}px`);
+      s.style.setProperty("--s", String(2 + Math.random() * 1.6));
+      s.style.animationDelay = `${Math.random() * 80}ms`;
+      cloud.append(s);
+    }
+    box.classList.add("vanishing");
+    host.append(cloud);
+    setTimeout(() => { box.remove(); cloud.remove(); }, 750);
   }
 
   function boxFor(w, x, y, ...children) {
@@ -264,14 +293,11 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
       });
     }
     if (c.author === personId() || mayResolve(w.name)) {
-      const del = button("Delete", async () => {
-        if (!del.dataset.sure) {
-          del.dataset.sure = "1";
-          del.textContent = "Delete?";
-          setTimeout(() => { delete del.dataset.sure; del.textContent = "Delete"; }, 4000);
-          return;
-        }
-        if (await act(w, "DELETE", `/api/f/${seg(w.name)}/comments/${c.id}`, undefined, "The comment was not deleted")) closeBox(w);
+      // one press: gone, in a puff of smoke (the box here, its pin in the page)
+      button("Delete", async () => {
+        w.puff = c.id;
+        if (await act(w, "DELETE", `/api/f/${seg(w.name)}/comments/${c.id}`, undefined, "The comment was not deleted")) vanish(w);
+        else w.puff = null;
       }, "text away");
     }
     if (actions.children.length) parts.push(actions);
