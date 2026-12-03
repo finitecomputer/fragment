@@ -45,8 +45,9 @@ someone must be at the Mac. Have someone at the Mac for the first planned
 reboot too ([Step 14](install.md#step-14-a-reboot-on-purpose)), in case it
 stops at the unlock screen.
 
-**Recommended:** FileVault on, a UPS on each Mac, and `sudo fdesetup
-authrestart` for every planned reboot.
+**Recommended:** FileVault on, a UPS on each Mac, and for every planned
+reboot, Fragment and the VM stopped first, then `sudo fdesetup
+authrestart` ([operate.md](operate.md#after-a-mac-restarts)).
 
 ### Where models run
 

@@ -99,10 +99,32 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-box-
 The first agent turn after a restart takes about 2 minutes, while
 caches warm up. Later turns take a few seconds.
 
-**For a planned reboot:** take a backup
-(`sudo systemctl start fragment-box-backup`), then, with FileVault on, run
-`sudo fdesetup authrestart`. Afterwards, check that
+**For a planned reboot,** such as after a macOS update: when macOS shuts
+down, it ends the VM at once, without letting the box's Linux shut down.
+So stop Fragment and the VM first. Take a backup
+(`sudo systemctl start fragment-box-backup`), then, in the box:
+
+```sh
+sudo systemctl stop fragment-box
+```
+
+That stops Fragment and every agent's computer. Wait for it to return,
+then, on the Mac:
+
+```sh
+sudo launchctl bootout system/chat.finite.fragment-box-vm
+sudo fdesetup authrestart
+```
+
+`bootout` returns once the box's Linux has shut down. The VM starts
+again at boot by itself. With FileVault off, use `sudo shutdown -r now`
+in place of `fdesetup authrestart`. Afterwards, check that
 `https://chat.example.net/` answers `200` from a tailnet device.
+
+A restart without these steps, such as a power cut, a crash, or Restart
+in the Apple menu, ends the box as a power cut would. Each agent's
+computer then starts again from its last save, without what it did
+since.
 
 If it doesn't come back, see
 [troubleshoot.md](troubleshoot.md#after-a-reboot-the-site-never-comes-back).
