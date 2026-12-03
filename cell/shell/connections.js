@@ -337,11 +337,12 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     }
     return { allowed: theirs, ids: theirs.map((c) => c.id) };
   }
-  // Shared per-(agent, provider) save lock: `pendingSaves` survives redraws
-  // triggered by other actions while a PUT for `(fragment, provider)` is still
-  // in flight, and clears in `finally` before `reopenSettings` so retries on
-  // freshly rendered controls always work after a failure.
-  const pendingSaves = new Set();
+  // Shared per-(agent, provider) save lock: `pendingAccountSaves` tracks the
+  // Settings visit of an in-flight account/default PUT so redraws during the
+  // same visit keep chips and picker disabled, while opening Settings anew
+  // (a new visit) or retrying after failure (`finally` clears before reload)
+  // never leaves controls stuck disabled.
+  const pendingAccountSaves = new Map();
   let agentLocks = new WeakMap();
   function lockFor(a, provider) {
     const key = `${a.fragment}\0${provider}`;
@@ -352,20 +353,26 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     }
     let lock = byProvider.get(provider);
     if (!lock) {
+      const pendingNow = () => {
+        const v = pendingAccountSaves.get(key);
+        return v !== undefined && asks.current(v);
+      };
       lock = {
+        busy: false,
         controls: [],
-        add(node) {
+        add(node, accountControl = false) {
           this.controls.push(node);
-          if (pendingSaves.has(key)) node.disabled = true;
+          if (accountControl && pendingNow()) node.disabled = true;
         },
-        take() {
-          if (pendingSaves.has(key)) return false;
-          pendingSaves.add(key);
+        take(visit) {
+          if (this.busy || (visit !== undefined && pendingNow())) return false;
+          this.busy = true;
+          if (visit !== undefined) pendingAccountSaves.set(key, visit);
           for (const node of this.controls) node.disabled = true;
           return true;
         },
-        release() {
-          pendingSaves.delete(key);
+        release(visit) {
+          if (visit !== undefined && pendingAccountSaves.get(key) === visit) pendingAccountSaves.delete(key);
         },
       };
       byProvider.set(provider, lock);
@@ -394,10 +401,10 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     if (mine && !choices.some((c) => c.id === mine)) option(mine, "An account no longer connected (the default is used)");
     pick.value = mine ?? "";
     const lock = lockFor(a, p.provider);
-    lock.add(pick);
+    lock.add(pick, true);
     pick.onchange = async () => {
-      if (!lock.take()) return;
       const visit = asks.now("settings");
+      if (!lock.take(visit)) return;
       openSheet = { provider: p.provider, visit };
       // Preserve the agent's allowlist policy when changing only its default:
       // - If an explicit `accountSets` exists, only clear back to unrestricted
@@ -424,7 +431,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
       } catch (e) {
         refused = e;
       } finally {
-        lock.release();
+        lock.release(visit);
       }
       const failed = refused && asks.current(visit);
       if (failed) openSheet = null;
@@ -459,10 +466,11 @@ export function createConnections({ api, el, section, named, seg, computer, getA
       } else {
         chip.title = accountDisplay(p, c);
       }
-      lock.add(chip);
+      lock.add(chip, true);
       chip.onclick = async () => {
-        if (chip.disabled || !lock.take()) return;
+        if (chip.disabled) return;
         const visit = asks.now("settings");
+        if (!lock.take(visit)) return;
         openSheet = { provider: p.provider, visit };
         const nextIds = theirs.map((x) => x.id).filter((id) => (id === c.id ? !on : current.has(id)));
         const nextDefault = legacyPick && nextIds.includes(legacyPick) ? legacyPick : null;
@@ -474,7 +482,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
         } catch (e) {
           refused = e;
         } finally {
-          lock.release();
+          lock.release(visit);
         }
         const failed = refused && asks.current(visit);
         if (failed) openSheet = null;
@@ -792,8 +800,6 @@ export function createConnections({ api, el, section, named, seg, computer, getA
             computerIs(await api("PUT", `/api/computers/${seg(computer().computer)}/agents/${seg(a.fragment)}/connections`, { connections: list }));
           } catch (e) {
             refused = e;
-          } finally {
-            lock.release();
           }
           // a failure is said by the reload, in the visit it was pressed in,
           // while the agent may use it or not as before (a newer press may
