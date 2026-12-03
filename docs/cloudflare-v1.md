@@ -109,7 +109,7 @@ computers) returns once this product works.
     router, stays the cell's, and reaches the object only through its
     calls (computer/calls.rs). Its class keeps its containers: the
     JavaScript class entry.mjs exports is the one wrangler binds them
-    to. HOSTED_PLACEHOLDER
+    to.
 
 ### What a person sees
 
