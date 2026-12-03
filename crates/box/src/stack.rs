@@ -373,9 +373,10 @@ pub fn takes_egress_services(celld: &Path, settings: &[(String, String)]) -> Res
 }
 
 /// Runs the box until a stop is asked for (systemd's SIGINT to the unit's
-/// group, or SIGTERM). Its node or OpenBao ending by itself, whatever its
-/// status (a crash, or a node that fenced itself), is an error, so the
-/// unit running it starts it again.
+/// group, or SIGTERM), and then ends clean. Its node or OpenBao ending by
+/// itself, whatever its status (a crash, or a node that fenced itself),
+/// from the node's start on, is an error, so the unit running it starts it
+/// again.
 pub fn run(config: &Config, release: &Release) -> Result<()> {
     let state = State { root: config.state_dir.clone() };
     state.prepare(release)?;
@@ -394,21 +395,39 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     let project = state.node();
     devstack::signals::on_termination(move |signal| {
         println!("fragment-box: signal {signal}: stopped the node; removing the computers it left");
-        if let Err(e) = engine.remove(&project) {
-            println!("fragment-box: could not remove the node's computers: {e:#}");
-        }
+        // a stop asked for (an operator's SIGTERM), as the unit's SIGINT
+        // is: it ends clean, as `xtask dev` does, unless what the node left
+        // stays on the engine
+        let code = match engine.remove(&project) {
+            Ok(_) => 0,
+            Err(e) => {
+                println!("fragment-box: could not remove the node's computers: {e:#}");
+                1
+            }
+        };
+        std::process::exit(code);
     })?;
-    let Plan { mut fleet, door } = plan(config, release, &state)?;
-    let door = fragment_identity_door::Door::start(door).map_err(|e| anyhow::anyhow!("the identity door: {e}"))?;
-    let (mut bao, bao_took) = devstack::openbao::OpenBao::start(&release.bin("openbao"), devstack::openbao::Options { dir: state.openbao(), port: config.ports.openbao, audit: false })
-        .map_err(|e| anyhow::anyhow!("OpenBao: {e}"))?;
-    fleet.secrets = devstack::Secrets::OpenBao(bao.target());
-    write_project(release, &state.node())?;
-    fleet.configure(None, &state.node())?;
-    let _renewer = devstack::openbao::Renewer::start(bao.target(), devstack::openbao::RENEW_EVERY);
-    let opts = devstack::NodeOptions { project: state.node(), listener: devstack::hold_port(config.ports.platform)?, log_dir: state.logs(), own_group: false };
-    println!("fragment-box {}: starting its node (a first start pulls the agents' image, a few GB)", release.manifest.version);
-    let (node, took) = devstack::celld::start_within(&tools, &opts, READY_WITHIN)?;
+    let Plan { fleet, door } = plan(config, release, &state)?;
+    // the start, judged once: a stop asked for during it (systemd's SIGINT,
+    // or a SIGTERM, whose own thread ends the process) is no failure,
+    // whatever it cut short; anything else that ended it is
+    let Started { node, took, mut bao, bao_took, door: _door, renewer: _renewer } = match start(config, release, &state, &tools, fleet, door, &interrupt) {
+        Ok(started) => started,
+        Err(e) => {
+            devstack::signals::wait_if_terminating();
+            let removed = tools.engine.remove(&state.node());
+            match &removed {
+                Ok(removed) => println!("fragment-box: stopped before its node was ready; removed {removed} computers left on the engine"),
+                Err(r) => println!("fragment-box: could not remove the node's computers: {r:#}"),
+            }
+            if interrupt.settle()? {
+                removed?;
+                println!("fragment-box: stopped during its start, as asked");
+                return Ok(());
+            }
+            return Err(e);
+        }
+    };
     println!("fragment-box {}: ready in {took:.1?} at {} (its front door: {})", release.manifest.version, config.platform_url, node.base);
     println!("  release:   {} ({}, schema {}, {})", release.dir.display(), release.manifest.commit, release.manifest.schema, release.manifest.celld);
     println!("  sign-in:   the identity door at {} (127.0.0.1:{}), signing people in at {}", config.door_url, config.ports.door, config.provider.issuer);
@@ -419,7 +438,6 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     println!("  code:      {} (org {})", config.codestore.url, config.codestore.org);
     println!("  state:     {}", state.root.display());
     println!("  node log:  {}", node.log.display());
-    let _door = door;
     // until a stop is asked for, or the node or OpenBao ends by itself,
     // which fails the run, whatever its status (devstack's watch.rs)
     let end = devstack::watch::until_end(node, Some(&mut bao), interrupt)?;
@@ -427,6 +445,58 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     println!("fragment-box: {}; removed {removed} computers it left", end.line());
     drop(bao);
     end.result()
+}
+
+/// What a started box runs: its node, ready, and beside it OpenBao, the
+/// door and the renewal of the node's token.
+struct Started {
+    node: devstack::Node,
+    took: Duration,
+    bao: devstack::openbao::OpenBao,
+    bao_took: Duration,
+    door: fragment_identity_door::Door,
+    renewer: devstack::openbao::Renewer,
+}
+
+/// Starts the door, OpenBao and the node, until the node is ready. A stop
+/// asked for before OpenBao or the node begins, which could not reach it,
+/// ends the start before it does; one after reaches it, and ends the start
+/// as it exits. OpenBao is watched from the node's start on: its end before
+/// the node is ready fails the start at once, not at the start's bound (a
+/// day).
+fn start(config: &Config, release: &Release, state: &State, tools: &devstack::celld::CelldTools, mut fleet: devstack::Fleet, door: fragment_identity_door::Config, interrupt: &devstack::signals::Interrupt) -> Result<Started> {
+    let not_asked = || -> Result<()> {
+        anyhow::ensure!(!interrupt.heard(), "a stop was asked for");
+        Ok(())
+    };
+    let door = fragment_identity_door::Door::start(door).map_err(|e| anyhow::anyhow!("the identity door: {e}"))?;
+    not_asked()?;
+    let (mut bao, bao_took) = devstack::openbao::OpenBao::start(&release.bin("openbao"), devstack::openbao::Options { dir: state.openbao(), port: config.ports.openbao, audit: false })
+        .map_err(|e| anyhow::anyhow!("OpenBao: {e}"))?;
+    fleet.secrets = devstack::Secrets::OpenBao(bao.target());
+    write_project(release, &state.node())?;
+    fleet.configure(None, &state.node())?;
+    let renewer = devstack::openbao::Renewer::start(bao.target(), devstack::openbao::RENEW_EVERY);
+    let opts = devstack::NodeOptions { project: state.node(), listener: devstack::hold_port(config.ports.platform)?, log_dir: state.logs(), own_group: false };
+    not_asked()?;
+    println!("fragment-box {}: starting its node (a first start pulls the agents' image, a few GB)", release.manifest.version);
+    let mut bao_exit = None;
+    let started = devstack::celld::start_within(tools, &opts, READY_WITHIN, &mut || match bao.exited() {
+        Ok(None) => Ok(()),
+        Ok(Some(status)) => {
+            bao_exit = Some(status);
+            anyhow::bail!("OpenBao exited ({status}) before the node was ready")
+        }
+        Err(e) => Err(anyhow::anyhow!("OpenBao: {e}")),
+    });
+    match started {
+        Ok((node, took)) => Ok(Started { node, took, bao, bao_took, door, renewer }),
+        Err(e) => {
+            let Some(status) = bao_exit else { return Err(e) };
+            let log = bao.layout().log();
+            anyhow::bail!("OpenBao exited by itself ({status}) before the node was ready, so the node was stopped: the run fails, so its supervisor starts it again. The end of its log, {}:\n{}", log.display(), devstack::watch::tail(&log));
+        }
+    }
 }
 
 /// What `fragment-box check` says of a config and a release, having read

@@ -55,9 +55,6 @@ impl Default for Ports {
     }
 }
 
-/// An org's name at most, as a code store's token names it.
-pub const ORG_BYTES_MAX: usize = 64;
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Raw {
@@ -262,8 +259,9 @@ impl Config {
         let s = raw.codestore;
         origin("codestore.url", &s.url).map(drop).or_else(|_| local_origin(&s.url)).context("codestore.url")?;
         anyhow::ensure!(
-            !s.org.is_empty() && s.org.len() <= ORG_BYTES_MAX && s.org.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
-            "codestore.org: 1 to {ORG_BYTES_MAX} letters, digits, - and _, not {:?}",
+            fragment_devstack::codestore::valid_org(&s.org),
+            "codestore.org: 1 to {} letters, digits, - and _, not {:?}",
+            fragment_devstack::codestore::ORG_BYTES_MAX,
             s.org
         );
         anyhow::ensure!(s.key_file.is_absolute(), "codestore.key_file: an absolute path, not {}", s.key_file.display());

@@ -255,6 +255,7 @@ them.
 | OpenBao's state and seal key | Fragment | `/var/lib/fragment-box/openbao/` | **Yes** |
 | The operator key | Fragment | `/var/lib/fragment-box/secrets/operator-key` | **Yes** |
 | The door's secrets | Fragment | `/var/lib/fragment-box/secrets/` (`door-secret`, `door-client-secret`) | |
+| The code-store key, which Fragment signs its calls to macrofiche with | [Step 6](install.md#step-6-fragment) | `~/fragment-box/secrets/codestore-key.pem` | |
 | tsidp's secret for the door | [Step 9](install.md#step-9-sign-in-tsidp-and-the-door) | `~/fragment-box/secrets/tsidp-client-secret` | |
 | The backups' passphrase | You, at [Step 13](install.md#step-13-the-first-backup-and-a-restore) | `/etc/fragment-box/backup/password` | **Yes.** Without it, no backup can be opened |
 | The off-site bucket's access key | You, at the storage service | `/etc/fragment-box/backup/env` | **Yes,** or make a new key there when you restore |

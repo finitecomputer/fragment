@@ -36,7 +36,7 @@ in the cell: a self-host change to master does not touch `cell/`,
 | 3 | Models from a file | dev's `FRAGMENT_MODELS_FILE` |
 | 4 | Sign-in: the identity door, an OpenID Connect relying party behind WorkOS's endpoints | dev on celld and the e2e's `door` section, against the OpenID Connect fake (below) |
 | 9 | LAN mode | not yet |
-| 5 | Files: macrofiche, the code-store contract | not yet: the code.storage fake |
+| 5 | Files: macrofiche, the code-store contract | dev (`--codestore macrofiche` or `external`) and the e2e (`FRAGMENT_E2E_CODESTORE=macrofiche`), on wrangler and on celld (below) |
 | 6 | Blobs | nothing to port: celld's R2, over `celld dev`'s disk |
 | 7 | Preview cards: a renderer | not yet: a card's shot fails (celld's `BROWSER` rejects) |
 | 10 | Money: own hardware in points | not yet |
@@ -527,6 +527,56 @@ fetch.
   LocalAPI WhoIs of the connection's own address and port, the door
   reached directly over the tailnet and never through a proxy.
 
+## 5. Files: macrofiche
+
+A fragment's files are git, which the cell reaches through code.storage's
+REST API (`cell/src/cs.rs`, `cli/src/sync.rs`), named by
+`CODESTORAGE_API_URL` and `CODESTORAGE_ORG`, its tokens signed by the
+org's key. A self-hosted box keeps them on the box in macrofiche
+(github.com/finitecomputer/macrofiche): a git store that answers the same
+routes as the service does, on git itself (a pinned 2.55.0) run as
+jailed processes, its repositories bare git on the box's disk. The cell
+is unchanged: it calls whatever `CODESTORAGE_API_URL` names.
+
+- **Dev:** `cargo xtask dev --codestore macrofiche` (with `MACROFICHE_BIN`)
+  starts it on :8792, the fake's port, its state under
+  `target/devstack/macrofiche` (`--clean` clears it), given the org key's
+  public half alone, and stops it with the stack. `--codestore external`
+  uses a store already running, named as the cell names one
+  (`CODESTORAGE_API_URL`, `CODESTORAGE_ORG`, the key's file
+  `CODESTORAGE_PRIVATE_KEY_FILE`): a box's own macrofiche, run as a
+  service of its own so that a stack's restart is not the store's. A cell
+  remembers each fragment's repo, so a dev stack switched between stores
+  takes `--clean`, which clears the cell's state and OpenBao's too: a
+  throwaway dev stack's, never a box's. `--clean` clears the fake's and
+  dev's own macrofiche's repos, never an external store's.
+- **The e2e:** `FRAGMENT_E2E_CODESTORE=macrofiche` starts it on the run's
+  scratch. The lanes read it through its API; a check that pulls one of
+  the fake's levers (an outage, a held or failed call, latency, request
+  counts, a branch deleted, a refused repo delete) is a skip that says
+  which, and the rest of its lane runs without the lever. The `codestore`
+  section probes macrofiche against the contract (refusals, the
+  compare-and-swap, a file's identity headers, listings and last commits,
+  branch, merge and restore conflicts, history's order, the auth floor);
+  on the fake it is a skip, the fake being the contract's reference.
+- **Computers** reach it as they reach the fake: a store at a loopback
+  address is reached through the cell's egress at
+  `codestorage.fragment.internal` (`fragment_core::codestorage::guest_api`),
+  over REST with the storage token the guest was minted. No guest speaks
+  git's own protocol, so nothing else is opened to them.
+- **Where the service and the fake differ** (macrofiche's
+  docs/contract.md, section 10), macrofiche follows the service: a repo's
+  url form is its name, not a UUID; a token that does not verify is 403,
+  not 401. The lanes check each store's own answer.
+- **One process per state directory:** macrofiche holds a lock on it, so
+  a second one started on the same directory is refused.
+- **Backups:** a filesystem snapshot of the whole state directory, or a
+  copy taken while macrofiche is stopped. A copy taken file by file while
+  it serves can catch a pack being written. Each repository's identity
+  (`repo.json`: its id and the url form the cell holds it by) is in the
+  state directory, so a `git clone --mirror` is a second copy of a
+  history, not a backup the box can be restored from.
+
 ## 12. Secrets: the store's bindings, read from the node's backend
 
 The cell reads each deployment secret as `await env.<BINDING>.get()`
@@ -715,7 +765,7 @@ app's own trust and tailnet).
 | Feature | Finite's today | What the org brings |
 |---|---|---|
 | Sign-in | Finite's WorkOS AuthKit | the identity door (seam 4) in front of an OpenID Connect provider: tsidp on a tailnet, the org's own IdP on an intranet; the door's client registered there, the logins' domains vouched for where the provider sends no `email_verified` |
-| Fragment files (git) | Finite's code.storage org | its own code.storage org and PEM key (`codestorage.*`); its files then live at that vendor, off the box, so macrofiche (seam 5) matters |
+| Fragment files (git) | Finite's code.storage org | macrofiche on the box (seam 5): its config holds the org key's public half, the cell its private key (`codestorage.*`); or the org's own code.storage org, its files then at that vendor, off the box |
 | Text models | OpenRouter on Finite's key, or Finite Private | an OpenAI-compatible endpoint and key for every slot (`cheap`, `medium`, `fallback`, `vision`, Deep), each priced; a slot left out falls back to Workers AI, which celld lacks. A deployment's `base_url` is https on a host name, no port; dev's models file takes this machine's `http://127.0.0.1:<port>` (seam 3) |
 | Semantic search (embeddings) | Workers AI bge-m3 | an OpenAI-compatible `/embeddings` endpoint, such as TEI (`models.embeddings`) |
 | Agents' paid tools (X, Firecrawl, fal, Browser Use, Perplexity, Places, xAI, ElevenLabs) | Finite's operator keys | its own key per row, or the row dropped |
@@ -768,7 +818,9 @@ browser, so the tailnet is enough.
    safe (a TPM, an HSM or a KMS once built); the host secret, 32 or more
    random bytes, among the platform's root secrets there (seam 12).
 5. Sign-in: the identity door and its provider (seam 4): tsidp's or the IdP's client for the door, the door's config and secrets, the platform bound to the door (`WORKOS_API_URL`, `WORKOS_CLIENT`, `WORKOS_KEY`).
-6. code.storage: its own org and key (or macrofiche, once ported).
+6. Files: macrofiche on the box (seam 5), the cell's `CODESTORAGE_API_URL`
+   pointed at it, its config holding the org key's public half; its
+   state directory on the box's own disk, snapshotted for backups.
 7. Models: endpoints for every slot, and embeddings.
 8. Plans and operators: `fragment operator key`; `operators`;
    `default_plan`.
@@ -800,6 +852,11 @@ FRAGMENT_E2E_RUNTIME=celld CELLD_BIN=… cargo xtask e2e --only auth,create,…
 # with computers on the box's krun engine (seam 2)
 CELLD_CONTAINER_ENGINE=krun:/var/lib/sandcastle/engine.sock \
   FRAGMENT_E2E_RUNTIME=celld CELLD_BIN=… cargo xtask e2e --only computers,…
+# git in macrofiche (seam 5): started by dev, or the box's own service
+MACROFICHE_BIN=…/macrofiche cargo xtask dev --runtime celld --codestore macrofiche
+CODESTORAGE_API_URL=http://127.0.0.1:8792 CODESTORAGE_ORG=fragment-box \
+  CODESTORAGE_PRIVATE_KEY_FILE=… cargo xtask dev --runtime celld --codestore external
+MACROFICHE_BIN=… FRAGMENT_E2E_CODESTORE=macrofiche cargo xtask e2e --only codestore,create,…
 # a box's release, then the box (self-host/install.md)
 cargo xtask box pack --celld …/celld --computer-image <registry>/fragment-hermes@sha256:…
 <prefix>/releases/<version>/bin/fragment-box activate
@@ -811,7 +868,7 @@ cargo xtask box pack --celld …/celld --computer-image <registry>/fragment-herm
 - Computers (seam 2): a real agent proven on the krun engine; the
   platform's own hosts from a dev stack's computers (`.localhost`).
 - Sign-in: a real tsidp run; LAN mode (seam 9).
-- Own hardware in points (10), cards (7), macrofiche (5).
+- Own hardware in points (10), cards (7).
 - `celld deploy`: no xtask path; a box runs `celld dev` from a release.
 - A release published by CI on a tag, its celld built at a pinned commit
   of the fork for each architecture; until then a release is packed by

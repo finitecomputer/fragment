@@ -1714,6 +1714,15 @@ pub struct UploadLimits {
     pub upload_max_bytes: u64,
     /// `limits::FILES_PER_MESSAGE`.
     pub files_per_message: u32,
+    /// One part's bytes for `fragment home files --store`, the same for
+    /// every caller (person and agent alike) so a run resumed by someone
+    /// else writes the same part paths (FIN-758): the deployment's person
+    /// upload limit, capped at `limits::UPLOAD_MAX_BYTES_DEFAULT`.
+    /// Add-only: absent from an older platform, where `--store` refuses
+    /// before writing rather than risking mismatched part paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub store_part_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3150,9 +3159,12 @@ mod tests {
         let listed = FragmentList { fragments: vec![ListedFragment { name: "notes-k3x9".into(), role: Role::Owner, kind: FragmentKind::App, title: None, picture: None, agent_role: None, agents: vec![], preview: None, preview_at: None, unread: 0, sharing: None, archived: false, dock: true, pinned: false, microphone: false, chat_release: false, only_you: false, owned: false, listed: vec![] }], limits: None };
         assert_eq!(value(&listed), serde_json::json!({ "fragments": [{ "name": "notes-k3x9", "role": "owner", "kind": "app" }] }));
         // the limits a person's client checks its files against, when the platform names them
-        let limited = FragmentList { fragments: vec![], limits: Some(UploadLimits { upload_max_bytes: limits::UPLOAD_MAX_BYTES_DEFAULT, files_per_message: limits::FILES_PER_MESSAGE }) };
+        let limited = FragmentList { fragments: vec![], limits: Some(UploadLimits { upload_max_bytes: limits::UPLOAD_MAX_BYTES_DEFAULT, files_per_message: limits::FILES_PER_MESSAGE, store_part_bytes: None }) };
         assert_eq!(value(&limited), serde_json::json!({ "fragments": [], "limits": { "uploadMaxBytes": limits::UPLOAD_MAX_BYTES_DEFAULT, "filesPerMessage": 8 } }));
         assert_eq!(serde_json::from_value::<FragmentList>(value(&limited)).unwrap(), limited);
+        let with_store_parts = FragmentList { fragments: vec![], limits: Some(UploadLimits { upload_max_bytes: limits::BLOB_MAX_BYTES, files_per_message: limits::FILES_PER_MESSAGE, store_part_bytes: Some(limits::UPLOAD_MAX_BYTES_DEFAULT) }) };
+        assert_eq!(value(&with_store_parts), serde_json::json!({ "fragments": [], "limits": { "uploadMaxBytes": limits::BLOB_MAX_BYTES, "filesPerMessage": 8, "storePartBytes": limits::UPLOAD_MAX_BYTES_DEFAULT } }));
+        assert_eq!(serde_json::from_value::<FragmentList>(value(&with_store_parts)).unwrap(), with_store_parts);
         let sharing = Sharing { visibility: Visibility::Link, members: 3, guests: 1, invites: Some(2), reach: false };
         let listed = FragmentList {
             fragments: vec![ListedFragment { name: "todo-k3x9".into(), role: Role::Owner, kind: FragmentKind::Chat, title: Some("Todo".into()), picture: None, agent_role: None, agents: vec!["npub1juniper".into()], preview: Some("hi".into()), preview_at: Some(1_760_000_000_000), unread: 3, sharing: Some(sharing), archived: true, dock: true, pinned: false, microphone: false, chat_release: false, only_you: false, owned: false, listed: vec![ListedRecord { channel: "work".into(), principal: "npub1juniper".into(), kind: "turn.asked".into(), fields: [("asks".to_string(), "npub1me".to_string())].into(), at: 1_760_000_000_001 }] }],
