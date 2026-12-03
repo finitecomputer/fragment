@@ -1,4 +1,5 @@
-//! The images, built and run in Docker (linux/amd64) against the fake
+//! The images, built and run in Docker (linux/amd64, or the platform
+//! `FRAGMENT_DOCKER_PLATFORM` names: `support::platform`) against the fake
 //! fragment API and a scripted model on this host, reached from the
 //! container as `api.fragment.internal` and `model.fragment.internal`
 //! (`--add-host …:host-gateway`), as the Computer DO's intercepts would be.
@@ -61,7 +62,7 @@ fn build(context: &std::path::Path, dockerfile: &str, tag: &str) -> Duration {
         let t = Instant::now();
         let iid = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{}.iid", tag.replace([':', '/'], "-")));
         let _ = std::fs::remove_file(&iid);
-        let status = Command::new(docker()).args(["build", "--load", "--platform", "linux/amd64", "-f", dockerfile, "-t", tag, "--iidfile"]).arg(&iid).arg(".").current_dir(context).status().expect("docker runs");
+        let status = Command::new(docker()).args(["build", "--load", "--platform", support::platform(), "-f", dockerfile, "-t", tag, "--iidfile"]).arg(&iid).arg(".").current_dir(context).status().expect("docker runs");
         assert!(status.success(), "docker build {dockerfile}");
         let built = std::fs::read_to_string(&iid).unwrap_or_default();
         let named = Command::new(docker()).args(["image", "inspect", tag, "--format", "{{.Id}}"]).output().expect("docker runs");
@@ -119,7 +120,7 @@ impl Container {
 
     /// As `run_on`, with more of `docker run`'s own arguments (`--network`).
     fn run_with(runtime: Runtime, tag: &str, api: u16, model: u16, extra: &[(&str, &str)], docker_args: &[&str]) -> Container {
-        let mut args: Vec<String> = ["run", "-d", "--platform", "linux/amd64", "--add-host", "api.fragment.internal:host-gateway", "--add-host", "model.fragment.internal:host-gateway"].iter().map(|s| s.to_string()).collect();
+        let mut args: Vec<String> = ["run", "-d", "--platform", support::platform(), "--add-host", "api.fragment.internal:host-gateway", "--add-host", "model.fragment.internal:host-gateway"].iter().map(|s| s.to_string()).collect();
         args.extend(docker_args.iter().map(|s| s.to_string()));
         if runtime == Runtime::Hosted {
             // the marker goes before the image's own entrypoint runs, as PID 1
@@ -187,7 +188,7 @@ impl Container {
     /// A container of `tag` that runs nothing but a sleep: a disk to restore
     /// into and check, as a fresh start's is before its gate opens.
     fn idle(tag: &str) -> Container {
-        let out = Command::new(docker()).args(["run", "-d", "--platform", "linux/amd64", "--entrypoint", "/bin/sleep", tag, "infinity"]).output().expect("docker runs");
+        let out = Command::new(docker()).args(["run", "-d", "--platform", support::platform(), "--entrypoint", "/bin/sleep", tag, "infinity"]).output().expect("docker runs");
         assert!(out.status.success(), "docker run {tag}: {}", String::from_utf8_lossy(&out.stderr));
         Container { id: String::from_utf8_lossy(&out.stdout).trim().to_string() }
     }
@@ -286,7 +287,7 @@ fn the_hermes_image_fits_its_disk_budget() {
     let tag = hermes_tag();
     build(&repo_dir(), "images/hermes/Dockerfile", &tag);
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let measured = Command::new(cargo).args(["xtask", "image", "disk", &tag]).current_dir(repo_dir()).output().expect("cargo xtask runs");
+    let measured = Command::new(cargo).args(["xtask", "image", "disk", &tag, "--platform", support::platform()]).current_dir(repo_dir()).output().expect("cargo xtask runs");
     let said = format!("{}{}", String::from_utf8_lossy(&measured.stdout), String::from_utf8_lossy(&measured.stderr));
     eprintln!("hermes: {}", said.lines().filter(|l| l.starts_with("image disk:") || l.starts_with("Error") || l.contains("budget")).collect::<Vec<_>>().join("\n"));
     assert!(measured.status.success(), "the Hermes image is held to its disk budget: {said}");

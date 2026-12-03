@@ -96,10 +96,11 @@
 //!                    write each one's input key and digest for CI's preview
 //!                    deploy. --dry-run prints its plan without credentials
 //!                    or calls
-//!   image disk <reference>
+//!   image disk <reference> [--platform linux/amd64|linux/arm64]
 //!                    an image's share of a fresh computer's disk, refused past
 //!                    IMAGE_DISK_MAX (xtask/src/image/disk.rs; images/'s
-//!                    Docker lane runs it on the Hermes image)
+//!                    Docker lane runs it on the Hermes image, for each
+//!                    platform it builds). Cloudflare's linux/amd64 unless named
 //!   cli-release plan | record <tag>
 //!                    CI's CLI input lookup/version plan, or record and
 //!                    verify inputs after publishing all four tarballs
