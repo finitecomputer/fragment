@@ -266,9 +266,10 @@ RUN DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no
 # Office skill's recalculation helper: Codex on #1679) work as written. A
 # local .deb, a removal, `update` itself or a call by anyone but root goes
 # straight through (Codex's second round: the lanes' offline install of a
-# .deb must not reach the network). One script, named for its tool. sudo's
-# PATH (Debian's secure_path) and root's find /usr/local/bin first. After
-# the image's own installs, which run Debian's.
+# .deb must not reach the network). Why a wrapper: Hermes' upstream skills
+# install without `update`, and we don't edit upstream skills. One script,
+# named for its tool. sudo's PATH (Debian's secure_path) and root's find
+# /usr/local/bin first. After the image's own installs, which run Debian's.
 RUN <<'EOF'
 set -eu
 cat > /usr/local/bin/apt-get <<'WRAPPER'
