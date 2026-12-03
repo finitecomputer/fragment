@@ -18,10 +18,10 @@ pub const WONT_WAKE_RETRY_MS: i64 = 30 * 60_000;
 /// "Alarm handler invocations have a maximum wall time of 15 minutes"),
 /// and a save's steps run inside the alarm whose events asked for them
 /// (the cell's `drive_events`): an idle sleep's hold, save and stop, an
-/// awake save's hold, save and unhold, all in one. Every step of a
-/// computer's is bounded to fit it (cell/src/computer.rs), so it is the
-/// longest any handler of the cell's runs; a self-hosted box gives its
-/// runtime's handlers more (crates/box).
+/// awake save's hold, save and unhold, all in one. Each of a computer's
+/// drives is bounded to fit it (cell/src/computer.rs); a request may run
+/// several, one start after another (`STARTS_OWED_MAX`), and a self-hosted
+/// box's runtime gives each handler room for them (crates/box).
 pub const ALARM_WALL_MS: i64 = 15 * 60_000;
 /// A start that has not reported ready by then has failed: a new image's
 /// first pull at a location takes 24–40 s (spike S3b), and a start from a

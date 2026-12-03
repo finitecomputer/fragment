@@ -35,6 +35,8 @@ use anyhow::{Context, Result};
 use fragment_devstack as devstack;
 use serde_json::json;
 
+use fragment_core::computer::{ALARM_WALL_MS, SAVE_DEADLINE_MS, STARTS_OWED_MAX, START_DEADLINE_MS};
+
 use crate::config::{read_secret, Config};
 use crate::release::Release;
 
@@ -315,18 +317,23 @@ pub fn celld_settings(config: &Config) -> Result<Vec<(String, String)>> {
 /// cuts the handler. Its default is 300.
 pub const HANDLER_BUDGET_VAR: &str = "CELLD_HANDLER_BUDGET_S";
 /// What the box gives each handler: a minute past the longest any of the
-/// cell's runs, one Durable Object alarm's wall
-/// (`fragment_core::computer::ALARM_WALL_MS`, Cloudflare's 15 minutes).
-/// A computer's start from a save (`START_DEADLINE_MS`) and a sleep's
-/// hold, save and stop are each bounded to fit it, and celld's 300 s cut
-/// them mid-way. The minute over it leaves the cell to end its own
-/// drives, as on Cloudflare, before celld would. celld's queue leases
-/// grow with it (its `lease_duration_ms`): a crashed consumer's message
-/// comes back after this, not 300 s.
-pub const HANDLER_BUDGET_S: u64 = (fragment_core::computer::ALARM_WALL_MS as u64 + 60_000) / 1_000;
-const _: () = assert!(HANDLER_BUDGET_S * 1_000 > fragment_core::computer::ALARM_WALL_MS as u64, "a handler outlasts an alarm's wall");
-const _: () = assert!(HANDLER_BUDGET_S * 1_000 > fragment_core::computer::START_DEADLINE_MS as u64, "a handler outlasts a start's deadline");
-const _: () = assert!(HANDLER_BUDGET_S * 1_000 > fragment_core::computer::SAVE_DEADLINE_MS as u64, "a handler outlasts a save's deadline");
+/// cell's runs, which celld's 300 s cut mid-way.
+/// - Each of a computer's drives fits one Durable Object alarm's wall
+///   (`ALARM_WALL_MS`, Cloudflare's 15 minutes): a start from a save
+///   (`START_DEADLINE_MS`), or a sleep's hold, save and stop.
+/// - An alarm runs one drive. A request runs its own, then each start
+///   its events leave due, one after another as each falls back to an
+///   older save (`STARTS_OWED_MAX` at most: the cell's `drive_answering`),
+///   since on Cloudflare nothing ends a request that waits.
+///
+/// Cut short, such a start fails at its deadline though its restore
+/// worked. The minute leaves the cell to end its own drives first, as on
+/// Cloudflare. celld's queue leases grow with it (its
+/// `lease_duration_ms`), and a lease ends only when it expires: a message
+/// in flight as celld stops comes back after this.
+pub const HANDLER_BUDGET_S: u64 = ((1 + STARTS_OWED_MAX as u64) * ALARM_WALL_MS as u64 + 60_000) / 1_000;
+const _: () = assert!(START_DEADLINE_MS <= ALARM_WALL_MS && SAVE_DEADLINE_MS <= ALARM_WALL_MS, "a start, and a save, fit one alarm's wall");
+const _: () = assert!(HANDLER_BUDGET_S * 1_000 > (1 + STARTS_OWED_MAX as u64) * ALARM_WALL_MS as u64, "a request's drives fit one handler");
 
 /// celld's setting for public-only egress, and the one naming the local
 /// services beside it.
@@ -459,7 +466,7 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     println!("  computers: on the engine at {}, image {}", config.engine.display(), computer_image(release, config)?["image"].as_str().unwrap_or_default());
     println!("  secrets:   OpenBao at 127.0.0.1:{} (ready in {bao_took:.1?})", config.ports.openbao);
     println!("  egress:    public addresses only, and the box's own {}", tools.settings.iter().find(|(k, _)| k == SERVICES_VAR).map_or("", |(_, v)| v.as_str()));
-    println!("  handlers:  up to {HANDLER_BUDGET_S} s each (one alarm's wall, and a minute)");
+    println!("  handlers:  up to {HANDLER_BUDGET_S} s each (a request's starts, each one alarm's wall, and a minute)");
     println!("  code:      {} (org {})", config.codestore.url, config.codestore.org);
     println!("  state:     {}", state.root.display());
     println!("  node log:  {}", node.log.display());
@@ -667,18 +674,19 @@ mod tests {
     }
 
     /// Goal: the node's celld gives each handler more than the longest any
-    /// of the cell's runs, one alarm's wall (a start from a save, a
-    /// sleep's save), not its default 300 s, which cut them mid-way.
+    /// of the cell's runs: a request that wakes a computer, its start and
+    /// each fallback past a save that would not restore, every one up to
+    /// an alarm's wall; not celld's default 300 s, which cut even one.
     /// Valid: the budget is among what the node starts with, its egress
     /// beside it.
     #[test]
-    fn the_node_gives_handlers_an_alarms_wall() {
+    fn the_node_gives_handlers_a_requests_starts() {
         let root = scratch();
         let config = config(&root);
         let settings = celld_settings(&config).unwrap();
         let budget: u64 = settings.iter().find(|(k, _)| k == HANDLER_BUDGET_VAR).map(|(_, v)| v.parse().unwrap()).expect("the budget is set");
-        assert_eq!(budget, 960);
-        assert!(budget * 1_000 > fragment_core::computer::ALARM_WALL_MS as u64 && budget > 300);
+        assert_eq!(budget, 5_460, "six drives of 15 minutes, and a minute");
+        assert!(budget * 1_000 > (1 + STARTS_OWED_MAX as u64) * ALARM_WALL_MS as u64 && budget > 300);
         assert_eq!(settings[..2], egress_settings(&config).unwrap()[..], "the egress beside it");
         fs::remove_dir_all(&root).unwrap();
     }

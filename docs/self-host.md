@@ -445,11 +445,14 @@ Rolling back).
   setting is refused by `box pack` and by `fragment-box`, never run open.
 - **Handlers:** celld cuts a JavaScript handler at 300 s by default,
   which would cut a computer's save or a start from a save mid-way. The
-  box gives each 960 s (`CELLD_HANDLER_BUDGET_S`): a minute past one
-  Durable Object alarm's wall (`fragment_core::computer::ALARM_WALL_MS`,
-  Cloudflare's 15 minutes), the longest any of the cell's handlers runs.
-  Queue leases grow with it, so a crashed consumer's message comes back
-  after about 16 minutes.
+  box gives each 5,460 s (`CELLD_HANDLER_BUDGET_S`, crates/box
+  `HANDLER_BUDGET_S`): the longest any of the cell's handlers runs, a
+  request that wakes a computer, its start and each fallback past a save
+  that would not restore (`STARTS_OWED_MAX`), each within one Durable
+  Object alarm's wall (`fragment_core::computer::ALARM_WALL_MS`,
+  Cloudflare's 15 minutes), and a minute. celld's queue leases grow with
+  it, and end only when they expire: a message in flight as celld stops
+  comes back up to 91 minutes later.
 
 ## Running it
 
