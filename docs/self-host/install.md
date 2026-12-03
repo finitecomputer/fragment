@@ -985,9 +985,10 @@ to stop, in the middle of that shutdown. Linux still has at most 30
 seconds, so stop Fragment in the box before you stop the VM
 ([operate.md](operate.md#start-stop-and-restart)).
 
-The VM is already running from Step 2. Stop it, then install the
-LaunchDaemon and let it start the VM. This works in Terminal or over
-SSH:
+The VM is already running from Step 2. Once the log says `ready`, stop
+Fragment in the box (`sudo systemctl stop fragment-box`). Then, on the
+Mac, stop the VM, install the LaunchDaemon and let it start the VM.
+Fragment starts again with it. This works in Terminal or over SSH:
 
 ```sh
 limactl stop box
@@ -1371,9 +1372,15 @@ it stops at the unlock screen. Time it.
 
 **Check:** with nobody at the Mac and nobody logged in to it,
 `https://chat.example.net/` answers `200` again, and the person from
-Step 12 is still signed in. In the box, `journalctl -b -1 -u
-fragment-box | grep Stopped` prints `Stopped fragment-box.service`:
-Fragment stopped before the reboot. If it
+Step 12 is still signed in. In the box, this prints `Stopped
+fragment-box.service - Fragment.`, Fragment's last start or stop before
+the reboot:
+
+```sh
+journalctl -b -1 -u fragment-box -o cat | grep -E '^(Started|Stopped) ' | tail -n 1
+```
+
+If it
 doesn't come back, see
 [troubleshoot.md](troubleshoot.md#after-a-reboot-the-site-never-comes-back).
 

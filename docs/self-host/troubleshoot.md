@@ -98,8 +98,9 @@ Find the first of these that matches:
   must unlock it at the Mac on older macOS, when the Mac's network port
   needs 802.1X sign-in, or when both Macs are locked (after a power cut,
   say) and nothing else on your office network can reach them. For
-  planned reboots, use `sudo fdesetup authrestart`, which unlocks
-  FileVault once by itself.
+  planned reboots, follow
+  [operate.md](operate.md#after-a-mac-restarts): it ends with `sudo
+  fdesetup authrestart`, which unlocks FileVault once by itself.
 - **The Mac stayed off after a power cut.** Set `sudo pmset -a
   autorestart 1`.
 - **The Mac isn't on the tailnet** (`tailscale status` fails, or the

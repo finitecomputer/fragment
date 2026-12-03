@@ -112,13 +112,13 @@ That stops Fragment and every agent's computer. Wait for it to return,
 then, on the Mac:
 
 ```sh
-sudo launchctl bootout system/chat.finite.fragment-box-vm
-sudo fdesetup authrestart
+sudo launchctl bootout system/chat.finite.fragment-box-vm && sudo fdesetup authrestart
 ```
 
-`bootout` returns once the box's Linux has shut down. The VM starts
-again at boot by itself. With FileVault off, use `sudo shutdown -r now`
-in place of `fdesetup authrestart`. Afterwards, check that
+`bootout` returns once the box's Linux has shut down, and the Mac
+restarts only if it worked. The VM starts again at boot by itself. With
+FileVault off, use `sudo shutdown -r now` in place of `fdesetup
+authrestart`. Afterwards, check that
 `https://chat.example.net/` answers `200` from a tailnet device.
 
 A restart without these steps, such as a power cut, a crash, or Restart
@@ -397,7 +397,9 @@ folder.
 1. Stop Studio A's VM so it can't start again, even after a reboot. Two
    copies must never run at once: both would be the same `idp` device on
    the tailnet, and both would back up as the same box. On Studio A, if
-   you can still reach it:
+   you can still reach it, stop Fragment in the box first
+   (`sudo systemctl stop fragment-box`, and wait for it to return), then
+   on the Mac:
 
    ```sh
    sudo launchctl disable system/chat.finite.fragment-box-vm
@@ -414,7 +416,8 @@ folder.
 5. Sign in, and check that a person's agents, chats and files are there.
 
 To serve from Studio A again later, do the same the other way round:
-stop and disable Studio B's VM, restore its latest backup onto Studio A,
+stop Fragment in Studio B's box, stop and disable Studio B's VM, restore
+its latest backup onto Studio A,
 and swap the addresses back. Studio A's VM stays disabled until you turn
 it on again:
 
@@ -589,8 +592,11 @@ Operators also have the operators' page, at
 
 Once a month, in a quiet hour, after a backup:
 
-- **macOS** on each Mac, by hand (General > Software Update), then a
-  planned reboot ([After a Mac restarts](#after-a-mac-restarts)).
+- **macOS** on each Mac, by hand (General > Software Update). An update
+  restarts the Mac by itself, so on Studio A first stop Fragment, then
+  the VM, as for a planned reboot
+  ([After a Mac restarts](#after-a-mac-restarts)), without the last
+  command, `fdesetup authrestart`.
 - **Tailscale** on each Mac, when Finite names a newer version: Step 1's
   commands with that version as `T`, then `sudo tailscale up` again if
   it asks. `install-system-daemon` replaces the running `tailscaled`,
