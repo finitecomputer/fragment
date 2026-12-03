@@ -196,20 +196,20 @@ export const MESSAGES = Object.freeze({
   comments: {
     kind: "comments",
     from: "the shell → the comment picker in an app's page",
-    fields: "{on, pins: [{id, n, path, selector}]}",
-    says: "Whether it picks (`on`: the pointer lights elements, and a click sends `comment-pick` instead of acting on the page), and its open threads' pins, each drawn on the element its selector finds on its page.",
+    fields: "{on, pins: [{id, n, path, selector, resolved?}]}",
+    says: "Whether it picks (`on`: the pointer lights elements, and a click sends `comment-pick` instead of acting on the page), and the pins to draw, each on the element its selector finds on its page (none while its window's comment mode is off).",
   },
   commentPick: {
     kind: "comment-pick",
     from: "the comment picker → the shell",
-    fields: "{target: {path, selector, tag, text, html, width, height, viewport}}",
-    says: "The element clicked while picking, as the page describes it (a hint, never a grant): the shell asks its person for the comment's words.",
+    fields: "{target: {path, selector, tag, text, html, width, height, viewport}, x, y}",
+    says: "The element clicked while picking, as the page describes it (a hint, never a grant), and where (`x`, `y` in the page's view): the shell opens a box there for the comment's words.",
   },
   commentOpen: {
     kind: "comment-open",
     from: "the comment picker → the shell",
-    fields: "{id}",
-    says: "Its pin was pressed: the shell shows that thread.",
+    fields: "{id, x, y}",
+    says: "Its pin was pressed, at `x`, `y` in the page's view: the shell shows that thread beside it.",
   },
   commentCancel: {
     kind: "comment-cancel",
@@ -221,7 +221,7 @@ export const MESSAGES = Object.freeze({
     kind: "comment-missing",
     from: "the comment picker → the shell",
     fields: "{ids}",
-    says: "The threads of this page whose elements it cannot find now: the shell lists them apart, as the page having changed.",
+    says: "The threads of this page whose elements it cannot find now: the shell counts them apart, as the page having changed.",
   },
   // ---- the alerts worker ----
   openChat: {

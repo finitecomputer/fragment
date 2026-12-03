@@ -48,6 +48,7 @@ function start(platform) {
       .pin { position: fixed; display: grid; place-items: center; width: 24px; height: 24px; margin: -12px 0 0 -12px; border: 2px solid #fff; border-radius: 50% 50% 50% 4px;
         background: #f59e0b; color: #1a1a1a; font: 600 12px/1 ui-sans-serif, system-ui, sans-serif; box-shadow: 0 2px 6px rgba(0,0,0,.3); cursor: pointer; pointer-events: auto; }
       .pin:hover { transform: scale(1.1); }
+      .pin.resolved { background: #d6d3cb; color: #555; }
       .pin:focus-visible { outline: 2px solid #2563eb; outline-offset: 2px; }
     `;
     root.append(style);
@@ -132,7 +133,8 @@ function start(platform) {
     e.stopPropagation();
     if (e.type !== "click") return;
     const el = under(e) ?? (e.target.nodeType === 1 ? e.target : null);
-    if (el) tell({ fragment: "comment-pick", target: targetOf(el) });
+    // where it was clicked, in the page's view: the shell opens its box there
+    if (el) tell({ fragment: "comment-pick", target: targetOf(el), x: Math.round(e.clientX), y: Math.round(e.clientY) });
   }
 
   function onKey(e) {
@@ -178,6 +180,7 @@ function start(platform) {
       pin.className = "pin";
       pin.type = "button";
       pin.textContent = String(p.n);
+      if (p.resolved) pin.classList.add("resolved");
       pin.title = `Comment ${p.n}`;
       pin.setAttribute("aria-label", `Comment ${p.n}`);
       // on its top left corner: the window's comments panel covers its right
@@ -185,7 +188,8 @@ function start(platform) {
       pin.onclick = (e) => {
         e.preventDefault();
         e.stopPropagation();
-        tell({ fragment: "comment-open", id: p.id });
+        const at = pin.getBoundingClientRect();
+        tell({ fragment: "comment-open", id: p.id, x: Math.round(at.left + at.width / 2), y: Math.round(at.bottom) });
       };
       marks().append(pin);
       pinned.push(pin);

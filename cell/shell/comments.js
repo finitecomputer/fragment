@@ -1,18 +1,22 @@
-// An app window's comments (docs/api.md, Comments; FIN-205): its toolbar's
-// Comments opens a panel over the window's right side, listing its
-// threads, and wakes the picker in its page (cell/comments.mjs), which
-// lights the element under the pointer; a click there sends what it is,
-// and the panel asks for the comment's words. The page draws the open
-// threads' numbered pins on their elements; a pin pressed opens its thread
-// here. Replies, Resolve (its editors and owner) and Delete (an author's
-// own, an editor's any) are here; resolved threads fold away below.
+// An app window's comments (docs/api.md, Comments; FIN-205), on the page
+// itself: the toolbar's Comments turns comment mode on (the button lit, the
+// window ringed) and wakes the picker in its page (cell/comments.mjs). In
+// it, a click anywhere on the page opens a small box there for the words;
+// each thread is a numbered pin on its element, and a pin pressed opens
+// that thread beside it, with its replies, Reply, Resolve (its editors and
+// owner) and Delete (an author's own, an editor's any). A chip at the
+// window's foot counts the open threads, shows the resolved ones' pins,
+// and the ones whose element the page no longer has. Comments off, the
+// page is the page: no pins, no picker.
 //
+// The boxes are the shell's, over the frame, never the page's: what a
+// person types and the threads' words stay out of the app's own code.
 // What a comment points at (its selector, a start of its HTML, its size)
-// is for an agent acting on it: the panel names the element in words
+// is for an agent acting on it: a box names the element in words
 // ("Button “Save”") and keeps the rest out of sight.
 //
-// A frame's messages are taken only from a frame of the window shown, at
-// that fragment's own origin, and sent only there.
+// A frame's messages are taken only from a frame of the window it is for,
+// at that fragment's own origin, and sent only there.
 import { KIND } from "./frame-messages.js";
 
 const ago = (ms) => {
@@ -31,53 +35,54 @@ export function elementWords(target) {
   return words ? `${kind} “${words}${target.text.length > 40 ? "…" : ""}”` : kind;
 }
 
+// how far a box keeps from the window's edges, and how wide it is
+const EDGE = 8;
+const BOX_WIDTH = 300;
+
 export function createComments({ api, el, icon, byName, originOf, personId, notice }) {
-  // each window's comments, by its fragment: its frame, its panel and
-  // what it shows
-  const open = new Map();
+  // each window's comments, by its fragment
+  const windows = new Map();
 
   const seg = (s) => encodeURIComponent(s);
   const role = (name) => byName(name)?.role ?? "viewer";
   const mayResolve = (name) => ["owner", "editor"].includes(role(name));
-  const firsts = (s) => s.comments.filter((c) => c.replyTo === undefined);
+  const firsts = (w) => w.comments.filter((c) => c.replyTo === undefined);
+  const numbered = (w) => firsts(w).map((c, i) => ({ c, n: i + 1 }));
 
-  function nameOf(s, id) {
-    const a = s.authors[id];
+  function nameOf(w, id) {
     if (id === personId()) return "You";
+    const a = w.authors[id];
     return a?.email || a?.title || `${id.slice(0, 12)}…`;
   }
 
-  async function send(s) {
-    const frame = s.frame;
-    if (!frame?.contentWindow) return;
-    let origin;
-    try {
-      origin = await originOf(s.name);
-    } catch {
-      return;
-    }
-    const numbered = firsts(s).map((c, i) => ({ c, n: i + 1 }));
-    const pins = s.panel?.isConnected ? numbered.filter(({ c }) => c.target && !c.resolvedAt).map(({ c, n }) => ({ id: c.id, n, path: c.target.path, selector: c.target.selector })) : [];
-    frame.contentWindow.postMessage({ fragment: KIND.comments, on: !!s.panel?.isConnected && s.picking && !s.pick, pins }, origin);
+  async function send(w) {
+    if (!w.frame?.contentWindow) return;
+    const origin = await originOf(w.name).catch(() => null);
+    if (!origin) return;
+    const pins = w.on
+      ? numbered(w)
+          .filter(({ c }) => c.target && (!c.resolvedAt || w.showResolved))
+          .map(({ c, n }) => ({ id: c.id, n, path: c.target.path, selector: c.target.selector, resolved: !!c.resolvedAt }))
+      : [];
+    w.frame.contentWindow.postMessage({ fragment: KIND.comments, on: w.on && !w.box, pins }, origin);
   }
 
-  async function load(s) {
+  async function load(w) {
     try {
-      const got = await api("GET", `/api/f/${seg(s.name)}/comments`);
-      s.comments = got.comments ?? [];
-      s.authors = got.authors ?? {};
-      s.error = "";
+      const got = await api("GET", `/api/f/${seg(w.name)}/comments`);
+      w.comments = got.comments ?? [];
+      w.authors = got.authors ?? {};
     } catch (e) {
-      s.error = e.message || "Comments could not be read";
+      notice("Comments could not be read", e.message);
     }
-    draw(s);
-    send(s);
+    chip(w);
+    send(w);
   }
 
-  async function act(s, method, path, body, failed) {
+  async function act(w, method, path, body, failed) {
     try {
       await api(method, path, body);
-      await load(s);
+      await load(w);
       return true;
     } catch (e) {
       notice(failed, e.message);
@@ -85,31 +90,68 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
     }
   }
 
-  function composer(s, { replyTo, label, onDone }) {
-    const form = el("form", "comments-compose");
-    if (label) form.append(el("p", "comments-on", label));
+  // A box over the window at `x`, `y` in its page's view, kept inside it.
+  function place(w, box, x, y) {
+    const host = w.frame.parentElement;
+    const frame = w.frame.getBoundingClientRect();
+    const room = host.getBoundingClientRect();
+    host.append(box);
+    const width = Math.min(BOX_WIDTH, room.width - EDGE * 2);
+    box.style.width = `${width}px`;
+    const left = Math.min(Math.max(frame.left - room.left + x + 12, EDGE), room.width - width - EDGE);
+    let top = frame.top - room.top + y + 12;
+    const height = box.getBoundingClientRect().height;
+    if (top + height > room.height - EDGE) top = Math.max(EDGE, frame.top - room.top + y - height - 12);
+    box.style.left = `${left}px`;
+    box.style.top = `${top}px`;
+  }
+
+  function closeBox(w) {
+    w.box?.remove();
+    w.box = null;
+    send(w);
+  }
+
+  function boxFor(w, x, y, ...children) {
+    closeBox(w);
+    const box = el("div", "comment-box");
+    box.setAttribute("role", "dialog");
+    box.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        e.stopPropagation();
+        closeBox(w);
+      }
+    });
+    box.append(...children);
+    w.box = box;
+    place(w, box, x, y);
+    send(w);
+    return box;
+  }
+
+  function composer(w, { replyTo, onDone }) {
+    const form = el("form", "comment-compose");
     const text = el("textarea");
-    text.rows = 3;
-    text.placeholder = replyTo ? "Reply" : "Add a comment for this app's people and agents";
+    text.rows = replyTo ? 2 : 3;
+    text.placeholder = replyTo ? "Reply" : "Say what should change";
     text.setAttribute("aria-label", replyTo ? "Reply" : "Comment");
     const cancel = el("button", "quiet", "Cancel");
     cancel.type = "button";
     cancel.onclick = () => onDone(false);
     const post = el("button", "primary", replyTo ? "Reply" : "Comment");
     post.type = "submit";
-    const row = el("div", "comments-compose-actions");
+    const row = el("div", "comment-compose-actions");
     row.append(cancel, post);
     form.append(text, row);
     text.onkeydown = (e) => {
       if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) form.requestSubmit();
-      if (e.key === "Escape") onDone(false);
     };
     form.onsubmit = async (e) => {
       e.preventDefault();
       if (!text.value.trim()) return text.focus();
       post.disabled = true;
-      const body = replyTo ? { text: text.value, replyTo } : { text: text.value, target: s.pick };
-      const ok = await act(s, "POST", `/api/f/${seg(s.name)}/comments`, body, "The comment was not saved");
+      const body = replyTo ? { text: text.value, replyTo } : { text: text.value, target: w.pick };
+      const ok = await act(w, "POST", `/api/f/${seg(w.name)}/comments`, body, "The comment was not saved");
       post.disabled = false;
       if (ok) onDone(true);
     };
@@ -117,26 +159,31 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
     return form;
   }
 
-  function comment(s, c, n) {
-    const item = el("div", "comments-item");
-    const head = el("div", "comments-head");
-    if (n) head.append(el("span", "comments-n", String(n)));
-    head.append(el("strong", null, nameOf(s, c.author)), el("span", "comments-when", ago(c.createdAt)));
-    item.append(head);
-    if (c.target) item.append(el("p", "comments-on", elementWords(c.target)));
-    item.append(el("p", "comments-text", c.text));
+  // a new comment's box, where the page was clicked
+  function compose(w, target, x, y) {
+    w.pick = target;
+    const label = el("p", "comment-on", elementWords(target));
+    boxFor(w, x, y, label, composer(w, { onDone: () => { w.pick = null; closeBox(w); } }));
+  }
+
+  function line(w, c, n) {
+    const item = el("div", "comment-line");
+    const head = el("div", "comment-head");
+    if (n) head.append(el("span", "comment-n", String(n)));
+    head.append(el("strong", null, nameOf(w, c.author)), el("span", "comment-when", ago(c.createdAt)));
+    item.append(head, el("p", "comment-text", c.text));
     return item;
   }
 
-  function thread(s, c, n) {
-    const box = el("article", "comments-thread");
-    box.dataset.id = String(c.id);
-    if (s.lit === c.id) box.classList.add("lit");
-    if (s.missing.has(c.id)) box.classList.add("missing");
-    box.append(comment(s, c, n));
-    if (s.missing.has(c.id)) box.append(el("p", "comments-missing", "Not found on this page now"));
-    for (const r of s.comments.filter((r) => r.replyTo === c.id)) box.append(comment(s, r));
-    const actions = el("div", "comments-actions");
+  // a thread's box, beside its pin
+  function thread(w, id, x, y) {
+    const found = numbered(w).find(({ c }) => c.id === id);
+    if (!found) return;
+    const { c, n } = found;
+    const parts = [line(w, c, n)];
+    if (c.target) parts.unshift(el("p", "comment-on", elementWords(c.target)));
+    for (const r of w.comments.filter((r) => r.replyTo === c.id)) parts.push(line(w, r));
+    const actions = el("div", "comment-actions");
     const button = (label, onClick, cls = "text") => {
       const b = el("button", cls, label);
       b.type = "button";
@@ -144,127 +191,123 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
       actions.append(b);
       return b;
     };
-    if (s.replying === c.id) {
-      box.append(composer(s, { replyTo: c.id, onDone: () => { s.replying = null; draw(s); } }));
-    } else if (!c.resolvedAt) {
-      button("Reply", () => { s.replying = c.id; draw(s); });
+    const again = () => thread(w, id, x, y);
+    if (!c.resolvedAt) {
+      button("Reply", () => {
+        actions.replaceWith(composer(w, { replyTo: c.id, onDone: again }));
+        place(w, w.box, x, y);
+      });
     }
-    if (mayResolve(s.name)) {
-      button(c.resolvedAt ? "Reopen" : "Resolve", () => act(s, "PUT", `/api/f/${seg(s.name)}/comments/${c.id}`, { resolved: !c.resolvedAt }, "The comment was not changed"));
+    if (mayResolve(w.name)) {
+      button(c.resolvedAt ? "Reopen" : "Resolve", async () => {
+        if (await act(w, "PUT", `/api/f/${seg(w.name)}/comments/${c.id}`, { resolved: !c.resolvedAt }, "The comment was not changed")) closeBox(w);
+      });
     }
-    if (c.author === personId() || mayResolve(s.name)) {
-      const del = button("Delete", () => {
-        if (del.dataset.sure) return act(s, "DELETE", `/api/f/${seg(s.name)}/comments/${c.id}`, undefined, "The comment was not deleted");
-        del.dataset.sure = "1";
-        del.textContent = "Delete?";
-        setTimeout(() => { delete del.dataset.sure; del.textContent = "Delete"; }, 4000);
+    if (c.author === personId() || mayResolve(w.name)) {
+      const del = button("Delete", async () => {
+        if (!del.dataset.sure) {
+          del.dataset.sure = "1";
+          del.textContent = "Delete?";
+          setTimeout(() => { delete del.dataset.sure; del.textContent = "Delete"; }, 4000);
+          return;
+        }
+        if (await act(w, "DELETE", `/api/f/${seg(w.name)}/comments/${c.id}`, undefined, "The comment was not deleted")) closeBox(w);
       }, "text away");
     }
-    if (actions.children.length) box.append(actions);
-    return box;
+    if (actions.children.length) parts.push(actions);
+    boxFor(w, x, y, ...parts);
   }
 
-  function draw(s) {
-    const p = s.panel;
-    if (!p) return;
-    const head = el("header", "comments-top");
-    head.append(el("h2", null, "Comments"));
-    const close = el("button", "icon-button");
-    close.type = "button";
-    close.setAttribute("aria-label", "Close comments");
-    close.title = "Close comments";
-    close.replaceChildren(icon("x"));
-    close.onclick = () => shut(s.name);
-    head.append(close);
-    const body = el("div", "comments-body");
-    if (s.pick) {
-      body.append(composer(s, { label: elementWords(s.pick), onDone: () => { s.pick = null; s.picking = true; draw(s); send(s); } }));
-    } else {
-      const pick = el("button", s.picking ? "comments-picking" : "quiet", s.picking ? "Click anything on the page to comment on it" : "Comment on something");
-      pick.type = "button";
-      pick.setAttribute("aria-pressed", String(s.picking));
-      pick.prepend(icon("comment"));
-      pick.onclick = () => { s.picking = !s.picking; draw(s); send(s); };
-      body.append(pick);
+  // The chip at the window's foot, while comment mode is on: how many
+  // threads are open, the resolved ones' pins shown or not, and the ones
+  // whose element this page does not have now.
+  function chip(w) {
+    w.chip?.remove();
+    w.chip = null;
+    if (!w.on) return;
+    const all = firsts(w);
+    const open = all.filter((c) => !c.resolvedAt).length;
+    const done = all.length - open;
+    const bar = el("div", "comment-chip");
+    bar.append(icon("comment"), el("span", null, open ? `${open} open` : "Click anything to comment"));
+    if (w.missing.size) bar.append(el("span", "comment-chip-missing", `· ${w.missing.size} not on this page`));
+    if (done) {
+      const toggle = el("button", "text", w.showResolved ? `Hide ${done} resolved` : `Show ${done} resolved`);
+      toggle.type = "button";
+      toggle.onclick = () => { w.showResolved = !w.showResolved; chip(w); send(w); };
+      bar.append(toggle);
     }
-    if (s.error) body.append(el("p", "form-error", s.error));
-    const all = firsts(s);
-    const shown = all.map((c, i) => ({ c, n: i + 1 }));
-    const live = shown.filter(({ c }) => !c.resolvedAt);
-    const done = shown.filter(({ c }) => c.resolvedAt);
-    if (!all.length && !s.error) body.append(el("p", "comments-empty", "No comments yet. Point at part of the page and say what should change; an agent you ask can read them."));
-    for (const { c, n } of live) body.append(thread(s, c, n));
-    if (done.length) {
-      const fold = el("details", "comments-resolved");
-      fold.open = s.showResolved;
-      fold.ontoggle = () => { s.showResolved = fold.open; };
-      fold.append(el("summary", null, `Resolved (${done.length})`), ...done.map(({ c, n }) => thread(s, c, n)));
-      body.append(fold);
+    const off = el("button", "text", "Done");
+    off.type = "button";
+    off.onclick = () => turn(w, false);
+    bar.append(off);
+    w.frame.parentElement.append(bar);
+    w.chip = bar;
+  }
+
+  function turn(w, on) {
+    w.on = on;
+    w.button?.setAttribute("aria-pressed", String(on));
+    w.button?.classList.toggle("commenting", on);
+    w.frame.parentElement?.classList.toggle("commenting", on);
+    if (!on) {
+      w.pick = null;
+      w.box?.remove();
+      w.box = null;
     }
-    p.replaceChildren(head, body);
-    if (s.lit) p.querySelector(`[data-id="${s.lit}"]`)?.scrollIntoView({ block: "nearest" });
+    chip(w);
+    send(w);
+    if (on) load(w);
   }
 
-  function shut(name) {
-    const s = open.get(name);
-    if (!s) return;
-    s.panel?.remove();
-    s.panel = null;
-    s.pick = null;
-    s.toggle?.setAttribute("aria-pressed", "false");
-    send(s);
-  }
-
-  // The toolbar's Comments: the panel opened over `frame`'s window, picking
-  // at once; again, closed.
+  // The toolbar's Comments: comment mode on in `frame`'s window; again, off.
   function toggle(name, frame, button) {
-    let s = open.get(name);
-    if (s?.panel?.isConnected) return shut(name);
     if (!frame) return;
-    s ??= { name, comments: [], authors: {}, missing: new Set(), showResolved: false, error: "" };
-    Object.assign(s, { frame, toggle: button, picking: true, pick: null, replying: null, lit: null });
-    open.set(name, s);
-    s.panel = el("aside", "comments-panel");
-    s.panel.setAttribute("aria-label", "Comments");
-    frame.parentElement.append(s.panel);
-    button?.setAttribute("aria-pressed", "true");
-    draw(s);
-    load(s);
+    let w = windows.get(name);
+    if (!w || w.frame !== frame) {
+      w = { name, frame, comments: [], authors: {}, missing: new Set(), showResolved: false, on: false, box: null, chip: null, pick: null };
+      windows.set(name, w);
+    }
+    w.button = button;
+    turn(w, !w.on);
   }
 
   // the window whose frame sent `source`, at its fragment's own origin
   async function sender(event) {
     const frame = [...document.querySelectorAll("iframe[data-fragment]")].find((f) => f.contentWindow === event.source);
     const name = frame?.dataset.fragment;
-    const s = name && open.get(name);
-    if (!s || s.frame !== frame) return null;
+    const w = name && windows.get(name);
+    if (!w || w.frame !== frame || !frame.isConnected) return null;
     const origin = await originOf(name).catch(() => null);
-    return event.origin === origin ? s : null;
+    return event.origin === origin ? w : null;
   }
+
+  const at = (d) => [Number.isFinite(d.x) ? d.x : 40, Number.isFinite(d.y) ? d.y : 40];
 
   addEventListener("message", async (event) => {
     const d = event.data;
     if (![KIND.commentsAsk, KIND.commentPick, KIND.commentOpen, KIND.commentCancel, KIND.commentMissing].includes(d?.fragment)) return;
-    const s = await sender(event);
-    if (!s) return;
-    if (d.fragment === KIND.commentsAsk) return send(s);
-    if (!s.panel?.isConnected) return;
-    if (d.fragment === KIND.commentPick && s.picking && d.target && typeof d.target === "object") {
-      s.pick = d.target;
-      draw(s);
-      send(s);
-    } else if (d.fragment === KIND.commentCancel) {
-      s.picking = false;
-      draw(s);
-      send(s);
-    } else if (d.fragment === KIND.commentOpen && Number.isInteger(d.id)) {
-      s.lit = d.id;
-      draw(s);
-    } else if (d.fragment === KIND.commentMissing && Array.isArray(d.ids)) {
-      s.missing = new Set(d.ids.filter(Number.isInteger));
-      draw(s);
+    const w = await sender(event);
+    if (!w) return;
+    if (d.fragment === KIND.commentsAsk) return send(w);
+    if (!w.on) return;
+    if (d.fragment === KIND.commentPick && d.target && typeof d.target === "object") compose(w, d.target, ...at(d));
+    else if (d.fragment === KIND.commentOpen && Number.isInteger(d.id)) thread(w, d.id, ...at(d));
+    else if (d.fragment === KIND.commentCancel) turn(w, false);
+    else if (d.fragment === KIND.commentMissing && Array.isArray(d.ids)) {
+      w.missing = new Set(d.ids.filter(Number.isInteger));
+      chip(w);
     }
   });
 
-  return { toggle, isOpen: (name) => !!open.get(name)?.panel?.isConnected };
+  // Escape in the shell closes a box, else leaves comment mode
+  addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    for (const w of windows.values()) {
+      if (w.box) return closeBox(w);
+      if (w.on) return turn(w, false);
+    }
+  });
+
+  return { toggle, isOn: (name) => !!windows.get(name)?.on };
 }
