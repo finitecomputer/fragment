@@ -304,3 +304,10 @@ applied:
 - Call Durable Objects only through `routed::send` / `send_again` so
   release mismatches are refused before acting. Stored rows and queued
   messages must stay readable across releases (`docs/MODEL.md`).
+- **One home per fact:** each fact lives in exactly one object
+  (`docs/MODEL.md`, "Where each fact lives"). Others ask for it, and
+  never keep a copy synced by hand. A PR that adds a second copy says
+  why, and files its removal in Linear.
+- **Transitional code carries a removal date:** code kept for older
+  releases, moves or rollbacks names the condition and the date for its
+  removal, in a comment beside it and in `docs/technical-debt-ledger.md`.
