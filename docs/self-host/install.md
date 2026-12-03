@@ -986,6 +986,7 @@ home folder first, as `chat.finite.fragment-box-vm.plist`:
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>30</integer>
+  <key>ExitTimeOut</key><integer>60</integer>
   <key>WorkingDirectory</key><string>/Users/fragment/fragment-box</string>
   <key>StandardOutPath</key><string>/Users/fragment/fragment-box/vm.log</string>
   <key>StandardErrorPath</key><string>/Users/fragment/fragment-box/vm.log</string>
@@ -993,9 +994,16 @@ home folder first, as `chat.finite.fragment-box-vm.plist`:
 </plist>
 ```
 
-The VM is already running from Step 2. Stop it, then install the
-LaunchDaemon and let it start the VM. This works in Terminal or over
-SSH:
+`ExitTimeOut` lets the box's Linux shut down cleanly when you stop or
+restart the VM. Without it, macOS ends the VM 5 seconds after asking it
+to stop, in the middle of that shutdown. Linux still has at most 30
+seconds, so stop Fragment in the box before you stop the VM
+([operate.md](operate.md#start-stop-and-restart)).
+
+The VM is already running from Step 2. Once the log says `ready`, stop
+Fragment in the box (`sudo systemctl stop fragment-box`). Then, on the
+Mac, stop the VM, install the LaunchDaemon and let it start the VM.
+Fragment starts again with it. This works in Terminal or over SSH:
 
 ```sh
 limactl stop box
@@ -1372,13 +1380,22 @@ Everything in this step runs in the box, as root: `sudo -i`.
 
 ## Step 14. A reboot on purpose
 
-Reboot Studio A the way you will in future (with FileVault on: `sudo
-fdesetup authrestart`, as `fragment`). Have someone at the Mac this
-first time, in case it stops at the unlock screen. Time it.
+Reboot Studio A the way you will in future, as
+[operate.md](operate.md#after-a-mac-restarts) says for a planned
+reboot, as `fragment`. Have someone at the Mac this first time, in case
+it stops at the unlock screen. Time it.
 
 **Check:** with nobody at the Mac and nobody logged in to it,
 `https://chat.example.net/` answers `200` again, and the person from
-Step 12 is still signed in. If it
+Step 12 is still signed in. In the box, this prints `Stopped
+fragment-box.service - Fragment.`, Fragment's last start or stop before
+the reboot:
+
+```sh
+journalctl -b -1 -u fragment-box -o cat | grep -E '^(Started|Stopped) ' | tail -n 1
+```
+
+If it
 doesn't come back, see
 [troubleshoot.md](troubleshoot.md#after-a-reboot-the-site-never-comes-back).
 
