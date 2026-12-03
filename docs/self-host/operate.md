@@ -62,8 +62,10 @@ stop Fragment in the box, then on the Mac:
 
 ```sh
 sudo launchctl bootout system/chat.finite.fragment-box-vm
-limactl list                  # box: Stopped
+limactl list
 ```
+
+`limactl list` shows `box` as `Stopped`.
 
 Start it again with:
 
@@ -310,9 +312,17 @@ Once you're sure, delete the `.before-restore-*` folders.
 
 **To move Fragment to Studio B** (when Studio A fails):
 
-1. Make sure Studio A's VM is stopped, so two copies never run at once:
-   both would be the same `idp` device on the tailnet, and both would
-   back up as the same box.
+1. Stop Studio A's VM so it can't start again, even after a reboot. Two
+   copies must never run at once: both would be the same `idp` device on
+   the tailnet, and both would back up as the same box. On Studio A, if
+   you can still reach it:
+
+   ```sh
+   sudo launchctl disable system/chat.finite.fragment-box-vm
+   sudo launchctl bootout system/chat.finite.fragment-box-vm
+   ```
+
+   If you can't reach it, keep it off the network until you can.
 2. Build the restore target on Studio B and restore onto it as above,
    with Studio B's tailnet address in its pf rules.
 3. In your tailnet policy, swap the addresses of `studio-a` and
@@ -424,7 +434,9 @@ Once a month, in a quiet hour, after a backup:
   planned reboot ([After a Mac restarts](#after-a-mac-restarts)).
 - **Tailscale** on each Mac, when Finite names a newer version: Step 1's
   commands with that version as `T`, then `sudo tailscale up` again if
-  it asks. `install-system-daemon` replaces the running `tailscaled`.
+  it asks. `install-system-daemon` replaces the running `tailscaled`,
+  which drops the tailnet for a moment, so do it at the Mac or over SSH
+  to its address on your office network.
 - **The box's Debian packages:** in the box, `sudo apt-get update &&
   sudo apt-get upgrade`, then restart the VM
   ([Start, stop and restart](#start-stop-and-restart)).

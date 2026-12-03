@@ -36,16 +36,19 @@ Create a macOS admin user named `fragment`, and log in as it. Then, in
 Terminal:
 
 ```sh
-sysctl -n machdep.cpu.brand_string   # Apple M3, M4 or later (not M1 or M2)
-sw_vers -productVersion              # 15.0 or later
+sysctl -n machdep.cpu.brand_string
+sw_vers -productVersion
 sudo pmset -a sleep 0 disksleep 0 powernap 0 autorestart 1 womp 1
 pmset -g | egrep 'sleep|autorestart|womp'
-fdesetup status                      # matches your FileVault decision
-xcode-select --install               # Apple's Command Line Tools: click Install
+fdesetup status
+xcode-select --install
 ```
 
-Step 1 builds Tailscale with Apple's Command Line Tools. If
-`xcode-select --install` says they're already installed, go on.
+The chip is an Apple M3, M4 or later (not an M1 or M2), macOS is 15.0 or
+later, and `fdesetup status` matches your FileVault decision.
+`xcode-select --install` opens a dialog for Apple's Command Line Tools,
+which Step 1 builds Tailscale with: click Install, and wait for it to
+finish. If it says they're already installed, go on.
 
 In System Settings:
 
@@ -160,9 +163,11 @@ Start it:
 
 ```sh
 limactl start --name=box --tty=false ./box.yaml
-limactl shell box -- ls -l /dev/kvm             # crw-rw---- 1 root kvm ...
-limactl shell box -- sudo dmesg | grep -i kvm   # ... initialized
+limactl shell box -- sh -c 'ls -l /dev/kvm; sudo dmesg | grep -i kvm'
 ```
+
+The last command prints `crw-rw---- 1 root kvm …`, then a line ending
+`initialized`.
 
 **Check:** `limactl list` shows `box` as `Running`, and `/dev/kvm`
 exists in it. If `/dev/kvm` is missing, the Mac is an M1 or M2, or runs

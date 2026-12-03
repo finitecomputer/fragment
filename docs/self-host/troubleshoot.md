@@ -15,11 +15,14 @@ loaded.
 **Fix:** on Studio A, check each in turn:
 
 ```sh
-pmset -g | egrep 'sleep|autorestart'                       # sleep 0, autorestart 1
-tailscale status                                           # this Mac, online
-limactl list                                               # box: Running
-sudo pfctl -a com.apple/fragment-box -s nat                # the rdr line
+pmset -g | egrep 'sleep|autorestart'
+tailscale status
+limactl list
+sudo pfctl -a com.apple/fragment-box -s nat
 ```
+
+In turn: `sleep 0` and `autorestart 1`; this Mac online; `box` as
+`Running`; and the `rdr` line.
 
 If the VM isn't running, read `~/fragment-box/vm.log` and start it
 again ([operate.md](operate.md#start-stop-and-restart)). If pf's rules
@@ -78,7 +81,10 @@ Find the first of these that matches:
   `sudo ~/fragment-box/tailscale/bin/tailscaled install-system-daemon`.
 - **`limactl list` shows `box` as Running, but the tailnet gets no
   answer, and `lsof -nP -iTCP:8791 -sTCP:LISTEN` on the Mac doesn't show
-  `127.0.0.1:8791`.** The VM's front door forwards to another address.
+  `127.0.0.1:8791`.** First check nginx in the box (`limactl shell box --
+  systemctl is-active nginx` prints `active`): Lima forwards the port
+  only while nginx listens on it. If nginx is active, the VM's front door
+  forwards to another address.
   On a tailnet address it fails whenever the VM starts before Tailscale
   has that address. Set the forward's `hostIP` to `127.0.0.1` in
   `~/fragment-box/lima-home/box/lima.yaml`, use Step 8's pf rules, and
