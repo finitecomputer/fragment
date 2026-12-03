@@ -35,9 +35,9 @@
 //!
 //! The version is the commit's (12 hex digits), `-dirty` after it when
 //! the tree has changes, then 8 hex digits of what the release holds (its
-//! files' SHA-256s), unless `--version` names one: two packs of one commit
-//! with another celld are two releases, never one directory unpacked over
-//! the other on a box.
+//! files' SHA-256s, and the image it names), unless `--version` names one:
+//! two packs of one commit with another celld, or another image, are two
+//! releases, never one directory unpacked over the other on a box.
 //!
 //! Pack on the box's own distribution (Debian 13 for a Mac's Lima box) or
 //! one with an older glibc, on its architecture: the binaries it builds
@@ -118,7 +118,7 @@ pub fn run(argv: &[String]) -> Result<()> {
     release::walk(&dir, &dir, &mut files)?;
     let version = match a.version {
         Some(v) => v,
-        None => format!("{}{}-{}", &commit[..12], if dirty { "-dirty" } else { "" }, &contents_key(&files)[..8]),
+        None => format!("{}{}-{}", &commit[..12], if dirty { "-dirty" } else { "" }, &contents_key(&files, &a.computer_image)[..8]),
     };
     let trusted_images = trusted_images(&a.computer_image, arch)?;
     let manifest = Manifest { version: version.clone(), commit, arch: arch.into(), schema, celld: celld_version, computer_image: Some(a.computer_image), trusted_images, files };
@@ -302,9 +302,13 @@ mod registry {
 
 /// The SHA-256 of a release's files as its manifest lists them (each path
 /// and its SHA-256, in order): what it holds, in hex.
-fn contents_key(files: &BTreeMap<String, String>) -> String {
+fn contents_key(files: &BTreeMap<String, String>, computer_image: &str) -> String {
     use sha2::Digest as _;
     let mut hasher = sha2::Sha256::new();
+    // the image it names, which no file holds: one commit packed again
+    // with a new image is another release, never one unpacked over it
+    hasher.update(computer_image.as_bytes());
+    hasher.update(b"\n");
     for (path, sum) in files {
         hasher.update(path.as_bytes());
         hasher.update(b"\0");
@@ -442,9 +446,12 @@ mod tests {
         let files: BTreeMap<String, String> = [("bin/celld".to_string(), "a".repeat(64)), ("cell/entry.mjs".to_string(), "b".repeat(64))].into();
         let mut other = files.clone();
         other.insert("bin/celld".into(), "c".repeat(64));
-        assert_eq!(contents_key(&files), contents_key(&files.clone()));
-        assert_ne!(contents_key(&files), contents_key(&other));
-        assert_eq!(contents_key(&files).len(), 64);
+        let image = format!("ghcr.io/o/hermes@sha256:{}", "d".repeat(64));
+        assert_eq!(contents_key(&files, &image), contents_key(&files.clone(), &image));
+        assert_ne!(contents_key(&files, &image), contents_key(&other, &image));
+        // the same files naming another image: another release
+        assert_ne!(contents_key(&files, &image), contents_key(&files, &image.replace('d', "e")));
+        assert_eq!(contents_key(&files, &image).len(), 64);
     }
 
     /// Goal: the npm packages a release carries are the cell's

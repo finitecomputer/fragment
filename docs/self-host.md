@@ -400,7 +400,8 @@ Rolling back).
   never built on a box: `box pack --computer-image` names it as CI built
   and published it, a registry reference pinned to its multi-architecture
   index's digest, and the box's engine pulls it at its first start. Its version is the commit's, then 8 hex digits of
-  what it holds, so a repack with another celld is another release. Pack
+  what it holds and the image it names, so a repack with another celld,
+  or another image, is another release. Pack
   on the box's distribution or an older glibc. The box needs no cargo,
   Node, Docker or checkout.
 - **Its config** is one JSONC file (crates/box/src/config.rs): the
