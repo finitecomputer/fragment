@@ -35,6 +35,8 @@ function start(platform) {
   // a box of the shell's is open over the page: presses close it alone
   let quiet = false;
   let pins = [];
+  // a new comment's spot while the shell's box for it is open
+  let draft = null;
   let host = null;
   let root = null;
   let lit = null;
@@ -86,6 +88,7 @@ function start(platform) {
       .pin .n { transform: rotate(45deg); color: #1a1a1a; font: 600 12px/1 ui-sans-serif, system-ui, sans-serif; }
       .pin:hover { transform: scale(1.12); }
       .pin.resolved .head { background: #d6d3cb; }
+      .pin.draft { pointer-events: none; }
       .pin.resolved .n { color: #555; }
       .pin:focus-visible { outline: none; }
       .pin:focus-visible .head { outline: 2px solid #2563eb; outline-offset: 2px; }
@@ -335,9 +338,9 @@ function start(platform) {
   function drawPins() {
     for (const p of pinned) p.remove();
     pinned = [];
-    if (!pins.length) return;
+    if (!pins.length && !draft) return;
     const gone = [];
-    for (const p of pins) {
+    for (const p of draft ? [...pins, { ...draft, draft: true }] : pins) {
       if (p.path !== (location.pathname || "/")) continue;
       let el = null;
       try {
@@ -347,7 +350,7 @@ function start(platform) {
       }
       const r = el && boxOf(el);
       if (!el || !r || (r.width === 0 && r.height === 0)) {
-        gone.push(p.id);
+        if (!p.draft) gone.push(p.id);
         continue;
       }
       const pin = document.createElement("button");
@@ -356,13 +359,17 @@ function start(platform) {
       pin.type = "button";
       const head = document.createElement("span");
       head.className = "head";
-      const num = document.createElement("span");
-      num.className = "n";
-      num.textContent = String(p.n);
-      head.append(num);
       pin.append(head);
+      if (p.draft) pin.classList.add("draft");
+      else {
+        const num = document.createElement("span");
+        num.className = "n";
+        num.textContent = String(p.n);
+        head.append(num);
+      }
       if (p.resolved) pin.classList.add("resolved");
-      pin.setAttribute("aria-label", `Comment ${p.n}`);
+      if (p.draft) pin.setAttribute("aria-hidden", "true");
+      else pin.setAttribute("aria-label", `Comment ${p.n}`);
       // its point where it was clicked (an older comment's, its element's
       // top left), kept on the screen
       const x = r.left + (Number.isInteger(p.atX) ? (r.width * p.atX) / 1000 : 0);
@@ -370,13 +377,13 @@ function start(platform) {
       // an area's comment: its area drawn faintly, the pin on its top left
       if (Number.isInteger(p.atW) && Number.isInteger(p.atH)) {
         const area = document.createElement("div");
-        area.className = p.resolved ? "kept resolved" : "kept";
+        area.className = p.draft ? "area" : p.resolved ? "kept resolved" : "kept";
         Object.assign(area.style, { left: `${x}px`, top: `${y}px`, width: `${(r.width * p.atW) / 1000}px`, height: `${(r.height * p.atH) / 1000}px` });
         marks().append(area);
         pinned.push(area);
       }
       Object.assign(pin.style, { left: `${Math.min(Math.max(x, 14), window.innerWidth - 14)}px`, top: `${Math.min(Math.max(y, 31), window.innerHeight - 2)}px` });
-      pin.onclick = (e) => {
+      if (!p.draft) pin.onclick = (e) => {
         e.preventDefault();
         e.stopPropagation();
         const at = pin.getBoundingClientRect();
@@ -462,6 +469,7 @@ function start(platform) {
     const d = e.data;
     if (d?.fragment !== "comments") return;
     pins = Array.isArray(d.pins) ? d.pins.filter((p) => p && Number.isInteger(p.id) && typeof p.selector === "string" && typeof p.path === "string") : [];
+    draft = d.draft && typeof d.draft.selector === "string" && typeof d.draft.path === "string" ? d.draft : null;
     // a pin deleted: smoke where it stood, before the pins are drawn anew
     if (Number.isInteger(d.puff)) puff(d.puff);
     quiet = d.quiet === true;
@@ -471,7 +479,7 @@ function start(platform) {
     peeked = null;
     pick(d.on === true);
     drawPins();
-    follow(pins.length > 0);
+    follow(pins.length > 0 || !!draft);
     // a thread asked for from the window's list: its element brought into
     // view, then its pin's place said as a press of it would
     if (Number.isInteger(d.focus)) show(d.focus);

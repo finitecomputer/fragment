@@ -197,7 +197,7 @@ export const MESSAGES = Object.freeze({
     kind: "comments",
     from: "the shell → the comment picker in an app's page",
     fields: "{on, quiet?, pins: [{id, n, path, selector, atX?, atY?, atW?, atH?, resolved?}], focus?, puff?}",
-    says: "Whether it picks (`on`: the pointer lights elements, and a click sends `comment-pick` instead of acting on the page; `quiet`, a box of the shell's open: nothing lit, and a press sends `comment-dismiss`), and the pins to draw, each at the spot it was clicked (`atX`, `atY`, thousandths of its element) on the element its selector finds on its page (none while its window's comment mode is off); `focus`, a thread picked from the window's list: its element brought into view, and its pin's place sent as `comment-open`; `puff`, a thread deleted: its pin goes up in smoke where it stood.",
+    says: "Whether it picks (`on`: the pointer lights elements, and a click sends `comment-pick` instead of acting on the page; `quiet`, a box of the shell's open: nothing lit, and a press sends `comment-dismiss`), and the pins to draw, each at the spot it was clicked (`atX`, `atY`, thousandths of its element) on the element its selector finds on its page (none while its window's comment mode is off); `focus`, a thread picked from the window's list: its element brought into view, and its pin's place sent as `comment-open`; `puff`, a thread deleted: its pin goes up in smoke where it stood; `draft`, a new comment's spot while its box is open: an empty pin there (and its area, dashed).",
   },
   commentPick: {
     kind: "comment-pick",

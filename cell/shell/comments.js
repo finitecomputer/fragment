@@ -81,9 +81,12 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
     w.focus = null;
     const puff = w.puff;
     w.puff = null;
+    // a new comment's spot, held by an empty pin while its words are typed
+    const t = w.box && w.pick;
+    const draft = t ? { path: t.path, selector: t.selector, atX: t.atX, atY: t.atY, atW: t.atW, atH: t.atH } : null;
     // a box open, the page still takes presses (picking), quietly: a press
     // there closes the box (`comment-dismiss`) and acts on nothing
-    w.frame.contentWindow.postMessage({ fragment: KIND.comments, on: w.on, quiet: !!w.box, pins, ...(Number.isInteger(focus) ? { focus } : {}), ...(Number.isInteger(puff) ? { puff } : {}) }, origin);
+    w.frame.contentWindow.postMessage({ fragment: KIND.comments, on: w.on, quiet: !!w.box, pins, ...(draft ? { draft } : {}), ...(Number.isInteger(focus) ? { focus } : {}), ...(Number.isInteger(puff) ? { puff } : {}) }, origin);
   }
 
   async function load(w) {
@@ -162,6 +165,7 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
   function closeBox(w) {
     w.box?.remove();
     w.box = null;
+    w.pick = null;
     send(w);
   }
 
@@ -170,6 +174,7 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
   function vanish(w) {
     const box = w.box;
     w.box = null;
+    w.pick = null;
     send(w);
     if (!box || matchMedia("(prefers-reduced-motion: reduce)").matches) return box?.remove();
     const host = box.parentElement;
@@ -269,9 +274,10 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
 
   // a new comment's box, where the page was clicked
   function compose(w, target, x, y) {
-    w.pick = target;
     const label = el("p", "comment-on", elementWords(target));
-    boxFor(w, x, y, label, composer(w, { onDone: () => { w.pick = null; closeBox(w); } }));
+    boxFor(w, x, y, label, composer(w, { onDone: () => closeBox(w) }));
+    w.pick = target;
+    send(w);
   }
 
   function line(w, c, n) {
