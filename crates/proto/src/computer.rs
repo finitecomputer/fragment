@@ -262,6 +262,12 @@ pub struct ProviderView {
     /// another kind, or a connection with no `connection_oauth`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accesses: Option<Vec<ConnectionAccess>>,
+    /// The provider's page where an admin installs its app in their
+    /// account, before anyone there connects (its catalog row's
+    /// `connection_oauth.install`, with the client's id): settings offers
+    /// it beside Connect, a step of its own. None where its row names none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install: Option<String>,
     /// The deployment's note on it (its catalog row's `note`), which
     /// settings shows under its name, connected or not: plain text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -482,6 +488,12 @@ pub struct ComputerView {
     /// and files. Its owner's view only; absent before the first read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sizes: Option<ComputerSizes>,
+    /// What it keeps in the platform's bucket, as its last daily count
+    /// found it (docs/ledger.md, "A computer's storage"), and a month of it
+    /// in its owner's words. Its owner's view only; absent before its first
+    /// count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kept: Option<ComputerKept>,
     /// Whether its update waits for room (docs/computers.md, "An image's
     /// share of the disk"): its save may not restore beside a newer image,
     /// or its disk is told filling. Its owner makes room first.
@@ -500,6 +512,18 @@ pub struct ComputerView {
 /// before it was kept), its biggest folders to a few levels below it, its
 /// caches too, and its biggest files, each the biggest first, their paths
 /// below `/data`, read after a save at `at`.
+/// What a computer keeps in the bucket (`ComputerView::kept`): its saves'
+/// archives and its disk's objects together (`bytes`), counted at `at`
+/// (ms), and the line its owner reads (`text`: "3.1 GB, about $0.07 a
+/// month"), in the platform's words.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ComputerKept {
+    pub at: i64,
+    pub bytes: u64,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ComputerSizes {

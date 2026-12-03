@@ -87,6 +87,10 @@ async fn operator(env: &Env, cfg: &Config, req: &Request, url: &Url, body: &[u8]
     }
 }
 
+// the CLI waits for a call that began its `connections` step by the
+// deadline, then listed, vended and revoked, each within the vendor's time
+const _: () = assert!(rules::CALL_ANSWER_MS >= rules::CALL_BUDGET_MS + 3 * crate::keys::VENDOR_TIMEOUT.as_millis() as i64, "the CLI waits out a wipe call's longest unit");
+
 /// `/api/people/{person}/wipe`.
 pub(crate) async fn route(mut req: Request, env: &Env, cfg: &Config, url: &Url, person: &str) -> CellResult<Response> {
     let body = read_body(&mut req, limits::BODY_MAX_BYTES).await?;
@@ -190,9 +194,9 @@ async fn run_step(env: &Env, facts: &WipeFacts, step: Step, deadline: i64) -> Ce
             // bounded: COMPUTER_CALLS_MAX calls, each its own pages, and
             // each wait within the call's deadline
             for _ in 0..COMPUTER_CALLS_MAX {
-                let w = crate::computer::ask(env, &computer, "computer/wipe", &json!({})).await?;
-                deleted += w["records"].as_u64().unwrap_or(0) + w["objects"].as_u64().unwrap_or(0);
-                if w["more"] != true {
+                let w = crate::computer::call(env, &computer, &crate::computer::calls::Wipe {}).await?;
+                deleted += w.records + w.objects;
+                if !w.more {
                     return Ok(Did::finished(deleted));
                 }
                 // its disk still settles (`fpac::WIPE_SETTLE_MS`): waited out
@@ -200,7 +204,7 @@ async fn run_step(env: &Env, facts: &WipeFacts, step: Step, deadline: i64) -> Ce
                 // wipe spends its time on it and few come back with nothing
                 // done (Codex on #1552: the CLI stops after `WIPE_STALLED_MAX`
                 // such calls)
-                let settling = w["settleMs"].as_i64().unwrap_or(0).max(0);
+                let settling = w.settle_ms.max(0);
                 let now = js::now_ms();
                 settled_at = (settling > 0).then_some(now + settling);
                 if now >= deadline {
@@ -320,6 +324,13 @@ async fn run_step(env: &Env, facts: &WipeFacts, step: Step, deadline: i64) -> Ce
             let b = ask_registry(env, &WipeBilling { identity: person.to_string() }).await?;
             Ok(Did { done: b.done, deleted: b.orgs, note: b.note, ..Did::default() })
         }
+        // each account Pipes holds for their WorkOS user, its grant revoked
+        // and then deleted (connections.rs `wipe`; FIN-588), while the
+        // registry still names that user: done once none is left
+        Step::Connections => {
+            let w = crate::connections::wipe(env, Config::from_env(env), person, deadline).await?;
+            Ok(Did { done: w.done(), deleted: w.deleted, note: w.note(), ..Did::default() })
+        }
         // its rows go as the registry records it done (`WipeStep`)
         Step::Registry => Ok(Did::finished(0)),
     }
@@ -418,7 +429,7 @@ async fn survey(env: &Env, facts: &WipeFacts, state: WipeState) -> CellResult<Fo
         }
     }
     let computer = fragment_core::computer::default_computer_of(&facts.identity);
-    let c = crate::computer::ask(env, &computer, "computer/wipe-view", &json!({})).await?;
+    let c = crate::computer::call(env, &computer, &crate::computer::calls::WipeView {}).await?;
     let ledger: Value = routed::ask_object(env, "LEDGER", &facts.identity, "wipe/view", &json!({})).await?;
     let vault: Value = routed::ask_object(env, "VAULT", &facts.identity, "wipe/view", &json!({})).await?;
     Ok(Found {

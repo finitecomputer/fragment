@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+# The Hermes image's secret scan: images.yml's Docker lane runs it on the
+# image each leg built and tested, before the image leaves the job, on a
+# run that publishes (and on a planted image beside it, on a run proving
+# the scan stops one). Nothing it rejects is uploaded.
+#
+#   scan.sh <trufflehog> <list> <image.tar>...
+#
+# Each image is read three ways by trufflehog, offline (--no-verification:
+# no candidate leaves the runner):
+# - the docker source: each layer's files and the build history;
+# - its config file (env, labels, command);
+# - every file of every layer again, as its printable text
+#   (printable.py): the docker source skips, without a word, a file over
+#   50 MiB and one it takes for media, a font, a PDF or a binary.
+# Each match becomes its detector, the sha256 of the value it matched and
+# its file, folded (hash.py); the value is hashed in the pipe, never
+# printed or kept. A match passes only if that triple is on the list. A
+# scan passes only if the scanner exited as it does (0, or 183: it
+# matched), logged no error (it logs a layer or a file it could not read,
+# and a chunk it could not read, and goes on: Codex on #1675; each scan
+# logs to level 4, and an entry at the error level or naming an error
+# counts), read something, and matched only listed triples; the printable
+# text's scan must skip no file (the scanner's file skips, logged as
+# "skipping file|archive file|directory|symlink"; a detector's own
+# "Skipping invalid ..." of a candidate is not one). Each unlisted triple
+# is printed as the list's line.
+set -uo pipefail
+# the scanner, by its full path: each scan runs it from its own directory
+th=$(realpath "$1") list=$2
+shift 2
+here=$(cd "$(dirname "$0")" && pwd)
+export LC_ALL=C # one order for sort and comm
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+red=0
+summary=$'| image | read | bytes | errors | matches | not on the list |\n|---|---|---:|---:|---:|---:|'
+: > "$work/all.tsv"
+
+[ -r "$list" ] || { echo "::error::$list: no list to read"; exit 1; }
+bad=$(grep -nvE '^(#.*|[A-Za-z0-9]+ [0-9a-f]{64} .+)?$' "$list" | cut -d: -f1 | paste -sd, -)
+[ -z "$bad" ] || { echo "::error file=$list::line(s) $bad: an entry is <detector> <sha256> <file>"; exit 1; }
+sed -nE 's/^([A-Za-z0-9]+) ([0-9a-f]{64}) (.+)$/\1\t\2\t\3/p' "$list" | sort -u > "$work/allowed.tsv"
+status=("${PIPESTATUS[@]}")
+[[ ${status[0]} == 0 && ${status[1]} == 0 ]] || { echo "::error::$list: could not be read"; exit 1; }
+echo "the list: $(wc -l < "$work/allowed.tsv") entries"
+
+# scan <image> <what> <a leading part of each file to make "/", or ""> <dir> <trufflehog's source and its arguments...>
+scan() {
+  local image=$1 what=$2 strip=$3 dir=$4
+  shift 4
+  local out="$work/$image.$what"
+  (cd "$dir" && "$th" "$@" --json --no-verification --no-update --fail --fail-on-scan-errors --archive-timeout=10m --log-level=4) 2> "$out.log" \
+    | python3 -I "$here/hash.py" "$strip" > "$out.tsv"
+  local status=("${PIPESTATUS[@]}")
+  local code=${status[0]} hashed=${status[1]}
+  sort -u "$out.tsv" | comm -23 - "$work/allowed.tsv" > "$out.unlisted"
+  local compared=("${PIPESTATUS[@]}")
+  local matches unlisted errors bytes skipped
+  matches=$(wc -l < "$out.tsv")
+  unlisted=$(wc -l < "$out.unlisted")
+  errors=$(jq -nR '[inputs | fromjson? | select(((.level // "") | startswith("error")) or has("error"))] | length' "$out.log")
+  bytes=$(jq -nR '[inputs | fromjson? | select(.msg == "finished scanning") | .bytes] | last // empty' "$out.log")
+  skipped=$(jq -nR '[inputs | fromjson? | select((.msg // "") | ascii_downcase | test("^skipping (file|archive file|directory|symlink)"))] | length' "$out.log")
+  cat "$out.tsv" >> "$work/all.tsv"
+  echo "$image, $what: exit $code, ${bytes:-no} bytes read, ${errors:-unreadable} errors, ${skipped:-unreadable} files skipped (logged), $matches matches, $unlisted not on the list"
+  # as the list's lines, never a value; each marked when its file is listed, for another value
+  awk -F'\t' 'FILENAME == ARGV[1] { file[$1 FS $3] = 1; next } { print "  - " $1 " " $2 " " $3 (($1 FS $3) in file ? "   (a listed file, another value)" : "") }' "$work/allowed.tsv" "$out.unlisted"
+  # each file it skipped (logged), by name and the type it took it for
+  [[ $what != printable ]] || jq -rnR '[inputs | fromjson? | select((.msg // "") | ascii_downcase | test("^skipping (file|archive file|directory|symlink)"))] | .[:20][] | "  ~ \(.msg)\(if .ext then " (" + .ext + ")" else "" end): \(.path // .file // "?")"' "$out.log"
+  # the scanner's own words for an error (its messages, fixed in its code), never its details
+  jq -rnR '[inputs | fromjson? | select(((.level // "") | startswith("error")) or has("error")) | .msg] | group_by(.) | .[] | "  ! \(length) x \(.[0])"' "$out.log"
+  summary+=$'\n'"| $image | $what | ${bytes:-none} | ${errors:-?} | $matches | $unlisted |"
+  if [[ ($code != 0 && $code != 183) || $hashed != 0 || ${compared[0]} != 0 || ${compared[1]} != 0 ]] \
+    || [[ ($code == 183 && $matches == 0) || ($code == 0 && $matches != 0) ]] \
+    || ! [[ ${bytes:-} =~ ^[0-9]+$ && $bytes -gt 0 ]] || [[ ${errors:-} != 0 || $unlisted != 0 ]] \
+    || [[ $what == printable && ${skipped:-} != 0 ]]; then
+    red=1
+  fi
+}
+
+for tar in "$@"; do
+  image=$(basename "$tar" .tar)
+  mkdir -p "$work/$image/config" "$work/$image/printable"
+  if ! cfg=$(tar -xOf "$tar" manifest.json | jq -er 'if length == 1 then .[0].Config else error("not one image") end') \
+    || ! tar -xOf "$tar" "$cfg" > "$work/$image/config/config.json"; then
+    echo "::error::$image: its config could not be read"
+    red=1
+    continue
+  fi
+  scan "$image" layers "" . docker --image "file://$(realpath "$tar")"
+  scan "$image" config "" "$work/$image/config" filesystem config.json
+  if ! printable=$(python3 -I "$here/printable.py" "$tar" "$work/$image/printable"); then
+    echo "::error::$image: its files could not be read as text"
+    red=1
+  else
+    read -r files bytes_in bytes_out <<< "$printable"
+    echo "$image: $files files as their printable text, $bytes_in bytes in, $bytes_out out"
+    scan "$image" printable '^(\./)?[0-9]+/' "$work/$image/printable" filesystem .
+  fi
+  rm -rf "${work:?}/${image:?}"
+done
+
+[ -z "${GITHUB_STEP_SUMMARY:-}" ] || echo "$summary" >> "$GITHUB_STEP_SUMMARY"
+stale=$(sort -u "$work/all.tsv" | comm -13 - "$work/allowed.tsv" | wc -l)
+[ "$stale" = 0 ] || echo "::notice title=secret scan::$stale of the list's entries matched nothing here: what no image matches any more can leave the list"
+if [ "$red" != 0 ]; then
+  echo "::error title=secret scan::a match not on the list, a scanner's error, a file the text pass skipped, or a scan that read nothing: this image goes nowhere"
+  exit 1
+fi
+echo "secret scan: clean"

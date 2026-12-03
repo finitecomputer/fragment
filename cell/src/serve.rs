@@ -23,7 +23,7 @@ use fragment_core::permit::Action;
 use fragment_core::site::{ANON_COOKIE, VIEW_COOKIE};
 use fragment_core::{npub, site};
 use fragment_proto::{valid_repo_path, ErrorCode, OpCall, Role, Visibility};
-use fragment_templates::{blessed, File, CLIENT_CSS, CLIENT_JS, FILES_CSS, FILES_JS, MARKDOWN_JS, SW_JS};
+use fragment_templates::{blessed, File, ADD_CSS, ADD_JS, CLIENT_CSS, CLIENT_JS, FILES_CSS, FILES_JS, MARKDOWN_JS, SW_JS};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use worker::*;
@@ -41,6 +41,16 @@ use fragment_core::gather::Gathered;
 /// app that sent it would only get its own fragment's refusal page, which
 /// a redirect of its own gets it anyway.
 pub(crate) const REFUSAL: &str = "x-fragment-refusal";
+/// Marks the app's own answer (`app_owned`): its code's, and its site's
+/// pages and files, its own or its blessed template's. The router's
+/// `framing_floor` leaves who may frame one to the app
+/// (`answer_headers::Answered::FragmentApp`), and takes the mark off every
+/// answer. Every other answer here (the files view, `__file`, the preview
+/// image, the browser's scripts, an error) is the platform's, and gets the
+/// platform's floor. A header, since the answer passes `updating::answer`
+/// before the floor; an app that sends it gains nothing: its answers are
+/// marked anyway.
+pub(crate) const APP_ANSWER: &str = "x-fragment-app-answer";
 const VIEW_COOKIE_AGE_S: i64 = 7 * 24 * 3600;
 const ANON_COOKIE_AGE_S: i64 = 365 * 24 * 3600;
 /// Pages up to this size get Open Graph tags from `meta`.
@@ -141,6 +151,14 @@ fn content_file(resp: Response) -> CellResult<Response> {
     if site::opened_as(&content_type) == site::Opened::Page {
         h.append("content-security-policy", "sandbox")?;
     }
+    Ok(resp.with_headers(h))
+}
+
+/// The app's own answer, marked (`APP_ANSWER`). Cloned: a facet's answer
+/// has immutable headers.
+fn app_owned(resp: Response) -> CellResult<Response> {
+    let h = resp.headers().clone();
+    h.set(APP_ANSWER, "1")?;
     Ok(resp.with_headers(h))
 }
 
@@ -472,7 +490,7 @@ impl FragmentCell {
         // the share link's token is the platform's, never the app's to read
         let query = url.query().and_then(site::query_without_view).map(|q| format!("?{q}")).unwrap_or_default();
         let target = format!("{}{path}{query}", self.cfg.canonical(&caller.url, &facts.name));
-        facet.fetch(Request::new_with_init(&target, &init)?).await
+        facet.fetch(Request::new_with_init(&target, &init)?).await.and_then(app_owned)
     }
 
     /// The change feed for `fragment sync --watch`: a frame per external
@@ -513,6 +531,15 @@ impl FragmentCell {
         }
         if path == "__markdown.js" {
             return browser_asset(req, &self.env, &MARKDOWN_JS, "text/javascript; charset=utf-8").await;
+        }
+        if path == "__add.js" {
+            return browser_asset(req, &self.env, &ADD_JS, "text/javascript; charset=utf-8").await;
+        }
+        if path == "__add.css" {
+            return browser_asset(req, &self.env, &ADD_CSS, "text/css; charset=utf-8").await;
+        }
+        if let Some(resp) = self.phone(req, &facts.name, path, facts.visibility == Visibility::Public).await? {
+            return Ok(resp);
         }
         self.ensure_pins(facts).await?;
         let facts = &*facts;
@@ -646,7 +673,7 @@ impl FragmentCell {
             let (t, release) = installed.split_once('@').unwrap_or((installed.as_str(), ""));
             for candidate in site::site_candidates(path) {
                 if let Some(file) = blessed::site_file(t, &candidate) {
-                    return self.blessed_page(req, caller, facts, file, release, public).await;
+                    return self.blessed_page(req, caller, facts, file, release, public).await.and_then(app_owned);
                 }
             }
         }
@@ -702,14 +729,16 @@ impl FragmentCell {
             Some(meta) => site::page_etag(&row.last_commit, live, &site::og_tag(meta.title.as_deref())),
             None => site::file_etag(&row.last_commit),
         };
+        // the fragment's own file, its 304 too: a 304's headers join the
+        // cached answer's, so it names the framing the answer did
         if let Some(resp) = not_modified(req, &etag, cache)? {
-            return Ok(resp);
+            return app_owned(resp);
         }
         let with_etag = |mut resp: Response| -> CellResult<Response> {
             resp.headers_mut().set("content-type", mime)?;
             resp.headers_mut().set("cache-control", cache)?;
             resp.headers_mut().set("etag", &etag)?;
-            Ok(resp)
+            app_owned(resp)
         };
         if head {
             let size = pointer.map_or(row.size, |(_, size)| size);

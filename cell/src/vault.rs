@@ -25,6 +25,13 @@
 //! - **Its apps' use** (`lent`): an app of its person's that holds no
 //!   secret of its own by a name its code fills asks for the one its person
 //!   bound to it under that name (FIN-615, PR 12), toward one of its hosts.
+//! - **A grant is its life's** (FIN-678; Paul, 2026-12-01: bound to a
+//!   fragment's life, its npub, not its name). Its person grants by name;
+//!   as a secret is set, each agent and app it names is asked its life
+//!   (`lives_now`), kept in its `Secret::lives`, and each use names the
+//!   life asking (an agent's identity, an app's npub): a fragment made
+//!   again under the name uses none of it until its person sets it again
+//!   (`fragment_core::vault::life_use`).
 //! - **Its person's own keys** (M16: moved from their computer): one per
 //!   `own` provider of the catalog, its own kind (Paul, 2026-11-18), used
 //!   by each agent of theirs not narrowed from it. Its person sets or
@@ -34,14 +41,21 @@
 //!   lists them. A sign-in to one is begun and finished here (`sign_in`,
 //!   `signed_in`). A computer hands over the keys it kept before the move
 //!   (`hand_over`), and one its person set or removed since stands.
+//! - **Its agents' asks** (`asks` below; docs/secrets.md, "An agent
+//!   asks"): an agent asks its person for a secret, and the Vault keeps
+//!   the ask, shown to its person as a notice with a masked field
+//!   (`vault/notices`), which they answer from the platform's own page:
+//!   their paste comes here alone, never into a chat's records or past an
+//!   agent. The answer is a put under the Vault's own rules.
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 
 use fragment_core::catalog::Kind;
 use fragment_core::own_signin;
-use fragment_core::vault::{self as rules, Placing};
+use fragment_core::vault::{self as rules, LifeUse, Placing};
 use fragment_proto::computer::ProviderState;
-use fragment_proto::vault::{AppUse, LendSecret, Place, PutSecret, Secret, SecretRemoved};
+use fragment_proto::vault::{AnswerAsk, AppUse, AskSecret, AskState, LendSecret, Lives, Place, PutSecret, Secret, SecretAsk, SecretRemoved};
 use fragment_proto::{ErrorCode, IdentityKind};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -62,11 +76,12 @@ const SEAL_CLASS: &str = "Vault";
 /// the platform's own code calls one, and the router passes no such header.
 pub(crate) const VAULT_HEADER: &str = "x-fragment-vault";
 
-/// `vault/names`' body: which of `agents` may use which secrets.
+/// `vault/names`' body: which of `agents` may use which secrets, each its
+/// fragment's name and its life (the identity it acts as).
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NamesAsk {
-    agents: Vec<String>,
+    agents: Vec<(String, String)>,
 }
 
 /// A secret an agent may use, as its computer lists it: the agent, the
@@ -75,13 +90,15 @@ struct NamesAsk {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Usable(pub String, pub String, pub Vec<String>);
 
-/// `vault/fill`'s body: `names` for `agent`'s request to `host`, and what
-/// a signature covers: the request as it is sent (its method, its https
-/// URL, its body's SHA-256 hex; none, an empty body).
+/// `vault/fill`'s body: `names` for `agent`'s request to `host`, `life` the
+/// identity it acts as, and what a signature covers: the request as it is
+/// sent (its method, its https URL, its body's SHA-256 hex; none, an empty
+/// body).
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(crate) struct FillAsk {
     pub agent: String,
+    pub life: String,
     pub host: String,
     pub names: Vec<String>,
     pub method: String,
@@ -97,7 +114,8 @@ pub(crate) struct FillAsk {
 pub(crate) struct Filled(pub String, pub Place, pub bool);
 
 /// What a use reads of a kept `Secret`: its hosts, its place, its agents
-/// and its apps (none, in a row from before apps).
+/// and its apps (none, in a row from before apps), and the life each was
+/// granted in (none, in a row from before lives).
 #[derive(Deserialize)]
 struct Bound {
     hosts: Vec<String>,
@@ -105,12 +123,42 @@ struct Bound {
     agents: Vec<String>,
     #[serde(default)]
     apps: Vec<AppUse>,
+    #[serde(default)]
+    lives: Lives,
 }
 
-/// `vault/lent`'s body: an app, the name its code fills, and the host its
-/// fetch goes to. A tuple on the wire.
+/// Which grant a use is of (`Lives`'s halves): an agent's, or an app's.
+#[derive(Clone, Copy)]
+enum Grant {
+    Agent,
+    App,
+}
+
+impl Grant {
+    fn of(self, lives: &Lives) -> &BTreeMap<String, Option<String>> {
+        match self {
+            Grant::Agent => &lives.agents,
+            Grant::App => &lives.apps,
+        }
+    }
+
+    fn of_mut(self, lives: &mut Lives) -> &mut BTreeMap<String, Option<String>> {
+        match self {
+            Grant::Agent => &mut lives.agents,
+            Grant::App => &mut lives.apps,
+        }
+    }
+}
+
+/// `vault/lent`'s body: an app, its life (its npub), the name its code
+/// fills, and the host its fetch goes to. A tuple on the wire.
 #[derive(Serialize, Deserialize)]
-struct LendAsk(String, String, String);
+struct LendAsk(String, String, String, String);
+
+/// `vault/ended`'s body: a fragment's name, and the life of it that ended
+/// (its key). A tuple on the wire.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Ended(pub String, pub String);
 
 /// `vault/lent`'s answer: the value, and the hosts its person set it
 /// toward (the app checks its fetch against them as against its own
@@ -155,10 +203,11 @@ pub(crate) struct Handed(pub String, pub String, pub i64);
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Begun(pub String, pub String);
 
-/// The secrets each of `agents` (fragments of `person`'s) may use, toward
-/// which hosts, one `Usable` each: what a computer's view lists and its
-/// egress catches; and the own keys `person` holds (none asked: those alone).
-pub(crate) async fn names(env: &Env, person: &str, agents: &[String]) -> CellResult<Names> {
+/// The secrets each of `agents` (fragments of `person`'s, each with the
+/// identity it acts as) may use, toward which hosts, one `Usable` each:
+/// what a computer's view lists and its egress catches; and the own keys
+/// `person` holds (none asked: those alone).
+pub(crate) async fn names(env: &Env, person: &str, agents: &[(String, String)]) -> CellResult<Names> {
     crate::routed::ask_object(env, "VAULT", person, "vault/names", &NamesAsk { agents: agents.to_vec() }).await
 }
 
@@ -194,6 +243,13 @@ pub(crate) async fn sign_in(env: &Env, person: &str, provider: &str) -> CellResu
 /// (a test fleet's lever, through their computer's): how many.
 pub(crate) async fn expire_sign_ins(env: &Env, person: &str) -> CellResult<u64> {
     crate::routed::ask_object(env, "VAULT", person, "vault/expire-sign-ins", &()).await
+}
+
+/// `person`'s Vault wiped as a release from before asks wipes it (a test
+/// fleet's lever, through their computer's: a rollback's wipe): its tables
+/// made again, its asks left. How many it left.
+pub(crate) async fn wipe_as_before(env: &Env, person: &str) -> CellResult<u64> {
+    crate::routed::ask_object(env, "VAULT", person, "vault/wipe-as-before", &()).await
 }
 
 /// An own-key sign-in coming back to the browser that began it, for its
@@ -240,11 +296,19 @@ pub(crate) async fn signed_in(env: &Env, signed: &SignedIn) -> CellResult<String
     Ok(verifier)
 }
 
-/// The secret `person` bound to their app `app` under `key`, its name in
-/// the app's code, for that app's fetch to `host`: a value toward one of
-/// its hosts, or why not (none bound: `not_connected`).
-pub(crate) async fn lent(env: &Env, person: &str, app: &str, key: &str, host: &str) -> CellResult<Lent> {
-    crate::routed::ask_object(env, "VAULT", person, "vault/lent", &LendAsk(app.to_string(), key.to_string(), host.to_string())).await
+/// The secret `person` bound to their app `app` (its life `life`) under
+/// `key`, its name in the app's code, for that app's fetch to `host`: a
+/// value toward one of its hosts, or why not (none bound to this life:
+/// `not_connected`).
+pub(crate) async fn lent(env: &Env, person: &str, app: &str, life: &str, key: &str, host: &str) -> CellResult<Lent> {
+    crate::routed::ask_object(env, "VAULT", person, "vault/lent", &LendAsk(app.to_string(), life.to_string(), key.to_string(), host.to_string())).await
+}
+
+/// A life of `person`'s fragment `name` ended (`life`, its key): their
+/// Vault's grants to the name from before lives were kept are that life's
+/// from now (`VaultCell::ended`), so the name made again binds none.
+pub(crate) async fn ended(env: &Env, person: &str, name: &str, life: &str) -> CellResult<u64> {
+    crate::routed::ask_object(env, "VAULT", person, "vault/ended", &Ended(name.to_string(), life.to_string())).await
 }
 
 /// `ask`'s secrets in `person`'s Vault, each filled for its request, or
@@ -295,26 +359,35 @@ pub(crate) async fn hand_off(env: &Env, person: &str, name: &str, receipt: &str,
 }
 
 /// Removes `name` from `person`'s Vault: its answer, a `SecretRemoved`.
-pub(crate) async fn delete(env: &Env, person: &str, name: &str) -> CellResult<Vec<u8>> {
-    ask(env, person, &op_path("delete", name)?, None).await
+pub(crate) async fn delete(env: &Env, person: &str, name: &str, held: Option<&str>) -> CellResult<Vec<u8>> {
+    let body = serde_json::to_string(&held).map_err(|e| CellError::host(e.to_string()))?;
+    crate::routed::object_answer(env, "VAULT", person, &op_path("delete", name)?, body).await
 }
 
 /// `/api/vault[/{name}]`, signed by `signed`: the person's own, never an
 /// agent's (their agents use its secrets, never set or list them). The
 /// router finds their Vault, hands it the body as it came, and passes its
 /// answer on.
-pub(crate) async fn route(env: &Env, signed: &Signed, method: Method, rest: &[&str], body: &[u8]) -> CellResult<Response> {
+pub(crate) async fn route(env: &Env, url: &Url, signed: &Signed, method: Method, rest: &[&str], body: &[u8]) -> CellResult<Response> {
+    // an ask's routes are a POST, or under an id: `PUT` and `DELETE
+    // /api/vault/asks` stay a secret named `asks`'
+    if rest.first() == Some(&"asks") && (method == Method::Post || rest.len() > 1) {
+        return asks(env, signed, method, &rest[1..], body).await;
+    }
     if signed.identity.kind != IdentityKind::Person {
         return Err(CellError::new(ErrorCode::Forbidden, "a vault is its person's alone: their agents use its secrets, and never set, list or remove one"));
     }
     let person = signed.identity.id.as_str();
     let answer = match (method, rest) {
-        (Method::Get, []) => ask(env, person, "vault/list", None).await?,
+        (Method::Get, []) => return json_bytes(ask(env, person, "vault/list", None).await?),
         (Method::Put, [name]) => {
             let raw: Box<RawValue> = crate::json_body(body)?;
             put(env, person, name, &raw).await?
         }
-        (Method::Delete, [name]) => delete(env, person, name).await?,
+        (Method::Delete, [name]) => {
+            let held = url.query_pairs().find(|(k, _)| k == "held").map(|(_, v)| v.into_owned());
+            delete(env, person, name, held.as_deref()).await?
+        }
         (Method::Put, [name, "apps", app]) => {
             // of its form before any route is built (`op_path`)
             if !fragment_proto::valid_fragment_name(app) {
@@ -325,20 +398,135 @@ pub(crate) async fn route(env: &Env, signed: &Signed, method: Method, rest: &[&s
         }
         (m, _) => return Err(CellError::new(ErrorCode::NotFound, format!("no route {} /api/vault/{}", m.as_ref(), rest.join("/")))),
     };
+    // set or removed: a waiting ask's card may change with it (Save, or Decline alone)
+    tell(env, person).await;
     json_bytes(answer)
 }
 
+/// What an ask carries into its person's Vault: the agent fragment that
+/// asked, what its card calls it (its title, else its label), its
+/// picture, the ask, and the life it asked as (its identity: what an
+/// answer grants, FIN-678). A tuple on the wire.
+#[derive(Serialize, Deserialize)]
+struct Asked(String, String, Option<String>, AskSecret, String);
+
+/// An ask's id: 32 lower-case hex, refused (404) before any route is
+/// built from it.
+fn ask_id(id: &str) -> CellResult<&str> {
+    match rules::ask_id_ok(id) {
+        true => Ok(id),
+        false => Err(CellError::new(ErrorCode::NotFound, format!("{id:?} is no ask"))),
+    }
+}
+
+/// Who an agent's ask is: the agent `signed` is, its owner, its fragment,
+/// and (`named`: as its card shows it) its title, else its label, and its
+/// picture. Its reads of an ask name none (it polls).
+async fn asker(env: &Env, signed: &Signed, named: bool) -> CellResult<(String, String, String, Option<String>)> {
+    if signed.identity.kind != IdentityKind::Agent {
+        return Err(CellError::new(ErrorCode::Forbidden, "an ask is an agent's, of its person: you set your own secrets (PUT /api/vault/{secret})"));
+    }
+    let id = signed.identity.id.as_str();
+    let owner = signed.identity.owner.clone().ok_or_else(|| CellError::host(format!("agent {id} has no owner")))?;
+    let mut profiles = crate::ask_registry(env, &crate::registry::calls::Profiles { ids: vec![id.to_string()], emails_of: vec![] }).await?.profiles;
+    if named {
+        crate::share::name_agents(env, &mut profiles).await;
+    }
+    let p = profiles.remove(id);
+    let fragment = p.as_ref().and_then(|p| p.fragment.clone()).ok_or_else(|| CellError::new(ErrorCode::Conflict, format!("{id} is no agent made from an agent fragment: only such an agent asks its person for a secret")))?;
+    let label = fragment.split("--").next().unwrap_or(&fragment).to_string();
+    let title = p.as_ref().and_then(|p| p.title.clone().or_else(|| p.name.clone())).unwrap_or(label);
+    Ok((owner, fragment, title, p.and_then(|p| p.picture)))
+}
+
+/// Tells `person`'s open pages that what they are told changed (an ask
+/// made or ended): logged, never failed; a page that missed it reads its
+/// notices again as it reconnects.
+async fn tell(env: &Env, person: &str) {
+    if let Err(e) = crate::principal::ask(env, person, &crate::principal::calls::Changed {}).await {
+        console_error!("{}", serde_json::json!({ "vault": "told", "error": e.message }));
+    }
+}
+
+/// `/api/vault/asks[/{id}[/decline]]`: an agent asks its person (`POST`)
+/// and reads how its ask stands (`GET {id}`); its person answers (`POST
+/// {id}`, their paste) or declines (`POST {id}/decline`) from the
+/// card the platform draws. Each answer is a `SecretAsk`, never a value.
+async fn asks(env: &Env, signed: &Signed, method: Method, rest: &[&str], body: &[u8]) -> CellResult<Response> {
+    let answer = match (method, rest) {
+        (Method::Post, []) => {
+            let (owner, fragment, title, picture) = asker(env, signed, true).await?;
+            let ask: AskSecret = crate::json_body(body)?;
+            // its life too, its identity as it asks: what an answer grants (FIN-678)
+            let body = serde_json::to_string(&Asked(fragment, title, picture, ask, signed.identity.id.clone())).map_err(|e| CellError::host(e.to_string()))?;
+            let made = crate::routed::object_answer(env, "VAULT", &owner, "vault/ask", body).await?;
+            tell(env, &owner).await;
+            made
+        }
+        (Method::Get, [id]) => {
+            let (owner, fragment, ..) = asker(env, signed, false).await?;
+            let body = serde_json::to_string(&fragment).map_err(|e| CellError::host(e.to_string()))?;
+            crate::routed::object_answer(env, "VAULT", &owner, &format!("vault/asked/{}", ask_id(id)?), body).await?
+        }
+        (Method::Post, [id, verb @ ..]) if verb.is_empty() || verb == ["decline"] => {
+            if signed.identity.kind != IdentityKind::Person {
+                return Err(CellError::new(ErrorCode::Forbidden, "only the person asked answers an ask, from the platform's own page: never an agent"));
+            }
+            let person = signed.identity.id.as_str();
+            let id = ask_id(id)?;
+            let ended = match verb.is_empty() {
+                true => {
+                    let raw: Box<RawValue> = crate::json_body(body)?;
+                    ask(env, person, &format!("vault/answer/{id}"), Some(&raw)).await?
+                }
+                false => ask(env, person, &format!("vault/decline/{id}"), None).await?,
+            };
+            tell(env, person).await;
+            ended
+        }
+        (m, _) => return Err(CellError::new(ErrorCode::NotFound, format!("no route {} /api/vault/asks/{}", m.as_ref(), rest.join("/")))),
+    };
+    json_bytes(answer)
+}
+
+/// `GET /api/notices`, the Vault's part (`notices::route`): `person`'s
+/// asks still waiting, each a card with its field, or, for a client that
+/// draws none (`fields` false), its link (`rules::linked`). Its bytes, a
+/// `NoticeList`.
+pub(crate) async fn notices(env: &Env, person: &str, fields: bool) -> CellResult<Vec<u8>> {
+    ask(env, person, if fields { "vault/notices" } else { "vault/notices/linked" }, None).await
+}
+
 // exported by the cell's build alone (lib.rs, "Two Workers, one crate")
-#[cfg_attr(not(feature = "admin"), durable_object)]
+#[cfg_attr(feature = "cell", durable_object)]
 pub struct VaultCell {
     state: State,
     env: Env,
     cfg: &'static Config,
     schema: crate::schema::Schema,
     wiped: Cell<bool>,
+    /// Its state as JavaScript has it, for what workers-rs binds no way to
+    /// (`storage.kv`: its asks).
+    raw: JsValue,
 }
 
-#[cfg(not(feature = "admin"))]
+/// An ask as its person's Vault keeps it: the key `ask:<id>` of the
+/// Vault's key-value storage (`js::kv_*`), not a table's row. So the
+/// Vault's schema has no step for asks, and a release from before them,
+/// which never reads these keys, still serves the Vault after a rollback
+/// (docs/secrets.md, "An agent asks"). At most `rules::ASKS_KEPT_MAX`.
+#[derive(Serialize, Deserialize)]
+struct KeptAsk {
+    ask: Asked,
+    at: i64,
+    expires: i64,
+    state: AskState,
+}
+
+/// The prefix of each kept ask's key.
+const ASK_KEY: &str = "ask:";
+
+#[cfg(feature = "cell")]
 impl DurableObject for VaultCell {
     fn new(state: State, env: Env) -> Self {
         let raw: JsValue = state._inner().into();
@@ -347,7 +535,7 @@ impl DurableObject for VaultCell {
         let schema = crate::schema::Schema::start(&raw, sql.clone(), &fragment_core::migrate::VAULT, &state.id().to_string());
         let wiped = schema.wiped(&sql);
         let cfg = Config::from_env(&env);
-        VaultCell { state, env, cfg, schema, wiped: Cell::new(wiped) }
+        VaultCell { state, env, cfg, schema, wiped: Cell::new(wiped), raw }
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
@@ -379,6 +567,12 @@ impl VaultCell {
 
     async fn route(&self, mut req: Request) -> CellResult<Response> {
         let path = req.path();
+        // a release from before asks, rolled back to, wipes the tables
+        // alone and leaves the asks kept beside them: a wiped Vault deletes
+        // any it still keeps, before anything reads it
+        if self.wiped.get() {
+            self.forget_asks()?;
+        }
         // a wipe ends a vault that refuses its schema too
         if let Some(route) = path.strip_prefix("/wipe/") {
             // only a wipe's orchestrator sets the header (routed.rs `marker`)
@@ -392,22 +586,34 @@ impl VaultCell {
         }
         self.schema.ready()?;
         let answer = match path.trim_start_matches('/').split('/').collect::<Vec<_>>()[..] {
-            ["vault", "put", name] => self.put(name, &crate::json_body(&req.bytes().await?)?, None).await?,
+            ["vault", "put", name] => self.put(name, &crate::json_body(&req.bytes().await?)?, None, None, None).await?,
             ["vault", "handoff", name] => {
                 let HandOff(receipt, put) = crate::json_body(&req.bytes().await?)?;
-                self.put(name, &put, Some(&receipt)).await?
+                self.put(name, &put, Some(&receipt), None, None).await?
             }
             ["vault", "list"] => self.list()?,
-            ["vault", "delete", name] => self.delete(name)?,
+            ["vault", "delete", name] => self.delete(name, crate::json_body::<Option<String>>(&req.bytes().await?)?.as_deref())?,
             ["vault", "names"] => self.names(&crate::json_body(&req.bytes().await?)?)?,
+            ["vault", "ask"] => self.ask(crate::json_body(&req.bytes().await?)?)?,
+            ["vault", "asked", id] => self.asked(id, &crate::json_body::<String>(&req.bytes().await?)?)?,
+            ["vault", "answer", id] => self.answer(id, crate::json_body(&req.bytes().await?)?).await?,
+            ["vault", "decline", id] => self.decline(id)?,
+            ["vault", "notices"] => self.notices(true)?,
+            ["vault", "notices", "linked"] => self.notices(false)?,
             ["vault", "fill"] => self.fill(&crate::json_body(&req.bytes().await?)?).await?,
             ["vault", "lent"] => self.lent(crate::json_body(&req.bytes().await?)?).await?,
-            ["vault", "lend", name, app] => self.lend(name, app, crate::json_body(&req.bytes().await?)?)?,
+            ["vault", "lend", name, app] => self.lend(name, app, crate::json_body(&req.bytes().await?)?).await?,
+            ["vault", "ended"] => self.ended(crate::json_body(&req.bytes().await?)?)?,
             ["vault", "own", provider] => self.own_put(provider, crate::json_body(&req.bytes().await?)?).await?,
             ["vault", "own-keys"] => self.own_keys(crate::json_body(&req.bytes().await?)?).await?,
             ["vault", "own-handover"] => self.hand_over(crate::json_body(&req.bytes().await?)?).await?,
             ["vault", "sign-in", provider] => self.sign_in(provider).await?,
             ["vault", "signed-in", provider] => self.signed_in(provider, &crate::json_body::<String>(&req.bytes().await?)?).await?,
+            ["vault", "wipe-as-before"] if self.cfg.test_hooks => {
+                // as a release from before asks wipes: the tables alone
+                self.wipe_tables()?;
+                js::kv_list(&self.raw, ASK_KEY)?.len().to_string()
+            }
             ["vault", "expire-sign-ins"] if self.cfg.test_hooks => {
                 // as ten minutes would leave them: each row stays, refused by its expiry
                 self.sql().exec("UPDATE own_signins SET expires_at = ?", vec![SqlStorageValue::Integer(js::now_ms())])?;
@@ -419,11 +625,15 @@ impl VaultCell {
     }
 
     /// `put` checked, sealed and kept under `name`: its `Secret` as JSON;
-    /// with no value, `place`. A hand-off's (`receipt`) is put once, its receipt kept in the same
-    /// turn (two writes with no wait between, which the object commits
-    /// together); again, it puts nothing and answers `{}`. Nor does it take
-    /// the name of a secret bound to other agents.
-    async fn put(&self, name: &str, put: &PutSecret, receipt: Option<&str>) -> CellResult<String> {
+    /// with no value, `place`. With `put.held`, only onto the secret as its
+    /// writer read it (a new one, for `none`): one changed since is refused
+    /// (409), nothing written, checked before sealing and again in the turn
+    /// that writes. A hand-off's (`receipt`) is put once, its receipt kept
+    /// in the same turn (two writes with no wait between, which the object
+    /// commits together); again, it puts nothing and answers `{}`. Nor does
+    /// it take the name of a secret bound to other agents.
+    /// The lives it grants: `lives_granted`.
+    async fn put(&self, name: &str, put: &PutSecret, receipt: Option<&str>, still: Option<&dyn Fn() -> CellResult<()>>, given: Option<Lives>) -> CellResult<String> {
         let wiped = || CellError::new(ErrorCode::Forbidden, "this person was wiped: their vault keeps nothing");
         if self.wiped.get() {
             return Err(wiped());
@@ -432,23 +642,31 @@ impl VaultCell {
         if receipt.map(received).transpose()? == Some(true) {
             return Ok("{}".into());
         }
+        self.still_held(name, put.held.as_deref())?;
         let Some(value) = put.value.as_deref() else {
             if receipt.is_some() {
                 return Err(CellError::invalid("a hand-off carries its value"));
             }
-            return self.place(name, put);
+            return self.place(name, put, still, given).await;
         };
         // with a value, what is held is not read by the rules
         let checked = rules::check(name, put, None, &self.cfg.providers, self.cfg.egress_local).map_err(|e| CellError::invalid(e.to_string()))?;
         if checked.placing == Placing::Nip98 && fragment_nip98::Keys::from_secret_hex(value).is_none() {
             return Err(CellError::invalid(format!("a secret's value: {}", rules::NOSTR_KEY)));
         }
-        // sealed first (reading the host secret may yield): the checks and
-        // the write below share one turn, and a wipe that ended meanwhile
-        // stops it
+        // the lives it grants, and its seal, first (each may yield): the
+        // checks and the write below share one turn, and a wipe that ended
+        // meanwhile stops it
+        let kept: Option<Secret> = self.rows("SELECT secret FROM secrets WHERE name = ?", vec![name.into()])?.first().map(stored).transpose()?;
+        let lives = self.lives_granted(kept.as_ref(), &checked, put, given).await?;
         let sealed = crate::keys::seal(&self.env, &self.scope(), value.as_bytes()).await?;
         if self.wiped.get() {
             return Err(wiped());
+        }
+        // what its caller read before the wait, read again in the turn that writes
+        self.still_held(name, put.held.as_deref())?;
+        if let Some(still) = still {
+            still()?;
         }
         let existing = self.rows("SELECT secret FROM secrets WHERE name = ?", vec![name.into()])?;
         if let Some(r) = receipt {
@@ -463,13 +681,12 @@ impl VaultCell {
                 }
             }
         }
-        let exists = !existing.is_empty();
-        let held = self.rows("SELECT COUNT(*) AS n FROM secrets", vec![])?.first().and_then(|r| r["n"].as_u64()).unwrap_or(0);
-        if !exists && held >= rules::SECRETS_MAX as u64 {
-            return Err(CellError::invalid(format!("a vault keeps at most {} secrets: remove one first", rules::SECRETS_MAX)));
+        if existing.is_empty() {
+            self.room_for_one_more()?;
         }
+        self.room(name, &checked.hosts)?;
         self.binds_alone(name, &checked.apps)?;
-        let secret = Secret { name: name.to_string(), hosts: checked.hosts, place: checked.place, agents: checked.agents, apps: checked.apps, set_at: js::now_ms() };
+        let secret = Secret { name: name.to_string(), hosts: checked.hosts, place: checked.place, agents: checked.agents, apps: checked.apps, lives, set_at: js::now_ms(), revision: None };
         let text = serde_json::to_string(&secret).map_err(|e| CellError::host(format!("a secret's JSON: {e}")))?;
         // a value set again ends any claim a move left (the move is gone,
         // FIN-615 PR 13; a release before it, rolled back to, reads the
@@ -477,43 +694,104 @@ impl VaultCell {
         // move's claim column")
         self.sql().exec(
             "INSERT INTO secrets (name, sealed, secret) VALUES (?, ?, ?) ON CONFLICT (name) DO UPDATE SET sealed = excluded.sealed, secret = excluded.secret, claim = NULL",
-            vec![name.into(), sealed.into(), text.as_str().into()],
+            vec![name.into(), sealed.as_str().into(), text.as_str().into()],
         )?;
         if let Some(r) = receipt {
             self.sql().exec("INSERT INTO receipts (key, at) VALUES (?, ?)", vec![r.into(), SqlStorageValue::Integer(js::now_ms())])?;
         }
-        Ok(text)
+        answered(&sealed, &text)
+    }
+
+    /// With `read`, verifies `name` still holds that revision (`"none"` for
+    /// none), or refuses (409) so nothing is written over a change since.
+    fn still_held(&self, name: &str, read: Option<&str>) -> CellResult<()> {
+        let Some(read) = read else { return Ok(()) };
+        match self.held_at(name)?.1 == read {
+            true => Ok(()),
+            false if read == "none" => Err(CellError::new(ErrorCode::Conflict, format!("you already keep {name}: open it to change it"))),
+            false => Err(CellError::new(ErrorCode::Conflict, format!("{name} changed since you read it: look at it again"))),
+        }
     }
 
     /// `name`, set again with no value: the value held kept as it is, never
     /// opened (its seal untouched), and only where it goes set, its `setAt`
-    /// its value's own. One turn: nothing here yields, so nothing is put or
-    /// removed between its read and its write. One not held is refused,
-    /// never made.
-    fn place(&self, name: &str, put: &PutSecret) -> CellResult<String> {
-        let rows = self.rows("SELECT secret FROM secrets WHERE name = ?", vec![name.into()])?;
-        let held: Option<Secret> = rows.first().map(stored).transpose()?;
-        let checked = rules::check(name, put, held.as_ref().map(|s| &s.place), &self.cfg.providers, self.cfg.egress_local).map_err(|e| CellError::invalid(e.to_string()))?;
-        let held = held.ok_or_else(|| CellError::host("the rules kept a value for a secret not held"))?;
+    /// its value's own, granted to the lives its agents and apps hold now.
+    /// Checked once to name them, and again in one turn with its write,
+    /// after their lives are read: nothing yields between that read and
+    /// write, so nothing is put or removed between them. One not held is
+    /// refused, never made. What its caller read before the wait is read
+    /// again in the turn that writes: the revision it names (`held`), and
+    /// `still` (an ask's Allow: `answer`). The lives it grants:
+    /// `lives_granted`.
+    async fn place(&self, name: &str, put: &PutSecret, still: Option<&dyn Fn() -> CellResult<()>>, given: Option<Lives>) -> CellResult<String> {
+        let checked = || -> CellResult<(Secret, rules::Checked, String)> {
+            let rows = self.rows("SELECT sealed, secret FROM secrets WHERE name = ?", vec![name.into()])?;
+            let held: Option<Secret> = rows.first().map(stored).transpose()?;
+            let sealed = rows.first().and_then(|r| r["sealed"].as_str()).unwrap_or_default().to_string();
+            let checked = rules::check(name, put, held.as_ref().map(|s| &s.place), &self.cfg.providers, self.cfg.egress_local).map_err(|e| CellError::invalid(e.to_string()))?;
+            Ok((held.ok_or_else(|| CellError::host("the rules kept a value for a secret not held"))?, checked, sealed))
+        };
+        let lives = {
+            let (held, checked, _) = checked()?;
+            self.lives_granted(Some(&held), &checked, put, given).await?
+        };
+        self.still_held(name, put.held.as_deref())?;
+        if let Some(still) = still {
+            still()?;
+        }
+        let (held, checked, sealed) = checked()?;
+        self.room(name, &checked.hosts)?;
         self.binds_alone(name, &checked.apps)?;
-        let secret = Secret { name: name.to_string(), hosts: checked.hosts, place: checked.place, agents: checked.agents, apps: checked.apps, set_at: held.set_at };
+        let secret = Secret { name: name.to_string(), hosts: checked.hosts, place: checked.place, agents: checked.agents, apps: checked.apps, lives, set_at: held.set_at, revision: None };
         let text = serde_json::to_string(&secret).map_err(|e| CellError::host(format!("a secret's JSON: {e}")))?;
         self.sql().exec("UPDATE secrets SET secret = ? WHERE name = ?", vec![text.as_str().into(), name.into()])?;
-        Ok(text)
+        answered(&sealed, &text)
     }
 
-    /// `name` lent to `app` under `lend.key`, nothing else of it changed:
-    /// its `Secret`'s JSON. Read and written in one turn (nothing here
-    /// yields), so what its person set meanwhile stands, and one not held
-    /// is 404, never made.
-    fn lend(&self, name: &str, app: &str, lend: LendSecret) -> CellResult<String> {
-        let rows = self.rows("SELECT secret FROM secrets WHERE name = ?", vec![name.into()])?;
+    /// Whether the Vault has room for one more secret (`rules::SECRETS_MAX`).
+    fn room_for_one_more(&self) -> CellResult<()> {
+        let held = self.rows("SELECT COUNT(*) AS n FROM secrets", vec![])?.first().and_then(|r| r["n"].as_u64()).unwrap_or(0);
+        if held >= rules::SECRETS_MAX as u64 {
+            return Err(CellError::invalid(format!("a vault keeps at most {} secrets: remove one first", rules::SECRETS_MAX)));
+        }
+        Ok(())
+    }
+
+    /// Whether `name`, going to `hosts`, keeps the Vault within its hosts
+    /// (`rules::room`): read in the turn that writes it.
+    fn room(&self, name: &str, hosts: &[String]) -> CellResult<()> {
+        let (mut others, mut held) = (vec![], vec![]);
+        for r in self.rows("SELECT name, secret FROM secrets", vec![])? {
+            let s: Bound = stored(&r)?;
+            if r["name"].as_str() != Some(name) {
+                others.extend(s.hosts.iter().cloned());
+            }
+            held.extend(s.hosts);
+        }
+        rules::room(hosts, &others, &held).map_err(|e| CellError::invalid(e.to_string()))
+    }
+
+    /// `name` lent to `app` under `lend.key`, granted to the life `app`
+    /// holds now, nothing else of it changed: its `Secret`'s JSON with its
+    /// new revision. Read and written in one turn after that life is read
+    /// (nothing yields between them), so what its person set meanwhile
+    /// stands, and one not held is 404, never made.
+    async fn lend(&self, name: &str, app: &str, lend: LendSecret) -> CellResult<String> {
+        if !fragment_proto::valid_fragment_name(app) {
+            return Err(CellError::invalid("a secret is lent to an app by its fragment's name (label--suffix)"));
+        }
+        let mut lives = self.lives_now(&[app]).await?;
+        let rows = self.rows("SELECT sealed, secret FROM secrets WHERE name = ?", vec![name.into()])?;
         let mut held: Secret = rows.first().map(stored).transpose()?.ok_or_else(|| CellError::new(ErrorCode::NotFound, format!("no secret {name} in your vault (GET /api/vault lists them)")))?;
+        let sealed = rows.first().and_then(|r| r["sealed"].as_str()).unwrap_or_default().to_string();
         held.apps = rules::lend(&held.apps, &held.place, app, &lend.key).map_err(|e| CellError::invalid(e.to_string()))?;
+        held.revision = None;
+        // the app's grant alone: an agent's of the same name keeps its own life
+        held.lives.apps.append(&mut lives);
         self.binds_alone(name, &held.apps)?;
         let text = serde_json::to_string(&held).map_err(|e| CellError::host(format!("a secret's JSON: {e}")))?;
         self.sql().exec("UPDATE secrets SET secret = ? WHERE name = ?", vec![text.as_str().into(), name.into()])?;
-        Ok(text)
+        answered(&sealed, &text)
     }
 
     /// `apps`, refused (409) where another secret held binds one of them
@@ -531,12 +809,15 @@ impl VaultCell {
         }
     }
 
-    /// Every secret held, by name, as `SecretList`'s JSON: the texts kept,
-    /// never a value.
+    /// Every secret held, by name, as `SecretList`'s JSON: what each says
+    /// and its revision, never a value.
     fn list(&self) -> CellResult<String> {
-        let rows = self.rows("SELECT secret FROM secrets ORDER BY name", vec![])?;
+        let rows = self.rows("SELECT sealed, secret FROM secrets ORDER BY name", vec![])?;
         assert!(rows.len() <= rules::SECRETS_MAX, "a vault keeps at most SECRETS_MAX secrets");
-        let texts: Vec<&str> = rows.iter().filter_map(|r| r["secret"].as_str()).collect();
+        let mut texts = Vec::with_capacity(rows.len());
+        for row in &rows {
+            texts.push(answered(row["sealed"].as_str().unwrap_or_default(), row["secret"].as_str().unwrap_or_default())?);
+        }
         Ok(format!("{{\"secrets\":[{}]}}", texts.join(",")))
     }
 
@@ -555,7 +836,8 @@ impl VaultCell {
                 continue;
             }
             let name = r["name"].as_str().unwrap_or_default();
-            for a in s.agents.iter().filter(|a| b.agents.contains(a)) {
+            // each agent asked about that is named, in a life it may use it in
+            for (a, _) in b.agents.iter().filter(|(a, life)| s.agents.contains(a) && rules::life_use(&s.lives.agents, a, life) != LifeUse::Not) {
                 usable.push(Usable(a.clone(), name.to_string(), s.hosts.clone()));
             }
         }
@@ -715,12 +997,18 @@ impl VaultCell {
         }
         let mut out = Vec::with_capacity(b.names.len());
         for name in &b.names {
+            // a grant from before lives were kept, bound to this life first;
+            // from here to the value's open nothing yields
+            self.bind_legacy(name, Grant::Agent, &b.agent, &b.life)?;
             let rows = self.rows("SELECT sealed, secret FROM secrets WHERE name = ?", vec![name.as_str().into()])?;
             let not_its = || CellError::new(ErrorCode::NotConnected, format!("{name} is no secret of {}'s: its person keeps it in their vault, for this agent (PUT /api/vault/{name})", b.agent));
             let row = rows.first().ok_or_else(not_its)?;
             let s: Bound = stored(row)?;
             if !s.agents.contains(&b.agent) {
                 return Err(not_its());
+            }
+            if rules::life_use(&s.lives.agents, &b.agent, &b.life) != LifeUse::Its {
+                return Err(not_lifes(name, &b.agent));
             }
             if s.hosts.is_empty() {
                 return Err(CellError::new(ErrorCode::NotConnected, format!("{name} is parked: it goes to no host until its person sets one")));
@@ -752,24 +1040,35 @@ impl VaultCell {
     /// hosts: an app's run is read by whoever may read the app, and both are
     /// its person's to know. A value opens here and goes to the app's egress
     /// alone.
-    async fn lent(&self, LendAsk(app, key, host): LendAsk) -> CellResult<String> {
+    async fn lent(&self, LendAsk(app, life, key, host): LendAsk) -> CellResult<String> {
         let want = AppUse { app, key };
-        let rows = self.rows("SELECT name, sealed, secret FROM secrets ORDER BY name", vec![])?;
-        let mut bound = None;
-        for r in &rows {
-            let s: Bound = stored(r)?;
-            if s.apps.contains(&want) {
-                bound = Some((r, s));
-                break;
+        // its life's alone: a name made again is lent none (the same words,
+        // which name no secret: an app's run is read by whoever reads it)
+        let lends_none = || CellError::new(ErrorCode::NotConnected, format!("its owner's vault lends {} no {}", want.app, want.key));
+        let bound = |rows: &[Value]| -> CellResult<Option<usize>> {
+            for (i, r) in rows.iter().enumerate() {
+                if stored::<Bound>(r)?.apps.contains(&want) {
+                    return Ok(Some(i));
+                }
             }
-        }
-        let Some((row, s)) = bound else {
-            return Err(CellError::new(ErrorCode::NotConnected, format!("its owner's vault lends {} no {}", want.app, want.key)));
+            Ok(None)
         };
+        let read = self.rows("SELECT name, secret FROM secrets ORDER BY name", vec![])?;
+        let Some(at) = bound(&read)? else { return Err(lends_none()) };
+        let name = read[at]["name"].as_str().unwrap_or_default().to_string();
+        // a grant from before lives were kept, bound to this life first;
+        // from here to the value's open nothing yields
+        self.bind_legacy(&name, Grant::App, &want.app, &life)?;
+        let rows = self.rows("SELECT name, sealed, secret FROM secrets WHERE name = ?", vec![name.as_str().into()])?;
+        let row = rows.first().ok_or_else(lends_none)?;
+        let s: Bound = stored(row)?;
+        if !s.apps.contains(&want) || rules::life_use(&s.lives.apps, &want.app, &life) != LifeUse::Its {
+            return Err(lends_none());
+        }
+        let name = name.as_str();
         if s.hosts.is_empty() || !s.hosts.contains(&host) || s.place.sign.is_some() {
             return Err(CellError::new(ErrorCode::Forbidden, format!("{} is lent toward other hosts than this fetch's", want.key)));
         }
-        let name = row["name"].as_str().unwrap_or_default();
         let sealed = row["sealed"].as_str().unwrap_or_default().to_string();
         let opened = crate::keys::open(&self.env, &self.scope(), &sealed).await?;
         if let Some(resealed) = opened.resealed {
@@ -778,6 +1077,95 @@ impl VaultCell {
         }
         let value = String::from_utf8(opened.plaintext).map_err(|_| CellError::host("a secret that is not text"))?;
         serde_json::to_string(&Lent(value, s.hosts)).map_err(|e| CellError::host(e.to_string()))
+    }
+
+    /// The life each of `named` (fragments' names) holds now (fragment/
+    /// calls.rs `LifeOf`), none for one no fragment holds: what a grant to
+    /// them binds as it is set (FIN-678), asked side by side. One that
+    /// cannot be asked fails the set, never grants it to no life.
+    async fn lives_now(&self, named: &[&str]) -> CellResult<BTreeMap<String, Option<String>>> {
+        let asked = named.iter().map(|n| crate::fragment::call(&self.env, n, &crate::fragment::calls::LifeOf {}));
+        let mut lives = BTreeMap::new();
+        for (n, life) in named.iter().zip(futures_util::future::join_all(asked).await) {
+            lives.insert(n.to_string(), life?);
+        }
+        Ok(lives)
+    }
+
+    /// The lives a write grants: `given` (an ask's answer); else, for one
+    /// naming the revision it read (`held`: Settings), each name `kept`
+    /// already grants keeps its life, and each it adds or renews is granted
+    /// its life now (`rules::edit_lives`), so an edit renews a grant to a
+    /// fragment made again since only when its person turns it on again;
+    /// else (the CLI's set again) each named fragment's life now
+    /// (`lives_for`). Its caller checks `held` again in the turn that
+    /// writes, so `kept` is the secret as that write finds it.
+    async fn lives_granted(&self, kept: Option<&Secret>, checked: &rules::Checked, put: &PutSecret, given: Option<Lives>) -> CellResult<Lives> {
+        if let Some(lives) = given {
+            return Ok(lives);
+        }
+        if put.held.is_none() {
+            return self.lives_for(checked).await;
+        }
+        let now = self.lives_now(&rules::edit_asks(kept, checked)).await?;
+        Ok(rules::edit_lives(kept, checked, &now))
+    }
+
+    /// The lives a checked secret grants (`lives_now`): its agents' and its
+    /// apps', each grant's own, every fragment asked once.
+    async fn lives_for(&self, checked: &rules::Checked) -> CellResult<Lives> {
+        let (agents, apps) = checked.named();
+        let mut all: Vec<&str> = agents.iter().chain(apps.iter()).copied().collect();
+        all.sort_unstable();
+        all.dedup();
+        let now = self.lives_now(&all).await?;
+        let pick = |names: &[&str]| names.iter().map(|n| (n.to_string(), now[*n].clone())).collect();
+        Ok(Lives { agents: pick(&agents), apps: pick(&apps) })
+    }
+
+    /// The secret `name`'s grant (`grant`) to `fragment`, from before lives
+    /// were kept (`LifeUse::Binds`), bound to `life`, the one asking: the
+    /// life holding the name, as master's release gave it. A life of the
+    /// name's that ended since marked it as its own (`ended`), so it binds
+    /// no life made after. Written over the row read alone, so what its
+    /// person set meanwhile stands; in its caller's turn (nothing here
+    /// yields). Any other grant, or a secret not held, is left to the use
+    /// that reads it next.
+    fn bind_legacy(&self, name: &str, grant: Grant, fragment: &str, life: &str) -> CellResult<()> {
+        let rows = self.rows("SELECT secret FROM secrets WHERE name = ?", vec![name.into()])?;
+        let Some(row) = rows.first() else { return Ok(()) };
+        let mut secret: Secret = stored(row)?;
+        let named = match grant {
+            Grant::Agent => secret.agents.iter().any(|a| a == fragment),
+            Grant::App => secret.apps.iter().any(|a| a.app == fragment),
+        };
+        if !named || rules::life_use(grant.of(&secret.lives), fragment, life) != LifeUse::Binds {
+            return Ok(());
+        }
+        grant.of_mut(&mut secret.lives).insert(fragment.to_string(), Some(life.to_string()));
+        let bound = serde_json::to_string(&secret).map_err(|e| CellError::host(format!("a secret's JSON: {e}")))?;
+        self.sql().exec("UPDATE secrets SET secret = ? WHERE name = ? AND secret = ?", vec![bound.as_str().into(), name.into(), row["secret"].as_str().unwrap_or_default().into()])?;
+        Ok(())
+    }
+
+    /// A life of the fragment `name` ended (`life`, its key: fragment.rs
+    /// `delete`): every grant to the name from before lives were kept is
+    /// marked as that life's (`fragment_core::vault::ended`), so the name
+    /// made again binds none of it. In one turn. How many secrets it marked.
+    fn ended(&self, Ended(name, life): Ended) -> CellResult<String> {
+        if !fragment_proto::valid_fragment_name(&name) || life.is_empty() {
+            return Err(CellError::invalid("an ended life is a fragment's name and its key"));
+        }
+        let mut marked = 0;
+        for row in self.rows("SELECT name, secret FROM secrets ORDER BY name", vec![])? {
+            let mut secret: Secret = stored(&row)?;
+            if rules::ended(&secret.agents, &secret.apps, &mut secret.lives, &name, &life) {
+                let text = serde_json::to_string(&secret).map_err(|e| CellError::host(format!("a secret's JSON: {e}")))?;
+                self.sql().exec("UPDATE secrets SET secret = ? WHERE name = ?", vec![text.as_str().into(), row["name"].as_str().unwrap_or_default().into()])?;
+                marked += 1;
+            }
+        }
+        Ok(marked.to_string())
     }
 
     /// A NIP-98 event over `b`'s request, by the Nostr key `key`, as it goes
@@ -804,39 +1192,290 @@ impl VaultCell {
     }
 
     /// `name` removed: `SecretRemoved`'s JSON.
-    fn delete(&self, name: &str) -> CellResult<String> {
+    fn delete(&self, name: &str, held: Option<&str>) -> CellResult<String> {
+        if let Some(read) = held {
+            if self.held_at(name)?.1 != read {
+                return Err(CellError::new(ErrorCode::Conflict, format!("{name} changed since you read it: look at it again")));
+            }
+        }
         let removed = !self.rows("SELECT name FROM secrets WHERE name = ?", vec![name.into()])?.is_empty();
         self.sql().exec("DELETE FROM secrets WHERE name = ?", vec![name.into()])?;
         serde_json::to_string(&SecretRemoved { name: name.to_string(), removed }).map_err(|e| CellError::host(e.to_string()))
     }
 
+    /// Asks that waited past their time, ended so; and those ended an
+    /// hour, forgotten. Each ask's read and write runs it first.
+    fn expire(&self, now: i64) -> CellResult<()> {
+        for (id, mut kept) in self.kept_asks()? {
+            let state = if kept.state == AskState::Waiting && kept.expires <= now { AskState::Expired } else { kept.state };
+            if state != AskState::Waiting && kept.expires <= now - rules::ASK_KEPT_MS {
+                js::kv_delete(&self.raw, &format!("{ASK_KEY}{id}"))?;
+            } else if state != kept.state {
+                kept.state = state;
+                self.keep_ask(&id, &kept)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Every table made again empty, with the row that says it was wiped:
+    /// a wipe's, its asks apart (`forget_asks`).
+    fn wipe_tables(&self) -> CellResult<()> {
+        let sql = self.sql();
+        crate::schema::remake(sql.clone(), &fragment_core::migrate::VAULT)?;
+        if !self.wiped.get() {
+            sql.exec("INSERT INTO wiped (at) VALUES (?)", vec![SqlStorageValue::Integer(js::now_ms())])?;
+        }
+        self.wiped.set(true);
+        Ok(())
+    }
+
+    /// Every ask kept, deleted.
+    fn forget_asks(&self) -> CellResult<()> {
+        for (key, _) in js::kv_list(&self.raw, ASK_KEY)? {
+            js::kv_delete(&self.raw, &key)?;
+        }
+        Ok(())
+    }
+
+    /// Every ask kept, by its id.
+    fn kept_asks(&self) -> CellResult<Vec<(String, KeptAsk)>> {
+        js::kv_list(&self.raw, ASK_KEY)?
+            .into_iter()
+            .map(|(key, text)| {
+                let kept = crate::json_text(&text).map_err(|e| CellError::host(format!("a kept ask: {e}")))?;
+                Ok((key.strip_prefix(ASK_KEY).unwrap_or(&key).to_string(), kept))
+            })
+            .collect()
+    }
+
+    /// The ask `id`, if kept.
+    fn kept_ask(&self, id: &str) -> CellResult<Option<KeptAsk>> {
+        js::kv_get(&self.raw, &format!("{ASK_KEY}{id}"))?.map(|text| crate::json_text(&text).map_err(|e| CellError::host(format!("a kept ask: {e}")))).transpose()
+    }
+
+    /// `kept` under the ask `id`, in place of what was.
+    fn keep_ask(&self, id: &str, kept: &KeptAsk) -> CellResult<()> {
+        let text = serde_json::to_string(kept).map_err(|e| CellError::host(format!("an ask's JSON: {e}")))?;
+        js::kv_put(&self.raw, &format!("{ASK_KEY}{id}"), &text)
+    }
+
+    /// The ask `id`, ended `state` (saved, declined).
+    fn end_ask(&self, id: &str, state: AskState) -> CellResult<()> {
+        let mut kept = self.kept_ask(id)?.ok_or_else(|| CellError::new(ErrorCode::NotFound, format!("no ask {id}")))?;
+        kept.state = state;
+        self.keep_ask(id, &kept)
+    }
+
+    /// The secret held under `name` and which one it is: its revision, the
+    /// SHA-256 of its seal and what it says together (a new value or a
+    /// change to its hosts, place, agents or apps changes it), `"none"` for none.
+    fn held_at(&self, name: &str) -> CellResult<(Option<Secret>, String)> {
+        let rows = self.rows("SELECT sealed, secret FROM secrets WHERE name = ?", vec![name.into()])?;
+        let Some(row) = rows.first() else { return Ok((None, "none".into())) };
+        Ok((Some(stored(row)?), revision_at(row)))
+    }
+
+    /// The ask `id`, if one is kept: its agent, what it asks, its expiry
+    /// and its state, read after `expire`.
+    fn ask_row(&self, id: &str) -> CellResult<Option<(Asked, i64, AskState)>> {
+        let now = js::now_ms();
+        self.expire(now)?;
+        Ok(self.kept_ask(id)?.map(|k| (k.ask, k.expires, k.state)))
+    }
+
+    /// `SecretAsk`'s JSON, with its platform-origin deep link (`url`).
+    fn ask_text(&self, id: &str, name: &str, state: AskState, expires_at: i64) -> CellResult<String> {
+        let url = rules::ask_url(&self.cfg.platform(), id);
+        serde_json::to_string(&SecretAsk { id: id.to_string(), name: name.to_string(), state, expires_at, url }).map_err(|e| CellError::host(e.to_string()))
+    }
+
+    /// An agent's ask, kept to wait on its person's card: checked as its
+    /// answer will be (`rules::ask_ok`, and its hosts by `room`), the same agent's ask for the same
+    /// name before it ended (one card for one secret), and refused past
+    /// `ASKS_MAX` waiting. One turn: nothing here yields.
+    fn ask(&self, asked: Asked) -> CellResult<String> {
+        if self.wiped.get() {
+            return Err(CellError::new(ErrorCode::Forbidden, "this person was wiped: their vault keeps nothing"));
+        }
+        let Asked(agent, _, _, a, _) = &asked;
+        rules::ask_ok(a, &self.cfg.providers, self.cfg.egress_local).map_err(|e| CellError::invalid(e.to_string()))?;
+        // held to the Vault as it is now, as its answer's write will be, so
+        // its person is never asked to answer what that write would refuse:
+        // a new secret's room among the Vault's, an Allow's own limits
+        let held = self.held_at(&a.name)?.0;
+        match &held {
+            None => self.room_for_one_more()?,
+            Some(h) => {
+                let allow = AnswerAsk { held: String::new(), value: None, allow: true };
+                rules::answered(a, agent, Some(h), &allow).map_err(|e| CellError::invalid(e.to_string()))?;
+            }
+        }
+        self.room(&a.name, &rules::ask_hosts(a, held.as_ref()))?;
+        let now = js::now_ms();
+        self.expire(now)?;
+        let kept = self.kept_asks()?;
+        if kept.len() >= rules::ASKS_KEPT_MAX {
+            return Err(CellError::new(ErrorCode::RateLimited, format!("your person's vault keeps {} asks: wait an hour for the ended ones to go", rules::ASKS_KEPT_MAX)));
+        }
+        let mut waiting = 0;
+        for (id, mut other) in kept.into_iter().filter(|(_, k)| k.state == AskState::Waiting) {
+            if other.ask.0 == *agent && other.ask.3.name == a.name {
+                other.state = AskState::Expired;
+                self.keep_ask(&id, &other)?;
+            } else {
+                waiting += 1;
+            }
+        }
+        if waiting >= rules::ASKS_MAX {
+            return Err(CellError::new(ErrorCode::RateLimited, format!("your person has {} asks waiting: wait for one to be answered", rules::ASKS_MAX)));
+        }
+        let id = hex::encode(js::random_bytes::<16>());
+        let expires = now + rules::ASK_TTL_MS;
+        let name = a.name.clone();
+        self.keep_ask(&id, &KeptAsk { ask: asked, at: now, expires, state: AskState::Waiting })?;
+        self.ask_text(&id, &name, AskState::Waiting, expires)
+    }
+
+    /// The ask `id` as `agent`, who made it, reads it; anyone else's is none.
+    fn asked(&self, id: &str, agent: &str) -> CellResult<String> {
+        match self.ask_row(id)? {
+            Some((Asked(by, _, _, a, _), expires, state)) if by == agent => self.ask_text(id, &a.name, state, expires),
+            _ => Err(CellError::new(ErrorCode::NotFound, format!("no ask {id} of {agent}'s"))),
+        }
+    }
+
+    /// Its person's answer to the ask `id`: what they pasted (new secret)
+    /// or Allow (existing secret, keeping its sealed value), put under the
+    /// Vault's own rules (`rules::answered`, then `put`), and the ask saved.
+    /// It grants the asking agent the life it asked as, and keeps each other
+    /// grant's life (`rules::answer_lives`); an agent of its name made again
+    /// since it asked is another, so that ask ends (409) and grants nothing.
+    /// One that ended or whose secret changed since the card showed it is
+    /// refused (409), and a put refused leaves it waiting, its card saying
+    /// why. The put's seal and its read of the lives it grants may yield
+    /// (a Save's, an Allow's), so both the ask still waiting and the held
+    /// revision are checked again in the turn that writes (a Decline,
+    /// an expiry, an ask again, another answer or a secret edit meanwhile:
+    /// 409, nothing written).
+    async fn answer(&self, id: &str, a: AnswerAsk) -> CellResult<String> {
+        let ended = |state: AskState| CellError::new(ErrorCode::Conflict, format!("this ask is {}: ask your agent to ask again", state.name()));
+        let (Asked(agent, _, _, ask, life), expires, state) = self.ask_row(id)?.ok_or_else(|| CellError::new(ErrorCode::NotFound, format!("no ask {id}")))?;
+        if state != AskState::Waiting {
+            return Err(ended(state));
+        }
+        // the agent that asked, as it asked: a fragment of its name made
+        // again since is another, which this ask never named (FIN-678). It
+        // ends the ask, read again after the lookup's wait in the turn that
+        // writes, so an end meanwhile (a Decline) stands as it was given.
+        if self.lives_now(&[agent.as_str()]).await?.get(&agent).cloned().flatten().as_deref() != Some(life.as_str()) {
+            match self.ask_row(id)? {
+                Some((_, _, AskState::Waiting)) => self.end_ask(id, AskState::Expired)?,
+                Some((_, _, state)) => return Err(ended(state)),
+                None => return Err(CellError::new(ErrorCode::NotFound, format!("no ask {id}"))),
+            }
+            return Err(CellError::new(ErrorCode::Conflict, format!("{agent} was made again since it asked: ask it to ask again")));
+        }
+        let changed = || CellError::new(ErrorCode::Conflict, format!("{} changed since its card showed it: look at the card again", ask.name));
+        let (held, revision) = self.held_at(&ask.name)?;
+        if a.held != revision {
+            return Err(changed());
+        }
+        let put = rules::answered(&ask, &agent, held.as_ref(), &a).map_err(|e| CellError::invalid(e.to_string()))?;
+        let lives = rules::answer_lives(held.as_ref(), &put, &agent, &life);
+        let still = || -> CellResult<()> {
+            match self.ask_row(id)? {
+                Some((_, _, AskState::Waiting)) => {}
+                Some((_, _, state)) => return Err(ended(state)),
+                None => return Err(CellError::new(ErrorCode::NotFound, format!("no ask {id}"))),
+            }
+            match self.held_at(&ask.name)?.1 == revision {
+                true => Ok(()),
+                false => Err(changed()),
+            }
+        };
+        self.put(&ask.name, &put, None, Some(&still), Some(lives)).await?;
+        self.end_ask(id, AskState::Saved)?;
+        self.ask_text(id, &ask.name, AskState::Saved, expires)
+    }
+
+    /// Its person's Decline of the ask `id`; again, or
+    /// one that ended, it answers as it stands.
+    fn decline(&self, id: &str) -> CellResult<String> {
+        let (Asked(_, _, _, ask, _), expires, state) = self.ask_row(id)?.ok_or_else(|| CellError::new(ErrorCode::NotFound, format!("no ask {id}")))?;
+        if state != AskState::Waiting {
+            return self.ask_text(id, &ask.name, state, expires);
+        }
+        self.end_ask(id, AskState::Declined)?;
+        self.ask_text(id, &ask.name, AskState::Declined, expires)
+    }
+
+    /// The asks still waiting, oldest first, each its card: `NoticeList`'s
+    /// JSON (`rules::ask_notice`), with its field or, not `fields`, its
+    /// link (`rules::linked`).
+    fn notices(&self, fields: bool) -> CellResult<String> {
+        let now = js::now_ms();
+        let mut waiting: Vec<(String, KeptAsk)> = self.kept_asks()?.into_iter().filter(|(_, k)| k.state == AskState::Waiting && k.expires > now).collect();
+        waiting.sort_by_key(|(_, k)| k.at);
+        let mut notices = Vec::with_capacity(waiting.len());
+        for (id, KeptAsk { ask: Asked(by, title, picture, ask, _), expires, .. }) in waiting {
+            let (held, revision) = self.held_at(&ask.name)?;
+            let card = rules::ask_notice(&id, &ask, &by, &title, picture, expires, (held.as_ref(), &revision));
+            notices.push(if fields { card } else { rules::linked(card, &rules::ask_url(&self.cfg.platform(), &id)) });
+        }
+        serde_json::to_string(&fragment_proto::notice::NoticeList { notices }).map_err(|e| CellError::host(e.to_string()))
+    }
     /// A wipe's calls (docs/api.md, Operators; wipe.rs): `view` →
     /// `{wiped, held}`; `end` → `{wiped, held}`: every table made again
-    /// empty, with the row that says it was wiped, in one step. Again, it
-    /// changes nothing.
+    /// empty, with the row that says it was wiped, and every ask it keeps
+    /// deleted, in one step. Again, it changes nothing.
     fn wipe(&self, route: &str) -> CellResult<String> {
-        // a secret, or an own key: a vault that refuses its schema may be
-        // one from before its own keys' step, with no such table (Codex, #1345)
+        // a secret, an own key, or an ask kept: a vault that refuses its
+        // schema may be one from before its own keys' step, with no such
+        // table (Codex, #1345)
         let held = || -> CellResult<bool> {
             let own = self.rows("SELECT provider FROM own_keys WHERE sealed IS NOT NULL LIMIT 1", vec![]).is_ok_and(|r| !r.is_empty());
-            Ok(own || !self.rows("SELECT name FROM secrets LIMIT 1", vec![])?.is_empty())
+            Ok(own || !self.rows("SELECT name FROM secrets LIMIT 1", vec![])?.is_empty() || !js::kv_list(&self.raw, ASK_KEY)?.is_empty())
         };
         match route {
             "view" => Ok(format!("{{\"wiped\":{},\"held\":{}}}", self.wiped.get(), held()?)),
             "end" => {
                 let had = held()?;
-                let sql = self.sql();
-                crate::schema::remake(sql.clone(), &fragment_core::migrate::VAULT)?;
-                if !self.wiped.get() {
-                    sql.exec("INSERT INTO wiped (at) VALUES (?)", vec![SqlStorageValue::Integer(js::now_ms())])?;
-                }
-                self.wiped.set(true);
+                self.wipe_tables()?;
+                // its asks too, kept apart from its tables, in the same turn
+                self.forget_asks()?;
                 assert!(!held()?, "a wiped vault holds nothing");
                 Ok(format!("{{\"wiped\":true,\"held\":{had}}}"))
             }
             other => Err(CellError::new(ErrorCode::NotFound, format!("no wipe route {other}"))),
         }
     }
+}
+
+/// `text`'s SHA-256, as hex: a stored secret's seal says which value it
+/// holds (a new seal's random nonce always changes it); with what the
+/// secret says, which grant (`held_at`).
+fn revision_of(sealed: &str) -> String {
+    use sha2::Digest;
+    hex::encode(sha2::Sha256::digest(sealed.as_bytes()))
+}
+
+/// A kept secret's revision: its seal and what it says, together.
+fn revision_at(row: &Value) -> String {
+    revision_of(&format!("{}\n{}", row["sealed"].as_str().unwrap_or_default(), row["secret"].as_str().unwrap_or_default()))
+}
+/// `text` (a stored `Secret` JSON object, with no `revision` field) beside
+/// `sealed`, as its caller reads it: with its revision, as hex.
+fn answered(sealed: &str, text: &str) -> CellResult<String> {
+    let rev = revision_of(&format!("{sealed}\n{text}"));
+    let prefix = text.trim_end().strip_suffix('}').ok_or_else(|| CellError::host("a stored secret is not a JSON object"))?;
+    Ok(format!("{prefix},\"revision\":\"{rev}\"}}"))
+}
+
+/// A use by another life of the name's (one made again since) than the one
+/// `name` was granted to.
+fn not_lifes(name: &str, fragment: &str) -> CellError {
+    CellError::new(ErrorCode::NotConnected, format!("{name} was set for an earlier {fragment}, deleted since: its person sets it again for this one (PUT /api/vault/{name})"))
 }
 
 /// What a row's kept `Secret` says, read as `T`.

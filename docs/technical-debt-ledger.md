@@ -3,7 +3,24 @@
 Shortcuts are allowed only through this ledger (engineering style §1).
 Each entry says what the shortcut is, where and why, its risk, and the
 condition that deletes it. An entry without a delete condition is
-unfinished design, not debt.
+unfinished design, not debt. From 2026-12-02, a PR that adds or changes
+an entry for code kept for older releases, moves or rollbacks also names
+the date by which it goes (AGENTS.md, "Rules and approvals").
+
+## The root lock's ws is newer than miniflare asks for
+
+- **Shortcut:** `package.json`'s `overrides` holds `ws` at 8.23.0 under
+  wrangler's miniflare, which pins it to exactly 8.21.0.
+- **Why:** 8.21.0 has a memory-exhaustion denial of service through
+  automatic pong replies (GHSA-37g9-w4hg-h9qr, high), fixed in 8.23.0,
+  and miniflare's newest release still pins 8.21.0, so no wrangler bump
+  reaches the fix (FIN-928). 8.23.0 is the same major line, and miniflare
+  is dev, e2e and deploy tooling, never in the Worker.
+- **Risk:** miniflare runs on a `ws` it wasn't released with; the e2e is
+  what says it still works.
+- **Delete when:** the wrangler the repo pins brings a miniflare whose own
+  `ws` is 8.23.0 or later. Then drop the override, and the lock keeps
+  miniflare's.
 
 ## A deleted fragment's owner-named repo stays at code.storage
 
@@ -24,6 +41,36 @@ unfinished design, not debt.
   their owner (the rollout's fence past it). Then a sweep deletes the
   repos no live fragment names (FIN-540), and `repo_goes` takes every
   deleted life's repo.
+
+## An agent's ask of its person is polled
+
+- **Shortcut:** `fragment vault ask` reads its ask every 2 s until it ends
+  (`GET /api/vault/asks/{id}`, cli/src/main.rs `vault_ask`), at most ten
+  minutes and a minute past: about 330 reads, each the registry's and the
+  person's Vault's.
+- **Why:** the first cut of an agent's ask (FIN-466) keeps to the routes
+  the Vault has; a socket the CLI follows is a route and a watch of its own.
+- **Risk:** a person slow to answer costs their agent's ask its reads; a
+  few at once are a few hundred small calls.
+- **Delete when:** the Vault tells an ask's end on a socket the agent's CLI
+  holds (as the list's watch tells a page), and the CLI waits on it.
+
+## The app's yes to a fragment names no life
+
+- **Shortcut:** a yes given on the platform's own page ("Continue to X as
+  you?") names the life of the name it asked about, and holds only while
+  that is still the name's (`Mint::life`, `site_signin::still_its_life`;
+  FIN-678). The iPhone app asks the person itself and then signs
+  `POST /api/f/{name}/session` with `consent: true`, which names no life,
+  so its yes is taken for whatever life holds the name as it is sent.
+- **Why:** naming the life there is a change to that route's body and to
+  the app, which shows its own confirmation; the platform's page was
+  fixed first (Codex on #1548).
+- **Risk:** someone who leaves the app's confirmation open while its
+  fragment is deleted and its name made again by someone else, then says
+  yes, signs in to the new fragment, which learns who they are.
+- **Delete when:** the app sends the life its first ask answered (the
+  route's answer carries it), and the route refuses a yes naming none.
 
 ## Seats held before their history began have no entry
 
@@ -660,7 +707,9 @@ unfinished design, not debt.
 
 - **Shortcut:** a computer's `fragment sync`, `deploy`, `rollback` and
   `drafts` hold a 15-minute repo token
-  (`fragment_core::codestorage::guest_api`).
+  (`fragment_core::codestorage::guest_api`). On a box whose store is at a
+  loopback address (macrofiche, docs/self-host.md seam 5) the guest
+  reaches it through its egress, still with that token.
 - **Risk:** a credential in a guest that otherwise holds none (decision
   43).
 - **Delete when:** a computer's sync and deploy go through its API
@@ -767,17 +816,15 @@ unfinished design, not debt.
   ended. **Delete when:** Paul sets the hold (one constant), or the
   turn's end is its runtime's word rather than its computer's.
 
-## A computer's turns route is answered and ignored
+## An old bridge's turns route answers 404
 
-- **Shortcut:** `/api/computer/turns` and the bridge's `driver::Turns`
-  that calls it stay while computers run images whose bridge tells its
-  turns: what it opens is not taken, and its end of a turn it told
-  before place-opened turns still ends that turn, so a turn running
-  across that deploy stays held (cell/src/runs_on.rs `turns`).
-- **Risk:** a computer can end early only the turns it told before that
-  release, as it could then; a call a turn, and code nothing else reads.
-  **Delete when:** every computer runs an image whose bridge no longer
-  calls it (FIN-615 PR 8, with bare `for=`).
+- **Shortcut:** the egress answers `/api/computer/turns` 404 (cell/src/computer.rs
+  `egress_api`), so a bridge from before FIN-615 PR 8, which tells its turns
+  there, takes it as nothing to tell (its `unknown_ok`). Sent on through
+  `asked`, someone else's ask could refuse it (403), which that bridge
+  takes as its claim unanswered, and its turn would never run.
+- **Risk:** none but one arm of code that nothing new calls.
+- **Delete when:** every computer runs an image from FIN-615 PR 8 on.
 
 ## A card's answer resumes nothing
 
@@ -895,12 +942,14 @@ unfinished design, not debt.
 - **Risk:** slower isolate starts and less memory for every object, and
   an easier next raise. Every fragment's isolate carries machinery it
   never uses.
-- **Delete when:** the cell is split into Workers of their own, so a
+- **Delete when:** the cell is split into pieces of their own, so a
   fragment carries only its own machinery (Paul, 11-10: "eventually we
   should refactor so these are multiple workers not a monolith… why
   should every fragment need all this machinery"), and the move's code
-  is removed (FIN-463's debt entry). First candidates: the Migrations
-  object, the export's archive builder, the Computer DO's routes.
+  is removed (FIN-463's debt entry). An object leaves as a Wasm module
+  of its own in the cell's Worker (decision 72; SearchIndex first,
+  FIN-993); next the Computer and its egress (FIN-983), then the
+  Migrations object and the export's archive builder.
 
 ## The admin Worker deploys after the cell, not with it
 
@@ -1276,20 +1325,25 @@ unfinished design, not debt.
 - **Delete when:** someone needs old versions of large files, and a
   per-fragment policy keeps those the last N live commits name.
 
-## Files depend on code.storage, a hosted service with no self-hosted twin
+## The hosted fleet's files depend on code.storage, a hosted service
 
-- **Shortcut:** files live in code.storage through its REST API
-  (cell/src/cs.rs, cli/src/sync/); the only twin is the fake.
-- **Risk:** not self-hostable; one outage stops every fragment's files.
-- **Delete when:** a self-hostable service answers the same REST subset
-  with the fake's rules as its conformance suite and the e2e passing on
-  it, or files move to Cloudflare Artifacts once it has a commit API or
-  reaches GA (decision 1).
+- **Shortcut:** the hosted fleet's files live in code.storage through
+  its REST API (cell/src/cs.rs, cli/src/sync/). A self-hosted box has
+  its twin, macrofiche, which answers the same routes and passes the
+  e2e (docs/self-host.md, seam 5); the hosted fleet does not run it.
+- **Risk:** one outage of code.storage stops every hosted fragment's
+  files.
+- **Delete when:** the hosted fleet's files live in a store we run
+  (macrofiche on our own machines, proven by the whole e2e on it and a
+  carry of every repo with its history), or files move to Cloudflare
+  Artifacts once it has a commit API or reaches GA (decision 1).
 
 ## The cell signs code.storage tokens for any repo a fragment names
 
 - **Shortcut:** a repo's id is code.storage's, so `codestorage_token`
-  (cell/src/keys.rs) signs for any repo the supervisor names.
+  (cell/src/keys.rs) signs for any repo the supervisor names. macrofiche
+  takes the same tokens (one org key for every repo), so a self-hosted
+  box carries this as it is.
 - **Risk:** a tricked supervisor gets another fragment's repo.
 - **Delete when:** tokens are signed only for the repo the fragment's
   creation recorded, checked on every token, with a test.
@@ -1399,7 +1453,8 @@ unfinished design, not debt.
   lands first and the configs follow.
 - **Risk:** a model named in tooling, not config, until the configs
   name it; a box's models file without the slot is given a model its node
-  cannot run.
+  cannot run; and a deployment with a private route refuses every memo on
+  it, as it is not private, until its config names a private slot.
 - **Delete when:** fragment-deploy's `preview.jsonc` and
   `production.jsonc` name `models.transcription`, and production runs a
   release that reads it (no rollback past it). Then `models_cell` adds
