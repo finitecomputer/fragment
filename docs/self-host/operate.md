@@ -388,12 +388,15 @@ the engine changed with it.
 3. If celld changed, build the new one as in
    [Step 5](install.md#step-5-celld), at its new commit. Keep the old
    binary: the `celld` link names the one in use.
-4. If macrofiche changed, stop Fragment and macrofiche first (`sudo
-   systemctl stop fragment-box macrofiche`): building it replaces the git
-   it runs. Build the new one as in [Step 6](install.md#step-6-fragment),
-   at its new commit, its git included, and keep the old binary: the
-   `macrofiche` link names the one in use. Then `sudo systemctl start
-   macrofiche`.
+4. If macrofiche changed, stop the backup timer, Fragment and macrofiche
+   first (`sudo systemctl stop fragment-box-backup.timer fragment-box
+   macrofiche`): building it replaces the git it runs, and a backup would
+   start macrofiche again. In `~/src/macrofiche`, `git fetch && git
+   checkout <its new commit>`, then run
+   [Step 6](install.md#step-6-fragment)'s `cargo xtask engine`, `cargo
+   build`, `install` and `ln` lines. Keep the old binary: the `macrofiche`
+   link names the one in use. Then `sudo systemctl start macrofiche
+   fragment-box-backup.timer`.
 5. `sudo systemctl restart fragment-box`. Watch the log, sign in once,
    and check that the SELF-FENCE count stays at 0.
 6. If the engine changed: stop Fragment (`sudo systemctl stop
