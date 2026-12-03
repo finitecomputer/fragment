@@ -102,6 +102,31 @@ impl Grants {
         }
     }
 
+    /// Whether this agent has any saved per-account restriction (`account_sets`
+    /// or legacy `accounts`) for `provider`.
+    pub fn has_account_restriction(&self, provider: &str) -> bool {
+        self.account_sets.contains_key(provider) || self.accounts.contains_key(provider)
+    }
+
+    /// Whether this agent may use a single-account (`!several`) connection
+    /// whose remaining account id is `single_account_id` (or `None` when Pipes'
+    /// compatibility endpoint does not name an account id).
+    ///
+    /// Enforces retained per-account restrictions across a deployment downgrade
+    /// (`accounts_max` lowered back to 1): if the remaining account cannot be
+    /// verified against a saved `account_sets` (including empty `[]`) or legacy
+    /// `accounts` pick, the call is refused rather than falling back to the
+    /// compatibility account.
+    pub fn allows_single_account(&self, provider: &str, single_account_id: Option<&str>) -> bool {
+        if let Some(set) = self.account_sets.get(provider) {
+            return single_account_id.is_some_and(|id| set.iter().any(|s| s == id));
+        }
+        if let Some(pick) = self.accounts.get(provider) {
+            return single_account_id.is_some_and(|id| id == pick);
+        }
+        true
+    }
+
     /// Whether it is one an agent fragment may hold: at most `PROVIDERS_MAX`
     /// provider names each, sorted and once, each account a Pipes id.
     pub fn valid(&self) -> bool {
@@ -465,5 +490,46 @@ mod tests {
         let many: Vec<String> = (0..3).map(|i| format!(r#""f--{i}":{{"identity":"npub1a",{}"#, &one[1..])).collect();
         assert!(Owed::read(&format!("{{{}}}", many.join(",")), 2).is_err(), "more than its agents");
         assert!(Owed::read(&format!("{{{}}}", many.join(",")), 3).is_ok());
+    }
+
+    #[test]
+    fn downgraded_single_account_enforces_retained_restrictions() {
+        let unrestricted = Grants::default();
+        assert!(!unrestricted.has_account_restriction("google"));
+        assert!(unrestricted.allows_single_account("google", None));
+        assert!(unrestricted.allows_single_account("google", Some("data_personal")));
+
+        // Work-only account_sets retained after accounts_max drops back to 1
+        let mut work_only = Grants::default();
+        work_only.account_sets.insert("google".into(), vec!["data_work".into()]);
+        assert!(work_only.has_account_restriction("google"));
+        assert!(!work_only.allows_single_account("google", None), "unverifiable single-account token must fail closed");
+        assert!(!work_only.allows_single_account("google", Some("data_personal")));
+        assert!(work_only.allows_single_account("google", Some("data_work")));
+
+        // Empty account_sets (`[]`) denies everything after downgrade
+        let mut empty_set = Grants::default();
+        empty_set.account_sets.insert("google".into(), vec![]);
+        assert!(empty_set.has_account_restriction("google"));
+        assert!(!empty_set.allows_single_account("google", None));
+        assert!(!empty_set.allows_single_account("google", Some("data_personal")));
+
+        // Legacy single-account pick retained after downgrade
+        let mut legacy_pick = Grants::default();
+        legacy_pick.accounts.insert("google".into(), "data_work".into());
+        assert!(legacy_pick.has_account_restriction("google"));
+        assert!(!legacy_pick.allows_single_account("google", None));
+        assert!(!legacy_pick.allows_single_account("google", Some("data_personal")));
+        assert!(legacy_pick.allows_single_account("google", Some("data_work")));
+
+        // Clearing restrictions restores single-account access
+        let cleared = answered(
+            Some(&work_only),
+            None,
+            Some(Change::Account { provider: "google".into(), account: None, accounts: None }),
+        )
+        .expect("cleared");
+        assert!(!cleared.has_account_restriction("google"));
+        assert!(cleared.allows_single_account("google", None));
     }
 }

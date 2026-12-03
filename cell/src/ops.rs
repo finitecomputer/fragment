@@ -773,6 +773,13 @@ impl FragmentCell {
                 self.del_meta(MetaKey::Grants)?;
                 json!({ "forgot": true })
             }
+            Some("set-grants") => {
+                // write a stored Grants value directly (e.g. to simulate retained
+                // multi-account grants after a deployment lowers `accounts_max` to 1)
+                let grants = fragment_core::grants::Grants::read(&body["grants"].to_string()).map_err(|e| CellError::invalid(format!("grants: {e}")))?;
+                self.set_meta(MetaKey::Grants, &grants.stored())?;
+                json!({ "set": true })
+            }
             Some("posted-kept") => {
                 // a channel people may post to keeps fewer records, trimmed
                 // at its next append (channels.rs `posted_kept`); no number,

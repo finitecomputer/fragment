@@ -3671,7 +3671,10 @@ impl ComputerCell {
                     continue;
                 }
                 let available = match p.kind {
-                    Kind::Connection => states.get(&p.name) == Some(&ProviderState::Connected),
+                    Kind::Connection => {
+                        states.get(&p.name) == Some(&ProviderState::Connected)
+                            && agent_grants.allows_single_account(&p.name, None)
+                    }
                     Kind::Operator => crate::keys::holds_operator_key(&self.env, &p.name),
                     Kind::Own => own.contains(&p.name),
                 };
@@ -4991,8 +4994,18 @@ impl ComputerCell {
                 // a body that forgot the field is not a reset to the default
                 let named = body_json::<AgentAccount>(&mut req).await;
                 let AgentAccount { account, mut accounts } = named.map_err(|e| CellError::invalid(format!("name an account: its id, as GET /api/connections lists it, or null for the default ({})", e.message)))?;
-                if self.cfg.providers.get(provider).is_none_or(|p| p.kind != Kind::Connection || !p.several()) {
+                let row = self.cfg.providers.get(provider).filter(|p| p.kind == Kind::Connection);
+                let clearing = account.is_none() && accounts.is_none();
+                let is_several = row.is_some_and(|p| p.several());
+                if row.is_none() || (!is_several && !clearing) {
                     return Err(CellError::invalid(format!("{provider} is no connection here that takes several accounts")));
+                }
+                if !is_several {
+                    let identity = self.runs(fragment)?;
+                    let current = self.grants_of(fragment, &identity, None).await?;
+                    if !current.has_account_restriction(provider) {
+                        return Err(CellError::invalid(format!("{provider} is no connection here that takes several accounts")));
+                    }
                 }
                 if let Some(list) = accounts.as_mut() {
                     if list.len() > usize::from(catalog::ACCOUNTS_MAX) || list.iter().any(|a| !fragment_core::connection_accounts::valid_account_id(a)) {
@@ -5388,6 +5401,12 @@ impl ComputerCell {
                         }
                         grants.allowed_accounts(&provider.name, &held)
                     } else {
+                        if !grants.allows_single_account(&provider.name, None) {
+                            return Err(CellError::new(
+                                ErrorCode::Forbidden,
+                                format!("{agent} may not use {}: its saved account restriction cannot be verified now that {} allows a single account", provider.name, provider.name),
+                            ));
+                        }
                         None
                     };
                     self.connection_token(&owner, &provider.name, agent, allowed.as_deref(), grants.account(&provider.name), target_account.as_deref(), at).await?

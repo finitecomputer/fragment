@@ -674,24 +674,51 @@ fn trust_ca() {
 /// Writes `text` to `path` whole, Hermes' (a temporary file renamed over
 /// it): a gateway that reads it as it changes (a profile written while
 /// Hermes runs) never sees half.
-fn write_whole(path: &Path, text: &str, ids: Option<(u32, u32)>) {
+fn write_whole_checked(path: &Path, text: &str, ids: Option<(u32, u32)>) -> std::io::Result<()> {
     let tmp = path.with_extension("fragment-tmp");
-    if std::fs::write(&tmp, text).is_ok() {
-        chown(&tmp, ids);
-        let _ = std::fs::rename(&tmp, path);
+    std::fs::write(&tmp, text)?;
+    chown(&tmp, ids);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
+    Ok(())
+}
+
+fn write_whole(path: &Path, text: &str, ids: Option<(u32, u32)>) {
+    let _ = write_whole_checked(path, text, ids);
 }
 
 /// An agent's credentials (docs/computers.md, "Connections and operator
 /// keys"): its `.env`, which Hermes reads again at every turn, and its
 /// terminal's credentials file, each written whole. Placeholders only: the
 /// computer's swap fills them on the way to their providers.
-fn write_credentials(a: &Agent, home: &Path, ids: Option<(u32, u32)>) {
+///
+/// Returns `true` when the connections catalog, `.env`, and `credentials.sh`
+/// all refreshed cleanly. If refreshing `connections.json` fails, removes any
+/// stale catalog file and clears `FRAGMENT_CONNECTIONS_FILE` from `.env` and
+/// `credentials.sh` so explicit account selection fails closed until a retry
+/// succeeds.
+fn write_credentials(a: &Agent, home: &Path, ids: Option<(u32, u32)>) -> bool {
     let dir = hermes::profile_dir(home, &a.fragment);
     let connections = dir.join(hermes::CONNECTIONS_FILE);
-    write_whole(&connections, &fragment_bridge::runtime::connections_json(a), ids);
-    write_whole(&dir.join(hermes::CREDENTIALS_FILE), &hermes::credentials_sh_at(a, Some(&connections)), ids);
-    write_whole(&dir.join(".env"), &hermes::profile_env_at(a, Some(&connections)), ids);
+    let (conn_ref, mut ok) = match write_whole_checked(&connections, &fragment_bridge::runtime::connections_json(a), ids) {
+        Ok(()) => (Some(connections.as_path()), true),
+        Err(e) => {
+            ev!("profile.connections_failed", { "agent": a.fragment, "error": e.to_string() });
+            let _ = std::fs::remove_file(&connections);
+            (None, false)
+        }
+    };
+    if let Err(e) = write_whole_checked(&dir.join(hermes::CREDENTIALS_FILE), &hermes::credentials_sh_at(a, conn_ref), ids) {
+        ev!("profile.credentials_failed", { "agent": a.fragment, "file": hermes::CREDENTIALS_FILE, "error": e.to_string() });
+        ok = false;
+    }
+    if let Err(e) = write_whole_checked(&dir.join(".env"), &hermes::profile_env_at(a, conn_ref), ids) {
+        ev!("profile.credentials_failed", { "agent": a.fragment, "file": ".env", "error": e.to_string() });
+        ok = false;
+    }
+    ok
 }
 
 /// An agent's work directory (`/data/work/<profile>`, the hermes user's:
@@ -746,7 +773,7 @@ fn work_dirs(profile: &Path, a: &Agent, ids: Option<(u32, u32)>) {
 /// The config is written before `.env`, so the directory is a profile to
 /// Hermes (an identity file) only once its config is whole.
 #[allow(clippy::too_many_arguments)]
-async fn write_profile(api: &Api, a: &Agent, home: &Path, ids: Option<(u32, u32)>, route: &hermes::Route, credential_env: &[String], team: &[hermes::Teammate]) {
+async fn write_profile(api: &Api, a: &Agent, home: &Path, ids: Option<(u32, u32)>, route: &hermes::Route, credential_env: &[String], team: &[hermes::Teammate]) -> bool {
     let t = Instant::now();
     let high_on = env("FRAGMENT_HIGH_TIER").as_deref() == Some("on");
     let own = move |p: &Path| chown(p, ids);
@@ -766,7 +793,7 @@ async fn write_profile(api: &Api, a: &Agent, home: &Path, ids: Option<(u32, u32)
     // who the agent is and its credentials, for Hermes and its terminal (the
     // fragment CLI, the skills' helpers, any SDK): written whole each time,
     // after the config
-    write_credentials(a, home, ids);
+    let credentials_ok = write_credentials(a, home, ids);
     let synced = sync::round(api, a, &[sync::Place::hermes(&dir)], &own).await;
     // its identity (its title, its role else its job's first line: bots.rs)
     write_identity(a, &dir, ids, &face);
@@ -778,6 +805,7 @@ async fn write_profile(api: &Api, a: &Agent, home: &Path, ids: Option<(u32, u32)
         Ok(d) => ev!("profile.written", { "agent": a.fragment, "profile": wire::profile(&a.fragment), "fresh": fresh, "model": main.map(|m| m.name()), "pulled": d.pulled, "pushed": d.pushed, "conflicts": d.conflicts, "ms": t.elapsed().as_millis() as u64 }),
         Err(e) => ev!("profile.written", { "agent": a.fragment, "fresh": fresh, "syncError": e.to_string(), "ms": t.elapsed().as_millis() as u64 }),
     }
+    credentials_ok
 }
 
 /// A Hermes agent whose profile was written while the gateway runs (one
@@ -1011,11 +1039,12 @@ async fn team_of(api: &Api, agents: &[Agent], home: &Path) -> (Vec<Result<fragme
 /// own, and its reads are its own), and the profiles of agents that left
 /// this computer retired: moved aside, never deleted. Only a boot retires
 /// one: no Hermes runs yet that could be winding down a turn in it.
-async fn profiles(api: &Api, agents: &[Agent], home: &Path, ids: Option<(u32, u32)>, route: &hermes::Route, credential_env: &[String], team: &[hermes::Teammate]) {
+async fn profiles(api: &Api, agents: &[Agent], home: &Path, ids: Option<(u32, u32)>, route: &hermes::Route, credential_env: &[String], team: &[hermes::Teammate]) -> BTreeSet<String> {
     let profiles_root = home.join("profiles");
     let _ = std::fs::create_dir_all(&profiles_root);
     chown(&profiles_root, ids);
-    futures_util::future::join_all(agents.iter().map(|a| write_profile(api, a, home, ids, route, credential_env, team))).await;
+    let results = futures_util::future::join_all(agents.iter().map(|a| write_profile(api, a, home, ids, route, credential_env, team))).await;
+    let failed: BTreeSet<String> = agents.iter().zip(results).filter(|(_, ok)| !*ok).map(|(a, _)| a.fragment.clone()).collect();
     if let Ok(entries) = std::fs::read_dir(&profiles_root) {
         for e in entries.filter_map(Result::ok) {
             let marker = std::fs::read_to_string(e.path().join(".fragment-agent")).unwrap_or_default();
@@ -1027,6 +1056,7 @@ async fn profiles(api: &Api, agents: &[Agent], home: &Path, ids: Option<(u32, u3
             }
         }
     }
+    failed
 }
 
 /// The bridge, which runs the agents the ready file names (its `ready.rs`)
@@ -1202,23 +1232,49 @@ async fn ask_gateway(home: &Path, verb: &str) -> Result<serde_json::Value, Strin
 /// loses its screen; its profile waits for the next boot. The ready file
 /// names `now`, every agent the bridge may run: one that left leaves it, so
 /// the bridge stops at once.
+/// Tracks which Hermes agents still need their credentials/connections files
+/// rewritten after a prior write failed, and adds them into `change.credentials`
+/// so the next poll retries them automatically.
+fn retry_failed_connections(change: &mut agents::Change, now: &[Agent], failed: &mut BTreeSet<String>) {
+    let hermes_now = agents::hermes(now);
+    failed.retain(|f| hermes_now.iter().any(|a| a.fragment == *f));
+    for a in hermes_now {
+        if failed.contains(&a.fragment)
+            && !change.added.iter().any(|x| x.fragment == a.fragment)
+            && !change.credentials.iter().any(|x| x.fragment == a.fragment)
+        {
+            change.credentials.push(a);
+        }
+    }
+}
+
+fn record_credentials_result(failed: &mut BTreeSet<String>, fragment: &str, ok: bool) {
+    if ok {
+        failed.remove(fragment);
+    } else {
+        failed.insert(fragment.to_string());
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-async fn follow_agents(api: &Api, change: &agents::Change, now: &[Agent], restoring: &Restoring, home: &Path, ids: Option<(u32, u32)>, route: &hermes::Route, credential_env: &[String], team: &[hermes::Teammate]) -> (String, agents::Restored) {
+async fn follow_agents(api: &Api, change: &agents::Change, now: &[Agent], restoring: &Restoring, failed_connections: &mut BTreeSet<String>, home: &Path, ids: Option<(u32, u32)>, route: &hermes::Route, credential_env: &[String], team: &[hermes::Teammate]) -> (String, agents::Restored) {
     let t = Instant::now();
     let names = |l: &[Agent]| l.iter().map(|a| a.fragment.clone()).collect::<Vec<_>>();
     ev!("agents.changed", { "added": names(&change.added), "removed": names(&change.removed), "credentials": names(&change.credentials), "agents": now.len() });
     for a in &change.added {
-        write_profile(api, a, home, ids, route, credential_env, team).await;
+        let ok = write_profile(api, a, home, ids, route, credential_env, team).await;
+        record_credentials_result(failed_connections, &a.fragment, ok);
     }
     // an agent's credentials changed: its next turn reads them (its `.env`),
     // and its terminal's next session (its credentials file); and its model,
     // which is its owner's only while it holds that provider's
     let high_on = env("FRAGMENT_HIGH_TIER").as_deref() == Some("on");
     for a in &change.credentials {
-        write_credentials(a, home, ids);
+        let ok = write_credentials(a, home, ids);
+        record_credentials_result(failed_connections, &a.fragment, ok);
         let face = read_face(api, a).await;
         write_config(api, a, &hermes::profile_dir(home, &a.fragment), ids, route, credential_env, high_on, &face, team).await;
-        ev!("profile.credentials", { "agent": a.fragment, "providers": a.credentials.iter().map(|c| c.provider.clone()).collect::<Vec<_>>() });
+        ev!("profile.credentials", { "agent": a.fragment, "providers": a.credentials.iter().map(|c| c.provider.clone()).collect::<Vec<_>>(), "ok": ok });
     }
     if !change.added.is_empty() {
         let asked = Instant::now();
@@ -1667,7 +1723,7 @@ async fn boot_main() {
     // Hermes skips an external dir it does not find, until the profile's
     // config changes. What it holds is installed off the boot's path.
     managed_dir();
-    profiles(&api, &hermes_agents, &home, ids, &route, &credential_env, &team).await;
+    let mut failed_connections = profiles(&api, &hermes_agents, &home, ids, &route, &credential_env, &team).await;
     ev!("boot.configured", { "agents": agents.len(), "ms": t0.elapsed().as_millis() as u64 });
 
     match tokio::time::timeout(Duration::from_millis(END_PREVIOUS_LIFE_MS_MAX), ending).await {
@@ -1813,7 +1869,8 @@ async fn boot_main() {
                             // none whose files a restore is syncing (`restore`)
                             let running = restoring.lock().expect("the restores are never poisoned").running.keys().cloned().collect::<BTreeSet<String>>();
                             for a in agents::hermes(&agents).iter().filter(|a| c.agents.iter().any(|n| n.fragment == a.fragment) && !running.contains(&a.fragment)) {
-                                write_profile(&api, a, &home, ids, &route, &credential_env, &team).await;
+                                let ok = write_profile(&api, a, &home, ids, &route, &credential_env, &team).await;
+                                record_credentials_result(&mut failed_connections, &a.fragment, ok);
                             }
                         }
                         // the deployment's models changed (a release): every
@@ -1845,9 +1902,10 @@ async fn boot_main() {
                         // files runs waits alone (agents.rs, `until_restored`)
                         let now = agents::until_restored(&agents, read, &running);
                         let restored = restoring.lock().expect("the restores are never poisoned").done.clone();
-                        let change = agents::diff(&agents::hermes(&agents), &agents::hermes(&now));
+                        let mut change = agents::diff(&agents::hermes(&agents), &agents::hermes(&now));
+                        retry_failed_connections(&mut change, &now, &mut failed_connections);
                         if !change.is_empty() || agents::ready_file(&now, &restored) != ready_now {
-                            (ready_now, published) = follow_agents(&api, &change, &now, &restoring, &home, ids, &route, &credential_env, &team).await;
+                            (ready_now, published) = follow_agents(&api, &change, &now, &restoring, &mut failed_connections, &home, ids, &route, &credential_env, &team).await;
                         } else {
                             published = restored;
                         }
@@ -1926,4 +1984,110 @@ async fn stop(gateway: u32, mut bridge: Option<&mut Child>) {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     ev!("boot.stopped", { "ms": t.elapsed().as_millis() as u64, "gatewayLeft": alive(gateway) });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fragment_bridge::runtime::{ClaudeSettings, Credential};
+
+    fn multi_agent(work_is_b: bool) -> Agent {
+        let tag_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let tag_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        Agent {
+            fragment: "juniper--k3x9".into(),
+            identity: "npub1juniper".into(),
+            name: "Juniper".into(),
+            owner: "npub1paul".into(),
+            credentials: vec![
+                Credential {
+                    provider: "google".into(),
+                    kind: "connection".into(),
+                    env: vec!["GOOGLE_OAUTH_ACCESS_TOKEN".into()],
+                    placeholder: format!("fcx_google_{tag_a}"),
+                    hosts: vec!["www.googleapis.com".into()],
+                    model_base: None,
+                    account_id: Some("data_a".into()),
+                    account: Some("a@acme.com".into()),
+                    nickname: Some(if work_is_b { "Archive" } else { "Work" }.into()),
+                    default: true,
+                    access: Some("write".into()),
+                    granted: vec!["gmail".into()],
+                },
+                Credential {
+                    provider: "google".into(),
+                    kind: "connection".into(),
+                    env: vec![],
+                    placeholder: format!("fcx_google_{tag_b}"),
+                    hosts: vec!["www.googleapis.com".into()],
+                    model_base: None,
+                    account_id: Some("data_b".into()),
+                    account: Some("b@acme.com".into()),
+                    nickname: Some(if work_is_b { "Work" } else { "Personal" }.into()),
+                    default: false,
+                    access: Some("write".into()),
+                    granted: vec!["gmail".into()],
+                },
+            ],
+            key: None,
+            runtime: None,
+            claude: ClaudeSettings::default(),
+        }
+    }
+
+    #[test]
+    fn failed_connections_refresh_clears_stale_catalog_and_retries_cleanly() {
+        let home = std::env::temp_dir().join(format!("hermes-boot-conn-refresh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let a1 = multi_agent(false);
+        let dir = hermes::profile_dir(&home, &a1.fragment);
+        std::fs::create_dir_all(&dir).expect("profile dir");
+
+        // Initial write succeeds: Work -> A and FRAGMENT_CONNECTIONS_FILE is exported.
+        assert!(write_credentials(&a1, &home, None));
+        let conn_path = dir.join(hermes::CONNECTIONS_FILE);
+        let env_path = dir.join(".env");
+        let sh_path = dir.join(hermes::CREDENTIALS_FILE);
+        let cat1: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&conn_path).expect("cat1")).expect("json");
+        assert_eq!(cat1["providers"]["google"][0]["nickname"], "Work");
+        assert!(std::fs::read_to_string(&env_path).expect("env1").contains("FRAGMENT_CONNECTIONS_FILE="));
+        assert!(std::fs::read_to_string(&sh_path).expect("sh1").contains("export FRAGMENT_CONNECTIONS_FILE="));
+
+        // Move Work from A to B while blocking connections.json replacement via a
+        // directory at its temp path (fails std::fs::write with EISDIR even as root).
+        let a2 = multi_agent(true);
+        let blocker = conn_path.with_extension("fragment-tmp");
+        std::fs::create_dir(&blocker).expect("blocker dir");
+
+        let mut failed = BTreeSet::new();
+        let ok = write_credentials(&a2, &home, None);
+        assert!(!ok, "failed replacement must report false");
+        record_credentials_result(&mut failed, &a2.fragment, ok);
+        assert!(failed.contains(&a2.fragment));
+        assert!(!conn_path.exists(), "stale connections.json must be removed on refresh failure");
+        assert!(!std::fs::read_to_string(&env_path).expect("env2").contains("FRAGMENT_CONNECTIONS_FILE="), ".env omits stale catalog path");
+        assert!(std::fs::read_to_string(&sh_path).expect("sh2").contains("unset FRAGMENT_CONNECTIONS_FILE\n"), "credentials.sh unsets stale catalog path");
+
+        // Next poll with unchanged agent list still schedules a retry via failed_connections.
+        let mut change = agents::diff(std::slice::from_ref(&a2), std::slice::from_ref(&a2));
+        assert!(change.is_empty());
+        retry_failed_connections(&mut change, std::slice::from_ref(&a2), &mut failed);
+        assert_eq!(change.credentials.len(), 1);
+        assert_eq!(change.credentials[0].fragment, a2.fragment);
+
+        // Clear the failure and retry: fresh Work -> B catalog is written and env restored.
+        std::fs::remove_dir(&blocker).expect("removed blocker");
+        let ok = write_credentials(&a2, &home, None);
+        assert!(ok, "retry must succeed");
+        record_credentials_result(&mut failed, &a2.fragment, ok);
+        assert!(failed.is_empty());
+        let cat2: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&conn_path).expect("cat2")).expect("json");
+        assert_eq!(cat2["providers"]["google"][0]["nickname"], "Archive");
+        assert_eq!(cat2["providers"]["google"][1]["nickname"], "Work");
+        assert_eq!(cat2["providers"]["google"][1]["placeholder"], "fcx_google_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        assert!(std::fs::read_to_string(&env_path).expect("env3").contains("FRAGMENT_CONNECTIONS_FILE="));
+        assert!(std::fs::read_to_string(&sh_path).expect("sh3").contains("export FRAGMENT_CONNECTIONS_FILE="));
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }

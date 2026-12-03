@@ -1400,6 +1400,8 @@ pub(super) const GRANT_CHECKS: &[&str] = &[
     "a provider taken away is refused at the agent's very next request, reaching no provider; given back, its next request goes",
     "a computer's row from before the move, still owed (narrowed, an account picked), is honoured at the agent's next request by a fragment that holds none: taken whole, and owed no more",
     "taken once: a row its computer sends later (every provider) is ignored by a fragment holding grants of its own, the agent's next request refused, reaching no provider, and owed no more",
+    "after a provider is downgraded to one account, retained account restrictions (an accountSet, an empty accountSet, or a legacy pick) fail closed: no placeholder is issued and a cached placeholder is refused 403 reaching no provider",
+    "clearing retained account restrictions on a single-account provider with nulls restores access, while clearing an unrestricted single-account provider stays refused 400",
 ];
 
 /// The checks; answers how many turns of the agent's they took. Run while
@@ -1506,6 +1508,53 @@ pub(super) fn grant_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn
     let back = allow(w.owner, "", Value::Null)?;
     let unpicked = api.signed(w.owner, "PUT", &format!("/api/computers/{}/agents/{}/accounts/{SEVERAL}", w.id, w.agent), Some(&json!({ "account": null })))?;
     anyhow::ensure!(back.status == 200 && unpicked.status == 200, "the agent given every provider again, its pick cleared: {back}; {unpicked}");
+
+    // Deployment downgrade: SWAP_CONNECTION (google) has accounts_max == 1.
+    // Simulate retained multi-account grants from before a downgrade:
+    // (a) Work-only accountSets, (b) empty accountSets [], (c) legacy single pick.
+    // In all three cases, credentials must omit google and swapping the cached
+    // provider placeholder must return 403 reaching no upstream and minting no token.
+    let set_grants = |grants: Value| api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": w.agent, "op": "set-grants", "grants": grants })));
+    let mut downgrade_ok = true;
+    let mut downgrade_diag = vec![];
+    for (idx, (label, grants)) in [
+        ("work-only", json!({ "connections": null, "accounts": {}, "account_sets": { SWAP_CONNECTION: ["data_work"] } })),
+        ("empty-set", json!({ "connections": null, "accounts": {}, "account_sets": { SWAP_CONNECTION: [] } })),
+        ("legacy-pick", json!({ "connections": null, "accounts": { SWAP_CONNECTION: "data_work" } })),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let planted = set_grants(grants)?;
+        let n_base = 240 + (idx as u32) * 2;
+        let given = say(s, n_base, "credentials")?;
+        let omitted = !given.contains(&format!("{SWAP_CONNECTION} {SWAP_CONNECTION_ENV}"));
+        let seen_before = s.upstream.seen().len();
+        let tokens_before = s.workos.tokens(SWAP_CONNECTION).len();
+        let refused = say(s, n_base + 1, &google(s))?;
+        let unreached = s.upstream.seen().len() == seen_before;
+        let no_mint = s.workos.tokens(SWAP_CONNECTION).len() == tokens_before;
+        let ok = planted.status == 200 && omitted && refused.starts_with("fetched 403") && unreached && no_mint;
+        downgrade_ok &= ok;
+        downgrade_diag.push(json!({ "case": label, "planted": planted.status, "omitted": omitted, "refused": refused, "unreached": unreached, "noMint": no_mint }));
+    }
+    s.ok(GRANT_CHECKS[5], downgrade_ok, json!(downgrade_diag));
+
+    // Owner clears the retained restriction with nulls (escape hatch after downgrade),
+    // restoring google access; clearing again once unrestricted stays refused 400.
+    let acct_path = format!("/api/computers/{}/agents/{}/accounts/{SWAP_CONNECTION}", w.id, w.agent);
+    let cleared = api.signed(w.owner, "PUT", &acct_path, Some(&json!({ "account": null, "accounts": null })))?;
+    let given_after = say(s, 246, "credentials")?;
+    let restored_call = say(s, 247, &google(s))?;
+    let cleared_again = api.signed(w.owner, "PUT", &acct_path, Some(&json!({ "account": null, "accounts": null })))?;
+    s.ok(
+        GRANT_CHECKS[6],
+        cleared.status == 200
+            && given_after.contains(&format!("{SWAP_CONNECTION} {SWAP_CONNECTION_ENV} fcx_{SWAP_CONNECTION}_"))
+            && restored_call.starts_with("fetched 200")
+            && cleared_again.status == 400,
+        json!({ "cleared": cleared.status, "givenAfter": given_after, "restoredCall": restored_call, "clearedAgain": cleared_again.status }),
+    );
     Ok(turns)
 }
 

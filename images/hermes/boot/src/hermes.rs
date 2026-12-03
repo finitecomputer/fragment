@@ -1169,6 +1169,8 @@ pub fn credentials_sh_at(agent: &Agent, connections: Option<&Path>) -> String {
     if let Some(path) = connections.and_then(|p| p.to_str()) {
         assert!(!path.is_empty() && !path.contains('\'') && !path.contains('\n'), "connections path must be shell-safe: {path:?}");
         s.push_str(&format!("export {}='{path}'\n", PROFILE_ENV[2]));
+    } else {
+        s.push_str(&format!("unset {}\n", PROFILE_ENV[2]));
     }
     for (name, placeholder) in credential_vars(agent) {
         s.push_str(&format!("export {name}='{placeholder}'\n"));

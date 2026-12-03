@@ -216,16 +216,18 @@ pub fn select_account(provider: &str, selector: &str, vars: &[(String, String)])
         return Err(Refused::new(0, "unknown_account", format!("--account for {provider} cannot be empty")));
     }
     let accts = catalog_accounts(provider, vars)?;
+    let sel_low = sel.to_lowercase();
+    let eq_low = |v: &str| v.trim().to_lowercase() == sel_low;
     let exact: Vec<&CatalogAccount> = {
-        let by_id: Vec<&CatalogAccount> = accts.iter().filter(|a| a.id.trim().eq_ignore_ascii_case(sel)).collect();
+        let by_id: Vec<&CatalogAccount> = accts.iter().filter(|a| eq_low(&a.id)).collect();
         if !by_id.is_empty() {
             by_id
         } else {
-            let by_email: Vec<&CatalogAccount> = accts.iter().filter(|a| a.account.as_deref().is_some_and(|e| e.trim().eq_ignore_ascii_case(sel))).collect();
+            let by_email: Vec<&CatalogAccount> = accts.iter().filter(|a| a.account.as_deref().is_some_and(eq_low)).collect();
             if !by_email.is_empty() {
                 by_email
             } else {
-                accts.iter().filter(|a| a.nickname.as_deref().is_some_and(|n| n.trim().eq_ignore_ascii_case(sel))).collect()
+                accts.iter().filter(|a| a.nickname.as_deref().is_some_and(eq_low)).collect()
             }
         }
     };
@@ -1081,6 +1083,54 @@ mod tests {
         send(&call, &env, &mut std::io::empty(), &dir.join("spill")).unwrap().unwrap();
         let auth = seen.lock().unwrap()[0].header("authorization").unwrap().to_string();
         assert_eq!(auth, format!("Bearer fcx_google_{tag_b}"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unicode_case_matching_and_collision_ambiguity() {
+        let dir = folder("unicode-accounts");
+        let file = dir.join("connections.json");
+        let tag_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let tag_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        std::fs::write(
+            &file,
+            json!({
+                "providers": {
+                    "google": [
+                        { "id": "data_1", "account": "equipe@acme.fr", "nickname": "Équipe", "default": true, "placeholder": format!("fcx_google_{tag_a}") },
+                        { "id": "data_2", "account": "muenchen@acme.de", "nickname": "MÜNCHEN", "default": false, "placeholder": format!("fcx_google_{tag_b}") }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let env = vars(&[(CONNECTIONS_FILE_ENV, file.to_str().unwrap())]);
+
+        // Unicode case-insensitive matching for accented nicknames
+        assert_eq!(select_account("google", "équipe", &env).unwrap().0, format!("fcx_google_{tag_a}"));
+        assert_eq!(select_account("google", "ÉQUIPE", &env).unwrap().0, format!("fcx_google_{tag_a}"));
+        assert_eq!(select_account("google", "münchen", &env).unwrap().0, format!("fcx_google_{tag_b}"));
+
+        // Unicode case collision between two nicknames must report ambiguous_account,
+        // while exact email or account id still disambiguates cleanly.
+        std::fs::write(
+            &file,
+            json!({
+                "providers": {
+                    "google": [
+                        { "id": "data_1", "account": "a@acme.fr", "nickname": "Équipe", "default": true, "placeholder": format!("fcx_google_{tag_a}") },
+                        { "id": "data_2", "account": "b@acme.fr", "nickname": "équipe", "default": false, "placeholder": format!("fcx_google_{tag_b}") }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(select_account("google", "équipe", &env).unwrap_err().code, "ambiguous_account");
+        assert_eq!(select_account("google", "Équipe", &env).unwrap_err().code, "ambiguous_account");
+        assert_eq!(select_account("google", "a@acme.fr", &env).unwrap().0, format!("fcx_google_{tag_a}"));
+        assert_eq!(select_account("google", "data_2", &env).unwrap().0, format!("fcx_google_{tag_b}"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
