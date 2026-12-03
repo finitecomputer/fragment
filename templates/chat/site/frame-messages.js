@@ -217,6 +217,12 @@ export const MESSAGES = Object.freeze({
     fields: "{}",
     says: "Escape pressed in the page while picking: the shell stops picking.",
   },
+  commentToggle: {
+    kind: "comment-toggle",
+    from: "the comment picker → the shell",
+    fields: "{}",
+    says: "C pressed in the page (not typing, no modifier, the page's own code not having taken it): the shell turns its window's comment mode on or off.",
+  },
   commentMissing: {
     kind: "comment-missing",
     from: "the comment picker → the shell",

@@ -285,6 +285,7 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
   function toggle(name, frame, button) {
     if (!frame) return;
     const w = windowOf(name, frame, button);
+    last = paneOf(frame) ?? last;
     turn(w, !w.on);
   }
 
@@ -386,23 +387,50 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
     button.addEventListener("blur", (e) => { if (!menu?.box.contains(e.relatedTarget)) hideMenu(false); });
   }
 
+  // An app window with Comments in its toolbar, by an element in it: its
+  // fragment, frame and button.
+  function paneOf(el) {
+    const pane = el?.closest?.(".pane");
+    const frame = pane?.querySelector("iframe[data-fragment]");
+    const button = pane?.querySelector("button[data-hover-menu]");
+    return frame && button ? { name: frame.dataset.fragment, frame, button } : null;
+  }
+  // the app window last pressed in, or whose page last spoke: C's
+  let last = null;
+  addEventListener("pointerdown", (e) => { last = paneOf(e.target) ?? last; }, true);
+
   // the window whose frame sent `source`, at its fragment's own origin
-  async function sender(event) {
+  // (`any`: one whose comments were never opened, made now)
+  async function sender(event, any = false) {
     const frame = [...document.querySelectorAll("iframe[data-fragment]")].find((f) => f.contentWindow === event.source);
     const name = frame?.dataset.fragment;
-    const w = name && windows.get(name);
-    if (!w || w.frame !== frame || !frame.isConnected) return null;
+    if (!name || !frame.isConnected) return null;
     const origin = await originOf(name).catch(() => null);
-    return event.origin === origin ? w : null;
+    if (event.origin !== origin) return null;
+    const w = windows.get(name);
+    if (w?.frame === frame) return w;
+    const pane = any && paneOf(frame);
+    return pane ? windowOf(pane.name, pane.frame, pane.button) : null;
+  }
+
+  // C, in the shell: the last app window used, or the only one
+  function keyToggle() {
+    const panes = [...document.querySelectorAll(".pane button[data-hover-menu]")].map(paneOf).filter(Boolean);
+    const pane = (last?.frame.isConnected && last) || (panes.length === 1 ? panes[0] : null);
+    if (pane) toggle(pane.name, pane.frame, pane.button);
   }
 
   const at = (d) => [Number.isFinite(d.x) ? d.x : 40, Number.isFinite(d.y) ? d.y : 40];
 
   addEventListener("message", async (event) => {
     const d = event.data;
-    if (![KIND.commentsAsk, KIND.commentPick, KIND.commentOpen, KIND.commentCancel, KIND.commentMissing].includes(d?.fragment)) return;
-    const w = await sender(event);
+    if (![KIND.commentsAsk, KIND.commentPick, KIND.commentOpen, KIND.commentCancel, KIND.commentMissing, KIND.commentToggle].includes(d?.fragment)) return;
+    const w = await sender(event, d.fragment === KIND.commentToggle);
     if (!w) return;
+    if (d.fragment === KIND.commentToggle) {
+      last = paneOf(w.frame);
+      return turn(w, !w.on);
+    }
     if (d.fragment === KIND.commentsAsk) return send(w);
     if (!w.on) return;
     if (d.fragment === KIND.commentPick && d.target && typeof d.target === "object") compose(w, d.target, ...at(d));
@@ -412,6 +440,15 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
       w.missing = new Set(d.ids.filter(Number.isInteger));
       chip(w);
     }
+  });
+
+  // C in the shell, not typing and with no modifier: comment mode on or off
+  const typing = (el) => !!el?.closest?.("input, textarea, select, [contenteditable]:not([contenteditable=false])");
+  addEventListener("keydown", (e) => {
+    if (e.defaultPrevented || e.repeat || e.isComposing || e.metaKey || e.ctrlKey || e.altKey || (e.key !== "c" && e.key !== "C")) return;
+    if (typing(e.target) || typing(document.activeElement)) return;
+    e.preventDefault();
+    keyToggle();
   });
 
   // Escape in the shell closes the menu or a box, else leaves comment mode

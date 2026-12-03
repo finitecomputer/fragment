@@ -254,6 +254,17 @@ function start(platform) {
     // view, then its pin's place said as a press of it would
     if (Number.isInteger(d.focus)) show(d.focus);
   });
+  // C turns its window's comment mode on or off, from the page as from the
+  // shell: never while typing, with a modifier, or once the page's own
+  // code took the key (a game's C stays the game's)
+  const typing = (el) => !!el?.closest?.("input, textarea, select, [contenteditable]:not([contenteditable=false])");
+  addEventListener("keydown", (e) => {
+    if (e.defaultPrevented || e.repeat || e.isComposing || e.metaKey || e.ctrlKey || e.altKey || (e.key !== "c" && e.key !== "C")) return;
+    if (typing(e.target) || typing(document.activeElement)) return;
+    e.preventDefault();
+    tell({ fragment: "comment-toggle" });
+  });
+
   // a page loaded in the frame asks for its comments' state
   tell({ fragment: "comments?" });
 }
