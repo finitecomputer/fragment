@@ -122,7 +122,7 @@ mod tests {
     /// JavaScript's as `js::to_js`, never made a `serde_json::Value` first
     /// only to be written out again. What may make one is what edits it or
     /// hands it on as one: a computer's saves and a job's trigger, fields
-    /// added (computer.rs, jobs.rs); a job step's results and a file's
+    /// added (computer/object/levers.rs, jobs.rs); a job step's results and a file's
     /// content, the facet's arguments and a step's answer (jobs.rs,
     /// files.rs); the queues' messages, whose JSON stays `to_value`'s, keys
     /// sorted, byte for byte across releases (meter.rs, pipe.rs,
@@ -133,7 +133,7 @@ mod tests {
     fn a_type_is_made_a_value_only_to_be_edited() {
         // the name alone: `to_value::<T>(…)` is one too
         let made = uses(&cell_sources(), "to_value");
-        let edited = BTreeMap::from([("computer.rs", 1), ("deliveries.rs", 1), ("files.rs", 1), ("jobs.rs", 2), ("meter.rs", 1), ("pipe.rs", 1)].map(|(f, n)| (f.to_string(), n)));
+        let edited = BTreeMap::from([("computer/object/levers.rs", 1), ("deliveries.rs", 1), ("files.rs", 1), ("jobs.rs", 2), ("meter.rs", 1), ("pipe.rs", 1)].map(|(f, n)| (f.to_string(), n)));
         assert_eq!(made, edited, "write the type as JSON once (Response::from_json, routed::ask_object, js::to_js), not as a Value written out again");
     }
 
@@ -160,7 +160,7 @@ mod tests {
             ("registry.rs", "RegistryCell", "cell"),
             ("principal.rs", "PrincipalCell", "cell"),
             ("ledger.rs", "LedgerCell", "cell"),
-            ("computer.rs", "ComputerCell", "cell"),
+            ("computer/object.rs", "ComputerCell", "cell"),
             ("search_index/object.rs", "SearchIndexCell", "search_index"),
             ("vault.rs", "VaultCell", "cell"),
             ("migrations.rs", "MigrationsCell", "cell"),
@@ -226,7 +226,7 @@ mod tests {
         let jobs = std::fs::read_to_string(root.join("cell/src/jobs.rs")).expect("the cell's jobs read");
         assert_eq!(constant(&jobs, "const", "TURN_IDLE_MS_MAX", ": i64 = "), constant(&bridge, "pub const", "TURN_IDLE_MS_MAX", ": u64 = "), "the cell's TURN_IDLE_MS_MAX is the bridge's");
         let settings = std::fs::read_to_string(root.join("cell/shell/agent-settings.js")).expect("the shell's agent settings read");
-        let computer = std::fs::read_to_string(root.join("cell/src/computer.rs")).expect("the cell's computer reads");
+        let computer = std::fs::read_to_string(root.join("cell/src/computer/object.rs")).expect("the cell's computer reads");
         assert_eq!(constant(&settings, "const", "ROLE_MAX_CHARS", " = "), fragment_proto::limits::ROLE_MAX_CHARS as i64);
         assert_eq!(constant(&settings, "const", "AGENTS_MAX", " = "), constant(&computer, "const", "AGENTS_MAX", ": u64 = "), "the shell's AGENTS_MAX is a computer's");
         let launcher = std::fs::read_to_string(root.join("cell/shell/launcher.js")).expect("the shell's launcher reads");

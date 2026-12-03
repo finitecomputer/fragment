@@ -1,6 +1,6 @@
 # Computers: the platform's contract with an image
 
-The platform side is the Computer Durable Object (`cell/src/computer.rs`),
+The platform side is the Computer Durable Object (`cell/src/computer/object.rs`),
 whose lifecycle is the pure state machine `fragment_core::computer`; the
 wire types are `fragment_proto::computer`, and its owner's routes are
 docs/api.md, Computers. The image side is any image: ours runs Hermes
@@ -1104,7 +1104,7 @@ a clean sleep (the next mount replays nothing).
 
 Every step the DO takes in a container ends within a bound, and one past
 it fails (the Sandbox SDK times out nothing): the consts beside
-`SLEEP_STEPS_MS` in cell/src/computer.rs, each within the lifecycle's
+`SLEEP_STEPS_MS` in cell/src/computer/object.rs, each within the lifecycle's
 deadline for its phase, checked as the cell compiles. A save's steps run
 in the Durable Object alarm whose events asked for them, which Cloudflare
 ends at 15 minutes: a sleep's hold, save and stop fit one alarm, and its
