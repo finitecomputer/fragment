@@ -37,12 +37,19 @@ Create a macOS admin user named `fragment`, and log in as it. Then, in
 Terminal:
 
 ```sh
-sysctl -n machdep.cpu.brand_string   # Apple M3, M4 or later (not M1 or M2)
-sw_vers -productVersion              # 15.0 or later
+sysctl -n machdep.cpu.brand_string
+sw_vers -productVersion
 sudo pmset -a sleep 0 disksleep 0 powernap 0 autorestart 1 womp 1
 pmset -g | egrep 'sleep|autorestart|womp'
-fdesetup status                      # matches your FileVault decision
+fdesetup status
+xcode-select --install
 ```
+
+The chip is an Apple M3, M4 or later (not an M1 or M2), macOS is 15.0 or
+later, and `fdesetup status` matches your FileVault decision.
+`xcode-select --install` opens a dialog for Apple's Command Line Tools,
+which Step 1 builds Tailscale with: click Install, and wait for it to
+finish. If it says they're already installed, go on.
 
 In System Settings:
 
@@ -52,19 +59,40 @@ In System Settings:
   Screen Sharing.
 - **Network > Firewall:** off, or on with `limactl` allowed to accept
   incoming connections. pf and your tailnet's access rules guard the box.
-- **Users & Groups:** automatic login of `fragment`, if FileVault is off.
+- **Users & Groups:** leave automatic login off. Tailscale and the box
+  start at boot, before anyone logs in.
 
-**Check:** `pmset -g` shows `sleep 0` and `autorestart 1`, and `ssh
-fragment@<the Mac's LAN address> true` works from another machine on
-your network.
+**Check:** `pmset -g` shows `sleep 0` and `autorestart 1`; `defaults
+read /Library/Preferences/com.apple.SoftwareUpdate
+AutomaticallyInstallMacOSUpdates` prints `0`; and `ssh fragment@<the
+Mac's LAN address> true` works from another machine on your network.
 
 ## Step 1. Tailscale (each Mac)
 
-A person at the Mac does this step.
+On the Mac, as `fragment`, in Terminal or over SSH from your network.
 
-Install Tailscale's Standalone variant for macOS from tailscale.com.
-macOS asks to allow its system extension and its VPN configuration:
-click Allow at the Mac. Log in as your organisation's admin.
+The Macs run Tailscale's open-source `tailscaled`, which starts at boot,
+before anyone logs in. Tailscale's Mac apps (App Store and Standalone)
+connect only once someone has logged in, so don't install them on these
+Macs. `tailscaled` is built from Tailscale's source with Go, both pinned
+and checked:
+
+```sh
+mkdir -p ~/fragment-box/tailscale && cd ~/fragment-box/tailscale
+G=1.27.4 T=1.104.7
+curl -fLO https://go.dev/dl/go$G.darwin-arm64.tar.gz \
+  && echo "91a44a2b8a716600ad94a4f143e156116620db8828086a6e3602291be9bd0bb4  go$G.darwin-arm64.tar.gz" | shasum -a 256 -c \
+  && tar -xzf go$G.darwin-arm64.tar.gz \
+  && GOPATH=$PWD/gopath GOBIN=$PWD/bin ./go/bin/go install tailscale.com/cmd/tailscale@v$T tailscale.com/cmd/tailscaled@v$T \
+  && sudo ./bin/tailscaled install-system-daemon \
+  && sudo install -m 0755 bin/tailscale /usr/local/bin/tailscale
+sudo tailscale up
+```
+
+`go install` checks every module it builds against Go's checksum
+database. `install-system-daemon` copies `tailscaled` to
+`/usr/local/bin` and starts it at every boot. `tailscale up` prints a
+link: open it, and log in as your organisation's admin.
 
 In the Tailscale admin console:
 
@@ -73,8 +101,8 @@ In the Tailscale admin console:
   untagged ([prepare.md](prepare.md#tailscale)).
 
 ```sh
-/Applications/Tailscale.app/Contents/MacOS/Tailscale status
-/Applications/Tailscale.app/Contents/MacOS/Tailscale ip -4
+tailscale status
+tailscale ip -4
 ```
 
 **Check:** from another device on the tailnet, `ssh fragment@<the Mac's
@@ -89,20 +117,22 @@ Documents, which trigger macOS privacy prompts.
 ```sh
 mkdir -p ~/fragment-box/lima && cd ~/fragment-box
 V=2.2.1
-curl -fLO https://github.com/lima-vm/lima/releases/download/v$V/lima-$V-Darwin-arm64.tar.gz
-curl -fLO https://github.com/lima-vm/lima/releases/download/v$V/SHA256SUMS
-shasum -a 256 -c --ignore-missing SHA256SUMS
-tar -xzf lima-$V-Darwin-arm64.tar.gz -C lima
+curl -fLO https://github.com/lima-vm/lima/releases/download/v$V/lima-$V-Darwin-arm64.tar.gz \
+  && curl -fLO https://github.com/lima-vm/lima/releases/download/v$V/SHA256SUMS \
+  && grep " lima-$V-Darwin-arm64.tar.gz\$" SHA256SUMS | shasum -a 256 -c \
+  && tar -xzf lima-$V-Darwin-arm64.tar.gz -C lima
 echo 'export LIMA_HOME=~/fragment-box/lima-home PATH=~/fragment-box/lima/bin:$PATH' >> ~/.zprofile
 . ~/.zprofile
 ```
 
 Every later `limactl` command on the Mac relies on that line.
 
-Write `~/fragment-box/box.yaml`, with `TAILNET_IP` replaced. Size `cpus`,
+Write `~/fragment-box/box.yaml`. Size `cpus`,
 `memory` and `disk` from [prepare.md](prepare.md#hardware). The image is
 pinned by its digest. Nothing on the Mac is shared in, and only the front
-door's port, 8791, leaves the VM:
+door's port, 8791, leaves the VM, and only to the Mac's own loopback
+address. pf sends the tailnet's port 443 there
+([Step 8](#step-8-the-front-door)), so the VM never waits for Tailscale:
 
 ```yaml
 minimumLimaVersion: "2.0.0"
@@ -121,7 +151,7 @@ containerd:
   user: false
 portForwards:
   - guestPort: 8791
-    hostIP: "TAILNET_IP"
+    hostIP: "127.0.0.1"
     hostPort: 8791
   - guestPortRange: [1, 65535]
     guestIP: "0.0.0.0"
@@ -135,9 +165,11 @@ Start it:
 
 ```sh
 limactl start --name=box --tty=false ./box.yaml
-limactl shell box -- ls -l /dev/kvm             # crw-rw---- 1 root kvm ...
-limactl shell box -- sudo dmesg | grep -i kvm   # ... initialized
+limactl shell box -- sh -c 'ls -l /dev/kvm; sudo dmesg | grep -i kvm'
 ```
+
+The last command prints `crw-rw---- 1 root kvm …`, then a line ending
+`initialized`.
 
 **Check:** `limactl list` shows `box` as `Running`, and `/dev/kvm`
 exists in it. If `/dev/kvm` is missing, the Mac is an M1 or M2, or runs
@@ -162,20 +194,28 @@ Transparent huge pages set to `always` keep agents' computers quick to
 start.
 
 The box builds Fragment, celld and the engine from source, so it needs
-Rust. Install it as sandcastle's `docs/mac.md` step 5 does (in
-github.com/finitecomputer/sandcastle, branch `node`): rustup-init,
-checked against its published SHA-256, then the toolchain that file pins.
-Fragment's code runs in celld as WebAssembly, so add that target and
-`worker-build`, the tool that builds it:
+Rust: rustup-init, checked against its published SHA-256, then the
+pinned toolchain. Each line runs only if the one before it worked. The
+`~/.profile` line puts Rust on the path of each later login shell, such
+as a new `limactl shell box`. Fragment's code runs in celld as
+WebAssembly, so add that target and `worker-build`, the tool that builds
+it:
 
 ```sh
+d=$(mktemp -d) && curl -fsSLo "$d/rustup-init" https://static.rust-lang.org/rustup/archive/1.29.1/aarch64-unknown-linux-gnu/rustup-init \
+  && echo "15f6e4ce9f583b929c996c91562bad6d4454f3281de858b02cdfdef615fac433  $d/rustup-init" | sha256sum -c \
+  && chmod +x "$d/rustup-init" \
+  && "$d/rustup-init" -y --no-modify-path --profile minimal --default-toolchain 1.99.0 --target aarch64-unknown-linux-musl \
+  && echo '. "$HOME/.cargo/env"' >> ~/.profile
+. ~/.cargo/env
 rustup target add wasm32-unknown-unknown
 cargo install worker-build --version 0.8.5 --locked
 ```
 
 **Check:** `clang --print-targets | grep wasm32` lists wasm32;
-`rustc -V` prints the toolchain `docs/mac.md` pins; and `cat
-/sys/kernel/mm/transparent_hugepage/enabled` shows `[always]`.
+`rustc -V` prints `rustc 1.99.0`; in a new `limactl shell box`, `cargo
+-V` works; and `cat /sys/kernel/mm/transparent_hugepage/enabled` shows
+`[always]`.
 
 ## Step 4. The sandcastle engine
 
@@ -292,6 +332,7 @@ macrofiche holds only the key's public half. Make the pair once:
 openssl pkey -in ~/fragment-box/secrets/codestore-key.pem -pubout \
   -out ~/fragment-box/macrofiche/fragment-box.pub.pem
 echo $HOME     # the box's home folder, used below
+id -un; id -gn # the user and group macrofiche runs as
 ```
 
 Write `~/fragment-box/macrofiche/macrofiche.json`, with that home folder
@@ -305,7 +346,8 @@ in each path:
            "keys": [{"pem_file": "/home/fragment.guest/fragment-box/macrofiche/fragment-box.pub.pem"}]}]}
 ```
 
-Write `/etc/systemd/system/macrofiche.service`:
+Write `/etc/systemd/system/macrofiche.service`, with the user and group
+`id -un` and `id -gn` print, and that home folder in `ExecStart`:
 
 ```ini
 [Unit]
@@ -407,7 +449,6 @@ proxy_send_timeout 3600s;
 client_max_body_size 200m;
 ssl_certificate /etc/nginx/fragment/fullchain.pem;
 ssl_certificate_key /etc/nginx/fragment/key.pem;
-ssl_protocols TLSv1.2 TLSv1.3;
 server {   # the platform and its apps
     listen 8791 ssl default_server;
     listen 127.0.0.1:443 ssl default_server;
@@ -464,13 +505,13 @@ sudo nginx -t && sudo systemctl restart nginx
 ```
 
 **pf, on the Mac.** pf sends the tailnet's port 443 to the VM's port
-8791, and lets nothing else reach 8791. Write
+8791 on the Mac's loopback, and lets nothing else reach 8791. Write
 `/etc/pf.anchors/fragment-box`, with `TAILNET_IP` replaced:
 
 ```
-rdr inet proto tcp from any to TAILNET_IP port 443 -> TAILNET_IP port 8791
+rdr inet proto tcp from any to TAILNET_IP port 443 -> 127.0.0.1 port 8791
 pass in quick on lo0 proto tcp from any to any port 8791
-pass in quick proto tcp from 100.64.0.0/10 to TAILNET_IP port 8791
+pass in quick proto tcp from 100.64.0.0/10 to 127.0.0.1 port 8791
 block drop in quick proto tcp from any to any port 8791
 ```
 
@@ -711,9 +752,9 @@ journalctl -fu fragment-box      # follow the first start
 The first start builds the agents' system image, and takes much longer
 than later starts, which take about a minute.
 
-**On the Mac,** a LaunchAgent starts the VM when `fragment` logs in, and
-starts it again if it stops. Write
-`~/Library/LaunchAgents/chat.finite.fragment-box-vm.plist`:
+**On the Mac,** a LaunchDaemon starts the VM at boot, as `fragment`,
+before anyone logs in, and starts it again if it stops. Write it in your
+home folder first, as `chat.finite.fragment-box-vm.plist`:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
@@ -721,6 +762,7 @@ starts it again if it stops. Write
 <plist version="1.0">
 <dict>
   <key>Label</key><string>chat.finite.fragment-box-vm</string>
+  <key>UserName</key><string>fragment</string>
   <key>ProgramArguments</key>
   <array>
     <string>/Users/fragment/fragment-box/lima/bin/limactl</string>
@@ -731,13 +773,13 @@ starts it again if it stops. Write
   </array>
   <key>EnvironmentVariables</key>
   <dict>
+    <key>HOME</key><string>/Users/fragment</string>
     <key>LIMA_HOME</key><string>/Users/fragment/fragment-box/lima-home</string>
     <key>PATH</key><string>/Users/fragment/fragment-box/lima/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
   </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>30</integer>
-  <key>ProcessType</key><string>Background</string>
   <key>WorkingDirectory</key><string>/Users/fragment/fragment-box</string>
   <key>StandardOutPath</key><string>/Users/fragment/fragment-box/vm.log</string>
   <key>StandardErrorPath</key><string>/Users/fragment/fragment-box/vm.log</string>
@@ -745,18 +787,22 @@ starts it again if it stops. Write
 </plist>
 ```
 
-The VM is already running from Step 2. Stop it, then let the LaunchAgent
-start it. Run these in Terminal at the Mac, or over Screen Sharing, as
-`fragment`: a LaunchAgent can't be loaded from an SSH session. macOS may
-ask you to allow a background item; allow it.
+The VM is already running from Step 2. Stop it, then install the
+LaunchDaemon and let it start the VM. This works in Terminal or over
+SSH:
 
 ```sh
 limactl stop box
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/chat.finite.fragment-box-vm.plist
+sudo install -o root -g wheel -m 0644 ~/chat.finite.fragment-box-vm.plist /Library/LaunchDaemons/
+sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-box-vm.plist
+rm ~/chat.finite.fragment-box-vm.plist
 ```
 
 **Check:**
 
+- on the Mac, `sudo launchctl print system/chat.finite.fragment-box-vm |
+  grep 'state ='` prints `state = running`, and `limactl list` shows
+  `box` as `Running`;
 - in the box, `systemctl is-active sandcastle-engine macrofiche nginx
   tsidp fragment-box` prints `active` five times;
 - in the box, `journalctl -u fragment-box | grep -c SELF-FENCE` prints
@@ -834,11 +880,11 @@ Everything in this step runs in the box, as root: `sudo -i`.
    ```sh
    V=0.20.0
    cd /tmp
-   curl -fLO https://github.com/restic/restic/releases/download/v$V/restic_${V}_linux_arm64.bz2
-   curl -fLO https://github.com/restic/restic/releases/download/v$V/SHA256SUMS
-   sha256sum -c --ignore-missing SHA256SUMS     # restic_0.20.0_linux_arm64.bz2: OK
-   bunzip2 restic_${V}_linux_arm64.bz2
-   install -m 0755 restic_${V}_linux_arm64 /usr/local/bin/restic
+   curl -fLO https://github.com/restic/restic/releases/download/v$V/restic_${V}_linux_arm64.bz2 \
+     && curl -fLO https://github.com/restic/restic/releases/download/v$V/SHA256SUMS \
+     && grep " restic_${V}_linux_arm64.bz2\$" SHA256SUMS | sha256sum -c \
+     && bunzip2 -f restic_${V}_linux_arm64.bz2 \
+     && install -m 0755 restic_${V}_linux_arm64 /usr/local/bin/restic
    restic version
    ```
 
@@ -1109,10 +1155,11 @@ Everything in this step runs in the box, as root: `sudo -i`.
 
 Reboot Studio A the way you will in future (with FileVault on: `sudo
 fdesetup authrestart`, as `fragment`). Have someone at the Mac this
-first time, in case it stops at the unlock or login screen. Time it.
+first time, in case it stops at the unlock screen. Time it.
 
-**Check:** with nobody at the Mac, `https://chat.example.net/` answers
-`200` again, and the person from Step 12 is still signed in. If it
+**Check:** with nobody at the Mac and nobody logged in to it,
+`https://chat.example.net/` answers `200` again, and the person from
+Step 12 is still signed in. If it
 doesn't come back, see
 [troubleshoot.md](troubleshoot.md#after-a-reboot-the-site-never-comes-back).
 

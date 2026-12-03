@@ -498,7 +498,7 @@ pub(crate) async fn notices(env: &Env, person: &str, fields: bool) -> CellResult
 }
 
 // exported by the cell's build alone (lib.rs, "Two Workers, one crate")
-#[cfg_attr(not(feature = "admin"), durable_object)]
+#[cfg_attr(feature = "cell", durable_object)]
 pub struct VaultCell {
     state: State,
     env: Env,
@@ -526,7 +526,7 @@ struct KeptAsk {
 /// The prefix of each kept ask's key.
 const ASK_KEY: &str = "ask:";
 
-#[cfg(not(feature = "admin"))]
+#[cfg(feature = "cell")]
 impl DurableObject for VaultCell {
     fn new(state: State, env: Env) -> Self {
         let raw: JsValue = state._inner().into();

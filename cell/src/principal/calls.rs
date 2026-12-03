@@ -11,12 +11,9 @@ use fragment_proto::export::{ExportStatus, ExportView};
 use fragment_proto::{FragmentKind, FragmentList, ListedRecord, Role, SearchAnswer, Seen, Sharing};
 use serde::{Deserialize, Serialize};
 
-/// A call to a list: `PATH` names its route, the implementing type is its
-/// body, and `Answer` is what a 200 carries.
-pub(crate) trait Call: Serialize {
-    const PATH: &'static str;
-    type Answer;
-}
+/// A call to a list (`routed::Call`): `PATH` names its route, the
+/// implementing type is its body, and `Answer` is what a 200 carries.
+pub(crate) use crate::routed::Call;
 
 /// A fragment's change to this identity's row (members.rs `flush_index`,
 /// ended.rs `tell_ended`). `incarnation` is the fragment's creation time
