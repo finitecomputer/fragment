@@ -213,13 +213,13 @@ RUN mkdir -p /opt/gws && tar -C /opt/gws -xzf /tmp/gws.tgz ./gws && rm /tmp/gws.
 # the computer's next start from this image (docs/computers.md, "Root in
 # our Hermes image"). apt's package lists are not kept (the last install
 # below removes them), and apt fetches them itself the first time root
-# runs it (its wrappers, below), so an install as the skills write it
-# (`sudo apt-get install -y <package>`) works on a fresh computer. A
-# build's lists go stale as Debian replaces versions, weigh 21 MB, and
-# change with every Debian update, which the image's secret scan
-# (images.yml) would read as new. sudo
-# keeps npm's global prefix (npm_config_prefix, below), so `sudo npm
-# install -g` puts a program in /usr/local/bin, and Playwright's browsers
+# asks it for a package (its wrappers, below), so an install as the
+# skills write it (`sudo apt-get install -y <package>`) works on a fresh
+# computer. A build's lists go stale as Debian replaces versions, weigh
+# 21 MB, and change with every Debian update, which the image's secret
+# scan (images.yml) would read as new. sudo keeps npm's global prefix
+# (npm_config_prefix, below), so `sudo npm install -g` puts a program in
+# /usr/local/bin, and Playwright's browsers
 # directory (PLAYWRIGHT_BROWSERS_PATH), so `sudo playwright install` puts
 # a browser where an agent's own launch looks, never in root's cache, and
 # PLAYWRIGHT_SKIP_BROWSER_GC (the final stage), so it removes nothing there.
@@ -259,28 +259,44 @@ RUN DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no
  && mke2fs -V 2>&1 | grep -Eq '^mke2fs 1\.(4[7-9]|[5-9][0-9])' \
  && rm -rf /var/lib/apt/lists/*
 
-# apt-get and apt, run as root with no package lists, fetch them first,
-# then run as Debian's: skills that install without `apt-get update`
-# (Hermes' ascii-art, minecraft-modpack-server, bioinformatics and
-# hyperframes, the Office skill's recalculation helper: Codex on #1679)
-# work as written. sudo's PATH (Debian's secure_path) and root's find
-# /usr/local/bin first. After the image's own installs, which run Debian's.
+# apt-get and apt, run as root with no package lists, fetch them first
+# when the command names a package from Debian's archive, then run as
+# Debian's: skills that install without `apt-get update` (Hermes'
+# ascii-art, minecraft-modpack-server, bioinformatics and hyperframes, the
+# Office skill's recalculation helper: Codex on #1679) work as written. A
+# local .deb, a removal, `update` itself or a call by anyone but root goes
+# straight through (Codex's second round: the lanes' offline install of a
+# .deb must not reach the network). One script, named for its tool. sudo's
+# PATH (Debian's secure_path) and root's find /usr/local/bin first. After
+# the image's own installs, which run Debian's.
 RUN <<'EOF'
 set -eu
-for tool in apt-get apt; do
-cat > /usr/local/bin/$tool <<WRAPPER
+cat > /usr/local/bin/apt-get <<'WRAPPER'
 #!/bin/sh
-# Debian's $tool, its package lists fetched first when it has none (images/hermes/Dockerfile).
-case " \$* " in
-*" update "*) ;;
-*) if [ "\$(id -u)" = 0 ] && [ -z "\$(find /var/lib/apt/lists -maxdepth 1 -name '*_Packages*' -print -quit 2>/dev/null)" ]; then
-     /usr/bin/apt-get -o Acquire::Retries=3 update >&2 || true
-   fi ;;
-esac
-exec /usr/bin/$tool "\$@"
-WRAPPER
-chmod 0755 /usr/local/bin/$tool
+# Debian's apt-get or apt (this file's name), its package lists fetched
+# first when root has none and the command names a package from Debian's
+# archive (images/hermes/Dockerfile): the image keeps no lists.
+sub= named= skip=
+for a in "$@"; do
+  if [ -n "$skip" ]; then skip=; continue; fi
+  case $a in
+    -o|-c|-t|-a|--option|--config-file|--target-release|--host-architecture) skip=1 ;;
+    -*) ;;
+    *) if [ -z "$sub" ]; then sub=$a; else case $a in */*|*.deb) ;; *) named=1 ;; esac; fi ;;
+  esac
 done
+case $sub in
+  ''|update|clean|autoclean|remove|purge|autoremove|autopurge) fetch= ;;
+  install|reinstall) fetch=$named ;;
+  *) fetch=1 ;;
+esac
+if [ -n "$fetch" ] && [ "$(id -u)" = 0 ] && [ -z "$(find /var/lib/apt/lists -maxdepth 1 -name '*_Packages*' -print -quit 2>/dev/null)" ]; then
+  /usr/bin/apt-get -o Acquire::Retries=3 update >&2 || true
+fi
+exec "/usr/bin/${0##*/}" "$@"
+WRAPPER
+chmod 0755 /usr/local/bin/apt-get
+cp -p /usr/local/bin/apt-get /usr/local/bin/apt
 test "$(command -v apt-get)" = /usr/local/bin/apt-get
 EOF
 
