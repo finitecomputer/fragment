@@ -1002,10 +1002,17 @@ fn check() -> Result<()> {
     run(devstack::outside_cargo("cargo")
         .args(["clippy", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"])
         .current_dir(&root))?;
-    // the cell's build, then the admin Worker's, SearchIndex's module's and
-    // the Computer's (cell/src/lib.rs, "Two Workers, one crate"): each its
-    // own exports, and the object's code linted in its own build
-    for features in [&[][..], &["--no-default-features", "--features", "admin"], &["--no-default-features", "--features", "search_index"], &["--no-default-features", "--features", "computer"]] {
+    // the cell's build, then the admin Worker's, and SearchIndex's, the
+    // Computer's and the Registry's modules' (cell/src/lib.rs, "Two Workers,
+    // one crate"): each its own exports, and the object's code linted in
+    // its own build
+    for features in [
+        &[][..],
+        &["--no-default-features", "--features", "admin"],
+        &["--no-default-features", "--features", "search_index"],
+        &["--no-default-features", "--features", "computer"],
+        &["--no-default-features", "--features", "registry"],
+    ] {
         run(devstack::outside_cargo("cargo")
             .args(["clippy", "--target", "wasm32-unknown-unknown"])
             .args(features)

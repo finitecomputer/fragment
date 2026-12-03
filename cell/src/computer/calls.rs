@@ -188,10 +188,12 @@ impl Call for Worked {
 /// Its owner's seat, as the registry pushes it (registry/orgs.rs).
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[cfg(any(feature = "computer", feature = "registry"))]
 pub(crate) struct AlwaysOn {
     pub on: bool,
 }
 
+#[cfg(any(feature = "computer", feature = "registry"))]
 impl Call for AlwaysOn {
     const PATH: &'static str = "/computer/always-on";
     type Answer = ComputerView;

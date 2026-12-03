@@ -113,7 +113,7 @@ impl RegistryCell {
         let verifier = std::str::from_utf8(&verifier.plaintext).map_err(|_| CellError::host("invalid connection verifier"))?;
         if !own_signin::valid_token(verifier) { return Err(CellError::host("invalid connection verifier")); }
         let callback = format!("{}/api/connections/{}/callback", self.cfg.platform(), b.provider);
-        let (status, answer) = keys::connection_exchange(&self.env, &b.provider, o, &callback, &code, verifier).await?;
+        let (status, answer) = keys::connection_exchange(&self.env, self.cfg, &b.provider, o, &callback, &code, verifier).await?;
         if (400..500).contains(&status) { return Ok(CodeRefused); }
         if status != 200 { return Ok(Failed); }
         // asked for what the person picked; a partial grant is imported as

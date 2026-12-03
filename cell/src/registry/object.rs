@@ -20,6 +20,7 @@ use calls::{
     DownFor, TEST_DOWN_FOR_MAX, TEST_HOLD_MAX_MS,
 };
 use super::*;
+use worker::*;
 
 mod addresses;
 mod admin;
@@ -36,8 +37,9 @@ mod signin;
 mod trials;
 mod wipe;
 
-// exported by the cell's build alone (lib.rs, "Two Workers, one crate")
-#[cfg_attr(feature = "cell", durable_object)]
+// exported by its own module's build alone (lib.rs, "One Worker, several
+// Wasm modules")
+#[cfg_attr(feature = "registry", durable_object)]
 pub struct RegistryCell {
     state: State,
     /// The state as the runtime handed it (what a restart onto a newer
@@ -92,7 +94,7 @@ pub struct RegistryCell {
     schema: crate::schema::Schema,
 }
 
-#[cfg(feature = "cell")]
+#[cfg(feature = "registry")]
 impl DurableObject for RegistryCell {
     fn new(state: State, env: Env) -> Self {
         let raw: JsValue = state._inner().into();

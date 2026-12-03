@@ -20,6 +20,7 @@
 use std::cell::RefCell;
 
 use fragment_core::codestorage::{Claims, OrgKey};
+#[cfg(feature = "registry")]
 use fragment_core::connection_accounts::{imported, Import, Imported};
 use fragment_core::seal::{self, SealError};
 use fragment_core::secrets_store::{self as store, Cache};
@@ -148,12 +149,14 @@ fn new_nostr_keys() -> fragment_nip98::Keys {
 
 /// What a person's own key is sealed for: that person alone, so a sealed
 /// key moved to another person's row does not open.
+#[cfg(feature = "registry")]
 pub fn person_scope(identity: &str) -> String {
     format!("person:{identity}")
 }
 
 /// A new person's own key (docs/cloudflare-v1.md, decisions 45 and 46):
 /// (its public key hex, its secret sealed for the person it makes).
+#[cfg(feature = "registry")]
 pub async fn person_keypair(env: &Env) -> CellResult<(String, String)> {
     let keys = new_nostr_keys();
     let pubkey = keys.pubkey_hex().to_string();
@@ -280,6 +283,7 @@ pub async fn own_key_exchange(url: &str, body: &Value, host: &str) -> CellResult
 /// WorkOS's code exchange with the API key added: (status, WorkOS's
 /// answer's bytes, which its caller reads as the fields it keeps: never
 /// the refresh token, as the platform keeps its own session).
+#[cfg(feature = "registry")]
 pub async fn workos_authenticate(env: &Env, api: &str, client_id: &str, code: &str) -> CellResult<(u16, Vec<u8>)> {
     let key = required(env, store::WORKOS_KEY).await?;
     let payload = json!({ "client_id": client_id, "client_secret": key, "grant_type": "authorization_code", "code": code });
@@ -375,8 +379,8 @@ pub async fn pipes_state(env: &Env, api: &str, provider: &str, user: &str) -> Ce
 /// response-body diagnostics: these messages carry credentials. Its client
 /// authenticates as its row says (`client_auth`): its secret in the form,
 /// or in an HTTP Basic header.
-pub(super) async fn connection_exchange(env: &Env, provider: &str, o: &fragment_core::catalog::ConnectionOAuth, callback: &str, code: &str, verifier: &str) -> CellResult<(u16, Value)> {
-    let cfg = Config::from_env(env);
+#[cfg(feature = "registry")]
+pub(super) async fn connection_exchange(env: &Env, cfg: &crate::config::Registry, provider: &str, o: &fragment_core::catalog::ConnectionOAuth, callback: &str, code: &str, verifier: &str) -> CellResult<(u16, Value)> {
     if !o.exchange.starts_with("https://") && !cfg.egress_local { return Err(CellError::host("a local OAuth endpoint is disabled on this fleet")); }
     let secret = required(env, &store::connection_secret(provider)).await?;
     let auth = cfg.providers.get(provider).map(|p| p.client_auth).unwrap_or_default();
@@ -417,6 +421,7 @@ async fn confidential_request(url: &str, method: Method, content_type: &str, aut
 /// account host's) goes with an import that makes an account, never an
 /// update (WorkOS takes it on create alone; Pipes keeps it from the
 /// provider's refreshes after).
+#[cfg(feature = "registry")]
 pub(super) async fn pipes_import(env: &Env, api: &str, provider: &str, user: &str, tokens: fragment_core::connection_signin::Tokens, account: Option<&str>, several: Option<(&Import, Option<&str>)>) -> CellResult<Imported> {
     assert!(fragment_core::catalog::valid_name(provider));
     if user.is_empty() || !user.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') { return Err(CellError::host("invalid WorkOS user id")); }

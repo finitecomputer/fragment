@@ -94,10 +94,9 @@ mod tests {
         assert!(Path::new(&crate::devstack::repo_root().join("crates/core/src/roundtrip.rs")).exists());
     }
 
-    /// Goal: the Computer's object, which builds into a Wasm module of its
-    /// own (cell/src/lib.rs, "One Worker, several Wasm modules"), and the
-    /// Registry, which is to (FIN-983), read their deployment through their
-    /// own settings (`config::Computer`, `config::Registry`) and their
+    /// Goal: the Computer's object and the Registry's, which each build
+    /// into a Wasm module of its own (cell/src/lib.rs, "One Worker, several
+    /// Wasm modules"), read their deployment through their own settings (`config::Computer`, `config::Registry`) and their
     /// calls' release through `config::Release`: never the cell's whole
     /// `Config`, whose build parses every setting the router needs, and
     /// never the router. Method: each object's files, read.
@@ -177,7 +176,7 @@ mod tests {
         // admin Worker's exports none
         let objects = [
             ("fragment.rs", "FragmentCell", "cell"),
-            ("registry/object.rs", "RegistryCell", "cell"),
+            ("registry/object.rs", "RegistryCell", "registry"),
             ("principal.rs", "PrincipalCell", "cell"),
             ("ledger.rs", "LedgerCell", "cell"),
             ("computer/object.rs", "ComputerCell", "computer"),

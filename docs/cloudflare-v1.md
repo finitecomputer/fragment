@@ -110,6 +110,12 @@ computers) returns once this product works.
     calls (computer/calls.rs). Its class keeps its containers: the
     JavaScript class entry.mjs exports is the one wrangler binds them
     to.
+    The Registry followed (FIN-983, master 311991ae1): the cell's Wasm
+    went 6,940,253 → 6,010,274 bytes (−929,979), and its module is
+    1,712,538. The module reads `config::Registry`, and `Config`'s
+    build takes the settings the two share from its build, so each is
+    parsed by one code. Its operators' handlers left with it, not for
+    the admin Worker.
 
 ### What a person sees
 

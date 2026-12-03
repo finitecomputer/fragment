@@ -130,10 +130,17 @@ export class Migrations extends DurableObject {
   alarm(info) { return this.rs.alarm(info); }
 }
 
+// Its Rust is a Wasm module of its own (cell/src/lib.rs, "One Worker,
+// several Wasm modules"), imported at the isolate's first start of it,
+// which holds every event until it is in place.
+let registryWasm;
 export class Registry extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
-    this.rs = new rs.RegistryCell(ctx, env);
+    ctx.blockConcurrencyWhile(async () => {
+      const wasm = await (registryWasm ??= import("./build/registry/index.js"));
+      this.rs = new wasm.RegistryCell(ctx, env);
+    });
   }
   fetch(request) { return this.rs.fetch(request); }
   alarm(info) { return this.rs.alarm(info); }
