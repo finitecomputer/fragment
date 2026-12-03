@@ -107,7 +107,8 @@ run.
   50 people.
   Watch memory in the first weeks
   ([operate.md](operate.md#the-daily-health-check)) and adjust.
-- **Disk.** The box needs 64 GB for building agents' system images, plus
+- **Disk.** The box needs 64 GB for agents' system images (a few GB for
+  each release it has run), plus
   about 20 GB per person, and should stay under 70% full. So give it 64
   GB plus 20 GB per person, plus a half again: about 1.6 TB for 50
   people, and never less than 500 GB. The box's disk is a file on the
@@ -193,8 +194,8 @@ allow-list of hosts, isn't supported. The box reaches:
 
 - GitHub, Debian's package mirrors, and Rust's servers
   (`static.rust-lang.org`, `crates.io`), to install and upgrade;
-- the package registries that agents' system image is built from, at the
-  first start and at upgrades;
+- the registry Finite publishes the agents' system image to (`ghcr.io`),
+  at the first start and after an upgrade;
 - Let's Encrypt and your DNS host's API, for the certificate;
 - your off-site backups' storage service;
 - Tailscale's coordination servers;
@@ -211,18 +212,19 @@ allow-list of hosts, isn't supported. The box reaches:
   certificate tool the install uses (most do: Cloudflare, Route 53,
   Gandi, DigitalOcean and many more). You need an API token for it,
   limited to that one zone.
-- **Three names**, each an A record pointing at Studio A's tailnet address
+- **Four names**, each an A record pointing at Studio A's tailnet address
   (100.x), not proxied, with a TTL of 300 seconds:
 
   | Name | What | Example |
   |---|---|---|
   | The platform | Sign-in, chats, everything people use | `chat.example.net` |
   | The door | Sign-in's identity door | `door.example.net` |
+  | The code store | Your apps' source, which people's CLI and agents' computers read and write | `code.example.net` |
   | Apps | Each app, `<name>.apps.example.net` | `*.apps.example.net` |
 
   A public record that points at a tailnet address works only from the
-  tailnet. Keep the door outside the apps' wildcard, or an app named
-  `door` could never be reached.
+  tailnet. Keep the door and the code store outside the apps' wildcard,
+  or an app named `door` or `code` could never be reached.
 
 Tailscale's own `ts.net` names can't serve Fragment's apps: they have no
 wildcard certificates. That is why you need your own domain.
@@ -233,8 +235,10 @@ wildcard certificates. That is why you need your own domain.
   address was verified, so the door trusts the domains you name, such as
   `example.org`. Anyone signed in to your tailnet with an address at those
   domains can sign in.
-- **The first operator:** the email address of your Fragment
-  administrator. An operator can see everyone who has signed in, remove a
+- **The first operator:** your Fragment administrator. Fragment makes an
+  operator key at its first start, and whoever holds it in the box is an
+  operator ([install.md Step 12](install.md#step-12-first-sign-in-and-a-smoke-test)).
+  An operator can see everyone who has signed in, remove a
   person and their data, and manage people's plans and credit
   ([operate.md](operate.md#operator-tasks)).
 
@@ -248,10 +252,10 @@ them.
 |---|---|---|---|
 | The DNS API token | You | `/etc/fragment-box/dns-token`, root only | |
 | The model key | You, or Finite for Finite Private | `~/fragment-box/secrets/model-key` | |
-| The host secret | The stack, at its first start | `~/src/fragment/target/devstack/host-secret` | **Yes.** It seals every person's Vault, the secrets they keep in Fragment for their agents. Lose it and those secrets are lost |
-| OpenBao's state and seal key | The stack | `~/src/fragment/target/devstack/openbao-8802/` | **Yes** |
-| The operator key | The stack | `~/src/fragment/target/devstack/operator-key` | **Yes** |
-| The door's secrets | The stack | `~/src/fragment/target/devstack/` | |
+| The host secret | Fragment, at its first start | `/var/lib/fragment-box/secrets/host-secret` | **Yes.** It seals every person's Vault, the secrets they keep in Fragment for their agents. Lose it and those secrets are lost |
+| OpenBao's state and seal key | Fragment | `/var/lib/fragment-box/openbao/` | **Yes** |
+| The operator key | Fragment | `/var/lib/fragment-box/secrets/operator-key` | **Yes** |
+| The door's secrets | Fragment | `/var/lib/fragment-box/secrets/` (`door-secret`, `door-client-secret`) | |
 | The code-store key, which Fragment signs its calls to macrofiche with | [Step 6](install.md#step-6-fragment) | `~/fragment-box/secrets/codestore-key.pem` | |
 | tsidp's secret for the door | [Step 9](install.md#step-9-sign-in-tsidp-and-the-door) | `~/fragment-box/secrets/tsidp-client-secret` | |
 | The backups' passphrase | You, at [Step 13](install.md#step-13-the-first-backup-and-a-restore) | `/etc/fragment-box/backup/password` | **Yes.** Without it, no backup can be opened |
@@ -276,8 +280,9 @@ The rules:
 - Each model server offers the OpenAI-compatible API over HTTPS, at a
   host name with no port. A server of your own gets such a name inside the
   box ([Step 10](install.md#step-10-models)).
-- The box holds one model key, so every slot names the same `key`. Your
-  own servers ignore it.
+- Each slot names its `key`, and the box's settings say which file
+  holds each key (`model_keys`, [Step 11](install.md#step-11-the-stack-as-a-service)).
+  Slots on one provider name the same key. Your own servers ignore it.
 - A model Fragment doesn't know names its `price`: zero for your own
   servers.
 - Mark a slot `"private": true` only when its provider keeps your data
@@ -285,8 +290,10 @@ The rules:
   is private, Fragment transcribes voice memos only with a private
   transcription model, and refuses them otherwise.
 
-This is a complete `~/fragment-box/models.jsonc` for models on your own
-servers, behind `models.example.net` ([Step 10](install.md#step-10-models)).
+This is a complete `models` block, for the box's settings
+(`/etc/fragment-box/box.jsonc`, [Step 11](install.md#step-11-the-stack-as-a-service)),
+for models on your own servers behind `models.example.net`
+([Step 10](install.md#step-10-models)).
 Replace each model id with the one your server serves:
 
 ```jsonc
@@ -367,8 +374,8 @@ You are ready when you have:
       a UPS;
 - [ ] decided what Studio B does, FileVault, models and backups;
 - [ ] the tailnet set up as above, with both Macs on it;
-- [ ] the domain, its DNS API token, and the three names planned;
-- [ ] the email domains to trust and the first operator's address;
+- [ ] the domain, its DNS API token, and the four names planned;
+- [ ] the email domains to trust, and who your Fragment administrator is;
 - [ ] the model key, or your own model servers running;
 - [ ] the backups' two places: SSH to Studio B (or another machine),
       and an S3-compatible bucket off site with an access key for it;

@@ -23,6 +23,7 @@ on the Mac is shared into the box.
 |---|---|
 | `chat.example.net` | Your platform's name |
 | `door.example.net` | The door's name |
+| `code.example.net` | Your code store's name: your apps' source (Steps 6 and 8) |
 | `apps.example.net` | Your apps' domain (each app is `<name>.apps.example.net`) |
 | `models.example.net` | Your own model servers' name, if you run any (Step 10) |
 | `TAILNET_IP` | Studio A's tailnet address, 100.x.y.z (Step 1) |
@@ -192,13 +193,13 @@ echo 'w /sys/kernel/mm/transparent_hugepage/enabled - - - - always' | sudo tee /
 Transparent huge pages set to `always` keep agents' computers quick to
 start.
 
-The box builds Fragment, celld and the engine from source, so it needs
-Rust: rustup-init, checked against its published SHA-256, then the
-pinned toolchain. Each line runs only if the one before it worked. The
+The box builds the engine and macrofiche from source (Steps 4 and 6),
+so it needs Rust:
+rustup-init, checked against its published SHA-256, then the pinned
+toolchain. Each line runs only if the one before it worked. The
 `~/.profile` line puts Rust on the path of each later login shell, such
-as a new `limactl shell box`. Fragment's code runs in celld as
-WebAssembly, so add that target and `worker-build`, the tool that builds
-it:
+as a new `limactl shell box`. Fragment and celld come built, in Finite's
+release (Step 6).
 
 ```sh
 d=$(mktemp -d) && curl -fsSLo "$d/rustup-init" https://static.rust-lang.org/rustup/archive/1.29.1/aarch64-unknown-linux-gnu/rustup-init \
@@ -207,14 +208,11 @@ d=$(mktemp -d) && curl -fsSLo "$d/rustup-init" https://static.rust-lang.org/rust
   && "$d/rustup-init" -y --no-modify-path --profile minimal --default-toolchain 1.99.0 --target aarch64-unknown-linux-musl \
   && echo '. "$HOME/.cargo/env"' >> ~/.profile
 . ~/.cargo/env
-rustup target add wasm32-unknown-unknown
-cargo install worker-build --version 0.8.5 --locked
 ```
 
-**Check:** `clang --print-targets | grep wasm32` lists wasm32;
-`rustc -V` prints `rustc 1.99.0`; in a new `limactl shell box`, `cargo
--V` works; and `cat /sys/kernel/mm/transparent_hugepage/enabled` shows
-`[always]`.
+**Check:** `rustc -V` prints `rustc 1.99.0`; in a new `limactl shell
+box`, `cargo -V` works; and `cat
+/sys/kernel/mm/transparent_hugepage/enabled` shows `[always]`.
 
 ## Step 4. The sandcastle engine
 
@@ -240,7 +238,7 @@ Set these in `/etc/sandcastle/engine.json`:
   agents can open your platform and apps:
 
   ```json
-  "front_door": { "hosts": ["chat.example.net", "door.example.net", "*.apps.example.net"],
+  "front_door": { "hosts": ["chat.example.net", "door.example.net", "code.example.net", "*.apps.example.net"],
                   "ports": { "443": "127.0.0.1:8443" } }
   ```
 
@@ -262,49 +260,64 @@ sandcastle-engine`. No agent's computer is awake yet, so nothing stops.
 
 - `journalctl -u sandcastle-engine -n 5` says `serving on
   /var/lib/sandcastle/engine.sock`, then `front door:
-  chat.example.net, door.example.net, *.apps.example.net; 443 to
-  127.0.0.1:8443`. An engine built without `front_door` says neither
+  chat.example.net, door.example.net, code.example.net, *.apps.example.net;
+  443 to 127.0.0.1:8443`. An engine built without `front_door` says neither
   this nor `no front door`: build it from the commit Finite gives you;
 - the driver's `boot --n 5` (`docs/mac.md` step 6) reports
   `start_to_ready_ms`, and its `exec` says `"pass": true`.
 
 ## Step 5. celld
 
-celld is the runtime that runs Fragment. In the box, build it from its
-`selfhost` branch. On arm64 Linux, the build must name its target's
-config, which pins the V8 engine it links:
+celld is the runtime that runs Fragment. It comes inside each Fragment
+release, built by Finite for your box's architecture: there is nothing
+to build or install in this step. Step 6 installs it with the rest of the
+release.
 
-```sh
-git clone -b selfhost https://github.com/finitecomputer/celld ~/src/celld && cd ~/src/celld
-git log -1 --format='%h %cs'     # note it: a rollback names this
-cargo --config .cargo/aarch64-unknown-linux-gnu.toml build --release --locked -p celld
-install -D -m 0755 target/release/celld ~/fragment-box/bin/celld-$(git rev-parse --short HEAD)
-ln -sfn celld-$(git rev-parse --short HEAD) ~/fragment-box/bin/celld
-```
-
-**Check:** `~/fragment-box/bin/celld --version` prints `celld` and its V8
-version. A build that stops with "no pinned V8 archive for
-aarch64-unknown-linux-gnu" is missing the `--config`.
+**Check:** after Step 6, `/opt/fragment-box/current/bin/fragment-box
+version` names the celld the release carries.
 
 ## Step 6. Fragment
 
-In the box. Check out the release commit Finite gives you:
+Finite gives you each Fragment release as a file,
+`fragment-box-<version>-linux-aarch64.tar.gz`, and its checksum, the same
+name ending `.sha256`. A release holds everything Fragment runs: Fragment
+itself, celld, OpenBao (which keeps Fragment's own secrets) and the
+name of the agents' system image, which Finite builds for your box's
+architecture and the box downloads at its first start. It holds none of
+your data.
+
+In the box, copy both files into `~/fragment-box/`, then check and unpack
+the release under `/opt/fragment-box/releases/`, and make it current:
 
 ```sh
-git clone https://github.com/finitecomputer/fragment ~/src/fragment && cd ~/src/fragment
-git checkout <the release commit>
+cd ~/fragment-box && sha256sum -c fragment-box-<version>-linux-aarch64.tar.gz.sha256 \
+  && sudo install -d -m 0755 /opt/fragment-box/releases \
+  && sudo tar --keep-old-files -xzf fragment-box-<version>-linux-aarch64.tar.gz -C /opt/fragment-box/releases \
+  && sudo /opt/fragment-box/releases/<version>/bin/fragment-box activate
 ```
 
-**All of Fragment's data lives inside this folder:**
+Each line runs only if the one before it worked, so a release whose
+checksum fails is never unpacked. `--keep-old-files` makes `tar` stop
+rather than write over a release already there. `activate` checks every
+file of the release against the list it shipped with, then points
+`/opt/fragment-box/current` at it.
 
-- `cell/.celld/dev/` holds every person's data, apps' data and
-  computers' saves;
-- `target/devstack/` holds the host secret, OpenBao and the operator key.
+Then make the two folders Fragment keeps its own files in:
 
-Never run `cargo xtask dev --clean`, `cargo clean` or `git clean` here.
-Each one deletes data ([operate.md](operate.md#never-run-these)).
+```sh
+sudo install -d -m 0755 /etc/fragment-box
+sudo install -d -m 0700 -o "$(id -un)" -g "$(id -gn)" /var/lib/fragment-box
+```
 
-**Check:** `cargo xtask build --dev` finishes without an error.
+- `/etc/fragment-box/box.jsonc` holds the box's settings (Step 11).
+- `/var/lib/fragment-box/` holds all of Fragment's data: every person's
+  data, apps' data and computers' saves, and the secrets Fragment makes
+  for itself, among them the host secret, which seals every person's
+  Vault. Nothing replaces or deletes it: a new release, or the one before,
+  runs on the same data.
+
+**Check:** `/opt/fragment-box/current/bin/fragment-box version` prints
+the release's version, and the celld it carries.
 
 **The code store, macrofiche.** Every app's source and history is git,
 kept in the box by macrofiche. It runs as the `fragment` user, as a
@@ -389,7 +402,7 @@ refuses to.
 
 ## Step 7. Names, DNS and the certificate
 
-1. **Create the three DNS records** from [prepare.md](prepare.md#domain-dns-and-the-certificate)
+1. **Create the four DNS records** from [prepare.md](prepare.md#domain-dns-and-the-certificate)
    now, before anyone looks the names up. A name looked up before its
    record exists is remembered as missing for up to an hour.
 2. **Install lego,** the certificate tool, in the box: version 5.8.2 or a
@@ -410,7 +423,7 @@ refuses to.
    token, press Enter, then Ctrl-D:
 
    ```sh
-   sudo install -d -m 0700 /etc/fragment-box
+   sudo install -d -m 0755 /etc/fragment-box
    sudo install -d -m 0755 /etc/nginx/fragment
    sudo sh -c 'umask 077 && cat > /etc/fragment-box/dns-token'
    ```
@@ -427,7 +440,7 @@ refuses to.
    # lego's settings: each is a `lego run` flag, by its LEGO_ variable
    LEGO_ACCEPT_TOS=true
    LEGO_EMAIL=admin@example.net
-   LEGO_DOMAINS=chat.example.net,door.example.net,*.apps.example.net
+   LEGO_DOMAINS=chat.example.net,door.example.net,code.example.net,*.apps.example.net
    LEGO_FORCE_CERT_DOMAINS=true
    LEGO_DNS=cloudflare
    LEGO_DNS_RESOLVERS=ns1.example-dns.com:53
@@ -563,7 +576,7 @@ refuses to.
 - from your laptop, `dig +short chat.example.net @1.1.1.1` prints
   `TAILNET_IP`;
 - `sudo openssl x509 -in /etc/nginx/fragment/fullchain.pem -noout -enddate
-  -ext subjectAltName` names all three names;
+  -ext subjectAltName` names all four names;
 - `systemctl list-timers fragment-box-cert.timer` shows its next run;
 - `sudo systemctl start fragment-box-cert` again logs lego's "Skip
   renewal": nothing was due.
@@ -609,6 +622,18 @@ server {   # the identity door
     server_name door.example.net;
     location / { proxy_pass http://127.0.0.1:8804; }
 }
+server {   # the code store: your apps' source (Step 6), its API alone
+    listen 8791 ssl;
+    listen 127.0.0.1:443 ssl;
+    listen 127.0.0.1:8443 ssl;
+    http2 on;
+    server_name code.example.net;
+    location /api/ {
+        proxy_pass http://127.0.0.1:8792;
+        client_max_body_size 3g;   # one sync's changes, as macrofiche takes them
+    }
+    location / { return 404; }
+}
 server {   # agents' computers (Step 4's front_door): these names, nothing else
     listen 127.0.0.1:8443 ssl default_server;
     ssl_reject_handshake on;
@@ -617,16 +642,22 @@ server {   # agents' computers (Step 4's front_door): these names, nothing else
 ```
 
 Port 8443 is the agents' computers' way in. It serves the platform, the
-apps and the door, and refuses every other name, so a server you add
+apps, the door and the code store, and refuses every other name, so a server you add
 later (such as Step 10's `models.example.net`) stays out of their reach:
 give it `listen 127.0.0.1:443` alone.
 
-**The box's own calls stay in the box.** Fragment calls the door, and
-agents' computers reach the platform. So in the box, the names resolve to
-the box itself, where nginx also listens on 443:
+**The code store's name** is how people's CLI and agents' computers
+reach your apps' source, as they reach any code store. nginx passes on
+its API alone, not git's own protocol. Every read or write of an app's
+source carries a short-lived token signed by Fragment's code-store key
+(Step 6), for that one app, so a call without one is refused.
+
+**The box's own calls stay in the box.** Fragment calls the door and the
+code store, and agents' computers reach the platform. So in the box, the
+names resolve to the box itself, where nginx also listens on 443:
 
 ```sh
-echo '127.0.0.1 chat.example.net door.example.net' | sudo tee -a /etc/hosts
+echo '127.0.0.1 chat.example.net door.example.net code.example.net' | sudo tee -a /etc/hosts
 sudo nginx -t && sudo systemctl restart nginx
 ```
 
@@ -734,21 +765,20 @@ jq -r .client_id ~/fragment-box/secrets/registration.json      # note the client
 rm ~/fragment-box/secrets/registration.json
 ```
 
-**The box's settings.** Step 11 gives the stack these:
+**The box's settings.** Step 11's `box.jsonc` names these:
 
-| Setting | Value |
-|---|---|
-| The platform's URL | `https://chat.example.net` |
-| The apps' domain | `apps.example.net` |
-| The door's URL | `https://door.example.net` |
-| The provider | tsidp's issuer, `https://idp.<tailnet>` |
-| The door's client id | from the registration above |
-| The door's client secret | the file `~/fragment-box/secrets/tsidp-client-secret` |
-| The trusted email domains | from [prepare.md](prepare.md#sign-in) |
-| The first operator | their email address, from [prepare.md](prepare.md#sign-in) |
+| Setting | In `box.jsonc` | Value |
+|---|---|---|
+| The platform's URL | `platform_url` | `https://chat.example.net` |
+| The apps' domain | `fragments` | `apps.example.net` |
+| The door's URL | `door.public_url` | `https://door.example.net` |
+| The provider | `door.provider.issuer` | tsidp's issuer, `https://idp.<tailnet>` |
+| The door's client id | `door.provider.client_id` | from the registration above |
+| The door's client secret | `door.provider.client_secret_file` | the file `~/fragment-box/secrets/tsidp-client-secret`, by its full path |
+| The trusted email domains | `door.vouched_domains` | from [prepare.md](prepare.md#sign-in) |
 
-The stack makes the door's own secrets, and its client at the platform,
-at its first start.
+Fragment makes the door's own secrets, its client at the platform, and an
+operator key, at its first start (Step 12 uses the key).
 
 **Check:** in the box, `curl -s
 https://idp.<tailnet>/.well-known/openid-configuration | jq -r .issuer`
@@ -756,12 +786,13 @@ prints the issuer. Step 12 then signs someone in.
 
 ## Step 10. Models
 
-In the box. Write `~/fragment-box/models.jsonc`, which names every slot.
-[prepare.md](prepare.md#models) has a complete one to start from, and the
-rules it follows. Put the model key alone in
+In the box. Write the `models` block for Step 11's `box.jsonc`, naming
+every slot. [prepare.md](prepare.md#models) has a complete one to start
+from, and the rules it follows. Put the model key alone in
 `~/fragment-box/secrets/model-key` (mode 0600). If all your models are
-your own, put any word there: your servers ignore it. The stack checks the
-file when it starts, and refuses to start if a slot breaks a rule.
+your own, put any word there: your servers ignore it. Fragment checks the
+models when it starts, refuses to start if a slot breaks a rule, and
+names in its log any slot you left out (each use of it then fails).
 
 **Your own model servers** need an HTTPS name the box can reach. nginx in
 the box serves `models.example.net` and passes each request to the right
@@ -821,35 +852,60 @@ checked by a voice memo in Step 12.
 
 ## Step 11. The stack as a service
 
-**In the box,** write `~/fragment-box/run.sh`. It sets the stack's
-settings and runs it:
+**In the box,** write `/etc/fragment-box/box.jsonc`, the box's settings
+(JSON, with `//` comments allowed). Use the values from Steps 6, 9 and 10,
+and the box's home folder (`echo $HOME`, such as `/home/fragment.guest`)
+in each file's path:
 
-```sh
-#!/bin/bash
-set -euo pipefail
-. "$HOME/.cargo/env"
-cd "$HOME/src/fragment"
-export CELLD_BIN=$HOME/fragment-box/bin/celld
-export CELLD_CONTAINER_ENGINE=krun:/var/lib/sandcastle/engine.sock
-export FRAGMENT_DEV_MODEL_KEY_FILE=$HOME/fragment-box/secrets/model-key
-# apps' source: the box's macrofiche (Step 6)
-export CODESTORAGE_API_URL=http://127.0.0.1:8792 CODESTORAGE_ORG=fragment-box
-export CODESTORAGE_PRIVATE_KEY_FILE=$HOME/fragment-box/secrets/codestore-key.pem
-# The box's settings from Step 9: the platform's URL, the apps' domain,
-# the door's URL, tsidp's issuer, the door's client id and secret file,
-# the trusted email domains and the first operator.
-exec cargo xtask dev --runtime celld --codestore external \
-  --real-agent --models "$HOME/fragment-box/models.jsonc"
+```jsonc
+{
+  // where Fragment keeps all of its data (Step 6)
+  "state_dir": "/var/lib/fragment-box",
+  "platform_url": "https://chat.example.net",
+  // each app is <name>.apps.example.net
+  "fragments": "apps.example.net",
+  // Step 9
+  "door": {
+    "public_url": "https://door.example.net",
+    "provider": {
+      "issuer": "https://idp.<tailnet>",
+      "client_id": "<the door's client id>",
+      "client_secret_file": "/home/fragment.guest/fragment-box/secrets/tsidp-client-secret"
+    },
+    "vouched_domains": ["example.com"]
+  },
+  // the engine's socket (Step 4)
+  "engine": "/var/lib/sandcastle/engine.sock",
+  // the code store (Step 6)
+  "codestore": {
+    "url": "https://code.example.net",
+    "org": "fragment-box",
+    "key_file": "/home/fragment.guest/fragment-box/secrets/codestore-key.pem"
+  },
+  // Step 10: the models block, and the file holding each key it names
+  "models": { "cheap": { "provider": "openai", "base_url": "https://models.example.net/v1",
+                         "key": "fragment-model-key", "model": "<a fast text model>",
+                         "price": { "input": 0, "output": 0 }, "private": true } },
+  "model_keys": { "fragment-model-key": "/home/fragment.guest/fragment-box/secrets/model-key" }
+}
 ```
 
+The file holds no secrets: it names the files that do, and each of those
+must be readable by the `fragment` user alone (mode 0600). Fragment
+refuses to start without a provider or a code store, and never stands in
+for either.
+
+Check it, as `fragment`. This reads every file the settings name, checks
+the release's files, and asks the engine, changing nothing:
+
 ```sh
-chmod 0700 ~/fragment-box/run.sh
-echo $HOME     # the box's home folder, such as /home/fragment.guest
+sudo chown root:"$(id -gn)" /etc/fragment-box/box.jsonc && sudo chmod 0640 /etc/fragment-box/box.jsonc
+/opt/fragment-box/current/bin/fragment-box check --config /etc/fragment-box/box.jsonc
 id -un; id -gn # the user and group the service runs as
 ```
 
-Write `/etc/systemd/system/fragment-box.service`. Use the user and group
-`id` printed, and point `ExecStart` at `run.sh` in that home folder:
+Write `/etc/systemd/system/fragment-box.service`, with the user and group
+`id` printed:
 
 ```ini
 [Unit]
@@ -860,7 +916,7 @@ Wants=network-online.target sandcastle-engine.service macrofiche.service
 [Service]
 User=fragment
 Group=fragment
-ExecStart=/home/fragment.guest/fragment-box/run.sh
+ExecStart=/opt/fragment-box/current/bin/fragment-box run --config /etc/fragment-box/box.jsonc
 # A stop sends Ctrl-C (SIGINT) to all of Fragment's processes: it stops
 # celld and the agents' computers, then exits cleanly
 KillMode=control-group
@@ -880,8 +936,12 @@ sudo systemctl daemon-reload && sudo systemctl enable --now fragment-box
 journalctl -fu fragment-box      # follow the first start
 ```
 
-The first start builds the agents' system image, and takes much longer
-than later starts, which take about a minute.
+The first start downloads the agents' system image the release names (a
+few GB), once, and the engine prepares it: on a Mac, about half an hour.
+Nothing is built from source on the box. Later starts, and the first
+start of a release with the same image, take about a minute. Don't
+restart Fragment while it prepares: the log says `still starting after N
+min` each minute until then, and `ready` when Fragment answers.
 
 **On the Mac,** a LaunchDaemon starts the VM at boot, as `fragment`,
 before anyone logs in, and starts it again if it stops. Write it in your
@@ -974,6 +1034,15 @@ watching:
    mkdir -p ~/.local/bin && curl -fsSL https://github.com/finitecomputer/fragment/releases/latest/download/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
    ~/.local/bin/fragment login --host https://chat.example.net
    ```
+
+   Then, in an empty folder, make an app and deploy an edit to it: the
+   CLI reads and writes the app's source at `code.example.net`.
+
+   ```sh
+   ~/.local/bin/fragment init smoke --template todo   # makes ./smoke, deploys it, prints its full name
+   echo '<p>edited</p>' >> smoke/site/index.html
+   ~/.local/bin/fragment deploy <its full name> --dir smoke
+   ```
 8. If your people use the Fragment iOS app (Finite tells you how to get
    it), type `https://chat.example.net` as its server, and sign in.
 9. The operator key works. In the box, install the CLI with the same
@@ -981,7 +1050,7 @@ watching:
    ([operate.md](operate.md#operator-tasks)):
 
    ```sh
-   echo 'export FRAGMENT_HOST=https://chat.example.net FRAGMENT_OPERATOR_KEY_FILE=$HOME/src/fragment/target/devstack/operator-key PATH=$HOME/.local/bin:$PATH' >> ~/.profile
+   echo 'export FRAGMENT_HOST=https://chat.example.net FRAGMENT_OPERATOR_KEY_FILE=/var/lib/fragment-box/secrets/operator-key PATH=$HOME/.local/bin:$PATH' >> ~/.profile
    . ~/.profile
    fragment operator people
    ```
@@ -1068,9 +1137,8 @@ Everything in this step runs in the box, as root: `sudo -i`.
    AWS_SECRET_ACCESS_KEY=<the key's secret>
    # The box
    FRAGMENT_BOX_BACKUP=/etc/fragment-box/backup
-   FRAGMENT_BOX_CHECKOUT=/home/fragment.guest/src/fragment
+   FRAGMENT_BOX_RELEASE=/opt/fragment-box/current
    FRAGMENT_BOX_SANDCASTLE=<the folder Step 4 built sandcastle in>
-   FRAGMENT_BOX_CELLD=/home/fragment.guest/fragment-box/bin/celld
    FRAGMENT_BOX_MACROFICHE=/home/fragment.guest/fragment-box/bin/macrofiche
    FRAGMENT_BOX_PORT=8790
    FRAGMENT_BOX_STORE_PORT=8792
@@ -1085,11 +1153,11 @@ Everything in this step runs in the box, as root: `sudo -i`.
 
    ```
    # Fragment's data, and its secrets: the host secret seals every person's Vault
-   /home/fragment.guest/src/fragment/cell/.celld/dev
-   /home/fragment.guest/src/fragment/target/devstack
+   /var/lib/fragment-box
    # every app's source and history: macrofiche's state (Step 6)
    /home/fragment.guest/fragment-box/macrofiche/state
-   # the box's settings, secrets and certificate
+   # Fragment's settings; the box's secrets and certificate
+   /etc/fragment-box/box.jsonc
    /home/fragment.guest/fragment-box
    /etc/nginx/fragment
    /etc/nginx/conf.d/fragment.conf
@@ -1115,20 +1183,21 @@ Everything in this step runs in the box, as root: `sudo -i`.
    Then `/etc/fragment-box/backup/exclude`, what it leaves out:
 
    ```
-   # built again at Steps 5 and 6, from the commits the backup names
+   # Fragment's releases: installed again at restore, from Finite's file
+   /home/fragment.guest/fragment-box/fragment-box-*.tar.gz*
+   # macrofiche and its git: built again at Step 6, at the commit the backup names
    /home/fragment.guest/fragment-box/bin
    /home/fragment.guest/fragment-box/macrofiche/git-2.55.0
    # logs, by name: OpenBao's data folder holds .log files that are data
-   /home/fragment.guest/src/fragment/target/devstack/node-*.log
-   /home/fragment.guest/src/fragment/target/devstack/openbao-*/openbao.log
-   /home/fragment.guest/src/fragment/target/devstack/openbao-*/audit.log
+   /var/lib/fragment-box/logs
+   /var/lib/fragment-box/openbao/openbao.log
    ```
 
 6. **Write `/usr/local/sbin/fragment-box-backup`** (mode 0755). It
    refuses to back up while Fragment or macrofiche runs, or when a path
    in `paths` matches nothing (restic alone would skip it and still
-   succeed). It records which commits of Fragment, sandcastle, macrofiche
-   and celld wrote the data, beside it. A snapshot restic saved without reading every file is tagged
+   succeed). It records which Fragment release (and its celld), and which
+   commits of sandcastle and macrofiche, wrote the data, beside it. A snapshot restic saved without reading every file is tagged
    `fragment-box-unfinished`: it is never kept, copied or restored, and
    the next tidy drops it.
 
@@ -1164,14 +1233,12 @@ Everything in this step runs in the box, as root: `sudo -i`.
                exit 1
            fi
        done < "$conf/paths"
-       # the code that wrote this data, kept with it: a restore checks it out
+       # the code that wrote this data, kept with it: a restore installs it
        commit() { git -c safe.directory="$1" -C "$1" rev-parse HEAD; }
-       fragment=$(commit "$FRAGMENT_BOX_CHECKOUT")
+       fragment=$("$FRAGMENT_BOX_RELEASE/bin/fragment-box" version)
        sandcastle=$(commit "$FRAGMENT_BOX_SANDCASTLE")
        macrofiche=$(readlink -f "$FRAGMENT_BOX_MACROFICHE")
-       celld=$(readlink -f "$FRAGMENT_BOX_CELLD")
-       celld_version=$("$celld" --version)
-       printf 'fragment %s\nsandcastle %s\nmacrofiche %s\ncelld %s %s\n' "$fragment" "$sandcastle" "$macrofiche" "$celld" "$celld_version" > "$conf/versions"
+       printf '%s\nsandcastle %s\nmacrofiche %s\n' "$fragment" "$sandcastle" "$macrofiche" > "$conf/versions"
        # a snapshot counts only once restic read every file: one it saved
        # with files it couldn't read (exit 3) keeps the "unfinished" tag
        restic backup --host fragment-box --tag fragment-box-unfinished \

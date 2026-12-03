@@ -213,7 +213,7 @@ during a start.
 
 `cargo xtask dev` reads `FRAGMENT_MODELS_FILE`: a deployment's `models`
 block alone, as its config writes it, checked as a deploy checks it
-(`deploy::models_cell`) but for its URLs, which may be this machine's
+(`devstack::models::cell`) but for its URLs, which may be this machine's
 (`http://127.0.0.1:<port>`, as a local fleet's egress reaches it). The key
 its OpenAI-compatible slots name is the value in `FRAGMENT_MODEL_KEY_FILE`
 (one; a server that takes none still gets a word). Slots it leaves out,
@@ -382,7 +382,79 @@ the platform's callback, which says to start the sign-in again (400), and
 no code is replayed after a restart. A changed door secret fails the
 sign-ins under way the same way.
 
-### Running it
+### The box: `fragment-box`
+
+A self-hosted box runs a **release**, never a checkout (crates/box). The
+operator's steps are [self-host/install.md](self-host/install.md) (Steps 5,
+6 and 11) and [self-host/operate.md](self-host/operate.md) (Upgrades,
+Rolling back).
+
+- **A release** is one directory, `<prefix>/releases/<version>/`,
+  unpacked from `fragment-box-<version>-linux-<arch>.tar.gz`, which
+  `cargo xtask box pack --celld <path>` makes from a checkout
+  (xtask/src/box_pack.rs): `bin/` (`fragment-box`, the celld named,
+  esbuild, the pinned OpenBao), `cell/` (the release build, staged as the
+  e2e stages it, with the npm packages its entry imports) and
+  `release.json` (version, commit, architecture, schema, celld, the
+  agents' computer image, each file's SHA-256). The computer image is
+  never built on a box: `box pack --computer-image` names it as CI built
+  and published it, a registry reference pinned to its multi-architecture
+  index's digest, and the box's engine pulls it at its first start. Its version is the commit's, then 8 hex digits of
+  what it holds, so a repack with another celld is another release. Pack
+  on the box's distribution or an older glibc. The box needs no cargo,
+  Node, Docker or checkout.
+- **Its config** is one JSONC file (crates/box/src/config.rs): the
+  platform's URL, the fragments' suffix, the door's URL and its OpenID
+  Connect provider (the door's own `provider` block) and vouched domains,
+  the engine's socket, the code store (`url`, `org`, `key_file`), the
+  models (a deployment config's `models`) and the file of each key they
+  name, and the state directory. Secrets are files it names, owner-only.
+  A config without a provider or a code store is refused: a box runs no
+  stand-in for either.
+- **`fragment-box run`** runs what `cargo xtask dev --runtime celld
+  --real-agent` runs, as a deployment rather than dev: OpenBao (seam 12),
+  the door in front of the config's provider (seam 4), and `celld dev` on
+  the release's cell with computers on the krun engine (seams 1 and 2),
+  on the release's pinned image, or one the config names in its place. No fake: no Workers AI (a slot left
+  on it fails, and the start says which), no mail (celld has no mailer),
+  no Stripe, no WorkOS Pipes rows. The cell's `FRAGMENT_EGRESS_LOCAL` is
+  never set, `FRAGMENT_DEPLOY_ID` is the release's version, and test
+  levers are off. It exits non-zero when its node stops unasked, so its
+  unit restarts it. It ignores SIGINT from before anything starts, so a
+  stop during the first start's pull stops it (celld's own handler) and
+  leaves nothing on the engine.
+- **Its data** lives in the state directory, never in a release:
+  `secrets/` (host secret, operator key, the door's secret and client
+  secret, each made at the first start), `openbao/`, `node/` (the cell's
+  project as celld runs it: its configs, a link `cell` to the release's
+  cell, celld's state in `.celld/dev`) and `logs/`. Only `logs/` can be
+  lost.
+- **`activate` and `rollback`** switch `<prefix>/current` between
+  releases, each verified file by file first; a rollback to a release of
+  another schema is refused, as production's rollout refuses one
+  (xtask/src/rollout.rs): restore the backup instead.
+- **Egress:** apps' jobs reach public addresses only, twice over. The
+  cell refuses private and loopback literals and `.internal` and
+  single-label names; and celld runs public-only egress
+  (`CELLD_EGRESS_PUBLIC_ONLY=1`), so a public name that resolves to the
+  box's own addresses is refused where it is dialed. The box's own
+  services the cell calls (the door, the code store, the platform, each
+  model server) are opened by exact host and port
+  (`CELLD_EGRESS_SERVICES`, finitecomputer/celld#45), and nothing else of
+  the box: not OpenBao, not celld's operator API. A celld without that
+  setting is refused by `box pack` and by `fragment-box`, never run open.
+- **Handlers:** celld cuts a JavaScript handler at 300 s by default,
+  which would cut a computer's save or a start from a save mid-way. The
+  box gives each 5,460 s (`CELLD_HANDLER_BUDGET_S`, crates/box
+  `HANDLER_BUDGET_S`): the longest any of the cell's handlers runs, a
+  request that wakes a computer, its start and each fallback past a save
+  that would not restore (`STARTS_OWED_MAX`), each within one Durable
+  Object alarm's wall (`fragment_core::computer::ALARM_WALL_MS`,
+  Cloudflare's 15 minutes), and a minute. celld's queue leases grow with
+  it, and end only when they expire: a message in flight as celld stops
+  comes back up to 91 minutes later.
+
+## Running it
 
 ```sh
 fragment-identity-door --config /etc/fragment-door/door.json
@@ -445,14 +517,12 @@ The door's calls to its provider are its own, a native process outside
 celld's rules. The cell's call to the door (the exchange) is the Worker's
 own `fetch`, under celld's. Dev and the e2e run celld with egress open (no
 `CELLD_EGRESS_PUBLIC_ONLY`), as every fake on loopback needs, so they set
-nothing. A box with `CELLD_EGRESS_PUBLIC_ONLY=1` cannot open a door beside
-celld with `CELLD_EGRESS_ALLOW`: celld never opens loopback, `localhost`
-or the node's own addresses, list or no list, and refuses
-`CELLD_EGRESS_ALLOW` without public-only egress (the fork's
-`crates/celld/egress.rs`; its docs/README.md). Such a box needs celld to
-open one named local service to a Worker's `fetch`: a celld change, not
-built. `FRAGMENT_EGRESS_ALLOW` is never the door's: it is what apps' jobs
-may fetch.
+nothing. A self-hosted box runs `CELLD_EGRESS_PUBLIC_ONLY=1` and opens its
+door, code store, platform and model servers beside it by host and port
+(`CELLD_EGRESS_SERVICES`): `CELLD_EGRESS_ALLOW` can't, as it never opens
+loopback, `localhost` or the node's own addresses ("The box", below).
+`FRAGMENT_EGRESS_ALLOW` is never the door's: it is what apps' jobs may
+fetch.
 
 ### Not yet
 
@@ -499,8 +569,15 @@ is unchanged: it calls whatever `CODESTORAGE_API_URL` names.
   compare-and-swap, a file's identity headers, listings and last commits,
   branch, merge and restore conflicts, history's order, the auth floor);
   on the fake it is a skip, the fake being the contract's reference.
-- **Computers** reach it as they reach the fake: a store at a loopback
-  address is reached through the cell's egress at
+- **A box names its store** (`https://code.<domain>`, behind the box's
+  TLS front door, with the box's certificate), because every storage
+  token tells its holder where the store is: a person's CLI on the
+  tailnet syncs and deploys there as it does at code.storage, where a
+  loopback address would be the laptop's own. Computers reach the name
+  through the engine's front door. Every call carries a token the org
+  key signed, for one repo.
+- **Computers** on a dev stack, whose store is at a loopback address,
+  reach it as they reach the fake: through the cell's egress at
   `codestorage.fragment.internal` (`fragment_core::codestorage::guest_api`),
   over REST with the storage token the guest was minted. No guest speaks
   git's own protocol, so nothing else is opened to them.
@@ -745,7 +822,7 @@ browser, so the tailnet is enough.
 | The finite.computer move | the Migrations object, `STAGE`, `/move` | off: unconfigured, hidden |
 | Finite Private | a Tinfoil key | |
 | Phone push (APNs) | not built anywhere | missing on finite.chat too |
-| Deploy tooling | wrangler, a Cloudflare zone | `celld deploy` has no xtask path yet; this phase is the dev stack |
+| Deploy tooling | wrangler, a Cloudflare zone | a box runs a release (`fragment-box`, "The box" below); `celld deploy` has no xtask path |
 
 ### Setup steps for the org's IT person, in order (master as it is today)
 
@@ -797,12 +874,19 @@ MACROFICHE_BIN=…/macrofiche cargo xtask dev --runtime celld --codestore macrof
 CODESTORAGE_API_URL=http://127.0.0.1:8792 CODESTORAGE_ORG=fragment-box \
   CODESTORAGE_PRIVATE_KEY_FILE=… cargo xtask dev --runtime celld --codestore external
 MACROFICHE_BIN=… FRAGMENT_E2E_CODESTORE=macrofiche cargo xtask e2e --only codestore,create,…
+# a box's release, then the box (self-host/install.md)
+cargo xtask box pack --celld …/celld --computer-image <registry>/fragment-hermes@sha256:…
+<prefix>/releases/<version>/bin/fragment-box activate
+<prefix>/current/bin/fragment-box run --config box.jsonc
 ```
 
 ## Not yet
 
 - Computers (seam 2): a real agent proven on the krun engine; the
   platform's own hosts from a dev stack's computers (`.localhost`).
-- Sign-in: a real tsidp run, and a box whose celld runs public-only egress (seam 4, Egress); LAN mode (seam 9).
+- Sign-in: a real tsidp run; LAN mode (seam 9).
 - Own hardware in points (10), cards (7).
-- `celld deploy`: no xtask path yet; this is the dev stack and the e2e.
+- `celld deploy`: no xtask path; a box runs `celld dev` from a release.
+- A release published by CI on a tag, its celld built at a pinned commit
+  of the fork for each architecture; until then a release is packed by
+  hand.

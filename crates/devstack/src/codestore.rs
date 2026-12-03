@@ -42,6 +42,13 @@ pub const STOP_TIMEOUT: Duration = Duration::from_secs(20);
 /// An org's name: what a token's `iss` carries (the cell's own bound).
 pub const ORG_BYTES_MAX: usize = 64;
 
+/// Whether `org` is an org's name a token can carry: 1 to `ORG_BYTES_MAX`
+/// letters, digits, `-` and `_`. A self-hosted box's config asks the same
+/// (crates/box).
+pub fn valid_org(org: &str) -> bool {
+    !org.is_empty() && org.len() <= ORG_BYTES_MAX && org.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
 /// Which store a stack keeps its git in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -108,7 +115,7 @@ impl ExternalStore {
         if rest.is_none_or(str::is_empty) {
             bail!("{API_URL_VAR} is an http(s) URL, not {url:?}");
         }
-        if org.is_empty() || org.len() > ORG_BYTES_MAX || !org.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+        if !valid_org(org) {
             bail!("{ORG_VAR} is 1 to {ORG_BYTES_MAX} letters, digits, - and _, not {org:?}");
         }
         OrgKey::from_pem(key_pem).map_err(|e| anyhow::anyhow!("{KEY_FILE_VAR}: {e}"))?;

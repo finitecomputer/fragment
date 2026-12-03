@@ -751,6 +751,25 @@ fn node_line(s: &Suite, id: &str, wanted: impl Fn(&Value) -> bool) -> Value {
     node_lines(s, id, wanted).pop().unwrap_or(Value::Null)
 }
 
+/// How long a line the node logged can take to reach its log file: the
+/// node writes it a moment after the object acted (wrangler passes each
+/// line on), so a check that reads the log right after an answer may find
+/// it not there yet. On master's CI run 47142814885 a takeover's failure
+/// line reached the file 129 ms after the failure, 0.2 ms after the check
+/// read it.
+const NODE_LOG_LAG_MAX: Duration = Duration::from_secs(30);
+
+/// `node_line`, waited for (`NODE_LOG_LAG_MAX`): null only if it never
+/// comes.
+fn node_line_landed(s: &Suite, id: &str, wanted: impl Fn(&Value) -> bool) -> Value {
+    let mut line = Value::Null;
+    s.eventually(NODE_LOG_LAG_MAX, || {
+        line = node_line(s, id, &wanted);
+        !line.is_null()
+    });
+    line
+}
+
 /// Computer `id`'s failed start tried again a pause on (`RETRY_PAUSE_MS`,
 /// doubled for each failure before it), driven: once it is asleep for that
 /// retry with `failures` counted, its clock moves on to the retry's time.
@@ -1367,7 +1386,7 @@ fn bound_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
     let kept = lever(api, c.id, "saves")?;
     let snapshot = &kept.body["snapshot"];
     // its line: how long it took on its clock, of what it was given
-    let line = node_line(s, c.id, |l| l["snapshot"] == "kept" && l["generation"].as_u64() == Some(g));
+    let line = node_line_landed(s, c.id, |l| l["snapshot"] == "kept" && l["generation"].as_u64() == Some(g));
     let (took, given) = (line["ms"].as_i64().unwrap_or(0), line["bound"].as_i64().unwrap_or(0));
     s.ok(
         BOUND_CHECKS[4],
@@ -1440,11 +1459,15 @@ fn bound_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
         lever_with(api, c.id, json!({ "op": "snapshot-bound", "ms": bound.as_millis() as u64 }))?,
         lever_with(api, c.id, json!({ "op": "slow-snapshot", "ms": hold.as_millis() as u64 }))?,
     ];
-    let log = |event: &str| {
-        let text = s.node.as_ref().map(|n| std::fs::read_to_string(&n.log).unwrap_or_default()).unwrap_or_default();
-        text.lines().filter(|l| l.contains(c.id) && l.contains(&format!("\"event\":\"{event}\""))).count()
+    // the event lines of the wake under test: its starts, past the one
+    // `woke` came up as (its tries may have taken more than g + 1), by
+    // kind, from one read of the node's log
+    let woke_as = woke.body["generation"].as_u64().unwrap_or(u64::MAX);
+    let starts = || {
+        let lines = node_lines(s, c.id, |l| l["computer"] == c.id && l["event"]["generation"].as_u64().is_some_and(|n| n > woke_as));
+        let kinds = |kind: &str| lines.iter().filter(|l| l["event"]["event"] == kind).count();
+        (kinds("start_failed"), kinds("start_blocked"), kinds("ready"))
     };
-    let (failed_before, held_before, ready_before) = (log("start_failed"), log("start_blocked"), log("ready"));
     // its time passes on its clock: through its bound once its snapshot is
     // under way, through its stop's steps (each waits on the held
     // container) as it gets to them, then through the hold once a start
@@ -1461,7 +1484,7 @@ fn bound_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
         let slept = drive_until(s, &on, STOP_STEPS_MOST, || sleeping.is_finished());
         let outlived = lever(api, c.id, "saves");
         let waking = scope.spawn(|| api.patient(hold * 2).signed(c.owner, "POST", &path("/wake"), Some(&json!({}))));
-        let held_up = drive_until(s, &on, STOP_STEPS_MOST, || log("start_blocked") > held_before);
+        let held_up = drive_until(s, &on, STOP_STEPS_MOST, || starts().1 >= 1);
         // the hold's end: past it on its clock, whatever real time added
         let ended = moved.get() < hold && on(hold - moved.get());
         (sleeping.join().expect("the sleep's request"), outlived, waking.join().expect("the wake's request"), under_way && slept && held_up && ended)
@@ -1470,7 +1493,12 @@ fn bound_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
     let up = s.eventually(WAKE, || phase(api, c.owner, c.id) == "awake");
     let took = clock_of(api, c.id)?["now"].as_i64().unwrap_or(0) - t0;
     let after = api.signed(c.owner, "GET", &path(""), None)?;
-    let (failed, held, ready) = (log("start_failed") - failed_before, log("start_blocked") - held_before, log("ready") - ready_before);
+    // its starts' lines reach the log a moment after its answer
+    // (`NODE_LOG_LAG_MAX`), in order: counted once the `ready` of the start
+    // its view names is there, every line before it with it
+    let up_as = after.body["generation"].as_u64().unwrap_or(0);
+    let landed = !node_line_landed(s, c.id, |l| l["computer"] == c.id && l["event"]["event"] == "ready" && l["event"]["generation"].as_u64() == Some(up_as)).is_null();
+    let (failed, held, ready) = starts();
     s.ok(
         BOUND_CHECKS[7],
         woke.body["phase"] == "awake"
@@ -1482,6 +1510,7 @@ fn bound_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
             && notice(&answered.body, "wont_wake").is_null()
             && up
             && took >= hold.as_millis() as i64
+            && landed
             && failed == 0
             && held >= 1
             && ready == 1
@@ -4277,7 +4306,8 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
     });
     // not an alarm later: before its failed takeover's own next look, a
     // minute on on its clock, which nothing moved it to
-    let look = node_line(s, &id, |l| l["take_over"].is_string() && l["at"].as_i64().is_some_and(|at| at >= before_crash));
+    // (its failed look's line, the exit's own, waited for: the log lags it)
+    let look = node_line_landed(s, &id, |l| l["take_over"].is_string() && l["at"].as_i64().is_some_and(|at| at >= before_crash));
     let sooner = last["now"].as_i64().zip(look["again_by"].as_i64()).is_some_and(|(now, again)| now < again);
     s.ok(
         "its takeover's destroy failing, the alarm that came as it ran waits for it, then takes the computer over itself: the container gone and the start's last strike counted once, within seconds, not an alarm later",
