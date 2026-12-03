@@ -61,9 +61,10 @@ In System Settings:
 - **Users & Groups:** leave automatic login off. Tailscale and the box
   start at boot, before anyone logs in.
 
-**Check:** `pmset -g` shows `sleep 0` and `autorestart 1`, and `ssh
-fragment@<the Mac's LAN address> true` works from another machine on
-your network.
+**Check:** `pmset -g` shows `sleep 0` and `autorestart 1`; `defaults
+read /Library/Preferences/com.apple.SoftwareUpdate
+AutomaticallyInstallMacOSUpdates` prints `0`; and `ssh fragment@<the
+Mac's LAN address> true` works from another machine on your network.
 
 ## Step 1. Tailscale (each Mac)
 
@@ -115,10 +116,10 @@ Documents, which trigger macOS privacy prompts.
 ```sh
 mkdir -p ~/fragment-box/lima && cd ~/fragment-box
 V=2.2.1
-curl -fLO https://github.com/lima-vm/lima/releases/download/v$V/lima-$V-Darwin-arm64.tar.gz
-curl -fLO https://github.com/lima-vm/lima/releases/download/v$V/SHA256SUMS
-shasum -a 256 -c --ignore-missing SHA256SUMS
-tar -xzf lima-$V-Darwin-arm64.tar.gz -C lima
+curl -fLO https://github.com/lima-vm/lima/releases/download/v$V/lima-$V-Darwin-arm64.tar.gz \
+  && curl -fLO https://github.com/lima-vm/lima/releases/download/v$V/SHA256SUMS \
+  && grep " lima-$V-Darwin-arm64.tar.gz\$" SHA256SUMS | shasum -a 256 -c \
+  && tar -xzf lima-$V-Darwin-arm64.tar.gz -C lima
 echo 'export LIMA_HOME=~/fragment-box/lima-home PATH=~/fragment-box/lima/bin:$PATH' >> ~/.zprofile
 . ~/.zprofile
 ```
@@ -192,28 +193,37 @@ Transparent huge pages set to `always` keep agents' computers quick to
 start.
 
 The box builds Fragment, celld and the engine from source, so it needs
-Rust. Install it as sandcastle's `docs/mac.md` step 5 does (in
-github.com/finitecomputer/sandcastle, branch `node`): rustup-init,
-checked against its published SHA-256, then the toolchain that file pins.
-Fragment's code runs in celld as WebAssembly, so add that target and
-`worker-build`, the tool that builds it:
+Rust: rustup-init, checked against its published SHA-256, then the
+pinned toolchain. Each line runs only if the one before it worked. The
+`~/.profile` line puts Rust on the path of each later login shell, such
+as a new `limactl shell box`. Fragment's code runs in celld as
+WebAssembly, so add that target and `worker-build`, the tool that builds
+it:
 
 ```sh
+d=$(mktemp -d) && curl -fsSLo "$d/rustup-init" https://static.rust-lang.org/rustup/archive/1.29.1/aarch64-unknown-linux-gnu/rustup-init \
+  && echo "15f6e4ce9f583b929c996c91562bad6d4454f3281de858b02cdfdef615fac433  $d/rustup-init" | sha256sum -c \
+  && chmod +x "$d/rustup-init" \
+  && "$d/rustup-init" -y --no-modify-path --profile minimal --default-toolchain 1.99.0 --target aarch64-unknown-linux-musl \
+  && echo '. "$HOME/.cargo/env"' >> ~/.profile
+. ~/.cargo/env
 rustup target add wasm32-unknown-unknown
 cargo install worker-build --version 0.8.5 --locked
 ```
 
 **Check:** `clang --print-targets | grep wasm32` lists wasm32;
-`rustc -V` prints the toolchain `docs/mac.md` pins; and `cat
-/sys/kernel/mm/transparent_hugepage/enabled` shows `[always]`.
+`rustc -V` prints `rustc 1.99.0`; in a new `limactl shell box`, `cargo
+-V` works; and `cat /sys/kernel/mm/transparent_hugepage/enabled` shows
+`[always]`.
 
 ## Step 4. The sandcastle engine
 
 The engine starts each agent's computer as a microVM. In the box, follow
 sandcastle's `docs/mac.md` (github.com/finitecomputer/sandcastle, branch
-`node`), steps 4 to 6:
+`main`), steps 4 to 6:
 
-- build sandcastle from `node`, and libkrun and libkrunfw at its pins;
+- build sandcastle from `main` at the commit Finite gives you, and
+  libkrun and libkrunfw at its pins;
 - install them owned by root under `/opt/sandcastle`;
 - run the engine as the `sandcastle-engine` systemd service.
 
@@ -226,17 +236,35 @@ Set these in `/etc/sandcastle/engine.json`:
 - `memory_mib_max`: the computers' budget, the box's memory less 8 GB, in
   MiB ([prepare.md](prepare.md#hardware)).
 - `front_door`: sends the box's own names on port 443 to nginx in the
-  box, so agents can open your platform and apps:
+  box, on a port nginx keeps for agents' computers (8443, Step 8), so
+  agents can open your platform and apps:
 
   ```json
   "front_door": { "hosts": ["chat.example.net", "door.example.net", "*.apps.example.net"],
-                  "ports": { "443": "127.0.0.1:443" } }
+                  "ports": { "443": "127.0.0.1:8443" } }
   ```
+
+  An agent's computer reaches these names, on these ports, at that
+  address, and nothing else of the box or your network. Its connection
+  stays TLS end to end with your certificate. Name 1 to 16 hosts (a full
+  name, or `*.` and a domain, which also covers every name below it;
+  never an address or a bare `*`) and 1 to 8 ports. A computer whose
+  internet is off can't reach these names either.
+
+  The engine won't start with a `front_door` that breaks these rules.
+
+The engine reads `engine.json` only when it starts. Write all three
+settings before `docs/mac.md` starts the engine; if it is already
+running (its step 6 starts it), restart it now: `sudo systemctl restart
+sandcastle-engine`. No agent's computer is awake yet, so nothing stops.
 
 **Check:**
 
 - `journalctl -u sandcastle-engine -n 5` says `serving on
-  /var/lib/sandcastle/engine.sock`;
+  /var/lib/sandcastle/engine.sock`, then `front door:
+  chat.example.net, door.example.net, *.apps.example.net; 443 to
+  127.0.0.1:8443`. An engine built without `front_door` says neither
+  this nor `no front door`: build it from the commit Finite gives you;
 - the driver's `boot --n 5` (`docs/mac.md` step 6) reports
   `start_to_ready_ms`, and its `exec` says `"pass": true`.
 
@@ -339,10 +367,10 @@ proxy_send_timeout 3600s;
 client_max_body_size 200m;
 ssl_certificate /etc/nginx/fragment/fullchain.pem;
 ssl_certificate_key /etc/nginx/fragment/key.pem;
-ssl_protocols TLSv1.2 TLSv1.3;
 server {   # the platform and its apps
     listen 8791 ssl default_server;
     listen 127.0.0.1:443 ssl default_server;
+    listen 127.0.0.1:8443 ssl;
     http2 on;
     server_name chat.example.net *.apps.example.net;
     location / { proxy_pass http://127.0.0.1:8790; }
@@ -350,11 +378,22 @@ server {   # the platform and its apps
 server {   # the identity door
     listen 8791 ssl;
     listen 127.0.0.1:443 ssl;
+    listen 127.0.0.1:8443 ssl;
     http2 on;
     server_name door.example.net;
     location / { proxy_pass http://127.0.0.1:8804; }
 }
+server {   # agents' computers (Step 4's front_door): these names, nothing else
+    listen 127.0.0.1:8443 ssl default_server;
+    ssl_reject_handshake on;
+    return 444;
+}
 ```
+
+Port 8443 is the agents' computers' way in. It serves the platform, the
+apps and the door, and refuses every other name, so a server you add
+later (such as Step 10's `models.example.net`) stays out of their reach:
+give it `listen 127.0.0.1:443` alone.
 
 **The box's own calls stay in the box.** Fragment calls the door, and
 agents' computers reach the platform. So in the box, the names resolve to
@@ -679,7 +718,9 @@ watching:
    systemctl restart fragment-box`), which stops every computer. Ask the
    agent again: the file is still there.
 5. Ask it to publish an app. The app opens at
-   `https://<name>.apps.example.net`.
+   `https://<name>.apps.example.net`. Then ask the agent to open
+   `https://chat.example.net` and the app's share link in its own
+   computer's browser. Both load.
 6. Send a voice memo, if you named a transcription model. It is
    transcribed.
 7. Install the Fragment CLI on the laptop, and sign in with it:
@@ -725,11 +766,11 @@ Everything in this step runs in the box, as root: `sudo -i`.
    ```sh
    V=0.20.0
    cd /tmp
-   curl -fLO https://github.com/restic/restic/releases/download/v$V/restic_${V}_linux_arm64.bz2
-   curl -fLO https://github.com/restic/restic/releases/download/v$V/SHA256SUMS
-   sha256sum -c --ignore-missing SHA256SUMS     # restic_0.20.0_linux_arm64.bz2: OK
-   bunzip2 restic_${V}_linux_arm64.bz2
-   install -m 0755 restic_${V}_linux_arm64 /usr/local/bin/restic
+   curl -fLO https://github.com/restic/restic/releases/download/v$V/restic_${V}_linux_arm64.bz2 \
+     && curl -fLO https://github.com/restic/restic/releases/download/v$V/SHA256SUMS \
+     && grep " restic_${V}_linux_arm64.bz2\$" SHA256SUMS | sha256sum -c \
+     && bunzip2 -f restic_${V}_linux_arm64.bz2 \
+     && install -m 0755 restic_${V}_linux_arm64 /usr/local/bin/restic
    restic version
    ```
 
