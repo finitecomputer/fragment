@@ -149,7 +149,7 @@ impl ComputerCell {
             }
         }
         // its state before anything is put: a try from here is spent or switched
-        let began = js::now_ms();
+        let began = self.now();
         let kept = self
             .set_meta(MetaKey::MoveLife, &generation.to_string())
             .and_then(|()| self.set_meta(MetaKey::MoveLeftovers, "1"))
@@ -178,7 +178,7 @@ impl ComputerCell {
             Ok(false) => return Err("its start is no longer the one running".into()),
             Err(e) => return Err(format!("its disk's route: {}", e.message)),
         }
-        let ms = (began + moving::MOVE_MAX_MS - moving::JOB_SLACK_MS - js::now_ms()).max(1);
+        let ms = (began + moving::MOVE_MAX_MS - moving::JOB_SLACK_MS - self.now()).max(1);
         let g = JsValue::from_f64(generation as f64);
         match self.move_sh(&g, &moving::start_script(step, ms)).await {
             (Some(0), _) => Ok(()),
@@ -199,7 +199,7 @@ impl ComputerCell {
         loop {
             let (exit, out) = self.move_sh(&g, &moving::status_script(step)).await;
             let said = moving::answer(&out, step.done());
-            let now = js::now_ms();
+            let now = self.now();
             // a wake asked as it moves (not its owner's Restart, whose start
             // waits for it), read after its status (Codex on FIN-851): the
             // move gives way, no try spent, and its stop goes on to that
@@ -277,7 +277,7 @@ impl ComputerCell {
                     return match switched {
                         Ok(()) => {
                             // one line per move (lesson 14)
-                            move_said(id, generation, "switched", &head_line(self).unwrap_or_default(), js::now_ms() - began);
+                            move_said(id, generation, "switched", &head_line(self).unwrap_or_default(), self.now() - began);
                             Moved::Switched
                         }
                         Err(e) => {
@@ -310,7 +310,7 @@ impl ComputerCell {
         };
         let Some(generation) = woken.filter(|g| self.move_under_way(*g) && !self.moving.get()) else { return };
         let id = self.meta(MetaKey::Id).ok().flatten().unwrap_or_default();
-        match self.alarm_by(js::now_ms()).await {
+        match self.alarm_by(self.now()).await {
             Ok(()) => move_said(&id, generation, "look asked", "woken as it moved", 0),
             Err(e) => move_said(&id, generation, "look not asked", &e.message, 0),
         }
@@ -423,7 +423,7 @@ impl ComputerCell {
         let ck = head.checkpoint.ok_or_else(|| CellError::host("a clean head names its checkpoint"))?;
         life.moved_onto_disk(generation);
         let text = serde_json::to_string(&life).map_err(|e| CellError::host(e.to_string()))?;
-        let now = js::now_ms();
+        let now = self.now();
         // its saves set aside: kept a week whatever its exports save since
         let mut saves = self.saves()?;
         let lost = saves.set_all_aside(now);
@@ -449,7 +449,7 @@ impl ComputerCell {
     /// (`moving::SAVES_KEPT_MS`), their records deleted.
     pub(super) async fn trim_moved(&self) {
         let Some(at) = self.meta(MetaKey::MovedAt).ok().flatten().and_then(|t| t.parse::<i64>().ok()) else { return };
-        if !moving::saves_expired(at, js::now_ms()) || !self.saves().is_ok_and(|s| s.every_save().iter().any(|v| v.at_ms <= at)) {
+        if !moving::saves_expired(at, self.now()) || !self.saves().is_ok_and(|s| s.every_save().iter().any(|v| v.at_ms <= at)) {
             return;
         }
         match self.update_saves(|s| s.let_go_taken_by(at)) {

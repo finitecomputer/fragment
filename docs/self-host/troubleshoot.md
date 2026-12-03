@@ -15,15 +15,18 @@ loaded.
 **Fix:** on Studio A, check each in turn:
 
 ```sh
-pmset -g | egrep 'sleep|autorestart'                       # sleep 0, autorestart 1
-/Applications/Tailscale.app/Contents/MacOS/Tailscale status
-limactl list                                               # box: Running
-sudo pfctl -a com.apple/fragment-box -s nat                # the rdr line
+pmset -g | egrep 'sleep|autorestart'
+tailscale status
+limactl list
+sudo pfctl -a com.apple/fragment-box -s nat
 ```
 
-If the VM isn't running, nobody is logged in as `fragment`
-([After a reboot](#after-a-reboot-the-site-never-comes-back)). If pf's
-rules are missing, load them again:
+In turn: `sleep 0` and `autorestart 1`; this Mac online; `box` as
+`Running`; and the `rdr` line.
+
+If the VM isn't running, read `~/fragment-box/vm.log` and start it
+again ([operate.md](operate.md#start-stop-and-restart)). If pf's rules
+are missing, load them again:
 `sudo launchctl kickstart -k system/chat.finite.fragment-box-pf`.
 
 ### The site answers `502 Bad Gateway`
@@ -52,8 +55,9 @@ once a week, contact Finite with the log.
 
 ### Studio A answers on port 443 from the office network
 
-**Cause:** the VM forwards ports to every address of the Mac. `box.yaml`
-is missing the `ignore` rules.
+**Cause:** the VM forwards ports to every address of the Mac:
+`box.yaml` is missing the `ignore` rules, or its port 8791 forward has a
+`hostIP` other than `127.0.0.1`.
 
 **Fix:** put [Step 2](install.md#step-2-the-linux-vm)'s `portForwards`
 in `~/fragment-box/lima-home/box/lima.yaml`, then restart the VM
@@ -63,21 +67,56 @@ in `~/fragment-box/lima-home/box/lima.yaml`, then restart the VM
 
 Find the first of these that matches:
 
-- **The Mac is at its FileVault unlock screen.** Someone must unlock it
-  at the Mac: Screen Sharing can't reach that screen. Unlocking as
-  `fragment` logs it in and starts the box. For planned reboots, use
-  `sudo fdesetup authrestart`, which unlocks FileVault once by itself.
-- **The Mac is at its login window** (FileVault off, and automatic login
-  of `fragment` isn't set). The VM starts only once `fragment` is logged
-  in. Log in at the Mac, or over Screen Sharing, and turn on automatic
-  login ([Step 0](install.md#step-0-macos-each-mac)).
+- **The Mac is at its FileVault unlock screen** (it answers on its
+  office-network address, but not over the tailnet). Unlock it, and
+  Tailscale and the box start by themselves, with nobody logged in. On
+  macOS 26 and later, from a machine on your office network, such as
+  Studio B, SSH in as `fragment` to the Mac's office-network address,
+  and give `fragment`'s password. In this example, replace `192.0.2.10`
+  with that address:
+
+  ```sh
+  ssh -o PreferredAuthentications=keyboard-interactive,password -o PubkeyAuthentication=no fragment@192.0.2.10
+  ```
+
+  It says `System successfully unlocked`, closes the connection, and the
+  Mac goes on starting. The options make SSH ask for the password: the
+  locked Mac accepts no keys.
+
+  From elsewhere on the tailnet, go through Studio B, if it is up and on
+  the tailnet. Replace `studio-b.tail1234.ts.net` with Studio B's
+  MagicDNS name, and `192.0.2.10` as above:
+
+  ```sh
+  ssh -J fragment@studio-b.tail1234.ts.net -o PreferredAuthentications=keyboard-interactive,password -o PubkeyAuthentication=no fragment@192.0.2.10
+  ```
+
+  Studio B is reached with your usual key; the options apply to the
+  locked Mac only. Screen Sharing can't reach the unlock screen. Someone
+  must unlock it at the Mac on older macOS, when the Mac's network port
+  needs 802.1X sign-in, or when both Macs are locked (after a power cut,
+  say) and nothing else on your office network can reach them. For
+  planned reboots, use `sudo fdesetup authrestart`, which unlocks
+  FileVault once by itself.
 - **The Mac stayed off after a power cut.** Set `sudo pmset -a
   autorestart 1`.
+- **The Mac isn't on the tailnet** (`tailscale status` fails, or the
+  admin console shows it offline). `sudo launchctl print
+  system/com.tailscale.tailscaled` should show `state = running`. If it
+  says the service isn't found, install it again from Step 1's build:
+  `sudo ~/fragment-box/tailscale/bin/tailscaled install-system-daemon`.
 - **`limactl list` shows `box` as Running, but the tailnet gets no
-  answer, and `lsof -nP -iTCP:8791 -sTCP:LISTEN` on the Mac shows
-  nothing.** The VM started before Tailscale had its tailnet address, so
-  the VM's port couldn't be opened on it. Restart the VM
-  ([operate.md](operate.md#start-stop-and-restart)).
+  answer, and `lsof -nP -iTCP:8791 -sTCP:LISTEN` on the Mac doesn't show
+  `127.0.0.1:8791`.** First check that nginx listens on port 8791 in the
+  box: `limactl shell box -- ss -ltn 'sport = :8791'` shows a `LISTEN`
+  line. Lima forwards the port only while something listens on it; if
+  nothing does, check nginx's settings
+  ([Step 8](install.md#step-8-the-front-door)). If nginx listens, the
+  VM's front door forwards to another address.
+  On a tailnet address it fails whenever the VM starts before Tailscale
+  has that address. Set the forward's `hostIP` to `127.0.0.1` in
+  `~/fragment-box/lima-home/box/lima.yaml`, use Step 8's pf rules, and
+  restart the VM ([operate.md](operate.md#start-stop-and-restart)).
 - **A macOS prompt asks whether `limactl` may accept incoming
   connections.** The application firewall is on. Allow `limactl` (System
   Settings > Network > Firewall > Options), or turn the firewall off.
@@ -165,12 +204,27 @@ macOS 15 on.
 
 The agent reports an error such as "unexpected eof".
 
-**Cause:** the engine's `front_door` setting is missing, or doesn't name
-your three names.
+**Cause:** see what the engine's latest start said, in the box:
+
+```sh
+journalctl -u sandcastle-engine -o cat \
+  --since "$(systemctl show -p ActiveEnterTimestamp --value sandcastle-engine)" \
+  | grep -E 'serving on|front door'
+```
+
+- `front door: …` without your three names, or with another port:
+  `front_door` in `/etc/sandcastle/engine.json` is wrong. Or nginx
+  doesn't listen on its port (`127.0.0.1:8443`,
+  [Step 8](install.md#step-8-the-front-door)).
+- `no front door`: `engine.json` has no `front_door`.
+- `serving on` alone, with neither: the engine was built before it had
+  the setting, and ignores it.
 
 **Fix:** set `front_door` in `/etc/sandcastle/engine.json`
-([Step 4](install.md#step-4-the-sandcastle-engine)). Then, in the box,
-stop Fragment, restart the engine, and start Fragment again:
+([Step 4](install.md#step-4-the-sandcastle-engine)), or fix nginx. If
+the engine ignores the setting, build it again at the commit Finite
+gives you first. Then, in the box, stop Fragment, restart the engine,
+and start Fragment again:
 
 ```sh
 sudo systemctl stop fragment-box
@@ -295,13 +349,14 @@ shows the new size.
 
 ## macOS prompts
 
-### Tailscale won't connect after it's installed
+### `tailscale` shows another version, or says Tailscale is stopped while `tailscaled` runs
 
-**Cause:** macOS is waiting for someone to allow Tailscale's system
-extension and VPN configuration. Clicks over Screen Sharing may be
-ignored.
+**Cause:** one of Tailscale's Mac apps is installed too, and running: it
+starts when someone logs in. The `tailscale` command then talks to the
+app instead of to `tailscaled`.
 
-**Fix:** click Allow at the Mac itself.
+**Fix:** remove the app from Applications. Until then, call
+`tailscale --socket=/var/run/tailscaled.socket`.
 
 ### macOS asks for access to Desktop or Documents
 

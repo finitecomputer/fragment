@@ -303,7 +303,7 @@ impl FragmentCell {
 /// `relay::OPEN_MAX` at once. A class with a static method, as
 /// `InternalRoute` is; exported by the cell's build alone (lib.rs, "Two
 /// Workers, one crate").
-#[cfg(not(feature = "admin"))]
+#[cfg(feature = "cell")]
 mod door_relay {
     use serde_json::json;
     use worker::wasm_bindgen::{self, prelude::*, JsCast};

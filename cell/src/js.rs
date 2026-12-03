@@ -69,9 +69,35 @@ pub(crate) async fn invoke(obj: &JsValue, method: &str, args: &[JsValue]) -> Cel
     settle(out).await.map_err(|e| CellError::host(format!("{method}: {}", js_message(&e))))
 }
 
+/// `obj.method(...args)` for a method that answers at once (no promise),
+/// its answer as it is: a computer's `ContainerHost`'s `clock`.
+pub(crate) fn invoke_now(obj: &JsValue, method: &str, args: &[JsValue]) -> CellResult<JsValue> {
+    call(obj, method, args).map_err(|e| CellError::host(format!("{method}: {}", js_message(&e))))
+}
+
 /// `obj[key]`.
 pub(crate) fn property(obj: &JsValue, key: &str) -> CellResult<JsValue> {
     get(obj, key)
+}
+
+/// `obj[key]` as text: a row's text column.
+pub(crate) fn text_property(obj: &JsValue, key: &str) -> CellResult<String> {
+    get(obj, key)?.as_string().ok_or_else(|| CellError::host(format!("{key} is not text")))
+}
+
+/// `obj[key] = value`, on an object the cell reads and passes on (a row
+/// the storage answered).
+pub(crate) fn set_property(obj: &JsValue, key: &str, value: &JsValue) -> CellResult<()> {
+    match Reflect::set(obj, &JsValue::from_str(key), value) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(CellError::host(format!("{key} could not be set"))),
+        Err(e) => Err(CellError::host(format!("{key}: {}", js_message(&e)))),
+    }
+}
+
+/// `JSON.stringify(v)`: what the storage answered, written as JSON as it is.
+pub(crate) fn json_of(v: &JsValue) -> CellResult<String> {
+    js_sys::JSON::stringify(v).map(String::from).map_err(|e| CellError::host(format!("not JSON: {}", js_message(&e))))
 }
 
 /// What the Worker Loader compiles for an app: the platform wrapper, the

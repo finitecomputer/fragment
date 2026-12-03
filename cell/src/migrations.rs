@@ -766,7 +766,7 @@ fn read_roster(text: &str) -> CellResult<(RosterIn, Agents)> {
 }
 
 // exported by the cell's build alone (lib.rs, "Two Workers, one crate")
-#[cfg_attr(not(feature = "admin"), durable_object)]
+#[cfg_attr(feature = "cell", durable_object)]
 pub struct MigrationsCell {
     state: State,
     env: Env,
@@ -778,7 +778,7 @@ pub struct MigrationsCell {
     changed: Rc<RefCell<Vec<String>>>,
 }
 
-#[cfg(not(feature = "admin"))]
+#[cfg(feature = "cell")]
 impl DurableObject for MigrationsCell {
     fn new(state: State, env: Env) -> Self {
         let raw: JsValue = state._inner().into();

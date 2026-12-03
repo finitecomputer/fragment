@@ -75,6 +75,7 @@ Every binding and runtime API master's cell uses, against the fork's
 | Binding or API | On celld | Class | How the cell runs |
 |---|---|---|---|
 | `durable_objects`: Fragment, Principal, Registry, Ledger, SearchIndex, Vault | yes | works | |
+| A second Wasm module in the cell's Worker (SearchIndex's, `cell/build/search-index`), imported at its object's first start | yes: celld bundles the entry with esbuild, as wrangler does, and loads each `.wasm` as a module of its own | works | |
 | `durable_objects`: Computer | yes; with no engine, its `ctx.container` not running | works on the krun engine | seam 2. With no engine, no computers: `FRAGMENT_COMPUTER_IMAGE` unset, so a computer is refused, typed ("this deployment makes no computers"); its container host finds no container running, so a person's wipe still empties their computer's rows |
 | `durable_objects`: Migrations, and R2 `STAGE` | yes | off | the finite.computer move: unconfigured (`FRAGMENT_MIGRATIONS_MOVER` unset), as on any deployment but finite.chat's |
 | `migrations` (`new_sqlite_classes`, v1 to v4) | yes | works | |
@@ -196,13 +197,17 @@ during a start.
   - an export across a crash of the node: celld resumes an R2 multipart
     upload only in the process that began it;
   - Telegram (below).
-- **Not yet:** the platform's own hosts from a computer (found 40: an
-  agent opening its app at the box's address, which its VM does not
-  reach): celld would intercept the names a node's config gives and answer
-  them from the Worker. Dev's `.localhost` names are the guest's own
-  loopback (RFC 6761), so that needs a non-loopback dev name too. A real
-  agent (`--real-agent`, our Hermes image) on the krun engine is not run
-  here.
+- **The platform's own hosts from a computer** (found 40: an agent
+  opening its app at the box's address, which the engine refuses as it
+  refuses every private address and the node's own): the engine's
+  `front_door` (sandcastle's docs/node.md, "The box's own apps") names the
+  box's names and the address of the box's TLS front door, and a guest's
+  connection by one of those names goes there as bytes, TLS end to end.
+  No cell or celld change. Dev's `.localhost` names are the guest's own
+  loopback (RFC 6761), so a dev stack's computers still can't open its
+  apps; a box with real names can (docs/self-host/install.md, Step 4). A
+  real agent (`--real-agent`, our Hermes image) on the krun engine is not
+  run here.
 
 ## 3. Models from a file
 
@@ -796,8 +801,8 @@ MACROFICHE_BIN=… FRAGMENT_E2E_CODESTORE=macrofiche cargo xtask e2e --only code
 
 ## Not yet
 
-- Computers (seam 2): the platform's own hosts from a computer (found
-  40), and a real agent proven on the krun engine.
+- Computers (seam 2): a real agent proven on the krun engine; the
+  platform's own hosts from a dev stack's computers (`.localhost`).
 - Sign-in: a real tsidp run, and a box whose celld runs public-only egress (seam 4, Egress); LAN mode (seam 9).
 - Own hardware in points (10), cards (7).
 - `celld deploy`: no xtask path yet; this is the dev stack and the e2e.

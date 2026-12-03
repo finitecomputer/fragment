@@ -211,9 +211,15 @@ RUN mkdir -p /opt/gws && tar -C /opt/gws -xzf /tmp/gws.tgz ./gws && rm /tmp/gws.
 # so root inside it opens nothing of anyone else's. The system's
 # directories stay root's, as on a CI runner. What it installs lasts until
 # the computer's next start from this image (docs/computers.md, "Root in
-# our Hermes image"). apt's lists are kept, fresh as of this build. sudo
-# keeps npm's global prefix (npm_config_prefix, below), so `sudo npm
-# install -g` puts a program in /usr/local/bin, and Playwright's browsers
+# our Hermes image"). apt's package lists are not kept (the last install
+# below removes them), and apt fetches them itself the first time root
+# asks it for a package (its wrappers, below), so an install as the
+# skills write it (`sudo apt-get install -y <package>`) works on a fresh
+# computer. A build's lists go stale as Debian replaces versions, weigh
+# 21 MB, and change with every Debian update, which the image's secret
+# scan (images.yml) would read as new. sudo keeps npm's global prefix
+# (npm_config_prefix, below), so `sudo npm install -g` puts a program in
+# /usr/local/bin, and Playwright's browsers
 # directory (PLAYWRIGHT_BROWSERS_PATH), so `sudo playwright install` puts
 # a browser where an agent's own launch looks, never in root's cache, and
 # PLAYWRIGHT_SKIP_BROWSER_GC (the final stage), so it removes nothing there.
@@ -246,10 +252,54 @@ RUN DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no
 
 # A computer's disk (docs/computers.md, "A disk"): its daemon, fpac
 # (`downloads`), and Debian's mke2fs, which makes a new disk's ext4 with an
-# option 1.47 added (assume_storage_prezeroed). The boot mounts it.
+# option 1.47 added (assume_storage_prezeroed). The boot mounts it. The
+# last install from apt, so apt's lists go here (sudo's install says why).
 COPY --from=downloads --chmod=0755 /fpac /usr/local/bin/fpac
 RUN DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends e2fsprogs \
- && mke2fs -V 2>&1 | grep -Eq '^mke2fs 1\.(4[7-9]|[5-9][0-9])'
+ && mke2fs -V 2>&1 | grep -Eq '^mke2fs 1\.(4[7-9]|[5-9][0-9])' \
+ && rm -rf /var/lib/apt/lists/*
+
+# apt-get and apt, run as root with no package lists, fetch them first
+# when the command names a package from Debian's archive, then run as
+# Debian's: skills that install without `apt-get update` (Hermes'
+# ascii-art, minecraft-modpack-server, bioinformatics and hyperframes, the
+# Office skill's recalculation helper: Codex on #1679) work as written. A
+# local .deb, a removal, `update` itself or a call by anyone but root goes
+# straight through (Codex's second round: the lanes' offline install of a
+# .deb must not reach the network). Why a wrapper: Hermes' upstream skills
+# install without `update`, and we don't edit upstream skills. One script,
+# named for its tool. sudo's PATH (Debian's secure_path) and root's find
+# /usr/local/bin first. After the image's own installs, which run Debian's.
+RUN <<'EOF'
+set -eu
+cat > /usr/local/bin/apt-get <<'WRAPPER'
+#!/bin/sh
+# Debian's apt-get or apt (this file's name), its package lists fetched
+# first when root has none and the command names a package from Debian's
+# archive (images/hermes/Dockerfile): the image keeps no lists.
+sub= named= skip=
+for a in "$@"; do
+  if [ -n "$skip" ]; then skip=; continue; fi
+  case $a in
+    -o|-c|-t|-a|--option|--config-file|--target-release|--host-architecture) skip=1 ;;
+    -*) ;;
+    *) if [ -z "$sub" ]; then sub=$a; else case $a in */*|*.deb) ;; *) named=1 ;; esac; fi ;;
+  esac
+done
+case $sub in
+  ''|update|clean|autoclean|remove|purge|autoremove|autopurge) fetch= ;;
+  install|reinstall) fetch=$named ;;
+  *) fetch=1 ;;
+esac
+if [ -n "$fetch" ] && [ "$(id -u)" = 0 ] && [ -z "$(find /var/lib/apt/lists -maxdepth 1 -name '*_Packages*' -print -quit 2>/dev/null)" ]; then
+  /usr/bin/apt-get -o Acquire::Retries=3 update >&2 || true
+fi
+exec "/usr/bin/${0##*/}" "$@"
+WRAPPER
+chmod 0755 /usr/local/bin/apt-get
+cp -p /usr/local/bin/apt-get /usr/local/bin/apt
+test "$(command -v apt-get)" = /usr/local/bin/apt-get
+EOF
 
 # Every agent reads the pinned Hermes skills through the boot's read-only
 # view, beside the platform skill. Move them out of Hermes' sync source:
@@ -457,6 +507,14 @@ for word in "$@"; do
 done
 exec /opt/hermes/bin/hermes "$@"
 EOF
+# Tunnels are not allowed on a computer (FIN-980): a tunnel exposes its
+# owner's accounts and credit to whoever finds the app behind it. The
+# image ships none, and `cloudflared` and `ngrok` by name say so and what
+# does the job instead, `fragment deploy`: an agent learns the rule when
+# it runs one, as some of Hermes' bundled skills tell it to. A nudge, not
+# a wall: root can still install a real one.
+COPY images/hermes/no-tunnel /usr/local/bin/cloudflared
+COPY images/hermes/no-tunnel /usr/local/bin/ngrok
 # The computer's Python environment, active in every login shell, as each
 # command of Hermes' terminal runs in one (docs/computers.md, "Python in
 # our Hermes image"): `python`, `pip` and `uv pip` are its, and what they
@@ -631,6 +689,15 @@ RUN env | sort > /tmp/env.now \
 COPY --from=simplex --chmod=0700 /simplex-chat /opt/fragment/bin/simplex-chat
 RUN /opt/fragment/bin/simplex-chat --version | grep -q 'v7\.0\.0\.12'
 COPY --from=ours / /
+# The only cloudflared and ngrok on the image's PATH and a login shell's are
+# ours, the stand-in, which says what to do instead: the build fails on a
+# base that ships either (FIN-980).
+RUN for t in cloudflared ngrok; do \
+      for d in $(echo "$PATH" | tr : ' ') /usr/local/bin /usr/bin /bin; do \
+        [ ! -e "$d/$t" ] || [ "$d/$t" = "/usr/local/bin/$t" ] || { echo "the image ships $d/$t" >&2; exit 1; }; \
+      done; \
+      "/usr/local/bin/$t" tunnel 2>&1 | grep -q 'publish it with `fragment deploy`' || exit 1; \
+    done
 # uv by name on every PATH (/usr/local/bin): Hermes' own, the release its
 # PM's lock pins, which the boot makes the Python environment with too.
 RUN uv="$(/opt/hermes/.venv/bin/python -c 'from pm._uv import _toolchain; print(_toolchain(realize=False)[0])')" \
