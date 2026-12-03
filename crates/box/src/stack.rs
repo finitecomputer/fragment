@@ -297,9 +297,10 @@ pub fn celld_tools(config: &Config, release: &Release) -> Result<devstack::celld
 }
 
 /// Runs the box until a stop is asked for (systemd's SIGINT to the unit's
-/// group, or SIGTERM). Its node or OpenBao ending by itself, whatever its
-/// status (a crash, or a node that fenced itself), is an error, so the
-/// unit running it starts it again.
+/// group, or SIGTERM), and then ends clean. Its node or OpenBao ending by
+/// itself, whatever its status (a crash, or a node that fenced itself),
+/// from the node's start on, is an error, so the unit running it starts it
+/// again.
 pub fn run(config: &Config, release: &Release) -> Result<()> {
     let state = State { root: config.state_dir.clone() };
     state.prepare(release)?;
@@ -321,6 +322,9 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
         if let Err(e) = engine.remove(&project) {
             println!("fragment-box: could not remove the node's computers: {e:#}");
         }
+        // a stop asked for (an operator's SIGTERM), as the unit's SIGINT
+        // is: it ends clean, as `xtask dev` does
+        std::process::exit(0);
     })?;
     let Plan { mut fleet, door } = plan(config, release, &state)?;
     let door = fragment_identity_door::Door::start(door).map_err(|e| anyhow::anyhow!("the identity door: {e}"))?;
@@ -332,7 +336,35 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     let _renewer = devstack::openbao::Renewer::start(bao.target(), devstack::openbao::RENEW_EVERY);
     let opts = devstack::NodeOptions { project: state.node(), listener: devstack::hold_port(config.ports.platform)?, log_dir: state.logs(), own_group: false };
     println!("fragment-box {}: starting its node (a first start pulls the agents' image, a few GB)", release.manifest.version);
-    let (node, took) = devstack::celld::start_within(&tools, &opts, READY_WITHIN)?;
+    // OpenBao is watched from the node's start on: its end before the node
+    // is ready fails the start at once, not at the start's bound (a day)
+    let mut bao_exit = None;
+    let started = devstack::celld::start_within(&tools, &opts, READY_WITHIN, &mut || match bao.exited() {
+        Ok(None) => Ok(()),
+        Ok(Some(status)) => {
+            bao_exit = Some(status);
+            anyhow::bail!("OpenBao exited ({status}) before the node was ready")
+        }
+        Err(e) => Err(anyhow::anyhow!("OpenBao: {e}")),
+    });
+    let (node, took) = match started {
+        Ok(started) => started,
+        Err(e) => {
+            // the node is stopped; what it left on the engine goes, and a
+            // stop asked for during the start ends the run clean
+            match tools.engine.remove(&state.node()) {
+                Ok(removed) => println!("fragment-box: the node stopped before it was ready; removed {removed} computers it left"),
+                Err(r) => println!("fragment-box: could not remove the node's computers: {r:#}"),
+            }
+            if interrupt.settle()? {
+                println!("fragment-box: stopped during its start, as asked");
+                return Ok(());
+            }
+            let Some(status) = bao_exit else { return Err(e) };
+            let log = bao.layout().log();
+            anyhow::bail!("OpenBao exited by itself ({status}) before the node was ready, with no stop asked, so the node was stopped: the run fails, so its supervisor starts it again. The end of its log, {}:\n{}", log.display(), devstack::watch::tail(&log));
+        }
+    };
     println!("fragment-box {}: ready in {took:.1?} at {} (its front door: {})", release.manifest.version, config.platform_url, node.base);
     println!("  release:   {} ({}, schema {}, {})", release.dir.display(), release.manifest.commit, release.manifest.schema, release.manifest.celld);
     println!("  sign-in:   the identity door at {} (127.0.0.1:{}), signing people in at {}", config.door_url, config.ports.door, config.provider.issuer);
