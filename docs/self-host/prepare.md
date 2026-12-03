@@ -246,7 +246,7 @@ them.
 
 | Secret | Who makes it | Where it lives in the box | Offline copy |
 |---|---|---|---|
-| The DNS API token | You | `~/fragment-box/secrets/dns-token` | |
+| The DNS API token | You | `/etc/fragment-box/dns-token`, root only | |
 | The model key | You, or Finite for Finite Private | `~/fragment-box/secrets/model-key` | |
 | The host secret | The stack, at its first start | `~/src/fragment/target/devstack/host-secret` | **Yes.** It seals every person's Vault, the secrets they keep in Fragment for their agents. Lose it and those secrets are lost |
 | OpenBao's state and seal key | The stack | `~/src/fragment/target/devstack/openbao-8802/` | **Yes** |
