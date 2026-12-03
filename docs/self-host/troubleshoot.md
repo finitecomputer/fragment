@@ -173,7 +173,7 @@ journalctl -u sandcastle-engine -o cat \
   | grep -E 'serving on|front door'
 ```
 
-- `front door: …` without your three names, or with another port:
+- `front door: …` without your four names, or with another port:
   `front_door` in `/etc/sandcastle/engine.json` is wrong. Or nginx
   doesn't listen on its port (`127.0.0.1:8443`,
   [Step 8](install.md#step-8-the-front-door)).
@@ -192,6 +192,24 @@ sudo systemctl stop fragment-box
 sudo systemctl restart sandcastle-engine
 sudo systemctl start fragment-box
 ```
+
+### A person's `fragment sync` or `deploy --dir` can't connect
+
+The CLI reports `code.storage unreachable: error sending request for
+url (http://127.0.0.1:8792/…)`, or names `code.example.net`.
+
+**Cause:** the platform tells the CLI where the code store is, and it
+says what `CODESTORAGE_API_URL` in `run.sh` says. That must be
+`https://code.example.net`, reachable from the tailnet
+([Step 11](install.md#step-11-the-stack-as-a-service)): a loopback
+address is the laptop's own.
+
+**Fix:** check, from the laptop, that `curl -s -o /dev/null -w
+'%{http_code}\n' https://code.example.net/api/repos` prints `401`. If
+it doesn't, check the name's DNS record, the certificate's names
+([Step 7](install.md#step-7-names-dns-and-the-certificate)) and its
+nginx server ([Step 8](install.md#step-8-the-front-door)). Then set
+`CODESTORAGE_API_URL` and restart Fragment.
 
 ### Every awake agent stopped at once
 

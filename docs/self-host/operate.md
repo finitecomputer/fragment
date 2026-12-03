@@ -329,7 +329,7 @@ Once you're sure, delete the `.before-restore-*` folders.
 3. In your tailnet policy, swap the addresses of `studio-a` and
    `studio-b` under `hosts`
    ([prepare.md](prepare.md#tailscale)).
-4. Point the three DNS records at Studio B's tailnet address.
+4. Point the four DNS records at Studio B's tailnet address.
 5. Sign in, and check that a person's agents, chats and files are there.
 
 ### Test a restore
