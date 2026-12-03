@@ -336,20 +336,14 @@ pub fn egress_settings(config: &Config) -> Result<Vec<(String, String)>> {
     Ok(vec![(PUBLIC_ONLY_VAR.into(), "1".into()), (SERVICES_VAR.into(), services.join(","))])
 }
 
-/// Every `base_url` in a rendered `models`, its slots' and the rest.
-fn base_urls(v: &serde_json::Value, out: &mut Vec<String>) {
-    match v {
-        serde_json::Value::Object(o) => {
-            for (k, child) in o {
-                match (k.as_str(), child) {
-                    ("base_url", serde_json::Value::String(u)) => out.push(u.clone()),
-                    _ => base_urls(child, out),
-                }
-            }
-        }
-        serde_json::Value::Array(a) => a.iter().for_each(|c| base_urls(c, out)),
-        _ => {}
-    }
+/// The model servers a rendered `models` calls: each slot's `base_url`,
+/// and the embeddings' and transcription's. Read where the cell reads
+/// them, never from a slot's `body` (request data a server may take, which
+/// can hold anything).
+fn base_urls(models: &serde_json::Value, out: &mut Vec<String>) {
+    let rows = models.get("slots").and_then(|s| s.as_object()).into_iter().flat_map(|slots| slots.values());
+    let rows = rows.chain([fragment_core::embed::EMBEDDINGS, fragment_core::transcribe::TRANSCRIPTION].iter().filter_map(|k| models.get(*k)));
+    out.extend(rows.filter_map(|row| row.get("base_url").and_then(|u| u.as_str()).map(String::from)));
 }
 
 /// Whether `celld` takes `settings` (its settings are checked before it
@@ -568,6 +562,12 @@ mod tests {
         let settings = egress_settings(&config).unwrap();
         assert_eq!(settings[0], (PUBLIC_ONLY_VAR.to_string(), "1".to_string()));
         assert_eq!(settings[1], (SERVICES_VAR.to_string(), "127.0.0.1:8792,chat.example.net:443,door.example.net:443,models.example.net:443".to_string()));
+        // a slot's request body is data, never an endpoint
+        let mut with_body = config;
+        let mut models: serde_json::Value = serde_json::from_str(&with_body.models).unwrap();
+        models["slots"]["cheap"]["body"] = json!({ "routing": { "base_url": "/v1" } });
+        with_body.models = models.to_string();
+        assert_eq!(egress_settings(&with_body).unwrap(), settings);
         fs::remove_dir_all(&root).unwrap();
     }
 
