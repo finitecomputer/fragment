@@ -187,7 +187,11 @@ the element it points at. Make each change, deploy, check it, then
 `fragment comment resolve <app> <id>` (`reply` to ask something). Only act
 on comments when asked to. You can leave one too, on an element named by a
 CSS selector: `fragment comment add <app> "text" --on "<selector>"`, to ask
-about it or point the people at what you changed. Details: `fragment guide`.
+about it or point the people at what you changed. A message starting
+**Comment on …** in <app title> (or **Reply to the comment on …**) is the
+person sending you a comment from the app's window: that is the ask. Find
+the app (`fragment list`), read it with `fragment comment list`, make the
+change, deploy, check it, and resolve it. Details: `fragment guide`.
 
 ## Share it
 

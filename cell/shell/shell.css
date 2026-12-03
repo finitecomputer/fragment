@@ -310,7 +310,7 @@ body.reordering iframe { pointer-events: none; }
 .pane-action.commenting { background: #f59e0b; color: #1a1a1a; box-shadow: 0 0 0 3px rgba(245, 158, 11, .35); }
 .pane-action.commenting:hover { background: #fbbf24; color: #1a1a1a; }
 .pane-body.commenting::after { content: ""; position: absolute; inset: 0; z-index: 3; border: 3px solid #f59e0b; border-radius: inherit; pointer-events: none; }
-.comment-box { position: absolute; z-index: 4; box-sizing: border-box; display: flex; flex-direction: column; gap: 8px; max-height: calc(100% - 16px); overflow-y: auto; padding: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-window); color: var(--text-primary); box-shadow: 0 12px 32px rgba(0, 0, 0, .22); font-size: 13px; scrollbar-width: thin; }
+.comment-box { position: absolute; z-index: 4; box-sizing: border-box; display: flex; flex-direction: column; gap: 8px; max-height: calc(100% - 16px); overflow-y: auto; padding: 14px 14px 12px; border: 1px solid var(--border); border-radius: 22px; background: var(--bg-window); color: var(--text-primary); box-shadow: 0 12px 32px rgba(0, 0, 0, .22); font-size: 13px; scrollbar-width: thin; }
 .comment-on { margin: 0; color: var(--text-secondary); font-size: 12px; }
 .comment-line + .comment-line { padding-left: 10px; border-left: 2px solid var(--border); }
 .comment-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
@@ -329,7 +329,9 @@ body.reordering iframe { pointer-events: none; }
 .comment-send-to { display: inline-flex; align-items: center; gap: 8px; margin-right: auto; min-width: 0; color: var(--text-primary); font-size: 13px; cursor: pointer; }
 .comment-send-to span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .comment-send-to input { width: 18px; height: 18px; margin: 0; flex: none; accent-color: var(--accent-blue, #3b82f6); cursor: pointer; }
-.comment-compose .comment-send { margin: 0; }
+.comment-compose .comment-send { width: 28px; height: 28px; margin: 0 -2px -2px 0; }
+.comment-compose .comment-send svg { width: 15px; height: 15px; }
+.comment-compose .comment-send .bead::before { top: 1.3px; width: 19px; height: 9.5px; }
 .comment-chip { position: absolute; left: 50%; bottom: 12px; z-index: 4; display: flex; align-items: center; gap: 6px; max-width: calc(100% - 24px); padding: 4px 6px 4px 12px; translate: -50% 0; border-radius: 999px; background: #f59e0b; color: #1a1a1a; box-shadow: 0 6px 18px rgba(0, 0, 0, .2); font-size: 12px; font-weight: 600; white-space: nowrap; }
 .comment-chip svg { width: 14px; height: 14px; flex: none; }
 .comment-chip .text { color: #1a1a1a; font-weight: 600; }

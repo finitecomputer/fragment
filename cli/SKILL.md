@@ -83,7 +83,11 @@ with the element it points at (page, selector, tag, text, a start of its
 HTML); change that element, deploy, then `fragment comment resolve <app>
 <id>` (or `reply` to ask). Never act on comments you weren't asked to.
 You can leave one too: `fragment comment add <app> "text" --on
-"<selector>"`, to ask about an element or point at what you changed.
+"<selector>"`, to ask about an element or point at what you changed. A
+message starting **Comment on …** in <app title> (or **Reply to the
+comment on …**) is a person sending you a comment: find the app (`fragment
+list`), read it with `fragment comment list`, make the change, deploy, and
+resolve it.
 
 Give every app a useful name (`--title` at creation, or `fragment rename
 <app> "Name"`). Optional finishing tools: `fragment icon generate <app>`

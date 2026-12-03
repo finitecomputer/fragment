@@ -106,14 +106,14 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
   }
 
   // Send to (agent): the comment, said in the agent's own chat as its
-  // person's message, asking it to act on it (it reads `fragment comment
-  // list`). Once per comment, however often it is tried (its id).
+  // person's message: what it is on, then its words. The agent's guides say
+  // such a message is a comment to act on (`fragment comment list`). Once
+  // per comment, however often it is tried (its id).
   async function tell(w, agent, comment, words) {
-    const n = numbered(w).find(({ c }) => c.id === (comment.replyTo ?? comment.id))?.n;
-    const on = titleOf(w.name);
-    const text = comment.replyTo
-      ? `I replied on comment ${n ?? comment.replyTo} on ${on} (${w.name}): “${words}”. Please read it with \`fragment comment list ${w.name}\` and act on it.`
-      : `I left comment ${n ?? comment.id} on ${on} (${w.name}): “${words}”. Please read it with \`fragment comment list ${w.name}\`, make the change, and resolve it.`;
+    const root = comment.replyTo ? w.comments.find((c) => c.id === comment.replyTo) : comment;
+    const on = root?.target ? elementWords(root.target) : "the page";
+    const head = comment.replyTo ? `Reply to the comment on ${on}` : `Comment on ${on}`;
+    const text = `**${head}** in ${titleOf(w.name)}\n${words}`;
     try {
       await api("POST", `/api/f/${seg(agent.chat)}/channels/chat`, { id: `comment-${w.name}-${comment.id}`, body: { text } });
     } catch (e) {

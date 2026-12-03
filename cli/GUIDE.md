@@ -1190,6 +1190,11 @@ An agent leaves one too, on an element named by a CSS selector (`--on`;
 none, the page as a whole): to ask about something it built, or to point
 the people at what changed. Its pin sits on the element's top left.
 
+A person may send one to their agent from the app's window (Send to):
+it arrives in the agent's chat as their message, **Comment on <element>**
+in <app title>, then its words (**Reply to the comment on …** for a
+reply). That is the ask: find the app (`fragment list`) and act on it.
+
 To act on one: find the element by its selector (or its text, if the page
 changed since its deploy), make the change, deploy, check it in a browser,
 then resolve the thread. A comment's element details come from the page:
