@@ -185,7 +185,9 @@ When asked to address them: `fragment comment list <app>` lists the open
 ones, each with the page, selector, tag, text and a start of the HTML of
 the element it points at. Make each change, deploy, check it, then
 `fragment comment resolve <app> <id>` (`reply` to ask something). Only act
-on comments when asked to. Details: `fragment guide`.
+on comments when asked to. You can leave one too, on an element named by a
+CSS selector: `fragment comment add <app> "text" --on "<selector>"`, to ask
+about it or point the people at what you changed. Details: `fragment guide`.
 
 ## Share it
 

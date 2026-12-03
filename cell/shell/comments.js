@@ -30,6 +30,8 @@ const ago = (ms) => {
 // an element as a person reads it: its kind, and the start of its words
 const NAMED = { a: "Link", button: "Button", img: "Image", input: "Field", textarea: "Field", select: "Menu", h1: "Heading", h2: "Heading", h3: "Heading", h4: "Heading", p: "Text", li: "List item", ul: "List", ol: "List", table: "Table", nav: "Navigation", header: "Header", footer: "Footer", form: "Form", label: "Label", svg: "Graphic", canvas: "Canvas", video: "Video" };
 export function elementWords(target) {
+  // an agent's, named by selector alone: the page, or an element of it
+  if (!target.tag) return target.selector === "body" ? "The page" : "An element";
   const kind = NAMED[target.tag] ?? "Element";
   const words = (target.text || "").slice(0, 40);
   return words ? `${kind} “${words}${target.text.length > 40 ? "…" : ""}”` : kind;

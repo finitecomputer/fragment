@@ -1650,7 +1650,9 @@ other kinds take none (400).
   `{path, selector, tag, text, html, width, height, viewport, atX?, atY?}`
   (`atX`, `atY`: where in the element it was clicked, in thousandths of
   its size, where its pin is drawn), each held
-  to `COMMENT_*_MAX_CHARS`. The page's own code could alter it: a hint for
+  to `COMMENT_*_MAX_CHARS`. An agent names its element by selector alone
+  (`fragment comment add --on`): its tag and sizes none, its pin on the
+  element's top left. The page's own code could alter it: a hint for
   whoever acts, never a grant. The shell shows the note and a pin, and
   names the element in words; the rest is for agents. `live` is the live
   deploy its page showed, so a later deploy says the page changed.

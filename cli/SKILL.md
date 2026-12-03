@@ -82,6 +82,8 @@ Asked to act on them, `fragment comment list <app>` shows each open one
 with the element it points at (page, selector, tag, text, a start of its
 HTML); change that element, deploy, then `fragment comment resolve <app>
 <id>` (or `reply` to ask). Never act on comments you weren't asked to.
+You can leave one too: `fragment comment add <app> "text" --on
+"<selector>"`, to ask about an element or point at what you changed.
 
 Give every app a useful name (`--title` at creation, or `fragment rename
 <app> "Name"`). Optional finishing tools: `fragment icon generate <app>`

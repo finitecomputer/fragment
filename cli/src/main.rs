@@ -925,6 +925,18 @@ enum CommentCmd {
         #[arg(long)]
         all: bool,
     },
+    /// Leave a comment on an element of a page, named by a CSS selector
+    /// (none: the page as a whole), as a person picking it would
+    Add {
+        app: String,
+        text: String,
+        /// The element: a CSS selector that finds it on the page
+        #[arg(long, default_value = "body")]
+        on: String,
+        /// The page's path, from its root
+        #[arg(long, default_value = "/")]
+        page: String,
+    },
     /// Reply to a thread (its first comment's id)
     Reply { app: String, id: i64, text: String },
     /// Resolve a thread (an editor): what it asked for is done
@@ -958,7 +970,9 @@ fn print_comments(list: &fragment_proto::CommentList, all: bool) {
         println!("#{} (pin {}) {state} · by {} · {}", c.id, i + 1, comment_author(list, &c.author), chrono_like(c.created_at.max(0) as u64 / 1000));
         if let Some(t) = &c.target {
             println!("  page:     {}", t.path);
-            println!("  element:  <{}> {}×{} on a page {} wide", t.tag, t.width, t.height, t.viewport);
+            if t.viewport > 0 {
+                println!("  element:  <{}> {}×{} on a page {} wide", t.tag, t.width, t.height, t.viewport);
+            }
             println!("  selector: {}", t.selector);
             if !t.text.is_empty() {
                 println!("  text:     {:?}", t.text);
@@ -3341,6 +3355,14 @@ fn run(cli: Cli) -> Result<()> {
                 let v: fragment_proto::CommentList = c.call_as(c.get(&format!("/api/f/{app}/comments"))?)?;
                 json_exit(j, &v);
                 print_comments(&v, all);
+            }
+            CommentCmd::Add { app, text, on, page } => {
+                let page = if page.starts_with('/') { page } else { format!("/{page}") };
+                let target = fragment_proto::CommentTarget { path: page, selector: on, tag: String::new(), text: String::new(), html: String::new(), width: 0, height: 0, viewport: 0, at_x: None, at_y: None };
+                let body = fragment_proto::AddComment { text, target: Some(target), reply_to: None };
+                let v: fragment_proto::Comment = c.call_as(c.post_json(&format!("/api/f/{app}/comments"), &body)?)?;
+                json_exit(j, &v);
+                println!("commented on {app}: #{}", v.id);
             }
             CommentCmd::Reply { app, id, text } => {
                 let body = fragment_proto::AddComment { text, target: None, reply_to: Some(id) };

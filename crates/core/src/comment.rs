@@ -97,14 +97,15 @@ fn check_target(t: &CommentTarget) -> Result<(), Refusal> {
     if t.selector.trim().is_empty() || !within(&t.selector, limits::COMMENT_SELECTOR_MAX_CHARS) {
         return Err(Refusal::BadTarget("its selector names the element, at most COMMENT_SELECTOR_MAX_CHARS"));
     }
-    let tag_ok = !t.tag.is_empty() && t.tag.len() <= TAG_MAX_CHARS && t.tag.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    // none: an agent named it by selector alone
+    let tag_ok = t.tag.len() <= TAG_MAX_CHARS && t.tag.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
     if !tag_ok {
-        return Err(Refusal::BadTarget("its tag is an element's name, lower case"));
+        return Err(Refusal::BadTarget("its tag is an element's name, lower case, or none"));
     }
     if !within(&t.text, limits::COMMENT_ELEMENT_TEXT_MAX_CHARS) || !within(&t.html, limits::COMMENT_ELEMENT_HTML_MAX_CHARS) {
         return Err(Refusal::BadTarget("its text and html are cut to COMMENT_ELEMENT_TEXT_MAX_CHARS and COMMENT_ELEMENT_HTML_MAX_CHARS"));
     }
-    if t.width > PIXELS_MAX || t.height > PIXELS_MAX || t.viewport == 0 || t.viewport > PIXELS_MAX {
+    if t.width > PIXELS_MAX || t.height > PIXELS_MAX || t.viewport > PIXELS_MAX {
         return Err(Refusal::BadTarget("its size and the page's width are pixels on a screen"));
     }
     if t.at_x.is_some_and(|x| x > AT_MAX) || t.at_y.is_some_and(|y| y > AT_MAX) {
@@ -195,10 +196,10 @@ mod tests {
         assert!(bad(|t| t.selector = "a".repeat(limits::COMMENT_SELECTOR_MAX_CHARS + 1)));
         assert!(bad(|t| t.tag = "BUTTON".into()));
         assert!(bad(|t| t.tag = "a b".into()));
-        assert!(bad(|t| t.tag = String::new()));
+        assert!(bad(|t| t.tag = "a".repeat(TAG_MAX_CHARS + 1)));
         assert!(bad(|t| t.text = "a".repeat(limits::COMMENT_ELEMENT_TEXT_MAX_CHARS + 1)));
         assert!(bad(|t| t.html = "a".repeat(limits::COMMENT_ELEMENT_HTML_MAX_CHARS + 1)));
-        assert!(bad(|t| t.viewport = 0));
+        assert!(bad(|t| t.viewport = PIXELS_MAX + 1));
         assert!(bad(|t| t.width = PIXELS_MAX + 1));
         assert!(bad(|t| t.at_x = Some(AT_MAX + 1)));
         assert!(bad(|t| t.at_y = Some(AT_MAX + 1)));
@@ -206,6 +207,9 @@ mod tests {
         let mut old = target();
         (old.at_x, old.at_y) = (None, None);
         assert!(check(add("x", Some(old), None)).is_ok());
+        // an agent's: a page and a selector, nothing it saw
+        let named = CommentTarget { path: "/".into(), selector: "#plants li:nth-of-type(2)".into(), tag: String::new(), text: String::new(), html: String::new(), width: 0, height: 0, viewport: 0, at_x: None, at_y: None };
+        assert!(check(add("x", Some(named), None)).is_ok());
         // a custom element's name is a tag
         let mut custom = target();
         custom.tag = "todo-item".into();

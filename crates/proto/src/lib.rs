@@ -2775,7 +2775,9 @@ pub struct CommentTarget {
     pub path: String,
     /// A CSS selector that found the element as it was picked.
     pub selector: String,
-    /// Its tag, lower case (`button`).
+    /// Its tag, lower case (`button`); none from an agent naming it by
+    /// selector alone (`fragment comment add --on`).
+    #[serde(default)]
     pub tag: String,
     /// The start of its visible text.
     #[serde(default)]
@@ -2784,9 +2786,13 @@ pub struct CommentTarget {
     #[serde(default)]
     pub html: String,
     /// Its size on screen, in CSS pixels.
+    /// None (0) from an agent naming it by selector alone.
+    #[serde(default)]
     pub width: u32,
+    #[serde(default)]
     pub height: u32,
-    /// How wide the page was when it was picked.
+    /// How wide the page was when it was picked; none (0) from an agent.
+    #[serde(default)]
     pub viewport: u32,
     /// Where in the element it was clicked, in thousandths of its width and
     /// height from its top left (`0..=1000`): its pin is drawn there.

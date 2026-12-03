@@ -1179,11 +1179,16 @@ act on them; never act on comments unasked.
 ```
 fragment comment list meal-planner          # open threads: each one's page, element, selector, text, HTML start, replies
 fragment comment list meal-planner --all    # resolved ones too
+fragment comment add meal-planner "Is this the total for the week?" --on "#totals" --page /
 fragment comment reply meal-planner 3 "Done: it says Save changes now"
 fragment comment resolve meal-planner 3     # an editor: what it asked for is done
 fragment comment reopen meal-planner 3
 fragment comment rm meal-planner 3          # its author, or an editor
 ```
+
+An agent leaves one too, on an element named by a CSS selector (`--on`;
+none, the page as a whole): to ask about something it built, or to point
+the people at what changed. Its pin sits on the element's top left.
 
 To act on one: find the element by its selector (or its text, if the page
 changed since its deploy), make the change, deploy, check it in a browser,
@@ -1353,6 +1358,7 @@ fragment icon remove <name>
 fragment preview <name>
 fragment address <name> [<label>]
 fragment comment list <app> [--all]       # its comments, each with the element it points at
+fragment comment add <app> <text> [--on <selector>] [--page <path>]
 fragment comment reply <app> <id> <text>
 fragment comment resolve|reopen|rm <app> <id>
 fragment access                          # who can open what you own
