@@ -97,7 +97,10 @@ run.
     time.
 
   For example, a Mac Studio with 128 GB leaves the box 112 GB. The budget
-  is then 104 GB: 17 agents awake at once, enough for about 50 people.
+  is then 104 GB, room for 17 agents awake at once. The engine also runs
+  at most 16 computers at a time (its `vms_max`, set in
+  [Step 4](install.md#step-4-the-sandcastle-engine)), so 16: enough for
+  about 50 people.
   Watch memory in the first weeks
   ([operate.md](operate.md#the-daily-health-check)) and adjust.
 - **Disk.** The box needs 64 GB for building agents' system images, plus

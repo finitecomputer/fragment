@@ -91,8 +91,7 @@ mkdir -p ~/fragment-box/lima && cd ~/fragment-box
 V=2.2.1
 curl -fLO https://github.com/lima-vm/lima/releases/download/v$V/lima-$V-Darwin-arm64.tar.gz
 curl -fLO https://github.com/lima-vm/lima/releases/download/v$V/SHA256SUMS
-shasum -a 256 -c --ignore-missing SHA256SUMS
-tar -xzf lima-$V-Darwin-arm64.tar.gz -C lima
+shasum -a 256 -c --ignore-missing SHA256SUMS && tar -xzf lima-$V-Darwin-arm64.tar.gz -C lima
 echo 'export LIMA_HOME=~/fragment-box/lima-home PATH=~/fragment-box/lima/bin:$PATH' >> ~/.zprofile
 . ~/.zprofile
 ```
@@ -163,16 +162,18 @@ start.
 
 The box builds Fragment, celld and the engine from source, so it needs
 Rust: rustup-init, checked against its published SHA-256, then the
-pinned toolchain. The `~/.profile` line puts Rust on the path of every
-later shell in the box. Fragment's code runs in celld as WebAssembly, so
-add that target and `worker-build`, the tool that builds it:
+pinned toolchain. Each line runs only if the one before it worked. The
+`~/.profile` line puts Rust on the path of each later login shell, such
+as a new `limactl shell box`. Fragment's code runs in celld as
+WebAssembly, so add that target and `worker-build`, the tool that builds
+it:
 
 ```sh
-curl -fsSLo /tmp/rustup-init https://static.rust-lang.org/rustup/archive/1.29.1/aarch64-unknown-linux-gnu/rustup-init
-echo "15f6e4ce9f583b929c996c91562bad6d4454f3281de858b02cdfdef615fac433  /tmp/rustup-init" | sha256sum -c
-chmod +x /tmp/rustup-init
-/tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain 1.99.0 --target aarch64-unknown-linux-musl
-echo '. "$HOME/.cargo/env"' >> ~/.profile
+d=$(mktemp -d) && curl -fsSLo "$d/rustup-init" https://static.rust-lang.org/rustup/archive/1.29.1/aarch64-unknown-linux-gnu/rustup-init \
+  && echo "15f6e4ce9f583b929c996c91562bad6d4454f3281de858b02cdfdef615fac433  $d/rustup-init" | sha256sum -c \
+  && chmod +x "$d/rustup-init" \
+  && "$d/rustup-init" -y --no-modify-path --profile minimal --default-toolchain 1.99.0 --target aarch64-unknown-linux-musl \
+  && echo '. "$HOME/.cargo/env"' >> ~/.profile
 . ~/.cargo/env
 rustup target add wasm32-unknown-unknown
 cargo install worker-build --version 0.8.5 --locked
@@ -699,9 +700,9 @@ Everything in this step runs in the box, as root: `sudo -i`.
    cd /tmp
    curl -fLO https://github.com/restic/restic/releases/download/v$V/restic_${V}_linux_arm64.bz2
    curl -fLO https://github.com/restic/restic/releases/download/v$V/SHA256SUMS
-   sha256sum -c --ignore-missing SHA256SUMS     # restic_0.20.0_linux_arm64.bz2: OK
-   bunzip2 restic_${V}_linux_arm64.bz2
-   install -m 0755 restic_${V}_linux_arm64 /usr/local/bin/restic
+   sha256sum -c --ignore-missing SHA256SUMS \
+     && bunzip2 restic_${V}_linux_arm64.bz2 \
+     && install -m 0755 restic_${V}_linux_arm64 /usr/local/bin/restic
    restic version
    ```
 
