@@ -89,9 +89,10 @@ Documents, which trigger macOS privacy prompts.
 ```sh
 mkdir -p ~/fragment-box/lima && cd ~/fragment-box
 V=2.2.1
-curl -fLO https://github.com/lima-vm/lima/releases/download/v$V/lima-$V-Darwin-arm64.tar.gz
-curl -fLO https://github.com/lima-vm/lima/releases/download/v$V/SHA256SUMS
-shasum -a 256 -c --ignore-missing SHA256SUMS && tar -xzf lima-$V-Darwin-arm64.tar.gz -C lima
+curl -fLO https://github.com/lima-vm/lima/releases/download/v$V/lima-$V-Darwin-arm64.tar.gz \
+  && curl -fLO https://github.com/lima-vm/lima/releases/download/v$V/SHA256SUMS \
+  && grep " lima-$V-Darwin-arm64.tar.gz\$" SHA256SUMS | shasum -a 256 -c \
+  && tar -xzf lima-$V-Darwin-arm64.tar.gz -C lima
 echo 'export LIMA_HOME=~/fragment-box/lima-home PATH=~/fragment-box/lima/bin:$PATH' >> ~/.zprofile
 . ~/.zprofile
 ```
@@ -698,10 +699,10 @@ Everything in this step runs in the box, as root: `sudo -i`.
    ```sh
    V=0.20.0
    cd /tmp
-   curl -fLO https://github.com/restic/restic/releases/download/v$V/restic_${V}_linux_arm64.bz2
-   curl -fLO https://github.com/restic/restic/releases/download/v$V/SHA256SUMS
-   sha256sum -c --ignore-missing SHA256SUMS \
-     && bunzip2 restic_${V}_linux_arm64.bz2 \
+   curl -fLO https://github.com/restic/restic/releases/download/v$V/restic_${V}_linux_arm64.bz2 \
+     && curl -fLO https://github.com/restic/restic/releases/download/v$V/SHA256SUMS \
+     && grep " restic_${V}_linux_arm64.bz2\$" SHA256SUMS | sha256sum -c \
+     && bunzip2 -f restic_${V}_linux_arm64.bz2 \
      && install -m 0755 restic_${V}_linux_arm64 /usr/local/bin/restic
    restic version
    ```
