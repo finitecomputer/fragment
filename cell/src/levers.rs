@@ -341,7 +341,7 @@ pub async fn route(mut req: Request, env: &Env, cfg: &Config, rest: &[&str]) -> 
             }
             let asked: TestMail = serde_json::from_slice(&body).map_err(|e| CellError::invalid(format!("body: {e}")))?;
             let mail = crate::mail::Mail { to: asked.to, subject: asked.subject, text: asked.text };
-            json_answer(&serde_json::json!({ "messageId": crate::mail::send(env, cfg, &mail).await? }))
+            json_answer(&serde_json::json!({ "messageId": crate::mail::send(env, cfg.mailing(), &mail).await? }))
         }
         (m, _) => Err(CellError::new(fragment_proto::ErrorCode::NotFound, format!("no lever {} /api/test/{}", m.as_ref(), rest.join("/")))),
     }

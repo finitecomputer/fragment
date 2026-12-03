@@ -46,7 +46,7 @@ pub const SEARCH_INDEX_WASM_MAX_BYTES: u64 = 700_000;
 /// on 2026-12-03, the object and what it reaches. The cell's whole `Config`
 /// would add only 20 KB here (the object reads the catalog, the models and
 /// the price book itself), so a guard holds it to `config::Computer`
-/// (guards.rs, `the_computer_reads_its_own_settings`), not this budget.
+/// (guards.rs, `objects_read_their_own_settings`), not this budget.
 pub const COMPUTER_WASM_MAX_BYTES: u64 = 1_900_000;
 
 /// The admin Worker's build, in the cell's `build/` (so a build's lock,

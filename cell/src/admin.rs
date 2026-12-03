@@ -128,7 +128,7 @@ pub async fn route(mut req: Request, env: &Env) -> CellResult<Response> {
                 code.code
             );
             let mail = crate::mail::Mail { to: send.email.trim().to_ascii_lowercase(), subject: format!("Try {PRODUCT}"), text };
-            crate::mail::send(env, cfg, &mail).await?;
+            crate::mail::send(env, cfg.mailing(), &mail).await?;
             ask_registry(env, &admin::Note { by, action: "trial-send".into(), target: code.id.clone(), detail: format!("to {}", mail.to), request: None }).await?;
             json_answer(&serde_json::json!({ "sent": true, "to": mail.to }))
         }
@@ -253,7 +253,7 @@ async fn mail_comp(env: &Env, cfg: &Config, comped: &Comped) -> bool {
     };
     let text = format!("You have {kind} on {PRODUCT}, in {}.\n\n{held}: {}/\n", comped.org.name, cfg.platform());
     let mail = crate::mail::Mail { to: comped.seat.email.clone(), subject: format!("You have a seat on {PRODUCT}"), text };
-    match crate::mail::send(env, cfg, &mail).await {
+    match crate::mail::send(env, cfg.mailing(), &mail).await {
         Ok(_) => true,
         Err(e) => {
             console_error!("{}", serde_json::json!({ "comp-mail": comped.seat.id, "failed": e.message }));

@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use worker::*;
 
-use crate::config::Config;
+use crate::config::StripeConfig;
 use crate::error::{CellError, CellResult};
 
 /// A call to Stripe is answered within this, or is `UpstreamFailed`.
@@ -37,9 +37,10 @@ struct RefusalError {
     kind: Option<String>,
 }
 
-/// The deployment's Stripe, when it sells seats.
-pub async fn client(env: &Env, cfg: &Config) -> CellResult<Stripe> {
-    let api = cfg.stripe()?.api.clone();
+/// The deployment's Stripe (`cfg.stripe`), when it sells seats: else a 400
+/// that says so (`config::configured_stripe`).
+pub async fn client(env: &Env, stripe: &Option<StripeConfig>) -> CellResult<Stripe> {
+    let api = crate::config::configured_stripe(stripe)?.api.clone();
     let key = crate::keys::stripe_key(env).await?;
     Ok(Stripe { api, key })
 }

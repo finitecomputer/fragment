@@ -126,7 +126,7 @@ async fn checkout(env: &Env, cfg: &Config, by: By, buy: Buy) -> CellResult<Check
 /// The Stripe Checkout for `plan` (`checkout`'s), or why not.
 async fn session_of(env: &Env, cfg: &Config, stripe_cfg: &StripeConfig, plan: &CheckoutPlan, expires_at_s: i64) -> CellResult<Checkout> {
     let kind = plan.kind;
-    let stripe = crate::stripe::client(env, cfg).await?;
+    let stripe = crate::stripe::client(env, &cfg.stripe).await?;
     let deployment = cfg.stripe_deployment();
     let price = price(&stripe).await?;
     let platform = cfg.platform();
@@ -173,7 +173,7 @@ async fn session_of(env: &Env, cfg: &Config, stripe_cfg: &StripeConfig, plan: &C
 async fn pack(env: &Env, cfg: &Config, by: By, member: Option<String>) -> CellResult<Checkout> {
     let stripe_cfg = cfg.stripe()?;
     let plan = ask_registry(env, &PackBegin { by, member }).await?;
-    let stripe = crate::stripe::client(env, cfg).await?;
+    let stripe = crate::stripe::client(env, &cfg.stripe).await?;
     let found: List<Price> = stripe.get(&format!("/v1/prices?lookup_keys[]={}&active=true", core_stripe::PACK_LOOKUP_KEY)).await?;
     let price = found.data.into_iter().next().ok_or_else(|| CellError::host(format!("Stripe has no active price {}: run `cargo xtask stripe setup`", core_stripe::PACK_LOOKUP_KEY)))?;
     if price.unit_amount != Some(core_stripe::PACK_CENTS) || price.currency.as_deref() != Some("usd") {
@@ -285,7 +285,7 @@ async fn orphaned(env: &Env, cfg: &Config, stripe: &Stripe, org: &str, subscript
 /// has their seat as they land, whatever the webhook's timing.
 async fn returned(env: &Env, cfg: &Config, req: &Request, url: &Url, bytes: &[u8], id: &str) -> CellResult<MySeat> {
     let who = signer(env, req, url, bytes).await?;
-    let stripe = crate::stripe::client(env, cfg).await?;
+    let stripe = crate::stripe::client(env, &cfg.stripe).await?;
     if !id.starts_with("cs_") || id.len() > 255 {
         return Err(CellError::new(ErrorCode::NotFound, format!("no Checkout {id}")));
     }
@@ -307,7 +307,7 @@ async fn returned(env: &Env, cfg: &Config, req: &Request, url: &Url, bytes: &[u8
 /// admins: card, invoices, billing address, and cancel at period end.
 async fn portal(env: &Env, cfg: &Config, by: By) -> CellResult<Portal> {
     let customer = ask_registry(env, &CustomerOf { by }).await?.customer;
-    let stripe = crate::stripe::client(env, cfg).await?;
+    let stripe = crate::stripe::client(env, &cfg.stripe).await?;
     let mut form = Form::new().push("customer", customer).push("return_url", format!("{}/settings", cfg.platform()));
     if let Some(p) = &cfg.stripe()?.portal {
         form = form.push("configuration", p.clone());
@@ -367,7 +367,7 @@ pub(crate) async fn webhook(mut req: Request, env: &Env, cfg: &Config) -> CellRe
             let session: CheckoutSession = serde_json::from_slice(event.data.object.get().as_bytes()).map_err(|e| CellError::invalid(format!("a session: {e}")))?;
             match core_stripe::ours(&session.metadata, deployment) {
                 true => {
-                    let stripe = crate::stripe::client(env, cfg).await?;
+                    let stripe = crate::stripe::client(env, &cfg.stripe).await?;
                     checked_out(env, cfg, &stripe, &session).await?
                 }
                 false => false,
@@ -383,7 +383,7 @@ pub(crate) async fn webhook(mut req: Request, env: &Env, cfg: &Config) -> CellRe
             let named: Named = serde_json::from_slice(event.data.object.get().as_bytes()).map_err(|e| CellError::invalid(format!("a subscription: {e}")))?;
             match (core_stripe::ours(&named.metadata, deployment), named.metadata.get(META_ORG)) {
                 (true, Some(org)) => {
-                    let stripe = crate::stripe::client(env, cfg).await?;
+                    let stripe = crate::stripe::client(env, &cfg.stripe).await?;
                     let (_, copy) = fetched(&stripe, &named.id).await?;
                     let live = Status::parse(&copy.status).is_some_and(|s| !s.is_ended());
                     let a = ask_registry(env, &ApplySubscription { org: org.clone(), subscription: copy, at: Some(event.created) }).await?;

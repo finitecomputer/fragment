@@ -927,7 +927,7 @@ impl PrincipalCell {
                     core::readable(expires)
                 ),
             };
-            if let Err(e) = crate::mail::send(&self.env, cfg, &mail).await {
+            if let Err(e) = crate::mail::send(&self.env, cfg.mailing(), &mail).await {
                 console_error!("{}", json!({ "export": r.id, "mail": "not sent", "error": e.message }));
             }
         }

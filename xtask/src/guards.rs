@@ -95,20 +95,23 @@ mod tests {
     }
 
     /// Goal: the Computer's object, which builds into a Wasm module of its
-    /// own (cell/src/lib.rs, "One Worker, several Wasm modules"), reads its
-    /// deployment through `config::Computer` and its calls' release through
-    /// `config::Release`: never the cell's whole `Config`, whose build parses
-    /// every setting the router needs, and never the router. Method: the
-    /// object's files, read.
+    /// own (cell/src/lib.rs, "One Worker, several Wasm modules"), and the
+    /// Registry, which is to (FIN-983), read their deployment through their
+    /// own settings (`config::Computer`, `config::Registry`) and their
+    /// calls' release through `config::Release`: never the cell's whole
+    /// `Config`, whose build parses every setting the router needs, and
+    /// never the router. Method: each object's files, read.
     #[test]
-    fn the_computer_reads_its_own_settings() {
+    fn objects_read_their_own_settings() {
         let files = cell_sources();
-        let object: BTreeMap<String, String> = files.into_iter().filter(|(path, _)| path.starts_with("computer/object")).collect();
-        assert!(object.contains_key("computer/object.rs"), "the Computer's object is computer/object.rs");
-        for needle in ["Config::from_env", "config::Config", "crate::route(", "platform_answer("] {
-            assert!(uses(&object, needle).is_empty(), "the Computer's object names no {needle}");
+        for (prefix, main, reads) in [("computer/object", "computer/object.rs", "crate::config::Computer::from_env(&env)"), ("registry", "registry.rs", "crate::config::Registry::from_env(&env)")] {
+            let object: BTreeMap<String, String> = files.iter().filter(|(path, _)| path.starts_with(prefix)).map(|(p, s)| (p.clone(), s.clone())).collect();
+            assert!(object.contains_key(main), "the object is {main}");
+            for needle in ["Config::from_env", "config::Config", "crate::route(", "platform_answer("] {
+                assert!(uses(&object, needle).is_empty(), "{main}'s object names no {needle}");
+            }
+            assert_eq!(uses(&object, reads), BTreeMap::from([(main.to_string(), 1)]), "{main} reads its settings once, as it starts");
         }
-        assert_eq!(uses(&object, "crate::config::Computer::from_env(&env)"), BTreeMap::from([("computer/object.rs".to_string(), 1)]), "it reads its settings once, as it starts");
     }
 
     /// Goal: a platform object's schema changes only through its class's
