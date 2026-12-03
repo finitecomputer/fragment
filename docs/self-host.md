@@ -559,8 +559,15 @@ is unchanged: it calls whatever `CODESTORAGE_API_URL` names.
   compare-and-swap, a file's identity headers, listings and last commits,
   branch, merge and restore conflicts, history's order, the auth floor);
   on the fake it is a skip, the fake being the contract's reference.
-- **Computers** reach it as they reach the fake: a store at a loopback
-  address is reached through the cell's egress at
+- **A box names its store** (`https://code.<domain>`, behind the box's
+  TLS front door, with the box's certificate), because every storage
+  token tells its holder where the store is: a person's CLI on the
+  tailnet syncs and deploys there as it does at code.storage, where a
+  loopback address would be the laptop's own. Computers reach the name
+  through the engine's front door. Every call carries a token the org
+  key signed, for one repo.
+- **Computers** on a dev stack, whose store is at a loopback address,
+  reach it as they reach the fake: through the cell's egress at
   `codestorage.fragment.internal` (`fragment_core::codestorage::guest_api`),
   over REST with the storage token the guest was minted. No guest speaks
   git's own protocol, so nothing else is opened to them.
