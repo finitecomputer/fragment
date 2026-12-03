@@ -139,7 +139,7 @@ fn before_write(sql: &SqlStorage, org: &str, q: &str) -> CellResult<()> {
 /// Refuses `q` when it writes a seat's state: only `exec` does, logged.
 pub(super) fn refuse(q: &str) -> CellResult<()> {
     match seat_log::writes_seats(q) {
-        true => Err(CellError::host(format!("a seat is written only through its log (registry/seat_log.rs): {q}"))),
+        true => Err(CellError::host(format!("a seat is written only through its log (registry/object/seat_log.rs): {q}"))),
         false => Ok(()),
     }
 }

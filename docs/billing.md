@@ -85,7 +85,7 @@ of a month are worked out from the log alone
 was held at any moment of, from the day it is accepted (an offer is not
 held) to the day it ends, and not while it lapses.
 
-Nothing writes a seat but its log (registry/seat_log.rs): a statement
+Nothing writes a seat but its log (registry/object/seat_log.rs): a statement
 that writes a seat's row (`org_members`) or its org's standing (`orgs`)
 runs only through it, inside a change that names who makes it, and the
 registry refuses one anywhere else. Each change is one transaction: it

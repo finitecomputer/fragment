@@ -1,7 +1,7 @@
 //! An org's seat history (docs/billing.md, "Seat history"; FIN-855): every
 //! change to one of its seats, held or offered, is an entry in its
 //! governance log, written in the change's own turn by the registry's one
-//! writer of seats (cell/src/registry/seat_log.rs). An entry carries the
+//! writer of seats (cell/src/registry/object/seat_log.rs). An entry carries the
 //! seat as it was and as it became, so the seats held on each day of a
 //! month are worked out from the log alone (`held_by_day`); a seat whose
 //! first entry found it there already (made before its history began) was

@@ -78,8 +78,8 @@ mod tests {
         assert!(calls.contains("pub(crate) fn of(bound: crate::auth::Bound,"), "from a Bound");
         assert!(calls.contains("#[derive(Serialize)]\npub(crate) struct FinishConnection {\n    state: String,"), "connection completion is Serialize only with private fields");
         assert_eq!(uses(&files, "FinishConnection::of("), only("connections.rs", 1));
-        assert_eq!(uses(&files, "keys::connection_exchange("), only("registry/connection_signin.rs", 1));
-        assert_eq!(uses(&files, "keys::pipes_import("), only("registry/connection_signin.rs", 1));
+        assert_eq!(uses(&files, "keys::connection_exchange("), only("registry/object/connection_signin.rs", 1));
+        assert_eq!(uses(&files, "keys::pipes_import("), only("registry/object/connection_signin.rs", 1));
         assert!(uses(&files, "pipes_authorize(").is_empty(), "no legacy authorization bypass");
         // an own key's sign-in is its person's Vault's (M16): a SignedIn derives nothing
         let vault = &files["vault.rs"];
@@ -104,7 +104,7 @@ mod tests {
     #[test]
     fn objects_read_their_own_settings() {
         let files = cell_sources();
-        for (prefix, main, reads) in [("computer/object", "computer/object.rs", "crate::config::Computer::from_env(&env)"), ("registry", "registry.rs", "crate::config::Registry::from_env(&env)")] {
+        for (prefix, main, reads) in [("computer/object", "computer/object.rs", "crate::config::Computer::from_env(&env)"), ("registry/object", "registry/object.rs", "crate::config::Registry::from_env(&env)")] {
             let object: BTreeMap<String, String> = files.iter().filter(|(path, _)| path.starts_with(prefix)).map(|(p, s)| (p.clone(), s.clone())).collect();
             assert!(object.contains_key(main), "the object is {main}");
             for needle in ["Config::from_env", "config::Config", "crate::route(", "platform_answer("] {
@@ -177,7 +177,7 @@ mod tests {
         // admin Worker's exports none
         let objects = [
             ("fragment.rs", "FragmentCell", "cell"),
-            ("registry.rs", "RegistryCell", "cell"),
+            ("registry/object.rs", "RegistryCell", "cell"),
             ("principal.rs", "PrincipalCell", "cell"),
             ("ledger.rs", "LedgerCell", "cell"),
             ("computer/object.rs", "ComputerCell", "computer"),

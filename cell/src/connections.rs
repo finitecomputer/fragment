@@ -69,7 +69,7 @@ pub async fn workos_user(env: &Env, cfg: &Config, who: &str) -> CellResult<Optio
 }
 
 /// What a WorkOS user's account stands fenced at by their disconnects
-/// (registry/connection_signin.rs `fence_connection`): providers whole,
+/// (registry/object/connection_signin.rs `fence_connection`): providers whole,
 /// and single accounts of several, by identifier. Pipes' word is not
 /// taken for them until a connect of theirs is known to import again.
 async fn fenced_at(env: &Env, cfg: &impl Connecting, user: &str) -> CellResult<crate::registry::calls::FencedProviders> {

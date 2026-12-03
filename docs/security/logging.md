@@ -68,7 +68,7 @@ log. How the code holds to it:
 - **Connection tokens are not logged by design, with two gaps.** At
   connect, the Registry receives Google's token response, parses it and
   submits the tokens to WorkOS Pipes' import, without writing them to a
-  row or a log (`cell/src/registry/connection_signin.rs`). The
+  row or a log (`cell/src/registry/object/connection_signin.rs`). The
   computer's swap asks Pipes for each request's token. Its success line
   (`egress: swap`) names the providers, host, method and status, never a
   tag or a value. But its refusal line names the request's path and the
