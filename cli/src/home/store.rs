@@ -337,13 +337,13 @@ fn groups(keep: Vec<Keep>, part_bytes: u64, root: &str) -> Vec<Group> {
 /// `brought` back from its note (FIN-757), which holds no place.
 #[cfg(test)]
 fn notes_under(notes: &Path, brought: &dyn Fn(&Path) -> bool) -> Result<Vec<(PathBuf, Record)>> {
-    notes_under_with(notes, brought, &|_, _| false)
+    notes_under_with(notes, brought, &mut |_, _, _| false)
 }
 
 fn notes_under_with(
     notes: &Path,
     brought: &dyn Fn(&Path) -> bool,
-    restored_old_note: &dyn Fn(&Path, &Record) -> bool,
+    restored_old_note: &mut dyn FnMut(&Path, &[u8], &Record) -> bool,
 ) -> Result<Vec<(PathBuf, Record)>> {
     let mut out = Vec::new();
     let mut folders = vec![notes.to_path_buf()];
@@ -365,8 +365,9 @@ fn notes_under_with(
                 // (FIN-769); a non-note file named as a note is allowed only if
                 // it is the home's own file brought back (FIN-757)
                 let text = std::fs::read(e.path()).with_context(|| format!("reading {}", e.path().display()))?;
-                match String::from_utf8(text).map_err(anyhow::Error::new).and_then(|t| offload::record_of(&t)) {
-                    Ok(r) if restored_old_note(&e.path(), &r) => {}
+                let parsed = std::str::from_utf8(&text).map_err(anyhow::Error::new).and_then(offload::record_of);
+                match parsed {
+                    Ok(r) if restored_old_note(&e.path(), &text, &r) => {}
                     Ok(r) => out.push((e.path(), r)),
                     Err(_) if brought(&e.path()) => {}
                     Err(why) => bail!(coded(Code::Conflict, format!("{} is not a note this import or `fragment offload` wrote ({why:#}): move it aside, then run this again", e.path().display()))),
@@ -392,6 +393,31 @@ fn brought_back(at: &Path, size: u64, crc32: u32) -> bool {
         }
     };
     std::fs::symlink_metadata(at).is_ok_and(|m| m.is_file() && m.len() == size) && std::fs::File::open(at).and_then(same).unwrap_or(false)
+}
+
+/// Whether `path` at `rev` in `into` holds `want` byte-for-byte (either
+/// inline in git or through its blob pointer). Fails closed (`false`) on any
+/// missing file, size/hash mismatch, or read failure.
+fn stored_bytes_match(c: &Client, held: &mut Held, into: &str, rev: &str, path: &str, want: &[u8]) -> bool {
+    let Ok(cs) = held.get(c) else {
+        return false;
+    };
+    let Ok(git) = cs.read_file(path, rev) else {
+        return false;
+    };
+    match blob::parse(&git) {
+        Some(p) => {
+            if p.size != want.len() as u64 || p.sha256 != blob::sha256_hex(want) {
+                return false;
+            }
+            let mut got = Vec::with_capacity(want.len());
+            if c.download_into(&format!("/api/f/{into}/blobs/{}", p.sha256), p.size, || Ok(&mut got)).is_err() {
+                return false;
+            }
+            got == want
+        }
+        None => git == want,
+    }
 }
 
 /// What a part is in git once kept: a blob's pointer, whose blob must be
@@ -491,12 +517,12 @@ fn keep_bounded(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: 
     };
     // FIN-769: a valid `fragment offload` note (no zip CRC-32) at a kept file's
     // place is treated as a restored archive file ONLY when this storage
-    // fragment already holds the archive's copy of that note at its storage
-    // path. A live `fragment offload` note (whose target was offloaded under a
-    // timestamped `offload` folder, not kept under `<root>/...`) fails that
-    // check and stays in `found`, so the ambiguous collision is refused before
-    // anything is written (never silently dropped and lost on `offload --back`).
-    let restored_old_note = |at: &Path, r: &Record| -> bool {
+    // fragment already holds the exact same bytes at its storage path. A live
+    // `fragment offload` note — even if another file of the exact same length
+    // happens to sit at `<root>/<rel>` in storage — fails that content check
+    // and stays in `found`, so the collision is refused before anything is
+    // written (never silently dropped and lost on `offload --back`).
+    let mut restored_old_note = |at: &Path, bytes: &[u8], r: &Record| -> bool {
         if !r.files.iter().any(|f| f.crc32.is_none()) {
             return false;
         }
@@ -506,12 +532,21 @@ fn keep_bounded(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: 
         let Some((size, crc32)) = src.get(rel).and_then(|e| Some((e.size, src.sums(rel).ok()??.0))) else {
             return false;
         };
+        if bytes.len() as u64 != size || crc32fast::hash(bytes) != crc32 {
+            return false;
+        }
         let Some(stored) = stored_path_of(&root, rel) else {
             return false;
         };
-        sizes.get(&stored) == Some(&size) && brought_back(at, size, crc32)
+        if sizes.get(&stored) != Some(&size) {
+            return false;
+        }
+        let Some(rev) = head.as_deref() else {
+            return false;
+        };
+        stored_bytes_match(c, &mut held, &into, rev, &stored, bytes)
     };
-    let found = notes_under_with(&notes, &brought, &restored_old_note)?;
+    let found = notes_under_with(&notes, &brought, &mut restored_old_note)?;
     for (note, r) in &found {
         let dir = note.parent().expect("a note has a folder").strip_prefix(&notes).expect("found under the notes").to_string_lossy().to_string();
         for f in &r.files {
@@ -1766,6 +1801,32 @@ mod tests {
         assert!(e7b.contains(&format!("model.gguf{NOTE_SUFFIX}")) && e7b.contains("Nothing was written"), "{e7b}");
         assert_eq!(s7.mock.branch(STORE, "main"), head7);
         std::fs::remove_file(&model7_path).unwrap();
+        // Even if storage already holds a DIFFERENT file of the exact same byte
+        // length at `home/model.gguf.offloaded.md`, byte verification catches the
+        // mismatch and still refuses before writing.
+        let mut same_len_other = live_offload_bytes.clone();
+        let last = same_len_other.len() - 1;
+        same_len_other[last] = if same_len_other[last] == b'X' { b'Y' } else { b'X' };
+        assert_eq!(same_len_other.len(), live_offload_bytes.len());
+        assert_ne!(same_len_other, live_offload_bytes);
+        let stored_note_path = stored_path_of(s7.notes.file_name().unwrap().to_str().unwrap(), &format!("model.gguf{NOTE_SUFFIX}")).unwrap();
+        let mut held7 = Held::new(STORE, Wants::Write);
+        let head7c = commit(
+            &s7.c,
+            &mut held7,
+            &Author::writer(&s7.c.writer_id()),
+            head7,
+            "seed same-length different note",
+            &[Change::Upsert { path: RepoPath::parse(&stored_note_path).unwrap(), bytes: same_len_other.clone() }],
+        )
+        .unwrap();
+        let e7c = keep(&s7.c, &src7, vec![format!("model.gguf{NOTE_SUFFIX}")], STORE, &s7.notes)
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_default();
+        assert!(e7c.contains(&format!("model.gguf{NOTE_SUFFIX}")) && e7c.contains("move") && e7c.contains("Nothing was written"), "{e7c}");
+        assert_eq!(s7.mock.branch(STORE, "main"), head7c, "same-length storage mismatch leaves head untouched");
+        assert_eq!(std::fs::read(&live_offload_note).unwrap(), live_offload_bytes, "same-length storage mismatch leaves live note untouched");
         // Original live offload note still restores `model.gguf` byte-for-byte.
         crate::offload::back(&s7.c, &live_offload_note).unwrap();
         assert_eq!(std::fs::read(&model7_path).unwrap(), model7);
