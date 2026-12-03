@@ -444,7 +444,7 @@ refuses to.
    LEGO_FORCE_CERT_DOMAINS=true
    LEGO_DNS=cloudflare
    LEGO_DNS_RESOLVERS=ns1.example-dns.com:53
-   LEGO_PATH=/var/lib/fragment-box/lego
+   LEGO_PATH=/var/lib/fragment-box-cert/lego
    LEGO_CERT_NAME=fragment-box
    # your DNS host's token, by its file: Cloudflare's variable, here
    CF_DNS_API_TOKEN_FILE=/etc/fragment-box/dns-token
@@ -533,7 +533,7 @@ refuses to.
    EnvironmentFile=/etc/fragment-box/cert.env
    ExecStart=/usr/local/sbin/fragment-box-cert
    TimeoutStartSec=30min
-   StateDirectory=fragment-box
+   StateDirectory=fragment-box-cert
    StateDirectoryMode=0700
    ProtectSystem=full
    ReadWritePaths=/etc/nginx/fragment
@@ -541,6 +541,11 @@ refuses to.
    PrivateTmp=yes
    NoNewPrivileges=yes
    ```
+
+   The service keeps lego's account and certificates in a folder of its
+   own, `/var/lib/fragment-box-cert`. It must not be Fragment's data
+   folder (Step 6): systemd gives a service's `StateDirectory` to the
+   service's user, root here, at every run.
 
    `/etc/systemd/system/fragment-box-cert.timer` runs it every day between
    14:00 and 15:00, away from the night's backup, and after a start if
@@ -1173,7 +1178,7 @@ Everything in this step runs in the box, as root: `sudo -i`.
    # the certificate's settings, DNS token, lego's account, and its script
    /etc/fragment-box/cert.env
    /etc/fragment-box/dns-token
-   /var/lib/fragment-box/lego
+   /var/lib/fragment-box-cert/lego
    /usr/local/sbin/fragment-box-cert
    ```
 
