@@ -26,4 +26,10 @@ fragment-templates = { path = "../crates/templates", features = ["embed"] }
 fragment-fakes = { path = "../crates/fakes" }
 # dev's sign-in on celld, as a self-hosted box's (main.rs `dev_door`)
 fragment-identity-door = { path = "../crates/identity-door" }
+# a box's release, as `box pack` writes it and the box reads it (box_pack.rs)
+fragment-box = { path = "../crates/box" }
+# its tarball (box_pack.rs): the crates devstack unpacks OpenBao's with
+flate2 = "1"
+tar = { version = "0.4", default-features = false }
+sha2 = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }

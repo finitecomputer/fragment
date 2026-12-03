@@ -37,6 +37,17 @@ pub fn terminating() -> bool {
     TERMINATING.load(Ordering::SeqCst)
 }
 
+/// Waits for the process's end when it is ending on a termination signal:
+/// an exit that signal's kill caused is no failure of the caller's, and
+/// the termination's thread ends the process (bounded by that thread).
+pub fn wait_if_terminating() {
+    if terminating() {
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
 /// `outlive_interrupt`'s SIGINT handler: it only notes the signal (an
 /// atomic store is async-signal-safe).
 extern "C" fn note_interrupt(_: libc::c_int) {

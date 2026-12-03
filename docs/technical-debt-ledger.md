@@ -1431,7 +1431,7 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 
 - **Shortcut:** xtask reads a deployment's `models` naming `cheap`,
   `medium`, `fallback` and `vision` as the routes they meant
-  (fragment_core::models `legacy`, deploy.rs `models_cell`); the e2e's
+  (fragment_core::models `legacy`, crates/devstack/src/models.rs `cell`); the e2e's
   configs and most of core's model tests are of that shape.
 - **Risk:** two shapes of one config; an error names `models.slots.<x>`
   for a file that wrote `models.<x>`.
@@ -1443,8 +1443,9 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 
 - **Shortcut:** xtask gives a deployment's `models` that names no
   `transcription` slot Workers AI's Whisper large v3 turbo at its 46.63
-  neurons a minute (deploy.rs `TRANSCRIPTION_UNTIL_NAMED`, in
-  `models_cell`; a config naming no `models` is read as `{}`), where every
+  neurons a minute (crates/devstack/src/models.rs
+  `TRANSCRIPTION_UNTIL_NAMED`, in `cell`, which deploy.rs reads a config's
+  `models` with; a config naming no `models` is read as `{}`), where every
   deployment transcribed before the slot was its config's (FIN-742). The
   cell names no transcription model: without the slot it transcribes
   nothing.
@@ -1457,7 +1458,7 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   it, as it is not private, until its config names a private slot.
 - **Delete when:** fragment-deploy's `preview.jsonc` and
   `production.jsonc` name `models.transcription`, and production runs a
-  release that reads it (no rollback past it). Then `models_cell` adds
+  release that reads it (no rollback past it). Then `models::cell` adds
   nothing, and a config without the slot transcribes nothing.
 
 ## An older bridge reads the state's snapshot, not its log
@@ -1550,3 +1551,42 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   one (FIN-780). Then each import's commit names its old brain, its
   sequence and the folders its copy could read, the page at the last
   import's commit is the base, and the file goes.
+
+## A box's celld runs with its egress open
+
+- **Shortcut:** `fragment-box` runs celld without
+  `CELLD_EGRESS_PUBLIC_ONLY` (crates/box/src/stack.rs). Apps' jobs are
+  checked by the cell alone: with `FRAGMENT_EGRESS_LOCAL` never set, it
+  refuses loopback, private and tailnet literals, `localhost`,
+  `.internal` and single-label names (`fragment_core::egress::check`).
+- **Why:** the box's door and code store listen on its loopback, and the
+  cell's own calls to them (a sign-in's exchange, git) are the Worker's
+  `fetch`, under celld's rules. Public-only egress never opens loopback or
+  the node's own addresses, so it would refuse those calls too
+  (docs/self-host.md, seam 4, Egress).
+- **Risk:** a job that fetches a public name resolving to the box's
+  loopback (one its author controls) reaches the box's own listeners:
+  celld's operator API, OpenBao (which refuses it without a token) and the
+  code store (which refuses it without the org's signature).
+- **Delete when:** celld opens exact named services (a host and port, such
+  as the door's and the code store's) to a Worker's `fetch` beside
+  public-only egress, and `fragment-box` turns public-only on with them.
+
+## A box's release is packed by hand
+
+- **Shortcut:** a box's release is made by `cargo xtask box pack` on a
+  Linux machine of its architecture and of the box's glibc or older
+  (Debian 13 for a Mac's box), with a celld built there from the fork's
+  default branch (xtask/src/box_pack.rs), and the agents' image it names
+  pushed by hand, and handed to the box's operator. CI publishes none.
+- **Why:** the box needed to run master with no patch and no checkout
+  first (FIN-962); publishing on a tag, with celld built at a pinned
+  commit on x86_64 and arm64 runners, is its own change.
+- **Risk:** a release is as good as the machine and the celld it was
+  packed with: its manifest records the commit, the celld's version and
+  each file's SHA-256, but nothing attests where it was built.
+- **Delete when:** CI packs and publishes the box's release on a tag, its
+  celld built at a pinned fork commit for each architecture and its
+  agents' image built natively for each, pushed to a public registry by
+  digest with its provenance attested, and the install steps download it
+  from there.
