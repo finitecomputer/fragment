@@ -321,17 +321,36 @@ jobs:
   # cancelled with a half still running would read green (Codex review of
   # #981). Its check runs whatever came before it, and a half cancelled,
   # skipped or failed is red.
+  #
+  # Each leg by its own conclusion, through the API, not `needs`: a matrix
+  # job's result there is its legs' together, and a leg cancelled before a
+  # runner took it leaves that `success` (Codex review of #1672, shown on a
+  # hosted run). The newest attempt of each leg counts, so a re-run of the
+  # failed jobs, which keeps the passed ones from before, reads whole. A
+  # leg missing is red; a leg added to a matrix above is added here.
   docker:
     name: docker (real Hermes)
     needs: [changes, docker-stub, docker-hermes]
     if: ${{ always() && github.event_name != 'pull_request' && (github.event_name == 'workflow_dispatch' || needs.changes.result != 'success' || needs.changes.outputs.docker == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      actions: read # this run's jobs, through the API
     steps:
       - if: always()
         env:
+          GH_TOKEN: ${{ github.token }}
           STUB: ${{ needs.docker-stub.result }}
           HERMES: ${{ needs.docker-hermes.result }}
         run: |
+          set -euo pipefail
           echo "the stub image's jobs (amd64 and arm64): $STUB; the Hermes image's: $HERMES"
-          test "$STUB" = success && test "$HERMES" = success
+          jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" \
+            --jq '.jobs[] | [.name, .run_attempt, (.conclusion // "none")] | @tsv')
+          red=0
+          for leg in "docker lane (stub, amd64)" "docker lane (stub, arm64)" "docker lane (Hermes, amd64)" "docker lane (Hermes, arm64)"; do
+            got=$(awk -F'\t' -v leg="$leg" '$1 == leg && $2 + 0 >= attempt { attempt = $2 + 0; got = $3 } END { print got }' <<< "$jobs")
+            echo "$leg: ${got:-missing}"
+            [ "$got" = success ] || red=1
+          done
+          test "$red" = 0 && test "$STUB" = success && test "$HERMES" = success
