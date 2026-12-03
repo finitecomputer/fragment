@@ -211,7 +211,11 @@ RUN mkdir -p /opt/gws && tar -C /opt/gws -xzf /tmp/gws.tgz ./gws && rm /tmp/gws.
 # so root inside it opens nothing of anyone else's. The system's
 # directories stay root's, as on a CI runner. What it installs lasts until
 # the computer's next start from this image (docs/computers.md, "Root in
-# our Hermes image"). apt's lists are kept, fresh as of this build. sudo
+# our Hermes image"). apt's package lists are not kept (the last install
+# below removes them): an install from Debian's archive runs `sudo apt-get
+# update` first, as on any Debian image. A build's lists go stale as Debian
+# replaces versions, weigh 21 MB, and change with every Debian update,
+# which the image's secret scan (images.yml) would read as new. sudo
 # keeps npm's global prefix (npm_config_prefix, below), so `sudo npm
 # install -g` puts a program in /usr/local/bin, and Playwright's browsers
 # directory (PLAYWRIGHT_BROWSERS_PATH), so `sudo playwright install` puts
@@ -246,10 +250,12 @@ RUN DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no
 
 # A computer's disk (docs/computers.md, "A disk"): its daemon, fpac
 # (`downloads`), and Debian's mke2fs, which makes a new disk's ext4 with an
-# option 1.47 added (assume_storage_prezeroed). The boot mounts it.
+# option 1.47 added (assume_storage_prezeroed). The boot mounts it. The
+# last install from apt, so apt's lists go here (sudo's install says why).
 COPY --from=downloads --chmod=0755 /fpac /usr/local/bin/fpac
 RUN DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends e2fsprogs \
- && mke2fs -V 2>&1 | grep -Eq '^mke2fs 1\.(4[7-9]|[5-9][0-9])'
+ && mke2fs -V 2>&1 | grep -Eq '^mke2fs 1\.(4[7-9]|[5-9][0-9])' \
+ && rm -rf /var/lib/apt/lists/*
 
 # Every agent reads the pinned Hermes skills through the boot's read-only
 # view, beside the platform skill. Move them out of Hermes' sync source:
