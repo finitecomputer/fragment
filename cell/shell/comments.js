@@ -148,8 +148,12 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
     const row = el("div", "comment-compose-actions");
     row.append(cancel, post);
     form.append(text, row);
+    // Enter posts it, as a chat's composer sends; Shift+Enter is a new line
     text.onkeydown = (e) => {
-      if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) form.requestSubmit();
+      if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+        e.preventDefault();
+        form.requestSubmit();
+      }
     };
     form.onsubmit = async (e) => {
       e.preventDefault();
