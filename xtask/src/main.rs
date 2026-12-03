@@ -103,10 +103,11 @@
 //!                    write each one's input key and digest for CI's preview
 //!                    deploy. --dry-run prints its plan without credentials
 //!                    or calls
-//!   image disk <reference>
+//!   image disk <reference> [--platform linux/amd64|linux/arm64]
 //!                    an image's share of a fresh computer's disk, refused past
 //!                    IMAGE_DISK_MAX (xtask/src/image/disk.rs; images/'s
-//!                    Docker lane runs it on the Hermes image)
+//!                    Docker lane runs it on the Hermes image, for each
+//!                    platform it builds). Cloudflare's linux/amd64 unless named
 //!   cli-release plan | record <tag>
 //!                    CI's CLI input lookup/version plan, or record and
 //!                    verify inputs after publishing all four tarballs
@@ -515,25 +516,35 @@ fn dev(args: &[String]) -> Result<()> {
     println!("  try one:      cargo xtask try todo | inbox   (in another terminal)");
     println!("  wipe someone: fragment --host http://127.0.0.1:{DEV_PORT} operator wipe <email> --yes --key-file {}", operator_file.display());
     // Ctrl-C stops the node, and xtask outlives it to remove the containers
-    // it left (wrangler's teardown removes its computers, not their sidecars)
-    devstack::signals::outlive_interrupt()?;
+    // it left (wrangler's teardown removes its computers, not their
+    // sidecars), and notes it: a stop asked for
+    let interrupt = devstack::signals::outlive_interrupt()?;
     // SIGTERM or SIGHUP to xtask alone, which the node never hears: it would
     // run on, orphaned, starting Chromes; so all xtask started dies with it
-    // (`on_termination`; Ctrl-C, ignored here, still reaches the node itself)
+    // (`on_termination`; Ctrl-C, outlived here, still reaches the node
+    // itself). A stop asked for, so it exits 0 (devstack's watch.rs)
     let engine = celld.as_ref().map(|c| c.engine.clone());
     devstack::signals::on_termination(move |signal| {
-        println!("\nsignal {signal}: dev stopped its node and browsers, and removes its containers");
+        use std::io::Write;
+        // its terminal may be gone (SIGHUP): a print that fails is no reason
+        // to skip the sweep
+        let mut out = std::io::stdout();
+        let _ = writeln!(out, "\nsignal {signal}: dev stopped its node and browsers, and removes its containers");
         let removed = match &engine {
             Some(engine) => engine.remove(&devstack::cell_dir()),
             None => devstack::containers::remove(&devstack::cell_dir()).map(|r| r.containers),
         };
-        match removed {
-            Ok(n) => println!("removed {n} containers the dev node left"),
-            Err(e) => println!("could not remove the dev node's containers: {e:#}"),
-        }
+        let _ = match removed {
+            Ok(n) => writeln!(out, "removed {n} containers the dev node left"),
+            Err(e) => writeln!(out, "could not remove the dev node's containers: {e:#}"),
+        };
+        std::process::exit(0);
     })?;
-    let status = node.wait()?;
-    println!("the node exited: {status}");
+    let mut openbao = openbao.map(|(bao, _)| bao);
+    // until a stop is asked for, or the node or OpenBao ends by itself,
+    // which fails the run, so a supervisor starts it again (watch.rs)
+    let end = devstack::watch::until_end(node, openbao.as_mut(), interrupt)?;
+    println!("{}", end.line());
     // the runtime's own containers: wrangler's in Docker, or celld's VMs on
     // its krun engine (a node that stops reaps its own)
     let removed = match &celld {
@@ -541,7 +552,7 @@ fn dev(args: &[String]) -> Result<()> {
         None => devstack::containers::remove(&devstack::cell_dir())?.containers,
     };
     println!("removed {removed} containers the dev node left");
-    Ok(())
+    end.result()
 }
 
 /// The dev stack's OpenBao (docs/self-host.md, seam 12), where the cell's
