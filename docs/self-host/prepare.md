@@ -100,7 +100,8 @@ run.
   is then 104 GB: 17 agents awake at once, enough for about 50 people.
   Watch memory in the first weeks
   ([operate.md](operate.md#the-daily-health-check)) and adjust.
-- **Disk.** The box needs 64 GB for building agents' system images, plus
+- **Disk.** The box needs 64 GB for agents' system images (a few GB for
+  each release it has run), plus
   about 20 GB per person, and should stay under 70% full. So give it 64
   GB plus 20 GB per person, plus a half again: about 1.6 TB for 50
   people, and never less than 500 GB. The box's disk is a file on the
@@ -180,8 +181,8 @@ allow-list of hosts, isn't supported. The box reaches:
 
 - GitHub, Debian's package mirrors, and Rust's servers
   (`static.rust-lang.org`, `crates.io`), to install and upgrade;
-- the package registries that agents' system image is built from, at the
-  first start and at upgrades;
+- the registry Finite publishes the agents' system image to (`ghcr.io`),
+  at the first start and after an upgrade;
 - Let's Encrypt and your DNS host's API, for the certificate;
 - your off-site backups' storage service;
 - Tailscale's coordination servers;

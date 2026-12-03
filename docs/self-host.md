@@ -389,10 +389,12 @@ Rolling back).
   `cargo xtask box pack --celld <path>` makes from a checkout
   (xtask/src/box_pack.rs): `bin/` (`fragment-box`, the celld named,
   esbuild, the pinned OpenBao), `cell/` (the release build, staged as the
-  e2e stages it, with the npm packages its entry imports), `src/` (the
-  computer image's build context: `.dockerignore`'s paths, tracked
-  files) and `release.json` (version, commit, architecture, schema, celld,
-  each file's SHA-256). Its version is the commit's, then 8 hex digits of
+  e2e stages it, with the npm packages its entry imports) and
+  `release.json` (version, commit, architecture, schema, celld, the
+  agents' computer image, each file's SHA-256). The computer image is
+  never built on a box: `box pack --computer-image` names it as CI built
+  and published it, a registry reference pinned to its multi-architecture
+  index's digest, and the box's engine pulls it at its first start. Its version is the commit's, then 8 hex digits of
   what it holds, so a repack with another celld is another release. Pack
   on the box's distribution or an older glibc. The box needs no cargo,
   Node, Docker or checkout.
@@ -408,15 +410,14 @@ Rolling back).
   --real-agent` runs, as a deployment rather than dev: OpenBao (seam 12),
   the door in front of the config's provider (seam 4), and `celld dev` on
   the release's cell with computers on the krun engine (seams 1 and 2),
-  their image built from the release's `src/` in the engine's builder, or
-  a pinned reference the config names. No fake: no Workers AI (a slot left
+  on the release's pinned image, or one the config names in its place. No fake: no Workers AI (a slot left
   on it fails, and the start says which), no mail (celld has no mailer),
   no Stripe, no WorkOS Pipes rows. The cell's `FRAGMENT_EGRESS_LOCAL` is
   never set, `FRAGMENT_DEPLOY_ID` is the release's version, and test
   levers are off. It exits non-zero when its node stops unasked, so its
   unit restarts it. It ignores SIGINT from before anything starts, so a
-  stop during the first start's image build stops the build (celld's own
-  handler) and leaves nothing on the engine.
+  stop during the first start's pull stops it (celld's own handler) and
+  leaves nothing on the engine.
 - **Its data** lives in the state directory, never in a release:
   `secrets/` (host secret, operator key, the door's secret and client
   secret, each made at the first start), `openbao/`, `node/` (the cell's
@@ -794,7 +795,7 @@ FRAGMENT_E2E_RUNTIME=celld CELLD_BIN=… cargo xtask e2e --only auth,create,…
 CELLD_CONTAINER_ENGINE=krun:/var/lib/sandcastle/engine.sock \
   FRAGMENT_E2E_RUNTIME=celld CELLD_BIN=… cargo xtask e2e --only computers,…
 # a box's release, then the box (self-host/install.md)
-cargo xtask box pack --celld …/celld
+cargo xtask box pack --celld …/celld --computer-image <registry>/fragment-hermes@sha256:…
 <prefix>/releases/<version>/bin/fragment-box activate
 <prefix>/current/bin/fragment-box run --config box.jsonc
 ```

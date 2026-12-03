@@ -33,8 +33,8 @@ stopped.
 
 **Fix:** in the box, `systemctl status fragment-box` and `journalctl -u
 fragment-box -n 100`. After a restart, Fragment takes about a minute to
-answer. Its very first start takes much longer, while it builds the
-agents' system image.
+answer. Its very first start takes longer, while it downloads the
+agents' system image (a few GB).
 
 ### The site was down for a minute, and the log says `SELF-FENCE`
 
@@ -285,8 +285,8 @@ expected: the box's memory is a fixed pool.
 
 ### The box's disk is more than 70% full
 
-**Cause:** people's data grows, and the system image builder keeps up to
-64 GB.
+**Cause:** people's data grows, and the engine keeps the agents' system
+image of each release the box has run, a few GB each.
 
 **Fix:** in the box, `sudo du -xh --max-depth=2 / | sort -h | tail -20`
 shows what's largest. A full disk stops Fragment, so make the disk bigger

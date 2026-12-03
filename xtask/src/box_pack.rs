@@ -1,4 +1,4 @@
-//! `cargo xtask box pack --celld <path> [--out <dir>] [--version <id>]`: a
+//! `cargo xtask box pack --celld <path> --computer-image <ref@sha256:…> [--out <dir>] [--version <id>]`: a
 //! self-hosted box's release (crates/box, release.rs), made from this
 //! checkout: the directory `<out>/<version>/` and its tarball,
 //! `<out>/fragment-box-<version>-linux-<arch>.tar.gz`, with its SHA-256
@@ -16,10 +16,13 @@
 //!   Wasm held to the budget), staged as the e2e stages it
 //!   (`devstack::stage_project`), with the npm packages its entry imports
 //!   and its computers' images left to the box (it names its own);
-//! - `src/`: the computer image's build context, the tracked files of each
-//!   path the repo's `.dockerignore` lets in, as the tree has them;
 //! - `release.json`: its manifest (version, commit, architecture, schema,
-//!   celld, and every file's SHA-256).
+//!   celld, the agents' computer image, and every file's SHA-256).
+//!
+//! The agents' image is not built here, nor on the box: `--computer-image`
+//! names it, as CI built and published it for every architecture, by its
+//! registry reference pinned to the digest of its multi-architecture index.
+//! The box's engine pulls it once, at its first start.
 //!
 //! The version is the commit's (12 hex digits), `-dirty` after it when
 //! the tree has changes, then 8 hex digits of what the release holds (its
@@ -44,25 +47,32 @@ use fragment_devstack as devstack;
 /// What `box pack` is asked for.
 struct Args {
     celld: PathBuf,
+    computer_image: String,
     out: PathBuf,
     version: Option<String>,
 }
 
 fn args(args: &[String]) -> Result<Args> {
-    let usage = "usage: cargo xtask box pack --celld <path> [--out <dir>] [--version <id>]";
+    let usage = "usage: cargo xtask box pack --celld <path> --computer-image <ref@sha256:…> [--out <dir>] [--version <id>]";
     let Some(("pack", rest)) = args.split_first().map(|(c, r)| (c.as_str(), r)) else { bail!("{usage}") };
-    let (mut celld, mut out, mut version) = (None, None, None);
+    let (mut celld, mut image, mut out, mut version) = (None, None, None, None);
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         let mut value = || it.next().cloned().context(usage);
         match a.as_str() {
             "--celld" => celld = Some(PathBuf::from(value()?)),
+            "--computer-image" => image = Some(value()?),
             "--out" => out = Some(PathBuf::from(value()?)),
             "--version" => version = Some(value()?),
             _ => bail!("{usage}"),
         }
     }
-    Ok(Args { celld: celld.context(usage)?, out: out.unwrap_or_else(|| devstack::repo_root().join("target/box")), version })
+    let computer_image = image.context(usage)?;
+    anyhow::ensure!(
+        fragment_box::config::pinned_reference(&computer_image),
+        "--computer-image is a registry reference pinned by its digest (`<name>@sha256:<64 hex>`), or an image the box's engine holds (`celld-image:<64 hex>`), not {computer_image:?}: a box builds no image"
+    );
+    Ok(Args { celld: celld.context(usage)?, computer_image, out: out.unwrap_or_else(|| devstack::repo_root().join("target/box")), version })
 }
 
 pub fn run(argv: &[String]) -> Result<()> {
@@ -90,14 +100,13 @@ pub fn run(argv: &[String]) -> Result<()> {
     install(&openbao, &dir.join("bin/openbao"))?;
     stage_cell(&root, &dir.join("cell"))?;
     let schema = crate::deploy::schema_id(&devstack::read_config(&root.join("cell"))?)?;
-    copy_sources(&root, &dir.join("src"))?;
     let mut files = BTreeMap::new();
     release::walk(&dir, &dir, &mut files)?;
     let version = match a.version {
         Some(v) => v,
         None => format!("{}{}-{}", &commit[..12], if dirty { "-dirty" } else { "" }, &contents_key(&files)[..8]),
     };
-    let manifest = Manifest { version: version.clone(), commit, arch: arch.into(), schema, celld: celld_version, files };
+    let manifest = Manifest { version: version.clone(), commit, arch: arch.into(), schema, celld: celld_version, computer_image: a.computer_image, files };
     fs::write(dir.join(MANIFEST), serde_json::to_string_pretty(&manifest)?)?;
     // named for its version: a pack of the same contents again replaces
     // its own copy here, under --out, and nothing else
@@ -113,7 +122,7 @@ pub fn run(argv: &[String]) -> Result<()> {
     let sum = write_tarball(&dir, &version, &tarball)?;
     let name = tarball.file_name().and_then(|n| n.to_str()).context("the tarball's name")?;
     fs::write(a.out.join(format!("{name}.sha256")), format!("{sum}  {name}\n"))?;
-    println!("box release {version} ({arch}, schema {}, {}): {} files", manifest.schema, manifest.celld, manifest.files.len());
+    println!("box release {version} ({arch}, schema {}, {}): {} files; computers on {}", manifest.schema, manifest.celld, manifest.files.len(), manifest.computer_image);
     println!("  directory: {}", dir.display());
     println!("  cell:      {}", dir.join("cell").display());
     println!("  tarball:   {} (sha256 {sum})", tarball.display());
@@ -159,7 +168,7 @@ fn install(from: &Path, to: &Path) -> Result<()> {
 
 /// The cell, staged at `to` as the e2e stages it (its release build, its
 /// configs less `build`, its shim), less what the box names itself: the
-/// computers' images (its own, `fragment_box::stack::computer_image`) and
+/// computers' images (the release's pinned one, `Manifest::computer_image`) and
 /// the SimpleX doors' class, which a box runs none of. Beside it, the npm
 /// packages its entry imports (`npm_closure`), which celld's esbuild finds
 /// above the entry.
@@ -221,43 +230,6 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The paths the computer image's build context lets in: `.dockerignore`'s
-/// `!<path>` lines (it ignores everything, then lets these in).
-fn context_paths(dockerignore: &str) -> Result<Vec<String>> {
-    let mut paths = vec![];
-    for line in dockerignore.lines().map(str::trim) {
-        if let Some(p) = line.strip_prefix('!') {
-            anyhow::ensure!(!p.is_empty() && !p.contains('*') && !p.contains("..") && !p.starts_with('/'), ".dockerignore lets in {p:?}: box pack copies whole paths alone");
-            paths.push(p.to_string());
-        }
-    }
-    anyhow::ensure!(!paths.is_empty(), ".dockerignore lets nothing in");
-    Ok(paths)
-}
-
-/// The computer image's build context at `to`: `.dockerignore` and the
-/// tracked files of each path it lets in, as the tree has them (a file
-/// git tracks but the tree has removed is left out).
-fn copy_sources(root: &Path, to: &Path) -> Result<()> {
-    let paths = context_paths(&fs::read_to_string(root.join(".dockerignore"))?)?;
-    let mut args = vec!["ls-files", "-z", "--", ".dockerignore"];
-    args.extend(paths.iter().map(String::as_str));
-    let listed = git(root, &args)?;
-    let mut copied = 0;
-    for rel in listed.split('\0').filter(|r| !r.is_empty()) {
-        let from = root.join(rel);
-        if !from.is_file() {
-            continue;
-        }
-        let target = to.join(rel);
-        fs::create_dir_all(target.parent().context("a file's directory")?)?;
-        fs::copy(&from, &target).with_context(|| format!("copy {rel}"))?;
-        copied += 1;
-    }
-    anyhow::ensure!(copied > 0, "no sources copied");
-    Ok(())
-}
-
 /// `dir`, as `<version>/…`, into a gzipped tarball at `to`: its SHA-256.
 fn write_tarball(dir: &Path, version: &str, to: &Path) -> Result<String> {
     use sha2::Digest as _;
@@ -278,18 +250,18 @@ fn write_tarball(dir: &Path, version: &str, to: &Path) -> Result<String> {
 mod tests {
     use super::*;
 
-    /// Goal: the image's sources are exactly what its build context lets
-    /// in (the repo's own `.dockerignore`), and a pattern box pack can't
-    /// copy whole is refused.
+    /// Goal: a release names its agents' image pinned by its digest, or is
+    /// not packed: a box builds nothing and trusts no moving tag.
     #[test]
-    fn the_sources_are_the_build_contexts() {
-        let ignore = fs::read_to_string(devstack::repo_root().join(".dockerignore")).unwrap();
-        let paths = context_paths(&ignore).unwrap();
-        for p in ["Cargo.toml", "Cargo.lock", "cli", "crates", "images"] {
-            assert!(paths.contains(&p.to_string()), "{p} in {paths:?}");
+    fn a_release_names_a_pinned_image() {
+        let argv = |image: &str| -> Vec<String> { ["pack", "--celld", "/x/celld", "--computer-image", image].iter().map(|s| s.to_string()).collect() };
+        let pinned = format!("ghcr.io/finitecomputer/fragment-hermes@sha256:{}", "a".repeat(64));
+        assert_eq!(args(&argv(&pinned)).unwrap().computer_image, pinned);
+        for bad in ["ghcr.io/finitecomputer/fragment-hermes:latest", "ghcr.io/finitecomputer/fragment-hermes@sha256:abc", ""] {
+            assert!(args(&argv(bad)).is_err(), "taken: {bad:?}");
         }
-        assert!(context_paths("*\n!src/*.rs\n").is_err());
-        assert!(context_paths("*\n").is_err());
+        let without: Vec<String> = ["pack", "--celld", "/x/celld"].iter().map(|s| s.to_string()).collect();
+        assert!(args(&without).err().expect("refused").to_string().contains("--computer-image"));
     }
 
     /// Goal: a release's name follows what it holds: a file changed (a

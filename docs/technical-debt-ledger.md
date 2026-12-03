@@ -1551,8 +1551,8 @@ unfinished design, not debt.
 - **Shortcut:** a box's release is made by `cargo xtask box pack` on a
   Linux machine of its architecture and of the box's glibc or older
   (Debian 13 for a Mac's box), with a celld built there from the fork's
-  default branch (xtask/src/box_pack.rs), and handed to the box's
-  operator. CI publishes none.
+  default branch (xtask/src/box_pack.rs), and the agents' image it names
+  pushed by hand, and handed to the box's operator. CI publishes none.
 - **Why:** the box needed to run master with no patch and no checkout
   first (FIN-962); publishing on a tag, with celld built at a pinned
   commit on x86_64 and arm64 runners, is its own change.
@@ -1560,5 +1560,7 @@ unfinished design, not debt.
   packed with: its manifest records the commit, the celld's version and
   each file's SHA-256, but nothing attests where it was built.
 - **Delete when:** CI packs and publishes the box's release on a tag, its
-  celld built at a pinned fork commit for each architecture, and the
-  install steps download it from there.
+  celld built at a pinned fork commit for each architecture and its
+  agents' image built natively for each, pushed to a public registry by
+  digest with its provenance attested, and the install steps download it
+  from there.

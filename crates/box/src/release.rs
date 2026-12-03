@@ -7,9 +7,10 @@
 //!   backend), each this release's;
 //! - `cell/`: the cell's release build, as `cargo xtask build` made it,
 //!   with its configs and the Sandbox SDK's JavaScript its entry imports;
-//! - `src/`: the computer image's sources, which the engine's builder builds
-//!   the image from (the paths `.dockerignore` lets in, and no others);
-//! - `release.json`: its `Manifest`.
+//! - `release.json`: its `Manifest`, which names the agents' computer image
+//!   by its registry reference, pinned by its digest: built for every
+//!   architecture before the release is packed, and pulled by the box's
+//!   engine at its first start. A box builds nothing.
 //!
 //! Releases sit side by side under a prefix (`/opt/fragment-box`), as
 //! `releases/<version>`, and `current` names the one the box runs, with
@@ -56,6 +57,10 @@ pub struct Manifest {
     pub schema: String,
     /// What `bin/celld --version` says.
     pub celld: String,
+    /// The image the agents' computers run: a registry reference pinned by
+    /// its digest (`<name>@sha256:<64 hex>`), a multi-architecture index
+    /// the engine takes its own architecture from.
+    pub computer_image: String,
     /// Every file it holds, by its path under the release, and its SHA-256.
     pub files: BTreeMap<String, String>,
 }
@@ -77,6 +82,7 @@ impl Release {
         let manifest: Manifest = serde_json::from_slice(&fs::read(&path)?).with_context(|| format!("read {}", path.display()))?;
         anyhow::ensure!(valid_version(&manifest.version), "{}: its version {:?} is no release id", path.display(), manifest.version);
         anyhow::ensure!(manifest.files.len() <= FILES_MAX, "{}: past {FILES_MAX} files", path.display());
+        anyhow::ensure!(crate::config::pinned_reference(&manifest.computer_image), "{}: its computer_image {:?} is no reference pinned by its digest", path.display(), manifest.computer_image);
         Ok(Release { dir, manifest })
     }
 
@@ -94,11 +100,6 @@ impl Release {
 
     pub fn cell(&self) -> PathBuf {
         self.dir.join("cell")
-    }
-
-    /// The computer image's build context.
-    pub fn src(&self) -> PathBuf {
-        self.dir.join("src")
     }
 
     /// Every file of its manifest, read back as it lists it, and nothing
@@ -241,7 +242,7 @@ mod tests {
         fs::write(dir.join("bin/celld"), format!("celld of {version}")).unwrap();
         let mut files = BTreeMap::new();
         walk(&dir, &dir, &mut files).unwrap();
-        let manifest = Manifest { version: version.into(), commit: "c".repeat(40), arch: "x86_64".into(), schema: schema.into(), celld: "celld 0.6.3".into(), files };
+        let manifest = Manifest { version: version.into(), commit: "c".repeat(40), arch: "x86_64".into(), schema: schema.into(), celld: "celld 0.6.3".into(), computer_image: format!("ghcr.io/finitecomputer/fragment-hermes@sha256:{}", "a".repeat(64)), files };
         fs::write(dir.join(MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
         Release::at(&dir).unwrap()
     }
@@ -311,6 +312,13 @@ mod tests {
             assert!(!valid_version(bad), "{bad:?}");
         }
         assert!(valid_version("0cfd85cc8a1b-1f2e3d4c") && valid_version("v1.2.3"));
+        // a release whose agents' image is not pinned by its digest: a box
+        // would have to build or trust a moving tag
+        let mut m = a.manifest.clone();
+        m.computer_image = "ghcr.io/finitecomputer/fragment-hermes:latest".into();
+        fs::write(a.dir.join(MANIFEST), serde_json::to_vec(&m).unwrap()).unwrap();
+        assert!(Release::at(&a.dir).unwrap_err().to_string().contains("pinned by its digest"));
+        fs::write(a.dir.join(MANIFEST), serde_json::to_vec(&a.manifest).unwrap()).unwrap();
         // a release outside releases/, or not named for its version
         let stray = release(&root.join("elsewhere"), "c3", "s1");
         fs::rename(&stray.dir, root.join("c3")).unwrap();

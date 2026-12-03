@@ -39,12 +39,10 @@ use crate::release::Release;
 pub const DOOR_CLIENT: &str = "client_fragment_box";
 /// The image new computers are pinned to, by its name in the node's config.
 pub const COMPUTER_IMAGE: &str = "hermes";
-/// How long a start may take: a first start builds the computer image in
-/// the engine's builder, 485 s on an x86 box and past 15 minutes for one
-/// step alone nested on an M5 Mac (its builder at 4 vCPUs, the most it
-/// takes). A start cut short starts that step over at the next, so the
-/// bound is a safety net, not a limit: the node says each minute it is
-/// still starting (`devstack::celld::start_within`).
+/// How long a start may take: a first start pulls the agents' image (a few
+/// GB) over the box's line, and a start cut short pulls again, so the bound
+/// is a safety net, not a limit: the node says each minute it is still
+/// starting (`devstack::celld::start_within`).
 pub const READY_WITHIN: Duration = Duration::from_secs(24 * 3600);
 /// How often a fragment's pins are checked against its store: the cell's
 /// own default, as on a Cloudflare deployment.
@@ -182,13 +180,10 @@ pub fn write_project(release: &Release, node: &Path) -> Result<()> {
 pub const RELEASE_LINK: &str = "cell";
 
 /// The computer image as the node's config names it: the config's pinned
-/// reference, or the release's own, built from its sources in the engine's
-/// builder (from the repo's root: it carries the fragment CLI).
+/// reference, or else the release's, which the engine pulls once by its
+/// digest and keeps. Never a Dockerfile: a box builds nothing.
 pub fn computer_image(release: &Release, config: &Config) -> serde_json::Value {
-    match &config.computer_image {
-        Some(reference) => json!({ "image": reference }),
-        None => json!({ "dockerfile": release.src().join("images/hermes/Dockerfile"), "build_context": release.src() }),
-    }
+    json!({ "image": config.computer_image.as_deref().unwrap_or(&release.manifest.computer_image) })
 }
 
 /// What the box binds and runs, every file it reads read: the deployment
@@ -332,13 +327,13 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     fleet.configure(None, &state.node())?;
     let _renewer = devstack::openbao::Renewer::start(bao.target(), devstack::openbao::RENEW_EVERY);
     let opts = devstack::NodeOptions { project: state.node(), listener: devstack::hold_port(config.ports.platform)?, log_dir: state.logs(), own_group: false };
-    println!("fragment-box {}: starting its node (a first start builds the computer image, which takes minutes)", release.manifest.version);
+    println!("fragment-box {}: starting its node (a first start pulls the agents' image, a few GB)", release.manifest.version);
     let (node, took) = devstack::celld::start_within(&tools, &opts, READY_WITHIN)?;
     println!("fragment-box {}: ready in {took:.1?} at {} (its front door: {})", release.manifest.version, config.platform_url, node.base);
     println!("  release:   {} ({}, schema {}, {})", release.dir.display(), release.manifest.commit, release.manifest.schema, release.manifest.celld);
     println!("  sign-in:   the identity door at {} (127.0.0.1:{}), signing people in at {}", config.door_url, config.ports.door, config.provider.issuer);
     println!("  fragments: <name>.{}", config.fragments);
-    println!("  computers: on the engine at {} ({})", config.engine.display(), if config.computer_image.is_some() { "the config's image" } else { "this release's image" });
+    println!("  computers: on the engine at {}, image {}", config.engine.display(), computer_image(release, config)["image"].as_str().unwrap_or_default());
     println!("  secrets:   OpenBao at 127.0.0.1:{} (ready in {bao_took:.1?})", config.ports.openbao);
     println!("  code:      {} (org {})", config.codestore.url, config.codestore.org);
     println!("  state:     {}", state.root.display());
@@ -401,7 +396,7 @@ mod tests {
         fs::copy(repo.join(devstack::ADMIN_CONFIG), cell.join(devstack::ADMIN_CONFIG)).unwrap();
         fs::write(cell.join("entry.mjs"), "").unwrap();
         fs::write(cell.join("build/admin/index.js"), "").unwrap();
-        let manifest = Manifest { version: "r1".into(), commit: "c".repeat(40), arch: "x86_64".into(), schema: "s".into(), celld: "celld".into(), files: Default::default() };
+        let manifest = Manifest { version: "r1".into(), commit: "c".repeat(40), arch: "x86_64".into(), schema: "s".into(), celld: "celld".into(), computer_image: format!("ghcr.io/finitecomputer/fragment-hermes@sha256:{}", "b".repeat(64)), files: Default::default() };
         fs::write(dir.join(MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
         Release::at(&dir).unwrap()
     }
@@ -464,7 +459,7 @@ mod tests {
         assert_eq!(local["containers"].as_array().unwrap().len(), 1, "the computers' class alone (no SimpleX doors)");
         let images = local["containers"][0]["images"].as_object().unwrap();
         assert_eq!(images.keys().collect::<Vec<_>>(), ["hermes"]);
-        assert_eq!(images["hermes"]["build_context"], json!(release.src().display().to_string()));
+        assert_eq!(images["hermes"], json!({ "image": release.manifest.computer_image }), "the release's pinned image, never a build");
         assert!(local.get("build").is_none());
         // its secrets, made once, kept
         let secrets: Vec<String> = ["host-secret", "operator-key", "door-secret", "door-client-secret"].iter().map(|n| fs::read_to_string(state.secrets().join(n)).unwrap()).collect();

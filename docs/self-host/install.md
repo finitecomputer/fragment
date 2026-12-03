@@ -218,7 +218,9 @@ Finite gives you each Fragment release as a file,
 `fragment-box-<version>-linux-aarch64.tar.gz`, and its checksum, the same
 name ending `.sha256`. A release holds everything Fragment runs: Fragment
 itself, celld, OpenBao (which keeps Fragment's own secrets) and the
-sources of the agents' system image. It holds none of your data.
+name of the agents' system image, which Finite builds for your box's
+architecture and the box downloads at its first start. It holds none of
+your data.
 
 In the box, copy both files into `~/fragment-box/`, then check and unpack
 the release under `/opt/fragment-box/releases/`, and make it current:
@@ -616,11 +618,11 @@ sudo systemctl daemon-reload && sudo systemctl enable --now fragment-box
 journalctl -fu fragment-box      # follow the first start
 ```
 
-The first start builds the agents' system image from the release. On a
-Mac that can take an hour or more, and later starts take about a minute.
-Don't restart Fragment while it builds: a restart starts the build's
-current step over. Its log says `still starting after N min` each minute
-while it builds, and `ready` when Fragment answers.
+The first start downloads the agents' system image the release names (a
+few GB), once. Nothing is built on the box. Later starts, and the first
+start of a release with the same image, take about a minute. The log says
+`still starting after N min` each minute while it downloads, and `ready`
+when Fragment answers.
 
 **On the Mac,** a LaunchAgent starts the VM when `fragment` logs in, and
 starts it again if it stops. Write

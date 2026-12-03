@@ -128,8 +128,8 @@ pub struct Config {
     pub model_keys: Vec<ModelKey>,
     /// Slots left on Workers AI, which no box has: each call to one fails.
     pub workers_ai_slots: Vec<String>,
-    /// A registry reference new computers run, pinned by its digest; `None`
-    /// is the release's own image, built in the engine's builder.
+    /// A registry reference new computers run, pinned by its digest, in
+    /// place of the release's own (`Manifest::computer_image`).
     pub computer_image: Option<String>,
     pub codestore: Store,
     pub ports: Ports,
@@ -257,7 +257,7 @@ impl Config {
         }
         let workers_ai_slots = workers_ai_slots(&models);
         if let Some(image) = &raw.computer_image {
-            anyhow::ensure!(pinned_reference(image), "computer_image: a registry reference pinned by its digest (`<name>@sha256:<64 hex>`), not {image:?}");
+            anyhow::ensure!(pinned_reference(image), "computer_image: a registry reference pinned by its digest (`<name>@sha256:<64 hex>`), or an image the engine holds (`celld-image:<64 hex>`), not {image:?}");
         }
         let s = raw.codestore;
         origin("codestore.url", &s.url).map(drop).or_else(|_| local_origin(&s.url)).context("codestore.url")?;
@@ -300,9 +300,16 @@ fn local_origin(raw: &str) -> Result<()> {
     Ok(())
 }
 
-/// `<name>@sha256:<64 lower hex>`.
-fn pinned_reference(image: &str) -> bool {
-    image.rsplit_once("@sha256:").is_some_and(|(name, digest)| !name.is_empty() && !name.contains(char::is_whitespace) && digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+/// An image pinned to its content: a registry reference pinned by its
+/// digest (`<name>@sha256:<64 lower hex>`), which the engine pulls; or one
+/// the engine already holds by celld's content key
+/// (`celld-image:<64 lower hex>`), loaded from an image archive.
+pub fn pinned_reference(image: &str) -> bool {
+    let hex64 = |d: &str| d.len() == 64 && d.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if let Some(key) = image.strip_prefix("celld-image:") {
+        return hex64(key);
+    }
+    image.rsplit_once("@sha256:").is_some_and(|(name, digest)| !name.is_empty() && !name.contains(char::is_whitespace) && hex64(digest))
 }
 
 /// The slots a rendered `models` leaves on Workers AI (its `slots`, and
@@ -408,6 +415,9 @@ pub(crate) mod tests {
         assert_eq!(Config::parse(&local).unwrap().platform_url, "http://chat.localhost:9790");
         let pinned = ok.replace("\"engine\"", &format!("\"computer_image\": \"ghcr.io/x/hermes@sha256:{}\", \"engine\"", "a".repeat(64)));
         assert!(Config::parse(&pinned).unwrap().computer_image.is_some());
+        let held = ok.replace("\"engine\"", &format!("\"computer_image\": \"celld-image:{}\", \"engine\"", "b".repeat(64)));
+        assert!(Config::parse(&held).unwrap().computer_image.is_some());
+        refused(ok.replace("\"engine\"", "\"computer_image\": \"celld-image:abc\", \"engine\""), "computer_image");
     }
 
     /// Goal: a secret file others may read is refused; one of the owner's
