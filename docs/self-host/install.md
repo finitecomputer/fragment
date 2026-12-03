@@ -827,7 +827,7 @@ Everything in this step runs in the box, as root: `sudo -i`.
    FRAGMENT_BOX_CHECKOUT=/home/fragment.guest/src/fragment
    FRAGMENT_BOX_SANDCASTLE=<the folder Step 4 built sandcastle in>
    FRAGMENT_BOX_CELLD=/home/fragment.guest/fragment-box/bin/celld
-   FRAGMENT_BOX_MACROFICHE=/home/fragment.guest/src/macrofiche
+   FRAGMENT_BOX_MACROFICHE=/home/fragment.guest/fragment-box/bin/macrofiche
    FRAGMENT_BOX_PORT=8790
    FRAGMENT_BOX_STORE_PORT=8792
    ```
@@ -901,7 +901,8 @@ Everything in this step runs in the box, as root: `sudo -i`.
        # Fragment's databases are whole only while it is stopped, and
        # macrofiche's repositories while it is
        for port in "$FRAGMENT_BOX_PORT" "$FRAGMENT_BOX_STORE_PORT"; do
-           if [ -n "$(ss -Hltn "sport = :$port")" ]; then
+           listening=$(ss -Hltn "sport = :$port")
+           if [ -n "$listening" ]; then
                echo "Fragment or macrofiche is running (port $port is open): stop both first" >&2
                exit 1
            fi
@@ -918,7 +919,7 @@ Everything in this step runs in the box, as root: `sudo -i`.
        commit() { git -c safe.directory="$1" -C "$1" rev-parse HEAD; }
        fragment=$(commit "$FRAGMENT_BOX_CHECKOUT")
        sandcastle=$(commit "$FRAGMENT_BOX_SANDCASTLE")
-       macrofiche=$(commit "$FRAGMENT_BOX_MACROFICHE")
+       macrofiche=$(readlink -f "$FRAGMENT_BOX_MACROFICHE")
        celld=$(readlink -f "$FRAGMENT_BOX_CELLD")
        celld_version=$("$celld" --version)
        printf 'fragment %s\nsandcastle %s\nmacrofiche %s\ncelld %s %s\n' "$fragment" "$sandcastle" "$macrofiche" "$celld" "$celld_version" > "$conf/versions"
