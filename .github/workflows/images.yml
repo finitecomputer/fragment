@@ -5,16 +5,26 @@
 #   images/, what it compiles in from outside it, or this workflow
 #   (`changes`, below).
 # - `docker (real Hermes)`: the Docker lane (images/bridge/tests/docker.rs),
-#   both images built for linux/amd64 and run in Docker against the fake
-#   API and a scripted model, real Hermes included (`cargo test -p
-#   fragment-bridge --test docker -- --ignored`): two jobs side by side,
-#   the stub image's and the Hermes image's, and the check that needs both. It runs only when a change touches what it
+#   both images built and run in Docker against the fake API and a
+#   scripted model, real Hermes included (`cargo test -p fragment-bridge
+#   --test docker -- --ignored`), for linux/amd64 (Cloudflare's, and an
+#   x86_64 box's) and linux/arm64 (a self-hosted box on Apple silicon:
+#   a Lima VM), each natively on its own architecture's runner: the stub
+#   image's job and the Hermes image's, each for both, and the check that
+#   needs them all. It runs only when a change touches what it
 #   builds or runs (`changes` below: images/hermes, images/bridge,
 #   images/stub, the images' manifest and lock, the Hermes image's CLI
 #   stage's inputs, or this workflow), on master's pushes, on every run by
 #   hand, and whenever `changes` itself did not succeed. Never on a pull
 #   request's runs: master's push is the gate, as for ci.yml's e2e (Paul,
 #   2026-11-08); a run by hand runs it on a branch's head.
+# - `publish (Hermes)`: the Hermes image the lane passed, both
+#   architectures, each scanned for secrets in its leg before it leaves
+#   (.github/secret-scan), pushed to ghcr.io/<owner>/fragment-hermes under
+#   one multi-arch index, for self-hosted boxes (their release pins the
+#   index by digest). On master's pushes the lane ran on, and on a run by
+#   hand that asks (`publish`). Cloudflare's images are xtask's (`cargo
+#   xtask image`).
 #
 # The workflow runs on every pull request and master push, with no path
 # filter of its own: each job decides (`changes`), one its inputs did not
@@ -30,6 +40,12 @@ on:
     branches: [master]
   pull_request:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "After the Docker lane passes: publish the Hermes image (yes), or prove the secret scan stops an image with a planted fake secret, pushing nothing (planted)"
+        type: choice
+        options: ["no", "yes", "planted"]
+        default: "no"
 
 # as ci.yml's: a pull request's newer run cancels its older one; a master
 # push's waits for the one under way (and replaces one already waiting),
@@ -129,6 +145,9 @@ jobs:
               - images/Cargo.lock
               - images/simplex-door/Cargo.toml
               - .github/workflows/images.yml
+              # the secret scan (scan.sh) and its list: a change to either
+              # scans and publishes again
+              - .github/secret-scan/**
               # the measure the Docker lane holds the Hermes image to its
               # disk budget with (cargo xtask image disk; Codex on #1422)
               - xtask/src/image/disk.rs
@@ -190,13 +209,22 @@ jobs:
   # merge queue's longest job (25 to 26.5 minutes, 2026-11-02). `docker
   # (real Hermes)`, the required check, is the job that needs both.
   docker-stub:
-    name: docker lane (stub)
+    name: docker lane (stub, ${{ matrix.arch }})
     needs: changes
     # as `docker-hermes`'s, which says why
     if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name == 'workflow_dispatch' || needs.changes.result != 'success' || needs.changes.outputs.docker == 'true') }}
-    # the Docker `docker-hermes` runs on, which says why
-    runs-on: ubuntu-24.04
+    # the runners `docker-hermes` runs on, which says why
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
+    env:
+      # the tests' own `docker build` and `docker run` (support::platform)
+      FRAGMENT_DOCKER_PLATFORM: linux/${{ matrix.arch }}
     defaults:
       run:
         working-directory: images
@@ -215,7 +243,7 @@ jobs:
         run: nproc; free -g; df -h /; docker version --format '{{.Server.Version}}'
       - name: build the stub image
         working-directory: .
-        run: docker build --platform linux/amd64 -f images/stub/Dockerfile -t fragment-stub:test .
+        run: docker build --platform linux/${{ matrix.arch }} -f images/stub/Dockerfile -t fragment-stub:test .
       - name: the Docker lane, the stub image's
         run: cargo test -p fragment-bridge --test docker --locked -- --ignored --exact the_stub_image --show-output
         env:
@@ -224,12 +252,12 @@ jobs:
       - if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: docker-lane-stub-logs
+          name: docker-lane-stub-${{ matrix.arch }}-logs
           path: images/target/tmp/**/*.log
           retention-days: 7
 
   docker-hermes:
-    name: docker lane (Hermes)
+    name: docker lane (Hermes, ${{ matrix.arch }})
     needs: changes
     # fails closed: a `changes` that did not succeed (it failed, or ran out
     # its time, as in run 41100441445) runs the lane rather than skip it;
@@ -241,8 +269,26 @@ jobs:
     # even the Containers-shaped run (no /.dockerenv) for a container, and
     # `an_agents_home_is_the_same_on_either_runtime` proves nothing (it says
     # so). Containers on Cloudflare show no such mount.
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    # Each architecture on its own runner, natively (no emulation): arm64
+    # is a self-hosted box's on Apple silicon, built on GitHub's arm64
+    # runner, the same image family (ubuntu-24.04, Docker 28).
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          # but `simplex_on_the_hermes_image`: its SimpleX lab (the people
+          # the agent talks with, tests/simplex/*.Dockerfile) is x86_64
+          # test fixtures, not the image under test
+          - { arch: arm64, runner: ubuntu-24.04-arm, skip: --skip simplex_on_the_hermes_image }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
+    # the checkout, and nothing else: the secret scan runs here (below)
+    permissions:
+      contents: read
+    env:
+      # the tests' own `docker build` and `docker run` (support::platform)
+      FRAGMENT_DOCKER_PLATFORM: linux/${{ matrix.arch }}
     defaults:
       run:
         working-directory: images
@@ -265,16 +311,83 @@ jobs:
       # carries the fragment CLI, of the root workspace)
       - name: build the Hermes image
         working-directory: .
-        run: docker build --platform linux/amd64 -f images/hermes/Dockerfile -t fragment-hermes:test .
+        run: docker build --platform linux/${{ matrix.arch }} -f images/hermes/Dockerfile -t fragment-hermes:test .
       # the tests build only the SimpleX lab's image, from its own
       # Dockerfile: the build's cache goes before them
       - name: disk, built
         run: docker system df; docker builder prune -af > /dev/null; df -h /
       - name: the Docker lane, the Hermes image's
-        run: cargo test -p fragment-bridge --test docker --locked -- --ignored --skip the_stub_image --show-output
+        run: cargo test -p fragment-bridge --test docker --locked -- --ignored --skip the_stub_image ${{ matrix.skip }} --show-output
         env:
           FRAGMENT_DOCKER_SKIP_BUILD: "1"
           RUST_BACKTRACE: "1"
+      # The secret scan (.github/secret-scan/scan.sh says how), on a run
+      # that publishes, of the image the lane passed: the tests ran
+      # containers from it and changed nothing in it. Here, before the image
+      # leaves the job, so an image it rejects is never uploaded (a public
+      # repository's artifacts are anyone's to download: Codex on #1675).
+      # This job's token reads the repository and nothing else, so the
+      # scanner (a third party's binary, pinned and its checksum checked)
+      # never runs beside a token that pushes. A run by hand with `publish:
+      # planted` adds an image carrying fakes (random values in a detector's
+      # format, made here and never printed): a GitHub token in a new file
+      # and in its env, and a "box" key in a file the list names for another
+      # value. The scan must fail on each, so nothing is uploaded or pushed.
+      - if: ${{ github.event_name == 'push' || inputs.publish == 'yes' || inputs.publish == 'planted' }}
+        name: the secret scan
+        working-directory: ${{ runner.temp }}
+        env:
+          TRUFFLEHOG: 3.99.9
+          # its release's trufflehog_3.99.9_checksums.txt
+          TRUFFLEHOG_AMD64: 12050095c8063bf4d34f9f6cbce6ba9fa8d0deea9d503d0570364feba093658e
+          TRUFFLEHOG_ARM64: 778b1913196dc9b9234e8fd366f64387efeb08c01930a1d2110dcb2ffd07e68b
+          ARCH: ${{ matrix.arch }}
+          PLANTED: ${{ inputs.publish == 'planted' }}
+          SCAN: ${{ github.workspace }}/.github/secret-scan
+        run: |
+          case $ARCH in amd64) sum=$TRUFFLEHOG_AMD64 ;; arm64) sum=$TRUFFLEHOG_ARM64 ;; esac
+          curl -fsSLo trufflehog.tar.gz "https://github.com/trufflesecurity/trufflehog/releases/download/v$TRUFFLEHOG/trufflehog_${TRUFFLEHOG}_linux_$ARCH.tar.gz"
+          echo "$sum  trufflehog.tar.gz" | sha256sum -c --strict -
+          mkdir scanner scan && tar -xzf trufflehog.tar.gz -C scanner trufflehog
+          scanner/trufflehog --version
+          docker save fragment-hermes:test -o "scan/hermes-$ARCH.tar"
+          if [ "$PLANTED" = true ]; then
+            # digits 1-9, so trufflehog's false-positive word lists (whose
+            # only all-digit terms are 2048 and 00000) cannot drop a fake;
+            # the listed file is the list's first plain one for "box"
+            listed=$(sed -nE '/^Box [0-9a-f]{64} \/[^*<]+$/{s/^Box [0-9a-f]{64} //p;q}' "$SCAN/hermes.txt")
+            [ -n "$listed" ] || { echo "::error::the list names no plain file for the box detector"; exit 1; }
+            digits() { python3 -c 'import secrets, sys; print("".join(secrets.choice("123456789") for _ in range(int(sys.argv[1]))))' "$1"; }
+            token="ghp_$(digits 36)"
+            box=$(digits 32)
+            echo "::add-mask::$token"
+            echo "::add-mask::$box"
+            mkdir -p planted/root/planted "planted/root$(dirname "$listed")"
+            printf '%s\n' "$token" > planted/root/planted/token
+            printf 'box_api_key = %s\n' "$box" > "planted/root$listed"
+            printf 'FROM scratch\nCOPY root/ /\nENV PLANTED_TOKEN=%s\n' "$token" > planted/Dockerfile
+            docker build -q -t planted:test planted > /dev/null
+            docker save planted:test -o scan/planted.tar
+            docker image rm planted:test > /dev/null
+            rm -r planted
+            echo "planted: a GitHub token in /planted/token and in the env; a box key in $listed, a file the list names"
+          fi
+          bash "$SCAN/scan.sh" scanner/trufflehog "$SCAN/hermes.txt" scan/*.tar
+      # the very tar the scan passed, for `publish-hermes`
+      - if: ${{ github.event_name == 'push' || inputs.publish == 'yes' }}
+        name: the image the scan passed
+        working-directory: ${{ runner.temp }}
+        run: |
+          zstd -T0 -3 -q --rm scan/hermes-${{ matrix.arch }}.tar -o hermes-${{ matrix.arch }}.tar.zst
+          sha256sum hermes-${{ matrix.arch }}.tar.zst
+      - if: ${{ github.event_name == 'push' || inputs.publish == 'yes' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: hermes-image-${{ matrix.arch }}
+          path: ${{ runner.temp }}/hermes-${{ matrix.arch }}.tar.zst
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
       - if: always()
         name: disk, after
         run: |
@@ -284,7 +397,7 @@ jobs:
       - if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: docker-lane-hermes-logs
+          name: docker-lane-hermes-${{ matrix.arch }}-logs
           path: images/target/tmp/**/*.log
           retention-days: 7
 
@@ -295,17 +408,124 @@ jobs:
   # cancelled with a half still running would read green (Codex review of
   # #981). Its check runs whatever came before it, and a half cancelled,
   # skipped or failed is red.
+  #
+  # Each leg by its own conclusion, through the API, not `needs`: a matrix
+  # job's result there is its legs' together, and a leg cancelled before a
+  # runner took it leaves that `success` (Codex review of #1672, shown on a
+  # hosted run). The newest attempt of each leg counts, so a re-run of the
+  # failed jobs, which keeps the passed ones from before, reads whole. A
+  # leg missing is red; a leg added to a matrix above is added here.
   docker:
     name: docker (real Hermes)
     needs: [changes, docker-stub, docker-hermes]
     if: ${{ always() && github.event_name != 'pull_request' && (github.event_name == 'workflow_dispatch' || needs.changes.result != 'success' || needs.changes.outputs.docker == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      actions: read # this run's jobs, through the API
     steps:
       - if: always()
         env:
+          GH_TOKEN: ${{ github.token }}
           STUB: ${{ needs.docker-stub.result }}
           HERMES: ${{ needs.docker-hermes.result }}
         run: |
-          echo "the stub image's half: $STUB; the Hermes image's: $HERMES"
-          test "$STUB" = success && test "$HERMES" = success
+          set -euo pipefail
+          echo "the stub image's jobs (amd64 and arm64): $STUB; the Hermes image's: $HERMES"
+          jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" \
+            --jq '.jobs[] | [.name, .run_attempt, (.conclusion // "none")] | @tsv')
+          red=0
+          for leg in "docker lane (stub, amd64)" "docker lane (stub, arm64)" "docker lane (Hermes, amd64)" "docker lane (Hermes, arm64)"; do
+            got=$(awk -F'\t' -v leg="$leg" '$1 == leg && $2 + 0 >= attempt { attempt = $2 + 0; got = $3 } END { print got }' <<< "$jobs")
+            echo "$leg: ${got:-missing}"
+            [ "$got" = success ] || red=1
+          done
+          test "$red" = 0 && test "$STUB" = success && test "$HERMES" = success
+
+  # The push, of the images the lane's Hermes legs passed and scanned
+  # (each uploads its image only after its scan, the very tar it read):
+  # each architecture's image to ghcr.io by skopeo, tagged by its commit
+  # and architecture, then the multi-arch index over their digests, tagged
+  # by its commit. Its token's one grant is packages: write, and it runs
+  # nothing of the repository's and no scanner: skopeo and Docker, the
+  # runner's own. `computer-image.json`, its artifact and summary, names
+  # the index by digest (what a self-hosted box's release pins: `cargo
+  # xtask box pack --computer-image`) and each architecture's manifest and
+  # config digest (its image id: what a box's engine lists as a release
+  # image it builds on its host). Never on a planted run.
+  publish-hermes:
+    name: publish (Hermes)
+    needs: docker
+    if: ${{ !cancelled() && needs.docker.result == 'success' && ((github.event_name == 'push' && github.ref == 'refs/heads/master') || inputs.publish == 'yes') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      packages: write # ghcr.io/<owner>/fragment-hermes, and nothing else
+    env:
+      REPO: ghcr.io/${{ github.repository_owner }}/fragment-hermes
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: hermes-image-*
+          path: ${{ runner.temp }}/images
+          merge-multiple: true
+      - name: the images the scan passed
+        working-directory: ${{ runner.temp }}/images
+        run: |
+          sha256sum hermes-amd64.tar.zst hermes-arm64.tar.zst
+          for arch in amd64 arm64; do zstd -d -q --rm hermes-$arch.tar.zst; done
+      - name: push
+        working-directory: ${{ runner.temp }}/images
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          skopeo --version
+          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN" > /dev/null
+          auth="$HOME/.docker/config.json"
+          declare -A manifest config
+          for arch in amd64 arm64; do
+            tar=hermes-$arch.tar
+            cfg=$(tar -xOf "$tar" manifest.json | jq -er 'if length == 1 then .[0].Config else error("not one image") end')
+            platform=$(tar -xOf "$tar" "$cfg" | jq -er '.os + "/" + .architecture')
+            [ "$platform" = "linux/$arch" ] || { echo "::error::$tar is $platform"; exit 1; }
+            config[$arch]="sha256:$(tar -xOf "$tar" "$cfg" | sha256sum | cut -d' ' -f1)"
+            # as the docker-archive has it (Docker's schema 2): converted to
+            # OCI, its config's bytes change, and the image id with them
+            skopeo copy --authfile "$auth" --quiet --digestfile "$arch.digest" "docker-archive:$tar" "docker://$REPO:$GITHUB_SHA-$arch"
+            manifest[$arch]=$(cat "$arch.digest")
+            [[ ${manifest[$arch]} =~ ^sha256:[0-9a-f]{64}$ ]]
+            # the registry's copy names the config scanned: the same image id
+            pushed=$(skopeo inspect --authfile "$auth" --raw "docker://$REPO@${manifest[$arch]}" | jq -er .config.digest)
+            [ "$pushed" = "${config[$arch]}" ] || { echo "::error::$arch pushed config $pushed, not ${config[$arch]}"; exit 1; }
+            echo "$arch: $REPO@${manifest[$arch]}, config ${config[$arch]}"
+          done
+          # a Docker manifest list, over Docker manifests, so no annotations
+          # (buildx refuses them there: run 47075164920); computer-image.json
+          # names the commit
+          docker buildx imagetools create --tag "$REPO:$GITHUB_SHA" "$REPO@${manifest[amd64]}" "$REPO@${manifest[arm64]}"
+          skopeo inspect --authfile "$auth" --raw "docker://$REPO:$GITHUB_SHA" > index.json
+          index="sha256:$(sha256sum < index.json | cut -d' ' -f1)"
+          # the registry serves those bytes by that digest, and they list
+          # the two manifests just pushed, each under its own platform
+          skopeo inspect --authfile "$auth" --raw "docker://$REPO@$index" | cmp - index.json
+          jq -e --arg amd64 "${manifest[amd64]}" --arg arm64 "${manifest[arm64]}" \
+            '[.manifests[] | [.platform.os + "/" + .platform.architecture, .digest]] | sort == [["linux/amd64", $amd64], ["linux/arm64", $arm64]]' index.json > /dev/null \
+            || { echo "::error::the index lists $(jq -c '[.manifests[] | [.platform, .digest]]' index.json)"; exit 1; }
+          jq -n --arg image "$REPO@$index" --arg commit "$GITHUB_SHA" \
+            --arg run "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            --arg amd64_manifest "${manifest[amd64]}" --arg amd64_config "${config[amd64]}" \
+            --arg arm64_manifest "${manifest[arm64]}" --arg arm64_config "${config[arm64]}" \
+            '{image: $image, commit: $commit, run: $run, platforms: {
+              "linux/amd64": {manifest: $amd64_manifest, config: $amd64_config},
+              "linux/arm64": {manifest: $arm64_manifest, config: $arm64_config}}}' > "$RUNNER_TEMP/computer-image.json"
+          cat "$RUNNER_TEMP/computer-image.json"
+          { echo '### computer-image.json'; echo; echo '```json'; cat "$RUNNER_TEMP/computer-image.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: computer-image
+          path: ${{ runner.temp }}/computer-image.json
+          retention-days: 90
+          if-no-files-found: error
+      - if: always()
+        name: log out
+        run: docker logout ghcr.io
