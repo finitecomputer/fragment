@@ -1622,20 +1622,26 @@ pub fn move_big(s: &mut Suite, api: &Api) -> Result<()> {
     let deep_notes: Vec<Option<std::path::PathBuf>> = deeps.iter().map(|p| note_for(p)).collect();
     // each file a note keeps, by its path in the stage: where its record
     // says its bytes are, under the record's `at` by its path (or the name
-    // it is kept by, FIN-863), in parts when past one. Every caller's part
-    // is the platform's `storePartBytes` (FIN-758), the person's upload
-    // bound here (16 MB), so the agent keeps the weights in parts
-    let mut by_note: std::collections::BTreeMap<String, Vec<String>> = std::collections::BTreeMap::new();
+    // it is kept by, FIN-863), in parts when past one, each part's length.
+    // Every caller's part is the platform's `storePartBytes` (FIN-758): the
+    // person's upload bound here, under a zone's, so the agent keeps the
+    // weights in parts. A note naming another fragment or part is off.
+    let mut by_note: std::collections::BTreeMap<String, Vec<(String, u64)>> = std::collections::BTreeMap::new();
+    let mut off_notes = vec![];
     for note in notes_under(&notes) {
         let (Some(r), Some(dir)) = (record(&note), note.parent().and_then(|d| d.strip_prefix(&notes).ok()).and_then(|d| d.to_str())) else { continue };
-        let (at, part) = (r["at"].as_str().unwrap_or_default(), r["partBytes"].as_u64().unwrap_or(0).max(1));
+        let (at, part) = (r["at"].as_str().unwrap_or_default(), r["partBytes"].as_u64().unwrap_or(0));
+        if r["fragment"] != storage.as_str() || part != crate::UPLOAD_MAX_BYTES {
+            off_notes.push(json!({ "note": note.display().to_string(), "fragment": r["fragment"], "partBytes": r["partBytes"] }));
+            continue;
+        }
         for f in r["files"].as_array().into_iter().flatten() {
             let (Some(rel), Some(size)) = (f["path"].as_str(), f["size"].as_u64()) else { continue };
             let kept = f["stored"].as_str().unwrap_or(rel);
             let n = size.div_ceil(part).max(1);
             let parts = match n {
-                1 => vec![format!("{at}/{kept}")],
-                _ => (1..=n).map(|i| format!("{at}/{kept}.part-{i:04}-of-{n:04}")).collect(),
+                1 => vec![(format!("{at}/{kept}"), size)],
+                _ => (1..=n).map(|i| (format!("{at}/{kept}.part-{i:04}-of-{n:04}"), (size - (i - 1) * part).min(part))).collect(),
             };
             by_note.insert(if dir.is_empty() { rel.to_string() } else { format!("{dir}/{rel}") }, parts);
         }
@@ -1649,24 +1655,27 @@ pub fn move_big(s: &mut Suite, api: &Api) -> Result<()> {
             Some(rel) => Some(read(&name, &format!("files/{rel}"))?),
             None => None,
         };
-        // its parts read in order and joined; no note's, not kept
-        let (mut storage_status, mut in_storage) = (404, None);
-        if let Some(parts) = by_note.get(path.as_str()) {
-            let mut bytes = Vec::new();
-            storage_status = 200;
-            for part in parts {
-                let r = read(&storage, part)?;
-                if r.status != 200 {
-                    storage_status = r.status;
-                    break;
+        // its parts read in order, each its length, and joined; one no
+        // note names is not kept (its own place in storage looked at too)
+        let (storage_status, in_storage) = match by_note.get(path.as_str()) {
+            Some(parts) => {
+                let mut bytes = Vec::new();
+                let mut status = 200;
+                for (part, len) in parts {
+                    let r = read(&storage, part)?;
+                    if r.status != 200 || r.bytes.len() as u64 != *len {
+                        status = if r.status == 200 { 0 } else { r.status };
+                        break;
+                    }
+                    bytes.extend(r.bytes);
                 }
-                bytes.extend(r.bytes);
+                if parts.len() > 1 {
+                    parted.push(path.as_str());
+                }
+                (status, (status == 200).then_some(bytes))
             }
-            in_storage = (storage_status == 200).then_some(bytes);
-            if parts.len() > 1 {
-                parted.push(path.as_str());
-            }
-        }
+            None => (read(&storage, &format!("home/{path}"))?.status, None),
+        };
         let files_status = in_files.as_ref().map_or(404, |r| r.status);
         match (in_files.is_some_and(|r| r.status == 200 && r.bytes == *want), in_storage.as_ref() == Some(want)) {
             (true, false) => here += 1,
@@ -1678,8 +1687,15 @@ pub fn move_big(s: &mut Suite, api: &Api) -> Result<()> {
     let manifest = opened.body["manifest"]["files"].as_u64().unwrap_or(0);
     s.ok(
         "nothing is left behind: every file of the stage, counted against its manifest and hashed, is in the files or kept whole in storage where its note says (the weights, past one part, in parts), but a key file, never read",
-        wrong.is_empty() && here + there + unread == manifest as usize && unread == 1 && there >= 10 && stored["files"].as_u64() == Some(there as u64) && all["unread"] == 1 && parted.contains(&"workspace/models/llama.gguf"),
-        json!({ "here": here, "there": there, "unread": unread, "manifest": manifest, "wrong": wrong, "parted": parted, "stored": stored }),
+        wrong.is_empty()
+            && off_notes.is_empty()
+            && here + there + unread == manifest as usize
+            && unread == 1
+            && there >= 10
+            && stored["files"].as_u64() == Some(there as u64)
+            && all["unread"] == 1
+            && parted.contains(&"workspace/models/llama.gguf"),
+        json!({ "here": here, "there": there, "unread": unread, "manifest": manifest, "wrong": wrong, "off_notes": off_notes, "parted": parted, "stored": stored }),
     );
     // the work kept is one note (within a note's bounds), larger than the room
     let weights = note_of("workspace");
