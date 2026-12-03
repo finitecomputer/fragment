@@ -377,10 +377,10 @@ engine changed with it.
    and make the release current:
 
    ```sh
-   cd ~/fragment-box && sha256sum -c fragment-box-<version>-linux-aarch64.tar.gz.sha256
-   sudo tar --keep-old-files -xzf fragment-box-<version>-linux-aarch64.tar.gz -C /opt/fragment-box/releases
-   /opt/fragment-box/releases/<version>/bin/fragment-box check --config /etc/fragment-box/box.jsonc
-   sudo /opt/fragment-box/releases/<version>/bin/fragment-box activate
+   cd ~/fragment-box && sha256sum -c fragment-box-<version>-linux-aarch64.tar.gz.sha256 \
+     && sudo tar --keep-old-files -xzf fragment-box-<version>-linux-aarch64.tar.gz -C /opt/fragment-box/releases \
+     && /opt/fragment-box/releases/<version>/bin/fragment-box check --config /etc/fragment-box/box.jsonc \
+     && sudo /opt/fragment-box/releases/<version>/bin/fragment-box activate
    ```
 
    `activate` says whether you can roll back to the release before. When

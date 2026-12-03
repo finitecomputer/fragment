@@ -257,15 +257,17 @@ In the box, copy both files into `~/fragment-box/`, then check and unpack
 the release under `/opt/fragment-box/releases/`, and make it current:
 
 ```sh
-cd ~/fragment-box && sha256sum -c fragment-box-<version>-linux-aarch64.tar.gz.sha256
-sudo install -d -m 0755 /opt/fragment-box/releases
-sudo tar --keep-old-files -xzf fragment-box-<version>-linux-aarch64.tar.gz -C /opt/fragment-box/releases
-sudo /opt/fragment-box/releases/<version>/bin/fragment-box activate
+cd ~/fragment-box && sha256sum -c fragment-box-<version>-linux-aarch64.tar.gz.sha256 \
+  && sudo install -d -m 0755 /opt/fragment-box/releases \
+  && sudo tar --keep-old-files -xzf fragment-box-<version>-linux-aarch64.tar.gz -C /opt/fragment-box/releases \
+  && sudo /opt/fragment-box/releases/<version>/bin/fragment-box activate
 ```
 
-`--keep-old-files` makes `tar` stop rather than write over a release
-already there. `activate` checks every file of the release against the
-list it shipped with, then points `/opt/fragment-box/current` at it.
+Each line runs only if the one before it worked, so a release whose
+checksum fails is never unpacked. `--keep-old-files` makes `tar` stop
+rather than write over a release already there. `activate` checks every
+file of the release against the list it shipped with, then points
+`/opt/fragment-box/current` at it.
 
 Then make the two folders Fragment keeps its own files in:
 
@@ -275,6 +277,11 @@ sudo install -d -m 0700 -o "$(id -un)" -g "$(id -gn)" /var/lib/fragment-box
 ```
 
 - `/etc/fragment-box/box.jsonc` holds the box's settings (Step 11).
+- `/var/lib/fragment-box/` holds all of Fragment's data: every person's
+  data, apps' data and computers' saves, and the secrets Fragment makes
+  for itself, among them the host secret, which seals every person's
+  Vault. Nothing replaces or deletes it: a new release, or the one before,
+  runs on the same data.
 
 **The code store.** Fragment keeps the source of every app in a code
 store, which runs beside Fragment rather than inside it. Have one ready
@@ -283,11 +290,6 @@ organization's signing key (a P-256 key in PEM) in
 `~/fragment-box/secrets/codestore-key.pem` (mode 0600). Fragment refuses
 to start without one, and `fragment-box check` (Step 11) says whether it
 answers.
-- `/var/lib/fragment-box/` holds all of Fragment's data: every person's
-  data, apps' data and computers' saves, and the secrets Fragment makes
-  for itself, among them the host secret, which seals every person's
-  Vault. Nothing replaces or deletes it: a new release, or the one before,
-  runs on the same data.
 
 **Check:** `/opt/fragment-box/current/bin/fragment-box version` prints
 the release's version, and the celld it carries.
