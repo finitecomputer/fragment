@@ -18,9 +18,11 @@
 # printed or kept. A match passes only if that triple is on the list. A
 # scan passes only if the scanner exited as it does (0, or 183: it
 # matched), logged no error (it logs a layer or a file it could not read,
-# and goes on: Codex on #1675), read something, and matched only listed
-# triples; the printable text's scan, run to log each file it skips, must
-# skip none. Each unlisted triple is printed as the list's line.
+# and a chunk it could not read, and goes on: Codex on #1675; each scan
+# logs to level 4, and an entry at the error level or naming an error
+# counts), read something, and matched only listed triples; the printable
+# text's scan must skip no file. Each unlisted triple is printed as the
+# list's line.
 set -uo pipefail
 # the scanner, by its full path: each scan runs it from its own directory
 th=$(realpath "$1") list=$2
@@ -46,7 +48,7 @@ scan() {
   local image=$1 what=$2 strip=$3 dir=$4
   shift 4
   local out="$work/$image.$what"
-  (cd "$dir" && "$th" "$@" --json --no-verification --no-update --fail --fail-on-scan-errors --archive-timeout=10m) 2> "$out.log" \
+  (cd "$dir" && "$th" "$@" --json --no-verification --no-update --fail --fail-on-scan-errors --archive-timeout=10m --log-level=4) 2> "$out.log" \
     | python3 -I "$here/hash.py" "$strip" > "$out.tsv"
   local status=("${PIPESTATUS[@]}")
   local code=${status[0]} hashed=${status[1]}
@@ -55,17 +57,17 @@ scan() {
   local matches unlisted errors bytes skipped
   matches=$(wc -l < "$out.tsv")
   unlisted=$(wc -l < "$out.unlisted")
-  errors=$(jq -nR '[inputs | fromjson? | select((.level // "") | startswith("error"))] | length' "$out.log")
+  errors=$(jq -nR '[inputs | fromjson? | select(((.level // "") | startswith("error")) or has("error"))] | length' "$out.log")
   bytes=$(jq -nR '[inputs | fromjson? | select(.msg == "finished scanning") | .bytes] | last // empty' "$out.log")
-  skipped=$(jq -nR '[inputs | fromjson? | select((.msg // "") | startswith("skipping"))] | length' "$out.log")
+  skipped=$(jq -nR '[inputs | fromjson? | select((.msg // "") | ascii_downcase | startswith("skipping"))] | length' "$out.log")
   cat "$out.tsv" >> "$work/all.tsv"
   echo "$image, $what: exit $code, ${bytes:-no} bytes read, ${errors:-unreadable} errors, ${skipped:-unreadable} files skipped (logged), $matches matches, $unlisted not on the list"
   # as the list's lines, never a value; each marked when its file is listed, for another value
   awk -F'\t' 'FILENAME == ARGV[1] { file[$1 FS $3] = 1; next } { print "  - " $1 " " $2 " " $3 (($1 FS $3) in file ? "   (a listed file, another value)" : "") }' "$work/allowed.tsv" "$out.unlisted"
   # each file it skipped (logged), by name and the type it took it for
-  jq -rnR '[inputs | fromjson? | select((.msg // "") | startswith("skipping"))] | .[:20][] | "  ~ \(.msg)\(if .ext then " (" + .ext + ")" else "" end): \(.path // .file // "?")"' "$out.log"
+  [[ $what != printable ]] || jq -rnR '[inputs | fromjson? | select((.msg // "") | ascii_downcase | startswith("skipping"))] | .[:20][] | "  ~ \(.msg)\(if .ext then " (" + .ext + ")" else "" end): \(.path // .file // "?")"' "$out.log"
   # the scanner's own words for an error (its messages, fixed in its code), never its details
-  jq -rnR '[inputs | fromjson? | select((.level // "") | startswith("error")) | .msg] | group_by(.) | .[] | "  ! \(length) x \(.[0])"' "$out.log"
+  jq -rnR '[inputs | fromjson? | select(((.level // "") | startswith("error")) or has("error")) | .msg] | group_by(.) | .[] | "  ! \(length) x \(.[0])"' "$out.log"
   summary+=$'\n'"| $image | $what | ${bytes:-none} | ${errors:-?} | $matches | $unlisted |"
   if [[ ($code != 0 && $code != 183) || $hashed != 0 || ${compared[0]} != 0 || ${compared[1]} != 0 ]] \
     || [[ ($code == 183 && $matches == 0) || ($code == 0 && $matches != 0) ]] \
@@ -92,7 +94,7 @@ for tar in "$@"; do
   else
     read -r files bytes_in bytes_out <<< "$printable"
     echo "$image: $files files as their printable text, $bytes_in bytes in, $bytes_out out"
-    scan "$image" printable '^(\./)?[0-9]+/' "$work/$image/printable" filesystem . --log-level=4
+    scan "$image" printable '^(\./)?[0-9]+/' "$work/$image/printable" filesystem .
   fi
   rm -rf "${work:?}/${image:?}"
 done
