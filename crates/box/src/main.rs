@@ -16,14 +16,17 @@
 //!                    reads the config, every file it names and this
 //!                    release's files, asks the engine, and says what would
 //!                    run, changing nothing
-//!   fragment-box activate
+//!   fragment-box activate [--trusted-images <file>]
 //!                    makes this release (the one this binary is part of)
 //!                    current under its prefix, the one it replaces previous
-//!                    (release.rs), having checked every file of it; run it
-//!                    as the prefix's owner, then restart the box
-//!   fragment-box rollback
-//!                    makes the previous release current again, unless the
-//!                    two differ in schema; then restart the box
+//!                    (release.rs), having checked every file of it, and
+//!                    first writes the engine's list of its images
+//!                    (/etc/sandcastle/release-images.json, or the file
+//!                    named); run it as root, then restart the box
+//!   fragment-box rollback [--trusted-images <file>]
+//!                    makes the previous release current again, and its
+//!                    list the engine's, unless the two differ in schema;
+//!                    then restart the box
 //!   fragment-box version
 //!                    this release's version, commit, schema, celld and
 //!                    agents' image
@@ -34,11 +37,21 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 
-const USAGE: &str = "usage: fragment-box run --config <file> | stop --config <file> | check --config <file> | activate | rollback | version";
+const USAGE: &str = "usage: fragment-box run --config <file> | stop --config <file> | check --config <file> | activate [--trusted-images <file>] | rollback [--trusted-images <file>] | version";
 
 fn config_arg(args: &[String]) -> Result<PathBuf> {
     match args {
         [flag, path] if flag == "--config" => Ok(PathBuf::from(path)),
+        _ => bail!("{USAGE}"),
+    }
+}
+
+/// The engine's list of the release's images: sandcastle's own path, or
+/// the one `--trusted-images` names.
+fn trust_arg(args: &[String]) -> Result<release::TrustList> {
+    match args {
+        [] => Ok(release::TrustList(PathBuf::from(release::TRUSTED_IMAGES))),
+        [flag, path] if flag == "--trusted-images" && std::path::Path::new(path).is_absolute() => Ok(release::TrustList(PathBuf::from(path))),
         _ => bail!("{USAGE}"),
     }
 }
@@ -78,17 +91,19 @@ fn cli(args: &[String]) -> Result<()> {
             println!("ok");
             Ok(())
         }
-        "activate" if rest.is_empty() => {
+        "activate" => {
+            let trust = trust_arg(rest)?;
             let release = release::Release::this()?;
             let prefix = release::Prefix::of(&release)?;
-            println!("{}", prefix.activate(&release).context("activate")?);
+            println!("{}", prefix.activate(&release, &trust).context("activate")?);
             println!("restart the box to run it: sudo systemctl restart fragment-box");
             Ok(())
         }
-        "rollback" if rest.is_empty() => {
+        "rollback" => {
+            let trust = trust_arg(rest)?;
             let release = release::Release::this()?;
             let prefix = release::Prefix::of(&release)?;
-            println!("{}", prefix.rollback().context("rollback")?);
+            println!("{}", prefix.rollback(&trust).context("rollback")?);
             println!("restart the box to run it: sudo systemctl restart fragment-box");
             Ok(())
         }

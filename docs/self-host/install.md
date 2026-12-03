@@ -250,8 +250,15 @@ Set these in `/etc/sandcastle/engine.json`:
   internet is off can't reach these names either.
 
   The engine won't start with a `front_door` that breaks these rules.
+- `trusted_images`: `"/etc/sandcastle/release-images.json"`, the file
+  where each Fragment release lists the agents' system image it names
+  (Step 6 writes it). The engine then prepares that image on the box
+  itself, in a few minutes, rather than in a virtual machine of its own,
+  which on a Mac runs nested and takes about half an hour. It reads the
+  file only while it is root's and writable by root alone, as Step 6
+  makes it, and trusts nothing else by it.
 
-The engine reads `engine.json` only when it starts. Write all three
+The engine reads `engine.json` only when it starts. Write all four
 settings before `docs/mac.md` starts the engine; if it is already
 running (its step 6 starts it), restart it now: `sudo systemctl restart
 sandcastle-engine`. No agent's computer is awake yet, so nothing stops.
@@ -299,8 +306,9 @@ cd ~/fragment-box && sha256sum -c fragment-box-<version>-linux-aarch64.tar.gz.sh
 Each line runs only if the one before it worked, so a release whose
 checksum fails is never unpacked. `--keep-old-files` makes `tar` stop
 rather than write over a release already there. `activate` checks every
-file of the release against the list it shipped with, then points
-`/opt/fragment-box/current` at it.
+file of the release against the list it shipped with, writes the
+release's image to `/etc/sandcastle/release-images.json` for the engine
+(Step 4), then points `/opt/fragment-box/current` at it.
 
 Then make the two folders Fragment keeps its own files in:
 
@@ -444,7 +452,7 @@ refuses to.
    LEGO_FORCE_CERT_DOMAINS=true
    LEGO_DNS=cloudflare
    LEGO_DNS_RESOLVERS=ns1.example-dns.com:53
-   LEGO_PATH=/var/lib/fragment-box/lego
+   LEGO_PATH=/var/lib/fragment-box-cert/lego
    LEGO_CERT_NAME=fragment-box
    # your DNS host's token, by its file: Cloudflare's variable, here
    CF_DNS_API_TOKEN_FILE=/etc/fragment-box/dns-token
@@ -533,7 +541,7 @@ refuses to.
    EnvironmentFile=/etc/fragment-box/cert.env
    ExecStart=/usr/local/sbin/fragment-box-cert
    TimeoutStartSec=30min
-   StateDirectory=fragment-box
+   StateDirectory=fragment-box-cert
    StateDirectoryMode=0700
    ProtectSystem=full
    ReadWritePaths=/etc/nginx/fragment
@@ -541,6 +549,11 @@ refuses to.
    PrivateTmp=yes
    NoNewPrivileges=yes
    ```
+
+   The service keeps lego's account and certificates in a folder of its
+   own, `/var/lib/fragment-box-cert`. It must not be Fragment's data
+   folder (Step 6): systemd gives a service's `StateDirectory` to the
+   service's user, root here, at every run.
 
    `/etc/systemd/system/fragment-box-cert.timer` runs it every day between
    14:00 and 15:00, away from the night's backup, and after a start if
@@ -937,8 +950,10 @@ journalctl -fu fragment-box      # follow the first start
 ```
 
 The first start downloads the agents' system image the release names (a
-few GB), once, and the engine prepares it: on a Mac, about half an hour.
-Nothing is built from source on the box. Later starts, and the first
+few GB), once, and the engine prepares it on the box: a few minutes.
+Nothing is built from source on the box. `fragment-box check` warns if
+the engine would prepare it in its own virtual machine instead (Step 4's
+`trusted_images`), which on a Mac takes about half an hour. Later starts, and the first
 start of a release with the same image, take about a minute. Don't
 restart Fragment while it prepares: the log says `still starting after N
 min` each minute until then, and `ready` when Fragment answers.
@@ -971,6 +986,7 @@ home folder first, as `chat.finite.fragment-box-vm.plist`:
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>30</integer>
+  <key>ExitTimeOut</key><integer>60</integer>
   <key>WorkingDirectory</key><string>/Users/fragment/fragment-box</string>
   <key>StandardOutPath</key><string>/Users/fragment/fragment-box/vm.log</string>
   <key>StandardErrorPath</key><string>/Users/fragment/fragment-box/vm.log</string>
@@ -978,9 +994,16 @@ home folder first, as `chat.finite.fragment-box-vm.plist`:
 </plist>
 ```
 
-The VM is already running from Step 2. Stop it, then install the
-LaunchDaemon and let it start the VM. This works in Terminal or over
-SSH:
+`ExitTimeOut` lets the box's Linux shut down cleanly when you stop or
+restart the VM. Without it, macOS ends the VM 5 seconds after asking it
+to stop, in the middle of that shutdown. Linux still has at most 30
+seconds, so stop Fragment in the box before you stop the VM
+([operate.md](operate.md#start-stop-and-restart)).
+
+The VM is already running from Step 2. Once the log says `ready`, stop
+Fragment in the box (`sudo systemctl stop fragment-box`). Then, on the
+Mac, stop the VM, install the LaunchDaemon and let it start the VM.
+Fragment starts again with it. This works in Terminal or over SSH:
 
 ```sh
 limactl stop box
@@ -1173,7 +1196,7 @@ Everything in this step runs in the box, as root: `sudo -i`.
    # the certificate's settings, DNS token, lego's account, and its script
    /etc/fragment-box/cert.env
    /etc/fragment-box/dns-token
-   /var/lib/fragment-box/lego
+   /var/lib/fragment-box-cert/lego
    /usr/local/sbin/fragment-box-cert
    ```
 
@@ -1357,13 +1380,22 @@ Everything in this step runs in the box, as root: `sudo -i`.
 
 ## Step 14. A reboot on purpose
 
-Reboot Studio A the way you will in future (with FileVault on: `sudo
-fdesetup authrestart`, as `fragment`). Have someone at the Mac this
-first time, in case it stops at the unlock screen. Time it.
+Reboot Studio A the way you will in future, as
+[operate.md](operate.md#after-a-mac-restarts) says for a planned
+reboot, as `fragment`. Have someone at the Mac this first time, in case
+it stops at the unlock screen. Time it.
 
 **Check:** with nobody at the Mac and nobody logged in to it,
 `https://chat.example.net/` answers `200` again, and the person from
-Step 12 is still signed in. If it
+Step 12 is still signed in. In the box, this prints `Stopped
+fragment-box.service - Fragment.`, Fragment's last start or stop before
+the reboot:
+
+```sh
+journalctl -b -1 -u fragment-box -o cat | grep -E '^(Started|Stopped) ' | tail -n 1
+```
+
+If it
 doesn't come back, see
 [troubleshoot.md](troubleshoot.md#after-a-reboot-the-site-never-comes-back).
 

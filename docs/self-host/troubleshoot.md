@@ -39,6 +39,24 @@ fragment-box -n 100`. After a restart, Fragment takes about a minute to
 answer. Its very first start takes longer, while it downloads the
 agents' system image (a few GB).
 
+### A first start takes half an hour
+
+The log says `still starting after N min` well past five minutes, while
+the release downloads and prepares a new agents' system image.
+
+**Cause:** the engine prepares the image in a virtual machine of its
+own, nested on a Mac, rather than on the box. It does so when
+`engine.json` names no `trusted_images`, or the file it names doesn't
+list the release's image or isn't root's alone.
+
+**Fix:** run `/opt/fragment-box/current/bin/fragment-box check --config
+/etc/fragment-box/box.jsonc`, and do what its warnings say: add
+`"trusted_images": "/etc/sandcastle/release-images.json"` to
+`/etc/sandcastle/engine.json` and restart the engine
+([install.md Step 4](install.md#step-4-the-sandcastle-engine)), or run
+`sudo /opt/fragment-box/current/bin/fragment-box activate` again. A start
+already preparing the image finishes it either way.
+
 ### The site was down for a minute, and the log says `SELF-FENCE`
 
 The log shows "SELF-FENCE: node lease not renewed within TTL".
@@ -98,8 +116,9 @@ Find the first of these that matches:
   must unlock it at the Mac on older macOS, when the Mac's network port
   needs 802.1X sign-in, or when both Macs are locked (after a power cut,
   say) and nothing else on your office network can reach them. For
-  planned reboots, use `sudo fdesetup authrestart`, which unlocks
-  FileVault once by itself.
+  planned reboots, follow
+  [operate.md](operate.md#after-a-mac-restarts): it ends with `sudo
+  fdesetup authrestart`, which unlocks FileVault once by itself.
 - **The Mac stayed off after a power cut.** Set `sudo pmset -a
   autorestart 1`.
 - **The Mac isn't on the tailnet** (`tailscale status` fails, or the
