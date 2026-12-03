@@ -440,6 +440,9 @@ async fn the_hermes_image() {
             .collect();
         assert!(prompts.iter().any(|p| p.contains("# Finishing the job") && p.contains("# Parallel tool calls")), "a turn's prompt names its model by its id, with every model's guidance: {prompts:?}");
         assert!(prompts.iter().all(|p| !p.contains("# Tool-use enforcement") && !p.contains("# Execution discipline")), "none of its family's: {prompts:?}");
+        // Every turn carries the relay's secrets rule (FIN-988), before any
+        // skill is loaded: never paste in chat, use `fragment vault ask`.
+        assert!(prompts.iter().any(|p| p.contains("Never ask your owner to paste a secret") && p.contains("fragment vault ask <name>")), "a turn's system prompt carries the Vault ask rule before any skill is loaded: {prompts:?}");
         assert!(c.logs().lines().any(|l| l.contains("\"boot.model_ids\"") && l.contains(CHEAP_ID)), "the boot says the ids its view named");
         // A fresh profile's first message carries no first-contact note of
         // Hermes' (v0.21.5 appended "This is the user's very first message
