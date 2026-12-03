@@ -99,9 +99,13 @@ fn restore(x: &External, repo: &str, base: &str, expected: &str) -> Result<Answe
     x.repo_call("POST", repo, "restore-commit", &[], "git:write", Some(("application/x-ndjson", pack(&[line]))))
 }
 
-/// A listing at `at`, walked a file a page: (path, size, last commit) each.
-fn listing(x: &External, repo: &str, at: &str) -> Result<Vec<(String, u64, String)>> {
+/// A listing at `at`, walked a file a page: (path, size, last commit)
+/// each, and each page's row count, in order.
+type Row = (String, u64, String);
+
+fn listing(x: &External, repo: &str, at: &str) -> Result<(Vec<Row>, Vec<usize>)> {
     let mut all = vec![];
+    let mut pages = vec![];
     let mut cursor: Option<String> = None;
     for _ in 0..LISTING_PAGES_MAX {
         let mut query = vec![("ref", at), ("limit", LISTING_PAGE)];
@@ -111,10 +115,11 @@ fn listing(x: &External, repo: &str, at: &str) -> Result<Vec<(String, u64, Strin
         let a = x.repo_call("GET", repo, "files/metadata", &query, "git:read", None)?;
         anyhow::ensure!(a.status == 200, "GET files/metadata: {a}");
         let page = cs::tree_page(&a.json()).map_err(|e| anyhow::anyhow!("{e}"))?;
+        pages.push(page.entries.len());
         all.extend(page.entries.into_iter().map(|e| (e.path.to_string(), e.size, e.last_commit_sha)));
         cursor = page.next;
         if cursor.is_none() {
-            return Ok(all);
+            return Ok((all, pages));
         }
     }
     anyhow::bail!("a three-file listing ran past {LISTING_PAGES_MAX} pages")
@@ -189,16 +194,16 @@ fn probe(p: &mut Probes, x: &External, name: &str) -> Result<()> {
     // a second commit: last commits move only for what it changed
     let a = post_pack(x, &repo, &[meta(Some(&c1), json!([upsert("a.txt", "c0")])), chunk("c0", b"alpha 2", true)])?;
     let c2 = cs::committed(&a.json()).unwrap_or_default();
-    let files = listing(x, &repo, &c2)?;
+    let (files, pages) = listing(x, &repo, &c2)?;
     let want = vec![("a.txt".to_string(), 7, c2.clone()), ("dir/b.txt".to_string(), 4, c1.clone()), ("dir/sub/c.txt".to_string(), 0, c1.clone())];
     let mut got = files.clone();
     got.sort();
     p.check(
-        "a listing walked a file a page names each file once, recursively, with git's last commits",
-        cs::is_sha(&c2) && got == want,
+        "a listing walked a file a page names each file once, recursively, with git's last commits: three pages of one, a cursor after each but the last",
+        cs::is_sha(&c2) && got == want && pages == [1, 1, 1],
         "GET files/metadata at the second commit, limit 1, following next_cursor",
-        &format!("{want:?}"),
-        format!("{files:?}"),
+        &format!("{want:?} in pages [1, 1, 1]"),
+        format!("{files:?} in pages {pages:?}"),
     );
 
     // refusals: nothing lands

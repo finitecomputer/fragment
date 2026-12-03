@@ -258,8 +258,13 @@ fn quiet_poll(s: &mut Suite, api: &Api) -> Result<()> {
     s.unannounced_commit(&repo, &[("quiet.md", Some(b"unannounced"))], "unannounced");
     std::thread::sleep(interval * 4);
     let quiet_asked = asked(s);
+    // a check names what it measured: uncounted, only that the commit waits
+    let counted = reads.is_some();
     s.ok(
-        "and asks code.storage nothing for four poll intervals: a commit no one announced waits",
+        match counted {
+            true => "and asks code.storage nothing for four poll intervals: a commit no one announced waits",
+            false => "a commit no one announced waits four poll intervals",
+        },
         quiet_asked.is_none_or(|n| n == 0) && !read("quiet.md"),
         format!("{quiet_asked:?} branch reads"),
     );
@@ -268,11 +273,14 @@ fn quiet_poll(s: &mut Suite, api: &Api) -> Result<()> {
     let passed = s.eventually(interval * 5, || ahead(&hook("alarm", None), "pollAt") > day_ms - 60_000);
     let daily_asked = asked(s);
     s.ok(
-        "its daily pass asks code.storage nothing either",
+        match counted {
+            true => "its daily pass asks code.storage nothing either",
+            false => "its daily pass comes a day on, and leaves the commit waiting",
+        },
         pass.status == 200 && passed && daily_asked.is_none_or(|n| n == 0) && !read("quiet.md"),
         format!("{daily_asked:?} branch reads, {}", hook("alarm", None)),
     );
-    if reads.is_none() {
+    if !counted {
         s.skip_lever("its branch reads counted, none in four poll intervals nor in its daily pass", "request counts");
     }
 

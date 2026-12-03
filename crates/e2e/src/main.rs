@@ -1468,7 +1468,11 @@ impl Suite {
             (Mark::Packs(n), None) => u64::from(self.fake.requests(repo, "POST commit-pack") - n),
             (Mark::Global(n), None) => u64::from(self.fake.commit_pack_count() - n),
             (Mark::Head(marked), Some(store)) => {
+                // no main yet, as at the mark: nothing taken. A main the
+                // mark saw and the store no longer has is a fault, never
+                // "no commits"
                 if self.head(repo, "main").is_none() {
+                    assert!(marked.is_none(), "{repo}'s main, at {marked:?} when marked, is gone");
                     return 0;
                 }
                 let history = store.history(repo, "main").unwrap_or_else(|e| panic!("{e:#}"));
