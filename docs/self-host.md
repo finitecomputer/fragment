@@ -443,6 +443,13 @@ Rolling back).
   (`CELLD_EGRESS_SERVICES`, finitecomputer/celld#45), and nothing else of
   the box: not OpenBao, not celld's operator API. A celld without that
   setting is refused by `box pack` and by `fragment-box`, never run open.
+- **Handlers:** celld cuts a JavaScript handler at 300 s by default,
+  which would cut a computer's save or a start from a save mid-way. The
+  box gives each 960 s (`CELLD_HANDLER_BUDGET_S`): a minute past one
+  Durable Object alarm's wall (`fragment_core::computer::ALARM_WALL_MS`,
+  Cloudflare's 15 minutes), the longest any of the cell's handlers runs.
+  Queue leases grow with it, so a crashed consumer's message comes back
+  after about 16 minutes.
 
 ## Running it
 

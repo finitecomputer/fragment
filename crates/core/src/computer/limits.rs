@@ -14,6 +14,15 @@ pub const STARTS_FAILED_MAX: u32 = 3;
 /// something wants it (2026-11-03: one storage error left a computer
 /// refusing every wake for four days).
 pub const WONT_WAKE_RETRY_MS: i64 = 30 * 60_000;
+/// A Durable Object's alarm runs at most this long (Cloudflare's limits:
+/// "Alarm handler invocations have a maximum wall time of 15 minutes"),
+/// and a save's steps run inside the alarm whose events asked for them
+/// (the cell's `drive_events`): an idle sleep's hold, save and stop, an
+/// awake save's hold, save and unhold, all in one. Every step of a
+/// computer's is bounded to fit it (cell/src/computer.rs), so it is the
+/// longest any handler of the cell's runs; a self-hosted box gives its
+/// runtime's handlers more (crates/box).
+pub const ALARM_WALL_MS: i64 = 15 * 60_000;
 /// A start that has not reported ready by then has failed: a new image's
 /// first pull at a location takes 24–40 s (spike S3b), and a start from a
 /// save restores it whole first, 5.7 GB in 147 s on the production fleet
@@ -47,7 +56,7 @@ pub const STORED_LIST_MS: i64 = 20_000;
 const _: () = assert!(STORED_LIST_MS < STORED_PASS_MS && STORED_PASS_MS < STORED_EVERY_MS, "a listing fits its pass, and a pass its day");
 /// A running computer is heard from at least every `METER_EVERY_MS` (its
 /// alarm), or each step of a save (`SAVE_DEADLINE_MS`), behind whose run
-/// that alarm can wait (the cell's `ALARM_WALL_MS`). An event that comes
+/// that alarm can wait (`ALARM_WALL_MS`). An event that comes
 /// when nothing was heard of it for longer than this was heard late: its
 /// alarms went unheard (a handler that failed before it asked for
 /// another, or the platform's delay), and nothing shows it ran meanwhile,

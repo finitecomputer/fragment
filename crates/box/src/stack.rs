@@ -293,16 +293,40 @@ fn store_answers(url: &str) -> Result<()> {
 
 /// The runtime and its engine: the release's celld and esbuild, the
 /// config's sandcastle engine, which must answer now, and the node's
-/// public-only egress with the box's own services opened
-/// (`egress_settings`), which the release's celld must take.
+/// settings (`celld_settings`), which the release's celld must take.
 pub fn celld_tools(config: &Config, release: &Release) -> Result<devstack::celld::CelldTools> {
     let engine = devstack::celld::Engine::Krun(config.engine.clone());
     engine.check()?;
     let celld = release.bin("celld");
-    let settings = egress_settings(config)?;
+    let settings = celld_settings(config)?;
     takes_egress_services(&celld, &settings)?;
     Ok(devstack::celld::CelldTools { celld, esbuild: release.bin("esbuild"), engine, settings })
 }
+
+/// What the box sets for its node's celld: its egress (`egress_settings`)
+/// and its handlers' budget (`HANDLER_BUDGET_S`).
+pub fn celld_settings(config: &Config) -> Result<Vec<(String, String)>> {
+    let mut settings = egress_settings(config)?;
+    settings.push((HANDLER_BUDGET_VAR.into(), HANDLER_BUDGET_S.to_string()));
+    Ok(settings)
+}
+
+/// celld's bound on one JavaScript handler, in seconds: past it, celld
+/// cuts the handler. Its default is 300.
+pub const HANDLER_BUDGET_VAR: &str = "CELLD_HANDLER_BUDGET_S";
+/// What the box gives each handler: a minute past the longest any of the
+/// cell's runs, one Durable Object alarm's wall
+/// (`fragment_core::computer::ALARM_WALL_MS`, Cloudflare's 15 minutes).
+/// A computer's start from a save (`START_DEADLINE_MS`) and a sleep's
+/// hold, save and stop are each bounded to fit it, and celld's 300 s cut
+/// them mid-way. The minute over it leaves the cell to end its own
+/// drives, as on Cloudflare, before celld would. celld's queue leases
+/// grow with it (its `lease_duration_ms`): a crashed consumer's message
+/// comes back after this, not 300 s.
+pub const HANDLER_BUDGET_S: u64 = (fragment_core::computer::ALARM_WALL_MS as u64 + 60_000) / 1_000;
+const _: () = assert!(HANDLER_BUDGET_S * 1_000 > fragment_core::computer::ALARM_WALL_MS as u64, "a handler outlasts an alarm's wall");
+const _: () = assert!(HANDLER_BUDGET_S * 1_000 > fragment_core::computer::START_DEADLINE_MS as u64, "a handler outlasts a start's deadline");
+const _: () = assert!(HANDLER_BUDGET_S * 1_000 > fragment_core::computer::SAVE_DEADLINE_MS as u64, "a handler outlasts a save's deadline");
 
 /// celld's setting for public-only egress, and the one naming the local
 /// services beside it.
@@ -435,6 +459,7 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     println!("  computers: on the engine at {}, image {}", config.engine.display(), computer_image(release, config)?["image"].as_str().unwrap_or_default());
     println!("  secrets:   OpenBao at 127.0.0.1:{} (ready in {bao_took:.1?})", config.ports.openbao);
     println!("  egress:    public addresses only, and the box's own {}", tools.settings.iter().find(|(k, _)| k == SERVICES_VAR).map_or("", |(_, v)| v.as_str()));
+    println!("  handlers:  up to {HANDLER_BUDGET_S} s each (one alarm's wall, and a minute)");
     println!("  code:      {} (org {})", config.codestore.url, config.codestore.org);
     println!("  state:     {}", state.root.display());
     println!("  node log:  {}", node.log.display());
@@ -638,6 +663,23 @@ mod tests {
         models["slots"]["cheap"]["body"] = json!({ "routing": { "base_url": "/v1" } });
         with_body.models = models.to_string();
         assert_eq!(egress_settings(&with_body).unwrap(), settings);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Goal: the node's celld gives each handler more than the longest any
+    /// of the cell's runs, one alarm's wall (a start from a save, a
+    /// sleep's save), not its default 300 s, which cut them mid-way.
+    /// Valid: the budget is among what the node starts with, its egress
+    /// beside it.
+    #[test]
+    fn the_node_gives_handlers_an_alarms_wall() {
+        let root = scratch();
+        let config = config(&root);
+        let settings = celld_settings(&config).unwrap();
+        let budget: u64 = settings.iter().find(|(k, _)| k == HANDLER_BUDGET_VAR).map(|(_, v)| v.parse().unwrap()).expect("the budget is set");
+        assert_eq!(budget, 960);
+        assert!(budget * 1_000 > fragment_core::computer::ALARM_WALL_MS as u64 && budget > 300);
+        assert_eq!(settings[..2], egress_settings(&config).unwrap()[..], "the egress beside it");
         fs::remove_dir_all(&root).unwrap();
     }
 
