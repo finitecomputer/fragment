@@ -18,12 +18,13 @@
 #   hand, and whenever `changes` itself did not succeed. Never on a pull
 #   request's runs: master's push is the gate, as for ci.yml's e2e (Paul,
 #   2026-11-08); a run by hand runs it on a branch's head.
-# - `secret scan (Hermes)` and `publish (Hermes)`: the Hermes image the
-#   lane passed, both architectures, scanned for secrets and then pushed
-#   to ghcr.io/<owner>/fragment-hermes under one multi-arch index, for
-#   self-hosted boxes (their release pins the index by digest). On
-#   master's pushes the lane ran on, and on a run by hand that asks
-#   (`publish`). Cloudflare's images are xtask's (`cargo xtask image`).
+# - `publish (Hermes)`: the Hermes image the lane passed, both
+#   architectures, each scanned for secrets in its leg before it leaves
+#   (.github/secret-scan), pushed to ghcr.io/<owner>/fragment-hermes under
+#   one multi-arch index, for self-hosted boxes (their release pins the
+#   index by digest). On master's pushes the lane ran on, and on a run by
+#   hand that asks (`publish`). Cloudflare's images are xtask's (`cargo
+#   xtask image`).
 #
 # The workflow runs on every pull request and master push, with no path
 # filter of its own: each job decides (`changes`), one its inputs did not
@@ -144,9 +145,9 @@ jobs:
               - images/Cargo.lock
               - images/simplex-door/Cargo.toml
               - .github/workflows/images.yml
-              # the secret scan's list (`scan-hermes`): a change to it
+              # the secret scan (scan.sh) and its list: a change to either
               # scans and publishes again
-              - .github/secret-scan-hermes.txt
+              - .github/secret-scan/**
               # the measure the Docker lane holds the Hermes image to its
               # disk budget with (cargo xtask image disk; Codex on #1422)
               - xtask/src/image/disk.rs
@@ -280,7 +281,10 @@ jobs:
           # test fixtures, not the image under test
           - { arch: arm64, runner: ubuntu-24.04-arm, skip: --skip simplex_on_the_hermes_image }
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 40
+    timeout-minutes: 50
+    # the checkout, and nothing else: the secret scan runs here (below)
+    permissions:
+      contents: read
     env:
       # the tests' own `docker build` and `docker run` (support::platform)
       FRAGMENT_DOCKER_PLATFORM: linux/${{ matrix.arch }}
@@ -316,14 +320,66 @@ jobs:
         env:
           FRAGMENT_DOCKER_SKIP_BUILD: "1"
           RUST_BACKTRACE: "1"
-      # The image the lane passed, for `scan-hermes` and `publish-hermes`
-      # (below), on a run that publishes: the tests ran containers from it
-      # and changed nothing in it.
+      # The secret scan (.github/secret-scan/scan.sh says how), on a run
+      # that publishes, of the image the lane passed: the tests ran
+      # containers from it and changed nothing in it. Here, before the image
+      # leaves the job, so an image it rejects is never uploaded (a public
+      # repository's artifacts are anyone's to download: Codex on #1675).
+      # This job's token reads the repository and nothing else, so the
+      # scanner (a third party's binary, pinned and its checksum checked)
+      # never runs beside a token that pushes. A run by hand with `publish:
+      # planted` adds an image carrying fakes (random values in a detector's
+      # format, made here and never printed): a GitHub token in a new file
+      # and in its env, and a "box" key in a file the list names for another
+      # value. The scan must fail on each, so nothing is uploaded or pushed.
       - if: ${{ github.event_name == 'push' || inputs.publish == 'yes' || inputs.publish == 'planted' }}
-        name: save the image
-        working-directory: .
-        run: docker save fragment-hermes:test | zstd -T0 -3 -q -o "$RUNNER_TEMP/hermes-${{ matrix.arch }}.tar.zst"
-      - if: ${{ github.event_name == 'push' || inputs.publish == 'yes' || inputs.publish == 'planted' }}
+        name: the secret scan
+        working-directory: ${{ runner.temp }}
+        env:
+          TRUFFLEHOG: 3.99.9
+          # its release's trufflehog_3.99.9_checksums.txt
+          TRUFFLEHOG_AMD64: 12050095c8063bf4d34f9f6cbce6ba9fa8d0deea9d503d0570364feba093658e
+          TRUFFLEHOG_ARM64: 778b1913196dc9b9234e8fd366f64387efeb08c01930a1d2110dcb2ffd07e68b
+          ARCH: ${{ matrix.arch }}
+          PLANTED: ${{ inputs.publish == 'planted' }}
+          SCAN: ${{ github.workspace }}/.github/secret-scan
+        run: |
+          case $ARCH in amd64) sum=$TRUFFLEHOG_AMD64 ;; arm64) sum=$TRUFFLEHOG_ARM64 ;; esac
+          curl -fsSLo trufflehog.tar.gz "https://github.com/trufflesecurity/trufflehog/releases/download/v$TRUFFLEHOG/trufflehog_${TRUFFLEHOG}_linux_$ARCH.tar.gz"
+          echo "$sum  trufflehog.tar.gz" | sha256sum -c --strict -
+          mkdir scanner scan && tar -xzf trufflehog.tar.gz -C scanner trufflehog
+          scanner/trufflehog --version
+          docker save fragment-hermes:test -o scan/hermes-$ARCH.tar
+          if [ "$PLANTED" = true ]; then
+            # digits 1-9, so trufflehog's false-positive word lists (whose
+            # only all-digit terms are 2048 and 00000) cannot drop a fake;
+            # the listed file is the list's first plain one for "box"
+            listed=$(sed -nE '/^Box [0-9a-f]{64} \/[^*<]+$/{s/^Box [0-9a-f]{64} //p;q}' "$SCAN/hermes.txt")
+            [ -n "$listed" ] || { echo "::error::the list names no plain file for the box detector"; exit 1; }
+            digits() { python3 -c 'import secrets, sys; print("".join(secrets.choice("123456789") for _ in range(int(sys.argv[1]))))' "$1"; }
+            token="ghp_$(digits 36)"
+            box=$(digits 32)
+            echo "::add-mask::$token"
+            echo "::add-mask::$box"
+            mkdir -p planted/root/planted "planted/root$(dirname "$listed")"
+            printf '%s\n' "$token" > planted/root/planted/token
+            printf 'box_api_key = %s\n' "$box" > "planted/root$listed"
+            printf 'FROM scratch\nCOPY root/ /\nENV PLANTED_TOKEN=%s\n' "$token" > planted/Dockerfile
+            docker build -q -t planted:test planted > /dev/null
+            docker save planted:test -o scan/planted.tar
+            docker image rm planted:test > /dev/null
+            rm -r planted
+            echo "planted: a GitHub token in /planted/token and in the env; a box key in $listed, a file the list names"
+          fi
+          bash "$SCAN/scan.sh" scanner/trufflehog "$SCAN/hermes.txt" scan/*.tar
+      # the very tar the scan passed, for `publish-hermes`
+      - if: ${{ github.event_name == 'push' || inputs.publish == 'yes' }}
+        name: the image the scan passed
+        working-directory: ${{ runner.temp }}
+        run: |
+          zstd -T0 -3 -q --rm scan/hermes-${{ matrix.arch }}.tar -o hermes-${{ matrix.arch }}.tar.zst
+          sha256sum hermes-${{ matrix.arch }}.tar.zst
+      - if: ${{ github.event_name == 'push' || inputs.publish == 'yes' }}
         uses: actions/upload-artifact@v4
         with:
           name: hermes-image-${{ matrix.arch }}
@@ -385,180 +441,8 @@ jobs:
           done
           test "$red" = 0 && test "$STUB" = success && test "$HERMES" = success
 
-  # The secret scan, the gate before any push: each Hermes image the lane
-  # passed (both architectures), its layers' files, its build history and
-  # its config (env, labels, command), by trufflehog, pinned and its
-  # checksum checked, offline (`--no-verification`: no candidate leaves
-  # the runner). Each match becomes its detector, the sha256 of the value
-  # it matched and its file (folded: `HASH`, below), hashed as it streams
-  # out of the scanner, so no value is printed or written. A match passes
-  # only if that triple is on the reviewed list, `ALLOWED` (its header says
-  # how to grow it), so a new value in a listed file fails as a new file
-  # does. The gate fails on a match not on the list, a scan error, or a
-  # scan that read nothing, and prints each unlisted triple as the list's
-  # line, never a value. `publish-hermes` pushes only the files it passed
-  # (their checksums, its outputs). Its token reads the repository, for the
-  # list, and nothing else: the scanner, a third party's binary, never runs
-  # beside a token that pushes. A run by hand with `publish: planted` adds
-  # an image carrying fakes (random values in a detector's format, made on
-  # the runner and never printed): a GitHub token in a new file and in its
-  # env, and a "box" key in a file the list names for another value. The
-  # gate must fail on each, and nothing is pushed.
-  scan-hermes:
-    name: secret scan (Hermes)
-    needs: docker
-    if: ${{ !cancelled() && needs.docker.result == 'success' && ((github.event_name == 'push' && github.ref == 'refs/heads/master') || inputs.publish == 'yes' || inputs.publish == 'planted') }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    permissions:
-      contents: read # the list
-    outputs:
-      amd64: ${{ steps.scan.outputs.amd64 }}
-      arm64: ${{ steps.scan.outputs.arm64 }}
-    env:
-      TRUFFLEHOG: 3.99.9
-      # its release's trufflehog_3.99.9_checksums.txt
-      TRUFFLEHOG_SHA256: 12050095c8063bf4d34f9f6cbce6ba9fa8d0deea9d503d0570364feba093658e
-      ALLOWED: .github/secret-scan-hermes.txt
-      LC_ALL: C # one sort order for `comm`
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          sparse-checkout: .github/secret-scan-hermes.txt
-          sparse-checkout-cone-mode: false
-          persist-credentials: false
-      - name: the list
-        run: |
-          bad=$(grep -nvE '^(#.*|[A-Za-z0-9]+ [0-9a-f]{64} .+)?$' "$ALLOWED" | cut -d: -f1 | paste -sd, -) || true
-          [ -z "$bad" ] || { echo "::error file=$ALLOWED::line(s) $bad: an entry is <detector> <sha256> <file>"; exit 1; }
-          sed -nE 's/^([A-Za-z0-9]+) ([0-9a-f]{64}) (.+)$/\1\t\2\t\3/p' "$ALLOWED" | sort -u > "$RUNNER_TEMP/allowed.tsv"
-          echo "$(wc -l < "$RUNNER_TEMP/allowed.tsv") entries"
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: hermes-image-*
-          path: ${{ runner.temp }}/images
-          merge-multiple: true
-      - name: the scanner
-        working-directory: ${{ runner.temp }}
-        run: |
-          curl -fsSLo trufflehog.tar.gz "https://github.com/trufflesecurity/trufflehog/releases/download/v$TRUFFLEHOG/trufflehog_${TRUFFLEHOG}_linux_amd64.tar.gz"
-          echo "$TRUFFLEHOG_SHA256  trufflehog.tar.gz" | sha256sum -c --strict -
-          mkdir scanner && tar -xzf trufflehog.tar.gz -C scanner trufflehog
-          scanner/trufflehog --version
-      - name: the images, unpacked
-        working-directory: ${{ runner.temp }}/images
-        run: |
-          for arch in amd64 arm64; do
-            sha256sum hermes-$arch.tar.zst | cut -d' ' -f1 > hermes-$arch.sha256
-            zstd -d -q --rm hermes-$arch.tar.zst
-          done
-          ls -l
-      # The fakes: digits 1-9, so trufflehog's false-positive word lists
-      # (whose only all-digit terms are 2048 and 00000) cannot drop them.
-      # The image is built from nothing, by no repository code; the listed
-      # file is the list's first plain one for the "box" detector.
-      - if: ${{ inputs.publish == 'planted' }}
-        name: an image with planted fake secrets
-        working-directory: ${{ runner.temp }}
-        run: |
-          listed=$(awk -F'\t' '$1 == "Box" && $3 ~ /^\// && $3 !~ /[*<]/ { print $3; exit }' allowed.tsv)
-          [ -n "$listed" ] || { echo "::error::the list names no plain file for the box detector"; exit 1; }
-          digits() { python3 -c 'import secrets, sys; print("".join(secrets.choice("123456789") for _ in range(int(sys.argv[1]))))' "$1"; }
-          token="ghp_$(digits 36)"
-          box=$(digits 32)
-          echo "::add-mask::$token"
-          echo "::add-mask::$box"
-          mkdir -p planted/root/planted "planted/root$(dirname "$listed")"
-          printf '%s\n' "$token" > planted/root/planted/token
-          printf 'box_api_key = %s\n' "$box" > "planted/root$listed"
-          printf 'FROM scratch\nCOPY root/ /\nENV PLANTED_TOKEN=%s\n' "$token" > planted/Dockerfile
-          docker build -q -t planted:test planted > /dev/null
-          docker save planted:test -o images/planted.tar
-          docker image rm planted:test > /dev/null
-          rm -r planted
-          echo "planted: a GitHub token in /planted/token and in the env; a box key in $listed, a file the list names"
-      - name: scan
-        id: scan
-        working-directory: ${{ runner.temp }}/images
-        # not -e: each scan's exit, matches and bytes read are its verdict
-        shell: bash --noprofile --norc -u -o pipefail {0}
-        env:
-          # One line per match: its detector, the sha256 of the value it
-          # matched, and its file, folded so one entry holds for both
-          # architectures (their names, and uv's random cache directories).
-          # The value is hashed here, in the pipe, never printed or kept.
-          HASH: |
-            import hashlib, json, re, sys
-            folds = [(re.compile(p), r) for p, r in (
-                (r"(x86_64|aarch64)-linux-gnu", "<arch>-linux-gnu"),
-                (r"-linux-(x64|arm64)/", "-linux-<arch>/"),
-                (r":(amd64|arm64)\.", ":<arch>."),
-                (r"/uv-cache/archive-v0/[^/]+/", "/uv-cache/archive-v0/*/"),
-            )]
-            for n, line in enumerate(sys.stdin, 1):
-                try:
-                    match = json.loads(line)
-                    value = match.get("RawV2") or match.get("Raw") or ""
-                    path = str(next(iter(match["SourceMetadata"]["Data"].values())).get("file") or "?")
-                    detector = match["DetectorName"]
-                except Exception:
-                    sys.exit(f"match {n}: not trufflehog's JSON")
-                for fold, to in folds:
-                    path = fold.sub(to, path)
-                path = path.replace("\t", " ").replace("\n", " ")
-                print(detector, hashlib.sha256(value.encode()).hexdigest(), path, sep="\t")
-        run: |
-          th="$RUNNER_TEMP/scanner/trufflehog"
-          allowed="$RUNNER_TEMP/allowed.tsv"
-          red=0
-          : > all.tsv
-          summary=$'| image | source | bytes read | matches | not on the list |\n|---|---|---:|---:|---:|'
-          for tar in *.tar; do
-            image=${tar%.tar}
-            mkdir -p "config-$image"
-            if ! cfg=$(tar -xOf "$tar" manifest.json | jq -er 'if length == 1 then .[0].Config else error("not one image") end') \
-              || ! tar -xOf "$tar" "$cfg" > "config-$image/config.json"; then
-              echo "::error::$tar: its config could not be read"; red=1; continue
-            fi
-            for source in docker config; do
-              case $source in
-                docker) dir=.; args=(docker --image "file://$PWD/$tar") ;;
-                config) dir="config-$image"; args=(filesystem config.json) ;;
-              esac
-              (cd "$dir" && "$th" "${args[@]}" --json --no-verification --no-update --fail --fail-on-scan-errors) 2> "$image.$source.log" \
-                | python3 -I -c "$HASH" > "$image.$source.tsv"
-              status=("${PIPESTATUS[@]}")
-              code=${status[0]} hashed=${status[1]}
-              matches=$(wc -l < "$image.$source.tsv")
-              sort -u "$image.$source.tsv" | comm -23 - "$allowed" > "$image.$source.unlisted"
-              unlisted=$(wc -l < "$image.$source.unlisted")
-              cat "$image.$source.tsv" >> all.tsv
-              bytes=$(jq -R 'fromjson? | select(.msg == "finished scanning") | .bytes' "$image.$source.log" | tail -1)
-              echo "$image, $source: exit $code, ${bytes:-no} bytes read, $matches matches, $unlisted not on the list"
-              # as the list's lines (never a value), each marked when its
-              # file is listed, for another value
-              awk -F'\t' 'FILENAME == ARGV[1] { file[$1 FS $3] = 1; next } { print "  - " $1 " " $2 " " $3 (($1 FS $3) in file ? "   (a listed file, another value)" : "") }' "$allowed" "$image.$source.unlisted"
-              jq -rR 'fromjson? | select((.level // "") | startswith("error")) | "  ! \(.msg)\(if .error then ": \(.error)" else "" end)"' "$image.$source.log" | head -20
-              summary+=$'\n'"| $image | $source | ${bytes:-none} | $matches | $unlisted |"
-              # red: a scan error (183 is its having matched), a hash that
-              # failed, the two disagreeing on whether it matched, a scan
-              # that read nothing, or a match not on the list
-              if [[ ($code != 0 && $code != 183) || $hashed != 0 || ($code == 183 && $matches == 0) || ($code == 0 && $matches != 0) ]] \
-                || ! [[ ${bytes:-} =~ ^[0-9]+$ && $bytes -gt 0 ]] || [[ $unlisted != 0 ]]; then
-                red=1
-              fi
-            done
-          done
-          echo "$summary" >> "$GITHUB_STEP_SUMMARY"
-          stale=$(sort -u all.tsv | comm -13 - "$allowed" | wc -l)
-          [ "$stale" = 0 ] || echo "::notice title=secret scan::$stale of the list's entries matched nothing in this run: what no longer matches can leave the list"
-          if [ "$red" != 0 ]; then
-            echo "::error title=secret scan::a match not on the list, a scan error or a scan that read nothing: nothing is pushed"
-            exit 1
-          fi
-          for arch in amd64 arm64; do echo "$arch=$(cat "hermes-$arch.sha256")" >> "$GITHUB_OUTPUT"; done
-
-  # The push, of the very files `scan-hermes` passed (their checksums):
+  # The push, of the images the lane's Hermes legs passed and scanned
+  # (each uploads its image only after its scan, the very tar it read):
   # each architecture's image to ghcr.io by skopeo, tagged by its commit
   # and architecture, then the multi-arch index over their digests, tagged
   # by its commit. Its token's one grant is packages: write, and it runs
@@ -567,12 +451,11 @@ jobs:
   # the index by digest (what a self-hosted box's release pins: `cargo
   # xtask box pack --computer-image`) and each architecture's manifest and
   # config digest (its image id: what a box's engine lists as a release
-  # image it builds on its host). Never on a planted run, even were the
-  # scan to pass it.
+  # image it builds on its host). Never on a planted run.
   publish-hermes:
     name: publish (Hermes)
-    needs: scan-hermes
-    if: ${{ !cancelled() && needs.scan-hermes.result == 'success' && inputs.publish != 'planted' }}
+    needs: docker
+    if: ${{ !cancelled() && needs.docker.result == 'success' && ((github.event_name == 'push' && github.ref == 'refs/heads/master') || inputs.publish == 'yes') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -587,13 +470,8 @@ jobs:
           merge-multiple: true
       - name: the images the scan passed
         working-directory: ${{ runner.temp }}/images
-        env:
-          AMD64: ${{ needs.scan-hermes.outputs.amd64 }}
-          ARM64: ${{ needs.scan-hermes.outputs.arm64 }}
         run: |
-          [[ $AMD64 =~ ^[0-9a-f]{64}$ && $ARM64 =~ ^[0-9a-f]{64}$ ]] || { echo "::error::the scan named no files"; exit 1; }
-          echo "$AMD64  hermes-amd64.tar.zst" | sha256sum -c --strict -
-          echo "$ARM64  hermes-arm64.tar.zst" | sha256sum -c --strict -
+          sha256sum hermes-amd64.tar.zst hermes-arm64.tar.zst
           for arch in amd64 arm64; do zstd -d -q --rm hermes-$arch.tar.zst; done
       - name: push
         working-directory: ${{ runner.temp }}/images

@@ -1,7 +1,7 @@
-# The Hermes image's secret scan (.github/workflows/images.yml, `secret
-# scan (Hermes)`): its matches, reviewed and found to be no secret. The
-# gate lets a match through only if it is here, as the scan prints one it
-# doesn't:
+# The Hermes image's secret scan (scan.sh, beside this file; images.yml's
+# Docker lane runs it): its matches, reviewed and found to be no secret.
+# The gate lets a match through only if it is here, as the scan prints one
+# it doesn't:
 #
 #   <detector> <sha256 of the value it matched> <file>
 #
