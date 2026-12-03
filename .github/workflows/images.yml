@@ -537,7 +537,7 @@ jobs:
               echo "$image, $source: exit $code, ${bytes:-no} bytes read, $matches matches, $unlisted not on the list"
               # as the list's lines (never a value), each marked when its
               # file is listed, for another value
-              awk -F'\t' 'NR == FNR { file[$1 FS $3] = 1; next } { print "  - " $1 " " $2 " " $3 (($1 FS $3) in file ? "   (a listed file, another value)" : "") }' "$allowed" "$image.$source.unlisted"
+              awk -F'\t' 'FILENAME == ARGV[1] { file[$1 FS $3] = 1; next } { print "  - " $1 " " $2 " " $3 (($1 FS $3) in file ? "   (a listed file, another value)" : "") }' "$allowed" "$image.$source.unlisted"
               jq -rR 'fromjson? | select((.level // "") | startswith("error")) | "  ! \(.msg)\(if .error then ": \(.error)" else "" end)"' "$image.$source.log" | head -20
               summary+=$'\n'"| $image | $source | ${bytes:-none} | $matches | $unlisted |"
               # red: a scan error (183 is its having matched), a hash that
