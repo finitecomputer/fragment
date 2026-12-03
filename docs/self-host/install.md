@@ -192,7 +192,8 @@ echo 'w /sys/kernel/mm/transparent_hugepage/enabled - - - - always' | sudo tee /
 Transparent huge pages set to `always` keep agents' computers quick to
 start.
 
-The box builds the engine from source (Step 4), so it needs Rust:
+The box builds the engine and macrofiche from source (Steps 4 and 6),
+so it needs Rust:
 rustup-init, checked against its published SHA-256, then the pinned
 toolchain. Each line runs only if the one before it worked. The
 `~/.profile` line puts Rust on the path of each later login shell, such
@@ -314,16 +315,89 @@ sudo install -d -m 0700 -o "$(id -un)" -g "$(id -gn)" /var/lib/fragment-box
   Vault. Nothing replaces or deletes it: a new release, or the one before,
   runs on the same data.
 
-**The code store.** Fragment keeps the source of every app in a code
-store, which runs beside Fragment rather than inside it. Have one ready
-before Step 11, with its address, its organization's name, and that
-organization's signing key (a P-256 key in PEM) in
-`~/fragment-box/secrets/codestore-key.pem` (mode 0600). Fragment refuses
-to start without one, and `fragment-box check` (Step 11) says whether it
-answers.
-
 **Check:** `/opt/fragment-box/current/bin/fragment-box version` prints
 the release's version, and the celld it carries.
+
+**The code store, macrofiche.** Every app's source and history is git,
+kept in the box by macrofiche. It runs as the `fragment` user, as a
+service of its own, so restarting Fragment never restarts it. In the
+box, build it and its own copy of git at the commit Finite gives you:
+
+```sh
+sudo apt-get install -y zlib1g-dev
+git clone https://github.com/finitecomputer/macrofiche ~/src/macrofiche && cd ~/src/macrofiche
+git checkout <the macrofiche commit>
+install -d -m 0700 ~/fragment-box/macrofiche
+cargo xtask engine --prefix "$HOME/fragment-box/macrofiche/git-2.55.0"
+cargo build --release --locked -p macrofiche
+install -D -m 0755 target/release/macrofiche ~/fragment-box/bin/macrofiche-$(git rev-parse --short HEAD)
+ln -sfn macrofiche-$(git rev-parse --short HEAD) ~/fragment-box/bin/macrofiche
+```
+
+Fragment signs every call to macrofiche with the box's code-store key.
+macrofiche holds only the key's public half. Make the pair once:
+
+```sh
+(umask 077; openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
+  -out ~/fragment-box/secrets/codestore-key.pem)
+openssl pkey -in ~/fragment-box/secrets/codestore-key.pem -pubout \
+  -out ~/fragment-box/macrofiche/fragment-box.pub.pem
+echo $HOME     # the box's home folder, used below
+id -un; id -gn # the user and group macrofiche runs as
+```
+
+Write `~/fragment-box/macrofiche/macrofiche.json`, with that home folder
+in each path:
+
+```json
+{"listen": "127.0.0.1:8792",
+ "state_dir": "/home/fragment.guest/fragment-box/macrofiche/state",
+ "git_prefix": "/home/fragment.guest/fragment-box/macrofiche/git-2.55.0",
+ "orgs": [{"name": "fragment-box",
+           "keys": [{"pem_file": "/home/fragment.guest/fragment-box/macrofiche/fragment-box.pub.pem"}]}]}
+```
+
+Write `/etc/systemd/system/macrofiche.service`, with the user and group
+`id -un` and `id -gn` print, and that home folder in `ExecStart`:
+
+```ini
+[Unit]
+Description=macrofiche, the box's code store
+After=local-fs.target
+
+[Service]
+User=fragment
+Group=fragment
+ExecStart=/home/fragment.guest/fragment-box/bin/macrofiche serve --config /home/fragment.guest/fragment-box/macrofiche/macrofiche.json
+TimeoutStopSec=30
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+~/fragment-box/bin/macrofiche check --config ~/fragment-box/macrofiche/macrofiche.json
+sudo systemctl daemon-reload && sudo systemctl enable --now macrofiche
+```
+
+Its state folder, `~/fragment-box/macrofiche/state/`, holds every app's
+source. Keep it on the box's own disk, never a shared folder. Only one
+macrofiche can serve it: a second one started on the same folder
+refuses to.
+
+**Check:**
+
+- `systemctl is-active macrofiche` prints `active`;
+- `curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8792/api/repos`
+  prints `401` within a few seconds of the start: macrofiche answers, and
+  refuses a call Fragment didn't sign;
+- a second one on the same state folder refuses at once, while the
+  service runs: `~/fragment-box/bin/macrofiche serve --config
+  ~/fragment-box/macrofiche/macrofiche.json` exits with `macrofiche.lock
+  is held`. If it starts serving instead, stop it (Ctrl-C): that
+  macrofiche is older than the commit Finite gives, so build that commit.
 
 ## Step 7. Names, DNS and the certificate
 
@@ -817,8 +891,8 @@ Write `/etc/systemd/system/fragment-box.service`, with the user and group
 ```ini
 [Unit]
 Description=Fragment
-After=network-online.target sandcastle-engine.service nginx.service tsidp.service
-Wants=network-online.target sandcastle-engine.service
+After=network-online.target sandcastle-engine.service macrofiche.service nginx.service tsidp.service
+Wants=network-online.target sandcastle-engine.service macrofiche.service
 
 [Service]
 User=fragment
@@ -901,8 +975,8 @@ rm ~/chat.finite.fragment-box-vm.plist
 - on the Mac, `sudo launchctl print system/chat.finite.fragment-box-vm |
   grep 'state ='` prints `state = running`, and `limactl list` shows
   `box` as `Running`;
-- in the box, `systemctl is-active sandcastle-engine nginx tsidp
-  fragment-box` prints `active` four times;
+- in the box, `systemctl is-active sandcastle-engine macrofiche nginx
+  tsidp fragment-box` prints `active` five times;
 - in the box, `journalctl -u fragment-box | grep -c SELF-FENCE` prints
   `0`;
 - `https://chat.example.net/` answers `200` from a tailnet device;
@@ -963,9 +1037,10 @@ Backups use [restic](https://restic.net), a widely used open-source
 backup tool. It encrypts everything in the box before it leaves, sends
 only what changed since the last backup, and checks what it stored.
 
-Fragment's databases are consistent only while it is stopped. So each
-night a timer stops Fragment, takes one snapshot of the box, and starts
-Fragment again: a few minutes down. Then, with Fragment running, old
+Fragment's databases are consistent only while it is stopped, and
+macrofiche tidies its repositories while it is idle. So each night a
+timer stops Fragment and macrofiche, takes one snapshot of the box, and
+starts them again: a few minutes down. Then, with Fragment running, old
 snapshots are dropped, the first copy is checked, and the new snapshot
 is copied off site. [operate.md](operate.md#backups) says
 what a backup holds.
@@ -1036,7 +1111,9 @@ Everything in this step runs in the box, as root: `sudo -i`.
    FRAGMENT_BOX_BACKUP=/etc/fragment-box/backup
    FRAGMENT_BOX_RELEASE=/opt/fragment-box/current
    FRAGMENT_BOX_SANDCASTLE=<the folder Step 4 built sandcastle in>
+   FRAGMENT_BOX_MACROFICHE=/home/fragment.guest/fragment-box/bin/macrofiche
    FRAGMENT_BOX_PORT=8790
+   FRAGMENT_BOX_STORE_PORT=8792
    ```
 
    Some services also need `AWS_DEFAULT_REGION` (Cloudflare R2's is
@@ -1049,6 +1126,8 @@ Everything in this step runs in the box, as root: `sudo -i`.
    ```
    # Fragment's data, and its secrets: the host secret seals every person's Vault
    /var/lib/fragment-box
+   # every app's source and history: macrofiche's state (Step 6)
+   /home/fragment.guest/fragment-box/macrofiche/state
    # Fragment's settings; the box's secrets and certificate
    /etc/fragment-box/box.jsonc
    /home/fragment.guest/fragment-box
@@ -1078,16 +1157,19 @@ Everything in this step runs in the box, as root: `sudo -i`.
    ```
    # Fragment's releases: installed again at restore, from Finite's file
    /home/fragment.guest/fragment-box/fragment-box-*.tar.gz*
+   # macrofiche and its git: built again at Step 6, at the commit the backup names
+   /home/fragment.guest/fragment-box/bin
+   /home/fragment.guest/fragment-box/macrofiche/git-2.55.0
    # logs, by name: OpenBao's data folder holds .log files that are data
    /var/lib/fragment-box/logs
    /var/lib/fragment-box/openbao/openbao.log
    ```
 
 6. **Write `/usr/local/sbin/fragment-box-backup`** (mode 0755). It
-   refuses to back up while Fragment runs, or when a path in `paths`
-   matches nothing (restic alone would skip it and still succeed). It
-   records which Fragment release (and its celld) and sandcastle commit
-   wrote the data, beside it. A snapshot restic saved without reading every file is tagged
+   refuses to back up while Fragment or macrofiche runs, or when a path
+   in `paths` matches nothing (restic alone would skip it and still
+   succeed). It records which Fragment release (and its celld), and which
+   commits of sandcastle and macrofiche, wrote the data, beside it. A snapshot restic saved without reading every file is tagged
    `fragment-box-unfinished`: it is never kept, copied or restored, and
    the next tidy drops it.
 
@@ -1106,12 +1188,15 @@ Everything in this step runs in the box, as root: `sudo -i`.
 
    case "${1:-}" in
    backup)
-       # Fragment's databases are whole only while it is stopped
-       listening=$(ss -Hltn "sport = :$FRAGMENT_BOX_PORT")
-       if [ -n "$listening" ]; then
-           echo "Fragment is running (port $FRAGMENT_BOX_PORT is open): stop it first" >&2
-           exit 1
-       fi
+       # Fragment's databases are whole only while it is stopped, and
+       # macrofiche's repositories while it is
+       for port in "$FRAGMENT_BOX_PORT" "$FRAGMENT_BOX_STORE_PORT"; do
+           listening=$(ss -Hltn "sport = :$port")
+           if [ -n "$listening" ]; then
+               echo "Fragment or macrofiche is running (port $port is open): stop both first" >&2
+               exit 1
+           fi
+       done
        # every path named must be here: restic skips a missing one, and succeeds
        while read -r path || [ -n "$path" ]; do
            case "$path" in '' | '#'*) continue ;; esac
@@ -1124,7 +1209,8 @@ Everything in this step runs in the box, as root: `sudo -i`.
        commit() { git -c safe.directory="$1" -C "$1" rev-parse HEAD; }
        fragment=$("$FRAGMENT_BOX_RELEASE/bin/fragment-box" version)
        sandcastle=$(commit "$FRAGMENT_BOX_SANDCASTLE")
-       printf '%s\nsandcastle %s\n' "$fragment" "$sandcastle" > "$conf/versions"
+       macrofiche=$(readlink -f "$FRAGMENT_BOX_MACROFICHE")
+       printf '%s\nsandcastle %s\nmacrofiche %s\n' "$fragment" "$sandcastle" "$macrofiche" > "$conf/versions"
        # a snapshot counts only once restic read every file: one it saved
        # with files it couldn't read (exit 3) keeps the "unfinished" tag
        restic backup --host fragment-box --tag fragment-box-unfinished \
@@ -1151,17 +1237,18 @@ Everything in this step runs in the box, as root: `sudo -i`.
    ```
 
 7. **Write the three units.** `/etc/systemd/system/fragment-box-backup.service`
-   stops Fragment while it runs, and starts it again when it ends,
-   whether the backup worked or not. A backup that takes more than two
-   hours is stopped, so Fragment is never down longer than that:
+   stops Fragment and macrofiche while it runs, and starts them again
+   when it ends, whether the backup worked or not. A backup that takes
+   more than two hours is stopped, so Fragment is never down longer than
+   that:
 
    ```ini
    [Unit]
-   Description=Back up the Fragment box (Fragment stopped meanwhile)
-   Conflicts=fragment-box.service
-   After=fragment-box.service
-   OnSuccess=fragment-box.service fragment-box-backup-tidy.service
-   OnFailure=fragment-box.service
+   Description=Back up the Fragment box (Fragment and macrofiche stopped meanwhile)
+   Conflicts=fragment-box.service macrofiche.service
+   After=fragment-box.service macrofiche.service
+   OnSuccess=macrofiche.service fragment-box.service fragment-box-backup-tidy.service
+   OnFailure=macrofiche.service fragment-box.service
 
    [Service]
    Type=oneshot
@@ -1220,9 +1307,9 @@ Everything in this step runs in the box, as root: `sudo -i`.
    two hours, take the first one by hand, with no time limit:
 
    ```sh
-   systemctl stop fragment-box
+   systemctl stop fragment-box macrofiche
    fragment-box-backup backup     # with the env loaded, as above
-   systemctl start fragment-box
+   systemctl start macrofiche fragment-box
    fragment-box-backup tidy       # checks it, and copies it off site
    ```
 

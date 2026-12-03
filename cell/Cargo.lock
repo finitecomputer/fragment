@@ -445,6 +445,7 @@ dependencies = [
  "fragment-proto",
  "httparse",
  "libc",
+ "p256",
  "reqwest",
  "rusqlite",
  "serde_json",

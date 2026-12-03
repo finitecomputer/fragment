@@ -330,11 +330,11 @@ pub fn sessions(s: &mut Suite, api: &Api) -> Result<()> {
 
     // replay: the same import again adds nothing and commits nothing
     let repo = status.body["repo"].as_str().unwrap_or("").to_string();
-    let packs = s.fake.requests(&repo, "POST commit-pack");
+    let packs = s.mark(&repo);
     let again = s.cli_json(api, &home, &["session", "import", &path(&root.join("chats")), "--json"])?;
     s.ok(
         "the same import again adds nothing twice and commits nothing",
-        again["archive"] == name.as_str() && again["made"] == false && again["added"] == 0 && again["unchanged"] == 3 && s.fake.requests(&repo, "POST commit-pack") == packs,
+        again["archive"] == name.as_str() && again["made"] == false && again["added"] == 0 && again["unchanged"] == 3 && s.commits_since(&repo, &packs) == 0,
         &again,
     );
 
@@ -424,9 +424,13 @@ pub fn sessions(s: &mut Suite, api: &Api) -> Result<()> {
     // deployment's (this fleet's own, on a hosted run its zone's)
     let owners = api.signed(&keys, "GET", "/api/fragments", None)?.body["limits"].clone();
     let blob = fragment_proto::limits::BLOB_MAX_BYTES;
+    let want_store_part = owners["uploadMaxBytes"].as_u64().map(|o| o.min(fragment_proto::limits::UPLOAD_MAX_BYTES_DEFAULT));
     s.ok(
-        "an agent's list, acting for its owner, says its files may be a blob's size, past its owner's bound",
-        theirs.body["limits"] == json!({ "uploadMaxBytes": blob, "filesPerMessage": fragment_proto::limits::FILES_PER_MESSAGE })
+        "an agent's list, acting for its owner, says its files may be a blob's size, past its owner's bound, with the same store part size",
+        theirs.body["limits"]["uploadMaxBytes"] == blob
+            && theirs.body["limits"]["filesPerMessage"] == fragment_proto::limits::FILES_PER_MESSAGE
+            && theirs.body["limits"]["storePartBytes"].as_u64() == want_store_part
+            && owners["storePartBytes"].as_u64() == want_store_part
             && (s.hosted() || owners["uploadMaxBytes"] == crate::UPLOAD_MAX_BYTES)
             && owners["uploadMaxBytes"].as_u64().is_some_and(|o| o < blob),
         json!({ "agent": theirs.body["limits"], "owner": owners }),
