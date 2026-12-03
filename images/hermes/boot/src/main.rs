@@ -698,8 +698,7 @@ fn write_credentials(a: &Agent, home: &Path, ids: Option<(u32, u32)>) {
 /// profile, so what its tools write is the work the computer saves on its
 /// own (docs/computers.md, "Data and the restore gate"). A `home` or scratch that had
 /// something in it is set aside, unmoved (`hermes::link_into_work`); a
-/// browser profile that is a directory already stays where it is. A lock
-/// in it that no live browser holds is removed (`desktop::unlock_stale`).
+/// browser profile that is a directory already stays where it is.
 fn work_dirs(profile: &Path, a: &Agent, ids: Option<(u32, u32)>) {
     let work = hermes::work_dir(&a.fragment);
     let browser = hermes::browser_dir(&a.fragment);
@@ -736,15 +735,6 @@ fn work_dirs(profile: &Path, a: &Agent, ids: Option<(u32, u32)>) {
         Ok(m) if m.file_type().is_symlink() => {}
         Ok(_) => ev!("profile.browser_kept", { "agent": a.fragment, "why": "its browser profile is a directory of the profile's already" }),
         Err(e) => ev!("profile.work_failed", { "agent": a.fragment, "error": e.to_string() }),
-    }
-    // The lock a browser of its last life left in its saved profile goes
-    // before anything starts one (desktop.rs, `unlock_stale`): in the
-    // directory its browser uses, the work's, or the profile's own.
-    let used = if std::fs::symlink_metadata(&link).is_ok_and(|m| m.is_dir()) { &link } else { &browser };
-    match desktop::unlock_stale(used, &[link.as_path(), browser.as_path()], Path::new("/proc")) {
-        Ok(Some(lock)) => ev!("profile.browser_unlocked", { "agent": a.fragment, "lock": lock }),
-        Ok(None) => {}
-        Err(e) => ev!("profile.work_failed", { "agent": a.fragment, "error": format!("its browser's lock: {e}") }),
     }
 }
 
@@ -1597,6 +1587,14 @@ async fn boot_main() {
     trust_ca();
     let home = home();
     let ids = hermes_ids();
+    // The browser locks the last life left in the saved profiles go before
+    // anything here can start a browser (desktop.rs, `unlock_saved`).
+    for (profile, unlocked) in desktop::unlock_saved(Path::new("/data"), &desktop::saved_browsers(), Path::new("/proc")) {
+        match unlocked {
+            Ok(lock) => ev!("boot.browser_unlocked", { "profile": profile, "lock": lock }),
+            Err(e) => ev!("boot.browser_unlock_failed", { "profile": profile, "error": e }),
+        }
+    }
     // the agents' Python environment, made or mended beside the start
     tokio::task::spawn_blocking(move || python_env(ids));
     let api = Api::new(&env("FRAGMENT_API").unwrap_or_else(|| "http://api.fragment.internal".into())).unwrap_or_else(|e| fail(&e));

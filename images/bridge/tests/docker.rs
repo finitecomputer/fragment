@@ -2553,7 +2553,7 @@ async fn a_regular_browser_is_shared_by_the_desktop_and_tools() {
 /// its browser up (a sleep within its desktop's idle bound, or a stop cut
 /// short) wakes in another container, another host, its profile carrying
 /// Chromium's `SingletonLock` with the last host's name and pid. Before the
-/// boot removed it (`desktop::unlock_stale`), that wake's first browse
+/// boot removed it (`desktop::unlock_saved`), that wake's first browse
 /// failed (Hermes' launcher: "in use by a Chromium in another
 /// environment"), and so did every browse after it, until the agent deleted
 /// the lock itself. Method: a browse, then the platform's hold and save
@@ -2596,16 +2596,13 @@ async fn a_saved_browser_lock_never_keeps_the_next_lifes_browser_from_starting()
     within(&fake, &chat, &c, 180_000, "Hermes' bridge to follow its chat again", |w| w.live_sockets() >= 2).await;
     let t = Instant::now();
     let navigated = tool_said(&fake, &chat, &c, "browse: https://example.com").await;
-    let took = t.elapsed();
+    eprintln!("lock: the next life's first browse took {} ms: {navigated}", t.elapsed().as_millis());
     let browser = desktop_browser(&c, profile);
-    let title = tool_said(&fake, &chat, &c, "inspect browser: document.title").await;
-    eprintln!("lock: the next life's first browse took {} ms: {navigated}; the page's title: {title}", took.as_millis());
-    assert!(browser.is_object() && title.contains("Example Domain"), "the next life's first browse starts its browser and opens the page: {browser}; {navigated}; {title}\n{}", told(&fake, &chat, &c));
+    assert!(browser.is_object() && navigated.contains("\"success\": true") && navigated.contains("Example Domain"), "the next life's first browse starts its browser and opens the page: {browser}; {navigated}\n{}", told(&fake, &chat, &c));
     let now = c.exec_out(&["readlink", &lock]).trim().to_string();
     assert!(now != held && now.starts_with(&format!("{}-", c.exec_out(&["hostname"]).trim())), "this life's browser holds the profile: {now:?}");
-    let unlocked: Vec<serde_json::Value> = events_since(&c.logs(), 0).into_iter().filter(|e| e["event"] == "profile.browser_unlocked").collect();
-    assert_eq!(unlocked.len(), 1, "the boot removed the last life's lock once: {unlocked:?}");
-    assert_eq!((unlocked[0]["agent"].as_str(), unlocked[0]["lock"].as_str()), (Some(profile), Some(held.as_str())));
+    let unlocked: Vec<serde_json::Value> = events_since(&c.logs(), 0).into_iter().filter(|e| e["event"].as_str().is_some_and(|n| n.starts_with("boot.browser_unlock"))).collect();
+    assert_eq!(unlocked, vec![json!({ "at": unlocked[0]["at"], "event": "boot.browser_unlocked", "profile": format!("/work/{profile}/browser-profile"), "lock": held })], "the boot removed the last life's lock, and only that");
 }
 
 /// A page server on the computer (127.0.0.1:8770): `/set?v=<v>` sets the

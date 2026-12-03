@@ -1570,8 +1570,9 @@ What our Hermes image guarantees beyond the contract:
   it first, as a person would, its cookies written. A computer saved or
   stopped with it up keeps Chromium's lock in that profile, naming a
   browser of its last life, which kept every later browser from starting
-  (FIN-1054): each start removes a lock no live browser holds before
-  anything starts one (`desktop::unlock_stale`). A link opened on the
+  (FIN-1054): each start, before anything can start a browser, removes
+  such a lock from every browser profile a save keeps
+  (`desktop::unlock_saved`). A link opened on the
   desktop (a terminal's sign-in, `xdg-open`) opens there too: it is the
   desktop's default web browser, so no dialog asks which (FIN-351).
 
