@@ -331,6 +331,7 @@ macrofiche holds only the key's public half. Make the pair once:
 openssl pkey -in ~/fragment-box/secrets/codestore-key.pem -pubout \
   -out ~/fragment-box/macrofiche/fragment-box.pub.pem
 echo $HOME     # the box's home folder, used below
+id -un; id -gn # the user and group macrofiche runs as
 ```
 
 Write `~/fragment-box/macrofiche/macrofiche.json`, with that home folder
@@ -344,7 +345,8 @@ in each path:
            "keys": [{"pem_file": "/home/fragment.guest/fragment-box/macrofiche/fragment-box.pub.pem"}]}]}
 ```
 
-Write `/etc/systemd/system/macrofiche.service`:
+Write `/etc/systemd/system/macrofiche.service`, with the user and group
+`id -un` and `id -gn` print, and that home folder in `ExecStart`:
 
 ```ini
 [Unit]
