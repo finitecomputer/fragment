@@ -457,11 +457,12 @@ for word in "$@"; do
 done
 exec /opt/hermes/bin/hermes "$@"
 EOF
-# Tunnels are not allowed on a computer (FIN-980; boot/src/hermes.rs,
-# `TUNNELS`): a tunnel exposes its owner's accounts and credit to
-# whoever finds the app behind it. The image ships none, and `cloudflared`
-# and `ngrok` by name say so and what does the job instead, `fragment
-# deploy`. A nudge, not a wall: root can still install a real one.
+# Tunnels are not allowed on a computer (FIN-980): a tunnel exposes its
+# owner's accounts and credit to whoever finds the app behind it. The
+# image ships none, and `cloudflared` and `ngrok` by name say so and what
+# does the job instead, `fragment deploy`: an agent learns the rule when
+# it runs one, as some of Hermes' bundled skills tell it to. A nudge, not
+# a wall: root can still install a real one.
 COPY images/hermes/no-tunnel /usr/local/bin/cloudflared
 COPY images/hermes/no-tunnel /usr/local/bin/ngrok
 # The computer's Python environment, active in every login shell, as each

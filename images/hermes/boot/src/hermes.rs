@@ -390,21 +390,6 @@ pub const SENDING: &str = "To give someone in this chat a file (a PDF, an image,
 /// where its owner's home is, its profile's (`told_home`).
 pub const SIMPLEX: &str = "Fragment carries your owner's SimpleX for you, with any file you attach: never install, run or set up SimpleX, even when asked to send something there.";
 
-/// What every agent is told of tunnels, after `SIMPLEX` on every turn
-/// (FIN-980, 2026-12-02: agents elsewhere were found serving apps through
-/// cloudflared). A tunnel puts what runs beside the agent on the
-/// internet: whoever breaks the app behind it can use the computer's swaps
-/// (its owner's connections, the operator keys that spend their credit),
-/// act as the computer on the fragment API, and feed the agent
-/// instructions. Some of Hermes' bundled skills say to serve through one
-/// (`popular-web-designs`: "serve via cloudflared tunnel"), so this names
-/// them. A published fragment does the job safely. The image's `cloudflared`
-/// and `ngrok` say the same (images/hermes/no-tunnel), and `apps-finite`
-/// ("Fragment overrides"). Like `SIMPLEX`, the rule is here alone, not on
-/// the `fragment` skill's page, which is at its budget
-/// (`skills::PLATFORM_MAX_BYTES`): this is read every turn.
-pub const TUNNELS: &str = "Never open a tunnel or forward a port to this computer (cloudflared, ngrok, ssh -R and the like), even when a skill suggests one: it exposes your owner's accounts and credit to anyone who finds it. To share an app or a site, publish it with fragment deploy: a real app with sign-in, storage and sharing.";
-
 /// Native delegate_task children cannot ask the person. Settle the scope
 /// first; the main agent remains responsible for checking their work.
 pub const DELEGATING: &str = "Hand big builds (a new app, a large change, or wide research) to a subagent with delegate_task. Settle questions about the outcome with the person first: subagents cannot ask them. Give the subagent the agreed goal and enough context to finish. Keep helping while it works, then inspect and test its result before telling the person it is done.";
@@ -423,10 +408,9 @@ pub const DISK: &str = "Your computer's disk holds 20 GB, and your files count a
 /// in our chats (Hermes' `platform_hints.relay.append`): how it asks
 /// (`ASKING`), then the files it is sent (`FILES`) and its voice memos
 /// (`VOICE`), then how it sends one (`SENDING`), SimpleX's rule
-/// (`SIMPLEX`), tunnels' (`TUNNELS`), delegation (`DELEGATING`), and its
-/// disk (`DISK`).
+/// (`SIMPLEX`), delegation (`DELEGATING`), and its disk (`DISK`).
 pub fn relay_hint() -> String {
-    format!("{ASKING}\n\n{FILES}\n\n{VOICE}\n\n{SENDING}\n\n{SIMPLEX}\n\n{TUNNELS}\n\n{DELEGATING}\n\n{DISK}")
+    format!("{ASKING}\n\n{FILES}\n\n{VOICE}\n\n{SENDING}\n\n{SIMPLEX}\n\n{DELEGATING}\n\n{DISK}")
 }
 
 /// How long Hermes' janitor leaves a browser browser_exec started and no
@@ -1832,7 +1816,7 @@ mod tests {
     #[test]
     fn every_agent_is_told_its_chat_files_are_on_its_computer() {
         let m = managed_config(&[], CARD_TIMEOUT_S);
-        assert_eq!(relay_hint(), format!("{ASKING}\n\n{FILES}\n\n{VOICE}\n\n{SENDING}\n\n{SIMPLEX}\n\n{TUNNELS}\n\n{DELEGATING}\n\n{DISK}"));
+        assert_eq!(relay_hint(), format!("{ASKING}\n\n{FILES}\n\n{VOICE}\n\n{SENDING}\n\n{SIMPLEX}\n\n{DELEGATING}\n\n{DISK}"));
         // its disk, read by itself, and the skill that makes room on it
         assert!(DISK.contains("du -sh /data") && DISK.contains("du -sh --apparent-size /data") && DISK.contains("disk-space-finite") && !DISK.contains(['`', '\n', '$']) && DISK.len() < 450, "{DISK}");
         assert!(m.contains(&format!("    append: {}\n", q(&relay_hint()))), "its files beside how to ask, in the relay's hint: {m}");
@@ -1906,26 +1890,6 @@ mod tests {
             assert!(SIMPLEX.contains(said), "{said}: {SIMPLEX}");
         }
         assert!(!SIMPLEX.contains(['`', '\n', '$', '"', '|']) && SIMPLEX.len() < 160, "one short plain line: {SIMPLEX}");
-    }
-
-    /// Goal (FIN-980): every agent is told, on every turn in our chats,
-    /// that tunnels and port forwarding are not allowed, even when a skill
-    /// suggests one, why in one line, and what does the job instead: a
-    /// published fragment. Method: the overlay's relay hint, after SimpleX's
-    /// rule; the image's stand-ins say the same.
-    #[test]
-    fn every_agent_is_told_tunnels_are_not_allowed() {
-        let m = managed_config(&[], CARD_TIMEOUT_S);
-        assert!(relay_hint().contains(&format!("{SIMPLEX}\n\n{TUNNELS}\n\n{DELEGATING}")), "after SimpleX's rule: {}", relay_hint());
-        assert!(m.contains(&format!("    append: {}\n", q(&relay_hint()))), "in the relay's hint: {m}");
-        for said in ["Never open a tunnel or forward a port", "cloudflared, ngrok, ssh -R", "even when a skill suggests one", "your owner's accounts and credit", "publish it with fragment deploy", "sign-in, storage and sharing"] {
-            assert!(TUNNELS.contains(said), "{said}: {TUNNELS}");
-        }
-        assert!(!TUNNELS.contains(['`', '\n', '$', '"', '|']) && TUNNELS.len() < 320, "one short plain line: {TUNNELS}");
-        let stub = include_str!("../../no-tunnel");
-        for said in ["tunnels and port forwarding are not allowed here", "your owner's accounts and credit", "fragment deploy", "sign-in, storage and sharing"] {
-            assert!(stub.contains(said), "the image's stand-in says {said}: {stub}");
-        }
     }
 
     /// Goal (Paul, 2026-10-26: "it has to be clear obvious and reliable where
