@@ -339,7 +339,12 @@ refuses to.
 - `systemctl is-active macrofiche` prints `active`;
 - `curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8792/api/repos`
   prints `401` within a few seconds of the start: macrofiche answers, and
-  refuses a call Fragment didn't sign.
+  refuses a call Fragment didn't sign;
+- a second one on the same state folder refuses at once, while the
+  service runs: `~/fragment-box/bin/macrofiche serve --config
+  ~/fragment-box/macrofiche/macrofiche.json` exits with `macrofiche.lock
+  is held`. If it starts serving instead, stop it (Ctrl-C): that
+  macrofiche is older than the commit Finite gives, so build that commit.
 
 ## Step 7. Names, DNS and the certificate
 
