@@ -81,6 +81,7 @@ bound Manifest.files range u64
 bound Manifest.left default []
 bound Manifest.left_more default null
 bound Manifest.left_more range u64
+bound Manifest.restricted_folders default []
 bound Manifest.simplex default false
 bound Manifest.zip_bytes range u64
 bound Member.addedAt range i64
@@ -132,6 +133,8 @@ bound Report.seq range u64
 bound Report.step default null
 bound Report.why default null
 bound Reported.attempt range u32
+bound RestrictedBrain.members range u32
+bound RestrictedFolder.readers default []
 bound Roster.observed_ms range i64
 bound RosterAgent.brains default []
 bound RosterAgent.last_active_ms default null
@@ -381,6 +384,7 @@ field Manifest.left optional array<LeftBehind>
 field Manifest.left_more optional integer|null
 field Manifest.old required string
 field Manifest.phase required Phase
+field Manifest.restricted_folders optional array<RestrictedBrain>
 field Manifest.simplex optional boolean
 field Manifest.zip_bytes required integer
 field Manifest.zip_sha256 required string
@@ -484,6 +488,12 @@ field Report.why optional string|null
 field Reported.attempt required integer
 field Reported.state required MoveState
 field Reported.taken required boolean
+field RestrictedBrain.brain required string
+field RestrictedBrain.folders required array<RestrictedFolder>
+field RestrictedBrain.members required integer
+field RestrictedFolder.access required string
+field RestrictedFolder.path required string
+field RestrictedFolder.readers optional array<string>
 field Roster.observed_ms required integer
 field Roster.people required array<RosterPerson>
 field Roster.snapshot required string
@@ -1001,6 +1011,8 @@ type PutSecret in object closed
 type Reason out enum open
 type Report in object
 type Reported out object
+type RestrictedBrain both object
+type RestrictedFolder both object
 type Role out enum
 type Roster in object
 type RosterAgent in object

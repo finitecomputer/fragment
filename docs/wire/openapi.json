@@ -1878,6 +1878,14 @@
           "phase": {
             "$ref": "#/components/schemas/Phase"
           },
+          "restricted_folders": {
+            "default": [],
+            "description": "Restricted folders of organization Brains carried in this stage\n(FIN-902): folders whose access on finite-brain is narrower than the\nfull team, so the importer leaves them out of a wider team Brain by\ndefault unless explicitly included.",
+            "items": {
+              "$ref": "#/components/schemas/RestrictedBrain"
+            },
+            "type": "array"
+          },
           "simplex": {
             "default": false,
             "description": "It carries its owner's SimpleX chat (docs/migrations.md, \"SimpleX in\na stage\"), which runs only on a computer that stays on: its\nperson's comped `seat` is made always-on as it completes.",
@@ -2976,6 +2984,62 @@
         ],
         "type": "object",
         "x-fragment-direction": "out"
+      },
+      "RestrictedBrain": {
+        "description": "Restricted folders of one organization Brain carried in a stage (FIN-902).",
+        "properties": {
+          "brain": {
+            "description": "The Brain's id (`workspace/finitebrain/<brain>`).",
+            "type": "string"
+          },
+          "folders": {
+            "description": "Folders whose audience is narrower than all members of the Brain.",
+            "items": {
+              "$ref": "#/components/schemas/RestrictedFolder"
+            },
+            "type": "array"
+          },
+          "members": {
+            "description": "Total members of the organization Brain on finite-brain.",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "brain",
+          "members",
+          "folders"
+        ],
+        "type": "object",
+        "x-fragment-direction": "both"
+      },
+      "RestrictedFolder": {
+        "description": "One folder of an organization Brain with narrower access than all members.",
+        "properties": {
+          "access": {
+            "description": "Access mode on finite-brain (`restricted`, `admin_only`, `owner`).",
+            "type": "string"
+          },
+          "path": {
+            "description": "Folder path relative to the Brain's root (no leading slash).",
+            "type": "string"
+          },
+          "readers": {
+            "default": [],
+            "description": "Resolved emails (or user IDs when unresolved) granted access.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "path",
+          "access"
+        ],
+        "type": "object",
+        "x-fragment-direction": "both"
       },
       "Role": {
         "description": "A member's role in a fragment. `Public` is the floor anyone who can see\nthe fragment holds; the others are granted. Ordered weakest first.",
