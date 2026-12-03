@@ -287,6 +287,35 @@ test("an agent whose home is its own chat: its routines run there", async () => 
   assert.equal(w.homes.routineChatOf(AGENT.fragment)?.name, ownChat.name);
 });
 
+// Alex's review of #1637: when an earlier agent left a same-label chat listed
+// first, `routineChatOf` filters by membership before selecting — for both an
+// ordinary home and the own-chat fallback after a SimpleX door lookup confirms
+// there is no door.
+test("routineChatOf skips a same-label chat without the agent for both ordinary home and SimpleX no-door fallback", async () => {
+  const staleOwn = { name: "maple-chat--old1", kind: "chat", agents: ["npub1earlier"] };
+  const ownChat = chat("maple-chat--g7h8");
+
+  // Ordinary home: stale match first, valid match second.
+  const ordinary = moveWorld([staleOwn, ownChat]);
+  assert.equal(ordinary.homes.routineChatOf(AGENT.fragment), null, "its home unknown: no chat");
+  ordinary.reads[0]({});
+  await settle();
+  assert.equal(ordinary.homes.routineChatOf(AGENT.fragment)?.name, ownChat.name, "ordinary home finds the agent's own chat past a stale same-label match");
+  assert.equal(ordinary.homes.moveChatOf(AGENT.fragment)?.name, ownChat.name);
+
+  // SimpleX home with no bound door: stays null while door lookup is out, then
+  // falls back to the agent's own chat past the stale same-label match.
+  const unboundCandidate = chat("maple-simplex-2--d1d2");
+  const fallback = moveWorld([staleOwn, ownChat, unboundCandidate]);
+  assert.equal(fallback.homes.routineChatOf(AGENT.fragment), null, "its home unknown: no chat");
+  fallback.reads[0]({ home: "simplex" });
+  await settle();
+  assert.equal(fallback.homes.routineChatOf(AGENT.fragment), null, "still none while its door is looked for");
+  fallback.door(null);
+  await settle();
+  assert.equal(fallback.homes.routineChatOf(AGENT.fragment)?.name, ownChat.name, "SimpleX fallback finds the agent's own chat past a stale same-label match");
+});
+
 // Codex's review of #1637: a door look that failed says nothing of where
 // a routine ran, nor does one asked again until it answers: no chat then.
 test("a SimpleX home whose door look failed, or is asked again, names no chat until a look answers", async () => {

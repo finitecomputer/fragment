@@ -721,6 +721,7 @@ export function createAgentHomes({ el, icon, named, actionLine, settingLabel, mo
     const id = [...agents().values()].find((a) => a.fragment === agent)?.identity;
     return !!f && !!id && (f.agents ?? []).includes(id);
   };
+  const ownChatOf = (agent) => chats().find((f) => own(f) && labelOf(f.name) === `${labelOf(agent)}-chat` && inIt(agent, f)) ?? null;
   // Where a routine of `agent`'s naming no chat runs now, as its bridge
   // homes one (`driver.rs` `home_of`): its home chat, once its home is
   // known (read from agent.json while unknown) and, a SimpleX home, its
@@ -736,13 +737,15 @@ export function createAgentHomes({ el, icon, named, actionLine, settingLabel, mo
       lookForDoor(agent);
       const look = doorLooks.get(agent);
       if (!look || look.failed || looking.has(agent)) return null;
+      const door = look.door ? (chats().find((f) => f.name === look.door) ?? null) : null;
+      const sx = (inIt(agent, door) ? door : null) ?? simplexChatOf(agent);
+      if (sx) return sx;
     }
-    const home = homeChatOf(agent);
-    return inIt(agent, home) ? home : null;
+    return ownChatOf(agent);
   };
   // The chat a Yes into `agent`, one of the person's, names for its import
   // to run in: its own chat (`<label>-chat`), else where its routines run.
-  const moveChatOf = (agent) => chats().find((f) => own(f) && labelOf(f.name) === `${labelOf(agent)}-chat` && inIt(agent, f)) ?? routineChatOf(agent);
+  const moveChatOf = (agent) => ownChatOf(agent) ?? routineChatOf(agent);
   function homeMark(f) {
     const agent = [...agents().values()].find((a) => homes.has(a.fragment) && homeChatOf(a.fragment)?.name === f.name)?.fragment;
     if (!agent) return [];
