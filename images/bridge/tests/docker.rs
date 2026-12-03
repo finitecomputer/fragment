@@ -27,6 +27,10 @@ use serde_json::json;
 use support::fake::{person, Fake};
 use support::model::{Model, CHEAP_ID, FALLBACK_ID, ROUTE_FALLBACK_ID};
 
+/// Holds when /var/lib/apt/lists has no package index (its `partial/` and
+/// `lock` may stay).
+const NO_APT_LISTS: &str = "! find /var/lib/apt/lists -type f -name '*Packages*' | grep -q .";
+
 /// An install for the session, offline (as the e2e's hermes lane has it):
 /// a package Hermes builds and installs through apt as root, and a program
 /// it puts in /usr/local/bin as root; then both run, on one line.
@@ -687,6 +691,10 @@ async fn the_hermes_image() {
         assert!(reply["text"].as_str().unwrap_or("").contains("hello-from-apt hello-from-usr-local"), "installed as root, and run: {reply}");
     });
     assert!(c.exec(&["dpkg", "-s", "fragment-hello"]), "installed as a package, through apt");
+    // and the image keeps no package lists (the Dockerfile's last apt
+    // install removes them): an install from Debian's archive runs
+    // `apt-get update` first
+    assert!(c.exec(&["sh", "-c", NO_APT_LISTS]), "no apt package lists in the image");
     assert!(!c.exec(&["/command/s6-setuidgid", "hermes", "sh", "-c", "echo x > /usr/local/bin/fragment-hi"]), "the system's directories stay root's: an install goes through sudo");
     // and `sudo npm install -g` installs where its terminal runs programs
     // from, not into Hermes' tool store (npm's own prefix since Hermes' PM)
