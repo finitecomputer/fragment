@@ -87,7 +87,9 @@ mod tests {
         assert_eq!(uses(&files, "SignedIn { person"), only("vault.rs", 1), "a SignedIn is made in SignedIn::of alone");
         assert!(vault.contains("pub(crate) fn of(bound: crate::auth::Bound,"), "from a Bound");
         // one begun before the move is its computer's, asked through vault.rs `signed_in` alone
-        assert_eq!(uses(&files, "\"computer/signed-in\""), only("computer.rs", 2), "the computer's signed-in is asked through signed_in alone (and answered by the computer)");
+        // (its route defined once, with the computer's calls: computer/calls.rs)
+        assert_eq!(uses(&files, "\"/computer/signed-in\""), only("computer/calls.rs", 1), "the computer's signed-in route is defined once");
+        assert_eq!(uses(&files, "calls::SignedIn {"), only("computer.rs", 1), "the computer's signed-in is asked through signed_in alone (and answered by the computer)");
         assert_eq!(uses(&files, "computer::signed_in("), only("vault.rs", 1), "the computer's signed-in is asked for a sign-in its person's Vault holds none of");
         assert!(Path::new(&crate::devstack::repo_root().join("crates/core/src/roundtrip.rs")).exists());
     }
@@ -116,7 +118,7 @@ mod tests {
     }
 
     /// Goal: a type is written as JSON once (FIN-453 M7): an answer as
-    /// `Response::from_json`, a call's body as `routed::ask_object`'s,
+    /// `Response::from_json`, a call's body as `routed::call`'s,
     /// JavaScript's as `js::to_js`, never made a `serde_json::Value` first
     /// only to be written out again. What may make one is what edits it or
     /// hands it on as one: a computer's saves and a job's trigger, fields
@@ -124,17 +126,14 @@ mod tests {
     /// content, the facet's arguments and a step's answer (jobs.rs,
     /// files.rs); the queues' messages, whose JSON stays `to_value`'s, keys
     /// sorted, byte for byte across releases (meter.rs, pipe.rs,
-    /// deliveries.rs); and
-    /// the rare calls whose body is a `Value` so `computer::ask` stays one
-    /// copy (an own key's sign-in: a body type of its own is about 1.4 KB
-    /// more of the Wasm; computer.rs). clippy cannot hold this:
+    /// deliveries.rs). clippy cannot hold this:
     /// `json!` writes through `to_value`. A `from_value` is clippy's
     /// (cell/clippy.toml). Method: the cell's source, read.
     #[test]
     fn a_type_is_made_a_value_only_to_be_edited() {
         // the name alone: `to_value::<T>(…)` is one too
         let made = uses(&cell_sources(), "to_value");
-        let edited = BTreeMap::from([("computer.rs", 2), ("deliveries.rs", 1), ("files.rs", 1), ("jobs.rs", 2), ("meter.rs", 1), ("pipe.rs", 1)].map(|(f, n)| (f.to_string(), n)));
+        let edited = BTreeMap::from([("computer.rs", 1), ("deliveries.rs", 1), ("files.rs", 1), ("jobs.rs", 2), ("meter.rs", 1), ("pipe.rs", 1)].map(|(f, n)| (f.to_string(), n)));
         assert_eq!(made, edited, "write the type as JSON once (Response::from_json, routed::ask_object, js::to_js), not as a Value written out again");
     }
 
