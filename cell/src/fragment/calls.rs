@@ -27,12 +27,9 @@ use crate::deliveries::DeliveryKind;
 
 pub(crate) const HEADER: &str = "x-fragment-call";
 
-/// A call to a fragment: `PATH` names its route, the implementing type is
-/// its body, and `Answer` is what a 200 carries.
-pub(crate) trait Call: Serialize {
-    const PATH: &'static str;
-    type Answer;
-}
+/// A call to a fragment (`routed::Call`): `PATH` names its route, the
+/// implementing type is its body, and `Answer` is what a 200 carries.
+pub(crate) use crate::routed::Call;
 
 /// A record relayed through an agent's door (channels.rs `door_checked`),
 /// checked by that agent's fragment: posted by its agent `identity`,
