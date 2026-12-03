@@ -189,14 +189,19 @@ C="$HOME/old-finite-brains/<id>" H="$HOME/home-import/home/workspace/finitebrain
 fragment home extract <source> workspace/finitebrain/<id> --to "$HOME/home-import/home" --layout <L> && \
 mkdir -p "$C" && \
 tar -C "$H" --exclude=AGENTS.md --exclude=_index.md --exclude=.keep --exclude=_wiki --exclude='*/.*' -cf - . | tar -C "$C" -xf - && \
-{ fragment home extract <source> workspace/finitebrain/<id>.json --to "$HOME/home-import/home" --layout <L> && cp "$H.json" "$C.json" && python3 -I "<profiles>/finite-computer.brains.py" copied --restricted-file "$HOME/home-import/survey.json" <id> "$C.json" "$H" || echo "no versions: this copy is compared by hand"; } && \
+{ fragment home extract <source> workspace/finitebrain/<id>.json --to "$HOME/home-import/home" --layout <L> && cp "$H.json" "$C.json" || true; } && \
+{ python3 -I "<profiles>/finite-computer.brains.py" copied --restricted-file "$HOME/home-import/survey.json" <id> "$C.json" "$H"; rc=$?; [ "$rc" -eq 0 ] || { [ "$rc" -eq 1 ] && echo "no versions: this copy is compared by hand"; }; } && \
 ls "$C" && find "$C" -type f | wc -l
 ```
 
 The copy's `<id>.json` beside it (`$HOME/old-finite-brains/<id>.json`)
-says which version of each page it holds, and which were staged as that
-version's text (`copied`, before any asset note is rewritten): keep it
-as long as the copy.
+says which version of each page it holds, which were staged as that
+version's text (`copied`, before any asset note is rewritten), and any
+`restricted_folders` from `survey.json` (saved even when the copy has no
+page versions): keep it as long as the copy. `copied` exits `1` only for
+a versionless copy (after persisting any restrictions); a `STOP` error
+(exit `2`, such as a missing or unreadable `survey.json`) fails the
+command instead of continuing.
 
 In a move, its files are kept whole in your storage too (`SKILL.md`,
 step 3). A copy that won't fit your disk's room comfortably, keep none
@@ -234,7 +239,12 @@ up at the same moment, and otherwise changes nothing. Its answer is the
 list below.
 
 It changes only what is safe to change, page by page, by the old brain's
-own versions, and only in the folders the real one shares. It brings in:
+own versions, and only in the folders the real one shares — never
+importing pages or attachments from a folder marked restricted in the
+copy's `<id>.json` (`restricted_left_out` / `unshared`), even if that
+folder was team-wide when the brain started, unless the owner explicitly
+authorizes it for that destination brain with `--include-restricted
+"<folder>"`. It brings in:
 - **added:** pages the real one doesn't have yet;
 - **updated:** pages the old brain changed after the real one's copy was
   taken, which nobody here has changed since;

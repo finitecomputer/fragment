@@ -780,3 +780,148 @@ fn restricted_folders_default_out_and_survive_copied() {
     let err = p.run(&["start", "--restricted-file", "does-not-exist.json", OLD, "founder.json", "brain", "founder"]).unwrap_err();
     assert!(err.starts_with("STOP:"), "{err}");
 }
+
+/// Goal (FIN-902, review regressions):
+/// 1. Delayed setup from a versionless reference copy (or one with no original
+///    `<id>.json`) still persists `restricted_folders` during `copied` (exit 1
+///    `NO VERSIONS`), so a later `start` without `survey.json` still removes
+///    restricted folders and their assets; a failed restrictions read exits 2
+///    (`STOP:`) and is never swallowed as "no versions" by the profile command.
+/// 2. `catch-up` honors incoming `restricted_folders` when a folder becomes
+///    restricted between two teammates' moves, skipping private page updates
+///    and withholding attachments unless explicitly opted in with
+///    `--include-restricted`.
+#[test]
+fn restricted_folders_survive_versionless_copy_and_block_newly_restricted_catch_up() {
+    let survey = json!({
+        "restricted_folders": [{
+            "brain": OLD,
+            "members": 8,
+            "folders": [{
+                "path": "Leadership",
+                "access": "restricted",
+                "readers": ["alice@org.test", "bob@org.test"]
+            }]
+        }]
+    });
+
+    // 1a. Versionless `<id>.json` (`versions: null`): `copied --restricted-file`
+    // persists `restricted_folders` before exiting 1 (`NO VERSIONS`), so a
+    // delayed `start` without `--restricted-file` still removes Leadership.
+    let v = Dir::new("restricted-versionless");
+    v.put("survey.json", &survey.to_string());
+    v.put("founder/General/a.md", "team-wide");
+    v.put("founder/Leadership/m.md", "---\nresource: raw/assets/board.pdf\n---\nprivate");
+    v.put("founder/Leadership/raw/assets/board.pdf", "board-pdf");
+    v.put("founder.json", r#"{"name": "Team", "kind": "organization", "owner": "other", "versions": null}"#);
+    let helper = std::fs::canonicalize(HELPER).expect("the helper");
+    let copied_out = Command::new("python3")
+        .args(["-I", helper.to_str().unwrap(), "copied", "--restricted-file", "survey.json", OLD, "founder.json", "founder"])
+        .current_dir(&v.0)
+        .output()
+        .unwrap();
+    assert_eq!(copied_out.status.code(), Some(1), "versionless copied exits 1 (NO VERSIONS)");
+    assert!(String::from_utf8_lossy(&copied_out.stderr).starts_with("NO VERSIONS:"));
+    let saved: Value = serde_json::from_str(&v.read("founder.json").unwrap()).unwrap();
+    assert_eq!(saved["restricted_folders"][0]["folders"][0]["path"], "Leadership");
+
+    // Delayed setup after `survey.json` is gone still leaves Leadership out.
+    v.rm("survey.json");
+    v.lay();
+    let started = v.run(&["start", OLD, "founder.json", "brain", "founder"]).unwrap();
+    assert_eq!(started["versions"], json!(false));
+    assert_eq!(started["restricted_left_out"], json!(["Leadership"]));
+    assert_eq!(started["removed"], json!(["Leadership/m.md", "Leadership/raw/assets/board.pdf"]));
+    assert_eq!(v.files("brain").into_keys().collect::<Vec<_>>(), vec!["General/a.md"]);
+
+    // 1b. Absent `<id>.json` + `survey.json`: `copied` creates `<id>.json` with
+    // `restricted_folders` and exits 1 (`NO VERSIONS`), and delayed `start` honors it.
+    let a = Dir::new("restricted-absent-json");
+    a.put("survey.json", &survey.to_string());
+    a.put("founder/General/a.md", "team-wide");
+    a.put("founder/Leadership/m.md", "private");
+    let absent_out = Command::new("python3")
+        .args(["-I", helper.to_str().unwrap(), "copied", "--restricted-file", "survey.json", OLD, "founder.json", "founder"])
+        .current_dir(&a.0)
+        .output()
+        .unwrap();
+    assert_eq!(absent_out.status.code(), Some(1));
+    a.rm("survey.json");
+    a.lay();
+    let started_a = a.run(&["start", OLD, "founder.json", "brain", "founder"]).unwrap();
+    assert_eq!(started_a["restricted_left_out"], json!(["Leadership"]));
+    assert_eq!(a.files("brain").into_keys().collect::<Vec<_>>(), vec!["General/a.md"]);
+
+    // 1c. Failed restrictions read (missing or corrupt `survey.json`) exits 2
+    // (`STOP:`), and the profile's exit-code check does NOT treat it as "no versions".
+    let bad = Dir::new("restricted-bad-read");
+    bad.put("founder/General/a.md", "team-wide");
+    bad.put("founder.json", r#"{"name": "Team", "versions": null}"#);
+    bad.put("corrupt.json", "{not valid json");
+    for rf in ["missing.json", "corrupt.json"] {
+        let out = Command::new("python3")
+            .args(["-I", helper.to_str().unwrap(), "copied", "--restricted-file", rf, OLD, "founder.json", "founder"])
+            .current_dir(&bad.0)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{rf} must exit 2 (STOP)");
+        assert!(String::from_utf8_lossy(&out.stderr).starts_with("STOP:"), "{rf}");
+        // Mirror the exact shell guard in finite-computer.md: exit 2 fails the command.
+        let shell_out = Command::new("bash")
+            .args([
+                "-c",
+                r#"python3 -I "$1" copied --restricted-file "$2" "$3" founder.json founder; rc=$?; [ "$rc" -eq 0 ] || { [ "$rc" -eq 1 ] && echo "no versions: this copy is compared by hand"; }"#,
+                "bash",
+                helper.to_str().unwrap(),
+                rf,
+                OLD,
+            ])
+            .current_dir(&bad.0)
+            .output()
+            .unwrap();
+        assert!(!shell_out.status.success(), "{rf}: shell command must fail closed");
+        assert!(!String::from_utf8_lossy(&shell_out.stdout).contains("no versions"), "{rf}: must not swallow STOP as no versions");
+    }
+
+    // 2. Folder becomes restricted between Teammate A's `start` (when Leadership
+    // was team-wide) and Teammate B's `catch-up` (when Leadership is restricted).
+    let c = Dir::new("restricted-mid-catchup");
+    let at10 = Old {
+        sequence: 10,
+        folders: vec![("General", "g", true), ("Leadership", "l", true)],
+        pages: vec![("General/a.md", "a", 1, "a1"), ("Leadership/m.md", "m", 1, "old team-wide")],
+    };
+    c.found(&at10, &[], &[]);
+    assert_eq!(c.read("brain/Leadership/m.md").as_deref(), Some("old team-wide"));
+
+    let private_rev = "---\nresource: raw/assets/board.pdf\n---\nprivate board revision";
+    let at20 = Old {
+        sequence: 20,
+        folders: vec![("General", "g", true), ("Leadership", "l", true)],
+        pages: vec![
+            ("General/a.md", "a", 2, "a2"),
+            ("Leadership/m.md", "m", 2, private_rev),
+        ],
+    };
+    c.put("survey2.json", &survey.to_string());
+    c.stage("t20", &at20, &[]);
+    c.put("t20/Leadership/raw/assets/board.pdf", "board-pdf");
+    c.run(&["copied", "--restricted-file", "survey2.json", OLD, "t20.json", "t20"]).unwrap();
+
+    // Default `catch-up` updates General/a.md, skips Leadership/m.md, withholds board.pdf.
+    let caught = c.catch_up("t20");
+    assert_eq!(caught["updated"], json!(1), "only General/a.md updates: {caught}");
+    assert_eq!(caught["unshared"], json!(["Leadership"]));
+    assert_eq!(caught["restricted_left_out"], json!(["Leadership"]));
+    assert_eq!(caught["withheld"], json!(["Leadership/raw/assets/board.pdf"]));
+    assert_eq!(caught["settled"], json!(false));
+    assert_eq!(c.read("brain/General/a.md").as_deref(), Some("a2"));
+    assert_eq!(c.read("brain/Leadership/m.md").as_deref(), Some("old team-wide"), "private revision must not reach team brain");
+    assert!(c.read("brain/Leadership/raw/assets/board.pdf").is_none(), "restricted attachment must stay out");
+
+    // Explicit `--include-restricted Leadership` authorizes catch-up into a matching destination brain.
+    let authorized = c.run(&["catch-up", "--include-restricted", "Leadership", OLD, "t20.json", "brain", "t20"]).unwrap();
+    assert_eq!(authorized["updated"], json!(1), "authorized catch-up updates Leadership/m.md: {authorized}");
+    assert!(authorized.get("restricted_left_out").is_none());
+    assert_eq!(c.read("brain/Leadership/m.md").as_deref(), Some(private_rev));
+}
