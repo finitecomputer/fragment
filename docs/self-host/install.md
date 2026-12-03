@@ -931,9 +931,11 @@ User=fragment
 Group=fragment
 ExecStart=/opt/fragment-box/current/bin/fragment-box run --config /etc/fragment-box/box.jsonc
 # A stop first saves every running agent's computer and puts it to sleep
-# (the next start wakes it again). Then it sends Ctrl-C (SIGINT) to all
-# of Fragment's processes: it stops celld, then exits cleanly
-ExecStop=/opt/fragment-box/current/bin/fragment-box stop --config /etc/fragment-box/box.jsonc
+# (the next start wakes it again), by the release that is running, which
+# after an upgrade or a rollback isn't the current one yet. Then it sends
+# Ctrl-C (SIGINT) to all of Fragment's processes: it stops celld, then
+# exits cleanly
+ExecStop=/bin/sh -c 'exec /proc/$$MAINPID/exe stop --config /etc/fragment-box/box.jsonc'
 KillMode=control-group
 KillSignal=SIGINT
 # A save takes seconds; the stop waits 14 minutes at most for them

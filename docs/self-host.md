@@ -469,7 +469,10 @@ Rolling back).
   it, and end only when they expire: a message in flight as celld stops
   comes back up to 91 minutes later.
 - **A stop saves first.** The unit's `ExecStop`, `fragment-box stop`,
-  runs before its SIGINT reaches celld. It asks the cell, signed with
+  runs before its SIGINT reaches celld, by the running release's own
+  binary (`/proc/$MAINPID/exe`: after `activate` or `rollback`, `current`
+  names another release, which may have no `stop`, or a cell without the
+  route). It asks the cell, signed with
   the box's operator key, to put every running computer to sleep as its
   owner would (`POST /api/admin/computers/sleep-running`,
   cell/src/admin/running.rs), so what each did since its last save is
@@ -478,7 +481,11 @@ Rolling back).
   wakes them (`POST /api/admin/computers/wake`). Hosted Cloudflare needs
   none of it: a deploy doesn't stop containers. A sleep, not a restart:
   a restart owes its start at once, which began on the node being
-  stopped and was cut short with it. The unit gives a stop 15 minutes
+  stopped and was cut short with it. One that starts again anyway
+  (always on, or opened by its owner) while the others sleep is put to
+  sleep again once they have, so what a stop can still cut short is the
+  moment's work before celld stops; the next start goes back to its
+  save. The unit gives a stop 15 minutes
   (`TimeoutStopSec`), and the sleeps 14 at most, one sleep's steps; a
   computer past that is said to have timed out, and stops with the
   rest.

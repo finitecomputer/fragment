@@ -7,7 +7,10 @@
 //!   to sleep as its owner puts it (`POST /api/computers/{id}/sleep`, asked
 //!   as its owner): what it did since its last save is saved, and it stops.
 //!   Nothing is asked to start: a start the stop raced would be cut short
-//!   by it. Answers which ran, and what became of each.
+//!   by it. One that starts again by itself (always on) or is woken (its
+//!   owner's tab) while the rest sleep is put to sleep again, once all
+//!   have, so what the stop can still cut short is a moment's work.
+//!   Answers which ran, and what became of each.
 //! - `POST /api/admin/computers/wake` `{people}`: each one's computer woken
 //!   as its owner wakes it (`POST /api/computers/{id}/wake`), from that
 //!   save: the ones the stop put to sleep, once the deployment runs again.
@@ -16,9 +19,12 @@
 //!
 //! A computer asleep, or that won't wake, is left as it is.
 
-use fragment_proto::computer::{ComputerPhase, ComputerView};
+use std::collections::BTreeMap;
+
+use fragment_proto::computer::ComputerPhase;
 use fragment_proto::ErrorCode;
-use futures_util::future::{join_all, select, Either};
+use futures_util::future::{select, Either};
+use futures_util::StreamExt as _;
 use serde_json::{json, Value};
 use worker::{Delay, Env, Method};
 
@@ -38,8 +44,11 @@ const WAKE_WAIT_MS: u64 = fragment_core::computer::START_DEADLINE_MS as u64;
 /// How often a computer that was going to sleep is looked at again until
 /// its sleep ended.
 const LOOK_EVERY_MS: u64 = 2_000;
-/// Computers asked at once.
+/// Computers asked at once: as one ends, the next is asked.
 const AT_ONCE: usize = 32;
+/// Times every computer is looked at: once, then again for any that
+/// started again meanwhile.
+const PASSES: usize = 2;
 /// People read, or named to wake, at most.
 const PEOPLE_MAX: usize = 100_000;
 
@@ -61,10 +70,20 @@ pub(crate) async fn sleep_running(env: &Env, by: &str) -> CellResult<Value> {
         }
     }
     let deadline = t0 + SLEEP_WAIT_MS as i64;
-    let mut computers = vec![];
-    for chunk in people.chunks(AT_ONCE) {
-        computers.extend(join_all(chunk.iter().map(|p| sleep_one(env, p, deadline))).await.into_iter().flatten());
+    // each computer's newest outcome: a second pass's, for one that ran
+    // again after its first
+    let mut outcomes: BTreeMap<String, Value> = BTreeMap::new();
+    for pass in 0..PASSES {
+        if pass > 0 && crate::js::now_ms() >= deadline {
+            break;
+        }
+        let again = pass > 0;
+        let ended: Vec<Option<Value>> = futures_util::stream::iter(people.iter()).map(|p| sleep_one(env, p, deadline, again)).buffer_unordered(AT_ONCE).collect().await;
+        for out in ended.into_iter().flatten() {
+            outcomes.insert(out["computer"].as_str().unwrap_or_default().to_string(), out);
+        }
     }
+    let computers: Vec<Value> = outcomes.into_values().collect();
     let counted = |o: &str| computers.iter().filter(|c| c["outcome"] == o).count();
     let detail = format!("{} running: {} saved, {} not saved, {} timed out, {} failed", computers.len(), counted("saved"), counted("not_saved"), counted("timed_out"), counted("failed"));
     ask_registry(env, &admin::Note { by: by.to_string(), action: "sleep-running".into(), target: "computers".into(), detail, request: None }).await?;
@@ -72,8 +91,12 @@ pub(crate) async fn sleep_running(env: &Env, by: &str) -> CellResult<Value> {
 }
 
 /// `person`'s computer put to sleep if it runs: what became of it, or
-/// nothing when it has none or runs nothing.
-async fn sleep_one(env: &Env, person: &str, deadline: i64) -> Option<Value> {
+/// nothing when it has none or runs nothing. `saved` when its sleep ended
+/// and the life it slept from lost nothing, by the platform's own account
+/// of each life (a `went_back` notice for it, past its last save: its sleep
+/// saved nothing, or its final flush did not finish); its newest save's
+/// number beside it, when it has one.
+async fn sleep_one(env: &Env, person: &str, deadline: i64, again: bool) -> Option<Value> {
     let id = fragment_core::computer::default_computer_of(person);
     let before = match view(env, person, &id).await {
         Ok(v) => v,
@@ -83,9 +106,10 @@ async fn sleep_one(env: &Env, person: &str, deadline: i64) -> Option<Value> {
     if !matches!(before.phase, ComputerPhase::Starting | ComputerPhase::Awake | ComputerPhase::Sleeping) {
         return None;
     }
-    let newest = |v: &ComputerView| v.saves.iter().map(|s| s.number).max().unwrap_or(0);
+    let newest = |v: &View| v.saves.iter().map(|s| s.number).max();
+    let lost = |v: &View| v.notices.iter().any(|n| n.kind == "went_back" && n.life == Some(before.generation) && !n.unchanged);
     let asked = async {
-        let mut answered: ComputerView = decode(crate::computer::api_as(env, person, Method::Post, &id, &[&id, "sleep"], &[]).await?).await?;
+        let mut answered: View = decode(crate::computer::api_as(env, person, Method::Post, &id, &[&id, "sleep"], &[]).await?).await?;
         // a sleep under way (its own, or one before this ask) answers as it
         // is: its end is waited for here, as the owner's page follows it
         while answered.phase == ComputerPhase::Sleeping {
@@ -95,12 +119,17 @@ async fn sleep_one(env: &Env, person: &str, deadline: i64) -> Option<Value> {
         Ok::<_, CellError>(answered)
     };
     let mut out = json!({ "person": person, "computer": id, "generation": before.generation, "phase": before.phase });
+    if again {
+        out["again"] = json!(true);
+    }
     match within(asked, deadline).await {
         Some(Ok(after)) => {
-            let saved = newest(&after) > newest(&before) && after.phase != ComputerPhase::Awake;
+            // ended: asleep, or another start since (always on, or woken)
+            let ended = after.phase != ComputerPhase::Awake || after.generation > before.generation;
+            let saved = ended && !lost(&after);
             out["outcome"] = json!(if saved { "saved" } else { "not_saved" });
-            if saved {
-                out["save"] = json!(newest(&after));
+            if let Some(n) = newest(&after).filter(|_| saved) {
+                out["save"] = json!(n);
             }
             if let Some(why) = after.why.filter(|_| !saved) {
                 out["why"] = json!(why);
@@ -133,10 +162,7 @@ pub(crate) async fn wake(env: &Env, by: &str, bytes: &[u8]) -> CellResult<Value>
     }
     let t0 = crate::js::now_ms();
     let deadline = t0 + WAKE_WAIT_MS as i64;
-    let mut computers = vec![];
-    for chunk in asked.people.chunks(AT_ONCE) {
-        computers.extend(join_all(chunk.iter().map(|p| wake_one(env, p, deadline))).await);
-    }
+    let computers: Vec<Value> = futures_util::stream::iter(asked.people.iter()).map(|p| wake_one(env, p, deadline)).buffer_unordered(AT_ONCE).collect().await;
     let awake = computers.iter().filter(|c| c["outcome"] == "awake").count();
     ask_registry(env, &admin::Note { by: by.to_string(), action: "wake".into(), target: "computers".into(), detail: format!("{} asked: {awake} awake", computers.len()), request: None }).await?;
     Ok(json!({ "computers": computers, "ms": crate::js::now_ms() - t0 }))
@@ -172,12 +198,43 @@ async fn within<T>(f: impl std::future::Future<Output = T>, deadline: i64) -> Op
     }
 }
 
+/// What this reads of a computer's view (`ComputerView`, as its owner reads
+/// it): these fields alone, so the admin Worker carries no decoder for the
+/// rest of it.
+#[derive(serde::Deserialize)]
+struct View {
+    phase: ComputerPhase,
+    generation: u64,
+    #[serde(default)]
+    why: Option<String>,
+    #[serde(default)]
+    saves: Vec<Save>,
+    #[serde(default)]
+    notices: Vec<Notice>,
+}
+
+#[derive(serde::Deserialize)]
+struct Save {
+    number: u64,
+}
+
+/// A `ComputerNotice`: its `kind`, and a `went_back`'s life and whether it
+/// changed since the save it went back to.
+#[derive(serde::Deserialize)]
+struct Notice {
+    kind: String,
+    #[serde(default)]
+    life: Option<u64>,
+    #[serde(default)]
+    unchanged: bool,
+}
+
 /// `person`'s computer `id`, as its owner reads it.
-async fn view(env: &Env, person: &str, id: &str) -> CellResult<ComputerView> {
+async fn view(env: &Env, person: &str, id: &str) -> CellResult<View> {
     decode(crate::computer::api_as(env, person, Method::Get, id, &[id], &[]).await?).await
 }
 
-async fn decode(mut res: worker::Response) -> CellResult<ComputerView> {
+async fn decode(mut res: worker::Response) -> CellResult<View> {
     let status = res.status_code();
     let bytes = res.bytes().await?;
     if !(200..300).contains(&status) {

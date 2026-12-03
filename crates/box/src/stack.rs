@@ -594,7 +594,9 @@ pub fn stop(config: &Config) -> Result<Stopped> {
             (o, _, Some(why)) => format!("{} ({why})", o.replace('_', " ")),
             (o, _, None) => o.replace('_', " "),
         };
-        lines.push(format!("{} of {}: {what}", c["computer"].as_str().unwrap_or("?"), c["person"].as_str().unwrap_or("?")));
+        // put to sleep a second time: it had started again meanwhile
+        let again = if c["again"] == true { ", put to sleep again after it started again" } else { "" };
+        lines.push(format!("{} of {}: {what}{again}", c["computer"].as_str().unwrap_or("?"), c["person"].as_str().unwrap_or("?")));
     }
     Ok(Stopped { lines, all_saved })
 }
@@ -628,9 +630,9 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 /// Once the box is up again (`run`), the computers its stop put to sleep
 /// woken, as their owners wake them (`POST /api/admin/computers/wake`),
 /// from the saves that stop made: what ran before the stop runs again, an
-/// agent's interrupted turn among it. Its list is gone once the cell
-/// answered, so a later start wakes nothing twice; kept when it did not,
-/// for the next start. A line each.
+/// agent's interrupted turn among it. Once the cell answered, its list
+/// keeps only those whose wake failed or ran out of time, for the next
+/// start; kept whole when it did not answer. A line each.
 pub fn wake_slept(state: &State, platform_url: &str) -> Result<Vec<String>> {
     let people = asleep_at_stop(state)?;
     if people.is_empty() {
@@ -638,9 +640,14 @@ pub fn wake_slept(state: &State, platform_url: &str) -> Result<Vec<String>> {
     }
     let url = format!("{}/api/admin/computers/wake", platform_url.trim_end_matches('/'));
     let answer = operator_post(state, &url, &serde_json::to_vec(&json!({ "people": people }))?, WAKE_WAIT)?;
-    let path = state.asleep_at_stop();
-    fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
     let computers = answer["computers"].as_array().cloned().unwrap_or_default();
+    let left: Vec<&str> = computers.iter().filter(|c| matches!(c["outcome"].as_str(), Some("failed" | "timed_out"))).filter_map(|c| c["person"].as_str()).collect();
+    let path = state.asleep_at_stop();
+    if left.is_empty() {
+        fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+    } else {
+        write_private(&path, &serde_json::to_vec(&json!({ "people": left }))?)?;
+    }
     Ok(computers
         .iter()
         .map(|c| {
