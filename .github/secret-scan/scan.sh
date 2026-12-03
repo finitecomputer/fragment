@@ -86,7 +86,7 @@ for tar in "$@"; do
     echo "$image: ${large%% *} files over 50 MiB, ${large#* } bytes, read apart"
     scan "$image" large '^(\./)?[0-9]+/' "$work/$image/large" filesystem .
   fi
-  rm -rf "$work/$image"
+  rm -rf "${work:?}/${image:?}"
 done
 
 [ -z "${GITHUB_STEP_SUMMARY:-}" ] || echo "$summary" >> "$GITHUB_STEP_SUMMARY"

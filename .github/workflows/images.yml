@@ -349,7 +349,7 @@ jobs:
           echo "$sum  trufflehog.tar.gz" | sha256sum -c --strict -
           mkdir scanner scan && tar -xzf trufflehog.tar.gz -C scanner trufflehog
           scanner/trufflehog --version
-          docker save fragment-hermes:test -o scan/hermes-$ARCH.tar
+          docker save fragment-hermes:test -o "scan/hermes-$ARCH.tar"
           if [ "$PLANTED" = true ]; then
             # digits 1-9, so trufflehog's false-positive word lists (whose
             # only all-digit terms are 2048 and 00000) cannot drop a fake;
