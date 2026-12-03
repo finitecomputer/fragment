@@ -45,7 +45,7 @@ function start(platform) {
     const style = document.createElement("style");
     style.textContent = `
       .lit { position: fixed; border: 2px solid #f59e0b; border-radius: 4px; background: rgba(245, 158, 11, .12); pointer-events: none; transition: all 60ms ease-out; }
-      .pin { position: fixed; display: grid; place-items: center; width: 24px; height: 24px; margin: -12px 0 0 -12px; border: 2px solid #fff; border-radius: 50% 50% 50% 4px;
+      .pin { position: fixed; display: grid; place-items: center; width: 24px; height: 24px; margin: -24px 0 0 0; border: 2px solid #fff; border-radius: 50% 50% 50% 4px;
         background: #f59e0b; color: #1a1a1a; font: 600 12px/1 ui-sans-serif, system-ui, sans-serif; box-shadow: 0 2px 6px rgba(0,0,0,.3); cursor: pointer; pointer-events: auto; }
       .pin:hover { transform: scale(1.1); }
       .pin.resolved { background: #d6d3cb; color: #555; }
@@ -93,9 +93,14 @@ function start(platform) {
     return named.replace(/\s+/g, " ").trim();
   }
 
-  function targetOf(el) {
+  // where in `r` the point `x`, `y` is, in thousandths of its size
+  const within = (v, start, size) => (size > 0 ? Math.min(1000, Math.max(0, Math.round(((v - start) / size) * 1000))) : 0);
+
+  function targetOf(el, x, y) {
     const r = el.getBoundingClientRect();
     return {
+      atX: within(x, r.left, r.width),
+      atY: within(y, r.top, r.height),
       path: cut(location.pathname || "/", PATH_MAX),
       selector: selectorOf(el),
       tag: el.localName,
@@ -134,7 +139,7 @@ function start(platform) {
     if (e.type !== "click") return;
     const el = under(e) ?? (e.target.nodeType === 1 ? e.target : null);
     // where it was clicked, in the page's view: the shell opens its box there
-    if (el) tell({ fragment: "comment-pick", target: targetOf(el), x: Math.round(e.clientX), y: Math.round(e.clientY) });
+    if (el) tell({ fragment: "comment-pick", target: targetOf(el, e.clientX, e.clientY), x: Math.round(e.clientX), y: Math.round(e.clientY) });
   }
 
   function onKey(e) {
@@ -183,8 +188,11 @@ function start(platform) {
       if (p.resolved) pin.classList.add("resolved");
       pin.title = `Comment ${p.n}`;
       pin.setAttribute("aria-label", `Comment ${p.n}`);
-      // on its top left corner: the window's comments panel covers its right
-      Object.assign(pin.style, { left: `${Math.max(r.left, 14)}px`, top: `${Math.max(r.top, 14)}px` });
+      // its point where it was clicked (an older comment's, its element's
+      // top left), kept on the screen
+      const x = r.left + (Number.isInteger(p.atX) ? (r.width * p.atX) / 1000 : 0);
+      const y = r.top + (Number.isInteger(p.atY) ? (r.height * p.atY) / 1000 : 0);
+      Object.assign(pin.style, { left: `${Math.min(Math.max(x, 2), window.innerWidth - 26)}px`, top: `${Math.min(Math.max(y, 26), window.innerHeight - 2)}px` });
       pin.onclick = (e) => {
         e.preventDefault();
         e.stopPropagation();

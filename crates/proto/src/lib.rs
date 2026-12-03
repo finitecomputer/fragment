@@ -2788,6 +2788,12 @@ pub struct CommentTarget {
     pub height: u32,
     /// How wide the page was when it was picked.
     pub viewport: u32,
+    /// Where in the element it was clicked, in thousandths of its width and
+    /// height from its top left (`0..=1000`): its pin is drawn there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_x: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_y: Option<u16>,
 }
 
 /// `POST /api/f/<name>/comments` (a member, signed in): a comment on an

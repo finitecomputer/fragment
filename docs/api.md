@@ -1647,7 +1647,9 @@ other kinds take none (400).
   `target` (a first comment) or `replyTo`, a thread's first comment (a
   reply to a reply is 400). A fragment keeps at most `COMMENTS_MAX`.
 - **Its target** is what the page's picker said of the element clicked:
-  `{path, selector, tag, text, html, width, height, viewport}`, each held
+  `{path, selector, tag, text, html, width, height, viewport, atX?, atY?}`
+  (`atX`, `atY`: where in the element it was clicked, in thousandths of
+  its size, where its pin is drawn), each held
   to `COMMENT_*_MAX_CHARS`. The page's own code could alter it: a hint for
   whoever acts, never a grant. The shell shows the note and a pin, and
   names the element in words; the rest is for agents. `live` is the live

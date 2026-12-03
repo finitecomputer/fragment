@@ -62,7 +62,7 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
     const pins = w.on
       ? numbered(w)
           .filter(({ c }) => c.target && (!c.resolvedAt || w.showResolved))
-          .map(({ c, n }) => ({ id: c.id, n, path: c.target.path, selector: c.target.selector, resolved: !!c.resolvedAt }))
+          .map(({ c, n }) => ({ id: c.id, n, path: c.target.path, selector: c.target.selector, atX: c.target.atX, atY: c.target.atY, resolved: !!c.resolvedAt }))
       : [];
     w.frame.contentWindow.postMessage({ fragment: KIND.comments, on: w.on && !w.box, pins }, origin);
   }

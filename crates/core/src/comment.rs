@@ -18,6 +18,9 @@ use fragment_proto::{limits, AddComment, CommentTarget, ErrorCode, FragmentKind,
 pub const PIXELS_MAX: u32 = 100_000;
 /// A tag's name, at most this many characters (`custom-element-names`).
 pub const TAG_MAX_CHARS: usize = 64;
+/// Where in its element a comment was clicked, in thousandths: its far
+/// edge.
+pub const AT_MAX: u16 = 1000;
 
 /// Why a comment is refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +107,9 @@ fn check_target(t: &CommentTarget) -> Result<(), Refusal> {
     if t.width > PIXELS_MAX || t.height > PIXELS_MAX || t.viewport == 0 || t.viewport > PIXELS_MAX {
         return Err(Refusal::BadTarget("its size and the page's width are pixels on a screen"));
     }
+    if t.at_x.is_some_and(|x| x > AT_MAX) || t.at_y.is_some_and(|y| y > AT_MAX) {
+        return Err(Refusal::BadTarget("where it was clicked is thousandths of the element, 0 to 1000"));
+    }
     Ok(())
 }
 
@@ -133,6 +139,8 @@ mod tests {
             width: 120,
             height: 40,
             viewport: 1280,
+            at_x: Some(250),
+            at_y: Some(500),
         }
     }
 
@@ -192,6 +200,12 @@ mod tests {
         assert!(bad(|t| t.html = "a".repeat(limits::COMMENT_ELEMENT_HTML_MAX_CHARS + 1)));
         assert!(bad(|t| t.viewport = 0));
         assert!(bad(|t| t.width = PIXELS_MAX + 1));
+        assert!(bad(|t| t.at_x = Some(AT_MAX + 1)));
+        assert!(bad(|t| t.at_y = Some(AT_MAX + 1)));
+        // a target from before the click's point was kept has none
+        let mut old = target();
+        (old.at_x, old.at_y) = (None, None);
+        assert!(check(add("x", Some(old), None)).is_ok());
         // a custom element's name is a tag
         let mut custom = target();
         custom.tag = "todo-item".into();
