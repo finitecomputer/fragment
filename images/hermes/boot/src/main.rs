@@ -1142,17 +1142,28 @@ fn ready_file_for(agents: &[Agent], restored: &agents::Restored, failed_connecti
     agents::ready_file(agents, &effective)
 }
 
-/// The bridge's screens file (each of Hermes' agents' own desktop), then its
-/// ready file (every agent it may run: agents.rs, `ready_file`): a screen is
-/// named before its agent runs, and goes with it.
-fn write_ready_in(run_dir: &Path, agents: &[Agent], restored: &agents::Restored, failed_connections: &BTreeSet<String>, home: &Path) -> String {
-    write_whole(&run_dir.join(SCREENS_FILE), &desktop::screens_file(&agents::hermes(agents), home), None);
-    let ready = ready_file_for(agents, restored, failed_connections);
-    write_whole(&ready_path_in(run_dir), &ready, None);
-    ready
+fn ready_needs_publish(agents: &[Agent], restored: &agents::Restored, failed_connections: &BTreeSet<String>, published_ready: Option<&str>) -> bool {
+    published_ready != Some(ready_file_for(agents, restored, failed_connections).as_str())
 }
 
-fn write_ready(agents: &[Agent], restored: &agents::Restored, failed_connections: &BTreeSet<String>, home: &Path) -> String {
+/// The bridge's screens file (each of Hermes' agents' own desktop), then its
+/// ready file (every agent it may run: agents.rs, `ready_file`): a screen is
+/// named before its agent runs, and goes with it. Returns `Some(ready)` only
+/// when the ready file was actually written to disk, so a failed publish is
+/// retried on the next poll even when nothing else changed.
+fn write_ready_in(run_dir: &Path, agents: &[Agent], restored: &agents::Restored, failed_connections: &BTreeSet<String>, home: &Path) -> Option<String> {
+    write_whole(&run_dir.join(SCREENS_FILE), &desktop::screens_file(&agents::hermes(agents), home), None);
+    let ready = ready_file_for(agents, restored, failed_connections);
+    match write_whole_checked(&ready_path_in(run_dir), &ready, None) {
+        Ok(()) => Some(ready),
+        Err(e) => {
+            ev!("agents.ready_failed", { "error": e.to_string() });
+            None
+        }
+    }
+}
+
+fn write_ready(agents: &[Agent], restored: &agents::Restored, failed_connections: &BTreeSet<String>, home: &Path) -> Option<String> {
     write_ready_in(Path::new(RUN), agents, restored, failed_connections, home)
 }
 
@@ -1293,7 +1304,7 @@ fn record_credentials_result(failed: &mut BTreeSet<String>, fragment: &str, ok: 
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn follow_agents(api: &Api, change: &agents::Change, now: &[Agent], restoring: &Restoring, failed_connections: &mut BTreeSet<String>, home: &Path, ids: Option<(u32, u32)>, route: &hermes::Route, credential_env: &[String], team: &[hermes::Teammate]) -> (String, agents::Restored) {
+async fn follow_agents(api: &Api, change: &agents::Change, now: &[Agent], restoring: &Restoring, failed_connections: &mut BTreeSet<String>, home: &Path, ids: Option<(u32, u32)>, route: &hermes::Route, credential_env: &[String], team: &[hermes::Teammate]) -> (Option<String>, agents::Restored) {
     let t = Instant::now();
     let names = |l: &[Agent]| l.iter().map(|a| a.fragment.clone()).collect::<Vec<_>>();
     ev!("agents.changed", { "added": names(&change.added), "removed": names(&change.removed), "credentials": names(&change.credentials), "agents": now.len() });
@@ -1946,7 +1957,7 @@ async fn boot_main() {
                         let restored = restoring.lock().expect("the restores are never poisoned").done.clone();
                         let mut change = agents::diff(&agents::hermes(&agents), &agents::hermes(&now));
                         retry_failed_connections(&mut change, &now, &mut failed_connections);
-                        if !change.is_empty() || ready_file_for(&now, &restored, &failed_connections) != ready_now {
+                        if !change.is_empty() || ready_needs_publish(&now, &restored, &failed_connections, ready_now.as_deref()) {
                             (ready_now, published) = follow_agents(&api, &change, &now, &restoring, &mut failed_connections, &home, ids, &route, &credential_env, &team).await;
                         } else {
                             published = restored;
@@ -2252,6 +2263,70 @@ mod tests {
             assert!(out.status.success(), "recovered gws failed: {}", String::from_utf8_lossy(&out.stderr));
             assert_eq!(String::from_utf8_lossy(&out.stdout), "fcx_google_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
         }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Goal: if a failed catalog refresh removed an agent from the ready file,
+    /// a subsequent retry repairs the catalog and clears `failed_connections`,
+    /// and publishing the ready file then fails once (e.g. full runtime fs),
+    /// `write_ready_in` returns `None` so the very next unchanged poll still
+    /// sees `ready_needs_publish == true` and restores the agent once the write
+    /// succeeds.
+    #[test]
+    fn failed_ready_publish_after_catalog_recovery_retries_on_unchanged_poll() {
+        let root = std::env::temp_dir().join(format!("hermes-boot-ready-retry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let home = root.join("home");
+        let run_dir = root.join("run");
+        std::fs::create_dir_all(&run_dir).expect("run dir");
+
+        let a1 = multi_agent(false);
+        let a2 = multi_agent(true);
+        let dir = hermes::profile_dir(&home, &a1.fragment);
+        std::fs::create_dir_all(&dir).expect("profile dir");
+        let ready_path = ready_path_in(&run_dir);
+        let restored: agents::Restored = [agents::restored_key(&a1)].into_iter().collect();
+        let mut failed = BTreeSet::new();
+
+        // 1. Healthy initial state: agent is ready.
+        assert!(write_credentials_in(&a1, &home, &run_dir, None));
+        let mut ready_now = write_ready_in(&run_dir, std::slice::from_ref(&a1), &restored, &failed, &home);
+        assert!(ready_now.is_some());
+        assert!(!ready_needs_publish(std::slice::from_ref(&a1), &restored, &failed, ready_now.as_deref()));
+
+        // 2. Catalog refresh fails and drops agent from readiness on disk.
+        record_credentials_result(&mut failed, &a2.fragment, false);
+        ready_now = write_ready_in(&run_dir, std::slice::from_ref(&a2), &restored, &failed, &home);
+        assert!(ready_now.is_some());
+        let dropped: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&ready_path).expect("dropped")).expect("json");
+        assert!(dropped["runtimes"].get(&a2.fragment).is_none());
+
+        // 3. Catalog repair succeeds and clears `failed`, but publishing ready file fails once.
+        assert!(write_credentials_in(&a2, &home, &run_dir, None));
+        record_credentials_result(&mut failed, &a2.fragment, true);
+        assert!(failed.is_empty());
+        let ready_blocker = ready_path.with_extension("fragment-tmp");
+        std::fs::create_dir(&ready_blocker).expect("ready blocker");
+        ready_now = write_ready_in(&run_dir, std::slice::from_ref(&a2), &restored, &failed, &home);
+        assert!(ready_now.is_none(), "failed ready publish must return None");
+        // Disk still holds the excluded state while failed_connections is empty.
+        let still_dropped: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&ready_path).expect("still dropped")).expect("json");
+        assert!(still_dropped["runtimes"].get(&a2.fragment).is_none());
+
+        // 4. An unchanged poll (empty diff, empty failed_connections) MUST still retry publish.
+        let mut change = agents::diff(std::slice::from_ref(&a2), std::slice::from_ref(&a2));
+        retry_failed_connections(&mut change, std::slice::from_ref(&a2), &mut failed);
+        assert!(change.is_empty());
+        assert!(ready_needs_publish(std::slice::from_ref(&a2), &restored, &failed, ready_now.as_deref()));
+
+        // 5. Once runtime fs is writable again, retry restores the agent in the ready file.
+        std::fs::remove_dir(&ready_blocker).expect("removed ready blocker");
+        ready_now = write_ready_in(&run_dir, std::slice::from_ref(&a2), &restored, &failed, &home);
+        assert!(ready_now.is_some());
+        assert!(!ready_needs_publish(std::slice::from_ref(&a2), &restored, &failed, ready_now.as_deref()));
+        let restored_json: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&ready_path).expect("restored")).expect("json");
+        assert_eq!(restored_json["runtimes"][&a2.fragment], "hermes");
 
         let _ = std::fs::remove_dir_all(&root);
     }
