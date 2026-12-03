@@ -265,6 +265,38 @@ fn levers_fleet(local: bool, branch: bool) -> fragment_core::levers::Fleet {
     fragment_core::levers::fleet_of(branch, local)
 }
 
+/// `FRAGMENT_EGRESS_LOCAL`: whether jobs may reach local addresses (dev's
+/// and the e2e's fleets).
+fn egress_local(env: &Env) -> bool {
+    var(env, "FRAGMENT_EGRESS_LOCAL").as_deref() == Some("allow")
+}
+
+/// What an object in a Wasm module of its own reads of its deployment
+/// (lib.rs, "One Worker, several Wasm modules"), each as `Config` derives
+/// it: its release, which every call's is checked against, and whether
+/// this fleet has test levers. Not `Config`, whose build parses every
+/// setting (the models, the connectors, the egress list): code and time
+/// such a module would carry and spend again at its first object.
+#[cfg(feature = "search_index")]
+pub struct Release {
+    pub deploy_id: String,
+    pub test_hooks: bool,
+}
+
+#[cfg(feature = "search_index")]
+static RELEASE: OnceLock<Release> = OnceLock::new();
+
+#[cfg(feature = "search_index")]
+impl Release {
+    /// The isolate's (`RELEASE`), as `Config::from_env` keeps its own.
+    pub fn from_env(env: &Env) -> &'static Release {
+        let fleet = || levers_fleet(egress_local(env), var(env, "FRAGMENT_HOST_LABEL_SUFFIX").is_some());
+        let release = RELEASE.get_or_init(|| Release { deploy_id: deploy_id(env), test_hooks: test_secret(env, fleet()).is_some() });
+        assert_eq!(deploy_id(env), release.deploy_id, "a Worker variable changed under a running isolate");
+        release
+    }
+}
+
 /// `FRAGMENT_TEST_SECRET`, as this fleet honours it: a local fleet's or a
 /// branch deployment's. One set on a deployment of its own, or one too
 /// short, is said in the log and honoured nowhere: the levers stay off,
@@ -367,7 +399,7 @@ impl Config {
         let platform_url = var(env, "FRAGMENT_PLATFORM_URL").map(|u| u.trim_end_matches('/').to_string()).unwrap_or_default();
         assert!(fragment_core::frames::is_origin(&platform_url), "FRAGMENT_PLATFORM_URL (required) is an origin (scheme://host[:port], lower case, no path)");
         assert!(fragment_core::frames::is_origin(&format!("https://{host_suffix}")), "FRAGMENT_HOST_SUFFIX is a host name");
-        let egress_local = var(env, "FRAGMENT_EGRESS_LOCAL").as_deref() == Some("allow");
+        let egress_local = egress_local(env);
         // its raw value, read whole by the core (`Allow::from_var`: absent or
         // blank, none); the deploy checked it: one out of shape is a broken deploy
         let egress_allow = {
