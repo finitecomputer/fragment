@@ -1649,7 +1649,8 @@ other kinds take none (400).
 - **Its target** is what the page's picker said of the element clicked:
   `{path, selector, tag, text, html, width, height, viewport, atX?, atY?}`
   (`atX`, `atY`: where in the element it was clicked, in thousandths of
-  its size, where its pin is drawn), each held
+  its size, where its pin is drawn; an area dragged out adds `atW`, `atH`,
+  its size within the deepest element holding it, from that point), each held
   to `COMMENT_*_MAX_CHARS`. An agent names its element by selector alone
   (`fragment comment add --on`): its tag and sizes none, its pin on the
   element's top left. The page's own code could alter it: a hint for

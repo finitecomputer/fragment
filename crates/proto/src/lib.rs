@@ -2800,6 +2800,12 @@ pub struct CommentTarget {
     pub at_x: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at_y: Option<u16>,
+    /// An area drawn on the page (a drag, not a click): its size in
+    /// thousandths of the element's, from `at_x`, `at_y` (its top left).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_w: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_h: Option<u16>,
 }
 
 /// `POST /api/f/<name>/comments` (a member, signed in): a comment on an

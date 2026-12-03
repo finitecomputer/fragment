@@ -30,8 +30,11 @@ const ago = (ms) => {
 // an element as a person reads it: its kind, and the start of its words
 const NAMED = { a: "Link", button: "Button", img: "Image", input: "Field", textarea: "Field", select: "Menu", h1: "Heading", h2: "Heading", h3: "Heading", h4: "Heading", p: "Text", li: "List item", ul: "List", ol: "List", table: "Table", nav: "Navigation", header: "Header", footer: "Footer", form: "Form", label: "Label", svg: "Graphic", canvas: "Canvas", video: "Video" };
 export function elementWords(target) {
+  // an area drawn on the page: where it is
+  if (Number.isInteger(target.atW)) return `Area in ${elementWords({ ...target, atW: undefined })}`;
   // an agent's, named by selector alone: the page, or an element of it
   if (!target.tag) return target.selector === "body" ? "The page" : "An element";
+  if (target.tag === "html" || target.tag === "body") return "The page";
   const kind = NAMED[target.tag] ?? "Element";
   const words = (target.text || "").slice(0, 40);
   return words ? `${kind} “${words}${target.text.length > 40 ? "…" : ""}”` : kind;
@@ -70,7 +73,7 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
     const pins = w.on
       ? numbered(w)
           .filter(({ c }) => c.target && (!c.resolvedAt || w.showResolved))
-          .map(({ c, n }) => ({ id: c.id, n, path: c.target.path, selector: c.target.selector, atX: c.target.atX, atY: c.target.atY, resolved: !!c.resolvedAt }))
+          .map(({ c, n }) => ({ id: c.id, n, path: c.target.path, selector: c.target.selector, atX: c.target.atX, atY: c.target.atY, atW: c.target.atW, atH: c.target.atH, resolved: !!c.resolvedAt }))
       : [];
     const focus = w.focus;
     w.focus = null;

@@ -196,14 +196,14 @@ export const MESSAGES = Object.freeze({
   comments: {
     kind: "comments",
     from: "the shell → the comment picker in an app's page",
-    fields: "{on, pins: [{id, n, path, selector, atX?, atY?, resolved?}], focus?}",
+    fields: "{on, pins: [{id, n, path, selector, atX?, atY?, atW?, atH?, resolved?}], focus?}",
     says: "Whether it picks (`on`: the pointer lights elements, and a click sends `comment-pick` instead of acting on the page), and the pins to draw, each at the spot it was clicked (`atX`, `atY`, thousandths of its element) on the element its selector finds on its page (none while its window's comment mode is off); `focus`, a thread picked from the window's list: its element brought into view, and its pin's place sent as `comment-open`.",
   },
   commentPick: {
     kind: "comment-pick",
     from: "the comment picker → the shell",
-    fields: "{target: {path, selector, tag, text, html, width, height, viewport, atX, atY}, x, y}",
-    says: "The element clicked while picking, as the page describes it (a hint, never a grant), and where (`x`, `y` in the page's view): the shell opens a box there for the comment's words.",
+    fields: "{target: {path, selector, tag, text, html, width, height, viewport, atX, atY, atW?, atH?}, x, y}",
+    says: "The element clicked while picking, or an area dragged out (`atW`, `atH`: its size in thousandths of the element holding it), as the page describes it (a hint, never a grant), and where (`x`, `y` in the page's view): the shell opens a box there for the comment's words.",
   },
   commentOpen: {
     kind: "comment-open",

@@ -973,6 +973,9 @@ fn print_comments(list: &fragment_proto::CommentList, all: bool) {
             if t.viewport > 0 {
                 println!("  element:  <{}> {}×{} on a page {} wide", t.tag, t.width, t.height, t.viewport);
             }
+            if let (Some(x), Some(y), Some(w), Some(h)) = (t.at_x, t.at_y, t.at_w, t.at_h) {
+                println!("  area:     within it, from {}% across and {}% down, {}% wide and {}% tall", x / 10, y / 10, w / 10, h / 10);
+            }
             println!("  selector: {}", t.selector);
             if !t.text.is_empty() {
                 println!("  text:     {:?}", t.text);
@@ -3358,7 +3361,7 @@ fn run(cli: Cli) -> Result<()> {
             }
             CommentCmd::Add { app, text, on, page } => {
                 let page = if page.starts_with('/') { page } else { format!("/{page}") };
-                let target = fragment_proto::CommentTarget { path: page, selector: on, tag: String::new(), text: String::new(), html: String::new(), width: 0, height: 0, viewport: 0, at_x: None, at_y: None };
+                let target = fragment_proto::CommentTarget { path: page, selector: on, tag: String::new(), text: String::new(), html: String::new(), width: 0, height: 0, viewport: 0, at_x: None, at_y: None, at_w: None, at_h: None };
                 let body = fragment_proto::AddComment { text, target: Some(target), reply_to: None };
                 let v: fragment_proto::Comment = c.call_as(c.post_json(&format!("/api/f/{app}/comments"), &body)?)?;
                 json_exit(j, &v);

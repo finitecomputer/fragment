@@ -44,7 +44,23 @@ function start(platform) {
     root = host.attachShadow({ mode: "closed" });
     const style = document.createElement("style");
     style.textContent = `
-      .lit { position: fixed; border: 2px solid #f59e0b; border-radius: 4px; background: rgba(245, 158, 11, .12); pointer-events: none; transition: all 60ms ease-out; }
+      /* the element under the pointer, or the area being drawn: an inner
+         glow that breathes, a light drifting across it; at once, no easing */
+      .lit, .area { position: fixed; box-sizing: border-box; overflow: hidden; border-radius: 6px; pointer-events: none;
+        background: rgba(245, 158, 11, .07); box-shadow: inset 0 0 0 1px rgba(245, 158, 11, .55), inset 0 0 14px 2px rgba(245, 158, 11, .45);
+        animation: glow 1.8s ease-in-out infinite; }
+      .area { border: 2px dashed rgba(245, 158, 11, .95); border-radius: 4px; }
+      .lit::after, .area::after { content: ""; position: absolute; inset: -40%; background: linear-gradient(115deg, transparent 38%, rgba(255, 221, 140, .38) 48%, rgba(255, 255, 255, .22) 50%, rgba(255, 221, 140, .38) 52%, transparent 62%);
+        animation: drift 2.4s linear infinite; }
+      @keyframes glow {
+        0%, 100% { box-shadow: inset 0 0 0 1px rgba(245, 158, 11, .5), inset 0 0 12px 1px rgba(245, 158, 11, .35); }
+        50% { box-shadow: inset 0 0 0 1px rgba(245, 158, 11, .75), inset 0 0 22px 5px rgba(251, 191, 36, .55); }
+      }
+      @keyframes drift { from { translate: -60% 0; } to { translate: 60% 0; } }
+      /* an area comment's, while comment mode is on: drawn faintly where it is */
+      .kept { position: fixed; box-sizing: border-box; border: 1.5px dashed rgba(245, 158, 11, .8); border-radius: 4px; background: rgba(245, 158, 11, .06); pointer-events: none; }
+      .kept.resolved { border-color: rgba(120, 120, 120, .5); background: none; }
+      @media (prefers-reduced-motion: reduce) { .lit, .area, .lit::after, .area::after { animation: none; } .lit::after, .area::after { display: none; } }
       /* a map's pin: a round head, its point at the spot (its box's 12, 29:
          the head's centre, and the half diagonal, 17, below it) */
       .pin { position: fixed; width: 24px; height: 24px; margin: -29px 0 0 -12px; padding: 0; border: 0; background: none; cursor: pointer; pointer-events: auto;
@@ -66,10 +82,21 @@ function start(platform) {
 
   const ours = (el) => el === host || host?.contains(el);
 
+  // An element's box on screen: the page itself (html) as large as the
+  // page is and the window shows, though its content ends sooner
+  function boxOf(el) {
+    const r = el.getBoundingClientRect();
+    if (el !== document.documentElement) return r;
+    const width = Math.max(r.width, window.innerWidth);
+    const height = Math.max(r.height, document.documentElement.scrollHeight, window.innerHeight);
+    return { left: r.left, top: r.top, width, height, right: r.left + width, bottom: r.top + height };
+  }
+
   // A selector that finds `el`: its id when that is the page's only one,
   // else the path down from the nearest such id (or the body) by each
   // step's tag and place among its kind.
   function selectorOf(el) {
+    if (el === document.documentElement) return "html";
     const parts = [];
     for (let cur = el; cur && cur.nodeType === 1 && cur !== document.documentElement; cur = cur.parentElement) {
       if (cur.id && document.querySelectorAll(`#${CSS.escape(cur.id)}`).length === 1) {
@@ -113,7 +140,7 @@ function start(platform) {
   }
 
   function targetOf(el, x, y) {
-    const r = el.getBoundingClientRect();
+    const r = boxOf(el);
     return {
       atX: within(x, r.left, r.width),
       atY: within(y, r.top, r.height),
@@ -133,7 +160,43 @@ function start(platform) {
     lit = box;
     if (!box.isConnected) marks().append(box);
     const r = el.getBoundingClientRect();
-    Object.assign(box.style, { left: `${r.left - 2}px`, top: `${r.top - 2}px`, width: `${r.width}px`, height: `${r.height}px` });
+    Object.assign(box.style, { left: `${r.left}px`, top: `${r.top}px`, width: `${r.width}px`, height: `${r.height}px` });
+  }
+
+  // An area drawn by a drag: from its press to the pointer, the press's
+  // own click then taken by it (`drew`).
+  const DRAG_MIN = 6;
+  let press = null;
+  let drawn = null;
+  let drew = false;
+  const rectOf = (a, b) => ({ left: Math.min(a.x, b.x), top: Math.min(a.y, b.y), right: Math.max(a.x, b.x), bottom: Math.max(a.y, b.y) });
+
+  function drawArea(r) {
+    drawn ??= Object.assign(document.createElement("div"), { className: "area" });
+    if (!drawn.isConnected) marks().append(drawn);
+    Object.assign(drawn.style, { left: `${r.left}px`, top: `${r.top}px`, width: `${r.right - r.left}px`, height: `${r.bottom - r.top}px` });
+  }
+
+  // the deepest element whose box holds all of `r`: the area's own; the
+  // page itself when nothing smaller does (an area past its content)
+  function holder(r) {
+    let el = document.elementFromPoint((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    while (el && el !== document.documentElement) {
+      const b = el.getBoundingClientRect();
+      if (!ours(el) && b.left <= r.left + 2 && b.top <= r.top + 2 && b.right >= r.right - 2 && b.bottom >= r.bottom - 2) return el;
+      el = el.parentElement;
+    }
+    return document.documentElement;
+  }
+
+  // an area as a target: its element's, with where in it the area is
+  function areaTarget(r) {
+    const el = holder(r);
+    const b = boxOf(el);
+    const target = targetOf(el, r.left, r.top);
+    target.atW = Math.max(1, within(r.right, b.left, b.width) - target.atX);
+    target.atH = Math.max(1, within(r.bottom, b.top, b.height) - target.atY);
+    return target;
   }
 
   const under = (e) => {
@@ -142,17 +205,43 @@ function start(platform) {
   };
 
   function onMove(e) {
+    // a press held and moved draws an area
+    if (press && (drawn?.isConnected || Math.hypot(e.clientX - press.x, e.clientY - press.y) >= DRAG_MIN)) {
+      lit?.remove();
+      drawArea(rectOf(press, { x: e.clientX, y: e.clientY }));
+      return;
+    }
     const el = under(e);
     if (el) light(el);
     else lit?.remove();
   }
 
-  // a press while picking picks: the page's own handlers never see it
+  // a press while picking picks: the page's own handlers never see it; a
+  // press dragged draws an area, which its release picks
   function onPress(e) {
     if (ours(e.target)) return;
     e.preventDefault();
     e.stopPropagation();
+    if (e.type === "pointerdown" && e.button === 0) {
+      press = { x: e.clientX, y: e.clientY };
+      return;
+    }
+    if (e.type === "pointerup") {
+      const from = press;
+      press = null;
+      if (from && drawn?.isConnected) {
+        const r = rectOf(from, { x: e.clientX, y: e.clientY });
+        drawn.remove();
+        drew = true;
+        tell({ fragment: "comment-pick", target: areaTarget(r), x: Math.round(r.right), y: Math.round(r.top) });
+      }
+      return;
+    }
     if (e.type !== "click") return;
+    if (drew) {
+      drew = false;
+      return;
+    }
     const el = under(e) ?? (e.target.nodeType === 1 ? e.target : null);
     // where it was clicked, in the page's view: the shell opens its box there
     if (el) tell({ fragment: "comment-pick", target: targetOf(el, e.clientX, e.clientY), x: Math.round(e.clientX), y: Math.round(e.clientY) });
@@ -173,6 +262,12 @@ function start(platform) {
     (on ? addEventListener : removeEventListener)("pointermove", onMove, true);
     (on ? addEventListener : removeEventListener)("keydown", onKey, true);
     document.documentElement.style.cursor = on ? "crosshair" : "";
+    // a finger draws an area rather than scrolling, while picking
+    document.documentElement.style.touchAction = on ? "none" : "";
+    if (!on) {
+      press = null;
+      drawn?.remove();
+    }
     if (!on) lit?.remove();
   }
 
@@ -192,7 +287,7 @@ function start(platform) {
       } catch {
         el = null;
       }
-      const r = el?.getBoundingClientRect();
+      const r = el && boxOf(el);
       if (!el || !r || (r.width === 0 && r.height === 0)) {
         gone.push(p.id);
         continue;
@@ -214,6 +309,14 @@ function start(platform) {
       // top left), kept on the screen
       const x = r.left + (Number.isInteger(p.atX) ? (r.width * p.atX) / 1000 : 0);
       const y = r.top + (Number.isInteger(p.atY) ? (r.height * p.atY) / 1000 : 0);
+      // an area's comment: its area drawn faintly, the pin on its top left
+      if (Number.isInteger(p.atW) && Number.isInteger(p.atH)) {
+        const area = document.createElement("div");
+        area.className = p.resolved ? "kept resolved" : "kept";
+        Object.assign(area.style, { left: `${x}px`, top: `${y}px`, width: `${(r.width * p.atW) / 1000}px`, height: `${(r.height * p.atH) / 1000}px` });
+        marks().append(area);
+        pinned.push(area);
+      }
       Object.assign(pin.style, { left: `${Math.min(Math.max(x, 14), window.innerWidth - 14)}px`, top: `${Math.min(Math.max(y, 31), window.innerHeight - 2)}px` });
       pin.onclick = (e) => {
         e.preventDefault();
@@ -240,9 +343,9 @@ function start(platform) {
       el = null;
     }
     if (!el) return;
-    el.scrollIntoView({ block: "center", behavior: "instant" });
+    if (el !== document.documentElement) el.scrollIntoView({ block: "center", behavior: "instant" });
     drawPins();
-    const r = el.getBoundingClientRect();
+    const r = boxOf(el);
     const x = r.left + (Number.isInteger(p.atX) ? (r.width * p.atX) / 1000 : 0);
     const y = r.top + (Number.isInteger(p.atY) ? (r.height * p.atY) / 1000 : 0);
     tell({ fragment: "comment-open", id, x: Math.round(x + 12), y: Math.round(y) });
