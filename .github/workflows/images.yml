@@ -5,10 +5,13 @@
 #   images/, what it compiles in from outside it, or this workflow
 #   (`changes`, below).
 # - `docker (real Hermes)`: the Docker lane (images/bridge/tests/docker.rs),
-#   both images built for linux/amd64 and run in Docker against the fake
-#   API and a scripted model, real Hermes included (`cargo test -p
-#   fragment-bridge --test docker -- --ignored`): two jobs side by side,
-#   the stub image's and the Hermes image's, and the check that needs both. It runs only when a change touches what it
+#   both images built and run in Docker against the fake API and a
+#   scripted model, real Hermes included (`cargo test -p fragment-bridge
+#   --test docker -- --ignored`), for linux/amd64 (Cloudflare's, and an
+#   x86_64 box's) and linux/arm64 (a self-hosted box on Apple silicon:
+#   a Lima VM), each natively on its own architecture's runner: the stub
+#   image's job and the Hermes image's, each for both, and the check that
+#   needs them all. It runs only when a change touches what it
 #   builds or runs (`changes` below: images/hermes, images/bridge,
 #   images/stub, the images' manifest and lock, the Hermes image's CLI
 #   stage's inputs, or this workflow), on master's pushes, on every run by
@@ -189,12 +192,18 @@ jobs:
   # merge queue's longest job (25 to 26.5 minutes, 2026-11-02). `docker
   # (real Hermes)`, the required check, is the job that needs both.
   docker-stub:
-    name: docker lane (stub)
+    name: docker lane (stub, ${{ matrix.arch }})
     needs: changes
     # as `docker-hermes`'s, which says why
     if: ${{ !cancelled() && github.event_name != 'pull_request' && (github.event_name == 'workflow_dispatch' || needs.changes.result != 'success' || needs.changes.outputs.docker == 'true') }}
-    # the Docker `docker-hermes` runs on, which says why
-    runs-on: ubuntu-24.04
+    # the runners `docker-hermes` runs on, which says why
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     defaults:
       run:
@@ -214,7 +223,7 @@ jobs:
         run: nproc; free -g; df -h /; docker version --format '{{.Server.Version}}'
       - name: build the stub image
         working-directory: .
-        run: docker build --platform linux/amd64 -f images/stub/Dockerfile -t fragment-stub:test .
+        run: docker build --platform linux/${{ matrix.arch }} -f images/stub/Dockerfile -t fragment-stub:test .
       - name: the Docker lane, the stub image's
         run: cargo test -p fragment-bridge --test docker --locked -- --ignored --exact the_stub_image --show-output
         env:
@@ -223,12 +232,12 @@ jobs:
       - if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: docker-lane-stub-logs
+          name: docker-lane-stub-${{ matrix.arch }}-logs
           path: images/target/tmp/**/*.log
           retention-days: 7
 
   docker-hermes:
-    name: docker lane (Hermes)
+    name: docker lane (Hermes, ${{ matrix.arch }})
     needs: changes
     # fails closed: a `changes` that did not succeed (it failed, or ran out
     # its time, as in run 41100441445) runs the lane rather than skip it;
@@ -240,7 +249,16 @@ jobs:
     # even the Containers-shaped run (no /.dockerenv) for a container, and
     # `an_agents_home_is_the_same_on_either_runtime` proves nothing (it says
     # so). Containers on Cloudflare show no such mount.
-    runs-on: ubuntu-24.04
+    # Each architecture on its own runner, natively (no emulation): arm64
+    # is a self-hosted box's on Apple silicon, built on GitHub's arm64
+    # runner, the same image family (ubuntu-24.04, Docker 28).
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: amd64, runner: ubuntu-24.04 }
+          - { arch: arm64, runner: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
     defaults:
       run:
@@ -264,7 +282,7 @@ jobs:
       # carries the fragment CLI, of the root workspace)
       - name: build the Hermes image
         working-directory: .
-        run: docker build --platform linux/amd64 -f images/hermes/Dockerfile -t fragment-hermes:test .
+        run: docker build --platform linux/${{ matrix.arch }} -f images/hermes/Dockerfile -t fragment-hermes:test .
       # the tests build only the SimpleX lab's image, from its own
       # Dockerfile: the build's cache goes before them
       - name: disk, built
@@ -283,7 +301,7 @@ jobs:
       - if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: docker-lane-hermes-logs
+          name: docker-lane-hermes-${{ matrix.arch }}-logs
           path: images/target/tmp/**/*.log
           retention-days: 7
 
@@ -306,5 +324,5 @@ jobs:
           STUB: ${{ needs.docker-stub.result }}
           HERMES: ${{ needs.docker-hermes.result }}
         run: |
-          echo "the stub image's half: $STUB; the Hermes image's: $HERMES"
+          echo "the stub image's jobs (amd64 and arm64): $STUB; the Hermes image's: $HERMES"
           test "$STUB" = success && test "$HERMES" = success
