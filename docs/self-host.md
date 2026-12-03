@@ -36,7 +36,7 @@ in the cell: a self-host change to master does not touch `cell/`,
 | 3 | Models from a file | dev's `FRAGMENT_MODELS_FILE` |
 | 4 | Sign-in: the identity door, an OpenID Connect relying party behind WorkOS's endpoints | dev on celld and the e2e's `door` section, against the OpenID Connect fake (below) |
 | 9 | LAN mode | not yet |
-| 5 | Files: macrofiche, the code-store contract | dev (`--codestore macrofiche` or `external`), on wrangler and on celld (below) |
+| 5 | Files: macrofiche, the code-store contract | dev (`--codestore macrofiche` or `external`) and the e2e (`FRAGMENT_E2E_CODESTORE=macrofiche`), on wrangler and on celld (below) |
 | 6 | Blobs | nothing to port: celld's R2, over `celld dev`'s disk |
 | 7 | Preview cards: a renderer | not yet: a card's shot fails (celld's `BROWSER` rejects) |
 | 10 | Money: own hardware in points | not yet |
@@ -490,6 +490,15 @@ is unchanged: it calls whatever `CODESTORAGE_API_URL` names.
   takes `--clean`, which clears the cell's state and OpenBao's too: a
   throwaway dev stack's, never a box's. `--clean` clears the fake's and
   dev's own macrofiche's repos, never an external store's.
+- **The e2e:** `FRAGMENT_E2E_CODESTORE=macrofiche` starts it on the run's
+  scratch. The lanes read it through its API; a check that pulls one of
+  the fake's levers (an outage, a held or failed call, latency, request
+  counts, a branch deleted, a refused repo delete) is a skip that says
+  which, and the rest of its lane runs without the lever. The `codestore`
+  section probes macrofiche against the contract (refusals, the
+  compare-and-swap, a file's identity headers, listings and last commits,
+  branch, merge and restore conflicts, history's order, the auth floor);
+  on the fake it is a skip, the fake being the contract's reference.
 - **A box names its store** (`https://code.<domain>`, behind the box's
   TLS front door, with the box's certificate), because every storage
   token tells its holder where the store is: a person's CLI on the
@@ -505,7 +514,7 @@ is unchanged: it calls whatever `CODESTORAGE_API_URL` names.
 - **Where the service and the fake differ** (macrofiche's
   docs/contract.md, section 10), macrofiche follows the service: a repo's
   url form is its name, not a UUID; a token that does not verify is 403,
-  not 401.
+  not 401. The lanes check each store's own answer.
 - **One process per state directory:** macrofiche holds a lock on it, so
   a second one started on the same directory is refused.
 - **Backups:** a filesystem snapshot of the whole state directory, or a
@@ -794,6 +803,7 @@ CELLD_CONTAINER_ENGINE=krun:/var/lib/sandcastle/engine.sock \
 MACROFICHE_BIN=…/macrofiche cargo xtask dev --runtime celld --codestore macrofiche
 CODESTORAGE_API_URL=http://127.0.0.1:8792 CODESTORAGE_ORG=fragment-box \
   CODESTORAGE_PRIVATE_KEY_FILE=… cargo xtask dev --runtime celld --codestore external
+MACROFICHE_BIN=… FRAGMENT_E2E_CODESTORE=macrofiche cargo xtask e2e --only codestore,create,…
 ```
 
 ## Not yet
@@ -802,5 +812,4 @@ CODESTORAGE_API_URL=http://127.0.0.1:8792 CODESTORAGE_ORG=fragment-box \
   platform's own hosts from a dev stack's computers (`.localhost`).
 - Sign-in: a real tsidp run, and a box whose celld runs public-only egress (seam 4, Egress); LAN mode (seam 9).
 - Own hardware in points (10), cards (7).
-- Files (seam 5): the e2e with its git in macrofiche.
 - `celld deploy`: no xtask path yet; this is the dev stack and the e2e.
