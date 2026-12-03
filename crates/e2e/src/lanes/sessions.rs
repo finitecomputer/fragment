@@ -424,9 +424,13 @@ pub fn sessions(s: &mut Suite, api: &Api) -> Result<()> {
     // deployment's (this fleet's own, on a hosted run its zone's)
     let owners = api.signed(&keys, "GET", "/api/fragments", None)?.body["limits"].clone();
     let blob = fragment_proto::limits::BLOB_MAX_BYTES;
+    let want_store_part = owners["uploadMaxBytes"].as_u64().map(|o| o.min(fragment_proto::limits::UPLOAD_MAX_BYTES_DEFAULT));
     s.ok(
-        "an agent's list, acting for its owner, says its files may be a blob's size, past its owner's bound",
-        theirs.body["limits"] == json!({ "uploadMaxBytes": blob, "filesPerMessage": fragment_proto::limits::FILES_PER_MESSAGE })
+        "an agent's list, acting for its owner, says its files may be a blob's size, past its owner's bound, with the same store part size",
+        theirs.body["limits"]["uploadMaxBytes"] == blob
+            && theirs.body["limits"]["filesPerMessage"] == fragment_proto::limits::FILES_PER_MESSAGE
+            && theirs.body["limits"]["storePartBytes"].as_u64() == want_store_part
+            && owners["storePartBytes"].as_u64() == want_store_part
             && (s.hosted() || owners["uploadMaxBytes"] == crate::UPLOAD_MAX_BYTES)
             && owners["uploadMaxBytes"].as_u64().is_some_and(|o| o < blob),
         json!({ "agent": theirs.body["limits"], "owner": owners }),
