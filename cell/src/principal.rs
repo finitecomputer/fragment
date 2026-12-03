@@ -88,12 +88,13 @@ use fragment_core::npub;
 use fragment_core::search::{self, Query};
 use fragment_proto::{limits, valid_channel_name, ErrorCode, FragmentKind, FragmentList, ListedFragment, ListedRecord, MessageHit, Role, SearchAnswer, Seen, Sharing};
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use worker::wasm_bindgen::{JsCast, JsValue};
 use worker::*;
 
 use crate::error::{CellError, CellResult};
+use crate::routed::{decode, reply};
 use calls::{Call, Changed, ExportDownload, ExportLever, ExportNow, ExportStart, Face, IndexChange, List, ListLever, MarkSeen, Own, Search, SearchApplied, SearchBatch, SetOwn, WipeEnd, WipeEnded, WipeExports, WipePage, WipeRow, WipeView};
 
 /// The rows one `WipeView` page lists.
@@ -127,7 +128,7 @@ const LISTED: &str = "SELECT fragment AS name, role, sharing, face, archived, do
   FROM memberships m WHERE role IS NOT NULL";
 
 // exported by the cell's build alone (lib.rs, "Two Workers, one crate")
-#[cfg_attr(not(feature = "admin"), durable_object)]
+#[cfg_attr(feature = "cell", durable_object)]
 pub struct PrincipalCell {
     pub(crate) state: State,
     /// The state as the runtime handed it (a synchronous transaction's).
@@ -182,7 +183,7 @@ struct Hit {
     snippet: Option<String>,
 }
 
-#[cfg(not(feature = "admin"))]
+#[cfg(feature = "cell")]
 impl DurableObject for PrincipalCell {
     fn new(state: State, env: Env) -> Self {
         let raw: JsValue = state._inner().into();
@@ -754,6 +755,9 @@ pub(crate) fn pass<'a, C: Call>(env: &'a Env, identity: &'a str, call: &C) -> im
 }
 
 fn body<C: Call>(call: &C) -> CellResult<String> {
+    // a call of another object's (a fragment's `/call/…`, a computer's
+    // `/computer/…`) cannot compile against a list
+    const { assert!(!crate::routed::routed_under(C::PATH, "/call/") && !crate::routed::routed_under(C::PATH, "/computer/"), "a list's calls are its own routes") };
     serde_json::to_string(call).map_err(|e| CellError::host(format!("{}'s body: {e}", C::PATH)))
 }
 
@@ -793,19 +797,6 @@ pub(crate) async fn watch(env: &Env, identity: &str, handshake: &Request) -> Cel
     init.with_method(Method::Get).with_headers(headers);
     let req = Request::new_with_init(&format!("https://principal.internal{WATCH}"), &init)?;
     crate::routed::send(env, "PRINCIPAL", identity, req).await
-}
-
-/// A call's body as the list decodes it: one it cannot is the caller's fault.
-fn decode<C: Call + DeserializeOwned>(body: &[u8]) -> CellResult<C> {
-    serde_json::from_slice(body).map_err(|e| CellError::invalid(format!("{}: {e}", C::PATH)))
-}
-
-/// A call's answer, as its type says.
-fn reply<C: Call>(answer: CellResult<C::Answer>) -> CellResult<Response>
-where
-    C::Answer: Serialize,
-{
-    crate::json_answer(&answer?)
 }
 
 /// `LISTED`'s one bound number: the most unread a row counts.

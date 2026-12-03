@@ -21,7 +21,7 @@ use base64::Engine;
 use fragment_core::icon::{self, Flaw, Refusal};
 use fragment_core::ledger::Spend;
 use fragment_core::price::Usage;
-use fragment_core::{blob, decide, face};
+use fragment_core::{blob, decide, face, phone};
 use fragment_proto::{ErrorCode, FragmentKind, IdentityKind, Role};
 use fragment_templates::File;
 use serde_json::{json, Value};
@@ -326,6 +326,62 @@ impl FragmentCell {
         let h = resp.headers_mut();
         h.set("content-type", icon::MEDIA_TYPE)?;
         h.set("etag", &etag)?;
+        h.set("cache-control", cache)?;
+        h.set("x-content-type-options", "nosniff")?;
+        Ok(Some(resp))
+    }
+
+    /// What a phone adds the fragment to its home screen by (phone.rs, a
+    /// prototype): the page it is added from, its manifest, and its icon,
+    /// to whoever may open its pages. `None` for any other path.
+    pub(crate) async fn phone(&self, req: &Request, name: &str, path: &str, public: bool) -> CellResult<Option<Response>> {
+        let px = phone::icon_px(path);
+        if !matches!(path, "__add" | "__app.webmanifest") && px.is_none() {
+            return Ok(None);
+        }
+        let shown = self.icon_now()?;
+        let title = self.title()?;
+        let title = face::agent_name(title.as_deref(), name);
+        let label = fragment_proto::split_fragment_name(name).map_or(name, |(label, _)| label);
+        let version = shown.as_ref().map_or("0", |s| &s.sha()[..12]);
+        let cache = match (path, public) {
+            ("__add", _) => "no-store",
+            (_, true) if px.is_some() => "public, no-cache",
+            _ => "private, no-cache",
+        };
+        // an icon's tag names all it is drawn from: the icon, its size, and
+        // the release that draws it (the glyph's colour is its label's, which
+        // never changes). Asked again each time, so who may see it is too
+        let etag = px.map(|px| format!("\"{version}-{px}-{}\"", self.cfg.deploy_id));
+        if let Some(etag) = &etag {
+            if let Some(resp) = crate::serve::not_modified(req, etag, cache)? {
+                return Ok(Some(resp));
+            }
+        }
+        let head = req.method() == Method::Head;
+        // an icon is made each time its bytes are asked for
+        let made = async |px: u32| -> CellResult<Vec<u8>> {
+            let own = match &shown {
+                Some(s) => Some(self.icon_body(s).await?.bytes().await?),
+                None => None,
+            };
+            Ok(phone::icon_png(own.as_deref(), label, px))
+        };
+        let (mime, body) = match (path, px) {
+            (_, Some(px)) => (icon::MEDIA_TYPE, if head { vec![] } else { made(px).await? }),
+            ("__add", _) => {
+                let icon = if head { vec![] } else { made(phone::APPLE_PX).await? };
+                let icon = base64::engine::general_purpose::STANDARD.encode(icon);
+                ("text/html; charset=utf-8", phone::page(name, title, &icon).into_bytes())
+            }
+            _ => ("application/manifest+json", phone::manifest(title, version).to_string().into_bytes()),
+        };
+        let mut resp = if head { Response::empty()? } else { Response::from_bytes(body)? };
+        let h = resp.headers_mut();
+        if let Some(etag) = &etag {
+            h.set("etag", etag)?;
+        }
+        h.set("content-type", mime)?;
         h.set("cache-control", cache)?;
         h.set("x-content-type-options", "nosniff")?;
         Ok(Some(resp))

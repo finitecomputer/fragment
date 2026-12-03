@@ -1660,6 +1660,14 @@ own Bot Mode protocol is off in every profile
   placeholders an agent holds.
 - Hermes' own scheduler is off (decision 38): `hermes cron` refuses,
   pointing at `fragment schedule add --routine`.
+- Tunnels and port forwarding are not allowed (FIN-980): what a tunnel
+  exposes runs beside the agent, with its owner's connections and credit
+  behind the computer's swaps. The image ships no tunnel: `cloudflared`
+  and `ngrok` are a stand-in (`images/hermes/no-tunnel`) that exits 1
+  saying so, and to publish with `fragment deploy` instead. An agent
+  learns the rule there, when it runs one as a skill told it to;
+  `apps-finite` says the same. It is a nudge, not a wall: root can still
+  install a real one.
 
 ### Root in our Hermes image
 
@@ -1673,7 +1681,9 @@ Python environment (next) and the person's own Claude Code (below). On a
 disk ("A disk"), what a language's own tool installs is kept too: a login
 shell's npm global prefix, pipx's and uv's tools, and cargo's and Go's
 homes are under `/data/work` (`/etc/profile.d/fragment-disk.sh`), their
-programs first on its PATH. apt's installs are still the image's. The
+programs first on its PATH. apt's installs are still the image's, and the
+image keeps no package lists: apt fetches them itself the first time
+root asks it for a package from Debian's archive. The
 bridge runs as root and keeps SimpleX's state from the agent's user,
 though not from its sudo.
 

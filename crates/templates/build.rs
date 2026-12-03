@@ -94,6 +94,8 @@ fn main() {
         ("FILES_JS", "files.mjs"),
         ("FILES_CSS", "files.css"),
         ("MARKDOWN_JS", "markdown.mjs"),
+        ("ADD_JS", "add.mjs"),
+        ("ADD_CSS", "add.css"),
         ("SW_JS", "sw.js"),
     ];
     let names_file = Path::new(&manifest).join("src/blessed_names.rs");
@@ -174,7 +176,7 @@ fn main() {
                 entry(file, &bytes, statics.id(path), embed)
             ));
         }
-        src.push_str("pub static BROWSER: &[&File] = &[&CLIENT_JS, &CLIENT_CSS, &FILES_JS, &FILES_CSS, &MARKDOWN_JS, &SW_JS];\n");
+        src.push_str("pub static BROWSER: &[&File] = &[&CLIENT_JS, &CLIENT_CSS, &FILES_JS, &FILES_CSS, &MARKDOWN_JS, &ADD_JS, &ADD_CSS, &SW_JS];\n");
         let mut files = Vec::new();
         assert!(shell.is_dir(), "cell/shell/: the platform's files hold the shell's");
         collect(&shell, &shell, &mut files);
