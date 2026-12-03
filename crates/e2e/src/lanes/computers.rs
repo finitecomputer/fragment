@@ -751,6 +751,25 @@ fn node_line(s: &Suite, id: &str, wanted: impl Fn(&Value) -> bool) -> Value {
     node_lines(s, id, wanted).pop().unwrap_or(Value::Null)
 }
 
+/// How long a line the node logged can take to reach its log file: the
+/// node writes it a moment after the object acted (wrangler passes each
+/// line on), so a check that reads the log right after an answer may find
+/// it not there yet. On master's CI run 47142814885 a takeover's failure
+/// line reached the file 129 ms after the failure, 0.2 ms after the check
+/// read it.
+const NODE_LOG_LAG_MAX: Duration = Duration::from_secs(30);
+
+/// `node_line`, waited for (`NODE_LOG_LAG_MAX`): null only if it never
+/// comes.
+fn node_line_landed(s: &Suite, id: &str, wanted: impl Fn(&Value) -> bool) -> Value {
+    let mut line = Value::Null;
+    s.eventually(NODE_LOG_LAG_MAX, || {
+        line = node_line(s, id, &wanted);
+        !line.is_null()
+    });
+    line
+}
+
 /// Computer `id`'s failed start tried again a pause on (`RETRY_PAUSE_MS`,
 /// doubled for each failure before it), driven: once it is asleep for that
 /// retry with `failures` counted, its clock moves on to the retry's time.
@@ -1367,7 +1386,7 @@ fn bound_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
     let kept = lever(api, c.id, "saves")?;
     let snapshot = &kept.body["snapshot"];
     // its line: how long it took on its clock, of what it was given
-    let line = node_line(s, c.id, |l| l["snapshot"] == "kept" && l["generation"].as_u64() == Some(g));
+    let line = node_line_landed(s, c.id, |l| l["snapshot"] == "kept" && l["generation"].as_u64() == Some(g));
     let (took, given) = (line["ms"].as_i64().unwrap_or(0), line["bound"].as_i64().unwrap_or(0));
     s.ok(
         BOUND_CHECKS[4],
@@ -1470,6 +1489,9 @@ fn bound_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
     let up = s.eventually(WAKE, || phase(api, c.owner, c.id) == "awake");
     let took = clock_of(api, c.id)?["now"].as_i64().unwrap_or(0) - t0;
     let after = api.signed(c.owner, "GET", &path(""), None)?;
+    // its start's lines, which reach the log a moment after its answer
+    // (`NODE_LOG_LAG_MAX`), in order: counted once its `ready` is there
+    s.eventually(NODE_LOG_LAG_MAX, || log("ready") > ready_before);
     let (failed, held, ready) = (log("start_failed") - failed_before, log("start_blocked") - held_before, log("ready") - ready_before);
     s.ok(
         BOUND_CHECKS[7],
@@ -4274,7 +4296,8 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
     });
     // not an alarm later: before its failed takeover's own next look, a
     // minute on on its clock, which nothing moved it to
-    let look = node_line(s, &id, |l| l["take_over"].is_string() && l["at"].as_i64().is_some_and(|at| at >= before_crash));
+    // (its failed look's line, the exit's own, waited for: the log lags it)
+    let look = node_line_landed(s, &id, |l| l["take_over"].is_string() && l["at"].as_i64().is_some_and(|at| at >= before_crash));
     let sooner = last["now"].as_i64().zip(look["again_by"].as_i64()).is_some_and(|(now, again)| now < again);
     s.ok(
         "its takeover's destroy failing, the alarm that came as it ran waits for it, then takes the computer over itself: the container gone and the start's last strike counted once, within seconds, not an alarm later",
