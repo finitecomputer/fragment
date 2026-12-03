@@ -64,14 +64,43 @@ pub(crate) fn from_js(v: &JsValue) -> Result<serde_json::Value, String> {
 /// thenable): for the objects entry.mjs hands the cell (a computer's
 /// `ContainerHost`). A throw or a rejection is the host's failure, its
 /// message kept.
+#[cfg(feature = "computer")]
 pub(crate) async fn invoke(obj: &JsValue, method: &str, args: &[JsValue]) -> CellResult<JsValue> {
     let out = call(obj, method, args).map_err(|e| CellError::host(format!("{method}: {}", js_message(&e))))?;
     settle(out).await.map_err(|e| CellError::host(format!("{method}: {}", js_message(&e))))
 }
 
+/// `obj.method(...args)` for a method that answers at once (no promise),
+/// its answer as it is: a computer's `ContainerHost`'s `clock`.
+#[cfg(feature = "computer")]
+pub(crate) fn invoke_now(obj: &JsValue, method: &str, args: &[JsValue]) -> CellResult<JsValue> {
+    call(obj, method, args).map_err(|e| CellError::host(format!("{method}: {}", js_message(&e))))
+}
+
 /// `obj[key]`.
+#[cfg(feature = "computer")]
 pub(crate) fn property(obj: &JsValue, key: &str) -> CellResult<JsValue> {
     get(obj, key)
+}
+
+/// `obj[key]` as text: a row's text column.
+pub(crate) fn text_property(obj: &JsValue, key: &str) -> CellResult<String> {
+    get(obj, key)?.as_string().ok_or_else(|| CellError::host(format!("{key} is not text")))
+}
+
+/// `obj[key] = value`, on an object the cell reads and passes on (a row
+/// the storage answered).
+pub(crate) fn set_property(obj: &JsValue, key: &str, value: &JsValue) -> CellResult<()> {
+    match Reflect::set(obj, &JsValue::from_str(key), value) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(CellError::host(format!("{key} could not be set"))),
+        Err(e) => Err(CellError::host(format!("{key}: {}", js_message(&e)))),
+    }
+}
+
+/// `JSON.stringify(v)`: what the storage answered, written as JSON as it is.
+pub(crate) fn json_of(v: &JsValue) -> CellResult<String> {
+    js_sys::JSON::stringify(v).map(String::from).map_err(|e| CellError::host(format!("not JSON: {}", js_message(&e))))
 }
 
 /// What the Worker Loader compiles for an app: the platform wrapper, the
@@ -682,6 +711,7 @@ pub async fn blob_list(env: &Env, bucket: &str, prefix: &str) -> CellResult<(Vec
 /// `until_ms` (a page that has not answered by then is given up): none when
 /// that was not the whole of it. A computer's disk is counted so for its
 /// owner's ledger (computer.rs `Count`).
+#[cfg(feature = "computer")]
 pub async fn blob_bytes_under(env: &Env, bucket: &str, prefix: &str, pages: usize, until_ms: i64) -> CellResult<Option<u64>> {
     assert!(prefix.ends_with('/') && pages > 0, "a prefix of its own, a bounded number of pages");
     let bucket = env.bucket(bucket)?;
@@ -727,6 +757,55 @@ pub async fn blob_delete_under(env: &Env, bucket: &str, prefix: &str, pages: usi
         }
     }
     Ok((deleted, true))
+}
+
+/// The synchronous key-value storage of the Durable Object whose state is
+/// `state` (`storage.kv`, a SQLite-backed object's): one transaction with
+/// its SQL, nothing awaited, so a read, a check and a write stay one turn.
+/// workers-rs 0.8.5 binds no `kv`, so it is called by name, as
+/// `transaction_sync` calls `transactionSync`. Its keys sit outside the
+/// object's tables and its schema's steps: a release that never wrote one
+/// never reads one, so what is kept here needs no step a rollback would
+/// refuse (the Vault's asks, docs/secrets.md "An agent asks").
+fn kv(state: &JsValue) -> CellResult<JsValue> {
+    get(&get(state, "storage")?, "kv")
+}
+
+/// `storage.kv.get(key)`: the string kept under `key`, or none.
+pub fn kv_get(state: &JsValue, key: &str) -> CellResult<Option<String>> {
+    let v = call(&kv(state)?, "get", &[JsValue::from_str(key)]).map_err(|e| CellError::host(format!("kv.get: {}", js_message(&e))))?;
+    if v.is_undefined() || v.is_null() {
+        return Ok(None);
+    }
+    v.as_string().map(Some).ok_or_else(|| CellError::host(format!("kv.get {key}: not a string")))
+}
+
+/// `storage.kv.put(key, value)`.
+pub fn kv_put(state: &JsValue, key: &str, value: &str) -> CellResult<()> {
+    call(&kv(state)?, "put", &[JsValue::from_str(key), JsValue::from_str(value)]).map(|_| ()).map_err(|e| CellError::host(format!("kv.put: {}", js_message(&e))))
+}
+
+/// `storage.kv.delete(key)`.
+pub fn kv_delete(state: &JsValue, key: &str) -> CellResult<()> {
+    call(&kv(state)?, "delete", &[JsValue::from_str(key)]).map(|_| ()).map_err(|e| CellError::host(format!("kv.delete: {}", js_message(&e))))
+}
+
+/// `storage.kv.list({ prefix })`: each key under `prefix` and its string,
+/// in key order.
+pub fn kv_list(state: &JsValue, prefix: &str) -> CellResult<Vec<(String, String)>> {
+    let options = Object::new();
+    set(&options, "prefix", prefix);
+    let listed = call(&kv(state)?, "list", &[options.into()]).map_err(|e| CellError::host(format!("kv.list: {}", js_message(&e))))?;
+    let each = js_sys::try_iter(&listed).map_err(|e| CellError::host(format!("kv.list: {}", js_message(&e))))?.ok_or_else(|| CellError::host("kv.list: not iterable"))?;
+    let mut out = vec![];
+    for entry in each {
+        let pair: Array = entry.map_err(|e| CellError::host(format!("kv.list: {}", js_message(&e))))?.dyn_into().map_err(|_| CellError::host("kv.list: an entry is no pair"))?;
+        let (Some(key), Some(value)) = (pair.get(0).as_string(), pair.get(1).as_string()) else {
+            return Err(CellError::host(format!("kv.list {prefix}: an entry not of strings")));
+        };
+        out.push((key, value));
+    }
+    Ok(out)
 }
 
 /// Runs `f` as one `storage.transactionSync` of the Durable Object whose

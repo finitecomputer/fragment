@@ -194,9 +194,9 @@ async fn run_step(env: &Env, facts: &WipeFacts, step: Step, deadline: i64) -> Ce
             // bounded: COMPUTER_CALLS_MAX calls, each its own pages, and
             // each wait within the call's deadline
             for _ in 0..COMPUTER_CALLS_MAX {
-                let w = crate::computer::ask(env, &computer, "computer/wipe", &json!({})).await?;
-                deleted += w["records"].as_u64().unwrap_or(0) + w["objects"].as_u64().unwrap_or(0);
-                if w["more"] != true {
+                let w = crate::computer::call(env, &computer, &crate::computer::calls::Wipe {}).await?;
+                deleted += w.records + w.objects;
+                if !w.more {
                     return Ok(Did::finished(deleted));
                 }
                 // its disk still settles (`fpac::WIPE_SETTLE_MS`): waited out
@@ -204,7 +204,7 @@ async fn run_step(env: &Env, facts: &WipeFacts, step: Step, deadline: i64) -> Ce
                 // wipe spends its time on it and few come back with nothing
                 // done (Codex on #1552: the CLI stops after `WIPE_STALLED_MAX`
                 // such calls)
-                let settling = w["settleMs"].as_i64().unwrap_or(0).max(0);
+                let settling = w.settle_ms.max(0);
                 let now = js::now_ms();
                 settled_at = (settling > 0).then_some(now + settling);
                 if now >= deadline {
@@ -429,7 +429,7 @@ async fn survey(env: &Env, facts: &WipeFacts, state: WipeState) -> CellResult<Fo
         }
     }
     let computer = fragment_core::computer::default_computer_of(&facts.identity);
-    let c = crate::computer::ask(env, &computer, "computer/wipe-view", &json!({})).await?;
+    let c = crate::computer::call(env, &computer, &crate::computer::calls::WipeView {}).await?;
     let ledger: Value = routed::ask_object(env, "LEDGER", &facts.identity, "wipe/view", &json!({})).await?;
     let vault: Value = routed::ask_object(env, "VAULT", &facts.identity, "wipe/view", &json!({})).await?;
     Ok(Found {

@@ -283,6 +283,14 @@ revoked.
   not be asked fails the call, and the mover tries again. The same
   hand-off again answers the same and puts nothing; once the stage is
   staged, its command is done and a hand-off is 409.
+- **Telegram on the old agent (FIN-484).** Once `telegram_bot_token` is
+  handed off, the mover seals Telegram off on the old agent
+  (`--seal-telegram` on `stream`) so restarting it can't delete the new
+  webhook or take the bot back. Messages sent between the old agent
+  stopping and the owner's pairing tap on finite.chat are dropped; the
+  Telegram setup offer and the import report tell the person to resend
+  them and what didn't carry over (other approved users, groups, media
+  and Telegram routines).
 
 ## A new agent's stage
 

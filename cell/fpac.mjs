@@ -1,6 +1,6 @@
 // fpac.mjs: a computer's disk route (docs/computers.md, "A disk"): what
 // its guest's FPAC daemon calls at fpac.fragment.internal, by FPAC's
-// contract (finitecomputer/fpac, docs/contract.md, at the v0.1.1 the
+// contract (finitecomputer/fpac, docs/contract.md, at the v0.1.3 the
 // images pin). Apart from entry.mjs, which imports what only workerd has,
 // so node's runner tries it against a stand-in bucket (fpac.test.mjs).
 //
@@ -70,6 +70,9 @@ export async function fpacRoute(request, bucket, disk, rules, postHead, postUnus
   const page = request.method === "GET" && /^\/o\/e\d+\/m\d+-\d+$/.test(url.pathname);
   if (disk.refuseUntil && Date.now() < disk.refuseUntil && (!disk.refusePages || page)) {
     await request.body?.cancel();
+    // a line a refused call, its life's and whether a map page's get (never
+    // its path, which a guest names): what a check of the outage counts
+    console.log(JSON.stringify({ fpacRefused: { computer: `computer:${disk.name}`, epoch: disk.epoch, page } }));
     return text(503, "the disk's storage is unreachable (the test lever's outage)\n");
   }
   if (route === "GET /open") {

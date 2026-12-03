@@ -27,10 +27,10 @@
 //! The suffix's own name, when the platform is elsewhere, sends a browser
 //! to the platform.
 
-// the admin Worker's build reaches a part of the crate by design (and
-// leaves the macros' imports unused), and the cell's build lints the
-// whole ("Two Workers, one crate", below)
-#![cfg_attr(feature = "admin", allow(dead_code, unused_imports))]
+// the admin Worker's build and an object's own module's reach a part of
+// the crate by design (and leave the macros' imports unused), and the
+// cell's build lints the rest ("Two Workers, one crate", below)
+#![cfg_attr(not(feature = "cell"), allow(dead_code, unused_imports))]
 
 // public: only the admin Worker's build calls its router (`fetch` below)
 pub mod admin;
@@ -117,7 +117,9 @@ use principal::calls::{Own, SetOwn};
 use registry::calls::{self, Call};
 use routed::{Credential, Routed, Signed};
 
-pub use computer::{ComputerCell, ComputerEgress};
+#[cfg(feature = "computer")]
+pub use computer::ComputerCell;
+pub use computer::ComputerEgress;
 pub use fragment::FragmentCell;
 pub use principal::PrincipalCell;
 pub use ledger::LedgerCell;
@@ -166,7 +168,25 @@ const LLMS_FULL_TXT: &fragment_templates::File = &fragment_templates::GUIDE_MD;
 // crate compiled twice per build (xtask/src/build.rs). In the admin's
 // build most of the crate is code it never reaches by design: the cell's
 // build lints all of it, the admin's router included (public above).
-#[cfg(not(feature = "admin"))]
+//
+// One Worker, several Wasm modules (FIN-983): an object no other object's
+// isolate needs is a Wasm module of its own in the cell's Worker, the
+// crate built with its feature alone (`search_index`: SearchIndex;
+// `computer`: the Computer, its egress staying the cell's), which
+// entry.mjs imports at its object's first start. An isolate that hosts
+// none of its objects never instantiates it, and it deploys with the cell
+// in one upload, its class and storage where they were, so a deploy stays
+// atomic and a rollback is any other release. Its object's code compiles
+// into its module alone (`#[cfg(feature = "search_index")]`), its callers'
+// into the cell's. A build is one of these, never two at once.
+#[cfg(any(
+    all(feature = "cell", any(feature = "admin", feature = "search_index", feature = "computer")),
+    all(feature = "admin", any(feature = "search_index", feature = "computer")),
+    all(feature = "search_index", feature = "computer"),
+))]
+compile_error!("one build at a time: the cell's (the default feature), or `--no-default-features` with `admin`, `search_index` or `computer` (xtask/src/build.rs)");
+
+#[cfg(feature = "cell")]
 #[event(queue)]
 async fn queue(batch: MessageBatch<Value>, env: Env, _ctx: Context) -> Result<()> {
     // a branch deployment's queue is named for its branch after this
@@ -176,7 +196,7 @@ async fn queue(batch: MessageBatch<Value>, env: Env, _ctx: Context) -> Result<()
     deliveries::consume(batch, env).await
 }
 
-#[cfg(not(feature = "admin"))]
+#[cfg(feature = "cell")]
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     let url = fragment_nip98::arrived_url(req.url()?, req.headers().get("x-forwarded-proto")?.as_deref());
@@ -1435,6 +1455,7 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
         // their brains, `/history` every chat they have had, `/schedules` every scheduled job of theirs,
         // `/skills` what their agents know and the optional skills to turn on, `/welcome` a new person's welcome
         (Method::Get, [""] | ["settings"] | ["apps"] | ["brains"] | ["history"] | ["schedules"] | ["skills"] | ["welcome"] | ["move"]) => shell::page(&req, env, cfg, &url).await,
+        (Method::Get, ["vault", "ask", id]) if fragment_core::vault::ask_id_ok(id) => shell::page(&req, env, cfg, &url).await,
         // the operators' admin, its page and API, and its probe of every
         // object class: the admin Worker's (admin.rs), handed to it as they
         // came. It answers anyone else the 404 below, word for word.
@@ -1619,7 +1640,7 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
             match area {
                 "connections" => connections::route(&req, env, &url, &who, method, &rest, &body).await,
                 "computers" => computer::route(env, &who.identity.id, who.identity.kind, method, &rest, &body).await,
-                _ => vault::route(env, &who, method, &rest, &body).await,
+                _ => vault::route(env, &url, &who, method, &rest, &body).await,
             }
         }
         (_, ["api", "identities", rest @ ..]) => {

@@ -52,9 +52,10 @@ COPY crates/devstack/Cargo.toml crates/devstack/Cargo.toml
 COPY crates/e2e/Cargo.toml crates/e2e/Cargo.toml
 COPY crates/fakes/Cargo.toml crates/fakes/Cargo.toml
 COPY crates/identity-door/Cargo.toml crates/identity-door/Cargo.toml
+COPY crates/box/Cargo.toml crates/box/Cargo.toml
 COPY xtask/Cargo.toml xtask/Cargo.toml
 RUN --mount=type=cache,id=stub-cli-registry,target=/usr/local/cargo/registry \
-    for m in crates/core crates/nip98 crates/proto crates/templates crates/devstack crates/e2e crates/fakes crates/identity-door xtask; do mkdir -p "$m/src" && : > "$m/src/lib.rs"; done \
+    for m in crates/core crates/nip98 crates/proto crates/templates crates/devstack crates/e2e crates/fakes crates/identity-door crates/box xtask; do mkdir -p "$m/src" && : > "$m/src/lib.rs"; done \
  && mkdir -p cli/src && echo 'fn main() {}' > cli/src/main.rs && echo 'fn main() {}' > crates/templates/build.rs \
  && cargo build --release --locked -p fragment-cli
 COPY cli cli
@@ -75,11 +76,11 @@ RUN --mount=type=cache,id=stub-cli-registry,target=/usr/local/cargo/registry \
  && cargo build --release --locked -p fragment-cli \
  && mkdir -p /out && cp target/release/fragment /out/
 
-# A computer's disk's daemon (docs/computers.md, "A disk"): fpac v0.1.1's
+# A computer's disk's daemon (docs/computers.md, "A disk"): fpac v0.1.3's
 # static x86_64 build, named by its SHA-256 (FPAC's docs/release.md), as
 # our Hermes image takes it.
 FROM alpine:3.20 AS fpac
-ADD --checksum=sha256:6b664c74264f74720d39a745c138817fb55428110939f87d734187c5e7e3e1db https://github.com/finitecomputer/fpac/releases/download/v0.1.1/fpac-6b664c74264f74720d39a745c138817fb55428110939f87d734187c5e7e3e1db /fpac
+ADD --checksum=sha256:11c1ace2e1fa3116604b79ee7e8478943092e5aaef3bf3746cacb085474faa0d https://github.com/finitecomputer/fpac/releases/download/v0.1.3/fpac-11c1ace2e1fa3116604b79ee7e8478943092e5aaef3bf3746cacb085474faa0d /fpac
 
 # Alpine's busybox for the few commands the Computer DO runs in a container
 # (`true` while it polls, `touch` for the restore marker), and its mke2fs
@@ -91,6 +92,12 @@ RUN apk add --no-cache e2fsprogs \
 COPY --from=fpac --chmod=0755 /fpac /usr/local/bin/fpac
 COPY --from=docker.io/cloudflare/sandbox:1.0.0 /usr/local/bin/sandbox-shim /usr/local/bin/sandbox-shim
 COPY --from=build /fragment-bridge /usr/local/bin/fragment-bridge
+# A move onto a disk's steps (docs/computers.md, "A move onto a disk"),
+# which the platform runs at a sleep: the bridge's (moving.rs).
+COPY --chmod=755 <<'EOF' /usr/local/bin/computer-move
+#!/bin/sh
+exec /usr/local/bin/fragment-bridge move "$@"
+EOF
 COPY --from=cli /out/fragment /usr/local/bin/fragment
 COPY images/stub/screen /opt/fragment/screen
 # A Claude agent's Claude Code, as the platform's lanes see one: not

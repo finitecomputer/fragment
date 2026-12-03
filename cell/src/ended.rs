@@ -628,8 +628,8 @@ impl FragmentCell {
     async fn agent_leaves(&self, a: &EndedAgent) -> Result<(), Failure> {
         let here = |e: CellError| Failure::Transient(format!("its row ({:?}): {}", e.code, e.message));
         if let Some(computer) = &a.computer {
-            let asked = json!({ "fragment": a.name, "identity": a.identity });
-            if let Err(e) = crate::computer::ask(&self.env, computer, "computer/unassign", &asked).await {
+            let asked = crate::computer::calls::Unassign { fragment: a.name.clone(), identity: Some(a.identity.clone()) };
+            if let Err(e) = crate::computer::tell(&self.env, computer, &asked).await {
                 rules::agent_left(e.code, &format!("its computer {computer}: {}", e.message))?;
             }
             self.exec("UPDATE ended_agents SET computer = NULL WHERE incarnation = ?", vec![SqlStorageValue::Integer(a.incarnation)]).map_err(here)?;

@@ -1,17 +1,22 @@
 # A team brain from the old Finite, brought together one move at a time
 # (finite-computer.md, "Record it" and "Once you are in the real one").
 #
-#   start <old id> <name file> <brain folder> <staged folder> [<folder left out>...]
-#     takes out of the brain's first push each folder left out, and the
+#   start [--restricted-file <file>] [--include-restricted <folder>...] <old id> <name file> <brain folder> <staged folder> [<folder left out>...]
+#     takes out of the brain's first push each folder left out (including any
+#     restricted folders named for <old id> in --restricted-file or the name
+#     file unless explicitly listed with --include-restricted), and the
 #     assets their notes name, with versions or without; with them, it
 #     records in the brain's imported-from-finite.json which folders it
 #     shares and which version of each of their pages it holds.
-#   copied <old id> <copy's name file> <staged folder>
+#   copied [--restricted-file <file>] <old id> <copy's name file> <staged folder>
 #     marks in a reference copy's name file which pages were staged as
-#     their revision's text, before its asset notes are rewritten.
-#   catch-up <old id> <copy's name file> <brain folder> <copy folder>
-#     brings in what the copy holds newer, in those folders only, and
-#     prints what it leaves for a person.
+#     their revision's text, before its asset notes are rewritten, and keeps
+#     any restricted-folder facts for <old id> beside them (even when the
+#     copy has no page versions).
+#   catch-up [--restricted-file <file>] [--include-restricted <folder>...] <old id> <copy's name file> <brain folder> <copy folder>
+#     brings in what the copy holds newer, in those folders only (honoring
+#     any incoming restricted_folders unless explicitly opted in with
+#     --include-restricted), and prints what it leaves for a person.
 #
 # The catch-up decides each page from three versions: the record's (the
 # base: what the brain took last), the copy's, and the brain's now. Changed
@@ -40,7 +45,16 @@ MISSING = object()
 
 
 def stop(why):
-    sys.exit(f"STOP: {why}")
+    # Exit code 2 distinguishes hard errors (`STOP:`) from expected
+    # versionless / recordless exits (exit code 1: `NO VERSIONS:` / `NO RECORD:`)
+    # so shell callers never swallow a failed restrictions read as "no versions".
+    print(f"STOP: {why}", file=sys.stderr)
+    sys.exit(2)
+
+
+def no_versions(why):
+    print(f"NO VERSIONS: {why}", file=sys.stderr)
+    sys.exit(1)
 
 
 def need(ok):
@@ -234,16 +248,94 @@ def folder_of(path, known):
     return max((f for f in known if path.startswith(f + "/")), key=len, default=None)
 
 
-usage = (
-    "usage: start <old id> <name file> <brain folder> <staged folder> [<folder left out>...]"
-    " | copied <old id> <name file> <staged folder> | catch-up <old id> <name file> <brain folder> <copy folder>"
-)
-if len(sys.argv) < 2 or not (
-    (sys.argv[1] == "start" and len(sys.argv) >= 6) or (sys.argv[1], len(sys.argv)) in (("catch-up", 6), ("copied", 5))
-):
-    sys.exit(usage)
-mode, old, name_file = sys.argv[1:4]
+def restricted_entries_for(data, old_id, what):
+    # RestrictedBrain entries for `old_id`, from survey.json, stage.json,
+    # manifest.json, a name file, or a direct list of RestrictedBrain objects.
+    if isinstance(data, dict):
+        if "restricted_folders" in data:
+            items = data["restricted_folders"]
+        elif isinstance(data.get("manifest"), dict) and "restricted_folders" in data["manifest"]:
+            items = data["manifest"]["restricted_folders"]
+        else:
+            return []
+    elif isinstance(data, list):
+        items = data
+    else:
+        stop(f"{what} is not a JSON object or list")
+    if not isinstance(items, list):
+        stop(f"{what} has malformed restricted_folders")
+    matched = []
+    for entry in items:
+        if not isinstance(entry, dict) or not isinstance(entry.get("brain"), str) or not isinstance(entry.get("folders"), list):
+            stop(f"{what} has malformed restricted_folders entry")
+        if entry["brain"] != old_id:
+            continue
+        clean_folders = []
+        for f in entry["folders"]:
+            if not isinstance(f, dict) or not isinstance(f.get("path"), str):
+                stop(f"{what} has malformed restricted folder")
+            path = f["path"].strip("/")
+            if not clean(path):
+                stop(f"{what} names invalid restricted folder path: {f['path']!r}")
+            clean_folders.append({
+                "path": path,
+                "access": f.get("access", "restricted") if isinstance(f.get("access"), str) else "restricted",
+                "readers": [r for r in f.get("readers", []) if isinstance(r, str)] if isinstance(f.get("readers", []), list) else [],
+            })
+        if clean_folders:
+            matched.append({
+                "brain": old_id,
+                "members": entry["members"] if type(entry.get("members")) is int and entry["members"] >= 0 else 0,
+                "folders": clean_folders,
+            })
+    return matched
+
+
+def parse_args(argv):
+    usage = (
+        "usage: start [--restricted-file <file>] [--include-restricted <folder>...] <old id> <name file> <brain folder> <staged folder> [<folder left out>...]"
+        " | copied [--restricted-file <file>] <old id> <name file> <staged folder>"
+        " | catch-up [--restricted-file <file>] [--include-restricted <folder>...] <old id> <name file> <brain folder> <copy folder>"
+    )
+    if len(argv) < 2:
+        sys.exit(usage)
+    mode = argv[1]
+    restricted_file = None
+    include_restricted = []
+    pos = []
+    i = 2
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--restricted-file" and mode in ("start", "copied", "catch-up"):
+            if i + 1 >= len(argv):
+                sys.exit(usage)
+            restricted_file = argv[i + 1]
+            i += 2
+        elif arg == "--include-restricted" and mode in ("start", "catch-up"):
+            if i + 1 >= len(argv):
+                sys.exit(usage)
+            include_restricted.append(argv[i + 1].strip("/"))
+            i += 2
+        elif arg == "--":
+            pos.extend(argv[i + 1:])
+            break
+        else:
+            pos.append(arg)
+            i += 1
+    if not (
+        (mode == "start" and len(pos) >= 4)
+        or (mode == "copied" and len(pos) == 3)
+        or (mode == "catch-up" and len(pos) == 4)
+    ):
+        sys.exit(usage)
+    return mode, pos, restricted_file, include_restricted
+
+
+mode, pos, restricted_file, include_restricted = parse_args(sys.argv)
+old, name_file = pos[0:2]
 named = load(name_file, "the name file")
+if named is not MISSING and not isinstance(named, dict):
+    stop(f"the name file is not a JSON object: {name_file}")
 try:
     v = named["versions"]
     sequence = count(v["sequence"])
@@ -254,20 +346,37 @@ try:
     need(all(clean(f) for f in folders) and all(isinstance(p, str) for p in listed))
     versions = True
 except (TypeError, KeyError, ValueError, AttributeError):
-    if mode != "start":
-        sys.exit("NO VERSIONS: this copy has no page versions; compare by hand")
-    # `start` takes a folder left out of the push without them too.
     versions, sequence, folders, listed = False, 0, {}, {}
 unread = sorted(f for f, (_, read) in folders.items() if not read)
 
 if mode == "copied":
-    staged = sys.argv[4]
+    staged = pos[2]
+    matched = []
+    if restricted_file is not None:
+        rf_data = load(restricted_file, "the restricted-folders file")
+        if rf_data is MISSING:
+            stop(f"the restricted-folders file does not exist: {restricted_file}")
+        matched = restricted_entries_for(rf_data, old, "the restricted-folders file")
+    if not versions:
+        # Persist restricted-folder facts even when the copy has no page
+        # versions (or no original `<id>.json`), so a later delayed `start`
+        # without `survey.json` still leaves restricted folders out.
+        if matched:
+            out_named = dict(named) if isinstance(named, dict) else {}
+            out_named["restricted_folders"] = matched
+            save(name_file, out_named)
+        no_versions("this copy has no page versions; compare by hand")
     named["exact"] = sorted(p for p, (_, _, h) in listed.items() if clean(p) and sha(staged, p) == h)
+    if matched:
+        named["restricted_folders"] = matched
     save(name_file, named)
     print(json.dumps({"pages": len(listed), "exact": len(named["exact"]), "unread": unread}))
     sys.exit(0)
 
-work, other = sys.argv[4:6]
+if mode == "catch-up" and not versions:
+    no_versions("this copy has no page versions; compare by hand")
+
+work, other = pos[2:4]
 record_path = os.path.join(work, RECORD)
 record = load(record_path, RECORD)
 if record is not MISSING:
@@ -286,11 +395,30 @@ if record is not MISSING:
 
 if mode == "start":
     # From a reference copy, `copied` checked its staged pages already.
-    staged, left_out = other, sys.argv[6:]
+    staged, explicit_left_out = other, pos[4:]
     exact = named.get("exact") if isinstance(named, dict) else None
-    for f in left_out:
+    for f in explicit_left_out:
         if not clean(f) or not os.path.isdir(at(staged, f) or ""):
             stop(f"{f} is no folder of {staged}: name each folder left out as `ls` names it")
+    for f in include_restricted:
+        if not clean(f):
+            stop(f"{f} is no valid folder name for --include-restricted")
+
+    restricted_paths = set()
+    if restricted_file is not None:
+        rf_data = load(restricted_file, "the restricted-folders file")
+        if rf_data is MISSING:
+            stop(f"the restricted-folders file does not exist: {restricted_file}")
+        for entry in restricted_entries_for(rf_data, old, "the restricted-folders file"):
+            for f in entry["folders"]:
+                restricted_paths.add(f["path"])
+    if isinstance(named, dict) and "restricted_folders" in named:
+        for entry in restricted_entries_for(named, old, "the name file"):
+            for f in entry["folders"]:
+                restricted_paths.add(f["path"])
+    include_set = set(include_restricted)
+    restricted_left_out = sorted(p for p in restricted_paths if p not in include_set)
+    left_out = list(dict.fromkeys([*explicit_left_out, *restricted_left_out]))
 
     def out(rel):
         # In a folder its owner left out, or that folder itself.
@@ -350,28 +478,57 @@ if mode == "start":
         stop(f"{e.filename} can't be taken out of the push ({e.strerror}): push nothing")
     if versions:
         save(record_path, new)
-    print(json.dumps({
+    result = {
         "versions": versions, "recorded": len(pages), "shared": sorted(shared),
         "not shared": sorted(set(folders) - set(shared) | set(left_out)),
         "removed": removed, "withheld": withheld, "refused": refused,
-    }))
+    }
+    if restricted_left_out:
+        result["restricted_left_out"] = restricted_left_out
+    print(json.dumps(result))
     sys.exit(0)
 
 if record is MISSING:
-    sys.exit(f"NO RECORD: no {RECORD} here; compare by hand")
+    print(f"NO RECORD: no {RECORD} here; compare by hand", file=sys.stderr)
+    sys.exit(1)
 exact = named.get("exact")
 if not isinstance(exact, list):
-    sys.exit("NO VERSIONS: this copy was kept without its pages checked (`copied`); compare by hand")
+    no_versions("this copy was kept without its pages checked (`copied`); compare by hand")
 exact = {p for p in exact if isinstance(p, str)}
+for f in include_restricted:
+    if not clean(f):
+        stop(f"{f} is no valid folder name for --include-restricted")
+restricted_paths = set()
+if restricted_file is not None:
+    rf_data = load(restricted_file, "the restricted-folders file")
+    if rf_data is MISSING:
+        stop(f"the restricted-folders file does not exist: {restricted_file}")
+    for entry in restricted_entries_for(rf_data, old, "the restricted-folders file"):
+        for f in entry["folders"]:
+            restricted_paths.add(f["path"])
+if isinstance(named, dict) and "restricted_folders" in named:
+    for entry in restricted_entries_for(named, old, "the name file"):
+        for f in entry["folders"]:
+            restricted_paths.add(f["path"])
+incoming_restricted = {p for p in restricted_paths if p not in set(include_restricted)}
 copy_dir, shared = other, record["folders"]
-known = set(folders) | set(shared)
+known = set(folders) | set(shared) | incoming_restricted
 names = namers((copy_dir, work))
 
 
+def is_restricted(rel):
+    return rel is not None and any(rel == r or rel.startswith(r + "/") for r in incoming_restricted)
+
+
 def ours(folder):
-    # Shared, the same folder in this copy (not another at its path), and
-    # one this copy could read.
-    return folder in shared and folder in folders and folders[folder] == (shared[folder]["id"], True)
+    # Shared, the same folder in this copy (not another at its path),
+    # one this copy could read, and not marked restricted in the incoming copy.
+    return (
+        folder in shared
+        and folder in folders
+        and folders[folder] == (shared[folder]["id"], True)
+        and not is_restricted(folder)
+    )
 
 
 def older(folder):
@@ -383,8 +540,16 @@ def kept_out(asset):
     # Withheld already (the record), by the rule (a note of the copy's in a
     # folder it doesn't bring in names it), or one that would come into such
     # a folder. The brain's own notes are all its.
-    return asset in record["withheld"] or not ours(folder_of(asset, known)) or withheld_by(
-        names.get(asset, ()), lambda root, rel: root == copy_dir and not ours(folder_of(rel, known)), False)
+    return (
+        asset in record["withheld"]
+        or is_restricted(asset)
+        or not ours(folder_of(asset, known))
+        or withheld_by(
+            names.get(asset, ()),
+            lambda root, rel: root == copy_dir and (is_restricted(rel) or not ours(folder_of(rel, known))),
+            False,
+        )
+    )
 
 
 def asset_plan(named):
@@ -406,14 +571,16 @@ def asset_plan(named):
 
 took = {"added": 0, "updated": 0, "assets": 0}
 held = {k: [] for k in ("both", "gone", "unsynced", "missing", "older", "withheld", "extra", "refused")}
-unshared, take = set(), []
+unshared, restricted_skipped, take = set(), set(), []
 for path, (id_, revision, _) in sorted(listed.items()):
     if not carried(path) or at(copy_dir, path) is None or at(work, path) is None:
         held["refused"].append(path)  # climbs out, goes through a link, or never syncs
         continue
     folder = folder_of(path, known)
-    if not ours(folder):
+    if is_restricted(path) or not ours(folder):
         unshared.add(folder or "")
+        if is_restricted(path) or is_restricted(folder):
+            restricted_skipped.add(folder or path)
         continue
     there = sha(copy_dir, path)
     if there is None:
@@ -474,7 +641,14 @@ for kind, path, entry, (plan, out) in take:
 
 # On sight: each attachment a note of the copy's, in a folder it doesn't
 # bring in, names, whether that note comes or not, and the file is here or not.
-seen = {a for a, by in names.items() if withheld_by(by, lambda root, rel: root == copy_dir and not ours(folder_of(rel, known)), False)}
+seen = {
+    a for a, by in names.items()
+    if withheld_by(
+        by,
+        lambda root, rel: root == copy_dir and (is_restricted(rel) or not ours(folder_of(rel, known))),
+        False,
+    )
+}
 held["withheld"] = sorted(withheld | {a for a in seen if sha(copy_dir, a) is not None and sha(work, a) is None})
 record["withheld"] = sorted(withheld | seen | set(record["withheld"]))
 withheld = set(held["withheld"])
@@ -487,7 +661,7 @@ for rel in files_in(copy_dir):
 # Pages the old brain deleted since, by a copy no older: listed, while they're here.
 held["gone"] = sorted(
     p for p in record["pages"]
-    if p not in listed and ours(folder_of(p, known)) and not older(folder_of(p, known)) and sha(work, p) is not None
+    if p not in listed and not is_restricted(p) and ours(folder_of(p, known)) and not older(folder_of(p, known)) and sha(work, p) is not None
 )
 for f in shared:
     if ours(f):
@@ -496,4 +670,7 @@ save(record_path, record)
 settled = not unshared and not any(held.values())
 for listed_here in held.values():
     listed_here.sort()
-print(json.dumps(dict(took, **held, unshared=sorted(unshared), unread=unread, settled=settled), indent=1))
+out = dict(took, **held, unshared=sorted(unshared), unread=unread, settled=settled)
+if restricted_skipped:
+    out["restricted_left_out"] = sorted(restricted_skipped)
+print(json.dumps(out, indent=1))

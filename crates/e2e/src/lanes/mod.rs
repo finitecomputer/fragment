@@ -14,6 +14,7 @@ mod board;
 mod brain;
 mod chat;
 mod chat_seed;
+mod codestore;
 mod author;
 mod billing;
 mod checkout;
@@ -52,6 +53,7 @@ mod migrations;
 mod moves;
 mod native;
 mod notes;
+mod phone;
 mod pipe_live;
 mod offload;
 mod orgs;
@@ -93,6 +95,7 @@ type Lane = fn(&mut Suite, &Api) -> Result<()>;
 const LANES: &[Lane] = &[
     control::auth,
     control::create,
+    codestore::codestore,
     chat_seed::chat_seed,
     control::lockdown,
     keys::keys,
@@ -112,6 +115,7 @@ const LANES: &[Lane] = &[
     plane::files,
     plane::deploy,
     templates::templates,
+    phone::add_to_phone,
     share::share,
     faces::faces,
     agent_sharing::agent_sharing,
@@ -235,7 +239,7 @@ pub const SHARDS: [&[&str]; 5] = [
     &["shell-ui", "export", "computer-room", "computer-damage", "faces", "disks"],
     &[
         "chat", "billing-page", "move-ui", "restart", "admin", "sessions-ui", "billing", "wipe", "governance", "migrations", "move-import", "move",
-        "agent-sharing", "templates", "admin-page", "move-comp", "shell", "deploy", "blobs", "create", "sessions", "native", "reach", "auth", "secrets-page",
+        "agent-sharing", "templates", "admin-page", "move-comp", "shell", "deploy", "blobs", "create", "codestore", "sessions", "native", "reach", "auth", "secrets-page",
         "home",
     ],
     &[
@@ -245,7 +249,7 @@ pub const SHARDS: [&[&str]; 5] = [
     ],
     &[
         "ledger", "chat-seed", "ai", "share", "signin", "sync", "slides", "push", "move-big", "connections", "board", "doc", "appfiles", "vault",
-        "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload", "idor",
+        "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload", "idor", "add-to-phone",
     ],
 ];
 

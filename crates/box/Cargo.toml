@@ -1,0 +1,33 @@
+[package]
+name = "fragment-box"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "A self-hosted box: one release of Fragment, its files unpacked from a tarball, run from one config file with every person's data in a directory of the box's own, outside any release or checkout (docs/self-host.md, \"The box\")."
+
+# Its library (src/lib.rs: the config, the release and the stack, which
+# xtask's `box pack` shares) and its binary (src/main.rs), both found by
+# cargo: the computer images' builds stand in a lib.rs alone for each
+# member they do not build (images/hermes/Dockerfile).
+#
+# Every crate named here is already in the workspace's lock: the box runs
+# what `cargo xtask dev --runtime celld` runs (devstack's celld node,
+# OpenBao and front door; the identity door), from a release and a config
+# rather than a checkout.
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+# `check` asks the code store whether it answers (stack.rs `check`)
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+fragment-core = { path = "../core" }
+fragment-devstack = { path = "../devstack" }
+fragment-identity-door = { path = "../identity-door" }
+# the box's own operator key, made at its first start
+fragment-nip98 = { path = "../nip98", features = ["sign"] }
+
+[dev-dependencies]
+# a P-256 org key made for a test (stack.rs), never one a box runs with:
+# a box runs no fake
+fragment-fakes = { path = "../fakes" }

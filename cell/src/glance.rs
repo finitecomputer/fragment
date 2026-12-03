@@ -23,10 +23,10 @@ use fragment_proto::org::{AdminGlance, GlanceLogs, GlanceTrouble, TroubleKind, T
 use futures_util::StreamExt;
 use worker::{console_error, Cache, Env, Response, Url};
 
+use crate::admin::reads;
 use crate::config::Config;
 use crate::error::{CellError, CellResult};
-use crate::registry::admin;
-use crate::{ask_registry, js};
+use crate::js;
 
 /// What the logs said, before the registry names whose each computer is:
 /// kept in the cache as it is, with when it was read (`keep`).
@@ -61,7 +61,7 @@ pub(crate) async fn glance(env: &Env, cfg: &Config, url: &Url) -> CellResult<Adm
     let mut computers = logs.as_ref().map(|(r, _, _)| r.trouble.iter().map(|(c, _, _)| c.clone()).collect::<Vec<_>>()).unwrap_or_default();
     computers.sort();
     computers.dedup();
-    let g = ask_registry(env, &admin::Glance { now_ms: now, day_start, computers }).await?;
+    let g = reads::glanced(env, now, day_start, computers).await?;
     let mut new_people = g.new_people;
     if let Ok((r, _, _)) = &logs {
         for p in &mut new_people {

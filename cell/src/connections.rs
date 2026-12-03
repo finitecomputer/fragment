@@ -53,7 +53,8 @@ use fragment_proto::{ErrorCode, IdentityKind};
 use serde_json::{json, Value};
 use worker::*;
 
-use crate::config::Config;
+use crate::computer::calls::OwnKeys;
+use crate::config::{Config, Connecting};
 use crate::error::{CellError, CellResult};
 use crate::fragment::json_response;
 use crate::keys::PipesAccount;
@@ -71,7 +72,7 @@ pub async fn workos_user(env: &Env, cfg: &Config, who: &str) -> CellResult<Optio
 /// (registry/connection_signin.rs `fence_connection`): providers whole,
 /// and single accounts of several, by identifier. Pipes' word is not
 /// taken for them until a connect of theirs is known to import again.
-async fn fenced_at(env: &Env, cfg: &Config, user: &str) -> CellResult<crate::registry::calls::FencedProviders> {
+async fn fenced_at(env: &Env, cfg: &impl Connecting, user: &str) -> CellResult<crate::registry::calls::FencedProviders> {
     let issuer = crate::keys::workos(env, cfg).await?.issuer();
     crate::ask_registry(env, &crate::registry::calls::ConnectionFences { issuer, subject: user.into() }).await
 }
@@ -91,11 +92,11 @@ async fn fenced_at(env: &Env, cfg: &Config, user: &str) -> CellResult<crate::reg
 /// the cell's Wasm has a budget.)
 pub async fn connection_states(
     env: &Env,
-    cfg: &Config,
+    cfg: &impl Connecting,
     user: impl std::future::Future<Output = CellResult<Option<String>>>,
     mut accounts: Option<&mut BTreeMap<String, Vec<PipesAccount>>>,
 ) -> CellResult<BTreeMap<String, ProviderState>> {
-    let connections: Vec<&fragment_core::catalog::Provider> = cfg.providers.providers().iter().filter(|p| p.kind == Kind::Connection).collect();
+    let connections: Vec<&fragment_core::catalog::Provider> = cfg.catalog().providers().iter().filter(|p| p.kind == Kind::Connection).collect();
     let mut states = BTreeMap::new();
     if connections.is_empty() {
         return Ok(states);
@@ -139,8 +140,8 @@ pub async fn connection_states(
 /// What a person's computer holds of their accounts (`connection_states`'
 /// `accounts`) to choose one for a swap: each of a connection's that takes
 /// several, in order (computer.rs `connection_token`).
-pub fn held_of(cfg: &Config, listed: &BTreeMap<String, Vec<PipesAccount>>) -> BTreeMap<String, Vec<Held>> {
-    listed.iter().filter(|(p, _)| cfg.providers.get(p).is_some_and(|p| p.several())).map(|(p, l)| (p.clone(), accounts::held(l))).gathered()
+pub fn held_of(cfg: &impl Connecting, listed: &BTreeMap<String, Vec<PipesAccount>>) -> BTreeMap<String, Vec<Held>> {
+    listed.iter().filter(|(p, _)| cfg.catalog().get(p).is_some_and(|p| p.several())).map(|(p, l)| (p.clone(), accounts::held(l))).gathered()
 }
 
 /// `provider`'s accounts of the person signed in as `who`, as their list
@@ -210,22 +211,17 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
             let states = connection_states(env, cfg, workos_user(env, cfg, who), Some(&mut listed)).await?;
             // the person's computer keeps them, for its guest's next read; one
             // not made yet has nothing to tell
-            let told = json!({ "connections": states, "accounts": held_of(cfg, &listed) });
-            /// `computer/own-keys`' answer: the own keys it kept before the
-            /// move (M16) and could not hand to their Vault, still owed.
-            #[derive(serde::Deserialize)]
-            struct OwnKeys {
-                providers: Vec<String>,
-            }
+            let told = OwnKeys { connections: Some(states), accounts: Some(held_of(cfg, &listed)) };
             // their own keys are their Vault's, read once the computer has
-            // handed over any it kept, so one handed meanwhile by another
-            // touch is read too (Codex, #1345); with the hand-over gone, the
-            // two may be asked at once
-            let mut own: Vec<String> = match crate::routed::ask_object::<OwnKeys>(env, "COMPUTER", &computer, "computer/own-keys", &told).await {
-                Ok(keys) => keys.providers,
+            // handed over any it kept (its answer: those it still owes), so
+            // one handed meanwhile by another touch is read too (Codex,
+            // #1345); with the hand-over gone, the two may be asked at once
+            let mut own: Vec<String> = match crate::computer::call(env, &computer, &told).await {
+                Ok(owed) => owed.providers,
                 Err(e) if e.code == ErrorCode::NotFound => vec![],
                 Err(e) => return Err(e),
             };
+            let states = told.connections.unwrap_or_default();
             own.extend(crate::vault::names(env, who, &[]).await?.1);
             let providers = cfg
                 .providers
@@ -254,6 +250,7 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
                     missing: account.and_then(|a| missing(p.connection_oauth.as_ref(), a)),
                     access: account.and_then(|a| access(p.connection_oauth.as_ref(), a)),
                     accesses: p.connection_oauth.as_ref().map(|o| o.access.offered()),
+                    install: p.connection_oauth.as_ref().and_then(fragment_core::connection_signin::install_url),
                     note: p.note.clone(),
                     scope_names: (!p.scope_names.is_empty()).then(|| p.scope_names.clone()),
                     accounts: p.several().then(|| {
@@ -413,7 +410,7 @@ fn missing(o: Option<&ConnectionOAuth>, account: &PipesAccount) -> Option<Vec<St
 }
 
 /// Where the provider sends the person's browser back.
-pub(crate) fn callback_url(cfg: &Config, provider: &str) -> String {
+pub(crate) fn callback_url(cfg: &impl Connecting, provider: &str) -> String {
     format!("{}/api/connections/{provider}/callback", cfg.platform())
 }
 
@@ -566,9 +563,10 @@ async fn revoke_grant(env: &Env, cfg: &Config, api: &str, provider: &str, user: 
 async fn disconnected_told(env: &Env, cfg: &Config, computer: &str, provider: &str, user: Option<String>) -> CellResult<BTreeMap<String, ProviderState>> {
     let mut listed = BTreeMap::new();
     let states = connection_states(env, cfg, std::future::ready(Ok(user)), Some(&mut listed)).await?;
-    match crate::computer::ask(env, computer, "computer/own-keys", &json!({ "connections": states, "accounts": held_of(cfg, &listed) })).await {
-        Ok(_) => Ok(states),
-        Err(e) if e.code == ErrorCode::NotFound => Ok(states),
+    let told = OwnKeys { connections: Some(states), accounts: Some(held_of(cfg, &listed)) };
+    match crate::computer::tell(env, computer, &told).await {
+        Ok(_) => Ok(told.connections.unwrap_or_default()),
+        Err(e) if e.code == ErrorCode::NotFound => Ok(told.connections.unwrap_or_default()),
         Err(e) => {
             console_error!("{}", json!({ "connection-disconnect": provider, "computer-not-told": e.message }));
             Err(CellError::new(e.code, format!("{provider} is disconnected, but your computer could not be told yet: disconnect again ({})", e.message)))

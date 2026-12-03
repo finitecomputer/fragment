@@ -1,11 +1,14 @@
 {
   "private": true,
-  "description": "The JavaScript the platform needs from npm: wrangler (dev, deploy), the Sandbox SDK's helpers the cell's shim bundles, and esbuild, which bundles the shell's and the blessed chat's pages (crates/templates/build.rs). Exact pins; npm ci.",
+  "description": "The JavaScript the platform needs from npm: wrangler (dev, deploy), the Sandbox SDK's helpers the cell's shim bundles, and esbuild, which bundles the shell's and the blessed chat's pages (crates/templates/build.rs). Exact pins; npm ci. `overrides` holds miniflare's ws at a fixed release until miniflare's own pin has the fix (docs/technical-debt-ledger.md).",
   "devDependencies": {
     "esbuild": "0.28.1",
     "wrangler": "4.145.0"
   },
   "dependencies": {
     "@cloudflare/sandbox": "1.0.0"
+  },
+  "overrides": {
+    "ws": "8.23.0"
   }
 }
