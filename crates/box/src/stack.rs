@@ -1,0 +1,741 @@
+//! `fragment-box run`: the box's stack, in the foreground of the unit that
+//! runs it. What `cargo xtask dev --runtime celld --real-agent` runs, from a
+//! release and a config instead of a checkout, with no dev stand-ins:
+//!
+//! - OpenBao, the node's secrets backend, on loopback (seam 12);
+//! - the identity door in front of the config's OpenID Connect provider,
+//!   on loopback, reached at its public URL (seam 4);
+//! - nothing of the code store's: it is the config's, a service of its own
+//!   (seam 5);
+//! - `celld dev` on the release's cell, its computers on the box's
+//!   sandcastle engine (seams 1 and 2), behind the front door on the
+//!   platform's port.
+//!
+//! Nothing a box serves is faked: sign-in is the provider's, the models are
+//! the config's (a slot left on Workers AI fails, as no box has it), there
+//! is no Stripe, and mail fails as celld has no mailer. Apps' jobs reach
+//! public addresses only, twice over: the cell's local egress
+//! (`FRAGMENT_EGRESS_LOCAL`) is never on, so a job's fetch of a private or
+//! loopback address by name or number is refused before it is made; and
+//! celld runs public-only egress (`egress_settings`), so a public name that
+//! resolves to the box's own addresses is refused where it is dialed. The
+//! box's own services the cell calls (the door, the code store, the
+//! platform, the models) are opened to it by host and port alone.
+//!
+//! Everything it makes lives in the config's state directory (`State`),
+//! never in the release: a new release, or the one before, runs on the same
+//! data.
+
+use std::fs;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use fragment_devstack as devstack;
+use serde_json::json;
+
+use fragment_core::computer::{ALARM_WALL_MS, SAVE_DEADLINE_MS, STARTS_OWED_MAX, START_DEADLINE_MS};
+
+use crate::config::{read_secret, Config};
+use crate::release::Release;
+
+/// The cell's client at the door: its `WORKOS_CLIENT`.
+pub const DOOR_CLIENT: &str = "client_fragment_box";
+/// The image new computers are pinned to, by its name in the node's config.
+pub const COMPUTER_IMAGE: &str = "hermes";
+/// How long a start may take: a first start pulls the agents' image (a few
+/// GB) over the box's line, and a start cut short pulls again, so the bound
+/// is a safety net, not a limit: the node says each minute it is still
+/// starting (`devstack::celld::start_within`).
+pub const READY_WITHIN: Duration = Duration::from_secs(24 * 3600);
+/// How often a fragment's pins are checked against its store: the cell's
+/// own default, as on a Cloudflare deployment.
+const POLL_INTERVAL_S: u32 = 300;
+/// A failed job step's first retry: the cell's own default.
+const JOB_RETRY_DELAY_S: u32 = 10;
+/// A new person's plan: a seat, with the month's included credit (no box
+/// sells seats: it has no Stripe).
+const DEFAULT_PLAN: &str = "seat";
+
+/// The box's state directory and what it holds, each made on first use and
+/// the owner's alone (0700; each secret 0600):
+///
+/// - `secrets/`: the host secret, which seals every person's Vault; the
+///   operator key; the door's secret and its client's;
+/// - `openbao/`: OpenBao's data and its seal key;
+/// - `node/`: the cell's project as celld runs it, every person's data in
+///   `node/.celld/dev`, the release's cell linked in as `node/cell`;
+/// - `logs/`: each start's node log.
+///
+/// Back all of it up, with the box stopped. Only `logs/` can be lost.
+pub struct State {
+    pub root: PathBuf,
+}
+
+impl State {
+    pub fn secrets(&self) -> PathBuf {
+        self.root.join("secrets")
+    }
+    pub fn openbao(&self) -> PathBuf {
+        self.root.join("openbao")
+    }
+    pub fn node(&self) -> PathBuf {
+        self.root.join("node")
+    }
+    pub fn logs(&self) -> PathBuf {
+        self.root.join("logs")
+    }
+    pub fn operator_key(&self) -> PathBuf {
+        self.secrets().join("operator-key")
+    }
+
+    /// Makes its directories, refusing a state directory inside a release
+    /// (the release is replaced whole by the next one), and one that others
+    /// may read.
+    pub fn prepare(&self, release: &Release) -> Result<()> {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mut dirs = fs::DirBuilder::new();
+        dirs.recursive(true).mode(0o700);
+        dirs.create(&self.root).with_context(|| format!("make {}", self.root.display()))?;
+        outside_releases(&self.root, release)?;
+        let mode = fs::metadata(&self.root)?.permissions().mode();
+        anyhow::ensure!(mode & 0o077 == 0, "state_dir {} is open to others (mode {:o}): chmod 700 it, its owner the box's user", self.root.display(), mode & 0o777);
+        for dir in [self.secrets(), self.openbao(), self.node(), self.logs()] {
+            dirs.create(&dir).with_context(|| format!("make {}", dir.display()))?;
+        }
+        Ok(())
+    }
+
+    /// A secret the box makes for itself (`make`), kept in `secrets/<name>`
+    /// (0600) from its first start on: restarts and new releases keep
+    /// every Vault, repo and sign-in readable.
+    pub fn secret(&self, name: &str, make: impl FnOnce() -> String) -> Result<String> {
+        use std::io::Write as _;
+        let path = self.secrets().join(name);
+        match read_secret(&path) {
+            Ok(s) => return Ok(s),
+            Err(_) if !path.exists() => {}
+            Err(e) => return Err(e),
+        }
+        let value = make().trim().to_string();
+        let mut f = fs::OpenOptions::new().create_new(true).write(true).mode(0o600).open(&path).with_context(|| format!("make {}", path.display()))?;
+        f.write_all(value.as_bytes())?;
+        f.sync_all()?;
+        // as every later start reads it: trimmed
+        Ok(value)
+    }
+}
+
+/// Refuses a state directory that is, by any path (a link included), inside
+/// a release or the directory releases are kept in: a release is replaced
+/// whole, and its data would go with it.
+fn outside_releases(root: &Path, release: &Release) -> Result<()> {
+    let real = fs::canonicalize(root).with_context(|| format!("resolve {}", root.display()))?;
+    let releases = release.dir.parent().unwrap_or(&release.dir);
+    anyhow::ensure!(
+        !real.starts_with(&release.dir) && !real.starts_with(releases),
+        "state_dir {} is inside {} (as {}): the box's data lives outside every release",
+        root.display(),
+        releases.display(),
+        real.display()
+    );
+    Ok(())
+}
+
+/// The release's cell as the box's node runs it, in `node`: `node/cell`,
+/// a link to the release's cell (celld runs a project's own files alone,
+/// and keeps its state beside its config, so the node is a project of the
+/// box's that links the release in); and its configs, each path under
+/// `cell/` (its entry, its admin Worker's, its assets), its build step
+/// dropped (the release is built), and the computers' images left to the
+/// stack (`Fleet::images`). The release itself is only read.
+pub fn write_project(release: &Release, node: &Path) -> Result<()> {
+    let cell = release.cell();
+    let under = |rel: &str| -> Result<String> {
+        anyhow::ensure!(!rel.starts_with('/') && !rel.split('/').any(|p| p == ".."), "the release's config names {rel:?}, outside its cell");
+        anyhow::ensure!(cell.join(rel).exists(), "the release has no {} (its config names it)", cell.join(rel).display());
+        Ok(format!("{RELEASE_LINK}/{rel}"))
+    };
+    let mut config = devstack::read_config(&cell)?;
+    let obj = config.as_object_mut().context("a wrangler config is an object")?;
+    obj.remove("build");
+    let main = obj.get("main").and_then(|m| m.as_str()).context("the cell's config names its entry")?.to_string();
+    obj.insert("main".into(), json!(under(&main)?));
+    let assets = obj.get("assets").and_then(|a| a["directory"].as_str()).context("the cell's config names its assets")?.to_string();
+    obj["assets"]["directory"] = json!(under(&assets)?);
+    let containers = obj.get_mut("containers").and_then(|c| c.as_array_mut()).context("the cell's config names its containers")?;
+    let computer = containers.iter_mut().find(|c| c["class_name"] == devstack::COMPUTER_CLASS).context("the cell's config has the computers' class")?;
+    computer["images"] = json!({});
+    let mut admin = devstack::read_admin_config(&cell)?;
+    let admin_main = admin["main"].as_str().context("the admin Worker's config names its entry")?.to_string();
+    admin["main"] = json!(under(&admin_main)?);
+    // the link, replaced in one step (a new link renamed over it)
+    let link = node.join(RELEASE_LINK);
+    let tmp = node.join(format!(".{RELEASE_LINK}.new"));
+    let _ = fs::remove_file(&tmp);
+    std::os::unix::fs::symlink(&cell, &tmp).with_context(|| format!("link {}", tmp.display()))?;
+    fs::rename(&tmp, &link).with_context(|| format!("move {} to {}", tmp.display(), link.display()))?;
+    fs::write(node.join("wrangler.jsonc"), serde_json::to_string_pretty(&config)?)?;
+    fs::write(node.join(devstack::ADMIN_CONFIG), serde_json::to_string_pretty(&admin)?)?;
+    Ok(())
+}
+
+/// The node's link to the release's cell (`write_project`).
+pub const RELEASE_LINK: &str = "cell";
+
+/// The computer image as the node's config names it: the config's pinned
+/// reference, or else the release's, which the engine pulls once by its
+/// digest and keeps. Never a Dockerfile: a box builds nothing.
+pub fn computer_image(release: &Release, config: &Config) -> Result<serde_json::Value> {
+    let image = config.computer_image.as_deref().or(release.manifest.computer_image.as_deref()).with_context(|| {
+        format!("release {} names no agents' image (it was packed before releases named one): name one in the config's computer_image", release.manifest.version)
+    })?;
+    Ok(json!({ "image": image }))
+}
+
+/// What the box binds and runs, every file it reads read: the deployment
+/// (`devstack::Fleet`) less where its secrets are kept, which OpenBao,
+/// started after, decides.
+pub struct Plan {
+    pub fleet: devstack::Fleet,
+    pub door: fragment_identity_door::Config,
+}
+
+/// The box's deployment, from its config and release, its own secrets made
+/// on first use (`State::secret`).
+pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
+    let vouched = fragment_identity_door::Vouched::new(&config.vouched_domains).map_err(|e| anyhow::anyhow!("door.vouched_domains: {e}"))?;
+    let provider = config.provider.read(&vouched).map_err(|e| anyhow::anyhow!("door.provider: {e}"))?;
+    let door_secret = state.secret("door-secret", || devstack::random_hex(32))?;
+    let client_secret = state.secret("door-client-secret", || devstack::random_hex(32))?;
+    let client = fragment_identity_door::Client::with_secret(DOOR_CLIENT, &client_secret, &[&format!("{}/auth/callback", config.platform_url)]).map_err(|e| anyhow::anyhow!("the door's client: {e}"))?;
+    let door = fragment_identity_door::Config::new(config.door_listen(), &config.door_url, door_secret.into_bytes(), provider, vouched, vec![client]).map_err(|e| anyhow::anyhow!("door: {e}"))?;
+    let store_key = store_key(config)?;
+    let operator = state.secret("operator-key", || fragment_nip98::Keys::generate().secret_hex())?;
+    let operator = fragment_nip98::Keys::from_secret_hex(operator.trim()).with_context(|| format!("{} holds an operator key (64 hex)", state.operator_key().display()))?;
+    let operators: Vec<String> = std::iter::once(fragment_core::npub::encode(operator.pubkey_hex())).chain(config.operators.iter().cloned()).collect();
+    let mut model_keys = vec![];
+    for k in &config.model_keys {
+        let value = read_secret(&k.file).with_context(|| format!("model_keys.{}", k.name))?;
+        model_keys.push(devstack::ModelKey { slot: k.slot.clone(), name: k.name.clone(), value });
+    }
+    let fleet = devstack::Fleet {
+        host_secret: state.secret("host-secret", || devstack::random_hex(32))?,
+        codestorage_org: config.codestore.org.clone(),
+        codestorage_key_pem: store_key,
+        codestorage_url: config.codestore.url.clone(),
+        host_suffix: config.fragments.clone(),
+        host_label_suffix: None,
+        poll_interval_s: POLL_INTERVAL_S,
+        // never on a box: apps' jobs reach public addresses only
+        egress_local: false,
+        job_retry_delay_s: JOB_RETRY_DELAY_S,
+        upload_max_bytes: None,
+        // the AI binding (celld's refuses each call): every slot the config
+        // names runs on its own endpoint
+        ai_url: None,
+        ai_gateway: None,
+        models: Some(config.models.clone()),
+        model_keys,
+        // the Email binding: celld has no mailer, so a send fails
+        mail_url: None,
+        mail_from: None,
+        default_plan: Some(DEFAULT_PLAN.into()),
+        delivery_retry_s: None,
+        workos: Some(devstack::WorkOsVars { client_id: DOOR_CLIENT.into(), api_key: client_secret, api_url: Some(config.door_url.clone()) }),
+        stripe: None,
+        observability: None,
+        platform_url: config.platform_url.clone(),
+        deploy_id: Some(release.manifest.version.clone()),
+        operators: Some(operators.join(",")),
+        migrations: None,
+        signins_pending_max: None,
+        cli_begins_per_ip_minute: None,
+        test_secret: None,
+        computer_image: Some(COMPUTER_IMAGE.into()),
+        images: vec![(COMPUTER_IMAGE.into(), computer_image(release, config)?)],
+        computer_snapshots: false,
+        computers: true,
+        doors: false,
+        computer_internet: true,
+        door_internet: true,
+        computer_unsaved_max_ms: None,
+        computer_disks: None,
+        // no Pipes behind the door: no connection rows, so no providers
+        providers: None,
+        operator_key_values: vec![],
+        connection_secret_values: vec![],
+        swap_upstream: None,
+        connectors: Some(devstack::celld::connectors()),
+        // set once OpenBao runs (`run`)
+        secrets: devstack::Secrets::Vars,
+    };
+    Ok(Plan { fleet, door })
+}
+
+/// The code store's org key, read from its file and checked as the cell
+/// signs with it: a P-256 key in PKCS#8 PEM.
+fn store_key(config: &Config) -> Result<String> {
+    let pem = read_secret(&config.codestore.key_file).context("codestore.key_file")?;
+    fragment_core::codestorage::OrgKey::from_pem(&pem).map_err(|e| anyhow::anyhow!("codestore.key_file {}: {e}", config.codestore.key_file.display()))?;
+    Ok(pem)
+}
+
+/// Whether the code store at `url` answers: its repos' list, asked with no
+/// token, which a store refuses (401) once it serves. Any HTTP answer will
+/// do; no answer at all is the store missing or down.
+fn store_answers(url: &str) -> Result<()> {
+    let http = reqwest::blocking::Client::builder().timeout(Duration::from_secs(10)).build()?;
+    http.get(format!("{url}/api/repos"))
+        .send()
+        .map(drop)
+        .with_context(|| format!("codestore.url {url} does not answer: start the code store (install.md Step 6), or name the one that runs"))
+}
+
+/// The runtime and its engine: the release's celld and esbuild, the
+/// config's sandcastle engine, which must answer now, and the node's
+/// settings (`celld_settings`), which the release's celld must take.
+pub fn celld_tools(config: &Config, release: &Release) -> Result<devstack::celld::CelldTools> {
+    let engine = devstack::celld::Engine::Krun(config.engine.clone());
+    engine.check()?;
+    let celld = release.bin("celld");
+    let settings = celld_settings(config)?;
+    takes_egress_services(&celld, &settings)?;
+    Ok(devstack::celld::CelldTools { celld, esbuild: release.bin("esbuild"), engine, settings })
+}
+
+/// What the box sets for its node's celld: its egress (`egress_settings`)
+/// and its handlers' budget (`HANDLER_BUDGET_S`).
+pub fn celld_settings(config: &Config) -> Result<Vec<(String, String)>> {
+    let mut settings = egress_settings(config)?;
+    settings.push((HANDLER_BUDGET_VAR.into(), HANDLER_BUDGET_S.to_string()));
+    Ok(settings)
+}
+
+/// celld's bound on one JavaScript handler, in seconds: past it, celld
+/// cuts the handler. Its default is 300.
+pub const HANDLER_BUDGET_VAR: &str = "CELLD_HANDLER_BUDGET_S";
+/// What the box gives each handler: a minute past the longest any of the
+/// cell's runs, which celld's 300 s cut mid-way.
+/// - Each of a computer's drives fits one Durable Object alarm's wall
+///   (`ALARM_WALL_MS`, Cloudflare's 15 minutes): a start from a save
+///   (`START_DEADLINE_MS`), or a sleep's hold, save and stop.
+/// - An alarm runs one drive. A request runs its own, then each start
+///   its events leave due, one after another as each falls back to an
+///   older save (`STARTS_OWED_MAX` at most: the cell's `drive_answering`),
+///   since on Cloudflare nothing ends a request that waits.
+///
+/// Cut short, such a start fails at its deadline though its restore
+/// worked. The minute leaves the cell to end its own drives first, as on
+/// Cloudflare. celld's queue leases grow with it (its
+/// `lease_duration_ms`), and a lease ends only when it expires: a message
+/// in flight as celld stops comes back after this.
+pub const HANDLER_BUDGET_S: u64 = ((1 + STARTS_OWED_MAX as u64) * ALARM_WALL_MS as u64 + 60_000) / 1_000;
+const _: () = assert!(START_DEADLINE_MS <= ALARM_WALL_MS && SAVE_DEADLINE_MS <= ALARM_WALL_MS, "a start, and a save, fit one alarm's wall");
+const _: () = assert!(HANDLER_BUDGET_S * 1_000 > (1 + STARTS_OWED_MAX as u64) * ALARM_WALL_MS as u64, "a request's drives fit one handler");
+
+/// celld's setting for public-only egress, and the one naming the local
+/// services beside it.
+pub const PUBLIC_ONLY_VAR: &str = "CELLD_EGRESS_PUBLIC_ONLY";
+pub const SERVICES_VAR: &str = "CELLD_EGRESS_SERVICES";
+/// The most services celld takes (its egress.rs `SERVICES_MAX`).
+pub const SERVICES_MAX: usize = 32;
+
+/// The node's egress: public addresses only (celld refuses loopback,
+/// private and its own addresses, after a name resolves), and beside them
+/// the box's own services the cell calls, each by its host and port: the
+/// door (a sign-in's exchange), the code store, the platform and each
+/// model server. On a box those names resolve to the box itself, so an
+/// app's job reaches them as any person on the network does, and nothing
+/// else of the box: not OpenBao, not celld's operator API.
+pub fn egress_settings(config: &Config) -> Result<Vec<(String, String)>> {
+    let mut urls = vec![config.door_url.clone(), config.codestore.url.clone(), config.platform_url.clone()];
+    let models: serde_json::Value = serde_json::from_str(&config.models).context("the rendered models")?;
+    base_urls(&models, &mut urls);
+    let mut services: Vec<String> = vec![];
+    for raw in urls {
+        let url = reqwest::Url::parse(&raw).with_context(|| format!("{raw:?} is no URL"))?;
+        let (host, port) = (url.host_str().with_context(|| format!("{raw} names no host"))?, url.port_or_known_default().with_context(|| format!("{raw} names no port"))?);
+        let service = format!("{host}:{port}");
+        if !services.contains(&service) {
+            services.push(service);
+        }
+    }
+    services.sort();
+    anyhow::ensure!(services.len() <= SERVICES_MAX, "the box opens {} services to its node, past celld's {SERVICES_MAX}: fewer model servers", services.len());
+    Ok(vec![(PUBLIC_ONLY_VAR.into(), "1".into()), (SERVICES_VAR.into(), services.join(","))])
+}
+
+/// The model servers a rendered `models` calls: each slot's `base_url`,
+/// and the embeddings' and transcription's. Read where the cell reads
+/// them, never from a slot's `body` (request data a server may take, which
+/// can hold anything).
+fn base_urls(models: &serde_json::Value, out: &mut Vec<String>) {
+    let rows = models.get("slots").and_then(|s| s.as_object()).into_iter().flat_map(|slots| slots.values());
+    let rows = rows.chain([fragment_core::embed::EMBEDDINGS, fragment_core::transcribe::TRANSCRIPTION].iter().filter_map(|k| models.get(*k)));
+    out.extend(rows.filter_map(|row| row.get("base_url").and_then(|u| u.as_str()).map(String::from)));
+}
+
+/// Whether `celld` takes `settings` (its settings are checked before it
+/// does anything, `--version` included), and knows the services setting at
+/// all: a celld from before it would ignore it, and its public-only egress
+/// would then refuse the door and the code store, so every sign-in would
+/// fail. Such a celld is refused here, saying so: a box never runs with its
+/// egress open.
+pub fn takes_egress_services(celld: &Path, settings: &[(String, String)]) -> Result<()> {
+    let run = |env: &[(String, String)]| -> Result<std::process::Output> {
+        let mut cmd = std::process::Command::new(celld);
+        cmd.arg("--version").env_remove(PUBLIC_ONLY_VAR).env_remove(SERVICES_VAR);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        cmd.output().with_context(|| format!("run {} --version", celld.display()))
+    };
+    let taken = run(settings)?;
+    anyhow::ensure!(taken.status.success(), "{} refuses the box's egress: {}", celld.display(), String::from_utf8_lossy(&taken.stderr).trim());
+    let probe = run(&[(PUBLIC_ONLY_VAR.into(), "1".into()), (SERVICES_VAR.into(), "not-a-service".into())])?;
+    anyhow::ensure!(
+        !probe.status.success() && String::from_utf8_lossy(&probe.stderr).contains(SERVICES_VAR),
+        "{} predates {SERVICES_VAR}: its public-only egress would refuse the box's own door and code store. Use a release whose celld opens them",
+        celld.display()
+    );
+    Ok(())
+}
+
+/// Runs the box until a stop is asked for (systemd's SIGINT to the unit's
+/// group, or SIGTERM), and then ends clean. Its node or OpenBao ending by
+/// itself, whatever its status (a crash, or a node that fenced itself),
+/// from the node's start on, is an error, so the unit running it starts it
+/// again.
+pub fn run(config: &Config, release: &Release) -> Result<()> {
+    let state = State { root: config.state_dir.clone() };
+    state.prepare(release)?;
+    let tools = celld_tools(config, release)?;
+    for slot in &config.workers_ai_slots {
+        println!("fragment-box: models.{slot} is left on Workers AI, which no box has: each call to it fails");
+    }
+    // From here on a stop (systemd's SIGINT to the unit's group) reaches the
+    // node, which stops its computers, its image builds and itself, while
+    // this process outlives it to remove what it left on the engine; a stop
+    // during the first start's image build ends the build, never leaves it.
+    // Any other termination kills what this process started, then removes
+    // the same. Before anything starts, so nothing is left unwatched.
+    let interrupt = devstack::signals::outlive_interrupt()?;
+    let engine = tools.engine.clone();
+    let project = state.node();
+    devstack::signals::on_termination(move |signal| {
+        println!("fragment-box: signal {signal}: stopped the node; removing the computers it left");
+        // a stop asked for (an operator's SIGTERM), as the unit's SIGINT
+        // is: it ends clean, as `xtask dev` does, unless what the node left
+        // stays on the engine
+        let code = match engine.remove(&project) {
+            Ok(_) => 0,
+            Err(e) => {
+                println!("fragment-box: could not remove the node's computers: {e:#}");
+                1
+            }
+        };
+        std::process::exit(code);
+    })?;
+    let Plan { fleet, door } = plan(config, release, &state)?;
+    // the start, judged once: a stop asked for during it (systemd's SIGINT,
+    // or a SIGTERM, whose own thread ends the process) is no failure,
+    // whatever it cut short; anything else that ended it is
+    let Started { node, took, mut bao, bao_took, door: _door, renewer: _renewer } = match start(config, release, &state, &tools, fleet, door, &interrupt) {
+        Ok(started) => started,
+        Err(e) => {
+            devstack::signals::wait_if_terminating();
+            let removed = tools.engine.remove(&state.node());
+            match &removed {
+                Ok(removed) => println!("fragment-box: stopped before its node was ready; removed {removed} computers left on the engine"),
+                Err(r) => println!("fragment-box: could not remove the node's computers: {r:#}"),
+            }
+            if interrupt.settle()? {
+                removed?;
+                println!("fragment-box: stopped during its start, as asked");
+                return Ok(());
+            }
+            return Err(e);
+        }
+    };
+    println!("fragment-box {}: ready in {took:.1?} at {} (its front door: {})", release.manifest.version, config.platform_url, node.base);
+    println!("  release:   {} ({}, schema {}, {})", release.dir.display(), release.manifest.commit, release.manifest.schema, release.manifest.celld);
+    println!("  sign-in:   the identity door at {} (127.0.0.1:{}), signing people in at {}", config.door_url, config.ports.door, config.provider.issuer);
+    println!("  fragments: <name>.{}", config.fragments);
+    println!("  computers: on the engine at {}, image {}", config.engine.display(), computer_image(release, config)?["image"].as_str().unwrap_or_default());
+    println!("  secrets:   OpenBao at 127.0.0.1:{} (ready in {bao_took:.1?})", config.ports.openbao);
+    println!("  egress:    public addresses only, and the box's own {}", tools.settings.iter().find(|(k, _)| k == SERVICES_VAR).map_or("", |(_, v)| v.as_str()));
+    println!("  handlers:  up to {HANDLER_BUDGET_S} s each (a request's starts, each one alarm's wall, and a minute)");
+    println!("  code:      {} (org {})", config.codestore.url, config.codestore.org);
+    println!("  state:     {}", state.root.display());
+    println!("  node log:  {}", node.log.display());
+    // until a stop is asked for, or the node or OpenBao ends by itself,
+    // which fails the run, whatever its status (devstack's watch.rs)
+    let end = devstack::watch::until_end(node, Some(&mut bao), interrupt)?;
+    let removed = tools.engine.remove(&state.node())?;
+    println!("fragment-box: {}; removed {removed} computers it left", end.line());
+    drop(bao);
+    end.result()
+}
+
+/// What a started box runs: its node, ready, and beside it OpenBao, the
+/// door and the renewal of the node's token.
+struct Started {
+    node: devstack::Node,
+    took: Duration,
+    bao: devstack::openbao::OpenBao,
+    bao_took: Duration,
+    door: fragment_identity_door::Door,
+    renewer: devstack::openbao::Renewer,
+}
+
+/// Starts the door, OpenBao and the node, until the node is ready. A stop
+/// asked for before OpenBao or the node begins, which could not reach it,
+/// ends the start before it does; one after reaches it, and ends the start
+/// as it exits. OpenBao is watched from the node's start on: its end before
+/// the node is ready fails the start at once, not at the start's bound (a
+/// day).
+fn start(config: &Config, release: &Release, state: &State, tools: &devstack::celld::CelldTools, mut fleet: devstack::Fleet, door: fragment_identity_door::Config, interrupt: &devstack::signals::Interrupt) -> Result<Started> {
+    let not_asked = || -> Result<()> {
+        anyhow::ensure!(!interrupt.heard(), "a stop was asked for");
+        Ok(())
+    };
+    let door = fragment_identity_door::Door::start(door).map_err(|e| anyhow::anyhow!("the identity door: {e}"))?;
+    not_asked()?;
+    let (mut bao, bao_took) = devstack::openbao::OpenBao::start(&release.bin("openbao"), devstack::openbao::Options { dir: state.openbao(), port: config.ports.openbao, audit: false })
+        .map_err(|e| anyhow::anyhow!("OpenBao: {e}"))?;
+    fleet.secrets = devstack::Secrets::OpenBao(bao.target());
+    write_project(release, &state.node())?;
+    fleet.configure(None, &state.node())?;
+    let renewer = devstack::openbao::Renewer::start(bao.target(), devstack::openbao::RENEW_EVERY);
+    let opts = devstack::NodeOptions { project: state.node(), listener: devstack::hold_port(config.ports.platform)?, log_dir: state.logs(), own_group: false };
+    not_asked()?;
+    println!("fragment-box {}: starting its node (a first start pulls the agents' image, a few GB)", release.manifest.version);
+    let mut bao_exit = None;
+    let started = devstack::celld::start_within(tools, &opts, READY_WITHIN, &mut || match bao.exited() {
+        Ok(None) => Ok(()),
+        Ok(Some(status)) => {
+            bao_exit = Some(status);
+            anyhow::bail!("OpenBao exited ({status}) before the node was ready")
+        }
+        Err(e) => Err(anyhow::anyhow!("OpenBao: {e}")),
+    });
+    match started {
+        Ok((node, took)) => Ok(Started { node, took, bao, bao_took, door, renewer }),
+        Err(e) => {
+            let Some(status) = bao_exit else { return Err(e) };
+            let log = bao.layout().log();
+            anyhow::bail!("OpenBao exited by itself ({status}) before the node was ready, so the node was stopped: the run fails, so its supervisor starts it again. The end of its log, {}:\n{}", log.display(), devstack::watch::tail(&log));
+        }
+    }
+}
+
+/// What `fragment-box check` says of a config and a release, having read
+/// every file the config names and asked the engine: the plan, or why not.
+pub fn check(config: &Config, release: &Release) -> Result<Vec<String>> {
+    release.verify()?;
+    let state = State { root: config.state_dir.clone() };
+    if state.root.exists() {
+        outside_releases(&state.root, release)?;
+    }
+    celld_tools(config, release)?;
+    let image = computer_image(release, config)?;
+    store_answers(&config.codestore.url)?;
+    let vouched = fragment_identity_door::Vouched::new(&config.vouched_domains).map_err(|e| anyhow::anyhow!("door.vouched_domains: {e}"))?;
+    config.provider.read(&vouched).map_err(|e| anyhow::anyhow!("door.provider: {e}"))?;
+    for k in &config.model_keys {
+        read_secret(&k.file).with_context(|| format!("model_keys.{}", k.name))?;
+    }
+    store_key(config)?;
+    let mut said = vec![
+        format!("release {} ({}, schema {}, {})", release.manifest.version, release.manifest.commit, release.manifest.schema, release.manifest.celld),
+        format!("platform {}, fragments <name>.{}, door {}", config.platform_url, config.fragments, config.door_url),
+        format!("state {}", state.root.display()),
+        format!("computers on {}", image["image"].as_str().unwrap_or_default()),
+    ];
+    said.extend(config.workers_ai_slots.iter().map(|s| format!("models.{s} is left on Workers AI, which no box has: each call to it fails")));
+    if !state.root.exists() {
+        said.push(format!("{} does not exist yet: the first start makes it", state.root.display()));
+    }
+    Ok(said)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::release::{Manifest, MANIFEST};
+
+    /// A release with the cell's configs as the repo has them, built files
+    /// stood in for.
+    fn release(root: &Path) -> Release {
+        let dir = root.join("releases/r1");
+        let cell = dir.join("cell");
+        fs::create_dir_all(cell.join("build/assets")).unwrap();
+        fs::create_dir_all(cell.join("build/admin")).unwrap();
+        let repo = devstack::cell_dir();
+        let mut config = devstack::read_config(&repo).unwrap();
+        config.as_object_mut().unwrap().remove("build");
+        fs::write(cell.join("wrangler.jsonc"), config.to_string()).unwrap();
+        fs::copy(repo.join(devstack::ADMIN_CONFIG), cell.join(devstack::ADMIN_CONFIG)).unwrap();
+        fs::write(cell.join("entry.mjs"), "").unwrap();
+        fs::write(cell.join("build/admin/index.js"), "").unwrap();
+        let manifest = Manifest { version: "r1".into(), commit: "c".repeat(40), arch: "x86_64".into(), schema: "s".into(), celld: "celld".into(), computer_image: Some(format!("ghcr.io/finitecomputer/fragment-hermes@sha256:{}", "b".repeat(64))), files: Default::default() };
+        fs::write(dir.join(MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        Release::at(&dir).unwrap()
+    }
+
+    fn scratch() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("box-stack-{}", devstack::random_hex(6)));
+        fs::create_dir_all(&dir).unwrap();
+        fs::canonicalize(dir).unwrap()
+    }
+
+    /// A config whose secret files exist, under `root`.
+    fn config(root: &Path) -> Config {
+        use std::os::unix::fs::PermissionsExt as _;
+        for (f, value) in [("provider-secret", "s3cret\n".to_string()), ("model-key", "s3cret\n".to_string()), ("codestore-key.pem", fragment_fakes::codestorage::generate_org_key_pem())] {
+            fs::write(root.join(f), value).unwrap();
+            fs::set_permissions(root.join(f), fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let text = crate::config::tests::config_text(crate::config::tests::MODELS)
+            .replace("/var/lib/fragment-box", &root.join("state").display().to_string())
+            .replace("/etc/fragment-box", &root.display().to_string());
+        Config::parse(&text).unwrap()
+    }
+
+    /// Goal: the box's node is configured as a deployment, never as dev:
+    /// no local egress (apps' jobs reach public addresses only), no fakes'
+    /// URLs (Workers AI, mail, WorkOS, Stripe), no test levers, sign-in
+    /// through its own door, its release named, its secrets in its state
+    /// directory and none in its variables. The release's own files are
+    /// only read. Restart: a second plan keeps every secret it made.
+    #[test]
+    fn the_box_is_a_deployment_not_dev() {
+        let root = scratch();
+        let release = release(&root);
+        let config = config(&root);
+        let state = State { root: config.state_dir.clone() };
+        state.prepare(&release).unwrap();
+        let first = plan(&config, &release, &state).unwrap();
+        write_project(&release, &state.node()).unwrap();
+        let mut fleet = first.fleet;
+        fleet.secrets = devstack::Secrets::Vars;
+        fleet.configure(None, &state.node()).unwrap();
+        let vars = fs::read_to_string(state.node().join(".dev.vars")).unwrap();
+        for absent in ["FRAGMENT_EGRESS_LOCAL", "FRAGMENT_AI_URL", "FRAGMENT_MAIL_URL", "STRIPE", "FRAGMENT_TEST_SECRET", "FRAGMENT_PROVIDERS", "s3cret"] {
+            assert!(!vars.contains(absent), "{absent} in {vars}");
+        }
+        for present in ["CODESTORAGE_API_URL=http://127.0.0.1:8792", "CODESTORAGE_ORG=fragment-box", "FRAGMENT_PLATFORM_URL=https://chat.example.net", "FRAGMENT_HOST_SUFFIX=apps.example.net", "WORKOS_API_URL=https://door.example.net", "FRAGMENT_DEPLOY_ID=r1", "FRAGMENT_COMPUTER_IMAGE=hermes", "FRAGMENT_POLL_INTERVAL_S=300"] {
+            assert!(vars.contains(present), "{present} not in {vars}");
+        }
+        // apps' jobs: the box's own services are refused before a fetch
+        let allow = fragment_core::egress::Allow::default();
+        for private in ["http://127.0.0.1:8802/v1/sys/health", "http://localhost:8804/", "http://[::1]:8790/", "http://100.101.1.2/", "http://192.168.1.10/", "http://openbao/", "http://door.internal/"] {
+            assert!(fragment_core::egress::check(private, vars.contains("FRAGMENT_EGRESS_LOCAL=allow"), &allow).is_err(), "{private} is reachable");
+        }
+        assert!(fragment_core::egress::check("https://example.com/", false, &allow).is_ok());
+        // the node's config: the release's files by absolute path, the
+        // computers on the release's image alone
+        let local: serde_json::Value = serde_json::from_str(&fs::read_to_string(devstack::local_config(&state.node())).unwrap()).unwrap();
+        assert_eq!(local["main"], json!("cell/entry.mjs"));
+        assert_eq!(fs::read_link(state.node().join(RELEASE_LINK)).unwrap(), release.cell(), "the node links the release's cell in");
+        assert_eq!(local["containers"].as_array().unwrap().len(), 1, "the computers' class alone (no SimpleX doors)");
+        let images = local["containers"][0]["images"].as_object().unwrap();
+        assert_eq!(images.keys().collect::<Vec<_>>(), ["hermes"]);
+        assert_eq!(images["hermes"], json!({ "image": release.manifest.computer_image.clone().unwrap() }), "the release's pinned image, never a build");
+        assert!(local.get("build").is_none());
+        // its secrets, made once, kept
+        let secrets: Vec<String> = ["host-secret", "operator-key", "door-secret", "door-client-secret"].iter().map(|n| fs::read_to_string(state.secrets().join(n)).unwrap()).collect();
+        let again = plan(&config, &release, &state).unwrap();
+        assert_eq!(again.fleet.host_secret, secrets[0]);
+        assert_eq!(again.fleet.workos.as_ref().unwrap().api_key, secrets[3]);
+        assert!(again.fleet.operators.unwrap().starts_with("npub1"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Goal: the node's egress is public-only, and opens exactly the box's
+    /// own services the cell calls, each by its host and port: the door,
+    /// the code store, the platform and each model server, once each.
+    #[test]
+    fn egress_opens_the_boxs_own_services_alone() {
+        let root = scratch();
+        let config = config(&root);
+        let settings = egress_settings(&config).unwrap();
+        assert_eq!(settings[0], (PUBLIC_ONLY_VAR.to_string(), "1".to_string()));
+        assert_eq!(settings[1], (SERVICES_VAR.to_string(), "127.0.0.1:8792,chat.example.net:443,door.example.net:443,models.example.net:443".to_string()));
+        // a slot's request body is data, never an endpoint
+        let mut with_body = config;
+        let mut models: serde_json::Value = serde_json::from_str(&with_body.models).unwrap();
+        models["slots"]["cheap"]["body"] = json!({ "routing": { "base_url": "/v1" } });
+        with_body.models = models.to_string();
+        assert_eq!(egress_settings(&with_body).unwrap(), settings);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Goal: the node's celld gives each handler more than the longest any
+    /// of the cell's runs: a request that wakes a computer, its start and
+    /// each fallback past a save that would not restore, every one up to
+    /// an alarm's wall; not celld's default 300 s, which cut even one.
+    /// Valid: the budget is among what the node starts with, its egress
+    /// beside it.
+    #[test]
+    fn the_node_gives_handlers_a_requests_starts() {
+        let root = scratch();
+        let config = config(&root);
+        let settings = celld_settings(&config).unwrap();
+        let budget: u64 = settings.iter().find(|(k, _)| k == HANDLER_BUDGET_VAR).map(|(_, v)| v.parse().unwrap()).expect("the budget is set");
+        assert_eq!(budget, 5_460, "six drives of 15 minutes, and a minute");
+        assert!(budget * 1_000 > (1 + STARTS_OWED_MAX as u64) * ALARM_WALL_MS as u64 && budget > 300);
+        assert_eq!(settings[..2], egress_settings(&config).unwrap()[..], "the egress beside it");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A stand-in celld at `dir`: `--version` answers, and with `knows` it
+    /// refuses a malformed services setting as celld does.
+    fn fake_celld(dir: &Path, name: &str, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// Goal: a celld that knows the services setting is taken; one from
+    /// before it (which would run public-only and refuse the door) and one
+    /// that refuses the box's settings are refused, saying why. A box
+    /// never runs with its egress open.
+    #[test]
+    fn a_celld_without_egress_services_is_refused() {
+        let root = scratch();
+        let settings = vec![(PUBLIC_ONLY_VAR.to_string(), "1".to_string()), (SERVICES_VAR.to_string(), "door.example.net:443".to_string())];
+        let knows = fake_celld(&root, "knows", r#"case "$CELLD_EGRESS_SERVICES" in *:*) echo "celld 0.6.3";; "") echo "celld 0.6.3";; *) echo "Error: CELLD_EGRESS_SERVICES: \"$CELLD_EGRESS_SERVICES\" is no host:port" >&2; exit 1;; esac"#);
+        takes_egress_services(&knows, &settings).unwrap();
+        let old = fake_celld(&root, "old", r#"echo "celld 0.6.3""#);
+        assert!(takes_egress_services(&old, &settings).unwrap_err().to_string().contains("predates CELLD_EGRESS_SERVICES"));
+        let refuses = fake_celld(&root, "refuses", r#"echo "Error: CELLD_EGRESS_PUBLIC_ONLY must be 0 or 1" >&2; exit 1"#);
+        assert!(takes_egress_services(&refuses, &settings).unwrap_err().to_string().contains("refuses the box's egress"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Goal: the box's data never lands in a release, and a state directory
+    /// others may read is refused.
+    #[test]
+    fn state_lives_outside_every_release() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = scratch();
+        let release = release(&root);
+        let inside = State { root: release.dir.join("state") };
+        assert!(inside.prepare(&release).unwrap_err().to_string().contains("outside every release"));
+        let link = root.join("state-link");
+        fs::create_dir_all(release.dir.join("inside")).unwrap();
+        std::os::unix::fs::symlink(release.dir.join("inside"), &link).unwrap();
+        let aliased = State { root: link };
+        assert!(aliased.prepare(&release).unwrap_err().to_string().contains("outside every release"), "a link into a release is inside it");
+        let open = State { root: root.join("open") };
+        fs::create_dir_all(&open.root).unwrap();
+        fs::set_permissions(&open.root, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(open.prepare(&release).unwrap_err().to_string().contains("chmod 700"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+}
