@@ -331,6 +331,16 @@ Once you're sure, delete the `.before-restore-*` folders.
 4. Point the three DNS records at Studio B's tailnet address.
 5. Sign in, and check that a person's agents, chats and files are there.
 
+To serve from Studio A again later, do the same the other way round:
+stop and disable Studio B's VM, restore its latest backup onto Studio A,
+and swap the addresses back. Studio A's VM stays disabled until you turn
+it on again:
+
+```sh
+sudo launchctl enable system/chat.finite.fragment-box-vm
+sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-box-vm.plist
+```
+
 ### Test a restore
 
 Once a month, and once at install, restore the latest backup into a

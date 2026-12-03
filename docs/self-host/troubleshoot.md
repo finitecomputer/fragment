@@ -81,10 +81,12 @@ Find the first of these that matches:
   `sudo ~/fragment-box/tailscale/bin/tailscaled install-system-daemon`.
 - **`limactl list` shows `box` as Running, but the tailnet gets no
   answer, and `lsof -nP -iTCP:8791 -sTCP:LISTEN` on the Mac doesn't show
-  `127.0.0.1:8791`.** First check nginx in the box (`limactl shell box --
-  systemctl is-active nginx` prints `active`): Lima forwards the port
-  only while nginx listens on it. If nginx is active, the VM's front door
-  forwards to another address.
+  `127.0.0.1:8791`.** First check that nginx listens on port 8791 in the
+  box: `limactl shell box -- ss -ltn 'sport = :8791'` shows a `LISTEN`
+  line. Lima forwards the port only while something listens on it; if
+  nothing does, check nginx's settings
+  ([Step 8](install.md#step-8-the-front-door)). If nginx listens, the
+  VM's front door forwards to another address.
   On a tailnet address it fails whenever the VM starts before Tailscale
   has that address. Set the forward's `hostIP` to `127.0.0.1` in
   `~/fragment-box/lima-home/box/lima.yaml`, use Step 8's pf rules, and
