@@ -212,18 +212,19 @@ allow-list of hosts, isn't supported. The box reaches:
   certificate tool the install uses (most do: Cloudflare, Route 53,
   Gandi, DigitalOcean and many more). You need an API token for it,
   limited to that one zone.
-- **Three names**, each an A record pointing at Studio A's tailnet address
+- **Four names**, each an A record pointing at Studio A's tailnet address
   (100.x), not proxied, with a TTL of 300 seconds:
 
   | Name | What | Example |
   |---|---|---|
   | The platform | Sign-in, chats, everything people use | `chat.example.net` |
   | The door | Sign-in's identity door | `door.example.net` |
+  | The code store | Your apps' source, which people's CLI and agents' computers read and write | `code.example.net` |
   | Apps | Each app, `<name>.apps.example.net` | `*.apps.example.net` |
 
   A public record that points at a tailnet address works only from the
-  tailnet. Keep the door outside the apps' wildcard, or an app named
-  `door` could never be reached.
+  tailnet. Keep the door and the code store outside the apps' wildcard,
+  or an app named `door` or `code` could never be reached.
 
 Tailscale's own `ts.net` names can't serve Fragment's apps: they have no
 wildcard certificates. That is why you need your own domain.
@@ -373,7 +374,7 @@ You are ready when you have:
       a UPS;
 - [ ] decided what Studio B does, FileVault, models and backups;
 - [ ] the tailnet set up as above, with both Macs on it;
-- [ ] the domain, its DNS API token, and the three names planned;
+- [ ] the domain, its DNS API token, and the four names planned;
 - [ ] the email domains to trust, and who your Fragment administrator is;
 - [ ] the model key, or your own model servers running;
 - [ ] the backups' two places: SSH to Studio B (or another machine),
