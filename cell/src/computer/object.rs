@@ -108,12 +108,6 @@ const SIGKILL: f64 = 9.0;
 /// A marker's exec answers within this, or it failed: a sleep goes on
 /// without its hold, a start fails.
 const MARK_EXEC_MS: i64 = 30_000;
-/// A Durable Object's alarm runs at most this long (Cloudflare's limits:
-/// "Alarm handler invocations have a maximum wall time of 15 minutes"),
-/// and a save's steps run inside the alarm whose events asked for them
-/// (`drive_events`): an idle sleep's hold, save and stop, an awake save's
-/// hold, save and unhold, all in one.
-const ALARM_WALL_MS: i64 = 15 * 60_000;
 /// What an alarm's other events take beside those steps (its adopt, a
 /// meter's flush, its owner told), each a call of about a second. Kept
 /// free, not enforced: those calls take no bound of their own (the

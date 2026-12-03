@@ -30,6 +30,14 @@
 //!                    target/devstack/macrofiche; external, in a store
 //!                    already running (CODESTORAGE_API_URL, CODESTORAGE_ORG,
 //!                    CODESTORAGE_PRIVATE_KEY_FILE): docs/self-host.md, seam 5
+//!   box pack --celld <path> --computer-image <ref@sha256:…|celld-image:…>
+//!       [--out <dir>] [--version <id>]
+//!                    a self-hosted box's release from this checkout: its
+//!                    directory and tarball under target/box (the release
+//!                    cell, fragment-box, the celld named, esbuild and
+//!                    OpenBao, and the agents' image by its pinned name),
+//!                    which a box runs with no cargo or checkout
+//!                    (xtask/src/box_pack.rs; docs/self-host.md, "The box")
 //!   try <template> [name]
 //!                    on the running dev stack: a fragment from a template
 //!                    (todo, inbox, notes), scaffolded under target/devstack/try
@@ -143,6 +151,7 @@ use anyhow::{bail, Context, Result};
 use fragment_devstack as devstack;
 
 mod audit;
+mod box_pack;
 mod build;
 mod built_paths;
 #[cfg(test)]
@@ -424,6 +433,8 @@ fn dev(args: &[String]) -> Result<()> {
         observability: None,
         // the CLI's host: sign-in and approvals happen where it points
         platform_url: format!("http://127.0.0.1:{DEV_PORT}"),
+        // dev's one release, the cell's `dev`
+        deploy_id: None,
         operators: Some(fragment_core::npub::encode(operator.pubkey_hex())),
         // dev runs no move (docs/migrations.md)
         migrations: None,
@@ -462,7 +473,7 @@ fn dev(args: &[String]) -> Result<()> {
             (Some(_), Some((bao, _))) => devstack::Secrets::OpenBao(bao.target()),
         },
     };
-    fleet.configure(&tools, &devstack::cell_dir())?;
+    fleet.configure(Some(&tools), &devstack::cell_dir())?;
     // the cell's token, renewed while the stack runs (each start renews it too)
     let _renewer = openbao.as_ref().map(|(bao, _)| devstack::openbao::Renewer::start(bao.target(), devstack::openbao::RENEW_EVERY));
     let opts = devstack::NodeOptions {
@@ -1048,6 +1059,7 @@ fn main() -> Result<()> {
         Some("try") => try_template(&args[1..]),
         Some("e2e") => e2e(&args[1..]),
         Some("check") => check(),
+        Some("box") => box_pack::run(&args[1..]),
         Some("audit") => audit::run(&args[1..]),
         Some("schema-lock") => schema_lock::write(&devstack::repo_root()),
         Some("wire") => wire::write(&devstack::repo_root()),
@@ -1058,7 +1070,7 @@ fn main() -> Result<()> {
         Some("stripe") => deploy::stripe(&args[1..]),
         Some("image") => image::image(&args[1..]),
         Some("cli-release") => cli_release::run(&args[1..]),
-        _ => bail!("usage: cargo xtask build [--dev] | dev [--clean] | try <template> [name] | e2e [--build-only | --no-build] [--only | --except <section>[,...] | --shard <k>/<n>] [--rehearse] | e2e --hosted --config <file> --branch <name> [--dry-run | --sweep] | check | audit | schema-lock | wire | skills-catalog | secret set <name> | gen <name> | list --config <file> | deploy --config <file> [--branch <name>] [--pinned-only] [--no-build] | image push <image> | copy <image> | disk <reference> --from <reference> --repository <name> --tag <tag> [--summary <file>] | teardown --config <file> --branch <name>"),
+        _ => bail!("usage: cargo xtask build [--dev] | dev [--clean] | try <template> [name] | e2e [--build-only | --no-build] [--only | --except <section>[,...] | --shard <k>/<n>] [--rehearse] | e2e --hosted --config <file> --branch <name> [--dry-run | --sweep] | check | audit | box pack --celld <path> [--out <dir>] [--version <id>] | schema-lock | wire | skills-catalog | secret set <name> | gen <name> | list --config <file> | deploy --config <file> [--branch <name>] [--pinned-only] [--no-build] | image push <image> | copy <image> | disk <reference> --from <reference> --repository <name> --tag <tag> [--summary <file>] | teardown --config <file> --branch <name>"),
     }
 }
 

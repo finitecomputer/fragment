@@ -36,8 +36,8 @@ stopped.
 
 **Fix:** in the box, `systemctl status fragment-box` and `journalctl -u
 fragment-box -n 100`. After a restart, Fragment takes about a minute to
-answer. Its very first start takes much longer, while it builds the
-agents' system image.
+answer. Its very first start takes longer, while it downloads the
+agents' system image (a few GB).
 
 ### The site was down for a minute, and the log says `SELF-FENCE`
 
@@ -52,7 +52,7 @@ full, or the box was short of memory.
 
 **Fix:** in the box, check `df -h /` and `free -m`. Keep Fragment's data
 on the box's own disk, and never copy large files into or out of
-`~/src/fragment/cell/.celld/` while Fragment runs. If it happens more than
+`/var/lib/fragment-box/` while Fragment runs. If it happens more than
 once a week, contact Finite with the log.
 
 ### Studio A answers on port 443 from the office network
@@ -297,11 +297,13 @@ it.
 
 ## Models
 
-### Agents answer with nonsense, or repeat what was said
+### Agents' turns fail, or a voice memo or search fails
 
-**Cause:** a model slot is missing from `~/fragment-box/models.jsonc`, or
-uses the provider `workers_ai`. That provider is Cloudflare's, so on your
-box it gives placeholder answers instead of a model's.
+**Cause:** a model slot is missing from the `models` of
+`/etc/fragment-box/box.jsonc`, or uses the provider `workers_ai`. That
+provider is Cloudflare's, and your box has none, so each use of that slot
+fails. Fragment names each such slot in its log as it starts
+(`journalctl -u fragment-box | grep "left on Workers AI"`).
 
 **Fix:** name every slot ([prepare.md](prepare.md#models)), then restart
 Fragment.
@@ -359,8 +361,8 @@ expected: the box's memory is a fixed pool.
 
 ### The box's disk is more than 70% full
 
-**Cause:** people's data grows, and the system image builder keeps up to
-64 GB.
+**Cause:** people's data grows, and the engine keeps the agents' system
+image of each release the box has run, a few GB each.
 
 **Fix:** in the box, `sudo du -xh --max-depth=2 / | sort -h | tail -20`
 shows what's largest. A full disk stops Fragment, so make the disk bigger

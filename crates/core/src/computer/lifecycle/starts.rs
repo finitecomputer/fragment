@@ -189,7 +189,7 @@ impl Lifecycle {
         // at once by a request: `start_due`), never in what is left of the
         // invocation that saw it go: a Durable Object's alarm runs for 15
         // minutes at most, and a sleep's steps take most of one, as a
-        // failed restore's start does (the cell's `ALARM_WALL_MS`)
+        // failed restore's start does (`limits::ALARM_WALL_MS`)
         if owed || self.wanted(now_ms) {
             self.phase = Phase::Asleep { retry: Some(Retry { at_ms: now_ms, owed: true }) };
         }

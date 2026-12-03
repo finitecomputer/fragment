@@ -62,22 +62,44 @@ struct RawConfig {
     listen: SocketAddr,
     public_url: String,
     secret_file: PathBuf,
-    provider: RawProvider,
+    provider: ProviderFile,
     #[serde(default)]
     vouched_domains: Vec<String>,
     clients: Vec<RawClient>,
 }
 
+/// A config's `provider`, as its operator writes it: the door's own file's,
+/// and a self-hosted box's (crates/box), which runs a door of its own and
+/// takes this same block. `read` checks it and reads the files it names.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawProvider {
-    issuer: String,
-    client_id: String,
-    client_secret_file: PathBuf,
-    scopes: Option<String>,
-    email_claim: Option<String>,
-    auth: Option<String>,
-    ca_file: Option<PathBuf>,
+pub struct ProviderFile {
+    pub issuer: String,
+    pub client_id: String,
+    pub client_secret_file: PathBuf,
+    pub scopes: Option<String>,
+    pub email_claim: Option<String>,
+    pub auth: Option<String>,
+    pub ca_file: Option<PathBuf>,
+}
+
+impl ProviderFile {
+    /// The provider, checked, its secret read (owner-only: refused
+    /// otherwise) and its CA read; `vouched` says whether the config
+    /// vouches for any domain (a claim other than `email` is taken only so).
+    pub fn read(&self, vouched: &Vouched) -> Result<ProviderConfig, ConfigError> {
+        let settings = Settings::parse(Vars {
+            issuer: &self.issuer,
+            client_id: &self.client_id,
+            scopes: self.scopes.as_deref(),
+            email_claim: self.email_claim.as_deref(),
+            auth: self.auth.as_deref(),
+            vouches: vouched.any(),
+        })?;
+        let client_secret = read_secret(&self.client_secret_file, "provider.client_secret_file")?;
+        let ca_pem = self.ca_file.as_deref().map(|f| read_file(f, false)).transpose()?;
+        Ok(ProviderConfig { settings, client_secret, ca_pem })
+    }
 }
 
 #[derive(Deserialize)]
@@ -232,23 +254,13 @@ impl Config {
     pub fn read(path: &Path) -> Result<Config, ConfigError> {
         let raw: RawConfig = serde_json::from_slice(&read_file(path, false)?).map_err(ConfigError::Shape)?;
         let vouched = Vouched::new(&raw.vouched_domains)?;
-        let p = raw.provider;
-        let settings = Settings::parse(Vars {
-            issuer: &p.issuer,
-            client_id: &p.client_id,
-            scopes: p.scopes.as_deref(),
-            email_claim: p.email_claim.as_deref(),
-            auth: p.auth.as_deref(),
-            vouches: vouched.any(),
-        })?;
-        let client_secret = read_secret(&p.client_secret_file, "provider.client_secret_file")?;
-        let ca_pem = p.ca_file.as_deref().map(|f| read_file(f, false)).transpose()?;
+        let provider = raw.provider.read(&vouched)?;
         let secret = read_secret(&raw.secret_file, "secret_file")?.into_bytes();
         if raw.clients.len() > CLIENTS_MAX {
             return Err(invalid("clients", format!("1 to {CLIENTS_MAX} clients")));
         }
         let clients = raw.clients.into_iter().map(Client::of).collect::<Result<Vec<_>, _>>()?;
-        Config::new(raw.listen, &raw.public_url, secret, ProviderConfig { settings, client_secret, ca_pem }, vouched, clients)
+        Config::new(raw.listen, &raw.public_url, secret, provider, vouched, clients)
     }
 
     /// A config of checked parts (dev, the e2e and tests build one so).
