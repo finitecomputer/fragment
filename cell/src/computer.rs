@@ -594,7 +594,7 @@ impl From<CellError> for Unstarted {
 }
 
 // exported by the cell's build alone (lib.rs, "Two Workers, one crate")
-#[cfg_attr(not(feature = "admin"), durable_object)]
+#[cfg_attr(feature = "cell", durable_object)]
 pub struct ComputerCell {
     state: State,
     raw: JsValue,
@@ -696,7 +696,7 @@ pub struct ComputerCell {
     stored_retry_ms: Rc<std::cell::Cell<i64>>,
 }
 
-#[cfg(not(feature = "admin"))]
+#[cfg(feature = "cell")]
 impl DurableObject for ComputerCell {
     fn new(state: State, env: Env) -> Self {
         let raw: JsValue = state._inner().into();
@@ -5919,7 +5919,7 @@ async fn host_answer(req: Request, env: &Env, url: &Url, id: &str, signer: Optio
 /// `ComputerEgress`, whose props name the computer and the route). A class with a static method, as
 /// `InternalRoute` is: worker-build exports classes by name.
 // exported by the cell's build alone (lib.rs, "Two Workers, one crate")
-#[cfg_attr(not(feature = "admin"), wasm_bindgen(wasm_bindgen = worker::wasm_bindgen))]
+#[cfg_attr(feature = "cell", wasm_bindgen(wasm_bindgen = worker::wasm_bindgen))]
 pub struct ComputerEgress;
 
 /// `resp` with no header of the relay's family (`fragment_core::relay::
@@ -5941,7 +5941,7 @@ fn unrelayed(resp: Response, computer: &str, route: &str, path: &str) -> Respons
     resp.with_headers(headers)
 }
 
-#[cfg_attr(not(feature = "admin"), wasm_bindgen)]
+#[cfg_attr(feature = "cell", wasm_bindgen)]
 impl ComputerEgress {
     /// An XFTP relay of `computer`'s ended, having carried `bytes`: its
     /// place freed and its bytes counted (fragment_core::relay). Logged on

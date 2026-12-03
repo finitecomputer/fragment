@@ -93,10 +93,17 @@ export class Ledger extends DurableObject {
 }
 
 // A fragment life's search index (search_index.rs): its supervisor calls it.
+// Its Rust is a Wasm module of its own (cell/src/lib.rs, "One Worker,
+// several Wasm modules"), imported at the isolate's first index, which
+// holds every event until it is in place.
+let searchIndexWasm;
 export class SearchIndex extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
-    this.rs = new rs.SearchIndexCell(ctx, env);
+    ctx.blockConcurrencyWhile(async () => {
+      const wasm = await (searchIndexWasm ??= import("./build/search-index/index.js"));
+      this.rs = new wasm.SearchIndexCell(ctx, env);
+    });
   }
   fetch(request) { return this.rs.fetch(request); }
   alarm(info) { return this.rs.alarm(info); }
