@@ -211,11 +211,12 @@ Set these in `/etc/sandcastle/engine.json`:
   never an address or a bare `*`) and 1 to 8 ports. A computer whose
   internet is off can't reach these names either.
 
-  Put `front_door` in `engine.json` before `docs/mac.md` starts the
-  engine. The engine reads it only when it starts, and won't start with
-  a `front_door` that breaks these rules. If the engine is already
-  running, restart it now (`sudo systemctl restart sandcastle-engine`):
-  no agent's computer is awake yet.
+  The engine won't start with a `front_door` that breaks these rules.
+
+The engine reads `engine.json` only when it starts. Write all three
+settings before `docs/mac.md` starts the engine; if it is already
+running (its step 6 starts it), restart it now: `sudo systemctl restart
+sandcastle-engine`. No agent's computer is awake yet, so nothing stops.
 
 **Check:**
 
