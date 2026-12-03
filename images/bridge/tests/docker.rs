@@ -692,9 +692,11 @@ async fn the_hermes_image() {
     });
     assert!(c.exec(&["dpkg", "-s", "fragment-hello"]), "installed as a package, through apt");
     // and the image keeps no package lists (the Dockerfile's last apt
-    // install removes them): an install from Debian's archive runs
-    // `apt-get update` first
+    // install removes them), and root's apt-get and apt, by sudo's PATH,
+    // are the wrappers that fetch them first
     assert!(c.exec(&["sh", "-c", NO_APT_LISTS]), "no apt package lists in the image");
+    let tools = c.exec_out(&["/command/s6-setuidgid", "hermes", "sudo", "sh", "-c", "command -v apt-get apt"]);
+    assert_eq!(tools.trim(), "/usr/local/bin/apt-get\n/usr/local/bin/apt", "sudo's apt-get and apt fetch lists first");
     assert!(!c.exec(&["/command/s6-setuidgid", "hermes", "sh", "-c", "echo x > /usr/local/bin/fragment-hi"]), "the system's directories stay root's: an install goes through sudo");
     // and `sudo npm install -g` installs where its terminal runs programs
     // from, not into Hermes' tool store (npm's own prefix since Hermes' PM)

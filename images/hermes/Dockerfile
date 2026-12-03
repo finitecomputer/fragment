@@ -212,10 +212,12 @@ RUN mkdir -p /opt/gws && tar -C /opt/gws -xzf /tmp/gws.tgz ./gws && rm /tmp/gws.
 # directories stay root's, as on a CI runner. What it installs lasts until
 # the computer's next start from this image (docs/computers.md, "Root in
 # our Hermes image"). apt's package lists are not kept (the last install
-# below removes them): an install from Debian's archive runs `sudo apt-get
-# update` first, as on any Debian image. A build's lists go stale as Debian
-# replaces versions, weigh 21 MB, and change with every Debian update,
-# which the image's secret scan (images.yml) would read as new. sudo
+# below removes them), and apt fetches them itself the first time root
+# runs it (its wrappers, below), so an install as the skills write it
+# (`sudo apt-get install -y <package>`) works on a fresh computer. A
+# build's lists go stale as Debian replaces versions, weigh 21 MB, and
+# change with every Debian update, which the image's secret scan
+# (images.yml) would read as new. sudo
 # keeps npm's global prefix (npm_config_prefix, below), so `sudo npm
 # install -g` puts a program in /usr/local/bin, and Playwright's browsers
 # directory (PLAYWRIGHT_BROWSERS_PATH), so `sudo playwright install` puts
@@ -256,6 +258,31 @@ COPY --from=downloads --chmod=0755 /fpac /usr/local/bin/fpac
 RUN DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends e2fsprogs \
  && mke2fs -V 2>&1 | grep -Eq '^mke2fs 1\.(4[7-9]|[5-9][0-9])' \
  && rm -rf /var/lib/apt/lists/*
+
+# apt-get and apt, run as root with no package lists, fetch them first,
+# then run as Debian's: skills that install without `apt-get update`
+# (Hermes' ascii-art, minecraft-modpack-server, bioinformatics and
+# hyperframes, the Office skill's recalculation helper: Codex on #1679)
+# work as written. sudo's PATH (Debian's secure_path) and root's find
+# /usr/local/bin first. After the image's own installs, which run Debian's.
+RUN <<'EOF'
+set -eu
+for tool in apt-get apt; do
+cat > /usr/local/bin/$tool <<WRAPPER
+#!/bin/sh
+# Debian's $tool, its package lists fetched first when it has none (images/hermes/Dockerfile).
+case " \$* " in
+*" update "*) ;;
+*) if [ "\$(id -u)" = 0 ] && [ -z "\$(find /var/lib/apt/lists -maxdepth 1 -name '*_Packages*' -print -quit 2>/dev/null)" ]; then
+     /usr/bin/apt-get -o Acquire::Retries=3 update >&2 || true
+   fi ;;
+esac
+exec /usr/bin/$tool "\$@"
+WRAPPER
+chmod 0755 /usr/local/bin/$tool
+done
+test "$(command -v apt-get)" = /usr/local/bin/apt-get
+EOF
 
 # Every agent reads the pinned Hermes skills through the boot's read-only
 # view, beside the platform skill. Move them out of Hermes' sync source:
