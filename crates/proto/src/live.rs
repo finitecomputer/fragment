@@ -350,7 +350,7 @@ mod tests {
                     role: Role::Public,
                     platform: "https://fragment.club".into(),
                     presence: vec![Present { id: "cd".into(), principal: "id:y".into(), data: json!({ "name": "paul" }) }],
-                    limits: Some(crate::UploadLimits { upload_max_bytes: 100_000, files_per_message: 8 }),
+                    limits: Some(crate::UploadLimits { upload_max_bytes: 100_000, files_per_message: 8, store_part_bytes: None }),
                 },
                 json!({ "type": "hello", "id": "ab", "principal": "anon:x", "role": "public", "platform": "https://fragment.club", "presence": [{ "id": "cd", "principal": "id:y", "data": { "name": "paul" } }], "limits": { "uploadMaxBytes": 100_000, "filesPerMessage": 8 } }),
             ),

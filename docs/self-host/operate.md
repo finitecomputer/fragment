@@ -25,12 +25,15 @@ Commands marked "in the box" run in the Linux VM: open a shell there with
 | All of Fragment's data | `~/src/fragment/cell/.celld/dev/` |
 | The host secret, OpenBao, the operator key, the door's secrets | `~/src/fragment/target/devstack/` |
 | Every app's source and history (macrofiche) | `~/fragment-box/macrofiche/state/` |
-| Settings, secrets, celld, macrofiche | `~/fragment-box/` (`run.sh`, `models.jsonc`, `secrets/`, `bin/`, `lego/`, `macrofiche/`) |
-| The certificate | `/etc/nginx/fragment/` |
+| Settings, secrets, celld, macrofiche | `~/fragment-box/` (`run.sh`, `models.jsonc`, `secrets/`, `bin/`, `macrofiche/`) |
+| The certificate nginx serves | `/etc/nginx/fragment/` |
+| The certificate's settings and DNS token | `/etc/fragment-box/` (`cert.env`, `dns-token`; root only) |
+| lego's account and certificates | `/var/lib/fragment-box/lego/` (root only) |
+| The renewal script | `/usr/local/sbin/fragment-box-cert` |
 | nginx's settings | `/etc/nginx/conf.d/fragment.conf` |
 | tsidp's state | `/var/lib/tsidp/` |
 | The engine's settings | `/etc/sandcastle/engine.json` |
-| The services | `fragment-box`, `macrofiche`, `sandcastle-engine`, `nginx`, `tsidp` |
+| The services | `fragment-box`, `macrofiche`, `sandcastle-engine`, `nginx`, `tsidp`, and the timer `fragment-box-cert.timer` |
 
 ## Start, stop and restart
 
@@ -87,6 +90,7 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-box-
 | The firewall rules (pf) | Yes, about 20 seconds after the Mac starts |
 | The VM | Yes, at boot. With FileVault on, once the disk is unlocked: by `sudo fdesetup authrestart` for a planned reboot, otherwise over SSH from your office network on macOS 26 and later ([troubleshoot.md](troubleshoot.md#after-a-reboot-the-site-never-comes-back)), or by a person at the Mac. Nobody needs to log in |
 | The engine, nginx, tsidp and Fragment | Yes, once the VM is up |
+| The certificate's daily check | Yes. One missed while the box was off runs soon after it starts |
 | Agents' computers | Each starts again from its last save when it's next used |
 
 The first agent turn after a restart takes about 2 minutes, while
@@ -109,7 +113,9 @@ journalctl -u fragment-box --since -1d | grep -c SELF-FENCE   # 0
 systemctl show fragment-box -p NRestarts                       # no higher than yesterday
 df -h /                                                        # under 70% used
 free -m                                                        # memory left in the box
-openssl x509 -in /etc/nginx/fragment/fullchain.pem -noout -enddate   # more than 30 days away
+echo | openssl s_client -connect 127.0.0.1:443 -servername chat.example.net 2>/dev/null \
+  | openssl x509 -noout -enddate                                # what nginx serves: more than 14 days away
+systemctl is-failed fragment-box-cert                          # inactive, not failed
 systemctl show -p Result fragment-box-backup fragment-box-backup-tidy  # Result=success twice
 ```
 
@@ -135,16 +141,19 @@ off-site copy in an S3-compatible bucket, and a nightly timer.
   person's Vault, OpenBao, the operator key and the door's secrets;
 - every app's source and history: macrofiche's state,
   `~/fragment-box/macrofiche/state/`;
-- `~/fragment-box/`: settings, secrets and the certificate's lego folder,
-  but not `bin/` or macrofiche's git (celld and macrofiche are built
-  again at [Steps 5](install.md#step-5-celld) and
-  [6](install.md#step-6-fragment));
+- `~/fragment-box/`: settings and secrets, but not `bin/` or macrofiche's
+  git (celld and macrofiche are built again at
+  [Steps 5](install.md#step-5-celld) and [6](install.md#step-6-fragment));
+- the certificate's settings and DNS token (`/etc/fragment-box/cert.env`,
+  `dns-token`), and lego's account and certificates
+  (`/var/lib/fragment-box/lego/`);
 - `/etc/nginx/fragment/` and `/etc/nginx/conf.d/fragment.conf`;
 - `/etc/sandcastle/engine.json` and `/var/lib/tsidp/`;
 - the box's other settings: `/etc/hosts`, `/etc/tmpfiles.d/thp.conf`
   and `/etc/modules-load.d/vhost_vsock.conf`;
 - the services' files in `/etc/systemd/system/`: Fragment's, tsidp's,
-  the engine's, the certificate's renewal and the backups' own;
+  the engine's, the certificate's renewal and the backups' own, and the
+  renewal's and the backups' scripts in `/usr/local/sbin/`;
 - `/etc/fragment-box/backup/` itself, with `versions`: the commits of
   Fragment, celld, macrofiche and sandcastle that wrote the data.
 
@@ -235,7 +244,8 @@ same box, start at **Then restore**.
 - Step 6's macrofiche: its clone at the commit the backup names, its
   git, and its binary and link. Not its key, config or service: they
   come from the backup;
-- nginx installed (Step 3), and tsidp's binary installed (Step 9).
+- nginx installed (Step 3), lego installed (Step 7, item 2), and tsidp's
+  binary installed (Step 9).
 
 Skip everything else in Steps 6 to 11. The DNS records already exist, and
 the certificate, tsidp's state, the models file, `run.sh` and the
@@ -314,7 +324,7 @@ again. Step 3 below shows the commits the backup names.
    systemctl daemon-reload
    systemctl restart nginx
    systemctl enable --now tsidp macrofiche fragment-box
-   systemctl enable --now fragment-box-backup.timer
+   systemctl enable --now fragment-box-backup.timer fragment-box-cert.timer
    ```
 
 **Check:** `fragment operator people` (as in
@@ -390,11 +400,49 @@ scratch VM on Studio B, while Studio A keeps serving:
 
 ## The certificate
 
-The renewal timer from [Step 7](install.md#step-7-names-dns-and-the-certificate)
-renews the certificate 30 days before it expires, and reloads nginx.
-The daily health check shows its expiry date. If the date is less than
-30 days away, the timer has failed: check `systemctl list-timers` and the
-timer's log, then run its `lego run` command by hand.
+[Step 7](install.md#step-7-names-dns-and-the-certificate) set up its
+renewal:
+
+- `fragment-box-cert.timer` runs `fragment-box-cert.service` every day
+  between 14:00 and 15:00, and soon after the box starts if it was off
+  then;
+- the service runs `/usr/local/sbin/fragment-box-cert`, with lego's
+  settings from `/etc/fragment-box/cert.env`. lego renews only when the
+  certificate is due, with about a third of its life left. A renewed
+  certificate is checked and installed in `/etc/nginx/fragment/`. Then
+  the service asks nginx which certificate it serves. If that isn't the
+  new one, it reloads nginx and waits until it is, so a reload that
+  failed is done again on the next run;
+- the service fails if lego fails, if nginx's configuration doesn't
+  load, or if the certificate nginx serves expires within a day.
+
+In the box:
+
+```sh
+systemctl list-timers fragment-box-cert.timer   # its next run
+journalctl -u fragment-box-cert -n 30           # its last run: "nginx serves: serial=..."
+sudo systemctl start fragment-box-cert          # run it now
+```
+
+**To add a name,** add it to `LEGO_DOMAINS` in `/etc/fragment-box/cert.env`
+and run the service now: lego gets a new certificate with every name.
+
+**To renew now, before it's due** (if the certificate's key may have
+leaked), run the script once with lego told to renew. It gets a new key
+and certificate, and gives them to nginx:
+
+```sh
+sudo systemd-run --wait --pipe -p EnvironmentFile=/etc/fragment-box/cert.env \
+  -E LEGO_RENEW_FORCE=true -E LEGO_NO_RANDOM_SLEEP=true /usr/local/sbin/fragment-box-cert
+```
+
+Let's Encrypt issues at most 5 certificates for the same names each
+week, so keep this for when it's needed.
+
+**If the daily health check shows the service failed,** or the expiry
+date is less than 14 days away, read its log: lego says what went wrong
+(often the DNS token, expired or without access to the zone). Fix it, and
+run the service now.
 
 ## Upgrades
 
