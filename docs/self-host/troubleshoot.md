@@ -67,11 +67,24 @@ in `~/fragment-box/lima-home/box/lima.yaml`, then restart the VM
 
 Find the first of these that matches:
 
-- **The Mac is at its FileVault unlock screen.** Someone must unlock it
-  at the Mac: Screen Sharing can't reach that screen. Once it's
-  unlocked, Tailscale and the box start by themselves. For planned
-  reboots, use `sudo fdesetup authrestart`, which unlocks FileVault once
-  by itself.
+- **The Mac is at its FileVault unlock screen** (it answers on its
+  office-network address, but not over the tailnet). Unlock it, and
+  Tailscale and the box start by themselves, with nobody logged in. On
+  macOS 26 and later, from a machine on your office network, such as
+  Studio B, SSH in as `fragment` to the Mac's office-network address,
+  and give `fragment`'s password:
+
+  ```sh
+  ssh fragment@<the Mac's office-network address>
+  ```
+
+  It says `System successfully unlocked`, closes the connection, and the
+  Mac goes on starting. From elsewhere on the tailnet, go through Studio
+  B: `ssh -J fragment@<Studio B's MagicDNS name>
+  fragment@<the Mac's office-network address>`. Screen Sharing can't
+  reach that screen; on older macOS, someone must unlock it at the Mac.
+  For planned reboots, use `sudo fdesetup authrestart`, which unlocks
+  FileVault once by itself.
 - **The Mac stayed off after a power cut.** Set `sudo pmset -a
   autorestart 1`.
 - **The Mac isn't on the tailnet** (`tailscale status` fails, or the

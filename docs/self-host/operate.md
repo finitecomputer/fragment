@@ -79,7 +79,7 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-box-
 |---|---|
 | Tailscale | Yes, at boot |
 | The firewall rules (pf) | Yes, about 20 seconds after the Mac starts |
-| The VM | Yes, at boot. With FileVault on, once the disk is unlocked: by `sudo fdesetup authrestart` for a planned reboot, or by a person at the Mac. Nobody needs to log in |
+| The VM | Yes, at boot. With FileVault on, once the disk is unlocked: by `sudo fdesetup authrestart` for a planned reboot, otherwise over SSH from your office network on macOS 26 and later ([troubleshoot.md](troubleshoot.md#after-a-reboot-the-site-never-comes-back)), or by a person at the Mac. Nobody needs to log in |
 | The engine, nginx, tsidp and Fragment | Yes, once the VM is up |
 | Agents' computers | Each starts again from its last save when it's next used |
 
