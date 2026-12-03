@@ -77,7 +77,9 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
       : [];
     const focus = w.focus;
     w.focus = null;
-    w.frame.contentWindow.postMessage({ fragment: KIND.comments, on: w.on && !w.box, pins, ...(Number.isInteger(focus) ? { focus } : {}) }, origin);
+    // a box open, the page still takes presses (picking), quietly: a press
+    // there closes the box (`comment-dismiss`) and acts on nothing
+    w.frame.contentWindow.postMessage({ fragment: KIND.comments, on: w.on, quiet: !!w.box, pins, ...(Number.isInteger(focus) ? { focus } : {}) }, origin);
   }
 
   async function load(w) {
@@ -181,7 +183,8 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
     let send = null;
     if (agent) {
       const label = el("label", "comment-send-to");
-      send = el("input");
+      // the shell's own checkbox (shell.css `input.check`), as Settings' are
+      send = el("input", "check");
       send.type = "checkbox";
       send.checked = sends();
       send.onchange = () => keepSends(send.checked);
@@ -307,7 +310,6 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
     if (menu?.w === w) drawMenu();
     w.button?.setAttribute("aria-pressed", String(on));
     w.button?.classList.toggle("commenting", on);
-    w.frame.parentElement?.classList.toggle("commenting", on);
     if (!on) {
       w.pick = null;
       w.box?.remove();
@@ -472,7 +474,7 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
 
   addEventListener("message", async (event) => {
     const d = event.data;
-    if (![KIND.commentsAsk, KIND.commentPick, KIND.commentOpen, KIND.commentCancel, KIND.commentMissing, KIND.commentToggle].includes(d?.fragment)) return;
+    if (![KIND.commentsAsk, KIND.commentPick, KIND.commentOpen, KIND.commentCancel, KIND.commentMissing, KIND.commentToggle, KIND.commentDismiss].includes(d?.fragment)) return;
     const w = await sender(event, d.fragment === KIND.commentToggle);
     if (!w) return;
     if (d.fragment === KIND.commentToggle) {
@@ -481,6 +483,7 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
     }
     if (d.fragment === KIND.commentsAsk) return send(w);
     if (!w.on) return;
+    if (d.fragment === KIND.commentDismiss) return closeBox(w);
     if (d.fragment === KIND.commentPick && d.target && typeof d.target === "object") compose(w, d.target, ...at(d));
     else if (d.fragment === KIND.commentOpen && Number.isInteger(d.id)) thread(w, d.id, ...at(d));
     else if (d.fragment === KIND.commentCancel) turn(w, false);

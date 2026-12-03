@@ -30,6 +30,8 @@ if (window.parent !== window && platform) start(platform);
 
 function start(platform) {
   let picking = false;
+  // a box of the shell's is open over the page: presses close it alone
+  let quiet = false;
   let pins = [];
   let host = null;
   let root = null;
@@ -44,23 +46,26 @@ function start(platform) {
     root = host.attachShadow({ mode: "closed" });
     const style = document.createElement("style");
     style.textContent = `
-      /* the element under the pointer, or the area being drawn: an inner
-         glow that breathes, a light drifting across it; at once, no easing */
+      /* the element under the pointer, or the area being drawn: a faint
+         inner glow, and its edges lit where the pointer is near them (a
+         light at the pointer, \`--x\`, \`--y\`, seen only in a ring inside
+         the edge), moved at once, no easing */
       .lit, .area { position: fixed; box-sizing: border-box; overflow: hidden; border-radius: 6px; pointer-events: none;
-        background: rgba(245, 158, 11, .07); box-shadow: inset 0 0 0 1px rgba(245, 158, 11, .55), inset 0 0 14px 2px rgba(245, 158, 11, .45);
-        animation: glow 1.8s ease-in-out infinite; }
-      .area { border: 2px dashed rgba(245, 158, 11, .95); border-radius: 4px; }
-      .lit::after, .area::after { content: ""; position: absolute; inset: -40%; background: linear-gradient(115deg, transparent 38%, rgba(255, 221, 140, .38) 48%, rgba(255, 255, 255, .22) 50%, rgba(255, 221, 140, .38) 52%, transparent 62%);
-        animation: drift 2.4s linear infinite; }
-      @keyframes glow {
-        0%, 100% { box-shadow: inset 0 0 0 1px rgba(245, 158, 11, .5), inset 0 0 12px 1px rgba(245, 158, 11, .35); }
-        50% { box-shadow: inset 0 0 0 1px rgba(245, 158, 11, .75), inset 0 0 22px 5px rgba(251, 191, 36, .55); }
+        box-shadow: inset 0 0 0 1px rgba(245, 158, 11, .4), inset 0 0 10px rgba(245, 158, 11, .16); animation: breathe 2.2s ease-in-out infinite; }
+      .area { border: 2px dashed rgba(245, 158, 11, .95); border-radius: 4px; background: rgba(245, 158, 11, .05); }
+      /* the edge nearest the pointer, lit opposite it: a soft light on that
+         edge (\`--gx\`, \`--gy\`, its shape \`--gw\` by \`--gh\`), brighter
+         the nearer the pointer is (\`--ga\`), clipped to the inside */
+      .lit::before, .area::before { content: ""; position: absolute; inset: 0; border-radius: inherit; opacity: var(--ga, 0);
+        background: radial-gradient(var(--gw, 80px) var(--gh, 22px) at var(--gx, -999px) var(--gy, -999px), rgba(251, 191, 36, .95), rgba(245, 158, 11, .45) 45%, transparent 100%); }
+      @keyframes breathe {
+        0%, 100% { box-shadow: inset 0 0 0 1px rgba(245, 158, 11, .35), inset 0 0 8px rgba(245, 158, 11, .12); }
+        50% { box-shadow: inset 0 0 0 1px rgba(245, 158, 11, .5), inset 0 0 14px rgba(245, 158, 11, .22); }
       }
-      @keyframes drift { from { translate: -60% 0; } to { translate: 60% 0; } }
       /* an area comment's, while comment mode is on: drawn faintly where it is */
       .kept { position: fixed; box-sizing: border-box; border: 1.5px dashed rgba(245, 158, 11, .8); border-radius: 4px; background: rgba(245, 158, 11, .06); pointer-events: none; }
       .kept.resolved { border-color: rgba(120, 120, 120, .5); background: none; }
-      @media (prefers-reduced-motion: reduce) { .lit, .area, .lit::after, .area::after { animation: none; } .lit::after, .area::after { display: none; } }
+      @media (prefers-reduced-motion: reduce) { .lit, .area { animation: none; } }
       /* a map's pin: a round head, its point at the spot (its box's 12, 29:
          the head's centre, and the half diagonal, 17, below it) */
       .pin { position: fixed; width: 24px; height: 24px; margin: -29px 0 0 -12px; padding: 0; border: 0; background: none; cursor: pointer; pointer-events: auto;
@@ -155,12 +160,39 @@ function start(platform) {
     };
   }
 
-  function light(el) {
+  // Its edge nearest the pointer, lit opposite it: the point there, the
+  // light's shape along that edge, and how bright, by how near (within
+  // GLOW_NEAR pixels).
+  const GLOW_NEAR = 48;
+  const GLOW_LONG = 90;
+  const GLOW_DEEP = 26;
+  const glowAt = (box, left, top, e) => {
+    const w = box.offsetWidth;
+    const h = box.offsetHeight;
+    const x = Math.min(Math.max(e.clientX - left, 0), w);
+    const y = Math.min(Math.max(e.clientY - top, 0), h);
+    const edges = [
+      { d: x, gx: 0, gy: y, across: false },
+      { d: w - x, gx: w, gy: y, across: false },
+      { d: y, gx: x, gy: 0, across: true },
+      { d: h - y, gx: x, gy: h, across: true },
+    ];
+    const near = edges.reduce((a, b) => (b.d < a.d ? b : a));
+    const s = box.style;
+    s.setProperty("--gx", `${near.gx}px`);
+    s.setProperty("--gy", `${near.gy}px`);
+    s.setProperty("--gw", `${near.across ? GLOW_LONG : GLOW_DEEP}px`);
+    s.setProperty("--gh", `${near.across ? GLOW_DEEP : GLOW_LONG}px`);
+    s.setProperty("--ga", String(Math.max(0, 1 - near.d / GLOW_NEAR).toFixed(3)));
+  };
+
+  function light(el, e) {
     const box = lit ?? Object.assign(document.createElement("div"), { className: "lit" });
     lit = box;
     if (!box.isConnected) marks().append(box);
     const r = el.getBoundingClientRect();
     Object.assign(box.style, { left: `${r.left}px`, top: `${r.top}px`, width: `${r.width}px`, height: `${r.height}px` });
+    glowAt(box, r.left, r.top, e);
   }
 
   // An area drawn by a drag: from its press to the pointer, the press's
@@ -171,10 +203,11 @@ function start(platform) {
   let drew = false;
   const rectOf = (a, b) => ({ left: Math.min(a.x, b.x), top: Math.min(a.y, b.y), right: Math.max(a.x, b.x), bottom: Math.max(a.y, b.y) });
 
-  function drawArea(r) {
+  function drawArea(r, e) {
     drawn ??= Object.assign(document.createElement("div"), { className: "area" });
     if (!drawn.isConnected) marks().append(drawn);
     Object.assign(drawn.style, { left: `${r.left}px`, top: `${r.top}px`, width: `${r.right - r.left}px`, height: `${r.bottom - r.top}px` });
+    glowAt(drawn, r.left, r.top, e);
   }
 
   // the deepest element whose box holds all of `r`: the area's own; the
@@ -208,11 +241,13 @@ function start(platform) {
     // a press held and moved draws an area
     if (press && (drawn?.isConnected || Math.hypot(e.clientX - press.x, e.clientY - press.y) >= DRAG_MIN)) {
       lit?.remove();
-      drawArea(rectOf(press, { x: e.clientX, y: e.clientY }));
+      drawArea(rectOf(press, { x: e.clientX, y: e.clientY }), e);
       return;
     }
+    // a box open: no light, a press only closes it
+    if (quiet) return lit?.remove();
     const el = under(e);
-    if (el) light(el);
+    if (el) light(el, e);
     else lit?.remove();
   }
 
@@ -222,6 +257,10 @@ function start(platform) {
     if (ours(e.target)) return;
     e.preventDefault();
     e.stopPropagation();
+    if (quiet) {
+      if (e.type === "pointerdown") tell({ fragment: "comment-dismiss" });
+      return;
+    }
     if (e.type === "pointerdown" && e.button === 0) {
       press = { x: e.clientX, y: e.clientY };
       return;
@@ -364,6 +403,8 @@ function start(platform) {
     const d = e.data;
     if (d?.fragment !== "comments") return;
     pins = Array.isArray(d.pins) ? d.pins.filter((p) => p && Number.isInteger(p.id) && typeof p.selector === "string" && typeof p.path === "string") : [];
+    quiet = d.quiet === true;
+    if (quiet) lit?.remove();
     pick(d.on === true);
     drawPins();
     follow(pins.length > 0);

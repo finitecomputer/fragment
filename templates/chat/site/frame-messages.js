@@ -196,8 +196,8 @@ export const MESSAGES = Object.freeze({
   comments: {
     kind: "comments",
     from: "the shell → the comment picker in an app's page",
-    fields: "{on, pins: [{id, n, path, selector, atX?, atY?, atW?, atH?, resolved?}], focus?}",
-    says: "Whether it picks (`on`: the pointer lights elements, and a click sends `comment-pick` instead of acting on the page), and the pins to draw, each at the spot it was clicked (`atX`, `atY`, thousandths of its element) on the element its selector finds on its page (none while its window's comment mode is off); `focus`, a thread picked from the window's list: its element brought into view, and its pin's place sent as `comment-open`.",
+    fields: "{on, quiet?, pins: [{id, n, path, selector, atX?, atY?, atW?, atH?, resolved?}], focus?}",
+    says: "Whether it picks (`on`: the pointer lights elements, and a click sends `comment-pick` instead of acting on the page; `quiet`, a box of the shell's open: nothing lit, and a press sends `comment-dismiss`), and the pins to draw, each at the spot it was clicked (`atX`, `atY`, thousandths of its element) on the element its selector finds on its page (none while its window's comment mode is off); `focus`, a thread picked from the window's list: its element brought into view, and its pin's place sent as `comment-open`.",
   },
   commentPick: {
     kind: "comment-pick",
@@ -222,6 +222,12 @@ export const MESSAGES = Object.freeze({
     from: "the comment picker → the shell",
     fields: "{}",
     says: "C pressed in the page (not typing, no modifier, the page's own code not having taken it): the shell turns its window's comment mode on or off.",
+  },
+  commentDismiss: {
+    kind: "comment-dismiss",
+    from: "the comment picker → the shell",
+    fields: "{}",
+    says: "A press on the page while a comment box is open (`quiet`): the shell closes the box; the press acts on nothing.",
   },
   commentMissing: {
     kind: "comment-missing",
