@@ -1459,11 +1459,13 @@ fn bound_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
         lever_with(api, c.id, json!({ "op": "snapshot-bound", "ms": bound.as_millis() as u64 }))?,
         lever_with(api, c.id, json!({ "op": "slow-snapshot", "ms": hold.as_millis() as u64 }))?,
     ];
-    let log = |event: &str| {
-        let text = s.node.as_ref().map(|n| std::fs::read_to_string(&n.log).unwrap_or_default()).unwrap_or_default();
-        text.lines().filter(|l| l.contains(c.id) && l.contains(&format!("\"event\":\"{event}\""))).count()
+    // the event lines of the wake under test: its starts, past `woke`'s
+    // (g + 1), by kind, from one read of the node's log
+    let starts = || {
+        let lines = node_lines(s, c.id, |l| l["event"]["generation"].as_u64().is_some_and(|n| n > g + 1));
+        let kinds = |kind: &str| lines.iter().filter(|l| l["event"]["event"] == kind).count();
+        (kinds("start_failed"), kinds("start_blocked"), kinds("ready"))
     };
-    let (failed_before, held_before, ready_before) = (log("start_failed"), log("start_blocked"), log("ready"));
     // its time passes on its clock: through its bound once its snapshot is
     // under way, through its stop's steps (each waits on the held
     // container) as it gets to them, then through the hold once a start
@@ -1480,7 +1482,7 @@ fn bound_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
         let slept = drive_until(s, &on, STOP_STEPS_MOST, || sleeping.is_finished());
         let outlived = lever(api, c.id, "saves");
         let waking = scope.spawn(|| api.patient(hold * 2).signed(c.owner, "POST", &path("/wake"), Some(&json!({}))));
-        let held_up = drive_until(s, &on, STOP_STEPS_MOST, || log("start_blocked") > held_before);
+        let held_up = drive_until(s, &on, STOP_STEPS_MOST, || starts().1 >= 1);
         // the hold's end: past it on its clock, whatever real time added
         let ended = moved.get() < hold && on(hold - moved.get());
         (sleeping.join().expect("the sleep's request"), outlived, waking.join().expect("the wake's request"), under_way && slept && held_up && ended)
@@ -1489,10 +1491,12 @@ fn bound_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
     let up = s.eventually(WAKE, || phase(api, c.owner, c.id) == "awake");
     let took = clock_of(api, c.id)?["now"].as_i64().unwrap_or(0) - t0;
     let after = api.signed(c.owner, "GET", &path(""), None)?;
-    // its start's lines, which reach the log a moment after its answer
-    // (`NODE_LOG_LAG_MAX`), in order: counted once its `ready` is there
-    s.eventually(NODE_LOG_LAG_MAX, || log("ready") > ready_before);
-    let (failed, held, ready) = (log("start_failed") - failed_before, log("start_blocked") - held_before, log("ready") - ready_before);
+    // its starts' lines reach the log a moment after its answer
+    // (`NODE_LOG_LAG_MAX`), in order: counted once the `ready` of the start
+    // its view names is there, every line before it with it
+    let up_as = after.body["generation"].as_u64().unwrap_or(0);
+    s.eventually(NODE_LOG_LAG_MAX, || !node_line(s, c.id, |l| l["event"]["event"] == "ready" && l["event"]["generation"].as_u64() == Some(up_as)).is_null());
+    let (failed, held, ready) = starts();
     s.ok(
         BOUND_CHECKS[7],
         woke.body["phase"] == "awake"
