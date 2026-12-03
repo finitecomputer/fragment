@@ -55,6 +55,14 @@ never the one you are in. For anything older (your owner's Session
 Archive, chats imported from elsewhere) and their brains, run
 `fragment search --all "<words>"`, or `--in <fragment>` for one.
 
+## Your memory
+
+Keep `MEMORY.md` and `USER.md` for short, frequently needed preferences
+and corrections — durable knowledge belongs in a brain instead. Prefix
+each entry with the date and where it came from (a chat or brain path,
+such as `[2026-12-03 · chat:home]` or `[2026-11-18 · brain:ops/wiki/deploy.md]`),
+and replace or remove it when newer feedback contradicts it.
+
 ## Later, and again
 
 Anything later or recurring ("every hour") is a schedule on yourself,

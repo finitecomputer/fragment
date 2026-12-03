@@ -155,7 +155,9 @@ const PLATFORM_DESCRIPTION: &str = "You are an agent on a Fragment computer: wha
 /// 2026-10-22: the computer's page's "Files your owner sends you" took it
 /// past 16 KiB, which it had all but reached. 21 KiB since 2026-11-18:
 /// what a sleep ends took it past 20 KiB, which it had reached exactly.
-pub const PLATFORM_MAX_BYTES: usize = 21 * 1024;
+/// 22 KiB since 2026-12-03: "Your memory" (FIN-1046) took it past 21 KiB,
+/// which it had all but reached.
+pub const PLATFORM_MAX_BYTES: usize = 22 * 1024;
 
 /// The platform skill: `cli_skill` (what `fragment skill` prints, a skill
 /// named `fragment`) with the computer's page before its body, and the
@@ -1090,6 +1092,22 @@ mod tests {
             assert!(COMPUTER_PAGE.contains(said), "computer.md says {said}");
         }
         assert!(PLATFORM_DESCRIPTION.contains("to search past conversations and brains (`fragment search`)"));
+    }
+
+    /// Goal (FIN-1046): always-loaded memory stays small and verifiable, with
+    /// each entry carrying a date and source pointer while durable facts go to
+    /// a brain instead.
+    #[test]
+    fn an_agent_is_told_how_to_keep_memory_grounded() {
+        let page = COMPUTER_PAGE.split_whitespace().collect::<Vec<_>>().join(" ");
+        for said in [
+            "Keep `MEMORY.md` and `USER.md` for short, frequently needed preferences and corrections",
+            "durable knowledge belongs in a brain instead",
+            "Prefix each entry with the date and where it came from",
+            "replace or remove it when newer feedback contradicts it",
+        ] {
+            assert!(page.contains(said), "computer.md says {said}");
+        }
     }
 
     /// Goal (P5 of the plan to sandbox per agent): an agent plans
