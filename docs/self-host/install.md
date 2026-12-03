@@ -253,15 +253,16 @@ Each one deletes data ([operate.md](operate.md#never-run-these)).
    now, before anyone looks the names up. A name looked up before its
    record exists is remembered as missing for up to an hour.
 2. **Install lego,** the certificate tool, in the box: version 5.8.2 or a
-   later 5.x, from its GitHub releases. The last command installs it only
-   if the archive's checksum matches the release's `checksums.txt`; on a
-   mismatch it prints `FAILED` and installs nothing:
+   later 5.x, from its GitHub releases. One command downloads it into a
+   folder of its own and installs it only if both downloads worked and the
+   archive's checksum matches the release's `checksums.txt`. On a mismatch
+   it prints `FAILED` and installs nothing:
 
    ```sh
-   cd /tmp && V=5.8.2 && F=lego_v${V}_linux_arm64.tar.gz
-   curl -fLO https://github.com/go-acme/lego/releases/download/v$V/$F
-   curl -fLO https://github.com/go-acme/lego/releases/download/v$V/lego_${V}_checksums.txt
-   grep " $F\$" lego_${V}_checksums.txt | sha256sum -c - \
+   V=5.8.2 && F=lego_v${V}_linux_arm64.tar.gz && cd "$(mktemp -d)" \
+     && curl -fLO https://github.com/go-acme/lego/releases/download/v$V/$F \
+     && curl -fLO https://github.com/go-acme/lego/releases/download/v$V/lego_${V}_checksums.txt \
+     && grep " $F\$" lego_${V}_checksums.txt | sha256sum -c - \
      && tar -xzf "$F" lego && sudo install -m 0755 lego /usr/local/bin/lego
    ```
 
@@ -303,8 +304,9 @@ Each one deletes data ([operate.md](operate.md#never-run-these)).
    (mode 0755, with `sudo`). It runs lego, which renews only when the
    certificate is due (about a third of its life left), and installs a
    new certificate for nginx. Then it asks nginx, on 127.0.0.1:443, which
-   certificate it serves, and reloads nginx until that is the new one, so
-   a reload that failed is done again on the next run. It fails if lego
+   certificate it serves. If that isn't the new one, it reloads nginx and
+   waits until it is, so a reload that failed is done again on the next
+   run. It fails if lego
    fails, if nginx's configuration doesn't load, or if the certificate
    nginx serves expires within a day:
 
@@ -320,7 +322,7 @@ Each one deletes data ([operate.md](operate.md#never-run-these)).
    # nginx is asked for the first of your names that isn't a wildcard
    name=$(tr ',' '\n' <<<"$LEGO_DOMAINS" | grep -v '^\*' | head -n 1)
    [ -n "$name" ] || { echo "LEGO_DOMAINS names no host without a wildcard" >&2; exit 1; }
-   served() { openssl s_client -connect 127.0.0.1:443 -servername "$name" </dev/null 2>/dev/null | openssl x509 2>/dev/null || true; }
+   served() { timeout 10 openssl s_client -connect 127.0.0.1:443 -servername "$name" </dev/null 2>/dev/null | openssl x509 2>/dev/null || true; }
    fingerprint() { openssl x509 -noout -fingerprint -sha256 2>/dev/null || true; }
 
    lego run
@@ -338,13 +340,14 @@ Each one deletes data ([operate.md](operate.md#never-run-these)).
 
    # nginx's whole configuration, which must load
    config=$(nginx -T 2>/dev/null) || { nginx -t; exit 1; }
-   if ! grep -qF "$dir/fullchain.pem" <<<"$config"; then
+   # before Step 8, nginx neither uses the files nor serves the name
+   if ! grep -qF "$dir/fullchain.pem" <<<"$config" && [ -z "$(served)" ]; then
      echo "nginx doesn't use $dir yet (Step 8): it serves this certificate once it does"
      openssl x509 -in "$dir/fullchain.pem" -noout -checkend 86400
      exit 0
    fi
 
-   # what nginx serves is what counts: reload it until that is this certificate
+   # what nginx serves is what counts: reload it if that isn't this certificate
    want=$(fingerprint < "$dir/fullchain.pem")
    if [ "$(served | fingerprint)" = "$want" ]; then
      echo "nginx already serves the current certificate"
