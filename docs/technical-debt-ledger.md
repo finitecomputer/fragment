@@ -7,6 +7,21 @@ unfinished design, not debt. From 2026-12-02, a PR that adds or changes
 an entry for code kept for older releases, moves or rollbacks also names
 the date by which it goes (AGENTS.md, "Rules and approvals").
 
+## The root lock's ws is newer than miniflare asks for
+
+- **Shortcut:** `package.json`'s `overrides` holds `ws` at 8.23.0 under
+  wrangler's miniflare, which pins it to exactly 8.21.0.
+- **Why:** 8.21.0 has a memory-exhaustion denial of service through
+  automatic pong replies (GHSA-37g9-w4hg-h9qr, high), fixed in 8.23.0,
+  and miniflare's newest release still pins 8.21.0, so no wrangler bump
+  reaches the fix (FIN-928). 8.23.0 is the same major line, and miniflare
+  is dev, e2e and deploy tooling, never in the Worker.
+- **Risk:** miniflare runs on a `ws` it wasn't released with; the e2e is
+  what says it still works.
+- **Delete when:** the wrangler the repo pins brings a miniflare whose own
+  `ws` is 8.23.0 or later. Then drop the override, and the lock keeps
+  miniflare's.
+
 ## A deleted fragment's owner-named repo stays at code.storage
 
 - **Shortcut:** a delete takes a fragment's code.storage repo only when
