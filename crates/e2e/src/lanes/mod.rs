@@ -52,6 +52,7 @@ mod migrations;
 mod moves;
 mod native;
 mod notes;
+mod phone;
 mod pipe_live;
 mod offload;
 mod orgs;
@@ -112,6 +113,7 @@ const LANES: &[Lane] = &[
     plane::files,
     plane::deploy,
     templates::templates,
+    phone::add_to_phone,
     share::share,
     faces::faces,
     agent_sharing::agent_sharing,
@@ -245,7 +247,7 @@ pub const SHARDS: [&[&str]; 5] = [
     ],
     &[
         "ledger", "chat-seed", "ai", "share", "signin", "sync", "slides", "push", "move-big", "connections", "board", "doc", "appfiles", "vault",
-        "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload", "idor",
+        "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload", "idor", "add-to-phone",
     ],
 ];
 
