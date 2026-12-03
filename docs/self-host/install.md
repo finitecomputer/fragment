@@ -419,13 +419,17 @@ server {   # the identity door
     server_name door.example.net;
     location / { proxy_pass http://127.0.0.1:8804; }
 }
-server {   # the code store: your apps' source (Step 6)
+server {   # the code store: your apps' source (Step 6), its API alone
     listen 8791 ssl;
     listen 127.0.0.1:443 ssl;
     listen 127.0.0.1:8443 ssl;
     http2 on;
     server_name code.example.net;
-    location / { proxy_pass http://127.0.0.1:8792; }
+    location /api/ {
+        proxy_pass http://127.0.0.1:8792;
+        client_max_body_size 3g;   # one sync's changes, as macrofiche takes them
+    }
+    location / { return 404; }
 }
 server {   # agents' computers (Step 4's front_door): these names, nothing else
     listen 127.0.0.1:8443 ssl default_server;
@@ -440,9 +444,10 @@ later (such as Step 10's `models.example.net`) stays out of their reach:
 give it `listen 127.0.0.1:443` alone.
 
 **The code store's name** is how people's CLI and agents' computers
-reach your apps' source, as they reach any code store: every call
-carries a short-lived token signed by Fragment's code-store key (Step 6),
-for one app's source only, so a call without one is refused.
+reach your apps' source, as they reach any code store. nginx passes on
+its API alone, not git's own protocol. Every read or write of an app's
+source carries a short-lived token signed by Fragment's code-store key
+(Step 6), for that one app, so a call without one is refused.
 
 **The box's own calls stay in the box.** Fragment calls the door and the
 code store, and agents' computers reach the platform. So in the box, the
@@ -778,11 +783,14 @@ watching:
    ~/.local/bin/fragment login --host https://chat.example.net
    ```
 
-   Then, in the folder of a small app (`index.html` alone will do),
-   `~/.local/bin/fragment init smoke` makes it and deploys it, and
-   `~/.local/bin/fragment deploy smoke-<its suffix> --dir .` deploys an
-   edit: the CLI reads and writes the app's source at
-   `code.example.net`.
+   Then, in an empty folder, make an app and deploy an edit to it: the
+   CLI reads and writes the app's source at `code.example.net`.
+
+   ```sh
+   ~/.local/bin/fragment init smoke --template todo   # makes ./smoke, deploys it, prints its full name
+   echo '<p>edited</p>' >> smoke/site/index.html
+   ~/.local/bin/fragment deploy <its full name> --dir smoke
+   ```
 8. If your people use the Fragment iOS app (Finite tells you how to get
    it), type `https://chat.example.net` as its server, and sign in.
 9. The operator key works. In the box, install the CLI with the same
