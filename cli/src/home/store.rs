@@ -245,6 +245,17 @@ impl Group {
     fn name(&self) -> &str {
         self.key.rsplit('/').next().expect("a key names something")
     }
+}
+
+/// The path in storage where a single file `rel` under `root` is kept (when
+/// stored as one file, as any note-sized file is).
+fn stored_path_of(root: &str, rel: &str) -> Option<String> {
+    let g = Group { key: rel.to_string(), folder: false, files: Vec::new() };
+    let (at, stored) = g.at(root)?;
+    Some(format!("{at}/{}", stored.as_deref().unwrap_or(g.name())))
+}
+
+impl Group {
 
     /// Its record, its files' sums as the zip names them, at `at` in the
     /// storage fragment, a file alone kept by `stored` (`Group::at`).
@@ -320,9 +331,20 @@ fn groups(keep: Vec<Keep>, part_bytes: u64, root: &str) -> Vec<Group> {
 /// Each note under `notes` (iterative), by its path, read: what it says is
 /// kept, its places held. Every file named as a note is
 /// (`<name>.offloaded.md`) whose record reads is one, whatever else holds
-/// its bytes. One whose record does not read is refused, but the home's
-/// own file `brought` back from its note (FIN-757), which holds no place.
+/// its bytes, except a restored old `fragment offload` note that
+/// `restored_old_note` proves is already backed up in this store (FIN-769).
+/// One whose record does not read is refused, but the home's own file
+/// `brought` back from its note (FIN-757), which holds no place.
+#[cfg(test)]
 fn notes_under(notes: &Path, brought: &dyn Fn(&Path) -> bool) -> Result<Vec<(PathBuf, Record)>> {
+    notes_under_with(notes, brought, &|_, _| false)
+}
+
+fn notes_under_with(
+    notes: &Path,
+    brought: &dyn Fn(&Path) -> bool,
+    restored_old_note: &dyn Fn(&Path, &Record) -> bool,
+) -> Result<Vec<(PathBuf, Record)>> {
     let mut out = Vec::new();
     let mut folders = vec![notes.to_path_buf()];
     while let Some(dir) = folders.pop() {
@@ -337,14 +359,14 @@ fn notes_under(notes: &Path, brought: &dyn Fn(&Path) -> bool) -> Result<Vec<(Pat
             if t.is_dir() {
                 folders.push(e.path());
             } else if t.is_file() && e.file_name().to_str().is_some_and(|n| n.ends_with(NOTE_SUFFIX)) {
-                // every store-written record (each file carries a zip CRC-32)
-                // is a live note, its places held, whatever else holds its
-                // bytes; a home's own file brought back from its note (whether
-                // plain text or an old `fragment offload` note with no CRC-32:
-                // FIN-757, FIN-769) is that file, not a live note of this store
+                // every readable record is a live note, its places held, unless
+                // `restored_old_note` proves it is an old `fragment offload`
+                // note restored from this store and already backed up there
+                // (FIN-769); a non-note file named as a note is allowed only if
+                // it is the home's own file brought back (FIN-757)
                 let text = std::fs::read(e.path()).with_context(|| format!("reading {}", e.path().display()))?;
                 match String::from_utf8(text).map_err(anyhow::Error::new).and_then(|t| offload::record_of(&t)) {
-                    Ok(r) if r.files.iter().any(|f| f.crc32.is_none()) && brought(&e.path()) => {}
+                    Ok(r) if restored_old_note(&e.path(), &r) => {}
                     Ok(r) => out.push((e.path(), r)),
                     Err(_) if brought(&e.path()) => {}
                     Err(why) => bail!(coded(Code::Conflict, format!("{} is not a note this import or `fragment offload` wrote ({why:#}): move it aside, then run this again", e.path().display()))),
@@ -430,6 +452,22 @@ fn keep_bounded(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: 
     let root = notes.file_name().and_then(|n| n.to_str()).filter(|n| *n != LONG && git_takes(&format!("{n}/x"))).map(str::to_string);
     let root = root.ok_or_else(|| coded(Code::InvalidUsage, format!("{}: --notes names a folder whose name a fragment's folder can be (such as home), but {LONG}", notes.display())))?;
 
+    let mut held = Held::new(&into, Wants::Write);
+    if !held.get(c)?.writes() {
+        bail!(coded(Code::Forbidden, format!("you can read {into} but not write it: keep files in a fragment you edit")));
+    }
+    let blobs = Blobs::new(c, &into);
+    let author = Author::writer(&c.writer_id());
+    let mut head = held.get(c)?.branch_head(MAIN)?;
+    let mut there: HashMap<String, u64> = match &head {
+        Some(rev) => held.get(c)?.list_files(rev)?.entries.into_iter().map(|e| (e.path.as_str().to_string(), e.size)).collect(),
+        None => HashMap::new(),
+    };
+    let had_manifest = there.contains_key("fragment.json");
+    // what it holds as its person's export counts it, by path, and in all
+    let mut sizes = export_sizes(c, &into, head.as_deref())?;
+    let mut bytes_held: u64 = sizes.values().sum();
+
     // what the notes keep: each file as kept (its size and sums), and the
     // paths its parts hold, by fragment
     let mut covered: HashMap<String, Moved> = HashMap::new();
@@ -442,9 +480,8 @@ fn keep_bounded(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: 
             keep_dirs.entry(notes.join(dir)).or_insert_with(|| dir.to_string());
         }
     }
-    // a kept file there named as a note is, with the home's bytes, was brought
-    // back from its note: it is that file (even if its bytes hold an old
-    // offload record, FIN-769), never a live note of this store
+    // a non-note file there named as a note is, with the home's bytes, was
+    // brought back from its note (FIN-757)
     let brought = |at: &Path| -> bool {
         let Some(rel) = keep_paths.get(at) else {
             return false;
@@ -452,7 +489,29 @@ fn keep_bounded(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: 
         let sums = src.get(rel).and_then(|e| Some((e.size, src.sums(rel).ok()??.0)));
         sums.is_some_and(|(size, crc32)| brought_back(at, size, crc32))
     };
-    let found = notes_under(&notes, &brought)?;
+    // FIN-769: a valid `fragment offload` note (no zip CRC-32) at a kept file's
+    // place is treated as a restored archive file ONLY when this storage
+    // fragment already holds the archive's copy of that note at its storage
+    // path. A live `fragment offload` note (whose target was offloaded under a
+    // timestamped `offload` folder, not kept under `<root>/...`) fails that
+    // check and stays in `found`, so the ambiguous collision is refused before
+    // anything is written (never silently dropped and lost on `offload --back`).
+    let restored_old_note = |at: &Path, r: &Record| -> bool {
+        if !r.files.iter().any(|f| f.crc32.is_none()) {
+            return false;
+        }
+        let Some(rel) = keep_paths.get(at) else {
+            return false;
+        };
+        let Some((size, crc32)) = src.get(rel).and_then(|e| Some((e.size, src.sums(rel).ok()??.0))) else {
+            return false;
+        };
+        let Some(stored) = stored_path_of(&root, rel) else {
+            return false;
+        };
+        sizes.get(&stored) == Some(&size) && brought_back(at, size, crc32)
+    };
+    let found = notes_under_with(&notes, &brought, &restored_old_note)?;
     for (note, r) in &found {
         let dir = note.parent().expect("a note has a folder").strip_prefix(&notes).expect("found under the notes").to_string_lossy().to_string();
         for f in &r.files {
@@ -517,21 +576,6 @@ fn keep_bounded(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: 
         }
     }
 
-    let mut held = Held::new(&into, Wants::Write);
-    if !held.get(c)?.writes() {
-        bail!(coded(Code::Forbidden, format!("you can read {into} but not write it: keep files in a fragment you edit")));
-    }
-    let blobs = Blobs::new(c, &into);
-    let author = Author::writer(&c.writer_id());
-    let mut head = held.get(c)?.branch_head(MAIN)?;
-    let mut there: HashMap<String, u64> = match &head {
-        Some(rev) => held.get(c)?.list_files(rev)?.entries.into_iter().map(|e| (e.path.as_str().to_string(), e.size)).collect(),
-        None => HashMap::new(),
-    };
-    let had_manifest = there.contains_key("fragment.json");
-    // what it holds as its person's export counts it, by path, and in all
-    let mut sizes = export_sizes(c, &into, head.as_deref())?;
-    let mut bytes_held: u64 = sizes.values().sum();
     let mut done = Stored { fragment: into.clone(), notes: notes.display().to_string(), files: 0, bytes: 0, notes_written: 0, already, already_bytes, more: None };
     let groups = groups(todo, part_bytes, &root);
     let records: Vec<Record> = groups
@@ -1683,6 +1727,48 @@ mod tests {
         assert_eq!(s6.mock.branch(STORE, "main"), head6, "two-import exact file clash leaves head untouched");
         let notes6_after: BTreeSet<PathBuf> = notes_under(&s6.notes, &|_| false).unwrap().into_iter().map(|(p, _)| p).collect();
         assert_eq!(notes6_after, notes6_before, "two-import exact file clash leaves notes untouched");
+
+        // Case 7 (FIN-769, review regression): a LIVE `fragment offload` note
+        // (`model.gguf.offloaded.md`, no crc32) in `--notes`, then importing an
+        // archive containing an exact copy of `model.gguf.offloaded.md` into
+        // the same `--notes` folder. Must be refused before writing (naming
+        // `model.gguf.offloaded.md` to move aside), leaving storage head and
+        // the live note untouched so `offload --back` still restores `model.gguf`
+        // without silently losing the archive's copy.
+        let s7 = setup(&[("placeholder.txt".into(), b"p".to_vec())]);
+        let model7 = bytes(3 * MIB + 7, 29);
+        std::fs::create_dir_all(&s7.notes).unwrap();
+        let model7_path = s7.notes.join("model.gguf");
+        std::fs::write(&model7_path, &model7).unwrap();
+        crate::offload::offload(&s7.c, &model7_path, STORE).unwrap();
+        assert!(!model7_path.exists(), "offload moved model.gguf off disk");
+        let live_offload_note = s7.notes.join(format!("model.gguf{NOTE_SUFFIX}"));
+        let live_offload_bytes = std::fs::read(&live_offload_note).unwrap();
+        let head7 = s7.mock.branch(STORE, "main");
+        let zip7 = s7._t.0.join("stage7.zip");
+        fragment_fakes::old_home::zip(&zip7, &[(format!("model.gguf{NOTE_SUFFIX}"), live_offload_bytes.clone())]).unwrap();
+        s7.mock.seed_stage("old7.p1.1", std::fs::read(&zip7).unwrap());
+        let src7 = crate::home::open_from(Some(&s7.c), Path::new("stage:old7.p1.1"), &layout()).unwrap();
+        let e7 = keep(&s7.c, &src7, vec![format!("model.gguf{NOTE_SUFFIX}")], STORE, &s7.notes)
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_default();
+        assert!(e7.contains(&format!("model.gguf{NOTE_SUFFIX}")) && e7.contains("move") && e7.contains("Nothing was written"), "{e7}");
+        assert_eq!(s7.mock.branch(STORE, "main"), head7, "live offload note clash leaves storage head untouched");
+        assert_eq!(std::fs::read(&live_offload_note).unwrap(), live_offload_bytes, "live offload note untouched");
+        // Even if a copy of `model.gguf` is placed beside the live note on disk,
+        // `home/model.gguf.offloaded.md` is not in storage, so the collision is still refused.
+        std::fs::write(&model7_path, &model7).unwrap();
+        let e7b = keep(&s7.c, &src7, vec![format!("model.gguf{NOTE_SUFFIX}")], STORE, &s7.notes)
+            .err()
+            .map(|e| format!("{e:#}"))
+            .unwrap_or_default();
+        assert!(e7b.contains(&format!("model.gguf{NOTE_SUFFIX}")) && e7b.contains("Nothing was written"), "{e7b}");
+        assert_eq!(s7.mock.branch(STORE, "main"), head7);
+        std::fs::remove_file(&model7_path).unwrap();
+        // Original live offload note still restores `model.gguf` byte-for-byte.
+        crate::offload::back(&s7.c, &live_offload_note).unwrap();
+        assert_eq!(std::fs::read(&model7_path).unwrap(), model7);
     }
 
     /// Goal (FIN-758): an agent's storage run cut off before writing its note
