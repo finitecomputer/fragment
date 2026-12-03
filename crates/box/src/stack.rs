@@ -28,7 +28,7 @@ use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use fragment_devstack as devstack;
 use serde_json::json;
 
@@ -296,9 +296,10 @@ pub fn celld_tools(config: &Config, release: &Release) -> Result<devstack::celld
     Ok(devstack::celld::CelldTools { celld: release.bin("celld"), esbuild: release.bin("esbuild"), engine })
 }
 
-/// Runs the box until its node stops: an error when the node exits on its
-/// own, unasked (a crash, or a node that fenced itself), so the unit
-/// running it restarts it.
+/// Runs the box until a stop is asked for (systemd's SIGINT to the unit's
+/// group, or SIGTERM). Its node or OpenBao ending by itself, whatever its
+/// status (a crash, or a node that fenced itself), is an error, so the
+/// unit running it starts it again.
 pub fn run(config: &Config, release: &Release) -> Result<()> {
     let state = State { root: config.state_dir.clone() };
     state.prepare(release)?;
@@ -312,7 +313,7 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     // during the first start's image build ends the build, never leaves it.
     // Any other termination kills what this process started, then removes
     // the same. Before anything starts, so nothing is left unwatched.
-    devstack::signals::outlive_interrupt()?;
+    let interrupt = devstack::signals::outlive_interrupt()?;
     let engine = tools.engine.clone();
     let project = state.node();
     devstack::signals::on_termination(move |signal| {
@@ -323,7 +324,7 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     })?;
     let Plan { mut fleet, door } = plan(config, release, &state)?;
     let door = fragment_identity_door::Door::start(door).map_err(|e| anyhow::anyhow!("the identity door: {e}"))?;
-    let (bao, bao_took) = devstack::openbao::OpenBao::start(&release.bin("openbao"), devstack::openbao::Options { dir: state.openbao(), port: config.ports.openbao, audit: false })
+    let (mut bao, bao_took) = devstack::openbao::OpenBao::start(&release.bin("openbao"), devstack::openbao::Options { dir: state.openbao(), port: config.ports.openbao, audit: false })
         .map_err(|e| anyhow::anyhow!("OpenBao: {e}"))?;
     fleet.secrets = devstack::Secrets::OpenBao(bao.target());
     write_project(release, &state.node())?;
@@ -342,14 +343,13 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     println!("  state:     {}", state.root.display());
     println!("  node log:  {}", node.log.display());
     let _door = door;
-    let status = node.wait()?;
+    // until a stop is asked for, or the node or OpenBao ends by itself,
+    // which fails the run, whatever its status (devstack's watch.rs)
+    let end = devstack::watch::until_end(node, Some(&mut bao), interrupt)?;
     let removed = tools.engine.remove(&state.node())?;
-    println!("fragment-box: the node exited ({status}); removed {removed} computers it left");
-    if !status.success() {
-        bail!("the node exited on its own ({status}): see {}", state.logs().display());
-    }
+    println!("fragment-box: {}; removed {removed} computers it left", end.line());
     drop(bao);
-    Ok(())
+    end.result()
 }
 
 /// What `fragment-box check` says of a config and a release, having read
