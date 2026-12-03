@@ -266,11 +266,12 @@ function start(platform) {
     }
   }
 
-  // A map pin as the pointer while picking: amber, its round head and its
-  // point at the hotspot (12, 31), the crosshair where an image is refused.
-  const PIN = `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="32" viewBox="0 0 24 32"><path d="M12 31C12 31 2.5 19.6 2.5 11.5a9.5 9.5 0 0 1 19 0C21.5 19.6 12 31 12 31z" fill="#f59e0b" stroke="#fff" stroke-width="2" stroke-linejoin="round"/><circle cx="12" cy="11.5" r="3.4" fill="#fff"/></svg>`;
+  // The pointer while picking is the pins' own shape, empty: a 24px square,
+  // three corners round, turned -45deg about its centre so the sharp corner
+  // points down 17px from it, white rim inside amber; hotspot that point.
+  const PIN = `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="-4 -2 32 32"><filter id="s"><feDropShadow dx="0" dy="1" stdDeviation="1" flood-opacity=".35"/></filter><g filter="url(#s)"><g transform="rotate(-45 12 12)"><path d="M0 12A12 12 0 1 1 12 24H0z" fill="#fff"/><path d="M2 12A10 10 0 1 1 12 22H2z" fill="#f59e0b"/></g></g></svg>`;
   const POINTER = new CSSStyleSheet();
-  POINTER.replaceSync(`*, *::before, *::after { cursor: url("data:image/svg+xml,${encodeURIComponent(PIN)}") 12 31, crosshair !important; }`);
+  POINTER.replaceSync(`*, *::before, *::after { cursor: url("data:image/svg+xml,${encodeURIComponent(PIN)}") 16 31, crosshair !important; }`);
 
   const PRESSES = ["click", "pointerdown", "pointerup", "mousedown", "mouseup", "touchstart", "touchend"];
   function pick(on) {
