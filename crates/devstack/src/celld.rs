@@ -483,10 +483,14 @@ pub fn start_within(tools: &CelldTools, opts: &NodeOptions, ready_within: Durati
             println!("celld dev: still starting after {} min (a first start builds the computer images in the engine; its log: {})", said.as_secs() / 60, log.display());
         }
         if crate::exited_unreaped(node.child.id(), false)? {
+            crate::signals::wait_if_terminating();
             let status = node.reap()?;
             bail!("celld dev exited ({status}) before it was ready:\n{text}");
         }
-        beside()?;
+        if let Err(e) = beside() {
+            crate::signals::wait_if_terminating();
+            return Err(e);
+        }
         if t0.elapsed() > ready_within {
             bail!("celld dev on :{runtime} was not ready after {ready_within:?}:\n{text}");
         }

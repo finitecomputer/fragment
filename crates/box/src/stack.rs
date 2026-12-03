@@ -319,17 +319,32 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     let project = state.node();
     devstack::signals::on_termination(move |signal| {
         println!("fragment-box: signal {signal}: stopped the node; removing the computers it left");
-        if let Err(e) = engine.remove(&project) {
-            println!("fragment-box: could not remove the node's computers: {e:#}");
-        }
         // a stop asked for (an operator's SIGTERM), as the unit's SIGINT
-        // is: it ends clean, as `xtask dev` does
-        std::process::exit(0);
+        // is: it ends clean, as `xtask dev` does, unless what the node left
+        // stays on the engine
+        let code = match engine.remove(&project) {
+            Ok(_) => 0,
+            Err(e) => {
+                println!("fragment-box: could not remove the node's computers: {e:#}");
+                1
+            }
+        };
+        std::process::exit(code);
     })?;
     let Plan { mut fleet, door } = plan(config, release, &state)?;
     let door = fragment_identity_door::Door::start(door).map_err(|e| anyhow::anyhow!("the identity door: {e}"))?;
-    let (mut bao, bao_took) = devstack::openbao::OpenBao::start(&release.bin("openbao"), devstack::openbao::Options { dir: state.openbao(), port: config.ports.openbao, audit: false })
-        .map_err(|e| anyhow::anyhow!("OpenBao: {e}"))?;
+    let (mut bao, bao_took) = match devstack::openbao::OpenBao::start(&release.bin("openbao"), devstack::openbao::Options { dir: state.openbao(), port: config.ports.openbao, audit: false }) {
+        Ok(started) => started,
+        // a stop during its start reaches OpenBao too: not a failure
+        Err(_) if interrupt.heard() => {
+            println!("fragment-box: stopped during its start, as asked");
+            return Ok(());
+        }
+        Err(e) => {
+            devstack::signals::wait_if_terminating();
+            anyhow::bail!("OpenBao: {e}");
+        }
+    };
     fleet.secrets = devstack::Secrets::OpenBao(bao.target());
     write_project(release, &state.node())?;
     fleet.configure(None, &state.node())?;
@@ -337,26 +352,33 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     let opts = devstack::NodeOptions { project: state.node(), listener: devstack::hold_port(config.ports.platform)?, log_dir: state.logs(), own_group: false };
     println!("fragment-box {}: starting its node (a first start pulls the agents' image, a few GB)", release.manifest.version);
     // OpenBao is watched from the node's start on: its end before the node
-    // is ready fails the start at once, not at the start's bound (a day)
+    // is ready fails the start at once, not at the start's bound (a day).
+    // So does a stop asked for before the node began, which never reached
+    // it.
     let mut bao_exit = None;
-    let started = devstack::celld::start_within(&tools, &opts, READY_WITHIN, &mut || match bao.exited() {
-        Ok(None) => Ok(()),
-        Ok(Some(status)) => {
-            bao_exit = Some(status);
-            anyhow::bail!("OpenBao exited ({status}) before the node was ready")
+    let started = devstack::celld::start_within(&tools, &opts, READY_WITHIN, &mut || {
+        anyhow::ensure!(!interrupt.heard(), "a stop was asked for");
+        match bao.exited() {
+            Ok(None) => Ok(()),
+            Ok(Some(status)) => {
+                bao_exit = Some(status);
+                anyhow::bail!("OpenBao exited ({status}) before the node was ready")
+            }
+            Err(e) => Err(anyhow::anyhow!("OpenBao: {e}")),
         }
-        Err(e) => Err(anyhow::anyhow!("OpenBao: {e}")),
     });
     let (node, took) = match started {
         Ok(started) => started,
         Err(e) => {
             // the node is stopped; what it left on the engine goes, and a
             // stop asked for during the start ends the run clean
-            match tools.engine.remove(&state.node()) {
+            let removed = tools.engine.remove(&state.node());
+            match &removed {
                 Ok(removed) => println!("fragment-box: the node stopped before it was ready; removed {removed} computers it left"),
                 Err(r) => println!("fragment-box: could not remove the node's computers: {r:#}"),
             }
             if interrupt.settle()? {
+                removed?;
                 println!("fragment-box: stopped during its start, as asked");
                 return Ok(());
             }

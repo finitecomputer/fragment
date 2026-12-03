@@ -61,12 +61,7 @@ pub fn until_end(node: Node, mut openbao: Option<&mut OpenBao>, interrupt: Inter
         }
         std::thread::sleep(WATCH_EVERY);
     };
-    if crate::signals::terminating() {
-        // bounded by the termination's thread, which ends the process
-        loop {
-            std::thread::park();
-        }
-    }
+    crate::signals::wait_if_terminating();
     let (what, node_log) = (node.what(), node.log.clone());
     let (ended, log) = match bao_exit {
         None => (Ended::Node { what, status: node.wait()? }, node_log),
