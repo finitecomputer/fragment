@@ -75,7 +75,7 @@ Every binding and runtime API master's cell uses, against the fork's
 | Binding or API | On celld | Class | How the cell runs |
 |---|---|---|---|
 | `durable_objects`: Fragment, Principal, Registry, Ledger, SearchIndex, Vault | yes | works | |
-| A second Wasm module in the cell's Worker (SearchIndex's, `cell/build/search-index`), imported at its object's first start | yes: celld bundles the entry with esbuild, as wrangler does, and loads each `.wasm` as a module of its own | works | |
+| Wasm modules of their own in the cell's Worker (SearchIndex's, `cell/build/search-index`; the Computer's, `cell/build/computer`), each imported at its object's first start | yes: celld bundles the entry with esbuild, as wrangler does, and loads each `.wasm` as a module of its own | works | |
 | `durable_objects`: Computer | yes; with no engine, its `ctx.container` not running | works on the krun engine | seam 2. With no engine, no computers: `FRAGMENT_COMPUTER_IMAGE` unset, so a computer is refused, typed ("this deployment makes no computers"); its container host finds no container running, so a person's wipe still empties their computer's rows |
 | `durable_objects`: Migrations, and R2 `STAGE` | yes | off | the finite.computer move: unconfigured (`FRAGMENT_MIGRATIONS_MOVER` unset), as on any deployment but finite.chat's |
 | `migrations` (`new_sqlite_classes`, v1 to v4) | yes | works | |

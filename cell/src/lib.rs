@@ -117,7 +117,9 @@ use principal::calls::{Own, SetOwn};
 use registry::calls::{self, Call};
 use routed::{Credential, Routed, Signed};
 
-pub use computer::{ComputerCell, ComputerEgress};
+#[cfg(feature = "computer")]
+pub use computer::ComputerCell;
+pub use computer::ComputerEgress;
 pub use fragment::FragmentCell;
 pub use principal::PrincipalCell;
 pub use ledger::LedgerCell;
@@ -169,15 +171,20 @@ const LLMS_FULL_TXT: &fragment_templates::File = &fragment_templates::GUIDE_MD;
 //
 // One Worker, several Wasm modules (FIN-983): an object no other object's
 // isolate needs is a Wasm module of its own in the cell's Worker, the
-// crate built with its feature alone (`search_index`: SearchIndex), which
+// crate built with its feature alone (`search_index`: SearchIndex;
+// `computer`: the Computer, its egress staying the cell's), which
 // entry.mjs imports at its object's first start. An isolate that hosts
 // none of its objects never instantiates it, and it deploys with the cell
 // in one upload, its class and storage where they were, so a deploy stays
 // atomic and a rollback is any other release. Its object's code compiles
 // into its module alone (`#[cfg(feature = "search_index")]`), its callers'
 // into the cell's. A build is one of these, never two at once.
-#[cfg(any(all(feature = "cell", feature = "admin"), all(feature = "cell", feature = "search_index"), all(feature = "admin", feature = "search_index")))]
-compile_error!("one build at a time: the cell's (the default feature), or `--no-default-features` with `admin` or `search_index` (xtask/src/build.rs)");
+#[cfg(any(
+    all(feature = "cell", any(feature = "admin", feature = "search_index", feature = "computer")),
+    all(feature = "admin", any(feature = "search_index", feature = "computer")),
+    all(feature = "search_index", feature = "computer"),
+))]
+compile_error!("one build at a time: the cell's (the default feature), or `--no-default-features` with `admin`, `search_index` or `computer` (xtask/src/build.rs)");
 
 #[cfg(feature = "cell")]
 #[event(queue)]

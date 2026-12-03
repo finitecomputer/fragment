@@ -101,6 +101,15 @@ computers) returns once this product works.
     as with a Worker of its own (25 ms); warm searches unchanged.
     On Cloudflare (a branch copy of preview) the Worker's startup time
     went 15 → 16 ms, and its upload 3,162 → 3,363 KiB gzipped.
+    The Computer followed (FIN-986, master 80ffe8158): the cell's Wasm
+    went 7,826,545 → 6,939,382 bytes (−887,163), and its module is
+    1,806,747. The module reads `config::Computer`, the settings its
+    object reads, each built by the function `Config` uses; every call
+    out reads only `config::Release`. Its egress, which runs the
+    router, stays the cell's, and reaches the object only through its
+    calls (computer/calls.rs). Its class keeps its containers: the
+    JavaScript class entry.mjs exports is the one wrangler binds them
+    to.
 
 ### What a person sees
 

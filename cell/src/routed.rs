@@ -298,10 +298,12 @@ pub(crate) fn internal_stream(path: &str, method: Method, headers: &[(&str, &str
 /// it to restart onto a newer caller's, so it stays on the wire until none
 /// can be live (docs/technical-debt-ledger.md).
 fn stamp(req: &Request, env: &Env) -> CellResult<()> {
-    let cfg = Config::from_env(env);
+    // its release alone (`config::Release`), not the cell's whole `Config`:
+    // an object's own module calls out too, and carries no `Config`
+    let ours = crate::config::Release::from_env(env);
     let headers = req.headers();
-    headers.set(release::HEADER, &cfg.deploy_id)?;
-    match cfg.deployed_at {
+    headers.set(release::HEADER, &ours.deploy_id)?;
+    match ours.deployed_at {
         Some(at) => headers.set(release::DEPLOYED, &at.to_string())?,
         None => headers.delete(release::DEPLOYED)?,
     }

@@ -4,6 +4,37 @@
 //! origin, the egress), so it can build into a Wasm module of its own
 //! (FIN-983, decision 72).
 
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::collections::BTreeMap;
+
+use fragment_core::catalog::{self, AccountHost, Kind, Takes};
+use fragment_core::computer::{
+    alive, awake_batch, disk_of_df, disk_of_sizes, sizes_read, unplanned_start, reads_disk_after, restore_found_no_room, does_simplex, image_running, notices, said, valid_version, version_running, Action, Alive, Event, Images, Lifecycle, NotChosen, Phase, Plan as Restore, Rules, VaultAsked, Save, SaveNote, Saves, Saving, Socket, Step, Wake, ALARM_LATE_MS, ALARM_WALL_MS, ALIVE_MS, DISK_ALIVE_MS, DISK_DRAIN_MS, DISK_EXIT_WAIT_MS, DISK_READ, HOLD_DEADLINE_MS, HOLD_WAIT_MS, SAVE_DEADLINE_MS,
+    SAVED_DIRS, SLEEP_DEADLINE_MS, START_DEADLINE_MS, STARTS_OWED_MAX, STORED_LIST_MS, STORED_PASS_MS, TAKE_OVER_RETRY_MS, Stored,
+};
+use fragment_core::computer::fpac;
+use fragment_core::computer::start_line::{self, DiskFacts, Facts, SleepFacts, Starts, Woke};
+use fragment_core::ledger::uses;
+use fragment_core::ledger::{Meter, Month, Spend};
+use fragment_core::own_signin;
+use fragment_core::swap::{self, Placeholder};
+use fragment_core::connection_accounts::{Held, Unchosen};
+use fragment_core::grants::{self, Grants};
+use fragment_core::permit::{self, Lent};
+use fragment_proto::computer::{valid_port_path, AgentAccount, AgentConnections, AgentCredential, ComputerAgent, ComputerNotice, ComputerPhase, ComputerView, NoticeSeen, PortTicket, PortTicketAsk, ProviderState, RestartAsk, RestoreSource, UpdateLater, PORT_PATH_MAX_BYTES};
+use fragment_proto::{ErrorCode, Lend};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use worker::wasm_bindgen::{self, JsCast};
+
+use crate::ReadJson;
+use crate::error::{CellError, CellResult};
+use crate::fragment::{body_json, json_response};
+use crate::routed::{decode, reply};
+use calls::Call;
+use crate::js;
+
 use super::*;
 
 mod levers;
@@ -529,12 +560,13 @@ impl From<CellError> for Unstarted {
     }
 }
 
-// exported by the cell's build alone (lib.rs, "Two Workers, one crate")
-#[cfg_attr(feature = "cell", durable_object)]
+// exported by the Computer's own module's build alone (lib.rs, "One Worker,
+// several Wasm modules")
+#[cfg_attr(feature = "computer", durable_object)]
 pub struct ComputerCell {
     state: State,
     raw: JsValue,
-    cfg: &'static Config,
+    cfg: &'static crate::config::Computer,
     env: Env,
     /// Whether this isolate has taken the computer over: looked for a
     /// container an earlier one left running (lesson 6: `adopt`), and done
@@ -635,7 +667,7 @@ pub struct ComputerCell {
     clock_offset: std::cell::Cell<Option<i64>>,
 }
 
-#[cfg(feature = "cell")]
+#[cfg(feature = "computer")]
 impl DurableObject for ComputerCell {
     fn new(state: State, env: Env) -> Self {
         let raw: JsValue = state._inner().into();
@@ -643,7 +675,7 @@ impl DurableObject for ComputerCell {
         let sql = state.storage().sql();
         let schema = crate::schema::Schema::start(&raw, sql.clone(), &fragment_core::migrate::COMPUTER, &state.id().to_string());
         let wiped = schema.wiped(&sql);
-        let cfg = Config::from_env(&env);
+        let cfg = crate::config::Computer::from_env(&env);
         ComputerCell {
             state,
             raw,

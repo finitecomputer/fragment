@@ -22,6 +22,9 @@ admin = []
 # SearchIndex's own Wasm module in the cell's Worker, into
 # build/search-index, which cell/entry.mjs imports at its first object.
 search_index = []
+# The Computer's own Wasm module in the cell's Worker, into build/computer,
+# which cell/entry.mjs imports at its first object.
+computer = []
 
 [dependencies]
 # 0.8.5, not 0.8.6: 0.8.6 is younger than the two-week dependency cooldown.

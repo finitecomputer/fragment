@@ -49,46 +49,23 @@
 //!   answers as a computer never made: an event already under way (a save,
 //!   a start) fails at its next write.
 
-use std::cell::RefCell;
-use std::rc::Rc;
-use std::collections::BTreeMap;
-
-use fragment_core::catalog::{self, AccountHost, Kind, Takes};
-use fragment_core::computer::{
-    alive, awake_batch, disk_of_df, disk_of_sizes, sizes_read, unplanned_start, reads_disk_after, restore_found_no_room, does_simplex, image_running, notices, said, valid_version, version_running, Action, Alive, Event, Images, Lifecycle, NotChosen, Phase, Plan as Restore, Rules, VaultAsked, Save, SaveNote, Saves, Saving, Socket, Step, Wake, ALARM_LATE_MS, ALARM_WALL_MS, ALIVE_MS, DISK_ALIVE_MS, DISK_DRAIN_MS, DISK_EXIT_WAIT_MS, DISK_READ, HOLD_DEADLINE_MS, HOLD_WAIT_MS, SAVE_DEADLINE_MS,
-    SAVED_DIRS, SLEEP_DEADLINE_MS, START_DEADLINE_MS, STARTS_OWED_MAX, STORED_LIST_MS, STORED_PASS_MS, TAKE_OVER_RETRY_MS, Stored,
-};
-use fragment_core::computer::fpac;
-use fragment_core::computer::start_line::{self, DiskFacts, Facts, SleepFacts, Starts, Woke};
-use fragment_core::ledger::uses::{self, Used};
-use fragment_core::ledger::{Meter, Month, Spend};
-use fragment_core::own_signin;
-use fragment_core::price::Usage;
-use fragment_core::swap::{self, Placeholder, Plan};
-use fragment_core::connection_accounts::{Held, Unchosen};
-use fragment_core::grants::{self, Grants};
-use fragment_core::permit::{self, Lent};
-use fragment_proto::computer::{valid_computer_id, valid_port_path, AgentAccount, AgentConnections, AgentCredential, ComputerAgent, ComputerNotice, ComputerPhase, ComputerView, NoticeSeen, PortTicket, PortTicketAsk, ProviderState, RestartAsk, RestoreSource, UpdateLater, PORT_PATH_MAX_BYTES};
-use fragment_proto::{ErrorCode, IdentityKind, Lend};
-use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
-use worker::wasm_bindgen::{self, prelude::*, JsCast};
+use fragment_proto::computer::{valid_computer_id, valid_port_path};
+use fragment_proto::{ErrorCode, IdentityKind};
+use serde_json::Value;
+use worker::wasm_bindgen::prelude::*;
 use worker::*;
 
-use crate::ReadJson;
 use crate::config::Config;
 
 pub(crate) mod calls;
 mod egress;
+#[cfg(feature = "computer")]
 mod object;
 pub use egress::ComputerEgress;
+#[cfg(feature = "computer")]
 pub use object::ComputerCell;
 use crate::error::{CellError, CellResult};
-use crate::fragment::{body_json, json_response};
-use crate::routed::{decode, reply};
 use calls::Call;
-use crate::js;
-use fragment_core::gather::Gathered;
 
 /// The marker an internal route's caller carries (routed.rs `marker`): the
 /// router never passes it.

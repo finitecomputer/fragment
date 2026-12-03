@@ -238,7 +238,7 @@ pub async fn stripe_webhook_secret(env: &Env) -> CellResult<String> {
 }
 
 /// The fleet's WorkOS environment, when sign-in is configured (`cfg.workos`).
-pub async fn workos<'a>(env: &Env, cfg: &'a Config) -> CellResult<WorkOs<'a>> {
+pub async fn workos<'a>(env: &Env, cfg: &'a impl crate::config::Connecting) -> CellResult<WorkOs<'a>> {
     let api = &cfg.workos()?.api;
     let client_id = required(env, store::WORKOS_CLIENT).await?;
     Ok(WorkOs { client_id, api })
@@ -303,6 +303,7 @@ pub async fn pipes_token(env: &Env, api: &str, provider: &str, user: &str, accou
 /// {value, metadata, …}}`, or `{active: false, error}`. A connection with an
 /// account host asks it, to learn its account's host (`metadata`). As
 /// `pipes_token`, `account` names one of several.
+#[cfg(feature = "computer")]
 pub async fn pipes_credential(env: &Env, api: &str, provider: &str, user: &str, account: Option<&str>) -> CellResult<(u16, Value)> {
     pipes_vend(env, api, provider, user, account, "credentials").await
 }
@@ -520,12 +521,14 @@ pub async fn connection_revoke_answer(env: &Env, provider: &str, revoke: &str, f
 
 /// Whether the deployment binds the operator's key `name`
 /// (`secrets_store::operator_key`), without reading it.
+#[cfg(feature = "computer")]
 pub fn holds_operator_key(env: &Env, name: &str) -> bool {
     bound(env, &store::operator_key(name))
 }
 
 /// The operator's key `name` (`secrets_store::operator_key`), which the
 /// deployment must bind.
+#[cfg(feature = "computer")]
 pub async fn operator_key(env: &Env, name: &str) -> CellResult<String> {
     required(env, &store::operator_key(name)).await
 }
@@ -542,6 +545,7 @@ pub async fn model_key(env: &Env, slot: &str) -> CellResult<String> {
 /// from the host secret: the current one's first, then the previous one's
 /// while a rotation is under way (a guest reads its placeholders again
 /// within seconds). Only the platform holds them.
+#[cfg(feature = "computer")]
 pub async fn tag_keys(env: &Env) -> CellResult<Vec<fragment_core::swap::TagKey>> {
     derived(env, fragment_core::swap::TagKey::derive).await
 }
