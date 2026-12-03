@@ -1442,6 +1442,30 @@ fn move_into_theirs(s: &mut Suite, api: &Api, b: &mut crate::browser::Browser, m
         json!({ "routine": r, "pip": end, "move": state(&wren) }),
     );
     b.close(page)?;
+
+    // /move again, at 1280 and 390 px: Wren's row opens the chat its Yes
+    // named, as it imports (FIN-702)
+    let mut opened = vec![];
+    for (width, height, phone) in [(1280, 800, false), (390, 844, true)] {
+        let p = b.open(&format!("{}/move", api.base))?;
+        b.viewport(&p, width, height, phone)?;
+        b.color_scheme(&p, "light")?;
+        let button = format!("[...({row}?.querySelectorAll('button') ?? [])].find((x) => x.textContent === 'Open chat')");
+        let drawn = b.until(&p, &format!("!!{button}"), wait);
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = b.screenshot(&p, &shots.join(format!("into-open-chat-{width}-light.png")));
+        b.eval(&p, &format!("({button}.click(), true)"))?;
+        let there = b.until(&p, &shown_chat, wait);
+        std::thread::sleep(Duration::from_millis(300));
+        let _ = b.screenshot(&p, &shots.join(format!("into-opened-{width}-light.png")));
+        opened.push(json!({ "width": width, "drawn": drawn, "there": there }));
+        b.close(p)?;
+    }
+    s.ok(
+        "at 1280 and 390 px, Wren's row on /move has Open chat, which opens the chat its import runs in, as its Yes named it",
+        opened.iter().all(|o| o["drawn"] == true && o["there"] == true),
+        json!(opened),
+    );
     Ok(())
 }
 
