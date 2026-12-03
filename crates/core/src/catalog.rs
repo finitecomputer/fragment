@@ -378,6 +378,15 @@ pub struct ConnectionOAuth {
     /// deletes the account at Pipes and the grant stays at the provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoke: Option<String>,
+    /// The provider's page where an admin installs the client's app in
+    /// their account, for a provider that authorizes no one in an account
+    /// its app is not installed in and whose authorization cannot install
+    /// it (monday.com, for an app not in its marketplace: its
+    /// `response_type=install` link). It returns nowhere, so settings
+    /// offers it as a step of its own beside Connect
+    /// (`connection_signin::install_url`, which adds `client_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub install: Option<String>,
 }
 
 /// A connection whose accounts each live at a host of their own under its

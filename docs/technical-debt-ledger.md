@@ -25,6 +25,19 @@ unfinished design, not debt.
   repos no live fragment names (FIN-540), and `repo_goes` takes every
   deleted life's repo.
 
+## An agent's ask of its person is polled
+
+- **Shortcut:** `fragment vault ask` reads its ask every 2 s until it ends
+  (`GET /api/vault/asks/{id}`, cli/src/main.rs `vault_ask`), at most ten
+  minutes and a minute past: about 330 reads, each the registry's and the
+  person's Vault's.
+- **Why:** the first cut of an agent's ask (FIN-466) keeps to the routes
+  the Vault has; a socket the CLI follows is a route and a watch of its own.
+- **Risk:** a person slow to answer costs their agent's ask its reads; a
+  few at once are a few hundred small calls.
+- **Delete when:** the Vault tells an ask's end on a socket the agent's CLI
+  holds (as the list's watch tells a page), and the CLI waits on it.
+
 ## The app's yes to a fragment names no life
 
 - **Shortcut:** a yes given on the platform's own page ("Continue to X as
@@ -784,17 +797,15 @@ unfinished design, not debt.
   ended. **Delete when:** Paul sets the hold (one constant), or the
   turn's end is its runtime's word rather than its computer's.
 
-## A computer's turns route is answered and ignored
+## An old bridge's turns route answers 404
 
-- **Shortcut:** `/api/computer/turns` and the bridge's `driver::Turns`
-  that calls it stay while computers run images whose bridge tells its
-  turns: what it opens is not taken, and its end of a turn it told
-  before place-opened turns still ends that turn, so a turn running
-  across that deploy stays held (cell/src/runs_on.rs `turns`).
-- **Risk:** a computer can end early only the turns it told before that
-  release, as it could then; a call a turn, and code nothing else reads.
-  **Delete when:** every computer runs an image whose bridge no longer
-  calls it (FIN-615 PR 8, with bare `for=`).
+- **Shortcut:** the egress answers `/api/computer/turns` 404 (cell/src/computer.rs
+  `egress_api`), so a bridge from before FIN-615 PR 8, which tells its turns
+  there, takes it as nothing to tell (its `unknown_ok`). Sent on through
+  `asked`, someone else's ask could refuse it (403), which that bridge
+  takes as its claim unanswered, and its turn would never run.
+- **Risk:** none but one arm of code that nothing new calls.
+- **Delete when:** every computer runs an image from FIN-615 PR 8 on.
 
 ## A card's answer resumes nothing
 
@@ -1416,7 +1427,8 @@ unfinished design, not debt.
   lands first and the configs follow.
 - **Risk:** a model named in tooling, not config, until the configs
   name it; a box's models file without the slot is given a model its node
-  cannot run.
+  cannot run; and a deployment with a private route refuses every memo on
+  it, as it is not private, until its config names a private slot.
 - **Delete when:** fragment-deploy's `preview.jsonc` and
   `production.jsonc` name `models.transcription`, and production runs a
   release that reads it (no rollback past it). Then `models_cell` adds
