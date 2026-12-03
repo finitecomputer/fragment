@@ -68,9 +68,11 @@ A team's brain has one home: two would split what the team writes.
   you have checked it ("Once you are in the real one").
 - **Made by an earlier import** (`SKILL.md`, "You may be someone
   already"): don't make it again, and never copy into it by hand: what
-  it holds now may be newer than the old copy. Keep a reference copy, and
-  bring it up to date from that copy ("Once you are in the real one"),
-  which takes only what the old brain changed since.
+  it holds now may be newer than the old copy. Take a fresh reference
+  copy and version record from this source ("A brain you don't make",
+  replacing any older copy), and bring the brain up to date from it
+  ("Once you are in the real one"), which takes only what the old brain
+  changed since.
 - **No one can say** (`unknown`, or no `owner`): keep a reference copy
   too, and ask your owner in the report whether it is theirs or a
   team's. Say if it was a team's (`kind`): a team's brain holds what
@@ -182,15 +184,21 @@ teammates once those teammates have moved.
 
 **A brain you don't make.** Keep its files as a reference copy, in a
 folder of its own that outlasts the import, leaving out what the old
-brain made for itself:
+brain made for itself. On a retry, always run this again for every brain
+you don't make, even when `$HOME/old-finite-brains/<id>` is already
+there from an earlier attempt: it stages the new copy first and replaces
+the earlier copy and its `<id>.json` once the extract succeeds, so the
+copy holds this stage's pages and version record before you send `done`:
 
 ```sh
-C="$HOME/old-finite-brains/<id>" H="$HOME/home-import/home/workspace/finitebrain/<id>" && \
+C="$HOME/old-finite-brains/<id>" H="$HOME/home-import/home/workspace/finitebrain/<id>" N="$HOME/home-import/work/brains/<id>.copy" && \
+rm -rf -- "$H" "$H.json" "$N" "$N.json" && \
 fragment home extract <source> workspace/finitebrain/<id> --to "$HOME/home-import/home" --layout <L> && \
-mkdir -p "$C" && \
-tar -C "$H" --exclude=AGENTS.md --exclude=_index.md --exclude=.keep --exclude=_wiki --exclude='*/.*' -cf - . | tar -C "$C" -xf - && \
-{ fragment home extract <source> workspace/finitebrain/<id>.json --to "$HOME/home-import/home" --layout <L> && cp "$H.json" "$C.json" || true; } && \
-{ python3 -I "<profiles>/finite-computer.brains.py" copied --restricted-file "$HOME/home-import/survey.json" <id> "$C.json" "$H"; rc=$?; [ "$rc" -eq 0 ] || { [ "$rc" -eq 1 ] && echo "no versions: this copy is compared by hand"; }; } && \
+mkdir -p "$N" "$HOME/old-finite-brains" && \
+tar -C "$H" --exclude=AGENTS.md --exclude=_index.md --exclude=.keep --exclude=_wiki --exclude='*/.*' -cf - . | tar -C "$N" -xf - && \
+if E="$(fragment home extract <source> workspace/finitebrain/<id>.json --to "$HOME/home-import/home" --layout <L> 2>&1)"; then cp "$H.json" "$N.json"; else case "$E" in *"is no file or folder of this home"*) ;; *) printf '%s\n' "$E" >&2; false ;; esac; fi && \
+{ python3 -I "<profiles>/finite-computer.brains.py" copied --restricted-file "$HOME/home-import/survey.json" <id> "$N.json" "$H"; rc=$?; [ "$rc" -eq 0 ] || { [ "$rc" -eq 1 ] && echo "no versions: this copy is compared by hand"; }; } && \
+rm -rf -- "$C" "$C.json" && mv -- "$N" "$C" && { [ ! -e "$N.json" ] || mv -- "$N.json" "$C.json"; } && \
 ls "$C" && find "$C" -type f | wc -l
 ```
 
