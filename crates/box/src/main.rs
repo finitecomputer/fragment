@@ -19,7 +19,8 @@
 //!                    makes the previous release current again, unless the
 //!                    two differ in schema; then restart the box
 //!   fragment-box version
-//!                    this release's version, commit, schema and celld
+//!                    this release's version, commit, schema, celld and
+//!                    agents' image
 
 use fragment_box::{config, release, stack};
 
@@ -77,7 +78,15 @@ fn cli(args: &[String]) -> Result<()> {
         }
         "version" if rest.is_empty() => {
             let r = release::Release::this()?;
-            println!("fragment-box {} ({}, {}, schema {}, {})", r.manifest.version, r.manifest.commit, r.manifest.arch, r.manifest.schema, r.manifest.celld);
+            println!(
+                "fragment-box {} ({}, {}, schema {}, {}; agents' image {})",
+                r.manifest.version,
+                r.manifest.commit,
+                r.manifest.arch,
+                r.manifest.schema,
+                r.manifest.celld,
+                r.manifest.computer_image.as_deref().unwrap_or("none named")
+            );
             Ok(())
         }
         _ => bail!("{USAGE}"),

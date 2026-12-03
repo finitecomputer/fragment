@@ -387,7 +387,10 @@ engine changed with it.
    the new release changes how data is stored, you can't: the backup is
    the way back.
 3. `sudo systemctl restart fragment-box`. Watch the log, sign in once,
-   and check that the SELF-FENCE count stays at 0.
+   and check that the SELF-FENCE count stays at 0. When the release names
+   a new agents' system image (`fragment-box version` before and after),
+   the start downloads and prepares it first, as at install: on a Mac,
+   about half an hour.
 4. If the engine changed: stop Fragment (`sudo systemctl stop
    fragment-box`), which stops every computer; upgrade the engine as
    sandcastle's `docs/mac.md` says; then start Fragment again.

@@ -619,10 +619,11 @@ journalctl -fu fragment-box      # follow the first start
 ```
 
 The first start downloads the agents' system image the release names (a
-few GB), once. Nothing is built on the box. Later starts, and the first
-start of a release with the same image, take about a minute. The log says
-`still starting after N min` each minute while it downloads, and `ready`
-when Fragment answers.
+few GB), once, and the engine prepares it: on a Mac, about half an hour.
+Nothing is built from source on the box. Later starts, and the first
+start of a release with the same image, take about a minute. Don't
+restart Fragment while it prepares: the log says `still starting after N
+min` each minute until then, and `ready` when Fragment answers.
 
 **On the Mac,** a LaunchAgent starts the VM when `fragment` logs in, and
 starts it again if it stops. Write
