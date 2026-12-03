@@ -293,6 +293,33 @@ fn store_answers(url: &str) -> Result<()> {
         .with_context(|| format!("codestore.url {url} does not answer: start the code store (install.md Step 6), or name the one that runs"))
 }
 
+/// How long a start waits for the engine's socket to appear. The engine's
+/// unit starts before Fragment's (install.md Step 11, `After=`), but it
+/// makes its socket only once it is ready, and on a fresh box Fragment's
+/// first start can come before that.
+pub const ENGINE_WAIT: Duration = Duration::from_secs(60);
+
+/// Waits up to `bound` for `socket` to appear, saying so when it has to
+/// wait, and whether it appeared. What answers there, or doesn't, is the
+/// engine's health check's to say (`celld_tools`), at once.
+fn wait_for_socket(socket: &Path, bound: Duration) -> bool {
+    if socket.exists() {
+        return true;
+    }
+    println!("fragment-box: waiting up to {} s for the engine's socket {} to appear", bound.as_secs(), socket.display());
+    let t0 = std::time::Instant::now();
+    // bounded: `bound`, a look every 200 ms
+    while t0.elapsed() < bound {
+        std::thread::sleep(Duration::from_millis(200).min(bound));
+        if socket.exists() {
+            println!("fragment-box: the engine's socket appeared after {:.1?}", t0.elapsed());
+            return true;
+        }
+    }
+    println!("fragment-box: the engine's socket did not appear in {} s", bound.as_secs());
+    false
+}
+
 /// The runtime and its engine: the release's celld and esbuild, the
 /// config's sandcastle engine, which must answer now, and the node's
 /// settings (`celld_settings`), which the release's celld must take.
@@ -411,6 +438,7 @@ pub fn takes_egress_services(celld: &Path, settings: &[(String, String)]) -> Res
 pub fn run(config: &Config, release: &Release) -> Result<()> {
     let state = State { root: config.state_dir.clone() };
     state.prepare(release)?;
+    wait_for_socket(&config.engine, ENGINE_WAIT);
     let tools = celld_tools(config, release)?;
     for slot in &config.workers_ai_slots {
         println!("fragment-box: models.{slot} is left on Workers AI, which no box has: each call to it fails");
@@ -631,6 +659,34 @@ pub fn check(config: &Config, release: &Release) -> Result<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+    /// Goal: a start waits, bounded, for an engine's socket that is not
+    /// there yet, and goes on once it appears; one already there is not
+    /// waited for, and one that never appears is waited for no longer than
+    /// the bound.
+    #[test]
+    fn a_start_waits_for_the_engines_socket() {
+        let dir = std::env::temp_dir().join(format!("box-socket-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("engine.sock");
+        let t0 = std::time::Instant::now();
+        assert!(!wait_for_socket(&socket, Duration::from_millis(500)));
+        let waited = t0.elapsed();
+        assert!(waited >= Duration::from_millis(500) && waited < Duration::from_secs(2), "{waited:?}");
+        let made = socket.clone();
+        let maker = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(400));
+            fs::write(&made, b"").unwrap();
+        });
+        let t0 = std::time::Instant::now();
+        assert!(wait_for_socket(&socket, Duration::from_secs(10)));
+        let waited = t0.elapsed();
+        assert!(waited >= Duration::from_millis(400) && waited < Duration::from_secs(2), "{waited:?}");
+        maker.join().unwrap();
+        let t0 = std::time::Instant::now();
+        assert!(wait_for_socket(&socket, Duration::from_secs(10)) && t0.elapsed() < Duration::from_millis(50));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     use super::*;
     use crate::release::{Manifest, MANIFEST};
 
