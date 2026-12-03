@@ -23,6 +23,7 @@ on the Mac is shared into the box.
 |---|---|
 | `chat.example.net` | Your platform's name |
 | `door.example.net` | The door's name |
+| `code.example.net` | Your code store's name: your apps' source (Steps 6 and 8) |
 | `apps.example.net` | Your apps' domain (each app is `<name>.apps.example.net`) |
 | `models.example.net` | Your own model servers' name, if you run any (Step 10) |
 | `TAILNET_IP` | Studio A's tailnet address, 100.x.y.z (Step 1) |
@@ -240,7 +241,7 @@ Set these in `/etc/sandcastle/engine.json`:
   agents can open your platform and apps:
 
   ```json
-  "front_door": { "hosts": ["chat.example.net", "door.example.net", "*.apps.example.net"],
+  "front_door": { "hosts": ["chat.example.net", "door.example.net", "code.example.net", "*.apps.example.net"],
                   "ports": { "443": "127.0.0.1:8443" } }
   ```
 
@@ -262,8 +263,8 @@ sandcastle-engine`. No agent's computer is awake yet, so nothing stops.
 
 - `journalctl -u sandcastle-engine -n 5` says `serving on
   /var/lib/sandcastle/engine.sock`, then `front door:
-  chat.example.net, door.example.net, *.apps.example.net; 443 to
-  127.0.0.1:8443`. An engine built without `front_door` says neither
+  chat.example.net, door.example.net, code.example.net, *.apps.example.net;
+  443 to 127.0.0.1:8443`. An engine built without `front_door` says neither
   this nor `no front door`: build it from the commit Finite gives you;
 - the driver's `boot --n 5` (`docs/mac.md` step 6) reports
   `start_to_ready_ms`, and its `exec` says `"pass": true`.
@@ -389,7 +390,7 @@ refuses to.
 
 ## Step 7. Names, DNS and the certificate
 
-1. **Create the three DNS records** from [prepare.md](prepare.md#domain-dns-and-the-certificate)
+1. **Create the four DNS records** from [prepare.md](prepare.md#domain-dns-and-the-certificate)
    now, before anyone looks the names up. A name looked up before its
    record exists is remembered as missing for up to an hour.
 2. **Install lego,** the certificate tool, in the box: version 5.8.2 or a
@@ -427,7 +428,7 @@ refuses to.
    # lego's settings: each is a `lego run` flag, by its LEGO_ variable
    LEGO_ACCEPT_TOS=true
    LEGO_EMAIL=admin@example.net
-   LEGO_DOMAINS=chat.example.net,door.example.net,*.apps.example.net
+   LEGO_DOMAINS=chat.example.net,door.example.net,code.example.net,*.apps.example.net
    LEGO_FORCE_CERT_DOMAINS=true
    LEGO_DNS=cloudflare
    LEGO_DNS_RESOLVERS=ns1.example-dns.com:53
@@ -563,7 +564,7 @@ refuses to.
 - from your laptop, `dig +short chat.example.net @1.1.1.1` prints
   `TAILNET_IP`;
 - `sudo openssl x509 -in /etc/nginx/fragment/fullchain.pem -noout -enddate
-  -ext subjectAltName` names all three names;
+  -ext subjectAltName` names all four names;
 - `systemctl list-timers fragment-box-cert.timer` shows its next run;
 - `sudo systemctl start fragment-box-cert` again logs lego's "Skip
   renewal": nothing was due.
@@ -609,6 +610,18 @@ server {   # the identity door
     server_name door.example.net;
     location / { proxy_pass http://127.0.0.1:8804; }
 }
+server {   # the code store: your apps' source (Step 6), its API alone
+    listen 8791 ssl;
+    listen 127.0.0.1:443 ssl;
+    listen 127.0.0.1:8443 ssl;
+    http2 on;
+    server_name code.example.net;
+    location /api/ {
+        proxy_pass http://127.0.0.1:8792;
+        client_max_body_size 3g;   # one sync's changes, as macrofiche takes them
+    }
+    location / { return 404; }
+}
 server {   # agents' computers (Step 4's front_door): these names, nothing else
     listen 127.0.0.1:8443 ssl default_server;
     ssl_reject_handshake on;
@@ -617,16 +630,22 @@ server {   # agents' computers (Step 4's front_door): these names, nothing else
 ```
 
 Port 8443 is the agents' computers' way in. It serves the platform, the
-apps and the door, and refuses every other name, so a server you add
+apps, the door and the code store, and refuses every other name, so a server you add
 later (such as Step 10's `models.example.net`) stays out of their reach:
 give it `listen 127.0.0.1:443` alone.
 
-**The box's own calls stay in the box.** Fragment calls the door, and
-agents' computers reach the platform. So in the box, the names resolve to
-the box itself, where nginx also listens on 443:
+**The code store's name** is how people's CLI and agents' computers
+reach your apps' source, as they reach any code store. nginx passes on
+its API alone, not git's own protocol. Every read or write of an app's
+source carries a short-lived token signed by Fragment's code-store key
+(Step 6), for that one app, so a call without one is refused.
+
+**The box's own calls stay in the box.** Fragment calls the door and the
+code store, and agents' computers reach the platform. So in the box, the
+names resolve to the box itself, where nginx also listens on 443:
 
 ```sh
-echo '127.0.0.1 chat.example.net door.example.net' | sudo tee -a /etc/hosts
+echo '127.0.0.1 chat.example.net door.example.net code.example.net' | sudo tee -a /etc/hosts
 sudo nginx -t && sudo systemctl restart nginx
 ```
 
@@ -833,7 +852,7 @@ export CELLD_BIN=$HOME/fragment-box/bin/celld
 export CELLD_CONTAINER_ENGINE=krun:/var/lib/sandcastle/engine.sock
 export FRAGMENT_DEV_MODEL_KEY_FILE=$HOME/fragment-box/secrets/model-key
 # apps' source: the box's macrofiche (Step 6)
-export CODESTORAGE_API_URL=http://127.0.0.1:8792 CODESTORAGE_ORG=fragment-box
+export CODESTORAGE_API_URL=https://code.example.net CODESTORAGE_ORG=fragment-box
 export CODESTORAGE_PRIVATE_KEY_FILE=$HOME/fragment-box/secrets/codestore-key.pem
 # The box's settings from Step 9: the platform's URL, the apps' domain,
 # the door's URL, tsidp's issuer, the door's client id and secret file,
@@ -973,6 +992,15 @@ watching:
    ```sh
    mkdir -p ~/.local/bin && curl -fsSL https://github.com/finitecomputer/fragment/releases/latest/download/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
    ~/.local/bin/fragment login --host https://chat.example.net
+   ```
+
+   Then, in an empty folder, make an app and deploy an edit to it: the
+   CLI reads and writes the app's source at `code.example.net`.
+
+   ```sh
+   ~/.local/bin/fragment init smoke --template todo   # makes ./smoke, deploys it, prints its full name
+   echo '<p>edited</p>' >> smoke/site/index.html
+   ~/.local/bin/fragment deploy <its full name> --dir smoke
    ```
 8. If your people use the Fragment iOS app (Finite tells you how to get
    it), type `https://chat.example.net` as its server, and sign in.
