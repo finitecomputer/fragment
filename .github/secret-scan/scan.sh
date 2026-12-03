@@ -20,7 +20,8 @@
 # and goes on: Codex on #1675), read something, and matched only listed
 # triples. Each unlisted triple is printed as the list's line.
 set -uo pipefail
-th=$1 list=$2
+# the scanner, by its full path: each scan runs it from its own directory
+th=$(realpath "$1") list=$2
 shift 2
 here=$(cd "$(dirname "$0")" && pwd)
 export LC_ALL=C # one order for sort and comm
