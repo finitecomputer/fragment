@@ -87,7 +87,7 @@ pub(crate) async fn sleep_running(env: &Env, by: &str) -> CellResult<Value> {
             }
         }
     }
-    let computers: Vec<Value> = outcomes.into_iter().map(|(_, out)| out).collect();
+    let computers: Vec<Value> = outcomes.values().cloned().collect();
     let counted = |o: &str| computers.iter().filter(|c| c["outcome"] == o).count();
     let detail = format!("{} running: {} saved, {} not saved, {} timed out, {} failed", computers.len(), counted("saved"), counted("not_saved"), counted("timed_out"), counted("failed"));
     ask_registry(env, &admin::Note { by: by.to_string(), action: "sleep-running".into(), target: "computers".into(), detail, request: None }).await?;
