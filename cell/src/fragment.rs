@@ -87,7 +87,7 @@ const ALARM_RETRY_MS: i64 = 30_000;
 const CARD_WAIT_MAX_MS: i64 = 10_000;
 
 // exported by the cell's build alone (lib.rs, "Two Workers, one crate")
-#[cfg_attr(not(feature = "admin"), durable_object)]
+#[cfg_attr(feature = "cell", durable_object)]
 pub struct FragmentCell {
     pub(crate) state: State,
     pub(crate) raw: JsValue,
@@ -162,7 +162,7 @@ pub struct FragmentCell {
     pub(crate) schema: crate::schema::Schema,
 }
 
-#[cfg(not(feature = "admin"))]
+#[cfg(feature = "cell")]
 impl DurableObject for FragmentCell {
     fn new(state: State, env: Env) -> Self {
         let raw: JsValue = state._inner().into();

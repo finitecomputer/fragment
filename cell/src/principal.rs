@@ -127,7 +127,7 @@ const LISTED: &str = "SELECT fragment AS name, role, sharing, face, archived, do
   FROM memberships m WHERE role IS NOT NULL";
 
 // exported by the cell's build alone (lib.rs, "Two Workers, one crate")
-#[cfg_attr(not(feature = "admin"), durable_object)]
+#[cfg_attr(feature = "cell", durable_object)]
 pub struct PrincipalCell {
     pub(crate) state: State,
     /// The state as the runtime handed it (a synchronous transaction's).
@@ -182,7 +182,7 @@ struct Hit {
     snippet: Option<String>,
 }
 
-#[cfg(not(feature = "admin"))]
+#[cfg(feature = "cell")]
 impl DurableObject for PrincipalCell {
     fn new(state: State, env: Env) -> Self {
         let raw: JsValue = state._inner().into();

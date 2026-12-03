@@ -559,10 +559,10 @@ pub(crate) async fn objects(env: &Env, cfg: &Config) -> CellResult<Response> {
 /// exports classes by name and a free function only as a method of the
 /// Worker's entrypoint.
 // exported by the cell's build alone (lib.rs, "Two Workers, one crate")
-#[cfg_attr(not(feature = "admin"), wasm_bindgen(wasm_bindgen = worker::wasm_bindgen))]
+#[cfg_attr(feature = "cell", wasm_bindgen(wasm_bindgen = worker::wasm_bindgen))]
 pub struct InternalRoute;
 
-#[cfg_attr(not(feature = "admin"), wasm_bindgen)]
+#[cfg_attr(feature = "cell", wasm_bindgen)]
 impl InternalRoute {
     pub fn request(env: JsValue, path: &str, body: &str) -> Result<worker::web_sys::Request, JsValue> {
         let env: Env = env.unchecked_into();

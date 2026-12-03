@@ -27,10 +27,10 @@
 //! The suffix's own name, when the platform is elsewhere, sends a browser
 //! to the platform.
 
-// the admin Worker's build reaches a part of the crate by design (and
-// leaves the macros' imports unused), and the cell's build lints the
-// whole ("Two Workers, one crate", below)
-#![cfg_attr(feature = "admin", allow(dead_code, unused_imports))]
+// the admin Worker's build and an object's own module's reach a part of
+// the crate by design (and leave the macros' imports unused), and the
+// cell's build lints the rest ("Two Workers, one crate", below)
+#![cfg_attr(not(feature = "cell"), allow(dead_code, unused_imports))]
 
 // public: only the admin Worker's build calls its router (`fetch` below)
 pub mod admin;
@@ -166,7 +166,20 @@ const LLMS_FULL_TXT: &fragment_templates::File = &fragment_templates::GUIDE_MD;
 // crate compiled twice per build (xtask/src/build.rs). In the admin's
 // build most of the crate is code it never reaches by design: the cell's
 // build lints all of it, the admin's router included (public above).
-#[cfg(not(feature = "admin"))]
+//
+// One Worker, several Wasm modules (FIN-983): an object no other object's
+// isolate needs is a Wasm module of its own in the cell's Worker, the
+// crate built with its feature alone (`search_index`: SearchIndex), which
+// entry.mjs imports at its object's first start. An isolate that hosts
+// none of its objects never instantiates it, and it deploys with the cell
+// in one upload, its class and storage where they were, so a deploy stays
+// atomic and a rollback is any other release. Its object's code compiles
+// into its module alone (`#[cfg(feature = "search_index")]`), its callers'
+// into the cell's. A build is one of these, never two at once.
+#[cfg(any(all(feature = "cell", feature = "admin"), all(feature = "cell", feature = "search_index"), all(feature = "admin", feature = "search_index")))]
+compile_error!("one build at a time: the cell's (the default feature), or `--no-default-features` with `admin` or `search_index` (xtask/src/build.rs)");
+
+#[cfg(feature = "cell")]
 #[event(queue)]
 async fn queue(batch: MessageBatch<Value>, env: Env, _ctx: Context) -> Result<()> {
     // a branch deployment's queue is named for its branch after this
@@ -176,7 +189,7 @@ async fn queue(batch: MessageBatch<Value>, env: Env, _ctx: Context) -> Result<()
     deliveries::consume(batch, env).await
 }
 
-#[cfg(not(feature = "admin"))]
+#[cfg(feature = "cell")]
 #[event(fetch)]
 async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
     let url = fragment_nip98::arrived_url(req.url()?, req.headers().get("x-forwarded-proto")?.as_deref());
