@@ -1459,10 +1459,12 @@ fn bound_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
         lever_with(api, c.id, json!({ "op": "snapshot-bound", "ms": bound.as_millis() as u64 }))?,
         lever_with(api, c.id, json!({ "op": "slow-snapshot", "ms": hold.as_millis() as u64 }))?,
     ];
-    // the event lines of the wake under test: its starts, past `woke`'s
-    // (g + 1), by kind, from one read of the node's log
+    // the event lines of the wake under test: its starts, past the one
+    // `woke` came up as (its tries may have taken more than g + 1), by
+    // kind, from one read of the node's log
+    let woke_as = woke.body["generation"].as_u64().unwrap_or(u64::MAX);
     let starts = || {
-        let lines = node_lines(s, c.id, |l| l["event"]["generation"].as_u64().is_some_and(|n| n > g + 1));
+        let lines = node_lines(s, c.id, |l| l["computer"] == c.id && l["event"]["generation"].as_u64().is_some_and(|n| n > woke_as));
         let kinds = |kind: &str| lines.iter().filter(|l| l["event"]["event"] == kind).count();
         (kinds("start_failed"), kinds("start_blocked"), kinds("ready"))
     };
@@ -1495,7 +1497,7 @@ fn bound_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
     // (`NODE_LOG_LAG_MAX`), in order: counted once the `ready` of the start
     // its view names is there, every line before it with it
     let up_as = after.body["generation"].as_u64().unwrap_or(0);
-    s.eventually(NODE_LOG_LAG_MAX, || !node_line(s, c.id, |l| l["event"]["event"] == "ready" && l["event"]["generation"].as_u64() == Some(up_as)).is_null());
+    let landed = !node_line_landed(s, c.id, |l| l["computer"] == c.id && l["event"]["event"] == "ready" && l["event"]["generation"].as_u64() == Some(up_as)).is_null();
     let (failed, held, ready) = starts();
     s.ok(
         BOUND_CHECKS[7],
@@ -1508,6 +1510,7 @@ fn bound_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
             && notice(&answered.body, "wont_wake").is_null()
             && up
             && took >= hold.as_millis() as i64
+            && landed
             && failed == 0
             && held >= 1
             && ready == 1
