@@ -293,31 +293,37 @@ fn store_answers(url: &str) -> Result<()> {
         .with_context(|| format!("codestore.url {url} does not answer: start the code store (install.md Step 6), or name the one that runs"))
 }
 
-/// How long a start waits for the engine's socket to appear. The engine's
-/// unit starts before Fragment's (install.md Step 11, `After=`), but it
-/// makes its socket only once it is ready, and on a fresh box Fragment's
-/// first start can come before that.
+/// How long a start waits for the engine to answer its health. The
+/// engine's unit starts before Fragment's (install.md Step 11, `After=`),
+/// but it answers only once it is ready: on a fresh box, or after a
+/// reboot, Fragment's first start can come first, finding no socket yet,
+/// one this user may not open yet, or an earlier run's, refusing.
 pub const ENGINE_WAIT: Duration = Duration::from_secs(60);
 
-/// Waits up to `bound` for `socket` to appear, saying so when it has to
-/// wait, and whether it appeared. What answers there, or doesn't, is the
-/// engine's health check's to say (`celld_tools`), at once.
-fn wait_for_socket(socket: &Path, bound: Duration) -> bool {
-    if socket.exists() {
-        return true;
-    }
-    println!("fragment-box: waiting up to {} s for the engine's socket {} to appear", bound.as_secs(), socket.display());
+/// `answers` asked until it answers, for `bound` at most, saying so when
+/// it has to wait (with what it said first) and once it answered. Past the
+/// bound, what it says last.
+fn until_answers(bound: Duration, mut answers: impl FnMut() -> Result<()>) -> Result<()> {
     let t0 = std::time::Instant::now();
-    // bounded: `bound`, a look every 200 ms
-    while t0.elapsed() < bound {
-        std::thread::sleep(Duration::from_millis(200).min(bound));
-        if socket.exists() {
-            println!("fragment-box: the engine's socket appeared after {:.1?}", t0.elapsed());
-            return true;
+    let mut waited = false;
+    // bounded: `bound`, a look every 500 ms
+    loop {
+        match answers() {
+            Ok(()) if waited => {
+                println!("fragment-box: the engine answered after {:.1?}", t0.elapsed());
+                return Ok(());
+            }
+            Ok(()) => return Ok(()),
+            Err(e) if t0.elapsed() >= bound => return Err(e.context(format!("the engine did not answer within {} s", bound.as_secs()))),
+            Err(e) => {
+                if !waited {
+                    println!("fragment-box: waiting up to {} s for the engine to answer: {e:#}", bound.as_secs());
+                    waited = true;
+                }
+                std::thread::sleep(Duration::from_millis(500).min(bound));
+            }
         }
     }
-    println!("fragment-box: the engine's socket did not appear in {} s", bound.as_secs());
-    false
 }
 
 /// The runtime and its engine: the release's celld and esbuild, the
@@ -438,7 +444,8 @@ pub fn takes_egress_services(celld: &Path, settings: &[(String, String)]) -> Res
 pub fn run(config: &Config, release: &Release) -> Result<()> {
     let state = State { root: config.state_dir.clone() };
     state.prepare(release)?;
-    wait_for_socket(&config.engine, ENGINE_WAIT);
+    let engine = devstack::celld::Engine::Krun(config.engine.clone());
+    until_answers(ENGINE_WAIT, || engine.check())?;
     let tools = celld_tools(config, release)?;
     for slot in &config.workers_ai_slots {
         println!("fragment-box: models.{slot} is left on Workers AI, which no box has: each call to it fails");
@@ -659,32 +666,29 @@ pub fn check(config: &Config, release: &Release) -> Result<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
-    /// Goal: a start waits, bounded, for an engine's socket that is not
-    /// there yet, and goes on once it appears; one already there is not
-    /// waited for, and one that never appears is waited for no longer than
-    /// the bound.
+    /// Goal: a start waits, bounded, for an engine that does not answer
+    /// yet, and goes on once it does; one that answers is not waited for,
+    /// and one that never does is waited for no longer than the bound, its
+    /// last words said.
     #[test]
-    fn a_start_waits_for_the_engines_socket() {
-        let dir = std::env::temp_dir().join(format!("box-socket-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let socket = dir.join("engine.sock");
+    fn a_start_waits_for_the_engine_to_answer() {
         let t0 = std::time::Instant::now();
-        assert!(!wait_for_socket(&socket, Duration::from_millis(500)));
+        let e = until_answers(Duration::from_millis(600), || anyhow::bail!("connect engine.sock: No such file or directory")).unwrap_err();
         let waited = t0.elapsed();
-        assert!(waited >= Duration::from_millis(500) && waited < Duration::from_secs(2), "{waited:?}");
-        let made = socket.clone();
-        let maker = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(400));
-            fs::write(&made, b"").unwrap();
-        });
+        assert!(waited >= Duration::from_millis(600) && waited < Duration::from_secs(3), "{waited:?}");
+        assert!(format!("{e:#}").contains("did not answer within") && format!("{e:#}").contains("No such file"), "{e:#}");
+        let mut asked = 0;
         let t0 = std::time::Instant::now();
-        assert!(wait_for_socket(&socket, Duration::from_secs(10)));
-        let waited = t0.elapsed();
-        assert!(waited >= Duration::from_millis(400) && waited < Duration::from_secs(2), "{waited:?}");
-        maker.join().unwrap();
+        until_answers(Duration::from_secs(10), || {
+            asked += 1;
+            anyhow::ensure!(asked >= 3, "connect engine.sock: Permission denied");
+            Ok(())
+        })
+        .unwrap();
+        assert!(asked == 3 && t0.elapsed() < Duration::from_secs(3), "{asked}");
         let t0 = std::time::Instant::now();
-        assert!(wait_for_socket(&socket, Duration::from_secs(10)) && t0.elapsed() < Duration::from_millis(50));
-        fs::remove_dir_all(&dir).unwrap();
+        until_answers(Duration::from_secs(10), || Ok(())).unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(50));
     }
 
     use super::*;
