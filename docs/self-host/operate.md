@@ -14,7 +14,8 @@ Commands marked "in the box" run in the Linux VM: open a shell there with
 |---|---|
 | The VM and Lima | `~/fragment-box/` (`box.yaml`, `lima/`, `lima-home/`) |
 | The VM's log | `~/fragment-box/vm.log` |
-| What starts the VM | `~/Library/LaunchAgents/chat.finite.fragment-box-vm.plist` |
+| What starts the VM | `/Library/LaunchDaemons/chat.finite.fragment-box-vm.plist` |
+| Tailscale | `/usr/local/bin/tailscaled`, started by `/Library/LaunchDaemons/com.tailscale.tailscaled.plist`; its source build in `~/fragment-box/tailscale/` |
 | The firewall rules | `/etc/pf.anchors/fragment-box`, loaded by `/Library/LaunchDaemons/chat.finite.fragment-box-pf.plist` |
 
 **In the box:**
@@ -26,12 +27,15 @@ Commands marked "in the box" run in the Linux VM: open a shell there with
 | OpenBao's state and seal key | `/var/lib/fragment-box/openbao/` |
 | Fragment's settings | `/etc/fragment-box/box.jsonc` |
 | Fragment's releases | `/opt/fragment-box/releases/`; `current` is the one that runs, `previous` the one before |
-| Your secrets for Fragment, the certificate's lego folder | `~/fragment-box/` (`secrets/`, `lego/`) |
-| The certificate | `/etc/nginx/fragment/` |
+| Your secrets for Fragment | `~/fragment-box/secrets/` |
+| The certificate nginx serves | `/etc/nginx/fragment/` |
+| The certificate's settings and DNS token | `/etc/fragment-box/` (`cert.env`, `dns-token`; root only) |
+| lego's account and certificates | `/var/lib/fragment-box/lego/` (root only) |
+| The renewal script | `/usr/local/sbin/fragment-box-cert` |
 | nginx's settings | `/etc/nginx/conf.d/fragment.conf` |
 | tsidp's state | `/var/lib/tsidp/` |
 | The engine's settings | `/etc/sandcastle/engine.json` |
-| The services | `fragment-box`, `sandcastle-engine`, `nginx`, `tsidp` |
+| The services | `fragment-box`, `sandcastle-engine`, `nginx`, `tsidp`, and the timer `fragment-box-cert.timer` |
 
 ## Start, stop and restart
 
@@ -51,34 +55,39 @@ from its last save the next time it's used.
 Mac:
 
 ```sh
-limactl stop box
+sudo launchctl kickstart -k system/chat.finite.fragment-box-vm
 ```
 
-The LaunchAgent starts the VM again within a minute, and the box starts
-its services by itself.
+The VM shuts down cleanly and starts again within seconds, and the box
+starts its services by itself. Don't use `limactl stop box` while the
+LaunchDaemon runs: the LaunchDaemon starts the VM again at once, and
+`limactl stop` waits three minutes for a stop that never comes.
 
 **To stop the VM for longer** (to resize it, or before work on the Mac),
 stop Fragment in the box, then on the Mac:
 
 ```sh
-launchctl bootout gui/$(id -u)/chat.finite.fragment-box-vm
-limactl stop box
+sudo launchctl bootout system/chat.finite.fragment-box-vm
+limactl list
 ```
+
+`limactl list` shows `box` as `Stopped`.
 
 Start it again with:
 
 ```sh
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/chat.finite.fragment-box-vm.plist
+sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-box-vm.plist
 ```
 
 ## After a Mac restarts
 
 | | Comes back by itself? |
 |---|---|
-| Tailscale | Yes |
+| Tailscale | Yes, at boot |
 | The firewall rules (pf) | Yes, about 20 seconds after the Mac starts |
-| The VM | Once `fragment` is logged in: by automatic login, or after FileVault is unlocked (by `sudo fdesetup authrestart` for a planned reboot, or by a person at the Mac) |
+| The VM | Yes, at boot. With FileVault on, once the disk is unlocked: by `sudo fdesetup authrestart` for a planned reboot, otherwise over SSH from your office network on macOS 26 and later ([troubleshoot.md](troubleshoot.md#after-a-reboot-the-site-never-comes-back)), or by a person at the Mac. Nobody needs to log in |
 | The engine, nginx, tsidp and Fragment | Yes, once the VM is up |
+| The certificate's daily check | Yes. One missed while the box was off runs soon after it starts |
 | Agents' computers | Each starts again from its last save when it's next used |
 
 The first agent turn after a restart takes about 2 minutes, while
@@ -101,7 +110,9 @@ journalctl -u fragment-box --since -1d | grep -c SELF-FENCE   # 0
 systemctl show fragment-box -p NRestarts                       # no higher than yesterday
 df -h /                                                        # under 70% used
 free -m                                                        # memory left in the box
-openssl x509 -in /etc/nginx/fragment/fullchain.pem -noout -enddate   # more than 30 days away
+echo | openssl s_client -connect 127.0.0.1:443 -servername chat.example.net 2>/dev/null \
+  | openssl x509 -noout -enddate                                # what nginx serves: more than 14 days away
+systemctl is-failed fragment-box-cert                          # inactive, not failed
 systemctl show -p Result fragment-box-backup fragment-box-backup-tidy  # Result=success twice
 ```
 
@@ -122,18 +133,21 @@ off-site copy in an S3-compatible bucket, and a nightly timer.
 
 - all of Fragment's data: `/var/lib/fragment-box/`. That is every
   person's chats, files, apps and Vault, and their agents' computers'
-  saves; and the host secret, which seals every person's Vault, OpenBao,
-  the operator key and the door's secrets;
-- Fragment's settings: `/etc/fragment-box/box.jsonc`;
-- `~/fragment-box/`: your secrets for Fragment and the certificate's lego
-  folder, but not the release files you copied there (keep those as
-  Finite gave them);
+  saves; the host secret, which seals every person's Vault, OpenBao,
+  the operator key and the door's secrets; and lego's account and
+  certificates (`lego/`);
+- Fragment's settings: `/etc/fragment-box/box.jsonc`, and the
+  certificate's settings and DNS token (`/etc/fragment-box/cert.env`,
+  `dns-token`);
+- `~/fragment-box/`: your secrets for Fragment, but not the release
+  files you copied there (keep those as Finite gave them);
 - `/etc/nginx/fragment/` and `/etc/nginx/conf.d/fragment.conf`;
 - `/etc/sandcastle/engine.json` and `/var/lib/tsidp/`;
 - the box's other settings: `/etc/hosts`, `/etc/tmpfiles.d/thp.conf`
   and `/etc/modules-load.d/vhost_vsock.conf`;
 - the services' files in `/etc/systemd/system/`: Fragment's, tsidp's,
-  the engine's, the certificate's renewal and the backups' own;
+  the engine's, the certificate's renewal and the backups' own, and the
+  renewal's and the backups' scripts in `/usr/local/sbin/`;
 - `/etc/fragment-box/backup/` itself, with `versions`: the Fragment
   release (and the celld it carries) and the sandcastle commit that wrote
   the data.
@@ -145,7 +159,7 @@ you, installed again at restore.
 **The Mac's own files** are outside the box, so its backups can't hold
 them: `~/fragment-box/box.yaml`, `/etc/pf.anchors/fragment-box`, and the
 two launchd files (`/Library/LaunchDaemons/chat.finite.fragment-box-pf.plist`
-and `~/Library/LaunchAgents/chat.finite.fragment-box-vm.plist`). They
+and `/Library/LaunchDaemons/chat.finite.fragment-box-vm.plist`). They
 change only when you change the install. Keep a copy of each with your
 offline copies, and update it after any change.
 
@@ -223,7 +237,8 @@ same box, start at **Then restore**.
   names;
 - Step 6's release install, of the release the backup names (its file
   and checksum), and its two folders;
-- nginx installed (Step 3), and tsidp's binary installed (Step 9).
+- nginx installed (Step 3), lego installed (Step 7, item 2), and tsidp's
+  binary installed (Step 9).
 
 Skip everything else in Steps 6 to 11. The DNS records already exist, and
 the certificate, tsidp's state, Fragment's settings and data and the
@@ -292,8 +307,8 @@ again. Step 3 below shows the release and commit the backup names.
    engine.
 6. **On a new Mac,** put back the Mac's own files from your copy. If the
    Mac's tailnet address differs from the backup's, put the new one in
-   `box.yaml` and the pf rules. Load the pf LaunchDaemon and the VM's
-   LaunchAgent as [Steps 8](install.md#step-8-the-front-door) and
+   the pf rules. Load the pf LaunchDaemon and the VM's
+   LaunchDaemon as [Steps 8](install.md#step-8-the-front-door) and
    [11](install.md#step-11-the-stack-as-a-service) do.
 7. **Start it all again,** in the box:
 
@@ -301,7 +316,7 @@ again. Step 3 below shows the release and commit the backup names.
    systemctl daemon-reload
    systemctl restart nginx
    systemctl enable --now tsidp fragment-box
-   systemctl enable --now fragment-box-backup.timer
+   systemctl enable --now fragment-box-backup.timer fragment-box-cert.timer
    ```
 
 **Check:** `fragment operator people` (as in
@@ -314,16 +329,34 @@ folder.
 
 **To move Fragment to Studio B** (when Studio A fails):
 
-1. Make sure Studio A's VM is stopped, so two copies never run at once:
-   both would be the same `idp` device on the tailnet, and both would
-   back up as the same box.
+1. Stop Studio A's VM so it can't start again, even after a reboot. Two
+   copies must never run at once: both would be the same `idp` device on
+   the tailnet, and both would back up as the same box. On Studio A, if
+   you can still reach it:
+
+   ```sh
+   sudo launchctl disable system/chat.finite.fragment-box-vm
+   sudo launchctl bootout system/chat.finite.fragment-box-vm
+   ```
+
+   If you can't reach it, keep it off the network until you can.
 2. Build the restore target on Studio B and restore onto it as above,
-   with Studio B's tailnet address in its `box.yaml` and pf rules.
+   with Studio B's tailnet address in its pf rules.
 3. In your tailnet policy, swap the addresses of `studio-a` and
    `studio-b` under `hosts`
    ([prepare.md](prepare.md#tailscale)).
 4. Point the three DNS records at Studio B's tailnet address.
 5. Sign in, and check that a person's agents, chats and files are there.
+
+To serve from Studio A again later, do the same the other way round:
+stop and disable Studio B's VM, restore its latest backup onto Studio A,
+and swap the addresses back. Studio A's VM stays disabled until you turn
+it on again:
+
+```sh
+sudo launchctl enable system/chat.finite.fragment-box-vm
+sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-box-vm.plist
+```
 
 ### Test a restore
 
@@ -360,11 +393,49 @@ scratch VM on Studio B, while Studio A keeps serving:
 
 ## The certificate
 
-The renewal timer from [Step 7](install.md#step-7-names-dns-and-the-certificate)
-renews the certificate 30 days before it expires, and reloads nginx.
-The daily health check shows its expiry date. If the date is less than
-30 days away, the timer has failed: check `systemctl list-timers` and the
-timer's log, then run its `lego run` command by hand.
+[Step 7](install.md#step-7-names-dns-and-the-certificate) set up its
+renewal:
+
+- `fragment-box-cert.timer` runs `fragment-box-cert.service` every day
+  between 14:00 and 15:00, and soon after the box starts if it was off
+  then;
+- the service runs `/usr/local/sbin/fragment-box-cert`, with lego's
+  settings from `/etc/fragment-box/cert.env`. lego renews only when the
+  certificate is due, with about a third of its life left. A renewed
+  certificate is checked and installed in `/etc/nginx/fragment/`. Then
+  the service asks nginx which certificate it serves. If that isn't the
+  new one, it reloads nginx and waits until it is, so a reload that
+  failed is done again on the next run;
+- the service fails if lego fails, if nginx's configuration doesn't
+  load, or if the certificate nginx serves expires within a day.
+
+In the box:
+
+```sh
+systemctl list-timers fragment-box-cert.timer   # its next run
+journalctl -u fragment-box-cert -n 30           # its last run: "nginx serves: serial=..."
+sudo systemctl start fragment-box-cert          # run it now
+```
+
+**To add a name,** add it to `LEGO_DOMAINS` in `/etc/fragment-box/cert.env`
+and run the service now: lego gets a new certificate with every name.
+
+**To renew now, before it's due** (if the certificate's key may have
+leaked), run the script once with lego told to renew. It gets a new key
+and certificate, and gives them to nginx:
+
+```sh
+sudo systemd-run --wait --pipe -p EnvironmentFile=/etc/fragment-box/cert.env \
+  -E LEGO_RENEW_FORCE=true -E LEGO_NO_RANDOM_SLEEP=true /usr/local/sbin/fragment-box-cert
+```
+
+Let's Encrypt issues at most 5 certificates for the same names each
+week, so keep this for when it's needed.
+
+**If the daily health check shows the service failed,** or the expiry
+date is less than 14 days away, read its log: lego says what went wrong
+(often the DNS token, expired or without access to the zone). Fix it, and
+run the service now.
 
 ## Upgrades
 
@@ -441,7 +512,11 @@ Once a month, in a quiet hour, after a backup:
 
 - **macOS** on each Mac, by hand (General > Software Update), then a
   planned reboot ([After a Mac restarts](#after-a-mac-restarts)).
-- **Tailscale** on each Mac, from its menu.
+- **Tailscale** on each Mac, when Finite names a newer version: Step 1's
+  commands with that version as `T`, then `sudo tailscale up` again if
+  it asks. `install-system-daemon` replaces the running `tailscaled`,
+  which drops the tailnet for a moment, so do it at the Mac or over SSH
+  to its address on your office network.
 - **The box's Debian packages:** in the box, `sudo apt-get update &&
   sudo apt-get upgrade`, then restart the VM
   ([Start, stop and restart](#start-stop-and-restart)).

@@ -64,7 +64,7 @@ Tell your people before they start. On a box of your own:
 ```
 Mac Studio A: serves Fragment                Mac Studio B: the spare
 macOS                                        macOS
-├─ Tailscale (the Mac app)                   ├─ Tailscale
+├─ Tailscale (tailscaled, at boot)           ├─ Tailscale
 ├─ pf: tailnet :443 → :8791, nothing else    ├─ model servers, if you run your own
 └─ a Linux VM, "box" (Lima, Debian 13)       ├─ the backups' first copy
    ├─ nginx: TLS for your names              └─ a stopped copy of A's install

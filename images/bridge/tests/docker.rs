@@ -445,6 +445,9 @@ async fn the_hermes_image() {
             .collect();
         assert!(prompts.iter().any(|p| p.contains("# Finishing the job") && p.contains("# Parallel tool calls")), "a turn's prompt names its model by its id, with every model's guidance: {prompts:?}");
         assert!(prompts.iter().all(|p| !p.contains("# Tool-use enforcement") && !p.contains("# Execution discipline")), "none of its family's: {prompts:?}");
+        // Every turn carries the relay's secrets rule (FIN-988), before any
+        // skill is loaded: never paste in chat, use `fragment vault ask`.
+        assert!(prompts.iter().any(|p| p.contains("Never ask your owner to paste a secret") && p.contains("fragment vault ask <name>")), "a turn's system prompt carries the Vault ask rule before any skill is loaded: {prompts:?}");
         assert!(c.logs().lines().any(|l| l.contains("\"boot.model_ids\"") && l.contains(CHEAP_ID)), "the boot says the ids its view named");
         // A fresh profile's first message carries no first-contact note of
         // Hermes' (v0.21.5 appended "This is the user's very first message
@@ -3227,6 +3230,27 @@ async fn an_agent_runs_hermes_by_name() {
     eprintln!("by name: hermes cron said {cron:?}");
     assert_eq!(said(&cron, "cron-exit"), "2", "the image's hermes refuses `hermes cron`: {cron:?}");
     assert!(cron.contains("fragment schedule add --routine"), "and says to add a schedule instead: {cron:?}");
+}
+
+/// Goal (FIN-980): tunnels are not allowed on a computer, and the image
+/// ships none. Run by name in an agent's terminal, as an agent following a
+/// skill would, `cloudflared tunnel --url …` and `ngrok http …` start
+/// nothing: each is the image's stand-in (images/hermes/no-tunnel), which
+/// exits 1 saying tunnels and port forwarding are not allowed, why, and to
+/// publish with `fragment deploy` instead.
+#[tokio::test]
+#[ignore = "needs Docker: cargo test -p fragment-bridge --test docker -- --ignored"]
+async fn a_tunnel_by_name_says_to_deploy_instead() {
+    let (fake, _model, chat, c) = hermes_running().await;
+    for (name, run) in [("cloudflared", "cloudflared tunnel --url http://localhost:8080"), ("ngrok", "ngrok http 8080")] {
+        let out = tool_said(&fake, &chat, &c, &format!("run: echo found=$(command -v {name}); {run} 2>&1; echo tunnel-exit=$?")).await;
+        eprintln!("tunnels: {run} said {out:?}");
+        assert_eq!(said(&out, "found"), format!("/usr/local/bin/{name}"), "the image's stand-in, by name: {out:?}");
+        assert_eq!(said(&out, "tunnel-exit"), "1", "{run} starts nothing: {out:?}");
+        for says in [&format!("{name} is not available on this computer"), "tunnels and port forwarding are not allowed here", "your owner's accounts and credit", "fragment deploy"] {
+            assert!(out.contains(says), "{run} says {says:?}: {out:?}");
+        }
+    }
 }
 
 /// Goal (Paul on p5, 2026-10-09: "'other' type your answer for questions

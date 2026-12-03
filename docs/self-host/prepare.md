@@ -26,20 +26,24 @@ another machine or a disk you choose.
 
 ### FileVault and reboots
 
-The box starts when the `fragment` macOS user logs in. Choose one:
+Tailscale and the box start at boot, before anyone logs in, so no one
+needs to stay logged in to the Mac. Choose one:
 
 | | After a reboot | Data at rest |
 |---|---|---|
-| FileVault off, with automatic login of `fragment` | Comes back by itself | Not encrypted |
-| FileVault on | A planned reboot with `sudo fdesetup authrestart` comes back by itself. After an unplanned one (a power cut, a crash), the Mac waits at its unlock screen until a person at the Mac unlocks it | Encrypted |
+| FileVault off | Comes back by itself | Not encrypted |
+| FileVault on | A planned reboot with `sudo fdesetup authrestart` comes back by itself. After an unplanned one (a power cut, a crash), the Mac waits at its unlock screen until someone unlocks it: over SSH from your office network on macOS 26 and later, or at the Mac | Encrypted |
 
 With FileVault on, `fragment` must be one of the users who can unlock
-the disk, and you run `fdesetup authrestart` as `fragment`. Screen
-Sharing can't reach the unlock screen: after an unplanned reboot, someone
-must be at the Mac. Whether a Mac logs `fragment` in by itself after
-`authrestart` depends on the Mac, so have someone at it for the first
-planned reboot ([Step 14](install.md#step-14-a-reboot-on-purpose)), and
-rely on it only once that has worked.
+the disk, and you run `fdesetup authrestart` as `fragment`. After an
+unplanned reboot, Screen Sharing can't reach the unlock screen, and
+Tailscale isn't running yet. On macOS 26 and later, SSH from your office
+network can unlock it
+([troubleshoot.md](troubleshoot.md#after-a-reboot-the-site-never-comes-back)),
+so keep a note of each Mac's office-network address. On older macOS,
+someone must be at the Mac. Have someone at the Mac for the first planned
+reboot too ([Step 14](install.md#step-14-a-reboot-on-purpose)), in case it
+stops at the unlock screen.
 
 **Recommended:** FileVault on, a UPS on each Mac, and `sudo fdesetup
 authrestart` for every planned reboot.
@@ -112,7 +116,10 @@ run.
   it. You can make it bigger later
   ([troubleshoot.md](troubleshoot.md#the-boxs-disk-is-more-than-70-full)),
   but never smaller.
-- **Wired Ethernet** for both Macs.
+- **Wired Ethernet** for both Macs, each with a fixed address on your
+  office network (a DHCP reservation), so you can reach it there when the
+  tailnet can't. A Mac at its FileVault unlock screen can't sign in to a
+  network port that needs 802.1X: give the Macs ports that don't.
 - **A UPS** for each Mac. A power cut is a reboot.
 
 ## Each Mac's settings
@@ -136,6 +143,9 @@ advance, since some need a person at the Mac.
 - **People's devices are not tagged.** tsidp refuses sign-in from tagged
   devices. Leave Studio A untagged too: the box's calls to tsidp come
   from it.
+- **Tailscale's open-source `tailscaled` on both Macs,** not Tailscale's
+  Mac apps. It starts at boot, before anyone logs in; the apps connect
+  only once someone logs in ([Step 1](install.md#step-1-tailscale-each-mac)).
 - **MagicDNS on, and HTTPS certificates on** (admin console, DNS). Note
   that HTTPS certificates are public record, so your tailnet's name is
   too.
@@ -239,7 +249,7 @@ them.
 
 | Secret | Who makes it | Where it lives in the box | Offline copy |
 |---|---|---|---|
-| The DNS API token | You | `~/fragment-box/secrets/dns-token` | |
+| The DNS API token | You | `/etc/fragment-box/dns-token`, root only | |
 | The model key | You, or Finite for Finite Private | `~/fragment-box/secrets/model-key` | |
 | The host secret | Fragment, at its first start | `/var/lib/fragment-box/secrets/host-secret` | **Yes.** It seals every person's Vault, the secrets they keep in Fragment for their agents. Lose it and those secrets are lost |
 | OpenBao's state and seal key | Fragment | `/var/lib/fragment-box/openbao/` | **Yes** |

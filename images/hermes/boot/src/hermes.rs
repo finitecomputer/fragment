@@ -404,13 +404,23 @@ pub const DELEGATING: &str = "Hand big builds (a new app, a large change, or wid
 /// fills (`disk_filling`; the bridge's disk note at its next turn).
 pub const DISK: &str = "Your computer's disk holds 20 GB, and your files count at their full size there: check with du -sh /data and du -sh --apparent-size /data, the larger, as df -h / shows more room than a restart has. Check before a big download, dataset or build. When told it is almost full, a write fails for lack of space, or your owner says so, load the disk-space-finite skill: it says how much fits and moves big files to storage, safely.";
 
+/// What every agent is told of secrets, after `DISK` on every turn
+/// (Austin, 2026-12-02: asked to connect GitHub on preview, his agent loaded
+/// the bundled `github` skill rather than `fragment`, asked him to paste a
+/// token in chat, and after pushback called Hermes' desktop `browser_vault`
+/// tool and told him to open a Settings page Fragment does not have;
+/// FIN-988). The `fragment` skill's first page (`computer.md`,
+/// "Connections") says the same beside the rest of the environment.
+pub const SECRETS: &str = "Never ask your owner to paste a secret, token or API key in chat, attach it as a file, or save it in a desktop app. When work needs a secret they have, run fragment vault ask <name> --why \"<one line>\" --to <host> (timeout >10m): they get a masked card (or Allow if saved) and you get a placeholder, never the value. Over Telegram or SimpleX, add --no-wait, send the /vault/ask/<id> link, then run fragment vault wait <id>.";
+
 /// The relay's hint, appended to every agent's system prompt on every turn
 /// in our chats (Hermes' `platform_hints.relay.append`): how it asks
 /// (`ASKING`), then the files it is sent (`FILES`) and its voice memos
 /// (`VOICE`), then how it sends one (`SENDING`), SimpleX's rule
-/// (`SIMPLEX`), delegation (`DELEGATING`), and its disk (`DISK`).
+/// (`SIMPLEX`), delegation (`DELEGATING`), its disk (`DISK`), and how it
+/// asks for a secret (`SECRETS`).
 pub fn relay_hint() -> String {
-    format!("{ASKING}\n\n{FILES}\n\n{VOICE}\n\n{SENDING}\n\n{SIMPLEX}\n\n{DELEGATING}\n\n{DISK}")
+    format!("{ASKING}\n\n{FILES}\n\n{VOICE}\n\n{SENDING}\n\n{SIMPLEX}\n\n{DELEGATING}\n\n{DISK}\n\n{SECRETS}")
 }
 
 /// How long Hermes' janitor leaves a browser browser_exec started and no
@@ -1816,7 +1826,7 @@ mod tests {
     #[test]
     fn every_agent_is_told_its_chat_files_are_on_its_computer() {
         let m = managed_config(&[], CARD_TIMEOUT_S);
-        assert_eq!(relay_hint(), format!("{ASKING}\n\n{FILES}\n\n{VOICE}\n\n{SENDING}\n\n{SIMPLEX}\n\n{DELEGATING}\n\n{DISK}"));
+        assert_eq!(relay_hint(), format!("{ASKING}\n\n{FILES}\n\n{VOICE}\n\n{SENDING}\n\n{SIMPLEX}\n\n{DELEGATING}\n\n{DISK}\n\n{SECRETS}"));
         // its disk, read by itself, and the skill that makes room on it
         assert!(DISK.contains("du -sh /data") && DISK.contains("du -sh --apparent-size /data") && DISK.contains("disk-space-finite") && !DISK.contains(['`', '\n', '$']) && DISK.len() < 450, "{DISK}");
         assert!(m.contains(&format!("    append: {}\n", q(&relay_hint()))), "its files beside how to ask, in the relay's hint: {m}");
@@ -1890,6 +1900,41 @@ mod tests {
             assert!(SIMPLEX.contains(said), "{said}: {SIMPLEX}");
         }
         assert!(!SIMPLEX.contains(['`', '\n', '$', '"', '|']) && SIMPLEX.len() < 160, "one short plain line: {SIMPLEX}");
+    }
+
+    /// Goal (Austin, 2026-12-02, FIN-988: asked to connect GitHub on preview,
+    /// his agent loaded the bundled `github` skill rather than `fragment` and
+    /// asked him to paste a token in chat, then pointed him to Hermes
+    /// Desktop's settings): every agent is told, on every turn in our chats,
+    /// never to ask for a secret in chat, as a file, or in a desktop app, and
+    /// to run `fragment vault ask` instead; and the `fragment` skill's first
+    /// page says the same. Method: the overlay's relay hint after `DISK`, its
+    /// words, and the page's Connections section.
+    #[test]
+    fn every_agent_is_told_to_ask_for_secrets_through_the_vault() {
+        let m = managed_config(&[], CARD_TIMEOUT_S);
+        assert!(relay_hint().ends_with(&format!("{DISK}\n\n{SECRETS}")), "after disk: {}", relay_hint());
+        assert!(m.contains(&format!("    append: {}\n", q(&relay_hint()))), "in the relay's hint: {m}");
+        for said in [
+            "Never ask your owner to paste a secret, token or API key in chat",
+            "attach it as a file",
+            "save it in a desktop app",
+            "fragment vault ask <name> --why \"<one line>\" --to <host>",
+            "masked card",
+            "placeholder, never the value",
+            "--no-wait",
+            "/vault/ask/<id>",
+            "fragment vault wait <id>",
+        ] {
+            assert!(SECRETS.contains(said), "{said}: {SECRETS}");
+        }
+        assert!(!SECRETS.contains(['`', '\n', '$']) && SECRETS.len() < 450, "one plain paragraph, nothing Hermes would expand: {SECRETS}");
+        let page = include_str!("computer.md");
+        let section = page.split("\n## ").find(|s| s.starts_with("Connections\n")).expect("computer.md has Connections");
+        let section = section.split_whitespace().collect::<Vec<_>>().join(" ");
+        for said in ["fragment vault ask <name> --why", "--to <host>", "--no-wait", "/vault/ask/<id>", "fragment vault wait <id>"] {
+            assert!(section.contains(said), "computer.md, \"Connections\", says {said}: {section}");
+        }
     }
 
     /// Goal (Paul, 2026-10-26: "it has to be clear obvious and reliable where

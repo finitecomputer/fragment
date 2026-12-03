@@ -1,0 +1,36 @@
+/* A fragment's add-to-phone page (./__add.css, with ./__add.js): Finite's
+   look, light or dark as the phone asks. */
+:root { --bg:#212121; --card:#2b2b2a; --text:#ececec; --said:#a6a19d; --line:rgba(255,255,255,.14); --accent:#8ab4ff; color-scheme: dark; }
+@media (prefers-color-scheme: light) {
+  :root { --bg:#f7f6f3; --card:#fffdfa; --text:#171717; --said:#66615b; --line:rgba(20,20,20,.14); --accent:#315fbd; color-scheme: light; }
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; min-height: 100%; background: var(--bg); color: var(--text); }
+body { font: 17px/1.45 "Funnel Sans", ui-sans-serif, system-ui, -apple-system, sans-serif; -webkit-font-smoothing: antialiased; }
+main { display: flex; flex-direction: column; align-items: center; max-width: 420px; margin: 0 auto; padding: max(28px, env(safe-area-inset-top)) 24px 96px; text-align: center; }
+h1 { margin: 22px 0 6px; font-size: 25px; line-height: 1.2; font-weight: 600; text-wrap: balance; overflow-wrap: anywhere; }
+p { margin: 0; }
+.said { color: var(--said); text-wrap: balance; }
+.note { margin-top: 18px; font-size: 14px; color: var(--said); }
+.home { display: grid; grid-template-columns: repeat(4, 52px); gap: 14px 16px; padding: 20px 20px 14px; border-radius: 24px; background: linear-gradient(160deg, #b8c7dd, #d9c7bd); }
+.home .blank { width: 52px; height: 52px; border-radius: 13px; background: rgba(255,255,255,.38); }
+.home .app { position: relative; width: 52px; height: 64px; }
+.home .app img { display: block; width: 52px; height: 52px; border-radius: 13px; box-shadow: 0 0 0 3px #fff, 0 6px 18px rgba(0,0,0,.25); }
+.home .app small { position: absolute; left: -18px; right: -18px; top: 57px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; line-height: 14px; font-weight: 500; color: #1c1c1c; }
+ol { align-self: stretch; display: grid; gap: 10px; margin: 20px 0 0; padding: 0; list-style: none; counter-reset: step; text-align: left; }
+li { counter-increment: step; display: flex; align-items: center; gap: 14px; padding: 13px 16px; border: 1px solid var(--line); border-radius: 14px; background: var(--card); }
+li::before { content: counter(step); display: grid; place-items: center; flex: none; width: 26px; height: 26px; border-radius: 50%; background: var(--text); color: var(--bg); font-size: 14px; font-weight: 600; }
+li strong { font-weight: 600; }
+li small { display: block; font-size: 14px; color: var(--said); }
+svg { width: 20px; height: 20px; vertical-align: -4px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round; }
+svg.i-more, svg.i-kebab { stroke-width: 4; }
+.primary { align-self: stretch; margin-top: 24px; padding: 15px 20px; border: 0; border-radius: 999px; background: var(--text); color: var(--bg); font: inherit; font-weight: 600; cursor: pointer; }
+.primary:disabled { opacity: .55; }
+.quiet { display: inline-block; margin-top: 14px; padding: 10px; border: 0; background: none; color: var(--said); font: inherit; font-size: 15px; text-decoration: underline; cursor: pointer; }
+.arrow { position: fixed; color: var(--accent); animation: nudge 1.2s ease-in-out infinite alternate; pointer-events: none; }
+.arrow svg { width: 34px; height: 34px; }
+/* over Share, third from the right in the sheet Finite opens (iOS 26.5) */
+.arrow.foot { right: 140px; bottom: max(8px, env(safe-area-inset-bottom)); }
+.arrow.head { right: 10px; top: 8px; }
+@keyframes nudge { from { transform: translateY(-4px); } to { transform: translateY(5px); } }
+@media (prefers-reduced-motion: reduce) { .arrow { animation: none; } }
