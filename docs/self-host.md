@@ -196,13 +196,17 @@ during a start.
   - an export across a crash of the node: celld resumes an R2 multipart
     upload only in the process that began it;
   - Telegram (below).
-- **Not yet:** the platform's own hosts from a computer (found 40: an
-  agent opening its app at the box's address, which its VM does not
-  reach): celld would intercept the names a node's config gives and answer
-  them from the Worker. Dev's `.localhost` names are the guest's own
-  loopback (RFC 6761), so that needs a non-loopback dev name too. A real
-  agent (`--real-agent`, our Hermes image) on the krun engine is not run
-  here.
+- **The platform's own hosts from a computer** (found 40: an agent
+  opening its app at the box's address, which the engine refuses as it
+  refuses every private address and the node's own): the engine's
+  `front_door` (sandcastle's docs/node.md, "The box's own apps") names the
+  box's names and the address of the box's TLS front door, and a guest's
+  connection by one of those names goes there as bytes, TLS end to end.
+  No cell or celld change. Dev's `.localhost` names are the guest's own
+  loopback (RFC 6761), so a dev stack's computers still can't open its
+  apps; a box with real names can (docs/self-host/install.md, Step 4). A
+  real agent (`--real-agent`, our Hermes image) on the krun engine is not
+  run here.
 
 ## 3. Models from a file
 
@@ -739,8 +743,8 @@ CELLD_CONTAINER_ENGINE=krun:/var/lib/sandcastle/engine.sock \
 
 ## Not yet
 
-- Computers (seam 2): the platform's own hosts from a computer (found
-  40), and a real agent proven on the krun engine.
+- Computers (seam 2): a real agent proven on the krun engine; the
+  platform's own hosts from a dev stack's computers (`.localhost`).
 - Sign-in: a real tsidp run, and a box whose celld runs public-only egress (seam 4, Egress); LAN mode (seam 9).
 - Own hardware in points (10), cards (7), macrofiche (5).
 - `celld deploy`: no xtask path yet; this is the dev stack and the e2e.
