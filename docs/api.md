@@ -2682,7 +2682,7 @@ machine behind them, are docs/migrations.md. Without the deployment's
 ## Computers (docs/computers.md)
 
 A person's computer runs an image and the agent fragments assigned to it;
-the Computer Durable Object (`cell/src/computer.rs`) alone talks to its
+the Computer Durable Object (`cell/src/computer/object.rs`) alone talks to its
 container. What a guest may rely on, and every behaviour below, is
 docs/computers.md's; these routes are its owner's. A view is
 `ComputerView` (`fragment_proto::computer`); its `disk` is its disk as last
