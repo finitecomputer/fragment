@@ -561,11 +561,13 @@ pub fn trust_warnings(config: &Config, release: &Release, engine_config: &Path) 
     let mut said = vec![];
     // as the engine reads it: each directory from `/`, and the file, root's
     // and writable by root alone
+    // and none a link: the engine opens each without following one
     let owned = |m: &fs::Metadata| m.uid() == 0 && m.mode() & 0o022 == 0;
-    let unowned = list.ancestors().skip(1).find(|d| fs::metadata(d).map(|m| !owned(&m)).unwrap_or(true));
+    let unowned = list.ancestors().skip(1).find(|d| fs::symlink_metadata(d).map(|m| !m.is_dir() || !owned(&m)).unwrap_or(true));
     match fs::symlink_metadata(&list) {
         Err(e) => return vec![format!("{} could not be read ({e}): {rewrite}, or {slow}", list.display())],
         Ok(m) if !m.file_type().is_file() => return vec![format!("{} is not a file: the engine reads none, so {slow}", list.display())],
+        Ok(m) if m.len() > TRUST_LIST_BYTES_MAX => return vec![format!("{} is past {TRUST_LIST_BYTES_MAX} bytes, so the engine reads none of it: {rewrite}, or {slow}", list.display())],
         Ok(m) if !owned(&m) || unowned.is_some() => said.push(format!(
             "{} is not root's and writable by root alone ({}), so the engine won't read it: {rewrite}, or {slow}",
             list.display(),
@@ -591,9 +593,10 @@ pub fn trust_warnings(config: &Config, release: &Release, engine_config: &Path) 
     said
 }
 
-/// The images sandcastle reads from a list at most (its trust.rs
-/// `IMAGES_MAX`): past it, it reads none.
+/// The images, and the bytes, sandcastle reads from a list at most (its
+/// trust.rs `IMAGES_MAX`, `FILE_BYTES_MAX`): past either, it reads none.
 const TRUST_LIST_IMAGES_MAX: usize = 256;
+const TRUST_LIST_BYTES_MAX: u64 = 64 << 10;
 
 /// What `fragment-box check` says of a config and a release, having read
 /// every file the config names and asked the engine: the plan, or why not.
@@ -787,6 +790,8 @@ mod tests {
         assert!(warn(&config, &rel).iter().any(|w| w.contains("not a list of image ids alone")));
         fs::write(&list, json!({ "images": [&id], "all": true }).to_string()).unwrap();
         assert!(warn(&config, &rel).iter().any(|w| w.contains("not a list of image ids alone")));
+        fs::write(&list, format!("{}{}", json!({ "images": [&id] }), " ".repeat(64 << 10))).unwrap();
+        assert!(warn(&config, &rel)[0].contains("past 65536 bytes"));
         fs::write(&list, json!({ "images": [&id] }).to_string()).unwrap();
         let w = warn(&config, &rel);
         assert!(w.len() == 1 && w[0].contains("not root's"), "only its owner is left: {w:?}");

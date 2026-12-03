@@ -298,7 +298,9 @@ impl Prefix {
         release.verify()?;
         let _lock = self.lock()?;
         let current = self.named("current")?;
-        let previous = self.named("previous")?;
+        // a previous release removed by hand (its link left dangling) names
+        // nothing: this activation replaces the link with the current one
+        let previous = self.named("previous").ok().flatten();
         let before = trusted(current.as_ref(), previous.as_ref());
         if let Some(c) = &current {
             if c.dir == release.dir {
@@ -463,6 +465,23 @@ mod tests {
         assert!(prefix.activate(&release(&root, "b2", "s1"), &trust).is_err());
         assert_eq!(prefix.named("current").unwrap().unwrap().manifest.version, "a1");
         assert_eq!(listed(&trust).0, vec![image_id("a1")]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Goal: a previous release removed by hand, its link left dangling,
+    /// doesn't stop the next activation, which replaces the link.
+    #[test]
+    fn a_removed_previous_release_is_passed_by() {
+        let root = scratch();
+        let prefix = Prefix(root.clone());
+        let trust = trust_list(&root);
+        let a = release(&root, "a1", "s1");
+        prefix.activate(&a, &trust).unwrap();
+        prefix.activate(&release(&root, "b2", "s1"), &trust).unwrap();
+        fs::remove_dir_all(&a.dir).unwrap();
+        prefix.activate(&release(&root, "c3", "s1"), &trust).unwrap();
+        assert_eq!(prefix.named("previous").unwrap().unwrap().manifest.version, "b2");
+        assert_eq!(listed(&trust).0, vec![image_id("c3"), image_id("b2")]);
         fs::remove_dir_all(&root).unwrap();
     }
 
