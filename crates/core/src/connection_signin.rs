@@ -116,7 +116,7 @@ pub fn check(o: &ConnectionOAuth) -> Result<(), String> {
         if ![" ", ","].contains(&f.scopes_joined.as_str()) {
             return Err("scopes are joined by a space or a comma".into());
         }
-        if f.scopes_joined == "," && o.access.read.iter().chain([&o.access.write]).flat_map(|g| &g.scopes).any(|s| s.contains(',')) {
+        if f.scopes_joined == "," && o.access.grants().flat_map(|g| &g.scopes).any(|s| s.contains(',')) {
             return Err("a scope joined by commas holds none".into());
         }
         let field = |s: &str, max: usize| (1..=max).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
@@ -137,12 +137,13 @@ pub fn check(o: &ConnectionOAuth) -> Result<(), String> {
         }
     }
     let bounded = |g: &Grant| (1..=SCOPES_MAX).contains(&g.scopes.len()) && g.scopes.iter().all(|s| token(s, SCOPE_MAX_BYTES) && !s.contains(['"', '\\']));
-    if !token(&o.client_id, 256) || !o.access.read.as_ref().is_none_or(bounded) || !bounded(&o.access.write) {
-        return Err("a connection needs a client id, and 1–32 bounded OAuth scopes for each access it names (write, and read where its provider has a read-only scope)".into());
+    let any = o.access.read.is_some() || o.access.write.is_some();
+    if !token(&o.client_id, 256) || !any || !o.access.read.as_ref().is_none_or(bounded) || !o.access.write.as_ref().is_none_or(bounded) {
+        return Err("a connection needs a client id, at least one access (read, write, or both), and 1–32 bounded OAuth scopes for each".into());
     }
-    if let Some(read) = &o.access.read {
-        if !o.access.write.scopes.iter().any(|s| !identity(s) && !read.scopes.contains(s)) {
-            return Err("its write access asks for a scope its read access does not: that scope is how a grant of read and write is told from one of read only (a provider with no read-only scope names write alone)".into());
+    if let (Some(read), Some(write)) = (&o.access.read, &o.access.write) {
+        if !write.scopes.iter().any(|s| !identity(s) && !read.scopes.contains(s)) {
+            return Err("its write access asks for a scope its read access does not: that scope is how a grant of read and write is told from one of read only (a provider offering one access names it alone)".into());
         }
     }
     Ok(())
@@ -288,7 +289,7 @@ pub enum Refused {
 /// read against (`spelled_as_asked`), whichever access was asked for.
 pub fn scopes_named(o: &ConnectionOAuth) -> Vec<String> {
     let mut named: Vec<String> = vec![];
-    for s in o.access.read.iter().chain([&o.access.write]).flat_map(|g| g.scopes.iter()) {
+    for s in o.access.grants().flat_map(|g| g.scopes.iter()) {
         if !named.contains(s) {
             named.push(s.clone());
         }
@@ -623,7 +624,7 @@ mod tests {
 
     fn config() -> ConnectionOAuth {
         let grant = |scopes: &[&str]| Grant { scopes: scopes.iter().map(|s| s.to_string()).collect() };
-        let access = catalog::Access { read: Some(grant(&["mail.read", "files.read"])), write: grant(&["mail.read", "mail.send", "files.read"]) };
+        let access = catalog::Access { read: Some(grant(&["mail.read", "files.read"])), write: Some(grant(&["mail.read", "mail.send", "files.read"])) };
         ConnectionOAuth { authorize: "https://accounts.example/authorize?access_type=offline&prompt=consent".into(), exchange: "https://accounts.example/token".into(), client_id: "client".into(), access, revoke: None, format: None, install: None }
     }
 
@@ -996,18 +997,23 @@ mod tests {
                 bad = o.clone();
                 match access {
                     ConnectionAccess::Read => bad.access.read.as_mut().unwrap().scopes = refused.clone(),
-                    ConnectionAccess::Write => bad.access.write.scopes = refused.clone(),
+                    ConnectionAccess::Write => bad.access.write.as_mut().unwrap().scopes = refused.clone(),
                 }
                 assert!(check(&bad).is_err(), "{access:?}: {refused:?}");
             }
         }
         bad = o.clone();
-        bad.access.write = bad.access.read.clone().unwrap();
+        bad.access.write = bad.access.read.clone();
         assert!(check(&bad).is_err(), "write asks for nothing read does not");
-        bad.access.write.scopes.push("openid".into());
+        bad.access.write.as_mut().unwrap().scopes.push("openid".into());
         assert!(check(&bad).is_err(), "nor only a sign-in scope beside it");
         bad.access.read = None;
         assert!(check(&bad).is_ok(), "write alone, its provider having no read-only scope");
+        bad.access.write = None;
+        assert!(check(&bad).is_err(), "neither read nor write");
+        bad = o.clone();
+        bad.access.write = None;
+        assert!(check(&bad).is_ok(), "read alone, a connection that only reads");
         bad = o;
         bad.authorize = "http://attacker.example/authorize".into();
         assert!(check(&bad).is_err());
@@ -1028,7 +1034,7 @@ mod tests {
         assert!(check(&o).is_ok());
         assert_eq!(install_url(&o).as_deref(), Some("https://auth.monday.com/oauth2/authorize?response_type=install&client_id=client"));
         let callback = "https://platform.example/api/connections/monday-com/callback";
-        let u = url::Url::parse(&authorize_url(&o, &o.access.write, callback, "challenge", "state")).unwrap();
+        let u = url::Url::parse(&authorize_url(&o, o.access.write.as_ref().unwrap(), callback, "challenge", "state")).unwrap();
         let q: Vec<(String, String)> = u.query_pairs().into_owned().collect();
         let pair = |k: &str, v: &str| (k.to_string(), v.to_string());
         assert_eq!(q, [pair("force_install_if_needed", "true"), pair("client_id", "client"), pair("redirect_uri", callback), pair("response_type", "code"), pair("scope", "mail.read mail.send files.read"), pair("state", "state"), pair("code_challenge", "challenge"), pair("code_challenge_method", "S256")]);
@@ -1059,7 +1065,7 @@ mod tests {
         asks.authorize.push_str("&another=1");
         assert_ne!(fingerprint(&asks), before);
         asks = o.clone();
-        asks.access.write.scopes.push("mail.delete".into());
+        asks.access.write.as_mut().unwrap().scopes.push("mail.delete".into());
         assert_ne!(fingerprint(&asks), before);
     }
 
@@ -1069,7 +1075,7 @@ mod tests {
         let callback = "https://platform.example/api/connections/mail/callback";
         let u = url::Url::parse(&authorize_url(&o, o.access.of(ConnectionAccess::Read).unwrap(), callback, "challenge", "state")).unwrap();
         let q: std::collections::BTreeMap<_, _> = u.query_pairs().into_owned().collect();
-        let wrote = url::Url::parse(&authorize_url(&o, &o.access.write, callback, "challenge", "state")).unwrap();
+        let wrote = url::Url::parse(&authorize_url(&o, o.access.write.as_ref().unwrap(), callback, "challenge", "state")).unwrap();
         assert_eq!(wrote.query_pairs().find(|(k, _)| k == "scope").map(|(_, v)| v.into_owned()).as_deref(), Some("mail.read mail.send files.read"), "read and write asks for its own scopes");
         assert_eq!(q["state"], "state");
         assert_eq!(q["code_challenge_method"], "S256");
@@ -1199,7 +1205,7 @@ mod tests {
         assert_eq!(import_metadata(&answer, &a), Some(json!({ "instance_url": "https://acme.my.salesforce.com" })));
         assert_eq!(account_label(&answer, "client").as_deref(), Some("ada@acme.com"));
         // no read-only scope: read and write alone, and no access to tell
-        let access = catalog::Access { read: None, write: Grant { scopes: requested.clone() } };
+        let access = catalog::Access { read: None, write: Some(Grant { scopes: requested.clone() }) };
         let o = ConnectionOAuth { authorize: "https://login.salesforce.com/services/oauth2/authorize?prompt=login%20consent".into(), exchange: "https://login.salesforce.com/services/oauth2/token".into(), client_id: "client".into(), access, revoke: None, format: None, install: None };
         assert!(check(&o).is_ok());
         assert_eq!((o.access.offered(), access_of(&o, &granted.scopes)), (vec![ConnectionAccess::Write], None));
@@ -1251,12 +1257,17 @@ mod tests {
         assert_eq!(of(&["mail.read", "admin"]), ConnectionAccess::Write, "a scope the provider granted beside");
         // a sign-in scope only read and write names tells nothing
         let mut signs_in = config();
-        signs_in.access.write.scopes.push("openid".into());
+        signs_in.access.write.as_mut().unwrap().scopes.push("openid".into());
         assert_eq!(access_of(&signs_in, &["openid".to_string(), "mail.read".to_string()]), Some(ConnectionAccess::Read));
         // write alone (no read-only scope at its provider): nothing to tell
         let mut one = config();
         one.access.read = None;
         assert_eq!(access_of(&one, &["mail.read".to_string()]), None);
+        // read alone (the connection only reads): read only while every non-identity scope is read's
+        let mut read_only = config();
+        read_only.access.write = None;
+        assert_eq!(access_of(&read_only, &["openid".to_string(), "mail.read".to_string()]), Some(ConnectionAccess::Read));
+        assert_eq!(access_of(&read_only, &["mail.read".to_string(), "mail.send".to_string()]), Some(ConnectionAccess::Write));
     }
 
     /// Microsoft's documented answer (Microsoft identity platform, the
@@ -1270,7 +1281,7 @@ mod tests {
         let g = |s: &str| format!("https://graph.microsoft.com/{s}");
         let sign = ["openid", "email", "profile", "offline_access"].map(String::from);
         let grant = |scopes: &[&str]| Grant { scopes: sign.iter().cloned().chain(scopes.iter().map(|s| g(s))).collect() };
-        let access = catalog::Access { read: Some(grant(&["User.Read", "Mail.Read", "Calendars.Read", "Files.Read", "Contacts.Read"])), write: grant(&["User.Read", "Mail.ReadWrite", "Mail.Send", "Calendars.ReadWrite", "Files.ReadWrite", "Contacts.ReadWrite"]) };
+        let access = catalog::Access { read: Some(grant(&["User.Read", "Mail.Read", "Calendars.Read", "Files.Read", "Contacts.Read"])), write: Some(grant(&["User.Read", "Mail.ReadWrite", "Mail.Send", "Calendars.ReadWrite", "Files.ReadWrite", "Contacts.ReadWrite"])) };
         let o = ConnectionOAuth { authorize: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize?prompt=select_account".into(), exchange: "https://login.microsoftonline.com/common/oauth2/v2.0/token".into(), client_id: "client".into(), access, revoke: None, format: None, install: None };
         assert!(check(&o).is_ok());
         let answer = |scopes: &[&str]| {
@@ -1290,7 +1301,8 @@ mod tests {
             assert_eq!(account_label(&a, "client").as_deref(), Some("ada@contoso.com"));
         }
         // offline_access with signing in alone is no grant of anything
-        assert_eq!(tokens(&granting("openid offline_access"), &o.access.write.scopes).err(), Some(Refused::NoScopes));
+        let write_scopes = &o.access.write.as_ref().unwrap().scopes;
+        assert_eq!(tokens(&granting("openid offline_access"), write_scopes).err(), Some(Refused::NoScopes));
         // Microsoft may answer its Graph scopes by their short names, or in
         // another case: read in the row's spelling, they connect the same
         let read = &o.access.read.as_ref().unwrap().scopes;
@@ -1305,14 +1317,14 @@ mod tests {
         let named = scopes_named(&o);
         let mut wrote = short.clone();
         wrote["scope"] = json!("openid Mail.Read mail.send");
-        assert_eq!(tokens_of(&wrote, &o.access.write.scopes, &named).map(|t| access_of(&o, &t.scopes)).ok().flatten(), Some(ConnectionAccess::Write), "a write scope by its short name is read and write");
+        assert_eq!(tokens_of(&wrote, write_scopes, &named).map(|t| access_of(&o, &t.scopes)).ok().flatten(), Some(ConnectionAccess::Write), "a write scope by its short name is read and write");
         // read against the row's every scope, whichever access was asked: a
         // read and write connect answered with read only's short names is
         // read only, as their full names are
         let mut read_only = short.clone();
         read_only["scope"] = json!("openid User.Read Mail.Read");
-        let full = tokens_of(&{ let mut a = short.clone(); a["scope"] = json!(format!("openid {} {}", g("User.Read"), g("Mail.Read"))); a }, &o.access.write.scopes, &named).map(|t| access_of(&o, &t.scopes)).ok().flatten();
-        assert_eq!((tokens_of(&read_only, &o.access.write.scopes, &named).map(|t| access_of(&o, &t.scopes)).ok().flatten(), full), (Some(ConnectionAccess::Read), Some(ConnectionAccess::Read)));
+        let full = tokens_of(&{ let mut a = short.clone(); a["scope"] = json!(format!("openid {} {}", g("User.Read"), g("Mail.Read"))); a }, write_scopes, &named).map(|t| access_of(&o, &t.scopes)).ok().flatten();
+        assert_eq!((tokens_of(&read_only, write_scopes, &named).map(|t| access_of(&o, &t.scopes)).ok().flatten(), full), (Some(ConnectionAccess::Read), Some(ConnectionAccess::Read)));
     }
 
     /// A provider's answer spelled another way is read as the row names its
@@ -1342,7 +1354,7 @@ mod tests {
         let mut o = config();
         o.authorize = "https://accounts.google.com/o/oauth2/v2/auth?access_type=offline&include_granted_scopes=true&prompt=select_account%20consent".into();
         assert!(check(&o).is_ok());
-        let u = url::Url::parse(&authorize_url(&o, &o.access.write, "https://platform.example/api/connections/google/callback", "challenge", "state")).unwrap();
+        let u = url::Url::parse(&authorize_url(&o, o.access.write.as_ref().unwrap(), "https://platform.example/api/connections/google/callback", "challenge", "state")).unwrap();
         let prompts: Vec<String> = u.query_pairs().filter(|(k, _)| k == "prompt").map(|(_, v)| v.into_owned()).collect();
         assert_eq!(prompts, ["select_account consent"]);
         assert_eq!(u.query_pairs().filter(|(k, v)| k == "include_granted_scopes" && v == "true").count(), 1);
@@ -1358,7 +1370,7 @@ mod tests {
     #[test]
     fn a_grant_of_more_than_was_asked_connects_with_nothing_missing() {
         let linear = |scope: &str| Grant { scopes: vec![scope.into()] };
-        let access = catalog::Access { read: Some(linear("read")), write: linear("write") };
+        let access = catalog::Access { read: Some(linear("read")), write: Some(linear("write")) };
         let o = ConnectionOAuth { authorize: "https://linear.app/oauth/authorize?actor=user&prompt=consent".into(), exchange: "https://api.linear.app/oauth/token".into(), client_id: "client".into(), access, revoke: Some("https://api.linear.app/oauth/revoke".into()), format: None, install: None };
         assert!(check(&o).is_ok());
         let asked = |access: ConnectionAccess| -> Vec<(String, String)> {
@@ -1369,7 +1381,7 @@ mod tests {
             assert!(query.contains(&("scope".into(), scope.into())) && query.contains(&("actor".into(), "user".into())) && query.contains(&("prompt".into(), "consent".into())), "{access:?}: {query:?}");
         }
         let answer = json!({ "access_token": "mock-access", "token_type": "Bearer", "expires_in": 86399, "scope": "read write", "refresh_token": "mock-refresh" });
-        let requested = &o.access.write.scopes;
+        let requested = &o.access.write.as_ref().unwrap().scopes;
         let granted = tokens(&answer, requested).expect("Linear's documented answer");
         assert_eq!(granted.import_body("2026-11-10T00:00:00Z", None)["scopes"], json!(["read", "write"]), "Pipes holds what Linear granted");
         assert!(missing(requested, &granted.scopes).is_empty());
@@ -1404,13 +1416,14 @@ mod tests {
     fn slacks_user_grant_is_asked_and_read_where_slack_puts_it() {
         let grant = |scopes: &[&str]| Grant { scopes: scopes.iter().map(|s| s.to_string()).collect() };
         let read = ["channels:history", "channels:read", "search:read"];
-        let access = catalog::Access { read: Some(grant(&read)), write: grant(&["channels:history", "channels:read", "search:read", "chat:write"]) };
+        let access = catalog::Access { read: Some(grant(&read)), write: None };
         let o = ConnectionOAuth {
             authorize: "https://slack.com/oauth/v2/authorize".into(), exchange: "https://slack.com/api/oauth.v2.access".into(), client_id: "1234.5678".into(), access, revoke: None,
             format: Some(catalog::OAuthFormat { scope_param: "user_scope".into(), scopes_joined: ",".into(), grant_at: Some("authed_user".into()), token_type: Some("user".into()) }),
             install: None,
         };
         assert_eq!(check(&o), Ok(()));
+        assert_eq!(o.access.offered(), [ConnectionAccess::Read]);
         let query: Vec<(String, String)> = url::Url::parse(&authorize_url(&o, o.access.read.as_ref().unwrap(), "https://platform.example/api/connections/slack/callback", "challenge", "state")).unwrap().query_pairs().into_owned().collect();
         assert!(query.contains(&("user_scope".into(), "channels:history,channels:read,search:read".into())), "{query:?}");
         assert!(!query.iter().any(|(k, _)| k == "scope"), "no bot scopes: {query:?}");
@@ -1423,8 +1436,6 @@ mod tests {
         assert_eq!((got.access.as_str(), got.refresh.as_str(), got.expires_in), ("xoxe.xoxp-1-mock", "xoxe-1-mock", Some(43200)));
         assert_eq!(got.import_body("2026-11-29T00:00:00Z", None)["scopes"], json!(read), "Pipes holds each scope Slack granted");
         assert_eq!((access_of(&o, &got.scopes), missing(read_scopes, &got.scopes)), (Some(ConnectionAccess::Read), vec![]));
-        let wrote = of(&answer("channels:history,channels:read,search:read,chat:write"), &o.access.write.scopes).expect("read and write");
-        assert_eq!(access_of(&o, &wrote.scopes), Some(ConnectionAccess::Write));
         // a renewal's scopes, as real Slack answered them: `identify` beside
         // what was granted, which is no access of its own
         let renewed = |scopes: &[&str]| ["identify"].iter().chain(scopes).map(|s| s.to_string()).collect::<Vec<_>>();

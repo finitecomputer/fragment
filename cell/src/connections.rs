@@ -300,7 +300,10 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
             let (intent, access) = Intent::asked(&asked).map_err(CellError::invalid)?;
             // an access its row offers: read only is none where the provider
             // has no read-only scope (the account's own permissions are the limit)
-            let grant = o.access.of(access).ok_or_else(|| CellError::invalid(format!("{provider} offers read and write alone: its provider has no read-only access, so what your agents may do is what the account you sign in as may (connect it with {{\"access\": \"write\"}})")))?;
+            let grant = o.access.of(access).ok_or_else(|| match access {
+                ConnectionAccess::Read => CellError::invalid(format!("{provider} offers read and write alone: its provider has no read-only access, so what your agents may do is what the account you sign in as may (connect it with {{\"access\": \"write\"}})")),
+                ConnectionAccess::Write => CellError::invalid(format!("{provider} is read only (connect it with {{\"access\": \"read\"}})")),
+            })?;
             if intent != Intent::Connect {
                 if !p.several() {
                     return Err(CellError::invalid(format!("{provider} connects one account here: connect it with no body")));
@@ -409,7 +412,7 @@ fn access(o: Option<&ConnectionOAuth>, account: &PipesAccount) -> Option<Connect
 /// write where the row names it alone.
 fn missing(o: Option<&ConnectionOAuth>, account: &PipesAccount) -> Option<Vec<String>> {
     let (o, granted) = o.zip(account.scopes.as_deref())?;
-    let grant = access(Some(o), account).and_then(|a| o.access.of(a)).unwrap_or(&o.access.write);
+    let grant = access(Some(o), account).and_then(|a| o.access.of(a)).or(o.access.write.as_ref()).or(o.access.read.as_ref())?;
     Some(fragment_core::connection_signin::missing(&grant.scopes, granted))
 }
 

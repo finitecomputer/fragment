@@ -5016,6 +5016,23 @@ fn access_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &s
     let _ = b.screenshot(page, &s.scratch.join("shell-ui/phone-390-connection-install.png"));
     close_sheets(b, page)?;
     b.viewport(page, 1280, 800, false)?;
+    // a read-only-only connection: one Connect button (read), and connected it says Read only with no Allow changes
+    let ro = format!("#settings-connections [data-provider={:?}]", crate::SLACK_SHAPED);
+    let ro_buttons = b.eval(page, &format!("[...document.querySelectorAll('{ro} [data-action=connect]')].map((b) => [b.dataset.access, b.textContent])"))?;
+    sheet_of(b, page, &ro)?;
+    let (ro_back, ro_connected) = connected_in_window(s, b, page, &format!("{ro} [data-action=connect]"), crate::SLACK_SHAPED)?;
+    b.reload(page)?;
+    let ro_done = b.until(page, &format!("document.querySelector('{ro}')?.dataset.state === 'connected'"), wait);
+    let ro_said = b.eval(page, &format!("[document.querySelector('{ro} .provider-access')?.textContent ?? null, document.querySelector('{ro} [data-action=allow-changes]')?.textContent ?? null, document.querySelector('{ro} .provider-access-how')?.textContent ?? null]"))?;
+    s.ok(
+        "a read-only connection offers one Connect button (read), and connected says Read only with no Allow changes",
+        ro_buttons == json!([["read", "Connect"]]) && ro_back && ro_connected && ro_done && ro_said == json!(["Read only", null, null]),
+        json!({ "buttons": ro_buttons, "cameBack": ro_back, "connected": ro_connected, "done": ro_done, "said": ro_said }),
+    );
+    let off = shell(api, session, "DELETE", &format!("/api/connections/{}", crate::SLACK_SHAPED), None, &[])?;
+    anyhow::ensure!(off.status == 200, "disconnect {} after its checks: {off}", crate::SLACK_SHAPED);
+    b.reload(page)?;
+    anyhow::ensure!(b.until(page, &format!("document.querySelector('{ro}')?.dataset.state === 'not_connected'"), wait), "disconnected read-only row");
     Ok(())
 }
 

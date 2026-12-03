@@ -483,20 +483,21 @@ pub enum Takes<'a> {
     Account(&'a AccountHost),
 }
 
-/// A connection's accesses, each what its authorization asks for: read and
-/// write, and, where its provider's OAuth has a read-only scope, read only.
-/// Read and write then asks for at least one scope read only does not
-/// (`connection_signin::check`), which is how a grant is told apart
-/// (`connection_signin::access_of`). Where it has none (Salesforce's `api`
-/// is all its user may do), the row names read and write alone: there is
-/// nothing to pick, and what an account may do is its provider user's
-/// permissions (docs/pipes-browser-binding.md, Access).
+/// A connection's accesses, each what its authorization asks for: read only,
+/// read and write, or both (at least one, `connection_signin::check`). Where
+/// a row offers both, read and write asks for at least one scope read only
+/// does not, which is how a grant is told apart (`connection_signin::access_of`).
+/// Where its provider has no read-only scope (Salesforce's `api` is all its
+/// user may do), the row names write alone; where the platform only reads
+/// (Slack's `slack-user`, whose door handles sending), the row names read
+/// alone: there is nothing to pick.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Access {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read: Option<Grant>,
-    pub write: Grant,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write: Option<Grant>,
 }
 
 impl Access {
@@ -504,13 +505,18 @@ impl Access {
     pub fn of(&self, access: ConnectionAccess) -> Option<&Grant> {
         match access {
             ConnectionAccess::Read => self.read.as_ref(),
-            ConnectionAccess::Write => Some(&self.write),
+            ConnectionAccess::Write => self.write.as_ref(),
         }
     }
 
     /// The accesses a person may pick as they connect, read only first.
     pub fn offered(&self) -> Vec<ConnectionAccess> {
-        self.read.iter().map(|_| ConnectionAccess::Read).chain([ConnectionAccess::Write]).collect()
+        self.read.iter().map(|_| ConnectionAccess::Read).chain(self.write.iter().map(|_| ConnectionAccess::Write)).collect()
+    }
+
+    /// Each grant the row names, read first.
+    pub fn grants(&self) -> impl Iterator<Item = &Grant> {
+        self.read.iter().chain(self.write.iter())
     }
 }
 
@@ -1686,8 +1692,13 @@ mod tests {
         let o = one.get("google").unwrap().connection_oauth.as_ref().unwrap();
         assert_eq!((o.access.of(ConnectionAccess::Read), o.access.offered()), (None, vec![ConnectionAccess::Write]));
         assert_eq!(Catalog::parse(&serde_json::to_string(one.providers()).unwrap()).unwrap(), one, "it reads back, naming no read");
+        // a connection that only reads: read only alone
+        let read_only = oauth(json!({ "read": { "scopes": ["mail.read"] } })).unwrap();
+        let o = read_only.get("google").unwrap().connection_oauth.as_ref().unwrap();
+        assert_eq!((o.access.of(ConnectionAccess::Write), o.access.offered()), (None, vec![ConnectionAccess::Read]));
+        assert_eq!(Catalog::parse(&serde_json::to_string(read_only.providers()).unwrap()).unwrap(), read_only, "it reads back, naming no write");
         assert_eq!(Catalog::parse(&serde_json::to_string(c.providers()).unwrap()).unwrap(), c, "the wire form reads back");
-        for bad in [json!({ "read": { "scopes": ["mail.read"] } }), json!({ "read": { "scopes": ["mail.read"] }, "write": { "scopes": ["mail.read"] } }), json!({ "read": { "scopes": [] }, "write": { "scopes": ["mail.send"] } }), json!({ "read": { "scopes": ["mail.read"] }, "write": { "scopes": ["mail.send"] }, "admin": { "scopes": ["all"] } }), json!({ "read": { "scopes": ["mail.read"], "extra": 1 }, "write": { "scopes": ["mail.send"] } })] {
+        for bad in [json!({}), json!({ "read": { "scopes": ["mail.read"] }, "write": { "scopes": ["mail.read"] } }), json!({ "read": { "scopes": [] }, "write": { "scopes": ["mail.send"] } }), json!({ "read": { "scopes": ["mail.read"] }, "write": { "scopes": ["mail.send"] }, "admin": { "scopes": ["all"] } }), json!({ "read": { "scopes": ["mail.read"], "extra": 1 }, "write": { "scopes": ["mail.send"] } })] {
             assert!(matches!(oauth(bad.clone()), Err(CatalogError::OAuth { .. }) | Err(CatalogError::Shape(_))), "{bad}");
         }
         let mut g = google();

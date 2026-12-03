@@ -2572,7 +2572,7 @@ mod tests {
             let o = p.connection_oauth.as_ref().unwrap_or_else(|| panic!("{said}: a connection, connected through the browser"));
             assert!(p.kind == fragment_core::catalog::Kind::Connection && p.title.is_some(), "{said}: a connection, with what people call it (title)");
             assert!(bound(&d).unwrap().cell().iter().any(|(_, named)| *named == secret), "{said}: its client secret is bound from the store");
-            let asked: Vec<&String> = o.access.read.iter().flat_map(|g| &g.scopes).chain(&o.access.write.scopes).collect();
+            let asked: Vec<&String> = o.access.grants().flat_map(|g| &g.scopes).collect();
             for scope in &asked {
                 assert!(fragment_core::connection_signin::IDENTITY_SCOPES.contains(&scope.as_str()) || p.scope_names.contains_key(*scope), "{said}: scope_names names {scope} for people");
             }
@@ -2622,7 +2622,7 @@ mod tests {
             format!("https://auth.monday.com/oauth2/authorize?force_install_if_needed=true&client_id=monday-com-client&redirect_uri=https%3A%2F%2Ffinite.example%2Fapi%2Fconnections%2Fmonday-com%2Fcallback&response_type=code&scope={scopes}&state=state&code_challenge=challenge&code_challenge_method=S256")
         };
         assert_eq!(authorize_url(o, o.access.read.as_ref().unwrap(), callback, "challenge", "state"), asked("me%3Aread+boards%3Aread+updates%3Aread+users%3Aread"));
-        assert_eq!(authorize_url(o, &o.access.write, callback, "challenge", "state"), asked("me%3Aread+boards%3Aread+boards%3Awrite+updates%3Aread+updates%3Awrite+users%3Aread"));
+        assert_eq!(authorize_url(o, o.access.write.as_ref().unwrap(), callback, "challenge", "state"), asked("me%3Aread+boards%3Aread+boards%3Awrite+updates%3Aread+updates%3Awrite+users%3Aread"));
         let others: Vec<&String> = catalog.providers().iter().filter(|p| p.connection_oauth.as_ref().is_some_and(|o| o.install.is_some())).map(|p| &p.name).collect();
         assert_eq!(others, ["monday-com"], "no other row has an install page");
     }

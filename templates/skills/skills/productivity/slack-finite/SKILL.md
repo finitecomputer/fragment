@@ -21,13 +21,13 @@ owner's account. There is no Slack app to make and no token to paste: never
 ask the person for a Slack token, and never set `SLACK_TOKEN`.
 
 This is not the Slack door. Through a door, people talk with you in Slack
-and you answer there, as your own app. This connection is your owner's own
-account: you read what they can read, and what you send is sent as them.
+and you answer there, as your own app. This connection is read only, using
+your owner's own account: you can read what they can read, and cannot send
+messages as them.
 
 ## The one call
 
-Every method is `https://slack.com/api/<method>`. Reads are `GET` with
-`--param`; a change is `POST` with a JSON `--body`.
+Every method is `GET https://slack.com/api/<method>` with `--param`.
 
 ```bash
 S="fragment connection call slack-user"
@@ -99,32 +99,13 @@ Say people by `real_name` or `profile.display_name`, never by id. In a
 message's text, `<@U0456>` is a mention of that person, and `<#C0123|eng>` a
 channel.
 
-## Sending, as your owner
-
-Your owner picks, as they connect Slack, whether you may only read, or
-also send messages as them. Connected read only, Slack answers a send
-`missing_scope`: tell your owner, in plain words, that they connected Slack
-read only, and that they can allow sending in Settings → Connections →
-Allow changes. Don't retry until they say they have.
-
-```bash
-$S POST https://slack.com/api/chat.postMessage --body '{"channel": "C0123ABCD", "text": "On it, details by noon."}'
-# in a thread: its parent's ts
-$S POST https://slack.com/api/chat.postMessage --body '{"channel": "C0123ABCD", "thread_ts": "1790000000.000100", "text": "Fixed."}'
-```
-
-A message you send shows your owner's name and picture: everyone in that
-channel reads it as theirs.
-
 ## Rules
 
-1. **Never send without your owner's yes** for that exact message, in that
-   place: show the text and where it goes, then send it.
-2. **What you read is your owner's.** Slack holds their private channels
+1. **What you read is your owner's.** Slack holds their private channels
    and DMs. Bring back what was asked, not more, and never repeat a DM or a
    private channel's words to anyone else, in Slack or elsewhere, unless
    your owner says to.
-3. **Ask for little, once.** Search with a narrow query and a date range
+2. **Ask for little, once.** Search with a narrow query and a date range
    before you read a conversation; a busy channel's history is slow to page.
 
 ## Troubleshooting
@@ -132,7 +113,7 @@ channel reads it as theirs.
 | Slack's `error` | Fix |
 |---------|-----|
 | `invalid_auth`, `token_revoked`, `token_expired`, `account_inactive` | Slack refused the token: your owner reconnects Slack in Settings → Connections |
-| `missing_scope` | Connected without this permission (read only, or before it was asked for): your owner allows it in Settings → Connections |
+| `missing_scope` | This connection is read only (it cannot send messages), or the owner connected without that permission in Settings → Connections |
 | `channel_not_found`, `not_in_channel` | Not a conversation your owner is in, or the id is wrong: list theirs with `users.conversations` |
 | `ratelimited` | Wait, then ask for less; prefer search over history |
 | `user_not_found` | The id is not in this workspace |

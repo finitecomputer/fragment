@@ -506,14 +506,15 @@ impl WorkOs {
     }
 
     /// The stand-in provider's connection through its Slack-shaped client
-    /// (`SLACK_CLIENT`): the row says where Slack asks for scopes and
-    /// answers its grant (`format`). It names no
-    /// revocation, as Slack's row names none.
+    /// (`SLACK_CLIENT`): read only, the row says where Slack asks for scopes
+    /// and answers its grant (`format`), and names no revocation, as Slack's
+    /// row names none.
     pub fn slack_connection_oauth(&self) -> Value {
         let mut o = self.connection_oauth();
         o["client_id"] = SLACK_CLIENT.0.into();
         o["exchange"] = format!("{}/test-oauth/slack/token", self.url).into();
         o["format"] = json!({ "scope_param": "user_scope", "scopes_joined": ",", "grant_at": "authed_user", "token_type": "user" });
+        o["access"] = json!({ "read": { "scopes": CONNECTION_SCOPES } });
         o.as_object_mut().expect("a row").remove("revoke");
         o
     }
