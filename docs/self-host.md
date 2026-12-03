@@ -436,8 +436,11 @@ Rolling back).
 - **The agents' image builds on the box's host.** `box pack` reads the
   pinned image's id for its architecture (its config's digest) from the
   registry, each document by digest, into the manifest
-  (`trusted_images`). `activate` and `rollback`, run as root, write it to
-  `/etc/sandcastle/release-images.json` before they switch, and the
+  (`trusted_images`). `activate` and `rollback`, run as root and one at
+  a time, write the current and previous releases' ids to
+  `/etc/sandcastle/release-images.json` before they switch (put back if
+  the switch fails), so a rollback either way, by either release's
+  binary, finds its image trusted; and the
   engine (`trusted_images` in its engine.json; sandcastle's trust.rs)
   builds that image's root disk on its host rather than in a build VM,
   which is nested on a Mac's box: about 29 minutes for Hermes.

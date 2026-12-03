@@ -174,6 +174,19 @@ mod registry {
 
     /// A document at most: an index or a manifest is a few KB.
     const DOCUMENT_BYTES_MAX: u64 = 4 << 20;
+    /// A token's answer at most.
+    const TOKEN_BYTES_MAX: u64 = 64 << 10;
+    /// What an index's entry may be to be taken, as sandcastle takes it
+    /// (its rootfs manifest.rs `MANIFEST_TYPES`, `select`): the first
+    /// image manifest of the platform, others (an attestation) passed by.
+    const MANIFEST_TYPES: [&str; 2] = ["application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json"];
+
+    /// Whether `url` may be asked: https, or plain http on loopback alone
+    /// (a test's registry). A token, a document or a redirect never goes
+    /// out in the clear.
+    fn safe(url: &reqwest::Url) -> bool {
+        url.scheme() == "https" || (url.scheme() == "http" && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")))
+    }
     const ACCEPT: &str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
 
     /// `<registry>/<repository>@sha256:<64 hex>`.
@@ -202,13 +215,15 @@ mod registry {
     /// config. A single image's manifest is taken when its config says
     /// that platform.
     pub fn image_id(pinned: &Pinned, base: &str, arch: &str) -> Result<String> {
-        let mut client = Client { http: reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(60)).build()?, base: base.trim_end_matches('/').into(), repository: pinned.repository.clone(), token: None };
+        let redirects = reqwest::redirect::Policy::custom(|a| if a.previous().len() >= 5 || !safe(a.url()) { a.stop() } else { a.follow() });
+        let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(60)).redirect(redirects).build()?;
+        let mut client = Client { http, base: base.trim_end_matches('/').into(), repository: pinned.repository.clone(), token: None };
+        anyhow::ensure!(reqwest::Url::parse(&client.base).is_ok_and(|u| safe(&u)), "{base}: a registry is asked over https");
         let top = client.document("manifests", &pinned.digest)?;
         let manifest = match top.get("manifests").and_then(|m| m.as_array()) {
             Some(listed) => {
-                let mut found = listed.iter().filter(|m| m["platform"]["os"] == "linux" && m["platform"]["architecture"] == arch);
-                let Some(entry) = found.next() else { bail!("its index lists no linux/{arch} image") };
-                anyhow::ensure!(found.next().is_none(), "its index lists linux/{arch} twice");
+                let entry = listed.iter().find(|m| m["mediaType"].as_str().is_some_and(|t| MANIFEST_TYPES.contains(&t)) && m["platform"]["os"] == "linux" && m["platform"]["architecture"] == arch);
+                let Some(entry) = entry else { bail!("its index lists no linux/{arch} image") };
                 let digest = entry["digest"].as_str().with_context(|| format!("its index's linux/{arch} entry names no digest"))?;
                 client.document("manifests", digest)?
             }
@@ -267,6 +282,7 @@ mod registry {
             let params = challenge.strip_prefix("Bearer ").with_context(|| format!("the registry asks for {challenge:?}, not a bearer token: is the image public?"))?;
             let field = |name: &str| params.split(',').find_map(|p| p.trim().strip_prefix(&format!("{name}=\"")).and_then(|v| v.strip_suffix('"')).map(str::to_string));
             let realm = field("realm").context("its challenge names no realm")?;
+            anyhow::ensure!(reqwest::Url::parse(&realm).is_ok_and(|u| safe(&u)), "the registry's token is asked of {realm}, not over https");
             let mut req = self.http.get(&realm);
             for name in ["service", "scope"] {
                 if let Some(v) = field(name) {
@@ -275,7 +291,10 @@ mod registry {
             }
             let res = req.send().with_context(|| format!("GET {realm}"))?;
             anyhow::ensure!(res.status().is_success(), "the registry's token ({realm}): {}: is the image public?", res.status());
-            let v: serde_json::Value = res.json().context("the registry's token")?;
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut std::io::Read::take(res, TOKEN_BYTES_MAX + 1), &mut bytes)?;
+            anyhow::ensure!(bytes.len() as u64 <= TOKEN_BYTES_MAX, "the registry's token: past {TOKEN_BYTES_MAX} bytes");
+            let v: serde_json::Value = serde_json::from_slice(&bytes).context("the registry's token")?;
             v["token"].as_str().or_else(|| v["access_token"].as_str()).map(str::to_string).context("the registry answered no token")
         }
     }
@@ -494,10 +513,16 @@ mod tests {
         let (c_amd, c_arm) = (config("amd64"), config("arm64"));
         let manifest = |c: &[u8]| format!(r#"{{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json","config":{{"mediaType":"application/vnd.docker.container.image.v1+json","size":{},"digest":"{}"}},"layers":[]}}"#, c.len(), digest(c)).into_bytes();
         let (m_amd, m_arm) = (manifest(&c_amd), manifest(&c_arm));
+        // as sandcastle takes an entry: the first image manifest of the
+        // platform; an attestation's (another type) and a later one passed by
+        let entry = |t: &str, d: &str, arch: &str| format!(r#"{{"mediaType":"{t}","digest":"{d}","platform":{{"os":"linux","architecture":"{arch}"}}}}"#);
+        let (m2, oci, att) = ("application/vnd.docker.distribution.manifest.v2+json", "application/vnd.oci.image.manifest.v1+json", "application/vnd.in-toto+json");
         let index = format!(
-            r#"{{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.list.v2+json","manifests":[{{"digest":"{}","platform":{{"os":"linux","architecture":"amd64"}}}},{{"digest":"{}","platform":{{"os":"linux","architecture":"arm64"}}}}]}}"#,
-            digest(&m_amd),
-            digest(&m_arm)
+            r#"{{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.list.v2+json","manifests":[{},{},{},{}]}}"#,
+            entry(att, &digest(b"an attestation"), "arm64"),
+            entry(m2, &digest(&m_amd), "amd64"),
+            entry(oci, &digest(&m_arm), "arm64"),
+            entry(m2, &digest(b"a later amd64"), "amd64"),
         )
         .into_bytes();
         let at = |kind: &str, b: &[u8]| (format!("/v2/o/hermes/{kind}/{}", digest(b)), b.to_vec());

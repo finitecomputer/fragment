@@ -537,49 +537,63 @@ pub const ENGINE_CONFIG: &str = "/etc/sandcastle/engine.json";
 
 /// What stands between this release's images and the engine building them
 /// on its host (sandcastle's trust.rs), each a warning: an engine not
-/// pointed at the list, or a list it would not read or that does not name
-/// them. Each such image builds in a VM instead, nested on a Mac's box:
-/// about half an hour at a first start. None when the release names no
-/// image to trust, or the config runs another (`computer_image`).
-pub fn trust_warnings(config: &Config, release: &Release, engine_config: &Path, list: &Path) -> Vec<String> {
+/// pointed at a list, or a list it would not read (not root's alone, on
+/// its path or itself; not a list of ids alone, as sandcastle parses it)
+/// or that does not name them. Each such image builds in a VM instead,
+/// nested on a Mac's box: about half an hour at a first start. None when
+/// the release names no image to trust, or the config runs another
+/// (`computer_image`).
+pub fn trust_warnings(config: &Config, release: &Release, engine_config: &Path) -> Vec<String> {
     use std::os::unix::fs::MetadataExt as _;
     let ids = &release.manifest.trusted_images;
     if ids.is_empty() || config.computer_image.is_some() {
         return vec![];
     }
     let slow = "each first start of a new agents' image builds it in a nested VM, about half an hour on a Mac";
+    let engine = match fs::read(engine_config).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).map_err(|e| e.to_string())) {
+        Ok(v) => v,
+        Err(e) => return vec![format!("{} could not be read ({e}): whether the engine trusts the release's image is unknown", engine_config.display())],
+    };
+    let Some(list) = engine.get("trusted_images").and_then(|v| v.as_str()).map(PathBuf::from) else {
+        return vec![format!("{} names no \"trusted_images\": add \"trusted_images\": \"{}\" (install.md Step 4) and restart the engine, or {slow}", engine_config.display(), crate::release::TRUSTED_IMAGES)];
+    };
+    let rewrite = format!("run `sudo {} activate{}`", release.bin("fragment-box").display(), if list == Path::new(crate::release::TRUSTED_IMAGES) { String::new() } else { format!(" --trusted-images {}", list.display()) });
     let mut said = vec![];
-    match fs::read(engine_config).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).map_err(|e| e.to_string())) {
-        Err(e) => said.push(format!("{} could not be read ({e}): whether the engine trusts the release's image is unknown", engine_config.display())),
-        Ok(engine) => match engine.get("trusted_images").and_then(|v| v.as_str()) {
-            None => said.push(format!("{} names no \"trusted_images\": add \"trusted_images\": \"{}\" (install.md Step 4) and restart the engine, or {slow}", engine_config.display(), list.display())),
-            Some(p) if Path::new(p) != list => said.push(format!("{}'s \"trusted_images\" is {p}, not {}, the list `fragment-box activate` writes: {slow}", engine_config.display(), list.display())),
-            Some(_) => {}
-        },
-    }
-    let rewrite = format!("run `sudo {} activate`", release.bin("fragment-box").display());
+    // as the engine reads it: each directory from `/`, and the file, root's
+    // and writable by root alone
     let owned = |m: &fs::Metadata| m.uid() == 0 && m.mode() & 0o022 == 0;
-    match fs::symlink_metadata(list) {
-        Err(e) => said.push(format!("{} could not be read ({e}): {rewrite}, or {slow}", list.display())),
-        Ok(m) if !m.file_type().is_file() => said.push(format!("{} is not a file: the engine reads none, so {slow}", list.display())),
-        Ok(m) => {
-            let dir_owned = list.parent().and_then(|d| fs::metadata(d).ok()).is_some_and(|d| owned(&d));
-            if !owned(&m) || !dir_owned {
-                said.push(format!("{} (or its directory) is not root's and writable by root alone, so the engine won't read it: {rewrite}, or {slow}", list.display()));
-            }
-            let named: Vec<String> = fs::read(list)
-                .ok()
-                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-                .and_then(|v| v.get("images")?.as_array().map(|a| a.iter().filter_map(|i| i.as_str().map(str::to_string)).collect()))
-                .unwrap_or_default();
-            let missing: Vec<&String> = ids.iter().filter(|id| !named.contains(id)).collect();
+    let unowned = list.ancestors().skip(1).find(|d| fs::metadata(d).map(|m| !owned(&m)).unwrap_or(true));
+    match fs::symlink_metadata(&list) {
+        Err(e) => return vec![format!("{} could not be read ({e}): {rewrite}, or {slow}", list.display())],
+        Ok(m) if !m.file_type().is_file() => return vec![format!("{} is not a file: the engine reads none, so {slow}", list.display())],
+        Ok(m) if !owned(&m) || unowned.is_some() => said.push(format!(
+            "{} is not root's and writable by root alone ({}), so the engine won't read it: {rewrite}, or {slow}",
+            list.display(),
+            unowned.map_or("the file".to_string(), |d| d.display().to_string())
+        )),
+        Ok(_) => {}
+    }
+    // as the engine parses it: the ids alone, each an id, or none of it
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct List {
+        images: Vec<String>,
+    }
+    match fs::read(&list).ok().and_then(|b| serde_json::from_slice::<List>(&b).ok()).filter(|l| l.images.len() <= TRUST_LIST_IMAGES_MAX && l.images.iter().all(|i| crate::release::valid_image_id(i))) {
+        None => said.push(format!("{} is not a list of image ids alone, so the engine reads none of it: {rewrite}, or {slow}", list.display())),
+        Some(l) => {
+            let missing: Vec<&str> = ids.iter().filter(|id| !l.images.contains(id)).map(|s| s.as_str()).collect();
             if !missing.is_empty() {
-                said.push(format!("{} does not name this release's image ({}): {rewrite}, or {slow}", list.display(), missing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
+                said.push(format!("{} does not name this release's image ({}): {rewrite}, or {slow}", list.display(), missing.join(", ")));
             }
         }
     }
     said
 }
+
+/// The images sandcastle reads from a list at most (its trust.rs
+/// `IMAGES_MAX`): past it, it reads none.
+const TRUST_LIST_IMAGES_MAX: usize = 256;
 
 /// What `fragment-box check` says of a config and a release, having read
 /// every file the config names and asked the engine: the plan, or why not.
@@ -605,7 +619,7 @@ pub fn check(config: &Config, release: &Release) -> Result<Vec<String>> {
         format!("computers on {}", image["image"].as_str().unwrap_or_default()),
     ];
     said.extend(config.workers_ai_slots.iter().map(|s| format!("models.{s} is left on Workers AI, which no box has: each call to it fails")));
-    said.extend(trust_warnings(config, release, Path::new(ENGINE_CONFIG), Path::new(crate::release::TRUSTED_IMAGES)).into_iter().map(|w| format!("warning: {w}")));
+    said.extend(trust_warnings(config, release, Path::new(ENGINE_CONFIG)).into_iter().map(|w| format!("warning: {w}")));
     if !state.root.exists() {
         said.push(format!("{} does not exist yet: the first start makes it", state.root.display()));
     }
@@ -756,17 +770,23 @@ mod tests {
         let id = format!("sha256:{}", "e".repeat(64));
         rel.manifest.trusted_images = vec![id.clone()];
         let (engine, list) = (root.join("engine.json"), root.join("release-images.json"));
-        let warn = |c: &Config, r: &Release| trust_warnings(c, r, &engine, &list);
+        let warn = |c: &Config, r: &Release| trust_warnings(c, r, &engine);
         let w = warn(&config, &rel);
-        assert!(w.len() == 2 && w.iter().all(|w| w.contains("could not be read")), "{w:?}");
+        assert!(w.len() == 1 && w[0].contains("could not be read"), "{w:?}");
         fs::write(&engine, r#"{"memory_mib_max": 1024}"#).unwrap();
         assert!(warn(&config, &rel)[0].contains("names no \"trusted_images\""));
-        fs::write(&engine, json!({ "trusted_images": "/etc/elsewhere.json" }).to_string()).unwrap();
-        assert!(warn(&config, &rel)[0].contains("is /etc/elsewhere.json, not"));
+        // the list the engine names is the one read, wherever it is
         fs::write(&engine, json!({ "trusted_images": list }).to_string()).unwrap();
+        let w = warn(&config, &rel);
+        assert!(w.len() == 1 && w[0].contains("could not be read") && w[0].contains("--trusted-images"), "{w:?}");
         fs::write(&list, json!({ "images": [format!("sha256:{}", "f".repeat(64))] }).to_string()).unwrap();
         let w = warn(&config, &rel);
         assert!(w.iter().any(|w| w.contains("does not name this release's image") && w.contains(&id)), "{w:?}");
+        // one entry the engine can't read spoils the whole list for it
+        fs::write(&list, json!({ "images": [&id, "fragment-hermes:latest"] }).to_string()).unwrap();
+        assert!(warn(&config, &rel).iter().any(|w| w.contains("not a list of image ids alone")));
+        fs::write(&list, json!({ "images": [&id], "all": true }).to_string()).unwrap();
+        assert!(warn(&config, &rel).iter().any(|w| w.contains("not a list of image ids alone")));
         fs::write(&list, json!({ "images": [&id] }).to_string()).unwrap();
         let w = warn(&config, &rel);
         assert!(w.len() == 1 && w[0].contains("not root's"), "only its owner is left: {w:?}");
