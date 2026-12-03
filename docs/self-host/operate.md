@@ -14,7 +14,8 @@ Commands marked "in the box" run in the Linux VM: open a shell there with
 |---|---|
 | The VM and Lima | `~/fragment-box/` (`box.yaml`, `lima/`, `lima-home/`) |
 | The VM's log | `~/fragment-box/vm.log` |
-| What starts the VM | `~/Library/LaunchAgents/chat.finite.fragment-box-vm.plist` |
+| What starts the VM | `/Library/LaunchDaemons/chat.finite.fragment-box-vm.plist` |
+| Tailscale | `/usr/local/bin/tailscaled`, started by `/Library/LaunchDaemons/com.tailscale.tailscaled.plist`; its source build in `~/fragment-box/tailscale/` |
 | The firewall rules | `/etc/pf.anchors/fragment-box`, loaded by `/Library/LaunchDaemons/chat.finite.fragment-box-pf.plist` |
 
 **In the box:**
@@ -48,33 +49,35 @@ from its last save the next time it's used.
 Mac:
 
 ```sh
-limactl stop box
+sudo launchctl kickstart -k system/chat.finite.fragment-box-vm
 ```
 
-The LaunchAgent starts the VM again within a minute, and the box starts
-its services by itself.
+The VM shuts down cleanly and starts again within seconds, and the box
+starts its services by itself. Don't use `limactl stop box` while the
+LaunchDaemon runs: the LaunchDaemon starts the VM again at once, and
+`limactl stop` waits three minutes for a stop that never comes.
 
 **To stop the VM for longer** (to resize it, or before work on the Mac),
 stop Fragment in the box, then on the Mac:
 
 ```sh
-launchctl bootout gui/$(id -u)/chat.finite.fragment-box-vm
-limactl stop box
+sudo launchctl bootout system/chat.finite.fragment-box-vm
+limactl list                  # box: Stopped
 ```
 
 Start it again with:
 
 ```sh
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/chat.finite.fragment-box-vm.plist
+sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-box-vm.plist
 ```
 
 ## After a Mac restarts
 
 | | Comes back by itself? |
 |---|---|
-| Tailscale | Yes |
+| Tailscale | Yes, at boot |
 | The firewall rules (pf) | Yes, about 20 seconds after the Mac starts |
-| The VM | Once `fragment` is logged in: by automatic login, or after FileVault is unlocked (by `sudo fdesetup authrestart` for a planned reboot, or by a person at the Mac) |
+| The VM | Yes, at boot. With FileVault on, once the disk is unlocked: by `sudo fdesetup authrestart` for a planned reboot, or by a person at the Mac. Nobody needs to log in |
 | The engine, nginx, tsidp and Fragment | Yes, once the VM is up |
 | Agents' computers | Each starts again from its last save when it's next used |
 
@@ -140,7 +143,7 @@ Logs and anything built from source are left out
 **The Mac's own files** are outside the box, so its backups can't hold
 them: `~/fragment-box/box.yaml`, `/etc/pf.anchors/fragment-box`, and the
 two launchd files (`/Library/LaunchDaemons/chat.finite.fragment-box-pf.plist`
-and `~/Library/LaunchAgents/chat.finite.fragment-box-vm.plist`). They
+and `/Library/LaunchDaemons/chat.finite.fragment-box-vm.plist`). They
 change only when you change the install. Keep a copy of each with your
 offline copies, and update it after any change.
 
@@ -286,8 +289,8 @@ again. Step 3 below shows the commits the backup names.
    engine.
 6. **On a new Mac,** put back the Mac's own files from your copy. If the
    Mac's tailnet address differs from the backup's, put the new one in
-   `box.yaml` and the pf rules. Load the pf LaunchDaemon and the VM's
-   LaunchAgent as [Steps 8](install.md#step-8-the-front-door) and
+   the pf rules. Load the pf LaunchDaemon and the VM's
+   LaunchDaemon as [Steps 8](install.md#step-8-the-front-door) and
    [11](install.md#step-11-the-stack-as-a-service) do.
 7. **Start it all again,** in the box:
 
@@ -311,7 +314,7 @@ Once you're sure, delete the `.before-restore-*` folders.
    both would be the same `idp` device on the tailnet, and both would
    back up as the same box.
 2. Build the restore target on Studio B and restore onto it as above,
-   with Studio B's tailnet address in its `box.yaml` and pf rules.
+   with Studio B's tailnet address in its pf rules.
 3. In your tailnet policy, swap the addresses of `studio-a` and
    `studio-b` under `hosts`
    ([prepare.md](prepare.md#tailscale)).
@@ -419,7 +422,9 @@ Once a month, in a quiet hour, after a backup:
 
 - **macOS** on each Mac, by hand (General > Software Update), then a
   planned reboot ([After a Mac restarts](#after-a-mac-restarts)).
-- **Tailscale** on each Mac, from its menu.
+- **Tailscale** on each Mac, when Finite names a newer version: Step 1's
+  commands with that version as `T`, then `sudo tailscale up` again if
+  it asks. `install-system-daemon` replaces the running `tailscaled`.
 - **The box's Debian packages:** in the box, `sudo apt-get update &&
   sudo apt-get upgrade`, then restart the VM
   ([Start, stop and restart](#start-stop-and-restart)).

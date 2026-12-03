@@ -26,20 +26,20 @@ another machine or a disk you choose.
 
 ### FileVault and reboots
 
-The box starts when the `fragment` macOS user logs in. Choose one:
+Tailscale and the box start at boot, before anyone logs in, so no one
+needs to stay logged in to the Mac. Choose one:
 
 | | After a reboot | Data at rest |
 |---|---|---|
-| FileVault off, with automatic login of `fragment` | Comes back by itself | Not encrypted |
+| FileVault off | Comes back by itself | Not encrypted |
 | FileVault on | A planned reboot with `sudo fdesetup authrestart` comes back by itself. After an unplanned one (a power cut, a crash), the Mac waits at its unlock screen until a person at the Mac unlocks it | Encrypted |
 
 With FileVault on, `fragment` must be one of the users who can unlock
 the disk, and you run `fdesetup authrestart` as `fragment`. Screen
 Sharing can't reach the unlock screen: after an unplanned reboot, someone
-must be at the Mac. Whether a Mac logs `fragment` in by itself after
-`authrestart` depends on the Mac, so have someone at it for the first
-planned reboot ([Step 14](install.md#step-14-a-reboot-on-purpose)), and
-rely on it only once that has worked.
+must be at the Mac. Have someone at the Mac for the first planned reboot
+too ([Step 14](install.md#step-14-a-reboot-on-purpose)), in case it stops
+at the unlock screen.
 
 **Recommended:** FileVault on, a UPS on each Mac, and `sudo fdesetup
 authrestart` for every planned reboot.
@@ -132,6 +132,9 @@ advance, since some need a person at the Mac.
 - **People's devices are not tagged.** tsidp refuses sign-in from tagged
   devices. Leave Studio A untagged too: the box's calls to tsidp come
   from it.
+- **Tailscale's open-source `tailscaled` on both Macs,** not Tailscale's
+  Mac apps. It starts at boot, before anyone logs in; the apps connect
+  only once someone logs in ([Step 1](install.md#step-1-tailscale-each-mac)).
 - **MagicDNS on, and HTTPS certificates on** (admin console, DNS). Note
   that HTTPS certificates are public record, so your tailnet's name is
   too.

@@ -16,14 +16,14 @@ loaded.
 
 ```sh
 pmset -g | egrep 'sleep|autorestart'                       # sleep 0, autorestart 1
-/Applications/Tailscale.app/Contents/MacOS/Tailscale status
+tailscale status                                           # this Mac, online
 limactl list                                               # box: Running
 sudo pfctl -a com.apple/fragment-box -s nat                # the rdr line
 ```
 
-If the VM isn't running, nobody is logged in as `fragment`
-([After a reboot](#after-a-reboot-the-site-never-comes-back)). If pf's
-rules are missing, load them again:
+If the VM isn't running, read `~/fragment-box/vm.log` and start it
+again ([operate.md](operate.md#start-stop-and-restart)). If pf's rules
+are missing, load them again:
 `sudo launchctl kickstart -k system/chat.finite.fragment-box-pf`.
 
 ### The site answers `502 Bad Gateway`
@@ -52,8 +52,9 @@ once a week, contact Finite with the log.
 
 ### Studio A answers on port 443 from the office network
 
-**Cause:** the VM forwards ports to every address of the Mac. `box.yaml`
-is missing the `ignore` rules.
+**Cause:** the VM forwards ports to every address of the Mac:
+`box.yaml` is missing the `ignore` rules, or its port 8791 forward has a
+`hostIP` other than `127.0.0.1`.
 
 **Fix:** put [Step 2](install.md#step-2-the-linux-vm)'s `portForwards`
 in `~/fragment-box/lima-home/box/lima.yaml`, then restart the VM
@@ -64,20 +65,24 @@ in `~/fragment-box/lima-home/box/lima.yaml`, then restart the VM
 Find the first of these that matches:
 
 - **The Mac is at its FileVault unlock screen.** Someone must unlock it
-  at the Mac: Screen Sharing can't reach that screen. Unlocking as
-  `fragment` logs it in and starts the box. For planned reboots, use
-  `sudo fdesetup authrestart`, which unlocks FileVault once by itself.
-- **The Mac is at its login window** (FileVault off, and automatic login
-  of `fragment` isn't set). The VM starts only once `fragment` is logged
-  in. Log in at the Mac, or over Screen Sharing, and turn on automatic
-  login ([Step 0](install.md#step-0-macos-each-mac)).
+  at the Mac: Screen Sharing can't reach that screen. Once it's
+  unlocked, Tailscale and the box start by themselves. For planned
+  reboots, use `sudo fdesetup authrestart`, which unlocks FileVault once
+  by itself.
 - **The Mac stayed off after a power cut.** Set `sudo pmset -a
   autorestart 1`.
+- **The Mac isn't on the tailnet** (`tailscale status` fails, or the
+  admin console shows it offline). `sudo launchctl print
+  system/com.tailscale.tailscaled` should show `state = running`. If it
+  says the service isn't found, install it again from Step 1's build:
+  `sudo ~/fragment-box/tailscale/bin/tailscaled install-system-daemon`.
 - **`limactl list` shows `box` as Running, but the tailnet gets no
-  answer, and `lsof -nP -iTCP:8791 -sTCP:LISTEN` on the Mac shows
-  nothing.** The VM started before Tailscale had its tailnet address, so
-  the VM's port couldn't be opened on it. Restart the VM
-  ([operate.md](operate.md#start-stop-and-restart)).
+  answer, and `lsof -nP -iTCP:8791 -sTCP:LISTEN` on the Mac doesn't show
+  `127.0.0.1:8791`.** The VM's front door forwards to another address.
+  On a tailnet address it fails whenever the VM starts before Tailscale
+  has that address. Set the forward's `hostIP` to `127.0.0.1` in
+  `~/fragment-box/lima-home/box/lima.yaml`, use Step 8's pf rules, and
+  restart the VM ([operate.md](operate.md#start-stop-and-restart)).
 - **A macOS prompt asks whether `limactl` may accept incoming
   connections.** The application firewall is on. Allow `limactl` (System
   Settings > Network > Firewall > Options), or turn the firewall off.
@@ -295,13 +300,14 @@ shows the new size.
 
 ## macOS prompts
 
-### Tailscale won't connect after it's installed
+### `tailscale` shows another version, or says Tailscale is stopped while `tailscaled` runs
 
-**Cause:** macOS is waiting for someone to allow Tailscale's system
-extension and VPN configuration. Clicks over Screen Sharing may be
-ignored.
+**Cause:** one of Tailscale's Mac apps is installed too, and running: it
+starts when someone logs in. The `tailscale` command then talks to the
+app instead of to `tailscaled`.
 
-**Fix:** click Allow at the Mac itself.
+**Fix:** remove the app from Applications. Until then, call
+`tailscale --socket=/var/run/tailscaled.socket`.
 
 ### macOS asks for access to Desktop or Documents
 
