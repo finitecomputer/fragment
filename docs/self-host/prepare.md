@@ -114,7 +114,8 @@ run.
   but never smaller.
 - **Wired Ethernet** for both Macs, each with a fixed address on your
   office network (a DHCP reservation), so you can reach it there when the
-  tailnet can't.
+  tailnet can't. A Mac at its FileVault unlock screen can't sign in to a
+  network port that needs 802.1X: give the Macs ports that don't.
 - **A UPS** for each Mac. A power cut is a reboot.
 
 ## Each Mac's settings
