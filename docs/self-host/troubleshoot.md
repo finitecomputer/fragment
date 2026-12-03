@@ -273,6 +273,30 @@ it doesn't, check the name's DNS record, the certificate's names
 nginx server ([Step 8](install.md#step-8-the-front-door)). Then set
 `CODESTORAGE_API_URL` and restart Fragment.
 
+### After a restart, an agent's computer lost its latest work
+
+The agent's chat says its computer restarted, and that changes made
+before it stopped weren't kept.
+
+**Cause:** Fragment stopped without saving that computer first. See what
+the stop said, in the box:
+
+```sh
+journalctl -u fragment-box -o cat | grep 'fragment-box stop'
+```
+
+- Nothing: the unit has no `ExecStop` line (it was installed before it
+  had one), or the box stopped without stopping Fragment first, as in a
+  power cut ([operate.md](operate.md#after-a-mac-restarts)).
+- `not saved`, `failed` or `timed out` beside that computer, with why:
+  its save didn't finish before the stop went on.
+
+**Fix:** for a unit without it, add Step 11's `ExecStop` line and
+`TimeoutStopSec=900` to `/etc/systemd/system/fragment-box.service`
+([Step 11](install.md#step-11-the-stack-as-a-service)), then run `sudo
+systemctl daemon-reload`. For a save that didn't finish, send Finite
+the stop's lines.
+
 ### Every awake agent stopped at once
 
 **Cause:** the engine restarted, for an upgrade or after a crash.
