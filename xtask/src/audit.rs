@@ -75,12 +75,6 @@ pub const NPM_IGNORED: &[Ignored] = &[
         reason: "zod 4.5.4 under @cloudflare/sandbox 1.0.0, in the cell's bundle: an oversized collection can exhaust one isolate's memory, no disclosure; \
                  sandbox 1.0.3 fixes it and needs the computers' e2e (FIN-639)",
     },
-    Ignored {
-        lock: "templates/slides",
-        id: "GHSA-g3hv-75wg-m249",
-        reason: "minimatch 10 under shadcn's ts-morph, in the slides template's build: only a hostile glob pattern costs time, and the build's are its own; \
-                 no release of @open-slide/core takes a fixed one yet",
-    },
 ];
 
 /// `cargo xtask audit`.

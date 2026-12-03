@@ -889,6 +889,7 @@ both. `manifest.json`, as the mover writes it beside the zip (last).
 | `left_more` | `integer` or `null` | optional | Paths left behind past the list, if any. |
 | `old` | `string` | required |  |
 | `phase` | [`Phase`](#phase) | required |  |
+| `restricted_folders` | `array` of [`RestrictedBrain`](#restrictedbrain) | optional | Restricted folders of organization Brains carried in this stage (FIN-902): folders whose access on finite-brain is narrower than the full team, so the importer leaves them out of a wider team Brain by default unless explicitly included. |
 | `simplex` | `boolean` | optional | It carries its owner's SimpleX chat (docs/migrations.md, "SimpleX in a stage"), which runs only on a computer that stays on: its person's comped `seat` is made always-on as it completes. |
 | `zip_bytes` | `integer` | required | The zip's size and SHA-256 (hex). |
 | `zip_sha256` | `string` | required |  |
@@ -1238,6 +1239,26 @@ out. A report's answer: the move's state after it, its attempt, and whether this
 | `state` | [`MoveState`](#movestate) | required |  |
 | `taken` | `boolean` | required |  |
 
+### `RestrictedBrain`
+
+both. Restricted folders of one organization Brain carried in a stage (FIN-902).
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `brain` | `string` | required | The Brain's id (`workspace/finitebrain/<brain>`). |
+| `folders` | `array` of [`RestrictedFolder`](#restrictedfolder) | required | Folders whose audience is narrower than all members of the Brain. |
+| `members` | `integer` | required | Total members of the organization Brain on finite-brain. |
+
+### `RestrictedFolder`
+
+both. One folder of an organization Brain with narrower access than all members.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `access` | `string` | required | Access mode on finite-brain (`restricted`, `admin_only`, `owner`). |
+| `path` | `string` | required | Folder path relative to the Brain's root (no leading slash). |
+| `readers` | `array` of `string` | optional | Resolved emails (or user IDs when unresolved) granted access. |
+
 ### `Role`
 
 out. A member's role in a fragment. `Public` is the floor anyone who can see the fragment holds; the others are granted. Ordered weakest first.
@@ -1494,6 +1515,7 @@ out. The one statement of what a person's message may carry, as the deployment s
 | field | type | | |
 | --- | --- | --- | --- |
 | `filesPerMessage` | `integer` | required | `limits::FILES_PER_MESSAGE`. |
+| `storePartBytes` | `integer` or `null` | optional | One part's bytes for `fragment home files --store`, the same for every caller (person and agent alike) so a run resumed by someone else writes the same part paths (FIN-758): the deployment's person upload limit, capped at `limits::UPLOAD_MAX_BYTES_DEFAULT`. Add-only: absent from an older platform, where `--store` refuses before writing rather than risking mismatched part paths. |
 | `uploadMaxBytes` | `integer` | required | One file's bytes (`limits::UPLOAD_MAX_BYTES_DEFAULT` unless named). |
 
 ### `Urls`
