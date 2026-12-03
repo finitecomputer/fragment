@@ -133,6 +133,7 @@ URI cb52e475b42e59b99b31b6f1e20fe1668966e0c3079f50fb755a738262bf6257 /opt/hermes
 URI 7f935aceca16787b40d8d192fa7584099f02faf355d8e6046efc816da5936c34 /opt/hermes/.venv/lib/python3.14/site-packages/pydantic/__pycache__/networks.cpython-314.pyc
 URI ae7c9f95165aff0b836da5283e9c119d1c8d7ad9d169aba95874044b1b03fd55 /opt/hermes/.venv/lib/python3.14/site-packages/pydantic/__pycache__/networks.cpython-314.pyc
 URI ca89328d0d75906f2dab25fd971d5ff2333b6c5115178ceacc537b96d8c080e6 /opt/hermes/.venv/lib/python3.14/site-packages/pydantic/__pycache__/networks.cpython-314.pyc
+URI f0302187b30bca782fe0d3350698e95b0ac4d360ba06169abccb6f6ee65a5d50 /opt/hermes/.venv/lib/python3.14/site-packages/pydantic/__pycache__/networks.cpython-314.pyc
 URI 7f935aceca16787b40d8d192fa7584099f02faf355d8e6046efc816da5936c34 /opt/hermes/.venv/lib/python3.14/site-packages/pydantic/networks.py
 URI ae7c9f95165aff0b836da5283e9c119d1c8d7ad9d169aba95874044b1b03fd55 /opt/hermes/.venv/lib/python3.14/site-packages/pydantic/networks.py
 URI ca89328d0d75906f2dab25fd971d5ff2333b6c5115178ceacc537b96d8c080e6 /opt/hermes/.venv/lib/python3.14/site-packages/pydantic/networks.py
@@ -193,6 +194,7 @@ PrivateKey c0310f34e4f368828f3e5e7cfe13ac8f06002cccf2cd8a9344cc5fa0a7f772c4 /opt
 URI 96bd4525c39219955c0414226782a98b444f518ecb378ed7be8c3da4588c9d88 /opt/hermes/uv-cache/archive-v0/*/botocore/__pycache__/httpsession.cpython-314.pyc
 URI 3d6e008451b0edcc8d3524508217185561c5a2851b4379ecaeb228460d0f6f10 /opt/hermes/uv-cache/archive-v0/*/httpx/__pycache__/_urls.cpython-314.pyc
 URI 3d6e008451b0edcc8d3524508217185561c5a2851b4379ecaeb228460d0f6f10 /opt/hermes/uv-cache/archive-v0/*/httpx2/__pycache__/_urls.cpython-314.pyc
+URI 27e9df13fb76130ec4cd3e2137728321961e4820ad4cd685ddff90332e347da4 /opt/hermes/uv-cache/archive-v0/*/pydantic/__pycache__/networks.cpython-314.pyc
 URI 7f935aceca16787b40d8d192fa7584099f02faf355d8e6046efc816da5936c34 /opt/hermes/uv-cache/archive-v0/*/pydantic/__pycache__/networks.cpython-314.pyc
 URI ae7c9f95165aff0b836da5283e9c119d1c8d7ad9d169aba95874044b1b03fd55 /opt/hermes/uv-cache/archive-v0/*/pydantic/__pycache__/networks.cpython-314.pyc
 URI ca89328d0d75906f2dab25fd971d5ff2333b6c5115178ceacc537b96d8c080e6 /opt/hermes/uv-cache/archive-v0/*/pydantic/__pycache__/networks.cpython-314.pyc
