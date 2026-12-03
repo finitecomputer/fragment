@@ -205,6 +205,9 @@ jobs:
           - { arch: arm64, runner: ubuntu-24.04-arm }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
+    env:
+      # the tests' own `docker build` and `docker run` (support::platform)
+      FRAGMENT_DOCKER_PLATFORM: linux/${{ matrix.arch }}
     defaults:
       run:
         working-directory: images
@@ -257,9 +260,15 @@ jobs:
       matrix:
         include:
           - { arch: amd64, runner: ubuntu-24.04 }
-          - { arch: arm64, runner: ubuntu-24.04-arm }
+          # but `simplex_on_the_hermes_image`: its SimpleX lab (the people
+          # the agent talks with, tests/simplex/*.Dockerfile) is x86_64
+          # test fixtures, not the image under test
+          - { arch: arm64, runner: ubuntu-24.04-arm, skip: --skip simplex_on_the_hermes_image }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 40
+    env:
+      # the tests' own `docker build` and `docker run` (support::platform)
+      FRAGMENT_DOCKER_PLATFORM: linux/${{ matrix.arch }}
     defaults:
       run:
         working-directory: images
@@ -288,7 +297,7 @@ jobs:
       - name: disk, built
         run: docker system df; docker builder prune -af > /dev/null; df -h /
       - name: the Docker lane, the Hermes image's
-        run: cargo test -p fragment-bridge --test docker --locked -- --ignored --skip the_stub_image --show-output
+        run: cargo test -p fragment-bridge --test docker --locked -- --ignored --skip the_stub_image ${{ matrix.skip }} --show-output
         env:
           FRAGMENT_DOCKER_SKIP_BUILD: "1"
           RUST_BACKTRACE: "1"
