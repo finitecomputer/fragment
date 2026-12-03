@@ -16,7 +16,7 @@
 # Its layers, by how often each changes: a deploy pushes, and a computer's
 # first start after it pulls, only the layers that changed (a layer is
 # shared by digest while its build step is cached).
-#   1. The base (4.3 GB, 1.4 GB compressed): Hermes' image flattened, with
+#   1. The base (4.0 GB, 1.3 GB compressed): Hermes' image flattened, with
 #      everything pinned on it and our edits to it. It changes when a pin,
 #      document-requirements.txt or one of its steps changes.
 #   1b. SimpleX's core, `simplex-chat` (79.5 MB, 18.8 MB compressed), pinned
@@ -456,6 +456,24 @@ RUN mkdir -p /tmp/rh \
  && mkdir -p /run/computer /var/lib/fragment-run \
  && install -d -m 1777 /tmp/node-compile-cache \
  && test "$(stat -c '%a %u:%g' / /opt /opt/fragment /opt/hermes /opt/hermes/plugins /usr /usr/local /usr/local/bin | sort -u)" = '755 0:0'
+
+# What no computer reads leaves the base: every start that pulls the image
+# onto a host pays for its bytes (FIN-1035). That is Debian's documentation
+# (no man or info reader is installed), but each package's copyright file,
+# which the published image carries (#1675); and the message translations
+# in /usr/share/locale, but English's: the image has the C locales alone,
+# where gettext reads none. Hermes' own (/opt/hermes/locales) and
+# Chromium's (/usr/lib/chromium/locales) stay. About 180 MB, 75 MB
+# compressed. The build fails on a base with a man or info reader, or
+# another locale, and if a copyright file went.
+RUN ! command -v man && ! command -v info \
+ && test -z "$(locale -a | grep -vxE 'C|C\.utf8|POSIX')" \
+ && kept="$(find /usr/share/doc -name copyright | sort)" \
+ && find /usr/share/doc -mindepth 1 -type f ! -name copyright -delete \
+ && find /usr/share/doc -mindepth 1 -type d -empty -delete \
+ && find /usr/share/man /usr/share/info -mindepth 1 -delete \
+ && find /usr/share/locale -mindepth 1 -maxdepth 1 -type d ! -name en ! -name 'en[_@]*' -exec rm -r {} + \
+ && test "$(find /usr/share/doc -name copyright | sort)" = "$kept"
 
 # Our Hermes plugin, compiled as the base's bytecode is; it goes in layer 2.
 FROM hermes AS plugin
