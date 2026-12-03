@@ -111,6 +111,9 @@ df -h /                                                        # under 70% used
 free -m                                                        # memory left in the box
 openssl x509 -in /etc/nginx/fragment/fullchain.pem -noout -enddate   # more than 30 days away
 systemctl show -p Result fragment-box-backup fragment-box-backup-tidy  # Result=success twice
+systemctl is-active macrofiche                                 # active
+curl -s -o /dev/null -w '%{http_code}\n' https://code.example.net/api/repos   # 401: the code store answers
+du -sh ~/fragment-box/macrofiche/state                         # the apps' source: grows slowly
 ```
 
 On the Mac, Activity Monitor's Memory Pressure graph should stay green,
@@ -119,6 +122,29 @@ shows little memory free: that is expected.
 
 When a number is off, [troubleshoot.md](troubleshoot.md) says what it
 means.
+
+## The weekly code-store check
+
+Once a week, check that last night's backup holds every app's source,
+and that a repository reads back whole from it. In the box, as root:
+
+```sh
+sudo -i
+set -a; . /etc/fragment-box/backup/env; set +a
+S=/home/fragment.guest/fragment-box/macrofiche/state
+ls $S/repos/fragment-box | wc -l                                  # repositories on the box
+restic ls latest $S/repos/fragment-box | grep -c '\.git$'         # the same number in the backup
+R=$(ls -d $S/repos/fragment-box/*.git | shuf -n 1)                # one at random
+restic restore latest --target /var/tmp/code-check --include "$R"
+/home/fragment.guest/fragment-box/macrofiche/git-2.55.0/bin/git --git-dir="/var/tmp/code-check$R" fsck --strict && echo whole
+rm -rf /var/tmp/code-check
+```
+
+The two counts match, and `fsck` ends with `whole`. An app whose first
+file came after last night's backup isn't in it yet, so the box's count
+can be higher by that many. If `fsck` reports an error, check the
+snapshot before it the same way (`restic snapshots` lists them), and
+tell Finite.
 
 ## Backups
 
@@ -477,8 +503,10 @@ Once a month, in a quiet hour, after a backup:
   sudo apt-get upgrade`, then restart the VM
   ([Start, stop and restart](#start-stop-and-restart)).
 
-Upgrade Fragment, celld and the engine only as Finite's releases say
-([Upgrades](#upgrades)).
+Upgrade Fragment, celld, macrofiche and the engine only as Finite's
+releases say ([Upgrades](#upgrades)). A new macrofiche release is
+Upgrades' step 4: its git and its binary built at the new commit while
+Fragment and macrofiche are stopped.
 
 ## Never run these
 
