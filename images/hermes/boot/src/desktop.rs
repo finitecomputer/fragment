@@ -79,23 +79,41 @@ pub const CLOSE_MS_MAX: u64 = 10_000;
 /// share one user, so one could point its link at another's profile; the
 /// boot, as root, never acts on that. Then Chromium's own `SingletonLock`
 /// there (`<host>-<pid>`) names it, as `proc` (`/proc`) has it: a live
-/// process, no zombie, whose command line names that browser profile and is
-/// not one of its helpers (`--type=`). A pid the lock names that is now
-/// another process's is none.
+/// browser on that profile (`live_browser`). A pid the lock names that is
+/// now another process's is none.
 pub fn browser_pid(profile: &Path, own: &Path, proc: &Path) -> Option<u32> {
     let link = profile.join(hermes::BROWSER_PROFILE);
     let real = std::fs::canonicalize(&link).ok()?;
     if real != own && real != link {
         return None;
     }
-    let lock = std::fs::read_link(real.join("SingletonLock")).ok()?;
-    let pid: u32 = lock.to_string_lossy().rsplit_once('-')?.1.parse().ok()?;
+    let lock = std::fs::read_link(real.join(SINGLETON[0])).ok()?;
+    let pid = lock_pid(&lock.to_string_lossy())?;
+    live_browser(proc, pid, &[link.as_path(), real.as_path()]).then_some(pid)
+}
+
+/// Chromium's singleton in a browser profile (its
+/// `chrome/browser/process_singleton_posix.cc`), each a link: the lock to
+/// `<host>-<pid>`, the browser that holds the profile; the socket and the
+/// cookie into that browser's own directory in `/tmp`. The lock first: it
+/// is what the next browser reads.
+pub const SINGLETON: [&str; 3] = ["SingletonLock", "SingletonSocket", "SingletonCookie"];
+
+/// The pid a `SingletonLock` names (`<host>-<pid>`; a host may hold `-`).
+fn lock_pid(lock: &str) -> Option<u32> {
+    lock.rsplit_once('-')?.1.parse().ok()
+}
+
+/// Whether `pid`, as `proc` (`/proc`) has it, is a live browser, no zombie
+/// and not one of its helpers (`--type=`), whose command line names one of
+/// `dirs` as its browser profile.
+fn live_browser(proc: &Path, pid: u32, dirs: &[&Path]) -> bool {
     let at = proc.join(pid.to_string());
-    let stat = std::fs::read_to_string(at.join("stat")).ok()?;
+    let Ok(stat) = std::fs::read_to_string(at.join("stat")) else { return false };
     if stat.rsplit_once(") ").is_none_or(|(_, rest)| rest.starts_with('Z')) {
-        return None;
+        return false;
     }
-    let cmdline = std::fs::read(at.join("cmdline")).ok()?;
+    let Ok(cmdline) = std::fs::read(at.join("cmdline")) else { return false };
     let mut args: Vec<String> = cmdline.split(|b| *b == 0).filter(|a| !a.is_empty()).map(|a| String::from_utf8_lossy(a).into_owned()).collect();
     // Chromium rewrites its process title: its arguments then read as one,
     // joined by spaces (as psutil, Hermes' reader, splits them again)
@@ -103,8 +121,80 @@ pub fn browser_pid(profile: &Path, own: &Path, proc: &Path) -> Option<u32> {
         args = title.split(' ').map(str::to_string).collect();
     }
     // named as given, never by resolving a path the agent can link
-    let ours = args.iter().any(|a| a.strip_prefix("--user-data-dir=").is_some_and(|dir| Path::new(dir) == link || Path::new(dir) == real));
-    (ours && !args.iter().any(|a| a.starts_with("--type="))).then_some(pid)
+    let ours = args.iter().any(|a| a.strip_prefix("--user-data-dir=").is_some_and(|dir| dirs.contains(&Path::new(dir))));
+    ours && !args.iter().any(|a| a.starts_with("--type="))
+}
+
+/// Removes the Chromium singleton (`SINGLETON`) in the browser profile
+/// `dir` when its lock names no browser alive now (FIN-1054), and says what
+/// the lock named. A save keeps the profile as it was, its lock with it: a
+/// computer stopped with its browser up (a stop cut short, or a sleep
+/// within its desktop's idle bound) starts again with a lock naming the
+/// last life's host and pid, and that lock kept the browser from starting
+/// in every life after it. Chromium takes a lock of another host for a
+/// browser on another computer (a dialog that no one answers), Hermes'
+/// launcher for one in another environment, and a lock whose pid is now
+/// another Chromium's for that one. So a lock stays only while its pid is
+/// a live browser here on this profile (`live_browser`, by the names
+/// `names` it is launched with), as Chromium and Hermes' launcher read a
+/// local holder; at a start no browser runs, and every lock goes. `dir` is
+/// opened as itself, never through a link (the agent's: the boot, as root,
+/// never acts through one), and only links are removed, as Chromium makes
+/// them.
+pub fn unlock_stale(dir: &Path, names: &[&Path], proc: &Path) -> std::io::Result<Option<String>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let opened =std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(dir);
+    let dir = match opened {
+        Ok(d) => d,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let Some(lock) = link_at(&dir, SINGLETON[0])? else { return Ok(None) };
+    if lock_pid(&lock).is_some_and(|pid| live_browser(proc, pid, names)) {
+        return Ok(None);
+    }
+    for name in SINGLETON {
+        if link_at(&dir, name)?.is_some() {
+            unlink_at(&dir, name)?;
+        }
+    }
+    Ok(Some(lock))
+}
+
+/// What the link `name` in the directory `dir` points to; None when there
+/// is none, or it is not a link.
+fn link_at(dir: &std::fs::File, name: &str) -> std::io::Result<Option<String>> {
+    use std::os::fd::AsRawFd;
+    let name = std::ffi::CString::new(name).map_err(std::io::Error::other)?;
+    let mut to = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: an open directory's fd, a NUL-terminated name, and a buffer of
+    // the length given; readlinkat never writes past it.
+    let n = unsafe { libc::readlinkat(dir.as_raw_fd(), name.as_ptr(), to.as_mut_ptr().cast(), to.len()) };
+    if n < 0 {
+        let e = std::io::Error::last_os_error();
+        return match e.raw_os_error() {
+            Some(libc::ENOENT | libc::EINVAL) => Ok(None),
+            _ => Err(e),
+        };
+    }
+    to.truncate(n as usize);
+    Ok(Some(String::from_utf8_lossy(&to).into_owned()))
+}
+
+/// Removes the entry `name` (not a directory) from the directory `dir`; one
+/// already gone is no error.
+fn unlink_at(dir: &std::fs::File, name: &str) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let name = std::ffi::CString::new(name).map_err(std::io::Error::other)?;
+    // SAFETY: an open directory's fd and a NUL-terminated name; unlinkat
+    // never follows the name, a link itself is what goes.
+    if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } < 0 {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::ENOENT) {
+            return Err(e);
+        }
+    }
+    Ok(())
 }
 
 /// Closes `profile`'s desktop browser, if it has one, as a person closing
@@ -327,6 +417,92 @@ mod tests {
         assert_eq!(close_browser(&profile, &own, proc).await, Some(true), "with no DevTools socket of its own: closed by its signal, and waited for");
         assert_eq!(std::os::unix::process::ExitStatusExt::signal(&waited.await.unwrap()), Some(libc::SIGTERM));
         assert_eq!(close_browser(&profile, &own, proc).await, None, "replay: none left to close");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Goal (FIN-1054): a lock that a browser of an earlier life left in a
+    /// saved profile never keeps the next life's browser from starting.
+    /// Valid: a lock naming no live browser on that profile (another host's
+    /// with a pid no process has, a zombie, a pid now another profile's
+    /// browser or a helper) goes with its socket and cookie, and says what
+    /// it named. Invalid: a live browser's own lock stays, by either name it
+    /// is launched with; a profile that is a link (the agent's) is never
+    /// acted through; a lock that is not a link is not Chromium's, and
+    /// stays. Replay: nothing left, nothing done.
+    #[test]
+    fn a_lock_no_live_browser_holds_goes_before_a_browser_starts() {
+        let root = std::env::temp_dir().join(format!("unlock-browser-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let own = root.join("work/browser-profile");
+        let link = root.join("profile/bot-desktop/browser-profile");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&own, &link).unwrap();
+        let names = [link.as_path(), own.as_path()];
+        let fake = root.join("proc");
+        let process = |pid: u32, state: char, args: &[&str]| {
+            let at = fake.join(pid.to_string());
+            std::fs::create_dir_all(&at).unwrap();
+            std::fs::write(at.join("stat"), format!("{pid} (chromium) {state} 1 1")).unwrap();
+            std::fs::write(at.join("cmdline"), args.iter().map(|a| format!("{a}\0")).collect::<String>()).unwrap();
+        };
+        let left = || SINGLETON.iter().filter(|n| std::fs::symlink_metadata(own.join(n)).is_ok()).count();
+        // as Chromium leaves them: the lock to its host and pid, the socket
+        // and cookie into its own directory in /tmp
+        let locked = |lock: &str| {
+            for (name, to) in SINGLETON.iter().zip([lock, "/tmp/.org.chromium.Chromium.Xa1b2c/SingletonSocket", "/tmp/.org.chromium.Chromium.Xa1b2c/SingletonCookie"]) {
+                let _ = std::fs::remove_file(own.join(name));
+                std::os::unix::fs::symlink(to, own.join(name)).unwrap();
+            }
+        };
+        assert_eq!(unlock_stale(&root.join("none"), &names, &fake).unwrap(), None, "no profile yet");
+        assert_eq!(unlock_stale(&own, &names, &fake).unwrap(), None, "no lock");
+
+        // the last life's, of another host: gone, with its socket and cookie
+        locked("celld-f91c93a0-412");
+        assert_eq!(unlock_stale(&own, &names, &fake).unwrap().as_deref(), Some("celld-f91c93a0-412"));
+        assert_eq!(left(), 0, "its socket and cookie go with it");
+        assert_eq!(unlock_stale(&own, &names, &fake).unwrap(), None, "replay: nothing left");
+        // a live browser's own, launched by the profile's name or its work's: kept
+        process(41, 'S', &["/usr/lib/chromium/chromium", "--no-sandbox", &format!("--user-data-dir={}", link.display())]);
+        locked("box-41");
+        assert_eq!(unlock_stale(&own, &names, &fake).unwrap(), None);
+        assert_eq!(left(), 3, "a live browser's lock stays");
+        process(46, 'S', &[&format!("/usr/lib/chromium/chromium --user-data-dir={} about:blank", own.display())]);
+        locked("box-46");
+        assert_eq!(unlock_stale(&own, &names, &fake).unwrap(), None);
+        assert_eq!(left(), 3, "its rewritten title names it too");
+        // a pid of this life that is not that browser: stale
+        for (pid, state, args, what) in [
+            (42, 'S', vec!["/usr/lib/chromium/chromium".to_string(), "--user-data-dir=/data/work/fred--k3x9/browser-profile".into()], "another profile's browser"),
+            (43, 'S', vec!["/usr/lib/chromium/chromium".into(), "--type=renderer".into(), format!("--user-data-dir={}", link.display())], "a helper"),
+            (44, 'Z', vec![], "a zombie"),
+            (45, 'S', vec!["/usr/bin/python3".into()], "another program"),
+        ] {
+            process(pid, state, &args.iter().map(String::as_str).collect::<Vec<_>>());
+            locked(&format!("box-{pid}"));
+            assert_eq!(unlock_stale(&own, &names, &fake).unwrap(), Some(format!("box-{pid}")), "{what}");
+            assert_eq!(left(), 0, "{what}");
+        }
+        // a lock of no pid at all, as no Chromium writes it: stale
+        locked("box");
+        assert_eq!(unlock_stale(&own, &names, &fake).unwrap().as_deref(), Some("box"));
+        // and by this machine's own /proc: a pid whose process has ended
+        let mut done = std::process::Command::new("true").spawn().unwrap();
+        let pid = done.id();
+        done.wait().unwrap();
+        locked(&format!("box-{pid}"));
+        assert_eq!(unlock_stale(&own, &names, Path::new("/proc")).unwrap(), Some(format!("box-{pid}")));
+
+        // never through a link: the agent's own profile made a link elsewhere
+        locked("old-412");
+        assert!(unlock_stale(&link, &names, &fake).is_err(), "a profile that is a link is refused");
+        assert_eq!(left(), 3, "nothing removed through it");
+        // a lock that is not a link is no lock of Chromium's, and stays
+        let _ = std::fs::remove_file(own.join(SINGLETON[0]));
+        std::fs::write(own.join(SINGLETON[0]), "not a link").unwrap();
+        assert_eq!(unlock_stale(&own, &names, &fake).unwrap(), None);
+        assert_eq!(left(), 3);
         let _ = std::fs::remove_dir_all(&root);
     }
 

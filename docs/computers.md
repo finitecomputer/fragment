@@ -1567,7 +1567,11 @@ What our Hermes image guarantees beyond the contract:
   `browser_exec` share one regular Chromium and one saved profile per
   agent, which shows pages `navigator.webdriver` false, as a person's own
   browser does. It stays up as long as its desktop, whose idle stop closes
-  it first, as a person would, its cookies written. A link opened on the
+  it first, as a person would, its cookies written. A computer saved or
+  stopped with it up keeps Chromium's lock in that profile, naming a
+  browser of its last life, which kept every later browser from starting
+  (FIN-1054): each start removes a lock no live browser holds before
+  anything starts one (`desktop::unlock_stale`). A link opened on the
   desktop (a terminal's sign-in, `xdg-open`) opens there too: it is the
   desktop's default web browser, so no dialog asks which (FIN-351).
 

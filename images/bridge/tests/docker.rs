@@ -2548,6 +2548,66 @@ async fn a_regular_browser_is_shared_by_the_desktop_and_tools() {
     assert!(cookie.contains("cookie-kept"), "the cookie survives a computer restart: {cookie}; {navigated}");
 }
 
+/// Goal (FIN-1054): a browser lock saved with the agent's profile never
+/// keeps its browser from starting in the next life. A computer saved with
+/// its browser up (a sleep within its desktop's idle bound, or a stop cut
+/// short) wakes in another container, another host, its profile carrying
+/// Chromium's `SingletonLock` with the last host's name and pid. Before the
+/// boot removed it (`desktop::unlock_stale`), that wake's first browse
+/// failed (Hermes' launcher: "in use by a Chromium in another
+/// environment"), and so did every browse after it, until the agent deleted
+/// the lock itself. Method: a browse, then the platform's hold and save
+/// with the browser up, the container killed, and a new one woken from the
+/// save, whose first browse is asked of it (also timed: the first
+/// navigation of a life, FIN-1054's second half).
+/// (`FRAGMENT_DOCKER_SKIP_BUILD=1 FRAGMENT_DOCKER_HERMES_TAG=<an image>`
+/// runs this against another image.)
+#[tokio::test]
+#[ignore = "needs Docker: cargo test -p fragment-bridge --test docker -- --ignored"]
+async fn a_saved_browser_lock_never_keeps_the_next_lifes_browser_from_starting() {
+    let (fake, model, chat, c) = hermes_running().await;
+    let profile = "juniper--k3x9";
+    let t = Instant::now();
+    let navigated = tool_said(&fake, &chat, &c, "browse: https://example.com").await;
+    eprintln!("lock: the first life's first browse (its browser started) took {} ms: {navigated}", t.elapsed().as_millis());
+    let lock = format!("/data/work/{profile}/browser-profile/SingletonLock");
+    let held = c.exec_out(&["readlink", &lock]).trim().to_string();
+    let host = c.exec_out(&["hostname"]).trim().to_string();
+    assert!(desktop_browser(&c, profile).is_object() && held.starts_with(&format!("{host}-")), "its browser up, its lock naming this host: {held:?} ({host}); {navigated}");
+
+    // its sleep with the browser up: held, saved, then the container gone
+    let left_out = hold(&c).unwrap_or_else(|| panic!("no answer to the hold; {}", told(&fake, &chat, &c)));
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("browser-lock");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let save = dir.join("asleep.tar");
+    save_data(&c, &left_out, &save);
+    assert!(Command::new(docker()).args(["kill", "--signal", "KILL", &c.id]).output().expect("docker runs").status.success());
+    drop(c);
+    fake.until(30_000, "its sockets closed", |w| w.live_sockets() == 0).await;
+
+    // the next life: another container, another host, woken from the save
+    let c = Container::run(&hermes_tag(), fake.addr.port(), model.addr.port(), &[("RESTORE_PENDING", "1")]);
+    c.restore(&save);
+    assert_eq!(c.exec_out(&["readlink", &lock]).trim(), held, "the save carries the last life's lock");
+    let (code, said) = c.exec_code(&["/usr/local/bin/computer-check"]);
+    assert_eq!(code, 0, "the save checks: {said}");
+    assert!(c.exec(&["touch", "/run/computer/restored"]));
+    within(&fake, &chat, &c, 180_000, "Hermes' bridge to follow its chat again", |w| w.live_sockets() >= 2).await;
+    let t = Instant::now();
+    let navigated = tool_said(&fake, &chat, &c, "browse: https://example.com").await;
+    let took = t.elapsed();
+    let browser = desktop_browser(&c, profile);
+    let title = tool_said(&fake, &chat, &c, "inspect browser: document.title").await;
+    eprintln!("lock: the next life's first browse took {} ms: {navigated}; the page's title: {title}", took.as_millis());
+    assert!(browser.is_object() && title.contains("Example Domain"), "the next life's first browse starts its browser and opens the page: {browser}; {navigated}; {title}\n{}", told(&fake, &chat, &c));
+    let now = c.exec_out(&["readlink", &lock]).trim().to_string();
+    assert!(now != held && now.starts_with(&format!("{}-", c.exec_out(&["hostname"]).trim())), "this life's browser holds the profile: {now:?}");
+    let unlocked: Vec<serde_json::Value> = events_since(&c.logs(), 0).into_iter().filter(|e| e["event"] == "profile.browser_unlocked").collect();
+    assert_eq!(unlocked.len(), 1, "the boot removed the last life's lock once: {unlocked:?}");
+    assert_eq!((unlocked[0]["agent"].as_str(), unlocked[0]["lock"].as_str()), (Some(profile), Some(held.as_str())));
+}
+
 /// A page server on the computer (127.0.0.1:8770): `/set?v=<v>` sets the
 /// cookie `fresh=<v>` (an hour), and `/get` names the cookie it was sent in
 /// its title.
