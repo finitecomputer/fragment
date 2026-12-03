@@ -531,6 +531,57 @@ fn start(config: &Config, release: &Release, state: &State, tools: &devstack::ce
     }
 }
 
+/// How long `stop` waits for the cell: its restarts' own bound (14
+/// minutes: admin/running.rs `WAIT_MS`) and a margin, inside the unit's
+/// stop bound (`TimeoutStopSec`, 15 minutes: install.md Step 11), which
+/// celld's own stop then fits.
+pub const STOP_WAIT: Duration = Duration::from_secs(14 * 60 + 30);
+
+/// What became of the box's running computers at `stop`: one line each,
+/// and whether every one was saved.
+pub struct Stopped {
+    pub lines: Vec<String>,
+    pub all_saved: bool,
+}
+
+/// `fragment-box stop`, the unit's `ExecStop`, which runs before its stop
+/// signal reaches celld: the cell restarts every running computer as its
+/// owner would (`POST /api/admin/computers/restart-running`, signed with
+/// the box's own operator key), so what each did since its last save is
+/// saved, and each starts again from it when the box does. A box whose
+/// platform does not answer runs no computer: nothing to save.
+pub fn stop(config: &Config) -> Result<Stopped> {
+    let state = State { root: config.state_dir.clone() };
+    let secret = fs::read_to_string(state.operator_key()).with_context(|| format!("read {} (the box's operator key, made at its first start)", state.operator_key().display()))?;
+    let keys = fragment_nip98::Keys::from_secret_hex(secret.trim()).with_context(|| format!("{} holds an operator key (64 hex)", state.operator_key().display()))?;
+    let url = format!("{}/api/admin/computers/restart-running", config.platform_url.trim_end_matches('/'));
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
+    let client = reqwest::blocking::Client::builder().timeout(STOP_WAIT).build()?;
+    let res = match client.post(&url).header(reqwest::header::AUTHORIZATION, keys.header("POST", &url, b"", now)).send() {
+        Ok(res) => res,
+        Err(e) if e.is_connect() => return Ok(Stopped { lines: vec![format!("{url} does not answer: Fragment runs no computer to save")], all_saved: true }),
+        Err(e) => return Err(e).with_context(|| format!("POST {url}")),
+    };
+    let status = res.status();
+    let text = res.text().with_context(|| format!("POST {url}"))?;
+    anyhow::ensure!(status.is_success(), "POST {url}: {status}: {}", text.chars().take(300).collect::<String>());
+    let answer: serde_json::Value = serde_json::from_str(&text).with_context(|| format!("POST {url} answered no JSON"))?;
+    let computers = answer["computers"].as_array().cloned().unwrap_or_default();
+    let mut lines = vec![format!("{} running computer{} restarted in {} ms", computers.len(), if computers.len() == 1 { "" } else { "s" }, answer["ms"])];
+    let mut all_saved = true;
+    for c in &computers {
+        let outcome = c["outcome"].as_str().unwrap_or("?");
+        all_saved &= outcome == "saved";
+        let what = match (outcome, c["save"].as_u64(), c["why"].as_str()) {
+            ("saved", Some(n), _) => format!("saved (save {n})"),
+            (o, _, Some(why)) => format!("{} ({why})", o.replace('_', " ")),
+            (o, _, None) => o.replace('_', " "),
+        };
+        lines.push(format!("{} of {}: {what}", c["computer"].as_str().unwrap_or("?"), c["person"].as_str().unwrap_or("?")));
+    }
+    Ok(Stopped { lines, all_saved })
+}
+
 /// What `fragment-box check` says of a config and a release, having read
 /// every file the config names and asked the engine: the plan, or why not.
 pub fn check(config: &Config, release: &Release) -> Result<Vec<String>> {
