@@ -134,7 +134,10 @@ it, the offer's cover stands aside: it is answered there.
   agent whose home was its SimpleX chat ran there, archived, while Open
   chat opened its own chat). The move keeps it (the offer's `chat`) and
   its routine names it, so it runs there whatever the agent's home and
-  whatever its computer's bridge. Each row with a new agent (the offer's
+  whatever its computer's bridge. A chat deleted, or the agent out of it,
+  by the time its routine is sent is let go: the routine names none, and
+  runs in the agent's home. Staff's `restart-old`, which lets the agent
+  go, lets its chat go too. Each row with a new agent (the offer's
   `agent`) has Open chat, that chat; a move whose Yes named none (one
   from before, or a page that knew no chat) ran in its agent's home, as
   any routine naming no chat does, and opens that. A chat its person no

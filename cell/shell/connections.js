@@ -724,9 +724,9 @@ export function createAgentHomes({ el, icon, named, actionLine, settingLabel, mo
   // Where a routine of `agent`'s naming no chat runs now, as its bridge
   // homes one (`driver.rs` `home_of`): its home chat, once its home is
   // known (read from agent.json while unknown) and, a SimpleX home, its
-  // door looked for; null until then, never a guess. A move whose Yes
-  // named no chat ran there. Each answer draws `/move` again
-  // (`onHomeChange`).
+  // door found or found to be none; null until then, and while a look
+  // that failed is asked again, never a guess. A move whose Yes named no
+  // chat ran there. Each answer draws `/move` again (`onHomeChange`).
   const routineChatOf = (agent) => {
     if (!homes.has(agent)) {
       if (own(byName(agent) ?? {})) readHome(agent);
@@ -734,7 +734,8 @@ export function createAgentHomes({ el, icon, named, actionLine, settingLabel, mo
     }
     if (homes.get(agent) === "simplex") {
       lookForDoor(agent);
-      if (!doorLooks.has(agent)) return null;
+      const look = doorLooks.get(agent);
+      if (!look || look.failed || looking.has(agent)) return null;
     }
     const home = homeChatOf(agent);
     return inIt(agent, home) ? home : null;

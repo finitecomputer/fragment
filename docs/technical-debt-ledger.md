@@ -12,8 +12,9 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
 - **Shortcut:** the chat a move's Yes named for its import (FIN-702) is
   kept in the Migrations object's `meta`, `chat:<old>`, not in a `chat`
   column of `moves` (cell/src/migrations.rs `chat_key`). A Yes that binds
-  its agent writes it (or lets one go) in its transaction; a forgotten
-  move lets it go; the routine and the offer read it.
+  its agent writes it (or lets one go) in its transaction; a move that
+  lets its agent go, or is forgotten, lets it go; the routine reads it,
+  letting go one that holds the import no more, and the offer reads it.
 - **Why:** a Migrations step would have the object refuse the release
   before, and production keeps its rollback (docs/MODEL.md, "Schemas").
   The release before reads no such row: its routines name no chat and

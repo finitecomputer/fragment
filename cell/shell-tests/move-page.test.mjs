@@ -707,7 +707,41 @@ test("Use an existing agent: reveals its chat once Yes lands, never on failure",
   assert.deepEqual(yes.body, { agent: "npub1pip", chat: "pip-chat--a1b2" }, "its Yes names the chat its import is to run in");
   yes.ok({ state: "asked" });
   await settle();
-  assert.deepEqual(p.revealed, ["pip-chat--a1b2"], "revealed once Yes landed");
+  assert.deepEqual(p.revealed, [], "nothing revealed before the move is read");
+  p.next("GET", "/api/migrations/offers").ok({ offers: [offer("a", "asked", "Pausing Old a for its upgrade…", { agent: "npub1pip", chat: "pip-chat--a1b2" })] });
+  await settle();
+  assert.deepEqual(p.revealed, ["pip-chat--a1b2"], "the chat the move keeps, revealed once Yes landed");
+});
+
+// Codex's review of #1637: two tabs' Yes into Pip, each naming a chat. The
+// move keeps the first that landed; a later one into the same agent
+// changes nothing, so this tab reveals the chat the move kept, not its own.
+test("a Yes another tab's beat into the same agent reveals the chat the move keeps, never the one this tab named", async (t) => {
+  const own = { ...pip(), chats: new Map([["npub1pip", "pip-chat--a1b2"]]) };
+  const p = page(t, own);
+  const agents = [["pip--a1b2", { tier: "standard" }]];
+  await opened(p, agents);
+  p.choose("a", "Use Pip");
+  await upgraded(p, agents);
+  p.next("POST", "/api/migrations/offers/a/yes").ok({ state: "asked" });
+  await settle();
+  p.next("GET", "/api/migrations/offers").ok({ offers: [offer("a", "asked", "Pausing Old a for its upgrade…", { agent: "npub1pip", chat: "pip-simplex--d1d2" })] });
+  await settle();
+  assert.deepEqual(p.revealed, ["pip-simplex--d1d2"]);
+});
+
+// A move staff set back (`restart-old`: its agent let go) keeps no chat
+// to open while it is asked again, its next Yes under way.
+test("a move with no agent bound offers no Open chat, whatever chat its offer names", async (t) => {
+  const own = { ...pip(), chats: new Map([["npub1pip", "pip-chat--a1b2"]]) };
+  const p = page(t, own);
+  const agents = [["pip--a1b2", { tier: "standard" }]];
+  const offers = [offer("a", "open", READY, { chat: "pip-chat--a1b2" })];
+  await opened(p, agents, offers);
+  p.choose("a", "Use Pip");
+  await upgraded(p, agents, offers);
+  assert.deepEqual(p.rows()[0].words.slice(0, 2), ["Old a", "Starting Old a's upgrade…"], "its Yes under way");
+  assert.deepEqual(p.rows()[0].buttons, [], "and no Open chat");
 });
 
 // FIN-702: on a fresh `/move` load, a completed move whose only chat is a

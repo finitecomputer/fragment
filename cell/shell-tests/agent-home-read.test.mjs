@@ -286,3 +286,48 @@ test("an agent whose home is its own chat: its routines run there", async () => 
   await settle();
   assert.equal(w.homes.routineChatOf(AGENT.fragment)?.name, ownChat.name);
 });
+
+// Codex's review of #1637: a door look that failed says nothing of where
+// a routine ran, nor does one asked again until it answers: no chat then.
+test("a SimpleX home whose door look failed, or is asked again, names no chat until a look answers", async () => {
+  const ownChat = chat("maple-chat--g7h8");
+  const door = chat("maple-simplex-2--d1d2");
+  const clock = { t: 1_000_000 };
+  const answers = [];
+  globalThis.document = { querySelectorAll: () => [] };
+  const reads = [];
+  const homes = createAgentHomes({
+    el: (tag, cls, text) => new Node(tag, cls, text),
+    icon: () => new Node("svg"),
+    named: (n) => n,
+    actionLine: () => new Node("div"),
+    settingLabel: () => new Node("label"),
+    modelOption: (value, text) => Object.assign(new Node("option", null, text), { value }),
+    savePick: async () => {},
+    agents: () => new Map([[AGENT.identity, AGENT]]),
+    chats: () => [ownChat, door],
+    own: () => true,
+    labelOf: (name) => name.split("--")[0],
+    byName: () => ({}),
+    titleOf: () => "Maple",
+    agentsOwnChat: () => ownChat,
+    agentJson: () => new Promise((done) => { reads.push((j) => done(j)); }),
+    writeAgentJson: async () => {},
+    renderChats: () => {},
+    readDoor: () => new Promise((ok, fail) => answers.push({ ok, fail })),
+    now: () => clock.t,
+  });
+  assert.equal(homes.routineChatOf(AGENT.fragment), null);
+  reads[0]({ home: "simplex" });
+  await settle();
+  assert.equal(homes.routineChatOf(AGENT.fragment), null, "its door looked for");
+  answers[0].fail(Object.assign(new Error("refused"), { status: 503 }));
+  await settle();
+  assert.equal(homes.routineChatOf(AGENT.fragment), null, "its look failed: no chat, not its own chat");
+  clock.t += 30_000;
+  assert.equal(homes.routineChatOf(AGENT.fragment), null, "asked again: no chat while it is out");
+  assert.equal(answers.length, 2, "asked again");
+  answers[1].ok(ITS);
+  await settle();
+  assert.equal(homes.routineChatOf(AGENT.fragment)?.name, door.name, "found: its SimpleX door");
+});

@@ -45,7 +45,7 @@ use worker::*;
 
 use crate::config::Config;
 use crate::error::{CellError, CellResult};
-use crate::fragment::calls::Routine;
+use crate::fragment::calls::{LifeOf, Routine, Whose};
 use crate::js;
 
 /// The one object's name.
@@ -1416,10 +1416,32 @@ impl MigrationsCell {
         if m.state != MoveState::Importing || m.stage().as_deref() != Some(stage) {
             return Ok(());
         }
-        let chat = self.parts().meta(&chat_key(&m.old))?;
+        // the chat its Yes named while it still holds the import: deleted,
+        // or the agent out of it, since, it is let go, and the routine runs
+        // in the agent's home, which `/move` then opens
+        let chat = match self.parts().meta(&chat_key(&m.old))? {
+            Some(chat) if self.holds(&chat, agent, &m.workos_id).await? => Some(chat),
+            Some(chat) => {
+                console_log!("migrations.chat-let-go: {stage}: {chat} holds its import no more");
+                self.parts().name_chat(&m.old, None)?;
+                None
+            }
+            None => None,
+        };
         let fragment = agent_fragment(&self.env, agent).await?;
         let key = m.routine_key().ok_or_else(|| CellError::host(format!("{stage} is no import's")))?;
         crate::fragment::call(&self.env, &fragment, &Routine { key, text: machine::routine_text(stage), chat }).await
+    }
+
+    /// Whether `chat` can hold a move's import: a life of it stands, its
+    /// person's (the WorkOS user's), with the move's `agent` in it.
+    async fn holds(&self, chat: &str, agent: &str, workos_id: &str) -> CellResult<bool> {
+        let Some(person) = self.parts().person_of(workos_id)? else { return Ok(false) };
+        if crate::fragment::call(&self.env, chat, &LifeOf {}).await?.is_none() {
+            return Ok(false);
+        }
+        let whose = crate::fragment::call(&self.env, chat, &Whose { principal: agent.to_string() }).await?;
+        Ok(whose.member && whose.owner == person)
     }
 
     fn cutoff_ms(&self) -> Option<i64> {
@@ -1570,6 +1592,11 @@ impl Parts {
         let mut binds = Self::binds(&s.to);
         binds.push(text_value(&s.to.old));
         self.exec(UPDATE_MOVE, binds)?;
+        // its chat is its agent's binding's: let go with it (staff's
+        // `restart-old`)
+        if s.to.agent.is_none() {
+            self.name_chat(&s.to.old, None)?;
+        }
         self.changed.borrow_mut().push(s.to.workos_id.clone());
         for e in &s.effects {
             match e {

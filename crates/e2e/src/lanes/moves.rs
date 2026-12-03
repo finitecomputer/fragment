@@ -754,8 +754,16 @@ pub fn move_import(s: &mut Suite, api: &Api) -> Result<()> {
     anyhow::ensure!(visit.status == 200 && visit.body["bound"] == 1, "its owner opens the move, and is bound: {visit}");
     let seat = || api.signed(&owner, "GET", "/api/seat", None).map(|r| r.body["seat"].clone()).unwrap_or(Value::Null);
     let comped = seat();
-    let yes = api.unsigned("POST", "/api/test/migrations", Some(&json!({ "op": "answer", "old": old, "answer": "yes", "agent": identity })))?;
+    // its Yes names a chat of its owner's the agent is not in (FIN-702):
+    // kept with the move until its routine, which finds it holds no import
+    let apart = s.named(api, &owner, "apart")?;
+    let made = s.create(api, &owner, &apart)?;
+    s.commit(&made, &[("fragment.json", Some(CHAT_JSON))]);
+    let offered = || api.signed(&owner, "GET", "/api/migrations/offers", None).ok().and_then(|r| r.body["offers"].as_array().and_then(|l| l.iter().find(|o| o["old"] == old.as_str()).cloned())).unwrap_or_default();
+    let yes = api.unsigned("POST", "/api/test/migrations", Some(&json!({ "op": "answer", "old": old, "answer": "yes", "agent": identity, "chat": apart })))?;
     anyhow::ensure!(yes.status == 200, "Yes: {yes}");
+    let kept = offered();
+    s.ok("its Yes's chat is kept with the move (the offer's chat)", kept["chat"] == apart.as_str(), &kept);
     let tag = crate::Keys::generate().pubkey_hex()[..16].to_string();
     let (token, key) = (format!("123456:tg-sentinel-{tag}"), format!("sk-or-v1-sentinel-{tag}"));
     const NSEC: &str = "nsec1vl029mgpspedva04g90vltkh6fvh240zqtv9k0t9af8935ke9laqsnlfe5";
@@ -820,10 +828,11 @@ pub fn move_import(s: &mut Suite, api: &Api) -> Result<()> {
     let routine = || routines().into_iter().next();
     let landed = s.eventually(Duration::from_secs(30), || routine().is_some());
     let r = routine().unwrap_or_default();
+    let since = offered();
     s.ok(
-        "staged: the import's routine lands on the agent's own tasks, as the agent fragment itself, with no chat, naming its stage and the skill",
-        landed && r["principal"] == agent_npub.as_str() && r["body"]["chat"].is_null() && r["body"]["text"].as_str().is_some_and(|t| t.contains("import-agent-home")),
-        &r,
+        "staged: the import's routine lands on the agent's own tasks, as the agent fragment itself, naming its stage and the skill, and no chat: the one its Yes named holds no import (the agent is not in it), so it runs at home, and the move names none since",
+        landed && r["principal"] == agent_npub.as_str() && r["body"]["chat"].is_null() && r["body"]["text"].as_str().is_some_and(|t| t.contains("import-agent-home")) && since["chat"].is_null(),
+        json!({ "routine": r, "offer": since }),
     );
 
     // the agent reads its stage through its computer's egress, signed as itself

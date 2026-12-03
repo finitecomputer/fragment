@@ -141,8 +141,9 @@ export function createMovePage(root, h) {
   // the agents some move of theirs is bound to: each takes in one, ever
   const bound = () => new Set((offers ?? []).map((x) => x.agent).filter(Boolean));
 
-  // the chat `o`'s import runs in, while the person has it, or null
-  const ranIn = (o) => (o.chat ? (h.hasChat(o.chat) ? o.chat : null) : o.agent ? h.homeOf(o.agent) : null);
+  // the chat `o`'s import runs in, while its agent is bound and the
+  // person has that chat, or null
+  const ranIn = (o) => (!o.agent ? null : o.chat ? (h.hasChat(o.chat) ? o.chat : null) : h.homeOf(o.agent));
 
   // The agent of theirs made for `o` before (its agent.json's `from`) that
   // no move is bound to, by its fragment's name, or null
@@ -395,16 +396,18 @@ export function createMovePage(root, h) {
       if (!ASKABLE.has(now.find((x) => x.old === o.old)?.state)) continue;
       if (theirs) {
         // one of theirs: its Yes alone, naming the chat its import is to
-        // run in, nothing made or written to the agent; that chat shown in
-        // their list once the Yes landed, if they had archived it
+        // run in, nothing made or written to the agent; once it landed,
+        // the chat the move keeps (another tab's Yes may have landed
+        // first) shown in their list, if they had archived it
         doing = { old: o.old, said: `Starting ${o.name}'s upgrade…` };
         draw();
         const chat = h.chatOf(theirs.identity);
         await api("POST", `/api/migrations/offers/${o.old}/yes`, chat ? { agent: theirs.identity, chat } : { agent: theirs.identity });
-        if (chat) h.revealChat(chat);
         doing = null;
         await read();
         now = offers ?? [];
+        const kept = now.find((x) => x.old === o.old && x.agent === theirs.identity)?.chat;
+        if (kept) h.revealChat(kept);
         draw();
         continue;
       }
