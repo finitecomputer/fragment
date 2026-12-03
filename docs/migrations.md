@@ -53,7 +53,7 @@ same one. Its answers:
 
 | Answer | Does |
 |---|---|
-| Upgrade <name> (Yes) | Opens `/move` (F6), which asks what the import needs, makes the new agent (or takes one the person has), and posts `yes {agent}` |
+| Upgrade <name> (Yes) | Opens `/move` (F6), which asks what the import needs, makes the new agent (or takes one the person has), and posts `yes {agent, chat}` |
 | Not now | `POST /api/migrations/offers/{old}/later`: asked again after `LATER_MS` (a day) |
 | Never | `POST …/never`: asked no more until `POST …/ask-again` (from `/move`) |
 
@@ -117,7 +117,7 @@ it, the offer's cover stands aside: it is answered there.
   the comp, once), the page waits for the seat to reach the ledger, then
   for each, one at a time, a new agent is made as Settings' Add makes one
   (`addAgent`, its chat made but not opened), or one of theirs taken, and
-  `…/offers/{old}/yes {agent}` posted: the old agent is stopped then. One
+  `…/offers/{old}/yes {agent, chat}` posted: the old agent is stopped then. One
   new agent per old agent: its agent.json keeps the old one it was made
   for (`from`), and the page hands that agent back to Add (`agent`),
   which goes on with what it lacks, its chat too; one cut short before
@@ -128,11 +128,21 @@ it, the offer's cover stands aside: it is answered there.
   again; a question new since the page drew is asked first. A refusal
   shows the server's words.
 - Once its new agent exists, a move is that agent's to tell: it imports
-  in its own chat, and asks its person there. Each row with a new agent
-  (the offer's `agent`) has Open chat, that agent's own chat. An import
-  that starts while the page shows takes the person to its agent's chat
-  (the first, if several start between two reads); one already importing
-  when the page opens leaves the page as it is.
+  in the chat its Yes named, and asks its person there. That chat is a
+  new agent's own chat, as Add made it; for one of theirs, its own chat
+  (`<label>-chat` with it in it), else its home (FIN-702: a move into an
+  agent whose home was its SimpleX chat ran there, archived, while Open
+  chat opened its own chat). The move keeps it (the offer's `chat`) and
+  its routine names it, so it runs there whatever the agent's home and
+  whatever its computer's bridge. Each row with a new agent (the offer's
+  `agent`) has Open chat, that chat; a move whose Yes named none (one
+  from before, or a page that knew no chat) ran in its agent's home, as
+  any routine naming no chat does, and opens that. A chat its person no
+  longer has opens nothing, never another in its place. Its Yes landed,
+  or Open chat pressed, the chat is shown in their list again if they
+  had archived it. An import that starts while the page shows takes the
+  person to its chat (the first, if several start between two reads);
+  one already importing when the page opens leaves the page as it is.
 - Its new agent is empty until the import's routine runs, minutes after
   its Yes, so its first message (its hello) says its upgrade is under
   way, and that it will write again once everything is here. Until then
@@ -295,7 +305,8 @@ revoked.
 ## A new agent's stage
 
 The stage's id is `<old>.<phase>.<attempt>` (`stage_id`). It names the
-move in the routine that starts the import.
+move in the routine that starts the import, which names the chat its
+Yes named, if any (FIN-702), and runs in its agent's home otherwise.
 
 | Route | Answer | Rules |
 |---|---|---|

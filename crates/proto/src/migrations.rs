@@ -771,6 +771,12 @@ pub struct Offer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub agent: Option<String>,
+    /// The chat its import runs in, as its Yes named it (`OfferYes::chat`,
+    /// FIN-702). None for a Yes that named none: its import runs in its
+    /// agent's home, as any routine naming no chat does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub chat: Option<String>,
 }
 
 /// `POST /api/migrations/offers/{old}/yes`: the person's Yes, bound to an
@@ -781,6 +787,12 @@ pub struct Offer {
 pub struct OfferYes {
     /// The agent: its identity's id or npub.
     pub agent: String,
+    /// The chat its import is to run in (a fragment's full name; FIN-702):
+    /// its routine names it, so it runs there whatever the agent's home.
+    /// None: in its agent's home, as it fires.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub chat: Option<String>,
 }
 
 // ---- The operators' routes (`/api/admin/migrations`; not on the wire)
