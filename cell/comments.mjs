@@ -45,11 +45,19 @@ function start(platform) {
     const style = document.createElement("style");
     style.textContent = `
       .lit { position: fixed; border: 2px solid #f59e0b; border-radius: 4px; background: rgba(245, 158, 11, .12); pointer-events: none; transition: all 60ms ease-out; }
-      .pin { position: fixed; display: grid; place-items: center; width: 24px; height: 24px; margin: -24px 0 0 0; border: 2px solid #fff; border-radius: 50% 50% 50% 4px;
-        background: #f59e0b; color: #1a1a1a; font: 600 12px/1 ui-sans-serif, system-ui, sans-serif; box-shadow: 0 2px 6px rgba(0,0,0,.3); cursor: pointer; pointer-events: auto; }
-      .pin:hover { transform: scale(1.1); }
-      .pin.resolved { background: #d6d3cb; color: #555; }
-      .pin:focus-visible { outline: 2px solid #2563eb; outline-offset: 2px; }
+      /* a map's pin: a round head, its point at the spot (its box's 12, 29:
+         the head's centre, and the half diagonal, 17, below it) */
+      .pin { position: fixed; width: 24px; height: 24px; margin: -29px 0 0 -12px; padding: 0; border: 0; background: none; cursor: pointer; pointer-events: auto;
+        transform-origin: 12px 29px; transition: transform 120ms ease-out; filter: drop-shadow(0 2px 3px rgba(0,0,0,.35)); }
+      .pin .head { position: absolute; inset: 0; box-sizing: border-box; display: grid; place-items: center; border: 2px solid #fff; border-radius: 50% 50% 50% 0;
+        background: #f59e0b; transform: rotate(-45deg); }
+      .pin .n { transform: rotate(45deg); color: #1a1a1a; font: 600 12px/1 ui-sans-serif, system-ui, sans-serif; }
+      .pin:hover { transform: scale(1.12); }
+      .pin.resolved .head { background: #d6d3cb; }
+      .pin.resolved .n { color: #555; }
+      .pin:focus-visible { outline: none; }
+      .pin:focus-visible .head { outline: 2px solid #2563eb; outline-offset: 2px; }
+      @media (prefers-reduced-motion: reduce) { .pin { transition: none; } }
     `;
     root.append(style);
     document.documentElement.append(host);
@@ -192,7 +200,13 @@ function start(platform) {
       const pin = document.createElement("button");
       pin.className = "pin";
       pin.type = "button";
-      pin.textContent = String(p.n);
+      const head = document.createElement("span");
+      head.className = "head";
+      const num = document.createElement("span");
+      num.className = "n";
+      num.textContent = String(p.n);
+      head.append(num);
+      pin.append(head);
       if (p.resolved) pin.classList.add("resolved");
       pin.title = `Comment ${p.n}`;
       pin.setAttribute("aria-label", `Comment ${p.n}`);
@@ -200,12 +214,12 @@ function start(platform) {
       // top left), kept on the screen
       const x = r.left + (Number.isInteger(p.atX) ? (r.width * p.atX) / 1000 : 0);
       const y = r.top + (Number.isInteger(p.atY) ? (r.height * p.atY) / 1000 : 0);
-      Object.assign(pin.style, { left: `${Math.min(Math.max(x, 2), window.innerWidth - 26)}px`, top: `${Math.min(Math.max(y, 26), window.innerHeight - 2)}px` });
+      Object.assign(pin.style, { left: `${Math.min(Math.max(x, 14), window.innerWidth - 14)}px`, top: `${Math.min(Math.max(y, 31), window.innerHeight - 2)}px` });
       pin.onclick = (e) => {
         e.preventDefault();
         e.stopPropagation();
         const at = pin.getBoundingClientRect();
-        tell({ fragment: "comment-open", id: p.id, x: Math.round(at.left + at.width / 2), y: Math.round(at.bottom) });
+        tell({ fragment: "comment-open", id: p.id, x: Math.round(at.right), y: Math.round(at.top + at.height / 2) });
       };
       marks().append(pin);
       pinned.push(pin);
