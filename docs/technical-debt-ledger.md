@@ -1552,26 +1552,6 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   sequence and the folders its copy could read, the page at the last
   import's commit is the base, and the file goes.
 
-## A box's celld runs with its egress open
-
-- **Shortcut:** `fragment-box` runs celld without
-  `CELLD_EGRESS_PUBLIC_ONLY` (crates/box/src/stack.rs). Apps' jobs are
-  checked by the cell alone: with `FRAGMENT_EGRESS_LOCAL` never set, it
-  refuses loopback, private and tailnet literals, `localhost`,
-  `.internal` and single-label names (`fragment_core::egress::check`).
-- **Why:** the box's door and code store listen on its loopback, and the
-  cell's own calls to them (a sign-in's exchange, git) are the Worker's
-  `fetch`, under celld's rules. Public-only egress never opens loopback or
-  the node's own addresses, so it would refuse those calls too
-  (docs/self-host.md, seam 4, Egress).
-- **Risk:** a job that fetches a public name resolving to the box's
-  loopback (one its author controls) reaches the box's own listeners:
-  celld's operator API, OpenBao (which refuses it without a token) and the
-  code store (which refuses it without the org's signature).
-- **Delete when:** celld opens exact named services (a host and port, such
-  as the door's and the code store's) to a Worker's `fetch` beside
-  public-only egress, and `fragment-box` turns public-only on with them.
-
 ## A box's release is packed by hand
 
 - **Shortcut:** a box's release is made by `cargo xtask box pack` on a

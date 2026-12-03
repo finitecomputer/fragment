@@ -9,7 +9,9 @@
 //! - `bin/fragment-box`, built here (`--release`);
 //! - `bin/celld`, the one `--celld` names: a celld built from
 //!   github.com/finitecomputer/celld's default branch (`selfhost`) for
-//!   this machine's architecture, whose `--version` it records;
+//!   this machine's architecture, whose `--version` it records, and which
+//!   must open a box's own services beside public-only egress
+//!   (`CELLD_EGRESS_SERVICES`);
 //! - `bin/esbuild`, the one devstack's celld bundles with here
 //!   (`devstack::celld::esbuild`), and `bin/openbao`, the pinned one;
 //! - `cell/`: the release's build of the cell (`cargo xtask build`, its
@@ -86,6 +88,11 @@ pub fn run(argv: &[String]) -> Result<()> {
         anyhow::ensure!(release::valid_version(v), "--version is a release id that starts with a letter or digit: 1 to {} of letters, digits, `.`, `_` and `-`, not {v:?}", fragment_core::release::ID_MAX_BYTES);
     }
     let celld_version = celld_version(&a.celld)?;
+    // the box runs it with public-only egress and its own services opened
+    // (fragment_box::stack::egress_settings): a celld from before that is
+    // refused here, not at the box's first start
+    let sample = [(fragment_box::stack::PUBLIC_ONLY_VAR.to_string(), "1".to_string()), (fragment_box::stack::SERVICES_VAR.to_string(), "127.0.0.1:8792".to_string())];
+    fragment_box::stack::takes_egress_services(&a.celld, &sample)?;
     // the release's cell, its Wasm held to the budget, and the box's binary
     crate::build::cell()?;
     crate::run(devstack::outside_cargo("cargo").args(["build", "--release", "--locked", "-p", "fragment-box", "--manifest-path"]).arg(root.join("Cargo.toml")))?;
