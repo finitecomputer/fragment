@@ -1,4 +1,5 @@
-//! The images, built and run in Docker (linux/amd64) against the fake
+//! The images, built and run in Docker (linux/amd64, or the platform
+//! `FRAGMENT_DOCKER_PLATFORM` names: `support::platform`) against the fake
 //! fragment API and a scripted model on this host, reached from the
 //! container as `api.fragment.internal` and `model.fragment.internal`
 //! (`--add-host …:host-gateway`), as the Computer DO's intercepts would be.
@@ -26,6 +27,10 @@ use serde_json::json;
 use support::fake::{person, Fake};
 use support::model::{Model, CHEAP_ID, FALLBACK_ID, ROUTE_FALLBACK_ID};
 
+/// Holds when /var/lib/apt/lists has no package index (its `partial/` and
+/// `lock` may stay).
+const NO_APT_LISTS: &str = "! find /var/lib/apt/lists -type f -name '*Packages*' | grep -q .";
+
 /// An install for the session, offline (as the e2e's hermes lane has it):
 /// a package Hermes builds and installs through apt as root, and a program
 /// it puts in /usr/local/bin as root; then both run, on one line.
@@ -45,15 +50,29 @@ fn repo_dir() -> PathBuf {
     images_dir().parent().expect("the repo").to_path_buf()
 }
 
-/// Builds `dockerfile` (relative to `context`) as `tag`.
+/// Builds `dockerfile` (relative to `context`) as `tag`, once a run (the
+/// tests share it), and checks that `tag` names the image it built.
+/// `--load`: a docker-container builder (`BUILDX_BUILDER`) keeps a build's
+/// result in its own cache otherwise, and the tests would run whatever
+/// `tag` named before. Once: there, `--load` sends the whole image to
+/// Docker on every build, cached or not.
 fn build(context: &std::path::Path, dockerfile: &str, tag: &str) -> Duration {
-    let t = Instant::now();
+    static BUILT: std::sync::Mutex<BTreeMap<String, std::sync::Arc<std::sync::OnceLock<Duration>>>> = std::sync::Mutex::new(BTreeMap::new());
     if std::env::var("FRAGMENT_DOCKER_SKIP_BUILD").is_ok() {
         return Duration::ZERO;
     }
-    let status = Command::new(docker()).args(["build", "--platform", "linux/amd64", "-f", dockerfile, "-t", tag, "."]).current_dir(context).status().expect("docker runs");
-    assert!(status.success(), "docker build {dockerfile}");
-    t.elapsed()
+    let once = BUILT.lock().expect("the builds").entry(tag.to_string()).or_default().clone();
+    *once.get_or_init(|| {
+        let t = Instant::now();
+        let iid = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{}.iid", tag.replace([':', '/'], "-")));
+        let _ = std::fs::remove_file(&iid);
+        let status = Command::new(docker()).args(["build", "--load", "--platform", support::platform(), "-f", dockerfile, "-t", tag, "--iidfile"]).arg(&iid).arg(".").current_dir(context).status().expect("docker runs");
+        assert!(status.success(), "docker build {dockerfile}");
+        let built = std::fs::read_to_string(&iid).unwrap_or_default();
+        let named = Command::new(docker()).args(["image", "inspect", tag, "--format", "{{.Id}}"]).output().expect("docker runs");
+        assert!(!built.trim().is_empty() && String::from_utf8_lossy(&named.stdout).trim() == built.trim(), "{tag} is not the image docker build {dockerfile} made ({built:?}): {}", String::from_utf8_lossy(&named.stdout).trim());
+        t.elapsed()
+    })
 }
 
 /// The Hermes image's tag (`FRAGMENT_DOCKER_HERMES_TAG`, so two checkouts
@@ -105,7 +124,7 @@ impl Container {
 
     /// As `run_on`, with more of `docker run`'s own arguments (`--network`).
     fn run_with(runtime: Runtime, tag: &str, api: u16, model: u16, extra: &[(&str, &str)], docker_args: &[&str]) -> Container {
-        let mut args: Vec<String> = ["run", "-d", "--platform", "linux/amd64", "--add-host", "api.fragment.internal:host-gateway", "--add-host", "model.fragment.internal:host-gateway"].iter().map(|s| s.to_string()).collect();
+        let mut args: Vec<String> = ["run", "-d", "--platform", support::platform(), "--add-host", "api.fragment.internal:host-gateway", "--add-host", "model.fragment.internal:host-gateway"].iter().map(|s| s.to_string()).collect();
         args.extend(docker_args.iter().map(|s| s.to_string()));
         if runtime == Runtime::Hosted {
             // the marker goes before the image's own entrypoint runs, as PID 1
@@ -173,7 +192,7 @@ impl Container {
     /// A container of `tag` that runs nothing but a sleep: a disk to restore
     /// into and check, as a fresh start's is before its gate opens.
     fn idle(tag: &str) -> Container {
-        let out = Command::new(docker()).args(["run", "-d", "--platform", "linux/amd64", "--entrypoint", "/bin/sleep", tag, "infinity"]).output().expect("docker runs");
+        let out = Command::new(docker()).args(["run", "-d", "--platform", support::platform(), "--entrypoint", "/bin/sleep", tag, "infinity"]).output().expect("docker runs");
         assert!(out.status.success(), "docker run {tag}: {}", String::from_utf8_lossy(&out.stderr));
         Container { id: String::from_utf8_lossy(&out.stdout).trim().to_string() }
     }
@@ -272,7 +291,7 @@ fn the_hermes_image_fits_its_disk_budget() {
     let tag = hermes_tag();
     build(&repo_dir(), "images/hermes/Dockerfile", &tag);
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let measured = Command::new(cargo).args(["xtask", "image", "disk", &tag]).current_dir(repo_dir()).output().expect("cargo xtask runs");
+    let measured = Command::new(cargo).args(["xtask", "image", "disk", &tag, "--platform", support::platform()]).current_dir(repo_dir()).output().expect("cargo xtask runs");
     let said = format!("{}{}", String::from_utf8_lossy(&measured.stdout), String::from_utf8_lossy(&measured.stderr));
     eprintln!("hermes: {}", said.lines().filter(|l| l.starts_with("image disk:") || l.starts_with("Error") || l.contains("budget")).collect::<Vec<_>>().join("\n"));
     assert!(measured.status.success(), "the Hermes image is held to its disk budget: {said}");
@@ -426,6 +445,9 @@ async fn the_hermes_image() {
             .collect();
         assert!(prompts.iter().any(|p| p.contains("# Finishing the job") && p.contains("# Parallel tool calls")), "a turn's prompt names its model by its id, with every model's guidance: {prompts:?}");
         assert!(prompts.iter().all(|p| !p.contains("# Tool-use enforcement") && !p.contains("# Execution discipline")), "none of its family's: {prompts:?}");
+        // Every turn carries the relay's secrets rule (FIN-988), before any
+        // skill is loaded: never paste in chat, use `fragment vault ask`.
+        assert!(prompts.iter().any(|p| p.contains("Never ask your owner to paste a secret") && p.contains("fragment vault ask <name>")), "a turn's system prompt carries the Vault ask rule before any skill is loaded: {prompts:?}");
         assert!(c.logs().lines().any(|l| l.contains("\"boot.model_ids\"") && l.contains(CHEAP_ID)), "the boot says the ids its view named");
         // A fresh profile's first message carries no first-contact note of
         // Hermes' (v0.21.5 appended "This is the user's very first message
@@ -672,6 +694,13 @@ async fn the_hermes_image() {
         assert!(reply["text"].as_str().unwrap_or("").contains("hello-from-apt hello-from-usr-local"), "installed as root, and run: {reply}");
     });
     assert!(c.exec(&["dpkg", "-s", "fragment-hello"]), "installed as a package, through apt");
+    // and the image keeps no package lists (the Dockerfile's last apt
+    // install removes them), and root's apt-get and apt, by sudo's PATH,
+    // are the wrappers that fetch them first
+    assert!(c.exec(&["sh", "-c", NO_APT_LISTS]), "no apt package lists in the image");
+    // (one name a `command -v`: dash's answers its first name alone)
+    let tools = c.exec_out(&["/command/s6-setuidgid", "hermes", "sudo", "sh", "-c", "command -v apt-get && command -v apt"]);
+    assert_eq!(tools.trim(), "/usr/local/bin/apt-get\n/usr/local/bin/apt", "sudo's apt-get and apt fetch lists first");
     assert!(!c.exec(&["/command/s6-setuidgid", "hermes", "sh", "-c", "echo x > /usr/local/bin/fragment-hi"]), "the system's directories stay root's: an install goes through sudo");
     // and `sudo npm install -g` installs where its terminal runs programs
     // from, not into Hermes' tool store (npm's own prefix since Hermes' PM)
@@ -1096,6 +1125,43 @@ async fn hermes_running_with_modes(tier: Option<&str>) -> (Fake, Model, String, 
     let t = fragment_bridge::records::turn_id("juniper--k3x9", &chat, "chat", first["seq"].as_u64().unwrap());
     fake.until(180_000, "Hermes' first reply", |w| w.bodies(&chat, "work", "turn.end").iter().any(|e| e["turn"] == t)).await;
     (fake, model, chat, c)
+}
+
+/// Goal (FIN-508, a session per room): real Hermes keeps a conversation
+/// per room of an agent's door. What the door heard in one room is never
+/// in another room's conversation, and the same room's next message is in
+/// its own, with what was said there before. Method: a word said in one
+/// room, then each room asked; the model's requests say what each
+/// conversation held.
+#[tokio::test]
+#[ignore = "needs Docker: cargo test -p fragment-bridge --test docker -- --ignored"]
+async fn real_hermes_keeps_a_conversation_per_room() {
+    let (fake, model, chat, c) = hermes_running().await;
+    let door = fake.connector("slack", "juniper", Some("slack"));
+    // announced on the agent's `tasks`, as the platform does a chat it joins
+    // (the image lists its chats again only every 5 minutes)
+    fake.with(|w| w.append("juniper--k3x9", "tasks", "npub1paul", json!({ "kind": "joined", "fragment": door })));
+    within(&fake, &chat, &c, 120_000, "the bridge follows the door's chat", |w| w.live_sockets() >= 3).await;
+    let said = |room: &str, text: &str| {
+        let body = json!({ "text": text, "to": ["npub1juniper"], "heard": { "via": "slack", "from": "U0456", "name": "Maple" }, "room": { "id": room, "name": format!("#{}", room.to_lowercase()) } });
+        fragment_bridge::records::turn_id("juniper--k3x9", &door, "chat", fake.say_as_door(&door, "npub1slack", body)["seq"].as_u64().unwrap())
+    };
+    for (room, text) in [("C0123", "remember the word persimmon"), ("D0789", "which word did I ask you to remember"), ("C0123", "say that word again")] {
+        let t = said(room, text);
+        within(&fake, &door, &c, 180_000, text, |w| w.bodies(&door, "work", "turn.end").iter().any(|e| e["turn"] == t)).await;
+    }
+    let calls = model.calls.lock().unwrap().clone();
+    // every message of the model's request that answered `asked`
+    let held = |asked: &str| -> String {
+        let call = calls.iter().filter(|c| c.path.ends_with("/chat/completions")).find(|c| c.body["messages"].as_array().and_then(|m| m.iter().rev().find(|m| m["role"] == "user")).is_some_and(|m| content_text(m).contains(asked)));
+        let call = call.unwrap_or_else(|| panic!("a request answered {asked:?}"));
+        call.body["messages"].as_array().into_iter().flatten().filter(|m| m["role"] != "system").map(content_text).collect::<Vec<_>>().join("\n")
+    };
+    let other = held("which word did I ask you to remember");
+    assert!(!other.contains("persimmon"), "another room's conversation holds nothing of the first's: {other}");
+    assert!(other.contains("Maple · Slack · #d0789") && other.contains("You are in Slack #d0789"), "said by its speaker, told where: {other}");
+    let same = held("say that word again");
+    assert!(same.contains("remember the word persimmon"), "the same room's conversation holds what was said there: {same}");
 }
 
 /// Goal (M17, FIN-542): nothing of a Claude agent's self is the computer's
@@ -3164,6 +3230,27 @@ async fn an_agent_runs_hermes_by_name() {
     eprintln!("by name: hermes cron said {cron:?}");
     assert_eq!(said(&cron, "cron-exit"), "2", "the image's hermes refuses `hermes cron`: {cron:?}");
     assert!(cron.contains("fragment schedule add --routine"), "and says to add a schedule instead: {cron:?}");
+}
+
+/// Goal (FIN-980): tunnels are not allowed on a computer, and the image
+/// ships none. Run by name in an agent's terminal, as an agent following a
+/// skill would, `cloudflared tunnel --url …` and `ngrok http …` start
+/// nothing: each is the image's stand-in (images/hermes/no-tunnel), which
+/// exits 1 saying tunnels and port forwarding are not allowed, why, and to
+/// publish with `fragment deploy` instead.
+#[tokio::test]
+#[ignore = "needs Docker: cargo test -p fragment-bridge --test docker -- --ignored"]
+async fn a_tunnel_by_name_says_to_deploy_instead() {
+    let (fake, _model, chat, c) = hermes_running().await;
+    for (name, run) in [("cloudflared", "cloudflared tunnel --url http://localhost:8080"), ("ngrok", "ngrok http 8080")] {
+        let out = tool_said(&fake, &chat, &c, &format!("run: echo found=$(command -v {name}); {run} 2>&1; echo tunnel-exit=$?")).await;
+        eprintln!("tunnels: {run} said {out:?}");
+        assert_eq!(said(&out, "found"), format!("/usr/local/bin/{name}"), "the image's stand-in, by name: {out:?}");
+        assert_eq!(said(&out, "tunnel-exit"), "1", "{run} starts nothing: {out:?}");
+        for says in [&format!("{name} is not available on this computer"), "tunnels and port forwarding are not allowed here", "your owner's accounts and credit", "fragment deploy"] {
+            assert!(out.contains(says), "{run} says {says:?}: {out:?}");
+        }
+    }
 }
 
 /// Goal (Paul on p5, 2026-10-09: "'other' type your answer for questions
@@ -5562,7 +5649,7 @@ sys.exit(subprocess.run([env.get("SHELL", "/bin/sh"), "-c", sys.argv[2]], env=en
 
     // an image update: /data saved, and restored into another image
     let next = format!("{}-next", hermes_tag());
-    let mut build = Command::new(docker()).args(["build", "-t", &next, "-"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn().expect("docker runs");
+    let mut build = Command::new(docker()).args(["build", "--load", "-t", &next, "-"]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::piped()).spawn().expect("docker runs");
     {
         use std::io::Write;
         build.stdin.take().expect("its stdin").write_all(format!("FROM {}\nRUN echo next > /opt/fragment/next-image\n", hermes_tag()).as_bytes()).expect("its Dockerfile");

@@ -616,6 +616,43 @@ impl Saves {
         lost
     }
 
+    /// Sets every save aside at `now_ms` (a move onto a disk's switch,
+    /// docs/computers.md, "A move onto a disk"): kept apart from the
+    /// rotation an export's saves make on its disk, so none of them pushes
+    /// one out before its week, and no start restores one until an
+    /// operator chooses it (`choose`). Each, one set aside before too, from
+    /// now (Codex on FIN-851: an older time let one go within the week);
+    /// the newest `SET_ASIDE_MAX` of them kept, as ever. The snapshot goes.
+    /// Answers what that bound pushed out unforgotten (`let_go`).
+    pub fn set_all_aside(&mut self, now_ms: i64) -> Vec<Value> {
+        for s in &mut self.aside {
+            s.set_aside_ms = Some(now_ms);
+        }
+        for mut s in std::mem::take(&mut self.saves) {
+            s.set_aside_ms = Some(now_ms);
+            self.aside.push(s);
+        }
+        newest_first(&mut self.aside);
+        self.snapshot = None;
+        let dropped = self.trim_aside(now_ms);
+        self.let_go(dropped.into_iter().flat_map(|s| s.records).collect())
+    }
+
+    /// Lets go of every save taken at or before `at_ms`, set aside or not:
+    /// those of a computer that moved onto a disk then (docs/computers.md,
+    /// "A move onto a disk"), once they were kept `moving::SAVES_KEPT_MS`.
+    /// Its snapshot goes with the save it cached. Answers what that pushed
+    /// out unforgotten (`let_go`).
+    pub fn let_go_taken_by(&mut self, at_ms: i64) -> Vec<Value> {
+        let (old, kept): (Vec<Save>, Vec<Save>) = std::mem::take(&mut self.saves).into_iter().partition(|s| s.at_ms <= at_ms);
+        let (old_aside, kept_aside): (Vec<Save>, Vec<Save>) = std::mem::take(&mut self.aside).into_iter().partition(|s| s.at_ms <= at_ms);
+        (self.saves, self.aside) = (kept, kept_aside);
+        if self.snapshot.as_ref().is_some_and(|s| self.saves.first().is_none_or(|c| c.id != s.save)) {
+            self.snapshot = None;
+        }
+        self.let_go(old.into_iter().chain(old_aside).flat_map(|s| s.records).collect())
+    }
+
     /// An operator's choice of save `number` for its next start (docs/api.md,
     /// Operators; docs/computers.md, "Saves and what a wake restores"),
     /// made while no container runs: each save newer than it is set aside
@@ -657,13 +694,13 @@ impl Saves {
                 self.aside.push(s);
             }
         }
-        restorable.sort_by_key(|s| std::cmp::Reverse(s.number));
+        newest_first(&mut restorable);
         for mut s in restorable.split_off(restorable.len().min(SAVES_KEPT + 1)) {
             s.set_aside_ms = Some(now_ms);
             self.aside.push(s);
         }
         self.saves = restorable;
-        self.aside.sort_by_key(|s| std::cmp::Reverse(s.number));
+        newest_first(&mut self.aside);
         if self.snapshot.as_ref().is_some_and(|s| s.save != id) {
             self.snapshot = None;
         }
@@ -851,6 +888,12 @@ impl Saves {
     }
 }
 
+/// Saves newest first: one sort for every list of them, so the cell's Wasm
+/// holds one copy of it.
+fn newest_first(saves: &mut [Save]) {
+    saves.sort_by_key(|s| std::cmp::Reverse(s.number));
+}
+
 #[cfg(test)]
 mod tests {
     /// Goal: no wake leaves a Vault host uncaught while its guest runs.
@@ -874,6 +917,43 @@ mod tests {
     use super::*;
     use crate::computer::testing::{bare, rec, Computer, IMAGE, T};
     use crate::computer::*;
+
+    /// Goal (FIN-851): at its move every save is set aside (Codex: an
+    /// export's saves on its disk rotated them out within a day), its
+    /// snapshot gone, so exports since push none out and an operator may
+    /// still choose one; a week on, every save taken by then goes, set
+    /// aside or not, its records deleted, and those taken since (its
+    /// exports') stay. Again, nothing more.
+    #[test]
+    fn a_moved_computers_old_saves_go_and_newer_stay() {
+        let mut s = Saves::default();
+        for (i, id) in ["a", "b", "c"].iter().enumerate() {
+            s.saved(i as u64 + 1, rec(id), 1, T + i as i64 * 1_000, true);
+        }
+        s.choose(2, T + 5_000).expect("b chosen, c set aside");
+        assert!(s.snapshotted("b", "snap-b", IMAGE));
+        assert_eq!((s.all().len(), s.aside().len()), (2, 1));
+        // its switch sets every save aside, from then: no export's save
+        // rotates one out, and one set aside before keeps its week too
+        let moved = T + 10_000;
+        assert!(s.set_all_aside(moved).is_empty());
+        assert_eq!((s.all().len(), s.aside().len(), s.has_snapshot()), (0, 3, false), "all aside, the snapshot gone");
+        assert!(s.aside().iter().all(|v| v.set_aside_ms == Some(moved)), "each from the switch");
+        for (n, at) in [(9u64, moved + 1_000), (10, moved + 2_000), (11, moved + 3_000), (12, moved + 4_000)] {
+            s.saved(n, rec(&format!("export-{n}")), 1, at, true);
+        }
+        assert_eq!(s.aside().len(), 3, "four exports' saves rotate none of them out");
+        assert!(s.choose(2, moved + 5_000).is_ok(), "one set aside is chosen again");
+        assert_eq!(s.current().map(|v| v.id.as_str()), Some("b"));
+        s.choose(7, moved + 6_000).expect("back to the newest, the fourth export's");
+        let lost = s.let_go_taken_by(moved);
+        assert!(lost.is_empty(), "nothing past its bound");
+        assert!(s.every_save().iter().all(|v| v.at_ms > moved), "every save taken by its move goes, set aside or not");
+        assert_eq!(s.every_save().len(), 3, "the exports' since stay (the fourth's oldest rotated out, as any)");
+        let ids: Vec<&str> = s.forgetting().iter().filter_map(|r| r["id"].as_str()).collect();
+        assert!(["a", "b", "c"].iter().all(|id| ids.contains(id)), "each record deleted: {ids:?}");
+        assert!(s.let_go_taken_by(moved).is_empty() && s.every_save().len() == 3, "again: nothing more");
+    }
 
     // Goal (docs/computers.md, "A disk"): a disk's start restores nothing
     // and goes back by nothing it shipped: after a crash its start names

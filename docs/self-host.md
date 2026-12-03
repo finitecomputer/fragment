@@ -3,7 +3,9 @@
 Self-hosting runs master's cell on other implementations of the interfaces
 it is written against. It lands on master seam by seam: each is switched
 on by configuration, and master's Cloudflare path is unchanged. Where this
-disagrees with `docs/cloudflare-v1.md`, that doc wins.
+disagrees with `docs/cloudflare-v1.md`, that doc wins. An operator setting
+up a box starts at [self-host/README.md](self-host/README.md); this is the
+engineering reference behind it.
 
 ## The rule: one cell, interfaces, placement as configuration
 
@@ -73,6 +75,7 @@ Every binding and runtime API master's cell uses, against the fork's
 | Binding or API | On celld | Class | How the cell runs |
 |---|---|---|---|
 | `durable_objects`: Fragment, Principal, Registry, Ledger, SearchIndex, Vault | yes | works | |
+| A second Wasm module in the cell's Worker (SearchIndex's, `cell/build/search-index`), imported at its object's first start | yes: celld bundles the entry with esbuild, as wrangler does, and loads each `.wasm` as a module of its own | works | |
 | `durable_objects`: Computer | yes; with no engine, its `ctx.container` not running | works on the krun engine | seam 2. With no engine, no computers: `FRAGMENT_COMPUTER_IMAGE` unset, so a computer is refused, typed ("this deployment makes no computers"); its container host finds no container running, so a person's wipe still empties their computer's rows |
 | `durable_objects`: Migrations, and R2 `STAGE` | yes | off | the finite.computer move: unconfigured (`FRAGMENT_MIGRATIONS_MOVER` unset), as on any deployment but finite.chat's |
 | `migrations` (`new_sqlite_classes`, v1 to v4) | yes | works | |
@@ -194,13 +197,17 @@ during a start.
   - an export across a crash of the node: celld resumes an R2 multipart
     upload only in the process that began it;
   - Telegram (below).
-- **Not yet:** the platform's own hosts from a computer (found 40: an
-  agent opening its app at the box's address, which its VM does not
-  reach): celld would intercept the names a node's config gives and answer
-  them from the Worker. Dev's `.localhost` names are the guest's own
-  loopback (RFC 6761), so that needs a non-loopback dev name too. A real
-  agent (`--real-agent`, our Hermes image) on the krun engine is not run
-  here.
+- **The platform's own hosts from a computer** (found 40: an agent
+  opening its app at the box's address, which the engine refuses as it
+  refuses every private address and the node's own): the engine's
+  `front_door` (sandcastle's docs/node.md, "The box's own apps") names the
+  box's names and the address of the box's TLS front door, and a guest's
+  connection by one of those names goes there as bytes, TLS end to end.
+  No cell or celld change. Dev's `.localhost` names are the guest's own
+  loopback (RFC 6761), so a dev stack's computers still can't open its
+  apps; a box with real names can (docs/self-host/install.md, Step 4). A
+  real agent (`--real-agent`, our Hermes image) on the krun engine is not
+  run here.
 
 ## 3. Models from a file
 
@@ -254,19 +261,23 @@ shape, so any server that answers that API serves it.
   ```
 
 - **Transcription**, `transcription`: `POST <base_url>/audio/transcriptions`,
-  OpenAI's form, asked for `verbose_json`, whose `duration` (or OpenAI's
-  `usage` of type `duration`) is the length charged, so its server answers
-  that format (every Whisper server does); its `price` dollars a minute of
-  audio, by the second.
+  OpenAI's form; its `price` dollars a minute of audio (by the second), a
+  request, or both. A slot priced by the minute asks for `verbose_json`,
+  whose `duration` (or OpenAI's `usage` of type `duration`) is the length
+  charged, so its server answers that format (every Whisper server does);
+  one that is not asks for `json`. A box whose routes are private marks
+  its slot `"private": true` too, or its memos are refused, never sent to
+  a model that is not.
 
   ```jsonc
   "transcription": { "provider": "openai", "base_url": "http://127.0.0.1:8082/v1", "key": "local-key",
-                     "model": "whisper-large-v3", "price": { "audio_minute": 0 } }
+                     "model": "whisper-large-v3", "price": { "request": 0 }, "private": true }
   ```
 
   The code names no transcription model. A config that names none is given
   Workers AI's Whisper for now (the debt ledger), which a box without
-  Workers AI cannot run: its agents' voice memos fail.
+  Workers AI cannot run, and a box whose routes are private refuses: its
+  agents' voice memos fail.
 
 Not yet: a job's decisions (`ai.decide`, Clef) and its image step
 (`ai.image`, FLUX) still name Workers AI's models in code; they become
@@ -662,6 +673,7 @@ app's own trust and tailnet).
 | Feature | Inbound need | Alternative |
 |---|---|---|
 | A fragment's inbox (apps' webhooks, the `inbox` template) | `POST /api/f/<name>/inbox` | poll from a cron trigger, or expose that path alone through a tunnel (not checked) |
+| Slack connector | its events into the chat's inbox | **off on self-host**, as Telegram's is (below) |
 | Telegram connector | its webhook into the chat's inbox | **off on self-host:** a self-hosted stack's connectors are SimpleX alone (`FRAGMENT_CONNECTORS`; devstack's `celld::connectors`), and its door is refused. `getUpdates` long-polling from the computer is not built. The shell offers Telegram by an agent's runtime, not by the deployment's policy: with computers on celld (seam 2) Settings still shows the row, and hiding it is a wire change, not made |
 | Public and "anyone with the link" sharing | visitors outside the tailnet | "public" means the tailnet |
 | Stripe | `/api/stripe/webhook` | left out |
@@ -732,8 +744,8 @@ CELLD_CONTAINER_ENGINE=krun:/var/lib/sandcastle/engine.sock \
 
 ## Not yet
 
-- Computers (seam 2): the platform's own hosts from a computer (found
-  40), and a real agent proven on the krun engine.
+- Computers (seam 2): a real agent proven on the krun engine; the
+  platform's own hosts from a dev stack's computers (`.localhost`).
 - Sign-in: a real tsidp run, and a box whose celld runs public-only egress (seam 4, Egress); LAN mode (seam 9).
 - Own hardware in points (10), cards (7), macrofiche (5).
 - `celld deploy`: no xtask path yet; this is the dev stack and the e2e.

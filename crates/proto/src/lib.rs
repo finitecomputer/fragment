@@ -89,6 +89,22 @@ pub mod limits {
     pub const INVITE_MAILS_DAILY_MAX: u32 = 50;
     /// Invites waiting on one email, across the fleet's fragments.
     pub const INVITES_PER_EMAIL_MAX: usize = 100;
+    /// How long a request for access to a fragment waits on its owner
+    /// (FIN-502): as long as an invite waits on its person.
+    pub const ACCESS_ASK_TTL_S: i64 = INVITE_TTL_S;
+    /// How long after its owner dismissed it a request asked again tells
+    /// them nothing (no notice, no mail).
+    pub const ACCESS_ASK_QUIET_S: i64 = 7 * 24 * 3600;
+    /// Requests for access one person may make in a day, across fragments.
+    pub const ACCESS_ASKS_DAILY_MAX: u32 = 20;
+    /// Requests waiting on one fragment's owner (dismissed ones counted
+    /// while they keep a request asked again quiet).
+    pub const ACCESS_ASKS_PER_FRAGMENT_MAX: usize = 50;
+    /// Mails about requests one owner is sent in a day; past it, the
+    /// request is their notice alone.
+    pub const ACCESS_ASK_MAILS_DAILY_MAX: u32 = 20;
+    /// Requests an owner's notices show, the newest first.
+    pub const ACCESS_ASKS_NOTICED_MAX: usize = 20;
     /// A storage token's lifetime.
     pub const STORAGE_TOKEN_TTL_S: i64 = 900;
     /// A file path in the repo.
@@ -1078,7 +1094,7 @@ impl Visibility {
     /// keys: FIN-352); anything else anyone with its share link (decision 48).
     pub fn made_from(template: Option<&str>) -> Visibility {
         match template {
-            Some("chat" | "agent" | "sessions" | "telegram" | "simplex") => Visibility::Members,
+            Some("chat" | "agent" | "sessions" | "telegram" | "simplex" | "slack") => Visibility::Members,
             _ => Visibility::Link,
         }
     }
@@ -1698,6 +1714,15 @@ pub struct UploadLimits {
     pub upload_max_bytes: u64,
     /// `limits::FILES_PER_MESSAGE`.
     pub files_per_message: u32,
+    /// One part's bytes for `fragment home files --store`, the same for
+    /// every caller (person and agent alike) so a run resumed by someone
+    /// else writes the same part paths (FIN-758): the deployment's person
+    /// upload limit, capped at `limits::UPLOAD_MAX_BYTES_DEFAULT`.
+    /// Add-only: absent from an older platform, where `--store` refuses
+    /// before writing rather than risking mismatched part paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub store_part_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -3134,9 +3159,12 @@ mod tests {
         let listed = FragmentList { fragments: vec![ListedFragment { name: "notes-k3x9".into(), role: Role::Owner, kind: FragmentKind::App, title: None, picture: None, agent_role: None, agents: vec![], preview: None, preview_at: None, unread: 0, sharing: None, archived: false, dock: true, pinned: false, microphone: false, chat_release: false, only_you: false, owned: false, listed: vec![] }], limits: None };
         assert_eq!(value(&listed), serde_json::json!({ "fragments": [{ "name": "notes-k3x9", "role": "owner", "kind": "app" }] }));
         // the limits a person's client checks its files against, when the platform names them
-        let limited = FragmentList { fragments: vec![], limits: Some(UploadLimits { upload_max_bytes: limits::UPLOAD_MAX_BYTES_DEFAULT, files_per_message: limits::FILES_PER_MESSAGE }) };
+        let limited = FragmentList { fragments: vec![], limits: Some(UploadLimits { upload_max_bytes: limits::UPLOAD_MAX_BYTES_DEFAULT, files_per_message: limits::FILES_PER_MESSAGE, store_part_bytes: None }) };
         assert_eq!(value(&limited), serde_json::json!({ "fragments": [], "limits": { "uploadMaxBytes": limits::UPLOAD_MAX_BYTES_DEFAULT, "filesPerMessage": 8 } }));
         assert_eq!(serde_json::from_value::<FragmentList>(value(&limited)).unwrap(), limited);
+        let with_store_parts = FragmentList { fragments: vec![], limits: Some(UploadLimits { upload_max_bytes: limits::BLOB_MAX_BYTES, files_per_message: limits::FILES_PER_MESSAGE, store_part_bytes: Some(limits::UPLOAD_MAX_BYTES_DEFAULT) }) };
+        assert_eq!(value(&with_store_parts), serde_json::json!({ "fragments": [], "limits": { "uploadMaxBytes": limits::BLOB_MAX_BYTES, "filesPerMessage": 8, "storePartBytes": limits::UPLOAD_MAX_BYTES_DEFAULT } }));
+        assert_eq!(serde_json::from_value::<FragmentList>(value(&with_store_parts)).unwrap(), with_store_parts);
         let sharing = Sharing { visibility: Visibility::Link, members: 3, guests: 1, invites: Some(2), reach: false };
         let listed = FragmentList {
             fragments: vec![ListedFragment { name: "todo-k3x9".into(), role: Role::Owner, kind: FragmentKind::Chat, title: Some("Todo".into()), picture: None, agent_role: None, agents: vec!["npub1juniper".into()], preview: Some("hi".into()), preview_at: Some(1_760_000_000_000), unread: 3, sharing: Some(sharing), archived: true, dock: true, pinned: false, microphone: false, chat_release: false, only_you: false, owned: false, listed: vec![ListedRecord { channel: "work".into(), principal: "npub1juniper".into(), kind: "turn.asked".into(), fields: [("asks".to_string(), "npub1me".to_string())].into(), at: 1_760_000_000_001 }] }],
@@ -3203,7 +3231,7 @@ mod tests {
         }
         assert!(!old.reach && value(&Sharing { reach: false, ..private }).get("reach").is_none());
         // a chat and an agent are made members only; the rest by link
-        assert_eq!([Some("chat"), Some("agent"), Some("sessions"), Some("telegram"), Some("simplex")].map(Visibility::made_from), [Visibility::Members; 5]);
+        assert_eq!([Some("chat"), Some("agent"), Some("sessions"), Some("telegram"), Some("simplex"), Some("slack")].map(Visibility::made_from), [Visibility::Members; 6]);
         assert_eq!([None, Some("todo"), Some("brain"), Some("blank"), Some("skills")].map(Visibility::made_from), [Visibility::Link; 5]);
         // a share is the person's and their agents' (Paul, 2026-10-13): no
         // field says otherwise, and one that tries is refused

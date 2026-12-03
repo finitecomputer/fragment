@@ -245,7 +245,7 @@ pub fn image(rest: &[String]) -> Result<()> {
     let reference = match &req.from {
         // a build is held to the disk budget before anything pins it (a
         // copy's source was, when it was built)
-        None => push(&req, &tools).and_then(|r| disk::check(&r).map(|_| r))?,
+        None => push(&req, &tools).and_then(|r| disk::check(&r, disk::CLOUDFLARE).map(|_| r))?,
         Some(source) => copy(&req, source, &tools)?,
     };
     // ready on the account's network before the summary names it, so the

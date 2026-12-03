@@ -866,7 +866,7 @@ pub fn move_import(s: &mut Suite, api: &Api) -> Result<()> {
     let signer = fragment_core::swap::Placeholder::new(fragment_core::catalog::Kind::Own, &ns_name, &tag).text();
     let given = fetched(s, 5, "credentials")?;
     let before = s.upstream.seen().len();
-    let listed = fetched(s, 6, &format!("fetch http://{site}/api/v1/sites with {signer}"))?;
+    let listed = fetched(s, 6, &format!("fetch https://{site}/api/v1/sites with {signer}"))?;
     let seen = s.upstream.seen().get(before..).and_then(|l| l.last().cloned()).unwrap_or_default();
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
     let old_key = fragment_nip98::Keys::from_secret_hex(&fragment_core::npub::secret_hex(NSEC).context("NIP-19's example key")?).context("a key")?;
@@ -880,7 +880,7 @@ pub fn move_import(s: &mut Suite, api: &Api) -> Result<()> {
     // a git remote's own basic auth, as finite.site mints it, carries no placeholder: the Vault signs nothing over it
     let minted = format!("fs-minted-{tag}");
     let before = s.upstream.seen().len();
-    let cloned = fetched(s, 7, &format!("fetch http://{site}/a/b.git/info/refs?service=git-upload-pack with {minted} as basic git"))?;
+    let cloned = fetched(s, 7, &format!("fetch https://{site}/a/b.git/info/refs?service=git-upload-pack with {minted} as basic git"))?;
     let seen = s.upstream.seen().get(before..).and_then(|l| l.last().cloned()).unwrap_or_default();
     let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(format!("git:{minted}")));
     s.ok(

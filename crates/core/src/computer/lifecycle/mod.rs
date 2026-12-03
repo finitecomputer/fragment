@@ -222,7 +222,9 @@ pub struct Lifecycle {
     /// to R2 as it goes, so it is never saved for itself. A sleep's hold
     /// waits for the disk to ship what it holds (the cell's), and its stop
     /// follows at once; no save is due awake but its owner's export's
-    /// (`export_due_ms`). Set as it is made, for good: false in every
+    /// (`export_due_ms`). Set as it is made, or as it moves onto one at a
+    /// sleep (`moved_onto_disk`), and cleared only by an operator's choice
+    /// of a save it had before its move (`left_disk`): false in every
     /// lifecycle stored before it was kept.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     disk: bool,
@@ -263,11 +265,30 @@ impl Lifecycle {
         self.disk
     }
 
-    /// It is made on a disk: before its first start, never after (a
-    /// computer with saves keeps them; moving one is not this).
+    /// It is made on a disk: before its first start (a computer with saves
+    /// moves onto one at a sleep: `moved_onto_disk`).
     pub fn set_disk(&mut self) {
         assert!(self.generation == 0 && matches!(self.phase, Phase::Asleep { .. }), "a computer is put on a disk as it is made");
         self.disk = true;
+    }
+
+    /// It moved onto a disk at the stop of start `generation`, whose save
+    /// worked (docs/computers.md, "A move onto a disk"): a disk computer
+    /// from now on, as one made on one. Its stop goes on as it was (its
+    /// container is the saves' life's), its next start a disk's.
+    pub fn moved_onto_disk(&mut self, generation: u64) {
+        let stop = matches!(self.phase, Phase::Sleeping { generation: g, .. } if g == generation) && matches!(self.saving, Some(Saving::Stop { saved: true, .. }));
+        assert!(!self.disk && stop, "a computer moves at the stop of a sleep whose save worked");
+        self.disk = true;
+    }
+
+    /// An operator chose a save it had before it moved onto its disk
+    /// (docs/computers.md, "A move onto a disk"): asleep, it is off its
+    /// disk, its saves its authority again.
+    pub fn left_disk(&mut self) {
+        assert!(self.disk && self.running().is_none(), "a computer leaves its disk while no start runs");
+        self.disk = false;
+        self.export_due_ms = None;
     }
 
     /// Whether this wake fell back from a snapshot that would not start
@@ -370,6 +391,12 @@ impl Lifecycle {
 
     pub fn held_until_ms(&self) -> i64 {
         self.held_until_ms
+    }
+
+    /// When a save is asked for (`save_due_ms`): the settle after work
+    /// ended, or a failed save's next try.
+    pub fn save_due_ms(&self) -> Option<i64> {
+        self.save_due_ms
     }
 
     fn hold(&mut self, until_ms: i64) {

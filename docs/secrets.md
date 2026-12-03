@@ -105,6 +105,18 @@ their Vault and never move, and an app's own stay with the app).
   that secret's row beside the catalog (`Catalog::with`). A request to
   those hosts carrying no placeholder goes on as it came, its own
   `Authorization` (a git remote's basic auth) untouched.
+- **At most 8 hosts** (`fragment_core::vault::room`): a computer's egress
+  takes 128 intercept entries, each host 2 (caught on HTTPS), so the
+  platform's own, the catalog's (at most 43) and a Vault within its 8
+  always fit at a start, with room for 8 more a running container gains
+  (`fragment_core::computer::egress`). A secret that
+  would send the Vault to a ninth distinct host is refused (400), with a
+  value or without, in words that say so; a host another secret goes to
+  costs nothing more. A catalog's host counts as any other, since a
+  computer registers each Vault host as its own, so a deploy that changes
+  the catalog never moves a Vault over its share. A Vault over the cap from
+  before it is refused only a host it does not go to yet, so each secret
+  may still be set again as it is, or narrowed.
 - **An app uses one by the name its code fills** (FIN-615, PR 12): its
   person binds it to an app of theirs as `{app, key}` (`apps`; `fragment
   vault set … --app <fragment>=<KEY>`), and that app's `job.fetch` fills
@@ -122,6 +134,25 @@ their Vault and never move, and an app's own stay with the app).
   use the key toward its hosts (the binding is its owner's grant to that
   app), so the CLI says so where it binds one. An app's inbox-verification
   keys stay its own.
+- **A grant is its life's, not its name's** (FIN-678; Paul, 2026-12-01:
+  what is bound to a fragment or agent is bound to its life, its npub).
+  Its person names agents and apps by their fragments' names; as a secret
+  is set or lent, the Vault asks each named fragment its life (the
+  identity its agent acts as, else its npub: `LifeOf`) and keeps it in
+  `lives` (`agents` and `apps` each their own, so a lend to an app never
+  renews an agent's grant of the same name), null for a name no fragment
+  holds then. Each use names the life asking: the computer an agent's
+  identity, an app its npub (`fragment_core::vault::life_use`). A fragment
+  deleted and made again under the name uses none of it until its person
+  sets the secret again; it fails as one not granted (an agent's request
+  403, an app's job "needs" the key). A grant from before lives were kept
+  binds to the first life that uses it, the one holding the name (as the
+  release before gave it), so no agent or app loses one; a delete marks
+  each such grant to its name as the ended life's (`vault/ended`,
+  `fragment_core::vault::ended`), so the name made again binds none. That
+  mark is best effort, as the invites' forget is. A job's fills and its
+  send ask as the life its run began in, and a step whose life ended
+  meanwhile keeps nothing.
 - **A Nostr key signs, never leaves** (`place: {"sign": "nip98"}`): the
   Vault answers a fresh NIP-98 event over the request as it goes (its
   https URL, method and body's SHA-256) in `Authorization: Nostr …`, and
@@ -169,6 +200,71 @@ their Vault and never move, and an app's own stay with the app).
   connector's setup page asks Settings to lend its bot instead
   (`vault-lend`, frame-messages.js): Settings lends only the bot it
   offered that frame, to that connector, and the Vault keeps it.
+
+### An agent asks
+
+An agent that needs a secret asks its person for it (`fragment vault ask
+<name> --why "…" [--to <host>]`; docs/api.md, "A person's Vault"), the
+way T3 Code's secret prompt does: the agent never sees what they give.
+
+- **The card is the platform's.** The ask waits in the person's Vault and
+  shows as one of their notices (`vault/notices`), in the band the shell
+  draws above their chat, and at its own link on the platform
+  (`SecretAsk.url`, `/vault/ask/{id}`): an agent chatting through Telegram
+  or SimpleX asks with `--no-wait`, sends the link, and waits with
+  `fragment vault wait <id>`. A client that draws no field (iOS today)
+  is sent that link (Open) in place of the field and the grant, so
+  nothing is granted from a card that may hide what it grants. A chat, an
+  app or a fork of either draws no part of the card, so no app code ever
+  has the field.
+- **The paste goes to the Vault alone**: from the shell's page to `POST
+  /api/vault/asks/{id}`, sealed there in the same turn, never in a chat's
+  records, a log or an answer. The page keeps it in its input only while
+  that card shows (a card whose grant changed is a new, empty field), and
+  empties it once posted.
+- **Only the person asked answers**, from their own session; an agent,
+  theirs or another's, is refused, and anyone else finds no ask.
+- **A new secret, or one already kept.** For a new name (`held: "none"`)
+  the card has the masked field, Save and Decline: Save makes the secret
+  toward the hosts asked, for the asking agent alone. For a name the
+  person keeps, it has Allow and Decline and no field, and says what an
+  Allow adds (this agent, new hosts, and that its other agents could send
+  there too): Allow keeps the sealed value and its place. Either answer
+  carries the secret's revision as the card showed it (`held`); one that
+  changed since is refused (409), checked again after a seal. An ask is
+  checked as its answer's write will be, and refused as the agent asks,
+  in the same words, with no card drawn, when that write would be: a new
+  secret in a Vault that keeps 64, an Allow past a secret's own 8 hosts or
+  16 agents, or either taking the Vault past its 8 hosts (above: every
+  distinct one, the catalog's too). No one is asked to answer what the
+  write would refuse. So a refusal can tell an agent its person's Vault is
+  full, or that it keeps a name: an ask reaches only the asking agent's
+  own person's Vault, and their agents may see everything they have
+  (decision 44), never a value. The person changes or removes a secret in
+  Settings → Secrets, each change or removal made only onto the secret as
+  its sheet shows it (`held`, 409 otherwise, and the sheet is drawn again
+  from what the Vault holds), or with `fragment vault set|list|rm`. Such a
+  change keeps each grant it leaves on the life it was given, and grants an
+  agent it adds the life that agent holds now. An agent made again since
+  shows as without access, and only its person turning it on again
+  (`renew`) grants it as it is now. The CLI's set again grants each named
+  fragment the life it holds now.
+- **It grants the agent that asked, as it asked**: an answer gives the
+  asking agent the life it asked as (its identity then), and every other
+  agent and app the secret grants keeps its own life (FIN-678), so an
+  Allow never renews a grant to a fragment made again since. An agent made
+  again since it asked is another: its ask ends (409) and grants nothing.
+- **It ends**: saved, declined, or after ten minutes unanswered (or asked
+  again by the same agent for the same name). At most 8 wait on a person,
+  and their Vault keeps at most 64, ended ones an hour.
+- **Kept beside the Vault's tables, not in them**: each ask is a key of the
+  Vault's own key-value storage (`ask:<id>`), so its schema has no step
+  for asks. A release from before them never reads those keys and, rolled
+  back to, serves the Vault as it was. A wipe deletes them with the rest;
+  one by such a release leaves them, and the Vault, wiped, deletes them
+  before anything reads it again.
+  The agent's CLI then reads its computer's view, which arms the egress
+  for the new hosts, and prints the stand-in (`fck_<name>_<tag>`).
 
 ## The Secrets Store
 

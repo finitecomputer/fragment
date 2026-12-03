@@ -87,7 +87,9 @@ mod tests {
         assert_eq!(uses(&files, "SignedIn { person"), only("vault.rs", 1), "a SignedIn is made in SignedIn::of alone");
         assert!(vault.contains("pub(crate) fn of(bound: crate::auth::Bound,"), "from a Bound");
         // one begun before the move is its computer's, asked through vault.rs `signed_in` alone
-        assert_eq!(uses(&files, "\"computer/signed-in\""), only("computer.rs", 2), "the computer's signed-in is asked through signed_in alone (and answered by the computer)");
+        // (its route defined once, with the computer's calls: computer/calls.rs)
+        assert_eq!(uses(&files, "\"/computer/signed-in\""), only("computer/calls.rs", 1), "the computer's signed-in route is defined once");
+        assert_eq!(uses(&files, "calls::SignedIn {"), only("computer.rs", 1), "the computer's signed-in is asked through signed_in alone (and answered by the computer)");
         assert_eq!(uses(&files, "computer::signed_in("), only("vault.rs", 1), "the computer's signed-in is asked for a sign-in its person's Vault holds none of");
         assert!(Path::new(&crate::devstack::repo_root().join("crates/core/src/roundtrip.rs")).exists());
     }
@@ -116,7 +118,7 @@ mod tests {
     }
 
     /// Goal: a type is written as JSON once (FIN-453 M7): an answer as
-    /// `Response::from_json`, a call's body as `routed::ask_object`'s,
+    /// `Response::from_json`, a call's body as `routed::call`'s,
     /// JavaScript's as `js::to_js`, never made a `serde_json::Value` first
     /// only to be written out again. What may make one is what edits it or
     /// hands it on as one: a computer's saves and a job's trigger, fields
@@ -124,17 +126,14 @@ mod tests {
     /// content, the facet's arguments and a step's answer (jobs.rs,
     /// files.rs); the queues' messages, whose JSON stays `to_value`'s, keys
     /// sorted, byte for byte across releases (meter.rs, pipe.rs,
-    /// deliveries.rs); and
-    /// the rare calls whose body is a `Value` so `computer::ask` stays one
-    /// copy (an own key's sign-in: a body type of its own is about 1.4 KB
-    /// more of the Wasm; computer.rs). clippy cannot hold this:
+    /// deliveries.rs). clippy cannot hold this:
     /// `json!` writes through `to_value`. A `from_value` is clippy's
     /// (cell/clippy.toml). Method: the cell's source, read.
     #[test]
     fn a_type_is_made_a_value_only_to_be_edited() {
         // the name alone: `to_value::<T>(…)` is one too
         let made = uses(&cell_sources(), "to_value");
-        let edited = BTreeMap::from([("computer.rs", 2), ("deliveries.rs", 1), ("files.rs", 1), ("jobs.rs", 2), ("meter.rs", 1), ("pipe.rs", 1)].map(|(f, n)| (f.to_string(), n)));
+        let edited = BTreeMap::from([("computer.rs", 1), ("deliveries.rs", 1), ("files.rs", 1), ("jobs.rs", 2), ("meter.rs", 1), ("pipe.rs", 1)].map(|(f, n)| (f.to_string(), n)));
         assert_eq!(made, edited, "write the type as JSON once (Response::from_json, routed::ask_object, js::to_js), not as a Value written out again");
     }
 
@@ -153,14 +152,24 @@ mod tests {
         let files = cell_sources();
         assert_eq!(uses(&files, "durable_object("), only("routed.rs", 1), "an object is reached through routed::send alone");
         assert_eq!(uses(&files, "fetch_with_request("), only("routed.rs", 1), "and called there alone, stamped");
-        let objects = [("fragment.rs", "FragmentCell"), ("registry.rs", "RegistryCell"), ("principal.rs", "PrincipalCell"), ("ledger.rs", "LedgerCell"), ("computer.rs", "ComputerCell"), ("search_index.rs", "SearchIndexCell"), ("vault.rs", "VaultCell"), ("migrations.rs", "MigrationsCell")];
-        // the admin Worker's build exports no class (cell/src/lib.rs, "Two
-        // Workers, one crate"): each is an object in the cell's build alone
-        assert!(uses(&files, "#[durable_object").is_empty(), "every class's macro is cfg'd to the cell's build");
-        for (file, class) in objects {
+        // each class with the build that exports it (cell/src/lib.rs, "Two
+        // Workers, one crate"): the cell's, or a Wasm module of its own; the
+        // admin Worker's exports none
+        let objects = [
+            ("fragment.rs", "FragmentCell", "cell"),
+            ("registry.rs", "RegistryCell", "cell"),
+            ("principal.rs", "PrincipalCell", "cell"),
+            ("ledger.rs", "LedgerCell", "cell"),
+            ("computer.rs", "ComputerCell", "cell"),
+            ("search_index/object.rs", "SearchIndexCell", "search_index"),
+            ("vault.rs", "VaultCell", "cell"),
+            ("migrations.rs", "MigrationsCell", "cell"),
+        ];
+        assert!(uses(&files, "#[durable_object").is_empty(), "every class's macro is cfg'd to its build");
+        for (file, class, build) in objects {
             let text = &files[file];
-            assert!(text.contains(&format!("#[cfg_attr(not(feature = \"admin\"), durable_object)]\npub struct {class} {{")), "{class} is exported by the cell's build alone");
-            assert!(text.contains(&format!("#[cfg(not(feature = \"admin\"))]\nimpl DurableObject for {class} {{")), "{class} is an object in the cell's build alone");
+            assert!(text.contains(&format!("#[cfg_attr(feature = \"{build}\", durable_object)]\npub struct {class} {{")), "{class} is exported by its build ({build}) alone");
+            assert!(text.contains(&format!("#[cfg(feature = \"{build}\")]\nimpl DurableObject for {class} {{")), "{class} is an object in its build ({build}) alone");
             let at = text.find(&format!("impl DurableObject for {class} {{")).unwrap_or_else(|| panic!("{class} is a Durable Object"));
             let fetch = text[at..].find("    async fn fetch(&self, req: Request) -> Result<Response> {\n").unwrap_or_else(|| panic!("{class} answers fetch")) + at;
             let first = text[fetch..].lines().nth(1).unwrap_or_default();
@@ -170,7 +179,7 @@ mod tests {
             let (probe, route) = (body.find("crate::routed::probed(&req, &self.schema)?"), body.find("self.route(req)"));
             assert!(matches!((probe, route), (Some(p), Some(r)) if p < r), "{class}'s fetch answers a deploy's probe after its release check and before its routes");
         }
-        let checked: BTreeMap<String, usize> = objects.iter().map(|(file, _)| (file.to_string(), 1)).collect();
+        let checked: BTreeMap<String, usize> = objects.iter().map(|(file, _, _)| (file.to_string(), 1)).collect();
         assert_eq!(uses(&files, "routed::refused(&req, "), checked, "each object checks once, in its fetch");
         assert_eq!(uses(&files, "routed::probed(&req, "), checked, "and answers a probe once, there");
         let entry = std::fs::read_to_string(crate::devstack::repo_root().join("cell/entry.mjs")).expect("entry.mjs reads");

@@ -25,7 +25,7 @@ include!("blessed_names.rs");
 /// doors"): a fragment made from one is its owner's alone to edit, and may
 /// be bound as their agent's door of its name while it runs no other code
 /// (cell/src/doors.rs).
-pub const CONNECTORS: &[&str] = &["simplex", "telegram"];
+pub const CONNECTORS: &[&str] = &["simplex", "telegram", "slack"];
 
 /// A blessed template, when `name` is one: named statics, never
 /// `crate::ALL`, so a binary links only the index of the templates it
@@ -39,6 +39,7 @@ pub fn template(name: &str) -> Option<&'static Template> {
         "sessions" => Some(&crate::SESSIONS),
         "telegram" => Some(&crate::TELEGRAM),
         "simplex" => Some(&crate::SIMPLEX),
+        "slack" => Some(&crate::SLACK),
         _ => None,
     }
 }
@@ -435,6 +436,7 @@ mod tests {
         assert!(names.contains("gws-slides"), "the connected Google Slides service skill");
         assert!(names.contains("import-agent-home"), "an agent's home brought over (FIN-463)");
         assert!(names.contains("disk-space-finite"), "room made on a filling disk, files moved to storage");
+        assert!(names.contains("team-rooms"), "what a turn in a door's room is told cites it (FIN-508: images/bridge note.rs `place`)");
         // a connection's skill is its docs and its quirks, and no code: the
         // one caller is `fragment connection call` (FIN-509)
         assert!(connections.iter().any(|(_, c)| c == "google"), "Google's skill names its connection");
@@ -649,7 +651,7 @@ mod tests {
             .split("```sh\n")
             .skip(1)
             .filter_map(|b| b.split("\n```").next())
-            .filter(|b| b.contains("old-finite-brains/<id>") && b.contains("copied <id>"))
+            .filter(|b| b.contains("old-finite-brains/<id>") && b.contains("brains.py\" copied"))
             .map(str::to_string)
             .collect();
         assert_eq!(blocks.len(), 1, "one block of finite-computer.md writes a Brain reference copy");
@@ -708,6 +710,8 @@ mod tests {
         put(&home, "old-finite-brains/team-brain/Field Notes/deleted.md", "gone");
         put(&home, "old-finite-brains/team-brain.json", r#"{"name":"Team","kind":"organization","owner_npub":null,"owner":"other"}"#);
         put(&home, "home-import/home/workspace/finitebrain/team-brain/stale.md", "leftover");
+        // The move's survey, which `copied --restricted-file` reads (FIN-902): no restricted folders yet.
+        put(&home, "home-import/survey.json", r#"{"restricted_folders": []}"#);
 
         // Attempt 2 stage: updated page, deleted page absent, AGENTS.md excluded, json WITH versions
         let stage_v2 = root.join("stage-v2");
@@ -772,7 +776,41 @@ mod tests {
         assert_eq!(std::fs::read_to_string(home.join("old-finite-brains/team-brain/Field Notes/a.md")).unwrap(), "v3");
         assert!(!home.join("old-finite-brains/team-brain.json").exists(), "stale .json removed when new stage has none");
 
+        // Valid (FIN-902 kept): restricted folders the survey names for this brain land in the
+        // refreshed `<id>.json`, even when the new stage has none of its own.
+        put(&home, "home-import/survey.json", r#"{"restricted_folders": [{"brain": "team-brain", "members": 3, "folders": [{"path": "Leadership", "access": "restricted", "readers": ["npub1lead"]}]}]}"#);
+        assert!(run_copy(&stage_no_json));
+        let restricted: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(home.join("old-finite-brains/team-brain.json")).unwrap()).unwrap();
+        assert_eq!(restricted["restricted_folders"][0]["folders"][0]["path"], "Leadership");
+
+        // Invalid (FIN-902 kept): an unreadable survey fails the block and leaves the copy as it was.
+        std::fs::remove_file(home.join("home-import/survey.json")).unwrap();
+        assert!(!run_copy(&stage_v2), "a missing survey.json must fail the block");
+        assert_eq!(std::fs::read_to_string(home.join("old-finite-brains/team-brain/Field Notes/a.md")).unwrap(), "v3");
+        assert!(home.join("old-finite-brains/team-brain.json").exists(), "the copy's restrictions kept");
+
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Goal: movers who used Telegram on finite.computer are told in both the
+    /// import report and the Vault Telegram setup offer to resend anything
+    /// sent during the move, and what didn't carry over (FIN-484).
+    #[test]
+    fn the_import_skill_and_telegram_setup_warn_movers_about_telegram_gaps() {
+        let skills = template("skills").unwrap();
+        let profile = String::from_utf8(bytes_of(skills, skills.file("skills/productivity/import-agent-home/profiles/finite-computer.md").unwrap())).unwrap();
+        let flat: String = profile.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("no token to paste"), "must tell movers they don't need to paste a token after Yes");
+        assert!(flat.contains("Resend anything sent during the move"), "must tell movers to resend pre-pairing messages");
+        for item in ["other Telegram users", "groups", "photos, voice and files", "routines that delivered to Telegram"] {
+            assert!(flat.contains(item), "profile missing Telegram caveat: {item}");
+        }
+
+        let tg = template("telegram").unwrap();
+        let setup = String::from_utf8(bytes_of(tg, tg.file("site/setup.js").unwrap())).unwrap();
+        assert!(setup.contains("Your bot is ready to connect."), "Vault offer line kept for e2e and UI");
+        assert!(setup.contains("resend anything sent during the move"), "Vault offer must warn to resend messages sent during the move");
+        assert!(setup.contains("Other approved users, groups, photos, voice, files and Telegram routines don't carry over."), "Vault offer must list what doesn't carry over");
     }
 
     #[test]

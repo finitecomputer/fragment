@@ -374,11 +374,23 @@ export function createConnections({ api, el, section, named, seg, computer, getA
       }
       await reopenSettings();
     };
+    // a provider whose app an admin installs in an account before anyone
+    // there connects (`install`): its page for that, beside a connect, a
+    // step of its own (it comes back to nothing here)
+    const install = () => {
+      const a = el("a", "provider-manage provider-install", `Install in ${name}`);
+      a.href = p.install;
+      a.target = "_blank";
+      a.rel = "noopener";
+      a.dataset.action = "install";
+      return a;
+    };
     // Connect, read only or read and write, as the person picks; connected
     // again as it was where its access is known
     if (p.kind === "connection" && p.state !== "connected" && !(several && p.accounts.some((a) => !a.disconnecting))) {
       const again = p.state === "needs_reauthorization";
       actions.append(...(again && p.access ? [connectButton(p, "Connect again", said, { access: p.access })] : accessButtons(p, again ? "Connect again" : "Connect", said)));
+      if (p.install) details.push(install());
       details.push(said);
     }
     // of several, another while the platform takes more; each account is
@@ -386,6 +398,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     // theirs to use: none they disconnected (which Pipes may hold still)
     const theirs = several ? p.accounts.filter((a) => !a.disconnecting) : [];
     if (several && theirs.length && theirs.length < (p.accountsMax ?? 1)) {
+      if (p.install) details.push(install());
       actions.append(...accessButtons(p, `Add another ${name} account`, said, { add: true }, "add-account"));
       details.push(said);
     }
@@ -878,8 +891,8 @@ export function createSimplex({ api, el, actionLine, named, seg, computer, title
   return { computerRow, computerKey, nameSimplex, dispose: () => removeEventListener("message", onMessage) };
 }
 
-// Settings' connectors, Telegram's and SimpleX's (templates/telegram,
-// templates/simplex: their READMEs): each agent's chat on that messenger,
+// Settings' connectors, Telegram's, Slack's and SimpleX's (templates/telegram,
+// templates/slack, templates/simplex: their READMEs): each agent's chat on that messenger,
 // a connector of the person's own and a hosted door (docs/api.md, "An
 // agent's doors"), for an agent whose runtime takes one (agent-runtimes.js
 // `doors`), on any seat. Its row: Set up, its connector's own setup page in
@@ -907,7 +920,8 @@ export function createSimplex({ api, el, actionLine, named, seg, computer, title
 // what it is (a tag each, beside "Experimental": Paul, 2026-10-31,
 // literally so), and its setup page for an agent (`name`, as Settings
 // names it). Telegram's offers a bot its owner's Vault holds (`vault`: its
-// host); SimpleX's page shows a QR code (`tall`).
+// host); SimpleX's page shows a QR code, and Slack's first step two
+// fields under its link and its line (`tall`).
 export const TELEGRAM = {
   door: "telegram",
   title: "Telegram",
@@ -915,6 +929,16 @@ export const TELEGRAM = {
   tag: ["Less secure", "Telegram's servers can read these messages"],
   setup: () => "/setup.html",
   vault: { host: "api.telegram.org", key: "TELEGRAM_BOT_TOKEN" },
+};
+// Slack's page makes the agent's own Slack app, named as Settings names
+// the agent (`name`).
+export const SLACK = {
+  door: "slack",
+  title: "Slack",
+  said: "Bring your agents into your team's Slack.",
+  tag: ["Less secure", "Slack's servers, and everyone in a room it's in, can read these messages"],
+  setup: (name) => `/setup.html?name=${encodeURIComponent(name)}`,
+  tall: true,
 };
 export const SIMPLEX = {
   door: "simplex",
@@ -1108,7 +1132,7 @@ export function createConnectors({ api, el, section, actionLine, named, seg, com
   // Settings show them; the doors read first when asked (`read`) or when
   // the list's chats with reach changed since they were.
   async function refreshConnectors(read = false) {
-    const shown = [TELEGRAM, SIMPLEX].filter((kind) => document.getElementById(sectionId(kind)));
+    const shown = [TELEGRAM, SLACK, SIMPLEX].filter((kind) => document.getElementById(sectionId(kind)));
     if (!shown.length) return;
     if (read || (listed() && JSON.stringify(reaching()) !== asked)) await readDoors();
     for (const kind of shown) {
@@ -1116,5 +1140,5 @@ export function createConnectors({ api, el, section, actionLine, named, seg, com
       if (s && s.dataset.key !== keyOf(kind)) fill(kind, s);
     }
   }
-  return { telegramSection: () => sectionOf(TELEGRAM), simplexSection: () => sectionOf(SIMPLEX), refreshConnectors, readConnectors: readDoors };
+  return { telegramSection: () => sectionOf(TELEGRAM), slackSection: () => sectionOf(SLACK), simplexSection: () => sectionOf(SIMPLEX), refreshConnectors, readConnectors: readDoors };
 }

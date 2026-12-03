@@ -16,7 +16,8 @@
 //!    acts through it (no operations, nothing a membership would let them
 //!    change).
 //! 3. **An agent acts for its owner, capped** (decision R17): a request an
-//!    agent signs `for=<its owner>` (no one else: `may_act_for`) acts with
+//!    agent signs `for=<its owner>` (no one else: `may_act_for`; its
+//!    egress, while no one else's turn is open: `mandate::signs`) acts with
 //!    the lower of that identity's role and a cap. The cap is the agent's
 //!    own role (its membership, or the visibility floor), or, on a
 //!    fragment its owner belongs to, the owner's role; never more than
@@ -540,14 +541,15 @@ pub const AGENT_ROLE_MAX: Role = Role::Editor;
 // authority shares, and only where `agent_shares` lends it
 const _: () = assert!((AGENT_ROLE_MAX as u8) < (Role::Owner as u8));
 
-/// What an agent's owner is told of it in a chat with other people: the
-/// lend card's words (FIN-720), beside its two switches in the share sheet,
+/// What an agent's owner is told of it in a chat with other people, the
+/// one warning of sharing it (FIN-896): in the share sheet's card for it,
 /// and after the CLI's invite to a chat it is in. Whoever is in a chat can
-/// ask the agents in it (an agent hears only chats), and an agent does
-/// what they ask as them, with no more than their own role. Paul,
-/// 2026-10-24: only on a chat, and short.
+/// ask the agents in it, and in its owner's chat it does what they ask
+/// for its owner, as if they had asked (`mandate::told_as`). Decided
+/// 2026-10-24: only on a chat, and short; 2026-12-02: "one warning of the
+/// risks… then let it rip".
 pub fn asked_here(agent: &str) -> String {
-    format!("People here can ask {agent} for things. It does them as that person, and anyone here can see what it finds.")
+    format!("Anyone here can ask {agent} to do anything you can, and see what it finds.")
 }
 
 /// Whether whoever a fragment's owner lets in can ask an agent of theirs:
@@ -690,12 +692,10 @@ impl ForRefusal {
 /// Whom a request signed by an identity of `kind`, owned by `owner`, may
 /// name in `for`: an agent its own owner, and no one else. An app is told
 /// the named identity as `call.principal` and keys "who did it" on it
-/// (cli/GUIDE.md, "Who did it"), and nothing binds a request to a person
-/// who asked but its owner's computer setting `FRAGMENT_FOR` to them, so
-/// naming anyone else would let any agent's key speak as that person
-/// wherever the role floor reaches (a public doc's notes). Every caller
-/// the platform ships names the agent's owner (the bridge, Hermes, the
-/// CLI's `FRAGMENT_FOR`).
+/// (cli/GUIDE.md, "Who did it"). An agent's computer names its owner to
+/// say a call is their work; its egress honors that only while no one
+/// else's turn is open, and names them itself where a route takes `for`
+/// (`mandate::signs`). Anyone else's ask is their mandate's.
 pub fn may_act_for(kind: IdentityKind, owner: Option<&str>, named: &str) -> Result<(), ForRefusal> {
     match (kind, owner) {
         (IdentityKind::Agent, Some(owner)) if owner == named => Ok(()),
@@ -1201,6 +1201,35 @@ mod tests {
                 Verdict::Ask(Ask::Confirm { danger: Danger::Cap, of: Whom::Asker }),
             ),
             ("Juniper, for Ana, never deletes Ben's fragment", Facts { action: Dangerous(Danger::Delete), ..bens }, refused(Owner, Why::Short, false), refused(Owner, Why::Short, false)),
+            // with no turn open (a routine, the skill sync, a delegate) its
+            // egress signs for Ana (`mandate::signs`): her own fragments are
+            // its, at most an editor's, and never owning
+            (
+                "With no turn open, Juniper reads Ana's private notes for her (her skill sync, her routine)",
+                Facts { visibility: V::Members, standing: for_ana(Some(Owner), None), action: Read(Viewer) },
+                Verdict::Allow(Editor),
+                Verdict::Allow(Editor),
+            ),
+            (
+                "With no turn open, Juniper edits them for her, at most an editor",
+                Facts { visibility: V::Members, standing: for_ana(Some(Owner), None), action: Act(Editor) },
+                Verdict::Allow(Editor),
+                Verdict::Allow(Editor),
+            ),
+            (
+                "With no turn open, Juniper never does what only their owner does",
+                Facts { visibility: V::Members, standing: for_ana(Some(Owner), None), action: Act(Owner) },
+                refused(Owner, Why::Capped, false),
+                refused(Owner, Why::Capped, false),
+            ),
+            (
+                "During Ben's turn the same call goes as Ben, who is not in Ana's notes: refused",
+                // his mandate: he is the asker, with nothing there; Juniper's
+                // cap is hers, which his standing never reaches past
+                Facts { visibility: V::Members, standing: Standing { signed: true, cap: Some(Cap { agent: None, owner: Some(Owner) }), ..Standing::default() }, action: Read(Viewer) },
+                refused(Viewer, Why::Capped, false),
+                refused(Viewer, Why::Capped, false),
+            ),
         ];
         for &(case, facts, today, target) in rows {
             assert_eq!(decide(&facts), today, "{case}: today");
@@ -1708,5 +1737,130 @@ mod tests {
         let agent = |cap| Standing { cap: Some(cap), ..signed(Some(Editor)) };
         assert!(!wakes(V::Members, agent(Cap { agent: None, owner: None })), "an agent whose cap lends nothing");
         assert!(wakes(V::Members, agent(Cap { agent: Some(Viewer), owner: None })), "an agent that is itself a member");
+    }
+
+    /// Goal: nobody reaches a fragment by naming it, and everyone reaches
+    /// what their standing gives (FIN-584, the CASA lab's IDOR check;
+    /// docs/security/access-control.md). Method: every standing a request
+    /// can bring (member or not at each role, the share link or not,
+    /// signed or not, an agent of theirs in it or not, an agent acting for
+    /// them with each cap and hold, an agent beside its person, a
+    /// connector, its owner in person, its door's agent), on every
+    /// visibility, reading and acting, against every role a route may need, compared with a model
+    /// of the rules written from their prose: who is no member has the
+    /// visibility's floor (nothing on `members`; a viewer with the link on
+    /// `link`; `public`, or viewer with the link, on `public`), and a
+    /// person whose agent is in reads, never acts, as a viewer; an agent
+    /// acting for someone holds the lower of their role and its cap (its
+    /// own membership or the floor, or its owner's membership, the higher,
+    /// never above editor); a hold caps an agent acting for someone, or
+    /// one beside its person; on a connector everyone but its owner in
+    /// person is at most a viewer (its door's agent too: its one exception
+    /// is an upload, not a read or an act). Each request is allowed exactly
+    /// when the model's role reaches its need, at that role, and none asks
+    /// (only a dangerous action does); a refusal asks to sign in only
+    /// someone unsigned. A woke trigger starts (`wakes`, FIN-660) exactly
+    /// for a signer whose standing, its share link left out, reads at the
+    /// floor. So a rule that grants more (an agent its owner's editor role
+    /// past an empty or viewer cap, a stranger's wake) and one that grants
+    /// less (refusing everyone) both fail here.
+    #[test]
+    fn no_one_reaches_more_than_their_own_standing_gives() {
+        let roles = [Public, Viewer, Editor, Owner];
+        let members = [None, Some(Viewer), Some(Editor), Some(Owner)];
+        let caps: Vec<Option<Cap>> = std::iter::once(None).chain(members.iter().flat_map(|a| members.iter().map(move |o| Some(Cap { agent: *a, owner: *o })))).collect();
+        // the role a standing gives on a visibility, read or acting, as the
+        // rules' prose says it (`None`: nothing)
+        let model = |standing: Standing, visibility: Visibility, read: bool| -> Option<Role> {
+            let floor = match (visibility, standing.link) {
+                (V::Members, _) | (V::Link, false) => None,
+                (V::Link, true) | (V::Public, true) => Some(Viewer),
+                (V::Public, false) => Some(Public),
+            };
+            let through_agent = (standing.owns_member_agent && read).then_some(Viewer);
+            let own = standing.member.or(floor.max(through_agent));
+            let lent = standing.cap.map(|c| c.agent.or(floor).max(c.owner).map(|r| r.min(AGENT_ROLE_MAX)));
+            let role = match lent {
+                None => own,
+                Some(lent) => own.min(lent),
+            };
+            let role = match (standing.cap.is_some() || standing.beside_person, standing.held) {
+                (true, Some(h)) => role.map(|r| r.min(h)),
+                _ => role,
+            };
+            match standing.connector && !standing.owner_in_person {
+                true => role.map(|r| r.min(Viewer)),
+                false => role,
+            }
+        };
+        let (mut asked, mut allowed, mut wakes_asked, mut woke) = (0, 0, 0, 0);
+        for cap in caps {
+            for member in members {
+                for held in [None, Some(Viewer), Some(Editor)] {
+                    for bits in 0..128u8 {
+                        let bit = |n: u8| bits & (1 << n) != 0;
+                        let standing = Standing {
+                            member,
+                            owns_member_agent: bit(0),
+                            link: bit(1),
+                            signed: bit(2),
+                            cap,
+                            held,
+                            beside_person: bit(3),
+                            connector: bit(4),
+                            owner_in_person: bit(5),
+                            door_agent: bit(6),
+                        };
+                        for visibility in [V::Members, V::Link, V::Public] {
+                            // a woke trigger: a signer the fragment answers at
+                            // its floor, the share link never counted
+                            let wake = standing.signed && model(Standing { link: false, ..standing }, visibility, true).is_some();
+                            assert_eq!(wakes(visibility, standing), wake, "a wake, {wake}: {standing:?} {visibility:?}");
+                            wakes_asked += 1;
+                            woke += usize::from(wake);
+                            for read in [true, false] {
+                                let expected = model(standing, visibility, read);
+                                for needs in roles {
+                                    asked += 1;
+                                    let action = if read { Action::Read(needs) } else { Action::Act(needs) };
+                                    let at = format!("{standing:?} {visibility:?} {action:?}");
+                                    match (decide(&Facts { visibility, standing, action }), expected) {
+                                        (Verdict::Allow(role), Some(e)) if e >= needs => {
+                                            assert_eq!(role, e, "allowed at another role than its standing gives: {at}");
+                                            allowed += 1;
+                                        }
+                                        (Verdict::Allow(role), _) => panic!("allowed {role:?}, more than {expected:?}: {at}"),
+                                        (Verdict::Refuse(r), Some(e)) if e >= needs => panic!("{r:?}, though its standing gives {e:?}: {at}"),
+                                        (Verdict::Refuse(r), _) => assert_eq!(r.sign_in, !standing.signed, "a refusal asks to sign in exactly the unsigned: {at}"),
+                                        (Verdict::Ask(ask), _) => panic!("asked {ask:?}: only a dangerous action asks: {at}"),
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(asked, 17 * 4 * 3 * 128 * 3 * 2 * 4, "every standing, visibility, purpose and need was asked");
+        assert!(allowed > 0 && allowed < asked, "some allowed and some refused: {allowed} of {asked}");
+        assert_eq!(wakes_asked, 17 * 4 * 3 * 128 * 3, "every standing and visibility was asked whether it wakes");
+        assert!(woke > 0 && woke < wakes_asked, "some woke and some did not: {woke} of {wakes_asked}");
+        // the cases the model is for, by name
+        let decided = |visibility, standing, action| decide(&Facts { visibility, standing, action });
+        let as_agent = |member, cap| Standing { member, signed: true, cap: Some(cap), ..Standing::default() };
+        let empty = Cap { agent: None, owner: None };
+        let viewer_cap = Cap { agent: None, owner: Some(Viewer) };
+        let editor_cap = Cap { agent: None, owner: Some(Editor) };
+        assert!(matches!(decided(V::Members, as_agent(Some(Editor), empty), Action::Act(Viewer)), Verdict::Refuse(_)), "an empty cap lends an editor's agent nothing");
+        assert!(matches!(decided(V::Members, as_agent(Some(Editor), viewer_cap), Action::Act(Editor)), Verdict::Refuse(_)), "a viewer's cap is no editor's");
+        assert_eq!(decided(V::Members, as_agent(Some(Editor), viewer_cap), Action::Read(Viewer)), Verdict::Allow(Viewer));
+        assert_eq!(decided(V::Members, as_agent(Some(Editor), editor_cap), Action::Act(Editor)), Verdict::Allow(Editor));
+        assert_eq!(decided(V::Members, as_agent(Some(Owner), Cap { agent: None, owner: Some(Owner) }), Action::Act(Editor)), Verdict::Allow(Editor), "an agent's role stops at editor");
+        let person = |member| Standing { member, signed: true, ..Standing::default() };
+        assert_eq!(decided(V::Members, person(Some(Viewer)), Action::Read(Viewer)), Verdict::Allow(Viewer));
+        assert_eq!(decided(V::Members, person(Some(Editor)), Action::Act(Editor)), Verdict::Allow(Editor));
+        assert_eq!(decided(V::Members, person(Some(Owner)), Action::Act(Owner)), Verdict::Allow(Owner));
+        assert_eq!(decided(V::Public, person(None), Action::Read(Public)), Verdict::Allow(Public));
+        assert!(matches!(decided(V::Members, person(None), Action::Read(Public)), Verdict::Refuse(_)), "a stranger reaches no members-only fragment");
     }
 }

@@ -16,6 +16,7 @@ import { avatar } from "./agent-identity.js";
 import { colorOf } from "./agent-color.js";
 import { icon } from "./icons.js";
 import { appArt, openIconSheet } from "./app-icon.js";
+import { addApp, onPhone } from "./phone.js";
 import { createAppsPage, shelfOf, shoots } from "./apps-page.js";
 import { createHistoryPage } from "./history-page.js";
 import { createSchedulesPage } from "./schedules-page.js";
@@ -34,7 +35,8 @@ import { createOnboarding } from "./onboarding.js";
 import { createComputer } from "./computer.js";
 import { createAgentSettings } from "./agent-settings.js";
 import { createRuntimes } from "./agent-runtimes.js";
-import { createConnections, createAgentHomes, createSimplex, createConnectors, TELEGRAM, SIMPLEX } from "./connections.js";
+import { createConnections, createAgentHomes, createSimplex, createConnectors, TELEGRAM, SLACK, SIMPLEX } from "./connections.js";
+import { createSecrets } from "./secrets.js";
 import { createConnectorSetup } from "./connector-setup.js";
 import { el, section, line, actionLine, createSettings } from "./settings.js";
 import { createLauncher } from "./launcher.js";
@@ -93,7 +95,7 @@ const promptDeck = { hand: APP_PROMPTS.map((_, i) => i).slice(0, PROMPT_HAND), d
 // seat: theirs, as Settings last read it (`GET /api/seat`'s; none unread)
 // What a late answer may still do: one latest ask a kind (asks.js)
 const asks = createAsks();
-const state = { me: null, guest: false, fragments: [], limits: null, notices: [], computer: null, agents: new Map(), computerFailed: false, current: store.get(CURRENT, null), frames: new Map(), page: null, seat: null, making: null };
+const state = { me: null, guest: false, fragments: [], limits: null, notices: [], computer: null, agents: new Map(), computerFailed: false, current: store.get(CURRENT, null), frames: new Map(), page: null, seat: null, making: null, focusAsk: null };
 
 // ---- the API, as this page calls it: the person's platform session ----
 class ApiError extends Error {
@@ -335,22 +337,24 @@ const micDeclined = new WeakSet();
 // A fragment's page's policy, as its row says now: the microphone lent by
 // its person's yes alone (`microphone`: asked once, `micAsk` below; a chat
 // of the release's, their one yes for every such chat). No row (a
-// visitor's), none. A bare `microphone` is the src's origin's, the mint's
-// on this page's; the page lands at the fragment's own, which the browser
-// would refuse without asking, so it names that origin (known here, no
-// request).
-function allowOf(name) {
-  return byName(name)?.microphone === true ? `clipboard-write; microphone ${originAt(name)}` : "clipboard-write";
+// visitor's), none; a page that `lends` nothing (a setup's, a files
+// view's), its clipboard alone. A bare feature is the src's origin's, the
+// mint's on this page's; the page lands at the fragment's own, which the
+// browser would refuse (its clipboard, in silence; its microphone, without
+// asking), so it names that origin for both (known here, no request).
+function allowOf(name, lends = true) {
+  const at = originAt(name);
+  return lends && byName(name)?.microphone === true ? `clipboard-write ${at}; microphone ${at}` : `clipboard-write ${at}`;
 }
 // A frame of `src` (the mint's, for fragment `name`; a port's ticket). A
 // fragment's page (`lends`: its chat's, its window's) has `allowOf`'s
 // policy, read again at each navigation `go` makes (a policy holds from a
 // navigation on); any other frame (a files view's, a setup's, a port's) is
-// lent none, and asks for none.
+// lent no microphone, and asks for none.
 function frameOf(src, title, name = null, { lends = false } = {}) {
   const frame = el("iframe");
   frame.setAttribute("aria-label", title);
-  frame.allow = name && lends ? allowOf(name) : "clipboard-write";
+  frame.allow = name ? allowOf(name, lends) : "clipboard-write";
   frame.dataset.src = src;
   if (name) frame.dataset.fragment = name;
   if (name && lends) frame.dataset.lends = "";
@@ -693,7 +697,8 @@ function relend(only = null) {
   for (const frame of document.querySelectorAll("iframe[data-lends]")) {
     const name = frame.dataset.fragment;
     const now = allowOf(name);
-    if (frame.allow === now || (only ? name !== only : !frame.allow.includes("microphone"))) continue;
+    // lent nothing now: by its whole policy, never a word in it (its origin may say "microphone")
+    if (frame.allow === now || (only ? name !== only : frame.allow === allowOf(name, false))) continue;
     go(frame, frame.dataset.src);
   }
 }
@@ -1503,6 +1508,8 @@ function windowActions(name, frame, path, files) {
     {
       icon: "more", title: "More", onClick: (e) => openMenu(e.currentTarget, [
         { icon: "link", text: "Copy link", onClick: () => at.then((u) => navigator.clipboard.writeText(u)).catch((err) => notice("The link was not copied", err.message)) },
+        // an app's, on a phone: never its files', which are the same app's
+        ...(onPhone && files ? [{ icon: "addPhone", text: "Add to phone", onClick: () => addApp(titleOf(name), appArt(f, labelOf(name)), () => window.open(`/auth/fragment?name=${encodeURIComponent(name)}&return=${encodeURIComponent("/__add")}`, "_blank", "noopener")) }] : []),
         // someone else's: who else is in it, and leaving it
         ...(f && !own(f) ? [shareItem(name)] : []),
         ...(f && (own(f) || f.role === "editor") ? [{ icon: "image", text: "Icon…", onClick: () => openIconSheet(iconHelpers, name, titleOf(name), byName(name)) }] : []),
@@ -1559,7 +1566,7 @@ async function setPinned(name, pinned) {
 // `homeChatOf`), so this is known from the list alone, before any door is
 // read. Asked once more in the shell's dialog, which names it, and asked
 // again as it is confirmed. ----
-const DOOR_CHAT = new RegExp(`-(?:${[TELEGRAM.door, SIMPLEX.door].join("|")})(?:-\\d+)?$`);
+const DOOR_CHAT = new RegExp(`-(?:${[TELEGRAM.door, SLACK.door, SIMPLEX.door].join("|")})(?:-\\d+)?$`);
 function deleteItems(name) {
   const f = byName(name);
   if (!f || f.kind !== "chat" || !own(f) || f.sharing?.reach === true || DOOR_CHAT.test(labelOf(name)) || threads.isPair(f)) return [];
@@ -1816,7 +1823,7 @@ const { computerRow, computerKey, nameSimplex } = createSimplex({
   api, el, actionLine, named, seg, computer: () => state.computer,
   titleOf, frameOf, pressSetup, openSetup, simplexChatOf, openChat, notice, setHome, markOffer, refresh: () => refreshConnectors(),
 });
-const { telegramSection, simplexSection, refreshConnectors, readConnectors } = createConnectors({
+const { telegramSection, slackSection, simplexSection, refreshConnectors, readConnectors } = createConnectors({
   api, el, section, actionLine, named, seg, computer: () => state.computer, fragments: () => state.fragments, listed: () => !reads.listFailed, own,
   connectorLabel, markOffer, framed, frameOf, originAt, pressSetup, openSetup, openChat, notice, load, titleOf, computerRow, computerKey,
   doorsRead: () => (forgetDoors(), renderChats()),
@@ -2231,12 +2238,20 @@ const launcher = createLauncher({
 // `made`) is a new ask of the computer (asks.js), so a list read (`load`)
 // asked before it never shows the computer as it was before: answered
 // after it, the read would undo it.
+const ASK_PATH = /^\/vault\/ask\/([0-9a-f]{32})$/;
 const { computerOf, prewake, renderComputer, restartComputer, computerSection } = createComputer({
   api, el, seg, named, section, line, actionLine, computer: () => state.computer,
   notices: () => state.notices, agents: () => state.agents, computerFailed: () => state.computerFailed,
   setupPending: () => onboarding.setupPending(),
   made: (c) => { asks.ask("computer"); state.computer = c; }, computerIs, reopenSettings, openScreen, markOffer,
   reads: () => reads, load, openPage: (url) => openPage(url),
+  focusedNotice: () => state.focusAsk,
+  clearFocusedNotice: (answered) => {
+    if (!state.focusAsk) return;
+    state.focusAsk = null;
+    if (ASK_PATH.test(location.pathname)) history.replaceState(null, "", "/");
+    if (!answered) said("That secret request is no longer waiting", "It may have already been answered, declined, or expired.");
+  },
 });
 // The computer as the platform last answered: shown at once.
 function computerIs(v) {
@@ -2506,7 +2521,7 @@ const settings = createSettings({
     },
     entered: () => { renderHeading(); renderChats(); leaveSidebar(); } },
   notices: { hideNotice, noticeCurrent: (gen) => asks.current(gen), notice },
-  sections: { computerSection, connectionsSection: (...args) => connectionsSection(...args), simplexSection, telegramSection, readConnectors },
+  sections: { computerSection, connectionsSection: (...args) => connectionsSection(...args), secretsSection: (...args) => secretsSection(...args), secretsChanged: () => secretsChanged(), simplexSection, telegramSection, slackSection, readConnectors },
   agents: { getComputer: () => state.computer, getAgents: () => state.agents, faceControls, agentSettings, addAgentForm, renderAgentFaces, paintHomes },
   releaseInfo: () => ({ mine: release.mine, deployed: DEPLOYED }),
   allFragments: () => state.fragments, own, freeLabel, load, named, openApp, openFiles, openSkills: () => openSkills(), markOffer,
@@ -2524,6 +2539,11 @@ const { connectionsSection } = createConnections({
     computerIs(v);
     state.agents = new Map((state.computer?.agents ?? []).map((x) => [x.identity, x]));
   },
+  asks, isOpen: () => state.page === "Settings", reopenSettings,
+});
+
+const { secretsSection, secretsChanged } = createSecrets({
+  api, el, section, named, computer: () => state.computer,
   asks, isOpen: () => state.page === "Settings", reopenSettings,
 });
 
@@ -2555,7 +2575,7 @@ async function shellRead(path) {
 async function load(changed = false) {
   const mine = ++reads.asked;
   const taken = asks.now("computer");
-  const [listRead, computerRead, told] = await Promise.all([shellRead("/api/fragments"), shellRead("/api/computers"), shellRead("/api/notices")]);
+  const [listRead, computerRead, told] = await Promise.all([shellRead("/api/fragments"), shellRead("/api/computers"), shellRead("/api/notices?field=1")]);
   // a release from before notices (FIN-458) has no such read (404: one going
   // out, or rolled back): nothing told, and no failure
   const noticesRead = told.error?.status === 404 ? { value: { notices: [] } } : told;
@@ -2754,6 +2774,8 @@ async function start(open) {
   if (!open && !settings && await owesFirstAgent()) return creatingAgent(mine?.seat ? {} : null);
   if (!state.fragments.length && !state.notices.length && !open && !settings && state.guest) return welcome();
   showLayout();
+  const askMatch = !open ? location.pathname.match(ASK_PATH) : null;
+  state.focusAsk = askMatch ? `vault_ask:${askMatch[1]}` : null;
   const pick = open ?? (byName(state.current) ? state.current : (shown(chats())[0] ?? chats()[0])?.name);
   if (settings && location.pathname === APPS) openApps(false);
   else if (settings && location.pathname === BRAINS) openBrains(false);
@@ -2766,9 +2788,11 @@ async function start(open) {
   // `?chat=` is an address any page may send its tab to, so its load is
   // no sign. An alert comes as its agent replies, so its computer is
   // awake then, and for the idle wait after (computer.js `prewake`).
-  else if (pick) openChat(pick);
+  // an ask's link keeps its path until the ask is answered or gone
+  else if (pick) openChat(pick, !state.focusAsk);
   else if (state.guest) guestHome(mine.offer);
-  else notice("No chats yet", "Make an agent to start.");
+  else if (!state.focusAsk) notice("No chats yet", "Make an agent to start.");
+  if (state.focusAsk) renderComputer();
   // an Add a reload cut short goes on from what it made (`resumeFirstRun`)
   if (!settings) resumeFirstRun().catch(() => {});
   // an invite waits, and nothing it shares is open yet: a phone's sidebar,

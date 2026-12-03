@@ -36,6 +36,18 @@ use fragment_bridge::engine::Settings;
 use fragment_bridge::runtime::script::{Script, ScriptConfig};
 use fragment_bridge::runtime::{Command, Runtime, RuntimeFuture, RuntimeIo};
 
+/// The platform the Docker lane builds and runs the images for:
+/// `FRAGMENT_DOCKER_PLATFORM`, or Cloudflare's, linux/amd64. The lane's
+/// arm64 jobs (images.yml) set linux/arm64, a self-hosted box's on Apple
+/// silicon, on an arm64 runner: native, never emulated.
+pub fn platform() -> &'static str {
+    match std::env::var("FRAGMENT_DOCKER_PLATFORM").as_deref() {
+        Err(_) | Ok("linux/amd64") => "linux/amd64",
+        Ok("linux/arm64") => "linux/arm64",
+        Ok(other) => panic!("FRAGMENT_DOCKER_PLATFORM is linux/amd64 or linux/arm64, not {other:?}"),
+    }
+}
+
 /// A fresh directory under the target dir, for one test's state.
 pub fn dir(name: &str) -> PathBuf {
     static N: AtomicU64 = AtomicU64::new(0);

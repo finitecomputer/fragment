@@ -1008,6 +1008,18 @@ impl Browser {
         Ok(())
     }
 
+    /// The browser `page` says it is (its user agent), from its next document.
+    pub fn user_agent(&mut self, page: &Page, agent: &str) -> Result<()> {
+        self.send("Emulation.setUserAgentOverride", json!({ "userAgent": agent }), Some(&page.session))?;
+        Ok(())
+    }
+
+    /// A script run in each of `page`'s next documents, before their own.
+    pub fn before(&mut self, page: &Page, script: &str) -> Result<()> {
+        self.send("Page.addScriptToEvaluateOnNewDocument", json!({ "source": script }), Some(&page.session))?;
+        Ok(())
+    }
+
     /// Fingers on a touch screen (`touch` on): `touchStart`, `touchMove` or
     /// `touchEnd` with every finger down at its point (none for an end), as
     /// a phone sends them; the page hears them as pointers.

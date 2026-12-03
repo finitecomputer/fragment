@@ -33,10 +33,21 @@ pub const CELL_WASM_MAX_BYTES: u64 = 8_000_000;
 /// its calls, carries that object into the admin, which this refuses.
 pub const ADMIN_WASM_MAX_BYTES: u64 = 2_000_000;
 
+/// The most SearchIndex's own Wasm module may be, raw (cell/src/lib.rs,
+/// "One Worker, several Wasm modules"): every isolate's start compiles it,
+/// and one that hosts an index instantiates it beside the cell's. 0.57 MB
+/// on 2026-12-02, the object and what it reaches; the cell's whole
+/// `Config` would bring it to 0.81 MB, which this refuses.
+pub const SEARCH_INDEX_WASM_MAX_BYTES: u64 = 700_000;
+
 /// The admin Worker's build, in the cell's `build/` (so a build's lock,
 /// mark and the e2e's staged copy hold both: devstack's built.rs), beside
 /// the cell's Static Assets in `build/assets`.
 pub const ADMIN_BUILD: &str = "build/admin";
+
+/// SearchIndex's module's build, in the cell's `build/` as the admin's is:
+/// cell/entry.mjs imports it from there.
+pub const SEARCH_INDEX_BUILD: &str = "build/search-index";
 
 /// The cell's code generation for wasm32, beside the paths it remaps: Wasm
 /// SIMD (`simd128`, which V8 and workerd run), for the search index's int8
@@ -99,26 +110,57 @@ pub fn cell_as(profile: Profile) -> Result<()> {
     // what `build/` holds is no finished build until this one is, and this
     // build alone writes it, and no reader reads it, until its mark
     let building = devstack::built::building(&out, profile.name())?;
+    // the commit it is made from, as the mark names it (built.rs)
+    let made_from = checkout_commit();
     let local = LocalPaths::here(&dir)?;
     let given = (std::env::var("CARGO_ENCODED_RUSTFLAGS").ok(), std::env::var("RUSTFLAGS").ok());
     let ours: Vec<String> = local.remapped().into_iter().chain(CELL_TARGET_FLAGS.map(String::from)).collect();
     let flags = encoded_rustflags(given, &ours);
     run(crate::devstack::outside_cargo("worker-build").args(profile.worker_build_args()).env("CARGO_ENCODED_RUSTFLAGS", &flags).current_dir(&dir))?;
     let size = wasm_built(&out, &local, profile, &Wasm::CELL)?;
-    // the admin Worker: the same crate and flags, its other entry, after the
-    // cell's (whose build clears `build/`)
-    let admin = crate::devstack::outside_cargo("worker-build").args(profile.worker_build_args()).args(["--out-dir", ADMIN_BUILD, "--", "--features", "admin"]).env("CARGO_ENCODED_RUSTFLAGS", &flags).current_dir(&dir).status();
-    anyhow::ensure!(admin.context("run worker-build for the admin Worker")?.success(), "worker-build for the admin Worker (--features admin) failed");
+    // the admin Worker and SearchIndex's module: the same crate and flags,
+    // each its own feature alone, after the cell's (whose build clears `build/`)
+    let other = |out_dir: &str, feature: &str| -> Result<()> {
+        let built = crate::devstack::outside_cargo("worker-build")
+            .args(profile.worker_build_args())
+            .args(["--out-dir", out_dir, "--", "--no-default-features", "--features", feature])
+            .env("CARGO_ENCODED_RUSTFLAGS", &flags)
+            .current_dir(&dir)
+            .status();
+        anyhow::ensure!(built.with_context(|| format!("run worker-build for {out_dir}"))?.success(), "worker-build for {out_dir} (--features {feature}) failed");
+        Ok(())
+    };
+    other(ADMIN_BUILD, "admin")?;
     let admin_size = wasm_built(&dir.join(ADMIN_BUILD), &local, profile, &Wasm::ADMIN)?;
+    other(SEARCH_INDEX_BUILD, "search_index")?;
+    let search_size = wasm_built(&dir.join(SEARCH_INDEX_BUILD), &local, profile, &Wasm::SEARCH_INDEX)?;
     let (files, bytes) = fragment_templates::write_assets(&out.join("assets")).context("writing the release's files into cell/build/assets")?;
-    building.finish()?;
+    // a commit's build only if its tree held that commit throughout
+    let made_from = made_from.filter(|c| checkout_commit().as_ref() == Some(c));
+    building.finish(made_from.as_deref())?;
     println!(
-        "built the cell ({}) for wasm32 in {:.1?}: {size}; the admin Worker: {admin_size}; and {files} files of the release, {:.2} MB, in its Static Assets",
+        "built the cell ({}) for wasm32 in {:.1?}: {size}; the admin Worker: {admin_size}; SearchIndex's module: {search_size}; and {files} files of the release, {:.2} MB, in its Static Assets; from {}",
         profile.name(),
         t0.elapsed(),
-        bytes as f64 / 1e6
+        bytes as f64 / 1e6,
+        made_from.as_deref().unwrap_or("no commit (the tree has changes)")
     );
     Ok(())
+}
+
+/// The commit the checkout holds, in full, when its tree is that commit's
+/// and nothing else (`git status` lists nothing): what a build of it is
+/// made from, and a deploy that builds nothing ships (deploy.rs,
+/// `--no-build`). None otherwise, or outside a git checkout.
+pub fn checkout_commit() -> Option<String> {
+    checkout_commit_at(&devstack::repo_root())
+}
+
+/// `checkout_commit` of the checkout at `root`.
+pub fn checkout_commit_at(root: &Path) -> Option<String> {
+    let git = |args: &[&str]| Command::new("git").args(args).current_dir(root).stderr(Stdio::null()).output().ok().filter(|o| o.status.success()).map(|o| o.stdout);
+    let head = String::from_utf8(git(&["rev-parse", "--verify", "HEAD"])?).ok()?.trim().to_string();
+    git(&["status", "--porcelain"])?.is_empty().then_some(head)
 }
 
 /// A Worker this crate builds (cell/src/lib.rs, "Two Workers, one crate"),
@@ -145,6 +187,12 @@ impl Wasm {
         max_bytes: ADMIN_WASM_MAX_BYTES,
         limit: "ADMIN_WASM_MAX_BYTES",
         why: "the admin Worker's Wasm is what its routes reach of the crate: one that reaches an object's own code, not only its calls, carries that object into it",
+    };
+    const SEARCH_INDEX: Wasm = Wasm {
+        file: "cell/build/search-index/index_bg.wasm",
+        max_bytes: SEARCH_INDEX_WASM_MAX_BYTES,
+        limit: "SEARCH_INDEX_WASM_MAX_BYTES",
+        why: "every isolate's start compiles SearchIndex's module, and one that hosts an index instantiates it beside the cell's: it holds the object and what the object reaches, and reads its deployment through `config::Release`, not the cell's `Config`",
     };
 }
 
@@ -584,6 +632,18 @@ mod tests {
         let refused = super::within_budget(&super::Wasm::ADMIN, max + 1).unwrap_err().to_string();
         assert!(refused.starts_with(&format!("cell/build/admin/index_bg.wasm is {} bytes, over its budget of {max} bytes (excess bytes: 1; xtask/src/build.rs, ADMIN_WASM_MAX_BYTES)", max + 1)), "{refused}");
         assert!(super::Wasm::ADMIN.file.starts_with("cell/") && super::Wasm::ADMIN.file.ends_with(&format!("{}/{}", super::ADMIN_BUILD, super::devstack::built::WASM)), "its file is the one the build writes");
+    }
+
+    /// SearchIndex's module is held to its own budget, under the admin's,
+    /// and its refusal names its own file and limit.
+    #[test]
+    fn the_search_index_module_is_held_to_its_own_budget() {
+        const _: () = assert!(super::SEARCH_INDEX_WASM_MAX_BYTES < super::ADMIN_WASM_MAX_BYTES, "an object's module is the smallest build");
+        let max = super::SEARCH_INDEX_WASM_MAX_BYTES;
+        assert!(super::within_budget(&super::Wasm::SEARCH_INDEX, max).unwrap().ends_with("remaining bytes: 0)"));
+        let refused = super::within_budget(&super::Wasm::SEARCH_INDEX, max + 1).unwrap_err().to_string();
+        assert!(refused.starts_with(&format!("cell/build/search-index/index_bg.wasm is {} bytes, over its budget of {max} bytes (excess bytes: 1; xtask/src/build.rs, SEARCH_INDEX_WASM_MAX_BYTES)", max + 1)), "{refused}");
+        assert!(super::Wasm::SEARCH_INDEX.file.starts_with("cell/") && super::Wasm::SEARCH_INDEX.file.ends_with(&format!("{}/{}", super::SEARCH_INDEX_BUILD, super::devstack::built::WASM)), "its file is the one the build writes");
     }
 
     /// Goal: the cell's Wasm holds no path of the machine that built it.

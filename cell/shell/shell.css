@@ -227,11 +227,14 @@ body.resizing-row, body.resizing-row * { cursor: row-resize !important; }
 .computer-notices { flex: none; display: flex; flex-direction: column; gap: 8px; max-height: 40vh; max-height: 40dvh; overflow-y: auto; overscroll-behavior: contain; padding: 0 14px 10px; }
 .computer-notice { flex: none; display: flex; align-items: flex-start; gap: 12px; padding: 12px 14px; border: 1px solid var(--border-strong); border-radius: 12px; background: var(--bg-card); font-size: 13.5px; line-height: 1.45; }
 .computer-notice.warn { border-color: color-mix(in srgb, var(--danger-text) 45%, transparent); }
+.computer-notice.focused { border-color: var(--primary); box-shadow: 0 0 0 2px color-mix(in srgb, var(--primary) 25%, transparent); }
 .computer-notice .notice-image { flex: none; width: 40px; height: 40px; border-radius: 50%; object-fit: cover; background: var(--bg-hover); }
 .computer-notice .notice-copy { flex: 1; min-width: 0; color: var(--text-secondary); }
 .computer-notice .notice-copy strong { display: block; color: var(--text-primary); font-size: 14px; margin-bottom: 2px; }
 .computer-notice .notice-copy p { margin: 0; }
 .computer-notice .notice-detail { margin-top: 4px; font-size: 12px; color: var(--text-tertiary); overflow-wrap: anywhere; }
+.computer-notice .notice-field { display: block; width: 100%; max-width: 22rem; height: 32px; margin-top: 8px; padding: 0 10px; border: 1px solid var(--border-strong); border-radius: 8px; background: var(--bg-window); color: var(--text-primary); font: 13.5px/30px var(--font-mono); }
+.computer-notice .notice-field:focus { outline: 2px solid var(--primary); outline-offset: 1px; }
 .computer-notice .notice-actions { display: flex; flex-wrap: wrap; gap: 6px; flex: none; }
 .computer-notice .notice-actions button, .computer-notice .notice-actions a { height: 28px; padding: 0 12px; border: 1px solid var(--border-strong); border-radius: 999px; background: none; color: var(--text-primary); font: 600 13px/26px var(--font-sans); text-decoration: none; }
 .computer-notice .notice-actions .primary { border-color: transparent; background: var(--primary); color: var(--primary-foreground); }
@@ -391,7 +394,8 @@ body.reordering iframe { pointer-events: none; }
 .connector-setup .frame-note { margin-top: 20px; background: none; }
 .connector-setup .frame-note .notice { margin: 0; padding: 0; max-width: none; text-align: left; }
 .connector-setup-frame.tall { height: 316px; }
-@media (max-width: 520px) { .connector-setup-frame, .connector-setup-frame.tall { height: 140px; } }
+/* on a phone, a tall page's step as tall as the screen leaves room for */
+@media (max-width: 520px) { .connector-setup-frame { height: 140px; } .connector-setup-frame.tall { height: min(360px, calc(100dvh - 240px)); } }
 /* a dialog's buttons: pills that keep their size and colours in every state
    (disabled while it saves or arms: fragment-title.js holds its width) */
 .rename-actions button { font: var(--type-control); min-height: 40px; padding: 0 18px; border: 1px solid var(--border-strong); border-radius: 999px; background: var(--surface-muted); }
@@ -786,7 +790,7 @@ label.settings-line { cursor: pointer; }
 .storage-caches { --storage-color: var(--text-tertiary); }
 .storage-other { --storage-color: var(--border-strong); }
 .storage-files { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
-.storage-files-title, .storage-at { font-size: .8125rem; color: var(--text-tertiary); }
+.storage-files-title, .storage-at, .storage-kept { font-size: .8125rem; color: var(--text-tertiary); }
 .storage-file { display: grid; grid-template-columns: minmax(0, max-content) minmax(0, 1fr) auto auto; gap: 10px; align-items: baseline; font-size: .875rem; }
 .storage-file-actions { display: inline-flex; gap: 6px; justify-self: end; }
 .storage-file-actions button { padding: 2px 10px; font-size: .8125rem; }
@@ -939,13 +943,19 @@ label.settings-line { cursor: pointer; }
   .provider-status .settings-actions > button { flex: 1 1 auto; justify-content: center; }
 }
 .provider-status .quiet { font: var(--type-control); min-height: 32px; height: auto; padding: 5px 14px; border-radius: 999px; background: var(--bg-active); color: var(--text-primary); }
-.provider-status [data-action=disconnect], .provider-status [data-action=remove-key] { color: var(--danger-text); }
+.provider-status [data-action=disconnect], .provider-status [data-action=remove-key], .provider-status [data-action=remove-secret], .provider-status [data-action=confirm-remove-secret] { color: var(--danger-text); }
 .provider-details { display: flex; flex-direction: column; gap: 6px; margin: 0 0 8px; padding: 0 2px; }
 .provider-detail { font: var(--type-body-sm); }
 .provider-said:empty { display: none; }
 .provider-manage { font: var(--type-body-sm); color: var(--text-secondary); }
 .provider-key { display: flex; gap: 8px; flex-wrap: wrap; }
 .provider-key input { font: var(--type-field); height: 32px; min-width: 0; width: 220px; max-width: 100%; padding: 0 10px; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--bg-card); color: var(--text-primary); }
+.secret-hosts-form input, .secret-replace-form input { flex: 1; min-width: 180px; }
+.secret-add-form { display: flex; flex-direction: column; gap: 12px; }
+.secret-field-label { display: flex; flex-direction: column; gap: 5px; font: var(--type-body-sm); color: var(--text-secondary); }
+.secret-field-label input { font: var(--type-field); height: 34px; width: 100%; padding: 0 10px; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--bg-card); color: var(--text-primary); }
+.secret-said { margin: 4px 0 0; font: var(--type-body-sm); }
+.secret-form-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 4px; }
 .provider-accounts { display: flex; flex-direction: column; gap: 8px; margin: 0 0 8px; padding-left: 12px; border-left: 2px solid var(--border-strong); }
 .provider-account-row { display: flex; flex-direction: column; gap: 4px; }
 .provider-account-row .provider-head { display: flex; align-items: flex-start; gap: 12px; }
@@ -961,6 +971,10 @@ label.settings-line { cursor: pointer; }
 .provider-agent { display: flex; align-items: center; gap: 10px; padding: 6px 0; }
 .provider-agent .settings-agent-name { display: inline-flex; align-items: center; gap: 8px; flex: 1; min-width: 0; font: var(--type-control); }
 .provider-agent .use { font: var(--type-body-sm); color: var(--text-tertiary); }
+/* an agent made again since its grant (secrets.js): its note on a line of
+   its own, under its name (its picture's width and gap in) */
+.provider-agent.made-again { flex-wrap: wrap; row-gap: 0; }
+.provider-agent.made-again .use { flex-basis: 100%; padding-left: 44px; }
 .provider-switch { position: relative; flex: none; width: 36px; height: 22px; padding: 0; border: 0; border-radius: 999px; background: var(--border-strong); cursor: pointer; transition: background .15s; }
 .provider-switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.25); transition: translate .18s; }
 .provider-switch[aria-pressed="true"] { background: var(--success); }
@@ -1577,3 +1591,25 @@ button.skills-row-managed { flex-direction: row; align-items: center; gap: 14px;
 .continue-ask::backdrop { background: rgba(0,0,0,.5); }
 .continue-ask .continue-title { margin: 0 0 14px; font-size: 15px; overflow-wrap: anywhere; }
 .continue-ask .continue-close { display: block; margin: 16px 0 0 auto; padding: 6px 12px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-muted); color: var(--text-secondary); font-size: 13px; }
+
+/* ---- Add to phone (phone.js): an iPhone's intro, and Finite's own steps */
+.settings-action-line .phone-said { margin: 0; color: var(--text-secondary); font-size: 14px; line-height: 1.4; }
+.phone-sheet { box-sizing: border-box; width: min(420px, 100vw); max-width: none; margin: auto auto 0; padding: 24px 24px max(24px, env(safe-area-inset-bottom)); border: 1px solid var(--border-strong); border-bottom: 0; border-radius: 22px 22px 0 0; background: var(--bg-card); color: var(--text-primary); text-align: center; outline: none; }
+.phone-sheet::backdrop { background: rgba(0,0,0,.5); }
+.phone-sheet h2 { margin: 18px 0 6px; font-size: 22px; line-height: 1.2; text-wrap: balance; overflow-wrap: anywhere; }
+.phone-sheet p { margin: 0; color: var(--text-secondary); font-size: 16px; line-height: 1.4; text-wrap: balance; }
+.phone-sheet .phone-go { width: 100%; margin: 20px 0 10px; padding: 14px 20px; border: 0; border-radius: 999px; background: var(--text-primary); color: var(--bg-window); font: inherit; font-size: 17px; font-weight: 600; }
+.phone-sheet .phone-next { font-size: 14px; }
+.phone-home { display: inline-grid; grid-template-columns: repeat(4, 52px); gap: 14px 16px; padding: 20px 20px 14px; border-radius: 24px; background: linear-gradient(160deg, #b8c7dd, #d9c7bd); }
+.phone-home .blank { width: 52px; height: 52px; border-radius: 13px; background: rgba(255,255,255,.38); }
+.phone-home .app { position: relative; display: block; width: 52px; height: 64px; }
+.phone-home .app > :first-child { box-sizing: border-box; display: grid; place-items: center; width: 52px; height: 52px; padding: 8px; border-radius: 13px; background: #f6f4ef; box-shadow: 0 0 0 3px #fff, 0 6px 18px rgba(0,0,0,.25); }
+.phone-home .app > img:first-child { padding: 0; }
+.phone-home .app > .app-icon { background: linear-gradient(155deg, color-mix(in srgb, var(--app-color), white 26%), var(--app-color)); color: #fff; }
+.phone-home .app > .app-icon svg { width: 30px; height: 30px; }
+.phone-home .app small { position: absolute; left: -18px; right: -18px; top: 57px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; line-height: 14px; font-weight: 500; color: #1c1c1c; }
+.phone-sheet ol { display: grid; gap: 10px; margin: 18px 0 0; padding: 0; list-style: none; counter-reset: step; text-align: left; }
+.phone-sheet li { counter-increment: step; display: flex; align-items: center; gap: 14px; padding: 12px 14px; border: 1px solid var(--border-strong); border-radius: 14px; background: var(--bg-window); font-size: 16px; }
+.phone-sheet li::before { content: counter(step); display: grid; place-items: center; flex: none; width: 26px; height: 26px; border-radius: 50%; background: var(--text-primary); color: var(--bg-window); font-size: 14px; font-weight: 600; }
+.phone-sheet li small { display: block; font-size: 14px; color: var(--text-secondary); }
+.phone-sheet li svg { width: 18px; height: 18px; vertical-align: -3px; }
