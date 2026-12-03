@@ -19,12 +19,19 @@
 //!   (`devstack::stage_project`), with the npm packages its entry imports
 //!   and its computers' images left to the box (it names its own);
 //! - `release.json`: its manifest (version, commit, architecture, schema,
-//!   celld, the agents' computer image, and every file's SHA-256).
+//!   celld, the agents' computer image and its id, and every file's
+//!   SHA-256).
 //!
 //! The agents' image is not built here, nor on the box: `--computer-image`
 //! names it, as CI built and published it for every architecture, by its
 //! registry reference pinned to the digest of its multi-architecture index.
-//! The box's engine pulls it once, at its first start.
+//! The box's engine pulls it once, at its first start, and builds its
+//! root disk on its own host when the release names the image's id
+//! (`Manifest::trusted_images`, which `fragment-box activate` writes for
+//! the engine). That id, the config digest of the image for this
+//! architecture, is read from the registry here, each document by its
+//! digest and checked against it (`registry`): never copied by hand, and
+//! another whenever the pinned image is.
 //!
 //! The version is the commit's (12 hex digits), `-dirty` after it when
 //! the tree has changes, then 8 hex digits of what the release holds (its
@@ -113,7 +120,8 @@ pub fn run(argv: &[String]) -> Result<()> {
         Some(v) => v,
         None => format!("{}{}-{}", &commit[..12], if dirty { "-dirty" } else { "" }, &contents_key(&files)[..8]),
     };
-    let manifest = Manifest { version: version.clone(), commit, arch: arch.into(), schema, celld: celld_version, computer_image: Some(a.computer_image), files };
+    let trusted_images = trusted_images(&a.computer_image, arch)?;
+    let manifest = Manifest { version: version.clone(), commit, arch: arch.into(), schema, celld: celld_version, computer_image: Some(a.computer_image), trusted_images, files };
     fs::write(dir.join(MANIFEST), serde_json::to_string_pretty(&manifest)?)?;
     // named for its version: a pack of the same contents again replaces
     // its own copy here, under --out, and nothing else
@@ -130,10 +138,147 @@ pub fn run(argv: &[String]) -> Result<()> {
     let name = tarball.file_name().and_then(|n| n.to_str()).context("the tarball's name")?;
     fs::write(a.out.join(format!("{name}.sha256")), format!("{sum}  {name}\n"))?;
     println!("box release {version} ({arch}, schema {}, {}): {} files; computers on {}", manifest.schema, manifest.celld, manifest.files.len(), manifest.computer_image.as_deref().unwrap_or_default());
+    println!("  trusted:   {}", if manifest.trusted_images.is_empty() { "none (the engine holds the image)".to_string() } else { manifest.trusted_images.join(", ") });
     println!("  directory: {}", dir.display());
     println!("  cell:      {}", dir.join("cell").display());
     println!("  tarball:   {} (sha256 {sum})", tarball.display());
     Ok(())
+}
+
+/// What the release names its engine's trust in (`Manifest::trusted_images`):
+/// for a registry reference, the id of its image for this architecture,
+/// read from the registry (`registry::image_id`); for an image the engine
+/// holds already (`celld-image:`), none, its root disk built when it was
+/// loaded.
+fn trusted_images(image: &str, arch: &str) -> Result<Vec<String>> {
+    if image.starts_with("celld-image:") {
+        return Ok(vec![]);
+    }
+    let platform = match arch {
+        "x86_64" => "amd64",
+        "aarch64" => "arm64",
+        other => bail!("no image platform for {other}"),
+    };
+    let pinned = registry::Pinned::parse(image)?;
+    let id = registry::image_id(&pinned, &format!("https://{}", pinned.registry), platform).with_context(|| format!("the id of {image} for linux/{platform}"))?;
+    Ok(vec![id])
+}
+
+/// Just enough of a registry's API (the OCI distribution spec) to read a
+/// pinned image's id: each document fetched by its digest, its bytes
+/// hashed and compared with it before anything is read from them, so a
+/// registry, a proxy or a cache can't answer for another image.
+mod registry {
+    use anyhow::{bail, Context, Result};
+    use sha2::Digest as _;
+
+    /// A document at most: an index or a manifest is a few KB.
+    const DOCUMENT_BYTES_MAX: u64 = 4 << 20;
+    const ACCEPT: &str = "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json";
+
+    /// `<registry>/<repository>@sha256:<64 hex>`.
+    pub struct Pinned {
+        pub registry: String,
+        pub repository: String,
+        pub digest: String,
+    }
+
+    impl Pinned {
+        pub fn parse(reference: &str) -> Result<Pinned> {
+            let (name, hex) = reference.rsplit_once("@sha256:").with_context(|| format!("{reference} is not pinned by its digest"))?;
+            let digest = format!("sha256:{hex}");
+            anyhow::ensure!(fragment_box::release::valid_image_id(&digest), "{reference}: its digest is no sha256 of 64 hex digits");
+            let (registry, repository) = name.split_once('/').with_context(|| format!("{reference} names no registry"))?;
+            // as Docker reads a name: its first part is a registry's when it has a dot or a port
+            anyhow::ensure!(registry.contains('.') || registry.contains(':'), "{reference} names no registry host (`<host>/<repository>@sha256:…`)");
+            anyhow::ensure!(!repository.is_empty() && repository.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-/".contains(&b)), "{reference}: {repository:?} is no repository name");
+            Ok(Pinned { registry: registry.into(), repository: repository.into(), digest })
+        }
+    }
+
+    /// The id (its config's digest) of `pinned`'s image for
+    /// `linux/<arch>`, read from the registry at `base`: the index its
+    /// digest names, that platform's manifest in it, and the manifest's
+    /// config. A single image's manifest is taken when its config says
+    /// that platform.
+    pub fn image_id(pinned: &Pinned, base: &str, arch: &str) -> Result<String> {
+        let mut client = Client { http: reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(60)).build()?, base: base.trim_end_matches('/').into(), repository: pinned.repository.clone(), token: None };
+        let top = client.document("manifests", &pinned.digest)?;
+        let manifest = match top.get("manifests").and_then(|m| m.as_array()) {
+            Some(listed) => {
+                let mut found = listed.iter().filter(|m| m["platform"]["os"] == "linux" && m["platform"]["architecture"] == arch);
+                let Some(entry) = found.next() else { bail!("its index lists no linux/{arch} image") };
+                anyhow::ensure!(found.next().is_none(), "its index lists linux/{arch} twice");
+                let digest = entry["digest"].as_str().with_context(|| format!("its index's linux/{arch} entry names no digest"))?;
+                client.document("manifests", digest)?
+            }
+            None => {
+                let config = top["config"]["digest"].as_str().context("its manifest names no config")?;
+                let c = client.document("blobs", config)?;
+                anyhow::ensure!(c["os"] == "linux" && c["architecture"] == arch, "it is one image, for {}/{}, not linux/{arch}", c["os"], c["architecture"]);
+                top
+            }
+        };
+        let id = manifest["config"]["digest"].as_str().context("its manifest names no config")?;
+        anyhow::ensure!(fragment_box::release::valid_image_id(id), "its config's digest {id:?} is no sha256 of 64 hex digits");
+        Ok(id.to_string())
+    }
+
+    struct Client {
+        http: reqwest::blocking::Client,
+        base: String,
+        repository: String,
+        token: Option<String>,
+    }
+
+    impl Client {
+        /// The JSON document `kind` (`manifests`, `blobs`) at `digest`,
+        /// its bytes that digest's; an anonymous token fetched when the
+        /// registry asks for one (its `WWW-Authenticate`).
+        fn document(&mut self, kind: &str, digest: &str) -> Result<serde_json::Value> {
+            anyhow::ensure!(fragment_box::release::valid_image_id(digest), "{digest:?} is no sha256 digest");
+            let url = format!("{}/v2/{}/{kind}/{digest}", self.base, self.repository);
+            let mut res = self.get(&url)?;
+            if res.status() == reqwest::StatusCode::UNAUTHORIZED && self.token.is_none() {
+                let challenge = res.headers().get(reqwest::header::WWW_AUTHENTICATE).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+                self.token = Some(self.anonymous_token(&challenge)?);
+                res = self.get(&url)?;
+            }
+            anyhow::ensure!(res.status().is_success(), "GET {url}: {}", res.status());
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut std::io::Read::take(res, DOCUMENT_BYTES_MAX + 1), &mut bytes)?;
+            anyhow::ensure!(bytes.len() as u64 <= DOCUMENT_BYTES_MAX, "{url}: past {DOCUMENT_BYTES_MAX} bytes");
+            let got = format!("sha256:{:x}", sha2::Sha256::digest(&bytes));
+            anyhow::ensure!(got == digest, "{url} answered bytes whose digest is {got}, not {digest}");
+            serde_json::from_slice(&bytes).with_context(|| format!("{url} is no JSON"))
+        }
+
+        fn get(&self, url: &str) -> Result<reqwest::blocking::Response> {
+            let mut req = self.http.get(url).header(reqwest::header::ACCEPT, ACCEPT);
+            if let Some(t) = &self.token {
+                req = req.bearer_auth(t);
+            }
+            req.send().with_context(|| format!("GET {url}"))
+        }
+
+        /// `Bearer realm="…",service="…",scope="…"`: the realm asked, with
+        /// its service and scope, for a token no credentials need.
+        fn anonymous_token(&self, challenge: &str) -> Result<String> {
+            let params = challenge.strip_prefix("Bearer ").with_context(|| format!("the registry asks for {challenge:?}, not a bearer token: is the image public?"))?;
+            let field = |name: &str| params.split(',').find_map(|p| p.trim().strip_prefix(&format!("{name}=\"")).and_then(|v| v.strip_suffix('"')).map(str::to_string));
+            let realm = field("realm").context("its challenge names no realm")?;
+            let mut req = self.http.get(&realm);
+            for name in ["service", "scope"] {
+                if let Some(v) = field(name) {
+                    req = req.query(&[(name, v)]);
+                }
+            }
+            let res = req.send().with_context(|| format!("GET {realm}"))?;
+            anyhow::ensure!(res.status().is_success(), "the registry's token ({realm}): {}: is the image public?", res.status());
+            let v: serde_json::Value = res.json().context("the registry's token")?;
+            v["token"].as_str().or_else(|| v["access_token"].as_str()).map(str::to_string).context("the registry answered no token")
+        }
+    }
 }
 
 /// The SHA-256 of a release's files as its manifest lists them (each path
@@ -293,5 +438,88 @@ mod tests {
         let found = npm_closure(&root).unwrap();
         assert!(found.contains(&"@cloudflare/sandbox".to_string()), "{found:?}");
         assert!(!found.iter().any(|p| p == "wrangler" || p == "esbuild"), "{found:?}");
+    }
+
+    /// A registry over plain HTTP on loopback serving `docs` (its path,
+    /// its bytes), which asks for the token `token` first, as ghcr.io asks
+    /// for an anonymous one.
+    fn fake_registry(docs: Vec<(String, Vec<u8>)>, token: &'static str) -> String {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let realm = format!("{base}/token");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { break };
+                let mut head = Vec::new();
+                let mut b = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && s.read(&mut b).unwrap_or(0) == 1 {
+                    head.push(b[0]);
+                }
+                let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+                let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                let authed = head.lines().any(|l| l.trim() == format!("authorization: bearer {token}"));
+                let (status, extra, body) = if path.starts_with("/token?") && path.contains("service=fake") {
+                    ("200 OK", String::new(), format!(r#"{{"token":"{token}"}}"#).into_bytes())
+                } else if !authed {
+                    ("401 Unauthorized", format!("WWW-Authenticate: Bearer realm=\"{realm}\",service=\"fake\",scope=\"repository:o/hermes:pull\"\r\n"), vec![])
+                } else if let Some((_, b)) = docs.iter().find(|(p, _)| *p == path) {
+                    ("200 OK", String::new(), b.clone())
+                } else {
+                    ("404 Not Found", String::new(), vec![])
+                };
+                let _ = write!(s, "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = s.write_all(&body);
+            }
+        });
+        base
+    }
+
+    fn digest(bytes: &[u8]) -> String {
+        use sha2::Digest as _;
+        format!("sha256:{:x}", sha2::Sha256::digest(bytes))
+    }
+
+    /// Goal: a release's trusted image is its image's id for its own
+    /// architecture, read from the registry by digest: the index the
+    /// reference pins, that platform's manifest, its config. Valid: each
+    /// architecture's id, through the registry's token. Invalid: an index
+    /// without the architecture; bytes that are not the digest asked (a
+    /// registry or cache answering for another image); a single image of
+    /// another platform; a reference not pinned to a registry. An image
+    /// the engine holds names none.
+    #[test]
+    fn a_releases_trusted_image_is_read_from_its_pinned_index() {
+        let config = |arch: &str| format!(r#"{{"os":"linux","architecture":"{arch}","rootfs":{{"type":"layers","diff_ids":[]}}}}"#).into_bytes();
+        let (c_amd, c_arm) = (config("amd64"), config("arm64"));
+        let manifest = |c: &[u8]| format!(r#"{{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.v2+json","config":{{"mediaType":"application/vnd.docker.container.image.v1+json","size":{},"digest":"{}"}},"layers":[]}}"#, c.len(), digest(c)).into_bytes();
+        let (m_amd, m_arm) = (manifest(&c_amd), manifest(&c_arm));
+        let index = format!(
+            r#"{{"schemaVersion":2,"mediaType":"application/vnd.docker.distribution.manifest.list.v2+json","manifests":[{{"digest":"{}","platform":{{"os":"linux","architecture":"amd64"}}}},{{"digest":"{}","platform":{{"os":"linux","architecture":"arm64"}}}}]}}"#,
+            digest(&m_amd),
+            digest(&m_arm)
+        )
+        .into_bytes();
+        let at = |kind: &str, b: &[u8]| (format!("/v2/o/hermes/{kind}/{}", digest(b)), b.to_vec());
+        let forged = digest(b"another image's index");
+        let docs = vec![at("manifests", &index), at("manifests", &m_amd), at("manifests", &m_arm), at("blobs", &c_amd), (format!("/v2/o/hermes/manifests/{forged}"), index.clone())];
+        let base = fake_registry(docs, "t0k");
+        let pinned = |d: &str| registry::Pinned::parse(&format!("registry.example:5000/o/hermes@{d}")).unwrap();
+        assert_eq!(registry::image_id(&pinned(&digest(&index)), &base, "arm64").unwrap(), digest(&c_arm));
+        assert_eq!(registry::image_id(&pinned(&digest(&index)), &base, "amd64").unwrap(), digest(&c_amd));
+        let e = format!("{:#}", registry::image_id(&pinned(&digest(&index)), &base, "riscv64").unwrap_err());
+        assert!(e.contains("lists no linux/riscv64"), "{e}");
+        let e = format!("{:#}", registry::image_id(&pinned(&forged), &base, "arm64").unwrap_err());
+        assert!(e.contains("not ") && e.contains(&forged), "a document is its digest's or nothing: {e}");
+        // one image, pinned by its manifest: its config says its platform
+        assert_eq!(registry::image_id(&pinned(&digest(&m_amd)), &base, "amd64").unwrap(), digest(&c_amd));
+        let e = format!("{:#}", registry::image_id(&pinned(&digest(&m_amd)), &base, "arm64").unwrap_err());
+        assert!(e.contains("not linux/arm64"), "{e}");
+        // names a box can't read an id from
+        let hex = "a".repeat(64);
+        for bad in [format!("fragment-hermes@sha256:{hex}"), "ghcr.io/o/hermes:latest".to_string(), format!("ghcr.io/o/hermes@sha256:{}", &hex[..63]), format!("ghcr.io/O/Hermes@sha256:{hex}")] {
+            assert!(registry::Pinned::parse(&bad).is_err(), "{bad}");
+        }
+        assert_eq!(trusted_images(&format!("celld-image:{hex}"), "aarch64").unwrap(), Vec::<String>::new());
     }
 }

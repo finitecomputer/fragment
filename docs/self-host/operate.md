@@ -484,7 +484,9 @@ run the service now.
 
 Finite gives you each new release as a file and its checksum
 ([install.md Step 6](install.md#step-6-fragment)), and says whether the
-engine or macrofiche changed with it.
+engine or macrofiche changed with it. `activate` and `rollback` also
+write the release's agents' system image to
+`/etc/sandcastle/release-images.json`, for the engine (install.md Step 4).
 
 1. Take a backup.
 2. In the box, copy both files into `~/fragment-box/`, then check, unpack
@@ -512,8 +514,8 @@ engine or macrofiche changed with it.
 4. `sudo systemctl restart fragment-box`. Watch the log, sign in once,
    and check that the SELF-FENCE count stays at 0. When the release names
    a new agents' system image (`fragment-box version` before and after),
-   the start downloads and prepares it first, as at install: on a Mac,
-   about half an hour.
+   the start downloads and prepares it first, as at install: a few
+   minutes.
 5. If the engine changed: stop Fragment (`sudo systemctl stop
    fragment-box`), which stops every computer; upgrade the engine as
    sandcastle's `docs/mac.md` says; then start Fragment again.
@@ -531,7 +533,8 @@ sudo /opt/fragment-box/current/bin/fragment-box rollback
 sudo systemctl restart fragment-box
 ```
 
-`rollback` makes the release before current again. It refuses when the
+`rollback` makes the release before current again, and its agents'
+system image the engine's. It refuses when the
 two releases store data differently, because the newer one may already
 have changed your data. Then restore the backup taken before the upgrade
 instead ([Restore](#restore)).

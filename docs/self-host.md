@@ -433,6 +433,16 @@ Rolling back).
   releases, each verified file by file first; a rollback to a release of
   another schema is refused, as production's rollout refuses one
   (xtask/src/rollout.rs): restore the backup instead.
+- **The agents' image builds on the box's host.** `box pack` reads the
+  pinned image's id for its architecture (its config's digest) from the
+  registry, each document by digest, into the manifest
+  (`trusted_images`). `activate` and `rollback`, run as root, write it to
+  `/etc/sandcastle/release-images.json` before they switch, and the
+  engine (`trusted_images` in its engine.json; sandcastle's trust.rs)
+  builds that image's root disk on its host rather than in a build VM,
+  which is nested on a Mac's box: about 29 minutes for Hermes.
+  `fragment-box check` warns when the engine isn't pointed at the list or
+  the list doesn't name the release's image.
 - **Egress:** apps' jobs reach public addresses only, twice over. The
   cell refuses private and loopback literals and `.internal` and
   single-label names; and celld runs public-only egress

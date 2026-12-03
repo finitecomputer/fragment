@@ -531,6 +531,56 @@ fn start(config: &Config, release: &Release, state: &State, tools: &devstack::ce
     }
 }
 
+/// The box's engine's own config (sandcastle's), whose `trusted_images`
+/// names the list `activate` writes (install.md Step 4).
+pub const ENGINE_CONFIG: &str = "/etc/sandcastle/engine.json";
+
+/// What stands between this release's images and the engine building them
+/// on its host (sandcastle's trust.rs), each a warning: an engine not
+/// pointed at the list, or a list it would not read or that does not name
+/// them. Each such image builds in a VM instead, nested on a Mac's box:
+/// about half an hour at a first start. None when the release names no
+/// image to trust, or the config runs another (`computer_image`).
+pub fn trust_warnings(config: &Config, release: &Release, engine_config: &Path, list: &Path) -> Vec<String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let ids = &release.manifest.trusted_images;
+    if ids.is_empty() || config.computer_image.is_some() {
+        return vec![];
+    }
+    let slow = "each first start of a new agents' image builds it in a nested VM, about half an hour on a Mac";
+    let mut said = vec![];
+    match fs::read(engine_config).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).map_err(|e| e.to_string())) {
+        Err(e) => said.push(format!("{} could not be read ({e}): whether the engine trusts the release's image is unknown", engine_config.display())),
+        Ok(engine) => match engine.get("trusted_images").and_then(|v| v.as_str()) {
+            None => said.push(format!("{} names no \"trusted_images\": add \"trusted_images\": \"{}\" (install.md Step 4) and restart the engine, or {slow}", engine_config.display(), list.display())),
+            Some(p) if Path::new(p) != list => said.push(format!("{}'s \"trusted_images\" is {p}, not {}, the list `fragment-box activate` writes: {slow}", engine_config.display(), list.display())),
+            Some(_) => {}
+        },
+    }
+    let rewrite = format!("run `sudo {} activate`", release.bin("fragment-box").display());
+    let owned = |m: &fs::Metadata| m.uid() == 0 && m.mode() & 0o022 == 0;
+    match fs::symlink_metadata(list) {
+        Err(e) => said.push(format!("{} could not be read ({e}): {rewrite}, or {slow}", list.display())),
+        Ok(m) if !m.file_type().is_file() => said.push(format!("{} is not a file: the engine reads none, so {slow}", list.display())),
+        Ok(m) => {
+            let dir_owned = list.parent().and_then(|d| fs::metadata(d).ok()).is_some_and(|d| owned(&d));
+            if !owned(&m) || !dir_owned {
+                said.push(format!("{} (or its directory) is not root's and writable by root alone, so the engine won't read it: {rewrite}, or {slow}", list.display()));
+            }
+            let named: Vec<String> = fs::read(list)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+                .and_then(|v| v.get("images")?.as_array().map(|a| a.iter().filter_map(|i| i.as_str().map(str::to_string)).collect()))
+                .unwrap_or_default();
+            let missing: Vec<&String> = ids.iter().filter(|id| !named.contains(id)).collect();
+            if !missing.is_empty() {
+                said.push(format!("{} does not name this release's image ({}): {rewrite}, or {slow}", list.display(), missing.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ")));
+            }
+        }
+    }
+    said
+}
+
 /// What `fragment-box check` says of a config and a release, having read
 /// every file the config names and asked the engine: the plan, or why not.
 pub fn check(config: &Config, release: &Release) -> Result<Vec<String>> {
@@ -555,6 +605,7 @@ pub fn check(config: &Config, release: &Release) -> Result<Vec<String>> {
         format!("computers on {}", image["image"].as_str().unwrap_or_default()),
     ];
     said.extend(config.workers_ai_slots.iter().map(|s| format!("models.{s} is left on Workers AI, which no box has: each call to it fails")));
+    said.extend(trust_warnings(config, release, Path::new(ENGINE_CONFIG), Path::new(crate::release::TRUSTED_IMAGES)).into_iter().map(|w| format!("warning: {w}")));
     if !state.root.exists() {
         said.push(format!("{} does not exist yet: the first start makes it", state.root.display()));
     }
@@ -580,7 +631,7 @@ mod tests {
         fs::copy(repo.join(devstack::ADMIN_CONFIG), cell.join(devstack::ADMIN_CONFIG)).unwrap();
         fs::write(cell.join("entry.mjs"), "").unwrap();
         fs::write(cell.join("build/admin/index.js"), "").unwrap();
-        let manifest = Manifest { version: "r1".into(), commit: "c".repeat(40), arch: "x86_64".into(), schema: "s".into(), celld: "celld".into(), computer_image: Some(format!("ghcr.io/finitecomputer/fragment-hermes@sha256:{}", "b".repeat(64))), files: Default::default() };
+        let manifest = Manifest { version: "r1".into(), commit: "c".repeat(40), arch: "x86_64".into(), schema: "s".into(), celld: "celld".into(), computer_image: Some(format!("ghcr.io/finitecomputer/fragment-hermes@sha256:{}", "b".repeat(64))), trusted_images: vec![], files: Default::default() };
         fs::write(dir.join(MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
         Release::at(&dir).unwrap()
     }
@@ -688,6 +739,43 @@ mod tests {
         assert_eq!(budget, 5_460, "six drives of 15 minutes, and a minute");
         assert!(budget * 1_000 > (1 + STARTS_OWED_MAX as u64) * ALARM_WALL_MS as u64 && budget > 300);
         assert_eq!(settings[..2], egress_settings(&config).unwrap()[..], "the egress beside it");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Goal: `check` warns when the engine would build the release's
+    /// image in a VM: its config names no list or another, or the list is
+    /// missing or names another image. Valid: pointed at the list, the list
+    /// naming the image: no warning but root's ownership, which a test's
+    /// own files can't have. Nothing to say when the release names no
+    /// image, or the config runs another.
+    #[test]
+    fn check_warns_when_the_engine_wont_trust_the_image() {
+        let root = scratch();
+        let mut config = config(&root);
+        let mut rel = release(&root);
+        let id = format!("sha256:{}", "e".repeat(64));
+        rel.manifest.trusted_images = vec![id.clone()];
+        let (engine, list) = (root.join("engine.json"), root.join("release-images.json"));
+        let warn = |c: &Config, r: &Release| trust_warnings(c, r, &engine, &list);
+        let w = warn(&config, &rel);
+        assert!(w.len() == 2 && w.iter().all(|w| w.contains("could not be read")), "{w:?}");
+        fs::write(&engine, r#"{"memory_mib_max": 1024}"#).unwrap();
+        assert!(warn(&config, &rel)[0].contains("names no \"trusted_images\""));
+        fs::write(&engine, json!({ "trusted_images": "/etc/elsewhere.json" }).to_string()).unwrap();
+        assert!(warn(&config, &rel)[0].contains("is /etc/elsewhere.json, not"));
+        fs::write(&engine, json!({ "trusted_images": list }).to_string()).unwrap();
+        fs::write(&list, json!({ "images": [format!("sha256:{}", "f".repeat(64))] }).to_string()).unwrap();
+        let w = warn(&config, &rel);
+        assert!(w.iter().any(|w| w.contains("does not name this release's image") && w.contains(&id)), "{w:?}");
+        fs::write(&list, json!({ "images": [&id] }).to_string()).unwrap();
+        let w = warn(&config, &rel);
+        assert!(w.len() == 1 && w[0].contains("not root's"), "only its owner is left: {w:?}");
+        // another image runs, or the release names none
+        config.computer_image = Some(format!("celld-image:{}", "c".repeat(64)));
+        assert!(warn(&config, &rel).is_empty());
+        config.computer_image = None;
+        rel.manifest.trusted_images.clear();
+        assert!(warn(&config, &rel).is_empty());
         fs::remove_dir_all(&root).unwrap();
     }
 
