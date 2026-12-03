@@ -1390,12 +1390,14 @@ fn move_into_theirs(s: &mut Suite, api: &Api, b: &mut crate::browser::Browser, m
     // Pip chosen: its Yes alone, nothing made, nothing of it changed. Its
     // person had archived Pip's chat (FIN-702): the Yes names it for the
     // import, and it is in their list again once the Yes lands
-    let archived = |name: &str| -> Value {
+    // whether their list has `name` archived (a row says `archived` only
+    // when it is)
+    let archived = |name: &str| -> bool {
         let list = call("GET", "/api/fragments", None).map(|r| r.body["fragments"].clone()).unwrap_or_default();
-        list.as_array().and_then(|l| l.iter().find(|f| f["name"] == name)).map(|f| f["archived"].clone()).unwrap_or_default()
+        list.as_array().and_then(|l| l.iter().find(|f| f["name"] == name)).is_some_and(|f| f["archived"] == true)
     };
     anyhow::ensure!(call("PUT", &format!("/api/fragments/{chat}/archived"), Some(json!({ "archived": true })))?.status == 200, "Pip's chat archived");
-    let hidden = archived(&chat) == true;
+    let hidden = archived(&chat);
     // the page read again, its list holding the chat archived
     b.reload(&page)?;
     anyhow::ensure!(b.until(&page, &format!("!!{row}?.querySelector('.move-into')"), wait), "the question again");
@@ -1406,7 +1408,7 @@ fn move_into_theirs(s: &mut Suite, api: &Api, b: &mut crate::browser::Browser, m
     let m = state(&wren);
     let now = pip_is()?;
     let gone = b.eval(&page, &format!("!{row}?.querySelector('.move-into') && !document.querySelector('#move-page button.primary')"))?;
-    let shown_again = s.eventually(wait, || archived(&chat) == false);
+    let shown_again = s.eventually(wait, || !archived(&chat));
     let offers = call("GET", "/api/migrations/offers", None)?;
     let offered = offers.body["offers"].as_array().and_then(|l| l.iter().find(|o| o["old"] == wren.as_str())).cloned().unwrap_or_default();
     s.ok(
@@ -1429,6 +1431,8 @@ fn move_into_theirs(s: &mut Suite, api: &Api, b: &mut crate::browser::Browser, m
         shown && finch_asked == false && refused.status == 409 && refused.to_string().contains("that agent took in another upgrade already") && state(&finch)["state"] == "open",
         json!({ "refused": refused.to_string(), "finch": state(&finch) }),
     );
+    // Finch put off (Not now), so its offer covers none of the chats below
+    anyhow::ensure!(call("POST", &format!("/api/migrations/offers/{finch}/later"), Some(json!({})))?.status == 200, "Finch put off");
 
     // the mover stages Wren: its import's routine on Pip's own tasks, and
     // the person, on the page, taken to Pip's own chat

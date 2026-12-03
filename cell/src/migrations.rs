@@ -1423,7 +1423,7 @@ impl MigrationsCell {
             Some(chat) if self.holds(&chat, agent, &m.workos_id).await? => Some(chat),
             Some(chat) => {
                 console_log!("migrations.chat-let-go: {stage}: {chat} holds its import no more");
-                self.parts().name_chat(&m.old, None)?;
+                self.parts().let_chat_go(&m.old, &chat)?;
                 None
             }
             None => None,
@@ -1544,6 +1544,12 @@ impl Parts {
             Some(chat) => self.set_meta(&chat_key(old), chat),
             None => self.exec("DELETE FROM meta WHERE key = ?", vec![text_value(&chat_key(old))]),
         }
+    }
+
+    /// `chat` let go as `old`'s, while it still is: a Yes that named
+    /// another while a routine's look was out keeps its own.
+    fn let_chat_go(&self, old: &str, chat: &str) -> CellResult<()> {
+        self.exec("DELETE FROM meta WHERE key = ? AND value = ?", vec![text_value(&chat_key(old)), text_value(chat)])
     }
 
     fn person_of(&self, workos_id: &str) -> CellResult<Option<String>> {
