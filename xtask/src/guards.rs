@@ -122,7 +122,7 @@ mod tests {
     /// JavaScript's as `js::to_js`, never made a `serde_json::Value` first
     /// only to be written out again. What may make one is what edits it or
     /// hands it on as one: a computer's saves and a job's trigger, fields
-    /// added (computer.rs, jobs.rs); a job step's results and a file's
+    /// added (computer/levers.rs, jobs.rs); a job step's results and a file's
     /// content, the facet's arguments and a step's answer (jobs.rs,
     /// files.rs); the queues' messages, whose JSON stays `to_value`'s, keys
     /// sorted, byte for byte across releases (meter.rs, pipe.rs,
@@ -133,7 +133,7 @@ mod tests {
     fn a_type_is_made_a_value_only_to_be_edited() {
         // the name alone: `to_value::<T>(…)` is one too
         let made = uses(&cell_sources(), "to_value");
-        let edited = BTreeMap::from([("computer.rs", 1), ("deliveries.rs", 1), ("files.rs", 1), ("jobs.rs", 2), ("meter.rs", 1), ("pipe.rs", 1)].map(|(f, n)| (f.to_string(), n)));
+        let edited = BTreeMap::from([("computer/levers.rs", 1), ("deliveries.rs", 1), ("files.rs", 1), ("jobs.rs", 2), ("meter.rs", 1), ("pipe.rs", 1)].map(|(f, n)| (f.to_string(), n)));
         assert_eq!(made, edited, "write the type as JSON once (Response::from_json, routed::ask_object, js::to_js), not as a Value written out again");
     }
 
