@@ -5461,9 +5461,9 @@ impl ComputerCell {
 
 /// Asks computer `id` `call` (calls.rs): its answer, read as the call's
 /// type, or its refusal as it named it (`routed::call`).
-pub(crate) fn call<'a, C: Call>(env: &'a Env, id: &'a str, call: &'a C) -> impl std::future::Future<Output = CellResult<C::Answer>> + 'a
+pub(crate) fn call<'a, C: Call>(env: &'a Env, id: &'a str, call: &C) -> impl std::future::Future<Output = CellResult<C::Answer>> + 'a
 where
-    C::Answer: serde::de::DeserializeOwned,
+    C::Answer: serde::de::DeserializeOwned + 'a,
 {
     computer_call::<C>();
     crate::routed::call(env, "COMPUTER", id, call)
@@ -5478,15 +5478,17 @@ const fn computer_call<C: Call>() {
 /// `call`, its answer unread: for a caller that needs only that it was
 /// done (a wake, an unassign), so no decoder of a computer's view comes
 /// into the cell for it.
-pub(crate) async fn tell<C: Call>(env: &Env, id: &str, call: &C) -> CellResult<()> {
-    bytes(env, id, call).await.map(drop)
+pub(crate) fn tell<'a, C: Call>(env: &'a Env, id: &'a str, call: &C) -> impl std::future::Future<Output = CellResult<()>> + 'a {
+    use futures_util::FutureExt;
+    bytes(env, id, call).map(|answered| answered.map(drop))
 }
 
 /// `call`'s answer as its bytes, unread (`routed::call_bytes`): a view
-/// passed on to its guest as the computer wrote it.
-pub(crate) async fn bytes<C: Call>(env: &Env, id: &str, call: &C) -> CellResult<Vec<u8>> {
+/// passed on to its guest as the computer wrote it, a lever's answer passed
+/// on to its test.
+pub(crate) fn bytes<'a, C: Call>(env: &'a Env, id: &'a str, call: &C) -> impl std::future::Future<Output = CellResult<Vec<u8>>> + 'a {
     computer_call::<C>();
-    crate::routed::call_bytes(env, "COMPUTER", id, call).await
+    crate::routed::call_bytes(env, "COMPUTER", id, call)
 }
 
 /// `call`, its answer passed on as the computer made it (`routed::pass`):
@@ -5498,7 +5500,7 @@ pub(crate) fn pass<'a, C: Call>(env: &'a Env, id: &'a str, call: &C) -> impl std
 
 /// `call`, its answer read as `A` (`routed::call_as`): a few fields of a
 /// computer's view, or a whole answer kept as it came.
-pub(crate) fn call_as<'a, C: Call, A: serde::de::DeserializeOwned + 'a>(env: &'a Env, id: &'a str, call: &'a C) -> impl std::future::Future<Output = CellResult<A>> + 'a {
+pub(crate) fn call_as<'a, C: Call, A: serde::de::DeserializeOwned + 'a>(env: &'a Env, id: &'a str, call: &C) -> impl std::future::Future<Output = CellResult<A>> + 'a {
     computer_call::<C>();
     crate::routed::call_as(env, "COMPUTER", id, call)
 }
@@ -5726,7 +5728,7 @@ impl ComputerEgress {
     /// failure, never failed: its lease lapses on its own.
     pub async fn relay_closed(env: Env, computer: String, lease: String, bytes: f64) {
         let bytes = if bytes.is_finite() && bytes > 0.0 { bytes as u64 } else { 0 };
-        if let Err(e) = call(&env, &computer, &calls::RelayClose { lease, bytes }).await {
+        if let Err(e) = tell(&env, &computer, &calls::RelayClose { lease, bytes }).await {
             console_error!("{}", json!({ "computer": computer, "relay": "close unheard", "error": e.message }));
         }
     }
@@ -6003,7 +6005,7 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
     // shows whether it was held. A hold that fails costs the read nothing:
     // the import's next word holds it.
     if path.starts_with("/api/migrations/stages/") && answered.headers().has(crate::migrations::HEARD)? {
-        match call(env, computer, &calls::Worked {}).await {
+        match tell(env, computer, &calls::Worked {}).await {
             Ok(_) => console_log!("{}", json!({ "computer": computer, "import": "held" })),
             Err(e) => console_error!("{}", json!({ "computer": computer, "import": "hold failed", "error": e.message })),
         }
@@ -6271,7 +6273,7 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str)
         true => fetch.await,
         false => {
             let called = calls::Called { providers: limited };
-            let (sent, counted) = futures_util::future::join(fetch, call(env, computer, &called)).await;
+            let (sent, counted) = futures_util::future::join(fetch, tell(env, computer, &called)).await;
             if let Err(e) = counted {
                 console_error!("{}", json!({ "event": "pipe.uncounted", "computer": computer, "providers": called.providers, "error": e.message }));
             }

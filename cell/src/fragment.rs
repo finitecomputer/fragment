@@ -763,9 +763,9 @@ pub(crate) async fn ask(env: &Env, name: &str, path: &str, body: &Value) -> Cell
 
 /// Asks fragment `name` `call` (calls.rs): its answer, read as the call's
 /// type, or its refusal as it named it (`routed::call`).
-pub(crate) fn call<'a, C: Call>(env: &'a Env, name: &'a str, call: &'a C) -> impl std::future::Future<Output = CellResult<C::Answer>> + 'a
+pub(crate) fn call<'a, C: Call>(env: &'a Env, name: &'a str, call: &C) -> impl std::future::Future<Output = CellResult<C::Answer>> + 'a
 where
-    C::Answer: DeserializeOwned,
+    C::Answer: DeserializeOwned + 'a,
 {
     const { assert!(crate::routed::routed_under(C::PATH, "/call/"), "a fragment's calls are its /call/… routes") };
     crate::routed::call(env, "FRAGMENT", name, call)
