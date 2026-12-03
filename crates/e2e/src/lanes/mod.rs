@@ -14,6 +14,7 @@ mod board;
 mod brain;
 mod chat;
 mod chat_seed;
+mod codestore;
 mod author;
 mod billing;
 mod checkout;
@@ -94,6 +95,7 @@ type Lane = fn(&mut Suite, &Api) -> Result<()>;
 const LANES: &[Lane] = &[
     control::auth,
     control::create,
+    codestore::codestore,
     chat_seed::chat_seed,
     control::lockdown,
     keys::keys,
@@ -237,7 +239,7 @@ pub const SHARDS: [&[&str]; 5] = [
     &["shell-ui", "export", "computer-room", "computer-damage", "faces", "disks"],
     &[
         "chat", "billing-page", "move-ui", "restart", "admin", "sessions-ui", "billing", "wipe", "governance", "migrations", "move-import", "move",
-        "agent-sharing", "templates", "admin-page", "move-comp", "shell", "deploy", "blobs", "create", "sessions", "native", "reach", "auth", "secrets-page",
+        "agent-sharing", "templates", "admin-page", "move-comp", "shell", "deploy", "blobs", "create", "codestore", "sessions", "native", "reach", "auth", "secrets-page",
         "home",
     ],
     &[

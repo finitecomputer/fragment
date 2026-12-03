@@ -48,7 +48,11 @@ where that frame can't sign in, in a tab.
   lend's answer lost, the connect not sent) is offered again, the dialog
   reopened too, and goes on from the token lent already (FIN-615, PR 12:
   a person's secret never moves). So the same bot talks in the same Telegram chat;
-  pairing is still its one Start tap. Use another bot asks for a token.
+  pairing is still its one Start tap. Messages sent between the old agent
+  stopping and pairing here are dropped (the account isn't paired yet), so
+  the Vault offer line and the import report tell the owner to resend them
+  and what didn't carry over (other approved users, groups, media and
+  Telegram routines). Use another bot asks for a token.
   In a tab of its own (a frame that cannot sign in) there is no Settings
   to ask, so it asks for a token (docs/technical-debt-ledger.md).
 - **Reconnecting** (the bot stopped, or another bot): Settings, Set up,

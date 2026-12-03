@@ -137,7 +137,7 @@ These stay on the ignore lists:
 | RUSTSEC-2023-0071, rsa (Marvin) | `crates/fakes` only, the vendor fakes used in tests | Accepted: nothing that ships links rsa |
 | GHSA-mrhx-c7xc-m3w5, zod before 4.6.6 | `@cloudflare/sandbox` 1.0.0, bundled into the cell | Tracked: FIN-639 (sandbox 1.0.3) |
 | Eight undici advisories and GHSA-wq5f-xc86-pv6w (sharp) | miniflare under wrangler 4.145, used for dev, e2e and deploy. Not in the Worker. | Tracked: FIN-640 (wrangler 4.167) |
-| GHSA-g3hv-75wg-m249, minimatch | the slides template's build, through shadcn | Accepted: no fixed release yet, and the build uses only its own glob patterns |
+| GHSA-g3hv-75wg-m249, minimatch | the slides template's build, through shadcn | Fixed: shadcn 4.23.1 brings minimatch 11.0.10 (FIN-928); the ignore is gone |
 
 ## Not scanned yet
 

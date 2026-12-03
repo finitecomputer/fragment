@@ -607,11 +607,15 @@ impl Config {
             host_suffix,
             host_label_suffix,
             computer_image: var(env, "FRAGMENT_COMPUTER_IMAGE"),
-            uploads: fragment_proto::UploadLimits {
-                upload_max_bytes: var(env, "FRAGMENT_UPLOAD_MAX_BYTES")
+            uploads: {
+                let upload_max_bytes = var(env, "FRAGMENT_UPLOAD_MAX_BYTES")
                     .map(|v| v.parse::<u64>().ok().filter(|n| (1..=limits::BLOB_MAX_BYTES).contains(n)).unwrap_or_else(|| panic!("FRAGMENT_UPLOAD_MAX_BYTES is 1 to {} bytes, not {v:?}", limits::BLOB_MAX_BYTES)))
-                    .unwrap_or(limits::UPLOAD_MAX_BYTES_DEFAULT),
-                files_per_message: limits::FILES_PER_MESSAGE,
+                    .unwrap_or(limits::UPLOAD_MAX_BYTES_DEFAULT);
+                fragment_proto::UploadLimits {
+                    upload_max_bytes,
+                    files_per_message: limits::FILES_PER_MESSAGE,
+                    store_part_bytes: Some(upload_max_bytes.min(limits::UPLOAD_MAX_BYTES_DEFAULT)),
+                }
             },
             poll_interval_ms: var(env, "FRAGMENT_POLL_INTERVAL_S").and_then(|s| s.parse::<i64>().ok()).filter(|s| *s >= 1).unwrap_or(300) * 1000,
             egress_local,

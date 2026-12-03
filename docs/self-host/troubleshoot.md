@@ -45,8 +45,10 @@ The log shows "SELF-FENCE: node lease not renewed within TTL".
 
 **Cause:** celld must write a small record to its disk every few seconds.
 When it can't within 10 seconds, it stops itself so that its data stays
-safe, and the service starts it again. The disk was too slow or full, or
-the box was short of memory.
+safe. Fragment then exits with an error ("the node (celld dev) exited by
+itself"), and systemd starts it again 10 seconds later: `systemctl show
+fragment-box -p NRestarts` counts these restarts. The disk was too slow or
+full, or the box was short of memory.
 
 **Fix:** in the box, check `df -h /` and `free -m`. Keep Fragment's data
 on the box's own disk, and never copy large files into or out of
@@ -185,10 +187,12 @@ dscacheutil -flushcache; sudo killall -HUP mDNSResponder`).
 
 **Cause:** the renewal timer didn't run, or its renewal failed.
 
-**Fix:** in the box, check `systemctl list-timers | grep lego` and the
-timer's log. Run [Step 7](install.md#step-7-names-dns-and-the-certificate)'s
-`lego run` and `install` lines by hand, then `sudo systemctl reload
-nginx`.
+**Fix:** in the box, `systemctl list-timers fragment-box-cert.timer` shows
+whether the timer is on (`sudo systemctl enable --now
+fragment-box-cert.timer` if not), and `journalctl -u fragment-box-cert -n
+50` shows why its last run failed. Fix that, then run it now: `sudo
+systemctl start fragment-box-cert`. See
+[operate.md](operate.md#the-certificate).
 
 ## Agents and computers
 
@@ -212,7 +216,7 @@ journalctl -u sandcastle-engine -o cat \
   | grep -E 'serving on|front door'
 ```
 
-- `front door: …` without your three names, or with another port:
+- `front door: …` without your four names, or with another port:
   `front_door` in `/etc/sandcastle/engine.json` is wrong. Or nginx
   doesn't listen on its port (`127.0.0.1:8443`,
   [Step 8](install.md#step-8-the-front-door)).
@@ -231,6 +235,24 @@ sudo systemctl stop fragment-box
 sudo systemctl restart sandcastle-engine
 sudo systemctl start fragment-box
 ```
+
+### A person's `fragment sync` or `deploy --dir` can't connect
+
+The CLI reports `code.storage unreachable: error sending request for
+url (http://127.0.0.1:8792/…)`, or names `code.example.net`.
+
+**Cause:** the platform tells the CLI where the code store is, and it
+says what `CODESTORAGE_API_URL` in `run.sh` says. That must be
+`https://code.example.net`, reachable from the tailnet
+([Step 11](install.md#step-11-the-stack-as-a-service)): a loopback
+address is the laptop's own.
+
+**Fix:** check, from the laptop, that `curl -s -o /dev/null -w
+'%{http_code}\n' https://code.example.net/api/repos` prints `401`. If
+it doesn't, check the name's DNS record, the certificate's names
+([Step 7](install.md#step-7-names-dns-and-the-certificate)) and its
+nginx server ([Step 8](install.md#step-8-the-front-door)). Then set
+`CODESTORAGE_API_URL` and restart Fragment.
 
 ### Every awake agent stopped at once
 

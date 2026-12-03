@@ -24,12 +24,16 @@ Commands marked "in the box" run in the Linux VM: open a shell there with
 |---|---|
 | All of Fragment's data | `~/src/fragment/cell/.celld/dev/` |
 | The host secret, OpenBao, the operator key, the door's secrets | `~/src/fragment/target/devstack/` |
-| Settings, secrets, celld | `~/fragment-box/` (`run.sh`, `models.jsonc`, `secrets/`, `bin/`, `lego/`) |
-| The certificate | `/etc/nginx/fragment/` |
+| Every app's source and history (macrofiche) | `~/fragment-box/macrofiche/state/` |
+| Settings, secrets, celld, macrofiche | `~/fragment-box/` (`run.sh`, `models.jsonc`, `secrets/`, `bin/`, `macrofiche/`) |
+| The certificate nginx serves | `/etc/nginx/fragment/` |
+| The certificate's settings and DNS token | `/etc/fragment-box/` (`cert.env`, `dns-token`; root only) |
+| lego's account and certificates | `/var/lib/fragment-box/lego/` (root only) |
+| The renewal script | `/usr/local/sbin/fragment-box-cert` |
 | nginx's settings | `/etc/nginx/conf.d/fragment.conf` |
 | tsidp's state | `/var/lib/tsidp/` |
 | The engine's settings | `/etc/sandcastle/engine.json` |
-| The services | `fragment-box`, `sandcastle-engine`, `nginx`, `tsidp` |
+| The services | `fragment-box`, `macrofiche`, `sandcastle-engine`, `nginx`, `tsidp`, and the timer `fragment-box-cert.timer` |
 
 ## Start, stop and restart
 
@@ -44,6 +48,11 @@ journalctl -u fragment-box -n 100      # its recent log
 
 Stopping Fragment stops every awake agent's computer. Each starts again
 from its last save the next time it's used.
+
+macrofiche, which keeps every app's source, is a service of its own:
+restarting Fragment leaves it running. Stop it only with Fragment
+stopped first (`sudo systemctl stop fragment-box macrofiche`), and start
+it before Fragment.
 
 **To restart the whole VM,** stop Fragment in the box first, then on the
 Mac:
@@ -81,6 +90,7 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-box-
 | The firewall rules (pf) | Yes, about 20 seconds after the Mac starts |
 | The VM | Yes, at boot. With FileVault on, once the disk is unlocked: by `sudo fdesetup authrestart` for a planned reboot, otherwise over SSH from your office network on macOS 26 and later ([troubleshoot.md](troubleshoot.md#after-a-reboot-the-site-never-comes-back)), or by a person at the Mac. Nobody needs to log in |
 | The engine, nginx, tsidp and Fragment | Yes, once the VM is up |
+| The certificate's daily check | Yes. One missed while the box was off runs soon after it starts |
 | Agents' computers | Each starts again from its last save when it's next used |
 
 The first agent turn after a restart takes about 2 minutes, while
@@ -103,8 +113,13 @@ journalctl -u fragment-box --since -1d | grep -c SELF-FENCE   # 0
 systemctl show fragment-box -p NRestarts                       # no higher than yesterday
 df -h /                                                        # under 70% used
 free -m                                                        # memory left in the box
-openssl x509 -in /etc/nginx/fragment/fullchain.pem -noout -enddate   # more than 30 days away
+echo | openssl s_client -connect 127.0.0.1:443 -servername chat.example.net 2>/dev/null \
+  | openssl x509 -noout -enddate                                # what nginx serves: more than 14 days away
+systemctl is-failed fragment-box-cert                          # inactive, not failed
 systemctl show -p Result fragment-box-backup fragment-box-backup-tidy  # Result=success twice
+systemctl is-active macrofiche                                 # active
+curl -s -o /dev/null -w '%{http_code}\n' https://code.example.net/api/repos   # 401: the code store answers
+du -sh ~/fragment-box/macrofiche/state                         # the apps' source: grows slowly
 ```
 
 On the Mac, Activity Monitor's Memory Pressure graph should stay green,
@@ -113,6 +128,29 @@ shows little memory free: that is expected.
 
 When a number is off, [troubleshoot.md](troubleshoot.md) says what it
 means.
+
+## The weekly code-store check
+
+Once a week, check that last night's backup holds every app's source,
+and that a repository reads back whole from it. In the box, as root:
+
+```sh
+sudo -i
+set -a; . /etc/fragment-box/backup/env; set +a
+S=/home/fragment.guest/fragment-box/macrofiche/state
+ls $S/repos/fragment-box | wc -l                                  # repositories on the box
+restic ls latest $S/repos/fragment-box | grep -c '\.git$'         # the same number in the backup
+R=$(ls -d $S/repos/fragment-box/*.git | shuf -n 1)                # one at random
+restic restore latest --target /var/tmp/code-check --include "$R"
+/home/fragment.guest/fragment-box/macrofiche/git-2.55.0/bin/git --git-dir="/var/tmp/code-check$R" fsck --strict && echo whole
+rm -rf /var/tmp/code-check
+```
+
+The two counts match, and `fsck` ends with `whole`. An app whose first
+file came after last night's backup isn't in it yet, so the box's count
+can be higher by that many. If `fsck` reports an error, check the
+snapshot before it the same way (`restic snapshots` lists them), and
+tell Finite.
 
 ## Backups
 
@@ -127,17 +165,23 @@ off-site copy in an S3-compatible bucket, and a nightly timer.
   computers' saves;
 - `~/src/fragment/target/devstack/`: the host secret, which seals every
   person's Vault, OpenBao, the operator key and the door's secrets;
-- `~/fragment-box/`: settings, secrets and the certificate's lego folder,
-  but not `bin/` (celld is built again at
-  [Step 5](install.md#step-5-celld));
+- every app's source and history: macrofiche's state,
+  `~/fragment-box/macrofiche/state/`;
+- `~/fragment-box/`: settings and secrets, but not `bin/` or macrofiche's
+  git (celld and macrofiche are built again at
+  [Steps 5](install.md#step-5-celld) and [6](install.md#step-6-fragment));
+- the certificate's settings and DNS token (`/etc/fragment-box/cert.env`,
+  `dns-token`), and lego's account and certificates
+  (`/var/lib/fragment-box/lego/`);
 - `/etc/nginx/fragment/` and `/etc/nginx/conf.d/fragment.conf`;
 - `/etc/sandcastle/engine.json` and `/var/lib/tsidp/`;
 - the box's other settings: `/etc/hosts`, `/etc/tmpfiles.d/thp.conf`
   and `/etc/modules-load.d/vhost_vsock.conf`;
 - the services' files in `/etc/systemd/system/`: Fragment's, tsidp's,
-  the engine's, the certificate's renewal and the backups' own;
+  the engine's, the certificate's renewal and the backups' own, and the
+  renewal's and the backups' scripts in `/usr/local/sbin/`;
 - `/etc/fragment-box/backup/` itself, with `versions`: the commits of
-  Fragment, celld and sandcastle that wrote the data.
+  Fragment, celld, macrofiche and sandcastle that wrote the data.
 
 Logs and anything built from source are left out
 (`/etc/fragment-box/backup/exclude`).
@@ -150,15 +194,17 @@ change only when you change the install. Keep a copy of each with your
 offline copies, and update it after any change.
 
 **How it runs.** At 03:30 each night (the timer's time), systemd stops
-Fragment, takes one snapshot to the first copy, and starts Fragment
-again, whether the backup worked or not. Fragment is down for a few
+Fragment and macrofiche, takes one snapshot to the first copy, and
+starts them again, whether the backup worked or not. Fragment is down for a few
 minutes. Then, with Fragment running, the tidy job drops snapshots past
 7 daily, 5 weekly and 12 monthly, checks the first copy, and copies the
 new snapshot off site.
 
-Never copy Fragment's data any other way while it runs: its databases
-are not consistent mid-write, and such a copy may not restore. The
-backup script refuses to run while Fragment's port is open.
+Never copy Fragment's data or macrofiche's state any other way while
+they run: Fragment's databases are not consistent mid-write, macrofiche
+tidies its repositories while it is idle, and such a copy may not
+restore. The backup script refuses to run while either one's port is
+open.
 
 A backup starts Fragment again even if you had stopped it. To keep it
 stopped overnight (for work on the box), stop the timer too: `sudo
@@ -221,7 +267,11 @@ same box, start at **Then restore**.
 
 - Steps 0 to 5, as written, at the commits the backup names;
 - Step 6's clone, checking out the commit the backup names;
-- nginx installed (Step 3), and tsidp's binary installed (Step 9).
+- Step 6's macrofiche: its clone at the commit the backup names, its
+  git, and its binary and link. Not its key, config or service: they
+  come from the backup;
+- nginx installed (Step 3), lego installed (Step 7, item 2), and tsidp's
+  binary installed (Step 9).
 
 Skip everything else in Steps 6 to 11. The DNS records already exist, and
 the certificate, tsidp's state, the models file, `run.sh` and the
@@ -235,17 +285,17 @@ again. Step 3 below shows the commits the backup names.
    [Step 13](install.md#step-13-the-first-backup-and-a-restore) items 1
    to 4, with the passphrase from your offline copy. To restore from
    Studio B, the new box needs its own SSH key there (item 3).
-2. **Stop Fragment, tsidp and the backups,** including one that may be
-   running, and check that all five are stopped:
+2. **Stop Fragment, macrofiche, tsidp and the backups,** including one
+   that may be running, and check that all six are stopped:
 
    ```sh
    systemctl stop fragment-box-backup.timer fragment-box-backup fragment-box-backup-tidy
-   systemctl stop fragment-box tsidp
-   systemctl is-active fragment-box-backup.timer fragment-box-backup fragment-box-backup-tidy fragment-box tsidp
+   systemctl stop fragment-box macrofiche tsidp
+   systemctl is-active fragment-box-backup.timer fragment-box-backup fragment-box-backup-tidy fragment-box macrofiche tsidp
    set -a; . /etc/fragment-box/backup/env; set +a
    ```
 
-   The third line prints `inactive` five times. Don't go on until it
+   The third line prints `inactive` six times. Don't go on until it
    does. On a new restore target the units aren't there yet, and the
    first line says so: that's expected.
 3. **Pick the snapshot, and check its commits.** From Studio B, use
@@ -258,19 +308,19 @@ again. Step 3 below shows the commits the backup names.
    restic dump "$S" /etc/fragment-box/backup/versions
    ```
 
-   `versions` names the Fragment, celld and sandcastle commits that
-   wrote the data. The box must run those
+   `versions` names the Fragment, celld, macrofiche and sandcastle
+   commits that wrote the data. The box must run those
    ([Steps 4](install.md#step-4-the-sandcastle-engine),
    [5](install.md#step-5-celld) and [6](install.md#step-6-fragment)).
 4. **Move aside the data that's there**, so nothing of it mixes with
    the restored data:
 
    ```sh
-   cd /home/fragment.guest/src/fragment
-   for d in cell/.celld/dev target/devstack; do
+   cd /home/fragment.guest
+   for d in src/fragment/cell/.celld/dev src/fragment/target/devstack fragment-box/macrofiche/state; do
      [ ! -e "$d" ] || mv "$d" "$d.before-restore-$(date +%F-%H%M)"
    done
-   ls -d cell/.celld/dev target/devstack     # both: No such file or directory
+   ls -d src/fragment/cell/.celld/dev src/fragment/target/devstack fragment-box/macrofiche/state   # all three: No such file or directory
    ```
 
 5. **Restore,** keeping the `env` and `password` you just wrote:
@@ -299,8 +349,8 @@ again. Step 3 below shows the commits the backup names.
    ```sh
    systemctl daemon-reload
    systemctl restart nginx
-   systemctl enable --now tsidp fragment-box
-   systemctl enable --now fragment-box-backup.timer
+   systemctl enable --now tsidp macrofiche fragment-box
+   systemctl enable --now fragment-box-backup.timer fragment-box-cert.timer
    ```
 
 **Check:** `fragment operator people` (as in
@@ -328,7 +378,7 @@ Once you're sure, delete the `.before-restore-*` folders.
 3. In your tailnet policy, swap the addresses of `studio-a` and
    `studio-b` under `hosts`
    ([prepare.md](prepare.md#tailscale)).
-4. Point the three DNS records at Studio B's tailnet address.
+4. Point the four DNS records at Studio B's tailnet address.
 5. Sign in, and check that a person's agents, chats and files are there.
 
 To serve from Studio A again later, do the same the other way round:
@@ -376,11 +426,49 @@ scratch VM on Studio B, while Studio A keeps serving:
 
 ## The certificate
 
-The renewal timer from [Step 7](install.md#step-7-names-dns-and-the-certificate)
-renews the certificate 30 days before it expires, and reloads nginx.
-The daily health check shows its expiry date. If the date is less than
-30 days away, the timer has failed: check `systemctl list-timers` and the
-timer's log, then run its `lego run` command by hand.
+[Step 7](install.md#step-7-names-dns-and-the-certificate) set up its
+renewal:
+
+- `fragment-box-cert.timer` runs `fragment-box-cert.service` every day
+  between 14:00 and 15:00, and soon after the box starts if it was off
+  then;
+- the service runs `/usr/local/sbin/fragment-box-cert`, with lego's
+  settings from `/etc/fragment-box/cert.env`. lego renews only when the
+  certificate is due, with about a third of its life left. A renewed
+  certificate is checked and installed in `/etc/nginx/fragment/`. Then
+  the service asks nginx which certificate it serves. If that isn't the
+  new one, it reloads nginx and waits until it is, so a reload that
+  failed is done again on the next run;
+- the service fails if lego fails, if nginx's configuration doesn't
+  load, or if the certificate nginx serves expires within a day.
+
+In the box:
+
+```sh
+systemctl list-timers fragment-box-cert.timer   # its next run
+journalctl -u fragment-box-cert -n 30           # its last run: "nginx serves: serial=..."
+sudo systemctl start fragment-box-cert          # run it now
+```
+
+**To add a name,** add it to `LEGO_DOMAINS` in `/etc/fragment-box/cert.env`
+and run the service now: lego gets a new certificate with every name.
+
+**To renew now, before it's due** (if the certificate's key may have
+leaked), run the script once with lego told to renew. It gets a new key
+and certificate, and gives them to nginx:
+
+```sh
+sudo systemd-run --wait --pipe -p EnvironmentFile=/etc/fragment-box/cert.env \
+  -E LEGO_RENEW_FORCE=true -E LEGO_NO_RANDOM_SLEEP=true /usr/local/sbin/fragment-box-cert
+```
+
+Let's Encrypt issues at most 5 certificates for the same names each
+week, so keep this for when it's needed.
+
+**If the daily health check shows the service failed,** or the expiry
+date is less than 14 days away, read its log: lego says what went wrong
+(often the DNS token, expired or without access to the zone). Fix it, and
+run the service now.
 
 ## Upgrades
 
@@ -397,9 +485,18 @@ the engine changed with it.
 3. If celld changed, build the new one as in
    [Step 5](install.md#step-5-celld), at its new commit. Keep the old
    binary: the `celld` link names the one in use.
-4. `sudo systemctl restart fragment-box`. Watch the log, sign in once,
+4. If macrofiche changed, stop the backup timer, Fragment and macrofiche
+   first (`sudo systemctl stop fragment-box-backup.timer fragment-box
+   macrofiche`): building it replaces the git it runs, and a backup would
+   start macrofiche again. In `~/src/macrofiche`, `git fetch && git
+   checkout <its new commit>`, then run
+   [Step 6](install.md#step-6-fragment)'s `cargo xtask engine`, `cargo
+   build`, `install` and `ln` lines. Keep the old binary: the `macrofiche`
+   link names the one in use. Then `sudo systemctl start macrofiche
+   fragment-box-backup.timer`.
+5. `sudo systemctl restart fragment-box`. Watch the log, sign in once,
    and check that the SELF-FENCE count stays at 0.
-5. If the engine changed: stop Fragment (`sudo systemctl stop
+6. If the engine changed: stop Fragment (`sudo systemctl stop
    fragment-box`), which stops every computer; upgrade the engine as
    sandcastle's `docs/mac.md` says; then start Fragment again.
 
@@ -408,11 +505,14 @@ the agents' system image from that folder.
 
 ## Rolling back
 
-Keep the previous Fragment commit, the previous `celld-<commit>` binary,
-and the engine's previous binaries.
+Keep the previous Fragment commit, the previous `celld-<commit>` and
+`macrofiche-<commit>` binaries, and the engine's previous binaries.
 
-- **To roll back:** stop Fragment, check out the previous commit, point
-  the `celld` link back at the previous binary, and start Fragment.
+- **To roll back:** stop Fragment, check out the previous commit, and
+  point the `celld` link back at the previous binary. If macrofiche
+  changed, stop it too, point the `macrofiche` link back, and build its
+  git again at the previous macrofiche commit (Step 6's `cargo xtask
+  engine` line), then start macrofiche. Start Fragment.
 - **If the release notes say a release changed how data is stored,**
   don't check out the older commit. Restore the backup taken before the
   upgrade instead.
@@ -451,8 +551,10 @@ Once a month, in a quiet hour, after a backup:
   sudo apt-get upgrade`, then restart the VM
   ([Start, stop and restart](#start-stop-and-restart)).
 
-Upgrade Fragment, celld and the engine only as Finite's releases say
-([Upgrades](#upgrades)).
+Upgrade Fragment, celld, macrofiche and the engine only as Finite's
+releases say ([Upgrades](#upgrades)). A new macrofiche release is
+Upgrades' step 4: its git and its binary built at the new commit while
+Fragment and macrofiche are stopped.
 
 ## Never run these
 
