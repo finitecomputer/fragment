@@ -287,7 +287,7 @@ fn the_hermes_image_fits_its_disk_budget() {
     let tag = hermes_tag();
     build(&repo_dir(), "images/hermes/Dockerfile", &tag);
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let measured = Command::new(cargo).args(["xtask", "image", "disk", &tag]).current_dir(repo_dir()).output().expect("cargo xtask runs");
+    let measured = Command::new(cargo).args(["xtask", "image", "disk", &tag, "--platform", support::platform()]).current_dir(repo_dir()).output().expect("cargo xtask runs");
     let said = format!("{}{}", String::from_utf8_lossy(&measured.stdout), String::from_utf8_lossy(&measured.stderr));
     eprintln!("hermes: {}", said.lines().filter(|l| l.starts_with("image disk:") || l.starts_with("Error") || l.contains("budget")).collect::<Vec<_>>().join("\n"));
     assert!(measured.status.success(), "the Hermes image is held to its disk budget: {said}");
