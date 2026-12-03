@@ -1352,6 +1352,9 @@ fragment icon set <name> <file>
 fragment icon remove <name>
 fragment preview <name>
 fragment address <name> [<label>]
+fragment comment list <app> [--all]       # its comments, each with the element it points at
+fragment comment reply <app> <id> <text>
+fragment comment resolve|reopen|rm <app> <id>
 fragment access                          # who can open what you own
 fragment invites                         # the invites waiting for your yes
 fragment invites accept|decline <name>   # an agent: its owner's, acting for them

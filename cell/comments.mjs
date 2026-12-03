@@ -96,6 +96,14 @@ function start(platform) {
   // where in `r` the point `x`, `y` is, in thousandths of its size
   const within = (v, start, size) => (size > 0 ? Math.min(1000, Math.max(0, Math.round(((v - start) / size) * 1000))) : 0);
 
+  // the start of its markup, as text: its tag, its attributes, then the
+  // start of its words (read from the DOM: no markup is made of it)
+  function startOf(el) {
+    const attrs = [...el.attributes].map((a) => ` ${a.name}="${a.value.replace(/"/g, "&quot;")}"`).join("");
+    const words = (el.textContent || "").replace(/\s+/g, " ").trim();
+    return `<${el.localName}${attrs}>${words}`.replace(/\s+/g, " ");
+  }
+
   function targetOf(el, x, y) {
     const r = el.getBoundingClientRect();
     return {
@@ -105,7 +113,7 @@ function start(platform) {
       selector: selectorOf(el),
       tag: el.localName,
       text: cut(wordsOf(el), TEXT_MAX),
-      html: cut(el.outerHTML.replace(/\s+/g, " "), HTML_MAX),
+      html: cut(startOf(el), HTML_MAX),
       width: Math.round(r.width),
       height: Math.round(r.height),
       viewport: Math.max(1, Math.round(window.innerWidth)),
