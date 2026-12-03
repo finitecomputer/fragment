@@ -32,7 +32,7 @@ needs to stay logged in to the Mac. Choose one:
 | | After a reboot | Data at rest |
 |---|---|---|
 | FileVault off | Comes back by itself | Not encrypted |
-| FileVault on | A planned reboot with `sudo fdesetup authrestart` comes back by itself. After an unplanned one (a power cut, a crash), the Mac waits at its unlock screen until someone unlocks it: over SSH from your office network on macOS 26 and later, or at the Mac | Encrypted |
+| FileVault on | A planned reboot, which ends with `sudo fdesetup authrestart`, comes back by itself. After an unplanned one (a power cut, a crash), the Mac waits at its unlock screen until someone unlocks it: over SSH from your office network on macOS 26 and later, or at the Mac | Encrypted |
 
 With FileVault on, `fragment` must be one of the users who can unlock
 the disk, and you run `fdesetup authrestart` as `fragment`. After an
@@ -45,8 +45,9 @@ someone must be at the Mac. Have someone at the Mac for the first planned
 reboot too ([Step 14](install.md#step-14-a-reboot-on-purpose)), in case it
 stops at the unlock screen.
 
-**Recommended:** FileVault on, a UPS on each Mac, and `sudo fdesetup
-authrestart` for every planned reboot.
+**Recommended:** FileVault on, a UPS on each Mac, and for every planned
+reboot, Fragment and the VM stopped first, then `sudo fdesetup
+authrestart` ([operate.md](operate.md#after-a-mac-restarts)).
 
 ### Where models run
 
@@ -130,7 +131,8 @@ advance, since some need a person at the Mac.
 - **Never sleeps.** A sleeping Mac takes Fragment down.
 - **Starts again after a power failure.**
 - **Automatic macOS updates off.** They reboot the Mac. Update by hand,
-  in a quiet hour, after a backup.
+  in a quiet hour, after a backup, with Fragment and the VM stopped
+  first ([operate.md](operate.md#keeping-software-up-to-date)).
 - **A dedicated macOS admin user, `fragment`,** which owns and runs the
   box. Not anyone's personal account.
 
