@@ -428,13 +428,16 @@ Rolling back).
   releases, each verified file by file first; a rollback to a release of
   another schema is refused, as production's rollout refuses one
   (xtask/src/rollout.rs): restore the backup instead.
-- **Egress, still open:** apps' jobs are refused private and loopback
-  literals and `.internal` and single-label names by the cell, but celld
-  runs with its egress open, so a public name that resolves to the box's
-  loopback still reaches its services. `CELLD_EGRESS_PUBLIC_ONLY` would
-  stop that, and would also cut the cell off from the door and code
-  store, which sit on loopback: a celld change, opening exact named
-  services to the Worker's fetch, closes it (seam 4, Egress).
+- **Egress:** apps' jobs reach public addresses only, twice over. The
+  cell refuses private and loopback literals and `.internal` and
+  single-label names; and celld runs public-only egress
+  (`CELLD_EGRESS_PUBLIC_ONLY=1`), so a public name that resolves to the
+  box's own addresses is refused where it is dialed. The box's own
+  services the cell calls (the door, the code store, the platform, each
+  model server) are opened by exact host and port
+  (`CELLD_EGRESS_SERVICES`, finitecomputer/celld#45), and nothing else of
+  the box: not OpenBao, not celld's operator API. A celld without that
+  setting is refused by `box pack` and by `fragment-box`, never run open.
 
 ## Running it
 
@@ -499,14 +502,12 @@ The door's calls to its provider are its own, a native process outside
 celld's rules. The cell's call to the door (the exchange) is the Worker's
 own `fetch`, under celld's. Dev and the e2e run celld with egress open (no
 `CELLD_EGRESS_PUBLIC_ONLY`), as every fake on loopback needs, so they set
-nothing. A box with `CELLD_EGRESS_PUBLIC_ONLY=1` cannot open a door beside
-celld with `CELLD_EGRESS_ALLOW`: celld never opens loopback, `localhost`
-or the node's own addresses, list or no list, and refuses
-`CELLD_EGRESS_ALLOW` without public-only egress (the fork's
-`crates/celld/egress.rs`; its docs/README.md). Such a box needs celld to
-open one named local service to a Worker's `fetch`: a celld change, not
-built. `FRAGMENT_EGRESS_ALLOW` is never the door's: it is what apps' jobs
-may fetch.
+nothing. A self-hosted box runs `CELLD_EGRESS_PUBLIC_ONLY=1` and opens its
+door, code store, platform and model servers beside it by host and port
+(`CELLD_EGRESS_SERVICES`): `CELLD_EGRESS_ALLOW` can't, as it never opens
+loopback, `localhost` or the node's own addresses ("The box", below).
+`FRAGMENT_EGRESS_ALLOW` is never the door's: it is what apps' jobs may
+fetch.
 
 ### Not yet
 
@@ -804,7 +805,7 @@ cargo xtask box pack --celld …/celld --computer-image <registry>/fragment-herm
 
 - Computers (seam 2): the platform's own hosts from a computer (found
   40), and a real agent proven on the krun engine.
-- Sign-in: a real tsidp run, and a box whose celld runs public-only egress (seam 4, Egress); LAN mode (seam 9).
+- Sign-in: a real tsidp run; LAN mode (seam 9).
 - Own hardware in points (10), cards (7), macrofiche (5).
 - `celld deploy`: no xtask path; a box runs `celld dev` from a release.
 - A release published by CI on a tag, its celld built at a pinned commit

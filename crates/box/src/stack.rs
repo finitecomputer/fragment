@@ -14,10 +14,13 @@
 //! Nothing a box serves is faked: sign-in is the provider's, the models are
 //! the config's (a slot left on Workers AI fails, as no box has it), there
 //! is no Stripe, and mail fails as celld has no mailer. Apps' jobs reach
-//! public addresses only: the cell's local egress
-//! (`FRAGMENT_EGRESS_LOCAL`) is never on, so a job's fetch of the box's
-//! own services (`127.0.0.1`, `localhost`, private and tailnet addresses)
-//! is refused before it is made.
+//! public addresses only, twice over: the cell's local egress
+//! (`FRAGMENT_EGRESS_LOCAL`) is never on, so a job's fetch of a private or
+//! loopback address by name or number is refused before it is made; and
+//! celld runs public-only egress (`egress_settings`), so a public name that
+//! resolves to the box's own addresses is refused where it is dialed. The
+//! box's own services the cell calls (the door, the code store, the
+//! platform, the models) are opened to it by host and port alone.
 //!
 //! Everything it makes lives in the config's state directory (`State`),
 //! never in the release: a new release, or the one before, runs on the same
@@ -288,12 +291,91 @@ fn store_answers(url: &str) -> Result<()> {
         .with_context(|| format!("codestore.url {url} does not answer: start the code store (install.md Step 6), or name the one that runs"))
 }
 
-/// The runtime and its engine: the release's celld and esbuild, and the
-/// config's sandcastle engine, which must answer now.
+/// The runtime and its engine: the release's celld and esbuild, the
+/// config's sandcastle engine, which must answer now, and the node's
+/// public-only egress with the box's own services opened
+/// (`egress_settings`), which the release's celld must take.
 pub fn celld_tools(config: &Config, release: &Release) -> Result<devstack::celld::CelldTools> {
     let engine = devstack::celld::Engine::Krun(config.engine.clone());
     engine.check()?;
-    Ok(devstack::celld::CelldTools { celld: release.bin("celld"), esbuild: release.bin("esbuild"), engine })
+    let celld = release.bin("celld");
+    let settings = egress_settings(config)?;
+    takes_egress_services(&celld, &settings)?;
+    Ok(devstack::celld::CelldTools { celld, esbuild: release.bin("esbuild"), engine, settings })
+}
+
+/// celld's setting for public-only egress, and the one naming the local
+/// services beside it.
+pub const PUBLIC_ONLY_VAR: &str = "CELLD_EGRESS_PUBLIC_ONLY";
+pub const SERVICES_VAR: &str = "CELLD_EGRESS_SERVICES";
+/// The most services celld takes (its egress.rs `SERVICES_MAX`).
+pub const SERVICES_MAX: usize = 32;
+
+/// The node's egress: public addresses only (celld refuses loopback,
+/// private and its own addresses, after a name resolves), and beside them
+/// the box's own services the cell calls, each by its host and port: the
+/// door (a sign-in's exchange), the code store, the platform and each
+/// model server. On a box those names resolve to the box itself, so an
+/// app's job reaches them as any person on the network does, and nothing
+/// else of the box: not OpenBao, not celld's operator API.
+pub fn egress_settings(config: &Config) -> Result<Vec<(String, String)>> {
+    let mut urls = vec![config.door_url.clone(), config.codestore.url.clone(), config.platform_url.clone()];
+    let models: serde_json::Value = serde_json::from_str(&config.models).context("the rendered models")?;
+    base_urls(&models, &mut urls);
+    let mut services: Vec<String> = vec![];
+    for raw in urls {
+        let url = reqwest::Url::parse(&raw).with_context(|| format!("{raw:?} is no URL"))?;
+        let (host, port) = (url.host_str().with_context(|| format!("{raw} names no host"))?, url.port_or_known_default().with_context(|| format!("{raw} names no port"))?);
+        let service = format!("{host}:{port}");
+        if !services.contains(&service) {
+            services.push(service);
+        }
+    }
+    services.sort();
+    anyhow::ensure!(services.len() <= SERVICES_MAX, "the box opens {} services to its node, past celld's {SERVICES_MAX}: fewer model servers", services.len());
+    Ok(vec![(PUBLIC_ONLY_VAR.into(), "1".into()), (SERVICES_VAR.into(), services.join(","))])
+}
+
+/// Every `base_url` in a rendered `models`, its slots' and the rest.
+fn base_urls(v: &serde_json::Value, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::Object(o) => {
+            for (k, child) in o {
+                match (k.as_str(), child) {
+                    ("base_url", serde_json::Value::String(u)) => out.push(u.clone()),
+                    _ => base_urls(child, out),
+                }
+            }
+        }
+        serde_json::Value::Array(a) => a.iter().for_each(|c| base_urls(c, out)),
+        _ => {}
+    }
+}
+
+/// Whether `celld` takes `settings` (its settings are checked before it
+/// does anything, `--version` included), and knows the services setting at
+/// all: a celld from before it would ignore it, and its public-only egress
+/// would then refuse the door and the code store, so every sign-in would
+/// fail. Such a celld is refused here, saying so: a box never runs with its
+/// egress open.
+pub fn takes_egress_services(celld: &Path, settings: &[(String, String)]) -> Result<()> {
+    let run = |env: &[(String, String)]| -> Result<std::process::Output> {
+        let mut cmd = std::process::Command::new(celld);
+        cmd.arg("--version").env_remove(PUBLIC_ONLY_VAR).env_remove(SERVICES_VAR);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        cmd.output().with_context(|| format!("run {} --version", celld.display()))
+    };
+    let taken = run(settings)?;
+    anyhow::ensure!(taken.status.success(), "{} refuses the box's egress: {}", celld.display(), String::from_utf8_lossy(&taken.stderr).trim());
+    let probe = run(&[(PUBLIC_ONLY_VAR.into(), "1".into()), (SERVICES_VAR.into(), "not-a-service".into())])?;
+    anyhow::ensure!(
+        !probe.status.success() && String::from_utf8_lossy(&probe.stderr).contains(SERVICES_VAR),
+        "{} predates {SERVICES_VAR}: its public-only egress would refuse the box's own door and code store. Use a release whose celld opens them",
+        celld.display()
+    );
+    Ok(())
 }
 
 /// Runs the box until its node stops: an error when the node exits on its
@@ -338,6 +420,7 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     println!("  fragments: <name>.{}", config.fragments);
     println!("  computers: on the engine at {}, image {}", config.engine.display(), computer_image(release, config)?["image"].as_str().unwrap_or_default());
     println!("  secrets:   OpenBao at 127.0.0.1:{} (ready in {bao_took:.1?})", config.ports.openbao);
+    println!("  egress:    public addresses only, and the box's own {}", tools.settings.iter().find(|(k, _)| k == SERVICES_VAR).map_or("", |(_, v)| v.as_str()));
     println!("  code:      {} (org {})", config.codestore.url, config.codestore.org);
     println!("  state:     {}", state.root.display());
     println!("  node log:  {}", node.log.display());
@@ -472,6 +555,46 @@ mod tests {
         assert_eq!(again.fleet.host_secret, secrets[0]);
         assert_eq!(again.fleet.workos.as_ref().unwrap().api_key, secrets[3]);
         assert!(again.fleet.operators.unwrap().starts_with("npub1"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Goal: the node's egress is public-only, and opens exactly the box's
+    /// own services the cell calls, each by its host and port: the door,
+    /// the code store, the platform and each model server, once each.
+    #[test]
+    fn egress_opens_the_boxs_own_services_alone() {
+        let root = scratch();
+        let config = config(&root);
+        let settings = egress_settings(&config).unwrap();
+        assert_eq!(settings[0], (PUBLIC_ONLY_VAR.to_string(), "1".to_string()));
+        assert_eq!(settings[1], (SERVICES_VAR.to_string(), "127.0.0.1:8792,chat.example.net:443,door.example.net:443,models.example.net:443".to_string()));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A stand-in celld at `dir`: `--version` answers, and with `knows` it
+    /// refuses a malformed services setting as celld does.
+    fn fake_celld(dir: &Path, name: &str, script: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join(name);
+        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// Goal: a celld that knows the services setting is taken; one from
+    /// before it (which would run public-only and refuse the door) and one
+    /// that refuses the box's settings are refused, saying why. A box
+    /// never runs with its egress open.
+    #[test]
+    fn a_celld_without_egress_services_is_refused() {
+        let root = scratch();
+        let settings = vec![(PUBLIC_ONLY_VAR.to_string(), "1".to_string()), (SERVICES_VAR.to_string(), "door.example.net:443".to_string())];
+        let knows = fake_celld(&root, "knows", r#"case "$CELLD_EGRESS_SERVICES" in *:*) echo "celld 0.6.3";; "") echo "celld 0.6.3";; *) echo "Error: CELLD_EGRESS_SERVICES: \"$CELLD_EGRESS_SERVICES\" is no host:port" >&2; exit 1;; esac"#);
+        takes_egress_services(&knows, &settings).unwrap();
+        let old = fake_celld(&root, "old", r#"echo "celld 0.6.3""#);
+        assert!(takes_egress_services(&old, &settings).unwrap_err().to_string().contains("predates CELLD_EGRESS_SERVICES"));
+        let refuses = fake_celld(&root, "refuses", r#"echo "Error: CELLD_EGRESS_PUBLIC_ONLY must be 0 or 1" >&2; exit 1"#);
+        assert!(takes_egress_services(&refuses, &settings).unwrap_err().to_string().contains("refuses the box's egress"));
         fs::remove_dir_all(&root).unwrap();
     }
 

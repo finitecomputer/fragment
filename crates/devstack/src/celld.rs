@@ -335,6 +335,11 @@ pub struct CelldTools {
     pub celld: PathBuf,
     pub esbuild: PathBuf,
     pub engine: Engine,
+    /// celld's own settings beside the ones `start` sets, each a variable
+    /// and its value: none for dev and the e2e (their fakes are on
+    /// loopback, so their egress stays open); a self-hosted box's
+    /// public-only egress and the services it opens (crates/box).
+    pub settings: Vec<(String, String)>,
 }
 
 impl CelldTools {
@@ -347,7 +352,7 @@ impl CelldTools {
         if !celld.is_file() {
             bail!("no celld at {} (CELLD_BIN)", celld.display());
         }
-        Ok(CelldTools { celld, esbuild: esbuild()?, engine })
+        Ok(CelldTools { celld, esbuild: esbuild()?, engine, settings: vec![] })
     }
 }
 
@@ -455,6 +460,7 @@ pub fn start_within(tools: &CelldTools, opts: &NodeOptions, ready_within: Durati
         // engine (seam 2): with none, its deploy builds no image
         .env("CELLD_SECRETS_FILE", &secrets)
         .env(Engine::VAR, tools.engine.value())
+        .envs(tools.settings.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .env("NO_COLOR", "1");
     cmd.current_dir(&opts.project);
     // its state is the run's, in RAM for the e2e (`shm`): gone with it
