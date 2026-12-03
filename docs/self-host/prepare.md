@@ -211,18 +211,19 @@ allow-list of hosts, isn't supported. The box reaches:
   certificate tool the install uses (most do: Cloudflare, Route 53,
   Gandi, DigitalOcean and many more). You need an API token for it,
   limited to that one zone.
-- **Three names**, each an A record pointing at Studio A's tailnet address
+- **Four names**, each an A record pointing at Studio A's tailnet address
   (100.x), not proxied, with a TTL of 300 seconds:
 
   | Name | What | Example |
   |---|---|---|
   | The platform | Sign-in, chats, everything people use | `chat.example.net` |
   | The door | Sign-in's identity door | `door.example.net` |
+  | The code store | Your apps' source, which people's CLI and agents' computers read and write | `code.example.net` |
   | Apps | Each app, `<name>.apps.example.net` | `*.apps.example.net` |
 
   A public record that points at a tailnet address works only from the
-  tailnet. Keep the door outside the apps' wildcard, or an app named
-  `door` could never be reached.
+  tailnet. Keep the door and the code store outside the apps' wildcard,
+  or an app named `door` or `code` could never be reached.
 
 Tailscale's own `ts.net` names can't serve Fragment's apps: they have no
 wildcard certificates. That is why you need your own domain.
@@ -246,12 +247,13 @@ them.
 
 | Secret | Who makes it | Where it lives in the box | Offline copy |
 |---|---|---|---|
-| The DNS API token | You | `~/fragment-box/secrets/dns-token` | |
+| The DNS API token | You | `/etc/fragment-box/dns-token`, root only | |
 | The model key | You, or Finite for Finite Private | `~/fragment-box/secrets/model-key` | |
 | The host secret | The stack, at its first start | `~/src/fragment/target/devstack/host-secret` | **Yes.** It seals every person's Vault, the secrets they keep in Fragment for their agents. Lose it and those secrets are lost |
 | OpenBao's state and seal key | The stack | `~/src/fragment/target/devstack/openbao-8802/` | **Yes** |
 | The operator key | The stack | `~/src/fragment/target/devstack/operator-key` | **Yes** |
 | The door's secrets | The stack | `~/src/fragment/target/devstack/` | |
+| The code-store key, which Fragment signs its calls to macrofiche with | [Step 6](install.md#step-6-fragment) | `~/fragment-box/secrets/codestore-key.pem` | |
 | tsidp's secret for the door | [Step 9](install.md#step-9-sign-in-tsidp-and-the-door) | `~/fragment-box/secrets/tsidp-client-secret` | |
 | The backups' passphrase | You, at [Step 13](install.md#step-13-the-first-backup-and-a-restore) | `/etc/fragment-box/backup/password` | **Yes.** Without it, no backup can be opened |
 | The off-site bucket's access key | You, at the storage service | `/etc/fragment-box/backup/env` | **Yes,** or make a new key there when you restore |
@@ -366,7 +368,7 @@ You are ready when you have:
       a UPS;
 - [ ] decided what Studio B does, FileVault, models and backups;
 - [ ] the tailnet set up as above, with both Macs on it;
-- [ ] the domain, its DNS API token, and the three names planned;
+- [ ] the domain, its DNS API token, and the four names planned;
 - [ ] the email domains to trust and the first operator's address;
 - [ ] the model key, or your own model servers running;
 - [ ] the backups' two places: SSH to Studio B (or another machine),

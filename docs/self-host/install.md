@@ -23,6 +23,7 @@ on the Mac is shared into the box.
 |---|---|
 | `chat.example.net` | Your platform's name |
 | `door.example.net` | The door's name |
+| `code.example.net` | Your code store's name: your apps' source (Steps 6 and 8) |
 | `apps.example.net` | Your apps' domain (each app is `<name>.apps.example.net`) |
 | `models.example.net` | Your own model servers' name, if you run any (Step 10) |
 | `TAILNET_IP` | Studio A's tailnet address, 100.x.y.z (Step 1) |
@@ -240,7 +241,7 @@ Set these in `/etc/sandcastle/engine.json`:
   agents can open your platform and apps:
 
   ```json
-  "front_door": { "hosts": ["chat.example.net", "door.example.net", "*.apps.example.net"],
+  "front_door": { "hosts": ["chat.example.net", "door.example.net", "code.example.net", "*.apps.example.net"],
                   "ports": { "443": "127.0.0.1:8443" } }
   ```
 
@@ -262,8 +263,8 @@ sandcastle-engine`. No agent's computer is awake yet, so nothing stops.
 
 - `journalctl -u sandcastle-engine -n 5` says `serving on
   /var/lib/sandcastle/engine.sock`, then `front door:
-  chat.example.net, door.example.net, *.apps.example.net; 443 to
-  127.0.0.1:8443`. An engine built without `front_door` says neither
+  chat.example.net, door.example.net, code.example.net, *.apps.example.net;
+  443 to 127.0.0.1:8443`. An engine built without `front_door` says neither
   this nor `no front door`: build it from the commit Finite gives you;
 - the driver's `boot --n 5` (`docs/mac.md` step 6) reports
   `start_to_ready_ms`, and its `exec` says `"pass": true`.
@@ -306,41 +307,267 @@ Each one deletes data ([operate.md](operate.md#never-run-these)).
 
 **Check:** `cargo xtask build --dev` finishes without an error.
 
+**The code store, macrofiche.** Every app's source and history is git,
+kept in the box by macrofiche. It runs as the `fragment` user, as a
+service of its own, so restarting Fragment never restarts it. In the
+box, build it and its own copy of git at the commit Finite gives you:
+
+```sh
+sudo apt-get install -y zlib1g-dev
+git clone https://github.com/finitecomputer/macrofiche ~/src/macrofiche && cd ~/src/macrofiche
+git checkout <the macrofiche commit>
+install -d -m 0700 ~/fragment-box/macrofiche
+cargo xtask engine --prefix "$HOME/fragment-box/macrofiche/git-2.55.0"
+cargo build --release --locked -p macrofiche
+install -D -m 0755 target/release/macrofiche ~/fragment-box/bin/macrofiche-$(git rev-parse --short HEAD)
+ln -sfn macrofiche-$(git rev-parse --short HEAD) ~/fragment-box/bin/macrofiche
+```
+
+Fragment signs every call to macrofiche with the box's code-store key.
+macrofiche holds only the key's public half. Make the pair once:
+
+```sh
+(umask 077; openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
+  -out ~/fragment-box/secrets/codestore-key.pem)
+openssl pkey -in ~/fragment-box/secrets/codestore-key.pem -pubout \
+  -out ~/fragment-box/macrofiche/fragment-box.pub.pem
+echo $HOME     # the box's home folder, used below
+id -un; id -gn # the user and group macrofiche runs as
+```
+
+Write `~/fragment-box/macrofiche/macrofiche.json`, with that home folder
+in each path:
+
+```json
+{"listen": "127.0.0.1:8792",
+ "state_dir": "/home/fragment.guest/fragment-box/macrofiche/state",
+ "git_prefix": "/home/fragment.guest/fragment-box/macrofiche/git-2.55.0",
+ "orgs": [{"name": "fragment-box",
+           "keys": [{"pem_file": "/home/fragment.guest/fragment-box/macrofiche/fragment-box.pub.pem"}]}]}
+```
+
+Write `/etc/systemd/system/macrofiche.service`, with the user and group
+`id -un` and `id -gn` print, and that home folder in `ExecStart`:
+
+```ini
+[Unit]
+Description=macrofiche, the box's code store
+After=local-fs.target
+
+[Service]
+User=fragment
+Group=fragment
+ExecStart=/home/fragment.guest/fragment-box/bin/macrofiche serve --config /home/fragment.guest/fragment-box/macrofiche/macrofiche.json
+TimeoutStopSec=30
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+~/fragment-box/bin/macrofiche check --config ~/fragment-box/macrofiche/macrofiche.json
+sudo systemctl daemon-reload && sudo systemctl enable --now macrofiche
+```
+
+Its state folder, `~/fragment-box/macrofiche/state/`, holds every app's
+source. Keep it on the box's own disk, never a shared folder. Only one
+macrofiche can serve it: a second one started on the same folder
+refuses to.
+
+**Check:**
+
+- `systemctl is-active macrofiche` prints `active`;
+- `curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8792/api/repos`
+  prints `401` within a few seconds of the start: macrofiche answers, and
+  refuses a call Fragment didn't sign;
+- a second one on the same state folder refuses at once, while the
+  service runs: `~/fragment-box/bin/macrofiche serve --config
+  ~/fragment-box/macrofiche/macrofiche.json` exits with `macrofiche.lock
+  is held`. If it starts serving instead, stop it (Ctrl-C): that
+  macrofiche is older than the commit Finite gives, so build that commit.
+
 ## Step 7. Names, DNS and the certificate
 
-1. **Create the three DNS records** from [prepare.md](prepare.md#domain-dns-and-the-certificate)
+1. **Create the four DNS records** from [prepare.md](prepare.md#domain-dns-and-the-certificate)
    now, before anyone looks the names up. A name looked up before its
    record exists is remembered as missing for up to an hour.
-2. **Get the certificate** with lego 5.8.2 or a later 5.x, in the box.
-   Download it from its GitHub releases and check it against its
-   `checksums.txt`. Put your DNS host's token in
-   `~/fragment-box/secrets/dns-token` (mode 0600). Every lego provider's
-   variable takes a `_FILE` suffix, so the token stays in that file.
-   This example is for Cloudflare's DNS; use your DNS host's lego
-   provider and its variable:
+2. **Install lego,** the certificate tool, in the box: version 5.8.2 or a
+   later 5.x, from its GitHub releases. One command downloads it into a
+   folder of its own and installs it only if both downloads worked and the
+   archive's checksum matches the release's `checksums.txt`. On a mismatch
+   it prints `FAILED` and installs nothing:
 
    ```sh
-   export CF_DNS_API_TOKEN_FILE=~/fragment-box/secrets/dns-token
-   lego run --accept-tos --email <your admin's email> --dns cloudflare \
-     --dns.resolvers <your zone's name server>:53 --path ~/fragment-box/lego \
-     -d chat.example.net -d door.example.net -d '*.apps.example.net'
-   sudo install -D -m 0644 ~/fragment-box/lego/certificates/chat.example.net.crt /etc/nginx/fragment/fullchain.pem
-   sudo install -D -m 0600 ~/fragment-box/lego/certificates/chat.example.net.key /etc/nginx/fragment/key.pem
+   V=5.8.2 && F=lego_v${V}_linux_arm64.tar.gz && cd "$(mktemp -d)" \
+     && curl -fLO https://github.com/go-acme/lego/releases/download/v$V/$F \
+     && curl -fLO https://github.com/go-acme/lego/releases/download/v$V/lego_${V}_checksums.txt \
+     && grep " $F\$" lego_${V}_checksums.txt | sha256sum -c - \
+     && tar -xzf "$F" lego && sudo install -m 0755 lego /usr/local/bin/lego
    ```
 
-   `--dns.resolvers` asks your zone's own name servers, so the challenge
-   doesn't wait on a cached answer.
-3. **Renew it on a timer:** a systemd timer, daily, that runs the same
-   `lego run` with `--renew-days 30` (it renews only when due), installs
-   the two files again, and reloads nginx.
+3. **Give it your DNS host's token,** readable by root only. Paste the
+   token, press Enter, then Ctrl-D:
+
+   ```sh
+   sudo install -d -m 0700 /etc/fragment-box
+   sudo install -d -m 0755 /etc/nginx/fragment
+   sudo sh -c 'umask 077 && cat > /etc/fragment-box/dns-token'
+   ```
+
+4. **Write lego's settings** in `/etc/fragment-box/cert.env` (mode 0600,
+   with `sudo`). Each line is one of `lego run`'s options, by its
+   variable. Use your admin's email, your names, and your zone's own name
+   server, which lego asks so the challenge doesn't wait on a cached
+   answer. The last line is for Cloudflare's DNS: use your DNS host's lego
+   provider (`LEGO_DNS`) and its token variable, with `_FILE` added
+   (`lego dnshelp -c <provider>` names it):
+
+   ```sh
+   # lego's settings: each is a `lego run` flag, by its LEGO_ variable
+   LEGO_ACCEPT_TOS=true
+   LEGO_EMAIL=admin@example.net
+   LEGO_DOMAINS=chat.example.net,door.example.net,code.example.net,*.apps.example.net
+   LEGO_FORCE_CERT_DOMAINS=true
+   LEGO_DNS=cloudflare
+   LEGO_DNS_RESOLVERS=ns1.example-dns.com:53
+   LEGO_PATH=/var/lib/fragment-box/lego
+   LEGO_CERT_NAME=fragment-box
+   # your DNS host's token, by its file: Cloudflare's variable, here
+   CF_DNS_API_TOKEN_FILE=/etc/fragment-box/dns-token
+   ```
+
+   `LEGO_FORCE_CERT_DOMAINS=true` gets a new certificate as soon as you
+   add a name to `LEGO_DOMAINS`.
+
+5. **Write the renewal script,** `/usr/local/sbin/fragment-box-cert`
+   (mode 0755, with `sudo`). It runs lego, which renews only when the
+   certificate is due (about a third of its life left), and installs a
+   new certificate for nginx. Then it asks nginx, on 127.0.0.1:443, which
+   certificate it serves. If that isn't the new one, it reloads nginx and
+   waits until it is, so a reload that failed is done again on the next
+   run. It fails if lego
+   fails, if nginx's configuration doesn't load, or if the certificate
+   nginx serves expires within a day:
+
+   ```bash
+   #!/bin/bash
+   # Gets the box's certificate, or renews it when it's due (lego decides),
+   # installs a new one for nginx, and reloads nginx until nginx serves it.
+   # fragment-box-cert.service runs it, with /etc/fragment-box/cert.env.
+   set -euo pipefail
+   crt=$LEGO_PATH/certificates/$LEGO_CERT_NAME.crt
+   key=$LEGO_PATH/certificates/$LEGO_CERT_NAME.key
+   dir=/etc/nginx/fragment
+   # nginx is asked for the first of your names that isn't a wildcard
+   name=$(tr ',' '\n' <<<"$LEGO_DOMAINS" | grep -v '^\*' | head -n 1)
+   [ -n "$name" ] || { echo "LEGO_DOMAINS names no host without a wildcard" >&2; exit 1; }
+   served() { timeout 10 openssl s_client -connect 127.0.0.1:443 -servername "$name" </dev/null 2>/dev/null | openssl x509 2>/dev/null || true; }
+   fingerprint() { openssl x509 -noout -fingerprint -sha256 2>/dev/null || true; }
+
+   lego run
+
+   if ! cmp -s "$crt" "$dir/fullchain.pem" || ! cmp -s "$key" "$dir/key.pem"; then
+     # valid now, and the key is the certificate's own
+     openssl x509 -in "$crt" -noout -checkend 0
+     [ "$(openssl x509 -in "$crt" -noout -pubkey | openssl sha256)" = "$(openssl pkey -in "$key" -pubout | openssl sha256)" ]
+     install -m 0644 "$crt" "$dir/fullchain.pem.new"
+     install -m 0600 "$key" "$dir/key.pem.new"
+     mv -f "$dir/fullchain.pem.new" "$dir/fullchain.pem"
+     mv -f "$dir/key.pem.new" "$dir/key.pem"
+     echo "installed: $(openssl x509 -in "$dir/fullchain.pem" -noout -serial -enddate | tr '\n' ' ')"
+   fi
+
+   # nginx's whole configuration, which must load
+   config=$(nginx -T 2>/dev/null) || { nginx -t; exit 1; }
+   # before Step 8, nginx neither uses the files nor serves the name
+   if ! grep -qF "$dir/fullchain.pem" <<<"$config" && [ -z "$(served)" ]; then
+     echo "nginx doesn't use $dir yet (Step 8): it serves this certificate once it does"
+     openssl x509 -in "$dir/fullchain.pem" -noout -checkend 86400
+     exit 0
+   fi
+
+   # what nginx serves is what counts: reload it if that isn't this certificate
+   want=$(fingerprint < "$dir/fullchain.pem")
+   if [ "$(served | fingerprint)" = "$want" ]; then
+     echo "nginx already serves the current certificate"
+   else
+     systemctl reload-or-restart nginx
+     # bounded: a reload takes effect within moments
+     for _ in $(seq 20); do
+       [ "$(served | fingerprint)" = "$want" ] && break
+       sleep 0.5
+     done
+   fi
+   now=$(served)
+   [ "$(fingerprint <<<"$now")" = "$want" ] || { echo "nginx doesn't serve $dir/fullchain.pem on 127.0.0.1:443 for $name" >&2; exit 1; }
+   echo "nginx serves: $(openssl x509 -noout -serial -enddate <<<"$now" | tr '\n' ' ')"
+   # fails while the certificate nginx serves expires within a day
+   openssl x509 -noout -checkend 86400 <<<"$now"
+   ```
+
+6. **Write its service and timer.**
+   `/etc/systemd/system/fragment-box-cert.service`:
+
+   ```ini
+   [Unit]
+   Description=Fragment's certificate: get or renew it, and give nginx a new one
+   Wants=network-online.target
+   After=network-online.target
+
+   [Service]
+   Type=oneshot
+   EnvironmentFile=/etc/fragment-box/cert.env
+   ExecStart=/usr/local/sbin/fragment-box-cert
+   TimeoutStartSec=30min
+   StateDirectory=fragment-box
+   StateDirectoryMode=0700
+   ProtectSystem=full
+   ReadWritePaths=/etc/nginx/fragment
+   ProtectHome=yes
+   PrivateTmp=yes
+   NoNewPrivileges=yes
+   ```
+
+   `/etc/systemd/system/fragment-box-cert.timer` runs it every day between
+   14:00 and 15:00, away from the night's backup, and after a start if
+   the box was off at that time:
+
+   ```ini
+   [Unit]
+   Description=Check Fragment's certificate daily, and renew it when due
+
+   [Timer]
+   OnCalendar=*-*-* 14:00:00
+   RandomizedDelaySec=1h
+   Persistent=true
+
+   [Install]
+   WantedBy=timers.target
+   ```
+
+7. **Get the certificate,** by running the service once, then turn on the
+   timer:
+
+   ```sh
+   sudo chmod 0600 /etc/fragment-box/cert.env
+   sudo chmod 0755 /usr/local/sbin/fragment-box-cert
+   sudo systemctl daemon-reload
+   sudo systemctl start fragment-box-cert       # takes a minute or two
+   journalctl -u fragment-box-cert -n 20        # "installed: serial=...", then that nginx doesn't use it yet
+   sudo systemctl enable --now fragment-box-cert.timer
+   ```
 
 **Check:**
 
 - from your laptop, `dig +short chat.example.net @1.1.1.1` prints
   `TAILNET_IP`;
-- `openssl x509 -in /etc/nginx/fragment/fullchain.pem -noout -enddate
-  -ext subjectAltName` names all three names;
-- `systemctl list-timers | grep lego` shows the renewal.
+- `sudo openssl x509 -in /etc/nginx/fragment/fullchain.pem -noout -enddate
+  -ext subjectAltName` names all four names;
+- `systemctl list-timers fragment-box-cert.timer` shows its next run;
+- `sudo systemctl start fragment-box-cert` again logs lego's "Skip
+  renewal": nothing was due.
 
 ## Step 8. The front door
 
@@ -383,6 +610,18 @@ server {   # the identity door
     server_name door.example.net;
     location / { proxy_pass http://127.0.0.1:8804; }
 }
+server {   # the code store: your apps' source (Step 6), its API alone
+    listen 8791 ssl;
+    listen 127.0.0.1:443 ssl;
+    listen 127.0.0.1:8443 ssl;
+    http2 on;
+    server_name code.example.net;
+    location /api/ {
+        proxy_pass http://127.0.0.1:8792;
+        client_max_body_size 3g;   # one sync's changes, as macrofiche takes them
+    }
+    location / { return 404; }
+}
 server {   # agents' computers (Step 4's front_door): these names, nothing else
     listen 127.0.0.1:8443 ssl default_server;
     ssl_reject_handshake on;
@@ -391,16 +630,22 @@ server {   # agents' computers (Step 4's front_door): these names, nothing else
 ```
 
 Port 8443 is the agents' computers' way in. It serves the platform, the
-apps and the door, and refuses every other name, so a server you add
+apps, the door and the code store, and refuses every other name, so a server you add
 later (such as Step 10's `models.example.net`) stays out of their reach:
 give it `listen 127.0.0.1:443` alone.
 
-**The box's own calls stay in the box.** Fragment calls the door, and
-agents' computers reach the platform. So in the box, the names resolve to
-the box itself, where nginx also listens on 443:
+**The code store's name** is how people's CLI and agents' computers
+reach your apps' source, as they reach any code store. nginx passes on
+its API alone, not git's own protocol. Every read or write of an app's
+source carries a short-lived token signed by Fragment's code-store key
+(Step 6), for that one app, so a call without one is refused.
+
+**The box's own calls stay in the box.** Fragment calls the door and the
+code store, and agents' computers reach the platform. So in the box, the
+names resolve to the box itself, where nginx also listens on 443:
 
 ```sh
-echo '127.0.0.1 chat.example.net door.example.net' | sudo tee -a /etc/hosts
+echo '127.0.0.1 chat.example.net door.example.net code.example.net' | sudo tee -a /etc/hosts
 sudo nginx -t && sudo systemctl restart nginx
 ```
 
@@ -451,7 +696,9 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-box-
   certificate; the stack isn't running yet). It prints `200` after
   Step 11;
 - from another machine on your office network, Studio A's LAN address
-  refuses ports 443 and 8791.
+  refuses ports 443 and 8791;
+- in the box, `sudo systemctl start fragment-box-cert` logs "nginx
+  serves: serial=…": Step 7's certificate, and the renewal sees it.
 
 ## Step 9. Sign-in: tsidp and the door
 
@@ -539,12 +786,11 @@ file when it starts, and refuses to start if a slot breaks a rule.
 the box serves `models.example.net` and passes each request to the right
 server:
 
-1. Add `-d models.example.net` to Step 7's `lego run`, with
-   `--force-cert-domains` so lego issues a new certificate rather than
-   keeping the one it has. Run it and that step's `install` lines again,
-   and check that `openssl x509 -in /etc/nginx/fragment/fullchain.pem
-   -noout -ext subjectAltName` now names `models.example.net`. Keep
-   `models.example.net` in the renewal timer's command too.
+1. Add `models.example.net` to `LEGO_DOMAINS` in
+   `/etc/fragment-box/cert.env` (Step 7), and run `sudo systemctl start
+   fragment-box-cert`. Check that `sudo openssl x509 -in
+   /etc/nginx/fragment/fullchain.pem -noout -ext subjectAltName` now
+   names `models.example.net`. The timer keeps renewing it with the rest.
 2. Add `models.example.net` to the box's `/etc/hosts` line (Step 8).
 3. Add this to `/etc/nginx/conf.d/fragment.conf`, with your servers'
    addresses and ports. It listens on the box's own loopback only. Use
@@ -605,10 +851,14 @@ cd "$HOME/src/fragment"
 export CELLD_BIN=$HOME/fragment-box/bin/celld
 export CELLD_CONTAINER_ENGINE=krun:/var/lib/sandcastle/engine.sock
 export FRAGMENT_DEV_MODEL_KEY_FILE=$HOME/fragment-box/secrets/model-key
+# apps' source: the box's macrofiche (Step 6)
+export CODESTORAGE_API_URL=https://code.example.net CODESTORAGE_ORG=fragment-box
+export CODESTORAGE_PRIVATE_KEY_FILE=$HOME/fragment-box/secrets/codestore-key.pem
 # The box's settings from Step 9: the platform's URL, the apps' domain,
 # the door's URL, tsidp's issuer, the door's client id and secret file,
 # the trusted email domains and the first operator.
-exec cargo xtask dev --runtime celld --real-agent --models "$HOME/fragment-box/models.jsonc"
+exec cargo xtask dev --runtime celld --codestore external \
+  --real-agent --models "$HOME/fragment-box/models.jsonc"
 ```
 
 ```sh
@@ -623,17 +873,21 @@ Write `/etc/systemd/system/fragment-box.service`. Use the user and group
 ```ini
 [Unit]
 Description=Fragment
-After=network-online.target sandcastle-engine.service nginx.service tsidp.service
-Wants=network-online.target sandcastle-engine.service
+After=network-online.target sandcastle-engine.service macrofiche.service nginx.service tsidp.service
+Wants=network-online.target sandcastle-engine.service macrofiche.service
 
 [Service]
 User=fragment
 Group=fragment
 ExecStart=/home/fragment.guest/fragment-box/run.sh
+# A stop sends Ctrl-C (SIGINT) to all of Fragment's processes: it stops
+# celld and the agents' computers, then exits cleanly
 KillMode=control-group
 KillSignal=SIGINT
 TimeoutStopSec=90
-Restart=always
+# Fragment exits with an error when celld or OpenBao ends without a stop,
+# and systemd starts it again 10 seconds later
+Restart=on-failure
 RestartSec=10
 
 [Install]
@@ -699,11 +953,21 @@ rm ~/chat.finite.fragment-box-vm.plist
 - on the Mac, `sudo launchctl print system/chat.finite.fragment-box-vm |
   grep 'state ='` prints `state = running`, and `limactl list` shows
   `box` as `Running`;
-- in the box, `systemctl is-active sandcastle-engine nginx tsidp
-  fragment-box` prints `active` four times;
+- in the box, `systemctl is-active sandcastle-engine macrofiche nginx
+  tsidp fragment-box` prints `active` five times;
 - in the box, `journalctl -u fragment-box | grep -c SELF-FENCE` prints
   `0`;
-- `https://chat.example.net/` answers `200` from a tailnet device.
+- `https://chat.example.net/` answers `200` from a tailnet device;
+- systemd brings Fragment back when celld dies. In the box, stop celld
+  as a crash would, then watch:
+
+  ```sh
+  sudo pkill -KILL -x celld
+  journalctl -u fragment-box -n 30   # "exited by itself", then "Scheduled restart job"
+  systemctl show fragment-box -p NRestarts    # 1
+  ```
+
+  `https://chat.example.net/` answers `200` again within about a minute.
 
 ## Step 12. First sign-in and a smoke test
 
@@ -729,6 +993,15 @@ watching:
    mkdir -p ~/.local/bin && curl -fsSL https://github.com/finitecomputer/fragment/releases/latest/download/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
    ~/.local/bin/fragment login --host https://chat.example.net
    ```
+
+   Then, in an empty folder, make an app and deploy an edit to it: the
+   CLI reads and writes the app's source at `code.example.net`.
+
+   ```sh
+   ~/.local/bin/fragment init smoke --template todo   # makes ./smoke, deploys it, prints its full name
+   echo '<p>edited</p>' >> smoke/site/index.html
+   ~/.local/bin/fragment deploy <its full name> --dir smoke
+   ```
 8. If your people use the Fragment iOS app (Finite tells you how to get
    it), type `https://chat.example.net` as its server, and sign in.
 9. The operator key works. In the box, install the CLI with the same
@@ -751,9 +1024,10 @@ Backups use [restic](https://restic.net), a widely used open-source
 backup tool. It encrypts everything in the box before it leaves, sends
 only what changed since the last backup, and checks what it stored.
 
-Fragment's databases are consistent only while it is stopped. So each
-night a timer stops Fragment, takes one snapshot of the box, and starts
-Fragment again: a few minutes down. Then, with Fragment running, old
+Fragment's databases are consistent only while it is stopped, and
+macrofiche tidies its repositories while it is idle. So each night a
+timer stops Fragment and macrofiche, takes one snapshot of the box, and
+starts them again: a few minutes down. Then, with Fragment running, old
 snapshots are dropped, the first copy is checked, and the new snapshot
 is copied off site. [operate.md](operate.md#backups) says
 what a backup holds.
@@ -825,7 +1099,9 @@ Everything in this step runs in the box, as root: `sudo -i`.
    FRAGMENT_BOX_CHECKOUT=/home/fragment.guest/src/fragment
    FRAGMENT_BOX_SANDCASTLE=<the folder Step 4 built sandcastle in>
    FRAGMENT_BOX_CELLD=/home/fragment.guest/fragment-box/bin/celld
+   FRAGMENT_BOX_MACROFICHE=/home/fragment.guest/fragment-box/bin/macrofiche
    FRAGMENT_BOX_PORT=8790
+   FRAGMENT_BOX_STORE_PORT=8792
    ```
 
    Some services also need `AWS_DEFAULT_REGION` (Cloudflare R2's is
@@ -839,6 +1115,8 @@ Everything in this step runs in the box, as root: `sudo -i`.
    # Fragment's data, and its secrets: the host secret seals every person's Vault
    /home/fragment.guest/src/fragment/cell/.celld/dev
    /home/fragment.guest/src/fragment/target/devstack
+   # every app's source and history: macrofiche's state (Step 6)
+   /home/fragment.guest/fragment-box/macrofiche/state
    # the box's settings, secrets and certificate
    /home/fragment.guest/fragment-box
    /etc/nginx/fragment
@@ -852,6 +1130,11 @@ Everything in this step runs in the box, as root: `sudo -i`.
    /etc/systemd/system/*.service
    /etc/systemd/system/*.timer
    /usr/local/sbin/fragment-box-backup
+   # the certificate's settings, DNS token, lego's account, and its script
+   /etc/fragment-box/cert.env
+   /etc/fragment-box/dns-token
+   /var/lib/fragment-box/lego
+   /usr/local/sbin/fragment-box-cert
    ```
 
    Leave out a line for anything your box doesn't have, such as tsidp
@@ -860,8 +1143,9 @@ Everything in this step runs in the box, as root: `sudo -i`.
    Then `/etc/fragment-box/backup/exclude`, what it leaves out:
 
    ```
-   # built again at Step 5, from the commit the backup names
+   # built again at Steps 5 and 6, from the commits the backup names
    /home/fragment.guest/fragment-box/bin
+   /home/fragment.guest/fragment-box/macrofiche/git-2.55.0
    # logs, by name: OpenBao's data folder holds .log files that are data
    /home/fragment.guest/src/fragment/target/devstack/node-*.log
    /home/fragment.guest/src/fragment/target/devstack/openbao-*/openbao.log
@@ -869,10 +1153,10 @@ Everything in this step runs in the box, as root: `sudo -i`.
    ```
 
 6. **Write `/usr/local/sbin/fragment-box-backup`** (mode 0755). It
-   refuses to back up while Fragment runs, or when a path in `paths`
-   matches nothing (restic alone would skip it and still succeed). It
-   records which commits of Fragment, sandcastle and celld wrote the
-   data, beside it. A snapshot restic saved without reading every file is tagged
+   refuses to back up while Fragment or macrofiche runs, or when a path
+   in `paths` matches nothing (restic alone would skip it and still
+   succeed). It records which commits of Fragment, sandcastle, macrofiche
+   and celld wrote the data, beside it. A snapshot restic saved without reading every file is tagged
    `fragment-box-unfinished`: it is never kept, copied or restored, and
    the next tidy drops it.
 
@@ -891,12 +1175,15 @@ Everything in this step runs in the box, as root: `sudo -i`.
 
    case "${1:-}" in
    backup)
-       # Fragment's databases are whole only while it is stopped
-       listening=$(ss -Hltn "sport = :$FRAGMENT_BOX_PORT")
-       if [ -n "$listening" ]; then
-           echo "Fragment is running (port $FRAGMENT_BOX_PORT is open): stop it first" >&2
-           exit 1
-       fi
+       # Fragment's databases are whole only while it is stopped, and
+       # macrofiche's repositories while it is
+       for port in "$FRAGMENT_BOX_PORT" "$FRAGMENT_BOX_STORE_PORT"; do
+           listening=$(ss -Hltn "sport = :$port")
+           if [ -n "$listening" ]; then
+               echo "Fragment or macrofiche is running (port $port is open): stop both first" >&2
+               exit 1
+           fi
+       done
        # every path named must be here: restic skips a missing one, and succeeds
        while read -r path || [ -n "$path" ]; do
            case "$path" in '' | '#'*) continue ;; esac
@@ -909,9 +1196,10 @@ Everything in this step runs in the box, as root: `sudo -i`.
        commit() { git -c safe.directory="$1" -C "$1" rev-parse HEAD; }
        fragment=$(commit "$FRAGMENT_BOX_CHECKOUT")
        sandcastle=$(commit "$FRAGMENT_BOX_SANDCASTLE")
+       macrofiche=$(readlink -f "$FRAGMENT_BOX_MACROFICHE")
        celld=$(readlink -f "$FRAGMENT_BOX_CELLD")
        celld_version=$("$celld" --version)
-       printf 'fragment %s\nsandcastle %s\ncelld %s %s\n' "$fragment" "$sandcastle" "$celld" "$celld_version" > "$conf/versions"
+       printf 'fragment %s\nsandcastle %s\nmacrofiche %s\ncelld %s %s\n' "$fragment" "$sandcastle" "$macrofiche" "$celld" "$celld_version" > "$conf/versions"
        # a snapshot counts only once restic read every file: one it saved
        # with files it couldn't read (exit 3) keeps the "unfinished" tag
        restic backup --host fragment-box --tag fragment-box-unfinished \
@@ -938,17 +1226,18 @@ Everything in this step runs in the box, as root: `sudo -i`.
    ```
 
 7. **Write the three units.** `/etc/systemd/system/fragment-box-backup.service`
-   stops Fragment while it runs, and starts it again when it ends,
-   whether the backup worked or not. A backup that takes more than two
-   hours is stopped, so Fragment is never down longer than that:
+   stops Fragment and macrofiche while it runs, and starts them again
+   when it ends, whether the backup worked or not. A backup that takes
+   more than two hours is stopped, so Fragment is never down longer than
+   that:
 
    ```ini
    [Unit]
-   Description=Back up the Fragment box (Fragment stopped meanwhile)
-   Conflicts=fragment-box.service
-   After=fragment-box.service
-   OnSuccess=fragment-box.service fragment-box-backup-tidy.service
-   OnFailure=fragment-box.service
+   Description=Back up the Fragment box (Fragment and macrofiche stopped meanwhile)
+   Conflicts=fragment-box.service macrofiche.service
+   After=fragment-box.service macrofiche.service
+   OnSuccess=macrofiche.service fragment-box.service fragment-box-backup-tidy.service
+   OnFailure=macrofiche.service fragment-box.service
 
    [Service]
    Type=oneshot
@@ -1007,9 +1296,9 @@ Everything in this step runs in the box, as root: `sudo -i`.
    two hours, take the first one by hand, with no time limit:
 
    ```sh
-   systemctl stop fragment-box
+   systemctl stop fragment-box macrofiche
    fragment-box-backup backup     # with the env loaded, as above
-   systemctl start fragment-box
+   systemctl start macrofiche fragment-box
    fragment-box-backup tidy       # checks it, and copies it off site
    ```
 

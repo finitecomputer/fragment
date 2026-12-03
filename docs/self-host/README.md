@@ -72,6 +72,7 @@ macOS                                        macOS
    │  ├─ celld: Fragment's runtime and all its data
    │  ├─ the identity door            :8804, VM only
    │  └─ OpenBao (secrets)            :8802, VM only
+   ├─ macrofiche: every app's source, :8792, VM only
    ├─ the sandcastle engine: one microVM per agent's computer
    └─ tsidp: sign-in, as its own tailnet device "idp"
 ```
@@ -84,6 +85,8 @@ Words these guides use:
   service, `fragment-box`.
 - **celld:** the runtime that runs Fragment in the box and stores its
   data.
+- **macrofiche:** the code store. It keeps every app's source and
+  history as git, in the box, as a service of its own.
 - **A computer:** an agent's own Linux machine, a microVM started by the
   sandcastle engine.
 - **The door:** the identity door. It signs people in through tsidp,
