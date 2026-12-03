@@ -61,6 +61,11 @@ pub const AWAKE_ROW_MAX_MS: i64 = 60 * 60_000;
 /// The pause before a failed start is tried again, doubled for each
 /// failure before it.
 pub const RETRY_PAUSE_MS: i64 = 5_000;
+/// A takeover that failed (the cell's `take_over`: a new isolate's first
+/// look at a container) is tried again by an alarm within this: each try is
+/// one destroy, or one adopt, of a container, never a tight loop past a
+/// deadline already gone.
+pub const TAKE_OVER_RETRY_MS: i64 = 60_000;
 /// After the guest's last keepalive closes, a save is asked for this much
 /// later, unless one opens first: turns back to back save once.
 pub const SAVE_SETTLE_MS: i64 = 30_000;
