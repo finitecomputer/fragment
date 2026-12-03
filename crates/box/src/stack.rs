@@ -182,8 +182,11 @@ pub const RELEASE_LINK: &str = "cell";
 /// The computer image as the node's config names it: the config's pinned
 /// reference, or else the release's, which the engine pulls once by its
 /// digest and keeps. Never a Dockerfile: a box builds nothing.
-pub fn computer_image(release: &Release, config: &Config) -> serde_json::Value {
-    json!({ "image": config.computer_image.as_deref().unwrap_or(&release.manifest.computer_image) })
+pub fn computer_image(release: &Release, config: &Config) -> Result<serde_json::Value> {
+    let image = config.computer_image.as_deref().or(release.manifest.computer_image.as_deref()).with_context(|| {
+        format!("release {} names no agents' image (it was packed before releases named one): name one in the config's computer_image", release.manifest.version)
+    })?;
+    Ok(json!({ "image": image }))
 }
 
 /// What the box binds and runs, every file it reads read: the deployment
@@ -246,7 +249,7 @@ pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
         cli_begins_per_ip_minute: None,
         test_secret: None,
         computer_image: Some(COMPUTER_IMAGE.into()),
-        images: vec![(COMPUTER_IMAGE.into(), computer_image(release, config))],
+        images: vec![(COMPUTER_IMAGE.into(), computer_image(release, config)?)],
         computer_snapshots: false,
         computers: true,
         doors: false,
@@ -333,7 +336,7 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     println!("  release:   {} ({}, schema {}, {})", release.dir.display(), release.manifest.commit, release.manifest.schema, release.manifest.celld);
     println!("  sign-in:   the identity door at {} (127.0.0.1:{}), signing people in at {}", config.door_url, config.ports.door, config.provider.issuer);
     println!("  fragments: <name>.{}", config.fragments);
-    println!("  computers: on the engine at {}, image {}", config.engine.display(), computer_image(release, config)["image"].as_str().unwrap_or_default());
+    println!("  computers: on the engine at {}, image {}", config.engine.display(), computer_image(release, config)?["image"].as_str().unwrap_or_default());
     println!("  secrets:   OpenBao at 127.0.0.1:{} (ready in {bao_took:.1?})", config.ports.openbao);
     println!("  code:      {} (org {})", config.codestore.url, config.codestore.org);
     println!("  state:     {}", state.root.display());
@@ -358,6 +361,7 @@ pub fn check(config: &Config, release: &Release) -> Result<Vec<String>> {
         outside_releases(&state.root, release)?;
     }
     celld_tools(config, release)?;
+    let image = computer_image(release, config)?;
     store_answers(&config.codestore.url)?;
     let vouched = fragment_identity_door::Vouched::new(&config.vouched_domains).map_err(|e| anyhow::anyhow!("door.vouched_domains: {e}"))?;
     config.provider.read(&vouched).map_err(|e| anyhow::anyhow!("door.provider: {e}"))?;
@@ -369,6 +373,7 @@ pub fn check(config: &Config, release: &Release) -> Result<Vec<String>> {
         format!("release {} ({}, schema {}, {})", release.manifest.version, release.manifest.commit, release.manifest.schema, release.manifest.celld),
         format!("platform {}, fragments <name>.{}, door {}", config.platform_url, config.fragments, config.door_url),
         format!("state {}", state.root.display()),
+        format!("computers on {}", image["image"].as_str().unwrap_or_default()),
     ];
     said.extend(config.workers_ai_slots.iter().map(|s| format!("models.{s} is left on Workers AI, which no box has: each call to it fails")));
     if !state.root.exists() {
@@ -396,7 +401,7 @@ mod tests {
         fs::copy(repo.join(devstack::ADMIN_CONFIG), cell.join(devstack::ADMIN_CONFIG)).unwrap();
         fs::write(cell.join("entry.mjs"), "").unwrap();
         fs::write(cell.join("build/admin/index.js"), "").unwrap();
-        let manifest = Manifest { version: "r1".into(), commit: "c".repeat(40), arch: "x86_64".into(), schema: "s".into(), celld: "celld".into(), computer_image: format!("ghcr.io/finitecomputer/fragment-hermes@sha256:{}", "b".repeat(64)), files: Default::default() };
+        let manifest = Manifest { version: "r1".into(), commit: "c".repeat(40), arch: "x86_64".into(), schema: "s".into(), celld: "celld".into(), computer_image: Some(format!("ghcr.io/finitecomputer/fragment-hermes@sha256:{}", "b".repeat(64))), files: Default::default() };
         fs::write(dir.join(MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
         Release::at(&dir).unwrap()
     }
@@ -459,7 +464,7 @@ mod tests {
         assert_eq!(local["containers"].as_array().unwrap().len(), 1, "the computers' class alone (no SimpleX doors)");
         let images = local["containers"][0]["images"].as_object().unwrap();
         assert_eq!(images.keys().collect::<Vec<_>>(), ["hermes"]);
-        assert_eq!(images["hermes"], json!({ "image": release.manifest.computer_image }), "the release's pinned image, never a build");
+        assert_eq!(images["hermes"], json!({ "image": release.manifest.computer_image.clone().unwrap() }), "the release's pinned image, never a build");
         assert!(local.get("build").is_none());
         // its secrets, made once, kept
         let secrets: Vec<String> = ["host-secret", "operator-key", "door-secret", "door-client-secret"].iter().map(|n| fs::read_to_string(state.secrets().join(n)).unwrap()).collect();

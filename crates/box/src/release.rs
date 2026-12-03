@@ -40,9 +40,11 @@ pub fn valid_version(version: &str) -> bool {
     fragment_core::release::valid(version) && version.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
 }
 
-/// What a release is, written by `cargo xtask box pack`.
+/// What a release is, written by `cargo xtask box pack`. Read by every
+/// release's `fragment-box`, older and newer (`activate` reads the current
+/// release's, `rollback` the previous one's), so a field is added with a
+/// default and none is refused for being unknown.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Manifest {
     /// Its id: the cell's `FRAGMENT_DEPLOY_ID` (`fragment_core::release::valid`),
     /// and its directory's name under `releases/`.
@@ -59,8 +61,11 @@ pub struct Manifest {
     pub celld: String,
     /// The image the agents' computers run: a registry reference pinned by
     /// its digest (`<name>@sha256:<64 hex>`), a multi-architecture index
-    /// the engine takes its own architecture from.
-    pub computer_image: String,
+    /// the engine takes its own architecture from. `None` in a release
+    /// packed before releases named one: it can be activated over, or
+    /// rolled back to, but runs only with a config's `computer_image`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub computer_image: Option<String>,
     /// Every file it holds, by its path under the release, and its SHA-256.
     pub files: BTreeMap<String, String>,
 }
@@ -82,7 +87,9 @@ impl Release {
         let manifest: Manifest = serde_json::from_slice(&fs::read(&path)?).with_context(|| format!("read {}", path.display()))?;
         anyhow::ensure!(valid_version(&manifest.version), "{}: its version {:?} is no release id", path.display(), manifest.version);
         anyhow::ensure!(manifest.files.len() <= FILES_MAX, "{}: past {FILES_MAX} files", path.display());
-        anyhow::ensure!(crate::config::pinned_reference(&manifest.computer_image), "{}: its computer_image {:?} is no reference pinned by its digest", path.display(), manifest.computer_image);
+        if let Some(image) = &manifest.computer_image {
+            anyhow::ensure!(crate::config::pinned_reference(image), "{}: its computer_image {image:?} is no reference pinned by its digest", path.display());
+        }
         Ok(Release { dir, manifest })
     }
 
@@ -242,7 +249,7 @@ mod tests {
         fs::write(dir.join("bin/celld"), format!("celld of {version}")).unwrap();
         let mut files = BTreeMap::new();
         walk(&dir, &dir, &mut files).unwrap();
-        let manifest = Manifest { version: version.into(), commit: "c".repeat(40), arch: "x86_64".into(), schema: schema.into(), celld: "celld 0.6.3".into(), computer_image: format!("ghcr.io/finitecomputer/fragment-hermes@sha256:{}", "a".repeat(64)), files };
+        let manifest = Manifest { version: version.into(), commit: "c".repeat(40), arch: "x86_64".into(), schema: schema.into(), celld: "celld 0.6.3".into(), computer_image: Some(format!("ghcr.io/finitecomputer/fragment-hermes@sha256:{}", "a".repeat(64))), files };
         fs::write(dir.join(MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
         Release::at(&dir).unwrap()
     }
@@ -271,6 +278,19 @@ mod tests {
         assert_eq!(prefix.rollback().unwrap(), "a1 is current again; b2 is previous");
         assert_eq!(fs::read_link(root.join("current")).unwrap(), Path::new("releases/a1"), "relative: the prefix moves whole");
         assert_eq!(prefix.rollback().unwrap(), "b2 is current again; a1 is previous");
+        // releases of other formats: one packed before releases named their
+        // image, and one with a field this binary does not know
+        let old = release(&root, "c3", "s1");
+        let mut text: serde_json::Value = serde_json::from_slice(&fs::read(old.dir.join(MANIFEST)).unwrap()).unwrap();
+        text.as_object_mut().unwrap().remove("computer_image");
+        fs::write(old.dir.join(MANIFEST), text.to_string()).unwrap();
+        assert!(prefix.activate(&Release::at(&old.dir).unwrap()).unwrap().contains("c3 is current"));
+        let new = release(&root, "d4", "s1");
+        let mut text: serde_json::Value = serde_json::from_slice(&fs::read(new.dir.join(MANIFEST)).unwrap()).unwrap();
+        text["a_later_field"] = serde_json::json!(1);
+        fs::write(new.dir.join(MANIFEST), text.to_string()).unwrap();
+        assert!(prefix.activate(&Release::at(&new.dir).unwrap()).unwrap().contains("d4 is current; c3 is previous"));
+        assert_eq!(prefix.rollback().unwrap(), "c3 is current again; d4 is previous");
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -315,7 +335,7 @@ mod tests {
         // a release whose agents' image is not pinned by its digest: a box
         // would have to build or trust a moving tag
         let mut m = a.manifest.clone();
-        m.computer_image = "ghcr.io/finitecomputer/fragment-hermes:latest".into();
+        m.computer_image = Some("ghcr.io/finitecomputer/fragment-hermes:latest".into());
         fs::write(a.dir.join(MANIFEST), serde_json::to_vec(&m).unwrap()).unwrap();
         assert!(Release::at(&a.dir).unwrap_err().to_string().contains("pinned by its digest"));
         fs::write(a.dir.join(MANIFEST), serde_json::to_vec(&a.manifest).unwrap()).unwrap();
