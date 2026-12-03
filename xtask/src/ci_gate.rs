@@ -9,6 +9,9 @@
 //!   change is the newer run's to test (Codex review of #1118).
 //! - ci.yml's `master-red` names what failed, and says the preview keeps
 //!   its last deploy only when the deploy never started.
+//! - ci.yml's `proven` names, for production, master's run of this very
+//!   commit that kept its build, whose cell the deploy ships: never
+//!   another commit's, nor one whose artifact is gone.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -217,4 +220,97 @@ fn an_unread_job_list_still_says_what_the_preview_runs() {
     assert!(!out.status.success());
     let summary = s.read("summary");
     assert!(summary.contains("### Preview not deployed") && summary.contains("this run's jobs could not be read"), "{summary}");
+}
+
+fn proven_step() -> String {
+    step_script("ci.yml", "proven", "find the run that proved this tree")
+}
+
+/// A run of this workflow, as the API gives one.
+fn run_of(id: u64, head: &str) -> Value {
+    json!({
+        "id": id, "html_url": format!("https://example.com/runs/{id}"), "run_attempt": 1, "workflow_id": 7,
+        "status": "completed", "conclusion": "success", "event": "push",
+        "head_branch": "master", "head_sha": head, "head_repository": { "full_name": "owner/repo" },
+    })
+}
+
+/// A scratch whose API knows this run (41, of `GITHUB_SHA`, all c's, whose
+/// tree is all e's) and, as `tested`, the runs that recorded that tree.
+fn proven_scratch(name: &str, tested: &[u64]) -> Scratch {
+    let s = Scratch::new(name);
+    s.answer("repos/owner/repo/actions/runs/41", json!({ "workflow_id": 7 }));
+    s.answer(&format!("repos/owner/repo/git/commits/{}", "c".repeat(40)), json!({ "tree": { "sha": "e".repeat(40) } }));
+    s.answer("repos/owner/repo/actions/artifacts", json!({ "artifacts": tested.iter().map(|id| json!({ "workflow_run": { "id": id } })).collect::<Vec<_>>() }));
+    s
+}
+
+/// What the step said it found: (`proven`, `build-run`).
+fn proven_outputs(s: &Scratch, out: &Output) -> (String, String) {
+    assert!(out.status.success(), "{}", said(out));
+    let output = s.read("output");
+    let get = |key: &str| output.lines().find_map(|l| l.strip_prefix(&format!("{key}="))).unwrap_or_else(|| panic!("no {key}: {output}")).to_string();
+    (get("proven"), get("build-run"))
+}
+
+/// Valid: production's push of a commit master's run tested and kept the
+/// build of: the deploy ships that run's (`build-run`), asked for by name,
+/// and e2e-build need not run.
+#[test]
+fn production_ships_the_build_master_kept_of_its_commit() {
+    let s = proven_scratch("kept", &[]);
+    s.answer("repos/owner/repo/actions/workflows/7/runs", json!({ "workflow_runs": [{ "id": 40 }] }));
+    s.answer("repos/owner/repo/actions/runs/40", run_of(40, &"c".repeat(40)));
+    s.answer("repos/owner/repo/actions/runs/40/artifacts", json!({ "total_count": 1, "artifacts": [{ "name": "e2e-build", "expired": false }] }));
+    let out = s.run(&proven_step(), &[("GITHUB_REF", "refs/heads/production")]);
+    assert_eq!(proven_outputs(&s, &out), ("true".into(), "40".into()), "{}", said(&out));
+    assert!(s.read("asked").contains("actions/runs/40/artifacts -f name=e2e-build"), "{}", s.read("asked"));
+}
+
+/// Invalid to ship: on production, a proof whose build is gone (expired,
+/// or the API failing to say), or that is another commit's of the same
+/// tree, names no build-run: e2e-build builds this commit's. Master's
+/// push always builds its own, and asks for no run's artifact; with no
+/// proof, nothing is proven and nothing named.
+#[test]
+fn no_other_commits_build_ships_and_master_builds_its_own() {
+    let this = "c".repeat(40);
+    let other = "d".repeat(40);
+    for (name, kept) in [("expired", Some(json!({ "artifacts": [{ "name": "e2e-build", "expired": true }] }))), ("none-kept", Some(json!({ "artifacts": [] }))), ("api-down", None)] {
+        let s = proven_scratch(name, &[]);
+        s.answer("repos/owner/repo/actions/workflows/7/runs", json!({ "workflow_runs": [{ "id": 40 }] }));
+        s.answer("repos/owner/repo/actions/runs/40", run_of(40, &this));
+        if let Some(kept) = kept {
+            s.answer("repos/owner/repo/actions/runs/40/artifacts", kept);
+        }
+        let out = s.run(&proven_step(), &[("GITHUB_REF", "refs/heads/production")]);
+        assert_eq!(proven_outputs(&s, &out), ("true".into(), String::new()), "{name}: {}", said(&out));
+        assert!(said(&out).contains("e2e-build builds it for the deploy"), "{name}: {}", said(&out));
+    }
+
+    // another commit of the same tree proved it: proven, but its build is not this commit's
+    let s = proven_scratch("other-commit", &[40]);
+    s.answer("repos/owner/repo/actions/workflows/7/runs", json!({ "workflow_runs": [] }));
+    s.answer("repos/owner/repo/actions/runs/40", run_of(40, &other));
+    s.answer(&format!("repos/owner/repo/git/commits/{other}"), json!({ "tree": { "sha": "e".repeat(40) } }));
+    s.answer("repos/owner/repo/actions/runs/40/artifacts", json!({ "artifacts": [{ "name": "e2e-build", "expired": false }] }));
+    let out = s.run(&proven_step(), &[("GITHUB_REF", "refs/heads/production")]);
+    assert_eq!(proven_outputs(&s, &out), ("true".into(), String::new()), "{}", said(&out));
+    assert!(!s.read("asked").contains("/artifacts -f name=e2e-build"), "{}", s.read("asked"));
+
+    for head in [&this, &other] {
+        let s = proven_scratch("master", &[40]);
+        s.answer("repos/owner/repo/actions/runs/40", run_of(40, head));
+        s.answer(&format!("repos/owner/repo/git/commits/{other}"), json!({ "tree": { "sha": "e".repeat(40) } }));
+        s.answer("repos/owner/repo/actions/runs/40/artifacts", json!({ "artifacts": [{ "name": "e2e-build", "expired": false }] }));
+        let out = s.run(&proven_step(), &[("GITHUB_REF", "refs/heads/master")]);
+        assert_eq!(proven_outputs(&s, &out), ("true".into(), String::new()), "{}", said(&out));
+        assert!(!s.read("asked").contains("/artifacts -f name=e2e-build"), "{}", s.read("asked"));
+    }
+
+    let s = proven_scratch("unproven", &[]);
+    s.answer("repos/owner/repo/actions/workflows/7/runs", json!({ "workflow_runs": [] }));
+    let out = s.run(&proven_step(), &[("GITHUB_REF", "refs/heads/production")]);
+    assert_eq!(proven_outputs(&s, &out), ("false".into(), String::new()), "{}", said(&out));
+    assert!(said(&out).contains("testing it first"), "{}", said(&out));
 }

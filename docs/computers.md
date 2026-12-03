@@ -318,6 +318,12 @@ with its actions' routes (Restart, OK `…/notices/seen`, Later
 `…/notices/later`, Get help), and the shell
 draws them over every chat and Settings with no code of its own for any.
 
+What it keeps in the bucket is no notice, however much: its owner's
+Storage says it all the time (`kept`: its saves and its disk together, as
+its last daily count found, and a month of them at the deployment's
+price; docs/ledger.md, "A computer's storage"). Paul, 2026-12-02: "too
+minimal to bother the user about".
+
 - **One way back: Restart** (`POST /api/computers/{id}/restart`): the
   sleep and fresh start above. It names the start its owner saw, so
   pressed twice it restarts once, and the ledger is asked first, as for a
@@ -452,11 +458,13 @@ catalog and Vault host on HTTPS alone. An intercept is never taken back
 while its container runs, so a Vault host moved, or a catalog host a
 deploy adds (a takeover's), is registered beside the old one until it
 stops. So a deployment's catalog is held to the room the platform's
-hosts, a person's Vault (8 hosts, kept for it; FIN-812 holds a Vault to
-them) and 8 more such gains leave, 43
-hosts: its config's check refuses one past it, naming how many it catches
-(`fragment_core::computer::egress`). Past the gains, a new host goes
-uncaught until the next start (FIN-612).
+hosts, a person's Vault (8 hosts, which each secret's put holds it to:
+docs/secrets.md) and 8 more such gains leave, 43 hosts: its config's
+check refuses one past it, naming how many it catches
+(`fragment_core::computer::egress`). So a start has room, unless its
+Vault was over 8 hosts from before the cap. Past the gains, a new host
+goes uncaught until the next start (FIN-612), and a takeover that can't
+register one fails until its container stops.
 
 Catalog and Vault hosts were caught on plain HTTP too until 2026-12-01,
 so that a call to `http://` was swapped and sent on over HTTPS, and
@@ -561,11 +569,11 @@ the DO removes them from one started from a snapshot.
 A computer made while its image is one its deployment puts on disks
 (`computers.disks`, `FRAGMENT_COMPUTER_DISKS`; preview's setting,
 production's off) is on a disk for good: its `/data` is ext4 on a lazy
-block device, FPAC (github.com/finitecomputer/fpac, at the v0.1.1 our
+block device, FPAC (github.com/finitecomputer/fpac, at the v0.1.3 our
 images pin by its SHA-256), whose bytes are objects in the platform's
-bucket under `disks/<its id's hex>/`. Only new computers: one with saves
-never goes on a disk. Its pin refuses an image the deployment does not
-put on disks.
+bucket under `disks/<its id's hex>/`. A computer with saves moves onto
+one at a sleep (below, "A move onto a disk"). Its pin refuses an image
+the deployment does not put on disks.
 
 - **What it keeps.** Its Computer DO keeps the disk's head (Computer
   step 10, `disk`): the newest checkpoint its daemon posted, whether that
@@ -642,7 +650,10 @@ put on disks.
   stop has ended. A disk's stop is never its owner's time: its awake
   time is metered to its stop's beginning (docs/ledger.md). A crash loses at most what its daemon had not shipped, about a
   second of synced writes: the next mount replays the life's segments
-  past its last checkpoint.
+  past its last checkpoint, up to the last flush that shipped whole. The
+  packs a wake fetches only fill its cache where the disk's map agrees
+  (FPAC v0.1.3; v0.1.2 could hand a crash's next wake a file block as it
+  stood before the crash, FIN-933, and a page it then wrote keeps that).
 - **No saves of its own.** A disk is saved only for its owner's export:
   the export asks its computer for a save taken after it began, which is
   taken awake under the hold as any awake save (waking it, so an export
@@ -671,6 +682,96 @@ put on disks.
   flight; two minutes is past what it takes in practice). Each of the
   wipe's calls waits that out within its own time, so an operator's
   `fragment operator wipe --yes` goes on through it.
+
+### A move onto a disk
+
+A computer with saves whose image its deployment puts on disks (preview's
+setting; production's is empty, so no computer there moves) moves onto a
+disk at a sleep (FIN-851). Before the switch its saves are its only
+authority; after it, its disk is, as a computer made on one.
+
+- **When.** At the stop of a sleep whose save worked (an idle sleep, its
+  owner's, a Restart's, an image update's), while its container still
+  runs, before any snapshot. Not with an image that has no
+  `/usr/local/bin/computer-move`, nor once three tries failed; neither
+  spends a try. Each wait says why on its line (`"move": "not now"`).
+- **Its stop stays open while it moves,** as a disk's final flush keeps
+  it (FIN-783). Each step runs as a job of its own in the guest (`setsid`,
+  its output and pid under `/run/fpac-move`); the stop's pass reads its
+  status every `moving::POLL_MS` (2 s) within its drive's time, then
+  leaves it to the stop's next look (`STOP_LOOK_MS`) or an overdue stop,
+  in whatever isolate runs it: the step is meta (`move_step`). Its
+  container is armed to idle past the move's bound
+  (`moving::MOVE_MAX_MS`, 60 minutes from its beginning, which fails it);
+  each job is told to end 30 s before that.
+- **A wake gives way.** A wake asked as it moves (anything but its
+  owner's Restart, whose start waits for it) kills the step's job (`kill
+  -KILL -<pid>`, its whole group, seen gone; dash takes no `--` there) and
+  ends that sleep's move, no try spent, unless its check is done (its
+  switch is at once); its start follows. A wake between passes asks for
+  its stop's look at once. A kill not seen to end its job leaves the stop
+  no snapshot.
+- **Room.** Each step's daemon gets a cache sized to what the container's
+  disk has free once FPAC's unshipped budget (4 GiB), its headroom (2
+  GiB) and 512 MiB more are left: at most 2 GiB, at least 256 MiB
+  (`--cache-max`, so FPAC's own floor of three budgets free, 14 GiB, is
+  not asked); the copy leaves its 512 MiB for what it writes beside its
+  disk, which its check, after it, may use. With less, either step waits
+  for a later sleep, no try spent.
+  On a container of about 17.4 GB free under Hermes' image, a `/data` up
+  to about 10 GB moves.
+- **The copy** (`computer-move copy`, `fragment_bridge::moving`): its
+  route armed for a new disk under its own prefix (that life's epoch, no
+  head), a second FPAC daemon mounts it beside `/data` with its own state
+  and cache, and `/data` is copied onto it: everything but what the hold's
+  answer left out of the save, read as the save reads it (`/data`'s record
+  leaves out every pattern; its work's, only those under `/work/`), each
+  file hashed as it is read, its owner, mode and times kept. An entry gone
+  as the copy reaches it (deleted, or moved to a path it had passed) makes
+  the copy wait for a later sleep, no try spent; a `/data` holding
+  `lost+found`, or another filesystem under it, fails the move rather
+  than leaving a hole.
+  Our Hermes image puts its hold's database copies where a restore's check
+  puts them back, their live files and sidecars never copied, so the disk
+  starts as a restore of that save would; while a database that check
+  reads has no copy this hold (kept live, locked by its owner), the copy
+  waits for a later sleep, no try spent. Its daemon's final flush ships it
+  all and posts a clean head, which the DO keeps apart from any disk row
+  (`move_head`).
+- **The check** (`computer-move check`): its route armed again, handed
+  that head, as the life after it; FPAC's read-only mount (since v0.1.2), its
+  own cache, so every byte comes from storage, reads every file back
+  against the copy's manifest: every entry, its kind, size, mode, owner,
+  times and SHA-256 (a link: its target). Anything else fails the move.
+- **The switch** is one transaction: its disk's row with that head, come
+  up (a disk with someone's files, never started over), its lifecycle a
+  disk's, its saves set aside from then (kept apart from the rotation its
+  exports' saves make on its disk; the newest six), its move's state gone; refused if a pin as it
+  moved named an image that mounts no disk. The stop goes on, no
+  snapshot; its next start mounts the disk.
+- **A failed move** (a step's error, its bound passed, a head not clean,
+  the check's difference, its stop ended another way, its container gone)
+  spends a try and changes nothing of its saves; its stop goes on as
+  a saves computer's. What the try put under its prefix is deleted at the
+  next try, before anything is put again, and by a wipe. Each line says
+  why (`"move": "failed"`), and the third says its tries are spent.
+- **Its saves** stay a week after it moved (`moving::SAVES_KEPT_MS`), then
+  go at a sleep, their records deleted. In that week an operator's start
+  from one of them takes it back off its disk, in one transaction with
+  the choice (one refused changes nothing): its next wake restores that
+  save, it never moves again by itself, and what its disk holds stays in
+  the bucket until its wipe. A start from any other save, on a disk, is
+  refused: no start would restore it.
+- **What it keeps** is meta its releases before ignore, never a row of
+  `disk` before the switch (`moving.rs`): the start whose stop runs a move,
+  its step and when it began, its disk's head, its tries, that a try may
+  have left objects, and when it moved. A release before this one finds
+  a move under way in none of it: its stop goes on as a saves
+  computer's, and the move's leftovers are deleted at the next try.
+- **What an image does.** It carries `/usr/local/bin/computer-move`, with
+  `copy` and `check --ms <bound>`, each printing one JSON line last
+  (`copied`, `checked`, `waits` or `failed`) and exiting 0 only when it
+  did all it says; the steps run as root.
 
 ### Saves and what a wake restores
 
@@ -1070,13 +1171,6 @@ sleep answers within 14 minutes.
     `diskMountMs`, `diskMisses` and `diskRefetches` (each a number, any
     left out), what its mount did, which the start's line takes from its
     first read.
-  - `PUT` and `DELETE /api/computer/turns`, as the agent its header
-    names, from a bridge that tells its turns: answered, and opening
-    nothing. Whose ask a turn is is its place's word (docs/api.md, "A
-    place opens its agents' turns"); a turn told before that release
-    still holds until its bridge ends it (`DELETE` with its turn) or a
-    new life takes them (`DELETE` with none). The route goes once no
-    computer runs an image that calls it (the debt ledger).
 - **A wake subscription**: `{channel, wake: true}` (in place of `url`),
   sent as an agent to `POST /f/<fragment>/api/subscriptions`, wakes the
   computer on each new record from anyone but that computer's own agents.
@@ -1332,7 +1426,10 @@ provider's own hosts.
   The intercept asks the Vault for it per
   request, plans it beside the catalog's rows, and names each value it
   filled in the answer (`{{name}}`); a Nostr key's is a signature the
-  Vault makes. A Vault's calls are not counted in usage.
+  Vault makes. A Vault's calls are not counted in usage. An agent asks
+  its person for one (`fragment vault ask`; docs/secrets.md, "An agent
+  asks"); once saved, its CLI reads the view, which arms the new hosts,
+  and prints the placeholder.
 
 ### An agent's own model
 
@@ -1563,6 +1660,14 @@ own Bot Mode protocol is off in every profile
   placeholders an agent holds.
 - Hermes' own scheduler is off (decision 38): `hermes cron` refuses,
   pointing at `fragment schedule add --routine`.
+- Tunnels and port forwarding are not allowed (FIN-980): what a tunnel
+  exposes runs beside the agent, with its owner's connections and credit
+  behind the computer's swaps. The image ships no tunnel: `cloudflared`
+  and `ngrok` are a stand-in (`images/hermes/no-tunnel`) that exits 1
+  saying so, and to publish with `fragment deploy` instead. An agent
+  learns the rule there, when it runs one as a skill told it to;
+  `apps-finite` says the same. It is a nudge, not a wall: root can still
+  install a real one.
 
 ### Root in our Hermes image
 
@@ -1576,7 +1681,9 @@ Python environment (next) and the person's own Claude Code (below). On a
 disk ("A disk"), what a language's own tool installs is kept too: a login
 shell's npm global prefix, pipx's and uv's tools, and cargo's and Go's
 homes are under `/data/work` (`/etc/profile.d/fragment-disk.sh`), their
-programs first on its PATH. apt's installs are still the image's. The
+programs first on its PATH. apt's installs are still the image's, and the
+image keeps no package lists: apt fetches them itself the first time
+root asks it for a package from Debian's archive. The
 bridge runs as root and keeps SimpleX's state from the agent's user,
 though not from its sudo.
 

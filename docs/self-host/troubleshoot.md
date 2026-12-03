@@ -1,0 +1,387 @@
+# Troubleshooting
+
+Each entry is what you see, why it happens, and what to do. Commands
+marked "in the box" run in the Linux VM (`limactl shell box` on
+Studio A).
+
+## The site doesn't answer
+
+### `https://chat.example.net` times out from every device
+
+**Cause:** something between the tailnet and Fragment is down: the Mac
+is asleep, Tailscale is off, the VM isn't running, or pf's rules aren't
+loaded.
+
+**Fix:** on Studio A, check each in turn:
+
+```sh
+pmset -g | egrep 'sleep|autorestart'
+tailscale status
+limactl list
+sudo pfctl -a com.apple/fragment-box -s nat
+```
+
+In turn: `sleep 0` and `autorestart 1`; this Mac online; `box` as
+`Running`; and the `rdr` line.
+
+If the VM isn't running, read `~/fragment-box/vm.log` and start it
+again ([operate.md](operate.md#start-stop-and-restart)). If pf's rules
+are missing, load them again:
+`sudo launchctl kickstart -k system/chat.finite.fragment-box-pf`.
+
+### The site answers `502 Bad Gateway`
+
+**Cause:** nginx runs, but Fragment doesn't: it is still starting, or it
+stopped.
+
+**Fix:** in the box, `systemctl status fragment-box` and `journalctl -u
+fragment-box -n 100`. After a restart, Fragment takes about a minute to
+answer. Its very first start takes much longer, while it builds the
+agents' system image.
+
+### The site was down for a minute, and the log says `SELF-FENCE`
+
+The log shows "SELF-FENCE: node lease not renewed within TTL".
+
+**Cause:** celld must write a small record to its disk every few seconds.
+When it can't within 10 seconds, it stops itself so that its data stays
+safe. Fragment then exits with an error ("the node (celld dev) exited by
+itself"), and systemd starts it again 10 seconds later: `systemctl show
+fragment-box -p NRestarts` counts these restarts. The disk was too slow or
+full, or the box was short of memory.
+
+**Fix:** in the box, check `df -h /` and `free -m`. Keep Fragment's data
+on the box's own disk, and never copy large files into or out of
+`~/src/fragment/cell/.celld/` while Fragment runs. If it happens more than
+once a week, contact Finite with the log.
+
+### Studio A answers on port 443 from the office network
+
+**Cause:** the VM forwards ports to every address of the Mac:
+`box.yaml` is missing the `ignore` rules, or its port 8791 forward has a
+`hostIP` other than `127.0.0.1`.
+
+**Fix:** put [Step 2](install.md#step-2-the-linux-vm)'s `portForwards`
+in `~/fragment-box/lima-home/box/lima.yaml`, then restart the VM
+([operate.md](operate.md#start-stop-and-restart)).
+
+## After a reboot, the site never comes back
+
+Find the first of these that matches:
+
+- **The Mac is at its FileVault unlock screen** (it answers on its
+  office-network address, but not over the tailnet). Unlock it, and
+  Tailscale and the box start by themselves, with nobody logged in. On
+  macOS 26 and later, from a machine on your office network, such as
+  Studio B, SSH in as `fragment` to the Mac's office-network address,
+  and give `fragment`'s password. In this example, replace `192.0.2.10`
+  with that address:
+
+  ```sh
+  ssh -o PreferredAuthentications=keyboard-interactive,password -o PubkeyAuthentication=no fragment@192.0.2.10
+  ```
+
+  It says `System successfully unlocked`, closes the connection, and the
+  Mac goes on starting. The options make SSH ask for the password: the
+  locked Mac accepts no keys.
+
+  From elsewhere on the tailnet, go through Studio B, if it is up and on
+  the tailnet. Replace `studio-b.tail1234.ts.net` with Studio B's
+  MagicDNS name, and `192.0.2.10` as above:
+
+  ```sh
+  ssh -J fragment@studio-b.tail1234.ts.net -o PreferredAuthentications=keyboard-interactive,password -o PubkeyAuthentication=no fragment@192.0.2.10
+  ```
+
+  Studio B is reached with your usual key; the options apply to the
+  locked Mac only. Screen Sharing can't reach the unlock screen. Someone
+  must unlock it at the Mac on older macOS, when the Mac's network port
+  needs 802.1X sign-in, or when both Macs are locked (after a power cut,
+  say) and nothing else on your office network can reach them. For
+  planned reboots, use `sudo fdesetup authrestart`, which unlocks
+  FileVault once by itself.
+- **The Mac stayed off after a power cut.** Set `sudo pmset -a
+  autorestart 1`.
+- **The Mac isn't on the tailnet** (`tailscale status` fails, or the
+  admin console shows it offline). `sudo launchctl print
+  system/com.tailscale.tailscaled` should show `state = running`. If it
+  says the service isn't found, install it again from Step 1's build:
+  `sudo ~/fragment-box/tailscale/bin/tailscaled install-system-daemon`.
+- **`limactl list` shows `box` as Running, but the tailnet gets no
+  answer, and `lsof -nP -iTCP:8791 -sTCP:LISTEN` on the Mac doesn't show
+  `127.0.0.1:8791`.** First check that nginx listens on port 8791 in the
+  box: `limactl shell box -- ss -ltn 'sport = :8791'` shows a `LISTEN`
+  line. Lima forwards the port only while something listens on it; if
+  nothing does, check nginx's settings
+  ([Step 8](install.md#step-8-the-front-door)). If nginx listens, the
+  VM's front door forwards to another address.
+  On a tailnet address it fails whenever the VM starts before Tailscale
+  has that address. Set the forward's `hostIP` to `127.0.0.1` in
+  `~/fragment-box/lima-home/box/lima.yaml`, use Step 8's pf rules, and
+  restart the VM ([operate.md](operate.md#start-stop-and-restart)).
+- **A macOS prompt asks whether `limactl` may accept incoming
+  connections.** The application firewall is on. Allow `limactl` (System
+  Settings > Network > Firewall > Options), or turn the firewall off.
+
+## Sign-in
+
+### A person's sign-in is refused at the door
+
+**Cause:** the door accepts only email addresses at the domains it
+trusts. Either the person's email domain isn't one of them, or they are
+signed in to Tailscale with a login that isn't an email address, such as
+a GitHub login (`someone@github`).
+
+**Fix:** add the domain to the trusted domains
+([Step 9](install.md#step-9-sign-in-tsidp-and-the-door)) and restart
+Fragment, or have the person sign in to Tailscale with their work email.
+
+### tsidp refuses a person's device
+
+**Cause:** the device is tagged in the Tailscale admin console. tsidp
+signs in people, not tagged devices.
+
+**Fix:** remove the device's tags.
+
+### Registering the door at tsidp is refused
+
+**Cause:** your tailnet policy doesn't let Studio A register clients at
+tsidp: the grant is missing, or `hosts` has the wrong address for
+`studio-a` or `idp`.
+
+**Fix:** check the grants and `hosts` in [prepare.md](prepare.md#tailscale)
+against the admin console's addresses, then register again.
+
+### People get "too many requests" signing in with the CLI
+
+**Cause:** behind the VM's port forward, every device looks to Fragment
+like the same address, so all CLI sign-ins share one limit.
+
+**Fix:** wait a minute, then sign in again, one person at a time.
+
+### An agent's computer can't sign in to an app through tsidp
+
+**Cause:** tsidp signs in the person a device belongs to. An agent's
+computer runs on the box, so it has no person of its own. This is by
+design.
+
+**Fix:** none needed. Agents open apps through share links.
+
+### An invite by email is refused
+
+**Cause:** a self-hosted Fragment sends no email.
+
+**Fix:** none needed. New people join by signing in over the tailnet.
+
+## Names and certificates
+
+### A device says a name doesn't exist, though its record is there
+
+**Cause:** the device looked the name up before its record existed, and
+remembers the answer "missing" for up to an hour.
+
+**Fix:** wait an hour, or clear the device's DNS cache (on a Mac: `sudo
+dscacheutil -flushcache; sudo killall -HUP mDNSResponder`).
+
+### The browser says the certificate has expired
+
+**Cause:** the renewal timer didn't run, or its renewal failed.
+
+**Fix:** in the box, `systemctl list-timers fragment-box-cert.timer` shows
+whether the timer is on (`sudo systemctl enable --now
+fragment-box-cert.timer` if not), and `journalctl -u fragment-box-cert -n
+50` shows why its last run failed. Fix that, then run it now: `sudo
+systemctl start fragment-box-cert`. See
+[operate.md](operate.md#the-certificate).
+
+## Agents and computers
+
+### Agents' computers never start, and the box has no `/dev/kvm`
+
+**Cause:** the Mac is an M1 or M2, or runs macOS older than 15. Agents'
+computers need nested virtualization, which Apple offers from M3 and
+macOS 15 on.
+
+**Fix:** run Fragment on an M3 or later Mac with macOS 15 or later.
+
+### An agent can't open the platform or its own apps from its computer
+
+The agent reports an error such as "unexpected eof".
+
+**Cause:** see what the engine's latest start said, in the box:
+
+```sh
+journalctl -u sandcastle-engine -o cat \
+  --since "$(systemctl show -p ActiveEnterTimestamp --value sandcastle-engine)" \
+  | grep -E 'serving on|front door'
+```
+
+- `front door: …` without your four names, or with another port:
+  `front_door` in `/etc/sandcastle/engine.json` is wrong. Or nginx
+  doesn't listen on its port (`127.0.0.1:8443`,
+  [Step 8](install.md#step-8-the-front-door)).
+- `no front door`: `engine.json` has no `front_door`.
+- `serving on` alone, with neither: the engine was built before it had
+  the setting, and ignores it.
+
+**Fix:** set `front_door` in `/etc/sandcastle/engine.json`
+([Step 4](install.md#step-4-the-sandcastle-engine)), or fix nginx. If
+the engine ignores the setting, build it again at the commit Finite
+gives you first. Then, in the box, stop Fragment, restart the engine,
+and start Fragment again:
+
+```sh
+sudo systemctl stop fragment-box
+sudo systemctl restart sandcastle-engine
+sudo systemctl start fragment-box
+```
+
+### A person's `fragment sync` or `deploy --dir` can't connect
+
+The CLI reports `code.storage unreachable: error sending request for
+url (http://127.0.0.1:8792/…)`, or names `code.example.net`.
+
+**Cause:** the platform tells the CLI where the code store is, and it
+says what `CODESTORAGE_API_URL` in `run.sh` says. That must be
+`https://code.example.net`, reachable from the tailnet
+([Step 11](install.md#step-11-the-stack-as-a-service)): a loopback
+address is the laptop's own.
+
+**Fix:** check, from the laptop, that `curl -s -o /dev/null -w
+'%{http_code}\n' https://code.example.net/api/repos` prints `401`. If
+it doesn't, check the name's DNS record, the certificate's names
+([Step 7](install.md#step-7-names-dns-and-the-certificate)) and its
+nginx server ([Step 8](install.md#step-8-the-front-door)). Then set
+`CODESTORAGE_API_URL` and restart Fragment.
+
+### Every awake agent stopped at once
+
+**Cause:** the engine restarted, for an upgrade or after a crash.
+Restarting the engine stops every awake computer.
+
+**Fix:** none needed. Each computer starts again from its last save the
+next time it's used. To change the engine on purpose, stop Fragment
+first ([operate.md](operate.md#upgrades)).
+
+### A computer takes many seconds to start instead of under one
+
+**Cause:** the box's transparent huge pages are set to `madvise`, not
+`always`.
+
+**Fix:** in the box, `cat /sys/kernel/mm/transparent_hugepage/enabled`
+should show `[always]`. If it doesn't, set it, and keep it across
+reboots:
+
+```sh
+echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
+echo 'w /sys/kernel/mm/transparent_hugepage/enabled - - - - always' | sudo tee /etc/tmpfiles.d/thp.conf
+```
+
+### A new agent's computer times out while starting
+
+**Cause:** the computers' budget is full, or the box is out of memory.
+
+**Fix:** in the box, check `free -m`. Idle computers go to sleep by
+themselves and free their memory. If this happens at your busiest times,
+the box needs more memory ([prepare.md](prepare.md#hardware)).
+
+### Agents can't reach a service on your network
+
+**Cause:** by default, agents' apps and jobs reach only public internet
+addresses. Addresses such as 10.x, 192.168.x, tailnet addresses and
+`.internal` names are refused, to keep apps away from your own network.
+
+**Fix:** offer the service at a public address, or ask Finite about
+opening that one service to apps. Every app on the box could then reach
+it.
+
+## Models
+
+### Agents answer with nonsense, or repeat what was said
+
+**Cause:** a model slot is missing from `~/fragment-box/models.jsonc`, or
+uses the provider `workers_ai`. That provider is Cloudflare's, so on your
+box it gives placeholder answers instead of a model's.
+
+**Fix:** name every slot ([prepare.md](prepare.md#models)), then restart
+Fragment.
+
+### Fragment won't start, and the log refuses a model's `base_url`
+
+**Cause:** each `base_url` must be `https://` and a host name, with no
+port. An IP address, `localhost`, `host.lima.internal` or a LAN name is
+refused.
+
+**Fix:** give your own model servers an HTTPS name inside the box
+([Step 10](install.md#step-10-models)).
+
+### Models with different keys can't be mixed
+
+**Cause:** the box gives one model key to every slot.
+
+**Fix:** use one provider's key for every hosted slot. Your own servers
+ignore the key.
+
+### A silent voice memo is transcribed as "Thank you."
+
+**Cause:** hosted transcription models invent words on silence.
+
+**Fix:** none. It does no harm.
+
+### Voice memos are refused, or come back as placeholder text
+
+**Cause:** placeholder text means no `transcription` slot is named. A
+refusal means a text slot is private and the transcription slot isn't.
+
+**Fix:** name a `transcription` slot. If your text slots are private,
+its model must be private too (your own server, or Tinfoil's): mark it
+`"private": true` only if it is.
+
+## Memory and disk
+
+### macOS slows down, and computers time out while starting
+
+**Cause:** the box was given too much of the Mac's memory. macOS then
+compresses the box's memory to survive, and everything in it slows down.
+
+**Fix:** leave macOS at least 16 GB. Stop the VM
+([operate.md](operate.md#start-stop-and-restart)), set a smaller
+`memory` with `limactl edit box --memory <GiB>`, and start it again.
+Lower `memory_mib_max` in `/etc/sandcastle/engine.json` to match
+([Step 4](install.md#step-4-the-sandcastle-engine)).
+
+### The Mac's memory use only grows while the box runs
+
+**Cause:** macOS doesn't take memory back from a running VM. This is
+expected: the box's memory is a fixed pool.
+
+**Fix:** none needed. Restarting the VM resets it.
+
+### The box's disk is more than 70% full
+
+**Cause:** people's data grows, and the system image builder keeps up to
+64 GB.
+
+**Fix:** in the box, `sudo du -xh --max-depth=2 / | sort -h | tail -20`
+shows what's largest. A full disk stops Fragment, so make the disk bigger
+before it fills, if the Mac has room: stop the VM
+([operate.md](operate.md#start-stop-and-restart)), run `limactl edit box
+--disk <new size in GiB>`, and start it again. In the box, `df -h /` then
+shows the new size.
+
+## macOS prompts
+
+### `tailscale` shows another version, or says Tailscale is stopped while `tailscaled` runs
+
+**Cause:** one of Tailscale's Mac apps is installed too, and running: it
+starts when someone logs in. The `tailscale` command then talks to the
+app instead of to `tailscaled`.
+
+**Fix:** remove the app from Applications. Until then, call
+`tailscale --socket=/var/run/tailscaled.socket`.
+
+### macOS asks for access to Desktop or Documents
+
+**Cause:** the VM's files are under one of those folders.
+
+**Fix:** keep everything under `~/fragment-box`.

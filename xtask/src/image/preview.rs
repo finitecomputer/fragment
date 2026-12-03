@@ -70,7 +70,7 @@ pub(super) fn run(args: &[String]) -> Result<()> {
             // no input-keyed image, so it builds and measures again, never
             // reusing one unmeasured (Codex on #1422)
             let built = push(&tagged(f.image, &format!("unchecked-{}", f.key))?, &tools)?;
-            super::disk::check(&built)?;
+            super::disk::check(&built, super::disk::CLOUDFLARE)?;
             f.reference = Some(named(&f.inputs, &built, &tools)?);
         }
         let references: Vec<&str> = found.iter().map(|f| f.reference.as_deref().expect("reused or built each input-keyed image")).collect();

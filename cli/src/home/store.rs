@@ -381,22 +381,49 @@ enum Kept {
 
 /// Keeps `keep` (every file of `src` not brought otherwise) in the storage
 /// fragment `into`, with a note for each group under `notes`.
+#[cfg(test)]
 pub fn keep(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &Path) -> Result<Stored> {
     keep_within(c, src, keep, into, notes, STORE_FILES_MAX, STORE_BYTES_MAX)
 }
 
+/// Keeps `keep` in `into` using a `storePartBytes` already validated by the
+/// caller (`files::bring`), before anything was written to either fragment.
+pub(crate) fn keep_with_part_bytes(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &Path, part_bytes: u64) -> Result<Stored> {
+    keep_bounded(c, src, keep, into, notes, Bounds { files_max: STORE_FILES_MAX, bytes_max: STORE_BYTES_MAX, part_bytes: Some(part_bytes) })
+}
+
+struct Bounds {
+    files_max: usize,
+    bytes_max: u64,
+    part_bytes: Option<u64>,
+}
+
 /// `keep`, a storage fragment holding at most `files_max` files and
 /// `bytes_max` bytes.
+#[cfg(test)]
 fn keep_within(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &Path, files_max: usize, bytes_max: u64) -> Result<Stored> {
+    keep_bounded(c, src, keep, into, notes, Bounds { files_max, bytes_max, part_bytes: None })
+}
+
+fn keep_bounded(c: &Client, src: &Source, keep: Vec<String>, into: &str, notes: &Path, bounds: Bounds) -> Result<Stored> {
+    let Bounds { files_max, bytes_max, part_bytes } = bounds;
     assert!(files_max <= STORE_FILES_MAX && bytes_max <= STORE_BYTES_MAX, "a storage fragment holds what an export takes");
     if src.kind() == "folder" {
         bail!(coded(Code::InvalidUsage, "--store keeps a zip's or a stage's files, whose CRC-32 each note names: zip the folder first"));
     }
+    let part_bytes = match part_bytes {
+        Some(n) => {
+            assert!(n > 0, "a part holds bytes");
+            n
+        }
+        None => {
+            let list: fragment_proto::FragmentList = c.call_as(c.get("/api/fragments")?)?;
+            crate::session::store_part_bytes(&list, c.agent().is_some())?
+        }
+    };
     let into = offload::check_into(c, into)?;
     std::fs::create_dir_all(notes).with_context(|| format!("making {}", notes.display()))?;
     let notes = notes.canonicalize().with_context(|| format!("finding {}", notes.display()))?;
-    let list: fragment_proto::FragmentList = c.call_as(c.get("/api/fragments")?)?;
-    let part_bytes = crate::session::upload_max(&list, c.agent().is_some());
 
     // this notes folder's own place in storage: its name, never `LONG`,
     // where any notes folder's long names are kept, nor one git refuses
@@ -1656,5 +1683,138 @@ mod tests {
         assert_eq!(s6.mock.branch(STORE, "main"), head6, "two-import exact file clash leaves head untouched");
         let notes6_after: BTreeSet<PathBuf> = notes_under(&s6.notes, &|_| false).unwrap().into_iter().map(|(p, _)| p).collect();
         assert_eq!(notes6_after, notes6_before, "two-import exact file clash leaves notes untouched");
+    }
+
+    /// Goal (FIN-758): an agent's storage run cut off before writing its note
+    /// and resumed by a person (or vice versa) writes the exact same part
+    /// paths — even though the agent's own upload limit is `BLOB_MAX_BYTES`
+    /// while the person's is the deployment's zone limit — leaving zero
+    /// orphan parts, never deleting another import's files, and staying
+    /// within the storage fragment's caps.
+    #[test]
+    fn resuming_as_another_caller_uses_identical_part_paths_and_leaves_no_orphans() {
+        let big = bytes(5 * MIB + 17, 11);
+        let files = vec![
+            ("work/videos/big.mp4".into(), big.clone()),
+            ("work/videos/other.txt".into(), b"keep me".to_vec()),
+        ];
+
+        // Case 1: Agent starts (sees uploadMaxBytes = 256 MiB, storePartBytes = 2 MiB)
+        // and fails before writing its note; Person resumes (sees uploadMaxBytes = 2 MiB,
+        // storePartBytes = 2 MiB). Exact same 3 parts, zero orphans, restores byte-for-byte.
+        let s = setup(&files);
+        let agent = Client::new(
+            &s.mock.url,
+            crate::api::Signer::Agent(crate::api::AgentMode { agent: "juniper--k3x9".into(), acting_for: Some("id:owner".into()) }),
+        );
+        let agent_src = crate::home::open_from(Some(&agent), Path::new("stage:old1.p1.1"), &layout()).unwrap();
+        // a dangling link at its note's place: the run writes its parts, then
+        // cannot link its note into place (a folder there is refused before
+        // anything is written, FIN-769)
+        let note_blocker = s.notes.join(format!("work{NOTE_SUFFIX}"));
+        std::fs::create_dir_all(&s.notes).unwrap();
+        std::os::unix::fs::symlink("nowhere", &note_blocker).unwrap();
+        assert!(keep(&agent, &agent_src, vec!["work/videos/big.mp4".into(), "work/videos/other.txt".into()], STORE, &s.notes).is_err());
+        let after_agent = s.mock.paths(STORE, "main");
+        for i in 1..=3 {
+            assert!(after_agent.iter().any(|p| p == &format!("home/work/videos/big.mp4.part-{i:04}-of-0003")), "agent wrote part {i}: {after_agent:?}");
+        }
+        assert!(!after_agent.iter().any(|p| p == "home/work/videos/big.mp4"), "agent did not write unsplit whole file: {after_agent:?}");
+        std::fs::remove_file(&note_blocker).unwrap();
+
+        // Person resumes near a tight file/byte cap (3 parts + 1 small file = 4 files):
+        // existing parts are reused in place, never double-counted or orphaned.
+        keep_within(&s.c, &s.src, vec!["work/videos/big.mp4".into(), "work/videos/other.txt".into()], STORE, &s.notes, 4, (5 * MIB + 1024) as u64).unwrap();
+        let mut after_person = s.mock.paths(STORE, "main");
+        after_person.sort();
+        assert_eq!(
+            after_person,
+            vec![
+                "fragment.json",
+                "home/work/videos/big.mp4.part-0001-of-0003",
+                "home/work/videos/big.mp4.part-0002-of-0003",
+                "home/work/videos/big.mp4.part-0003-of-0003",
+                "home/work/videos/other.txt",
+            ]
+        );
+        assert_eq!(kept_by_notes(&s).get("work/videos/big.mp4"), Some(&big));
+        assert_eq!(kept_by_notes(&s).get("work/videos/other.txt"), Some(&b"keep me".to_vec()));
+
+        // Case 2: Person starts and fails before writing its note; Agent resumes.
+        // Same 3 part paths, zero orphans, restores byte-for-byte.
+        let s2 = setup(&files);
+        let agent2 = Client::new(
+            &s2.mock.url,
+            crate::api::Signer::Agent(crate::api::AgentMode { agent: "juniper--k3x9".into(), acting_for: Some("id:owner".into()) }),
+        );
+        let agent2_src = crate::home::open_from(Some(&agent2), Path::new("stage:old1.p1.1"), &layout()).unwrap();
+        let blocker2 = s2.notes.join(format!("work{NOTE_SUFFIX}"));
+        std::fs::create_dir_all(&s2.notes).unwrap();
+        std::os::unix::fs::symlink("nowhere", &blocker2).unwrap();
+        assert!(keep(&s2.c, &s2.src, vec!["work/videos/big.mp4".into(), "work/videos/other.txt".into()], STORE, &s2.notes).is_err());
+        std::fs::remove_file(&blocker2).unwrap();
+        keep_within(&agent2, &agent2_src, vec!["work/videos/big.mp4".into(), "work/videos/other.txt".into()], STORE, &s2.notes, 4, (5 * MIB + 1024) as u64).unwrap();
+        let mut after_agent2 = s2.mock.paths(STORE, "main");
+        after_agent2.sort();
+        assert_eq!(
+            after_agent2,
+            vec![
+                "fragment.json",
+                "home/work/videos/big.mp4.part-0001-of-0003",
+                "home/work/videos/big.mp4.part-0002-of-0003",
+                "home/work/videos/big.mp4.part-0003-of-0003",
+                "home/work/videos/other.txt",
+            ]
+        );
+        assert_eq!(kept_by_notes(&s2).get("work/videos/big.mp4"), Some(&big));
+
+        // Case 3: Two imports sharing a storage fragment (including identical
+        // bytes across `--notes` folders) never delete each other's files.
+        let shared_first = s2._t.0.join("first/home");
+        let shared_second = s2._t.0.join("second/home");
+        let blocker3 = shared_second.join(format!("work{NOTE_SUFFIX}"));
+        std::fs::create_dir_all(&shared_second).unwrap();
+        std::os::unix::fs::symlink("nowhere", &blocker3).unwrap();
+        assert!(keep(&agent2, &agent2_src, vec!["work/videos/big.mp4".into()], STORE, &shared_second).is_err());
+        std::fs::remove_file(&blocker3).unwrap();
+        // `first/home` adopts the identical parts and publishes its note.
+        keep(&s2.c, &s2.src, vec!["work/videos/big.mp4".into()], STORE, &shared_first).unwrap();
+        // `second/home` resumes as person: nothing deleted, both notes restore!
+        keep(&s2.c, &s2.src, vec!["work/videos/big.mp4".into()], STORE, &shared_second).unwrap();
+        crate::offload::back(&s2.c, &shared_first.join(format!("work{NOTE_SUFFIX}"))).unwrap();
+        crate::offload::back(&s2.c, &shared_second.join(format!("work{NOTE_SUFFIX}"))).unwrap();
+        assert_eq!(std::fs::read(shared_first.join("work/videos/big.mp4")).unwrap(), big);
+        assert_eq!(std::fs::read(shared_second.join("work/videos/big.mp4")).unwrap(), big);
+
+        // Case 4 (review regression): an older cell advertising a below-default
+        // person upload limit (2 MiB) WITHOUT `storePartBytes`: calling `bring`
+        // with `--store` on a home containing both a picked file (`work/notes/a.md`)
+        // and a file destined for storage (`work/videos/big.mp4`) refuses UP FRONT
+        // for both agent and person, leaving BOTH fragment heads unchanged (never
+        // committing `left-behind.md` claiming files were kept in storage).
+        let mixed = vec![
+            ("work/notes/a.md".into(), b"# hello".to_vec()),
+            ("work/videos/big.mp4".into(), big.clone()),
+        ];
+        let s3 = setup(&mixed);
+        s3.mock.omit_store_part_bytes(true);
+        let files_head_before = s3.mock.branch(FILES, "main");
+        let store_head_before = s3.mock.branch(STORE, "main");
+        let agent3 = Client::new(
+            &s3.mock.url,
+            crate::api::Signer::Agent(crate::api::AgentMode { agent: "juniper--k3x9".into(), acting_for: Some("id:owner".into()) }),
+        );
+        let agent3_src = crate::home::open_from(Some(&agent3), Path::new("stage:old1.p1.1"), &layout()).unwrap();
+        let err_agent = format!("{:#}", bring(&agent3, &agent3_src, &layout(), FILES, Some(Store { into: STORE, notes: &s3.notes })).unwrap_err());
+        assert!(err_agent.contains("storePartBytes") && err_agent.contains("nothing was written"), "{err_agent}");
+        assert_eq!(s3.mock.branch(FILES, "main"), files_head_before, "destination fragment head unchanged after agent refusal");
+        assert_eq!(s3.mock.branch(STORE, "main"), store_head_before, "storage fragment head unchanged after agent refusal");
+        let err_person = format!("{:#}", bring(&s3.c, &s3.src, &layout(), FILES, Some(Store { into: STORE, notes: &s3.notes })).unwrap_err());
+        assert!(err_person.contains("storePartBytes") && err_person.contains("nothing was written"), "{err_person}");
+        assert_eq!(s3.mock.branch(FILES, "main"), files_head_before, "destination fragment head unchanged after person refusal");
+        assert_eq!(s3.mock.branch(STORE, "main"), store_head_before, "storage fragment head unchanged after person refusal");
+        assert!(s3.mock.paths(FILES, "main").is_empty(), "nothing written to destination fragment: {:?}", s3.mock.paths(FILES, "main"));
+        assert!(s3.mock.paths(STORE, "main").is_empty(), "nothing written to storage fragment: {:?}", s3.mock.paths(STORE, "main"));
+        assert!(!s3.notes.exists(), "notes directory not created on refusal");
     }
 }

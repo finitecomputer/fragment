@@ -21,8 +21,9 @@ by agent (multiple agents supported), with History, Your Apps and Settings. Chat
 sidebar left, title, search/new chat and Your Apps right; chat actions live in the
 agent hero menus in the sidebar and chat-row context menus, with no chat ellipsis; Your Apps uses a native list over the shared photo background
 and Add an app opens the built-in prompt sheet, without a separate suggestion empty state.
-Your Apps has Manage Apps at top right, with all apps (including hidden and archived)
-searchable in a native sheet. Per-app settings mirror web sharing and permissions,
+Your Apps sorts (list order, name, recently opened on this iPhone) and filters
+(kind, Made by Me or Shared with Me as the web's Apps tabs, hidden and archived)
+from one menu beside its search; Settings has Manage Apps, every app searchable. Per-app settings mirror web sharing and permissions,
 personal show/hide/archive, naming, icons and preview generation.
 Use system typography and system glass controls, a single glass composer with
 aligned 44-point controls and no recipient caption, and actual fragment icons

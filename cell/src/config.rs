@@ -265,6 +265,38 @@ fn levers_fleet(local: bool, branch: bool) -> fragment_core::levers::Fleet {
     fragment_core::levers::fleet_of(branch, local)
 }
 
+/// `FRAGMENT_EGRESS_LOCAL`: whether jobs may reach local addresses (dev's
+/// and the e2e's fleets).
+fn egress_local(env: &Env) -> bool {
+    var(env, "FRAGMENT_EGRESS_LOCAL").as_deref() == Some("allow")
+}
+
+/// What an object in a Wasm module of its own reads of its deployment
+/// (lib.rs, "One Worker, several Wasm modules"), each as `Config` derives
+/// it: its release, which every call's is checked against, and whether
+/// this fleet has test levers. Not `Config`, whose build parses every
+/// setting (the models, the connectors, the egress list): code and time
+/// such a module would carry and spend again at its first object.
+#[cfg(feature = "search_index")]
+pub struct Release {
+    pub deploy_id: String,
+    pub test_hooks: bool,
+}
+
+#[cfg(feature = "search_index")]
+static RELEASE: OnceLock<Release> = OnceLock::new();
+
+#[cfg(feature = "search_index")]
+impl Release {
+    /// The isolate's (`RELEASE`), as `Config::from_env` keeps its own.
+    pub fn from_env(env: &Env) -> &'static Release {
+        let fleet = || levers_fleet(egress_local(env), var(env, "FRAGMENT_HOST_LABEL_SUFFIX").is_some());
+        let release = RELEASE.get_or_init(|| Release { deploy_id: deploy_id(env), test_hooks: test_secret(env, fleet()).is_some() });
+        assert_eq!(deploy_id(env), release.deploy_id, "a Worker variable changed under a running isolate");
+        release
+    }
+}
+
 /// `FRAGMENT_TEST_SECRET`, as this fleet honours it: a local fleet's or a
 /// branch deployment's. One set on a deployment of its own, or one too
 /// short, is said in the log and honoured nowhere: the levers stay off,
@@ -367,7 +399,7 @@ impl Config {
         let platform_url = var(env, "FRAGMENT_PLATFORM_URL").map(|u| u.trim_end_matches('/').to_string()).unwrap_or_default();
         assert!(fragment_core::frames::is_origin(&platform_url), "FRAGMENT_PLATFORM_URL (required) is an origin (scheme://host[:port], lower case, no path)");
         assert!(fragment_core::frames::is_origin(&format!("https://{host_suffix}")), "FRAGMENT_HOST_SUFFIX is a host name");
-        let egress_local = var(env, "FRAGMENT_EGRESS_LOCAL").as_deref() == Some("allow");
+        let egress_local = egress_local(env);
         // its raw value, read whole by the core (`Allow::from_var`: absent or
         // blank, none); the deploy checked it: one out of shape is a broken deploy
         let egress_allow = {
@@ -405,11 +437,15 @@ impl Config {
                 assert!(fragment_core::computer::support_url_ok(&u), "FRAGMENT_SUPPORT_URL is an https: page or a mailto: address, not {u:?}");
                 u
             }),
-            uploads: fragment_proto::UploadLimits {
-                upload_max_bytes: var(env, "FRAGMENT_UPLOAD_MAX_BYTES")
+            uploads: {
+                let upload_max_bytes = var(env, "FRAGMENT_UPLOAD_MAX_BYTES")
                     .map(|v| v.parse::<u64>().ok().filter(|n| (1..=limits::BLOB_MAX_BYTES).contains(n)).unwrap_or_else(|| panic!("FRAGMENT_UPLOAD_MAX_BYTES is 1 to {} bytes, not {v:?}", limits::BLOB_MAX_BYTES)))
-                    .unwrap_or(limits::UPLOAD_MAX_BYTES_DEFAULT),
-                files_per_message: limits::FILES_PER_MESSAGE,
+                    .unwrap_or(limits::UPLOAD_MAX_BYTES_DEFAULT);
+                fragment_proto::UploadLimits {
+                    upload_max_bytes,
+                    files_per_message: limits::FILES_PER_MESSAGE,
+                    store_part_bytes: Some(upload_max_bytes.min(limits::UPLOAD_MAX_BYTES_DEFAULT)),
+                }
             },
             poll_interval_ms: var(env, "FRAGMENT_POLL_INTERVAL_S").and_then(|s| s.parse::<i64>().ok()).filter(|s| *s >= 1).unwrap_or(300) * 1000,
             egress_local,

@@ -104,11 +104,43 @@ final class Library {
     @ObservationIgnored private var held: (page: URL, after: Int)?
     @ObservationIgnored private var settle: Task<Void, Never>?
     @ObservationIgnored private var titling: Set<String> = []
+    /// What this iPhone keeps of Your Apps (`AppsKeptStore`): its sort, and
+    /// when each app was opened. The file is its one authority: an iPad's
+    /// windows each have a library, so it is read as the list is and as
+    /// Your Apps shows, and each change is made to what the file holds.
+    private(set) var appsKept = AppsKept()
+    func readAppsKept(_ api: FragmentAPI) {
+        guard let store = try? AppsKeptStore(api: api) else { return }
+        appsKept = store.load()
+    }
+    /// An app opened on this phone (its sheet shown), kept for Recently
+    /// Opened.
+    func opened(_ app: FragmentSummary, api: FragmentAPI, at when: Date = .now) {
+        guard Self.inYourApps(app) else { return }
+        keep(api) { $0.recording(app.name, at: Int64(when.timeIntervalSince1970 * 1000)) }
+    }
+    /// Your Apps' sort, chosen.
+    func sort(_ sort: AppsSort, api: FragmentAPI) {
+        keep(api) { kept in
+            var kept = kept
+            kept.sort = sort
+            return kept
+        }
+    }
+    /// `change` made to what the file holds, shown at once, and saved. Not
+    /// saved, it still holds for this library: an order is no reason to
+    /// stop an app opening.
+    private func keep(_ api: FragmentAPI, _ change: (AppsKept) -> AppsKept) {
+        let store = try? AppsKeptStore(api: api)
+        appsKept = change(store?.load() ?? appsKept)
+        try? store?.save(appsKept)
+    }
 
     var chats: [FragmentSummary] { fragments.filter { $0.kind == "chat" && $0.archived != true }.sorted { ($0.previewAt ?? 0) > ($1.previewAt ?? 0) } }
-    var allApps: [FragmentSummary] { fragments.filter { ["app", "brain"].contains($0.kind) && $0.name != "add-app" } }
+    /// Whether Your Apps lists it: an app or a brain, never its Add an app.
+    static func inYourApps(_ fragment: FragmentSummary) -> Bool { ["app", "brain"].contains(fragment.kind) && fragment.name != AppsLibraryView.addApp.name }
+    var allApps: [FragmentSummary] { fragments.filter(Self.inYourApps) }
     var apps: [FragmentSummary] { allApps.filter { $0.archived != true } }
-    var shownApps: [FragmentSummary] { apps.filter { $0.dock != false } }
     /// Their own agents first, in their computer's order (its first their
     /// main agent), then any other, in the list's.
     var agents: [FragmentSummary] {
@@ -264,6 +296,8 @@ final class Library {
         return session
     }
     func load(_ api: FragmentAPI) async {
+        // Your Apps' order is there before it first shows
+        readAppsKept(api)
         let requestID = UUID(); loadID = requestID
         begun += 1
         let number = begun
@@ -675,6 +709,8 @@ struct FragmentRoot: View {
         }
         // a fragment an action's answer named, the read after it listing it
         .onChange(of: library.answered) { _, _ in openAnswered() }
+        // every way an app opens (Your Apps, search, a link): Recently Opened
+        .onChange(of: openedApp?.name) { _, _ in if let openedApp { library.opened(openedApp, api: api) } }
         .onChange(of: showingApps) { _, presented in
             if presented { dismissKeyboard() }
         }
@@ -786,70 +822,6 @@ struct FragmentRoot: View {
                     // will be), unseen until it drops in
                     .opacity(intro.barShown ? 1 : 0).offset(y: intro.barShown ? 0 : -24)
                     .animation(.spring(duration: 0.55, bounce: 0.3), value: intro.barShown)
-                    // its glass's shadow over the page's top, not under it
-                    .zIndex(1)
-            }
-                // Your Apps is pushed onto the page it was opened from, so
-                // Back (and swiping back) returns to that chat or page.
-                NavigationStack {
-                    content(api)
-                        .navigationTitle(title)
-                        .navigationBarTitleDisplayMode(.inline)
-                        .toolbar { topBar }
-                        .navigationDestination(isPresented: $showingApps) {
-                            AppsLibraryView(library: library, api: api, open: { openedApp = $0 }, startApp: { startApp() })
-                                .navigationTitle("Your Apps").navigationBarTitleDisplayMode(.inline)
-                        }
-                }
-        }
-        // behind the notices and the page alike: on Home the whole window's
-        // wallpaper, which Home's own lines up with, so it shows behind them
-        .background {
-            if page == .launcher || page == .apps || showingApps { DesktopWallpaper() } else { FragmentStyle.background.ignoresSafeArea() }
-        }
-        .accessibilityHidden(sidebar || noticesFanned)
-        .onGeometryChange(for: CGSize.self) { $0.size } action: { pageHeight = $0.height; pageWidth = $0.width }
-        // a swipe from the screen's left edge pulls the sidebar out
-        .simultaneousGesture(edgePull, including: pulls ? .all : .subviews)
-    }
-    /// The sidebar comes out from the left edge, from any page with nothing
-    /// over it (Your Apps, pushed, swipes back as pages do).
-    private var pulls: Bool { !sidebar && !showingApps && !noticesFanned && openedApp == nil }
-    /// From the left edge (the first 28 points), across more than down: the
-    /// sidebar follows the finger out. Let go past a third of its width, or
-    /// flicked, and it opens; else it slides back.
-    private var edgePull: some Gesture {
-        DragGesture(minimumDistance: 12, coordinateSpace: .global)
-            .onChanged { drag in
-                guard pulls, drag.startLocation.x < 28, drag.translation.width > abs(drag.translation.height) || sidebarPull > 0 else { return }
-                if sidebarPull == 0 { dismissKeyboard() }
-                sidebarPull = max(0, min(min(480, pageWidth), drag.translation.width))
-            }
-            .onEnded { drag in
-                guard sidebarPull > 0 else { return }
-                let width = min(480, max(pageWidth, 1))
-                let opens = drag.translation.width > width / 3 || drag.predictedEndTranslation.width > width * 0.6
-                withAnimation(reduceMotion ? nil : .snappy(duration: 0.25)) {
-                    if opens { sidebar = true }
-                    sidebarPull = 0
-                }
-            }
-    }
-    /// The notices band and the page beneath it, on its background; a
-    /// swipe from its left edge pulls the sidebar out. Its own builder, so
-    /// the shell's body type-checks in time.
-    private func pages(_ api: FragmentAPI) -> some View {
-        // What they are told sits above the whole stack, so every page
-        // and every page pushed on it (Your Apps, Settings' own) has it,
-        // as the web's band is over every chat and Settings: one band,
-        // never one per page.
-        return VStack(spacing: 0) {
-            // its notices glass, as iOS's banners are, over what the page
-            // beneath has (below: Home's wallpaper meets it without a seam)
-            // Home's alone: elsewhere Settings' Notices row counts them and
-            // opens them (a page's own top fade can't reach up under a band)
-            if page == .launcher && !showingApps {
-                NoticesBand(library: library, api: api, maxHeight: pageHeight * 0.4, fanned: $noticesFanned, space: noticesSpace)
                     // its glass's shadow over the page's top, not under it
                     .zIndex(1)
             }

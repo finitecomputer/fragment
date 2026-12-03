@@ -21,6 +21,7 @@ use anyhow::{bail, Context, Result};
 
 pub mod built;
 pub mod celld;
+pub mod codestore;
 pub mod containers;
 mod framing;
 mod front;
@@ -33,6 +34,7 @@ pub mod shm;
 pub mod signals;
 pub mod store;
 mod tree;
+pub mod watch;
 
 /// A node must announce "ready" within this: wrangler builds the computer
 /// images first (a cold build of the stub compiles its bridge in Docker).
@@ -206,7 +208,7 @@ const ADMIN_BUCKET: &str = "STAGE";
 /// it imports from beside it, and theirs (a deploy runs it from the source
 /// tree, so only a staged copy can miss one:
 /// `the_staged_shim_holds_what_it_imports`).
-pub const SHIM_FILES: [&str; 7] = ["entry.mjs", "backups.mjs", "intercepts.mjs", "fpac.mjs", "relay.mjs", "door.mjs", "door-rules.mjs"];
+pub const SHIM_FILES: [&str; 8] = ["entry.mjs", "backups.mjs", "clock.mjs", "intercepts.mjs", "fpac.mjs", "relay.mjs", "door.mjs", "door-rules.mjs"];
 
 /// A copy of the built cell project at `dir`: its config (without its
 /// `build` step: a staged copy has no source to build), its shim, and its
@@ -1255,6 +1257,16 @@ impl Node {
     pub fn crash(mut self) -> Result<()> {
         self.kill();
         Ok(())
+    }
+
+    /// Whether the node's process has exited, left for `wait` to reap.
+    pub fn exited(&self) -> Result<bool> {
+        Ok(exited_unreaped(self.child.id(), false)?)
+    }
+
+    /// What runs it, as errors name it (`wrangler dev`, `celld dev`).
+    pub fn what(&self) -> &'static str {
+        self.what
     }
 
     /// Waits for the node's process to exit (the foreground `xtask dev`).

@@ -69,7 +69,7 @@ use crate::config::Config;
 use crate::cs::Cs;
 use crate::error::{CellError, CellResult};
 use crate::js;
-use crate::routed::{Credential, Routed, Signed};
+use crate::routed::{decode, reply, Credential, Routed, Signed};
 
 pub(crate) mod calls;
 
@@ -87,7 +87,7 @@ const ALARM_RETRY_MS: i64 = 30_000;
 const CARD_WAIT_MAX_MS: i64 = 10_000;
 
 // exported by the cell's build alone (lib.rs, "Two Workers, one crate")
-#[cfg_attr(not(feature = "admin"), durable_object)]
+#[cfg_attr(feature = "cell", durable_object)]
 pub struct FragmentCell {
     pub(crate) state: State,
     pub(crate) raw: JsValue,
@@ -162,7 +162,7 @@ pub struct FragmentCell {
     pub(crate) schema: crate::schema::Schema,
 }
 
-#[cfg(not(feature = "admin"))]
+#[cfg(feature = "cell")]
 impl DurableObject for FragmentCell {
     fn new(state: State, env: Env) -> Self {
         let raw: JsValue = state._inner().into();
@@ -762,56 +762,20 @@ pub(crate) async fn ask(env: &Env, name: &str, path: &str, body: &Value) -> Cell
 }
 
 /// Asks fragment `name` `call` (calls.rs): its answer, read as the call's
-/// type, or its refusal as it named it.
-pub(crate) async fn call<C: Call>(env: &Env, name: &str, call: &C) -> CellResult<C::Answer>
+/// type, or its refusal as it named it (`routed::call`).
+pub(crate) fn call<'a, C: Call>(env: &'a Env, name: &'a str, call: &C) -> impl std::future::Future<Output = CellResult<C::Answer>> + 'a
 where
-    C::Answer: DeserializeOwned,
+    C::Answer: DeserializeOwned + 'a,
 {
-    let bytes = answered(env, name, C::PATH, call_body(call)).await?;
-    serde_json::from_slice(&bytes).map_err(|e| CellError::host(format!("{name}'s answer to {}: {e}", C::PATH)))
-}
-
-/// `call`'s round trip, one copy for every call: its 200's bytes, or its refusal.
-async fn answered(env: &Env, name: &str, path: &str, body: CellResult<String>) -> CellResult<Vec<u8>> {
-    let mut resp = sent(env, name, path, body).await?;
-    let status = resp.status_code();
-    let bytes = resp.bytes().await?;
-    if status == 200 {
-        return Ok(bytes);
-    }
-    Err(crate::routed::refusal(&bytes, || format!("{name} answered {status} to {path}")))
+    const { assert!(crate::routed::routed_under(C::PATH, "/call/"), "a fragment's calls are its /call/… routes") };
+    crate::routed::call(env, "FRAGMENT", name, call)
 }
 
 /// `call`, its answer passed on as the fragment made it, unread: its
-/// status, headers and body. Not an `async fn`: one future type (`sent`'s)
-/// serves every call.
+/// status, headers and body (`routed::pass`).
 pub(crate) fn pass<'a, C: Call>(env: &'a Env, name: &'a str, call: &C) -> impl std::future::Future<Output = CellResult<Response>> + 'a {
-    sent(env, name, C::PATH, call_body(call))
-}
-
-fn call_body<C: Call>(call: &C) -> CellResult<String> {
-    serde_json::to_string(call).map_err(|e| CellError::host(format!("{}'s body: {e}", C::PATH)))
-}
-
-/// Every call to a fragment: its body posted to its route (`call/…`,
-/// which `routed::internal_request` marks with `calls::HEADER`), and asked
-/// again while the fragment refuses this release (it did nothing).
-async fn sent(env: &Env, name: &str, path: &str, body: CellResult<String>) -> CellResult<Response> {
-    let (body, path) = (body?, path.trim_start_matches('/'));
-    crate::routed::send_again(env, "FRAGMENT", name, || crate::routed::internal_request(path, &body)).await
-}
-
-/// A call's body as the fragment decodes it: one it cannot is the caller's fault.
-fn decode<C: Call + DeserializeOwned>(body: &[u8]) -> CellResult<C> {
-    serde_json::from_slice(body).map_err(|e| CellError::invalid(format!("{}: {e}", C::PATH)))
-}
-
-/// A call's answer, as its type says.
-fn reply<C: Call>(answer: CellResult<C::Answer>) -> CellResult<Response>
-where
-    C::Answer: serde::Serialize,
-{
-    crate::json_answer(&answer?)
+    const { assert!(crate::routed::routed_under(C::PATH, "/call/"), "a fragment's calls are its /call/… routes") };
+    crate::routed::pass(env, "FRAGMENT", name, call)
 }
 
 pub(crate) use crate::json_response::json_response;

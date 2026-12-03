@@ -8,6 +8,7 @@
 import { DurableObject, WorkerEntrypoint, WorkflowEntrypoint } from "cloudflare:workers";
 import { DirectoryBackup, DirectoryBackupGateway as SandboxGateway, SandboxBackupError, SandboxFileError } from "@cloudflare/sandbox";
 import { readAgain, restoreChecked } from "./backups.mjs";
+import { REAL_CLOCK, after, movedClock } from "./clock.mjs";
 import { intercept, interceptSwap, settled, startIntercepted } from "./intercepts.mjs";
 import { fpacRoute } from "./fpac.mjs";
 import { relay } from "./relay.mjs";
@@ -93,10 +94,17 @@ export class Ledger extends DurableObject {
 }
 
 // A fragment life's search index (search_index.rs): its supervisor calls it.
+// Its Rust is a Wasm module of its own (cell/src/lib.rs, "One Worker,
+// several Wasm modules"), imported at the isolate's first index, which
+// holds every event until it is in place.
+let searchIndexWasm;
 export class SearchIndex extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
-    this.rs = new rs.SearchIndexCell(ctx, env);
+    ctx.blockConcurrencyWhile(async () => {
+      const wasm = await (searchIndexWasm ??= import("./build/search-index/index.js"));
+      this.rs = new wasm.SearchIndexCell(ctx, env);
+    });
   }
   fetch(request) { return this.rs.fetch(request); }
   alarm(info) { return this.rs.alarm(info); }
@@ -301,23 +309,25 @@ class Overdue extends Error {
 // runtime's snapshot nor its destroy takes a signal; a sick container
 // answers none of them (r4, r6). A late answer, or a late failure, is no
 // one's to hear.
-async function bounded(step, ms, run) {
+// `clock` is the computer's (`ContainerHost`'s `#clock`): its bound is
+// `ms` on it.
+async function bounded(step, ms, run, clock = REAL_CLOCK) {
   if (!(ms > 0)) throw new Error(`${step}: a step is bounded`);
   const abort = new AbortController();
   const running = Promise.resolve().then(() => run(abort.signal));
   running.catch(() => {});
-  let timer;
+  let cancel;
   const late = new Promise((_, reject) => {
-    timer = setTimeout(() => {
+    cancel = after(ms, clock, () => {
       const overdue = new Overdue(step, ms);
       abort.abort(overdue);
       reject(overdue);
-    }, ms);
+    });
   });
   try {
     return await Promise.race([running, late]);
   } finally {
-    clearTimeout(timer);
+    cancel();
   }
 }
 
@@ -352,7 +362,15 @@ class ContainerHost {
   #sleptWhy = "asleep";
   // Until when the lever's `slow-snapshot` holds the container, as the
   // runtime's own snapshot does: a signal or a destroy lands once it ends.
+  // On its clock.
   #heldUntil = 0;
+  // The computer's clock (computer.rs `clock`): real time, which a local
+  // test fleet's lever moves on by `#offset` ms. Its Rust side tells it
+  // (`clock`) before each call where the lever can move it, so its bounds
+  // (`bounded`, `exec`'s) and its waits here read it, and the lever's move
+  // ends a wait on it.
+  #clock = REAL_CLOCK;
+  #offset = 0;
   // The destroys begun of whatever runs or of the start that runs: a start
   // that sees one begin while it registers its intercepts starts nothing.
   #destroys = 0;
@@ -366,6 +384,15 @@ class ContainerHost {
   // The e2e's lever `damage-restores` (computer.rs): how many of the next
   // restores' grants the gateway damages, one each.
   #damage = 0;
+
+  // Its clock, `offsetMs` on from real time, which only moves on: a call
+  // that names less (its Rust side's read of it failed, and read it as 0)
+  // keeps the most it was told.
+  clock(offsetMs) {
+    if (!(Number.isSafeInteger(offsetMs) && offsetMs >= 0)) throw new Error(`a clock's offset is whole ms, never less than none: ${offsetMs}`);
+    this.#offset = Math.max(this.#offset, offsetMs);
+    if (this.#clock === REAL_CLOCK) this.#clock = movedClock(() => this.#offset);
+  }
 
   constructor(ctx, env, report) {
     this.#ctx = ctx;
@@ -523,17 +550,17 @@ class ContainerHost {
   // last run's answer (`{exitCode}`, or `{error}`). The guest's answer to a
   // hold (`held`) is read so.
   async execUntil(generation, argv, ms) {
-    const t0 = Date.now();
+    const t0 = this.#clock.now();
     let tries = 0;
     let last = null;
-    while (generation === this.#generation && Date.now() - t0 < ms) {
+    while (generation === this.#generation && this.#clock.now() - t0 < ms) {
       tries++;
       try {
-        const out = await this.exec(generation, argv, Math.max(1, ms - (Date.now() - t0)));
-        last = { exitCode: out.exitCode, ms: Date.now() - t0 };
+        const out = await this.exec(generation, argv, Math.max(1, ms - (this.#clock.now() - t0)));
+        last = { exitCode: out.exitCode, ms: this.#clock.now() - t0 };
         if (out.exitCode === 0) return { ok: true, tries, last };
       } catch (e) {
-        last = { error: String((e && e.message) || e).slice(0, 300), ms: Date.now() - t0 };
+        last = { error: String((e && e.message) || e).slice(0, 300), ms: this.#clock.now() - t0 };
       }
       await new Promise((r) => setTimeout(r, 100));
     }
@@ -559,17 +586,17 @@ class ContainerHost {
     })();
     // a late failure, once the bound answered, is no one's to hear
     run.catch(() => {});
-    let timer;
+    let cancel;
     const late = new Promise((_, reject) => {
-      timer = setTimeout(() => {
+      cancel = after(ms, this.#clock, () => {
         if (!exited) kill.abort();
         reject(new Error(`${argv.join(" ")}: no answer within ${ms} ms`));
-      }, ms);
+      });
     });
     try {
       return await Promise.race([run, late]);
     } finally {
-      clearTimeout(timer);
+      cancel();
     }
   }
 
@@ -578,7 +605,7 @@ class ContainerHost {
   async backup(generation, dir, exclude, ms) {
     if (generation !== this.#generation) throw new Error(`start ${generation} is not the running one`);
     const options = { dir, name: `generation ${generation}`, exclude: exclude || [] };
-    return bounded(`the backup of ${dir}`, ms, (signal) => this.#backups.backup({ ...options, signal }));
+    return bounded(`the backup of ${dir}`, ms, (signal) => this.#backups.backup({ ...options, signal }), this.#clock);
   }
 
   // Restores `record` into its directory within `ms` (`Overdue` past it),
@@ -590,12 +617,12 @@ class ContainerHost {
   // SandboxFileError ENOSPC), which the Rust side tells from a failure that
   // may pass (it throws).
   async restore(generation, record, ms) {
-    const until = Date.now() + ms;
-    const left = () => Math.max(1, until - Date.now());
+    const until = this.#clock.now() + ms;
+    const left = () => Math.max(1, until - this.#clock.now());
     const restore = async () => {
       if (generation !== this.#generation) throw new Error(`start ${generation} is not the running one`);
       try {
-        await bounded(`the restore of ${record.dir}`, left(), (signal) => this.#backups.restore(record, { signal }));
+        await bounded(`the restore of ${record.dir}`, left(), (signal) => this.#backups.restore(record, { signal }), this.#clock);
         return null;
       } catch (e) {
         if (SandboxBackupError.is(e) && e.code === "BACKUP_INTEGRITY") return `${e.code}: ${e.detail || e.message}`;
@@ -620,7 +647,7 @@ class ContainerHost {
 
   // Deletes `record`'s archive within `ms` (`Overdue` past it).
   async forget(record, ms) {
-    await bounded(`the delete of record ${record.id}`, ms, (signal) => this.#backups.delete(record, { signal }));
+    await bounded(`the delete of record ${record.id}`, ms, (signal) => this.#backups.delete(record, { signal }), this.#clock);
   }
 
   // The lever `damage-restores`: the next `times` restores each come
@@ -649,17 +676,25 @@ class ContainerHost {
   async snapshot(generation, name, ms, slowMs) {
     if (generation !== this.#generation) throw new Error(`start ${generation} is not the running one`);
     if (slowMs > 0) {
-      this.#heldUntil = Date.now() + slowMs;
-      return bounded("the snapshot", ms, () => this.#unheld().then(() => `lever-${name}`));
+      // the made-up one ends at its hold's end or its bound, whichever
+      // comes first on its clock: known now, so a move past both ends it
+      // as that much time would
+      this.#heldUntil = this.#clock.now() + slowMs;
+      if (slowMs <= ms) {
+        await this.#unheld();
+        return `lever-${name}`;
+      }
+      await new Promise((r) => after(ms, this.#clock, r));
+      throw new Overdue("the snapshot", ms);
     }
-    const s = await bounded("the snapshot", ms, () => this.#c.snapshotContainer({ name }));
+    const s = await bounded("the snapshot", ms, () => this.#c.snapshotContainer({ name }), this.#clock);
     return s.id;
   }
 
   // Sends signal `n` to the guest's PID 1 (from outside its PID namespace,
   // so SIGKILL lands as a crash's would). Answers whether it was sent.
   signal(generation, n) {
-    if (generation !== this.#generation || !this.#runs || Date.now() < this.#heldUntil) return false;
+    if (generation !== this.#generation || !this.#runs || this.#clock.now() < this.#heldUntil) return false;
     this.#c.signal(n);
     return true;
   }
@@ -672,15 +707,25 @@ class ContainerHost {
     if (generation !== 0 && generation !== this.#generation) return false;
     if (!(ms > 0)) throw new Error("a destroy is bounded");
     this.#destroys++;
-    const t0 = Date.now();
-    if (this.#runs) await bounded("the destroy", ms, () => this.#unheld().then(() => this.#c.destroy(reason))).catch(() => {});
-    while (this.#runs && Date.now() - t0 < ms) await new Promise((r) => setTimeout(r, 100));
+    const t0 = this.#clock.now();
+    if (this.#runs && this.#heldUntil - t0 >= ms) {
+      // the lever's snapshot holds it past this bound (known now, on its
+      // clock): it outlives this destroy, which never reaches the runtime,
+      // so no destroy of it is left running into a start after (a move
+      // past both the hold and the bound ends it as that much time would)
+      await new Promise((r) => after(ms, this.#clock, r));
+      return !this.#runs;
+    }
+    if (this.#runs) await bounded("the destroy", ms, () => this.#unheld().then(() => this.#c.destroy(reason)), this.#clock).catch(() => {});
+    while (this.#runs && this.#clock.now() - t0 < ms) await new Promise((r) => setTimeout(r, 100));
     return !this.#runs;
   }
 
-  // Once the lever's snapshot no longer holds the container (at once if none does).
+  // Once the lever's snapshot no longer holds the container (a timer's
+  // turn on, if none does), on its clock (`after`: one timer where no
+  // lever moves it).
   #unheld() {
-    return new Promise((r) => setTimeout(r, Math.max(0, this.#heldUntil - Date.now())));
+    return new Promise((r) => after(Math.max(0, this.#heldUntil - this.#clock.now()), this.#clock, r));
   }
 
   // The runtime's idle stop put `ms` past its last use, start `generation`'s
@@ -695,8 +740,8 @@ class ContainerHost {
 
   // Waits up to `ms` for the container to exit on its own (after a signal).
   async exited(ms) {
-    const t0 = Date.now();
-    while (this.#runs && Date.now() - t0 < ms) await new Promise((r) => setTimeout(r, 100));
+    const t0 = this.#clock.now();
+    while (this.#runs && this.#clock.now() - t0 < ms) await new Promise((r) => setTimeout(r, 100));
     return !this.#runs;
   }
 

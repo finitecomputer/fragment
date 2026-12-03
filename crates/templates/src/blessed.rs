@@ -627,6 +627,27 @@ mod tests {
         );
     }
 
+    /// Goal: movers who used Telegram on finite.computer are told in both the
+    /// import report and the Vault Telegram setup offer to resend anything
+    /// sent during the move, and what didn't carry over (FIN-484).
+    #[test]
+    fn the_import_skill_and_telegram_setup_warn_movers_about_telegram_gaps() {
+        let skills = template("skills").unwrap();
+        let profile = String::from_utf8(bytes_of(skills, skills.file("skills/productivity/import-agent-home/profiles/finite-computer.md").unwrap())).unwrap();
+        let flat: String = profile.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("no token to paste"), "must tell movers they don't need to paste a token after Yes");
+        assert!(flat.contains("Resend anything sent during the move"), "must tell movers to resend pre-pairing messages");
+        for item in ["other Telegram users", "groups", "photos, voice and files", "routines that delivered to Telegram"] {
+            assert!(flat.contains(item), "profile missing Telegram caveat: {item}");
+        }
+
+        let tg = template("telegram").unwrap();
+        let setup = String::from_utf8(bytes_of(tg, tg.file("site/setup.js").unwrap())).unwrap();
+        assert!(setup.contains("Your bot is ready to connect."), "Vault offer line kept for e2e and UI");
+        assert!(setup.contains("resend anything sent during the move"), "Vault offer must warn to resend messages sent during the move");
+        assert!(setup.contains("Other approved users, groups, photos, voice, files and Telegram routines don't carry over."), "Vault offer must list what doesn't carry over");
+    }
+
     #[test]
     fn faults_say_why() {
         assert!(CodeFault::TooManyModules(65).message().contains("64"));
