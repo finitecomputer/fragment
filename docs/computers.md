@@ -1674,7 +1674,8 @@ disk ("A disk"), what a language's own tool installs is kept too: a login
 shell's npm global prefix, pipx's and uv's tools, and cargo's and Go's
 homes are under `/data/work` (`/etc/profile.d/fragment-disk.sh`), their
 programs first on its PATH. apt's installs are still the image's, and the
-image keeps no package lists: `sudo apt-get update` comes first. The
+image keeps no package lists: apt fetches them itself the first time
+root runs it. The
 bridge runs as root and keeps SimpleX's state from the agent's user,
 though not from its sudo.
 
