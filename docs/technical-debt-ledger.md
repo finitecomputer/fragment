@@ -923,12 +923,14 @@ unfinished design, not debt.
 - **Risk:** slower isolate starts and less memory for every object, and
   an easier next raise. Every fragment's isolate carries machinery it
   never uses.
-- **Delete when:** the cell is split into Workers of their own, so a
+- **Delete when:** the cell is split into pieces of their own, so a
   fragment carries only its own machinery (Paul, 11-10: "eventually we
   should refactor so these are multiple workers not a monolith… why
   should every fragment need all this machinery"), and the move's code
-  is removed (FIN-463's debt entry). First candidates: the Migrations
-  object, the export's archive builder, the Computer DO's routes.
+  is removed (FIN-463's debt entry). An object leaves as a Wasm module
+  of its own in the cell's Worker (decision 72; SearchIndex first,
+  FIN-993); next the Computer and its egress (FIN-983), then the
+  Migrations object and the export's archive builder.
 
 ## The admin Worker deploys after the cell, not with it
 
