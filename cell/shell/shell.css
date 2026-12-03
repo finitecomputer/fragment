@@ -323,9 +323,13 @@ body.reordering iframe { pointer-events: none; }
 .comment-actions .text:hover, .comment-chip .text:hover { background: var(--bg-hover); color: var(--text-primary); }
 .comment-actions .text.away { color: var(--danger-text); }
 .comment-compose { display: flex; flex-direction: column; gap: 8px; }
-.comment-compose textarea { width: 100%; box-sizing: border-box; min-height: 56px; padding: 8px 10px; border: 1px solid var(--border-strong); border-radius: 10px; background: var(--bg-sidebar); color: inherit; font: inherit; resize: vertical; }
-.comment-compose-actions { display: flex; justify-content: flex-end; gap: 8px; }
-.comment-compose .primary { height: 30px; padding: 0 14px; font-size: 13px; }
+.comment-compose textarea { width: 100%; box-sizing: border-box; min-height: 48px; padding: 2px 0; border: 0; border-radius: 0; background: none; color: inherit; font: inherit; font-size: 14px; line-height: 1.45; resize: none; }
+.comment-compose textarea:focus, .comment-compose textarea:focus-visible { outline: none; box-shadow: none; }
+.comment-compose-actions { display: flex; align-items: center; justify-content: flex-end; gap: 8px; }
+.comment-send-to { display: inline-flex; align-items: center; gap: 8px; margin-right: auto; min-width: 0; color: var(--text-primary); font-size: 13px; cursor: pointer; }
+.comment-send-to span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.comment-send-to input { width: 18px; height: 18px; margin: 0; flex: none; accent-color: var(--accent-blue, #3b82f6); cursor: pointer; }
+.comment-compose .comment-send { margin: 0; }
 .comment-chip { position: absolute; left: 50%; bottom: 12px; z-index: 4; display: flex; align-items: center; gap: 6px; max-width: calc(100% - 24px); padding: 4px 6px 4px 12px; translate: -50% 0; border-radius: 999px; background: #f59e0b; color: #1a1a1a; box-shadow: 0 6px 18px rgba(0, 0, 0, .2); font-size: 12px; font-weight: 600; white-space: nowrap; }
 .comment-chip svg { width: 14px; height: 14px; flex: none; }
 .comment-chip .text { color: #1a1a1a; font-weight: 600; }

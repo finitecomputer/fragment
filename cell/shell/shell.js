@@ -1497,7 +1497,18 @@ function openFiles(name, folder = "") {
 // pane's frame (its files', when none: found when asked).
 // An app window's comments (comments.js), made the first time a window asks
 let comments = null;
-const commentsOf = () => (comments ??= createComments({ api, el, icon, byName, originOf, personId: () => state.me?.id, notice }));
+// The person's agent a comment on `app` may be sent to (comments.js, Send
+// to): one of theirs in the app, else their main agent, when they may edit
+// it and the agent has its own chat; none otherwise.
+function commentAgent(app) {
+  const f = byName(app);
+  if (!f || !["owner", "editor"].includes(f.role)) return null;
+  const mine = [...state.agents.values()].filter((a) => own(byName(a.fragment) ?? {}));
+  const agent = mine.find((a) => (f.agents ?? []).includes(a.identity)) ?? primaryAgent();
+  const chat = agent?.fragment && agentsOwnChat(agent.fragment);
+  return chat ? { identity: agent.identity, title: titleOf(agent.fragment), chat: chat.name } : null;
+}
+const commentsOf = () => (comments ??= createComments({ api, el, icon, byName, originOf, personId: () => state.me?.id, notice, agentFor: commentAgent, titleOf }));
 function windowActions(name, frame, path, files) {
   const f = byName(name);
   // its own URL, for a tab of its own or the clipboard

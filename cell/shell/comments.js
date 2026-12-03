@@ -41,7 +41,13 @@ export function elementWords(target) {
 const EDGE = 8;
 const BOX_WIDTH = 300;
 
-export function createComments({ api, el, icon, byName, originOf, personId, notice }) {
+// whether Send to (agent) is ticked, kept on this device (a storage that
+// refuses keeps it ticked)
+const SENDS = "finite.comments.send.v1";
+const sends = () => { try { return localStorage.getItem(SENDS) !== "0"; } catch { return true; } };
+const keepSends = (on) => { try { localStorage.setItem(SENDS, on ? "1" : "0"); } catch {} };
+
+export function createComments({ api, el, icon, byName, originOf, personId, notice, agentFor, titleOf }) {
   // each window's comments, by its fragment
   const windows = new Map();
 
@@ -84,14 +90,31 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
     send(w);
   }
 
+  // a change, then the comments read again: its answer, or null (said)
   async function act(w, method, path, body, failed) {
     try {
-      await api(method, path, body);
+      const answer = await api(method, path, body);
       await load(w);
-      return true;
+      return answer ?? {};
     } catch (e) {
       notice(failed, e.message);
-      return false;
+      return null;
+    }
+  }
+
+  // Send to (agent): the comment, said in the agent's own chat as its
+  // person's message, asking it to act on it (it reads `fragment comment
+  // list`). Once per comment, however often it is tried (its id).
+  async function tell(w, agent, comment, words) {
+    const n = numbered(w).find(({ c }) => c.id === (comment.replyTo ?? comment.id))?.n;
+    const on = titleOf(w.name);
+    const text = comment.replyTo
+      ? `I replied on comment ${n ?? comment.replyTo} on ${on} (${w.name}): “${words}”. Please read it with \`fragment comment list ${w.name}\` and act on it.`
+      : `I left comment ${n ?? comment.id} on ${on} (${w.name}): “${words}”. Please read it with \`fragment comment list ${w.name}\`, make the change, and resolve it.`;
+    try {
+      await api("POST", `/api/f/${seg(agent.chat)}/channels/chat`, { id: `comment-${w.name}-${comment.id}`, body: { text } });
+    } catch (e) {
+      notice(`The comment was saved, but not sent to ${agent.title}`, e.message);
     }
   }
 
@@ -134,20 +157,37 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
     return box;
   }
 
+  // The box's words, Send to (its agent) and the send button: Enter
+  // sends, Shift+Enter is a new line; Escape or a press elsewhere closes it.
   function composer(w, { replyTo, onDone }) {
     const form = el("form", "comment-compose");
     const text = el("textarea");
     text.rows = replyTo ? 2 : 3;
     text.placeholder = replyTo ? "Reply" : "Say what should change";
     text.setAttribute("aria-label", replyTo ? "Reply" : "Comment");
-    const cancel = el("button", "quiet", "Cancel");
-    cancel.type = "button";
-    cancel.onclick = () => onDone(false);
-    const post = el("button", "primary", replyTo ? "Reply" : "Comment");
+    const post = el("button", "icon-button search-send comment-send");
     post.type = "submit";
+    post.setAttribute("aria-label", replyTo ? "Reply" : "Comment");
+    post.disabled = true;
+    const bead = el("span", "bead");
+    bead.append(icon("send"));
+    post.append(bead);
     const row = el("div", "comment-compose-actions");
-    row.append(cancel, post);
+    // Send to: the person's agent that works on this app, when they have one
+    const agent = agentFor(w.name);
+    let send = null;
+    if (agent) {
+      const label = el("label", "comment-send-to");
+      send = el("input");
+      send.type = "checkbox";
+      send.checked = sends();
+      send.onchange = () => keepSends(send.checked);
+      label.append(send, el("span", null, `Send to ${agent.title}`));
+      row.append(label);
+    }
+    row.append(post);
     form.append(text, row);
+    text.oninput = () => { post.disabled = !text.value.trim(); };
     // Enter posts it, as a chat's composer sends; Shift+Enter is a new line
     text.onkeydown = (e) => {
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
@@ -157,12 +197,17 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
     };
     form.onsubmit = async (e) => {
       e.preventDefault();
-      if (!text.value.trim()) return text.focus();
+      const words = text.value.trim();
+      if (!words) return text.focus();
       post.disabled = true;
-      const body = replyTo ? { text: text.value, replyTo } : { text: text.value, target: w.pick };
-      const ok = await act(w, "POST", `/api/f/${seg(w.name)}/comments`, body, "The comment was not saved");
-      post.disabled = false;
-      if (ok) onDone(true);
+      const body = replyTo ? { text: words, replyTo } : { text: words, target: w.pick };
+      const made = await act(w, "POST", `/api/f/${seg(w.name)}/comments`, body, "The comment was not saved");
+      if (!made) {
+        post.disabled = false;
+        return;
+      }
+      if (agent && send?.checked && Number.isInteger(made.id)) tell(w, agent, made, words);
+      onDone(true);
     };
     requestAnimationFrame(() => text.focus());
     return form;
@@ -441,6 +486,11 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
       chip(w);
     }
   });
+
+  // a press anywhere else in the shell closes a box (its words not sent)
+  addEventListener("pointerdown", (e) => {
+    for (const w of windows.values()) if (w.box && !w.box.contains(e.target) && !w.button?.contains(e.target)) closeBox(w);
+  }, true);
 
   // C in the shell, not typing and with no modifier: comment mode on or off
   const typing = (el) => !!el?.closest?.("input, textarea, select, [contenteditable]:not([contenteditable=false])");
