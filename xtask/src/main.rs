@@ -324,11 +324,13 @@ fn dev(args: &[String]) -> Result<()> {
     let macrofiche_dir = devstack::repo_root().join("target/devstack/macrofiche");
     let workos_users = devstack::repo_root().join("target/devstack/workos.json");
     if clean {
-        let _ = std::fs::remove_file(&state);
-        // dev's own macrofiche, never an external store: that is not dev's
-        // to clear
-        if macrofiche_dir.exists() {
-            std::fs::remove_dir_all(&macrofiche_dir).with_context(|| format!("clear {}", macrofiche_dir.display()))?;
+        // the fake's and dev's own macrofiche's repos, never an external
+        // store's, wherever it keeps them
+        if args.codestore.cleared_by_clean() {
+            let _ = std::fs::remove_file(&state);
+            if macrofiche_dir.exists() {
+                std::fs::remove_dir_all(&macrofiche_dir).with_context(|| format!("clear {}", macrofiche_dir.display()))?;
+            }
         }
         let _ = std::fs::remove_file(&workos_users);
         // the node's state too, before the fleet seeds its local store again

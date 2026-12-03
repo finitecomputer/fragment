@@ -64,6 +64,13 @@ impl Kind {
         }
     }
 
+    /// Whether `dev --clean` may clear this store's data: the fake's and
+    /// dev's own macrofiche are the dev stack's; an external store's data
+    /// is its own, whatever directory it keeps it in.
+    pub fn cleared_by_clean(self) -> bool {
+        self != Kind::External
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             Kind::Fake => "fake",
@@ -322,6 +329,8 @@ mod tests {
         for k in [Kind::Fake, Kind::Macrofiche, Kind::External] {
             assert_eq!(Kind::parse(k.name()).unwrap(), k);
         }
+        // `--clean` never clears a store the stack doesn't own
+        assert_eq!([Kind::Fake, Kind::Macrofiche, Kind::External].map(Kind::cleared_by_clean), [true, true, false]);
         for bad in ["", "Macrofiche", "code.storage", "fake "] {
             assert!(Kind::parse(bad).is_err(), "{bad:?}");
         }

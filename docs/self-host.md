@@ -481,8 +481,10 @@ is unchanged: it calls whatever `CODESTORAGE_API_URL` names.
   (`CODESTORAGE_API_URL`, `CODESTORAGE_ORG`, the key's file
   `CODESTORAGE_PRIVATE_KEY_FILE`): a box's own macrofiche, run as a
   service of its own so that a stack's restart is not the store's. A cell
-  remembers each fragment's repo, so a stack switched between stores
-  takes `--clean`.
+  remembers each fragment's repo, so a dev stack switched between stores
+  takes `--clean`, which clears the cell's state and OpenBao's too: a
+  throwaway dev stack's, never a box's. `--clean` clears the fake's and
+  dev's own macrofiche's repos, never an external store's.
 - **The e2e:** `FRAGMENT_E2E_CODESTORE=macrofiche` starts it on the run's
   scratch. The lanes read it through its API; a check that pulls one of
   the fake's levers (an outage, a held or failed call, latency, request

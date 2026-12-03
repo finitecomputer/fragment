@@ -56,5 +56,6 @@ Cloudflare":
 ## Still to write
 
 - A step-by-step guide for a fresh account, proven from an empty one
-  (FIN-338), with a check after each step as bare-metal.md has.
+  (FIN-338), with a check after each step as
+  [self-host/install.md](self-host/install.md) has.
 - A restore drill into an empty account (FIN-339).
