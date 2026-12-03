@@ -62,6 +62,8 @@ scan() {
   echo "$image, $what: exit $code, ${bytes:-no} bytes read, ${errors:-unreadable} errors, ${skipped:-unreadable} files skipped (logged), $matches matches, $unlisted not on the list"
   # as the list's lines, never a value; each marked when its file is listed, for another value
   awk -F'\t' 'FILENAME == ARGV[1] { file[$1 FS $3] = 1; next } { print "  - " $1 " " $2 " " $3 (($1 FS $3) in file ? "   (a listed file, another value)" : "") }' "$work/allowed.tsv" "$out.unlisted"
+  # each file it skipped (logged), by name and the type it took it for
+  jq -rnR '[inputs | fromjson? | select((.msg // "") | startswith("skipping"))] | .[:20][] | "  ~ \(.msg)\(if .ext then " (" + .ext + ")" else "" end): \(.path // .file // "?")"' "$out.log"
   # the scanner's own words for an error (its messages, fixed in its code), never its details
   jq -rnR '[inputs | fromjson? | select((.level // "") | startswith("error")) | .msg] | group_by(.) | .[] | "  ! \(length) x \(.[0])"' "$out.log"
   summary+=$'\n'"| $image | $what | ${bytes:-none} | ${errors:-?} | $matches | $unlisted |"

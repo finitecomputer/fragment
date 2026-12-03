@@ -19,12 +19,21 @@
 # scan no longer matches (its run says how many) can go.
 
 # Debian's packages: dpkg's checksums and package index (a checksum beside a
-# package's name), strings in Debian's libraries and programs, and example
-# URLs in Debian's documentation and its Perl and Python modules.
+# package's name), strings in Debian's libraries and programs (GnuTLS's
+# built-in self-test keys, Chromium's strings), and example URLs in
+# Debian's documentation and its Perl and Python modules.
 Gitlab 096d3b0fd9eeb101c8339c84fa50a3bfa3f16c173f9ee6afed93f93c50f33fa8 /usr/bin/xfce4-panel
 TLy 75b31fb1f8948787605d7b3e4f18631470731c4dd60740bb8ed8108f9e18456f /usr/lib/<arch>-linux-gnu/libgdk-3.so.0.2417.32
 Box 9756474ad1dca77cda335226593e50559ea321f26fb8a2ef91b0643296812070 /usr/lib/<arch>-linux-gnu/libgnutls.so.30.40.3
+PrivateKey d653005e4d23cf91e3572fe8148ab6db2e474924d9711838521d3ba352b193f5 /usr/lib/<arch>-linux-gnu/libgnutls.so.30.40.3
+PrivateKey f4b1de2f94f1df2d588ff6c18290e0f7f5091267b9ef0da8433c622bad3d127a /usr/lib/<arch>-linux-gnu/libgnutls.so.30.40.3
 Aiven a3caa7dff3e6fd48688a81f21b72e9105101d011bf3b8a536eab2aa72c29098b /usr/lib/<arch>-linux-gnu/libicudata.so.76.1
+Box 0e617bd1a7b3b2371100a11a21aeb94562c889edb3ecb7351f28b3170bce511f /usr/lib/chromium/chromium
+Box 1ebad6a85a4f3253addc781d07752590ef95500d4ce59d327550f1bf9459994b /usr/lib/chromium/chromium
+Box 5f3420e96627414b60805aa718c205a40854a654b04a69e621021483073cc69b /usr/lib/chromium/chromium
+Box 6cab8c4ab72f3239a447240ae53eba36fa0180eb1ec8b4914859bb4d98987b0a /usr/lib/chromium/chromium
+Box a3dbc7870ed69ce5a87ed2800ad4295864d1cf9fdd5d6bb3954d939c0b26f0b9 /usr/lib/chromium/chromium
+URI ae7c9f95165aff0b836da5283e9c119d1c8d7ad9d169aba95874044b1b03fd55 /usr/lib/chromium/chromium
 Box 2f9f8adf6b35dfbcf7abca7457383095ee2571eb4f7d76d36544bd8bfc5e3854 /usr/lib/chromium/libVkLayer_khronos_validation.so
 URI 8f2fad8d82532ee3267a29f1f4612bc68d8c248950e89a57ac3415c0548bf275 /usr/lib/python3/dist-packages/urllib3/util/__pycache__/url.cpython-313.pyc
 URI 8f2fad8d82532ee3267a29f1f4612bc68d8c248950e89a57ac3415c0548bf275 /usr/lib/python3/dist-packages/urllib3/util/url.py
@@ -72,6 +81,16 @@ PrivateKey 04df1da055de68c4fdf54cf420e51a1c70fe8eb1a2cbd3230e2abb4e84f9c654 /opt
 PrivateKey 46cc08406576a28fb17273d7c9f8ba183053d3e471b8394881ea615109ef5dd0 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/Protocol/test_ecdh.py
 PrivateKey 5d718c4beea8435cc1cc0a4970ca85bd20eeaa52d090a969f691d32281b07ea6 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/Protocol/test_ecdh.py
 PrivateKey 88e9c392c493b3f7fd569cd8339a4a33a3c2d77e897ed0ab91b2ff4efa341d57 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/Protocol/test_ecdh.py
+PrivateKey 50cd868e4ead130ab3e0527e925be235ce845c05fdd4941d5efd3bca88136ed3 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/__pycache__/test_import_DSA.cpython-314.pyc
+PrivateKey 406dedadf83d8e71d3afc00220c4135ad5fc4dda0a4172bfae148c88486258a4 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey 4db62d221de9872feab77ae6f510d1cde6e787aa5ea02c8c454cd2033e37510b /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey 4eb38012a32b8def50e7272147fd269bc60d0b10342696aec980e300b978b5b4 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey 79d5f34c679ffd6a55803adab3bfd0b71849b44d7a82f7bee5dd4c1ecba1bb85 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey 7f138328dd7a5a6708c86b13d46cc1bd3ee60d413b067078f518f89b65c750da /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey a35f78def0453aa13a0e62f1efd3918e7bd5d341a2c3483c8ebaa88192cc0c3c /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey be294d1fe8706d25b19a7c1118e065cd2ac603fb5c4b8971c25bb8660cb264e3 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey bf100ed75dc78c28e2e852b40c4c512197aa1f0e77739b6b16f8059494dd8d08 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey dc3ff4aacf6f348ef45945a88e569acaf5c63067e60276712983583956cd5c93 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
 PrivateKey 46852ee862d886933283b94f1c831dc64f392f5de58a61ae1de3d3ee21af0883 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/__pycache__/test_import_RSA.cpython-314.pyc
 PrivateKey 9f9e17d3992032cbc462cbf2e9587f6d3eb493146951b89f3c0622878a208b33 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/__pycache__/test_import_RSA.cpython-314.pyc
 PrivateKey a6acd9ab7009c797e538e70867f79da127065e3845b6c3d3ac340822438d2241 /opt/hermes/.venv/lib/python3.14/site-packages/Crypto/SelfTest/PublicKey/__pycache__/test_import_RSA.cpython-314.pyc
@@ -156,6 +175,16 @@ PrivateKey 04df1da055de68c4fdf54cf420e51a1c70fe8eb1a2cbd3230e2abb4e84f9c654 /opt
 PrivateKey 46cc08406576a28fb17273d7c9f8ba183053d3e471b8394881ea615109ef5dd0 /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/Protocol/__pycache__/test_ecdh.cpython-314.pyc
 PrivateKey 5d718c4beea8435cc1cc0a4970ca85bd20eeaa52d090a969f691d32281b07ea6 /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/Protocol/__pycache__/test_ecdh.cpython-314.pyc
 PrivateKey 88e9c392c493b3f7fd569cd8339a4a33a3c2d77e897ed0ab91b2ff4efa341d57 /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/Protocol/__pycache__/test_ecdh.cpython-314.pyc
+PrivateKey 50cd868e4ead130ab3e0527e925be235ce845c05fdd4941d5efd3bca88136ed3 /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/PublicKey/__pycache__/test_import_DSA.cpython-314.pyc
+PrivateKey 406dedadf83d8e71d3afc00220c4135ad5fc4dda0a4172bfae148c88486258a4 /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey 4db62d221de9872feab77ae6f510d1cde6e787aa5ea02c8c454cd2033e37510b /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey 4eb38012a32b8def50e7272147fd269bc60d0b10342696aec980e300b978b5b4 /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey 79d5f34c679ffd6a55803adab3bfd0b71849b44d7a82f7bee5dd4c1ecba1bb85 /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey 7f138328dd7a5a6708c86b13d46cc1bd3ee60d413b067078f518f89b65c750da /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey a35f78def0453aa13a0e62f1efd3918e7bd5d341a2c3483c8ebaa88192cc0c3c /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey be294d1fe8706d25b19a7c1118e065cd2ac603fb5c4b8971c25bb8660cb264e3 /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey bf100ed75dc78c28e2e852b40c4c512197aa1f0e77739b6b16f8059494dd8d08 /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
+PrivateKey dc3ff4aacf6f348ef45945a88e569acaf5c63067e60276712983583956cd5c93 /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/PublicKey/__pycache__/test_import_ECC.cpython-314.pyc
 PrivateKey 46852ee862d886933283b94f1c831dc64f392f5de58a61ae1de3d3ee21af0883 /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/PublicKey/__pycache__/test_import_RSA.cpython-314.pyc
 PrivateKey 9f9e17d3992032cbc462cbf2e9587f6d3eb493146951b89f3c0622878a208b33 /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/PublicKey/__pycache__/test_import_RSA.cpython-314.pyc
 PrivateKey a6acd9ab7009c797e538e70867f79da127065e3845b6c3d3ac340822438d2241 /opt/hermes/uv-cache/archive-v0/*/Crypto/SelfTest/PublicKey/__pycache__/test_import_RSA.cpython-314.pyc
@@ -236,7 +265,9 @@ URI c6a5271c69474ff8581d9effc54698b90ca95e37e14c04f9487df775d0034bd2 /opt/hermes
 URI df5d0c0b6699181dcdecf0b5d53d60b7bc18ad36a9d306faa058306242584253 /opt/hermes/gateway/platforms/__pycache__/base.cpython-314.pyc
 URI df5d0c0b6699181dcdecf0b5d53d60b7bc18ad36a9d306faa058306242584253 /opt/hermes/gateway/platforms/base.py
 Dockerhub 1705e9c660a330470572f8f9f1bc4be0a078670ffb5290307447c2c376b8e1a6 /opt/hermes/optional-skills/mlops/training/unsloth/references/llms-full.md
+Dockerhub 5079c3052054772fbea5d02edc85fe8b9a1a3d662f1bf0e9e3994683cb6fa36b /opt/hermes/optional-skills/mlops/training/unsloth/references/llms-full.md
 Dockerhub 1705e9c660a330470572f8f9f1bc4be0a078670ffb5290307447c2c376b8e1a6 /opt/hermes/optional-skills/mlops/training/unsloth/references/llms-txt.md
+Dockerhub 5079c3052054772fbea5d02edc85fe8b9a1a3d662f1bf0e9e3994683cb6fa36b /opt/hermes/optional-skills/mlops/training/unsloth/references/llms-txt.md
 URI fd73a17568798cf91bb8eb66cac520c44f15018594616b1e19f8342f11deb808 /opt/hermes/optional-skills/research/scrapling/SKILL.md
 CloudflareApiToken 408f6a85560e938e039a1c9e1bc890336b44c9281acf4aec9104fc6c050ddb7d /opt/hermes/plugin-catalog/cloudflare-sandbox.yaml
 CloudflareApiToken 0d75f13afc2b0bccc374512467b5b1db55009e67a2e369cd923f12ea79aec191 /opt/hermes/plugin-catalog/cloudflare-web-search.yaml
@@ -247,9 +278,13 @@ Deepgram 93c29e9a16c60609660924910d3b4c6e72c20708777bebeed29a7828f5e6728b /opt/h
 GitHubOauth2 f294d741f57f261ef3113a2b7f9234952b190e443ba71e0218a6bdec4db24c9f /opt/hermes/plugin-catalog/soloknuckle.yaml
 URI eb741ce369faae1c3c53abe163fc742c483e1547488a709534c77cbd9377b6a4 /opt/hermes/tests-js/bundle-inputs.test.mjs
 
-# Programs the image downloads or builds from public source: gws (Google's
-# Workspace CLI release) and sandbox-shim (Cloudflare's sandbox SDK): a
-# 32-character string in the binary beside "box" (as in sandbox, inbox).
+# Programs the image downloads, at pinned releases, or builds from public
+# source: gws (Google's Workspace CLI), cua-driver, simplex-chat, and
+# sandbox-shim (Cloudflare's sandbox SDK): strings in the binary a
+# detector reads as a key, such as a 32-character string beside "box" (as
+# in sandbox, inbox, checkbox).
+ProtocolsIO 501787a260f294916c7b493eb198a8c7a52e75b75183f539a59435c6331c2d32 /opt/fragment/bin/simplex-chat
+ProtocolsIO cbb407c553d4df8347de226ae503d31e44acc0991bc6a031a48cfb1f80745c73 /opt/fragment/bin/simplex-chat
 Box 12fa47bafdaa96c54e5a52373de8e19e4a1dbb25176874ae5664b23b916b6929 /opt/gws/gws
 Box 2d45c6344ff9b27e1ec5f7f1c38d3c4a216d80156a237d9650f3bd6bd2728e3a /opt/gws/gws
 Box 39153fa5cdd8129fb9448bc4711f7189636be9566f33b4cc449ed5e319fdc526 /opt/gws/gws
@@ -272,6 +307,25 @@ Box e594bbc20f4f78072793afcc88306465eb11b5f39d9df2bd3c5f5ab6d03d2afa /opt/gws/gw
 Box e8215c62191fb17aff2beb49d8cd6114d3f6816e8002ab714cde0cc6ca8667c7 /opt/gws/gws
 Box ecb97e08877e73961c61a7cc0ec60fd4d637f61d71557f55fd388dfff9ab55f6 /opt/gws/gws
 Box f2bd3741788bdde0ae4301724671a79eabef862c26eef560dd51f11d65c3fa91 /opt/gws/gws
+Box 1820e2daff0c8669ba3c2cd97d04b98f5a21a8696f5d49cedbe372cf7104ef30 /usr/local/bin/cua-driver
+Box 1b767d7fb53e0a97359f9e215dab9c320e5f89ffc5e6453139f8e17eb56696a4 /usr/local/bin/cua-driver
+Box 1e9cba73a008ff5adec0b4a628063b6fc3049b740590d4a7e309db2a1d5a6266 /usr/local/bin/cua-driver
+Box 5add06a81f072406060cbd9f3a350374bba9daaa609dd80c9d0707bd61f91b35 /usr/local/bin/cua-driver
+Box 5dfa99488db04a0fd98596dc502aa63b13091438fc84e570c84235356fd419b1 /usr/local/bin/cua-driver
+Box 642c4dff6b581bc787e9f7cc506122c27c50b8b2f38c9a4c632d0ae1b7cf9692 /usr/local/bin/cua-driver
+Box 65e717af82d54b6eea12e33083398dd157b36f2989d0f5643b96ddfe1096a992 /usr/local/bin/cua-driver
+Box 713a5b40d07d03164b2e2e51f60e7f78d66bcc321c4b3a586cf234f85c5adb67 /usr/local/bin/cua-driver
+Box 7234eb9ebaad4e87409fe26ac7968c587a60c3b4c3f3b539853ea6dcd65c5a86 /usr/local/bin/cua-driver
+Box 7d196cc068bad3a900d67d8e91cf8eefa783e8e14ed2213e4703f778e491e6b5 /usr/local/bin/cua-driver
+Box 8709ae71464f4457f8f7c72f75d2195b70354056f00b2fe181ca1e4f7b475536 /usr/local/bin/cua-driver
+Box 923b95c56dd89d947d82e977c6f85a599e3a4fcf9e56d1bb91b9ac410ce1b9b0 /usr/local/bin/cua-driver
+Box bd14610ad9cca8abfa1e4f322bcaa766c1ae2f4012848ad019524924bf228d80 /usr/local/bin/cua-driver
+Box c37951e007c6fbc831f6037bff7ff3b6da02d7d9cb39f7f96fa514fca3229e37 /usr/local/bin/cua-driver
+Box cc5ab08a171a073d11bb57ced751c4e953ee30b91aa2e4785d1410a341a77918 /usr/local/bin/cua-driver
+Box da09dd8547607ded21aa6ced2494a905c7b801ef7aa7d2eca6ab9e6231489463 /usr/local/bin/cua-driver
+Box ed3c515074e9fa20f380fcb651bcfb2decfcce0a730ee865a9272b053b6f98ab /usr/local/bin/cua-driver
+BoxOauth 977412bd73db8120fee7e7cbd27acb73575d9ef7e0dc1b1c179419d61f65f37d /usr/local/bin/cua-driver
+BoxOauth fe0805d29f73717e787b737a2aa601da2e502b7a8a2e774c9785181262fa8db8 /usr/local/bin/cua-driver
 Box 06f0bb870adc3f3d6a74331a4145400bc19f62033ec420a0a7424d5170aa5851 /usr/local/bin/sandbox-shim
 Box 095edaa13a31125d1c38271c565876e4abde93c82ec6e949d4987481614cba76 /usr/local/bin/sandbox-shim
 Box 0be8fe77d01bc1358f253474c3d4429cff639e5745944364f00e9a5ad46b80c4 /usr/local/bin/sandbox-shim

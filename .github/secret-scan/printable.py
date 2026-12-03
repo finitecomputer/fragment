@@ -8,10 +8,11 @@ trufflehog's docker source skips, without a word, a file over 50 MiB and
 a file whose content it takes for media, a font, a PDF, an SVG or a
 binary (a shared library, an executable, compiled code: pkg/common's
 lists, by the type its handler sniffs): Codex on #1675. As text, each is
-read: each rendering opens with a line of its own, so no type's magic
-number leads it, and "<svg", which marks an SVG anywhere in a file's
-first bytes, is broken. A text file renders as itself, so a match in one
-is the triple the docker source found.
+read: each rendering opens with a plain lead longer than the bytes the
+handler sniffs (3072, mimetype's), so it takes every rendering for plain
+text whatever follows (run 47053438557: a lead of one line still let 9
+files be taken for another type). A text file renders as itself, so a
+match in one is the triple the docker source found.
 
     printable.py <image.tar> <root>
 """
@@ -23,7 +24,10 @@ import sys
 import tarfile
 
 RUNS = re.compile(rb"[\t\x20-\x7e]{4,}")
-HEAD = b"printable text:\n"
+SNIFFED = 3072  # trufflehog 3.99.9's handlers: the bytes mimetype reads to name a type
+HEAD = b"printable text, its lead plain to the type sniffer:\n" + b"-" * 63 + b"\n"
+HEAD += (b"-" * 63 + b"\n") * (SNIFFED // 64 + 2 - HEAD.count(b"\n"))
+assert len(HEAD) > SNIFFED
 
 image, root = sys.argv[1], sys.argv[2]
 files = read = written = 0
@@ -45,7 +49,7 @@ with tarfile.open(image) as outer:
                 runs = RUNS.findall(data)
                 if not runs:
                     continue
-                text = HEAD + b"\n".join(runs).replace(b"<svg", b"< svg") + b"\n"
+                text = HEAD + b"\n".join(runs) + b"\n"
                 to = os.path.join(root, str(index), path)
                 os.makedirs(os.path.dirname(to), exist_ok=True)
                 with open(to, "wb") as copy:
