@@ -253,15 +253,16 @@ Each one deletes data ([operate.md](operate.md#never-run-these)).
    now, before anyone looks the names up. A name looked up before its
    record exists is remembered as missing for up to an hour.
 2. **Install lego,** the certificate tool, in the box: version 5.8.2 or a
-   later 5.x, from its GitHub releases, checked against its
-   `checksums.txt`:
+   later 5.x, from its GitHub releases. The last command installs it only
+   if the archive's checksum matches the release's `checksums.txt`; on a
+   mismatch it prints `FAILED` and installs nothing:
 
    ```sh
-   cd /tmp && V=5.8.2
-   curl -fLO https://github.com/go-acme/lego/releases/download/v$V/lego_v${V}_linux_arm64.tar.gz
+   cd /tmp && V=5.8.2 && F=lego_v${V}_linux_arm64.tar.gz
+   curl -fLO https://github.com/go-acme/lego/releases/download/v$V/$F
    curl -fLO https://github.com/go-acme/lego/releases/download/v$V/lego_${V}_checksums.txt
-   sha256sum -c --ignore-missing lego_${V}_checksums.txt
-   tar -xzf lego_v${V}_linux_arm64.tar.gz lego && sudo install -m 0755 lego /usr/local/bin/lego
+   grep " $F\$" lego_${V}_checksums.txt | sha256sum -c - \
+     && tar -xzf "$F" lego && sudo install -m 0755 lego /usr/local/bin/lego
    ```
 
 3. **Give it your DNS host's token,** readable by root only. Paste the
@@ -300,25 +301,31 @@ Each one deletes data ([operate.md](operate.md#never-run-these)).
 
 5. **Write the renewal script,** `/usr/local/sbin/fragment-box-cert`
    (mode 0755, with `sudo`). It runs lego, which renews only when the
-   certificate is due (about a third of its life left), then installs a
-   new certificate for nginx and reloads nginx. It fails if nginx's
-   certificate expires within a day:
+   certificate is due (about a third of its life left), and installs a
+   new certificate for nginx. Then it asks nginx, on 127.0.0.1:443, which
+   certificate it serves, and reloads nginx until that is the new one, so
+   a reload that failed is done again on the next run. It fails if lego
+   fails, if nginx's configuration doesn't load, or if the certificate
+   nginx serves expires within a day:
 
    ```bash
    #!/bin/bash
    # Gets the box's certificate, or renews it when it's due (lego decides),
-   # then gives a new one to nginx: checked, installed, nginx reloaded.
+   # installs a new one for nginx, and reloads nginx until nginx serves it.
    # fragment-box-cert.service runs it, with /etc/fragment-box/cert.env.
    set -euo pipefail
    crt=$LEGO_PATH/certificates/$LEGO_CERT_NAME.crt
    key=$LEGO_PATH/certificates/$LEGO_CERT_NAME.key
    dir=/etc/nginx/fragment
+   # nginx is asked for the first of your names that isn't a wildcard
+   name=$(tr ',' '\n' <<<"$LEGO_DOMAINS" | grep -v '^\*' | head -n 1)
+   [ -n "$name" ] || { echo "LEGO_DOMAINS names no host without a wildcard" >&2; exit 1; }
+   served() { openssl s_client -connect 127.0.0.1:443 -servername "$name" </dev/null 2>/dev/null | openssl x509 2>/dev/null || true; }
+   fingerprint() { openssl x509 -noout -fingerprint -sha256 2>/dev/null || true; }
 
    lego run
 
-   if cmp -s "$crt" "$dir/fullchain.pem" && cmp -s "$key" "$dir/key.pem"; then
-     echo "nginx already has the current certificate"
-   else
+   if ! cmp -s "$crt" "$dir/fullchain.pem" || ! cmp -s "$key" "$dir/key.pem"; then
      # valid now, and the key is the certificate's own
      openssl x509 -in "$crt" -noout -checkend 0
      [ "$(openssl x509 -in "$crt" -noout -pubkey | openssl sha256)" = "$(openssl pkey -in "$key" -pubout | openssl sha256)" ]
@@ -326,13 +333,34 @@ Each one deletes data ([operate.md](operate.md#never-run-these)).
      install -m 0600 "$key" "$dir/key.pem.new"
      mv -f "$dir/fullchain.pem.new" "$dir/fullchain.pem"
      mv -f "$dir/key.pem.new" "$dir/key.pem"
-     nginx -t
-     systemctl try-reload-or-restart nginx
      echo "installed: $(openssl x509 -in "$dir/fullchain.pem" -noout -serial -enddate | tr '\n' ' ')"
    fi
 
-   # fails while nginx's certificate expires within a day
-   openssl x509 -in "$dir/fullchain.pem" -noout -checkend 86400
+   # nginx's whole configuration, which must load
+   config=$(nginx -T 2>/dev/null) || { nginx -t; exit 1; }
+   if ! grep -qF "$dir/fullchain.pem" <<<"$config"; then
+     echo "nginx doesn't use $dir yet (Step 8): it serves this certificate once it does"
+     openssl x509 -in "$dir/fullchain.pem" -noout -checkend 86400
+     exit 0
+   fi
+
+   # what nginx serves is what counts: reload it until that is this certificate
+   want=$(fingerprint < "$dir/fullchain.pem")
+   if [ "$(served | fingerprint)" = "$want" ]; then
+     echo "nginx already serves the current certificate"
+   else
+     systemctl reload-or-restart nginx
+     # bounded: a reload takes effect within moments
+     for _ in $(seq 20); do
+       [ "$(served | fingerprint)" = "$want" ] && break
+       sleep 0.5
+     done
+   fi
+   now=$(served)
+   [ "$(fingerprint <<<"$now")" = "$want" ] || { echo "nginx doesn't serve $dir/fullchain.pem on 127.0.0.1:443 for $name" >&2; exit 1; }
+   echo "nginx serves: $(openssl x509 -noout -serial -enddate <<<"$now" | tr '\n' ' ')"
+   # fails while the certificate nginx serves expires within a day
+   openssl x509 -noout -checkend 86400 <<<"$now"
    ```
 
 6. **Write its service and timer.**
@@ -383,7 +411,7 @@ Each one deletes data ([operate.md](operate.md#never-run-these)).
    sudo chmod 0755 /usr/local/sbin/fragment-box-cert
    sudo systemctl daemon-reload
    sudo systemctl start fragment-box-cert       # takes a minute or two
-   journalctl -u fragment-box-cert -n 20        # ends with "installed: serial=..."
+   journalctl -u fragment-box-cert -n 20        # "installed: serial=...", then that nginx doesn't use it yet
    sudo systemctl enable --now fragment-box-cert.timer
    ```
 
@@ -394,8 +422,8 @@ Each one deletes data ([operate.md](operate.md#never-run-these)).
 - `sudo openssl x509 -in /etc/nginx/fragment/fullchain.pem -noout -enddate
   -ext subjectAltName` names all three names;
 - `systemctl list-timers fragment-box-cert.timer` shows its next run;
-- `sudo systemctl start fragment-box-cert` again prints "nginx already has
-  the current certificate" in its log: nothing was due.
+- `sudo systemctl start fragment-box-cert` again logs lego's "Skip
+  renewal": nothing was due.
 
 ## Step 8. The front door
 
@@ -495,7 +523,9 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-box-
   certificate; the stack isn't running yet). It prints `200` after
   Step 11;
 - from another machine on your office network, Studio A's LAN address
-  refuses ports 443 and 8791.
+  refuses ports 443 and 8791;
+- in the box, `sudo systemctl start fragment-box-cert` logs "nginx
+  serves: serial=…": Step 7's certificate, and the renewal sees it.
 
 ## Step 9. Sign-in: tsidp and the door
 

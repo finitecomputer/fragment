@@ -102,7 +102,8 @@ journalctl -u fragment-box --since -1d | grep -c SELF-FENCE   # 0
 systemctl show fragment-box -p NRestarts                       # no higher than yesterday
 df -h /                                                        # under 70% used
 free -m                                                        # memory left in the box
-sudo openssl x509 -in /etc/nginx/fragment/fullchain.pem -noout -enddate   # more than 14 days away
+echo | openssl s_client -connect 127.0.0.1:443 -servername chat.example.net 2>/dev/null \
+  | openssl x509 -noout -enddate                                # what nginx serves: more than 14 days away
 systemctl is-failed fragment-box-cert                          # inactive, not failed
 systemctl show -p Result fragment-box-backup fragment-box-backup-tidy  # Result=success twice
 ```
@@ -371,16 +372,18 @@ renewal:
 - the service runs `/usr/local/sbin/fragment-box-cert`, with lego's
   settings from `/etc/fragment-box/cert.env`. lego renews only when the
   certificate is due, with about a third of its life left. A renewed
-  certificate is checked, installed in `/etc/nginx/fragment/`, and nginx
-  is reloaded;
-- the service fails if lego fails, or if nginx's certificate expires
-  within a day.
+  certificate is checked and installed in `/etc/nginx/fragment/`. Then
+  the service asks nginx which certificate it serves, and reloads nginx
+  until that is the new one, so a reload that failed is done again on
+  the next run;
+- the service fails if lego fails, if nginx's configuration doesn't
+  load, or if the certificate nginx serves expires within a day.
 
 In the box:
 
 ```sh
 systemctl list-timers fragment-box-cert.timer   # its next run
-journalctl -u fragment-box-cert -n 30           # its last run: "installed" or "already has"
+journalctl -u fragment-box-cert -n 30           # its last run, ending "nginx serves: serial=..."
 sudo systemctl start fragment-box-cert          # run it now
 ```
 
