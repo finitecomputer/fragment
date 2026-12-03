@@ -43,6 +43,12 @@ const REDIRECTS_MAX: usize = 10;
 /// Environment variable pointing to the computer's multi-account connections
 /// catalog (`connections.json`), containing placeholders and metadata.
 pub const CONNECTIONS_FILE_ENV: &str = "FRAGMENT_CONNECTIONS_FILE";
+/// Optional environment variable pointing to the runtime readiness file
+/// (`ready.json`) written outside `/data` by hermes-boot. When set, explicit
+/// account selection refuses while the agent is not listed as ready (e.g.
+/// when a read-only profile filesystem prevented replacing or unlinking a
+/// stale connections catalog).
+pub const READY_FILE_ENV: &str = "FRAGMENT_READY_FILE";
 /// Environment variable selecting a specific account for `fragment connection call`.
 pub const CONNECTION_ACCOUNT_ENV: &str = "FRAGMENT_CONNECTION_ACCOUNT";
 
@@ -161,6 +167,19 @@ fn is_placeholder(provider: &str, v: &str) -> bool {
 /// Reads the multi-account connection catalog (`FRAGMENT_CONNECTIONS_FILE`)
 /// for `provider`. Returns empty when no catalog file is present.
 pub fn catalog_accounts(provider: &str, vars: &[(String, String)]) -> Result<Vec<CatalogAccount>, Refused> {
+    if let Some(ready_path) = vars.iter().find(|(n, _)| n == READY_FILE_ENV).map(|(_, v)| v.trim()).filter(|v| !v.is_empty()) {
+        let agent = vars.iter().find(|(n, _)| n == "FRAGMENT_AS_AGENT").map(|(_, v)| v.trim()).filter(|v| !v.is_empty());
+        let ready = agent.is_some_and(|frag| {
+            std::fs::read_to_string(ready_path)
+                .ok()
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|v| v["runtimes"][frag].as_str().map(|r| !r.is_empty()))
+                .unwrap_or(false)
+        });
+        if !ready {
+            return Err(Refused::new(0, "not_connected", format!("{provider}'s connections catalog is refreshing; retry in a moment")));
+        }
+    }
     let Some(path) = vars.iter().find(|(n, _)| n == CONNECTIONS_FILE_ENV).map(|(_, v)| v.trim()).filter(|v| !v.is_empty()) else {
         return Ok(vec![]);
     };
@@ -1131,6 +1150,62 @@ mod tests {
         assert_eq!(select_account("google", "Équipe", &env).unwrap_err().code, "ambiguous_account");
         assert_eq!(select_account("google", "a@acme.fr", &env).unwrap().0, format!("fcx_google_{tag_a}"));
         assert_eq!(select_account("google", "data_2", &env).unwrap().0, format!("fcx_google_{tag_b}"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ready_file_gate_blocks_stale_catalog_until_recovery() {
+        let dir = folder("ready-gate");
+        let conn = dir.join("connections.json");
+        let ready = dir.join("ready.json");
+        let tag_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let tag_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        std::fs::write(
+            &conn,
+            json!({
+                "providers": {
+                    "google": [
+                        { "id": "data_a", "account": "a@acme.com", "nickname": "Work", "default": true, "placeholder": format!("fcx_google_{tag_a}") },
+                        { "id": "data_b", "account": "b@acme.com", "nickname": "Personal", "default": false, "placeholder": format!("fcx_google_{tag_b}") }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(&ready, json!({ "agents": ["juniper--k3x9"], "runtimes": { "juniper--k3x9": "hermes" } }).to_string()).unwrap();
+
+        let env = vars(&[
+            ("FRAGMENT_AS_AGENT", "juniper--k3x9"),
+            (CONNECTIONS_FILE_ENV, conn.to_str().unwrap()),
+            (READY_FILE_ENV, ready.to_str().unwrap()),
+        ]);
+        assert_eq!(select_account("google", "Work", &env).unwrap().0, format!("fcx_google_{tag_a}"));
+
+        // Stale connections.json (Work -> A) remains completely readable on disk,
+        // while ready.json drops the agent during a failed catalog refresh.
+        std::fs::write(&ready, json!({ "agents": ["juniper--k3x9"], "runtimes": {} }).to_string()).unwrap();
+        let err = select_account("google", "Work", &env).unwrap_err();
+        assert_eq!(err.code, "not_connected");
+        assert!(err.message.contains("refreshing"), "{err:?}");
+        assert_eq!(accounts_json("google", &env).unwrap_err().code, "not_connected");
+
+        // After retry writes fresh Work -> B and restores ready.json, selection resolves B.
+        std::fs::write(
+            &conn,
+            json!({
+                "providers": {
+                    "google": [
+                        { "id": "data_a", "account": "a@acme.com", "nickname": "Archive", "default": true, "placeholder": format!("fcx_google_{tag_a}") },
+                        { "id": "data_b", "account": "b@acme.com", "nickname": "Work", "default": false, "placeholder": format!("fcx_google_{tag_b}") }
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(&ready, json!({ "agents": ["juniper--k3x9"], "runtimes": { "juniper--k3x9": "hermes" } }).to_string()).unwrap();
+        assert_eq!(select_account("google", "Work", &env).unwrap().0, format!("fcx_google_{tag_b}"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

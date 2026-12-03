@@ -213,12 +213,28 @@ sel = os.environ.get("GOOGLE_ACCOUNT", "").strip()
 if not sel:
     print("GOOGLE_ACCOUNT is set but empty; unset it to use the default account", file=sys.stderr)
     sys.exit(2)
+ready_path = os.environ.get("FRAGMENT_READY_FILE", "").strip()
+agent_id = os.environ.get("FRAGMENT_AS_AGENT", "").strip()
+if ready_path:
+    try:
+        with open(ready_path, "r", encoding="utf-8") as rf:
+            ready_data = json.load(rf)
+        runtimes = ready_data.get("runtimes")
+        if not isinstance(runtimes, dict) or not agent_id or not runtimes.get(agent_id):
+            raise ValueError("not ready")
+    except Exception:
+        print(f"GOOGLE_ACCOUNT={sel!r} cannot be resolved: connections catalog is refreshing", file=sys.stderr)
+        sys.exit(2)
 path = os.environ.get("FRAGMENT_CONNECTIONS_FILE", "")
 if not path or not os.path.isfile(path):
     print(f"GOOGLE_ACCOUNT={sel!r} cannot be resolved: FRAGMENT_CONNECTIONS_FILE is not available", file=sys.stderr)
     sys.exit(2)
-with open(path, "r", encoding="utf-8") as f:
-    data = json.load(f)
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+except Exception:
+    print(f"GOOGLE_ACCOUNT={sel!r} cannot be resolved: FRAGMENT_CONNECTIONS_FILE is unreadable", file=sys.stderr)
+    sys.exit(2)
 accts = (data.get("providers") or {}).get("google") or []
 low = sel.lower()
 def label(a):
