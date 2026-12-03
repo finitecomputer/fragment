@@ -8,7 +8,7 @@
 //!   POST /api/test/ledger   {identity, op, …}: a lever on that person's ledger
 //!   POST /api/test/keys     {fragment, op, …}: seal or open as that fragment
 //!   POST /api/test/fragment {fragment, op, …}: a lever on that fragment
-//!   POST /api/test/computer {computer, op, …}: a lever on that computer (kill, saves, fail-saves, hang-backups, alive-check, always-on, fail-restore, fpac, fpac-head, fpac-saves, fpac-move-fail)
+//!   POST /api/test/computer {computer, op, …}: a lever on that computer (kill, saves, fail-saves, hang-backups, alive-check, always-on, fail-restore, fpac, fpac-head, fpac-saves, fpac-move-fail, clock)
 //!   POST /api/test/registry {…}: a lever on the registry (the whole deployment's)
 //!   POST /api/test/mail     {to, subject, text}: one message, as the platform sends it
 //!
@@ -44,6 +44,7 @@ use worker::*;
 
 use crate::config::Config;
 use crate::error::{CellError, CellResult};
+use crate::computer::calls::{self as computer_calls, ViewOwner};
 use crate::fragment::calls::{Call, FragmentLever, KeysLever, Whose};
 use crate::registry::calls;
 use crate::{ask_registry, check_name, json_answer, ledger, no_route, read_body, ReadJson};
@@ -200,7 +201,7 @@ pub async fn route(mut req: Request, env: &Env, cfg: &Config, rest: &[&str]) -> 
             /// `times` is `fail-saves`', `fail-starts`' and
             /// `fail-takeover-destroys`', `on` is `always-on`'s, `ms` is
             /// `hang-backups`', `alive-check`'s, `slow-tell`'s, `slow-start-tell`'s,
-            /// `stall-failing-start`'s and `alarm-in`'s, `freeze` is `alive-check`'s,
+            /// `stall-failing-start`'s, `alarm-in`'s and `clock`'s, `freeze` is `alive-check`'s,
             /// `generation` is `exit`'s, `agent`
             /// and `row` are `legacy-grants`', `provider` is `legacy-own-key`'s
             /// and `legacy-sign-in`'s, `key` is `legacy-own-key`'s,
@@ -260,9 +261,8 @@ pub async fn route(mut req: Request, env: &Env, cfg: &Config, rest: &[&str]) -> 
                 return Err(CellError::invalid("a computer's id is computer:<24 hex>"));
             }
             if cfg.levers_scoped {
-                let view = crate::computer::ask(env, &t.computer, "computer/view", &serde_json::json!({})).await?;
-                let owner = view["owner"].as_str().ok_or_else(|| CellError::host("the computer named no owner"))?;
-                if !is_e2e(env, owner).await? {
+                let view: ViewOwner = crate::computer::call_as(env, &t.computer, &computer_calls::View {}).await?;
+                if !is_e2e(env, &view.owner).await? {
                     return Err(CellError::new(ErrorCode::Forbidden, "on a preview, the computer levers reach e2e people's computers alone"));
                 }
             }
@@ -270,10 +270,10 @@ pub async fn route(mut req: Request, env: &Env, cfg: &Config, rest: &[&str]) -> 
                 // the runtime's own report that start `generation`'s
                 // container exited (`computer/exited`), sent as it sends it
                 let generation = t.generation.ok_or_else(|| CellError::invalid("exit names its generation"))?;
-                return json_answer(&crate::computer::ask(env, &t.computer, "computer/exited", &serde_json::json!({ "generation": generation })).await?);
+                return crate::json_response::json_passed(crate::computer::bytes(env, &t.computer, &computer_calls::Exited { generation }).await?);
             }
-            let asked = serde_json::json!({ "op": t.op, "times": t.times, "on": t.on, "ms": t.ms, "freeze": t.freeze, "agent": t.agent, "row": t.row, "provider": t.provider, "key": t.key, "month": t.month, "total": t.total, "free": t.free, "data": t.data, "save": t.save, "path": t.path, "head": t.head, "epoch": t.epoch, "step": t.step });
-            json_answer(&crate::computer::ask(env, &t.computer, "computer/test", &asked).await?)
+            let lever = computer_calls::Lever { op: t.op, times: t.times, on: t.on, ms: t.ms, freeze: t.freeze, agent: t.agent, row: t.row, provider: t.provider, key: t.key, month: t.month, path: t.path, total: t.total, free: t.free, data: t.data, save: t.save, head: t.head, epoch: t.epoch, step: t.step };
+            crate::json_response::json_passed(crate::computer::bytes(env, &t.computer, &lever).await?)
         }
         // the registry is the whole deployment's: a preview's is everyone's
         (Method::Post, ["registry"]) if cfg.levers_scoped => Err(no_route("/api/test/registry")),

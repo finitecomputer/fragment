@@ -18,6 +18,7 @@ use fragment_proto::org::{CompSeat, Comped, NamePayer, NewContentAdmin, SeatKind
 use fragment_proto::{limits, ErrorCode};
 use worker::{console_error, Env, Method, Request, Response};
 
+use crate::computer::calls as computer_calls;
 use crate::config::Config;
 use crate::error::{CellError, CellResult};
 use crate::orgs::{before, body, param};
@@ -27,6 +28,8 @@ use crate::registry::content::{ContentOf, MarkInvoiced, NominatePayer, OfferAdmi
 use crate::registry::orgs::{CompKind, CompSeatCall, EndComp, OrgOf};
 use crate::registry::trials::{TrialChange, TrialGet, TrialList, TrialNew};
 use crate::{ask_registry, json_answer, read_body};
+
+pub(crate) mod reads;
 
 /// The cell's binding to the admin Worker (cell/wrangler.jsonc `services`).
 const BINDING: &str = "ADMIN";
@@ -69,7 +72,7 @@ pub async fn route(mut req: Request, env: &Env) -> CellResult<Response> {
     let by = crate::orgs::operator(env, cfg, &req, &url, &bytes).await?;
     let url = &url;
     match (req.method(), rest) {
-        (Method::Get, ["health"]) => json_answer(&ask_registry(env, &admin::Health {}).await?),
+        (Method::Get, ["health"]) => json_answer(&reads::health(env).await?),
         (Method::Get, ["glance"]) => json_answer(&crate::glance::glance(env, cfg, url).await?),
         (Method::Post, ["seats"]) => {
             let comp: CompSeat = body(&bytes)?;
@@ -84,9 +87,9 @@ pub async fn route(mut req: Request, env: &Env) -> CellResult<Response> {
             json_answer(&ask_registry(env, &CompKind { by, seat: seat.to_string(), kind: set.kind }).await?)
         }
         (Method::Delete, ["seats", seat]) => json_answer(&ask_registry(env, &EndComp { by, seat: seat.to_string() }).await?),
-        (Method::Get, ["orgs"]) => json_answer(&ask_registry(env, &admin::Orgs { after: param(url, "after") }).await?),
+        (Method::Get, ["orgs"]) => json_answer(&reads::orgs(env, param(url, "after")).await?),
         (Method::Get, ["orgs", org]) => json_answer(&ask_registry(env, &OrgOf { by: None, org: Some(org.to_string()) }).await?),
-        (Method::Get, ["people"]) => json_answer(&ask_registry(env, &admin::People { q: param(url, "q"), after: param(url, "after") }).await?),
+        (Method::Get, ["people"]) => json_answer(&reads::people(env, param(url, "q"), param(url, "after")).await?),
         (Method::Get, ["people", person]) => json_answer(&person_page(env, person).await?),
         // FIN-352's census: reach open by link or public, counted (reach.rs)
         (Method::Get, ["people", person, "reach"]) => json_answer(&crate::reach::census(env, person).await?),
@@ -98,7 +101,7 @@ pub async fn route(mut req: Request, env: &Env) -> CellResult<Response> {
         (Method::Post, ["objects", class, "wake"]) => json_answer(&crate::routed::wake(env, class, body(&bytes)?).await?),
         (Method::Get, ["log"]) => {
             let before = param(url, "before").map(|b| b.parse::<u64>().map_err(|_| CellError::invalid("`before` is an entry's number"))).transpose()?;
-            json_answer(&ask_registry(env, &admin::Log { before }).await?)
+            json_answer(&reads::log(env, before).await?)
         }
         (Method::Post, ["trials"]) => json_answer(&ask_registry(env, &TrialNew { by, code: body(&bytes)? }).await?),
         (Method::Get, ["trials"]) => json_answer(&ask_registry(env, &TrialList {}).await?),
@@ -172,12 +175,12 @@ async fn person_page(env: &Env, person: &str) -> CellResult<serde_json::Value> {
     if !fragment_core::npub::is_identity(person) {
         return Err(CellError::new(ErrorCode::NotFound, format!("no person {person}")));
     }
-    let row = ask_registry(env, &admin::Person { person: person.to_string() }).await?;
+    let row = reads::person(env, person).await?;
     let ledger = crate::ledger::ask(env, person, &crate::ledger::Status {}).await.map_err(|e| CellError::new(e.code, e.message))?;
     let id = fragment_core::computer::default_computer_of(person);
-    let (computer, references) = match crate::computer::ask(env, &id, "computer/view", &serde_json::json!({})).await {
-        Ok(v) => (for_operators(v), crate::computer::ask(env, &id, "computer/references", &serde_json::json!({})).await?),
-        Err(e) if e.code == ErrorCode::NotFound => (serde_json::Value::Null, serde_json::Value::Null),
+    let (computer, references) = match crate::computer::call_as::<_, serde_json::Value>(env, &id, &computer_calls::View {}).await {
+        Ok(v) => (for_operators(v), Some(crate::computer::call(env, &id, &computer_calls::References {}).await?)),
+        Err(e) if e.code == ErrorCode::NotFound => (serde_json::Value::Null, None),
         Err(e) => return Err(e),
     };
     Ok(serde_json::json!({ "person": row, "ledger": ledger, "computer": computer, "references": references }))
@@ -193,7 +196,7 @@ async fn pin(env: &Env, by: &str, person: &str, bytes: &[u8]) -> CellResult<serd
     }
     let image = crate::computer::image_named(bytes)?;
     let id = fragment_core::computer::default_computer_of(person);
-    let view = crate::computer::ask(env, &id, "computer/pin", &serde_json::json!({ "image": image })).await.map_err(|e| match e.code {
+    let view = crate::computer::call_as::<_, serde_json::Value>(env, &id, &computer_calls::Pin { image: image.clone() }).await.map_err(|e| match e.code {
         ErrorCode::NotFound => CellError::new(ErrorCode::NotFound, format!("{person} has no computer yet")),
         _ => e,
     })?;
@@ -213,7 +216,7 @@ async fn start_from(env: &Env, by: &str, person: &str, bytes: &[u8]) -> CellResu
     }
     let save = crate::computer::save_named(bytes)?;
     let id = fragment_core::computer::default_computer_of(person);
-    let view = crate::computer::ask(env, &id, "computer/start-from", &serde_json::json!({ "save": save })).await.map_err(|e| match e.code {
+    let view = crate::computer::call_as::<_, serde_json::Value>(env, &id, &computer_calls::StartFrom { save }).await.map_err(|e| match e.code {
         ErrorCode::NotFound => CellError::new(ErrorCode::NotFound, format!("{person} has no computer yet")),
         _ => e,
     })?;

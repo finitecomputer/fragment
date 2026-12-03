@@ -101,9 +101,14 @@ one made earlier, it skips them, and you make your own.
   storage (step 3) even when an earlier import made it, in a notes
   folder of this import's own: what is kept there is never written over.
 - **Brains:** never copy into a brain an earlier import made by hand,
-  or make a second of one: keep a reference copy, and catch that brain
-  up from it (the profile's "Once you are in the real one"), which takes
-  only what changed since.
+  or make a second of one. Still extract a fresh reference copy and its
+  version record from this import's source for every brain in the
+  survey, replacing any older copy in `~/old-finite-brains/` (the
+  profile's "A brain you don't make"): an earlier copy may be older or
+  lack page versions, and once a move sends `done` its stage can't be
+  read again. Then catch any existing brain up from that fresh copy
+  (the profile's "Once you are in the real one"), which takes only what
+  changed since.
 - **Chats, memories, skills and routines** check themselves, below: the
   chats' import adds nothing twice, and you skip what you have.
 
@@ -268,7 +273,9 @@ grouped by its `why`, in plain words, with how many files and how large:
 
 **End the import with `done`.** After it, the stage can't be read again,
 so send it only once nothing reads the stage any more: the chats' import has
-finished (step 2) and `report.md` is written (step 8). Send it within a
+finished (step 2), every brain in the survey has been made or has a fresh
+reference copy and version record from this stage, and `report.md` is
+written (step 8). Send it within a
 day of the message, or the move is paused for Finite's team. Write in
 `progress.md` that you sent it.
 
@@ -282,8 +289,11 @@ curl -fsS -X POST -H "x-fragment-agent: $FRAGMENT_AS_AGENT" -H "content-type: ap
   "http://api.fragment.internal/api/migrations/stages/$stage/done"
 ```
 
-It answers the move's state, `retiring`: finite.computer now switches the
-old agent off for good. Then tell your owner as step 8 says.
+It answers the move's state, `retiring`: the old agent stays stopped and
+kept on finite.computer until Finite's team retires it (it can still be
+started again if anything needs fixing). Never tell your owner it is
+being switched off for good or already gone. Then tell your owner as
+step 8 says.
 
 When the import can't be finished (the stage can't be read, there isn't
 room, or the survey fails), say so in one line:
@@ -597,6 +607,9 @@ in), then the rest:
 - **What to choose**, when you were someone already: each place the old
   agent and you differed, and which they want; whether to take its old
   name and picture. Change nothing until they answer.
+- **The old agent** (in a move): it is stopped and kept on
+  finite.computer until Finite's team retires it; never say it is
+  switched off for good or gone.
 
 Write the full detail to `~/home-import/report.md` too, and mark every
 step done in `progress.md`. In a move, write `report.md` before your

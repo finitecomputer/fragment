@@ -12,10 +12,19 @@ description = "The fragment platform on Cloudflare Workers: the router and the D
 crate-type = ["cdylib"]
 
 [features]
-# The operators' admin Worker: this crate's build with another `fetch` and
-# no object class exported (src/lib.rs, "Two Workers, one crate"), into
-# build/admin (`cargo xtask build`), deployed from cell/wrangler.admin.jsonc.
+# One build at a time (src/lib.rs, "Two Workers, one crate"; `cargo xtask
+# build` makes each). The cell: its router and its objects.
+default = ["cell"]
+cell = []
+# The operators' admin Worker: another `fetch` and no object class
+# exported, into build/admin, deployed from cell/wrangler.admin.jsonc.
 admin = []
+# SearchIndex's own Wasm module in the cell's Worker, into
+# build/search-index, which cell/entry.mjs imports at its first object.
+search_index = []
+# The Computer's own Wasm module in the cell's Worker, into build/computer,
+# which cell/entry.mjs imports at its first object.
+computer = []
 
 [dependencies]
 # 0.8.5, not 0.8.6: 0.8.6 is younger than the two-week dependency cooldown.

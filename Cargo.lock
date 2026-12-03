@@ -607,6 +607,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "fragment-box"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "fragment-core",
+ "fragment-devstack",
+ "fragment-fakes",
+ "fragment-identity-door",
+ "fragment-nip98",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "fragment-cli"
 version = "0.15.0"
 dependencies = [
@@ -671,11 +687,14 @@ name = "fragment-devstack"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "flate2",
  "fragment-core",
+ "fragment-fakes",
  "fragment-proto",
  "httparse",
  "libc",
+ "p256",
  "reqwest",
  "rusqlite",
  "serde_json",
@@ -702,6 +721,7 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "serde_json",
+ "sha1",
  "sha2",
  "tar",
  "tungstenite",
@@ -3089,6 +3109,8 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "flate2",
+ "fragment-box",
  "fragment-core",
  "fragment-devstack",
  "fragment-fakes",
@@ -3101,7 +3123,9 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+ "sha2",
  "syn 2.0.119",
+ "tar",
 ]
 
 [[package]]

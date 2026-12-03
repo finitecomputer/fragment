@@ -214,6 +214,7 @@ pub(crate) async fn names(env: &Env, person: &str, agents: &[(String, String)]) 
 /// `person`'s own keys for `providers` (a catalog's `own` rows), each
 /// opened or none, in the order asked: for their agent's request their
 /// computer is swapping, never anyone else.
+#[cfg(feature = "computer")]
 pub(crate) async fn own_keys(env: &Env, person: &str, providers: &[&str]) -> CellResult<Vec<Option<String>>> {
     crate::routed::ask_object(env, "VAULT", person, "vault/own-keys", &providers).await
 }
@@ -229,6 +230,7 @@ pub(crate) async fn own_put(env: &Env, person: &str, provider: &str, put: &impl 
 /// The own keys `person`'s computer kept before the move, handed to their
 /// Vault (M16): the providers it took, each where its person had set or
 /// removed none since.
+#[cfg(feature = "computer")]
 pub(crate) async fn hand_over(env: &Env, person: &str, keys: &[Handed]) -> CellResult<Vec<String>> {
     crate::routed::ask_object(env, "VAULT", person, "vault/own-handover", &keys).await
 }
@@ -241,6 +243,7 @@ pub(crate) async fn sign_in(env: &Env, person: &str, provider: &str) -> CellResu
 
 /// Every own-key sign-in under way in `person`'s Vault put past its time
 /// (a test fleet's lever, through their computer's): how many.
+#[cfg(feature = "computer")]
 pub(crate) async fn expire_sign_ins(env: &Env, person: &str) -> CellResult<u64> {
     crate::routed::ask_object(env, "VAULT", person, "vault/expire-sign-ins", &()).await
 }
@@ -248,6 +251,7 @@ pub(crate) async fn expire_sign_ins(env: &Env, person: &str) -> CellResult<u64> 
 /// `person`'s Vault wiped as a release from before asks wipes it (a test
 /// fleet's lever, through their computer's: a rollback's wipe): its tables
 /// made again, its asks left. How many it left.
+#[cfg(feature = "computer")]
 pub(crate) async fn wipe_as_before(env: &Env, person: &str) -> CellResult<u64> {
     crate::routed::ask_object(env, "VAULT", person, "vault/wipe-as-before", &()).await
 }
@@ -498,7 +502,7 @@ pub(crate) async fn notices(env: &Env, person: &str, fields: bool) -> CellResult
 }
 
 // exported by the cell's build alone (lib.rs, "Two Workers, one crate")
-#[cfg_attr(not(feature = "admin"), durable_object)]
+#[cfg_attr(feature = "cell", durable_object)]
 pub struct VaultCell {
     state: State,
     env: Env,
@@ -526,7 +530,7 @@ struct KeptAsk {
 /// The prefix of each kept ask's key.
 const ASK_KEY: &str = "ask:";
 
-#[cfg(not(feature = "admin"))]
+#[cfg(feature = "cell")]
 impl DurableObject for VaultCell {
     fn new(state: State, env: Env) -> Self {
         let raw: JsValue = state._inner().into();

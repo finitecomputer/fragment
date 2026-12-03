@@ -70,7 +70,7 @@ person's fragment so labelled.
 | `POST /api/test/keys` | `{fragment, op, plaintext \| sealed}` |
 | `POST /api/test/list` | `{identity, op}` |
 | `POST /api/test/fragment` | `{fragment, op, …}` |
-| `POST /api/test/computer` | `{computer, op, times?, on?, ms?, freeze?, offsetMs?, generation?, agent?, row?, provider?, key?, total?, free?, data?, save?, head?, epoch?, step?}` (`fpac` reads a disk's row, its last fallback and its move's state; `fpac-head {head}`, asleep, makes `head` its newest; `fpac-objects {epoch}` lists what that life put in the bucket; `fpac-status` reads its running daemon's count, which `kill` reads too, just before its signal; `fpac-saves`, on a computer made on a disk and never started, makes it one with saves, as one made before its deployment put computers on disks; `fpac-move-fail {step}` fails its next move onto a disk at `copy`, `flush`, `mismatch`, `check` or `cut`; `stored {ms?, on?}` reads its count of what it keeps; `ms` puts its last count that much earlier and, as `on: true`, has its alarm count and send at once; `on: false` counts here instead, keeping the row owed) |
+| `POST /api/test/computer` | `{computer, op, times?, on?, ms?, freeze?, offsetMs?, generation?, agent?, row?, provider?, key?, total?, free?, data?, save?, head?, epoch?, step?}` (`fpac` reads a disk's row, its last fallback and its move's state; `fpac-head {head}`, asleep, makes `head` its newest; `fpac-objects {epoch}` lists what that life put in the bucket; `fpac-status` reads its running daemon's count, which `kill` reads too, just before its signal; `fpac-saves`, on a computer made on a disk and never started, makes it one with saves, as one made before its deployment put computers on disks; `fpac-move-fail {step}` fails its next move onto a disk at `copy`, `flush`, `mismatch`, `check` or `cut`; `stored {ms?, on?}` reads its count of what it keeps; `ms` puts its last count that much earlier and, as `on: true`, has its alarm count and send at once; `on: false` counts here instead, keeping the row owed; `clock {ms?}`, a local fleet's alone (403 on a branch, whose computers bill real time), moves the computer's clock on `ms` as that much time passing would, and reads `{now, offset, alarm}` on it: everything the computer decides by reads its clock (its lifecycle, its alarm, its saves' and counts' times, the levers' waits, its container host's bounds), so a test drives a deadline rather than wait it out; `saves` reads its `now` and `alarm` too) |
 | `POST /api/test/door` | `{door, op, agent?, key?, text?, n?, message?, files?, bytes?, type?, sha?}`: a SimpleX door's (cell/door.mjs; `door` a connector's door id, `fragment_core::door::door_id`, or a fragment's name for a door the lever starts): `start`, `state`, `link`, `unlink`, `reply` (`files` as its connector names them), `deliveries`, `deliver` (`message` as its runner delivers one, on to its connector's inbox), `file` (`bytes`, base64, typed `type`, held as its runner gives a file → `{sha256, size}`; or `sha`: what it holds under that name, hashed again → `{sha256, size, type}`), `stop`, `kill`, `rollback`, `corrupt`, `lose`, `files` (its files' keys in the bucket, ended or not); an ended door answers all but `start` and `files` 410; on a preview, `e2e-` doors alone |
 | `POST /api/test/export` | `{identity, op, steps?}` |
 | `POST /api/test/mail` | `{to, subject, text}` → `{messageId}` |
@@ -1661,8 +1661,28 @@ none (its picture is its `avatar.png`): a making or `PUT` on one is 400.
 - **Its pages' favicon.** A `GET` or `HEAD` of `favicon.ico` on its origin,
   where live has no such file and the app answers 404 there, is answered
   the icon, `no-cache`, its SHA-256 the `ETag`.
+- **On a phone's home screen** it is drawn whole, on a plain tile (Add to
+  phone).
 - **Events:** `icon.made` `{subject, offered, flaws}`, `icon.set` `{sha256,
   fitted}`, `icon.removed`.
+
+### Add to phone (FIN-870)
+
+A phone's home screen opens a fragment by an icon of its own, added from a
+page of the fragment's own origin (`fragment_core::phone`, cell/add.mjs):
+a phone adds the page it is on. `GET` or `HEAD`, for whoever may open the
+fragment's pages; nothing is kept, and an app's pages are never touched.
+
+| path | answer |
+| --- | --- |
+| `__add` | the page, titled by its title, with the steps of the phone that opened it, and iOS's icon in it (a `data:` URL: iOS shows a letter for a members-only file); `no-store` |
+| `__app.webmanifest` | its manifest (`application/manifest+json`, `private, no-cache`): its title, full screen at `/`, and its icons, each address versioned by the icon's SHA-256. `__add` asks for it with the session (`crossorigin="use-credentials"`) |
+| `__app-icon-<px>.png` | its icon, opaque, 180, 192 or 512 px a side: its own (Icons) on a tile, else the shell's glyph in its colour; `no-cache` (`private` unless the fragment is public), its `ETag` naming the icon, its size and the release: each use asks again, so a sign-out or a change of who may see it holds. An older icon's address answers the icon now. Another size is no path of the platform's |
+| `__add.js`, `__add.css` | the page's script and style, the platform's own |
+
+In the shell, on a phone alone, an app window's menu opens `__add` by
+`/auth/fragment` (Add to phone), and Settings has a row for Finite itself
+(cell/shell/phone.js).
 
 ### Deliveries: web push
 
@@ -2282,6 +2302,7 @@ fragment's, `/api/…` included.
 | `__fonts/fonts.css`, `__fonts/<font>` | `GET`, `HEAD`, anyone: the platform's type, the shell's own files (`cell/shell/fonts.css`: Funnel Sans and JetBrains Mono, its `@font-face` rules naming the fonts beside it), which `__fragment.css` imports; revalidated by `ETag`, with `Access-Control-Allow-Origin: *` (a font is fetched with CORS, and a sandboxed page is another origin). Nothing else of the shell's is here |
 | `__markdown.js` | a module: `markdown(text, options)` → a DocumentFragment, `inline(parent, text, options)`; markdown to DOM only (HTML in the text is text; nesting stops at 32). Options: `resolve(target, kind)` → `{href, path?}` or null, `image(src, kind)` → `{src, href?}` or null, `code(text, lang)`, `breaks`; links stay http(s), mailto or relative, pictures http(s) or relative |
 | `__people?id=…&id=…` | anyone who may see the fragment: `{profiles: {<id>: {kind, email?, picture, name?, fragment?, title?}}}` for at most 64 identities: `email` only between members (decision 48); `picture` an absolute platform URL; an agent's `fragment`, its label as `name`, its `title` and `picture` (An agent's name and picture); an unknown id left out |
+| `__add`, `__app.webmanifest`, `__app-icon-<px>.png` | the page it is added to a phone's home screen from, its manifest, its icons (Add to phone) |
 | `__files` | the files view (`__files.js`, `__files.css`), titled by its face's title; asked for `application/json`, `{type: "files", count, files: [{path, size, commit?}], searchable?, home?, status?, graph?}` (`commit` its version, for `__file?path=&v=`; none for its blessed template's data; `searchable: true` when the fragment has a search index; `home`, `status` and `graph` its manifest's `files`). With no file named it opens its graph when `graph`, else `home`, else `README.md` at the root when it says more than headings, else `index.md` at the root, else the first markdown file by path. Its graph (`#graph`, `#graph/<path>` with a page chosen) draws the markdown pages (at most 2000, each under 256 KiB) and the links between them, as its reader resolves them, read from each page at its version; a page chosen there is previewed with what it links to and what links to it, and a page read lists what links to it below it. Framed, it asks its parent to open a file as a window (`{fragment: "open", url, title}`) |
 | `POST __search` | its own index, from its page: `application/json` `Query` → `Found`, as `POST /api/f/{name}/search` (viewers and up, the share link too; the asker pays for the question's embedding, an anonymous one is searched by its words) |
 | `__live` | WebSocket, anyone who may see the fragment (below); its accept's waits in `Server-Timing`: `identity`, `accept` |
@@ -2291,7 +2312,7 @@ fragment's, `/api/…` included.
 A site file carries an `ETag` naming its bytes (a page with Open Graph
 tags: a weak tag naming the live commit too); the platform's own files
 (`__fragment.js`, `__fragment.css`, `__sw.js`, `__files.*`,
-`__markdown.js`) a hash of theirs. A matching `If-None-Match` is 304.
+`__markdown.js`, `__add.*`) a hash of theirs. A matching `If-None-Match` is 304.
 
 Every answer on a fragment's origin carries `X-Content-Type-Options:
 nosniff` and `Referrer-Policy: same-origin`, over any the app sends. SVG
@@ -2662,7 +2683,7 @@ machine behind them, are docs/migrations.md. Without the deployment's
 ## Computers (docs/computers.md)
 
 A person's computer runs an image and the agent fragments assigned to it;
-the Computer Durable Object (`cell/src/computer.rs`) alone talks to its
+the Computer Durable Object (`cell/src/computer/object.rs`) alone talks to its
 container. What a guest may rely on, and every behaviour below, is
 docs/computers.md's; these routes are its owner's. A view is
 `ComputerView` (`fragment_proto::computer`); its `disk` is its disk as last

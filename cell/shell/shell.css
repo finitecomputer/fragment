@@ -1613,3 +1613,25 @@ button.skills-row-managed { flex-direction: row; align-items: center; gap: 14px;
 .continue-ask::backdrop { background: rgba(0,0,0,.5); }
 .continue-ask .continue-title { margin: 0 0 14px; font-size: 15px; overflow-wrap: anywhere; }
 .continue-ask .continue-close { display: block; margin: 16px 0 0 auto; padding: 6px 12px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-muted); color: var(--text-secondary); font-size: 13px; }
+
+/* ---- Add to phone (phone.js): an iPhone's intro, and Finite's own steps */
+.settings-action-line .phone-said { margin: 0; color: var(--text-secondary); font-size: 14px; line-height: 1.4; }
+.phone-sheet { box-sizing: border-box; width: min(420px, 100vw); max-width: none; margin: auto auto 0; padding: 24px 24px max(24px, env(safe-area-inset-bottom)); border: 1px solid var(--border-strong); border-bottom: 0; border-radius: 22px 22px 0 0; background: var(--bg-card); color: var(--text-primary); text-align: center; outline: none; }
+.phone-sheet::backdrop { background: rgba(0,0,0,.5); }
+.phone-sheet h2 { margin: 18px 0 6px; font-size: 22px; line-height: 1.2; text-wrap: balance; overflow-wrap: anywhere; }
+.phone-sheet p { margin: 0; color: var(--text-secondary); font-size: 16px; line-height: 1.4; text-wrap: balance; }
+.phone-sheet .phone-go { width: 100%; margin: 20px 0 10px; padding: 14px 20px; border: 0; border-radius: 999px; background: var(--text-primary); color: var(--bg-window); font: inherit; font-size: 17px; font-weight: 600; }
+.phone-sheet .phone-next { font-size: 14px; }
+.phone-home { display: inline-grid; grid-template-columns: repeat(4, 52px); gap: 14px 16px; padding: 20px 20px 14px; border-radius: 24px; background: linear-gradient(160deg, #b8c7dd, #d9c7bd); }
+.phone-home .blank { width: 52px; height: 52px; border-radius: 13px; background: rgba(255,255,255,.38); }
+.phone-home .app { position: relative; display: block; width: 52px; height: 64px; }
+.phone-home .app > :first-child { box-sizing: border-box; display: grid; place-items: center; width: 52px; height: 52px; padding: 8px; border-radius: 13px; background: #f6f4ef; box-shadow: 0 0 0 3px #fff, 0 6px 18px rgba(0,0,0,.25); }
+.phone-home .app > img:first-child { padding: 0; }
+.phone-home .app > .app-icon { background: linear-gradient(155deg, color-mix(in srgb, var(--app-color), white 26%), var(--app-color)); color: #fff; }
+.phone-home .app > .app-icon svg { width: 30px; height: 30px; }
+.phone-home .app small { position: absolute; left: -18px; right: -18px; top: 57px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; line-height: 14px; font-weight: 500; color: #1c1c1c; }
+.phone-sheet ol { display: grid; gap: 10px; margin: 18px 0 0; padding: 0; list-style: none; counter-reset: step; text-align: left; }
+.phone-sheet li { counter-increment: step; display: flex; align-items: center; gap: 14px; padding: 12px 14px; border: 1px solid var(--border-strong); border-radius: 14px; background: var(--bg-window); font-size: 16px; }
+.phone-sheet li::before { content: counter(step); display: grid; place-items: center; flex: none; width: 26px; height: 26px; border-radius: 50%; background: var(--text-primary); color: var(--bg-window); font-size: 14px; font-weight: 600; }
+.phone-sheet li small { display: block; font-size: 14px; color: var(--text-secondary); }
+.phone-sheet li svg { width: 18px; height: 18px; vertical-align: -3px; }

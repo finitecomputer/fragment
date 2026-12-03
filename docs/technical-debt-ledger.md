@@ -3,7 +3,24 @@
 Shortcuts are allowed only through this ledger (engineering style §1).
 Each entry says what the shortcut is, where and why, its risk, and the
 condition that deletes it. An entry without a delete condition is
-unfinished design, not debt.
+unfinished design, not debt. From 2026-12-02, a PR that adds or changes
+an entry for code kept for older releases, moves or rollbacks also names
+the date by which it goes (AGENTS.md, "Rules and approvals").
+
+## The root lock's ws is newer than miniflare asks for
+
+- **Shortcut:** `package.json`'s `overrides` holds `ws` at 8.23.0 under
+  wrangler's miniflare, which pins it to exactly 8.21.0.
+- **Why:** 8.21.0 has a memory-exhaustion denial of service through
+  automatic pong replies (GHSA-37g9-w4hg-h9qr, high), fixed in 8.23.0,
+  and miniflare's newest release still pins 8.21.0, so no wrangler bump
+  reaches the fix (FIN-928). 8.23.0 is the same major line, and miniflare
+  is dev, e2e and deploy tooling, never in the Worker.
+- **Risk:** miniflare runs on a `ws` it wasn't released with; the e2e is
+  what says it still works.
+- **Delete when:** the wrangler the repo pins brings a miniflare whose own
+  `ws` is 8.23.0 or later. Then drop the override, and the lock keeps
+  miniflare's.
 
 ## A deleted fragment's owner-named repo stays at code.storage
 
@@ -690,7 +707,9 @@ unfinished design, not debt.
 
 - **Shortcut:** a computer's `fragment sync`, `deploy`, `rollback` and
   `drafts` hold a 15-minute repo token
-  (`fragment_core::codestorage::guest_api`).
+  (`fragment_core::codestorage::guest_api`). On a box whose store is at a
+  loopback address (macrofiche, docs/self-host.md seam 5) the guest
+  reaches it through its egress, still with that token.
 - **Risk:** a credential in a guest that otherwise holds none (decision
   43).
 - **Delete when:** a computer's sync and deploy go through its API
@@ -923,12 +942,14 @@ unfinished design, not debt.
 - **Risk:** slower isolate starts and less memory for every object, and
   an easier next raise. Every fragment's isolate carries machinery it
   never uses.
-- **Delete when:** the cell is split into Workers of their own, so a
+- **Delete when:** the cell is split into pieces of their own, so a
   fragment carries only its own machinery (Paul, 11-10: "eventually we
   should refactor so these are multiple workers not a monolith… why
   should every fragment need all this machinery"), and the move's code
-  is removed (FIN-463's debt entry). First candidates: the Migrations
-  object, the export's archive builder, the Computer DO's routes.
+  is removed (FIN-463's debt entry). An object leaves as a Wasm module
+  of its own in the cell's Worker (decision 72): SearchIndex first
+  (FIN-993), then the Computer (FIN-986), its egress staying the cell's;
+  next the Migrations object and the export's archive builder.
 
 ## The admin Worker deploys after the cell, not with it
 
@@ -1304,20 +1325,25 @@ unfinished design, not debt.
 - **Delete when:** someone needs old versions of large files, and a
   per-fragment policy keeps those the last N live commits name.
 
-## Files depend on code.storage, a hosted service with no self-hosted twin
+## The hosted fleet's files depend on code.storage, a hosted service
 
-- **Shortcut:** files live in code.storage through its REST API
-  (cell/src/cs.rs, cli/src/sync/); the only twin is the fake.
-- **Risk:** not self-hostable; one outage stops every fragment's files.
-- **Delete when:** a self-hostable service answers the same REST subset
-  with the fake's rules as its conformance suite and the e2e passing on
-  it, or files move to Cloudflare Artifacts once it has a commit API or
-  reaches GA (decision 1).
+- **Shortcut:** the hosted fleet's files live in code.storage through
+  its REST API (cell/src/cs.rs, cli/src/sync/). A self-hosted box has
+  its twin, macrofiche, which answers the same routes and passes the
+  e2e (docs/self-host.md, seam 5); the hosted fleet does not run it.
+- **Risk:** one outage of code.storage stops every hosted fragment's
+  files.
+- **Delete when:** the hosted fleet's files live in a store we run
+  (macrofiche on our own machines, proven by the whole e2e on it and a
+  carry of every repo with its history), or files move to Cloudflare
+  Artifacts once it has a commit API or reaches GA (decision 1).
 
 ## The cell signs code.storage tokens for any repo a fragment names
 
 - **Shortcut:** a repo's id is code.storage's, so `codestorage_token`
-  (cell/src/keys.rs) signs for any repo the supervisor names.
+  (cell/src/keys.rs) signs for any repo the supervisor names. macrofiche
+  takes the same tokens (one org key for every repo), so a self-hosted
+  box carries this as it is.
 - **Risk:** a tricked supervisor gets another fragment's repo.
 - **Delete when:** tokens are signed only for the repo the fragment's
   creation recorded, checked on every token, with a test.
@@ -1405,7 +1431,7 @@ unfinished design, not debt.
 
 - **Shortcut:** xtask reads a deployment's `models` naming `cheap`,
   `medium`, `fallback` and `vision` as the routes they meant
-  (fragment_core::models `legacy`, deploy.rs `models_cell`); the e2e's
+  (fragment_core::models `legacy`, crates/devstack/src/models.rs `cell`); the e2e's
   configs and most of core's model tests are of that shape.
 - **Risk:** two shapes of one config; an error names `models.slots.<x>`
   for a file that wrote `models.<x>`.
@@ -1417,8 +1443,9 @@ unfinished design, not debt.
 
 - **Shortcut:** xtask gives a deployment's `models` that names no
   `transcription` slot Workers AI's Whisper large v3 turbo at its 46.63
-  neurons a minute (deploy.rs `TRANSCRIPTION_UNTIL_NAMED`, in
-  `models_cell`; a config naming no `models` is read as `{}`), where every
+  neurons a minute (crates/devstack/src/models.rs
+  `TRANSCRIPTION_UNTIL_NAMED`, in `cell`, which deploy.rs reads a config's
+  `models` with; a config naming no `models` is read as `{}`), where every
   deployment transcribed before the slot was its config's (FIN-742). The
   cell names no transcription model: without the slot it transcribes
   nothing.
@@ -1431,7 +1458,7 @@ unfinished design, not debt.
   it, as it is not private, until its config names a private slot.
 - **Delete when:** fragment-deploy's `preview.jsonc` and
   `production.jsonc` name `models.transcription`, and production runs a
-  release that reads it (no rollback past it). Then `models_cell` adds
+  release that reads it (no rollback past it). Then `models::cell` adds
   nothing, and a config without the slot transcribes nothing.
 
 ## An older bridge reads the state's snapshot, not its log
@@ -1524,3 +1551,22 @@ unfinished design, not debt.
   one (FIN-780). Then each import's commit names its old brain, its
   sequence and the folders its copy could read, the page at the last
   import's commit is the base, and the file goes.
+
+## A box's release is packed by hand
+
+- **Shortcut:** a box's release is made by `cargo xtask box pack` on a
+  Linux machine of its architecture and of the box's glibc or older
+  (Debian 13 for a Mac's box), with a celld built there from the fork's
+  default branch (xtask/src/box_pack.rs), and the agents' image it names
+  pushed by hand, and handed to the box's operator. CI publishes none.
+- **Why:** the box needed to run master with no patch and no checkout
+  first (FIN-962); publishing on a tag, with celld built at a pinned
+  commit on x86_64 and arm64 runners, is its own change.
+- **Risk:** a release is as good as the machine and the celld it was
+  packed with: its manifest records the commit, the celld's version and
+  each file's SHA-256, but nothing attests where it was built.
+- **Delete when:** CI packs and publishes the box's release on a tag, its
+  celld built at a pinned fork commit for each architecture and its
+  agents' image built natively for each, pushed to a public registry by
+  digest with its provenance attested, and the install steps download it
+  from there.

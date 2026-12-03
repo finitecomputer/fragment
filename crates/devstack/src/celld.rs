@@ -154,7 +154,7 @@ impl Engine {
     /// Checks that the engine answers its health (`GET /v1/health`), so a
     /// stopped engine or a socket this user may not open stops the run at
     /// once, naming it, and not at a computer's first start.
-    fn check(&self) -> Result<()> {
+    pub fn check(&self) -> Result<()> {
         let Engine::Krun(socket) = self else { return Ok(()) };
         match engine_call(socket, "GET", "/v1/health") {
             Ok((200, _)) => Ok(()),
@@ -335,6 +335,11 @@ pub struct CelldTools {
     pub celld: PathBuf,
     pub esbuild: PathBuf,
     pub engine: Engine,
+    /// celld's own settings beside the ones `start` sets, each a variable
+    /// and its value: none for dev and the e2e (their fakes are on
+    /// loopback, so their egress stays open); a self-hosted box's
+    /// public-only egress and the services it opens (crates/box).
+    pub settings: Vec<(String, String)>,
 }
 
 impl CelldTools {
@@ -347,15 +352,22 @@ impl CelldTools {
         if !celld.is_file() {
             bail!("no celld at {} (CELLD_BIN)", celld.display());
         }
-        let esbuild = match std::env::var_os("CELLD_ESBUILD") {
-            Some(e) => PathBuf::from(e),
-            None => worker_build_esbuild()?,
-        };
-        if !esbuild.is_file() {
-            bail!("no esbuild at {} (CELLD_ESBUILD)", esbuild.display());
-        }
-        Ok(CelldTools { celld, esbuild, engine })
+        Ok(CelldTools { celld, esbuild: esbuild()?, engine, settings: vec![] })
     }
+}
+
+/// The esbuild celld bundles the cell's entry with: `CELLD_ESBUILD`, else
+/// the newest in worker-build's cache. A box's release carries the one its
+/// pack found here (xtask/src/box_pack.rs).
+pub fn esbuild() -> Result<PathBuf> {
+    let esbuild = match std::env::var_os("CELLD_ESBUILD") {
+        Some(e) => PathBuf::from(e),
+        None => worker_build_esbuild()?,
+    };
+    if !esbuild.is_file() {
+        bail!("no esbuild at {} (CELLD_ESBUILD)", esbuild.display());
+    }
+    Ok(esbuild)
 }
 
 /// The newest esbuild in worker-build's cache (`~/.cache/worker-build`),
@@ -387,6 +399,23 @@ const FACET_MAX_BYTES: u64 = 20 << 20;
 const CELL_REQUESTS_MAX: usize = 512;
 const _: () = assert!(CELL_REQUESTS_MAX as u64 >= 2 * fragment_proto::limits::TRIGGERED_RUNS_PER_HOUR, "an object holds its triggered runs and as many clients");
 
+/// `cmd`'s process takes SIGINT's default disposition, not one inherited.
+fn default_interrupt(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt as _;
+    // SAFETY: signal() is async-signal-safe, the one call between fork and exec
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::signal(libc::SIGINT, libc::SIG_DFL) == libc::SIG_ERR {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// How often a node that is not ready yet says it is still starting.
+const STARTING_SAID_EVERY: Duration = Duration::from_secs(60);
+
 /// What `celld dev` says once it serves (`  ready  http://127.0.0.1:<port>`,
 /// with NO_COLOR).
 fn ready_line(port: u16) -> String {
@@ -399,6 +428,16 @@ fn ready_line(port: u16) -> String {
 /// it says so. It stops on SIGINT, as Ctrl-C stops it; `Node`'s stop and
 /// crash serve it as they serve wrangler's.
 pub fn start(tools: &CelldTools, opts: &NodeOptions) -> Result<(Node, Duration)> {
+    start_within(tools, opts, READY_TIMEOUT, &mut || Ok(()))
+}
+
+/// `start`, ready within `ready_within`, while `beside` holds: a
+/// self-hosted box's first start pulls its computer image (crates/box),
+/// which a slow line takes past `READY_TIMEOUT` for, and what the box runs
+/// beside its node (OpenBao) must not end unseen meanwhile. `beside` is
+/// asked at each look at the node; its error ends the start at once, the
+/// node stopped.
+pub fn start_within(tools: &CelldTools, opts: &NodeOptions, ready_within: Duration, beside: &mut dyn FnMut() -> Result<()>) -> Result<(Node, Duration)> {
     let (config, admin) = celld_config(&opts.project)?;
     let secrets = secrets_file(&opts.project);
     anyhow::ensure!(secrets.is_file(), "no secrets file for the celld node at {} (Fleet::configure writes it, with Secrets::Vars or Secrets::OpenBao)", secrets.display());
@@ -424,25 +463,42 @@ pub fn start(tools: &CelldTools, opts: &NodeOptions) -> Result<(Node, Duration)>
         // engine (seam 2): with none, its deploy builds no image
         .env("CELLD_SECRETS_FILE", &secrets)
         .env(Engine::VAR, tools.engine.value())
+        .envs(tools.settings.iter().map(|(k, v)| (k.as_str(), v.as_str())))
         .env("NO_COLOR", "1");
     cmd.current_dir(&opts.project);
     // its state is the run's, in RAM for the e2e (`shm`): gone with it
     crate::dies_with_this_process(&mut cmd);
+    // Ctrl-C stops it, as its own handler stops it, even when this process
+    // ignores Ctrl-C to outlive it (`signals::outlive_interrupt`, which a
+    // self-hosted box calls before its node starts: crates/box)
+    default_interrupt(&mut cmd);
     let t0 = Instant::now();
     let child = spawn_node(cmd, opts, out, heard.clone())?;
     let mut node = Node { child, own_group: opts.own_group, what: "celld dev", base: format!("http://127.0.0.1:{port}"), port, log: log.clone(), reaped: false, _front: front };
     let ready = ready_line(runtime);
+    // a minute's line while it starts: a first start builds the computer
+    // images in the engine, minutes of a log that says nothing otherwise
+    let mut said = Duration::ZERO;
     loop {
         let text = fs::read(&log).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
         if text.contains(&ready) {
             break;
         }
+        if t0.elapsed() >= said + STARTING_SAID_EVERY {
+            said += STARTING_SAID_EVERY;
+            println!("celld dev: still starting after {} min (a first start builds the computer images in the engine; its log: {})", said.as_secs() / 60, log.display());
+        }
         if crate::exited_unreaped(node.child.id(), false)? {
+            crate::signals::wait_if_terminating();
             let status = node.reap()?;
             bail!("celld dev exited ({status}) before it was ready:\n{text}");
         }
-        if t0.elapsed() > READY_TIMEOUT {
-            bail!("celld dev on :{runtime} was not ready after {READY_TIMEOUT:?}:\n{text}");
+        if let Err(e) = beside() {
+            crate::signals::wait_if_terminating();
+            return Err(e);
+        }
+        if t0.elapsed() > ready_within {
+            bail!("celld dev on :{runtime} was not ready after {ready_within:?}:\n{text}");
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -632,6 +688,47 @@ mod tests {
             assert_eq!(bound, classes, "every one of the cell's classes");
             assert!(a["durable_objects"]["bindings"].as_array().unwrap().iter().all(|b| b["script_name"] == v["name"]), "each by the cell's script: {a}");
         }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Goal: a start ends as soon as what runs beside the node ends (a
+    /// self-hosted box's OpenBao), not at its readiness bound, and the
+    /// node it started is stopped. Method: a celld that never says it is
+    /// ready, a bound of an hour, and a `beside` that fails on its third
+    /// look once the node runs. Valid: the start fails within seconds with
+    /// `beside`'s error, and the node's process is gone.
+    #[test]
+    fn a_start_ends_when_what_runs_beside_it_ends() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!("celld-beside-{}", crate::random_hex(6)));
+        fs::create_dir_all(dir.join("bin")).unwrap();
+        let pid_file = dir.join("node.pid");
+        let celld = dir.join("bin/celld");
+        fs::write(&celld, format!("#!/bin/sh\necho $$ > {}\nexec sleep 3600\n", pid_file.display())).unwrap();
+        fs::set_permissions(&celld, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(dir.join("bin/esbuild"), "").unwrap();
+        for config in [crate::local_config(&dir), crate::admin_local_config(&dir)] {
+            fs::write(config, "{}").unwrap();
+        }
+        write_secrets_file(&dir, &serde_json::json!({ "backend": "vars", "values": {} })).unwrap();
+        let tools = CelldTools { celld, esbuild: dir.join("bin/esbuild"), engine: Engine::None, settings: vec![] };
+        let opts = NodeOptions { project: dir.clone(), listener: crate::hold_port(0).unwrap(), log_dir: dir.join("logs"), own_group: false };
+        let mut looks = 0;
+        let t0 = Instant::now();
+        let mut beside = || {
+            if pid_file.exists() {
+                looks += 1;
+            }
+            anyhow::ensure!(looks < 3, "OpenBao exited");
+            Ok(())
+        };
+        let Err(e) = start_within(&tools, &opts, Duration::from_secs(3600), &mut beside) else { panic!("a celld that never says so was taken as ready") };
+        assert!(t0.elapsed() < Duration::from_secs(10), "ended at once, not at its bound: {:?}", t0.elapsed());
+        assert_eq!(e.to_string(), "OpenBao exited");
+        let pid: libc::pid_t = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        // SAFETY: signal 0 only asks whether the process is there
+        let there = unsafe { libc::kill(pid, 0) } == 0;
+        assert!(!there, "the node it started is stopped");
         fs::remove_dir_all(&dir).unwrap();
     }
 

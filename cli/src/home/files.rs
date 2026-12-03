@@ -218,6 +218,10 @@ pub fn bring(c: &Client, src: &Source, layout: &Layout, into: &str, store: Optio
     // before anything is written: a file past it stays behind, listed
     let list: FragmentList = c.call_as(c.get("/api/fragments")?)?;
     let upload_max = crate::session::upload_max(&list, c.agent().is_some());
+    // validate the shared store part size up front, before anything is written
+    // to `into`, so an older platform without `storePartBytes` never commits
+    // `left-behind.md` claiming files are in storage when `--store` cannot run
+    let store_part_bytes = store.as_ref().map(|_| crate::session::store_part_bytes(&list, c.agent().is_some())).transpose()?;
     let plan = plan::plan(src, layout, plan::FILES_MAX_BYTES, plan::FILES_MAX, Some(upload_max))?;
     let counted = plan.counted(plan::FILES_MAX_BYTES, plan::FILES_MAX);
     let mut held = Held::new(into, Wants::Write);
@@ -263,7 +267,7 @@ pub fn bring(c: &Client, src: &Source, layout: &Layout, into: &str, store: Optio
         Some(s) => {
             let picked: std::collections::HashSet<&str> = plan.picked.iter().map(|p| p.from.as_str()).collect();
             let rest: Vec<String> = src.entries().iter().map(|e| e.path.clone()).filter(|p| !picked.contains(p.as_str())).collect();
-            let stored = super::store::keep(c, src, rest, s.into, s.notes)?;
+            let stored = super::store::keep_with_part_bytes(c, src, rest, s.into, s.notes, store_part_bytes.expect("validated when store is set"))?;
             let accounted = stored.files + stored.already + stored.more.map_or(0, |m| m.files) + plan.picked.len();
             assert!(accounted == src.entries().len(), "every file of the home is brought or kept: {accounted} of {}", src.entries().len());
             Some(stored)

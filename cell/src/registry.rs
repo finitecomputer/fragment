@@ -70,7 +70,7 @@ pub use signin::SESSION_TTL_MS;
 pub const NAME: &str = "registry";
 
 // exported by the cell's build alone (lib.rs, "Two Workers, one crate")
-#[cfg_attr(not(feature = "admin"), durable_object)]
+#[cfg_attr(feature = "cell", durable_object)]
 pub struct RegistryCell {
     state: State,
     /// The state as the runtime handed it (what a restart onto a newer
@@ -125,7 +125,7 @@ pub struct RegistryCell {
     schema: crate::schema::Schema,
 }
 
-#[cfg(not(feature = "admin"))]
+#[cfg(feature = "cell")]
 impl DurableObject for RegistryCell {
     fn new(state: State, env: Env) -> Self {
         let raw: JsValue = state._inner().into();

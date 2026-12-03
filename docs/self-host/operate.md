@@ -14,21 +14,29 @@ Commands marked "in the box" run in the Linux VM: open a shell there with
 |---|---|
 | The VM and Lima | `~/fragment-box/` (`box.yaml`, `lima/`, `lima-home/`) |
 | The VM's log | `~/fragment-box/vm.log` |
-| What starts the VM | `~/Library/LaunchAgents/chat.finite.fragment-box-vm.plist` |
+| What starts the VM | `/Library/LaunchDaemons/chat.finite.fragment-box-vm.plist` |
+| Tailscale | `/usr/local/bin/tailscaled`, started by `/Library/LaunchDaemons/com.tailscale.tailscaled.plist`; its source build in `~/fragment-box/tailscale/` |
 | The firewall rules | `/etc/pf.anchors/fragment-box`, loaded by `/Library/LaunchDaemons/chat.finite.fragment-box-pf.plist` |
 
 **In the box:**
 
 | What | Where |
 |---|---|
-| All of Fragment's data | `~/src/fragment/cell/.celld/dev/` |
-| The host secret, OpenBao, the operator key, the door's secrets | `~/src/fragment/target/devstack/` |
-| Settings, secrets, celld | `~/fragment-box/` (`run.sh`, `models.jsonc`, `secrets/`, `bin/`, `lego/`) |
-| The certificate | `/etc/nginx/fragment/` |
+| All of Fragment's data | `/var/lib/fragment-box/` |
+| The host secret, the operator key, the door's secrets | `/var/lib/fragment-box/secrets/` |
+| OpenBao's state and seal key | `/var/lib/fragment-box/openbao/` |
+| Every app's source and history (macrofiche) | `~/fragment-box/macrofiche/state/` |
+| Fragment's settings | `/etc/fragment-box/box.jsonc` |
+| Fragment's releases | `/opt/fragment-box/releases/`; `current` is the one that runs, `previous` the one before |
+| Your secrets for Fragment; macrofiche | `~/fragment-box/` (`secrets/`, `bin/`, `macrofiche/`) |
+| The certificate nginx serves | `/etc/nginx/fragment/` |
+| The certificate's settings and DNS token | `/etc/fragment-box/` (`cert.env`, `dns-token`; root only) |
+| lego's account and certificates | `/var/lib/fragment-box/lego/` (root only) |
+| The renewal script | `/usr/local/sbin/fragment-box-cert` |
 | nginx's settings | `/etc/nginx/conf.d/fragment.conf` |
 | tsidp's state | `/var/lib/tsidp/` |
 | The engine's settings | `/etc/sandcastle/engine.json` |
-| The services | `fragment-box`, `sandcastle-engine`, `nginx`, `tsidp` |
+| The services | `fragment-box`, `macrofiche`, `sandcastle-engine`, `nginx`, `tsidp`, and the timer `fragment-box-cert.timer` |
 
 ## Start, stop and restart
 
@@ -44,38 +52,48 @@ journalctl -u fragment-box -n 100      # its recent log
 Stopping Fragment stops every awake agent's computer. Each starts again
 from its last save the next time it's used.
 
+macrofiche, which keeps every app's source, is a service of its own:
+restarting Fragment leaves it running. Stop it only with Fragment
+stopped first (`sudo systemctl stop fragment-box macrofiche`), and start
+it before Fragment.
+
 **To restart the whole VM,** stop Fragment in the box first, then on the
 Mac:
 
 ```sh
-limactl stop box
+sudo launchctl kickstart -k system/chat.finite.fragment-box-vm
 ```
 
-The LaunchAgent starts the VM again within a minute, and the box starts
-its services by itself.
+The VM shuts down cleanly and starts again within seconds, and the box
+starts its services by itself. Don't use `limactl stop box` while the
+LaunchDaemon runs: the LaunchDaemon starts the VM again at once, and
+`limactl stop` waits three minutes for a stop that never comes.
 
 **To stop the VM for longer** (to resize it, or before work on the Mac),
 stop Fragment in the box, then on the Mac:
 
 ```sh
-launchctl bootout gui/$(id -u)/chat.finite.fragment-box-vm
-limactl stop box
+sudo launchctl bootout system/chat.finite.fragment-box-vm
+limactl list
 ```
+
+`limactl list` shows `box` as `Stopped`.
 
 Start it again with:
 
 ```sh
-launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/chat.finite.fragment-box-vm.plist
+sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-box-vm.plist
 ```
 
 ## After a Mac restarts
 
 | | Comes back by itself? |
 |---|---|
-| Tailscale | Yes |
+| Tailscale | Yes, at boot |
 | The firewall rules (pf) | Yes, about 20 seconds after the Mac starts |
-| The VM | Once `fragment` is logged in: by automatic login, or after FileVault is unlocked (by `sudo fdesetup authrestart` for a planned reboot, or by a person at the Mac) |
+| The VM | Yes, at boot. With FileVault on, once the disk is unlocked: by `sudo fdesetup authrestart` for a planned reboot, otherwise over SSH from your office network on macOS 26 and later ([troubleshoot.md](troubleshoot.md#after-a-reboot-the-site-never-comes-back)), or by a person at the Mac. Nobody needs to log in |
 | The engine, nginx, tsidp and Fragment | Yes, once the VM is up |
+| The certificate's daily check | Yes. One missed while the box was off runs soon after it starts |
 | Agents' computers | Each starts again from its last save when it's next used |
 
 The first agent turn after a restart takes about 2 minutes, while
@@ -98,8 +116,13 @@ journalctl -u fragment-box --since -1d | grep -c SELF-FENCE   # 0
 systemctl show fragment-box -p NRestarts                       # no higher than yesterday
 df -h /                                                        # under 70% used
 free -m                                                        # memory left in the box
-openssl x509 -in /etc/nginx/fragment/fullchain.pem -noout -enddate   # more than 30 days away
+echo | openssl s_client -connect 127.0.0.1:443 -servername chat.example.net 2>/dev/null \
+  | openssl x509 -noout -enddate                                # what nginx serves: more than 14 days away
+systemctl is-failed fragment-box-cert                          # inactive, not failed
 systemctl show -p Result fragment-box-backup fragment-box-backup-tidy  # Result=success twice
+systemctl is-active macrofiche                                 # active
+curl -s -o /dev/null -w '%{http_code}\n' https://code.example.net/api/repos   # 401: the code store answers
+du -sh ~/fragment-box/macrofiche/state                         # the apps' source: grows slowly
 ```
 
 On the Mac, Activity Monitor's Memory Pressure graph should stay green,
@@ -109,6 +132,29 @@ shows little memory free: that is expected.
 When a number is off, [troubleshoot.md](troubleshoot.md) says what it
 means.
 
+## The weekly code-store check
+
+Once a week, check that last night's backup holds every app's source,
+and that a repository reads back whole from it. In the box, as root:
+
+```sh
+sudo -i
+set -a; . /etc/fragment-box/backup/env; set +a
+S=/home/fragment.guest/fragment-box/macrofiche/state
+ls $S/repos/fragment-box | wc -l                                  # repositories on the box
+restic ls latest $S/repos/fragment-box | grep -c '\.git$'         # the same number in the backup
+R=$(ls -d $S/repos/fragment-box/*.git | shuf -n 1)                # one at random
+restic restore latest --target /var/tmp/code-check --include "$R"
+/home/fragment.guest/fragment-box/macrofiche/git-2.55.0/bin/git --git-dir="/var/tmp/code-check$R" fsck --strict && echo whole
+rm -rf /var/tmp/code-check
+```
+
+The two counts match, and `fsck` ends with `whole`. An app whose first
+file came after last night's backup isn't in it yet, so the box's count
+can be higher by that many. If `fsck` reports an error, check the
+snapshot before it the same way (`restic snapshots` lists them), and
+tell Finite.
+
 ## Backups
 
 [Step 13](install.md#step-13-the-first-backup-and-a-restore) sets them
@@ -117,43 +163,54 @@ off-site copy in an S3-compatible bucket, and a nightly timer.
 
 **What a backup holds** (`/etc/fragment-box/backup/paths`):
 
-- all of Fragment's data: `~/src/fragment/cell/.celld/dev/`. That is
-  every person's chats, files, apps and Vault, and their agents'
-  computers' saves;
-- `~/src/fragment/target/devstack/`: the host secret, which seals every
-  person's Vault, OpenBao, the operator key and the door's secrets;
-- `~/fragment-box/`: settings, secrets and the certificate's lego folder,
-  but not `bin/` (celld is built again at
-  [Step 5](install.md#step-5-celld));
+- all of Fragment's data: `/var/lib/fragment-box/`. That is every
+  person's chats, files, apps and Vault, and their agents' computers'
+  saves; the host secret, which seals every person's Vault, OpenBao,
+  the operator key and the door's secrets; and lego's account and
+  certificates (`lego/`);
+- every app's source and history: macrofiche's state,
+  `~/fragment-box/macrofiche/state/`;
+- Fragment's settings: `/etc/fragment-box/box.jsonc`, and the
+  certificate's settings and DNS token (`/etc/fragment-box/cert.env`,
+  `dns-token`);
+- `~/fragment-box/`: your secrets for Fragment, but not the release
+  files you copied there (keep those as Finite gave them), nor `bin/` or
+  macrofiche's git (macrofiche is built again at
+  [Step 6](install.md#step-6-fragment));
 - `/etc/nginx/fragment/` and `/etc/nginx/conf.d/fragment.conf`;
 - `/etc/sandcastle/engine.json` and `/var/lib/tsidp/`;
 - the box's other settings: `/etc/hosts`, `/etc/tmpfiles.d/thp.conf`
   and `/etc/modules-load.d/vhost_vsock.conf`;
 - the services' files in `/etc/systemd/system/`: Fragment's, tsidp's,
-  the engine's, the certificate's renewal and the backups' own;
-- `/etc/fragment-box/backup/` itself, with `versions`: the commits of
-  Fragment, celld and sandcastle that wrote the data.
+  the engine's, the certificate's renewal and the backups' own, and the
+  renewal's and the backups' scripts in `/usr/local/sbin/`;
+- `/etc/fragment-box/backup/` itself, with `versions`: the Fragment
+  release (and the celld it carries), and the macrofiche and sandcastle
+  commits, that wrote the data.
 
-Logs and anything built from source are left out
-(`/etc/fragment-box/backup/exclude`).
+Logs and Fragment's releases are left out
+(`/etc/fragment-box/backup/exclude`): a release is the file Finite gave
+you, installed again at restore.
 
 **The Mac's own files** are outside the box, so its backups can't hold
 them: `~/fragment-box/box.yaml`, `/etc/pf.anchors/fragment-box`, and the
 two launchd files (`/Library/LaunchDaemons/chat.finite.fragment-box-pf.plist`
-and `~/Library/LaunchAgents/chat.finite.fragment-box-vm.plist`). They
+and `/Library/LaunchDaemons/chat.finite.fragment-box-vm.plist`). They
 change only when you change the install. Keep a copy of each with your
 offline copies, and update it after any change.
 
 **How it runs.** At 03:30 each night (the timer's time), systemd stops
-Fragment, takes one snapshot to the first copy, and starts Fragment
-again, whether the backup worked or not. Fragment is down for a few
+Fragment and macrofiche, takes one snapshot to the first copy, and
+starts them again, whether the backup worked or not. Fragment is down for a few
 minutes. Then, with Fragment running, the tidy job drops snapshots past
 7 daily, 5 weekly and 12 monthly, checks the first copy, and copies the
 new snapshot off site.
 
-Never copy Fragment's data any other way while it runs: its databases
-are not consistent mid-write, and such a copy may not restore. The
-backup script refuses to run while Fragment's port is open.
+Never copy Fragment's data or macrofiche's state any other way while
+they run: Fragment's databases are not consistent mid-write, macrofiche
+tidies its repositories while it is idle, and such a copy may not
+restore. The backup script refuses to run while either one's port is
+open.
 
 A backup starts Fragment again even if you had stopped it. To keep it
 stopped overnight (for work on the box), stop the timer too: `sudo
@@ -214,14 +271,20 @@ same box, start at **Then restore**.
 **Build the restore target** on the Mac that will run it, from
 [install.md](install.md):
 
-- Steps 0 to 5, as written, at the commits the backup names;
-- Step 6's clone, checking out the commit the backup names;
-- nginx installed (Step 3), and tsidp's binary installed (Step 9).
+- Steps 0 to 5, as written, with the engine at the commit the backup
+  names;
+- Step 6's release install, of the release the backup names (its file
+  and checksum), and its two folders;
+- Step 6's macrofiche: its clone at the commit the backup names, its
+  git, and its binary and link. Not its key, config or service: they
+  come from the backup;
+- nginx installed (Step 3), lego installed (Step 7, item 2), and tsidp's
+  binary installed (Step 9).
 
 Skip everything else in Steps 6 to 11. The DNS records already exist, and
-the certificate, tsidp's state, the models file, `run.sh` and the
+the certificate, tsidp's state, Fragment's settings and data and the
 services all come from the backup. Don't register the door at tsidp
-again. Step 3 below shows the commits the backup names.
+again. Step 3 below shows the release and commit the backup names.
 
 **Then restore,** in the box as root (`sudo -i`):
 
@@ -230,17 +293,17 @@ again. Step 3 below shows the commits the backup names.
    [Step 13](install.md#step-13-the-first-backup-and-a-restore) items 1
    to 4, with the passphrase from your offline copy. To restore from
    Studio B, the new box needs its own SSH key there (item 3).
-2. **Stop Fragment, tsidp and the backups,** including one that may be
-   running, and check that all five are stopped:
+2. **Stop Fragment, macrofiche, tsidp and the backups,** including one
+   that may be running, and check that all six are stopped:
 
    ```sh
    systemctl stop fragment-box-backup.timer fragment-box-backup fragment-box-backup-tidy
-   systemctl stop fragment-box tsidp
-   systemctl is-active fragment-box-backup.timer fragment-box-backup fragment-box-backup-tidy fragment-box tsidp
+   systemctl stop fragment-box macrofiche tsidp
+   systemctl is-active fragment-box-backup.timer fragment-box-backup fragment-box-backup-tidy fragment-box macrofiche tsidp
    set -a; . /etc/fragment-box/backup/env; set +a
    ```
 
-   The third line prints `inactive` five times. Don't go on until it
+   The third line prints `inactive` six times. Don't go on until it
    does. On a new restore target the units aren't there yet, and the
    first line says so: that's expected.
 3. **Pick the snapshot, and check its commits.** From Studio B, use
@@ -253,19 +316,20 @@ again. Step 3 below shows the commits the backup names.
    restic dump "$S" /etc/fragment-box/backup/versions
    ```
 
-   `versions` names the Fragment, celld and sandcastle commits that
-   wrote the data. The box must run those
-   ([Steps 4](install.md#step-4-the-sandcastle-engine),
-   [5](install.md#step-5-celld) and [6](install.md#step-6-fragment)).
+   `versions` names the Fragment release (and the celld it carries), and
+   the macrofiche and sandcastle commits, that wrote the data. The box
+   must run those ([Steps 4](install.md#step-4-the-sandcastle-engine) and
+   [6](install.md#step-6-fragment)): `/opt/fragment-box/current/bin/fragment-box
+   version` names the release that is current.
 4. **Move aside the data that's there**, so nothing of it mixes with
    the restored data:
 
    ```sh
-   cd /home/fragment.guest/src/fragment
-   for d in cell/.celld/dev target/devstack; do
+   cd /home/fragment.guest
+   for d in /var/lib/fragment-box fragment-box/macrofiche/state; do
      [ ! -e "$d" ] || mv "$d" "$d.before-restore-$(date +%F-%H%M)"
    done
-   ls -d cell/.celld/dev target/devstack     # both: No such file or directory
+   ls -d /var/lib/fragment-box fragment-box/macrofiche/state   # both: No such file or directory
    ```
 
 5. **Restore,** keeping the `env` and `password` you just wrote:
@@ -278,24 +342,24 @@ again. Step 3 below shows the commits the backup names.
    It puts every file back at its own path, owned as it was, and reads
    each back to check it. It prints `Summary: Restored …` and `finished
    verifying …`, and no errors; if not, run it again before going on.
-   Files it doesn't hold, such as `~/fragment-box/bin/`, stay as they
-   are. If the `fragment` user's id differs on this box (`id -u
+   Files it doesn't hold, such as the releases in `/opt/fragment-box/`,
+   stay as they are. If the `fragment` user's id differs on this box (`id -u
    fragment`), set `client_uid` and `client_gid` in
    `/etc/sandcastle/engine.json` again
    ([Step 4](install.md#step-4-the-sandcastle-engine)) and restart the
    engine.
 6. **On a new Mac,** put back the Mac's own files from your copy. If the
    Mac's tailnet address differs from the backup's, put the new one in
-   `box.yaml` and the pf rules. Load the pf LaunchDaemon and the VM's
-   LaunchAgent as [Steps 8](install.md#step-8-the-front-door) and
+   the pf rules. Load the pf LaunchDaemon and the VM's
+   LaunchDaemon as [Steps 8](install.md#step-8-the-front-door) and
    [11](install.md#step-11-the-stack-as-a-service) do.
 7. **Start it all again,** in the box:
 
    ```sh
    systemctl daemon-reload
    systemctl restart nginx
-   systemctl enable --now tsidp fragment-box
-   systemctl enable --now fragment-box-backup.timer
+   systemctl enable --now tsidp macrofiche fragment-box
+   systemctl enable --now fragment-box-backup.timer fragment-box-cert.timer
    ```
 
 **Check:** `fragment operator people` (as in
@@ -303,20 +367,39 @@ again. Step 3 below shows the commits the backup names.
 lists your people. A person signs in as before, and sees their agents,
 chats and files. An app that uses a secret from their Vault still works.
 
-Once you're sure, delete the `.before-restore-*` folders.
+Once you're sure, delete the `/var/lib/fragment-box.before-restore-*`
+folder.
 
 **To move Fragment to Studio B** (when Studio A fails):
 
-1. Make sure Studio A's VM is stopped, so two copies never run at once:
-   both would be the same `idp` device on the tailnet, and both would
-   back up as the same box.
+1. Stop Studio A's VM so it can't start again, even after a reboot. Two
+   copies must never run at once: both would be the same `idp` device on
+   the tailnet, and both would back up as the same box. On Studio A, if
+   you can still reach it:
+
+   ```sh
+   sudo launchctl disable system/chat.finite.fragment-box-vm
+   sudo launchctl bootout system/chat.finite.fragment-box-vm
+   ```
+
+   If you can't reach it, keep it off the network until you can.
 2. Build the restore target on Studio B and restore onto it as above,
-   with Studio B's tailnet address in its `box.yaml` and pf rules.
+   with Studio B's tailnet address in its pf rules.
 3. In your tailnet policy, swap the addresses of `studio-a` and
    `studio-b` under `hosts`
    ([prepare.md](prepare.md#tailscale)).
-4. Point the three DNS records at Studio B's tailnet address.
+4. Point the four DNS records at Studio B's tailnet address.
 5. Sign in, and check that a person's agents, chats and files are there.
+
+To serve from Studio A again later, do the same the other way round:
+stop and disable Studio B's VM, restore its latest backup onto Studio A,
+and swap the addresses back. Studio A's VM stays disabled until you turn
+it on again:
+
+```sh
+sudo launchctl enable system/chat.finite.fragment-box-vm
+sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-box-vm.plist
+```
 
 ### Test a restore
 
@@ -353,46 +436,113 @@ scratch VM on Studio B, while Studio A keeps serving:
 
 ## The certificate
 
-The renewal timer from [Step 7](install.md#step-7-names-dns-and-the-certificate)
-renews the certificate 30 days before it expires, and reloads nginx.
-The daily health check shows its expiry date. If the date is less than
-30 days away, the timer has failed: check `systemctl list-timers` and the
-timer's log, then run its `lego run` command by hand.
+[Step 7](install.md#step-7-names-dns-and-the-certificate) set up its
+renewal:
+
+- `fragment-box-cert.timer` runs `fragment-box-cert.service` every day
+  between 14:00 and 15:00, and soon after the box starts if it was off
+  then;
+- the service runs `/usr/local/sbin/fragment-box-cert`, with lego's
+  settings from `/etc/fragment-box/cert.env`. lego renews only when the
+  certificate is due, with about a third of its life left. A renewed
+  certificate is checked and installed in `/etc/nginx/fragment/`. Then
+  the service asks nginx which certificate it serves. If that isn't the
+  new one, it reloads nginx and waits until it is, so a reload that
+  failed is done again on the next run;
+- the service fails if lego fails, if nginx's configuration doesn't
+  load, or if the certificate nginx serves expires within a day.
+
+In the box:
+
+```sh
+systemctl list-timers fragment-box-cert.timer   # its next run
+journalctl -u fragment-box-cert -n 30           # its last run: "nginx serves: serial=..."
+sudo systemctl start fragment-box-cert          # run it now
+```
+
+**To add a name,** add it to `LEGO_DOMAINS` in `/etc/fragment-box/cert.env`
+and run the service now: lego gets a new certificate with every name.
+
+**To renew now, before it's due** (if the certificate's key may have
+leaked), run the script once with lego told to renew. It gets a new key
+and certificate, and gives them to nginx:
+
+```sh
+sudo systemd-run --wait --pipe -p EnvironmentFile=/etc/fragment-box/cert.env \
+  -E LEGO_RENEW_FORCE=true -E LEGO_NO_RANDOM_SLEEP=true /usr/local/sbin/fragment-box-cert
+```
+
+Let's Encrypt issues at most 5 certificates for the same names each
+week, so keep this for when it's needed.
+
+**If the daily health check shows the service failed,** or the expiry
+date is less than 14 days away, read its log: lego says what went wrong
+(often the DNS token, expired or without access to the zone). Fix it, and
+run the service now.
 
 ## Upgrades
 
-Finite tells you which release commit to move to, and whether celld or
-the engine changed with it.
+Finite gives you each new release as a file and its checksum
+([install.md Step 6](install.md#step-6-fragment)), and says whether the
+engine or macrofiche changed with it.
 
 1. Take a backup.
-2. In the box:
+2. In the box, copy both files into `~/fragment-box/`, then check, unpack
+   and make the release current:
 
    ```sh
-   cd ~/src/fragment && git fetch && git checkout <the new release commit>
+   cd ~/fragment-box && sha256sum -c fragment-box-<version>-linux-aarch64.tar.gz.sha256 \
+     && sudo tar --keep-old-files -xzf fragment-box-<version>-linux-aarch64.tar.gz -C /opt/fragment-box/releases \
+     && /opt/fragment-box/releases/<version>/bin/fragment-box check --config /etc/fragment-box/box.jsonc \
+     && sudo /opt/fragment-box/releases/<version>/bin/fragment-box activate
    ```
 
-3. If celld changed, build the new one as in
-   [Step 5](install.md#step-5-celld), at its new commit. Keep the old
-   binary: the `celld` link names the one in use.
+   `activate` says whether you can roll back to the release before. When
+   the new release changes how data is stored, you can't: the backup is
+   the way back.
+3. If macrofiche changed, stop the backup timer, Fragment and macrofiche
+   first (`sudo systemctl stop fragment-box-backup.timer fragment-box
+   macrofiche`): building it replaces the git it runs, and a backup would
+   start macrofiche again. In `~/src/macrofiche`, `git fetch && git
+   checkout <its new commit>`, then run
+   [Step 6](install.md#step-6-fragment)'s `cargo xtask engine`, `cargo
+   build`, `install` and `ln` lines. Keep the old binary: the `macrofiche`
+   link names the one in use. Then `sudo systemctl start macrofiche
+   fragment-box-backup.timer`.
 4. `sudo systemctl restart fragment-box`. Watch the log, sign in once,
-   and check that the SELF-FENCE count stays at 0.
+   and check that the SELF-FENCE count stays at 0. When the release names
+   a new agents' system image (`fragment-box version` before and after),
+   the start downloads and prepares it first, as at install: on a Mac,
+   about half an hour.
 5. If the engine changed: stop Fragment (`sudo systemctl stop
    fragment-box`), which stops every computer; upgrade the engine as
    sandcastle's `docs/mac.md` says; then start Fragment again.
 
-Don't edit files under `~/src/fragment` while Fragment starts: it builds
-the agents' system image from that folder.
+An upgrade changes `/opt/fragment-box` alone: your data in
+`/var/lib/fragment-box` and your settings stay as they are. Keep the last
+two releases in `/opt/fragment-box/releases/`, and delete older ones.
 
 ## Rolling back
 
-Keep the previous Fragment commit, the previous `celld-<commit>` binary,
-and the engine's previous binaries.
+In the box:
 
-- **To roll back:** stop Fragment, check out the previous commit, point
-  the `celld` link back at the previous binary, and start Fragment.
-- **If the release notes say a release changed how data is stored,**
-  don't check out the older commit. Restore the backup taken before the
-  upgrade instead.
+```sh
+sudo /opt/fragment-box/current/bin/fragment-box rollback
+sudo systemctl restart fragment-box
+```
+
+`rollback` makes the release before current again. It refuses when the
+two releases store data differently, because the newer one may already
+have changed your data. Then restore the backup taken before the upgrade
+instead ([Restore](#restore)).
+
+If macrofiche changed with the upgrade, stop it, point the `macrofiche`
+link back at the previous `macrofiche-<commit>` binary, build its git
+again at the previous macrofiche commit (Step 6's `cargo xtask engine`
+line), then start macrofiche.
+
+Keep the engine's previous binaries too, to put them back the same way
+sandcastle's `docs/mac.md` installs them.
 
 ## Operator tasks
 
@@ -419,22 +569,28 @@ Once a month, in a quiet hour, after a backup:
 
 - **macOS** on each Mac, by hand (General > Software Update), then a
   planned reboot ([After a Mac restarts](#after-a-mac-restarts)).
-- **Tailscale** on each Mac, from its menu.
+- **Tailscale** on each Mac, when Finite names a newer version: Step 1's
+  commands with that version as `T`, then `sudo tailscale up` again if
+  it asks. `install-system-daemon` replaces the running `tailscaled`,
+  which drops the tailnet for a moment, so do it at the Mac or over SSH
+  to its address on your office network.
 - **The box's Debian packages:** in the box, `sudo apt-get update &&
   sudo apt-get upgrade`, then restart the VM
   ([Start, stop and restart](#start-stop-and-restart)).
 
-Upgrade Fragment, celld and the engine only as Finite's releases say
-([Upgrades](#upgrades)).
+Upgrade Fragment, celld, macrofiche and the engine only as Finite's
+releases say ([Upgrades](#upgrades)). A new macrofiche release is
+Upgrades' step 4: its git and its binary built at the new commit while
+Fragment and macrofiche are stopped.
 
 ## Never run these
 
-In `~/src/fragment`, never run:
+- Never delete, move or edit anything under `/var/lib/fragment-box`. It
+  holds all of Fragment's data, and its `secrets/host-secret` seals every
+  person's Vault: lose it and their secrets are lost.
+- Never run a second `fragment-box run` beside the service: two would
+  share one set of data. Use `systemctl` to stop, start and restart.
+- Never change files under `/opt/fragment-box/releases/`. A release is
+  checked when it's made current, and replaced whole.
 
-- `cargo xtask dev --clean`: it deletes all of Fragment's data, and
-  OpenBao's;
-- `cargo clean`: it deletes the host secret, which seals every person's
-  Vault, so their secrets are lost;
-- `git clean -fdx`: it deletes both.
-
-An upgrade is a checkout of a commit, and nothing more.
+An upgrade is a new release made current, and nothing more.

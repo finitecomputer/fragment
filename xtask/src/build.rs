@@ -33,10 +33,34 @@ pub const CELL_WASM_MAX_BYTES: u64 = 8_000_000;
 /// its calls, carries that object into the admin, which this refuses.
 pub const ADMIN_WASM_MAX_BYTES: u64 = 2_000_000;
 
+/// The most SearchIndex's own Wasm module may be, raw (cell/src/lib.rs,
+/// "One Worker, several Wasm modules"): every isolate's start compiles it,
+/// and one that hosts an index instantiates it beside the cell's. 0.57 MB
+/// on 2026-12-02, the object and what it reaches; the cell's whole
+/// `Config` would bring it to 0.81 MB, which this refuses.
+pub const SEARCH_INDEX_WASM_MAX_BYTES: u64 = 700_000;
+
+/// The most the Computer's own Wasm module may be, raw (cell/src/lib.rs,
+/// "One Worker, several Wasm modules"): every isolate's start compiles it,
+/// and one that hosts a computer instantiates it beside the cell's. 1.81 MB
+/// on 2026-12-03, the object and what it reaches. The cell's whole `Config`
+/// would add only 20 KB here (the object reads the catalog, the models and
+/// the price book itself), so a guard holds it to `config::Computer`
+/// (guards.rs, `the_computer_reads_its_own_settings`), not this budget.
+pub const COMPUTER_WASM_MAX_BYTES: u64 = 1_900_000;
+
 /// The admin Worker's build, in the cell's `build/` (so a build's lock,
 /// mark and the e2e's staged copy hold both: devstack's built.rs), beside
 /// the cell's Static Assets in `build/assets`.
 pub const ADMIN_BUILD: &str = "build/admin";
+
+/// SearchIndex's module's build, in the cell's `build/` as the admin's is:
+/// cell/entry.mjs imports it from there.
+pub const SEARCH_INDEX_BUILD: &str = "build/search-index";
+
+/// The Computer's module's build, in the cell's `build/` as SearchIndex's
+/// is: cell/entry.mjs imports it from there.
+pub const COMPUTER_BUILD: &str = "build/computer";
 
 /// The cell's code generation for wasm32, beside the paths it remaps: Wasm
 /// SIMD (`simd128`, which V8 and workerd run), for the search index's int8
@@ -107,17 +131,30 @@ pub fn cell_as(profile: Profile) -> Result<()> {
     let flags = encoded_rustflags(given, &ours);
     run(crate::devstack::outside_cargo("worker-build").args(profile.worker_build_args()).env("CARGO_ENCODED_RUSTFLAGS", &flags).current_dir(&dir))?;
     let size = wasm_built(&out, &local, profile, &Wasm::CELL)?;
-    // the admin Worker: the same crate and flags, its other entry, after the
-    // cell's (whose build clears `build/`)
-    let admin = crate::devstack::outside_cargo("worker-build").args(profile.worker_build_args()).args(["--out-dir", ADMIN_BUILD, "--", "--features", "admin"]).env("CARGO_ENCODED_RUSTFLAGS", &flags).current_dir(&dir).status();
-    anyhow::ensure!(admin.context("run worker-build for the admin Worker")?.success(), "worker-build for the admin Worker (--features admin) failed");
+    // the admin Worker and SearchIndex's module: the same crate and flags,
+    // each its own feature alone, after the cell's (whose build clears `build/`)
+    let other = |out_dir: &str, feature: &str| -> Result<()> {
+        let built = crate::devstack::outside_cargo("worker-build")
+            .args(profile.worker_build_args())
+            .args(["--out-dir", out_dir, "--", "--no-default-features", "--features", feature])
+            .env("CARGO_ENCODED_RUSTFLAGS", &flags)
+            .current_dir(&dir)
+            .status();
+        anyhow::ensure!(built.with_context(|| format!("run worker-build for {out_dir}"))?.success(), "worker-build for {out_dir} (--features {feature}) failed");
+        Ok(())
+    };
+    other(ADMIN_BUILD, "admin")?;
     let admin_size = wasm_built(&dir.join(ADMIN_BUILD), &local, profile, &Wasm::ADMIN)?;
+    other(SEARCH_INDEX_BUILD, "search_index")?;
+    let search_size = wasm_built(&dir.join(SEARCH_INDEX_BUILD), &local, profile, &Wasm::SEARCH_INDEX)?;
+    other(COMPUTER_BUILD, "computer")?;
+    let computer_size = wasm_built(&dir.join(COMPUTER_BUILD), &local, profile, &Wasm::COMPUTER)?;
     let (files, bytes) = fragment_templates::write_assets(&out.join("assets")).context("writing the release's files into cell/build/assets")?;
     // a commit's build only if its tree held that commit throughout
     let made_from = made_from.filter(|c| checkout_commit().as_ref() == Some(c));
     building.finish(made_from.as_deref())?;
     println!(
-        "built the cell ({}) for wasm32 in {:.1?}: {size}; the admin Worker: {admin_size}; and {files} files of the release, {:.2} MB, in its Static Assets; from {}",
+        "built the cell ({}) for wasm32 in {:.1?}: {size}; the admin Worker: {admin_size}; SearchIndex's module: {search_size}; the Computer's module: {computer_size}; and {files} files of the release, {:.2} MB, in its Static Assets; from {}",
         profile.name(),
         t0.elapsed(),
         bytes as f64 / 1e6,
@@ -165,6 +202,18 @@ impl Wasm {
         max_bytes: ADMIN_WASM_MAX_BYTES,
         limit: "ADMIN_WASM_MAX_BYTES",
         why: "the admin Worker's Wasm is what its routes reach of the crate: one that reaches an object's own code, not only its calls, carries that object into it",
+    };
+    const SEARCH_INDEX: Wasm = Wasm {
+        file: "cell/build/search-index/index_bg.wasm",
+        max_bytes: SEARCH_INDEX_WASM_MAX_BYTES,
+        limit: "SEARCH_INDEX_WASM_MAX_BYTES",
+        why: "every isolate's start compiles SearchIndex's module, and one that hosts an index instantiates it beside the cell's: it holds the object and what the object reaches, and reads its deployment through `config::Release`, not the cell's `Config`",
+    };
+    const COMPUTER: Wasm = Wasm {
+        file: "cell/build/computer/index_bg.wasm",
+        max_bytes: COMPUTER_WASM_MAX_BYTES,
+        limit: "COMPUTER_WASM_MAX_BYTES",
+        why: "every isolate's start compiles the Computer's module, and one that hosts a computer instantiates it beside the cell's: it holds the object and what the object reaches (not its egress, the cell's), and reads its deployment through `config::Computer`, not the cell's `Config`",
     };
 }
 
@@ -604,6 +653,30 @@ mod tests {
         let refused = super::within_budget(&super::Wasm::ADMIN, max + 1).unwrap_err().to_string();
         assert!(refused.starts_with(&format!("cell/build/admin/index_bg.wasm is {} bytes, over its budget of {max} bytes (excess bytes: 1; xtask/src/build.rs, ADMIN_WASM_MAX_BYTES)", max + 1)), "{refused}");
         assert!(super::Wasm::ADMIN.file.starts_with("cell/") && super::Wasm::ADMIN.file.ends_with(&format!("{}/{}", super::ADMIN_BUILD, super::devstack::built::WASM)), "its file is the one the build writes");
+    }
+
+    /// SearchIndex's module is held to its own budget, under the admin's,
+    /// and its refusal names its own file and limit.
+    #[test]
+    fn the_search_index_module_is_held_to_its_own_budget() {
+        const _: () = assert!(super::SEARCH_INDEX_WASM_MAX_BYTES < super::ADMIN_WASM_MAX_BYTES, "an object's module is the smallest build");
+        let max = super::SEARCH_INDEX_WASM_MAX_BYTES;
+        assert!(super::within_budget(&super::Wasm::SEARCH_INDEX, max).unwrap().ends_with("remaining bytes: 0)"));
+        let refused = super::within_budget(&super::Wasm::SEARCH_INDEX, max + 1).unwrap_err().to_string();
+        assert!(refused.starts_with(&format!("cell/build/search-index/index_bg.wasm is {} bytes, over its budget of {max} bytes (excess bytes: 1; xtask/src/build.rs, SEARCH_INDEX_WASM_MAX_BYTES)", max + 1)), "{refused}");
+        assert!(super::Wasm::SEARCH_INDEX.file.starts_with("cell/") && super::Wasm::SEARCH_INDEX.file.ends_with(&format!("{}/{}", super::SEARCH_INDEX_BUILD, super::devstack::built::WASM)), "its file is the one the build writes");
+    }
+
+    /// The Computer's module is held to its own budget, under the cell's,
+    /// and its refusal names its own file and limit.
+    #[test]
+    fn the_computer_module_is_held_to_its_own_budget() {
+        const _: () = assert!(super::COMPUTER_WASM_MAX_BYTES < super::CELL_WASM_MAX_BYTES, "an object's module is smaller than the cell");
+        let max = super::COMPUTER_WASM_MAX_BYTES;
+        assert!(super::within_budget(&super::Wasm::COMPUTER, max).unwrap().ends_with("remaining bytes: 0)"));
+        let refused = super::within_budget(&super::Wasm::COMPUTER, max + 1).unwrap_err().to_string();
+        assert!(refused.starts_with(&format!("cell/build/computer/index_bg.wasm is {} bytes, over its budget of {max} bytes (excess bytes: 1; xtask/src/build.rs, COMPUTER_WASM_MAX_BYTES)", max + 1)), "{refused}");
+        assert!(super::Wasm::COMPUTER.file.starts_with("cell/") && super::Wasm::COMPUTER.file.ends_with(&format!("{}/{}", super::COMPUTER_BUILD, super::devstack::built::WASM)), "its file is the one the build writes");
     }
 
     /// Goal: the cell's Wasm holds no path of the machine that built it.

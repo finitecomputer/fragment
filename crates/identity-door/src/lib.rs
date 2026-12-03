@@ -71,6 +71,6 @@ mod serve;
 pub mod state;
 
 pub use codes::{CODES_MAX, CODE_TTL};
-pub use config::{Client, Config, ConfigError, ProviderConfig, CALLBACK_PATH};
+pub use config::{Client, Config, ConfigError, ProviderConfig, ProviderFile, CALLBACK_PATH};
 pub use person::{Person, Vouched};
 pub use serve::{Door, StartError, BODY_BYTES_MAX, CONNECTIONS_MAX};

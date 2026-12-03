@@ -83,7 +83,7 @@ pub(crate) const IMAGES: [Image; 2] = [
             ".dockerignore", "images/hermes", "images/bridge", "images/Cargo.toml", "images/Cargo.lock", "images/simplex-door/Cargo.toml",
             "Cargo.toml", "Cargo.lock", "cli", "crates/core", "crates/nip98", "crates/proto", "crates/templates",
             "templates/blank", "templates/board", "templates/calories", "templates/doc", "templates/inbox", "templates/notes", "templates/slides", "templates/todo",
-            "crates/devstack/Cargo.toml", "crates/e2e/Cargo.toml", "crates/fakes/Cargo.toml", "crates/identity-door/Cargo.toml", "xtask/Cargo.toml",
+            "crates/devstack/Cargo.toml", "crates/e2e/Cargo.toml", "crates/fakes/Cargo.toml", "crates/identity-door/Cargo.toml", "crates/box/Cargo.toml", "xtask/Cargo.toml",
         ],
         runs: Runs::Computers,
     },
@@ -245,7 +245,7 @@ pub fn image(rest: &[String]) -> Result<()> {
     let reference = match &req.from {
         // a build is held to the disk budget before anything pins it (a
         // copy's source was, when it was built)
-        None => push(&req, &tools).and_then(|r| disk::check(&r).map(|_| r))?,
+        None => push(&req, &tools).and_then(|r| disk::check(&r, disk::CLOUDFLARE).map(|_| r))?,
         Some(source) => copy(&req, source, &tools)?,
     };
     // ready on the account's network before the summary names it, so the
