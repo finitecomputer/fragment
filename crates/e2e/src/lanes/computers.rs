@@ -969,6 +969,48 @@ fn first_call_answered(s: &mut Suite, id: &str) -> Result<()> {
     Ok(())
 }
 
+/// The operators' stop of every running computer
+/// (`POST /api/admin/computers/restart-running`: what a self-hosted box's
+/// `fragment-box stop` asks before its runtime stops), each its owner's
+/// restart: its work saved first, then stopped, its start owed to its
+/// alarm.
+const STOP_CHECKS: [&str; 3] = [
+    "the operators' restart of every running computer saves this awake one first, and says so (saved, its save's number)",
+    "and it is awake again on a newer start, from that save, with nothing lost to tell",
+    "anyone but an operator is refused it",
+];
+
+/// An awake computer through the operators' restart of every running one
+/// (admin/running.rs): its work saved, its stop, its start again from that
+/// save. Starts and ends awake.
+fn stop_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
+    let path = |rest: &str| format!("/api/computers/{}{rest}", c.id);
+    let view = || api.signed(c.owner, "GET", &path(""), None).map(|r| r.body).unwrap_or(Value::Null);
+    let before = view();
+    let g = before["generation"].as_u64().unwrap_or(0);
+    let newest = newest_save(api, c.id)["number"].as_u64().unwrap_or(0);
+    let r = api.patient(c.wake + Duration::from_secs(120)).signed(&s.operator, "POST", "/api/admin/computers/restart-running", None)?;
+    let this = r.body["computers"].as_array().and_then(|l| l.iter().find(|x| x["computer"] == c.id).cloned()).unwrap_or(Value::Null);
+    s.ok(
+        STOP_CHECKS[0],
+        before["phase"] == "awake" && r.status == 200 && this["outcome"] == "saved" && this["save"].as_u64().is_some_and(|n| n > newest) && this["generation"].as_u64() == Some(g),
+        json!({ "before": { "phase": before["phase"], "generation": g, "newest": newest }, "answer": r.body }),
+    );
+    let mut last = Value::Null;
+    let up = s.eventually(c.wake, || {
+        last = view();
+        last["generation"].as_u64().is_some_and(|n| n > g) && last["phase"] == "awake"
+    });
+    s.ok(
+        STOP_CHECKS[1],
+        up && last["restored"]["save"] == newest_save(api, c.id)["id"] && this["save"] == newest_save(api, c.id)["number"] && notice(&last, "went_back").is_null() && notice(&last, "unsaved").is_null(),
+        json!({ "view": last, "newest": newest_save(api, c.id) }),
+    );
+    let refused = api.signed(c.owner, "POST", "/api/admin/computers/restart-running", None)?;
+    s.ok(STOP_CHECKS[2], refused.status == 401 || refused.status == 403, &refused);
+    Ok(())
+}
+
 const HELD_AWAKE: &str = "its turn's end is saved awake, and its guest answered the hold (held)";
 
 /// The save checks (docs/computers.md, "Saves and what a wake restores"), each skipped off
@@ -3784,8 +3826,9 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
         replies_so_far += recovery_checks(s, api, &crashing, &stranger, &|n, text| say(n, text))?;
         disk_checks(s, api, &crashing)?;
         replies_so_far += told_checks(s, api, &crashing, &|n, text| say(n, text))?;
+        stop_checks(s, api, &crashing)?;
     } else {
-        for label in SAVE_CHECKS.iter().chain(BOUND_CHECKS.iter()).chain(CANCEL_CHECKS.iter()).chain(CRASH_CHECKS.iter()).chain(RECOVERY_CHECKS.iter()).chain(DISK_CHECKS.iter()).chain(TOLD_CHECKS.iter()) {
+        for label in SAVE_CHECKS.iter().chain(BOUND_CHECKS.iter()).chain(CANCEL_CHECKS.iter()).chain(CRASH_CHECKS.iter()).chain(RECOVERY_CHECKS.iter()).chain(DISK_CHECKS.iter()).chain(TOLD_CHECKS.iter()).chain(STOP_CHECKS.iter()) {
             s.skip(label, "it needs the stub's scripted runtime, and the fakes to hold a model call and count runs");
         }
     }
