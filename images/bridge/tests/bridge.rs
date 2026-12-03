@@ -1369,23 +1369,18 @@ async fn a_moves_routine_waits_for_its_simplex_to_be_set_aside() {
     assert_eq!(std::fs::read(at.join("staged/sx_agent.db")).expect("kept"), agent_db);
 }
 
-/// Goal (FIN-702): a move's import routine into an existing agent runs in
-/// the agent's own chat (`<agent>-chat`), even when the agent's home is its
-/// SimpleX chat (whether a computer link or a SimpleX door), so it matches
-/// `/move`'s "Open chat" and is not hidden in an archived SimpleX chat.
-/// Normal routines still run in SimpleX, and an agent with no own chat at
-/// all falls back to its SimpleX home so the move is not dropped.
+/// Goal (FIN-702): a move's routine runs in the chat it names, whatever
+/// its agent's home, so `/move` opens the chat its import is in: the cell
+/// names the chat its person's Yes named. Juniper's home is its SimpleX
+/// chat, and it has its own chat too. One naming no chat (a move whose Yes
+/// named none) runs at home, as any routine does.
 #[tokio::test]
-async fn a_moves_routine_runs_in_the_agents_own_chat_even_when_its_home_is_simplex() {
+async fn a_moves_routine_runs_in_the_chat_it_names_whatever_its_home() {
     use fragment_bridge::simplex::{link, run};
-    let fake = Fake::start("127.0.0.1:0", &["juniper", "maple", "birch"]).await;
-    let juniper_own = fake.chat_named("juniper-chat--h6j7", &["juniper"]);
-    let juniper_sx = fake.chat_named("juniper-simplex--w9x2", &["juniper"]);
-    let maple_own = fake.chat_named("maple-chat--m2n3", &["maple"]);
-    let maple_door = fake.connector("maple-simplex", "maple", Some("simplex"));
-    // birch has no own chat, only a SimpleX door: fallback must still run the move
-    let birch_door = fake.connector("birch-simplex", "birch", Some("simplex"));
-    let dir = support::dir("move-routine-own-chat");
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let own = fake.chat_named("juniper-chat--h6j7", &["juniper"]);
+    let sx = fake.chat_named("juniper-simplex--w9x2", &["juniper"]);
+    let dir = support::dir("move-routine-named-chat");
     let saved = run::Saved {
         identity: "npub1juniper".into(),
         generation: 1,
@@ -1394,45 +1389,29 @@ async fn a_moves_routine_runs_in_the_agents_own_chat_even_when_its_home_is_simpl
         abandoned: Default::default(),
         receiving: Default::default(),
         sending: Default::default(),
-        chat: Some(juniper_sx.clone()),
+        chat: Some(sx.clone()),
         moved: None,
         carried: vec![],
     };
     run::store(&dir.join("simplex").join("juniper--k3x9"), &saved).expect("its link's file");
-    fake.with(|w| {
-        for agent in ["juniper--k3x9", "maple--k3x9", "birch--k3x9"] {
-            w.fragments.get_mut(agent).expect("its fragment").files.insert("agent.json".into(), bytes::Bytes::from(r#"{"tier":"cheap","home":"simplex"}"#));
-        }
-    });
+    fake.with(|w| w.fragments.get_mut("juniper--k3x9").expect("its fragment").files.insert("agent.json".into(), bytes::Bytes::from(r#"{"tier":"cheap","home":"simplex"}"#)));
     let mut cfg = support::config(&fake.url(), &dir, support::settings());
     cfg.simplex = Some(run::Config { bin: dir.join("no-core"), dir: dir.join("simplex"), smp: None, xftp: None });
     let bridge = support::start(cfg, support::script());
-    following(&fake, 8).await;
-    let routine = |text: &str| json!({ "kind": "routine", "text": text });
+    following(&fake, 3).await;
     let said = |w: &World, chat: &str| replies(w, chat).iter().filter_map(|r| r["text"].as_str().map(str::to_string)).collect::<Vec<_>>();
-    let move_words = |stage: &str| format!("Bring yourself over from finite.computer: use the import-agent-home skill, layout finite-computer, stage {stage}.");
-    // Normal routine on juniper still goes to its SimpleX home.
-    fake.with(|w| w.append("juniper--k3x9", "tasks", "npub1paul", routine("call mom")));
-    fake.until(WAIT, "normal routine in SimpleX", |w| said(w, &juniper_sx).len() == 1).await;
-    // Move routine on juniper (computer-linked SimpleX home) goes to juniper's own chat.
-    let j_move = move_words("old1.p1.1");
-    fake.with(|w| w.append("juniper--k3x9", "tasks", "npub1juniper", routine(&j_move)));
-    fake.until(WAIT, "juniper move routine in own chat", |w| said(w, &juniper_own).len() == 1).await;
-    // Move routine on maple (SimpleX door home) goes to maple's own chat.
-    let m_move = move_words("old2.p1.1");
-    fake.with(|w| w.append("maple--k3x9", "tasks", "npub1maple", routine(&m_move)));
-    fake.until(WAIT, "maple move routine in own chat", |w| said(w, &maple_own).len() == 1).await;
-    // Move routine on birch (no own chat) falls back to birch's SimpleX door.
-    let b_move = move_words("old3.p1.1");
-    fake.with(|w| w.append("birch--k3x9", "tasks", "npub1birch", routine(&b_move)));
-    fake.until(WAIT, "birch move routine falls back to SimpleX door", |w| said(w, &birch_door).len() == 1).await;
+    let words = |stage: &str| format!("Bring yourself over from finite.computer: use the import-agent-home skill, layout finite-computer, stage {stage}.");
+    let (into_own, into_sx, at_home) = (words("old1.p1.1"), words("old2.p1.1"), words("old3.p1.1"));
+    fake.with(|w| w.append("juniper--k3x9", "tasks", "npub1juniper", json!({ "kind": "routine", "text": into_own, "chat": own })));
+    fake.until(WAIT, "the move naming its own chat run there", |w| said(w, &own).len() == 1).await;
+    fake.with(|w| w.append("juniper--k3x9", "tasks", "npub1juniper", json!({ "kind": "routine", "text": into_sx, "chat": sx })));
+    fake.until(WAIT, "the move naming its SimpleX chat run there", |w| said(w, &sx).len() == 1).await;
+    fake.with(|w| w.append("juniper--k3x9", "tasks", "npub1juniper", json!({ "kind": "routine", "text": at_home })));
+    fake.until(WAIT, "the move naming none run at home", |w| said(w, &sx).len() == 2).await;
     bridge.stop().await;
     fake.with(|w| {
-        assert_eq!(said(w, &juniper_sx), ["echo: [your routine] call mom"], "normal routine only in SimpleX");
-        assert_eq!(said(w, &juniper_own), [format!("echo: [your routine] {j_move}")], "move ran in juniper's own chat");
-        assert_eq!(said(w, &maple_door), Vec::<String>::new(), "move did not go to maple's SimpleX door");
-        assert_eq!(said(w, &maple_own), [format!("echo: [your routine] {m_move}")], "move ran in maple's own chat");
-        assert_eq!(said(w, &birch_door), [format!("echo: [your routine] {b_move}")], "birch fell back to SimpleX door");
+        assert_eq!(said(w, &own), [format!("echo: [your routine] {into_own}")], "only the move that named its own chat");
+        assert_eq!(said(w, &sx), [format!("echo: [your routine] {into_sx}"), format!("echo: [your routine] {at_home}")], "the one naming it, then the one naming none, at home");
     });
 }
 
