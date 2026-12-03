@@ -25,8 +25,10 @@ const READS_MAX: usize = 4;
 /// `POST /admin/rows`: rows of the registry's that an operators' page reads,
 /// in one turn, as stored. It answers a JSON array holding each read's rows,
 /// in the order named, each row an object of its columns. Its asker names
-/// reads and the values they bind, never SQL.
-#[derive(Serialize, Deserialize)]
+/// reads and the values they bind, never SQL. The registry reads it by its
+/// values (`rows_of`): a typed decode would cost every fragment's Wasm a
+/// decoder of its own for each type, and `Value`'s is the cell's already.
+#[derive(Serialize)]
 pub(crate) struct Rows {
     pub reads: Vec<Asked>,
 }
@@ -42,15 +44,14 @@ impl Call for Rows {
 /// (`Read::page`): text, an integer or null. `Owners` binds none: its
 /// values are the computers named. Made by its constructors below, which
 /// keep each read's values in its SQL's order.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 pub(crate) struct Asked {
     pub read: Read,
     pub binds: Vec<Value>,
 }
 
-/// The operators' reads of the registry's rows.
-#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
-#[serde(rename_all = "kebab-case")]
+/// The operators' reads of the registry's rows, each named by `name`.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Read {
     /// People by identity after the one named: a page.
     People,
@@ -92,7 +93,38 @@ macro_rules! person_select {
     };
 }
 
+impl Serialize for Read {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(self.name())
+    }
+}
+
 impl Read {
+    const ALL: [Read; 11] =
+        [Read::People, Read::PeopleLike, Read::Person, Read::Newest, Read::FirstAgents, Read::Signups, Read::Orgs, Read::Billing, Read::Failing, Read::Owners, Read::Log];
+
+    /// Its name in a call.
+    fn name(self) -> &'static str {
+        match self {
+            Read::People => "people",
+            Read::PeopleLike => "people-like",
+            Read::Person => "person",
+            Read::Newest => "newest",
+            Read::FirstAgents => "first-agents",
+            Read::Signups => "signups",
+            Read::Orgs => "orgs",
+            Read::Billing => "billing",
+            Read::Failing => "failing",
+            Read::Owners => "owners",
+            Read::Log => "log",
+        }
+    }
+
+    /// The read a call names.
+    fn named(name: &str) -> Option<Read> {
+        Read::ALL.into_iter().find(|r| r.name() == name)
+    }
+
     /// Its statement: each `?` a value its asker binds, then, for a page,
     /// its size.
     fn sql(self) -> &'static str {
@@ -232,9 +264,9 @@ impl Call for Note {
 }
 
 /// A value a read binds: text, an integer or null.
-fn bound(v: Value) -> CellResult<SqlStorageValue> {
+fn bound(v: &Value) -> CellResult<SqlStorageValue> {
     match v {
-        Value::String(s) => Ok(s.into()),
+        Value::String(s) => Ok(s.as_str().into()),
         Value::Number(n) => n.as_i64().map(SqlStorageValue::Integer).ok_or_else(|| CellError::invalid("a read binds integers, not fractions")),
         Value::Null => Ok(SqlStorageValue::Null),
         _ => Err(CellError::invalid("a read binds text, an integer or null")),
@@ -263,23 +295,27 @@ impl RegistryCell {
     /// Each read's rows (`Rows`), in one turn, as one JSON array: the rows
     /// are the storage's own objects, written as JSON as they came, so the
     /// registry decodes none of them.
-    fn rows_of(&self, b: Rows) -> CellResult<Response> {
-        if b.reads.len() > READS_MAX {
+    fn rows_of(&self, bytes: &[u8]) -> CellResult<Response> {
+        let b: Value = body(bytes)?;
+        let reads = b.get("reads").and_then(Value::as_array).ok_or_else(|| CellError::invalid("a call names its reads"))?;
+        if reads.len() > READS_MAX {
             return Err(CellError::invalid(format!("a call names at most {READS_MAX} reads")));
         }
         let all = Array::new();
-        for asked in b.reads {
-            all.push(&self.read(asked)?);
+        for asked in reads {
+            let read = asked.get("read").and_then(Value::as_str).and_then(Read::named).ok_or_else(|| CellError::invalid("a read is one of the registry's"))?;
+            let binds = asked.get("binds").and_then(Value::as_array).ok_or_else(|| CellError::invalid("a read names its values"))?;
+            all.push(&self.read(read, binds)?);
         }
         crate::json_response::json_passed(js::json_of(&all)?.into_bytes())
     }
 
-    fn read(&self, Asked { read, binds }: Asked) -> CellResult<JsValue> {
+    fn read(&self, read: Read, binds: &[Value]) -> CellResult<JsValue> {
         if read == Read::Owners {
             return self.owners(binds);
         }
         let sql = read.sql();
-        let mut values = binds.into_iter().map(bound).collect::<CellResult<Vec<_>>>()?;
+        let mut values = binds.iter().map(bound).collect::<CellResult<Vec<_>>>()?;
         // its asker's values, then a page's size: every `?` bound once
         let named = sql.bytes().filter(|b| *b == b'?').count() - usize::from(read.page().is_some());
         if values.len() != named {
@@ -302,11 +338,11 @@ impl RegistryCell {
     /// Whose each computer named is: a person's computer's id is its
     /// owner's hash (`default_computer_of`), so each person is hashed (a
     /// few thousand: microseconds each) when any computer is named.
-    fn owners(&self, computers: Vec<Value>) -> CellResult<JsValue> {
+    fn owners(&self, computers: &[Value]) -> CellResult<JsValue> {
         if computers.len() > TROUBLE_MAX {
             return Err(CellError::invalid(format!("a read names at most {TROUBLE_MAX} computers")));
         }
-        let computers = computers.into_iter().map(|c| c.as_str().map(str::to_string).ok_or_else(|| CellError::invalid("a computer is named by its id"))).collect::<CellResult<Vec<_>>>()?;
+        let computers = computers.iter().map(|c| c.as_str().ok_or_else(|| CellError::invalid("a computer is named by its id"))).collect::<CellResult<Vec<_>>>()?;
         let found = Array::new();
         if computers.is_empty() {
             return Ok(found.into());
@@ -315,7 +351,7 @@ impl RegistryCell {
         seat_log::refuse(sql)?;
         for row in self.state.storage().sql().exec(sql, vec![])? {
             let row = row?;
-            if computers.contains(&fragment_core::computer::default_computer_of(&js::text_property(&row, "id")?)) {
+            if computers.contains(&fragment_core::computer::default_computer_of(&js::text_property(&row, "id")?).as_str()) {
                 found.push(&row);
             }
         }
@@ -324,7 +360,7 @@ impl RegistryCell {
 
     pub(super) fn admin_route(&self, path: &str, bytes: &[u8]) -> Option<CellResult<Response>> {
         Some(match path {
-            Rows::PATH => body(bytes).and_then(|b| self.rows_of(b)),
+            Rows::PATH => self.rows_of(bytes),
             Note::PATH => reply::<Note>(body::<Note>(bytes).and_then(|b| match (&b.request, fragment_core::ledger::org::Payer::parse(&b.target)) {
                 (Some(request), Some(fragment_core::ledger::org::Payer::Org(org))) => self.org_noted(&org, request, &b),
                 _ => self.log_admin(&b.by, &b.action, &b.target, &b.detail),
