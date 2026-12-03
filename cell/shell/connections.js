@@ -68,12 +68,13 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     return go;
   }
   // The accesses a connection offers (`accesses`): read only and read and
-  // write, or, where its provider has no read-only scope, read and write
-  // alone, the account's own permissions its limit.
+  // write, read and write alone (where its provider has no read-only scope),
+  // or read only alone (where the platform only reads).
   const offered = (p) => p.accesses ?? ["read", "write"];
-  // an account's access to connect it again with: its own, else the one
-  // its row offers, else read only (the lesser)
-  const accessFor = (p, access) => access ?? (offered(p).length === 1 ? offered(p)[0] : "read");
+  const offers = (p, access) => offered(p).includes(access);
+  // an account's access to connect it again with: its own (if still offered),
+  // else the one its row offers, else read only (the lesser)
+  const accessFor = (p, access) => (access && offers(p, access) ? access : offered(p).length === 1 ? offered(p)[0] : "read");
   // A connect for each access the person may pick, read only and read and
   // write (the platform never picks for them): `verb` and the access in
   // words, each its own press (its window opened by that press); of a row
@@ -165,16 +166,16 @@ export function createConnections({ api, el, section, named, seg, computer, getA
         list.append(item);
         continue;
       }
-      // connected again as it was, or, its access unknown, as the person picks
-      if (a.state !== "connected") actions.append(...(a.access ? [connectButton(p, "Connect again", said, { account: a.id, access: a.access })] : accessButtons(p, "Connect again", said, { account: a.id })));
+      // connected again as it was (if still offered), or as the person picks
+      if (a.state !== "connected") actions.append(...(a.access && offers(p, a.access) ? [connectButton(p, "Connect again", said, { account: a.id, access: a.access })] : accessButtons(p, "Connect again", said, { account: a.id })));
       if (a.state === "connected" && a.missing?.length) {
         const again = connectButton(p, "Reconnect to add", said, { account: a.id, access: accessFor(p, a.access) });
         again.dataset.action = "reconnect";
         actions.append(again);
         details.push(notAllowed(p, a.missing));
       }
-      if (a.state === "connected" && a.access === "read") actions.append(allowChanges(p, said, { account: a.id }));
-      if (a.state === "connected" && a.access === "write") details.push(readOnlyHow());
+      if (a.state === "connected" && a.access === "read" && offers(p, "write")) actions.append(allowChanges(p, said, { account: a.id }));
+      if (a.state === "connected" && a.access === "write" && offers(p, "read")) details.push(readOnlyHow());
       actions.append(disconnectButton(p, said, a));
       head.append(who, actions);
       item.append(head, ...details, said);
@@ -386,10 +387,10 @@ export function createConnections({ api, el, section, named, seg, computer, getA
       return a;
     };
     // Connect, read only or read and write, as the person picks; connected
-    // again as it was where its access is known
+    // again as it was where its access is known and still offered
     if (p.kind === "connection" && p.state !== "connected" && !(several && p.accounts.some((a) => !a.disconnecting))) {
       const again = p.state === "needs_reauthorization";
-      actions.append(...(again && p.access ? [connectButton(p, "Connect again", said, { access: p.access })] : accessButtons(p, again ? "Connect again" : "Connect", said)));
+      actions.append(...(again && p.access && offers(p, p.access) ? [connectButton(p, "Connect again", said, { access: p.access })] : accessButtons(p, again ? "Connect again" : "Connect", said)));
       if (p.install) details.push(install());
       details.push(said);
     }
@@ -410,12 +411,12 @@ export function createConnections({ api, el, section, named, seg, computer, getA
       actions.append(again);
       details.push(notAllowed(p, p.missing), said);
     }
-    // read only: Allow changes; read and write: how to go back
-    if (!several && p.kind === "connection" && p.state === "connected" && p.access === "read") {
+    // read only: Allow changes (when write is offered); read and write: how to go back (when read is offered)
+    if (!several && p.kind === "connection" && p.state === "connected" && p.access === "read" && offers(p, "write")) {
       actions.append(allowChanges(p, said));
       if (!details.includes(said)) details.push(said);
     }
-    if (!several && p.kind === "connection" && p.state === "connected" && p.access === "write") details.push(readOnlyHow());
+    if (!several && p.kind === "connection" && p.state === "connected" && p.access === "write" && offers(p, "read")) details.push(readOnlyHow());
     if (!several && p.kind === "connection" && p.state !== "not_connected") {
       const off = disconnectButton(p, said);
       const press = off.onclick;
