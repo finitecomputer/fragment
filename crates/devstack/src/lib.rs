@@ -33,6 +33,7 @@ pub mod shm;
 pub mod signals;
 pub mod store;
 mod tree;
+pub mod watch;
 
 /// A node must announce "ready" within this: wrangler builds the computer
 /// images first (a cold build of the stub compiles its bridge in Docker).
@@ -1255,6 +1256,16 @@ impl Node {
     pub fn crash(mut self) -> Result<()> {
         self.kill();
         Ok(())
+    }
+
+    /// Whether the node's process has exited, left for `wait` to reap.
+    pub fn exited(&self) -> Result<bool> {
+        Ok(exited_unreaped(self.child.id(), false)?)
+    }
+
+    /// What runs it, as errors name it (`wrangler dev`, `celld dev`).
+    pub fn what(&self) -> &'static str {
+        self.what
     }
 
     /// Waits for the node's process to exit (the foreground `xtask dev`).
