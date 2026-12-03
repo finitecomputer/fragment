@@ -335,7 +335,6 @@ body.reordering iframe { pointer-events: none; }
 .comment-menu { position: fixed; z-index: 40; box-sizing: border-box; display: flex; flex-direction: column; gap: 8px; overflow-y: auto; padding: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--bg-window); color: var(--text-primary); box-shadow: 0 12px 32px rgba(0, 0, 0, .22); font-size: 13px; scrollbar-width: thin; }
 .comment-menu-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .comment-menu-title { font-size: 14px; font-weight: 600; }
-.comment-menu-said { margin: 0; color: var(--text-secondary); font-size: 12px; line-height: 1.4; }
 .comment-switch { display: inline-flex; align-items: center; gap: 8px; padding: 2px; border: 0; background: none; color: var(--text-secondary); font: inherit; font-size: 12px; font-weight: 600; cursor: pointer; }
 .comment-switch-track { position: relative; width: 34px; height: 20px; border-radius: 999px; background: var(--bg-active); transition: background 120ms ease; }
 .comment-switch-track::after { content: ""; position: absolute; top: 2px; left: 2px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0, 0, 0, .3); transition: translate 120ms ease; }

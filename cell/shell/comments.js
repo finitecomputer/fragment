@@ -284,7 +284,8 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
     turn(w, !w.on);
   }
 
-  // Its hover menu: whether comment mode is on (a switch), and the page's
+  // Its hover menu: whether comment mode is on (a switch, its words On or
+  // Off), and the page's
   // comments, each opened where it is by a press. Shown while the pointer
   // is on the button or the menu, or the button has the keyboard's focus.
   let menu = null;
@@ -303,7 +304,6 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
     sw.append(el("span", "comment-switch-said", w.on ? "On" : "Off"), el("span", "comment-switch-track"));
     sw.onclick = () => turn(w, !w.on);
     head.append(label, sw);
-    const said = el("p", "comment-menu-said", w.on ? "Comment mode is on: click anything on the page to comment." : "Turn comment mode on to comment on the page.");
     const list = el("div", "comment-menu-list");
     const shown = numbered(w).filter(({ c }) => !c.resolvedAt || w.showResolved);
     for (const { c, n } of shown) {
@@ -329,7 +329,7 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
     }
     if (!shown.length) list.append(el("p", "comment-menu-empty", firsts(w).length ? "No open comments." : "No comments yet."));
     const done = firsts(w).filter((c) => c.resolvedAt).length;
-    const parts = [head, said, list];
+    const parts = [head, list];
     if (done) {
       const more = el("button", "text comment-menu-more", w.showResolved ? `Hide ${done} resolved` : `Show ${done} resolved`);
       more.type = "button";
