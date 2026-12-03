@@ -393,36 +393,181 @@ refuses to.
 1. **Create the four DNS records** from [prepare.md](prepare.md#domain-dns-and-the-certificate)
    now, before anyone looks the names up. A name looked up before its
    record exists is remembered as missing for up to an hour.
-2. **Get the certificate** with lego 5.8.2 or a later 5.x, in the box.
-   Download it from its GitHub releases and check it against its
-   `checksums.txt`. Put your DNS host's token in
-   `~/fragment-box/secrets/dns-token` (mode 0600). Every lego provider's
-   variable takes a `_FILE` suffix, so the token stays in that file.
-   This example is for Cloudflare's DNS; use your DNS host's lego
-   provider and its variable:
+2. **Install lego,** the certificate tool, in the box: version 5.8.2 or a
+   later 5.x, from its GitHub releases. One command downloads it into a
+   folder of its own and installs it only if both downloads worked and the
+   archive's checksum matches the release's `checksums.txt`. On a mismatch
+   it prints `FAILED` and installs nothing:
 
    ```sh
-   export CF_DNS_API_TOKEN_FILE=~/fragment-box/secrets/dns-token
-   lego run --accept-tos --email <your admin's email> --dns cloudflare \
-     --dns.resolvers <your zone's name server>:53 --path ~/fragment-box/lego \
-     -d chat.example.net -d door.example.net -d code.example.net -d '*.apps.example.net'
-   sudo install -D -m 0644 ~/fragment-box/lego/certificates/chat.example.net.crt /etc/nginx/fragment/fullchain.pem
-   sudo install -D -m 0600 ~/fragment-box/lego/certificates/chat.example.net.key /etc/nginx/fragment/key.pem
+   V=5.8.2 && F=lego_v${V}_linux_arm64.tar.gz && cd "$(mktemp -d)" \
+     && curl -fLO https://github.com/go-acme/lego/releases/download/v$V/$F \
+     && curl -fLO https://github.com/go-acme/lego/releases/download/v$V/lego_${V}_checksums.txt \
+     && grep " $F\$" lego_${V}_checksums.txt | sha256sum -c - \
+     && tar -xzf "$F" lego && sudo install -m 0755 lego /usr/local/bin/lego
    ```
 
-   `--dns.resolvers` asks your zone's own name servers, so the challenge
-   doesn't wait on a cached answer.
-3. **Renew it on a timer:** a systemd timer, daily, that runs the same
-   `lego run` with `--renew-days 30` (it renews only when due), installs
-   the two files again, and reloads nginx.
+3. **Give it your DNS host's token,** readable by root only. Paste the
+   token, press Enter, then Ctrl-D:
+
+   ```sh
+   sudo install -d -m 0700 /etc/fragment-box
+   sudo install -d -m 0755 /etc/nginx/fragment
+   sudo sh -c 'umask 077 && cat > /etc/fragment-box/dns-token'
+   ```
+
+4. **Write lego's settings** in `/etc/fragment-box/cert.env` (mode 0600,
+   with `sudo`). Each line is one of `lego run`'s options, by its
+   variable. Use your admin's email, your names, and your zone's own name
+   server, which lego asks so the challenge doesn't wait on a cached
+   answer. The last line is for Cloudflare's DNS: use your DNS host's lego
+   provider (`LEGO_DNS`) and its token variable, with `_FILE` added
+   (`lego dnshelp -c <provider>` names it):
+
+   ```sh
+   # lego's settings: each is a `lego run` flag, by its LEGO_ variable
+   LEGO_ACCEPT_TOS=true
+   LEGO_EMAIL=admin@example.net
+   LEGO_DOMAINS=chat.example.net,door.example.net,code.example.net,*.apps.example.net
+   LEGO_FORCE_CERT_DOMAINS=true
+   LEGO_DNS=cloudflare
+   LEGO_DNS_RESOLVERS=ns1.example-dns.com:53
+   LEGO_PATH=/var/lib/fragment-box/lego
+   LEGO_CERT_NAME=fragment-box
+   # your DNS host's token, by its file: Cloudflare's variable, here
+   CF_DNS_API_TOKEN_FILE=/etc/fragment-box/dns-token
+   ```
+
+   `LEGO_FORCE_CERT_DOMAINS=true` gets a new certificate as soon as you
+   add a name to `LEGO_DOMAINS`.
+
+5. **Write the renewal script,** `/usr/local/sbin/fragment-box-cert`
+   (mode 0755, with `sudo`). It runs lego, which renews only when the
+   certificate is due (about a third of its life left), and installs a
+   new certificate for nginx. Then it asks nginx, on 127.0.0.1:443, which
+   certificate it serves. If that isn't the new one, it reloads nginx and
+   waits until it is, so a reload that failed is done again on the next
+   run. It fails if lego
+   fails, if nginx's configuration doesn't load, or if the certificate
+   nginx serves expires within a day:
+
+   ```bash
+   #!/bin/bash
+   # Gets the box's certificate, or renews it when it's due (lego decides),
+   # installs a new one for nginx, and reloads nginx until nginx serves it.
+   # fragment-box-cert.service runs it, with /etc/fragment-box/cert.env.
+   set -euo pipefail
+   crt=$LEGO_PATH/certificates/$LEGO_CERT_NAME.crt
+   key=$LEGO_PATH/certificates/$LEGO_CERT_NAME.key
+   dir=/etc/nginx/fragment
+   # nginx is asked for the first of your names that isn't a wildcard
+   name=$(tr ',' '\n' <<<"$LEGO_DOMAINS" | grep -v '^\*' | head -n 1)
+   [ -n "$name" ] || { echo "LEGO_DOMAINS names no host without a wildcard" >&2; exit 1; }
+   served() { timeout 10 openssl s_client -connect 127.0.0.1:443 -servername "$name" </dev/null 2>/dev/null | openssl x509 2>/dev/null || true; }
+   fingerprint() { openssl x509 -noout -fingerprint -sha256 2>/dev/null || true; }
+
+   lego run
+
+   if ! cmp -s "$crt" "$dir/fullchain.pem" || ! cmp -s "$key" "$dir/key.pem"; then
+     # valid now, and the key is the certificate's own
+     openssl x509 -in "$crt" -noout -checkend 0
+     [ "$(openssl x509 -in "$crt" -noout -pubkey | openssl sha256)" = "$(openssl pkey -in "$key" -pubout | openssl sha256)" ]
+     install -m 0644 "$crt" "$dir/fullchain.pem.new"
+     install -m 0600 "$key" "$dir/key.pem.new"
+     mv -f "$dir/fullchain.pem.new" "$dir/fullchain.pem"
+     mv -f "$dir/key.pem.new" "$dir/key.pem"
+     echo "installed: $(openssl x509 -in "$dir/fullchain.pem" -noout -serial -enddate | tr '\n' ' ')"
+   fi
+
+   # nginx's whole configuration, which must load
+   config=$(nginx -T 2>/dev/null) || { nginx -t; exit 1; }
+   # before Step 8, nginx neither uses the files nor serves the name
+   if ! grep -qF "$dir/fullchain.pem" <<<"$config" && [ -z "$(served)" ]; then
+     echo "nginx doesn't use $dir yet (Step 8): it serves this certificate once it does"
+     openssl x509 -in "$dir/fullchain.pem" -noout -checkend 86400
+     exit 0
+   fi
+
+   # what nginx serves is what counts: reload it if that isn't this certificate
+   want=$(fingerprint < "$dir/fullchain.pem")
+   if [ "$(served | fingerprint)" = "$want" ]; then
+     echo "nginx already serves the current certificate"
+   else
+     systemctl reload-or-restart nginx
+     # bounded: a reload takes effect within moments
+     for _ in $(seq 20); do
+       [ "$(served | fingerprint)" = "$want" ] && break
+       sleep 0.5
+     done
+   fi
+   now=$(served)
+   [ "$(fingerprint <<<"$now")" = "$want" ] || { echo "nginx doesn't serve $dir/fullchain.pem on 127.0.0.1:443 for $name" >&2; exit 1; }
+   echo "nginx serves: $(openssl x509 -noout -serial -enddate <<<"$now" | tr '\n' ' ')"
+   # fails while the certificate nginx serves expires within a day
+   openssl x509 -noout -checkend 86400 <<<"$now"
+   ```
+
+6. **Write its service and timer.**
+   `/etc/systemd/system/fragment-box-cert.service`:
+
+   ```ini
+   [Unit]
+   Description=Fragment's certificate: get or renew it, and give nginx a new one
+   Wants=network-online.target
+   After=network-online.target
+
+   [Service]
+   Type=oneshot
+   EnvironmentFile=/etc/fragment-box/cert.env
+   ExecStart=/usr/local/sbin/fragment-box-cert
+   TimeoutStartSec=30min
+   StateDirectory=fragment-box
+   StateDirectoryMode=0700
+   ProtectSystem=full
+   ReadWritePaths=/etc/nginx/fragment
+   ProtectHome=yes
+   PrivateTmp=yes
+   NoNewPrivileges=yes
+   ```
+
+   `/etc/systemd/system/fragment-box-cert.timer` runs it every day between
+   14:00 and 15:00, away from the night's backup, and after a start if
+   the box was off at that time:
+
+   ```ini
+   [Unit]
+   Description=Check Fragment's certificate daily, and renew it when due
+
+   [Timer]
+   OnCalendar=*-*-* 14:00:00
+   RandomizedDelaySec=1h
+   Persistent=true
+
+   [Install]
+   WantedBy=timers.target
+   ```
+
+7. **Get the certificate,** by running the service once, then turn on the
+   timer:
+
+   ```sh
+   sudo chmod 0600 /etc/fragment-box/cert.env
+   sudo chmod 0755 /usr/local/sbin/fragment-box-cert
+   sudo systemctl daemon-reload
+   sudo systemctl start fragment-box-cert       # takes a minute or two
+   journalctl -u fragment-box-cert -n 20        # "installed: serial=...", then that nginx doesn't use it yet
+   sudo systemctl enable --now fragment-box-cert.timer
+   ```
 
 **Check:**
 
 - from your laptop, `dig +short chat.example.net @1.1.1.1` prints
   `TAILNET_IP`;
-- `openssl x509 -in /etc/nginx/fragment/fullchain.pem -noout -enddate
+- `sudo openssl x509 -in /etc/nginx/fragment/fullchain.pem -noout -enddate
   -ext subjectAltName` names all four names;
-- `systemctl list-timers | grep lego` shows the renewal.
+- `systemctl list-timers fragment-box-cert.timer` shows its next run;
+- `sudo systemctl start fragment-box-cert` again logs lego's "Skip
+  renewal": nothing was due.
 
 ## Step 8. The front door
 
@@ -551,7 +696,9 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-box-
   certificate; the stack isn't running yet). It prints `200` after
   Step 11;
 - from another machine on your office network, Studio A's LAN address
-  refuses ports 443 and 8791.
+  refuses ports 443 and 8791;
+- in the box, `sudo systemctl start fragment-box-cert` logs "nginx
+  serves: serial=…": Step 7's certificate, and the renewal sees it.
 
 ## Step 9. Sign-in: tsidp and the door
 
@@ -639,12 +786,11 @@ file when it starts, and refuses to start if a slot breaks a rule.
 the box serves `models.example.net` and passes each request to the right
 server:
 
-1. Add `-d models.example.net` to Step 7's `lego run`, with
-   `--force-cert-domains` so lego issues a new certificate rather than
-   keeping the one it has. Run it and that step's `install` lines again,
-   and check that `openssl x509 -in /etc/nginx/fragment/fullchain.pem
-   -noout -ext subjectAltName` now names `models.example.net`. Keep
-   `models.example.net` in the renewal timer's command too.
+1. Add `models.example.net` to `LEGO_DOMAINS` in
+   `/etc/fragment-box/cert.env` (Step 7), and run `sudo systemctl start
+   fragment-box-cert`. Check that `sudo openssl x509 -in
+   /etc/nginx/fragment/fullchain.pem -noout -ext subjectAltName` now
+   names `models.example.net`. The timer keeps renewing it with the rest.
 2. Add `models.example.net` to the box's `/etc/hosts` line (Step 8).
 3. Add this to `/etc/nginx/conf.d/fragment.conf`, with your servers'
    addresses and ports. It listens on the box's own loopback only. Use
@@ -734,10 +880,14 @@ Wants=network-online.target sandcastle-engine.service macrofiche.service
 User=fragment
 Group=fragment
 ExecStart=/home/fragment.guest/fragment-box/run.sh
+# A stop sends Ctrl-C (SIGINT) to all of Fragment's processes: it stops
+# celld and the agents' computers, then exits cleanly
 KillMode=control-group
 KillSignal=SIGINT
 TimeoutStopSec=90
-Restart=always
+# Fragment exits with an error when celld or OpenBao ends without a stop,
+# and systemd starts it again 10 seconds later
+Restart=on-failure
 RestartSec=10
 
 [Install]
@@ -807,7 +957,17 @@ rm ~/chat.finite.fragment-box-vm.plist
   tsidp fragment-box` prints `active` five times;
 - in the box, `journalctl -u fragment-box | grep -c SELF-FENCE` prints
   `0`;
-- `https://chat.example.net/` answers `200` from a tailnet device.
+- `https://chat.example.net/` answers `200` from a tailnet device;
+- systemd brings Fragment back when celld dies. In the box, stop celld
+  as a crash would, then watch:
+
+  ```sh
+  sudo pkill -KILL -x celld
+  journalctl -u fragment-box -n 30   # "exited by itself", then "Scheduled restart job"
+  systemctl show fragment-box -p NRestarts    # 1
+  ```
+
+  `https://chat.example.net/` answers `200` again within about a minute.
 
 ## Step 12. First sign-in and a smoke test
 
@@ -970,6 +1130,11 @@ Everything in this step runs in the box, as root: `sudo -i`.
    /etc/systemd/system/*.service
    /etc/systemd/system/*.timer
    /usr/local/sbin/fragment-box-backup
+   # the certificate's settings, DNS token, lego's account, and its script
+   /etc/fragment-box/cert.env
+   /etc/fragment-box/dns-token
+   /var/lib/fragment-box/lego
+   /usr/local/sbin/fragment-box-cert
    ```
 
    Leave out a line for anything your box doesn't have, such as tsidp
