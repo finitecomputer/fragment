@@ -715,20 +715,33 @@ export function createAgentHomes({ el, icon, named, actionLine, settingLabel, mo
   // the chat an agent's home names: its SimpleX chat when picked and there,
   // else its own chat
   const homeChatOf = (agent) => (homes.get(agent) === "simplex" && simplexHomeOf(agent)) || agentsOwnChat(agent);
-  // FIN-702: the chat a move runs in for `agent`, matching the bridge
-  // (`driver.rs` `home_of(..., prefer_own=true)` and `api.rs` `home_chat`):
-  // the owner's `<label>-chat` with this agent in it first, else its home
-  // chat (its SimpleX door or computer SimpleX chat when it has no own chat,
-  // reading `agent.json` if unknown so `onHomeChange` redraws `/move`).
-  const moveChatOf = (agent) => {
+  // ---- the chats a move's import runs in (FIN-702), each with the agent
+  // in it (a chat of its label an earlier agent left is none). ----
+  const inIt = (agent, f) => {
     const id = [...agents().values()].find((a) => a.fragment === agent)?.identity;
-    const has = (f) => !!f && !!id && (f.agents ?? []).includes(id);
-    const ownChat = chats().find((f) => own(f) && labelOf(f.name) === `${labelOf(agent)}-chat` && has(f)) ?? null;
-    if (ownChat) return ownChat;
-    if (!homes.has(agent) && own(byName(agent) ?? {})) readHome(agent);
-    const home = homeChatOf(agent);
-    return has(home) ? home : null;
+    return !!f && !!id && (f.agents ?? []).includes(id);
   };
+  // Where a routine of `agent`'s naming no chat runs now, as its bridge
+  // homes one (`driver.rs` `home_of`): its home chat, once its home is
+  // known (read from agent.json while unknown) and, a SimpleX home, its
+  // door looked for; null until then, never a guess. A move whose Yes
+  // named no chat ran there. Each answer draws `/move` again
+  // (`onHomeChange`).
+  const routineChatOf = (agent) => {
+    if (!homes.has(agent)) {
+      if (own(byName(agent) ?? {})) readHome(agent);
+      return null;
+    }
+    if (homes.get(agent) === "simplex") {
+      lookForDoor(agent);
+      if (!doorLooks.has(agent)) return null;
+    }
+    const home = homeChatOf(agent);
+    return inIt(agent, home) ? home : null;
+  };
+  // The chat a Yes into `agent`, one of the person's, names for its import
+  // to run in: its own chat (`<label>-chat`), else where its routines run.
+  const moveChatOf = (agent) => chats().find((f) => own(f) && labelOf(f.name) === `${labelOf(agent)}-chat` && inIt(agent, f)) ?? routineChatOf(agent);
   function homeMark(f) {
     const agent = [...agents().values()].find((a) => homes.has(a.fragment) && homeChatOf(a.fragment)?.name === f.name)?.fragment;
     if (!agent) return [];
@@ -810,7 +823,7 @@ export function createAgentHomes({ el, icon, named, actionLine, settingLabel, mo
     pick.dataset.read = "1";
   }
   const paintHomes = () => document.querySelectorAll("select[data-home-for]").forEach(paintHome);
-  return { chatTitle, homeChatOf, moveChatOf, homeMark, loadHomes, homePicker, paintHomes, setHome, simplexChatOf, forgetDoors };
+  return { chatTitle, moveChatOf, routineChatOf, homeMark, loadHomes, homePicker, paintHomes, setHome, simplexChatOf, forgetDoors };
 }
 
 // The computer port UI owns its frame-message listener and origin checks.

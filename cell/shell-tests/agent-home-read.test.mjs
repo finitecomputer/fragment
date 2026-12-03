@@ -209,12 +209,11 @@ test("a binding's read that fails is passed over for the next; with none found, 
   assert.deepEqual([v.homes.homeMark(door).length, v.doorReads.length], [1, 2], "a while after, as the list draws again");
 });
 
-// FIN-702: moveChatOf ignores a same-label `<label>-chat` that does not
-// include the target agent, falls back to the SimpleX door once async home +
-// door lookups resolve, and notifies `onHomeChange` so `/move` redraws.
-test("moveChatOf requires agent membership and notifies onHomeChange when SimpleX door resolves", async () => {
-  const staleOwn = { name: "maple-chat--old1", kind: "chat", agents: ["npub1earlier"] };
-  const door = chat("maple-simplex-2--d1d2");
+// FIN-702: the chats a move's import runs in. Maple's own chat, its
+// home's SimpleX door, each read as the page asks: its agent.json, then the
+// door's binding, each answered when the test says, `/move` drawn again at
+// each answer (`onHomeChange`).
+function moveWorld(chats) {
   let changes = 0;
   let resolveDoor;
   const doorPromise = new Promise((r) => { resolveDoor = r; });
@@ -229,32 +228,61 @@ test("moveChatOf requires agent membership and notifies onHomeChange when Simple
     modelOption: (value, text) => Object.assign(new Node("option", null, text), { value }),
     savePick: async () => {},
     agents: () => new Map([[AGENT.identity, AGENT]]),
-    chats: () => [staleOwn, door],
+    chats: () => chats,
     own: () => true,
     labelOf: (name) => name.split("--")[0],
     byName: () => ({}),
     titleOf: () => "Maple",
-    agentsOwnChat: () => staleOwn,
+    agentsOwnChat: () => chats.find((f) => f.name.startsWith("maple-chat--")) ?? null,
     agentJson: () => new Promise((done) => { reads.push((j) => done(j)); }),
     writeAgentJson: async () => {},
     renderChats: () => {},
     readDoor: () => doorPromise,
     onHomeChange: () => { changes += 1; },
   });
+  return { homes, reads, changes: () => changes, door: (b) => resolveDoor(b) };
+}
 
-  // Before agent.json or door resolve: never returns staleOwn (wrong agent)
-  assert.equal(homes.moveChatOf(AGENT.fragment), null, "same-label chat without target agent is ignored");
-  assert.equal(reads.length, 1, "kicked off agent.json home read");
-
-  // agent.json resolves to simplex -> fires onHomeChange; moveChatOf kicks off door lookup
-  reads[0]({ home: "simplex" });
+test("a move's chat needs the agent in it: a same-label chat an earlier agent left is none, and its SimpleX door is found once its home and door read", async () => {
+  const staleOwn = { name: "maple-chat--old1", kind: "chat", agents: ["npub1earlier"] };
+  const door = chat("maple-simplex-2--d1d2");
+  const w = moveWorld([staleOwn, door]);
+  assert.equal(w.homes.moveChatOf(AGENT.fragment), null, "a same-label chat without the agent is ignored");
+  assert.equal(w.reads.length, 1, "its home read from its agent.json");
+  w.reads[0]({ home: "simplex" });
   await settle();
-  assert.equal(changes, 1, "onHomeChange fired on homeIs");
-  assert.equal(homes.moveChatOf(AGENT.fragment), null, "still null while door lookup is pending");
-
-  // Door lookup resolves -> fires onHomeChange again, and moveChatOf returns the SimpleX door
-  resolveDoor(ITS);
+  assert.equal(w.changes(), 1, "drawn again once its home is known");
+  assert.equal(w.homes.moveChatOf(AGENT.fragment), null, "still none while its door is looked for");
+  w.door(ITS);
   await settle();
-  assert.equal(changes, 2, "onHomeChange fired when door lookup resolved");
-  assert.equal(homes.moveChatOf(AGENT.fragment)?.name, door.name);
+  assert.equal(w.changes(), 2, "drawn again once its door is found");
+  assert.equal(w.homes.moveChatOf(AGENT.fragment)?.name, door.name);
+});
+
+// Alex's review of #1637: an agent with its own chat whose home is its
+// SimpleX door. A Yes into it names its own chat; a move whose Yes named
+// none ran where its routines run, the door, never its own chat by guess.
+test("its own chat is what a Yes names; where a routine naming no chat runs is its home, its SimpleX door, known only once read", async () => {
+  const ownChat = chat("maple-chat--g7h8");
+  const door = chat("maple-simplex-2--d1d2");
+  const w = moveWorld([ownChat, door]);
+  assert.equal(w.homes.moveChatOf(AGENT.fragment)?.name, ownChat.name, "a Yes names its own chat");
+  assert.equal(w.homes.routineChatOf(AGENT.fragment), null, "its home unknown: no chat, never its own chat by guess");
+  assert.equal(w.reads.length, 1, "its home read from its agent.json");
+  w.reads[0]({ home: "simplex" });
+  await settle();
+  assert.equal(w.homes.routineChatOf(AGENT.fragment), null, "its door looked for: still none");
+  w.door(ITS);
+  await settle();
+  assert.equal(w.homes.routineChatOf(AGENT.fragment)?.name, door.name, "its SimpleX door, where its routines ran");
+  assert.equal(w.homes.moveChatOf(AGENT.fragment)?.name, ownChat.name);
+});
+
+test("an agent whose home is its own chat: its routines run there", async () => {
+  const ownChat = chat("maple-chat--g7h8");
+  const w = moveWorld([ownChat]);
+  assert.equal(w.homes.routineChatOf(AGENT.fragment), null);
+  w.reads[0]({});
+  await settle();
+  assert.equal(w.homes.routineChatOf(AGENT.fragment)?.name, ownChat.name);
 });

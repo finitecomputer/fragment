@@ -1184,6 +1184,15 @@ fn move_page_ui(s: &mut Suite, api: &Api, b: &mut crate::browser::Browser, mover
         asked && again == agents && routines.len() == 1 && routines.iter().all(under_way),
         json!({ "agents": again, "routines": routines }),
     );
+    // FIN-702: its Yes named the chat its import is to run in, its new
+    // agent's one chat, which the move keeps and its row opens
+    let offers = super::shell::shell(api, session, "GET", "/api/migrations/offers", None, &[])?;
+    let offered = offers.body["offers"].as_array().and_then(|l| l.iter().find(|o| o["old"] == old)).cloned().unwrap_or_default();
+    s.ok(
+        "its Yes named its new agent's own chat, as Add made it, for its import to run in: the move keeps it (the offer's chat)",
+        chats.len() == 1 && offered["chat"] == chats[0].as_str(),
+        json!({ "offer": offered, "chats": chats }),
+    );
     let moves = api.signed(&s.operator, "GET", "/api/admin/migrations", None)?;
     let m = moves.body["moves"].as_array().and_then(|ms| ms.iter().find(|m| m["old"] == old)).cloned().unwrap_or_default();
     let ledger = super::shell::shell(api, session, "GET", "/api/ledger", None, &[])?;
@@ -1369,7 +1378,18 @@ fn move_into_theirs(s: &mut Suite, api: &Api, b: &mut crate::browser::Browser, m
         json!({ "kept": kept, "pip": after_fail, "move": state(&wren) }),
     );
 
-    // Pip chosen: its Yes alone, nothing made, nothing of it changed
+    // Pip chosen: its Yes alone, nothing made, nothing of it changed. Its
+    // person had archived Pip's chat (FIN-702): the Yes names it for the
+    // import, and it is in their list again once the Yes lands
+    let archived = |name: &str| -> Value {
+        let list = call("GET", "/api/fragments", None).map(|r| r.body["fragments"].clone()).unwrap_or_default();
+        list.as_array().and_then(|l| l.iter().find(|f| f["name"] == name)).map(|f| f["archived"].clone()).unwrap_or_default()
+    };
+    anyhow::ensure!(call("PUT", &format!("/api/fragments/{chat}/archived"), Some(json!({ "archived": true })))?.status == 200, "Pip's chat archived");
+    let hidden = archived(&chat) == true;
+    // the page read again, its list holding the chat archived
+    b.reload(&page)?;
+    anyhow::ensure!(b.until(&page, &format!("!!{row}?.querySelector('.move-into')"), wait), "the question again");
     b.click(&page, &radio(&pip))?;
     b.click(&page, "#move-page button.primary")?;
     let bound = b.until(&page, &format!("{row}?.dataset.state === 'asked'"), Duration::from_secs(60));
@@ -1377,10 +1397,13 @@ fn move_into_theirs(s: &mut Suite, api: &Api, b: &mut crate::browser::Browser, m
     let m = state(&wren);
     let now = pip_is()?;
     let gone = b.eval(&page, &format!("!{row}?.querySelector('.move-into') && !document.querySelector('#move-page button.primary')"))?;
+    let shown_again = s.eventually(wait, || archived(&chat) == false);
+    let offers = call("GET", "/api/migrations/offers", None)?;
+    let offered = offers.body["offers"].as_array().and_then(|l| l.iter().find(|o| o["old"] == wren.as_str())).cloned().unwrap_or_default();
     s.ok(
-        "Pip chosen, Upgrade: Wren's move is bound to Pip (asked), no agent or chat made, Pip's SOUL, memories, skill, agent.json and name as they were; nothing left to ask",
-        bound && m["agent"] == identity.as_str() && m["state"] == "asked" && now == was && gone == true,
-        json!({ "move": m, "pip": now }),
+        "Pip chosen, Upgrade: Wren's move is bound to Pip (asked), no agent or chat made, Pip's SOUL, memories, skill, agent.json and name as they were; nothing left to ask; its Yes named Pip's own chat, archived, which is in their list again",
+        hidden && bound && m["agent"] == identity.as_str() && m["state"] == "asked" && now == was && gone == true && offered["chat"] == chat.as_str() && shown_again,
+        json!({ "move": m, "pip": now, "offer": offered, "archived": archived(&chat) }),
     );
 
     // Pip took in Wren: it is no one else's, ever; another old agent of
@@ -1414,8 +1437,8 @@ fn move_into_theirs(s: &mut Suite, api: &Api, b: &mut crate::browser::Browser, m
     let r = routine().unwrap_or_default();
     let end = pip_is()?;
     s.ok(
-        "staged: Wren's import begins in Pip, its routine on Pip's own tasks as Pip, naming its stage and the skill; the person is taken to Pip's own chat; Pip's self still as it was, and still no other agent",
-        arrived && landed && r["principal"] == pip_npub.as_str() && r["body"]["text"].as_str().is_some_and(|t| t.contains("import-agent-home")) && end == was && state(&wren)["state"] == "importing",
+        "staged: Wren's import begins in Pip, its routine on Pip's own tasks as Pip, naming its stage and the skill, and the chat its Yes named; the person is taken to that chat; Pip's self still as it was, and still no other agent",
+        arrived && landed && r["principal"] == pip_npub.as_str() && r["body"]["text"].as_str().is_some_and(|t| t.contains("import-agent-home")) && r["body"]["chat"] == chat.as_str() && end == was && state(&wren)["state"] == "importing",
         json!({ "routine": r, "pip": end, "move": state(&wren) }),
     );
     b.close(page)?;

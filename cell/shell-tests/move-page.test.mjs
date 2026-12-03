@@ -51,6 +51,11 @@ function page(t, own = { agents: [], ids: new Map(), chats: new Map(), names: ne
     ownAgents: () => own.agents, identityOf: (f) => own.ids.get(f) ?? null,
     named: (node, fragment, make) => ((node.textContent = make(own.names?.get(fragment) ?? fragment)), node),
     chatOf: (identity) => own.chats?.get(identity) ?? null,
+    // its home chat, as the bridge homes a routine naming none: its own
+    // chat unless `homes` says otherwise; and whether the person still has
+    // a chat (`gone`: one they no longer do)
+    homeOf: (identity) => (own.homes ?? own.chats)?.get(identity) ?? null,
+    hasChat: (name) => !own.gone?.has(name),
     revealChat: (chat) => revealed.push(chat),
     openChat: (chat) => (opened.push(chat), ui.close()),
   });
@@ -126,7 +131,7 @@ test("Upgrade: the move opened (the comp), a seat waited for, then each a new ag
   p.made[0].ok(juniper);
   await settle();
   const yes = p.next("POST", "/api/migrations/offers/a/yes");
-  assert.deepEqual(yes.body, { agent: "npub1juniper" });
+  assert.deepEqual(yes.body, { agent: "npub1juniper", chat: "juniper-chat--k3x9" }, "naming the chat its import is to run in: its own, just made");
   assert.deepEqual(p.hellos, [], "no hello while its Yes is out: nothing said of an import not begun");
   yes.ok({ state: "asked" });
   await settle();
@@ -228,7 +233,7 @@ test("one new agent an old one: the agent made for it before (a Yes that never a
     assert.deepEqual(p.made.map((m) => m.spec), [{ name: "Old a", role: null, quiet: true, from: "a", agent: "juniper--k3x9" }], `the one made for it, handed back (${placed ? "on its computer" : "cut short"})`);
     p.made[0].ok({ chat: "juniper-chat--k3x9", id: "npub1juniper", computer: "computer:aa" });
     await settle();
-    assert.deepEqual(p.next("POST", "/api/migrations/offers/a/yes").body, { agent: "npub1juniper" });
+    assert.deepEqual(p.next("POST", "/api/migrations/offers/a/yes").body, { agent: "npub1juniper", chat: "juniper-chat--k3x9" });
   }
 });
 
@@ -529,7 +534,7 @@ test("Make a new one: as without an agent here, a new one made for it and its Ye
   assert.deepEqual(p.made.map((m) => m.spec), [{ name: "Old a", role: null, quiet: true, from: "a", agent: null }], "a new one, made for its old agent");
   p.made[0].ok({ chat: "old-a-chat--k3x9", id: "npub1olda", computer: "computer:aa" });
   await settle();
-  assert.deepEqual(p.next("POST", "/api/migrations/offers/a/yes").body, { agent: "npub1olda" });
+  assert.deepEqual(p.next("POST", "/api/migrations/offers/a/yes").body, { agent: "npub1olda", chat: "old-a-chat--k3x9" });
 });
 
 test("no agent here: no question, and Upgrade goes on as it always has", async (t) => {
@@ -698,7 +703,9 @@ test("Use an existing agent: reveals its chat once Yes lands, never on failure",
   await settle();
   assert.deepEqual(p.revealed, [], "nothing revealed when Yes failed");
   await upgraded(p, agents);
-  p.next("POST", "/api/migrations/offers/a/yes").ok({ state: "asked" });
+  const yes = p.next("POST", "/api/migrations/offers/a/yes");
+  assert.deepEqual(yes.body, { agent: "npub1pip", chat: "pip-chat--a1b2" }, "its Yes names the chat its import is to run in");
+  yes.ok({ state: "asked" });
   await settle();
   assert.deepEqual(p.revealed, ["pip-chat--a1b2"], "revealed once Yes landed");
 });
@@ -720,4 +727,50 @@ test("completed move with pending SimpleX door lookup gains Open chat when redra
   assert.deepEqual(p.rows()[0].buttons, ["Open chat"], "Open chat appears on completed row after redraw");
   p.button("Open chat").onclick();
   assert.deepEqual(p.opened, ["pip-simplex--d1d2"]);
+});
+
+// FIN-702, Alex's review of #1637: a move's chat is the one its import
+// runs in, as its Yes named it (the offer's `chat`), never one worked out
+// again from its agent alone. Here Pip's own chat is there too, and the
+// import ran in Pip's SimpleX chat, which its person had archived.
+test("a move whose Yes named its chat opens that chat, even with its agent's own chat there: on Open chat, and as its import begins", async (t) => {
+  const own = { agents: [], ids: new Map(), chats: new Map([["npub1pip", "pip-chat--a1b2"]]) };
+  const named = (state, said) => offer("a", state, said, { agent: "npub1pip", chat: "pip-simplex--d1d2" });
+  const p = page(t, own);
+  p.ui.open();
+  p.next("GET", "/api/migrations/offers").ok({ offers: [named("staging", "Packing up Old a…")] });
+  await settle();
+  assert.deepEqual(p.rows()[0].buttons, ["Open chat"]);
+  p.button("Open chat").onclick();
+  assert.deepEqual(p.opened, ["pip-simplex--d1d2"], "the chat its import runs in, not Pip's own");
+  p.opened.length = 0;
+  p.ui.open();
+  p.next("GET", "/api/migrations/offers").ok({ offers: [named("staging", "Packing up Old a…")] });
+  await settle();
+  p.timers.due();
+  p.next("GET", "/api/migrations/offers").ok({ offers: [named("importing", "Upgrading Old a…")] });
+  await settle();
+  assert.deepEqual(p.opened, ["pip-simplex--d1d2"], "its import began as the page showed: taken to the chat it runs in");
+});
+
+// The move FIN-702 reports: its Yes landed before a Yes named a chat, so
+// its routine named none, and every bridge ran it in its agent's home, its
+// SimpleX chat, while its agent also had its own chat.
+test("a move whose Yes named no chat opens its agent's home, where its routine ran, not its own chat", async (t) => {
+  const own = { agents: [], ids: new Map(), chats: new Map([["npub1pip", "pip-chat--a1b2"]]), homes: new Map([["npub1pip", "pip-simplex--d1d2"]]) };
+  const p = page(t, own);
+  p.ui.open();
+  p.next("GET", "/api/migrations/offers").ok({ offers: [offer("a", "moved", "Upgraded.", { agent: "npub1pip" })] });
+  await settle();
+  p.button("Open chat").onclick();
+  assert.deepEqual(p.opened, ["pip-simplex--d1d2"]);
+});
+
+test("a move whose named chat the person no longer has offers no Open chat: never another chat in its place", async (t) => {
+  const own = { agents: [], ids: new Map(), chats: new Map([["npub1pip", "pip-chat--a1b2"]]), gone: new Set(["pip-simplex--d1d2"]) };
+  const p = page(t, own);
+  p.ui.open();
+  p.next("GET", "/api/migrations/offers").ok({ offers: [offer("a", "moved", "Upgraded.", { agent: "npub1pip", chat: "pip-simplex--d1d2" })] });
+  await settle();
+  assert.deepEqual(p.rows()[0].buttons, []);
 });
