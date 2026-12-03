@@ -427,14 +427,28 @@ pub(crate) const fn routed_under(path: &str, prefix: &str) -> bool {
 /// this release (`send_again`). Not an `async fn`: one future type
 /// (`answered`'s) is the round trip of every call, and only writing the
 /// body and reading the answer are the call's own, so a call type costs the
-/// Wasm its encoder and decoder, never a state machine of its own.
+/// Wasm its encoder and its answer's decoder, never a state machine of its
+/// own (an `async fn` per call type cost about 400 B each).
 pub(crate) fn call<'a, C: Call>(env: &'a Env, binding: &'a str, name: &'a str, call: &C) -> impl std::future::Future<Output = CellResult<C::Answer>> + 'a
 where
     C::Answer: DeserializeOwned + 'a,
 {
+    call_as::<C, C::Answer>(env, binding, name, call)
+}
+
+/// `call`, its answer read as `A`: the few fields of it a caller reads
+/// (so no decoder of a whole answer it never reads, a computer's view,
+/// comes into the cell), or, as a `Value`, a whole answer kept as it came.
+pub(crate) fn call_as<'a, C: Call, A: DeserializeOwned + 'a>(env: &'a Env, binding: &'a str, name: &'a str, call: &C) -> impl std::future::Future<Output = CellResult<A>> + 'a {
     use futures_util::FutureExt;
     let path = C::PATH;
     answered(env, binding, name, path, call_body(call)).map(move |bytes| decoded(bytes, binding, name, path))
+}
+
+/// `call`'s answer as its bytes, unread: for a caller that passes it on
+/// as it came (a computer's view, to its guest), or reads nothing of it.
+pub(crate) fn call_bytes<'a, C: Call>(env: &'a Env, binding: &'a str, name: &'a str, call: &C) -> impl std::future::Future<Output = CellResult<Vec<u8>>> + 'a {
+    answered(env, binding, name, C::PATH, call_body(call))
 }
 
 /// Every typed call's round trip: its 200's bytes, or its refusal.

@@ -70,7 +70,6 @@ use fragment_core::grants::{self, Grants};
 use fragment_core::permit::{self, Lent};
 use fragment_proto::computer::{valid_computer_id, valid_port_path, AgentAccount, AgentConnections, AgentCredential, ComputerAgent, ComputerNotice, ComputerPhase, ComputerView, NoticeSeen, PortTicket, PortTicketAsk, ProviderState, RestartAsk, RestoreSource, UpdateLater, PORT_PATH_MAX_BYTES};
 use fragment_proto::{ErrorCode, IdentityKind, Lend};
-use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use worker::wasm_bindgen::{self, prelude::*, JsCast};
@@ -79,9 +78,12 @@ use worker::*;
 use crate::ReadJson;
 use crate::config::Config;
 
+pub(crate) mod calls;
 mod moving;
 use crate::error::{CellError, CellResult};
 use crate::fragment::{body_json, json_response};
+use crate::routed::{decode, reply};
+use calls::Call;
 use crate::js;
 use fragment_core::gather::Gathered;
 
@@ -593,13 +595,6 @@ struct Planned {
     facts: Facts,
 }
 
-/// A head a disk's life posts (`ComputerEgress::disk_head`).
-#[derive(Deserialize)]
-struct DiskHeadAsk {
-    epoch: u64,
-    line: String,
-}
-
 /// The heads a disk's start was handed (`Computer::disk_handed`): its
 /// generation, the head and the one before it, and what its guest found of
 /// the head it could not mount.
@@ -994,250 +989,9 @@ fn wiped_computer() -> CellError {
     CellError::new(ErrorCode::NotFound, "no such computer (its owner was wiped)")
 }
 
-#[derive(Deserialize)]
-struct WakeBody {
-    why: Wake,
-    /// When the record (or the join's notice) that brings it was posted.
-    #[serde(default)]
-    at: Option<i64>,
-}
-
-/// `computer/export`: its owner's export asks for the save it copies.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ExportAsk {
-    owner: String,
-    /// When its export began: a disk's save from before it is not its
-    /// export's (`computer/export`).
-    #[serde(default)]
-    since: Option<i64>,
-    /// Whether a disk asleep is woken for its save (its export's last look,
-    /// past its wait, wakes nothing, and drops the ask: `Event::ExportDropped`).
-    #[serde(default = "woken")]
-    wake: bool,
-}
-
-fn woken() -> bool {
-    true
-}
-
-/// `computer/export-read`: a range of one of that save's records.
-#[derive(serde::Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct ExportRead {
-    pub owner: String,
-    pub record: String,
-    pub offset: u64,
-    pub length: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AlwaysOnBody {
-    on: bool,
-}
-
-/// `computer/unassign`'s body: the agent fragment it runs no more, and,
-/// from that fragment's ended life (ended.rs), its agent: only that life's
-/// row goes, never one a life made again under the name was assigned.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Unassign {
-    fragment: String,
-    #[serde(default)]
-    identity: Option<String>,
-}
-
 /// A view whose agents' grants are not yet asked of their fragments: each
 /// reads as none until `asked` fills them in, and none goes out unasked.
 struct Unasked(ComputerView);
-
-/// `computer/credentials`' body: the placeholders a request to `host`
-/// carries, each its provider and tag (the egress planned them).
-#[derive(Deserialize)]
-struct CredentialsAsk {
-    host: String,
-    placeholders: Vec<Asked>,
-}
-
-#[derive(Deserialize)]
-struct Asked {
-    provider: String,
-    tag: String,
-    /// A connection's placeholder (`fcx_`), not a key's (`fck_`): a Vault's
-    /// secret may share a connection's name (`Catalog::named`).
-    #[serde(default)]
-    connection: bool,
-}
-
-/// `computer/signed-in`'s body: the sign-in `nonce` names, begun here
-/// before the move (M16) and back from `provider`, finished (once).
-#[derive(serde::Serialize, Deserialize)]
-struct SignedInAsk {
-    provider: String,
-    nonce: String,
-}
-
-/// `computer/own-keys`' body: the owner's connections' states, as their
-/// own read of them just found (kept for the guest's next read).
-#[derive(Deserialize)]
-struct OwnKeysAsk {
-    #[serde(default)]
-    connections: Option<BTreeMap<String, ProviderState>>,
-    /// With them, the accounts at each connection that takes several.
-    #[serde(default)]
-    accounts: Option<BTreeMap<String, Vec<Held>>>,
-}
-
-#[derive(Deserialize)]
-struct Pin {
-    image: String,
-}
-
-/// An operator's start from a save (`computer/start-from`; docs/api.md,
-/// Operators): the number of the save, as its view lists it.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct SaveChosen {
-    pub(crate) save: u64,
-}
-
-#[derive(Deserialize)]
-struct Redeem {
-    ticket: String,
-}
-
-#[derive(Deserialize)]
-struct Exited {
-    generation: u64,
-}
-
-/// `computer/guest`'s body: its bridge said its image does SimpleX.
-#[derive(Deserialize)]
-struct GuestAsk {
-    #[serde(default)]
-    simplex: bool,
-    /// A disk's boot's numbers (`DiskFacts`'s), with its first read.
-    #[serde(default)]
-    disk: GuestDisk,
-    /// The life a disk start's guest is (its route's: `ComputerEgress::handle`).
-    #[serde(default)]
-    epoch: Option<u64>,
-}
-
-/// What a disk's boot says its mount did (`computer/guest`).
-#[derive(Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-struct GuestDisk {
-    mount_ms: Option<u64>,
-    misses: Option<u64>,
-    refetches: Option<u64>,
-}
-
-/// Why a disk's boot found its head would not mount (`computer/disk-unusable`,
-/// from its disk's route: the life its start handed it, and that head;
-/// `blank`, its device was blank: nothing of it ever shipped).
-#[derive(Deserialize)]
-struct DiskUnusable {
-    epoch: u64,
-    #[allow(dead_code)]
-    head: Option<String>,
-    why: String,
-    #[serde(default)]
-    blank: bool,
-    /// its device opened, but its filesystem would not mount
-    #[serde(default)]
-    unmountable: bool,
-}
-
-/// `computer/relay-open`'s body: the host it is for (for its log).
-#[derive(Deserialize)]
-struct RelayAsk {
-    host: String,
-    port: u16,
-}
-
-/// `computer/relay-close`'s body: the relay's lease, and what it carried.
-#[derive(Deserialize)]
-struct RelayClosed {
-    lease: String,
-    bytes: u64,
-}
-
-/// `computer/test`'s body (a test fleet's: `POST /api/test/computer`):
-/// `times` is `fail-saves`' and `damage-restores`', `on` is `always-on`'s and `hold-saves`', `ms`
-/// is `hang-backups`' and `alive-check`'s, `freeze` is `alive-check`'s,
-/// `total` and `free` are `disk`'s.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TestLever {
-    op: String,
-    #[serde(default)]
-    times: Option<u32>,
-    #[serde(default)]
-    on: Option<bool>,
-    /// `hang-backups`' bound, `alive-check`'s, `slow-tell`'s,
-    /// `slow-snapshot`'s and `snapshot-bound`'s.
-    #[serde(default)]
-    ms: Option<u32>,
-    /// `alive-check`'s: its start's guest stopped as it starts.
-    #[serde(default)]
-    freeze: Option<bool>,
-    /// `legacy-grants`': the agent fragment whose row it reads or writes.
-    #[serde(default)]
-    agent: Option<String>,
-    /// `legacy-grants`': the row it makes owed, as step 6 keeps it:
-    /// `connections` as stored, `accounts` provider → id. `legacy-uses`':
-    /// the month's rows it makes owed, as step 7 keeps them.
-    #[serde(default)]
-    row: Option<Value>,
-    /// `legacy-own-key`'s and `legacy-sign-in`'s: an own key's provider.
-    #[serde(default)]
-    provider: Option<String>,
-    /// `legacy-own-key`'s: the key it keeps, as a release before the move
-    /// kept one.
-    #[serde(default)]
-    key: Option<String>,
-    /// `legacy-uses`': the month (`YYYY-MM`) it makes owed.
-    #[serde(default)]
-    month: Option<String>,
-    /// `damage`'s: its bridge's path whose next `times` answers through
-    /// its port come damaged on their way (FIN-775).
-    #[serde(default)]
-    path: Option<String>,
-    /// `disk`'s read: its size and what is free, in bytes, and what its
-    /// `/data` restores to (none: a start's read, which keeps the last).
-    #[serde(default)]
-    total: Option<u64>,
-    #[serde(default)]
-    free: Option<u64>,
-    #[serde(default)]
-    data: Option<u64>,
-    /// `fail-restore`'s: the number of the save whose restores fail;
-    /// `damage-stored`'s: the save whose copy in R2 it damages.
-    #[serde(default)]
-    save: Option<u64>,
-    /// `fpac-head`'s: the head its disk takes as its newest, as a life that
-    /// posted one that will not open would leave it.
-    #[serde(default)]
-    head: Option<String>,
-    /// `fpac-objects`': the life whose objects it lists.
-    #[serde(default)]
-    epoch: Option<u64>,
-    /// `fpac-move-fail`'s: the step its next move fails at.
-    #[serde(default)]
-    step: Option<String>,
-}
-
-/// `computer/tab` (entry.mjs, `port`): a port tab opened, closed, or used
-/// (`used`: its page spoke, told `TAB_USED_EVERY_MS` apart at most; on a
-/// close, a use not told before it).
-#[derive(Deserialize)]
-struct Tab {
-    open: bool,
-    #[serde(default)]
-    used: bool,
-}
 
 /// A start's line, once it ends (`start_line`; docs/computers.md, "The
 /// start line").
@@ -3937,7 +3691,7 @@ impl ComputerCell {
     /// objects, more, settleMs}`: `more`, its prefix holds more (call
     /// again), or its disk still settles, `settleMs` more (`fpac::wipe_settle_left`).
     /// Each part is idempotent: a wipe cut anywhere is done by the next call.
-    async fn wipe(&self) -> CellResult<Value> {
+    async fn wipe(&self) -> CellResult<calls::Wiped> {
         let id = self.meta(MetaKey::Id)?;
         if !self.wiped.get() {
             self.sql().exec("INSERT INTO wiped (at) VALUES (?)", vec![self.now().into()])?;
@@ -3988,7 +3742,7 @@ impl ComputerCell {
             assert!(self.meta(MetaKey::Id)?.is_none() && self.saves()?.every_record().is_empty(), "a wiped computer keeps no record");
         }
         console_log!("{}", json!({ "computer": id, "wipe": if more { "partly" } else { "done" }, "records": records.len(), "objects": objects }));
-        Ok(json!({ "destroyed": destroyed, "records": records.len(), "objects": objects, "more": more, "settleMs": settle_ms }))
+        Ok(calls::Wiped { destroyed, records: records.len() as u64, objects, more, settle_ms })
     }
 
     /// That `owner` owns it (an export's reads: anyone else finds none).
@@ -4003,7 +3757,7 @@ impl ComputerCell {
     /// (`DirectoryBackup`'s tar+zstd): its owner's export copies it a piece
     /// at a time. A record no such save names (pushed out by newer saves
     /// since the export looked) is 404, as is a range past its end.
-    async fn export_read(&self, b: &ExportRead) -> CellResult<Response> {
+    async fn export_read(&self, b: &calls::ExportRead) -> CellResult<Response> {
         let saves = self.saves()?;
         let record = saves.every_save().into_iter().filter(|s| !s.unusable).flat_map(|s| s.records.iter()).find(|r| r["id"].as_str() == Some(b.record.as_str()));
         let Some(record) = record else {
@@ -4089,7 +3843,7 @@ impl ComputerCell {
     /// and, as `on: true`, has its alarm count and send at once (its pause
     /// cleared); `on: false` counts here instead and keeps the row owed,
     /// unsent, as a ledger that did not answer would (its alarm's pause too).
-    async fn lever(&self, b: &TestLever) -> CellResult<Value> {
+    async fn lever(&self, b: &calls::Lever) -> CellResult<Value> {
         assert!(self.cfg.test_hooks, "only a test fleet pulls a computer's levers");
         if b.op == "schema" {
             return crate::schema::view(self.sql(), &fragment_core::migrate::COMPUTER);
@@ -4593,11 +4347,11 @@ impl ComputerCell {
         // a wiped computer answers as none, its wipe's own calls aside;
         // those end one that refuses its schema too, and the levers' look
         // at its schema answers on it (schema.rs)
-        let wipe = matches!(path.as_str(), "/computer/wipe" | "/computer/wipe-view");
+        let wipe = matches!(path.as_str(), calls::Wipe::PATH | calls::WipeView::PATH);
         if self.wiped.get() && !wipe {
             return Err(wiped_computer());
         }
-        if !wipe && path != "/computer/test" {
+        if !wipe && path != calls::Lever::PATH {
             self.schema.ready()?;
         }
         match req.headers().get(KIND_HEADER)?.as_deref() {
@@ -4609,30 +4363,35 @@ impl ComputerCell {
         if req.headers().get(INTERNAL_HEADER)?.is_none() {
             return Err(CellError::new(ErrorCode::NotFound, format!("no route {path}")));
         }
-        match path.trim_start_matches('/') {
-            "computer/view" => {
+        // its body a stream, its asks headers: no JSON call
+        if path == calls::SIMPLEX_HAND {
+            return self.simplex_hand(req).await;
+        }
+        let body = req.bytes().await?;
+        match path.as_str() {
+            calls::View::PATH => {
                 // its owner reading it (the shell, as it opens): a deploy since its last look is news
                 self.look_and_tell().await;
                 self.uses_later();
-                json_response(&self.view().await?)
+                reply::<calls::View>(self.view().await)
             }
             // an operator's view of it (orgs.rs, the person page): the whole
             // references of the image it runs and of the one its next start
             // runs, which a promotion copies (docs/computers.md, "Preview and
             // production"); its owner's view names their versions alone
-            "computer/references" => {
+            calls::References::PATH => {
                 self.must(MetaKey::Id)?;
                 self.look_and_tell().await;
                 let (life, saves, images) = (self.lifecycle()?, self.saves()?, self.images()?);
-                json_response(&json!({ "running": image_running(&life, &saves), "next": images.next() }))
+                reply::<calls::References>(Ok(calls::ImageReferences { running: image_running(&life, &saves).map(str::to_string), next: images.next().map(str::to_string) }))
             }
-            "computer/wipe" => json_response(&self.wipe().await?),
-            "computer/wipe-view" => json_response(&self.wipe_view().await?),
+            calls::Wipe::PATH => reply::<calls::Wipe>(self.wipe().await),
+            calls::WipeView::PATH => reply::<calls::WipeView>(self.wipe_view().await),
             // its owner's export (export.rs): the newest save that restores,
             // and a range of one of its records, read here so its saves have
             // one reader (and one place to open them, were they sealed)
-            "computer/export" => {
-                let b: ExportAsk = body_json(&mut req).await?;
+            calls::Export::PATH => {
+                let b: calls::Export = decode(&body)?;
                 self.owned_by(&b.owner)?;
                 let saves = self.saves()?;
                 // and, beside it, the newest set aside: its files may be
@@ -4683,13 +4442,13 @@ impl ComputerCell {
                 let set_aside = saves.aside().iter().find(|s| !s.unusable);
                 json_response(&json!({ "save": save.map(of), "setAside": set_aside.map(of) }))
             }
-            "computer/export-read" => {
-                let b: ExportRead = body_json(&mut req).await?;
+            calls::ExportRead::PATH => {
+                let b: calls::ExportRead = decode(&body)?;
                 self.owned_by(&b.owner)?;
                 self.export_read(&b).await
             }
-            "computer/wake" => {
-                let b: WakeBody = body_json(&mut req).await?;
+            calls::WakeUp::PATH => {
+                let b: calls::WakeUp = decode(&body)?;
                 self.must(MetaKey::Id)?;
                 // work for its guest, unless taken up already (docs/computers.md, Lifecycle)
                 if let Some(at) = b.at.filter(|_| matches!(b.why, Wake::Record | Wake::Joined)) {
@@ -4697,18 +4456,19 @@ impl ComputerCell {
                     self.drive(Event::Posted { at_ms: self.clock().own(at) }).await?;
                 }
                 self.wake(b.why).await?;
-                json_response(&self.view().await?)
+                reply::<calls::WakeUp>(self.view().await)
             }
             // its guest's import read its move's stage (`egress_api`): held
             // while it runs, nothing otherwise (`Event::Worked`)
-            "computer/worked" => {
+            calls::Worked::PATH => {
+                decode::<calls::Worked>(&body)?;
                 self.must(MetaKey::Id)?;
                 self.drive(Event::Worked).await?;
-                json_response(&json!({}))
+                reply::<calls::Worked>(Ok(calls::Done {}))
             }
             // its owner's seat, as the registry pushes it (registry/orgs.rs)
-            "computer/always-on" => {
-                let b: AlwaysOnBody = body_json(&mut req).await?;
+            calls::AlwaysOn::PATH => {
+                let b: calls::AlwaysOn = decode(&body)?;
                 self.must(MetaKey::Id)?;
                 if self.lifecycle()?.always_on() != b.on {
                     self.drive(Event::AlwaysOn { on: b.on }).await?;
@@ -4716,47 +4476,32 @@ impl ComputerCell {
                     // says what always on means for it)
                     self.tell_owner().await;
                 }
-                json_response(&self.view().await?)
+                reply::<calls::AlwaysOn>(self.view().await)
             }
             // an operator's pin (orgs.rs); its owner's is `PUT …/image`
             // the operators' SimpleX move of one of its agents (admin.rs
             // `simplex_move`): its record, and its bridge's word on its link
-            "computer/simplex-moves" => {
-                let b: Value = body_json(&mut req).await?;
-                json_response(&self.simplex_record(&b).await?)
-            }
-            "computer/simplex-hand" => self.simplex_hand(req).await,
-            "computer/pin" => {
-                let b: Pin = body_json(&mut req).await?;
-                json_response(&self.pin(&b.image).await?)
-            }
+            calls::SimplexMoves::PATH => reply::<calls::SimplexMoves>(self.simplex_record(&decode(&body)?).await),
+            calls::Pin::PATH => reply::<calls::Pin>(self.pin(&decode::<calls::Pin>(&body)?.image).await),
             // an operator's start from a save it keeps (orgs.rs)
-            "computer/start-from" => {
-                let b: SaveChosen = body_json(&mut req).await?;
-                json_response(&self.choose_save(b.save).await?)
+            calls::StartFrom::PATH => reply::<calls::StartFrom>(self.choose_save(decode::<calls::StartFrom>(&body)?.save).await),
+            calls::Unassign::PATH => {
+                let b: calls::Unassign = decode(&body)?;
+                reply::<calls::Unassign>(self.unassign(&b.fragment, b.identity.as_deref()).await)
             }
-            "computer/unassign" => {
-                let b: Unassign = body_json(&mut req).await?;
-                json_response(&self.unassign(&b.fragment, b.identity.as_deref()).await?)
-            }
-            "computer/credentials" => {
-                let b: CredentialsAsk = body_json(&mut req).await?;
-                json_response(&self.credentials(b).await?)
-            }
+            calls::Credentials::PATH => reply::<calls::Credentials>(self.credentials(decode(&body)?).await),
             // a call on operator keys going now (`egress_swap`): its calls an hour
-            "computer/called" => {
-                let b: Value = body_json(&mut req).await?;
-                let providers: Vec<String> = b["providers"].as_array().map(|l| l.iter().filter_map(|p| p.as_str().map(str::to_string)).collect()).unwrap_or_default();
-                self.called(providers)?;
-                json_response(&json!({}))
+            calls::Called::PATH => {
+                self.called(decode::<calls::Called>(&body)?.providers)?;
+                reply::<calls::Called>(Ok(calls::Done {}))
             }
-            "computer/signed-in" => {
-                let b: SignedInAsk = body_json(&mut req).await?;
+            calls::SignedIn::PATH => {
+                let b: calls::SignedIn = decode(&body)?;
                 self.must(MetaKey::Id)?;
-                json_response(&json!({ "verifier": self.signed_in(&b.provider, &b.nonce).await? }))
+                reply::<calls::SignedIn>(Ok(calls::Verifier { verifier: self.signed_in(&b.provider, &b.nonce).await? }))
             }
-            "computer/own-keys" => {
-                let b: OwnKeysAsk = body_json(&mut req).await?;
+            calls::OwnKeys::PATH => {
+                let b: calls::OwnKeys = decode(&body)?;
                 self.must(MetaKey::Id)?;
                 // the owner just read their connections: believed as fresh
                 if let Some(states) = b.connections {
@@ -4768,10 +4513,10 @@ impl ComputerCell {
                 // those still owed are its owner's set ones too (the router
                 // reads their Vault's after this)
                 self.hand_over_logged().await;
-                json_response(&json!({ "providers": self.owed_own()? }))
+                reply::<calls::OwnKeys>(Ok(calls::Owed { providers: self.owed_own()? }))
             }
-            "computer/redeem" => {
-                let b: Redeem = body_json(&mut req).await?;
+            calls::Redeem::PATH => {
+                let b: calls::Redeem = decode(&body)?;
                 let now = self.now();
                 let rows = self.rows("SELECT port, identity, expires_at FROM tickets WHERE hash = ?", vec![sha_hex(&b.ticket).into()])?;
                 self.exec("DELETE FROM tickets WHERE hash = ? OR expires_at < ?", vec![sha_hex(&b.ticket).into(), now.into()])?;
@@ -4786,10 +4531,11 @@ impl ComputerCell {
                     vec![sha_hex(&session).into(), identity.into(), (now + SESSION_TTL_MS).into()],
                 )?;
                 self.trim("sessions", SESSIONS_MAX)?;
-                json_response(&json!({ "session": session, "port": t["port"], "maxAgeS": SESSION_TTL_MS / 1000 }))
+                let port = t["port"].as_u64().and_then(|p| u16::try_from(p).ok()).ok_or_else(|| CellError::host("a ticket's port is no port"))?;
+                reply::<calls::Redeem>(Ok(calls::Redeemed { session, port, max_age_s: SESSION_TTL_MS / 1000 }))
             }
-            "computer/guest" => {
-                let b: GuestAsk = body_json(&mut req).await?;
+            calls::Guest::PATH => {
+                let b: calls::Guest = decode(&body)?;
                 // on a disk, only the life that runs is heard: a read in
                 // flight from a start that ended names that start (Codex on
                 // #1552)
@@ -4812,12 +4558,12 @@ impl ComputerCell {
                 if b.simplex {
                     self.said_simplex().await?;
                 }
-                json_response(&self.guest_view().await?)
+                reply::<calls::Guest>(self.guest_view().await)
             }
-            "computer/relay-open" => {
+            calls::RelayOpen::PATH => {
                 // a place for one more XFTP relay (fragment_core::relay), or why not
                 self.must(MetaKey::Id)?;
-                let b: RelayAsk = body_json(&mut req).await?;
+                let b: calls::RelayOpen = decode(&body)?;
                 if !self.relay_targets()?.iter().any(|t| t.host == b.host && t.port == b.port) {
                     return Err(CellError::new(ErrorCode::Forbidden, format!("{}:{} is no relay target of this computer's connectors", b.host, b.port)));
                 }
@@ -4839,10 +4585,10 @@ impl ComputerCell {
                     }
                 };
                 // what it may carry: reserved against the day's budget (Alex's review)
-                json_response(&json!({ "lease": lease, "bytesMax": allowance, "msMax": fragment_core::relay::MS_MAX }))
+                reply::<calls::RelayOpen>(Ok(calls::Lease { lease, bytes_max: allowance, ms_max: fragment_core::relay::MS_MAX }))
             }
-            "computer/relay-close" => {
-                let b: RelayClosed = body_json(&mut req).await?;
+            calls::RelayClose::PATH => {
+                let b: calls::RelayClose = decode(&body)?;
                 let spent = fragment_core::relay::parse_spent(self.meta(MetaKey::RelayDay)?.as_deref());
                 let kept = {
                     let mut leases = self.relays.borrow_mut();
@@ -4852,14 +4598,14 @@ impl ComputerCell {
                 if kept != spent {
                     self.set_meta(MetaKey::RelayDay, &fragment_core::relay::format_spent(kept))?;
                 }
-                json_response(&json!({ "ok": true }))
+                reply::<calls::RelayClose>(Ok(calls::Noted { ok: true }))
             }
-            "computer/disk-unusable" => {
+            calls::DiskUnusable::PATH => {
                 // its start under way waits for this or its guest's first
                 // read (`heard_from`): the start falls back past the head.
                 // Only the life that runs says so of itself: one heard late,
                 // from a start that ended, fails no start after it
-                let b: DiskUnusable = body_json(&mut req).await?;
+                let b: calls::DiskUnusable = decode(&body)?;
                 let why: String = b.why.chars().take(fragment_core::computer::FAILED_WHY_MAX_BYTES).collect();
                 let ours = self.lifecycle()?.running() == Some(b.epoch);
                 if ours {
@@ -4870,29 +4616,28 @@ impl ComputerCell {
                     };
                     *self.disk_unusable.borrow_mut() = Some((b.epoch, why, found));
                 }
-                json_response(&json!({ "taken": ours }))
+                reply::<calls::DiskUnusable>(Ok(calls::Taken { taken: ours }))
             }
-            "computer/disk-head" => {
-                let b: DiskHeadAsk = body_json(&mut req).await?;
-                json_response(&self.disk_head(b.epoch, &b.line)?)
+            calls::DiskHead::PATH => {
+                let b: calls::DiskHead = decode(&body)?;
+                reply::<calls::DiskHead>(self.disk_head(b.epoch, &b.line))
             }
-
-            "computer/exited" => {
-                let b: Exited = body_json(&mut req).await?;
+            calls::Exited::PATH => {
+                let b: calls::Exited = decode(&body)?;
                 if let Some(event) = self.exit_of(b.generation)? {
                     self.drive(event).await?;
                 }
-                json_response(&json!({ "ok": true }))
+                reply::<calls::Exited>(Ok(calls::Noted { ok: true }))
             }
-            "computer/test" if self.cfg.test_hooks => {
-                let b: TestLever = body_json(&mut req).await?;
+            calls::Lever::PATH if self.cfg.test_hooks => {
+                let b: calls::Lever = decode(&body)?;
                 if b.op != "schema" {
                     self.schema.ready()?;
                 }
-                json_response(&self.lever(&b).await?)
+                reply::<calls::Lever>(self.lever(&b).await)
             }
-            "computer/tab" => {
-                let b: Tab = body_json(&mut req).await?;
+            calls::Tab::PATH => {
+                let b: calls::Tab = decode(&body)?;
                 let socket = Socket::Tab;
                 // a close that carries a use not told yet: the use, then the close
                 if b.used {
@@ -4901,7 +4646,7 @@ impl ComputerCell {
                 if !(b.open && b.used) {
                     self.drive(if b.open { Event::Opened { socket } } else { Event::Closed { socket } }).await?;
                 }
-                json_response(&json!({ "ok": true }))
+                reply::<calls::Tab>(Ok(calls::Noted { ok: true }))
             }
             p => Err(CellError::new(ErrorCode::NotFound, format!("no route {p}"))),
         }
@@ -5360,7 +5105,7 @@ impl ComputerCell {
     /// has unless its owner narrowed it to a list (decision 44: a person's
     /// agents are not fenced from each other, so the list is a role's
     /// specialization, not a wall), as its fragment answers for each request.
-    async fn credentials(&self, b: CredentialsAsk) -> CellResult<Value> {
+    async fn credentials(&self, b: calls::Credentials) -> CellResult<calls::Found> {
         if b.placeholders.is_empty() || b.placeholders.len() > swap::PLACEHOLDERS_MAX {
             return Err(CellError::invalid(format!("ask for 1 to {} placeholders", swap::PLACEHOLDERS_MAX)));
         }
@@ -5471,10 +5216,10 @@ impl ComputerCell {
             if secret.is_empty() || !secret.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
                 return Err(CellError::new(ErrorCode::UpstreamFailed, format!("{}'s credential is not a printable token", provider.name)));
             }
-            secrets.push(json!({ "provider": provider.name, "tag": p.tag, "connection": p.connection, "secret": secret }));
+            secrets.push(calls::Secret { provider: provider.name.clone(), tag: p.tag.clone(), connection: p.connection, secret });
         }
         let accounts = grants.lend.is_none_or(|l| l.accounts);
-        Ok(json!({ "agent": agent, "owner": owner, "identity": identity, "secrets": secrets, "accounts": accounts, "grantsMs": grants_ms, "ownMs": own_ms }))
+        Ok(calls::Found { agent: agent.to_string(), owner, identity, secrets, accounts, grants_ms, own_ms })
     }
 
     /// `owner`'s token for `provider`: WorkOS Pipes', for the WorkOS user
@@ -5655,13 +5400,13 @@ impl ComputerCell {
         fails
     }
 
-    async fn simplex_record(&self, b: &Value) -> CellResult<Value> {
-        let agent = b["agent"].as_str().filter(|a| fragment_proto::valid_fragment_name(a)).ok_or_else(|| CellError::invalid("name its agent"))?;
+    async fn simplex_record(&self, b: &calls::SimplexMoves) -> CellResult<Value> {
+        let agent = Some(b.agent.as_str()).filter(|a| fragment_proto::valid_fragment_name(a)).ok_or_else(|| CellError::invalid("name its agent"))?;
         if self.rows("SELECT 1 FROM agents WHERE fragment = ?", vec![agent.into()])?.is_empty() {
             return Err(CellError::new(ErrorCode::NotFound, format!("{agent} is not on this computer")));
         }
         let mut moves = self.simplex_moves()?;
-        match b["op"].as_str().unwrap_or("") {
+        match b.op.as_str() {
             "read" if self.failing_reads.get() > 0 && moves.get(agent).is_some_and(|r| r["moved"] == true) => {
                 self.failing_reads.set(self.failing_reads.get() - 1);
                 Err(CellError::host("the test lever's failed read"))
@@ -5684,23 +5429,23 @@ impl ComputerCell {
                 }
                 Ok(json!({ "record": moves.get(agent), "awake": awake, "alwaysOn": life.always_on(), "link": link }))
             }
-            "set" if self.failing_set(&b["record"]["step"]) => Err(CellError::host("the test lever's failed set")),
+            "set" if self.failing_set(b.record.as_ref().map_or(&Value::Null, |r| &r["step"])) => Err(CellError::host("the test lever's failed set")),
             "set" => {
-                let from = b["from"].as_str().ok_or_else(|| CellError::invalid("a set names the step it moves on from (from)"))?;
+                let from = b.from.as_deref().ok_or_else(|| CellError::invalid("a set names the step it moves on from (from)"))?;
                 let at = moves.get(agent).map(|r| r["step"].as_str().unwrap_or("").to_string());
                 if at.as_deref().unwrap_or("") != from || (at.is_some() && from.is_empty()) {
                     return Err(CellError::new(ErrorCode::Conflict, format!("{agent}'s SimpleX move is at {:?}, not {from:?}: {MOVED_ON}; ask again", at.unwrap_or_default())));
                 }
                 // a `go`'s own claim, when it names one: another's claim
                 // (this one let go by a `back`, then claimed again) is not it
-                if let Some(claim) = b["claim"].as_str() {
+                if let Some(claim) = b.claim.as_deref() {
                     if moves.get(agent).is_some_and(|r| r["claim"].as_str() != Some(claim)) {
                         return Err(CellError::new(ErrorCode::Conflict, format!("{agent}'s SimpleX move is another `go`'s now: this one stops")));
                     }
                 }
                 let rec = moves.entry(agent.to_string()).or_insert_with(|| json!({ "moved": false }));
                 for k in ["connector", "door", "step", "chat", "staged", "claim"] {
-                    if let Some(v) = b["record"].get(k).filter(|v| v.is_string() || v.is_boolean()) {
+                    if let Some(v) = b.record.as_ref().and_then(|r| r.get(k)).filter(|v| v.is_string() || v.is_boolean()) {
                         rec[k] = v.clone();
                     }
                 }
@@ -5890,9 +5635,50 @@ impl ComputerCell {
     }
 }
 
-/// The internal call `path` with `body` on computer `id`.
-pub(crate) async fn ask(env: &Env, id: &str, path: &str, body: &Value) -> CellResult<Value> {
-    crate::routed::ask_object(env, "COMPUTER", id, path, body).await
+/// Asks computer `id` `call` (calls.rs): its answer, read as the call's
+/// type, or its refusal as it named it (`routed::call`).
+pub(crate) fn call<'a, C: Call>(env: &'a Env, id: &'a str, call: &C) -> impl std::future::Future<Output = CellResult<C::Answer>> + 'a
+where
+    C::Answer: serde::de::DeserializeOwned + 'a,
+{
+    computer_call::<C>();
+    crate::routed::call(env, "COMPUTER", id, call)
+}
+
+/// A computer's calls are its `/computer/…` routes: a call of another
+/// object's does not build against its askers.
+const fn computer_call<C: Call>() {
+    const { assert!(crate::routed::routed_under(C::PATH, "/computer/"), "a computer's calls are its /computer/… routes") };
+}
+
+/// `call`, its answer unread: for a caller that needs only that it was
+/// done (a wake, an unassign), so no decoder of a computer's view comes
+/// into the cell for it.
+pub(crate) fn tell<'a, C: Call>(env: &'a Env, id: &'a str, call: &C) -> impl std::future::Future<Output = CellResult<()>> + 'a {
+    use futures_util::FutureExt;
+    bytes(env, id, call).map(|answered| answered.map(drop))
+}
+
+/// `call`'s answer as its bytes, unread (`routed::call_bytes`): a view
+/// passed on to its guest as the computer wrote it, a lever's answer passed
+/// on to its test.
+pub(crate) fn bytes<'a, C: Call>(env: &'a Env, id: &'a str, call: &C) -> impl std::future::Future<Output = CellResult<Vec<u8>>> + 'a {
+    computer_call::<C>();
+    crate::routed::call_bytes(env, "COMPUTER", id, call)
+}
+
+/// `call`, its answer passed on as the computer made it (`routed::pass`):
+/// a save's bytes, read by its export.
+pub(crate) fn pass<'a, C: Call>(env: &'a Env, id: &'a str, call: &C) -> impl std::future::Future<Output = CellResult<Response>> + 'a {
+    computer_call::<C>();
+    crate::routed::pass(env, "COMPUTER", id, call)
+}
+
+/// `call`, its answer read as `A` (`routed::call_as`): a few fields of a
+/// computer's view, or a whole answer kept as it came.
+pub(crate) fn call_as<'a, C: Call, A: serde::de::DeserializeOwned + 'a>(env: &'a Env, id: &'a str, call: &C) -> impl std::future::Future<Output = CellResult<A>> + 'a {
+    computer_call::<C>();
+    crate::routed::call_as(env, "COMPUTER", id, call)
 }
 
 /// The own-key sign-in `nonce` names, begun on `computer` (its person's)
@@ -5900,16 +5686,12 @@ pub(crate) async fn ask(env: &Env, id: &str, path: &str, body: &Value) -> CellRe
 /// whatever comes of it), its verifier. Only a person's sign-in their Vault
 /// holds none of is asked here (vault.rs `signed_in`).
 pub(crate) async fn signed_in(env: &Env, computer: &str, provider: &str, nonce: &str) -> CellResult<String> {
-    // a Value, so `ask` stays one copy for every body (FIN-453 M7: a body
-    // type of its own is about 1.4 KB more of the Wasm, for a rare call)
-    let body = serde_json::to_value(SignedInAsk { provider: provider.to_string(), nonce: nonce.to_string() }).map_err(|e| CellError::host(format!("a sign-in's body: {e}")))?;
-    let answer = ask(env, computer, "computer/signed-in", &body).await?;
-    Ok(answer["verifier"].as_str().unwrap_or_default().to_string())
+    Ok(call(env, computer, &calls::SignedIn { provider: provider.to_string(), nonce: nonce.to_string() }).await?.verifier)
 }
 
 /// `{save}` from a body: a save's number.
 pub(crate) fn save_named(body: &[u8]) -> CellResult<u64> {
-    crate::json_body::<SaveChosen>(body).map(|b| b.save)
+    crate::json_body::<calls::StartFrom>(body).map(|b| b.save)
 }
 
 /// `{image}` from a body.
@@ -6040,16 +5822,14 @@ async fn host_answer(req: Request, env: &Env, url: &Url, id: &str, signer: Optio
         // `/p/<port>` and a path on it, as the ticket's minting checked it
         let landing = |n: &str| n.strip_prefix("/p/").and_then(|r| r.split_once('/')).is_some_and(|(port, rest)| port.parse::<u16>().is_ok() && valid_port_path(&format!("/{rest}")));
         let next = q("next").filter(|n| landing(n)).unwrap_or_else(|| "/p/6080/".into());
-        let s = ask(env, id, "computer/redeem", &json!({ "ticket": ticket })).await?;
-        let session = s["session"].as_str().ok_or_else(|| CellError::host("the computer made no session"))?;
-        let max_age_s = s["maxAgeS"].as_i64().unwrap_or(0);
+        let calls::Redeemed { session, max_age_s, .. } = call(env, id, &calls::Redeem { ticket }).await?;
         // In a frame (the platform's tab onto the port), the session is the
         // frame's: a partitioned cookie for the page around it, which a
         // browser that blocks third-party cookies keeps (CHIPS). The site
         // cookie is SameSite=Lax, which a cross-site frame never sends.
         let cookie = match crate::fetched(&req)?.framed {
-            true => crate::auth::frame_cookie(FRAME_COOKIE, session, "/", max_age_s, secure),
-            false => crate::auth::set_cookie(SESSION_COOKIE, session, "/", max_age_s, secure),
+            true => crate::auth::frame_cookie(FRAME_COOKIE, &session, "/", max_age_s, secure),
+            false => crate::auth::set_cookie(SESSION_COOKIE, &session, "/", max_age_s, secure),
         };
         let headers = Headers::new();
         headers.set("location", &next)?;
@@ -6124,7 +5904,7 @@ impl ComputerEgress {
     /// failure, never failed: its lease lapses on its own.
     pub async fn relay_closed(env: Env, computer: String, lease: String, bytes: f64) {
         let bytes = if bytes.is_finite() && bytes > 0.0 { bytes as u64 } else { 0 };
-        if let Err(e) = ask(&env, &computer, "computer/relay-close", &json!({ "lease": lease, "bytes": bytes })).await {
+        if let Err(e) = tell(&env, &computer, &calls::RelayClose { lease, bytes }).await {
             console_error!("{}", json!({ "computer": computer, "relay": "close unheard", "error": e.message }));
         }
     }
@@ -6136,7 +5916,7 @@ impl ComputerEgress {
     /// which the guest's daemon tries again.
     pub async fn disk_head(env: Env, computer: String, epoch: f64, line: String) -> JsValue {
         let epoch = if epoch.is_finite() && epoch >= 1.0 { epoch as u64 } else { 0 };
-        match ask(&env, &computer, "computer/disk-head", &json!({ "epoch": epoch, "line": line })).await {
+        match call(&env, &computer, &calls::DiskHead { epoch, line }).await {
             Ok(answer) => js::to_js(&answer),
             Err(e) => {
                 console_error!("{}", json!({ "computer": computer, "disk": "head unheard", "error": e.message }));
@@ -6153,7 +5933,7 @@ impl ComputerEgress {
     /// its guest ends it as a dead start.
     pub async fn disk_unusable(env: Env, computer: String, epoch: f64, head: Option<String>, why: String, blank: bool, unmountable: bool) -> JsValue {
         let epoch = if epoch.is_finite() && epoch >= 1.0 { epoch as u64 } else { 0 };
-        match ask(&env, &computer, "computer/disk-unusable", &json!({ "epoch": epoch, "head": head, "why": why, "blank": blank, "unmountable": unmountable })).await {
+        match call(&env, &computer, &calls::DiskUnusable { epoch, head, why, blank, unmountable }).await {
             Ok(answer) => js::to_js(&answer),
             Err(e) => {
                 console_error!("{}", json!({ "computer": computer, "disk": "unusable unheard", "error": e.message }));
@@ -6230,8 +6010,9 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
             // a disk's boot says what its mount did (docs/computers.md, "The
             // start line"): each a number, or left out
             let number = |key: &str| url.query_pairs().find(|(k, _)| k == key).and_then(|(_, v)| v.parse::<u64>().ok());
-            let disk = json!({ "mountMs": number("diskMountMs"), "misses": number("diskMisses"), "refetches": number("diskRefetches") });
-            return json_response(&ask(env, computer, "computer/guest", &json!({ "simplex": simplex, "disk": disk, "epoch": epoch })).await?);
+            let disk = calls::GuestDisk { mount_ms: number("diskMountMs"), misses: number("diskMisses"), refetches: number("diskRefetches") };
+            // its view, passed on to its guest as the computer wrote it
+            return crate::json_response::json_bytes(bytes(env, computer, &calls::Guest { simplex, disk, epoch }).await?);
         }
         // a bridge from before FIN-615 PR 8 tells its turns here, and takes
         // a 404 as nothing to tell (its `unknown_ok`): answered so, never
@@ -6255,9 +6036,9 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
             if !req.headers().get("upgrade")?.is_some_and(|u| u.eq_ignore_ascii_case("websocket")) {
                 return Err(CellError::invalid("a relay is a WebSocket"));
             }
-            let held = ask(env, computer, "computer/relay-open", &json!({ "host": host, "port": port })).await?;
-            let lease = held["lease"].as_str().filter(|l| l.len() == 32).ok_or_else(|| CellError::host("a relay's lease"))?;
-            let allowance = held["bytesMax"].as_u64().filter(|b| (fragment_core::relay::ALLOWANCE_MIN..=fragment_core::relay::BYTES_MAX).contains(b)).ok_or_else(|| CellError::host("a relay's allowance"))?;
+            let held = call(env, computer, &calls::RelayOpen { host: host.to_string(), port }).await?;
+            let lease = Some(held.lease.as_str()).filter(|l| l.len() == 32).ok_or_else(|| CellError::host("a relay's lease"))?;
+            let allowance = Some(held.bytes_max).filter(|b| (fragment_core::relay::ALLOWANCE_MIN..=fragment_core::relay::BYTES_MAX).contains(b)).ok_or_else(|| CellError::host("a relay's allowance"))?;
             let headers = Headers::new();
             headers.set(fragment_core::relay::HEADER, lease)?;
             headers.set("x-fragment-relay-host", host)?;
@@ -6400,7 +6181,7 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
     // shows whether it was held. A hold that fails costs the read nothing:
     // the import's next word holds it.
     if path.starts_with("/api/migrations/stages/") && answered.headers().has(crate::migrations::HEARD)? {
-        match ask(env, computer, "computer/worked", &json!({})).await {
+        match tell(env, computer, &calls::Worked {}).await {
             Ok(_) => console_log!("{}", json!({ "computer": computer, "import": "held" })),
             Err(e) => console_error!("{}", json!({ "computer": computer, "import": "hold failed", "error": e.message })),
         }
@@ -6561,23 +6342,20 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str)
     // use, and on its person's Vault for their own keys, from one start
     let (mut grants_ms, mut own_ms) = (None, None);
     if !found.is_empty() {
-        let asked: Vec<Value> = found.iter().map(|p| json!({ "provider": p.provider, "tag": p.tag, "connection": p.connection })).collect();
-        let answer = ask(env, computer, "computer/credentials", &json!({ "host": host, "placeholders": asked })).await?;
-        grants_ms = answer["grantsMs"].as_i64();
-        own_ms = answer["ownMs"].as_i64();
-        for s in answer["secrets"].as_array().map(Vec::as_slice).unwrap_or_default() {
-            let (provider, tag, secret) = (s["provider"].as_str().unwrap_or_default(), s["tag"].as_str().unwrap_or_default(), s["secret"].as_str().unwrap_or_default());
+        let placeholders = found.iter().map(|p| calls::Asked { provider: p.provider.clone(), tag: p.tag.clone(), connection: p.connection }).collect();
+        let answer = call(env, computer, &calls::Credentials { host: host.to_string(), placeholders }).await?;
+        (grants_ms, own_ms) = (answer.grants_ms, answer.own_ms);
+        for s in answer.secrets {
             // its kind: a connection's and a Vault secret's may share a name and a tag
-            let p = Placeholder { connection: s["connection"] == true, provider: provider.to_string(), tag: tag.to_string() };
-            answered.push((p, secret.to_string()));
+            let p = Placeholder { connection: s.connection, provider: s.provider, tag: s.tag };
+            answered.push((p, s.secret));
         }
-        let field = |k: &str| answer[k].as_str().map(str::to_string).ok_or_else(|| CellError::host(format!("the computer named no {k}")));
-        let (agent, owner, identity) = (field("agent")?, field("owner")?, field("identity")?);
+        let calls::Found { agent, owner, identity, accounts, .. } = answer;
         // a Vault's secrets, asked of the agent's person's Vault: each bound
         // to this agent, toward this host; a signature over the request as
         // it goes, over https
         let vaulted: Vec<&Placeholder> = found.iter().filter(|p| vault_s(cfg, p)).collect();
-        if !vaulted.is_empty() && answer["accounts"] == false {
+        if !vaulted.is_empty() && !accounts {
             let unasked = format!("{agent}'s owner hasn't lent it their accounts and keys for someone else's ask here");
             return Err(crate::owner_ask::refused(env, &agent, None, (&owner, true), crate::owner_ask::lend_card(permit::Ask::Lend(Lent::Accounts)), &unasked).await);
         }
@@ -6670,9 +6448,10 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str)
     let sent = match limited.is_empty() {
         true => fetch.await,
         false => {
-            let (sent, counted) = futures_util::future::join(fetch, ask(env, computer, "computer/called", &json!({ "providers": limited }))).await;
+            let called = calls::Called { providers: limited };
+            let (sent, counted) = futures_util::future::join(fetch, tell(env, computer, &called)).await;
             if let Err(e) = counted {
-                console_error!("{}", json!({ "event": "pipe.uncounted", "computer": computer, "providers": limited, "error": e.message }));
+                console_error!("{}", json!({ "event": "pipe.uncounted", "computer": computer, "providers": called.providers, "error": e.message }));
             }
             sent
         }

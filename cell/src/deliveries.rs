@@ -280,7 +280,7 @@ impl FragmentCell {
         // was decided, and a wake starts a computer its owner pays for
         // (FIN-656); a check that fails is tried again
         let woken = match self.sub_may_read(w.sub, incarnation).await {
-            Ok(true) => match crate::computer::ask(&self.env, &w.computer, "computer/wake", &json!({ "why": "record", "at": w.at })).await {
+            Ok(true) => match crate::computer::tell(&self.env, &w.computer, &crate::computer::calls::WakeUp { why: fragment_core::computer::Wake::Record, at: w.at }).await {
                 Ok(_) => Woken::Up,
                 // one that won't wake, or whose owner cannot pay, is not worth retrying
                 Err(e) if matches!(e.code, ErrorCode::WontWake | ErrorCode::BudgetUsedUp | ErrorCode::NotFound) => Woken::Refused(e.message),
