@@ -627,6 +627,19 @@ mod tests {
         );
     }
 
+    /// Goal: a finished move tells people truthfully that their old agent is
+    /// stopped and kept until Finite's team retires it, never that it is being
+    /// switched off for good (FIN-891).
+    #[test]
+    fn the_import_skill_does_not_say_the_old_agent_is_off_for_good() {
+        let skills = template("skills").unwrap();
+        let text = String::from_utf8(bytes_of(skills, skills.file("skills/productivity/import-agent-home/SKILL.md").unwrap())).unwrap();
+        let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(!flat.contains("switches the old agent off for good"), "SKILL.md must not say finite.computer switches the old agent off for good");
+        assert!(flat.contains("stays stopped and kept on finite.computer until Finite's team retires it"));
+        assert!(flat.contains("it is stopped and kept on finite.computer until Finite's team retires it"));
+    }
+
     /// Goal: a retried move replaces an earlier attempt's Brain reference copy
     /// and `<id>.json` with what the new stage holds before sending `done`, so
     /// `finite-computer.brains.py` has versions and catch-up runs (FIN-889).
