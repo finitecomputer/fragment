@@ -4,6 +4,25 @@
 //! in-process for the computer its props name. Moved out of computer.rs
 //! as it was (FIN-986).
 
+use std::collections::BTreeMap;
+
+use fragment_core::catalog::{self, Kind};
+use fragment_core::ledger::uses::{self, Used};
+use fragment_core::price::Usage;
+use fragment_core::swap::{self, Placeholder, Plan};
+use fragment_core::permit::{self, Lent};
+use fragment_proto::ErrorCode;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use worker::wasm_bindgen;
+
+use crate::ReadJson;
+use crate::config::Config;
+use crate::error::{CellError, CellResult};
+use crate::fragment::json_response;
+use crate::js;
+use fragment_core::gather::Gathered;
+
 use super::*;
 
 /// The largest request body the egress signs and hands on (it is hashed

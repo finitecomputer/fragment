@@ -94,6 +94,23 @@ mod tests {
         assert!(Path::new(&crate::devstack::repo_root().join("crates/core/src/roundtrip.rs")).exists());
     }
 
+    /// Goal: the Computer's object, which builds into a Wasm module of its
+    /// own (cell/src/lib.rs, "One Worker, several Wasm modules"), reads its
+    /// deployment through `config::Computer` and its calls' release through
+    /// `config::Release`: never the cell's whole `Config`, whose build parses
+    /// every setting the router needs, and never the router. Method: the
+    /// object's files, read.
+    #[test]
+    fn the_computer_reads_its_own_settings() {
+        let files = cell_sources();
+        let object: BTreeMap<String, String> = files.into_iter().filter(|(path, _)| path.starts_with("computer/object")).collect();
+        assert!(object.contains_key("computer/object.rs"), "the Computer's object is computer/object.rs");
+        for needle in ["Config::from_env", "config::Config", "crate::route(", "platform_answer("] {
+            assert!(uses(&object, needle).is_empty(), "the Computer's object names no {needle}");
+        }
+        assert_eq!(uses(&object, "crate::config::Computer::from_env(&env)"), BTreeMap::from([("computer/object.rs".to_string(), 1)]), "it reads its settings once, as it starts");
+    }
+
     /// Goal: a platform object's schema changes only through its class's
     /// steps (crates/core/migrations, run by fragment_core::migrate), which
     /// the schema lock holds: no statement of the cell's makes, alters or
@@ -160,7 +177,7 @@ mod tests {
             ("registry.rs", "RegistryCell", "cell"),
             ("principal.rs", "PrincipalCell", "cell"),
             ("ledger.rs", "LedgerCell", "cell"),
-            ("computer/object.rs", "ComputerCell", "cell"),
+            ("computer/object.rs", "ComputerCell", "computer"),
             ("search_index/object.rs", "SearchIndexCell", "search_index"),
             ("vault.rs", "VaultCell", "cell"),
             ("migrations.rs", "MigrationsCell", "cell"),

@@ -17,7 +17,9 @@ use crate::config::Config;
 use crate::error::{CellError, CellResult};
 use crate::registry::calls::By;
 use crate::registry::content::{AnswerOffer, ContentOf, OfferAdmin, OffersToMe, StepDown, WithdrawOffer};
-use crate::registry::orgs::{Mine, Mined, OrgOf, Sleeps, SyncSeat};
+use crate::registry::orgs::{Mine, Mined, OrgOf, Sleeps};
+#[cfg(feature = "computer")]
+use crate::registry::orgs::SyncSeat;
 use crate::registry::offers::{AcceptOffer, DeclineOffer, LeaveOrg};
 use crate::registry::seats::{AddAdmin, AddSeat, Added, RemoveAdmin, RemoveSeat};
 use crate::{ask_registry, caller, json_answer, read_body, Caller};
@@ -286,6 +288,7 @@ async fn mail_offer(env: &Env, cfg: &Config, added: &Added) -> bool {
 /// counted as done). The computer is made whatever this answers; a push
 /// not queued fails the making, so its caller makes it again (the same
 /// one: `POST /api/computers` is idempotent), which asks again.
+#[cfg(feature = "computer")]
 pub(crate) async fn computer_made(env: &Env, person: &str) -> CellResult<()> {
     ask_registry(env, &SyncSeat { person: person.to_string() }).await.inspect_err(|e| {
         console_error!("{}", serde_json::json!({ "seat-sync": person, "failed": e.message }));

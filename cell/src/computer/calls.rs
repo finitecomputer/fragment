@@ -506,7 +506,9 @@ impl Call for Exited {
 
 /// A port tab opened, closed, or used (entry.mjs, `port`; `used`: its page
 /// spoke, told `TAB_USED_EVERY_MS` apart at most; on a close, a use not
-/// told before it).
+/// told before it). entry.mjs alone sends it, and the object alone reads
+/// it: the cell's build has no use for it.
+#[cfg(feature = "computer")]
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Tab {
     pub open: bool,
@@ -514,6 +516,7 @@ pub(crate) struct Tab {
     pub used: bool,
 }
 
+#[cfg(feature = "computer")]
 impl Call for Tab {
     const PATH: &'static str = "/computer/tab";
     type Answer = Noted;

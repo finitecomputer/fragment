@@ -882,12 +882,20 @@ class ContainerHost {
   }
 }
 
+// Its Rust is a Wasm module of its own (cell/src/lib.rs, "One Worker,
+// several Wasm modules"), imported at the isolate's first computer, which
+// holds every event until it is in place. Its container host and its egress
+// stay here: the class, its containers and its storage are the cell's.
+let computerWasm;
 export class Computer extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     const report = (path, body) => this.rs.fetch(rs.InternalRoute.request(env, path, JSON.stringify(body)));
     Object.defineProperty(ctx, "computerHost", { value: new ContainerHost(ctx, env, report) });
-    this.rs = new rs.ComputerCell(ctx, env);
+    ctx.blockConcurrencyWhile(async () => {
+      const wasm = await (computerWasm ??= import("./build/computer/index.js"));
+      this.rs = new wasm.ComputerCell(ctx, env);
+    });
   }
   fetch(request) { return this.rs.fetch(request); }
   alarm(info) { return this.rs.alarm(info); }

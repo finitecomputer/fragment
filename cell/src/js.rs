@@ -64,6 +64,7 @@ pub(crate) fn from_js(v: &JsValue) -> Result<serde_json::Value, String> {
 /// thenable): for the objects entry.mjs hands the cell (a computer's
 /// `ContainerHost`). A throw or a rejection is the host's failure, its
 /// message kept.
+#[cfg(feature = "computer")]
 pub(crate) async fn invoke(obj: &JsValue, method: &str, args: &[JsValue]) -> CellResult<JsValue> {
     let out = call(obj, method, args).map_err(|e| CellError::host(format!("{method}: {}", js_message(&e))))?;
     settle(out).await.map_err(|e| CellError::host(format!("{method}: {}", js_message(&e))))
@@ -71,11 +72,13 @@ pub(crate) async fn invoke(obj: &JsValue, method: &str, args: &[JsValue]) -> Cel
 
 /// `obj.method(...args)` for a method that answers at once (no promise),
 /// its answer as it is: a computer's `ContainerHost`'s `clock`.
+#[cfg(feature = "computer")]
 pub(crate) fn invoke_now(obj: &JsValue, method: &str, args: &[JsValue]) -> CellResult<JsValue> {
     call(obj, method, args).map_err(|e| CellError::host(format!("{method}: {}", js_message(&e))))
 }
 
 /// `obj[key]`.
+#[cfg(feature = "computer")]
 pub(crate) fn property(obj: &JsValue, key: &str) -> CellResult<JsValue> {
     get(obj, key)
 }
@@ -708,6 +711,7 @@ pub async fn blob_list(env: &Env, bucket: &str, prefix: &str) -> CellResult<(Vec
 /// `until_ms` (a page that has not answered by then is given up): none when
 /// that was not the whole of it. A computer's disk is counted so for its
 /// owner's ledger (computer.rs `Count`).
+#[cfg(feature = "computer")]
 pub async fn blob_bytes_under(env: &Env, bucket: &str, prefix: &str, pages: usize, until_ms: i64) -> CellResult<Option<u64>> {
     assert!(prefix.ends_with('/') && pages > 0, "a prefix of its own, a bounded number of pages");
     let bucket = env.bucket(bucket)?;

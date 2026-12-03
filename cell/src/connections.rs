@@ -54,7 +54,7 @@ use serde_json::{json, Value};
 use worker::*;
 
 use crate::computer::calls::OwnKeys;
-use crate::config::Config;
+use crate::config::{Config, Connecting};
 use crate::error::{CellError, CellResult};
 use crate::fragment::json_response;
 use crate::keys::PipesAccount;
@@ -72,7 +72,7 @@ pub async fn workos_user(env: &Env, cfg: &Config, who: &str) -> CellResult<Optio
 /// (registry/connection_signin.rs `fence_connection`): providers whole,
 /// and single accounts of several, by identifier. Pipes' word is not
 /// taken for them until a connect of theirs is known to import again.
-async fn fenced_at(env: &Env, cfg: &Config, user: &str) -> CellResult<crate::registry::calls::FencedProviders> {
+async fn fenced_at(env: &Env, cfg: &impl Connecting, user: &str) -> CellResult<crate::registry::calls::FencedProviders> {
     let issuer = crate::keys::workos(env, cfg).await?.issuer();
     crate::ask_registry(env, &crate::registry::calls::ConnectionFences { issuer, subject: user.into() }).await
 }
@@ -92,11 +92,11 @@ async fn fenced_at(env: &Env, cfg: &Config, user: &str) -> CellResult<crate::reg
 /// the cell's Wasm has a budget.)
 pub async fn connection_states(
     env: &Env,
-    cfg: &Config,
+    cfg: &impl Connecting,
     user: impl std::future::Future<Output = CellResult<Option<String>>>,
     mut accounts: Option<&mut BTreeMap<String, Vec<PipesAccount>>>,
 ) -> CellResult<BTreeMap<String, ProviderState>> {
-    let connections: Vec<&fragment_core::catalog::Provider> = cfg.providers.providers().iter().filter(|p| p.kind == Kind::Connection).collect();
+    let connections: Vec<&fragment_core::catalog::Provider> = cfg.catalog().providers().iter().filter(|p| p.kind == Kind::Connection).collect();
     let mut states = BTreeMap::new();
     if connections.is_empty() {
         return Ok(states);
@@ -140,8 +140,8 @@ pub async fn connection_states(
 /// What a person's computer holds of their accounts (`connection_states`'
 /// `accounts`) to choose one for a swap: each of a connection's that takes
 /// several, in order (computer.rs `connection_token`).
-pub fn held_of(cfg: &Config, listed: &BTreeMap<String, Vec<PipesAccount>>) -> BTreeMap<String, Vec<Held>> {
-    listed.iter().filter(|(p, _)| cfg.providers.get(p).is_some_and(|p| p.several())).map(|(p, l)| (p.clone(), accounts::held(l))).gathered()
+pub fn held_of(cfg: &impl Connecting, listed: &BTreeMap<String, Vec<PipesAccount>>) -> BTreeMap<String, Vec<Held>> {
+    listed.iter().filter(|(p, _)| cfg.catalog().get(p).is_some_and(|p| p.several())).map(|(p, l)| (p.clone(), accounts::held(l))).gathered()
 }
 
 /// `provider`'s accounts of the person signed in as `who`, as their list
@@ -410,7 +410,7 @@ fn missing(o: Option<&ConnectionOAuth>, account: &PipesAccount) -> Option<Vec<St
 }
 
 /// Where the provider sends the person's browser back.
-pub(crate) fn callback_url(cfg: &Config, provider: &str) -> String {
+pub(crate) fn callback_url(cfg: &impl Connecting, provider: &str) -> String {
     format!("{}/api/connections/{provider}/callback", cfg.platform())
 }
 
