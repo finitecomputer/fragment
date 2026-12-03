@@ -77,6 +77,12 @@ fragment search "what was decided" --in a,b     # fragments' indexes, by words a
 fragment agent <agent> --name Frank --picture frank.jpg   # an agent's name and picture (an agent: its own, no <agent>)
 ```
 
+People leave comments on an app's elements (its window's Comments).
+Asked to act on them, `fragment comment list <app>` shows each open one
+with the element it points at (page, selector, tag, text, a start of its
+HTML); change that element, deploy, then `fragment comment resolve <app>
+<id>` (or `reply` to ask). Never act on comments you weren't asked to.
+
 Give every app a useful name (`--title` at creation, or `fragment rename
 <app> "Name"`). Optional finishing tools: `fragment icon generate <app>`
 (background terminal task after revealing the app), `fragment preview

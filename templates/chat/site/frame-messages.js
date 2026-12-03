@@ -186,6 +186,43 @@ export const MESSAGES = Object.freeze({
     fields: "{nonce, ok, error?}",
     says: "What came of a `card-to-computer`: taken, or why not, in words its person reads.",
   },
+  // ---- an app's page and its comments (cell/comments.mjs; docs/api.md, Comments) ----
+  commentsAsk: {
+    kind: "comments?",
+    from: "the comment picker in an app's page → the shell",
+    fields: "{}",
+    says: "Loaded: asks for its comments' state, answered `comments` (picking off and no pins while its window's Comments are closed).",
+  },
+  comments: {
+    kind: "comments",
+    from: "the shell → the comment picker in an app's page",
+    fields: "{on, pins: [{id, n, path, selector}]}",
+    says: "Whether it picks (`on`: the pointer lights elements, and a click sends `comment-pick` instead of acting on the page), and its open threads' pins, each drawn on the element its selector finds on its page.",
+  },
+  commentPick: {
+    kind: "comment-pick",
+    from: "the comment picker → the shell",
+    fields: "{target: {path, selector, tag, text, html, width, height, viewport}}",
+    says: "The element clicked while picking, as the page describes it (a hint, never a grant): the shell asks its person for the comment's words.",
+  },
+  commentOpen: {
+    kind: "comment-open",
+    from: "the comment picker → the shell",
+    fields: "{id}",
+    says: "Its pin was pressed: the shell shows that thread.",
+  },
+  commentCancel: {
+    kind: "comment-cancel",
+    from: "the comment picker → the shell",
+    fields: "{}",
+    says: "Escape pressed in the page while picking: the shell stops picking.",
+  },
+  commentMissing: {
+    kind: "comment-missing",
+    from: "the comment picker → the shell",
+    fields: "{ids}",
+    says: "The threads of this page whose elements it cannot find now: the shell lists them apart, as the page having changed.",
+  },
   // ---- the alerts worker ----
   openChat: {
     kind: "open-chat",

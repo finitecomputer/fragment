@@ -48,6 +48,7 @@ mod card;
 mod config;
 mod connections;
 mod channels;
+mod comments;
 mod computer;
 mod deliveries;
 mod doors;

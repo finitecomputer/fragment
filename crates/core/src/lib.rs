@@ -20,6 +20,7 @@ pub mod card;
 pub mod cli_code;
 pub mod catalog;
 pub mod codestorage;
+pub mod comment;
 pub mod computer;
 pub mod connectors;
 pub mod cron;

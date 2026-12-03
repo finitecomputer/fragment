@@ -178,6 +178,15 @@ or your browser tools. A `link` fragment opens with its share link (`fragment
 open garden`); a `members` fragment needs a signed-in member, so check it
 in your signed-in browser. Do not widen visibility just to run QA.
 
+## Comments
+
+People leave comments on an app's elements from its window's Comments.
+When asked to address them: `fragment comment list <app>` lists the open
+ones, each with the page, selector, tag, text and a start of the HTML of
+the element it points at. Make each change, deploy, check it, then
+`fragment comment resolve <app> <id>` (`reply` to ask something). Only act
+on comments when asked to. Details: `fragment guide`.
+
 ## Share it
 
 ```sh

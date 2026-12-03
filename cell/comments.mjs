@@ -1,0 +1,219 @@
+// The comment picker (docs/api.md, Comments; FIN-205): the one script the
+// platform adds to an app's pages (core site.rs `inject_comments`), from
+// the fragment's own origin. Asleep until the shell, the platform's page
+// framing it (`data-platform`, its origin), wakes it over the frame
+// messages (cell/shell/frame-messages.js): then it lights the element under
+// the pointer, and a click on one sends the shell what it is (its
+// selector, tag, text, a start of its HTML, its size, the page's path and
+// width) instead of acting on the page. It also draws the app's comments'
+// numbered pins on the elements they point at, and says which it could not
+// find. It takes messages only from its parent at the platform's origin,
+// and sends only to it; outside a frame, or named no platform, it does
+// nothing. What it describes is a hint for whoever acts on a comment: the
+// page's own code could change it.
+//
+// Its marks live in a shadow root of their own, over the page, so the
+// page's styles never reach them and theirs never reach the page.
+
+// The bounds a target's fields are cut to: fragment_proto's limits
+// (`COMMENT_*_MAX_CHARS`), which the cell checks again.
+const SELECTOR_MAX = 300;
+const TEXT_MAX = 200;
+const HTML_MAX = 600;
+const PATH_MAX = 300;
+// how often the pins follow a page that moves under them
+const PIN_EVERY_MS = 400;
+
+const tag = document.querySelector("script[data-fragment-comments]");
+const platform = tag?.dataset.platform;
+if (window.parent !== window && platform) start(platform);
+
+function start(platform) {
+  let picking = false;
+  let pins = [];
+  let host = null;
+  let root = null;
+  let lit = null;
+  let missing = "";
+  const tell = (message) => window.parent.postMessage(message, platform);
+
+  function marks() {
+    if (host) return root;
+    host = document.createElement("fragment-comments");
+    host.style.cssText = "position:fixed;inset:0;z-index:2147483647;pointer-events:none;display:block";
+    root = host.attachShadow({ mode: "closed" });
+    const style = document.createElement("style");
+    style.textContent = `
+      .lit { position: fixed; border: 2px solid #f59e0b; border-radius: 4px; background: rgba(245, 158, 11, .12); pointer-events: none; transition: all 60ms ease-out; }
+      .pin { position: fixed; display: grid; place-items: center; width: 24px; height: 24px; margin: -12px 0 0 -12px; border: 2px solid #fff; border-radius: 50% 50% 50% 4px;
+        background: #f59e0b; color: #1a1a1a; font: 600 12px/1 ui-sans-serif, system-ui, sans-serif; box-shadow: 0 2px 6px rgba(0,0,0,.3); cursor: pointer; pointer-events: auto; }
+      .pin:hover { transform: scale(1.1); }
+      .pin:focus-visible { outline: 2px solid #2563eb; outline-offset: 2px; }
+    `;
+    root.append(style);
+    document.documentElement.append(host);
+    return root;
+  }
+
+  const ours = (el) => el === host || host?.contains(el);
+
+  // A selector that finds `el`: its id when that is the page's only one,
+  // else the path down from the nearest such id (or the body) by each
+  // step's tag and place among its kind.
+  function selectorOf(el) {
+    const parts = [];
+    for (let cur = el; cur && cur.nodeType === 1 && cur !== document.documentElement; cur = cur.parentElement) {
+      if (cur.id && document.querySelectorAll(`#${CSS.escape(cur.id)}`).length === 1) {
+        parts.unshift(`#${CSS.escape(cur.id)}`);
+        break;
+      }
+      let part = cur.localName;
+      const parent = cur.parentElement;
+      if (parent) {
+        const same = [...parent.children].filter((c) => c.localName === cur.localName);
+        if (same.length > 1) part += `:nth-of-type(${same.indexOf(cur) + 1})`;
+      }
+      parts.unshift(part);
+      if (cur === document.body) break;
+    }
+    const whole = parts.join(" > ");
+    // a path too long keeps its end, which names the element
+    return whole.length <= SELECTOR_MAX ? whole : parts.slice(-6).join(" > ").slice(-SELECTOR_MAX);
+  }
+
+  const cut = (s, max) => (s.length <= max ? s : `${s.slice(0, max - 1)}…`);
+
+  // what it says: its own words, else what names it (a field's label or
+  // placeholder, an image's alt)
+  function wordsOf(el) {
+    const own = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+    if (own) return own;
+    const named = el.getAttribute("aria-label") || el.getAttribute("placeholder") || el.getAttribute("alt") || el.getAttribute("title") || (el.labels?.[0]?.innerText ?? "") || (typeof el.value === "string" && el.type !== "password" ? el.value : "");
+    return named.replace(/\s+/g, " ").trim();
+  }
+
+  function targetOf(el) {
+    const r = el.getBoundingClientRect();
+    return {
+      path: cut(location.pathname || "/", PATH_MAX),
+      selector: selectorOf(el),
+      tag: el.localName,
+      text: cut(wordsOf(el), TEXT_MAX),
+      html: cut(el.outerHTML.replace(/\s+/g, " "), HTML_MAX),
+      width: Math.round(r.width),
+      height: Math.round(r.height),
+      viewport: Math.max(1, Math.round(window.innerWidth)),
+    };
+  }
+
+  function light(el) {
+    const box = lit ?? Object.assign(document.createElement("div"), { className: "lit" });
+    lit = box;
+    if (!box.isConnected) marks().append(box);
+    const r = el.getBoundingClientRect();
+    Object.assign(box.style, { left: `${r.left - 2}px`, top: `${r.top - 2}px`, width: `${r.width}px`, height: `${r.height}px` });
+  }
+
+  const under = (e) => {
+    const el = document.elementFromPoint(e.clientX, e.clientY);
+    return el && !ours(el) && el !== document.documentElement ? el : null;
+  };
+
+  function onMove(e) {
+    const el = under(e);
+    if (el) light(el);
+    else lit?.remove();
+  }
+
+  // a press while picking picks: the page's own handlers never see it
+  function onPress(e) {
+    if (ours(e.target)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.type !== "click") return;
+    const el = under(e) ?? (e.target.nodeType === 1 ? e.target : null);
+    if (el) tell({ fragment: "comment-pick", target: targetOf(el) });
+  }
+
+  function onKey(e) {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      tell({ fragment: "comment-cancel" });
+    }
+  }
+
+  const PRESSES = ["click", "pointerdown", "pointerup", "mousedown", "mouseup", "touchstart", "touchend"];
+  function pick(on) {
+    if (on === picking) return;
+    picking = on;
+    for (const type of PRESSES) (on ? addEventListener : removeEventListener)(type, onPress, true);
+    (on ? addEventListener : removeEventListener)("pointermove", onMove, true);
+    (on ? addEventListener : removeEventListener)("keydown", onKey, true);
+    document.documentElement.style.cursor = on ? "crosshair" : "";
+    if (!on) lit?.remove();
+  }
+
+  // The pins of this page's comments, each on its element as it is now;
+  // the ones whose element is not on the page, said to the shell.
+  let pinned = [];
+  function drawPins() {
+    for (const p of pinned) p.remove();
+    pinned = [];
+    if (!pins.length) return;
+    const gone = [];
+    for (const p of pins) {
+      if (p.path !== (location.pathname || "/")) continue;
+      let el = null;
+      try {
+        el = document.querySelector(p.selector);
+      } catch {
+        el = null;
+      }
+      const r = el?.getBoundingClientRect();
+      if (!el || !r || (r.width === 0 && r.height === 0)) {
+        gone.push(p.id);
+        continue;
+      }
+      const pin = document.createElement("button");
+      pin.className = "pin";
+      pin.type = "button";
+      pin.textContent = String(p.n);
+      pin.title = `Comment ${p.n}`;
+      pin.setAttribute("aria-label", `Comment ${p.n}`);
+      // on its top left corner: the window's comments panel covers its right
+      Object.assign(pin.style, { left: `${Math.max(r.left, 14)}px`, top: `${Math.max(r.top, 14)}px` });
+      pin.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        tell({ fragment: "comment-open", id: p.id });
+      };
+      marks().append(pin);
+      pinned.push(pin);
+    }
+    const said = gone.join(",");
+    if (said !== missing) {
+      missing = said;
+      tell({ fragment: "comment-missing", ids: gone });
+    }
+  }
+
+  let following = 0;
+  function follow(on) {
+    clearInterval(following);
+    following = on ? setInterval(drawPins, PIN_EVERY_MS) : 0;
+  }
+  addEventListener("scroll", () => pins.length && drawPins(), { passive: true, capture: true });
+  addEventListener("resize", () => pins.length && drawPins());
+
+  addEventListener("message", (e) => {
+    if (e.source !== window.parent || e.origin !== platform) return;
+    const d = e.data;
+    if (d?.fragment !== "comments") return;
+    pins = Array.isArray(d.pins) ? d.pins.filter((p) => p && Number.isInteger(p.id) && typeof p.selector === "string" && typeof p.path === "string") : [];
+    pick(d.on === true);
+    drawPins();
+    follow(pins.length > 0);
+  });
+  // a page loaded in the frame asks for its comments' state
+  tell({ fragment: "comments?" });
+}

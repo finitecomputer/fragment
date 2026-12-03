@@ -473,6 +473,14 @@ enum Cmd {
         #[command(subcommand)]
         sub: ScheduleCmd,
     },
+    /// Comments on an app's pages: what its members pointed at and said,
+    /// for its people and for an agent asked to act on them. Each first
+    /// comment names its element (selector, tag, text, a start of its HTML,
+    /// its size) and the page it is on; act on it, then resolve it
+    Comment {
+        #[command(subcommand)]
+        sub: CommentCmd,
+    },
     /// An agent's home brought here from wherever it ran: what an import
     /// would bring (`survey`), and its files copied out (`extract`)
     Home {
@@ -909,6 +917,71 @@ fn standing_text(s: &Standing) -> String {
 }
 
 #[derive(Subcommand)]
+enum CommentCmd {
+    /// List its open threads, each with the element it points at and its
+    /// replies (`--all`: resolved ones too)
+    List {
+        app: String,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Reply to a thread (its first comment's id)
+    Reply { app: String, id: i64, text: String },
+    /// Resolve a thread (an editor): what it asked for is done
+    Resolve { app: String, id: i64 },
+    /// Reopen a resolved thread (an editor)
+    Reopen { app: String, id: i64 },
+    /// Delete a comment (its author, or an editor); a thread's first
+    /// comment takes its replies
+    Rm { app: String, id: i64 },
+}
+
+/// The name a comment list gives someone: an email, an agent's title, or
+/// the start of their npub.
+fn comment_author(list: &fragment_proto::CommentList, id: &str) -> String {
+    match list.authors.get(id) {
+        Some(a) => a.email.clone().or_else(|| a.title.clone()).unwrap_or_else(|| id.chars().take(16).collect()),
+        None => id.chars().take(16).collect(),
+    }
+}
+
+/// `fragment comment list`: each thread, its element and its replies.
+fn print_comments(list: &fragment_proto::CommentList, all: bool) {
+    let firsts: Vec<&fragment_proto::Comment> = list.comments.iter().filter(|c| c.reply_to.is_none()).collect();
+    let mut shown = 0;
+    for (i, c) in firsts.iter().enumerate() {
+        if c.resolved_at.is_some() && !all {
+            continue;
+        }
+        shown += 1;
+        let state = if c.resolved_at.is_some() { "resolved" } else { "open" };
+        println!("#{} (pin {}) {state} · by {} · {}", c.id, i + 1, comment_author(list, &c.author), chrono_like(c.created_at.max(0) as u64 / 1000));
+        if let Some(t) = &c.target {
+            println!("  page:     {}", t.path);
+            println!("  element:  <{}> {}×{} on a page {} wide", t.tag, t.width, t.height, t.viewport);
+            println!("  selector: {}", t.selector);
+            if !t.text.is_empty() {
+                println!("  text:     {:?}", t.text);
+            }
+            if !t.html.is_empty() {
+                println!("  html:     {}", t.html);
+            }
+        }
+        if let Some(live) = &c.live {
+            println!("  left on deploy {}", live.chars().take(12).collect::<String>());
+        }
+        println!("  {}", c.text.replace('\n', "\n  "));
+        for r in list.comments.iter().filter(|r| r.reply_to == Some(c.id)) {
+            println!("  ↳ #{} {}: {}", r.id, comment_author(list, &r.author), r.text.replace('\n', "\n    "));
+        }
+        println!();
+    }
+    if shown == 0 {
+        println!("{}", if all || firsts.is_empty() { "(no comments)" } else { "(no open comments; --all lists resolved ones)" });
+    }
+}
+
+#[derive(Subcommand)]
 enum ScheduleCmd {
     /// Add one: at each minute --cron names (UTC), the fragment appends
     /// --record to --channel, as itself; or, an agent's routine, it asks
@@ -995,6 +1068,14 @@ fn scheduled_record(channel: Option<String>, record: Option<String>, routine: Op
         (None, None, Some(text), None) => Ok(("tasks".to_string(), json!({ "kind": "routine", "text": text }))),
         _ => Err(usage("say what to append: --channel <channel> --record '<json>', or an agent's --routine '<what to do>' [--chat <chat>]")),
     }
+}
+
+/// `fragment comment resolve|reopen APP ID`.
+fn set_comment(c: &api::Client, j: bool, app: &str, id: i64, resolved: bool) -> Result<()> {
+    let v: fragment_proto::Comment = c.call_as(c.put_json(&format!("/api/f/{app}/comments/{id}"), &fragment_proto::SetComment { resolved })?)?;
+    json_exit(j, &v);
+    println!("{} comment #{} on {app}", if resolved { "resolved" } else { "reopened" }, v.id);
+    Ok(())
 }
 
 /// `fragment schedule pause|resume [FRAGMENT] ID`.
@@ -3255,6 +3336,26 @@ fn run(cli: Cli) -> Result<()> {
                 _ => {}
             }
         }
+        Cmd::Comment { sub } => match sub {
+            CommentCmd::List { app, all } => {
+                let v: fragment_proto::CommentList = c.call_as(c.get(&format!("/api/f/{app}/comments"))?)?;
+                json_exit(j, &v);
+                print_comments(&v, all);
+            }
+            CommentCmd::Reply { app, id, text } => {
+                let body = fragment_proto::AddComment { text, target: None, reply_to: Some(id) };
+                let v: fragment_proto::Comment = c.call_as(c.post_json(&format!("/api/f/{app}/comments"), &body)?)?;
+                json_exit(j, &v);
+                println!("replied to #{id} on {app}: #{}", v.id);
+            }
+            CommentCmd::Resolve { app, id } => set_comment(&c, j, &app, id, true)?,
+            CommentCmd::Reopen { app, id } => set_comment(&c, j, &app, id, false)?,
+            CommentCmd::Rm { app, id } => {
+                let v = c.call(c.delete(&format!("/api/f/{app}/comments/{id}"))?)?;
+                json_exit(j, &v);
+                println!("deleted comment #{id} from {app}");
+            }
+        },
         Cmd::Schedule { sub } => match sub {
             ScheduleCmd::Add { fragment, cron, channel, record, routine, chat } => {
                 let fragment = schedule_fragment(c.agent(), fragment, "add")?;
