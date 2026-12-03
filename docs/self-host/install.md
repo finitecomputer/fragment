@@ -250,8 +250,15 @@ Set these in `/etc/sandcastle/engine.json`:
   internet is off can't reach these names either.
 
   The engine won't start with a `front_door` that breaks these rules.
+- `trusted_images`: `"/etc/sandcastle/release-images.json"`, the file
+  where each Fragment release lists the agents' system image it names
+  (Step 6 writes it). The engine then prepares that image on the box
+  itself, in a few minutes, rather than in a virtual machine of its own,
+  which on a Mac runs nested and takes about half an hour. It reads the
+  file only while it is root's and writable by root alone, as Step 6
+  makes it, and trusts nothing else by it.
 
-The engine reads `engine.json` only when it starts. Write all three
+The engine reads `engine.json` only when it starts. Write all four
 settings before `docs/mac.md` starts the engine; if it is already
 running (its step 6 starts it), restart it now: `sudo systemctl restart
 sandcastle-engine`. No agent's computer is awake yet, so nothing stops.
@@ -299,8 +306,9 @@ cd ~/fragment-box && sha256sum -c fragment-box-<version>-linux-aarch64.tar.gz.sh
 Each line runs only if the one before it worked, so a release whose
 checksum fails is never unpacked. `--keep-old-files` makes `tar` stop
 rather than write over a release already there. `activate` checks every
-file of the release against the list it shipped with, then points
-`/opt/fragment-box/current` at it.
+file of the release against the list it shipped with, writes the
+release's image to `/etc/sandcastle/release-images.json` for the engine
+(Step 4), then points `/opt/fragment-box/current` at it.
 
 Then make the two folders Fragment keeps its own files in:
 
@@ -937,8 +945,10 @@ journalctl -fu fragment-box      # follow the first start
 ```
 
 The first start downloads the agents' system image the release names (a
-few GB), once, and the engine prepares it: on a Mac, about half an hour.
-Nothing is built from source on the box. Later starts, and the first
+few GB), once, and the engine prepares it on the box: a few minutes.
+Nothing is built from source on the box. `fragment-box check` warns if
+the engine would prepare it in its own virtual machine instead (Step 4's
+`trusted_images`), which on a Mac takes about half an hour. Later starts, and the first
 start of a release with the same image, take about a minute. Don't
 restart Fragment while it prepares: the log says `still starting after N
 min` each minute until then, and `ready` when Fragment answers.
