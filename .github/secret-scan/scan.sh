@@ -21,8 +21,10 @@
 # and a chunk it could not read, and goes on: Codex on #1675; each scan
 # logs to level 4, and an entry at the error level or naming an error
 # counts), read something, and matched only listed triples; the printable
-# text's scan must skip no file. Each unlisted triple is printed as the
-# list's line.
+# text's scan must skip no file (the scanner's file skips, logged as
+# "skipping file|archive file|directory|symlink"; a detector's own
+# "Skipping invalid ..." of a candidate is not one). Each unlisted triple
+# is printed as the list's line.
 set -uo pipefail
 # the scanner, by its full path: each scan runs it from its own directory
 th=$(realpath "$1") list=$2
@@ -59,13 +61,13 @@ scan() {
   unlisted=$(wc -l < "$out.unlisted")
   errors=$(jq -nR '[inputs | fromjson? | select(((.level // "") | startswith("error")) or has("error"))] | length' "$out.log")
   bytes=$(jq -nR '[inputs | fromjson? | select(.msg == "finished scanning") | .bytes] | last // empty' "$out.log")
-  skipped=$(jq -nR '[inputs | fromjson? | select((.msg // "") | ascii_downcase | startswith("skipping"))] | length' "$out.log")
+  skipped=$(jq -nR '[inputs | fromjson? | select((.msg // "") | ascii_downcase | test("^skipping (file|archive file|directory|symlink)"))] | length' "$out.log")
   cat "$out.tsv" >> "$work/all.tsv"
   echo "$image, $what: exit $code, ${bytes:-no} bytes read, ${errors:-unreadable} errors, ${skipped:-unreadable} files skipped (logged), $matches matches, $unlisted not on the list"
   # as the list's lines, never a value; each marked when its file is listed, for another value
   awk -F'\t' 'FILENAME == ARGV[1] { file[$1 FS $3] = 1; next } { print "  - " $1 " " $2 " " $3 (($1 FS $3) in file ? "   (a listed file, another value)" : "") }' "$work/allowed.tsv" "$out.unlisted"
   # each file it skipped (logged), by name and the type it took it for
-  [[ $what != printable ]] || jq -rnR '[inputs | fromjson? | select((.msg // "") | ascii_downcase | startswith("skipping"))] | .[:20][] | "  ~ \(.msg)\(if .ext then " (" + .ext + ")" else "" end): \(.path // .file // "?")"' "$out.log"
+  [[ $what != printable ]] || jq -rnR '[inputs | fromjson? | select((.msg // "") | ascii_downcase | test("^skipping (file|archive file|directory|symlink)"))] | .[:20][] | "  ~ \(.msg)\(if .ext then " (" + .ext + ")" else "" end): \(.path // .file // "?")"' "$out.log"
   # the scanner's own words for an error (its messages, fixed in its code), never its details
   jq -rnR '[inputs | fromjson? | select(((.level // "") | startswith("error")) or has("error")) | .msg] | group_by(.) | .[] | "  ! \(length) x \(.[0])"' "$out.log"
   summary+=$'\n'"| $image | $what | ${bytes:-none} | ${errors:-?} | $matches | $unlisted |"
