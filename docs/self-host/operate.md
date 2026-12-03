@@ -99,7 +99,7 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-box-
 The first agent turn after a restart takes about 2 minutes, while
 caches warm up. Later turns take a few seconds.
 
-**For a planned reboot,** such as after a macOS update: when macOS shuts
+**For a planned reboot,** and before a macOS update: when macOS shuts
 down, it ends the VM at once, without letting the box's Linux shut down.
 So stop Fragment and the VM first. Take a backup
 (`sudo systemctl start fragment-box-backup`), then, in the box:
@@ -593,8 +593,9 @@ Operators also have the operators' page, at
 Once a month, in a quiet hour, after a backup:
 
 - **macOS** on each Mac, by hand (General > Software Update). An update
-  restarts the Mac by itself, so on Studio A first stop Fragment, then
-  the VM, as for a planned reboot
+  restarts the Mac by itself, so on the Mac that serves Fragment (Studio
+  A, or Studio B after a move) first stop Fragment, then the VM, as for a
+  planned reboot
   ([After a Mac restarts](#after-a-mac-restarts)), without the last
   command, `fdesetup authrestart`.
 - **Tailscale** on each Mac, when Finite names a newer version: Step 1's
