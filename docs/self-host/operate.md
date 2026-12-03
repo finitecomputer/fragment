@@ -31,7 +31,7 @@ Commands marked "in the box" run in the Linux VM: open a shell there with
 | Your secrets for Fragment; macrofiche | `~/fragment-box/` (`secrets/`, `bin/`, `macrofiche/`) |
 | The certificate nginx serves | `/etc/nginx/fragment/` |
 | The certificate's settings and DNS token | `/etc/fragment-box/` (`cert.env`, `dns-token`; root only) |
-| lego's account and certificates | `/var/lib/fragment-box/lego/` (root only) |
+| lego's account and certificates | `/var/lib/fragment-box-cert/lego/` (root only) |
 | The renewal script | `/usr/local/sbin/fragment-box-cert` |
 | nginx's settings | `/etc/nginx/conf.d/fragment.conf` |
 | tsidp's state | `/var/lib/tsidp/` |
@@ -166,13 +166,13 @@ off-site copy in an S3-compatible bucket, and a nightly timer.
 - all of Fragment's data: `/var/lib/fragment-box/`. That is every
   person's chats, files, apps and Vault, and their agents' computers'
   saves; the host secret, which seals every person's Vault, OpenBao,
-  the operator key and the door's secrets; and lego's account and
-  certificates (`lego/`);
+  the operator key and the door's secrets;
 - every app's source and history: macrofiche's state,
   `~/fragment-box/macrofiche/state/`;
 - Fragment's settings: `/etc/fragment-box/box.jsonc`, and the
   certificate's settings and DNS token (`/etc/fragment-box/cert.env`,
-  `dns-token`);
+  `dns-token`), with lego's account and certificates
+  (`/var/lib/fragment-box-cert/lego/`);
 - `~/fragment-box/`: your secrets for Fragment, but not the release
   files you copied there (keep those as Finite gave them), nor `bin/` or
   macrofiche's git (macrofiche is built again at
