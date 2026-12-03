@@ -209,6 +209,23 @@ function start(platform) {
     }
   }
 
+  function show(id) {
+    const p = pins.find((p) => p.id === id);
+    let el = null;
+    try {
+      el = p ? document.querySelector(p.selector) : null;
+    } catch {
+      el = null;
+    }
+    if (!el) return;
+    el.scrollIntoView({ block: "center", behavior: "instant" });
+    drawPins();
+    const r = el.getBoundingClientRect();
+    const x = r.left + (Number.isInteger(p.atX) ? (r.width * p.atX) / 1000 : 0);
+    const y = r.top + (Number.isInteger(p.atY) ? (r.height * p.atY) / 1000 : 0);
+    tell({ fragment: "comment-open", id, x: Math.round(x + 12), y: Math.round(y) });
+  }
+
   let following = 0;
   function follow(on) {
     clearInterval(following);
@@ -225,6 +242,9 @@ function start(platform) {
     pick(d.on === true);
     drawPins();
     follow(pins.length > 0);
+    // a thread asked for from the window's list: its element brought into
+    // view, then its pin's place said as a press of it would
+    if (Number.isInteger(d.focus)) show(d.focus);
   });
   // a page loaded in the frame asks for its comments' state
   tell({ fragment: "comments?" });

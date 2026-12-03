@@ -216,7 +216,12 @@ export function createViewer({ stack, onChange = () => {}, still = () => false }
     const grow = document.createElement("span");
     grow.className = "grow";
     head.append(grow);
-    for (const a of spec.actions || []) head.append(button(a.icon, a.title, a.onClick));
+    for (const a of spec.actions || []) {
+      const b = button(a.icon, a.title, a.onClick);
+      // an action that dresses its own button (comments.js: its hover menu)
+      a.setup?.(b);
+      head.append(b);
+    }
     const max = button("max", "Maximize", () => maximize(spec.key));
     max.classList.add("pane-max");
     head.append(max, button("x", "Close", () => close(spec.key)));

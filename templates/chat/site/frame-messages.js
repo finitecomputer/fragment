@@ -196,8 +196,8 @@ export const MESSAGES = Object.freeze({
   comments: {
     kind: "comments",
     from: "the shell → the comment picker in an app's page",
-    fields: "{on, pins: [{id, n, path, selector, atX?, atY?, resolved?}]}",
-    says: "Whether it picks (`on`: the pointer lights elements, and a click sends `comment-pick` instead of acting on the page), and the pins to draw, each at the spot it was clicked (`atX`, `atY`, thousandths of its element) on the element its selector finds on its page (none while its window's comment mode is off).",
+    fields: "{on, pins: [{id, n, path, selector, atX?, atY?, resolved?}], focus?}",
+    says: "Whether it picks (`on`: the pointer lights elements, and a click sends `comment-pick` instead of acting on the page), and the pins to draw, each at the spot it was clicked (`atX`, `atY`, thousandths of its element) on the element its selector finds on its page (none while its window's comment mode is off); `focus`, a thread picked from the window's list: its element brought into view, and its pin's place sent as `comment-open`.",
   },
   commentPick: {
     kind: "comment-pick",
@@ -209,7 +209,7 @@ export const MESSAGES = Object.freeze({
     kind: "comment-open",
     from: "the comment picker → the shell",
     fields: "{id, x, y}",
-    says: "Its pin was pressed, at `x`, `y` in the page's view: the shell shows that thread beside it.",
+    says: "Its pin was pressed (or its thread brought into view for `focus`), at `x`, `y` in the page's view: the shell shows that thread beside it.",
   },
   commentCancel: {
     kind: "comment-cancel",

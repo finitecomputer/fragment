@@ -64,7 +64,9 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
           .filter(({ c }) => c.target && (!c.resolvedAt || w.showResolved))
           .map(({ c, n }) => ({ id: c.id, n, path: c.target.path, selector: c.target.selector, atX: c.target.atX, atY: c.target.atY, resolved: !!c.resolvedAt }))
       : [];
-    w.frame.contentWindow.postMessage({ fragment: KIND.comments, on: w.on && !w.box, pins }, origin);
+    const focus = w.focus;
+    w.focus = null;
+    w.frame.contentWindow.postMessage({ fragment: KIND.comments, on: w.on && !w.box, pins, ...(Number.isInteger(focus) ? { focus } : {}) }, origin);
   }
 
   async function load(w) {
@@ -76,6 +78,7 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
       notice("Comments could not be read", e.message);
     }
     chip(w);
+    menu?.w === w && drawMenu();
     send(w);
   }
 
@@ -247,6 +250,7 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
 
   function turn(w, on) {
     w.on = on;
+    if (menu?.w === w) drawMenu();
     w.button?.setAttribute("aria-pressed", String(on));
     w.button?.classList.toggle("commenting", on);
     w.frame.parentElement?.classList.toggle("commenting", on);
@@ -260,16 +264,120 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
     if (on) load(w);
   }
 
+  // the window of `frame`, its comments' state kept while it is the same frame
+  function windowOf(name, frame, button) {
+    let w = windows.get(name);
+    if (!w || w.frame !== frame) {
+      w = { name, frame, comments: [], authors: {}, missing: new Set(), showResolved: false, on: false, box: null, chip: null, pick: null, focus: null };
+      windows.set(name, w);
+    }
+    if (button) w.button = button;
+    return w;
+  }
+
   // The toolbar's Comments: comment mode on in `frame`'s window; again, off.
   function toggle(name, frame, button) {
     if (!frame) return;
-    let w = windows.get(name);
-    if (!w || w.frame !== frame) {
-      w = { name, frame, comments: [], authors: {}, missing: new Set(), showResolved: false, on: false, box: null, chip: null, pick: null };
-      windows.set(name, w);
-    }
-    w.button = button;
+    const w = windowOf(name, frame, button);
     turn(w, !w.on);
+  }
+
+  // Its hover menu: whether comment mode is on (a switch), and the page's
+  // comments, each opened where it is by a press. Shown while the pointer
+  // is on the button or the menu, or the button has the keyboard's focus.
+  let menu = null;
+  let leaving = 0;
+
+  function drawMenu() {
+    if (!menu) return;
+    const { w, box } = menu;
+    const head = el("div", "comment-menu-head");
+    const label = el("span", "comment-menu-title", "Comments");
+    const sw = el("button", "comment-switch");
+    sw.type = "button";
+    sw.setAttribute("role", "switch");
+    sw.setAttribute("aria-checked", String(w.on));
+    sw.setAttribute("aria-label", "Comment mode");
+    sw.append(el("span", "comment-switch-said", w.on ? "On" : "Off"), el("span", "comment-switch-track"));
+    sw.onclick = () => turn(w, !w.on);
+    head.append(label, sw);
+    const said = el("p", "comment-menu-said", w.on ? "Comment mode is on: click anything on the page to comment." : "Turn comment mode on to comment on the page.");
+    const list = el("div", "comment-menu-list");
+    const shown = numbered(w).filter(({ c }) => !c.resolvedAt || w.showResolved);
+    for (const { c, n } of shown) {
+      const row = el("button", "comment-menu-row");
+      row.type = "button";
+      const top = el("span", "comment-menu-row-top");
+      const pin = el("span", "comment-n", String(n));
+      if (c.resolvedAt) pin.classList.add("resolved");
+      top.append(pin, el("strong", null, nameOf(w, c.author)), el("span", "comment-when", c.resolvedAt ? "resolved" : ago(c.createdAt)));
+      row.append(top);
+      if (c.target) row.append(el("span", "comment-on", elementWords(c.target)));
+      row.append(el("span", "comment-menu-text", c.text));
+      if (w.missing.has(c.id)) row.append(el("span", "comment-on", "Not on this page now"));
+      row.onclick = () => {
+        hideMenu(true);
+        if (!c.resolvedAt || w.showResolved) {
+          w.focus = c.id;
+          if (!w.on) turn(w, true);
+          else send(w);
+        }
+      };
+      list.append(row);
+    }
+    if (!shown.length) list.append(el("p", "comment-menu-empty", firsts(w).length ? "No open comments." : "No comments yet."));
+    const done = firsts(w).filter((c) => c.resolvedAt).length;
+    const parts = [head, said, list];
+    if (done) {
+      const more = el("button", "text comment-menu-more", w.showResolved ? `Hide ${done} resolved` : `Show ${done} resolved`);
+      more.type = "button";
+      more.onclick = () => { w.showResolved = !w.showResolved; chip(w); send(w); drawMenu(); };
+      parts.push(more);
+    }
+    box.replaceChildren(...parts);
+    // under the button, kept on the screen
+    const r = menu.button.getBoundingClientRect();
+    const width = Math.min(300, innerWidth - 16);
+    box.style.width = `${width}px`;
+    box.style.left = `${Math.max(8, Math.min(innerWidth - width - 8, r.right - width))}px`;
+    box.style.top = `${r.bottom + 6}px`;
+    box.style.maxHeight = `${Math.max(160, innerHeight - r.bottom - 20)}px`;
+  }
+
+  function showMenu(button, name, frame) {
+    clearTimeout(leaving);
+    if (!frame) return;
+    if (menu?.button === button) return;
+    hideMenu(true);
+    const w = windowOf(name, frame, button);
+    const box = el("div", "comment-menu");
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-label", "Comments");
+    box.onpointerenter = () => clearTimeout(leaving);
+    box.onpointerleave = () => hideMenu(false);
+    document.body.append(box);
+    menu = { w, box, button };
+    drawMenu();
+    load(w);
+  }
+
+  function hideMenu(now) {
+    clearTimeout(leaving);
+    const go = () => { menu?.box.remove(); menu = null; };
+    if (now) go();
+    else leaving = setTimeout(go, 250);
+  }
+
+  // the toolbar's button: its menu on hover or focus, not its tooltip
+  function menuOn(button, name, frameOf) {
+    button.setAttribute("data-hover-menu", "");
+    button.removeAttribute("title");
+    button.setAttribute("aria-haspopup", "dialog");
+    // on, and moving over it again once the menu closed (a pick from it)
+    for (const type of ["pointerenter", "pointermove"]) button.addEventListener(type, (e) => { if (e.pointerType !== "touch" && menu?.button !== button) showMenu(button, name, frameOf()); });
+    button.addEventListener("pointerleave", () => hideMenu(false));
+    button.addEventListener("focus", () => showMenu(button, name, frameOf()));
+    button.addEventListener("blur", (e) => { if (!menu?.box.contains(e.relatedTarget)) hideMenu(false); });
   }
 
   // the window whose frame sent `source`, at its fragment's own origin
@@ -300,14 +408,15 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
     }
   });
 
-  // Escape in the shell closes a box, else leaves comment mode
+  // Escape in the shell closes the menu or a box, else leaves comment mode
   addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
+    if (menu) return hideMenu(true);
     for (const w of windows.values()) {
       if (w.box) return closeBox(w);
       if (w.on) return turn(w, false);
     }
   });
 
-  return { toggle, isOn: (name) => !!windows.get(name)?.on };
+  return { toggle, menuOn, isOn: (name) => !!windows.get(name)?.on };
 }

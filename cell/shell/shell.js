@@ -1507,7 +1507,7 @@ function windowActions(name, frame, path, files) {
   return [
     ...(f && own(f) ? [{ icon: "share", title: "Share…", onClick: () => share(name) }] : []),
     // comments on its pages: an app's (or a brain's) window, to its members
-    ...(files && f && ["app", "brain"].includes(f.kind ?? "app") ? [{ icon: "comment", title: "Comments", onClick: (e) => commentsOf().toggle(name, shown(), e.currentTarget) }] : []),
+    ...(files && f && ["app", "brain"].includes(f.kind ?? "app") ? [{ icon: "comment", title: "Comments", onClick: (e) => commentsOf().toggle(name, shown(), e.currentTarget), setup: (b) => commentsOf().menuOn(b, name, shown) }] : []),
     ...(files ? [{ icon: "folder", title: "Files", onClick: files }] : []),
     { icon: "reload", title: "Reload", onClick: () => shown() && go(shown(), framed(name, path)) },
     { icon: "external", title: "Open in a new tab", onClick: () => window.open(`/auth/fragment?name=${encodeURIComponent(name)}&return=${encodeURIComponent(path)}`, "_blank", "noopener") },
