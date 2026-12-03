@@ -68,7 +68,7 @@ const DEFAULT_PLAN: &str = "seat";
 ///   `node/.celld/dev`, the release's cell linked in as `node/cell`;
 /// - `logs/`: each start's node log;
 /// - `asleep-at-stop.json`: whose computers the last stop put to sleep, until
-///   the next start wakes them (`stop`, `wake_slept`).
+///   a start wakes them (`stop`, `wake_slept`), and its lock.
 ///
 /// Back all of it up, with the box stopped. Only `logs/` can be lost.
 pub struct State {
@@ -577,13 +577,12 @@ pub fn stop(config: &Config) -> Result<Stopped> {
     };
     let computers = answer["computers"].as_array().cloned().unwrap_or_default();
     // with those a stop before put to sleep, if no start woke them since
-    let mut people = asleep_at_stop(&state)?;
-    people.extend(computers.iter().filter_map(|c| c["person"].as_str()).map(str::to_string));
-    people.sort();
-    people.dedup();
-    if !people.is_empty() {
-        write_private(&state.asleep_at_stop(), &serde_json::to_vec(&json!({ "people": people }))?)?;
-    }
+    change_asleep(&state, |mut people| {
+        people.extend(computers.iter().filter_map(|c| c["person"].as_str()).map(str::to_string));
+        people.sort();
+        people.dedup();
+        people
+    })?;
     let mut lines = vec![format!("{} running computer{} put to sleep in {} ms", computers.len(), if computers.len() == 1 { "" } else { "s" }, answer["ms"])];
     let mut all_saved = true;
     for c in &computers {
@@ -617,6 +616,23 @@ fn asleep_at_stop(state: &State) -> Result<Vec<String>> {
     Ok(asleep.people)
 }
 
+/// The list of `asleep_at_stop` changed by `change`, one change at a time
+/// (a stop's, and a start's wake, which may overlap: a lock beside it),
+/// written whole, or removed once empty.
+fn change_asleep(state: &State, change: impl FnOnce(Vec<String>) -> Vec<String>) -> Result<()> {
+    let lock = state.root.join("asleep-at-stop.lock");
+    let held = fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(&lock).with_context(|| format!("open {}", lock.display()))?;
+    // waits on the other's read and write alone (no call is made holding it)
+    held.lock().with_context(|| format!("lock {}", lock.display()))?;
+    let people = change(asleep_at_stop(state)?);
+    let path = state.asleep_at_stop();
+    match people.is_empty() {
+        true if path.exists() => fs::remove_file(&path).with_context(|| format!("remove {}", path.display())),
+        true => Ok(()),
+        false => write_private(&path, &serde_json::to_vec(&json!({ "people": people }))?),
+    }
+}
+
 /// `bytes` written to `path` whole (a file beside it, then renamed), 0600.
 fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write as _;
@@ -630,9 +646,10 @@ fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 /// Once the box is up again (`run`), the computers its stop put to sleep
 /// woken, as their owners wake them (`POST /api/admin/computers/wake`),
 /// from the saves that stop made: what ran before the stop runs again, an
-/// agent's interrupted turn among it. Once the cell answered, its list
-/// keeps only those whose wake failed or ran out of time, for the next
-/// start; kept whole when it did not answer. A line each.
+/// agent's interrupted turn among it. Once the cell answered, those it
+/// woke leave the list; the rest stay on it for the next start, with any a
+/// stop added meanwhile; it stays whole when the cell did not answer. A
+/// line each.
 pub fn wake_slept(state: &State, platform_url: &str) -> Result<Vec<String>> {
     let people = asleep_at_stop(state)?;
     if people.is_empty() {
@@ -641,13 +658,8 @@ pub fn wake_slept(state: &State, platform_url: &str) -> Result<Vec<String>> {
     let url = format!("{}/api/admin/computers/wake", platform_url.trim_end_matches('/'));
     let answer = operator_post(state, &url, &serde_json::to_vec(&json!({ "people": people }))?, WAKE_WAIT)?;
     let computers = answer["computers"].as_array().cloned().unwrap_or_default();
-    let left: Vec<&str> = computers.iter().filter(|c| matches!(c["outcome"].as_str(), Some("failed" | "timed_out"))).filter_map(|c| c["person"].as_str()).collect();
-    let path = state.asleep_at_stop();
-    if left.is_empty() {
-        fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
-    } else {
-        write_private(&path, &serde_json::to_vec(&json!({ "people": left }))?)?;
-    }
+    let woke: std::collections::BTreeSet<&str> = computers.iter().filter(|c| c["outcome"] == "awake").filter_map(|c| c["person"].as_str()).collect();
+    change_asleep(state, |people| people.into_iter().filter(|p| !woke.contains(p.as_str())).collect())?;
     Ok(computers
         .iter()
         .map(|c| {
@@ -775,6 +787,46 @@ pub fn check(config: &Config, release: &Release) -> Result<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+    /// Goal: whose computers a stop put to sleep is kept, 0600, for a start
+    /// to wake; a stop adds to it, a start's wake takes away only those it
+    /// woke, and the list goes once empty. Changes made at once (a stop
+    /// during a start's wake) each keep the other's.
+    #[test]
+    fn the_asleep_list_keeps_each_change() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = std::env::temp_dir().join(format!("box-asleep-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let state = State { root: root.clone() };
+        change_asleep(&state, |mut p| {
+            p.extend(["b".to_string(), "a".to_string()]);
+            p
+        })
+        .unwrap();
+        assert_eq!(asleep_at_stop(&state).unwrap(), ["b", "a"]);
+        assert_eq!(fs::metadata(state.asleep_at_stop()).unwrap().permissions().mode() & 0o777, 0o600);
+        let adders: Vec<_> = (0..8)
+            .map(|i| {
+                let root = root.clone();
+                std::thread::spawn(move || {
+                    change_asleep(&State { root }, |mut p| {
+                        p.push(format!("p{i}"));
+                        p
+                    })
+                    .unwrap()
+                })
+            })
+            .collect();
+        change_asleep(&state, |p| p.into_iter().filter(|p| p != "a").collect()).unwrap();
+        adders.into_iter().for_each(|t| t.join().unwrap());
+        let mut left = asleep_at_stop(&state).unwrap();
+        left.sort();
+        assert_eq!(left, ["b", "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7"]);
+        change_asleep(&state, |_| vec![]).unwrap();
+        assert!(!state.asleep_at_stop().exists() && asleep_at_stop(&state).unwrap().is_empty());
+        change_asleep(&state, |p| p).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     use super::*;
     use crate::release::{Manifest, MANIFEST};
 

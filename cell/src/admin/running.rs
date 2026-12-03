@@ -80,7 +80,11 @@ pub(crate) async fn sleep_running(env: &Env, by: &str) -> CellResult<Value> {
         let again = pass > 0;
         let ended: Vec<Option<Value>> = futures_util::stream::iter(people.iter()).map(|p| sleep_one(env, p, deadline, again)).buffer_unordered(AT_ONCE).collect().await;
         for out in ended.into_iter().flatten() {
-            outcomes.insert(out["computer"].as_str().unwrap_or_default().to_string(), out);
+            let computer = out["computer"].as_str().unwrap_or_default().to_string();
+            // a later pass never hides what an earlier one found lost
+            if outcomes.get(&computer).is_none_or(|was| was["outcome"] == "saved") {
+                outcomes.insert(computer, out);
+            }
         }
     }
     let computers: Vec<Value> = outcomes.into_values().collect();
@@ -98,10 +102,11 @@ pub(crate) async fn sleep_running(env: &Env, by: &str) -> CellResult<Value> {
 /// number beside it, when it has one.
 async fn sleep_one(env: &Env, person: &str, deadline: i64, again: bool) -> Option<Value> {
     let id = fragment_core::computer::default_computer_of(person);
-    let before = match view(env, person, &id).await {
-        Ok(v) => v,
-        Err(e) if e.code == ErrorCode::NotFound => return None,
-        Err(e) => return Some(json!({ "person": person, "computer": id, "outcome": "failed", "why": e.message })),
+    let before = match within(view(env, person, &id), deadline).await {
+        Some(Ok(v)) => v,
+        Some(Err(e)) if e.code == ErrorCode::NotFound => return None,
+        Some(Err(e)) => return Some(json!({ "person": person, "computer": id, "outcome": "failed", "why": e.message })),
+        None => return Some(json!({ "person": person, "computer": id, "outcome": "timed_out" })),
     };
     if !matches!(before.phase, ComputerPhase::Starting | ComputerPhase::Awake | ComputerPhase::Sleeping) {
         return None;
