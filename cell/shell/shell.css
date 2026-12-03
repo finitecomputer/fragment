@@ -311,6 +311,8 @@ body.reordering iframe { pointer-events: none; }
 .pane-action.commenting:hover { background: #fbbf24; color: #1a1a1a; }
 .comment-box { position: absolute; z-index: 4; box-sizing: border-box; display: flex; flex-direction: column; gap: 8px; max-height: calc(100% - 16px); overflow-y: auto; padding: 14px 14px 12px; border: 1px solid var(--border); border-radius: 22px; background: var(--bg-window); color: var(--text-primary); box-shadow: 0 12px 32px rgba(0, 0, 0, .22); font-size: 13px; scrollbar-width: thin; }
 .comment-on { margin: 0; color: var(--text-secondary); font-size: 12px; }
+.comment-peek { gap: 4px; padding: 10px 12px; border-radius: 16px; pointer-events: none; }
+.comment-peek .comment-text { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 3; }
 .comment-line + .comment-line { padding-left: 10px; border-left: 2px solid var(--border); }
 .comment-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .comment-head strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }

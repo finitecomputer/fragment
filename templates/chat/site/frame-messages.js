@@ -211,6 +211,12 @@ export const MESSAGES = Object.freeze({
     fields: "{id, x, y}",
     says: "Its pin was pressed (or its thread brought into view for `focus`), at `x`, `y` in the page's view: the shell shows that thread beside it.",
   },
+  commentPeek: {
+    kind: "comment-peek",
+    from: "the comment picker → the shell",
+    fields: "{id?, x, y}",
+    says: "The pointer came onto a thread's pin (`id`, its place `x`, `y` in the page's view): the shell shows a glance at that thread beside it; with no `id`, it left the pins and the glance goes.",
+  },
   commentCancel: {
     kind: "comment-cancel",
     from: "the comment picker → the shell",

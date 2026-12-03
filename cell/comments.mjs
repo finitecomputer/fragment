@@ -21,6 +21,8 @@ const SELECTOR_MAX = 300;
 const TEXT_MAX = 200;
 const HTML_MAX = 600;
 const PATH_MAX = 300;
+// an element's kind, by its tag, as the shell names it (`elementWords`)
+const NAMED = { a: "Link", button: "Button", img: "Image", input: "Field", textarea: "Field", select: "Menu", h1: "Heading", h2: "Heading", h3: "Heading", h4: "Heading", p: "Text", li: "List item", ul: "List", ol: "List", table: "Table", nav: "Navigation", header: "Header", footer: "Footer", form: "Form", label: "Label", svg: "Graphic", canvas: "Canvas", video: "Video" };
 // how often the pins follow a page that moves under them
 const PIN_EVERY_MS = 400;
 
@@ -36,7 +38,11 @@ function start(platform) {
   let host = null;
   let root = null;
   let lit = null;
+  let named = null;
+  let litFor = null;
   let missing = "";
+  // the pin under the pointer, said to the shell for its peek
+  let peeked = null;
   const tell = (message) => window.parent.postMessage(message, platform);
 
   function marks() {
@@ -52,6 +58,10 @@ function start(platform) {
         background: rgba(245, 158, 11, .06); box-shadow: inset 0 0 0 1px rgba(245, 158, 11, .55), inset 0 0 14px 2px rgba(245, 158, 11, .4);
         animation: pulse 1.8s ease-in-out infinite; }
       .area { border: 2px dashed rgba(245, 158, 11, .95); border-radius: 4px; }
+      /* what the lit element is, by the pointer, over the pins */
+      .name { position: fixed; z-index: 1; max-width: 260px; overflow: hidden; padding: 2px 8px; border-radius: 999px; pointer-events: none;
+        background: #1a1a1a; color: #fff; box-shadow: 0 2px 6px rgba(0,0,0,.25); font: 500 11px/16px ui-sans-serif, system-ui, sans-serif;
+        text-overflow: ellipsis; white-space: nowrap; }
       @keyframes pulse {
         0%, 100% { box-shadow: inset 0 0 0 1px rgba(245, 158, 11, .5), inset 0 0 10px 1px rgba(245, 158, 11, .3); }
         50% { box-shadow: inset 0 0 0 1px rgba(245, 158, 11, .8), inset 0 0 24px 6px rgba(251, 191, 36, .55); }
@@ -134,6 +144,15 @@ function start(platform) {
     return named.replace(/\s+/g, " ").trim();
   }
 
+  // an element as a person reads it, as the shell's box names it
+  // (cell/shell/comments.js `elementWords`): its kind, its first words
+  function nameOf(el) {
+    if (el === document.body) return "The page";
+    const kind = NAMED[el.localName] ?? "Element";
+    const words = wordsOf(el);
+    return words ? `${kind} “${words.slice(0, 40)}${words.length > 40 ? "…" : ""}”` : kind;
+  }
+
   // where in `r` the point `x`, `y` is, in thousandths of its size
   const within = (v, start, size) => (size > 0 ? Math.min(1000, Math.max(0, Math.round(((v - start) / size) * 1000))) : 0);
 
@@ -161,12 +180,28 @@ function start(platform) {
     };
   }
 
-  function light(el) {
+  function light(el, x, y) {
     const box = lit ?? Object.assign(document.createElement("div"), { className: "lit" });
     lit = box;
     if (!box.isConnected) marks().append(box);
     const r = el.getBoundingClientRect();
     Object.assign(box.style, { left: `${r.left}px`, top: `${r.top}px`, width: `${r.width}px`, height: `${r.height}px` });
+    // its name just below and right of the pointer's point, kept on screen
+    // (flipped above or left at the edges)
+    named ??= Object.assign(document.createElement("div"), { className: "name" });
+    if (!named.isConnected) marks().append(named);
+    if (litFor !== el) named.textContent = nameOf(el);
+    litFor = el;
+    const at = named.getBoundingClientRect();
+    const left = x + 12 + at.width <= window.innerWidth - 4 ? x + 12 : Math.max(4, x - 12 - at.width);
+    const top = y + 14 + at.height <= window.innerHeight - 4 ? y + 14 : Math.max(4, y - 14 - at.height);
+    Object.assign(named.style, { left: `${left}px`, top: `${top}px` });
+  }
+
+  function unlight() {
+    lit?.remove();
+    named?.remove();
+    litFor = null;
   }
 
   // An area drawn by a drag: from its press to the pointer, the press's
@@ -213,15 +248,16 @@ function start(platform) {
   function onMove(e) {
     // a press held and moved draws an area
     if (press && (drawn?.isConnected || Math.hypot(e.clientX - press.x, e.clientY - press.y) >= DRAG_MIN)) {
-      lit?.remove();
+      unlight();
       drawArea(rectOf(press, { x: e.clientX, y: e.clientY }));
       return;
     }
     // a box open: no light, a press only closes it
-    if (quiet) return lit?.remove();
+    if (quiet) return unlight();
     const el = under(e);
-    if (el) light(el);
-    else lit?.remove();
+    // over a pin, the pin's peek rather than the page's light
+    if (el && !pinAt(e)) light(el, e.clientX, e.clientY);
+    else unlight();
   }
 
   // a press while picking picks: the page's own handlers never see it; a
@@ -290,7 +326,7 @@ function start(platform) {
       press = null;
       drawn?.remove();
     }
-    if (!on) lit?.remove();
+    if (!on) unlight();
   }
 
   // The pins of this page's comments, each on its element as it is now;
@@ -326,7 +362,6 @@ function start(platform) {
       head.append(num);
       pin.append(head);
       if (p.resolved) pin.classList.add("resolved");
-      pin.title = `Comment ${p.n}`;
       pin.setAttribute("aria-label", `Comment ${p.n}`);
       // its point where it was clicked (an older comment's, its element's
       // top left), kept on the screen
@@ -356,6 +391,21 @@ function start(platform) {
       tell({ fragment: "comment-missing", ids: gone });
     }
   }
+
+  // A pin hovered: the shell shows a peek of its thread beside it (its
+  // words stay the shell's); off it, the peek goes. Read from where the
+  // pointer is, as pins are drawn anew while the page moves.
+  const pinAt = (e) => root?.elementFromPoint(e.clientX, e.clientY)?.closest(".pin") ?? null;
+  function peek(e) {
+    const pin = pins.length ? pinAt(e) : null;
+    const id = pin ? Number(pin.dataset.id) : null;
+    if (id === peeked) return;
+    peeked = id;
+    if (!pin) return tell({ fragment: "comment-peek" });
+    const at = pin.getBoundingClientRect();
+    tell({ fragment: "comment-peek", id, x: Math.round(at.right), y: Math.round(at.top + at.height / 2) });
+  }
+  addEventListener("pointermove", (e) => (pins.length || peeked !== null) && peek(e), { passive: true, capture: true });
 
   function show(id) {
     const p = pins.find((p) => p.id === id);
@@ -415,7 +465,10 @@ function start(platform) {
     // a pin deleted: smoke where it stood, before the pins are drawn anew
     if (Number.isInteger(d.puff)) puff(d.puff);
     quiet = d.quiet === true;
-    if (quiet) lit?.remove();
+    if (quiet) unlight();
+    // the shell's state anew (a box opened or closed): a pin still under
+    // the pointer is said again when it next moves
+    peeked = null;
     pick(d.on === true);
     drawPins();
     follow(pins.length > 0);

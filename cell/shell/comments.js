@@ -2,8 +2,8 @@
 // itself: the toolbar's Comments turns comment mode on (the button lit, the
 // window ringed) and wakes the picker in its page (cell/comments.mjs). In
 // it, a click anywhere on the page opens a small box there for the words;
-// each thread is a numbered pin on its element, and a pin pressed opens
-// that thread beside it, with its replies, Reply, Resolve (its editors and
+// each thread is a numbered pin on its element, a pin hovered shows a
+// glance at its thread, and a pin pressed opens that thread beside it, with its replies, Reply, Resolve (its editors and
 // owner) and Delete (an author's own, an editor's any). A chip at the
 // window's foot counts the open threads, shows the resolved ones' pins,
 // and the ones whose element the page no longer has. Comments off, the
@@ -40,9 +40,11 @@ export function elementWords(target) {
   return words ? `${kind} “${words}${target.text.length > 40 ? "…" : ""}”` : kind;
 }
 
-// how far a box keeps from the window's edges, and how wide it is
+// how far a box keeps from the window's edges, and how wide it is (a
+// pin's peek, narrower)
 const EDGE = 8;
 const BOX_WIDTH = 300;
+const PEEK_WIDTH = 240;
 
 // whether Send to (agent) is ticked, kept on this device (a storage that
 // refuses keeps it ticked)
@@ -126,12 +128,12 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
   }
 
   // A box over the window at `x`, `y` in its page's view, kept inside it.
-  function place(w, box, x, y) {
+  function place(w, box, x, y, wide = BOX_WIDTH) {
     const host = w.frame.parentElement;
     const frame = w.frame.getBoundingClientRect();
     const room = host.getBoundingClientRect();
     host.append(box);
-    const width = Math.min(BOX_WIDTH, room.width - EDGE * 2);
+    const width = Math.min(wide, room.width - EDGE * 2);
     box.style.width = `${width}px`;
     const left = Math.min(Math.max(frame.left - room.left + x + 12, EDGE), room.width - width - EDGE);
     let top = frame.top - room.top + y + 12;
@@ -139,6 +141,22 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
     if (top + height > room.height - EDGE) top = Math.max(EDGE, frame.top - room.top + y - height - 12);
     box.style.left = `${left}px`;
     box.style.top = `${top}px`;
+  }
+
+  // A pin hovered: a glance at its thread beside it (who, when, the start
+  // of its words, how many replies), never pressed; a box open, none.
+  function peek(w, id, x, y) {
+    w.peek?.remove();
+    w.peek = null;
+    const found = Number.isInteger(id) && !w.box && numbered(w).find(({ c }) => c.id === id);
+    if (!found) return;
+    const card = el("div", "comment-box comment-peek");
+    card.setAttribute("aria-hidden", "true");
+    card.append(line(w, found.c, found.n));
+    const replies = w.comments.filter((r) => r.replyTo === id).length;
+    if (replies) card.append(el("p", "comment-on", replies === 1 ? "1 reply" : `${replies} replies`));
+    w.peek = card;
+    place(w, card, x, y, PEEK_WIDTH);
   }
 
   function closeBox(w) {
@@ -176,6 +194,7 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
 
   function boxFor(w, x, y, ...children) {
     closeBox(w);
+    peek(w, null);
     const box = el("div", "comment-box");
     box.setAttribute("role", "dialog");
     box.addEventListener("keydown", (e) => {
@@ -340,6 +359,7 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
       w.pick = null;
       w.box?.remove();
       w.box = null;
+      peek(w, null);
     }
     chip(w);
     send(w);
@@ -350,7 +370,7 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
   function windowOf(name, frame, button) {
     let w = windows.get(name);
     if (!w || w.frame !== frame) {
-      w = { name, frame, comments: [], authors: {}, missing: new Set(), showResolved: false, on: false, box: null, chip: null, pick: null, focus: null };
+      w = { name, frame, comments: [], authors: {}, missing: new Set(), showResolved: false, on: false, box: null, peek: null, chip: null, pick: null, focus: null };
       windows.set(name, w);
     }
     if (button) w.button = button;
@@ -500,7 +520,7 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
 
   addEventListener("message", async (event) => {
     const d = event.data;
-    if (![KIND.commentsAsk, KIND.commentPick, KIND.commentOpen, KIND.commentCancel, KIND.commentMissing, KIND.commentToggle, KIND.commentDismiss].includes(d?.fragment)) return;
+    if (![KIND.commentsAsk, KIND.commentPick, KIND.commentOpen, KIND.commentPeek, KIND.commentCancel, KIND.commentMissing, KIND.commentToggle, KIND.commentDismiss].includes(d?.fragment)) return;
     const w = await sender(event, d.fragment === KIND.commentToggle);
     if (!w) return;
     if (d.fragment === KIND.commentToggle) {
@@ -512,6 +532,7 @@ export function createComments({ api, el, icon, byName, originOf, personId, noti
     if (d.fragment === KIND.commentDismiss) return closeBox(w);
     if (d.fragment === KIND.commentPick && d.target && typeof d.target === "object") compose(w, d.target, ...at(d));
     else if (d.fragment === KIND.commentOpen && Number.isInteger(d.id)) thread(w, d.id, ...at(d));
+    else if (d.fragment === KIND.commentPeek) peek(w, d.id, ...at(d));
     else if (d.fragment === KIND.commentCancel) turn(w, false);
     else if (d.fragment === KIND.commentMissing && Array.isArray(d.ids)) {
       w.missing = new Set(d.ids.filter(Number.isInteger));
