@@ -325,8 +325,17 @@ sudo systemctl stop fragment-box
 sudo systemctl restart sandcastle-engine
 ```
 
-Wait until `journalctl -u sandcastle-engine -n 5` shows `serving on
-/var/lib/sandcastle/engine.sock`, then start Fragment again:
+Then check the engine you just started, and only this one, says it is
+serving:
+
+```sh
+journalctl -u sandcastle-engine _SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value sandcastle-engine) | grep 'serving on'
+```
+
+It prints `serving on /var/lib/sandcastle/engine.sock …`. If it prints
+nothing, run it again a few seconds later; if it still doesn't, read
+`journalctl -u sandcastle-engine -n 20`. Once it does, start Fragment
+again:
 
 ```sh
 sudo systemctl start fragment-box
