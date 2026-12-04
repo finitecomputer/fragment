@@ -547,16 +547,15 @@ const SLOW: &str = "each first start of a new agents' image builds it in a neste
 /// engine upgrade done by it does, has neither, so `check` refuses it
 /// rather than warning.
 pub fn engine_settings(config: &Config, release: &Release, engine_config: &Path) -> Result<Option<PathBuf>> {
-    let engine = fs::read(engine_config)
-        .map_err(|e| e.to_string())
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).map_err(|e| e.to_string()))
-        .map_err(|e| {
-            anyhow::anyhow!(
-                "{} could not be read ({e}): check reads it as this user, and it holds no secrets, so make it readable (`sudo chmod 0644 {}`; install.md Step 4)",
-                engine_config.display(),
-                engine_config.display()
-            )
-        })?;
+    let bytes = fs::read(engine_config).map_err(|e| {
+        let fix = match e.kind() {
+            std::io::ErrorKind::PermissionDenied => format!("check reads it as this user, and it holds no secrets, so make it readable: `sudo chmod 0644 {}`", engine_config.display()),
+            _ => "write it as install.md Step 4 says".to_string(),
+        };
+        anyhow::anyhow!("{} could not be read ({e}): {fix}", engine_config.display())
+    })?;
+    let engine = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .map_err(|e| anyhow::anyhow!("{} is not JSON ({e}), and the engine won't start on it: fix it as install.md Step 4 says", engine_config.display()))?;
     let host = config.platform_url.split_once("://").map_or(config.platform_url.as_str(), |(_, h)| h);
     // as the engine takes it: names and ports both, or it won't start
     let door = engine.get("front_door");
@@ -812,9 +811,20 @@ mod tests {
         let (engine, list) = (root.join("engine.json"), root.join("release-images.json"));
         let refused = |c: &Config, r: &Release| engine_settings(c, r, &engine).unwrap_err().to_string();
         let e = refused(&config, &rel);
-        assert!(e.contains("could not be read") && e.contains(&format!("sudo chmod 0644 {}", engine.display())), "{e}");
+        assert!(e.contains("could not be read") && e.contains("install.md Step 4") && !e.contains("chmod"), "missing: {e}");
         fs::write(&engine, "{").unwrap();
-        assert!(refused(&config, &rel).contains("could not be read"));
+        let e = refused(&config, &rel);
+        assert!(e.contains("is not JSON") && !e.contains("chmod"), "{e}");
+        // unreadable to this user (unless the tests run as root, who reads anything)
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&engine, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::read(&engine).is_err() {
+                let e = refused(&config, &rel);
+                assert!(e.contains("could not be read") && e.contains(&format!("sudo chmod 0644 {}", engine.display())), "unreadable: {e}");
+            }
+            fs::set_permissions(&engine, fs::Permissions::from_mode(0o644)).unwrap();
+        }
         let front_door = json!({ "hosts": ["chat.example.net"], "ports": { "443": "127.0.0.1:8443" } });
         // sandcastle's guide's own config: neither
         fs::write(&engine, r#"{"memory_mib_max": 8192, "pull": true}"#).unwrap();
