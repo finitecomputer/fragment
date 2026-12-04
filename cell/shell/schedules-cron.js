@@ -262,6 +262,19 @@ export function formatHourMinute(ms) {
 // ---- Repeating Band classification & local cadence wording ----
 
 /**
+ * Returns true if `cron` has at least one firing strictly after `nowMs` inside
+ * `[dayStartMs, dayEndMs)`. O(1) `nextAfter` call — never truncated by
+ * `EXPAND_CAP`, even for an every-minute schedule over a full month (S6).
+ */
+export function dayHasFutureOccurrence(cron, dayStartMs, dayEndMs, nowMs) {
+  if (!cron || dayEndMs <= dayStartMs) return false;
+  const start = Math.max(dayStartMs, nowMs + 1);
+  if (start >= dayEndMs) return false;
+  const t = nextAfter(cron, start - 1);
+  return t !== null && t < dayEndMs;
+}
+
+/**
  * Classifies one schedule ONCE across the visible range `[fromMs, toMs)`.
  * Returns `{ placement: "repeating" | "moment", times, truncated, perDay, maxPerDay }`.
  */
@@ -417,23 +430,15 @@ export function normalizeAppRuns(runs, cronExpr, limit = 200) {
 
 /**
  * Normalizes agent routine / scheduled record firings from a channel's records.
- * Uses `record.scheduleId` (FIN-1099) whenever present so two routines with
- * identical text never collide; falls back to body matching only for legacy
- * records stored before `scheduleId` was exposed.
+ * Attributes strictly by `record.scheduleId === schedule.id` (FIN-1099 / S13)
+ * so two schedules with identical bodies never cross-attribute.
  */
 export function normalizeRoutineFires(records, schedule, agentTitle = "") {
   if (!Array.isArray(records) || !schedule) return { runs: [], horizonAt: null };
-  const targetBody = stableBody(schedule.record);
   const out = [];
   for (const r of records) {
     if (!r || typeof r.at !== "number") continue;
-    let matched = false;
-    if (typeof r.scheduleId === "number") {
-      matched = r.scheduleId === schedule.id;
-    } else if (r.author === "platform" && r.kind === "message") {
-      matched = stableBody(r.body) === targetBody;
-    }
-    if (!matched) continue;
+    if (typeof r.scheduleId !== "number" || r.scheduleId !== schedule.id) continue;
     const chat = r.body?.chat ?? schedule.record?.chat ?? null;
     out.push({
       seq: r.seq,
@@ -448,40 +453,76 @@ export function normalizeRoutineFires(records, schedule, agentTitle = "") {
   return { runs: out, horizonAt: null };
 }
 
-function stableBody(v) {
-  if (v === null || typeof v !== "object") return JSON.stringify(v);
-  if (Array.isArray(v)) return `[${v.map(stableBody).join(",")}]`;
-  return `{${Object.keys(v).sort().map((k) => `${JSON.stringify(k)}:${stableBody(v[k])}`).join(",")}}`;
+/**
+ * Joins normalized routine firings against a chat's `work` channel records
+ * (`turn.start` with `cause: { fragment, channel: "tasks", seq }` and the
+ * matching poster's `turn.end` `{ turn, outcome, error? }`, S4).
+ * Silent turns ending with `outcome: "idle"` count as ordinary success (`ok`);
+ * `outcome: "error"` becomes `failed` so it stands out in red.
+ */
+export function joinRoutineOutcomes(fires, workRecords, agentFragment, channel = "tasks") {
+  if (!Array.isArray(fires) || !fires.length || !Array.isArray(workRecords) || !workRecords.length) return fires ?? [];
+  // Map cause seq -> { turn, principal } from turn.start
+  const startBySeq = new Map();
+  const endByKey = new Map();
+  for (const rec of workRecords) {
+    const b = rec?.body;
+    if (!b || typeof b !== "object" || typeof b.turn !== "string") continue;
+    const who = rec.principal ?? "";
+    if (b.kind === "turn.start" && b.cause?.fragment === agentFragment && b.cause?.channel === channel && typeof b.cause?.seq === "number") {
+      startBySeq.set(b.cause.seq, { turn: b.turn, principal: who });
+    } else if (b.kind === "turn.end") {
+      endByKey.set(`${who}:${b.turn}`, { outcome: b.outcome, error: b.error ?? null });
+    }
+  }
+  return fires.map((f) => {
+    const started = startBySeq.get(f.seq);
+    if (!started) return f;
+    const ended = endByKey.get(`${started.principal}:${started.turn}`);
+    if (!ended) return { ...f, status: "running", detail: "Running" };
+    if (ended.outcome === "error") {
+      const first = ended.error ? String(ended.error).split("\n")[0] : "";
+      return { ...f, status: "failed", detail: first ? `Error · ${first}` : "Error", error: ended.error };
+    }
+    if (ended.outcome === "stopped") {
+      return { ...f, status: "stopped", detail: "Stopped" };
+    }
+    return { ...f, status: "ok", detail: "Finished" };
+  });
 }
 
 /**
  * Builds 12 two-hour micro-strip cells for one local day of a Repeating Band
- * bar (`"off" | "past-ok" | "past-dim" | "future" | "failed"`).
- * Red ticks mark recorded failures; paused-op `blocked` runs never turn red.
+ * bar (`"off" | "past-ok" | "future" | "paused" | "failed"`).
+ * Truth seam (S5): past hours with zero recorded runs stay `"off"` (never
+ * colored from cron projections); future hours use local clock buckets for
+ * timestamps strictly after `nowMs`. Red ticks mark recorded failures;
+ * paused-op `blocked` runs never turn red.
  */
-export function dayMicroCells(cron, runs, dayStartMs, nowMs, paused = false) {
+export function dayMicroCells(cron, runs, dayStartMs, nowMs, paused = false, showFuture = true) {
   const dayEndMs = addDays(dayStartMs, 1);
-  const { times } = expandRange(cron, dayStartMs, dayEndMs, 1500);
-  const planned = new Uint8Array(12);
-  for (const t of times) {
-    const slot = Math.min(11, Math.floor((new Date(t).getHours()) / 2));
-    planned[slot] = 1;
+  const futurePlanned = new Uint8Array(12);
+  if (showFuture && dayEndMs > nowMs) {
+    const from = Math.max(dayStartMs, nowMs + 1);
+    const { times } = expandRange(cron, from, dayEndMs, 1500);
+    for (const t of times) {
+      const slot = Math.min(11, Math.floor(new Date(t).getHours() / 2));
+      futurePlanned[slot] = 1;
+    }
   }
   const hadFail = new Uint8Array(12);
   const hadOk = new Uint8Array(12);
   for (const r of runs ?? []) {
-    if (r.at < dayStartMs || r.at >= dayEndMs) continue;
-    const slot = Math.min(11, Math.floor((new Date(r.at).getHours()) / 2));
+    if (r.at < dayStartMs || r.at >= dayEndMs || r.at > nowMs) continue;
+    const slot = Math.min(11, Math.floor(new Date(r.at).getHours() / 2));
     if (r.status === "failed") hadFail[slot] = 1;
-    else if (r.status === "ok" || r.status === "fired" || r.status === "running") hadOk[slot] = 1;
+    else if (r.status === "ok" || r.status === "fired" || r.status === "running" || r.status === "stopped") hadOk[slot] = 1;
   }
   const cells = [];
   for (let s = 0; s < 12; s++) {
-    const slotEnd = dayStartMs + (s + 1) * 2 * HOUR_MS;
     if (hadFail[s]) cells.push("failed");
     else if (hadOk[s]) cells.push("past-ok");
-    else if (slotEnd <= nowMs) cells.push(planned[s] ? "past-dim" : "off");
-    else if (planned[s]) cells.push(paused ? "paused" : "future");
+    else if (futurePlanned[s]) cells.push(paused ? "paused" : "future");
     else cells.push("off");
   }
   return cells;

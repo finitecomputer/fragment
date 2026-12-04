@@ -14,8 +14,10 @@ import {
   civil,
   classifySchedule,
   closestMinutes,
+  dayHasFutureOccurrence,
   dayMicroCells,
   expandRange,
+  joinRoutineOutcomes,
   layoutPins,
   localCadence,
   nextAfter,
@@ -126,24 +128,58 @@ test("normalizeAppRuns filters by via=cron & exact trigger, maps held->failed an
   assert.equal(bounded.horizonAt, 1500);
 });
 
-test("normalizeRoutineFires attributes by scheduleId even when two routines have identical text", () => {
+test("normalizeRoutineFires attributes strictly by scheduleId and never cross-attributes unkeyed records (S13)", () => {
   const s1 = { id: 10, record: { kind: "routine", text: "Check inbox", chat: "c1" } };
   const s2 = { id: 11, record: { kind: "routine", text: "Check inbox", chat: "c1" } };
   const records = [
     { seq: 1, at: 1000, dueAt: 1000, scheduleId: 10, author: "platform", kind: "message", body: { kind: "routine", text: "Check inbox", chat: "c1" } },
     { seq: 2, at: 2000, dueAt: 2000, scheduleId: 11, author: "platform", kind: "message", body: { kind: "routine", text: "Check inbox", chat: "c1" } },
-    // Legacy record without scheduleId falls back to body match
+    // Unkeyed platform message must NOT be attributed to either schedule
     { seq: 3, at: 500, author: "platform", kind: "message", body: { kind: "routine", text: "Check inbox", chat: "c1" } },
   ];
   const m1 = normalizeRoutineFires(records, s1, "Ada").runs;
   const m2 = normalizeRoutineFires(records, s2, "Ada").runs;
-  assert.deepEqual(m1.map((r) => r.seq), [1, 3]);
-  assert.deepEqual(m2.map((r) => r.seq), [2, 3]);
+  assert.deepEqual(m1.map((r) => r.seq), [1]);
+  assert.deepEqual(m2.map((r) => r.seq), [2]);
   assert.equal(m1[0].detail, "Handed to Ada");
   assert.equal(m1[0].chat, "c1");
 });
 
-test("dayMicroCells marks failed runs red and ignores blocked runs", () => {
+test("joinRoutineOutcomes surfaces turn.end error, stopped, and idle outcomes from chat work channel (S4)", () => {
+  const fires = [
+    { seq: 10, at: 1000, status: "fired", detail: "Handed to Ada", chat: "c1" },
+    { seq: 11, at: 2000, status: "fired", detail: "Handed to Ada", chat: "c1" },
+    { seq: 12, at: 3000, status: "fired", detail: "Handed to Ada", chat: "c1" },
+    { seq: 13, at: 4000, status: "fired", detail: "Handed to Ada", chat: "c1" },
+  ];
+  const work = [
+    { principal: "npub1ada", body: { kind: "turn.start", turn: "t1", cause: { fragment: "ada", channel: "tasks", seq: 10 } } },
+    { principal: "npub1ada", body: { kind: "turn.end", turn: "t1", outcome: "error", error: "model timeout\ndetail" } },
+    { principal: "npub1ada", body: { kind: "turn.start", turn: "t2", cause: { fragment: "ada", channel: "tasks", seq: 11 } } },
+    { principal: "npub1ada", body: { kind: "turn.end", turn: "t2", outcome: "idle" } },
+    { principal: "npub1ada", body: { kind: "turn.start", turn: "t3", cause: { fragment: "ada", channel: "tasks", seq: 12 } } },
+    { principal: "npub1ada", body: { kind: "turn.end", turn: "t3", outcome: "stopped" } },
+  ];
+  const joined = joinRoutineOutcomes(fires, work, "ada");
+  assert.equal(joined[0].status, "failed");
+  assert.equal(joined[0].detail, "Error · model timeout");
+  assert.equal(joined[1].status, "ok");
+  assert.equal(joined[2].status, "stopped");
+  assert.equal(joined[3].status, "fired");
+});
+
+test("dayHasFutureOccurrence checks strictly after now without EXPAND_CAP truncation (S5 & S6)", () => {
+  const everyMin = parseCron("* * * * *");
+  const now = Date.UTC(2026, 11, 1, 12, 30);
+  const lateMonthStart = Date.UTC(2026, 11, 28, 0, 0);
+  const lateMonthEnd = Date.UTC(2026, 11, 29, 0, 0);
+  assert.equal(dayHasFutureOccurrence(everyMin, lateMonthStart, lateMonthEnd, now), true);
+  // Daily 10:00 UTC checked at 12:30 UTC today has NO future occurrence today
+  const morning = parseCron("0 10 * * *");
+  assert.equal(dayHasFutureOccurrence(morning, Date.UTC(2026, 11, 1, 0, 0), Date.UTC(2026, 11, 2, 0, 0), now), false);
+});
+
+test("dayMicroCells keeps past slots with zero runs off, marks failed red, and ignores blocked runs (S5)", () => {
   const dayStart = startOfDay(Date.UTC(2026, 11, 9, 12, 0));
   const now = dayStart + 11 * HOUR_MS; // 11:00 local
   const runs = [
@@ -151,12 +187,15 @@ test("dayMicroCells marks failed runs red and ignores blocked runs", () => {
     { at: dayStart + 6 * HOUR_MS + 5 * MINUTE_MS, status: "failed" },   // slot 3 (6-8am)
     { at: dayStart + 8 * HOUR_MS + 5 * MINUTE_MS, status: "blocked" },  // slot 4 (8-10am) -> NOT failed!
   ];
-  const cells = dayMicroCells(parseCron("*/15 * * * *"), runs, dayStart, now, false);
+  const cells = dayMicroCells(parseCron("*/15 * * * *"), runs, dayStart, now, false, true);
   assert.equal(cells.length, 12);
+  assert.equal(cells[0], "off", "past slot with no recorded runs stays off");
   assert.equal(cells[2], "past-ok");
   assert.equal(cells[3], "failed");
-  assert.notEqual(cells[4], "failed");
+  assert.equal(cells[4], "off", "blocked run does not count as ok or failed");
   assert.equal(cells[8], "future");
+  const noFuture = dayMicroCells(parseCron("*/15 * * * *"), runs, dayStart, now, true, false);
+  assert.equal(noFuture[8], "off", "paused schedule with showFuture=false paints no future cells");
 });
 
 test("layoutPins caps simultaneous pile-ups at 2 lanes and reports overflow", () => {

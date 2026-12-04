@@ -1405,6 +1405,10 @@ label.settings-line { cursor: pointer; }
 .schedules-pop-next { color: var(--text-secondary); font: var(--type-caption); }
 .schedules-pop-prompt { margin-top: 4px; color: var(--text-secondary); font: var(--type-caption); white-space: pre-wrap; max-height: 72px; overflow-y: auto; }
 .schedules-pop-warn { padding: 7px 9px; border-radius: 8px; background: rgba(237, 169, 120, .14); color: #eda978; font: var(--type-caption); }
+.schedules-row-warn { flex-basis: 100%; margin: 0 10px 8px; }
+.schedules-pop-overflow-item { display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 8px; border: 0; border-radius: 7px; background: none; color: var(--text-primary); font: var(--type-caption); text-align: left; cursor: pointer; }
+.schedules-pop-overflow-item:hover { background: var(--bg-hover); }
+.schedules-pop-overflow-item .schedules-pop-swatch { margin-top: 0; }
 .schedules-pop-runs { display: flex; flex-direction: column; gap: 5px; }
 .schedules-pop-runs-title { color: var(--text-tertiary); font: var(--type-label); letter-spacing: .05em; text-transform: uppercase; }
 .schedules-pop-run { display: flex; align-items: center; gap: 7px; font: var(--type-caption); }
@@ -1506,6 +1510,10 @@ button.skills-row-managed { flex-direction: row; align-items: center; gap: 14px;
   .history-layout { padding: 18px 16px 60px; }
   .schedules-layout { padding: 18px 16px 60px; }
   .schedules-layout.is-calendar { padding: 0; }
+  .schedules-layout.is-calendar .schedules-intro { gap: 8px; padding: 10px 12px; }
+  .schedules-head-left { flex-basis: 100%; justify-content: space-between; }
+  .schedules-cal-controls { flex-basis: 100%; gap: 4px; }
+  .schedules-spacer { display: none; }
   .schedules-rail { position: absolute; inset: 0 0 0 auto; z-index: 15; width: min(16rem, 85%); box-shadow: -8px 0 24px rgba(0,0,0,.3); }
   .schedules-popover { right: 10px; left: 10px; width: auto; }
   .skills-layout { padding: 18px 16px 60px; }

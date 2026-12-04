@@ -257,11 +257,15 @@ test("calendar separates Repeating Band (>4/day) from timed pins, never projects
   assert.ok(popTexts.some((s) => s.includes("channel trigger on inbox")), "warns pausing op affects other triggers");
   assert.ok(!popTexts.includes("Delete"), "code-declared app cron has no Delete button");
 
-  // Pause app cron calls POST /api/f/feeds/pause
-  const pauseBtn = walk(pop).find((n) => n.textContent === "Pause sync_feeds");
-  pauseBtn.onclick();
+  // S1: First click on Pause asks for confirmation (does NOT write yet); second click sends POST /pause
+  walk(pop).find((n) => n.textContent === "Pause sync_feeds").onclick();
+  assert.equal(t.calls.filter((c) => c.method === "POST" && c.path === "/api/f/feeds/pause").length, 0, "first click confirms before pausing multi-trigger op");
+  walk(pop).find((n) => n.textContent === "Confirm pause").onclick();
   const pauseCall = t.calls.find((c) => c.method === "POST" && c.path === "/api/f/feeds/pause");
   assert.deepEqual(pauseCall?.body, { op: "sync_feeds", paused: true });
+
+  // S3: tasks channel read uses backwards `?before=` cursor
+  assert.ok(t.calls.some((c) => c.path.includes("/channels/tasks?before=")), "channel history reads newest page backwards");
   t.p.close();
 });
 
@@ -302,13 +306,49 @@ test("routine popover supports pause, 402 billing error, inline delete confirmat
   const delCall = t.calls.find((c) => c.method === "DELETE" && c.path === "/api/f/ada/schedules/42");
   assert.ok(delCall, "confirmed delete calls DELETE /schedules/42");
 
-  // Bottom Ask composer calls askAgent without auto-sending
+  // S8: Bottom Ask composer calls askAgent and preserves input if handoff fails
   const askForm = walk(t.root).find((n) => n.className === "schedules-ask");
   const askInput = walk(askForm).find((n) => n.className === "schedules-ask-input");
   askInput.value = "Move Check inbox to 9am";
-  askForm.onsubmit({ preventDefault() {} });
+  await askForm.onsubmit({ preventDefault() {} });
   assert.equal(t.asked.length, 1);
   assert.match(t.asked[0], /About my schedules/);
   assert.match(t.asked[0], /Move Check inbox to 9am/);
+  assert.equal(askInput.value, "", "clears only after handoff succeeds");
+  t.p.close();
+});
+
+test("Show paused off hides paused Repeating Band rows with no past runs, and List confirms multi-trigger pause (S1 & S12)", async () => {
+  const fixedNow = new Date(2026, 11, 9, 11, 15).getTime();
+  const t = richPage([{ name: "feeds", kind: "app", role: "owner" }], fixedNow);
+  t.p.open();
+  t.settlePending((c) => c.path === "/api/f/feeds/schedules", { schedules: [] });
+  t.settlePending((c) => c.path === "/api/f/feeds/triggers", {
+    triggers: [
+      { cron: "*/5 * * * *", run: "sync_feeds", said: "every 5 minutes", paused: true },
+      { cron: "0 15 * * *", run: "digest", said: "every day at 15:00 UTC", paused: false, nextAt: fixedNow + 3600_000 },
+      { channel: "inbox", run: "digest", paused: false },
+    ],
+  });
+  await settle();
+  t.settlePending((c) => c.path.includes("/runs"), { runs: [] });
+  await settle();
+
+  // Paused repeating bar is visible initially
+  assert.equal(walk(t.root).filter((n) => n.className.includes("schedules-repeat-bar")).length, 1);
+  // Turn Show paused OFF -> paused repeating bar with no past runs disappears (S12)
+  const showPausedCb = walk(t.root).find((n) => n.tag === "input" && n.parentNode?.children?.some((c) => c.textContent === "Show paused"));
+  showPausedCb.checked = false;
+  showPausedCb.onchange();
+  assert.equal(walk(t.root).filter((n) => n.className.includes("schedules-repeat-bar")).length, 0, "paused repeating bar hidden when Show paused is off");
+
+  // S1: In List, clicking Pause on multi-trigger `digest` asks confirmation before POST /pause
+  const digestRowWrap = walk(t.root).find((n) => n.className === "schedules-row-wrap" && walk(n).some((c) => c.textContent === "digest"));
+  walk(digestRowWrap).find((n) => n.textContent === "Pause").onclick();
+  assert.equal(t.calls.filter((c) => c.method === "POST" && c.path === "/api/f/feeds/pause").length, 0);
+  const updatedWrap = walk(t.root).find((n) => n.className === "schedules-row-wrap" && walk(n).some((c) => c.textContent === "digest"));
+  assert.ok(walk(updatedWrap).some((n) => n.textContent.includes("channel trigger on inbox")));
+  walk(updatedWrap).find((n) => n.textContent === "Pause all (2)").onclick();
+  assert.equal(t.calls.filter((c) => c.method === "POST" && c.path === "/api/f/feeds/pause").length, 1);
   t.p.close();
 });

@@ -25,9 +25,11 @@ import {
   REPEAT_DAILY_CUTOFF,
   addDays,
   classifySchedule,
+  dayHasFutureOccurrence,
   dayMicroCells,
   formatHourMinute,
   formatTimeShort,
+  joinRoutineOutcomes,
   layoutPins,
   localCadence,
   localDayKey,
@@ -214,9 +216,11 @@ export function createSchedulesPage(page, h) {
 
   // History cache per visit:
   // appRuns: `${fragment}:${op}` -> { runs: RawRun[], held: RawRun[] }
-  // chanRecords: `${fragment}:${channel}` -> RawRecord[]
+  // chanRecords: `${fragment}:${channel}` -> { records: RawRecord[], horizonAt: number|null }
+  // workRecords: `${chat}` -> RawRecord[] (routine turn.start/turn.end outcomes, S4)
   let appRunsCache = new Map();
   let chanRecordsCache = new Map();
+  let workRecordsCache = new Map();
   let historyInflight = new Set();
 
   // View & filter state (Agents + Apps both ON by default; paused ghosts ON)
@@ -231,13 +235,17 @@ export function createSchedulesPage(page, h) {
   let hiddenSources = readHiddenSet();
   let showPaused = readStore(PAUSED_KEY, "1") !== "0";
   let railOpen = readStore(RAIL_KEY, isNarrow() ? "0" : "1") !== "0";
+  let railExplicit = false;
 
-  // Interactive popover & inline confirm state
+  // Interactive popover, overflow list (S10), & inline confirm state (S1)
   let openItemKey = null;
+  let openOverflow = null; // { at, items: Row[] }
   let confirmDeleteKey = null;
+  let confirmPauseKey = null;
   let busyKey = null;
   let actionError = null; // { key, message, billing }
   let scrolledOnce = false;
+  let savedScrollTop = null;
   let tickTimer = null;
 
   const fragmentMeta = (name) => h.fragments().find((f) => f.name === name) ?? null;
@@ -289,9 +297,19 @@ export function createSchedulesPage(page, h) {
     }
     miniMonth = startOfMonth(anchor);
     openItemKey = null;
+    openOverflow = null;
     confirmDeleteKey = null;
+    confirmPauseKey = null;
     render();
+    if (tab === "calendar") {
+      const { rows } = scheduleRows(answers);
+      if (rows.length) loadHistoryBatch(rows, visit, false);
+    }
   }
+
+  // Max safe integer cursor so `?before=` fetches the newest retained page (S3).
+  const NEWEST_BEFORE = "9007199254740991";
+  const CHANNEL_PAGES_MAX = 3;
 
   function historyFor(item) {
     if (item.kind === "cron") {
@@ -309,16 +327,70 @@ export function createSchedulesPage(page, h) {
         : null;
       return { loaded: true, runs: norm.runs, horizonAt: recentHorizon };
     }
-    const recs = chanRecordsCache.get(`${item.fragment}:${item.channel}`);
-    if (!recs) return { loaded: false, runs: [], horizonAt: null };
-    const norm = normalizeRoutineFires(recs, { id: item.scheduleId, record: item.record }, labelOf(item.fragment));
-    return { loaded: true, runs: norm.runs, horizonAt: norm.horizonAt };
+    const entry = chanRecordsCache.get(`${item.fragment}:${item.channel}`);
+    if (!entry) return { loaded: false, runs: [], horizonAt: null };
+    const norm = normalizeRoutineFires(entry.records, { id: item.scheduleId, record: item.record }, labelOf(item.fragment));
+    let runs = norm.runs;
+    // Join turn outcomes from any already-loaded destination chat `work` channels (S4).
+    const chats = new Set(runs.map((r) => r.chat).filter(Boolean));
+    if (item.record?.chat) chats.add(item.record.chat);
+    if (chats.size) {
+      const combinedWork = [];
+      for (const c of chats) {
+        const w = workRecordsCache.get(c);
+        if (w?.length) combinedWork.push(...w);
+      }
+      if (combinedWork.length) {
+        runs = joinRoutineOutcomes(runs, combinedWork, item.fragment, item.channel);
+      }
+    }
+    return { loaded: true, runs, horizonAt: entry.horizonAt };
   }
 
-  async function ensureHistory(item, mine = visit) {
+  async function readChannelBackwards(fragment, channel, minAt, mine) {
+    const at = `/api/f/${h.seg(fragment)}`;
+    const ch = encodeURIComponent(channel);
+    const bySeq = new Map();
+    let before = NEWEST_BEFORE;
+    let horizonAt = null;
+    for (let page = 0; page < CHANNEL_PAGES_MAX; page++) {
+      const res = await h.api("GET", `${at}/channels/${ch}?before=${before}&limit=${HISTORY_LIMIT}`).catch(() => null);
+      if (mine !== visit) return null;
+      const recs = res?.records ?? [];
+      for (const r of recs) if (typeof r?.seq === "number") bySeq.set(r.seq, r);
+      if (recs.length < HISTORY_LIMIT) {
+        horizonAt = null;
+        break;
+      }
+      const oldest = recs[0];
+      if (!oldest || typeof oldest.seq !== "number" || oldest.seq <= 1) break;
+      horizonAt = typeof oldest.at === "number" ? oldest.at : horizonAt;
+      if (typeof oldest.at === "number" && oldest.at <= minAt) break;
+      before = String(oldest.seq);
+    }
+    const records = [...bySeq.values()].sort((a, b) => a.seq - b.seq);
+    return { records, horizonAt };
+  }
+
+  async function ensureWorkHistory(chat, mine, force = false) {
+    if (!chat || chat === "none") return;
+    const k = `work:${chat}`;
+    if ((!force && workRecordsCache.has(chat)) || historyInflight.has(k)) return;
+    historyInflight.add(k);
+    try {
+      const res = await readChannelBackwards(chat, "work", visibleRange().from, mine);
+      if (!res || mine !== visit) return;
+      workRecordsCache.set(chat, res.records);
+      render();
+    } finally {
+      historyInflight.delete(k);
+    }
+  }
+
+  async function ensureHistory(item, mine = visit, force = false) {
     if (item.kind === "cron") {
       const k = `${item.fragment}:${item.op}`;
-      if (appRunsCache.has(k) || historyInflight.has(k)) return;
+      if ((!force && appRunsCache.has(k)) || historyInflight.has(k)) return;
       historyInflight.add(k);
       const at = `/api/f/${h.seg(item.fragment)}`;
       const opQ = encodeURIComponent(item.op);
@@ -339,27 +411,41 @@ export function createSchedulesPage(page, h) {
       return;
     }
     const k = `${item.fragment}:${item.channel}`;
-    if (chanRecordsCache.has(k) || historyInflight.has(k)) return;
+    const existing = chanRecordsCache.get(k);
+    const visFrom = visibleRange().from;
+    const needsOlder = existing && existing.horizonAt !== null && existing.horizonAt > visFrom;
+    if ((!force && existing && !needsOlder) || historyInflight.has(k)) {
+      if (item.kind === "routine" && item.record?.chat) {
+        await ensureWorkHistory(item.record.chat, mine, force);
+      }
+      return;
+    }
     historyInflight.add(k);
-    const at = `/api/f/${h.seg(item.fragment)}`;
-    const ch = encodeURIComponent(item.channel);
     try {
-      // Read channel records to capture recent scheduled firings with `scheduleId`.
-      const res = await h.api("GET", `${at}/channels/${ch}?limit=${HISTORY_LIMIT}`).catch(() => null);
-      if (mine !== visit) return;
-      chanRecordsCache.set(k, res?.records ?? []);
+      const res = await readChannelBackwards(item.fragment, item.channel, visFrom, mine);
+      if (!res || mine !== visit) return;
+      chanRecordsCache.set(k, res);
       render();
+      // Join routine outcomes from destination chat `work` channels (S4).
+      if (item.kind === "routine") {
+        const chats = new Set();
+        if (item.record?.chat) chats.add(item.record.chat);
+        for (const r of res.records) {
+          if (r.scheduleId === item.scheduleId && r.body?.chat) chats.add(r.body.chat);
+        }
+        for (const c of chats) await ensureWorkHistory(c, mine, force);
+      }
     } finally {
       historyInflight.delete(k);
     }
   }
 
   // Lazy background history loader for loaded schedules (bounded concurrency).
-  async function loadHistoryBatch(rows, mine) {
+  async function loadHistoryBatch(rows, mine, force = false) {
     const targets = [];
     const seen = new Set();
     for (const r of rows) {
-      const k = r.kind === "cron" ? `cron:${r.fragment}:${r.op}` : `chan:${r.fragment}:${r.channel}`;
+      const k = r.kind === "cron" ? `cron:${r.fragment}:${r.op}` : `chan:${r.fragment}:${r.channel}:${r.record?.chat ?? ""}`;
       if (seen.has(k)) continue;
       seen.add(k);
       targets.push(r);
@@ -367,7 +453,7 @@ export function createSchedulesPage(page, h) {
     let idx = 0;
     const worker = async () => {
       while (idx < targets.length && mine === visit && shown) {
-        await ensureHistory(targets[idx++], mine);
+        await ensureHistory(targets[idx++], mine, force);
       }
     };
     await Promise.all(Array.from({ length: Math.min(READS_AT_ONCE, targets.length) }, worker));
@@ -375,9 +461,24 @@ export function createSchedulesPage(page, h) {
 
   // ---- Actions: Pause / Resume / Delete ----
 
+  function requestTogglePause(item) {
+    // S1: Pausing a code-declared app cron whose op also has other triggers
+    // requires an explicit inline confirmation naming those triggers in both
+    // List and Popover before sending `POST /pause`.
+    if (item.kind === "cron" && !item.paused && item.otherTriggers?.length && confirmPauseKey !== item.key) {
+      confirmPauseKey = item.key;
+      confirmDeleteKey = null;
+      render();
+      return;
+    }
+    confirmPauseKey = null;
+    togglePause(item);
+  }
+
   async function togglePause(item) {
     if (busyKey) return;
     busyKey = item.key;
+    confirmPauseKey = null;
     actionError = null;
     const nextPaused = !item.paused;
     render();
@@ -389,6 +490,7 @@ export function createSchedulesPage(page, h) {
         await h.api("PUT", `${at}/schedules/${encodeURIComponent(String(item.scheduleId))}`, { paused: nextPaused });
       }
       await refreshFragment(item.fragment, visit);
+      if (tab === "calendar") ensureHistory(item, visit, true);
     } catch (e) {
       actionError = { key: item.key, message: e?.message ?? String(e), billing: !nextPaused && isSpendingLimitError(e) };
     } finally {
@@ -454,8 +556,15 @@ export function createSchedulesPage(page, h) {
         tab = t;
         writeStore(TAB_KEY, t);
         openItemKey = null;
+        openOverflow = null;
         confirmDeleteKey = null;
+        confirmPauseKey = null;
         render();
+        // S2: Switching from List -> Calendar triggers history load if not fetched yet.
+        if (tab === "calendar") {
+          const { rows } = scheduleRows(answers);
+          if (rows.length) loadHistoryBatch(rows, visit, false);
+        }
       };
       return b;
     });
@@ -504,6 +613,7 @@ export function createSchedulesPage(page, h) {
     const railBtn = el("button", "schedules-rail-btn", "Sources");
     railBtn.type = "button";
     railBtn.onclick = () => {
+      railExplicit = true;
       railOpen = !railOpen;
       writeStore(RAIL_KEY, railOpen ? "1" : "0");
       render();
@@ -530,13 +640,18 @@ export function createSchedulesPage(page, h) {
     const askSend = el("button", "schedules-ask-send", "Ask in chat");
     askSend.type = "submit";
     askForm.append(askInput, askSend);
-    askForm.onsubmit = (ev) => {
+    askForm.onsubmit = async (ev) => {
       ev?.preventDefault?.();
       const raw = (askInput.value ?? "").trim();
       if (!raw) return;
       const msg = `**About my schedules** (${rangeHeading()})\n${raw}`;
-      askInput.value = "";
-      if (typeof h.askAgent === "function") h.askAgent(msg.slice(0, ASK_MAX_CHARS));
+      if (typeof h.askAgent === "function") {
+        // S8: Preserve both drafts and clear Schedules input only after handoff succeeds.
+        try {
+          const ok = await h.askAgent(msg.slice(0, ASK_MAX_CHARS), { preserve: true });
+          if (ok !== false) askInput.value = "";
+        } catch {}
+      }
     };
     calPane.append(calBody, askForm);
 
@@ -598,8 +713,9 @@ export function createSchedulesPage(page, h) {
     };
 
     const actions = el("div", "schedules-row-actions");
-    const isConfirming = confirmDeleteKey === r.key;
-    if (isConfirming) {
+    const isConfirmingDel = confirmDeleteKey === r.key;
+    const isConfirmingPause = confirmPauseKey === r.key;
+    if (isConfirmingDel) {
       const cancelBtn = el("button", "schedules-act", "Cancel");
       cancelBtn.type = "button";
       cancelBtn.onclick = () => { confirmDeleteKey = null; render(); };
@@ -608,21 +724,33 @@ export function createSchedulesPage(page, h) {
       delBtn.disabled = busyKey === r.key;
       delBtn.onclick = () => deleteSchedule(r);
       actions.append(cancelBtn, delBtn);
+    } else if (isConfirmingPause) {
+      const cancelBtn = el("button", "schedules-act", "Cancel");
+      cancelBtn.type = "button";
+      cancelBtn.onclick = () => { confirmPauseKey = null; render(); };
+      const okBtn = el("button", "schedules-act", `Pause all (${r.otherTriggers.length + 1})`);
+      okBtn.type = "button";
+      okBtn.disabled = busyKey === r.key;
+      okBtn.onclick = () => togglePause(r);
+      actions.append(cancelBtn, okBtn);
     } else {
       const pauseBtn = el("button", "schedules-act", r.paused ? "Resume" : "Pause");
       pauseBtn.type = "button";
       pauseBtn.disabled = busyKey === r.key;
-      pauseBtn.onclick = () => togglePause(r);
+      pauseBtn.onclick = () => requestTogglePause(r);
       actions.append(pauseBtn);
       if (r.kind !== "cron") {
         const delBtn = el("button", "schedules-act danger", "Delete");
         delBtn.type = "button";
         delBtn.disabled = busyKey === r.key;
-        delBtn.onclick = () => { confirmDeleteKey = r.key; render(); };
+        delBtn.onclick = () => { confirmDeleteKey = r.key; confirmPauseKey = null; render(); };
         actions.append(delBtn);
       }
     }
     wrap.append(open, actions);
+    if (isConfirmingPause && r.otherTriggers?.length) {
+      wrap.append(el("div", "schedules-pop-warn schedules-row-warn", `Pausing "${r.op}" also pauses: ${r.otherTriggers.join(", ")}.`));
+    }
     if (actionError && actionError.key === r.key) {
       const errLine = el("div", "schedules-inline-error", actionError.message);
       if (actionError.billing && typeof h.openBilling === "function") {
@@ -700,8 +828,11 @@ export function createSchedulesPage(page, h) {
   }
 
   function renderRail(rows) {
-    parts.rail.hidden = !railOpen;
-    if (!railOpen) return;
+    // On narrow phone viewports, keep the Sources drawer collapsed unless the
+    // user explicitly toggled it open in this session.
+    const showRail = railOpen && (!isNarrow() || railExplicit);
+    parts.rail.hidden = !showRail;
+    if (!showRail) return;
     const nodes = [renderMiniMonth()];
     const { agents, apps } = buildSources(rows);
 
@@ -778,13 +909,51 @@ export function createSchedulesPage(page, h) {
 
   function openPopoverFor(item) {
     openItemKey = item.key;
+    openOverflow = null;
     confirmDeleteKey = null;
+    confirmPauseKey = null;
     actionError = null;
     ensureHistory(item, visit);
     render();
   }
 
+  function openOverflowFor(at, list) {
+    openItemKey = null;
+    openOverflow = { at, items: list };
+    confirmDeleteKey = null;
+    confirmPauseKey = null;
+    render();
+  }
+
   function renderPopover(rows) {
+    // S10: Overflow popover listing every stacked job in a crowded slot.
+    if (openOverflow && !openItemKey) {
+      parts.popover.hidden = false;
+      const head = el("div", "schedules-pop-head");
+      const titles = el("div", "schedules-pop-titles");
+      titles.append(el("h3", null, `${openOverflow.items.length} scheduled at ${formatTimeShort(openOverflow.at)}`));
+      const closeBtn = el("button", "schedules-icon-btn schedules-pop-close", "×");
+      closeBtn.type = "button";
+      setAttr(closeBtn, "aria-label", "Close");
+      closeBtn.onclick = () => { openOverflow = null; render(); };
+      head.append(titles, closeBtn);
+      const list = el("div", "schedules-pop-runs");
+      for (const entry of openOverflow.items) {
+        const b = el("button", "schedules-pop-overflow-item");
+        b.type = "button";
+        setStyle(b, "--c", colorFor(entry.item.fragment));
+        b.append(
+          el("span", "schedules-pop-swatch"),
+          el("span", "schedules-run-time", formatHourMinute(entry.at)),
+          el("span", "schedules-run-note", entry.item.name),
+        );
+        b.onclick = () => openPopoverFor(entry.item);
+        list.append(b);
+      }
+      parts.popover.replaceChildren(head, list);
+      return;
+    }
+
     const item = openItemKey ? rows.find((r) => r.key === openItemKey) : null;
     if (!item) {
       parts.popover.hidden = true;
@@ -880,6 +1049,16 @@ export function createSchedulesPage(page, h) {
       confirm.disabled = busyKey === item.key;
       confirm.onclick = () => deleteSchedule(item);
       acts.append(cancel, confirm);
+    } else if (confirmPauseKey === item.key && item.kind === "cron") {
+      acts.append(el("span", "schedules-pop-confirm-text", `Pause all ${item.otherTriggers.length + 1} triggers of ${item.op}?`));
+      const cancel = el("button", "schedules-act", "Cancel");
+      cancel.type = "button";
+      cancel.onclick = () => { confirmPauseKey = null; render(); };
+      const confirm = el("button", "schedules-act", `Confirm pause`);
+      confirm.type = "button";
+      confirm.disabled = busyKey === item.key;
+      confirm.onclick = () => togglePause(item);
+      acts.append(cancel, confirm);
     } else {
       const pauseLabel = item.kind === "cron"
         ? (item.paused ? `Resume ${item.op}` : `Pause ${item.op}`)
@@ -887,7 +1066,7 @@ export function createSchedulesPage(page, h) {
       const pauseBtn = el("button", "schedules-act", pauseLabel);
       pauseBtn.type = "button";
       pauseBtn.disabled = busyKey === item.key;
-      pauseBtn.onclick = () => togglePause(item);
+      pauseBtn.onclick = () => requestTogglePause(item);
       acts.append(pauseBtn);
 
       if (item.kind === "routine" && item.record?.chat && typeof h.openChat === "function") {
@@ -938,8 +1117,15 @@ export function createSchedulesPage(page, h) {
     const repeatItems = [];
     const momentItems = [];
     for (const entry of items) {
-      if (entry.cls.placement === "repeating") repeatItems.push(entry);
-      else momentItems.push(entry);
+      if (entry.cls.placement === "repeating") {
+        // S12: When Show paused is OFF, hide paused Repeating Band rows unless
+        // they have real recorded runs in the visible range.
+        const hasVisiblePast = entry.hist.runs.some((r) => r.at >= from && r.at < to && r.at <= now && r.status !== "blocked");
+        if (entry.item.paused && !showPaused && !hasVisiblePast) continue;
+        repeatItems.push(entry);
+      } else {
+        momentItems.push(entry);
+      }
     }
 
     const container = el("div", "schedules-days-wrap");
@@ -993,12 +1179,13 @@ export function createSchedulesPage(page, h) {
           top.append(el("span", "schedules-fail-pill", `! ${failCount} failed`));
         }
 
-        // 12 two-hour micro-strip cells per visible day column
+        // 12 two-hour micro-strip cells per visible day column (S5 & S12)
         const strip = el("div", "schedules-micro-days");
         setStyle(strip, "--cols", String(cols));
+        const showFuture = !item.paused || showPaused;
         for (const dayMs of days) {
           const dayStrip = el("div", "schedules-micro-day");
-          const cells = dayMicroCells(cron, hist.runs, dayMs, now, item.paused);
+          const cells = dayMicroCells(cron, hist.runs, dayMs, now, item.paused, showFuture);
           for (const state of cells) {
             dayStrip.append(el("span", `schedules-micro-cell is-${state}`));
           }
@@ -1034,9 +1221,10 @@ export function createSchedulesPage(page, h) {
       const k = localDayKey(dayMs);
       if (dayEnd <= now) toggleClass(col, "is-past-day", true);
 
-      // Past veil + red "now" line on today
+      // Past veil + red "now" line on today — local clock minutes for DST parity with pins (S9)
       if (k === todayKey) {
-        const nowMin = (now - dayMs) / 60_000;
+        const nd = new Date(now);
+        const nowMin = nd.getHours() * 60 + nd.getMinutes();
         const nowPx = Math.max(0, Math.min(24 * HOUR_PX, (nowMin / 60) * HOUR_PX));
         const veil = el("div", "schedules-past-veil");
         setStyle(veil, "height", `${nowPx}px`);
@@ -1116,7 +1304,9 @@ export function createSchedulesPage(page, h) {
         const more = el("button", "schedules-pin-more", `+${ov.count} more`);
         more.type = "button";
         setStyle(more, "top", `${topPx}px`);
-        more.onclick = () => openPopoverFor(ov.hidden[0].item);
+        // S10: Show every job in this stacked slot, not just the first hidden one.
+        const cluster = dayPins.filter((p) => Math.abs(p.at - ov.at) < 25 * 60_000);
+        more.onclick = () => openOverflowFor(ov.at, cluster.length ? cluster : ov.hidden);
         col.append(more);
       }
 
@@ -1125,13 +1315,8 @@ export function createSchedulesPage(page, h) {
 
     scroll.append(grid);
     container.append(scroll);
-
-    // Auto-scroll once per visit to ~1h before earliest item (or 7:30 AM)
-    if (!scrolledOnce && typeof scroll.scrollTop === "number") {
-      scrolledOnce = true;
-      const targetHour = earliestMinute !== null ? Math.max(0, Math.floor(earliestMinute / 60) - 1) : 7.5;
-      scroll.scrollTop = Math.round(targetHour * HOUR_PX);
-    }
+    const defaultHour = earliestMinute !== null ? Math.max(0, Math.floor(earliestMinute / 60) - 1) : 7.5;
+    container._scrollTarget = savedScrollTop !== null ? savedScrollTop : Math.round(defaultHour * HOUR_PX);
 
     return container;
   }
@@ -1157,16 +1342,17 @@ export function createSchedulesPage(page, h) {
       const weekBars = [];
       const dayChips = Array.from({ length: 7 }, () => []);
 
-      for (const { item, cls, hist } of items) {
-        if (item.paused && !showPaused) continue;
-        // Active days in this week row (future projections + past recorded runs)
+      for (const { item, cron, cls, hist } of items) {
+        // Active days in this week row:
+        // - Future: strictly after `now`, checked per day with O(1) `dayHasFutureOccurrence` (S5 & S6).
+        // - Past: only real recorded runs (truth seam, S5).
+        const showFuture = !item.paused || showPaused;
         const activeIdx = [];
         for (let di = 0; di < 7; di++) {
           const d0 = weekDays[di];
           const d1 = addDays(d0, 1);
-          const dk = localDayKey(d0);
-          const hasFuture = d1 > now && (cls.perDay.get(dk) ?? 0) > 0;
-          const hasPast = hist.runs.some((r) => r.at >= d0 && r.at < d1 && r.status !== "blocked");
+          const hasFuture = showFuture && dayHasFutureOccurrence(cron, d0, d1, now);
+          const hasPast = hist.runs.some((r) => r.at >= d0 && r.at < d1 && r.at <= now && r.status !== "blocked");
           if (hasFuture || hasPast) activeIdx.push(di);
         }
         if (!activeIdx.length) continue;
@@ -1174,15 +1360,18 @@ export function createSchedulesPage(page, h) {
         if (cls.placement === "repeating" || activeIdx.length >= MONTH_BAR_DAYS_CUTOFF) {
           const first = activeIdx[0];
           const last = activeIdx[activeIdx.length - 1];
-          const failed = hist.runs.some((r) => r.status === "failed" && r.at >= weekFrom && r.at < weekTo);
+          const failed = hist.runs.some((r) => r.status === "failed" && r.at >= weekFrom && r.at < weekTo && r.at <= now);
           weekBars.push({ item, startCol: first + 1, span: last - first + 1, failed });
         } else {
           for (const di of activeIdx) {
             const d0 = weekDays[di];
             const d1 = addDays(d0, 1);
-            const failed = hist.runs.some((r) => r.status === "failed" && r.at >= d0 && r.at < d1);
-            const firstT = cls.times.find((t) => t >= d0 && t < d1);
-            dayChips[di].push({ item, at: firstT ?? d0, failed });
+            const pastDayRuns = hist.runs.filter((r) => r.at >= d0 && r.at < d1 && r.at <= now && r.status !== "blocked");
+            const failed = pastDayRuns.some((r) => r.status === "failed");
+            const futureT = showFuture ? cls.times.find((t) => t >= d0 && t < d1 && t > now) : null;
+            // S5: Use recorded run timestamp for past runs, projected time only for strictly future runs.
+            const at = futureT ?? pastDayRuns[0]?.at ?? d0;
+            dayChips[di].push({ item, at, failed });
           }
         }
       }
@@ -1279,8 +1468,22 @@ export function createSchedulesPage(page, h) {
       visibleItems.push({ item, cron, cls, hist });
     }
 
+    // S11: Capture scrollTop before replacing calMain so history responses and
+    // minute ticks never jump the user back to the top.
+    const existingScroll = parts.calMain.querySelector?.(".schedules-grid-scroll");
+    if (existingScroll && typeof existingScroll.scrollTop === "number") {
+      savedScrollTop = existingScroll.scrollTop;
+    }
     const body = view === "month" ? renderMonthView(vis, visibleItems) : renderDaysView(vis, visibleItems);
     parts.calMain.replaceChildren(body);
+    // Apply scrollTop AFTER mounting into DOM so browsers don't clamp it to 0 (S11).
+    const mountedScroll = parts.calMain.querySelector?.(".schedules-grid-scroll");
+    if (mountedScroll && typeof mountedScroll.scrollTop === "number" && typeof body._scrollTarget === "number") {
+      if (savedScrollTop !== null || !scrolledOnce) {
+        scrolledOnce = true;
+        mountedScroll.scrollTop = body._scrollTarget;
+      }
+    }
     renderPopover(rows);
   }
 
@@ -1321,6 +1524,7 @@ export function createSchedulesPage(page, h) {
     answers = new Map();
     appRunsCache = new Map();
     chanRecordsCache = new Map();
+    workRecordsCache = new Map();
     historyInflight = new Set();
     const names = h.fragments().filter(asked).map((f) => f.name);
     reading = names.length;
@@ -1343,26 +1547,44 @@ export function createSchedulesPage(page, h) {
   }
 
   function onKey(ev) {
-    if (ev.key === "Escape" && openItemKey) {
+    if (ev.key === "Escape" && (openItemKey || openOverflow)) {
       openItemKey = null;
+      openOverflow = null;
       confirmDeleteKey = null;
+      confirmPauseKey = null;
       render();
     }
+  }
+
+  function onResize() {
+    if (shown && tab === "calendar") render();
   }
 
   return {
     open() {
       shown = true;
       scrolledOnce = false;
+      savedScrollTop = null;
+      railExplicit = false;
       openItemKey = null;
+      openOverflow = null;
       confirmDeleteKey = null;
+      confirmPauseKey = null;
       actionError = null;
       anchor = startOfDay(nowFn());
       miniMonth = startOfMonth(anchor);
       globalThis.addEventListener?.("keydown", onKey);
+      globalThis.addEventListener?.("resize", onResize);
       if (typeof setInterval === "function") {
         clearInterval(tickTimer);
-        tickTimer = setInterval(() => { if (shown && tab === "calendar") render(); }, 60_000);
+        tickTimer = setInterval(() => {
+          if (!shown || tab !== "calendar") return;
+          render();
+          // S2: Refresh history quietly as the now-line advances so newly
+          // completed runs appear instead of vanishing behind a frozen cache.
+          const { rows } = scheduleRows(answers);
+          if (rows.length) loadHistoryBatch(rows, visit, true);
+        }, 60_000);
         tickTimer.unref?.();
       }
       readAll();
@@ -1371,8 +1593,12 @@ export function createSchedulesPage(page, h) {
       shown = false;
       ++visit;
       openItemKey = null;
+      openOverflow = null;
       confirmDeleteKey = null;
+      confirmPauseKey = null;
+      savedScrollTop = null;
       globalThis.removeEventListener?.("keydown", onKey);
+      globalThis.removeEventListener?.("resize", onResize);
       if (tickTimer) {
         clearInterval(tickTimer);
         tickTimer = null;
