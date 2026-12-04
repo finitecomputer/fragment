@@ -50,9 +50,10 @@ today, and what to do instead or what's coming.
   "publicly" is open to everyone on your tailnet, and to no one outside
   it. To show an app to outsiders, a person can copy it to Finite's
   hosted service with their own account there
-  ([operate.md](operate.md#a-public-copy-of-an-app)). That copy's code
-  and data live on Finite's service, not your box. A way to publish an
-  app from your box to Finite's hosted service in one step is planned.
+  ([operate.md](operate.md#a-public-copy-of-an-app)). That copy, and
+  whatever it stores, lives on Finite's service, not your box. A way to
+  publish an app from your box to Finite's hosted service in one step is
+  planned.
 - **Email.** Your box sends no email. When someone shares an app or a
   chat with a colleague by email, the invite waits for them in Fragment,
   so tell them: they see it when they sign in. Tell us if you need
