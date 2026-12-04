@@ -70,7 +70,8 @@ const DEFAULT_PLAN: &str = "seat";
 /// - `asleep-at-stop.json`: whose computers the last stop put to sleep, until
 ///   a start wakes them (`stop`, `wake_slept`), and its lock;
 /// - `public-inbox.sock`: the public inbox's socket, while the box runs with
-///   one (`config::PublicInbox`).
+///   one (`config::PublicInbox`);
+/// - `run.lock`: held by the one `run` on it (`hold_run`).
 ///
 /// Back all of it up, with the box stopped. Only `logs/` can be lost.
 pub struct State {
@@ -100,15 +101,45 @@ impl State {
         self.root.join(crate::config::PUBLIC_INBOX_SOCKET)
     }
 
+    pub fn run_lock(&self) -> PathBuf {
+        self.root.join("run.lock")
+    }
+
+    /// One `run` at a time on this state (FIN-1069): its lock, held while
+    /// the returned file is, or why not. A second run beside a running box
+    /// would share its data (a second OpenBao and celld on it), and its
+    /// cleanup removes every computer on the engine named for this state's
+    /// node: the running box's. So it is refused before anything starts or
+    /// is armed to clean up, never waited on. The lock goes with its
+    /// process however it ends, so a start after a crash takes it; its
+    /// file is closed across exec, so celld and OpenBao never hold it.
+    pub fn hold_run(&self) -> Result<fs::File> {
+        let path = self.run_lock();
+        let f = fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(&path).with_context(|| format!("open {}", path.display()))?;
+        match f.try_lock() {
+            Ok(()) => Ok(f),
+            Err(fs::TryLockError::WouldBlock) => anyhow::bail!(
+                "another fragment-box runs on {} (it holds {}): two would share its data, and this one's cleanup would remove the other's computers. Stop, start and restart Fragment with systemctl",
+                self.root.display(),
+                path.display()
+            ),
+            Err(fs::TryLockError::Error(e)) => Err(e).with_context(|| format!("lock {}", path.display())),
+        }
+    }
+
     /// Makes its directories, refusing a state directory inside a release
     /// (the release is replaced whole by the next one), and one that others
     /// may read.
     pub fn prepare(&self, release: &Release) -> Result<()> {
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
         let mut dirs = fs::DirBuilder::new();
         dirs.recursive(true).mode(0o700);
         dirs.create(&self.root).with_context(|| format!("make {}", self.root.display()))?;
         outside_releases(&self.root, release)?;
+        // its owner alone runs on it: another user (root, by sudo) would
+        // leave files there its owner can't open, its run's lock among them
+        let me = fs::metadata("/proc/self").context("this process's user")?.uid();
+        owned_by(&self.root, fs::metadata(&self.root)?.uid(), me)?;
         let mode = fs::metadata(&self.root)?.permissions().mode();
         anyhow::ensure!(mode & 0o077 == 0, "state_dir {} is open to others (mode {:o}): chmod 700 it, its owner the box's user", self.root.display(), mode & 0o777);
         for dir in [self.secrets(), self.openbao(), self.node(), self.logs()] {
@@ -135,6 +166,17 @@ impl State {
         // as every later start reads it: trimmed
         Ok(value)
     }
+}
+
+/// Refuses to run on a state directory whose owner (`owner`) isn't the user
+/// this runs as (`me`).
+fn owned_by(root: &Path, owner: u32, me: u32) -> Result<()> {
+    anyhow::ensure!(
+        owner == me,
+        "state_dir {} belongs to user {owner}, and this runs as user {me}: run Fragment as its owner, the service's user (systemctl), never as another or as root, whose files there its owner couldn't open",
+        root.display()
+    );
+    Ok(())
 }
 
 /// Refuses a state directory that is, by any path (a link included), inside
@@ -423,6 +465,8 @@ pub fn takes_egress_services(celld: &Path, settings: &[(String, String)]) -> Res
 pub fn run(config: &Config, release: &Release) -> Result<()> {
     let state = State { root: config.state_dir.clone() };
     state.prepare(release)?;
+    // held until the run ends: before anything starts or cleans up
+    let _running = state.hold_run()?;
     let tools = celld_tools(config, release)?;
     for slot in &config.workers_ai_slots {
         println!("fragment-box: models.{slot} is left on Workers AI, which no box has: each call to it fails");
@@ -1135,8 +1179,27 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
-    /// Goal: the box's data never lands in a release, and a state directory
-    /// others may read is refused.
+    /// Goal: one run at a time on a state, as its owner: a second hold of
+    /// its run's lock is refused while the first is held, saying why, and
+    /// taken once it is let go (a crash lets it go too); a user other than
+    /// the state's owner is refused before anything is made there.
+    #[test]
+    fn one_run_at_a_time_as_the_states_owner() {
+        let root = scratch();
+        let state = State { root: root.join("state") };
+        state.prepare(&release(&root)).unwrap();
+        let first = state.hold_run().unwrap();
+        let e = state.hold_run().unwrap_err().to_string();
+        assert!(e.contains("another fragment-box runs") && e.contains("systemctl"), "{e}");
+        drop(first);
+        let again = state.hold_run().unwrap();
+        drop(again);
+        assert!(owned_by(&state.root, 1000, 1000).is_ok());
+        let e = owned_by(&state.root, 1000, 0).unwrap_err().to_string();
+        assert!(e.contains("belongs to user 1000") && e.contains("runs as user 0"), "{e}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     /// Goal: a box takes nothing from outside its tailnet unless its config
     /// names a public inbox; with one, the proxy listens on the state
     /// directory's socket, alone in front of the platform's port, and a
@@ -1232,6 +1295,8 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Goal: the box's data never lands in a release, and a state directory
+    /// others may read is refused.
     #[test]
     fn state_lives_outside_every_release() {
         use std::os::unix::fs::PermissionsExt as _;

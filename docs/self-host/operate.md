@@ -657,7 +657,8 @@ Fragment and macrofiche are stopped.
   holds all of Fragment's data, and its `secrets/host-secret` seals every
   person's Vault: lose it and their secrets are lost.
 - Never run a second `fragment-box run` beside the service: two would
-  share one set of data. Use `systemctl` to stop, start and restart.
+  share one set of data, so the second is refused. Use `systemctl` to
+  stop, start and restart.
 - Never change files under `/opt/fragment-box/releases/`. A release is
   checked when it's made current, and replaced whole.
 
