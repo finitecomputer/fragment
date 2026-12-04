@@ -164,6 +164,7 @@ jobs:
               - crates/templates/**
               - templates/blank/**
               - templates/board/**
+              - templates/calendar/**
               - templates/calories/**
               - templates/doc/**
               - templates/inbox/**

@@ -285,7 +285,13 @@ async function lentAccounts(job) {
 async function json(job, url, init = {}) {
   const res = await job.fetch(url, init);
   if (res.status === 204) return null;
-  const body = await res.json().catch(() => null);
+  // a job's fetch answers at once: its json() is its body read, not a promise
+  let body = null;
+  try {
+    body = res.json();
+  } catch {
+    body = null;
+  }
   if (!res.ok) {
     const said = body?.error?.message ?? body?.error_description ?? `${res.status}`;
     throw new Error(res.status === 401 || res.status === 403 ? `the account refused: ${said}. Connect it again in Settings → Connections` : said);

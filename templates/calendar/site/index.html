@@ -40,7 +40,7 @@
     #none pre { text-align: left; }
 
     /* day and week: a time gutter, a column a day */
-    .days { display: grid; grid-template-columns: var(--gutter) repeat(var(--n), minmax(0, 1fr)); min-width: calc(var(--gutter) + var(--n) * 5.5rem); }
+    .days { display: grid; grid-template-columns: var(--gutter) repeat(var(--n), minmax(0, 1fr)); min-width: calc(var(--gutter) + var(--n) * 2.75rem); }
     .heads { position: sticky; top: 0; z-index: 3; background: var(--bg); border-bottom: 1px solid var(--line); }
     .head { padding: .5rem 0 .35rem; text-align: center; }
     .head .dow { color: var(--muted); font-size: .75rem; }
@@ -67,12 +67,14 @@
     .ev .when { opacity: .8; }
     .ev.declined { opacity: .55; text-decoration: line-through; }
     .chip { position: static; width: 100%; padding: 1px 6px; white-space: nowrap; text-overflow: ellipsis; }
+    .chip b { display: inline; }
     .chip.timed { background: none; box-shadow: none; padding-left: 4px; }
     .chip.timed::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 5px; border-radius: 50%; background: var(--c); }
     .draft { background: color-mix(in srgb, var(--accent) 18%, var(--bg)); box-shadow: inset 3px 0 0 var(--accent); color: var(--fg); pointer-events: none; }
 
     /* month: six weeks of days */
-    .month { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); grid-auto-rows: minmax(6.5rem, 1fr); min-height: 100%; }
+    /* the weekdays' row as tall as its words; each week's at least a few events tall */
+    .month { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); grid-template-rows: auto; grid-auto-rows: minmax(6.5rem, 1fr); min-height: 100%; }
     .month .dow { position: sticky; top: 0; z-index: 2; padding: .5rem; background: var(--bg); color: var(--muted); font-size: .75rem; text-align: center; border-bottom: 1px solid var(--line); }
     .month .day { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 4px; border-left: 1px solid var(--line); border-bottom: 1px solid var(--line); cursor: cell; }
     .month .day:nth-child(7n + 1) { border-left: 0; }
@@ -111,7 +113,8 @@
 
     @media (max-width: 720px) {
       #cals { position: absolute; inset: 0 0 0 auto; z-index: 8; background: var(--bg); box-shadow: -8px 0 24px rgba(0,0,0,.12); }
-      header h1 { order: -1; flex-basis: 100%; margin: 0 0 .25rem; }
+      header h1 { order: -2; flex: 1 1 calc(100% - 8rem); margin: 0 0 .25rem; overflow: hidden; text-overflow: ellipsis; }
+      #new { order: -1; }
       :root { --gutter: 44px; }
     }
   </style>
@@ -347,7 +350,10 @@
       if (first) {
         const hour = getComputedStyle(document.documentElement).getPropertyValue("--hour");
         const px = parseFloat(hour) || 48;
-        const h = days.some((d) => sameDay(d, Date.now())) ? Math.max(0, new Date().getHours() - 2) : 8;
+        const cals = shown();
+        const firsts = days.flatMap((d) => eventsOn(d, cals).filter((e) => !e.allDay && e.end - e.start < DAY).map((e) => new Date(Math.max(e.start, d)).getHours()));
+        const now = days.some((d) => sameDay(d, Date.now())) ? Math.max(0, new Date().getHours() - 2) : 8;
+        const h = Math.min(now, firsts.length ? Math.min(...firsts) : now);
         $("grid").scrollTop = h * px;
       } else $("grid").scrollTop = keep;
     }
@@ -379,15 +385,15 @@
         grid.append(cell);
       }
       $("grid").replaceChildren(grid);
+      $("grid").scrollTop = 0;
     }
 
     function chip(e, timed) {
       const c = el("button", `ev chip${timed ? " timed" : ""}`);
       c.type = "button";
       c.style.setProperty("--c", colorOf(e.calendar));
-      if (timed) c.append(el("span", "when", `${timeOf.format(e.start)} `));
       c.append(el("b", null, e.title || "(No title)"));
-      c.title = e.title;
+      c.title = timed ? `${timeOf.format(e.start)} ${e.title}` : e.title;
       c.onclick = (ev) => { ev.stopPropagation(); open(e, c); };
       return c;
     }
