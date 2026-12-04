@@ -90,7 +90,8 @@ scan() {
   local compared=("${PIPESTATUS[@]}")
   local matches unlisted errors bytes skipped owned verified asked
   matches=$(wc -l < "$out.tsv")
-  verified=$(wc -l < "$out.verified")
+  # a count it cannot read is no 0: `[[ $verified == 0 ]]` below then stops the image (Codex)
+  verified=$(wc -l < "$out.verified") || verified=unreadable
   # how many matches it asked a vendor about (its verification cache's misses), and for how long
   asked=$(jq -rnR '[inputs | fromjson? | select(.msg == "finished scanning") | .verification_caching // empty | "\(.Misses) asked of their vendors in \(.VerificationTimeSpentMS) ms"] | last // "none asked"' "$out.log")
   unlisted=$(wc -l < "$out.unlisted")
