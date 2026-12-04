@@ -212,6 +212,9 @@ allow-list of hosts, isn't supported. The box reaches:
 - your off-site backups' storage service;
 - Tailscale's coordination servers;
 - your hosted model provider, if you use one;
+- each provider your people connect, if you set any up
+  ([connections.md](connections.md)): its sign-in and API addresses, such
+  as `oauth2.googleapis.com`, `login.salesforce.com` and `slack.com`;
 - the public internet, for the web pages and public services your agents
   and their apps use.
 

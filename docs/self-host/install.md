@@ -923,6 +923,9 @@ must be readable by the `fragment` user alone (mode 0600). Fragment
 refuses to start without a provider or a code store, and never stands in
 for either.
 
+To let people connect Google, Salesforce or Slack, add a `connections`
+block, now or any time later: [connections.md](connections.md).
+
 Check it, as `fragment`. This reads every file the settings name, checks
 the release's files, and asks the engine, changing nothing:
 
