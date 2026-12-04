@@ -1090,7 +1090,7 @@ watching:
 7. Install the Fragment CLI on the laptop, and sign in with it:
 
    ```sh
-   mkdir -p ~/.local/bin && curl -fsSL https://github.com/finitecomputer/fragment/releases/latest/download/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
+   mkdir -p ~/.local/bin && curl -fsSL https://github.com/finitecomputer/fragment/releases/download/v0.15.26/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
    ~/.local/bin/fragment login --host https://chat.example.net
    ```
 

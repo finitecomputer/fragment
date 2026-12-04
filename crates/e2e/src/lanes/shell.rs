@@ -1646,7 +1646,7 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
             && shown["line"] == true
             && shown["folded"] == true
             && shown["install"].as_str().is_some_and(|i| {
-                i.contains("releases/latest/download/fragment-$(uname -s)-$(uname -m).tar.gz") && i.contains(&format!("fragment login --host {}", api.base))
+                i.contains(&format!("curl -fsSL {}/cli/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin", api.base)) && i.contains(&format!("fragment login --host {}", api.base))
             }),
         &shown,
     );
