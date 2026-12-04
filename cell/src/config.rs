@@ -402,13 +402,15 @@ impl Computer {
     }
 }
 
-/// What the Registry reads of its deployment (FIN-983): its release
-/// (`Release`), the two caps no one else reads, and the settings it shares
-/// with the router, which `Config`'s build takes from this one's, so the
-/// two never differ and each build parses them with one code. Not the
+/// What the Registry's own Wasm module reads of its deployment (lib.rs,
+/// "One Worker, several Wasm modules"; FIN-983): its release (`Release`),
+/// the two caps no one else reads (in its build alone), and the settings
+/// it shares with the router, which `Config`'s build takes from this one's,
+/// so the two never differ and each build parses them with one code. Not the
 /// models, the connectors, the egress list, the uploads or the operators,
 /// which it never reads.
 pub struct Registry {
+    #[cfg(feature = "registry")]
     pub release: &'static Release,
     pub test_hooks: bool,
     pub levers_scoped: bool,
@@ -416,10 +418,16 @@ pub struct Registry {
     /// `FRAGMENT_SIGNINS_PENDING_MAX`: sign-ins begun and not finished that
     /// the Registry keeps before it lets the oldest go (default
     /// `SIGNINS_PENDING_MAX_DEFAULT`).
+    #[cfg(feature = "registry")]
     pub signins_pending_max: u64,
     /// `FRAGMENT_CLI_BEGINS_PER_IP_MINUTE`: CLI codes one address may ask
     /// for a minute (default `CLI_BEGINS_PER_IP_MINUTE_DEFAULT`).
+    #[cfg(feature = "registry")]
     pub cli_begins_per_ip_minute: u32,
+    /// `FRAGMENT_EGRESS_LOCAL=allow`, as `Config`'s: a connection's token
+    /// exchange may reach a local endpoint (dev's and the e2e's fleets).
+    #[cfg(feature = "registry")]
+    pub egress_local: bool,
     workos: Option<WorkOsConfig>,
     /// As `Config`'s.
     pub stripe: Option<StripeConfig>,
@@ -429,9 +437,11 @@ pub struct Registry {
     platform_url: String,
 }
 
+#[cfg(feature = "registry")]
 static REGISTRY: OnceLock<Registry> = OnceLock::new();
 
 impl Registry {
+    #[cfg(feature = "registry")]
     /// The isolate's (`REGISTRY`): built once, from `env`'s variables, as
     /// `Config::from_env` keeps its own.
     pub fn from_env(env: &Env) -> &'static Registry {
@@ -444,23 +454,29 @@ impl Registry {
     /// (which `Config` keeps, and it does not).
     fn build(env: &Env) -> (Registry, Option<fragment_core::levers::TestSecret>) {
         let host_label_suffix = host_label_suffix(env);
-        let levers_fleet = levers_fleet(egress_local(env), host_label_suffix.is_some());
+        let local = egress_local(env);
+        let levers_fleet = levers_fleet(local, host_label_suffix.is_some());
         let test_secret = test_secret(env, levers_fleet);
         let registry = Registry {
+            #[cfg(feature = "registry")]
             release: Release::from_env(env),
             test_hooks: test_secret.is_some(),
             levers_scoped: levers_scoped(test_secret.as_ref(), levers_fleet),
             providers: providers(env),
+            #[cfg(feature = "registry")]
             signins_pending_max: var(env, "FRAGMENT_SIGNINS_PENDING_MAX")
                 .and_then(|s| s.parse::<u64>().ok())
                 .filter(|n| *n >= 1)
                 // the registry counts rows as i64; a larger setting means "no cap to speak of"
                 .map(|n| n.min(i64::MAX as u64))
                 .unwrap_or(fragment_proto::limits::SIGNINS_PENDING_MAX_DEFAULT),
+            #[cfg(feature = "registry")]
             cli_begins_per_ip_minute: var(env, "FRAGMENT_CLI_BEGINS_PER_IP_MINUTE")
                 .and_then(|s| s.parse::<u32>().ok())
                 .filter(|n| *n >= 1)
                 .unwrap_or(fragment_proto::limits::CLI_BEGINS_PER_IP_MINUTE_DEFAULT),
+            #[cfg(feature = "registry")]
+            egress_local: local,
             workos: workos(env),
             stripe: stripe(env),
             mail_from: mail_from(env),
@@ -471,30 +487,36 @@ impl Registry {
         (registry, test_secret)
     }
 
+    #[cfg(feature = "registry")]
     /// As `Config::host_label_suffix`.
     pub fn host_label_suffix(&self) -> &str {
         self.host_label_suffix.as_deref().unwrap_or("")
     }
 
+    #[cfg(feature = "registry")]
     /// As `Config::stripe`.
     pub fn stripe(&self) -> CellResult<&StripeConfig> {
         configured_stripe(&self.stripe)
     }
 
+    #[cfg(feature = "registry")]
     /// As `Config::stripe_deployment`.
     pub fn stripe_deployment(&self) -> &str {
         &self.platform_url
     }
 
+    #[cfg(feature = "registry")]
     pub fn workos(&self) -> CellResult<&WorkOsConfig> {
         configured_workos(&self.workos)
     }
 
+    #[cfg(feature = "registry")]
     /// As `Config::platform`.
     pub fn platform(&self) -> String {
         self.platform_url.clone()
     }
 
+    #[cfg(feature = "registry")]
     /// As `Config::mailing`.
     pub fn mailing(&self) -> Mailing<'_> {
         Mailing { from: self.mail_from.as_ref(), url: self.mail_url.as_deref(), test_hooks: self.test_hooks }
@@ -537,6 +559,7 @@ impl Connecting for Computer {
     }
 }
 
+#[cfg(feature = "registry")]
 impl Connecting for Registry {
     fn catalog(&self) -> &fragment_core::catalog::Catalog {
         &self.providers

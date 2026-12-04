@@ -89,7 +89,7 @@ Paul's sign-off before you break it.
 - `cell/`: Rust Worker and JS shims; `cell/shell/`: platform pages. The
   same crate built with `--no-default-features --features admin` is the
   operators' admin Worker (`cell/src/admin.rs`, `cell/wrangler.admin.jsonc`),
-  and with `search_index` or `computer` that object's own Wasm module in the
+  and with `search_index`, `computer` or `registry` that object's own Wasm module in the
   cell's Worker (`docs/cloudflare-v1.md`, decision 72).
 - `cli/`: CLI; `xtask/`: build, check, dev, e2e, deployment tooling.
 - `crates/proto`: wire types; `crates/core`: pure logic and state machines;

@@ -92,6 +92,7 @@ pub(crate) async fn token(env: &Env, person: &str, provider: &str, ask: &TokenAs
 
 /// A callback's grant kept in `person`'s Vault (`held_connections::land`):
 /// what came of it.
+#[cfg(feature = "registry")]
 pub(crate) async fn import(env: &Env, person: &str, provider: &str, import: &HeldImport) -> CellResult<Imported> {
     let word: String = crate::routed::ask_object(env, "VAULT", person, &path("import", provider)?, import).await?;
     Ok(match word.as_str() {

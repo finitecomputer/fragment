@@ -970,8 +970,9 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   should every fragment need all this machinery"), and the move's code
   is removed (FIN-463's debt entry). An object leaves as a Wasm module
   of its own in the cell's Worker (decision 72): SearchIndex first
-  (FIN-993), then the Computer (FIN-986), its egress staying the cell's;
-  next the Migrations object and the export's archive builder.
+  (FIN-993), then the Computer (FIN-986), its egress staying the cell's,
+  then the Registry (FIN-983); next the Migrations object and the
+  export's archive builder.
 
 ## The admin Worker deploys after the cell, not with it
 
