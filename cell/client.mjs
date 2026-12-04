@@ -253,7 +253,7 @@ function connect() {
   ws.onmessage = (event) => {
     const m = JSON.parse(event.data);
     if (m.type === "hello") {
-      hello = { id: m.id, principal: m.principal, role: m.role, platform: m.platform, limits: m.limits };
+      hello = { id: m.id, principal: m.principal, role: m.role, platform: m.platform, limits: m.limits, inbox: m.inbox };
       present.clear();
       for (const p of m.presence) present.set(p.id, p);
       helloWaiters.splice(0).forEach((resolve) => resolve(hello));
@@ -445,9 +445,11 @@ export function closed(handler) {
 }
 
 /// Who this page is to the fragment: { id, principal, role, platform,
-/// limits } (`platform` the platform's origin, the one page that frames it
-/// with its person's session; `limits` as `limits()` reads them), once the
-/// socket's hello comes. `me({ email: true })` adds `email` for a signed-in
+/// limits, inbox } (`platform` the platform's origin, the one page that
+/// frames it with its person's session; `limits` as `limits()` reads them;
+/// `inbox`, where it isn't the platform, the origin outside senders reach
+/// apps' inboxes at: a self-hosted box's public inbox), once the socket's
+/// hello comes. `me({ email: true })` adds `email` for a signed-in
 /// member, as `__people` gives it (a member's, to a member: decision 48),
 /// none for an anonymous visitor, a link holder or an agent: one more ask,
 /// so a page that only needs its role does not wait on it.

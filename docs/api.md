@@ -2397,7 +2397,10 @@ between two changes to the fragment, one at a time per id (429
 - `presence.set(data)` (changes within 150 ms sent as one), `presence.on(fn)`.
 - `blob(file, {name?, type?})` → `{sha256, size, type, name}`, uploaded as
   an editor.
-- `me({email?})` → the hello's `{id, principal, role, platform, limits}`;
+- `me({email?})` → the hello's `{id, principal, role, platform, limits,
+  inbox?}` (`inbox`: where outside senders reach apps' inboxes, on a
+  deployment whose isn't the platform's origin: a self-hosted box's public
+  inbox, `FRAGMENT_INBOX_URL`; a status's `urls.inbox` says the same);
   with `email: true`, and `email` for a signed-in member: `__people`'s
   answer for their own id (decision 48), asked once a principal and
   waited on at most 5 s (else none); an anonymous visitor, a link holder
