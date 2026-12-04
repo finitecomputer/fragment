@@ -87,16 +87,18 @@ scan() {
   local split=$?
   sort -u "$out.checked" | comm -23 - "$work/allowed.tsv" > "$out.unlisted"
   local compared=("${PIPESTATUS[@]}")
-  local matches unlisted errors bytes skipped owned verified
+  local matches unlisted errors bytes skipped owned verified asked
   matches=$(wc -l < "$out.tsv")
   verified=$(wc -l < "$out.verified")
+  # how many matches it asked a vendor about (its verification cache's misses), and for how long
+  asked=$(jq -rnR '[inputs | fromjson? | select(.msg == "finished scanning") | .verification_caching // empty | "\(.Misses) asked of their vendors in \(.VerificationTimeSpentMS) ms"] | last // "none asked"' "$out.log")
   unlisted=$(wc -l < "$out.unlisted")
   owned=$(wc -l < "$out.own")
   errors=$(jq -nR '[inputs | fromjson? | select(((.level // "") | startswith("error")) or has("error"))] | length' "$out.log")
   bytes=$(jq -nR '[inputs | fromjson? | select(.msg == "finished scanning") | .bytes] | last // empty' "$out.log")
   skipped=$(jq -nR '[inputs | fromjson? | select((.msg // "") | ascii_downcase | test("^skipping (file|archive file|directory|symlink)"))] | length' "$out.log")
   cat "$out.tsv" >> "$work/all.tsv"
-  echo "$image, $what: exit $code, ${bytes:-no} bytes read, ${errors:-unreadable} errors, ${skipped:-unreadable} files skipped (logged), $matches matches, $verified verified, $owned in own builds, $unlisted not on the list"
+  echo "$image, $what: exit $code, ${bytes:-no} bytes read, ${errors:-unreadable} errors, ${skipped:-unreadable} files skipped (logged), $matches matches, $verified verified ($asked), $owned in own builds, $unlisted not on the list"
   # a verified match, a live credential: as the list would name it, never its value
   sort -u "$out.verified" | awk -F'\t' -v at="$image, $what" '{ print "::error title=secret scan: a live credential::" at ": " $1 " " $2 " " $3 }'
   # each own build's match, as the list would name it, passed by own-builds.txt
