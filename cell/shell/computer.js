@@ -271,9 +271,13 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       counting.push({ u: n.until, line });
       copy.append(line);
     }
-    if (failed.has(n.id)) copy.append(el("p", null, failed.get(n.id).said));
     if (n.detail) copy.append(el("p", "notice-detail", n.detail));
     if (n.field) copy.append(fieldOf(n));
+    // why its last action failed, drawn as a failure under its field (what
+    // a Save refused: a Vault ask's paste), else under its words: never a
+    // line like its own, which a person reads past (2026-12-04: a Vault
+    // refused a paste on production, and no error was seen)
+    if (failed.has(n.id)) copy.append(el("p", "notice-failed", failed.get(n.id).said));
     (n.actions ?? []).forEach((a, i) => actions.append(actionOf(n, a, i === 0)));
     // its picture (an agent's), a platform path; one that won't load goes
     if (n.image) {
