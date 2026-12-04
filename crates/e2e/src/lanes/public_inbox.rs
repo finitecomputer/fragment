@@ -194,20 +194,25 @@ pub fn public_inbox(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "hello": before_hello, "status": before_status, "bind": [before_bind.status, before_bind.text] }),
     );
     s.stop()?;
-    let started = s.start_with_public_inbox();
-    let checked = (|| -> Result<()> {
-        let api = started?;
-        let (with_hello, with_status) = named(&api)?;
-        let with_bind = bind(&api)?;
-        s.ok(
-            "a box with its public inbox tells pages (the live hello's inbox) and the CLI (a status's urls.inbox) where senders reach its apps' inboxes, and its connectors allow Slack's door",
-            with_hello == PUBLIC_INBOX_ORIGIN && with_status == PUBLIC_INBOX_ORIGIN && !with_bind.text.contains("does not allow"),
-            json!({ "hello": with_hello, "status": with_status, "bind": [with_bind.status, with_bind.text] }),
-        );
-        Ok(())
-    })();
+    // a start that failed leaves no node to stop, and says why itself
+    let checked = match s.start_with_public_inbox() {
+        Ok(api) => {
+            let checked = (|| -> Result<()> {
+                let (with_hello, with_status) = named(&api)?;
+                let with_bind = bind(&api)?;
+                s.ok(
+                    "a box with its public inbox tells pages (the live hello's inbox) and the CLI (a status's urls.inbox) where senders reach its apps' inboxes, and its connectors allow Slack's door",
+                    with_hello == PUBLIC_INBOX_ORIGIN && with_status == PUBLIC_INBOX_ORIGIN && !with_bind.text.contains("does not allow"),
+                    json!({ "hello": with_hello, "status": with_status, "bind": [with_bind.status, with_bind.text] }),
+                );
+                Ok(())
+            })();
+            s.stop()?;
+            checked
+        }
+        Err(e) => Err(e.context("starting the node as a box with its public inbox")),
+    };
     // the node as the sections after expect it
-    s.stop()?;
     s.start(false)?;
     checked
 }
