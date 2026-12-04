@@ -269,7 +269,9 @@ impl Prefix {
     }
 
     /// One `activate` or `rollback` at a time on a prefix: another is
-    /// refused while this is held, never waited on.
+    /// refused while this is held, never waited on. A process started while
+    /// it is held holds it too, until its exec: so no test beside these
+    /// starts one (crates/box/tests/egress.rs, FIN-1061).
     fn lock(&self) -> Result<fs::File> {
         let f = fs::File::open(&self.0).with_context(|| format!("open {}", self.0.display()))?;
         match f.try_lock() {
