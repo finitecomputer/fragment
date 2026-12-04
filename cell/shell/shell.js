@@ -2390,9 +2390,23 @@ function leaveHistory() {
 $("history-link").onclick = () => openHistory();
 
 // ---- the Schedules page (schedules-page.js): every scheduled job across
-// the person's own fragments, read-only, in the work area as History is ----
+// the person's own fragments — Calendar (Day / Week / Month) and List views,
+// past run history, Pause / Resume / Delete, and Ask about your week ----
 const schedulesPage = createSchedulesPage($("schedules-page"), {
-  api, el, seg, art: (name) => iconOf(name), named, fragments: () => state.fragments, openApp, leaveSidebar,
+  api,
+  el,
+  seg,
+  art: (name) => iconOf(name),
+  named,
+  titleOf,
+  colorOf: (name) => colorOf(agentOf(name) ?? name),
+  fragments: () => state.fragments,
+  openApp,
+  openChat,
+  askAgent: (text) => composeApp(text),
+  openBilling: () => openSettings(),
+  isNarrow: () => layout.narrow,
+  leaveSidebar,
 });
 function openSchedules(push = true) {
   if (push) at(SCHEDULES);

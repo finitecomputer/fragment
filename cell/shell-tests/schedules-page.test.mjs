@@ -174,3 +174,141 @@ test("no fragment to ask: one line, at once", () => {
   assert.equal(t.calls.length, 0);
   assert.equal(t.empty(), "No schedules");
 });
+
+function richPage(fragments, fixedNow) {
+  const calls = [];
+  const asked = [];
+  const chats = [];
+  let billingOpened = 0;
+  const h = {
+    api: (method, path, body) => new Promise((ok, fail) => calls.push({ method, path, body, ok, fail })),
+    el: (tag, cls, text) => new Node(tag, cls, text),
+    seg: (s) => s,
+    art: () => new Node("span", "app-icon"),
+    named: (node, name, make = (t) => t) => ((node.textContent = make(`Title of ${name}`)), node),
+    titleOf: (name) => `Title of ${name}`,
+    fragments: () => fragments,
+    openApp() {},
+    openChat: (c) => chats.push(c),
+    askAgent: (text) => asked.push(text),
+    openBilling: () => { billingOpened++; },
+    now: () => fixedNow,
+    leaveSidebar() {},
+  };
+  const root = new Node("section");
+  const p = createSchedulesPage(root, h);
+  const settlePending = (match, value) => {
+    for (const c of calls.filter((c) => !c.done && match(c))) {
+      c.done = true;
+      c.ok(value);
+    }
+  };
+  const failPending = (match, err) => {
+    for (const c of calls.filter((c) => !c.done && match(c))) {
+      c.done = true;
+      c.fail(err);
+    }
+  };
+  return { p, root, calls, asked, chats, billingOpened: () => billingOpened, settlePending, failPending };
+}
+
+test("calendar separates Repeating Band (>4/day) from timed pins, never projects before now, and marks recorded failures", async () => {
+  // Wed Dec 9 2026 11:15 local
+  const fixedNow = new Date(2026, 11, 9, 11, 15).getTime();
+  const t = richPage([{ name: "ada", kind: "agent", role: "owner" }, { name: "feeds", kind: "app", role: "owner" }], fixedNow);
+  t.p.open();
+  t.settlePending((c) => c.path === "/api/f/ada/schedules", {
+    schedules: [routine(1, "Morning brief", fixedNow + 3600_000, { cron: "0 15 * * *" })],
+  });
+  t.settlePending((c) => c.path === "/api/f/ada/triggers", { triggers: [] });
+  t.settlePending((c) => c.path === "/api/f/feeds/schedules", { schedules: [] });
+  t.settlePending((c) => c.path === "/api/f/feeds/triggers", {
+    triggers: [
+      { cron: "*/5 * * * *", run: "sync_feeds", said: "every 5 minutes", paused: false, nextAt: fixedNow + 300_000 },
+      { channel: "inbox", run: "sync_feeds", paused: false },
+    ],
+  });
+  await settle();
+  // Settle background history reads: one failed app run on Tue + one blocked run (must not count as failure)
+  const tueFail = new Date(2026, 11, 8, 13, 25).getTime();
+  t.settlePending((c) => c.path.includes("/runs?op=sync_feeds&limit="), {
+    runs: [
+      { id: "r1", via: "cron", trigger: "*/5 * * * *", status: "held", createdAt: tueFail, finishedAt: tueFail + 500, error: "503 upstream" },
+      { id: "r2", via: "cron", trigger: "*/5 * * * *", status: "blocked", createdAt: tueFail + 300_000, finishedAt: tueFail + 300_000 },
+    ],
+  });
+  t.settlePending((c) => c.path.includes("/runs?op=sync_feeds&status=held"), { runs: [] });
+  t.settlePending((c) => c.path.includes("/channels/tasks"), {
+    records: [{ seq: 1, at: tueFail, dueAt: tueFail, scheduleId: 1, author: "platform", kind: "message", body: { kind: "routine", text: "Morning brief", chat: "c" } }],
+  });
+  await settle();
+
+  const repeatBars = walk(t.root).filter((n) => n.className.includes("schedules-repeat-bar"));
+  assert.equal(repeatBars.length, 1, "5-min app cron lands in Repeating Band");
+  assert.equal(repeatBars[0].dataset.key, "cron:feeds:sync_feeds:*/5 * * * *");
+  const failPill = walk(repeatBars[0]).find((n) => n.className === "schedules-fail-pill");
+  assert.equal(failPill?.textContent, "! 1 failed", "only held run counts as failure, not blocked");
+
+  // Click the app cron Repeating Band bar: popover warns about channel trigger & has NO Delete button
+  repeatBars[0].onclick();
+  const pop = walk(t.root).find((n) => n.className === "schedules-popover");
+  assert.equal(pop.hidden, false);
+  const popTexts = walk(pop).map((n) => n.textContent);
+  assert.ok(popTexts.some((s) => s.includes("channel trigger on inbox")), "warns pausing op affects other triggers");
+  assert.ok(!popTexts.includes("Delete"), "code-declared app cron has no Delete button");
+
+  // Pause app cron calls POST /api/f/feeds/pause
+  const pauseBtn = walk(pop).find((n) => n.textContent === "Pause sync_feeds");
+  pauseBtn.onclick();
+  const pauseCall = t.calls.find((c) => c.method === "POST" && c.path === "/api/f/feeds/pause");
+  assert.deepEqual(pauseCall?.body, { op: "sync_feeds", paused: true });
+  t.p.close();
+});
+
+test("routine popover supports pause, 402 billing error, inline delete confirmation, and bottom ask composer", async () => {
+  const fixedNow = new Date(2026, 11, 9, 11, 15).getTime();
+  const t = richPage([{ name: "ada", kind: "agent", role: "owner" }], fixedNow);
+  t.p.open();
+  t.settlePending((c) => c.path === "/api/f/ada/schedules", {
+    schedules: [routine(42, "Check inbox", undefined, { cron: "0 16 * * *", paused: true })],
+  });
+  t.settlePending((c) => c.path === "/api/f/ada/triggers", { triggers: [] });
+  await settle();
+  t.settlePending((c) => c.path.includes("/channels/tasks"), { records: [] });
+  await settle();
+
+  // Paused ghost pin appears on future slots while Show paused is ON
+  const ghostPins = walk(t.root).filter((n) => n.className.includes("schedules-pin") && n.className.includes("is-paused"));
+  assert.ok(ghostPins.length > 0, "paused schedule renders as dashed ghost on future slots");
+
+  // Open popover and attempt Resume -> 402 spending limit shows Open billing link
+  ghostPins[0].onclick();
+  const pop = walk(t.root).find((n) => n.className === "schedules-popover");
+  const resumeBtn = walk(pop).find((n) => n.textContent === "Resume routine");
+  resumeBtn.onclick();
+  const putCall = t.calls.find((c) => c.method === "PUT" && c.path === "/api/f/ada/schedules/42");
+  assert.deepEqual(putCall?.body, { paused: false });
+  t.failPending((c) => c === putCall, Object.assign(new Error("Spending limit reached"), { status: 402 }));
+  await settle();
+  const billingBtn = walk(pop).find((n) => n.textContent === "Open billing");
+  assert.ok(billingBtn, "402 shows billing link");
+  billingBtn.onclick();
+  assert.equal(t.billingOpened(), 1);
+
+  // Inline delete confirmation -> DELETE /api/f/ada/schedules/42
+  walk(pop).find((n) => n.textContent === "Delete").onclick();
+  assert.ok(walk(pop).some((n) => n.textContent === "Delete this series?"));
+  walk(pop).find((n) => n.textContent === "Delete").onclick();
+  const delCall = t.calls.find((c) => c.method === "DELETE" && c.path === "/api/f/ada/schedules/42");
+  assert.ok(delCall, "confirmed delete calls DELETE /schedules/42");
+
+  // Bottom Ask composer calls askAgent without auto-sending
+  const askForm = walk(t.root).find((n) => n.className === "schedules-ask");
+  const askInput = walk(askForm).find((n) => n.className === "schedules-ask-input");
+  askInput.value = "Move Check inbox to 9am";
+  askForm.onsubmit({ preventDefault() {} });
+  assert.equal(t.asked.length, 1);
+  assert.match(t.asked[0], /About my schedules/);
+  assert.match(t.asked[0], /Move Check inbox to 9am/);
+  t.p.close();
+});

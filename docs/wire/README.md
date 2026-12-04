@@ -502,9 +502,11 @@ out. One record in a channel. Records are appended by the platform (`events`, `o
 | `author` | [`Author`](#author) or `null` | optional | Who wrote it, as the platform stamped it as it appended it. Absent on a record stored before the stamp, which reads as it did. |
 | `body` | `any` | required | The JSON text the cell stored, passed through as it is: the cell neither parses a body it just wrote nor one it reads back. |
 | `channel` | `string` | required |  |
+| `dueAt` | `integer` or `null` | optional | The scheduled minute (Unix ms, UTC) this firing was due for (FIN-1099). Absent on any other record. |
 | `kind` | `string` | required |  |
 | `mandate` | `string` or `null` | optional | Proof that its asker asked the agent reading it (docs/api.md, "Who asked: mandates"): on a channel read by an agent member as itself, a record a person wrote to it (or a door relayed for them, or a schedule fired for them) carries one, which its calls carry in place of `for`. Absent elsewhere. |
 | `principal` | `string` | required | npub, `anon:…`, or `platform` |
+| `scheduleId` | `integer` or `null` | optional | The schedule id that fired this record (`fragment_core::schedule::fire_key`), when it was appended by a scheduled record firing (FIN-1099). Absent on any other record. |
 | `seq` | `integer` | required |  |
 
 ### `CodeStatus`

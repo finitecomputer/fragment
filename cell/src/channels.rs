@@ -232,6 +232,9 @@ struct RecordRow {
     /// Whose ask the platform wrote it for (a schedule's fire: Fragment
     /// step 15); `None` on any other.
     asker: Option<String>,
+    /// What keyed the write (`schedule:<id>:<due>` for a scheduled record
+    /// firing, `post:…` for a post, `<ledger>#<run>` for a mutation effect).
+    op: Option<String>,
     kind: String,
     body: String,
 }
@@ -246,7 +249,11 @@ impl RecordRow {
             None => None,
             Some(name) => Some(Author::parse(name).ok_or_else(|| CellError::host(format!("record {}#{}: its stored author {name:?} does not decode", self.channel, self.seq)))?),
         };
-        Ok(ChannelRecord { principal: npub::display(&self.principal), author, channel: self.channel, seq: self.seq, at: self.at, kind: self.kind, body, asker: self.asker, mandate: None })
+        let (schedule_id, due_at) = match (author, self.op.as_deref()) {
+            (Some(Author::Platform) | None, Some(op)) => fragment_core::schedule::fired_from(op).map_or((None, None), |(id, due)| (Some(id), Some(due))),
+            _ => (None, None),
+        };
+        Ok(ChannelRecord { principal: npub::display(&self.principal), author, channel: self.channel, seq: self.seq, at: self.at, kind: self.kind, body, asker: self.asker, mandate: None, schedule_id, due_at })
     }
 }
 
@@ -349,7 +356,11 @@ impl FragmentCell {
                 vec![channel.into(), channel.into(), SqlStorageValue::Integer(kept)],
             )?;
         }
-        let record = ChannelRecord { channel: channel.to_string(), seq, at: now, principal: npub::display(principal), author: Some(author), kind: kind.to_string(), body: raw, asker: asker.map(str::to_string), mandate: None };
+        let (schedule_id, due_at) = match (author, op) {
+            (Author::Platform, Some((key, _))) => fragment_core::schedule::fired_from(key).map_or((None, None), |(id, due)| (Some(id), Some(due))),
+            _ => (None, None),
+        };
+        let record = ChannelRecord { channel: channel.to_string(), seq, at: now, principal: npub::display(principal), author: Some(author), kind: kind.to_string(), body: raw, asker: asker.map(str::to_string), mandate: None, schedule_id, due_at };
         // the asks it hands its agents, in this step: someone else's waits
         // for its agent fragment to hold it (asks.rs), told in `published`
         let gated = self.asks_noted(&record)?;
@@ -433,7 +444,7 @@ impl FragmentCell {
     /// longer keeps is none. The caller checked the channel's read role.
     pub(crate) fn channel_newest(&self, channel: &str) -> CellResult<ChannelNewest> {
         let rows: Vec<RecordRow> = self.typed(
-            "SELECT r.channel, r.seq, r.at, r.principal, r.author, r.kind, r.body FROM newest n JOIN records r ON r.channel = n.channel AND r.seq = n.seq
+            "SELECT r.channel, r.seq, r.at, r.principal, r.author, r.asker, r.op, r.kind, r.body FROM newest n JOIN records r ON r.channel = n.channel AND r.seq = n.seq
              WHERE n.channel = ? ORDER BY n.seq DESC LIMIT ?",
             vec![channel.into(), SqlStorageValue::Integer(limits::NEWEST_KEPT_MAX as i64)],
         )?;
@@ -540,7 +551,7 @@ impl FragmentCell {
             return Ok((record, true));
         }
         let rows: Vec<RecordRow> = self.typed(
-            "SELECT channel, seq, at, principal, author, asker, kind, body FROM records WHERE op = ? AND idx = ?",
+            "SELECT channel, seq, at, principal, author, asker, op, kind, body FROM records WHERE op = ? AND idx = ?",
             vec![key.into(), SqlStorageValue::Integer(index)],
         )?;
         // the insert conflicted on (op, idx), so a row holds them, and one effect names one channel
@@ -895,7 +906,7 @@ impl FragmentCell {
     /// the poster reusing an id (409), as a call with another input is.
     fn posted(&self, key: &str, channel: &str, body: &Value) -> CellResult<ChannelRecord> {
         let rows: Vec<RecordRow> =
-            self.typed("SELECT channel, seq, at, principal, author, asker, kind, body FROM records WHERE op = ? AND idx = ?", vec![key.into(), SqlStorageValue::Integer(POST_INDEX)])?;
+            self.typed("SELECT channel, seq, at, principal, author, asker, op, kind, body FROM records WHERE op = ? AND idx = ?", vec![key.into(), SqlStorageValue::Integer(POST_INDEX)])?;
         // the append conflicted on (op, idx), so a row holds them
         let record = rows.into_iter().next().ok_or_else(|| CellError::host(format!("post {key} conflicted, and no record holds it")))?.record()?;
         let stored: Value = crate::json_text(record.body.get()).map_err(|e| CellError::host(format!("post {key}: its stored body is not JSON: {e}")))?;
@@ -969,7 +980,7 @@ impl FragmentCell {
     /// A page of records after `after`.
     pub(crate) fn read_channel(&self, channel: &str, after: i64, limit: usize) -> CellResult<Vec<ChannelRecord>> {
         let rows: Vec<RecordRow> = self.typed(
-            "SELECT channel, seq, at, principal, author, asker, kind, body FROM records WHERE channel = ? AND seq > ? ORDER BY seq LIMIT ?",
+            "SELECT channel, seq, at, principal, author, asker, op, kind, body FROM records WHERE channel = ? AND seq > ? ORDER BY seq LIMIT ?",
             vec![channel.into(), SqlStorageValue::Integer(after), SqlStorageValue::Integer(limit.clamp(1, limits::CHANNEL_PAGE) as i64)],
         )?;
         rows.into_iter().map(RecordRow::record).collect()
@@ -1151,9 +1162,9 @@ impl FragmentCell {
     /// or before it, descending (`back`).
     fn read_batch(&self, channel: &str, cursor: i64, back: bool, n: usize) -> CellResult<Vec<ChannelRecord>> {
         let q = if back {
-            "SELECT channel, seq, at, principal, author, asker, kind, body FROM records WHERE channel = ? AND seq < ? ORDER BY seq DESC LIMIT ?"
+            "SELECT channel, seq, at, principal, author, asker, op, kind, body FROM records WHERE channel = ? AND seq < ? ORDER BY seq DESC LIMIT ?"
         } else {
-            "SELECT channel, seq, at, principal, author, asker, kind, body FROM records WHERE channel = ? AND seq > ? ORDER BY seq LIMIT ?"
+            "SELECT channel, seq, at, principal, author, asker, op, kind, body FROM records WHERE channel = ? AND seq > ? ORDER BY seq LIMIT ?"
         };
         let rows: Vec<RecordRow> = self.typed(q, vec![channel.into(), SqlStorageValue::Integer(cursor), SqlStorageValue::Integer(n as i64)])?;
         rows.into_iter().map(RecordRow::record).collect()
