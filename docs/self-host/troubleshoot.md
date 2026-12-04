@@ -245,8 +245,8 @@ journalctl -u sandcastle-engine -o cat \
 
 **Fix:** set `front_door` in `/etc/sandcastle/engine.json`
 ([Step 4](install.md#step-4-the-sandcastle-engine)), or fix nginx. If
-the engine ignores the setting, build it again at the commit Finite
-gives you first. Then, in the box, stop Fragment, restart the engine,
+the engine ignores the setting, build it again at the commit your
+Fragment release's notes name first. Then, in the box, stop Fragment, restart the engine,
 and start Fragment again:
 
 ```sh

@@ -220,7 +220,8 @@ The engine starts each agent's computer as a microVM. In the box, follow
 sandcastle's `docs/mac.md` (github.com/finitecomputer/sandcastle, branch
 `main`), steps 4 to 6:
 
-- build sandcastle from `main` at the commit Finite gives you, and
+- build sandcastle from `main` at the commit your Fragment release's
+  notes name ([Step 6](#step-6-fragment)), and
   libkrun and libkrunfw at its pins;
 - install them owned by root under `/opt/sandcastle`;
 - run the engine as the `sandcastle-engine` systemd service.
@@ -276,7 +277,7 @@ sandcastle-engine`. No agent's computer is awake yet, so nothing stops.
   /var/lib/sandcastle/engine.sock`, then `front door:
   chat.example.net, door.example.net, code.example.net, *.apps.example.net;
   443 to 127.0.0.1:8443`. An engine built without `front_door` says neither
-  this nor `no front door`: build it from the commit Finite gives you;
+  this nor `no front door`: build it from the commit the release's notes name;
 - `sudo grep -c page_reporting /etc/sandcastle/engine.json` prints `0`;
 - the driver's `boot --n 5` (`docs/mac.md` step 6) reports
   `start_to_ready_ms`, and its `exec` says `"pass": true`.
@@ -293,15 +294,19 @@ version` names the celld the release carries.
 
 ## Step 6. Fragment
 
-Finite gives you each Fragment release as a file,
-`fragment-box-<version>-linux-aarch64.tar.gz`, and its checksum, the same
-name ending `.sha256`. A release holds everything Fragment runs: Fragment
+Each Fragment release is on
+[github.com/finitecomputer/fragment/releases](https://github.com/finitecomputer/fragment/releases),
+named `box-` and its date (for example `box-2026.12.04`). Download its
+file, `fragment-box-<version>-linux-aarch64.tar.gz`, and its checksum, the
+same name ending `.sha256`. Its notes name the sandcastle commit to build
+([Step 4](#step-4-the-sandcastle-engine)) and the macrofiche commit
+(below). A release holds everything Fragment runs: Fragment
 itself, celld, OpenBao (which keeps Fragment's own secrets) and the
 name of the agents' system image, which Finite builds for your box's
 architecture and the box downloads at its first start. It holds none of
 your data.
 
-In the box, copy both files into `~/fragment-box/`, then check and unpack
+In the box, put both files in `~/fragment-box/`, then check and unpack
 the release under `/opt/fragment-box/releases/`, and make it current:
 
 ```sh
@@ -338,7 +343,8 @@ the release's version, and the celld it carries.
 **The code store, macrofiche.** Every app's source and history is git,
 kept in the box by macrofiche. It runs as the `fragment` user, as a
 service of its own, so restarting Fragment never restarts it. In the
-box, build it and its own copy of git at the commit Finite gives you:
+box, build it and its own copy of git at the commit the release's notes
+name:
 
 ```sh
 sudo apt-get install -y zlib1g-dev
@@ -414,7 +420,8 @@ refuses to.
   service runs: `~/fragment-box/bin/macrofiche serve --config
   ~/fragment-box/macrofiche/macrofiche.json` exits with `macrofiche.lock
   is held`. If it starts serving instead, stop it (Ctrl-C): that
-  macrofiche is older than the commit Finite gives, so build that commit.
+  macrofiche is older than the commit the release's notes name, so build
+  that commit.
 
 ## Step 7. Names, DNS and the certificate
 
