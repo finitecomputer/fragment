@@ -102,6 +102,9 @@ WORKDIR /opt
             ("a second writer, relative to its WORKDIR", at_end("WORKDIR /usr/local/bin\nCOPY --from=downloads /tool fragment"), "another copy"),
             ("a second writer into its directory", at_end("COPY --from=downloads /fragment /usr/local/bin/"), "another copy"),
             ("no copy in", CLEAN.replacen("COPY --from=cli /out/fragment /usr/local/bin/fragment\n", "", 1), "is not copied"),
+            ("a mount's type given twice, secret last", after_workdir("RUN --mount=type=cache,id=c,type=secret true"), "twice"),
+            ("a WORKDIR from a variable, then a relative copy", at_end("WORKDIR $BIN\nCOPY --from=downloads /tool fragment"), "depends on a variable"),
+            ("a destination from a variable", at_end("COPY --from=downloads /tool ${DEST}"), "depends on a variable"),
         ] {
             let found = problems(&dockerfile, &cli());
             assert!(found.iter().any(|p| p.contains(says)), "{what}: expected a problem saying {says:?}, found {found:?}");

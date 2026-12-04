@@ -62,7 +62,12 @@ impl Step {
     }
 }
 
+/// `path` against `base`, normalized; "$" when either holds a variable,
+/// which this cannot resolve (Codex's second round on #1708).
 fn joined(base: &str, path: &str) -> String {
+    if path.contains('$') || (base.contains('$') && !path.starts_with('/')) {
+        return String::from("$");
+    }
     let full = if path.starts_with('/') { path.to_string() } else { format!("{}/{path}", base.trim_end_matches('/')) };
     let mut parts: Vec<&str> = Vec::new();
     for p in full.split('/') {
@@ -151,7 +156,7 @@ fn copy_parts(step: &Step) -> (Vec<String>, Vec<String>, String) {
     let Some((dest, sources)) = args.split_last() else { return (flags, Vec::new(), String::new()) };
     let dir = dest.ends_with('/') || dest == "." || sources.len() > 1;
     let mut dest = joined(&step.workdir, dest);
-    if dir && !dest.ends_with('/') {
+    if dir && dest != "$" && !dest.ends_with('/') {
         dest.push('/');
     }
     (flags, sources.to_vec(), dest)
@@ -192,6 +197,12 @@ fn mount_problems(step: &Step) -> Vec<String> {
             found.push(format!("a mount in a form it does not read: {}", step.text));
         } else if let Some(spec) = lower.strip_prefix("--mount=") {
             let pairs: Vec<(&str, &str)> = spec.split(',').filter(|p| !p.is_empty()).map(|p| p.split_once('=').unwrap_or((p, ""))).collect();
+            // BuildKit takes an option's last value: one given twice is refused
+            // (Codex's second round on #1708)
+            if let Some((k, _)) = pairs.iter().enumerate().find_map(|(i, (k, _))| pairs[..i].iter().any(|(j, _)| j == k).then_some((k, i))) {
+                found.push(format!("a mount with its option `{k}` twice: {}", step.text));
+                continue;
+            }
             let kind = pairs.iter().find(|(k, _)| *k == "type").map(|(_, v)| *v).unwrap_or("bind");
             let from = pairs.iter().any(|(k, _)| matches!(*k, "from" | "source" | "src"));
             if kind != "cache" || from {
@@ -236,6 +247,10 @@ pub fn problems(dockerfile: &str, own: &[Own]) -> Vec<String> {
         let mut from_its_stage = false;
         for s in all.iter().filter(|s| s.keyword == "COPY" || s.keyword == "ADD") {
             let (flags, sources, dest) = copy_parts(s);
+            if dest == "$" {
+                found.push(format!("{}: a copy whose destination depends on a variable, which could be it: {}", o.image, s.text));
+                continue;
+            }
             if dest == "/" {
                 continue; // a whole tree's carry (`COPY --from=ours / /`): what was copied into it is checked
             }
