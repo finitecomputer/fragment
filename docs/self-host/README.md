@@ -69,28 +69,30 @@ today, and what to do instead or what's coming.
   Fragment to send mail through your own mail server.
 - **Connections** work for the providers you set up
   ([connections.md](connections.md)): Google, Salesforce and Slack. Tell
-  us if you need another, such as Linear. For any other service, a person
-  can keep its API key in their Vault, and their agents use it without
-  seeing it.
+  us if you need another, such as Linear. For a service that takes an API
+  key, a person can keep the key in their Vault, for the agents and the
+  service's address they choose. Their agents use it without seeing it.
 - **Slack, Telegram, and webhooks from outside services.** Nothing
   outside your tailnet can reach your box until you turn on the public
   inbox ([webhooks.md](webhooks.md)), which takes signed webhooks to your
   apps and nothing else. Agents in Slack work through it. Telegram is
   coming, through the same inbox.
-- **AI images, video, drawn icons and decisions.** These use models
-  that only Finite's hosted service runs. On your box, apps can't make
-  images or video, app icons are uploaded rather than drawn, and the
-  built-in decisions (quick yes-or-no and multiple-choice answers about
-  text or pictures) don't run. An agent can still make images with a
-  service you choose, using an API key kept in its person's Vault. Tell
-  us if you need these on your box.
+- **Built-in AI images, video, drawn icons and decisions.** These use
+  models that only Finite's hosted service runs. On your box, the
+  built-in steps that make images and video, and the built-in decisions
+  (quick yes-or-no and multiple-choice answers about text or pictures),
+  don't run. App icons aren't drawn: upload one as a 256 × 256 PNG of at
+  most 256 KB. An agent or an app can still make images with a service
+  you choose, using an API key kept in a Vault. Tell us if you need these
+  on your box.
 - **Preview pictures.** Apps have no preview picture of their page.
   Tell us if you need them.
 
-There are no payments on your box: everyone has a seat, operators manage
-plans and credit ([operate.md](operate.md#operator-tasks)), and a hosted
-model provider bills you directly. Voice memos are transcribed by the
-transcription model you name ([prepare.md](prepare.md#models)).
+There are no payments on your box: each new person starts with a seat,
+operators manage plans and credit ([operate.md](operate.md#operator-tasks)),
+and a hosted model provider bills you directly. Voice memos are
+transcribed by the transcription model you name
+([prepare.md](prepare.md#models)); with none, they get placeholder text.
 
 ## How it fits together
 
