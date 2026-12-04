@@ -7,22 +7,29 @@
   <link rel="stylesheet" href="./__fragment.css">
   <style>
     :root { --hour: 48px; --gutter: 56px; --today: var(--accent); --now: #e5484d; }
+    /* the shell's type ramp (cell/shell/shell.css), the steps this page takes */
+    :root {
+      --type-body: 400 .875rem/1.45 var(--font);
+      --type-body-strong: 600 .875rem/1.45 var(--font);
+      --type-control: 500 .875rem/1.45 var(--font);
+      --type-label: 600 .6875rem/1.2 var(--font);
+    }
     html, body { height: 100%; }
     body { display: flex; flex-direction: column; overflow: hidden; }
 
     /* the bar, quiet: Today, the arrows and where you are; the views as words */
     header { display: flex; align-items: center; gap: .35rem; padding: .6rem 1rem; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
-    header h1 { margin: 0 .25rem 0 .4rem; font-size: var(--text-lg); font-weight: 500; white-space: nowrap; }
+    header h1 { margin: 0 .25rem 0 .4rem; font: var(--type-body-strong); white-space: nowrap; }
     .icon { min-height: 0; width: 1.75rem; height: 1.75rem; padding: 0; background: none; color: var(--muted); }
     .icon:hover { background: var(--soft); color: var(--fg); }
     .icon svg { width: 16px; height: 16px; }
-    .soft { min-height: 1.75rem; padding: 0 .8rem; background: var(--soft); color: var(--fg); font-size: var(--text-sm); font-weight: 500; }
+    .soft { min-height: 1.75rem; padding: 0 .8rem; background: var(--soft); color: var(--fg); font: var(--type-control); }
     .soft:hover { background: color-mix(in srgb, var(--fg) 9%, var(--soft)); }
-    #today { min-height: 1.6rem; margin-right: .15rem; padding: 0 .65rem; border: 1px solid var(--line-strong); background: var(--surface); color: var(--fg); font-size: .6875rem; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; }
+    #today { min-height: 1.6rem; margin-right: .15rem; padding: 0 .65rem; border: 1px solid var(--line-strong); background: var(--surface); color: var(--fg); font: var(--type-label); letter-spacing: .05em; text-transform: uppercase; }
     #today:hover { background: var(--soft); }
     .grow { flex: 1; }
     .views { display: inline-flex; gap: .15rem; margin-right: .25rem; }
-    .views button { min-height: 1.75rem; padding: 0 .55rem; border-radius: 6px; background: none; color: var(--faint); font-size: var(--text-sm); font-weight: 500; }
+    .views button { min-height: 1.75rem; padding: 0 .55rem; border-radius: 6px; background: none; color: var(--faint); font: var(--type-control); }
     .views button:hover { color: var(--fg); }
     .views button[aria-pressed=true] { color: var(--fg); }
     #status { color: var(--faint); font-size: var(--text-sm); }
@@ -48,9 +55,11 @@
     .days { display: grid; grid-template-columns: var(--gutter) repeat(var(--n), minmax(0, 1fr)); min-width: calc(var(--gutter) + var(--n) * 2.75rem); }
     .heads { position: sticky; top: 0; z-index: 3; background: var(--bg); border-bottom: 1px solid var(--line); }
     .head { padding: .5rem 0; text-align: center; }
-    .head .label { display: inline-flex; gap: .3rem; padding: .15rem .45rem; border-radius: 6px; color: var(--muted); font-size: var(--text-sm); white-space: nowrap; }
+    /* a day's name and its number, the same in week and month: body type,
+       muted; today the text's colour, strong, in a soft pill */
+    .head .label, .month .num { display: inline-flex; align-items: center; justify-content: center; gap: .3rem; min-width: 1.75rem; height: 1.6rem; padding: 0 .45rem; border-radius: 6px; color: var(--muted); font: var(--type-body); font-variant-numeric: tabular-nums; white-space: nowrap; }
     .head:hover .label { color: var(--fg); }
-    .head.today .label { background: color-mix(in srgb, var(--fg) 9%, transparent); color: var(--fg); font-weight: 600; }
+    .head.today .label, .month .day.today .num { background: color-mix(in srgb, var(--fg) 9%, transparent); color: var(--fg); font: var(--type-body-strong); }
     .allday { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; min-height: 0; }
     .allday .cell { display: flex; flex-direction: column; gap: 2px; padding: 2px 3px 4px; border-left: 1px solid var(--line); }
     .allday .label { align-self: end; padding: 0 .5rem 4px 0; color: var(--faint); font-size: .6875rem; text-align: right; }
@@ -78,12 +87,12 @@
     /* month: six weeks of days */
     /* the weekdays' row as tall as its words; each week's at least a few events tall */
     .month { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); grid-template-rows: auto; grid-auto-rows: minmax(6.5rem, 1fr); min-height: 100%; }
-    .month .dow { position: sticky; top: 0; z-index: 2; padding: .55rem; background: var(--bg); color: var(--muted); font-size: var(--text-sm); text-align: center; border-bottom: 1px solid var(--line); }
+    .month .dow { position: sticky; top: 0; z-index: 2; padding: .55rem; background: var(--bg); color: var(--muted); font: var(--type-body); text-align: center; border-bottom: 1px solid var(--line); }
     .month .day { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 4px; border-left: 1px solid var(--line); border-bottom: 1px solid var(--line); cursor: cell; }
     .month .day:nth-child(7n + 1) { border-left: 0; }
     .month .day.out .num { color: var(--faint); }
-    .month .num { align-self: center; display: grid; place-items: center; min-width: 1.6rem; height: 1.4rem; padding: 0 .3rem; border-radius: 6px; font-size: var(--text-sm); }
-    .month .day.today .num { background: color-mix(in srgb, var(--fg) 9%, transparent); color: var(--fg); font-weight: 600; }
+    .month .num { align-self: center; min-height: 0; background: none; }
+    .month .num:hover { background: var(--soft); color: var(--fg); }
     .more { min-height: 0; padding: 0 6px; background: none; color: var(--muted); font-size: .75rem; font-weight: 500; justify-content: flex-start; }
     .more:hover { color: var(--fg); background: var(--soft); }
 
@@ -278,8 +287,10 @@
       const heads = el("div", "heads days");
       heads.style.setProperty("--n", days.length);
       heads.style.gridColumn = "1 / -1";
-      heads.append(el("div"));
-      for (const d of days) {
+      // one day: the title names it, so no head of its own
+      const named = days.length > 1;
+      if (named) heads.append(el("div"));
+      for (const d of named ? days : []) {
         const h = el("div", `head${sameDay(d, Date.now()) ? " today" : ""}`);
         const label = el("span", "label");
         label.append(el("span", "dow", dowOf.format(d)), el("span", "date", String(new Date(d).getDate())));
@@ -301,7 +312,7 @@
         allday.append(cell);
       }
       if (anyAllDay) heads.append(allday);
-      grid.append(heads);
+      if (heads.childElementCount) grid.append(heads);
       // hours
       const gutter = el("div", "hours");
       for (let h = 0; h < 24; h++) {
@@ -357,7 +368,8 @@
         // the morning, or the day's first event if earlier; today, now too once the day is well on
         let h = Math.min(8, ...firsts);
         if (days.some((d) => sameDay(d, Date.now())) && new Date().getHours() > h + 8) h = new Date().getHours() - 2;
-        $("grid").scrollTop = h * px;
+        // a little above the hour, so its label shows whole
+        $("grid").scrollTop = Math.max(0, h * px - 12);
       } else $("grid").scrollTop = keep;
     }
 
@@ -369,7 +381,7 @@
       for (const d of days.slice(0, 7)) grid.append(el("div", "dow", dowOf.format(d)));
       for (const d of days) {
         const cell = el("div", `day${new Date(d).getMonth() !== month ? " out" : ""}${sameDay(d, Date.now()) ? " today" : ""}`);
-        const num = el("button", "num more", String(new Date(d).getDate()));
+        const num = el("button", "num", String(new Date(d).getDate()));
         num.onclick = (ev) => { ev.stopPropagation(); view = "day"; anchor = d; keepView(); load(); };
         cell.append(num);
         const list = eventsOn(d, cals).sort((a, b) => (b.allDay - a.allDay) || a.start - b.start);
