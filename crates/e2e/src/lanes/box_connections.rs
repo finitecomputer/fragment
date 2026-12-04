@@ -169,24 +169,40 @@ fn cases(s: &mut Suite, api: &Api) -> Result<()> {
     let third = sent_after(s, seen).map(|(_, t)| t).unwrap_or_default();
     s.ok("while it is fresh, the next request uses it again: no refresh", said.starts_with("fetched 200") && third == second && s.workos.refreshed().len() == renewed.len(), &said);
 
-    // the provider fails a refresh: a token still alive is used, nothing marked
+    // the provider fails a refresh: a token still alive is used, nothing
+    // marked, and the provider not asked again for a while
     s.workos.fail_next_refresh();
     expire(PLAIN, Some(60_000))?;
+    let asks = s.workos.refresh_asks();
     let seen = s.upstream.seen().len();
     let said = fetched(s, &fetch(s, PLAIN_HOST, PLAIN))?;
     let kept = sent_after(s, seen).map(|(_, t)| t).unwrap_or_default();
     let state = listed(PLAIN)?["state"].clone();
-    s.ok("a refresh the provider fails keeps its token in use while it is alive, and marks nothing", said.starts_with("fetched 200") && kept == second && state == "connected", json!({ "said": said, "state": state }));
+    s.ok("a refresh the provider fails keeps its token in use while it is alive, and marks nothing", said.starts_with("fetched 200") && kept == second && state == "connected" && s.workos.refresh_asks() == asks + 1, json!({ "said": said, "state": state }));
+    let seen = s.upstream.seen().len();
+    let said = fetched(s, &fetch(s, PLAIN_HOST, PLAIN))?;
+    let again = sent_after(s, seen).map(|(_, t)| t).unwrap_or_default();
+    s.ok("and right after, the next request uses it too without asking the provider again (no burst queues behind a failing provider)", said.starts_with("fetched 200") && again == second && s.workos.refresh_asks() == asks + 1, &said);
+    // the pause over (the lever moves time on): the next request refreshes
+    expire(PLAIN, Some(60_000))?;
     let seen = s.upstream.seen().len();
     let said = fetched(s, &fetch(s, PLAIN_HOST, PLAIN))?;
     let fourth = sent_after(s, seen).map(|(_, t)| t).unwrap_or_default();
-    s.ok("and the next request refreshes it", said.starts_with("fetched 200") && s.workos.refreshed().last() == Some(&fourth) && fourth != second, &said);
+    s.ok("and once the pause is over, the next request refreshes it", said.starts_with("fetched 200") && s.workos.refreshed().last() == Some(&fourth) && fourth != second, &said);
     s.workos.fail_next_refresh();
     expire(PLAIN, None)?;
+    let asks = s.workos.refresh_asks();
     let seen = s.upstream.seen().len();
     let said = fetched(s, &fetch(s, PLAIN_HOST, PLAIN))?;
+    let again = fetched(s, &fetch(s, PLAIN_HOST, PLAIN))?;
     let state = listed(PLAIN)?["state"].clone();
-    s.ok("one past its life that the provider fails to refresh is refused, saying to try again, and reaches no provider; still connected", !said.starts_with("fetched 200") && said.contains("try again") && s.upstream.seen().len() == seen && state == "connected", json!({ "said": said, "state": state }));
+    s.ok(
+        "one past its life that the provider fails to refresh is refused, saying to try again, and reaches no provider; the next refused at once without asking the provider; still connected",
+        !said.starts_with("fetched 200") && said.contains("try again") && !again.starts_with("fetched 200") && again.contains("try again") && s.upstream.seen().len() == seen && s.workos.refresh_asks() == asks + 1 && state == "connected",
+        json!({ "said": said, "again": again, "state": state }),
+    );
+    // the pause over: the next refresh is asked, and refused for good below
+    expire(PLAIN, None)?;
 
     // the provider refuses the grant for good: the person reconnects
     s.workos.refuse_next_refresh();

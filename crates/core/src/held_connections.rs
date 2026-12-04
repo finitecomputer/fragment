@@ -54,6 +54,12 @@ pub const UNKNOWN_LIFETIME_MS: i64 = 15 * 60_000;
 /// (the vendor's 30 s, and a margin).
 pub const REFRESH_WAIT_MS: i64 = 35_000;
 
+/// How long after a refresh its provider failed (not a refusal for good)
+/// no swap asks it again: a token still alive is used meanwhile, and one
+/// past its life refused at once, so a burst of swaps never queues behind
+/// one slow provider call after another.
+pub const RETRY_AFTER_MS: i64 = 30_000;
+
 /// What an account's id starts with: `held_`, then hex.
 pub const ID_PREFIX: &str = "held_";
 
@@ -71,6 +77,11 @@ pub struct Held {
     pub compatibility: bool,
     /// The provider account it is (the ID token's `sub`).
     pub identifier: Option<String>,
+    /// The OAuth client its grant was given to (its row's `client_id` as it
+    /// landed): a row now naming another is a grant that client never
+    /// gave, so its person connects again (`current`), and its refresh
+    /// token goes nowhere.
+    pub client: String,
     /// Its label as its person knows it (an email).
     pub label: Option<String>,
     /// The scopes it was granted, as its row spells them.
@@ -159,7 +170,7 @@ pub fn alive(held: &Held, now_ms: i64) -> bool {
 /// A landed account is connected, with this grant's scopes, label,
 /// identifier (one given) and metadata, and a new generation. `id` is the
 /// id a new account takes, `sealed` the grant sealed.
-pub fn land(list: &mut Vec<Held>, import: &HeldImport, sealed: String, id: String, max: usize, now_ms: i64) -> Imported {
+pub fn land(list: &mut Vec<Held>, import: &HeldImport, client: &str, sealed: String, id: String, max: usize, now_ms: i64) -> Imported {
     let at = match &import.import {
         ImportOf::Compatibility => list.iter().position(|h| h.compatibility),
         ImportOf::Add if list.len() >= max => return Imported::Full,
@@ -174,6 +185,7 @@ pub fn land(list: &mut Vec<Held>, import: &HeldImport, sealed: String, id: Strin
         id,
         compatibility: import.import == ImportOf::Compatibility,
         identifier: import.identifier.clone(),
+        client: client.to_string(),
         label: import.label.clone(),
         scopes: import.scopes.clone(),
         authorized: true,
@@ -196,6 +208,15 @@ pub fn land(list: &mut Vec<Held>, import: &HeldImport, sealed: String, id: Strin
         None => list.push(landed),
     }
     Imported::Done
+}
+
+/// `list` as it stands for `client` (its row's `client_id` now): an
+/// account another client was granted needs connecting again.
+pub fn current(mut list: Vec<Held>, client: &str) -> Vec<Held> {
+    for h in list.iter_mut().filter(|h| h.client != client) {
+        h.authorized = false;
+    }
+    list
 }
 
 /// The account a call names (`account`), else the compatibility
@@ -292,8 +313,9 @@ pub struct Renewed {
 
 /// Slack's words, in a 200 `ok: false`, for a refresh token it will never
 /// take again (docs.slack.dev, oauth.v2.access and token rotation, read
-/// 2026-12-04).
-const SLACK_GONE: [&str; 6] = ["invalid_refresh_token", "invalid_grant", "token_revoked", "token_expired", "account_inactive", "invalid_auth"];
+/// 2026-12-04). Not `invalid_auth`, which Slack also says of a call from an
+/// address its workspace disallows: that may pass.
+const SLACK_GONE: [&str; 5] = ["invalid_refresh_token", "invalid_grant", "token_revoked", "token_expired", "account_inactive"];
 
 /// A refresh's answer, read (`status`, and its JSON or null): its grant
 /// where the row says the provider answers one (Slack answers a refreshed
@@ -349,9 +371,14 @@ pub fn refreshed(o: &ConnectionOAuth, account_host: Option<&AccountHost>, status
     Refreshed::Tokens(Renewed { access: access.to_string(), refresh, expires_in, scopes, metadata })
 }
 
-/// A provider's error word, as a log may say it: printable, short.
-fn word(error: &str) -> String {
-    error.chars().filter(|c| c.is_ascii_graphic()).take(64).collect()
+/// A provider's error word, as a log or an answer may say it: an OAuth
+/// error code (lower case letters and `_`, at most 40), else `other`, so
+/// nothing a provider echoes in it (a token) is ever said.
+fn word(error: &str) -> &str {
+    match (1..=40).contains(&error.len()) && error.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
+        true => error,
+        false => "other",
+    }
 }
 
 /// `held` refreshed with `renewed` at `now_ms`: its new grant `sealed`,
@@ -424,7 +451,7 @@ mod tests {
     fn a_token_is_refreshed_five_minutes_before_it_lapses_and_one_of_no_life_lives_fifteen() {
         let now = 1_000_000_000;
         let mut list = vec![];
-        land(&mut list, &import(ImportOf::Compatibility, None), "s".into(), "held_1".into(), 1, now);
+        land(&mut list, &import(ImportOf::Compatibility, None), "client", "s".into(), "held_1".into(), 1, now);
         assert!(!due(&list[0], now), "an hour's token is not due");
         assert!(!due(&list[0], now + 3600_000 - REFRESH_MARGIN_MS - 1));
         assert!(due(&list[0], now + 3600_000 - REFRESH_MARGIN_MS));
@@ -439,31 +466,34 @@ mod tests {
     fn imports_land_as_pipes_lands_them() {
         let now = 1_700_000_000_000;
         let mut list = vec![];
-        assert_eq!(land(&mut list, &import(ImportOf::Compatibility, Some("sub-1")), "s1".into(), "held_a".into(), 2, now), Imported::Done);
+        assert_eq!(land(&mut list, &import(ImportOf::Compatibility, Some("sub-1")), "client", "s1".into(), "held_a".into(), 2, now), Imported::Done);
         assert_eq!((list.len(), list[0].compatibility, list[0].generation), (1, true, 1));
         // the compatibility connection again: its grant replaced, its id kept
-        assert_eq!(land(&mut list, &import(ImportOf::Compatibility, None), "s2".into(), "held_b".into(), 2, now + 5), Imported::Done);
+        assert_eq!(land(&mut list, &import(ImportOf::Compatibility, None), "client", "s2".into(), "held_b".into(), 2, now + 5), Imported::Done);
         assert_eq!((list.len(), list[0].id.as_str(), list[0].sealed.as_str(), list[0].identifier.as_deref(), list[0].created_ms), (1, "held_a", "s2", Some("sub-1"), now), "an identifier not named is kept");
         assert!(list[0].generation > 1);
         assert_eq!(list[0].landed_ms, now + 5, "a grant landed again is a new grant");
         // another, up to the row's most
-        assert_eq!(land(&mut list, &import(ImportOf::Add, Some("sub-2")), "s3".into(), "held_c".into(), 2, now + 9), Imported::Done);
-        assert_eq!(land(&mut list, &import(ImportOf::Add, Some("sub-3")), "s4".into(), "held_d".into(), 2, now + 9), Imported::Full);
+        assert_eq!(land(&mut list, &import(ImportOf::Add, Some("sub-2")), "client", "s3".into(), "held_c".into(), 2, now + 9), Imported::Done);
+        assert_eq!(land(&mut list, &import(ImportOf::Add, Some("sub-3")), "client", "s4".into(), "held_d".into(), 2, now + 9), Imported::Full);
         assert_eq!(list.len(), 2);
         // one by its id; one gone meanwhile is refused, landing nowhere
         list[1].authorized = false;
-        assert_eq!(land(&mut list, &import(ImportOf::Reauthorize("held_c".into()), None), "s5".into(), "held_e".into(), 2, now + 20), Imported::Done);
+        assert_eq!(land(&mut list, &import(ImportOf::Reauthorize("held_c".into()), None), "client", "s5".into(), "held_e".into(), 2, now + 20), Imported::Done);
         assert!(list[1].authorized && list[1].sealed == "s5" && !list[1].compatibility && list[1].id == "held_c");
-        assert_eq!(land(&mut list, &import(ImportOf::Reauthorize("held_gone".into()), None), "s6".into(), "held_f".into(), 2, now), Imported::Refused);
+        assert_eq!(land(&mut list, &import(ImportOf::Reauthorize("held_gone".into()), None), "client", "s6".into(), "held_f".into(), 2, now), Imported::Refused);
         assert_eq!(list.len(), 2);
+        // a row now naming another client: each account connects again
+        assert!(current(list.clone(), "client").iter().all(|h| h.authorized));
+        assert!(current(list.clone(), "another-client").iter().all(|h| !h.authorized));
     }
 
     #[test]
     fn a_call_naming_none_reaches_the_compatibility_connection() {
         let mut list = vec![];
-        land(&mut list, &import(ImportOf::Add, None), "s".into(), "held_a".into(), 3, 1);
+        land(&mut list, &import(ImportOf::Add, None), "client", "s".into(), "held_a".into(), 3, 1);
         assert_eq!(named(&list, None).map(|h| h.id.as_str()), Some("held_a"), "one alone");
-        land(&mut list, &import(ImportOf::Compatibility, None), "s".into(), "held_b".into(), 3, 2);
+        land(&mut list, &import(ImportOf::Compatibility, None), "client", "s".into(), "held_b".into(), 3, 2);
         assert_eq!(named(&list, None).map(|h| h.id.as_str()), Some("held_b"));
         assert_eq!(named(&list, Some("held_a")).map(|h| h.id.as_str()), Some("held_a"));
         assert!(named(&list, Some("held_x")).is_none());
@@ -473,8 +503,8 @@ mod tests {
     #[test]
     fn a_vault_lists_as_pipes_and_core_reads_it_back() {
         let mut list = vec![];
-        land(&mut list, &import(ImportOf::Compatibility, Some("sub-1")), "s".into(), "held_b1".into(), 3, 1_700_000_000_001);
-        land(&mut list, &import(ImportOf::Add, Some("sub-2")), "s".into(), "held_a2".into(), 3, 1_700_000_000_002);
+        land(&mut list, &import(ImportOf::Compatibility, Some("sub-1")), "client", "s".into(), "held_b1".into(), 3, 1_700_000_000_001);
+        land(&mut list, &import(ImportOf::Add, Some("sub-2")), "client", "s".into(), "held_a2".into(), 3, 1_700_000_000_002);
         list[1].authorized = false;
         let answer = list_json(&[("google".into(), list.clone())]);
         let read = crate::connection_accounts::listed(&answer, "google").unwrap();
@@ -519,6 +549,7 @@ mod tests {
         assert!(matches!(refreshed(&oauth(), None, 400, &json!({ "error": "invalid_grant", "error_description": "Token has been expired or revoked." })), Refreshed::Reauthorize));
         assert!(matches!(refreshed(&slack(), None, 200, &json!({ "ok": false, "error": "invalid_refresh_token" })), Refreshed::Reauthorize));
         assert!(matches!(refreshed(&slack(), None, 200, &json!({ "ok": false, "error": "token_revoked" })), Refreshed::Reauthorize));
+        assert!(matches!(refreshed(&slack(), None, 200, &json!({ "ok": false, "error": "invalid_auth" })), Refreshed::Failed(_)), "Slack says it of a disallowed address too: it may pass");
         for (status, answer) in [
             (503, json!({ "error": "unavailable" })),
             (401, json!({ "error": "invalid_client" })),
@@ -533,7 +564,18 @@ mod tests {
             assert!(matches!(refreshed(&oauth(), None, status, &answer), Refreshed::Failed(_)), "{status} {answer}");
         }
         match refreshed(&oauth(), None, 401, &json!({ "error": "invalid_client\n<script>", "access_token": "secret-token" })) {
-            Refreshed::Failed(why) => assert!(!why.contains("secret-token") && !why.contains('\n'), "{why}"),
+            Refreshed::Failed(why) => assert_eq!(why, "401 other"),
+            _ => panic!("failed"),
+        }
+        // a provider that echoes a token in its error word: never said
+        for echoed in ["ya29.a0AfB_secret", "xoxe-1-My0xLTIx", "token_ABC"] {
+            match refreshed(&oauth(), None, 500, &json!({ "error": echoed })) {
+                Refreshed::Failed(why) => assert_eq!(why, "500 other", "{echoed}"),
+                _ => panic!("failed"),
+            }
+        }
+        match refreshed(&oauth(), None, 503, &json!({ "error": "temporarily_unavailable" })) {
+            Refreshed::Failed(why) => assert_eq!(why, "503 temporarily_unavailable"),
             _ => panic!("failed"),
         }
     }
@@ -542,7 +584,7 @@ mod tests {
     fn a_renewal_keeps_what_it_does_not_name() {
         let mut list = vec![];
         let i = HeldImport { metadata: Some(json!({ "instance_url": "https://a.my.salesforce.com" })), ..import(ImportOf::Compatibility, Some("sub")) };
-        land(&mut list, &i, "s1".into(), "held_a".into(), 1, 0);
+        land(&mut list, &i, "client", "s1".into(), "held_a".into(), 1, 0);
         let renewed = Renewed { access: "a2".into(), refresh: None, expires_in: None, scopes: None, metadata: None };
         let h = renew(&list[0], &renewed, "s2".into(), 1000);
         assert_eq!((h.sealed.as_str(), h.expires_ms, h.generation), ("s2", 1000 + UNKNOWN_LIFETIME_MS, list[0].generation + 1));

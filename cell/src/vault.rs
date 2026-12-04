@@ -514,7 +514,8 @@ pub struct VaultCell {
     /// Its state as JavaScript has it, for what workers-rs binds no way to
     /// (`storage.kv`: its asks, and its held connections).
     raw: JsValue,
-    /// The held connections a refresh is under way for (held.rs).
+    /// The held connections a refresh or a disconnect is under way for, and
+    /// those whose last refresh failed (held.rs).
     refreshing: held::Refreshing,
 }
 
