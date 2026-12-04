@@ -295,7 +295,7 @@ version` names the celld the release carries.
 ## Step 6. Fragment
 
 Each Fragment release is on
-[github.com/finitecomputer/fragment/releases](https://github.com/finitecomputer/fragment/releases),
+[github.com/finitecomputer/fragment-in-a-box/releases](https://github.com/finitecomputer/fragment-in-a-box/releases),
 named `box-` and its date (for example `box-2026.12.04`). Download its
 file, `fragment-box-<version>-linux-aarch64.tar.gz`, and its checksum, the
 same name ending `.sha256`. Its notes name the sandcastle commit to build
@@ -306,8 +306,18 @@ name of the agents' system image, which Finite builds for your box's
 architecture and the box downloads at its first start. It holds none of
 your data.
 
-In the box, put both files in `~/fragment-box/`, then check and unpack
-the release under `/opt/fragment-box/releases/`, and make it current:
+In the box, download both files into `~/fragment-box/`, with the
+release's name (`<release>`, such as `box-2026.12.04`) and its file's
+version:
+
+```sh
+mkdir -p ~/fragment-box && cd ~/fragment-box \
+  && curl -fLO https://github.com/finitecomputer/fragment-in-a-box/releases/download/<release>/fragment-box-<version>-linux-aarch64.tar.gz \
+  && curl -fLO https://github.com/finitecomputer/fragment-in-a-box/releases/download/<release>/fragment-box-<version>-linux-aarch64.tar.gz.sha256
+```
+
+Then check and unpack the release under `/opt/fragment-box/releases/`,
+and make it current:
 
 ```sh
 cd ~/fragment-box && sha256sum -c fragment-box-<version>-linux-aarch64.tar.gz.sha256 \

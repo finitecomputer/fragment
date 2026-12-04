@@ -394,6 +394,10 @@ You are ready when you have:
 - [ ] the model key, or your own model servers running;
 - [ ] the backups' two places: SSH to Studio B (or another machine),
       and an S3-compatible bucket off site with an access key for it;
+- [ ] the newest release on
+      [github.com/finitecomputer/fragment-in-a-box/releases](https://github.com/finitecomputer/fragment-in-a-box/releases):
+      its file, its checksum, and the sandcastle and macrofiche commits its
+      notes name;
 - [ ] access to Finite's repositories on GitHub: `git ls-remote` works
       for `https://github.com/finitecomputer/fragment`,
       `https://github.com/finitecomputer/celld` and

@@ -514,17 +514,18 @@ run the service now.
 ## Upgrades
 
 Each new release is on
-[github.com/finitecomputer/fragment/releases](https://github.com/finitecomputer/fragment/releases),
+[github.com/finitecomputer/fragment-in-a-box/releases](https://github.com/finitecomputer/fragment-in-a-box/releases),
 named `box-` and its date: its file and its checksum
 ([install.md Step 6](install.md#step-6-fragment)). Its notes say whether
 the engine or macrofiche changed with it, and name the commits to build.
 To be emailed each new release, choose **Watch → Custom → Releases** on
-github.com/finitecomputer/fragment. `activate` and `rollback` also
+github.com/finitecomputer/fragment-in-a-box. `activate` and `rollback` also
 write the release's agents' system image to
 `/etc/sandcastle/release-images.json`, for the engine (install.md Step 4).
 
 1. Take a backup.
-2. In the box, put both files in `~/fragment-box/`, then check, unpack
+2. In the box, download both files into `~/fragment-box/`, as
+   [install.md Step 6](install.md#step-6-fragment) does, then check, unpack
    and make the release current:
 
    ```sh
