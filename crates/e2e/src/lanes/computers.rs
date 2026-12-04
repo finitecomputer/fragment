@@ -4457,10 +4457,10 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
     // whose first look is its takeover's: lesson 6), its wake destroys that
     // container and starts afresh, from its newest save (FIN-1077). On
     // celld's krun engine the lane starts that container itself, by the
-    // computer's name, as a crash would have left it. It proves the
-    // computer's choice alone: dev's celld still reaps at a restart, so
-    // that a box keeps a running computer is crates/box's tests' and a
-    // real box's kill test's to prove.
+    // computer's name, while the node is down, as a crash leaves one, and
+    // starts the node again as a box's (`start_keeping`). It proves the
+    // computer's choice; that a box keeps a running computer is
+    // crates/box's tests' and a real box's kill test's to prove.
     let stale_label = "an asleep computer never takes over a stale container running in its name: after a crash of the platform, its wake destroys that container and starts afresh, from its newest save";
     let api = if !s.on_celld() {
         s.skip(stale_label, "only celld's krun engine lets the lane start a container in a computer's name: on workerd its containers are wrangler's");
@@ -4486,11 +4486,13 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
             _ => (String::new(), Value::Null),
         };
         s.crash()?;
-        let api = s.start(false)?;
-        // what a crash left in its name: a container of an older start
+        // what a crash left in its name, there as the node starts again: a
+        // container of an older start, which the node keeps (a box's does)
         let launch = json!({ "image": image, "env": {}, "labels": { "fragment-e2e": "stale" }, "entrypoint": ["sh", "-c", "sleep 3600"], "enableInternet": false });
         let started = if name.is_empty() { Err(anyhow::anyhow!("no container of its own went with its sleep: {gone:?}")) } else { s.engine_start_named(&name, &launch) };
+        let api = s.start_keeping()?;
         let named = |s: &Suite| s.engine_containers().ok().and_then(|l| l.into_iter().find(|c| c["name"] == name.as_str())).unwrap_or(Value::Null);
+        // kept through the start: a node that reaped it would leave nothing
         let stale = named(s);
         let woke = api.signed(&owner, "POST", &format!("/api/computers/{id}/wake"), Some(&json!({})))?;
         let read = said(s, &api, 2, "read notes/newest.txt")?;
