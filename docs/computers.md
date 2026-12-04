@@ -506,7 +506,9 @@ So a start names that address (`FRAGMENT_INTERNAL_PIN`, from the
 deployment's `FRAGMENT_COMPUTER_PIN`), and the image's first program
 writes it for every one of those names in `/etc/hosts` at once, before
 anything looks one up (`fragment_bridge::hosts`: Hermes' pre-init, the
-stub's PID 1): no lookup of a platform name then asks anyone. A hosts
+stub's PID 1): no lookup of a platform name then asks anyone. Cloudflare
+mounts that file read-only (its PID 1 holds CAP_SYS_ADMIN): the pinned
+copy, `/run/fragment-hosts`, is bound over it. A hosts
 file that already names one of them (Docker's `--add-host`, an operator's)
 is left as it is. In the background the guest then asks the resolvers for
 the runtime's own answer, once one answers: one that differs is pinned

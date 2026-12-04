@@ -29,6 +29,11 @@ use crate::net::Backoff;
 
 /// The hosts file.
 pub const HOSTS: &str = "/etc/hosts";
+/// The pinned hosts file, bound over `HOSTS` where the runtime mounts that
+/// read-only (Cloudflare's, measured on preview 2026-12-04: `/etc/hosts`
+/// `ro`, its container's PID 1 holding CAP_SYS_ADMIN); later writes go to
+/// it through the bind.
+pub const BOUND: &str = "/run/fragment-hosts";
 /// The resolvers' file, read by `check`.
 pub const RESOLV_CONF: &str = "/etc/resolv.conf";
 /// Where the start says to pin them: an IPv4 address.
@@ -115,7 +120,7 @@ pub fn address(value: &str) -> Result<Ipv4Addr, String> {
 /// Pins the names in the hosts file at `path` to `addr` (None: takes any
 /// old pin out), unless a line of its own names one of them. Written in
 /// place: Docker's hosts file is a bind mount, which a rename cannot
-/// replace.
+/// replace; one mounted read-only gets a copy bound over it (`bind_over`).
 pub fn pin_at(path: &Path, addr: Option<Ipv4Addr>) -> std::io::Result<Pin> {
     let len = std::fs::metadata(path)?.len();
     if len > HOSTS_MAX_BYTES {
@@ -131,9 +136,32 @@ pub fn pin_at(path: &Path, addr: Option<Ipv4Addr>) -> std::io::Result<Pin> {
         None => (own, Pin::Unasked),
     };
     if next != text {
-        std::fs::write(path, next)?;
+        match std::fs::write(path, &next) {
+            Err(e) if e.raw_os_error() == Some(libc::EROFS) => bind_over(path, &next, Path::new(BOUND))?,
+            written => written?,
+        }
     }
     Ok(pin)
+}
+
+/// `text` written to `copy` (readable by all, as a hosts file is) and
+/// bound over `path`, a file the runtime mounted read-only: every process
+/// of the container reads the copy there from then on, and a later write
+/// to `path` writes the copy.
+fn bind_over(path: &Path, text: &str, copy: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(copy, text)?;
+    std::fs::set_permissions(copy, std::fs::Permissions::from_mode(0o644))?;
+    let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(std::io::Error::other);
+    let (from, to) = (c(copy)?, c(path)?);
+    // SAFETY: two NUL-terminated paths that live past the call; a bind
+    // mount takes no filesystem type and no data
+    let bound = unsafe { libc::mount(from.as_ptr(), to.as_ptr(), std::ptr::null(), libc::MS_BIND, std::ptr::null()) };
+    match bound {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
 }
 
 /// The start's pin (`PIN_ENV`), written at once, said: what the image's
@@ -348,6 +376,28 @@ mod tests {
         assert!(std::fs::read_to_string(&path).unwrap().contains("11.9.0.1 api.fragment.internal"));
         assert_eq!(pin_at(&path, None).unwrap(), Pin::Unasked);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), DOCKERS);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_bind_that_cannot_be_made_says_why_and_changes_nothing() {
+        // run unprivileged: mount(2) refuses, the copy written, the target as it was
+        let dir = std::env::temp_dir().join(format!("hosts-bind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (target, copy) = (dir.join("hosts"), dir.join("copy"));
+        std::fs::write(&target, DOCKERS).unwrap();
+        let text = pinned(DOCKERS, Ipv4Addr::new(11, 9, 0, 1));
+        match bind_over(&target, &text, &copy) {
+            Err(e) => assert!(matches!(e.raw_os_error(), Some(libc::EPERM) | Some(libc::EACCES)), "{e}"),
+            // a root test run may bind: the target reads the copy, then undo it
+            Ok(()) => {
+                assert_eq!(std::fs::read_to_string(&target).unwrap(), text);
+                let to = std::ffi::CString::new(target.to_str().unwrap()).unwrap();
+                assert_eq!(unsafe { libc::umount(to.as_ptr()) }, 0);
+            }
+        }
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), text);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), DOCKERS);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
