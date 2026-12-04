@@ -1227,6 +1227,35 @@ impl Suite {
         self.node.take().expect("a running node").crash()
     }
 
+    /// The node's containers on celld's krun engine, each as the engine
+    /// lists it (devstack::celld `Engine::containers_of`).
+    pub fn engine_containers(&self) -> Result<Vec<Value>> {
+        let celld = self.celld.as_ref().context("only celld's node runs its containers on the krun engine")?;
+        celld.engine.containers_of(&self.project)
+    }
+
+    /// Starts a container by `name`, one of the node's, on celld's krun
+    /// engine, as celld starts one (devstack::celld `Engine::start_named`):
+    /// a stand-in for one a crash of the node left running.
+    pub fn engine_start_named(&self, name: &str, launch: &Value) -> Result<()> {
+        let celld = self.celld.as_ref().context("only celld's node runs its containers on the krun engine")?;
+        celld.engine.start_named(&self.project, name, launch)
+    }
+
+    /// Starts the node again, as `start(false)` does, keeping what its
+    /// last process left on celld's krun engine for its objects to take
+    /// back, as a box's node does (`CELLD_KEEP_CONTAINERS=1`, crates/box
+    /// `KEEP_VAR`). This start alone: later ones start clean, as dev's.
+    pub fn start_keeping(&mut self) -> Result<Api> {
+        const KEEP: &str = "CELLD_KEEP_CONTAINERS";
+        self.celld.as_mut().context("only celld's node keeps its containers")?.settings.push((KEEP.into(), "1".into()));
+        let started = self.start(false);
+        if let Some(celld) = self.celld.as_mut() {
+            celld.settings.retain(|(k, _)| k != KEEP);
+        }
+        started
+    }
+
     /// Has the run's computers that are up drop every query they would
     /// send public DNS (devstack::containers::drop_public_dns): the sidecars
     /// dropping, for `public_dns_asked`.
