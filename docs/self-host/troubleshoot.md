@@ -296,6 +296,35 @@ echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
 echo 'w /sys/kernel/mm/transparent_hugepage/enabled - - - - always' | sudo tee /etc/tmpfiles.d/thp.conf
 ```
 
+### An agent's web browser is very slow, or its pages time out
+
+The agent says its browser didn't respond or timed out, even on a
+simple page, while its other tools work.
+
+**Cause:** the engine's settings ask every computer to hand each freed
+4 KiB page back at once (`page_reporting.page_reporting_order=0`). On a
+Mac, each hand-back is costly, and a web browser frees pages all the
+time: it takes a minute or more to start, and its pages seconds to load.
+
+**Fix:** in the box, `sudo grep -n kernel_args
+/etc/sandcastle/engine.json`. If that line names
+`page_reporting.page_reporting_order=0`, remove it from the line, and
+remove the whole line if nothing else is left in it
+([install.md Step 4](install.md#step-4-the-sandcastle-engine)). Then
+restart the engine with Fragment stopped:
+
+```sh
+sudo systemctl stop fragment-box
+sudo systemctl restart sandcastle-engine
+journalctl -u sandcastle-engine -n 5    # serving on /var/lib/sandcastle/engine.sock
+sudo systemctl start fragment-box
+```
+
+If the engine doesn't say `serving on`, `engine.json` no longer reads as
+JSON: check the commas around the line you changed. Each computer gets
+the new setting the next time it starts. An agent's browser then starts
+in a few seconds, and loads a page in under a second.
+
 ### A new agent's computer times out while starting
 
 **Cause:** the computers' budget is full, or the box is out of memory.
