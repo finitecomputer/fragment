@@ -651,6 +651,12 @@ impl WorkOs {
     /// that does not answer: its grant stays.
     pub fn fail_next_refresh(&self) { self.state.lock().expect("workos state").fail_refresh = true; }
 
+    /// The refresh tokens the stand-in provider's exchanges gave its
+    /// `account` that still refresh.
+    pub fn refresh_tokens_of(&self, account: &str) -> Vec<String> {
+        self.state.lock().expect("workos state").refreshable.iter().filter(|(_, g)| g.account == account).map(|(t, _)| t.clone()).collect()
+    }
+
     /// Whether `refresh` still refreshes at the stand-in provider.
     pub fn refreshes_with(&self, refresh: &str) -> bool { self.state.lock().expect("workos state").refreshable.contains_key(refresh) }
 

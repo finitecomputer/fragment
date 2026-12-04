@@ -293,8 +293,11 @@ impl VaultCell {
             ["token", provider] => {
                 named(provider)?;
                 let id: String = crate::json_body(body)?;
-                let list = self.aside_at(provider)?;
+                let client = self.cfg.providers.get(provider).and_then(|p| p.connection_oauth.as_ref()).map(|o| o.client_id.as_str()).unwrap_or_default();
+                let list = held::current(self.aside_at(provider)?, client);
                 let Some(h) = list.iter().find(|h| h.id == id) else { return Ok(held::inactive("not_installed").to_string()) };
+                // refused by its provider already, or another client's: no
+                // grant of this one's to revoke
                 if !h.authorized {
                     return Ok(held::inactive("needs_reauthorization").to_string());
                 }
