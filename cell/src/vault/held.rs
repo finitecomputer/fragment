@@ -46,13 +46,14 @@ pub(super) const HELD_KEY: &str = "held:";
 const WAIT_POLL_MS: u64 = 100;
 
 /// The accounts a refresh or a disconnect is under way for, by (provider,
-/// id): one at a time each, in this Vault's isolate; and those whose last
-/// refresh failed, until when no swap asks their provider again
-/// (`held_connections::RETRY_AFTER_MS`).
+/// id): one at a time each, in this Vault's isolate; and the grants whose
+/// last refresh failed (by when each landed: a reconnect's new grant is
+/// never paused for its old one's failure), until when no swap asks their
+/// provider again (`held_connections::RETRY_AFTER_MS`).
 #[derive(Default)]
 pub(super) struct Refreshing {
     flights: RefCell<BTreeSet<(String, String)>>,
-    failed: RefCell<std::collections::BTreeMap<(String, String), i64>>,
+    failed: RefCell<std::collections::BTreeMap<(String, String), (i64, i64)>>,
 }
 
 /// `vault/held/token/<provider>`'s body: the account (of several; none, the
@@ -199,7 +200,7 @@ impl VaultCell {
     fn accounts_now(&self, provider: &str) -> CellResult<Vec<Held>> {
         let list = self.accounts_at(provider)?;
         Ok(match self.cfg.providers.get(provider).and_then(|p| p.connection_oauth.as_ref()) {
-            Some(o) => held::current(list, &o.client_id),
+            Some(o) => held::current(list, &held::client_of(o)),
             None => list,
         })
     }
@@ -291,7 +292,7 @@ impl VaultCell {
                 return Ok(held::inactive("needs_reauthorization").to_string());
             }
             let key = (provider.to_string(), h.id.clone());
-            let resting = self.refreshing.failed.borrow().get(&key).is_some_and(|t| *t > now);
+            let resting = self.refreshing.failed.borrow().get(&key).is_some_and(|(landed, until)| *landed == h.landed_ms && *until > now);
             if !held::due(&h, now) || (resting && held::alive(&h, now)) {
                 let grant = self.open_grant(provider, &h).await?;
                 if !self.still(provider, &h)? {
@@ -326,7 +327,7 @@ impl VaultCell {
         let changed = || CellError::new(ErrorCode::UpstreamFailed, format!("{provider}'s account changed as its token was refreshed: try again"));
         let key = (provider.to_string(), h.id.clone());
         match &refreshed {
-            Refreshed::Failed(_) => self.refreshing.failed.borrow_mut().insert(key, now + held::RETRY_AFTER_MS),
+            Refreshed::Failed(_) => self.refreshing.failed.borrow_mut().insert(key, (h.landed_ms, now + held::RETRY_AFTER_MS)),
             _ => self.refreshing.failed.borrow_mut().remove(&key),
         };
         match refreshed {
@@ -378,7 +379,7 @@ impl VaultCell {
         }
         let id = format!("{}{}", held::ID_PREFIX, hex::encode(js::random_bytes::<12>()));
         let mut list = self.accounts_at(provider)?;
-        let word = match held::land(&mut list, &import, &o.client_id, sealed, id, usize::from(p.accounts_max()), js::now_ms()) {
+        let word = match held::land(&mut list, &import, &held::client_of(o), sealed, id, usize::from(p.accounts_max()), js::now_ms()) {
             Imported::Done => {
                 self.keep_held(provider, &list)?;
                 "done"
@@ -404,10 +405,17 @@ impl VaultCell {
     async fn held_end(&self, provider: &str, account: Option<String>) -> CellResult<String> {
         let (_, o) = self.connection(provider)?;
         let until = js::now_ms() + held::REFRESH_WAIT_MS;
+        // the grant its person asked to disconnect: a reconnect that lands
+        // a new one under the same account while this waits is theirs, and
+        // stands
+        let mut asked: Option<i64> = None;
         // bounded: each pass waits, and the passes end at `until`
         let (h, _flight) = loop {
             let list = self.accounts_at(provider)?;
             let Some(h) = held::named(&list, account.as_deref()).cloned() else { return Ok("false".into()) };
+            if *asked.get_or_insert(h.landed_ms) != h.landed_ms {
+                return Ok("false".into());
+            }
             let key = (provider.to_string(), h.id.clone());
             if self.refreshing.flights.borrow_mut().insert(key.clone()) {
                 break (h, Flight { refreshing: &self.refreshing, key });
@@ -418,7 +426,7 @@ impl VaultCell {
             wait_poll().await;
         };
         let revoked = match o.revoke.as_deref() {
-            Some(revoke) if (revoke.starts_with("https://") || self.cfg.egress_local) && h.client == o.client_id => match self.open_grant(provider, &h).await {
+            Some(revoke) if (revoke.starts_with("https://") || self.cfg.egress_local) && h.client == held::client_of(o) => match self.open_grant(provider, &h).await {
                 Ok(grant) => match crate::keys::connection_revoke(&self.env, provider, revoke, &fragment_core::connection_signin::revoke_form(&grant.refresh)).await {
                     Ok(r) => r,
                     Err(e) => {
