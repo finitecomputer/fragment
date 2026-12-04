@@ -19,7 +19,9 @@
 //!   "models": { "cheap": { "provider": "openai", "base_url": "https://…/v1", "key": "model-key", "model": "…" } },
 //!   "model_keys": { "model-key": "/etc/fragment-box/model-key" },
 //!   "codestore": { "url": "http://127.0.0.1:8792", "org": "fragment-box",
-//!                  "key_file": "/etc/fragment-box/codestore-key.pem" }
+//!                  "key_file": "/etc/fragment-box/codestore-key.pem" },
+//!   "connections": { "google": { "client_id": "…",
+//!                                "client_secret_file": "/etc/fragment-box/google-oauth-secret" } }
 //! }
 //! ```
 
@@ -35,6 +37,8 @@ use serde::Deserialize;
 pub const FILE_BYTES_MAX: u64 = 1 << 20;
 /// The most operators a config names beside the box's own key.
 pub const OPERATORS_MAX: usize = 16;
+/// An OAuth client's id, at most (Salesforce's consumer keys are 85).
+pub const CLIENT_ID_MAX_BYTES: usize = 512;
 
 /// The ports the box's services listen on, on loopback: the platform's
 /// (its front door, which the TLS proxy in front of the box sends
@@ -71,7 +75,21 @@ struct Raw {
     computer_image: Option<String>,
     codestore: RawStore,
     #[serde(default)]
+    connections: BTreeMap<String, RawConnection>,
+    #[serde(default)]
     ports: Ports,
+}
+
+/// A connection the box offers (docs/self-host/connections.md): a row the
+/// release ships (`deploy/providers/<row>.jsonc`), named by its file, and
+/// the org's own OAuth app at that provider.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConnection {
+    client_id: String,
+    client_secret_file: PathBuf,
+    accounts_max: Option<u8>,
+    note: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -129,7 +147,43 @@ pub struct Config {
     /// place of the release's own (`Manifest::computer_image`).
     pub computer_image: Option<String>,
     pub codestore: Store,
+    /// The connections it offers, by row: each kept in its people's Vaults
+    /// and refreshed by the box (FIN-883).
+    pub connections: Vec<Connection>,
     pub ports: Ports,
+}
+
+/// A connection the box offers: its row (a file the release ships), the
+/// org's OAuth client's id, the file holding its secret, and what the
+/// config sets of the row's own (`accounts_max`, `note`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Connection {
+    pub row: String,
+    pub client_id: String,
+    pub secret_file: PathBuf,
+    pub accounts_max: Option<u8>,
+    pub note: Option<String>,
+}
+
+impl Connection {
+    /// Its secret's name in the box's store, as devstack binds a
+    /// connection's (`Fleet::connection_secret_values`).
+    pub fn secret_name(&self) -> String {
+        format!("fragment-{}-oauth-secret", self.row)
+    }
+
+    /// Its reference in a deployment's `providers` (devstack::rows), its
+    /// secret's name beside its client's id.
+    pub fn reference(&self) -> serde_json::Value {
+        let mut r = serde_json::json!({ "row": self.row, "key": self.secret_name(), "client_id": self.client_id });
+        if let Some(n) = self.accounts_max {
+            r["accounts_max"] = n.into();
+        }
+        if let Some(note) = &self.note {
+            r["note"] = note.as_str().into();
+        }
+        r
+    }
 }
 
 /// A slot's key: its secret's name in the box's store, and the file the
@@ -266,6 +320,20 @@ impl Config {
         );
         anyhow::ensure!(s.key_file.is_absolute(), "codestore.key_file: an absolute path, not {}", s.key_file.display());
         let codestore = Store { url: s.url.trim_end_matches('/').to_string(), org: s.org, key_file: s.key_file };
+        let mut connections = Vec::with_capacity(raw.connections.len());
+        for (row, c) in raw.connections {
+            let field = format!("connections.{row}");
+            anyhow::ensure!(row_name(&row), "{field}: a connection is named by its row's file (deploy/providers/<row>.jsonc): lower case letters, digits and -");
+            anyhow::ensure!(
+                (1..=CLIENT_ID_MAX_BYTES).contains(&c.client_id.len()) && c.client_id.bytes().all(|b| b.is_ascii_graphic()),
+                "{field}.client_id: the OAuth app's client id, as its provider shows it (no spaces)"
+            );
+            anyhow::ensure!(c.client_secret_file.is_absolute(), "{field}.client_secret_file: an absolute path, not {}", c.client_secret_file.display());
+            if let Some(n) = c.accounts_max {
+                anyhow::ensure!((1..=fragment_core::catalog::ACCOUNTS_MAX).contains(&n), "{field}.accounts_max: 1 to {}", fragment_core::catalog::ACCOUNTS_MAX);
+            }
+            connections.push(Connection { row, client_id: c.client_id, secret_file: c.client_secret_file, accounts_max: c.accounts_max, note: c.note });
+        }
         Ok(Config {
             state_dir: raw.state_dir,
             platform_url: raw.platform_url.trim_end_matches('/').to_string(),
@@ -280,6 +348,7 @@ impl Config {
             workers_ai_slots,
             computer_image: raw.computer_image,
             codestore,
+            connections,
             ports,
         })
     }
@@ -288,6 +357,11 @@ impl Config {
     pub fn door_listen(&self) -> SocketAddr {
         SocketAddr::from(([127, 0, 0, 1], self.ports.door))
     }
+}
+
+/// A row's name, as its file is named (`devstack::rows`).
+fn row_name(name: &str) -> bool {
+    (1..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 /// An external store on this machine (`http://127.0.0.1:<port>`): a store
@@ -416,6 +490,34 @@ pub(crate) mod tests {
         let held = ok.replace("\"engine\"", &format!("\"computer_image\": \"celld-image:{}\", \"engine\"", "b".repeat(64)));
         assert!(Config::parse(&held).unwrap().computer_image.is_some());
         refused(ok.replace("\"engine\"", "\"computer_image\": \"celld-image:abc\", \"engine\""), "computer_image");
+    }
+
+    /// Goal: a config's connections are read as named (FIN-883), and a
+    /// name no row's file could have, a client id with a space, a relative
+    /// secret file, an `accounts_max` past the catalog's, or a field it
+    /// does not know is refused, saying which.
+    #[test]
+    fn connections_are_read_and_their_mistakes_refused() {
+        let with = |block: &str| config_text(MODELS).replace("\"engine\"", &format!("\"connections\": {block}, \"engine\""));
+        let c = Config::parse(&with(r#"{ "google": { "client_id": "123-abc.apps.googleusercontent.com", "client_secret_file": "/etc/fragment-box/google-oauth-secret", "accounts_max": 2 },
+                                         "slack-user": { "client_id": "1234.5678", "client_secret_file": "/etc/fragment-box/slack", "note": "Ask IT first." } }"#)).unwrap();
+        let rows: Vec<&str> = c.connections.iter().map(|c| c.row.as_str()).collect();
+        assert_eq!(rows, ["google", "slack-user"]);
+        assert_eq!(c.connections[0].reference(), serde_json::json!({ "row": "google", "key": "fragment-google-oauth-secret", "client_id": "123-abc.apps.googleusercontent.com", "accounts_max": 2 }));
+        assert_eq!(c.connections[1].reference()["note"], "Ask IT first.");
+        assert!(Config::parse(&config_text(MODELS)).unwrap().connections.is_empty(), "none named: none");
+        let refused = |block: &str, says: &str| {
+            let e = format!("{:#}", Config::parse(&with(block)).err().unwrap_or_else(|| panic!("taken: {block}")));
+            assert!(e.contains(says), "{says}: {e}");
+        };
+        refused(r#"{ "Google": { "client_id": "x", "client_secret_file": "/s" } }"#, "connections.Google");
+        refused(r#"{ "../google": { "client_id": "x", "client_secret_file": "/s" } }"#, "row's file");
+        refused(r#"{ "google": { "client_id": "x y", "client_secret_file": "/s" } }"#, "client_id");
+        refused(r#"{ "google": { "client_id": "", "client_secret_file": "/s" } }"#, "client_id");
+        refused(r#"{ "google": { "client_id": "x", "client_secret_file": "secrets/g" } }"#, "absolute path");
+        refused(r#"{ "google": { "client_id": "x", "client_secret_file": "/s", "accounts_max": 0 } }"#, "accounts_max");
+        refused(r#"{ "google": { "client_id": "x", "client_secret_file": "/s", "accounts_max": 26 } }"#, "accounts_max");
+        refused(r#"{ "google": { "client_id": "x", "client_secret": "inline" } }"#, "client_secret");
     }
 
     /// Goal: a secret file others may read is refused; one of the owner's
