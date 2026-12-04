@@ -276,6 +276,36 @@ async fn the_stub_image() {
     eprintln!("stub: marker to following: {} ms", opened.elapsed().as_millis());
 }
 
+/// Goal (FIN-1065; docs/computers.md, "The platform's names"): where the
+/// runtime mounts the hosts file read-only and gives PID 1 CAP_SYS_ADMIN,
+/// as Cloudflare's does (measured on preview, 2026-12-04), the stub still
+/// pins the platform's names, its copy bound over the file, and reaches
+/// the platform by them alone: no `--add-host` reaches a hosts file the
+/// container mounts itself, and no DNS knows the names.
+#[tokio::test]
+#[ignore = "needs Docker: cargo test -p fragment-bridge --test docker -- --ignored"]
+async fn on_a_read_only_hosts_file_the_stub_pins_the_platforms_names() {
+    build(&repo_dir(), "images/stub/Dockerfile", "fragment-stub:test");
+    let fake = Fake::start("0.0.0.0:0", &["juniper"]).await;
+    let model = Model::start("0.0.0.0:0").await;
+    let _chat = fake.chat("talk", &["juniper"]);
+    let gateway = Command::new(docker()).args(["network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}"]).output().expect("docker runs");
+    let gateway = String::from_utf8_lossy(&gateway.stdout).trim().to_string();
+    assert!(gateway.parse::<std::net::Ipv4Addr>().is_ok(), "the bridge network's gateway: {gateway:?}");
+    let dir = std::env::temp_dir().join(format!("stub-hosts-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let hosts = dir.join("hosts");
+    std::fs::write(&hosts, "127.0.0.1\tlocalhost\n").unwrap();
+    let mount = format!("{}:/etc/hosts:ro", hosts.display());
+    let c = Container::run_with(Runtime::Docker, "fragment-stub:test", fake.addr.port(), model.addr.port(), &[("FRAGMENT_INTERNAL_PIN", gateway.as_str())], &["--cap-add", "SYS_ADMIN", "-v", &mount]);
+    fake.until(30_000, "the stub's bridge to reach the platform by its pinned names", |w| w.live_sockets() >= 2).await;
+    let seen = c.exec_out(&["cat", "/etc/hosts"]);
+    assert!(seen.starts_with("127.0.0.1\tlocalhost\n") && seen.contains(&format!("{gateway} api.fragment.internal model.fragment.internal")), "{seen}\n{}", c.logs());
+    assert_eq!(std::fs::read_to_string(&hosts).unwrap(), "127.0.0.1\tlocalhost\n", "the runtime's own file is left as it was");
+    drop(c);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Goal (Paul, 2026-11-20: "our image update either never goes up in size,
 /// or that it's safe for all existing users somehow"): the Hermes image's
 /// share of a computer's disk, as a fresh computer reads it, is within the
