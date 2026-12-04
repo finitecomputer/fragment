@@ -359,14 +359,3 @@ Box f393ea61cef4be42f5cf96496cff117352b897aee0390e3f491b306b2a97cd87 /usr/local/
 URI 09b3e22d82293fc5750d81df59f974af4e45c6346723ee614016ce9546d5e365 /opt/fragment/python/playwright/driver/package/lib/coreBundle.js
 Box b1af8a98a11de4100bb3094949b068481252d5673d43661f44d4fb363b8f8a4f /opt/fragment/python/pypdfium2-5.13.0.dist-info/METADATA
 URI 09b3e22d82293fc5750d81df59f974af4e45c6346723ee614016ce9546d5e365 /usr/local/lib/node_modules/playwright/node_modules/playwright-core/lib/coreBundle.js
-
-# The image's own fragment CLI (/usr/local/bin/fragment), built in its
-# Dockerfile from this repository and crates.io with no secret input:
-# strings the linker happens to lay near a detector's keyword, which move
-# with the code (amd64's layout, from c31ee890b). FixerIO: two adjacent
-# 16-byte string-literal constants (.rodata.cst16 of the CLI's own object),
-# 528 bytes after std's `StripPrefixError`, whose "PreFIXERror" holds the
-# keyword; found in a rebuild of that commit's cli stage. TLy: a 60-character
-# run in CI's build of the same file, which a rebuild did not reproduce.
-FixerIO 07f08d5a63c6fb6ae6a4ac4800220a3ba435d43d152833ca9bd6b0db6c666f39 /usr/local/bin/fragment
-TLy edb4fe474e9fa5233413df0dd6cf51a3f83d35e6c6fa971ebc5c65f74f707dfd /usr/local/bin/fragment
