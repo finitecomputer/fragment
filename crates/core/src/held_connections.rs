@@ -79,6 +79,9 @@ pub struct Held {
     /// again.
     pub authorized: bool,
     pub created_ms: i64,
+    /// When its grant landed (an import; a refresh keeps it): a disconnect
+    /// deletes the grant it revoked alone, never one a connect landed since.
+    pub landed_ms: i64,
     /// When its access token is refreshed by (`due`): its provider's
     /// `expires_in`, or `UNKNOWN_LIFETIME_MS`.
     pub expires_ms: i64,
@@ -175,6 +178,7 @@ pub fn land(list: &mut Vec<Held>, import: &HeldImport, sealed: String, id: Strin
         scopes: import.scopes.clone(),
         authorized: true,
         created_ms: now_ms,
+        landed_ms: now_ms,
         expires_ms: expires_ms(import.expires_in, now_ms),
         metadata: import.metadata.clone(),
         sealed,
@@ -441,6 +445,7 @@ mod tests {
         assert_eq!(land(&mut list, &import(ImportOf::Compatibility, None), "s2".into(), "held_b".into(), 2, now + 5), Imported::Done);
         assert_eq!((list.len(), list[0].id.as_str(), list[0].sealed.as_str(), list[0].identifier.as_deref(), list[0].created_ms), (1, "held_a", "s2", Some("sub-1"), now), "an identifier not named is kept");
         assert!(list[0].generation > 1);
+        assert_eq!(list[0].landed_ms, now + 5, "a grant landed again is a new grant");
         // another, up to the row's most
         assert_eq!(land(&mut list, &import(ImportOf::Add, Some("sub-2")), "s3".into(), "held_c".into(), 2, now + 9), Imported::Done);
         assert_eq!(land(&mut list, &import(ImportOf::Add, Some("sub-3")), "s4".into(), "held_d".into(), 2, now + 9), Imported::Full);
@@ -541,6 +546,7 @@ mod tests {
         let renewed = Renewed { access: "a2".into(), refresh: None, expires_in: None, scopes: None, metadata: None };
         let h = renew(&list[0], &renewed, "s2".into(), 1000);
         assert_eq!((h.sealed.as_str(), h.expires_ms, h.generation), ("s2", 1000 + UNKNOWN_LIFETIME_MS, list[0].generation + 1));
+        assert_eq!(h.landed_ms, list[0].landed_ms, "a refresh renews the grant it had");
         assert_eq!((h.scopes.clone(), h.metadata.clone(), h.id.as_str(), h.label.as_deref()), (list[0].scopes.clone(), list[0].metadata.clone(), "held_a", Some("me@example.com")));
         let token = token_answer("a2", &h, true);
         assert_eq!(token["credential"]["metadata"]["instance_url"], "https://a.my.salesforce.com");

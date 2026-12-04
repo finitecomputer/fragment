@@ -343,8 +343,10 @@ impl VaultCell {
     /// token where the row names `revoke` (RFC 7009: a refresh token's
     /// revocation ends the grant, where an access token's may end that
     /// token alone), then deleted whatever the provider said, since its
-    /// person asked for their agents to lose it. Whether the provider
-    /// confirmed; one not held revokes nothing.
+    /// person asked for their agents to lose it: the grant it revoked
+    /// alone, so a connect that landed a new one meanwhile stands (its
+    /// person connected again). Whether the provider confirmed; one not
+    /// held revokes nothing.
     async fn held_end(&self, provider: &str, account: Option<String>) -> CellResult<String> {
         let (_, o) = self.connection(provider)?;
         let list = self.accounts_at(provider)?;
@@ -363,7 +365,7 @@ impl VaultCell {
             _ => false,
         };
         let mut list = self.accounts_at(provider)?;
-        list.retain(|k| k.id != h.id);
+        list.retain(|k| k.id != h.id || k.landed_ms != h.landed_ms);
         self.keep_held(provider, &list)?;
         Ok(revoked.to_string())
     }
