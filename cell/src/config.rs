@@ -193,9 +193,10 @@ pub struct Config {
     pub deploy_id: String,
     /// `FRAGMENT_CLI_VERSION`: the published CLI release this deployment
     /// names (`x-fragment-cli`) and its `/cli/` install sends each machine
-    /// to (lib.rs `cli_download`): production's, the one CI published and
-    /// verified for its inputs; a box's, the one it was packed with.
-    /// Absent when that release failed or this deployment names none.
+    /// to (lib.rs `cli_download`): the one CI published and verified for its
+    /// inputs, else the one finite.chat named as it deployed (a preview, a
+    /// branch, dev, a production deploy whose release failed); a box's, the
+    /// one it was packed with. Absent where none was named.
     pub cli_version: Option<String>,
     /// `FRAGMENT_DEPLOYED_AT`: when this release was deployed, whole
     /// seconds since 1970 (the deploy sets it; none where a fleet sets none,

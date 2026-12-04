@@ -1,4 +1,4 @@
-//! `cargo xtask box pack --celld <path> --computer-image <ref@sha256:…> [--out <dir>] [--version <id>]`: a
+//! `cargo xtask box pack --celld <path> --computer-image <ref@sha256:…> [--cli <version>] [--out <dir>] [--version <id>]`: a
 //! self-hosted box's release (crates/box, release.rs), made from this
 //! checkout: the directory `<out>/<version>/` and its tarball,
 //! `<out>/fragment-box-<version>-linux-<arch>.tar.gz`, with its SHA-256
@@ -24,10 +24,11 @@
 //!   celld, the agents' computer image and its id, the CLI release its
 //!   people install, and every file's SHA-256).
 //!
-//! That CLI release is the one finite.chat names as it is packed
-//! (`x-fragment-cli`: production's, which CI published and verified): the
-//! box's platform names it in turn, so its own `/cli/` install sends each
-//! machine to that exact release, and a box never asks finite.chat.
+//! That CLI release is `--cli`, else the one finite.chat names as it is
+//! packed (`x-fragment-cli`: production's, which CI published and
+//! verified): the box's platform names it in turn, so its own `/cli/`
+//! install sends each machine to that exact release, and a box never asks
+//! finite.chat.
 //!
 //! The agents' image is not built here, nor on the box: `--computer-image`
 //! names it, as CI built and published it for every architecture, by its
@@ -64,20 +65,23 @@ use fragment_devstack as devstack;
 struct Args {
     celld: PathBuf,
     computer_image: String,
+    /// The CLI release its people install: `--cli`, else finite.chat's.
+    cli: Option<String>,
     out: PathBuf,
     version: Option<String>,
 }
 
 fn args(args: &[String]) -> Result<Args> {
-    let usage = "usage: cargo xtask box pack --celld <path> --computer-image <ref@sha256:…> [--out <dir>] [--version <id>]";
+    let usage = "usage: cargo xtask box pack --celld <path> --computer-image <ref@sha256:…> [--cli <version>] [--out <dir>] [--version <id>]";
     let Some(("pack", rest)) = args.split_first().map(|(c, r)| (c.as_str(), r)) else { bail!("{usage}") };
-    let (mut celld, mut image, mut out, mut version) = (None, None, None, None);
+    let (mut celld, mut image, mut cli, mut out, mut version) = (None, None, None, None, None);
     let mut it = rest.iter();
     while let Some(a) = it.next() {
         let mut value = || it.next().cloned().context(usage);
         match a.as_str() {
             "--celld" => celld = Some(PathBuf::from(value()?)),
             "--computer-image" => image = Some(value()?),
+            "--cli" => cli = Some(value()?),
             "--out" => out = Some(PathBuf::from(value()?)),
             "--version" => version = Some(value()?),
             _ => bail!("{usage}"),
@@ -88,7 +92,10 @@ fn args(args: &[String]) -> Result<Args> {
         fragment_box::config::pinned_reference(&computer_image),
         "--computer-image is a registry reference pinned by its digest (`<name>@sha256:<64 hex>`), or an image the box's engine holds (`celld-image:<64 hex>`), not {computer_image:?}: a box builds no image"
     );
-    Ok(Args { celld: celld.context(usage)?, computer_image, out: out.unwrap_or_else(|| devstack::repo_root().join("target/box")), version })
+    if let Some(v) = cli.as_deref() {
+        anyhow::ensure!(fragment_core::release::cli_version(v).is_some(), "--cli is a published CLI release, major.minor.patch, not {v:?}");
+    }
+    Ok(Args { celld: celld.context(usage)?, computer_image, cli, out: out.unwrap_or_else(|| devstack::repo_root().join("target/box")), version })
 }
 
 pub fn run(argv: &[String]) -> Result<()> {
@@ -102,7 +109,11 @@ pub fn run(argv: &[String]) -> Result<()> {
         anyhow::ensure!(release::valid_version(v), "--version is a release id that starts with a letter or digit: 1 to {} of letters, digits, `.`, `_` and `-`, not {v:?}", fragment_core::release::ID_MAX_BYTES);
     }
     let celld_version = celld_version(&a.celld)?;
-    let cli = cli_release()?;
+    // before any build: a pack while finite.chat names none stops here
+    let cli = match a.cli.clone() {
+        Some(v) => v,
+        None => crate::cli_release::shipped().context("the CLI release the box's people install: name one with --cli <version>")?,
+    };
     // the box runs it with public-only egress and its own services opened
     // (fragment_box::stack::egress_settings): a celld from before that is
     // refused here, not at the box's first start
@@ -312,18 +323,6 @@ mod registry {
     }
 }
 
-/// The CLI release finite.chat names now (`x-fragment-cli`), which the
-/// box's people install. A pack while finite.chat names none stops here,
-/// before any build.
-fn cli_release() -> Result<String> {
-    const AT: &str = "https://finite.chat/healthz";
-    let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(30)).build()?;
-    let res = http.head(AT).send().with_context(|| format!("HEAD {AT}"))?;
-    let named = res.headers().get("x-fragment-cli").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
-    anyhow::ensure!(fragment_core::release::cli_version(&named).is_some(), "{AT} names no published CLI release (x-fragment-cli {named:?}): a box's release names the one its people install");
-    Ok(named)
-}
-
 /// The SHA-256 of a release's files as its manifest lists them (each path
 /// and its SHA-256, in order): what it holds, in hex.
 fn contents_key(files: &BTreeMap<String, String>, computer_image: &str, cli: &str) -> String {
@@ -477,6 +476,13 @@ mod tests {
         }
         let without: Vec<String> = ["pack", "--celld", "/x/celld"].iter().map(|s| s.to_string()).collect();
         assert!(args(&without).err().expect("refused").to_string().contains("--computer-image"));
+        // the CLI release: finite.chat's unless named, and named only exactly
+        assert_eq!(args(&argv(&pinned)).unwrap().cli, None);
+        let with_cli = |v: &str| args(&[argv(&pinned), vec!["--cli".into(), v.into()]].concat());
+        assert_eq!(with_cli("0.15.26").unwrap().cli.as_deref(), Some("0.15.26"));
+        for bad in ["latest", "v0.15.26", "0.15", ""] {
+            assert!(with_cli(bad).is_err(), "taken: {bad:?}");
+        }
     }
 
     /// Goal: a release's name follows what it holds: a file changed (a

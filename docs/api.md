@@ -36,8 +36,9 @@ the platform builds, so no author code can name a binding.
 Every answer of the platform's host names its release in
 `x-fragment-deploy` (`FRAGMENT_DEPLOY_ID`), and, when it names a published
 CLI release (`FRAGMENT_CLI_VERSION`: the one CI published and verified for
-production's inputs; a box's, the one it was packed with), that version in
-`x-fragment-cli`, where its `/cli/` install sends each machine (Agent docs).
+its inputs, else the one finite.chat named as it deployed; a box's, the
+one it was packed with), that version in `x-fragment-cli`, where its
+`/cli/` install sends each machine (Agent docs).
 
 A request body is at most what the zone's Cloudflare plan takes (100 MB
 on Free and Pro). A person's blob upload is refused past the deployment's

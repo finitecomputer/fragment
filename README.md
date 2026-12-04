@@ -47,7 +47,7 @@ Or install the CLI yourself (macOS or Linux, no sudo; put `~/.local/bin`
 on your PATH if it is not), then pair it with you:
 
 ```
-mkdir -p ~/.local/bin && curl -fsSL https://finite.chat/cli/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
+mkdir -p ~/.local/bin && curl -fsSL https://github.com/finitecomputer/fragment/releases/download/v0.15.26/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
 fragment login --host https://finite.chat
 ```
 

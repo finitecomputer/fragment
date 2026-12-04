@@ -31,11 +31,13 @@
 //!                    already running (CODESTORAGE_API_URL, CODESTORAGE_ORG,
 //!                    CODESTORAGE_PRIVATE_KEY_FILE): docs/self-host.md, seam 5
 //!   box pack --celld <path> --computer-image <ref@sha256:…|celld-image:…>
-//!       [--out <dir>] [--version <id>]
+//!       [--cli <version>] [--out <dir>] [--version <id>]
 //!                    a self-hosted box's release from this checkout: its
 //!                    directory and tarball under target/box (the release
 //!                    cell, fragment-box, the celld named, esbuild and
-//!                    OpenBao, and the agents' image by its pinned name),
+//!                    OpenBao, the agents' image by its pinned name, and
+//!                    the CLI release its people install, finite.chat's
+//!                    unless named),
 //!                    which a box runs with no cargo or checkout
 //!                    (xtask/src/box_pack.rs; docs/self-host.md, "The box")
 //!   try <template> [name]
@@ -436,8 +438,9 @@ fn dev(args: &[String]) -> Result<()> {
         inbox_url: None,
         // dev's one release, the cell's `dev`
         deploy_id: None,
-        // dev names no CLI release: its `/cli/` install says so (404)
-        cli_version: None,
+        // the CLI release finite.chat names, for its `/cli/` install; none
+        // offline, and that install answers 404
+        cli_version: crate::cli_release::shipped().inspect_err(|e| println!("dev names no CLI release: {e:#}")).ok(),
         operators: Some(fragment_core::npub::encode(operator.pubkey_hex())),
         // dev runs no move (docs/migrations.md)
         migrations: None,
@@ -1037,16 +1040,23 @@ fn no_latest_release(root: &Path) -> Result<()> {
     }
 }
 
-/// The CLI's one-line install (cli/SKILL.md): from a platform's `/cli/`,
-/// which answers with the exact release that platform names (the cell's
-/// `cli_download`, `FRAGMENT_CLI_VERSION`). `{{platform}}` is each copy's.
-const INSTALL: &str = "mkdir -p ~/.local/bin && curl -fsSL {{platform}}/cli/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin";
-/// Each copy of the install, and the platform it names.
+/// The CLI's one-line install (cli/SKILL.md), `{{from}}` where its file
+/// comes from: a platform's `/cli/`, which answers with the exact release
+/// that platform names (the cell's `cli_download`, `FRAGMENT_CLI_VERSION`).
+const INSTALL: &str = "mkdir -p ~/.local/bin && curl -fsSL {{from}}fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin";
+/// The skill's: its platform's `/cli/`.
+const INSTALL_FROM: &str = "{{platform}}/cli/";
+/// The exact release the README and the self-host guide fetch, on GitHub,
+/// until finite.chat and a box release serve `/cli/`
+/// (docs/technical-debt-ledger.md, "Two install lines name a CLI release
+/// by hand"; goes by 2026-12-31).
+const PINNED_CLI: &str = "https://github.com/finitecomputer/fragment/releases/download/v0.15.26/";
+/// Each copy of the install, and where it fetches from.
 const INSTALL_COPIES: [(&str, &str); 4] = [
-    ("cli/GUIDE.md", "{{platform}}"),
-    ("README.md", "https://finite.chat"),
-    ("cell/shell/settings.js", "${origin}"),
-    ("docs/self-host/install.md", "https://chat.example.net"),
+    ("cli/GUIDE.md", INSTALL_FROM),
+    ("cell/shell/settings.js", "${origin}/cli/"),
+    ("README.md", PINNED_CLI),
+    ("docs/self-host/install.md", PINNED_CLI),
 ];
 /// Each target the release builds, and its asset's name: the `uname -s` and
 /// `uname -m` of the machines it runs on, which the install command names.
@@ -1067,9 +1077,12 @@ const RELEASE_ASSETS: [(&str, &str); 4] = [
 /// breaks the install, and nothing says so until someone runs it.
 fn skill_installs_release(skill: &str, workflow: &str, copies: &[(&str, &str, String)]) -> Result<()> {
     anyhow::ensure!(skill.starts_with("---\nname: fragment\ndescription: "), "cli/SKILL.md opens with a skill's name and description");
-    anyhow::ensure!(skill.lines().any(|l| l.trim() == INSTALL), "cli/SKILL.md does not show the install command: {INSTALL}");
-    for (path, platform, text) in copies {
-        let install = INSTALL.replace("{{platform}}", platform);
+    let install = INSTALL.replace("{{from}}", INSTALL_FROM);
+    anyhow::ensure!(skill.lines().any(|l| l.trim() == install), "cli/SKILL.md does not show the install command: {install}");
+    let pinned = PINNED_CLI.strip_prefix(fragment_core::release::CLI_DOWNLOADS).and_then(|v| v.strip_prefix('v')?.strip_suffix('/'));
+    anyhow::ensure!(pinned.and_then(fragment_core::release::cli_version).is_some(), "{PINNED_CLI} is no CLI release's downloads");
+    for (path, from, text) in copies {
+        let install = INSTALL.replace("{{from}}", from);
         anyhow::ensure!(text.contains(&install), "{path} does not show cli/SKILL.md's install command: {install}");
     }
     let field = |key: &str| workflow.lines().filter_map(|l| l.trim().strip_prefix(key)).collect::<Vec<_>>();
@@ -1103,7 +1116,7 @@ fn main() -> Result<()> {
         Some("stripe") => deploy::stripe(&args[1..]),
         Some("image") => image::image(&args[1..]),
         Some("cli-release") => cli_release::run(&args[1..]),
-        _ => bail!("usage: cargo xtask build [--dev] | dev [--clean] | try <template> [name] | e2e [--build-only | --no-build] [--only | --except <section>[,...] | --shard <k>/<n>] [--rehearse] | e2e --hosted --config <file> --branch <name> [--dry-run | --sweep] | check | audit | box pack --celld <path> [--out <dir>] [--version <id>] | schema-lock | wire | skills-catalog | secret set <name> | gen <name> | list --config <file> | deploy --config <file> [--branch <name>] [--pinned-only] [--no-build] | image push <image> | copy <image> | disk <reference> --from <reference> --repository <name> --tag <tag> [--summary <file>] | teardown --config <file> --branch <name>"),
+        _ => bail!("usage: cargo xtask build [--dev] | dev [--clean] | try <template> [name] | e2e [--build-only | --no-build] [--only | --except <section>[,...] | --shard <k>/<n>] [--rehearse] | e2e --hosted --config <file> --branch <name> [--dry-run | --sweep] | check | audit | box pack --celld <path> --computer-image <ref> [--cli <version>] [--out <dir>] [--version <id>] | schema-lock | wire | skills-catalog | secret set <name> | gen <name> | list --config <file> | deploy --config <file> [--branch <name>] [--pinned-only] [--no-build] | image push <image> | copy <image> | disk <reference> --from <reference> --repository <name> --tag <tag> [--summary <file>] | teardown --config <file> --branch <name>"),
     }
 }
 
@@ -1180,9 +1193,10 @@ mod tests {
         let copies: Vec<_> = super::INSTALL_COPIES.iter().map(|(path, platform)| (*path, *platform, read(path))).collect();
         assert!(super::skill_installs_release(&skill, &workflow, &copies).is_ok());
         assert!(super::skill_installs_release(&skill, &workflow.replace("asset: Darwin-arm64", "asset: Darwin-aarch64"), &copies).is_err());
-        assert!(super::skill_installs_release(&skill, &workflow, &[("README.md", "https://finite.chat", read("README.md").replace("uname -m", "arch"))]).is_err());
-        // a copy that names another platform than its own, or a skill that names one
-        assert!(super::skill_installs_release(&skill, &workflow, &[("README.md", "https://preview.example", read("README.md"))]).is_err());
+        assert!(super::skill_installs_release(&skill, &workflow, &[("README.md", super::PINNED_CLI, read("README.md").replace("uname -m", "arch"))]).is_err());
+        // a copy that fetches from elsewhere than its own, or a skill that names one platform
+        assert!(super::skill_installs_release(&skill, &workflow, &[("README.md", "https://preview.example/cli/", read("README.md"))]).is_err());
+        assert!(super::skill_installs_release(&skill, &workflow, &[("cell/shell/settings.js", super::PINNED_CLI, read("cell/shell/settings.js"))]).is_err());
         assert!(super::skill_installs_release(&skill.replace("{{platform}}/cli/", "https://finite.chat/cli/"), &workflow, &copies).is_err());
         assert!(super::skill_installs_release(&skill.replacen("name: fragment", "title: fragment", 1), &workflow, &copies).is_err());
         assert!(super::skill_installs_release(&skill, &workflow.replace("pattern: fragment-*", "pattern: '*'"), &copies).is_err());
