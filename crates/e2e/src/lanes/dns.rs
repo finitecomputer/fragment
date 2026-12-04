@@ -34,14 +34,26 @@ const CHECKS: [&str; 3] = [
     "public DNS dropped while it is awake (FIN-1065's 03:00): its model call is answered and its sleep saves",
 ];
 
-/// Its owner's message `n`'s reply, once its agent answers it.
-fn said(s: &Suite, api: &Api, owner: &crate::Keys, chat: &str, agent: &str, identity: &str, n: u32, text: &str) -> Result<String> {
-    let r = api.signed(owner, "POST", &format!("/api/f/{chat}/channels/chat"), Some(&json!({ "id": format!("dns{n}"), "body": { "text": text } })))?;
-    anyhow::ensure!(r.status == 200, "the owner's message {n}: {r}");
-    let turn = turn_of(agent, chat, "chat", r.body["record"]["seq"].as_i64().unwrap_or(0));
-    let reply = || agent_replies(&records(api, owner, chat, "chat"), identity).into_iter().find(|x| x["body"]["turn"] == turn.as_str()).and_then(|x| x["body"]["text"].as_str().map(str::to_string));
-    s.eventually(WAKE, || reply().is_some());
-    Ok(reply().unwrap_or_default())
+/// The agent's chat, as its owner posts to it.
+struct Chat<'a> {
+    api: &'a Api,
+    owner: &'a crate::Keys,
+    chat: &'a str,
+    agent: &'a str,
+    identity: &'a str,
+}
+
+impl Chat<'_> {
+    /// Its owner's message `n`'s reply, once its agent answers it.
+    fn said(&self, s: &Suite, n: u32, text: &str) -> Result<String> {
+        let (api, owner, chat) = (self.api, self.owner, self.chat);
+        let r = api.signed(owner, "POST", &format!("/api/f/{chat}/channels/chat"), Some(&json!({ "id": format!("dns{n}"), "body": { "text": text } })))?;
+        anyhow::ensure!(r.status == 200, "the owner's message {n}: {r}");
+        let turn = turn_of(self.agent, chat, "chat", r.body["record"]["seq"].as_i64().unwrap_or(0));
+        let reply = || agent_replies(&records(api, owner, chat, "chat"), self.identity).into_iter().find(|x| x["body"]["turn"] == turn.as_str()).and_then(|x| x["body"]["text"].as_str().map(str::to_string));
+        s.eventually(WAKE, || reply().is_some());
+        Ok(reply().unwrap_or_default())
+    }
 }
 
 /// Whether a `think`'s reply is the model's answer, not its failure.
@@ -84,7 +96,8 @@ pub fn dns(s: &mut Suite, api: &Api) -> Result<()> {
     s.commit(&c, &[("fragment.json", Some(CHAT_JSON))]);
     s.deploy(&c);
     api.signed(&owner, "PUT", &format!("/api/f/{chat}/members/{identity}"), Some(&json!({ "role": "editor" })))?;
-    let say = |s: &Suite, n: u32, text: &str| said(s, api, &owner, &chat, &agent, &identity, n, text);
+    let talk = Chat { api, owner: &owner, chat: &chat, agent: &agent, identity: &identity };
+    let say = |s: &Suite, n: u32, text: &str| talk.said(s, n, text);
 
     // ---- public DNS answering: a file, a model call, a save to restore
     let up = s.eventually(WAKE, || phase(api, &owner, &id) == "awake");
