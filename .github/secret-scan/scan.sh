@@ -21,7 +21,8 @@
 # Each match becomes its detector, the sha256 of the value it matched and
 # its file, folded (hash.py); the value is hashed in the pipe, never
 # printed or kept. A verified match fails the scan wherever it is, listed
-# or not. An unverified match is quiet if that triple is on the list, or
+# or not, and so does a hasher that could not read or record every match
+# (a verified one may be among them). An unverified match is quiet if that triple is on the list, or
 # its file is one of the image's own builds (own-builds.txt: files it
 # compiles from this repository, whose stages xtask's host test
 # `own_builds_take_no_secret_input` holds to no secret input): there it
@@ -112,8 +113,10 @@ scan() {
   jq -rnR '[inputs | fromjson? | select(((.level // "") | startswith("error")) or has("error")) | .msg] | group_by(.) | .[] | "  ! \(length) x \(.[0])"' "$out.log"
   summary+=$'\n'"| $image | $what | ${bytes:-none} | ${errors:-?} | $matches | $verified | $owned | $unlisted |"
   [[ $verified == 0 ]] || red=1
+  # matches the scanner gave and the hasher lost (a full disk, a line it could not read): a verified one may be among them
+  [[ $hashed == 0 ]] || { echo "::error title=secret scan::$image, $what: its matches could not all be read or recorded, and a verified one may be among them"; red=1; }
   [[ $unlisted == 0 ]] || warned=1
-  if [[ ($code != 0 && $code != 183) || $hashed != 0 || $split != 0 || ${compared[0]} != 0 || ${compared[1]} != 0 ]] \
+  if [[ ($code != 0 && $code != 183) || $split != 0 || ${compared[0]} != 0 || ${compared[1]} != 0 ]] \
     || [[ ($code == 183 && $matches == 0) || ($code == 0 && $matches != 0) ]] \
     || ! [[ ${bytes:-} =~ ^[0-9]+$ && $bytes -gt 0 ]] || [[ ${errors:-} != 0 ]] \
     || [[ $what == printable && ${skipped:-} != 0 ]]; then
@@ -167,7 +170,7 @@ fi
 stale=$(sort -u "$work/all.tsv" | comm -13 - "$work/allowed.tsv" | wc -l)
 [ "$stale" = 0 ] || echo "::notice title=secret scan::$stale of the list's entries matched nothing here: what no image matches any more can leave the list"
 if [ "$red" != 0 ]; then
-  echo "::error title=secret scan::a verified secret, a live credential (its vendor said so): this image goes nowhere"
+  echo "::error title=secret scan::a verified secret, a live credential (its vendor said so), or matches the scan could not read or record: this image goes nowhere"
   exit 1
 fi
 [ "$warned" = 0 ] && echo "secret scan: clean" || echo "secret scan: no verified secret, so the image goes on; $(wc -l < "$work/warnings") warnings (above, and in the job summary)"

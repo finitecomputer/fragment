@@ -42,6 +42,8 @@ for n, line in enumerate(sys.stdin, 1):
         path = fold.sub(to, path)
     path = path.replace("\t", " ").replace("\n", " ")
     triple = (detector, hashlib.sha256(value.encode()).hexdigest(), path)
-    print(*triple, sep="\t")
+    # the verified row first: when its write fails, this exits before the
+    # match is counted at all, and scan.sh stops the image (Codex)
     if verified:
         print(*triple, sep="\t", file=VERIFIED, flush=True)
+    print(*triple, sep="\t")
