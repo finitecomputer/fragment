@@ -371,7 +371,9 @@ fn a_refresh_renews_its_grant_and_a_spent_or_revoked_one_is_refused() {
 
     // a failure keeps the grant; a refusal for good ends it
     p.fake.fail_next_refresh();
+    let asked = p.fake.refresh_asks();
     assert_eq!(refresh_at("/test-oauth/token", refresh, &ours).0, 503);
+    assert_eq!(p.fake.refresh_asks(), asked + 1, "a failure is an ask too");
     assert_eq!(refresh_at("/test-oauth/token", refresh, &ours).0, 200, "the grant outlives a failure");
     p.fake.refuse_next_refresh();
     let (status, answer) = refresh_at("/test-oauth/token", refresh, &ours);

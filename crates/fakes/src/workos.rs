@@ -168,6 +168,8 @@ struct State {
     refreshable: HashMap<String, Refreshable>,
     /// Access tokens its refresh grant minted, oldest first.
     refreshed: Vec<String>,
+    /// Refresh-grant requests asked, whatever they answered.
+    refresh_asks: usize,
     refuse_refresh: bool,
     fail_refresh: bool,
 }
@@ -341,8 +343,9 @@ impl State {
             true => Response::json(200, &json!({ "ok": false, "error": "invalid_refresh_token" })),
             false => problem(400, "invalid_grant", "Token has been expired or revoked."),
         };
+        self.refresh_asks += 1;
         if std::mem::take(&mut self.fail_refresh) {
-            return problem(503, "unavailable", "test refresh failure");
+            return problem(503, "temporarily_unavailable", "test refresh failure");
         }
         let Some(grant) = self.refreshable.get(refresh).cloned() else { return refused(slack) };
         let authenticated = match (basic, slack) {
@@ -634,6 +637,10 @@ impl WorkOs {
     /// The access tokens the stand-in provider's refresh grant minted (a
     /// deployment that refreshes its own), oldest first.
     pub fn refreshed(&self) -> Vec<String> { self.state.lock().expect("workos state").refreshed.clone() }
+
+    /// How many refresh-grant requests the stand-in provider was asked,
+    /// whatever it answered.
+    pub fn refresh_asks(&self) -> usize { self.state.lock().expect("workos state").refresh_asks }
 
     /// The next refresh at the stand-in provider is refused for good
     /// (`invalid_grant`; Slack's `invalid_refresh_token`), its refresh token
