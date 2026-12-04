@@ -308,6 +308,60 @@ pub(crate) async fn lent(env: &Env, person: &str, app: &str, life: &str, key: &s
     crate::routed::ask_object(env, "VAULT", person, "vault/lent", &LendAsk(app.to_string(), life.to_string(), key.to_string(), host.to_string())).await
 }
 
+/// `vault/connection`'s body (FIN-1066): the person whose Vault it is, an
+/// app, its life, the connection its fetch names, the account (one of
+/// several, by its id) and the host the fetch goes to. A tuple on the wire.
+#[derive(Serialize, Deserialize)]
+struct ConnectionAsk(String, String, String, String, Option<String>, String);
+
+/// `vault/connections-lent`'s body: an app and its life.
+#[derive(Serialize, Deserialize)]
+struct LentTo(String, String);
+
+/// A connection `person` lent to an app (`lend:<provider>/<app>`, kept
+/// apart from the tables as asks are, so a release from before never reads
+/// one): the life it was lent to (FIN-678), and when.
+#[derive(Serialize, Deserialize)]
+struct ConnectionLent {
+    life: String,
+    at: i64,
+}
+
+/// The prefix of each connection lend's key.
+const LEND_KEY: &str = "lend:";
+/// How many apps a person's connections are lent to, all told.
+const CONNECTION_LENDS_MAX: usize = 64;
+
+/// `person`'s token for their connection `provider` (an account of it by
+/// its id, or its default), for their app `app` (its life `life`) to send
+/// to `host`: only while they lend that connection to that life, toward
+/// one of its row's hosts. Never logged; the app's egress alone sends it.
+pub(crate) async fn connection(env: &Env, person: &str, app: &str, life: &str, provider: &str, account: Option<&str>, host: &str) -> CellResult<String> {
+    let ask = ConnectionAsk(person.into(), app.into(), life.into(), provider.into(), account.map(str::to_string), host.into());
+    crate::routed::ask_object(env, "VAULT", person, "vault/connection", &ask).await
+}
+
+/// The connections `person` lends their app `app` (its life `life`), as
+/// `job.connections()` lists them: providers, in order.
+pub(crate) async fn connections_lent(env: &Env, person: &str, app: &str, life: &str) -> CellResult<Vec<String>> {
+    crate::routed::ask_object(env, "VAULT", person, "vault/connections-lent", &LentTo(app.into(), life.into())).await
+}
+
+/// Every connection `person` lends, to which app (`GET /api/connections`).
+pub(crate) async fn connection_lends(env: &Env, person: &str) -> CellResult<Vec<fragment_proto::computer::ConnectionLend>> {
+    crate::routed::ask_object(env, "VAULT", person, "vault/connection-lends", &()).await
+}
+
+/// `PUT|DELETE /api/connections/{provider}/apps/{app}`: `person` lends
+/// their connection to their app, or no longer does.
+pub(crate) async fn connection_lend(env: &Env, person: &str, provider: &str, app: &str, lend: bool) -> CellResult<Value> {
+    if !fragment_core::catalog::valid_name(provider) || !fragment_proto::valid_fragment_name(app) {
+        return Err(CellError::invalid("a connection is lent to an app by the connection's name and the app's fragment name (label--suffix)"));
+    }
+    let op = if lend { "connection-lend" } else { "connection-unlend" };
+    crate::routed::ask_object(env, "VAULT", person, &format!("vault/{op}/{provider}/{app}"), &()).await
+}
+
 /// A life of `person`'s fragment `name` ended (`life`, its key): their
 /// Vault's grants to the name from before lives were kept are that life's
 /// from now (`VaultCell::ended`), so the name made again binds none.
@@ -608,6 +662,11 @@ impl VaultCell {
             ["vault", "lent"] => self.lent(crate::json_body(&req.bytes().await?)?).await?,
             ["vault", "lend", name, app] => self.lend(name, app, crate::json_body(&req.bytes().await?)?).await?,
             ["vault", "ended"] => self.ended(crate::json_body(&req.bytes().await?)?)?,
+            ["vault", "connection-lend", provider, app] => self.connection_lend(provider, app).await?,
+            ["vault", "connection-unlend", provider, app] => self.connection_unlend(provider, app)?,
+            ["vault", "connection-lends"] => self.connection_lends().await?,
+            ["vault", "connections-lent"] => self.connections_lent(crate::json_body(&req.bytes().await?)?)?,
+            ["vault", "connection"] => self.connection(crate::json_body(&req.bytes().await?)?).await?,
             ["vault", "own", provider] => self.own_put(provider, crate::json_body(&req.bytes().await?)?).await?,
             ["vault", "own-keys"] => self.own_keys(crate::json_body(&req.bytes().await?)?).await?,
             ["vault", "own-handover"] => self.hand_over(crate::json_body(&req.bytes().await?)?).await?,
@@ -796,6 +855,119 @@ impl VaultCell {
         let text = serde_json::to_string(&held).map_err(|e| CellError::host(format!("a secret's JSON: {e}")))?;
         self.sql().exec("UPDATE secrets SET secret = ? WHERE name = ?", vec![text.as_str().into(), name.into()])?;
         answered(&sealed, &text)
+    }
+
+    /// Lends the connection `provider` to the app `app` as it lives now
+    /// (FIN-1066; docs/secrets.md, "An app uses a connection its person
+    /// lends it"): a connection of the catalog's, to a fragment that is;
+    /// lent again, to its life now. Whether the app is theirs is asked as it
+    /// fetches (an app asks its owner's Vault alone): a lend to another's
+    /// app is a key no fetch turns. `ConnectionLend`'s JSON.
+    async fn connection_lend(&self, provider: &str, app: &str) -> CellResult<String> {
+        if self.cfg.providers.get(provider).is_none_or(|p| p.kind != Kind::Connection) {
+            return Err(CellError::invalid(format!("{provider} is no connection of this platform's (GET /api/connections lists them)")));
+        }
+        let life = self.lives_now(&[app]).await?.remove(app).flatten().ok_or_else(|| CellError::new(ErrorCode::NotFound, format!("no app {app}")))?;
+        let key = format!("{LEND_KEY}{provider}/{app}");
+        // from here to its write nothing yields
+        if js::kv_get(&self.raw, &key)?.is_none() && js::kv_list(&self.raw, LEND_KEY)?.len() >= CONNECTION_LENDS_MAX {
+            return Err(CellError::invalid(format!("your connections are lent to {CONNECTION_LENDS_MAX} apps, the most: take one back first")));
+        }
+        let at = js::now_ms();
+        let kept = serde_json::to_string(&ConnectionLent { life, at }).map_err(|e| CellError::host(e.to_string()))?;
+        js::kv_put(&self.raw, &key, &kept)?;
+        let lent = fragment_proto::computer::ConnectionLend { provider: provider.into(), app: app.into(), lent_at: at, current: true };
+        serde_json::to_string(&lent).map_err(|e| CellError::host(e.to_string()))
+    }
+
+    /// The lend of `provider` to `app` taken back: its next fetch is refused.
+    fn connection_unlend(&self, provider: &str, app: &str) -> CellResult<String> {
+        let key = format!("{LEND_KEY}{provider}/{app}");
+        if js::kv_get(&self.raw, &key)?.is_none() {
+            return Err(CellError::new(ErrorCode::NotFound, format!("your {provider} is lent to no app {app}")));
+        }
+        js::kv_delete(&self.raw, &key)?;
+        Ok(serde_json::json!({ "provider": provider, "app": app, "removed": true }).to_string())
+    }
+
+    /// Each lend kept: its provider, its app, and what it keeps.
+    fn kept_lends(&self) -> CellResult<Vec<(String, String, ConnectionLent)>> {
+        let lends = js::kv_list(&self.raw, LEND_KEY)?;
+        assert!(lends.len() <= CONNECTION_LENDS_MAX, "a vault lends at most CONNECTION_LENDS_MAX");
+        lends
+            .into_iter()
+            .map(|(key, text)| {
+                let (provider, app) = key.strip_prefix(LEND_KEY).and_then(|k| k.split_once('/')).ok_or_else(|| CellError::host(format!("a lend's key {key:?}")))?;
+                let kept = crate::json_text(&text).map_err(|e| CellError::host(format!("a kept lend: {e}")))?;
+                Ok((provider.to_string(), app.to_string(), kept))
+            })
+            .collect()
+    }
+
+    /// Every lend, and whether its app is still the life it was lent to.
+    async fn connection_lends(&self) -> CellResult<String> {
+        let kept = self.kept_lends()?;
+        let apps: Vec<&str> = kept.iter().map(|(_, a, _)| a.as_str()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+        let lives = self.lives_now(&apps).await?;
+        let lends: Vec<fragment_proto::computer::ConnectionLend> = kept
+            .iter()
+            .map(|(provider, app, k)| fragment_proto::computer::ConnectionLend { provider: provider.clone(), app: app.clone(), lent_at: k.at, current: lives.get(app).and_then(Option::as_deref) == Some(k.life.as_str()) })
+            .collect();
+        serde_json::to_string(&lends).map_err(|e| CellError::host(e.to_string()))
+    }
+
+    /// The providers lent to `app` as it lives now (`life`).
+    fn connections_lent(&self, LentTo(app, life): LentTo) -> CellResult<String> {
+        let providers: Vec<String> = self.kept_lends()?.into_iter().filter(|(_, a, k)| *a == app && k.life == life).map(|(p, _, _)| p).collect();
+        serde_json::to_string(&providers).map_err(|e| CellError::host(e.to_string()))
+    }
+
+    /// A token of `provider`'s for `app`'s fetch to `host`, in order: lent
+    /// to that app, as it lives now; a connection of the catalog's, toward
+    /// one of its row's own hosts; then the person's account there as
+    /// their disconnects leave it (`accounts_at`): the one named, never
+    /// another in its place, else the default; then Pipes' token for it.
+    /// No refusal names an account or a host: an app's run is read by
+    /// whoever reads the app.
+    async fn connection(&self, ConnectionAsk(person, app, life, provider, account, host): ConnectionAsk) -> CellResult<String> {
+        let lends_none = || CellError::new(ErrorCode::NotConnected, format!("its owner lends {app} no {provider}"));
+        let kept: ConnectionLent = match js::kv_get(&self.raw, &format!("{LEND_KEY}{provider}/{app}"))? {
+            Some(text) => crate::json_text(&text).map_err(|e| CellError::host(format!("a kept lend: {e}")))?,
+            None => return Err(lends_none()),
+        };
+        // its life's alone: a name made again is lent none (FIN-678)
+        if kept.life != life {
+            return Err(lends_none());
+        }
+        let row = self.cfg.providers.get(&provider).filter(|p| p.kind == Kind::Connection).ok_or_else(lends_none)?;
+        if !row.hosts.iter().any(|h| *h == host) {
+            return Err(CellError::new(ErrorCode::Forbidden, format!("{provider} goes to its own hosts alone, not this fetch's")));
+        }
+        let user = crate::connections::workos_user(&self.env, &self.cfg, &person).await?.ok_or_else(|| CellError::new(ErrorCode::NotConnected, format!("its owner has no {provider} connected")))?;
+        let accounts = crate::connections::accounts_at(&self.env, self.cfg, &user, row).await?;
+        let chosen = match (row.several(), &account) {
+            (false, Some(_)) => return Err(CellError::invalid(format!("{provider} connects one account: name none"))),
+            (false, None) => {
+                if fragment_core::connection_accounts::state_of(&accounts) != ProviderState::Connected {
+                    return Err(crate::connections::inactive(&provider, fragment_core::connection_accounts::state_of(&accounts)));
+                }
+                None
+            }
+            (true, named) => {
+                let held = fragment_core::connection_accounts::held(&accounts);
+                let pick = match named {
+                    Some(id) => fragment_core::connection_accounts::named(id, &held),
+                    None => fragment_core::connection_accounts::chosen(None, &held),
+                };
+                match pick {
+                    Ok(id) => Some(id.to_string()),
+                    Err(fragment_core::connection_accounts::Unchosen::NeedsReauthorization) => return Err(crate::connections::inactive(&provider, ProviderState::NeedsReauthorization)),
+                    Err(fragment_core::connection_accounts::Unchosen::NotConnected) => return Err(CellError::new(ErrorCode::NotConnected, format!("its owner has no such {provider} account connected"))),
+                }
+            }
+        };
+        let token = crate::connections::vend(&self.env, self.cfg, &provider, &user, chosen.as_deref()).await?;
+        serde_json::to_string(&token).map_err(|e| CellError::host(e.to_string()))
     }
 
     /// `apps`, refused (409) where another secret held binds one of them
@@ -1160,6 +1332,12 @@ impl VaultCell {
         if !fragment_proto::valid_fragment_name(&name) || life.is_empty() {
             return Err(CellError::invalid("an ended life is a fragment's name and its key"));
         }
+        // its connections' lends end with it: the name made again is lent none
+        for (provider, app, kept) in self.kept_lends()? {
+            if app == name && kept.life == life {
+                js::kv_delete(&self.raw, &format!("{LEND_KEY}{provider}/{app}"))?;
+            }
+        }
         let mut marked = 0;
         for row in self.rows("SELECT name, secret FROM secrets ORDER BY name", vec![])? {
             let mut secret: Secret = stored(&row)?;
@@ -1234,10 +1412,12 @@ impl VaultCell {
         Ok(())
     }
 
-    /// Every ask kept, deleted.
+    /// Every ask and connection lend kept, deleted.
     fn forget_asks(&self) -> CellResult<()> {
-        for (key, _) in js::kv_list(&self.raw, ASK_KEY)? {
-            js::kv_delete(&self.raw, &key)?;
+        for prefix in [ASK_KEY, LEND_KEY] {
+            for (key, _) in js::kv_list(&self.raw, prefix)? {
+                js::kv_delete(&self.raw, &key)?;
+            }
         }
         Ok(())
     }
@@ -1439,7 +1619,7 @@ impl VaultCell {
         // table (Codex, #1345)
         let held = || -> CellResult<bool> {
             let own = self.rows("SELECT provider FROM own_keys WHERE sealed IS NOT NULL LIMIT 1", vec![]).is_ok_and(|r| !r.is_empty());
-            Ok(own || !self.rows("SELECT name FROM secrets LIMIT 1", vec![])?.is_empty() || !js::kv_list(&self.raw, ASK_KEY)?.is_empty())
+            Ok(own || !self.rows("SELECT name FROM secrets LIMIT 1", vec![])?.is_empty() || !js::kv_list(&self.raw, ASK_KEY)?.is_empty() || !js::kv_list(&self.raw, LEND_KEY)?.is_empty())
         };
         match route {
             "view" => Ok(format!("{{\"wiped\":{},\"held\":{}}}", self.wiped.get(), held()?)),

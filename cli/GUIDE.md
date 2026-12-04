@@ -227,6 +227,10 @@ lists their templates:
 - `calories`: a food log you tell what you ate; a text step logs it.
 - `doc`: a page of writing its readers leave notes on, paragraph by
   paragraph, in the margin (Notes on a page, below).
+- `calendar`: every calendar of the Google and Microsoft accounts its
+  owner lends it (`fragment connection lend google <app>`), by day, week
+  or month; add events and invite people, and find free time
+  (`fragment call <app> free`).
 - `board`: an agent's designs side by side on one live canvas: pages at
   desktop, tablet and phone widths, and screenshots; a frame you change
   redraws on every open board. Its README.md, "Making frames (for
@@ -238,7 +242,7 @@ lists their templates:
 
 `fragment create <name> --template T` makes one on the platform with no
 folder, from the platform's own templates: one of `blank`, `todo`,
-`inbox`, `calories`, `doc` is copied in as its first commit (`board`,
+`inbox`, `calories`, `doc`, `calendar` is copied in as its first commit (`board`,
 `notes`, `slides` are `new`'s and `init`'s alone); a blessed one, `agent`, `chat`, `brain`,
 `skills`, `sessions`, `telegram`, `simplex`, `slack`, runs the platform's current release and is named in its
 `fragment.json`. Either way `--title` gives it its own title, over the
@@ -1297,6 +1301,15 @@ kept unless the whole answer came), and an answer over 64 KiB with no
 `--out` is saved to a file and the file named. Never ask a person for a
 token, and never run a service's own sign-in.
 
+A person can lend a connection of theirs to an app of theirs (`fragment
+connection lend google my-calendar--k3x9`; an agent can't), so its server
+code calls that service's API as them, toward the service's own hosts.
+Anyone who can edit the app can make it act as all of their accounts
+there, as far as each was allowed; it is lent nothing while a link opens
+it or it is public. `fragment connection list` shows each lend, and
+`fragment connection unlend` takes one back. An app deleted and made
+again under its name is lent nothing until it is lent again.
+
 ## Command reference
 
 ```
@@ -1318,6 +1331,8 @@ fragment new --list                      fragment pause|unpause <name> <op>
 fragment create <name> [--visibility V] [--template T [--title T]] [--show-tokens]
 fragment inbox <name> --payload JSON [--source S]   # the token from $FRAGMENT_INBOX_TOKEN, else stdin
 fragment connection call <connection> <METHOD> <url> [--param N=V]… [--body JSON|@file|-] [--content-type T] [--query GRAPHQL [--variables JSON]] [--header "N: V"]… [--out FILE] [--timeout S] [--env VAR]   # a connected service's API, as an agent
+fragment connection list                 # your connections, and the apps each is lent to
+fragment connection lend|unlend <connection> <app>   # a person's own (an agent 403): lend it to an app of yours, or take it back
 fragment list                            fragment rotate <name> [--inbox] [--view]
 fragment status <name>                   fragment visibility <name> [V]
 fragment open <name>                     fragment members list|rm|leave ...

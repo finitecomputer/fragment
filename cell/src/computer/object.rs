@@ -4645,23 +4645,17 @@ impl ComputerCell {
             crate::error::vendor_said("WorkOS", "token", status, answer["message"].as_str().unwrap_or_default());
             return Err(CellError::new(ErrorCode::UpstreamFailed, format!("WorkOS refused {provider}'s token ({status})")));
         }
-        if answer["active"] != true {
-            // the guest's next read lists the connection no more
-            let (state, why) = match answer["error"].as_str() {
-                Some("needs_reauthorization") => (ProviderState::NeedsReauthorization, format!("connect {provider} again: its account needs authorizing again")),
-                _ => (ProviderState::NotConnected, format!("connect {provider} first: no account is connected")),
-            };
-            match &account {
-                Some(id) => self.note_account(provider, id, state),
-                None => self.note_state(provider, state),
+        let token = match fragment_core::connection_accounts::vended(&answer, at.is_some()) {
+            Ok(token) => token.ok_or_else(|| CellError::new(ErrorCode::UpstreamFailed, "WorkOS answered no token"))?,
+            Err(state) => {
+                // the guest's next read lists the connection no more
+                match &account {
+                    Some(id) => self.note_account(provider, id, state),
+                    None => self.note_state(provider, state),
+                }
+                return Err(crate::connections::inactive(provider, state));
             }
-            return Err(CellError::new(ErrorCode::NotConnected, why));
-        }
-        let token = match at {
-            None => answer["access_token"]["access_token"].as_str(),
-            Some(_) => answer["credential"]["value"].as_str(),
         };
-        let token = token.filter(|t| !t.is_empty()).ok_or_else(|| CellError::new(ErrorCode::UpstreamFailed, "WorkOS answered no token"))?;
         match &account {
             Some(id) => self.note_account(provider, id, ProviderState::Connected),
             None => self.note_state(provider, ProviderState::Connected),

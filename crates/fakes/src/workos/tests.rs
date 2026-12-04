@@ -331,3 +331,30 @@ fn a_user_not_kept_is_handed_out_to_no_one() {
     assert!(other != new && other != dev, "a restart hands neither subject to another email");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Goal: a provider API's fake knows whose each Pipes token is
+/// (`token_holders`): its account's id, and the email of the stand-in
+/// provider's account its grant is (else its person's); a token Pipes never
+/// minted, or one whose account needs authorizing again or was deleted, is
+/// no one's.
+#[test]
+fn a_pipes_tokens_holder_is_its_account() {
+    let p = Pipes::start();
+    let holders = p.fake.token_holders();
+    let user = p.fake.user("a@e2e.test").id;
+    let mint = || p.call("POST", "/data-integrations/google/token", Some(json!({ "user_id": user }))).1["access_token"]["access_token"].as_str().unwrap_or_default().to_string();
+    p.fake.connect("a@e2e.test", "google", true);
+    let lever = mint();
+    let id = p.fake.token_account(&lever).expect("minted");
+    assert_eq!(holders(&lever), Some((id.clone(), "a@e2e.test".to_string())), "no grant imported: its person's email");
+    assert_eq!(p.call("PUT", &format!("/user_management/users/{user}/connected_accounts/google"), Some(p.grant("you"))).0, 200);
+    let imported = mint();
+    assert_eq!(holders(&imported), Some((id, "you@oauth.test".to_string())), "its grant's account");
+    assert_eq!(holders("pipes_google_never"), None);
+    p.fake.connect("a@e2e.test", "google", false);
+    assert_eq!(holders(&imported), None, "needs authorizing again");
+    p.fake.connect("a@e2e.test", "google", true);
+    assert!(holders(&imported).is_some());
+    assert_eq!(p.call("DELETE", &format!("/user_management/users/{user}/connected_accounts/google"), None).0, 204);
+    assert_eq!(holders(&imported), None, "deleted");
+}

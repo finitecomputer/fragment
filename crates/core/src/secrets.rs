@@ -80,6 +80,49 @@ pub fn may_fill(hosts: &[String], url: &Url, allow_local: bool) -> Result<(), Un
     }
 }
 
+/// A fetch's use of a connection its owner lent the app (FIN-1066;
+/// docs/secrets.md, "An app uses a connection its person lends it"):
+/// `{{connection:<provider>}}`, its default account, or
+/// `{{connection:<provider>:<account id>}}`, one of its several by its id
+/// (`job.connections()` lists them). Never a secret's name (those are
+/// upper case), so no app that works today names one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionUse {
+    pub provider: String,
+    pub account: Option<String>,
+}
+
+pub const CONNECTION_PREFIX: &str = "connection:";
+
+/// What a placeholder's name is: none of a connection's (a secret's, or
+/// no one's: as before), a connection's use, or a connection's misspelt.
+pub fn connection_use(name: &str) -> Option<Result<ConnectionUse, &'static str>> {
+    let rest = name.strip_prefix(CONNECTION_PREFIX)?;
+    let (provider, account) = match rest.split_once(':') {
+        Some((p, a)) => (p, Some(a)),
+        None => (rest, None),
+    };
+    if !crate::catalog::valid_name(provider) {
+        return Some(Err("{{connection:<provider>}} names a connection by its name (google)"));
+    }
+    if account.is_some_and(|a| !crate::connection_accounts::valid_account_id(a)) {
+        return Some(Err("{{connection:<provider>:<account>}} names one of its accounts by its id, as job.connections() lists them"));
+    }
+    Some(Ok(ConnectionUse { provider: provider.to_string(), account: account.map(str::to_string) }))
+}
+
+/// Whether a header carrying a connection's token is the one its row
+/// places it in, written as the row writes it (Google's `authorization:
+/// Bearer {{connection:google}}`): a token goes where its provider reads
+/// one, and into no other header it could be echoed or logged from.
+pub fn connection_placed(placements: &[crate::catalog::Placement], header: &str, value: &str, name: &str) -> bool {
+    let placeholder = format!("{{{{{name}}}}}");
+    placements.iter().any(|p| match p {
+        crate::catalog::Placement::Header { name: h, format } => h.eq_ignore_ascii_case(header) && format.replacen("{}", &placeholder, 1) == value,
+        _ => false,
+    })
+}
+
 /// Headers that would send a request somewhere its URL does not say (a
 /// proxy's or a virtual host's): a request carrying a secret sets none,
 /// so its URL's host, the one `may_fill` checked, is where it goes.
@@ -499,6 +542,36 @@ pub fn read_whole(content_type: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Goal: an app names a lent connection's token as
+    /// `{{connection:<provider>[:<account>]}}` alone, and nothing a secret
+    /// is named by reads as one. Method: valid forms, misspelt ones, and
+    /// secret names.
+    #[test]
+    fn a_connection_is_named_apart_from_secrets() {
+        assert_eq!(connection_use("connection:google"), Some(Ok(ConnectionUse { provider: "google".into(), account: None })));
+        assert_eq!(connection_use("connection:google:data_installation_01"), Some(Ok(ConnectionUse { provider: "google".into(), account: Some("data_installation_01".into()) })));
+        for bad in ["connection:", "connection:Google", "connection:google:", "connection:google:not an id", "connection:google:a:b", "connection:-x"] {
+            assert!(matches!(connection_use(bad), Some(Err(_))), "{bad}");
+        }
+        for secret in ["GOOGLE", "API_KEY", "connection", "id", "CONNECTION:google"] {
+            assert_eq!(connection_use(secret), None, "{secret}");
+        }
+    }
+
+    /// Goal: a connection's token goes only in the header its row places
+    /// it in, as its row writes it. Method: the row's own, then another
+    /// header, another format, a second placeholder, a query placement.
+    #[test]
+    fn a_connection_goes_where_its_row_places_it() {
+        use crate::catalog::Placement;
+        let bearer = [Placement::Header { name: "authorization".into(), format: "Bearer {}".into() }];
+        assert!(connection_placed(&bearer, "Authorization", "Bearer {{connection:google}}", "connection:google"));
+        assert!(!connection_placed(&bearer, "x-debug", "Bearer {{connection:google}}", "connection:google"));
+        assert!(!connection_placed(&bearer, "authorization", "{{connection:google}}", "connection:google"));
+        assert!(!connection_placed(&bearer, "authorization", "Bearer {{connection:google}} {{connection:google}}", "connection:google"));
+        assert!(!connection_placed(&[Placement::Query { name: "key".into() }], "authorization", "Bearer {{connection:google}}", "connection:google"));
+    }
 
     fn hosts(of: &[&str]) -> Vec<String> {
         of.iter().map(|h| h.to_string()).collect()

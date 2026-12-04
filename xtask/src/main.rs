@@ -218,12 +218,22 @@ const DEV_DOOR_KEY: &str = "sk_door_fragment_dev";
 const DEV_OIDC_PORT: u16 = 8806;
 const DEV_OIDC_CLIENT: &str = "fragment-dev-door";
 const DEV_OIDC_SECRET: &str = "fragment-dev-door-secret";
+/// Google Calendar's stand-in (`fragment_fakes::calendar`), which answers
+/// each token the WorkOS fake's Pipes minted as its account: what dev's
+/// `google` connection (`DEV_GOOGLE`) reaches, never Google.
+const DEV_CALENDAR_PORT: u16 = 8808;
 const DEV_ORG: &str = "fragment-dev";
 /// Dev's one connection: the WorkOS fake's stand-in OAuth provider (the
 /// e2e `connections` lane's `e2e-oauth`), so settings' Connections can be
 /// connected, seen connected and turned off locally. Its consent answers at
 /// once and nothing real is connected; its client secret is the fake's.
 const DEV_CONNECTION: &str = "sample";
+/// Dev's Google: the same stand-in OAuth provider, asking for calendar
+/// scopes, whose tokens the Google Calendar stand-in on
+/// `DEV_CALENDAR_PORT` takes (the calendar template's), up to
+/// `DEV_GOOGLE_ACCOUNTS` accounts a person.
+const DEV_GOOGLE: &str = "google";
+const DEV_GOOGLE_ACCOUNTS: u8 = 3;
 /// Dev's stand-in operator keys (each its name, list price in micro-dollars
 /// a call, and a made-up key no host takes) and own key, beside
 /// `DEV_CONNECTION`, so settings' Connections shows each kind locally.
@@ -384,6 +394,8 @@ fn dev(args: &[String]) -> Result<()> {
     let mailer = fragment_fakes::mail::Mailer::start(DEV_MAIL_PORT, true)?;
     let stripe = fragment_fakes::stripe::Stripe::start(DEV_STRIPE_PORT, DEV_STRIPE_KEY)?;
     stripe.set_endpoint(&format!("http://127.0.0.1:{DEV_PORT}/api/stripe/webhook"), DEV_STRIPE_WEBHOOK);
+    // Google Calendar's stand-in, beside the WorkOS fake whose Pipes tokens it takes
+    let calendar = workos_fake.as_ref().map(dev_calendar).transpose()?;
     let workos_label = match (&workos.api_url, &door) {
         (Some(u), Some(d)) => format!("the identity door at {u}, signing people in at {} (the OpenID Connect fake: sign in as any email)", d.provider.url),
         (Some(u), None) => format!("{u} (the fake)"),
@@ -461,7 +473,7 @@ fn dev(args: &[String]) -> Result<()> {
         // WorkOS environment has no such provider, so then none
         providers: Some(dev_providers(workos_fake.as_ref().map(|f| f.connection_oauth()))),
         operator_key_values: DEV_OPERATOR_KEYS.iter().map(|(name, _, key)| (name.to_string(), key.to_string())).collect(),
-        connection_secret_values: workos_fake.as_ref().map(|_| vec![(DEV_CONNECTION.into(), "mock-connection-secret".into())]).unwrap_or_default(),
+        connection_secret_values: workos_fake.as_ref().map(|_| vec![(DEV_CONNECTION.into(), "mock-connection-secret".into()), (DEV_GOOGLE.into(), "mock-connection-secret".into())]).unwrap_or_default(),
         swap_upstream: None,
         // celld's: a self-hosted deployment links no Telegram (no inbound webhooks)
         connectors: celld.as_ref().map(|_| devstack::celld::connectors()),
@@ -521,7 +533,10 @@ fn dev(args: &[String]) -> Result<()> {
 
     println!("  sign-in:      http://127.0.0.1:{DEV_PORT}/ via {workos_label}");
     if workos_fake.is_some() {
-        println!("  connections:  {DEV_CONNECTION} (the WorkOS fake's stand-in: connects at once, nothing real)");
+        println!("  connections:  {DEV_CONNECTION}, {DEV_GOOGLE} (the WorkOS fake's stand-in: connects at once, nothing real)");
+    }
+    if let Some(c) = &calendar {
+        println!("  calendar:     {} (Google Calendar's stand-in)", c.base());
     }
     println!("  keys:         {}, and your own {DEV_OWN_KEY} (stand-ins: their hosts are .test names)", DEV_OPERATOR_KEYS.map(|(name, _, _)| name).join(", "));
     println!("  try one:      cargo xtask try todo | inbox   (in another terminal)");
@@ -697,9 +712,18 @@ fn dev_door(port: u16) -> Result<DevDoor> {
     Ok(DevDoor { door, provider })
 }
 
-/// Dev's provider catalog: its connection (`DEV_CONNECTION`) where its
-/// authorization is, at `oauth` (the WorkOS fake's `connection_oauth`), its
-/// operator keys (`DEV_OPERATOR_KEYS`) and its own key (`DEV_OWN_KEY`).
+/// Google Calendar's stand-in on `DEV_CALENDAR_PORT`, each token's account
+/// the WorkOS fake's Pipes minted it for.
+fn dev_calendar(workos: &fragment_fakes::workos::WorkOs) -> Result<fragment_fakes::calendar::Calendar> {
+    let holders = workos.token_holders();
+    let lookup = move |token: &str| holders(token).map(|(key, email)| fragment_fakes::calendar::Account { key, email });
+    fragment_fakes::calendar::Calendar::start(DEV_CALENDAR_PORT, std::sync::Arc::new(lookup)).context("start the Google Calendar fake")
+}
+
+/// Dev's provider catalog: its connections (`DEV_CONNECTION`, and
+/// `DEV_GOOGLE` asking for calendar scopes) where their authorization is,
+/// at `oauth` (the WorkOS fake's `connection_oauth`), its operator keys
+/// (`DEV_OPERATOR_KEYS`) and its own key (`DEV_OWN_KEY`).
 fn dev_providers(oauth: Option<serde_json::Value>) -> String {
     let bearer = serde_json::json!([{ "header": "authorization", "format": "Bearer {}" }]);
     let env = |name: &str| format!("{}_API_KEY", name.to_uppercase().replace('-', "_"));
@@ -707,15 +731,23 @@ fn dev_providers(oauth: Option<serde_json::Value>) -> String {
     // the stand-in's scopes for people, as a real row names its own; its
     // sign-in's (openid) is unnamed, so it is no chip
     let scope_names = serde_json::json!({ "mail.read": "Mail (read)", "files.read": "Files (read)", "mail.send": "Mail (send)" });
-    let mut rows: Vec<serde_json::Value> = oauth
-        .map(|oauth| {
-            serde_json::json!({
-                "name": DEV_CONNECTION, "kind": "connection", "hosts": ["sample.test"], "placements": bearer, "env": ["SAMPLE_TOKEN"],
-                "connection_oauth": oauth, "note": "A stand-in: nothing real is connected.", "scope_names": scope_names,
-            })
-        })
-        .into_iter()
-        .collect();
+    let mut rows: Vec<serde_json::Value> = vec![];
+    if let Some(oauth) = oauth {
+        // Google's: the same consent, asking for calendar scopes (its
+        // sign-in's, openid, names each account apart), its token for the
+        // calendar stand-in on loopback
+        let mut google = oauth.clone();
+        google["access"] = serde_json::json!({ "read": { "scopes": ["calendar.readonly", "openid"] }, "write": { "scopes": ["calendar", "openid"] } });
+        rows.push(serde_json::json!({
+            "name": DEV_CONNECTION, "kind": "connection", "hosts": ["sample.test"], "placements": bearer, "env": ["SAMPLE_TOKEN"],
+            "connection_oauth": oauth, "note": "A stand-in: nothing real is connected.", "scope_names": scope_names,
+        }));
+        rows.push(serde_json::json!({
+            "name": DEV_GOOGLE, "kind": "connection", "hosts": ["127.0.0.1"], "placements": bearer, "env": ["GOOGLE_OAUTH_ACCESS_TOKEN"],
+            "connection_oauth": google, "accounts_max": DEV_GOOGLE_ACCOUNTS, "note": "A stand-in Google Calendar on this machine: nothing real is connected.",
+            "scope_names": { "calendar": "Calendar", "calendar.readonly": "Calendar (read)" },
+        }));
+    }
     for ((name, micros, _), note) in DEV_OPERATOR_KEYS.iter().zip(notes) {
         rows.push(serde_json::json!({ "name": name, "kind": "operator", "hosts": [format!("{name}.test")], "placements": bearer, "env": [env(name)], "price": { "micros": micros, "per": 1 }, "note": note }));
     }
@@ -1111,6 +1143,8 @@ mod tests {
         let rows: Vec<fragment_core::catalog::Provider> = serde_json::from_str(&super::dev_providers(Some(oauth))).expect("rows");
         let catalog = fragment_core::catalog::Catalog::of(rows).expect("dev's catalog");
         assert!(catalog.get(super::DEV_CONNECTION).is_some_and(|p| p.connection_oauth.is_some()));
+        let google = catalog.get(super::DEV_GOOGLE).expect("dev's google");
+        assert_eq!((google.connection_oauth.is_some(), google.accounts_max()), (true, super::DEV_GOOGLE_ACCOUNTS));
         // its scopes are named as a real row's are, but for its sign-in's
         // (openid), so settings shows its chips locally (FIN-509)
         let named: Vec<&str> = catalog.get(super::DEV_CONNECTION).map(|p| p.scope_names.keys().map(String::as_str).collect()).unwrap_or_default();

@@ -124,6 +124,12 @@ export const MESSAGES = Object.freeze({
     fields: "{url, title?}",
     says: "A URL of the frame's own origin opens a file's window; a page of another fragment of the deployment (the frame's origin with another name in its place) opens as that fragment's window. Anything else opens nothing.",
   },
+  askAgent: {
+    kind: "ask-agent",
+    from: "an app's page its person owns → the shell",
+    fields: "{text}",
+    says: "Puts the words in the composer of its person's chat with their agent and focuses it, sending nothing: they send it, or don't (a calendar's \"Ask about your week\").",
+  },
   openLauncher: {
     kind: "open-launcher",
     from: "the focused frame of a listed fragment → the shell",

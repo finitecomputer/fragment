@@ -75,6 +75,20 @@ use crate::{js, keys};
 /// opens it, or it was a connector that runs other code now.
 const LENT_WHILE_LINKED: &str = "its owner's Vault lends nothing to an app shared by link or public: make it members only first";
 const LENT_UNMADE: &str = "this app was a connector that runs other code now, so it is lent nothing from its owner's Vault: an editor can set the app's own";
+const CONNECTION_OTHERS_WROTE: &str = "someone other than its owner wrote this app's code, so it is lent no connection of theirs";
+
+/// Where a connection's row places its token, as a refusal says it:
+/// `authorization: Bearer {{connection:…}}`.
+fn placing(placements: &[fragment_core::catalog::Placement]) -> String {
+    let said: Vec<String> = placements
+        .iter()
+        .filter_map(|p| match p {
+            fragment_core::catalog::Placement::Header { name, format } => Some(format!("{name}: {}", format.replacen("{}", "{{connection:…}}", 1))),
+            _ => None,
+        })
+        .collect();
+    if said.is_empty() { "a header it names (it names none)".into() } else { said.join(", or ") }
+}
 use fragment_core::gather::Gathered;
 
 /// How far a fetch carries the chain it is part of (another fragment's inbox reads it).
@@ -980,6 +994,7 @@ impl FragmentCell {
                 }
             }
             Step::Presence {} => Ok(json!({ "here": self.present() })),
+            Step::Connections {} => self.step_connections().await,
         }
     }
 
@@ -1085,6 +1100,89 @@ impl FragmentCell {
         Ok((self.visibility()? != fragment_proto::Visibility::Members).then_some(LENT_WHILE_LINKED))
     }
 
+    /// The catalog's connection `provider`, as a fetch names it.
+    fn connection_row(&self, provider: &str) -> Result<&fragment_core::catalog::Provider, StepFail> {
+        self.cfg.providers.get(provider).filter(|p| p.kind == fragment_core::catalog::Kind::Connection).ok_or_else(|| permanent(format!("{{{{connection:{provider}}}}}: no connection {provider} here")))
+    }
+
+    /// Why a connection its owner lends may not go now, if it may not: as
+    /// a lent key may not (`lends_not`), and once anyone but its owner wrote
+    /// its code (`MetaKey::OthersWrote`, as `job.read`): a connection reads
+    /// its owner's things, so no one else's code turns it.
+    fn connection_not(&self) -> CellResult<Option<&'static str>> {
+        if let Some(why) = self.lends_not()? {
+            return Ok(Some(why));
+        }
+        Ok(self.meta(MetaKey::OthersWrote)?.is_some().then_some(CONNECTION_OTHERS_WROTE))
+    }
+
+    /// The token of a connection its owner lends it (FIN-1066; docs/
+    /// secrets.md, "An app uses a connection its person lends it"), for a
+    /// fetch to `url`, in order: toward one of its row's hosts (over https,
+    /// or a fake's local address where the fleet allows it); its owner a
+    /// person; nothing in the way (`connection_not`); then their Vault,
+    /// which holds the lend and asks Pipes. Its life's alone (FIN-678).
+    async fn connection_token(&self, name: &str, asked: &fragment_core::secrets::ConnectionUse, url: &url::Url) -> Result<String, StepFail> {
+        let retry = |e: CellError| StepFail::Retry(e.public_message());
+        let row = self.connection_row(&asked.provider)?;
+        fragment_core::secrets::may_fill(&row.hosts, url, self.cfg.egress_local).map_err(|why| {
+            permanent(match why {
+                fragment_core::secrets::Unfilled::Cleartext => format!("{{{{{name}}}}} goes over https only"),
+                _ => format!("{{{{{name}}}}} goes to {}'s own hosts alone ({})", asked.provider, row.hosts.join(", ")),
+            })
+        })?;
+        let needs = || permanent(format!("This app needs {}. Its owner can lend it in Settings → Connections.", asked.provider));
+        let Some(owner) = self.meta(MetaKey::Owner).map_err(retry)?.filter(|o| npub::is_identity(o)) else {
+            return Err(needs());
+        };
+        if let Some(why) = self.connection_not().map_err(retry)? {
+            return Err(permanent(format!("{}: {why}", asked.provider)));
+        }
+        let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+        let (app, life) = (self.name().map_err(retry)?, self.life_key().map_err(retry)?);
+        match crate::vault::connection(&self.env, &owner, &app, &life, &asked.provider, asked.account.as_deref(), host).await {
+            Ok(token) => Ok(token),
+            Err(e) if e.code == ErrorCode::NotConnected => Err(permanent(e.message)),
+            Err(e) if matches!(e.code, ErrorCode::Forbidden | ErrorCode::InvalidRequest) => Err(permanent(e.message)),
+            Err(e) => Err(retry(e)),
+        }
+    }
+
+    /// `job.connections()`: what its owner lends it, each connection with
+    /// its accounts as a fetch names them (an id, none for a connection's
+    /// only one), their labels and states: none while a lent connection may
+    /// not go (`connection_not`).
+    async fn step_connections(&self) -> Result<Value, StepFail> {
+        let retry = |e: CellError| StepFail::Retry(e.public_message());
+        let Some(owner) = self.meta(MetaKey::Owner).map_err(retry)?.filter(|o| npub::is_identity(o)) else {
+            return Ok(json!({ "connections": [] }));
+        };
+        if self.connection_not().map_err(retry)?.is_some() {
+            return Ok(json!({ "connections": [] }));
+        }
+        let (app, life) = (self.name().map_err(retry)?, self.life_key().map_err(retry)?);
+        let lent = crate::vault::connections_lent(&self.env, &owner, &app, &life).await.map_err(retry)?;
+        if lent.is_empty() {
+            return Ok(json!({ "connections": [] }));
+        }
+        let user = crate::connections::workos_user(&self.env, &self.cfg, &owner).await.map_err(retry)?;
+        let mut out = vec![];
+        for provider in lent {
+            let Some(row) = self.cfg.providers.get(&provider).filter(|p| p.kind == fragment_core::catalog::Kind::Connection) else { continue };
+            let accounts = match &user {
+                Some(u) => crate::connections::accounts_at(&self.env, self.cfg, u, row).await.map_err(retry)?,
+                None => vec![],
+            };
+            let accounts: Vec<Value> = accounts
+                .iter()
+                .filter(|a| !a.fenced && a.state != fragment_proto::computer::ProviderState::NotConnected)
+                .map(|a| json!({ "id": if row.several() { a.id.clone() } else { None }, "label": a.label, "state": a.state }))
+                .collect();
+            out.push(json!({ "provider": provider, "accounts": accounts }));
+        }
+        Ok(json!({ "connections": out }))
+    }
+
     /// `job.read(fragment, op, input)` (FIN-615, PR 16b): `fragment`'s query
     /// `op`, asked as this app's viewer, and only where that is its owner in
     /// person (whose own call started the run: an agent's is capped where
@@ -1164,6 +1262,23 @@ impl FragmentCell {
                 return Err(permanent(format!("a fetch that carries a secret goes to its URL's host alone: it sets no {h} header")));
             }
         }
+        // a connection's token (FIN-1066) goes in the header its row places
+        // it in, as the row writes it, and never in a URL: checked before
+        // anything is asked of anyone
+        let decoded = url.as_str().replace("%7B", "{").replace("%7b", "{");
+        if fragment_core::secrets::placeholders(&decoded).iter().any(|n| n.starts_with(fragment_core::secrets::CONNECTION_PREFIX)) {
+            return Err(permanent("a connection's token goes in a header, never in a URL"));
+        }
+        for (k, v) in &f.headers {
+            for name in placeholders(v) {
+                let Some(asked) = fragment_core::secrets::connection_use(name) else { continue };
+                let asked = asked.map_err(permanent)?;
+                let row = self.connection_row(&asked.provider)?;
+                if !fragment_core::secrets::connection_placed(&row.placements, k, v, name) {
+                    return Err(permanent(format!("{{{{{name}}}}} goes in the header {} reads it from, as it writes it: {}", asked.provider, placing(&row.placements))));
+                }
+            }
+        }
         let headers = Headers::new();
         // each secret it names, its headers' then its URL's (checked against
         // its host as it stands), opened once: the value it carries is the
@@ -1171,6 +1286,7 @@ impl FragmentCell {
         // (`redact`, below), whatever is set meanwhile
         let mut filled: BTreeMap<String, String> = BTreeMap::new();
         let mut lent = false;
+        let connected = f.headers.values().flat_map(|v| placeholders(v)).any(|n| n.starts_with(fragment_core::secrets::CONNECTION_PREFIX));
         let names: Vec<String> = f.headers.values().flat_map(|v| placeholders(v)).map(str::to_string).chain(in_url.iter().cloned()).collect();
         // the life its run was let in as (`current_run`): each fill asks as
         // it, and a name deleted and made again meanwhile is asked nothing
@@ -1181,7 +1297,10 @@ impl FragmentCell {
         for name in names {
             if let std::collections::btree_map::Entry::Vacant(slot) = filled.entry(name) {
                 same_life("while its secrets were filled")?;
-                let (secret, was_lent) = self.fill(slot.key(), &url).await?;
+                let (secret, was_lent) = match fragment_core::secrets::connection_use(slot.key()) {
+                    Some(Ok(asked)) => (self.connection_token(slot.key(), &asked, &url).await?, true),
+                    _ => self.fill(slot.key(), &url).await?,
+                };
                 lent |= was_lent;
                 slot.insert(secret);
             }
@@ -1264,7 +1383,8 @@ impl FragmentCell {
         // a lent key goes only while its link does not open it, decided in
         // the turn it is sent: its owner's Vault was asked meanwhile
         if lent {
-            if let Some(why) = self.lends_not().map_err(|e| StepFail::Retry(e.public_message()))? {
+            let not = if connected { self.connection_not() } else { self.lends_not() };
+            if let Some(why) = not.map_err(|e| StepFail::Retry(e.public_message()))? {
                 return Err(permanent(why));
             }
         }

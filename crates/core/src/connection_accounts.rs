@@ -216,6 +216,37 @@ pub fn chosen<'a>(pick: Option<&str>, accounts: &'a [Held]) -> Result<&'a str, U
     }
 }
 
+/// What WorkOS Pipes answered a vend of a token (its `access_token`) or,
+/// `credential`, of a credential (its `credential`): the token, none where
+/// it named none, or the state its connection is in for want of one (no
+/// longer active: needing authorizing again, or not connected). One
+/// reading for every caller: an agent's swap and an app's fetch.
+pub fn vended(answer: &Value, credential: bool) -> Result<Option<&str>, ProviderState> {
+    if answer["active"] != true {
+        return Err(match answer["error"].as_str() {
+            Some("needs_reauthorization") => ProviderState::NeedsReauthorization,
+            _ => ProviderState::NotConnected,
+        });
+    }
+    let token = match credential {
+        false => answer["access_token"]["access_token"].as_str(),
+        true => answer["credential"]["value"].as_str(),
+    };
+    Ok(token.filter(|t| !t.is_empty()))
+}
+
+/// The account an app's fetch names (`{{connection:<provider>:<id>}}`,
+/// FIN-1066): that one while it is listed and connected, never another in
+/// its place: an app that asked for one account's calendar is sent no
+/// other's token. (An agent's pick falls back to the default: `chosen`.)
+pub fn named<'a>(id: &str, accounts: &'a [Held]) -> Result<&'a str, Unchosen> {
+    match accounts.iter().find(|a| a.id == id) {
+        Some(a) if a.state == ProviderState::Connected => Ok(&a.id),
+        Some(_) => Err(Unchosen::NeedsReauthorization),
+        None => Err(Unchosen::NotConnected),
+    }
+}
+
 /// What a connect is for, as `POST …/authorize` asks it (its body) and
 /// its pending attempt keeps it: an account (a first, or another), or one
 /// of the person's, by its id, connected again (`{account}`: Reconnect to
@@ -461,6 +492,17 @@ impl Deciding {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Goal: an app's named account is that account or none, never the
+    /// default in its place. Method: connected, needing authorizing, gone.
+    #[test]
+    fn a_named_account_never_falls_back() {
+        let held = vec![Held { id: "data_a".into(), state: ProviderState::Connected }, Held { id: "data_b".into(), state: ProviderState::NeedsReauthorization }];
+        assert_eq!(named("data_a", &held), Ok("data_a"));
+        assert_eq!(named("data_b", &held), Err(Unchosen::NeedsReauthorization));
+        assert_eq!(named("data_gone", &held), Err(Unchosen::NotConnected));
+        assert_eq!(chosen(Some("data_gone"), &held), Ok("data_a"), "an agent's pick falls back; an app's name does not");
+    }
 
     fn account(id: &str, identifier: Option<&str>, state: &str, created_at: &str) -> Value {
         json!({ "object": "connected_account", "id": id, "account_identifier": identifier, "account_display_name": format!("{id}@example.com"), "state": state, "scopes": ["mail.read"], "created_at": created_at, "connection_role": "standard" })

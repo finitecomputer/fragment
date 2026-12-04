@@ -9,7 +9,9 @@ import { closeOnOutsidePress } from "./dialog.js";
 export const providerLabel = (p) => p.name || p.provider;
 
 // Provider/account UI keeps failed removals for the current settings visit.
-export function createConnections({ api, el, section, named, seg, computer, getAgents, computerIs, asks, isOpen, reopenSettings }) {
+// `fragments`, `own` and `titleOf` are the shell's list and its words for
+// one, which the apps a connection is lent to are picked from and named by.
+export function createConnections({ api, el, section, named, seg, computer, getAgents, computerIs, asks, isOpen, reopenSettings, fragments = () => [], own = (f) => f.role === "owner", titleOf = (name) => name }) {
   // ---- connections (decisions 22, 37 and 44): every provider the platform
   // offers, one row each: what it is, its state, which of the person's agents
   // may use it (all by default; a list narrows one agent), and this month's
@@ -217,6 +219,120 @@ export function createConnections({ api, el, section, named, seg, computer, getA
       await reopenSettings(refused && asks.current(visit) ? ["That was not changed", refused.message] : null);
     };
     return pick;
+  }
+  // "Dec 3, 2026"
+  const dayOf = (ms) => (Number.isFinite(ms) && ms > 0 ? new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }) : null);
+  // ---- the apps of theirs a connection is lent to (FIN-1066): their
+  // server code calls its provider's API as the person, toward its hosts
+  // (`PUT /api/connections/{provider}/apps/{app}`). Each by its title, with
+  // Remove; one deleted and made again under its name since (`current:
+  // false`) is lent nothing, and says so, with Lend again. While it is
+  // connected (`live`), Lend to an app… picks one of their own apps and says
+  // what a lend lets its editors do before it lends (SHIP IT, 2026-11-26:
+  // say so where it is bound). Shown while one is lent, connected or not, so
+  // each can be taken back. A press reloads settings, the sheet shown again;
+  // one refused is said over settings, as an agent's switch is.
+  function lentApps(p, live) {
+    const name = providerLabel(p);
+    const lent = p.apps ?? [];
+    const block = el("div", "provider-block provider-apps");
+    block.append(el("h4", null, "Apps"));
+    const path = (app) => `/api/connections/${encodeURIComponent(p.provider)}/apps/${encodeURIComponent(app)}`;
+    async function act(button, lend, app) {
+      const visit = asks.now("settings");
+      button.disabled = true;
+      openSheet = { provider: p.provider, visit };
+      let refused = null;
+      try {
+        await (lend ? api("PUT", path(app), {}) : api("DELETE", path(app)));
+      } catch (e) {
+        refused = e;
+      }
+      const failed = refused && asks.current(visit);
+      if (failed) openSheet = null;
+      await reopenSettings(failed ? ["That was not changed", refused.message] : null);
+    }
+    // what a lend lets its editors do, in words: every account of theirs
+    // there, as far as each was allowed (its granted scopes' names)
+    const allows = [...new Set([p, ...(p.accounts ?? [])].flatMap((a) => a.granted ?? []).map((g) => p.scopeNames?.[g]).filter(Boolean))];
+    const consent = (app) =>
+      `Anyone who can edit ${titleOf(app)} can make it act as you at ${name}, with every ${name} account you've connected, as far as you allowed each${allows.length ? ` (${allows.join(", ")})` : ""}, toward ${name}'s own servers. Nothing is lent while a share link opens it or it's public.`;
+    // their own apps it may be lent to: none lent now (one made again since
+    // is lent again here)
+    const lendable = () => fragments().filter((f) => f.kind === "app" && own(f) && !lent.some((a) => a.app === f.name && a.current !== false));
+    const go = el("button", "quiet", "Lend to an app…");
+    go.type = "button";
+    go.dataset.action = "lend";
+    const offer = el("div", "provider-lend");
+    offer.hidden = true;
+    const pick = el("select", "provider-account-pick provider-lend-pick");
+    pick.setAttribute("aria-label", `An app to lend ${name} to`);
+    const words = el("p", "muted provider-detail provider-lend-consent");
+    pick.onchange = () => {
+      words.textContent = consent(pick.value);
+    };
+    const yes = el("button", "quiet", `Lend ${name}`);
+    yes.type = "button";
+    yes.dataset.action = "confirm-lend";
+    yes.onclick = () => act(yes, true, pick.value);
+    const no = el("button", "quiet", "Cancel");
+    no.type = "button";
+    no.onclick = () => {
+      offer.hidden = true;
+      go.hidden = false;
+    };
+    const decide = el("div", "settings-actions");
+    decide.append(yes, no);
+    offer.append(pick, words, decide);
+    // the picker, `app` picked (Lend again's), its consent said
+    function lendTo(app = null) {
+      const apps = lendable().map((f) => f.name);
+      if (app && !apps.includes(app)) apps.unshift(app);
+      pick.replaceChildren(
+        ...apps.map((n) => {
+          const o = el("option", "", titleOf(n));
+          o.value = n;
+          return o;
+        }),
+      );
+      pick.value = app ?? apps[0];
+      words.textContent = consent(pick.value);
+      offer.hidden = false;
+      go.hidden = true;
+    }
+    go.onclick = () => lendTo();
+    for (const a of lent) {
+      const remade = a.current === false;
+      const row = el("div", "provider-app");
+      row.dataset.app = a.app;
+      row.dataset.state = remade ? "made-again" : "lent";
+      const who = el("span", "provider-identity");
+      const since = dayOf(a.lentAt);
+      who.append(el("span", "provider-app-name", titleOf(a.app)), el("span", "provider-account", remade ? "Made again since: lend it again" : since ? `Lent since ${since}` : "Lent"));
+      const actions = el("div", "settings-actions");
+      if (remade && live) {
+        const again = el("button", "quiet", "Lend again");
+        again.type = "button";
+        again.dataset.action = "lend-again";
+        again.onclick = () => lendTo(a.app);
+        actions.append(again);
+      }
+      const off = el("button", "quiet", "Remove");
+      off.type = "button";
+      off.dataset.action = "unlend";
+      off.onclick = () => act(off, false, a.app);
+      actions.append(off);
+      row.append(who, actions);
+      block.append(row);
+    }
+    if (!lent.length) block.append(el("p", "muted provider-detail", "Not lent to any app."));
+    if (live && lendable().length) {
+      const line = el("div", "settings-actions provider-lend-go");
+      line.append(go);
+      block.append(line);
+    }
+    if (live) block.append(offer);
+    return block;
   }
   // ---- the section (Skyler's design, 2026-11-04): a card per provider, in
   // two groups (the person's own accounts and keys; the platform's keys,
@@ -487,6 +603,9 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     more.append(...new Set(details));
     if (more.childElementCount) inner.append(more);
     if (several && p.accounts.length) inner.append(accountsList(p));
+    // the apps it is lent to, and Lend to an app… while it is connected
+    const live = p.kind === "connection" && (several ? theirs.some((a) => a.state === "connected") : p.state === "connected");
+    if (p.kind === "connection" && (live || p.apps?.length)) inner.append(lentApps(p, live));
     // which agents may use it: all by default; one narrowed to a list uses
     // those; of two or more accounts, or a pick saved, which each uses
     if (agents.length) {

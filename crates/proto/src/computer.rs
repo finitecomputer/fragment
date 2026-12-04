@@ -296,6 +296,25 @@ pub struct ProviderView {
     /// which settings shows, never `price`. None for another kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub charged: Option<ProviderPrice>,
+    /// A connection's apps the person lent it to (FIN-1066: their Vault's
+    /// lends, `PUT /api/connections/{provider}/apps/{app}`), whose fetches
+    /// it fills. Add-only: none where it is lent to none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apps: Option<Vec<ConnectionLend>>,
+}
+
+/// A connection lent to an app of the person's (FIN-1066): the app's
+/// fragment, when it was lent, and whether it is still the app it was lent
+/// to (`current`: false once the name was deleted and made again, which
+/// is lent nothing until it is lent again).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionLend {
+    pub provider: String,
+    pub app: String,
+    pub lent_at: i64,
+    pub current: bool,
 }
 
 /// What a person lets their agents do with a connection's account, picked

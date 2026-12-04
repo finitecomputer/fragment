@@ -604,6 +604,28 @@ impl WorkOs {
         self.state.lock().expect("workos state").pipes_tokens.get(token).map(|t| t.2.clone())
     }
 
+    /// Whose each token Pipes minted is, for a fake of a provider's API
+    /// that answers each connected account its own (`calendar`): its
+    /// account's id, and the email it is at the provider (the stand-in
+    /// provider's account its grant is, as its ID token names it; else,
+    /// no grant imported, its person's). None for a token Pipes never
+    /// minted, or one whose account was deleted or needs authorizing
+    /// again, as a provider refuses a revoked token. A lookup that
+    /// outlives this borrow, asked as each request comes.
+    pub fn token_holders(&self) -> impl Fn(&str) -> Option<(String, String)> + Send + Sync + 'static {
+        let state = Arc::clone(&self.state);
+        move |token| {
+            let s = state.lock().expect("workos state");
+            let (user, provider, id) = s.pipes_tokens.get(token)?;
+            let account = s.accounts.get(&(user.clone(), provider.clone()))?.iter().find(|a| a.id == *id && a.authorized)?;
+            let email = match &account.grant {
+                Some(grant) => format!("{grant}@oauth.test"),
+                None => s.users.iter().find(|u| u.id == *user)?.email.clone(),
+            };
+            Some((account.id.clone(), email))
+        }
+    }
+
     /// Another account of `email`'s at `provider`, connected (a standard
     /// one, as an `add` makes it), named `identifier` and labeled `label`:
     /// its id.

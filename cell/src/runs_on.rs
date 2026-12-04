@@ -560,6 +560,15 @@ impl FragmentCell {
         self.life_key().map(Some)
     }
 
+    /// Its kind and owner, for a connection lent to it (`calls::Lendee`),
+    /// none where it was never made.
+    pub(crate) fn lendee(&self) -> CellResult<Option<crate::fragment::calls::Lent>> {
+        if self.created().is_err() {
+            return Ok(None);
+        }
+        Ok(Some(crate::fragment::calls::Lent { kind: self.kind()?, owner: self.meta(MetaKey::Owner)? }))
+    }
+
     /// Its life's key, what a grant to it is bound to (FIN-678): the
     /// identity its agent acts as (made from its npub, `assign`), else its
     /// npub. Its `life` (`created_at`) orders its own writes; this names it
