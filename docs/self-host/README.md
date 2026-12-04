@@ -20,6 +20,11 @@ Read the guides in this order:
    operator tasks.
 4. [troubleshoot.md](troubleshoot.md): what you see when something is
    wrong, why, and what to do.
+5. [webhooks.md](webhooks.md), if you want it: the public inbox, which
+   lets outside services such as Slack deliver events to your apps.
+6. [connections.md](connections.md): letting people connect Google,
+   Salesforce and Slack, with apps you create in your own accounts.
+   Optional, and any time after the install.
 
 ## What you get
 
@@ -35,6 +40,10 @@ Read the guides in this order:
   microVM on your Mac, where it keeps its files and runs its tools.
 - **Your choice of models.** Hosted models with a key you hold, or models
   you run yourself, or a mix.
+- **Connections to Google, Salesforce and Slack**, through apps you
+  create in your own accounts ([connections.md](connections.md)). Fragment
+  keeps and renews each person's tokens on your Mac; no other service is
+  involved.
 
 What leaves your machines is what your agents send out in their work:
 calls to a hosted model, if you choose one, and the web pages and public
@@ -58,15 +67,16 @@ today, and what to do instead or what's coming.
   chat with a colleague by email, the invite waits for them in Fragment,
   so tell them: they see it when they sign in. Tell us if you need
   Fragment to send mail through your own mail server.
-- **Connections to outside accounts,** such as Google or Linear, aren't
-  available yet. They're coming, with your box keeping each sign-in
-  itself. Until then, a person can keep a service's API key in their
-  Vault, and their agents use it without seeing it.
-- **Slack, Telegram, and webhooks from outside services.** Your box
-  can't be reached from the internet, so they can't reach your apps or
-  agents. Coming: an optional public address that takes signed webhooks
-  to your apps and nothing else. Slack works through it, and Telegram
-  follows.
+- **Connections** work for the providers you set up
+  ([connections.md](connections.md)): Google, Salesforce and Slack. Tell
+  us if you need another, such as Linear. For any other service, a person
+  can keep its API key in their Vault, and their agents use it without
+  seeing it.
+- **Slack, Telegram, and webhooks from outside services.** Nothing
+  outside your tailnet can reach your box until you turn on the public
+  inbox ([webhooks.md](webhooks.md)), which takes signed webhooks to your
+  apps and nothing else. Agents in Slack work through it. Telegram is
+  coming, through the same inbox.
 - **AI images, video, drawn icons and decisions.** These use models
   that only Finite's hosted service runs. On your box, apps can't make
   images or video, app icons are uploaded rather than drawn, and the

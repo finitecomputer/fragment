@@ -2397,7 +2397,10 @@ between two changes to the fragment, one at a time per id (429
 - `presence.set(data)` (changes within 150 ms sent as one), `presence.on(fn)`.
 - `blob(file, {name?, type?})` → `{sha256, size, type, name}`, uploaded as
   an editor.
-- `me({email?})` → the hello's `{id, principal, role, platform, limits}`;
+- `me({email?})` → the hello's `{id, principal, role, platform, limits,
+  inbox?}` (`inbox`: where outside senders reach apps' inboxes, on a
+  deployment whose isn't the platform's origin: a self-hosted box's public
+  inbox, `FRAGMENT_INBOX_URL`; a status's `urls.inbox` says the same);
   with `email: true`, and `email` for a signed-in member: `__people`'s
   answer for their own id (decision 48), asked once a principal and
   waited on at most 5 s (else none); an anonymous visitor, a link holder
@@ -2490,8 +2493,11 @@ its `fragment-search` and `fragment-quote` tools `POST /api/search` and
 
 Every provider of the deployment's catalog (`FRAGMENT_PROVIDERS`,
 `fragment_core::catalog`): a person's accounts (`connection`, held and
-refreshed by WorkOS Pipes), the operator's keys (`operator`), and the
-person's own keys (`own`). Their agents use them through the computer's
+refreshed by WorkOS Pipes; on a self-hosted box, `FRAGMENT_CONNECTION_TOKENS
+=vault`, by their own Vault and the platform: docs/secrets.md, "Their
+connections, on a box"), the operator's keys (`operator`), and the
+person's own keys (`own`). The routes below answer the same either way:
+where Pipes is named, a box's Vault answers in its place. Their agents use them through the computer's
 swap (docs/computers.md, Connections and operator keys). A connection's
 authorization is browser-bound (docs/pipes-browser-binding.md).
 

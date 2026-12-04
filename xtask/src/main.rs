@@ -433,6 +433,7 @@ fn dev(args: &[String]) -> Result<()> {
         observability: None,
         // the CLI's host: sign-in and approvals happen where it points
         platform_url: format!("http://127.0.0.1:{DEV_PORT}"),
+        inbox_url: None,
         // dev's one release, the cell's `dev`
         deploy_id: None,
         operators: Some(fragment_core::npub::encode(operator.pubkey_hex())),
@@ -462,9 +463,10 @@ fn dev(args: &[String]) -> Result<()> {
         providers: Some(dev_providers(workos_fake.as_ref().map(|f| f.connection_oauth()))),
         operator_key_values: DEV_OPERATOR_KEYS.iter().map(|(name, _, key)| (name.to_string(), key.to_string())).collect(),
         connection_secret_values: workos_fake.as_ref().map(|_| vec![(DEV_CONNECTION.into(), "mock-connection-secret".into())]).unwrap_or_default(),
+        connection_tokens: None,
         swap_upstream: None,
         // celld's: a self-hosted deployment links no Telegram (no inbound webhooks)
-        connectors: celld.as_ref().map(|_| devstack::celld::connectors()),
+        connectors: celld.as_ref().map(|_| devstack::celld::connectors(false)),
         // wrangler's local store under cell/.wrangler/state; on celld, its
         // node's backend: a file of their values, or OpenBao (seam 12)
         secrets: match (&celld, &openbao) {
