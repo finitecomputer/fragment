@@ -1369,6 +1369,52 @@ async fn a_moves_routine_waits_for_its_simplex_to_be_set_aside() {
     assert_eq!(std::fs::read(at.join("staged/sx_agent.db")).expect("kept"), agent_db);
 }
 
+/// Goal (FIN-702): a move's routine runs in the chat it names, whatever
+/// its agent's home, so `/move` opens the chat its import is in: the cell
+/// names the chat its person's Yes named. Juniper's home is its SimpleX
+/// chat, and it has its own chat too. One naming no chat (a move whose Yes
+/// named none) runs at home, as any routine does.
+#[tokio::test]
+async fn a_moves_routine_runs_in_the_chat_it_names_whatever_its_home() {
+    use fragment_bridge::simplex::{link, run};
+    let fake = Fake::start("127.0.0.1:0", &["juniper"]).await;
+    let own = fake.chat_named("juniper-chat--h6j7", &["juniper"]);
+    let sx = fake.chat_named("juniper-simplex--w9x2", &["juniper"]);
+    let dir = support::dir("move-routine-named-chat");
+    let saved = run::Saved {
+        identity: "npub1juniper".into(),
+        generation: 1,
+        link: link::Link { phase: link::Phase::Linked { contact: 3, name: "paul".into() }, ..Default::default() },
+        used: Default::default(),
+        abandoned: Default::default(),
+        receiving: Default::default(),
+        sending: Default::default(),
+        chat: Some(sx.clone()),
+        moved: None,
+        carried: vec![],
+    };
+    run::store(&dir.join("simplex").join("juniper--k3x9"), &saved).expect("its link's file");
+    fake.with(|w| w.fragments.get_mut("juniper--k3x9").expect("its fragment").files.insert("agent.json".into(), bytes::Bytes::from(r#"{"tier":"cheap","home":"simplex"}"#)));
+    let mut cfg = support::config(&fake.url(), &dir, support::settings());
+    cfg.simplex = Some(run::Config { bin: dir.join("no-core"), dir: dir.join("simplex"), smp: None, xftp: None });
+    let bridge = support::start(cfg, support::script());
+    following(&fake, 3).await;
+    let said = |w: &World, chat: &str| replies(w, chat).iter().filter_map(|r| r["text"].as_str().map(str::to_string)).collect::<Vec<_>>();
+    let words = |stage: &str| format!("Bring yourself over from finite.computer: use the import-agent-home skill, layout finite-computer, stage {stage}.");
+    let (into_own, into_sx, at_home) = (words("old1.p1.1"), words("old2.p1.1"), words("old3.p1.1"));
+    fake.with(|w| w.append("juniper--k3x9", "tasks", "npub1juniper", json!({ "kind": "routine", "text": into_own, "chat": own })));
+    fake.until(WAIT, "the move naming its own chat run there", |w| said(w, &own).len() == 1).await;
+    fake.with(|w| w.append("juniper--k3x9", "tasks", "npub1juniper", json!({ "kind": "routine", "text": into_sx, "chat": sx })));
+    fake.until(WAIT, "the move naming its SimpleX chat run there", |w| said(w, &sx).len() == 1).await;
+    fake.with(|w| w.append("juniper--k3x9", "tasks", "npub1juniper", json!({ "kind": "routine", "text": at_home })));
+    fake.until(WAIT, "the move naming none run at home", |w| said(w, &sx).len() == 2).await;
+    bridge.stop().await;
+    fake.with(|w| {
+        assert_eq!(said(w, &own), [format!("echo: [your routine] {into_own}")], "only the move that named its own chat");
+        assert_eq!(said(w, &sx), [format!("echo: [your routine] {into_sx}"), format!("echo: [your routine] {at_home}")], "the one naming it, then the one naming none, at home");
+    });
+}
+
 /// Goal (Alex's review of #620): a routine whose home is its SimpleX chat,
 /// named by its link and not made yet (its making refused for now, or a
 /// restart between its naming and its making), waits for it: it is neither

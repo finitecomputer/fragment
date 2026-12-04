@@ -104,7 +104,9 @@ bound NoticeAction.field default false
 bound NoticeAction.open default null
 bound NoticeAction.post default null
 bound Offer.agent default null
+bound Offer.chat default null
 bound Offer.image default null
+bound OfferYes.chat default null
 bound OldBrain.bytes range u64
 bound OpDecl.description default null
 bound OpDecl.ephemeral default false
@@ -427,12 +429,14 @@ field NoticeAction.post optional string|null
 field NoticeField.placeholder required string
 field NoticeList.notices required array<Notice>
 field Offer.agent optional string|null
+field Offer.chat optional string|null
 field Offer.image optional string|null
 field Offer.name required string
 field Offer.old required string
 field Offer.said required string
 field Offer.state required MoveState
 field OfferYes.agent required string
+field OfferYes.chat optional string|null
 field Offers.offers required array<Offer>
 field OldBrain.bytes required integer
 field OldBrain.id required string
