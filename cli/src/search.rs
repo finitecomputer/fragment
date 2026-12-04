@@ -6,14 +6,14 @@
 //! there at least. One fragment is `--in a`. `fragment mcp` serves the same
 //! as its `fragment-search` tool.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use anyhow::Result;
 use fragment_proto::search::{Across, FoundAcross, Mode, Reached, IN_MAX};
-use fragment_proto::{FragmentKind, FragmentList};
+use fragment_proto::{FragmentKind, FragmentList, MessageHit, SearchAnswer};
 use serde_json::{json, Value};
 
-use crate::api::Client;
+use crate::api::{encode_q, Client};
 
 /// `fragment mcp`'s search tool: a name no operation can have (an
 /// operation's is `a-z`, `0-9` and `_`: `valid_op_name`).
@@ -53,28 +53,100 @@ pub fn search(client: &Client, mut asked: Across) -> Result<FoundAcross> {
     client.call_as(client.post_json("/api/search", &asked)?)
 }
 
-/// The answer as a person reads it: a hit a line, its snippet under it,
-/// then each fragment that was not searched, and why.
-pub fn print(answer: &FoundAcross) {
-    for r in &answer.results {
-        let h = &r.hit;
-        let mut trail: Vec<&str> = vec![h.title.as_str()];
-        trail.extend(h.context.iter().map(String::as_str));
-        trail.extend(h.heading.as_deref());
-        let trail: Vec<&str> = trail.into_iter().filter(|t| !t.is_empty()).collect();
-        println!("{}. {} {} #{}  {}  ({})", h.rank, r.fragment, h.source, h.section, trail.join(" › "), h.signals.join("+"));
-        println!("   {}", h.snippet.replace('\n', " "));
+/// Live chat & fragment message search via `GET /api/search?q=…[&in=…]`.
+/// When `in_fragments` is `Some`, each name is resolved to its full fragment name.
+pub fn live(client: &Client, q: &str, in_fragments: Option<&[String]>) -> Result<SearchAnswer> {
+    let mut path = format!("/api/search?q={}", encode_q(q));
+    if let Some(names) = in_fragments {
+        if !names.is_empty() {
+            let resolved: Vec<String> = names.iter().map(|f| client.fragment(f)).collect::<Result<_>>()?;
+            let joined = resolved.join(",");
+            path.push_str("&in=");
+            path.push_str(&encode_q(&joined));
+        }
     }
-    if answer.results.is_empty() {
+    client.call_as(client.get(&path)?)
+}
+
+/// Filters live chat `MessageHit`s by archived exclusion, optional RFC 3339
+/// `after`/`before` bounds, and optional `limit` (preserving newest-first order).
+pub fn filter_messages(
+    messages: Vec<MessageHit>,
+    archived: &HashSet<String>,
+    after: Option<&str>,
+    before: Option<&str>,
+    limit: Option<usize>,
+) -> Result<Vec<MessageHit>, String> {
+    let parse_ms = |s: &str, flag: &str| -> Result<i64, String> {
+        let ts: jiff::Timestamp = s.parse().map_err(|_| format!("{flag} must be an RFC 3339 timestamp, not {s:?}"))?;
+        Ok(ts.as_millisecond())
+    };
+    let after_ms = after.map(|s| parse_ms(s, "--after")).transpose()?;
+    let before_ms = before.map(|s| parse_ms(s, "--before")).transpose()?;
+    let mut out: Vec<MessageHit> = messages
+        .into_iter()
+        .filter(|m| !archived.contains(&m.fragment))
+        .filter(|m| after_ms.is_none_or(|a| m.at >= a))
+        .filter(|m| before_ms.is_none_or(|b| m.at < b))
+        .collect();
+    if let Some(n) = limit {
+        out.truncate(n);
+    }
+    Ok(out)
+}
+
+/// First sequence cursor for reading ~5 messages of context before `seq` (always >= 0).
+fn context_after(seq: i64) -> i64 {
+    (seq - 5).max(0)
+}
+
+/// Prints live chat message hits with UTC timestamp and lossless drill-down hint.
+pub fn print_messages(messages: &[MessageHit]) {
+    for (i, m) in messages.iter().enumerate() {
+        let when = crate::chrono_like(m.at.max(0) as u64 / 1000);
+        println!("{}. {} {} #{}  ({})", i + 1, m.fragment, m.channel, m.seq, when);
+        println!("   {}", m.snippet.replace('\n', " "));
+        println!("   context: fragment channel {} {} --after {} --limit 15", m.fragment, m.channel, context_after(m.seq));
+    }
+}
+
+/// Prints unified Knowledge (`POST /api/search`) + live chat (`GET /api/search`)
+/// results, suppressing `no_index` warnings for fragments that were searched live.
+pub fn print_unified(answer: Option<&FoundAcross>, messages: &[MessageHit], live_searched: &HashSet<String>) {
+    let mut any = false;
+    if let Some(a) = answer {
+        for r in &a.results {
+            any = true;
+            let h = &r.hit;
+            let mut trail: Vec<&str> = vec![h.title.as_str()];
+            trail.extend(h.context.iter().map(String::as_str));
+            trail.extend(h.heading.as_deref());
+            let trail: Vec<&str> = trail.into_iter().filter(|t| !t.is_empty()).collect();
+            println!("{}. {} {} #{}  {}  ({})", h.rank, r.fragment, h.source, h.section, trail.join(" › "), h.signals.join("+"));
+            println!("   {}", h.snippet.replace('\n', " "));
+        }
+        for f in a.fragments.iter().filter(|f| f.state != Reached::Searched) {
+            if f.state == Reached::NoIndex && live_searched.contains(&f.name) {
+                continue;
+            }
+            let state = serde_json::to_value(f.state).expect("a state serializes");
+            let why = f.message.as_deref().map(|m| format!(": {m}")).unwrap_or_default();
+            eprintln!("{} not searched ({}){why}", f.name, state.as_str().unwrap_or_default());
+        }
+        if a.semantic != "on" && !a.results.is_empty() {
+            eprintln!("(by its words alone: you asked for words alone, or this deployment embeds nothing)");
+        }
+    }
+    if !messages.is_empty() {
+        if any {
+            println!();
+        }
+        println!("Live chats:");
+        print_messages(messages);
+        any = true;
+    }
+    if !any {
         eprintln!("nothing found");
-    }
-    for f in answer.fragments.iter().filter(|f| f.state != Reached::Searched) {
-        let state = serde_json::to_value(f.state).expect("a state serializes");
-        let why = f.message.as_deref().map(|m| format!(": {m}")).unwrap_or_default();
-        eprintln!("{} not searched ({}){why}", f.name, state.as_str().unwrap_or_default());
-    }
-    if answer.semantic != "on" {
-        eprintln!("(by its words alone: you asked for words alone, or this deployment embeds nothing)");
     }
 }
 
@@ -177,5 +249,56 @@ mod tests {
         let many = FragmentList { fragments: (0..IN_MAX + 3).map(|i| row(&format!("b{i:02}--k3x9"), FragmentKind::Brain, false)).collect(), limits: None };
         let (names, left) = all(&many);
         assert_eq!((names.len(), left, names[0].as_str()), (IN_MAX, 3, "b00--k3x9"));
+    }
+
+    #[test]
+    fn live_search_names_for_and_optional_in() {
+        use crate::api::{AgentMode, Signer};
+        use fragment_fakes::http::{Request, Response, Server};
+        use std::sync::{Arc, Mutex};
+        let seen: Arc<Mutex<Vec<Vec<(String, String)>>>> = Arc::default();
+        let log = Arc::clone(&seen);
+        let host = Server::start(
+            0,
+            Arc::new(move |r: &Request| {
+                log.lock().unwrap().push(r.pairs.clone());
+                Response::json(200, &json!({
+                    "fragments": [],
+                    "messages": [{ "fragment": "talk--k3x9", "channel": "chat", "seq": 12, "at": 1761500000000_i64, "snippet": "Kaspar prefers Tuesday email" }]
+                }))
+            }),
+        )
+        .expect("start the fake host");
+        let agent = Client::new(&host.url, Signer::Agent(AgentMode { agent: "juniper--k3x9".into(), acting_for: Some("id:paul".into()) }));
+        let ans = live(&agent, "Kaspar Tuesday", Some(&["talk--k3x9".into()])).unwrap();
+        assert_eq!(ans.messages.len(), 1);
+        assert_eq!(ans.messages[0].seq, 12);
+        let pairs = &seen.lock().unwrap()[0];
+        assert!(pairs.iter().any(|(k, v)| k == "q" && v == "Kaspar Tuesday"), "{pairs:?}");
+        assert!(pairs.iter().any(|(k, v)| k == "in" && v == "talk--k3x9"), "{pairs:?}");
+        assert!(pairs.iter().any(|(k, v)| k == "for" && v == "id:paul"), "{pairs:?}");
+    }
+
+    #[test]
+    fn filter_messages_excludes_archived_and_bounds_time_and_limit() {
+        let hit = |f: &str, seq: i64, at: i64| MessageHit {
+            fragment: f.into(),
+            channel: "chat".into(),
+            seq,
+            at,
+            snippet: format!("msg {seq}"),
+        };
+        let archived: HashSet<String> = ["old--k3x9".into()].into_iter().collect();
+        let input = vec![
+            hit("old--k3x9", 5, 1_761_800_000_000),
+            hit("live--k3x9", 4, 1_761_700_000_000),
+            hit("live--k3x9", 3, 1_761_500_000_000),
+            hit("live--k3x9", 2, 1_761_000_000_000),
+        ];
+        // 2025-10-25T00:00:00Z == 1_761_350_400_000 ms
+        let kept = filter_messages(input, &archived, Some("2025-10-25T00:00:00Z"), None, Some(1)).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].seq, 4);
+        assert_eq!((context_after(1), context_after(3), context_after(5), context_after(12)), (0, 0, 0, 7));
     }
 }

@@ -396,7 +396,7 @@ pub(crate) fn names_for(req: &Request, url: &Url) -> CellResult<bool> {
 
 /// Where `for` is honored (`signer_for`: docs/api.md, Principals and
 /// access), as a refusal elsewhere says it.
-pub(crate) const FOR_HONORED: &str = "`for` is honored on a fragment's routes (/api/f/…), a search across fragments (POST /api/search), /api/fragments, the model routes (/api/models/…) and a move's copy (POST /api/migrations/stages/…/copy) only";
+pub(crate) const FOR_HONORED: &str = "`for` is honored on a fragment's routes (/api/f/…), search (/api/search), /api/fragments, the model routes (/api/models/…) and a move's copy (POST /api/migrations/stages/…/copy) only";
 
 /// The signer of a request that must be signed, resolved, with the body
 /// the router read. It acts as itself: a `for` is refused here
@@ -764,6 +764,35 @@ async fn reachable(env: &Env, agent: &Signed, asker: &str) -> CellResult<Fragmen
         })
         .collect();
     Ok(FragmentList { fragments, limits: Some(Config::from_env(env).uploads_for(agent.identity.kind)) })
+}
+
+/// Optional `&in=a--1234,b--5678` filter for `GET /api/search`: at most once,
+/// 1 to `IN_MAX` full fragment names, deduplicated in order.
+fn search_in_param(url: &Url) -> CellResult<Option<Vec<String>>> {
+    let mut vals = url.query_pairs().filter(|(k, _)| k == "in").map(|(_, v)| v.into_owned());
+    let Some(raw) = vals.next() else {
+        return Ok(None);
+    };
+    if vals.next().is_some() {
+        return Err(CellError::invalid("name in at most once: &in="));
+    }
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        if !fragment_proto::valid_fragment_name(part) {
+            return Err(CellError::invalid(format!("{part:?} is not a full fragment name (<label>--<suffix>)")));
+        }
+        let name = part.to_string();
+        if !out.contains(&name) {
+            out.push(name);
+        }
+        if out.len() > fragment_proto::search::IN_MAX {
+            return Err(CellError::invalid(format!("in names at most {} fragments", fragment_proto::search::IN_MAX)));
+        }
+    }
+    if out.is_empty() {
+        return Err(CellError::invalid("in names at least one full fragment name"));
+    }
+    Ok(Some(out))
 }
 
 /// Whose ledger a signer reads: a person's own; an agent's owner's.
@@ -1568,15 +1597,34 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
             let name = named_fragment(name)?;
             principal::pass(env, &who.identity.id, &principal::calls::MarkSeen { fragment: name }).await
         }
-        // search over the signer's own list (principal.rs): agents need none,
-        // and acting for someone (`for`) is not honored here
+        // search over the signer's list (principal.rs); an agent acting for
+        // an asker (`for` or a mandate) searches the asker's list fenced to
+        // fragments the agent reaches for them (`reachable`), with the
+        // asker's personal view fields stripped
         (Method::Get, ["api", "search"]) => {
-            let who = signer(env, &req, &url, &[]).await?;
+            let who = signer_for(env, &req, &url, &[]).await?;
             let mut asked = url.query_pairs().filter(|(k, _)| k == "q").map(|(_, v)| v.into_owned());
             let (Some(q), None) = (asked.next(), asked.next()) else {
                 return Err(CellError::invalid("name what to look for, once: ?q="));
             };
-            principal::pass(env, &who.identity.id, &principal::calls::Search { q }).await
+            let requested_in = search_in_param(&url)?;
+            if let Some(asker) = &who.acting_for {
+                fragment_core::search::Query::parse(&q).map_err(|e| CellError::invalid(e.to_string()))?;
+                let allowed = reachable(env, &who, asker).await?;
+                let by_name: HashMap<String, ListedFragment> = allowed.fragments.into_iter().map(|f| (f.name.clone(), f)).collect();
+                let scope: Vec<String> = match requested_in {
+                    Some(names) => names.into_iter().filter(|n| by_name.contains_key(n)).collect(),
+                    None => by_name.keys().cloned().collect(),
+                };
+                if scope.is_empty() {
+                    return json_answer(&fragment_proto::SearchAnswer { fragments: vec![], messages: vec![] });
+                }
+                let mut answer = principal::ask(env, asker, &principal::calls::Search { q, fragments: Some(scope) }).await?;
+                answer.fragments = answer.fragments.into_iter().filter_map(|f| by_name.get(&f.name).cloned()).collect();
+                answer.messages.retain(|m| by_name.contains_key(&m.fragment));
+                return json_answer(&answer);
+            }
+            principal::pass(env, &who.identity.id, &principal::calls::Search { q, fragments: requested_in }).await
         }
         // one question asked of several fragments' indexes, as the signer
         // (across.rs): the meta-brain's search

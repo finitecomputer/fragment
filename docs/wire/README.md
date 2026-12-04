@@ -100,12 +100,13 @@ A signer's search over their own list.
 
 #### `search.find`
 
-`GET /api/search`: Search the signer's own list: titles and names, then messages.
+`GET /api/search`: Search the signer's list (or an asker's reachable fragments, for an agent): titles and names, then messages.
 
 - Credentials: NIP-98, the shell's session
 - Query `q` (`string`, required): What to look for, once: words, each in a match as a word or a word's start.
+- Query `in` (`string`, optional): Comma-separated full fragment names to narrow the search to (at most 32).
 - Answer: [`SearchAnswer`](#searchanswer)
-- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 500 `schema_refused`; 503 `deploying`
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`
 
 ### members
 

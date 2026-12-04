@@ -122,10 +122,14 @@ impl Call for MarkSeen {
     type Answer = Seen;
 }
 
-/// `GET /api/search?q=`, over the signer's list.
+/// `GET /api/search?q=`, over the signer's list (or a bounded subset of
+/// its fragments when `fragments` is named, e.g. `&in=` or an agent's
+/// `reachable` fence).
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Search {
     pub q: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fragments: Option<Vec<String>>,
 }
 
 impl Call for Search {
