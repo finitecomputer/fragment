@@ -306,24 +306,35 @@ simple page, while its other tools work.
 Mac, each hand-back is costly, and a web browser frees pages all the
 time: it takes a minute or more to start, and its pages seconds to load.
 
-**Fix:** in the box, `sudo grep -n kernel_args
-/etc/sandcastle/engine.json`. If that line names
-`page_reporting.page_reporting_order=0`, remove it from the line, and
-remove the whole line if nothing else is left in it
-([install.md Step 4](install.md#step-4-the-sandcastle-engine)). Then
-restart the engine with Fragment stopped:
+**Fix:** in a quiet hour, since it stops every awake agent's computer.
+In the box, `sudo grep -n kernel_args /etc/sandcastle/engine.json`. If
+that line names `page_reporting.page_reporting_order=0`, remove it from
+the line, and remove the whole line if nothing else is left in it
+([install.md Step 4](install.md#step-4-the-sandcastle-engine)). Check
+that the file still reads as JSON before you stop anything:
+
+```sh
+sudo jq -e . /etc/sandcastle/engine.json >/dev/null && echo valid
+```
+
+If it doesn't print `valid`, fix the commas around the line you
+changed. Then stop Fragment and restart the engine:
 
 ```sh
 sudo systemctl stop fragment-box
 sudo systemctl restart sandcastle-engine
-journalctl -u sandcastle-engine -n 5    # serving on /var/lib/sandcastle/engine.sock
+```
+
+Wait until `journalctl -u sandcastle-engine -n 5` shows `serving on
+/var/lib/sandcastle/engine.sock`, then start Fragment again:
+
+```sh
 sudo systemctl start fragment-box
 ```
 
-If the engine doesn't say `serving on`, `engine.json` no longer reads as
-JSON: check the commas around the line you changed. Each computer gets
-the new setting the next time it starts. An agent's browser then starts
-in a few seconds, and loads a page in under a second.
+Each computer gets the new setting the next time it starts. An agent's
+browser then starts in a few seconds, and loads a page in under a
+second.
 
 ### A new agent's computer times out while starting
 
