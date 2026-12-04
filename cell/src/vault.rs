@@ -588,6 +588,12 @@ impl VaultCell {
             if req.headers().get(crate::wipe::WIPE_HEADER)?.is_none() {
                 return Err(CellError::new(ErrorCode::NotFound, format!("no route /wipe/{route}")));
             }
+            // the grants its wipe set aside, for its connections step to
+            // revoke and delete (held.rs `wiped`)
+            if let Some(rest) = route.strip_prefix("held/") {
+                let rest: Vec<&str> = rest.split('/').collect();
+                return Ok(Response::from_bytes(self.wiped(&rest, &req.bytes().await?).await?.into_bytes())?);
+            }
             return Ok(Response::from_bytes(self.wipe(route)?.into_bytes())?);
         }
         if req.headers().get(VAULT_HEADER)?.is_none() {
@@ -1437,8 +1443,9 @@ impl VaultCell {
     }
     /// A wipe's calls (docs/api.md, Operators; wipe.rs): `view` →
     /// `{wiped, held}`; `end` → `{wiped, held}`: every table made again
-    /// empty, with the row that says it was wiped, and every ask it keeps
-    /// deleted, in one step. Again, it changes nothing.
+    /// empty, with the row that says it was wiped, every ask it keeps
+    /// deleted, and its held connections set aside for the wipe's
+    /// connections step, in one step. Again, it changes nothing.
     fn wipe(&self, route: &str) -> CellResult<String> {
         // a secret, an own key, or an ask kept: a vault that refuses its
         // schema may be one from before its own keys' step, with no such
@@ -1452,10 +1459,12 @@ impl VaultCell {
             "end" => {
                 let had = held()?;
                 self.wipe_tables()?;
-                // its asks and its held connections too, kept apart from
-                // its tables, in the same turn
+                // its asks too, kept apart from its tables, in the same
+                // turn; its held connections set aside, out of every use,
+                // for the wipe's connections step to revoke at their
+                // providers and delete (held.rs `set_aside`)
                 self.forget_asks()?;
-                self.forget_held()?;
+                self.set_aside()?;
                 assert!(!held()?, "a wiped vault holds nothing");
                 Ok(format!("{{\"wiped\":true,\"held\":{had}}}"))
             }
