@@ -302,7 +302,12 @@ impl Config {
                     "public_inbox: its socket, {}, is longer than a Unix socket's path may be: a shorter state_dir",
                     socket.display()
                 );
-                Some(PublicInbox { url: i.url.trim_end_matches('/').to_string() })
+                // as a browser writes an origin (lower case, no default
+                // port), which is how the cell takes `FRAGMENT_INBOX_URL`:
+                // any other spelling would stop it serving
+                let url = reqwest::Url::parse(&i.url).map(|u| u.origin().ascii_serialization()).context("public_inbox.url")?;
+                anyhow::ensure!(fragment_core::frames::is_origin(&url), "public_inbox.url: {:?} is no origin a browser could name", i.url);
+                Some(PublicInbox { url })
             }
         };
         Ok(Config {
@@ -459,6 +464,14 @@ pub(crate) mod tests {
         refused(inbox("https://inbox.tailnet.ts.net").replace("/var/lib/fragment-box", &format!("/{}", "s".repeat(100))), "public_inbox");
         assert_eq!(Config::parse(&ok).unwrap().public_inbox, None, "off unless named");
         assert_eq!(Config::parse(&inbox("https://inbox.tailnet.ts.net/")).unwrap().public_inbox, Some(PublicInbox { url: "https://inbox.tailnet.ts.net".into() }));
+        // other spellings of that origin are taken as a browser writes it,
+        // which is how the cell takes it (fragment_core::frames::is_origin)
+        for spelled in ["https://Inbox.Tailnet.ts.net", "https://inbox.tailnet.ts.net:443", "https://INBOX.tailnet.ts.net:443/"] {
+            let url = Config::parse(&inbox(spelled)).unwrap().public_inbox.unwrap().url;
+            assert_eq!(url, "https://inbox.tailnet.ts.net", "{spelled}");
+            assert!(fragment_core::frames::is_origin(&url), "{url}");
+        }
+        assert_eq!(Config::parse(&inbox("https://inbox.tailnet.ts.net:8443")).unwrap().public_inbox.unwrap().url, "https://inbox.tailnet.ts.net:8443", "a port of its own is kept");
         // on one machine, http on its own names
         let local = ok.replace("https://chat.example.net", "http://chat.localhost:9790").replace("https://door.example.net", "http://door.localhost:9804");
         assert_eq!(Config::parse(&local).unwrap().platform_url, "http://chat.localhost:9790");

@@ -98,11 +98,15 @@ pub fn write_secrets_file(project: &Path, config: &serde_json::Value) -> Result<
 }
 
 /// A self-hosted deployment's connectors (`FRAGMENT_CONNECTORS`): the
-/// cell's default, less Telegram and Slack, whose webhooks need the platform reachable
-/// from the internet, which a box on a tailnet is not (docs/self-host.md).
-pub fn connectors() -> String {
+/// cell's default, less Telegram and Slack, whose webhooks need a way in
+/// from the internet, which a box on a tailnet has none of
+/// (docs/self-host.md). With its public inbox (`public_inbox`, the one
+/// route it opens: public_inbox.rs) Slack's events reach its connector's
+/// inbox, so Slack is kept. Telegram stays out: it would work the same
+/// way, but has no proof on a box yet.
+pub fn connectors(public_inbox: bool) -> String {
     let all = fragment_core::connectors::Policy::default();
-    let rows: Vec<&fragment_core::connectors::Connector> = all.entries().iter().filter(|c| c.id != "telegram" && c.id != "slack").collect();
+    let rows: Vec<&fragment_core::connectors::Connector> = all.entries().iter().filter(|c| c.id != "telegram" && (public_inbox || c.id != "slack")).collect();
     serde_json::to_string(&rows).expect("connectors serialize")
 }
 
@@ -573,13 +577,18 @@ mod tests {
     }
 
     /// Goal: a self-hosted stack's connectors are the default's but
-    /// Telegram and Slack, and the cell takes them as it takes a deployment's.
+    /// Telegram and Slack, and with a public inbox, Slack as well; the cell
+    /// takes them as it takes a deployment's.
     #[test]
-    fn a_self_hosted_stack_links_no_telegram_or_slack() {
-        let policy = fragment_core::connectors::Policy::parse(&connectors()).unwrap();
-        let ids: Vec<&str> = policy.entries().iter().map(|c| c.id.as_str()).collect();
-        assert_eq!(ids, ["simplex"]);
-        assert_eq!(policy.entries()[0], fragment_core::connectors::Policy::default().entries()[0], "SimpleX as the default names it");
+    fn a_self_hosted_stack_links_slack_only_with_its_public_inbox() {
+        let ids = |public_inbox| -> Vec<String> { fragment_core::connectors::Policy::parse(&connectors(public_inbox)).unwrap().entries().iter().map(|c| c.id.clone()).collect() };
+        assert_eq!(ids(false), ["simplex"]);
+        assert_eq!(ids(true), ["simplex", "slack"]);
+        let policy = fragment_core::connectors::Policy::parse(&connectors(true)).unwrap();
+        let default = fragment_core::connectors::Policy::default();
+        assert_eq!(policy.entries()[0], default.entries()[0], "SimpleX as the default names it");
+        assert_eq!(policy.entries()[1], default.entries()[2], "Slack as the default names it");
+        assert!(policy.authorize("npub1owner", "agent--k3x9", "telegram", fragment_core::connectors::Action::Link).is_err(), "never Telegram");
     }
 
     /// Goal: celld runs the local configs a wrangler node runs, its secrets
