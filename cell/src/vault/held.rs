@@ -41,6 +41,11 @@ use crate::js;
 /// The prefix of each provider's key: `held:<provider>`.
 pub(super) const HELD_KEY: &str = "held:";
 
+/// The prefix of each provider's key its person's wipe set aside
+/// (`wiped-held:<provider>`), out of every use, until the wipe's
+/// connections step revokes and deletes each (`VaultCell::wiped`).
+const WIPED_KEY: &str = "wiped-held:";
+
 /// How often a swap waiting for another's refresh of the same account
 /// looks again.
 const WAIT_POLL_MS: u64 = 100;
@@ -226,7 +231,127 @@ impl VaultCell {
         Ok(!js::kv_list(&self.raw, HELD_KEY)?.is_empty())
     }
 
-    /// Every account kept, deleted (a wipe's).
+    /// Every account kept, set aside for the wipe's connections step (a
+    /// wipe's end, in its turn): each provider's moved to its wiped key,
+    /// beside any set aside before, and no use reads it again. A provider
+    /// the deployment no longer offers has no row to revoke at, and its
+    /// step never lists it: its accounts are deleted here, said in the log.
+    pub(super) fn set_aside(&self) -> CellResult<()> {
+        for (key, text) in js::kv_list(&self.raw, HELD_KEY)? {
+            let provider = key.strip_prefix(HELD_KEY).unwrap_or(&key).to_string();
+            if self.cfg.providers.get(&provider).is_none_or(|p| p.kind != Kind::Connection) {
+                console_error!("{}", json!({ "vault": "wipe-held", "provider": provider, "unrevoked": "no longer offered" }));
+                js::kv_delete(&self.raw, &key)?;
+                continue;
+            }
+            let mut aside = self.aside_at(&provider)?;
+            let list: Vec<Held> = crate::json_text(&text).map_err(|e| CellError::host(format!("{provider}'s held accounts: {e}")))?;
+            aside.extend(list.into_iter().filter(|h| !aside.iter().any(|a| a.id == h.id)).collect::<Vec<_>>());
+            self.keep_aside(&provider, &aside)?;
+            js::kv_delete(&self.raw, &key)?;
+        }
+        Ok(())
+    }
+
+    /// The accounts its wipe set aside at `provider`.
+    fn aside_at(&self, provider: &str) -> CellResult<Vec<Held>> {
+        match js::kv_get(&self.raw, &format!("{WIPED_KEY}{provider}"))? {
+            None => Ok(vec![]),
+            Some(text) => crate::json_text(&text).map_err(|e| CellError::host(format!("{provider}'s wiped accounts: {e}"))),
+        }
+    }
+
+    fn keep_aside(&self, provider: &str, list: &[Held]) -> CellResult<()> {
+        let key = format!("{WIPED_KEY}{provider}");
+        if list.is_empty() {
+            return js::kv_delete(&self.raw, &key);
+        }
+        let text = serde_json::to_string(list).map_err(|e| CellError::host(format!("wiped accounts' JSON: {e}")))?;
+        js::kv_put(&self.raw, &key, &text)
+    }
+
+    /// The wipe's connections step's calls (connections.rs `wipe`, as Pipes
+    /// answers it): `list` each account set aside at the providers named,
+    /// as Pipes' plural list; `token/<provider>` an account's refresh token
+    /// to revoke its grant with (a refresh token's revocation ends the
+    /// grant), as Pipes' vend answers, or none (`needs_reauthorization`: its
+    /// provider refused it already, so there is no grant to revoke); and
+    /// `delete/<provider>` an account deleted.
+    pub(super) async fn wiped(&self, rest: &[&str], body: &[u8]) -> CellResult<String> {
+        let named = |provider: &str| -> CellResult<()> {
+            match fragment_core::catalog::valid_name(provider) {
+                true => Ok(()),
+                false => Err(CellError::invalid(format!("{provider:?} is no provider's name"))),
+            }
+        };
+        match rest {
+            ["list"] => {
+                let providers: Vec<String> = crate::json_body(body)?;
+                if providers.len() > fragment_core::catalog::PROVIDERS_MAX {
+                    return Err(CellError::invalid(format!("list at most {} providers", fragment_core::catalog::PROVIDERS_MAX)));
+                }
+                // a provider dropped from the deployment since its wipe set
+                // them aside: no row to revoke at, and no list names it
+                for (key, _) in js::kv_list(&self.raw, WIPED_KEY)? {
+                    let provider = key.strip_prefix(WIPED_KEY).unwrap_or(&key);
+                    if !providers.iter().any(|p| p == provider) {
+                        console_error!("{}", json!({ "vault": "wipe-held", "provider": provider, "unrevoked": "no longer offered" }));
+                        js::kv_delete(&self.raw, &key)?;
+                    }
+                }
+                let mut by = Vec::with_capacity(providers.len());
+                for p in providers {
+                    named(&p)?;
+                    let list = self.aside_at(&p)?;
+                    by.push((p, list));
+                }
+                Ok(held::list_json(&by).to_string())
+            }
+            ["token", provider] => {
+                named(provider)?;
+                let id: String = crate::json_body(body)?;
+                // a refresh begun before the wipe lands first: its new
+                // tokens (a rotated refresh token) are the ones revoked
+                let key = (provider.to_string(), id.clone());
+                let until = js::now_ms() + held::REFRESH_WAIT_MS;
+                while self.refreshing.flights.borrow().contains(&key) {
+                    if js::now_ms() >= until {
+                        return Err(CellError::new(ErrorCode::RateLimited, format!("{provider}'s token is still being refreshed: the wipe tries again")));
+                    }
+                    wait_poll().await;
+                }
+                let list = self.aside_at(provider)?;
+                let Some(h) = list.iter().find(|h| h.id == id) else { return Ok(held::inactive("not_installed").to_string()) };
+                // refused by its provider already: no grant left to revoke
+                if !h.authorized {
+                    return Ok(held::inactive("needs_reauthorization").to_string());
+                }
+                // another client's grant goes to its own token server alone
+                // (a client id the row changed, at the same server, revokes
+                // there); one of another server is a failed try, given up
+                // after its tries with a note
+                let row = self.cfg.providers.get(provider).and_then(|p| p.connection_oauth.as_ref());
+                if row.is_none_or(|o| !held::same_server(&h.client, o) || held::revoke_at(o).is_none()) {
+                    return Err(CellError::new(ErrorCode::Conflict, format!("{provider}'s grant was given by another token server than the one its row names now: it is not sent there")));
+                }
+                let opened = crate::keys::open(&self.env, &self.scope(), &h.sealed).await?;
+                let grant: Grant = serde_json::from_slice(&opened.plaintext).map_err(|_| CellError::host("a held grant that does not open as one"))?;
+                Ok(json!({ "active": true, "access_token": { "access_token": grant.refresh } }).to_string())
+            }
+            ["delete", provider] => {
+                named(provider)?;
+                let id: String = crate::json_body(body)?;
+                let mut list = self.aside_at(provider)?;
+                list.retain(|h| h.id != id);
+                self.keep_aside(provider, &list)?;
+                Ok("{}".into())
+            }
+            _ => Err(CellError::new(ErrorCode::NotFound, format!("no route wipe/held/{}", rest.join("/")))),
+        }
+    }
+
+    /// Every account kept, deleted (a wiped Vault's, as it reads its
+    /// tables: what a release from before set-aside wiped, or none).
     pub(super) fn forget_held(&self) -> CellResult<()> {
         for (key, _) in js::kv_list(&self.raw, HELD_KEY)? {
             js::kv_delete(&self.raw, &key)?;
@@ -336,6 +461,14 @@ impl VaultCell {
                 let refresh = renewed.refresh.clone().unwrap_or(grant.refresh);
                 let sealed = self.seal_grant(&Grant { access: access.clone(), refresh }).await?;
                 if self.wiped.get() {
+                    // wiped while it refreshed: the grant its wipe set aside
+                    // takes the new tokens (a rotated refresh token is the
+                    // one its connections step must revoke), never answered
+                    let mut aside = self.aside_at(provider)?;
+                    if let Some(at) = aside.iter().position(|k| k.id == h.id && k.landed_ms == h.landed_ms) {
+                        aside[at] = held::renew(&aside[at], &renewed, sealed, now);
+                        self.keep_aside(provider, &aside)?;
+                    }
                     return Err(CellError::new(ErrorCode::Forbidden, "this person was wiped: their vault keeps nothing"));
                 }
                 let mut list = self.accounts_at(provider)?;
@@ -425,7 +558,7 @@ impl VaultCell {
             }
             wait_poll().await;
         };
-        let revoked = match o.revoke.as_deref() {
+        let revoked = match held::revoke_at(o) {
             Some(revoke) if (revoke.starts_with("https://") || self.cfg.egress_local) && h.client == held::client_of(o) => match self.open_grant(provider, &h).await {
                 Ok(grant) => match crate::keys::connection_revoke(&self.env, provider, revoke, &fragment_core::connection_signin::revoke_form(&grant.refresh)).await {
                     Ok(r) => r,

@@ -290,9 +290,10 @@ a block it doesn't know:
   removed Fragment's access there, or an admin revoked it. Their agents
   can't use it until they reconnect.
 - **When an operator removes a person** ([operate.md](operate.md#operator-tasks)),
-  Fragment deletes their tokens. It doesn't yet revoke them at the
-  providers: revoke the person's access to the Fragment app at each
-  provider too (Google Workspace's admin console, Salesforce's **Connected
-  Apps OAuth Usage**, Slack's **Manage apps**).
+  Fragment revokes each of their connections at Google and Salesforce, then
+  deletes their tokens. If a provider doesn't answer, the removal tries
+  again on its next run, and after a day it gives up and says so. Slack's
+  connections are deleted, but Slack offers no way to revoke them: an admin
+  removes Fragment for that person in Slack's **Manage apps**.
 - **To stop a provider for everyone,** remove it from `connections` and
   restart, then delete or disable the app at the provider.

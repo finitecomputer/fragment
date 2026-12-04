@@ -16,7 +16,8 @@
 //! Salesforce-shaped account's token goes to its own org's host alone,
 //! through a refresh too; several accounts, the agent's pick; a disconnect
 //! revokes the grant with its refresh token where the row names a
-//! revocation; and Pipes is never asked a thing.
+//! revocation; an operator's wipe of a person revokes each of their grants
+//! before it deletes them; and Pipes is never asked a thing.
 //! Method: the stub agent's `fetch … with <placeholder>` to each row's
 //! host, which the swap sends to the upstream fake; the computer's
 //! `expire-held` lever moves a held token's life to its end (the clock
@@ -60,7 +61,7 @@ fn sent_after(s: &Suite, before: usize) -> Option<(String, String)> {
 }
 
 pub fn box_connections(s: &mut Suite, api: &Api) -> Result<()> {
-    if !s.section(SECTION, &[Need::Fakes, Need::Node, Need::Computers, Need::Levers]) {
+    if !s.section(SECTION, &[Need::Fakes, Need::Node, Need::Computers, Need::Levers, Need::Operator]) {
         return Ok(());
     }
     let provider = Oidc::start(PROVIDER_CLIENT, PROVIDER_SECRET)?;
@@ -320,6 +321,34 @@ fn cases(s: &mut Suite, api: &Api) -> Result<()> {
     );
     let off = api.signed(&owner, "DELETE", &format!("/api/connections/{SLACK_SHAPED}"), None)?;
     s.ok("one whose row names no revocation (Slack's) is deleted, said unrevoked, so settings tells its person to remove the app at the provider", off.status == 200 && off.body["revoked"] == false && off.body["state"] == "not_connected", &off.body);
+
+    // an operator's wipe of a box person: each grant revoked at its
+    // provider, with its refresh token, before it is deleted
+    let wiper = s.wiper.clone().context("Need::Operator lends an operator key")?;
+    let cy = crate::Keys::generate();
+    let email = format!("box-wiped-{}@corp.e2e.test", &cy.pubkey_hex()[..10]);
+    let cy_session = sign_in(api, &email)?.session().context("signed in through the door")?;
+    anyhow::ensure!(api.approve(&cy_session, &cy)?.status == 200, "the wiped person's key");
+    let cy_id = api.identity(&cy)?;
+    let (to, cookie, _) = granting_at(api, &cy_session, PLAIN, "cy-wiped", None, "read")?;
+    let r = back(api, &to, Some(&cy_session), Some(&cookie))?;
+    let connected = row(api, &cy_session, PLAIN)?["state"] == "connected";
+    let grants = s.workos.refresh_tokens_of("cy-wiped");
+    let mut wiped = json!(null);
+    for _ in 0..30 {
+        let w = api.signed(&wiper, "POST", &format!("/api/people/{email}/wipe"), Some(&json!({ "confirm": cy_id })))?;
+        wiped = w.body.clone();
+        if w.status != 200 || w.body["state"] == "wiped" {
+            break;
+        }
+    }
+    api.wiped(&cy_id);
+    let ran_connections = wiped["ran"].as_array().is_some_and(|l| l.iter().any(|x| x["step"] == "connections" && x["done"] == true));
+    s.ok(
+        "an operator's wipe of a box person revokes each of their held grants at its provider, with its refresh token, then finishes",
+        r.status == 200 && connected && grants.len() == 1 && wiped["state"] == "wiped" && grants.iter().all(|g| s.workos.revoked().contains(g) && !s.workos.refreshes_with(g)),
+        json!({ "wipe": wiped, "connections_step_seen": ran_connections }),
+    );
 
     // and Pipes was never asked a thing
     let pipes_after = (s.workos.import_attempts(), s.workos.tokens(PLAIN).len(), s.workos.tokens(SEVERAL).len(), s.workos.tokens(SLACK_SHAPED).len(), s.workos.tokens(ORG_CONNECTION).len());

@@ -402,6 +402,21 @@ pub fn client_of(o: &ConnectionOAuth) -> String {
     format!("{} {}", o.client_id, o.exchange)
 }
 
+/// Where a held grant's refresh token may be revoked: its row's `revoke`,
+/// only on its token server's own host and port (every row's is), so a
+/// refresh token never goes to a host its server is not.
+pub fn revoke_at(o: &ConnectionOAuth) -> Option<&str> {
+    let at = |u: &str| url::Url::parse(u).ok().map(|u| (u.host_str().map(str::to_string), u.port_or_known_default()));
+    o.revoke.as_deref().filter(|r| at(r).is_some_and(|r| r.0.is_some() && Some(r) == at(&o.exchange)))
+}
+
+/// Whether a grant bound to `client` (`client_of`, as it landed) was given
+/// by the token server `o` names now, whatever its client id: a wipe
+/// revokes it there, never at another server.
+pub fn same_server(client: &str, o: &ConnectionOAuth) -> bool {
+    client.split_once(' ').is_some_and(|(_, exchange)| exchange == o.exchange)
+}
+
 /// `held` refreshed with `renewed` at `now_ms`: its new grant `sealed`,
 /// its life, its scopes and its host where the answer names them, and a
 /// new generation.
@@ -511,6 +526,19 @@ mod tests {
         let o = oauth();
         let moved = ConnectionOAuth { exchange: "https://elsewhere.example/token".into(), ..o.clone() };
         assert_ne!(client_of(&o), client_of(&moved));
+        // and a wipe revokes a grant at its own server alone
+        let renamed = ConnectionOAuth { client_id: "renamed".into(), ..o.clone() };
+        assert!(same_server(&client_of(&o), &renamed), "another client id, the same server");
+        assert!(!same_server(&client_of(&o), &moved));
+        assert!(!same_server("no-server", &o));
+        // its refresh token is revoked on its token server's host alone
+        assert_eq!(revoke_at(&o), None, "no revoke named");
+        let revokes = ConnectionOAuth { revoke: Some("https://accounts.example/revoke".into()), ..o.clone() };
+        assert_eq!(revoke_at(&revokes), Some("https://accounts.example/revoke"));
+        let elsewhere = ConnectionOAuth { revoke: Some("https://revoke.example/revoke".into()), ..o.clone() };
+        assert_eq!(revoke_at(&elsewhere), None, "another host");
+        let port = ConnectionOAuth { revoke: Some("https://accounts.example:8443/revoke".into()), ..o.clone() };
+        assert_eq!(revoke_at(&port), None, "another port");
     }
 
     #[test]

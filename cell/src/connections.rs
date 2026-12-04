@@ -465,20 +465,32 @@ pub(crate) async fn wipe(env: &Env, cfg: &Config, person: &str, deadline: i64) -
     use fragment_core::wipe_connections::{self as wiping, Ending, Failures, Kept};
     let mut out = wiping::Wiped::default();
     let connections: Vec<&fragment_core::catalog::Provider> = cfg.providers.providers().iter().filter(|p| p.kind == Kind::Connection).collect();
-    // held in their Vault: its wipe (the ledger's step, before this one)
-    // deleted every token, and a wiped Vault takes none after, so there is
-    // nothing left to fence or delete (revoking them at the providers first
-    // is FIN-883's next step)
-    if connections.is_empty() || crate::custody::in_vaults(cfg)? {
+    if connections.is_empty() {
         return Ok(out);
     }
+    // held in their Vault (FIN-883): what its wipe set aside (the ledger's
+    // step, before this one), each ended as one at Pipes is
+    let held = crate::custody::in_vaults(cfg)?;
     let issuer = crate::keys::workos(env, cfg).await?.issuer();
     let ask = crate::registry::calls::WipeConnections { identity: person.to_string(), issuer };
-    let Some(user) = crate::ask_registry(env, &ask).await?.subject else { return Ok(out) };
+    let subject = crate::ask_registry(env, &ask).await?.subject;
+    let user = match (subject, held) {
+        (Some(u), _) => u,
+        // Pipes keeps a WorkOS user's: none, nothing there
+        (None, false) => return Ok(out),
+        // a Vault keeps a person's, whoever they signed in as
+        (None, true) => String::new(),
+    };
     let api = &cfg.workos()?.api;
-    let answer = crate::keys::pipes_accounts(env, api, &user).await?;
+    let answer = match held {
+        true => {
+            let names: Vec<&str> = connections.iter().map(|p| p.name.as_str()).collect();
+            crate::routed::ask_object(env, "VAULT", person, "wipe/held/list", &names).await?
+        }
+        false => crate::keys::pipes_accounts(env, api, &user).await?,
+    };
     let again = crate::ask_registry(env, &ask).await?;
-    if again.subject.as_deref() != Some(user.as_str()) {
+    if !held && again.subject.as_deref() != Some(user.as_str()) {
         return Err(CellError::host(format!("the WorkOS user of {person} changed while their wipe listed their connections")));
     }
     let kept = |provider: &str, id: &str| -> CellResult<Kept> {
@@ -487,7 +499,7 @@ pub(crate) async fn wipe(env: &Env, cfg: &Config, person: &str, deadline: i64) -
             Some(f) => Ok(Kept { failures: Failures { tries: f.tries, first_ms: Some(f.first_ms) }, ended: wiping::Ended::of_code(f.ended).map_err(CellError::host)? }),
         }
     };
-    let mut vendor = WipeVendor { env, cfg, api, person, user: &user };
+    let mut vendor = WipeVendor { env, cfg, api, person, user: &user, held };
     // bounded: at most `catalog::PROVIDERS_MAX` providers, `catalog::ACCOUNTS_MAX` accounts each
     for p in connections {
         let ids = wiping::listed(&answer, &p.name).map_err(|e| CellError::new(ErrorCode::UpstreamFailed, e))?;
@@ -510,7 +522,8 @@ pub(crate) async fn wipe(env: &Env, cfg: &Config, person: &str, deadline: i64) -
 }
 
 /// A wipe's calls for one person's accounts (`wipe_connections::Vendor`):
-/// Pipes' vend and delete by the account's id alone, the provider's
+/// Pipes' vend and delete by the account's id alone (`held`: their Vault's,
+/// of what its wipe set aside, the vend its refresh token), the provider's
 /// revoke at its row's `revoke` (`keys::connection_revoke_answer`), and the
 /// registry's record of each (`calls::WipeRevokeNoted`).
 struct WipeVendor<'a> {
@@ -519,6 +532,7 @@ struct WipeVendor<'a> {
     api: &'a str,
     person: &'a str,
     user: &'a str,
+    held: bool,
 }
 
 impl fragment_core::wipe_connections::Vendor for WipeVendor<'_> {
@@ -529,6 +543,10 @@ impl fragment_core::wipe_connections::Vendor for WipeVendor<'_> {
     }
 
     async fn vend(&mut self, provider: &str, id: &str) -> Result<(u16, Value), String> {
+        if self.held {
+            let answer: CellResult<Value> = crate::routed::ask_object(self.env, "VAULT", self.person, &format!("wipe/held/token/{provider}"), &id).await;
+            return answer.map(|a| (200, a)).map_err(|e| e.message);
+        }
         crate::keys::pipes_token(self.env, self.api, provider, self.user, Some(id)).await.map_err(|e| e.message)
     }
 
@@ -539,6 +557,10 @@ impl fragment_core::wipe_connections::Vendor for WipeVendor<'_> {
     }
 
     async fn delete(&mut self, provider: &str, id: &str) -> CellResult<()> {
+        if self.held {
+            let _: Value = crate::routed::ask_object(self.env, "VAULT", self.person, &format!("wipe/held/delete/{provider}"), &id).await?;
+            return Ok(());
+        }
         crate::keys::pipes_delete(self.env, self.api, provider, self.user, Some(id)).await
     }
 
