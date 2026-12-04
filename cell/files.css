@@ -64,7 +64,7 @@ svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width:
 .search input { height: 34px; font-size: 14px; }
 .status { display: flex; align-items: center; gap: 7px; color: var(--text-secondary); }
 .status .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex: none; }
-.status.busy .dot { background: var(--busy); }
+.status.busy .dot, .status.stale .dot { background: var(--busy); }
 .scrim { display: none; }
 
 .main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
@@ -205,9 +205,12 @@ svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width:
 /* ---- a search's hits ---- */
 .hits { max-width: 760px; margin: 0 auto; padding: 28px 40px 80px; }
 .hits .said { margin: 0 0 12px; font-size: 13px; color: var(--text-secondary); }
+.hits .said-warn { margin: -6px 0 12px; font-size: 12.5px; color: var(--busy); }
 .hit { display: block; padding: 12px 0; border-bottom: 1px solid var(--border); color: inherit; text-decoration: none; }
 .hit:last-child { border-bottom: 0; }
-.hit-title { font-size: 16px; font-weight: 600; }
+.hit-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 10px; }
+.hit-title { font-size: 16px; font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+.hit-from { flex: none; padding: 1px 7px; border: 1px solid var(--border-strong); border-radius: 999px; background: var(--surface-subtle); font: 11px/1.5 var(--font-mono); color: var(--text-secondary); }
 a.hit .hit-title { color: var(--accent-blue); }
 a.hit:hover .hit-title { text-decoration: underline; }
 .hit-where { margin-top: 2px; font-size: 12.5px; color: var(--text-secondary); }
@@ -253,6 +256,6 @@ a.hit:hover .hit-title { text-decoration: underline; }
   .bar .search input { height: 32px; }
   .files.searchable .bar .crumbs, .files.searchable .bar .meta { display: none; }
   .status.strip { flex: none; padding: 6px 16px; border-bottom: 1px solid var(--border); background: var(--bg-sidebar); font-size: 12.5px; }
-  .status.strip:not(.busy) { display: none; }
+  .status.strip:not(.busy):not(.stale) { display: none; }
   .hits { padding: 18px 16px 80px; }
 }

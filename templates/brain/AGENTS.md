@@ -134,19 +134,28 @@ refreshing or changing sharing. Source names and citations disclose too.
 Keep these ordinary files in the parent's wiki, for example executive/:
 
 - datasets/sources.json: a list of full child names and selected paths:
-      [{"fragment":"research--a1b2","paths":["team/wiki/launch.md"]},
+      [{"fragment":"research--k3x9","paths":["team/wiki/launch.md"]},
        {"fragment":"delivery--c3d4","paths":["team/wiki/launch.md"]}]
+  The parent's index_status exposes these child names (search_with), so
+  both the parent's browser search and fragment search --in <parent>
+  automatically fan out across the parent and its listed children as
+  the reader (up to 32 fragments; --no-children searches the parent alone).
 - datasets/incorporated.json: the last successfully published revisions
   and page dependencies, keyed by child name:
-      {"research--a1b2":{"revision":"<main SHA actually read>",
+      {"research--k3x9":{"revision":"<main SHA actually read>",
         "pages":["team/wiki/launch.md"],"outputs":["executive/wiki/launch.md"]}}
-- wiki/launch.md: synthesis with status (current, stale or withdrawn),
-  sources naming child, path and revision, and readable source links.
-  For example: "Research and delivery both target November. Sources:
-  [Research](https://<child-origin>/#/team/wiki/launch.md), main <SHA>;
-  [Delivery](https://<other-child-origin>/#/team/wiki/launch.md), main <SHA>."
-  Links open today's page; the cited SHA records what was read. Each
-  child has its own read time, not a common snapshot.
+  The parent's status line compares these pins live against each readable
+  child's current main commit and flags when child sources have moved
+  ahead or become unreadable (no refresh run needed to see drift).
+- wiki/launch.md: thin routing synthesis with status (current, stale or
+  withdrawn), sources naming child, path and revision, and readable
+  source links. Keep parent wiki/ pages as cross-child maps that point
+  down to child wiki/ and raw/ pages rather than copying child detail
+  upward. For example: "Research and delivery both target November.
+  Sources: [Research](https://<child-origin>/#/team/wiki/launch.md),
+  main <SHA>; [Delivery](https://<other-child-origin>/#/team/wiki/launch.md),
+  main <SHA>." Links open today's page; the cited SHA records what was
+  read. Each child has its own read time, not a common snapshot.
 
 Refresh only when asked, as the agent with viewer access to children and
 editor access to the parent. Read and write through the fragment CLI,
@@ -180,16 +189,21 @@ address serves its pages, not the platform's API.
    copies. Withdraw the text when it should no longer be disclosed. Access
    revocation cannot recall old git versions, chats, exports or downloads.
 
-For questions spanning children, search them as one, as the reader:
+For questions spanning children, search the parent as the reader:
 
-    fragment search "launch readiness" --in <parent>,<child>,<child>
+    fragment search "launch readiness" --in <parent>
 
-Its results are merged across the brains, each named by its fragment, and
-it says which brains it could not search (denied, no index). Name at most
-32. Reopen pages with the pin check before citing them. Search
-snippets, answers and the chat receiving them need the same audience
-check. The parent's browser search covers only its own synthesis. Child
-references and a parent's job confer no reader credentials.
+When datasets/sources.json lists child fragments, fragment search
+automatically includes them alongside the parent (up to 32 fragments
+total; pass --no-children to search only the named fragment, or list
+extra fragments with --in <parent>,<child>). Its results are merged
+across the brains, each named by its fragment, and it says which brains
+it could not search (denied, no index). Reopen pages with the pin check
+before citing them. Search snippets, answers and the chat receiving them
+need the same audience check. The parent's browser search also fans out
+to listed children as the signed-in viewer (anonymous link visitors see
+only the parent's own pages). Child references and a parent's job confer
+no reader credentials.
 
 ## Rules
 

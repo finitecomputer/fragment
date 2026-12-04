@@ -369,6 +369,9 @@ enum Cmd {
         /// archived), 32 at most, by name
         #[arg(long)]
         all: bool,
+        /// Search only the named fragments; do not expand parent-brain child sources
+        #[arg(long, conflicts_with = "all")]
+        no_children: bool,
         /// How many results, at most (1 to 50; 10 unnamed)
         #[arg(long)]
         limit: Option<usize>,
@@ -3127,7 +3130,7 @@ fn run(cli: Cli) -> Result<()> {
                 println!("{line}");
             }
         }
-        Cmd::Search { query, fragments, all, limit, mode, fields, after, before } => {
+        Cmd::Search { query, fragments, all, no_children, limit, mode, fields, after, before } => {
             let fragments = match all {
                 true => {
                     let (names, left) = search::all(&c.call_as(c.get("/api/fragments")?)?);
@@ -3139,7 +3142,8 @@ fn run(cli: Cli) -> Result<()> {
                     }
                     names
                 }
-                false => fragments,
+                false if no_children => fragments,
+                false => search::expand_sources(&c, &fragments)?,
             };
             let mode = mode.map(|m| serde_json::from_value(json!(m)).expect("clap took one of the modes"));
             let asked = search::across(query, fragments, limit, mode, &fields, after, before).map_err(usage)?;

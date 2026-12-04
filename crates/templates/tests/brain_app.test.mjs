@@ -652,3 +652,101 @@ it("the search bench's parity fixtures are what the brain writes for them", asyn
   if (process.env.BENCH_PARITY_WRITE) writeFileSync(golden, JSON.stringify(got, null, 1) + "\n");
   assert.deepEqual(got, JSON.parse(readFileSync(golden, "utf8")));
 });
+
+it("meta-brain datasets expose search_with and incorporated_pins without indexing JSON into search", async () => {
+  const shaA = "a".repeat(40);
+  const shaB = "B".repeat(40);
+  const { app, fs, ix } = await brain({
+    "exec/wiki/launch.md": "# Launch\n\nTarget November.",
+    "exec/datasets/sources.json": JSON.stringify([
+      { fragment: "delivery--c3d4", paths: ["team/wiki/launch.md"] },
+      { fragment: "research--k3x9", paths: ["team/wiki/launch.md"] },
+      { fragment: "research--k3x9", paths: ["team/wiki/other.md"] },
+      { fragment: "not-a-valid-name", paths: ["x.md"] },
+      { fragment: "bad-suffix--10lo", paths: ["x.md"] },
+    ]),
+    "exec/datasets/incorporated.json": JSON.stringify({
+      "research--k3x9": { revision: shaA, pages: ["team/wiki/launch.md"], outputs: ["exec/wiki/launch.md"] },
+      "delivery--c3d4": { revision: shaB, pages: ["team/wiki/launch.md"], outputs: ["exec/wiki/launch.md"] },
+      "bad-name": { revision: shaA },
+      "bad--10lo": { revision: shaA },
+      "ignored--k3x9": { revision: "not-a-sha" },
+    }),
+  });
+  // JSON files are never sent to searchIndex or counted as markdown pages
+  assert.equal(ix.sources.size, 1);
+  assert.equal(ix.text("exec/datasets/sources.json"), null);
+  assert.equal(ix.text("exec/datasets/incorporated.json"), null);
+  const st = await app.index_status();
+  assert.equal(st.pages, 1);
+  assert.equal(st.line, "1 page, all searchable");
+  assert.deepEqual(st.search_with, ["delivery--c3d4", "research--k3x9"]);
+  assert.deepEqual(st.incorporated_pins, {
+    "delivery--c3d4": "b".repeat(40),
+    "research--k3x9": shaA,
+  });
+
+  // Updating sources.json via incremental mark updates search_with without touching searchIndex
+  const writesBefore = ix.writes;
+  fs.at.set("exec/datasets/sources.json", JSON.stringify([{ fragment: "ops--m4n5", paths: ["ops/wiki/a.md"] }]));
+  mark(app, "exec/datasets/sources.json");
+  await settle(app);
+  assert.equal(ix.writes, writesBefore);
+  assert.deepEqual((await app.index_status()).search_with, ["ops--m4n5"]);
+
+  // Deleting sources.json and incorporated.json removes both fields from index_status
+  fs.at.delete("exec/datasets/sources.json");
+  fs.at.delete("exec/datasets/incorporated.json");
+  mark(app, "exec/datasets/sources.json", "exec/datasets/incorporated.json");
+  await settle(app);
+  const cleared = await app.index_status();
+  assert.equal("search_with" in cleared, false);
+  assert.equal("incorporated_pins" in cleared, false);
+});
+
+it("search_with is capped at 31 children and malformed dataset JSON is ignored", async () => {
+  const many = Array.from({ length: 40 }, (_, i) => ({
+    fragment: `child-${String(i).padStart(2, "0")}--k3x9`,
+    paths: ["w/a.md"],
+  }));
+  const { app, fs } = await brain({
+    "exec/datasets/sources.json": JSON.stringify(many),
+    "exec/datasets/incorporated.json": "{not valid json",
+  });
+  const st = await app.index_status();
+  assert.equal(st.search_with.length, 31);
+  assert.equal(st.search_with[0], "child-00--k3x9");
+  assert.equal(st.search_with[30], "child-30--k3x9");
+  assert.equal("incorporated_pins" in st, false);
+
+  fs.at.set("exec/datasets/sources.json", "{broken");
+  mark(app, "exec/datasets/sources.json");
+  await settle(app);
+  assert.equal("search_with" in (await app.index_status()), false);
+});
+
+it("an existing brain upgraded in place scans datasets once without re-indexing markdown pages", async () => {
+  const fs = files({
+    "exec/wiki/a.md": "# A\n\nhello",
+    "exec/datasets/sources.json": JSON.stringify([{ fragment: "research--k3x9", paths: ["a.md"] }]),
+  });
+  const ix = index();
+  const ctx = { storage: storage() };
+  // Simulate a pre-upgrade DB: format is already brain-index-2, pages already indexed, no meta_v
+  ctx.storage.sql.exec("CREATE TABLE brain_state (k TEXT PRIMARY KEY, v TEXT NOT NULL)");
+  ctx.storage.sql.exec("INSERT INTO brain_state (k, v) VALUES ('format', 'brain-index-2')");
+  ctx.storage.sql.exec("CREATE TABLE dirty (path TEXT PRIMARY KEY, gen INTEGER NOT NULL, claimed INTEGER, by TEXT)");
+  ctx.storage.sql.exec(`CREATE TABLE pages (
+    path TEXT PRIMARY KEY, wiki TEXT NOT NULL, title TEXT NOT NULL, hash TEXT NOT NULL,
+    bytes INTEGER NOT NULL, sections INTEGER NOT NULL, skipped TEXT, at INTEGER NOT NULL)`);
+  ctx.storage.sql.exec(
+    "INSERT INTO pages VALUES ('exec/wiki/a.md', 'exec', 'A', 'h', 10, 1, NULL, 1)",
+  );
+
+  const app = new App(ctx, { FILES: fs, SEARCH: ix });
+  await settle(app);
+  // Zero markdown writes to searchIndex, yet search_with is populated!
+  assert.equal(ix.writes, 0);
+  const st = await app.index_status();
+  assert.deepEqual(st.search_with, ["research--k3x9"]);
+});

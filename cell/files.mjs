@@ -650,14 +650,24 @@ function redraw() {
   reader.scrollTop = top;
 }
 
-// ---- search: the fragment's own index, by words and meaning, as the
-// asker (`__search`); a hit opens its file at its heading ----
+// ---- search: the fragment's own index (and any peer fragments named by
+// `search_with` from its status op), by words and meaning, as the asker
+// (`__search`); a hit opens its file at its heading ----
+
+let searchWith = [];
+let statusSeq = 0;
+let statusReady = null;
 
 async function search(q) {
   typing = null;
   const n = ++nav;
   inflight = true;
-  const r = await fetch("__search", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ q, limit: HITS_MAX }) }).catch((e) => e);
+  if (statusReady) {
+    await statusReady;
+    if (n !== nav) return;
+  }
+  const payload = searchWith.length ? { q, limit: HITS_MAX, also: searchWith } : { q, limit: HITS_MAX };
+  const r = await fetch("__search", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(payload) }).catch((e) => e);
   const body = r instanceof Error ? null : await r.json().catch(() => null);
   if (n !== nav) return;
   inflight = false;
@@ -674,13 +684,39 @@ async function search(q) {
   }
   const hits = body.results || [];
   const box = el("div", "hits");
-  box.append(el("p", "said", hits.length ? `${hits.length} ${hits.length === 1 ? "section" : "sections"}, best first.` : "Nothing here matches that."));
+  const multi = Array.isArray(body.fragments) && body.fragments.length > 1;
+  if (multi) {
+    const reached = body.fragments.filter((f) => f.state === "searched").length;
+    const missed = body.fragments.filter((f) => f.state !== "searched" && f.state !== "no_index");
+    const sources = `${reached} ${reached === 1 ? "source" : "sources"}`;
+    box.append(el("p", "said", hits.length ? `${hits.length} ${hits.length === 1 ? "section" : "sections"} across ${sources}, best first.` : `Nothing across ${sources} matches that.`));
+    if (missed.length) box.append(el("p", "said-warn", `Could not search ${missed.map((f) => `${f.name} (${f.state})`).join(", ")}.`));
+  } else {
+    box.append(el("p", "said", hits.length ? `${hits.length} ${hits.length === 1 ? "section" : "sections"}, best first.` : "Nothing here matches that."));
+  }
   for (const hit of hits) {
-    // a hit whose source is a file opens it; another's (a conversation) is shown
-    const path = index.has(hit.source) ? hit.source : null;
-    const row = el(path ? "a" : "div", "hit");
-    if (path) row.href = route(path, hit.heading || undefined);
-    row.append(el("div", "hit-title", hit.title || base(hit.source)));
+    const from = hit.fragment;
+    const foreign = typeof from === "string" && from && from !== fragmentName;
+    let row;
+    if (foreign) {
+      const origin = typeof body.urls?.[from] === "string" ? body.urls[from] : null;
+      const safeOrigin = origin && ["http", "https"].includes(scheme(origin)) ? origin.replace(/\/$/, "") : null;
+      row = el(safeOrigin ? "a" : "div", "hit");
+      if (safeOrigin) {
+        row.href = `${safeOrigin}/${route(hit.source, hit.heading || undefined)}`;
+        row.target = "_blank";
+        row.rel = "noopener noreferrer";
+      }
+    } else {
+      // a hit whose source is a file opens it; another's (a conversation) is shown
+      const path = index.has(hit.source) ? hit.source : null;
+      row = el(path ? "a" : "div", "hit");
+      if (path) row.href = route(path, hit.heading || undefined);
+    }
+    const head = el("div", "hit-head");
+    head.append(el("div", "hit-title", hit.title || base(hit.source)));
+    if (foreign) head.append(el("span", "hit-from", from));
+    row.append(head);
     const where = [...(hit.context || []), hit.heading].filter((part) => part && part !== hit.title).join(" › ");
     if (where) row.append(el("div", "hit-where", where));
     if (hit.snippet) row.append(el("div", "hit-snippet", hit.snippet));
@@ -720,15 +756,45 @@ let statusTimer = null;
 async function status() {
   if (!statusOp) return;
   clearTimeout(statusTimer);
+  const seq = ++statusSeq;
   const r = await fetch(`__op/${encodeURIComponent(statusOp)}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: crypto.randomUUID(), input: {} }) }).catch(() => null);
   const said = r?.ok ? (await r.json().catch(() => null))?.result : null;
-  const line = typeof said?.line === "string" ? said.line.slice(0, 120) : "";
+  if (seq !== statusSeq) return;
+  searchWith = Array.isArray(said?.search_with) ? said.search_with.filter((s) => typeof s === "string" && s !== fragmentName) : [];
+  const baseLine = typeof said?.line === "string" ? said.line.slice(0, 120) : "";
   const busy = said?.busy === true;
-  $("status-line").textContent = line;
-  $("status").hidden = !line;
-  $("status").classList.toggle("busy", busy);
-  $("count").hidden = !!line && !narrow();
+  const apply = (line, stale, tip) => {
+    $("status-line").textContent = line;
+    $("status").hidden = !line;
+    $("status").classList.toggle("busy", busy);
+    $("status").classList.toggle("stale", stale);
+    $("status").title = tip || "";
+    $("count").hidden = !!line && !narrow();
+  };
+  apply(baseLine, false, "");
   if (busy) statusTimer = setTimeout(status, STATUS_BUSY_MS);
+  const pins = said?.incorporated_pins && typeof said.incorporated_pins === "object" && !Array.isArray(said.incorporated_pins) ? said.incorporated_pins : null;
+  const pinNames = pins ? Object.keys(pins) : [];
+  if (!pinNames.length) return;
+  const pr = await fetch("__pins", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fragments: pinNames }) }).catch(() => null);
+  const live = pr?.ok ? (await pr.json().catch(() => null))?.pins : null;
+  if (seq !== statusSeq || !live || typeof live !== "object") return;
+  const updated = [];
+  const unreadable = [];
+  for (const name of pinNames) {
+    const entry = live[name];
+    if (!entry || entry.state !== "ok") unreadable.push(name);
+    else if ((entry.main || "").toLowerCase() !== String(pins[name]).toLowerCase()) updated.push(name);
+  }
+  const parts = [];
+  if (updated.length) parts.push(`${updated.length} ${updated.length === 1 ? "source" : "sources"} updated`);
+  if (unreadable.length) parts.push(`${unreadable.length} ${unreadable.length === 1 ? "source" : "sources"} unreadable`);
+  if (!parts.length) return;
+  const tipParts = [];
+  if (updated.length) tipParts.push(`Updated: ${updated.join(", ")}`);
+  if (unreadable.length) tipParts.push(`Unreadable: ${unreadable.join(", ")}`);
+  const full = baseLine ? `${baseLine} · ${parts.join(", ")}` : parts.join(", ");
+  apply(full, true, tipParts.join("\n"));
 }
 
 // ---- markdown, through the platform's renderer: its links and pictures
@@ -1483,7 +1549,7 @@ try {
 }
 addEventListener("hashchange", go);
 go();
-status();
+statusReady = status();
 watch();
 // a fragment that opens on its graph draws it now, whatever page is asked
 // for first: the reader says what links to a page from it

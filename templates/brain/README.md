@@ -116,9 +116,13 @@ indexing, waiting_ms, hint?}`.
   again at its next pass).
 - `index_status {}` answers `{line, busy, format, pages, sections, pending,
   indexing, running, waiting_ms, writes, skipped, index: {chunks,
-  chunks_split, chunks_max, semantic}}`: `line` says it in a few words
-  ("25 pages, all searchable", "Indexing: 2 pages to go"), `busy` while
-  pages are left; `reindex {full: true}` (editors) reads every file again.
+  chunks_split, chunks_max, semantic}, search_with?, incorporated_pins?}`:
+  `line` says it in a few words ("25 pages, all searchable", "Indexing: 2
+  pages to go"), `busy` while pages are left; `search_with` (when
+  `*/datasets/sources.json` names child fragments, capped at 31) and
+  `incorporated_pins` (when `*/datasets/incorporated.json` records child
+  `revision` SHAs) are omitted for ordinary single brains; `reindex {full:
+  true}` (editors) reads every file again.
 
 ## The page
 
@@ -135,11 +139,16 @@ template's data), unless the brain holds an `index.md` of its own.
 ## Parent brains
 
 A meta-brain is a convention on this template: an agent explicitly refreshes
-synthesis from child fragments, citing their pages and the revisions read.
-The served guide (`applib/guide.mjs`, “A parent brain”) defines the source
-list, incorporated revision file and restart reconciliation. Synthesis is
+thin routing synthesis from child fragments, citing their pages and the
+revisions read. The served guide (`applib/guide.mjs`, “A parent brain”)
+defines the source list (`*/datasets/sources.json`), incorporated revision
+file (`*/datasets/incorporated.json`) and restart reconciliation. The brain
+parses those manifests into `index_status` (`search_with` and
+`incorporated_pins`) without indexing the JSON into search. Synthesis is
 publication: keep the parent members-only and its audience inside every
 child's. A denied child makes dependent pages stale or withdrawn; cached
-copies must never feed a new synthesis. Search a parent and its children
-as one, as the reader: `fragment search --in <parent>,<children>`; browser
-search covers the parent alone.
+copies must never feed a new synthesis. Both `fragment search --in <parent>`
+(unless `--no-children` is passed) and the parent's browser search
+automatically fan out to `search_with` as the signed-in reader, and the
+status line compares `incorporated_pins` live against each readable child's
+`main` pin to surface drift with no LLM call.

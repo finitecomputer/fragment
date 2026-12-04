@@ -47,6 +47,49 @@ pub fn all(list: &FragmentList) -> (Vec<String>, usize) {
     (names, left)
 }
 
+/// Expand each requested fragment with any `search_with` children its
+/// `index_status` operation names, preserving order, deduplicating, and
+/// capping at `IN_MAX`. Fragments without `index_status` (or returning an
+/// error) stay in the list untouched so `POST /api/search` still answers
+/// for them.
+pub fn expand_sources(client: &Client, fragments: &[String]) -> Result<Vec<String>> {
+    let mut resolved = Vec::with_capacity(fragments.len());
+    for f in fragments {
+        let full = client.fragment(f)?;
+        if !resolved.contains(&full) {
+            resolved.push(full);
+        }
+    }
+    let mut out = resolved.clone();
+    for name in &resolved {
+        if out.len() >= IN_MAX {
+            break;
+        }
+        let call = fragment_proto::OpCall {
+            id: format!("search-with-{:016x}", rand::random::<u64>()),
+            input: json!({}),
+        };
+        let Ok(req) = client.post_json_by_id(&format!("/api/f/{name}/ops/index_status"), &call) else {
+            continue;
+        };
+        let Ok(ans) = client.call_as::<fragment_proto::OpResult>(req) else {
+            continue;
+        };
+        let Some(children) = ans.result.get("search_with").and_then(Value::as_array) else {
+            continue;
+        };
+        for child in children.iter().filter_map(Value::as_str) {
+            if out.len() >= IN_MAX {
+                break;
+            }
+            if fragment_proto::valid_fragment_name(child) && !out.iter().any(|n| n == child) {
+                out.push(child.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// `asked`, each fragment named in full (a bare label resolved), asked.
 pub fn search(client: &Client, mut asked: Across) -> Result<FoundAcross> {
     asked.fragments = asked.fragments.iter().map(|f| client.fragment(f)).collect::<Result<_>>()?;
@@ -177,5 +220,35 @@ mod tests {
         let many = FragmentList { fragments: (0..IN_MAX + 3).map(|i| row(&format!("b{i:02}--k3x9"), FragmentKind::Brain, false)).collect(), limits: None };
         let (names, left) = all(&many);
         assert_eq!((names.len(), left, names[0].as_str()), (IN_MAX, 3, "b00--k3x9"));
+    }
+
+    #[test]
+    fn expand_sources_adds_valid_children_and_ignores_non_brains() {
+        use fragment_fakes::http::{Request, Response, Server};
+        use std::sync::Arc;
+        let host = Server::start(
+            0,
+            Arc::new(|r: &Request| {
+                if r.path == "/api/f/exec--k3x9/ops/index_status" {
+                    Response::json(
+                        200,
+                        &json!({
+                            "id": "1",
+                            "replayed": false,
+                            "result": {
+                                "line": "2 pages, all searchable",
+                                "search_with": ["research--a2b3", "delivery--c3d4", "exec--k3x9", "bad-name"]
+                            }
+                        }),
+                    )
+                } else {
+                    Response::json(404, &json!({ "error": "not_found", "message": "no such operation" }))
+                }
+            }),
+        )
+        .expect("start the fake host");
+        let client = Client::new(&host.url, crate::auth::fixed(7));
+        let expanded = expand_sources(&client, &["exec--k3x9".into(), "sessions--m4n5".into()]).unwrap();
+        assert_eq!(expanded, vec!["exec--k3x9", "sessions--m4n5", "research--a2b3", "delivery--c3d4"]);
     }
 }

@@ -23,7 +23,7 @@ use worker::*;
 
 use crate::config::Config;
 use crate::error::{CellError, CellResult};
-use crate::models::{embedded, Embedding};
+use crate::models::{embedded, Background, Embedding};
 use crate::routed::{Routed, Signed};
 
 /// A question's body, at most: its words, 32 names and its filters.
@@ -41,12 +41,24 @@ pub(crate) async fn route(mut req: Request, env: &Env, cfg: &Config, url: &Url, 
     let semantic = vector.is_some();
     let inner = json!(Forwarded { query: across::query(&asked, Some(across::asked_limit(limit))), vector }).to_string();
     let answers = join_all(asked.fragments.iter().map(|name| ask(env, url, &who, name, &inner))).await;
+    Ok(Response::from_json(&merge_answers(&asked, limit, space.as_ref(), semantic, answers))?)
+}
+
+/// Merge each fragment's raw `(status, bytes)` answer from `/search/asked`
+/// into the unified ranked answer (`results`, `fragments`, `semantic`).
+pub(crate) fn merge_answers(
+    asked: &Across,
+    limit: usize,
+    space: Option<&wire::Space>,
+    semantic: bool,
+    answers: Vec<CellResult<(u16, Vec<u8>)>>,
+) -> Value {
     let mut fragments = Vec::with_capacity(answers.len());
     let mut replies: Vec<across::Reply> = Vec::with_capacity(answers.len());
     let mut legs: Vec<Vec<across::Legs>> = Vec::with_capacity(answers.len());
     for (name, answer) in asked.fragments.iter().zip(answers) {
         let reply = match answer {
-            Ok((status, bytes)) => across::reached(status, &bytes, space.as_ref()),
+            Ok((status, bytes)) => across::reached(status, &bytes, space),
             Err(e) => across::Reply { state: Reached::Failed, message: Some(e.message), hits: vec![], cosines: false, words: None },
         };
         legs.push(reply.hits.iter().enumerate().map(|(i, h)| across::legs(h, i, reply.cosines)).collect());
@@ -69,13 +81,13 @@ pub(crate) async fn route(mut req: Request, env: &Env, cfg: &Config, url: &Url, 
             hit
         })
         .collect();
-    Ok(Response::from_json(&json!({ "results": results, "fragments": fragments, "semantic": if semantic { "on" } else { "off" } }))?)
+    json!({ "results": results, "fragments": fragments, "semantic": if semantic { "on" } else { "off" } })
 }
 
 /// The question's vector (base64, the deployment's space), embedded once
 /// and paid by its asker; none for words alone, on a deployment that
 /// embeds nothing, or when the model refused it (searched by its words).
-async fn question_vector(env: &Env, cfg: &Config, who: &Signed, asked: &Across, ctx: &Context) -> CellResult<Option<String>> {
+pub(crate) async fn question_vector(env: &Env, cfg: &Config, who: &Signed, asked: &Across, after: &dyn Background) -> CellResult<Option<String>> {
     if asked.mode == wire::Mode::Lexical || cfg.models.embeddings_refused().is_some() {
         return Ok(None);
     }
@@ -86,7 +98,7 @@ async fn question_vector(env: &Env, cfg: &Config, who: &Signed, asked: &Across, 
     let Some(payer) = payer else { return Ok(None) };
     // after the slot's query prefix, as each child's chunks after its
     // document prefix (searchable.rs)
-    Ok(match embedded(env, &[cfg.models.embeddings.question(&asked.q)], &payer, agent, None, ctx, None).await? {
+    Ok(match embedded(env, &[cfg.models.embeddings.question(&asked.q)], &payer, agent, None, after, None).await? {
         Embedding::Vectors { vectors, .. } => vectors.into_iter().next().map(|v| rules::vector_b64(&v)),
         Embedding::Refused { status, text, .. } => {
             console_warn!("{}", json!({ "event": "search.across-unembedded", "status": status, "why": text }));
@@ -96,7 +108,7 @@ async fn question_vector(env: &Env, cfg: &Config, who: &Signed, asked: &Across, 
 }
 
 /// `name` asked the question as the signer: its status and answer's bytes.
-async fn ask(env: &Env, url: &Url, who: &Signed, name: &str, inner: &str) -> CellResult<(u16, Vec<u8>)> {
+pub(crate) async fn ask(env: &Env, url: &Url, who: &Signed, name: &str, inner: &str) -> CellResult<(u16, Vec<u8>)> {
     let routed = Routed { name: name.to_string(), url: url.clone(), signed: Some(who.clone()), credential: None };
     let mut resp = routed.ask(env, Method::Post, "/search/asked", Some(inner), None).await?;
     let status = resp.status_code();
