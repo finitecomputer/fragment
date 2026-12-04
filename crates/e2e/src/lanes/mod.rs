@@ -60,6 +60,7 @@ mod orgs;
 mod seat_history;
 mod plane;
 mod posts;
+mod public_inbox;
 mod schedules;
 mod restart;
 mod sessions;
@@ -101,6 +102,7 @@ const LANES: &[Lane] = &[
     keys::keys,
     members::members,
     idor::idor,
+    public_inbox::public_inbox,
     identities::identities,
     signin::signin,
     door::door,
@@ -250,6 +252,7 @@ pub const SHARDS: [&[&str]; 5] = [
     &[
         "ledger", "chat-seed", "ai", "share", "signin", "sync", "slides", "push", "move-big", "connections", "board", "doc", "appfiles", "vault",
         "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload", "idor", "add-to-phone",
+        "public-inbox",
     ],
 ];
 

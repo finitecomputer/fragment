@@ -16,8 +16,9 @@
 //! - a delivery not signed by its secret is refused, and one Slack sends
 //!   again is taken once.
 //!
-//! A self-hosted stack allows no Slack (its platform is not on the
-//! internet): its door is refused, and the rest skipped.
+//! A self-hosted stack without its public inbox allows no Slack (its
+//! platform is not on the internet): its door is refused, and the rest
+//! skipped. With one, it does (the public-inbox section).
 
 use std::time::Duration;
 
@@ -54,8 +55,8 @@ pub(super) fn checks(s: &mut Suite, api: &Api, c: &Agent<'_>) -> Result<()> {
     s.owned(&made.body, c.owner);
     if s.on_celld() {
         let r = api.signed(c.owner, "POST", &format!("/api/f/{name}/door"), Some(&json!({ "act": "link", "agent": c.agent })))?;
-        s.ok("a self-hosted stack links no Slack: its owner's binding of the connector as their agent's door is refused, 403, as a connector the deployment does not allow", r.status == 403 && r.text.contains("does not allow"), &r);
-        s.skip("the Slack connector end to end", "a self-hosted stack does not allow Slack, whose events need inbound internet (docs/self-host.md)");
+        s.ok("a self-hosted stack without its public inbox links no Slack: its owner's binding of the connector as their agent's door is refused, 403, as a connector the deployment does not allow", r.status == 403 && r.text.contains("does not allow"), &r);
+        s.skip("the Slack connector end to end", "a self-hosted stack without its public inbox does not allow Slack, whose events need a way in from the internet (docs/self-host.md)");
         return Ok(());
     }
     let inbox = format!("{}/api/f/{name}/inbox", api.base);
