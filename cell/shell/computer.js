@@ -167,10 +167,11 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
   // its own until dismissed (`refusalRow`); a call that never reached the
   // server goes with its notice, the read saying what is true now
   const failed = new Map();
-  // the notices with an action under way, by id: every action of each is
-  // off until that action's read is done, whatever draws it meanwhile, and
-  // asks nothing (an invite's Accept and Decline are one answer)
-  const pending = new Set();
+  // the notices with an action under way, by id to that action's key: every
+  // action of each is off until that action's read is done, whatever draws it
+  // meanwhile, and only the pressed action shows busy
+  const pending = new Map();
+  const answerKey = (a) => `post ${a.post} ${JSON.stringify(a.body ?? {})}`;
   // While a notice must be answered (`drawAsked`), the page's own keys take
   // nothing (its shortcuts open the launcher, toggle the desktop): a key in
   // the cover acts on it and stops there; any other is taken here first.
@@ -317,7 +318,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     const b = el("button", main ? "primary" : null, a.label);
     b.type = "button";
     // what it does, whatever its label says (the cover keeps the focus by it)
-    b.dataset.answer = `post ${a.post} ${JSON.stringify(a.body ?? {})}`;
+    b.dataset.answer = answerKey(a);
     b.disabled = pending.has(n.id);
     b.onclick = () => act(n, a);
     return b;
@@ -360,7 +361,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       input?.focus();
       return;
     }
-    pending.add(n.id);
+    pending.set(n.id, answerKey(a));
     failed.delete(n.id);
     renderComputer();
     let answer = null;
@@ -457,6 +458,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
   // chat said no room (a page from before). It rises in once, folds away
   // once answered or gone, and a Save or Allow from it says so a moment. ----
   const DOCK_GAP = 8;
+  const DOCK_MIN_WIDTH = 280;
   const DONE_MS = 2600;
   const LEAVE_MS = 200;
   let dockedId = null;
@@ -466,9 +468,22 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
   let doneTimer = null;
   let leaveTimer = null;
   const dockBox = () => document.getElementById("ask-dock");
+  // the room inside the open chat's frame above its composer, or null when
+  // what the chat reported is too narrow or runs outside the frame (a chat
+  // page can be edited by its agent, so it must never clip or hide the card)
+  function dockRoom(d) {
+    if (!d) return null;
+    const f = d.frame.getBoundingClientRect();
+    const { left, width, bottom } = d.at;
+    if (!Number.isFinite(f.width) || !Number.isFinite(f.height)) return null;
+    if (width < DOCK_MIN_WIDTH || f.width < DOCK_MIN_WIDTH) return null;
+    if (left < 0 || left + width > f.width) return null;
+    if (bottom < 0 || bottom + DOCK_GAP >= f.height) return null;
+    return { f, left, width, bottom, avail: f.height - bottom - DOCK_GAP };
+  }
   function dockedOf(told) {
     const d = dock();
-    if (!d) return null;
+    if (!dockRoom(d)) return null;
     // a card whose answer is still in flight, or whose confirmation is
     // showing, holds its slot in this chat until it finishes; another ask
     // for the same agent waits in the band until then
@@ -478,29 +493,45 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     }
     return told.find((n) => n.agent && !n.mustAnswer && d.agents.includes(n.agent)) ?? null;
   }
-  // its place over the frame, as the chat said (held within the frame)
+  function positionDock(box, room) {
+    const holder = box.offsetParent ?? box.parentElement;
+    const m = holder.getBoundingClientRect();
+    box.style.left = `${room.f.left - m.left + room.left}px`;
+    box.style.width = `${room.width}px`;
+    box.style.bottom = `${m.bottom - room.f.bottom + room.bottom + DOCK_GAP}px`;
+  }
+  // its place over the frame, as the chat said; if the frame resized too
+  // small for the card (or grew big enough for one waiting in the band),
+  // redraw so it moves between dock and band
   function placeDock() {
     const box = dockBox();
     const d = dock();
-    if (!box || box.hidden || !d) return;
-    const holder = box.offsetParent ?? box.parentElement;
-    const f = d.frame.getBoundingClientRect();
-    const m = holder.getBoundingClientRect();
-    const width = Math.max(0, Math.min(d.at.width, f.width));
-    const left = Math.max(0, Math.min(d.at.left, f.width - width));
-    const bottom = Math.max(0, Math.min(d.at.bottom, f.height));
-    box.style.left = `${f.left - m.left + left}px`;
-    box.style.width = `${width}px`;
-    box.style.bottom = `${m.bottom - f.bottom + bottom + DOCK_GAP}px`;
+    if (!box || !d) return;
+    const room = dockRoom(d);
+    if (box.hidden) {
+      if (room && dockedOf(notices() ?? [])) renderComputer();
+      return;
+    }
+    if (!room || Math.ceil(box.offsetHeight) > room.avail) {
+      renderComputer();
+      return;
+    }
+    positionDock(box, room);
   }
   // the chat's room as tall as what shows (0: none), and a chat it left none
   function sayDockHeight() {
     const box = dockBox();
     const d = dock();
-    const frame = box && !box.hidden && d ? d.frame : null;
+    const room = box && !box.hidden ? dockRoom(d) : null;
+    const height = room ? Math.ceil(box.offsetHeight) : 0;
+    if (room && height > room.avail) {
+      renderComputer();
+      return;
+    }
+    const frame = room ? d.frame : null;
     if (dockedFrame && dockedFrame !== frame) tellDock(dockedFrame, 0);
     dockedFrame = frame;
-    if (frame) tellDock(frame, Math.ceil(box.offsetHeight) + DOCK_GAP);
+    if (frame) tellDock(frame, height + DOCK_GAP);
   }
   const dockSized = typeof ResizeObserver === "function" ? new ResizeObserver(() => sayDockHeight()) : null;
   function maskedField(n) {
@@ -549,7 +580,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     const actions = el("div", "ask-actions");
     (n.actions ?? []).forEach((a, i) => {
       const b = actionOf(n, a, i === 0);
-      if (i === 0 && pending.has(n.id)) b.classList.add("busy");
+      if (pending.get(n.id) === b.dataset.answer) b.classList.add("busy");
       actions.append(b);
     });
     card.append(actions);
@@ -562,7 +593,25 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       box.dataset.watched = "1";
       dockSized.observe(box);
     }
+    const d = dock();
+    const room = dockRoom(d);
     if (n) {
+      const beforeCount = counting.length;
+      const card = askCard(n);
+      const wasHidden = box.hidden;
+      box.replaceChildren(card);
+      box.hidden = false;
+      if (room) positionDock(box, room);
+      const height = Math.ceil(box.offsetHeight);
+      if (!room || height > room.avail) {
+        // the card won't fit whole inside the frame above the composer:
+        // leave it for the band instead of letting it clip
+        counting.length = beforeCount;
+        dockedId = null;
+        doneSaid = null;
+        clearDock();
+        return null;
+      }
       timers.clearTimeout(doneTimer);
       timers.clearTimeout(leaveTimer);
       doneTimer = leaveTimer = null;
@@ -570,27 +619,22 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       // drawn again before a read without it (the chat's room resized, an
       // older read come late): what its answer said is kept for when it goes
       if (doneSaid?.id !== n.id) doneSaid = null;
-      const card = askCard(n);
-      if (n.id !== dockedId) card.classList.add("rising");
+      if (wasHidden || n.id !== dockedId) card.classList.add("rising");
       dockedId = n.id;
-      box.replaceChildren(card);
-      box.hidden = false;
-      placeDock();
       sayDockHeight();
       return card;
     }
     if (dockedId !== null) {
-      const d = dock();
       // gone from a read while its own answer is still under way (the
       // change told this page before the answer came back): kept, busy, as
       // it was, until that answer says whether it was taken
-      if (pending.has(dockedId) && d?.frame === dockedFrame) {
-        placeDock();
+      if (pending.has(dockedId) && room && d.frame === dockedFrame && Math.ceil(box.offsetHeight) <= room.avail) {
+        positionDock(box, room);
         return null;
       }
       const was = dockedId;
       dockedId = null;
-      if (doneSaid?.id === was && d?.frame === dockedFrame) {
+      if (doneSaid?.id === was && room && d.frame === dockedFrame) {
         // answered here: a line says so, then goes, letting any next ask
         // waiting in the band rise into its place
         const done = el("div", "ask-done");
@@ -598,9 +642,14 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
         ok.append(icon("check"));
         done.append(ok, el("span", null, doneSaid.said));
         doneSaid = null;
-        doneShowing = true;
         box.replaceChildren(done);
-        placeDock();
+        box.hidden = false;
+        positionDock(box, room);
+        if (Math.ceil(box.offsetHeight) > room.avail) {
+          clearDock();
+          return null;
+        }
+        doneShowing = true;
         sayDockHeight();
         doneTimer = timers.setTimeout(() => {
           done.classList.add("leaving");
@@ -612,16 +661,21 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
         }, DONE_MS);
       } else {
         doneSaid = null;
-        // gone otherwise (declined, expired, answered elsewhere): it folds away
-        box.firstElementChild?.classList.add("leaving");
-        leaveTimer = timers.setTimeout(clearDock, LEAVE_MS);
+        if (room && d.frame === dockedFrame) {
+          // gone otherwise (declined, expired, answered elsewhere): it folds away
+          box.firstElementChild?.classList.add("leaving");
+          leaveTimer = timers.setTimeout(clearDock, LEAVE_MS);
+        } else {
+          // chat closed, switched, or room no longer fits: clear at once
+          clearDock();
+        }
       }
       return null;
     }
     // nothing to show, and nothing leaving (or the chat a confirmation was
-    // drawn over closed): none there, and its room closed
-    if ((doneTimer === null && leaveTimer === null) || (doneShowing && dock()?.frame !== dockedFrame)) clearDock();
-    else placeDock();
+    // drawn over closed / no longer fits): none there, and its room closed
+    if ((doneTimer === null && leaveTimer === null) || !room || d.frame !== dockedFrame || Math.ceil(box.offsetHeight) > room.avail) clearDock();
+    else positionDock(box, room);
     return null;
   }
   function clearDock() {
@@ -662,11 +716,13 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     for (const key of fields.keys()) if (!told.some((n) => n.field && fieldKey(n) === key)) fields.delete(key);
     // the field the person is typing in keeps their focus through the redraw
     const typing = [...fields.values()].find((i) => i === document.activeElement);
-    const docked = dockedOf(told);
-    const rising = docked && docked.id !== dockedId;
+    const wasDockedId = dockedId;
+    let docked = dockedOf(told);
+    const card = drawDock(docked);
+    if (!card) docked = null;
+    const rising = docked && docked.id !== wasDockedId;
     const rows = [...[...own, ...(restart ? ["restart"] : [])].map(pageRow), ...told.filter((n) => !n.mustAnswer && n !== docked).map(noticeRow), ...refusals];
     box.replaceChildren(...rows);
-    const card = drawDock(docked);
     const want = focusedNotice();
     if (typing) {
       typing.focus();

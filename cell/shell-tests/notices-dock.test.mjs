@@ -100,15 +100,23 @@ function page(t, first) {
   const cover = Object.assign(new Node("dialog", "must-answer"), { open: false, showModal() {}, close() {} });
   // the chat column, its frame, and the dock over it: the frame from 300 to
   // 1000 across and 0 to 800 down, the column the same
+  const frameRect = () => ({ left: 300, top: 0, right: 1000, bottom: 800, width: 700, height: 800 });
   const column = new Node("main", "chat");
-  column.rect = { left: 300, top: 0, right: 1000, bottom: 800, width: 700, height: 800 };
+  column.rect = frameRect();
   const dockBox = Object.assign(new Node("div", "ask-dock"), { hidden: true, offsetParent: column });
-  const frames = { chat: Object.assign(new Node("iframe"), { rect: { left: 300, top: 0, right: 1000, bottom: 800, width: 700, height: 800 } }), other: new Node("iframe") };
+  const frames = { chat: Object.assign(new Node("iframe"), { rect: frameRect() }), other: Object.assign(new Node("iframe"), { rect: frameRect() }) };
   globalThis.document = { hidden: false, activeElement: null, body: null, addEventListener() {}, removeEventListener() {}, createElementNS: (ns, tag) => new Node(tag), getElementById: (id) => ({ "computer-notices": band, "must-answer": cover, "ask-dock": dockBox })[id] ?? null };
   const calls = [];
   const api = (method, path, body) => new Promise((ok, fail) => calls.push({ method, path, body, ok, fail }));
   const reads = { asked: 0, shown: 0, updating: false, listFailed: false, noticesFailed: false };
-  const shell = { notices: first, opened: [], open: { frame: frames.chat, at: { left: 70, width: 560, bottom: 120 }, agents: [AGENT] } };
+  const shell = { notices: first, opened: [], cardHeight: 180, open: { frame: frames.chat, at: { left: 70, width: 560, bottom: 120 }, agents: [AGENT] } };
+  // real browser layout computes offsetHeight synchronously once unhidden
+  Object.defineProperty(dockBox, "offsetHeight", {
+    get() {
+      if (this.hidden || !this.children.length) return 0;
+      return this.children[0].className.includes("ask-done") ? 36 : shell.cardHeight;
+    },
+  });
   const told = [];
   let ui = null;
   const load = async () => {
@@ -123,11 +131,7 @@ function page(t, first) {
     made: () => {}, computerIs: () => {}, openScreen: () => {}, markOffer: () => {}, reads: () => reads, load, timers: c, now: c.now, openPage: () => {},
     dock: () => shell.open, agentChat: (fragment) => (shell.open?.agents.includes(fragment) ? null : () => shell.opened.push(fragment)), tellDock: (frame, height) => told.push([frame === frames.chat ? "chat" : "other", height]),
   });
-  // the card as drawn is 180 tall
-  const render = () => {
-    ui.renderComputer();
-    dockBox.offsetHeight = dockBox.hidden ? 0 : 180;
-  };
+  const render = () => ui.renderComputer();
   render();
   t.after(() => ui.dispose());
   const words = (n) => walk(n).filter((x) => x.tag === "strong" || x.tag === "p" || x.tag === "span").map((x) => x.textContent).filter(Boolean);
@@ -413,4 +417,84 @@ test("leaving the chat while a confirmation is showing clears it and lets anothe
   p.render();
   assert.equal(p.dockBox.hidden, true);
   assert.deepEqual(p.told.at(-1), ["other", 0]);
+});
+
+test("a 1 px, too-narrow, or out-of-frame dock-at stays in the band so a chat page cannot hide the card", (t) => {
+  // start with no asks so we can set hostile dock-at values before the first ask draws
+  const p = page(t, []);
+  const cases = [
+    ["1 px sliver at the right edge", { left: 699, width: 1, bottom: 0 }],
+    ["narrower than minimum width", { left: 70, width: 279, bottom: 120 }],
+    ["runs past the frame's right edge", { left: 500, width: 300, bottom: 120 }],
+    ["negative left", { left: -1, width: 300, bottom: 120 }],
+    ["bottom past the frame's top", { left: 70, width: 560, bottom: 792 }],
+  ];
+  for (const [label, at] of cases) {
+    p.shell.notices = [ask()];
+    p.shell.open = { frame: p.frames.chat, at, agents: [AGENT] };
+    p.render();
+    assert.equal(p.band.children.length, 1, `${label}: stays in the band`);
+    assert.equal(p.dockBox.hidden, true, `${label}: dock stays hidden`);
+    assert.ok(!p.told.some(([, h]) => h > 0), `${label}: chat never asked to reserve room`);
+  }
+  // an already-docked card with a revealed secret sent a 1 px dock-at falls back to the band, re-masked
+  p.shell.open = { frame: p.frames.chat, at: { left: 70, width: 560, bottom: 120 }, agents: [AGENT] };
+  p.render();
+  assert.equal(p.dockBox.hidden, false);
+  p.dockBox.querySelector("input").value = "github_pat_keep";
+  walk(p.dockBox).find((n) => n.className === "ask-eye").onclick();
+  assert.equal(p.dockBox.querySelector("input").type, "text");
+  p.shell.open = { frame: p.frames.chat, at: { left: 699, width: 1, bottom: 0 }, agents: [AGENT] };
+  p.render();
+  assert.equal(p.dockBox.hidden, true, "clipped dock cleared immediately");
+  assert.equal(p.band.children.length, 1, "card moved to the band");
+  assert.equal(p.band.querySelector("input").type, "password", "revealed secret re-masked in band");
+  assert.equal(p.band.querySelector("input").value, "github_pat_keep");
+  assert.deepEqual(p.told.at(-1), ["chat", 0], "chat's room closed");
+});
+
+test("a room shorter than the card stays in the band, and resizing moves it between band and dock", (t) => {
+  const p = page(t, []);
+  // frame 280 tall, composer bottom 120, gap 8 -> 152 px available < 180 px card
+  p.frames.chat.rect = { left: 300, top: 0, right: 1000, bottom: 280, width: 700, height: 280 };
+  p.shell.notices = [ask()];
+  p.shell.open = { frame: p.frames.chat, at: { left: 70, width: 560, bottom: 120 }, agents: [AGENT] };
+  p.render();
+  assert.equal(p.band.children.length, 1, "too short: stays in the band");
+  assert.equal(p.dockBox.hidden, true);
+  assert.ok(!p.told.some(([, h]) => h > 0), "no room reserved when it never fit");
+  // exact fit boundary: 120 + 8 + 180 = 308 (307 still in band, 308 docks)
+  p.frames.chat.rect = { left: 300, top: 0, right: 1000, bottom: 307, width: 700, height: 307 };
+  p.ui.placeDock();
+  assert.equal(p.band.children.length, 1, "1 px short still stays in band");
+  assert.equal(p.dockBox.hidden, true);
+  p.frames.chat.rect = { left: 300, top: 0, right: 1000, bottom: 308, width: 700, height: 308 };
+  p.ui.placeDock();
+  assert.equal(p.band.children.length, 0, "grew to fit: moved out of band");
+  assert.equal(p.dockBox.hidden, false, "and into the dock");
+  assert.equal(p.dockBox.children[0].dataset.id, ASK);
+  assert.deepEqual(p.told.at(-1), ["chat", 188]);
+  // shrinking the window again moves the docked card back to the band and closes the room
+  p.frames.chat.rect = { left: 300, top: 0, right: 1000, bottom: 280, width: 700, height: 280 };
+  p.ui.placeDock();
+  assert.equal(p.band.children.length, 1, "shrunk too short: back in band");
+  assert.equal(p.dockBox.hidden, true);
+  assert.deepEqual(p.told.at(-1), ["chat", 0], "room closed");
+});
+
+test("only the pressed action shows busy: Decline spins Decline, not Save to Vault", (t) => {
+  const p = page(t, [ask()]);
+  const btn = (label) => walk(p.dockBox).find((n) => n.tag === "button" && n.textContent === label);
+  btn("Decline").onclick();
+  assert.equal(btn("Decline").classList.contains("busy"), true, "Decline shows busy");
+  assert.equal(btn("Save to Vault").classList.contains("busy"), false, "Save to Vault does not spin");
+  assert.equal(btn("Decline").disabled, true);
+  assert.equal(btn("Save to Vault").disabled, true);
+  // fresh page: Save to Vault spins only Save to Vault
+  const p2 = page(t, [ask()]);
+  const btn2 = (label) => walk(p2.dockBox).find((n) => n.tag === "button" && n.textContent === label);
+  p2.dockBox.querySelector("input").value = "github_pat_x";
+  btn2("Save to Vault").onclick();
+  assert.equal(btn2("Save to Vault").classList.contains("busy"), true, "Save to Vault shows busy");
+  assert.equal(btn2("Decline").classList.contains("busy"), false, "Decline does not spin");
 });
