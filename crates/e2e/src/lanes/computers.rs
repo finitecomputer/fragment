@@ -1786,6 +1786,16 @@ fn crash_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str) 
     let settled = s.eventually(Duration::from_secs(20), || runs(s, api, c.owner, c.owner_id, c.id) == once);
     let ran = runs(s, api, c.owner, c.owner_id, c.id);
     s.ok(CRASH_CHECKS[3], answered && settled, format!("{before:?} -> {ran:?}; {:?}", replied(seq_of(&fetch)).map(|r| r["body"]["text"].clone())));
+    // its model call's line names its computer and agent (FIN-1065: a call's
+    // computer was known nowhere in the logs), and its charge's its agent
+    let lines: Vec<Value> = super::vault::logs(s).lines().filter_map(|l| l.find('{').map(|at| &l[at..])).filter_map(|l| serde_json::Deserializer::from_str(l).into_iter::<Value>().next().and_then(Result::ok)).collect();
+    let called = lines.iter().find(|v| v["egress"] == "model" && v["computer"] == c.id && v["path"] == "/api/models/v1/chat/completions").cloned().unwrap_or(Value::Null);
+    let charged = lines.iter().find(|v| v["event"] == "model.settled" && v["agent"] == c.identity).cloned().unwrap_or(Value::Null);
+    s.ok(
+        "its model call's log line names its computer and its agent fragment, the call's status and its time; its charge's line names its agent's identity",
+        called["agent"] == c.agent && called["status"] == 200 && called["ms"].is_i64() && charged["ref"].is_string(),
+        json!({ "called": called, "charged": charged }),
+    );
     // its work's end is saved, awake: the save a crash now wakes from
     let last_at = [&think, &fetch].iter().filter_map(|r| replied(seq_of(r)).and_then(|x| x["at"].as_i64())).max().unwrap_or(i64::MAX);
     let said_at = [&think, &fetch].iter().filter_map(|r| r.body["record"]["at"].as_i64()).max().unwrap_or(i64::MAX);
