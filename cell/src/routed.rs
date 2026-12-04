@@ -544,7 +544,7 @@ const PROBE_HEADER: &str = "x-fragment-probe";
 /// at a deploy), and an object of each other class named for the probe, a
 /// name no fragment, person or computer has (`__`). One that never existed
 /// is made by the probe, its schema's steps run and nothing more.
-const PROBED: [(&str, &str, &str); 9] = [
+const PROBED: [(&str, &str, &str); 10] = [
     ("Registry", "REGISTRY", crate::registry::NAME),
     ("Principal", "PRINCIPAL", "__probe"),
     ("Ledger", "LEDGER", "__probe"),
@@ -556,6 +556,8 @@ const PROBED: [(&str, &str, &str); 9] = [
     ("Migrations", "MIGRATIONS", crate::migrations::NAME),
     // a SimpleX door's (cell/door.mjs): JavaScript, its own release check
     ("SimplexDoor", "SIMPLEX_DOOR", "__probe"),
+    // a Finite Agent's own Durable Object (cell/src/finite_agent/object.rs)
+    ("FiniteAgent", "FINITE_AGENT", "__probe"),
 ];
 
 /// An object's answer to a deploy's probe, the second thing its `fetch`

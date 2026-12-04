@@ -840,6 +840,38 @@ pub fn transaction_sync<T: 'static>(state: &JsValue, f: impl FnOnce() -> CellRes
     }
 }
 
+/// Synchronous `storage.transactionSync` for a borrowed `FnMut` callback (used
+/// by `finite_agent::sql::Sql::atomically`). `transactionSync` runs its
+/// callback synchronously before returning, so the raw pointer never escapes.
+#[cfg(feature = "finite_agent")]
+pub fn transaction_sync_mut(state: &JsValue, f: &mut dyn FnMut() -> std::result::Result<(), String>) -> std::result::Result<(), String> {
+    let storage = get(state, "storage").map_err(|e| e.message)?;
+    let ptr: *mut (dyn FnMut() -> std::result::Result<(), String> + '_) = f;
+    let ptr: *mut (dyn FnMut() -> std::result::Result<(), String> + 'static) = unsafe { std::mem::transmute(ptr) };
+    let slot: std::rc::Rc<std::cell::RefCell<Option<std::result::Result<(), String>>>> = std::rc::Rc::default();
+    let out = slot.clone();
+    let body = Closure::once(move || -> Result<JsValue, JsValue> {
+        // SAFETY: `storage.transactionSync` invokes this closure synchronously
+        // before returning to `transaction_sync_mut`, while `f` is live.
+        let answer = unsafe { (*ptr)() };
+        let failed = answer.is_err();
+        *out.borrow_mut() = Some(answer);
+        if failed {
+            return Err(thrown("rolled back"));
+        }
+        Ok(JsValue::UNDEFINED)
+    });
+    let ran = call(&storage, "transactionSync", &[body.as_ref().clone()]);
+    let answered = slot.borrow_mut().take();
+    match (ran, answered) {
+        (Ok(_), Some(Ok(()))) => Ok(()),
+        (Err(_), Some(Err(e))) => Err(e),
+        (Err(e), _) => Err(format!("transactionSync: {}", js_message(&e))),
+        (Ok(_), Some(Err(_))) => unreachable!("transactionSync returned past a callback that threw"),
+        (Ok(_), None) => unreachable!("transactionSync returned without running its callback"),
+    }
+}
+
 /// `env.AI.run(model, input, {gateway, returnRawResponse: true})`: the
 /// model's answer as the vendor sent it, through the named AI Gateway
 /// (spike S4: the binding is pre-authenticated, so the Worker holds no

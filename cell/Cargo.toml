@@ -25,6 +25,10 @@ search_index = []
 # The Computer's own Wasm module in the cell's Worker, into build/computer,
 # which cell/entry.mjs imports at its first object.
 computer = []
+# FiniteAgent's own Wasm module in the cell's Worker, into
+# build/finite-agent, which cell/entry.mjs imports at its first object.
+# Optional `finite-agent` dep stays compiled out of cell/admin/search_index/computer.
+finite_agent = ["dep:finite-agent"]
 
 [dependencies]
 # 0.8.5, not 0.8.6: 0.8.6 is younger than the two-week dependency cooldown.
@@ -48,6 +52,13 @@ fragment-proto = { path = "../crates/proto" }
 fragment-nip98 = { path = "../crates/nip98", features = ["signer"] }
 fragment-core = { path = "../crates/core" }
 fragment-templates = { path = "../crates/templates" }
+finite-agent = { path = "../crates/finite-agent", optional = true }
+
+# Temporary patch until aaif-goose/goose#14037 lands in oi-kit-provider-types:
+# gates `reqwest/stream` off wasm32 so wasm-streams 0.5 does not collide with
+# worker = "=0.8.5" (wasm-streams 0.6).
+[patch.crates-io]
+oi-kit-provider-types = { git = "https://github.com/futurepaul/goose", rev = "66ac079be33b685fe998ff3716ff027b5df4a9c1" }
 
 [profile.release]
 lto = true

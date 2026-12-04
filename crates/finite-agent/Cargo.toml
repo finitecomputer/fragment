@@ -1,0 +1,26 @@
+[package]
+name = "finite-agent"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+description = "Core runtime for Finite Agent: oi-kit StateMachine loop, Hybrid DO-SQLite memory, SSE streaming provider, and codemode prompt/SDK (zero Fragment or Workers dependencies)."
+
+# Intentionally zero `fragment-*` and zero `worker` dependencies so this crate
+# compiles identically on host and wasm32-unknown-unknown and can be extracted
+# standalone (e.g. finitecomputer/finite-agent) at any time.
+[dependencies]
+oi-kit-agent = { version = "0.1.0-alpha.16", default-features = false }
+oi-kit-provider-types = { version = "0.1.0-alpha.16", default-features = false }
+anyhow = "1"
+async-trait = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["std", "now"] }
+futures = { version = "0.3", default-features = false, features = ["std"] }
+rmcp = { version = "3.9", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", default-features = false, features = ["sync"] }
+tokio-util = { version = "0.7", default-features = false }
+
+[dev-dependencies]
+rusqlite = { version = "0.41", features = ["bundled"] }
+tokio = { version = "1", features = ["rt", "macros"] }

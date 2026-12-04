@@ -116,7 +116,9 @@
       // The finite.computer move: one object, removable with it (migrations.rs).
       { "name": "MIGRATIONS", "class_name": "Migrations" },
       // A SimpleX door: one object per door, by its name (door.mjs).
-      { "name": "SIMPLEX_DOOR", "class_name": "SimplexDoor" }
+      { "name": "SIMPLEX_DOOR", "class_name": "SimplexDoor" },
+      // A Finite Agent: one isolated DO-SQLite memory and loop per agent (finite_agent.rs).
+      { "name": "FINITE_AGENT", "class_name": "FiniteAgent" }
     ]
   },
   // Restarted at the move to Cloudflare: nothing on celld migrates
@@ -129,6 +131,7 @@
     { "tag": "v2", "new_sqlite_classes": ["SearchIndex"] },
     { "tag": "v3", "new_sqlite_classes": ["Vault"] },
     { "tag": "v4", "new_sqlite_classes": ["Migrations"] },
-    { "tag": "v5", "new_sqlite_classes": ["SimplexDoor"] }
+    { "tag": "v5", "new_sqlite_classes": ["SimplexDoor"] },
+    { "tag": "v6", "new_sqlite_classes": ["FiniteAgent"] }
   ]
 }
