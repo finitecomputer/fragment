@@ -2,7 +2,7 @@
 
 Have everything here ready before you start [install.md](install.md).
 Most of it is ordering hardware, setting up accounts, and four decisions
-that are yours to make.
+that are yours to make, with a fifth you can leave for later.
 
 ## Decisions you make
 
@@ -80,6 +80,16 @@ Each place needs room for about one copy of the box's data, plus what
 changes each day. Backups are kept for 7 days, then weekly for 5 weeks,
 then monthly for a year. [operate.md](operate.md#backups) says how they
 run.
+
+### Webhooks and Slack
+
+Decide whether outside services may deliver events to your apps:
+**webhooks**, which Slack needs to bring agents into your team's Slack,
+and which GitHub, Linear and others use. It's off unless you turn on the
+**public inbox**: one public name, such as `inbox.tail1234.ts.net`, that takes
+deliveries to apps' inboxes and nothing else. You can turn it on at any
+time after the install. [webhooks.md](webhooks.md) says what it opens,
+and how.
 
 ## Hardware
 

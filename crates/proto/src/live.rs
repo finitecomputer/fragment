@@ -119,7 +119,10 @@ pub enum LiveOut {
     /// page that frames it with its person's session, whose messages a
     /// framed page may take: docs/api.md, The shell), and everyone on the
     /// page who shares presence; and what a message of the person's may
-    /// carry (add-only: absent from an older platform).
+    /// carry (add-only: absent from an older platform). `inbox`: the origin
+    /// outside senders reach apps' inboxes at, where it is not the
+    /// platform's (a self-hosted box's public inbox; add-only, and absent
+    /// where senders use the platform's).
     Hello {
         id: String,
         principal: String,
@@ -129,6 +132,9 @@ pub enum LiveOut {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
         limits: Option<crate::UploadLimits>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+        inbox: Option<String>,
     },
     /// A record of a channel: one of a page, or a new one while live.
     Record(#[serde(deserialize_with = "record_through_value")] ChannelRecord),
@@ -351,6 +357,7 @@ mod tests {
                     platform: "https://fragment.club".into(),
                     presence: vec![Present { id: "cd".into(), principal: "id:y".into(), data: json!({ "name": "paul" }) }],
                     limits: Some(crate::UploadLimits { upload_max_bytes: 100_000, files_per_message: 8, store_part_bytes: None }),
+                    inbox: None,
                 },
                 json!({ "type": "hello", "id": "ab", "principal": "anon:x", "role": "public", "platform": "https://fragment.club", "presence": [{ "id": "cd", "principal": "id:y", "data": { "name": "paul" } }], "limits": { "uploadMaxBytes": 100_000, "filesPerMessage": 8 } }),
             ),
