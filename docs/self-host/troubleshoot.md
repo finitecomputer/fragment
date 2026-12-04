@@ -281,18 +281,30 @@ nginx server ([Step 8](install.md#step-8-the-front-door)). Then set
 The agent's chat says its computer restarted, and that changes made
 before it stopped weren't kept.
 
-**Cause:** the computer itself stopped before it was saved. Fragment
-restarting or crashing doesn't do that: a computer running then keeps
+**Cause:** the computer stopped before it was saved. Fragment restarting
+or crashing doesn't do that by itself: a computer running then keeps
 running, and its agent takes it back when Fragment starts again. What
-stops one is the box or its Mac restarting or losing power
-([operate.md](operate.md#after-a-mac-restarts)), or the engine
-restarting (below). The work lost is what the computer did since its
-last save, which an awake computer makes at least every 30 minutes.
+stops one unsaved:
+
+- the box or its Mac restarting or losing power
+  ([operate.md](operate.md#after-a-mac-restarts));
+- the engine restarting (below);
+- its saves failing for 30 minutes, the longest a computer runs unsaved.
+
+The work lost is what the computer did since its last save. See what the
+last stop said of it, in the box:
+
+```sh
+journalctl -u fragment-box -o cat | grep 'fragment-box stop'
+```
+
+`not saved`, `failed` or `timed out` beside that computer says why its
+save didn't finish.
 
 **Fix:** none for the work already lost. A UPS keeps a power cut from
-reaching the box ([prepare.md](prepare.md)). If none of those happened,
-send Finite the end of Fragment's log
-(`journalctl -u fragment-box -n 200`).
+reaching the box ([prepare.md](prepare.md)). For saves that fail, send
+Finite the stop's lines and the end of Fragment's log (`journalctl -u
+fragment-box -n 200`).
 
 ### Every awake agent stopped at once
 

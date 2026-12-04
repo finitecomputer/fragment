@@ -4457,7 +4457,10 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
     // whose first look is its takeover's: lesson 6), its wake destroys that
     // container and starts afresh, from its newest save (FIN-1077). On
     // celld's krun engine the lane starts that container itself, by the
-    // computer's name, as a crash would have left it.
+    // computer's name, as a crash would have left it. It proves the
+    // computer's choice alone: dev's celld still reaps at a restart, so
+    // that a box keeps a running computer is crates/box's tests' and a
+    // real box's kill test's to prove.
     let stale_label = "an asleep computer never takes over a stale container running in its name: after a crash of the platform, its wake destroys that container and starts afresh, from its newest save";
     let api = if !s.on_celld() {
         s.skip(stale_label, "only celld's krun engine lets the lane start a container in a computer's name: on workerd its containers are wrangler's");
