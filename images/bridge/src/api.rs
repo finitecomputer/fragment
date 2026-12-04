@@ -514,6 +514,14 @@ fn encode(s: &str) -> String {
 }
 
 /// A refusal's answer: its status and `{error, message}`.
+/// A call the platform never answered: counted for its next read of the
+/// view (`reach::failed`), its words its error's and its sources'.
+fn unanswered(e: &(dyn std::error::Error + 'static)) -> ApiError {
+    let words = crate::reach::words(e);
+    crate::reach::failed(&words);
+    ApiError::Transport(words)
+}
+
 fn refused(status: StatusCode, bytes: &[u8]) -> ApiError {
     let v: Value = serde_json::from_slice(bytes).unwrap_or(Value::Null);
     ApiError::Refused {
@@ -563,7 +571,7 @@ impl Api {
         };
         let req = req.body(whole(body)).map_err(|e| ApiError::Transport(e.to_string()))?;
         let call = async {
-            let res = self.client.request(req).await.map_err(|e| ApiError::Transport(e.to_string()))?;
+            let res = self.client.request(req).await.map_err(|e| unanswered(&e))?;
             let status = res.status();
             let bytes = Limited::new(res.into_body(), max).collect().await.map_err(|e| {
                 if e.downcast_ref::<http_body_util::LengthLimitError>().is_some() {
@@ -589,7 +597,7 @@ impl Api {
     /// `ANSWER_MAX_BYTES`) as `Refused`.
     async fn head_of(&self, req: Request<ReqBody>, path: &str) -> Result<Response<Incoming>, ApiError> {
         let res = match tokio::time::timeout(Duration::from_millis(limits::HTTP_TIMEOUT_MS), self.client.request(req)).await {
-            Ok(r) => r.map_err(|e| ApiError::Transport(e.to_string()))?,
+            Ok(r) => r.map_err(|e| unanswered(&e))?,
             Err(_) => return Err(ApiError::Transport(format!("{path}: no answer in {} ms", limits::HTTP_TIMEOUT_MS))),
         };
         if res.status().is_success() {
@@ -620,12 +628,14 @@ impl Api {
     /// has (`disk::query`: the start line's numbers).
     pub async fn computer(&self, simplex: bool) -> Result<Computer, ApiError> {
         let disk = crate::disk::query();
-        let query: Vec<&str> = [if simplex { "simplex=1" } else { "" }, disk.as_str()].into_iter().filter(|q| !q.is_empty()).collect();
+        let (reach, told) = crate::reach::query();
+        let query: Vec<&str> = [if simplex { "simplex=1" } else { "" }, disk.as_str(), reach.as_str()].into_iter().filter(|q| !q.is_empty()).collect();
         let path = if query.is_empty() { "/api/computer".to_string() } else { format!("/api/computer?{}", query.join("&")) };
         let c: Computer = self.json(Method::GET, &path, None, None).await?;
         if !disk.is_empty() {
             crate::disk::said();
         }
+        crate::reach::said(told);
         if c.agents.len() > limits::AGENTS_MAX {
             return Err(ApiError::Decode(format!("{} agents; a computer runs at most {}", c.agents.len(), limits::AGENTS_MAX)));
         }

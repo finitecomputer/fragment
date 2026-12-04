@@ -517,6 +517,15 @@ public name the guest reaches (the agent's own web, and a connection's or
 operator key's provider, whose credential the swap adds by the TLS server
 name).
 
+The guest tells the platform what came of it, on its next read of its
+view (`fragment_bridge::reach`): the pin, its check (`failing` after its
+first round goes unanswered, `down` once it gives up: public DNS not
+answering from where it runs, so its agent's web may not work either),
+and how many of its bridge's own calls to the platform got no answer,
+lookups among them, each logged in a line naming the computer. On
+2026-12-04 a guest that could not reach the platform said so only to
+itself.
+
 ### Its process
 
 - The entrypoint is PID 1 in a PID namespace of its own
@@ -1203,6 +1212,13 @@ sleep answers within 14 minutes.
     `diskMountMs`, `diskMisses` and `diskRefetches` (each a number, any
     left out), what its mount did, which the start's line takes from its
     first read.
+  - `GET /api/computer` with `pin` (`pinned`, `theirs` or `unpinned`)
+    and `dns` (`ok`, `repinned`, `failing` or `down`) when either changed,
+    and `failed` and `lookups` (numbers) when its own calls to the
+    platform got no answer since its last read, a lookup's failure among
+    them: what it says of reaching the platform (above, "The platform's
+    names"), which the route logs in one line naming the computer
+    (`"guest": "reach"`).
 - **A wake subscription**: `{channel, wake: true}` (in place of `url`),
   sent as an agent to `POST /f/<fragment>/api/subscriptions`, wakes the
   computer on each new record from anyone but that computer's own agents.

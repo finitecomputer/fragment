@@ -172,6 +172,15 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
             // start line"): each a number, or left out
             let number = |key: &str| url.query_pairs().find(|(k, _)| k == key).and_then(|(_, v)| v.parse::<u64>().ok());
             let disk = calls::GuestDisk { mount_ms: number("diskMountMs"), misses: number("diskMisses"), refetches: number("diskRefetches") };
+            // what its guest says of reaching the platform (FIN-1065): its
+            // names' pin and its DNS check, as changed, and its calls that
+            // got no answer since its last read; one line, its words its own
+            let word = |key: &str, words: &[&'static str]| url.query_pairs().find(|(k, _)| k == key).and_then(|(_, v)| words.iter().copied().find(|w| *w == v));
+            let (pin, dns) = (word("pin", &["pinned", "theirs", "unpinned"]), word("dns", &["ok", "repinned", "failing", "down"]));
+            let (failed, lookups) = (number("failed"), number("lookups"));
+            if pin.is_some() || dns.is_some() || failed.is_some() {
+                console_log!("{}", json!({ "computer": computer, "guest": "reach", "pin": pin, "dns": dns, "failed": failed, "lookups": lookups }));
+            }
             // its view, passed on to its guest as the computer wrote it
             return crate::json_response::json_bytes(bytes(env, computer, &calls::Guest { simplex, disk, epoch }).await?);
         }

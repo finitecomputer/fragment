@@ -31,6 +31,11 @@ use crate::net::Backoff;
 pub const HOSTS: &str = "/etc/hosts";
 /// The resolvers' file, read by `check`.
 pub const RESOLV_CONF: &str = "/etc/resolv.conf";
+/// What the pin and its check came to, `{pin, dns}`, which the bridge
+/// tells the platform on its next read of its view (`reach`): written by
+/// whichever program pins (Hermes' pre-init and its `pin-check`, the
+/// stub's PID 1).
+pub const STATE: &str = "/run/fragment-hosts.json";
 /// Where the start says to pin them: an IPv4 address.
 pub const PIN_ENV: &str = "FRAGMENT_INTERNAL_PIN";
 /// Every name the platform intercepts for a computer's guest: its egress
@@ -136,16 +141,28 @@ pub fn pin_at(path: &Path, addr: Option<Ipv4Addr>) -> std::io::Result<Pin> {
     Ok(pin)
 }
 
+/// Records `key` (`pin` or `dns`) as `word` (one of `reach::PINS` or
+/// `reach::CHECKS`) in `STATE`, beside the other; a write that fails is
+/// left unsaid.
+fn record(key: &str, word: &'static str) {
+    let mut v: serde_json::Value = std::fs::read_to_string(STATE).ok().and_then(|t| serde_json::from_str(&t).ok()).filter(serde_json::Value::is_object).unwrap_or_else(|| serde_json::json!({}));
+    v[key] = serde_json::json!(word);
+    let _ = std::fs::write(STATE, v.to_string());
+}
+
 /// The start's pin (`PIN_ENV`), written at once, said: what the image's
 /// first program does, before anything looks a name up. Its address, when
 /// pinned, for `check`.
 pub fn pin_from_env() -> Option<Ipv4Addr> {
+    // a start's own state: a snapshot's carries its last
+    let _ = std::fs::remove_file(STATE);
     let asked = match std::env::var(PIN_ENV).ok().filter(|v| !v.trim().is_empty()) {
         None => None,
         Some(v) => match address(&v) {
             Ok(a) => Some(a),
             Err(why) => {
                 ev!("hosts.unpinned", { "error": why });
+                record("pin", "unpinned");
                 return None;
             }
         },
@@ -153,15 +170,18 @@ pub fn pin_from_env() -> Option<Ipv4Addr> {
     match pin_at(Path::new(HOSTS), asked) {
         Ok(Pin::Pinned(a)) => {
             ev!("hosts.pinned", { "address": a.to_string(), "names": NAMES });
+            record("pin", "pinned");
             Some(a)
         }
         Ok(Pin::Unasked) => None,
         Ok(Pin::Theirs(name)) => {
             ev!("hosts.theirs", { "name": name });
+            record("pin", "theirs");
             None
         }
         Err(e) => {
             ev!("hosts.unpinned", { "error": e.to_string() });
+            record("pin", "unpinned");
             None
         }
     }
@@ -279,6 +299,7 @@ pub async fn check(pin: Ipv4Addr) {
     let servers: Vec<SocketAddr> = resolvers(&std::fs::read_to_string(RESOLV_CONF).unwrap_or_default()).into_iter().map(|ip| SocketAddr::new(ip, 53)).collect();
     if servers.is_empty() {
         ev!("hosts.unchecked", { "address": pin.to_string(), "why": "resolv.conf names no resolver" });
+        record("dns", "down");
         return;
     }
     let mut backoff = Backoff::default();
@@ -289,8 +310,10 @@ pub async fn check(pin: Ipv4Addr) {
             let ms = t0.elapsed().as_millis() as u64;
             if answer == pin {
                 ev!("hosts.checked", { "address": pin.to_string(), "tries": tries, "ms": ms });
+                record("dns", "ok");
                 return;
             }
+            record("dns", "repinned");
             match pin_at(Path::new(HOSTS), Some(answer)) {
                 Ok(Pin::Pinned(_)) => ev!("hosts.repinned", { "from": pin.to_string(), "to": answer.to_string(), "tries": tries, "ms": ms }),
                 Ok(other) => ev!("hosts.repinned", { "from": pin.to_string(), "to": answer.to_string(), "left": format!("{other:?}") }),
@@ -300,7 +323,13 @@ pub async fn check(pin: Ipv4Addr) {
         }
         if t0.elapsed() >= Duration::from_millis(CHECK_MS_MAX) {
             ev!("hosts.unchecked", { "address": pin.to_string(), "tries": tries, "why": "no resolver answered" });
+            record("dns", "down");
             return;
+        }
+        // public DNS not answering from where it runs: said at once, as
+        // the platform's names go on through the pin
+        if tries == 1 {
+            record("dns", "failing");
         }
         tokio::time::sleep(Duration::from_millis(backoff.next_ms())).await;
     }
