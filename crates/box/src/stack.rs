@@ -66,7 +66,11 @@ const DEFAULT_PLAN: &str = "seat";
 /// - `openbao/`: OpenBao's data and its seal key;
 /// - `node/`: the cell's project as celld runs it, every person's data in
 ///   `node/.celld/dev`, the release's cell linked in as `node/cell`;
-/// - `logs/`: each start's node log.
+/// - `logs/`: each start's node log;
+/// - `asleep-at-stop.json`: whose computers the last stop put to sleep, until
+///   a start wakes them (`stop`, `wake_slept`), and its lock;
+/// - `public-inbox.sock`: the public inbox's socket, while the box runs with
+///   one (`config::PublicInbox`).
 ///
 /// Back all of it up, with the box stopped. Only `logs/` can be lost.
 pub struct State {
@@ -88,6 +92,12 @@ impl State {
     }
     pub fn operator_key(&self) -> PathBuf {
         self.secrets().join("operator-key")
+    }
+    pub fn asleep_at_stop(&self) -> PathBuf {
+        self.root.join("asleep-at-stop.json")
+    }
+    pub fn public_inbox(&self) -> PathBuf {
+        self.root.join(crate::config::PUBLIC_INBOX_SOCKET)
     }
 
     /// Makes its directories, refusing a state directory inside a release
@@ -267,7 +277,9 @@ pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
         operator_key_values: vec![],
         connection_secret_values: vec![],
         swap_upstream: None,
-        connectors: Some(devstack::celld::connectors()),
+        // Slack only with the public inbox, its events' one way in
+        connectors: Some(devstack::celld::connectors(config.public_inbox.is_some())),
+        inbox_url: config.public_inbox.as_ref().map(|p| p.url.clone()),
         // set once OpenBao runs (`run`)
         secrets: devstack::Secrets::Vars,
     };
@@ -494,6 +506,19 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
             return Err(e);
         }
     };
+    // the public inbox, when its operator turned it on, once the node holds
+    // the platform's port (so no delivery reaches anything else there), and
+    // after a start that refused nothing it serves (a second run fails on
+    // the node's ports first). Until then a sender's delivery finds no
+    // socket and Funnel answers it 502, which the sender sends again. One
+    // that won't start leaves the box serving its tailnet, and says why
+    let inbox = match public_inbox(config, &state) {
+        Ok(inbox) => inbox,
+        Err(e) => {
+            println!("fragment-box: the public inbox did not start, so outside senders' deliveries are refused: {e:#}");
+            None
+        }
+    };
     println!("fragment-box {}: ready in {took:.1?} at {} (its front door: {})", release.manifest.version, config.platform_url, node.base);
     println!("  release:   {} ({}, schema {}, {})", release.dir.display(), release.manifest.commit, release.manifest.schema, release.manifest.celld);
     println!("  sign-in:   the identity door at {} (127.0.0.1:{}), signing people in at {}", config.door_url, config.ports.door, config.provider.issuer);
@@ -504,14 +529,49 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     println!("  handlers:  up to {HANDLER_BUDGET_S} s each (a request's starts, each one alarm's wall, and a minute)");
     println!("  code:      {} (org {})", config.codestore.url, config.codestore.org);
     println!("  state:     {}", state.root.display());
+    match (&config.public_inbox, &inbox) {
+        (Some(p), Some(i)) => println!("  inbox:     public at {}: POST /api/f/<name>/inbox alone, through {}", p.url, i.socket().display()),
+        (Some(p), None) => println!("  inbox:     public at {} did not start (above): outside senders are refused", p.url),
+        (None, _) => println!("  inbox:     tailnet only (no public_inbox)"),
+    }
     println!("  node log:  {}", node.log.display());
+    // what the box's last stop put to sleep, woken beside the watch below
+    let (waking, platform) = (State { root: config.state_dir.clone() }, config.platform_url.clone());
+    std::thread::Builder::new().name("wake".into()).spawn(move || match wake_slept(&waking, &platform) {
+        Ok(lines) => lines.iter().for_each(|l| println!("fragment-box: {l}")),
+        Err(e) => println!("fragment-box: could not wake what the last stop put to sleep: {e:#}"),
+    })?;
     // until a stop is asked for, or the node or OpenBao ends by itself,
     // which fails the run, whatever its status (devstack's watch.rs)
     let end = devstack::watch::until_end(node, Some(&mut bao), interrupt)?;
     let removed = tools.engine.remove(&state.node())?;
     println!("fragment-box: {}; removed {removed} computers it left", end.line());
     drop(bao);
+    drop(inbox);
     end.result()
+}
+
+/// What `check` says of the public inbox.
+fn check_line(config: &Config) -> String {
+    let state = State { root: config.state_dir.clone() };
+    match &config.public_inbox {
+        Some(p) => format!("public inbox at {}: POST /api/f/<name>/inbox alone, through {}", p.url, state.public_inbox().display()),
+        None => "public inbox off: the box takes nothing from outside its tailnet".into(),
+    }
+}
+
+/// The public inbox's proxy (`fragment_devstack::public_inbox`) on the
+/// state directory's socket, in front of the node's front door, when the
+/// config turns it on.
+pub fn public_inbox(config: &Config, state: &State) -> Result<Option<devstack::public_inbox::PublicInbox>> {
+    let Some(_) = &config.public_inbox else { return Ok(None) };
+    let opts = devstack::public_inbox::Options {
+        socket: state.public_inbox(),
+        upstream_port: config.ports.platform,
+        platform_url: config.platform_url.clone(),
+        limits: devstack::public_inbox::Limits::BOX,
+    };
+    devstack::public_inbox::PublicInbox::start(opts).map(Some).context("the public inbox")
 }
 
 /// What a started box runs: its node, ready, and beside it OpenBao, the
@@ -566,32 +626,210 @@ fn start(config: &Config, release: &Release, state: &State, tools: &devstack::ce
     }
 }
 
+/// How long `stop` waits for the cell: its sleeps' own bound (14 minutes:
+/// admin/running.rs `SLEEP_WAIT_MS`) and a margin, inside the unit's stop
+/// bound (`TimeoutStopSec`, 15 minutes: install.md Step 11), which celld's
+/// own stop then fits.
+pub const STOP_WAIT: Duration = Duration::from_secs(14 * 60 + 30);
+/// How long `run`'s wake of what the stop put to sleep is waited for: a
+/// start's deadline (admin/running.rs `WAKE_WAIT_MS`) and a margin.
+pub const WAKE_WAIT: Duration = Duration::from_secs(15 * 60 + 30);
+
+/// What became of the box's running computers at `stop`: one line each,
+/// and whether every one was saved.
+pub struct Stopped {
+    pub lines: Vec<String>,
+    pub all_saved: bool,
+}
+
+/// `fragment-box stop`, the unit's `ExecStop`, which runs before its stop
+/// signal reaches celld: the cell puts every running computer to sleep as
+/// its owner would (`POST /api/admin/computers/sleep-running`), so what
+/// each did since its last save is saved. Those it put to sleep are kept
+/// in the state's `asleep-at-stop.json`, for `run` to wake once the box is
+/// up again (`wake_slept`). A box whose platform does not answer runs no
+/// computer: nothing to save.
+pub fn stop(config: &Config) -> Result<Stopped> {
+    let state = State { root: config.state_dir.clone() };
+    let url = format!("{}/api/admin/computers/sleep-running", config.platform_url.trim_end_matches('/'));
+    let answer = match operator_post(&state, &url, b"", STOP_WAIT) {
+        Ok(a) => a,
+        Err(e) if e.downcast_ref::<reqwest::Error>().is_some_and(reqwest::Error::is_connect) => {
+            return Ok(Stopped { lines: vec![format!("{url} does not answer: Fragment runs no computer to save")], all_saved: true });
+        }
+        Err(e) => return Err(e),
+    };
+    let computers = answer["computers"].as_array().cloned().unwrap_or_default();
+    // with those a stop before put to sleep, if no start woke them since
+    change_asleep(&state, |mut people| {
+        people.extend(computers.iter().filter_map(|c| c["person"].as_str()).map(str::to_string));
+        people.sort();
+        people.dedup();
+        people
+    })?;
+    let mut lines = vec![format!("{} running computer{} put to sleep in {} ms", computers.len(), if computers.len() == 1 { "" } else { "s" }, answer["ms"])];
+    let mut all_saved = true;
+    for c in &computers {
+        let outcome = c["outcome"].as_str().unwrap_or("?");
+        all_saved &= outcome == "saved";
+        let what = match (outcome, c["save"].as_u64(), c["why"].as_str()) {
+            ("saved", Some(n), _) => format!("saved (save {n})"),
+            (o, _, Some(why)) => format!("{} ({why})", o.replace('_', " ")),
+            (o, _, None) => o.replace('_', " "),
+        };
+        // put to sleep a second time: it had started again meanwhile
+        let again = if c["again"] == true { ", put to sleep again after it started again" } else { "" };
+        lines.push(format!("{} of {}: {what}{again}", c["computer"].as_str().unwrap_or("?"), c["person"].as_str().unwrap_or("?")));
+    }
+    Ok(Stopped { lines, all_saved })
+}
+
+/// The people whose computers a stop put to sleep, and no start woke yet.
+fn asleep_at_stop(state: &State) -> Result<Vec<String>> {
+    let path = state.asleep_at_stop();
+    let bytes = match fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    #[derive(serde::Deserialize)]
+    struct Asleep {
+        people: Vec<String>,
+    }
+    let asleep: Asleep = serde_json::from_slice(&bytes).with_context(|| format!("{} holds {{\"people\": [...]}}", path.display()))?;
+    Ok(asleep.people)
+}
+
+/// The list of `asleep_at_stop` changed by `change`, one change at a time
+/// (a stop's, and a start's wake, which may overlap: a lock beside it),
+/// written whole, or removed once empty.
+fn change_asleep(state: &State, change: impl FnOnce(Vec<String>) -> Vec<String>) -> Result<()> {
+    let lock = state.root.join("asleep-at-stop.lock");
+    let held = fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(&lock).with_context(|| format!("open {}", lock.display()))?;
+    // waits on the other's read and write alone (no call is made holding it)
+    held.lock().with_context(|| format!("lock {}", lock.display()))?;
+    let people = change(asleep_at_stop(state)?);
+    let path = state.asleep_at_stop();
+    match people.is_empty() {
+        true if path.exists() => fs::remove_file(&path).with_context(|| format!("remove {}", path.display())),
+        true => Ok(()),
+        false => write_private(&path, &serde_json::to_vec(&json!({ "people": people }))?),
+    }
+}
+
+/// `bytes` written to `path` whole (a file beside it, then renamed), 0600.
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    let next = path.with_extension("next");
+    let mut f = fs::OpenOptions::new().create(true).truncate(true).write(true).mode(0o600).open(&next).with_context(|| format!("write {}", next.display()))?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    fs::rename(&next, path).with_context(|| format!("rename {} to {}", next.display(), path.display()))
+}
+
+/// Once the box is up again (`run`), the computers its stop put to sleep
+/// woken, as their owners wake them (`POST /api/admin/computers/wake`),
+/// from the saves that stop made: what ran before the stop runs again, an
+/// agent's interrupted turn among it. Once the cell answered, those it
+/// woke leave the list; the rest stay on it for the next start, with any a
+/// stop added meanwhile; it stays whole when the cell did not answer. A
+/// line each.
+pub fn wake_slept(state: &State, platform_url: &str) -> Result<Vec<String>> {
+    let people = asleep_at_stop(state)?;
+    if people.is_empty() {
+        return Ok(vec![]);
+    }
+    let url = format!("{}/api/admin/computers/wake", platform_url.trim_end_matches('/'));
+    let answer = operator_post(state, &url, &serde_json::to_vec(&json!({ "people": people }))?, WAKE_WAIT)?;
+    let computers = answer["computers"].as_array().cloned().unwrap_or_default();
+    let woke: std::collections::BTreeSet<&str> = computers.iter().filter(|c| c["outcome"] == "awake").filter_map(|c| c["person"].as_str()).collect();
+    change_asleep(state, |people| people.into_iter().filter(|p| !woke.contains(p.as_str())).collect())?;
+    Ok(computers
+        .iter()
+        .map(|c| {
+            let why = c["why"].as_str().map(|w| format!(" ({w})")).unwrap_or_default();
+            format!("woke {} of {}: {}{why}", c["computer"].as_str().unwrap_or("?"), c["person"].as_str().unwrap_or("?"), c["outcome"].as_str().unwrap_or("?").replace('_', " "))
+        })
+        .collect())
+}
+
+/// `url` posted with `body`, signed with the box's own operator key
+/// (NIP-98), its JSON answer within `wait`.
+fn operator_post(state: &State, url: &str, body: &[u8], wait: Duration) -> Result<serde_json::Value> {
+    let secret = fs::read_to_string(state.operator_key()).with_context(|| format!("read {} (the box's operator key, made at its first start)", state.operator_key().display()))?;
+    let keys = fragment_nip98::Keys::from_secret_hex(secret.trim()).with_context(|| format!("{} holds an operator key (64 hex)", state.operator_key().display()))?;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64;
+    let client = reqwest::blocking::Client::builder().timeout(wait).build()?;
+    let mut req = client.post(url).header(reqwest::header::AUTHORIZATION, keys.header("POST", url, body, now));
+    if !body.is_empty() {
+        req = req.header(reqwest::header::CONTENT_TYPE, "application/json").body(body.to_vec());
+    }
+    let res = req.send()?;
+    let status = res.status();
+    let text = res.text().with_context(|| format!("POST {url}"))?;
+    anyhow::ensure!(status.is_success(), "POST {url}: {status}: {}", text.chars().take(300).collect::<String>());
+    serde_json::from_str(&text).with_context(|| format!("POST {url} answered no JSON"))
+}
+
 /// The box's engine's own config (sandcastle's), whose `trusted_images`
 /// names the list `activate` writes (install.md Step 4).
 pub const ENGINE_CONFIG: &str = "/etc/sandcastle/engine.json";
 
-/// What stands between this release's images and the engine building them
-/// on its host (sandcastle's trust.rs), each a warning: an engine not
-/// pointed at a list, or a list it would not read (not root's alone, on
-/// its path or itself; not a list of ids alone, as sandcastle parses it)
-/// or that does not name them. Each such image builds in a VM instead,
-/// nested on a Mac's box: about half an hour at a first start. None when
-/// the release names no image to trust, or the config runs another
-/// (`computer_image`).
-pub fn trust_warnings(config: &Config, release: &Release, engine_config: &Path) -> Vec<String> {
-    use std::os::unix::fs::MetadataExt as _;
-    let ids = &release.manifest.trusted_images;
-    if ids.is_empty() || config.computer_image.is_some() {
-        return vec![];
+/// What a nested build costs: why the engine must trust the release's
+/// images.
+const SLOW: &str = "each first start of a new agents' image builds it in a nested VM, about half an hour on a Mac";
+
+/// The engine's settings a box can't run without (install.md Step 4), read
+/// from its config: a front door, so computers reach the box's own names,
+/// and, when the release names images to trust and the config runs no
+/// other (`computer_image`), where the engine reads its list of them
+/// (returned). A config rewritten from sandcastle's own guide, as an
+/// engine upgrade done by it does, has neither, so `check` refuses it
+/// rather than warning.
+pub fn engine_settings(config: &Config, release: &Release, engine_config: &Path) -> Result<Option<PathBuf>> {
+    let bytes = fs::read(engine_config).map_err(|e| {
+        let fix = match e.kind() {
+            std::io::ErrorKind::PermissionDenied => format!("check reads it as this user, and it holds no secrets, so make it readable: `sudo chmod 0644 {}`", engine_config.display()),
+            _ => "write it as install.md Step 4 says".to_string(),
+        };
+        anyhow::anyhow!("{} could not be read ({e}): {fix}", engine_config.display())
+    })?;
+    let engine = serde_json::from_slice::<serde_json::Value>(&bytes)
+        .map_err(|e| anyhow::anyhow!("{} is not JSON ({e}), and the engine won't start on it: fix it as install.md Step 4 says", engine_config.display()))?;
+    let host = config.platform_url.split_once("://").map_or(config.platform_url.as_str(), |(_, h)| h);
+    // as the engine takes it: names and ports both, or it won't start
+    let door = engine.get("front_door");
+    let hosts = door.and_then(|d| d.get("hosts")).and_then(|h| h.as_array()).is_some_and(|h| !h.is_empty());
+    let ports = door.and_then(|d| d.get("ports")).and_then(|p| p.as_object()).is_some_and(|p| !p.is_empty());
+    anyhow::ensure!(
+        hosts && ports,
+        "{} names no \"front_door\" with its hosts and ports: agents' computers can't reach {host} or the apps at *.{}. Put it back (install.md Step 4) and restart the engine",
+        engine_config.display(),
+        config.fragments
+    );
+    if release.manifest.trusted_images.is_empty() || config.computer_image.is_some() {
+        return Ok(None);
     }
-    let slow = "each first start of a new agents' image builds it in a nested VM, about half an hour on a Mac";
-    let engine = match fs::read(engine_config).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).map_err(|e| e.to_string())) {
-        Ok(v) => v,
-        Err(e) => return vec![format!("{} could not be read ({e}): whether the engine trusts the release's image is unknown", engine_config.display())],
-    };
-    let Some(list) = engine.get("trusted_images").and_then(|v| v.as_str()).map(PathBuf::from) else {
-        return vec![format!("{} names no \"trusted_images\": add \"trusted_images\": \"{}\" (install.md Step 4) and restart the engine, or {slow}", engine_config.display(), crate::release::TRUSTED_IMAGES)];
-    };
+    let list = engine.get("trusted_images").and_then(|v| v.as_str()).map(PathBuf::from);
+    anyhow::ensure!(
+        list.is_some(),
+        "{} names no \"trusted_images\": {SLOW}. Add \"trusted_images\": \"{}\" (install.md Step 4) and restart the engine",
+        engine_config.display(),
+        crate::release::TRUSTED_IMAGES
+    );
+    Ok(list)
+}
+
+/// What stands between this release's images and the engine building them
+/// on its host (sandcastle's trust.rs), each a warning: the list the
+/// engine reads (`engine_settings`) is one it would not read (not root's
+/// alone, on its path or itself; not a list of ids alone, as sandcastle
+/// parses it) or one that does not name them. Each such image builds in a
+/// VM instead. Warnings, not refusals: a new release's `check` runs before
+/// its `activate` writes the list (operate.md, Upgrades).
+pub fn trust_warnings(release: &Release, list: &Path) -> Vec<String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let (ids, slow) = (&release.manifest.trusted_images, SLOW);
     let rewrite = format!("run `sudo {} activate{}`", release.bin("fragment-box").display(), if list == Path::new(crate::release::TRUSTED_IMAGES) { String::new() } else { format!(" --trusted-images {}", list.display()) });
     let mut said = vec![];
     // as the engine reads it: each directory from `/`, and the file, root's
@@ -599,7 +837,7 @@ pub fn trust_warnings(config: &Config, release: &Release, engine_config: &Path) 
     // and none a link: the engine opens each without following one
     let owned = |m: &fs::Metadata| m.uid() == 0 && m.mode() & 0o022 == 0;
     let unowned = list.ancestors().skip(1).find(|d| fs::symlink_metadata(d).map(|m| !m.is_dir() || !owned(&m)).unwrap_or(true));
-    match fs::symlink_metadata(&list) {
+    match fs::symlink_metadata(list) {
         Err(e) => return vec![format!("{} could not be read ({e}): {rewrite}, or {slow}", list.display())],
         Ok(m) if !m.file_type().is_file() => return vec![format!("{} is not a file: the engine reads none, so {slow}", list.display())],
         Ok(m) if m.len() > TRUST_LIST_BYTES_MAX => return vec![format!("{} is past {TRUST_LIST_BYTES_MAX} bytes, so the engine reads none of it: {rewrite}, or {slow}", list.display())],
@@ -616,7 +854,7 @@ pub fn trust_warnings(config: &Config, release: &Release, engine_config: &Path) 
     struct List {
         images: Vec<String>,
     }
-    match fs::read(&list).ok().and_then(|b| serde_json::from_slice::<List>(&b).ok()).filter(|l| l.images.len() <= TRUST_LIST_IMAGES_MAX && l.images.iter().all(|i| crate::release::valid_image_id(i))) {
+    match fs::read(list).ok().and_then(|b| serde_json::from_slice::<List>(&b).ok()).filter(|l| l.images.len() <= TRUST_LIST_IMAGES_MAX && l.images.iter().all(|i| crate::release::valid_image_id(i))) {
         None => said.push(format!("{} is not a list of image ids alone, so the engine reads none of it: {rewrite}, or {slow}", list.display())),
         Some(l) => {
             let missing: Vec<&str> = ids.iter().filter(|id| !l.images.contains(id)).map(|s| s.as_str()).collect();
@@ -650,6 +888,7 @@ pub fn check(config: &Config, release: &Release) -> Result<Vec<String>> {
         read_secret(&k.file).with_context(|| format!("model_keys.{}", k.name))?;
     }
     store_key(config)?;
+    let list = engine_settings(config, release, Path::new(ENGINE_CONFIG))?;
     let mut said = vec![
         format!("release {} ({}, schema {}, {})", release.manifest.version, release.manifest.commit, release.manifest.schema, release.manifest.celld),
         format!("platform {}, fragments <name>.{}, door {}", config.platform_url, config.fragments, config.door_url),
@@ -657,7 +896,10 @@ pub fn check(config: &Config, release: &Release) -> Result<Vec<String>> {
         format!("computers on {}", image["image"].as_str().unwrap_or_default()),
     ];
     said.extend(config.workers_ai_slots.iter().map(|s| format!("models.{s} is left on Workers AI, which no box has: each call to it fails")));
-    said.extend(trust_warnings(config, release, Path::new(ENGINE_CONFIG)).into_iter().map(|w| format!("warning: {w}")));
+    if let Some(list) = list {
+        said.extend(trust_warnings(release, &list).into_iter().map(|w| format!("warning: {w}")));
+    }
+    said.push(check_line(config));
     if !state.root.exists() {
         said.push(format!("{} does not exist yet: the first start makes it", state.root.display()));
     }
@@ -689,6 +931,46 @@ mod tests {
         let t0 = std::time::Instant::now();
         until_answers(Duration::from_secs(10), || Ok(())).unwrap();
         assert!(t0.elapsed() < Duration::from_millis(50));
+    }
+
+    /// Goal: whose computers a stop put to sleep is kept, 0600, for a start
+    /// to wake; a stop adds to it, a start's wake takes away only those it
+    /// woke, and the list goes once empty. Changes made at once (a stop
+    /// during a start's wake) each keep the other's.
+    #[test]
+    fn the_asleep_list_keeps_each_change() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = std::env::temp_dir().join(format!("box-asleep-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let state = State { root: root.clone() };
+        change_asleep(&state, |mut p| {
+            p.extend(["b".to_string(), "a".to_string()]);
+            p
+        })
+        .unwrap();
+        assert_eq!(asleep_at_stop(&state).unwrap(), ["b", "a"]);
+        assert_eq!(fs::metadata(state.asleep_at_stop()).unwrap().permissions().mode() & 0o777, 0o600);
+        let adders: Vec<_> = (0..8)
+            .map(|i| {
+                let root = root.clone();
+                std::thread::spawn(move || {
+                    change_asleep(&State { root }, |mut p| {
+                        p.push(format!("p{i}"));
+                        p
+                    })
+                    .unwrap()
+                })
+            })
+            .collect();
+        change_asleep(&state, |p| p.into_iter().filter(|p| p != "a").collect()).unwrap();
+        adders.into_iter().for_each(|t| t.join().unwrap());
+        let mut left = asleep_at_stop(&state).unwrap();
+        left.sort();
+        assert_eq!(left, ["b", "p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7"]);
+        change_asleep(&state, |_| vec![]).unwrap();
+        assert!(!state.asleep_at_stop().exists() && asleep_at_stop(&state).unwrap().is_empty());
+        change_asleep(&state, |p| p).unwrap();
+        fs::remove_dir_all(&root).unwrap();
     }
 
     use super::*;
@@ -819,80 +1101,197 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
-    /// Goal: `check` warns when the engine would build the release's
-    /// image in a VM: its config names no list or another, or the list is
-    /// missing or names another image. Valid: pointed at the list, the list
-    /// naming the image: no warning but root's ownership, which a test's
-    /// own files can't have. Nothing to say when the release names no
-    /// image, or the config runs another.
+    /// Goal: `check` refuses an engine config the box can't run on: one
+    /// it can't read, one with no front door (computers couldn't reach the
+    /// box's names), or one with no list when the release names images to
+    /// trust, as sandcastle's own guide writes it at an engine upgrade.
+    /// Valid: both settings there, the list's path returned. No list needed
+    /// when the release names no image, or the config runs another; a front
+    /// door always.
     #[test]
-    fn check_warns_when_the_engine_wont_trust_the_image() {
+    fn check_refuses_an_engine_without_its_front_door_or_list() {
         let root = scratch();
         let mut config = config(&root);
         let mut rel = release(&root);
-        let id = format!("sha256:{}", "e".repeat(64));
-        rel.manifest.trusted_images = vec![id.clone()];
+        rel.manifest.trusted_images = vec![format!("sha256:{}", "e".repeat(64))];
         let (engine, list) = (root.join("engine.json"), root.join("release-images.json"));
-        let warn = |c: &Config, r: &Release| trust_warnings(c, r, &engine);
-        let w = warn(&config, &rel);
-        assert!(w.len() == 1 && w[0].contains("could not be read"), "{w:?}");
-        fs::write(&engine, r#"{"memory_mib_max": 1024}"#).unwrap();
-        assert!(warn(&config, &rel)[0].contains("names no \"trusted_images\""));
-        // the list the engine names is the one read, wherever it is
-        fs::write(&engine, json!({ "trusted_images": list }).to_string()).unwrap();
-        let w = warn(&config, &rel);
-        assert!(w.len() == 1 && w[0].contains("could not be read") && w[0].contains("--trusted-images"), "{w:?}");
-        fs::write(&list, json!({ "images": [format!("sha256:{}", "f".repeat(64))] }).to_string()).unwrap();
-        let w = warn(&config, &rel);
-        assert!(w.iter().any(|w| w.contains("does not name this release's image") && w.contains(&id)), "{w:?}");
-        // one entry the engine can't read spoils the whole list for it
-        fs::write(&list, json!({ "images": [&id, "fragment-hermes:latest"] }).to_string()).unwrap();
-        assert!(warn(&config, &rel).iter().any(|w| w.contains("not a list of image ids alone")));
-        fs::write(&list, json!({ "images": [&id], "all": true }).to_string()).unwrap();
-        assert!(warn(&config, &rel).iter().any(|w| w.contains("not a list of image ids alone")));
-        fs::write(&list, format!("{}{}", json!({ "images": [&id] }), " ".repeat(64 << 10))).unwrap();
-        assert!(warn(&config, &rel)[0].contains("past 65536 bytes"));
-        fs::write(&list, json!({ "images": [&id] }).to_string()).unwrap();
-        let w = warn(&config, &rel);
-        assert!(w.len() == 1 && w[0].contains("not root's"), "only its owner is left: {w:?}");
-        // another image runs, or the release names none
+        let refused = |c: &Config, r: &Release| engine_settings(c, r, &engine).unwrap_err().to_string();
+        let e = refused(&config, &rel);
+        assert!(e.contains("could not be read") && e.contains("install.md Step 4") && !e.contains("chmod"), "missing: {e}");
+        fs::write(&engine, "{").unwrap();
+        let e = refused(&config, &rel);
+        assert!(e.contains("is not JSON") && !e.contains("chmod"), "{e}");
+        // unreadable to this user (unless the tests run as root, who reads anything)
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            fs::set_permissions(&engine, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::read(&engine).is_err() {
+                let e = refused(&config, &rel);
+                assert!(e.contains("could not be read") && e.contains(&format!("sudo chmod 0644 {}", engine.display())), "unreadable: {e}");
+            }
+            fs::set_permissions(&engine, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let front_door = json!({ "hosts": ["chat.example.net"], "ports": { "443": "127.0.0.1:8443" } });
+        // sandcastle's guide's own config: neither
+        fs::write(&engine, r#"{"memory_mib_max": 8192, "pull": true}"#).unwrap();
+        let e = refused(&config, &rel);
+        assert!(e.contains("names no \"front_door\"") && e.contains("can't reach chat.example.net") && e.contains(&format!("*.{}", config.fragments)), "{e}");
+        fs::write(&engine, json!({ "trusted_images": list, "front_door": null }).to_string()).unwrap();
+        assert!(refused(&config, &rel).contains("names no \"front_door\""));
+        // one the engine would refuse at its next start
+        for door in [json!({}), json!({ "hosts": [], "ports": { "443": "127.0.0.1:8443" } }), json!({ "hosts": ["chat.example.net"] })] {
+            fs::write(&engine, json!({ "trusted_images": list, "front_door": door }).to_string()).unwrap();
+            assert!(refused(&config, &rel).contains("names no \"front_door\""), "{door}");
+        }
+        fs::write(&engine, json!({ "front_door": front_door }).to_string()).unwrap();
+        let e = refused(&config, &rel);
+        assert!(e.contains("names no \"trusted_images\"") && e.contains("nested VM"), "{e}");
+        fs::write(&engine, json!({ "front_door": front_door, "trusted_images": 7 }).to_string()).unwrap();
+        assert!(refused(&config, &rel).contains("names no \"trusted_images\""));
+        // both: the list is the one the engine names
+        fs::write(&engine, json!({ "front_door": front_door, "trusted_images": list }).to_string()).unwrap();
+        assert_eq!(engine_settings(&config, &rel, &engine).unwrap(), Some(list.clone()));
+        // no list needed: another image runs, or the release names none
+        fs::write(&engine, json!({ "front_door": front_door }).to_string()).unwrap();
         config.computer_image = Some(format!("celld-image:{}", "c".repeat(64)));
-        assert!(warn(&config, &rel).is_empty());
+        assert_eq!(engine_settings(&config, &rel, &engine).unwrap(), None);
         config.computer_image = None;
         rel.manifest.trusted_images.clear();
-        assert!(warn(&config, &rel).is_empty());
+        assert_eq!(engine_settings(&config, &rel, &engine).unwrap(), None);
+        // a front door still
+        fs::write(&engine, "{}").unwrap();
+        assert!(refused(&config, &rel).contains("names no \"front_door\""));
         fs::remove_dir_all(&root).unwrap();
     }
 
-    /// A stand-in celld at `dir`: `--version` answers, and with `knows` it
-    /// refuses a malformed services setting as celld does.
-    fn fake_celld(dir: &Path, name: &str, script: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
-        let path = dir.join(name);
-        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        path
-    }
-
-    /// Goal: a celld that knows the services setting is taken; one from
-    /// before it (which would run public-only and refuse the door) and one
-    /// that refuses the box's settings are refused, saying why. A box
-    /// never runs with its egress open.
+    /// Goal: `check` warns when the engine would build the release's
+    /// image in a VM: the list it reads is missing, not one it would read,
+    /// or names another image. Valid: the list naming the image: no warning
+    /// but root's ownership, which a test's own files can't have.
     #[test]
-    fn a_celld_without_egress_services_is_refused() {
+    fn check_warns_when_the_engine_wont_trust_the_image() {
         let root = scratch();
-        let settings = vec![(PUBLIC_ONLY_VAR.to_string(), "1".to_string()), (SERVICES_VAR.to_string(), "door.example.net:443".to_string())];
-        let knows = fake_celld(&root, "knows", r#"case "$CELLD_EGRESS_SERVICES" in *:*) echo "celld 0.6.3";; "") echo "celld 0.6.3";; *) echo "Error: CELLD_EGRESS_SERVICES: \"$CELLD_EGRESS_SERVICES\" is no host:port" >&2; exit 1;; esac"#);
-        takes_egress_services(&knows, &settings).unwrap();
-        let old = fake_celld(&root, "old", r#"echo "celld 0.6.3""#);
-        assert!(takes_egress_services(&old, &settings).unwrap_err().to_string().contains("predates CELLD_EGRESS_SERVICES"));
-        let refuses = fake_celld(&root, "refuses", r#"echo "Error: CELLD_EGRESS_PUBLIC_ONLY must be 0 or 1" >&2; exit 1"#);
-        assert!(takes_egress_services(&refuses, &settings).unwrap_err().to_string().contains("refuses the box's egress"));
+        let mut rel = release(&root);
+        let id = format!("sha256:{}", "e".repeat(64));
+        rel.manifest.trusted_images = vec![id.clone()];
+        let list = root.join("release-images.json");
+        let warn = |r: &Release| trust_warnings(r, &list);
+        // a list elsewhere than activate's: its rewrite names it
+        let w = warn(&rel);
+        assert!(w.len() == 1 && w[0].contains("could not be read") && w[0].contains("--trusted-images"), "{w:?}");
+        fs::write(&list, json!({ "images": [format!("sha256:{}", "f".repeat(64))] }).to_string()).unwrap();
+        let w = warn(&rel);
+        assert!(w.iter().any(|w| w.contains("does not name this release's image") && w.contains(&id)), "{w:?}");
+        // one entry the engine can't read spoils the whole list for it
+        fs::write(&list, json!({ "images": [&id, "fragment-hermes:latest"] }).to_string()).unwrap();
+        assert!(warn(&rel).iter().any(|w| w.contains("not a list of image ids alone")));
+        fs::write(&list, json!({ "images": [&id], "all": true }).to_string()).unwrap();
+        assert!(warn(&rel).iter().any(|w| w.contains("not a list of image ids alone")));
+        fs::write(&list, format!("{}{}", json!({ "images": [&id] }), " ".repeat(64 << 10))).unwrap();
+        assert!(warn(&rel)[0].contains("past 65536 bytes"));
+        fs::write(&list, json!({ "images": [&id] }).to_string()).unwrap();
+        let w = warn(&rel);
+        assert!(w.len() == 1 && w[0].contains("not root's"), "only its owner is left: {w:?}");
         fs::remove_dir_all(&root).unwrap();
     }
 
     /// Goal: the box's data never lands in a release, and a state directory
     /// others may read is refused.
+    /// Goal: a box takes nothing from outside its tailnet unless its config
+    /// names a public inbox; with one, the proxy listens on the state
+    /// directory's socket, alone in front of the platform's port, and a
+    /// delivery reaches it under the platform's own name, from the sender
+    /// tailscaled named. A second start while it serves is refused, and it
+    /// serves on. Restart: a start after a crash takes the socket it left.
+    #[test]
+    fn the_public_inbox_is_off_unless_named() {
+        use std::io::{Read as _, Write as _};
+        let root = scratch();
+        let off = config(&root);
+        let state = State { root: off.state_dir.clone() };
+        state.prepare(&release(&root)).unwrap();
+        assert!(public_inbox(&off, &state).unwrap().is_none());
+        assert!(!state.public_inbox().exists(), "off: no socket");
+        assert!(check_line(&off).contains("off"), "{}", check_line(&off));
+        // a stand-in for the node's front door on the platform's port
+        let front = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = front.local_addr().unwrap().port();
+        let (tx, seen) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for conn in front.incoming() {
+                let mut conn = conn.unwrap();
+                let mut buf = [0u8; 8192];
+                let n = conn.read(&mut buf).unwrap();
+                tx.send(String::from_utf8_lossy(&buf[..n]).to_string()).unwrap();
+                conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\n\r\n{\"ok\":true}").unwrap();
+            }
+        });
+        let mut on = off;
+        on.public_inbox = Some(crate::config::PublicInbox { url: "https://inbox.tailnet.ts.net".into() });
+        on.ports.platform = port;
+        let ask = |socket: &Path| {
+            let mut c = std::os::unix::net::UnixStream::connect(socket).unwrap();
+            c.write_all(b"POST /api/f/hooks--k3x9/inbox?t=ab12 HTTP/1.1\r\nx-forwarded-for: 203.0.113.7\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}").unwrap();
+            let mut out = String::new();
+            c.read_to_string(&mut out).unwrap();
+            out
+        };
+        for round in 0..2 {
+            let inbox = public_inbox(&on, &state).unwrap().unwrap();
+            assert_eq!(inbox.socket(), state.public_inbox());
+            if round == 0 {
+                let out = ask(inbox.socket());
+                assert!(out.starts_with("HTTP/1.1 200 OK") && out.ends_with("{\"ok\":true}"), "{out}");
+                let req = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(req.starts_with("POST /api/f/hooks--k3x9/inbox HTTP/1.1") && req.contains("x-fragment-inbox-token: ab12\r\n"), "the token in its header alone: {req}");
+                assert!(req.contains("host: chat.example.net\r\n") && req.contains("cf-connecting-ip: 203.0.113.7\r\n"), "{req}");
+                // a second start while it serves is refused, and leaves it be
+                assert!(public_inbox(&on, &state).is_err());
+                assert!(ask(inbox.socket()).starts_with("HTTP/1.1 200 OK"));
+                // a crash: its socket stays, answering no one
+                drop(inbox);
+                drop(std::os::unix::net::UnixListener::bind(state.public_inbox()).unwrap());
+            } else {
+                assert!(ask(inbox.socket()).starts_with("HTTP/1.1 200 OK"));
+                drop(inbox);
+                assert!(!state.public_inbox().exists(), "a stop removes it");
+            }
+        }
+        assert!(check_line(&on).contains("public inbox at https://inbox.tailnet.ts.net"), "{}", check_line(&on));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Goal: a box tells its cell where senders reach its apps' inboxes,
+    /// and allows Slack's door, only with its public inbox: without one, no
+    /// inbox origin and no Slack; never Telegram. Replay: planned again, the
+    /// same.
+    #[test]
+    fn slack_comes_with_the_public_inbox_alone() {
+        let root = scratch();
+        let release = release(&root);
+        let off = config(&root);
+        let state = State { root: off.state_dir.clone() };
+        state.prepare(&release).unwrap();
+        let ids = |fleet: &devstack::Fleet| -> Vec<String> { fragment_core::connectors::Policy::parse(fleet.connectors.as_deref().unwrap()).unwrap().entries().iter().map(|c| c.id.clone()).collect() };
+        let mut on = config(&root);
+        on.public_inbox = Some(crate::config::PublicInbox { url: "https://inbox.tailnet.ts.net".into() });
+        for _ in 0..2 {
+            let without = plan(&off, &release, &state).unwrap().fleet;
+            assert_eq!((without.inbox_url.as_deref(), ids(&without)), (None, vec!["simplex".to_string()]));
+            let with = plan(&on, &release, &state).unwrap().fleet;
+            assert_eq!((with.inbox_url.as_deref(), ids(&with)), (Some("https://inbox.tailnet.ts.net"), vec!["simplex".to_string(), "slack".to_string()]));
+        }
+        // the cell's variables say it
+        let mut fleet = plan(&on, &release, &state).unwrap().fleet;
+        write_project(&release, &state.node()).unwrap();
+        fleet.secrets = devstack::Secrets::Vars;
+        fleet.configure(None, &state.node()).unwrap();
+        let vars = fs::read_to_string(state.node().join(".dev.vars")).unwrap();
+        assert!(vars.contains("FRAGMENT_INBOX_URL=https://inbox.tailnet.ts.net"), "{vars}");
+        assert!(vars.contains("\"slack\"") && !vars.contains("telegram"), "{vars}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn state_lives_outside_every_release() {
         use std::os::unix::fs::PermissionsExt as _;

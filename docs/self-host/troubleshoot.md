@@ -50,7 +50,7 @@ own, nested on a Mac, rather than on the box. It does so when
 list the release's image or isn't root's alone.
 
 **Fix:** run `/opt/fragment-box/current/bin/fragment-box check --config
-/etc/fragment-box/box.jsonc`, and do what its warnings say: add
+/etc/fragment-box/box.jsonc`, and do what its error or warnings say: add
 `"trusted_images": "/etc/sandcastle/release-images.json"` to
 `/etc/sandcastle/engine.json` and restart the engine
 ([install.md Step 4](install.md#step-4-the-sandcastle-engine)), or run
@@ -245,8 +245,8 @@ journalctl -u sandcastle-engine -o cat \
 
 **Fix:** set `front_door` in `/etc/sandcastle/engine.json`
 ([Step 4](install.md#step-4-the-sandcastle-engine)), or fix nginx. If
-the engine ignores the setting, build it again at the commit Finite
-gives you first. Then, in the box, stop Fragment, restart the engine,
+the engine ignores the setting, build it again at the commit your
+Fragment release's notes name first. Then, in the box, stop Fragment, restart the engine,
 and start Fragment again:
 
 ```sh
@@ -273,6 +273,30 @@ it doesn't, check the name's DNS record, the certificate's names
 nginx server ([Step 8](install.md#step-8-the-front-door)). Then set
 `CODESTORAGE_API_URL` and restart Fragment.
 
+### After a restart, an agent's computer lost its latest work
+
+The agent's chat says its computer restarted, and that changes made
+before it stopped weren't kept.
+
+**Cause:** Fragment stopped without saving that computer first. See what
+the stop said, in the box:
+
+```sh
+journalctl -u fragment-box -o cat | grep 'fragment-box stop'
+```
+
+- Nothing: the unit has no `ExecStop` line (it was installed before it
+  had one), or the box stopped without stopping Fragment first, as in a
+  power cut ([operate.md](operate.md#after-a-mac-restarts)).
+- `not saved`, `failed` or `timed out` beside that computer, with why:
+  its save didn't finish before the stop went on.
+
+**Fix:** for a unit without it, add Step 11's `ExecStop` line and
+`TimeoutStopSec=900` to `/etc/systemd/system/fragment-box.service`
+([Step 11](install.md#step-11-the-stack-as-a-service)), then run `sudo
+systemctl daemon-reload`. For a save that didn't finish, send Finite
+the stop's lines.
+
 ### Every awake agent stopped at once
 
 **Cause:** the engine restarted, for an upgrade or after a crash.
@@ -295,6 +319,55 @@ reboots:
 echo always | sudo tee /sys/kernel/mm/transparent_hugepage/enabled
 echo 'w /sys/kernel/mm/transparent_hugepage/enabled - - - - always' | sudo tee /etc/tmpfiles.d/thp.conf
 ```
+
+### An agent's web browser is very slow, or its pages time out
+
+The agent says its browser didn't respond or timed out, even on a
+simple page, while its other tools work.
+
+**Cause:** the engine's settings ask every computer to hand each freed
+4 KiB page back at once (`page_reporting.page_reporting_order=0`). On a
+Mac, each hand-back is costly, and a web browser frees pages all the
+time: it takes a minute or more to start, and its pages seconds to load.
+
+**Fix:** in a quiet hour, since it stops every awake agent's computer.
+In the box, `sudo grep -n kernel_args /etc/sandcastle/engine.json`. If
+that line names `page_reporting.page_reporting_order=0`, remove it from
+the line, and remove the whole line if nothing else is left in it
+([install.md Step 4](install.md#step-4-the-sandcastle-engine)). Check
+that the file still reads as JSON before you stop anything:
+
+```sh
+sudo jq -e . /etc/sandcastle/engine.json >/dev/null && echo valid
+```
+
+If it doesn't print `valid`, fix the commas around the line you
+changed. Then stop Fragment and restart the engine:
+
+```sh
+sudo systemctl stop fragment-box
+sudo systemctl restart sandcastle-engine
+```
+
+Then check the engine you just started, and only this one, says it is
+serving:
+
+```sh
+journalctl -u sandcastle-engine _SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value sandcastle-engine) | grep 'serving on'
+```
+
+It prints `serving on /var/lib/sandcastle/engine.sock …`. If it prints
+nothing, run it again a few seconds later; if it still doesn't, read
+`journalctl -u sandcastle-engine -n 20`. Once it does, start Fragment
+again:
+
+```sh
+sudo systemctl start fragment-box
+```
+
+Each computer gets the new setting the next time it starts. An agent's
+browser then starts in a few seconds, and loads a page in under a
+second.
 
 ### A new agent's computer times out while starting
 
@@ -357,6 +430,56 @@ refusal means a text slot is private and the transcription slot isn't.
 **Fix:** name a `transcription` slot. If your text slots are private,
 its model must be private too (your own server, or Tinfoil's): mark it
 `"private": true` only if it is.
+
+## Webhooks and Slack
+
+These apply only with the public inbox on ([webhooks.md](webhooks.md)).
+
+### `tailscale up` refuses the `inbox` node's tag
+
+The tailnet policy has no owner for `tag:fragment-inbox`. Add the
+`tagOwners` entry from [webhooks.md](webhooks.md#1-the-tailnet-policy),
+then run `tailscale up` again.
+
+### `tailscale funnel` says Funnel isn't enabled
+
+The policy's `nodeAttrs` don't give `tag:fragment-inbox` the `funnel`
+attribute, or HTTPS certificates are off (admin console, DNS). Fix
+either, then run the `tailscale funnel` command again.
+
+### Slack says the Request URL didn't respond
+
+Slack checks the app's Request URL when the app is made, before its
+signing secret is in Fragment, so the first check fails. On the setup
+page, paste the signing secret and the bot token and press **Connect**.
+Once it connects, press **Retry** by the Request URL in the app's Event
+Subscriptions in Slack.
+
+If it still fails, from a device off your tailnet,
+`https://inbox.<tailnet>/` should answer `{"error":"not_found"}`. If it
+doesn't, in the box:
+
+- `tailscale funnel status` names Fragment's socket. If not, turn Funnel
+  on again ([webhooks.md](webhooks.md#4-funnel));
+- `sudo journalctl -u fragment-box | grep 'inbox:' | tail -1` names the
+  socket (`alone, through …`). If it says `tailnet only`, `box.jsonc` has
+  no `public_inbox`: add it and restart Fragment. If it says `did not
+  start`, the line above it says why.
+
+### Deliveries are refused with `403`
+
+The sender doesn't send what the app asks for: its inbox token, or a
+signature made with the secret set in the app. An app that checks
+signatures takes no token. The public inbox gives every refusal the same
+answer, so it can't say which. Send the same delivery from a tailnet
+device to `https://chat.example.net/api/f/<app>/inbox` instead: Fragment's
+answer there says why. For Slack, paste the signing secret again on the
+setup page and press **Connect**.
+
+### Senders get `502`
+
+Fragment is starting, or stopped. Deliveries are refused until it answers,
+and senders like Slack send them again later.
 
 ## Memory and disk
 

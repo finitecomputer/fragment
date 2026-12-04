@@ -14,7 +14,9 @@ from Settings, its secrets theirs, a fork no door again.
 - **Setup, its owner's, on its setup page:**
   - Create the app: a link to Slack's "create an app from a manifest"
     (`setup.js` `manifest`), filled in with the agent's name, the scopes
-    below, and this chat's inbox as the app's Request URL for
+    below, and this chat's inbox as the app's Request URL (where outside
+    senders reach it: a self-hosted box's public inbox, `me().inbox`, else
+    the platform) for
     `app_mention` and `message.im`. Its owner picks the workspace and
     installs it (a workspace that needs an admin's approval asks one).
     Slack's free plan installs at most 10 apps. Socket Mode stays off:
@@ -86,5 +88,6 @@ Slack carries it all as plain text to and from its servers, and everyone
 in a room reads what the agent says there. Text only, for now. Not built
 yet: edits and deletions, files in or out, the agent speaking first in a
 room, Slack Connect and Enterprise Grid, and the app's own picture (its
-owner sets it in Slack). Off on a self-hosted stack, whose platform Slack
-can't reach (docs/self-host.md).
+owner sets it in Slack). On a self-hosted stack, whose platform Slack
+can't reach, only with its public inbox on (docs/self-host.md): its
+Request URL is there.

@@ -103,7 +103,15 @@ enum Shape {
     /// (`FRAGMENT_COMPUTER_DISKS`; docs/computers.md, "A disk"): the disk
     /// lane's, on a runtime that gives a container FUSE (krun's).
     Disks,
+    /// As `Plain`, with a self-hosted box's public inbox
+    /// (`PUBLIC_INBOX_ORIGIN`: `FRAGMENT_INBOX_URL`), so on celld its
+    /// connectors keep Slack (`devstack::celld::connectors`).
+    PublicInbox,
 }
+
+/// The public inbox's origin a node shaped `Shape::PublicInbox` names: the
+/// one webhook senders reach a box's apps' inboxes at.
+pub const PUBLIC_INBOX_ORIGIN: &str = "https://inbox.tailnet.e2e.test";
 
 /// The identity door's client, as a node shaped `Shape::Door` is bound to it.
 pub const DOOR_CLIENT: &str = "client_fragment_e2e_door";
@@ -1008,6 +1016,15 @@ impl Suite {
         started
     }
 
+    /// Starts the node as a box with its public inbox on
+    /// (`Shape::PublicInbox`).
+    pub fn start_with_public_inbox(&mut self) -> Result<Api> {
+        self.shape = Shape::PublicInbox;
+        let started = self.start(false);
+        self.shape = Shape::Plain;
+        started
+    }
+
     /// Starts the node with one operator key more in its catalog
     /// (`Shape::OneKeyMore`).
     pub fn start_with_a_key_more(&mut self) -> Result<Api> {
@@ -1057,7 +1074,7 @@ impl Suite {
             models: match self.shape {
                 Shape::PrivateTier => Some(private_tier_models(&self.ai.node().url).to_string()),
                 Shape::PrivateTierOpenEars => Some(private_tier_open_ears_models(&self.ai.node().url).to_string()),
-                Shape::Plain | Shape::TwoSites | Shape::SellsNothing | Shape::OneKeyMore | Shape::Door | Shape::Disks => Some(plain_models().to_string()),
+                Shape::Plain | Shape::TwoSites | Shape::SellsNothing | Shape::OneKeyMore | Shape::Door | Shape::Disks | Shape::PublicInbox => Some(plain_models().to_string()),
                 Shape::EmbeddingsRepinned => Some(repinned_models().to_string()),
             },
             model_keys: {
@@ -1107,8 +1124,9 @@ impl Suite {
             }),
             platform_url: match self.shape {
                 Shape::TwoSites => format!("http://{SUFFIX}:{}", self.port),
-                Shape::Plain | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks => format!("http://127.0.0.1:{}", self.port),
+                Shape::Plain | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks | Shape::PublicInbox => format!("http://127.0.0.1:{}", self.port),
             },
+            inbox_url: (self.shape == Shape::PublicInbox).then(|| PUBLIC_INBOX_ORIGIN.into()),
             // the cell's `dev`: the levers' stand-in releases are ordered
             // against it (fragment_core::release)
             deploy_id: None,
@@ -1161,8 +1179,9 @@ impl Suite {
                 _ => vec![("e2e-oauth".into(), "mock-connection-secret".into()), (SEVERAL.into(), "mock-connection-secret".into()), (ORG_CONNECTION.into(), "mock-connection-secret".into()), (BASIC_CONNECTION.into(), fragment_fakes::workos::BASIC_CLIENT.1.into()), (SLACK_SHAPED.into(), fragment_fakes::workos::SLACK_CLIENT.1.into())],
             },
             swap_upstream: Some(self.upstream.node().url.clone()),
-            // celld's: a self-hosted deployment links no Telegram (no inbound webhooks)
-            connectors: self.on_celld().then(devstack::celld::connectors),
+            // celld's: a self-hosted deployment links no Telegram, and Slack
+            // only with its public inbox (Slack's one way in)
+            connectors: self.on_celld().then(|| devstack::celld::connectors(self.shape == Shape::PublicInbox)),
             // wrangler's local store, or celld's backend: a file of the
             // values, or OpenBao (`secrets_of`; seam 12)
             secrets: match &self.openbao {
@@ -1194,7 +1213,7 @@ impl Suite {
     fn suffix(&self) -> &'static str {
         match self.shape {
             Shape::TwoSites => BOATS,
-            Shape::Plain | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks => SUFFIX,
+            Shape::Plain | Shape::PrivateTier | Shape::PrivateTierOpenEars | Shape::SellsNothing | Shape::OneKeyMore | Shape::EmbeddingsRepinned | Shape::Door | Shape::Disks | Shape::PublicInbox => SUFFIX,
         }
     }
 

@@ -1327,10 +1327,17 @@
         "description": "A frame the fragment sends.\n\nOpen (`x-fragment-open`, docs/wire): a reader skips a frame it does not\nknow (the CLI's `channel --follow`, cell/client.mjs, the iOS app).",
         "oneOf": [
           {
-            "description": "First on every socket: who the page is to the fragment (the role is\nfixed while the socket stays open), the platform's origin (the one\npage that frames it with its person's session, whose messages a\nframed page may take: docs/api.md, The shell), and everyone on the\npage who shares presence; and what a message of the person's may\ncarry (add-only: absent from an older platform).",
+            "description": "First on every socket: who the page is to the fragment (the role is\nfixed while the socket stays open), the platform's origin (the one\npage that frames it with its person's session, whose messages a\nframed page may take: docs/api.md, The shell), and everyone on the\npage who shares presence; and what a message of the person's may\ncarry (add-only: absent from an older platform). `inbox`: the origin\noutside senders reach apps' inboxes at, where it is not the\nplatform's (a self-hosted box's public inbox; add-only, and absent\nwhere senders use the platform's).",
             "properties": {
               "id": {
                 "type": "string"
+              },
+              "inbox": {
+                "default": null,
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "limits": {
                 "anyOf": [
@@ -2347,6 +2354,14 @@
               "null"
             ]
           },
+          "chat": {
+            "default": null,
+            "description": "The chat its import runs in, as its Yes named it (`OfferYes::chat`,\nFIN-702). None for a Yes that named none: its import runs in its\nagent's home, as any routine naming no chat does.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "image": {
             "default": null,
             "description": "Its picture, a platform path (`…/offers/{old}/picture`), when the\nroster has one.",
@@ -2385,6 +2400,14 @@
           "agent": {
             "description": "The agent: its identity's id or npub.",
             "type": "string"
+          },
+          "chat": {
+            "default": null,
+            "description": "The chat its import is to run in (a fragment's full name; FIN-702):\nits routine names it, so it runs there whatever the agent's home.\nNone: in its agent's home, as it fires.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -3717,6 +3740,14 @@
           "canonical": {
             "description": "Its own origin, where its page is served.",
             "type": "string"
+          },
+          "inbox": {
+            "default": null,
+            "description": "Where outside senders send its inbox's webhooks instead, when that\nis not the platform's origin: a self-hosted box's public inbox\n(add-only; absent, `platform`).",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "platform": {
             "default": "",

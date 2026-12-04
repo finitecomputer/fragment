@@ -1543,6 +1543,16 @@ fn platform_of(c: &api::Client, status: &FragmentStatus) -> String {
     if named.is_empty() { c.host.clone() } else { named.to_string() }
 }
 
+/// Where an outside sender sends a fragment's webhooks: the origin the
+/// status names for them (a self-hosted box's public inbox, the one route
+/// it opens to the internet), else the platform's (`platform_of`).
+fn inbox_of(c: &api::Client, status: &FragmentStatus) -> String {
+    match status.urls.inbox.as_deref().map(|u| u.trim_end_matches('/')).filter(|u| !u.is_empty()) {
+        Some(named) => named.to_string(),
+        None => platform_of(c, status),
+    }
+}
+
 fn require_client(cli_host: &Option<String>, verbose: bool) -> Result<api::Client> {
     if let Some(mode) = agent_mode()? {
         let host = agent_host(cli_host, std::env::var("FRAGMENT_HOST").ok(), std::env::var("FRAGMENT_API").ok())?;
@@ -2331,7 +2341,7 @@ fn run(cli: Cli) -> Result<()> {
             if show_tokens {
                 let st: FragmentStatus = c.call_as(c.get(&format!("/api/f/{}/status", v.name))?)?;
                 println!("  share link:   {}", share_link(&v.canonical, &v.view_token));
-                println!("  webhook URL:  {}/api/f/{}/inbox?t={}", platform_of(&c, &st), v.name, v.inbox_token);
+                println!("  webhook URL:  {}/api/f/{}/inbox?t={}", inbox_of(&c, &st), v.name, v.inbox_token);
             } else {
                 println!("  its share link and webhook URL: fragment open {}", v.name);
             }
@@ -2697,7 +2707,7 @@ fn run(cli: Cli) -> Result<()> {
                 (Visibility::Link, Some(tok)) => Some(share_link(&canon, tok)),
                 _ => None,
             };
-            let webhook = st.inbox_token.as_ref().map(|tok| format!("{}/api/f/{}/inbox?t={tok}", platform_of(&c, &st), st.name));
+            let webhook = st.inbox_token.as_ref().map(|tok| format!("{}/api/f/{}/inbox?t={tok}", inbox_of(&c, &st), st.name));
             if j {
                 let mut data = json!({
                     "canonical": canon,
@@ -2864,7 +2874,7 @@ fn run(cli: Cli) -> Result<()> {
             json_exit(j, &v);
             let st: FragmentStatus = c.call_as(c.get(&format!("/api/f/{name}/status"))?)?;
             println!("rotated: {}", v.rotated.join(", "));
-            println!("New webhook URL: {}/api/f/{}/inbox?t={}", platform_of(&c, &st), st.name, v.inbox_token);
+            println!("New webhook URL: {}/api/f/{}/inbox?t={}", inbox_of(&c, &st), st.name, v.inbox_token);
             println!("New share link: {}", share_link(&st.urls.canonical, &v.view_token));
         }
         Cmd::Secret { sub } => match sub {
@@ -2956,7 +2966,7 @@ fn run(cli: Cli) -> Result<()> {
                 (Visibility::Link, Some(token)) => Some(format!("{canon}?view={token}")),
                 (Visibility::Link, None) | (Visibility::Members, _) => None,
             };
-            let webhook = format!("{}/api/f/{}/inbox?t={}", platform_of(&c, &v), v.name, v.inbox_token.as_deref().unwrap_or(""));
+            let webhook = format!("{}/api/f/{}/inbox?t={}", inbox_of(&c, &v), v.name, v.inbox_token.as_deref().unwrap_or(""));
             json_exit(j, &json!({ "canonical": canon, "shareLink": link, "webhookUrl": webhook }));
             println!("address:     {canon}   (opens it for the people in it)");
             match (&link, v.visibility) {
@@ -3552,18 +3562,29 @@ mod tests {
     /// status says, never the internal host a computer's CLI calls.
     #[test]
     fn links_for_people_name_the_platform() {
-        let status = |platform: &str| -> FragmentStatus {
+        let with = |platform: &str, inbox: Option<&str>| -> FragmentStatus {
+            let mut urls = json!({ "canonical": "https://g--k3x9.fragment.boats/", "platform": platform });
+            if let Some(i) = inbox {
+                urls["inbox"] = json!(i);
+            }
             serde_json::from_value(json!({
                 "name": "g--k3x9", "npub": "n", "owner": "npub1p", "role": "owner", "visibility": "link", "repo": "r",
                 "pins": { "main": null, "live": null }, "counts": { "files": 0, "events": 0, "members": 1 },
                 "code": { "sha": null, "operations": {}, "error": null }, "viewToken": null, "inboxToken": null,
-                "urls": { "canonical": "https://g--k3x9.fragment.boats/", "platform": platform },
+                "urls": urls,
             }))
             .expect("a status")
         };
+        let status = |platform: &str| with(platform, None);
         let agent = api::Client::new("http://api.fragment.internal", api::Signer::Agent(api::AgentMode { agent: "j--k3x9".into(), acting_for: None }));
         assert_eq!(platform_of(&agent, &status("https://fragment.club/")), "https://fragment.club");
         assert_eq!(platform_of(&agent, &status("")), "http://api.fragment.internal", "an older host names none");
+        // a webhook's sender: a box's public inbox where the status names
+        // one, else the platform, as before
+        assert_eq!(inbox_of(&agent, &with("https://chat.example.net", Some("https://inbox.tailnet.ts.net/"))), "https://inbox.tailnet.ts.net");
+        assert_eq!(inbox_of(&agent, &status("https://fragment.club/")), "https://fragment.club");
+        assert_eq!(inbox_of(&agent, &status("")), "http://api.fragment.internal");
+        assert_eq!(platform_of(&agent, &with("https://chat.example.net", Some("https://inbox.tailnet.ts.net"))), "https://chat.example.net", "a join link stays on the platform");
     }
 
     /// Goal: a deploy of a folder mints one storage token, reads main's
