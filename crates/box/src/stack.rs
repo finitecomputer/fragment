@@ -70,7 +70,8 @@ const DEFAULT_PLAN: &str = "seat";
 /// - `asleep-at-stop.json`: whose computers the last stop put to sleep, until
 ///   a start wakes them (`stop`, `wake_slept`), and its lock;
 /// - `public-inbox.sock`: the public inbox's socket, while the box runs with
-///   one (`config::PublicInbox`).
+///   one (`config::PublicInbox`);
+/// - `run.lock`: held by the one `run` on it (`hold_run`).
 ///
 /// Back all of it up, with the box stopped. Only `logs/` can be lost.
 pub struct State {
@@ -100,15 +101,45 @@ impl State {
         self.root.join(crate::config::PUBLIC_INBOX_SOCKET)
     }
 
+    pub fn run_lock(&self) -> PathBuf {
+        self.root.join("run.lock")
+    }
+
+    /// One `run` at a time on this state (FIN-1069): its lock, held while
+    /// the returned file is, or why not. A second run beside a running box
+    /// would share its data (a second OpenBao and celld on it), and its
+    /// cleanup removes every computer on the engine named for this state's
+    /// node: the running box's. So it is refused before anything starts or
+    /// is armed to clean up, never waited on. The lock goes with its
+    /// process however it ends, so a start after a crash takes it; its
+    /// file is closed across exec, so celld and OpenBao never hold it.
+    pub fn hold_run(&self) -> Result<fs::File> {
+        let path = self.run_lock();
+        let f = fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(&path).with_context(|| format!("open {}", path.display()))?;
+        match f.try_lock() {
+            Ok(()) => Ok(f),
+            Err(fs::TryLockError::WouldBlock) => anyhow::bail!(
+                "another fragment-box runs on {} (it holds {}): two would share its data, and this one's cleanup would remove the other's computers. Stop, start and restart Fragment with systemctl",
+                self.root.display(),
+                path.display()
+            ),
+            Err(fs::TryLockError::Error(e)) => Err(e).with_context(|| format!("lock {}", path.display())),
+        }
+    }
+
     /// Makes its directories, refusing a state directory inside a release
     /// (the release is replaced whole by the next one), and one that others
     /// may read.
     pub fn prepare(&self, release: &Release) -> Result<()> {
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
         let mut dirs = fs::DirBuilder::new();
         dirs.recursive(true).mode(0o700);
         dirs.create(&self.root).with_context(|| format!("make {}", self.root.display()))?;
         outside_releases(&self.root, release)?;
+        // its owner alone runs on it: another user (root, by sudo) would
+        // leave files there its owner can't open, its run's lock among them
+        let me = fs::metadata("/proc/self").context("this process's user")?.uid();
+        owned_by(&self.root, fs::metadata(&self.root)?.uid(), me)?;
         let mode = fs::metadata(&self.root)?.permissions().mode();
         anyhow::ensure!(mode & 0o077 == 0, "state_dir {} is open to others (mode {:o}): chmod 700 it, its owner the box's user", self.root.display(), mode & 0o777);
         for dir in [self.secrets(), self.openbao(), self.node(), self.logs()] {
@@ -135,6 +166,17 @@ impl State {
         // as every later start reads it: trimmed
         Ok(value)
     }
+}
+
+/// Refuses to run on a state directory whose owner (`owner`) isn't the user
+/// this runs as (`me`).
+fn owned_by(root: &Path, owner: u32, me: u32) -> Result<()> {
+    anyhow::ensure!(
+        owner == me,
+        "state_dir {} belongs to user {owner}, and this runs as user {me}: run Fragment as its owner, the service's user (systemctl), never as another or as root, whose files there its owner couldn't open",
+        root.display()
+    );
+    Ok(())
 }
 
 /// Refuses a state directory that is, by any path (a link included), inside
@@ -212,6 +254,47 @@ pub struct Plan {
     pub door: fragment_identity_door::Config,
 }
 
+/// What a box offers of connections (`connections`): its catalog's JSON
+/// (none: it offers none), and each row's client secret, by row.
+pub type Offered = (Option<String>, Vec<(String, String)>);
+
+/// The connections the box offers (FIN-883; docs/self-host/connections.md):
+/// the catalog of the rows its config names, each as the release ships it
+/// (`deploy/providers/<row>.jsonc`, devstack::rows) with the org's client's
+/// id in it, checked as the cell reads one; and each client's secret, read
+/// from its file. None and none: it offers none. Their tokens are kept in
+/// their people's Vaults (`FRAGMENT_CONNECTION_TOKENS=vault`), since the
+/// door has no Pipes.
+pub fn connections(config: &Config, release: &Release) -> Result<Offered> {
+    if config.connections.is_empty() {
+        return Ok((None, vec![]));
+    }
+    let references: Vec<serde_json::Value> = config.connections.iter().map(crate::config::Connection::reference).collect();
+    let mut rows = devstack::rows::resolved(&references, &release.dir).with_context(|| format!("connections: release {} ships no such row", release.manifest.version))?;
+    for (row, c) in rows.iter_mut().zip(&config.connections) {
+        let o = row.as_object_mut().context("a row is an object")?;
+        // its secret is bound by its name, never written into the catalog
+        o.remove("key");
+        anyhow::ensure!(o.get("kind").and_then(serde_json::Value::as_str) == Some("connection"), "connections.{}: the row is no connection", c.row);
+    }
+    let catalog = serde_json::Value::Array(rows).to_string();
+    fragment_core::catalog::Catalog::parse(&catalog).map_err(|e| anyhow::anyhow!("connections: {e}"))?;
+    let mut secrets = Vec::with_capacity(config.connections.len());
+    for c in &config.connections {
+        let secret = read_secret(&c.secret_file).with_context(|| format!("connections.{}.client_secret_file", c.row))?;
+        // OpenBao takes a value of this at most; an OAuth client's secret is far less
+        anyhow::ensure!(
+            secret.len() <= devstack::openbao::VALUE_BYTES_MAX && !secret.contains(['\n', '\r']),
+            "connections.{}.client_secret_file: {} holds no client secret (one line, at most {} bytes)",
+            c.row,
+            c.secret_file.display(),
+            devstack::openbao::VALUE_BYTES_MAX
+        );
+        secrets.push((c.row.clone(), secret));
+    }
+    Ok((Some(catalog), secrets))
+}
+
 /// The box's deployment, from its config and release, its own secrets made
 /// on first use (`State::secret`).
 pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
@@ -230,6 +313,7 @@ pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
         let value = read_secret(&k.file).with_context(|| format!("model_keys.{}", k.name))?;
         model_keys.push(devstack::ModelKey { slot: k.slot.clone(), name: k.name.clone(), value });
     }
+    let (providers, connection_secret_values) = connections(config, release)?;
     let fleet = devstack::Fleet {
         host_secret: state.secret("host-secret", || devstack::random_hex(32))?,
         codestorage_org: config.codestore.org.clone(),
@@ -276,10 +360,12 @@ pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
         computer_pin: None,
         computer_unsaved_max_ms: None,
         computer_disks: None,
-        // no Pipes behind the door: no connection rows, so no providers
-        providers: None,
+        // the connections its config names, their tokens in their people's
+        // Vaults: the door has no Pipes
+        providers,
         operator_key_values: vec![],
-        connection_secret_values: vec![],
+        connection_secret_values,
+        connection_tokens: Some("vault".into()),
         swap_upstream: None,
         // Slack only with the public inbox, its events' one way in
         connectors: Some(devstack::celld::connectors(config.public_inbox.is_some())),
@@ -307,6 +393,39 @@ fn store_answers(url: &str) -> Result<()> {
         .send()
         .map(drop)
         .with_context(|| format!("codestore.url {url} does not answer: start the code store (install.md Step 6), or name the one that runs"))
+}
+
+/// How long a start waits for the engine to answer its health. The
+/// engine's unit starts before Fragment's (install.md Step 11, `After=`),
+/// but it answers only once it is ready: on a fresh box, or after a
+/// reboot, Fragment's first start can come first, finding no socket yet,
+/// one this user may not open yet, or an earlier run's, refusing.
+pub const ENGINE_WAIT: Duration = Duration::from_secs(60);
+
+/// `answers` asked until it answers, for `bound` at most, saying so when
+/// it has to wait (with what it said first) and once it answered. Past the
+/// bound, what it says last.
+fn until_answers(bound: Duration, mut answers: impl FnMut() -> Result<()>) -> Result<()> {
+    let t0 = std::time::Instant::now();
+    let mut waited = false;
+    // bounded: `bound`, a look every 500 ms
+    loop {
+        match answers() {
+            Ok(()) if waited => {
+                println!("fragment-box: the engine answered after {:.1?}", t0.elapsed());
+                return Ok(());
+            }
+            Ok(()) => return Ok(()),
+            Err(e) if t0.elapsed() >= bound => return Err(e.context(format!("the engine did not answer within {} s", bound.as_secs()))),
+            Err(e) => {
+                if !waited {
+                    println!("fragment-box: waiting up to {} s for the engine to answer: {e:#}", bound.as_secs());
+                    waited = true;
+                }
+                std::thread::sleep(Duration::from_millis(500).min(bound));
+            }
+        }
+    }
 }
 
 /// The runtime and its engine: the release's celld and esbuild, the
@@ -427,6 +546,10 @@ pub fn takes_egress_services(celld: &Path, settings: &[(String, String)]) -> Res
 pub fn run(config: &Config, release: &Release) -> Result<()> {
     let state = State { root: config.state_dir.clone() };
     state.prepare(release)?;
+    // held until the run ends: before anything starts or cleans up
+    let _running = state.hold_run()?;
+    let engine = devstack::celld::Engine::Krun(config.engine.clone());
+    until_answers(ENGINE_WAIT, || engine.check())?;
     let tools = celld_tools(config, release)?;
     for slot in &config.workers_ai_slots {
         println!("fragment-box: models.{slot} is left on Workers AI, which no box has: each call to it fails");
@@ -856,6 +979,7 @@ pub fn check(config: &Config, release: &Release) -> Result<Vec<String>> {
     for k in &config.model_keys {
         read_secret(&k.file).with_context(|| format!("model_keys.{}", k.name))?;
     }
+    connections(config, release)?;
     store_key(config)?;
     let list = engine_settings(config, release, Path::new(ENGINE_CONFIG))?;
     let mut said = vec![
@@ -863,6 +987,10 @@ pub fn check(config: &Config, release: &Release) -> Result<Vec<String>> {
         format!("platform {}, fragments <name>.{}, door {}", config.platform_url, config.fragments, config.door_url),
         format!("state {}", state.root.display()),
         format!("computers on {}", image["image"].as_str().unwrap_or_default()),
+        match config.connections.is_empty() {
+            true => "connections: none".to_string(),
+            false => format!("connections: {}", config.connections.iter().map(|c| c.row.as_str()).collect::<Vec<_>>().join(", ")),
+        },
     ];
     said.extend(config.workers_ai_slots.iter().map(|s| format!("models.{s} is left on Workers AI, which no box has: each call to it fails")));
     if let Some(list) = list {
@@ -877,6 +1005,31 @@ pub fn check(config: &Config, release: &Release) -> Result<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+    /// Goal: a start waits, bounded, for an engine that does not answer
+    /// yet, and goes on once it does; one that answers is not waited for,
+    /// and one that never does is waited for no longer than the bound, its
+    /// last words said.
+    #[test]
+    fn a_start_waits_for_the_engine_to_answer() {
+        let t0 = std::time::Instant::now();
+        let e = until_answers(Duration::from_millis(600), || anyhow::bail!("connect engine.sock: No such file or directory")).unwrap_err();
+        let waited = t0.elapsed();
+        assert!(waited >= Duration::from_millis(600) && waited < Duration::from_secs(3), "{waited:?}");
+        assert!(format!("{e:#}").contains("did not answer within") && format!("{e:#}").contains("No such file"), "{e:#}");
+        let mut asked = 0;
+        let t0 = std::time::Instant::now();
+        until_answers(Duration::from_secs(10), || {
+            asked += 1;
+            anyhow::ensure!(asked >= 3, "connect engine.sock: Permission denied");
+            Ok(())
+        })
+        .unwrap();
+        assert!(asked == 3 && t0.elapsed() < Duration::from_secs(3), "{asked}");
+        let t0 = std::time::Instant::now();
+        until_answers(Duration::from_secs(10), || Ok(())).unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(50));
+    }
+
     /// Goal: whose computers a stop put to sleep is kept, 0600, for a start
     /// to wake; a stop adds to it, a start's wake takes away only those it
     /// woke, and the list goes once empty. Changes made at once (a stop
@@ -1005,6 +1158,72 @@ mod tests {
         assert_eq!(again.fleet.host_secret, secrets[0]);
         assert_eq!(again.fleet.workos.as_ref().unwrap().api_key, secrets[3]);
         assert!(again.fleet.operators.unwrap().starts_with("npub1"));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Goal: a box offers the connections its config names (FIN-883), each
+    /// its row as the release ships it with the org's client id in it, its
+    /// secret bound by name and never written in the node's variables, and
+    /// their tokens kept in Vaults; a row the release lacks, or a secret
+    /// others may read, is refused before anything starts. Replay: planned
+    /// again, the same.
+    #[test]
+    fn a_box_offers_the_connections_its_config_names() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = scratch();
+        let release = release(&root);
+        let rows = release.dir.join(devstack::rows::DIR);
+        fs::create_dir_all(&rows).unwrap();
+        for row in ["google", "slack-user"] {
+            fs::copy(devstack::repo_root().join(devstack::rows::DIR).join(format!("{row}.jsonc")), rows.join(format!("{row}.jsonc"))).unwrap();
+        }
+        let base = config(&root);
+        let secret = root.join("google-oauth-secret");
+        fs::write(&secret, "GOCSPX-test-secret\n").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+        let with = |connections: Vec<crate::config::Connection>| Config { connections, ..config(&root) };
+        let google = crate::config::Connection { row: "google".into(), client_id: "123-abc.apps.googleusercontent.com".into(), secret_file: secret.clone(), accounts_max: Some(2), note: None };
+        let config = with(vec![google.clone()]);
+        let state = State { root: config.state_dir.clone() };
+        state.prepare(&release).unwrap();
+        for _ in 0..2 {
+            let planned = plan(&config, &release, &state).unwrap();
+            let catalog: serde_json::Value = serde_json::from_str(planned.fleet.providers.as_deref().unwrap()).unwrap();
+            assert_eq!(catalog.as_array().unwrap().len(), 1);
+            let row = &catalog[0];
+            assert_eq!((row["name"].as_str(), row["kind"].as_str(), row["accounts_max"].as_u64()), (Some("google"), Some("connection"), Some(2)));
+            assert_eq!(row["connection_oauth"]["client_id"], "123-abc.apps.googleusercontent.com");
+            assert!(row.get("key").is_none(), "its secret's name is bound, never in the catalog: {row}");
+            assert_eq!(planned.fleet.connection_secret_values, [("google".to_string(), "GOCSPX-test-secret".to_string())]);
+            assert_eq!(planned.fleet.connection_tokens.as_deref(), Some("vault"));
+            let mut fleet = planned.fleet;
+            write_project(&release, &state.node()).unwrap();
+            fleet.secrets = devstack::Secrets::Vars;
+            fleet.configure(None, &state.node()).unwrap();
+            let vars = fs::read_to_string(state.node().join(".dev.vars")).unwrap();
+            assert!(vars.contains("FRAGMENT_CONNECTION_TOKENS=vault") && vars.contains("FRAGMENT_PROVIDERS="), "{vars}");
+            assert!(!vars.contains("GOCSPX-test-secret"), "no secret in the node's variables");
+        }
+        // none named: none offered, still kept in Vaults
+        let none = plan(&base, &release, &state).unwrap();
+        assert!(none.fleet.providers.is_none() && none.fleet.connection_secret_values.is_empty());
+        assert_eq!(none.fleet.connection_tokens.as_deref(), Some("vault"));
+        // a row this release lacks
+        let lacking = with(vec![crate::config::Connection { row: "salesforce".into(), ..google.clone() }]);
+        let e = format!("{:#}", plan(&lacking, &release, &state).err().unwrap());
+        assert!(e.contains("connections") && e.contains("salesforce"), "{e}");
+        // a file that is no secret: two lines, or past OpenBao's limit
+        fs::write(&secret, "line one\nline two\n").unwrap();
+        let e = format!("{:#}", plan(&config, &release, &state).err().unwrap());
+        assert!(e.contains("holds no client secret"), "{e}");
+        fs::write(&secret, "x".repeat(devstack::openbao::VALUE_BYTES_MAX + 1)).unwrap();
+        let e = format!("{:#}", plan(&config, &release, &state).err().unwrap());
+        assert!(e.contains("holds no client secret"), "{e}");
+        fs::write(&secret, "GOCSPX-test-secret\n").unwrap();
+        // a secret others may read
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
+        let e = format!("{:#}", plan(&config, &release, &state).err().unwrap());
+        assert!(e.contains("connections.google.client_secret_file") && e.contains("chmod 600"), "{e}");
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1139,8 +1358,27 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
-    /// Goal: the box's data never lands in a release, and a state directory
-    /// others may read is refused.
+    /// Goal: one run at a time on a state, as its owner: a second hold of
+    /// its run's lock is refused while the first is held, saying why, and
+    /// taken once it is let go (a crash lets it go too); a user other than
+    /// the state's owner is refused before anything is made there.
+    #[test]
+    fn one_run_at_a_time_as_the_states_owner() {
+        let root = scratch();
+        let state = State { root: root.join("state") };
+        state.prepare(&release(&root)).unwrap();
+        let first = state.hold_run().unwrap();
+        let e = state.hold_run().unwrap_err().to_string();
+        assert!(e.contains("another fragment-box runs") && e.contains("systemctl"), "{e}");
+        drop(first);
+        let again = state.hold_run().unwrap();
+        drop(again);
+        assert!(owned_by(&state.root, 1000, 1000).is_ok());
+        let e = owned_by(&state.root, 1000, 0).unwrap_err().to_string();
+        assert!(e.contains("belongs to user 1000") && e.contains("runs as user 0"), "{e}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     /// Goal: a box takes nothing from outside its tailnet unless its config
     /// names a public inbox; with one, the proxy listens on the state
     /// directory's socket, alone in front of the platform's port, and a
@@ -1236,6 +1474,8 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Goal: the box's data never lands in a release, and a state directory
+    /// others may read is refused.
     #[test]
     fn state_lives_outside_every_release() {
         use std::os::unix::fs::PermissionsExt as _;

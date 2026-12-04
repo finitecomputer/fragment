@@ -3459,7 +3459,7 @@ impl ComputerCell {
         }
         let told = self.states_told.get();
         let mut listed = BTreeMap::new();
-        let (states, until) = match crate::connections::connection_states(&self.env, self.cfg, self.workos_user(owner), Some(&mut listed)).await {
+        let (states, until) = match crate::connections::connection_states(&self.env, self.cfg, owner, self.workos_user(owner), Some(&mut listed)).await {
             Ok(s) => (s, now + STATES_TTL_MS),
             Err(e) => {
                 console_error!("{}", json!({ "computer": "connection-states", "error": e.message }));
@@ -4236,7 +4236,7 @@ impl ComputerCell {
                 if let Some(account) = &account {
                     // one of the owner's accounts there, as their list names it
                     let mut listed = BTreeMap::new();
-                    crate::connections::connection_states(&self.env, self.cfg, self.workos_user(&who), Some(&mut listed)).await?;
+                    crate::connections::connection_states(&self.env, self.cfg, &who, self.workos_user(&who), Some(&mut listed)).await?;
                     if !listed.get(*provider).is_some_and(|l| l.iter().any(|a| !a.fenced && a.id.as_deref() == Some(account.as_str()))) {
                         return Err(CellError::new(ErrorCode::NotFound, format!("no {provider} account {account:?} of yours: GET /api/connections lists them")));
                     }
@@ -4642,10 +4642,9 @@ impl ComputerCell {
         };
         let user = self.workos_user(owner).await?.ok_or_else(|| CellError::new(ErrorCode::NotConnected, format!("{owner} has no WorkOS account to connect {provider} with")))?;
         let api = &self.cfg.workos()?.api;
-        let (status, answer) = match at {
-            None => crate::keys::pipes_token(&self.env, api, provider, &user, account.as_deref()).await?,
-            Some(_) => crate::keys::pipes_credential(&self.env, api, provider, &user, account.as_deref()).await?,
-        };
+        // Pipes', or held in the owner's Vault (`custody`), refreshed there first when due
+        let whose = crate::custody::Whose { person: owner, user: &user };
+        let (status, answer) = crate::custody::token(&self.env, self.cfg, api, provider, whose, account.as_deref(), at.is_some()).await?;
         if status != 200 {
             crate::error::vendor_said("WorkOS", "token", status, answer["message"].as_str().unwrap_or_default());
             return Err(CellError::new(ErrorCode::UpstreamFailed, format!("WorkOS refused {provider}'s token ({status})")));

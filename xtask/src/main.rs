@@ -466,6 +466,7 @@ fn dev(args: &[String]) -> Result<()> {
         providers: Some(dev_providers(workos_fake.as_ref().map(|f| f.connection_oauth()))),
         operator_key_values: DEV_OPERATOR_KEYS.iter().map(|(name, _, key)| (name.to_string(), key.to_string())).collect(),
         connection_secret_values: workos_fake.as_ref().map(|_| vec![(DEV_CONNECTION.into(), "mock-connection-secret".into())]).unwrap_or_default(),
+        connection_tokens: None,
         swap_upstream: None,
         // celld's: a self-hosted deployment links no Telegram (no inbound webhooks)
         connectors: celld.as_ref().map(|_| devstack::celld::connectors(false)),

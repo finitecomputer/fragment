@@ -18,6 +18,8 @@
 //!   Wasm held to the budget), staged as the e2e stages it
 //!   (`devstack::stage_project`), with the npm packages its entry imports
 //!   and its computers' images left to the box (it names its own);
+//! - `deploy/providers/`: the connection rows a box's config may name
+//!   (`connections`; devstack::rows), as this checkout tested them;
 //! - `release.json`: its manifest (version, commit, architecture, schema,
 //!   celld, the agents' computer image and its id, and every file's
 //!   SHA-256).
@@ -113,6 +115,9 @@ pub fn run(argv: &[String]) -> Result<()> {
     let openbao = devstack::openbao::locate(&root.join(devstack::TOOLS_DIR)).map_err(|e| anyhow::anyhow!("OpenBao: {e}"))?;
     install(&openbao, &dir.join("bin/openbao"))?;
     stage_cell(&root, &dir.join("cell"))?;
+    // the connection rows a box's config may name (FIN-883), as this
+    // checkout tested them: a row ships with the release that reads it
+    copy_rows(&root.join(devstack::rows::DIR), &dir.join(devstack::rows::DIR))?;
     let schema = crate::deploy::schema_id(&devstack::read_config(&root.join("cell"))?)?;
     let mut files = BTreeMap::new();
     release::walk(&dir, &dir, &mut files)?;
@@ -400,6 +405,19 @@ fn copy_dir(from: &Path, to: &Path) -> Result<()> {
             fs::copy(entry.path(), &target)?;
         } else {
             bail!("{} is neither a file nor a directory", entry.path().display());
+        }
+    }
+    Ok(())
+}
+
+/// The connection rows (`<name>.jsonc`) of `from`, copied to `to`: the
+/// rows alone, never the directory's notes.
+fn copy_rows(from: &Path, to: &Path) -> Result<()> {
+    fs::create_dir_all(to)?;
+    for entry in fs::read_dir(from).with_context(|| format!("read {}", from.display()))? {
+        let entry = entry?;
+        if entry.file_type()?.is_file() && entry.file_name().to_string_lossy().ends_with(".jsonc") {
+            fs::copy(entry.path(), to.join(entry.file_name()))?;
         }
     }
     Ok(())

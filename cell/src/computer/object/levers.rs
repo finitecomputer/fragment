@@ -21,7 +21,11 @@ impl ComputerCell {
     /// {on}` is its owner's plan changing (the plan itself does not reach a
     /// computer yet); `expire-sign-ins` puts every own-key sign-in under way
     /// past its time (its owner's Vault's, and any begun here before the
-    /// move); `vault-wipe-as-before` wipes its owner's Vault as a release
+    /// move); `expire-held {provider, ms?}` makes each access token its
+    /// owner's Vault holds at that connection due for a refresh at its next
+    /// use, its life ending `ms` from now (none: now), as its life running
+    /// out would (a deployment that keeps connections in
+    /// Vaults: vault/held.rs); `vault-wipe-as-before` wipes its owner's Vault as a release
     /// from before asks did, leaving its asks; `legacy-grants {agent, row?}` makes an agent's row from
     /// before the grants' move owed, as step 6 keeps one its fragment had not
     /// taken (`fragment_core::grants::Owed`), then reads what is owed;
@@ -210,6 +214,11 @@ impl ComputerCell {
                 let here = self.rows("SELECT COUNT(*) AS n FROM own_signins", vec![])?.first().and_then(|r| r["n"].as_u64()).unwrap_or(0);
                 let vault = crate::vault::expire_sign_ins(&self.env, &self.must(MetaKey::Owner)?).await?;
                 Ok(json!({ "computer": id, "expiredSignIns": here + vault }))
+            }
+            "expire-held" => {
+                let provider = b.provider.as_deref().ok_or_else(|| CellError::invalid("expire-held names its provider"))?;
+                let expired = crate::vault::held::expire(&self.env, &self.must(MetaKey::Owner)?, provider, b.ms).await?;
+                Ok(json!({ "computer": id, "expired": expired }))
             }
             "vault-wipe-as-before" => {
                 // its owner's Vault wiped as a release from before asks
