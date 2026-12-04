@@ -367,9 +367,11 @@ again. Step 3 below shows the release and commit the backup names.
    Files it doesn't hold, such as the releases in `/opt/fragment-box/`,
    stay as they are. If the `fragment` user's id differs on this box (`id -u
    fragment`), set `client_uid` and `client_gid` in
-   `/etc/sandcastle/engine.json` again
-   ([Step 4](install.md#step-4-the-sandcastle-engine)) and restart the
-   engine.
+   `/etc/sandcastle/engine.json` again. If the restored `engine.json`
+   names `page_reporting` (`sudo grep -c page_reporting
+   /etc/sandcastle/engine.json` prints more than `0`), remove it. Either
+   way, restart the engine after
+   ([Step 4](install.md#step-4-the-sandcastle-engine)).
 6. **On a new Mac,** put back the Mac's own files from your copy. If the
    Mac's tailnet address differs from the backup's, put the new one in
    the pf rules. Load the pf LaunchDaemon and the VM's

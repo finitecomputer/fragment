@@ -258,6 +258,11 @@ Set these in `/etc/sandcastle/engine.json`:
   file only while it is root's and writable by root alone, as Step 6
   makes it, and trusts nothing else by it.
 
+Leave out `kernel_args`. If your copy of `docs/mac.md` writes
+`"kernel_args": ["page_reporting.page_reporting_order=0"]`, remove that
+line. On a Mac it makes agents' computers many times slower, their web
+browsers most of all.
+
 The engine reads `engine.json` only when it starts. Write all four
 settings before `docs/mac.md` starts the engine; if it is already
 running (its step 6 starts it), restart it now: `sudo systemctl restart
@@ -270,6 +275,7 @@ sandcastle-engine`. No agent's computer is awake yet, so nothing stops.
   chat.example.net, door.example.net, code.example.net, *.apps.example.net;
   443 to 127.0.0.1:8443`. An engine built without `front_door` says neither
   this nor `no front door`: build it from the commit Finite gives you;
+- `sudo grep -c page_reporting /etc/sandcastle/engine.json` prints `0`;
 - the driver's `boot --n 5` (`docs/mac.md` step 6) reports
   `start_to_ready_ms`, and its `exec` says `"pass": true`.
 
