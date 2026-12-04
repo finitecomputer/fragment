@@ -1163,6 +1163,7 @@ impl Suite {
             // computer-dns run's computers, whose public DNS it drops
             computer_internet: self.reaches_internet(),
             door_internet: self.links_simplex(),
+            computer_pin: (!self.on_celld()).then(|| devstack::containers::WORKERD_PIN.into()),
             computer_unsaved_max_ms: Some(if self.shape == Shape::Disks { DISKS_UNSAVED_MAX_MS } else { UNSAVED_MAX_MS }),
             computer_disks: (self.shape == Shape::Disks).then(|| "stub".into()),
             providers: Some({

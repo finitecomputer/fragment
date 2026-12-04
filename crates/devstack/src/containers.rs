@@ -279,6 +279,12 @@ fn image_refs(listing: &str) -> (Vec<String>, u32) {
     (refs, u32::try_from(ids.len()).expect("a project's few images"))
 }
 
+/// The address local workerd's networking sidecar (proxy-everything)
+/// answers every intercepted name with, where its intercepts take a
+/// request by its Host or TLS server name: a computer's guest pins the
+/// platform's names to it (`Fleet::computer_pin`).
+pub const WORKERD_PIN: &str = "11.0.0.1";
+
 /// The rule a computer's networking sidecar drops public DNS by, in the
 /// network namespace it shares with its container (its NET_ADMIN lets it):
 /// proxy-everything (image 3cb1195) marks each query it forwards to public
