@@ -47,6 +47,7 @@ mod blobs;
 mod card;
 mod config;
 mod connections;
+mod custody;
 mod channels;
 mod computer;
 mod deliveries;

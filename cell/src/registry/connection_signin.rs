@@ -132,9 +132,14 @@ impl RegistryCell {
         // Logout/wipe or subject/config change while the vendor answered is a
         // refusal too. The consumed attempt is never restored on any failure.
         let live = self.live_session(&b.session, None, false)?;
+        // the person whose Vault keeps the grant, where the deployment keeps
+        // tokens there (`custody`): the one this session signs in, as the
+        // WorkOS user its row names is theirs
+        let person = live.session.identity.id.clone();
         let subject = self.subject_of(SubjectOf { identity: live.session.identity.id, issuer })?.subject;
         if subject.as_deref() != Some(&pending.subject) || pending.expires_at <= js::now_ms() { return Ok(NotUnderWay); }
         let api = &self.cfg.workos()?.api;
+        let whose = crate::custody::Whose { person: &person, user: &pending.subject };
         let label = connection_signin::account_label(&answer, &o.client_id);
         // of several accounts, which import: another, one connected before
         // (the same identifier is never a second), or the first
@@ -154,7 +159,7 @@ impl RegistryCell {
         };
         let import = match several {
             Some(max) => {
-                let listed = accounts::listed(&keys::pipes_accounts(&self.env, api, &pending.subject).await?, &b.provider).map_err(|e| CellError::new(ErrorCode::UpstreamFailed, e))?;
+                let listed = accounts::listed(&crate::custody::accounts(&self.env, self.cfg, api, whose).await?, &b.provider).map_err(|e| CellError::new(ErrorCode::UpstreamFailed, e))?;
                 // the turn and the list may have outlasted the session or
                 // the attempt (a wait of up to `DECIDE_WAIT_MS`): checked
                 // again, as above, before anything is decided, a refusal
@@ -203,7 +208,16 @@ impl RegistryCell {
         if let Some(t) = &turn {
             t.uncertain.set(Some(now + accounts::UNCERTAIN_HOLD_MS));
         }
-        let imported = keys::pipes_import(&self.env, api, &b.provider, &pending.subject, tokens.keeping(metadata), label.as_deref(), import.as_ref().map(|i: &Import| (i, identifier.as_deref()))).await;
+        let imported = match crate::custody::in_vaults(self.cfg)? {
+            // kept in the person's Vault: the import as Pipes would land it
+            // (`held_connections::land`), the first account its
+            // compatibility connection
+            true => {
+                let held = tokens.keeping(metadata).held(import.as_ref().unwrap_or(&Import::Compatibility), label.as_deref(), identifier.as_deref());
+                crate::vault::held::import(&self.env, whose.person, &b.provider, &held).await
+            }
+            false => keys::pipes_import(&self.env, api, &b.provider, &pending.subject, tokens.keeping(metadata), label.as_deref(), import.as_ref().map(|i: &Import| (i, identifier.as_deref()))).await,
+        };
         match &imported {
             Ok(i) if *i != Imported::Failed => self.exec(connection_signin::IMPORT_KNOWN, vec![sent.into()])?,
             _ => self.exec(connection_signin::IMPORT_UNKNOWN, vec![(js::now_ms() + accounts::UNCERTAIN_HOLD_MS).into(), sent.into()])?,
