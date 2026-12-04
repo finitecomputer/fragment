@@ -1018,6 +1018,7 @@ out. One old agent of the person's, and where its move is.
 | field | type | | |
 | --- | --- | --- | --- |
 | `agent` | `string` or `null` | optional | The new agent it is brought into, after Yes. |
+| `chat` | `string` or `null` | optional | The chat its import runs in, as its Yes named it (`OfferYes::chat`, FIN-702). None for a Yes that named none: its import runs in its agent's home, as any routine naming no chat does. |
 | `image` | `string` or `null` | optional | Its picture, a platform path (`…/offers/{old}/picture`), when the roster has one. |
 | `name` | `string` | required | Its name on finite.computer. |
 | `old` | `string` | required |  |
@@ -1031,6 +1032,7 @@ in. `POST /api/migrations/offers/{old}/yes`: the person's Yes, bound to an agent
 | field | type | | |
 | --- | --- | --- | --- |
 | `agent` | `string` | required | The agent: its identity's id or npub. |
+| `chat` | `string` or `null` | optional | The chat its import is to run in (a fragment's full name; FIN-702): its routine names it, so it runs there whatever the agent's home. None: in its agent's home, as it fires. |
 
 ### `Offers`
 

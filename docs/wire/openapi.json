@@ -2347,6 +2347,14 @@
               "null"
             ]
           },
+          "chat": {
+            "default": null,
+            "description": "The chat its import runs in, as its Yes named it (`OfferYes::chat`,\nFIN-702). None for a Yes that named none: its import runs in its\nagent's home, as any routine naming no chat does.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "image": {
             "default": null,
             "description": "Its picture, a platform path (`…/offers/{old}/picture`), when the\nroster has one.",
@@ -2385,6 +2393,14 @@
           "agent": {
             "description": "The agent: its identity's id or npub.",
             "type": "string"
+          },
+          "chat": {
+            "default": null,
+            "description": "The chat its import is to run in (a fragment's full name; FIN-702):\nits routine names it, so it runs there whatever the agent's home.\nNone: in its agent's home, as it fires.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [

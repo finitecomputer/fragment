@@ -128,10 +128,13 @@ fn cases(s: &mut Suite, api: &Api) -> Result<()> {
     let listed = |provider: &str| row(api, &session, provider);
 
     // connected through the same sign-in as hosted's: the provider's
-    // consent, then the platform's callback in the same browser
+    // consent, then the platform's callback in the same browser, then
+    // settings, which reads the list (and so tells the computer at once)
     let connect = |provider: &str, account: &str, access: &str| -> Result<crate::api::Reply> {
         let (to, cookie, _) = granting_at(api, &session, provider, account, None, access)?;
-        back(api, &to, Some(&session), Some(&cookie))
+        let r = back(api, &to, Some(&session), Some(&cookie))?;
+        listed(provider)?;
+        Ok(r)
     };
     let r = connect(PLAIN, "ada", "read")?;
     let plain = listed(PLAIN)?;
@@ -257,7 +260,9 @@ fn cases(s: &mut Suite, api: &Api) -> Result<()> {
         let mut to = reqwest::Url::parse(r.body["url"].as_str().context("authorize URL")?)?;
         to.query_pairs_mut().append_pair("account", "home");
         let consent = api.external(to.as_str())?;
-        back(api, &consent.header("location"), Some(&session), Some(&cookie))?
+        let r = back(api, &consent.header("location"), Some(&session), Some(&cookie))?;
+        listed(SEVERAL)?;
+        r
     });
     let several = listed(SEVERAL)?;
     let accounts: Vec<(String, String)> = several["accounts"].as_array().map(|l| l.iter().map(|a| (a["id"].as_str().unwrap_or_default().to_string(), a["account"].as_str().unwrap_or_default().to_string())).collect()).unwrap_or_default();
