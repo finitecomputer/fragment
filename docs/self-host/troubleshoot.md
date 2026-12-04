@@ -450,27 +450,31 @@ either, then run the `tailscale funnel` command again.
 ### Slack says the Request URL didn't respond
 
 Slack checks the app's Request URL when the app is made, before its
-signing secret is in Fragment, so the first check fails. Paste the
-signing secret on the setup page, then press **Retry** by the Request URL
-in the app's Event Subscriptions in Slack.
+signing secret is in Fragment, so the first check fails. On the setup
+page, paste the signing secret and the bot token and press **Connect**.
+Once it connects, press **Retry** by the Request URL in the app's Event
+Subscriptions in Slack.
 
 If it still fails, from a device off your tailnet,
-`https://inbox.<tailnet>.ts.net/` should answer `{"error":"not_found"}`.
-If it doesn't:
+`https://inbox.<tailnet>/` should answer `{"error":"not_found"}`. If it
+doesn't, in the box:
 
-- in the box, `tailscale funnel status` shows the socket. If not, turn
-  Funnel on again ([webhooks.md](webhooks.md#3-the-inbox-node));
-- `journalctl -u fragment-box | grep 'inbox:' | tail -1` says
-  `public at`. If it says `tailnet only`, `box.jsonc` has no
-  `public_inbox`: add it and restart Fragment.
+- `tailscale funnel status` names Fragment's socket. If not, turn Funnel
+  on again ([webhooks.md](webhooks.md#4-funnel));
+- `sudo journalctl -u fragment-box | grep 'inbox:' | tail -1` names the
+  socket (`alone, through …`). If it says `tailnet only`, `box.jsonc` has
+  no `public_inbox`: add it and restart Fragment. If it says `did not
+  start`, the line above it says why.
 
 ### Deliveries are refused with `403`
 
-The sender doesn't carry the app's inbox token, or signs with another
-secret than the one set in the app. The public inbox gives every refusal
-the same answer, so it can't say which. The app's page or `fragment open
-<app>` shows its webhook URL with its token. For Slack, paste the signing
-secret again on the setup page.
+The sender doesn't send what the app asks for: its inbox token, or a
+signature made with the secret set in the app. An app that checks
+signatures takes no token. The public inbox gives every refusal the same
+answer, so it can't say which. Send the same delivery from a tailnet
+device to `https://chat.example.net/api/f/<app>/inbox` instead: Fragment's
+answer there says why. For Slack, paste the signing secret again on the
+setup page and press **Connect**.
 
 ### Senders get `502`
 

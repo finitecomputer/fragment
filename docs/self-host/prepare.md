@@ -86,7 +86,7 @@ run.
 Decide whether outside services may deliver events to your apps:
 **webhooks**, which Slack needs to bring agents into your team's Slack,
 and which GitHub, Linear and others use. It's off unless you turn on the
-**public inbox**: one public name, `inbox.<tailnet>.ts.net`, that takes
+**public inbox**: one public name, such as `inbox.tail1234.ts.net`, that takes
 deliveries to apps' inboxes and nothing else. You can turn it on at any
 time after the install. [webhooks.md](webhooks.md) says what it opens,
 and how.
