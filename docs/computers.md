@@ -439,6 +439,7 @@ What every image may rely on, and must do.
 | `RESTORE_PENDING` | `1` when `/data` is being restored |
 | `FRAGMENT_DISK` | `fpac` when it mounts `/data` from its disk (below, "A disk") |
 | `FRAGMENT_DISK_FLUSH_MS` | on a disk, how long its boot waits for its final flush at its stop: past the platform's own wait (below, "A disk") |
+| `FRAGMENT_INTERNAL_PIN` | where its runtime takes the platform's names, an IPv4 address: the image pins them there at once (below, "The platform's names"); absent on celld |
 
 The guest holds no credential. Every request to those hosts, and to a
 provider's host (below, "Connections and operator keys"), goes through
@@ -484,6 +485,39 @@ signed by Cloudflare's containers CA, which the runtime puts at
 `/etc/cloudflare/certs/cloudflare-containers-ca.crt`: an image trusts it
 wherever its tools read trust (our Hermes image: the system bundle,
 Node's, and its Chromium's policy).
+
+### The platform's names
+
+A guest reaches the platform at names that are not in public DNS
+(`api.`, `model.`, `fpac.` and `codestorage.fragment.internal`, and the
+Sandbox SDK's `backups.sandbox.internal`). On Cloudflare a container's
+`resolv.conf` names public resolvers alone (1.1.1.1, 9.9.9.9,
+2606:4700:4700::1111), and its network sends them even a lookup of an
+intercepted name first, answering that name itself (`11.9.0.1`) only once
+they reply: a resolver that does not answer from its location fails the
+lookup (EAI_AGAIN), though the platform is up. On 2026-12-04 that stopped
+two production computers' model calls and saves for most of an hour
+(FIN-1065). Its intercepts match a request's Host, or its TLS server name,
+at any address: measured on preview that day, at the placeholder, at an
+address no one routes, and at 1.1.1.1 (local workerd's sidecar,
+proxy-everything, works the same way at `11.0.0.1`).
+
+So a start names that address (`FRAGMENT_INTERNAL_PIN`, from the
+deployment's `FRAGMENT_COMPUTER_PIN`), and the image's first program
+writes it for every one of those names in `/etc/hosts` at once, before
+anything looks one up (`fragment_bridge::hosts`: Hermes' pre-init, the
+stub's PID 1): no lookup of a platform name then asks anyone. Cloudflare
+mounts that file read-only (its PID 1 holds CAP_SYS_ADMIN): the pinned
+copy, `/run/fragment-hosts`, is bound over it. A hosts
+file that already names one of them (Docker's `--add-host`, an operator's)
+is left as it is. In the background the guest then asks the resolvers for
+the runtime's own answer, once one answers: one that differs is pinned
+instead, and said. celld's engine names none: it answers each name itself,
+at an address of its own that its egress takes the name from, and asks
+no one. What still asks public DNS: that background check, and every
+public name the guest reaches (the agent's own web, and a connection's or
+operator key's provider, whose credential the swap adds by the TLS server
+name).
 
 ### Its process
 

@@ -439,6 +439,12 @@ fn write_answer(manifest: &held::Manifest) -> std::io::Result<()> {
 fn pre_init() -> ! {
     let t0 = Instant::now();
     ev!("boot.pre_init");
+    // The platform's names pinned first, with no lookup (FIN-1065): before
+    // the disk's daemon, the restore and Hermes look one up; then checked
+    // against the runtime's own answer beside the boot, past its exec of s6
+    if fragment_bridge::hosts::pin_from_env().is_some() {
+        let _ = Command::new(format!("{OPT}/bin/fragment-bridge")).arg("pin-check").spawn();
+    }
     let _ = std::fs::remove_dir_all(RUN);
     std::fs::create_dir_all(RUN).unwrap_or_else(|e| fail(&format!("{RUN}: {e}")));
     // A disk's mount first, beside everything else here (docs/computers.md,

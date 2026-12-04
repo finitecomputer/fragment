@@ -2019,6 +2019,11 @@ impl ComputerCell {
             "FRAGMENT_MODEL": "http://model.fragment.internal",
             "FRAGMENT_IMAGE": image,
         });
+        // the address its runtime's intercepts take every name at: the
+        // guest pins the platform's names to it before it looks one up
+        if let Some(pin) = &self.cfg.computer_pin {
+            env["FRAGMENT_INTERNAL_PIN"] = json!(pin);
+        }
         match plan {
             Restore::Backup => env["RESTORE_PENDING"] = json!("1"),
             // its boot mounts /data from its disk (docs/computers.md, "A disk"),

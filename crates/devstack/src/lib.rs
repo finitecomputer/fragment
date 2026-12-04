@@ -587,6 +587,12 @@ pub struct Fleet {
     /// are off but for a run whose door links to SimpleX's servers for real
     /// (its `simplex-link`); `cargo xtask dev`'s are on.
     pub door_internet: bool,
+    /// Where a computer's guest pins the platform's names
+    /// (`FRAGMENT_COMPUTER_PIN`; docs/computers.md, "The platform's
+    /// names"): workerd's sidecar's address for them
+    /// (`containers::WORKERD_PIN`) on wrangler, none on celld, whose engine
+    /// answers each name itself at an address of its own.
+    pub computer_pin: Option<String>,
     /// How long a computer whose sleep's save keeps failing stays awake
     /// before it sleeps unsaved (`FRAGMENT_COMPUTER_UNSAVED_MAX_MS`; `None`:
     /// the cell's thirty minutes). The e2e's is short, so its lane sees the
@@ -843,6 +849,9 @@ impl Fleet {
         }
         if !self.door_internet {
             vars.push(("FRAGMENT_DOOR_INTERNET", "off"));
+        }
+        if let Some(pin) = &self.computer_pin {
+            vars.push(("FRAGMENT_COMPUTER_PIN", pin.as_str()));
         }
         if let Some(d) = &self.computer_disks {
             vars.push(("FRAGMENT_COMPUTER_DISKS", d.as_str()));

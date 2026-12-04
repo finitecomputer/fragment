@@ -327,6 +327,14 @@ pub struct Computer {
     /// keeps failing stays awake before it sleeps unsaved. See
     /// docs/computers.md, Lifecycle, and `fragment_core::computer`.
     pub computer_unsaved_max_ms: i64,
+    /// `FRAGMENT_COMPUTER_PIN`: the address a computer's runtime answers
+    /// every intercepted name with, and whose intercepts match a request's
+    /// Host or TLS server name at any address (Cloudflare's, local
+    /// workerd's): its guest pins the platform's names to it at once
+    /// (`FRAGMENT_INTERNAL_PIN`, docs/computers.md "The platform's names"),
+    /// so no lookup of one asks public DNS. Unset: none pinned (celld's
+    /// engine answers each name itself, at an address of its own).
+    pub computer_pin: Option<String>,
     /// `FRAGMENT_SUPPORT_URL` (the deploy config's `support_url`): where a
     /// person whose computer will not start gets help, an `https:` page or
     /// a `mailto:` address (`fragment_core::computer::support_url_ok`).
@@ -372,6 +380,10 @@ impl Computer {
             computer_unsaved_max_ms: var(env, "FRAGMENT_COMPUTER_UNSAVED_MAX_MS")
                 .map(|v| v.parse::<i64>().ok().filter(|ms| *ms >= 0).unwrap_or_else(|| panic!("FRAGMENT_COMPUTER_UNSAVED_MAX_MS is a whole number of ms, not {v:?}")))
                 .unwrap_or(fragment_core::computer::UNSAVED_MAX_MS_DEFAULT),
+            computer_pin: var(env, "FRAGMENT_COMPUTER_PIN").map(|a| {
+                assert!(a.parse::<std::net::Ipv4Addr>().is_ok(), "FRAGMENT_COMPUTER_PIN is an IPv4 address, not {a:?}");
+                a
+            }),
             support_url: var(env, "FRAGMENT_SUPPORT_URL").map(|u| {
                 assert!(fragment_core::computer::support_url_ok(&u), "FRAGMENT_SUPPORT_URL is an https: page or a mailto: address, not {u:?}");
                 u

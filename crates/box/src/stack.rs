@@ -354,6 +354,10 @@ pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
         doors: false,
         computer_internet: true,
         door_internet: true,
+        // the krun engine answers each intercepted name itself, at an
+        // address of its own: nothing to pin (docs/computers.md, "The
+        // platform's names")
+        computer_pin: None,
         computer_unsaved_max_ms: None,
         computer_disks: None,
         // the connections its config names, their tokens in their people's
