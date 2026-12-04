@@ -319,13 +319,14 @@ pub struct DroppingAtStart {
 }
 
 /// Starts a `DroppingAtStart` on `project`'s computers: Docker's events of
-/// each start of a container carrying the project's label.
+/// each start of a container carrying the project's label, each its id
+/// (`.Actor.ID`: Docker 29's events have no `.ID`) and name.
 pub fn drop_public_dns_at_start(project: &Path) -> Result<DroppingAtStart> {
     use std::io::BufRead;
     let label = project_label(project)?;
     let filter = format!("label={PROJECT_LABEL}={label}");
     let mut events = Command::new("docker")
-        .args(["events", "--filter", "type=container", "--filter", "event=start", "--filter", &filter, "--format", "{{.ID}} {{.Actor.Attributes.name}}"])
+        .args(["events", "--filter", "type=container", "--filter", "event=start", "--filter", &filter, "--format", "{{.Actor.ID}} {{.Actor.Attributes.name}}"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
