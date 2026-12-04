@@ -77,10 +77,10 @@ pub struct Held {
     pub compatibility: bool,
     /// The provider account it is (the ID token's `sub`).
     pub identifier: Option<String>,
-    /// The OAuth client its grant was given to (its row's `client_id` as it
-    /// landed): a row now naming another is a grant that client never
-    /// gave, so its person connects again (`current`), and its refresh
-    /// token goes nowhere.
+    /// The OAuth client its grant was given to, at the token endpoint that
+    /// gave it (`client_of`, as its row named them when it landed): a row
+    /// now naming another is a grant that client never gave, so its person
+    /// connects again (`current`), and its refresh token goes nowhere.
     pub client: String,
     /// Its label as its person knows it (an email).
     pub label: Option<String>,
@@ -210,7 +210,7 @@ pub fn land(list: &mut Vec<Held>, import: &HeldImport, client: &str, sealed: Str
     Imported::Done
 }
 
-/// `list` as it stands for `client` (its row's `client_id` now): an
+/// `list` as it stands for `client` (its row's now: `client_of`): an
 /// account another client was granted needs connecting again.
 pub fn current(mut list: Vec<Held>, client: &str) -> Vec<Held> {
     for h in list.iter_mut().filter(|h| h.client != client) {
@@ -371,14 +371,35 @@ pub fn refreshed(o: &ConnectionOAuth, account_host: Option<&AccountHost>, status
     Refreshed::Tokens(Renewed { access: access.to_string(), refresh, expires_in, scopes, metadata })
 }
 
-/// A provider's error word, as a log or an answer may say it: an OAuth
-/// error code (lower case letters and `_`, at most 40), else `other`, so
-/// nothing a provider echoes in it (a token) is ever said.
+/// The error words a log or an answer may repeat: RFC 6749 §5.2's, and
+/// Slack's for its token endpoint. Any other is said as `other`, so nothing
+/// a provider echoes in its error (a token) is ever said.
+const WORDS: [&str; 14] = [
+    "invalid_request",
+    "invalid_client",
+    "invalid_grant",
+    "unauthorized_client",
+    "unsupported_grant_type",
+    "invalid_scope",
+    "server_error",
+    "temporarily_unavailable",
+    "invalid_client_id",
+    "bad_client_secret",
+    "invalid_grant_type",
+    "invalid_auth",
+    "ratelimited",
+    "internal_error",
+];
+
 fn word(error: &str) -> &str {
-    match (1..=40).contains(&error.len()) && error.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
-        true => error,
-        false => "other",
-    }
+    WORDS.iter().find(|w| **w == error).copied().unwrap_or("other")
+}
+
+/// The authorization server a grant is bound to: its row's client, at its
+/// token endpoint (`Held::client`). The same client id at another server
+/// is another client.
+pub fn client_of(o: &ConnectionOAuth) -> String {
+    format!("{} {}", o.client_id, o.exchange)
 }
 
 /// `held` refreshed with `renewed` at `now_ms`: its new grant `sealed`,
@@ -486,6 +507,10 @@ mod tests {
         // a row now naming another client: each account connects again
         assert!(current(list.clone(), "client").iter().all(|h| h.authorized));
         assert!(current(list.clone(), "another-client").iter().all(|h| !h.authorized));
+        // the same client id at another server is another client
+        let o = oauth();
+        let moved = ConnectionOAuth { exchange: "https://elsewhere.example/token".into(), ..o.clone() };
+        assert_ne!(client_of(&o), client_of(&moved));
     }
 
     #[test]
@@ -568,7 +593,7 @@ mod tests {
             _ => panic!("failed"),
         }
         // a provider that echoes a token in its error word: never said
-        for echoed in ["ya29.a0AfB_secret", "xoxe-1-My0xLTIx", "token_ABC"] {
+        for echoed in ["ya29.a0AfB_secret", "xoxe-1-My0xLTIx", "token_ABC", "abcdefghijklmnopqrstuvwxyz"] {
             match refreshed(&oauth(), None, 500, &json!({ "error": echoed })) {
                 Refreshed::Failed(why) => assert_eq!(why, "500 other", "{echoed}"),
                 _ => panic!("failed"),
