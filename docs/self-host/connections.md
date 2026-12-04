@@ -267,8 +267,17 @@ restarted.
 A release from before connections doesn't know the `connections` block,
 and won't start with it in `box.jsonc`, even empty. Before you roll back
 to one ([operate.md](operate.md)), copy `box.jsonc` aside and remove the
-block. Your people's tokens stay in the box's data, and work again once
-you're back on a release with connections and the block is restored.
+block. Your people's tokens stay in the box's data.
+
+To come forward again, in this order, so the running release never reads
+a block it doesn't know:
+
+1. `sudo systemctl stop fragment-box` (the older release stops itself,
+   saving its computers).
+2. Switch to the newer release, as [operate.md](operate.md) upgrades
+   to one (`sudo /opt/fragment-box/releases/<version>/bin/fragment-box activate`).
+3. Put the `connections` block back in `box.jsonc`.
+4. `/opt/fragment-box/current/bin/fragment-box check --config /etc/fragment-box/box.jsonc && sudo systemctl start fragment-box`.
 
 ## Disconnecting, and when a person leaves
 

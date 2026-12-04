@@ -790,11 +790,12 @@ Exactly one of these holds:
 
 out, open. A frame the fragment sends. Open (`x-fragment-open`, docs/wire): a reader skips a frame it does not know (the CLI's `channel --follow`, cell/client.mjs, the iOS app).
 
-`type: "hello"`. First on every socket: who the page is to the fragment (the role is fixed while the socket stays open), the platform's origin (the one page that frames it with its person's session, whose messages a framed page may take: docs/api.md, The shell), and everyone on the page who shares presence; and what a message of the person's may carry (add-only: absent from an older platform).
+`type: "hello"`. First on every socket: who the page is to the fragment (the role is fixed while the socket stays open), the platform's origin (the one page that frames it with its person's session, whose messages a framed page may take: docs/api.md, The shell), and everyone on the page who shares presence; and what a message of the person's may carry (add-only: absent from an older platform). `inbox`: the origin outside senders reach apps' inboxes at, where it is not the platform's (a self-hosted box's public inbox; add-only, and absent where senders use the platform's).
 
 | field | type | | |
 | --- | --- | --- | --- |
 | `id` | `string` | required |  |
+| `inbox` | `string` or `null` | optional |  |
 | `limits` | [`UploadLimits`](#uploadlimits) or `null` | optional |  |
 | `platform` | `string` | required |  |
 | `presence` | `array` of [`Present`](#present) | required |  |
@@ -1527,6 +1528,7 @@ out.
 | field | type | | |
 | --- | --- | --- | --- |
 | `canonical` | `string` | required | Its own origin, where its page is served. |
+| `inbox` | `string` or `null` | optional | Where outside senders send its inbox's webhooks instead, when that is not the platform's origin: a self-hosted box's public inbox (add-only; absent, `platform`). |
 | `platform` | `string` | required | The platform's own origin, where people open its join links and send its inbox's webhooks: a client inside a computer reaches the API at an internal host, so a link for a person names this one. |
 
 ### `Visibility`

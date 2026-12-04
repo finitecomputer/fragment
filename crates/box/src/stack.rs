@@ -68,7 +68,9 @@ const DEFAULT_PLAN: &str = "seat";
 ///   `node/.celld/dev`, the release's cell linked in as `node/cell`;
 /// - `logs/`: each start's node log;
 /// - `asleep-at-stop.json`: whose computers the last stop put to sleep, until
-///   a start wakes them (`stop`, `wake_slept`), and its lock.
+///   a start wakes them (`stop`, `wake_slept`), and its lock;
+/// - `public-inbox.sock`: the public inbox's socket, while the box runs with
+///   one (`config::PublicInbox`).
 ///
 /// Back all of it up, with the box stopped. Only `logs/` can be lost.
 pub struct State {
@@ -93,6 +95,9 @@ impl State {
     }
     pub fn asleep_at_stop(&self) -> PathBuf {
         self.root.join("asleep-at-stop.json")
+    }
+    pub fn public_inbox(&self) -> PathBuf {
+        self.root.join(crate::config::PUBLIC_INBOX_SOCKET)
     }
 
     /// Makes its directories, refusing a state directory inside a release
@@ -207,6 +212,10 @@ pub struct Plan {
     pub door: fragment_identity_door::Config,
 }
 
+/// What a box offers of connections (`connections`): its catalog's JSON
+/// (none: it offers none), and each row's client secret, by row.
+pub type Offered = (Option<String>, Vec<(String, String)>);
+
 /// The connections the box offers (FIN-883; docs/self-host/connections.md):
 /// the catalog of the rows its config names, each as the release ships it
 /// (`deploy/providers/<row>.jsonc`, devstack::rows) with the org's client's
@@ -214,7 +223,7 @@ pub struct Plan {
 /// from its file. None and none: it offers none. Their tokens are kept in
 /// their people's Vaults (`FRAGMENT_CONNECTION_TOKENS=vault`), since the
 /// door has no Pipes.
-pub fn connections(config: &Config, release: &Release) -> Result<(Option<String>, Vec<(String, String)>)> {
+pub fn connections(config: &Config, release: &Release) -> Result<Offered> {
     if config.connections.is_empty() {
         return Ok((None, vec![]));
     }
@@ -312,7 +321,9 @@ pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
         connection_secret_values,
         connection_tokens: Some("vault".into()),
         swap_upstream: None,
-        connectors: Some(devstack::celld::connectors()),
+        // Slack only with the public inbox, its events' one way in
+        connectors: Some(devstack::celld::connectors(config.public_inbox.is_some())),
+        inbox_url: config.public_inbox.as_ref().map(|p| p.url.clone()),
         // set once OpenBao runs (`run`)
         secrets: devstack::Secrets::Vars,
     };
@@ -504,6 +515,19 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
             return Err(e);
         }
     };
+    // the public inbox, when its operator turned it on, once the node holds
+    // the platform's port (so no delivery reaches anything else there), and
+    // after a start that refused nothing it serves (a second run fails on
+    // the node's ports first). Until then a sender's delivery finds no
+    // socket and Funnel answers it 502, which the sender sends again. One
+    // that won't start leaves the box serving its tailnet, and says why
+    let inbox = match public_inbox(config, &state) {
+        Ok(inbox) => inbox,
+        Err(e) => {
+            println!("fragment-box: the public inbox did not start, so outside senders' deliveries are refused: {e:#}");
+            None
+        }
+    };
     println!("fragment-box {}: ready in {took:.1?} at {} (its front door: {})", release.manifest.version, config.platform_url, node.base);
     println!("  release:   {} ({}, schema {}, {})", release.dir.display(), release.manifest.commit, release.manifest.schema, release.manifest.celld);
     println!("  sign-in:   the identity door at {} (127.0.0.1:{}), signing people in at {}", config.door_url, config.ports.door, config.provider.issuer);
@@ -514,6 +538,11 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     println!("  handlers:  up to {HANDLER_BUDGET_S} s each (a request's starts, each one alarm's wall, and a minute)");
     println!("  code:      {} (org {})", config.codestore.url, config.codestore.org);
     println!("  state:     {}", state.root.display());
+    match (&config.public_inbox, &inbox) {
+        (Some(p), Some(i)) => println!("  inbox:     public at {}: POST /api/f/<name>/inbox alone, through {}", p.url, i.socket().display()),
+        (Some(p), None) => println!("  inbox:     public at {} did not start (above): outside senders are refused", p.url),
+        (None, _) => println!("  inbox:     tailnet only (no public_inbox)"),
+    }
     println!("  node log:  {}", node.log.display());
     // what the box's last stop put to sleep, woken beside the watch below
     let (waking, platform) = (State { root: config.state_dir.clone() }, config.platform_url.clone());
@@ -527,7 +556,31 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     let removed = tools.engine.remove(&state.node())?;
     println!("fragment-box: {}; removed {removed} computers it left", end.line());
     drop(bao);
+    drop(inbox);
     end.result()
+}
+
+/// What `check` says of the public inbox.
+fn check_line(config: &Config) -> String {
+    let state = State { root: config.state_dir.clone() };
+    match &config.public_inbox {
+        Some(p) => format!("public inbox at {}: POST /api/f/<name>/inbox alone, through {}", p.url, state.public_inbox().display()),
+        None => "public inbox off: the box takes nothing from outside its tailnet".into(),
+    }
+}
+
+/// The public inbox's proxy (`fragment_devstack::public_inbox`) on the
+/// state directory's socket, in front of the node's front door, when the
+/// config turns it on.
+pub fn public_inbox(config: &Config, state: &State) -> Result<Option<devstack::public_inbox::PublicInbox>> {
+    let Some(_) = &config.public_inbox else { return Ok(None) };
+    let opts = devstack::public_inbox::Options {
+        socket: state.public_inbox(),
+        upstream_port: config.ports.platform,
+        platform_url: config.platform_url.clone(),
+        limits: devstack::public_inbox::Limits::BOX,
+    };
+    devstack::public_inbox::PublicInbox::start(opts).map(Some).context("the public inbox")
 }
 
 /// What a started box runs: its node, ready, and beside it OpenBao, the
@@ -860,6 +913,7 @@ pub fn check(config: &Config, release: &Release) -> Result<Vec<String>> {
     if let Some(list) = list {
         said.extend(trust_warnings(release, &list).into_iter().map(|w| format!("warning: {w}")));
     }
+    said.push(check_line(config));
     if !state.root.exists() {
         said.push(format!("{} does not exist yet: the first start makes it", state.root.display()));
     }
@@ -1198,6 +1252,101 @@ mod tests {
 
     /// Goal: the box's data never lands in a release, and a state directory
     /// others may read is refused.
+    /// Goal: a box takes nothing from outside its tailnet unless its config
+    /// names a public inbox; with one, the proxy listens on the state
+    /// directory's socket, alone in front of the platform's port, and a
+    /// delivery reaches it under the platform's own name, from the sender
+    /// tailscaled named. A second start while it serves is refused, and it
+    /// serves on. Restart: a start after a crash takes the socket it left.
+    #[test]
+    fn the_public_inbox_is_off_unless_named() {
+        use std::io::{Read as _, Write as _};
+        let root = scratch();
+        let off = config(&root);
+        let state = State { root: off.state_dir.clone() };
+        state.prepare(&release(&root)).unwrap();
+        assert!(public_inbox(&off, &state).unwrap().is_none());
+        assert!(!state.public_inbox().exists(), "off: no socket");
+        assert!(check_line(&off).contains("off"), "{}", check_line(&off));
+        // a stand-in for the node's front door on the platform's port
+        let front = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = front.local_addr().unwrap().port();
+        let (tx, seen) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for conn in front.incoming() {
+                let mut conn = conn.unwrap();
+                let mut buf = [0u8; 8192];
+                let n = conn.read(&mut buf).unwrap();
+                tx.send(String::from_utf8_lossy(&buf[..n]).to_string()).unwrap();
+                conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\n\r\n{\"ok\":true}").unwrap();
+            }
+        });
+        let mut on = off;
+        on.public_inbox = Some(crate::config::PublicInbox { url: "https://inbox.tailnet.ts.net".into() });
+        on.ports.platform = port;
+        let ask = |socket: &Path| {
+            let mut c = std::os::unix::net::UnixStream::connect(socket).unwrap();
+            c.write_all(b"POST /api/f/hooks--k3x9/inbox?t=ab12 HTTP/1.1\r\nx-forwarded-for: 203.0.113.7\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}").unwrap();
+            let mut out = String::new();
+            c.read_to_string(&mut out).unwrap();
+            out
+        };
+        for round in 0..2 {
+            let inbox = public_inbox(&on, &state).unwrap().unwrap();
+            assert_eq!(inbox.socket(), state.public_inbox());
+            if round == 0 {
+                let out = ask(inbox.socket());
+                assert!(out.starts_with("HTTP/1.1 200 OK") && out.ends_with("{\"ok\":true}"), "{out}");
+                let req = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(req.starts_with("POST /api/f/hooks--k3x9/inbox HTTP/1.1") && req.contains("x-fragment-inbox-token: ab12\r\n"), "the token in its header alone: {req}");
+                assert!(req.contains("host: chat.example.net\r\n") && req.contains("cf-connecting-ip: 203.0.113.7\r\n"), "{req}");
+                // a second start while it serves is refused, and leaves it be
+                assert!(public_inbox(&on, &state).is_err());
+                assert!(ask(inbox.socket()).starts_with("HTTP/1.1 200 OK"));
+                // a crash: its socket stays, answering no one
+                drop(inbox);
+                drop(std::os::unix::net::UnixListener::bind(state.public_inbox()).unwrap());
+            } else {
+                assert!(ask(inbox.socket()).starts_with("HTTP/1.1 200 OK"));
+                drop(inbox);
+                assert!(!state.public_inbox().exists(), "a stop removes it");
+            }
+        }
+        assert!(check_line(&on).contains("public inbox at https://inbox.tailnet.ts.net"), "{}", check_line(&on));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Goal: a box tells its cell where senders reach its apps' inboxes,
+    /// and allows Slack's door, only with its public inbox: without one, no
+    /// inbox origin and no Slack; never Telegram. Replay: planned again, the
+    /// same.
+    #[test]
+    fn slack_comes_with_the_public_inbox_alone() {
+        let root = scratch();
+        let release = release(&root);
+        let off = config(&root);
+        let state = State { root: off.state_dir.clone() };
+        state.prepare(&release).unwrap();
+        let ids = |fleet: &devstack::Fleet| -> Vec<String> { fragment_core::connectors::Policy::parse(fleet.connectors.as_deref().unwrap()).unwrap().entries().iter().map(|c| c.id.clone()).collect() };
+        let mut on = config(&root);
+        on.public_inbox = Some(crate::config::PublicInbox { url: "https://inbox.tailnet.ts.net".into() });
+        for _ in 0..2 {
+            let without = plan(&off, &release, &state).unwrap().fleet;
+            assert_eq!((without.inbox_url.as_deref(), ids(&without)), (None, vec!["simplex".to_string()]));
+            let with = plan(&on, &release, &state).unwrap().fleet;
+            assert_eq!((with.inbox_url.as_deref(), ids(&with)), (Some("https://inbox.tailnet.ts.net"), vec!["simplex".to_string(), "slack".to_string()]));
+        }
+        // the cell's variables say it
+        let mut fleet = plan(&on, &release, &state).unwrap().fleet;
+        write_project(&release, &state.node()).unwrap();
+        fleet.secrets = devstack::Secrets::Vars;
+        fleet.configure(None, &state.node()).unwrap();
+        let vars = fs::read_to_string(state.node().join(".dev.vars")).unwrap();
+        assert!(vars.contains("FRAGMENT_INBOX_URL=https://inbox.tailnet.ts.net"), "{vars}");
+        assert!(vars.contains("\"slack\"") && !vars.contains("telegram"), "{vars}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn state_lives_outside_every_release() {
         use std::os::unix::fs::PermissionsExt as _;

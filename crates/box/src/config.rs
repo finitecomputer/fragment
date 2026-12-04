@@ -21,7 +21,9 @@
 //!   "codestore": { "url": "http://127.0.0.1:8792", "org": "fragment-box",
 //!                  "key_file": "/etc/fragment-box/codestore-key.pem" },
 //!   "connections": { "google": { "client_id": "…",
-//!                                "client_secret_file": "/etc/fragment-box/google-oauth-secret" } }
+//!                                "client_secret_file": "/etc/fragment-box/google-oauth-secret" } },
+//!   // optional: webhooks from outside, to apps' inboxes alone
+//!   "public_inbox": { "url": "https://inbox.example-tailnet.ts.net" }
 //! }
 //! ```
 
@@ -78,6 +80,13 @@ struct Raw {
     connections: BTreeMap<String, RawConnection>,
     #[serde(default)]
     ports: Ports,
+    public_inbox: Option<RawInbox>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawInbox {
+    url: String,
 }
 
 /// A connection the box offers (docs/self-host/connections.md): a row the
@@ -151,6 +160,10 @@ pub struct Config {
     /// and refreshed by the box (FIN-883).
     pub connections: Vec<Connection>,
     pub ports: Ports,
+    /// The public inbox (`fragment_devstack::public_inbox`), when its
+    /// operator turned it on: off, the box takes nothing from outside its
+    /// tailnet.
+    pub public_inbox: Option<PublicInbox>,
 }
 
 /// A connection the box offers: its row (a file the release ships), the
@@ -185,6 +198,17 @@ impl Connection {
         r
     }
 }
+
+/// The public inbox: the origin webhook senders reach it at (Tailscale
+/// Funnel's name for the box's `inbox` node), which hands each request to
+/// the proxy's socket in the state directory (`State::public_inbox`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicInbox {
+    pub url: String,
+}
+
+/// The public inbox's socket, in the state directory.
+pub const PUBLIC_INBOX_SOCKET: &str = "public-inbox.sock";
 
 /// A slot's key: its secret's name in the box's store, and the file the
 /// operator keeps its value in.
@@ -344,6 +368,26 @@ impl Config {
                 c.row
             );
         }
+        let public_inbox = match raw.public_inbox {
+            None => None,
+            Some(i) => {
+                let host = origin("public_inbox.url", &i.url)?;
+                anyhow::ensure!(host != platform && host != door, "public_inbox.url: {host} is the platform's or the door's name: the public inbox has a name of its own (its Tailscale node's)");
+                anyhow::ensure!(!app_host(&host, &fragments) && host != fragments, "public_inbox.url: {host} is an app's address under {fragments}: give it a name outside it");
+                let socket = raw.state_dir.join(PUBLIC_INBOX_SOCKET);
+                anyhow::ensure!(
+                    socket.as_os_str().len() <= fragment_devstack::public_inbox::SOCKET_PATH_MAX,
+                    "public_inbox: its socket, {}, is longer than a Unix socket's path may be: a shorter state_dir",
+                    socket.display()
+                );
+                // as a browser writes an origin (lower case, no default
+                // port), which is how the cell takes `FRAGMENT_INBOX_URL`:
+                // any other spelling would stop it serving
+                let url = reqwest::Url::parse(&i.url).map(|u| u.origin().ascii_serialization()).context("public_inbox.url")?;
+                anyhow::ensure!(fragment_core::frames::is_origin(&url), "public_inbox.url: {:?} is no origin a browser could name", i.url);
+                Some(PublicInbox { url })
+            }
+        };
         Ok(Config {
             state_dir: raw.state_dir,
             platform_url: raw.platform_url.trim_end_matches('/').to_string(),
@@ -360,6 +404,7 @@ impl Config {
             codestore,
             connections,
             ports,
+            public_inbox,
         })
     }
 
@@ -492,6 +537,25 @@ pub(crate) mod tests {
         refused(format!("{}{}", &ok[..start], &ok[end..]), "codestore");
         refused(ok.replace("\"org\": \"fragment-box\"", "\"org\": \"a b\""), "codestore.org");
         refused(ok.replace("http://127.0.0.1:8792", "http://store.example.net"), "codestore.url");
+        // the public inbox: a name of its own, an origin, nothing else
+        let inbox = |url: &str| ok.replace("\"engine\"", &format!("\"public_inbox\": {{ \"url\": \"{url}\" }}, \"engine\""));
+        refused(inbox("https://chat.example.net"), "public_inbox.url");
+        refused(inbox("https://door.example.net"), "public_inbox.url");
+        refused(inbox("https://hooks.apps.example.net"), "public_inbox.url");
+        refused(inbox("http://inbox.tailnet.ts.net"), "public_inbox.url");
+        refused(inbox("https://inbox.tailnet.ts.net/api"), "public_inbox.url");
+        refused(ok.replace("\"engine\"", "\"public_inbox\": { \"url\": \"https://inbox.tailnet.ts.net\", \"open\": true }, \"engine\""), "open");
+        refused(inbox("https://inbox.tailnet.ts.net").replace("/var/lib/fragment-box", &format!("/{}", "s".repeat(100))), "public_inbox");
+        assert_eq!(Config::parse(&ok).unwrap().public_inbox, None, "off unless named");
+        assert_eq!(Config::parse(&inbox("https://inbox.tailnet.ts.net/")).unwrap().public_inbox, Some(PublicInbox { url: "https://inbox.tailnet.ts.net".into() }));
+        // other spellings of that origin are taken as a browser writes it,
+        // which is how the cell takes it (fragment_core::frames::is_origin)
+        for spelled in ["https://Inbox.Tailnet.ts.net", "https://inbox.tailnet.ts.net:443", "https://INBOX.tailnet.ts.net:443/"] {
+            let url = Config::parse(&inbox(spelled)).unwrap().public_inbox.unwrap().url;
+            assert_eq!(url, "https://inbox.tailnet.ts.net", "{spelled}");
+            assert!(fragment_core::frames::is_origin(&url), "{url}");
+        }
+        assert_eq!(Config::parse(&inbox("https://inbox.tailnet.ts.net:8443")).unwrap().public_inbox.unwrap().url, "https://inbox.tailnet.ts.net:8443", "a port of its own is kept");
         // on one machine, http on its own names
         let local = ok.replace("https://chat.example.net", "http://chat.localhost:9790").replace("https://door.example.net", "http://door.localhost:9804");
         assert_eq!(Config::parse(&local).unwrap().platform_url, "http://chat.localhost:9790");
