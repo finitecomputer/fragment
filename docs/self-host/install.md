@@ -1015,68 +1015,81 @@ without the script the box would stay down. Write the script as
 # Usage, as the LaunchDaemon's program: fragment-box-vm <instance>
 set -u
 INSTANCE=${1:-box}
-LOOK_S=5     # how often the VM's process is looked for
+DIR=${LIMA_HOME:-$HOME/.lima}/$INSTANCE
+LOOK_S=5     # how often the VM's process is looked at
 EXIT_S=10    # how long Lima may take to end by itself once it's gone
-BOOT_S=900   # how long the VM's process may take to appear after a start
+BOOT_S=300   # how long the VM's process may take to appear after a start
+HALT_S=15    # how long the VM's process may take to end after Lima did
 
 say() { echo "$(date '+%Y-%m-%d %H:%M:%S') fragment-box-vm: $*"; }
-# this user's Virtualization processes: one per running VM
-vm_pids() { pgrep -U "$(id -u)" -f 'XPCServices/com\.apple\.Virtualization\.VirtualMachine\.xpc' | tr '\n' ' '; }
+nap() { sleep "$1" & wait $!; }
+# The VM's process: the one holding the VM's disk (<instance>/disk, as Lima
+# 2 names it) open. Lima's host agent doesn't; Virtualization.framework's
+# process does.
+vm_pid() { lsof -t "$DIR/disk" 2>/dev/null | head -n 1; }
+# Lima's host agent for this VM, running
+lima_runs() { p=$(cat "$DIR/ha.pid" 2>/dev/null) && [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
+# A VM process that outlived its Lima holds the disk, so no start can
+# follow: it gets $1 seconds to end by itself, then it ends.
+end_left() {
+  left=$(vm_pid)
+  [ -n "$left" ] || return 0
+  i=0
+  while [ "$(vm_pid)" = "$left" ] && [ "$i" -lt "$1" ]; do nap 1; i=$((i + 1)); done
+  [ "$(vm_pid)" = "$left" ] || return 0
+  say "the VM's process $left outlived Lima: ending it"
+  kill -KILL "$left"
+  i=0
+  while [ -n "$(vm_pid)" ] && [ "$i" -lt 10 ]; do nap 1; i=$((i + 1)); done
+}
 
-before=" $(vm_pids)"
-limactl start "$INSTANCE" --foreground --tty=false &
-lima=$!
-vm=
-# a stop asked for (launchd's SIGTERM): Lima stops the VM as it always did.
-# A VM process that outlives Lima would hold the VM's disk, and no start
-# could follow: it ends too.
+lima= vm=
+# A stop asked for (launchd's SIGTERM): Lima stops the VM as it always did.
 stop_asked() {
   say "asked to stop: stopping Lima"
-  kill -TERM "$lima" 2>/dev/null
-  wait "$lima"
-  say "Lima ended ($?)"
-  if [ -n "$vm" ] && kill -0 "$vm" 2>/dev/null; then
-    say "the VM's process $vm outlived Lima: ending it"
-    kill -KILL "$vm"
+  if [ -n "$lima" ]; then
+    kill -TERM "$lima" 2>/dev/null
+    wait "$lima"
+    say "Lima ended ($?)"
   fi
+  end_left "$HALT_S"
   exit 0
 }
 trap stop_asked TERM INT
 
+lima_runs || end_left 0
+limactl start "$INSTANCE" --foreground --tty=false &
+lima=$!
+
 waited=0
 while kill -0 "$lima" 2>/dev/null; do
-  sleep "$LOOK_S" & wait $!
+  nap "$LOOK_S"
   if [ -z "$vm" ]; then
-    # the VM's process: the one this user didn't run before Lima started
-    new=
-    for p in $(vm_pids); do
-      case "$before " in *" $p "*) ;; *) new="$new $p" ;; esac
-    done
-    set -- $new
-    if [ $# -eq 1 ]; then
-      vm=$1
+    vm=$(vm_pid)
+    if [ -n "$vm" ]; then
       say "watching the VM's process $vm"
-    elif [ $# -gt 1 ]; then
-      say "more than one new VM process ($new): not watching"
-      wait "$lima"; exit $?
-    else
-      waited=$((waited + LOOK_S))
-      [ "$waited" -lt "$BOOT_S" ] || { say "no VM process after $BOOT_S s: not watching"; wait "$lima"; exit $?; }
+      continue
     fi
-  elif ! kill -0 "$vm" 2>/dev/null; then
+    waited=$((waited + LOOK_S))
+    [ "$waited" -ge "$BOOT_S" ] || continue
+    say "no VM process $BOOT_S s after the start: stopping Lima, so launchd starts the VM again"
+  elif [ "$(vm_pid)" = "$vm" ]; then
+    continue
+  else
     # a VM that stopped (shut down from inside) ends Lima by itself; one
     # whose process died doesn't
     i=0
-    while kill -0 "$lima" 2>/dev/null && [ "$i" -lt "$EXIT_S" ]; do sleep 1; i=$((i + 1)); done
-    if kill -0 "$lima" 2>/dev/null; then
-      say "the VM's process $vm died, and Lima still runs: stopping Lima, so launchd starts the VM again"
-      limactl stop --force "$INSTANCE"
-      wait "$lima"
-      exit 1
+    while kill -0 "$lima" 2>/dev/null && [ "$i" -lt "$EXIT_S" ]; do nap 1; i=$((i + 1)); done
+    if ! kill -0 "$lima" 2>/dev/null; then
+      say "the VM stopped, and Lima with it"
+      wait "$lima"; exit $?
     fi
-    say "the VM stopped, and Lima with it"
-    wait "$lima"; exit $?
+    say "the VM's process $vm died, and Lima still runs: stopping Lima, so launchd starts the VM again"
   fi
+  kill -KILL "$lima"
+  wait "$lima"
+  end_left 0
+  exit 1
 done
 wait "$lima"
 ```
