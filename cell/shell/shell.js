@@ -33,6 +33,7 @@ import { createContinue } from "./continue.js";
 import { createSessionRefresh } from "./session-refresh.js";
 import { createOnboarding } from "./onboarding.js";
 import { createComputer } from "./computer.js";
+import { createNotifications } from "./notifications.js";
 import { createAgentSettings } from "./agent-settings.js";
 import { createRuntimes } from "./agent-runtimes.js";
 import { createConnections, createAgentHomes, createSimplex, createConnectors, TELEGRAM, SLACK, SIMPLEX } from "./connections.js";
@@ -95,7 +96,7 @@ const promptDeck = { hand: APP_PROMPTS.map((_, i) => i).slice(0, PROMPT_HAND), d
 // seat: theirs, as Settings last read it (`GET /api/seat`'s; none unread)
 // What a late answer may still do: one latest ask a kind (asks.js)
 const asks = createAsks();
-const state = { me: null, guest: false, fragments: [], limits: null, notices: [], computer: null, agents: new Map(), computerFailed: false, current: store.get(CURRENT, null), frames: new Map(), page: null, seat: null, making: null, focusAsk: null };
+const state = { me: null, guest: false, fragments: [], limits: null, notices: [], changelog: null, computer: null, agents: new Map(), computerFailed: false, current: store.get(CURRENT, null), frames: new Map(), page: null, seat: null, making: null, focusAsk: null };
 
 // ---- the API, as this page calls it: the person's platform session ----
 class ApiError extends Error {
@@ -1687,6 +1688,62 @@ addEventListener("message", async (e) => {
 // nothing does: its caller asks after the read that follows the action,
 // and `load` lets the newest read to land win, so the list it reads then
 // was read after the answer. Any other address, this page goes to.
+// A public, read-only fragment (the deployment's changelog) framed directly
+// in the viewer without `/auth/frame`, so no user session is minted and no
+// stranger-consent prompt blocks it.
+function openPublicFragment(href, title = "What’s new") {
+  const key = "public:changelog";
+  const shown = document.querySelector(`#stack .pane[data-key="${CSS.escape(key)}"] iframe`);
+  if (shown) {
+    shown.src = href;
+    shown.dataset.src = href;
+  }
+  const frame = frameOf(href, title);
+  show({
+    key,
+    title,
+    icon: paneIcon("bell"),
+    body: frame,
+    persist: false,
+    actions: [
+      { icon: "reload", title: "Reload", onClick: () => { const f = document.querySelector(`#stack .pane[data-key="${CSS.escape(key)}"] iframe`) || frame; f.src = f.dataset.src || href; } },
+      { icon: "external", title: "Open in a new tab", onClick: () => window.open(href, "_blank", "noopener") },
+    ],
+  });
+  navigated();
+}
+
+// Intercept notice links the shell can open natively: the configured
+// changelog fragment (anonymously in the desktop viewer) and in-app
+// `/settings#…` anchors. Returns true when handled.
+function openNoticeLink(href) {
+  let url;
+  try {
+    url = new URL(href, location.href);
+  } catch {
+    return false;
+  }
+  if (state.changelog) {
+    try {
+      const logOrigin = new URL(state.changelog, location.href).origin;
+      if (url.origin === logOrigin) {
+        openPublicFragment(url.href, "What’s new");
+        leaveSidebar();
+        return true;
+      }
+    } catch {}
+  }
+  if (url.origin === location.origin && url.pathname === SETTINGS) {
+    const hash = url.hash.slice(1);
+    openSettings()
+      .then(() => { if (hash) document.getElementById(hash)?.scrollIntoView?.({ behavior: "smooth", block: "start" }); })
+      .catch((e) => notice("Settings did not open", e.message));
+    leaveSidebar();
+    return true;
+  }
+  return false;
+}
+
 function openPage(href) {
   let url;
   try {
@@ -2240,12 +2297,14 @@ const launcher = createLauncher({
 // asked before it never shows the computer as it was before: answered
 // after it, the read would undo it.
 const ASK_PATH = /^\/vault\/ask\/([0-9a-f]{32})$/;
-const { computerOf, prewake, renderComputer, restartComputer, computerSection } = createComputer({
+let renderNotifications = () => {};
+const { computerOf, prewake, renderComputer, restartComputer, computerSection, act: actNotice } = createComputer({
   api, el, seg, named, section, line, actionLine, computer: () => state.computer,
   notices: () => state.notices, agents: () => state.agents, computerFailed: () => state.computerFailed,
   setupPending: () => onboarding.setupPending(),
   made: (c) => { asks.ask("computer"); state.computer = c; }, computerIs, reopenSettings, openScreen, markOffer,
-  reads: () => reads, load, openPage: (url) => openPage(url),
+  reads: () => reads, load, openPage: (url) => openPage(url), openNoticeLink,
+  onRender: () => renderNotifications(),
   focusedNotice: () => state.focusAsk,
   clearFocusedNotice: (answered) => {
     if (!state.focusAsk) return;
@@ -2254,6 +2313,19 @@ const { computerOf, prewake, renderComputer, restartComputer, computerSection } 
     if (!answered) said("That secret request is no longer waiting", "It may have already been answered, declined, or expired.");
   },
 });
+const notificationsBell = createNotifications({
+  button: $("notifications-button"),
+  badge: $("notifications-badge"),
+  popover: $("notifications-popover"),
+  el,
+  api,
+  notices: () => state.notices,
+  changelog: () => state.changelog,
+  act: actNotice,
+  openLink: openNoticeLink,
+  load,
+});
+renderNotifications = () => notificationsBell.render();
 // The computer as the platform last answered: shown at once.
 function computerIs(v) {
   if (!v?.computer) return;
@@ -2645,7 +2717,10 @@ async function load(changed = false) {
   // what they are told (FIN-458): failed, what the last read said stays,
   // and the band says it couldn't refresh, with Try again (computer.js)
   reads.noticesFailed = !noticesRead.value;
-  if (noticesRead.value) state.notices = noticesRead.value.notices ?? [];
+  if (noticesRead.value) {
+    state.notices = noticesRead.value.notices ?? [];
+    state.changelog = noticesRead.value.changelog ?? null;
+  }
   renderChats();
   threads.refresh().catch(() => {});
   sessionArchive.load().catch(() => {});

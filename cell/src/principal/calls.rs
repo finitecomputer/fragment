@@ -296,3 +296,34 @@ impl Call for ExportLever {
     const PATH: &'static str = "/test/export";
     type Answer = serde_json::Value;
 }
+
+/// `POST /notices/acks`: this person's read and dismiss acks for notices.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct NoticeAcks {}
+
+impl Call for NoticeAcks {
+    const PATH: &'static str = "/notices/acks";
+    type Answer = Vec<fragment_core::notice::NoticeAck>;
+}
+
+/// `POST /notices/read`: mark these notice IDs read in this person's bell.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct MarkNoticesReadCall {
+    pub ids: Vec<String>,
+}
+
+impl Call for MarkNoticesReadCall {
+    const PATH: &'static str = "/notices/read";
+    type Answer = ();
+}
+
+/// `POST /notices/dismiss`: dismiss a dismissible notice for this person.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct DismissNoticeCall {
+    pub id: String,
+}
+
+impl Call for DismissNoticeCall {
+    const PATH: &'static str = "/notices/dismiss";
+    type Answer = ();
+}

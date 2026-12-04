@@ -206,6 +206,65 @@ pub fn admin(s: &mut Suite, api: &Api) -> Result<()> {
         json!([refused.iter().map(|r| r.status).collect::<Vec<_>>(), unsigned.status]),
     );
 
+    // ---- broadcast notifications (`/api/admin/notifications`, `GET /api/notices`, read/dismiss)
+    let ann_before_guest = api.person()?;
+    let ann_created = api.signed(
+        &operator,
+        "POST",
+        "/api/admin/notifications",
+        Some(&json!({
+            "title": "New connection: Linear",
+            "text": "Connect Linear in Settings.",
+            "audience": "seats",
+            "level": "info",
+            "quiet": true,
+            "actionLabel": "Connections",
+            "actionOpen": "/settings#settings-connections",
+        })),
+    )?;
+    let ann_id = ann_created.body["id"].as_str().unwrap_or("").to_string();
+    let ann_notice_id = format!("announce:{ann_id}");
+    let ann_list = get(&operator, "/notifications")?;
+    let ivy_notices = api.signed(&ivy, "GET", "/api/notices?field=1", None)?;
+    let ivy_hit = ivy_notices.body["notices"].as_array().into_iter().flatten().find(|n| n["id"] == ann_notice_id.as_str()).cloned().unwrap_or(Value::Null);
+    let late_person = api.person()?;
+    let late_notices = api.signed(&late_person, "GET", "/api/notices?field=1", None)?;
+    let guest_notices = api.signed(&ann_before_guest, "GET", "/api/notices?field=1", None)?;
+    s.ok(
+        "an operator publishes a quiet seats-only broadcast: listed, visible to existing seated users, hidden from guests and users who joined after",
+        ann_created.status == 200
+            && ann_list.status == 200
+            && ann_list.body["announcements"].as_array().is_some_and(|a| a.iter().any(|x| x["id"] == ann_id.as_str()))
+            && ivy_hit["quiet"] == true
+            && ivy_hit["dismissible"] == true
+            && !ivy_hit["read"].as_bool().unwrap_or(false)
+            && ivy_hit["actions"][0]["open"] == "/settings#settings-connections"
+            && !guest_notices.body["notices"].as_array().into_iter().flatten().any(|n| n["id"] == ann_notice_id.as_str())
+            && !late_notices.body["notices"].as_array().into_iter().flatten().any(|n| n["id"] == ann_notice_id.as_str()),
+        json!({ "created": ann_created.body, "ivy": ivy_hit, "guest": guest_notices.body, "late": late_notices.body }),
+    );
+    let read_r = api.signed(&ivy, "POST", "/api/notices/read", Some(&json!({ "ids": [ann_notice_id] })))?;
+    let ivy_after_read = api.signed(&ivy, "GET", "/api/notices?field=1", None)?;
+    let ivy_read_hit = ivy_after_read.body["notices"].as_array().into_iter().flatten().find(|n| n["id"] == ann_notice_id.as_str()).cloned().unwrap_or(Value::Null);
+    let dismiss_r = api.signed(&ivy, "POST", "/api/notices/dismiss", Some(&json!({ "id": ann_notice_id })))?;
+    let ivy_after_dismiss = api.signed(&ivy, "GET", "/api/notices?field=1", None)?;
+    let retracted = api.signed(&operator, "DELETE", &format!("/api/admin/notifications/{ann_id}"), None)?;
+    let cli_notify = s.cli_json(api, &home, &["operator", "notify", "--title", "Release Dec 4", "--changelog", "2026-12-04", "--key-file", &path, "--json"]);
+    let cli_ann_id = cli_notify.as_ref().ok().and_then(|v| v["id"].as_str()).unwrap_or("").to_string();
+    let cli_retract = if cli_ann_id.is_empty() { Ok(Value::Null) } else { s.cli_json(api, &home, &["operator", "unnotify", &cli_ann_id, "--key-file", &path, "--json"]) };
+    s.ok(
+        "marking read sets read:true, dismissing hides the broadcast for that user, retracting removes it, and CLI notify/unnotify work",
+        read_r.status == 200
+            && ivy_read_hit["read"] == true
+            && dismiss_r.status == 200
+            && !ivy_after_dismiss.body["notices"].as_array().into_iter().flatten().any(|n| n["id"] == ann_notice_id.as_str())
+            && retracted.status == 200
+            && !retracted.body["retractedAt"].is_null()
+            && cli_notify.as_ref().is_ok_and(|v| v["actionOpen"] == "changelog#2026-12-04")
+            && cli_retract.as_ref().is_ok_and(|v| !v["retractedAt"].is_null()),
+        json!({ "read": ivy_read_hit, "dismiss": dismiss_r.status, "retracted": retracted.body, "cli": format!("{cli_notify:?} / {cli_retract:?}") }),
+    );
+
     // ---- its page, an operator's session's alone (shell.rs `admin_page`)
     let page = |path: &str, session: Option<&str>| api.call(Call { method: "GET", url: format!("{}{path}", api.base), cookie: session.map(|t| format!("fragment_session={t}")), ..Call::default() });
     let missing = page("/no-such-page", None)?;

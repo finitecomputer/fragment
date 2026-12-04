@@ -2180,6 +2180,15 @@
             },
             "type": "array"
           },
+          "at": {
+            "default": null,
+            "description": "When the notice was created (ms since the epoch), for relative time in the bell.",
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "detail": {
             "default": null,
             "description": "The platform's own words, small, for whoever helps (why a start\nfailed, as it said it).",
@@ -2187,6 +2196,11 @@
               "string",
               "null"
             ]
+          },
+          "dismissible": {
+            "default": false,
+            "description": "Whether the person may dismiss this notice (`POST /api/notices/dismiss`).",
+            "type": "boolean"
           },
           "field": {
             "anyOf": [
@@ -2222,6 +2236,16 @@
           "mustAnswer": {
             "default": false,
             "description": "It must be answered (FIN-458): a client shows it alone, over\neverything, until one of its actions goes through, and the read\nafter no longer has it. The first such in the list first: its\nowner lists its own oldest first. A client from before it shows it\nas any other.",
+            "type": "boolean"
+          },
+          "quiet": {
+            "default": false,
+            "description": "Shown in the notification bell only (not in the top banner above chat).",
+            "type": "boolean"
+          },
+          "read": {
+            "default": false,
+            "description": "Whether the person has already read this notice in the bell.",
             "type": "boolean"
           },
           "text": {
@@ -2330,6 +2354,14 @@
       "NoticeList": {
         "description": "`GET /api/notices`: the signer's notices, the most pressing first.",
         "properties": {
+          "changelog": {
+            "default": null,
+            "description": "The deployment's changelog fragment URL, when configured (`changelog_fragment`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "notices": {
             "items": {
               "$ref": "#/components/schemas/Notice"

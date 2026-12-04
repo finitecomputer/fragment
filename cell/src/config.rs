@@ -146,6 +146,9 @@ pub struct Config {
     /// a push service may refuse one it cannot reach (Apple's answers 403
     /// `BadJwtToken`).
     pub platform_url: String,
+    /// `FRAGMENT_CHANGELOG_FRAGMENT` (optional): the deployment's public
+    /// changelog fragment, as a local fragment name or external `https://` URL.
+    pub changelog_fragment: Option<fragment_core::notice::ChangelogTarget>,
     /// `FRAGMENT_INBOX_URL` (optional): where outside senders reach apps'
     /// inboxes (`POST <it>/api/f/<name>/inbox`), when that is not the
     /// platform's origin: a self-hosted box's public inbox, the one route
@@ -332,6 +335,9 @@ pub struct Computer {
     /// a `mailto:` address (`fragment_core::computer::support_url_ok`).
     /// Unset, the shell shows them what to tell whoever runs it.
     pub support_url: Option<String>,
+    /// `FRAGMENT_CHANGELOG_FRAGMENT` (the deploy config's `changelog_fragment`):
+    /// where update notices link "What's new".
+    pub changelog_fragment: Option<fragment_core::notice::ChangelogTarget>,
     codestorage: CodeStorageConfig,
     workos: Option<WorkOsConfig>,
     host_suffix: String,
@@ -376,6 +382,9 @@ impl Computer {
                 assert!(fragment_core::computer::support_url_ok(&u), "FRAGMENT_SUPPORT_URL is an https: page or a mailto: address, not {u:?}");
                 u
             }),
+            changelog_fragment: var(env, "FRAGMENT_CHANGELOG_FRAGMENT").map(|c| {
+                fragment_core::notice::ChangelogTarget::parse(&c).unwrap_or_else(|| panic!("FRAGMENT_CHANGELOG_FRAGMENT is not a fragment name or https:// URL: {c:?}"))
+            }),
             codestorage: codestorage(env),
             workos: workos(env),
             host_suffix: host_suffix(env),
@@ -404,6 +413,17 @@ impl Computer {
         let platform = url::Url::parse(&self.platform_url).ok()?;
         let port = platform.port().map(|p| format!(":{p}")).unwrap_or_default();
         Some(format!("{}://{label}{}.{suffix}{port}", platform.scheme(), self.host_label_suffix()))
+    }
+
+    /// Resolved URL of the configured changelog fragment, on the platform's
+    /// scheme and port (for local fragment names) or as configured (for external URLs).
+    pub fn changelog_url(&self) -> Option<String> {
+        let target = self.changelog_fragment.as_ref()?;
+        let platform = url::Url::parse(&self.platform_url).ok()?;
+        let port = platform.port().map(|p| format!(":{p}")).unwrap_or_default();
+        let suffix = &self.host_suffix;
+        let branch = self.host_label_suffix();
+        Some(target.resolve(|name| format!("{}://{name}{branch}.{suffix}{port}", platform.scheme())))
     }
 }
 
@@ -661,6 +681,9 @@ impl Config {
                 },
             }),
             platform_url,
+            changelog_fragment: var(env, "FRAGMENT_CHANGELOG_FRAGMENT").map(|c| {
+                fragment_core::notice::ChangelogTarget::parse(&c).unwrap_or_else(|| panic!("FRAGMENT_CHANGELOG_FRAGMENT is not a fragment name or https:// URL: {c:?}"))
+            }),
             inbox_url: inbox_url(env),
             default_plan: default_plan(env),
             ai_gateway_id: var(env, "AI_GATEWAY_ID").inspect(|id| {
@@ -847,6 +870,12 @@ impl Config {
         let host = name;
         let branch = self.host_label_suffix.as_deref().unwrap_or("");
         format!("{}://{host}{branch}.{}{port}", arrived.scheme(), self.host_suffix)
+    }
+
+    /// Resolved URL of the configured changelog fragment for a request arriving
+    /// at `arrived`, or `None` when no changelog fragment is configured.
+    pub fn changelog_url(&self, arrived: &url::Url) -> Option<String> {
+        self.changelog_fragment.as_ref().map(|target| target.resolve(|name| self.origin(arrived, name)))
     }
 }
 

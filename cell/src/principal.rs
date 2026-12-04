@@ -95,7 +95,7 @@ use worker::*;
 
 use crate::error::{CellError, CellResult};
 use crate::routed::{decode, reply};
-use calls::{Call, Changed, ExportDownload, ExportLever, ExportNow, ExportStart, Face, IndexChange, List, ListLever, MarkSeen, Own, Search, SearchApplied, SearchBatch, SetOwn, WipeEnd, WipeEnded, WipeExports, WipePage, WipeRow, WipeView};
+use calls::{Call, Changed, DismissNoticeCall, ExportDownload, ExportLever, ExportNow, ExportStart, Face, IndexChange, List, ListLever, MarkNoticesReadCall, MarkSeen, NoticeAcks, Own, Search, SearchApplied, SearchBatch, SetOwn, WipeEnd, WipeEnded, WipeExports, WipePage, WipeRow, WipeView};
 
 /// The rows one `WipeView` page lists.
 const WIPE_VIEW_PAGE: i64 = 200;
@@ -318,6 +318,24 @@ impl PrincipalCell {
                 self.tell();
                 reply::<Changed>(Ok(()))
             }
+            NoticeAcks::PATH => {
+                decode::<NoticeAcks>(&body)?;
+                reply::<NoticeAcks>(self.notice_acks())
+            }
+            MarkNoticesReadCall::PATH => {
+                let changed = self.mark_notices_read(decode(&body)?)?;
+                if changed {
+                    self.tell();
+                }
+                reply::<MarkNoticesReadCall>(Ok(()))
+            }
+            DismissNoticeCall::PATH => {
+                let changed = self.dismiss_notice(decode(&body)?)?;
+                if changed {
+                    self.tell();
+                }
+                reply::<DismissNoticeCall>(Ok(()))
+            }
             p => Err(CellError::new(ErrorCode::NotFound, format!("no route {p}"))),
         }
     }
@@ -376,6 +394,7 @@ impl PrincipalCell {
             List::PATH => reply::<List>(Ok(FragmentList { fragments: vec![], limits: None })),
             SearchBatch::PATH => reply::<SearchBatch>(Ok(SearchApplied { member: false, applied: 0 })),
             Search::PATH => reply::<Search>(Ok(SearchAnswer { fragments: vec![], messages: vec![] })),
+            NoticeAcks::PATH => reply::<NoticeAcks>(Ok(vec![])),
             p => Err(CellError::new(ErrorCode::NotFound, format!("no route {p}: this list's person was wiped"))),
         }
     }
@@ -437,6 +456,69 @@ impl PrincipalCell {
         for ws in watching {
             let _ = ws.send_with_str(CHANGED);
         }
+    }
+
+    fn notice_acks(&self) -> CellResult<Vec<fragment_core::notice::NoticeAck>> {
+        self.typed("SELECT id, read_at, dismissed_at FROM notice_acks", vec![])
+    }
+
+    fn prune_notice_acks(&self) -> CellResult<()> {
+        self.rows(
+            "DELETE FROM notice_acks WHERE id NOT IN (SELECT id FROM notice_acks ORDER BY COALESCE(dismissed_at, read_at, 0) DESC LIMIT ?)",
+            vec![SqlStorageValue::Integer(fragment_core::notice::NOTICE_ACKS_MAX as i64)],
+        )?;
+        Ok(())
+    }
+
+    fn mark_notices_read(&self, call: MarkNoticesReadCall) -> CellResult<bool> {
+        if call.ids.len() > fragment_core::notice::NOTICE_READ_BATCH_MAX {
+            return Err(CellError::invalid(format!("at most {} notice ids at once", fragment_core::notice::NOTICE_READ_BATCH_MAX)));
+        }
+        for id in &call.ids {
+            if !fragment_core::notice::valid_notice_id(id) {
+                return Err(CellError::invalid(format!("invalid notice id {id:?}")));
+            }
+        }
+        if call.ids.is_empty() {
+            return Ok(false);
+        }
+        let now = crate::js::now_ms();
+        let mut any = false;
+        for id in &call.ids {
+            let rows = self.rows(
+                "INSERT INTO notice_acks (id, read_at, dismissed_at) VALUES (?, ?, NULL)
+                 ON CONFLICT (id) DO UPDATE SET read_at = COALESCE(notice_acks.read_at, excluded.read_at)
+                 WHERE notice_acks.read_at IS NULL RETURNING id",
+                vec![id.as_str().into(), SqlStorageValue::Integer(now)],
+            )?;
+            if !rows.is_empty() {
+                any = true;
+            }
+        }
+        if any {
+            self.prune_notice_acks()?;
+        }
+        Ok(any)
+    }
+
+    fn dismiss_notice(&self, call: DismissNoticeCall) -> CellResult<bool> {
+        if !fragment_core::notice::valid_notice_id(&call.id) {
+            return Err(CellError::invalid(format!("invalid notice id {:?}", call.id)));
+        }
+        let now = crate::js::now_ms();
+        let rows = self.rows(
+            "INSERT INTO notice_acks (id, read_at, dismissed_at) VALUES (?, ?, ?)
+             ON CONFLICT (id) DO UPDATE SET
+               read_at = COALESCE(notice_acks.read_at, excluded.read_at),
+               dismissed_at = COALESCE(notice_acks.dismissed_at, excluded.dismissed_at)
+             WHERE notice_acks.dismissed_at IS NULL RETURNING id",
+            vec![call.id.as_str().into(), SqlStorageValue::Integer(now), SqlStorageValue::Integer(now)],
+        )?;
+        if !rows.is_empty() {
+            self.prune_notice_acks()?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Applies a fragment's change to its row, when it is newer than the

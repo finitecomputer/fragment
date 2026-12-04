@@ -724,3 +724,12 @@ test("a focused Vault ask deep link highlights and auto-focuses the card, then c
   ui.renderComputer();
   assert.deepEqual(cleared, [true, false], "cleared as missing");
 });
+
+test("quiet notices stay out of the top banner while banner notices keep showing", (t) => {
+  const p = page(t, [
+    { id: "update:0123456789ab", kind: "update", level: "info", title: "An update is ready for your computer", quiet: false, actions: [] },
+    { id: "announce:1", kind: "release", level: "info", title: "What's new in Finite", quiet: true, actions: [] },
+    { id: "credit_low:2026-12", kind: "credit_low", level: "warn", title: "Running low on credit", quiet: true, actions: [] },
+  ]);
+  assert.deepEqual(p.shown().map((r) => r.id), ["update:0123456789ab"], "only non-quiet notices render in the top banner");
+});

@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>What’s new</title>
+  <link rel="stylesheet" href="./__fragment.css">
+  <style>
+    main { max-width: 44rem; margin: 0 auto; padding: 1.5rem 1.25rem 3rem; }
+    .hero { margin-bottom: 1.75rem; padding-bottom: 1rem; border-bottom: 1px solid var(--line); }
+    .hero h1 { margin: 0 0 .25rem; font-size: 1.5rem; letter-spacing: -.02em; }
+    .hero p { margin: 0; color: var(--muted); font-size: var(--text-sm); }
+    #status { color: var(--muted); font-size: var(--text-sm); margin: 1rem 0; }
+    .entries { display: flex; flex-direction: column; gap: 1.25rem; }
+    .entry {
+      padding: 1.15rem 1.25rem;
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      background: var(--surface);
+      scroll-margin-top: 1rem;
+      transition: border-color .2s, box-shadow .2s;
+    }
+    .entry.highlighted {
+      border-color: var(--accent);
+      box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 24%, transparent);
+    }
+    .entry-meta {
+      display: flex; flex-wrap: wrap; align-items: center; gap: .45rem .65rem;
+      margin-bottom: .35rem; font-size: var(--text-sm); color: var(--muted);
+    }
+    .entry-date { font-family: var(--font-mono); font-size: .75rem; }
+    .tag {
+      padding: .1rem .5rem; border-radius: 999px;
+      background: var(--soft); border: 1px solid var(--line);
+      font-size: .72rem; font-weight: 600; color: var(--muted);
+    }
+    .entry h2 { margin: 0 0 .35rem; font-size: 1.125rem; letter-spacing: -.015em; }
+    .entry-summary { margin: 0 0 .85rem; color: var(--muted); font-size: .92rem; }
+    .entry-body { font-size: .93rem; line-height: 1.6; color: var(--fg); }
+    .entry-body > :first-child { margin-top: 0; }
+    .entry-body > :last-child { margin-bottom: 0; }
+    .entry-body ul, .entry-body ol { padding-left: 1.25rem; margin: .5rem 0; }
+    .entry-body li { margin: .25rem 0; }
+    .entry-body code { padding: .1rem .35rem; border-radius: 5px; background: var(--soft); font-family: var(--font-mono); font-size: .84em; }
+    .entry-body a { color: var(--accent); text-underline-offset: 2px; }
+    .anchor-link {
+      margin-left: auto; color: var(--faint); text-decoration: none;
+      font-family: var(--font-mono); font-size: .75rem;
+    }
+    .anchor-link:hover { color: var(--accent); }
+  </style>
+</head>
+<body>
+  <main>
+    <header class="hero">
+      <h1>What’s new</h1>
+      <p>Updates to Finite, your agent’s computer, and new connections.</p>
+    </header>
+    <p id="status" role="status">Loading updates…</p>
+    <div class="entries" id="entries"></div>
+  </main>
+  <script type="module" src="./changelog.js"></script>
+</body>
+</html>

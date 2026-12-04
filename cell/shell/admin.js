@@ -471,8 +471,32 @@ async function log(more = false) {
   $("log-more").hidden = !v.next;
 }
 
+// ---- notifications (operator broadcasts)
+async function notifications() {
+  const v = await api("GET", "/api/admin/notifications");
+  const rows = $("notify-rows");
+  rows.replaceChildren();
+  for (const a of v.announcements ?? []) {
+    const actions = el("span");
+    if (!a.retractedAt) {
+      const retract = el("button", "Retract");
+      retract.addEventListener("click", guard(async (e) => {
+        e.stopPropagation();
+        if (!confirm(`Retract "${a.title}"? People will no longer see it.`)) return;
+        await api("DELETE", `/api/admin/notifications/${encodeURIComponent(a.id)}`);
+        await notifications();
+        say(`retracted ${a.id}`);
+      }));
+      actions.append(retract);
+    }
+    const actionText = a.actionLabel && a.actionOpen ? `${a.actionLabel} → ${a.actionOpen}` : "–";
+    rows.append(row([a.title, a.audience, a.quiet ? "bell" : "banner + bell", actionText, when(a.createdAt), a.retractedAt ? `retracted ${when(a.retractedAt)}` : "live", actions]));
+  }
+  say(`${(v.announcements ?? []).length} notifications`);
+}
+
 // ---- tabs
-const load = { glance, people: () => people(), orgs: () => orgs(), trials, health, log: () => log() };
+const load = { glance, people: () => people(), orgs: () => orgs(), trials, notifications, health, log: () => log() };
 
 function show(tab) {
   for (const b of document.querySelectorAll("#tabs button")) b.classList.toggle("on", b.dataset.tab === tab);
@@ -511,6 +535,47 @@ document.addEventListener("DOMContentLoaded", guard(async () => {
     e.target.reset();
     await trials();
     say(`made ${t.code}`);
+  }));
+  const notifyForm = $("notify-new");
+  const syncPreset = () => {
+    const f = notifyForm.elements;
+    const p = f.preset.value;
+    f.anchor.hidden = p !== "changelog";
+    f.actionLabel.hidden = p !== "custom";
+    f.actionOpen.hidden = p !== "custom";
+  };
+  notifyForm.elements.preset.addEventListener("change", syncPreset);
+  syncPreset();
+  notifyForm.addEventListener("submit", guard(async (e) => {
+    e.preventDefault();
+    const f = e.target.elements;
+    const body = {
+      title: f.title.value.trim(),
+      audience: f.audience.value,
+      level: f.level.value,
+      quiet: f.placement.value !== "banner",
+    };
+    if (f.text.value.trim()) body.text = f.text.value.trim();
+    const p = f.preset.value;
+    if (p === "changelog") {
+      const anchor = f.anchor.value.trim().replace(/^#/, "");
+      body.actionLabel = "What's new";
+      body.actionOpen = anchor ? `changelog#${anchor}` : "changelog";
+    } else if (p === "connections") {
+      body.actionLabel = "Connections";
+      body.actionOpen = "/settings#settings-connections";
+    } else if (p === "billing") {
+      body.actionLabel = "Billing";
+      body.actionOpen = "/settings#settings-billing";
+    } else if (p === "custom" && f.actionLabel.value.trim() && f.actionOpen.value.trim()) {
+      body.actionLabel = f.actionLabel.value.trim();
+      body.actionOpen = f.actionOpen.value.trim();
+    }
+    const a = await api("POST", "/api/admin/notifications", body);
+    e.target.reset();
+    syncPreset();
+    await notifications();
+    say(`published ${a.id}`);
   }));
   $("people-more").addEventListener("click", guard(() => people(true)));
   $("orgs-more").addEventListener("click", guard(() => orgs(true)));

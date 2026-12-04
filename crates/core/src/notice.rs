@@ -2,7 +2,221 @@
 //! every owner's words (`computer::said`), so a person reads $5.03, 3.2 GB
 //! and 12 minutes the same wherever they are told.
 
+use std::collections::HashMap;
+
+use fragment_proto::notice::{Announcement, AnnouncementAudience, AnnouncementCreate, Notice, NoticeAction, NoticeList};
+use serde::{Deserialize, Serialize};
+
 use crate::price::USD;
+
+/// A changelog target (`FRAGMENT_CHANGELOG_FRAGMENT`, the deploy config's
+/// `changelog_fragment`) is at most this long.
+pub const CHANGELOG_TARGET_MAX_BYTES: usize = 256;
+pub const ANNOUNCEMENT_TITLE_MAX_CHARS: usize = 120;
+pub const ANNOUNCEMENT_TEXT_MAX_CHARS: usize = 500;
+pub const ANNOUNCEMENT_LABEL_MAX_CHARS: usize = 48;
+pub const ANNOUNCEMENT_OPEN_MAX_BYTES: usize = 512;
+pub const ANNOUNCEMENTS_LIST_MAX: usize = 100;
+pub const NOTICE_ID_MAX_BYTES: usize = 128;
+pub const NOTICE_READ_BATCH_MAX: usize = 100;
+pub const NOTICE_ACKS_MAX: usize = 500;
+
+/// Where a deployment's changelog fragment lives: either a fragment on this
+/// deployment (`<label>--<suffix>`, resolved on its fragment suffix) or an
+/// external `https://` URL (so a preview may point at production's changelog).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChangelogTarget {
+    Fragment(String),
+    Url(String),
+}
+
+impl ChangelogTarget {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim().trim_end_matches('/');
+        if s.is_empty() || s.len() > CHANGELOG_TARGET_MAX_BYTES {
+            return None;
+        }
+        if fragment_proto::valid_fragment_name(s) {
+            return Some(ChangelogTarget::Fragment(s.to_string()));
+        }
+        let rest = s.strip_prefix("https://")?;
+        if rest.is_empty()
+            || rest.contains('@')
+            || rest.contains('?')
+            || rest.contains('#')
+            || !s.bytes().all(|b| (0x21..=0x7e).contains(&b) && !b"\"<>'\\;".contains(&b))
+        {
+            return None;
+        }
+        let host_port = rest.split('/').next().unwrap_or("");
+        let host = host_port.split(':').next().unwrap_or("");
+        if host.is_empty() || !host.contains('.') || host.starts_with('.') || host.ends_with('.') {
+            return None;
+        }
+        if let Some(port) = host_port.split_once(':').map(|(_, p)| p) {
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        Some(ChangelogTarget::Url(s.to_string()))
+    }
+
+    /// The external `https://host[:port]` origin when this target is an
+    /// external URL (for the shell's `frame-src` CSP). `None` for a local
+    /// fragment name, which `*.<host_suffix>` already permits.
+    pub fn external_origin(&self) -> Option<String> {
+        let ChangelogTarget::Url(u) = self else { return None };
+        let rest = u.strip_prefix("https://")?;
+        let authority = rest.split('/').next()?;
+        Some(format!("https://{authority}"))
+    }
+
+    /// Resolves to the full URL for the changelog page (no trailing slash).
+    pub fn resolve(&self, origin_of_fragment: impl FnOnce(&str) -> String) -> String {
+        match self {
+            ChangelogTarget::Fragment(name) => origin_of_fragment(name).trim_end_matches('/').to_string(),
+            ChangelogTarget::Url(u) => u.clone(),
+        }
+    }
+}
+
+/// Whether `raw` is a valid `changelog_fragment` config value.
+pub fn changelog_target_ok(raw: &str) -> bool {
+    ChangelogTarget::parse(raw).is_some()
+}
+
+/// Whether `open` is an allowed action target on an operator announcement:
+/// `"changelog"`, `"changelog#<anchor>"`, a platform path like `"/settings#settings-connections"`,
+/// or an `https://` / `mailto:` link.
+pub fn action_open_ok(open: &str) -> bool {
+    if open.is_empty() || open.len() > ANNOUNCEMENT_OPEN_MAX_BYTES {
+        return false;
+    }
+    if !open.bytes().all(|b| (0x21..=0x7e).contains(&b) && !b"\"<>'\\".contains(&b)) {
+        return false;
+    }
+    if open == "changelog" {
+        return true;
+    }
+    if let Some(anchor) = open.strip_prefix("changelog#") {
+        return !anchor.is_empty() && anchor.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
+    }
+    if open.starts_with('/') && !open.starts_with("//") {
+        return true;
+    }
+    crate::computer::support_url_ok(open)
+}
+
+/// Validates and normalizes an operator's new broadcast announcement.
+pub fn validate_announcement(mut c: AnnouncementCreate) -> Result<AnnouncementCreate, String> {
+    c.title = c.title.trim().to_string();
+    if c.title.is_empty() {
+        return Err("title is required".into());
+    }
+    if c.title.chars().count() > ANNOUNCEMENT_TITLE_MAX_CHARS {
+        return Err(format!("title is at most {ANNOUNCEMENT_TITLE_MAX_CHARS} characters"));
+    }
+    c.text = c.text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    if let Some(t) = &c.text {
+        if t.chars().count() > ANNOUNCEMENT_TEXT_MAX_CHARS {
+            return Err(format!("text is at most {ANNOUNCEMENT_TEXT_MAX_CHARS} characters"));
+        }
+    }
+    c.action_label = c.action_label.map(|l| l.trim().to_string()).filter(|l| !l.is_empty());
+    c.action_open = c.action_open.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+    match (&c.action_label, &c.action_open) {
+        (Some(label), Some(open)) => {
+            if label.chars().count() > ANNOUNCEMENT_LABEL_MAX_CHARS {
+                return Err(format!("actionLabel is at most {ANNOUNCEMENT_LABEL_MAX_CHARS} characters"));
+            }
+            if !action_open_ok(open) {
+                return Err("actionOpen must be `changelog`, `changelog#<anchor>`, a `/…` path, or an https:/mailto: link".into());
+            }
+        }
+        (None, None) => {}
+        _ => return Err("actionLabel and actionOpen must be given together".into()),
+    }
+    Ok(c)
+}
+
+/// Whether `id` is a valid notice ID for read/dismiss acknowledgements.
+pub fn valid_notice_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= NOTICE_ID_MAX_BYTES && id.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+/// Resolves an announcement's `action_open` against the deployment's
+/// changelog URL (returning `None` if it targets `changelog` and none is configured).
+pub fn resolve_action_open(open: &str, changelog_base: Option<&str>) -> Option<String> {
+    if open == "changelog" {
+        return changelog_base.map(str::to_string);
+    }
+    if let Some(anchor) = open.strip_prefix("changelog#") {
+        return changelog_base.map(|base| format!("{base}#{anchor}"));
+    }
+    Some(open.to_string())
+}
+
+/// Whether `audience` includes a person who holds a seat (`has_seat`).
+pub fn audience_matches(audience: AnnouncementAudience, has_seat: bool) -> bool {
+    match audience {
+        AnnouncementAudience::All => true,
+        AnnouncementAudience::Seats => has_seat,
+        AnnouncementAudience::Guests => !has_seat,
+    }
+}
+
+/// Converts a stored `Announcement` into the wire `Notice` every client draws.
+pub fn announcement_to_notice(a: &Announcement, changelog_base: Option<&str>) -> Notice {
+    let actions = match (&a.action_label, &a.action_open) {
+        (Some(label), Some(open)) => resolve_action_open(open, changelog_base)
+            .map(|url| NoticeAction::open(label.clone(), url))
+            .into_iter()
+            .collect(),
+        _ => vec![],
+    };
+    Notice {
+        id: format!("announce:{}", a.id),
+        kind: a.kind.clone(),
+        level: a.level,
+        title: a.title.clone(),
+        text: a.text.clone(),
+        detail: None,
+        until: None,
+        actions,
+        must_answer: false,
+        image: None,
+        field: None,
+        quiet: a.quiet,
+        read: false,
+        dismissible: true,
+        at: Some(a.created_at),
+    }
+}
+
+/// One person's read/dismiss state for a notice (`PrincipalCell` `notice_acks`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoticeAck {
+    pub id: String,
+    #[serde(default)]
+    pub read_at: Option<i64>,
+    #[serde(default)]
+    pub dismissed_at: Option<i64>,
+}
+
+/// Applies per-person read/dismiss state to `notices` and builds the final
+/// `NoticeList` for `GET /api/notices`.
+pub fn finalize(joined_bytes: &[u8], acks: &[NoticeAck], changelog: Option<String>) -> Option<NoticeList> {
+    let mut list: NoticeList = serde_json::from_slice(joined_bytes).ok()?;
+    let map: HashMap<&str, &NoticeAck> = acks.iter().map(|a| (a.id.as_str(), a)).collect();
+    list.notices.retain(|n| !(n.dismissible && map.get(n.id.as_str()).is_some_and(|a| a.dismissed_at.is_some())));
+    for n in &mut list.notices {
+        if map.get(n.id.as_str()).is_some_and(|a| a.read_at.is_some()) {
+            n.read = true;
+        }
+    }
+    list.changelog = changelog;
+    Some(list)
+}
 
 /// Dollars as a person reads them: whole ones bare ($20), else to the cent
 /// ($5.03), thousands grouped ($1,000.40).
@@ -120,8 +334,12 @@ mod tests {
             must_answer: id == "b",
             image: None,
             field: None,
+            quiet: false,
+            read: false,
+            dismissible: false,
+            at: None,
         };
-        let list = |n: Vec<Notice>| serde_json::to_vec(&NoticeList { notices: n }).expect("a list serializes");
+        let list = |n: Vec<Notice>| serde_json::to_vec(&NoticeList { notices: n, changelog: None }).expect("a list serializes");
         let (first, second, none) = (list(vec![notice("a", "[one]")]), list(vec![notice("b", "{two}"), notice("c", "")]), list(vec![]));
         let joined = joined(&[&first, &none, &second]).expect("lists join");
         let read: NoticeList = serde_json::from_slice(&joined).expect("one list");
@@ -155,5 +373,73 @@ mod tests {
         assert_eq!(provider_name("elevenlabs"), "ElevenLabs");
         assert_eq!(provider_name("google-places"), "Google Places");
         assert_eq!(provider_name("perplexity"), "Perplexity");
+    }
+
+    #[test]
+    fn changelog_target_accepts_fragment_or_https_url() {
+        assert_eq!(ChangelogTarget::parse("changelog--k3x9"), Some(ChangelogTarget::Fragment("changelog--k3x9".into())));
+        assert_eq!(ChangelogTarget::parse("changelog--k3x9").unwrap().external_origin(), None);
+        assert_eq!(
+            ChangelogTarget::parse("changelog--k3x9").unwrap().resolve(|n| format!("https://{n}.finite.place")),
+            "https://changelog--k3x9.finite.place"
+        );
+        let ext = ChangelogTarget::parse("https://changelog--k3x9.finite.place/").expect("https url");
+        assert_eq!(ext, ChangelogTarget::Url("https://changelog--k3x9.finite.place".into()));
+        assert_eq!(ext.external_origin().as_deref(), Some("https://changelog--k3x9.finite.place"));
+        for bad in ["", "http://changelog.example.com", "javascript:alert(1)", "https://user:pass@a.com", "https://a.com?x=1", "https://a.com#top", "not a fragment", "https://localhost"] {
+            assert!(!changelog_target_ok(bad), "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn announcement_validation_and_acks() {
+        let ok = validate_announcement(AnnouncementCreate {
+            title: "  What's new  ".into(),
+            text: Some("  Big update  ".into()),
+            audience: AnnouncementAudience::Seats,
+            level: NoticeLevel::Info,
+            quiet: true,
+            action_label: Some("What's new".into()),
+            action_open: Some("changelog#2026-12-04".into()),
+            expires_at: None,
+        })
+        .expect("valid");
+        assert_eq!(ok.title, "What's new");
+        assert_eq!(ok.text.as_deref(), Some("Big update"));
+        assert!(validate_announcement(AnnouncementCreate { title: " ".into(), ..ok.clone() }).is_err());
+        assert!(validate_announcement(AnnouncementCreate { action_open: Some("javascript:alert(1)".into()), ..ok.clone() }).is_err());
+        assert!(validate_announcement(AnnouncementCreate { action_label: None, ..ok.clone() }).is_err());
+
+        let ann = Announcement {
+            id: "a1".into(),
+            kind: "announcement".into(),
+            audience: AnnouncementAudience::Seats,
+            level: NoticeLevel::Info,
+            quiet: true,
+            title: ok.title,
+            text: ok.text,
+            action_label: ok.action_label,
+            action_open: ok.action_open,
+            created_at: 1_000,
+            created_by: "npub1op".into(),
+            expires_at: None,
+            retracted_at: None,
+        };
+        let n = announcement_to_notice(&ann, Some("https://changelog--k3x9.finite.place"));
+        assert_eq!(n.id, "announce:a1");
+        assert!(n.quiet && n.dismissible && !n.read);
+        assert_eq!(n.actions[0].open.as_deref(), Some("https://changelog--k3x9.finite.place#2026-12-04"));
+        assert!(announcement_to_notice(&ann, None).actions.is_empty(), "no changelog configured drops changelog action");
+
+        let keep = Notice { id: "update:abc".into(), kind: "update".into(), level: NoticeLevel::Info, title: "Update".into(), text: None, detail: None, until: None, actions: vec![], must_answer: false, image: None, field: None, quiet: false, read: false, dismissible: false, at: None };
+        let raw = serde_json::to_vec(&NoticeList { notices: vec![keep, n], changelog: None }).unwrap();
+        let acks = vec![
+            NoticeAck { id: "update:abc".into(), read_at: Some(50), dismissed_at: Some(60) },
+            NoticeAck { id: "announce:a1".into(), read_at: Some(50), dismissed_at: Some(60) },
+        ];
+        let done = finalize(&raw, &acks, Some("https://changelog--k3x9.finite.place".into())).unwrap();
+        assert_eq!(done.notices.len(), 1, "dismissible announcement removed; non-dismissible update kept");
+        assert!(done.notices[0].read, "update marked read");
+        assert_eq!(done.changelog.as_deref(), Some("https://changelog--k3x9.finite.place"));
     }
 }

@@ -234,12 +234,14 @@ lists their templates:
 - `slides`: a deck made with open-slide (each page a React component),
   presented live: everyone watching follows. Its README.md says how to
   build it (Node 20.19 or later, and npm) before you deploy.
+- `changelog`: public release notes in markdown, deep-linked from update
+  notifications and the shell's notification bell.
 - `blank`: one page, to build on.
 
 `fragment create <name> --template T` makes one on the platform with no
 folder, from the platform's own templates: one of `blank`, `todo`,
 `inbox`, `calories`, `doc` is copied in as its first commit (`board`,
-`notes`, `slides` are `new`'s and `init`'s alone); a blessed one, `agent`, `chat`, `brain`,
+`changelog`, `notes`, `slides` are `new`'s and `init`'s alone); a blessed one, `agent`, `chat`, `brain`,
 `skills`, `sessions`, `telegram`, `simplex`, `slack`, runs the platform's current release and is named in its
 `fragment.json`. Either way `--title` gives it its own title, over the
 template's: its name, set by `fragment rename` after. Any other is
@@ -1374,6 +1376,9 @@ fragment operator trials [--name N [--days D] [--capacity C] | --send <id> --to 
 fragment operator health [--key-file F]
 fragment operator wake <class> <ids-file> [--key-file F]   # start objects by Cloudflare's ids, schemas made current
 fragment operator log [--before N] [--key-file F]
+fragment operator notify --title T [--text S] [--audience all|seats|guests] [--level info|warn] [--banner] [--changelog [A]] [--action-label L --action-open U] [--key-file F]   # publish a broadcast notification (default: bell only; --changelog links to the deployment's changelog fragment)
+fragment operator notifications [--key-file F]   # list broadcast notifications
+fragment operator unnotify <id> [--key-file F]   # retract a broadcast notification
 fragment operator credit <org> <usd> --why W --id REF [--key-file F]
 fragment operator budget <org> <usd> [--id I] [--key-file F]
 fragment operator payer <org> <email|npub> [--id I] [--key-file F]

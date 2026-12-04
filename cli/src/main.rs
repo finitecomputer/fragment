@@ -694,6 +694,44 @@ enum OperatorCmd {
         #[arg(long)]
         key_file: Option<PathBuf>,
     },
+    /// Publish a broadcast notification to users (`POST /api/admin/notifications`)
+    Notify {
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        text: Option<String>,
+        /// Target audience: all (default), seats, or guests
+        #[arg(long, default_value = "all")]
+        audience: String,
+        /// Severity level: info (default) or warn
+        #[arg(long, default_value = "info")]
+        level: String,
+        /// Also show as a banner above chat (default: bell only)
+        #[arg(long)]
+        banner: bool,
+        /// Link to the deployment's changelog fragment (optional anchor, e.g. 2026-12-04)
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        changelog: Option<String>,
+        /// Custom action button label (paired with --action-open)
+        #[arg(long)]
+        action_label: Option<String>,
+        /// Custom action target (`changelog`, `changelog#<anchor>`, `/settings#...`, https://, or mailto:)
+        #[arg(long)]
+        action_open: Option<String>,
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+    },
+    /// List broadcast notifications (`GET /api/admin/notifications`)
+    Notifications {
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+    },
+    /// Retract a broadcast notification (`DELETE /api/admin/notifications/<id>`)
+    Unnotify {
+        id: String,
+        #[arg(long)]
+        key_file: Option<PathBuf>,
+    },
     /// Credit an org's own ledger, which pays for what it owns (orgs pay
     /// out of band: a Stripe link, an invoice): its id (`org-…`, as `orgs`
     /// prints it), dollars, why, and --id, the invoice's or payment's
@@ -2219,6 +2257,59 @@ fn run(cli: Cli) -> Result<()> {
                 Some("withdrawn") if v["why"].is_null() => println!("{}  (the roster dropped it: offered again once a roster lists it)", move_line(&v)),
                 Some(_) => println!("{}", move_line(&v)),
             }
+            return Ok(());
+        }
+        Cmd::Operator { sub: OperatorCmd::Notify { title, text, audience, level, banner, changelog, action_label, action_open, key_file } } => {
+            let c = operator_client(&cli.host, cli.verbose, key_file.as_deref())?;
+            let (label, open) = match (changelog, action_label, action_open) {
+                (Some(anchor), label, None) => {
+                    let open = if anchor.is_empty() { "changelog".to_string() } else { format!("changelog#{}", anchor.trim_start_matches('#')) };
+                    (Some(label.unwrap_or_else(|| "What's new".into())), Some(open))
+                }
+                (None, label, open) => (label, open),
+                (Some(_), _, Some(_)) => return Err(usage("use either --changelog or --action-open, not both")),
+            };
+            let mut body = json!({
+                "title": title,
+                "audience": audience,
+                "level": level,
+                "quiet": !banner,
+            });
+            if let Some(t) = text {
+                body["text"] = json!(t);
+            }
+            if let Some(l) = label {
+                body["actionLabel"] = json!(l);
+            }
+            if let Some(o) = open {
+                body["actionOpen"] = json!(o);
+            }
+            let v = admin_answer(&c, c.post_json("/api/admin/notifications", &body)?)?;
+            json_exit(j, &v);
+            println!("{}  {} ({})", v["id"].as_str().unwrap_or("?"), v["title"].as_str().unwrap_or("?"), v["audience"].as_str().unwrap_or("?"));
+            return Ok(());
+        }
+        Cmd::Operator { sub: OperatorCmd::Notifications { key_file } } => {
+            let c = operator_client(&cli.host, cli.verbose, key_file.as_deref())?;
+            let v = admin_answer(&c, c.get("/api/admin/notifications")?)?;
+            json_exit(j, &v);
+            for a in v["announcements"].as_array().into_iter().flatten() {
+                println!(
+                    "{}  {}  {}  {}{}",
+                    a["id"].as_str().unwrap_or("?"),
+                    a["audience"].as_str().unwrap_or("?"),
+                    a["title"].as_str().unwrap_or("?"),
+                    if a["quiet"] == true { "bell" } else { "banner+bell" },
+                    if a["retractedAt"].is_null() { "" } else { "  [retracted]" }
+                );
+            }
+            return Ok(());
+        }
+        Cmd::Operator { sub: OperatorCmd::Unnotify { id, key_file } } => {
+            let c = operator_client(&cli.host, cli.verbose, key_file.as_deref())?;
+            let v = admin_answer(&c, c.delete(&format!("/api/admin/notifications/{id}"))?)?;
+            json_exit(j, &v);
+            println!("retracted {}", v["id"].as_str().unwrap_or("?"));
             return Ok(());
         }
         Cmd::Operator { sub: OperatorCmd::Log { before, key_file } } => {

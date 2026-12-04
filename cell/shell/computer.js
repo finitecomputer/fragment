@@ -74,7 +74,7 @@ export function platformImage(img, path) {
     .catch(() => img.remove?.());
 }
 
-export function createComputer({ api, el, seg, named, section, line, actionLine, computer, notices, agents, computerFailed, setupPending, made, computerIs, openScreen, markOffer, reads, load, openPage, focusedNotice = () => null, clearFocusedNotice = () => {}, timers = globalThis, now = () => Date.now() }) {
+export function createComputer({ api, el, seg, named, section, line, actionLine, computer, notices, agents, computerFailed, setupPending, made, computerIs, openScreen, markOffer, reads, load, openPage, openNoticeLink = () => false, onRender = () => {}, focusedNotice = () => null, clearFocusedNotice = () => {}, timers = globalThis, now = () => Date.now() }) {
   // ---- the computer: awake while the person is here, and its updates ----
   // The person's computer, made once (making it again is the same one:
   // docs/api.md).
@@ -295,6 +295,9 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
         link.target = "_blank";
         link.rel = "noopener";
       }
+      link.onclick = (e) => {
+        if (openNoticeLink(a.open)) e.preventDefault();
+      };
       link.dataset.answer = `open ${a.open}`;
       return link;
     }
@@ -454,7 +457,8 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     for (const key of fields.keys()) if (!told.some((n) => n.field && fieldKey(n) === key)) fields.delete(key);
     // the field the person is typing in keeps their focus through the redraw
     const typing = [...fields.values()].find((i) => i === document.activeElement);
-    const rows = [...[...own, ...(restart ? ["restart"] : [])].map(pageRow), ...told.filter((n) => !n.mustAnswer).map(noticeRow), ...refusals];
+    // Quiet notices live in the notification bell only; banner notices stay in both.
+    const rows = [...[...own, ...(restart ? ["restart"] : [])].map(pageRow), ...told.filter((n) => !n.mustAnswer && !n.quiet).map(noticeRow), ...refusals];
     box.replaceChildren(...rows);
     const want = focusedNotice();
     if (typing) {
@@ -477,6 +481,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     drawAsked(told.find((n) => n.mustAnswer && !answeredHere(n)), own);
     countdown();
     paintSettings();
+    onRender();
   }
   // On the platform's page one of its answers opens (the move's `/move`),
   // a notice that must be answered is answered there: its cover stands
@@ -775,7 +780,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     };
     asks.replaceChildren(go);
   }
-  return { computerOf, prewake, renderComputer, restartComputer, computerSection, dispose: () => {
+  return { computerOf, prewake, renderComputer, restartComputer, computerSection, act, dispose: () => {
     document.removeEventListener("visibilitychange", followVisibility);
     if (tick !== null) timers.clearTimeout(tick);
     raised.disconnect();

@@ -1093,7 +1093,7 @@ impl LedgerCell {
                     }
                     _ => vec![],
                 };
-                reply(NoticeList { notices })
+                reply(NoticeList { notices, changelog: None })
             }
             OrgStatus::PATH => {
                 let OrgStatus {} = decode(&body)?;

@@ -72,6 +72,8 @@ impl Call for InvitesFor {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct NoticesOf {
     pub person: String,
+    #[serde(default)]
+    pub changelog: Option<String>,
 }
 
 impl Call for NoticesOf {
@@ -341,7 +343,11 @@ impl RegistryCell {
         });
         // the requests for access to their fragments (asks.rs)
         let asked = self.asked_of(&b.person)?;
-        Ok(fragment_proto::notice::NoticeList { notices: seat.into_iter().chain(invites).chain(asked).collect() })
+        let announced = self.announcements_for(&b.person, mine.seat.is_some(), b.changelog.as_deref())?;
+        Ok(fragment_proto::notice::NoticeList {
+            notices: seat.into_iter().chain(invites).chain(asked).chain(announced).collect(),
+            changelog: None,
+        })
     }
 
     /// The email of `person`'s that `fragment`'s invite waits on for their
