@@ -20,7 +20,8 @@
 //! An email is mailed a link to the platform's page, where whoever signs
 //! in as it accepts the invite, or declines it (decision 63: the shell's
 //! sidebar, through `/api/invites`, below): nobody is made a member by an
-//! invite without their yes.
+//! invite without their yes. On a deployment that sends no mail (a
+//! self-hosted box) the invite waits unmailed, and the sheet says so.
 //!
 //!   GET  /api/invites                    the invites waiting on a person's emails
 //!   POST /api/invites/<name>/accept      their yes: a member now
@@ -509,8 +510,9 @@ impl Sheet {
 /// What happened, shown above the sheet.
 enum Flash {
     /// An invite waits on the email for its person's yes, and they were
-    /// mailed (`again`: it waited already, and was renewed).
-    Invited { who: String, role: Role, again: bool },
+    /// mailed unless the deployment sends no mail (`again`: it waited
+    /// already, and was renewed).
+    Invited { who: String, role: Role, again: bool, mailed: bool },
     /// They are in already, at `role`: the list changes roles.
     Already { who: String, role: Role },
     /// A change the sheet shows no other way.
@@ -665,14 +667,20 @@ fn shown_url(url: &str) -> &str {
 fn render(sheet: &Sheet, flash: Option<Flash>) -> String {
     let mut out = format!("<button type=\"button\" class=\"close\" aria-label=\"Close\" data-done>{}</button>", svg("i", CLOSE));
     match flash {
-        Some(Flash::Invited { who, role, again: false }) => out += &format!(
+        Some(Flash::Invited { who, role, again: false, mailed: true }) => out += &format!(
             "<div class=\"flash\"><p>Invited <b>{w}</b> as {r}: we mailed them a link.</p></div>",
             w = esc(&who),
             r = role_phrase(role),
         ),
-        Some(Flash::Invited { who, role, again: true }) => out += &format!(
+        Some(Flash::Invited { who, role, again: true, mailed: true }) => out += &format!(
             "<div class=\"flash\"><p>Invited <b>{w}</b> again, as {r}: we mailed them a new link.</p></div>",
             w = esc(&who),
+            r = role_phrase(role),
+        ),
+        Some(Flash::Invited { who, role, again, mailed: false }) => out += &format!(
+            "<div class=\"flash\"><p>Invited <b>{w}</b>{a} as {r}. This site sends no email, so tell them: they'll see the invite when they sign in.</p></div>",
+            w = esc(&who),
+            a = if again { " again," } else { "" },
             r = role_phrase(role),
         ),
         Some(Flash::Already { who, role: Role::Owner }) => out += &format!("<div class=\"flash\"><p><b>{}</b> is you: you own it.</p></div>", esc(&who)),
@@ -1011,7 +1019,7 @@ async fn invite(env: &Env, cfg: &Config, url: &Url, name: &str, who: &Signed, se
     }
     let again = before.invites.iter().any(|i| i.email == email);
     let flash = match ask::<Shared>(env, url, name, who, Method::Post, "/api/invites", body(&CreateInvite { email: email.to_string(), role })).await? {
-        Shared::Invited(i) => Flash::Invited { who: email, role: i.role, again },
+        Shared::Invited(i) => Flash::Invited { who: email, role: i.role, again, mailed: cfg.mail_from.is_some() },
         Shared::Member(_) => return Err(CellError::host("an invite made a member at once: invites wait for a yes (decision 63)")),
     };
     shown(env, cfg, url, name, who, session, Some(flash), 200).await
