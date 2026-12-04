@@ -350,6 +350,10 @@ jobs:
           echo "$sum  trufflehog.tar.gz" | sha256sum -c --strict -
           mkdir scanner scan && tar -xzf trufflehog.tar.gz -C scanner trufflehog
           scanner/trufflehog --version
+          # the own builds' guard first: their exemption holds only while
+          # their stages take no secret input (own_builds_guard.rs says how)
+          rustc --edition 2021 -O -o own-builds-guard "$SCAN/own_builds_guard.rs"
+          ./own-builds-guard "$GITHUB_WORKSPACE/images/hermes/Dockerfile" "$SCAN/own-builds.txt"
           docker save fragment-hermes:test -o "scan/hermes-$ARCH.tar"
           if [ "$PLANTED" = true ]; then
             # digits 1-9, so trufflehog's false-positive word lists (whose

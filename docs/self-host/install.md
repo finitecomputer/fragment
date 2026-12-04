@@ -220,14 +220,17 @@ The engine starts each agent's computer as a microVM. In the box, follow
 sandcastle's `docs/mac.md` (github.com/finitecomputer/sandcastle, branch
 `main`), steps 4 to 6:
 
-- build sandcastle from `main` at the commit Finite gives you, and
+- build sandcastle from `main` at the commit your Fragment release's
+  notes name ([Step 6](#step-6-fragment)), and
   libkrun and libkrunfw at its pins;
 - install them owned by root under `/opt/sandcastle`;
 - run the engine as the `sandcastle-engine` systemd service.
 
 Skip its step 7. Fragment talks to the engine's socket directly.
 
-Set these in `/etc/sandcastle/engine.json`:
+Set these in `/etc/sandcastle/engine.json`. Keep the file owned by root
+and readable by everyone (`0644`, as `docs/mac.md` writes it): it holds
+no secrets, and `fragment-box check` reads it as `fragment`.
 
 - `client_uid` and `client_gid`: the `fragment` user's ids in the box
   (`id -u`, `id -g`; Lima gives it the Mac user's, such as 501).
@@ -250,8 +253,20 @@ Set these in `/etc/sandcastle/engine.json`:
   internet is off can't reach these names either.
 
   The engine won't start with a `front_door` that breaks these rules.
+- `trusted_images`: `"/etc/sandcastle/release-images.json"`, the file
+  where each Fragment release lists the agents' system image it names
+  (Step 6 writes it). The engine then prepares that image on the box
+  itself, in a few minutes, rather than in a virtual machine of its own,
+  which on a Mac runs nested and takes about half an hour. It reads the
+  file only while it is root's and writable by root alone, as Step 6
+  makes it, and trusts nothing else by it.
 
-The engine reads `engine.json` only when it starts. Write all three
+Leave out `kernel_args`. If your copy of `docs/mac.md` writes
+`"kernel_args": ["page_reporting.page_reporting_order=0"]`, remove that
+line. On a Mac it makes agents' computers many times slower, their web
+browsers most of all.
+
+The engine reads `engine.json` only when it starts. Write all four
 settings before `docs/mac.md` starts the engine; if it is already
 running (its step 6 starts it), restart it now: `sudo systemctl restart
 sandcastle-engine`. No agent's computer is awake yet, so nothing stops.
@@ -262,7 +277,8 @@ sandcastle-engine`. No agent's computer is awake yet, so nothing stops.
   /var/lib/sandcastle/engine.sock`, then `front door:
   chat.example.net, door.example.net, code.example.net, *.apps.example.net;
   443 to 127.0.0.1:8443`. An engine built without `front_door` says neither
-  this nor `no front door`: build it from the commit Finite gives you;
+  this nor `no front door`: build it from the commit the release's notes name;
+- `sudo grep -c page_reporting /etc/sandcastle/engine.json` prints `0`;
 - the driver's `boot --n 5` (`docs/mac.md` step 6) reports
   `start_to_ready_ms`, and its `exec` says `"pass": true`.
 
@@ -278,15 +294,19 @@ version` names the celld the release carries.
 
 ## Step 6. Fragment
 
-Finite gives you each Fragment release as a file,
-`fragment-box-<version>-linux-aarch64.tar.gz`, and its checksum, the same
-name ending `.sha256`. A release holds everything Fragment runs: Fragment
+Each Fragment release is on
+[github.com/finitecomputer/fragment/releases](https://github.com/finitecomputer/fragment/releases),
+named `box-` and its date (for example `box-2026.12.04`). Download its
+file, `fragment-box-<version>-linux-aarch64.tar.gz`, and its checksum, the
+same name ending `.sha256`. Its notes name the sandcastle commit to build
+([Step 4](#step-4-the-sandcastle-engine)) and the macrofiche commit
+(below). A release holds everything Fragment runs: Fragment
 itself, celld, OpenBao (which keeps Fragment's own secrets) and the
 name of the agents' system image, which Finite builds for your box's
 architecture and the box downloads at its first start. It holds none of
 your data.
 
-In the box, copy both files into `~/fragment-box/`, then check and unpack
+In the box, put both files in `~/fragment-box/`, then check and unpack
 the release under `/opt/fragment-box/releases/`, and make it current:
 
 ```sh
@@ -299,8 +319,9 @@ cd ~/fragment-box && sha256sum -c fragment-box-<version>-linux-aarch64.tar.gz.sh
 Each line runs only if the one before it worked, so a release whose
 checksum fails is never unpacked. `--keep-old-files` makes `tar` stop
 rather than write over a release already there. `activate` checks every
-file of the release against the list it shipped with, then points
-`/opt/fragment-box/current` at it.
+file of the release against the list it shipped with, writes the
+release's image to `/etc/sandcastle/release-images.json` for the engine
+(Step 4), then points `/opt/fragment-box/current` at it.
 
 Then make the two folders Fragment keeps its own files in:
 
@@ -322,7 +343,8 @@ the release's version, and the celld it carries.
 **The code store, macrofiche.** Every app's source and history is git,
 kept in the box by macrofiche. It runs as the `fragment` user, as a
 service of its own, so restarting Fragment never restarts it. In the
-box, build it and its own copy of git at the commit Finite gives you:
+box, build it and its own copy of git at the commit the release's notes
+name:
 
 ```sh
 sudo apt-get install -y zlib1g-dev
@@ -398,7 +420,8 @@ refuses to.
   service runs: `~/fragment-box/bin/macrofiche serve --config
   ~/fragment-box/macrofiche/macrofiche.json` exits with `macrofiche.lock
   is held`. If it starts serving instead, stop it (Ctrl-C): that
-  macrofiche is older than the commit Finite gives, so build that commit.
+  macrofiche is older than the commit the release's notes name, so build
+  that commit.
 
 ## Step 7. Names, DNS and the certificate
 
@@ -444,7 +467,7 @@ refuses to.
    LEGO_FORCE_CERT_DOMAINS=true
    LEGO_DNS=cloudflare
    LEGO_DNS_RESOLVERS=ns1.example-dns.com:53
-   LEGO_PATH=/var/lib/fragment-box/lego
+   LEGO_PATH=/var/lib/fragment-box-cert/lego
    LEGO_CERT_NAME=fragment-box
    # your DNS host's token, by its file: Cloudflare's variable, here
    CF_DNS_API_TOKEN_FILE=/etc/fragment-box/dns-token
@@ -533,7 +556,7 @@ refuses to.
    EnvironmentFile=/etc/fragment-box/cert.env
    ExecStart=/usr/local/sbin/fragment-box-cert
    TimeoutStartSec=30min
-   StateDirectory=fragment-box
+   StateDirectory=fragment-box-cert
    StateDirectoryMode=0700
    ProtectSystem=full
    ReadWritePaths=/etc/nginx/fragment
@@ -541,6 +564,11 @@ refuses to.
    PrivateTmp=yes
    NoNewPrivileges=yes
    ```
+
+   The service keeps lego's account and certificates in a folder of its
+   own, `/var/lib/fragment-box-cert`. It must not be Fragment's data
+   folder (Step 6): systemd gives a service's `StateDirectory` to the
+   service's user, root here, at every run.
 
    `/etc/systemd/system/fragment-box-cert.timer` runs it every day between
    14:00 and 15:00, away from the night's backup, and after a start if
@@ -917,11 +945,16 @@ Wants=network-online.target sandcastle-engine.service macrofiche.service
 User=fragment
 Group=fragment
 ExecStart=/opt/fragment-box/current/bin/fragment-box run --config /etc/fragment-box/box.jsonc
-# A stop sends Ctrl-C (SIGINT) to all of Fragment's processes: it stops
-# celld and the agents' computers, then exits cleanly
+# A stop first saves every running agent's computer and puts it to sleep
+# (the next start wakes it again), by the release that is running, which
+# after an upgrade or a rollback isn't the current one yet. Then it sends
+# Ctrl-C (SIGINT) to all of Fragment's processes: it stops celld, then
+# exits cleanly
+ExecStop=/bin/sh -c 'exec /proc/$$MAINPID/exe stop --config /etc/fragment-box/box.jsonc'
 KillMode=control-group
 KillSignal=SIGINT
-TimeoutStopSec=90
+# A save takes seconds; the stop waits 14 minutes at most for them
+TimeoutStopSec=900
 # Fragment exits with an error when celld or OpenBao ends without a stop,
 # and systemd starts it again 10 seconds later
 Restart=on-failure
@@ -937,8 +970,11 @@ journalctl -fu fragment-box      # follow the first start
 ```
 
 The first start downloads the agents' system image the release names (a
-few GB), once, and the engine prepares it: on a Mac, about half an hour.
-Nothing is built from source on the box. Later starts, and the first
+few GB), once, and the engine prepares it on the box: a few minutes.
+Nothing is built from source on the box. `fragment-box check` stops if
+`engine.json` names no `trusted_images` or `front_door` (Step 4), and
+warns if the engine would still prepare the image in its own virtual
+machine, which on a Mac takes about half an hour. Later starts, and the first
 start of a release with the same image, take about a minute. Don't
 restart Fragment while it prepares: the log says `still starting after N
 min` each minute until then, and `ready` when Fragment answers.
@@ -971,6 +1007,7 @@ home folder first, as `chat.finite.fragment-box-vm.plist`:
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
   <key>ThrottleInterval</key><integer>30</integer>
+  <key>ExitTimeOut</key><integer>60</integer>
   <key>WorkingDirectory</key><string>/Users/fragment/fragment-box</string>
   <key>StandardOutPath</key><string>/Users/fragment/fragment-box/vm.log</string>
   <key>StandardErrorPath</key><string>/Users/fragment/fragment-box/vm.log</string>
@@ -978,9 +1015,16 @@ home folder first, as `chat.finite.fragment-box-vm.plist`:
 </plist>
 ```
 
-The VM is already running from Step 2. Stop it, then install the
-LaunchDaemon and let it start the VM. This works in Terminal or over
-SSH:
+`ExitTimeOut` lets the box's Linux shut down cleanly when you stop or
+restart the VM. Without it, macOS ends the VM 5 seconds after asking it
+to stop, in the middle of that shutdown. Linux still has at most 30
+seconds, so stop Fragment in the box before you stop the VM
+([operate.md](operate.md#start-stop-and-restart)).
+
+The VM is already running from Step 2. Once the log says `ready`, stop
+Fragment in the box (`sudo systemctl stop fragment-box`). Then, on the
+Mac, stop the VM, install the LaunchDaemon and let it start the VM.
+Fragment starts again with it. This works in Terminal or over SSH:
 
 ```sh
 limactl stop box
@@ -1020,8 +1064,10 @@ watching:
 2. Make an agent. It answers, on your model.
 3. Ask it to run `uname -m` on its computer. It says `aarch64`.
 4. Ask it to write a file. Then, in the box, restart Fragment (`sudo
-   systemctl restart fragment-box`), which stops every computer. Ask the
-   agent again: the file is still there.
+   systemctl restart fragment-box`). Its log says the agent's computer
+   was saved (`saved (save N)`) before it stopped, and, once Fragment is
+   back, that it woke (`woke … awake`). Ask the agent again: the file is
+   still there.
 5. Ask it to publish an app. The app opens at
    `https://<name>.apps.example.net`. Then ask the agent to open
    `https://chat.example.net` and the app's share link in its own
@@ -1173,7 +1219,7 @@ Everything in this step runs in the box, as root: `sudo -i`.
    # the certificate's settings, DNS token, lego's account, and its script
    /etc/fragment-box/cert.env
    /etc/fragment-box/dns-token
-   /var/lib/fragment-box/lego
+   /var/lib/fragment-box-cert/lego
    /usr/local/sbin/fragment-box-cert
    ```
 
@@ -1357,13 +1403,22 @@ Everything in this step runs in the box, as root: `sudo -i`.
 
 ## Step 14. A reboot on purpose
 
-Reboot Studio A the way you will in future (with FileVault on: `sudo
-fdesetup authrestart`, as `fragment`). Have someone at the Mac this
-first time, in case it stops at the unlock screen. Time it.
+Reboot Studio A the way you will in future, as
+[operate.md](operate.md#after-a-mac-restarts) says for a planned
+reboot, as `fragment`. Have someone at the Mac this first time, in case
+it stops at the unlock screen. Time it.
 
 **Check:** with nobody at the Mac and nobody logged in to it,
 `https://chat.example.net/` answers `200` again, and the person from
-Step 12 is still signed in. If it
+Step 12 is still signed in. In the box, this prints `Stopped
+fragment-box.service - Fragment.`, Fragment's last start or stop before
+the reboot:
+
+```sh
+journalctl -b -1 -u fragment-box -o cat | grep -E '^(Started|Stopped) ' | tail -n 1
+```
+
+If it
 doesn't come back, see
 [troubleshoot.md](troubleshoot.md#after-a-reboot-the-site-never-comes-back).
 
