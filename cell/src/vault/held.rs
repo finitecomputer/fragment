@@ -290,6 +290,15 @@ impl VaultCell {
                 if providers.len() > fragment_core::catalog::PROVIDERS_MAX {
                     return Err(CellError::invalid(format!("list at most {} providers", fragment_core::catalog::PROVIDERS_MAX)));
                 }
+                // a provider dropped from the deployment since its wipe set
+                // them aside: no row to revoke at, and no list names it
+                for (key, _) in js::kv_list(&self.raw, WIPED_KEY)? {
+                    let provider = key.strip_prefix(WIPED_KEY).unwrap_or(&key);
+                    if !providers.iter().any(|p| p == provider) {
+                        console_error!("{}", json!({ "vault": "wipe-held", "provider": provider, "unrevoked": "no longer offered" }));
+                        js::kv_delete(&self.raw, &key)?;
+                    }
+                }
                 let mut by = Vec::with_capacity(providers.len());
                 for p in providers {
                     named(&p)?;
@@ -301,6 +310,16 @@ impl VaultCell {
             ["token", provider] => {
                 named(provider)?;
                 let id: String = crate::json_body(body)?;
+                // a refresh begun before the wipe lands first: its new
+                // tokens (a rotated refresh token) are the ones revoked
+                let key = (provider.to_string(), id.clone());
+                let until = js::now_ms() + held::REFRESH_WAIT_MS;
+                while self.refreshing.flights.borrow().contains(&key) {
+                    if js::now_ms() >= until {
+                        return Err(CellError::new(ErrorCode::RateLimited, format!("{provider}'s token is still being refreshed: the wipe tries again")));
+                    }
+                    wait_poll().await;
+                }
                 let list = self.aside_at(provider)?;
                 let Some(h) = list.iter().find(|h| h.id == id) else { return Ok(held::inactive("not_installed").to_string()) };
                 // refused by its provider already: no grant left to revoke
@@ -312,7 +331,7 @@ impl VaultCell {
                 // there); one of another server is a failed try, given up
                 // after its tries with a note
                 let row = self.cfg.providers.get(provider).and_then(|p| p.connection_oauth.as_ref());
-                if row.is_none_or(|o| !held::same_server(&h.client, o)) {
+                if row.is_none_or(|o| !held::same_server(&h.client, o) || held::revoke_at(o).is_none()) {
                     return Err(CellError::new(ErrorCode::Conflict, format!("{provider}'s grant was given by another token server than the one its row names now: it is not sent there")));
                 }
                 let opened = crate::keys::open(&self.env, &self.scope(), &h.sealed).await?;
@@ -539,7 +558,7 @@ impl VaultCell {
             }
             wait_poll().await;
         };
-        let revoked = match o.revoke.as_deref() {
+        let revoked = match held::revoke_at(o) {
             Some(revoke) if (revoke.starts_with("https://") || self.cfg.egress_local) && h.client == held::client_of(o) => match self.open_grant(provider, &h).await {
                 Ok(grant) => match crate::keys::connection_revoke(&self.env, provider, revoke, &fragment_core::connection_signin::revoke_form(&grant.refresh)).await {
                     Ok(r) => r,
