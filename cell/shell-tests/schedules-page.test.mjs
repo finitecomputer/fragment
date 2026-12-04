@@ -73,14 +73,22 @@ class Node {
     this.children = [];
     this.append(...nodes);
   }
+  setAttribute(k, v) {
+    this[k] = String(v);
+  }
+  get classList() {
+    const node = this;
+    return { toggle(c, on) { const has = node.className.split(" ").filter(Boolean).filter((x) => x !== c); node.className = (on ? [...has, c] : has).join(" "); } };
+  }
 }
 const walk = (n) => [n, ...n.children.flatMap(walk)];
 const settle = () => new Promise((r) => setTimeout(r, 0));
 
-function page(fragments) {
+function page(fragments, more = {}) {
   const calls = [];
   const opened = [];
   const h = {
+    ...more,
     api: (method, path) => new Promise((ok, fail) => calls.push({ method, path, ok, fail })),
     el: (tag, cls, text) => new Node(tag, cls, text),
     seg: (s) => s,
@@ -173,4 +181,27 @@ test("no fragment to ask: one line, at once", () => {
   t.p.open();
   assert.equal(t.calls.length, 0);
   assert.equal(t.empty(), "No schedules");
+});
+
+test("its Calendar tab: the person's own calendar app framed, once; none, a card that makes one, members only", async () => {
+  const labelOf = (name) => name.replace(/--[a-km-np-z2-9]{4}$/, "");
+  const framed = [];
+  const frame = (name) => (framed.push(name), new Node("iframe", "", name));
+  // another's calendar, or an app of theirs named otherwise, is none of theirs
+  const none = page([{ name: "calendar--ab2c", kind: "app", role: "editor" }, { name: "garden--ab2c", kind: "app", role: "owner" }], { labelOf, frame, reload: async () => {} });
+  none.p.open();
+  const card = walk(none.root).find((n) => n.className === "schedules-setup");
+  assert.ok(card, "no calendar of theirs: the card");
+  assert.deepEqual(framed, []);
+  walk(card).find((n) => n.tag === "button").onclick();
+  const made = none.calls.find((c) => c.path === "/api/fragments");
+  assert.equal(made.method, "POST");
+  const mine = page([{ name: "calendar--ab2c", kind: "app", role: "owner" }], { labelOf, frame });
+  mine.p.open();
+  assert.deepEqual(framed, ["calendar--ab2c"], "their calendar framed");
+  mine.p.open();
+  assert.deepEqual(framed, ["calendar--ab2c"], "drawn again, the same frame kept");
+  mine.p.close();
+  mine.p.open();
+  assert.deepEqual(framed, ["calendar--ab2c", "calendar--ab2c"], "framed again on another visit");
 });

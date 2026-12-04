@@ -6,11 +6,13 @@
 //! images), Email Sending (the platform's mail), a web push service, WorkOS
 //! (AuthKit and Pipes), an OpenID Connect provider (sign-in on self-host),
 //! OpenRouter (an own key's sign-in and its models), Slack's and Telegram's
-//! bot APIs (their connectors' lanes), the platform's search
+//! bot APIs (their connectors' lanes), Google Calendar's API (the calendar
+//! template on a dev stack), the platform's search
 //! write API (until the cell serves it), the
 //! finite.computer mover (a client the platform is called by), and the
 //! provider APIs a computer's swap sends to.
 
+pub mod calendar;
 pub mod codestorage;
 pub mod http;
 pub mod mail;

@@ -16,9 +16,15 @@
 // stand. What is asked: the person's own fragments but chats, skills and
 // session archives (`asked`), so a person with many chats wakes none.
 //
+// Its first tab is the person's calendar (FIN-1066): their own app made
+// from the `calendar` template, by its label (`calendar--…`, as Set up
+// makes it), framed here as its window would be; none yet, a card that
+// makes one. Their agents plan in it too, through its operations.
+//
 // The shell owns the page's place and its helpers (`h`): `api`, `el`,
 // `seg`, `art` (a fragment's icon), `named`, `fragments` (the person's
-// list), `openApp` and `leaveSidebar`.
+// list), `openApp`, `leaveSidebar`, `frame` (a fragment's framed page),
+// `labelOf` and `reload` (the list read again).
 
 // fragments read at once
 export const READS_AT_ONCE = 4;
@@ -69,9 +75,18 @@ export function nextSaid(at, now = Date.now()) {
   return d.toLocaleString([], { weekday: "short", month: "short", day: "numeric", ...year, hour: "numeric", minute: "2-digit" });
 }
 
+// the person's calendar: their own app labelled `calendar`
+export const calendarOf = (fragments, labelOf) => fragments.find((f) => f.kind === "app" && f.role === "owner" && labelOf(f.name) === "calendar") ?? null;
+
+// the tab last chosen, kept on this device
+const TAB = "finite.schedules.tab.v1";
+const tabKept = () => { try { return localStorage.getItem(TAB) === "routines" ? "routines" : "calendar"; } catch { return "calendar"; } };
+
 export function createSchedulesPage(page, h) {
   const { el } = h;
   let shown = false;
+  let tab = tabKept();
+  let framedName = null;
   // each open is a visit: what answers for an earlier one changes nothing
   let visit = 0;
   let answers = new Map();
@@ -82,11 +97,61 @@ export function createSchedulesPage(page, h) {
     const wrap = el("div", "schedules-layout");
     const head = el("header", "schedules-intro");
     head.append(el("h1", null, "Schedules"));
+    // Calendar or Routines, as the Apps page's tabs
+    const tabs = el("div", "apps-tabs schedules-tabs");
+    tabs.setAttribute("role", "tablist");
+    const tabButtons = ["calendar", "routines"].map((t) => {
+      const b = el("button", "apps-tab", t === "calendar" ? "Calendar" : "Routines");
+      b.type = "button";
+      b.setAttribute("role", "tab");
+      b.dataset.tab = t;
+      b.onclick = () => {
+        tab = t;
+        try { localStorage.setItem(TAB, t); } catch {}
+        render();
+      };
+      return b;
+    });
+    tabs.append(...tabButtons);
+    head.append(tabs);
+    const calendar = el("div", "schedules-calendar");
+    const routines = el("div", "schedules-routines");
     const list = el("div", "schedules-list");
     const failed = el("div", "schedules-failed");
-    wrap.append(head, list, failed);
+    routines.append(list, failed);
+    wrap.append(head, calendar, routines);
     page.replaceChildren(wrap);
-    parts = { list, failed };
+    parts = { wrap, list, failed, calendar, routines, tabButtons };
+  }
+
+  // The calendar's tab: its page in a frame, kept while it is the same
+  // app; none, a card that makes one.
+  function drawCalendar() {
+    const app = calendarOf(h.fragments(), h.labelOf ?? ((n) => n));
+    if (app && app.name === framedName) return;
+    framedName = app?.name ?? null;
+    if (app && h.frame) {
+      parts.calendar.replaceChildren(h.frame(app.name));
+      return;
+    }
+    const card = el("div", "schedules-setup");
+    card.append(el("h2", null, "Your calendar"), el("p", "muted schedules-setup-text", "Plan your days, and let your agents plan with you: they see and change the same events. Mirror it to your Google account so invitations go out from there."));
+    const make = el("button", "primary", "Set up calendar");
+    make.type = "button";
+    make.onclick = async () => {
+      make.disabled = true;
+      try {
+        // members only: what a link opens is lent nothing (its mirror stops)
+        await h.api("POST", "/api/fragments", { label: "calendar", template: "calendar", title: "Calendar", visibility: "members" });
+        await h.reload?.();
+        render();
+      } catch (e) {
+        make.disabled = false;
+        card.append(el("p", "muted schedules-setup-text", `It was not made: ${e.message}`));
+      }
+    };
+    card.append(make);
+    parts.calendar.replaceChildren(card);
   }
 
   function row(r) {
@@ -119,6 +184,11 @@ export function createSchedulesPage(page, h) {
   function render() {
     if (!shown) return;
     if (!parts) build();
+    parts.wrap.classList.toggle("on-calendar", tab === "calendar");
+    for (const b of parts.tabButtons) b.setAttribute("aria-selected", String(b.dataset.tab === tab));
+    parts.calendar.hidden = tab !== "calendar";
+    parts.routines.hidden = tab !== "routines";
+    if (tab === "calendar") drawCalendar();
     const { rows, failed } = scheduleRows(answers);
     if (rows.length) parts.list.replaceChildren(...rows.map(row));
     else parts.list.replaceChildren(...(reading ? [] : [el("p", "muted schedules-empty", "No schedules")]));
@@ -163,6 +233,9 @@ export function createSchedulesPage(page, h) {
     close() {
       shown = false;
       ++visit;
+      // its frame goes with the page: opened again, it is framed again
+      framedName = null;
+      parts?.calendar.replaceChildren();
     },
   };
 }

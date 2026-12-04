@@ -1152,6 +1152,7 @@ impl FragmentCell {
             DoorActor::PATH => reply::<DoorActor>(self.door_actor(decode(body)?)),
             FaceOf::PATH => reply::<FaceOf>(self.face_of()),
             calls::LifeOf::PATH => reply::<calls::LifeOf>(self.life_of()),
+            calls::Lendee::PATH => reply::<calls::Lendee>(self.lendee()),
             calls::LendOf::PATH => reply::<calls::LendOf>(self.lend_here(&decode(body)?)),
             calls::AskFor::PATH => reply::<calls::AskFor>(self.ask_for(decode(body)?).await),
             calls::PostAsk::PATH => reply::<calls::PostAsk>(self.post_ask(decode(body)?).await),

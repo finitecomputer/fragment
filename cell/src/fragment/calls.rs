@@ -97,6 +97,23 @@ impl Call for LifeOf {
     type Answer = Option<String>;
 }
 
+/// What a connection would be lent to (FIN-1066; connections.rs): this
+/// fragment's kind and owner, none where no fragment holds the name. Its
+/// owner lends only to an app of theirs, which asks their Vault alone.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Lendee {}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Lent {
+    pub kind: fragment_proto::FragmentKind,
+    pub owner: Option<String>,
+}
+
+impl Call for Lendee {
+    const PATH: &'static str = "/call/lendee";
+    type Answer = Option<Lent>;
+}
+
 /// What an agent member's owner lends it here for someone else's ask
 /// (members.rs `lend_here`), asked by that agent's fragment at each use
 /// (runs_on.rs `lent_now`): `place` is the key the ask's mandate names, so

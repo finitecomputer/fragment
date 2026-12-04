@@ -70,6 +70,11 @@ pub enum Step {
     /// hold them (`{id, principal, data}`, one a socket that shares any).
     #[serde(rename = "presence")]
     Presence {},
+    /// `job.connections()` (FIN-1066): the connections its owner lends it,
+    /// each with its accounts, as a fetch names them
+    /// (`{{connection:<provider>[:<account>]}}`).
+    #[serde(rename = "connections")]
+    Connections {},
     /// `job.read(fragment, op, input)` (FIN-615, PR 16b): another
     /// fragment's query, asked as this app's viewer, its owner, while the
     /// app is theirs alone: its answer's `result`.
@@ -256,6 +261,7 @@ impl Step {
             Step::Members {} => "members",
             Step::People { .. } => "people",
             Step::Presence {} => "presence",
+            Step::Connections {} => "connections",
             Step::Read { .. } => "read",
         }
     }
@@ -352,13 +358,14 @@ mod tests {
             ("members", json!({})),
             ("people", json!({ "ids": ["id:00112233445566778899aabbccddeeff"] })),
             ("presence", json!({})),
+            ("connections", json!({})),
         ]
     }
 
     #[test]
     fn every_kind_platform_mjs_sends_decodes_as_itself() {
         let kinds = every_kind();
-        assert_eq!(kinds.len(), 18, "a new kind of step is added here too");
+        assert_eq!(kinds.len(), 19, "a new kind of step is added here too");
         for (kind, args) in kinds {
             let s = step(kind, args.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
             assert_eq!(s.kind(), kind);

@@ -114,20 +114,9 @@ pub async fn connection_states(
     // at most `catalog::PROVIDERS_MAX` providers, one question each
     for p in connections {
         let provider = p.name.as_str();
-        // disconnected, and no connect known to have imported since:
-        // whatever Pipes holds (an import landed late) is not theirs
-        let whole = fenced.providers.iter().any(|f| f == provider);
-        let held = match (&user, &plural) {
-            (None, _) => vec![],
-            // of several, marked, so a disconnect that did not finish is
-            // theirs to ask again (`accounts::fenced`)
-            (Some(_), Some(list)) if p.several() => {
-                let theirs = accounts::listed(list, provider).map_err(|e| CellError::new(ErrorCode::UpstreamFailed, e))?;
-                let here: Vec<&str> = fenced.accounts.iter().filter(|f| f.provider == provider).map(|f| f.identifier.as_str()).collect();
-                accounts::fenced(theirs, whole, &here)
-            }
-            (Some(_), _) if whole => vec![],
-            (Some(u), _) => Some(crate::keys::pipes_state(env, api, provider, u).await?).filter(|a| a.state != ProviderState::NotConnected).into_iter().collect(),
+        let held = match &user {
+            None => vec![],
+            Some(u) => held_at(env, api, p, u, &fenced, plural.as_ref()).await?,
         };
         states.insert(provider.to_string(), accounts::state_of(&held));
         if let Some(accounts) = accounts.as_deref_mut() {
@@ -135,6 +124,65 @@ pub async fn connection_states(
         }
     }
     Ok(states)
+}
+
+/// Why a connection's token was not vended, as its user reads it: its
+/// account needs authorizing again, or none is connected.
+pub fn inactive(provider: &str, state: ProviderState) -> CellError {
+    match state {
+        ProviderState::NeedsReauthorization => CellError::new(ErrorCode::NotConnected, format!("connect {provider} again: its account needs authorizing again")),
+        _ => CellError::new(ErrorCode::NotConnected, format!("connect {provider} first: no account is connected")),
+    }
+}
+
+/// `provider`'s accounts for the WorkOS user `user`, as `connection_states`
+/// reads them for each (its fences, then Pipes'), for one connection
+/// alone: an app's fetch asks of the one it names, not of every row.
+pub async fn accounts_at(env: &Env, cfg: &impl Connecting, user: &str, p: &fragment_core::catalog::Provider) -> CellResult<Vec<PipesAccount>> {
+    let api = &cfg.workos()?.api;
+    let fenced = fenced_at(env, cfg, user).await?;
+    let plural = match p.several() {
+        true => Some(crate::keys::pipes_accounts(env, api, user).await?),
+        false => None,
+    };
+    held_at(env, api, p, user, &fenced, plural.as_ref()).await
+}
+
+/// One connection's accounts of `user`, from their fences and, where it
+/// takes several, Pipes' plural list (read once by the caller for all).
+async fn held_at(env: &Env, api: &str, p: &fragment_core::catalog::Provider, user: &str, fenced: &crate::registry::calls::FencedProviders, plural: Option<&Value>) -> CellResult<Vec<PipesAccount>> {
+    let provider = p.name.as_str();
+    // disconnected, and no connect known to have imported since:
+    // whatever Pipes holds (an import landed late) is not theirs
+    let whole = fenced.providers.iter().any(|f| f == provider);
+    Ok(match plural {
+        // of several, marked, so a disconnect that did not finish is
+        // theirs to ask again (`accounts::fenced`)
+        Some(list) if p.several() => {
+            let theirs = accounts::listed(list, provider).map_err(|e| CellError::new(ErrorCode::UpstreamFailed, e))?;
+            let here: Vec<&str> = fenced.accounts.iter().filter(|f| f.provider == provider).map(|f| f.identifier.as_str()).collect();
+            accounts::fenced(theirs, whole, &here)
+        }
+        _ if whole => vec![],
+        _ => Some(crate::keys::pipes_state(env, api, provider, user).await?).filter(|a| a.state != ProviderState::NotConnected).into_iter().collect(),
+    })
+}
+
+/// `user`'s token for an account of `provider` (one of several, by its
+/// id; else its only one), as WorkOS Pipes vends it for this request:
+/// Pipes holds and refreshes it, so a revoked one stops here.
+pub async fn vend(env: &Env, cfg: &impl Connecting, provider: &str, user: &str, account: Option<&str>) -> CellResult<String> {
+    let api = &cfg.workos()?.api;
+    let (status, answer) = crate::keys::pipes_token(env, api, provider, user, account).await?;
+    if status != 200 {
+        crate::error::vendor_said("WorkOS", "token", status, answer["message"].as_str().unwrap_or_default());
+        return Err(CellError::new(ErrorCode::UpstreamFailed, format!("WorkOS refused {provider}'s token ({status})")));
+    }
+    match accounts::vended(&answer, false) {
+        Ok(Some(token)) => Ok(token.to_string()),
+        Ok(None) => Err(CellError::new(ErrorCode::UpstreamFailed, "WorkOS answered no token")),
+        Err(state) => Err(inactive(provider, state)),
+    }
 }
 
 /// What a person's computer holds of their accounts (`connection_states`'
@@ -223,6 +271,8 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
             };
             let states = told.connections.unwrap_or_default();
             own.extend(crate::vault::names(env, who, &[]).await?.1);
+            // the apps each connection is lent to (their Vault's, FIN-1066)
+            let lends = crate::vault::connection_lends(env, who).await?;
             let providers = cfg
                 .providers
                 .providers()
@@ -267,6 +317,7 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
                     accounts_max: p.several().then(|| p.accounts_max()),
                     // as the ledger charges its calls (none for another kind)
                     charged: cfg.book.key_charge(&p.name).map(|(micros, per)| ProviderPrice { micros, per }),
+                    apps: Some(lends.iter().filter(|l| l.provider == p.name).cloned().collect::<Vec<_>>()).filter(|l| !l.is_empty()),
                 })
                 .collect();
             json_response(&Providers { providers })
@@ -322,6 +373,25 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
             let mut resp = json_response(&json!({ "provider": provider, "url": to }))?;
             resp.headers_mut().append("set-cookie", &crate::auth::trip_begun(Trip::Connection, &begun.state, url))?;
             Ok(resp)
+        }
+        // FIN-1066: their connection lent to one of their apps, whose
+        // fetches it fills (docs/secrets.md), or taken back
+        (Method::Put | Method::Delete, [provider, "apps", app]) => {
+            let p = provider_of(provider)?;
+            if p.kind != Kind::Connection {
+                return Err(CellError::invalid(format!("{provider} is no connection: a key is lent to an app from your Vault (PUT /api/vault/{{secret}}/apps/{{app}})")));
+            }
+            if method == Method::Put {
+                // an app of theirs: whose fetches it fills, as they own it
+                match crate::fragment::call(env, app, &crate::fragment::calls::Lendee {}).await? {
+                    None => return Err(CellError::new(ErrorCode::NotFound, format!("no app {app}"))),
+                    Some(l) if l.kind != fragment_proto::FragmentKind::App || l.owner.as_deref() != Some(who) => {
+                        return Err(CellError::invalid(format!("{app} is no app of yours: a connection is lent to an app you own")));
+                    }
+                    Some(_) => {}
+                }
+            }
+            json_response(&crate::vault::connection_lend(env, who, provider, app, method == Method::Put).await?)
         }
         (Method::Delete, [provider]) => {
             let p = provider_of(provider)?;

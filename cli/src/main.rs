@@ -209,7 +209,7 @@ enum Cmd {
     Init {
         /// Fragment name (also the folder name, created in the current dir)
         name: String,
-        /// Template name: todo (default) | blank | inbox | notes | calories | doc | slides | board (`fragment new --list`)
+        /// Template name: todo (default) | blank | inbox | notes | calories | doc | calendar | slides | board (`fragment new --list`)
         #[arg(long)]
         template: Option<String>,
         /// Display name (default: derived from the app's label, never the template's "Blank")
@@ -317,7 +317,8 @@ enum Cmd {
         #[command(subcommand)]
         sub: Option<InvitesCmd>,
     },
-    /// A connected service, as this agent (on a computer): call its API
+    /// A connected service: call its API as this agent (on a computer), or
+    /// lend it to an app of yours
     Connection {
         #[command(subcommand)]
         sub: ConnectionCmd,
@@ -534,7 +535,7 @@ enum Cmd {
     New {
         /// Target directory (created if missing)
         dir: Option<PathBuf>,
-        /// Template name: todo (default) | blank | inbox | notes | calories | doc | slides | board (`fragment new --list`)
+        /// Template name: todo (default) | blank | inbox | notes | calories | doc | calendar | slides | board (`fragment new --list`)
         #[arg(long)]
         template: Option<String>,
         /// List available templates
@@ -1283,6 +1284,8 @@ fn vault_ask_id(id: &str) -> Result<String, String> {
     }
 }
 
+// one parsed a run: a `Call`'s size beside a lend's costs nothing
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum ConnectionCmd {
     /// Call the connected service's API: the service's placeholder is
@@ -1332,6 +1335,47 @@ enum ConnectionCmd {
         #[arg(long)]
         timeout: Option<u64>,
     },
+    /// Your connections (Settings → Connections): each one's state, and
+    /// the apps of yours it is lent to
+    List,
+    /// Lend a connection of yours to an app of yours: its server code may
+    /// then call the service's API as your accounts there (all of them,
+    /// as far as you allowed them), toward the service's own hosts. Anyone
+    /// who can edit the app can make it do so; nothing is lent while a link
+    /// opens it or it is public. Lending again renews it
+    Lend {
+        /// The connection's name, as `fragment connection list` says it (google)
+        #[arg(value_parser = provider_name)]
+        provider: String,
+        /// The app, by its fragment's name
+        #[arg(value_parser = app_name)]
+        app: String,
+    },
+    /// Take a lent connection back from an app
+    Unlend {
+        #[arg(value_parser = provider_name)]
+        provider: String,
+        #[arg(value_parser = app_name)]
+        app: String,
+    },
+}
+
+/// A connection's name, of its form (`fragment_core::catalog::valid_name`)
+/// before it goes in any URL: none chooses another route (`../…`).
+fn provider_name(name: &str) -> Result<String, String> {
+    match fragment_core::catalog::valid_name(name) {
+        true => Ok(name.to_string()),
+        false => Err(format!("{name:?} is not a connection's name (a-z, 0-9 and -)")),
+    }
+}
+
+/// An app's fragment name, of its form (`fragment_proto::valid_fragment_name`)
+/// before it goes in any URL.
+fn app_name(name: &str) -> Result<String, String> {
+    match fragment_proto::valid_fragment_name(name) {
+        true => Ok(name.to_string()),
+        false => Err(format!("{name:?} is not a fragment's name")),
+    }
 }
 
 /// A Vault secret's name, of its form (`fragment_core::vault::name_form`)
@@ -2927,6 +2971,37 @@ fn run(cli: Cli) -> Result<()> {
             VaultCmd::Ask { name, why, hosts, no_wait } => vault_ask(&c, j, fragment_proto::vault::AskSecret { name, why, hosts }, no_wait)?,
             VaultCmd::Wait { id } => vault_wait(&c, j, &id)?,
         },
+        Cmd::Connection { sub } => match sub {
+            ConnectionCmd::List => {
+                let v = c.call(c.get("/api/connections")?)?;
+                json_exit(j, &v);
+                for p in v["providers"].as_array().into_iter().flatten().filter(|p| p["kind"] == "connection") {
+                    let account = p["account"].as_str().map(|a| format!("  {a}")).unwrap_or_default();
+                    println!("{}  {}{account}", p["provider"].as_str().unwrap_or_default(), p["state"].as_str().unwrap_or_default());
+                    // each app it is lent to; one deleted and made again under its name since is lent nothing
+                    for a in p["apps"].as_array().into_iter().flatten() {
+                        let app = a["app"].as_str().unwrap_or_default();
+                        match a["current"].as_bool() {
+                            Some(false) => println!("  lent to: {app} (made again since: lend it again)"),
+                            _ => println!("  lent to: {app} (since {})", chrono_like(a["lentAt"].as_u64().unwrap_or_default() / 1000)),
+                        }
+                    }
+                }
+            }
+            ConnectionCmd::Lend { provider, app } => {
+                let v = c.call(c.put_json(&format!("/api/connections/{provider}/apps/{app}"), &json!({}))?)?;
+                json_exit(j, &v);
+                println!("{provider} lent to {app}");
+                // an app's code is its editors' (SHIP IT, 2026-11-26: say so where it is bound)
+                println!("Anyone who can edit {app} can make it act as your {provider} accounts (all of them), toward {provider}'s own hosts. Nothing is lent while a link opens it or it is public.");
+            }
+            ConnectionCmd::Unlend { provider, app } => {
+                let v = c.call(c.delete(&format!("/api/connections/{provider}/apps/{app}"))?)?;
+                json_exit(j, &v);
+                println!("{provider} taken back from {app}");
+            }
+            ConnectionCmd::Call { .. } => unreachable!(),
+        },
         Cmd::Inbox { name, payload, source } => {
             let token = from_env_or_stdin(INBOX_TOKEN_ENV, "inbox token")?;
             let payload_v: Value = serde_json::from_str(&payload).unwrap_or(Value::String(payload));
@@ -3298,7 +3373,7 @@ fn run(cli: Cli) -> Result<()> {
             json_exit(j, &json!({ "visibility": visibility }));
             println!("{name}: {}", visibility.as_str());
         }
-        Cmd::Login { .. } | Cmd::Host { .. } | Cmd::Guide | Cmd::Skill | Cmd::Connection { .. } | Cmd::New { .. } | Cmd::Operator { .. } => unreachable!(),
+        Cmd::Login { .. } | Cmd::Host { .. } | Cmd::Guide | Cmd::Skill | Cmd::New { .. } | Cmd::Operator { .. } => unreachable!(),
     }
     Ok(())
 }
@@ -3798,6 +3873,16 @@ mod tests {
         assert!(!parses(&["fragment", "connection", "call", "linear", "POST"]), "a call names its address");
         assert!(!parses(&["fragment", "connection", "linear", "GET", "https://api.linear.app/graphql"]), "a call is named");
         assert!(!parses(&[&["fragment", "api"][..], &graphql].concat()), "no `api` subcommand");
+        // a person lends a connection to an app of theirs, and takes it back (FIN-1066)
+        assert!(parses(&["fragment", "connection", "list"]));
+        assert!(parses(&["fragment", "connection", "lend", "google", "calendar--k3x9"]));
+        assert!(parses(&["fragment", "connection", "unlend", "google", "calendar--k3x9"]));
+        assert!(!parses(&["fragment", "connection", "lend", "google"]), "a lend names its app");
+        // a name of its form alone goes in a URL: none chooses another route
+        for bad in ["../vault", "google/apps", "Google", "%2e%2e"] {
+            assert!(!parses(&["fragment", "connection", "lend", bad, "calendar--k3x9"]), "lend {bad}");
+            assert!(!parses(&["fragment", "connection", "unlend", "google", bad]), "unlend {bad}");
+        }
     }
 
     /// Goal: a write is one file's text, or several files from a folder in

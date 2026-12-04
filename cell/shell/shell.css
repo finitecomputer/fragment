@@ -975,6 +975,20 @@ label.settings-line { cursor: pointer; }
    its own, under its name (its picture's width and gap in) */
 .provider-agent.made-again { flex-wrap: wrap; row-gap: 0; }
 .provider-agent.made-again .use { flex-basis: 100%; padding-left: 44px; }
+/* an app a connection is lent to (connections.js `lentApps`): its title and
+   since when, its buttons beside them; Lend to an app…'s picker, its words
+   and its buttons under it */
+.provider-app { display: flex; align-items: center; gap: 12px; padding: 6px 0; }
+.provider-app .provider-identity { display: flex; flex: 1; flex-direction: column; gap: 2px; min-width: 0; }
+.provider-app-name { font: var(--type-control); overflow-wrap: anywhere; }
+.provider-app[data-state=made-again] .provider-account { color: var(--danger-text); }
+.provider-apps .settings-actions { margin: 0; }
+.provider-apps [data-action=unlend] { color: var(--danger-text); }
+.provider-lend-go { justify-content: flex-start; padding: 6px 0 0; }
+.provider-lend { display: flex; flex-direction: column; gap: 8px; padding: 6px 0 0; }
+.provider-lend[hidden] { display: none; }
+.provider-lend .provider-lend-pick { margin: 0; max-width: 100%; }
+.provider-lend .provider-lend-consent { margin: 0; }
 .provider-switch { position: relative; flex: none; width: 36px; height: 22px; padding: 0; border: 0; border-radius: 999px; background: var(--border-strong); cursor: pointer; transition: background .15s; }
 .provider-switch::after { content: ""; position: absolute; top: 3px; left: 3px; width: 16px; height: 16px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.25); transition: translate .18s; }
 .provider-switch[aria-pressed="true"] { background: var(--success); }
@@ -1261,6 +1275,15 @@ label.settings-line { cursor: pointer; }
 .schedules-layout { display: flex; flex-direction: column; max-width: 820px; margin: 0 auto; padding: 34px clamp(20px, 4vw, 56px) 88px; }
 .schedules-intro h1 { margin: 0 0 18px; font-size: clamp(26px, 2.5vw, 32px); font-weight: 600; line-height: 1.2; letter-spacing: -.035em; }
 .schedules-list { display: flex; flex-direction: column; }
+/* its Calendar tab: the person's calendar app as wide and tall as the page */
+.schedules-layout.on-calendar { max-width: none; height: 100%; padding-bottom: 20px; box-sizing: border-box; }
+.schedules-layout.on-calendar .schedules-intro { width: 100%; max-width: 1200px; margin: 0 auto; }
+.schedules-calendar { display: flex; flex: 1; flex-direction: column; min-height: 0; width: 100%; max-width: 1200px; margin: 0 auto; }
+.schedules-calendar > iframe { flex: 1; width: 100%; min-height: 520px; border: 1px solid var(--border); border-radius: 18px; background: var(--bg-window); }
+.schedules-setup { max-width: 460px; margin: 48px auto; padding: 28px; border: 1px solid var(--border); border-radius: 18px; text-align: center; }
+.schedules-setup h2 { margin: 0 0 8px; font-size: 18px; font-weight: 600; }
+.schedules-setup p { margin: 0 0 18px; font-size: 14px; line-height: 1.5; }
+.schedules-calendar[hidden], .schedules-routines[hidden] { display: none; }
 .schedules-empty, .schedules-failed p { margin: 16px 2px; font-size: 14px; }
 .schedules-failed p { margin: 8px 2px; font-size: 13px; }
 .schedules-row { display: flex; align-items: center; gap: 12px; min-width: 0; padding: 9px 10px; border: 0; border-radius: 12px; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }

@@ -1681,6 +1681,28 @@ addEventListener("message", async (e) => {
   if (isChat(name)) openChat(name);
   else openApp(name, `${url.pathname}${url.search}${url.hash}`);
 });
+// An app's page asks its person's agent (`{fragment: KIND.askAgent, text}`,
+// FIN-1066: a calendar's "Ask about your week"): the words go into the
+// composer of their chat with their agent, sent by no one but them, so a
+// page can never speak as its person. Only from an app of their own, at
+// its own origin, and only words.
+const ASK_MAX_CHARS = 4000;
+addEventListener("message", async (e) => {
+  const ask = e.data;
+  if (ask?.fragment !== KIND.askAgent || typeof ask.text !== "string" || !ask.text.trim()) return;
+  const from = [...document.querySelectorAll("iframe")].find((f) => f.contentWindow === e.source);
+  const name = from?.dataset.fragment;
+  const app = name && byName(name);
+  if (!app || app.kind !== "app" || !own(app)) return;
+  let origin;
+  try {
+    origin = await originOf(name);
+  } catch {
+    return;
+  }
+  if (e.origin !== origin || from.contentWindow !== e.source) return;
+  composeApp(ask.text.slice(0, ASK_MAX_CHARS));
+});
 // A page an action's answer names (FIN-458: an invite's app, a checkout),
 // an http(s) address alone. One of this deployment's fragments (its host
 // `ORIGIN`'s) opens here as its row would if their list has it, else
@@ -2392,7 +2414,9 @@ $("history-link").onclick = () => openHistory();
 // ---- the Schedules page (schedules-page.js): every scheduled job across
 // the person's own fragments, read-only, in the work area as History is ----
 const schedulesPage = createSchedulesPage($("schedules-page"), {
-  api, el, seg, art: (name) => iconOf(name), named, fragments: () => state.fragments, openApp, leaveSidebar,
+  api, el, seg, art: (name) => iconOf(name), named, fragments: () => state.fragments, openApp, leaveSidebar, labelOf,
+  frame: (name) => named(frameOf(framed(name), titleOf(name), name, { lends: true }), name, (t) => t, "aria-label"),
+  reload: () => load(true),
 });
 function openSchedules(push = true) {
   if (push) at(SCHEDULES);
@@ -2549,6 +2573,7 @@ $("settings").onclick = () => openSettings().catch((e) => notice("Settings did n
 
 const { connectionsSection } = createConnections({
   api, el, section, named, seg, computer: () => state.computer, getAgents: () => state.agents,
+  fragments: () => state.fragments, own, titleOf,
   computerIs: (v) => {
     computerIs(v);
     state.agents = new Map((state.computer?.agents ?? []).map((x) => [x.identity, x]));

@@ -416,6 +416,14 @@ class Job {
     return this.#step("presence", {}).then((v) => v.here);
   }
 
+  // The connections its owner lends it (FIN-1066), each with its accounts
+  // ([{ provider, accounts: [{ id, label, state }] }]): a fetch names one
+  // account's token as {{connection:<provider>:<id>}} (an id of null: its
+  // only one, {{connection:<provider>}}).
+  connections() {
+    return this.#step("connections", {}).then((v) => v.connections);
+  }
+
   // Milliseconds, or "N seconds|minutes|hours|days"; up to 30 days.
   sleep(duration) {
     const ms = durationMs(duration);
