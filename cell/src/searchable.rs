@@ -538,8 +538,9 @@ impl FragmentCell {
                             }
                             None => json!({ "state": "failed" }),
                         },
-                        401 | 403 => json!({ "state": "denied" }),
-                        404 => json!({ "state": "missing" }),
+                        // Collapse 401/403/404 to `denied` so __pins is not an
+                        // existence oracle for arbitrary candidate fragment names.
+                        401 | 403 | 404 => json!({ "state": "denied" }),
                         _ => json!({ "state": "failed" }),
                     },
                     Err(_) => json!({ "state": "failed" }),
