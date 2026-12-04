@@ -1199,6 +1199,12 @@ pub struct Urls {
     /// API at an internal host, so a link for a person names this one.
     #[serde(default)]
     pub platform: String,
+    /// Where outside senders send its inbox's webhooks instead, when that
+    /// is not the platform's origin: a self-hosted box's public inbox
+    /// (add-only; absent, `platform`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub inbox: Option<String>,
 }
 
 /// `GET /api/f/<name>/status` (viewer and up).
