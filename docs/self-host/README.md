@@ -20,6 +20,9 @@ Read the guides in this order:
    operator tasks.
 4. [troubleshoot.md](troubleshoot.md): what you see when something is
    wrong, why, and what to do.
+5. [connections.md](connections.md): letting people connect Google,
+   Salesforce and Slack, with apps you create in your own accounts.
+   Optional, and any time after the install.
 
 ## What you get
 
@@ -35,6 +38,10 @@ Read the guides in this order:
   microVM on your Mac, where it keeps its files and runs its tools.
 - **Your choice of models.** Hosted models with a key you hold, or models
   you run yourself, or a mix.
+- **Connections to Google, Salesforce and Slack**, through apps you
+  create in your own accounts ([connections.md](connections.md)). Fragment
+  keeps and renews each person's tokens on your Mac; no other service is
+  involved.
 
 What leaves your machines is what your agents send out in their work:
 calls to a hosted model, if you choose one, and the web pages and public
@@ -47,8 +54,9 @@ Tell your people before they start. On a box of your own:
 
 - **No outsiders.** An app shared "publicly" is shared with your tailnet.
   People outside it can't open it.
-- **No connections to outside accounts** that need a sign-in, such as
-  Google or Linear. A person can still add their own OpenRouter key.
+- **Connections only where you set up an app.** People can connect only
+  the providers you configured ([connections.md](connections.md)). A
+  person can still add their own OpenRouter key.
 - **No email.** Fragment sends no mail, so an invite by email to someone
   new is refused. People join by signing in over the tailnet.
 - **No Telegram or Slack.**
