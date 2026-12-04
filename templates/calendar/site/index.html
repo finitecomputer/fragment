@@ -87,14 +87,20 @@
     .now::before { content: ""; position: absolute; left: -4px; top: -3px; width: 8px; height: 8px; border-radius: 50%; background: var(--now); }
 
     /* an event: a flat tint of its calendar, its title and its hours */
-    .ev { position: absolute; z-index: 1; overflow: hidden; padding: 3px 6px; border: 0; border-radius: 5px; background: color-mix(in srgb, var(--c) 20%, var(--bg)); color: color-mix(in srgb, var(--c) 68%, var(--fg)); font-size: .6875rem; line-height: 1.35; text-align: left; cursor: pointer; display: block; min-height: 0; font-weight: 400; }
+    .ev { position: absolute; z-index: 1; overflow: hidden; padding: 3px 6px; border: 0; border-radius: 5px; background: color-mix(in srgb, var(--c) 20%, var(--bg)); color: color-mix(in srgb, var(--c) 68%, var(--fg)); font-size: .6875rem; line-height: 1.35; text-align: left; cursor: pointer; min-height: 0; font-weight: 400; }
+    /* its words from its top: a button would centre them */
+    .ev { display: flex; flex-direction: column; justify-content: flex-start; align-items: stretch; gap: 1px; }
+    .ev > * { flex: none; line-height: 1.25; }
     .ev:hover { background: color-mix(in srgb, var(--c) 28%, var(--bg)); }
-    .ev b { display: block; font-size: .75rem; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .ev.short { padding-top: 1px; white-space: nowrap; }
+    .ev b { display: block; min-width: 0; font-size: .75rem; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .ev.short { flex-direction: row; align-items: baseline; gap: .35em; padding-top: 1px; white-space: nowrap; }
     .ev.short b { display: inline; }
     .ev .when { opacity: .85; }
+    /* short: one line, its hours giving way before its title */
+    .ev.short b { flex: 0 1 auto; }
+    .ev.short .when { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
     .ev.declined { opacity: .55; text-decoration: line-through; }
-    .chip { position: static; width: 100%; padding: 1px 6px; white-space: nowrap; text-overflow: ellipsis; }
+    .chip { position: static; flex-direction: row; align-items: center; width: 100%; padding: 1px 6px; white-space: nowrap; text-overflow: ellipsis; }
     .chip b { display: inline; }
     .chip.timed { background: none; padding-left: 4px; }
     .chip.timed:hover { background: var(--soft); }
@@ -357,7 +363,7 @@
           if (bottom - top < .75) box.classList.add("short");
           if (mineDeclined(e)) box.classList.add("declined");
           box.append(el("b", null, e.title || "(No title)"));
-          box.append(el("span", "when", `${bottom - top < .75 ? " " : ""}${hoursOf(e.start, e.end)}`));
+          box.append(el("span", "when", hoursOf(e.start, e.end)));
           box.onclick = (ev) => { ev.stopPropagation(); open(e, box); };
           col.append(box);
         }
