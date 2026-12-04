@@ -18,10 +18,11 @@
 //!   bound); never chunked, upgraded, or more than one request a
 //!   connection (bytes past the body are never read as a request);
 //! - from the sender its peer names in `X-Forwarded-For`, within that
-//!   sender's share (`Limits`). tailscaled sets that header to the address
-//!   it heard from, replacing any the sender sent (its serve proxy's
-//!   `addProxyForwardedHeaders`), and nothing but tailscaled is pointed at
-//!   the socket.
+//!   sender's share (`Limits`): requests a second, and requests open at
+//!   once, so no one sender's slow uploads hold every place. tailscaled
+//!   sets that header to the address it heard from, replacing any the
+//!   sender sent (its serve proxy's `addProxyForwardedHeaders`), and
+//!   nothing but tailscaled is pointed at the socket.
 //!
 //! It passes on the headers an inbox may read its secret from
 //! (`manifest::inbox_header_ok`), the inbox token's and the content type:
@@ -38,7 +39,7 @@
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Ipv6Addr, Shutdown};
-use std::os::unix::fs::{FileTypeExt as _, PermissionsExt as _};
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -92,6 +93,10 @@ const DROPPED: [&str; 18] = [
     "range",
     "if-none-match",
 ];
+/// The inbox token's header, where the platform reads it as it reads
+/// `?t=` (docs/api.md, `POST /api/f/{name}/inbox`).
+const TOKEN_HEADER: &str = "x-fragment-inbox-token";
+
 /// Header prefixes never passed on: Cloudflare's (the platform reads the
 /// sender's address from `cf-connecting-ip`), Tailscale's, and proxies'.
 const DROPPED_PREFIXES: [&str; 3] = ["cf-", "tailscale-", "proxy-"];
@@ -105,14 +110,18 @@ pub struct Limits {
     pub burst: f64,
     /// Requests the proxy handles at once; past it, 503.
     pub in_flight: usize,
+    /// Requests one sender may have open at once (its body still coming,
+    /// or the platform's answer); past it, 429.
+    pub per_sender_open: usize,
     /// Senders it remembers; past it, the one idle longest is forgotten.
     pub senders: usize,
 }
 
 impl Limits {
     /// A box's: room for a busy Slack workspace's events from each of
-    /// Slack's addresses, and a flood from any one sender cut to a trickle.
-    pub const BOX: Limits = Limits { per_second: 10.0, burst: 60.0, in_flight: 32, senders: 4096 };
+    /// Slack's addresses, a flood from any one sender cut to a trickle, and
+    /// no one sender holding more than a sixteenth of the places.
+    pub const BOX: Limits = Limits { per_second: 10.0, burst: 60.0, in_flight: 128, per_sender_open: 8, senders: 4096 };
 }
 
 /// Where it listens, and what it forwards to.
@@ -128,12 +137,17 @@ pub struct Options {
     pub limits: Limits,
 }
 
-/// The proxy, listening until it is dropped; then its socket is removed.
+/// The proxy, listening until it is dropped; then its socket is removed,
+/// if it is still its own (`made`: the file's device and inode).
 pub struct PublicInbox {
     socket: PathBuf,
+    made: (u64, u64),
     stop: Arc<AtomicBool>,
     accept: Option<JoinHandle<()>>,
 }
+
+/// How often its accept looks for a stop, while no one connects.
+const STOP_LOOK: Duration = Duration::from_millis(50);
 
 /// What every connection's handler shares.
 struct Shared {
@@ -144,14 +158,18 @@ struct Shared {
     limits: Limits,
     senders: Mutex<Senders>,
     in_flight: AtomicUsize,
+    /// Each sender's requests open now (`share_key`): at most `in_flight`
+    /// entries, each one's while it is open.
+    open: Mutex<HashMap<IpAddr, usize>>,
     /// Requests refused since the last line said so: said at most once a
     /// minute, never once each, so the public's scans flood no log.
     quiet: Mutex<Quiet>,
 }
 
 impl PublicInbox {
-    /// Listens on `opts.socket`, replacing a socket left there by an earlier
-    /// run (any other kind of file there is refused).
+    /// Listens on `opts.socket`, replacing a socket an earlier run left
+    /// there. A socket something still answers on (another run, live) is
+    /// refused and left be, and so is any other kind of file.
     pub fn start(opts: Options) -> Result<PublicInbox> {
         let path = &opts.socket;
         anyhow::ensure!(path.is_absolute(), "the public inbox's socket is an absolute path, not {}", path.display());
@@ -163,13 +181,20 @@ impl PublicInbox {
             (None, _) => anyhow::bail!("the platform's URL, {}, names no host", opts.platform_url),
         };
         match std::fs::symlink_metadata(path) {
-            Ok(m) if m.file_type().is_socket() => std::fs::remove_file(path).with_context(|| format!("remove the old socket {}", path.display()))?,
+            Ok(m) if m.file_type().is_socket() => {
+                anyhow::ensure!(!answered(path), "{} is answered, or held by something that won't take a connection: another fragment-box serves the public inbox there", path.display());
+                std::fs::remove_file(path).with_context(|| format!("remove the old socket {}", path.display()))?
+            }
             Ok(_) => anyhow::bail!("{} is there and is no socket: the public inbox listens there", path.display()),
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
         }
         let listener = UnixListener::bind(path).with_context(|| format!("listen on {}", path.display()))?;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).with_context(|| format!("chmod 600 {}", path.display()))?;
+        let meta = std::fs::symlink_metadata(path).with_context(|| format!("read {}", path.display()))?;
+        // its accept looks for a stop between connections, so a stop never
+        // depends on reaching the socket by its path
+        listener.set_nonblocking(true)?;
         let http = reqwest::blocking::Client::builder()
             .timeout(UPSTREAM_WAIT)
             .connect_timeout(Duration::from_secs(5))
@@ -185,12 +210,13 @@ impl PublicInbox {
             limits: opts.limits,
             senders: Mutex::new(Senders::default()),
             in_flight: AtomicUsize::new(0),
+            open: Mutex::new(HashMap::new()),
             quiet: Mutex::new(Quiet::default()),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&stop);
         let accept = std::thread::Builder::new().name("public-inbox".into()).spawn(move || accept_loop(&listener, &shared, &stopping))?;
-        Ok(PublicInbox { socket: path.clone(), stop, accept: Some(accept) })
+        Ok(PublicInbox { socket: path.clone(), made: (meta.dev(), meta.ino()), stop, accept: Some(accept) })
     }
 
     pub fn socket(&self) -> &Path {
@@ -198,33 +224,59 @@ impl PublicInbox {
     }
 }
 
+/// How long a start waits on the socket already there to answer.
+const PROBE_WAIT: Duration = Duration::from_secs(1);
+
+/// Whether something holds the socket at `path` (a live run's): it takes a
+/// connection, or never refuses one within `PROBE_WAIT` (a run that stopped
+/// taking them, its queue full). Only a socket that refuses at once is an
+/// earlier run's, left by a crash. The probe's thread is let go if its
+/// connect never ends.
+fn answered(path: &Path) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let p = path.to_path_buf();
+    let spawned = std::thread::Builder::new().name("public-inbox-probe".into()).spawn(move || {
+        let _ = tx.send(UnixStream::connect(&p).is_ok());
+    });
+    spawned.is_err() || rx.recv_timeout(PROBE_WAIT).unwrap_or(true)
+}
+
 impl Drop for PublicInbox {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        // its accept wakes for this connection, sees the stop, and ends
-        let _ = UnixStream::connect(&self.socket);
+        // its accept sees the stop within `STOP_LOOK`
         if let Some(t) = self.accept.take() {
             let _ = t.join();
         }
-        let _ = std::fs::remove_file(&self.socket);
+        // its own socket alone: one put there since is another's
+        if std::fs::symlink_metadata(&self.socket).is_ok_and(|m| (m.dev(), m.ino()) == self.made) {
+            let _ = std::fs::remove_file(&self.socket);
+        }
     }
 }
 
 fn accept_loop(listener: &UnixListener, shared: &Arc<Shared>, stop: &AtomicBool) {
-    // bounded: one turn a connection, until the stop
+    // bounded: one turn a connection or a `STOP_LOOK`, until the stop
     loop {
-        let conn = listener.accept();
         if stop.load(Ordering::SeqCst) {
             return;
         }
-        let conn = match conn {
+        let conn = match listener.accept() {
             Ok((conn, _)) => conn,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                std::thread::sleep(STOP_LOOK);
+                continue;
+            }
             Err(e) => {
                 println!("public inbox: accept failed: {e}");
                 std::thread::sleep(Duration::from_millis(100));
                 continue;
             }
         };
+        // each connection's reads wait, bounded by their own deadlines
+        if conn.set_nonblocking(false).is_err() {
+            continue;
+        }
         let held = shared.in_flight.fetch_add(1, Ordering::SeqCst);
         let guard = InFlight(Arc::clone(shared));
         if held >= shared.limits.in_flight {
@@ -378,7 +430,7 @@ pub fn route(target: &str) -> Result<(String, Option<String>), Refusal> {
 /// and the inbox token's are passed on by name.
 pub fn passed(name: &str) -> bool {
     name == "content-type"
-        || name == "x-fragment-inbox-token"
+        || name == TOKEN_HEADER
         || (fragment_core::manifest::inbox_header_ok(name) && !DROPPED.contains(&name) && !DROPPED_PREFIXES.iter().any(|p| name.starts_with(p)))
 }
 
@@ -467,10 +519,44 @@ impl Shared {
     }
 }
 
-/// Reads a request from `conn`: its delivery, or why not. A sender's share
-/// is taken as soon as its head names it, before its route is read, so
-/// every request it sends counts.
-fn read_request(conn: &mut UnixStream, shared: &Shared) -> Result<Delivery, Refusal> {
+/// One request open of a sender's, let go as it ends.
+struct Open<'a> {
+    shared: &'a Shared,
+    key: IpAddr,
+}
+
+impl<'a> Open<'a> {
+    /// One more of `who`'s open, unless it has its most open already.
+    fn take(shared: &'a Shared, who: IpAddr) -> Result<Open<'a>, Refusal> {
+        let key = share_key(who);
+        let mut open = shared.open.lock().unwrap_or_else(PoisonError::into_inner);
+        let n = open.entry(key).or_insert(0);
+        if *n >= shared.limits.per_sender_open {
+            return Err(Refusal::OverShare);
+        }
+        *n += 1;
+        Ok(Open { shared, key })
+    }
+}
+
+impl Drop for Open<'_> {
+    fn drop(&mut self) {
+        let mut open = self.shared.open.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(n) = open.get_mut(&self.key) {
+            *n -= 1;
+            if *n == 0 {
+                open.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// Reads a request from `conn`: its delivery, held open as its sender's
+/// until the guard is dropped, or why not. A sender's share is taken as
+/// soon as its head names it, before its route is read, so every request
+/// it sends counts; its place among its open ones, before its body is
+/// read.
+fn read_request<'a>(conn: &mut UnixStream, shared: &'a Shared) -> Result<(Delivery, Open<'a>), Refusal> {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let deadline = Instant::now() + READ_WAIT;
@@ -498,6 +584,7 @@ fn read_request(conn: &mut UnixStream, shared: &Shared) -> Result<Delivery, Refu
     if head_len > HEAD_MAX {
         return Err(Refusal::HeadTooLarge);
     }
+    let open = Open::take(shared, delivery.sender)?;
     if expect_continue && buf.len() == head_len {
         let _ = conn.set_write_timeout(Some(WRITE_WAIT));
         conn.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").map_err(|_| Refusal::Malformed("closed before its body"))?;
@@ -516,7 +603,7 @@ fn read_request(conn: &mut UnixStream, shared: &Shared) -> Result<Delivery, Refu
         body.extend_from_slice(&chunk[..n]);
     }
     delivery.body = body;
-    Ok(delivery)
+    Ok((delivery, open))
 }
 
 /// What a request's head says: its delivery (no body yet), its body's
@@ -534,6 +621,9 @@ fn head(req: &httparse::Request<'_, '_>, shared: &Shared) -> Result<(Delivery, u
         return Err(Refusal::NoRoute("a method other than POST"));
     }
     let (fragment, token) = route(req.path.unwrap_or(""))?;
+    if token.is_some() && !named(TOKEN_HEADER).is_empty() {
+        return Err(Refusal::Malformed("the inbox token twice, in the query and its header"));
+    }
     if !named("transfer-encoding").is_empty() {
         return Err(Refusal::Malformed("a Transfer-Encoding: a body of Content-Length bytes alone"));
     }
@@ -580,11 +670,9 @@ fn read_some(conn: &mut UnixStream, buf: &mut [u8], deadline: Instant) -> Result
 /// Forwards `d` to the node's front door: its answer, as the public is
 /// told it (`answer`).
 fn forward(d: &Delivery, shared: &Shared) -> Result<Answer, String> {
-    let mut url = format!("{}/api/f/{}/inbox", shared.upstream, d.fragment);
-    if let Some(t) = &d.token {
-        url.push_str("?t=");
-        url.push_str(t);
-    }
+    // the token a query carried goes on in its header, so no URL past here
+    // (the node's front door logs its requests' targets) holds it
+    let url = format!("{}/api/f/{}/inbox", shared.upstream, d.fragment);
     let sender = d.sender.to_string();
     let mut req = shared
         .http
@@ -597,7 +685,10 @@ fn forward(d: &Delivery, shared: &Shared) -> Result<Answer, String> {
     for (name, value) in &d.headers {
         req = req.header(name.as_str(), value.as_slice());
     }
-    // its errors are said without their URL, whose query holds the token
+    if let Some(t) = &d.token {
+        req = req.header(TOKEN_HEADER, t.as_str());
+    }
+    // its errors are said without their URL, which names the app
     let resp = req.body(d.body.clone()).send().map_err(|e| format!("the platform did not answer: {}", e.without_url()))?;
     let status = resp.status().as_u16();
     let text = |h: &str| resp.headers().get(h).and_then(|v| v.to_str().ok()).map(str::to_string);
@@ -613,19 +704,21 @@ fn forward(d: &Delivery, shared: &Shared) -> Result<Answer, String> {
 
 fn serve(mut conn: UnixStream, shared: &Shared) {
     let t0 = Instant::now();
-    let answered = match read_request(&mut conn, shared) {
-        Ok(d) => {
+    // a sender's place is held until its answer is written, as long as
+    // the connection is
+    let (answered, _open) = match read_request(&mut conn, shared) {
+        Ok((d, open)) => {
             let a = forward(&d, shared).unwrap_or_else(|why| {
                 println!("public inbox: {}: {why}", d.fragment);
                 Answer::refused(502, "unavailable")
             });
             println!("public inbox: POST {} {} ({}ms) from {}", d.fragment, a.status, t0.elapsed().as_millis(), d.sender);
-            a
+            (a, Some(open))
         }
         Err(r) => {
             let a = r.answer();
             shared.refused_quietly(&format!("{} ({})", a.status, r.why()));
-            a
+            (a, None)
         }
     };
     let _ = respond(&conn, &answered);
@@ -784,16 +877,27 @@ mod tests {
         }
     }
 
-    /// Goal: the inbox token, as `?t=` carries it, goes on; any other
-    /// query is no route.
+    /// Goal: the inbox token, as `?t=` carries it, goes on in its header,
+    /// so no URL past the proxy holds it (the node's front door logs its
+    /// requests' targets); one in its header goes on as it came; both at
+    /// once is malformed; any other query is no route.
     #[test]
-    fn its_token_goes_on_in_the_query_alone() {
+    fn its_token_goes_on_in_its_header_alone() {
         let up = upstream("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\n\r\n{\"ok\":true}");
         let p = proxy(&up, Limits::BOX);
-        let (status, _, _) = send(&p, &delivery(&format!("/api/f/{NAME}/inbox?t=0123456789abcdef0123456789abcdef"), "", "{}"));
+        let token = "0123456789abcdef0123456789abcdef";
+        let (status, _, _) = send(&p, &delivery(&format!("/api/f/{NAME}/inbox?t={token}"), "", "{}"));
         assert_eq!(status, 200);
         let seen = String::from_utf8(up.seen.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
-        assert!(seen.starts_with(&format!("POST /api/f/{NAME}/inbox?t=0123456789abcdef0123456789abcdef HTTP/1.1")), "{seen}");
+        assert!(seen.starts_with(&format!("POST /api/f/{NAME}/inbox HTTP/1.1\r\n")), "{seen}");
+        assert!(seen.to_ascii_lowercase().contains(&format!("x-fragment-inbox-token: {token}\r\n")), "{seen}");
+        assert_eq!(seen.matches(token).count(), 1, "once, in its header: {seen}");
+        let (status, _, _) = send(&p, &delivery(&format!("/api/f/{NAME}/inbox"), &format!("x-fragment-inbox-token: {token}\r\n"), "{}"));
+        assert_eq!(status, 200);
+        let seen = String::from_utf8(up.seen.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
+        assert!(seen.starts_with(&format!("POST /api/f/{NAME}/inbox HTTP/1.1\r\n")) && seen.contains(token), "{seen}");
+        let (status, _, _) = send(&p, &delivery(&format!("/api/f/{NAME}/inbox?t={token}"), &format!("x-fragment-inbox-token: {token}\r\n"), "{}"));
+        assert_eq!(status, 400, "both at once");
         for q in ["t=a&x=1", "x=1", "t=", "t=a%2Fb", "t=../x"] {
             let (status, _, _) = send(&p, &delivery(&format!("/api/f/{NAME}/inbox?{q}"), "", "{}"));
             assert_eq!(status, 404, "{q}");
@@ -930,6 +1034,7 @@ mod tests {
             limits: Limits::BOX,
             senders: Mutex::new(Senders::default()),
             in_flight: AtomicUsize::new(0),
+            open: Mutex::new(HashMap::new()),
             quiet: Mutex::new(Quiet::default()),
         };
         let token = "0123456789abcdef0123456789abcdef";
@@ -945,7 +1050,7 @@ mod tests {
     /// remembered are bounded.
     #[test]
     fn each_sender_has_its_share() {
-        let limits = Limits { per_second: 1.0, burst: 3.0, in_flight: 32, senders: 2 };
+        let limits = Limits { per_second: 1.0, burst: 3.0, in_flight: 32, per_sender_open: 8, senders: 2 };
         let mut s = Senders::default();
         let t0 = Instant::now();
         let a: IpAddr = "203.0.113.7".parse().unwrap();
@@ -1000,6 +1105,37 @@ mod tests {
         assert_eq!(status, 200);
     }
 
+    /// Goal: no one sender holds more than its places: past its open
+    /// requests (bodies still coming), its next is 429 at once, and
+    /// another sender's delivery goes on; as one ends, its place comes back.
+    #[test]
+    fn one_sender_holds_no_more_than_its_places() {
+        let up = upstream("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
+        let p = proxy(&up, Limits { per_sender_open: 2, ..Limits::BOX });
+        let slow = || {
+            let mut c = UnixStream::connect(p.socket()).unwrap();
+            c.write_all(format!("POST /api/f/{NAME}/inbox HTTP/1.1\r\nx-forwarded-for: 203.0.113.7\r\ncontent-length: 10\r\n\r\n{{}}").as_bytes()).unwrap();
+            c
+        };
+        let held = vec![slow(), slow()];
+        std::thread::sleep(Duration::from_millis(300));
+        let (status, head, _) = send(&p, &delivery(&format!("/api/f/{NAME}/inbox"), "", "{}"));
+        assert_eq!(status, 429, "its third at once: {head}");
+        let other = format!("POST /api/f/{NAME}/inbox HTTP/1.1\r\nx-forwarded-for: 198.51.100.1\r\ncontent-length: 2\r\n\r\n{{}}");
+        assert_eq!(send(&p, other.as_bytes()).0, 200, "another sender's goes on");
+        drop(held);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // bounded: five seconds
+        let status = loop {
+            let (status, _, _) = send(&p, &delivery(&format!("/api/f/{NAME}/inbox"), "", "{}"));
+            if status == 200 || Instant::now() > deadline {
+                break status;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert_eq!(status, 200, "its places came back");
+    }
+
     /// Goal: a sender who waits for 100 Continue (Go's proxies may) is told
     /// to go on, and its delivery is forwarded whole.
     #[test]
@@ -1020,23 +1156,53 @@ mod tests {
     }
 
     /// Goal: a restart listens again where the last run's socket was left
-    /// (a crash leaves it), made 0600; a file there that is no socket is
-    /// refused, never removed; a stop removes its socket; a path too long
-    /// for a socket is refused before anything listens.
+    /// (a crash leaves it, answering no one), made 0600; a socket a live
+    /// run answers on is refused and left be, so a second run never takes
+    /// the inbox from the first; a stop is prompt, and removes its own
+    /// socket alone, never one put there since; a file there that is no
+    /// socket is refused, never removed; a path too long for a socket is
+    /// refused before anything listens.
     #[test]
     fn a_restart_listens_where_the_last_run_left_its_socket() {
         use std::os::unix::fs::PermissionsExt as _;
         let up = upstream("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n");
         let socket = scratch_socket();
         let opts = Options { socket: socket.clone(), upstream_port: up.port, platform_url: PLATFORM.into(), limits: Limits::BOX };
-        let first = PublicInbox::start(opts.clone()).unwrap();
-        // a crash: its socket stays
-        std::mem::forget(first);
+        // a crash: its socket stays, and no one answers on it
+        drop(UnixListener::bind(&socket).unwrap());
+        assert!(socket.exists());
         let second = PublicInbox::start(opts.clone()).unwrap();
+        // a second run while it serves: refused, and the first serves on
+        let e = PublicInbox::start(opts.clone()).err().unwrap();
+        assert!(e.to_string().contains("another fragment-box"), "{e}");
+        assert_eq!(send(&second, &delivery(&format!("/api/f/{NAME}/inbox"), "", "{}")).0, 200, "the first still serves");
         assert_eq!(std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(send(&second, &delivery(&format!("/api/f/{NAME}/inbox"), "", "{}")).0, 200);
+        let t0 = Instant::now();
         drop(second);
+        assert!(t0.elapsed() < Duration::from_secs(2), "a stop is prompt: {:?}", t0.elapsed());
         assert!(!socket.exists(), "a stop removes its socket");
+        // one put there since is another's: a stop leaves it, promptly
+        let third = PublicInbox::start(opts.clone()).unwrap();
+        std::fs::remove_file(&socket).unwrap();
+        let other = UnixListener::bind(&socket).unwrap();
+        let t0 = Instant::now();
+        drop(third);
+        assert!(t0.elapsed() < Duration::from_secs(2), "a stop needs no path to reach it: {:?}", t0.elapsed());
+        assert!(socket.exists(), "another's socket is left be");
+        drop(other);
+        std::fs::remove_file(&socket).unwrap();
+        // a run that stopped taking connections, its queue full (a backlog
+        // of none, filled): a start waits on it a second at most, and
+        // refuses, leaving it be
+        let stuck = full_listener(&socket);
+        let t0 = Instant::now();
+        let e = PublicInbox::start(opts.clone()).err().unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(3) && e.to_string().contains("another fragment-box"), "{e} after {:?}", t0.elapsed());
+        assert!(socket.exists());
+        // SAFETY: the listener's own fd, closed once; its waiting connects
+        // fail as it closes
+        unsafe { libc::close(stuck) };
+        std::fs::remove_file(&socket).unwrap();
         std::fs::write(&socket, "not a socket").unwrap();
         let e = PublicInbox::start(opts.clone()).err().unwrap();
         assert!(e.to_string().contains("no socket"), "{e}");
@@ -1058,6 +1224,35 @@ mod tests {
         }
         assert_eq!(q.refuse(t0 + REFUSALS_SAID_EVERY), Some(1001), "a minute on: those unsaid, and this one");
         assert_eq!(q.refuse(t0 + REFUSALS_SAID_EVERY + Duration::from_secs(1)), None);
+    }
+
+    /// A listener at `path` that takes no connection, its queue (a backlog
+    /// of none) full: the next connect to it waits. Its fd.
+    fn full_listener(path: &Path) -> i32 {
+        use std::os::unix::ffi::OsStrExt as _;
+        // SAFETY: a socket made, bound and listened on here alone, its
+        // address zeroed then filled within `sun_path`'s length
+        let fd = unsafe {
+            let fd = libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0);
+            assert!(fd >= 0);
+            let mut addr: libc::sockaddr_un = std::mem::zeroed();
+            addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+            let bytes = path.as_os_str().as_bytes();
+            assert!(bytes.len() < addr.sun_path.len());
+            for (i, b) in bytes.iter().enumerate() {
+                addr.sun_path[i] = *b as libc::c_char;
+            }
+            assert_eq!(libc::bind(fd, (&raw const addr).cast(), std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t), 0);
+            assert_eq!(libc::listen(fd, 0), 0);
+            fd
+        };
+        // fill its queue: the connects past it wait, in threads let go
+        for _ in 0..4 {
+            let p = path.to_path_buf();
+            std::thread::spawn(move || UnixStream::connect(&p));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        fd
     }
 
     /// Goal: the route is an app's inbox, named in full, and nothing else;
