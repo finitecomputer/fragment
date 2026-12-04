@@ -423,12 +423,15 @@ Rolling back).
   levers are off. It exits non-zero when its node stops unasked, so its
   unit restarts it. It ignores SIGINT from before anything starts, so a
   stop during the first start's pull stops it (celld's own handler) and
-  leaves nothing on the engine.
+  leaves nothing on the engine. It waits up to a minute for the
+  engine to answer its health (`ENGINE_WAIT`), as a fresh box's first
+  start, or one after a reboot, can come before the engine is ready.
 - **Its data** lives in the state directory, never in a release:
   `secrets/` (host secret, operator key, the door's secret and client
   secret, each made at the first start), `openbao/`, `node/` (the cell's
   project as celld runs it: its configs, a link `cell` to the release's
-  cell, celld's state in `.celld/dev`) and `logs/`. Only `logs/` can be
+  cell, celld's state in `.celld/dev`), `logs/`, and between a stop and
+  the next start `asleep-at-stop.json` (below). Only `logs/` can be
   lost.
 - **`activate` and `rollback`** switch `<prefix>/current` between
   releases, each verified file by file first; a rollback to a release of
@@ -445,8 +448,10 @@ Rolling back).
   engine (`trusted_images` in its engine.json; sandcastle's trust.rs)
   builds that image's root disk on its host rather than in a build VM,
   which is nested on a Mac's box: about 29 minutes for Hermes.
-  `fragment-box check` warns when the engine isn't pointed at the list or
-  the list doesn't name the release's image.
+  `fragment-box check` refuses an engine.json that names no list or no
+  `front_door` (an engine upgrade done by sandcastle's own guide writes
+  one), and warns when the list is one the engine won't read or doesn't
+  name the release's image.
 - **Egress:** apps' jobs reach public addresses only, twice over. The
   cell refuses private and loopback literals and `.internal` and
   single-label names; and celld runs public-only egress
@@ -467,6 +472,27 @@ Rolling back).
   Cloudflare's 15 minutes), and a minute. celld's queue leases grow with
   it, and end only when they expire: a message in flight as celld stops
   comes back up to 91 minutes later.
+- **A stop saves first.** The unit's `ExecStop`, `fragment-box stop`,
+  runs before its SIGINT reaches celld, by the running release's own
+  binary (`/proc/$MAINPID/exe`: after `activate` or `rollback`, `current`
+  names another release, which may have no `stop`, or a cell without the
+  route). It asks the cell, signed with
+  the box's operator key, to put every running computer to sleep as its
+  owner would (`POST /api/admin/computers/sleep-running`,
+  cell/src/admin/running.rs), so what each did since its last save is
+  saved, and logs what became of each. It keeps whose computers it put
+  to sleep in `asleep-at-stop.json`, and the next `run`, once ready,
+  wakes them (`POST /api/admin/computers/wake`). Hosted Cloudflare needs
+  none of it: a deploy doesn't stop containers. A sleep, not a restart:
+  a restart owes its start at once, which began on the node being
+  stopped and was cut short with it. One that starts again anyway
+  (always on, or opened by its owner) while the others sleep is put to
+  sleep again once they have, so what a stop can still cut short is the
+  moment's work before celld stops; the next start goes back to its
+  save. The unit gives a stop 15 minutes
+  (`TimeoutStopSec`), and the sleeps 14 at most, one sleep's steps; a
+  computer past that is said to have timed out, and stops with the
+  rest.
 
 ## Running it
 
@@ -813,8 +839,8 @@ app's own trust and tailnet).
 
 | Feature | Inbound need | Alternative |
 |---|---|---|
-| A fragment's inbox (apps' webhooks, the `inbox` template) | `POST /api/f/<name>/inbox` | poll from a cron trigger, or expose that path alone through a tunnel (not checked) |
-| Slack connector | its events into the chat's inbox | **off on self-host**, as Telegram's is (below) |
+| A fragment's inbox (apps' webhooks, the `inbox` template) | `POST /api/f/<name>/inbox` | **the public inbox, opt in** (FIN-1068): the box's config names `public_inbox`, and `fragment-box` listens on `<state_dir>/public-inbox.sock` for Tailscale Funnel on a tailnet node of the box's own. Its proxy (crates/devstack/src/public_inbox.rs) forwards that route alone, every other path refused before the platform sees it; the `public-inbox` e2e section proves it on both runtimes |
+| Slack connector | its events into the chat's inbox | **with the public inbox alone** (FIN-1068): a box whose config names `public_inbox` keeps Slack in its connectors (`celld::connectors(true)`) and tells its cell the inbox's origin (`FRAGMENT_INBOX_URL`), which the live hello (`inbox`) gives the connector's page for the app's Request URL; without one, off, as Telegram's is (below) |
 | Telegram connector | its webhook into the chat's inbox | **off on self-host:** a self-hosted stack's connectors are SimpleX alone (`FRAGMENT_CONNECTORS`; devstack's `celld::connectors`), and its door is refused. `getUpdates` long-polling from the computer is not built. The shell offers Telegram by an agent's runtime, not by the deployment's policy: with computers on celld (seam 2) Settings still shows the row, and hiding it is a wire change, not made |
 | Public and "anyone with the link" sharing | visitors outside the tailnet | "public" means the tailnet |
 | Stripe | `/api/stripe/webhook` | left out |

@@ -208,3 +208,155 @@ test("a binding's read that fails is passed over for the next; with none found, 
   await settle();
   assert.deepEqual([v.homes.homeMark(door).length, v.doorReads.length], [1, 2], "a while after, as the list draws again");
 });
+
+// FIN-702: the chats a move's import runs in. Maple's own chat, its
+// home's SimpleX door, each read as the page asks: its agent.json, then the
+// door's binding, each answered when the test says, `/move` drawn again at
+// each answer (`onHomeChange`).
+function moveWorld(chats) {
+  let changes = 0;
+  let resolveDoor;
+  const doorPromise = new Promise((r) => { resolveDoor = r; });
+  const reads = [];
+  globalThis.document = { querySelectorAll: () => [] };
+  const homes = createAgentHomes({
+    el: (tag, cls, text) => new Node(tag, cls, text),
+    icon: () => new Node("svg"),
+    named: (n) => n,
+    actionLine: () => new Node("div"),
+    settingLabel: () => new Node("label"),
+    modelOption: (value, text) => Object.assign(new Node("option", null, text), { value }),
+    savePick: async () => {},
+    agents: () => new Map([[AGENT.identity, AGENT]]),
+    chats: () => chats,
+    own: () => true,
+    labelOf: (name) => name.split("--")[0],
+    byName: () => ({}),
+    titleOf: () => "Maple",
+    agentsOwnChat: () => chats.find((f) => f.name.startsWith("maple-chat--")) ?? null,
+    agentJson: () => new Promise((done) => { reads.push((j) => done(j)); }),
+    writeAgentJson: async () => {},
+    renderChats: () => {},
+    readDoor: () => doorPromise,
+    onHomeChange: () => { changes += 1; },
+  });
+  return { homes, reads, changes: () => changes, door: (b) => resolveDoor(b) };
+}
+
+test("a move's chat needs the agent in it: a same-label chat an earlier agent left is none, and its SimpleX door is found once its home and door read", async () => {
+  const staleOwn = { name: "maple-chat--old1", kind: "chat", agents: ["npub1earlier"] };
+  const door = chat("maple-simplex-2--d1d2");
+  const w = moveWorld([staleOwn, door]);
+  assert.equal(w.homes.moveChatOf(AGENT.fragment), null, "a same-label chat without the agent is ignored");
+  assert.equal(w.reads.length, 1, "its home read from its agent.json");
+  w.reads[0]({ home: "simplex" });
+  await settle();
+  assert.equal(w.changes(), 1, "drawn again once its home is known");
+  assert.equal(w.homes.moveChatOf(AGENT.fragment), null, "still none while its door is looked for");
+  w.door(ITS);
+  await settle();
+  assert.equal(w.changes(), 2, "drawn again once its door is found");
+  assert.equal(w.homes.moveChatOf(AGENT.fragment)?.name, door.name);
+});
+
+// Alex's review of #1637: an agent with its own chat whose home is its
+// SimpleX door. A Yes into it names its own chat; a move whose Yes named
+// none ran where its routines run, the door, never its own chat by guess.
+test("its own chat is what a Yes names; where a routine naming no chat runs is its home, its SimpleX door, known only once read", async () => {
+  const ownChat = chat("maple-chat--g7h8");
+  const door = chat("maple-simplex-2--d1d2");
+  const w = moveWorld([ownChat, door]);
+  assert.equal(w.homes.moveChatOf(AGENT.fragment)?.name, ownChat.name, "a Yes names its own chat");
+  assert.equal(w.homes.routineChatOf(AGENT.fragment), null, "its home unknown: no chat, never its own chat by guess");
+  assert.equal(w.reads.length, 1, "its home read from its agent.json");
+  w.reads[0]({ home: "simplex" });
+  await settle();
+  assert.equal(w.homes.routineChatOf(AGENT.fragment), null, "its door looked for: still none");
+  w.door(ITS);
+  await settle();
+  assert.equal(w.homes.routineChatOf(AGENT.fragment)?.name, door.name, "its SimpleX door, where its routines ran");
+  assert.equal(w.homes.moveChatOf(AGENT.fragment)?.name, ownChat.name);
+});
+
+test("an agent whose home is its own chat: its routines run there", async () => {
+  const ownChat = chat("maple-chat--g7h8");
+  const w = moveWorld([ownChat]);
+  assert.equal(w.homes.routineChatOf(AGENT.fragment), null);
+  w.reads[0]({});
+  await settle();
+  assert.equal(w.homes.routineChatOf(AGENT.fragment)?.name, ownChat.name);
+});
+
+// Alex's review of #1637: when an earlier agent left a same-label chat listed
+// first, `routineChatOf` filters by membership before selecting — for both an
+// ordinary home and the own-chat fallback after a SimpleX door lookup confirms
+// there is no door.
+test("routineChatOf skips a same-label chat without the agent for both ordinary home and SimpleX no-door fallback", async () => {
+  const staleOwn = { name: "maple-chat--old1", kind: "chat", agents: ["npub1earlier"] };
+  const ownChat = chat("maple-chat--g7h8");
+
+  // Ordinary home: stale match first, valid match second.
+  const ordinary = moveWorld([staleOwn, ownChat]);
+  assert.equal(ordinary.homes.routineChatOf(AGENT.fragment), null, "its home unknown: no chat");
+  ordinary.reads[0]({});
+  await settle();
+  assert.equal(ordinary.homes.routineChatOf(AGENT.fragment)?.name, ownChat.name, "ordinary home finds the agent's own chat past a stale same-label match");
+  assert.equal(ordinary.homes.moveChatOf(AGENT.fragment)?.name, ownChat.name);
+
+  // SimpleX home with no bound door: stays null while door lookup is out, then
+  // falls back to the agent's own chat past the stale same-label match.
+  const unboundCandidate = chat("maple-simplex-2--d1d2");
+  const fallback = moveWorld([staleOwn, ownChat, unboundCandidate]);
+  assert.equal(fallback.homes.routineChatOf(AGENT.fragment), null, "its home unknown: no chat");
+  fallback.reads[0]({ home: "simplex" });
+  await settle();
+  assert.equal(fallback.homes.routineChatOf(AGENT.fragment), null, "still none while its door is looked for");
+  fallback.door(null);
+  await settle();
+  assert.equal(fallback.homes.routineChatOf(AGENT.fragment)?.name, ownChat.name, "SimpleX fallback finds the agent's own chat past a stale same-label match");
+});
+
+// Codex's review of #1637: a door look that failed says nothing of where
+// a routine ran, nor does one asked again until it answers: no chat then.
+test("a SimpleX home whose door look failed, or is asked again, names no chat until a look answers", async () => {
+  const ownChat = chat("maple-chat--g7h8");
+  const door = chat("maple-simplex-2--d1d2");
+  const clock = { t: 1_000_000 };
+  const answers = [];
+  globalThis.document = { querySelectorAll: () => [] };
+  const reads = [];
+  const homes = createAgentHomes({
+    el: (tag, cls, text) => new Node(tag, cls, text),
+    icon: () => new Node("svg"),
+    named: (n) => n,
+    actionLine: () => new Node("div"),
+    settingLabel: () => new Node("label"),
+    modelOption: (value, text) => Object.assign(new Node("option", null, text), { value }),
+    savePick: async () => {},
+    agents: () => new Map([[AGENT.identity, AGENT]]),
+    chats: () => [ownChat, door],
+    own: () => true,
+    labelOf: (name) => name.split("--")[0],
+    byName: () => ({}),
+    titleOf: () => "Maple",
+    agentsOwnChat: () => ownChat,
+    agentJson: () => new Promise((done) => { reads.push((j) => done(j)); }),
+    writeAgentJson: async () => {},
+    renderChats: () => {},
+    readDoor: () => new Promise((ok, fail) => answers.push({ ok, fail })),
+    now: () => clock.t,
+  });
+  assert.equal(homes.routineChatOf(AGENT.fragment), null);
+  reads[0]({ home: "simplex" });
+  await settle();
+  assert.equal(homes.routineChatOf(AGENT.fragment), null, "its door looked for");
+  answers[0].fail(Object.assign(new Error("refused"), { status: 503 }));
+  await settle();
+  assert.equal(homes.routineChatOf(AGENT.fragment), null, "its look failed: no chat, not its own chat");
+  clock.t += 30_000;
+  assert.equal(homes.routineChatOf(AGENT.fragment), null, "asked again: no chat while it is out");
+  assert.equal(answers.length, 2, "asked again");
+  answers[1].ok(ITS);
+  await settle();
+  assert.equal(homes.routineChatOf(AGENT.fragment)?.name, door.name, "found: its SimpleX door");
+});

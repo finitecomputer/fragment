@@ -49,8 +49,12 @@ sudo systemctl restart fragment-box    # restart it
 journalctl -u fragment-box -n 100      # its recent log
 ```
 
-Stopping Fragment stops every awake agent's computer. Each starts again
-from its last save the next time it's used.
+Stopping Fragment first saves every running agent's computer and puts
+it to sleep, a few seconds each. Its log says what became of each
+(`fragment-box stop: … saved (save N)`). When Fragment starts again, it
+wakes those computers from those saves (`fragment-box: woke … awake`).
+A stop waits 14 minutes at most for the saves. A computer that wasn't
+saved still stops, and starts again from its last save.
 
 macrofiche, which keeps every app's source, is a service of its own:
 restarting Fragment leaves it running. Stop it only with Fragment
@@ -94,7 +98,7 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-box-
 | The VM | Yes, at boot. With FileVault on, once the disk is unlocked: by `sudo fdesetup authrestart` for a planned reboot, otherwise over SSH from your office network on macOS 26 and later ([troubleshoot.md](troubleshoot.md#after-a-reboot-the-site-never-comes-back)), or by a person at the Mac. Nobody needs to log in |
 | The engine, nginx, tsidp and Fragment | Yes, once the VM is up |
 | The certificate's daily check | Yes. One missed while the box was off runs soon after it starts |
-| Agents' computers | Each starts again from its last save when it's next used |
+| Agents' computers | Those running when Fragment stopped start again by themselves, the rest when next used, each from its last save |
 
 The first agent turn after a restart takes about 2 minutes, while
 caches warm up. Later turns take a few seconds.
@@ -108,8 +112,8 @@ So stop Fragment and the VM first. Take a backup
 sudo systemctl stop fragment-box
 ```
 
-That stops Fragment and every agent's computer. Wait for it to return,
-then, on the Mac:
+That saves and stops every running agent's computer, then Fragment.
+Wait for it to return, then, on the Mac:
 
 ```sh
 sudo launchctl bootout system/chat.finite.fragment-box-vm && sudo fdesetup authrestart
@@ -367,9 +371,11 @@ again. Step 3 below shows the release and commit the backup names.
    Files it doesn't hold, such as the releases in `/opt/fragment-box/`,
    stay as they are. If the `fragment` user's id differs on this box (`id -u
    fragment`), set `client_uid` and `client_gid` in
-   `/etc/sandcastle/engine.json` again
-   ([Step 4](install.md#step-4-the-sandcastle-engine)) and restart the
-   engine.
+   `/etc/sandcastle/engine.json` again. If the restored `engine.json`
+   names `page_reporting` (`sudo grep -c page_reporting
+   /etc/sandcastle/engine.json` prints more than `0`), remove it. Either
+   way, restart the engine after
+   ([Step 4](install.md#step-4-the-sandcastle-engine)).
 6. **On a new Mac,** put back the Mac's own files from your copy. If the
    Mac's tailnet address differs from the backup's, put the new one in
    the pf rules. Load the pf LaunchDaemon and the VM's
@@ -507,14 +513,18 @@ run the service now.
 
 ## Upgrades
 
-Finite gives you each new release as a file and its checksum
-([install.md Step 6](install.md#step-6-fragment)), and says whether the
-engine or macrofiche changed with it. `activate` and `rollback` also
+Each new release is on
+[github.com/finitecomputer/fragment/releases](https://github.com/finitecomputer/fragment/releases),
+named `box-` and its date: its file and its checksum
+([install.md Step 6](install.md#step-6-fragment)). Its notes say whether
+the engine or macrofiche changed with it, and name the commits to build.
+To be emailed each new release, choose **Watch → Custom → Releases** on
+github.com/finitecomputer/fragment. `activate` and `rollback` also
 write the release's agents' system image to
 `/etc/sandcastle/release-images.json`, for the engine (install.md Step 4).
 
 1. Take a backup.
-2. In the box, copy both files into `~/fragment-box/`, then check, unpack
+2. In the box, put both files in `~/fragment-box/`, then check, unpack
    and make the release current:
 
    ```sh
@@ -531,7 +541,7 @@ write the release's agents' system image to
    first (`sudo systemctl stop fragment-box-backup.timer fragment-box
    macrofiche`): building it replaces the git it runs, and a backup would
    start macrofiche again. In `~/src/macrofiche`, `git fetch && git
-   checkout <its new commit>`, then run
+   checkout <the macrofiche commit its notes name>`, then run
    [Step 6](install.md#step-6-fragment)'s `cargo xtask engine`, `cargo
    build`, `install` and `ln` lines. Keep the old binary: the `macrofiche`
    link names the one in use. Then `sudo systemctl start macrofiche
@@ -541,9 +551,35 @@ write the release's agents' system image to
    a new agents' system image (`fragment-box version` before and after),
    the start downloads and prepares it first, as at install: a few
    minutes.
-5. If the engine changed: stop Fragment (`sudo systemctl stop
-   fragment-box`), which stops every computer; upgrade the engine as
-   sandcastle's `docs/mac.md` says; then start Fragment again.
+5. If the engine changed, replace its programs and keep its settings.
+   Stop Fragment (`sudo systemctl stop fragment-box`), which stops every
+   computer. From sandcastle's `docs/mac.md`, run step 5 only: in
+   `~/src/sandcastle`, `git fetch && git checkout <its new commit>`, then
+   its two `cargo build` lines; rebuild libkrun or libkrunfw only if
+   Finite says their versions changed; then its `sudo install` lines.
+   Don't run its step 6: it writes a new `/etc/sandcastle/engine.json`
+   without your box's own settings
+   ([install.md Step 4](install.md#step-4-the-sandcastle-engine)), and
+   agents would lose their way to your platform and apps. Then start the
+   engine on its new programs, and Fragment after it:
+
+   ```sh
+   sudo systemctl restart sandcastle-engine
+   sudo journalctl -u sandcastle-engine _SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value sandcastle-engine) | grep -E 'serving on|front door'
+   ```
+
+   The journal shows `serving on`, then `front door:` with your names.
+   If it shows nothing yet, run that line again a few seconds later. Then
+   check, and start Fragment only if the check passes:
+
+   ```sh
+   /opt/fragment-box/current/bin/fragment-box check --config /etc/fragment-box/box.jsonc \
+     && sudo systemctl start fragment-box
+   ```
+
+   `check` ends with `ok` and no warning. It stops with an error if
+   `engine.json` lost its `front_door` or `trusted_images`: put them back
+   as Step 4 says, restart the engine, and run it again.
 
 An upgrade changes `/opt/fragment-box` alone: your data in
 `/var/lib/fragment-box` and your settings stay as they are. Keep the last
@@ -621,7 +657,8 @@ Fragment and macrofiche are stopped.
   holds all of Fragment's data, and its `secrets/host-secret` seals every
   person's Vault: lose it and their secrets are lost.
 - Never run a second `fragment-box run` beside the service: two would
-  share one set of data. Use `systemctl` to stop, start and restart.
+  share one set of data, so the second is refused. Use `systemctl` to
+  stop, start and restart.
 - Never change files under `/opt/fragment-box/releases/`. A release is
   checked when it's made current, and replaced whole.
 
