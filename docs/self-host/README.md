@@ -20,6 +20,8 @@ Read the guides in this order:
    operator tasks.
 4. [troubleshoot.md](troubleshoot.md): what you see when something is
    wrong, why, and what to do.
+5. [webhooks.md](webhooks.md), if you want it: the public inbox, which
+   lets outside services such as Slack deliver events to your apps.
 
 ## What you get
 
@@ -27,7 +29,9 @@ Read the guides in this order:
   and secrets are stored on your Mac, not in anyone's cloud.
 - **Reached only over your tailnet.** People open
   `https://chat.<your domain>` from any device signed in to your tailnet.
-  Nothing is reachable from the internet.
+  Nothing is reachable from the internet, unless you turn on the public
+  inbox ([webhooks.md](webhooks.md)), which takes deliveries to apps'
+  inboxes and nothing else.
 - **Sign-in with your tailnet identity.** People sign in as the person
   their device is signed in to Tailscale as. There are no separate
   passwords.
@@ -51,9 +55,13 @@ Tell your people before they start. On a box of your own:
   Google or Linear. A person can still add their own OpenRouter key.
 - **No email.** Fragment sends no mail, so an invite by email to someone
   new is refused. People join by signing in over the tailnet.
-- **No Telegram or Slack.**
-- **No inbound webhooks and no payments.** Apps can't receive calls from
-  outside services, and nothing is bought inside Fragment.
+- **No Telegram.** Slack works only with the public inbox on
+  ([webhooks.md](webhooks.md)).
+- **No webhooks unless you turn them on.** Apps receive calls from
+  outside services only through the public inbox, and only deliveries to
+  their inboxes that carry the app's token or the sender's signature
+  ([webhooks.md](webhooks.md)).
+- **No payments.** Nothing is bought inside Fragment.
 - **No AI images or video, no drawn app icons, and no link preview
   cards.**
 - **Voice memos** transcribe only if you name a transcription model
@@ -74,7 +82,8 @@ macOS                                        macOS
    │  └─ OpenBao (secrets)            :8802, VM only
    ├─ macrofiche: every app's source, :8792, VM only
    ├─ the sandcastle engine: one microVM per agent's computer
-   └─ tsidp: sign-in, as its own tailnet device "idp"
+   ├─ tsidp: sign-in, as its own tailnet device "idp"
+   └─ if you turn it on, the public inbox's Tailscale, device "inbox"
 ```
 
 Words these guides use:

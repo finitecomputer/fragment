@@ -431,6 +431,52 @@ refusal means a text slot is private and the transcription slot isn't.
 its model must be private too (your own server, or Tinfoil's): mark it
 `"private": true` only if it is.
 
+## Webhooks and Slack
+
+These apply only with the public inbox on ([webhooks.md](webhooks.md)).
+
+### `tailscale up` refuses the `inbox` node's tag
+
+The tailnet policy has no owner for `tag:fragment-inbox`. Add the
+`tagOwners` entry from [webhooks.md](webhooks.md#1-the-tailnet-policy),
+then run `tailscale up` again.
+
+### `tailscale funnel` says Funnel isn't enabled
+
+The policy's `nodeAttrs` don't give `tag:fragment-inbox` the `funnel`
+attribute, or HTTPS certificates are off (admin console, DNS). Fix
+either, then run the `tailscale funnel` command again.
+
+### Slack says the Request URL didn't respond
+
+Slack checks the app's Request URL when the app is made, before its
+signing secret is in Fragment, so the first check fails. Paste the
+signing secret on the setup page, then press **Retry** by the Request URL
+in the app's Event Subscriptions in Slack.
+
+If it still fails, from a device off your tailnet,
+`https://inbox.<tailnet>.ts.net/` should answer `{"error":"not_found"}`.
+If it doesn't:
+
+- in the box, `tailscale funnel status` shows the socket. If not, turn
+  Funnel on again ([webhooks.md](webhooks.md#3-the-inbox-node));
+- `journalctl -u fragment-box | grep 'inbox:' | tail -1` says
+  `public at`. If it says `tailnet only`, `box.jsonc` has no
+  `public_inbox`: add it and restart Fragment.
+
+### Deliveries are refused with `403`
+
+The sender doesn't carry the app's inbox token, or signs with another
+secret than the one set in the app. The public inbox gives every refusal
+the same answer, so it can't say which. The app's page or `fragment open
+<app>` shows its webhook URL with its token. For Slack, paste the signing
+secret again on the setup page.
+
+### Senders get `502`
+
+Fragment is starting, or stopped. Deliveries are refused until it answers,
+and senders like Slack send them again later.
+
 ## Memory and disk
 
 ### macOS slows down, and computers time out while starting
