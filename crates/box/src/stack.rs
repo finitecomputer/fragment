@@ -1181,7 +1181,7 @@ mod tests {
                 let out = ask(inbox.socket());
                 assert!(out.starts_with("HTTP/1.1 200 OK") && out.ends_with("{\"ok\":true}"), "{out}");
                 let req = seen.recv_timeout(Duration::from_secs(5)).unwrap();
-                assert!(req.starts_with("POST /api/f/hooks--k3x9/inbox?t=ab12 HTTP/1.1"), "{req}");
+                assert!(req.starts_with("POST /api/f/hooks--k3x9/inbox HTTP/1.1") && req.contains("x-fragment-inbox-token: ab12\r\n"), "the token in its header alone: {req}");
                 assert!(req.contains("host: chat.example.net\r\n") && req.contains("cf-connecting-ip: 203.0.113.7\r\n"), "{req}");
                 // a second start while it serves is refused, and leaves it be
                 assert!(public_inbox(&on, &state).is_err());
