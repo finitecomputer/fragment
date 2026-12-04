@@ -51,9 +51,9 @@ pub fn words(e: &(dyn std::error::Error + 'static)) -> String {
 /// A call to the platform that got no answer, `why`.
 pub fn failed(why: &str) {
     let add = |n: u32| Some(n.saturating_add(1));
-    let _ = FAILED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, add);
+    let _ = FAILED.try_update(Ordering::Relaxed, Ordering::Relaxed, add);
     if lookup(why) {
-        let _ = LOOKUPS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, add);
+        let _ = LOOKUPS.try_update(Ordering::Relaxed, Ordering::Relaxed, add);
     }
 }
 
@@ -97,8 +97,8 @@ pub fn query() -> (String, Told) {
 pub fn said(t: Told) {
     *SAID.lock().unwrap_or_else(|p| p.into_inner()) = t.state;
     let less = |by: u32| move |n: u32| Some(n.saturating_sub(by));
-    let _ = FAILED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, less(t.failed));
-    let _ = LOOKUPS.fetch_update(Ordering::Relaxed, Ordering::Relaxed, less(t.lookups));
+    let _ = FAILED.try_update(Ordering::Relaxed, Ordering::Relaxed, less(t.failed));
+    let _ = LOOKUPS.try_update(Ordering::Relaxed, Ordering::Relaxed, less(t.lookups));
 }
 
 #[cfg(test)]
