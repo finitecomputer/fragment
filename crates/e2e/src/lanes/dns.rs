@@ -28,10 +28,11 @@ pub const SECTION: &str = "computer-dns";
 /// A wake, or a turn: a failed lookup takes musl 5 s a try.
 const WAKE: Duration = Duration::from_secs(120);
 
-const CHECKS: [&str; 3] = [
+const CHECKS: [&str; 4] = [
     "with public DNS answering, its agent writes a file, its model call is answered, and its sleep saves",
     "a fresh start with public DNS dropped from its first moments (FIN-1065's 16:02 wake): it restores its save, its first model call is answered and its sleep saves, the platform's names pinned at its start",
     "public DNS dropped while it is awake (FIN-1065's 03:00): its model call is answered and its sleep saves",
+    "its guest tells the platform its names are pinned and what its DNS check found, in a line naming the computer",
 ];
 
 /// The agent's chat, as its owner posts to it.
@@ -133,6 +134,18 @@ pub fn dns(s: &mut Suite, api: &Api) -> Result<()> {
     let (saved, slept) = slept_saved(s, api, &owner, &id, &before);
     let asked = s.public_dns_asked(&dropping).unwrap_or(0);
     s.ok(CHECKS[2], up && !dropping.is_empty() && thought(&think) && saved, json!({ "think": think, "slept": slept, "sidecars": dropping, "asked": asked }));
+    // what its guest said of reaching the platform, as the platform logged it
+    let told: Vec<Value> = super::vault::logs(s)
+        .lines()
+        .filter_map(|l| l.find('{').map(|at| &l[at..]))
+        .filter_map(|l| serde_json::Deserializer::from_str(l).into_iter::<Value>().next().and_then(Result::ok))
+        .filter(|v| v["guest"] == "reach" && v["computer"] == id.as_str())
+        .collect();
+    s.ok(
+        CHECKS[3],
+        told.iter().any(|v| v["pin"] == "pinned") && told.iter().any(|v| ["ok", "failing", "down"].iter().any(|d| v["dns"] == *d)),
+        json!(told),
+    );
     // whatever failed above, it sleeps at the end
     let _ = api.signed(&owner, "POST", &format!("/api/computers/{id}/sleep"), Some(&json!({})));
     Ok(())
