@@ -2,9 +2,11 @@
 triples on stdout: its detector, the sha256 of the value it matched, and
 its file, folded so one entry holds for both architectures (their names,
 and uv's random cache directories). The value is hashed here, in the pipe
-out of the scanner, and never printed or kept (scan.sh).
+out of the scanner, and never printed or kept (scan.sh). A match
+trufflehog verified (its vendor said the credential is live) is written,
+as its triple, to the second file too.
 
-    hash.py [<a regular expression of a leading part of the file to make "/">]
+    hash.py <a regular expression of a leading part of the file to make "/", or ""> <the verified matches' file>
 """
 
 import hashlib
@@ -12,7 +14,8 @@ import json
 import re
 import sys
 
-STRIP = re.compile(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1] else None
+STRIP = re.compile(sys.argv[1]) if sys.argv[1] else None
+VERIFIED = open(sys.argv[2], "w")
 FOLDS = [
     (re.compile(pattern), to)
     for pattern, to in (
@@ -29,6 +32,7 @@ for n, line in enumerate(sys.stdin, 1):
         value = match.get("RawV2") or match.get("Raw") or ""
         path = str(next(iter(match["SourceMetadata"]["Data"].values())).get("file") or "?")
         detector = match["DetectorName"]
+        verified = match.get("Verified") is True
     except Exception:
         # never the line itself: it holds the value
         sys.exit(f"match {n}: not trufflehog's JSON")
@@ -37,4 +41,7 @@ for n, line in enumerate(sys.stdin, 1):
     for fold, to in FOLDS:
         path = fold.sub(to, path)
     path = path.replace("\t", " ").replace("\n", " ")
-    print(detector, hashlib.sha256(value.encode()).hexdigest(), path, sep="\t")
+    triple = (detector, hashlib.sha256(value.encode()).hexdigest(), path)
+    print(*triple, sep="\t")
+    if verified:
+        print(*triple, sep="\t", file=VERIFIED, flush=True)
