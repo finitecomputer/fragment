@@ -1898,8 +1898,13 @@ meter row under its own `aig:<hex>` reference, a streamed call at its
 `[DONE]` (docs/ledger.md). A call the model refuses, or never reached, is
 charged nothing and passed through; one whose usage never came is charged
 nothing, said aloud (`ledger.unknown-usage`). Nothing of a request or its
-answer is kept. Each charge logs `{"event": "model.settled", ref, logId,
-tier, model, usage, first_ms, ms, calls}`.
+answer is kept. Each charge logs `{"event": "model.settled", ref, agent,
+logId, tier, model, usage, first_ms, ms, calls}`; a computer's call through
+its model intercept logs `{"egress": "model", computer, agent, path,
+status, ms}` too (its agent fragment's name), once its answer begins
+(docs/computers.md, Models): a call is told to its computer by its agent
+(the charge names its identity, which the computer's agents list beside
+their fragments) and its time.
 
 **Embeddings** (`fragment_core::embed`) run on the deployment's
 `models.embeddings` slot, no chat slot (no route names it, nothing falls

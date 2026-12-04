@@ -136,7 +136,8 @@ impl ComputerEgress {
         if let Err(e) = &answered {
             console_log!("{}", json!({ "egress": route, "computer": computer, "method": method, "path": path, "error": e.code, "message": e.message }));
         } else if let Ok(r) = &answered {
-            if r.status_code() >= 400 {
+            // a model call's answer is its own line's (`egress_model`)
+            if r.status_code() >= 400 && route != "model" {
                 console_log!("{}", json!({ "egress": route, "computer": computer, "method": method, "path": path, "status": r.status_code() }));
             }
         }
@@ -409,7 +410,11 @@ async fn egress_codestorage(mut req: Request, env: &Env) -> CellResult<Response>
 /// content type and `accept` are sent on. `GET /v1/models` is answered
 /// here, naming no agent (Hermes' `/model` asks it with no key and no
 /// header of ours): the ids every agent here may name
-/// (`Models::listed`), unmetered. Any other path is 404, unmetered.
+/// (`Models::listed`), unmetered. Any other path is 404, unmetered. Each
+/// call answered says so in a line naming its computer and agent, its
+/// status and its time to the answer's start (FIN-1065: a model call's
+/// computer was otherwise known nowhere in the logs); a refusal of its own
+/// is `handle`'s line.
 async fn egress_model(mut req: Request, env: &Env, ctx: &Context, computer: &str) -> CellResult<Response> {
     let (route, max) = match (req.method(), req.path().as_str()) {
         (Method::Post, "/v1/chat/completions") => ("/api/models/v1/chat/completions", crate::models::MODEL_BODY_MAX_BYTES),
@@ -432,7 +437,10 @@ async fn egress_model(mut req: Request, env: &Env, ctx: &Context, computer: &str
     let mut init = RequestInit::new();
     init.with_method(Method::Post).with_headers(headers).with_body(Some(js_sys::Uint8Array::from(body.as_slice()).into()));
     let api = Request::new_with_init(&format!("http://api.fragment.internal{route}"), &init)?;
-    egress_api(api, env, ctx, computer, None, true).await
+    let t0 = js::now_ms();
+    let answered = egress_api(api, env, ctx, computer, None, true).await?;
+    console_log!("{}", json!({ "egress": "model", "computer": computer, "agent": agent, "path": route, "status": answered.status_code(), "ms": js::now_ms() - t0 }));
+    Ok(answered)
 }
 
 /// Whether `p` is its agent's person's Vault's: a key's placeholder whose

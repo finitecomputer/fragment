@@ -191,7 +191,7 @@ impl Charge {
         // one line per event: `wrangler tail` drops lines (lesson 14)
         console_log!(
             "{}",
-            json!({ "event": "model.settled", "ref": self.bill.reference, "logId": log_id, "tier": self.name, "model": self.model, "usage": usage, "first_ms": self.first_ms, "ms": ms, "calls": self.calls })
+            json!({ "event": "model.settled", "ref": self.bill.reference, "agent": self.bill.agent, "logId": log_id, "tier": self.name, "model": self.model, "usage": usage, "first_ms": self.first_ms, "ms": ms, "calls": self.calls })
         );
         crate::pipe::settle(&self.env, vec![(self.bill, usage)]).await;
     }
