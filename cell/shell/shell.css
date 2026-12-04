@@ -1280,7 +1280,7 @@ label.settings-line { cursor: pointer; }
 .schedules-list { display: flex; flex-direction: column; }
 /* its Calendar tab: the person's calendar app as wide and tall as the page */
 .schedules-layout.on-calendar { max-width: none; height: 100%; padding-bottom: 20px; box-sizing: border-box; }
-.schedules-layout.on-calendar .schedules-intro { width: 100%; max-width: 1200px; margin: 0 auto; }
+.schedules-layout.on-calendar .schedules-intro { width: 100%; max-width: 1200px; margin: 0 auto 18px; }
 .schedules-calendar { display: flex; flex: 1; flex-direction: column; min-height: 0; width: 100%; max-width: 1200px; margin: 0 auto; }
 .schedules-calendar > iframe { flex: 1; width: 100%; min-height: 520px; border: 1px solid var(--border); border-radius: 18px; background: var(--bg-window); }
 .schedules-setup { max-width: 460px; margin: 48px auto; padding: 28px; border: 1px solid var(--border); border-radius: 18px; text-align: center; }
