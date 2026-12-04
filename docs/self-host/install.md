@@ -951,9 +951,10 @@ journalctl -fu fragment-box      # follow the first start
 
 The first start downloads the agents' system image the release names (a
 few GB), once, and the engine prepares it on the box: a few minutes.
-Nothing is built from source on the box. `fragment-box check` warns if
-the engine would prepare it in its own virtual machine instead (Step 4's
-`trusted_images`), which on a Mac takes about half an hour. Later starts, and the first
+Nothing is built from source on the box. `fragment-box check` stops if
+`engine.json` names no `trusted_images` or `front_door` (Step 4), and
+warns if the engine would still prepare the image in its own virtual
+machine, which on a Mac takes about half an hour. Later starts, and the first
 start of a release with the same image, take about a minute. Don't
 restart Fragment while it prepares: the log says `still starting after N
 min` each minute until then, and `ready` when Fragment answers.

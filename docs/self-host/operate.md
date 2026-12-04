@@ -541,9 +541,31 @@ write the release's agents' system image to
    a new agents' system image (`fragment-box version` before and after),
    the start downloads and prepares it first, as at install: a few
    minutes.
-5. If the engine changed: stop Fragment (`sudo systemctl stop
-   fragment-box`), which stops every computer; upgrade the engine as
-   sandcastle's `docs/mac.md` says; then start Fragment again.
+5. If the engine changed, replace its programs and keep its settings.
+   Stop Fragment (`sudo systemctl stop fragment-box`), which stops every
+   computer. From sandcastle's `docs/mac.md`, run step 5 only: in
+   `~/src/sandcastle`, `git fetch && git checkout <its new commit>`, then
+   its two `cargo build` lines; rebuild libkrun or libkrunfw only if
+   Finite says their versions changed; then its `sudo install` lines.
+   Don't run its step 6: it writes a new `/etc/sandcastle/engine.json`
+   without your box's own settings
+   ([install.md Step 4](install.md#step-4-the-sandcastle-engine)), and
+   agents would lose their way to your platform and apps. Then start the
+   engine on its new programs, and Fragment after it:
+
+   ```sh
+   sudo systemctl restart sandcastle-engine
+   journalctl -u sandcastle-engine _SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value sandcastle-engine) | grep -E 'serving on|front door'
+   /opt/fragment-box/current/bin/fragment-box check --config /etc/fragment-box/box.jsonc
+   sudo systemctl start fragment-box
+   ```
+
+   The journal shows `serving on`, then `front door:` with your names,
+   and `check` ends with `ok` and no warning. If the journal shows
+   nothing yet, run that line again a few seconds later. `check` stops
+   with an error if `engine.json` lost its `front_door` or
+   `trusted_images`; put them back as Step 4 says, and restart the
+   engine before you start Fragment.
 
 An upgrade changes `/opt/fragment-box` alone: your data in
 `/var/lib/fragment-box` and your settings stay as they are. Keep the last

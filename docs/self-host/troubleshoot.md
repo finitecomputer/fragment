@@ -50,7 +50,7 @@ own, nested on a Mac, rather than on the box. It does so when
 list the release's image or isn't root's alone.
 
 **Fix:** run `/opt/fragment-box/current/bin/fragment-box check --config
-/etc/fragment-box/box.jsonc`, and do what its warnings say: add
+/etc/fragment-box/box.jsonc`, and do what its error or warnings say: add
 `"trusted_images": "/etc/sandcastle/release-images.json"` to
 `/etc/sandcastle/engine.json` and restart the engine
 ([install.md Step 4](install.md#step-4-the-sandcastle-engine)), or run

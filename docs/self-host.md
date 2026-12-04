@@ -445,8 +445,10 @@ Rolling back).
   engine (`trusted_images` in its engine.json; sandcastle's trust.rs)
   builds that image's root disk on its host rather than in a build VM,
   which is nested on a Mac's box: about 29 minutes for Hermes.
-  `fragment-box check` warns when the engine isn't pointed at the list or
-  the list doesn't name the release's image.
+  `fragment-box check` refuses an engine.json that names no list or no
+  `front_door` (an engine upgrade done by sandcastle's own guide writes
+  one), and warns when the list is one the engine won't read or doesn't
+  name the release's image.
 - **Egress:** apps' jobs reach public addresses only, twice over. The
   cell refuses private and loopback literals and `.internal` and
   single-label names; and celld runs public-only egress
