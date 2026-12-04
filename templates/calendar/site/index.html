@@ -39,6 +39,22 @@
 
     /* the rail: calendars, each with its colour, shown or not */
     #cals { width: 15.5rem; flex: none; padding: 1rem 1rem 6rem; border-left: 1px solid var(--line); background: color-mix(in srgb, var(--soft) 55%, var(--bg)); overflow-y: auto; }
+    /* a small month: where you are, a day a click away; today in the accent */
+    #mini { margin: 0 0 1.25rem; }
+    #mini .top { display: flex; align-items: center; gap: .15rem; margin: 0 0 .35rem; }
+    #mini .top b { flex: 1; font: var(--type-body-strong); }
+    #mini .grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); row-gap: 2px; text-align: center; }
+    #mini .dow { color: var(--faint); font: var(--type-label); line-height: 1.75rem; }
+    /* a day: its cell holds the band of days shown, its number the circle */
+    #mini .d { display: grid; place-items: center; width: 100%; height: 1.75rem; min-height: 0; padding: 0; border-radius: 0; background: none; color: var(--fg); font: var(--type-body); font-variant-numeric: tabular-nums; line-height: 1; }
+    #mini .d .n { display: grid; place-items: center; width: 1.75rem; height: 1.75rem; border-radius: 50%; }
+    #mini .d:hover .n { background: var(--soft); }
+    #mini .d.out { color: var(--faint); }
+    #mini .d.in { background: color-mix(in srgb, var(--fg) 7%, transparent); }
+    #mini .d.in:hover .n { background: color-mix(in srgb, var(--fg) 9%, transparent); }
+    #mini .d.in.first { border-radius: 999px 0 0 999px; }
+    #mini .d.in.last { border-radius: 0 999px 999px 0; }
+    #mini .d.today .n { background: var(--accent); color: var(--on-accent); font: var(--type-body-strong); line-height: 1; }
     #cals h2 { display: flex; align-items: center; gap: .5rem; margin: 0 0 .6rem; font-size: var(--text-sm); font-weight: 600; }
     #cals h2 > svg { width: 15px; height: 15px; color: var(--muted); }
     #cals h2 .icon { margin-left: auto; width: 1.5rem; height: 1.5rem; }
@@ -162,7 +178,7 @@
   </header>
   <div class="body">
     <div id="grid"></div>
-    <aside id="cals" hidden></aside>
+    <aside id="cals" hidden><div id="mini"></div><div id="calList"></div></aside>
     <form id="ask" autocomplete="off">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9Z"/></svg>
       <input id="askText" placeholder="Ask about your week or make a change" maxlength="2000">
@@ -184,6 +200,7 @@
     const hoursOf = (a, b) => `${period(a) === period(b) ? bare(a) : timeOf.format(a)} – ${timeOf.format(b)}`;
     const hourOf = fmt({ hour: "numeric" });
     const dowOf = fmt({ weekday: "short" });
+    const narrowDow = fmt({ weekday: "narrow" });
     const longDay = fmt({ weekday: "long", month: "long", day: "numeric" });
     const monthYear = fmt({ month: "long", year: "numeric" });
     const monthShort = fmt({ month: "short" });
@@ -238,6 +255,8 @@
       for (const b of document.querySelectorAll(".views button")) b.setAttribute("aria-pressed", String(b.dataset.view === view));
       stopEvents?.();
       stopEvents = fragment.live("events", { from, to }, (r) => { events = r.events; draw(); }, failed);
+      mini = startOfMonth(anchor);
+      drawMini();
     }
     function status(s) { $("status").textContent = s; }
     function failed(e) { status(e?.message ?? String(e)); }
@@ -373,6 +392,46 @@
       } else $("grid").scrollTop = keep;
     }
 
+    // the rail's small month: its own month to page through; a day picked
+    // is where the view goes, in the view it is in
+    let mini = startOfMonth(anchor);
+    function drawMini() {
+      const box = $("mini");
+      const top = el("div", "top");
+      const back = el("button", "icon"), next = el("button", "icon");
+      back.type = next.type = "button";
+      back.setAttribute("aria-label", "Earlier month");
+      next.setAttribute("aria-label", "Later month");
+      back.append(svg("m15 18-6-6 6-6"));
+      next.append(svg("m9 18 6-6-6-6"));
+      const page = (n) => { const d = new Date(mini); mini = new Date(d.getFullYear(), d.getMonth() + n, 1).getTime(); drawMini(); };
+      back.onclick = () => page(-1);
+      next.onclick = () => page(1);
+      top.append(el("b", null, monthYear.format(mini)), back, next);
+      const grid = el("div", "grid");
+      const from = startOfWeek(mini);
+      const month = new Date(mini).getMonth();
+      const shownRange = view === "month" ? null : range();
+      for (let i = 0; i < 7; i++) grid.append(el("span", "dow", narrowDow.format(addDays(from, i))));
+      for (let i = 0; i < 42; i++) {
+        const d = addDays(from, i);
+        const b = el("button", "d");
+        b.append(el("span", "n", String(new Date(d).getDate())));
+        b.type = "button";
+        if (new Date(d).getMonth() !== month) b.classList.add("out");
+        if (shownRange && d >= shownRange.from && d < shownRange.to) {
+          b.classList.add("in");
+          if (sameDay(d, shownRange.from)) b.classList.add("first");
+          if (sameDay(d, addDays(shownRange.to, -1))) b.classList.add("last");
+        }
+        if (sameDay(d, Date.now())) b.classList.add("today");
+        b.setAttribute("aria-label", longDay.format(d));
+        b.onclick = () => { anchor = d; closeCard(); load(); };
+        grid.append(b);
+      }
+      box.replaceChildren(top, grid);
+    }
+
     function drawMonth() {
       const { days } = range();
       const cals = shown();
@@ -418,7 +477,7 @@
     // Its calendars: each shown or not, its colour, and the Google account
     // it mirrors to (one its owner lends it), or none; then a new one.
     function drawCals() {
-      const box = $("cals");
+      const box = $("calList");
       const head = el("h2");
       const add = el("button", "icon");
       add.type = "button";
