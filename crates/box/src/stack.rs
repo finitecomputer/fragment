@@ -550,11 +550,21 @@ pub fn engine_settings(config: &Config, release: &Release, engine_config: &Path)
     let engine = fs::read(engine_config)
         .map_err(|e| e.to_string())
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).map_err(|e| e.to_string()))
-        .map_err(|e| anyhow::anyhow!("{} could not be read ({e}): the box needs the engine's own settings (install.md Step 4)", engine_config.display()))?;
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "{} could not be read ({e}): check reads it as this user, and it holds no secrets, so make it readable (`sudo chmod 0644 {}`; install.md Step 4)",
+                engine_config.display(),
+                engine_config.display()
+            )
+        })?;
     let host = config.platform_url.split_once("://").map_or(config.platform_url.as_str(), |(_, h)| h);
+    // as the engine takes it: names and ports both, or it won't start
+    let door = engine.get("front_door");
+    let hosts = door.and_then(|d| d.get("hosts")).and_then(|h| h.as_array()).is_some_and(|h| !h.is_empty());
+    let ports = door.and_then(|d| d.get("ports")).and_then(|p| p.as_object()).is_some_and(|p| !p.is_empty());
     anyhow::ensure!(
-        engine.get("front_door").is_some_and(serde_json::Value::is_object),
-        "{} names no \"front_door\": agents' computers can't reach {host} or the apps at *.{}. Put it back (install.md Step 4) and restart the engine",
+        hosts && ports,
+        "{} names no \"front_door\" with its hosts and ports: agents' computers can't reach {host} or the apps at *.{}. Put it back (install.md Step 4) and restart the engine",
         engine_config.display(),
         config.fragments
     );
@@ -801,7 +811,8 @@ mod tests {
         rel.manifest.trusted_images = vec![format!("sha256:{}", "e".repeat(64))];
         let (engine, list) = (root.join("engine.json"), root.join("release-images.json"));
         let refused = |c: &Config, r: &Release| engine_settings(c, r, &engine).unwrap_err().to_string();
-        assert!(refused(&config, &rel).contains("could not be read"));
+        let e = refused(&config, &rel);
+        assert!(e.contains("could not be read") && e.contains(&format!("sudo chmod 0644 {}", engine.display())), "{e}");
         fs::write(&engine, "{").unwrap();
         assert!(refused(&config, &rel).contains("could not be read"));
         let front_door = json!({ "hosts": ["chat.example.net"], "ports": { "443": "127.0.0.1:8443" } });
@@ -811,6 +822,11 @@ mod tests {
         assert!(e.contains("names no \"front_door\"") && e.contains("can't reach chat.example.net") && e.contains(&format!("*.{}", config.fragments)), "{e}");
         fs::write(&engine, json!({ "trusted_images": list, "front_door": null }).to_string()).unwrap();
         assert!(refused(&config, &rel).contains("names no \"front_door\""));
+        // one the engine would refuse at its next start
+        for door in [json!({}), json!({ "hosts": [], "ports": { "443": "127.0.0.1:8443" } }), json!({ "hosts": ["chat.example.net"] })] {
+            fs::write(&engine, json!({ "trusted_images": list, "front_door": door }).to_string()).unwrap();
+            assert!(refused(&config, &rel).contains("names no \"front_door\""), "{door}");
+        }
         fs::write(&engine, json!({ "front_door": front_door }).to_string()).unwrap();
         let e = refused(&config, &rel);
         assert!(e.contains("names no \"trusted_images\"") && e.contains("nested VM"), "{e}");

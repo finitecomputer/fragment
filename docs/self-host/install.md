@@ -227,7 +227,9 @@ sandcastle's `docs/mac.md` (github.com/finitecomputer/sandcastle, branch
 
 Skip its step 7. Fragment talks to the engine's socket directly.
 
-Set these in `/etc/sandcastle/engine.json`:
+Set these in `/etc/sandcastle/engine.json`. Keep the file owned by root
+and readable by everyone (`0644`, as `docs/mac.md` writes it): it holds
+no secrets, and `fragment-box check` reads it as `fragment`.
 
 - `client_uid` and `client_gid`: the `fragment` user's ids in the box
   (`id -u`, `id -g`; Lima gives it the Mac user's, such as 501).

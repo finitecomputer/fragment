@@ -555,17 +555,21 @@ write the release's agents' system image to
 
    ```sh
    sudo systemctl restart sandcastle-engine
-   journalctl -u sandcastle-engine _SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value sandcastle-engine) | grep -E 'serving on|front door'
-   /opt/fragment-box/current/bin/fragment-box check --config /etc/fragment-box/box.jsonc
-   sudo systemctl start fragment-box
+   sudo journalctl -u sandcastle-engine _SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value sandcastle-engine) | grep -E 'serving on|front door'
    ```
 
-   The journal shows `serving on`, then `front door:` with your names,
-   and `check` ends with `ok` and no warning. If the journal shows
-   nothing yet, run that line again a few seconds later. `check` stops
-   with an error if `engine.json` lost its `front_door` or
-   `trusted_images`; put them back as Step 4 says, and restart the
-   engine before you start Fragment.
+   The journal shows `serving on`, then `front door:` with your names.
+   If it shows nothing yet, run that line again a few seconds later. Then
+   check, and start Fragment only if the check passes:
+
+   ```sh
+   /opt/fragment-box/current/bin/fragment-box check --config /etc/fragment-box/box.jsonc \
+     && sudo systemctl start fragment-box
+   ```
+
+   `check` ends with `ok` and no warning. It stops with an error if
+   `engine.json` lost its `front_door` or `trusted_images`: put them back
+   as Step 4 says, restart the engine, and run it again.
 
 An upgrade changes `/opt/fragment-box` alone: your data in
 `/var/lib/fragment-box` and your settings stay as they are. Keep the last
