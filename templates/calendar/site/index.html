@@ -18,14 +18,14 @@
     body { display: flex; flex-direction: column; overflow: hidden; }
 
     /* the bar, quiet: Today, the arrows and where you are; the views as words */
-    header { display: flex; align-items: center; gap: .35rem; padding: .6rem 1rem; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+    header { display: flex; align-items: center; gap: .35rem; padding: .6rem; /* the same all round: Today and New event as far from the sides as from the top */ border-bottom: 1px solid var(--line); flex-wrap: wrap; }
     header h1 { margin: 0 .25rem 0 .4rem; font: var(--type-body-strong); white-space: nowrap; }
     .icon { min-height: 0; width: 1.75rem; height: 1.75rem; padding: 0; background: none; color: var(--muted); }
     .icon:hover { background: var(--soft); color: var(--fg); }
     .icon svg { width: 16px; height: 16px; }
     .soft { min-height: 1.75rem; padding: 0 .8rem; background: var(--soft); color: var(--fg); font: var(--type-control); }
     .soft:hover { background: color-mix(in srgb, var(--fg) 9%, var(--soft)); }
-    #today { min-height: 1.6rem; margin-right: .15rem; padding: 0 .65rem; border: 1px solid var(--line-strong); background: var(--surface); color: var(--fg); font: var(--type-label); letter-spacing: .05em; text-transform: uppercase; }
+    #today { min-height: 1.75rem; margin-right: .15rem; padding: 0 .65rem; border: 1px solid var(--line-strong); background: var(--surface); color: var(--fg); font: var(--type-label); letter-spacing: .05em; text-transform: uppercase; }
     #today:hover { background: var(--soft); }
     .grow { flex: 1; }
     .views { display: inline-flex; gap: .15rem; margin-right: .25rem; }
