@@ -513,14 +513,18 @@ run the service now.
 
 ## Upgrades
 
-Finite gives you each new release as a file and its checksum
-([install.md Step 6](install.md#step-6-fragment)), and says whether the
-engine or macrofiche changed with it. `activate` and `rollback` also
+Each new release is on
+[github.com/finitecomputer/fragment/releases](https://github.com/finitecomputer/fragment/releases),
+named `box-` and its date: its file and its checksum
+([install.md Step 6](install.md#step-6-fragment)). Its notes say whether
+the engine or macrofiche changed with it, and name the commits to build.
+To be emailed each new release, choose **Watch → Custom → Releases** on
+github.com/finitecomputer/fragment. `activate` and `rollback` also
 write the release's agents' system image to
 `/etc/sandcastle/release-images.json`, for the engine (install.md Step 4).
 
 1. Take a backup.
-2. In the box, copy both files into `~/fragment-box/`, then check, unpack
+2. In the box, put both files in `~/fragment-box/`, then check, unpack
    and make the release current:
 
    ```sh
@@ -537,7 +541,7 @@ write the release's agents' system image to
    first (`sudo systemctl stop fragment-box-backup.timer fragment-box
    macrofiche`): building it replaces the git it runs, and a backup would
    start macrofiche again. In `~/src/macrofiche`, `git fetch && git
-   checkout <its new commit>`, then run
+   checkout <the macrofiche commit its notes name>`, then run
    [Step 6](install.md#step-6-fragment)'s `cargo xtask engine`, `cargo
    build`, `install` and `ln` lines. Keep the old binary: the `macrofiche`
    link names the one in use. Then `sudo systemctl start macrofiche

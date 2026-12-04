@@ -837,8 +837,8 @@ app's own trust and tailnet).
 
 | Feature | Inbound need | Alternative |
 |---|---|---|
-| A fragment's inbox (apps' webhooks, the `inbox` template) | `POST /api/f/<name>/inbox` | poll from a cron trigger, or expose that path alone through a tunnel (not checked) |
-| Slack connector | its events into the chat's inbox | **off on self-host**, as Telegram's is (below) |
+| A fragment's inbox (apps' webhooks, the `inbox` template) | `POST /api/f/<name>/inbox` | **the public inbox, opt in** (FIN-1068): the box's config names `public_inbox`, and `fragment-box` listens on `<state_dir>/public-inbox.sock` for Tailscale Funnel on a tailnet node of the box's own. Its proxy (crates/devstack/src/public_inbox.rs) forwards that route alone, every other path refused before the platform sees it; the `public-inbox` e2e section proves it on both runtimes |
+| Slack connector | its events into the chat's inbox | **with the public inbox alone** (FIN-1068): a box whose config names `public_inbox` keeps Slack in its connectors (`celld::connectors(true)`) and tells its cell the inbox's origin (`FRAGMENT_INBOX_URL`), which the live hello (`inbox`) gives the connector's page for the app's Request URL; without one, off, as Telegram's is (below) |
 | Telegram connector | its webhook into the chat's inbox | **off on self-host:** a self-hosted stack's connectors are SimpleX alone (`FRAGMENT_CONNECTORS`; devstack's `celld::connectors`), and its door is refused. `getUpdates` long-polling from the computer is not built. The shell offers Telegram by an agent's runtime, not by the deployment's policy: with computers on celld (seam 2) Settings still shows the row, and hiding it is a wire change, not made |
 | Public and "anyone with the link" sharing | visitors outside the tailnet | "public" means the tailnet |
 | Stripe | `/api/stripe/webhook` | left out |
