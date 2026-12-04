@@ -207,6 +207,10 @@ pub struct Plan {
     pub door: fragment_identity_door::Config,
 }
 
+/// What a box offers of connections (`connections`): its catalog's JSON
+/// (none: it offers none), and each row's client secret, by row.
+pub type Offered = (Option<String>, Vec<(String, String)>);
+
 /// The connections the box offers (FIN-883; docs/self-host/connections.md):
 /// the catalog of the rows its config names, each as the release ships it
 /// (`deploy/providers/<row>.jsonc`, devstack::rows) with the org's client's
@@ -214,7 +218,7 @@ pub struct Plan {
 /// from its file. None and none: it offers none. Their tokens are kept in
 /// their people's Vaults (`FRAGMENT_CONNECTION_TOKENS=vault`), since the
 /// door has no Pipes.
-pub fn connections(config: &Config, release: &Release) -> Result<(Option<String>, Vec<(String, String)>)> {
+pub fn connections(config: &Config, release: &Release) -> Result<Offered> {
     if config.connections.is_empty() {
         return Ok((None, vec![]));
     }
