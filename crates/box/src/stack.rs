@@ -347,6 +347,39 @@ fn store_answers(url: &str) -> Result<()> {
         .with_context(|| format!("codestore.url {url} does not answer: start the code store (install.md Step 6), or name the one that runs"))
 }
 
+/// How long a start waits for the engine to answer its health. The
+/// engine's unit starts before Fragment's (install.md Step 11, `After=`),
+/// but it answers only once it is ready: on a fresh box, or after a
+/// reboot, Fragment's first start can come first, finding no socket yet,
+/// one this user may not open yet, or an earlier run's, refusing.
+pub const ENGINE_WAIT: Duration = Duration::from_secs(60);
+
+/// `answers` asked until it answers, for `bound` at most, saying so when
+/// it has to wait (with what it said first) and once it answered. Past the
+/// bound, what it says last.
+fn until_answers(bound: Duration, mut answers: impl FnMut() -> Result<()>) -> Result<()> {
+    let t0 = std::time::Instant::now();
+    let mut waited = false;
+    // bounded: `bound`, a look every 500 ms
+    loop {
+        match answers() {
+            Ok(()) if waited => {
+                println!("fragment-box: the engine answered after {:.1?}", t0.elapsed());
+                return Ok(());
+            }
+            Ok(()) => return Ok(()),
+            Err(e) if t0.elapsed() >= bound => return Err(e.context(format!("the engine did not answer within {} s", bound.as_secs()))),
+            Err(e) => {
+                if !waited {
+                    println!("fragment-box: waiting up to {} s for the engine to answer: {e:#}", bound.as_secs());
+                    waited = true;
+                }
+                std::thread::sleep(Duration::from_millis(500).min(bound));
+            }
+        }
+    }
+}
+
 /// The runtime and its engine: the release's celld and esbuild, the
 /// config's sandcastle engine, which must answer now, and the node's
 /// settings (`celld_settings`), which the release's celld must take.
@@ -467,6 +500,8 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     state.prepare(release)?;
     // held until the run ends: before anything starts or cleans up
     let _running = state.hold_run()?;
+    let engine = devstack::celld::Engine::Krun(config.engine.clone());
+    until_answers(ENGINE_WAIT, || engine.check())?;
     let tools = celld_tools(config, release)?;
     for slot in &config.workers_ai_slots {
         println!("fragment-box: models.{slot} is left on Workers AI, which no box has: each call to it fails");
@@ -917,6 +952,31 @@ pub fn check(config: &Config, release: &Release) -> Result<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
+    /// Goal: a start waits, bounded, for an engine that does not answer
+    /// yet, and goes on once it does; one that answers is not waited for,
+    /// and one that never does is waited for no longer than the bound, its
+    /// last words said.
+    #[test]
+    fn a_start_waits_for_the_engine_to_answer() {
+        let t0 = std::time::Instant::now();
+        let e = until_answers(Duration::from_millis(600), || anyhow::bail!("connect engine.sock: No such file or directory")).unwrap_err();
+        let waited = t0.elapsed();
+        assert!(waited >= Duration::from_millis(600) && waited < Duration::from_secs(3), "{waited:?}");
+        assert!(format!("{e:#}").contains("did not answer within") && format!("{e:#}").contains("No such file"), "{e:#}");
+        let mut asked = 0;
+        let t0 = std::time::Instant::now();
+        until_answers(Duration::from_secs(10), || {
+            asked += 1;
+            anyhow::ensure!(asked >= 3, "connect engine.sock: Permission denied");
+            Ok(())
+        })
+        .unwrap();
+        assert!(asked == 3 && t0.elapsed() < Duration::from_secs(3), "{asked}");
+        let t0 = std::time::Instant::now();
+        until_answers(Duration::from_secs(10), || Ok(())).unwrap();
+        assert!(t0.elapsed() < Duration::from_millis(50));
+    }
+
     /// Goal: whose computers a stop put to sleep is kept, 0600, for a start
     /// to wake; a stop adds to it, a start's wake takes away only those it
     /// woke, and the list goes once empty. Changes made at once (a stop

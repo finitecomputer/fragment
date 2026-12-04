@@ -423,7 +423,9 @@ Rolling back).
   levers are off. It exits non-zero when its node stops unasked, so its
   unit restarts it. It ignores SIGINT from before anything starts, so a
   stop during the first start's pull stops it (celld's own handler) and
-  leaves nothing on the engine.
+  leaves nothing on the engine. It waits up to a minute for the
+  engine to answer its health (`ENGINE_WAIT`), as a fresh box's first
+  start, or one after a reboot, can come before the engine is ready.
 - **Its data** lives in the state directory, never in a release:
   `secrets/` (host secret, operator key, the door's secret and client
   secret, each made at the first start), `openbao/`, `node/` (the cell's
