@@ -966,6 +966,7 @@ out. One thing a person is told, in the server's words, with what they may do ab
 | field | type | | |
 | --- | --- | --- | --- |
 | `actions` | `array` of [`NoticeAction`](#noticeaction) | required | What the person may do about it; the first is the main one. |
+| `agent` | `string` or `null` | optional | The agent it is about, by its fragment's name (a Vault ask's: the agent asking, FIN-1056): a client may show it in that agent's open chat, above where the person types to it, rather than in its list. A client from before it shows it in its list. |
 | `detail` | `string` or `null` | optional | The platform's own words, small, for whoever helps (why a start failed, as it said it). |
 | `field` | [`NoticeField`](#noticefield) or `null` | optional | A field the person pastes a secret into (a Vault ask's, FIN-466): masked, never shown again, kept nowhere but the page's own input; an action that takes it (`NoticeAction::field`) sends what it holds. A client from before it shows none, so such an action is refused. |
 | `id` | `string` | required | Unique among the person's notices, and the same across reads while it tells the same thing: what a client keys its row by. |

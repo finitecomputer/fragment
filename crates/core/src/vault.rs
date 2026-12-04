@@ -619,6 +619,8 @@ pub fn ask_notice(
         must_answer: false,
         image: picture,
         field,
+        // the card shows beside that agent's chat (FIN-1056)
+        agent: Some(agent_fragment.to_string()),
     }
 }
 
@@ -1200,9 +1202,12 @@ mod tests {
         assert_eq!(n.actions[0].body, Some(serde_json::json!({ "held": "none" })));
         assert!(n.field.is_some() && n.actions[0].field && n.actions[0].post.as_deref() == Some("/api/vault/asks/0123456789abcdef0123456789abcdef"));
         assert!(!n.actions[1].field && n.actions[1].post.as_deref() == Some("/api/vault/asks/0123456789abcdef0123456789abcdef/decline"));
+        // the asking agent, so a client shows the card in its chat (FIN-1056)
+        assert_eq!(n.agent.as_deref(), Some(AGENT));
+        assert_eq!(serde_json::to_value(&n).unwrap()["agent"], serde_json::json!(AGENT), "on the wire as `agent`");
 
         let open = linked(n.clone(), "https://finite.chat/vault/ask/a1");
-        assert!(open.field.is_none() && open.title == n.title && open.detail == n.detail, "{open:?}");
+        assert!(open.field.is_none() && open.title == n.title && open.detail == n.detail && open.agent == n.agent, "{open:?}");
         assert_eq!(open.actions.iter().map(|a| (a.label.as_str(), a.open.as_deref(), a.post.is_some())).collect::<Vec<_>>(), [("Open", Some("https://finite.chat/vault/ask/a1"), false), ("Decline", None, true)]);
         let parked = ask_notice(id, &ask("github", "Kept for later", &[]), AGENT, "Juniper", None, 9, (None, "none"));
         assert_eq!(parked.detail.as_deref(), Some("It goes nowhere until you say where, and Juniper never sees it."));

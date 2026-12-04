@@ -2645,6 +2645,11 @@ oldest first). A client from before it shows it as any other. The move's
 offer is one; on a local fleet with test levers alone (dev's, the e2e's:
 never a branch deployment, nor production), an invite to a fragment whose
 label has `must-answer` in it is one too, the proof of the clients' cover.
+`agent`: the agent it is about, by its fragment's name (a Vault ask's:
+the agent asking); a client may draw it in that agent's open chat, just
+above where the person types, rather than in its band (the shell does,
+over a chat that said where its composer is: frame-messages.js's
+`dock-at` and `dock`), and a client from before it shows it in the band.
 `image`: a picture beside its words (an old agent's), a platform path
 read with the person's credential; an `open` of a platform page opens
 in place. Their pages are told when notices change (`watch`'s `changed`).

@@ -530,9 +530,15 @@ function rosterChanged() {
     }
   }
 }
+// Where each chat of theirs keeps room above its composer (`dock-at`), by
+// its name, in its frame's pixels: a notice about its agent is drawn there
+// (computer.js `drawDock`). A chat that never said has none, and its
+// agent's notices stay in the band.
+const docks = new Map();
+const DOCK_AT = ["left", "width", "bottom"];
 addEventListener("message", async (event) => {
   const d = event.data;
-  if (![KIND.agentsAsk, KIND.addAgent, KIND.retrySetup].includes(d?.fragment)) return;
+  if (![KIND.agentsAsk, KIND.addAgent, KIND.retrySetup, KIND.dockAt].includes(d?.fragment)) return;
   // the frame that sent it shows one of the person's own fragments, and
   // the page in it is that fragment's
   const frame = [...document.querySelectorAll("iframe[data-fragment]")].find((f) => f.contentWindow === event.source);
@@ -547,6 +553,12 @@ addEventListener("message", async (event) => {
   if (event.origin !== origin || frame.contentWindow !== event.source) return;
   if (d.fragment === KIND.retrySetup) {
     onboarding.retrySetup(name);
+    return;
+  }
+  if (d.fragment === KIND.dockAt) {
+    if (!DOCK_AT.every((k) => Number.isFinite(d[k]) && d[k] >= 0 && d[k] <= 100_000)) return;
+    docks.set(name, Object.fromEntries(DOCK_AT.map((k) => [k, d[k]])));
+    renderComputer();
     return;
   }
   if (d.fragment === KIND.agentsAsk) {
@@ -1132,6 +1144,9 @@ function newView() {
   asks.ask("view");
   unsaid();
   stepMaking({ type: "left" });
+  // a notice docked in the chat left goes back to the band, or to the
+  // chat opened (once the view is given: computer.js `drawDock`)
+  queueMicrotask(() => renderComputer());
 }
 // `path`: the page of it to show (the session archive's list, or one of
 // its conversations: session-archive.js), its frame sent there.
@@ -1187,6 +1202,7 @@ function dropFrame(name) {
   if (!frame) return;
   standins.drop(frame);
   state.frames.delete(name);
+  docks.delete(name);
 }
 // A chat's frame, made once and kept.
 function chatFrame(name, path = setupFor(name) ? "/?setup=1" : "/") {
@@ -2239,13 +2255,25 @@ const launcher = createLauncher({
 // asked before it never shows the computer as it was before: answered
 // after it, the read would undo it.
 const ASK_PATH = /^\/vault\/ask\/([0-9a-f]{32})$/;
-const { computerOf, prewake, renderComputer, restartComputer, computerSection } = createComputer({
+const { computerOf, prewake, renderComputer, restartComputer, computerSection, placeDock } = createComputer({
   api, el, seg, named, section, line, actionLine, computer: () => state.computer,
   notices: () => state.notices, agents: () => state.agents, computerFailed: () => state.computerFailed,
   setupPending: () => onboarding.setupPending(),
   made: (c) => { asks.ask("computer"); state.computer = c; }, computerIs, reopenSettings, openScreen, markOffer,
   reads: () => reads, load, openPage: (url) => openPage(url),
   focusedNotice: () => state.focusAsk,
+  // the open chat, its agents and where it keeps room, for a notice about
+  // one of them (none on a page, or from a chat that never said)
+  dock: () => {
+    const name = state.current;
+    const frame = name && !state.page ? state.frames.get(name) : null;
+    if (!frame || frame.hidden || $("frames").hidden || !docks.has(name)) return null;
+    return { frame, at: docks.get(name), agents: agentsOf(name).map((id) => state.agents.get(id)?.fragment).filter(Boolean) };
+  },
+  tellDock: (frame, height) => {
+    const name = frame.dataset.fragment;
+    if (name) originOf(name).then((origin) => frame.contentWindow?.postMessage({ fragment: KIND.dock, height }, origin), () => {});
+  },
   clearFocusedNotice: (answered) => {
     if (!state.focusAsk) return;
     state.focusAsk = null;
@@ -2253,6 +2281,9 @@ const { computerOf, prewake, renderComputer, restartComputer, computerSection } 
     if (!answered) said("That secret request is no longer waiting", "It may have already been answered, declined, or expired.");
   },
 });
+// the docked card follows its chat's frame as the layout moves (a gutter
+// dragged, the desktop shown or hidden): the chat says only its own pixels
+if (typeof ResizeObserver === "function") new ResizeObserver(() => placeDock()).observe($("frames"));
 // The computer as the platform last answered: shown at once.
 function computerIs(v) {
   if (!v?.computer) return;

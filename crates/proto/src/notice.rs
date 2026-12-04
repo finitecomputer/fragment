@@ -65,6 +65,13 @@ pub struct Notice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub field: Option<NoticeField>,
+    /// The agent it is about, by its fragment's name (a Vault ask's: the
+    /// agent asking, FIN-1056): a client may show it in that agent's open
+    /// chat, above where the person types to it, rather than in its list.
+    /// A client from before it shows it in its list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub agent: Option<String>,
 }
 
 /// A notice's secret field: what it says while empty.
@@ -165,6 +172,7 @@ mod tests {
             must_answer: false,
             image: None,
             field: None,
+            agent: None,
         };
         let v = serde_json::to_value(&n).unwrap();
         assert_eq!(

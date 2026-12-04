@@ -120,6 +120,7 @@ mod tests {
             must_answer: id == "b",
             image: None,
             field: None,
+            agent: None,
         };
         let list = |n: Vec<Notice>| serde_json::to_vec(&NoticeList { notices: n }).expect("a list serializes");
         let (first, second, none) = (list(vec![notice("a", "[one]")]), list(vec![notice("b", "{two}"), notice("c", "")]), list(vec![]));

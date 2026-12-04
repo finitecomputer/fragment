@@ -93,6 +93,7 @@ bound Member.owner default null
 bound MessageHit.at range i64
 bound MessageHit.seq range i64
 bound Notice.actions default []
+bound Notice.agent default null
 bound Notice.detail default null
 bound Notice.field default null
 bound Notice.image default null
@@ -409,6 +410,7 @@ field Microphone.microphone required boolean
 field Microphone.name required string
 field MoveAt.state required MoveState
 field Notice.actions required array<NoticeAction>
+field Notice.agent optional string|null
 field Notice.detail optional string|null
 field Notice.field optional NoticeField|null
 field Notice.id required string

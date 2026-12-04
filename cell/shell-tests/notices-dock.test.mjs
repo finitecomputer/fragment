@@ -1,0 +1,247 @@
+// cell/shell/computer.js's docked card (FIN-1056): a notice about one of
+// the person's agents (`agent`: a Vault ask's) is drawn over that agent's
+// open chat, above its composer, where the chat said it keeps room
+// (`dock-at`), and the chat is told how tall a room to keep (`dock`); any
+// other stays in the band. It rises in once, a Save from it says so a
+// moment, and anything else folds it away; the chat's room closes after.
+// The real `createComputer`, its page faked as far as the band and the
+// dock.
+// Run by `cargo xtask check` on the pinned Node (xtask/src/js_syntax.rs).
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { createComputer } from "../shell/computer.js";
+
+class Node {
+  constructor(tag, cls, text) {
+    Object.assign(this, { tag, className: cls ?? "", textContent: text ?? "", children: [], dataset: {}, hidden: false, disabled: false, onclick: null, attrs: {}, offsetHeight: 0 });
+    this.classList = {
+      add: (c) => (this.className += ` ${c}`),
+      contains: (c) => this.className.split(" ").includes(c),
+    };
+    this.style = {};
+  }
+  append(...c) {
+    this.children.push(...c);
+  }
+  replaceChildren(...c) {
+    this.children = [...c];
+  }
+  get firstElementChild() {
+    return this.children[0] ?? null;
+  }
+  setAttribute(k, v) {
+    this.attrs[k] = v;
+  }
+  querySelector(tag) {
+    return walk(this).find((n) => n.tag === tag) ?? null;
+  }
+  focus() {
+    globalThis.document.activeElement = this;
+  }
+  addEventListener(type, heard) {
+    (this.listeners ??= []).push({ type, heard });
+  }
+  getBoundingClientRect() {
+    return this.rect ?? { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+  }
+}
+const walk = (n) => [n, ...n.children.flatMap(walk)];
+const settle = () => new Promise((r) => setTimeout(r, 0));
+
+function clock(start = 0) {
+  let now = start;
+  let next = 1;
+  const due = new Map();
+  return {
+    now: () => now,
+    setTimeout(fn, ms) {
+      due.set(next, { at: now + ms, fn });
+      return next++;
+    },
+    clearTimeout(id) {
+      due.delete(id);
+    },
+    tick(ms) {
+      now += ms;
+      for (const [id, t] of [...due]) {
+        if (t.at <= now) {
+          due.delete(id);
+          t.fn();
+        }
+      }
+    },
+  };
+}
+
+const AGENT = "dome--d3qt";
+const ASK = "vault_ask:ae7a341ef9e1e6f9a645070bb874f1ae";
+const ROUTE = "/api/vault/asks/ae7a341ef9e1e6f9a645070bb874f1ae";
+const ask = (o = {}) => ({
+  id: ASK, kind: "vault_ask", level: "info", agent: AGENT,
+  title: "dome asks for github-readonly", text: "Read-only access to your GitHub",
+  detail: "Only github.com, api.github.com would receive it. dome gets a stand-in to send there, never the secret itself.",
+  until: { at: Date.now() + 600_000, said: "Expires" },
+  field: { placeholder: "Paste it here" },
+  actions: [{ label: "Save", post: ROUTE, body: { held: "none" }, field: true }, { label: "Decline", post: `${ROUTE}/decline`, body: {} }],
+  ...o,
+});
+
+// the cover's watcher (computer.js), heard nothing here
+globalThis.MutationObserver = class {
+  observe() {}
+  disconnect() {}
+};
+
+function page(t, first) {
+  const c = clock(Date.now());
+  const band = new Node("div", "computer-notices");
+  const cover = Object.assign(new Node("dialog", "must-answer"), { open: false, showModal() {}, close() {} });
+  // the chat column, its frame, and the dock over it: the frame from 300 to
+  // 1000 across and 0 to 800 down, the column the same
+  const column = new Node("main", "chat");
+  column.rect = { left: 300, top: 0, right: 1000, bottom: 800, width: 700, height: 800 };
+  const dockBox = Object.assign(new Node("div", "ask-dock"), { hidden: true, offsetParent: column });
+  const frames = { chat: Object.assign(new Node("iframe"), { rect: { left: 300, top: 0, right: 1000, bottom: 800, width: 700, height: 800 } }), other: new Node("iframe") };
+  globalThis.document = { hidden: false, activeElement: null, body: null, addEventListener() {}, removeEventListener() {}, createElementNS: (ns, tag) => new Node(tag), getElementById: (id) => ({ "computer-notices": band, "must-answer": cover, "ask-dock": dockBox })[id] ?? null };
+  const calls = [];
+  const api = (method, path, body) => new Promise((ok, fail) => calls.push({ method, path, body, ok, fail }));
+  const reads = { asked: 0, shown: 0, updating: false, listFailed: false, noticesFailed: false };
+  const shell = { notices: first, open: { frame: frames.chat, at: { left: 70, width: 560, bottom: 120 }, agents: [AGENT] } };
+  const told = [];
+  let ui = null;
+  const load = async () => {
+    const answer = await api("GET", "/api/notices");
+    shell.notices = answer.notices;
+    ui.renderComputer();
+  };
+  const stub = () => new Node("div");
+  ui = createComputer({
+    api, el: (tag, cls, text) => new Node(tag, cls, text), seg: (s) => s, named: (n) => n, section: stub, line: stub, actionLine: stub,
+    computer: () => ({ computer: "computer:aa", phase: "awake", generation: 3, notices: [] }), notices: () => shell.notices, agents: () => new Map(), computerFailed: () => false, setupPending: () => true,
+    made: () => {}, computerIs: () => {}, openScreen: () => {}, markOffer: () => {}, reads: () => reads, load, timers: c, now: c.now, openPage: () => {},
+    dock: () => shell.open, tellDock: (frame, height) => told.push([frame === frames.chat ? "chat" : "other", height]),
+  });
+  // the card as drawn is 180 tall
+  const render = () => {
+    ui.renderComputer();
+    dockBox.offsetHeight = dockBox.hidden ? 0 : 180;
+  };
+  render();
+  t.after(() => ui.dispose());
+  const words = (n) => walk(n).filter((x) => x.tag === "strong" || x.tag === "p" || x.tag === "span").map((x) => x.textContent).filter(Boolean);
+  const buttons = (n) => walk(n).filter((x) => x.tag === "button" && !x.className.includes("ask-eye")).map((x) => x.textContent);
+  return { c, band, dockBox, frames, shell, calls, told, render, ui, words, buttons };
+}
+
+test("an ask from the open chat's agent is docked above its composer, not in the band, and the chat keeps room for it", (t) => {
+  const p = page(t, [ask()]);
+  assert.ok(p.dockBox.children[0].classList.contains("rising"), "it rises in");
+  // drawn again (a minute's countdown, its height known): it rises only once
+  p.render();
+  assert.equal(p.band.children.length, 0, "not in the band");
+  assert.equal(p.dockBox.hidden, false);
+  const card = p.dockBox.children[0];
+  assert.equal(card.dataset.id, ASK);
+  assert.ok(!card.classList.contains("rising"));
+  assert.deepEqual(p.words(card).slice(0, 2), ["dome asks for github-readonly", "Read-only access to your GitHub"]);
+  assert.ok(p.words(card).some((w) => w.startsWith("Expires in")), "its time");
+  assert.ok(p.words(card).some((w) => w.startsWith("Only github.com, api.github.com would receive it")), "where it goes, in the server's words");
+  assert.deepEqual(p.buttons(card), ["Save", "Decline"], "the main answer first (drawn last, at the right)");
+  // placed where the chat said, over its frame: 8 over the room's bottom
+  assert.deepEqual(p.dockBox.style, { left: "70px", width: "560px", bottom: "128px" });
+  // the room as tall as the card and its gap
+  assert.deepEqual(p.told.at(-1), ["chat", 188]);
+});
+
+test("its field is masked, shown and hidden again by its eye, and kept through a redraw", (t) => {
+  const p = page(t, [ask()]);
+  p.render();
+  const input = p.dockBox.querySelector("input");
+  assert.equal(input.type, "password");
+  input.value = "github_pat_x";
+  walk(p.dockBox).find((n) => n.className.includes("ask-eye")).onclick();
+  const again = p.dockBox.querySelector("input");
+  assert.equal(again, input, "the same input, what was pasted with it");
+  assert.equal(again.type, "text");
+  assert.equal(walk(p.dockBox).find((n) => n.className.includes("ask-eye")).attrs["aria-pressed"], "true");
+  walk(p.dockBox).find((n) => n.className.includes("ask-eye")).onclick();
+  assert.equal(p.dockBox.querySelector("input").type, "password");
+});
+
+test("one about another agent, a page shown, or a chat that never said where, stays in the band", (t) => {
+  const p = page(t, [ask({ agent: "juniper--k3x9" })]);
+  p.render();
+  assert.equal(p.band.children.length, 1);
+  assert.equal(p.dockBox.hidden, true);
+  p.shell.notices = [ask()];
+  p.shell.open = null;
+  p.render();
+  assert.equal(p.band.children.length, 1, "no chat open, or one that keeps no room");
+  assert.equal(p.dockBox.hidden, true);
+  assert.ok(!p.told.some(([, h]) => h > 0), "no chat asked to keep room");
+});
+
+test("Save from it posts the paste, says so a moment, then closes the chat's room", async (t) => {
+  const p = page(t, [ask()]);
+  p.render();
+  p.dockBox.querySelector("input").value = "github_pat_x";
+  walk(p.dockBox).find((n) => n.tag === "button" && n.textContent === "Save").onclick();
+  assert.deepEqual([p.calls[0].path, p.calls[0].body], [ROUTE, { held: "none", value: "github_pat_x" }]);
+  p.calls[0].ok({ id: "ae7a341ef9e1e6f9a645070bb874f1ae", state: "saved" });
+  await settle();
+  // drawn again before the read without it lands (the chat's room
+  // resized, an older read come late, still with it)
+  p.render();
+  p.calls[1].ok({ notices: [] });
+  await settle();
+  p.render();
+  assert.deepEqual(p.words(p.dockBox), ["Saved to your Vault"]);
+  assert.equal(p.dockBox.hidden, false);
+  p.c.tick(2_600);
+  assert.ok(p.dockBox.children[0].classList.contains("leaving"), "it fades");
+  p.c.tick(200);
+  assert.equal(p.dockBox.hidden, true);
+  assert.deepEqual(p.told.at(-1), ["chat", 0], "the chat's room closed");
+});
+
+test("a read without it that lands before Save's own answer keeps it, busy, and the answer then says Saved", async (t) => {
+  const p = page(t, [ask()]);
+  p.render();
+  p.dockBox.querySelector("input").value = "github_pat_x";
+  walk(p.dockBox).find((n) => n.tag === "button" && n.textContent === "Save").onclick();
+  // the change told the page first: its read, without the ask, lands
+  p.shell.notices = [];
+  p.render();
+  assert.equal(p.dockBox.hidden, false);
+  assert.equal(p.dockBox.children[0].dataset.id, ASK, "the card kept, as it was");
+  assert.ok(!p.dockBox.children[0].classList.contains("leaving"));
+  p.calls[0].ok({ id: "ae7a341ef9e1e6f9a645070bb874f1ae", state: "saved" });
+  await settle();
+  p.calls[1].ok({ notices: [] });
+  await settle();
+  p.render();
+  assert.deepEqual(p.words(p.dockBox), ["Saved to your Vault"]);
+});
+
+test("declined, expired or answered elsewhere, it folds away with nothing said", (t) => {
+  const p = page(t, [ask()]);
+  p.render();
+  p.shell.notices = [];
+  p.render();
+  assert.ok(p.dockBox.children[0].classList.contains("leaving"));
+  assert.ok(!p.words(p.dockBox).includes("Saved to your Vault"));
+  p.c.tick(200);
+  assert.equal(p.dockBox.hidden, true);
+  assert.deepEqual(p.told.at(-1), ["chat", 0]);
+});
+
+test("another chat opened: the one it was docked over closes its room", (t) => {
+  const p = page(t, [ask()]);
+  p.render();
+  p.shell.open = { frame: p.frames.other, at: { left: 0, width: 500, bottom: 100 }, agents: ["juniper--k3x9"] };
+  p.render();
+  assert.equal(p.band.children.length, 1, "back in the band");
+  p.c.tick(200);
+  assert.ok(p.told.some(([which, h]) => which === "chat" && h === 0));
+});

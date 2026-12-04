@@ -2173,6 +2173,14 @@
             },
             "type": "array"
           },
+          "agent": {
+            "default": null,
+            "description": "The agent it is about, by its fragment's name (a Vault ask's: the\nagent asking, FIN-1056): a client may show it in that agent's open\nchat, above where the person types to it, rather than in its list.\nA client from before it shows it in its list.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "detail": {
             "default": null,
             "description": "The platform's own words, small, for whoever helps (why a start\nfailed, as it said it).",

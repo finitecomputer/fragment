@@ -74,7 +74,7 @@ export function platformImage(img, path) {
     .catch(() => img.remove?.());
 }
 
-export function createComputer({ api, el, seg, named, section, line, actionLine, computer, notices, agents, computerFailed, setupPending, made, computerIs, openScreen, markOffer, reads, load, openPage, focusedNotice = () => null, clearFocusedNotice = () => {}, timers = globalThis, now = () => Date.now() }) {
+export function createComputer({ api, el, seg, named, section, line, actionLine, computer, notices, agents, computerFailed, setupPending, made, computerIs, openScreen, markOffer, reads, load, openPage, focusedNotice = () => null, clearFocusedNotice = () => {}, dock = () => null, tellDock = () => {}, timers = globalThis, now = () => Date.now() }) {
   // ---- the computer: awake while the person is here, and its updates ----
   // The person's computer, made once (making it again is the same one:
   // docs/api.md).
@@ -357,6 +357,10 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       failed.set(n.id, { said: refused ? e.message : "Couldn't do that. Try again.", refused, title: n.title, level: n.level });
     }
     // as a change told this page: only the cards whose rows it touched read again
+    // its main answer, taken, from the docked card: said there a moment as
+    // the read after it takes the card away (a read that still has it, or
+    // another card, says nothing of it)
+    if (dockedId === n.id && !failed.has(n.id) && a === (n.actions ?? [])[0]) doneSaid = { id: n.id, said: a.field ? "Saved to your Vault" : "Done" };
     await load(true).catch(() => {});
     pending.delete(n.id);
     if (focusedNotice() === n.id && !failed.has(n.id) && !(notices() ?? []).some((x) => x.id === n.id)) {
@@ -427,6 +431,175 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     row.append(copy, actions);
     return row;
   }
+  // ---- a notice about one of the person's agents (`n.agent`: a Vault
+  // ask's), docked in that agent's open chat, above where the person types
+  // to it (FIN-1056). Drawn here, on the platform's page, over the chat's
+  // frame, where the chat keeps room for it (its `dock-at`: shell.js
+  // `dock`; told how tall with `tellDock`), never in the frame, so no
+  // chat's code ever has its field. One at a time: another waits in the
+  // band, as each does while no chat of its agent is open, or the open
+  // chat said no room (a page from before). It rises in once, folds away
+  // once answered or gone, and a Save or Allow from it says so a moment. ----
+  const DOCK_GAP = 8;
+  const DONE_MS = 2600;
+  const LEAVE_MS = 200;
+  let dockedId = null;
+  let dockedFrame = null;
+  let doneSaid = null;
+  let doneTimer = null;
+  let leaveTimer = null;
+  const dockBox = () => document.getElementById("ask-dock");
+  function dockedOf(told) {
+    const d = dock();
+    if (!d) return null;
+    return told.find((n) => n.agent && !n.mustAnswer && d.agents.includes(n.agent)) ?? null;
+  }
+  // its place over the frame, as the chat said (held within the frame)
+  function placeDock() {
+    const box = dockBox();
+    const d = dock();
+    if (!box || box.hidden || !d) return;
+    const holder = box.offsetParent ?? box.parentElement;
+    const f = d.frame.getBoundingClientRect();
+    const m = holder.getBoundingClientRect();
+    const width = Math.max(0, Math.min(d.at.width, f.width));
+    const left = Math.max(0, Math.min(d.at.left, f.width - width));
+    const bottom = Math.max(0, Math.min(d.at.bottom, f.height));
+    box.style.left = `${f.left - m.left + left}px`;
+    box.style.width = `${width}px`;
+    box.style.bottom = `${m.bottom - f.bottom + bottom + DOCK_GAP}px`;
+  }
+  // the chat's room as tall as what shows (0: none), and a chat it left none
+  function sayDockHeight() {
+    const box = dockBox();
+    const d = dock();
+    const frame = box && !box.hidden && d ? d.frame : null;
+    if (dockedFrame && dockedFrame !== frame) tellDock(dockedFrame, 0);
+    dockedFrame = frame;
+    if (frame) tellDock(frame, Math.ceil(box.offsetHeight) + DOCK_GAP);
+  }
+  const dockSized = typeof ResizeObserver === "function" ? new ResizeObserver(() => sayDockHeight()) : null;
+  function maskedField(n) {
+    const input = fieldOf(n);
+    const wrap = el("div", "ask-field");
+    const shown = input.type === "text";
+    const eye = el("button", "ask-eye");
+    eye.type = "button";
+    eye.title = shown ? "Hide it" : "Show it";
+    eye.setAttribute("aria-label", eye.title);
+    eye.setAttribute("aria-pressed", String(shown));
+    eye.disabled = pending.has(n.id);
+    eye.append(icon(shown ? "eyeOff" : "eye"));
+    eye.onclick = () => {
+      input.type = input.type === "password" ? "text" : "password";
+      renderComputer();
+      input.focus();
+    };
+    wrap.append(input, eye);
+    return wrap;
+  }
+  // the card: who asks for what and why, its time, its field, where it
+  // goes (the server's words), and its answers, the main one last
+  function askCard(n) {
+    const card = el("div", "ask-card");
+    card.dataset.id = n.id;
+    card.dataset.kind = n.kind;
+    card.setAttribute("role", "group");
+    card.setAttribute("aria-label", n.title);
+    const head = el("div", "ask-head");
+    const mark = el("span", "ask-mark");
+    mark.append(icon("lock"));
+    const words = el("div", "ask-words");
+    words.append(el("strong", null, n.title));
+    if (n.text) words.append(el("p", null, n.text));
+    head.append(mark, words);
+    if (n.until) {
+      const line = el("span", "ask-until", untilSaid(n.until, now()));
+      counting.push({ u: n.until, line });
+      head.append(line);
+    }
+    card.append(head);
+    if (n.field) card.append(maskedField(n));
+    if (n.detail) card.append(el("p", "ask-detail", n.detail));
+    if (failed.has(n.id)) card.append(el("p", "ask-failed", failed.get(n.id).said));
+    const actions = el("div", "ask-actions");
+    (n.actions ?? []).forEach((a, i) => {
+      const b = actionOf(n, a, i === 0);
+      if (i === 0 && pending.has(n.id)) b.classList.add("busy");
+      actions.append(b);
+    });
+    card.append(actions);
+    return card;
+  }
+  function drawDock(n) {
+    const box = dockBox();
+    if (!box) return null;
+    if (dockSized && !box.dataset.watched) {
+      box.dataset.watched = "1";
+      dockSized.observe(box);
+    }
+    if (n) {
+      timers.clearTimeout(doneTimer);
+      timers.clearTimeout(leaveTimer);
+      doneTimer = leaveTimer = null;
+      // drawn again before a read without it (the chat's room resized, an
+      // older read come late): what its answer said is kept for when it goes
+      if (doneSaid?.id !== n.id) doneSaid = null;
+      const card = askCard(n);
+      if (n.id !== dockedId) card.classList.add("rising");
+      dockedId = n.id;
+      box.replaceChildren(card);
+      box.hidden = false;
+      placeDock();
+      sayDockHeight();
+      return card;
+    }
+    if (dockedId !== null) {
+      // gone from a read while its own answer is still under way (the
+      // change told this page before the answer came back): kept, busy, as
+      // it was, until that answer says whether it was taken
+      if (pending.has(dockedId)) {
+        placeDock();
+        return null;
+      }
+      const was = dockedId;
+      dockedId = null;
+      if (doneSaid?.id === was) {
+        // answered here: a line says so, then goes
+        const done = el("div", "ask-done");
+        const ok = el("span", "ask-ok");
+        ok.append(icon("check"));
+        done.append(ok, el("span", null, doneSaid.said));
+        doneSaid = null;
+        box.replaceChildren(done);
+        placeDock();
+        sayDockHeight();
+        doneTimer = timers.setTimeout(() => {
+          done.classList.add("leaving");
+          leaveTimer = timers.setTimeout(clearDock, LEAVE_MS);
+        }, DONE_MS);
+      } else {
+        doneSaid = null;
+        // gone otherwise (declined, expired, answered elsewhere): it folds away
+        box.firstElementChild?.classList.add("leaving");
+        leaveTimer = timers.setTimeout(clearDock, LEAVE_MS);
+      }
+      return null;
+    }
+    // nothing to show, and nothing leaving: none there, and its room closed
+    if (doneTimer === null && leaveTimer === null) clearDock();
+    else placeDock();
+    return null;
+  }
+  function clearDock() {
+    timers.clearTimeout(doneTimer);
+    doneTimer = leaveTimer = null;
+    const box = dockBox();
+    if (!box) return;
+    box.replaceChildren();
+    box.hidden = true;
+    sayDockHeight();
+  }
   // a read that failed (a blip, a 5xx) says so first, over what the last
   // read said, with Try again; a confirmed deploy waits by itself
   function renderComputer() {
@@ -454,19 +627,26 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     for (const key of fields.keys()) if (!told.some((n) => n.field && fieldKey(n) === key)) fields.delete(key);
     // the field the person is typing in keeps their focus through the redraw
     const typing = [...fields.values()].find((i) => i === document.activeElement);
-    const rows = [...[...own, ...(restart ? ["restart"] : [])].map(pageRow), ...told.filter((n) => !n.mustAnswer).map(noticeRow), ...refusals];
+    const docked = dockedOf(told);
+    const rising = docked && docked.id !== dockedId;
+    const rows = [...[...own, ...(restart ? ["restart"] : [])].map(pageRow), ...told.filter((n) => !n.mustAnswer && n !== docked).map(noticeRow), ...refusals];
     box.replaceChildren(...rows);
+    const card = drawDock(docked);
     const want = focusedNotice();
     if (typing) {
       typing.focus();
     } else if (want && autoFocused !== want) {
-      const target = rows.find((r) => r.dataset.id === want);
+      const target = [...rows, ...(card ? [card] : [])].find((r) => r.dataset.id === want);
       if (target) {
         autoFocused = want;
         target.scrollIntoView?.({ block: "nearest" });
         const hit = target.querySelector("input") ?? target.querySelector("button");
         hit?.focus?.();
       }
+    } else if (rising && card && (!document.activeElement || document.activeElement === document.body)) {
+      // a card that rises while nothing has the focus takes it (never from
+      // the chat's composer, a frame with the focus)
+      card.querySelector("input")?.focus?.();
     }
     // gone only from notices read as they are (a failed read shows none)
     if (want && !own.length && !pending.has(want) && !told.some((n) => n.id === want)) {
@@ -775,9 +955,12 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     };
     asks.replaceChildren(go);
   }
-  return { computerOf, prewake, renderComputer, restartComputer, computerSection, dispose: () => {
+  return { computerOf, prewake, renderComputer, restartComputer, computerSection, placeDock, dispose: () => {
     document.removeEventListener("visibilitychange", followVisibility);
     if (tick !== null) timers.clearTimeout(tick);
+    dockSized?.disconnect();
+    timers.clearTimeout(doneTimer);
+    timers.clearTimeout(leaveTimer);
     raised.disconnect();
     follow.dispose();
   } };

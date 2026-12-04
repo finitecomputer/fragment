@@ -1710,6 +1710,7 @@ pub fn shell_ui(s: &mut Suite, api: &Api) -> Result<()> {
     settings_race_ui(s, api, &mut b, &page, &session)?;
     settings_read_again_ui(s, &mut b, &page)?;
     notice_ui(s, &mut b, &page, &chat, &shots)?;
+    vault_dock_ui(s, api, &mut b, &page, &session, &chat, &shots)?;
     reasoning_ui(s, api, &mut b, &page, &session, &shots)?;
     home_ui(s, api, &mut b, &page, &me, &shots)?;
     one_route_ui(s, api, &mut b, &session)?;
@@ -5309,6 +5310,90 @@ fn notice_ui(s: &mut Suite, b: &mut Browser, page: &Page, chat: &str, shots: &st
     );
     b.viewport(page, 1280, 800, false)?;
     notice_late_ui(s, b, page, chat)
+}
+
+/// A Vault ask from the agent of the chat open (FIN-1056), as its owner
+/// sees it: its card docked over the chat, just above where they type,
+/// never in the band, the chat keeping room for it (`dock-at`, `dock`:
+/// frame-messages.js), in dark, light and a phone's width; Save from it
+/// says "Saved to your Vault" a moment, then the card goes and the chat's
+/// room closes. Starts and ends on settings, nothing asked.
+fn vault_dock_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &str, chat: &str, shots: &std::path::Path) -> Result<()> {
+    let wait = std::time::Duration::from_secs(30);
+    let name = "e2e-dock-github";
+    open_row(b, page, chat, wait)?;
+    let posted = shell(api, session, "POST", &format!("/api/f/{chat}/channels/chat"), Some(&json!({ "id": "vault-dock-ask", "body": { "text": format!("vault-ask-nowait {name} api.github.com Read your repos") } })), &[])?;
+    let card = format!("document.querySelector('#ask-dock:not([hidden]) .ask-card')?.innerText.includes({})", js(name));
+    let rose = b.until(page, &card, std::time::Duration::from_secs(120));
+    // where it is: over the chat's frame, its bottom just above the composer,
+    // the room under it as tall as it and its gap
+    let placed = |b: &mut Browser| -> Result<Value> {
+        let shell_side = b.eval(
+            page,
+            "(() => { const d = document.getElementById('ask-dock').getBoundingClientRect(); const f = [...document.querySelectorAll('#frames iframe')].find((f) => !f.hidden)?.getBoundingClientRect(); \
+             return { card: { left: d.left, right: d.right, top: d.top, bottom: d.bottom, height: d.height }, frame: f && { left: f.left, right: f.right, top: f.top }, \
+             inBand: !!document.querySelector('#computer-notices .computer-notice[data-kind=vault_ask]') }; })()",
+        )?;
+        let chat_side = b.eval_in_frame(page, chat, "(() => ({ say: document.getElementById('say').getBoundingClientRect().top, room: document.getElementById('dock').getBoundingClientRect().height }))()")?;
+        Ok(json!({ "shell": shell_side, "chat": chat_side }))
+    };
+    let fits = |v: &Value| {
+        let n = |p: &str| v.pointer(p).and_then(Value::as_f64).unwrap_or(f64::NAN);
+        let composer = n("/shell/frame/top") + n("/chat/say");
+        let gap = composer - n("/shell/card/bottom");
+        v.pointer("/shell/inBand") == Some(&Value::Bool(false))
+            && (0.0..=24.0).contains(&gap)
+            && n("/shell/card/left") >= n("/shell/frame/left") - 1.0
+            && n("/shell/card/right") <= n("/shell/frame/right") + 1.0
+            && n("/shell/card/top") >= n("/shell/frame/top")
+            && (n("/chat/room") - n("/shell/card/height")).abs() <= 16.0
+    };
+    // the room's transition runs 240 ms: a moment for it to settle
+    let mut seen = Value::Null;
+    let docked = rose && s.eventually(std::time::Duration::from_secs(5), || placed(b).map(|v| { let ok = fits(&v); seen = v; ok }).unwrap_or(false));
+    // each theme drawn once its colours' transitions are done
+    let settled = "new Promise((r) => setTimeout(() => r(true), 400))";
+    b.color_scheme(page, "dark")?;
+    b.eval(page, settled)?;
+    let _ = b.screenshot(page, &shots.join("vault-ask-docked-dark.png"));
+    b.color_scheme(page, "light")?;
+    b.eval(page, settled)?;
+    let _ = b.screenshot(page, &shots.join("vault-ask-docked-light.png"));
+    s.ok(
+        "an ask from the open chat's agent docks its card over that chat, just above where they type, never in the band, and the chat keeps room for it",
+        posted.status == 200 && docked,
+        &seen,
+    );
+    b.viewport(page, 390, 844, true)?;
+    let mut phone = Value::Null;
+    let narrow = s.eventually(std::time::Duration::from_secs(5), || placed(b).map(|v| { let ok = fits(&v); phone = v; ok }).unwrap_or(false));
+    let _ = b.screenshot(page, &shots.join("vault-ask-docked-390.png"));
+    s.ok("on a phone (390 px) too, above the composer and inside the chat", narrow, &phone);
+    b.viewport(page, 1280, 800, false)?;
+    // Save from it: said a moment, then gone, the chat's room closed
+    // what the dock showed, each change, and anything the page threw: a
+    // failure says what happened between the press and the card going
+    b.eval(page, "(() => { const box = document.getElementById('ask-dock'); const seen = window.__dock = []; const t0 = performance.now(); \
+                  const note = (what) => seen.push([Math.round(performance.now() - t0), what, box.hidden, box.innerText.slice(0, 50)]); \
+                  new MutationObserver(() => note('dom')).observe(box, { childList: true, subtree: true, attributes: true, attributeFilter: ['hidden', 'class'] }); \
+                  addEventListener('error', (e) => note(`error ${e.message}`)); addEventListener('unhandledrejection', (e) => note(`rejected ${e.reason}`)); return true; })()")?;
+    let typed = b.eval(page, "(() => { const i = document.querySelector('#ask-dock .ask-field input'); if (!i) return false; i.value = 'github_pat_e2e_dock'; i.dispatchEvent(new Event('input', { bubbles: true })); return i.type === 'password'; })()")?;
+    b.eval(page, "([...document.querySelectorAll('#ask-dock .ask-actions button')].find((x) => x.textContent === 'Save')?.click(), true)")?;
+    let said = b.until(page, "document.querySelector('#ask-dock:not([hidden]) .ask-done')?.innerText.includes('Saved to your Vault')", wait);
+    let _ = b.screenshot(page, &shots.join("vault-ask-docked-saved.png"));
+    let gone = b.until(page, "document.getElementById('ask-dock').hidden", wait);
+    let closed = s.eventually(std::time::Duration::from_secs(5), || b.eval_in_frame(page, chat, "document.getElementById('dock').getBoundingClientRect().height").ok().and_then(|v| v.as_f64()) == Some(0.0));
+    let vault = shell(api, session, "GET", "/api/vault", None, &[])?;
+    let kept = vault.text.contains(name);
+    s.ok(
+        "its field masked, Save from it says Saved to your Vault a moment, then the card goes and the chat's room closes; the secret is in their Vault",
+        typed == true && said && gone && closed && kept,
+        json!({ "typed": typed, "said": said, "gone": gone, "closed": closed, "vault": vault.body, "dock": b.eval(page, "window.__dock").unwrap_or(Value::Null) }),
+    );
+    shell(api, session, "DELETE", &format!("/api/vault/{name}"), None, &[])?;
+    b.eval(page, "(document.getElementById('settings').click(), true)")?;
+    b.until(page, "location.pathname === '/settings' && !!document.querySelector('#settings-data')", wait);
+    Ok(())
 }
 
 /// Where a held call waits: before it is sent (the platform has not had
