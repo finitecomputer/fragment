@@ -136,12 +136,23 @@ pub fn pin_at(path: &Path, addr: Option<Ipv4Addr>) -> std::io::Result<Pin> {
         None => (own, Pin::Unasked),
     };
     if next != text {
-        match std::fs::write(path, &next) {
+        match overwrite(path, &next) {
             Err(e) if e.raw_os_error() == Some(libc::EROFS) => bind_over(path, &next, Path::new(BOUND))?,
             written => written?,
         }
     }
     Ok(pin)
+}
+
+/// `text` over the file at `path`, in place, then the file cut to its
+/// length: never empty while every process reads it (a truncate first
+/// left a moment with no names, when a lookup would ask DNS: Codex on
+/// FIN-1065's PR). Opening a read-only mount for writing fails with EROFS.
+fn overwrite(path: &Path, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut f = std::fs::OpenOptions::new().write(true).open(path)?;
+    f.write_all(text.as_bytes())?;
+    f.set_len(text.len() as u64)
 }
 
 /// `text` written to `copy` (readable by all, as a hosts file is) and
@@ -221,11 +232,16 @@ pub fn query(id: u16, name: &str) -> Vec<u8> {
     q
 }
 
-/// The first A record answering `query` in `answer`, if `answer` is its
-/// reply. Bounded by `answer`'s length; anything malformed is no answer.
+/// The first A record for `query`'s own name in `answer`, if `answer` is
+/// its reply: a record of any other name (a CNAME's target, or anything a
+/// reply adds) is no answer for it, since its address would pin every
+/// platform name (Codex on FIN-1065's PR). Bounded by `answer`'s length;
+/// anything malformed is no answer.
 pub fn a_record(query: &[u8], answer: &[u8]) -> Option<Ipv4Addr> {
     let header = 12;
     let question = query.get(header..)?;
+    // the question's name, without its type and class
+    let name = question.get(..question.len().checked_sub(4)?)?;
     // its id, a reply (QR), no error (RCODE 0), and its own question
     if answer.get(..2)? != query.get(..2)? || answer.get(2)? & 0x80 == 0 || answer.get(3)? & 0x0f != 0 || answer.get(header..header + question.len())? != question {
         return None;
@@ -233,25 +249,31 @@ pub fn a_record(query: &[u8], answer: &[u8]) -> Option<Ipv4Addr> {
     let count = u16::from_be_bytes([*answer.get(6)?, *answer.get(7)?]);
     let mut i = header + question.len();
     for _ in 0..count {
-        // its name: a pointer, or labels to a zero or a pointer
-        loop {
+        // its owner: the question's when it points at it (offset 12) or
+        // spells it out whole; labels then a pointer, or a pointer
+        // elsewhere, are another name's
+        let start = i;
+        let ours = loop {
             let b = *answer.get(i)?;
             match b {
                 0 => {
                     i += 1;
-                    break;
+                    break answer.get(start..i)?.eq_ignore_ascii_case(name);
                 }
                 b if b & 0xc0 == 0xc0 => {
+                    let pointer = answer.get(i..i + 2)?;
                     i += 2;
-                    break;
+                    break i - start == 2 && pointer == [0xc0, 0x0c];
                 }
+                // the reserved label types (0x40, 0x80): malformed
+                b if b & 0xc0 != 0 => return None,
                 b => i += 1 + usize::from(b),
             }
-        }
+        };
         let fixed = answer.get(i..i + 10)?;
         let (kind, class, len) = (u16::from_be_bytes([fixed[0], fixed[1]]), u16::from_be_bytes([fixed[2], fixed[3]]), usize::from(u16::from_be_bytes([fixed[8], fixed[9]])));
         let data = answer.get(i + 10..i + 10 + len)?;
-        if kind == 1 && class == 1 && len == 4 {
+        if ours && kind == 1 && class == 1 && len == 4 {
             return Some(Ipv4Addr::new(data[0], data[1], data[2], data[3]));
         }
         i += 10 + len;
@@ -376,6 +398,10 @@ mod tests {
         assert!(std::fs::read_to_string(&path).unwrap().contains("11.9.0.1 api.fragment.internal"));
         assert_eq!(pin_at(&path, None).unwrap(), Pin::Unasked);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), DOCKERS);
+        // a re-pin to a shorter address leaves nothing of the longer one
+        pin_at(&path, Some(Ipv4Addr::new(111, 111, 111, 111))).unwrap();
+        pin_at(&path, Some(Ipv4Addr::new(1, 1, 1, 1))).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), pinned(DOCKERS, Ipv4Addr::new(1, 1, 1, 1)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -474,6 +500,23 @@ mod tests {
         other[1] ^= 1;
         assert_eq!(a_record(&q, &other), None);
         assert_eq!(a_record(&q, &reply(&query(0x1234, "model.fragment.internal"), 0, &[(1, &[1, 2, 3, 4])])), None);
+        // an A record of another name: a CNAME's target (a pointer past the
+        // question), another name spelled out, or labels then a pointer
+        let another = |owner: &[u8]| {
+            let mut r = reply(&q, 0, &[]);
+            r[6..8].copy_from_slice(&1u16.to_be_bytes());
+            r.extend_from_slice(owner);
+            r.extend_from_slice(&[0, 1, 0, 1, 0, 0, 0, 1, 0, 4, 6, 6, 6, 6]);
+            r
+        };
+        assert_eq!(a_record(&q, &another(&[0xc0, 0x20])), None);
+        assert_eq!(a_record(&q, &another(b"\x04evil\x07example\x00")), None);
+        assert_eq!(a_record(&q, &another(&[3, b'a', b'p', b'i', 0xc0, 0x10])), None);
+        // its own name spelled out, in any case, is its own
+        let spelled: Vec<u8> = q[12..q.len() - 4].iter().map(u8::to_ascii_uppercase).collect();
+        assert_eq!(a_record(&q, &another(&spelled)), Some(Ipv4Addr::new(6, 6, 6, 6)));
+        // a reserved label type: malformed
+        assert_eq!(a_record(&q, &another(&[0x40, 0])), None);
         // cut anywhere, or a length past its end: none, never a panic
         for n in 0..ok.len() {
             assert_eq!(a_record(&q, &ok[..n]), None, "cut at {n}");
