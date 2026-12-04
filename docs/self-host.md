@@ -307,7 +307,9 @@ The cell is configured with:
 - `WORKOS_CLIENT` (a secret binding): a client id of the door's config;
 - `WORKOS_KEY` (a secret binding): that client's secret, kept in the node's
   secrets backend as before; the door's config holds its SHA-256 alone;
-- no connection rows in its catalog: WorkOS Pipes stay absent on self-host.
+- `FRAGMENT_CONNECTION_TOKENS=vault`: its people's connection tokens kept
+  and refreshed in their Vaults (docs/secrets.md, "Their connections, on a
+  box"), since WorkOS Pipes stay absent on self-host.
 
 ### What the cell assumes of WorkOS, and how the door answers
 
@@ -321,7 +323,7 @@ The cell is configured with:
 | `access_token`, read unverified: `sid` (the session sign-out ends at WorkOS) and `auth_time` (a switch answered from a held session) | `signin.rs` `claims_of`, `answered_from_held` | none: no `sid`, so sign-out ends the platform's session alone and never visits the door; no `auth_time`, so a switch finishes as a sign-in |
 | Sign-out goes to `{api}/user_management/sessions/logout?session_id&return_to` | `auth.rs` `workos_logout` | never reached (no `sid`); answers a redirect to a client's own origin, for a session from before that names one |
 | No JWKS, organization or impersonation of WorkOS's is read | | nothing to answer |
-| Pipes: `/data-integrations/*`, `/user_management/users/*/data_providers` and `connected_accounts` | `keys.rs`, `connections.rs`, `computer.rs`, `registry/object/connection_signin.rs` | 404. The cell asks only when its catalog has a connection row, and a self-hosted box's has none |
+| Pipes: `/data-integrations/*`, `/user_management/users/*/data_providers` and `connected_accounts` | `keys.rs`, through `custody.rs` | 404. The cell asks Pipes only where it keeps tokens there; a box keeps them in its people's Vaults (`FRAGMENT_CONNECTION_TOKENS=vault`), so never asks |
 | The finite.computer move binds a person by their WorkOS user | `cell/src/migrations.rs` | off on self-host (unconfigured) |
 
 ### The flow
@@ -409,7 +411,9 @@ Rolling back).
   Connect provider (the door's own `provider` block) and vouched domains,
   the engine's socket, the code store (`url`, `org`, `key_file`), the
   models (a deployment config's `models`) and the file of each key they
-  name, and the state directory. Secrets are files it names, owner-only.
+  name, the connections it offers (`connections`: each row's client id
+  and the file of its secret), and the state directory. Secrets are files
+  it names, owner-only.
   A config without a provider or a code store is refused: a box runs no
   stand-in for either.
 - **`fragment-box run`** runs what `cargo xtask dev --runtime celld
@@ -418,12 +422,18 @@ Rolling back).
   the release's cell with computers on the krun engine (seams 1 and 2),
   on the release's pinned image, or one the config names in its place. No fake: no Workers AI (a slot left
   on it fails, and the start says which), no mail (celld has no mailer),
-  no Stripe, no WorkOS Pipes rows. The cell's `FRAGMENT_EGRESS_LOCAL` is
+  no Stripe, no WorkOS Pipes: the connections its config names
+  (`connections`, each a row the release ships in `deploy/providers/` and
+  the org's own OAuth client, its secret a file of the operator's put into
+  OpenBao) keep their tokens in their people's Vaults
+  (`FRAGMENT_CONNECTION_TOKENS=vault`; docs/self-host/connections.md). The cell's `FRAGMENT_EGRESS_LOCAL` is
   never set, `FRAGMENT_DEPLOY_ID` is the release's version, and test
   levers are off. It exits non-zero when its node stops unasked, so its
   unit restarts it. It ignores SIGINT from before anything starts, so a
   stop during the first start's pull stops it (celld's own handler) and
-  leaves nothing on the engine.
+  leaves nothing on the engine. It waits up to a minute for the
+  engine to answer its health (`ENGINE_WAIT`), as a fresh box's first
+  start, or one after a reboot, can come before the engine is ready.
 - **Its data** lives in the state directory, never in a release:
   `secrets/` (host secret, operator key, the door's secret and client
   secret, each made at the first start), `openbao/`, `node/` (the cell's
@@ -540,11 +550,13 @@ devices, and needs the browser on the tailnet.
   WorkOS. Dev on wrangler keeps the WorkOS fake.
 - **The e2e:** the `door` section (`crates/e2e/src/lanes/door.rs`, after
   `signin`) starts the node again shaped as a self-hosted box
-  (`Shape::Door`: the door's client and URL, no Pipes rows), with the
-  OpenID Connect fake
-  behind the door, strict and then shaped as tsidp, on either runtime. The
-  rest of the run signs people in through the WorkOS fake, whose levers
-  and Pipes the other sections drive.
+  (`Shape::Door`: the door's client and URL, its connections held in
+  Vaults), with the OpenID Connect fake behind the door, strict and then
+  shaped as tsidp, on either runtime. The `box-connections` section starts
+  it so too, and connects, swaps, refreshes and disconnects its people's
+  connections there, with no Pipes (FIN-883). The rest of the run signs
+  people in through the WorkOS fake, whose levers and Pipes the other
+  sections drive.
 - **The door's own tests** (`cargo test -p fragment-identity-door`):
   #1244's rules, the signature checks, the email rule, the sealed state,
   and the whole flow against the fake: valid, invalid, replay, restart.
@@ -824,7 +836,7 @@ app's own trust and tailnet).
 | Text models | OpenRouter on Finite's key, or Finite Private | an OpenAI-compatible endpoint and key for every slot (`cheap`, `medium`, `fallback`, `vision`, Deep), each priced; a slot left out falls back to Workers AI, which celld lacks. A deployment's `base_url` is https on a host name, no port; dev's models file takes this machine's `http://127.0.0.1:<port>` (seam 3) |
 | Semantic search (embeddings) | Workers AI bge-m3 | an OpenAI-compatible `/embeddings` endpoint, such as TEI (`models.embeddings`) |
 | Agents' paid tools (X, Firecrawl, fal, Browser Use, Perplexity, Places, xAI, ElevenLabs) | Finite's operator keys | its own key per row, or the row dropped |
-| Google connections | Finite's WorkOS Pipes and OAuth clients | its own OAuth client per provider in its own Pipes; redirect `https://<platform>/api/connections/<provider>/callback`; for Google, an internal Workspace app |
+| Connections (Google, Salesforce, Slack, …) | Finite's WorkOS Pipes and OAuth clients | its own OAuth app per provider, named in the box's `connections`; redirect `https://<platform>/api/connections/<provider>/callback`; for Google, an internal Workspace app (docs/self-host/connections.md). No Pipes: tokens in its people's Vaults, refreshed by the box |
 | Usage and credit | every call charged; guests and zero balances refused | no Stripe; `default_plan` `seat` or `seat_always_on`; `operators` grant credit; own keys still priced by the book |
 | Apps calling internal or tailnet services | public addresses only | blocked: 10/8, 192.168/16, 100.64/10 (the tailnet's), `.internal`, single-label names; only `FRAGMENT_EGRESS_LOCAL=allow` lifts it, which is never for a shared fleet. **A decision for an intranet** |
 | CLI | defaults to finite.chat | `fragment login --host https://<platform>`, or `FRAGMENT_HOST` |

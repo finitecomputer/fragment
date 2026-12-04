@@ -97,6 +97,23 @@ fn token(s: &str, max: usize) -> bool {
     (1..=max).contains(&s.len()) && s.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
+/// Whether `t` is a token a grant may hold (`tokens_of`'s rule):
+/// printable, no space, at most `TOKEN_MAX_BYTES`.
+pub fn token_ok(t: &str) -> bool {
+    token(t, TOKEN_MAX_BYTES)
+}
+
+/// A grant's `scope` as its provider joined it (`joined`, a space or a
+/// comma), held to what a grant may hold and spelled as its row spells
+/// them (`named`: `scopes_named`); none, an unbounded list.
+pub fn granted_scopes(scope: &str, joined: &str, named: &[String]) -> Option<Vec<String>> {
+    if scope.len() > SCOPES_MAX * (SCOPE_MAX_BYTES + 1) {
+        return None;
+    }
+    let split = if joined.is_empty() { " " } else { joined };
+    bounded(scope.split(split).filter(|s| !s.is_empty()).map(str::to_string).collect()).map(|s| spelled_as_asked(s, named))
+}
+
 pub fn check(o: &ConnectionOAuth) -> Result<(), String> {
     catalog::row_url(&o.authorize, true)?;
     catalog::row_url(&o.exchange, true)?;
@@ -420,6 +437,21 @@ impl Tokens {
     /// none, now, so Pipes refreshes it before its first use.
     pub fn expires_at(&self, now_ms: i64) -> String {
         crate::export::rfc3339(now_ms + i64::from(self.expires_in.unwrap_or(0)) * 1000)
+    }
+
+    /// These tokens as a Vault keeps them (a self-hosted box's custody:
+    /// `held_connections`), landed as `import`, labeled `label`, the
+    /// provider's account `identifier`.
+    pub fn held(&self, import: &crate::connection_accounts::Import, label: Option<&str>, identifier: Option<&str>) -> crate::held_connections::HeldImport {
+        crate::held_connections::HeldImport {
+            import: import.into(),
+            grant: crate::held_connections::Grant { access: self.access.clone(), refresh: self.refresh.clone() },
+            expires_in: self.expires_in,
+            scopes: self.scopes.clone(),
+            label: label.map(str::to_string),
+            identifier: identifier.map(str::to_string),
+            metadata: self.metadata.clone(),
+        }
     }
 
     /// WorkOS's documented connected-account import/update body. `account`
