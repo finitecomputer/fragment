@@ -623,6 +623,31 @@ everything since that backup.
 Operators also have the operators' page, at
 `https://chat.example.net/admin`, for people's plans and credit.
 
+## A public copy of an app
+
+Your box serves apps to your tailnet only. A person who wants people
+outside your organisation to see an app can copy it to Finite's hosted
+service, with their own account at `https://finite.chat`. Whether to
+do this is your organisation's choice, app by app. The copy is a
+separate app: its code and data live on Finite's service, not your
+box; later changes to one don't reach the other; and secrets the app
+holds don't come with it.
+
+On the person's laptop, with the Fragment CLI signed in to your box
+([install.md Step 12](install.md#step-12-first-sign-in-and-a-smoke-test)):
+
+```sh
+fragment sync <its full name> --dir ~/public/<label> --live   # the app as your box serves it
+rm -rf ~/public/<label>/.fragment                            # the copy is no longer the box's
+export FRAGMENT_HOST=https://finite.chat                     # this shell only
+fragment login                                               # once, as their finite.chat account
+fragment create <label> --visibility public                  # prints the copy's full name
+fragment deploy <the copy's full name> --dir ~/public/<label>
+```
+
+`FRAGMENT_HOST` points only that shell at Finite's service. Everywhere
+else the CLI still talks to your box.
+
 ## Keeping software up to date
 
 Once a month, in a quiet hour, after a backup:
