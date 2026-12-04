@@ -2267,6 +2267,14 @@
             "default": null,
             "description": "The JSON `post` sends (none: `{}`)."
           },
+          "done": {
+            "default": null,
+            "description": "What a client may say a moment once the post is taken (\"github\nsaved to your Vault\"), in the server's words. None: it says nothing\nof its own, or a word of its own (\"Done\").",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "field": {
             "default": false,
             "description": "A post that sends its notice's field (`Notice::field`): what the\nperson typed, as `value` beside `body`'s own fields. Empty, the\nclient posts nothing and says so.",

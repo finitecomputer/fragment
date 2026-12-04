@@ -101,6 +101,7 @@ bound Notice.mustAnswer default false
 bound Notice.text default null
 bound Notice.until default null
 bound NoticeAction.body default null
+bound NoticeAction.done default null
 bound NoticeAction.field default false
 bound NoticeAction.open default null
 bound NoticeAction.post default null
@@ -422,6 +423,7 @@ field Notice.text optional string|null
 field Notice.title required string
 field Notice.until optional Until|null
 field NoticeAction.body optional any
+field NoticeAction.done optional string|null
 field NoticeAction.field optional boolean
 field NoticeAction.label required string
 field NoticeAction.open optional string|null

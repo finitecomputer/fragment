@@ -2650,6 +2650,10 @@ the agent asking); a client may draw it in that agent's open chat, just
 above where the person types, rather than in its band (the shell does,
 over a chat that said where its composer is: frame-messages.js's
 `dock-at` and `dock`), and a client from before it shows it in the band.
+An action's `done`: what a client may say a moment once its post is
+taken, in the server's words (a Vault ask's Save to Vault: "<name> saved to
+your Vault"; its Allow: "<name> allowed"); a client from before it says
+nothing, or a word of its own.
 `image`: a picture beside its words (an old agent's), a platform path
 read with the person's credential; an `open` of a platform page opens
 in place. Their pages are told when notices change (`watch`'s `changed`).

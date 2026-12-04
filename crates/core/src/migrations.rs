@@ -1089,7 +1089,7 @@ pub fn include(m: &Move, bound: bool, now: i64) -> Outcome {
 /// own routes. `picture`: the roster has one, which the platform reads for
 /// them.
 pub fn offer(old: &str, name: &str, picture: bool, page: &str) -> Notice {
-    let post = |label: &str, verb: &str| NoticeAction { label: label.into(), post: Some(format!("/api/migrations/offers/{old}/{verb}")), body: None, open: None, field: false };
+    let post = |label: &str, verb: &str| NoticeAction { label: label.into(), post: Some(format!("/api/migrations/offers/{old}/{verb}")), body: None, open: None, field: false, done: None };
     // a nameless agent: "your agent", "Your agent" where a line starts
     let (name, lead) = match name.trim() {
         "" => ("your agent", "Your agent"),

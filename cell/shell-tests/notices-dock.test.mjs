@@ -2,8 +2,9 @@
 // the person's agents (`agent`: a Vault ask's) is drawn over that agent's
 // open chat, above its composer, where the chat said it keeps room
 // (`dock-at`), and the chat is told how tall a room to keep (`dock`); any
-// other stays in the band. It rises in once, a Save from it says so a
-// moment, and anything else folds it away; the chat's room closes after.
+// other stays in the band, docking once its agent's chat is opened. It
+// rises in once, a Save from it says so a moment in the server's words
+// (`done`), and anything else folds it away; the chat's room closes after.
 // The real `createComputer`, its page faked as far as the band and the
 // dock.
 // Run by `cargo xtask check` on the pinned Node (xtask/src/js_syntax.rs).
@@ -83,7 +84,7 @@ const ask = (o = {}) => ({
   detail: "Only github.com, api.github.com would receive it. dome gets a stand-in to send there, never the secret itself.",
   until: { at: Date.now() + 600_000, said: "Expires" },
   field: { placeholder: "Paste it here" },
-  actions: [{ label: "Save", post: ROUTE, body: { held: "none" }, field: true }, { label: "Decline", post: `${ROUTE}/decline`, body: {} }],
+  actions: [{ label: "Save to Vault", post: ROUTE, body: { held: "none" }, field: true, done: "github-readonly saved to your Vault" }, { label: "Decline", post: `${ROUTE}/decline`, body: {} }],
   ...o,
 });
 
@@ -147,7 +148,7 @@ test("an ask from the open chat's agent is docked above its composer, not in the
   assert.deepEqual(p.words(card).slice(0, 2), ["dome asks for github-readonly", "Read-only access to your GitHub"]);
   assert.ok(p.words(card).some((w) => w.startsWith("Expires in")), "its time");
   assert.ok(p.words(card).some((w) => w.startsWith("Only github.com, api.github.com would receive it")), "where it goes, in the server's words");
-  assert.deepEqual(p.buttons(card), ["Save", "Decline"], "the main answer first (drawn last, at the right)");
+  assert.deepEqual(p.buttons(card), ["Save to Vault", "Decline"], "the main answer first (drawn last, at the right)");
   // placed where the chat said, over its frame: 8 over the room's bottom
   assert.deepEqual(p.dockBox.style, { left: "70px", width: "560px", bottom: "128px" });
   // the room as tall as the card and its gap
@@ -186,7 +187,7 @@ test("Save from it posts the paste, says so a moment, then closes the chat's roo
   const p = page(t, [ask()]);
   p.render();
   p.dockBox.querySelector("input").value = "github_pat_x";
-  walk(p.dockBox).find((n) => n.tag === "button" && n.textContent === "Save").onclick();
+  walk(p.dockBox).find((n) => n.tag === "button" && n.textContent === "Save to Vault").onclick();
   assert.deepEqual([p.calls[0].path, p.calls[0].body], [ROUTE, { held: "none", value: "github_pat_x" }]);
   p.calls[0].ok({ id: "ae7a341ef9e1e6f9a645070bb874f1ae", state: "saved" });
   await settle();
@@ -196,7 +197,7 @@ test("Save from it posts the paste, says so a moment, then closes the chat's roo
   p.calls[1].ok({ notices: [] });
   await settle();
   p.render();
-  assert.deepEqual(p.words(p.dockBox), ["Saved to your Vault"]);
+  assert.deepEqual(p.words(p.dockBox), ["github-readonly saved to your Vault"], "the server's words, naming it");
   assert.equal(p.dockBox.hidden, false);
   p.c.tick(2_600);
   assert.ok(p.dockBox.children[0].classList.contains("leaving"), "it fades");
@@ -209,7 +210,7 @@ test("a read without it that lands before Save's own answer keeps it, busy, and 
   const p = page(t, [ask()]);
   p.render();
   p.dockBox.querySelector("input").value = "github_pat_x";
-  walk(p.dockBox).find((n) => n.tag === "button" && n.textContent === "Save").onclick();
+  walk(p.dockBox).find((n) => n.tag === "button" && n.textContent === "Save to Vault").onclick();
   // the change told the page first: its read, without the ask, lands
   p.shell.notices = [];
   p.render();
@@ -221,7 +222,38 @@ test("a read without it that lands before Save's own answer keeps it, busy, and 
   p.calls[1].ok({ notices: [] });
   await settle();
   p.render();
-  assert.deepEqual(p.words(p.dockBox), ["Saved to your Vault"]);
+  assert.deepEqual(p.words(p.dockBox), ["github-readonly saved to your Vault"], "the server's words, naming it");
+});
+
+test("one that came while its chat wasn't open waits in the band, and docks over that chat once it is opened", (t) => {
+  const p = page(t, [ask()]);
+  // settings opened: no chat says where (what was docked folds away)
+  p.shell.open = null;
+  p.render();
+  p.c.tick(200);
+  assert.equal(p.band.children.length, 1, "in the band, its title naming the agent");
+  assert.equal(p.dockBox.hidden, true);
+  // that agent's chat opened
+  p.shell.open = { frame: p.frames.chat, at: { left: 70, width: 560, bottom: 120 }, agents: [AGENT] };
+  p.render();
+  assert.equal(p.band.children.length, 0, "gone from the band");
+  assert.equal(p.dockBox.hidden, false);
+  assert.equal(p.dockBox.children[0].dataset.id, ASK);
+  assert.ok(p.dockBox.children[0].classList.contains("rising"), "it rises in there");
+  assert.deepEqual(p.dockBox.style, { left: "70px", width: "560px", bottom: "128px" });
+  assert.deepEqual(p.told.at(-1), ["chat", 188]);
+});
+
+test("an answer whose server says no words of its own says Done", async (t) => {
+  const p = page(t, [ask({ field: null, actions: [{ label: "Allow", post: ROUTE, body: { allow: true, held: "r1" } }, { label: "Decline", post: `${ROUTE}/decline`, body: {} }] })]);
+  p.render();
+  walk(p.dockBox).find((n) => n.tag === "button" && n.textContent === "Allow").onclick();
+  p.calls[0].ok({ id: "ae7a341ef9e1e6f9a645070bb874f1ae", state: "saved" });
+  await settle();
+  p.calls[1].ok({ notices: [] });
+  await settle();
+  p.render();
+  assert.deepEqual(p.words(p.dockBox), ["Done"]);
 });
 
 test("declined, expired or answered elsewhere, it folds away with nothing said", (t) => {
@@ -230,7 +262,7 @@ test("declined, expired or answered elsewhere, it folds away with nothing said",
   p.shell.notices = [];
   p.render();
   assert.ok(p.dockBox.children[0].classList.contains("leaving"));
-  assert.ok(!p.words(p.dockBox).includes("Saved to your Vault"));
+  assert.ok(!p.words(p.dockBox).some((w) => w.includes("saved to your Vault")));
   p.c.tick(200);
   assert.equal(p.dockBox.hidden, true);
   assert.deepEqual(p.told.at(-1), ["chat", 0]);

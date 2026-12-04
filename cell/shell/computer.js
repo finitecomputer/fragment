@@ -357,10 +357,10 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       failed.set(n.id, { said: refused ? e.message : "Couldn't do that. Try again.", refused, title: n.title, level: n.level });
     }
     // as a change told this page: only the cards whose rows it touched read again
-    // its main answer, taken, from the docked card: said there a moment as
-    // the read after it takes the card away (a read that still has it, or
-    // another card, says nothing of it)
-    if (dockedId === n.id && !failed.has(n.id) && a === (n.actions ?? [])[0]) doneSaid = { id: n.id, said: a.field ? "Saved to your Vault" : "Done" };
+    // its main answer, taken, from the docked card: said there a moment, in
+    // the server's words (`done`), as the read after it takes the card away
+    // (a read that still has it, or another card, says nothing of it)
+    if (dockedId === n.id && !failed.has(n.id) && a === (n.actions ?? [])[0]) doneSaid = { id: n.id, said: a.done ?? "Done" };
     await load(true).catch(() => {});
     pending.delete(n.id);
     if (focusedNotice() === n.id && !failed.has(n.id) && !(notices() ?? []).some((x) => x.id === n.id)) {
