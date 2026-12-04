@@ -33,11 +33,13 @@
     #cals label { display: flex; align-items: center; gap: .6rem; padding: .3rem 0; font-size: var(--text-sm); cursor: pointer; }
     #cals input[type=checkbox] { appearance: none; width: 1rem; height: 1rem; margin: 0; flex: none; border: 2px solid var(--c); border-radius: 4px; }
     #cals input[type=checkbox]:checked { background: var(--c) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 8.5l2.5 2.5L12 5.5' fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/100% no-repeat; }
-    #cals .account { margin-top: .9rem; color: var(--faint); font-size: .75rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    #cals .trouble { color: var(--danger); font-size: .75rem; }
-    #none { max-width: 26rem; margin: 4rem auto; padding: 0 1.5rem; text-align: center; color: var(--muted); }
-    #none h2 { color: var(--fg); }
-    #none pre { text-align: left; }
+    #cals .cal { padding: .15rem 0 .35rem; }
+    #cals .mirror { width: 100%; margin: 0 0 .1rem 1.6rem; width: calc(100% - 1.6rem); padding: .2rem .4rem; border-color: var(--line); color: var(--muted); font-size: .75rem; }
+    #cals .newcal { margin-top: .5rem; }
+    #cals .hint { margin: .9rem 0 0; color: var(--faint); font-size: .75rem; line-height: 1.4; }
+    #cals input:not([type]) { width: 100%; margin-top: .5rem; padding: .35rem .6rem; font-size: var(--text-sm); }
+    .card .trouble { color: var(--danger); }
+    .card .mirrored { color: var(--success); }
 
     /* day and week: a time gutter, a column a day */
     .days { display: grid; grid-template-columns: var(--gutter) repeat(var(--n), minmax(0, 1fr)); min-width: calc(var(--gutter) + var(--n) * 2.75rem); }
@@ -198,25 +200,14 @@
     const shown = () => new Map(calendars.filter((c) => c.shown).map((c) => [c.id, c]));
     const colorOf = (id) => calendars.find((c) => c.id === id)?.color ?? "#8a8a8a";
 
-    // ---- the live data: what the app keeps, read fresh for each range ----
+    // ---- the live data: its events, as they change, for the range shown ----
     let stopEvents = null;
-    let reading = 0;
-    async function load() {
+    function load() {
       const { from, to } = range();
       $("range").textContent = title();
       for (const b of document.querySelectorAll(".views button")) b.setAttribute("aria-pressed", String(b.dataset.view === view));
       stopEvents?.();
       stopEvents = fragment.live("events", { from, to }, (r) => { events = r.events; draw(); }, failed);
-      // fresh from each account: a run, whose answer the live query shows
-      const mine = ++reading;
-      status("Updating…");
-      try {
-        await fragment.call("refresh", { from, to });
-      } catch (e) {
-        if (mine === reading) status(e.message);
-        return;
-      }
-      setTimeout(() => mine === reading && status(""), 1500);
     }
     function status(s) { $("status").textContent = s; }
     function failed(e) { status(e?.message ?? String(e)); }
@@ -230,19 +221,8 @@
 
     // ---- drawing ----
     function draw() {
-      if (!calendars.length && !accounts.length) return nothing();
       if (view === "month") drawMonth();
       else drawDays();
-    }
-
-    function nothing() {
-      const box = el("div");
-      box.id = "none";
-      box.append(el("h2", null, "Lend this calendar your accounts"), el("p", null, "It shows every calendar of the Google and Microsoft accounts you lend it, side by side. In Settings → Connections, open Google and choose “Lend to an app…”, or from your computer:"));
-      const pre = el("pre");
-      pre.append(el("code", null, `fragment connection lend google ${location.hostname.split(".")[0]}`));
-      box.append(pre, el("p", null, "Then come back here: it reads them each time you look."));
-      $("grid").replaceChildren(box);
     }
 
     function eventsOn(day, cals) {
@@ -352,8 +332,9 @@
         const px = parseFloat(hour) || 48;
         const cals = shown();
         const firsts = days.flatMap((d) => eventsOn(d, cals).filter((e) => !e.allDay && e.end - e.start < DAY).map((e) => new Date(Math.max(e.start, d)).getHours()));
-        const now = days.some((d) => sameDay(d, Date.now())) ? Math.max(0, new Date().getHours() - 2) : 8;
-        const h = Math.min(now, firsts.length ? Math.min(...firsts) : now);
+        // the morning, or the day's first event if earlier; today, now too once the day is well on
+        let h = Math.min(8, ...firsts);
+        if (days.some((d) => sameDay(d, Date.now())) && new Date().getHours() > h + 8) h = new Date().getHours() - 2;
         $("grid").scrollTop = h * px;
       } else $("grid").scrollTop = keep;
     }
@@ -398,35 +379,65 @@
       return c;
     }
 
-    function mineDeclined(e) {
-      const me = calendars.find((c) => c.id === e.calendar)?.account;
-      return e.attendees?.some((a) => a.email === me && a.status === "declined");
-    }
+    const mineDeclined = () => false;
 
+    // Its calendars: each shown or not, its colour, and the Google account
+    // it mirrors to (one its owner lends it), or none; then a new one.
     function drawCals() {
       const box = $("cals");
       box.replaceChildren(el("h2", null, "Calendars"));
-      for (const a of accounts) {
-        box.append(el("div", "account", a.account));
-        if (a.error) box.append(el("div", "trouble", a.error));
-        for (const c of calendars.filter((c) => c.account === a.account && c.provider === a.provider)) {
-          const row = el("label");
-          const tick = Object.assign(el("input"), { type: "checkbox", checked: c.shown });
-          tick.style.setProperty("--c", c.color);
-          tick.onchange = () => fragment.call("show", { id: c.id, shown: tick.checked }).catch(failed);
-          row.append(tick, el("span", null, c.name));
-          box.append(row);
+      for (const c of calendars) {
+        const cal = el("div", "cal");
+        const row = el("label");
+        const tick = Object.assign(el("input"), { type: "checkbox", checked: c.shown });
+        tick.style.setProperty("--c", c.color);
+        tick.onchange = () => fragment.call("change_calendar", { id: c.id, shown: tick.checked }).catch(failed);
+        row.append(tick, el("span", null, c.name));
+        const to = el("select", "mirror");
+        to.setAttribute("aria-label", `Mirror ${c.name} to`);
+        to.append(Object.assign(el("option", null, "Not mirrored"), { value: "" }));
+        for (const a of accounts) to.append(Object.assign(el("option", null, `Mirror to ${a.label}`), { value: `${a.provider}\u001f${a.account}` }));
+        if (c.mirror && !accounts.some((a) => a.provider === c.mirror.provider && a.account === c.mirror.account)) {
+          to.append(Object.assign(el("option", null, `Mirror to ${c.mirror.label} (not lent now)`), { value: `${c.mirror.provider}\u001f${c.mirror.account}` }));
         }
+        to.value = c.mirror ? `${c.mirror.provider}\u001f${c.mirror.account}` : "";
+        to.hidden = !accounts.length && !c.mirror;
+        to.onchange = () => {
+          const [provider, account] = to.value.split("\u001f");
+          fragment.call("change_calendar", { id: c.id, mirror: to.value ? { provider, account } : null }).catch(failed);
+        };
+        cal.append(row, to);
+        box.append(cal);
+      }
+      const add = el("button", "soft newcal", "New calendar");
+      add.type = "button";
+      add.onclick = () => {
+        const field = Object.assign(el("input"), { placeholder: "Its name", maxLength: 80 });
+        add.replaceWith(field);
+        field.focus();
+        field.onkeydown = (e) => {
+          if (e.key === "Escape") return drawCals();
+          if (e.key !== "Enter" || !field.value.trim()) return;
+          fragment.call("add_calendar", { name: field.value.trim() }).catch(failed);
+        };
+        field.onblur = () => !field.value.trim() && drawCals();
+      };
+      box.append(add);
+      if (!accounts.length) {
+        const hint = el("p", "hint", "To mirror a calendar to Google, so its invitations go from there, lend it your Google account in Settings → Connections.");
+        box.append(hint);
       }
       // first time: the list open, so people see what is here
-      if (!drawCals.done && calendars.length && !matchMedia("(max-width: 720px)").matches) {
+      if (!drawCals.done && !matchMedia("(max-width: 720px)").matches) {
         drawCals.done = true;
         toggleCals(true);
       }
     }
+    // opened: the accounts lent it now, read again (a job: the list redraws as it lands)
     function toggleCals(on = $("cals").hidden) {
       $("cals").hidden = !on;
       $("calsButton").setAttribute("aria-pressed", String(on));
+      if (on) fragment.call("accounts", {}).catch(() => {});
     }
 
     // ---- cards ----
@@ -466,16 +477,15 @@
     const localInput = (t) => { const d = new Date(t - new Date(t).getTimezoneOffset() * 60_000); return d.toISOString().slice(0, 16); };
     const fromInput = (v) => new Date(v).getTime();
     const emails = (s) => s.split(/[\s,;]+/).map((x) => x.trim()).filter(Boolean);
-    const writable = () => calendars.filter((c) => c.writable !== false);
+    const writable = () => calendars;
 
     function compose({ start, end }, near, ev) {
       closeCard();
-      if (!writable().length) return status("Lend an account first");
       card = el("div", "card");
       const form = el("form");
       const name = Object.assign(el("input", "title"), { placeholder: "Add title", maxLength: 300, required: true });
       const which = el("select");
-      for (const c of writable().filter((c) => c.shown)) which.append(Object.assign(el("option", null, `${c.name} · ${c.account}`), { value: c.id }));
+      for (const c of writable().filter((c) => c.shown)) which.append(Object.assign(el("option", null, c.mirror ? `${c.name} · ${c.mirror.label}` : c.name), { value: c.id }));
       const from = Object.assign(el("input"), { type: "datetime-local", value: localInput(start), required: true });
       const to = Object.assign(el("input"), { type: "datetime-local", value: localInput(end), required: true });
       from.onchange = () => { const len = fromInput(to.value) - start; start = fromInput(from.value); to.value = localInput(start + Math.max(len, 15 * 60_000)); };
@@ -494,9 +504,8 @@
         if (bad) return (err.textContent = `${bad} isn't an email address`);
         save.disabled = true;
         try {
-          await fragment.call("add", { calendar: which.value, title: name.value.trim(), start: fromInput(from.value), end: fromInput(to.value), attendees: emails(guests.value), ...(where.value.trim() ? { location: where.value.trim() } : {}), tz });
+          await fragment.call("add", { calendar: Number(which.value), title: name.value.trim(), start: fromInput(from.value), end: fromInput(to.value), attendees: emails(guests.value), ...(where.value.trim() ? { location: where.value.trim() } : {}) });
           closeCard();
-          status("Adding…");
         } catch (e2) {
           err.textContent = e2.message;
           save.disabled = false;
@@ -520,26 +529,25 @@
       meta.append(el("div", null, when));
       if (e.location) meta.append(el("div", null, e.location));
       const on = el("div");
-      on.append(el("span", "dot"), document.createTextNode(cal ? `${cal.name} · ${cal.account}` : ""));
+      on.append(el("span", "dot"), document.createTextNode(cal?.name ?? ""));
       meta.append(on);
       if (e.attendees?.length) {
         const who = el("div", "who");
-        for (const a of e.attendees) {
-          const s = el("span", null, a.email);
-          if (a.status && a.status !== "needsAction") s.dataset.status = a.status;
-          who.append(s);
-        }
+        for (const a of e.attendees) who.append(el("span", null, a));
         meta.append(who);
       }
+      // where its mirror is
+      const mirrored = { sending: "Sending to Google…", yes: `On Google${cal?.mirror ? ` (${cal.mirror.label})` : ""}`, failed: `Not on Google: ${e.mirrorError ?? "it failed"}` }[e.mirrored];
+      if (mirrored) meta.append(el("div", e.mirrored === "failed" ? "trouble" : "mirrored", mirrored));
       card.append(meta);
       const err = el("div", "err");
       const acts = el("div", "acts");
-      if (cal?.writable !== false) {
+      {
         const del = el("button", "away", "Delete");
         del.type = "button";
         del.onclick = async () => {
           del.disabled = true;
-          try { await fragment.call("remove", { id: e.id }); closeCard(); status("Deleting…"); } catch (e2) { err.textContent = e2.message; del.disabled = false; }
+          try { await fragment.call("remove", { id: e.id }); closeCard(); } catch (e2) { err.textContent = e2.message; del.disabled = false; }
         };
         const invite = el("button", "soft", "Invite");
         invite.type = "button";
@@ -556,9 +564,8 @@
             if (!more.length) return;
             add.disabled = true;
             try {
-              await fragment.call("change", { id: e.id, attendees: [...new Set([...(e.attendees ?? []).map((a) => a.email), ...more])] });
+              await fragment.call("change", { id: e.id, attendees: [...new Set([...(e.attendees ?? []), ...more])] });
               closeCard();
-              status("Inviting…");
             } catch (e2) { err.textContent = e2.message; add.disabled = false; }
           };
         };

@@ -2413,7 +2413,9 @@ $("history-link").onclick = () => openHistory();
 // ---- the Schedules page (schedules-page.js): every scheduled job across
 // the person's own fragments, read-only, in the work area as History is ----
 const schedulesPage = createSchedulesPage($("schedules-page"), {
-  api, el, seg, art: (name) => iconOf(name), named, fragments: () => state.fragments, openApp, leaveSidebar,
+  api, el, seg, art: (name) => iconOf(name), named, fragments: () => state.fragments, openApp, leaveSidebar, labelOf,
+  frame: (name) => named(frameOf(framed(name), titleOf(name), name, { lends: true }), name, (t) => t, "aria-label"),
+  reload: () => load(true),
 });
 function openSchedules(push = true) {
   if (push) at(SCHEDULES);

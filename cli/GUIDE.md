@@ -227,10 +227,10 @@ lists their templates:
 - `calories`: a food log you tell what you ate; a text step logs it.
 - `doc`: a page of writing its readers leave notes on, paragraph by
   paragraph, in the margin (Notes on a page, below).
-- `calendar`: every calendar of the Google and Microsoft accounts its
-  owner lends it (`fragment connection lend google <app>`), by day, week
-  or month; add events and invite people, and find free time
-  (`fragment call <app> free`).
+- `calendar`: a person's calendar, and their agents': events by day,
+  week or month, free time (`fragment call <app> free`), and a calendar
+  mirrored to a Google account its owner lends it (`fragment connection
+  lend google <app>`), which sends its invitations. Schedules shows it.
 - `board`: an agent's designs side by side on one live canvas: pages at
   desktop, tablet and phone widths, and screenshots; a frame you change
   redraws on every open board. Its README.md, "Making frames (for

@@ -3,13 +3,13 @@
   "operations": {
     "calendars": {
       "kind": "query",
-      "description": "Every calendar of the accounts lent to this app, each with its colour and whether it is shown: {calendars: [{id, account, provider, name, color, shown, primary}], accounts: [{provider, account, error?}], synced}.",
+      "description": "Its calendars, each with its colour, whether it is shown, and the Google account it is mirrored to, if any: {calendars: [{id, name, color, shown, mirror: {provider, account, label} | null}], accounts: [{provider, account, label}]} (accounts: those lent to it, which a calendar may mirror to).",
       "role": "editor",
       "input": { "type": "object", "additionalProperties": false }
     },
     "events": {
       "kind": "query",
-      "description": "The events between from and to (ms since 1970, at most 62 days apart) on the shown calendars, as last refreshed: {events: [{id, calendar, title, start, end, allDay, location, attendees: [{email, status}], organizer}], synced}. Run refresh for the same range first to read them fresh.",
+      "description": "The events between from and to (ms since 1970, at most 62 days apart) on the shown calendars: {events: [{id, calendar, title, start, end, allDay, location, notes, attendees, mirrored: \"no\" | \"sending\" | \"yes\" | \"failed\", mirrorError?}]}.",
       "role": "editor",
       "input": {
         "type": "object",
@@ -20,7 +20,7 @@
     },
     "free": {
       "kind": "query",
-      "description": "The free stretches of at least minutes minutes between from and to (ms) across every shown calendar, within the working day hours (startHour to endHour, local to tz, an IANA name): {free: [{start, end}]}.",
+      "description": "The free stretches of at least minutes minutes between from and to (ms) across every shown calendar, within startHour to endHour where tz (an IANA name) is: {free: [{start, end}]}. All-day events take no time.",
       "role": "editor",
       "input": {
         "type": "object",
@@ -36,90 +36,124 @@
         }
       }
     },
-    "refresh": {
-      "kind": "job",
-      "description": "Reads every lent account's calendars, and their events between from and to (ms, at most 62 days apart), fresh from Google or Microsoft. Answers {calendars, events}: how many.",
-      "role": "editor",
-      "input": {
-        "type": "object",
-        "required": ["from", "to"],
-        "additionalProperties": false,
-        "properties": { "from": { "type": "integer", "minimum": 0 }, "to": { "type": "integer", "minimum": 0 } }
-      }
-    },
     "add": {
-      "kind": "job",
-      "description": "Adds an event to the calendar with this id (from calendars), from start to end (ms; allDay: whole days), and invites each of attendees by email: their calendars send the invitations. Answers the event.",
+      "kind": "mutation",
+      "description": "Adds an event to the calendar with this id, from start to end (ms; allDay: whole days), inviting attendees by email (a calendar mirrored to Google sends them invitations). Answers the event.",
       "role": "editor",
       "input": {
         "type": "object",
         "required": ["calendar", "title", "start", "end"],
         "additionalProperties": false,
         "properties": {
-          "calendar": { "type": "string", "minLength": 1, "maxLength": 400 },
+          "calendar": { "type": "integer", "minimum": 1 },
           "title": { "type": "string", "minLength": 1, "maxLength": 300 },
           "start": { "type": "integer", "minimum": 0 },
           "end": { "type": "integer", "minimum": 0 },
           "allDay": { "type": "boolean" },
           "location": { "type": "string", "maxLength": 300 },
           "notes": { "type": "string", "maxLength": 4000 },
-          "attendees": { "type": "array", "maxItems": 50, "items": { "type": "string", "minLength": 3, "maxLength": 254 } },
-          "tz": { "type": "string", "maxLength": 64 }
+          "attendees": { "type": "array", "maxItems": 50, "items": { "type": "string", "minLength": 3, "maxLength": 254 } }
         }
       }
     },
     "change": {
-      "kind": "job",
-      "description": "Changes the event with this id: its title, its time (start and end, ms), its place, or who is invited (attendees, the whole list). Invitees are told. Answers the event.",
+      "kind": "mutation",
+      "description": "Changes the event with this id: what is given (its calendar, title, time, place, notes, or who is invited: attendees, the whole list). Answers the event.",
       "role": "editor",
       "input": {
         "type": "object",
         "required": ["id"],
         "additionalProperties": false,
         "properties": {
-          "id": { "type": "string", "minLength": 1, "maxLength": 1200 },
+          "id": { "type": "integer", "minimum": 1 },
+          "calendar": { "type": "integer", "minimum": 1 },
           "title": { "type": "string", "minLength": 1, "maxLength": 300 },
           "start": { "type": "integer", "minimum": 0 },
           "end": { "type": "integer", "minimum": 0 },
+          "allDay": { "type": "boolean" },
           "location": { "type": "string", "maxLength": 300 },
-          "attendees": { "type": "array", "maxItems": 50, "items": { "type": "string", "minLength": 3, "maxLength": 254 } },
-          "tz": { "type": "string", "maxLength": 64 }
+          "notes": { "type": "string", "maxLength": 4000 },
+          "attendees": { "type": "array", "maxItems": 50, "items": { "type": "string", "minLength": 3, "maxLength": 254 } }
         }
       }
     },
     "remove": {
-      "kind": "job",
-      "description": "Deletes the event with this id from its calendar; its invitees are told it is cancelled. Answers {id}.",
+      "kind": "mutation",
+      "description": "Deletes the event with this id (from its mirror too: its invitees are told it is cancelled). Answers {id}.",
+      "role": "editor",
+      "input": { "type": "object", "required": ["id"], "additionalProperties": false, "properties": { "id": { "type": "integer", "minimum": 1 } } }
+    },
+    "add_calendar": {
+      "kind": "mutation",
+      "description": "Adds a calendar with this name (and colour, #rrggbb). Answers it.",
       "role": "editor",
       "input": {
         "type": "object",
-        "required": ["id"],
+        "required": ["name"],
         "additionalProperties": false,
-        "properties": { "id": { "type": "string", "minLength": 1, "maxLength": 1200 } }
+        "properties": { "name": { "type": "string", "minLength": 1, "maxLength": 80 }, "color": { "type": "string", "minLength": 7, "maxLength": 7 } }
       }
     },
-    "show": {
+    "change_calendar": {
       "kind": "mutation",
-      "description": "Shows or hides the calendar with this id, and sets its colour (#rrggbb). Answers {id, shown, color}.",
+      "description": "Changes the calendar with this id: its name, its colour (#rrggbb), whether it is shown, or the Google account it mirrors to ({provider, account} from calendars' accounts; null: none). Mirroring starts with its events from now on. Answers it.",
       "role": "editor",
       "input": {
         "type": "object",
         "required": ["id"],
         "additionalProperties": false,
         "properties": {
-          "id": { "type": "string", "minLength": 1, "maxLength": 400 },
+          "id": { "type": "integer", "minimum": 1 },
+          "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+          "color": { "type": "string", "minLength": 7, "maxLength": 7 },
           "shown": { "type": "boolean" },
-          "color": { "type": "string", "minLength": 7, "maxLength": 7 }
+          "mirror": {
+            "type": ["object", "null"],
+            "required": ["provider", "account"],
+            "additionalProperties": false,
+            "properties": { "provider": { "type": "string", "maxLength": 32 }, "account": { "type": "string", "maxLength": 200 } }
+          }
         }
       }
     },
-    "keep": {
+    "remove_calendar": {
       "kind": "mutation",
-      "description": "The refresh job's: keeps what it read (calendars, and the events of from to to) in place of what was kept. Not for agents or people.",
+      "description": "Deletes the calendar with this id and its events (from its mirror too). Its last calendar stays. Answers {id}.",
       "role": "editor",
-      "input": { "type": "object", "required": ["read"], "additionalProperties": false, "properties": { "read": { "type": "object" } } }
+      "input": { "type": "object", "required": ["id"], "additionalProperties": false, "properties": { "id": { "type": "integer", "minimum": 1 } } }
+    },
+    "accounts": {
+      "kind": "job",
+      "description": "Reads which Google accounts its owner lends it now (Settings → Connections), which a calendar may mirror to. Answers how many.",
+      "role": "editor",
+      "input": { "type": "object", "additionalProperties": false }
+    },
+    "mirror": {
+      "kind": "job",
+      "description": "The outbox's trigger: sends one event's change to the Google calendar its calendar mirrors to. Not for agents or people.",
+      "role": "editor",
+      "input": { "type": "object" }
+    },
+    "pending": {
+      "kind": "query",
+      "description": "The mirror job's: one event as it is to be sent. Not for agents or people.",
+      "role": "editor",
+      "input": { "type": "object", "required": ["id"], "additionalProperties": false, "properties": { "id": { "type": "integer", "minimum": 1 } } }
+    },
+    "mirrored": {
+      "kind": "mutation",
+      "description": "The mirror job's: what came of sending an event. Not for agents or people.",
+      "role": "editor",
+      "input": { "type": "object", "required": ["id", "version"], "additionalProperties": false, "properties": { "id": { "type": "integer" }, "version": { "type": "integer" }, "remote": { "type": "string", "maxLength": 1200 }, "gone": { "type": "boolean" }, "error": { "type": "string", "maxLength": 500 } } }
+    },
+    "keep_accounts": {
+      "kind": "mutation",
+      "description": "The accounts job's: the accounts lent now. Not for agents or people.",
+      "role": "editor",
+      "input": { "type": "object", "required": ["accounts"], "additionalProperties": false, "properties": { "accounts": { "type": "array", "maxItems": 20, "items": { "type": "object" } } } }
     }
   },
-  "channels": { "changes": { "read": "editor" } },
-  "meta": { "title": "Calendar", "description": "Every calendar you connect, in one place: by day, week or month. Add events and invite people; your agent sees and changes the same." }
+  "channels": { "outbox": { "read": "editor" } },
+  "triggers": [{ "channel": "outbox", "run": "mirror" }],
+  "meta": { "title": "Calendar", "description": "Your calendar, and your agents': by day, week or month. Add events and invite people; mirror a calendar to Google so its invitations go out from there." }
 }
