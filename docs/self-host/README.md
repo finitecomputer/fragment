@@ -26,6 +26,10 @@ Read the guides in this order:
    Salesforce and Slack, with apps you create in your own accounts.
    Optional, and any time after the install.
 
+Each release of Fragment for your Macs is on
+[github.com/finitecomputer/fragment-in-a-box/releases](https://github.com/finitecomputer/fragment-in-a-box/releases).
+To be emailed each new one, choose **Watch → Custom → Releases** there.
+
 ## What you get
 
 - **Fragment on your own hardware.** Your people's chats, agents, apps
