@@ -68,7 +68,8 @@ const DEFAULT_PLAN: &str = "seat";
 ///   `node/.celld/dev`, the release's cell linked in as `node/cell`;
 /// - `logs/`: each start's node log;
 /// - `asleep-at-stop.json`: whose computers the last stop put to sleep, until
-///   a start wakes them (`stop`, `wake_slept`), and its lock.
+///   a start wakes them (`stop`, `wake_slept`), and its lock;
+/// - `run.lock`: held by the one `run` on it (`hold_run`).
 ///
 /// Back all of it up, with the box stopped. Only `logs/` can be lost.
 pub struct State {
@@ -93,6 +94,31 @@ impl State {
     }
     pub fn asleep_at_stop(&self) -> PathBuf {
         self.root.join("asleep-at-stop.json")
+    }
+    pub fn run_lock(&self) -> PathBuf {
+        self.root.join("run.lock")
+    }
+
+    /// One `run` at a time on this state (FIN-1069): its lock, held while
+    /// the returned file is, or why not. A second run beside a running box
+    /// would share its data (a second OpenBao and celld on it), and its
+    /// cleanup removes every computer on the engine named for this state's
+    /// node: the running box's. So it is refused before anything starts or
+    /// is armed to clean up, never waited on. The lock goes with its
+    /// process however it ends, so a start after a crash takes it; its
+    /// file is closed across exec, so celld and OpenBao never hold it.
+    pub fn hold_run(&self) -> Result<fs::File> {
+        let path = self.run_lock();
+        let f = fs::OpenOptions::new().create(true).truncate(false).write(true).mode(0o600).open(&path).with_context(|| format!("open {}", path.display()))?;
+        match f.try_lock() {
+            Ok(()) => Ok(f),
+            Err(fs::TryLockError::WouldBlock) => anyhow::bail!(
+                "another fragment-box runs on {} (it holds {}): two would share its data, and this one's cleanup would remove the other's computers. Stop, start and restart Fragment with systemctl",
+                self.root.display(),
+                path.display()
+            ),
+            Err(fs::TryLockError::Error(e)) => Err(e).with_context(|| format!("lock {}", path.display())),
+        }
     }
 
     /// Makes its directories, refusing a state directory inside a release
@@ -416,6 +442,8 @@ pub fn takes_egress_services(celld: &Path, settings: &[(String, String)]) -> Res
 pub fn run(config: &Config, release: &Release) -> Result<()> {
     let state = State { root: config.state_dir.clone() };
     state.prepare(release)?;
+    // held until the run ends: before anything starts or cleans up
+    let _running = state.hold_run()?;
     let tools = celld_tools(config, release)?;
     for slot in &config.workers_ai_slots {
         println!("fragment-box: models.{slot} is left on Workers AI, which no box has: each call to it fails");
