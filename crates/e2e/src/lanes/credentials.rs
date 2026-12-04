@@ -1535,7 +1535,7 @@ pub(super) fn uses_checks(s: &mut Suite, api: &Api, owner: &crate::Keys, id: &st
 /// The checks `vault_ask_checks` makes (FIN-466, an agent asks), as a run
 /// without the stub or the fakes skips them.
 pub(super) const VAULT_ASK_CHECKS: &[&str] = &[
-    "an agent's `fragment vault ask` is a card on its person's notices: who asks for what, why, where it goes, a masked field, Save and Decline, and its deep link serves the shell; a client that draws no field is sent Open (that link) and Decline in their place",
+    "an agent's `fragment vault ask` is a card on its person's notices: who asks for what, why, where it goes, a masked field, Save to Vault (with what to say once it is taken, naming it) and Decline, and its deep link serves the shell; a client that draws no field is sent Open (that link) and Decline in their place",
     "no one else is shown it or answers it: another person's notices hold none, and their answer finds no ask",
     "an empty answer is refused and leaves it waiting",
     "its person's paste saves it: the agent's CLI is told so, with its stand-in, never the value; the card is gone",
@@ -1600,7 +1600,8 @@ pub(super) fn vault_ask_checks(
             && card["detail"].as_str().is_some_and(|d| d.contains(&format!("Only {host} would receive it")) && d.contains("never the secret itself"))
             && card["field"]["placeholder"].is_string()
             && actions.len() == 2
-            && actions[0]["label"] == "Save"
+            && actions[0]["label"] == "Save to Vault"
+            && actions[0]["done"].as_str().is_some_and(|d| d.ends_with("saved to your Vault"))
             && actions[0]["field"] == true
             && actions[0]["body"] == json!({ "held": "none" })
             && actions[1]["label"] == "Decline"

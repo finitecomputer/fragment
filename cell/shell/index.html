@@ -95,6 +95,10 @@
       <!-- the open chat's delegation threads, a line each (threads.js) -->
       <div class="threads" id="threads" hidden></div>
       <div class="frames" id="frames"></div>
+      <!-- a notice about one of their agents (a Vault ask's), over that
+           agent's open chat, above where they type to it (computer.js
+           `drawDock`; FIN-1056): the platform's own, never the chat's -->
+      <div class="ask-dock" id="ask-dock" role="region" aria-label="Asked of you" aria-live="polite" hidden></div>
       <section class="page" id="settings-page" hidden></section>
       <section class="page" id="apps-page" hidden></section>
       <section class="page" id="brains-page" hidden></section>

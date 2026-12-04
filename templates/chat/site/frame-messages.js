@@ -69,6 +69,18 @@ export const MESSAGES = Object.freeze({
     fields: "{}",
     says: "The person's message was sent there: a chat they archived is unarchived (`PUT /api/fragments/{name}/archived`), back in their sidebar.",
   },
+  dockAt: {
+    kind: "dock-at",
+    from: "a chat → the shell, once its owner's shell answered `agents`",
+    fields: "{left, width, bottom}",
+    says: "Where the room above its composer is, in its frame's pixels (`bottom` up from the frame's bottom edge), again whenever it moves: the shell draws a card of the chat's agent there (a Vault ask's, FIN-1056), on its own page over the frame, never in it.",
+  },
+  dock: {
+    kind: "dock",
+    from: "the shell → that chat",
+    fields: "{height}",
+    says: "How tall a room to keep above its composer (0: none), under the shell's card: its messages scroll above it.",
+  },
   forgetDraft: {
     kind: "forget-draft",
     from: "the shell → each chat, before signing out",
