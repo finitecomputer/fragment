@@ -411,7 +411,9 @@ Rolling back).
   Connect provider (the door's own `provider` block) and vouched domains,
   the engine's socket, the code store (`url`, `org`, `key_file`), the
   models (a deployment config's `models`) and the file of each key they
-  name, and the state directory. Secrets are files it names, owner-only.
+  name, the connections it offers (`connections`: each row's client id
+  and the file of its secret), and the state directory. Secrets are files
+  it names, owner-only.
   A config without a provider or a code store is refused: a box runs no
   stand-in for either.
 - **`fragment-box run`** runs what `cargo xtask dev --runtime celld
@@ -420,7 +422,11 @@ Rolling back).
   the release's cell with computers on the krun engine (seams 1 and 2),
   on the release's pinned image, or one the config names in its place. No fake: no Workers AI (a slot left
   on it fails, and the start says which), no mail (celld has no mailer),
-  no Stripe, no WorkOS Pipes rows. The cell's `FRAGMENT_EGRESS_LOCAL` is
+  no Stripe, no WorkOS Pipes: the connections its config names
+  (`connections`, each a row the release ships in `deploy/providers/` and
+  the org's own OAuth client, its secret a file of the operator's put into
+  OpenBao) keep their tokens in their people's Vaults
+  (`FRAGMENT_CONNECTION_TOKENS=vault`; docs/self-host/connections.md). The cell's `FRAGMENT_EGRESS_LOCAL` is
   never set, `FRAGMENT_DEPLOY_ID` is the release's version, and test
   levers are off. It exits non-zero when its node stops unasked, so its
   unit restarts it. It ignores SIGINT from before anything starts, so a
@@ -830,7 +836,7 @@ app's own trust and tailnet).
 | Text models | OpenRouter on Finite's key, or Finite Private | an OpenAI-compatible endpoint and key for every slot (`cheap`, `medium`, `fallback`, `vision`, Deep), each priced; a slot left out falls back to Workers AI, which celld lacks. A deployment's `base_url` is https on a host name, no port; dev's models file takes this machine's `http://127.0.0.1:<port>` (seam 3) |
 | Semantic search (embeddings) | Workers AI bge-m3 | an OpenAI-compatible `/embeddings` endpoint, such as TEI (`models.embeddings`) |
 | Agents' paid tools (X, Firecrawl, fal, Browser Use, Perplexity, Places, xAI, ElevenLabs) | Finite's operator keys | its own key per row, or the row dropped |
-| Google connections | Finite's WorkOS Pipes and OAuth clients | its own OAuth client per provider in its own Pipes; redirect `https://<platform>/api/connections/<provider>/callback`; for Google, an internal Workspace app |
+| Connections (Google, Salesforce, Slack, …) | Finite's WorkOS Pipes and OAuth clients | its own OAuth app per provider, named in the box's `connections`; redirect `https://<platform>/api/connections/<provider>/callback`; for Google, an internal Workspace app (docs/self-host/connections.md). No Pipes: tokens in its people's Vaults, refreshed by the box |
 | Usage and credit | every call charged; guests and zero balances refused | no Stripe; `default_plan` `seat` or `seat_always_on`; `operators` grant credit; own keys still priced by the book |
 | Apps calling internal or tailnet services | public addresses only | blocked: 10/8, 192.168/16, 100.64/10 (the tailnet's), `.internal`, single-label names; only `FRAGMENT_EGRESS_LOCAL=allow` lifts it, which is never for a shared fleet. **A decision for an intranet** |
 | CLI | defaults to finite.chat | `fragment login --host https://<platform>`, or `FRAGMENT_HOST` |
