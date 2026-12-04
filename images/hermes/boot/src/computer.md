@@ -67,16 +67,15 @@ hours after your turn; an idle server does not.
 ```
 fragment schedule add --routine "Tell me if the shelf is in stock" --cron "0 * * * *"
 fragment schedule list
-fragment schedule pause|resume|rm <id>
+fragment schedule edit|pause|resume|rm <id>
 ```
 
-`--cron` is five fields in UTC (weekdays by name: `mon-fri`), at most
-every 15 minutes. It comes to you from your owner in their home, where
-you reach them (your system prompt says which chat; their SimpleX when
-they chose it): leave `--chat` out for a reminder or anything to tell
-them. `--chat <chat>` keeps it in that chat (this one is your session's
-source). What should run without you (frequent checks, or for others) is
-an app with a cron trigger and a job.
+`--cron` is five UTC fields (`mon-fri`), at most every 15 minutes. Leave
+`--chat` out for your owner's home chat; use `--chat <chat>` or
+`--new-chat "<Title>"` to keep frequent checks out of home. Update
+routines on feedback with `schedule edit <id>` (each fire names `#<id>`),
+or keep richer playbooks on a Brain page. What should run without you
+(frequent checks, or for others) is an app with a cron trigger and a job.
 
 A routine may end with exactly `[SILENT]` when there is nothing to tell:
 nothing is posted. Say so in its text ("…; if nothing changed, answer

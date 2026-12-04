@@ -935,8 +935,39 @@ enum ScheduleCmd {
         routine: Option<String>,
         /// An agent's routine: the chat it is done in, one the agent is in;
         /// none, its owner's home (where it reaches them as it fires)
-        #[arg(long, requires = "routine")]
+        #[arg(long, requires = "routine", conflicts_with = "new_chat")]
         chat: Option<String>,
+        /// An agent's routine: create a new dedicated chat with this title
+        /// (with the agent added) so recurring runs stay out of your home chat
+        #[arg(long, value_name = "TITLE", requires = "routine", conflicts_with = "chat")]
+        new_chat: Option<String>,
+    },
+    /// Edit one in place: change its cadence, routine text, target chat, or record
+    Edit {
+        /// [FRAGMENT] ID
+        #[arg(num_args = 1..=2, value_names = ["FRAGMENT", "ID"], required = true)]
+        args: Vec<String>,
+        /// New cron expression (five fields in UTC, at most every 15 minutes)
+        #[arg(long)]
+        cron: Option<String>,
+        /// New channel (for non-routine schedules)
+        #[arg(long, conflicts_with_all = ["routine", "chat", "new_chat", "home"])]
+        channel: Option<String>,
+        /// New record body as JSON (for non-routine schedules)
+        #[arg(long, conflicts_with_all = ["routine", "chat", "new_chat", "home"])]
+        record: Option<String>,
+        /// Updated routine instructions (keeps the existing chat unless --chat/--new-chat/--home is given)
+        #[arg(long)]
+        routine: Option<String>,
+        /// Move a routine to this chat (bare label or full name)
+        #[arg(long, conflicts_with_all = ["new_chat", "home"])]
+        chat: Option<String>,
+        /// Create a new dedicated chat with this title and move the routine there
+        #[arg(long, value_name = "TITLE", conflicts_with_all = ["chat", "home"])]
+        new_chat: Option<String>,
+        /// Move a routine back to its owner's home chat (clears its pinned chat)
+        #[arg(long)]
+        home: bool,
     },
     /// List them: each one's id, schedule, channel and record
     List {
@@ -1000,11 +1031,53 @@ fn scheduled_record(channel: Option<String>, record: Option<String>, routine: Op
 /// `fragment schedule pause|resume [FRAGMENT] ID`.
 fn set_schedule(c: &api::Client, j: bool, args: Vec<String>, paused: bool) -> Result<()> {
     let (fragment, id) = fragment_and(c.agent(), args, if paused { "pause" } else { "resume" })?;
-    let v = c.call(c.put_json(&format!("/api/f/{fragment}/schedules/{}", encode_q(&id)), &fragment_proto::SetSchedule { paused })?)?;
+    let body = fragment_proto::SetSchedule { paused: Some(paused), ..Default::default() };
+    let v = c.call(c.put_json(&format!("/api/f/{fragment}/schedules/{}", encode_q(&id)), &body)?)?;
     json_exit(j, &v);
     let s: fragment_proto::Schedule = serde_json::from_value(v["schedule"].clone()).map_err(|e| anyhow!("the platform's schedule: {e}"))?;
     print_schedule(&s);
     Ok(())
+}
+
+/// Derives a valid fragment label from a dedicated routine chat title.
+fn routine_chat_label(title: &str) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = true;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash && !slug.is_empty() {
+            slug.push('-');
+            prev_dash = true;
+        }
+        if slug.len() >= 28 {
+            break;
+        }
+    }
+    let trimmed = slug.trim_matches('-').to_string();
+    if trimmed.is_empty() { "routine".to_string() } else { trimmed }
+}
+
+/// Creates a dedicated private chat fragment titled `title` with `agent_fragment`'s
+/// identity already added as editor, returning its full fragment name.
+fn create_routine_chat(c: &api::Client, agent_fragment: &str, title: &str) -> Result<String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return Err(usage("--new-chat needs a non-empty title"));
+    }
+    let status: FragmentStatus = c.call_as(c.get(&format!("/api/f/{agent_fragment}/status"))?)?;
+    let label = routine_chat_label(title);
+    let req = fragment_proto::CreateFragment {
+        name: String::new(),
+        label: Some(label),
+        visibility: Some(Visibility::Members),
+        template: Some("chat".into()),
+        title: Some(title.to_string()),
+        agent: Some(status.npub),
+    };
+    let created: Created = c.call_as(c.post_json("/api/fragments", &req)?)?;
+    Ok(created.name)
 }
 
 /// A schedule as `fragment schedule` prints it.
@@ -3267,15 +3340,70 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Schedule { sub } => match sub {
-            ScheduleCmd::Add { fragment, cron, channel, record, routine, chat } => {
+            ScheduleCmd::Add { fragment, cron, channel, record, routine, chat, new_chat } => {
                 let fragment = schedule_fragment(c.agent(), fragment, "add")?;
-                let (channel, record) = scheduled_record(channel, record, routine, chat)?;
+                let resolved_chat = match (chat, new_chat) {
+                    (Some(ch), None) => Some(c.fragment(&ch)?),
+                    (None, Some(title)) => Some(create_routine_chat(&c, &fragment, &title)?),
+                    _ => None,
+                };
+                let (channel, record) = scheduled_record(channel, record, routine, resolved_chat.clone())?;
                 let v: fragment_proto::ScheduleAdded = c.call_as(c.post_json(&format!("/api/f/{fragment}/schedules"), &fragment_proto::AddSchedule { cron, channel, record })?)?;
                 json_exit(j, &v);
                 println!("{} schedule #{} on {fragment}: {}, on {}", if v.replayed { "already had" } else { "added" }, v.schedule.id, v.schedule.said, v.schedule.channel);
+                if let Some(ch) = resolved_chat {
+                    println!("chat {ch}");
+                }
                 if let Some(at) = v.schedule.next_at {
                     println!("next {}", chrono_like(at.max(0) as u64 / 1000));
                 }
+            }
+            ScheduleCmd::Edit { args, cron, channel, record, routine, chat, new_chat, home } => {
+                let (fragment, id) = fragment_and(c.agent(), args, "edit")?;
+                let routine_edit = routine.is_some() || chat.is_some() || new_chat.is_some() || home;
+                if !routine_edit && cron.is_none() && channel.is_none() && record.is_none() {
+                    return Err(usage("say what to change: --cron, --routine, --chat, --new-chat, --home, --channel, or --record"));
+                }
+                let body = if routine_edit {
+                    let list: fragment_proto::ScheduleList = c.call_as(c.get(&format!("/api/f/{fragment}/schedules"))?)?;
+                    let numeric_id: i64 = id.parse().map_err(|_| usage(format!("a schedule's id is a number, not {id:?}")))?;
+                    let current = list
+                        .schedules
+                        .into_iter()
+                        .find(|s| s.id == numeric_id)
+                        .ok_or_else(|| anyhow!("no schedule #{id} on {fragment}"))?;
+                    let mut obj = match current.record {
+                        Value::Object(map) if map.get("kind").and_then(Value::as_str) == Some("routine") => map,
+                        _ if routine.is_some() => {
+                            let mut map = serde_json::Map::new();
+                            map.insert("kind".into(), json!("routine"));
+                            map
+                        }
+                        _ => return Err(usage(format!("schedule #{id} is not a routine; pass --routine or --record instead"))),
+                    };
+                    if let Some(text) = routine {
+                        obj.insert("text".into(), json!(text));
+                    }
+                    if home {
+                        obj.remove("chat");
+                    } else if let Some(ch) = chat {
+                        obj.insert("chat".into(), json!(c.fragment(&ch)?));
+                    } else if let Some(title) = new_chat {
+                        obj.insert("chat".into(), json!(create_routine_chat(&c, &fragment, &title)?));
+                    }
+                    let target_channel = if current.channel == "tasks" { None } else { Some("tasks".to_string()) };
+                    fragment_proto::SetSchedule { paused: None, cron, channel: target_channel, record: Some(Value::Object(obj)) }
+                } else {
+                    let parsed_record = match record {
+                        Some(raw) => Some(serde_json::from_str(&raw).map_err(|e| usage(format!("--record is the record's body as JSON: {e}")))?),
+                        None => None,
+                    };
+                    fragment_proto::SetSchedule { paused: None, cron, channel, record: parsed_record }
+                };
+                let v = c.call(c.put_json(&format!("/api/f/{fragment}/schedules/{}", encode_q(&id)), &body)?)?;
+                json_exit(j, &v);
+                let s: fragment_proto::Schedule = serde_json::from_value(v["schedule"].clone()).map_err(|e| anyhow!("the platform's schedule: {e}"))?;
+                print_schedule(&s);
             }
             ScheduleCmd::List { fragment } => {
                 let fragment = schedule_fragment(c.agent(), fragment, "list")?;

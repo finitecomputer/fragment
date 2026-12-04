@@ -408,7 +408,7 @@ fn answered(e: &mut Engine, mut s: Step, now: u64) -> Step {
 }
 
 fn rec(seq: u64, principal: &str, body: Value) -> Record {
-    Record { channel: "chat".into(), seq, at: 0, principal: principal.into(), author: None, asker: None, mandate: None, kind: "message".into(), body }
+    Record { channel: "chat".into(), seq, at: 0, principal: principal.into(), author: None, asker: None, schedule: None, mandate: None, kind: "message".into(), body }
 }
 
 fn view(agents: &[&Agent]) -> ChatView {
@@ -499,7 +499,7 @@ fn a_late_message_is_told_its_age() {
     let v = view(&[&a]);
     let (minute, hour) = (60_000_u64, 3_600_000_u64);
     let now = T0 + 10 * hour;
-    let record = |seq: u64, at: u64| Record { channel: "chat".into(), seq, at: i64::try_from(at).expect("a time"), principal: "npub1paul".into(), author: None, asker: None, mandate: None, kind: "message".into(), body: json!({ "text": "ship it" }) };
+    let record = |seq: u64, at: u64| Record { channel: "chat".into(), seq, at: i64::try_from(at).expect("a time"), principal: "npub1paul".into(), author: None, asker: None, schedule: None, mandate: None, kind: "message".into(), body: json!({ "text": "ship it" }) };
     let say = |e: &mut Engine, seq: u64, at: u64, now: u64| {
         let s = e.step(Input::Record { agent: a.fragment.clone(), fragment: "talk--k3x9".into(), record: record(seq, at), view: Some(v.clone()), since: 0 }, now);
         answered(e, s, now)
@@ -561,7 +561,7 @@ fn a_late_message_is_told_its_age() {
 #[test]
 fn an_agent_is_told_its_disk_is_filling_once_per_read() {
     let (a, b) = (agent("juniper"), agent("rowan"));
-    let record = |seq: u64| Record { channel: "chat".into(), seq, at: i64::try_from(T0).expect("a time"), principal: "npub1paul".into(), author: None, asker: None, mandate: None, kind: "message".into(), body: json!({ "text": "hi" }) };
+    let record = |seq: u64| Record { channel: "chat".into(), seq, at: i64::try_from(T0).expect("a time"), principal: "npub1paul".into(), author: None, asker: None, schedule: None, mandate: None, kind: "message".into(), body: json!({ "text": "hi" }) };
     // a message to `who` in a chat of its own, handed at once: its disk line
     let turn = |e: &mut Engine, who: &Agent, chat: &str, at: u64| {
         let s = e.step(Input::Record { agent: who.fragment.clone(), fragment: format!("{chat}--k3x9"), record: record(1), view: Some(view(&[who])), since: 0 }, at);
@@ -1467,18 +1467,24 @@ fn two_agents_run_at_once() {
 fn tasks_start_routines() {
     let a = agent("juniper");
     let mut e = engine(std::slice::from_ref(&a));
-    let task = |seq, body| Record { channel: "tasks".into(), seq, at: 0, principal: "npub1paul".into(), author: None, asker: None, mandate: None, kind: "message".into(), body };
+    let task = |seq, body| Record { channel: "tasks".into(), seq, at: 0, principal: "npub1paul".into(), author: None, asker: None, schedule: None, mandate: None, kind: "message".into(), body };
     let s = e.step(Input::Record { agent: a.fragment.clone(), fragment: a.fragment.clone(), record: task(1, json!({ "kind": "routine", "text": "water the plants", "chat": "talk--k3x9" })), view: None, since: 0 }, T0);
     let s = answered(&mut e, s, T0);
     let t = started(&s).expect("a routine turn");
     assert!(t.routine);
-    assert_eq!((t.fragment.as_str(), t.asker.as_str()), ("talk--k3x9", "npub1paul"));
+    assert_eq!((t.fragment.as_str(), t.asker.as_str(), t.asker_name.as_str()), ("talk--k3x9", "npub1paul", "your routine"));
     assert_eq!(t.turn, records::turn_id(&a.fragment, &a.fragment, "tasks", 1));
     let j = e.step(Input::Record { agent: a.fragment.clone(), fragment: a.fragment.clone(), record: task(2, json!({ "kind": "joined", "fragment": "new--k3x9" })), view: None, since: 0 }, T0);
     assert!(j.effects.contains(&Effect::Discover { agent: a.fragment.clone(), joined: Some("new--k3x9".into()) }));
     // a `tasks` record on another fragment is no task
     let other = e.step(Input::Record { agent: a.fragment.clone(), fragment: "talk--k3x9".into(), record: task(3, json!({ "kind": "joined" })), view: None, since: 0 }, T0);
     assert!(other.effects.is_empty());
+    // a scheduled routine fire stamps its schedule id in asker_name (FIN-1081)
+    let sched_rec = Record { schedule: Some(7), ..task(4, json!({ "kind": "routine", "text": "check inventory", "chat": "talk2--k3x9" })) };
+    let s2 = e.step(Input::Record { agent: a.fragment.clone(), fragment: a.fragment.clone(), record: sched_rec, view: None, since: 0 }, T0);
+    let s2 = answered(&mut e, s2, T0);
+    let t2 = started(&s2).expect("a scheduled routine turn");
+    assert!(t2.routine && t2.asker_name == "your routine (#7)");
 }
 
 /// Goal: a turn the runtime goes quiet on ends as an error; one that waits
@@ -2305,7 +2311,7 @@ fn a_corrupt_budget_is_refused() {
 fn tasks_hear_only_the_owner_and_the_fragment() {
     let a = agent("juniper");
     let mut e = engine(std::slice::from_ref(&a));
-    let task = |seq, principal: &str, body| Record { channel: "tasks".into(), seq, at: 0, principal: principal.into(), author: None, asker: None, mandate: None, kind: "message".into(), body };
+    let task = |seq, principal: &str, body| Record { channel: "tasks".into(), seq, at: 0, principal: principal.into(), author: None, asker: None, schedule: None, mandate: None, kind: "message".into(), body };
     let routine = json!({ "kind": "routine", "text": "water the plants", "chat": "talk--k3x9" });
     let feed = |e: &mut Engine, r: Record| {
         let s = e.step(Input::Record { agent: a.fragment.clone(), fragment: a.fragment.clone(), record: r, view: None, since: 0 }, T0);
@@ -2428,7 +2434,7 @@ fn answers(s: &Step) -> Vec<(String, String, Value)> {
 
 /// An answer, as its asking agent's `tasks` holds it.
 fn answer_task(seq: u64, principal: &str, body: Value) -> Record {
-    Record { channel: "tasks".into(), seq, at: 0, principal: principal.into(), author: None, asker: None, mandate: None, kind: "message".into(), body }
+    Record { channel: "tasks".into(), seq, at: 0, principal: principal.into(), author: None, asker: None, schedule: None, mandate: None, kind: "message".into(), body }
 }
 
 /// Goal: an agent's question to another, with a chat to return to, is a
@@ -2960,7 +2966,7 @@ impl Journal {
     fn append(&mut self, fragment: &str, channel: &str, principal: &str, body: Value) -> u64 {
         let list = self.records.entry((fragment.to_string(), channel.to_string())).or_default();
         let seq = list.len() as u64 + 1;
-        list.push(Record { channel: channel.to_string(), seq, at: self.at, principal: principal.to_string(), author: None, asker: None, mandate: None, kind: "message".into(), body });
+        list.push(Record { channel: channel.to_string(), seq, at: self.at, principal: principal.to_string(), author: None, asker: None, schedule: None, mandate: None, kind: "message".into(), body });
         seq
     }
 
@@ -4443,7 +4449,7 @@ fn a_late_answer_to_a_cut_turns_card_is_its_next_turn_wherever_its_read_falls() 
         let initial = said(&mut e, &a, &v, 1, &a.owner, json!({"text":"publish after asking"}), T0);
         let old = started(&initial).unwrap().turn;
         let card = ev(&mut e, Event::Prompt { turn: old.clone(), prompt: "p".into(), text: "Publish?".into(), options: vec![PromptOption { id: "yes".into(), label: "Publish".into(), style: None, words: false, computer: false }], ttl_ms: None }, T0);
-        let work: Vec<Record> = posts(&initial).into_iter().chain(posts(&card)).enumerate().map(|(i, (_, body))| Record { channel: records::WORK.into(), seq: i as u64 + 1, at: T0 as i64, principal: a.identity.clone(), author: None, asker: None, mandate: None, kind: "message".into(), body }).collect();
+        let work: Vec<Record> = posts(&initial).into_iter().chain(posts(&card)).enumerate().map(|(i, (_, body))| Record { channel: records::WORK.into(), seq: i as u64 + 1, at: T0 as i64, principal: a.identity.clone(), author: None, asker: None, schedule: None, mandate: None, kind: "message".into(), body }).collect();
         let chat = vec![Record { at: T0 as i64, ..rec(1, &a.owner, json!({"text":"publish after asking"})) }, Record { at: T0 as i64 + 1, ..rec(2, &a.owner, json!({"kind":"prompt_response","prompt":"p","option":"yes","agent":a.identity,"turn":old})) }];
         let late = Input::CardRecord { agent: a.fragment.clone(), fragment: "talk--k3x9".into(), record: chat[1].clone(), view: Some(v.clone()), since: 0, history: Box::new(Ok(crate::history::Journal { work: work.clone(), chat: chat.clone(), cause: Some(chat[0].clone()) })) };
         let mut next = Engine::new(before, Settings::default(), "11111111111111111111111111111111").unwrap().with_runtime(crate::runtime::DEFAULT, &[]);
@@ -5088,7 +5094,7 @@ fn a_late_answer_is_a_fresh_claim_even_without_the_cache() {
     let saved = e.state().clone();
     let ended = ev(&mut e, Event::End {turn:old.clone(),outcome:Outcome::Idle}, T0);
     assert!(!kinds(&ended).contains(&"turn.prompt.closed".into()), "the card survives a normal runtime end too");
-    let work: Vec<Record> = posts(&initial).into_iter().chain(posts(&card)).enumerate().map(|(i, (_, body))| Record { channel: records::WORK.into(), seq: i as u64 + 1, at: T0 as i64, principal: a.identity.clone(), author: None, asker: None, mandate: None, kind:"message".into(), body }).collect();
+    let work: Vec<Record> = posts(&initial).into_iter().chain(posts(&card)).enumerate().map(|(i, (_, body))| Record { channel: records::WORK.into(), seq: i as u64 + 1, at: T0 as i64, principal: a.identity.clone(), author: None, asker: None, schedule: None, mandate: None, kind:"message".into(), body }).collect();
     let chat = vec![Record { at:T0 as i64, ..rec(1, &a.owner, json!({"text":"publish after asking"})) }, Record { at:T0 as i64 + 1, ..rec(2, &a.owner, json!({"kind":"prompt_response","prompt":"p","option":"yes","agent":a.identity,"turn":old})) }];
     for (state, questioning) in [(saved, false), (e.state().clone(), false), (State::default(), false), (State::default(), true)] {
         let mut next = Engine::new(state, Settings::default(), "11111111111111111111111111111111").unwrap().with_runtime(crate::runtime::DEFAULT, &[]);
@@ -5151,7 +5157,7 @@ fn a_card_answered_live_starts_nothing_after_a_rollback() {
     assert_eq!(commands(&live).len(), 1, "the running turn has its answer");
     let journal: Vec<Value> = posts(&initial).into_iter().chain(posts(&card)).chain(posts(&live)).map(|(_, b)| b).collect();
     assert!(journal.iter().any(|b| b["kind"] == "turn.prompt.closed" && b.get("answerSeq").is_none()), "a live closure names no answer");
-    let work: Vec<Record> = journal.into_iter().enumerate().map(|(i, body)| Record { channel: records::WORK.into(), seq: i as u64 + 1, at: T0 as i64, principal: a.identity.clone(), author: None, asker: None, mandate: None, kind:"message".into(), body }).collect();
+    let work: Vec<Record> = journal.into_iter().enumerate().map(|(i, body)| Record { channel: records::WORK.into(), seq: i as u64 + 1, at: T0 as i64, principal: a.identity.clone(), author: None, asker: None, schedule: None, mandate: None, kind:"message".into(), body }).collect();
     let chat = vec![Record { at:T0 as i64, ..rec(1, &a.owner, json!({"text":"publish after asking"})) }, Record { at:T0 as i64 + 1, ..rec(2, &a.owner, response) }];
     let mut back = Engine::new(saved, Settings::default(), "11111111111111111111111111111111").unwrap().with_runtime(crate::runtime::DEFAULT, &[]);
     back.step(Input::Agents(vec![a.clone()]), T0 + 2);
@@ -5331,7 +5337,7 @@ fn a_late_answer_to_a_rooms_card_runs_in_that_room() {
     let initial = said_by_door(&mut e, &a, &v, 1, SLACK, owners.clone(), T0);
     let old = started(&initial).expect("its owner's DM, a turn").turn;
     let card = ev(&mut e, Event::Prompt { turn: old.clone(), prompt: "p".into(), text: "Publish?".into(), options: vec![PromptOption { id: "yes".into(), label: "Publish".into(), style: None, words: false, computer: false }], ttl_ms: None }, T0);
-    let work: Vec<Record> = posts(&initial).into_iter().chain(posts(&card)).enumerate().map(|(i, (_, body))| Record { channel: records::WORK.into(), seq: i as u64 + 1, at: T0 as i64, principal: a.identity.clone(), author: None, asker: None, mandate: None, kind: "message".into(), body }).collect();
+    let work: Vec<Record> = posts(&initial).into_iter().chain(posts(&card)).enumerate().map(|(i, (_, body))| Record { channel: records::WORK.into(), seq: i as u64 + 1, at: T0 as i64, principal: a.identity.clone(), author: None, asker: None, schedule: None, mandate: None, kind: "message".into(), body }).collect();
     assert!(work.iter().any(|r| r.body["kind"] == "turn.start" && r.body["room"] == "D0789"), "its start names its room");
     let cause = Record { at: T0 as i64, author: Some(records::DOOR.into()), ..rec(1, SLACK, owners) };
     let answer = Record { at: T0 as i64 + 1, ..rec(2, &a.owner, json!({ "kind": "prompt_response", "prompt": "p", "option": "yes", "agent": a.identity, "turn": old })) };

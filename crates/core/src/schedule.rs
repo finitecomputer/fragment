@@ -182,6 +182,16 @@ pub fn fire_key(id: i64, due: i64) -> String {
     format!("schedule:{id}:{due}")
 }
 
+/// The schedule id that a fire key (`schedule:<id>:<due>`) names, or `None`
+/// for any other record key.
+pub fn id_of_fire_key(key: &str) -> Option<i64> {
+    let rest = key.strip_prefix("schedule:")?;
+    let (id, due) = rest.split_once(':')?;
+    let id = id.parse::<i64>().ok().filter(|n| *n > 0)?;
+    due.parse::<i64>().ok().filter(|n| *n > 0)?;
+    Some(id)
+}
+
 const DAY_NAMES: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
 const DAY_SHORT: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
 pub(crate) const MONTH_NAMES: [&str; 12] = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
@@ -378,6 +388,10 @@ mod tests {
         assert_eq!(fire_key(3, due), fire_key(3, due));
         assert_ne!(fire_key(3, due), fire_key(3, due + 60 * MINUTE));
         assert_ne!(fire_key(3, due), fire_key(4, due));
+        assert_eq!(id_of_fire_key(&fire_key(7, due)), Some(7));
+        assert_eq!(id_of_fire_key("post:abc:1"), None);
+        assert_eq!(id_of_fire_key("schedule:0:1"), None);
+        assert_eq!(id_of_fire_key("schedule:7:bad"), None);
     }
 
     #[test]

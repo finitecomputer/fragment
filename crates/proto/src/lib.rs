@@ -2368,6 +2368,11 @@ pub struct ChannelRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub asker: Option<String>,
+    /// The schedule id that fired this record (`record_schedules.id`; FIN-1081),
+    /// stamped only on platform-appended schedule fires. Absent on all other records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
+    pub schedule: Option<i64>,
     /// Proof that its asker asked the agent reading it (docs/api.md, "Who
     /// asked: mandates"): on a channel read by an agent member as itself,
     /// a record a person wrote to it (or a door relayed for them, or a
@@ -2711,12 +2716,19 @@ pub struct AddSchedule {
     pub record: Value,
 }
 
-/// `PUT /api/f/<name>/schedules/<id>` (editor): a schedule paused (it fires
-/// no more until resumed) or resumed (from its next minute after now).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `PUT /api/f/<name>/schedules/<id>` (editor): update a schedule's pause
+/// state, cron, channel, and/or record in place (at least one field must be named).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SetSchedule {
-    pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cron: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record: Option<Value>,
 }
 
 /// A scheduled record, as a fragment's viewers read it.
@@ -3042,6 +3054,7 @@ mod tests {
             kind: "said".into(),
             body: RawValue::from_string(stored.into()).unwrap(),
             asker: None,
+            schedule: None,
             mandate: None,
         };
         let text = serde_json::to_string(&record).unwrap();

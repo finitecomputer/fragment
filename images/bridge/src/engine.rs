@@ -1522,7 +1522,11 @@ impl Engine {
                 let cause = Cause { fragment: agent.fragment.clone(), channel: record.channel.clone(), seq: record.seq };
                 let m = Message { text, ..Message::default() };
                 let owner = agent.owner.clone();
-                self.admit(agent, &chat, cause, record.at, (&owner, record.mandate.clone()), "your routine".into(), &m, 0, Ask::Routine);
+                let label = match record.schedule {
+                    Some(id) => format!("your routine (#{id})"),
+                    None => "your routine".into(),
+                };
+                self.admit(agent, &chat, cause, record.at, (&owner, record.mandate.clone()), label, &m, 0, Ask::Routine);
             }
             Task::Joined { fragment } => self.out.push(Effect::Discover { agent: agent.fragment.clone(), joined: fragment }),
             // Only its own bridge answers it (as itself, `owe_answer`): a
