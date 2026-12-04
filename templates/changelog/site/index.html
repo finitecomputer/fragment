@@ -6,16 +6,36 @@
   <title>What’s new</title>
   <link rel="stylesheet" href="./__fragment.css">
   <style>
-    main { max-width: 44rem; margin: 0 auto; padding: 1.5rem 1.25rem 3rem; }
-    .hero { margin-bottom: 1.75rem; padding-bottom: 1rem; border-bottom: 1px solid var(--line); }
-    .hero h1 { margin: 0 0 .25rem; font-size: 1.5rem; letter-spacing: -.02em; }
+    main { max-width: 48rem; margin: 0 auto; padding: 1.5rem 1.25rem 3.5rem; }
+
+    .hero { margin-bottom: 1.5rem; padding-bottom: 1rem; border-bottom: 1px solid var(--line); }
+    .hero h1 { margin: 0 0 .25rem; font-size: 1.55rem; letter-spacing: -.02em; }
     .hero p { margin: 0; color: var(--muted); font-size: var(--text-sm); }
+
+    .filters {
+      display: flex; flex-wrap: wrap; gap: .4rem;
+      margin: 0 0 1.25rem;
+    }
+    .filter-pill {
+      min-height: 1.85rem; padding: 0 .75rem;
+      border-radius: 999px; border: 1px solid var(--line);
+      background: var(--surface); color: var(--muted);
+      font-size: .78rem; font-weight: 600; cursor: pointer;
+      transition: background .15s, color .15s, border-color .15s;
+    }
+    .filter-pill:hover { border-color: var(--line-strong); color: var(--fg); }
+    .filter-pill[aria-pressed="true"] {
+      background: var(--fg); color: var(--bg); border-color: transparent;
+    }
+
     #status { color: var(--muted); font-size: var(--text-sm); margin: 1rem 0; }
-    .entries { display: flex; flex-direction: column; gap: 1.25rem; }
+    .entries { display: flex; flex-direction: column; gap: 1.5rem; }
+
     .entry {
-      padding: 1.15rem 1.25rem;
+      container-type: inline-size;
+      padding: 1.25rem;
       border: 1px solid var(--line);
-      border-radius: 14px;
+      border-radius: 16px;
       background: var(--surface);
       scroll-margin-top: 1rem;
       transition: border-color .2s, box-shadow .2s;
@@ -24,30 +44,181 @@
       border-color: var(--accent);
       box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 24%, transparent);
     }
+
     .entry-meta {
-      display: flex; flex-wrap: wrap; align-items: center; gap: .45rem .65rem;
-      margin-bottom: .35rem; font-size: var(--text-sm); color: var(--muted);
+      display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .55rem;
+      margin-bottom: .5rem; font-size: var(--text-sm); color: var(--muted);
     }
     .entry-date { font-family: var(--font-mono); font-size: .75rem; }
+    .entry-version {
+      padding: .1rem .5rem; border-radius: 999px;
+      background: color-mix(in srgb, var(--accent) 14%, transparent);
+      border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+      font-family: var(--font-mono); font-size: .7rem; font-weight: 600;
+      color: var(--accent);
+    }
     .tag {
       padding: .1rem .5rem; border-radius: 999px;
       background: var(--soft); border: 1px solid var(--line);
       font-size: .72rem; font-weight: 600; color: var(--muted);
     }
-    .entry h2 { margin: 0 0 .35rem; font-size: 1.125rem; letter-spacing: -.015em; }
-    .entry-summary { margin: 0 0 .85rem; color: var(--muted); font-size: .92rem; }
-    .entry-body { font-size: .93rem; line-height: 1.6; color: var(--fg); }
-    .entry-body > :first-child { margin-top: 0; }
-    .entry-body > :last-child { margin-bottom: 0; }
-    .entry-body ul, .entry-body ol { padding-left: 1.25rem; margin: .5rem 0; }
-    .entry-body li { margin: .25rem 0; }
-    .entry-body code { padding: .1rem .35rem; border-radius: 5px; background: var(--soft); font-family: var(--font-mono); font-size: .84em; }
-    .entry-body a { color: var(--accent); text-underline-offset: 2px; }
     .anchor-link {
       margin-left: auto; color: var(--faint); text-decoration: none;
-      font-family: var(--font-mono); font-size: .75rem;
+      font-family: var(--font-mono); font-size: .74rem;
     }
     .anchor-link:hover { color: var(--accent); }
+
+    .entry h2 { margin: 0 0 .35rem; font-size: 1.2rem; letter-spacing: -.018em; }
+    .entry-summary { margin: 0 0 1rem; color: var(--muted); font-size: .92rem; line-height: 1.5; }
+
+    /* Visuals: hero showcase, gallery, and inline markdown figures */
+    .visual-figure {
+      margin: 0 0 1.05rem;
+      display: flex; flex-direction: column; gap: .45rem;
+    }
+    .visual-frame {
+      position: relative;
+      display: block;
+      width: 100%;
+      padding: 0;
+      min-height: 0;
+      border-radius: 12px;
+      border: 1px solid var(--line-strong);
+      background: var(--soft);
+      overflow: hidden;
+      cursor: zoom-in;
+      text-align: left;
+      transition: border-color .15s, transform .15s, box-shadow .15s;
+    }
+    .visual-frame:hover {
+      border-color: color-mix(in srgb, var(--accent) 55%, var(--line-strong));
+      box-shadow: 0 6px 20px color-mix(in srgb, #000 18%, transparent);
+    }
+    .visual-frame.is-video { cursor: default; }
+    .visual-frame.is-video:hover { box-shadow: none; border-color: var(--line-strong); }
+    .visual-frame img,
+    .visual-frame video {
+      display: block;
+      width: 100%;
+      height: auto;
+      background: var(--soft);
+    }
+    .visual-zoom-hint {
+      position: absolute; right: .55rem; bottom: .55rem;
+      padding: .2rem .5rem; border-radius: 999px;
+      background: color-mix(in srgb, #000 68%, transparent);
+      color: #fff; font-size: .68rem; font-weight: 600;
+      letter-spacing: .01em;
+      opacity: 0; pointer-events: none;
+      transition: opacity .15s;
+    }
+    .visual-frame:hover .visual-zoom-hint,
+    .visual-frame:focus-visible .visual-zoom-hint { opacity: 1; }
+    .visual-caption {
+      font-size: .78rem; line-height: 1.4; color: var(--muted);
+      padding: 0 .15rem;
+    }
+
+    .entry-gallery {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: .8rem;
+      margin: 1rem 0 1.05rem;
+    }
+    .entry-gallery .visual-figure { margin: 0; }
+    @container (min-width: 380px) {
+      .entry-gallery.cols-2,
+      .entry-gallery.cols-3 {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+    }
+    @container (min-width: 600px) {
+      .entry-gallery.cols-3 {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+      }
+    }
+
+    .entry-body { font-size: .93rem; line-height: 1.62; color: var(--fg); }
+    .entry-body > :first-child { margin-top: 0; }
+    .entry-body > :last-child { margin-bottom: 0; }
+    .entry-body h3 { margin: 1.15rem 0 .4rem; font-size: 1rem; letter-spacing: -.01em; }
+    .entry-body h4 { margin: 1rem 0 .35rem; font-size: .92rem; color: var(--muted); }
+    .entry-body p { margin: .55rem 0; }
+    .entry-body ul, .entry-body ol { padding-left: 1.25rem; margin: .5rem 0; }
+    .entry-body li { margin: .3rem 0; }
+    .entry-body code { padding: .1rem .35rem; border-radius: 5px; background: var(--soft); font-family: var(--font-mono); font-size: .84em; }
+    .entry-body pre { margin: .75rem 0; padding: .8rem .95rem; border-radius: 10px; border: 1px solid var(--line); background: var(--soft); overflow-x: auto; }
+    .entry-body pre code { padding: 0; background: none; }
+    .entry-body a { color: var(--accent); text-underline-offset: 2px; }
+    .entry-body blockquote {
+      margin: .8rem 0; padding: .6rem .9rem;
+      border-left: 3px solid var(--accent);
+      border-radius: 0 10px 10px 0;
+      background: var(--soft); color: var(--muted);
+    }
+    .entry-body blockquote > :first-child { margin-top: 0; }
+    .entry-body blockquote > :last-child { margin-bottom: 0; }
+    .entry-body .md-callout {
+      margin: .85rem 0; padding: .7rem .95rem;
+      border: 1px solid color-mix(in srgb, var(--accent) 28%, var(--line));
+      border-radius: 10px;
+      background: color-mix(in srgb, var(--accent) 8%, var(--soft));
+    }
+    .entry-body .md-callout-title {
+      font-size: .78rem; font-weight: 700; text-transform: uppercase;
+      letter-spacing: .04em; color: var(--accent); margin-bottom: .3rem;
+    }
+    .entry-body table {
+      width: 100%; border-collapse: collapse; margin: .85rem 0;
+      font-size: .86rem;
+    }
+    .entry-body th, .entry-body td {
+      padding: .45rem .6rem; border-bottom: 1px solid var(--line); text-align: left;
+    }
+    .entry-body th { color: var(--muted); font-weight: 600; }
+    .entry-body .visual-figure { margin: .9rem 0; }
+
+    /* Lightbox */
+    .lightbox {
+      position: fixed; inset: 0; z-index: 100;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      gap: .85rem; padding: 1.25rem;
+      background: color-mix(in srgb, #000 84%, transparent);
+      backdrop-filter: blur(8px);
+    }
+    .lightbox-bar {
+      width: min(100%, 64rem);
+      display: flex; align-items: center; justify-content: space-between; gap: .75rem;
+      color: #ececec; font-size: .82rem;
+    }
+    .lightbox-counter { font-family: var(--font-mono); color: #a6a19d; }
+    .lightbox-controls { display: flex; align-items: center; gap: .4rem; }
+    .lightbox-btn {
+      min-height: 2rem; padding: 0 .75rem;
+      border-radius: 999px; border: 1px solid rgba(255, 255, 255, .2);
+      background: rgba(255, 255, 255, .1); color: #fff;
+      font-size: .8rem; font-weight: 600; cursor: pointer;
+    }
+    .lightbox-btn:hover { background: rgba(255, 255, 255, .2); }
+    .lightbox-btn:disabled { opacity: .35; cursor: default; }
+    .lightbox-stage {
+      width: min(100%, 64rem);
+      max-height: calc(100dvh - 8.5rem);
+      display: flex; align-items: center; justify-content: center;
+    }
+    .lightbox-stage img {
+      display: block;
+      max-width: 100%;
+      max-height: calc(100dvh - 8.5rem);
+      border-radius: 12px;
+      border: 1px solid rgba(255, 255, 255, .18);
+      box-shadow: 0 20px 60px rgba(0, 0, 0, .55);
+      background: #18191d;
+    }
+    .lightbox-caption {
+      max-width: 48rem; text-align: center;
+      color: #d6d3cf; font-size: .85rem; line-height: 1.45;
+    }
   </style>
 </head>
 <body>
@@ -56,9 +227,24 @@
       <h1>What’s new</h1>
       <p>Updates to Finite, your agent’s computer, and new connections.</p>
     </header>
+    <nav class="filters" id="filters" aria-label="Filter updates" hidden></nav>
     <p id="status" role="status">Loading updates…</p>
     <div class="entries" id="entries"></div>
   </main>
+  <div class="lightbox" id="lightbox" role="dialog" aria-modal="true" aria-label="Image preview" hidden>
+    <div class="lightbox-bar">
+      <span class="lightbox-counter" id="lightbox-counter"></span>
+      <div class="lightbox-controls">
+        <button type="button" class="lightbox-btn" id="lightbox-prev" aria-label="Previous visual">← Prev</button>
+        <button type="button" class="lightbox-btn" id="lightbox-next" aria-label="Next visual">Next →</button>
+        <button type="button" class="lightbox-btn" id="lightbox-close" aria-label="Close preview">Close</button>
+      </div>
+    </div>
+    <div class="lightbox-stage">
+      <img id="lightbox-img" alt="">
+    </div>
+    <p class="lightbox-caption" id="lightbox-caption" hidden></p>
+  </div>
   <script type="module" src="./changelog.js"></script>
 </body>
 </html>

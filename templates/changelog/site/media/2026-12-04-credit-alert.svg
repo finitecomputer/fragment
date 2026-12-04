@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 400" fill="none">
+  <rect width="640" height="400" rx="16" fill="#18191d"/>
+  <rect x="44" y="42" width="552" height="316" rx="14" fill="#23252a" stroke="#ffffff18"/>
+  <circle cx="80" cy="88" r="7" fill="#f39ca3"/>
+  <text x="100" y="94" fill="#ececec" font-family="system-ui, -apple-system, sans-serif" font-size="19" font-weight="600">Low credit</text>
+  <text x="556" y="94" text-anchor="end" fill="#8a8f98" font-family="ui-monospace, monospace" font-size="13">20% left</text>
+  <text x="74" y="130" fill="#b4b7be" font-family="system-ui, sans-serif" font-size="14.5">You have $20 remaining of your $100 monthly included credit.</text>
+  <!-- Progress meter -->
+  <rect x="74" y="164" width="492" height="16" rx="8" fill="#16181c" stroke="#ffffff12"/>
+  <rect x="74" y="164" width="394" height="16" rx="8" fill="#315fbd"/>
+  <rect x="468" y="164" width="98" height="16" rx="8" fill="#f39ca344"/>
+  <text x="74" y="204" fill="#8a8f98" font-family="ui-monospace, monospace" font-size="12">$80.00 used</text>
+  <text x="566" y="204" text-anchor="end" fill="#f39ca3" font-family="ui-monospace, monospace" font-size="12">$20.00 remaining</text>
+  <!-- Threshold callout -->
+  <rect x="74" y="232" width="492" height="44" rx="10" fill="#ffffff08" stroke="#ffffff10"/>
+  <text x="92" y="259" fill="#d0d3d9" font-family="system-ui, sans-serif" font-size="13">Quiet bell alert at 20% • Urgent top banner if credit reaches $0</text>
+  <!-- Button -->
+  <rect x="74" y="296" width="144" height="38" rx="19" fill="#ececec"/>
+  <text x="146" y="320" text-anchor="middle" fill="#171717" font-family="system-ui, sans-serif" font-size="14" font-weight="600">Open Billing</text>
+</svg>

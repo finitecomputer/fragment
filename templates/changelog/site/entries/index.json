@@ -3,10 +3,28 @@
     {
       "id": "2026-12-04",
       "date": "December 4, 2026",
+      "version": "v2026.12.04",
       "title": "Notifications and in-app changelog",
-      "summary": "Stay up to date on computer updates, credit alerts, and new connections right from the Finite sidebar.",
+      "summary": "Stay up to date on computer updates, credit alerts, and new connections right from the Finite sidebar — with visual release notes built in.",
       "tags": ["Platform", "Shell"],
-      "versions": [],
+      "versions": ["2026-12-04"],
+      "hero": {
+        "src": "media/2026-12-04-hero.svg",
+        "alt": "Notification bell popover synced with the top update banner and in-app changelog viewer",
+        "caption": "The new notification bell popover stays in sync with the top update banner and opens release notes right in the desktop viewer."
+      },
+      "media": [
+        {
+          "src": "media/2026-12-04-credit-alert.svg",
+          "alt": "Quiet low-credit warning at 20% remaining monthly credit",
+          "caption": "Quiet warning in the bell at 20% credit left, before agents ever pause."
+        },
+        {
+          "src": "media/2026-12-04-admin-broadcast.svg",
+          "alt": "Admin Notifications tab for publishing and retracting announcements",
+          "caption": "Operators can publish targeted announcements from /admin or the CLI."
+        }
+      ],
       "file": "2026-12-04.md"
     }
   ]
