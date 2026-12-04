@@ -1115,12 +1115,13 @@ const { faceControls, renderAgentFaces, agentSettings, addAgentForm, agentJson, 
 // what each agent's runtime offers beyond its chats (agent-runtimes.js),
 // from its agent.json as Settings reads it
 const { loadRuntimes, offers, markOffer } = createRuntimes({ agentJson: (agent) => agentJson(agent), agents: () => state.agents, own, byName });
-const { chatTitle, homeMark, loadHomes, homePicker, paintHomes, setHome, simplexChatOf, forgetDoors } = createAgentHomes({
+const { chatTitle, moveChatOf, routineChatOf, homeMark, loadHomes, homePicker, paintHomes, setHome, simplexChatOf, forgetDoors } = createAgentHomes({
   el, icon, named, actionLine, settingLabel, modelOption, savePick,
   agents: () => state.agents, chats, own, labelOf, byName, titleOf, agentsOwnChat,
   agentJson: (agent) => agentJson(agent), writeAgentJson, renderChats,
   // a connector's binding, as its owner reads it (a deleted one binds nothing)
   readDoor: (name) => api("GET", `/api/f/${seg(name)}/door`).then((r) => r.bound ?? null, (e) => (e.status === 404 ? null : Promise.reject(e))),
+  onHomeChange: () => movePage.redraw(),
 });
 
 // Each time the middle column is given a view (a chat, settings, Apps,
@@ -2467,12 +2468,25 @@ const movePage = createMovePage($("move-page"), {
   hello: (made, from) => onboarding.moveHello(made, from),
   ownAgents: () => state.fragments.filter((f) => f.kind === "agent" && own(f)).map((f) => f.name),
   identityOf: (fragment) => [...state.agents.values()].find((a) => a.fragment === fragment)?.identity ?? null,
-  chatOf: (identity) => {
-    const agent = [...state.agents.values()].find((a) => a.identity === identity);
-    return agent ? agentsOwnChat(agent.fragment)?.name ?? null : null;
+  // the chat a Yes into one of theirs names (FIN-702), and where a move
+  // whose Yes named none ran: each an agent identity's, by its fragment
+  chatOf: (identity) => agentsChat(identity, moveChatOf),
+  homeOf: (identity) => agentsChat(identity, routineChatOf),
+  hasChat: (name) => !!byName(name),
+  // a move's chat, shown in their list again if they had archived it
+  revealChat: (name) => unarchive(name),
+  openChat: (name) => {
+    unarchive(name);
+    openChat(name);
   },
-  openChat: (name) => openChat(name),
 });
+function agentsChat(identity, pick) {
+  const agent = [...state.agents.values()].find((a) => a.identity === identity);
+  return agent ? pick(agent.fragment)?.name ?? null : null;
+}
+function unarchive(name) {
+  if (byName(name)?.archived) setArchived(name, false);
+}
 function openMove(push = true) {
   if (push) at(MOVE);
   if (state.page !== "Upgrade") newView();
