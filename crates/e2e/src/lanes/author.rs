@@ -1106,6 +1106,24 @@ pub fn cli(s: &mut Suite, api: &Api) -> Result<()> {
             &r.text[..r.text.len().min(400)],
         );
     }
+    // the install they show, from this platform's `/cli/`: a `302`, never
+    // cached, to that file of the exact CLI release the platform names
+    // (`x-fragment-cli`; a local node names crate::CLI_VERSION), never
+    // GitHub's latest; a platform that names none, and a file no release
+    // holds, are 404
+    let named = api.unsigned("HEAD", "/healthz", None)?.header("x-fragment-cli");
+    let file = "fragment-Linux-x86_64.tar.gz";
+    let (got, head) = (api.unsigned("GET", &format!("/cli/{file}"), None)?, api.unsigned("HEAD", &format!("/cli/{file}"), None)?);
+    let other = api.unsigned("GET", "/cli/fragment-Windows-x86_64.tar.gz", None)?;
+    let to = format!("{}v{named}/{file}", fragment_core::release::CLI_DOWNLOADS);
+    let sent = |r: &crate::api::Reply| r.status == 302 && r.header("location") == to && r.header("cache-control") == "no-store";
+    s.ok(
+        "the install's /cli/<file> sends each machine to that file of the exact CLI release this platform names, uncached; a file no release holds is 404",
+        (s.hosted() || named == crate::CLI_VERSION)
+            && if named.is_empty() { got.status == 404 && head.status == 404 } else { sent(&got) && sent(&head) }
+            && other.status == 404,
+        json!({ "named": named, "get": [got.status, got.header("location"), got.header("cache-control")], "head": [head.status, head.header("location")], "other": other.status }),
+    );
     s.login(api, &home);
     // `fragment login --host` names it once: with no FRAGMENT_HOST, the host
     // it logged in to is the CLI's from then on

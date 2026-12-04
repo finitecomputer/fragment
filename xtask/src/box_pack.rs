@@ -21,8 +21,13 @@
 //! - `deploy/providers/`: the connection rows a box's config may name
 //!   (`connections`; devstack::rows), as this checkout tested them;
 //! - `release.json`: its manifest (version, commit, architecture, schema,
-//!   celld, the agents' computer image and its id, and every file's
-//!   SHA-256).
+//!   celld, the agents' computer image and its id, the CLI release its
+//!   people install, and every file's SHA-256).
+//!
+//! That CLI release is the one finite.chat names as it is packed
+//! (`x-fragment-cli`: production's, which CI published and verified): the
+//! box's platform names it in turn, so its own `/cli/` install sends each
+//! machine to that exact release, and a box never asks finite.chat.
 //!
 //! The agents' image is not built here, nor on the box: `--computer-image`
 //! names it, as CI built and published it for every architecture, by its
@@ -97,6 +102,7 @@ pub fn run(argv: &[String]) -> Result<()> {
         anyhow::ensure!(release::valid_version(v), "--version is a release id that starts with a letter or digit: 1 to {} of letters, digits, `.`, `_` and `-`, not {v:?}", fragment_core::release::ID_MAX_BYTES);
     }
     let celld_version = celld_version(&a.celld)?;
+    let cli = cli_release()?;
     // the box runs it with public-only egress and its own services opened
     // (fragment_box::stack::egress_settings): a celld from before that is
     // refused here, not at the box's first start
@@ -123,10 +129,10 @@ pub fn run(argv: &[String]) -> Result<()> {
     release::walk(&dir, &dir, &mut files)?;
     let version = match a.version {
         Some(v) => v,
-        None => format!("{}{}-{}", &commit[..12], if dirty { "-dirty" } else { "" }, &contents_key(&files, &a.computer_image)[..8]),
+        None => format!("{}{}-{}", &commit[..12], if dirty { "-dirty" } else { "" }, &contents_key(&files, &a.computer_image, &cli)[..8]),
     };
     let trusted_images = trusted_images(&a.computer_image, arch)?;
-    let manifest = Manifest { version: version.clone(), commit, arch: arch.into(), schema, celld: celld_version, computer_image: Some(a.computer_image), trusted_images, files };
+    let manifest = Manifest { version: version.clone(), commit, arch: arch.into(), schema, celld: celld_version, computer_image: Some(a.computer_image), trusted_images, cli: Some(cli), files };
     fs::write(dir.join(MANIFEST), serde_json::to_string_pretty(&manifest)?)?;
     // named for its version: a pack of the same contents again replaces
     // its own copy here, under --out, and nothing else
@@ -143,6 +149,7 @@ pub fn run(argv: &[String]) -> Result<()> {
     let name = tarball.file_name().and_then(|n| n.to_str()).context("the tarball's name")?;
     fs::write(a.out.join(format!("{name}.sha256")), format!("{sum}  {name}\n"))?;
     println!("box release {version} ({arch}, schema {}, {}): {} files; computers on {}", manifest.schema, manifest.celld, manifest.files.len(), manifest.computer_image.as_deref().unwrap_or_default());
+    println!("  cli:       {}", manifest.cli.as_deref().unwrap_or_default());
     println!("  trusted:   {}", if manifest.trusted_images.is_empty() { "none (the engine holds the image)".to_string() } else { manifest.trusted_images.join(", ") });
     println!("  directory: {}", dir.display());
     println!("  cell:      {}", dir.join("cell").display());
@@ -305,14 +312,29 @@ mod registry {
     }
 }
 
+/// The CLI release finite.chat names now (`x-fragment-cli`), which the
+/// box's people install. A pack while finite.chat names none stops here,
+/// before any build.
+fn cli_release() -> Result<String> {
+    const AT: &str = "https://finite.chat/healthz";
+    let http = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(30)).build()?;
+    let res = http.head(AT).send().with_context(|| format!("HEAD {AT}"))?;
+    let named = res.headers().get("x-fragment-cli").and_then(|v| v.to_str().ok()).unwrap_or_default().to_string();
+    anyhow::ensure!(fragment_core::release::cli_version(&named).is_some(), "{AT} names no published CLI release (x-fragment-cli {named:?}): a box's release names the one its people install");
+    Ok(named)
+}
+
 /// The SHA-256 of a release's files as its manifest lists them (each path
 /// and its SHA-256, in order): what it holds, in hex.
-fn contents_key(files: &BTreeMap<String, String>, computer_image: &str) -> String {
+fn contents_key(files: &BTreeMap<String, String>, computer_image: &str, cli: &str) -> String {
     use sha2::Digest as _;
     let mut hasher = sha2::Sha256::new();
-    // the image it names, which no file holds: one commit packed again
-    // with a new image is another release, never one unpacked over it
+    // the image and CLI release it names, which no file holds: one commit
+    // packed again with another is another release, never one unpacked
+    // over it
     hasher.update(computer_image.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(cli.as_bytes());
     hasher.update(b"\n");
     for (path, sum) in files {
         hasher.update(path.as_bytes());
@@ -465,11 +487,13 @@ mod tests {
         let mut other = files.clone();
         other.insert("bin/celld".into(), "c".repeat(64));
         let image = format!("ghcr.io/o/hermes@sha256:{}", "d".repeat(64));
-        assert_eq!(contents_key(&files, &image), contents_key(&files.clone(), &image));
-        assert_ne!(contents_key(&files, &image), contents_key(&other, &image));
-        // the same files naming another image: another release
-        assert_ne!(contents_key(&files, &image), contents_key(&files, &image.replace('d', "e")));
-        assert_eq!(contents_key(&files, &image).len(), 64);
+        let key = |files: &BTreeMap<String, String>, image: &str| contents_key(files, image, "0.15.26");
+        assert_eq!(key(&files, &image), key(&files.clone(), &image));
+        assert_ne!(key(&files, &image), key(&other, &image));
+        // the same files naming another image, or another CLI release: another release
+        assert_ne!(key(&files, &image), key(&files, &image.replace('d', "e")));
+        assert_ne!(key(&files, &image), contents_key(&files, &image, "0.15.27"));
+        assert_eq!(key(&files, &image).len(), 64);
     }
 
     /// Goal: the npm packages a release carries are the cell's

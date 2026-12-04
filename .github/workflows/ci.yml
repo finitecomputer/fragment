@@ -659,7 +659,8 @@ jobs:
 
   # Release new CLI inputs after green tests and before production deploys.
   # Unchanged inputs reuse their published release. A failed lookup/build
-  # never blocks deploy, which then advertises no available CLI version.
+  # never blocks deploy, which then advertises no available CLI version,
+  # and its `/cli/` install answers 404 until a deploy names one.
   cli-version:
     needs: [proven, check, e2e]
     if: >-

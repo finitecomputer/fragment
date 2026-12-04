@@ -191,8 +191,11 @@ pub struct Config {
     /// object admits only its own (fragment_core::release): a Worker
     /// variable, so the Worker and every object of one deploy run one value.
     pub deploy_id: String,
-    /// A published CLI for this deployment's exact inputs, verified by CI.
-    /// Absent when its release failed or this deployment does not release.
+    /// `FRAGMENT_CLI_VERSION`: the published CLI release this deployment
+    /// names (`x-fragment-cli`) and its `/cli/` install sends each machine
+    /// to (lib.rs `cli_download`): production's, the one CI published and
+    /// verified for its inputs; a box's, the one it was packed with.
+    /// Absent when that release failed or this deployment names none.
     pub cli_version: Option<String>,
     /// `FRAGMENT_DEPLOYED_AT`: when this release was deployed, whole
     /// seconds since 1970 (the deploy sets it; none where a fleet sets none,

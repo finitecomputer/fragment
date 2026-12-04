@@ -538,6 +538,10 @@ pub struct Fleet {
     /// `fragment_core::release::valid`): a self-hosted box's, its release's
     /// version; `None`, the cell's `dev`.
     pub deploy_id: Option<String>,
+    /// The CLI release this deployment names (`FRAGMENT_CLI_VERSION`,
+    /// major.minor.patch): its `x-fragment-cli`, and where its `/cli/`
+    /// install sends each machine. `None`: it names none, and that 404s.
+    pub cli_version: Option<String>,
     /// Who may grant credit and set plans (`FRAGMENT_OPERATORS`).
     pub operators: Option<String>,
     /// The finite.computer move (`FRAGMENT_MIGRATIONS_MOVER`,
@@ -761,6 +765,10 @@ impl Fleet {
         if let Some(id) = &self.deploy_id {
             anyhow::ensure!(fragment_core::release::valid(id), "a release id is 1 to {} of letters, digits, `.`, `_` and `-`, not {id:?}", fragment_core::release::ID_MAX_BYTES);
             vars.push(("FRAGMENT_DEPLOY_ID", id.as_str()));
+        }
+        if let Some(v) = &self.cli_version {
+            anyhow::ensure!(fragment_core::release::cli_version(v).is_some(), "a CLI release is major.minor.patch, not {v:?}");
+            vars.push(("FRAGMENT_CLI_VERSION", v.as_str()));
         }
         if self.egress_local {
             vars.push(("FRAGMENT_EGRESS_LOCAL", "allow"));

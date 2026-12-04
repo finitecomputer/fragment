@@ -1077,10 +1077,12 @@ watching:
    computer's browser. Both load.
 6. Send a voice memo, if you named a transcription model. It is
    transcribed.
-7. Install the Fragment CLI on the laptop, and sign in with it:
+7. Install the Fragment CLI on the laptop, and sign in with it. Your
+   Fragment sends the download on to the CLI release its own release
+   names, from GitHub:
 
    ```sh
-   mkdir -p ~/.local/bin && curl -fsSL https://github.com/finitecomputer/fragment/releases/latest/download/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
+   mkdir -p ~/.local/bin && curl -fsSL https://chat.example.net/cli/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin
    ~/.local/bin/fragment login --host https://chat.example.net
    ```
 

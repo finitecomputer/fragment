@@ -436,6 +436,8 @@ fn dev(args: &[String]) -> Result<()> {
         inbox_url: None,
         // dev's one release, the cell's `dev`
         deploy_id: None,
+        // dev names no CLI release: its `/cli/` install says so (404)
+        cli_version: None,
         operators: Some(fragment_core::npub::encode(operator.pubkey_hex())),
         // dev runs no move (docs/migrations.md)
         migrations: None,
@@ -992,11 +994,12 @@ fn check() -> Result<()> {
     no_eval_sinks(&root)?;
     no_remote_loads(&root)?;
     no_built_paths(&root)?;
+    no_latest_release(&root)?;
     schema_lock::holds(&root)?;
     wire::holds(&root)?;
     let read = |path: &str| std::fs::read_to_string(root.join(path)).with_context(|| format!("read {path}"));
-    let copies = ["cli/GUIDE.md", "README.md", "cell/shell/settings.js"].map(|path| read(path).map(|text| (path, text)));
-    let copies: Vec<(&str, String)> = copies.into_iter().collect::<Result<_>>()?;
+    let copies = INSTALL_COPIES.map(|(path, platform)| read(path).map(|text| (path, platform, text)));
+    let copies: Vec<(&str, &str, String)> = copies.into_iter().collect::<Result<_>>()?;
     skill_installs_release(&read("cli/SKILL.md")?, &read(".github/workflows/release.yml")?, &copies)?;
     javascript_parses(&root)?;
     javascript_tests(&root)?;
@@ -1018,8 +1021,33 @@ fn check() -> Result<()> {
     Ok(())
 }
 
-/// Where the one-line install fetches the CLI from.
-const RELEASES: &str = "https://github.com/finitecomputer/fragment/releases/latest/download/";
+/// No committed file names GitHub's latest release (its downloads' or its
+/// API's): that is one flag per repository, which any release there takes
+/// by default, so an install that follows it breaks the day another
+/// release takes it. Each install names the exact version it fetches
+/// (`fragment_core::release::CLI_DOWNLOADS`, or a platform's `/cli/`).
+fn no_latest_release(root: &Path) -> Result<()> {
+    // spelled in two, so this file does not name it
+    let latest = concat!("releases/", "latest");
+    let out = Command::new("git").args(["grep", "-n", "-I", "-F", "-e", latest]).current_dir(root).output().context("git grep")?;
+    match out.status.code() {
+        Some(1) => Ok(()),
+        Some(0) => bail!("{latest} follows whichever release last took GitHub's one `latest` flag: name the exact version (releases/download/v<version>/…, or a platform's /cli/):\n{}", String::from_utf8_lossy(&out.stdout)),
+        _ => bail!("git grep: {}", String::from_utf8_lossy(&out.stderr)),
+    }
+}
+
+/// The CLI's one-line install (cli/SKILL.md): from a platform's `/cli/`,
+/// which answers with the exact release that platform names (the cell's
+/// `cli_download`, `FRAGMENT_CLI_VERSION`). `{{platform}}` is each copy's.
+const INSTALL: &str = "mkdir -p ~/.local/bin && curl -fsSL {{platform}}/cli/fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin";
+/// Each copy of the install, and the platform it names.
+const INSTALL_COPIES: [(&str, &str); 4] = [
+    ("cli/GUIDE.md", "{{platform}}"),
+    ("README.md", "https://finite.chat"),
+    ("cell/shell/settings.js", "${origin}"),
+    ("docs/self-host/install.md", "https://chat.example.net"),
+];
 /// Each target the release builds, and its asset's name: the `uname -s` and
 /// `uname -m` of the machines it runs on, which the install command names.
 const RELEASE_ASSETS: [(&str, &str); 4] = [
@@ -1029,24 +1057,26 @@ const RELEASE_ASSETS: [(&str, &str); 4] = [
     ("aarch64-unknown-linux-musl", "Linux-aarch64"),
 ];
 
-/// cli/SKILL.md (`fragment skill`) is a skill, and its one-line install,
-/// which the shell's settings, GUIDE.md, and the README copy, fetches
-/// the latest release's `fragment-$(uname -s)-$(uname -m).tar.gz`: the
-/// release workflow (`.github/workflows/release.yml`) must build exactly
-/// those assets, each a tarball of `fragment` alone. Otherwise a renamed
-/// asset or a stale copy breaks the install, and nothing says so until
-/// someone runs it.
-fn skill_installs_release(skill: &str, workflow: &str, copies: &[(&str, String)]) -> Result<()> {
+/// cli/SKILL.md (`fragment skill`) is a skill, and its one-line install
+/// (`INSTALL`), which GUIDE.md, the README, the shell's settings and the
+/// self-host guide copy, fetches `fragment-$(uname -s)-$(uname -m).tar.gz`
+/// of the release its platform names: the release workflow
+/// (`.github/workflows/release.yml`) must build exactly the assets the
+/// platform sends it to (`fragment_core::release::CLI_ASSETS`), each a
+/// tarball of `fragment` alone. Otherwise a renamed asset or a stale copy
+/// breaks the install, and nothing says so until someone runs it.
+fn skill_installs_release(skill: &str, workflow: &str, copies: &[(&str, &str, String)]) -> Result<()> {
     anyhow::ensure!(skill.starts_with("---\nname: fragment\ndescription: "), "cli/SKILL.md opens with a skill's name and description");
-    let install = skill.lines().map(str::trim).find(|l| l.contains(RELEASES)).context("cli/SKILL.md shows no install command")?;
-    let fetched = format!("{RELEASES}fragment-$(uname -s)-$(uname -m).tar.gz | tar -xzf - -C ~/.local/bin");
-    anyhow::ensure!(install.ends_with(&fetched), "the install command unpacks {fetched}, not: {install}");
-    for (path, text) in copies {
-        anyhow::ensure!(text.contains(install), "{path} does not show cli/SKILL.md's install command: {install}");
+    anyhow::ensure!(skill.lines().any(|l| l.trim() == INSTALL), "cli/SKILL.md does not show the install command: {INSTALL}");
+    for (path, platform, text) in copies {
+        let install = INSTALL.replace("{{platform}}", platform);
+        anyhow::ensure!(text.contains(&install), "{path} does not show cli/SKILL.md's install command: {install}");
     }
     let field = |key: &str| workflow.lines().filter_map(|l| l.trim().strip_prefix(key)).collect::<Vec<_>>();
     let built: Vec<(&str, &str)> = field("target: ").into_iter().zip(field("asset: ")).collect();
     anyhow::ensure!(built == RELEASE_ASSETS, "the release builds {built:?}, not the assets the install fetches: {RELEASE_ASSETS:?}");
+    let assets = RELEASE_ASSETS.map(|(_, asset)| asset);
+    anyhow::ensure!(assets == fragment_core::release::CLI_ASSETS, "the platform's /cli/ sends installs to {:?}, not the assets the release builds: {assets:?}", fragment_core::release::CLI_ASSETS);
     let packed = r#"tar -czf "$RUNNER_TEMP/fragment-${{ matrix.asset }}.tar.gz" -C "target/${{ matrix.target }}/release" fragment"#;
     anyhow::ensure!(workflow.contains(packed), "each release asset is a tarball of `fragment` alone: {packed}");
     // called from ci.yml, the release shares its run, and its artifacts
@@ -1147,12 +1177,22 @@ mod tests {
     fn the_install_fetches_what_the_release_builds() {
         let read = |path: &str| std::fs::read_to_string(super::devstack::repo_root().join(path)).unwrap();
         let (skill, workflow) = (read("cli/SKILL.md"), read(".github/workflows/release.yml"));
-        let copies = [("README.md", read("README.md"))];
+        let copies: Vec<_> = super::INSTALL_COPIES.iter().map(|(path, platform)| (*path, *platform, read(path))).collect();
         assert!(super::skill_installs_release(&skill, &workflow, &copies).is_ok());
         assert!(super::skill_installs_release(&skill, &workflow.replace("asset: Darwin-arm64", "asset: Darwin-aarch64"), &copies).is_err());
-        assert!(super::skill_installs_release(&skill, &workflow, &[("README.md", read("README.md").replace("uname -m", "arch"))]).is_err());
+        assert!(super::skill_installs_release(&skill, &workflow, &[("README.md", "https://finite.chat", read("README.md").replace("uname -m", "arch"))]).is_err());
+        // a copy that names another platform than its own, or a skill that names one
+        assert!(super::skill_installs_release(&skill, &workflow, &[("README.md", "https://preview.example", read("README.md"))]).is_err());
+        assert!(super::skill_installs_release(&skill.replace("{{platform}}/cli/", "https://finite.chat/cli/"), &workflow, &copies).is_err());
         assert!(super::skill_installs_release(&skill.replacen("name: fragment", "title: fragment", 1), &workflow, &copies).is_err());
         assert!(super::skill_installs_release(&skill, &workflow.replace("pattern: fragment-*", "pattern: '*'"), &copies).is_err());
+    }
+
+    /// No committed file follows GitHub's latest release: each install
+    /// names the exact version it fetches. Fails on a tree that still has one.
+    #[test]
+    fn nothing_follows_the_latest_release() {
+        super::no_latest_release(&super::devstack::repo_root()).unwrap();
     }
 
     /// Goal: `--build-only` takes a run's selection, which picks the

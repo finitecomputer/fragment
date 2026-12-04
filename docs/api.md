@@ -34,8 +34,10 @@ other bindings are `cell/wrangler.jsonc`'s. An app's isolate gets an env
 the platform builds, so no author code can name a binding.
 
 Every answer of the platform's host names its release in
-`x-fragment-deploy` (`FRAGMENT_DEPLOY_ID`), and, when CI published and
-verified a CLI for the release's inputs, that version in `x-fragment-cli`.
+`x-fragment-deploy` (`FRAGMENT_DEPLOY_ID`), and, when it names a published
+CLI release (`FRAGMENT_CLI_VERSION`: the one CI published and verified for
+production's inputs; a box's, the one it was packed with), that version in
+`x-fragment-cli`, where its `/cli/` install sends each machine (Agent docs).
 
 A request body is at most what the zone's Cloudflare plan takes (100 MB
 on Free and Pro). A person's blob upload is refused past the deployment's
@@ -2479,6 +2481,15 @@ filled by whoever shows it (`fragment_templates::agent_doc`), the cell with
 its own platform and fragments' origin. They answer anyone, `text/plain;
 charset=utf-8`, `no-cache`, an `ETag` of the file and what filled it. On a
 fragment's host the same paths are the fragment's.
+
+Their install line fetches `GET /cli/fragment-<uname -s>-<uname -m>.tar.gz`
+from the platform's host, which answers `302` (`no-store`) to that file
+of the CLI release the deployment names in `x-fragment-cli`
+(`releases/download/v<version>/` on GitHub), or 404 where it names none or
+no release holds that file. No install follows GitHub's `latest`, one flag
+per repository that any release there can take (`cargo xtask check`). A
+self-hosted box names the release it was packed with
+(`fragment_box::release::Manifest::cli`).
 
 ### Operations as MCP tools (`fragment mcp`)
 

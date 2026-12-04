@@ -67,7 +67,7 @@ fn release(root: &Path) -> Release {
     let celld = dir.join("bin/celld");
     fs::write(&celld, "#!/bin/sh\ncase \"$CELLD_EGRESS_SERVICES\" in *:*) echo celld;; \"\") echo celld;; *) echo \"CELLD_EGRESS_SERVICES: bad\" >&2; exit 1;; esac\n").unwrap();
     fs::set_permissions(&celld, fs::Permissions::from_mode(0o755)).unwrap();
-    let manifest = Manifest { version: "r1".into(), commit: "c".repeat(40), arch: "x86_64".into(), schema: "s".into(), celld: "celld".into(), computer_image: Some(format!("ghcr.io/finitecomputer/fragment-hermes@sha256:{}", "b".repeat(64))), trusted_images: vec![], files: Default::default() };
+    let manifest = Manifest { version: "r1".into(), commit: "c".repeat(40), arch: "x86_64".into(), schema: "s".into(), celld: "celld".into(), computer_image: Some(format!("ghcr.io/finitecomputer/fragment-hermes@sha256:{}", "b".repeat(64))), trusted_images: vec![], cli: None, files: Default::default() };
     fs::write(dir.join(MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
     Release::at(&dir).unwrap()
 }
