@@ -108,7 +108,7 @@ function page(t, first) {
   const calls = [];
   const api = (method, path, body) => new Promise((ok, fail) => calls.push({ method, path, body, ok, fail }));
   const reads = { asked: 0, shown: 0, updating: false, listFailed: false, noticesFailed: false };
-  const shell = { notices: first, open: { frame: frames.chat, at: { left: 70, width: 560, bottom: 120 }, agents: [AGENT] } };
+  const shell = { notices: first, opened: [], open: { frame: frames.chat, at: { left: 70, width: 560, bottom: 120 }, agents: [AGENT] } };
   const told = [];
   let ui = null;
   const load = async () => {
@@ -121,7 +121,7 @@ function page(t, first) {
     api, el: (tag, cls, text) => new Node(tag, cls, text), seg: (s) => s, named: (n) => n, section: stub, line: stub, actionLine: stub,
     computer: () => ({ computer: "computer:aa", phase: "awake", generation: 3, notices: [] }), notices: () => shell.notices, agents: () => new Map(), computerFailed: () => false, setupPending: () => true,
     made: () => {}, computerIs: () => {}, openScreen: () => {}, markOffer: () => {}, reads: () => reads, load, timers: c, now: c.now, openPage: () => {},
-    dock: () => shell.open, tellDock: (frame, height) => told.push([frame === frames.chat ? "chat" : "other", height]),
+    dock: () => shell.open, agentChat: (fragment) => (shell.open?.agents.includes(fragment) ? null : () => shell.opened.push(fragment)), tellDock: (frame, height) => told.push([frame === frames.chat ? "chat" : "other", height]),
   });
   // the card as drawn is 180 tall
   const render = () => {
@@ -242,6 +242,25 @@ test("one that came while its chat wasn't open waits in the band, and docks over
   assert.ok(p.dockBox.children[0].classList.contains("rising"), "it rises in there");
   assert.deepEqual(p.dockBox.style, { left: "70px", width: "560px", bottom: "128px" });
   assert.deepEqual(p.told.at(-1), ["chat", 188]);
+});
+
+test("waiting in the band, it offers a way to its agent's chat; docked, or about no agent, it doesn't", (t) => {
+  const p = page(t, [ask()]);
+  const way = () => walk(p.band).find((n) => n.className === "notice-open-chat") ?? null;
+  assert.equal(way(), null, "docked: no way, it is there");
+  p.shell.open = null;
+  p.render();
+  p.c.tick(200);
+  const go = way();
+  assert.ok(go, "in the band: a way to its chat");
+  assert.equal(go.dataset.openChat, AGENT);
+  assert.equal(go.tag, "button");
+  go.onclick();
+  assert.deepEqual(p.shell.opened, [AGENT], "that agent's chat asked for");
+  // a notice about no agent (the computer's own) offers none
+  p.shell.notices = [ask({ id: "computer:update", kind: "update", agent: undefined })];
+  p.render();
+  assert.equal(way(), null);
 });
 
 test("an answer whose server says no words of its own says Done", async (t) => {

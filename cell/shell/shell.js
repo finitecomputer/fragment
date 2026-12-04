@@ -2271,6 +2271,21 @@ const { computerOf, prewake, renderComputer, restartComputer, computerSection, p
     if (!frame || frame.hidden || $("frames").hidden || !docks.has(name)) return null;
     return { frame, at: docks.get(name), agents: agentsOf(name).map((id) => state.agents.get(id)?.fragment).filter(Boolean) };
   },
+  // a way to an agent's chat, for a notice about it waiting in the band:
+  // the chat the list shows where something was said last (likeliest where
+  // it asked; an empty one, which the list puts first, only failing that),
+  // or a new one; none while one of its chats is open (there it docks) or
+  // it isn't the person's
+  agentChat: (fragment) => {
+    const agent = [...state.agents.values()].find((a) => a.fragment === fragment);
+    if (!agent?.identity) return null;
+    if (!state.page && state.current && agentsOf(state.current).includes(agent.identity)) return null;
+    return () => {
+      const theirs = shown(chats()).filter((f) => own(f) && !threads.isPair(f) && agentsOf(f.name).includes(agent.identity)).sort((a, b) => (b.previewAt ?? 0) - (a.previewAt ?? 0) || newestChat(a, b))[0];
+      if (theirs) pickChat(theirs.name);
+      else newChat(agent.identity).then(() => prewake(), () => {});
+    };
+  },
   tellDock: (frame, height) => {
     const name = frame.dataset.fragment;
     if (name) originOf(name).then((origin) => frame.contentWindow?.postMessage({ fragment: KIND.dock, height }, origin), () => {});

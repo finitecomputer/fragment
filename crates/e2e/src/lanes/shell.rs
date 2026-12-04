@@ -5393,8 +5393,8 @@ fn vault_dock_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session
         json!({ "typed": typed, "said": said, "gone": gone, "closed": closed, "vault": vault.body, "dock": b.eval(page, "window.__dock").unwrap_or(Value::Null) }),
     );
     shell(api, session, "DELETE", &format!("/api/vault/{name}"), None, &[])?;
-    // asked while settings are open: in the band there, docked once its chat
-    // is opened, and a Decline folds it away
+    // asked while settings are open: in the band there, with a way to its
+    // agent's chat, docked once that's taken, and a Decline folds it away
     let later = "e2e-dock-later";
     b.eval(page, "(document.getElementById('settings').click(), true)")?;
     b.until(page, "location.pathname === '/settings' && !!document.querySelector('#settings-data')", wait);
@@ -5404,12 +5404,21 @@ fn vault_dock_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session
         &format!("[...document.querySelectorAll('#computer-notices .computer-notice[data-kind=vault_ask]')].some((n) => n.innerText.includes({})) && document.getElementById('ask-dock').hidden", js(later)),
         std::time::Duration::from_secs(120),
     );
+    let way = "document.querySelector('#computer-notices .computer-notice[data-kind=vault_ask] .notice-open-chat')";
+    let offered = b.eval(page, &format!("{way}?.innerText ?? null"))?;
     let _ = b.screenshot(page, &shots.join("vault-ask-band-settings.png"));
-    open_row(b, page, chat, wait)?;
+    b.eval(page, &format!("({way}?.click(), true)"))?;
+    let landed = b.until(page, &format!("[...document.querySelectorAll('#frames iframe')].find((f) => !f.hidden)?.dataset.fragment === {} && !document.getElementById('frames').hidden", js(chat)), wait);
+    let landed_on = b.eval(page, "[...document.querySelectorAll('#frames iframe')].find((f) => !f.hidden)?.dataset.fragment ?? null")?;
     let docked_card = format!("document.querySelector('#ask-dock:not([hidden]) .ask-card')?.innerText.includes({})", js(later));
     let mut there = Value::Null;
     let moved = b.until(page, &docked_card, wait) && s.eventually(std::time::Duration::from_secs(5), || placed(b).map(|v| { let ok = fits(&v); there = v; ok }).unwrap_or(false));
-    s.ok("one asked while settings were open waits in the band there, and docks above the composer once its chat is opened", asked.status == 200 && banded && moved, json!({ "banded": banded, "docked": there }));
+    let says = offered.as_str().is_some_and(|t| t.starts_with("Open ") && t.contains("chat"));
+    s.ok(
+        "one asked while settings were open waits in the band there, its Open chat takes the person to the agent's chat, and it docks above the composer there",
+        asked.status == 200 && banded && says && landed && moved,
+        json!({ "banded": banded, "offered": offered, "landed": landed, "landed_on": landed_on, "asked_in": chat, "docked": there }),
+    );
     b.eval(page, "([...document.querySelectorAll('#ask-dock .ask-actions button')].find((x) => x.textContent === 'Decline')?.click(), true)")?;
     let folded = b.until(page, "document.getElementById('ask-dock').hidden", wait)
         && s.eventually(std::time::Duration::from_secs(5), || b.eval_in_frame(page, chat, "document.getElementById('dock').getBoundingClientRect().height").ok().and_then(|v| v.as_f64()) == Some(0.0));

@@ -74,7 +74,7 @@ export function platformImage(img, path) {
     .catch(() => img.remove?.());
 }
 
-export function createComputer({ api, el, seg, named, section, line, actionLine, computer, notices, agents, computerFailed, setupPending, made, computerIs, openScreen, markOffer, reads, load, openPage, focusedNotice = () => null, clearFocusedNotice = () => {}, dock = () => null, tellDock = () => {}, timers = globalThis, now = () => Date.now() }) {
+export function createComputer({ api, el, seg, named, section, line, actionLine, computer, notices, agents, computerFailed, setupPending, made, computerIs, openScreen, markOffer, reads, load, openPage, focusedNotice = () => null, clearFocusedNotice = () => {}, dock = () => null, agentChat = () => null, tellDock = () => {}, timers = globalThis, now = () => Date.now() }) {
   // ---- the computer: awake while the person is here, and its updates ----
   // The person's computer, made once (making it again is the same one:
   // docs/api.md).
@@ -274,6 +274,16 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     if (failed.has(n.id)) copy.append(el("p", null, failed.get(n.id).said));
     if (n.detail) copy.append(el("p", "notice-detail", n.detail));
     if (n.field) copy.append(fieldOf(n));
+    // one about an agent whose chat isn't open (`agentChat`: none when it
+    // is, or the agent isn't the person's): a way there, where it docks
+    const toChat = n.agent && !n.mustAnswer ? agentChat(n.agent) : null;
+    if (toChat) {
+      const go = named(el("button", "notice-open-chat"), n.agent, (t) => `Open ${t}'s chat →`);
+      go.type = "button";
+      go.dataset.openChat = n.agent;
+      go.onclick = () => toChat();
+      copy.append(go);
+    }
     (n.actions ?? []).forEach((a, i) => actions.append(actionOf(n, a, i === 0)));
     // its picture (an agent's), a platform path; one that won't load goes
     if (n.image) {
