@@ -597,13 +597,14 @@ fn forward(d: &Delivery, shared: &Shared) -> Result<Answer, String> {
     for (name, value) in &d.headers {
         req = req.header(name.as_str(), value.as_slice());
     }
-    let resp = req.body(d.body.clone()).send().map_err(|e| format!("the platform did not answer: {e}"))?;
+    // its errors are said without their URL, whose query holds the token
+    let resp = req.body(d.body.clone()).send().map_err(|e| format!("the platform did not answer: {}", e.without_url()))?;
     let status = resp.status().as_u16();
     let text = |h: &str| resp.headers().get(h).and_then(|v| v.to_str().ok()).map(str::to_string);
     let (content_type, retry_after) = (text("content-type"), text("retry-after"));
     let mut body = vec![];
     // bounded: ANSWER_MAX + 1 bytes
-    resp.take(ANSWER_MAX as u64 + 1).read_to_end(&mut body).map_err(|e| format!("the platform's answer was cut off: {e}"))?;
+    resp.take(ANSWER_MAX as u64 + 1).read_to_end(&mut body).map_err(|e| format!("the platform's answer was cut off ({:?})", e.kind()))?;
     if body.len() > ANSWER_MAX {
         return Err(format!("the platform's answer is past {ANSWER_MAX} bytes"));
     }
@@ -910,6 +911,32 @@ mod tests {
         let p = PublicInbox::start(Options { socket: scratch_socket(), upstream_port: gone, platform_url: PLATFORM.into(), limits: Limits::BOX }).unwrap();
         let (status, _, _) = send(&p, &delivery(&format!("/api/f/{NAME}/inbox"), "", "{}"));
         assert_eq!(status, 502);
+    }
+
+    /// Goal: a delivery the platform doesn't answer is said in the log
+    /// without its inbox token: the reason names the app, never the URL
+    /// the token rides in.
+    #[test]
+    fn a_failed_forward_never_says_its_token() {
+        let gone = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let shared = Shared {
+            upstream: format!("http://127.0.0.1:{gone}"),
+            host: "chat.example.net".into(),
+            scheme: "https".into(),
+            http: reqwest::blocking::Client::builder().no_proxy().build().unwrap(),
+            limits: Limits::BOX,
+            senders: Mutex::new(Senders::default()),
+            in_flight: AtomicUsize::new(0),
+            quiet: Mutex::new(Quiet::default()),
+        };
+        let token = "0123456789abcdef0123456789abcdef";
+        let d = Delivery { fragment: NAME.into(), token: Some(token.into()), sender: "203.0.113.7".parse().unwrap(), headers: vec![], body: b"{}".to_vec() };
+        let why = forward(&d, &shared).unwrap_err();
+        assert!(!why.contains(token), "the token in the log: {why}");
+        assert!(why.contains("did not answer"), "{why}");
     }
 
     /// Goal: each sender's share: a burst from rest, then its rate; past it
