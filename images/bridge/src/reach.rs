@@ -10,15 +10,26 @@
 //! them (two reads at once never tell one twice, nor lose one that came
 //! meanwhile), and gives them back when it fails.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use serde_json::Value;
 
-/// Calls to the platform that got no answer, and those a lookup failed,
-/// since the last said (`said`).
-static FAILED: AtomicU32 = AtomicU32::new(0);
-static LOOKUPS: AtomicU32 = AtomicU32::new(0);
+/// Calls to the platform that got no answer (its high 32 bits), and those
+/// a lookup failed (its low 32), since a read last took them: one word,
+/// so a failure and its lookup are counted, and taken, at once.
+static COUNTS: AtomicU64 = AtomicU64::new(0);
+
+/// `counts` with `failed` and `lookups` more, each half saturating.
+fn plus(counts: u64, failed: u32, lookups: u32) -> u64 {
+    let (f, l) = split(counts);
+    (u64::from(f.saturating_add(failed)) << 32) | u64::from(l.saturating_add(lookups))
+}
+
+/// `counts`' failures and lookups.
+fn split(counts: u64) -> (u32, u32) {
+    ((counts >> 32) as u32, counts as u32)
+}
 /// The state last said (`state`'s query).
 static SAID: Mutex<String> = Mutex::new(String::new());
 
@@ -51,11 +62,8 @@ pub fn words(e: &(dyn std::error::Error + 'static)) -> String {
 
 /// A call to the platform that got no answer, `why`.
 pub fn failed(why: &str) {
-    let add = |n: u32| Some(n.saturating_add(1));
-    let _ = FAILED.try_update(Ordering::Relaxed, Ordering::Relaxed, add);
-    if lookup(why) {
-        let _ = LOOKUPS.try_update(Ordering::Relaxed, Ordering::Relaxed, add);
-    }
+    let lookups = u32::from(lookup(why));
+    let _ = COUNTS.try_update(Ordering::Relaxed, Ordering::Relaxed, |c| Some(plus(c, 1, lookups)));
 }
 
 /// The hosts state's query (`pin=…&dns=…`), from `hosts::STATE`'s text,
@@ -83,7 +91,7 @@ pub struct Told {
 /// last said, and the counts when any, taken (`unsaid` gives them back).
 pub fn query() -> (String, Told) {
     let state = state_query(&std::fs::read_to_string(crate::hosts::STATE).unwrap_or_default());
-    let (failed, lookups) = (FAILED.swap(0, Ordering::Relaxed), LOOKUPS.swap(0, Ordering::Relaxed));
+    let (failed, lookups) = split(COUNTS.swap(0, Ordering::Relaxed));
     let mut q = vec![];
     if !state.is_empty() && *SAID.lock().unwrap_or_else(|p| p.into_inner()) != state {
         q.push(state.clone());
@@ -101,9 +109,7 @@ pub fn said(t: Told) {
 
 /// A read that failed: its counts are told by the next.
 pub fn unsaid(t: Told) {
-    let more = |by: u32| move |n: u32| Some(n.saturating_add(by));
-    let _ = FAILED.try_update(Ordering::Relaxed, Ordering::Relaxed, more(t.failed));
-    let _ = LOOKUPS.try_update(Ordering::Relaxed, Ordering::Relaxed, more(t.lookups));
+    let _ = COUNTS.try_update(Ordering::Relaxed, Ordering::Relaxed, |c| Some(plus(c, t.failed, t.lookups)));
 }
 
 #[cfg(test)]
@@ -118,6 +124,14 @@ mod tests {
         for w in ["client error (Connect): tcp connect error: Connection refused (os error 111)", "/api/computer: no answer in 30000 ms"] {
             assert!(!lookup(w), "{w}");
         }
+    }
+
+    #[test]
+    fn both_counts_live_in_one_word_each_half_saturating() {
+        assert_eq!(split(plus(0, 1, 1)), (1, 1));
+        assert_eq!(split(plus(plus(0, 2, 1), 1, 0)), (3, 1));
+        assert_eq!(split(plus(u64::MAX, 1, 1)), (u32::MAX, u32::MAX));
+        assert_eq!(split(plus(plus(0, u32::MAX, 0), 1, 5)), (u32::MAX, 5), "a full count never spills into the other");
     }
 
     #[test]

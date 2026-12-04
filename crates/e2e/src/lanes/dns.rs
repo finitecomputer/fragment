@@ -127,6 +127,10 @@ pub fn dns(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "read": read, "restored": view["restored"], "think": think, "slept": slept, "hosts": pinned, "sidecars": sidecars, "asked": asked }),
     );
 
+    // the node's log up to the next start: the reach check looks only
+    // between the two, at the start whose public DNS was dropped
+    let logged_after = super::vault::logs(s).lines().count();
+
     // ---- dropped while it is awake
     let before = newest_save(api, &id);
     let _ = api.signed(&owner, "POST", &format!("/api/computers/{id}/wake"), Some(&json!({})));
@@ -141,6 +145,7 @@ pub fn dns(s: &mut Suite, api: &Api) -> Result<()> {
     let told: Vec<Value> = super::vault::logs(s)
         .lines()
         .skip(logged_before)
+        .take(logged_after.saturating_sub(logged_before))
         .filter_map(|l| l.find('{').map(|at| &l[at..]))
         .filter_map(|l| serde_json::Deserializer::from_str(l).into_iter::<Value>().next().and_then(Result::ok))
         .filter(|v| v["guest"] == "reach" && v["computer"] == id.as_str())
