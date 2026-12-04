@@ -296,3 +296,121 @@ test("another chat opened: the one it was docked over closes its room", (t) => {
   p.c.tick(200);
   assert.ok(p.told.some(([which, h]) => which === "chat" && h === 0));
 });
+
+test("a field revealed while docked is masked again in the band, keeping what was pasted", (t) => {
+  const p = page(t, [ask()]);
+  p.render();
+  p.dockBox.querySelector("input").value = "github_pat_secret";
+  walk(p.dockBox).find((n) => n.className === "ask-eye").onclick();
+  assert.equal(p.dockBox.querySelector("input").type, "text");
+  // moving to a page with no chat (Settings): band has no Hide toggle, so it re-masks
+  p.shell.open = null;
+  p.render();
+  const inBand = p.band.querySelector("input");
+  assert.equal(inBand.type, "password", "re-masked in the band");
+  assert.equal(inBand.value, "github_pat_secret", "pasted value kept");
+  // back in the agent's chat, revealed again, then switching to another agent's chat
+  p.shell.open = { frame: p.frames.chat, at: { left: 70, width: 560, bottom: 120 }, agents: [AGENT] };
+  p.render();
+  assert.equal(p.dockBox.querySelector("input").type, "password");
+  assert.equal(walk(p.dockBox).find((n) => n.className === "ask-eye").attrs["aria-pressed"], "false");
+  walk(p.dockBox).find((n) => n.className === "ask-eye").onclick();
+  assert.equal(p.dockBox.querySelector("input").type, "text");
+  p.shell.open = { frame: p.frames.other, at: { left: 0, width: 500, bottom: 100 }, agents: ["juniper--k3x9"] };
+  p.render();
+  assert.equal(p.band.querySelector("input").type, "password", "re-masked when switching chats");
+  assert.equal(p.band.querySelector("input").value, "github_pat_secret");
+});
+
+test("two asks for the same agent: Save shows the first's confirmation before the second rises in", async (t) => {
+  const ASK2 = "vault_ask:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  const ask2 = ask({ id: ASK2, title: "dome asks for stripe-key" });
+  const p = page(t, [ask(), ask2]);
+  p.render();
+  assert.equal(p.dockBox.children[0].dataset.id, ASK);
+  assert.deepEqual(p.band.children.map((r) => r.dataset.id), [ASK2]);
+  p.dockBox.querySelector("input").value = "github_pat_x";
+  walk(p.dockBox).find((n) => n.tag === "button" && n.textContent === "Save to Vault").onclick();
+  p.calls[0].ok({ id: "ae7a341ef9e1e6f9a645070bb874f1ae", state: "saved" });
+  await settle();
+  // refresh arrives after Save's answer with the second ask still pending
+  p.calls[1].ok({ notices: [ask2] });
+  await settle();
+  p.render();
+  assert.deepEqual(p.words(p.dockBox), ["github-readonly saved to your Vault"], "first ask's confirmation shows");
+  assert.deepEqual(p.band.children.map((r) => r.dataset.id), [ASK2], "second ask stays in the band while confirmation shows");
+  // another redraw during DONE_MS keeps the confirmation up and the second ask in the band
+  p.render();
+  assert.deepEqual(p.words(p.dockBox), ["github-readonly saved to your Vault"]);
+  assert.deepEqual(p.band.children.map((r) => r.dataset.id), [ASK2]);
+  p.c.tick(2_600);
+  assert.ok(p.dockBox.children[0].classList.contains("leaving"));
+  assert.deepEqual(p.band.children.map((r) => r.dataset.id), [ASK2], "still waiting while confirmation fades");
+  p.c.tick(200);
+  assert.equal(p.band.children.length, 0, "second ask left the band");
+  assert.equal(p.dockBox.hidden, false);
+  assert.equal(p.dockBox.children[0].dataset.id, ASK2, "second ask rose into the dock");
+  assert.ok(p.dockBox.children[0].classList.contains("rising"));
+});
+
+test("two asks for the same agent: a refresh before Save's answer keeps the first busy, then confirms, then docks the second", async (t) => {
+  const ASK2 = "vault_ask:cccccccccccccccccccccccccccccccc";
+  const ask2 = ask({ id: ASK2, title: "dome asks for stripe-key" });
+  const p = page(t, [ask(), ask2]);
+  p.render();
+  p.dockBox.querySelector("input").value = "github_pat_x";
+  walk(p.dockBox).find((n) => n.tag === "button" && n.textContent === "Save to Vault").onclick();
+  // refresh lands before POST resolves, dropping ask1 and leaving ask2
+  p.shell.notices = [ask2];
+  p.render();
+  assert.equal(p.dockBox.hidden, false);
+  assert.equal(p.dockBox.children[0].dataset.id, ASK, "first ask stays busy in the dock");
+  assert.deepEqual(p.band.children.map((r) => r.dataset.id), [ASK2], "second ask does not preempt it");
+  p.calls[0].ok({ id: "ae7a341ef9e1e6f9a645070bb874f1ae", state: "saved" });
+  await settle();
+  p.calls[1].ok({ notices: [ask2] });
+  await settle();
+  p.render();
+  assert.deepEqual(p.words(p.dockBox), ["github-readonly saved to your Vault"], "first ask's confirmation still shows");
+  assert.deepEqual(p.band.children.map((r) => r.dataset.id), [ASK2]);
+  p.c.tick(2_600);
+  p.c.tick(200);
+  assert.equal(p.band.children.length, 0);
+  assert.equal(p.dockBox.children[0].dataset.id, ASK2, "second ask rises once confirmation ends");
+  assert.ok(p.dockBox.children[0].classList.contains("rising"));
+});
+
+test("leaving the chat while a confirmation is showing clears it and lets another chat dock its own ask", async (t) => {
+  const OTHER = "juniper--k3x9";
+  const otherAsk = ask({ id: "vault_ask:dddddddddddddddddddddddddddddddd", agent: OTHER, title: "juniper asks for linear-key" });
+  // direct chat-to-chat switch during confirmation
+  const p = page(t, [ask(), otherAsk]);
+  p.render();
+  p.dockBox.querySelector("input").value = "github_pat_x";
+  walk(p.dockBox).find((n) => n.tag === "button" && n.textContent === "Save to Vault").onclick();
+  p.calls[0].ok({ id: "ae7a341ef9e1e6f9a645070bb874f1ae", state: "saved" });
+  await settle();
+  p.calls[1].ok({ notices: [otherAsk] });
+  await settle();
+  p.render();
+  assert.deepEqual(p.words(p.dockBox), ["github-readonly saved to your Vault"]);
+  p.shell.open = { frame: p.frames.other, at: { left: 0, width: 500, bottom: 100 }, agents: [OTHER] };
+  p.render();
+  assert.equal(p.dockBox.hidden, false);
+  assert.equal(p.dockBox.children[0].dataset.id, otherAsk.id, "other chat's ask docks immediately");
+  assert.equal(p.band.children.length, 0);
+  assert.ok(p.told.some(([which, h]) => which === "chat" && h === 0), "previous chat's room closed");
+  // switching to Settings during confirmation clears it and closes the chat's room
+  p.dockBox.querySelector("input").value = "lin_api_x";
+  walk(p.dockBox).find((n) => n.tag === "button" && n.textContent === "Save to Vault").onclick();
+  p.calls[2].ok({ id: "dddddddddddddddddddddddddddddddd", state: "saved" });
+  await settle();
+  p.calls[3].ok({ notices: [] });
+  await settle();
+  p.render();
+  assert.deepEqual(p.words(p.dockBox), ["github-readonly saved to your Vault"]);
+  p.shell.open = null;
+  p.render();
+  assert.equal(p.dockBox.hidden, true);
+  assert.deepEqual(p.told.at(-1), ["other", 0]);
+});

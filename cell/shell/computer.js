@@ -273,7 +273,13 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     }
     if (failed.has(n.id)) copy.append(el("p", null, failed.get(n.id).said));
     if (n.detail) copy.append(el("p", "notice-detail", n.detail));
-    if (n.field) copy.append(fieldOf(n));
+    if (n.field) {
+      // the band has no eye to hide it again: a field revealed while docked
+      // returns to the band masked, keeping whatever was typed into it
+      const input = fieldOf(n);
+      input.type = "password";
+      copy.append(input);
+    }
     // one about an agent whose chat isn't open (`agentChat`: none when it
     // is, or the agent isn't the person's): a way there, where it docks
     const toChat = n.agent && !n.mustAnswer ? agentChat(n.agent) : null;
@@ -456,12 +462,20 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
   let dockedId = null;
   let dockedFrame = null;
   let doneSaid = null;
+  let doneShowing = false;
   let doneTimer = null;
   let leaveTimer = null;
   const dockBox = () => document.getElementById("ask-dock");
   function dockedOf(told) {
     const d = dock();
     if (!d) return null;
+    // a card whose answer is still in flight, or whose confirmation is
+    // showing, holds its slot in this chat until it finishes; another ask
+    // for the same agent waits in the band until then
+    const holding = dockedFrame === d.frame && (doneShowing || (dockedId !== null && (pending.has(dockedId) || doneSaid?.id === dockedId)));
+    if (holding) {
+      return dockedId !== null ? (told.find((n) => n.id === dockedId && n.agent && !n.mustAnswer && d.agents.includes(n.agent)) ?? null) : null;
+    }
     return told.find((n) => n.agent && !n.mustAnswer && d.agents.includes(n.agent)) ?? null;
   }
   // its place over the frame, as the chat said (held within the frame)
@@ -552,6 +566,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       timers.clearTimeout(doneTimer);
       timers.clearTimeout(leaveTimer);
       doneTimer = leaveTimer = null;
+      doneShowing = false;
       // drawn again before a read without it (the chat's room resized, an
       // older read come late): what its answer said is kept for when it goes
       if (doneSaid?.id !== n.id) doneSaid = null;
@@ -565,28 +580,35 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       return card;
     }
     if (dockedId !== null) {
+      const d = dock();
       // gone from a read while its own answer is still under way (the
       // change told this page before the answer came back): kept, busy, as
       // it was, until that answer says whether it was taken
-      if (pending.has(dockedId)) {
+      if (pending.has(dockedId) && d?.frame === dockedFrame) {
         placeDock();
         return null;
       }
       const was = dockedId;
       dockedId = null;
-      if (doneSaid?.id === was) {
-        // answered here: a line says so, then goes
+      if (doneSaid?.id === was && d?.frame === dockedFrame) {
+        // answered here: a line says so, then goes, letting any next ask
+        // waiting in the band rise into its place
         const done = el("div", "ask-done");
         const ok = el("span", "ask-ok");
         ok.append(icon("check"));
         done.append(ok, el("span", null, doneSaid.said));
         doneSaid = null;
+        doneShowing = true;
         box.replaceChildren(done);
         placeDock();
         sayDockHeight();
         doneTimer = timers.setTimeout(() => {
           done.classList.add("leaving");
-          leaveTimer = timers.setTimeout(clearDock, LEAVE_MS);
+          leaveTimer = timers.setTimeout(() => {
+            doneShowing = false;
+            doneTimer = leaveTimer = null;
+            renderComputer();
+          }, LEAVE_MS);
         }, DONE_MS);
       } else {
         doneSaid = null;
@@ -596,14 +618,17 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       }
       return null;
     }
-    // nothing to show, and nothing leaving: none there, and its room closed
-    if (doneTimer === null && leaveTimer === null) clearDock();
+    // nothing to show, and nothing leaving (or the chat a confirmation was
+    // drawn over closed): none there, and its room closed
+    if ((doneTimer === null && leaveTimer === null) || (doneShowing && dock()?.frame !== dockedFrame)) clearDock();
     else placeDock();
     return null;
   }
   function clearDock() {
     timers.clearTimeout(doneTimer);
+    timers.clearTimeout(leaveTimer);
     doneTimer = leaveTimer = null;
+    doneShowing = false;
     const box = dockBox();
     if (!box) return;
     box.replaceChildren();
