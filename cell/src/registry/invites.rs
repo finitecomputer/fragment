@@ -154,8 +154,9 @@ struct DueRow {
 impl RegistryCell {
     /// `/invite`: the invite kept against the email, for its person's yes,
     /// and mailed. The row is written before the mail goes, so a list read
-    /// meanwhile shows it, and taken back when the mail is not sent. Whoever
-    /// holds the email now has their open pages told.
+    /// meanwhile shows it, and taken back when the mail is not sent. On a
+    /// deployment that sends no mail it waits unmailed. Whoever holds the
+    /// email now has their open pages told.
     pub(super) async fn invite(&self, i: InviteEmail) -> CellResult<()> {
         if !mail::valid_address(&i.email) || i.email != i.email.to_ascii_lowercase() {
             return Err(CellError::invalid(format!("{:?} is not a lower-case email", i.email)));
@@ -190,27 +191,32 @@ impl RegistryCell {
                 i.sharer.as_str().into(),
             ],
         )?;
-        // the platform's own page, where its person accepts it, then opens
-        // the fragment (auth.rs `/auth/fragment`, FIN-502): never the
-        // fragment's address, which is no one's to open until they do
-        let link = format!("{}/auth/fragment?name={}", self.cfg.platform(), i.fragment);
-        let days = limits::INVITE_TTL_S / (24 * 3600);
-        let invite = mail::invite(&i.email, &from, &i.title, i.role == Role::Editor, &link, days);
-        let sent = crate::mail::send(&self.env, self.cfg, &invite).await;
-        if let Err(e) = sent {
-            self.exec(
-                "DELETE FROM invites_waiting WHERE email = ? AND fragment = ? AND expires_at = ?",
-                vec![i.email.as_str().into(), i.fragment.as_str().into(), SqlStorageValue::Integer(i.expires_at)],
-            )?;
-            return Err(e);
+        // a deployment that sends no mail (a self-hosted box) still shares:
+        // the invite waits unmailed, and its person sees it among their
+        // notices (`NoticesOf`), as an org's offer is when its mail fails
+        if self.cfg.mail_from.is_some() {
+            // the platform's own page, where its person accepts it, then
+            // opens the fragment (auth.rs `/auth/fragment`, FIN-502): never
+            // the fragment's address, which is no one's to open until they do
+            let link = format!("{}/auth/fragment?name={}", self.cfg.platform(), i.fragment);
+            let days = limits::INVITE_TTL_S / (24 * 3600);
+            let invite = mail::invite(&i.email, &from, &i.title, i.role == Role::Editor, &link, days);
+            if let Err(e) = crate::mail::send(&self.env, self.cfg, &invite).await {
+                self.exec(
+                    "DELETE FROM invites_waiting WHERE email = ? AND fragment = ? AND expires_at = ?",
+                    vec![i.email.as_str().into(), i.fragment.as_str().into(), SqlStorageValue::Integer(i.expires_at)],
+                )?;
+                return Err(e);
+            }
         }
         self.tell_invitee(&i.email).await;
         // a request for access from whoever signs in as the email is answered
         self.asks_met(&i.fragment, super::asks::Met::Invited(&i.email)).await
     }
 
-    /// Counts a mail in `sharer`'s day, or refuses it (429), counting
-    /// nothing. Days before yesterday are forgotten.
+    /// Counts an invite in `sharer`'s day, mailed or not (a deployment
+    /// that sends no mail holds its invites to the same cap), or refuses it
+    /// (429), counting nothing. Days before yesterday are forgotten.
     fn count_mail(&self, sharer: &str, now: i64) -> CellResult<()> {
         let day = now / DAY_MS;
         let mailed = self.count(
@@ -220,7 +226,7 @@ impl RegistryCell {
         if mailed >= u64::from(limits::INVITE_MAILS_DAILY_MAX) {
             return Err(CellError::new(
                 ErrorCode::RateLimited,
-                format!("you have had {} invites mailed today, the most a day: invite more tomorrow", limits::INVITE_MAILS_DAILY_MAX),
+                format!("you have sent {} invites today, the most a day: invite more tomorrow", limits::INVITE_MAILS_DAILY_MAX),
             ));
         }
         self.exec(

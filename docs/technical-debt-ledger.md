@@ -120,16 +120,16 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   mail fake (`FRAGMENT_MAIL_URL`). A self-hosted node has no mailer: celld
   binds `EMAIL` with workerd's class and every send rejects
   (`E_NO_MAILER`, "this node has no mailer"), which the cell takes as any
-  failed send (`upstream_failed`). An invite to someone new is refused and
-  not kept; a key's or an export's mail is logged as failed; an org's
-  `mailed` and a trial's send say it was not sent. Paul, 2026-10-22: not
-  solved in this pass.
-- **Risk:** on a self-hosted box, people new to it cannot be invited by
-  mail, and nothing mailed reaches anyone. Whether a box with no mailer
-  should still make invites is a product rule, its own PR.
+  failed send (`upstream_failed`). A deployment with no `mail_from` (a
+  box) keeps an invite by email unmailed, among its person's notices; a
+  key's or an export's mail is logged as failed; an org's `mailed` and a
+  trial's send say it was not sent. Paul, 2026-10-22: not solved in this
+  pass.
+- **Risk:** on a self-hosted box, nothing mailed reaches anyone: an
+  invitee learns of an invite only when they next sign in, and no one is
+  mailed when a key is added to their account.
 - **Delete when:** celld relays mail for its node (SMTP, or a company's
-  relay, behind the same binding: its `SendEmail`'s seam), or that product
-  rule lands.
+  relay, behind the same binding: its `SendEmail`'s seam; FIN-1076).
 
 ## A self-hosted box signs in through WorkOS's surface
 

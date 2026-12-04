@@ -186,11 +186,14 @@ design.
 
 **Fix:** none needed. Agents open apps through share links.
 
-### An invite by email is refused
+### A colleague never got an invite email
 
-**Cause:** a self-hosted Fragment sends no email.
+**Cause:** your box sends no email. An invite still waits for its
+person in Fragment.
 
-**Fix:** none needed. New people join by signing in over the tailnet.
+**Fix:** none needed. Tell them: once they sign in as the email you
+invited, they see the invite among their notices and accept it there.
+Someone new joins by signing in over the tailnet first.
 
 ## Names and certificates
 

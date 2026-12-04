@@ -3013,7 +3013,8 @@ fn run(cli: Cli) -> Result<()> {
                             Shared::Invited(i) => {
                                 json_exit(j, &Shared::Invited(i.clone()));
                                 let expires_s = u64::try_from(i.expires_at / 1000).unwrap_or(0);
-                                println!("invited {email} as {} on {name}: they were mailed a link, and are in once they accept it, signed in as {email}", i.role.as_str());
+                                // mailed, unless the platform sends no mail (a self-hosted box)
+                                println!("invited {email} as {} on {name}: it waits for them, signed in as {email}, and they are in once they accept it", i.role.as_str());
                                 println!("  it waits until {}; `fragment invite revoke {name} {email}` takes it back", chrono_like(expires_s));
                                 if warns {
                                     println!("  {}", fragment_core::permit::asked_here("your agent"));

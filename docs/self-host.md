@@ -728,11 +728,11 @@ connections' client secrets, the model keys, the operator keys).
 Master mails through Email Sending's binding (`EMAIL`), or in dev and the
 e2e through the fake. celld binds `EMAIL` with no mailer behind it: every
 send rejects, `E_NO_MAILER`, "this node has no mailer", and the cell takes
-it as any refused send (`upstream_failed`). An invite to someone new is
-refused (its invite is not kept), as before; a key's mail and an export's
-are logged as failed; an org's `mailed` says false. Whether a box with no
-mailer should still make invites is a product rule, for a PR of its own.
-celld's mailer (SMTP relaying) is a later change. Debt:
+it as any refused send (`upstream_failed`). A box names no `mail_from`,
+so the cell tries no mail where it can do without: an invite by email
+waits unmailed, among its person's notices (registry/invites.rs); a
+key's mail and an export's are logged as failed; an org's `mailed` says
+false. celld's mailer (SMTP relaying) is a later change. Debt:
 docs/technical-debt-ledger.md, "No mail without Email Sending".
 
 ## What celld does differently, still true

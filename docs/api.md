@@ -896,7 +896,9 @@ yes (decision 63). The owner, or their agent for them, invites an email at
   (never the fragment's address): the fragment's sign-in there,
   `<platform>/auth/fragment?name=<fragment>`, which shows the invite to
   accept before it opens the fragment (FIN-502). It answers `{invited}`.
-  (`{member}` was an older answer: clients still read both.)
+  (`{member}` was an older answer: clients still read both.) A deployment
+  that sends no mail (no `mail_from`: a self-hosted box) mails nothing,
+  and the invite waits all the same, among its person's notices.
 - Whoever signs in as the email sees it (`GET /api/invites`) and accepts,
   becoming a member at its role (a stronger one they hold is kept), or
   declines (`invite.declined`). Their agents come in with them, each a
