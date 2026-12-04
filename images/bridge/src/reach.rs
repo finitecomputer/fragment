@@ -6,8 +6,9 @@
 //! (`Api::computer`), whose route logs it naming the computer. On
 //! 2026-12-04 a computer's guest could not reach the platform for most of
 //! an hour, and the platform heard nothing: it said so only to itself.
-//! The state is said when it changes; the counts once each, then less what
-//! was said.
+//! The state is said when it changes; the counts once each: a read takes
+//! them (two reads at once never tell one twice, nor lose one that came
+//! meanwhile), and gives them back when it fails.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
@@ -79,10 +80,10 @@ pub struct Told {
 }
 
 /// What the next read of the view says: the state when it changed since
-/// last said, and the counts when any.
+/// last said, and the counts when any, taken (`unsaid` gives them back).
 pub fn query() -> (String, Told) {
     let state = state_query(&std::fs::read_to_string(crate::hosts::STATE).unwrap_or_default());
-    let (failed, lookups) = (FAILED.load(Ordering::Relaxed), LOOKUPS.load(Ordering::Relaxed));
+    let (failed, lookups) = (FAILED.swap(0, Ordering::Relaxed), LOOKUPS.swap(0, Ordering::Relaxed));
     let mut q = vec![];
     if !state.is_empty() && *SAID.lock().unwrap_or_else(|p| p.into_inner()) != state {
         q.push(state.clone());
@@ -96,9 +97,13 @@ pub fn query() -> (String, Told) {
 /// A read said what `query` gave it.
 pub fn said(t: Told) {
     *SAID.lock().unwrap_or_else(|p| p.into_inner()) = t.state;
-    let less = |by: u32| move |n: u32| Some(n.saturating_sub(by));
-    let _ = FAILED.try_update(Ordering::Relaxed, Ordering::Relaxed, less(t.failed));
-    let _ = LOOKUPS.try_update(Ordering::Relaxed, Ordering::Relaxed, less(t.lookups));
+}
+
+/// A read that failed: its counts are told by the next.
+pub fn unsaid(t: Told) {
+    let more = |by: u32| move |n: u32| Some(n.saturating_add(by));
+    let _ = FAILED.try_update(Ordering::Relaxed, Ordering::Relaxed, more(t.failed));
+    let _ = LOOKUPS.try_update(Ordering::Relaxed, Ordering::Relaxed, more(t.lookups));
 }
 
 #[cfg(test)]
@@ -130,12 +135,20 @@ mod tests {
         failed("Connection refused");
         let (q, told) = query();
         assert!(q.ends_with("failed=2&lookups=1"), "{q}");
-        // one more while that read was out: it is said next
+        // one more while that read was out, and a second read at once:
+        // each failure is told by one read, none twice, none lost
         failed("Connection refused");
+        let (q2, told2) = query();
+        assert!(q2.ends_with("failed=1&lookups=0"), "{q2}");
         said(told);
-        let (q, told) = query();
-        assert!(q.ends_with("failed=1&lookups=0"), "{q}");
-        said(told);
+        said(told2);
         assert_eq!(query().0, "");
+        // a read that failed gives its counts back to the next
+        failed("Try again");
+        let (_, lost) = query();
+        unsaid(lost);
+        let (q, told) = query();
+        assert!(q.ends_with("failed=1&lookups=1"), "{q}");
+        said(told);
     }
 }

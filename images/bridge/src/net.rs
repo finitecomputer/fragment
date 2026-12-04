@@ -166,7 +166,12 @@ pub async fn connect_ws(base: &Base, path: &str, headers: &[(&str, String)]) -> 
     };
     match tokio::time::timeout(Duration::from_millis(limits::WS_OPEN_TIMEOUT_MS), open).await {
         Ok(r) => r,
-        Err(_) => Err(format!("{url}: no answer in {} ms", limits::WS_OPEN_TIMEOUT_MS)),
+        Err(_) => {
+            // the platform unreached: counted for its next read of the view
+            let why = format!("{url}: no answer in {} ms", limits::WS_OPEN_TIMEOUT_MS);
+            crate::reach::failed(&why);
+            Err(why)
+        }
     }
 }
 

@@ -522,6 +522,14 @@ fn unanswered(e: &(dyn std::error::Error + 'static)) -> ApiError {
     ApiError::Transport(words)
 }
 
+/// A call that got no answer within its deadline: counted, as any
+/// unanswered call is (`reach::failed`).
+fn timed_out(path: &str) -> ApiError {
+    let words = format!("{path}: no answer in {} ms", limits::HTTP_TIMEOUT_MS);
+    crate::reach::failed(&words);
+    ApiError::Transport(words)
+}
+
 fn refused(status: StatusCode, bytes: &[u8]) -> ApiError {
     let v: Value = serde_json::from_slice(bytes).unwrap_or(Value::Null);
     ApiError::Refused {
@@ -584,7 +592,7 @@ impl Api {
         };
         let (status, bytes) = match tokio::time::timeout(Duration::from_millis(limits::HTTP_TIMEOUT_MS), call).await {
             Ok(r) => r?,
-            Err(_) => return Err(ApiError::Transport(format!("{path}: no answer in {} ms", limits::HTTP_TIMEOUT_MS))),
+            Err(_) => return Err(timed_out(path)),
         };
         if status.is_success() {
             return Ok(bytes);
@@ -598,7 +606,7 @@ impl Api {
     async fn head_of(&self, req: Request<ReqBody>, path: &str) -> Result<Response<Incoming>, ApiError> {
         let res = match tokio::time::timeout(Duration::from_millis(limits::HTTP_TIMEOUT_MS), self.client.request(req)).await {
             Ok(r) => r.map_err(|e| unanswered(&e))?,
-            Err(_) => return Err(ApiError::Transport(format!("{path}: no answer in {} ms", limits::HTTP_TIMEOUT_MS))),
+            Err(_) => return Err(timed_out(path)),
         };
         if res.status().is_success() {
             return Ok(res);
@@ -631,7 +639,13 @@ impl Api {
         let (reach, told) = crate::reach::query();
         let query: Vec<&str> = [if simplex { "simplex=1" } else { "" }, disk.as_str(), reach.as_str()].into_iter().filter(|q| !q.is_empty()).collect();
         let path = if query.is_empty() { "/api/computer".to_string() } else { format!("/api/computer?{}", query.join("&")) };
-        let c: Computer = self.json(Method::GET, &path, None, None).await?;
+        let c: Computer = match self.json(Method::GET, &path, None, None).await {
+            Ok(c) => c,
+            Err(e) => {
+                crate::reach::unsaid(told);
+                return Err(e);
+            }
+        };
         if !disk.is_empty() {
             crate::disk::said();
         }

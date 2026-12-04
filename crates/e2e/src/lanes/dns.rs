@@ -109,6 +109,8 @@ pub fn dns(s: &mut Suite, api: &Api) -> Result<()> {
 
     // ---- dropped from its next start's first moments
     let before = newest_save(api, &id);
+    // the node's log up to this start: its reach line is looked for after
+    let logged_before = super::vault::logs(s).lines().count();
     let watch = s.drop_public_dns_at_start()?;
     let read = say(s, 3, "read notes/dns.txt")?;
     let view = api.signed(&owner, "GET", &format!("/api/computers/{id}"), None)?.body;
@@ -134,9 +136,11 @@ pub fn dns(s: &mut Suite, api: &Api) -> Result<()> {
     let (saved, slept) = slept_saved(s, api, &owner, &id, &before);
     let asked = s.public_dns_asked(&dropping).unwrap_or(0);
     s.ok(CHECKS[2], up && !dropping.is_empty() && thought(&think) && saved, json!({ "think": think, "slept": slept, "sidecars": dropping, "asked": asked }));
-    // what its guest said of reaching the platform, as the platform logged it
+    // what its guest said of reaching the platform from the start whose
+    // public DNS was dropped, as the platform logged it
     let told: Vec<Value> = super::vault::logs(s)
         .lines()
+        .skip(logged_before)
         .filter_map(|l| l.find('{').map(|at| &l[at..]))
         .filter_map(|l| serde_json::Deserializer::from_str(l).into_iter::<Value>().next().and_then(Result::ok))
         .filter(|v| v["guest"] == "reach" && v["computer"] == id.as_str())
