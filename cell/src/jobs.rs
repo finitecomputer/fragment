@@ -1165,7 +1165,7 @@ impl FragmentCell {
         if lent.is_empty() {
             return Ok(json!({ "connections": [] }));
         }
-        let user = crate::connections::workos_user(&self.env, &self.cfg, &owner).await.map_err(retry)?;
+        let user = crate::connections::workos_user(&self.env, self.cfg, &owner).await.map_err(retry)?;
         let mut out = vec![];
         for provider in lent {
             let Some(row) = self.cfg.providers.get(&provider).filter(|p| p.kind == fragment_core::catalog::Kind::Connection) else { continue };

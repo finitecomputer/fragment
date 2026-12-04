@@ -940,10 +940,10 @@ impl VaultCell {
             return Err(lends_none());
         }
         let row = self.cfg.providers.get(&provider).filter(|p| p.kind == Kind::Connection).ok_or_else(lends_none)?;
-        if !row.hosts.iter().any(|h| *h == host) {
+        if !row.hosts.contains(&host) {
             return Err(CellError::new(ErrorCode::Forbidden, format!("{provider} goes to its own hosts alone, not this fetch's")));
         }
-        let user = crate::connections::workos_user(&self.env, &self.cfg, &person).await?.ok_or_else(|| CellError::new(ErrorCode::NotConnected, format!("its owner has no {provider} connected")))?;
+        let user = crate::connections::workos_user(&self.env, self.cfg, &person).await?.ok_or_else(|| CellError::new(ErrorCode::NotConnected, format!("its owner has no {provider} connected")))?;
         let accounts = crate::connections::accounts_at(&self.env, self.cfg, &user, row).await?;
         let chosen = match (row.several(), &account) {
             (false, Some(_)) => return Err(CellError::invalid(format!("{provider} connects one account: name none"))),
