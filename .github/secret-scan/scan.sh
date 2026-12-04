@@ -108,6 +108,26 @@ for tar in "$@"; do
     red=1
     continue
   fi
+  # an own build's exemption holds for its one file: a file of the same path in
+  # another layer (the Hermes base's, say) is none of ours, so a second fails
+  # the scan rather than pass under the exemption (Codex on #1708)
+  if ! twice=$(python3 -I -c '
+import json, sys, tarfile
+image, own = sys.argv[1], {l.strip(): 0 for l in open(sys.argv[2]) if l.strip()}
+with tarfile.open(image) as outer:
+    for name in json.load(outer.extractfile("manifest.json"))[0]["Layers"]:
+        with tarfile.open(fileobj=outer.extractfile(name), mode="r|*") as layer:
+            for member in layer:
+                path = "/" + member.name.lstrip("/").removeprefix("./")
+                if path in own and not member.isdir():
+                    own[path] += 1
+twice = [f"{path} in {n} layers" for path, n in own.items() if n > 1]
+print("; ".join(twice))
+sys.exit(1 if twice else 0)
+' "$tar" "$work/own.txt"); then
+    echo "::error::$image: an own build's path holds another file too: ${twice:-unreadable}"
+    red=1
+  fi
   scan "$image" layers "" . docker --image "file://$(realpath "$tar")"
   scan "$image" config "" "$work/$image/config" filesystem config.json
   if ! printable=$(python3 -I "$here/printable.py" "$tar" "$work/$image/printable"); then
