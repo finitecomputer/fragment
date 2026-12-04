@@ -6,7 +6,7 @@
   <title>Calendar</title>
   <link rel="stylesheet" href="./__fragment.css">
   <style>
-    :root { --hour: 48px; --gutter: 56px; --today: var(--accent); --now: #e5484d; }
+    :root { --quarter: color-mix(in srgb, var(--fg) 13%, transparent); --hour: 48px; --gutter: 56px; --today: var(--accent); --now: #e5484d; }
     /* the shell's type ramp (cell/shell/shell.css), the steps this page takes */
     :root {
       --type-body: 400 .875rem/1.45 var(--font);
@@ -82,7 +82,15 @@
     .hours { position: relative; }
     .hour { height: var(--hour); position: relative; color: var(--faint); font-size: .6875rem; text-align: right; text-transform: lowercase; padding-right: .5rem; }
     .hour span { position: relative; top: -.5em; }
-    .col { position: relative; border-left: 1px solid var(--line); background: repeating-linear-gradient(to bottom, transparent 0 calc(var(--hour) - 1px), var(--line) calc(var(--hour) - 1px) var(--hour)); cursor: cell; }
+    /* a line each hour; a faint dotted one at :15, :30 and :45 (a 1px dot
+       every 4px, an hour's tile each, so none lands on the hour's line) */
+    .col { --dot: conic-gradient(from 90deg at 1px 1px, transparent 180deg, var(--quarter) 0 270deg, transparent 0);
+      position: relative; border-left: 1px solid var(--line); cursor: cell;
+      background:
+        repeating-linear-gradient(to bottom, transparent 0 calc(var(--hour) - 1px), var(--line) calc(var(--hour) - 1px) var(--hour)),
+        var(--dot) 0 calc(var(--hour) / 4 - 1px) / 4px var(--hour),
+        var(--dot) 0 calc(var(--hour) / 2 - 1px) / 4px var(--hour),
+        var(--dot) 0 calc(var(--hour) * 3 / 4 - 1px) / 4px var(--hour); }
     .now { position: absolute; left: -1px; right: 0; height: 2px; background: var(--now); z-index: 2; pointer-events: none; }
     .now::before { content: ""; position: absolute; left: -4px; top: -3px; width: 8px; height: 8px; border-radius: 50%; background: var(--now); }
 
