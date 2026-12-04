@@ -451,10 +451,6 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
         std::process::exit(code);
     })?;
     let Plan { fleet, door } = plan(config, release, &state)?;
-    // the public inbox, when its operator turned it on, from before the
-    // node starts: a delivery until it is ready is the proxy's 502, which a
-    // webhook's sender sends again
-    let inbox = public_inbox(config, &state)?;
     // the start, judged once: a stop asked for during it (systemd's SIGINT,
     // or a SIGTERM, whose own thread ends the process) is no failure,
     // whatever it cut short; anything else that ended it is
@@ -475,6 +471,19 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
             return Err(e);
         }
     };
+    // the public inbox, when its operator turned it on, once the node holds
+    // the platform's port (so no delivery reaches anything else there), and
+    // after a start that refused nothing it serves (a second run fails on
+    // the node's ports first). Until then a sender's delivery finds no
+    // socket and Funnel answers it 502, which the sender sends again. One
+    // that won't start leaves the box serving its tailnet, and says why
+    let inbox = match public_inbox(config, &state) {
+        Ok(inbox) => inbox,
+        Err(e) => {
+            println!("fragment-box: the public inbox did not start, so outside senders' deliveries are refused: {e:#}");
+            None
+        }
+    };
     println!("fragment-box {}: ready in {took:.1?} at {} (its front door: {})", release.manifest.version, config.platform_url, node.base);
     println!("  release:   {} ({}, schema {}, {})", release.dir.display(), release.manifest.commit, release.manifest.schema, release.manifest.celld);
     println!("  sign-in:   the identity door at {} (127.0.0.1:{}), signing people in at {}", config.door_url, config.ports.door, config.provider.issuer);
@@ -487,7 +496,8 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     println!("  state:     {}", state.root.display());
     match (&config.public_inbox, &inbox) {
         (Some(p), Some(i)) => println!("  inbox:     public at {}: POST /api/f/<name>/inbox alone, through {}", p.url, i.socket().display()),
-        _ => println!("  inbox:     tailnet only (no public_inbox)"),
+        (Some(p), None) => println!("  inbox:     public at {} did not start (above): outside senders are refused", p.url),
+        (None, _) => println!("  inbox:     tailnet only (no public_inbox)"),
     }
     println!("  node log:  {}", node.log.display());
     // what the box's last stop put to sleep, woken beside the watch below
@@ -1131,8 +1141,8 @@ mod tests {
     /// names a public inbox; with one, the proxy listens on the state
     /// directory's socket, alone in front of the platform's port, and a
     /// delivery reaches it under the platform's own name, from the sender
-    /// tailscaled named. Restart: a second start takes the socket the first
-    /// left.
+    /// tailscaled named. A second start while it serves is refused, and it
+    /// serves on. Restart: a start after a crash takes the socket it left.
     #[test]
     fn the_public_inbox_is_off_unless_named() {
         use std::io::{Read as _, Write as _};
@@ -1170,13 +1180,17 @@ mod tests {
             let inbox = public_inbox(&on, &state).unwrap().unwrap();
             assert_eq!(inbox.socket(), state.public_inbox());
             if round == 0 {
-                // a crash: its socket stays for the next start
                 let out = ask(inbox.socket());
                 assert!(out.starts_with("HTTP/1.1 200 OK") && out.ends_with("{\"ok\":true}"), "{out}");
                 let req = seen.recv_timeout(Duration::from_secs(5)).unwrap();
-                assert!(req.starts_with("POST /api/f/hooks--k3x9/inbox?t=ab12 HTTP/1.1"), "{req}");
+                assert!(req.starts_with("POST /api/f/hooks--k3x9/inbox HTTP/1.1") && req.contains("x-fragment-inbox-token: ab12\r\n"), "the token in its header alone: {req}");
                 assert!(req.contains("host: chat.example.net\r\n") && req.contains("cf-connecting-ip: 203.0.113.7\r\n"), "{req}");
-                std::mem::forget(inbox);
+                // a second start while it serves is refused, and leaves it be
+                assert!(public_inbox(&on, &state).is_err());
+                assert!(ask(inbox.socket()).starts_with("HTTP/1.1 200 OK"));
+                // a crash: its socket stays, answering no one
+                drop(inbox);
+                drop(std::os::unix::net::UnixListener::bind(state.public_inbox()).unwrap());
             } else {
                 assert!(ask(inbox.socket()).starts_with("HTTP/1.1 200 OK"));
                 drop(inbox);
