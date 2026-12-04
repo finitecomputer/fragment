@@ -474,9 +474,9 @@ mod tests {
         let mut list = vec![];
         land(&mut list, &import(ImportOf::Compatibility, None), "client", "s".into(), "held_1".into(), 1, now);
         assert!(!due(&list[0], now), "an hour's token is not due");
-        assert!(!due(&list[0], now + 3600_000 - REFRESH_MARGIN_MS - 1));
-        assert!(due(&list[0], now + 3600_000 - REFRESH_MARGIN_MS));
-        assert!(alive(&list[0], now + 3600_000 - 1) && !alive(&list[0], now + 3600_000));
+        assert!(!due(&list[0], now + 3_600_000 - REFRESH_MARGIN_MS - 1));
+        assert!(due(&list[0], now + 3_600_000 - REFRESH_MARGIN_MS));
+        assert!(alive(&list[0], now + 3_600_000 - 1) && !alive(&list[0], now + 3_600_000));
         // Salesforce's answer names no life
         assert_eq!(expires_ms(None, now), now + 15 * 60_000);
         let h = Held { expires_ms: expires_ms(None, now), ..list[0].clone() };
