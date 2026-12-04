@@ -54,7 +54,9 @@ it to sleep, a few seconds each. Its log says what became of each
 (`fragment-box stop: … saved (save N)`). When Fragment starts again, it
 wakes those computers from those saves (`fragment-box: woke … awake`).
 A stop waits 14 minutes at most for the saves. A computer that wasn't
-saved still stops, and starts again from its last save.
+saved keeps running while Fragment is down, and its agent takes it back,
+as it was, when Fragment starts again. So does every running computer
+when Fragment crashes.
 
 macrofiche, which keeps every app's source, is a service of its own:
 restarting Fragment leaves it running. Stop it only with Fragment
