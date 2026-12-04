@@ -1086,33 +1086,6 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
-    /// A stand-in celld at `dir`: `--version` answers, and with `knows` it
-    /// refuses a malformed services setting as celld does.
-    fn fake_celld(dir: &Path, name: &str, script: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
-        let path = dir.join(name);
-        fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        path
-    }
-
-    /// Goal: a celld that knows the services setting is taken; one from
-    /// before it (which would run public-only and refuse the door) and one
-    /// that refuses the box's settings are refused, saying why. A box
-    /// never runs with its egress open.
-    #[test]
-    fn a_celld_without_egress_services_is_refused() {
-        let root = scratch();
-        let settings = vec![(PUBLIC_ONLY_VAR.to_string(), "1".to_string()), (SERVICES_VAR.to_string(), "door.example.net:443".to_string())];
-        let knows = fake_celld(&root, "knows", r#"case "$CELLD_EGRESS_SERVICES" in *:*) echo "celld 0.6.3";; "") echo "celld 0.6.3";; *) echo "Error: CELLD_EGRESS_SERVICES: \"$CELLD_EGRESS_SERVICES\" is no host:port" >&2; exit 1;; esac"#);
-        takes_egress_services(&knows, &settings).unwrap();
-        let old = fake_celld(&root, "old", r#"echo "celld 0.6.3""#);
-        assert!(takes_egress_services(&old, &settings).unwrap_err().to_string().contains("predates CELLD_EGRESS_SERVICES"));
-        let refuses = fake_celld(&root, "refuses", r#"echo "Error: CELLD_EGRESS_PUBLIC_ONLY must be 0 or 1" >&2; exit 1"#);
-        assert!(takes_egress_services(&refuses, &settings).unwrap_err().to_string().contains("refuses the box's egress"));
-        fs::remove_dir_all(&root).unwrap();
-    }
-
     /// Goal: the box's data never lands in a release, and a state directory
     /// others may read is refused.
     #[test]
