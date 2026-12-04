@@ -319,13 +319,14 @@ pub struct DroppingAtStart {
 }
 
 /// Starts a `DroppingAtStart` on `project`'s computers: Docker's events of
-/// each start of a container carrying the project's label.
+/// each start of a container carrying the project's label, each its id
+/// (`.Actor.ID`: Docker 29's events have no `.ID`) and name.
 pub fn drop_public_dns_at_start(project: &Path) -> Result<DroppingAtStart> {
     use std::io::BufRead;
     let label = project_label(project)?;
     let filter = format!("label={PROJECT_LABEL}={label}");
     let mut events = Command::new("docker")
-        .args(["events", "--filter", "type=container", "--filter", "event=start", "--filter", &filter, "--format", "{{.Actor.Attributes.name}}"])
+        .args(["events", "--filter", "type=container", "--filter", "event=start", "--filter", &filter, "--format", "{{.Actor.ID}} {{.Actor.Attributes.name}}"])
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -334,21 +335,24 @@ pub fn drop_public_dns_at_start(project: &Path) -> Result<DroppingAtStart> {
     let watch = std::thread::spawn(move || {
         let mut sidecars = vec![];
         // bounded by the events' end: `stop` kills them
-        for name in std::io::BufReader::new(out).lines().map_while(Result::ok) {
-            let name = name.trim().to_string();
-            let paused = docker(&["pause", &name]);
+        for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+            let Some((id, name)) = line.trim().split_once(' ') else { continue };
+            // the event's own container, by its id: a name another stack
+            // took since is never paused; gone, its sidecar is left alone
+            if let Err(e) = docker(&["pause", id]) {
+                eprintln!("      ({name} not paused: {e:#})");
+                continue;
+            }
             let sidecar = format!("{name}-proxy");
             let mut args = vec!["exec", sidecar.as_str(), "iptables", "-I"];
             args.extend(PUBLIC_DNS_DROP);
             let dropped = docker(&args);
-            if paused.is_ok() {
-                if let Err(e) = docker(&["unpause", &name]) {
-                    eprintln!("      ({name} not unpaused: {e:#})");
-                }
+            if let Err(e) = docker(&["unpause", id]) {
+                eprintln!("      ({name} not unpaused: {e:#})");
             }
-            match (&paused, dropped) {
-                (Ok(_), Ok(_)) => sidecars.push(sidecar),
-                (p, d) => eprintln!("      ({name}'s start: paused {:?}, dropping {:?})", p.as_ref().err().map(|e| format!("{e:#}")), d.err().map(|e| format!("{e:#}"))),
+            match dropped {
+                Ok(_) => sidecars.push(sidecar),
+                Err(e) => eprintln!("      ({name}'s sidecar not dropping: {e:#})"),
             }
         }
         sidecars
