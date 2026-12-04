@@ -307,7 +307,9 @@ The cell is configured with:
 - `WORKOS_CLIENT` (a secret binding): a client id of the door's config;
 - `WORKOS_KEY` (a secret binding): that client's secret, kept in the node's
   secrets backend as before; the door's config holds its SHA-256 alone;
-- no connection rows in its catalog: WorkOS Pipes stay absent on self-host.
+- `FRAGMENT_CONNECTION_TOKENS=vault`: its people's connection tokens kept
+  and refreshed in their Vaults (docs/secrets.md, "Their connections, on a
+  box"), since WorkOS Pipes stay absent on self-host.
 
 ### What the cell assumes of WorkOS, and how the door answers
 
@@ -321,7 +323,7 @@ The cell is configured with:
 | `access_token`, read unverified: `sid` (the session sign-out ends at WorkOS) and `auth_time` (a switch answered from a held session) | `signin.rs` `claims_of`, `answered_from_held` | none: no `sid`, so sign-out ends the platform's session alone and never visits the door; no `auth_time`, so a switch finishes as a sign-in |
 | Sign-out goes to `{api}/user_management/sessions/logout?session_id&return_to` | `auth.rs` `workos_logout` | never reached (no `sid`); answers a redirect to a client's own origin, for a session from before that names one |
 | No JWKS, organization or impersonation of WorkOS's is read | | nothing to answer |
-| Pipes: `/data-integrations/*`, `/user_management/users/*/data_providers` and `connected_accounts` | `keys.rs`, `connections.rs`, `computer.rs`, `registry/connection_signin.rs` | 404. The cell asks only when its catalog has a connection row, and a self-hosted box's has none |
+| Pipes: `/data-integrations/*`, `/user_management/users/*/data_providers` and `connected_accounts` | `keys.rs`, through `custody.rs` | 404. The cell asks Pipes only where it keeps tokens there; a box keeps them in its people's Vaults (`FRAGMENT_CONNECTION_TOKENS=vault`), so never asks |
 | The finite.computer move binds a person by their WorkOS user | `cell/src/migrations.rs` | off on self-host (unconfigured) |
 
 ### The flow
@@ -542,11 +544,13 @@ devices, and needs the browser on the tailnet.
   WorkOS. Dev on wrangler keeps the WorkOS fake.
 - **The e2e:** the `door` section (`crates/e2e/src/lanes/door.rs`, after
   `signin`) starts the node again shaped as a self-hosted box
-  (`Shape::Door`: the door's client and URL, no Pipes rows), with the
-  OpenID Connect fake
-  behind the door, strict and then shaped as tsidp, on either runtime. The
-  rest of the run signs people in through the WorkOS fake, whose levers
-  and Pipes the other sections drive.
+  (`Shape::Door`: the door's client and URL, its connections held in
+  Vaults), with the OpenID Connect fake behind the door, strict and then
+  shaped as tsidp, on either runtime. The `box-connections` section starts
+  it so too, and connects, swaps, refreshes and disconnects its people's
+  connections there, with no Pipes (FIN-883). The rest of the run signs
+  people in through the WorkOS fake, whose levers and Pipes the other
+  sections drive.
 - **The door's own tests** (`cargo test -p fragment-identity-door`):
   #1244's rules, the signature checks, the email rule, the sealed state,
   and the whole flow against the fake: valid, invalid, replay, restart.

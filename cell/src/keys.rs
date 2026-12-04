@@ -384,6 +384,20 @@ pub(super) async fn connection_exchange(env: &Env, provider: &str, o: &fragment_
     confidential_request(&o.exchange, Method::Post, "application/x-www-form-urlencoded", authorization.as_deref(), &form).await
 }
 
+/// A held connection's refresh (RFC 6749 §6; a self-hosted box's custody,
+/// `held_connections`): its refresh token sent to its row's token
+/// endpoint, as its client authenticates at the code's exchange. As that
+/// exchange, no redirects, retries or diagnostics: both directions carry
+/// credentials.
+pub(super) async fn connection_refresh(env: &Env, provider: &str, o: &fragment_core::catalog::ConnectionOAuth, refresh: &str) -> CellResult<(u16, Value)> {
+    let cfg = Config::from_env(env);
+    if !o.exchange.starts_with("https://") && !cfg.egress_local { return Err(CellError::host("a local OAuth endpoint is disabled on this fleet")); }
+    let secret = required(env, &store::connection_secret(provider)).await?;
+    let auth = cfg.providers.get(provider).map(|p| p.client_auth).unwrap_or_default();
+    let (authorization, form) = fragment_core::held_connections::refresh_request(o, auth, refresh, &secret);
+    confidential_request(&o.exchange, Method::Post, "application/x-www-form-urlencoded", authorization.as_deref(), &form).await
+}
+
 /// A request that carries a credential, with `authorization` as its
 /// header of that name (a bearer key, or a client's HTTP Basic).
 async fn confidential_request(url: &str, method: Method, content_type: &str, authorization: Option<&str>, body: &str) -> CellResult<(u16, Value)> {

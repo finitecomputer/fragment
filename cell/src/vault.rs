@@ -51,6 +51,8 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
+pub(crate) mod held;
+
 use fragment_core::catalog::Kind;
 use fragment_core::own_signin;
 use fragment_core::vault::{self as rules, LifeUse, Placing};
@@ -510,8 +512,11 @@ pub struct VaultCell {
     schema: crate::schema::Schema,
     wiped: Cell<bool>,
     /// Its state as JavaScript has it, for what workers-rs binds no way to
-    /// (`storage.kv`: its asks).
+    /// (`storage.kv`: its asks, and its held connections).
     raw: JsValue,
+    /// The held connections a refresh or a disconnect is under way for, and
+    /// those whose last refresh failed (held.rs).
+    refreshing: held::Refreshing,
 }
 
 /// An ask as its person's Vault keeps it: the key `ask:<id>` of the
@@ -539,7 +544,7 @@ impl DurableObject for VaultCell {
         let schema = crate::schema::Schema::start(&raw, sql.clone(), &fragment_core::migrate::VAULT, &state.id().to_string());
         let wiped = schema.wiped(&sql);
         let cfg = Config::from_env(&env);
-        VaultCell { state, env, cfg, schema, wiped: Cell::new(wiped), raw }
+        VaultCell { state, env, cfg, schema, wiped: Cell::new(wiped), raw, refreshing: Default::default() }
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
@@ -576,6 +581,7 @@ impl VaultCell {
         // any it still keeps, before anything reads it
         if self.wiped.get() {
             self.forget_asks()?;
+            self.forget_held()?;
         }
         // a wipe ends a vault that refuses its schema too
         if let Some(route) = path.strip_prefix("/wipe/") {
@@ -590,6 +596,7 @@ impl VaultCell {
         }
         self.schema.ready()?;
         let answer = match path.trim_start_matches('/').split('/').collect::<Vec<_>>()[..] {
+            ["vault", "held", ref rest @ ..] => self.held(rest, &req.bytes().await?).await?,
             ["vault", "put", name] => self.put(name, &crate::json_body(&req.bytes().await?)?, None, None, None).await?,
             ["vault", "handoff", name] => {
                 let HandOff(receipt, put) = crate::json_body(&req.bytes().await?)?;
@@ -1439,15 +1446,17 @@ impl VaultCell {
         // table (Codex, #1345)
         let held = || -> CellResult<bool> {
             let own = self.rows("SELECT provider FROM own_keys WHERE sealed IS NOT NULL LIMIT 1", vec![]).is_ok_and(|r| !r.is_empty());
-            Ok(own || !self.rows("SELECT name FROM secrets LIMIT 1", vec![])?.is_empty() || !js::kv_list(&self.raw, ASK_KEY)?.is_empty())
+            Ok(own || !self.rows("SELECT name FROM secrets LIMIT 1", vec![])?.is_empty() || !js::kv_list(&self.raw, ASK_KEY)?.is_empty() || self.holds_held()?)
         };
         match route {
             "view" => Ok(format!("{{\"wiped\":{},\"held\":{}}}", self.wiped.get(), held()?)),
             "end" => {
                 let had = held()?;
                 self.wipe_tables()?;
-                // its asks too, kept apart from its tables, in the same turn
+                // its asks and its held connections too, kept apart from
+                // its tables, in the same turn
                 self.forget_asks()?;
+                self.forget_held()?;
                 assert!(!held()?, "a wiped vault holds nothing");
                 Ok(format!("{{\"wiped\":true,\"held\":{had}}}"))
             }

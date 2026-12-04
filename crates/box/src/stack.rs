@@ -318,6 +318,7 @@ pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
         providers: None,
         operator_key_values: vec![],
         connection_secret_values: vec![],
+        connection_tokens: None,
         swap_upstream: None,
         // Slack only with the public inbox, its events' one way in
         connectors: Some(devstack::celld::connectors(config.public_inbox.is_some())),
