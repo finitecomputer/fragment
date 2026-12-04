@@ -334,6 +334,16 @@ impl Config {
             }
             connections.push(Connection { row, client_id: c.client_id, secret_file: c.client_secret_file, accounts_max: c.accounts_max, note: c.note });
         }
+        // one store name, one value: a model key named as a connection's
+        // secret would bind two
+        for c in &connections {
+            anyhow::ensure!(
+                !model_keys.iter().any(|k| k.name == c.secret_name()),
+                "models: the key {:?} is connections.{}'s secret's name in the box's store: give the model key another name",
+                c.secret_name(),
+                c.row
+            );
+        }
         Ok(Config {
             state_dir: raw.state_dir,
             platform_url: raw.platform_url.trim_end_matches('/').to_string(),
@@ -518,6 +528,10 @@ pub(crate) mod tests {
         refused(r#"{ "google": { "client_id": "x", "client_secret_file": "/s", "accounts_max": 0 } }"#, "accounts_max");
         refused(r#"{ "google": { "client_id": "x", "client_secret_file": "/s", "accounts_max": 26 } }"#, "accounts_max");
         refused(r#"{ "google": { "client_id": "x", "client_secret": "inline" } }"#, "client_secret");
+        // a model key may not take a connection's secret's store name
+        let clash = with(r#"{ "google": { "client_id": "x", "client_secret_file": "/s" } }"#).replace("box-model-key", "fragment-google-oauth-secret");
+        let e = format!("{:#}", Config::parse(&clash).err().unwrap());
+        assert!(e.contains("fragment-google-oauth-secret") && e.contains("another name"), "{e}");
     }
 
     /// Goal: a secret file others may read is refused; one of the owner's

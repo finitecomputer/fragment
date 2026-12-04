@@ -130,7 +130,11 @@ You need a Salesforce admin.
    - **Permitted users:** "All users may self-authorize", or "Admin
      approved users are pre-authorized" with the profiles or permission
      sets of the people who will connect.
-   - **Refresh token policy:** "Refresh token is valid until revoked".
+   - **Refresh token policy:** "Refresh token is valid until revoked", if
+     Salesforce offers it. Newer External Client Apps may only offer
+     "Expire refresh token if not used for specific time": keep the longest
+     it allows. Then a person whose agents don't touch Salesforce for that
+     long sees **Reconnect** in Settings, and connects again.
    - **IP relaxation:** if your org restricts logins by IP address, choose
      "Relax IP restrictions". Fragment calls Salesforce from your box's
      internet address.
@@ -208,13 +212,15 @@ In the box, as the `fragment` user:
    ```
 
    Leave out any provider you didn't set up. To let people connect more
-   than one account at a provider (a personal and a work Google account,
-   say), add `"accounts_max": 2` (up to 25) beside its client ID.
-3. Check, then restart:
+   than one account at a provider (two Google accounts of your Workspace,
+   say), add `"accounts_max": 2` (up to 25) beside its client ID. An
+   Internal Google app takes your Workspace's accounts only, never a
+   personal Gmail.
+3. Check, then restart only if the check passes:
 
    ```sh
-   /opt/fragment-box/current/bin/fragment-box check --config /etc/fragment-box/box.jsonc
-   sudo systemctl restart fragment-box
+   /opt/fragment-box/current/bin/fragment-box check --config /etc/fragment-box/box.jsonc \
+     && sudo systemctl restart fragment-box
    ```
 
    `check` refuses a provider it doesn't know, a missing client ID, and a
@@ -255,6 +261,14 @@ When you make a new client secret at the provider, put it in the same
 file and restart: `sudo systemctl restart fragment-box`. People stay
 connected. Delete the old secret at the provider once Fragment has
 restarted.
+
+## Rolling back to an older release
+
+A release from before connections doesn't know the `connections` block,
+and won't start with it in `box.jsonc`, even empty. Before you roll back
+to one ([operate.md](operate.md)), copy `box.jsonc` aside and remove the
+block. Your people's tokens stay in the box's data, and work again once
+you're back on a release with connections and the block is restored.
 
 ## Disconnecting, and when a person leaves
 

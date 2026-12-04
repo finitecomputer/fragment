@@ -230,7 +230,16 @@ pub fn connections(config: &Config, release: &Release) -> Result<(Option<String>
     fragment_core::catalog::Catalog::parse(&catalog).map_err(|e| anyhow::anyhow!("connections: {e}"))?;
     let mut secrets = Vec::with_capacity(config.connections.len());
     for c in &config.connections {
-        secrets.push((c.row.clone(), read_secret(&c.secret_file).with_context(|| format!("connections.{}.client_secret_file", c.row))?));
+        let secret = read_secret(&c.secret_file).with_context(|| format!("connections.{}.client_secret_file", c.row))?;
+        // OpenBao takes a value of this at most; an OAuth client's secret is far less
+        anyhow::ensure!(
+            secret.len() <= devstack::openbao::VALUE_BYTES_MAX && !secret.contains(['\n', '\r']),
+            "connections.{}.client_secret_file: {} holds no client secret (one line, at most {} bytes)",
+            c.row,
+            c.secret_file.display(),
+            devstack::openbao::VALUE_BYTES_MAX
+        );
+        secrets.push((c.row.clone(), secret));
     }
     Ok((Some(catalog), secrets))
 }
@@ -1041,6 +1050,14 @@ mod tests {
         let lacking = with(vec![crate::config::Connection { row: "salesforce".into(), ..google.clone() }]);
         let e = format!("{:#}", plan(&lacking, &release, &state).err().unwrap());
         assert!(e.contains("connections") && e.contains("salesforce"), "{e}");
+        // a file that is no secret: two lines, or past OpenBao's limit
+        fs::write(&secret, "line one\nline two\n").unwrap();
+        let e = format!("{:#}", plan(&config, &release, &state).err().unwrap());
+        assert!(e.contains("holds no client secret"), "{e}");
+        fs::write(&secret, "x".repeat(devstack::openbao::VALUE_BYTES_MAX + 1)).unwrap();
+        let e = format!("{:#}", plan(&config, &release, &state).err().unwrap());
+        assert!(e.contains("holds no client secret"), "{e}");
+        fs::write(&secret, "GOCSPX-test-secret\n").unwrap();
         // a secret others may read
         fs::set_permissions(&secret, fs::Permissions::from_mode(0o644)).unwrap();
         let e = format!("{:#}", plan(&config, &release, &state).err().unwrap());
