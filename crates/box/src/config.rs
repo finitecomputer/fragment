@@ -19,7 +19,9 @@
 //!   "models": { "cheap": { "provider": "openai", "base_url": "https://…/v1", "key": "model-key", "model": "…" } },
 //!   "model_keys": { "model-key": "/etc/fragment-box/model-key" },
 //!   "codestore": { "url": "http://127.0.0.1:8792", "org": "fragment-box",
-//!                  "key_file": "/etc/fragment-box/codestore-key.pem" }
+//!                  "key_file": "/etc/fragment-box/codestore-key.pem" },
+//!   // optional: webhooks from outside, to apps' inboxes alone
+//!   "public_inbox": { "url": "https://inbox.example-tailnet.ts.net" }
 //! }
 //! ```
 
@@ -72,6 +74,13 @@ struct Raw {
     codestore: RawStore,
     #[serde(default)]
     ports: Ports,
+    public_inbox: Option<RawInbox>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawInbox {
+    url: String,
 }
 
 #[derive(Deserialize)]
@@ -130,7 +139,22 @@ pub struct Config {
     pub computer_image: Option<String>,
     pub codestore: Store,
     pub ports: Ports,
+    /// The public inbox (`fragment_devstack::public_inbox`), when its
+    /// operator turned it on: off, the box takes nothing from outside its
+    /// tailnet.
+    pub public_inbox: Option<PublicInbox>,
 }
+
+/// The public inbox: the origin webhook senders reach it at (Tailscale
+/// Funnel's name for the box's `inbox` node), which hands each request to
+/// the proxy's socket in the state directory (`State::public_inbox`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicInbox {
+    pub url: String,
+}
+
+/// The public inbox's socket, in the state directory.
+pub const PUBLIC_INBOX_SOCKET: &str = "public-inbox.sock";
 
 /// A slot's key: its secret's name in the box's store, and the file the
 /// operator keeps its value in.
@@ -266,6 +290,21 @@ impl Config {
         );
         anyhow::ensure!(s.key_file.is_absolute(), "codestore.key_file: an absolute path, not {}", s.key_file.display());
         let codestore = Store { url: s.url.trim_end_matches('/').to_string(), org: s.org, key_file: s.key_file };
+        let public_inbox = match raw.public_inbox {
+            None => None,
+            Some(i) => {
+                let host = origin("public_inbox.url", &i.url)?;
+                anyhow::ensure!(host != platform && host != door, "public_inbox.url: {host} is the platform's or the door's name: the public inbox has a name of its own (its Tailscale node's)");
+                anyhow::ensure!(!app_host(&host, &fragments) && host != fragments, "public_inbox.url: {host} is an app's address under {fragments}: give it a name outside it");
+                let socket = raw.state_dir.join(PUBLIC_INBOX_SOCKET);
+                anyhow::ensure!(
+                    socket.as_os_str().len() <= fragment_devstack::public_inbox::SOCKET_PATH_MAX,
+                    "public_inbox: its socket, {}, is longer than a Unix socket's path may be: a shorter state_dir",
+                    socket.display()
+                );
+                Some(PublicInbox { url: i.url.trim_end_matches('/').to_string() })
+            }
+        };
         Ok(Config {
             state_dir: raw.state_dir,
             platform_url: raw.platform_url.trim_end_matches('/').to_string(),
@@ -281,6 +320,7 @@ impl Config {
             computer_image: raw.computer_image,
             codestore,
             ports,
+            public_inbox,
         })
     }
 
@@ -408,6 +448,17 @@ pub(crate) mod tests {
         refused(format!("{}{}", &ok[..start], &ok[end..]), "codestore");
         refused(ok.replace("\"org\": \"fragment-box\"", "\"org\": \"a b\""), "codestore.org");
         refused(ok.replace("http://127.0.0.1:8792", "http://store.example.net"), "codestore.url");
+        // the public inbox: a name of its own, an origin, nothing else
+        let inbox = |url: &str| ok.replace("\"engine\"", &format!("\"public_inbox\": {{ \"url\": \"{url}\" }}, \"engine\""));
+        refused(inbox("https://chat.example.net"), "public_inbox.url");
+        refused(inbox("https://door.example.net"), "public_inbox.url");
+        refused(inbox("https://hooks.apps.example.net"), "public_inbox.url");
+        refused(inbox("http://inbox.tailnet.ts.net"), "public_inbox.url");
+        refused(inbox("https://inbox.tailnet.ts.net/api"), "public_inbox.url");
+        refused(ok.replace("\"engine\"", "\"public_inbox\": { \"url\": \"https://inbox.tailnet.ts.net\", \"open\": true }, \"engine\""), "open");
+        refused(inbox("https://inbox.tailnet.ts.net").replace("/var/lib/fragment-box", &format!("/{}", "s".repeat(100))), "public_inbox");
+        assert_eq!(Config::parse(&ok).unwrap().public_inbox, None, "off unless named");
+        assert_eq!(Config::parse(&inbox("https://inbox.tailnet.ts.net/")).unwrap().public_inbox, Some(PublicInbox { url: "https://inbox.tailnet.ts.net".into() }));
         // on one machine, http on its own names
         let local = ok.replace("https://chat.example.net", "http://chat.localhost:9790").replace("https://door.example.net", "http://door.localhost:9804");
         assert_eq!(Config::parse(&local).unwrap().platform_url, "http://chat.localhost:9790");
