@@ -233,10 +233,17 @@ impl VaultCell {
 
     /// Every account kept, set aside for the wipe's connections step (a
     /// wipe's end, in its turn): each provider's moved to its wiped key,
-    /// beside any set aside before, and no use reads it again.
+    /// beside any set aside before, and no use reads it again. A provider
+    /// the deployment no longer offers has no row to revoke at, and its
+    /// step never lists it: its accounts are deleted here, said in the log.
     pub(super) fn set_aside(&self) -> CellResult<()> {
         for (key, text) in js::kv_list(&self.raw, HELD_KEY)? {
             let provider = key.strip_prefix(HELD_KEY).unwrap_or(&key).to_string();
+            if self.cfg.providers.get(&provider).is_none_or(|p| p.kind != Kind::Connection) {
+                console_error!("{}", json!({ "vault": "wipe-held", "provider": provider, "unrevoked": "no longer offered" }));
+                js::kv_delete(&self.raw, &key)?;
+                continue;
+            }
             let mut aside = self.aside_at(&provider)?;
             let list: Vec<Held> = crate::json_text(&text).map_err(|e| CellError::host(format!("{provider}'s held accounts: {e}")))?;
             aside.extend(list.into_iter().filter(|h| !aside.iter().any(|a| a.id == h.id)).collect::<Vec<_>>());
@@ -294,13 +301,19 @@ impl VaultCell {
             ["token", provider] => {
                 named(provider)?;
                 let id: String = crate::json_body(body)?;
-                let client = self.cfg.providers.get(provider).and_then(|p| p.connection_oauth.as_ref()).map(held::client_of).unwrap_or_default();
-                let list = held::current(self.aside_at(provider)?, &client);
+                let list = self.aside_at(provider)?;
                 let Some(h) = list.iter().find(|h| h.id == id) else { return Ok(held::inactive("not_installed").to_string()) };
-                // refused by its provider already, or another client's: no
-                // grant of this one's to revoke
+                // refused by its provider already: no grant left to revoke
                 if !h.authorized {
                     return Ok(held::inactive("needs_reauthorization").to_string());
+                }
+                // another client's grant goes to its own token server alone
+                // (a client id the row changed, at the same server, revokes
+                // there); one of another server is a failed try, given up
+                // after its tries with a note
+                let row = self.cfg.providers.get(provider).and_then(|p| p.connection_oauth.as_ref());
+                if row.is_none_or(|o| !held::same_server(&h.client, o)) {
+                    return Err(CellError::new(ErrorCode::Conflict, format!("{provider}'s grant was given by another token server than the one its row names now: it is not sent there")));
                 }
                 let opened = crate::keys::open(&self.env, &self.scope(), &h.sealed).await?;
                 let grant: Grant = serde_json::from_slice(&opened.plaintext).map_err(|_| CellError::host("a held grant that does not open as one"))?;
@@ -429,6 +442,14 @@ impl VaultCell {
                 let refresh = renewed.refresh.clone().unwrap_or(grant.refresh);
                 let sealed = self.seal_grant(&Grant { access: access.clone(), refresh }).await?;
                 if self.wiped.get() {
+                    // wiped while it refreshed: the grant its wipe set aside
+                    // takes the new tokens (a rotated refresh token is the
+                    // one its connections step must revoke), never answered
+                    let mut aside = self.aside_at(provider)?;
+                    if let Some(at) = aside.iter().position(|k| k.id == h.id && k.landed_ms == h.landed_ms) {
+                        aside[at] = held::renew(&aside[at], &renewed, sealed, now);
+                        self.keep_aside(provider, &aside)?;
+                    }
                     return Err(CellError::new(ErrorCode::Forbidden, "this person was wiped: their vault keeps nothing"));
                 }
                 let mut list = self.accounts_at(provider)?;

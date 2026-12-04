@@ -1459,13 +1459,15 @@ impl VaultCell {
             "view" => Ok(format!("{{\"wiped\":{},\"held\":{}}}", self.wiped.get(), held()?)),
             "end" => {
                 let had = held()?;
-                self.wipe_tables()?;
-                // its asks too, kept apart from its tables, in the same
-                // turn; its held connections set aside, out of every use,
+                // its held connections set aside first, out of every use,
                 // for the wipe's connections step to revoke at their
-                // providers and delete (held.rs `set_aside`)
-                self.forget_asks()?;
+                // providers and delete (held.rs `set_aside`): so a wipe cut
+                // between the two never forgets one unrevoked as a wiped
+                // Vault's next request would; then its tables, and its asks
+                // (kept apart from them), in the same turn
                 self.set_aside()?;
+                self.wipe_tables()?;
+                self.forget_asks()?;
                 assert!(!held()?, "a wiped vault holds nothing");
                 Ok(format!("{{\"wiped\":true,\"held\":{had}}}"))
             }

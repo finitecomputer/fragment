@@ -402,6 +402,13 @@ pub fn client_of(o: &ConnectionOAuth) -> String {
     format!("{} {}", o.client_id, o.exchange)
 }
 
+/// Whether a grant bound to `client` (`client_of`, as it landed) was given
+/// by the token server `o` names now, whatever its client id: a wipe
+/// revokes it there, never at another server.
+pub fn same_server(client: &str, o: &ConnectionOAuth) -> bool {
+    client.split_once(' ').is_some_and(|(_, exchange)| exchange == o.exchange)
+}
+
 /// `held` refreshed with `renewed` at `now_ms`: its new grant `sealed`,
 /// its life, its scopes and its host where the answer names them, and a
 /// new generation.
@@ -511,6 +518,11 @@ mod tests {
         let o = oauth();
         let moved = ConnectionOAuth { exchange: "https://elsewhere.example/token".into(), ..o.clone() };
         assert_ne!(client_of(&o), client_of(&moved));
+        // and a wipe revokes a grant at its own server alone
+        let renamed = ConnectionOAuth { client_id: "renamed".into(), ..o.clone() };
+        assert!(same_server(&client_of(&o), &renamed), "another client id, the same server");
+        assert!(!same_server(&client_of(&o), &moved));
+        assert!(!same_server("no-server", &o));
     }
 
     #[test]
