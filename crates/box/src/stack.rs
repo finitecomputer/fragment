@@ -277,7 +277,9 @@ pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
         operator_key_values: vec![],
         connection_secret_values: vec![],
         swap_upstream: None,
-        connectors: Some(devstack::celld::connectors()),
+        // Slack only with the public inbox, its events' one way in
+        connectors: Some(devstack::celld::connectors(config.public_inbox.is_some())),
+        inbox_url: config.public_inbox.as_ref().map(|p| p.url.clone()),
         // set once OpenBao runs (`run`)
         secrets: devstack::Secrets::Vars,
     };
@@ -1182,6 +1184,37 @@ mod tests {
             }
         }
         assert!(check_line(&on).contains("public inbox at https://inbox.tailnet.ts.net"), "{}", check_line(&on));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Goal: a box tells its cell where senders reach its apps' inboxes,
+    /// and allows Slack's door, only with its public inbox: without one, no
+    /// inbox origin and no Slack; never Telegram. Replay: planned again, the
+    /// same.
+    #[test]
+    fn slack_comes_with_the_public_inbox_alone() {
+        let root = scratch();
+        let release = release(&root);
+        let off = config(&root);
+        let state = State { root: off.state_dir.clone() };
+        state.prepare(&release).unwrap();
+        let ids = |fleet: &devstack::Fleet| -> Vec<String> { fragment_core::connectors::Policy::parse(fleet.connectors.as_deref().unwrap()).unwrap().entries().iter().map(|c| c.id.clone()).collect() };
+        let mut on = config(&root);
+        on.public_inbox = Some(crate::config::PublicInbox { url: "https://inbox.tailnet.ts.net".into() });
+        for _ in 0..2 {
+            let without = plan(&off, &release, &state).unwrap().fleet;
+            assert_eq!((without.inbox_url.as_deref(), ids(&without)), (None, vec!["simplex".to_string()]));
+            let with = plan(&on, &release, &state).unwrap().fleet;
+            assert_eq!((with.inbox_url.as_deref(), ids(&with)), (Some("https://inbox.tailnet.ts.net"), vec!["simplex".to_string(), "slack".to_string()]));
+        }
+        // the cell's variables say it
+        let mut fleet = plan(&on, &release, &state).unwrap().fleet;
+        write_project(&release, &state.node()).unwrap();
+        fleet.secrets = devstack::Secrets::Vars;
+        fleet.configure(None, &state.node()).unwrap();
+        let vars = fs::read_to_string(state.node().join(".dev.vars")).unwrap();
+        assert!(vars.contains("FRAGMENT_INBOX_URL=https://inbox.tailnet.ts.net"), "{vars}");
+        assert!(vars.contains("\"slack\"") && !vars.contains("telegram"), "{vars}");
         fs::remove_dir_all(&root).unwrap();
     }
 

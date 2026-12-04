@@ -12,6 +12,14 @@
 //! and Slack's check of a Request URL, signed by the app's signing secret,
 //! is answered with its challenge, so a Slack app made from the connector's
 //! manifest can be pointed at a box.
+//!
+//! Then the node started again as a box with its public inbox on
+//! (`Shape::PublicInbox`, `FRAGMENT_INBOX_URL`), and plain after: a node
+//! without one names no inbox origin (hosted is unchanged), and on celld
+//! refuses Slack's door; one with it tells pages (the live hello) and the
+//! CLI (a status's `urls.inbox`) where senders reach its apps' inboxes, so
+//! the Slack connector's page puts it in the app's manifest, and on celld
+//! its policy allows Slack's door.
 
 use std::io::{Read as _, Write as _};
 use std::net::Shutdown;
@@ -25,9 +33,9 @@ use fragment_fakes::slack::Slack;
 use serde_json::{json, Value};
 
 use super::jobs::records;
-use crate::api::Api;
+use crate::api::{Api, Socket};
 use crate::Need;
-use crate::Suite;
+use crate::{Suite, PUBLIC_INBOX_ORIGIN};
 
 /// The sender tailscaled names, as Funnel hands a request on.
 const SENDER: &str = "203.0.113.7";
@@ -161,5 +169,45 @@ pub fn public_inbox(s: &mut Suite, api: &Api) -> Result<()> {
     );
     drop(proxy);
     let _ = std::fs::remove_dir_all(&dir);
-    Ok(())
+
+    // the inbox origin the platform names: none without a public inbox,
+    // its own with one
+    let hello = |api: &Api| -> Result<Value> {
+        let mut live = Socket::open(api, &slack, "__live", Some(&owner), None)?;
+        let h = live.next()?;
+        live.close();
+        Ok(h)
+    };
+    let named = |api: &Api| -> Result<(Value, Value)> {
+        let h = hello(api)?;
+        let st = api.signed(&owner, "GET", &format!("/api/f/{name}/status"), None)?;
+        Ok((h.get("inbox").cloned().unwrap_or(Value::Null), st.body["urls"].get("inbox").cloned().unwrap_or(Value::Null)))
+    };
+    // Slack's door, as its owner binds it: to an agent that isn't there, so
+    // the deployment's policy is the first thing that can refuse it
+    let bind = |api: &Api| api.signed(&owner, "POST", &format!("/api/f/{slack}/door"), Some(&json!({ "act": "link", "agent": "nobody-agent--zz9z" })));
+    let (before_hello, before_status) = named(api)?;
+    let before_bind = bind(api)?;
+    s.ok(
+        "a platform without a public inbox names no inbox origin, to pages or the CLI (hosted, unchanged), and a self-hosted one (celld) refuses Slack's door",
+        before_hello.is_null() && before_status.is_null() && (!s.on_celld() || (before_bind.status == 403 && before_bind.text.contains("does not allow"))),
+        json!({ "hello": before_hello, "status": before_status, "bind": [before_bind.status, before_bind.text] }),
+    );
+    s.stop()?;
+    let started = s.start_with_public_inbox();
+    let checked = (|| -> Result<()> {
+        let api = started?;
+        let (with_hello, with_status) = named(&api)?;
+        let with_bind = bind(&api)?;
+        s.ok(
+            "a box with its public inbox tells pages (the live hello's inbox) and the CLI (a status's urls.inbox) where senders reach its apps' inboxes, and its connectors allow Slack's door",
+            with_hello == PUBLIC_INBOX_ORIGIN && with_status == PUBLIC_INBOX_ORIGIN && !with_bind.text.contains("does not allow"),
+            json!({ "hello": with_hello, "status": with_status, "bind": [with_bind.status, with_bind.text] }),
+        );
+        Ok(())
+    })();
+    // the node as the sections after expect it
+    s.stop()?;
+    s.start(false)?;
+    checked
 }
