@@ -601,6 +601,11 @@ pub struct Fleet {
     pub providers: Option<String>,
     pub operator_key_values: Vec<(String, String)>,
     pub connection_secret_values: Vec<(String, String)>,
+    /// Where its people's connection tokens are kept
+    /// (`FRAGMENT_CONNECTION_TOKENS`, `held_connections::Custody`): `None`,
+    /// WorkOS Pipes (hosted's, and the WorkOS fake's); `vault`, each
+    /// person's Vault, refreshed by the platform (a self-hosted box's).
+    pub connection_tokens: Option<String>,
     pub swap_upstream: Option<String>,
     /// The connectors its people may link (`FRAGMENT_CONNECTORS`, the
     /// policy's JSON; `None`: the cell's default). A self-hosted stack's
@@ -842,6 +847,9 @@ impl Fleet {
         }
         if let Some(p) = &self.providers {
             vars.push(("FRAGMENT_PROVIDERS", p.as_str()));
+        }
+        if let Some(t) = &self.connection_tokens {
+            vars.push(("FRAGMENT_CONNECTION_TOKENS", t.as_str()));
         }
         if let Some(u) = &self.swap_upstream {
             vars.push(("FRAGMENT_SWAP_UPSTREAM", u.as_str()));

@@ -29,6 +29,12 @@ pub struct CodeStorageConfig {
 pub struct WorkOsConfig {
     /// `WORKOS_API_URL` (default https://api.workos.com; dev and the e2e: the fake).
     pub api: String,
+    /// Where its people's connection tokens are kept and refreshed
+    /// (`FRAGMENT_CONNECTION_TOKENS`, `held_connections::Custody`): this
+    /// WorkOS's Pipes (hosted), or each person's Vault (a self-hosted box,
+    /// whose WorkOS is its identity door, which has no Pipes). A value it
+    /// does not know is a broken deploy.
+    pub tokens: fragment_core::held_connections::Custody,
 }
 
 /// Stripe (docs/billing.md): configured when its key is bound
@@ -492,6 +498,7 @@ fn codestorage(env: &Env) -> CodeStorageConfig {
 fn workos(env: &Env) -> Option<WorkOsConfig> {
     crate::keys::bound(env, fragment_core::secrets_store::WORKOS_CLIENT).then(|| WorkOsConfig {
         api: var(env, "WORKOS_API_URL").map(|u| u.trim_end_matches('/').to_string()).unwrap_or_else(|| "https://api.workos.com".into()),
+        tokens: fragment_core::held_connections::Custody::parse(var(env, "FRAGMENT_CONNECTION_TOKENS").as_deref()).unwrap_or_else(|e| panic!("{e}")),
     })
 }
 

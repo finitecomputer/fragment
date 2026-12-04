@@ -1,0 +1,370 @@
+//! A person's connections, held in their own Vault where the deployment
+//! keeps its people's tokens itself (FIN-883: a self-hosted box,
+//! `FRAGMENT_CONNECTION_TOKENS=vault`; `fragment_core::held_connections`).
+//! Hosted keeps them at WorkOS Pipes, and its Vaults hold none: every call
+//! here is refused there.
+//!
+//! - **Kept beside the Vault's tables, not in them**: each provider's
+//!   accounts are one key of its key-value storage (`held:<provider>`, a
+//!   JSON list of `Held`), as its asks are, so its schema has no step for
+//!   them and a rollback still reads the Vault. Read, checked and written
+//!   in one turn (the storage is synchronous).
+//! - **Sealed**: an account's access and refresh tokens are sealed for this
+//!   Vault (`keys::seal`), as own keys are; its label, scopes and state are
+//!   what settings shows, and are kept plain.
+//! - **Refreshed as a swap asks** (`held_token`): an access token with
+//!   `held_connections::REFRESH_MARGIN_MS` left or less is refreshed at its
+//!   row's token endpoint first, one refresh an account at a time (a swap
+//!   that finds one under way waits for it), and the new tokens are kept
+//!   before one is answered, onto the record it read alone. A provider that
+//!   refuses the grant for good marks it `needs_reauthorization`; one that
+//!   fails otherwise leaves it, and an access token still alive is used.
+//! - **Answered as Pipes answers** (`held_connections::list_json`,
+//!   `token_answer`), so the platform's code above (custody.rs) reads one
+//!   shape whichever keeps them.
+
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+
+use fragment_core::catalog::{ConnectionOAuth, Kind, Provider};
+use fragment_core::connection_accounts::Imported;
+use fragment_core::held_connections::{self as held, Custody, Grant, Held, HeldImport, Refreshed};
+use fragment_proto::ErrorCode;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use worker::*;
+
+use super::VaultCell;
+use crate::error::{CellError, CellResult};
+use crate::js;
+
+/// The prefix of each provider's key: `held:<provider>`.
+pub(super) const HELD_KEY: &str = "held:";
+
+/// How often a swap waiting for another's refresh of the same account
+/// looks again.
+const WAIT_POLL_MS: u64 = 100;
+
+/// The accounts a refresh is under way for, by (provider, id): one at a
+/// time each, in this Vault's isolate.
+pub(super) type Refreshing = RefCell<BTreeSet<(String, String)>>;
+
+/// `vault/held/token/<provider>`'s body: the account (of several; none, the
+/// one a call naming none reaches), and whether its credential is asked
+/// (an account host's call: its token beside its metadata).
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TokenAsk {
+    pub account: Option<String>,
+    pub credential: bool,
+}
+
+/// Every account `person` holds at each of `providers` (connections of the
+/// catalog), as Pipes' plural list answers them.
+pub(crate) async fn list(env: &Env, person: &str, providers: &[&str]) -> CellResult<Value> {
+    crate::routed::ask_object(env, "VAULT", person, "vault/held/list", &providers).await
+}
+
+/// `person`'s account at `provider` a call naming none reaches, as Pipes
+/// describes one; none: they hold none.
+pub(crate) async fn state(env: &Env, person: &str, provider: &str) -> CellResult<Option<Value>> {
+    crate::routed::ask_object(env, "VAULT", person, &path("state", provider)?, &()).await
+}
+
+/// `person`'s access token at `provider`, refreshed first when it is due,
+/// as Pipes' vend answers one (`{active, …}`).
+#[cfg(feature = "computer")]
+pub(crate) async fn token(env: &Env, person: &str, provider: &str, ask: &TokenAsk) -> CellResult<Value> {
+    crate::routed::ask_object(env, "VAULT", person, &path("token", provider)?, ask).await
+}
+
+/// A callback's grant kept in `person`'s Vault (`held_connections::land`):
+/// what came of it.
+pub(crate) async fn import(env: &Env, person: &str, provider: &str, import: &HeldImport) -> CellResult<Imported> {
+    let word: String = crate::routed::ask_object(env, "VAULT", person, &path("import", provider)?, import).await?;
+    Ok(match word.as_str() {
+        "done" => Imported::Done,
+        "full" => Imported::Full,
+        _ => Imported::Refused,
+    })
+}
+
+/// `person`'s account at `provider` (of several, the one `account` names)
+/// ended: its grant revoked where the row names `revoke`, then deleted
+/// whatever the provider said. Whether the provider confirmed the revoke.
+pub(crate) async fn end(env: &Env, person: &str, provider: &str, account: Option<&str>) -> CellResult<bool> {
+    crate::routed::ask_object(env, "VAULT", person, &path("end", provider)?, &account).await
+}
+
+/// Every account `person` holds at `provider` made due for a refresh, its
+/// access token's life ending `ms` from now (none: now; at most
+/// `REFRESH_MARGIN_MS`): a test fleet's lever, through their computer's.
+/// How many.
+#[cfg(feature = "computer")]
+pub(crate) async fn expire(env: &Env, person: &str, provider: &str, ms: Option<u32>) -> CellResult<u64> {
+    crate::routed::ask_object(env, "VAULT", person, &path("expire", provider)?, &ms).await
+}
+
+/// `vault/held/<op>/<provider>`, the provider a catalog name's form,
+/// refused before any route is built.
+fn path(op: &str, provider: &str) -> CellResult<String> {
+    if !fragment_core::catalog::valid_name(provider) {
+        return Err(CellError::invalid(format!("{provider:?} is no provider's name")));
+    }
+    Ok(format!("vault/held/{op}/{provider}"))
+}
+
+/// A swap's wait for another's refresh: its account let go however that
+/// refresh ends, an error or a dropped call included.
+struct Flight<'a> {
+    refreshing: &'a Refreshing,
+    key: (String, String),
+}
+
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        self.refreshing.borrow_mut().remove(&self.key);
+    }
+}
+
+impl VaultCell {
+    /// `vault/held/…`'s calls, each refused unless this deployment keeps
+    /// its connections in Vaults.
+    pub(super) async fn held(&self, rest: &[&str], body: &[u8]) -> CellResult<String> {
+        if self.cfg.workos()?.tokens != Custody::Vault {
+            return Err(CellError::new(ErrorCode::NotFound, "this deployment keeps connections at WorkOS Pipes, not in Vaults"));
+        }
+        match rest {
+            ["list"] => self.held_list(crate::json_body(body)?),
+            ["state", provider] => {
+                // a row with no sign-in of its own (Pipes' alone) holds none here
+                if !fragment_core::catalog::valid_name(provider) {
+                    return Err(CellError::invalid(format!("{provider:?} is no provider's name")));
+                }
+                let list = self.accounts_at(provider)?;
+                Ok(held::named(&list, None).map_or_else(|| "null".to_string(), |h| held::described_json(h).to_string()))
+            }
+            ["token", provider] => self.held_token(provider, crate::json_body(body)?).await,
+            ["import", provider] => self.held_import(provider, crate::json_body(body)?).await,
+            ["end", provider] => self.held_end(provider, crate::json_body(body)?).await,
+            ["expire", provider] if self.cfg.test_hooks => {
+                self.connection(provider)?;
+                // its life's end `ms` from now (none: now): due either way,
+                // and alive while `ms` lasts
+                let ms: Option<u32> = crate::json_body(body)?;
+                let mut list = self.accounts_at(provider)?;
+                let now = js::now_ms();
+                for h in list.iter_mut() {
+                    h.expires_ms = now + i64::from(ms.unwrap_or(0)).min(held::REFRESH_MARGIN_MS);
+                }
+                self.keep_held(provider, &list)?;
+                Ok(list.len().to_string())
+            }
+            _ => Err(CellError::new(ErrorCode::NotFound, format!("no route vault/held/{}", rest.join("/")))),
+        }
+    }
+
+    /// `provider`, a connection of the catalog with a sign-in of its own.
+    fn connection(&self, provider: &str) -> CellResult<(&'static Provider, &'static ConnectionOAuth)> {
+        let p = self.cfg.providers.get(provider).filter(|p| p.kind == Kind::Connection).ok_or_else(|| CellError::invalid(format!("{provider:?} is no connection here")))?;
+        let o = p.connection_oauth.as_ref().ok_or_else(|| CellError::new(ErrorCode::NotConnected, format!("{provider} has no sign-in configured here")))?;
+        Ok((p, o))
+    }
+
+    /// The accounts kept at `provider`, oldest first.
+    fn accounts_at(&self, provider: &str) -> CellResult<Vec<Held>> {
+        match js::kv_get(&self.raw, &format!("{HELD_KEY}{provider}"))? {
+            None => Ok(vec![]),
+            Some(text) => crate::json_text(&text).map_err(|e| CellError::host(format!("{provider}'s held accounts: {e}"))),
+        }
+    }
+
+    /// `list` kept as `provider`'s accounts (none: its key gone).
+    fn keep_held(&self, provider: &str, list: &[Held]) -> CellResult<()> {
+        let key = format!("{HELD_KEY}{provider}");
+        if list.is_empty() {
+            return js::kv_delete(&self.raw, &key);
+        }
+        let text = serde_json::to_string(list).map_err(|e| CellError::host(format!("held accounts' JSON: {e}")))?;
+        js::kv_put(&self.raw, &key, &text)
+    }
+
+    /// Whether any account is kept (a wipe's `view`).
+    pub(super) fn holds_held(&self) -> CellResult<bool> {
+        Ok(!js::kv_list(&self.raw, HELD_KEY)?.is_empty())
+    }
+
+    /// Every account kept, deleted (a wipe's).
+    pub(super) fn forget_held(&self) -> CellResult<()> {
+        for (key, _) in js::kv_list(&self.raw, HELD_KEY)? {
+            js::kv_delete(&self.raw, &key)?;
+        }
+        Ok(())
+    }
+
+    fn held_list(&self, providers: Vec<String>) -> CellResult<String> {
+        if providers.len() > fragment_core::catalog::PROVIDERS_MAX {
+            return Err(CellError::invalid(format!("list at most {} providers", fragment_core::catalog::PROVIDERS_MAX)));
+        }
+        let mut by = Vec::with_capacity(providers.len());
+        for p in providers {
+            if !fragment_core::catalog::valid_name(&p) {
+                return Err(CellError::invalid(format!("{p:?} is no provider's name")));
+            }
+            let list = self.accounts_at(&p)?;
+            by.push((p, list));
+        }
+        Ok(held::list_json(&by).to_string())
+    }
+
+    /// `h`'s tokens, opened (and sealed again under the current host
+    /// secret, kept only onto the record as it was read).
+    async fn open_grant(&self, provider: &str, h: &Held) -> CellResult<Grant> {
+        let opened = crate::keys::open(&self.env, &self.scope(), &h.sealed).await?;
+        if let Some(resealed) = opened.resealed {
+            let mut list = self.accounts_at(provider)?;
+            if let Some(kept) = list.iter_mut().find(|k| k.id == h.id && k.sealed == h.sealed) {
+                kept.sealed = resealed;
+                self.keep_held(provider, &list)?;
+            }
+        }
+        serde_json::from_slice(&opened.plaintext).map_err(|_| CellError::host("a held grant that does not open as one"))
+    }
+
+    async fn seal_grant(&self, grant: &Grant) -> CellResult<String> {
+        let text = serde_json::to_vec(grant).map_err(|e| CellError::host(format!("a grant's JSON: {e}")))?;
+        crate::keys::seal(&self.env, &self.scope(), &text).await
+    }
+
+    /// A swap's token (`TokenAsk`): the access token held, refreshed first
+    /// when it is due, by one swap at a time (another waits, up to
+    /// `REFRESH_WAIT_MS`, then reads what it kept), as Pipes' vend answers.
+    async fn held_token(&self, provider: &str, ask: TokenAsk) -> CellResult<String> {
+        let (p, o) = self.connection(provider)?;
+        let until = js::now_ms() + held::REFRESH_WAIT_MS;
+        // bounded: each pass after the first waits, and the waits end at `until`
+        loop {
+            let list = self.accounts_at(provider)?;
+            let Some(h) = held::named(&list, ask.account.as_deref()).cloned() else { return Ok(held::inactive("not_installed").to_string()) };
+            if !h.authorized {
+                return Ok(held::inactive("needs_reauthorization").to_string());
+            }
+            let now = js::now_ms();
+            if !held::due(&h, now) {
+                let grant = self.open_grant(provider, &h).await?;
+                return Ok(held::token_answer(&grant.access, &h, ask.credential).to_string());
+            }
+            let key = (provider.to_string(), h.id.clone());
+            if !self.refreshing.borrow_mut().insert(key.clone()) {
+                if now >= until {
+                    return Err(CellError::new(ErrorCode::UpstreamFailed, format!("{provider}'s token is still being refreshed: try again in a moment")));
+                }
+                Delay::from(std::time::Duration::from_millis(WAIT_POLL_MS)).await;
+                continue;
+            }
+            let _flight = Flight { refreshing: &self.refreshing, key };
+            return self.refresh(provider, p, o, h, ask.credential).await;
+        }
+    }
+
+    /// `h` refreshed at its provider: its new tokens kept onto it as it was
+    /// read (a reconnect or a disconnect meanwhile stands, and this swap
+    /// asks again), a grant gone marked so, and a failure leaving it (its
+    /// access token used while it is alive).
+    async fn refresh(&self, provider: &str, p: &Provider, o: &ConnectionOAuth, h: Held, credential: bool) -> CellResult<String> {
+        let grant = self.open_grant(provider, &h).await?;
+        let answered = crate::keys::connection_refresh(&self.env, provider, o, &grant.refresh).await;
+        let now = js::now_ms();
+        let refreshed = match &answered {
+            Ok((status, answer)) => held::refreshed(o, p.account_host.as_ref(), *status, answer),
+            Err(_) => Refreshed::Failed("no answer".into()),
+        };
+        let changed = || CellError::new(ErrorCode::UpstreamFailed, format!("{provider}'s account changed as its token was refreshed: try again"));
+        match refreshed {
+            Refreshed::Tokens(renewed) => {
+                let access = renewed.access.clone();
+                let refresh = renewed.refresh.clone().unwrap_or(grant.refresh);
+                let sealed = self.seal_grant(&Grant { access: access.clone(), refresh }).await?;
+                if self.wiped.get() {
+                    return Err(CellError::new(ErrorCode::Forbidden, "this person was wiped: their vault keeps nothing"));
+                }
+                let mut list = self.accounts_at(provider)?;
+                let at = list.iter().position(|k| k.id == h.id && k.generation == h.generation).ok_or_else(changed)?;
+                list[at] = held::renew(&list[at], &renewed, sealed, now);
+                self.keep_held(provider, &list)?;
+                Ok(held::token_answer(&access, &list[at], credential).to_string())
+            }
+            Refreshed::Reauthorize => {
+                console_error!("{}", json!({ "vault": "held-refresh", "provider": provider, "refused": "grant" }));
+                let mut list = self.accounts_at(provider)?;
+                let at = list.iter().position(|k| k.id == h.id && k.generation == h.generation).ok_or_else(changed)?;
+                list[at].authorized = false;
+                list[at].generation += 1;
+                self.keep_held(provider, &list)?;
+                Ok(held::inactive("needs_reauthorization").to_string())
+            }
+            Refreshed::Failed(why) => {
+                console_error!("{}", json!({ "vault": "held-refresh", "provider": provider, "failed": why }));
+                match held::alive(&h, now) {
+                    true => Ok(held::token_answer(&grant.access, &h, credential).to_string()),
+                    false => Err(CellError::new(ErrorCode::UpstreamFailed, format!("{provider} did not refresh its token ({why}): try again in a moment"))),
+                }
+            }
+        }
+    }
+
+    /// A callback's grant kept (`held_connections::land`), sealed, its
+    /// tokens checked as the swap sends them: `done`, `full` or `refused`.
+    async fn held_import(&self, provider: &str, import: HeldImport) -> CellResult<String> {
+        let (p, _) = self.connection(provider)?;
+        let ok = fragment_core::connection_signin::token_ok;
+        if !ok(&import.grant.access) || !ok(&import.grant.refresh) {
+            return Err(CellError::invalid("a grant's tokens are printable, with no space"));
+        }
+        let sealed = self.seal_grant(&import.grant).await?;
+        // kept in one turn, after the seal's wait
+        if self.wiped.get() {
+            return Err(CellError::new(ErrorCode::Forbidden, "this person was wiped: their vault keeps nothing"));
+        }
+        let id = format!("{}{}", held::ID_PREFIX, hex::encode(js::random_bytes::<12>()));
+        let mut list = self.accounts_at(provider)?;
+        let word = match held::land(&mut list, &import, sealed, id, usize::from(p.accounts_max()), js::now_ms()) {
+            Imported::Done => {
+                self.keep_held(provider, &list)?;
+                "done"
+            }
+            Imported::Full => "full",
+            _ => "refused",
+        };
+        serde_json::to_string(word).map_err(|e| CellError::host(e.to_string()))
+    }
+
+    /// An account ended (a disconnect): its grant revoked with its refresh
+    /// token where the row names `revoke` (RFC 7009: a refresh token's
+    /// revocation ends the grant, where an access token's may end that
+    /// token alone), then deleted whatever the provider said, since its
+    /// person asked for their agents to lose it. Whether the provider
+    /// confirmed; one not held revokes nothing.
+    async fn held_end(&self, provider: &str, account: Option<String>) -> CellResult<String> {
+        let (_, o) = self.connection(provider)?;
+        let list = self.accounts_at(provider)?;
+        let Some(h) = held::named(&list, account.as_deref()).cloned() else { return Ok("false".into()) };
+        let revoked = match o.revoke.as_deref() {
+            Some(revoke) if revoke.starts_with("https://") || self.cfg.egress_local => {
+                let grant = self.open_grant(provider, &h).await?;
+                match crate::keys::connection_revoke(&self.env, provider, revoke, &fragment_core::connection_signin::revoke_form(&grant.refresh)).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        console_error!("{}", json!({ "vault": "held-end", "provider": provider, "not-revoked": e.message }));
+                        false
+                    }
+                }
+            }
+            _ => false,
+        };
+        let mut list = self.accounts_at(provider)?;
+        list.retain(|k| k.id != h.id);
+        self.keep_held(provider, &list)?;
+        Ok(revoked.to_string())
+    }
+}

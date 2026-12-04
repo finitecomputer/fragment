@@ -271,6 +271,7 @@ pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
         providers: None,
         operator_key_values: vec![],
         connection_secret_values: vec![],
+        connection_tokens: None,
         swap_upstream: None,
         connectors: Some(devstack::celld::connectors()),
         // set once OpenBao runs (`run`)

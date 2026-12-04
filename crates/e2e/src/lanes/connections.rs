@@ -15,7 +15,7 @@ fn begin(api: &Api, session: &str, provider: &str) -> Result<Reply> {
 }
 
 /// A connect begun with `body` (the access picked, and what else it asks).
-fn begin_as(api: &Api, session: &str, provider: &str, body: serde_json::Value) -> Result<Reply> {
+pub(super) fn begin_as(api: &Api, session: &str, provider: &str, body: serde_json::Value) -> Result<Reply> {
     shell_with(api, session, "POST", &format!("/api/connections/{provider}/authorize"), Some(&body))
 }
 
@@ -25,14 +25,14 @@ fn shell(api: &Api, session: &str, method: &'static str, path: &str) -> Result<R
 }
 
 /// `shell`'s, with a JSON body.
-fn shell_with(api: &Api, session: &str, method: &'static str, path: &str, body: Option<&serde_json::Value>) -> Result<Reply> {
+pub(super) fn shell_with(api: &Api, session: &str, method: &'static str, path: &str, body: Option<&serde_json::Value>) -> Result<Reply> {
     api.call(Call { method, url: format!("{}{path}", api.base), cookie: Some(format!("fragment_session={session}")),
         body: body.map(|b| b.to_string().into_bytes()), content_type: body.map(|_| "application/json"),
         extra: vec![("x-fragment-shell", "1".into()), ("sec-fetch-site", "same-origin".into()), ("origin", api.base.clone())], ..Call::default() })
 }
 
 /// `provider`'s row in the person's `GET /api/connections`.
-fn row(api: &Api, session: &str, provider: &str) -> Result<serde_json::Value> {
+pub(super) fn row(api: &Api, session: &str, provider: &str) -> Result<serde_json::Value> {
     let r = shell(api, session, "GET", "/api/connections")?;
     anyhow::ensure!(r.status == 200, "list connections: {r}");
     Ok(r.body["providers"].as_array().and_then(|l| l.iter().find(|p| p["provider"] == provider)).cloned().unwrap_or_default())
@@ -59,7 +59,7 @@ fn granting_as(api: &Api, session: &str, account: &str, grant: Option<&str>, acc
 }
 
 /// `granting_as`'s, at `provider`.
-fn granting_at(api: &Api, session: &str, provider: &str, account: &str, grant: Option<&str>, access: &str) -> Result<(String, String, String)> {
+pub(super) fn granting_at(api: &Api, session: &str, provider: &str, account: &str, grant: Option<&str>, access: &str) -> Result<(String, String, String)> {
     let r = begin_as(api, session, provider, json!({ "access": access }))?;
     anyhow::ensure!(r.status == 200, "begin connection: {r}");
     let cookie = r.cookies().into_iter().find(|c| c.starts_with("fragment_connection=")).context("connection cookie")?;
@@ -74,7 +74,7 @@ fn granting_at(api: &Api, session: &str, provider: &str, account: &str, grant: O
     Ok((consent.header("location"), cookie, state))
 }
 
-fn back(api: &Api, url: &str, session: Option<&str>, cookie: Option<&str>) -> Result<Reply> {
+pub(super) fn back(api: &Api, url: &str, session: Option<&str>, cookie: Option<&str>) -> Result<Reply> {
     let mut cookies = vec![];
     if let Some(s) = session { cookies.push(format!("fragment_session={s}")); }
     if let Some(c) = cookie { cookies.push(c.to_string()); }
