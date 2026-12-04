@@ -49,8 +49,12 @@ sudo systemctl restart fragment-box    # restart it
 journalctl -u fragment-box -n 100      # its recent log
 ```
 
-Stopping Fragment stops every awake agent's computer. Each starts again
-from its last save the next time it's used.
+Stopping Fragment first saves every running agent's computer and puts
+it to sleep, a few seconds each. Its log says what became of each
+(`fragment-box stop: … saved (save N)`). When Fragment starts again, it
+wakes those computers from those saves (`fragment-box: woke … awake`).
+A stop waits 14 minutes at most for the saves. A computer that wasn't
+saved still stops, and starts again from its last save.
 
 macrofiche, which keeps every app's source, is a service of its own:
 restarting Fragment leaves it running. Stop it only with Fragment
@@ -94,7 +98,7 @@ sudo launchctl bootstrap system /Library/LaunchDaemons/chat.finite.fragment-box-
 | The VM | Yes, at boot. With FileVault on, once the disk is unlocked: by `sudo fdesetup authrestart` for a planned reboot, otherwise over SSH from your office network on macOS 26 and later ([troubleshoot.md](troubleshoot.md#after-a-reboot-the-site-never-comes-back)), or by a person at the Mac. Nobody needs to log in |
 | The engine, nginx, tsidp and Fragment | Yes, once the VM is up |
 | The certificate's daily check | Yes. One missed while the box was off runs soon after it starts |
-| Agents' computers | Each starts again from its last save when it's next used |
+| Agents' computers | Those running when Fragment stopped start again by themselves, the rest when next used, each from its last save |
 
 The first agent turn after a restart takes about 2 minutes, while
 caches warm up. Later turns take a few seconds.
@@ -108,8 +112,8 @@ So stop Fragment and the VM first. Take a backup
 sudo systemctl stop fragment-box
 ```
 
-That stops Fragment and every agent's computer. Wait for it to return,
-then, on the Mac:
+That saves and stops every running agent's computer, then Fragment.
+Wait for it to return, then, on the Mac:
 
 ```sh
 sudo launchctl bootout system/chat.finite.fragment-box-vm && sudo fdesetup authrestart
