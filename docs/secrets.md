@@ -215,7 +215,7 @@ Pipes) keeps each person's connections in their Vault
   sealed for its person's Vault; its label, scopes and state, which
   settings shows, beside them. All of a provider's accounts are one key of
   the Vault's key-value storage (`held:<provider>`), as its asks are, so
-  its schema has no step for them. A wipe deletes them with the rest.
+  its schema has no step for them.
 - **The same sign-in, the same swap**: the callback lands its grant in the
   Vault as it would at Pipes (the first account, another one, or one
   connected before; `held_connections::land`), and the computer's swap asks
@@ -238,10 +238,15 @@ Pipes) keeps each person's connections in their Vault
 - **A disconnect** revokes the grant with its refresh token where the row
   names `revoke` (a refresh token's revocation ends the grant), then
   deletes the account whatever the provider said.
-- **Not yet**: a wipe deletes the tokens but does not revoke them at their
-  providers, as hosted's wipe does (FIN-883, next step). A box that stops
-  between a provider's answer to a refresh and its keeping loses a rotated
-  refresh token: that account is connected again.
+- **A wipe** sets them aside in the Vault's own wipe (the ledger's step:
+  `wiped-held:<provider>`, which no use reads), and its `connections` step
+  ends each as hosted's ends one at Pipes (`wipe_connections::end_account`):
+  its grant revoked with its refresh token where the row names `revoke`,
+  then deleted; a failed revoke kept and tried again, given up after five
+  calls over a day; one already refused by its provider deleted unrevoked.
+- **Not yet**: a box that stops between a provider's answer to a refresh
+  and its keeping loses a rotated refresh token: that account is
+  connected again.
 
 ### An agent asks
 
