@@ -386,7 +386,7 @@ pub fn connections(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("only a connection is disconnected so: an operator's key is 400, a provider not offered 404", operator.status == 400 && unknown.status == 404
         && s.workos.deleted().len() == deleted + 2, format!("{} / {}", operator.status, unknown.status));
 
-    // a disconnect fences every connect begun before it (registry/connection_signin.rs)
+    // a disconnect fences every connect begun before it (registry/object/connection_signin.rs)
     use fragment_fakes::workos::Gate;
     let fenced = "connection-fence@e2e.test";
     let c = api.sign_in(fenced)?;

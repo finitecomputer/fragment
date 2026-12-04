@@ -151,7 +151,7 @@ pub fn fenced(accounts: Vec<PipesAccount>, whole: bool, identifiers: &[&str]) ->
 }
 
 /// What of a disconnect stays fenced until a connect is known to import
-/// again (registry/connection_signin.rs `fence_connection`).
+/// again (registry/object/connection_signin.rs `fence_connection`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Lasting {

@@ -32,7 +32,7 @@ FIN-588 (deletion). Sessions are in docs/security/sessions.md (FIN-581).
 | --- | --- | --- |
 | The browser | the platform session cookie and, for ten minutes, the `state` cookie | `cell/src/auth.rs` |
 | The cell (Cloudflare Worker) | the Google client secret and the WorkOS API key, both in Cloudflare Secrets Store (docs/secrets.md) | `cell/src/connections.rs`, `cell/src/keys.rs` |
-| The registry (a Durable Object) | each pending connect: the `state`'s SHA-256, the PKCE verifier sealed, the session's hash, the WorkOS user, the provider, the access asked for, ten minutes | `cell/src/registry/connection_signin.rs` |
+| The registry (a Durable Object) | each pending connect: the `state`'s SHA-256, the PKCE verifier sealed, the session's hash, the WorkOS user, the provider, the access asked for, ten minutes | `cell/src/registry/object/connection_signin.rs` |
 | WorkOS Pipes | the access and refresh tokens, per WorkOS user | `cell/src/keys.rs` (`pipes_import`, `pipes_token`, `pipes_delete`) |
 | The person's computer (a container) | a placeholder per agent (`fcx_google_<tag>`), never a token | `crates/core/src/swap.rs` |
 
@@ -52,7 +52,7 @@ FIN-588 (deletion). Sessions are in docs/security/sessions.md (FIN-581).
 - The body must say which access the person picked:
   `{"access": "read"}` or `{"access": "write"}`. The platform never picks
   for them (`connections.rs:298-301`).
-- The registry makes the round trip (`registry/connection_signin.rs:49`,
+- The registry makes the round trip (`registry/object/connection_signin.rs:49`,
   `begin_connection`):
   - `state`: 32 random bytes from the platform's CSPRNG, hex
     (`registry/signin.rs:90`, `fresh_token`). Only its SHA-256 is stored.
@@ -88,7 +88,7 @@ only the sign-in scopes (`openid`, `email`, `profile`) connects nothing
 
 ### 3. Callback: `GET /api/connections/google/callback?code=&state=`
 
-`connections.rs:605-658`, then `registry/connection_signin.rs:83-218`.
+`connections.rs:605-658`, then `registry/object/connection_signin.rs:83-218`.
 
 - Served only on the platform's own host (`connections.rs:607`).
 - **Bound to the browser:** the `state` in the URL must equal the
@@ -110,7 +110,7 @@ only the sign-in scopes (`openid`, `email`, `profile`) connects nothing
   logged (`keys.rs:378`, `confidential_request`).
 - Before the import the registry checks again that the session is still
   live, that it is still the same WorkOS user, and that the attempt has
-  not expired (`registry/connection_signin.rs:132-134`). A sign-out or
+  not expired (`registry/object/connection_signin.rs:132-134`). A sign-out or
   account wipe during the exchange connects nothing.
 - The grant must include a refresh token. Its scopes are recorded as
   Google granted them, not as asked (`connection_signin.rs:205`, `tokens`).
@@ -133,7 +133,7 @@ One function makes it: `connections.rs:415`, `callback_url`, which is
 deployment's configured origin, never a request's `Host`. The authorize
 request and the code exchange both use it, so Google compares the same
 string twice. The registry rebuilds it the same way at the exchange
-(`registry/connection_signin.rs`, `finish_taken`).
+(`registry/object/connection_signin.rs`, `finish_taken`).
 
 Outside the code, in Google Cloud Console (not checkable from the
 repository; FIN-580 lists it): the Google OAuth client should list only
@@ -292,7 +292,7 @@ container can reach link-local or cloud metadata addresses
 1. **Fence first.** The registry ends every pending connect for that
    account in every session, cancels any callback still exchanging a
    code, and records a lasting fence. An import that lands later is
-   never treated as connected (`registry/connection_signin.rs:250`,
+   never treated as connected (`registry/object/connection_signin.rs:250`,
    `fence_connection`).
 2. **Revoke at Google.** The cell asks Pipes for a current access token
    and posts it to `https://oauth2.googleapis.com/revoke` (RFC 7009;
@@ -391,7 +391,7 @@ step does not wait that out (FIN-659).
 | # | Ticket | Severity | Finding | Where | Status |
 | --- | --- | --- | --- | --- | --- |
 | 1 | FIN-588 | High | An account wipe left the person's Google grant live at Google and its tokens at WorkOS, and the next sign-in found them connected again | `cell/src/wipe.rs`, docs/api.md | Fixed in PR #1480 (not merged yet): revoked before deleted, a failed revoke holds the wipe, given up only after 5 calls over a day (said in the report) |
-| 2 | FIN-588 | Low | A connect cancelled after Google issued tokens (a disconnect, sign-out or wipe during the code exchange) drops the tokens without revoking them. No one holds the refresh token, but Google keeps listing Finite under the account's third-party access | `registry/connection_signin.rs:132-182` | Filed, FIN-645 |
+| 2 | FIN-588 | Low | A connect cancelled after Google issued tokens (a disconnect, sign-out or wipe during the code exchange) drops the tokens without revoking them. No one holds the refresh token, but Google keeps listing Finite under the account's third-party access | `registry/object/connection_signin.rs:132-182` | Filed, FIN-645 |
 | 3 | FIN-588 | Medium | No written process for deleting Google-derived data an agent saved (chats, files, fragments) when someone asks | process | Filed, FIN-646 |
 | 4 | FIN-585 | Low | `FRAGMENT_SWAP_UPSTREAM` sends every swapped request, tokens included, to another URL; the cell does not refuse it outside a local fleet | `cell/src/config.rs:460`, `computer.rs:4912` | Filed, FIN-647 (defence in depth) |
 | 5 | FIN-585 | Info | Reachability of link-local and metadata addresses from a computer was not tested | Cloudflare Containers | Filed, FIN-648 (needs the real platform) |
