@@ -1432,5 +1432,5 @@ doesn't come back, see
   Read one back to be sure it's whole.
 - Put the [daily health check](operate.md#the-daily-health-check) on a
   schedule.
-- Tell your people what a self-hosted Fragment doesn't do
-  ([README.md](README.md#what-a-self-hosted-fragment-doesnt-do)).
+- Tell your people what works differently on your own Macs
+  ([README.md](README.md#what-works-differently-on-your-own-macs)).

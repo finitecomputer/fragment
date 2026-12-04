@@ -50,26 +50,49 @@ calls to a hosted model, if you choose one, and the web pages and public
 services agents and apps use. [prepare.md](prepare.md#outbound-internet)
 lists what the box itself needs to reach.
 
-## What a self-hosted Fragment doesn't do
+## What works differently on your own Macs
 
-Tell your people before they start. On a box of your own:
+Tell your people before they start. Each line says what your box does
+today, and what to do instead or what's coming.
 
-- **No outsiders.** An app shared "publicly" is shared with your tailnet.
-  People outside it can't open it.
-- **Connections only where you set up an app.** People can connect only
-  the providers you configured ([connections.md](connections.md)). A
-  Slack connection, which lets agents read Slack, needs no public inbox. A
-  person can still add their own OpenRouter key.
-- **No email.** Fragment sends no mail, so an invite by email to someone
-  new is refused. People join by signing in over the tailnet.
-- **No Telegram.** Slack only with the public inbox ([webhooks.md](webhooks.md)).
-- **No inbound webhooks unless you turn on the public inbox
-  ([webhooks.md](webhooks.md)), and no payments.** Nothing is bought
-  inside Fragment.
-- **No AI images or video, no drawn app icons, and no link preview
-  cards.**
-- **Voice memos** transcribe only if you name a transcription model
-  ([prepare.md](prepare.md#models)).
+- **Apps for people outside your organisation.** An app shared
+  "publicly" is open to everyone on your tailnet, and to no one outside
+  it. To show an app to outsiders, a person can copy it to Finite's
+  hosted service with their own account there
+  ([operate.md](operate.md#a-public-copy-of-an-app)). That copy, and
+  whatever it stores, lives on Finite's service, not your box. A way to
+  publish an app from your box to Finite's hosted service in one step is
+  planned.
+- **Email.** Your box sends no email. When someone shares an app or a
+  chat with a colleague by email, the invite waits for them in Fragment,
+  so tell them: they see it when they sign in. Tell us if you need
+  Fragment to send mail through your own mail server.
+- **Connections** work for the providers you set up
+  ([connections.md](connections.md)): Google, Salesforce and Slack. Tell
+  us if you need another, such as Linear. For a service that takes an API
+  key, a person can keep the key in their Vault, for the agents and the
+  service's address they choose. Their agents use it without seeing it.
+- **Slack, Telegram, and webhooks from outside services.** Nothing
+  outside your tailnet can reach your box until you turn on the public
+  inbox ([webhooks.md](webhooks.md)), which takes signed webhooks to your
+  apps and nothing else. Agents in Slack work through it. Telegram is
+  coming, through the same inbox.
+- **Built-in AI images, video, drawn icons and decisions.** These use
+  models that only Finite's hosted service runs. On your box, the
+  built-in steps that make images and video, and the built-in decisions
+  (quick yes-or-no and multiple-choice answers about text or pictures),
+  don't run. App icons aren't drawn: upload one as a 256 × 256 PNG of at
+  most 256 KB. An agent or an app can still make images with a service
+  you choose, using an API key kept in a Vault. Tell us if you need these
+  on your box.
+- **Preview pictures.** Apps have no preview picture of their page.
+  Tell us if you need them.
+
+There are no payments on your box: each new person starts with a seat,
+operators manage plans and credit ([operate.md](operate.md#operator-tasks)),
+and a hosted model provider bills you directly. Voice memos are
+transcribed by the transcription model you name
+([prepare.md](prepare.md#models)); with none, they get placeholder text.
 
 ## How it fits together
 
