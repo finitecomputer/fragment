@@ -491,7 +491,7 @@ impl RegistryCell {
             match core_stripe::push(&snapshot, self.paid_seats(org)?) {
                 Push::Nothing => {}
                 Push::Quantity(form) => {
-                    let stripe = crate::stripe::client(&self.env, self.cfg).await?;
+                    let stripe = crate::stripe::client(&self.env, &self.cfg.stripe).await?;
                     let answered: Subscription = stripe.post(&format!("/v1/subscriptions/{}", snapshot.id), &form, key).await?;
                     let copy: SubscriptionCopy = answered.snapshot().map_err(CellError::host)?.into();
                     self.seats_changed(|| {
@@ -737,7 +737,7 @@ impl RegistryCell {
         if due.is_empty() {
             return Ok(true);
         }
-        let stripe = crate::stripe::client(&self.env, self.cfg).await?;
+        let stripe = crate::stripe::client(&self.env, &self.cfg.stripe).await?;
         let mut left = false;
         // bounded: at most SYNC_BATCH cancels a run
         for r in due {

@@ -619,7 +619,7 @@ pub(crate) fn mail_key_added(ctx: &Context, env: &Env, email: Option<&str>, key:
     let mail = fragment_core::mail::key_added(email, &npub, &cfg.platform(), how, crate::js::now_ms());
     let env = env.clone();
     ctx.wait_until(async move {
-        if let Err(e) = crate::mail::send(&env, cfg, &mail).await {
+        if let Err(e) = crate::mail::send(&env, cfg.mailing(), &mail).await {
             console_error!("{}", serde_json::json!({ "key-mail": npub, "failed": e.message }));
         }
     });

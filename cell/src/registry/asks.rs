@@ -194,7 +194,7 @@ impl RegistryCell {
             return Ok(());
         }
         let asked = mail::access_asked(&to, from, title, &format!("{}/", self.cfg.platform()));
-        if let Err(e) = crate::mail::send(&self.env, self.cfg, &asked).await {
+        if let Err(e) = crate::mail::send(&self.env, self.cfg.mailing(), &asked).await {
             console_error!("{}", serde_json::json!({ "event": "asks.mail-failed", "owner": owner, "code": e.code, "message": e.message }));
         }
         Ok(())

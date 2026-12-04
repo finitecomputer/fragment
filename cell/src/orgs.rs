@@ -274,7 +274,7 @@ async fn mail_offer(env: &Env, cfg: &Config, added: &Added) -> bool {
         None => format!("{} offers you a place on {PRODUCT}", added.org_name),
     };
     let mail = crate::mail::Mail { to: m.email.clone(), subject, text };
-    match crate::mail::send(env, cfg, &mail).await {
+    match crate::mail::send(env, cfg.mailing(), &mail).await {
         Ok(_) => true,
         Err(e) => {
             console_error!("{}", serde_json::json!({ "offer-mail": m.id, "failed": e.message }));

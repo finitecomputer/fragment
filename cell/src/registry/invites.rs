@@ -196,7 +196,7 @@ impl RegistryCell {
         let link = format!("{}/auth/fragment?name={}", self.cfg.platform(), i.fragment);
         let days = limits::INVITE_TTL_S / (24 * 3600);
         let invite = mail::invite(&i.email, &from, &i.title, i.role == Role::Editor, &link, days);
-        let sent = crate::mail::send(&self.env, self.cfg, &invite).await;
+        let sent = crate::mail::send(&self.env, self.cfg.mailing(), &invite).await;
         if let Err(e) = sent {
             self.exec(
                 "DELETE FROM invites_waiting WHERE email = ? AND fragment = ? AND expires_at = ?",

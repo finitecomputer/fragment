@@ -37,7 +37,6 @@ use serde_json::{json, Value};
 use worker::wasm_bindgen::{JsCast, JsValue};
 use worker::*;
 
-use crate::config::Config;
 use crate::error::{CellError, CellResult};
 use crate::js;
 
@@ -78,7 +77,7 @@ pub struct RegistryCell {
     raw: JsValue,
     env: Env,
     /// The isolate's settings (config.rs: built once per isolate).
-    cfg: &'static Config,
+    cfg: &'static crate::config::Registry,
     /// Dev fleets' test hook: every call but the hooks' is 503. It lasts
     /// for this cell's life (a restart answers again), and only the hook,
     /// which answers only on a fleet with levers (`FRAGMENT_TEST_SECRET`), sets it.
@@ -131,7 +130,7 @@ impl DurableObject for RegistryCell {
         let raw: JsValue = state._inner().into();
         let state = State::from(raw.clone().unchecked_into::<worker_sys::DurableObjectState>());
         let schema = crate::schema::Schema::start(&raw, state.storage().sql(), &fragment_core::migrate::REGISTRY, &state.id().to_string());
-        let cfg = Config::from_env(&env);
+        let cfg = crate::config::Registry::from_env(&env);
         assert!(cfg.signins_pending_max >= 1, "a fresh sign-in always fits under the cap");
         let cli_begins = RefCell::new(fragment_core::ratelimit::Rate::new(cfg.cli_begins_per_ip_minute, limits::CLI_BEGINS_PER_MINUTE_MAX));
         RegistryCell {
@@ -751,7 +750,7 @@ impl RegistryCell {
         if one_more(&self.skew_for, path) {
             calls::SKEWED
         } else {
-            &self.cfg.deploy_id
+            &self.cfg.release.deploy_id
         }
     }
 
