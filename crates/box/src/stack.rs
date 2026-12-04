@@ -68,7 +68,9 @@ const DEFAULT_PLAN: &str = "seat";
 ///   `node/.celld/dev`, the release's cell linked in as `node/cell`;
 /// - `logs/`: each start's node log;
 /// - `asleep-at-stop.json`: whose computers the last stop put to sleep, until
-///   a start wakes them (`stop`, `wake_slept`), and its lock.
+///   a start wakes them (`stop`, `wake_slept`), and its lock;
+/// - `public-inbox.sock`: the public inbox's socket, while the box runs with
+///   one (`config::PublicInbox`).
 ///
 /// Back all of it up, with the box stopped. Only `logs/` can be lost.
 pub struct State {
@@ -93,6 +95,9 @@ impl State {
     }
     pub fn asleep_at_stop(&self) -> PathBuf {
         self.root.join("asleep-at-stop.json")
+    }
+    pub fn public_inbox(&self) -> PathBuf {
+        self.root.join(crate::config::PUBLIC_INBOX_SOCKET)
     }
 
     /// Makes its directories, refusing a state directory inside a release
@@ -444,6 +449,10 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
         std::process::exit(code);
     })?;
     let Plan { fleet, door } = plan(config, release, &state)?;
+    // the public inbox, when its operator turned it on, from before the
+    // node starts: a delivery until it is ready is the proxy's 502, which a
+    // webhook's sender sends again
+    let inbox = public_inbox(config, &state)?;
     // the start, judged once: a stop asked for during it (systemd's SIGINT,
     // or a SIGTERM, whose own thread ends the process) is no failure,
     // whatever it cut short; anything else that ended it is
@@ -474,6 +483,10 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     println!("  handlers:  up to {HANDLER_BUDGET_S} s each (a request's starts, each one alarm's wall, and a minute)");
     println!("  code:      {} (org {})", config.codestore.url, config.codestore.org);
     println!("  state:     {}", state.root.display());
+    match (&config.public_inbox, &inbox) {
+        (Some(p), Some(i)) => println!("  inbox:     public at {}: POST /api/f/<name>/inbox alone, through {}", p.url, i.socket().display()),
+        _ => println!("  inbox:     tailnet only (no public_inbox)"),
+    }
     println!("  node log:  {}", node.log.display());
     // what the box's last stop put to sleep, woken beside the watch below
     let (waking, platform) = (State { root: config.state_dir.clone() }, config.platform_url.clone());
@@ -487,7 +500,31 @@ pub fn run(config: &Config, release: &Release) -> Result<()> {
     let removed = tools.engine.remove(&state.node())?;
     println!("fragment-box: {}; removed {removed} computers it left", end.line());
     drop(bao);
+    drop(inbox);
     end.result()
+}
+
+/// What `check` says of the public inbox.
+fn check_line(config: &Config) -> String {
+    let state = State { root: config.state_dir.clone() };
+    match &config.public_inbox {
+        Some(p) => format!("public inbox at {}: POST /api/f/<name>/inbox alone, through {}", p.url, state.public_inbox().display()),
+        None => "public inbox off: the box takes nothing from outside its tailnet".into(),
+    }
+}
+
+/// The public inbox's proxy (`fragment_devstack::public_inbox`) on the
+/// state directory's socket, in front of the node's front door, when the
+/// config turns it on.
+pub fn public_inbox(config: &Config, state: &State) -> Result<Option<devstack::public_inbox::PublicInbox>> {
+    let Some(_) = &config.public_inbox else { return Ok(None) };
+    let opts = devstack::public_inbox::Options {
+        socket: state.public_inbox(),
+        upstream_port: config.ports.platform,
+        platform_url: config.platform_url.clone(),
+        limits: devstack::public_inbox::Limits::BOX,
+    };
+    devstack::public_inbox::PublicInbox::start(opts).map(Some).context("the public inbox")
 }
 
 /// What a started box runs: its node, ready, and beside it OpenBao, the
@@ -815,6 +852,7 @@ pub fn check(config: &Config, release: &Release) -> Result<Vec<String>> {
     if let Some(list) = list {
         said.extend(trust_warnings(release, &list).into_iter().map(|w| format!("warning: {w}")));
     }
+    said.push(check_line(config));
     if !state.root.exists() {
         said.push(format!("{} does not exist yet: the first start makes it", state.root.display()));
     }
@@ -1114,6 +1152,66 @@ mod tests {
 
     /// Goal: the box's data never lands in a release, and a state directory
     /// others may read is refused.
+    /// Goal: a box takes nothing from outside its tailnet unless its config
+    /// names a public inbox; with one, the proxy listens on the state
+    /// directory's socket, alone in front of the platform's port, and a
+    /// delivery reaches it under the platform's own name, from the sender
+    /// tailscaled named. Restart: a second start takes the socket the first
+    /// left.
+    #[test]
+    fn the_public_inbox_is_off_unless_named() {
+        use std::io::{Read as _, Write as _};
+        let root = scratch();
+        let off = config(&root);
+        let state = State { root: off.state_dir.clone() };
+        state.prepare(&release(&root)).unwrap();
+        assert!(public_inbox(&off, &state).unwrap().is_none());
+        assert!(!state.public_inbox().exists(), "off: no socket");
+        assert!(check_line(&off).contains("off"), "{}", check_line(&off));
+        // a stand-in for the node's front door on the platform's port
+        let front = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = front.local_addr().unwrap().port();
+        let (tx, seen) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for conn in front.incoming() {
+                let mut conn = conn.unwrap();
+                let mut buf = [0u8; 8192];
+                let n = conn.read(&mut buf).unwrap();
+                tx.send(String::from_utf8_lossy(&buf[..n]).to_string()).unwrap();
+                conn.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 11\r\n\r\n{\"ok\":true}").unwrap();
+            }
+        });
+        let mut on = off;
+        on.public_inbox = Some(crate::config::PublicInbox { url: "https://inbox.tailnet.ts.net".into() });
+        on.ports.platform = port;
+        let ask = |socket: &Path| {
+            let mut c = std::os::unix::net::UnixStream::connect(socket).unwrap();
+            c.write_all(b"POST /api/f/hooks--k3x9/inbox?t=ab12 HTTP/1.1\r\nx-forwarded-for: 203.0.113.7\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}").unwrap();
+            let mut out = String::new();
+            c.read_to_string(&mut out).unwrap();
+            out
+        };
+        for round in 0..2 {
+            let inbox = public_inbox(&on, &state).unwrap().unwrap();
+            assert_eq!(inbox.socket(), state.public_inbox());
+            if round == 0 {
+                // a crash: its socket stays for the next start
+                let out = ask(inbox.socket());
+                assert!(out.starts_with("HTTP/1.1 200 OK") && out.ends_with("{\"ok\":true}"), "{out}");
+                let req = seen.recv_timeout(Duration::from_secs(5)).unwrap();
+                assert!(req.starts_with("POST /api/f/hooks--k3x9/inbox?t=ab12 HTTP/1.1"), "{req}");
+                assert!(req.contains("host: chat.example.net\r\n") && req.contains("cf-connecting-ip: 203.0.113.7\r\n"), "{req}");
+                std::mem::forget(inbox);
+            } else {
+                assert!(ask(inbox.socket()).starts_with("HTTP/1.1 200 OK"));
+                drop(inbox);
+                assert!(!state.public_inbox().exists(), "a stop removes it");
+            }
+        }
+        assert!(check_line(&on).contains("public inbox at https://inbox.tailnet.ts.net"), "{}", check_line(&on));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn state_lives_outside_every_release() {
         use std::os::unix::fs::PermissionsExt as _;

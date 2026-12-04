@@ -32,6 +32,7 @@ pub mod node;
 mod node_release;
 pub mod openbao;
 mod openbao_release;
+pub mod public_inbox;
 pub mod rows;
 pub mod shm;
 pub mod signals;
