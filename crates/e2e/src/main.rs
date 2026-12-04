@@ -679,6 +679,13 @@ impl Suite {
         self.celld.is_some()
     }
 
+    /// Whether the run names the computer-dns section: its computers then
+    /// reach the internet (`Fleet::computer_internet`), as a deployment's
+    /// do, so their sidecar asks public DNS first, which the section drops.
+    fn reaches_internet(&self) -> bool {
+        self.only.as_ref().is_some_and(|only| only.iter().any(|o| o == lanes::dns::SECTION))
+    }
+
     /// Whether the run names a real SimpleX link (`simplex-link`): its
     /// doors then reach the internet (`Fleet::door_internet`).
     fn links_simplex(&self) -> bool {
@@ -1152,8 +1159,9 @@ impl Suite {
             computers: self.node_computers,
             doors: self.node_doors,
             // a run must not depend on public DNS (devstack::Fleet), but
-            // for a door that links to SimpleX's servers for real
-            computer_internet: false,
+            // for a door that links to SimpleX's servers for real, and a
+            // computer-dns run's computers, whose public DNS it drops
+            computer_internet: self.reaches_internet(),
             door_internet: self.links_simplex(),
             computer_unsaved_max_ms: Some(if self.shape == Shape::Disks { DISKS_UNSAVED_MAX_MS } else { UNSAVED_MAX_MS }),
             computer_disks: (self.shape == Shape::Disks).then(|| "stub".into()),
@@ -1233,6 +1241,14 @@ impl Suite {
     pub fn drop_public_dns(&self) -> Result<Vec<String>> {
         anyhow::ensure!(!self.hosted_rules, "the hosted lane reaches no container: a section that does declares Need::Node");
         devstack::containers::drop_public_dns(&self.project)
+    }
+
+    /// Has each of the run's computers that starts from now drop every query
+    /// it would send public DNS from its start, until the watch's `stop`
+    /// (devstack::containers::drop_public_dns_at_start).
+    pub fn drop_public_dns_at_start(&self) -> Result<devstack::containers::DroppingAtStart> {
+        anyhow::ensure!(!self.hosted_rules && !self.on_celld(), "only a local run's computers are Docker's to reach: a section that does declares Need::LocalDocker");
+        devstack::containers::drop_public_dns_at_start(&self.project)
     }
 
     /// What the guest of `computer` wrote since its container started

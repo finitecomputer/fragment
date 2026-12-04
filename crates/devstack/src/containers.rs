@@ -301,6 +301,71 @@ pub fn drop_public_dns(project: &Path) -> Result<Vec<String>> {
     Ok(sidecars)
 }
 
+/// A watch on the project's computers' starts: each one's sidecar drops
+/// public DNS (`drop_public_dns`'s rule) from its start, its container
+/// paused while the rule goes in, so all but its first moments run
+/// without it, a restore and the guest's first calls included (a fresh
+/// start where public DNS does not answer: FIN-1065's 16:02 wake).
+/// `stop` ends it, answering the sidecars it set dropping.
+pub struct DroppingAtStart {
+    events: std::process::Child,
+    watch: Option<std::thread::JoinHandle<Vec<String>>>,
+}
+
+/// Starts a `DroppingAtStart` on `project`'s computers: Docker's events of
+/// each start of a container carrying the project's label.
+pub fn drop_public_dns_at_start(project: &Path) -> Result<DroppingAtStart> {
+    use std::io::BufRead;
+    let label = project_label(project)?;
+    let filter = format!("label={PROJECT_LABEL}={label}");
+    let mut events = Command::new("docker")
+        .args(["events", "--filter", "type=container", "--filter", "event=start", "--filter", &filter, "--format", "{{.Actor.Attributes.name}}"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("run docker events (is Docker running?)")?;
+    let out = events.stdout.take().context("docker events' output")?;
+    let watch = std::thread::spawn(move || {
+        let mut sidecars = vec![];
+        // bounded by the events' end: `stop` kills them
+        for name in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+            let name = name.trim().to_string();
+            let paused = docker(&["pause", &name]);
+            let sidecar = format!("{name}-proxy");
+            let mut args = vec!["exec", sidecar.as_str(), "iptables", "-I"];
+            args.extend(PUBLIC_DNS_DROP);
+            let dropped = docker(&args);
+            if paused.is_ok() {
+                if let Err(e) = docker(&["unpause", &name]) {
+                    eprintln!("      ({name} not unpaused: {e:#})");
+                }
+            }
+            match (&paused, dropped) {
+                (Ok(_), Ok(_)) => sidecars.push(sidecar),
+                (p, d) => eprintln!("      ({name}'s start: paused {:?}, dropping {:?})", p.as_ref().err().map(|e| format!("{e:#}")), d.err().map(|e| format!("{e:#}"))),
+            }
+        }
+        sidecars
+    });
+    Ok(DroppingAtStart { events, watch: Some(watch) })
+}
+
+impl DroppingAtStart {
+    /// Ends the watch: the sidecars it set dropping, for `public_dns_asked`.
+    pub fn stop(mut self) -> Vec<String> {
+        let _ = self.events.kill();
+        let _ = self.events.wait();
+        self.watch.take().and_then(|w| w.join().ok()).unwrap_or_default()
+    }
+}
+
+impl Drop for DroppingAtStart {
+    fn drop(&mut self) {
+        let _ = self.events.kill();
+        let _ = self.events.wait();
+    }
+}
+
 /// The queries to public DNS `sidecars` (`drop_public_dns`'s) dropped
 /// since: the packets each one's rule counted.
 pub fn public_dns_asked(sidecars: &[String]) -> Result<u64> {
