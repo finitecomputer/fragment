@@ -214,8 +214,9 @@ impl RegistryCell {
         self.asks_met(&i.fragment, super::asks::Met::Invited(&i.email)).await
     }
 
-    /// Counts a mail in `sharer`'s day, or refuses it (429), counting
-    /// nothing. Days before yesterday are forgotten.
+    /// Counts an invite in `sharer`'s day, mailed or not (a deployment
+    /// that sends no mail holds its invites to the same cap), or refuses it
+    /// (429), counting nothing. Days before yesterday are forgotten.
     fn count_mail(&self, sharer: &str, now: i64) -> CellResult<()> {
         let day = now / DAY_MS;
         let mailed = self.count(
@@ -225,7 +226,7 @@ impl RegistryCell {
         if mailed >= u64::from(limits::INVITE_MAILS_DAILY_MAX) {
             return Err(CellError::new(
                 ErrorCode::RateLimited,
-                format!("you have had {} invites mailed today, the most a day: invite more tomorrow", limits::INVITE_MAILS_DAILY_MAX),
+                format!("you have sent {} invites today, the most a day: invite more tomorrow", limits::INVITE_MAILS_DAILY_MAX),
             ));
         }
         self.exec(
