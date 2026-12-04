@@ -125,11 +125,15 @@ impl State {
     /// (the release is replaced whole by the next one), and one that others
     /// may read.
     pub fn prepare(&self, release: &Release) -> Result<()> {
-        use std::os::unix::fs::PermissionsExt as _;
+        use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
         let mut dirs = fs::DirBuilder::new();
         dirs.recursive(true).mode(0o700);
         dirs.create(&self.root).with_context(|| format!("make {}", self.root.display()))?;
         outside_releases(&self.root, release)?;
+        // its owner alone runs on it: another user (root, by sudo) would
+        // leave files there its owner can't open, its run's lock among them
+        let me = fs::metadata("/proc/self").context("this process's user")?.uid();
+        owned_by(&self.root, fs::metadata(&self.root)?.uid(), me)?;
         let mode = fs::metadata(&self.root)?.permissions().mode();
         anyhow::ensure!(mode & 0o077 == 0, "state_dir {} is open to others (mode {:o}): chmod 700 it, its owner the box's user", self.root.display(), mode & 0o777);
         for dir in [self.secrets(), self.openbao(), self.node(), self.logs()] {
@@ -156,6 +160,17 @@ impl State {
         // as every later start reads it: trimmed
         Ok(value)
     }
+}
+
+/// Refuses to run on a state directory whose owner (`owner`) isn't the user
+/// this runs as (`me`).
+fn owned_by(root: &Path, owner: u32, me: u32) -> Result<()> {
+    anyhow::ensure!(
+        owner == me,
+        "state_dir {} belongs to user {owner}, and this runs as user {me}: run Fragment as its owner, the service's user (systemctl), never as another or as root, whose files there its owner couldn't open",
+        root.display()
+    );
+    Ok(())
 }
 
 /// Refuses a state directory that is, by any path (a link included), inside
@@ -1115,6 +1130,27 @@ mod tests {
 
     /// Goal: the box's data never lands in a release, and a state directory
     /// others may read is refused.
+    /// Goal: one run at a time on a state, as its owner: a second hold of
+    /// its run's lock is refused while the first is held, saying why, and
+    /// taken once it is let go (a crash lets it go too); a user other than
+    /// the state's owner is refused before anything is made there.
+    #[test]
+    fn one_run_at_a_time_as_the_states_owner() {
+        let root = scratch();
+        let state = State { root: root.join("state") };
+        state.prepare(&release(&root)).unwrap();
+        let first = state.hold_run().unwrap();
+        let e = state.hold_run().unwrap_err().to_string();
+        assert!(e.contains("another fragment-box runs") && e.contains("systemctl"), "{e}");
+        drop(first);
+        let again = state.hold_run().unwrap();
+        drop(again);
+        assert!(owned_by(&state.root, 1000, 1000).is_ok());
+        let e = owned_by(&state.root, 1000, 0).unwrap_err().to_string();
+        assert!(e.contains("belongs to user 1000") && e.contains("runs as user 0"), "{e}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn state_lives_outside_every_release() {
         use std::os::unix::fs::PermissionsExt as _;

@@ -80,7 +80,10 @@ fn config(root: &Path, door_port: u16) -> Config {
         fs::write(root.join(f), value).unwrap();
         fs::set_permissions(root.join(f), fs::Permissions::from_mode(0o600)).unwrap();
     }
-    let free = || std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    // two ports free at once: each held until both are read, so never one twice
+    let held = [std::net::TcpListener::bind("127.0.0.1:0").unwrap(), std::net::TcpListener::bind("127.0.0.1:0").unwrap()];
+    let [platform, openbao] = held.each_ref().map(|l| l.local_addr().unwrap().port());
+    drop(held);
     let r = root.display();
     let model = r#"{ "provider": "openai", "base_url": "https://models.example.net/v1", "key": "box-model-key", "model": "m", "price": { "input": 0, "output": 0 } }"#;
     let text = format!(
@@ -95,10 +98,8 @@ fn config(root: &Path, door_port: u16) -> Config {
           "models": {{ "cheap": {model}, "medium": {model}, "fallback": {model}, "vision": {model} }},
           "model_keys": {{ "box-model-key": "{r}/model-key" }},
           "codestore": {{ "url": "http://127.0.0.1:8792", "org": "fragment-box", "key_file": "{r}/codestore-key.pem" }},
-          "ports": {{ "platform": {}, "door": {door_port}, "openbao": {} }}
-        }}"#,
-        free(),
-        free()
+          "ports": {{ "platform": {platform}, "door": {door_port}, "openbao": {openbao} }}
+        }}"#
     );
     Config::parse(&text).unwrap()
 }
