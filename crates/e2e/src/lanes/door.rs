@@ -33,8 +33,8 @@ use crate::api::{url_enc, Api, Call, Reply};
 use crate::{Suite, DOOR_CLIENT, DOOR_KEY};
 
 /// The door's client at the provider.
-const PROVIDER_CLIENT: &str = "fragment-door";
-const PROVIDER_SECRET: &str = "door-provider-secret";
+pub(super) const PROVIDER_CLIENT: &str = "fragment-door";
+pub(super) const PROVIDER_SECRET: &str = "door-provider-secret";
 /// The domain the door vouches for, as a box on tsidp does.
 const VOUCHED: &str = "tailnet.e2e.test";
 /// The door's own secret (its state's seal, its verifiers and nonces).
@@ -44,7 +44,7 @@ const DOOR_SECRET: &[u8] = b"the e2e door's own secret, of thirty-two bytes or m
 /// the provider, the provider's back to the door, the door's back to the
 /// platform, and the platform's answer to that (none when the browser was
 /// sent nowhere).
-struct Trip {
+pub(super) struct Trip {
     start: Reply,
     to_provider: Reply,
     to_door: Reply,
@@ -57,7 +57,7 @@ fn query_of(r: &Reply) -> BTreeMap<String, String> {
 }
 
 impl Trip {
-    fn session(&self) -> Option<String> {
+    pub(super) fn session(&self) -> Option<String> {
         self.callback.as_ref()?.cookies().into_iter().find_map(|c| c.strip_prefix("fragment_session=").and_then(|v| v.split(';').next()).filter(|v| !v.is_empty()).map(str::to_string))
     }
 
@@ -91,14 +91,14 @@ fn through(api: &Api, start: Reply, door_to: &str) -> Result<Trip> {
     Ok(trip)
 }
 
-fn sign_in(api: &Api, hint: &str) -> Result<Trip> {
+pub(super) fn sign_in(api: &Api, hint: &str) -> Result<Trip> {
     let start = api.unsigned("GET", &format!("/auth/login?return=/x&login_hint={}", url_enc(hint)), None)?;
     anyhow::ensure!(start.status == 302, "GET /auth/login: {start}");
     let to = start.header("location");
     through(api, start, &to)
 }
 
-fn door_on(provider: &Oidc, port: u16, callback: &str) -> Result<Door> {
+pub(super) fn door_on(provider: &Oidc, port: u16, callback: &str) -> Result<Door> {
     let vouched = Vouched::new(&[VOUCHED.to_string()])?;
     let settings = Settings::parse(Vars { issuer: &provider.url, client_id: PROVIDER_CLIENT, vouches: true, ..Vars::default() })?;
     let p = ProviderConfig { settings, client_secret: PROVIDER_SECRET.into(), ca_pem: None };

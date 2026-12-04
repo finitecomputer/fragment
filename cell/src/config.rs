@@ -29,6 +29,12 @@ pub struct CodeStorageConfig {
 pub struct WorkOsConfig {
     /// `WORKOS_API_URL` (default https://api.workos.com; dev and the e2e: the fake).
     pub api: String,
+    /// Where its people's connection tokens are kept and refreshed
+    /// (`FRAGMENT_CONNECTION_TOKENS`, `held_connections::Custody`): this
+    /// WorkOS's Pipes (hosted), or each person's Vault (a self-hosted box,
+    /// whose WorkOS is its identity door, which has no Pipes). A value it
+    /// does not know is a broken deploy.
+    pub tokens: fragment_core::held_connections::Custody,
 }
 
 /// Stripe (docs/billing.md): configured when its key is bound
@@ -140,6 +146,12 @@ pub struct Config {
     /// a push service may refuse one it cannot reach (Apple's answers 403
     /// `BadJwtToken`).
     pub platform_url: String,
+    /// `FRAGMENT_INBOX_URL` (optional): where outside senders reach apps'
+    /// inboxes (`POST <it>/api/f/<name>/inbox`), when that is not the
+    /// platform's origin: a self-hosted box's public inbox, the one route
+    /// it opens to the internet (crates/devstack/src/public_inbox.rs).
+    /// Absent, senders use the platform's.
+    pub inbox_url: Option<String>,
     /// `FRAGMENT_DEFAULT_PLAN`: a new person's plan (docs/ledger.md):
     /// `guest`, the default and production's, or `seat` or
     /// `seat_always_on` (dev and the e2e: `seat`).
@@ -460,6 +472,13 @@ fn platform_url(env: &Env) -> String {
     platform_url
 }
 
+/// `FRAGMENT_INBOX_URL`: an origin, as the platform's is, or none.
+fn inbox_url(env: &Env) -> Option<String> {
+    let url = var(env, "FRAGMENT_INBOX_URL")?.trim_end_matches('/').to_string();
+    assert!(fragment_core::frames::is_origin(&url), "FRAGMENT_INBOX_URL is an origin (scheme://host[:port], lower case, no path)");
+    Some(url)
+}
+
 /// `FRAGMENT_CONNECTORS`: the connectors an owner may link; absent, the default.
 fn connectors(env: &Env) -> fragment_core::connectors::Policy {
     var(env, "FRAGMENT_CONNECTORS").map_or_else(fragment_core::connectors::Policy::default, |v| fragment_core::connectors::Policy::parse(&v).unwrap_or_else(|e| panic!("FRAGMENT_CONNECTORS: {e}")))
@@ -492,6 +511,7 @@ fn codestorage(env: &Env) -> CodeStorageConfig {
 fn workos(env: &Env) -> Option<WorkOsConfig> {
     crate::keys::bound(env, fragment_core::secrets_store::WORKOS_CLIENT).then(|| WorkOsConfig {
         api: var(env, "WORKOS_API_URL").map(|u| u.trim_end_matches('/').to_string()).unwrap_or_else(|| "https://api.workos.com".into()),
+        tokens: fragment_core::held_connections::Custody::parse(var(env, "FRAGMENT_CONNECTION_TOKENS").as_deref()).unwrap_or_else(|e| panic!("{e}")),
     })
 }
 
@@ -641,6 +661,7 @@ impl Config {
                 },
             }),
             platform_url,
+            inbox_url: inbox_url(env),
             default_plan: default_plan(env),
             ai_gateway_id: var(env, "AI_GATEWAY_ID").inspect(|id| {
                 assert!(id != "default", "AI_GATEWAY_ID names the deployment's own gateway: `default` makes one that logs (spike S4)");
@@ -714,6 +735,12 @@ impl Config {
     /// The platform's origin (`FRAGMENT_PLATFORM_URL`).
     pub fn platform(&self) -> String {
         self.platform_url.clone()
+    }
+
+    /// Where outside senders reach apps' inboxes, when not the platform's
+    /// origin (`FRAGMENT_INBOX_URL`).
+    pub fn inbox(&self) -> Option<String> {
+        self.inbox_url.clone()
     }
 
     /// Whether `host` is the platform's own (`FRAGMENT_PLATFORM_URL`'s),

@@ -18,6 +18,7 @@ mod codestore;
 mod author;
 mod billing;
 mod checkout;
+mod box_connections;
 mod computers;
 mod disks;
 mod control;
@@ -60,6 +61,7 @@ mod orgs;
 mod seat_history;
 mod plane;
 mod posts;
+mod public_inbox;
 mod schedules;
 mod restart;
 mod sessions;
@@ -101,6 +103,7 @@ const LANES: &[Lane] = &[
     keys::keys,
     members::members,
     idor::idor,
+    public_inbox::public_inbox,
     identities::identities,
     signin::signin,
     door::door,
@@ -186,6 +189,7 @@ const LANES: &[Lane] = &[
     computers::computer_room,
     computers::computer_damage,
     disks::disks,
+    box_connections::box_connections,
     export::export,
     search::search,
     search_across::search_across,
@@ -236,7 +240,7 @@ const LANES: &[Lane] = &[
 /// passes while they run, as in a whole run.
 pub const SHARDS: [&[&str]; 5] = [
     &["computers", "agent-app", "agent-ask", "agent-restart", "agent-smoke", "checkout", "hermes", "import-release", "pipe-live", "search-bench"],
-    &["shell-ui", "export", "computer-room", "computer-damage", "faces", "disks"],
+    &["shell-ui", "export", "computer-room", "computer-damage", "faces", "disks", "box-connections"],
     &[
         "chat", "billing-page", "move-ui", "restart", "admin", "sessions-ui", "billing", "wipe", "governance", "migrations", "move-import", "move",
         "agent-sharing", "templates", "admin-page", "move-comp", "shell", "deploy", "blobs", "create", "codestore", "sessions", "native", "reach", "auth", "secrets-page",
@@ -250,6 +254,7 @@ pub const SHARDS: [&[&str]; 5] = [
     &[
         "ledger", "chat-seed", "ai", "share", "signin", "sync", "slides", "push", "move-big", "connections", "board", "doc", "appfiles", "vault",
         "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload", "idor", "add-to-phone",
+        "public-inbox",
     ],
 ];
 

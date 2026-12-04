@@ -32,6 +32,7 @@ pub mod node;
 mod node_release;
 pub mod openbao;
 mod openbao_release;
+pub mod public_inbox;
 pub mod rows;
 pub mod shm;
 pub mod signals;
@@ -529,6 +530,10 @@ pub struct Fleet {
     /// The platform's origin (sign-in, the platform session;
     /// `FRAGMENT_PLATFORM_URL`, which every fleet names).
     pub platform_url: String,
+    /// Where outside senders reach apps' inboxes, when not the platform
+    /// (`FRAGMENT_INBOX_URL`): a self-hosted box's public inbox
+    /// (public_inbox.rs). `None`: the platform's.
+    pub inbox_url: Option<String>,
     /// The release this deployment runs (`FRAGMENT_DEPLOY_ID`, a release id:
     /// `fragment_core::release::valid`): a self-hosted box's, its release's
     /// version; `None`, the cell's `dev`.
@@ -601,10 +606,16 @@ pub struct Fleet {
     pub providers: Option<String>,
     pub operator_key_values: Vec<(String, String)>,
     pub connection_secret_values: Vec<(String, String)>,
+    /// Where its people's connection tokens are kept
+    /// (`FRAGMENT_CONNECTION_TOKENS`, `held_connections::Custody`): `None`,
+    /// WorkOS Pipes (hosted's, and the WorkOS fake's); `vault`, each
+    /// person's Vault, refreshed by the platform (a self-hosted box's).
+    pub connection_tokens: Option<String>,
     pub swap_upstream: Option<String>,
     /// The connectors its people may link (`FRAGMENT_CONNECTORS`, the
     /// policy's JSON; `None`: the cell's default). A self-hosted stack's
-    /// leaves Telegram out (`celld::connectors`).
+    /// leaves Telegram out, and Slack unless it has a public inbox
+    /// (`celld::connectors`).
     pub connectors: Option<String>,
     /// Where its secrets are (`Secrets`): the runtime's.
     pub secrets: Secrets,
@@ -843,11 +854,17 @@ impl Fleet {
         if let Some(p) = &self.providers {
             vars.push(("FRAGMENT_PROVIDERS", p.as_str()));
         }
+        if let Some(t) = &self.connection_tokens {
+            vars.push(("FRAGMENT_CONNECTION_TOKENS", t.as_str()));
+        }
         if let Some(u) = &self.swap_upstream {
             vars.push(("FRAGMENT_SWAP_UPSTREAM", u.as_str()));
         }
         if let Some(c) = &self.connectors {
             vars.push(("FRAGMENT_CONNECTORS", c.as_str()));
+        }
+        if let Some(u) = &self.inbox_url {
+            vars.push(("FRAGMENT_INBOX_URL", u.as_str()));
         }
         write_dev_vars(project, &vars)
     }

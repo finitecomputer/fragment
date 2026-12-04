@@ -513,14 +513,18 @@ run the service now.
 
 ## Upgrades
 
-Finite gives you each new release as a file and its checksum
-([install.md Step 6](install.md#step-6-fragment)), and says whether the
-engine or macrofiche changed with it. `activate` and `rollback` also
+Each new release is on
+[github.com/finitecomputer/fragment/releases](https://github.com/finitecomputer/fragment/releases),
+named `box-` and its date: its file and its checksum
+([install.md Step 6](install.md#step-6-fragment)). Its notes say whether
+the engine or macrofiche changed with it, and name the commits to build.
+To be emailed each new release, choose **Watch → Custom → Releases** on
+github.com/finitecomputer/fragment. `activate` and `rollback` also
 write the release's agents' system image to
 `/etc/sandcastle/release-images.json`, for the engine (install.md Step 4).
 
 1. Take a backup.
-2. In the box, copy both files into `~/fragment-box/`, then check, unpack
+2. In the box, put both files in `~/fragment-box/`, then check, unpack
    and make the release current:
 
    ```sh
@@ -530,29 +534,26 @@ write the release's agents' system image to
      && sudo /opt/fragment-box/releases/<version>/bin/fragment-box activate
    ```
 
-   `activate` says whether you can roll back to the release before. When
-   the new release changes how data is stored, you can't: the backup is
-   the way back.
+   `check` warns that `/etc/sandcastle/release-images.json` does not
+   name this release's image. That is expected before `activate`, which
+   writes it; fix any other warning first. `activate` says whether you
+   can roll back to the release before. When the new release changes how
+   data is stored, you can't: the backup is the way back.
 3. If macrofiche changed, stop the backup timer, Fragment and macrofiche
    first (`sudo systemctl stop fragment-box-backup.timer fragment-box
    macrofiche`): building it replaces the git it runs, and a backup would
    start macrofiche again. In `~/src/macrofiche`, `git fetch && git
-   checkout <its new commit>`, then run
+   checkout <the macrofiche commit its notes name>`, then run
    [Step 6](install.md#step-6-fragment)'s `cargo xtask engine`, `cargo
    build`, `install` and `ln` lines. Keep the old binary: the `macrofiche`
    link names the one in use. Then `sudo systemctl start macrofiche
    fragment-box-backup.timer`.
-4. `sudo systemctl restart fragment-box`. Watch the log, sign in once,
-   and check that the SELF-FENCE count stays at 0. When the release names
-   a new agents' system image (`fragment-box version` before and after),
-   the start downloads and prepares it first, as at install: a few
-   minutes.
-5. If the engine changed, replace its programs and keep its settings.
-   Stop Fragment (`sudo systemctl stop fragment-box`), which stops every
-   computer. From sandcastle's `docs/mac.md`, run step 5 only: in
-   `~/src/sandcastle`, `git fetch && git checkout <its new commit>`, then
-   its two `cargo build` lines; rebuild libkrun or libkrunfw only if
-   Finite says their versions changed; then its `sudo install` lines.
+4. If the engine changed, replace its programs and keep its settings.
+   Stop Fragment (`sudo systemctl stop fragment-box`), which saves and
+   stops every computer. From sandcastle's `docs/mac.md`, run step 5 only: in
+   `~/src/sandcastle`, `git fetch && git checkout <the sandcastle commit
+   its notes name>`, then its two `cargo build` lines; rebuild libkrun or
+   libkrunfw only if its notes say their versions changed; then its `sudo install` lines.
    Don't run its step 6: it writes a new `/etc/sandcastle/engine.json`
    without your box's own settings
    ([install.md Step 4](install.md#step-4-the-sandcastle-engine)), and
@@ -575,7 +576,16 @@ write the release's agents' system image to
 
    `check` ends with `ok` and no warning. It stops with an error if
    `engine.json` lost its `front_door` or `trusted_images`: put them back
-   as Step 4 says, restart the engine, and run it again.
+   as Step 4 says, restart the engine, and run it again. Fragment now
+   runs the new release: skip step 5, so it starts once, not twice.
+
+5. If the engine didn't change, restart Fragment on the new release:
+   `sudo systemctl restart fragment-box`.
+
+Either way, watch the log, sign in once, and check that the SELF-FENCE
+count stays at 0. When the release names a new agents' system image
+(`fragment-box version` before and after), the start downloads and
+prepares it first, as at install: a few minutes.
 
 An upgrade changes `/opt/fragment-box` alone: your data in
 `/var/lib/fragment-box` and your settings stay as they are. Keep the last
@@ -644,7 +654,7 @@ Once a month, in a quiet hour, after a backup:
 
 Upgrade Fragment, celld, macrofiche and the engine only as Finite's
 releases say ([Upgrades](#upgrades)). A new macrofiche release is
-Upgrades' step 4: its git and its binary built at the new commit while
+Upgrades' step 3: its git and its binary built at the new commit while
 Fragment and macrofiche are stopped.
 
 ## Never run these
@@ -653,7 +663,8 @@ Fragment and macrofiche are stopped.
   holds all of Fragment's data, and its `secrets/host-secret` seals every
   person's Vault: lose it and their secrets are lost.
 - Never run a second `fragment-box run` beside the service: two would
-  share one set of data. Use `systemctl` to stop, start and restart.
+  share one set of data, so the second is refused. Use `systemctl` to
+  stop, start and restart.
 - Never change files under `/opt/fragment-box/releases/`. A release is
   checked when it's made current, and replaced whole.
 
