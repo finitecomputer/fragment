@@ -109,10 +109,10 @@
     .ev.short .when { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
     .ev.declined { opacity: .55; text-decoration: line-through; }
     .chip { position: static; flex-direction: row; align-items: center; width: 100%; padding: 1px 6px; white-space: nowrap; text-overflow: ellipsis; }
-    .chip b { display: inline; }
+    .chip b { display: inline; flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
     .chip.timed { background: none; padding-left: 4px; }
     .chip.timed:hover { background: var(--soft); }
-    .chip.timed::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 5px; border-radius: 50%; background: var(--c); }
+    .chip.timed::before { content: ""; flex: none; display: inline-block; width: 7px; height: 7px; margin-right: 5px; border-radius: 50%; background: var(--c); }
 
     /* month: six weeks of days */
     /* the weekdays' row as tall as its words; each week's at least a few events tall */
@@ -172,6 +172,10 @@
       #cals { position: absolute; inset: 0 0 0 auto; z-index: 8; background: var(--bg); box-shadow: -8px 0 24px rgba(0,0,0,.12); }
       header h1 { order: -2; flex: 1 1 calc(100% - 8rem); margin: 0 0 .25rem; overflow: hidden; text-overflow: ellipsis; }
       #new { order: -1; }
+      /* the second line holds Today, the arrows, the views and the calendars' button */
+      header { gap: .2rem; }
+      .views { gap: 0; margin-right: 0; }
+      .views button { padding: 0 .4rem; }
       :root { --gutter: 44px; }
     }
   </style>
