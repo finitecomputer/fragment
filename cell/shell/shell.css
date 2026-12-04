@@ -1281,6 +1281,8 @@ label.settings-line { cursor: pointer; }
 .schedules-view-btn[aria-pressed="true"] { background: var(--surface-subtle); color: var(--text-primary); }
 .schedules-rail-btn { height: 28px; padding: 0 10px; border: 1px solid var(--border); border-radius: 6px; background: none; color: var(--text-secondary); font: var(--type-body-sm); font-weight: 500; cursor: pointer; }
 .schedules-rail-btn:hover, .schedules-rail-btn[aria-pressed="true"] { background: var(--surface-subtle); color: var(--text-primary); }
+.schedules-new-ev-btn { height: 28px; padding: 0 10px; border: 0; border-radius: 6px; background: var(--primary); color: var(--primary-foreground); font: var(--type-body-sm); font-weight: 600; cursor: pointer; }
+.schedules-new-ev-btn[hidden] { display: none; }
 
 /* Calendar pane: main grid + collapsible right rail + bottom ask bar */
 .schedules-cal-pane { display: flex; flex: 1; flex-direction: column; min-height: 0; overflow: hidden; }
@@ -1295,6 +1297,12 @@ label.settings-line { cursor: pointer; }
 .schedules-day-head.past { opacity: .72; }
 .schedules-day-head .num { display: inline-grid; place-items: center; width: 24px; height: 24px; border-radius: 50%; color: var(--text-primary); font-weight: 600; font-variant-numeric: tabular-nums; }
 .schedules-day-head.today .num { background: var(--accent-blue); color: #fff; }
+
+/* All-day & multi-day events band (FIN-1100) */
+.schedules-allday-band { display: grid; flex: none; grid-template-columns: 56px repeat(var(--cols, 7), minmax(0, 1fr)); row-gap: 4px; padding: 5px 0; border-bottom: 1px solid var(--border); background: color-mix(in srgb, var(--surface-subtle) 45%, var(--bg-window)); }
+.schedules-allday-bar { display: flex; align-items: center; height: 22px; margin: 0 4px; padding: 0 7px; overflow: hidden; border: 0; border-left: 3px solid var(--c); border-radius: 5px; background: color-mix(in srgb, var(--c) 22%, var(--bg-card)); color: var(--text-primary); font: var(--type-caption); font-size: 11px; font-weight: 600; text-align: left; white-space: nowrap; cursor: pointer; }
+.schedules-allday-bar:hover { box-shadow: 0 0 0 1px var(--c); }
+.schedules-allday-title { overflow: hidden; text-overflow: ellipsis; }
 
 /* Pinned Repeating Band (Option A: > 4 fires/day) */
 .schedules-repeat-band { display: grid; flex: none; grid-template-columns: 56px repeat(var(--cols, 7), minmax(0, 1fr)); row-gap: 5px; padding: 6px 0; border-bottom: 1px solid var(--border); background: color-mix(in srgb, var(--surface-subtle) 65%, var(--bg-window)); }
@@ -1330,6 +1338,14 @@ label.settings-line { cursor: pointer; }
 .schedules-now-line { position: absolute; right: 0; left: 0; z-index: 5; height: 1.5px; background: #e5484d; pointer-events: none; }
 .schedules-now-line::before { content: ""; position: absolute; top: -3px; left: -4px; width: 7px; height: 7px; border-radius: 50%; background: #e5484d; }
 
+/* Duration event blocks from Calendar Sources (FIN-1100), visually distinct from instant pins */
+.schedules-ev-block { position: absolute; z-index: 2; display: flex; flex-direction: column; gap: 1px; padding: 3px 6px; overflow: hidden; border: 1px solid color-mix(in srgb, var(--c) 38%, transparent); border-left: 3px solid var(--c); border-radius: 6px; background: color-mix(in srgb, var(--c) 18%, var(--bg-card)); color: var(--text-primary); font: var(--type-caption); font-size: 11px; text-align: left; cursor: pointer; }
+.schedules-ev-block:hover { z-index: 7; box-shadow: 0 0 0 1px var(--c); }
+.schedules-ev-block.is-past { opacity: .72; }
+.schedules-ev-block.is-ro { border-left-style: solid; background: color-mix(in srgb, var(--c) 13%, var(--bg-card)); }
+.schedules-ev-title { overflow: hidden; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.schedules-ev-time, .schedules-ev-loc { overflow: hidden; color: var(--text-secondary); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+
 .schedules-pin { position: absolute; z-index: 4; display: flex; align-items: center; gap: 4px; height: 22px; padding: 0 5px; overflow: hidden; border: 0; border-left: 2.5px solid var(--c); border-radius: 5px; background: color-mix(in srgb, var(--c) 16%, var(--bg-card)); color: var(--text-primary); font: var(--type-caption); font-size: 11px; text-align: left; white-space: nowrap; cursor: pointer; }
 .schedules-pin:hover { z-index: 8; box-shadow: 0 0 0 1px var(--c); }
 .schedules-pin.is-app { border: 1px solid color-mix(in srgb, var(--c) 45%, var(--border)); border-left: 2.5px solid var(--c); background: var(--bg-card); }
@@ -1354,6 +1370,7 @@ label.settings-line { cursor: pointer; }
 .schedules-month-bar.is-app { border: 1px solid color-mix(in srgb, var(--c) 40%, var(--border)); border-left: 2.5px solid var(--c); background: var(--bg-card); }
 .schedules-month-bar.is-paused { border: 1px dashed var(--c); background: transparent; color: var(--text-secondary); opacity: .72; }
 .schedules-month-bar.is-failed { border-left-color: #e5484d; }
+.schedules-month-bar.is-event { background: color-mix(in srgb, var(--c) 22%, var(--bg-card)); }
 .schedules-month-bar .name { overflow: hidden; font-weight: 600; text-overflow: ellipsis; }
 .schedules-month-more-bars { padding: 0 6px; color: var(--text-tertiary); font: var(--type-caption); }
 .schedules-month-cells { display: grid; flex: 1; grid-template-columns: repeat(7, minmax(0, 1fr)); }
@@ -1391,6 +1408,19 @@ label.settings-line { cursor: pointer; }
 .schedules-rail-check input:checked { background: var(--c); box-shadow: inset 0 0 0 2px var(--bg-card); }
 .schedules-rail-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .schedules-rail-count { color: var(--text-tertiary); font: var(--type-caption); font-variant-numeric: tabular-nums; }
+.schedules-rail-ro { flex: none; padding: 1px 5px; border-radius: 4px; background: var(--surface-subtle); color: var(--text-tertiary); font: var(--type-caption); font-size: 10px; }
+.schedules-rail-note { margin: 4px 0 0; font: var(--type-caption); }
+.schedules-rail-add { margin-top: 6px; width: 100%; height: 28px; padding: 0 8px; border: 1px dashed var(--border-strong); border-radius: 6px; background: none; color: var(--text-secondary); font: var(--type-caption); font-weight: 500; text-align: left; cursor: pointer; }
+.schedules-rail-add:hover:not(:disabled) { background: var(--bg-hover); color: var(--text-primary); }
+.schedules-rail-add:disabled { opacity: .6; cursor: default; }
+
+/* Event create/edit form inside floating popover (FIN-1100) */
+.schedules-ev-form { display: flex; flex-direction: column; gap: 8px; }
+.schedules-ev-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.schedules-ev-input, .schedules-ev-select, .schedules-ev-textarea { width: 100%; box-sizing: border-box; padding: 6px 8px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--bg-window); color: var(--text-primary); font: var(--type-body-sm); }
+.schedules-ev-textarea { resize: vertical; font-family: inherit; }
+.schedules-ev-check { display: inline-flex; align-items: center; gap: 6px; font: var(--type-body-sm); color: var(--text-secondary); cursor: pointer; }
+.schedules-act.primary { border-color: var(--primary); background: var(--primary); color: var(--primary-foreground); }
 
 /* Floating popover card */
 .schedules-popover { position: absolute; top: 14px; right: 16px; z-index: 20; width: min(340px, calc(100% - 28px)); padding: 14px 16px; border: 1px solid var(--border-strong); border-radius: 14px; background: var(--bg-card); box-shadow: 0 12px 32px rgba(0,0,0,.32); display: flex; flex-direction: column; gap: 10px; }

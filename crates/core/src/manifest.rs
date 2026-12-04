@@ -43,6 +43,18 @@ pub struct FilesDecl {
     pub graph: bool,
 }
 
+/// `calendar` (FIN-1100): declares that a fragment implements the
+/// Calendar Source contract so Schedules (and agents) can discover and
+/// overlay its events without hard-coding any template or vendor name.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CalendarDecl {
+    /// Contract version (currently `1`).
+    pub version: u32,
+}
+
+/// The Calendar Source contract version understood by this release.
+pub const CALENDAR_SOURCE_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Manifest {
     pub operations: BTreeMap<String, OpDecl>,
@@ -61,6 +73,8 @@ pub struct Manifest {
     pub inbox: Option<InboxDecl>,
     /// Its page as the platform's files view, and that view's layer (`files`).
     pub files: Option<FilesDecl>,
+    /// Calendar Source contract declaration (`calendar: { version: 1 }`).
+    pub calendar: Option<CalendarDecl>,
     /// The site's paths kept for good (`immutable`: file trigger patterns,
     /// under `site/`): a bundler's output folder (`assets/**`), whose names
     /// change with their bytes. Nothing else of a site is (site.rs
@@ -201,6 +215,7 @@ pub fn on_template(own: &Manifest, blessed: &Manifest) -> Result<Manifest, Strin
         ("triggers", !own.triggers.is_empty()),
         ("inbox", own.inbox.is_some()),
         ("files", own.files.is_some()),
+        ("calendar", own.calendar.is_some()),
         ("immutable", !own.immutable.is_empty()),
     ]
     .into_iter()
@@ -506,6 +521,35 @@ fn files(v: &Value, m: &Manifest) -> Result<FilesDecl, String> {
     Ok(FilesDecl { page, home, status, graph })
 }
 
+/// `calendar: {version: 1}` (`CalendarDecl`, FIN-1100): requires `calendars`
+/// and `events` queries, and checks that any declared `add`, `change` or
+/// `remove` operation is a mutation so Schedules can offer synchronous edits.
+fn calendar(v: &Value, m: &Manifest) -> Result<CalendarDecl, String> {
+    let obj = v.as_object().ok_or("calendar must be an object: {\"version\": 1}")?;
+    if let Some(k) = obj.keys().find(|k| k.as_str() != "version") {
+        return Err(format!("calendar has an unknown key {k:?} (version)"));
+    }
+    let version = match obj.get("version").and_then(Value::as_u64) {
+        Some(v) if v == u64::from(CALENDAR_SOURCE_VERSION) => CALENDAR_SOURCE_VERSION,
+        _ => return Err(format!("calendar.version must be {CALENDAR_SOURCE_VERSION}")),
+    };
+    for op in ["calendars", "events"] {
+        match m.operations.get(op) {
+            Some(d) if d.kind == OpKind::Query => {}
+            Some(_) => return Err(format!("calendar: operation {op} must be a query")),
+            None => return Err(format!("calendar: missing required query operation {op}")),
+        }
+    }
+    for op in ["add", "change", "remove"] {
+        if let Some(d) = m.operations.get(op) {
+            if d.kind != OpKind::Mutation {
+                return Err(format!("calendar: write operation {op} must be a mutation"));
+            }
+        }
+    }
+    Ok(CalendarDecl { version })
+}
+
 pub fn parse(bytes: &[u8]) -> Result<Manifest, String> {
     if bytes.len() > limits::MANIFEST_MAX_BYTES {
         return Err(format!("fragment.json is over {} bytes", limits::MANIFEST_MAX_BYTES));
@@ -600,6 +644,10 @@ pub fn parse(bytes: &[u8]) -> Result<Manifest, String> {
     match obj.get("files") {
         None | Some(Value::Null) => {}
         Some(v) => m.files = Some(files(v, &m)?),
+    }
+    match obj.get("calendar") {
+        None | Some(Value::Null) => {}
+        Some(v) => m.calendar = Some(calendar(v, &m)?),
     }
     match obj.get("immutable") {
         None | Some(Value::Null) => {}
@@ -1175,5 +1223,41 @@ mod tests {
         let blessed = parse(br#"{"kind":"chat","meta":{"title":"Chat"}}"#).unwrap();
         let own = parse(br#"{"template":"chat","immutable":["assets/**"]}"#).unwrap();
         assert!(on_template(&own, &blessed).unwrap_err().contains("immutable"));
+    }
+
+    /// Goal (FIN-1100): a fragment declaring `"calendar": {"version": 1}`
+    /// must declare `calendars` and `events` as queries, and any declared
+    /// `add`/`change`/`remove` as mutations; invalid versions, unknown keys,
+    /// wrong op kinds, and overrides on blessed templates are refused.
+    #[test]
+    fn calendar_source_v1_validates_declaration_and_operations() {
+        let ro = parse(br#"{"calendar":{"version":1},"operations":{"calendars":{"kind":"query"},"events":{"kind":"query"}}}"#).unwrap();
+        assert_eq!(ro.calendar, Some(CalendarDecl { version: 1 }));
+        let rw = parse(
+            br#"{"calendar":{"version":1},"operations":{"calendars":{"kind":"query"},"events":{"kind":"query"},"add":{"kind":"mutation"},"change":{"kind":"mutation"},"remove":{"kind":"mutation"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(rw.calendar, Some(CalendarDecl { version: 1 }));
+        assert_eq!(parse(b"{}").unwrap().calendar, None);
+
+        for (bad, why) in [
+            (r#"{"calendar":true}"#, "must be an object"),
+            (r#"{"calendar":{"version":2},"operations":{"calendars":{"kind":"query"},"events":{"kind":"query"}}}"#, "calendar.version"),
+            (r#"{"calendar":{"version":1,"extra":true},"operations":{"calendars":{"kind":"query"},"events":{"kind":"query"}}}"#, "unknown key"),
+            (r#"{"calendar":{"version":1},"operations":{"calendars":{"kind":"query"}}}"#, "missing required query operation events"),
+            (r#"{"calendar":{"version":1},"operations":{"events":{"kind":"query"}}}"#, "missing required query operation calendars"),
+            (r#"{"calendar":{"version":1},"operations":{"calendars":{"kind":"mutation"},"events":{"kind":"query"}}}"#, "operation calendars must be a query"),
+            (r#"{"calendar":{"version":1},"operations":{"calendars":{"kind":"query"},"events":{"kind":"job"}}}"#, "operation events must be a query"),
+            (r#"{"calendar":{"version":1},"operations":{"calendars":{"kind":"query"},"events":{"kind":"query"},"add":{"kind":"job"}}}"#, "write operation add must be a mutation"),
+            (r#"{"calendar":{"version":1},"operations":{"calendars":{"kind":"query"},"events":{"kind":"query"},"change":{"kind":"query"}}}"#, "write operation change must be a mutation"),
+            (r#"{"calendar":{"version":1},"operations":{"calendars":{"kind":"query"},"events":{"kind":"query"},"remove":{"kind":"job"}}}"#, "write operation remove must be a mutation"),
+        ] {
+            let err = parse(bad.as_bytes()).unwrap_err();
+            assert!(err.contains(why), "{bad}: {err}");
+        }
+
+        let blessed = parse(br#"{"kind":"chat","meta":{"title":"Chat"}}"#).unwrap();
+        let own = parse(br#"{"template":"chat","calendar":{"version":1},"operations":{"calendars":{"kind":"query"},"events":{"kind":"query"}}}"#).unwrap();
+        assert!(on_template(&own, &blessed).unwrap_err().contains("calendar"));
     }
 }

@@ -352,3 +352,127 @@ test("Show paused off hides paused Repeating Band rows with no past runs, and Li
   assert.equal(t.calls.filter((c) => c.method === "POST" && c.path === "/api/f/feeds/pause").length, 1);
   t.p.close();
 });
+
+test("Calendar Source v1: discovers writable and read-only sources, overlays events alongside schedules, and gates edits by capability", async () => {
+  const fixedNow = new Date(2026, 11, 9, 10, 0).getTime(); // Wed Dec 9 2026 10:00 local
+  const dayStart = new Date(2026, 11, 9, 0, 0).getTime();
+  const H = 3_600_000;
+  const t = richPage(
+    [
+      { name: "cal-home", kind: "app", role: "owner" },
+      { name: "releases", kind: "app", role: "owner" },
+      { name: "todo-plain", kind: "app", role: "owner" },
+    ],
+    fixedNow,
+  );
+  t.p.open();
+  // 1. Schedules/triggers finish
+  for (const name of ["cal-home", "releases", "todo-plain"]) {
+    t.settlePending((c) => c.path === `/api/f/${name}/schedules`, { schedules: [] });
+    t.settlePending((c) => c.path === `/api/f/${name}/triggers`, { triggers: [] });
+  }
+  await settle();
+
+  // 2. Manifest discovery: native writable calendar + custom read-only calendar + non-calendar app
+  t.settlePending((c) => c.path === "/api/f/cal-home/manifest", {
+    calendar: { version: 1 },
+    operations: {
+      calendars: { kind: "query" },
+      events: { kind: "query" },
+      add: { kind: "mutation" },
+      change: { kind: "mutation" },
+      remove: { kind: "mutation" },
+    },
+  });
+  t.settlePending((c) => c.path === "/api/f/releases/manifest", {
+    calendar: { version: 1 },
+    operations: {
+      calendars: { kind: "query" },
+      events: { kind: "query" },
+    },
+  });
+  t.settlePending((c) => c.path === "/api/f/todo-plain/manifest", {
+    operations: { list: { kind: "query" } },
+  });
+  await settle();
+
+  // 3. Calendars ops
+  t.settlePending((c) => c.path === "/api/f/cal-home/ops/calendars", {
+    result: {
+      calendars: [{ id: "personal", name: "Personal", color: "#80afe9", shown: true, writable: true }],
+      capabilities: { create: true, update: true, delete: true },
+    },
+  });
+  t.settlePending((c) => c.path === "/api/f/releases/ops/calendars", {
+    result: {
+      calendars: [{ id: "ship", name: "Ship dates", color: "#a88bea", shown: true, writable: false }],
+    },
+  });
+  await settle();
+
+  // 4. Events ops
+  t.settlePending((c) => c.path === "/api/f/cal-home/ops/events", {
+    result: {
+      events: [
+        { id: "ev_1", calendar: "personal", title: "Design review", start: dayStart + 11 * H, end: dayStart + 12 * H, location: "Studio" },
+      ],
+    },
+  });
+  t.settlePending((c) => c.path === "/api/f/releases/ops/events", {
+    result: {
+      events: [
+        { id: "rel_1", calendar: "ship", title: "v1.4 Launch", start: dayStart, end: dayStart + 24 * H, allDay: true },
+      ],
+    },
+  });
+  await settle();
+
+  // Both sources appear in rail; read-only source is labeled Read-only.
+  const rail = walk(t.root).find((n) => n.className === "schedules-rail");
+  assert.ok(walk(rail).some((n) => n.textContent.includes("Personal")));
+  assert.ok(walk(rail).some((n) => n.textContent.includes("Ship dates")));
+  assert.ok(walk(rail).some((n) => n.className === "schedules-rail-ro" && n.textContent === "Read-only"));
+
+  // Timed event block + All-day band bar both render on the grid.
+  const timedBlocks = walk(t.root).filter((n) => n.className.includes("schedules-ev-block"));
+  assert.equal(timedBlocks.length, 1);
+  assert.ok(walk(timedBlocks[0]).some((n) => n.textContent === "Design review"));
+  const allDayBars = walk(t.root).filter((n) => n.className.includes("schedules-allday-bar"));
+  assert.equal(allDayBars.length, 1);
+  assert.ok(walk(allDayBars[0]).some((n) => n.textContent === "v1.4 Launch"));
+
+  // Clicking read-only event shows Read-only chip and NO Edit/Delete buttons.
+  allDayBars[0].onclick();
+  const pop = walk(t.root).find((n) => n.className === "schedules-popover");
+  assert.equal(pop.hidden, false);
+  assert.ok(walk(pop).some((n) => n.textContent === "Read-only"));
+  assert.equal(walk(pop).some((n) => n.textContent === "Edit" || n.textContent === "Delete"), false);
+
+  // Clicking writable event shows Edit & Delete; confirming Delete sends ops/remove.
+  timedBlocks[0].onclick({ stopPropagation() {} });
+  assert.ok(walk(pop).some((n) => n.textContent === "Edit"));
+  walk(pop).find((n) => n.textContent === "Delete").onclick();
+  assert.ok(walk(pop).some((n) => n.textContent === "Delete this event?"));
+  walk(pop).find((n) => n.textContent === "Delete").onclick();
+  const rmCall = t.calls.find((c) => c.method === "POST" && c.path === "/api/f/cal-home/ops/remove");
+  assert.deepEqual(rmCall?.body?.input, { id: "ev_1" });
+  t.settlePending((c) => c === rmCall, { result: { removed: 1 } });
+  await settle();
+  t.settlePending((c) => c.path === "/api/f/cal-home/ops/events", { result: { events: [] } });
+  await settle();
+  assert.equal(walk(t.root).filter((n) => n.className.includes("schedules-ev-block")).length, 0);
+
+  // + Event button opens composer and sends ops/add.
+  const newEvBtn = walk(t.root).find((n) => n.className === "schedules-new-ev-btn");
+  assert.equal(newEvBtn.hidden, false);
+  newEvBtn.onclick();
+  const form = walk(pop).find((n) => n.className === "schedules-ev-form");
+  const titleIn = walk(form).find((n) => n.placeholder === "Event title");
+  titleIn.value = "Sync with Maya";
+  titleIn.oninput();
+  form.onsubmit({ preventDefault() {} });
+  const addCall = t.calls.find((c) => c.method === "POST" && c.path === "/api/f/cal-home/ops/add");
+  assert.equal(addCall?.body?.input?.title, "Sync with Maya");
+  assert.equal(addCall?.body?.input?.calendar, "personal");
+  t.p.close();
+});
