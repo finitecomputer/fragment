@@ -1617,7 +1617,8 @@ async fn slow_download(bytes: usize, per_s: usize) -> u16 {
 /// closed for a whole window. Valid: a background command that computes
 /// for 50 s, then downloads for 30 s at 200 KB/s (its CPU under the floor,
 /// its network over it), holds the computer through both, from the first
-/// slice after its turn; once it idles, still running, it lets go within
+/// slice after its turn (its keepalive open within seconds of the hold the
+/// bridge decides there); once it idles, still running, it lets go within
 /// the window and a slice.
 #[tokio::test]
 #[ignore = "needs Docker: cargo test -p fragment-bridge --test docker -- --ignored"]
@@ -1650,6 +1651,18 @@ async fn work_left_running_holds_the_computer_while_it_works() {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     let first = started.elapsed();
+    // The hold is decided, and logged, a moment before its keepalive opens:
+    // the socket's handshake with the platform follows the line, by a
+    // millisecond in the bridge's own log, by tens while the work's busy
+    // loop holds the CPU. Read too soon after the line, the socket was not
+    // open yet, and counted as a gap (FIN-1033: three CI runs, each 37 to
+    // 56 ms after the hold): held from the keepalive's opening, then.
+    let opening = Instant::now();
+    // bounded: a handshake's seconds
+    while !fake.with(|w| open(w)) {
+        assert!(opening.elapsed() < Duration::from_secs(5), "the hold opened no keepalive within 5 s of its decision");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     let mut gaps = vec![];
     // bounded: the work's 80 s and a margin
     while !c.exec(&["test", "-f", &format!("{dir}/downloaded")]) {
