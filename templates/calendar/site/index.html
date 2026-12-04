@@ -10,108 +10,124 @@
     html, body { height: 100%; }
     body { display: flex; flex-direction: column; overflow: hidden; }
 
-    /* the bar: where you are, and how you look at it */
-    header { display: flex; align-items: center; gap: .5rem; padding: .75rem 1rem; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
-    header h1 { margin: 0 .25rem 0 .35rem; font-size: var(--text-lg); font-weight: 500; white-space: nowrap; }
-    .icon { min-height: 0; width: 2rem; height: 2rem; padding: 0; background: none; color: var(--muted); }
+    /* the bar, quiet: Today, the arrows and where you are; the views as words */
+    header { display: flex; align-items: center; gap: .35rem; padding: .6rem 1rem; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+    header h1 { margin: 0 .25rem 0 .4rem; font-size: var(--text-lg); font-weight: 500; white-space: nowrap; }
+    .icon { min-height: 0; width: 1.75rem; height: 1.75rem; padding: 0; background: none; color: var(--muted); }
     .icon:hover { background: var(--soft); color: var(--fg); }
-    .icon svg { width: 18px; height: 18px; }
-    .soft { min-height: 2rem; padding: 0 .85rem; background: var(--soft); color: var(--fg); font-weight: 500; }
+    .icon svg { width: 16px; height: 16px; }
+    .soft { min-height: 1.75rem; padding: 0 .8rem; background: var(--soft); color: var(--fg); font-size: var(--text-sm); font-weight: 500; }
     .soft:hover { background: color-mix(in srgb, var(--fg) 9%, var(--soft)); }
+    #today { min-height: 1.6rem; margin-right: .15rem; padding: 0 .65rem; border: 1px solid var(--line-strong); background: var(--surface); color: var(--fg); font-size: .6875rem; font-weight: 600; letter-spacing: .05em; text-transform: uppercase; }
+    #today:hover { background: var(--soft); }
     .grow { flex: 1; }
-    .views { display: inline-flex; padding: 2px; border-radius: 999px; background: var(--soft); }
-    .views button { min-height: 1.75rem; padding: 0 .8rem; background: none; color: var(--muted); font-weight: 500; }
-    .views button[aria-pressed=true] { background: var(--surface); color: var(--fg); box-shadow: 0 1px 2px rgba(0,0,0,.08); }
+    .views { display: inline-flex; gap: .15rem; margin-right: .25rem; }
+    .views button { min-height: 1.75rem; padding: 0 .55rem; border-radius: 6px; background: none; color: var(--faint); font-size: var(--text-sm); font-weight: 500; }
+    .views button:hover { color: var(--fg); }
+    .views button[aria-pressed=true] { color: var(--fg); }
     #status { color: var(--faint); font-size: var(--text-sm); }
 
     .body { position: relative; display: flex; flex: 1; min-height: 0; }
     #grid { flex: 1; min-width: 0; overflow: auto; }
 
-    /* calendars: each with its colour, shown or not */
-    #cals { width: 15rem; flex: none; padding: .75rem 1rem 6rem; border-left: 1px solid var(--line); overflow-y: auto; }
-    #cals h2 { margin: .5rem 0; color: var(--muted); font-size: var(--text-sm); font-weight: 500; }
-    #cals label { display: flex; align-items: center; gap: .6rem; padding: .3rem 0; font-size: var(--text-sm); cursor: pointer; }
-    #cals input[type=checkbox] { appearance: none; width: 1rem; height: 1rem; margin: 0; flex: none; border: 2px solid var(--c); border-radius: 4px; }
+    /* the rail: calendars, each with its colour, shown or not */
+    #cals { width: 15.5rem; flex: none; padding: 1rem 1rem 6rem; border-left: 1px solid var(--line); background: color-mix(in srgb, var(--soft) 55%, var(--bg)); overflow-y: auto; }
+    #cals h2 { display: flex; align-items: center; gap: .5rem; margin: 0 0 .6rem; font-size: var(--text-sm); font-weight: 600; }
+    #cals h2 > svg { width: 15px; height: 15px; color: var(--muted); }
+    #cals h2 .icon { margin-left: auto; width: 1.5rem; height: 1.5rem; }
+    #cals label { display: flex; align-items: center; gap: .55rem; padding: .25rem 0; font-size: var(--text-sm); cursor: pointer; }
+    #cals input[type=checkbox] { appearance: none; width: .875rem; height: .875rem; margin: 0; flex: none; border: 1.5px solid var(--c); border-radius: 3px; }
     #cals input[type=checkbox]:checked { background: var(--c) url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 8.5l2.5 2.5L12 5.5' fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center/100% no-repeat; }
-    #cals .cal { padding: .15rem 0 .35rem; }
-    #cals .mirror { width: 100%; margin: 0 0 .1rem 1.6rem; width: calc(100% - 1.6rem); padding: .2rem .4rem; border-color: var(--line); color: var(--muted); font-size: .75rem; }
-    #cals .newcal { margin-top: .5rem; }
-    #cals .hint { margin: .9rem 0 0; color: var(--faint); font-size: .75rem; line-height: 1.4; }
-    #cals input:not([type]) { width: 100%; margin-top: .5rem; padding: .35rem .6rem; font-size: var(--text-sm); }
-    .card .trouble { color: var(--danger); }
-    .card .mirrored { color: var(--success); }
+    #cals .cal { padding: .1rem 0 .2rem; }
+    #cals .mirror { display: block; field-sizing: content; max-width: calc(100% - 1.4rem); margin: -.1rem 0 .1rem 1.4rem; padding: .1rem 0; border: 0; border-radius: 4px; background: none; color: var(--faint); font-size: .75rem; cursor: pointer; }
+    #cals .mirror:hover { color: var(--fg); }
+    #cals .hint { margin: 1rem 0 0; color: var(--faint); font-size: .75rem; line-height: 1.45; }
+    #cals input:not([type]) { width: 100%; margin-top: .4rem; padding: .3rem .55rem; border-radius: 6px; font-size: var(--text-sm); }
 
     /* day and week: a time gutter, a column a day */
     .days { display: grid; grid-template-columns: var(--gutter) repeat(var(--n), minmax(0, 1fr)); min-width: calc(var(--gutter) + var(--n) * 2.75rem); }
     .heads { position: sticky; top: 0; z-index: 3; background: var(--bg); border-bottom: 1px solid var(--line); }
-    .head { padding: .5rem 0 .35rem; text-align: center; }
-    .head .dow { color: var(--muted); font-size: .75rem; }
-    .head .date { display: inline-grid; place-items: center; width: 2rem; height: 2rem; margin-top: .1rem; border-radius: 50%; font-size: var(--text-lg); }
-    .head.today .date { background: var(--today); color: var(--on-accent); }
-    .head.today .dow { color: var(--today); }
+    .head { padding: .5rem 0; text-align: center; }
+    .head .label { display: inline-flex; gap: .3rem; padding: .15rem .45rem; border-radius: 6px; color: var(--muted); font-size: var(--text-sm); white-space: nowrap; }
+    .head:hover .label { color: var(--fg); }
+    .head.today .label { background: color-mix(in srgb, var(--fg) 9%, transparent); color: var(--fg); font-weight: 600; }
     .allday { grid-column: 1 / -1; display: grid; grid-template-columns: subgrid; min-height: 0; }
     .allday .cell { display: flex; flex-direction: column; gap: 2px; padding: 2px 3px 4px; border-left: 1px solid var(--line); }
     .allday .label { align-self: end; padding: 0 .5rem 4px 0; color: var(--faint); font-size: .6875rem; text-align: right; }
     .hours { position: relative; }
-    .hour { height: var(--hour); position: relative; color: var(--faint); font-size: .6875rem; text-align: right; padding-right: .5rem; }
+    .hour { height: var(--hour); position: relative; color: var(--faint); font-size: .6875rem; text-align: right; text-transform: lowercase; padding-right: .5rem; }
     .hour span { position: relative; top: -.5em; }
     .col { position: relative; border-left: 1px solid var(--line); background: repeating-linear-gradient(to bottom, transparent 0 calc(var(--hour) - 1px), var(--line) calc(var(--hour) - 1px) var(--hour)); cursor: cell; }
-    .col.weekend { background-color: color-mix(in srgb, var(--soft) 45%, transparent); }
     .now { position: absolute; left: -1px; right: 0; height: 2px; background: var(--now); z-index: 2; pointer-events: none; }
-    .now::before { content: ""; position: absolute; left: -5px; top: -4px; width: 10px; height: 10px; border-radius: 50%; background: var(--now); }
+    .now::before { content: ""; position: absolute; left: -4px; top: -3px; width: 8px; height: 8px; border-radius: 50%; background: var(--now); }
 
-    /* an event, tinted by its calendar */
-    .ev { position: absolute; z-index: 1; overflow: hidden; padding: 3px 6px; border: 0; border-radius: 6px; background: color-mix(in srgb, var(--c) 16%, var(--bg)); color: color-mix(in srgb, var(--c) 75%, var(--fg)); font-size: .75rem; line-height: 1.3; text-align: left; cursor: pointer; box-shadow: inset 3px 0 0 var(--c); display: block; min-height: 0; font-weight: 400; }
-    .ev:hover { background: color-mix(in srgb, var(--c) 24%, var(--bg)); }
-    .ev b { display: block; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-    .ev.short { padding-top: 1px; }
+    /* an event: a flat tint of its calendar, its title and its hours */
+    .ev { position: absolute; z-index: 1; overflow: hidden; padding: 3px 6px; border: 0; border-radius: 5px; background: color-mix(in srgb, var(--c) 20%, var(--bg)); color: color-mix(in srgb, var(--c) 68%, var(--fg)); font-size: .6875rem; line-height: 1.35; text-align: left; cursor: pointer; display: block; min-height: 0; font-weight: 400; }
+    .ev:hover { background: color-mix(in srgb, var(--c) 28%, var(--bg)); }
+    .ev b { display: block; font-size: .75rem; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .ev.short { padding-top: 1px; white-space: nowrap; }
     .ev.short b { display: inline; }
-    .ev .when { opacity: .8; }
+    .ev .when { opacity: .85; }
     .ev.declined { opacity: .55; text-decoration: line-through; }
     .chip { position: static; width: 100%; padding: 1px 6px; white-space: nowrap; text-overflow: ellipsis; }
     .chip b { display: inline; }
-    .chip.timed { background: none; box-shadow: none; padding-left: 4px; }
+    .chip.timed { background: none; padding-left: 4px; }
+    .chip.timed:hover { background: var(--soft); }
     .chip.timed::before { content: ""; display: inline-block; width: 7px; height: 7px; margin-right: 5px; border-radius: 50%; background: var(--c); }
-    .draft { background: color-mix(in srgb, var(--accent) 18%, var(--bg)); box-shadow: inset 3px 0 0 var(--accent); color: var(--fg); pointer-events: none; }
 
     /* month: six weeks of days */
     /* the weekdays' row as tall as its words; each week's at least a few events tall */
     .month { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); grid-template-rows: auto; grid-auto-rows: minmax(6.5rem, 1fr); min-height: 100%; }
-    .month .dow { position: sticky; top: 0; z-index: 2; padding: .5rem; background: var(--bg); color: var(--muted); font-size: .75rem; text-align: center; border-bottom: 1px solid var(--line); }
+    .month .dow { position: sticky; top: 0; z-index: 2; padding: .55rem; background: var(--bg); color: var(--muted); font-size: var(--text-sm); text-align: center; border-bottom: 1px solid var(--line); }
     .month .day { display: flex; flex-direction: column; gap: 2px; min-width: 0; padding: 4px; border-left: 1px solid var(--line); border-bottom: 1px solid var(--line); cursor: cell; }
     .month .day:nth-child(7n + 1) { border-left: 0; }
-    .month .day.out { background: color-mix(in srgb, var(--soft) 50%, transparent); }
     .month .day.out .num { color: var(--faint); }
-    .month .num { align-self: center; display: grid; place-items: center; width: 1.6rem; height: 1.6rem; border-radius: 50%; font-size: var(--text-sm); }
-    .month .day.today .num { background: var(--today); color: var(--on-accent); }
+    .month .num { align-self: center; display: grid; place-items: center; min-width: 1.6rem; height: 1.4rem; padding: 0 .3rem; border-radius: 6px; font-size: var(--text-sm); }
+    .month .day.today .num { background: color-mix(in srgb, var(--fg) 9%, transparent); color: var(--fg); font-weight: 600; }
     .more { min-height: 0; padding: 0 6px; background: none; color: var(--muted); font-size: .75rem; font-weight: 500; justify-content: flex-start; }
     .more:hover { color: var(--fg); background: var(--soft); }
 
-    /* a card: a new event, or one you picked */
-    .card { position: absolute; z-index: 10; width: min(22rem, calc(100% - 1.5rem)); padding: 1rem; border: 1px solid var(--line); border-radius: 18px; background: var(--surface); box-shadow: 0 12px 32px rgba(0,0,0,.18); }
-    .card h3 { margin: 0 2rem .25rem 0; font-size: var(--text-lg); overflow-wrap: anywhere; }
-    .card .x { position: absolute; top: .55rem; right: .55rem; }
-    .card form { display: flex; flex-direction: column; gap: .5rem; }
-    .card .title { padding: .25rem 0; border: 0; border-bottom: 1px solid var(--line-strong); border-radius: 0; background: none; font-size: var(--text-lg); }
+    /* a card: a new event, or one you picked; a line each, an icon before it */
+    .card { position: absolute; z-index: 10; width: min(23rem, calc(100% - 1.5rem)); padding: 1rem 1.1rem; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); box-shadow: 0 1px 2px rgba(0,0,0,.06), 0 12px 32px rgba(0,0,0,.14); }
+    .card h3 { display: flex; align-items: center; gap: .6rem; margin: 0 2rem .5rem 0; font-size: var(--text-lg); font-weight: 600; overflow-wrap: anywhere; }
+    .card h3::before { content: ""; flex: none; width: .7rem; height: .7rem; border-radius: 3px; background: var(--c); }
+    .card .x { position: absolute; top: .65rem; right: .65rem; }
+    .card form { display: flex; flex-direction: column; gap: .1rem; }
+    .card .title { margin: 0 0 .4rem calc(15px + .75rem); padding: .2rem 0 .35rem; border: 0; border-bottom: 2px solid var(--line-strong); border-radius: 0; background: none; font-size: var(--text-lg); font-weight: 500; }
     .card .title:focus-visible { outline: none; border-bottom-color: var(--accent); }
-    .card .row { display: flex; gap: .5rem; align-items: center; }
-    .card .row > * { flex: 1; }
+    .card .line { display: flex; align-items: center; gap: .75rem; min-height: 2rem; color: var(--muted); font-size: var(--text-sm); }
+    .card .line > svg { flex: none; width: 15px; height: 15px; color: var(--faint); }
+    .card .line > :not(svg) { flex: 1; min-width: 0; }
+    .card .line.dot > svg { color: var(--c); }
+    .card .row { display: flex; gap: .35rem; align-items: center; }
+    .card .row > * { flex: 1; min-width: 0; }
     .card .row .to { flex: none; color: var(--faint); }
-    .card select, .card input { padding: .4rem .6rem; font-size: var(--text-sm); }
-    .card .meta { display: flex; flex-direction: column; gap: .35rem; margin: .5rem 0 .75rem; color: var(--muted); font-size: var(--text-sm); }
-    .card .meta .dot { display: inline-block; width: .6rem; height: .6rem; margin-right: .4rem; border-radius: 3px; background: var(--c); }
-    .card .who { display: flex; flex-direction: column; gap: .15rem; }
+    .card form select, .card form input:not(.title) { padding: .3rem .4rem; margin-left: -.4rem; border: 0; border-radius: 6px; background: none; color: var(--fg); font-size: var(--text-sm); }
+    .card form select:hover, .card form input:not(.title):hover, .card form input:not(.title):focus { background: var(--soft); }
+    .card form input:not(.title):focus-visible { outline: none; }
+    .card .meta { display: flex; flex-direction: column; margin: 0 0 .75rem; }
+    .card .meta .line { align-items: flex-start; padding: .3rem 0; min-height: 0; }
+    .card .meta .line > svg { margin-top: 2px; }
+    .card .who { display: flex; flex-direction: column; gap: .15rem; color: var(--fg); }
     .card .who span::after { content: attr(data-status); margin-left: .4rem; color: var(--faint); }
-    .card .acts { display: flex; gap: .5rem; justify-content: flex-end; align-items: center; }
+    .card .trouble { color: var(--danger); }
+    .card .mirrored { color: var(--success); }
+    .card .acts { display: flex; gap: .5rem; justify-content: flex-end; align-items: center; padding-top: .75rem; border-top: 1px solid var(--line); }
+    .card form .acts { justify-content: flex-start; margin-top: .5rem; }
+    .card .acts button { min-height: 2rem; font-size: var(--text-sm); }
     .card .acts .away { margin-right: auto; background: none; color: var(--danger); padding: 0 .4rem; font-weight: 500; }
-    .card .err { min-height: 1em; color: var(--danger); font-size: var(--text-sm); }
+    .card .acts .quiet { background: none; color: var(--muted); font-weight: 500; }
+    .card .acts .quiet:hover { color: var(--fg); }
+    .card .err:empty { display: none; }
+    .card .err { padding: .25rem 0 0 calc(15px + .75rem); color: var(--danger); font-size: var(--text-sm); }
 
     /* ask your agent */
-    #ask { position: absolute; left: 50%; bottom: 1rem; z-index: 5; display: flex; align-items: center; gap: .25rem; width: min(36rem, calc(100% - 2rem)); padding: .35rem .35rem .35rem 1rem; translate: -50% 0; border: 1px solid var(--line-strong); border-radius: 999px; background: var(--surface); box-shadow: 0 8px 24px rgba(0,0,0,.12); }
-    #ask input { flex: 1; padding: .45rem 0; border: 0; background: none; }
+    #ask { position: absolute; left: 50%; bottom: 1rem; z-index: 5; display: flex; align-items: center; gap: .5rem; width: min(34rem, calc(100% - 2rem)); padding: .3rem .3rem .3rem .85rem; translate: -50% 0; border: 1px solid var(--line-strong); border-radius: 999px; background: var(--surface); box-shadow: 0 6px 20px rgba(0,0,0,.1); }
+    #ask > svg { flex: none; width: 16px; height: 16px; color: var(--accent); }
+    #ask input { flex: 1; padding: .4rem 0; border: 0; background: none; font-size: var(--text-sm); }
     #ask input:focus-visible { outline: none; }
-    #ask button { width: 2rem; min-height: 0; height: 2rem; padding: 0; }
-    #ask button svg { width: 16px; height: 16px; }
+    #ask button { width: 1.85rem; min-height: 0; height: 1.85rem; padding: 0; }
+    #ask button svg { width: 15px; height: 15px; }
 
     @media (max-width: 720px) {
       #cals { position: absolute; inset: 0 0 0 auto; z-index: 8; background: var(--bg); box-shadow: -8px 0 24px rgba(0,0,0,.12); }
@@ -123,22 +139,23 @@
 </head>
 <body>
   <header>
-    <button class="icon" id="back" aria-label="Earlier"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg></button>
-    <button class="icon" id="next" aria-label="Later"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></button>
+    <button id="today" title="Today (T)">Today</button>
+    <button class="icon" id="back" aria-label="Earlier" title="Earlier (J)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m15 18-6-6 6-6"/></svg></button>
+    <button class="icon" id="next" aria-label="Later" title="Later (K)"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 18 6-6-6-6"/></svg></button>
     <h1 id="range"></h1>
-    <button class="soft" id="today">Today</button>
     <span id="status" aria-live="polite"></span>
     <span class="grow"></span>
     <div class="views" role="group" aria-label="View">
-      <button data-view="day">Day</button><button data-view="week">Week</button><button data-view="month">Month</button>
+      <button data-view="day" title="Day (D)">Day</button><button data-view="week" title="Week (W)">Week</button><button data-view="month" title="Month (M)">Month</button>
     </div>
-    <button class="icon" id="calsButton" aria-label="Calendars" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg></button>
+    <button class="icon" id="calsButton" aria-label="Calendars" title="Calendars" aria-pressed="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/></svg></button>
     <button class="soft" id="new">New event</button>
   </header>
   <div class="body">
     <div id="grid"></div>
     <aside id="cals" hidden></aside>
     <form id="ask" autocomplete="off">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9Z"/></svg>
       <input id="askText" placeholder="Ask about your week or make a change" maxlength="2000">
       <button aria-label="Ask your agent"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5M5 12l7-7 7 7"/></svg></button>
     </form>
@@ -152,6 +169,10 @@
     const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
     const fmt = (o) => new Intl.DateTimeFormat(undefined, o);
     const timeOf = fmt({ hour: "numeric", minute: "2-digit" });
+    // its hours, short: "10:00 – 11:30 AM", the period said once when it's the same
+    const period = (t) => timeOf.formatToParts(t).find((p) => p.type === "dayPeriod")?.value;
+    const bare = (t) => timeOf.formatToParts(t).filter((p) => p.type !== "dayPeriod").map((p) => p.value).join("").trim();
+    const hoursOf = (a, b) => `${period(a) === period(b) ? bare(a) : timeOf.format(a)} – ${timeOf.format(b)}`;
     const hourOf = fmt({ hour: "numeric" });
     const dowOf = fmt({ weekday: "short" });
     const longDay = fmt({ weekday: "long", month: "long", day: "numeric" });
@@ -260,7 +281,9 @@
       heads.append(el("div"));
       for (const d of days) {
         const h = el("div", `head${sameDay(d, Date.now()) ? " today" : ""}`);
-        h.append(el("div", "dow", dowOf.format(d)), el("div", "date", String(new Date(d).getDate())));
+        const label = el("span", "label");
+        label.append(el("span", "dow", dowOf.format(d)), el("span", "date", String(new Date(d).getDate())));
+        h.append(label);
         h.onclick = () => { view = "day"; anchor = d; keepView(); load(); };
         h.style.cursor = "pointer";
         heads.append(h);
@@ -288,8 +311,7 @@
       }
       grid.append(gutter);
       for (const d of days) {
-        const wd = new Date(d).getDay();
-        const col = el("div", `col${wd === 0 || wd === 6 ? " weekend" : ""}`);
+        const col = el("div", "col");
         col.style.height = "calc(24 * var(--hour))";
         const timed = eventsOn(d, cals).filter((e) => !e.allDay && e.end - e.start < DAY);
         for (const { e, lane, of } of lanes(timed)) {
@@ -305,7 +327,7 @@
           if (bottom - top < .75) box.classList.add("short");
           if (mineDeclined(e)) box.classList.add("declined");
           box.append(el("b", null, e.title || "(No title)"));
-          box.append(el("span", "when", `${bottom - top < .75 ? " " : ""}${timeOf.format(e.start)}`));
+          box.append(el("span", "when", `${bottom - top < .75 ? " " : ""}${hoursOf(e.start, e.end)}`));
           box.onclick = (ev) => { ev.stopPropagation(); open(e, box); };
           col.append(box);
         }
@@ -385,7 +407,14 @@
     // it mirrors to (one its owner lends it), or none; then a new one.
     function drawCals() {
       const box = $("cals");
-      box.replaceChildren(el("h2", null, "Calendars"));
+      const head = el("h2");
+      const add = el("button", "icon");
+      add.type = "button";
+      add.setAttribute("aria-label", "New calendar");
+      add.title = "New calendar";
+      add.append(svg(ICON.plus));
+      head.append(svg(ICON.calendar), el("span", null, "Calendars"), add);
+      box.replaceChildren(head);
       for (const c of calendars) {
         const cal = el("div", "cal");
         const row = el("label");
@@ -409,11 +438,13 @@
         cal.append(row, to);
         box.append(cal);
       }
-      const add = el("button", "soft newcal", "New calendar");
-      add.type = "button";
+      // a new one: its name, under the list
       add.onclick = () => {
+        const open = box.querySelector("input:not([type])");
+        if (open) return open.focus();
         const field = Object.assign(el("input"), { placeholder: "Its name", maxLength: 80 });
-        add.replaceWith(field);
+        const hint = box.querySelector(".hint");
+        if (hint) hint.before(field); else box.append(field);
         field.focus();
         field.onkeydown = (e) => {
           if (e.key === "Escape") return drawCals();
@@ -422,7 +453,6 @@
         };
         field.onblur = () => !field.value.trim() && drawCals();
       };
-      box.append(add);
       if (!accounts.length) {
         const hint = el("p", "hint", "To mirror a calendar to Google, so its invitations go from there, lend it your Google account in Settings → Connections.");
         box.append(hint);
@@ -473,6 +503,20 @@
       s.append(p);
       return s;
     }
+    const ICON = {
+      plus: "M12 5v14M5 12h14",
+      calendar: "M8 2v4M16 2v4M3 10h18M5 4h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2Z",
+      clock: "M12 7v5l3 2M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z",
+      people: "M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75",
+      place: "M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0ZM12 13a3 3 0 1 0 0-6 3 3 0 0 0 0 6Z",
+      mirror: "M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z",
+    };
+    // a card's line: its icon, then what it holds
+    function line(icon, ...parts) {
+      const row = el("div", "line");
+      row.append(svg(ICON[icon]), ...parts);
+      return row;
+    }
 
     const localInput = (t) => { const d = new Date(t - new Date(t).getTimezoneOffset() * 60_000); return d.toISOString().slice(0, 16); };
     const fromInput = (v) => new Date(v).getTime();
@@ -496,8 +540,16 @@
       const err = el("div", "err");
       const acts = el("div", "acts");
       const save = el("button", null, "Save");
-      acts.append(save);
-      form.append(name, which, times, guests, where, err, acts);
+      const cancel = el("button", "quiet", "Cancel");
+      cancel.type = "button";
+      cancel.onclick = closeCard;
+      acts.append(save, cancel);
+      const on = line("calendar", which);
+      on.classList.add("dot");
+      const tint = () => on.style.setProperty("--c", colorOf(Number(which.value)));
+      which.onchange = tint;
+      tint();
+      form.append(name, line("people", guests), line("clock", times), line("place", where), on, err, acts);
       form.onsubmit = async (e) => {
         e.preventDefault();
         const bad = emails(guests.value).find((x) => !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(x));
@@ -511,7 +563,7 @@
           save.disabled = false;
         }
       };
-      card.append(closeButton(), form);
+      card.append(form);
       place(card, near, ev);
       name.focus();
     }
@@ -526,19 +578,19 @@
       const when = e.allDay
         ? (e.end - e.start > DAY ? `${longDay.format(e.start)} – ${longDay.format(e.end - DAY)}` : longDay.format(e.start))
         : `${longDay.format(e.start)} · ${timeOf.format(e.start)} – ${timeOf.format(e.end)}`;
-      meta.append(el("div", null, when));
-      if (e.location) meta.append(el("div", null, e.location));
-      const on = el("div");
-      on.append(el("span", "dot"), document.createTextNode(cal?.name ?? ""));
-      meta.append(on);
+      meta.append(line("clock", el("span", null, when)));
+      if (e.location) meta.append(line("place", el("span", null, e.location)));
       if (e.attendees?.length) {
         const who = el("div", "who");
         for (const a of e.attendees) who.append(el("span", null, a));
-        meta.append(who);
+        meta.append(line("people", who));
       }
+      const on = line("calendar", el("span", null, cal?.name ?? ""));
+      on.classList.add("dot");
+      meta.append(on);
       // where its mirror is
       const mirrored = { sending: "Sending to Google…", yes: `On Google${cal?.mirror ? ` (${cal.mirror.label})` : ""}`, failed: `Not on Google: ${e.mirrorError ?? "it failed"}` }[e.mirrored];
-      if (mirrored) meta.append(el("div", e.mirrored === "failed" ? "trouble" : "mirrored", mirrored));
+      if (mirrored) meta.append(line("mirror", el("span", e.mirrored === "failed" ? "trouble" : "mirrored", mirrored)));
       card.append(meta);
       const err = el("div", "err");
       const acts = el("div", "acts");
