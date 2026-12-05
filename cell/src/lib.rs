@@ -761,14 +761,20 @@ async fn reachable(env: &Env, agent: &Signed, asker: &str, active_only: bool) ->
     let list = principal::calls::List::default();
     let lists = futures_util::future::join3(principal::ask(env, asker, &list), principal::ask(env, &agent.id, &list), principal::ask(env, owner, &list));
     let (askers, own, owners) = lists.await;
-    let roles = |l: FragmentList| -> HashMap<String, Role> { l.fragments.into_iter().map(|f| (f.name, f.role)).collect() };
-    let (own, owners) = (roles(own?), roles(owners?));
-    let fragments = askers?
+    let (askers, own_list, owners_list) = (askers?, own?, owners?);
+    let owner_archived: std::collections::HashSet<&str> = if active_only && asker == owner {
+        owners_list.fragments.iter().filter(|f| f.archived).map(|f| f.name.as_str()).collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+    let own: HashMap<&str, Role> = own_list.fragments.iter().map(|f| (f.name.as_str(), f.role)).collect();
+    let owners: HashMap<&str, Role> = owners_list.fragments.iter().map(|f| (f.name.as_str(), f.role)).collect();
+    let fragments = askers
         .fragments
         .into_iter()
-        .filter(|f| !active_only || !f.archived)
+        .filter(|f| !owner_archived.contains(f.name.as_str()))
         .filter_map(|f| {
-            let cap = permit::Cap { agent: own.get(&f.name).copied(), owner: owners.get(&f.name).copied() };
+            let cap = permit::Cap { agent: own.get(f.name.as_str()).copied(), owner: owners.get(f.name.as_str()).copied() };
             // the asker's own view (their search's preview and unread, their
             // archiving and their dock) stays theirs, as do the listed
             // records their role reads: the agent's capped role may read less
