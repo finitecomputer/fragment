@@ -33,30 +33,37 @@ const CHECKS: [&str; 4] = [
     "with public DNS answering, its agent writes a file, its model call is answered, and its sleep saves",
     "a fresh start with public DNS dropped from its first moments (FIN-1065's 16:02 wake): it restores its save, its first model call is answered and its sleep saves, the platform's names pinned at its start",
     "public DNS dropped while it is awake (FIN-1065's 03:00): its model call is answered and its sleep saves",
-    "public DNS gone while it is awake, its owner is told on their page (\"Your computer can't look up web addresses\"), and no more once it sleeps; the platform's log of it names no computer",
+    "public DNS gone while it is awake, its owner's open page tells them, with no reload (\"Your computer can't look up web addresses\"), not before, and no more once it sleeps; the platform's log of it names no computer",
 ];
 
-/// The owner's computer notices (`GET /api/notices`), by id.
-fn notice_ids(api: &Api, owner: &crate::Keys) -> Vec<String> {
-    let r = api.signed(owner, "GET", "/api/notices", None).map(|r| r.body).unwrap_or(Value::Null);
-    r["notices"].as_array().into_iter().flatten().filter_map(|n| n["id"].as_str().map(str::to_string)).collect()
+/// The notice its owner is told while public DNS fails.
+const DNS_TITLE: &str = "Your computer can't look up web addresses";
+
+/// The owner's computer notices (`GET /api/notices`), by id: a read that
+/// fails is an error, never none.
+fn notice_ids(api: &Api, owner: &crate::Keys) -> Result<Vec<String>> {
+    let r = api.signed(owner, "GET", "/api/notices", None)?;
+    anyhow::ensure!(r.status == 200 && r.body["notices"].is_array(), "the owner's notices: {r}");
+    Ok(r.body["notices"].as_array().into_iter().flatten().filter_map(|n| n["id"].as_str().map(str::to_string)).collect())
 }
 
-/// The owner's page with `title` shown over it, at 1280 and 390 px, light
-/// and dark, into the section's evidence (no browser: none, said).
-fn shots(s: &Suite, api: &Api, session: &str, title: &str) -> Result<Vec<String>> {
-    let Some(mut b) = s.browser()? else { return Ok(vec![]) };
+/// Whether the page shows `title`, as JS.
+fn shows(title: &str) -> String {
+    format!("document.body.innerText.includes({})", serde_json::Value::from(title))
+}
+
+/// The page as it is, at 1280 and 390 px, light and dark, into the
+/// section's evidence: each file, and whether it showed `title`.
+fn shots(s: &Suite, b: &mut crate::browser::Lease, page: &crate::browser::Page, title: &str) -> Result<Vec<String>> {
     let dir = s.dir(SECTION);
-    b.set_cookie(&format!("{}/", api.base), "fragment_session", session)?;
-    let page = b.open(&format!("{}/", api.base))?;
     let mut taken = vec![];
     for (width, height, mobile) in [(1280, 800, false), (390, 844, true)] {
-        b.viewport(&page, width, height, mobile)?;
+        b.viewport(page, width, height, mobile)?;
         for scheme in ["light", "dark"] {
-            b.color_scheme(&page, scheme)?;
-            let shown = b.until(&page, &format!("document.body.innerText.includes({})", serde_json::to_string(title)?), Duration::from_secs(30));
+            b.color_scheme(page, scheme)?;
+            let shown = b.until(page, &shows(title), Duration::from_secs(10));
             let file = dir.join(format!("unreached-{width}-{scheme}.png"));
-            b.screenshot(&page, &file)?;
+            b.screenshot(page, &file)?;
             taken.push(format!("{} {}", file.display(), if shown { "shown" } else { "NOT shown" }));
         }
     }
@@ -159,18 +166,29 @@ pub fn dns(s: &mut Suite, api: &Api) -> Result<()> {
     let before = newest_save(api, &id);
     let _ = api.signed(&owner, "POST", &format!("/api/computers/{id}/wake"), Some(&json!({})));
     let up = s.eventually(WAKE, || phase(api, &owner, &id) == "awake");
+    // its owner's page, open before public DNS goes: it tells them nothing yet
+    let mut chrome = s.browser()?.ok_or_else(|| anyhow::anyhow!("the section's Chrome"))?;
+    chrome.set_cookie(&format!("{}/", api.base), "fragment_session", &session)?;
+    let page = chrome.open(&format!("{}/", api.base))?;
+    chrome.viewport(&page, 1280, 800, false)?;
+    let ready = chrome.until(&page, "!document.getElementById('layout').hidden", Duration::from_secs(60));
+    let before_drop = notice_ids(api, &owner)?;
+    let shown_before = chrome.eval(&page, &shows(DNS_TITLE)).ok().and_then(|v| v.as_bool());
     let dropping = s.drop_public_dns()?;
     let think = say(s, 5, "think with public DNS gone while awake")?;
-    // its guest's check finds public DNS gone, and its owner is told
-    let told = s.eventually(WAKE, || notice_ids(api, &owner).iter().any(|n| n == "unreached:dns"));
+    // its guest's check finds public DNS gone: its owner is told, and the
+    // page open on it shows it with no reload
+    let told = s.eventually(WAKE, || notice_ids(api, &owner).is_ok_and(|n| n.iter().any(|n| n == "unreached:dns")));
+    let live = chrome.until(&page, &shows(DNS_TITLE), WAKE);
     let notices = api.signed(&owner, "GET", "/api/notices", None)?.body;
-    let taken = shots(s, api, &session, "Your computer can't look up web addresses")?;
+    let taken = shots(s, &mut chrome, &page, DNS_TITLE)?;
     println!("      (shots: {taken:?})");
     let (saved, slept) = slept_saved(s, api, &owner, &id, &before);
     let asked = s.public_dns_asked(&dropping).unwrap_or(0);
     s.ok(CHECKS[2], up && !dropping.is_empty() && thought(&think) && saved, json!({ "think": think, "slept": slept, "sidecars": dropping, "asked": asked }));
-    // asleep, it is told no more; and no line of its reach names it
-    let asleep = notice_ids(api, &owner);
+    // asleep, it is told no more, on the page too; and no line of its reach names it
+    let asleep = notice_ids(api, &owner)?;
+    let gone = chrome.until(&page, &format!("!{}", shows(DNS_TITLE)), WAKE);
     let reach: Vec<Value> = super::vault::logs(s)
         .lines()
         .filter_map(|l| l.find('{').map(|at| &l[at..]))
@@ -179,8 +197,18 @@ pub fn dns(s: &mut Suite, api: &Api) -> Result<()> {
         .collect();
     s.ok(
         CHECKS[3],
-        told && taken.iter().all(|t| t.ends_with(" shown")) && !asleep.iter().any(|n| n == "unreached:dns") && reach.iter().any(|v| v["dns"] == "failing") && reach.iter().all(|v| v.get("computer").is_none() && v.get("agent").is_none()),
-        json!({ "notices": notices["notices"], "shots": taken, "asleep": asleep, "reach": reach }),
+        ready
+            && !before_drop.iter().any(|n| n == "unreached:dns")
+            && shown_before == Some(false)
+            && told
+            && live
+            && taken.len() == 4
+            && taken.iter().all(|t| t.ends_with(" shown"))
+            && !asleep.iter().any(|n| n == "unreached:dns")
+            && gone
+            && reach.iter().any(|v| v["dns"] == "failing")
+            && reach.iter().all(|v| v.get("computer").is_none() && v.get("agent").is_none()),
+        json!({ "before": before_drop, "shownBefore": shown_before, "notices": notices["notices"], "live": live, "shots": taken, "asleep": asleep, "gone": gone, "reach": reach }),
     );
     // whatever failed above, it sleeps at the end
     let _ = api.signed(&owner, "POST", &format!("/api/computers/{id}/sleep"), Some(&json!({})));
