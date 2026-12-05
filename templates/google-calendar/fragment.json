@@ -7,7 +7,8 @@
     "calendars": {
       "kind": "job",
       "role": "viewer",
-      "description": "Fetch Google Calendar list live through the lent GOOGLE_TOKEN connection (no events stored in SQLite): {calendars: [{id, name, color, shown, writable}], capabilities: {create, update, delete}}.",
+      "ephemeral": true,
+      "description": "Fetch Google Calendar list live through the lent GOOGLE_TOKEN connection (no events stored in SQLite; ephemeral output): {calendars: [{id, name, color, shown, writable}], capabilities: {create, update, delete, notify}}.",
       "input": {
         "type": "object",
         "additionalProperties": false,
@@ -17,7 +18,8 @@
     "events": {
       "kind": "job",
       "role": "viewer",
-      "description": "Fetch live Google Calendar events overlapping [from, to) in UTC epoch ms (at most 400 days) through GOOGLE_TOKEN, optionally filtered to a list of calendar ids: {events: [{id, calendar, title, start, end, allDay, location, notes, attendees, writable}]}.",
+      "ephemeral": true,
+      "description": "Fetch live Google Calendar events overlapping [from, to) in UTC epoch ms (at most 400 days) through GOOGLE_TOKEN, optionally filtered to a list of calendar ids: {events: [{id, calendar, title, start, end, allDay, location, notes, attendees, writable}], truncated?: boolean}.",
       "input": {
         "type": "object",
         "additionalProperties": false,
@@ -36,7 +38,8 @@
     "add": {
       "kind": "job",
       "role": "editor",
-      "description": "Create an event live in Google Calendar (`calendar` defaults to `primary`). `start` and `end` are UTC epoch ms (`end > start`). When `attendees` are given, sends invites from the lent Google account unless `sendUpdates` is set to `none`. Answers {id, event}.",
+      "ephemeral": true,
+      "description": "Create an event live in Google Calendar (`calendar` defaults to `primary`). `start` and `end` are UTC epoch ms (`end > start`). When `attendees` are given, sends invites unless `notify: false` or `sendUpdates: \"none\"`. Answers {id, event}.",
       "input": {
         "type": "object",
         "additionalProperties": false,
@@ -54,6 +57,7 @@
             "maxItems": 50,
             "items": { "type": "string", "minLength": 1, "maxLength": 200 }
           },
+          "notify": { "type": "boolean" },
           "sendUpdates": {
             "type": "string",
             "enum": ["all", "externalOnly", "none"]
@@ -64,7 +68,8 @@
     "change": {
       "kind": "job",
       "role": "editor",
-      "description": "Update an existing Google Calendar event by composite `id` (`<calendarId>::<eventId>`); omitted fields stay unchanged. Moves the event first if `calendar` changes. Answers {event}.",
+      "ephemeral": true,
+      "description": "Update an existing Google Calendar event by composite `id` (`<calendarId>::<eventId>`); omitted fields stay unchanged. Defaults to silent update (`notify: false`) unless `notify: true` or `sendUpdates` is set. Answers {event}.",
       "input": {
         "type": "object",
         "additionalProperties": false,
@@ -83,6 +88,7 @@
             "maxItems": 50,
             "items": { "type": "string", "minLength": 1, "maxLength": 200 }
           },
+          "notify": { "type": "boolean" },
           "sendUpdates": {
             "type": "string",
             "enum": ["all", "externalOnly", "none"]
@@ -93,7 +99,8 @@
     "remove": {
       "kind": "job",
       "role": "editor",
-      "description": "Delete a Google Calendar event by composite `id` (`<calendarId>::<eventId>`). Answers {removed}: 1, or 0 if it was already gone.",
+      "ephemeral": true,
+      "description": "Delete a Google Calendar event by composite `id` (`<calendarId>::<eventId>`). Defaults to silent delete unless `notify: true` or `sendUpdates` is set. Answers {removed}: 1, or 0 if it was already gone.",
       "input": {
         "type": "object",
         "additionalProperties": false,
@@ -101,34 +108,11 @@
         "properties": {
           "id": { "type": "string", "minLength": 1, "maxLength": 512 },
           "calendar": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "notify": { "type": "boolean" },
           "sendUpdates": {
             "type": "string",
             "enum": ["all", "externalOnly", "none"]
           }
-        }
-      }
-    },
-    "preferences": {
-      "kind": "query",
-      "role": "viewer",
-      "description": "Local visibility preferences for sub-calendar IDs only (never stores external event data): {hidden: [calendarId, ...]}.",
-      "input": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {}
-      }
-    },
-    "set_calendar_shown": {
-      "kind": "mutation",
-      "role": "editor",
-      "description": "Persist whether a Google sub-calendar ID is shown by default in Schedules (stores only the calendar ID, never event data).",
-      "input": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["id", "shown"],
-        "properties": {
-          "id": { "type": "string", "minLength": 1, "maxLength": 256 },
-          "shown": { "type": "boolean" }
         }
       }
     }

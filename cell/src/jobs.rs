@@ -115,6 +115,9 @@ const FETCH_HEADERS_MAX: usize = 64;
 /// Paths a file trigger passes its run (the rest are counted).
 const FILES_INPUT_MAX: usize = 200;
 const ERROR_MAX_CHARS: usize = 2000;
+/// Delivery window for an `ephemeral: true` job's output before `runs.output`
+/// is scrubbed to NULL (FIN-1102/1103/1104 live connectors).
+const EPHEMERAL_JOB_OUTPUT_TTL_MS: i64 = 60_000;
 
 pub(crate) struct NewRun<'a> {
     pub op: &'a str,
@@ -206,6 +209,9 @@ pub(crate) struct RunRow {
     pub error: Option<String>,
     /// The app's code (its loader id) this attempt took its first step on.
     pub code: Option<String>,
+    /// When an ephemeral job's temporary `output` expires (`0` while in-flight,
+    /// `finished_at + EPHEMERAL_JOB_OUTPUT_TTL_MS` once succeeded, `None` for normal runs).
+    pub output_expires_at: Option<i64>,
 }
 
 impl RunRow {
@@ -217,7 +223,7 @@ impl RunRow {
     }
 }
 
-const RUN_COLUMNS: &str = "id, op, via, trigger, principal, asker, acting_for, role, depth, status, attempt, created_at, finished_at, error, code";
+const RUN_COLUMNS: &str = "id, op, via, trigger, principal, asker, acting_for, role, depth, status, attempt, created_at, finished_at, error, code, output_expires_at";
 /// What a run's paid steps were charged (`charges`, ai.rs).
 const RUN_COST: &str = "(SELECT SUM(micros) FROM charges WHERE charges.run = runs.id) AS cost_micros";
 
@@ -244,6 +250,7 @@ fn run_row(r: &Value) -> RunRow {
         finished_at: r["finished_at"].as_i64(),
         error: r["error"].as_str().map(str::to_string),
         code: r["code"].as_str().map(str::to_string),
+        output_expires_at: r["output_expires_at"].as_i64(),
     };
     assert!(row.attempt >= 1, "a run's attempts count from 1: {r}");
     row
@@ -445,9 +452,12 @@ impl FragmentCell {
         };
         let opt = |s: Option<&str>| s.map_or(SqlStorageValue::Null, SqlStorageValue::from);
         let finished = if blocked.is_some() { SqlStorageValue::Integer(now) } else { SqlStorageValue::Null };
+        // Persist ephemeral policy on the run at creation so later manifest edits
+        // cannot widen read access or bypass expiry scrubbing.
+        let output_expires_at = if self.op_ephemeral(r.op) { SqlStorageValue::Integer(0) } else { SqlStorageValue::Null };
         let rows = self.rows(
-            "INSERT INTO runs (op, via, trigger, principal, asker, acting_for, role, depth, call_id, input_sha, input, status, attempt, error, created_at, finished_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?) RETURNING id",
+            "INSERT INTO runs (op, via, trigger, principal, asker, acting_for, role, depth, call_id, input_sha, input, status, attempt, error, created_at, finished_at, output_expires_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?) RETURNING id",
             vec![
                 r.op.into(),
                 r.via.as_str().into(),
@@ -464,6 +474,7 @@ impl FragmentCell {
                 opt(blocked.as_deref()),
                 SqlStorageValue::Integer(now),
                 finished,
+                output_expires_at,
             ],
         )?;
         // A blocked run is its own record (no event each: a paused inbox would flood the log).
@@ -596,19 +607,36 @@ impl FragmentCell {
     }
 
     /// Records a run's outcome (once: a second report is ignored).
-    fn finish_run(&self, run: &RunRow, outcome: Result<Value, String>) -> CellResult<()> {
+    /// Returns the ephemeral output expiry timestamp when an ephemeral output
+    /// was persisted so the caller can arm the alarm for its cleanup.
+    fn finish_run(&self, run: &RunRow, outcome: Result<Value, String>) -> CellResult<Option<i64>> {
         let (id, attempt, op) = (run.id, run.attempt, run.op.as_str());
         let (status, output, error) = match &outcome {
             Ok(v) => (RunStatus::Succeeded, SqlStorageValue::from(v.to_string()), SqlStorageValue::Null),
             Err(e) => (RunStatus::Held, SqlStorageValue::Null, SqlStorageValue::from(clip(e))),
         };
         let now = js::now_ms();
+        // Monotonic for unfinished/replayed runs: a run started as ephemeral stays
+        // ephemeral even if the manifest drops `ephemeral`, and an unfinished/replayed
+        // run completing under a newly ephemeral op is marked ephemeral (Council S13/A30).
+        // Already-completed ordinary runs never re-enter `finish_run` and `run_api`
+        // honors ONLY `run.output_expires_at` (Council A26).
+        let ephemeral = run.output_expires_at.is_some() || self.op_ephemeral(op);
+        let expires_at = match (&outcome, ephemeral) {
+            (Ok(_), true) => Some(now + EPHEMERAL_JOB_OUTPUT_TTL_MS),
+            _ => None,
+        };
+        let expires_bind = match (expires_at, ephemeral) {
+            (Some(t), _) => SqlStorageValue::Integer(t),
+            (None, true) => SqlStorageValue::Integer(0),
+            (None, false) => SqlStorageValue::Null,
+        };
         let changed = self.rows(
-            "UPDATE runs SET status = ?, output = ?, error = ?, finished_at = ? WHERE id = ? AND attempt = ? AND status IN ('queued', 'running') RETURNING id",
-            vec![status.as_str().into(), output, error, SqlStorageValue::Integer(now), SqlStorageValue::Integer(id), SqlStorageValue::Integer(attempt.into())],
+            "UPDATE runs SET status = ?, output = ?, error = ?, finished_at = ?, output_expires_at = ? WHERE id = ? AND attempt = ? AND status IN ('queued', 'running') RETURNING id",
+            vec![status.as_str().into(), output, error, SqlStorageValue::Integer(now), expires_bind, SqlStorageValue::Integer(id), SqlStorageValue::Integer(attempt.into())],
         )?;
         if changed.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         // No callback of this attempt is answered from here on, and a
         // replay takes its steps afresh: the kept answers go.
@@ -642,7 +670,7 @@ impl FragmentCell {
                 }
             }
         }
-        Ok(())
+        Ok(expires_at)
     }
 
     /// The Workflow gave up (`JobFinish`): the run is held with its error.
@@ -707,7 +735,9 @@ impl FragmentCell {
                     match result.outcome {
                         StepOutcome::Error(e) => fail(e),
                         StepOutcome::Value(v) => {
-                            self.finish_run(&run, Ok(v))?;
+                            if let Some(expires_at) = self.finish_run(&run, Ok(v))? {
+                                self.schedule_by(expires_at).await?;
+                            }
                             Ok(json!({ "done": true }))
                         }
                     }
@@ -724,6 +754,7 @@ impl FragmentCell {
                     "agent": agent,
                     "role": run.role,
                     "run": run_id,
+                    "runKey": self.run_key(run_id)?,
                     "attempt": attempt,
                     "via": run.via.as_str(),
                     "fragment": self.name()?,
@@ -753,7 +784,9 @@ impl FragmentCell {
                     return Ok(json!({ "step": next }));
                 }
                 if answer["done"] == true {
-                    self.finish_run(&run, Ok(answer["output"].clone()))?;
+                    if let Some(expires_at) = self.finish_run(&run, Ok(answer["output"].clone()))? {
+                        self.schedule_by(expires_at).await?;
+                    }
                     return Ok(json!({ "done": true }));
                 }
                 if let Some(why) = answer["failed"].as_str() {
@@ -1103,7 +1136,18 @@ impl FragmentCell {
         let Some(lend) = crate::vault::conn_lend_use(&self.env, &owner, &app, &life, name).await.map_err(retry)? else {
             return Err(needs());
         };
-        if run.asker.is_some() {
+        let owner_disp = npub::display(&owner);
+        let run_disp = npub::display(&run.principal);
+        let own_key = self.own_key().map_err(retry)?;
+        let allowed_caller = run.asker.is_none()
+            && (run_disp == owner_disp
+                || run_disp == npub::display(&own_key)
+                || run.acting_for().is_some_and(|a| npub::display(a) == owner_disp)
+                || !self
+                    .rows("SELECT 1 FROM members WHERE principal = ? AND owner = ?", vec![run.principal.as_str().into(), owner.as_str().into()])
+                    .map_err(retry)?
+                    .is_empty());
+        if !allowed_caller {
             return Err(permanent(format!("{name}: a lent connected account can be used only by its owner or their own agent")));
         }
         if let Some(why) = self.connection_lends_not().map_err(retry)? {
@@ -1119,7 +1163,7 @@ impl FragmentCell {
             .map_err(|why| permanent(why.message(name, &lend.provider)))?;
         let host = url.host_str().unwrap_or_default().trim_end_matches('.');
         let at = account_host.map(|a| (a, host));
-        match crate::connections::vend_for_app(&self.env, self.cfg, &owner, &lend.provider, lend.account.as_deref(), at).await {
+        match crate::connections::vend_for_app(&self.env, self.cfg, &owner, &lend, at).await {
             Ok(token) => Ok(token),
             Err(e) if matches!(e.code, ErrorCode::NotConnected | ErrorCode::Forbidden | ErrorCode::InvalidRequest) => Err(permanent(e.message)),
             Err(e) => Err(retry(e)),
@@ -1370,7 +1414,9 @@ impl FragmentCell {
         };
         let answer = answer.map_err(|e| StepFail::Retry(redact(format!("{host}: {}", e.message))))?;
         let status = answer.status;
-        if status == 429 || status >= 500 {
+        // 501 Not Implemented is a permanent capability refusal (e.g. a CalDAV
+        // server refusing <c:expand>), not a transient outage to retry for 150s (Council A28).
+        if status == 429 || (status >= 500 && status != 501) {
             return Err(StepFail::Retry(format!("{host} answered {status}")));
         }
         if answer.cut {
@@ -1842,7 +1888,34 @@ impl FragmentCell {
             .rows("SELECT MIN(at) AS at FROM (SELECT MIN(next_at) AS at FROM schedules UNION ALL SELECT MIN(next_at) AS at FROM record_schedules)", vec![])?
             .first()
             .and_then(|r| r["at"].as_i64());
-        Ok([cron, self.launch_due_at()?].into_iter().flatten().min())
+        Ok([cron, self.launch_due_at()?, self.ephemeral_output_due_at()?].into_iter().flatten().min())
+    }
+
+    fn op_ephemeral(&self, op: &str) -> bool {
+        self.declared(op).is_ok_and(|d| d.kind == OpKind::Job && d.ephemeral)
+    }
+
+    /// Earliest time an ephemeral job's temporary output is due to be scrubbed
+    /// (persisted per run so later manifest edits cannot bypass cleanup;
+    /// backed by partial index `runs_output_due`).
+    fn ephemeral_output_due_at(&self) -> CellResult<Option<i64>> {
+        Ok(self
+            .rows(
+                "SELECT MIN(output_expires_at) AS at FROM runs WHERE output IS NOT NULL AND output_expires_at > 0",
+                vec![],
+            )?
+            .first()
+            .and_then(|r| r["at"].as_i64()))
+    }
+
+    /// Scrubs `runs.output` on ephemeral jobs past their short delivery window.
+    /// Runs on every alarm pass (outside `PollAt`) so expired outputs never spin
+    /// the alarm or linger on quiet fragments; backed by `runs_output_due`.
+    pub(crate) fn scrub_ephemeral_outputs(&self, now: i64) -> CellResult<()> {
+        self.exec(
+            "UPDATE runs SET output = NULL WHERE output IS NOT NULL AND output_expires_at > 0 AND output_expires_at <= ?",
+            vec![SqlStorageValue::Integer(now)],
+        )
     }
 
     /// When queued runs' Workflows are due to start: now (the alarm starts
@@ -1971,8 +2044,39 @@ impl FragmentCell {
         let r = rows.first().ok_or_else(|| CellError::new(ErrorCode::NotFound, format!("no run #{id}")))?;
         let run = run_row(r);
         let shown = self.input_shown(role, &run)?;
-        // a run has its output once it succeeded
-        let output = r["output"].is_string().then(|| stored_json(r, "output"));
+        // a run has its output once it succeeded; for an `ephemeral: true` job
+        // (persisted per run in `output_expires_at`), only its initiating caller
+        // (preserving delegated asker identity) may read `output` and only within
+        // its short delivery window; ordinary runs (`output_expires_at IS NULL`)
+        // stay readable even if the op is later changed to `ephemeral: true` (Council A26)
+        let output = if r["output"].is_string() {
+            if let Some(expires_at) = run.output_expires_at {
+                let expired = expires_at > 0 && js::now_ms() > expires_at;
+                if expired {
+                    let _ = self.exec("UPDATE runs SET output = NULL WHERE id = ?", vec![SqlStorageValue::Integer(id)]);
+                    None
+                } else {
+                    let initiator = caller.signed.as_ref().is_some_and(|s| {
+                        let same = |a: &str, b: &str| npub::display(a) == npub::display(b);
+                        let caller_acting = s.acting_for.as_deref();
+                        let run_acting = run.acting_for();
+                        let exact_caller = same(&s.id, &run.principal)
+                            && match (caller_acting, run_acting) {
+                                (None, None) => true,
+                                (Some(ca), Some(ra)) => same(ca, ra),
+                                _ => false,
+                            };
+                        let direct_asker = caller_acting.is_none() && run_acting.is_some_and(|ra| same(&s.id, ra));
+                        exact_caller || direct_asker
+                    });
+                    initiator.then(|| stored_json(r, "output"))
+                }
+            } else {
+                Some(stored_json(r, "output"))
+            }
+        } else {
+            None
+        };
         json_response(&run_view(run, r["cost_micros"].as_i64(), Some((stored_json(r, "input"), output)), shown))
     }
 

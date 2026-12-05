@@ -2605,7 +2605,7 @@
           },
           "ephemeral": {
             "default": false,
-            "description": "A mutation whose calls leave no ledger row (`\"ephemeral\": true`):\nno replay (the same id runs again) and no effects (docs/api.md, Apps).",
+            "description": "Ephemeral operation (`\"ephemeral\": true`, docs/api.md, Apps):\non a mutation, leaves no ledger row (no replay, no effects);\non a job, restricts `runs.output` to the initiating caller for a short\ndelivery window (60s) and scrubs `output` to NULL at rest on expiry.",
             "type": "boolean"
           },
           "input": {

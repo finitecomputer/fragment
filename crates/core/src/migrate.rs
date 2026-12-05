@@ -129,6 +129,7 @@ pub const FRAGMENT: Class = Class {
         step!("carried_asks", "fragment/0016_carried_asks.sql"),
         step!("asks", "fragment/0017_asks.sql"),
         step!("owner_ask", "fragment/0018_owner_ask.sql"),
+        step!("ephemeral_run_output", "fragment/0019_ephemeral_run_output.sql"),
     ],
     variants: &[Variant {
         name: "members",

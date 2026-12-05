@@ -4,17 +4,34 @@
 // Google Calendar remains the sole source of record:
 // - Reads and writes go live to Google Calendar API v3 through `job.fetch`
 //   and the owner's lent Google connection (`{{GOOGLE_TOKEN}}`, FIN-1101).
-// - Zero external event data is mirrored, cached, or indexed in SQLite;
-//   the only local table stores sub-calendar hide/show preference IDs.
+// - Zero SQLite tables: job outputs are declared `ephemeral: true` so the
+//   platform scrubs `runs.output` after the short delivery window.
 import { DurableObject } from "cloudflare:workers";
 
 export const GOOGLE_API = "https://www.googleapis.com/calendar/v3";
 export const AUTH_HEADER = "Bearer {{GOOGLE_TOKEN}}";
 export const DAY_MS = 86_400_000;
 export const RANGE_MAX_MS = 400 * DAY_MS;
-export const CALENDARS_QUERY_MAX = 16;
-export const HIDDEN_MAX = 100;
+export const CALENDARS_QUERY_MAX = 32;
 export const EVENTS_PER_CALENDAR_MAX = 250;
+export const PAGES_MAX = 4;
+export const OUTPUT_MAX_BYTES = 900_000;
+
+const UTF8 = new TextEncoder();
+
+function stableHex128(text) {
+  const seeds = [0x811c9dc5, 0x9e3779b9, 0x85ebca6b, 0xc2b2ae35];
+  const primes = [0x01000193, 0x010001b5, 0x010001cb, 0x010001e3];
+  const bytes = UTF8.encode(String(text));
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    for (let k = 0; k < 4; k++) {
+      seeds[k] = Math.imul((seeds[k] ^ (b + k * 31)) >>> 0, primes[k]) >>> 0;
+      seeds[k] = ((seeds[k] << 13) | (seeds[k] >>> 19)) >>> 0;
+    }
+  }
+  return seeds.map((n) => (n >>> 0).toString(16).padStart(8, "0")).join("");
+}
 
 const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
 const DATE_ONLY = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -54,7 +71,43 @@ export function dateOnlyToUtcMs(ymd) {
   return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
 }
 
-export function googleCalendarToSource(entry, hiddenSet = new Set()) {
+export function deterministicGoogleEventId(jobOrRun, input = null) {
+  let scope = null;
+  if (jobOrRun && typeof jobOrRun === "object") {
+    if (jobOrRun.runKey) scope = `key:${jobOrRun.runKey}`;
+    else if (jobOrRun.run != null) scope = `frag:${jobOrRun.fragment || ""}:run:${jobOrRun.run}`;
+  } else if (jobOrRun != null) {
+    scope = `run:${jobOrRun}`;
+  }
+  if (!scope) return null;
+  const cal = typeof input?.calendar === "string" && input.calendar.trim() ? input.calendar.trim() : "primary";
+  const title = typeof input?.title === "string" ? input.title.trim() : "";
+  const seed = `${scope}|${cal}|${title}|${input?.start ?? 0}|${input?.end ?? 0}|${Boolean(input?.allDay)}`;
+  // Hex characters [0-9a-f] are a valid subset of Google Calendar's RFC 4648 base32hex [0-9a-v] (len 32).
+  return `frag${stableHex128(seed).slice(0, 28)}`;
+}
+
+function sameCreatedEvent(event, input) {
+  if (!event) return false;
+  const title = typeof input?.title === "string" ? input.title.trim() : "";
+  if (String(event.title || "").trim() !== title) return false;
+  if (input?.allDay) {
+    // Match sourceInputToGoogleBody normalization: same-day all-day end is sent as next UTC day.
+    const wantStart = utcMsToDateOnly(input.start);
+    const rawEnd = utcMsToDateOnly(input.end);
+    const wantEnd = rawEnd > wantStart ? rawEnd : utcMsToDateOnly(input.start + DAY_MS);
+    return Boolean(event.allDay)
+      && utcMsToDateOnly(event.start) === wantStart
+      && utcMsToDateOnly(event.end) === wantEnd;
+  }
+  // Google preserves milliseconds when present or truncates to whole seconds (.000);
+  // reject any response carrying a different non-zero millisecond fraction (Council A32/S14).
+  const sameMs = (got, want) =>
+    got === want || (got % 1000 === 0 && Math.floor(want / 1000) * 1000 === got);
+  return !event.allDay && sameMs(event.start, input.start) && sameMs(event.end, input.end);
+}
+
+export function googleCalendarToSource(entry) {
   if (!entry || typeof entry !== "object" || typeof entry.id !== "string" || !entry.id) return null;
   const id = entry.id;
   const name = (typeof entry.summaryOverride === "string" && entry.summaryOverride.trim())
@@ -64,8 +117,7 @@ export function googleCalendarToSource(entry, hiddenSet = new Set()) {
     ? entry.backgroundColor.toLowerCase()
     : undefined;
   const writable = entry.accessRole === "owner" || entry.accessRole === "writer";
-  const defaultShown = !entry.hidden && entry.selected !== false;
-  const shown = hiddenSet.has(id) ? false : defaultShown;
+  const shown = !entry.hidden && entry.selected !== false;
   const out = { id, name, shown, writable };
   if (color) out.color = color;
   return out;
@@ -128,21 +180,18 @@ export function sourceInputToGoogleBody(input, isPatch = false) {
   }
   if (!isPatch || input.start !== undefined || input.end !== undefined || input.allDay !== undefined) {
     if (typeof input.start !== "number" || typeof input.end !== "number" || !Number.isFinite(input.start) || !Number.isFinite(input.end)) {
-      if (!isPatch || input.start !== undefined || input.end !== undefined) {
-        throw new Error("start and end must be UTC epoch milliseconds");
-      }
+      throw new Error("start and end must be UTC epoch milliseconds");
+    }
+    if (input.end <= input.start) throw new Error("end must be after start");
+    if (input.allDay) {
+      const startDate = utcMsToDateOnly(input.start);
+      let endDate = utcMsToDateOnly(input.end);
+      if (endDate <= startDate) endDate = utcMsToDateOnly(input.start + DAY_MS);
+      body.start = { date: startDate };
+      body.end = { date: endDate };
     } else {
-      if (input.end <= input.start) throw new Error("end must be after start");
-      if (input.allDay) {
-        const startDate = utcMsToDateOnly(input.start);
-        let endDate = utcMsToDateOnly(input.end);
-        if (endDate <= startDate) endDate = utcMsToDateOnly(input.start + DAY_MS);
-        body.start = { date: startDate };
-        body.end = { date: endDate };
-      } else {
-        body.start = { dateTime: new Date(input.start).toISOString() };
-        body.end = { dateTime: new Date(input.end).toISOString() };
-      }
+      body.start = { dateTime: new Date(input.start).toISOString() };
+      body.end = { dateTime: new Date(input.end).toISOString() };
     }
   }
   if (input.location !== undefined) body.location = typeof input.location === "string" ? input.location.trim() : "";
@@ -172,7 +221,7 @@ export function googleErrorMessage(status, text, isWrite = false) {
   if (status === 403) {
     if (
       reasons.includes("insufficientPermissions")
-      || statusStr === "PERMISSION_DENIED" && /insufficient|scope/i.test(msg)
+      || (statusStr === "PERMISSION_DENIED" && /insufficient|scope/i.test(msg))
       || /insufficient authentication scopes/i.test(msg)
     ) {
       return isWrite
@@ -213,59 +262,53 @@ async function googleRequest(job, path, { method = "GET", body = null, isWrite =
   throw err;
 }
 
-function sendUpdatesParam(input) {
+export function sendUpdatesParam(input, mode = "change") {
   if (input.sendUpdates === "all" || input.sendUpdates === "externalOnly" || input.sendUpdates === "none") {
     return input.sendUpdates;
   }
-  return Array.isArray(input.attendees) && input.attendees.length > 0 ? "all" : "none";
+  if (typeof input.notify === "boolean") {
+    return input.notify ? "all" : "none";
+  }
+  if (mode === "add") {
+    return Array.isArray(input.attendees) && input.attendees.length > 0 ? "all" : "none";
+  }
+  return "none";
+}
+
+async function listAllCalendars(job) {
+  const items = [];
+  let pageToken = "";
+  let truncated = false;
+  for (let page = 0; page < PAGES_MAX; page++) {
+    const suffix = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : "";
+    const data = await googleRequest(job, `/users/me/calendarList?minAccessRole=reader&maxResults=250${suffix}`);
+    if (Array.isArray(data?.items)) items.push(...data.items);
+    if (!data?.nextPageToken) break;
+    pageToken = data.nextPageToken;
+    if (page === PAGES_MAX - 1) truncated = true;
+  }
+  return { calendars: items.map(googleCalendarToSource).filter(Boolean), truncated };
 }
 
 export class App extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
-    // Stores ONLY sub-calendar hide/show preference IDs; zero external event data.
-    ctx.storage.sql.exec(
-      "CREATE TABLE IF NOT EXISTS hidden_calendars (id TEXT PRIMARY KEY)",
-    );
-  }
-
-  preferences() {
-    const rows = this.ctx.storage.sql.exec("SELECT id FROM hidden_calendars ORDER BY id").toArray();
-    return { hidden: rows.map((r) => r.id) };
-  }
-
-  set_calendar_shown({ id, shown }) {
-    const clean = typeof id === "string" ? id.trim() : "";
-    if (!clean) throw new Error("calendar id is required");
-    if (shown) {
-      this.ctx.storage.sql.exec("DELETE FROM hidden_calendars WHERE id = ?", clean);
-    } else {
-      const count = this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM hidden_calendars").one().n;
-      if (count >= HIDDEN_MAX) throw new Error(`at most ${HIDDEN_MAX} hidden calendars`);
-      this.ctx.storage.sql.exec("INSERT OR IGNORE INTO hidden_calendars (id) VALUES (?)", clean);
-    }
-    return { id: clean, shown: !!shown };
   }
 
   async calendars(_input, job) {
-    const prefs = await job.call("preferences", {});
-    const hiddenSet = new Set(Array.isArray(prefs?.hidden) ? prefs.hidden : []);
-    const data = await googleRequest(job, "/users/me/calendarList?minAccessRole=reader&maxResults=250");
-    const items = Array.isArray(data?.items) ? data.items : [];
-    const calendars = [];
-    for (const item of items) {
-      const mapped = googleCalendarToSource(item, hiddenSet);
-      if (mapped) calendars.push(mapped);
-    }
+    const { calendars, truncated } = await listAllCalendars(job);
     const anyWritable = calendars.some((c) => c.writable);
-    return {
+    const out = {
       calendars,
       capabilities: {
         create: anyWritable,
         update: anyWritable,
         delete: anyWritable,
+        notify: true,
       },
     };
+    if (truncated) out.truncated = true;
+    return out;
   }
 
   async events({ from, to, calendars: requested }, job) {
@@ -276,51 +319,91 @@ export class App extends DurableObject {
       throw new Error("date range is at most 400 days");
     }
 
-    const prefs = await job.call("preferences", {});
-    const hiddenSet = new Set(Array.isArray(prefs?.hidden) ? prefs.hidden : []);
-    const listData = await googleRequest(job, "/users/me/calendarList?minAccessRole=reader&maxResults=250");
-    const allCals = (Array.isArray(listData?.items) ? listData.items : [])
-      .map((item) => googleCalendarToSource(item, hiddenSet))
-      .filter(Boolean);
+    const { calendars: allCals, truncated: calListTruncated } = await listAllCalendars(job);
+    let truncated = calListTruncated;
 
     let targets;
-    if (Array.isArray(requested) && requested.length > 0) {
+    if (Array.isArray(requested)) {
       const want = new Set(requested);
       targets = allCals.filter((c) => want.has(c.id));
     } else {
       targets = allCals.filter((c) => c.shown);
     }
-    targets = targets.slice(0, CALENDARS_QUERY_MAX);
+    if (targets.length > CALENDARS_QUERY_MAX) {
+      targets = targets.slice(0, CALENDARS_QUERY_MAX);
+      truncated = true;
+    }
 
     const timeMin = encodeURIComponent(new Date(from).toISOString());
     const timeMax = encodeURIComponent(new Date(to).toISOString());
     const events = [];
+    let outBytes = 32;
+    let budgetHit = false;
 
     for (const cal of targets) {
-      const path = `/calendars/${encodeURIComponent(cal.id)}/events?singleEvents=true&orderBy=startTime&timeMin=${timeMin}&timeMax=${timeMax}&maxResults=${EVENTS_PER_CALENDAR_MAX}`;
-      const data = await googleRequest(job, path);
-      const items = Array.isArray(data?.items) ? data.items : [];
-      for (const raw of items) {
-        const mapped = googleEventToSource(cal.id, raw, cal.writable);
-        if (mapped && mapped.end > from && mapped.start < to) {
-          events.push(mapped);
+      if (budgetHit) break;
+      let pageToken = "";
+      for (let page = 0; page < PAGES_MAX; page++) {
+        if (budgetHit) break;
+        const suffix = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : "";
+        const path = `/calendars/${encodeURIComponent(cal.id)}/events?singleEvents=true&orderBy=startTime&timeMin=${timeMin}&timeMax=${timeMax}&maxResults=${EVENTS_PER_CALENDAR_MAX}${suffix}`;
+        const data = await googleRequest(job, path);
+        const items = Array.isArray(data?.items) ? data.items : [];
+        for (const raw of items) {
+          const mapped = googleEventToSource(cal.id, raw, cal.writable);
+          if (mapped && mapped.end > from && mapped.start < to) {
+            const evBytes = UTF8.encode(JSON.stringify(mapped)).byteLength + 1;
+            if (outBytes + evBytes > OUTPUT_MAX_BYTES) {
+              truncated = true;
+              budgetHit = true;
+              break;
+            }
+            outBytes += evBytes;
+            events.push(mapped);
+          }
         }
+        if (budgetHit) break;
+        if (!data?.nextPageToken) break;
+        pageToken = data.nextPageToken;
+        if (page === PAGES_MAX - 1) truncated = true;
       }
     }
 
     events.sort((a, b) => a.start - b.start || b.end - a.end || (a.id < b.id ? -1 : 1));
-    return { events };
+    const out = { events };
+    if (truncated) out.truncated = true;
+    return out;
   }
 
   async add(input, job) {
     const calendarId = typeof input.calendar === "string" && input.calendar.trim() ? input.calendar.trim() : "primary";
     const body = sourceInputToGoogleBody(input, false);
-    const sendUpdates = sendUpdatesParam(input);
-    const created = await googleRequest(
-      job,
-      `/calendars/${encodeURIComponent(calendarId)}/events?sendUpdates=${sendUpdates}`,
-      { method: "POST", body, isWrite: true },
-    );
+    const deterministicId = deterministicGoogleEventId(job, { ...input, calendar: calendarId });
+    if (deterministicId) body.id = deterministicId;
+    const sendUpdates = sendUpdatesParam(input, "add");
+    let created;
+    try {
+      created = await googleRequest(
+        job,
+        `/calendars/${encodeURIComponent(calendarId)}/events?sendUpdates=${sendUpdates}`,
+        { method: "POST", body, isWrite: true },
+      );
+    } catch (err) {
+      // Idempotent retry: if a prior attempt created this run's deterministic ID
+      // before its response was received, verify the existing event matches our
+      // input before returning it (Council F8/O14/A19/S2).
+      if (err?.status === 409 && deterministicId) {
+        const fetched = await googleRequest(
+          job,
+          `/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(deterministicId)}`,
+        );
+        const candidate = googleEventToSource(calendarId, fetched, true);
+        if (!sameCreatedEvent(candidate, input)) throw err;
+        created = fetched;
+      } else {
+        throw err;
+      }
+    }
     const event = googleEventToSource(calendarId, created, true);
     if (!event) throw new Error("Google Calendar returned an unreadable event.");
     return { id: event.id, event };
@@ -328,21 +411,43 @@ export class App extends DurableObject {
 
   async change(input, job) {
     const { calendarId, eventId } = decodeEventId(input.id, input.calendar);
+    const merged = { ...input };
+    if (merged.start !== undefined && merged.end !== undefined && merged.end <= merged.start) {
+      throw new Error("end must be after start");
+    }
+    const needsExisting =
+      (merged.start !== undefined || merged.end !== undefined || merged.allDay !== undefined)
+      && (merged.start === undefined || merged.end === undefined || merged.allDay === undefined);
+    if (needsExisting) {
+      const existingRaw = await googleRequest(
+        job,
+        `/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}`,
+      );
+      const existing = googleEventToSource(calendarId, existingRaw, true);
+      if (!existing) throw new Error("Google Calendar event could not be read for partial update.");
+      if (merged.start === undefined) merged.start = existing.start;
+      if (merged.end === undefined) merged.end = existing.end;
+      if (merged.allDay === undefined) merged.allDay = existing.allDay;
+    }
+    // Validate the complete patch BEFORE moving across calendars (Council A18).
+    const body = sourceInputToGoogleBody(merged, true);
+    const sendUpdates = sendUpdatesParam(merged, "change");
+
     let targetCalendar = calendarId;
-    if (typeof input.calendar === "string" && input.calendar.trim() && input.calendar.trim() !== calendarId) {
-      const dest = input.calendar.trim();
+    if (typeof merged.calendar === "string" && merged.calendar.trim() && merged.calendar.trim() !== calendarId) {
+      const dest = merged.calendar.trim();
       await googleRequest(
         job,
-        `/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}/move?destination=${encodeURIComponent(dest)}&sendUpdates=${sendUpdatesParam(input)}`,
+        `/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(eventId)}/move?destination=${encodeURIComponent(dest)}&sendUpdates=${sendUpdates}`,
         { method: "POST", isWrite: true },
       );
       targetCalendar = dest;
     }
-    const body = sourceInputToGoogleBody(input, true);
+
     const updated = Object.keys(body).length > 0
       ? await googleRequest(
           job,
-          `/calendars/${encodeURIComponent(targetCalendar)}/events/${encodeURIComponent(eventId)}?sendUpdates=${sendUpdatesParam(input)}`,
+          `/calendars/${encodeURIComponent(targetCalendar)}/events/${encodeURIComponent(eventId)}?sendUpdates=${sendUpdates}`,
           { method: "PATCH", body, isWrite: true },
         )
       : await googleRequest(
@@ -356,7 +461,7 @@ export class App extends DurableObject {
 
   async remove(input, job) {
     const { calendarId, eventId } = decodeEventId(input.id, input.calendar);
-    const sendUpdates = sendUpdatesParam(input);
+    const sendUpdates = sendUpdatesParam(input, "remove");
     try {
       await googleRequest(
         job,
@@ -364,11 +469,9 @@ export class App extends DurableObject {
         { method: "DELETE", isWrite: true },
       );
       return { removed: 1 };
-    } catch (e) {
-      if (e?.status === 404 || e?.status === 410) {
-        return { removed: 0 };
-      }
-      throw e;
+    } catch (err) {
+      if (err?.status === 404 || err?.status === 410) return { removed: 0 };
+      throw err;
     }
   }
 }
