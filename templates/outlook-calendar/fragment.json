@@ -7,7 +7,8 @@
     "calendars": {
       "kind": "job",
       "role": "viewer",
-      "description": "Fetch Outlook / Microsoft 365 calendars live via Microsoft Graph through the lent MICROSOFT_TOKEN connection (no events stored in SQLite): {calendars: [{id, name, color, shown, writable}], capabilities: {create, update, delete}}.",
+      "ephemeral": true,
+      "description": "Fetch Outlook / Microsoft 365 calendars live via Microsoft Graph through the lent MICROSOFT_TOKEN connection (no events stored in SQLite; ephemeral output): {calendars: [{id, name, color, shown, writable}], capabilities: {create, update, delete}}.",
       "input": {
         "type": "object",
         "additionalProperties": false,
@@ -17,7 +18,8 @@
     "events": {
       "kind": "job",
       "role": "viewer",
-      "description": "Fetch live Outlook / Microsoft 365 events overlapping [from, to) in UTC epoch ms (at most 400 days) via Microsoft Graph calendarView, optionally filtered to calendar ids: {events: [{id, calendar, title, start, end, allDay, location, notes, attendees, writable}]}.",
+      "ephemeral": true,
+      "description": "Fetch live Outlook / Microsoft 365 events overlapping [from, to) in UTC epoch ms (at most 400 days) via Microsoft Graph calendarView, optionally filtered to calendar ids: {events: [{id, calendar, title, start, end, allDay, location, notes, attendees, writable}], truncated?: boolean}.",
       "input": {
         "type": "object",
         "additionalProperties": false,
@@ -36,6 +38,7 @@
     "add": {
       "kind": "job",
       "role": "editor",
+      "ephemeral": true,
       "description": "Create an event live in Outlook / Microsoft 365 (`calendar` defaults to the account's primary calendar). `start` and `end` are UTC epoch ms (`end > start`). Supplying `attendees` sends invitations from the lent Microsoft 365 account. Answers {id, event}.",
       "input": {
         "type": "object",
@@ -60,6 +63,7 @@
     "change": {
       "kind": "job",
       "role": "editor",
+      "ephemeral": true,
       "description": "Update an existing Outlook / Microsoft 365 event by composite `id` (`<calendarId>::<eventId>`); omitted fields stay unchanged. Answers {event}.",
       "input": {
         "type": "object",
@@ -85,6 +89,7 @@
     "remove": {
       "kind": "job",
       "role": "editor",
+      "ephemeral": true,
       "description": "Delete an Outlook / Microsoft 365 event by composite `id` (`<calendarId>::<eventId>`). Answers {removed}: 1, or 0 if it was already gone.",
       "input": {
         "type": "object",
@@ -93,30 +98,6 @@
         "properties": {
           "id": { "type": "string", "minLength": 1, "maxLength": 512 },
           "calendar": { "type": "string", "minLength": 1, "maxLength": 256 }
-        }
-      }
-    },
-    "preferences": {
-      "kind": "query",
-      "role": "viewer",
-      "description": "Local visibility preferences for sub-calendar IDs only (never stores external event data): {hidden: [calendarId, ...]}.",
-      "input": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {}
-      }
-    },
-    "set_calendar_shown": {
-      "kind": "mutation",
-      "role": "editor",
-      "description": "Persist whether an Outlook sub-calendar ID is shown by default in Schedules (stores only the calendar ID, never event data).",
-      "input": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["id", "shown"],
-        "properties": {
-          "id": { "type": "string", "minLength": 1, "maxLength": 256 },
-          "shown": { "type": "boolean" }
         }
       }
     }

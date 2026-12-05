@@ -4,8 +4,8 @@
 // Outlook / Microsoft 365 remains the sole source of record:
 // - Reads and writes go live to Microsoft Graph v1.0 through `job.fetch`
 //   and the owner's lent Microsoft 365 connection (`{{MICROSOFT_TOKEN}}`, FIN-1101).
-// - Zero external event data is mirrored, cached, or indexed in SQLite;
-//   the only local table stores sub-calendar hide/show preference IDs.
+// - Zero SQLite tables: job outputs are declared `ephemeral: true` so the
+//   platform scrubs `runs.output` after the short delivery window.
 import { DurableObject } from "cloudflare:workers";
 
 export const GRAPH_API = "https://graph.microsoft.com/v1.0";
@@ -13,10 +13,41 @@ export const AUTH_HEADER = "Bearer {{MICROSOFT_TOKEN}}";
 export const PREFER_UTC = 'outlook.timezone="UTC"';
 export const DAY_MS = 86_400_000;
 export const RANGE_MAX_MS = 400 * DAY_MS;
-export const CALENDARS_QUERY_MAX = 16;
-export const HIDDEN_MAX = 100;
+export const CALENDARS_QUERY_MAX = 32;
 export const EVENTS_PER_CALENDAR_MAX = 250;
+export const PAGES_MAX = 4;
+export const OUTPUT_MAX_BYTES = 900_000;
 
+const UTF8 = new TextEncoder();
+
+function stableHex128(text) {
+  const seeds = [0x811c9dc5, 0x9e3779b9, 0x85ebca6b, 0xc2b2ae35];
+  const primes = [0x01000193, 0x010001b5, 0x010001cb, 0x010001e3];
+  const bytes = UTF8.encode(String(text));
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    for (let k = 0; k < 4; k++) {
+      seeds[k] = Math.imul((seeds[k] ^ (b + k * 31)) >>> 0, primes[k]) >>> 0;
+      seeds[k] = ((seeds[k] << 13) | (seeds[k] >>> 19)) >>> 0;
+    }
+  }
+  return seeds.map((n) => (n >>> 0).toString(16).padStart(8, "0")).join("");
+}
+
+export function deterministicTransactionId(job, input = null) {
+  const scope = job?.runKey
+    ? `key:${job.runKey}`
+    : job?.run != null
+      ? `frag:${job?.fragment || ""}:run:${job.run}`
+      : null;
+  if (!scope) return null;
+  const cal = typeof input?.calendar === "string" && input.calendar.trim() ? input.calendar.trim() : "default";
+  const title = typeof input?.title === "string" ? input.title.trim() : "";
+  const seed = `${scope}|${cal}|${title}|${input?.start ?? 0}|${input?.end ?? 0}|${Boolean(input?.allDay)}`;
+  return `frag-${stableHex128(seed)}`;
+}
+
+const GRAPH_ORIGIN = new URL(GRAPH_API).origin;
 const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
 const DATE_PREFIX = /^(\d{4})-(\d{2})-(\d{2})/;
 const HAS_OFFSET = /(?:[zZ]|[+-]\d{2}:?\d{2})$/;
@@ -83,14 +114,13 @@ export function graphColorToHex(entry) {
   return undefined;
 }
 
-export function graphCalendarToSource(entry, hiddenSet = new Set()) {
+export function graphCalendarToSource(entry) {
   if (!entry || typeof entry !== "object" || typeof entry.id !== "string" || !entry.id) return null;
   const id = entry.id;
   const name = (typeof entry.name === "string" && entry.name.trim()) || id;
   const color = graphColorToHex(entry);
   const writable = entry.canEdit === true;
-  const shown = !hiddenSet.has(id);
-  const out = { id, name, shown, writable };
+  const out = { id, name, shown: true, writable };
   if (color) out.color = color;
   return out;
 }
@@ -147,23 +177,20 @@ export function sourceInputToGraphBody(input, isPatch = false) {
   }
   if (!isPatch || input.start !== undefined || input.end !== undefined || input.allDay !== undefined) {
     if (typeof input.start !== "number" || typeof input.end !== "number" || !Number.isFinite(input.start) || !Number.isFinite(input.end)) {
-      if (!isPatch || input.start !== undefined || input.end !== undefined) {
-        throw new Error("start and end must be UTC epoch milliseconds");
-      }
+      throw new Error("start and end must be UTC epoch milliseconds");
+    }
+    if (input.end <= input.start) throw new Error("end must be after start");
+    const allDay = !!input.allDay;
+    body.isAllDay = allDay;
+    if (allDay) {
+      const startDate = utcMsToDateOnly(input.start);
+      let endDate = utcMsToDateOnly(input.end);
+      if (endDate <= startDate) endDate = utcMsToDateOnly(input.start + DAY_MS);
+      body.start = { dateTime: `${startDate}T00:00:00`, timeZone: "UTC" };
+      body.end = { dateTime: `${endDate}T00:00:00`, timeZone: "UTC" };
     } else {
-      if (input.end <= input.start) throw new Error("end must be after start");
-      const allDay = !!input.allDay;
-      body.isAllDay = allDay;
-      if (allDay) {
-        const startDate = utcMsToDateOnly(input.start);
-        let endDate = utcMsToDateOnly(input.end);
-        if (endDate <= startDate) endDate = utcMsToDateOnly(input.start + DAY_MS);
-        body.start = { dateTime: `${startDate}T00:00:00`, timeZone: "UTC" };
-        body.end = { dateTime: `${endDate}T00:00:00`, timeZone: "UTC" };
-      } else {
-        body.start = { dateTime: new Date(input.start).toISOString().replace(/Z$/, ""), timeZone: "UTC" };
-        body.end = { dateTime: new Date(input.end).toISOString().replace(/Z$/, ""), timeZone: "UTC" };
-      }
+      body.start = { dateTime: new Date(input.start).toISOString().replace(/Z$/, ""), timeZone: "UTC" };
+      body.end = { dateTime: new Date(input.end).toISOString().replace(/Z$/, ""), timeZone: "UTC" };
     }
   }
   if (input.location !== undefined) {
@@ -208,7 +235,19 @@ export function graphErrorMessage(status, text, isWrite = false) {
   return `Microsoft Graph answered HTTP ${status}.`;
 }
 
-async function graphRequest(job, path, { method = "GET", body = null, isWrite = false } = {}) {
+function nextLinkToUrl(nextLink) {
+  if (typeof nextLink !== "string" || !nextLink.trim()) return null;
+  try {
+    const parsed = new URL(nextLink, GRAPH_API);
+    if (parsed.origin !== GRAPH_ORIGIN) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
+async function graphRequest(job, pathOrUrl, { method = "GET", body = null, isWrite = false } = {}) {
+  const url = pathOrUrl.startsWith("https://") ? pathOrUrl : `${GRAPH_API}${pathOrUrl}`;
   const headers = {
     authorization: AUTH_HEADER,
     prefer: PREFER_UTC,
@@ -218,7 +257,7 @@ async function graphRequest(job, path, { method = "GET", body = null, isWrite = 
     headers["content-type"] = "application/json";
     init.body = JSON.stringify(body);
   }
-  const resp = await job.fetch(`${GRAPH_API}${path}`, init);
+  const resp = await job.fetch(url, init);
   if (resp.status >= 200 && resp.status < 300) {
     if (resp.status === 204) return null;
     const text = resp.text();
@@ -236,45 +275,30 @@ function eventPath(calendarId, eventId = null) {
   return eventId ? `${base}/${encodeURIComponent(eventId)}` : base;
 }
 
+async function listAllCalendars(job) {
+  const items = [];
+  let url = "/me/calendars?$top=250&$select=id,name,hexColor,color,canEdit,isDefaultCalendar";
+  let truncated = false;
+  for (let page = 0; page < PAGES_MAX && url; page++) {
+    const data = await graphRequest(job, url);
+    if (Array.isArray(data?.value)) items.push(...data.value);
+    const next = nextLinkToUrl(data?.["@odata.nextLink"]);
+    if (!next) break;
+    url = next;
+    if (page === PAGES_MAX - 1) truncated = true;
+  }
+  return { calendars: items.map(graphCalendarToSource).filter(Boolean), truncated };
+}
+
 export class App extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
-    // Stores ONLY sub-calendar hide/show preference IDs; zero external event data.
-    ctx.storage.sql.exec(
-      "CREATE TABLE IF NOT EXISTS hidden_calendars (id TEXT PRIMARY KEY)",
-    );
-  }
-
-  preferences() {
-    const rows = this.ctx.storage.sql.exec("SELECT id FROM hidden_calendars ORDER BY id").toArray();
-    return { hidden: rows.map((r) => r.id) };
-  }
-
-  set_calendar_shown({ id, shown }) {
-    const clean = typeof id === "string" ? id.trim() : "";
-    if (!clean) throw new Error("calendar id is required");
-    if (shown) {
-      this.ctx.storage.sql.exec("DELETE FROM hidden_calendars WHERE id = ?", clean);
-    } else {
-      const count = this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM hidden_calendars").one().n;
-      if (count >= HIDDEN_MAX) throw new Error(`at most ${HIDDEN_MAX} hidden calendars`);
-      this.ctx.storage.sql.exec("INSERT OR IGNORE INTO hidden_calendars (id) VALUES (?)", clean);
-    }
-    return { id: clean, shown: !!shown };
   }
 
   async calendars(_input, job) {
-    const prefs = await job.call("preferences", {});
-    const hiddenSet = new Set(Array.isArray(prefs?.hidden) ? prefs.hidden : []);
-    const data = await graphRequest(job, "/me/calendars?$top=250&$select=id,name,hexColor,color,canEdit,isDefaultCalendar");
-    const items = Array.isArray(data?.value) ? data.value : [];
-    const calendars = [];
-    for (const item of items) {
-      const mapped = graphCalendarToSource(item, hiddenSet);
-      if (mapped) calendars.push(mapped);
-    }
+    const { calendars, truncated } = await listAllCalendars(job);
     const anyWritable = calendars.some((c) => c.writable);
-    return {
+    const out = {
       calendars,
       capabilities: {
         create: anyWritable,
@@ -282,6 +306,8 @@ export class App extends DurableObject {
         delete: anyWritable,
       },
     };
+    if (truncated) out.truncated = true;
+    return out;
   }
 
   async events({ from, to, calendars: requested }, job) {
@@ -292,45 +318,66 @@ export class App extends DurableObject {
       throw new Error("date range is at most 400 days");
     }
 
-    const prefs = await job.call("preferences", {});
-    const hiddenSet = new Set(Array.isArray(prefs?.hidden) ? prefs.hidden : []);
-    const listData = await graphRequest(job, "/me/calendars?$top=250&$select=id,name,hexColor,color,canEdit,isDefaultCalendar");
-    const allCals = (Array.isArray(listData?.value) ? listData.value : [])
-      .map((item) => graphCalendarToSource(item, hiddenSet))
-      .filter(Boolean);
+    const { calendars: allCals, truncated: calListTruncated } = await listAllCalendars(job);
+    let truncated = calListTruncated;
 
     let targets;
-    if (Array.isArray(requested) && requested.length > 0) {
+    if (Array.isArray(requested)) {
       const want = new Set(requested);
       targets = allCals.filter((c) => want.has(c.id));
     } else {
       targets = allCals.filter((c) => c.shown);
     }
-    targets = targets.slice(0, CALENDARS_QUERY_MAX);
+    if (targets.length > CALENDARS_QUERY_MAX) {
+      targets = targets.slice(0, CALENDARS_QUERY_MAX);
+      truncated = true;
+    }
 
     const startDateTime = encodeURIComponent(new Date(from).toISOString());
     const endDateTime = encodeURIComponent(new Date(to).toISOString());
     const events = [];
+    let outBytes = 32;
+    let budgetHit = false;
 
     for (const cal of targets) {
-      const path = `/me/calendars/${encodeURIComponent(cal.id)}/calendarView?startDateTime=${startDateTime}&endDateTime=${endDateTime}&$top=${EVENTS_PER_CALENDAR_MAX}&$select=id,subject,start,end,isAllDay,isCancelled,location,bodyPreview,body,attendees,type`;
-      const data = await graphRequest(job, path);
-      const items = Array.isArray(data?.value) ? data.value : [];
-      for (const raw of items) {
-        const mapped = graphEventToSource(cal.id, raw, cal.writable);
-        if (mapped && mapped.end > from && mapped.start < to) {
-          events.push(mapped);
+      if (budgetHit) break;
+      let url = `/me/calendars/${encodeURIComponent(cal.id)}/calendarView?startDateTime=${startDateTime}&endDateTime=${endDateTime}&$top=${EVENTS_PER_CALENDAR_MAX}&$select=id,subject,start,end,isAllDay,isCancelled,location,bodyPreview,body,attendees,type`;
+      for (let page = 0; page < PAGES_MAX && url; page++) {
+        if (budgetHit) break;
+        const data = await graphRequest(job, url);
+        const items = Array.isArray(data?.value) ? data.value : [];
+        for (const raw of items) {
+          const mapped = graphEventToSource(cal.id, raw, cal.writable);
+          if (mapped && mapped.end > from && mapped.start < to) {
+            const evBytes = UTF8.encode(JSON.stringify(mapped)).byteLength + 1;
+            if (outBytes + evBytes > OUTPUT_MAX_BYTES) {
+              truncated = true;
+              budgetHit = true;
+              break;
+            }
+            outBytes += evBytes;
+            events.push(mapped);
+          }
         }
+        if (budgetHit) break;
+        const next = nextLinkToUrl(data?.["@odata.nextLink"]);
+        if (!next) break;
+        url = next;
+        if (page === PAGES_MAX - 1) truncated = true;
       }
     }
 
     events.sort((a, b) => a.start - b.start || b.end - a.end || (a.id < b.id ? -1 : 1));
-    return { events };
+    const out = { events };
+    if (truncated) out.truncated = true;
+    return out;
   }
 
   async add(input, job) {
     const calendarId = typeof input.calendar === "string" && input.calendar.trim() ? input.calendar.trim() : "default";
     const body = sourceInputToGraphBody(input, false);
+    const txId = deterministicTransactionId(job, { ...input, calendar: calendarId });
+    if (txId) body.transactionId = txId;
     const created = await graphRequest(job, eventPath(calendarId), { method: "POST", body, isWrite: true });
     const event = graphEventToSource(calendarId, created, true);
     if (!event) throw new Error("Microsoft Graph returned an unreadable event.");
@@ -340,13 +387,27 @@ export class App extends DurableObject {
   async change(input, job) {
     const { calendarId, eventId } = decodeEventId(input.id, input.calendar);
     if (typeof input.calendar === "string" && input.calendar.trim() && input.calendar.trim() !== calendarId) {
-      throw new Error("Microsoft Graph does not move events between calendars in place; create a new event in the target calendar instead.");
+      throw new Error("Moving an existing event between Outlook calendars is not supported by Microsoft Graph.");
     }
-    const body = sourceInputToGraphBody(input, true);
-    const path = eventPath(calendarId, eventId);
+    const merged = { ...input };
+    if (merged.start !== undefined && merged.end !== undefined && merged.end <= merged.start) {
+      throw new Error("end must be after start");
+    }
+    const needsExisting =
+      (merged.start !== undefined || merged.end !== undefined || merged.allDay !== undefined)
+      && (merged.start === undefined || merged.end === undefined || merged.allDay === undefined);
+    if (needsExisting) {
+      const existingRaw = await graphRequest(job, eventPath(calendarId, eventId));
+      const existing = graphEventToSource(calendarId, existingRaw, true);
+      if (!existing) throw new Error("Outlook event could not be read for partial update.");
+      if (merged.start === undefined) merged.start = existing.start;
+      if (merged.end === undefined) merged.end = existing.end;
+      if (merged.allDay === undefined) merged.allDay = existing.allDay;
+    }
+    const body = sourceInputToGraphBody(merged, true);
     const updated = Object.keys(body).length > 0
-      ? await graphRequest(job, path, { method: "PATCH", body, isWrite: true })
-      : await graphRequest(job, path);
+      ? await graphRequest(job, eventPath(calendarId, eventId), { method: "PATCH", body, isWrite: true })
+      : await graphRequest(job, eventPath(calendarId, eventId));
     const event = graphEventToSource(calendarId, updated, true);
     if (!event) throw new Error("Microsoft Graph returned an unreadable event.");
     return { event };
@@ -357,11 +418,9 @@ export class App extends DurableObject {
     try {
       await graphRequest(job, eventPath(calendarId, eventId), { method: "DELETE", isWrite: true });
       return { removed: 1 };
-    } catch (e) {
-      if (e?.status === 404 || e?.status === 410) {
-        return { removed: 0 };
-      }
-      throw e;
+    } catch (err) {
+      if (err?.status === 404 || err?.status === 410) return { removed: 0 };
+      throw err;
     }
   }
 }
