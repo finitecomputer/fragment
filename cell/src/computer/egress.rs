@@ -635,10 +635,12 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str,
     let status = sent.as_ref().ok().map(Response::status_code);
     // one line per swap (lesson 14), naming the providers, never a tag or a value
     if !plan.is_empty() {
-        let names: Vec<String> = plan.wanted.iter().map(Placeholder::named).collect();
-        // counted, its credentials by their providers (a tag elided: no
-        // one's); where it went only while its owner lets Finite diagnose it
-        // (FIN-1108)
+        // its credentials by their catalog providers (a tag elided: no
+        // one's); a Vault secret's name is its owner's, so it is counted as
+        // `vault`, unnamed (Codex on FIN-1108's cut 3b)
+        let names: Vec<String> = plan.wanted.iter().map(|p| if vault_s(cfg, p) { "vault".to_string() } else { p.named() }).collect();
+        // counted; where it went only while its owner lets Finite diagnose
+        // it (FIN-1108)
         crate::diagnose::line(diagnose, js::now_ms(), json!({ "egress": "swap", "method": method.as_ref(), "credentials": names, "status": status, "grantsMs": grants_ms, "ownMs": own_ms }), json!({ "computer": computer, "host": host }));
     }
     // what each key's charges read (FIN-616): a header as its vendor sent
