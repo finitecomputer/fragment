@@ -327,3 +327,15 @@ impl Call for DismissNoticeCall {
     const PATH: &'static str = "/notices/dismiss";
     type Answer = ();
 }
+
+/// `POST /notices/forget`: silently drop stale read-only notice acknowledgements
+/// matching their observed `read_at` (never touching dismissals or newer reads).
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ForgetNoticeAcksCall {
+    pub stale: Vec<fragment_core::notice::StaleAck>,
+}
+
+impl Call for ForgetNoticeAcksCall {
+    const PATH: &'static str = "/notices/forget";
+    type Answer = ();
+}

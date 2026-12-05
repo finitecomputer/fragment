@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 220" width="640" height="220" role="img" aria-label="Product announcement in the notification bell linking straight to Settings → Connections">
+  <rect width="640" height="220" fill="#212121"/>
+
+  <rect x="110" y="24" width="420" height="172" rx="14" fill="#171615" stroke="rgba(255,255,255,0.16)" stroke-width="1"/>
+  <text x="130" y="50" fill="#ececec" font-family="'Funnel Sans', ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13.5" font-weight="600">Notifications</text>
+  <text x="510" y="50" text-anchor="end" fill="#8ab4ff" font-family="'Funnel Sans', ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12" font-weight="500">Mark all read</text>
+  <line x1="111" y1="63" x2="529" y2="63" stroke="rgba(255,255,255,0.085)" stroke-width="1"/>
+
+  <rect x="111" y="64" width="418" height="118" fill="#8ab4ff" fill-opacity="0.045"/>
+  <circle cx="130" cy="86" r="3" fill="#8ab4ff"/>
+  <text x="144" y="90" fill="#ececec" font-family="'Funnel Sans', ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13.5" font-weight="600">New connection: Linear</text>
+  <path d="M502 82l7 7m0-7l-7 7" stroke="#706d69" stroke-width="1.5" stroke-linecap="round"/>
+  <text x="144" y="111" fill="#a6a19d" font-family="'Funnel Sans', ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12.5">Let your agents triage issues and follow pull</text>
+  <text x="144" y="128" fill="#a6a19d" font-family="'Funnel Sans', ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12.5">requests directly from Settings.</text>
+
+  <rect x="144" y="142" width="112" height="28" rx="14" fill="#ececec"/>
+  <text x="200" y="160" text-anchor="middle" fill="#212121" font-family="'Funnel Sans', ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12" font-weight="600">Connections</text>
+</svg>

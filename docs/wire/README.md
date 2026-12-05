@@ -85,14 +85,33 @@ A signer's list of the fragments they hold a role on, and their own view of each
 
 What the platform tells a person, each in its own words, with what they may do about it.
 
+#### `notices.dismiss`
+
+`POST /api/notices/dismiss`: Dismiss a dismissible notice for the signed-in person.
+
+- Credentials: NIP-98, the shell's session
+- Body: [`DismissNotice`](#dismissnotice)
+- Answer: [`Done`](#done)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`
+
 #### `notices.list`
 
 `GET /api/notices`: What the signer is told now, the most pressing first: each owner's notices, in the server's words, with their actions.
 
 - Credentials: NIP-98, the shell's session
 - Query `field` (`string`, optional): `1`: the client draws a notice's `field`, and every word of a notice before its actions (the shell's band). Otherwise a Vault ask's card comes with Open (its own page) in place of its field and its Save or Allow.
+- Query `bell` (`string`, optional): `1`: include `quiet: true` bell-only notices (low-credit warnings, quiet operator broadcasts) in addition to top-band notices.
 - Answer: [`NoticeList`](#noticelist)
 - Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`
+
+#### `notices.read`
+
+`POST /api/notices/read`: Mark one or more notice IDs as read for the signed-in person.
+
+- Credentials: NIP-98, the shell's session
+- Body: [`MarkNoticesRead`](#marknoticesread)
+- Answer: [`Done`](#done)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`
 
 ### search
 
@@ -549,6 +568,14 @@ out.
 | `files` | `integer` | required | Files at main. |
 | `members` | `integer` | required | Its members. |
 
+### `DismissNotice`
+
+in, closed. `POST /api/notices/dismiss`: dismiss a dismissible notice.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `id` | `string` | required |  |
+
 ### `Docked`
 
 out. Its answer: the fragment, and whether it is on their dock now.
@@ -900,6 +927,14 @@ both. `manifest.json`, as the mover writes it beside the zip (last).
 out. How a retired old agent is marked on the old platform.
 
 Values: `migrated`, `archived`.
+
+### `MarkNoticesRead`
+
+in, closed. `POST /api/notices/read`: mark these notice IDs as read in the bell.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `ids` | `array` of `string` | required |  |
 
 ### `Member`
 

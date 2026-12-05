@@ -417,10 +417,23 @@ impl Route for SetFragmentCap {
     type Answer = Done;
 }
 
+/// Internal answer of `LedgerCell`'s `NoticesOf` (`/notices`): the ledger's
+/// notices, whether the person's ledger is currently a guest (`permit::guest`),
+/// and durable freshness watermarks (`credit_at`, `spending_at`) so escalated
+/// or recurred notices arrive unread even across transient failures.
+#[derive(Serialize, Deserialize)]
+pub struct LedgerNotices {
+    pub notices: NoticeList,
+    pub guest: bool,
+    #[serde(default)]
+    pub credit_at: Option<i64>,
+    #[serde(default)]
+    pub spending_at: Option<i64>,
+}
+
 impl Route for NoticesOf {
     const PATH: &'static str = "/notices";
-    /// Joined as bytes with the other owners' (`notices.rs`): read by no one.
-    type Answer = NoticeList;
+    type Answer = LedgerNotices;
 }
 
 impl Route for Status {
@@ -955,11 +968,27 @@ impl LedgerCell {
             return;
         }
         let Ok(Some(payer)) = self.meta("payer") else { return };
-        *self.told.borrow_mut() = Some(said.clone());
         let Some(Payer::Person(person)) = Payer::parse(&payer) else { return };
-        if !core::said::news(self.meta("told").ok().flatten().as_deref(), &said) || self.set_meta("told", &said).is_err() {
+        let prev = self.meta("told").ok().flatten();
+        if !core::said::news(prev.as_deref(), &said) {
+            *self.told.borrow_mut() = Some(said);
             return;
         }
+        // Persist freshness watermarks before `told` (and cache `self.told` only
+        // after all writes succeed) so a failed watermark write always retries.
+        // Compare against `wall_now` because `spending`'s `until.at` is in wall time.
+        let wall_now = js::now_ms();
+        let (credit_fresh, spending_fresh) = core::said::ledger_fresh_notices(prev.as_deref(), &said, wall_now);
+        if credit_fresh && self.set_meta("credit_at", &wall_now.to_string()).is_err() {
+            return;
+        }
+        if spending_fresh && self.set_meta("spending_at", &wall_now.to_string()).is_err() {
+            return;
+        }
+        if self.set_meta("told", &said).is_err() {
+            return;
+        }
+        *self.told.borrow_mut() = Some(said);
         crate::principal::tell_later(&self.state, &self.env, vec![person], "ledger.told-failed");
     }
 
@@ -1086,14 +1115,18 @@ impl LedgerCell {
                 let offset = self.offset_ms()?;
                 let now = js::now_ms() + offset;
                 let rows: Vec<Json> = self.sql().exec("SELECT ledger AS value FROM head WHERE id = 1", None)?.to_array()?;
-                let notices = match (Payer::parse(&payer), rows.into_iter().next()) {
+                let (notices, guest) = match (Payer::parse(&payer), rows.into_iter().next()) {
                     (Some(Payer::Person(_)), Some(row)) => {
                         let ledger: Ledger = crate::json_text(&row.value).map_err(|e| CellError::host(format!("the ledger's head does not read as it was written: {e}")))?;
-                        ledger.said(now, self.cfg.stripe().is_ok(), spending(&SqlStore::new(self.sql()), now, offset))
+                        let guest = ledger.is_guest(now);
+                        let notices = ledger.said(now, self.cfg.stripe().is_ok(), spending(&SqlStore::new(self.sql()), now, offset));
+                        (notices, guest)
                     }
-                    _ => vec![],
+                    _ => (vec![], self.cfg.default_plan == Plan::Guest),
                 };
-                reply(NoticeList { notices, changelog: None })
+                let credit_at = self.meta("credit_at").ok().flatten().and_then(|s| s.parse::<i64>().ok());
+                let spending_at = self.meta("spending_at").ok().flatten().and_then(|s| s.parse::<i64>().ok());
+                reply(LedgerNotices { notices: NoticeList { notices, changelog: None }, guest, credit_at, spending_at })
             }
             OrgStatus::PATH => {
                 let OrgStatus {} = decode(&body)?;

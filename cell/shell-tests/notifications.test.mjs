@@ -60,10 +60,10 @@ function makeNode(tag, cls = "", text = "") {
       return node.children.some((c) => c.contains?.(other));
     },
     closest: (sel) => {
-      const tags = sel.split(",").map((s) => s.trim().toUpperCase());
+      const parts = sel.split(",").map((s) => s.trim());
       let cur = node;
       while (cur) {
-        if (tags.includes(cur.tagName)) return cur;
+        if (parts.some((p) => (p.startsWith(".") ? cur.classList.contains(p.slice(1)) : cur.tagName === p.toUpperCase()))) return cur;
         cur = cur.parentNode;
       }
       return null;
@@ -85,11 +85,46 @@ function makeNode(tag, cls = "", text = "") {
       listeners.set(type, list);
     },
     click(target = node) {
-      const ev = { target, stopPropagation() {}, preventDefault() {} };
+      const path = [];
+      let cur = target;
+      while (cur) {
+        path.push(cur);
+        cur = cur.parentNode;
+      }
+      let stopped = false;
+      const ev = {
+        target,
+        stopPropagation() { stopped = true; },
+        preventDefault() {},
+        composedPath: () => path,
+      };
       if (typeof node.onclick === "function") node.onclick(ev);
       for (const fn of listeners.get("click") ?? []) fn(ev);
+      if (!stopped) {
+        for (const fn of globalThis.document?._listeners?.get("click") ?? []) fn(ev);
+      }
     },
-    focus() {},
+    focus() {
+      // Model real browser behavior: disabled buttons cannot receive focus.
+      if (node.disabled) return;
+      if (globalThis.document) globalThis.document.activeElement = node;
+    },
+    keydown(key) {
+      const ev = { key, target: node, preventDefault() {} };
+      for (const fn of listeners.get("keydown") ?? []) fn(ev);
+    },
+    querySelector(sel) {
+      const idMatch = sel.match(/\.notif-item\[data-id="([^"]+)"\]/);
+      if (idMatch) return findAll(node, (n) => n.classList.contains("notif-item") && n.dataset.id === idMatch[1])[0] ?? null;
+      const roleMatch = sel.match(/\[data-focus-role="([^"]+)"\]/);
+      if (roleMatch) return findAll(node, (n) => n.dataset.focusRole === roleMatch[1])[0] ?? null;
+      return findAll(node, (n) => {
+        if (sel.includes("button") && n.tagName === "BUTTON") return true;
+        if (sel.includes("a") && n.tagName === "A") return true;
+        if (sel.includes("[tabindex") && n.getAttribute("tabindex") !== null) return true;
+        return false;
+      })[0] ?? null;
+    },
   };
   return node;
 }
@@ -104,11 +139,18 @@ function withFakeDom(fn) {
   const prevDoc = globalThis.document;
   const prevWidth = globalThis.innerWidth;
   globalThis.innerWidth = 1280;
+  const docListeners = new Map();
   globalThis.document = {
     hidden: false,
+    activeElement: null,
+    _listeners: docListeners,
     createElement: (tag) => makeNode(tag),
     createElementNS: (_ns, tag) => makeNode(tag),
-    addEventListener: () => {},
+    addEventListener: (type, fn) => {
+      const list = docListeners.get(type) ?? [];
+      list.push(fn);
+      docListeners.set(type, list);
+    },
   };
   return Promise.resolve()
     .then(fn)
@@ -175,18 +217,19 @@ test("createNotifications syncs sidebar toggle badge, routes Vault field actions
     assert.equal(toggleBadge.hidden, false);
     assert.equal(toggleButton.getAttribute("aria-label"), "Show sidebar (2 unread notifications)");
 
-    // Open popover: non-quiet notice shows Banner pill, quiet notice does not.
-    // All unread -> no Unread/Earlier section headers yet.
+    // Open popover: focuses first control, no internal "Banner" pill,
+    // and all unread -> no Unread/Earlier section headers yet.
     bell.toggle();
-    const pills = findAll(popover, (n) => n.classList.contains("notif-pill"));
-    assert.equal(pills.length, 1);
-    assert.equal(pills[0].textContent, "Banner");
+    assert.equal(findAll(popover, (n) => n.classList.contains("notif-pill")).length, 0);
     assert.equal(findAll(popover, (n) => n.classList.contains("notif-section")).length, 0);
+    assert.ok(popover.contains(globalThis.document.activeElement), "opening moves focus into popover");
 
     // Click unread plain broadcast row directly -> marks it read optimistically,
+    // stays OPEN even though the row was re-rendered and detached before document click ran,
     // and mixed read/unread list now splits into Unread and Earlier sections.
     const plainRow = findAll(popover, (n) => n.dataset.id === "announce:1")[0];
     plainRow.click(plainRow);
+    assert.equal(bell.isOpen(), true, "clicking unread row must keep popover open");
     assert.equal(badge.textContent, "1");
     assert.equal(toggleBadge.textContent, "1");
     assert.deepEqual(
@@ -268,12 +311,108 @@ test("createNotifications skips background refresh when signed out and chunks >1
     pollCb?.();
     assert.equal(refreshes, 0);
 
-    // Mark all read on 125 items splits into 100 + 25 batches.
+    // Mark all read on 125 items splits into 100 + 25 batches and keeps popover open.
     bell.toggle();
     const markAll = findAll(popover, (n) => n.classList.contains("notif-mark-all"))[0];
     markAll.click();
+    assert.equal(bell.isOpen(), true, "clicking Mark all read keeps popover open");
     await new Promise((r) => setTimeout(r, 0));
     assert.deepEqual(batches, [100, 25]);
+    bell.dispose();
+  });
+});
+
+test("createNotifications renders full Vault detail before Allow and keeps failed quiet actions visible with retry", async () => {
+  await withFakeDom(async () => {
+    const el = (tag, cls, text) => makeNode(tag, cls || "", text ?? "");
+    const button = makeNode("button");
+    const badge = makeNode("span");
+    const popover = makeNode("div");
+    popover.hidden = true;
+    const errors = new Map();
+    const pending = new Set();
+    let actResult = false;
+    const current = [
+      {
+        id: "vault_ask:abc",
+        kind: "vault_ask",
+        quiet: false,
+        read: false,
+        dismissible: false,
+        title: "Scout asks to use github",
+        text: "Need GitHub access for PR reviews.",
+        detail: "You already keep github for api.github.com. Allowing shares it with Scout and sends it to uploads.github.com too.",
+        actions: [{ label: "Allow", post: "/api/vault/asks/abc", body: { allow: true } }],
+      },
+      {
+        id: "credit_low:2026-12",
+        kind: "credit_low",
+        quiet: true,
+        read: false,
+        dismissible: true,
+        title: "Running low on credit",
+        text: "You have $20 or less left.",
+        actions: [{ label: "Buy $25 of credit", post: "/api/billing/packs", body: {} }],
+      },
+    ];
+    let bell = null;
+    bell = createNotifications({
+      button,
+      badge,
+      popover,
+      el,
+      api: async () => ({ ok: true }),
+      notices: () => current,
+      changelog: () => null,
+      act: async (n) => {
+        pending.add(n.id);
+        bell.render();
+        await Promise.resolve();
+        pending.delete(n.id);
+        if (!actResult) errors.set(n.id, "Card declined. Try again.");
+        else errors.delete(n.id);
+        bell.render();
+        return actResult;
+      },
+      noticeError: (id) => errors.get(id) ?? "",
+      noticePending: (id) => pending.has(id),
+      openLink: () => false,
+      load: async () => bell.render(),
+      timers: { setInterval: () => 1, clearInterval: () => {} },
+      now: () => 1_700_000_000_000,
+    });
+    bell.toggle();
+    const vaultRow = findAll(popover, (n) => n.dataset.id === "vault_ask:abc")[0];
+    const detail = findAll(vaultRow, (n) => n.classList.contains("notif-detail"))[0];
+    assert.ok(detail?.textContent.includes("uploads.github.com"), "platform-authored Vault detail shown before Allow");
+
+    // Failed quiet POST action keeps popover open, holds focus on popover while
+    // button is disabled, and restores focus to the retry button once re-enabled.
+    const buyBtn = findAll(popover, (n) => n.tagName === "BUTTON" && n.textContent === "Buy $25 of credit")[0];
+    buyBtn.focus();
+    buyBtn.click();
+    assert.equal(globalThis.document.activeElement, popover, "pending disabled button holds focus on dialog");
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(bell.isOpen(), true, "popover stays open when quiet POST action fails");
+    const errEl = findAll(popover, (n) => n.classList.contains("notif-item-error"))[0];
+    assert.equal(errEl?.textContent, "Card declined. Try again.");
+    const retryBtn = findAll(popover, (n) => n.tagName === "BUTTON" && n.textContent === "Buy $25 of credit")[0];
+    assert.equal(globalThis.document.activeElement, retryBtn, "retry button regains focus once re-enabled");
+
+    // Marking an unread row read via Enter keeps focus on the read row (never jumps onto an action button).
+    const vaultBefore = findAll(popover, (n) => n.dataset.id === "vault_ask:abc")[0];
+    vaultBefore.focus();
+    vaultBefore.keydown("Enter");
+    const vaultAfter = findAll(popover, (n) => n.dataset.id === "vault_ask:abc")[0];
+    assert.equal(globalThis.document.activeElement, vaultAfter, "focus stays on the read row, never jumps onto Allow");
+    assert.equal(vaultAfter.getAttribute("tabindex"), "-1");
+
+    // Retry succeeds -> closes popover.
+    actResult = true;
+    const retryBtn2 = findAll(popover, (n) => n.tagName === "BUTTON" && n.textContent === "Buy $25 of credit")[0];
+    retryBtn2.click();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(bell.isOpen(), false, "popover closes once quiet POST action succeeds");
     bell.dispose();
   });
 });

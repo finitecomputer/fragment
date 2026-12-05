@@ -5,7 +5,7 @@
 //! told here.
 
 use fragment_proto::ledger::{Plan, Standing, Why};
-use fragment_proto::notice::{Notice, NoticeAction, NoticeLevel, Until};
+use fragment_proto::notice::{Notice, NoticeAction, NoticeLevel, NoticeList, Until};
 use serde_json::{Map, Value};
 
 use crate::ledger::{SEAT_ALWAYS_ON_INCLUDED, SEAT_INCLUDED};
@@ -99,7 +99,7 @@ pub fn spending_step(micros: i64) -> Option<i64> {
 pub fn spending(micros: i64, until_ms: Option<i64>) -> Option<Notice> {
     let over = spending_step(micros)?;
     Some(Notice {
-        id: "spending".into(),
+        id: format!("spending:{over}"),
         kind: "spending".into(),
         level: NoticeLevel::Info,
         title: format!("Your agents spent over {} on tools in the last hour", usd(over)),
@@ -153,6 +153,33 @@ pub fn news(kept: Option<&str>, now: &str) -> bool {
     kept != Some(now)
 }
 
+/// Reports which recurring ledger notice kinds (`credit`, `spending`) became
+/// materially new between `kept` and `now` (both serialized `NoticeList`s from
+/// `Ledger::told_key`):
+/// - `credit_fresh`: `"credit"` appeared or changed `(level, title, text)` (e.g.
+///   `AgentsStopped` → `ReadOnly`).
+/// - `spending_fresh`: a `"spending:*"` notice appeared, changed step, or
+///   recurred after its prior `until.at <= now_ms` expiry without an observed gap.
+pub fn ledger_fresh_notices(kept: Option<&str>, now: &str, now_ms: i64) -> (bool, bool) {
+    let parse = |s: &str| -> Vec<Notice> {
+        serde_json::from_str::<NoticeList>(s).map(|l| l.notices).unwrap_or_default()
+    };
+    let prev = kept.map(parse).unwrap_or_default();
+    let cur = parse(now);
+    let cur_credit = cur.iter().find(|n| n.id == "credit").map(|n| (n.level, n.title.as_str(), n.text.as_deref()));
+    let prev_credit = prev.iter().find(|n| n.id == "credit").map(|n| (n.level, n.title.as_str(), n.text.as_deref()));
+    let credit_fresh = cur_credit.is_some() && cur_credit != prev_credit;
+
+    let cur_spend = cur.iter().find(|n| n.id.starts_with("spending:"));
+    let prev_spend = prev.iter().find(|n| n.id.starts_with("spending:"));
+    let spending_fresh = match (prev_spend, cur_spend) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(old), Some(new)) => old.id != new.id || old.until.as_ref().is_some_and(|u| u.at <= now_ms),
+    };
+    (credit_fresh, spending_fresh)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,9 +213,10 @@ mod tests {
         assert!(spending(SPENDING_MICROS - 1, Some(1)).is_none());
         let told = spending(12_340_000, Some(9_000)).expect("past $10");
         assert_eq!(told.until, Some(Until { at: 9_000, said: "It clears".into() }), "gone as its spend ages out");
-        assert_eq!((told.id.as_str(), told.kind.as_str(), told.level, told.title.as_str()), ("spending", "spending", NoticeLevel::Info, "Your agents spent over $10 on tools in the last hour"));
+        assert_eq!((told.id.as_str(), told.kind.as_str(), told.level, told.title.as_str()), ("spending:10000000", "spending", NoticeLevel::Info, "Your agents spent over $10 on tools in the last hour"));
         assert!(told.actions.is_empty() && !told.must_answer);
         assert_eq!(spending(12_340_000, Some(9_000)), spending(19_000_000, Some(9_000)), "the same step, the same words: told once");
+        assert_ne!(spending(5_000_000, None).unwrap().id, told.id, "each doubling step gets its own notice id");
     }
 
     #[test]
@@ -201,6 +229,17 @@ mod tests {
         let over = standing(Standing::ReadOnly { why: Why::Overdrawn }, false).expect("past the overdraft is told");
         assert_eq!(over.title, "Your fragments are read-only, and your agents are stopped");
         assert!(over.actions.is_empty(), "no pack where they may not buy one");
+        let list_json = |notices: Vec<Notice>| serde_json::to_string(&NoticeList { notices, changelog: None }).unwrap();
+        let stopped_json = list_json(vec![out]);
+        let over_json = list_json(vec![over]);
+        let empty_json = list_json(vec![]);
+        let spend5_old = list_json(vec![spending(5_000_000, Some(10_000)).unwrap()]);
+        let spend5_new = list_json(vec![spending(5_000_000, Some(90_000)).unwrap()]);
+        assert_eq!(ledger_fresh_notices(Some(&stopped_json), &over_json, 50_000), (true, false), "escalating stopped -> read-only marks credit fresh");
+        assert_eq!(ledger_fresh_notices(Some(&stopped_json), &stopped_json, 50_000), (false, false), "unchanged stopped is not fresh");
+        assert_eq!(ledger_fresh_notices(Some(&empty_json), &stopped_json, 50_000), (true, false), "reappearing credit marks credit fresh");
+        assert_eq!(ledger_fresh_notices(Some(&spend5_old), &spend5_new, 5_000), (false, false), "same active spending window is not fresh");
+        assert_eq!(ledger_fresh_notices(Some(&spend5_old), &spend5_new, 10_000), (false, true), "same threshold after previous until.at expired marks spending fresh");
         for none in [Standing::Ok, Standing::AgentsStopped { why: Why::Guest }, Standing::AgentsStopped { why: Why::SeatCanceled }] {
             assert!(standing(none, true).is_none(), "{none:?} is no credit notice");
         }

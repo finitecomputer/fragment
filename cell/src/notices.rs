@@ -16,10 +16,10 @@ use futures_util::future::join5;
 use worker::*;
 
 use crate::error::{CellError, CellResult};
-use crate::ledger::Route;
-use crate::principal::calls::{DismissNoticeCall, MarkNoticesReadCall, NoticeAcks};
+use crate::ledger::{LedgerNotices, Route};
+use crate::principal::calls::{DismissNoticeCall, ForgetNoticeAcksCall, MarkNoticesReadCall, NoticeAcks};
 use crate::registry::calls::Call;
-use crate::registry::invites::NoticesOf;
+use crate::registry::invites::{NoticesOf, RegistryNotices};
 use fragment_proto::notice::{DismissNotice, MarkNoticesRead};
 use fragment_proto::{ErrorCode, IdentityKind};
 
@@ -40,7 +40,7 @@ pub(crate) async fn route(req: &Request, env: &Env, cfg: &crate::config::Config,
     // undismissible top band.
     let fields = url.query_pairs().any(|(k, v)| k == "field" && v == "1");
     let bell = url.query_pairs().any(|(k, v)| k == "bell" && v == "1");
-    let asked = serde_json::to_string(&NoticesOf { person: person.clone(), changelog: changelog.clone() })
+    let asked = serde_json::to_string(&NoticesOf { person: person.clone(), changelog: changelog.clone(), include_quiet: bell })
         .map_err(|e| CellError::host(format!("a registry call: {e}")))?;
     let ((ledger, vault, computer, registry, moves), acks) = join(
         join5(
@@ -60,10 +60,31 @@ pub(crate) async fn route(req: &Request, env: &Env, cfg: &crate::config::Config,
         return Ok(computer);
     }
     let computer = computer.bytes().await?;
-    let ledger = ledger.map_err(CellError::from)?;
-    let list = fragment_core::notice::finalize(&[&ledger, &vault?, &computer, &registry?, &moves?], &acks?, bell, changelog)
+    let ledger_raw = ledger.map_err(CellError::from)?;
+    let ledger: LedgerNotices = serde_json::from_slice(&ledger_raw)
+        .map_err(|e| CellError::host(format!("ledger notices did not decode: {e}")))?;
+    let mut registry: RegistryNotices = serde_json::from_slice(&registry?)
+        .map_err(|e| CellError::host(format!("registry notices did not decode: {e}")))?;
+    let platform = cfg.platform();
+    if !registry.unseated_announcements.is_empty() {
+        let recipient = fragment_core::notice::AnnouncementRecipient::classify(None, ledger.guest);
+        for a in registry.unseated_announcements {
+            if recipient.matches(a.audience) {
+                registry.notices.notices.push(fragment_core::notice::announcement_to_notice(&a, &platform, changelog.as_deref()));
+            }
+        }
+    }
+    let fresh = fragment_core::notice::FreshSince { credit_at: ledger.credit_at, spending_at: ledger.spending_at };
+    let ledger_bytes = serde_json::to_vec(&ledger.notices).map_err(|e| CellError::host(format!("ledger notices encode: {e}")))?;
+    let registry_bytes = serde_json::to_vec(&registry.notices).map_err(|e| CellError::host(format!("registry notices encode: {e}")))?;
+    let finalized = fragment_core::notice::finalize(&[&ledger_bytes, &vault?, &computer, &registry_bytes, &moves?], &acks?, bell, &platform, changelog, fresh)
         .ok_or_else(|| CellError::host("an owner's notices did not decode as a notice list"))?;
-    crate::json_answer(&list)
+    // Only prune stale read-only acks on full `?bell=1` reads (where all quiet & banner
+    // notices were queried), guarded by `dismissed_at IS NULL AND read_at = ?`.
+    if bell && !finalized.stale_acks.is_empty() {
+        let _ = crate::principal::ask(env, &person, &ForgetNoticeAcksCall { stale: finalized.stale_acks }).await;
+    }
+    crate::json_answer(&finalized.list)
 }
 
 pub(crate) async fn mark_read(mut req: Request, env: &Env, url: &Url) -> CellResult<Response> {

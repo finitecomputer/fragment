@@ -1,25 +1,36 @@
 import { markdown, resolvePath, scheme, withoutFrontMatter } from "./__markdown.js";
 
 const VIDEO_EXT = /\.(mp4|webm|mov)(?:[?#].*)?$/i;
+const ISO_DATE = /^\d{4}-\d{2}-\d{2}$/;
 
 /**
- * Safely resolve a media path or URL for a changelog entry.
- * Accepts relative paths (resolved against `baseDir`, e.g. "" or "entries"),
- * fragment blobs (`__blob/<sha256>`), and `https:` URLs. Rejects unsafe schemes
- * (`javascript:`, `data:`, `blob:`, etc.).
+ * Safely resolve a same-origin media path for a changelog entry.
+ * Accepts relative local paths (resolved against `baseDir`, e.g. "" or "entries")
+ * and fragment blobs (`__blob/<64-hex>`). Rejects every scheme (`https:`, `http:`,
+ * `javascript:`, `data:`, `blob:`, etc.) so viewing a release makes zero remote loads.
  */
 export function safeMediaUrl(raw, baseDir = "") {
   const s = String(raw ?? "").trim();
   if (!s || /[\x00-\x20\x7f]/.test(s)) return null;
-  const proto = scheme(s);
-  if (proto !== null) {
-    return proto === "https" && s.startsWith("https://") ? s : null;
-  }
+  if (scheme(s) !== null) return null;
+  if (s.startsWith("//")) return null;
   const blobMatch = s.match(/^(?:\.?\/)?(__blob\/[0-9a-f]{64})$/i);
   if (blobMatch) return `./${blobMatch[1].toLowerCase()}`;
   const normalized = resolvePath(baseDir, s);
   if (!normalized) return null;
   return `./${normalized}`;
+}
+
+/**
+ * Safely resolve a markdown entry file path under `entries/`, encoding each
+ * path segment so subfolder entries (e.g. `2026/12-04.md`) work cleanly.
+ */
+export function safeEntryFileUrl(raw) {
+  const s = String(raw ?? "").trim();
+  if (!s || /[\x00-\x20\x7f]/.test(s) || scheme(s) !== null || s.startsWith("//")) return null;
+  const normalized = resolvePath("entries", s);
+  if (!normalized || !normalized.startsWith("entries/")) return null;
+  return `./${normalized.split("/").map(encodeURIComponent).join("/")}`;
 }
 
 export function isVideoUrl(url) {
@@ -28,7 +39,7 @@ export function isVideoUrl(url) {
 
 /**
  * Pick the active source for a media item given `"light"` or `"dark"` mode.
- * Items may be a plain string or `{ src, lightSrc?, darkSrc?, alt?, caption?, poster? }`.
+ * Items may be a plain string or `{ src, lightSrc?, darkSrc?, type?, alt?, caption?, poster? }`.
  */
 export function normalizeMediaItem(raw, baseDir = "") {
   if (!raw) return null;
@@ -39,11 +50,14 @@ export function normalizeMediaItem(raw, baseDir = "") {
   const dark = safeMediaUrl(obj.darkSrc, baseDir);
   const any = fallback || dark || light;
   if (!any) return null;
+  const declared = String(obj.type ?? obj.kind ?? "").trim().toLowerCase();
+  const isVideo = declared === "video" || (declared !== "image" && isVideoUrl(any));
   return {
     src: fallback || any,
     lightSrc: light || fallback || any,
     darkSrc: dark || fallback || any,
     poster: safeMediaUrl(obj.poster, baseDir),
+    isVideo,
     alt: String(obj.alt ?? obj.caption ?? "").trim(),
     caption: String(obj.caption ?? "").trim(),
   };
@@ -58,6 +72,15 @@ export function findEntryForHash(entries, rawHash) {
   const key = String(rawHash ?? "").replace(/^#/, "").trim();
   if (!key) return null;
   return entries.find((e) => e.id === key || (Array.isArray(e.versions) && e.versions.includes(key))) ?? null;
+}
+
+/** Whether `version` adds information beyond the entry's date / id. */
+export function displayVersion(entry) {
+  const v = String(entry?.version ?? "").trim();
+  if (!v) return "";
+  const norm = (s) => String(s ?? "").toLowerCase().replace(/^v/, "").replace(/[.\-/\s]/g, "");
+  if (norm(v) === norm(entry?.id)) return "";
+  return v;
 }
 
 function currentTheme() {
@@ -88,6 +111,12 @@ function initChangelog() {
   const lightboxNext = document.getElementById("lightbox-next");
   const lightboxClose = document.getElementById("lightbox-close");
   if (!statusEl || !entriesEl) return;
+
+  try {
+    if (window.self !== window.top) document.body.classList.add("is-framed");
+  } catch {
+    document.body.classList.add("is-framed");
+  }
 
   const themedNodes = [];
   let activeLightbox = { items: [], index: 0, opener: null };
@@ -182,7 +211,7 @@ function initChangelog() {
   function buildVisualFigure(item, entryGallery, isHero = false) {
     const figure = el("figure", isHero ? "visual-figure entry-hero" : "visual-figure");
     const activeSrc = pickMediaSrc(item, currentTheme());
-    if (isVideoUrl(activeSrc)) {
+    if (item.isVideo || isVideoUrl(activeSrc)) {
       const frame = el("div", "visual-frame is-video");
       const video = document.createElement("video");
       video.src = activeSrc;
@@ -205,7 +234,7 @@ function initChangelog() {
       img.loading = isHero ? "eager" : "lazy";
       img.decoding = "async";
       themedNodes.push({ item, el: img });
-      frame.append(img, el("span", "visual-zoom-hint", "Zoom"));
+      frame.append(img);
       frame.addEventListener("click", () => openLightbox(entryGallery, idx, frame));
       figure.append(frame);
     }
@@ -217,7 +246,8 @@ function initChangelog() {
 
   /**
    * Upgrade standalone markdown `<p><img ...></p>` blocks into styled,
-   * click-to-zoom `<figure class="visual-figure">` elements.
+   * click-to-zoom `<figure class="visual-figure">` elements. Only renders a
+   * visible `<figcaption>` when an explicit markdown title is provided.
    */
   function enhanceInlineImages(bodyEl, entryGallery) {
     const paragraphs = Array.from(bodyEl.querySelectorAll("p"));
@@ -234,8 +264,9 @@ function initChangelog() {
         lightSrc: src,
         darkSrc: src,
         poster: null,
+        isVideo: false,
         alt: img.alt || "",
-        caption: img.title || img.alt || "",
+        caption: img.title || "",
       };
       p.replaceWith(buildVisualFigure(item, entryGallery, false));
     }
@@ -250,7 +281,7 @@ function initChangelog() {
     if (card.hidden) {
       // Clear any active tag filter if the deep-linked entry was filtered out.
       for (const c of entriesEl.querySelectorAll(".entry")) c.hidden = false;
-      for (const btn of filtersEl?.querySelectorAll(".filter-pill") ?? []) {
+      for (const btn of filtersEl?.querySelectorAll(".filter-tab") ?? []) {
         btn.setAttribute("aria-pressed", btn.dataset.tag === "" ? "true" : "false");
       }
     }
@@ -274,7 +305,7 @@ function initChangelog() {
     let active = "";
     const apply = (tag) => {
       active = tag;
-      for (const btn of filtersEl.querySelectorAll(".filter-pill")) {
+      for (const btn of filtersEl.querySelectorAll(".filter-tab")) {
         btn.setAttribute("aria-pressed", btn.dataset.tag === active ? "true" : "false");
       }
       for (const card of entriesEl.querySelectorAll(".entry")) {
@@ -282,15 +313,15 @@ function initChangelog() {
         card.hidden = Boolean(active) && !cardTags.includes(active);
       }
     };
-    const makePill = (label, value) => {
-      const btn = el("button", "filter-pill", label);
+    const makeTab = (label, value) => {
+      const btn = el("button", "filter-tab", label);
       btn.type = "button";
       btn.dataset.tag = value;
       btn.setAttribute("aria-pressed", value === "" ? "true" : "false");
       btn.addEventListener("click", () => apply(value));
       return btn;
     };
-    filtersEl.replaceChildren(makePill("All", ""), ...tags.map((t) => makePill(t, t)));
+    filtersEl.replaceChildren(makeTab("All", ""), ...tags.map((t) => makeTab(t, t)));
     filtersEl.hidden = false;
   }
 
@@ -306,9 +337,16 @@ function initChangelog() {
       }
       const bodies = await Promise.all(
         entries.map(async (entry) => {
-          if (!entry.file) return entry.body || "";
-          const r = await fetch(`./entries/${encodeURIComponent(entry.file)}`, { cache: "no-cache" });
-          return r.ok ? r.text() : "";
+          if (!entry.file) return { ok: true, text: entry.body || "" };
+          const fileUrl = safeEntryFileUrl(entry.file);
+          if (!fileUrl) return { ok: false, text: "" };
+          try {
+            const r = await fetch(fileUrl, { cache: "no-cache" });
+            if (!r.ok) return { ok: false, text: "" };
+            return { ok: true, text: await r.text() };
+          } catch {
+            return { ok: false, text: "" };
+          }
         }),
       );
       const cards = entries.map((entry, idx) => {
@@ -318,51 +356,73 @@ function initChangelog() {
         article.dataset.tags = entryTags.join("\n");
 
         const meta = el("div", "entry-meta");
-        if (entry.date) meta.append(el("time", "entry-date", entry.date));
-        if (entry.version) meta.append(el("span", "entry-version", String(entry.version)));
-        for (const tag of entryTags) {
-          const pill = el("span", "tag", tag);
-          pill.dataset.tag = tag.toLowerCase();
-          meta.append(pill);
+        if (entry.date) {
+          const time = el("time", "entry-date", entry.date);
+          const iso = entry.datetime || (ISO_DATE.test(article.id) ? article.id : "");
+          if (iso) time.setAttribute("datetime", iso);
+          meta.append(time);
         }
-        const permalink = el("a", "anchor-link", `#${article.id}`);
+        const ver = displayVersion(entry);
+        if (ver) {
+          if (meta.childNodes.length) meta.append(el("span", "entry-meta-sep", "·"));
+          meta.append(el("span", "entry-version", ver));
+        }
+        if (entryTags.length) {
+          if (meta.childNodes.length) meta.append(el("span", "entry-meta-sep", "·"));
+          meta.append(el("span", "entry-tags", entryTags.join(" · ")));
+        }
+
+        const main = el("div", "entry-main");
+        const titleText = entry.title || article.id;
+        const heading = el("h2", "entry-heading");
+        heading.append(el("span", null, titleText));
+        const permalink = el("a", "anchor-link", "#");
         permalink.href = `#${encodeURIComponent(article.id)}`;
-        permalink.title = "Copy link to this update";
+        permalink.setAttribute("aria-label", `Copy link to ${titleText}`);
+        permalink.title = "Copy link";
         permalink.addEventListener("click", () => {
           const targetUrl = new URL(permalink.href, location.href).href;
           navigator.clipboard?.writeText?.(targetUrl).then(() => {
             permalink.textContent = "Copied";
-            setTimeout(() => { permalink.textContent = `#${article.id}`; }, 1400);
+            permalink.classList.add("is-copied");
+            setTimeout(() => {
+              permalink.textContent = "#";
+              permalink.classList.remove("is-copied");
+            }, 1400);
           }).catch(() => {});
         });
-        meta.append(permalink);
-
-        article.append(meta, el("h2", null, entry.title || article.id));
-        if (entry.summary) article.append(el("p", "entry-summary", entry.summary));
+        heading.append(permalink);
+        main.append(heading);
+        if (entry.summary) main.append(el("p", "entry-summary", entry.summary));
 
         const entryGallery = [];
         const heroItem = normalizeMediaItem(entry.hero, "");
         if (heroItem) {
-          article.append(buildVisualFigure(heroItem, entryGallery, true));
+          main.append(buildVisualFigure(heroItem, entryGallery, true));
         }
 
-        const body = el("div", "entry-body");
-        const text = withoutFrontMatter(bodies[idx] || "");
-        if (text.trim()) {
-          const baseDir = entry.file ? "entries" : "";
-          body.append(
-            markdown(text, {
-              image(rawSrc, kind) {
-                // Allow `![[file.png]]` to resolve directly from `media/`
-                const target = kind === "wiki" && !rawSrc.includes("/") ? `../media/${rawSrc}` : rawSrc;
-                const resolved = safeMediaUrl(target, baseDir);
-                return resolved ? { src: resolved } : null;
-              },
-            }),
-          );
-          enhanceInlineImages(body, entryGallery);
+        const loaded = bodies[idx];
+        if (!loaded.ok) {
+          main.append(el("p", "entry-unavailable", "Release details couldn’t be loaded."));
+        } else {
+          const body = el("div", "entry-body");
+          const text = withoutFrontMatter(loaded.text || "");
+          if (text.trim()) {
+            const baseDir = entry.file ? `entries/${entry.file.includes("/") ? entry.file.slice(0, entry.file.lastIndexOf("/")) : ""}`.replace(/\/$/, "") : "";
+            body.append(
+              markdown(text, {
+                image(rawSrc, kind) {
+                  // Allow `![[file.png]]` to resolve directly from `media/`
+                  const target = kind === "wiki" && !rawSrc.includes("/") ? `media/${rawSrc}` : rawSrc;
+                  const resolved = safeMediaUrl(target, kind === "wiki" && !rawSrc.includes("/") ? "" : baseDir);
+                  return resolved ? { src: resolved } : null;
+                },
+              }),
+            );
+            enhanceInlineImages(body, entryGallery);
+            main.append(body);
+          }
         }
-        article.append(body);
 
         const mediaItems = (Array.isArray(entry.media) ? entry.media : [])
           .map((m) => normalizeMediaItem(m, ""))
@@ -373,9 +433,10 @@ function initChangelog() {
           for (const item of mediaItems) {
             galleryEl.append(buildVisualFigure(item, entryGallery, false));
           }
-          article.append(galleryEl);
+          main.append(galleryEl);
         }
 
+        article.append(meta, main);
         return article;
       });
       entriesEl.replaceChildren(...cards);

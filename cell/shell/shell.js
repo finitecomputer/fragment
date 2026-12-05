@@ -294,12 +294,13 @@ function unsaid() {
 }
 
 // ---- layout: sidebar | chat | viewer ----
+let closeNotifications = () => {};
 const layout = createLayout({
   grid: $("layout"),
   gutters: [$("gutter-left"), $("gutter-right")],
   onChange: (shown) => {
     $("scrim").classList.toggle("on", $("layout").classList.contains("narrow") && (shown.left || shown.right));
-    if (!shown.left) notificationsBell?.close?.();
+    if (!shown.left) closeNotifications();
   },
 });
 const viewer = createViewer({
@@ -2326,7 +2327,7 @@ const launcher = createLauncher({
 // after it, the read would undo it.
 const ASK_PATH = /^\/vault\/ask\/([0-9a-f]{32})$/;
 let renderNotifications = () => {};
-const { computerOf, prewake, renderComputer, restartComputer, computerSection, act: actNotice, focusNotice } = createComputer({
+const { computerOf, prewake, renderComputer, restartComputer, computerSection, act: actNotice, focusNotice, noticeError, noticePending } = createComputer({
   api, el, seg, named, section, line, actionLine, computer: () => state.computer,
   notices: () => state.notices, agents: () => state.agents, computerFailed: () => state.computerFailed,
   setupPending: () => onboarding.setupPending(),
@@ -2341,15 +2342,28 @@ const { computerOf, prewake, renderComputer, restartComputer, computerSection, a
     if (!answered) said("That secret request is no longer waiting", "It may have already been answered, declined, or expired.");
   },
 });
+function applyNotices(told, ticket) {
+  // a release from before notices (FIN-458) has no such read (404: one going
+  // out, or rolled back): nothing told, and no failure
+  const noticesRead = told.error?.status === 404 ? { value: { notices: [] } } : told;
+  if (ticket < reads.noticesShown) return false;
+  reads.noticesShown = ticket;
+  reads.noticesFailed = !noticesRead.value;
+  if (noticesRead.value) {
+    state.notices = noticesRead.value.notices ?? [];
+    state.changelog = noticesRead.value.changelog ?? null;
+  }
+  return true;
+}
 async function refreshNotices() {
   if (!state.me) return;
+  const ticket = ++reads.noticesAsked;
   const told = await shellRead("/api/notices?field=1&bell=1");
-  if (told.value) {
-    state.notices = told.value.notices ?? [];
-    state.changelog = told.value.changelog ?? null;
-    reads.noticesFailed = false;
-    renderComputer();
-  }
+  // Background refreshes (poll, focus, wake, bell-open) keep the last known
+  // notices on transient errors or 503 deploys rather than raising the top
+  // error band or discarding an older load() that succeeds afterwards.
+  if (!told.value && told.error?.status !== 404) return;
+  if (applyNotices(told, ticket)) renderComputer();
 }
 const notificationsBell = createNotifications({
   button: $("notifications-button"),
@@ -2362,6 +2376,8 @@ const notificationsBell = createNotifications({
   notices: () => state.notices,
   changelog: () => state.changelog,
   act: actNotice,
+  noticeError,
+  noticePending,
   focusBanner: (id) => { leaveSidebar(); focusNotice(id); },
   openLink: openNoticeLink,
   canRefresh: () => Boolean(state.me),
@@ -2369,6 +2385,7 @@ const notificationsBell = createNotifications({
   load,
 });
 renderNotifications = () => notificationsBell.render();
+closeNotifications = () => notificationsBell.close();
 // The computer as the platform last answered: shown at once.
 function computerIs(v) {
   if (!v?.computer) return;
@@ -2696,13 +2713,14 @@ const { signIn, showLayout, welcome, switchForm, noSeatSaid, setupFor, owesFirst
 // Retry only a confirmed release mismatch, at 3, 6, 12, 24, then 30s,
 // bounded by eight minutes; other failures keep their usual Try again.
 const READ_DEPLOY_WAIT_MS = 8 * 60_000;
-const reads = { asked: 0, shown: 0, since: null, wait: 3000, timer: null, updating: false, listFailed: false, noticesFailed: false };
+const reads = { asked: 0, shown: 0, noticesAsked: 0, noticesShown: 0, since: null, wait: 3000, timer: null, updating: false, listFailed: false, noticesFailed: false };
 async function shellRead(path) {
   try { return { value: await api("GET", path) }; }
   catch (error) { return { error, deploying: error.status === 503 && error.code === "deploying" }; }
 }
 async function load(changed = false) {
   const mine = ++reads.asked;
+  const noticeTicket = ++reads.noticesAsked;
   const taken = asks.now("computer");
   const [listRead, computerRead, told] = await Promise.all([shellRead("/api/fragments"), shellRead("/api/computers"), shellRead("/api/notices?field=1&bell=1")]);
   // a release from before notices (FIN-458) has no such read (404: one going
@@ -2759,11 +2777,7 @@ async function load(changed = false) {
   }
   // what they are told (FIN-458): failed, what the last read said stays,
   // and the band says it couldn't refresh, with Try again (computer.js)
-  reads.noticesFailed = !noticesRead.value;
-  if (noticesRead.value) {
-    state.notices = noticesRead.value.notices ?? [];
-    state.changelog = noticesRead.value.changelog ?? null;
-  }
+  applyNotices(told, noticeTicket);
   renderChats();
   threads.refresh().catch(() => {});
   sessionArchive.load().catch(() => {});

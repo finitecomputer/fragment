@@ -43,6 +43,8 @@ export function createNotifications({
   notices,
   changelog,
   act,
+  noticeError = () => "",
+  noticePending = () => false,
   focusBanner = () => {},
   openLink,
   canRefresh = () => true,
@@ -57,6 +59,7 @@ export function createNotifications({
   let open = false;
   let lastRefresh = now();
   let errorMsg = "";
+  let pendingFocus = null;
   const optimisticRead = new Set();
   const optimisticDismissed = new Set();
 
@@ -94,13 +97,16 @@ export function createNotifications({
     }
   }
 
-  function close() {
+  function close(restoreFocus = false) {
     if (!open) return;
+    const hadFocus = Boolean(document.activeElement && popover.contains(document.activeElement));
     open = false;
     errorMsg = "";
+    pendingFocus = null;
     popover.hidden = true;
     button.setAttribute("aria-expanded", "false");
     button.classList.remove("is-open");
+    if (restoreFocus || hadFocus) button.focus?.();
   }
 
   async function markRead(ids) {
@@ -114,7 +120,17 @@ export function createNotifications({
         await api("POST", "/api/notices/read", { ids: fresh.slice(i, i + MARK_READ_BATCH) });
       }
       lastRefresh = now();
-      await doRefresh().catch(() => {});
+      let refreshed = false;
+      try {
+        await doRefresh();
+        refreshed = true;
+      } catch {}
+      if (refreshed) {
+        // Authoritative refresh arrived: drop optimistic markers so an in-place
+        // escalation (e.g. `credit` returning unread again) is never masked.
+        for (const id of fresh) optimisticRead.delete(id);
+        render();
+      }
     } catch {
       for (const id of fresh) optimisticRead.delete(id);
       errorMsg = "Couldn’t update read status. Try again.";
@@ -142,9 +158,12 @@ export function createNotifications({
     const row = el("div", `notif-item${n.read ? "" : " unread"}`);
     row.dataset.id = n.id;
     row.dataset.kind = n.kind;
+    // Keep read rows programmatically focusable (`tabindex="-1"`) so marking an
+    // unread row read via keyboard leaves focus safely on the row rather than
+    // jumping onto its first action button (e.g. Restart or Dismiss).
+    row.setAttribute("tabindex", n.read ? "-1" : "0");
     if (!n.read) {
       row.title = "Click to mark read";
-      row.setAttribute("tabindex", "0");
       row.addEventListener("click", (e) => {
         if (e.target.closest("a, button")) return;
         markRead([n.id]);
@@ -162,12 +181,12 @@ export function createNotifications({
     const body = el("div", "notif-body");
     const top = el("div", "notif-row");
     top.append(el("span", "notif-title", n.title));
-    if (!n.quiet) top.append(el("span", `notif-pill${n.level === "warn" ? " warn" : ""}`, "Banner"));
     if (n.at) top.append(el("span", "notif-time", agoShort(n.at, t)));
     if (n.dismissible) {
       const x = el("button", "notif-dismiss");
       x.type = "button";
       x.title = "Dismiss";
+      x.dataset.focusRole = "dismiss";
       x.setAttribute("aria-label", `Dismiss ${n.title}`);
       x.replaceChildren(icon("x"));
       x.onclick = (e) => {
@@ -178,12 +197,19 @@ export function createNotifications({
     }
     body.append(top);
     if (n.text) body.append(el("p", "notif-desc", n.text));
+    // Always display full platform-authored detail (e.g. Vault secret destination
+    // hosts and sharing impact) before any approval actions.
+    if (n.detail) body.append(el("p", "notif-detail", n.detail));
+    const itemErr = noticeError(n.id);
+    if (itemErr) body.append(el("p", "notif-item-error", itemErr));
     if (n.actions?.length) {
       const actions = el("div", "notif-actions");
+      const busy = Boolean(noticePending(n.id));
       n.actions.forEach((a, i) => {
         if (a.open) {
           const link = el("a", i === 0 ? "notif-action solid" : "notif-action", a.label);
           link.href = a.open;
+          link.dataset.focusRole = `action:${i}`;
           link.onclick = (e) => {
             if (!n.read) markRead([n.id]);
             if (openLink(a.open)) {
@@ -210,6 +236,7 @@ export function createNotifications({
           // jump straight to that input rather than submitting an empty value.
           const b = el("button", i === 0 ? "notif-action solid" : "notif-action", a.label);
           b.type = "button";
+          b.dataset.focusRole = `action:${i}`;
           b.onclick = () => {
             if (!n.read) markRead([n.id]);
             close();
@@ -219,10 +246,19 @@ export function createNotifications({
         } else if (a.post) {
           const b = el("button", i === 0 ? "notif-action solid" : "notif-action", a.label);
           b.type = "button";
-          b.onclick = () => {
+          b.dataset.focusRole = `action:${i}`;
+          b.disabled = busy;
+          b.onclick = async () => {
             if (!n.read) markRead([n.id]);
-            close();
-            act(n, a);
+            if (n.quiet) {
+              // Keep the popover open while a quiet action runs so errors remain
+              // visible inside the bell with retry affordance.
+              const ok = await act(n, a);
+              if (ok !== false) close();
+            } else {
+              close();
+              act(n, a);
+            }
           };
           actions.append(b);
         }
@@ -256,6 +292,7 @@ export function createNotifications({
     if (unread.length) {
       const mark = el("button", "notif-mark-all", "Mark all read");
       mark.type = "button";
+      mark.dataset.focusRole = "mark-all";
       mark.onclick = () => markRead(unread.map((n) => n.id));
       head.append(mark);
     }
@@ -295,6 +332,7 @@ export function createNotifications({
       const foot = el("div", "notif-foot");
       const link = el("a", "notif-changelog-link", "View full changelog →");
       link.href = logUrl;
+      link.dataset.focusRole = "changelog";
       link.target = "_blank";
       link.rel = "noopener";
       link.onclick = (e) => {
@@ -308,12 +346,54 @@ export function createNotifications({
     }
     const active = document.activeElement;
     const hadFocus = Boolean(active && popover.contains(active));
-    const focusId = hadFocus ? active.closest?.(".notif-item")?.dataset?.id : null;
+    const focusId = hadFocus ? active.closest?.(".notif-item")?.dataset?.id ?? null : null;
+    const focusRole = hadFocus ? active.dataset?.focusRole ?? null : null;
+    if (!hadFocus || active !== popover) pendingFocus = null;
     popover.replaceChildren(...parts);
     if (hadFocus) {
-      const next = (focusId && popover.querySelector?.(`.notif-item[data-id="${CSS.escape?.(focusId) ?? focusId}"]`))
-        || popover.querySelector?.("button, a, [tabindex]")
-        || button;
+      const esc = (s) => (typeof CSS !== "undefined" && typeof CSS.escape === "function" ? CSS.escape(s) : s.replace(/["\\]/g, "\\$&"));
+      const findRole = (id, role) => {
+        const scope = id ? popover.querySelector?.(`.notif-item[data-id="${esc(id)}"]`) : popover;
+        return scope?.querySelector?.(`[data-focus-role="${esc(role)}"]`) ?? null;
+      };
+      let next = null;
+      if (active === popover && pendingFocus) {
+        const revived = findRole(pendingFocus.id, pendingFocus.role);
+        if (revived && !revived.disabled) {
+          next = revived;
+          pendingFocus = null;
+        } else if (revived) {
+          next = popover;
+        } else {
+          pendingFocus = null;
+        }
+      }
+      if (!next && focusId) {
+        const item = popover.querySelector?.(`.notif-item[data-id="${esc(focusId)}"]`);
+        if (item) {
+          if (focusRole) {
+            const target = item.querySelector?.(`[data-focus-role="${esc(focusRole)}"]`);
+            if (target && !target.disabled) {
+              next = target;
+              pendingFocus = null;
+            } else if (target?.disabled) {
+              // Disabled buttons cannot hold browser focus; hold focus on the
+              // dialog while pending and restore the control once re-enabled.
+              pendingFocus = { id: focusId, role: focusRole };
+              next = popover;
+            } else {
+              next = item;
+            }
+          } else {
+            // Focus was on the row itself: keep it on the row, never jump to an action.
+            next = item;
+          }
+        }
+      } else if (!next && focusRole) {
+        const target = popover.querySelector?.(`[data-focus-role="${esc(focusRole)}"]`);
+        if (target && !target.disabled) next = target;
+      }
+      next ||= popover;
       next?.focus?.();
     }
     place();
@@ -330,13 +410,20 @@ export function createNotifications({
 
   function toggle() {
     open = !open;
-    if (!open) errorMsg = "";
+    if (!open) {
+      errorMsg = "";
+      pendingFocus = null;
+    }
     popover.hidden = !open;
     button.setAttribute("aria-expanded", String(open));
     button.classList.toggle("is-open", open);
     if (open) {
+      popover.setAttribute?.("tabindex", "-1");
       render();
+      popover.focus?.();
       refreshSoon(15_000);
+    } else {
+      button.focus?.();
     }
   }
 
@@ -347,13 +434,16 @@ export function createNotifications({
       toggle();
     });
     document.addEventListener("click", (e) => {
-      if (open && !popover.contains(e.target) && !button.contains(e.target)) close();
+      if (!open) return;
+      const path = typeof e.composedPath === "function" ? e.composedPath() : [];
+      if (path.includes(popover) || path.includes(button)) return;
+      if (popover.contains(e.target) || button.contains(e.target)) return;
+      close();
     });
     document.addEventListener("keydown", (e) => {
       if (open && e.key === "Escape") {
         e.preventDefault();
-        close();
-        button.focus();
+        close(true);
       }
     });
     globalThis.addEventListener?.("resize", place);

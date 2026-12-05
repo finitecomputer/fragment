@@ -95,7 +95,7 @@ use worker::*;
 
 use crate::error::{CellError, CellResult};
 use crate::routed::{decode, reply};
-use calls::{Call, Changed, DismissNoticeCall, ExportDownload, ExportLever, ExportNow, ExportStart, Face, IndexChange, List, ListLever, MarkNoticesReadCall, MarkSeen, NoticeAcks, Own, Search, SearchApplied, SearchBatch, SetOwn, WipeEnd, WipeEnded, WipeExports, WipePage, WipeRow, WipeView};
+use calls::{Call, Changed, DismissNoticeCall, ExportDownload, ExportLever, ExportNow, ExportStart, Face, ForgetNoticeAcksCall, IndexChange, List, ListLever, MarkNoticesReadCall, MarkSeen, NoticeAcks, Own, Search, SearchApplied, SearchBatch, SetOwn, WipeEnd, WipeEnded, WipeExports, WipePage, WipeRow, WipeView};
 
 /// The rows one `WipeView` page lists.
 const WIPE_VIEW_PAGE: i64 = 200;
@@ -336,6 +336,10 @@ impl PrincipalCell {
                 }
                 reply::<DismissNoticeCall>(Ok(()))
             }
+            ForgetNoticeAcksCall::PATH => {
+                self.forget_notice_acks(decode(&body)?)?;
+                reply::<ForgetNoticeAcksCall>(Ok(()))
+            }
             p => Err(CellError::new(ErrorCode::NotFound, format!("no route {p}"))),
         }
     }
@@ -463,15 +467,49 @@ impl PrincipalCell {
     }
 
     fn prune_notice_acks(&self) -> CellResult<()> {
+        // Bound dismissed and read-only rows independently so historical
+        // dismissals can never starve newly read notices.
+        let max = SqlStorageValue::Integer(fragment_core::notice::NOTICE_ACKS_MAX as i64);
         self.rows(
             "DELETE FROM notice_acks
-             WHERE id NOT IN (
-               SELECT id FROM notice_acks
-               ORDER BY (dismissed_at IS NOT NULL) DESC, COALESCE(dismissed_at, read_at, 0) DESC, id DESC
-               LIMIT ?
-             )",
-            vec![SqlStorageValue::Integer(fragment_core::notice::NOTICE_ACKS_MAX as i64)],
+             WHERE dismissed_at IS NOT NULL
+               AND id NOT IN (
+                 SELECT id FROM notice_acks
+                 WHERE dismissed_at IS NOT NULL
+                 ORDER BY dismissed_at DESC, id DESC
+                 LIMIT ?
+               )",
+            vec![max.clone()],
         )?;
+        self.rows(
+            "DELETE FROM notice_acks
+             WHERE dismissed_at IS NULL
+               AND id NOT IN (
+                 SELECT id FROM notice_acks
+                 WHERE dismissed_at IS NULL
+                 ORDER BY COALESCE(read_at, 0) DESC, id DESC
+                 LIMIT ?
+               )",
+            vec![max],
+        )?;
+        Ok(())
+    }
+
+    fn forget_notice_acks(&self, call: ForgetNoticeAcksCall) -> CellResult<()> {
+        let max = fragment_core::notice::NOTICE_ACKS_MAX * 2;
+        if call.stale.len() > max {
+            return Err(CellError::invalid(format!("at most {max} stale notice acks to forget at once")));
+        }
+        for ack in &call.stale {
+            if fragment_core::notice::valid_notice_id(&ack.id) {
+                // Guard with both `dismissed_at IS NULL` and observed `read_at`
+                // so a concurrent dismissal or newer mark-read can never be erased.
+                self.rows(
+                    "DELETE FROM notice_acks WHERE id = ? AND dismissed_at IS NULL AND read_at = ?",
+                    vec![ack.id.as_str().into(), SqlStorageValue::Integer(ack.read_at)],
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -492,8 +530,9 @@ impl PrincipalCell {
         for id in &call.ids {
             let rows = self.rows(
                 "INSERT INTO notice_acks (id, read_at, dismissed_at) VALUES (?, ?, NULL)
-                 ON CONFLICT (id) DO UPDATE SET read_at = COALESCE(notice_acks.read_at, excluded.read_at)
-                 WHERE notice_acks.read_at IS NULL RETURNING id",
+                 ON CONFLICT (id) DO UPDATE SET read_at = excluded.read_at
+                 WHERE notice_acks.read_at IS NULL OR notice_acks.read_at < excluded.read_at
+                 RETURNING id",
                 vec![id.as_str().into(), SqlStorageValue::Integer(now)],
             )?;
             if !rows.is_empty() {

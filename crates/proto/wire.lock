@@ -233,6 +233,7 @@ field Command.stage optional string|null
 field Counts.events required integer
 field Counts.files required integer
 field Counts.members required integer
+field DismissNotice.id required string
 field Docked.dock required boolean
 field Docked.name required string
 field Done.ok required boolean
@@ -401,6 +402,7 @@ field Manifest.restricted_folders optional array<RestrictedBrain>
 field Manifest.simplex optional boolean
 field Manifest.zip_bytes required integer
 field Manifest.zip_sha256 required string
+field MarkNoticesRead.ids required array<string>
 field Member.addedAt required integer
 field Member.addedBy required string
 field Member.door optional string|null
@@ -631,6 +633,7 @@ field migrations.report.path.old required string
 field migrations.secrets.path.old required string
 field migrations.yes.path.old required string
 field migrations.zip.path.stage required string
+field notices.list.query.bell optional string
 field notices.list.query.field optional string
 field search.find.query.q required string
 field vault.answer.path.ask required string
@@ -849,12 +852,26 @@ route migrations.zip accepts nip98
 route migrations.zip bytes application/zip
 route migrations.zip path migrations.zip.path
 route migrations.zip query migrations.zip.query
+route notices.dismiss POST /api/notices/dismiss
+route notices.dismiss accepts nip98
+route notices.dismiss accepts session
+route notices.dismiss path notices.dismiss.path
+route notices.dismiss query notices.dismiss.query
+route notices.dismiss request DismissNotice
+route notices.dismiss response Done
 route notices.list GET /api/notices
 route notices.list accepts nip98
 route notices.list accepts session
 route notices.list path notices.list.path
 route notices.list query notices.list.query
 route notices.list response NoticeList
+route notices.read POST /api/notices/read
+route notices.read accepts nip98
+route notices.read accepts session
+route notices.read path notices.read.path
+route notices.read query notices.read.query
+route notices.read request MarkNoticesRead
+route notices.read response Done
 route search.find GET /api/search
 route search.find accepts nip98
 route search.find accepts session
@@ -926,6 +943,7 @@ type CodeStatus out object
 type Command out object
 type CommandKind out enum open
 type Counts out object
+type DismissNotice in object closed
 type Docked out object
 type Done out object
 type ErrorBody out object
@@ -998,6 +1016,7 @@ type Lives out object
 type Mailbox out object
 type Manifest both object
 type Mark out enum
+type MarkNoticesRead in object closed
 type Member out object
 type MemberList out object
 type MessageHit out object
@@ -1130,8 +1149,12 @@ type migrations.yes.path in object
 type migrations.yes.query in object
 type migrations.zip.path in object
 type migrations.zip.query in object
+type notices.dismiss.path in object
+type notices.dismiss.query in object
 type notices.list.path in object
 type notices.list.query in object
+type notices.read.path in object
+type notices.read.query in object
 type search.find.path in object
 type search.find.query in object
 type vault.answer.path in object

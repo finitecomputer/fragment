@@ -382,9 +382,7 @@ impl Computer {
                 assert!(fragment_core::computer::support_url_ok(&u), "FRAGMENT_SUPPORT_URL is an https: page or a mailto: address, not {u:?}");
                 u
             }),
-            changelog_fragment: var(env, "FRAGMENT_CHANGELOG_FRAGMENT").map(|c| {
-                fragment_core::notice::ChangelogTarget::parse(&c).unwrap_or_else(|| panic!("FRAGMENT_CHANGELOG_FRAGMENT is not a fragment name or https:// URL: {c:?}"))
-            }),
+            changelog_fragment: changelog_fragment(env),
             codestorage: codestorage(env),
             workos: workos(env),
             host_suffix: host_suffix(env),
@@ -681,9 +679,7 @@ impl Config {
                 },
             }),
             platform_url,
-            changelog_fragment: var(env, "FRAGMENT_CHANGELOG_FRAGMENT").map(|c| {
-                fragment_core::notice::ChangelogTarget::parse(&c).unwrap_or_else(|| panic!("FRAGMENT_CHANGELOG_FRAGMENT is not a fragment name or https:// URL: {c:?}"))
-            }),
+            changelog_fragment: changelog_fragment(env),
             inbox_url: inbox_url(env),
             default_plan: default_plan(env),
             ai_gateway_id: var(env, "AI_GATEWAY_ID").inspect(|id| {
@@ -877,6 +873,13 @@ impl Config {
     pub fn changelog_url(&self, arrived: &url::Url) -> Option<String> {
         self.changelog_fragment.as_ref().map(|target| target.resolve(|name| self.origin(arrived, name)))
     }
+}
+
+/// `FRAGMENT_CHANGELOG_FRAGMENT`, optional: a local fragment name or external `https://` URL.
+fn changelog_fragment(env: &Env) -> Option<fragment_core::notice::ChangelogTarget> {
+    var(env, "FRAGMENT_CHANGELOG_FRAGMENT").map(|c| {
+        fragment_core::notice::ChangelogTarget::parse(&c).unwrap_or_else(|| panic!("FRAGMENT_CHANGELOG_FRAGMENT is not a fragment name or https:// URL: {c:?}"))
+    })
 }
 
 /// `FRAGMENT_DEFAULT_PLAN`, `guest` when unset. Any other value is the

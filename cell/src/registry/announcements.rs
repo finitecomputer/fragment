@@ -3,7 +3,7 @@
 //! (filtered by audience and join time, with per-person read/dismiss acks kept
 //! in each person's `PrincipalCell`).
 
-use fragment_core::notice::{announcement_to_notice, validate_announcement, ANNOUNCEMENTS_LIST_MAX, ANNOUNCEMENT_EXPIRES_MAX_MS};
+use fragment_core::notice::{announcement_to_notice, validate_announcement, AnnouncementRecipient, ANNOUNCEMENTS_LIST_MAX, ANNOUNCEMENT_EXPIRES_MAX_MS};
 use fragment_proto::notice::{Announcement, AnnouncementAudience, AnnouncementCreate, AnnouncementList, Notice, NoticeLevel};
 use serde::{Deserialize, Serialize};
 
@@ -121,6 +121,15 @@ impl RegistryCell {
     fn announcement_new(&self, b: AnnouncementNew) -> CellResult<Announcement> {
         let a = validate_announcement(b.announcement).map_err(CellError::invalid)?;
         let now = js::now_ms();
+        let active = self.count(
+            "SELECT COUNT(*) AS n FROM announcements WHERE retracted_at IS NULL AND (expires_at IS NULL OR expires_at > ?)",
+            vec![SqlStorageValue::Integer(now)],
+        )?;
+        if active as usize >= ANNOUNCEMENTS_LIST_MAX {
+            return Err(CellError::invalid(format!(
+                "at most {ANNOUNCEMENTS_LIST_MAX} active announcements at once; retract an older one first"
+            )));
+        }
         if let Some(exp) = a.expires_at {
             if exp <= now {
                 return Err(CellError::invalid("expiresAt must be in the future"));
@@ -153,11 +162,12 @@ impl RegistryCell {
                 opt_i64(a.expires_at),
             ],
         )?;
-        // Bound the table size: keep live non-expired rows ahead of retracted/expired
-        // ones, tie-break deterministically by id, and never evict the just-inserted row.
+        // Bound historical rows without ever silently evicting live announcements:
+        // only retracted or already-expired rows past ANNOUNCEMENTS_LIST_MAX are pruned.
         self.exec(
             "DELETE FROM announcements
              WHERE id != ?
+               AND (retracted_at IS NOT NULL OR (expires_at IS NOT NULL AND expires_at <= ?))
                AND id NOT IN (
                  SELECT id FROM announcements
                  ORDER BY (retracted_at IS NULL AND (expires_at IS NULL OR expires_at > ?)) DESC, created_at DESC, id DESC
@@ -165,6 +175,7 @@ impl RegistryCell {
                )",
             vec![
                 id.as_str().into(),
+                SqlStorageValue::Integer(now),
                 SqlStorageValue::Integer(now),
                 SqlStorageValue::Integer(ANNOUNCEMENTS_LIST_MAX as i64),
             ],
@@ -174,9 +185,16 @@ impl RegistryCell {
     }
 
     fn announcement_list(&self) -> CellResult<AnnouncementList> {
+        let now = js::now_ms();
+        // Keep every live non-expired announcement ahead of retracted/expired history
+        // so all active broadcasts are always visible and retractable in /admin.
         let rows = self.rows::<AnnouncementRow>(
-            &format!("SELECT {COLUMNS} FROM announcements ORDER BY created_at DESC LIMIT ?"),
-            vec![SqlStorageValue::Integer(ANNOUNCEMENTS_LIST_MAX as i64)],
+            &format!(
+                "SELECT {COLUMNS} FROM announcements
+                 ORDER BY (retracted_at IS NULL AND (expires_at IS NULL OR expires_at > ?)) DESC, created_at DESC, id DESC
+                 LIMIT ?"
+            ),
+            vec![SqlStorageValue::Integer(now), SqlStorageValue::Integer(ANNOUNCEMENTS_LIST_MAX as i64)],
         )?;
         let announcements = rows.into_iter().map(AnnouncementRow::into_proto).collect::<CellResult<Vec<_>>>()?;
         Ok(AnnouncementList { announcements })
@@ -192,26 +210,73 @@ impl RegistryCell {
         self.announcement_row(&b.id)
     }
 
-    /// Active broadcast announcements eligible for `person` (`created_at >= person.created_at`
-    /// and audience matches `has_seat`), converted into wire `Notice` items.
-    pub(super) fn announcements_for(&self, person: &str, has_seat: bool, changelog_base: Option<&str>) -> CellResult<Vec<Notice>> {
+    /// Active broadcast announcements eligible for `person` (`created_at >= person.created_at`,
+    /// audience matches `recipient`, and placement matches `include_quiet`), converted into
+    /// wire `Notice` items with absolute `action.open` URLs.
+    pub(super) fn announcements_for(
+        &self,
+        person: &str,
+        recipient: AnnouncementRecipient,
+        include_quiet: bool,
+        changelog_base: Option<&str>,
+    ) -> CellResult<Vec<Notice>> {
         let Some(joined) = self.row::<CreatedRow>("SELECT created_at FROM identities WHERE id = ?", vec![person.into()])? else {
             return Ok(vec![]);
         };
         let now = js::now_ms();
-        let role = if has_seat { "seats" } else { "guests" };
+        let quiet_clause = if include_quiet { "" } else { "AND quiet = 0" };
+        let rows = match recipient.sql_role() {
+            Some(role) => self.rows::<AnnouncementRow>(
+                &format!(
+                    "SELECT {COLUMNS} FROM announcements
+                     WHERE retracted_at IS NULL
+                       AND (expires_at IS NULL OR expires_at > ?)
+                       AND created_at >= ?
+                       AND audience IN ('all', ?)
+                       {quiet_clause}
+                     ORDER BY created_at DESC, id DESC"
+                ),
+                vec![SqlStorageValue::Integer(now), SqlStorageValue::Integer(joined.created_at), role.into()],
+            )?,
+            None => self.rows::<AnnouncementRow>(
+                &format!(
+                    "SELECT {COLUMNS} FROM announcements
+                     WHERE retracted_at IS NULL
+                       AND (expires_at IS NULL OR expires_at > ?)
+                       AND created_at >= ?
+                       AND audience = 'all'
+                       {quiet_clause}
+                     ORDER BY created_at DESC, id DESC"
+                ),
+                vec![SqlStorageValue::Integer(now), SqlStorageValue::Integer(joined.created_at)],
+            )?,
+        };
+        let platform = self.cfg.platform();
+        rows.into_iter().map(|row| Ok(announcement_to_notice(&row.into_proto()?, &platform, changelog_base))).collect()
+    }
+
+    /// Active broadcast announcements eligible by `created_at` and placement for
+    /// a person without a Registry seat (`mine.seat == None`), leaving audience
+    /// matching (`seats` vs `guests`) to `notices::route` once the person's
+    /// actual ledger standing is known.
+    pub(super) fn announcements_unseated(&self, person: &str, include_quiet: bool) -> CellResult<Vec<Announcement>> {
+        let Some(joined) = self.row::<CreatedRow>("SELECT created_at FROM identities WHERE id = ?", vec![person.into()])? else {
+            return Ok(vec![]);
+        };
+        let now = js::now_ms();
+        let quiet_clause = if include_quiet { "" } else { "AND quiet = 0" };
         let rows = self.rows::<AnnouncementRow>(
             &format!(
                 "SELECT {COLUMNS} FROM announcements
                  WHERE retracted_at IS NULL
                    AND (expires_at IS NULL OR expires_at > ?)
                    AND created_at >= ?
-                   AND audience IN ('all', ?)
-                 ORDER BY created_at DESC, id DESC LIMIT 50"
+                   {quiet_clause}
+                 ORDER BY created_at DESC, id DESC"
             ),
-            vec![SqlStorageValue::Integer(now), SqlStorageValue::Integer(joined.created_at), role.into()],
+            vec![SqlStorageValue::Integer(now), SqlStorageValue::Integer(joined.created_at)],
         )?;
-        rows.into_iter().map(|row| Ok(announcement_to_notice(&row.into_proto()?, changelog_base))).collect()
+        rows.into_iter().map(AnnouncementRow::into_proto).collect()
     }
 
     pub(super) fn announcements_route(&self, path: &str, bytes: &[u8]) -> Option<CellResult<Response>> {

@@ -584,7 +584,6 @@ function updateNotifyPreview() {
   const body = el("div", "", "notify-prev-body");
   const top = el("div", "", "notify-prev-top");
   top.append(el("span", title, "notify-prev-title"));
-  if (!d.quiet) top.append(el("span", "Banner", `notify-prev-pill${d.level === "warn" ? " warn" : ""}`));
   body.append(top);
   if (d.text) body.append(el("p", d.text, "notify-prev-desc"));
   if (d.actionLabel && d.actionOpen && (d.preset !== "changelog" || adminChangelogUrl)) {
@@ -635,6 +634,13 @@ document.addEventListener("DOMContentLoaded", guard(async () => {
     say(`made ${t.code}`);
   }));
   const notifyForm = $("notify-new");
+  // Default banner placement to a 7-day expiry so operators don't inadvertently
+  // ship a permanent banner to older clients / iOS (operators can still pick Never).
+  notifyForm.elements.placement.addEventListener("change", () => {
+    if (notifyForm.elements.placement.value === "banner" && notifyForm.elements.expires.value === "0") {
+      notifyForm.elements.expires.value = "7";
+    }
+  });
   notifyForm.addEventListener("input", updateNotifyPreview);
   notifyForm.addEventListener("change", updateNotifyPreview);
   updateNotifyPreview();

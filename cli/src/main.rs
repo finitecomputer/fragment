@@ -718,6 +718,9 @@ enum OperatorCmd {
         /// Custom action target (`changelog`, `changelog#<anchor>`, `/settings#...`, https://, or mailto:)
         #[arg(long)]
         action_open: Option<String>,
+        /// Automatically expire this notification after this many days
+        #[arg(long)]
+        expires_days: Option<u32>,
         #[arg(long)]
         key_file: Option<PathBuf>,
     },
@@ -2259,7 +2262,7 @@ fn run(cli: Cli) -> Result<()> {
             }
             return Ok(());
         }
-        Cmd::Operator { sub: OperatorCmd::Notify { title, text, audience, level, banner, changelog, action_label, action_open, key_file } } => {
+        Cmd::Operator { sub: OperatorCmd::Notify { title, text, audience, level, banner, changelog, action_label, action_open, expires_days, key_file } } => {
             let c = operator_client(&cli.host, cli.verbose, key_file.as_deref())?;
             let (label, open) = match (changelog, action_label, action_open) {
                 (Some(anchor), label, None) => {
@@ -2283,6 +2286,16 @@ fn run(cli: Cli) -> Result<()> {
             }
             if let Some(o) = open {
                 body["actionOpen"] = json!(o);
+            }
+            if let Some(days) = expires_days {
+                if days == 0 {
+                    return Err(usage("--expires-days must be at least 1"));
+                }
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|_| anyhow::anyhow!("system clock before epoch"))?
+                    .as_millis() as i64;
+                body["expiresAt"] = json!(now_ms.saturating_add(i64::from(days) * 24 * 3_600 * 1_000));
             }
             let v = admin_answer(&c, c.post_json("/api/admin/notifications", &body)?)?;
             json_exit(j, &v);

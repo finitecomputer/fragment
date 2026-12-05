@@ -108,19 +108,13 @@ fn page_file(name: &str) -> &'static File {
     fragment_templates::shell(name).unwrap_or_else(|| panic!("the shell's {name} is in the release's index"))
 }
 
-/// Where the shell may frame: this origin, every fragment's and computer's
-/// host under the suffix, and (when configured as an external URL) the
-/// deployment's changelog fragment origin.
+/// Where the shell may frame: this origin, and every fragment's and computer's
+/// host under the suffix (external changelogs open in a new tab).
 fn frame_src(cfg: &Config, url: &Url) -> String {
     let platform = cfg.platform();
     let scheme = url.scheme();
     let port = url.port().map(|p| format!(":{p}")).unwrap_or_default();
-    let mut src = format!("'self' {platform} {scheme}://*.{}{port}", cfg.host_suffix);
-    if let Some(ext) = cfg.changelog_fragment.as_ref().and_then(|t| t.external_origin()) {
-        src.push(' ');
-        src.push_str(&ext);
-    }
-    src
+    format!("'self' {platform} {scheme}://*.{}{port}", cfg.host_suffix)
 }
 
 /// `GET /`, `GET /settings`, `GET /apps`, `GET /brains`, `GET /history`,

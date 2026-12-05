@@ -230,20 +230,42 @@ pub fn admin(s: &mut Suite, api: &Api) -> Result<()> {
     let ivy_hit = ivy_notices.body["notices"].as_array().into_iter().flatten().find(|n| n["id"] == ann_notice_id.as_str()).cloned().unwrap_or(Value::Null);
     let late_person = api.person()?;
     let late_notices = api.signed(&late_person, "GET", "/api/notices?field=1&bell=1", None)?;
+    let guest_seat = api.signed(&ann_before_guest, "GET", "/api/seat", None)?;
+    let is_guest = guest_seat.body["guest"] == true;
     let guest_notices = api.signed(&ann_before_guest, "GET", "/api/notices?field=1&bell=1", None)?;
+    let guest_saw = guest_notices.body["notices"].as_array().into_iter().flatten().any(|n| n["id"] == ann_notice_id.as_str());
+    // Also verify a guests-only broadcast is hidden from active seats (`ivy`).
+    let guest_only = api.signed(
+        &operator,
+        "POST",
+        "/api/admin/notifications",
+        Some(&json!({ "title": "Upgrade to a seat", "audience": "guests", "level": "info", "quiet": true })),
+    )?;
+    let guest_only_id = guest_only.body["id"].as_str().unwrap_or("").to_string();
+    let guest_only_notice_id = format!("announce:{guest_only_id}");
+    let ivy_sees_guest_only = api.signed(&ivy, "GET", "/api/notices?field=1&bell=1", None)?.body["notices"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .any(|n| n["id"] == guest_only_notice_id.as_str());
+    if !guest_only_id.is_empty() {
+        let _ = api.signed(&operator, "DELETE", &format!("/api/admin/notifications/{guest_only_id}"), None);
+    }
+    let expected_open = format!("{}/settings#settings-connections", api.base.trim_end_matches('/'));
     s.ok(
-        "an operator publishes a quiet seats-only broadcast: listed, visible to existing seated users with ?bell=1, hidden from legacy callers, guests, and users who joined after",
+        "an operator publishes a quiet seats-only broadcast: listed, visible to existing seated users with ?bell=1, absolute action URL, hidden from legacy callers, mismatched audiences, and users who joined after",
         ann_created.status == 200
             && ann_list.status == 200
             && ann_list.body["announcements"].as_array().is_some_and(|a| a.iter().any(|x| x["id"] == ann_id.as_str()))
             && ivy_hit["quiet"] == true
             && ivy_hit["dismissible"] == true
             && !ivy_hit["read"].as_bool().unwrap_or(false)
-            && ivy_hit["actions"][0]["open"] == "/settings#settings-connections"
+            && ivy_hit["actions"][0]["open"] == expected_open.as_str()
             && !ivy_legacy.body["notices"].as_array().into_iter().flatten().any(|n| n["id"] == ann_notice_id.as_str())
-            && !guest_notices.body["notices"].as_array().into_iter().flatten().any(|n| n["id"] == ann_notice_id.as_str())
+            && (guest_saw != is_guest)
+            && !ivy_sees_guest_only
             && !late_notices.body["notices"].as_array().into_iter().flatten().any(|n| n["id"] == ann_notice_id.as_str()),
-        json!({ "created": ann_created.body, "ivy": ivy_hit, "legacy": ivy_legacy.body, "guest": guest_notices.body, "late": late_notices.body }),
+        json!({ "created": ann_created.body, "ivy": ivy_hit, "expected_open": expected_open, "legacy": ivy_legacy.body, "is_guest": is_guest, "guest_saw": guest_saw, "ivy_sees_guest_only": ivy_sees_guest_only, "late": late_notices.body }),
     );
     let read_r = api.signed(&ivy, "POST", "/api/notices/read", Some(&json!({ "ids": [ann_notice_id] })))?;
     let ivy_after_read = api.signed(&ivy, "GET", "/api/notices?field=1&bell=1", None)?;
@@ -582,9 +604,11 @@ pub fn admin_page(s: &mut Suite, api: &Api) -> Result<()> {
         );
     s.ok("its Notifications tab previews, publishes, lists, and retracts a broadcast", retracted, b.eval(&page, "[document.getElementById('status').textContent, document.getElementById('notify-rows').textContent]")?);
 
-    // End-to-end shell bell check in Chrome: publish a quiet Billing broadcast,
-    // verify unread badge + collapsed-sidebar toggle badge on `/`, click Billing
-    // to mark read and open Settings at `#settings-billing`, then dismiss.
+    // End-to-end shell bell check in Chrome: first boot at phone width (390px)
+    // to verify narrow layout startup without TDZ crash and collapsed-sidebar
+    // toggle badge; then open the popover, verify clicking an unread item keeps
+    // the popover open while marking read, click Billing to open #settings-billing,
+    // and dismiss to empty state.
     let bell_ann = api.signed(
         &s.operator,
         "POST",
@@ -600,6 +624,20 @@ pub fn admin_page(s: &mut Suite, api: &Api) -> Result<()> {
         })),
     )?;
     let bell_ann_id = bell_ann.body["id"].as_str().unwrap_or("").to_string();
+    let phone_page = b.open("about:blank")?;
+    b.viewport(&phone_page, 390, 844, true)?;
+    b.navigate(&phone_page, &format!("{}/apps", api.base))?;
+    let phone_ok = bell_ann.status == 200
+        && b.until(
+            &phone_page,
+            "!document.getElementById('layout')?.hidden && document.getElementById('layout').classList.contains('narrow') && !document.getElementById('notifications-toggle-badge')?.hidden && document.getElementById('notifications-toggle-badge').textContent.trim() === '1'",
+            wait,
+        );
+    s.ok(
+        "the shell boots cleanly at phone width (390px) and mirrors unread count onto #toggle-left",
+        phone_ok,
+        b.eval(&phone_page, "[document.getElementById('layout')?.className, document.getElementById('notifications-toggle-badge')?.textContent, document.getElementById('notifications-toggle-badge')?.hidden]")?,
+    );
     let shell_page = b.open(&format!("{}/apps", api.base))?;
     b.viewport(&shell_page, 1280, 900, false)?;
     let badged = bell_ann.status == 200
@@ -622,13 +660,24 @@ pub fn admin_page(s: &mut Suite, api: &Api) -> Result<()> {
             "!document.getElementById('notifications-popover').hidden && document.getElementById('notifications-popover').textContent.includes('Billing check')",
             wait,
         );
-    if popover_ok {
+    // Click the unread item row itself: must mark read AND keep the popover open.
+    let stayed_open_on_read = if popover_ok {
+        b.click(&shell_page, "#notifications-popover .notif-item.unread .notif-title")?;
+        b.until(
+            &shell_page,
+            "!document.getElementById('notifications-popover').hidden && document.getElementById('notifications-badge').hidden && !document.querySelector('#notifications-popover .notif-item.unread')",
+            wait,
+        )
+    } else {
+        false
+    };
+    if stayed_open_on_read {
         b.eval(
             &shell_page,
             "[...document.querySelectorAll('#notifications-popover .notif-action')].find(a => a.textContent.trim() === 'Billing')?.click()",
         )?;
     }
-    let billing_opened = popover_ok
+    let billing_opened = stayed_open_on_read
         && b.until(
             &shell_page,
             "document.getElementById('notifications-popover').hidden && document.getElementById('notifications-badge').hidden && !!document.getElementById('settings-billing')",
@@ -649,7 +698,7 @@ pub fn admin_page(s: &mut Suite, api: &Api) -> Result<()> {
         let _ = api.signed(&s.operator, "DELETE", &format!("/api/admin/notifications/{bell_ann_id}"), None);
     }
     s.ok(
-        "the shell notification bell badges a broadcast, opens Settings at #settings-billing and marks read, and dismisses to empty state",
+        "the shell notification bell badges a broadcast, keeps the popover open when clicking unread to mark read, opens Settings at #settings-billing, and dismisses to empty state",
         dismissed_ok,
         b.eval(&shell_page, "[document.getElementById('notifications-badge')?.textContent, document.getElementById('notifications-badge')?.hidden, !!document.getElementById('settings-billing'), document.getElementById('notifications-popover')?.textContent]")?,
     );
