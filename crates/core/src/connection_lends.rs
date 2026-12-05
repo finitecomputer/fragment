@@ -38,6 +38,11 @@ pub struct StoredLend {
     pub provider: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// Provider's stable account identifier (e.g., OIDC `sub`) at grant time,
+    /// used to match per-account disconnect fences (`FENCE_ACCOUNT`) without
+    /// leaking into the public wire view.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_identifier: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_label: Option<String>,
     pub granted_at: i64,
@@ -222,10 +227,11 @@ pub fn check_egress<'a>(
         return Err(PlacementError::Cleartext);
     }
     if !provider.deny.is_empty() {
-        let Some(segs) = crate::swap::plain_segments(url.path()) else {
+        let lower_headers: Vec<(String, String)> = headers.iter().map(|(k, v)| (k.to_ascii_lowercase(), v.clone())).collect();
+        let Some((methods, segs)) = crate::swap::call_of(method, &lower_headers, url.path()) else {
             return Err(PlacementError::Denied);
         };
-        if provider.deny.iter().any(|d| d.matches(method, &segs)) {
+        if methods.iter().any(|m| provider.deny.iter().any(|d| d.matches(m, &segs))) {
             return Err(PlacementError::Denied);
         }
     }
@@ -313,6 +319,7 @@ mod tests {
             key: key.into(),
             provider: provider.into(),
             account: account.map(str::to_string),
+            account_identifier: account.map(|a| format!("sub-{a}")),
             account_label: Some("alex@example.com".into()),
             granted_at: 1_700_000_000_000,
         }
@@ -409,5 +416,12 @@ mod tests {
         p.account_host = Some(AccountHost { under: "my.salesforce.com".into(), metadata: "instance_url".into() });
         let sf_url = Url::parse("https://acme.my.salesforce.com/services/data").unwrap();
         assert_eq!(check_egress(&p, "GET", &sf_url, &hdrs, "GOOGLE_TOKEN", false), Ok(p.account_host.as_ref()));
+
+        // Method-override header cannot bypass provider.deny (Council O3).
+        p.deny = vec![crate::catalog::Deny::try_from("DELETE /calendar/v3/calendars".to_string()).unwrap()];
+        assert_eq!(check_egress(&p, "DELETE", &ok_url, &hdrs, "GOOGLE_TOKEN", false), Err(PlacementError::Denied));
+        let mut override_hdrs = hdrs.clone();
+        override_hdrs.insert("X-HTTP-Method-Override".into(), "DELETE".into());
+        assert_eq!(check_egress(&p, "POST", &ok_url, &override_hdrs, "GOOGLE_TOKEN", false), Err(PlacementError::Denied));
     }
 }

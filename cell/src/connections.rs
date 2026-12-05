@@ -308,10 +308,12 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
                 return Err(if why == AppTargetError::Shared { err.because(Reason::UnshareFirst) } else { err });
             }
             conn_lends::validate_grant(app, &info.life, &req_body.key, p, req_body.account.as_deref()).map_err(CellError::invalid)?;
-            // 2. Verify live account ownership & connected state (never fenced or needs_reauthorization).
+            // 2. Capture grant timestamp BEFORE the async state check so a concurrent
+            // disconnect during validation always records `at >= granted_at` (Council A34).
+            let granted_at = crate::js::now_ms();
             let mut listed = BTreeMap::new();
             let states = connection_states(env, cfg, who, workos_user(env, cfg, who), Some(&mut listed)).await?;
-            let account_label = match (p.several(), req_body.account.as_deref()) {
+            let (account_identifier, account_label) = match (p.several(), req_body.account.as_deref()) {
                 (true, Some(acc_id)) => {
                     let theirs = listed.get(*provider).map(Vec::as_slice).unwrap_or_default();
                     let found = theirs
@@ -321,13 +323,14 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
                     if found.state != ProviderState::Connected {
                         return Err(CellError::new(ErrorCode::Conflict, format!("reconnect {provider} account {acc_id:?} first before lending it to an app")));
                     }
-                    found.label.clone()
+                    (found.identifier.clone(), found.label.clone())
                 }
                 (false, None) => {
                     if states.get(*provider).copied() != Some(ProviderState::Connected) {
                         return Err(CellError::new(ErrorCode::Conflict, format!("connect {provider} first before lending it to an app")));
                     }
-                    listed.get(*provider).and_then(|v| v.first()).and_then(|a| a.label.clone())
+                    let first = listed.get(*provider).and_then(|v| v.first());
+                    (first.and_then(|a| a.identifier.clone()), first.and_then(|a| a.label.clone()))
                 }
                 _ => return Err(CellError::invalid("invalid account selection for provider")),
             };
@@ -338,8 +341,9 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
                 key: req_body.key,
                 provider: (*provider).to_string(),
                 account: req_body.account,
+                account_identifier,
                 account_label,
-                granted_at: crate::js::now_ms(),
+                granted_at,
             };
             let lend = crate::vault::conn_lend_put(env, who, &stored).await?;
             json_response(&lend)
@@ -447,14 +451,16 @@ pub(crate) async fn route(req: &Request, env: &Env, url: &Url, signed: &Signed, 
             // fence or none, so a disconnect asked again finishes
             let fence = crate::registry::calls::FenceConnection { identity: who.into(), issuer, provider: provider.to_string(), lasting, account: id.clone() };
             let user = crate::ask_registry(env, &fence).await?.subject;
+            // Revoke every app lend targeting this account right after fencing
+            // and BEFORE vendor deletion, so a transient vendor error cannot
+            // leave old lends alive to reactivate on reconnect (FIN-1101).
+            let _ = crate::vault::conn_lend_revoke(env, who, provider, id.as_deref()).await?;
             // each step may be asked again: a token Pipes no longer gives
             // revokes nothing, and an account it no longer holds is deleted
             let revoked = match (&user, &going) {
                 (Some(u), Some(Going::Held(..)) | None) => disconnect(env, cfg, provider, p.connection_oauth.as_ref(), crate::custody::Whose { person: who, user: u }, id.as_deref()).await?,
                 _ => false,
             };
-            // Immediately revoke every app lend targeting the disconnected account (FIN-1101).
-            let _ = crate::vault::conn_lend_revoke(env, who, provider, id.as_deref()).await?;
             let states = disconnected_told(env, cfg, who, &computer, provider, user).await?;
             let state = states.get(*provider).copied().unwrap_or(ProviderState::NotConnected);
             json_response(&json!({ "provider": provider, "account": id, "state": state, "revoked": revoked }))
@@ -483,10 +489,13 @@ pub(crate) async fn vend_for_app(
     env: &Env,
     cfg: &Config,
     person: &str,
-    provider: &str,
-    account: Option<&str>,
+    lend: &StoredLend,
     account_host: Option<(&AccountHost, &str)>,
 ) -> CellResult<String> {
+    let provider = lend.provider.as_str();
+    let account = lend.account.as_deref();
+    let account_identifier = lend.account_identifier.as_deref();
+    let granted_at = lend.granted_at;
     let p = cfg
         .providers
         .get(provider)
@@ -495,28 +504,30 @@ pub(crate) async fn vend_for_app(
     let user = workos_user(env, cfg, person)
         .await?
         .ok_or_else(|| CellError::new(ErrorCode::NotConnected, format!("connect {provider} first: no account is connected")))?;
-    let mut listed = BTreeMap::new();
-    let states = connection_states(env, cfg, person, std::future::ready(Ok(Some(user.clone()))), Some(&mut listed)).await?;
-    match (p.several(), account) {
-        (true, Some(acc_id)) => {
-            let theirs = listed.get(provider).map(Vec::as_slice).unwrap_or_default();
-            let Some(found) = theirs.iter().find(|a| a.id.as_deref() == Some(acc_id) && !a.fenced) else {
-                return Err(CellError::new(ErrorCode::NotConnected, format!("connect {provider} first: the lent account is disconnected")));
-            };
-            if found.state != ProviderState::Connected {
-                return Err(CellError::new(ErrorCode::NotConnected, format!("connect {provider} again: the lent account needs authorizing again")));
-            }
-        }
-        (true, None) => {
+    // Check ONLY the single lent provider/account's disconnect fence (no N-provider
+    // catalog fan-out on every job.fetch); custody::token enforces live active/reauth state.
+    let fenced = fenced_at(env, cfg, &user).await?;
+    if fenced.providers.iter().any(|f| f == provider) {
+        return Err(CellError::new(ErrorCode::NotConnected, format!("connect {provider} first: no account is connected")));
+    }
+    if p.several() {
+        let Some(acc_id) = account else {
             return Err(CellError::new(ErrorCode::NotConnected, format!("the {provider} lend names no account: grant it again")));
-        }
-        (false, _) => match states.get(provider) {
-            Some(ProviderState::Connected) => {}
-            Some(ProviderState::NeedsReauthorization) => {
-                return Err(CellError::new(ErrorCode::NotConnected, format!("connect {provider} again: its account needs authorizing again")));
+        };
+        if let Some(ident) = account_identifier {
+            if fenced.accounts.iter().any(|f| f.provider == provider && f.identifier == ident) {
+                return Err(CellError::new(ErrorCode::NotConnected, format!("connect {provider} first: the lent account is disconnected")));
             }
-            _ => return Err(CellError::new(ErrorCode::NotConnected, format!("connect {provider} first: no account is connected"))),
-        },
+        }
+        // Check Registry's per-id disconnect timestamp: a stale lend granted on or before
+        // a recorded disconnect stays refused even if Vault revocation failed and the account
+        // was later reconnected, while a fresh lend granted after the disconnect works (Council S15/F-Na).
+        let issuer = crate::keys::workos(env, cfg).await?.issuer();
+        let asked = crate::registry::calls::Disconnected { identity: person.into(), issuer, provider: provider.to_string(), account: acc_id.to_string() };
+        let was = crate::ask_registry(env, &asked).await?;
+        if was.disconnected_at.is_some_and(|at| granted_at <= at) {
+            return Err(CellError::new(ErrorCode::NotConnected, format!("connect {provider} first: the lent account is disconnected")));
+        }
     }
     let api = &cfg.workos()?.api;
     let whose = crate::custody::Whose { person, user: &user };

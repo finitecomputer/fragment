@@ -1141,7 +1141,7 @@ out. An operation as `fragment.json` declares it.
 | field | type | | |
 | --- | --- | --- | --- |
 | `description` | `string` or `null` | optional | What it does, in plain text, for a person or an agent choosing it (1 to `limits::OP_DESCRIPTION_MAX_CHARS` characters). None when the manifest gives none, and then absent from the wire. |
-| `ephemeral` | `boolean` | optional | A mutation whose calls leave no ledger row (`"ephemeral": true`): no replay (the same id runs again) and no effects (docs/api.md, Apps). |
+| `ephemeral` | `boolean` | optional | Ephemeral operation (`"ephemeral": true`, docs/api.md, Apps): on a mutation, leaves no ledger row (no replay, no effects); on a job, restricts `runs.output` to the initiating caller for a short delivery window (60s) and scrubs `output` to NULL at rest on expiry. |
 | `input` | `any` | optional | Its input's JSON Schema (the supported subset); also its tool schema. |
 | `kind` | [`OpKind`](#opkind) | required |  |
 | `role` | [`Role`](#role) | required | The weakest role that may call it. |
