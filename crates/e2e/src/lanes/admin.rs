@@ -588,6 +588,9 @@ pub fn admin_page(s: &mut Suite, api: &Api) -> Result<()> {
         "document.getElementById('notify-preview-inbox').textContent.includes('New Linear connector') && document.getElementById('notify-preview-inbox').textContent.includes('Connections')",
         wait,
     );
+    if previewed {
+        let _ = b.screenshot(&page, &shots.join("admin-notifications-preview.png"));
+    }
     b.eval(&page, "document.getElementById('notify-new').requestSubmit()")?;
     let published = previewed
         && b.until(
@@ -633,6 +636,9 @@ pub fn admin_page(s: &mut Suite, api: &Api) -> Result<()> {
             "!document.getElementById('layout')?.hidden && document.getElementById('layout').classList.contains('narrow') && !document.getElementById('notifications-toggle-badge')?.hidden && document.getElementById('notifications-toggle-badge').textContent.trim() === '1'",
             wait,
         );
+    if phone_ok {
+        let _ = b.screenshot(&phone_page, &shots.join("shell-phone-390-badge.png"));
+    }
     s.ok(
         "the shell boots cleanly at phone width (390px) and mirrors unread count onto #toggle-left",
         phone_ok,
@@ -660,6 +666,14 @@ pub fn admin_page(s: &mut Suite, api: &Api) -> Result<()> {
             "!document.getElementById('notifications-popover').hidden && document.getElementById('notifications-popover').textContent.includes('Billing check')",
             wait,
         );
+    if popover_ok {
+        for scheme in ["dark", "light"] {
+            let _ = b.color_scheme(&shell_page, scheme);
+            let _ = b.eval(&shell_page, "document.fonts.ready.then(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))))");
+            let _ = b.screenshot(&shell_page, &shots.join(format!("shell-inbox-popover-{scheme}.png")));
+        }
+        let _ = b.color_scheme(&shell_page, "dark");
+    }
     // Click the unread item row itself: must mark read AND keep the popover open.
     let stayed_open_on_read = if popover_ok {
         b.click(&shell_page, "#notifications-popover .notif-item.unread .notif-title")?;

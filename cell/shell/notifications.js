@@ -90,7 +90,9 @@ export function createNotifications({
       popover.style.right = "12px";
       popover.style.top = `${Math.round(rect.bottom + 8)}px`;
     } else {
-      const left = Math.min(Math.round(rect.right + 12), Math.max(12, globalThis.innerWidth - 352));
+      const sidebarRect = button.closest?.(".sidebar")?.getBoundingClientRect?.();
+      const anchorRight = sidebarRect && Number.isFinite(sidebarRect.right) ? Math.max(rect.right, sidebarRect.right) : rect.right;
+      const left = Math.min(Math.round(anchorRight + 10), Math.max(12, globalThis.innerWidth - 352));
       popover.style.left = `${left}px`;
       popover.style.right = "";
       popover.style.top = `${Math.max(12, Math.round(rect.top - 4))}px`;
