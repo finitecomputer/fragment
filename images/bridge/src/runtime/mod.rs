@@ -389,6 +389,11 @@ pub struct TurnStart {
     /// words they are, and what was said there just before. The driver
     /// puts it in `note`, before the journal's.
     pub place: Option<String>,
+    /// True when the chat's verified audience at turn start is exclusively the
+    /// agent's owner (members-only visibility, no other people, no foreign/guest
+    /// agents, and no external connector door). Does not retroactively erase
+    /// prior session history if someone is added to the chat later.
+    pub owner_only: bool,
 }
 
 impl TurnStart {
@@ -541,6 +546,11 @@ pub struct LateCard {
     pub request: Option<String>,
 }
 
+/// Async callback supplied by the driver to revalidate a chat's live visibility
+/// and full membership (for `(agent_fragment, chat_fragment, owner)`) right
+/// before a runtime attaches owner-only context.
+pub type OwnerOnlyCheck = std::sync::Arc<dyn Fn(String, String, String) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
 /// A runtime's two queues, the bridge's shutdown signal, and the hold.
 pub struct RuntimeIo {
     pub commands: mpsc::Receiver<Command>,
@@ -554,6 +564,9 @@ pub struct RuntimeIo {
     /// counted while it runs outside a turn under a hold or not: the bridge
     /// answers only at none. One with nothing outside its turns counts none.
     pub unquiet: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    /// Live owner-only audience revalidator (invoked only by runtimes that
+    /// attach owner-only context, such as Hermes Relay). `None` fails closed.
+    pub check_owner_only: Option<OwnerOnlyCheck>,
 }
 
 pub type RuntimeFuture = Pin<Box<dyn Future<Output = Result<(), RuntimeError>> + Send>>;

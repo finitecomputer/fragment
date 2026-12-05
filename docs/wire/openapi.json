@@ -4913,6 +4913,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Pass `false` to exclude archived fragments server-side.",
+            "in": "query",
+            "name": "archived",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -4925,6 +4934,19 @@
               }
             },
             "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
           },
           "401": {
             "content": {

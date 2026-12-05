@@ -744,7 +744,7 @@ fn work_dirs(profile: &Path, a: &Agent, ids: Option<(u32, u32)>) {
 /// The config is written before `.env`, so the directory is a profile to
 /// Hermes (an identity file) only once its config is whole.
 #[allow(clippy::too_many_arguments)]
-async fn write_profile(api: &Api, a: &Agent, home: &Path, ids: Option<(u32, u32)>, route: &hermes::Route, credential_env: &[String], team: &[hermes::Teammate], brains: &hermes::Brains) {
+async fn write_profile(api: &Api, a: &Agent, home: &Path, ids: Option<(u32, u32)>, route: &hermes::Route, credential_env: &[String], team: &[hermes::Teammate]) {
     let t = Instant::now();
     let high_on = env("FRAGMENT_HIGH_TIER").as_deref() == Some("on");
     let own = move |p: &Path| chown(p, ids);
@@ -760,7 +760,7 @@ async fn write_profile(api: &Api, a: &Agent, home: &Path, ids: Option<(u32, u32)
     // Which agent this profile is: what retiring it later reads.
     let _ = std::fs::write(dir.join(".fragment-agent"), &a.fragment);
     let face = read_face(api, a).await;
-    let main = write_config(api, a, &dir, ids, route, credential_env, high_on, &face, team, brains).await;
+    let main = write_config(api, a, &dir, ids, route, credential_env, high_on, &face, team).await;
     // who the agent is and its credentials, for Hermes and its terminal (the
     // fragment CLI, the skills' helpers, any SDK): written whole each time,
     // after the config
@@ -930,7 +930,7 @@ async fn read_face(api: &Api, a: &Agent) -> Result<fragment_bridge::api::Face, (
 /// unread keeps it the same way. Answers the model it names, or none if it
 /// was left as it was.
 #[allow(clippy::too_many_arguments)]
-async fn write_config(api: &Api, a: &Agent, dir: &Path, ids: Option<(u32, u32)>, route: &hermes::Route, credential_env: &[String], high_on: bool, face: &Result<fragment_bridge::api::Face, ()>, team: &[hermes::Teammate], brains: &hermes::Brains) -> Option<hermes::MainModel> {
+async fn write_config(api: &Api, a: &Agent, dir: &Path, ids: Option<(u32, u32)>, route: &hermes::Route, credential_env: &[String], high_on: bool, face: &Result<fragment_bridge::api::Face, ()>, team: &[hermes::Teammate]) -> Option<hermes::MainModel> {
     let config = dir.join("config.yaml");
     let answer = api.file(&a.fragment, &a.fragment, "agent.json", fragment_bridge::api::AGENT_JSON_MAX_BYTES).await;
     let tier = hermes::Tier::read(&answer, high_on).or_else(|| {
@@ -947,7 +947,7 @@ async fn write_config(api: &Api, a: &Agent, dir: &Path, ids: Option<(u32, u32)>,
     let (main, deep_unused) = main.with_deep(a, answer.as_ref().ok().and_then(|b| hermes::OwnModel::deep_of(b)));
     let reasoning = main.reasoning(hermes::Reasoning::of(answer.as_ref().ok().map(|b| b.as_ref())), route);
     let home = fragment_bridge::api::Home::of(answer.as_ref().ok().map(|b| b.as_ref()));
-    let text = hermes::profile_config(a, name, role, home, team, brains, &main, reasoning, route, credential_env, &dir.join(hermes::CREDENTIALS_FILE));
+    let text = hermes::profile_config(a, name, role, home, team, &main, reasoning, route, credential_env, &dir.join(hermes::CREDENTIALS_FILE));
     if std::fs::read_to_string(&config).ok().as_deref() != Some(text.as_str()) {
         write_whole(&config, &text, ids);
         if let (Some(own), Some(why)) = (&own, &unused) {
@@ -1005,34 +1005,68 @@ async fn team_of(api: &Api, agents: &[Agent], home: &Path) -> (Vec<Result<fragme
     (faces, team)
 }
 
-/// The Brains and Session Archive each Hermes agent can read acting for its
-/// owner (`GET /api/fragments?for=`, One Right Way; FIN-960). On a transient
-/// read error, keeps the agent's previously known roster instead of dropping it.
+/// The active Brains and Session Archive each Hermes agent can read acting for
+/// its owner (`GET /api/fragments?for=&archived=false`; FIN-960). On a
+/// transient read error, keeps the agent's previously known roster (or omits
+/// it so any existing `brains.txt` from a previous boot stays untouched).
 async fn brains_of(api: &Api, agents: &[Agent], prev: &BTreeMap<String, hermes::Brains>) -> BTreeMap<String, hermes::Brains> {
     let hermes_agents = agents::hermes(agents);
-    let lists = futures_util::future::join_all(hermes_agents.iter().map(|a| api.fragments_for(&a.fragment, &a.owner))).await;
+    let lists = futures_util::future::join_all(hermes_agents.iter().map(|a| api.fragments_active_for(&a.fragment, &a.owner))).await;
     let mut out = BTreeMap::new();
     for (a, list) in hermes_agents.iter().zip(lists) {
-        let roster = match list {
-            Ok(entries) => hermes::Brains::from_fragments(&entries),
-            Err(_) => prev.get(&a.fragment).cloned().unwrap_or_default(),
-        };
-        out.insert(a.fragment.clone(), roster);
+        match list {
+            Ok(entries) => {
+                out.insert(a.fragment.clone(), hermes::Brains::from_fragments(&entries));
+            }
+            // Definitive auth/not-found refusal: clear any stale roster on disk.
+            Err(e) if e.status().is_some_and(|s| matches!(s, 401 | 403 | 404)) => {
+                out.insert(a.fragment.clone(), hermes::Brains::default());
+            }
+            // Transient network/5xx error: keep prior roster (or leave disk untouched).
+            Err(_) => {
+                if let Some(kept) = prev.get(&a.fragment) {
+                    out.insert(a.fragment.clone(), kept.clone());
+                }
+            }
+        }
     }
     out
+}
+
+/// Write (or remove when empty) each Hermes agent's owner-only `brains.txt`
+/// roster inside its profile dir so Relay can attach it strictly on owner-only
+/// chat turns. Agents whose fetch hit a transient error reuse their prior
+/// in-memory roster when available (or are skipped when none exists so prior
+/// disk files stay intact); definitive 401/403/404 refusals produce an empty
+/// roster so stale `brains.txt` files are removed.
+fn write_brains_all(home: &Path, ids: Option<(u32, u32)>, agents: &[Agent], brains: &BTreeMap<String, hermes::Brains>) {
+    for a in agents::hermes(agents) {
+        let Some(roster) = brains.get(&a.fragment) else {
+            continue;
+        };
+        let dir = hermes::profile_dir(home, &a.fragment);
+        if !dir.is_dir() {
+            continue;
+        }
+        let path = dir.join(hermes::BRAINS_FILE);
+        let text = hermes::told_brains(roster);
+        if text.is_empty() {
+            let _ = std::fs::remove_file(&path);
+        } else if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+            write_whole(&path, &text, ids);
+        }
+    }
 }
 
 /// Each agent's profile at a boot, all at once (each is a directory of its
 /// own, and its reads are its own), and the profiles of agents that left
 /// this computer retired: moved aside, never deleted. Only a boot retires
 /// one: no Hermes runs yet that could be winding down a turn in it.
-#[allow(clippy::too_many_arguments)]
-async fn profiles(api: &Api, agents: &[Agent], home: &Path, ids: Option<(u32, u32)>, route: &hermes::Route, credential_env: &[String], team: &[hermes::Teammate], brains: &BTreeMap<String, hermes::Brains>) {
+async fn profiles(api: &Api, agents: &[Agent], home: &Path, ids: Option<(u32, u32)>, route: &hermes::Route, credential_env: &[String], team: &[hermes::Teammate]) {
     let profiles_root = home.join("profiles");
     let _ = std::fs::create_dir_all(&profiles_root);
     chown(&profiles_root, ids);
-    let empty = hermes::Brains::default();
-    futures_util::future::join_all(agents.iter().map(|a| write_profile(api, a, home, ids, route, credential_env, team, brains.get(&a.fragment).unwrap_or(&empty)))).await;
+    futures_util::future::join_all(agents.iter().map(|a| write_profile(api, a, home, ids, route, credential_env, team))).await;
     if let Ok(entries) = std::fs::read_dir(&profiles_root) {
         for e in entries.filter_map(Result::ok) {
             let marker = std::fs::read_to_string(e.path().join(".fragment-agent")).unwrap_or_default();
@@ -1220,13 +1254,12 @@ async fn ask_gateway(home: &Path, verb: &str) -> Result<serde_json::Value, Strin
 /// names `now`, every agent the bridge may run: one that left leaves it, so
 /// the bridge stops at once.
 #[allow(clippy::too_many_arguments)]
-async fn follow_agents(api: &Api, change: &agents::Change, now: &[Agent], restoring: &Restoring, home: &Path, ids: Option<(u32, u32)>, route: &hermes::Route, credential_env: &[String], team: &[hermes::Teammate], brains: &BTreeMap<String, hermes::Brains>) -> (String, agents::Restored) {
+async fn follow_agents(api: &Api, change: &agents::Change, now: &[Agent], restoring: &Restoring, home: &Path, ids: Option<(u32, u32)>, route: &hermes::Route, credential_env: &[String], team: &[hermes::Teammate]) -> (String, agents::Restored) {
     let t = Instant::now();
     let names = |l: &[Agent]| l.iter().map(|a| a.fragment.clone()).collect::<Vec<_>>();
     ev!("agents.changed", { "added": names(&change.added), "removed": names(&change.removed), "credentials": names(&change.credentials), "agents": now.len() });
-    let empty = hermes::Brains::default();
     for a in &change.added {
-        write_profile(api, a, home, ids, route, credential_env, team, brains.get(&a.fragment).unwrap_or(&empty)).await;
+        write_profile(api, a, home, ids, route, credential_env, team).await;
     }
     // an agent's credentials changed: its next turn reads them (its `.env`),
     // and its terminal's next session (its credentials file); and its model,
@@ -1235,7 +1268,7 @@ async fn follow_agents(api: &Api, change: &agents::Change, now: &[Agent], restor
     for a in &change.credentials {
         write_credentials(a, home, ids);
         let face = read_face(api, a).await;
-        write_config(api, a, &hermes::profile_dir(home, &a.fragment), ids, route, credential_env, high_on, &face, team, brains.get(&a.fragment).unwrap_or(&empty)).await;
+        write_config(api, a, &hermes::profile_dir(home, &a.fragment), ids, route, credential_env, high_on, &face, team).await;
         ev!("profile.credentials", { "agent": a.fragment, "providers": a.credentials.iter().map(|c| c.provider.clone()).collect::<Vec<_>>() });
     }
     if !change.added.is_empty() {
@@ -1667,8 +1700,7 @@ async fn boot_main() {
     // HERMES_BOOT_SCREEN_IDLE_MS: a test's shorter idle bound for desktops
     let (screen_idle_ms, screen_idle_every_ms) = desktop::idle_bounds(env("HERMES_BOOT_SCREEN_IDLE_MS").as_deref());
     // each agent's route, in the gateway's config (bots.rs, `profile_routes`),
-    // every agent as its teammates' (whatever runs it), and each Hermes agent's
-    // accessible brains (FIN-960), read together
+    // and every agent as its teammates' (whatever runs it), read together
     let no_brains = BTreeMap::new();
     let (routed, (_, mut team), mut brains) = tokio::join!(route_chats(&api, &hermes_agents), team_of(&api, &agents, &home), brains_of(&api, &agents, &no_brains));
     let routes = bots::profile_routes(&hermes_agents, &routed);
@@ -1687,7 +1719,8 @@ async fn boot_main() {
     // Hermes skips an external dir it does not find, until the profile's
     // config changes. What it holds is installed off the boot's path.
     managed_dir();
-    profiles(&api, &hermes_agents, &home, ids, &route, &credential_env, &team, &brains).await;
+    profiles(&api, &hermes_agents, &home, ids, &route, &credential_env, &team).await;
+    write_brains_all(&home, ids, &agents, &brains);
     ev!("boot.configured", { "agents": agents.len(), "ms": t0.elapsed().as_millis() as u64 });
 
     match tokio::time::timeout(Duration::from_millis(END_PREVIOUS_LIFE_MS_MAX), ending).await {
@@ -1832,9 +1865,8 @@ async fn boot_main() {
                             credential_env = c.credential_env.clone();
                             // none whose files a restore is syncing (`restore`)
                             let running = restoring.lock().expect("the restores are never poisoned").running.keys().cloned().collect::<BTreeSet<String>>();
-                            let empty = hermes::Brains::default();
                             for a in agents::hermes(&agents).iter().filter(|a| c.agents.iter().any(|n| n.fragment == a.fragment) && !running.contains(&a.fragment)) {
-                                write_profile(&api, a, &home, ids, &route, &credential_env, &team, brains.get(&a.fragment).unwrap_or(&empty)).await;
+                                write_profile(&api, a, &home, ids, &route, &credential_env, &team).await;
                             }
                         }
                         // the deployment's models changed (a release): every
@@ -1842,10 +1874,9 @@ async fn boot_main() {
                         if c.models.is_some() && c.models != Some(route.ids.clone()) {
                             route = hermes::Route::new(&model, c.models.as_ref());
                             ev!("profile.model_ids", { "ids": route.ids });
-                            let empty = hermes::Brains::default();
                             for a in agents::hermes(&agents).iter().filter(|a| c.agents.iter().any(|n| n.fragment == a.fragment)) {
                                 let face = read_face(&api, a).await;
-                                write_config(&api, a, &hermes::profile_dir(&home, &a.fragment), ids, &route, &credential_env, high_on, &face, &team, brains.get(&a.fragment).unwrap_or(&empty)).await;
+                                write_config(&api, a, &hermes::profile_dir(&home, &a.fragment), ids, &route, &credential_env, high_on, &face, &team).await;
                             }
                         }
                         // each new agent's runtime, and every agent's again on
@@ -1869,10 +1900,11 @@ async fn boot_main() {
                         let restored = restoring.lock().expect("the restores are never poisoned").done.clone();
                         let change = agents::diff(&agents::hermes(&agents), &agents::hermes(&now));
                         if !change.is_empty() || agents::ready_file(&now, &restored) != ready_now {
+                            (ready_now, published) = follow_agents(&api, &change, &now, &restoring, &home, ids, &route, &credential_env, &team).await;
                             if !change.added.is_empty() {
                                 brains = brains_of(&api, &now, &brains).await;
+                                write_brains_all(&home, ids, &now, &brains);
                             }
-                            (ready_now, published) = follow_agents(&api, &change, &now, &restoring, &home, ids, &route, &credential_env, &team, &brains).await;
                         } else {
                             published = restored;
                         }
@@ -1894,12 +1926,12 @@ async fn boot_main() {
                 let (faces, new_team);
                 ((faces, new_team), brains) = tokio::join!(team_of(&api, &agents, &home), brains_of(&api, &agents, &brains));
                 team = new_team;
-                let empty = hermes::Brains::default();
                 for (a, face) in agents.iter().zip(&faces).filter(|(a, _)| agents::of_hermes(a)) {
                     let dir = hermes::profile_dir(&home, &a.fragment);
-                    write_config(&api, a, &dir, ids, &route, &credential_env, high_on, face, &team, brains.get(&a.fragment).unwrap_or(&empty)).await;
+                    write_config(&api, a, &dir, ids, &route, &credential_env, high_on, face, &team).await;
                     write_identity(a, &dir, ids, face);
                 }
+                write_brains_all(&home, ids, &agents, &brains);
             }
             if last_sync.elapsed() > Duration::from_millis(sync_every) {
                 last_sync = Instant::now();
