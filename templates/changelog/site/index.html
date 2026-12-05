@@ -62,6 +62,16 @@
       background: var(--soft); border: 1px solid var(--line);
       font-size: .72rem; font-weight: 600; color: var(--muted);
     }
+    .tag[data-tag="connections"], .tag[data-tag="new"] {
+      color: var(--success);
+      border-color: color-mix(in srgb, var(--success) 32%, var(--line));
+      background: color-mix(in srgb, var(--success) 10%, var(--soft));
+    }
+    .tag[data-tag="computer"] {
+      color: var(--accent);
+      border-color: color-mix(in srgb, var(--accent) 30%, var(--line));
+      background: color-mix(in srgb, var(--accent) 10%, var(--soft));
+    }
     .anchor-link {
       margin-left: auto; color: var(--faint); text-decoration: none;
       font-family: var(--font-mono); font-size: .74rem;

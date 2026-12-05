@@ -553,6 +553,33 @@ pub fn admin_page(s: &mut Suite, api: &Api) -> Result<()> {
     let orgs = b.until(&page, &format!("[...document.querySelectorAll('#org-rows tr')].some(r => r.textContent.includes({email:?}))"), wait);
     s.ok("its orgs list holds the comp's new org of one", orgs, "");
     org_acts(s, api, &mut b, &page, &email, &shots)?;
+
+    b.click(&page, "#tabs button[data-tab=notifications]")?;
+    b.eval(
+        &page,
+        "(() => { const f = document.getElementById('notify-new'); f.elements.title.value = 'New Linear connector'; f.elements.text.value = 'Connect Linear in Settings.'; f.elements.preset.value = 'connections'; f.dispatchEvent(new Event('input', { bubbles: true })); })()",
+    )?;
+    let previewed = b.until(
+        &page,
+        "document.getElementById('notify-preview-bell').textContent.includes('New Linear connector') && document.getElementById('notify-preview-bell').textContent.includes('Connections')",
+        wait,
+    );
+    b.eval(&page, "document.getElementById('notify-new').requestSubmit()")?;
+    let published = previewed
+        && b.until(
+            &page,
+            "document.getElementById('status').textContent.startsWith('published ann_') && [...document.querySelectorAll('#notify-rows tr')].some(r => r.textContent.includes('New Linear connector') && r.textContent.includes('live'))",
+            wait,
+        );
+    b.eval(&page, "window.confirm = () => true; [...document.querySelectorAll('#notify-rows tr')].find(r => r.textContent.includes('New Linear connector'))?.querySelector('button')?.click()")?;
+    let retracted = published
+        && b.until(
+            &page,
+            "document.getElementById('status').textContent.startsWith('retracted ann_') && [...document.querySelectorAll('#notify-rows tr')].some(r => r.textContent.includes('New Linear connector') && r.textContent.includes('retracted'))",
+            wait,
+        );
+    s.ok("its Notifications tab previews, publishes, lists, and retracts a broadcast", retracted, b.eval(&page, "[document.getElementById('status').textContent, document.getElementById('notify-rows').textContent]")?);
+
     b.click(&page, "#tabs button[data-tab=health]")?;
     let health = b.until(&page, "document.querySelectorAll('#health-facts dt').length >= 8", wait);
     s.ok("it shows billing's health", health, "");

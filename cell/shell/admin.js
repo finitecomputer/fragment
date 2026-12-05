@@ -472,10 +472,18 @@ async function log(more = false) {
 }
 
 // ---- notifications (operator broadcasts)
+let adminChangelogUrl = null;
+
 async function notifications() {
-  const v = await api("GET", "/api/admin/notifications");
+  const [v, noticesRes] = await Promise.all([
+    api("GET", "/api/admin/notifications"),
+    api("GET", "/api/notices").catch(() => null),
+  ]);
+  adminChangelogUrl = noticesRes?.changelog ?? null;
+  updateNotifyPreview();
   const rows = $("notify-rows");
   rows.replaceChildren();
+  const now = Date.now();
   for (const a of v.announcements ?? []) {
     const actions = el("span");
     if (!a.retractedAt) {
@@ -490,9 +498,97 @@ async function notifications() {
       actions.append(retract);
     }
     const actionText = a.actionLabel && a.actionOpen ? `${a.actionLabel} → ${a.actionOpen}` : "–";
-    rows.append(row([a.title, a.audience, a.quiet ? "bell" : "banner + bell", actionText, when(a.createdAt), a.retractedAt ? `retracted ${when(a.retractedAt)}` : "live", actions]));
+    const statusText = a.retractedAt
+      ? `retracted ${when(a.retractedAt)}`
+      : a.expiresAt && a.expiresAt <= now
+        ? `expired ${when(a.expiresAt)}`
+        : a.expiresAt
+          ? `live (until ${when(a.expiresAt)})`
+          : "live";
+    rows.append(row([a.title, a.audience, a.quiet ? "bell" : "banner + bell", actionText, when(a.createdAt), statusText, actions]));
   }
   say(`${(v.announcements ?? []).length} notifications`);
+}
+
+function readNotifyForm() {
+  const f = $("notify-new").elements;
+  const title = f.title.value.trim();
+  const text = f.text.value.trim();
+  const audience = f.audience.value;
+  const level = f.level.value;
+  const quiet = f.placement.value !== "banner";
+  const expiresDays = Number(f.expires.value) || 0;
+  const preset = f.preset.value;
+  let actionLabel = "";
+  let actionOpen = "";
+  if (preset === "changelog") {
+    const anchor = f.anchor.value.trim().replace(/^#/, "");
+    actionLabel = "What's new";
+    actionOpen = anchor ? `changelog#${anchor}` : "changelog";
+  } else if (preset === "connections") {
+    actionLabel = "Connections";
+    actionOpen = "/settings#settings-connections";
+  } else if (preset === "billing") {
+    actionLabel = "Billing";
+    actionOpen = "/settings#settings-billing";
+  } else if (preset === "custom") {
+    actionLabel = f.actionLabel.value.trim();
+    actionOpen = f.actionOpen.value.trim();
+  }
+  return { title, text, audience, level, quiet, expiresDays, preset, actionLabel, actionOpen };
+}
+
+function updateNotifyPreview() {
+  const formEl = $("notify-new");
+  if (!formEl) return;
+  const d = readNotifyForm();
+  $("notify-anchor-wrap").hidden = d.preset !== "changelog";
+  $("notify-label-wrap").hidden = d.preset !== "custom";
+  $("notify-open-wrap").hidden = d.preset !== "custom";
+
+  const note = $("notify-changelog-note");
+  if (d.preset === "changelog") {
+    if (adminChangelogUrl) {
+      const target = d.actionOpen.includes("#") ? `${adminChangelogUrl}#${d.actionOpen.split("#")[1]}` : adminChangelogUrl;
+      note.textContent = `Button links to ${target}`;
+      note.classList.remove("warn");
+    } else {
+      note.textContent = "Note: changelog_fragment is not configured on this deployment — the action button will stay hidden until it is configured.";
+      note.classList.add("warn");
+    }
+    note.hidden = false;
+  } else {
+    note.hidden = true;
+  }
+
+  const title = d.title || "Notification title";
+  const banner = $("notify-preview-banner");
+  if (!d.quiet) {
+    banner.className = `notify-prev-banner${d.level === "warn" ? " warn" : ""}`;
+    const copy = el("div");
+    copy.append(el("div", title, "notify-prev-title"));
+    if (d.text) copy.append(el("p", d.text, "notify-prev-desc"));
+    banner.replaceChildren(copy);
+    if (d.actionLabel && d.actionOpen && (d.preset !== "changelog" || adminChangelogUrl)) {
+      banner.append(el("span", d.actionLabel, "notify-prev-btn"));
+    }
+    banner.hidden = false;
+  } else {
+    banner.hidden = true;
+  }
+
+  const bell = $("notify-preview-bell");
+  const dot = el("span", "", `notify-prev-dot${d.level === "warn" ? " warn" : ""}`);
+  const body = el("div", "", "notify-prev-body");
+  const top = el("div", "", "notify-prev-top");
+  top.append(el("span", title, "notify-prev-title"));
+  if (!d.quiet) top.append(el("span", "Banner", `notify-prev-pill${d.level === "warn" ? " warn" : ""}`));
+  body.append(top);
+  if (d.text) body.append(el("p", d.text, "notify-prev-desc"));
+  if (d.actionLabel && d.actionOpen && (d.preset !== "changelog" || adminChangelogUrl)) {
+    body.append(el("span", d.actionLabel, "notify-prev-btn"));
+  }
+  bell.replaceChildren(dot, body);
 }
 
 // ---- tabs
@@ -537,43 +633,31 @@ document.addEventListener("DOMContentLoaded", guard(async () => {
     say(`made ${t.code}`);
   }));
   const notifyForm = $("notify-new");
-  const syncPreset = () => {
-    const f = notifyForm.elements;
-    const p = f.preset.value;
-    f.anchor.hidden = p !== "changelog";
-    f.actionLabel.hidden = p !== "custom";
-    f.actionOpen.hidden = p !== "custom";
-  };
-  notifyForm.elements.preset.addEventListener("change", syncPreset);
-  syncPreset();
+  notifyForm.addEventListener("input", updateNotifyPreview);
+  notifyForm.addEventListener("change", updateNotifyPreview);
+  updateNotifyPreview();
   notifyForm.addEventListener("submit", guard(async (e) => {
     e.preventDefault();
-    const f = e.target.elements;
+    const d = readNotifyForm();
+    if (!d.quiet) {
+      const who = d.audience === "all" ? "everyone" : d.audience === "seats" ? "seated users" : "guests";
+      if (!confirm(`Publish "${d.title}" as a top banner above chat for ${who}?`)) return;
+    }
     const body = {
-      title: f.title.value.trim(),
-      audience: f.audience.value,
-      level: f.level.value,
-      quiet: f.placement.value !== "banner",
+      title: d.title,
+      audience: d.audience,
+      level: d.level,
+      quiet: d.quiet,
     };
-    if (f.text.value.trim()) body.text = f.text.value.trim();
-    const p = f.preset.value;
-    if (p === "changelog") {
-      const anchor = f.anchor.value.trim().replace(/^#/, "");
-      body.actionLabel = "What's new";
-      body.actionOpen = anchor ? `changelog#${anchor}` : "changelog";
-    } else if (p === "connections") {
-      body.actionLabel = "Connections";
-      body.actionOpen = "/settings#settings-connections";
-    } else if (p === "billing") {
-      body.actionLabel = "Billing";
-      body.actionOpen = "/settings#settings-billing";
-    } else if (p === "custom" && f.actionLabel.value.trim() && f.actionOpen.value.trim()) {
-      body.actionLabel = f.actionLabel.value.trim();
-      body.actionOpen = f.actionOpen.value.trim();
+    if (d.text) body.text = d.text;
+    if (d.expiresDays > 0) body.expiresAt = Date.now() + d.expiresDays * 24 * 3600 * 1000;
+    if (d.actionLabel && d.actionOpen) {
+      body.actionLabel = d.actionLabel;
+      body.actionOpen = d.actionOpen;
     }
     const a = await api("POST", "/api/admin/notifications", body);
     e.target.reset();
-    syncPreset();
+    updateNotifyPreview();
     await notifications();
     say(`published ${a.id}`);
   }));

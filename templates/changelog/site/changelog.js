@@ -316,9 +316,21 @@ function initChangelog() {
         const meta = el("div", "entry-meta");
         if (entry.date) meta.append(el("time", "entry-date", entry.date));
         if (entry.version) meta.append(el("span", "entry-version", String(entry.version)));
-        for (const tag of entryTags) meta.append(el("span", "tag", tag));
+        for (const tag of entryTags) {
+          const pill = el("span", "tag", tag);
+          pill.dataset.tag = tag.toLowerCase();
+          meta.append(pill);
+        }
         const permalink = el("a", "anchor-link", `#${article.id}`);
         permalink.href = `#${encodeURIComponent(article.id)}`;
+        permalink.title = "Copy link to this update";
+        permalink.addEventListener("click", () => {
+          const targetUrl = new URL(permalink.href, location.href).href;
+          navigator.clipboard?.writeText?.(targetUrl).then(() => {
+            permalink.textContent = "Copied";
+            setTimeout(() => { permalink.textContent = `#${article.id}`; }, 1400);
+          }).catch(() => {});
+        });
         meta.append(permalink);
 
         article.append(meta, el("h2", null, entry.title || article.id));

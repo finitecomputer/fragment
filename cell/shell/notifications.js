@@ -2,9 +2,11 @@
 // launcher) and its popover panel. Lists every active non-mustAnswer notice
 // (both banner notices like computer updates / credit stopped and quiet ones
 // like release announcements, low credit, and new connections), tracks unread
-// count, marks notices read (`POST /api/notices/read`), dismisses dismissible
-// notices (`POST /api/notices/dismiss`), and links to the deployment's
-// changelog fragment when configured.
+// count (also reflected on `#toggle-left` when the sidebar is collapsed on
+// mobile or desktop), marks notices read optimistically (`POST /api/notices/read`),
+// dismisses dismissible notices (`POST /api/notices/dismiss`), routes field
+// notices (Vault secret asks) to the banner's input, and links to the
+// deployment's changelog fragment when configured.
 
 import { icon } from "./icons.js";
 
@@ -33,19 +35,42 @@ export function unreadCount(all, now = Date.now()) {
 export function createNotifications({
   button,
   badge,
+  toggleButton = null,
+  toggleBadge = null,
   popover,
   el,
   api,
   notices,
   changelog,
   act,
+  focusBanner = () => {},
   openLink,
   load,
   now = () => Date.now(),
 }) {
   let open = false;
-  let busy = false;
   let lastRefresh = 0;
+  let errorMsg = "";
+  const optimisticRead = new Set();
+  const optimisticDismissed = new Set();
+
+  function effectiveList(t) {
+    const raw = bellNotices(notices(), t);
+    // Prune optimistic entries once the server's list reflects them.
+    const rawById = new Map(raw.map((n) => [n.id, n]));
+    for (const id of optimisticRead) {
+      if (!rawById.has(id) || rawById.get(id).read) optimisticRead.delete(id);
+    }
+    for (const id of optimisticDismissed) {
+      if (!rawById.has(id)) optimisticDismissed.delete(id);
+    }
+    const out = [];
+    for (const n of raw) {
+      if (optimisticDismissed.has(n.id)) continue;
+      out.push(optimisticRead.has(n.id) && !n.read ? { ...n, read: true } : n);
+    }
+    return out;
+  }
 
   function place() {
     if (!open || !button || !popover) return;
@@ -66,58 +91,66 @@ export function createNotifications({
   function close() {
     if (!open) return;
     open = false;
+    errorMsg = "";
     popover.hidden = true;
     button.setAttribute("aria-expanded", "false");
     button.classList.remove("is-open");
   }
 
-  async function markAllRead(ids) {
-    if (busy || !ids.length) return;
-    busy = true;
+  async function markRead(ids) {
+    const fresh = ids.filter((id) => !optimisticRead.has(id));
+    if (!fresh.length) return;
+    errorMsg = "";
+    for (const id of fresh) optimisticRead.add(id);
     render();
     try {
-      await api("POST", "/api/notices/read", { ids });
+      await api("POST", "/api/notices/read", { ids: fresh });
       await load(true).catch(() => {});
-    } finally {
-      busy = false;
+    } catch {
+      for (const id of fresh) optimisticRead.delete(id);
+      errorMsg = "Couldn’t update read status. Try again.";
       render();
     }
   }
 
   async function dismissOne(id) {
-    if (busy) return;
-    busy = true;
+    if (optimisticDismissed.has(id)) return;
+    errorMsg = "";
+    optimisticDismissed.add(id);
     render();
     try {
       await api("POST", "/api/notices/dismiss", { id });
       await load(true).catch(() => {});
-    } finally {
-      busy = false;
+    } catch {
+      optimisticDismissed.delete(id);
+      errorMsg = "Couldn’t dismiss notification. Try again.";
       render();
     }
-  }
-
-  function markOneRead(n) {
-    if (n.read) return;
-    api("POST", "/api/notices/read", { ids: [n.id] }).then(() => load(true).catch(() => {})).catch(() => {});
   }
 
   function itemRow(n, t) {
     const row = el("div", `notif-item${n.read ? "" : " unread"}`);
     row.dataset.id = n.id;
     row.dataset.kind = n.kind;
+    if (!n.read) {
+      row.title = "Click to mark read";
+      row.addEventListener("click", (e) => {
+        if (e.target.closest("a, button")) return;
+        markRead([n.id]);
+      });
+    }
     const dot = el("span", `notif-dot${n.read ? " read" : n.level === "warn" ? " warn" : ""}`);
     dot.setAttribute("aria-hidden", "true");
     const body = el("div", "notif-body");
     const top = el("div", "notif-row");
     top.append(el("span", "notif-title", n.title));
+    if (!n.quiet) top.append(el("span", `notif-pill${n.level === "warn" ? " warn" : ""}`, "Banner"));
     if (n.at) top.append(el("span", "notif-time", agoShort(n.at, t)));
     if (n.dismissible) {
       const x = el("button", "notif-dismiss");
       x.type = "button";
       x.title = "Dismiss";
       x.setAttribute("aria-label", `Dismiss ${n.title}`);
-      x.disabled = busy;
       x.replaceChildren(icon("x"));
       x.onclick = (e) => {
         e.stopPropagation();
@@ -134,7 +167,7 @@ export function createNotifications({
           const link = el("a", i === 0 ? "notif-action solid" : "notif-action", a.label);
           link.href = a.open;
           link.onclick = (e) => {
-            markOneRead(n);
+            if (!n.read) markRead([n.id]);
             if (openLink(a.open)) {
               e.preventDefault();
               close();
@@ -146,12 +179,22 @@ export function createNotifications({
             link.rel = "noopener";
           }
           actions.append(link);
+        } else if (a.field) {
+          // Vault secret asks take a masked password input rendered in the top banner:
+          // jump straight to that input rather than submitting an empty value.
+          const b = el("button", i === 0 ? "notif-action solid" : "notif-action", a.label);
+          b.type = "button";
+          b.onclick = () => {
+            if (!n.read) markRead([n.id]);
+            close();
+            focusBanner(n.id);
+          };
+          actions.append(b);
         } else if (a.post) {
           const b = el("button", i === 0 ? "notif-action solid" : "notif-action", a.label);
           b.type = "button";
-          b.disabled = busy;
           b.onclick = () => {
-            markOneRead(n);
+            if (!n.read) markRead([n.id]);
             close();
             act(n, a);
           };
@@ -167,11 +210,19 @@ export function createNotifications({
   function render() {
     if (!button || !badge || !popover) return;
     const t = now();
-    const list = bellNotices(notices(), t);
+    const list = effectiveList(t);
     const unread = list.filter((n) => !n.read);
-    badge.textContent = unread.length > 99 ? "99+" : String(unread.length);
+    const countText = unread.length > 99 ? "99+" : String(unread.length);
+    badge.textContent = countText;
     badge.hidden = unread.length === 0;
     button.setAttribute("aria-label", unread.length ? `Notifications (${unread.length} unread)` : "Notifications");
+    if (toggleBadge) {
+      toggleBadge.textContent = countText;
+      toggleBadge.hidden = unread.length === 0;
+    }
+    if (toggleButton) {
+      toggleButton.setAttribute("aria-label", unread.length ? `Show sidebar (${unread.length} unread notifications)` : "Show sidebar");
+    }
     if (!open) return;
 
     const head = el("div", "notif-head");
@@ -179,16 +230,18 @@ export function createNotifications({
     if (unread.length) {
       const mark = el("button", "notif-mark-all", "Mark all read");
       mark.type = "button";
-      mark.disabled = busy;
-      mark.onclick = () => markAllRead(unread.map((n) => n.id));
+      mark.onclick = () => markRead(unread.map((n) => n.id));
       head.append(mark);
     }
+
+    const parts = [head];
+    if (errorMsg) parts.push(el("p", "notif-error", errorMsg));
 
     const body = el("div", "notif-list");
     if (list.length) body.append(...list.map((n) => itemRow(n, t)));
     else body.append(el("p", "notif-empty", "You’re all caught up."));
+    parts.push(body);
 
-    const parts = [head, body];
     const logUrl = changelog();
     if (logUrl) {
       const foot = el("div", "notif-foot");
@@ -209,19 +262,23 @@ export function createNotifications({
     place();
   }
 
+  function refreshSoon(minGapMs) {
+    const t = now();
+    if (t - lastRefresh > minGapMs) {
+      lastRefresh = t;
+      load(true).catch(() => {});
+    }
+  }
+
   function toggle() {
     open = !open;
+    if (!open) errorMsg = "";
     popover.hidden = !open;
     button.setAttribute("aria-expanded", String(open));
     button.classList.toggle("is-open", open);
     if (open) {
       render();
-      // Refresh on open (throttled) so recently published broadcasts appear without a page reload.
-      const t = now();
-      if (t - lastRefresh > 15_000) {
-        lastRefresh = t;
-        load(true).catch(() => {});
-      }
+      refreshSoon(15_000);
     }
   }
 
@@ -241,12 +298,12 @@ export function createNotifications({
       }
     });
     globalThis.addEventListener?.("resize", place);
-    // Refresh notices when returning to the tab (at most once a minute) so broadcasts arrive promptly.
+    // Refresh notices when returning to the tab or window (at most once a minute).
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && now() - lastRefresh > 60_000) {
-        lastRefresh = now();
-        load(true).catch(() => {});
-      }
+      if (!document.hidden) refreshSoon(60_000);
+    });
+    globalThis.addEventListener?.("focus", () => {
+      if (!document.hidden) refreshSoon(60_000);
     });
   }
 

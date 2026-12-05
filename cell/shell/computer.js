@@ -780,7 +780,17 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     };
     asks.replaceChildren(go);
   }
-  return { computerOf, prewake, renderComputer, restartComputer, computerSection, act, dispose: () => {
+  function focusNotice(id) {
+    const band = document.getElementById("computer-notices");
+    const row = band && [...band.querySelectorAll(".computer-notice")].find((r) => r.dataset.id === id);
+    if (!row) return false;
+    row.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+    const field = row.querySelector("input.notice-field");
+    if (field) field.focus();
+    else row.querySelector("button, a")?.focus();
+    return true;
+  }
+  return { computerOf, prewake, renderComputer, restartComputer, computerSection, act, focusNotice, dispose: () => {
     document.removeEventListener("visibilitychange", followVisibility);
     if (tick !== null) timers.clearTimeout(tick);
     raised.disconnect();

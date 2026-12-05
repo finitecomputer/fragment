@@ -1695,8 +1695,11 @@ function openPublicFragment(href, title = "What’s new") {
   const key = "public:changelog";
   const shown = document.querySelector(`#stack .pane[data-key="${CSS.escape(key)}"] iframe`);
   if (shown) {
-    shown.src = href;
     shown.dataset.src = href;
+    shown.src = href;
+    show({ key, title });
+    navigated();
+    return;
   }
   const frame = frameOf(href, title);
   show({
@@ -1707,7 +1710,7 @@ function openPublicFragment(href, title = "What’s new") {
     persist: false,
     actions: [
       { icon: "reload", title: "Reload", onClick: () => { const f = document.querySelector(`#stack .pane[data-key="${CSS.escape(key)}"] iframe`) || frame; f.src = f.dataset.src || href; } },
-      { icon: "external", title: "Open in a new tab", onClick: () => window.open(href, "_blank", "noopener") },
+      { icon: "external", title: "Open in a new tab", onClick: () => { const f = document.querySelector(`#stack .pane[data-key="${CSS.escape(key)}"] iframe`) || frame; window.open(f.dataset.src || href, "_blank", "noopener"); } },
     ],
   });
   navigated();
@@ -2298,7 +2301,7 @@ const launcher = createLauncher({
 // after it, the read would undo it.
 const ASK_PATH = /^\/vault\/ask\/([0-9a-f]{32})$/;
 let renderNotifications = () => {};
-const { computerOf, prewake, renderComputer, restartComputer, computerSection, act: actNotice } = createComputer({
+const { computerOf, prewake, renderComputer, restartComputer, computerSection, act: actNotice, focusNotice } = createComputer({
   api, el, seg, named, section, line, actionLine, computer: () => state.computer,
   notices: () => state.notices, agents: () => state.agents, computerFailed: () => state.computerFailed,
   setupPending: () => onboarding.setupPending(),
@@ -2316,12 +2319,15 @@ const { computerOf, prewake, renderComputer, restartComputer, computerSection, a
 const notificationsBell = createNotifications({
   button: $("notifications-button"),
   badge: $("notifications-badge"),
+  toggleButton: $("toggle-left"),
+  toggleBadge: $("notifications-toggle-badge"),
   popover: $("notifications-popover"),
   el,
   api,
   notices: () => state.notices,
   changelog: () => state.changelog,
   act: actNotice,
+  focusBanner: (id) => { leaveSidebar(); focusNotice(id); },
   openLink: openNoticeLink,
   load,
 });
