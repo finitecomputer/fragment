@@ -888,7 +888,7 @@ class ContainerHost {
 
   #tellUsed() {
     this.#usedAt = Date.now();
-    this.#report("computer/tab", { open: true, used: true }).catch((e) => console.error(JSON.stringify({ tab: "used", error: String((e && e.message) || e) })));
+    this.#report("computer/tab", { open: true, used: true }).catch((e) => console.error(JSON.stringify({ tab: "used", failed: true })));
   }
 }
 

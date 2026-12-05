@@ -415,26 +415,45 @@ mod tests {
     /// each through `crate::diagnose`, lowering its count here to none;
     /// docs/technical-debt-ledger.md, "Log lines that name someone").
     const NAMING_TODAY: &[(&str, usize)] = &[
-        ("auth.rs", 3),
+        ("admin.rs", 1),
+        ("ai.rs", 1),
+        ("auth.rs", 4),
+        ("billing.rs", 1),
+        ("card.rs", 1),
         ("channels.rs", 1),
         ("computer/object.rs", 5),
-        ("connections.rs", 1),
-        ("deliveries.rs", 3),
-        ("ended.rs", 8),
-        ("export.rs", 1),
-        ("fragment.rs", 1),
-        ("ledger.rs", 3),
-        ("members.rs", 4),
-        ("migrations.rs", 5),
-        ("orgs.rs", 1),
+        ("config.rs", 1),
+        ("connections.rs", 3),
+        ("cs.rs", 1),
+        ("deliveries.rs", 4),
+        ("ended.rs", 27),
+        ("export.rs", 11),
+        ("fragment.rs", 6),
+        ("glance.rs", 2),
+        ("icon.rs", 2),
+        ("jobs.rs", 2),
+        ("ledger.rs", 4),
+        ("lib.rs", 1),
+        ("members.rs", 13),
+        ("meter.rs", 5),
+        ("migrations.rs", 9),
+        ("orgs.rs", 2),
+        ("pipe.rs", 1),
         ("principal.rs", 1),
+        ("registry.rs", 8),
         ("registry/asks.rs", 1),
+        ("registry/billing.rs", 1),
         ("registry/invites.rs", 2),
         ("registry/orgs.rs", 2),
+        ("registry/seats.rs", 2),
         ("routed.rs", 1),
         ("runs_on.rs", 1),
-        ("search.rs", 1),
-        ("searchable.rs", 1),
+        ("search.rs", 2),
+        ("search_index/object.rs", 1),
+        ("searchable.rs", 7),
+        ("share.rs", 2),
+        ("vault.rs", 1),
+        ("vault/held.rs", 2),
     ];
 
     /// `body` (what follows an opening paren) to its closing paren, bounded
@@ -484,19 +503,20 @@ mod tests {
         calls
     }
 
-    /// Whether a log call names someone, or what they reached: a key of one
-    /// (Rust's `json!`, quoted or escaped in a format string; JS's object),
-    /// or a JS object spread into it, which could hold anything (`...of`).
-    /// A helper's own `...fields` is read at its callers (`this.#log(`).
+    /// Whether a log call names someone, or may: a key of one (Rust's
+    /// `json!`, quoted or escaped in a format string; JS's object, bare), a
+    /// format string's inline argument (`"{person}"`), a JS object spread
+    /// into it (`...of`: the door's helper's own `{ event, ...fields }` is
+    /// read at its callers, `this.#log(`), or an error's words (`.message`,
+    /// `to_string()`, `{e}`, `String(e`), which may hold an id. A word inside
+    /// a double-quoted string (an event's name, a message's) is no one's.
+    /// A simple text check (Paul: minimal complexity): a raw string's,
+    /// a JS single-quoted string's or a template's dotted field are not
+    /// read, none being in a log line today; the allowlist's review is.
     fn names_someone(call: &str) -> bool {
         const WHO: [&str; 11] = ["computer", "agent", "fragment", "identity", "owner", "principal", "person", "email", "npub", "path", "door"];
-        let spread = call.match_indices("...").any(|(i, _)| {
-            let name: String = call[i + 3..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-            !name.is_empty() && name != "fields"
-        });
-        // its words outside its strings (an event's name, `"door.ended"`,
-        // or a message's, names no one; its keys are read whole, quoted),
-        // and a format string's inline arguments (`"{person}: …"`)
+        const WORDS: [&str; 6] = [".message", "to_string()", "{e}", "{e:?}", "{error}", "String(e"];
+        let spread = call.trim() != "JSON.stringify({ event, ...fields })" && call.contains("...");
         let (mut bare, mut quoted, mut escaped, mut inline) = (String::with_capacity(call.len()), false, false, false);
         let mut chars = call.chars().peekable();
         while let Some(c) = chars.next() {
@@ -516,7 +536,9 @@ mod tests {
                 (false, _, c) => bare.push(c),
             }
         }
-        spread || WHO.iter().any(|w| call.contains(&format!("\"{w}\"")) || call.contains(&format!("\\\"{w}\\\"")) || bare.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|t| t == *w))
+        spread
+            || WORDS.iter().any(|w| call.contains(w))
+            || WHO.iter().any(|w| call.contains(&format!("\"{w}\"")) || call.contains(&format!("\\\"{w}\\\"")) || bare.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|t| t == *w))
     }
 
     /// Goal (FIN-1108; Paul, 2026-12-05: "keeping track of who did something
@@ -562,6 +584,9 @@ mod tests {
         assert!(!log_calls("this.#log(\"door.ended\", { files });").iter().any(|c| names_someone(c)));
         assert!(log_calls("console_error!(\"{} left\", a.identity);").iter().any(|c| names_someone(c)));
         assert!(log_calls("console_log!(\"migrations.known: {person}: {}\", e.message);").iter().any(|c| names_someone(c)));
+        // a helper's fields spread at its caller, and an error's words, may name someone
+        assert!(log_calls("this.#log(\"door.started\", { ...fields });").iter().any(|c| names_someone(c)));
+        assert!(log_calls("console_error!(\"{}\", json!({ \"stored\": \"failed\", \"error\": e.message }));").iter().any(|c| names_someone(c)));
         // a line built before its call is read with it
         assert!(log_calls("let mut line = json!({ \"computer\": id, \"event\": e });\nconsole_log!(\"{line}\");").iter().any(|c| names_someone(c)));
     }

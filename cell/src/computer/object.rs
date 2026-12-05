@@ -1778,7 +1778,7 @@ impl ComputerCell {
         let owner = self.meta(MetaKey::Owner).ok().flatten();
         worker::wasm_bindgen_futures::spawn_local(async move {
             let bound = Delay::from(std::time::Duration::from_millis(STORED_PASS_MS as u64));
-            let error = match futures_util::future::select(Box::pin(task), Box::pin(bound)).await {
+            let kind = match futures_util::future::select(Box::pin(task), Box::pin(bound)).await {
                 futures_util::future::Either::Left((Ok(stored), _)) => {
                     // a count that moved, or rows owed now sent (a send
                     // that failed before: Codex on #1631)
@@ -1793,7 +1793,8 @@ impl ComputerCell {
                 futures_util::future::Either::Right(_) => format!("not done in {STORED_PASS_MS} ms"),
             };
             retry.set(clock.now() + STORED_RETRY_MS);
-            console_error!("stored: not counted: {error}");
+            // its code, or the pass's bound: never an error's words
+            console_error!("stored: not counted: {kind}");
         });
     }
 
@@ -2796,7 +2797,7 @@ impl ComputerCell {
         if let Some(n) = self.meta(MetaKey::FailSaves).ok().flatten().and_then(|n| n.parse::<u32>().ok()).filter(|n| *n > 0) {
             let left = if n > 1 { self.set_meta(MetaKey::FailSaves, &(n - 1).to_string()) } else { self.delete_meta(MetaKey::FailSaves) };
             if let Err(e) = left {
-                console_error!("{}", json!({ "lever": "fail-saves", "error": e.message }));
+                console_error!("{}", json!({ "lever": "fail-saves", "code": e.code }));
             }
             console_log!("{}", json!({ "save": "failed", "why": "the test lever failed it", "left": n - 1 }));
             return Event::SaveFailed { generation, seq, why: "the test lever failed it".into() };
