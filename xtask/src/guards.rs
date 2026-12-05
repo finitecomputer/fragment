@@ -415,8 +415,6 @@ mod tests {
     /// each through `crate::diagnose`, lowering its count here to none;
     /// docs/technical-debt-ledger.md, "Log lines that name someone").
     const NAMING_TODAY: &[(&str, usize)] = &[
-        ("../door.mjs", 2),
-        ("../fpac.mjs", 1),
         ("auth.rs", 2),
         ("channels.rs", 1),
         ("computer/object.rs", 5),

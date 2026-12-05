@@ -417,7 +417,7 @@ fn pages_refused_once(s: &mut Suite, api: &Api) -> Result<(bool, Value)> {
     let clean = head_of(&after["head"]).is_some_and(|(e, c)| e == life && c);
     let read = talk.said(s, "read disk/pages.txt")?;
     let last_sleep = lines(s).1.into_iter().rev().find(|l| l["sleep"]["generation"] == life).map(|l| l["sleep"].clone());
-    let refused = if local { pages_refused_of(s, &id, life) } else { 0 };
+    let refused = if local { pages_refused_of(s, life) } else { 0 };
     let (slept_again, _) = put_to_sleep(s, api, &owner, &id);
     let ok = filled.iter().all(|f| f.starts_with("filled")) && filled_slept && between == "wrote disk/between.txt" && between_slept && wrote == "wrote disk/pages.txt" && deleted == 200 && armed.status == 200 && armed.body["pages"] == true && slept && clean && first_line(&read) == "read disk/pages.txt: asked again" && (!local || last_sleep.as_ref().is_some_and(|l| l["clean"] == true && l["exited"] == true)) && slept_again;
     Ok((ok, json!({ "computer": id, "refused": refused, "filled": filled, "deleted": deleted, "armed": armed.body, "slept": slept, "tookMs": took_ms, "head": after["head"], "read": read, "sleepLine": last_sleep, "sleptAgain": slept_again })))
@@ -1371,16 +1371,17 @@ fn head_of(v: &Value) -> Option<(u64, bool)> {
 
 /// Its start lines' `start`s and its sleep lines, as the node logs them
 /// (docs/computers.md, "The start line" and "The sleep line").
-/// The map pages' gets its disk's route refused life `epoch` of computer
-/// `id` under the lever's outage (cell/fpac.mjs's `fpacRefused` lines): how
-/// many. A later life's refused open is not that life's.
-fn pages_refused_of(s: &Suite, id: &str, epoch: u64) -> usize {
+/// The map pages' gets its disk's route refused life `epoch` under the
+/// lever's outage (cell/fpac.mjs's `fpacRefused` lines, naming no
+/// computer): how many. A later life's refused open is not that life's.
+fn pages_refused_of(s: &Suite, epoch: u64) -> usize {
     let logs = super::vault::logs(s);
     let marker = r#"{"fpacRefused":"#;
     logs.lines()
         .filter_map(|l| l.find(marker).map(|at| &l[at..]))
         .filter_map(|l| serde_json::Deserializer::from_str(l).into_iter::<Value>().next().and_then(Result::ok))
-        .filter(|v| v["fpacRefused"]["computer"] == id && v["fpacRefused"]["epoch"] == epoch && v["fpacRefused"]["page"] == true)
+        // naming no one (FIN-1108): its lever's outage is this computer's alone
+        .filter(|v| v["fpacRefused"]["epoch"] == epoch && v["fpacRefused"]["page"] == true)
         .count()
 }
 
