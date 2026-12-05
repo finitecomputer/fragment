@@ -4155,15 +4155,27 @@ impl ComputerCell {
             (Method::Put, ["diagnose"]) => {
                 // its owner lets Finite diagnose it for a day, or no more
                 // (FIN-1108); its running start's egress takes it in its
-                // intercepts' props, armed again, as a lever's re-arm does
+                // intercepts' props, armed again, as a lever's re-arm does.
+                // One that did not take it keeps the flag as it was, armed
+                // back so, and its owner is told: the flag says what it does
                 let b: fragment_proto::computer::DiagnoseAsk = body_json(&mut req).await?;
-                match b.on {
-                    true => self.set_meta(MetaKey::DiagnoseUntil, &(self.now() + fragment_core::computer::DIAGNOSE_MS).to_string())?,
-                    false => self.delete_meta(MetaKey::DiagnoseUntil)?,
-                }
-                if let Some(generation) = self.lifecycle()?.running() {
-                    let (id, hosts) = (self.must(MetaKey::Id)?, self.swap_hosts().await?);
-                    self.arm(generation, &id, hosts).await?;
+                let (was, running) = (self.meta(MetaKey::DiagnoseUntil)?, self.lifecycle()?.running());
+                let hosts = match running {
+                    Some(_) => self.swap_hosts().await?,
+                    None => vec![],
+                };
+                let set = |until: Option<String>| match until {
+                    Some(u) => self.set_meta(MetaKey::DiagnoseUntil, &u),
+                    None => self.delete_meta(MetaKey::DiagnoseUntil),
+                };
+                set(b.on.then(|| (self.now() + fragment_core::computer::DIAGNOSE_MS).to_string()))?;
+                if let Some(generation) = running {
+                    let id = self.must(MetaKey::Id)?;
+                    if !matches!(self.arm(generation, &id, hosts.clone()).await, Ok(true)) {
+                        set(was)?;
+                        let _ = self.arm(generation, &id, hosts).await;
+                        return Err(CellError::host("its computer did not take the change: try again"));
+                    }
                 }
                 self.tell_owner().await;
                 json_response(&self.view().await?)

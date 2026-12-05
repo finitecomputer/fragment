@@ -2640,6 +2640,7 @@ async function load(changed = false) {
     if (asks.current(taken)) {
       state.computer = computers.computers?.[0] ?? null;
       state.agents = new Map((state.computer?.agents ?? []).map((a) => [a.identity, a]));
+      renderDiagnose();
     }
     state.support = computers.support ?? null;
   }

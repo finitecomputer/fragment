@@ -650,6 +650,9 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
     const c = computer();
     const until = c?.diagnoseUntil ?? 0;
     const on = until > Date.now();
+    // drawn again as it ends by itself
+    clearTimeout(line.ends);
+    if (on) line.ends = setTimeout(() => drawDiagnose(line), until - Date.now() + 1000);
     const agent = titleOf(line.dataset.diagnose);
     const at = new Date(until).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" });
     const words = el("span", "muted", on ? `Finite can see how ${agent}'s calls go until ${at}: their status and timing, never what they say.` : `Is ${agent} not working? Let Finite see how its calls go for a day: their status and timing, never what they say.`);

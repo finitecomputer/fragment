@@ -126,16 +126,30 @@ impl ComputerEgress {
         let epoch = epoch.filter(|e| e.is_finite() && *e >= 1.0).map(|e| e as u64);
         // until when its owner lets Finite diagnose it (its props': FIN-1108)
         let diagnose = diagnose.filter(|d| d.is_finite() && *d >= 1.0).map(|d| d as i64);
+        // a model call's agent, for its line
+        let agent = (route == "model").then(|| fragment_core::models::agent_named(req.headers().get(AGENT_HEADER).ok().flatten().as_deref(), req.headers().get("authorization").ok().flatten().as_deref()).ok()).flatten();
+        let t0 = js::now_ms();
         let answered = match route.as_str() {
             "api" => egress_api(req, &env, &ctx, &computer, epoch, false).await,
-            "model" => egress_model(req, &env, &ctx, &computer, diagnose).await,
+            "model" => egress_model(req, &env, &ctx, &computer).await,
             "swap" => egress_swap(req, &env, &ctx, &computer).await,
             "codestorage" => egress_codestorage(req, &env).await,
             r => Err(CellError::new(ErrorCode::NotFound, format!("no egress route {r}"))),
         };
         // one line per refusal (lesson 14): the guest's requests never reach
-        // wrangler's request log, being answered in-process
-        if let Err(e) = &answered {
+        // wrangler's request log, being answered in-process. A model call's
+        // is `crate::diagnose`'s, one per call (FIN-1108): its failure
+        // counted, naming no one; its computer and agent, its status and its
+        // time only while its owner lets Finite diagnose it, never what it said
+        if route == "model" {
+            let (counted, status) = match &answered {
+                Ok(r) => ((r.status_code() >= 400).then(|| json!({ "egress": "model", "status": r.status_code() })), json!(r.status_code())),
+                Err(e) => (Some(json!({ "egress": "model", "error": e.code })), json!(e.code)),
+            };
+            let now = js::now_ms();
+            let message = answered.as_ref().err().map(|e| e.message.clone());
+            crate::diagnose::line(diagnose, now, counted.unwrap_or(Value::Null), json!({ "egress": "model", "computer": computer, "agent": agent, "method": method, "path": path, "status": status, "message": message, "ms": now - t0 }));
+        } else if let Err(e) = &answered {
             console_log!("{}", json!({ "egress": route, "computer": computer, "method": method, "path": path, "error": e.code, "message": e.message }));
         } else if let Ok(r) = &answered {
             if r.status_code() >= 400 {
@@ -412,7 +426,7 @@ async fn egress_codestorage(mut req: Request, env: &Env) -> CellResult<Response>
 /// here, naming no agent (Hermes' `/model` asks it with no key and no
 /// header of ours): the ids every agent here may name
 /// (`Models::listed`), unmetered. Any other path is 404, unmetered.
-async fn egress_model(mut req: Request, env: &Env, ctx: &Context, computer: &str, diagnose: Option<i64>) -> CellResult<Response> {
+async fn egress_model(mut req: Request, env: &Env, ctx: &Context, computer: &str) -> CellResult<Response> {
     let (route, max) = match (req.method(), req.path().as_str()) {
         (Method::Post, "/v1/chat/completions") => ("/api/models/v1/chat/completions", crate::models::MODEL_BODY_MAX_BYTES),
         (Method::Post, "/v1/audio/transcriptions") => ("/api/models/v1/audio/transcriptions", fragment_core::transcribe::BODY_MAX_BYTES),
@@ -434,13 +448,7 @@ async fn egress_model(mut req: Request, env: &Env, ctx: &Context, computer: &str
     let mut init = RequestInit::new();
     init.with_method(Method::Post).with_headers(headers).with_body(Some(js_sys::Uint8Array::from(body.as_slice()).into()));
     let api = Request::new_with_init(&format!("http://api.fragment.internal{route}"), &init)?;
-    let t0 = js::now_ms();
-    let answered = egress_api(api, env, ctx, computer, None, true).await;
-    // each call's status and time, naming its computer and agent, only
-    // while its owner lets Finite diagnose it (FIN-1108): never what it said
-    let status = answered.as_ref().map(|r| r.status_code()).ok();
-    crate::diagnose::line(diagnose, js::now_ms(), Value::Null, json!({ "egress": "model", "computer": computer, "agent": agent, "path": route, "status": status, "ms": js::now_ms() - t0 }));
-    answered
+    egress_api(api, env, ctx, computer, None, true).await
 }
 
 /// Whether `p` is its agent's person's Vault's: a key's placeholder whose

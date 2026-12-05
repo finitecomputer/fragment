@@ -10465,7 +10465,7 @@ fn diagnose_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: 
         format!("{rows}.length >= 2 && {rows}.every((r) => r.querySelector('span')?.textContent.{words} && !r.querySelector('button')?.hidden && r.querySelector('button').textContent{button})")
     };
     let until = || shell(api, session, "GET", "/api/computers", None, &[]).ok().map(|r| r.body["computers"][0]["diagnoseUntil"].clone()).unwrap_or(Value::Null);
-    let press = format!("({rows}[0].querySelector('button').click(), true)");
+    let press = format!("({rows}[0]?.querySelector('button')?.click(), true)");
     b.viewport(page, 1280, 900, false)?;
     let off = b.until(page, &says(false), wait) && until().is_null();
     let asked = crate::api::now_ms();
@@ -10477,7 +10477,7 @@ fn diagnose_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: 
         b.color_scheme(page, scheme)?;
         for (width, height, mobile) in [(1280, 900, false), (390, 844, true)] {
             b.viewport(page, width, height, mobile)?;
-            b.eval(page, &format!("({rows}[0].scrollIntoView({{ block: 'center' }}), true)"))?;
+            b.eval(page, &format!("({rows}[0]?.scrollIntoView({{ block: 'center' }}), true)"))?;
             let _ = b.screenshot(page, &shots.join(format!("settings-diagnose-{width}-{scheme}.png")));
         }
     }
