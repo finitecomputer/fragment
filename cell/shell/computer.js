@@ -291,7 +291,15 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       link.href = a.open;
       // a page of the platform's own opens here (`/move`), any other apart
       const here = globalThis.location?.origin;
-      if (!here || new URL(a.open, here).origin !== here) {
+      let external = !here;
+      if (here) {
+        try {
+          external = new URL(a.open, here).origin !== here;
+        } catch {
+          external = false;
+        }
+      }
+      if (external) {
         link.target = "_blank";
         link.rel = "noopener";
       }

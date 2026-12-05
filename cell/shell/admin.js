@@ -50,7 +50,9 @@ function el(tag, text, cls) {
 }
 
 function when(ms) {
-  return ms ? new Date(ms).toISOString().slice(0, 16).replace("T", " ") : "";
+  if (!Number.isFinite(ms) || !ms) return "";
+  const d = new Date(ms);
+  return Number.isNaN(d.getTime()) ? String(ms) : d.toISOString().slice(0, 16).replace("T", " ");
 }
 
 // A seat's kind, shortly: the one sold, or a comp's seat that sleeps.
@@ -639,6 +641,14 @@ document.addEventListener("DOMContentLoaded", guard(async () => {
   notifyForm.addEventListener("submit", guard(async (e) => {
     e.preventDefault();
     const d = readNotifyForm();
+    if (!d.title) {
+      say("Title is required.", true);
+      return;
+    }
+    if (Boolean(d.actionLabel) !== Boolean(d.actionOpen)) {
+      say("Custom action needs both a button label and a target URL or path.", true);
+      return;
+    }
     if (!d.quiet) {
       const who = d.audience === "all" ? "everyone" : d.audience === "seats" ? "seated users" : "guests";
       if (!confirm(`Publish "${d.title}" as a top banner above chat for ${who}?`)) return;

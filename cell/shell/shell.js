@@ -297,7 +297,10 @@ function unsaid() {
 const layout = createLayout({
   grid: $("layout"),
   gutters: [$("gutter-left"), $("gutter-right")],
-  onChange: (shown) => { $("scrim").classList.toggle("on", $("layout").classList.contains("narrow") && (shown.left || shown.right)); },
+  onChange: (shown) => {
+    $("scrim").classList.toggle("on", $("layout").classList.contains("narrow") && (shown.left || shown.right));
+    if (!shown.left) notificationsBell?.close?.();
+  },
 });
 const viewer = createViewer({
   stack: $("stack"),
@@ -1709,32 +1712,42 @@ function openPublicFragment(href, title = "What’s new") {
     body: frame,
     persist: false,
     actions: [
-      { icon: "reload", title: "Reload", onClick: () => { const f = document.querySelector(`#stack .pane[data-key="${CSS.escape(key)}"] iframe`) || frame; f.src = f.dataset.src || href; } },
+      {
+        icon: "reload",
+        title: "Reload",
+        onClick: () => {
+          const f = document.querySelector(`#stack .pane[data-key="${CSS.escape(key)}"] iframe`) || frame;
+          const target = f.dataset.src || href;
+          // Assigning an identical URL that carries a #hash is a browser no-op;
+          // reset through about:blank so Reload always fetches fresh entries.
+          f.src = "about:blank";
+          requestAnimationFrame(() => { f.src = target; });
+        },
+      },
       { icon: "external", title: "Open in a new tab", onClick: () => { const f = document.querySelector(`#stack .pane[data-key="${CSS.escape(key)}"] iframe`) || frame; window.open(f.dataset.src || href, "_blank", "noopener"); } },
     ],
   });
   navigated();
 }
 
-// Intercept notice links the shell can open natively: the configured
-// changelog fragment (anonymously in the desktop viewer) and in-app
-// `/settings#…` anchors. Returns true when handled.
+// Whether `url` is hosted on this deployment's fragment origin (`ORIGIN`),
+// so framing it inside the viewer won't be blocked by another deployment's
+// `frame-ancestors` policy.
+function isLocalFragmentUrl(url) {
+  const [before, after] = ORIGIN.split("{name}");
+  return Boolean(before && after && url.origin.startsWith(before) && url.origin.endsWith(after) && url.origin.length > before.length + after.length);
+}
+
+// Intercept notice links the shell can open natively: in-app `/settings#…`
+// anchors first, then a local changelog fragment on this deployment (framed
+// anonymously in the desktop viewer). External changelog URLs return false
+// so they open cleanly in a new tab instead of hitting cross-deployment CSP.
 function openNoticeLink(href) {
   let url;
   try {
     url = new URL(href, location.href);
   } catch {
     return false;
-  }
-  if (state.changelog) {
-    try {
-      const logOrigin = new URL(state.changelog, location.href).origin;
-      if (url.origin === logOrigin) {
-        openPublicFragment(url.href, "What’s new");
-        leaveSidebar();
-        return true;
-      }
-    } catch {}
   }
   if (url.origin === location.origin && url.pathname === SETTINGS) {
     const hash = url.hash.slice(1);
@@ -1743,6 +1756,18 @@ function openNoticeLink(href) {
       .catch((e) => notice("Settings did not open", e.message));
     leaveSidebar();
     return true;
+  }
+  if (state.changelog) {
+    try {
+      const logUrl = new URL(state.changelog, location.href);
+      const prefix = logUrl.pathname.replace(/\/+$/, "");
+      const pathOk = !prefix || url.pathname === prefix || url.pathname.startsWith(`${prefix}/`);
+      if (url.origin === logUrl.origin && pathOk && isLocalFragmentUrl(url)) {
+        openPublicFragment(url.href, "What’s new");
+        leaveSidebar();
+        return true;
+      }
+    } catch {}
   }
   return false;
 }
@@ -2316,6 +2341,16 @@ const { computerOf, prewake, renderComputer, restartComputer, computerSection, a
     if (!answered) said("That secret request is no longer waiting", "It may have already been answered, declined, or expired.");
   },
 });
+async function refreshNotices() {
+  if (!state.me) return;
+  const told = await shellRead("/api/notices?field=1&bell=1");
+  if (told.value) {
+    state.notices = told.value.notices ?? [];
+    state.changelog = told.value.changelog ?? null;
+    reads.noticesFailed = false;
+    renderComputer();
+  }
+}
 const notificationsBell = createNotifications({
   button: $("notifications-button"),
   badge: $("notifications-badge"),
@@ -2329,6 +2364,8 @@ const notificationsBell = createNotifications({
   act: actNotice,
   focusBanner: (id) => { leaveSidebar(); focusNotice(id); },
   openLink: openNoticeLink,
+  canRefresh: () => Boolean(state.me),
+  refresh: refreshNotices,
   load,
 });
 renderNotifications = () => notificationsBell.render();
@@ -2667,7 +2704,7 @@ async function shellRead(path) {
 async function load(changed = false) {
   const mine = ++reads.asked;
   const taken = asks.now("computer");
-  const [listRead, computerRead, told] = await Promise.all([shellRead("/api/fragments"), shellRead("/api/computers"), shellRead("/api/notices?field=1")]);
+  const [listRead, computerRead, told] = await Promise.all([shellRead("/api/fragments"), shellRead("/api/computers"), shellRead("/api/notices?field=1&bell=1")]);
   // a release from before notices (FIN-458) has no such read (404: one going
   // out, or rolled back): nothing told, and no failure
   const noticesRead = told.error?.status === 404 ? { value: { notices: [] } } : told;

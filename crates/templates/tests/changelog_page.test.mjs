@@ -19,11 +19,16 @@ const {
 } = await import(new URL("../../../templates/changelog/site/changelog.js", import.meta.url).href);
 
 test("safeMediaUrl resolves relative, blob, and https URLs and rejects unsafe schemes", () => {
+  const hash = "0123456789abcdef".repeat(4);
   assert.equal(safeMediaUrl("media/hero.png", ""), "./media/hero.png");
   assert.equal(safeMediaUrl("../media/shot.webp", "entries"), "./media/shot.webp");
-  assert.equal(safeMediaUrl("./__blob/abcdef", "entries"), "./__blob/abcdef");
-  assert.equal(safeMediaUrl("/__blob/abcdef", "entries"), "./__blob/abcdef");
+  assert.equal(safeMediaUrl(`./__blob/${hash}`, "entries"), `./__blob/${hash}`);
+  assert.equal(safeMediaUrl(`/__blob/${hash}`, "entries"), `./__blob/${hash}`);
   assert.equal(safeMediaUrl("https://cdn.example.com/shot.png", "entries"), "https://cdn.example.com/shot.png");
+  assert.equal(safeMediaUrl("http://cdn.example.com/shot.png", ""), null);
+  assert.equal(safeMediaUrl("//evil.example.com/shot.png", ""), null);
+  assert.equal(safeMediaUrl("ht\ttps://evil.example.com/shot.png", ""), null);
+  assert.equal(safeMediaUrl("__blob/../index.html", "entries"), "./entries/index.html");
   assert.equal(safeMediaUrl("javascript:alert(1)", ""), null);
   assert.equal(safeMediaUrl("data:image/svg+xml,<svg/>", ""), null);
   assert.equal(safeMediaUrl("   ", ""), null);

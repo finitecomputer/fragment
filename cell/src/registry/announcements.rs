@@ -3,7 +3,7 @@
 //! (filtered by audience and join time, with per-person read/dismiss acks kept
 //! in each person's `PrincipalCell`).
 
-use fragment_core::notice::{announcement_to_notice, audience_matches, validate_announcement, ANNOUNCEMENTS_LIST_MAX};
+use fragment_core::notice::{announcement_to_notice, validate_announcement, ANNOUNCEMENTS_LIST_MAX, ANNOUNCEMENT_EXPIRES_MAX_MS};
 use fragment_proto::notice::{Announcement, AnnouncementAudience, AnnouncementCreate, AnnouncementList, Notice, NoticeLevel};
 use serde::{Deserialize, Serialize};
 
@@ -125,6 +125,9 @@ impl RegistryCell {
             if exp <= now {
                 return Err(CellError::invalid("expiresAt must be in the future"));
             }
+            if exp > now.saturating_add(ANNOUNCEMENT_EXPIRES_MAX_MS) {
+                return Err(CellError::invalid("expiresAt is too far in the future"));
+            }
         }
         let id = format!("ann_{}", hex::encode(js::random_bytes::<8>()));
         let kind = if a.action_open.as_deref().is_some_and(|u| u == "changelog" || u.starts_with("changelog#")) {
@@ -150,10 +153,21 @@ impl RegistryCell {
                 opt_i64(a.expires_at),
             ],
         )?;
-        // Bound the table size: keep the newest ANNOUNCEMENTS_LIST_MAX rows.
+        // Bound the table size: keep live non-expired rows ahead of retracted/expired
+        // ones, tie-break deterministically by id, and never evict the just-inserted row.
         self.exec(
-            "DELETE FROM announcements WHERE id NOT IN (SELECT id FROM announcements ORDER BY created_at DESC LIMIT ?)",
-            vec![SqlStorageValue::Integer(ANNOUNCEMENTS_LIST_MAX as i64)],
+            "DELETE FROM announcements
+             WHERE id != ?
+               AND id NOT IN (
+                 SELECT id FROM announcements
+                 ORDER BY (retracted_at IS NULL AND (expires_at IS NULL OR expires_at > ?)) DESC, created_at DESC, id DESC
+                 LIMIT ?
+               )",
+            vec![
+                id.as_str().into(),
+                SqlStorageValue::Integer(now),
+                SqlStorageValue::Integer(ANNOUNCEMENTS_LIST_MAX as i64),
+            ],
         )?;
         self.log_admin(&b.by, "announcement-new", &id, &format!("{} ({})", a.title, a.audience.as_str()))?;
         self.announcement_row(&id)
@@ -185,22 +199,19 @@ impl RegistryCell {
             return Ok(vec![]);
         };
         let now = js::now_ms();
+        let role = if has_seat { "seats" } else { "guests" };
         let rows = self.rows::<AnnouncementRow>(
             &format!(
                 "SELECT {COLUMNS} FROM announcements
-                 WHERE retracted_at IS NULL AND (expires_at IS NULL OR expires_at > ?) AND created_at >= ?
-                 ORDER BY created_at DESC LIMIT 50"
+                 WHERE retracted_at IS NULL
+                   AND (expires_at IS NULL OR expires_at > ?)
+                   AND created_at >= ?
+                   AND audience IN ('all', ?)
+                 ORDER BY created_at DESC, id DESC LIMIT 50"
             ),
-            vec![SqlStorageValue::Integer(now), SqlStorageValue::Integer(joined.created_at)],
+            vec![SqlStorageValue::Integer(now), SqlStorageValue::Integer(joined.created_at), role.into()],
         )?;
-        let mut out = Vec::new();
-        for row in rows {
-            let ann = row.into_proto()?;
-            if audience_matches(ann.audience, has_seat) {
-                out.push(announcement_to_notice(&ann, changelog_base));
-            }
-        }
-        Ok(out)
+        rows.into_iter().map(|row| Ok(announcement_to_notice(&row.into_proto()?, changelog_base))).collect()
     }
 
     pub(super) fn announcements_route(&self, path: &str, bytes: &[u8]) -> Option<CellResult<Response>> {

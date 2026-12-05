@@ -1001,7 +1001,7 @@ impl Ledger {
         let active_seat = matches!(money.plan, Plan::Seat | Plan::SeatAlwaysOn) && money.seat == SeatState::Active;
         let may_buy = sold && active_seat && money.seat_seq > 0;
         let low = (standing == Standing::Ok)
-            .then(|| said::low_credit(money.plan, active_seat, money.balance(), &money.month.label(), may_buy))
+            .then(|| said::low_credit(money.plan, active_seat, money.balance(), &money.month.label(), money.totals.purchased, may_buy))
             .flatten();
         said::standing(standing, may_buy).into_iter().chain(low).chain(said::spending(spent_hour.0, spent_hour.1)).collect()
     }

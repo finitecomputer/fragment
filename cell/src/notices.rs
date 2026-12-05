@@ -34,8 +34,12 @@ pub(crate) async fn route(req: &Request, env: &Env, cfg: &crate::config::Config,
     let changelog = cfg.changelog_url(url);
     // a client that draws a notice's field, and every word of a card before
     // its actions (the shell's band), says so; any other is sent a Vault
-    // ask's link in place of its field and its grant (`vault::notices`)
+    // ask's link in place of its field and its grant (`vault::notices`).
+    // A client with a notification bell opts in to `quiet: true` notices via
+    // `?bell=1`, so older shells and iOS never show bell-only items in their
+    // undismissible top band.
     let fields = url.query_pairs().any(|(k, v)| k == "field" && v == "1");
+    let bell = url.query_pairs().any(|(k, v)| k == "bell" && v == "1");
     let asked = serde_json::to_string(&NoticesOf { person: person.clone(), changelog: changelog.clone() })
         .map_err(|e| CellError::host(format!("a registry call: {e}")))?;
     let ((ledger, vault, computer, registry, moves), acks) = join(
@@ -57,9 +61,7 @@ pub(crate) async fn route(req: &Request, env: &Env, cfg: &crate::config::Config,
     }
     let computer = computer.bytes().await?;
     let ledger = ledger.map_err(CellError::from)?;
-    let joined = fragment_core::notice::joined(&[&ledger, &vault?, &computer, &registry?, &moves?])
-        .ok_or_else(|| CellError::host("an owner's notices are not a notice list"))?;
-    let list = fragment_core::notice::finalize(&joined, &acks?, changelog)
+    let list = fragment_core::notice::finalize(&[&ledger, &vault?, &computer, &registry?, &moves?], &acks?, bell, changelog)
         .ok_or_else(|| CellError::host("an owner's notices did not decode as a notice list"))?;
     crate::json_answer(&list)
 }

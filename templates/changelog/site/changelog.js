@@ -10,13 +10,13 @@ const VIDEO_EXT = /\.(mp4|webm|mov)(?:[?#].*)?$/i;
  */
 export function safeMediaUrl(raw, baseDir = "") {
   const s = String(raw ?? "").trim();
-  if (!s) return null;
+  if (!s || /[\x00-\x20\x7f]/.test(s)) return null;
   const proto = scheme(s);
   if (proto !== null) {
-    return proto === "https" || proto === "http" ? s : null;
+    return proto === "https" && s.startsWith("https://") ? s : null;
   }
-  const blobMatch = s.match(/^(?:\.?\/)?(__blob\/.+)$/);
-  if (blobMatch) return `./${blobMatch[1]}`;
+  const blobMatch = s.match(/^(?:\.?\/)?(__blob\/[0-9a-f]{64})$/i);
+  if (blobMatch) return `./${blobMatch[1].toLowerCase()}`;
   const normalized = resolvePath(baseDir, s);
   if (!normalized) return null;
   return `./${normalized}`;
@@ -78,7 +78,9 @@ function initChangelog() {
   const statusEl = document.getElementById("status");
   const entriesEl = document.getElementById("entries");
   const filtersEl = document.getElementById("filters");
+  const mainEl = document.querySelector("main");
   const lightboxEl = document.getElementById("lightbox");
+  const lightboxStage = lightboxEl?.querySelector(".lightbox-stage");
   const lightboxImg = document.getElementById("lightbox-img");
   const lightboxCaption = document.getElementById("lightbox-caption");
   const lightboxCounter = document.getElementById("lightbox-counter");
@@ -135,6 +137,7 @@ function initChangelog() {
     if (!lightboxEl || !items.length) return;
     activeLightbox = { items, index, opener };
     showLightboxItem();
+    if (mainEl) mainEl.inert = true;
     lightboxEl.hidden = false;
     lightboxClose?.focus();
   }
@@ -142,6 +145,7 @@ function initChangelog() {
   function closeLightbox() {
     if (!lightboxEl || lightboxEl.hidden) return;
     lightboxEl.hidden = true;
+    if (mainEl) mainEl.inert = false;
     lightboxImg.removeAttribute("src");
     activeLightbox.opener?.focus?.();
     activeLightbox = { items: [], index: 0, opener: null };
@@ -161,7 +165,7 @@ function initChangelog() {
     }
   });
   lightboxEl?.addEventListener("click", (ev) => {
-    if (ev.target === lightboxEl) closeLightbox();
+    if (ev.target === lightboxEl || ev.target === lightboxStage) closeLightbox();
   });
   addEventListener("keydown", (ev) => {
     if (!lightboxEl || lightboxEl.hidden) return;

@@ -225,13 +225,14 @@ pub fn admin(s: &mut Suite, api: &Api) -> Result<()> {
     let ann_id = ann_created.body["id"].as_str().unwrap_or("").to_string();
     let ann_notice_id = format!("announce:{ann_id}");
     let ann_list = get(&operator, "/notifications")?;
-    let ivy_notices = api.signed(&ivy, "GET", "/api/notices?field=1", None)?;
+    let ivy_notices = api.signed(&ivy, "GET", "/api/notices?field=1&bell=1", None)?;
+    let ivy_legacy = api.signed(&ivy, "GET", "/api/notices?field=1", None)?;
     let ivy_hit = ivy_notices.body["notices"].as_array().into_iter().flatten().find(|n| n["id"] == ann_notice_id.as_str()).cloned().unwrap_or(Value::Null);
     let late_person = api.person()?;
-    let late_notices = api.signed(&late_person, "GET", "/api/notices?field=1", None)?;
-    let guest_notices = api.signed(&ann_before_guest, "GET", "/api/notices?field=1", None)?;
+    let late_notices = api.signed(&late_person, "GET", "/api/notices?field=1&bell=1", None)?;
+    let guest_notices = api.signed(&ann_before_guest, "GET", "/api/notices?field=1&bell=1", None)?;
     s.ok(
-        "an operator publishes a quiet seats-only broadcast: listed, visible to existing seated users, hidden from guests and users who joined after",
+        "an operator publishes a quiet seats-only broadcast: listed, visible to existing seated users with ?bell=1, hidden from legacy callers, guests, and users who joined after",
         ann_created.status == 200
             && ann_list.status == 200
             && ann_list.body["announcements"].as_array().is_some_and(|a| a.iter().any(|x| x["id"] == ann_id.as_str()))
@@ -239,15 +240,16 @@ pub fn admin(s: &mut Suite, api: &Api) -> Result<()> {
             && ivy_hit["dismissible"] == true
             && !ivy_hit["read"].as_bool().unwrap_or(false)
             && ivy_hit["actions"][0]["open"] == "/settings#settings-connections"
+            && !ivy_legacy.body["notices"].as_array().into_iter().flatten().any(|n| n["id"] == ann_notice_id.as_str())
             && !guest_notices.body["notices"].as_array().into_iter().flatten().any(|n| n["id"] == ann_notice_id.as_str())
             && !late_notices.body["notices"].as_array().into_iter().flatten().any(|n| n["id"] == ann_notice_id.as_str()),
-        json!({ "created": ann_created.body, "ivy": ivy_hit, "guest": guest_notices.body, "late": late_notices.body }),
+        json!({ "created": ann_created.body, "ivy": ivy_hit, "legacy": ivy_legacy.body, "guest": guest_notices.body, "late": late_notices.body }),
     );
     let read_r = api.signed(&ivy, "POST", "/api/notices/read", Some(&json!({ "ids": [ann_notice_id] })))?;
-    let ivy_after_read = api.signed(&ivy, "GET", "/api/notices?field=1", None)?;
+    let ivy_after_read = api.signed(&ivy, "GET", "/api/notices?field=1&bell=1", None)?;
     let ivy_read_hit = ivy_after_read.body["notices"].as_array().into_iter().flatten().find(|n| n["id"] == ann_notice_id.as_str()).cloned().unwrap_or(Value::Null);
     let dismiss_r = api.signed(&ivy, "POST", "/api/notices/dismiss", Some(&json!({ "id": ann_notice_id })))?;
-    let ivy_after_dismiss = api.signed(&ivy, "GET", "/api/notices?field=1", None)?;
+    let ivy_after_dismiss = api.signed(&ivy, "GET", "/api/notices?field=1&bell=1", None)?;
     let retracted = api.signed(&operator, "DELETE", &format!("/api/admin/notifications/{ann_id}"), None)?;
     let cli_notify = s.cli_json(api, &home, &["operator", "notify", "--title", "Release Dec 4", "--changelog", "2026-12-04", "--key-file", &path, "--json"]);
     let cli_ann_id = cli_notify.as_ref().ok().and_then(|v| v["id"].as_str()).unwrap_or("").to_string();

@@ -32,7 +32,10 @@ pub fn low_credit_threshold(plan: Plan) -> Option<(i64, i64)> {
 /// positive but at or below 20% of their seat's included monthly credit.
 /// Words depend only on the threshold (not the exact cent) so `told_key`
 /// notifies open shells once when crossing below it and once when topped up.
-pub fn low_credit(plan: Plan, active_seat: bool, balance_micros: i64, month: &str, may_buy: bool) -> Option<Notice> {
+/// `purchased_micros` advances on credit pack purchases / grants so a person
+/// who dismisses the alert, tops up, and later runs low again in the same
+/// month receives a fresh warning.
+pub fn low_credit(plan: Plan, active_seat: bool, balance_micros: i64, month: &str, purchased_micros: i64, may_buy: bool) -> Option<Notice> {
     if !active_seat || balance_micros <= 0 {
         return None;
     }
@@ -45,8 +48,13 @@ pub fn low_credit(plan: Plan, active_seat: bool, balance_micros: i64, month: &st
         actions.push(NoticeAction::post(format!("Buy {} of credit", usd(PACK_MICROS)), "/api/billing/packs", Value::Object(Map::new())));
     }
     actions.push(NoticeAction::open("Billing", "/settings#settings-billing"));
+    let id = if purchased_micros > 0 {
+        format!("credit_low:{month}:{purchased_micros}")
+    } else {
+        format!("credit_low:{month}")
+    };
     Some(Notice {
-        id: format!("credit_low:{month}"),
+        id,
         kind: "credit_low".into(),
         level: NoticeLevel::Warn,
         title: "Running low on credit".into(),
@@ -200,16 +208,18 @@ mod tests {
 
     #[test]
     fn low_credit_fires_at_20_percent_and_stays_quiet() {
-        assert!(low_credit(Plan::SeatAlwaysOn, true, 20_000_001, "2026-12", true).is_none());
-        assert!(low_credit(Plan::SeatAlwaysOn, true, 0, "2026-12", true).is_none(), "zero is standing's");
-        assert!(low_credit(Plan::Guest, true, 1_000_000, "2026-12", true).is_none());
-        assert!(low_credit(Plan::SeatAlwaysOn, false, 5_000_000, "2026-12", true).is_none());
-        let n = low_credit(Plan::SeatAlwaysOn, true, 20_000_000, "2026-12", true).expect("at 20%");
+        assert!(low_credit(Plan::SeatAlwaysOn, true, 20_000_001, "2026-12", 0, true).is_none());
+        assert!(low_credit(Plan::SeatAlwaysOn, true, 0, "2026-12", 0, true).is_none(), "zero is standing's");
+        assert!(low_credit(Plan::Guest, true, 1_000_000, "2026-12", 0, true).is_none());
+        assert!(low_credit(Plan::SeatAlwaysOn, false, 5_000_000, "2026-12", 0, true).is_none());
+        let n = low_credit(Plan::SeatAlwaysOn, true, 20_000_000, "2026-12", 0, true).expect("at 20%");
         assert_eq!((n.id.as_str(), n.kind.as_str(), n.level, n.quiet, n.dismissible), ("credit_low:2026-12", "credit_low", NoticeLevel::Warn, true, true));
         assert_eq!(n.actions.len(), 2);
         assert_eq!(n.actions[1].open.as_deref(), Some("/settings#settings-billing"));
-        assert_eq!(low_credit(Plan::SeatAlwaysOn, true, 19_500_000, "2026-12", true), Some(n), "steady words below threshold");
-        let sleeping = low_credit(Plan::Seat, true, 10_000_000, "2026-12", false).expect("$10 on $50 seat");
+        assert_eq!(low_credit(Plan::SeatAlwaysOn, true, 19_500_000, "2026-12", 0, true), Some(n), "steady words below threshold");
+        let after_topup = low_credit(Plan::SeatAlwaysOn, true, 15_000_000, "2026-12", 25_000_000, true).expect("fresh id after top-up");
+        assert_eq!(after_topup.id, "credit_low:2026-12:25000000");
+        let sleeping = low_credit(Plan::Seat, true, 10_000_000, "2026-12", 0, false).expect("$10 on $50 seat");
         assert_eq!(sleeping.actions.len(), 1);
     }
 }

@@ -45,13 +45,17 @@ export function createNotifications({
   act,
   focusBanner = () => {},
   openLink,
+  canRefresh = () => true,
+  refresh = null,
   load,
   timers = globalThis,
   now = () => Date.now(),
 }) {
   const POLL_MS = 5 * 60_000;
+  const MARK_READ_BATCH = 100;
+  const doRefresh = refresh ?? (() => load(true));
   let open = false;
-  let lastRefresh = 0;
+  let lastRefresh = now();
   let errorMsg = "";
   const optimisticRead = new Set();
   const optimisticDismissed = new Set();
@@ -106,8 +110,11 @@ export function createNotifications({
     for (const id of fresh) optimisticRead.add(id);
     render();
     try {
-      await api("POST", "/api/notices/read", { ids: fresh });
-      await load(true).catch(() => {});
+      for (let i = 0; i < fresh.length; i += MARK_READ_BATCH) {
+        await api("POST", "/api/notices/read", { ids: fresh.slice(i, i + MARK_READ_BATCH) });
+      }
+      lastRefresh = now();
+      await doRefresh().catch(() => {});
     } catch {
       for (const id of fresh) optimisticRead.delete(id);
       errorMsg = "Couldn’t update read status. Try again.";
@@ -122,7 +129,8 @@ export function createNotifications({
     render();
     try {
       await api("POST", "/api/notices/dismiss", { id });
-      await load(true).catch(() => {});
+      lastRefresh = now();
+      await doRefresh().catch(() => {});
     } catch {
       optimisticDismissed.delete(id);
       errorMsg = "Couldn’t dismiss notification. Try again.";
@@ -136,9 +144,17 @@ export function createNotifications({
     row.dataset.kind = n.kind;
     if (!n.read) {
       row.title = "Click to mark read";
+      row.setAttribute("tabindex", "0");
       row.addEventListener("click", (e) => {
         if (e.target.closest("a, button")) return;
         markRead([n.id]);
+      });
+      row.addEventListener("keydown", (e) => {
+        if (e.target !== row) return;
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          markRead([n.id]);
+        }
       });
     }
     const dot = el("span", `notif-dot${n.read ? " read" : n.level === "warn" ? " warn" : ""}`);
@@ -176,7 +192,15 @@ export function createNotifications({
             }
           };
           const here = globalThis.location?.origin;
-          if (!here || new URL(a.open, here).origin !== here) {
+          let external = !here;
+          if (here) {
+            try {
+              external = new URL(a.open, here).origin !== here;
+            } catch {
+              external = false;
+            }
+          }
+          if (external) {
             link.target = "_blank";
             link.rel = "noopener";
           }
@@ -282,15 +306,25 @@ export function createNotifications({
       foot.append(link);
       parts.push(foot);
     }
+    const active = document.activeElement;
+    const hadFocus = Boolean(active && popover.contains(active));
+    const focusId = hadFocus ? active.closest?.(".notif-item")?.dataset?.id : null;
     popover.replaceChildren(...parts);
+    if (hadFocus) {
+      const next = (focusId && popover.querySelector?.(`.notif-item[data-id="${CSS.escape?.(focusId) ?? focusId}"]`))
+        || popover.querySelector?.("button, a, [tabindex]")
+        || button;
+      next?.focus?.();
+    }
     place();
   }
 
   function refreshSoon(minGapMs) {
+    if (!canRefresh()) return;
     const t = now();
     if (t - lastRefresh > minGapMs) {
       lastRefresh = t;
-      load(true).catch(() => {});
+      doRefresh().catch(() => {});
     }
   }
 

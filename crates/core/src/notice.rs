@@ -17,6 +17,7 @@ pub const ANNOUNCEMENT_TEXT_MAX_CHARS: usize = 500;
 pub const ANNOUNCEMENT_LABEL_MAX_CHARS: usize = 48;
 pub const ANNOUNCEMENT_OPEN_MAX_BYTES: usize = 512;
 pub const ANNOUNCEMENTS_LIST_MAX: usize = 100;
+pub const ANNOUNCEMENT_EXPIRES_MAX_MS: i64 = 10 * 365 * 24 * 3_600 * 1_000;
 pub const NOTICE_ID_MAX_BYTES: usize = 128;
 pub const NOTICE_READ_BATCH_MAX: usize = 100;
 pub const NOTICE_ACKS_MAX: usize = 500;
@@ -39,26 +40,24 @@ impl ChangelogTarget {
         if fragment_proto::valid_fragment_name(s) {
             return Some(ChangelogTarget::Fragment(s.to_string()));
         }
-        let rest = s.strip_prefix("https://")?;
-        if rest.is_empty()
-            || rest.contains('@')
-            || rest.contains('?')
-            || rest.contains('#')
-            || !s.bytes().all(|b| (0x21..=0x7e).contains(&b) && !b"\"<>'\\;".contains(&b))
-        {
+        if !s.starts_with("https://") || !s.bytes().all(|b| (0x21..=0x7e).contains(&b) && !b"\"<>'\\;,".contains(&b)) {
             return None;
         }
-        let host_port = rest.split('/').next().unwrap_or("");
-        let host = host_port.split(':').next().unwrap_or("");
-        if host.is_empty() || !host.contains('.') || host.starts_with('.') || host.ends_with('.') {
+        let parsed = url::Url::parse(s).ok()?;
+        if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() || parsed.query().is_some() || parsed.fragment().is_some() {
             return None;
         }
-        if let Some(port) = host_port.split_once(':').map(|(_, p)| p) {
-            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
+        let origin = parsed.origin().ascii_serialization();
+        if !crate::frames::is_origin(&origin) {
+            return None;
         }
-        Some(ChangelogTarget::Url(s.to_string()))
+        let host = parsed.host_str()?;
+        if !host.contains('.') || host.starts_with('.') || host.ends_with('.') {
+            return None;
+        }
+        let path = parsed.path().trim_end_matches('/');
+        let canonical = if path.is_empty() { origin } else { format!("{origin}{path}") };
+        Some(ChangelogTarget::Url(canonical))
     }
 
     /// The external `https://host[:port]` origin when this target is an
@@ -66,9 +65,9 @@ impl ChangelogTarget {
     /// fragment name, which `*.<host_suffix>` already permits.
     pub fn external_origin(&self) -> Option<String> {
         let ChangelogTarget::Url(u) = self else { return None };
-        let rest = u.strip_prefix("https://")?;
-        let authority = rest.split('/').next()?;
-        Some(format!("https://{authority}"))
+        let parsed = url::Url::parse(u).ok()?;
+        let origin = parsed.origin().ascii_serialization();
+        crate::frames::is_origin(&origin).then_some(origin)
     }
 
     /// Resolves to the full URL for the changelog page (no trailing slash).
@@ -203,19 +202,29 @@ pub struct NoticeAck {
     pub dismissed_at: Option<i64>,
 }
 
-/// Applies per-person read/dismiss state to `notices` and builds the final
-/// `NoticeList` for `GET /api/notices`.
-pub fn finalize(joined_bytes: &[u8], acks: &[NoticeAck], changelog: Option<String>) -> Option<NoticeList> {
-    let mut list: NoticeList = serde_json::from_slice(joined_bytes).ok()?;
+/// Joins owner `NoticeList` JSON payloads, drops `quiet` notices for clients
+/// that did not opt into the bell (`!include_quiet`, keeping older shells and
+/// iOS free of undismissible bell-only items), applies per-person read/dismiss
+/// acks, and attaches the deployment's changelog URL.
+pub fn finalize(owners: &[&[u8]], acks: &[NoticeAck], include_quiet: bool, changelog: Option<String>) -> Option<NoticeList> {
+    let mut notices = Vec::new();
+    for raw in owners {
+        let owner: NoticeList = serde_json::from_slice(raw).ok()?;
+        notices.extend(owner.notices);
+    }
     let map: HashMap<&str, &NoticeAck> = acks.iter().map(|a| (a.id.as_str(), a)).collect();
-    list.notices.retain(|n| !(n.dismissible && map.get(n.id.as_str()).is_some_and(|a| a.dismissed_at.is_some())));
-    for n in &mut list.notices {
+    notices.retain(|n| {
+        if n.quiet && !include_quiet {
+            return false;
+        }
+        !(n.dismissible && map.get(n.id.as_str()).is_some_and(|a| a.dismissed_at.is_some()))
+    });
+    for n in &mut notices {
         if map.get(n.id.as_str()).is_some_and(|a| a.read_at.is_some()) {
             n.read = true;
         }
     }
-    list.changelog = changelog;
-    Some(list)
+    Some(NoticeList { notices, changelog })
 }
 
 /// Dollars as a person reads them: whole ones bare ($20), else to the cent
@@ -386,7 +395,20 @@ mod tests {
         let ext = ChangelogTarget::parse("https://changelog--k3x9.finite.place/").expect("https url");
         assert_eq!(ext, ChangelogTarget::Url("https://changelog--k3x9.finite.place".into()));
         assert_eq!(ext.external_origin().as_deref(), Some("https://changelog--k3x9.finite.place"));
-        for bad in ["", "http://changelog.example.com", "javascript:alert(1)", "https://user:pass@a.com", "https://a.com?x=1", "https://a.com#top", "not a fragment", "https://localhost"] {
+        assert_eq!(ChangelogTarget::parse("https://A.COM"), Some(ChangelogTarget::Url("https://a.com".into())));
+        for bad in [
+            "",
+            "http://changelog.example.com",
+            "javascript:alert(1)",
+            "https://user:pass@a.com",
+            "https://a.com?x=1",
+            "https://a.com#top",
+            "not a fragment",
+            "https://localhost",
+            "https://*.example.com",
+            "https://a.b,default-src",
+            "https://a.b:9999999",
+        ] {
             assert!(!changelog_target_ok(bad), "should reject {bad:?}");
         }
     }
@@ -432,14 +454,20 @@ mod tests {
         assert!(announcement_to_notice(&ann, None).actions.is_empty(), "no changelog configured drops changelog action");
 
         let keep = Notice { id: "update:abc".into(), kind: "update".into(), level: NoticeLevel::Info, title: "Update".into(), text: None, detail: None, until: None, actions: vec![], must_answer: false, image: None, field: None, quiet: false, read: false, dismissible: false, at: None };
-        let raw = serde_json::to_vec(&NoticeList { notices: vec![keep, n], changelog: None }).unwrap();
+        let owner1 = serde_json::to_vec(&NoticeList { notices: vec![keep], changelog: None }).unwrap();
+        let owner2 = serde_json::to_vec(&NoticeList { notices: vec![n], changelog: None }).unwrap();
         let acks = vec![
             NoticeAck { id: "update:abc".into(), read_at: Some(50), dismissed_at: Some(60) },
             NoticeAck { id: "announce:a1".into(), read_at: Some(50), dismissed_at: Some(60) },
         ];
-        let done = finalize(&raw, &acks, Some("https://changelog--k3x9.finite.place".into())).unwrap();
+        let done = finalize(&[&owner1, &owner2], &acks, true, Some("https://changelog--k3x9.finite.place".into())).unwrap();
         assert_eq!(done.notices.len(), 1, "dismissible announcement removed; non-dismissible update kept");
         assert!(done.notices[0].read, "update marked read");
         assert_eq!(done.changelog.as_deref(), Some("https://changelog--k3x9.finite.place"));
+
+        // Older clients (e.g. iOS) that omit `?bell=1` never receive quiet notices.
+        let legacy = finalize(&[&owner1, &owner2], &[], false, None).unwrap();
+        assert_eq!(legacy.notices.len(), 1);
+        assert_eq!(legacy.notices[0].id, "update:abc");
     }
 }

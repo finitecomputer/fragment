@@ -209,7 +209,7 @@ enum Cmd {
     Init {
         /// Fragment name (also the folder name, created in the current dir)
         name: String,
-        /// Template name: todo (default) | blank | inbox | notes | calories | doc | slides | board (`fragment new --list`)
+        /// Template name: todo (default) | blank | inbox | notes | calories | changelog | doc | slides | board (`fragment new --list`)
         #[arg(long)]
         template: Option<String>,
         /// Display name (default: derived from the app's label, never the template's "Blank")
@@ -534,7 +534,7 @@ enum Cmd {
     New {
         /// Target directory (created if missing)
         dir: Option<PathBuf>,
-        /// Template name: todo (default) | blank | inbox | notes | calories | doc | slides | board (`fragment new --list`)
+        /// Template name: todo (default) | blank | inbox | notes | calories | changelog | doc | slides | board (`fragment new --list`)
         #[arg(long)]
         template: Option<String>,
         /// List available templates
@@ -2306,6 +2306,10 @@ fn run(cli: Cli) -> Result<()> {
             return Ok(());
         }
         Cmd::Operator { sub: OperatorCmd::Unnotify { id, key_file } } => {
+            anyhow::ensure!(
+                !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+                "invalid notification id {id:?}"
+            );
             let c = operator_client(&cli.host, cli.verbose, key_file.as_deref())?;
             let v = admin_answer(&c, c.delete(&format!("/api/admin/notifications/{id}"))?)?;
             json_exit(j, &v);

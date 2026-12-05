@@ -343,7 +343,8 @@ impl RegistryCell {
         });
         // the requests for access to their fragments (asks.rs)
         let asked = self.asked_of(&b.person)?;
-        let announced = self.announcements_for(&b.person, mine.seat.is_some(), b.changelog.as_deref())?;
+        let has_active_seat = mine.seat.as_ref().is_some_and(|s| s.good);
+        let announced = self.announcements_for(&b.person, has_active_seat, b.changelog.as_deref())?;
         Ok(fragment_proto::notice::NoticeList {
             notices: seat.into_iter().chain(invites).chain(asked).chain(announced).collect(),
             changelog: None,

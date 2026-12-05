@@ -221,3 +221,59 @@ test("createNotifications syncs sidebar toggle badge, routes Vault field actions
     bell.dispose();
   });
 });
+
+test("createNotifications skips background refresh when signed out and chunks >100 mark-all-read batches", async () => {
+  await withFakeDom(async () => {
+    const el = (tag, cls, text) => makeNode(tag, cls || "", text ?? "");
+    const button = makeNode("button");
+    const badge = makeNode("span");
+    const popover = makeNode("div");
+    popover.hidden = true;
+    let pollCb = null;
+    let refreshes = 0;
+    const batches = [];
+    const many = Array.from({ length: 125 }, (_, i) => ({
+      id: `announce:${i}`,
+      kind: "announcement",
+      quiet: true,
+      read: false,
+      dismissible: true,
+      title: `Item ${i}`,
+    }));
+    let tick = 1_000_000;
+    const bell = createNotifications({
+      button,
+      badge,
+      popover,
+      el,
+      api: async (_method, path, body) => {
+        if (path === "/api/notices/read") batches.push(body.ids.length);
+        return { ok: true };
+      },
+      notices: () => many,
+      changelog: () => null,
+      act: () => {},
+      openLink: () => false,
+      canRefresh: () => false,
+      refresh: async () => { refreshes += 1; },
+      load: async () => { refreshes += 1; },
+      timers: {
+        setInterval: (fn) => { pollCb = fn; return 1; },
+        clearInterval: () => {},
+      },
+      now: () => tick,
+    });
+    // Background poll while signed out (`canRefresh() === false`) makes zero requests.
+    tick += 10 * 60_000;
+    pollCb?.();
+    assert.equal(refreshes, 0);
+
+    // Mark all read on 125 items splits into 100 + 25 batches.
+    bell.toggle();
+    const markAll = findAll(popover, (n) => n.classList.contains("notif-mark-all"))[0];
+    markAll.click();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepEqual(batches, [100, 25]);
+    bell.dispose();
+  });
+});

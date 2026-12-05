@@ -464,7 +464,12 @@ impl PrincipalCell {
 
     fn prune_notice_acks(&self) -> CellResult<()> {
         self.rows(
-            "DELETE FROM notice_acks WHERE id NOT IN (SELECT id FROM notice_acks ORDER BY COALESCE(dismissed_at, read_at, 0) DESC LIMIT ?)",
+            "DELETE FROM notice_acks
+             WHERE id NOT IN (
+               SELECT id FROM notice_acks
+               ORDER BY (dismissed_at IS NOT NULL) DESC, COALESCE(dismissed_at, read_at, 0) DESC, id DESC
+               LIMIT ?
+             )",
             vec![SqlStorageValue::Integer(fragment_core::notice::NOTICE_ACKS_MAX as i64)],
         )?;
         Ok(())
