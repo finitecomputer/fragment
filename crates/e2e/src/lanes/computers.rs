@@ -1792,14 +1792,21 @@ fn crash_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str) 
     let unnamed = model_lines(s, c.id);
     let diagnose = |on: bool| api.signed(c.owner, "PUT", &format!("/api/computers/{}/diagnose", c.id), Some(&json!({ "on": on })));
     let generation_of = || view()["generation"].as_u64();
-    let (start, on) = (generation_of(), diagnose(true)?);
+    let (start, ran_before, on) = (generation_of(), runs(s, api, c.owner, c.owner_id, c.id), diagnose(true)?);
     let diagnosed = say(56, "think while diagnosed")?;
-    let named = s.eventually(c.wake, || replied(seq_of(&diagnosed)).is_some()) && s.eventually(Duration::from_secs(10), || !model_lines(s, c.id).is_empty());
+    let thought = |r: &crate::api::Reply| replied(seq_of(r)).is_some_and(|x| x["body"]["text"].as_str().is_some_and(|t| t.starts_with("thought: ")));
+    let named = s.eventually(c.wake, || thought(&diagnosed)) && s.eventually(Duration::from_secs(10), || !model_lines(s, c.id).is_empty());
     let off = diagnose(false)?;
-    let undiagnosed = say(57, "think, no longer diagnosed")?;
-    let answered = s.eventually(c.wake, || replied(seq_of(&undiagnosed)).is_some());
+    let called = s.ai.chats().len();
+    let undiagnosed = say(57, "think again, no longer diagnosed")?;
+    let answered = s.eventually(c.wake, || thought(&undiagnosed)) && s.ai.chats().len() > called;
     // its line, had it one, is written as its answer begins, before its reply
     let lines = model_lines(s, c.id);
+    // both calls' meter rows landed before the runs below are counted
+    let metered = s.eventually(Duration::from_secs(20), || {
+        let r = runs(s, api, c.owner, c.owner_id, c.id);
+        r.model_calls == ran_before.model_calls + 2 && r.model_rows == ran_before.model_rows + 2
+    });
     s.ok(
         CRASH_CHECKS[10],
         unnamed.is_empty()
@@ -1810,6 +1817,7 @@ fn crash_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str) 
             && off.status == 200
             && off.body["diagnoseUntil"].is_null()
             && answered
+            && metered
             && start.is_some()
             && generation_of() == start,
         json!({ "before": unnamed, "on": on.body["diagnoseUntil"], "lines": lines, "off": off.body["diagnoseUntil"], "start": start }),

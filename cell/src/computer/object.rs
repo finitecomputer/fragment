@@ -4173,7 +4173,11 @@ impl ComputerCell {
                     let id = self.must(MetaKey::Id)?;
                     if !matches!(self.arm(generation, &id, hosts.clone()).await, Ok(true)) {
                         set(was)?;
-                        let _ = self.arm(generation, &id, hosts).await;
+                        // the start that runs now, one begun meanwhile (a
+                        // restart's, which read the flag as it was set) too
+                        if let Some(now) = self.lifecycle()?.running() {
+                            let _ = self.arm(now, &id, hosts).await;
+                        }
                         return Err(CellError::host("its computer did not take the change: try again"));
                     }
                 }
