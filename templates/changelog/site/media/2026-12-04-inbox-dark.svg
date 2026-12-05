@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 364" width="640" height="364" role="img" aria-label="Finite sidebar notifications inbox open beside a computer update and low-credit notice">
+  <defs>
+    <filter id="popShadowD" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#000000" flood-opacity="0.32"/>
+    </filter>
+  </defs>
+  <!-- Exact shell.css dark tokens: window #212121, sidebar #181818, card #171615, accent #8ab4ff, danger #f3b3b3 -->
+  <rect width="640" height="364" fill="#212121"/>
+
+  <!-- Sidebar strip -->
+  <rect x="0" y="0" width="204" height="364" fill="#181818"/>
+  <line x1="204" y1="0" x2="204" y2="364" stroke="rgba(255,255,255,0.085)" stroke-width="1"/>
+
+  <!-- Sidebar top bar -->
+  <circle cx="28" cy="34" r="7" fill="#ececec"/>
+  <text x="44" y="39" fill="#ececec" font-family="'Funnel Sans', ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="14" font-weight="600" letter-spacing="-0.2">finite</text>
+  <rect x="122" y="20" width="28" height="28" rx="8" fill="#262625" stroke="rgba(255,255,255,0.085)"/>
+  <path d="M136 28v12M130 34h12" stroke="#a6a19d" stroke-width="1.6" stroke-linecap="round"/>
+
+  <!-- Notifications inbox button (open) -->
+  <rect x="158" y="20" width="28" height="28" rx="8" fill="#2f2f2f" stroke="rgba(255,255,255,0.16)"/>
+  <g transform="translate(164.5 26.5) scale(0.625)" fill="none" stroke="#ececec" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round">
+    <polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/>
+    <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>
+  </g>
+  <circle cx="184" cy="22" r="8" fill="#8ab4ff" stroke="#181818" stroke-width="2"/>
+  <text x="184" y="25.5" text-anchor="middle" fill="#212121" font-family="'Funnel Sans', ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="10" font-weight="700">2</text>
+
+  <!-- Quiet sidebar rows -->
+  <text x="20" y="84" fill="#706d69" font-family="'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10" letter-spacing="0.8">CHATS</text>
+  <rect x="14" y="96" width="176" height="36" rx="9" fill="#2f2f2f"/>
+  <circle cx="32" cy="114" r="9" fill="#3a3937"/>
+  <text x="48" y="118" fill="#ececec" font-family="'Funnel Sans', ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13" font-weight="500">Hermes</text>
+
+  <circle cx="32" cy="154" r="9" fill="#262625"/>
+  <text x="48" y="158" fill="#a6a19d" font-family="'Funnel Sans', ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13">Weekly notes</text>
+  <circle cx="32" cy="190" r="9" fill="#262625"/>
+  <text x="48" y="194" fill="#a6a19d" font-family="'Funnel Sans', ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13">Release checklist</text>
+
+  <!-- Notification popover (card #171615, darker than #212121 window) -->
+  <g filter="url(#popShadowD)">
+    <rect x="220" y="20" width="400" height="324" rx="14" fill="#171615" stroke="rgba(255,255,255,0.16)" stroke-width="1"/>
+  </g>
+
+  <!-- Popover header -->
+  <text x="238" y="45" fill="#ececec" font-family="'Funnel Sans', ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13.5" font-weight="600">Notifications</text>
+  <text x="602" y="45" text-anchor="end" fill="#8ab4ff" font-family="'Funnel Sans', ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12" font-weight="500">Mark all read</text>
+  <line x1="221" y1="58" x2="619" y2="58" stroke="rgba(255,255,255,0.085)" stroke-width="1"/>
+
+  <!-- Item 1: Computer update available (exact product copy: Restart, What's new, Later) -->
+  <rect x="221" y="59" width="398" height="118" fill="#8ab4ff" fill-opacity="0.045"/>
+  <circle cx="238" cy="79" r="3" fill="#8ab4ff"/>
+  <text x="251" y="83" fill="#ececec" font-family="'Funnel Sans', ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13" font-weight="600">An update is ready for your computer</text>
+  <text x="251" y="103" fill="#a6a19d" font-family="'Funnel Sans', ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12.5">Restart to get it; your chats and work</text>
+  <text x="251" y="120" fill="#a6a19d" font-family="'Funnel Sans', ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12.5">are kept.</text>
+
+  <rect x="251" y="134" width="76" height="28" rx="14" fill="#ececec"/>
+  <text x="289" y="152" text-anchor="middle" fill="#212121" font-family="'Funnel Sans', ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12" font-weight="600">Restart</text>
+  <rect x="335" y="134" width="96" height="28" rx="14" fill="none" stroke="rgba(255,255,255,0.16)"/>
+  <text x="383" y="152" text-anchor="middle" fill="#ececec" font-family="'Funnel Sans', ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12" font-weight="600">What’s new</text>
+  <rect x="439" y="134" width="66" height="28" rx="14" fill="none" stroke="rgba(255,255,255,0.16)"/>
+  <text x="472" y="152" text-anchor="middle" fill="#ececec" font-family="'Funnel Sans', ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12" font-weight="600">Later</text>
+
+  <line x1="221" y1="177" x2="619" y2="177" stroke="rgba(255,255,255,0.085)" stroke-width="1"/>
+
+  <!-- Item 2: Running low on credit (exact product copy, generous button widths) -->
+  <rect x="221" y="178" width="398" height="122" fill="#8ab4ff" fill-opacity="0.045"/>
+  <circle cx="238" cy="198" r="3" fill="#f3b3b3"/>
+  <text x="251" y="202" fill="#ececec" font-family="'Funnel Sans', ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="13" font-weight="600">Running low on credit</text>
+  <path d="M593 194l7 7m0-7l-7 7" stroke="#706d69" stroke-width="1.5" stroke-linecap="round"/>
+  <text x="251" y="222" fill="#a6a19d" font-family="'Funnel Sans', ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12.5">You have $20 or less left of your $100</text>
+  <text x="251" y="239" fill="#a6a19d" font-family="'Funnel Sans', ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12.5">monthly credit.</text>
+
+  <rect x="251" y="254" width="148" height="28" rx="14" fill="#ececec"/>
+  <text x="325" y="272" text-anchor="middle" fill="#212121" font-family="'Funnel Sans', ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12" font-weight="600">Buy $25 of credit</text>
+  <rect x="407" y="254" width="70" height="28" rx="14" fill="none" stroke="rgba(255,255,255,0.16)"/>
+  <text x="442" y="272" text-anchor="middle" fill="#ececec" font-family="'Funnel Sans', ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12" font-weight="600">Billing</text>
+
+  <!-- Popover footer -->
+  <line x1="221" y1="300" x2="619" y2="300" stroke="rgba(255,255,255,0.085)" stroke-width="1"/>
+  <path d="M221 301h398v30a13 13 0 0 1-13 13H234a13 13 0 0 1-13-13v-30z" fill="#262625"/>
+  <text x="238" y="327" fill="#8ab4ff" font-family="'Funnel Sans', ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="12.5" font-weight="500">View full changelog →</text>
+</svg>

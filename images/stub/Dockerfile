@@ -66,6 +66,7 @@ COPY crates/templates crates/templates
 COPY templates/blank templates/blank
 COPY templates/board templates/board
 COPY templates/calories templates/calories
+COPY templates/changelog templates/changelog
 COPY templates/doc templates/doc
 COPY templates/inbox templates/inbox
 COPY templates/notes templates/notes

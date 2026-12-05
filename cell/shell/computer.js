@@ -74,7 +74,7 @@ export function platformImage(img, path) {
     .catch(() => img.remove?.());
 }
 
-export function createComputer({ api, el, seg, named, section, line, actionLine, computer, notices, agents, computerFailed, setupPending, made, computerIs, openScreen, markOffer, reads, load, openPage, focusedNotice = () => null, clearFocusedNotice = () => {}, timers = globalThis, now = () => Date.now() }) {
+export function createComputer({ api, el, seg, named, section, line, actionLine, computer, notices, agents, computerFailed, setupPending, made, computerIs, openScreen, markOffer, reads, load, openPage, openNoticeLink = () => false, onRender = () => {}, focusedNotice = () => null, clearFocusedNotice = () => {}, timers = globalThis, now = () => Date.now() }) {
   // ---- the computer: awake while the person is here, and its updates ----
   // The person's computer, made once (making it again is the same one:
   // docs/api.md).
@@ -275,6 +275,14 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     if (n.detail) copy.append(el("p", "notice-detail", n.detail));
     if (n.field) copy.append(fieldOf(n));
     (n.actions ?? []).forEach((a, i) => actions.append(actionOf(n, a, i === 0)));
+    if (n.dismissible) {
+      const d = el("button", null, "Dismiss");
+      d.type = "button";
+      d.dataset.answer = "dismiss";
+      d.disabled = pending.has(n.id);
+      d.onclick = () => dismissBanner(n);
+      actions.append(d);
+    }
     // its picture (an agent's), a platform path; one that won't load goes
     if (n.image) {
       const pic = el("img", "notice-image");
@@ -291,10 +299,21 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       link.href = a.open;
       // a page of the platform's own opens here (`/move`), any other apart
       const here = globalThis.location?.origin;
-      if (!here || new URL(a.open, here).origin !== here) {
+      let external = !here;
+      if (here) {
+        try {
+          external = new URL(a.open, here).origin !== here;
+        } catch {
+          external = false;
+        }
+      }
+      if (external) {
         link.target = "_blank";
         link.rel = "noopener";
       }
+      link.onclick = (e) => {
+        if (openNoticeLink(a.open)) e.preventDefault();
+      };
       link.dataset.answer = `open ${a.open}`;
       return link;
     }
@@ -325,6 +344,21 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     row.append(copy, actions);
     return row;
   }
+  async function dismissBanner(n) {
+    if (pending.has(n.id)) return;
+    pending.add(n.id);
+    failed.delete(n.id);
+    renderComputer();
+    try {
+      await api("POST", "/api/notices/dismiss", { id: n.id });
+    } catch (e) {
+      const refused = !!e?.status;
+      failed.set(n.id, { said: refused ? e.message : "Couldn't dismiss. Try again.", refused, title: n.title, level: n.level });
+    }
+    await load(true).catch(() => {});
+    pending.delete(n.id);
+    renderComputer();
+  }
   // An action: its route posted with its body, then the notices read again,
   // one more read in the page's sequence (`load`: the newest wins), which
   // decides what shows whatever the post answered. Its notice's actions are
@@ -333,8 +367,8 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
   // 2026-11-09: an invite's app, a checkout), opened once that read has it.
   async function act(n, a) {
     // the start the server named, so a stale row's press restarts nothing newer
-    if (restarts(a)) return restartComputer(a.body?.generation);
-    if (pending.has(n.id)) return;
+    if (restarts(a)) { restartComputer(a.body?.generation); return true; }
+    if (pending.has(n.id)) return false;
     // an action that takes its notice's field sends what it holds as `value`
     // (a client of before posts none, and the server refuses the empty)
     const input = a.field ? fields.get(fieldKey(n)) : null;
@@ -342,17 +376,19 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       failed.set(n.id, { said: "Paste it first.", refused: false, title: n.title, level: n.level });
       renderComputer();
       input?.focus();
-      return;
+      return false;
     }
     pending.add(n.id);
     failed.delete(n.id);
     renderComputer();
     let answer = null;
+    let ok = true;
     try {
       answer = await api("POST", a.post, input ? { ...(a.body ?? {}), value: input.value } : (a.body ?? {}));
       // taken: no copy of it stays in the page
       if (input) input.value = "";
     } catch (e) {
+      ok = false;
       const refused = !!e?.status;
       failed.set(n.id, { said: refused ? e.message : "Couldn't do that. Try again.", refused, title: n.title, level: n.level });
     }
@@ -366,6 +402,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     // drawn again whatever the read came to (failed: as the last read said)
     renderComputer();
     if (typeof answer?.open === "string") openPage(answer.open);
+    return ok;
   }
   // The countdowns, live: each line said again as its minute changes (in
   // place: a button under the person's finger stays), and the band drawn
@@ -454,7 +491,8 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     for (const key of fields.keys()) if (!told.some((n) => n.field && fieldKey(n) === key)) fields.delete(key);
     // the field the person is typing in keeps their focus through the redraw
     const typing = [...fields.values()].find((i) => i === document.activeElement);
-    const rows = [...[...own, ...(restart ? ["restart"] : [])].map(pageRow), ...told.filter((n) => !n.mustAnswer).map(noticeRow), ...refusals];
+    // Quiet notices live in the notifications inbox only; banner notices stay in both.
+    const rows = [...[...own, ...(restart ? ["restart"] : [])].map(pageRow), ...told.filter((n) => !n.mustAnswer && !n.quiet).map(noticeRow), ...refusals];
     box.replaceChildren(...rows);
     const want = focusedNotice();
     if (typing) {
@@ -477,6 +515,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     drawAsked(told.find((n) => n.mustAnswer && !answeredHere(n)), own);
     countdown();
     paintSettings();
+    onRender();
   }
   // On the platform's page one of its answers opens (the move's `/move`),
   // a notice that must be answered is answered there: its cover stands
@@ -775,10 +814,25 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     };
     asks.replaceChildren(go);
   }
-  return { computerOf, prewake, renderComputer, restartComputer, computerSection, dispose: () => {
-    document.removeEventListener("visibilitychange", followVisibility);
-    if (tick !== null) timers.clearTimeout(tick);
-    raised.disconnect();
-    follow.dispose();
-  } };
+  function focusNotice(id) {
+    const band = document.getElementById("computer-notices");
+    const row = band && [...band.querySelectorAll(".computer-notice")].find((r) => r.dataset.id === id);
+    if (!row) return false;
+    row.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+    const field = row.querySelector("input.notice-field");
+    if (field) field.focus();
+    else row.querySelector("button, a")?.focus();
+    return true;
+  }
+  return {
+    computerOf, prewake, renderComputer, restartComputer, computerSection, act, focusNotice,
+    noticeError: (id) => failed.get(id)?.said ?? "",
+    noticePending: (id) => pending.has(id),
+    dispose: () => {
+      document.removeEventListener("visibilitychange", followVisibility);
+      if (tick !== null) timers.clearTimeout(tick);
+      raised.disconnect();
+      follow.dispose();
+    },
+  };
 }

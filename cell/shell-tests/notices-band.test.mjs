@@ -724,3 +724,29 @@ test("a focused Vault ask deep link highlights and auto-focuses the card, then c
   ui.renderComputer();
   assert.deepEqual(cleared, [true, false], "cleared as missing");
 });
+
+test("quiet notices stay out of the top banner while banner notices keep showing", (t) => {
+  const p = page(t, [
+    { id: "update:0123456789ab", kind: "update", level: "info", title: "An update is ready for your computer", quiet: false, actions: [] },
+    { id: "announce:1", kind: "release", level: "info", title: "What's new in Finite", quiet: true, actions: [] },
+    { id: "credit_low:2026-12", kind: "credit_low", level: "warn", title: "Running low on credit", quiet: true, actions: [] },
+  ]);
+  assert.deepEqual(p.shown().map((r) => r.id), ["update:0123456789ab"], "only non-quiet notices render in the top banner");
+});
+
+test("dismissible banner notice shows Dismiss button and posts /api/notices/dismiss", async (t) => {
+  const p = page(t, [
+    { id: "announce:banner1", kind: "announcement", level: "info", title: "Scheduled maintenance", text: "Brief restart tonight.", quiet: false, dismissible: true, actions: [] },
+  ]);
+  assert.deepEqual(p.shown()[0].actions, [{ label: "Dismiss", enabled: true }], "dismissible banner row renders a Dismiss button");
+  p.tap("announce:banner1", "Dismiss");
+  assert.equal(p.calls.length, 1);
+  assert.equal(p.calls[0].method, "POST");
+  assert.equal(p.calls[0].path, "/api/notices/dismiss");
+  assert.deepEqual(p.calls[0].body, { id: "announce:banner1" });
+  p.calls[0].ok({ ok: true });
+  await settle();
+  p.calls[1].ok({ notices: [] });
+  await settle();
+  assert.deepEqual(p.shown(), [], "banner clears once dismissed");
+});

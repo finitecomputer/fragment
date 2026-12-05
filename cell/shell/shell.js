@@ -33,6 +33,7 @@ import { createContinue } from "./continue.js";
 import { createSessionRefresh } from "./session-refresh.js";
 import { createOnboarding } from "./onboarding.js";
 import { createComputer } from "./computer.js";
+import { createNotifications } from "./notifications.js";
 import { createAgentSettings } from "./agent-settings.js";
 import { createRuntimes } from "./agent-runtimes.js";
 import { createConnections, createAgentHomes, createSimplex, createConnectors, TELEGRAM, SLACK, SIMPLEX } from "./connections.js";
@@ -95,7 +96,7 @@ const promptDeck = { hand: APP_PROMPTS.map((_, i) => i).slice(0, PROMPT_HAND), d
 // seat: theirs, as Settings last read it (`GET /api/seat`'s; none unread)
 // What a late answer may still do: one latest ask a kind (asks.js)
 const asks = createAsks();
-const state = { me: null, guest: false, fragments: [], limits: null, notices: [], computer: null, agents: new Map(), computerFailed: false, current: store.get(CURRENT, null), frames: new Map(), page: null, seat: null, making: null, focusAsk: null };
+const state = { me: null, guest: false, fragments: [], limits: null, notices: [], changelog: null, computer: null, agents: new Map(), computerFailed: false, current: store.get(CURRENT, null), frames: new Map(), page: null, seat: null, making: null, focusAsk: null };
 
 // ---- the API, as this page calls it: the person's platform session ----
 class ApiError extends Error {
@@ -293,10 +294,14 @@ function unsaid() {
 }
 
 // ---- layout: sidebar | chat | viewer ----
+let closeNotifications = () => {};
 const layout = createLayout({
   grid: $("layout"),
   gutters: [$("gutter-left"), $("gutter-right")],
-  onChange: (shown) => { $("scrim").classList.toggle("on", $("layout").classList.contains("narrow") && (shown.left || shown.right)); },
+  onChange: (shown) => {
+    $("scrim").classList.toggle("on", $("layout").classList.contains("narrow") && (shown.left || shown.right));
+    if (!shown.left) closeNotifications();
+  },
 });
 const viewer = createViewer({
   stack: $("stack"),
@@ -1687,6 +1692,87 @@ addEventListener("message", async (e) => {
 // nothing does: its caller asks after the read that follows the action,
 // and `load` lets the newest read to land win, so the list it reads then
 // was read after the answer. Any other address, this page goes to.
+// A public, read-only fragment (the deployment's changelog) framed directly
+// in the viewer without `/auth/frame`, so no user session is minted and no
+// stranger-consent prompt blocks it.
+function openPublicFragment(href, title = "What’s new") {
+  const key = "public:changelog";
+  const shown = document.querySelector(`#stack .pane[data-key="${CSS.escape(key)}"] iframe`);
+  if (shown) {
+    shown.dataset.src = href;
+    shown.src = href;
+    show({ key, title });
+    navigated();
+    return;
+  }
+  const frame = frameOf(href, title);
+  show({
+    key,
+    title,
+    icon: paneIcon("inbox"),
+    body: frame,
+    persist: false,
+    actions: [
+      {
+        icon: "reload",
+        title: "Reload",
+        onClick: () => {
+          const f = document.querySelector(`#stack .pane[data-key="${CSS.escape(key)}"] iframe`) || frame;
+          const target = f.dataset.src || href;
+          // Assigning an identical URL that carries a #hash is a browser no-op;
+          // reset through about:blank so Reload always fetches fresh entries.
+          f.src = "about:blank";
+          requestAnimationFrame(() => { f.src = target; });
+        },
+      },
+      { icon: "external", title: "Open in a new tab", onClick: () => { const f = document.querySelector(`#stack .pane[data-key="${CSS.escape(key)}"] iframe`) || frame; window.open(f.dataset.src || href, "_blank", "noopener"); } },
+    ],
+  });
+  navigated();
+}
+
+// Whether `url` is hosted on this deployment's fragment origin (`ORIGIN`),
+// so framing it inside the viewer won't be blocked by another deployment's
+// `frame-ancestors` policy.
+function isLocalFragmentUrl(url) {
+  const [before, after] = ORIGIN.split("{name}");
+  return Boolean(before && after && url.origin.startsWith(before) && url.origin.endsWith(after) && url.origin.length > before.length + after.length);
+}
+
+// Intercept notice links the shell can open natively: in-app `/settings#…`
+// anchors first, then a local changelog fragment on this deployment (framed
+// anonymously in the desktop viewer). External changelog URLs return false
+// so they open cleanly in a new tab instead of hitting cross-deployment CSP.
+function openNoticeLink(href) {
+  let url;
+  try {
+    url = new URL(href, location.href);
+  } catch {
+    return false;
+  }
+  if (url.origin === location.origin && url.pathname === SETTINGS) {
+    const hash = url.hash.slice(1);
+    openSettings()
+      .then(() => { if (hash) document.getElementById(hash)?.scrollIntoView?.({ behavior: "smooth", block: "start" }); })
+      .catch((e) => notice("Settings did not open", e.message));
+    leaveSidebar();
+    return true;
+  }
+  if (state.changelog) {
+    try {
+      const logUrl = new URL(state.changelog, location.href);
+      const prefix = logUrl.pathname.replace(/\/+$/, "");
+      const pathOk = !prefix || url.pathname === prefix || url.pathname.startsWith(`${prefix}/`);
+      if (url.origin === logUrl.origin && pathOk && isLocalFragmentUrl(url)) {
+        openPublicFragment(url.href, "What’s new");
+        leaveSidebar();
+        return true;
+      }
+    } catch {}
+  }
+  return false;
+}
+
 function openPage(href) {
   let url;
   try {
@@ -2240,12 +2326,14 @@ const launcher = createLauncher({
 // asked before it never shows the computer as it was before: answered
 // after it, the read would undo it.
 const ASK_PATH = /^\/vault\/ask\/([0-9a-f]{32})$/;
-const { computerOf, prewake, renderComputer, restartComputer, computerSection } = createComputer({
+let renderNotifications = () => {};
+const { computerOf, prewake, renderComputer, restartComputer, computerSection, act: actNotice, focusNotice, noticeError, noticePending } = createComputer({
   api, el, seg, named, section, line, actionLine, computer: () => state.computer,
   notices: () => state.notices, agents: () => state.agents, computerFailed: () => state.computerFailed,
   setupPending: () => onboarding.setupPending(),
   made: (c) => { asks.ask("computer"); state.computer = c; }, computerIs, reopenSettings, openScreen, markOffer,
-  reads: () => reads, load, openPage: (url) => openPage(url),
+  reads: () => reads, load, openPage: (url) => openPage(url), openNoticeLink,
+  onRender: () => renderNotifications(),
   focusedNotice: () => state.focusAsk,
   clearFocusedNotice: (answered) => {
     if (!state.focusAsk) return;
@@ -2254,6 +2342,50 @@ const { computerOf, prewake, renderComputer, restartComputer, computerSection } 
     if (!answered) said("That secret request is no longer waiting", "It may have already been answered, declined, or expired.");
   },
 });
+function applyNotices(told, ticket) {
+  // a release from before notices (FIN-458) has no such read (404: one going
+  // out, or rolled back): nothing told, and no failure
+  const noticesRead = told.error?.status === 404 ? { value: { notices: [] } } : told;
+  if (ticket < reads.noticesShown) return false;
+  reads.noticesShown = ticket;
+  reads.noticesFailed = !noticesRead.value;
+  if (noticesRead.value) {
+    state.notices = noticesRead.value.notices ?? [];
+    state.changelog = noticesRead.value.changelog ?? null;
+  }
+  return true;
+}
+async function refreshNotices() {
+  if (!state.me) return;
+  const ticket = ++reads.noticesAsked;
+  const told = await shellRead("/api/notices?field=1&inbox=1");
+  // Background refreshes (poll, focus, wake, inbox-open) keep the last known
+  // notices on transient errors or 503 deploys rather than raising the top
+  // error band or discarding an older load() that succeeds afterwards.
+  if (!told.value && told.error?.status !== 404) return;
+  if (applyNotices(told, ticket)) renderComputer();
+}
+const notificationsInbox = createNotifications({
+  button: $("notifications-button"),
+  badge: $("notifications-badge"),
+  toggleButton: $("toggle-left"),
+  toggleBadge: $("notifications-toggle-badge"),
+  popover: $("notifications-popover"),
+  el,
+  api,
+  notices: () => state.notices,
+  changelog: () => state.changelog,
+  act: actNotice,
+  noticeError,
+  noticePending,
+  focusBanner: (id) => { leaveSidebar(); focusNotice(id); },
+  openLink: openNoticeLink,
+  canRefresh: () => Boolean(state.me),
+  refresh: refreshNotices,
+  load,
+});
+renderNotifications = () => notificationsInbox.render();
+closeNotifications = () => notificationsInbox.close();
 // The computer as the platform last answered: shown at once.
 function computerIs(v) {
   if (!v?.computer) return;
@@ -2581,15 +2713,16 @@ const { signIn, showLayout, welcome, switchForm, noSeatSaid, setupFor, owesFirst
 // Retry only a confirmed release mismatch, at 3, 6, 12, 24, then 30s,
 // bounded by eight minutes; other failures keep their usual Try again.
 const READ_DEPLOY_WAIT_MS = 8 * 60_000;
-const reads = { asked: 0, shown: 0, since: null, wait: 3000, timer: null, updating: false, listFailed: false, noticesFailed: false };
+const reads = { asked: 0, shown: 0, noticesAsked: 0, noticesShown: 0, since: null, wait: 3000, timer: null, updating: false, listFailed: false, noticesFailed: false };
 async function shellRead(path) {
   try { return { value: await api("GET", path) }; }
   catch (error) { return { error, deploying: error.status === 503 && error.code === "deploying" }; }
 }
 async function load(changed = false) {
   const mine = ++reads.asked;
+  const noticeTicket = ++reads.noticesAsked;
   const taken = asks.now("computer");
-  const [listRead, computerRead, told] = await Promise.all([shellRead("/api/fragments"), shellRead("/api/computers"), shellRead("/api/notices?field=1")]);
+  const [listRead, computerRead, told] = await Promise.all([shellRead("/api/fragments"), shellRead("/api/computers"), shellRead("/api/notices?field=1&inbox=1")]);
   // a release from before notices (FIN-458) has no such read (404: one going
   // out, or rolled back): nothing told, and no failure
   const noticesRead = told.error?.status === 404 ? { value: { notices: [] } } : told;
@@ -2644,8 +2777,7 @@ async function load(changed = false) {
   }
   // what they are told (FIN-458): failed, what the last read said stays,
   // and the band says it couldn't refresh, with Try again (computer.js)
-  reads.noticesFailed = !noticesRead.value;
-  if (noticesRead.value) state.notices = noticesRead.value.notices ?? [];
+  applyNotices(told, noticeTicket);
   renderChats();
   threads.refresh().catch(() => {});
   sessionArchive.load().catch(() => {});
