@@ -262,6 +262,23 @@ const ERRNOS: [&str; 20] = [
     "EPERM", "ENOENT", "EIO", "EAGAIN", "EACCES", "EBUSY", "EEXIST", "EXDEV", "ENOTDIR", "EISDIR", "EINVAL", "ENFILE", "EMFILE", "EFBIG", "ENOSPC", "EROFS", "EPIPE", "ENAMETOOLONG", "ENOTEMPTY", "EDQUOT",
 ];
 
+/// A lifecycle line's event or phase (`{"event": …, "why": …}`, `{"phase":
+/// …, "why": …}`) as the Computer writes it always (FIN-1108): a failed
+/// save's reason as the glance shows it (`why`, which `Question::SaveWhys`
+/// reads), any other reason only said to be (a guest's words may name a
+/// person's file, with no `/` to tell it by).
+pub fn unpathed(mut v: serde_json::Value) -> serde_json::Value {
+    let save = v["event"] == "save_failed";
+    if let Some(said) = v.get_mut("why") {
+        *said = match said.as_str() {
+            Some(w) if save => serde_json::Value::String(why(w)),
+            Some(_) => serde_json::Value::Bool(true),
+            None => said.take(),
+        };
+    }
+    v
+}
+
 /// A failed save's reason as the glance shows it: the platform's words,
 /// never a person's file names (a backup's error may name a file it could
 /// not read, and a name may hold any mark, so no delimiter can say where
@@ -676,5 +693,23 @@ mod tests {
         assert_eq!(kept(i64::MIN, NOW), Kept::Gone, "no overflow");
         assert_eq!(kept(i64::MAX, NOW), Kept::Gone);
         assert_eq!(kept(i64::MIN, i64::MAX), Kept::Gone);
+    }
+
+    /// Goal (FIN-1108): a lifecycle line written always holds no person's
+    /// path or file: a failed save's reason as the glance shows it, any
+    /// other only said to be. Valid: a save's failure naming a file, a
+    /// won't-wake phase's, a restore's naming a file with no `/`; a line
+    /// with no reason, as it is.
+    #[test]
+    fn a_lifecycle_line_holds_no_persons_path() {
+        let event = serde_json::json!({ "event": "save_failed", "generation": 4, "seq": 2, "why": "backup '/data': open /data/home/Tax Return.pdf: Permission denied (os error 13)" });
+        assert_eq!(unpathed(event)["why"], "backup …: Permission denied (os error 13)");
+        let phase = serde_json::json!({ "phase": "failed", "why": "Permission denied: /data/home/Tax Return.pdf" });
+        assert_eq!(unpathed(phase)["why"], true, "said to be, no more");
+        // a guest's words with no path: a person's file, said to be
+        let restore = serde_json::json!({ "event": "restore_failed", "generation": 4, "why": "could not open Tax Return.pdf" });
+        assert_eq!(unpathed(restore)["why"], true);
+        let none = serde_json::json!({ "phase": "awake", "generation": 4 });
+        assert_eq!(unpathed(none.clone()), none);
     }
 }

@@ -20,9 +20,6 @@ use super::{Event, Lifecycle, Phase, Socket, Wake};
 /// turn (a keepalive opened): a turn its bridge takes up after that is not
 /// its wake's.
 pub const TURN_WAIT_MS: i64 = 60_000;
-/// A computer's id, as a line names it, at most this long (`computer:` and
-/// 24 hex digits are 33).
-pub const LINE_ID_MAX_BYTES: usize = 64;
 /// A line, whole, at most this long.
 pub const LINE_MAX_BYTES: usize = 512;
 
@@ -201,7 +198,6 @@ enum End {
 /// The start under way, as its line will say it. Times are ms.
 #[derive(Debug, Clone)]
 struct Line {
-    computer: String,
     generation: u64,
     woke: Option<Woke>,
     /// When the wake it is of was asked (its own beginning, when none
@@ -268,7 +264,9 @@ impl Line {
                 let _ = write!(s, r#","{key}":{}"#, at.saturating_sub(self.from_ms).max(0));
             }
         }
-        let _ = write!(s, r#"}},"computer":"{}"}}"#, self.computer);
+        // naming no one: its computer is named only while its owner lets
+        // Finite diagnose it (FIN-1108; the Computer DO joins its id)
+        s.push_str("}}");
         assert!(s.len() <= LINE_MAX_BYTES, "a start's line is bounded: {s}");
         s
     }
@@ -298,9 +296,9 @@ pub struct SleepFacts {
     pub clean: bool,
 }
 
-/// A disk's sleep's line, plain JSON, at most `LINE_MAX_BYTES`:
-/// `{"sleep":{"generation":7,"unshipped":0,…},"computer":"computer:…"}`.
-pub fn sleep_line(computer: &str, f: &SleepFacts) -> String {
+/// A disk's sleep's line, plain JSON, at most `LINE_MAX_BYTES`, naming no
+/// one: `{"sleep":{"generation":7,"unshipped":0,…}}`.
+pub fn sleep_line(f: &SleepFacts) -> String {
     let mut s = String::with_capacity(LINE_MAX_BYTES);
     let _ = write!(s, r#"{{"sleep":{{"generation":{}"#, f.generation);
     for (key, value) in [("unshipped", f.unshipped), ("misses", f.misses), ("refetches", f.refetches)] {
@@ -308,15 +306,9 @@ pub fn sleep_line(computer: &str, f: &SleepFacts) -> String {
             let _ = write!(s, r#","{key}":{v}"#);
         }
     }
-    let _ = write!(s, r#","drainMs":{},"stopMs":{},"exited":{},"clean":{}}},"computer":"{}"}}"#, f.drain_ms.max(0), f.stop_ms.max(0), f.exited, f.clean, id_of(computer));
+    let _ = write!(s, r#","drainMs":{},"stopMs":{},"exited":{},"clean":{}}}}}"#, f.drain_ms.max(0), f.stop_ms.max(0), f.exited, f.clean);
     assert!(s.len() <= LINE_MAX_BYTES, "a sleep's line is bounded: {s}");
     s
-}
-
-/// The id a line names: what an id is made of (`computer:` and hex), at
-/// most `LINE_ID_MAX_BYTES`, so a line needs no escaping and stays bounded.
-fn id_of(computer: &str) -> String {
-    computer.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_')).take(LINE_ID_MAX_BYTES).collect()
 }
 
 /// The Computer DO's start under way, and the wake asked that it answers.
@@ -359,15 +351,15 @@ impl Starts {
         }
     }
 
-    /// Start `generation` of `computer` begins at `now_ms`: what the line
-    /// of a start before it says, if one was under way still (replaced).
-    pub fn begin(&mut self, computer: &str, generation: u64, now_ms: i64) -> Option<String> {
+    /// Start `generation` begins at `now_ms`: what the line of a start
+    /// before it says, if one was under way still (replaced).
+    pub fn begin(&mut self, generation: u64, now_ms: i64) -> Option<String> {
         let before = self.line.take().map(|l| l.render(if l.ready_ms.is_some() { End::Ready } else { End::Replaced }));
         let (from_ms, woke) = match self.asked {
             Some((at, woke)) if at <= now_ms => (at, Some(woke)),
             _ => (now_ms, None),
         };
-        self.line = Some(Line { computer: id_of(computer), generation, woke, from_ms, began_ms: now_ms, facts: None, up_ms: None, data_ms: None, ready_ms: None, heard_ms: None, turn_ms: None, failing: None, disk: None });
+        self.line = Some(Line { generation, woke, from_ms, began_ms: now_ms, facts: None, up_ms: None, data_ms: None, ready_ms: None, heard_ms: None, turn_ms: None, failing: None, disk: None });
         before
     }
 
@@ -533,7 +525,7 @@ mod tests {
         fn start(&mut self, s: &Step, outcome: Outcome) -> (u64, Step) {
             let Some(Action::Start { generation: g }) = s.actions.iter().find(|a| matches!(a, Action::Start { .. })).cloned() else { panic!("a start: {s:?}") };
             self.c.now += 100;
-            self.lines.extend(self.starts.begin("computer:00ff00ff00ff00ff00ff00ff", g, self.c.now));
+            self.lines.extend(self.starts.begin(g, self.c.now));
             let image = self.image;
             let plan = self.c.saves.plan(image);
             let why = self.c.saves.full_why(image, self.c.life.fell_back());
@@ -642,10 +634,9 @@ mod tests {
     // made as the DO makes it, then written; a sleep's line.
     #[test]
     fn a_disk_says_its_numbers_on_its_lines() {
-        let id = "computer:17c33cdf88c6d1d8f58b7a0f";
         let mut starts = Starts::default();
         starts.asked(Woke::Wake(Wake::Record), &Phase::ASLEEP, 1_000);
-        assert!(starts.begin(id, 7, 1_100).is_none());
+        assert!(starts.begin(7, 1_100).is_none());
         starts.planned(7, Facts { path: RestoreSource::Disk, why: None, bytes: None, new_image: Some(false) });
         starts.disk(7, DiskFacts { slept_unshipped: Some(65_536), ..Default::default() });
         let boot = DiskFacts { mount_ms: Some(120), misses: Some(3), refetches: Some(0), slept_unshipped: None };
@@ -658,16 +649,16 @@ mod tests {
         assert!(l.get("bytes").is_none() && l.get("why").is_none(), "nothing restored: {l}");
         // a sleep's line, the largest it can be
         let facts = SleepFacts { generation: u64::MAX, unshipped: Some(u64::MAX), misses: Some(u64::MAX), refetches: Some(u64::MAX), drain_ms: i64::MAX, stop_ms: i64::MAX, exited: false, clean: false };
-        let line = sleep_line(id, &facts);
+        let line = sleep_line(&facts);
         assert!(line.len() <= LINE_MAX_BYTES, "{line}");
-        let v: Value = serde_json::from_str(&sleep_line(id, &SleepFacts { generation: 7, unshipped: Some(0), misses: Some(4), refetches: Some(0), drain_ms: 900, stop_ms: 2_100, exited: true, clean: true })).unwrap();
-        assert_eq!(v, serde_json::json!({"sleep":{"generation":7,"unshipped":0,"misses":4,"refetches":0,"drainMs":900,"stopMs":2_100,"exited":true,"clean":true},"computer":id}));
+        let v: Value = serde_json::from_str(&sleep_line(&SleepFacts { generation: 7, unshipped: Some(0), misses: Some(4), refetches: Some(0), drain_ms: 900, stop_ms: 2_100, exited: true, clean: true })).unwrap();
+        assert_eq!(v, serde_json::json!({"sleep":{"generation":7,"unshipped":0,"misses":4,"refetches":0,"drainMs":900,"stopMs":2_100,"exited":true,"clean":true}}), "naming no one");
         // unread, its numbers are left out
-        let v: Value = serde_json::from_str(&sleep_line(id, &SleepFacts { generation: 8, unshipped: None, misses: None, refetches: None, drain_ms: 0, stop_ms: 10, exited: true, clean: false })).unwrap();
+        let v: Value = serde_json::from_str(&sleep_line(&SleepFacts { generation: 8, unshipped: None, misses: None, refetches: None, drain_ms: 0, stop_ms: 10, exited: true, clean: false })).unwrap();
         assert!(v["sleep"].get("unshipped").is_none() && v["sleep"].get("misses").is_none(), "{v}");
         // the largest start line with disk facts fits too
         let mut big = Starts::default();
-        big.begin(id, u64::MAX, 0);
+        big.begin(u64::MAX, 0);
         big.planned(u64::MAX, Facts { path: RestoreSource::Disk, why: None, bytes: Some(u64::MAX), new_image: Some(true) });
         big.disk(u64::MAX, DiskFacts { mount_ms: Some(u64::MAX), misses: Some(u64::MAX), refetches: Some(u64::MAX), slept_unshipped: Some(u64::MAX) });
         big.heard(i64::MAX, None);
@@ -805,15 +796,15 @@ mod tests {
     }
 
     /// Goal: a line is plain JSON with a stable prefix and field names,
-    /// bounded, naming the computer by its id alone, whatever that id holds.
-    /// Valid (every field), invalid (an id with quotes and too long), the
-    /// bound (`LINE_MAX_BYTES`). Method: a start with every step, rendered.
+    /// bounded, naming no one (FIN-1108: its computer is named only while
+    /// its owner lets Finite diagnose it, by the Computer DO). Valid (every
+    /// field), the bound (`LINE_MAX_BYTES`). Method: a start with every
+    /// step, rendered.
     #[test]
     fn a_line_is_plain_bounded_json() {
         let mut starts = Starts::default();
-        let id = format!("computer:{}\"}}}},\"x\":\"{}", "f".repeat(24), "9".repeat(200));
         starts.asked(Woke::Wake(Wake::Record), &Phase::ASLEEP, 1_000);
-        assert_eq!(starts.begin(&id, u64::MAX, 1_100), None);
+        assert_eq!(starts.begin(u64::MAX, 1_100), None);
         starts.planned(u64::MAX, Facts { path: RestoreSource::Backup, why: Some(Full::DeadSnapshot), bytes: Some(u64::MAX), new_image: Some(true) });
         starts.up(u64::MAX, 2_000);
         starts.data(u64::MAX, i64::MAX);
@@ -828,8 +819,7 @@ mod tests {
         want.sort_unstable();
         assert_eq!(keys, want, "{line}");
         assert_eq!((&v["start"]["end"], &v["start"]["failed"], &v["start"]["beganMs"], &v["start"]["upMs"]), (&"failed".into(), &"deadline".into(), &100.into(), &1_000.into()), "{line}");
-        let named = v["computer"].as_str().expect("its id");
-        assert!(named.len() == LINE_ID_MAX_BYTES && named.starts_with("computer:ffff") && v.as_object().map(|o| o.len()) == Some(2), "{line}");
+        assert!(v.as_object().map(|o| o.len()) == Some(1), "its start alone, naming no one: {line}");
     }
 
     /// Goal: a start counts from the wake that asked for it: one asked
@@ -849,7 +839,7 @@ mod tests {
         let mut life = Lifecycle::new();
         starts.asked(Woke::Wake(Wake::Owner), &life.phase, 10_000);
         life.apply(Event::Wake { why: Wake::Owner }, 10_000);
-        assert!(starts.begin("computer:1", 1, 10_000).is_none());
+        assert!(starts.begin(1, 10_000).is_none());
         // its own step names it (the DO's `start`), and its report ends it
         starts.failing(1, Failed::Blocked);
         let blocked = Event::StartBlocked { generation: 1 };
@@ -862,12 +852,12 @@ mod tests {
         let mut l = Lifecycle::new();
         alone.asked(Woke::Wake(Wake::Record), &l.phase, 0);
         l.apply(Event::Wake { why: Wake::Record }, 0);
-        alone.begin("computer:1", 1, 0);
+        alone.begin(1, 0);
         l.apply(Event::StartBlocked { generation: 1 }, 15_000);
         assert!(alone.after(&Event::StartBlocked { generation: 1 }, &l, 15_000).is_some_and(|line| line.contains(r#""failed":"blocked""#)));
         // made again: its line counts from the owner's wake, 15 s before
         life.apply(Event::Alarm, 25_000);
-        assert!(starts.begin("computer:1", 2, 25_000).is_none());
+        assert!(starts.begin(2, 25_000).is_none());
         life.apply(Event::Ready { generation: 2 }, 28_000);
         assert!(starts.after(&Event::Ready { generation: 2 }, &life, 28_000).is_none(), "up, its line waits for a turn");
         assert_eq!(starts.line.as_ref().map(|l| (l.from_ms, l.began_ms)), Some((10_000, 25_000)), "from the wake, not its own beginning");
@@ -879,11 +869,11 @@ mod tests {
         let mut starts = Starts::default();
         starts.asked(Woke::Wake(Wake::Record), &sleeping, 10_000);
         starts.asked(Woke::Wake(Wake::Tab), &sleeping, 20_000);
-        starts.begin("computer:1", 2, 70_000);
+        starts.begin(2, 70_000);
         let mut life = Lifecycle::new();
         life.apply(Event::Wake { why: Wake::Record }, 69_000);
         life.apply(Event::Wake { why: Wake::Record }, 69_000);
-        let replaced = starts.begin("computer:1", 3, 75_000).expect("start 2's line, replaced");
+        let replaced = starts.begin(3, 75_000).expect("start 2's line, replaced");
         assert!(replaced.contains(r#""generation":2,"end":"replaced","woke":"record","beganMs":60000}"#), "the first ask, the rest of the sleep counted: {replaced}");
         // up: asks nothing; the start under way keeps its clock
         starts.asked(Woke::Wake(Wake::Owner), &Phase::Awake { generation: 3, since_ms: 76_000 }, 80_000);

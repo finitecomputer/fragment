@@ -1027,11 +1027,13 @@ beside the new one.
 
 The Computer DO logs one line per start (`fragment_core::computer::start_line`),
 for Workers Logs and `wrangler tail` to count which path wakes take and how
-long each step is. It begins `{"start":{"generation":`, names the computer
-by its id alone, and is at most 512 bytes:
+long each step is. It begins `{"start":{"generation":` and is at most 512
+bytes. It names no one: its computer's id is joined at its end
+(`"computer":"computer:…"`) only while its owner lets Finite diagnose it
+(FIN-1108, `crate::diagnose`):
 
 ```json
-{"start":{"generation":7,"end":"ready","woke":"record","path":"restore","why":"crash","bytes":1480000000,"newImage":false,"beganMs":40,"upMs":900,"dataMs":37000,"readyMs":37050,"heardMs":37800,"turnMs":39100},"computer":"computer:17c33cdf88c6d1d8f58b7a0f"}
+{"start":{"generation":7,"end":"ready","woke":"record","path":"restore","why":"crash","bytes":1480000000,"newImage":false,"beganMs":40,"upMs":900,"dataMs":37000,"readyMs":37050,"heardMs":37800,"turnMs":39100}}
 ```
 
 It is written once, as the start ends: `failed`; `replaced` (a later start
@@ -1088,10 +1090,10 @@ platform during a start, or before its first turn, loses that start's line.
 ### The sleep line
 
 A disk's sleep logs one line too (`start_line::sleep_line`), as its stop
-ends, at most 512 bytes:
+ends, at most 512 bytes, its computer named as the start line's is:
 
 ```json
-{"sleep":{"generation":7,"unshipped":0,"misses":41,"refetches":0,"drainMs":180,"stopMs":2900,"exited":true,"clean":true},"computer":"computer:17c33cdf88c6d1d8f58b7a0f"}
+{"sleep":{"generation":7,"unshipped":0,"misses":41,"refetches":0,"drainMs":180,"stopMs":2900,"exited":true,"clean":true}}
 ```
 
 `unshipped`, `misses` and `refetches` are its daemon's as its wait last
