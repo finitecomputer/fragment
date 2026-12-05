@@ -31,6 +31,7 @@ mod deliver;
 mod doc;
 mod doc_for;
 mod door;
+mod finite_agent;
 mod finite_private;
 mod search;
 mod search_across;
@@ -197,6 +198,7 @@ const LANES: &[Lane] = &[
     import_release::import_release,
     chat::chat,
     chat::chat_history,
+    finite_agent::finite_agent,
     shell::shell_ui,
     wipe::wipe,
     hermes::hermes,
@@ -254,7 +256,7 @@ pub const SHARDS: [&[&str]; 5] = [
     &[
         "ledger", "chat-seed", "ai", "share", "signin", "sync", "slides", "push", "move-big", "connections", "board", "doc", "appfiles", "vault",
         "brain-release", "levers", "schedules-ui", "search-across", "identities", "orgs", "seat-history", "keys", "offload", "idor", "add-to-phone",
-        "public-inbox",
+        "public-inbox", "finite-agent",
     ],
 ];
 

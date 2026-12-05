@@ -1040,3 +1040,71 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
 pub fn random_hex<const N: usize>() -> String {
     hex::encode(random_bytes::<N>())
 }
+
+/// Invokes `ctx.finiteHost.apiFetch(agent, method, path, body)` in-process
+/// through Fragment's `ComputerEgress` (full NIP-98 signing + mandate checks).
+#[cfg(feature = "finite_agent")]
+pub async fn finite_api_fetch(
+    raw_ctx: &JsValue,
+    agent: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> CellResult<worker::Response> {
+    let host = get(raw_ctx, "finiteHost")?;
+    let body_js = match body {
+        Some(b) => JsValue::from_str(b),
+        None => JsValue::NULL,
+    };
+    let out = await_js(
+        call(&host, "apiFetch", &[agent.into(), method.into(), path.into(), body_js]),
+        "finiteHost.apiFetch",
+    )
+    .await?;
+    let resp: worker_sys::web_sys::Response = out
+        .dyn_into()
+        .map_err(|_| CellError::host("finiteHost.apiFetch did not return a Response"))?;
+    Ok(worker::Response::from(resp))
+}
+
+/// Invokes `ctx.finiteHost.modelStream(agent, bodyJson, tier)` in-process
+/// through Fragment's One Pipe (`models.rs` + `Ledger` billing + devstack fake).
+#[cfg(feature = "finite_agent")]
+pub async fn finite_model_stream(
+    raw_ctx: &JsValue,
+    agent: &str,
+    body_json: &str,
+    tier: Option<&str>,
+) -> CellResult<worker::Response> {
+    let host = get(raw_ctx, "finiteHost")?;
+    let tier_js = match tier {
+        Some(t) => JsValue::from_str(t),
+        None => JsValue::NULL,
+    };
+    let out = await_js(
+        call(&host, "modelStream", &[agent.into(), body_json.into(), tier_js]),
+        "finiteHost.modelStream",
+    )
+    .await?;
+    let resp: worker_sys::web_sys::Response = out
+        .dyn_into()
+        .map_err(|_| CellError::host("finiteHost.modelStream did not return a Response"))?;
+    Ok(worker::Response::from(resp))
+}
+
+/// Invokes `ctx.finiteHost.runCode(code, props)` in an isolated `env.LOADER`
+/// dynamic Worker (`globalOutbound: null`, bounded `cpuMs`).
+#[cfg(feature = "finite_agent")]
+pub async fn finite_run_code(
+    raw_ctx: &JsValue,
+    code: &str,
+    props: &serde_json::Value,
+) -> CellResult<serde_json::Value> {
+    let host = get(raw_ctx, "finiteHost")?;
+    let out = await_js(
+        call(&host, "runCode", &[code.into(), to_js(props)]),
+        "finiteHost.runCode",
+    )
+    .await?;
+    from_js(&out).map_err(CellError::host)
+}

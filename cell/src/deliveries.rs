@@ -215,7 +215,7 @@ impl FragmentCell {
             let (id, attempts) = (row["id"].as_i64().expect("delivery_outbox.id"), row["attempts"].as_i64().expect("delivery_outbox.attempts"));
             match decode(row) {
                 Pending::Record { sub, channel, seq } => match self.record_delivery(sub, &channel, seq, &fragment, &incarnation).await {
-                    Ok(Some(d)) if d.url.starts_with(WAKE_PREFIX) => {
+                    Ok(Some(d)) if d.url.starts_with(WAKE_PREFIX) || d.url.starts_with(crate::finite_agent::WAKE_PREFIX) => {
                         let at = self.record_at(&channel, seq);
                         wakes.push(Wake { id, attempts, sub, computer: d.url, channel, seq, at })
                     }
@@ -280,6 +280,19 @@ impl FragmentCell {
         // was decided, and a wake starts a computer its owner pays for
         // (FIN-656); a check that fails is tried again
         let woken = match self.sub_may_read(w.sub, incarnation).await {
+            Ok(true) if w.computer.starts_with(crate::finite_agent::WAKE_PREFIX) => {
+                let asked = crate::finite_agent::WakeRecord {
+                    fragment: fragment.to_string(),
+                    channel: w.channel.clone(),
+                    seq: w.seq,
+                    at: w.at,
+                };
+                match crate::finite_agent::tell(&self.env, &w.computer, &asked).await {
+                    Ok(_) => Woken::Up,
+                    Err(e) if matches!(e.code, ErrorCode::WontWake | ErrorCode::BudgetUsedUp | ErrorCode::NotFound) => Woken::Refused(e.message),
+                    Err(e) => Woken::Later(e.message),
+                }
+            }
             Ok(true) => match crate::computer::tell(&self.env, &w.computer, &crate::computer::calls::WakeUp { why: fragment_core::computer::Wake::Record, at: w.at }).await {
                 Ok(_) => Woken::Up,
                 // one that won't wake, or whose owner cannot pay, is not worth retrying

@@ -1,9 +1,15 @@
 [package]
 name = "finite-agent"
 version = "0.1.0"
-edition.workspace = true
-license.workspace = true
+edition = "2021"
+license = "MIT"
 description = "Core runtime for Finite Agent: oi-kit StateMachine loop, Hybrid DO-SQLite memory, SSE streaming provider, and codemode prompt/SDK (zero Fragment or Workers dependencies)."
+
+# Its own standalone workspace and Cargo.lock (as cell/, images/, and
+# bench/search/ are): keeps zero fragment-* / worker deps, prevents oi-kit's
+# serde_json/preserve_order from unifying into fragment-core's sorted-JSON
+# workspace, and makes extraction to a separate repo a single move.
+[workspace]
 
 # Intentionally zero `fragment-*` and zero `worker` dependencies so this crate
 # compiles identically on host and wasm32-unknown-unknown and can be extracted

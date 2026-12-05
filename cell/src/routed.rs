@@ -249,11 +249,12 @@ fn marker(path: &str) -> CellResult<Option<(&'static str, &'static str)>> {
         Ok(Some((crate::wipe::WIPE_HEADER, "1")))
     } else if path.starts_with("vault/") {
         Ok(Some((crate::vault::VAULT_HEADER, "1")))
-    } else if path.starts_with("index/") || path.starts_with("migrations/") || path.starts_with("door/") {
+    } else if path.starts_with("index/") || path.starts_with("migrations/") || path.starts_with("door/") || path.starts_with("finite/") {
         // a search index is called by its fragment's supervisor alone:
         // the router never names one; the move's object is the router's
         // alone (its routes check who asks before they call it); a SimpleX
-        // door is called by the platform alone (cell/door.mjs)
+        // door is called by the platform alone (cell/door.mjs); a FiniteAgent
+        // is called by the platform router, deliveries, and FiniteSandboxHost alone
         Ok(None)
     } else {
         Err(CellError::host(format!("{path} is not an internal route")))

@@ -61,7 +61,6 @@ declare namespace browser {{
   function snapshot(sessionId: string): Promise<BrowserSnapshot>;
   function click(sessionId: string, refOrSelector: string): Promise<{{ clicked: any; snapshot: BrowserSnapshot }}>;
   function type(sessionId: string, refOrSelector: string, text: string, opts?: {{ submit?: boolean }}): Promise<{{ typed: any; snapshot: BrowserSnapshot }}>;
-  function eval(sessionId: string, expr: string): Promise<any>;
   function close(sessionId: string): Promise<{{ closed: boolean }}>;
 }}
 interface BrowserSnapshot {{
@@ -73,7 +72,6 @@ interface BrowserPage extends BrowserSnapshot {{
   snapshot(): Promise<BrowserSnapshot>;
   click(refOrSelector: string): Promise<{{ clicked: any; snapshot: BrowserSnapshot }}>;
   type(refOrSelector: string, text: string, opts?: {{ submit?: boolean }}): Promise<{{ typed: any; snapshot: BrowserSnapshot }}>;
-  eval(expr: string): Promise<any>;
   close(): Promise<{{ closed: boolean }}>;
 }}
 

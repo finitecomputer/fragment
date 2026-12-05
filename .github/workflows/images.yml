@@ -173,7 +173,6 @@ jobs:
               - crates/devstack/Cargo.toml
               - crates/e2e/Cargo.toml
               - crates/fakes/Cargo.toml
-              - crates/finite-agent/Cargo.toml
               - crates/identity-door/Cargo.toml
               - crates/box/Cargo.toml
               - xtask/Cargo.toml

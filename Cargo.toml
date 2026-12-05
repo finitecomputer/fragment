@@ -1,8 +1,10 @@
 [workspace]
 resolver = "2"
-members = ["cli", "crates/proto", "crates/nip98", "crates/core", "crates/finite-agent", "crates/fakes", "crates/devstack", "crates/e2e", "crates/identity-door", "crates/templates", "crates/box", "xtask"]
-# cell/ builds for wasm32 with worker-build.
-exclude = ["cell"]
+members = ["cli", "crates/proto", "crates/nip98", "crates/core", "crates/fakes", "crates/devstack", "crates/e2e", "crates/identity-door", "crates/templates", "crates/box", "xtask"]
+# cell/ builds for wasm32 with worker-build; crates/finite-agent/ is its own
+# standalone workspace so oi-kit's serde_json/preserve_order never leaks into
+# fragment-core's deterministic sorted-JSON root workspace.
+exclude = ["cell", "crates/finite-agent"]
 
 [workspace.package]
 edition = "2021"
