@@ -198,6 +198,13 @@ enum Cmd {
     },
     /// List deploy history (commits of the `live` ref; newest is live)
     Drafts { name: String },
+    /// List commit history on `main` (newest first), as any member (viewer and up) may
+    Log {
+        name: String,
+        /// Maximum commits to list (1 to 100, default 30)
+        #[arg(long, default_value = "30")]
+        limit: u64,
+    },
     /// Roll `live` back to an earlier deploy (default: the one before live)
     Rollback {
         name: String,
@@ -484,12 +491,15 @@ enum Cmd {
         #[command(subcommand)]
         sub: session::SessionCmd,
     },
-    /// Print one file at main through the platform (no folder, no git), as
-    /// its viewers may: what an agent reads of a fragment shared with it
+    /// Print one file at main (or at `--at <ref>`) as its viewers may: what an
+    /// agent reads of a fragment shared with it
     Read {
         name: String,
         /// The repo path, relative (`garden/wiki/launch.md`)
         path: String,
+        /// Commit SHA (40-char hex) or ref (`main`, `live`) to read the file at
+        #[arg(long)]
+        at: Option<String>,
     },
     /// Write text files to main through the platform (no folder synced, no
     /// git): one from --text or --from, or several from --dir in one commit
@@ -2487,20 +2497,33 @@ fn run(cli: Cli) -> Result<()> {
             }
             std::process::exit(report.exit_code());
         }
-        Cmd::Read { name, path } => {
-            let r = c.get(&format!("/api/f/{name}/file?path={}", api::encode_q(&path)))?;
-            if !r.ok() {
-                return Err(anyhow::Error::new(r.refusal()));
-            }
+        Cmd::Read { name, path, at } => {
+            let bytes = match at.as_deref() {
+                None => {
+                    let r = c.get(&format!("/api/f/{name}/file?path={}", api::encode_q(&path)))?;
+                    if !r.ok() {
+                        return Err(anyhow::Error::new(r.refusal()));
+                    }
+                    r.body
+                }
+                Some(git_ref) => read_at(&c, &name, &path, git_ref)?,
+            };
             // --json carries text as it is, and other bytes as base64
-            match String::from_utf8(r.body) {
+            match String::from_utf8(bytes) {
                 Ok(text) => {
-                    json_exit(j, &json!({ "path": path, "text": text }));
+                    match at.as_deref() {
+                        Some(git_ref) => json_exit(j, &json!({ "path": path, "ref": git_ref, "text": text })),
+                        None => json_exit(j, &json!({ "path": path, "text": text })),
+                    }
                     print!("{text}");
                 }
                 Err(e) => {
                     let bytes = e.into_bytes();
-                    json_exit(j, &json!({ "path": path, "base64": base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes) }));
+                    let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &bytes);
+                    match at.as_deref() {
+                        Some(git_ref) => json_exit(j, &json!({ "path": path, "ref": git_ref, "base64": encoded })),
+                        None => json_exit(j, &json!({ "path": path, "base64": encoded })),
+                    }
                     std::io::Write::write_all(&mut std::io::stdout(), &bytes)?;
                 }
             }
@@ -2619,6 +2642,23 @@ fn run(cli: Cli) -> Result<()> {
                 );
             }
             println!("roll back with: fragment rollback {name} --to <sha>");
+        }
+        Cmd::Log { name, limit } => {
+            let commits = list_history(&c, &name, limit)?;
+            json_exit(j, &json!({ "ref": codestorage::MAIN, "commits": commits }));
+            if commits.is_empty() {
+                println!("(no commits yet)");
+                return Ok(());
+            }
+            for (i, cm) in commits.iter().enumerate() {
+                println!(
+                    "{} {}{}  {}",
+                    cm.sha,
+                    if i == 0 { "[main] " } else { "" },
+                    cm.message,
+                    cm.date,
+                );
+            }
         }
 
         Cmd::Rename { name, title } => {
@@ -3453,9 +3493,49 @@ fn scaffold(dir: &Path, tpl_name: &str) -> Result<(Vec<&'static str>, usize)> {
     Ok((created, skipped))
 }
 
+/// Every history listing is bounded (FIN-780).
+const HISTORY_LIMIT_MAX: u64 = 100;
+
+/// Validate a ref for `fragment read --at`: `main`, `live`, or a full 40-char
+/// commit SHA (normalized to lowercase).
+fn validate_history_ref(git_ref: &str) -> Result<String> {
+    if git_ref == codestorage::MAIN || git_ref == codestorage::LIVE {
+        return Ok(git_ref.to_string());
+    }
+    let lower = git_ref.to_ascii_lowercase();
+    if fragment_core::codestorage::is_sha(&lower) {
+        Ok(lower)
+    } else {
+        Err(usage(format!("--at must be `main`, `live`, or a 40-character commit SHA, got {git_ref:?}")))
+    }
+}
+
+/// List `main`'s commit history newest-first using a read-only storage token
+/// (viewers and up; token stays inside the CLI).
+fn list_history(c: &api::Client, name: &str, limit: u64) -> Result<Vec<codestorage::CommitInfo>> {
+    if !(1..=HISTORY_LIMIT_MAX).contains(&limit) {
+        return Err(usage(format!("--limit must be 1 to {HISTORY_LIMIT_MAX}, got {limit}")));
+    }
+    let storage = CodeStorage::connect(c, name, Wants::Read).map_err(cs_anyhow)?;
+    storage.list_commits(codestorage::MAIN, limit).map_err(cs_anyhow)
+}
+
+/// Read one file at a named commit SHA or branch ref using a read-only storage
+/// token, resolving LFS blob pointers transparently.
+fn read_at(c: &api::Client, name: &str, path: &str, git_ref: &str) -> Result<Vec<u8>> {
+    let repo_path = fragment_proto::RepoPath::parse(path).map_err(|not| usage(not.to_string()))?;
+    let git_ref = validate_history_ref(git_ref)?;
+    let storage = CodeStorage::connect(c, name, Wants::Read).map_err(cs_anyhow)?;
+    let bytes = storage.read_file(repo_path.as_str(), &git_ref).map_err(cs_anyhow)?;
+    blobs::Blobs::new(c, name).resolve(bytes).with_context(|| {
+        format!("historical blob for {path} at {git_ref} is unavailable (unreferenced large-file blobs expire after 7 days)")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::codestorage::MAIN;
 
     /// Goal: login's opener is started, not waited for: one that never
     /// returns (a browser `xdg-open` ran in the foreground) costs nothing.
@@ -3964,5 +4044,61 @@ mod tests {
         assert_eq!(after_refused, kept, "and is not kept");
         assert!(by_env.status.success() && String::from_utf8_lossy(&by_env.stdout).contains(&other), "{}", String::from_utf8_lossy(&by_env.stdout));
         assert_eq!(after_env, kept, "a FRAGMENT_HOST is not kept");
+    }
+
+    /// Goal (FIN-780): a member (including a viewer) can list `main`'s commits
+    /// with their messages and read a file as it was at an earlier commit,
+    /// with a read-only storage token and bounded listings.
+    #[test]
+    fn history_lists_main_commits_and_reads_files_at_earlier_commits() {
+        let mock = crate::mockcs::start();
+        mock.seed_repo("notes--k3x9", &[("wiki/plan.md", b"v1 plan\n")]);
+        let host = api::Client::new(&mock.url, auth::fixed(7));
+        let cs = CodeStorage::connect(&host, "notes--k3x9", Wants::Write).unwrap();
+        let sha1 = cs.branch_head(MAIN).unwrap().unwrap();
+        let sha2 = cs
+            .commit(
+                Some(&sha1),
+                "revise plan",
+                &Author::writer("tester"),
+                &[codestorage::Change::Upsert {
+                    path: fragment_proto::RepoPath::parse("wiki/plan.md").unwrap(),
+                    bytes: b"v2 plan\n".to_vec(),
+                }],
+            )
+            .unwrap();
+
+        // Viewer access must work for both `fragment log` and `fragment read --at`
+        mock.view_only("notes--k3x9", true);
+        let commits = list_history(&host, "notes--k3x9", 10).unwrap();
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0].sha, sha2);
+        assert_eq!(commits[0].message, "revise plan");
+        assert_eq!(commits[1].sha, sha1);
+
+        // Limit bounds: 1 returns newest only; 0 or past max is rejected
+        assert_eq!(list_history(&host, "notes--k3x9", 1).unwrap().len(), 1);
+        assert!(list_history(&host, "notes--k3x9", 0).is_err());
+        assert!(list_history(&host, "notes--k3x9", HISTORY_LIMIT_MAX + 1).is_err());
+
+        // Reading at sha1 (including uppercase hex) returns v1, at sha2 / main returns v2
+        assert_eq!(read_at(&host, "notes--k3x9", "wiki/plan.md", &sha1).unwrap(), b"v1 plan\n");
+        assert_eq!(read_at(&host, "notes--k3x9", "wiki/plan.md", &sha1.to_ascii_uppercase()).unwrap(), b"v1 plan\n");
+        assert_eq!(read_at(&host, "notes--k3x9", "wiki/plan.md", &sha2).unwrap(), b"v2 plan\n");
+        assert_eq!(read_at(&host, "notes--k3x9", "wiki/plan.md", MAIN).unwrap(), b"v2 plan\n");
+
+        // Invalid refs & paths are refused before hitting the network
+        for bad_ref in ["", "   ", "HEAD~1", "../main", "deadbeef", "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ"] {
+            assert!(read_at(&host, "notes--k3x9", "wiki/plan.md", bad_ref).is_err(), "ref {bad_ref:?} refused");
+        }
+        assert!(read_at(&host, "notes--k3x9", "../secret", &sha1).is_err());
+
+        // Missing file at an earlier commit fails cleanly
+        assert!(read_at(&host, "notes--k3x9", "wiki/nope.md", &sha1).is_err());
+
+        // CLI argument parsing
+        assert!(Cli::try_parse_from(["fragment", "log", "notes--k3x9"]).is_ok());
+        assert!(Cli::try_parse_from(["fragment", "log", "notes--k3x9", "--limit", "5"]).is_ok());
+        assert!(Cli::try_parse_from(["fragment", "read", "notes--k3x9", "wiki/plan.md", "--at", &sha1]).is_ok());
     }
 }

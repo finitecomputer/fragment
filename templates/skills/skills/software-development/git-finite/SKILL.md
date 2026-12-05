@@ -61,17 +61,21 @@ process tools, and stop it when the task ends.
 ## History, deploys, and rollback
 
 ```sh
-fragment drafts notes-project              # the deploy history: live's commits
-fragment deploy notes-project              # move live to main's tip (its site and app)
-fragment rollback notes-project            # live back to the deploy before
-fragment rollback notes-project --to <sha> # or to a named one
-fragment events notes-project --tail 30    # what happened, who did it
+fragment log notes-project --limit 20                 # main's commits, newest first (viewers and up)
+fragment read notes-project path/to/file --at <sha>   # read a file as it was at an earlier commit
+fragment drafts notes-project                         # the deploy history: live's commits
+fragment deploy notes-project                         # move live to main's tip (its site and app)
+fragment rollback notes-project                       # live back to the deploy before
+fragment rollback notes-project --to <sha>            # or to a named one
+fragment events notes-project --tail 30               # what happened, who did it
 ```
 
 Rolling back moves `live` only: `main` keeps every commit, so nothing is
 lost, and the next deploy goes forward again. To undo a change on `main`
-itself, put the file back as it was (a `--live` pull into another folder
-has the deployed version) and sync: the undo is a new commit.
+itself, read the earlier version with `fragment log` and `fragment read
+<name> <path> --at <sha>`, put it back in place, and write or sync: the
+undo is a new commit. (Large-file blobs ≥ 1 MiB no longer referenced by
+current pins are garbage-collected after 7 days.)
 
 ## Sharing a repository
 
