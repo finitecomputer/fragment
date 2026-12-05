@@ -5,8 +5,8 @@
 // one). Its clients are a computer's guest (entry.mjs `ComputerEgress`)
 // and a SimpleX door's container (entry.mjs `DoorEgress`). Bytes pass
 // untouched both ways, the core's TLS end to end; this sees their count
-// and times alone, and logs its open and close (`of`: whose it is), never
-// what is carried. It ends at its bounds (bytes, time), on either side's
+// and times alone, and logs its open and close, naming no one and nowhere
+// (FIN-1108: never whose it is, nor its host), never what is carried. It ends at its bounds (bytes, time), on either side's
 // close or error, and once, telling `closed` what it carried.
 // Not piped through Rust: a stream of bytes, nothing in it to decide.
 import { connect } from "cloudflare:sockets";
@@ -17,7 +17,7 @@ import { connect } from "cloudflare:sockets";
 const RELAY_FRAME_MAX = 256 * 1024;
 const RELAY_QUEUE_MAX = 1024 * 1024;
 
-export function relay(ctx, { host, port, bytesMax, msMax }, of, closed) {
+export function relay(ctx, { host, port, bytesMax, msMax }, closed) {
   const [client, server] = Object.values(new WebSocketPair());
   server.accept();
   const t0 = Date.now();
@@ -35,7 +35,7 @@ export function relay(ctx, { host, port, bytesMax, msMax }, of, closed) {
     clearTimeout(timer);
     try { server.close(code, why); } catch {}
     socket.close().catch(() => {});
-    console.log(JSON.stringify({ relay: "close", ...of, host, port, bytes, ms: Date.now() - t0, why }));
+    console.log(JSON.stringify({ relay: "close", port, bytes, ms: Date.now() - t0, why }));
     ctx.waitUntil(closed(bytes));
   };
   const timer = setTimeout(() => end("its time is up", 4008), msMax);
@@ -60,7 +60,7 @@ export function relay(ctx, { host, port, bytesMax, msMax }, of, closed) {
   server.addEventListener("close", () => end("its client closed it", 1000));
   server.addEventListener("error", () => end("its client's side failed", 1011));
   socket.opened.then(
-    () => console.log(JSON.stringify({ relay: "open", ...of, host, port })),
+    () => console.log(JSON.stringify({ relay: "open", port })),
     () => end("the server did not answer", 1011),
   );
   ctx.waitUntil((async () => {

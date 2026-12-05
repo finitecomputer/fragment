@@ -415,14 +415,14 @@ mod tests {
     /// each through `crate::diagnose`, lowering its count here to none;
     /// docs/technical-debt-ledger.md, "Log lines that name someone").
     const NAMING_TODAY: &[(&str, usize)] = &[
-        ("auth.rs", 2),
+        ("auth.rs", 3),
         ("channels.rs", 1),
         ("computer/object.rs", 5),
-        ("connections.rs", 2),
+        ("connections.rs", 1),
         ("deliveries.rs", 3),
-        ("ended.rs", 11),
+        ("ended.rs", 8),
         ("export.rs", 1),
-        ("fragment.rs", 2),
+        ("fragment.rs", 1),
         ("ledger.rs", 3),
         ("members.rs", 4),
         ("migrations.rs", 5),
@@ -461,7 +461,7 @@ mod tests {
     /// line built before it (`console_log!("{line}")`) is read with that
     /// line's `json!` (`let line = json!(…)`, or `let mut line`).
     fn log_calls(text: &str) -> Vec<String> {
-        const OPENERS: [&str; 9] = ["console_log!(", "console_error!(", "console_warn!(", "console_debug!(", "laps.log(", "console.log(", "console.error(", "console.warn(", "console.info("];
+        const OPENERS: [&str; 10] = ["console_log!(", "console_error!(", "console_warn!(", "console_debug!(", "laps.log(", "this.#log(", "console.log(", "console.error(", "console.warn(", "console.info("];
         let code: String = text.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
         let mut calls = vec![];
         for opener in OPENERS {
@@ -485,10 +485,38 @@ mod tests {
     }
 
     /// Whether a log call names someone, or what they reached: a key of one
-    /// (Rust's `json!`, quoted or escaped in a format string; JS's object).
+    /// (Rust's `json!`, quoted or escaped in a format string; JS's object),
+    /// or a JS object spread into it, which could hold anything (`...of`).
+    /// A helper's own `...fields` is read at its callers (`this.#log(`).
     fn names_someone(call: &str) -> bool {
-        const WHO: [&str; 10] = ["computer", "agent", "fragment", "identity", "owner", "principal", "person", "email", "path", "door"];
-        WHO.iter().any(|w| call.contains(&format!("\"{w}\"")) || call.contains(&format!("\\\"{w}\\\"")) || call.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|t| t == *w))
+        const WHO: [&str; 11] = ["computer", "agent", "fragment", "identity", "owner", "principal", "person", "email", "npub", "path", "door"];
+        let spread = call.match_indices("...").any(|(i, _)| {
+            let name: String = call[i + 3..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
+            !name.is_empty() && name != "fields"
+        });
+        // its words outside its strings (an event's name, `"door.ended"`,
+        // or a message's, names no one; its keys are read whole, quoted),
+        // and a format string's inline arguments (`"{person}: …"`)
+        let (mut bare, mut quoted, mut escaped, mut inline) = (String::with_capacity(call.len()), false, false, false);
+        let mut chars = call.chars().peekable();
+        while let Some(c) = chars.next() {
+            match (quoted, escaped, c) {
+                (true, _, c) if inline => match c.is_ascii_alphanumeric() || c == '_' {
+                    true => bare.push(c),
+                    false => {
+                        inline = false;
+                        bare.push(' ');
+                    }
+                },
+                (true, true, _) => escaped = false,
+                (true, false, '\\') => escaped = true,
+                (true, false, '{') if chars.peek().is_some_and(|n| n.is_ascii_alphabetic() || *n == '_') => inline = true,
+                (_, false, '"') => quoted = !quoted,
+                (true, false, _) => {}
+                (false, _, c) => bare.push(c),
+            }
+        }
+        spread || WHO.iter().any(|w| call.contains(&format!("\"{w}\"")) || call.contains(&format!("\\\"{w}\\\"")) || bare.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|t| t == *w))
     }
 
     /// Goal (FIN-1108; Paul, 2026-12-05: "keeping track of who did something
@@ -527,6 +555,13 @@ mod tests {
         assert!(log_calls(r#"console_log!("{}", json!({ "computer": id, "ms": 3 }));"#).iter().any(|c| names_someone(c)));
         assert!(log_calls(r#"console.log(JSON.stringify({ relay: "open", computer, port }));"#).iter().any(|c| names_someone(c)));
         assert!(!log_calls(r#"console_log!("{}", json!({ "guest": "reach", "failed": 2 }));"#).iter().any(|c| names_someone(c)));
+        // a spread object is read as naming someone; a helper's fields at its callers
+        assert!(log_calls("console.log(JSON.stringify({ relay: \"open\", ...of, port }));").iter().any(|c| names_someone(c)));
+        assert!(!log_calls("console.log(JSON.stringify({ event, ...fields }));").iter().any(|c| names_someone(c)));
+        // a word inside a string is no one's; a key or an argument is
+        assert!(!log_calls("this.#log(\"door.ended\", { files });").iter().any(|c| names_someone(c)));
+        assert!(log_calls("console_error!(\"{} left\", a.identity);").iter().any(|c| names_someone(c)));
+        assert!(log_calls("console_log!(\"migrations.known: {person}: {}\", e.message);").iter().any(|c| names_someone(c)));
         // a line built before its call is read with it
         assert!(log_calls("let mut line = json!({ \"computer\": id, \"event\": e });\nconsole_log!(\"{line}\");").iter().any(|c| names_someone(c)));
     }

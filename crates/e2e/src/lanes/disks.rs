@@ -406,6 +406,9 @@ fn pages_refused_once(s: &mut Suite, api: &Api) -> Result<(bool, Value)> {
     let wrote = talk.said(s, "write disk/pages.txt asked again")?;
     let deleted = api.signed(&owner, "POST", &format!("/api/computers/{id}/files/delete"), Some(&json!({ "path": format!("work/big{}.bin", BIG_FILES - 1) }))).map_or(0, |r| r.status);
     let life = view()["restored"]["generation"].as_u64().unwrap_or(0);
+    // its refusals counted from here: another run's computer may have had
+    // the same life (FRAGMENT_E2E_PAGES_RUNS), and its lines name no one
+    let refused_before = if local { pages_refused_of(s, life) } else { 0 };
     let armed = lever_with(api, &id, json!({ "op": "fpac-refuse-pages-at-stop", "ms": PAGES_REFUSE_MS }))?;
     let t0 = Instant::now();
     let slept = s.eventually(Duration::from_millis(PAGES_REFUSE_MS) + WAKE + WAKE, || {
@@ -417,7 +420,7 @@ fn pages_refused_once(s: &mut Suite, api: &Api) -> Result<(bool, Value)> {
     let clean = head_of(&after["head"]).is_some_and(|(e, c)| e == life && c);
     let read = talk.said(s, "read disk/pages.txt")?;
     let last_sleep = lines(s).1.into_iter().rev().find(|l| l["sleep"]["generation"] == life).map(|l| l["sleep"].clone());
-    let refused = if local { pages_refused_of(s, life) } else { 0 };
+    let refused = if local { pages_refused_of(s, life).saturating_sub(refused_before) } else { 0 };
     let (slept_again, _) = put_to_sleep(s, api, &owner, &id);
     let ok = filled.iter().all(|f| f.starts_with("filled")) && filled_slept && between == "wrote disk/between.txt" && between_slept && wrote == "wrote disk/pages.txt" && deleted == 200 && armed.status == 200 && armed.body["pages"] == true && slept && clean && first_line(&read) == "read disk/pages.txt: asked again" && (!local || last_sleep.as_ref().is_some_and(|l| l["clean"] == true && l["exited"] == true)) && slept_again;
     Ok((ok, json!({ "computer": id, "refused": refused, "filled": filled, "deleted": deleted, "armed": armed.body, "slept": slept, "tookMs": took_ms, "head": after["head"], "read": read, "sleepLine": last_sleep, "sleptAgain": slept_again })))
