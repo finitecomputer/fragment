@@ -2643,7 +2643,7 @@ fn run(cli: Cli) -> Result<()> {
             for (i, cm) in commits.iter().enumerate() {
                 println!(
                     "{} {}{}  {}",
-                    &cm.sha[..8.min(cm.sha.len())],
+                    cm.sha,
                     if i == 0 { "[main] " } else { "" },
                     cm.message,
                     cm.date,
@@ -3486,10 +3486,14 @@ fn scaffold(dir: &Path, tpl_name: &str) -> Result<(Vec<&'static str>, usize)> {
 const HISTORY_LIMIT_MAX: u64 = 100;
 
 /// Validate a ref for `fragment read --at`: `main`, `live`, or a full 40-char
-/// lowercase commit SHA.
-fn validate_history_ref(git_ref: &str) -> Result<&str> {
-    if git_ref == codestorage::MAIN || git_ref == codestorage::LIVE || fragment_core::codestorage::is_sha(git_ref) {
-        Ok(git_ref)
+/// commit SHA (normalized to lowercase).
+fn validate_history_ref(git_ref: &str) -> Result<String> {
+    if git_ref == codestorage::MAIN || git_ref == codestorage::LIVE {
+        return Ok(git_ref.to_string());
+    }
+    let lower = git_ref.to_ascii_lowercase();
+    if fragment_core::codestorage::is_sha(&lower) {
+        Ok(lower)
     } else {
         Err(usage(format!("--at must be `main`, `live`, or a 40-character commit SHA, got {git_ref:?}")))
     }
@@ -3511,8 +3515,10 @@ fn read_at(c: &api::Client, name: &str, path: &str, git_ref: &str) -> Result<Vec
     let repo_path = fragment_proto::RepoPath::parse(path).map_err(|not| usage(not.to_string()))?;
     let git_ref = validate_history_ref(git_ref)?;
     let storage = CodeStorage::connect(c, name, Wants::Read).map_err(cs_anyhow)?;
-    let bytes = storage.read_file(repo_path.as_str(), git_ref).map_err(cs_anyhow)?;
-    blobs::Blobs::new(c, name).resolve(bytes)
+    let bytes = storage.read_file(repo_path.as_str(), &git_ref).map_err(cs_anyhow)?;
+    blobs::Blobs::new(c, name).resolve(bytes).with_context(|| {
+        format!("historical blob for {path} at {git_ref} is unavailable (unreferenced large-file blobs expire after 7 days)")
+    })
 }
 
 #[cfg(test)]
@@ -4053,8 +4059,9 @@ mod tests {
         assert!(list_history(&host, "notes--k3x9", 0).is_err());
         assert!(list_history(&host, "notes--k3x9", HISTORY_LIMIT_MAX + 1).is_err());
 
-        // Reading at sha1 returns v1, at sha2 / main returns v2
+        // Reading at sha1 (including uppercase hex) returns v1, at sha2 / main returns v2
         assert_eq!(read_at(&host, "notes--k3x9", "wiki/plan.md", &sha1).unwrap(), b"v1 plan\n");
+        assert_eq!(read_at(&host, "notes--k3x9", "wiki/plan.md", &sha1.to_ascii_uppercase()).unwrap(), b"v1 plan\n");
         assert_eq!(read_at(&host, "notes--k3x9", "wiki/plan.md", &sha2).unwrap(), b"v2 plan\n");
         assert_eq!(read_at(&host, "notes--k3x9", "wiki/plan.md", MAIN).unwrap(), b"v2 plan\n");
 

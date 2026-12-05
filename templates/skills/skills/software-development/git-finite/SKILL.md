@@ -74,7 +74,8 @@ Rolling back moves `live` only: `main` keeps every commit, so nothing is
 lost, and the next deploy goes forward again. To undo a change on `main`
 itself, read the earlier version with `fragment log` and `fragment read
 <name> <path> --at <sha>`, put it back in place, and write or sync: the
-undo is a new commit.
+undo is a new commit. (Large-file blobs ≥ 1 MiB no longer referenced by
+current pins are garbage-collected after 7 days.)
 
 ## Sharing a repository
 
