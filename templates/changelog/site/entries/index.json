@@ -4,23 +4,23 @@
       "id": "2026-12-04",
       "date": "December 4, 2026",
       "title": "Notifications and in-app changelog",
-      "summary": "A quiet notification bell in the Finite sidebar keeps updates, credit alerts, and new connections in one place — with visual release notes built in.",
+      "summary": "A quiet notifications inbox in the Finite sidebar keeps updates, credit alerts, and new connections in one place — with visual release notes built in.",
       "tags": ["Platform", "Shell"],
       "versions": [],
       "hero": {
         "src": "media/2026-12-04-bell-dark.svg",
         "darkSrc": "media/2026-12-04-bell-dark.svg",
         "lightSrc": "media/2026-12-04-bell-light.svg",
-        "alt": "Finite sidebar notification bell open beside a computer update and low-credit notice",
-        "caption": "The bell stays in sync with top banners and opens release notes directly in the desktop viewer."
+        "alt": "Finite sidebar notifications inbox open beside a computer update and low-credit notice",
+        "caption": "The notifications inbox stays in sync with top banners and opens release notes directly in the desktop viewer."
       },
       "media": [
         {
           "src": "media/2026-12-04-connections-dark.svg",
           "darkSrc": "media/2026-12-04-connections-dark.svg",
           "lightSrc": "media/2026-12-04-connections-light.svg",
-          "alt": "Product announcement in the notification bell linking straight to Settings → Connections",
-          "caption": "New connections and platform updates appear quietly in the bell and deep-link into Settings."
+          "alt": "Product announcement in the notifications inbox linking straight to Settings → Connections",
+          "caption": "New connections and platform updates appear quietly in the inbox and deep-link into Settings."
         }
       ],
       "file": "2026-12-04.md"

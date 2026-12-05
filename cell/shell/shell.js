@@ -1709,7 +1709,7 @@ function openPublicFragment(href, title = "What’s new") {
   show({
     key,
     title,
-    icon: paneIcon("bell"),
+    icon: paneIcon("inbox"),
     body: frame,
     persist: false,
     actions: [

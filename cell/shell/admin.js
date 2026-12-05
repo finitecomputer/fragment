@@ -507,7 +507,7 @@ async function notifications() {
         : a.expiresAt
           ? `live (until ${when(a.expiresAt)})`
           : "live";
-    rows.append(row([a.title, a.audience, a.quiet ? "bell" : "banner + bell", actionText, when(a.createdAt), statusText, actions]));
+    rows.append(row([a.title, a.audience, a.quiet ? "inbox" : "banner + inbox", actionText, when(a.createdAt), statusText, actions]));
   }
   say(`${(v.announcements ?? []).length} notifications`);
 }

@@ -317,7 +317,7 @@ export function createNotifications({
       const empty = el("div", "notif-empty");
       const mark = el("span", "notif-empty-icon");
       mark.setAttribute("aria-hidden", "true");
-      mark.replaceChildren(icon("bell"));
+      mark.replaceChildren(icon("inbox"));
       empty.append(
         mark,
         el("strong", "notif-empty-title", "You’re all caught up"),
