@@ -31,7 +31,8 @@ export class DoorEgress extends DoorCalls {
     if (request.method !== "GET" || (request.headers.get("upgrade") ?? "").toLowerCase() !== "websocket") return Response.json({ error: "invalid", message: "a relay is a WebSocket" }, { status: 400 });
     const target = rs.DoorRelay.target(this.env, url.searchParams.get("host") ?? "", url.searchParams.get("port") ?? "");
     if (target.error) {
-      console.log(JSON.stringify({ relay: "refused", door: this.ctx.props.door, message: target.message }));
+      // naming no one: its door and host are its agent's (FIN-1108)
+      console.log(JSON.stringify({ relay: "refused", error: target.error }));
       return Response.json(target, { status: 403 });
     }
     return relay(this.ctx, target, { door: this.ctx.props.door }, async () => {});
@@ -47,7 +48,8 @@ export class DirectoryBackupGateway extends SandboxGateway {
   fetch(request) {
     if (request.method !== "GET") return super.fetch(request);
     const damage = this.ctx.props?.damage === true;
-    const again = (tried, status) => console.log(JSON.stringify({ backup: "read again", status, tried, key: this.ctx.props?.key }));
+    // naming no one: its key names its computer (FIN-1108)
+    const again = (tried, status) => console.log(JSON.stringify({ backup: "read again", status, tried }));
     const read = async () => {
       const answer = await super.fetch(request);
       const range = damage && answer.status === 206 && /^bytes 0-([0-9]+)\//.exec(answer.headers.get("content-range") ?? "");
@@ -639,7 +641,8 @@ class ContainerHost {
     try {
       return await restoreChecked({
         restore,
-        again: (tried, why) => console.log(JSON.stringify({ restore: "asked again", tried, dir: record.dir, why, key: this.#key(record) })),
+        // naming no one: its key names its computer, its why may (FIN-1108)
+        again: (tried) => console.log(JSON.stringify({ restore: "asked again", tried, dir: record.dir })),
       });
     } catch (e) {
       if (SandboxBackupError.is(e) && e.code === "BACKUP_NOT_FOUND") {
