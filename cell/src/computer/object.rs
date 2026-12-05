@@ -738,7 +738,7 @@ impl DurableObject for ComputerCell {
             // the alarm its events set is theirs or the count's next
             self.count_stored_later();
             if let Err(e) = self.drive_with(Some(Event::Alarm), false).await {
-                console_error!("{{\"alarm\":\"failed\",\"error\":{}}}", json!(e.message));
+                self.log(json!({ "alarm": "failed", "code": e.code }), json!({ "error": e.message }));
             }
         }
         // a made computer always has an alarm after one (its lifecycle's, or
@@ -754,7 +754,7 @@ impl DurableObject for ComputerCell {
             self.alarm_by(self.now() + TAKE_OVER_RETRY_MS).await.map_err(|e| worker::Error::RustError(e.message))?;
         }
         if let Err(e) = made {
-            console_error!("alarm: its id unread, again in {TAKE_OVER_RETRY_MS} ms: {}", e.message);
+            self.log(json!({ "alarm": "id unread", "againMs": TAKE_OVER_RETRY_MS, "code": e.code }), json!({ "error": e.message }));
         }
         Response::ok("")
     }
@@ -821,7 +821,7 @@ async fn send_stored(env: &Env, sql: &SqlStorage, id: &str, owner: &str, mut sto
     let Some(batch) = stored.owed_batch(id).map(|b| clock.real(b)) else { return Ok(stored) };
     match crate::ledger::ask(env, owner, &batch).await {
         Ok(metered) if metered.refused.is_empty() => {}
-        Ok(metered) => console_error!("stored: a batch refused: {:?}", metered.refused.first().map(|r| &r.why)),
+        Ok(metered) => console_error!("stored: a batch refused: {} rows", metered.refused.len()),
         Err(e) if e.refused.is_some() => console_error!("stored: a batch unsent: {:?}", e.code),
         Err(e) => return Err(e.into()),
     }
@@ -1208,7 +1208,7 @@ impl ComputerCell {
     /// best effort, so a read that fails never stops what its notices are
     /// read beside (a wake's events, a view); its billing reads it strictly.
     fn stored_shown(&self) -> Option<Stored> {
-        self.stored().inspect_err(|e| console_error!("stored: not shown: {}", e.message)).ok()
+        self.stored().inspect_err(|e| self.log(json!({ "stored": "not shown", "code": e.code }), json!({ "error": e.message }))).ok()
     }
 
     /// What its owner is told now, in words (FIN-458, `GET /api/notices`).
@@ -1293,7 +1293,7 @@ impl ComputerCell {
         // look arms its first count (its alarm, set by its events, does after)
         if let Ok(Some(due)) = self.stored_due() {
             if let Err(e) = self.alarm_by(due).await {
-                console_error!("stored: not armed: {}", e.message);
+                self.log(json!({ "stored": "not armed", "code": e.code }), json!({ "error": e.message }));
             }
         }
         if told.is_ok_and(|told| self.notices().is_ok_and(|now| now != told)) {
@@ -1764,7 +1764,7 @@ impl ComputerCell {
             Ok(task) => task,
             Err(e) => {
                 self.stored_retry_ms.set(self.now() + STORED_RETRY_MS);
-                return console_error!("stored: not counted: {}", e.message);
+                return self.log(json!({ "stored": "not counted", "code": e.code }), json!({ "error": e.message }));
             }
         };
         // what its owner is shown of it (`kept`)
@@ -1781,12 +1781,12 @@ impl ComputerCell {
                     // that failed before: Codex on #1631)
                     if let (true, Some(owner)) = (Some((stored.at_ms, stored.owed_from_ms)) != before, owner) {
                         if let Err(error) = tell_changed(&env, &owner).await {
-                            console_error!("{}", json!({ "told": "failed", "counted": true, "error": error }));
+                            console_error!("{}", json!({ "told": "failed", "counted": true }));
                         }
                     }
                     return;
                 }
-                futures_util::future::Either::Left((Err(e), _)) => e.message,
+                futures_util::future::Either::Left((Err(e), _)) => format!("{:?}", e.code),
                 futures_util::future::Either::Right(_) => format!("not done in {STORED_PASS_MS} ms"),
             };
             retry.set(clock.now() + STORED_RETRY_MS);
@@ -4744,7 +4744,7 @@ impl ComputerCell {
             return;
         }
         if let Err(e) = self.drive_after(None).await {
-            console_error!("{}", json!({ "keepalive_closed": "failed", "error": e.message }));
+            self.log(json!({ "keepalive_closed": "failed", "code": e.code }), json!({ "error": e.message }));
         }
     }
 
