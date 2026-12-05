@@ -164,6 +164,7 @@ jobs:
               - crates/templates/**
               - templates/blank/**
               - templates/board/**
+              - templates/caldav-calendar/**
               - templates/calendar/**
               - templates/calories/**
               - templates/doc/**
