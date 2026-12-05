@@ -428,6 +428,12 @@ pub struct ComputerView {
     /// ready. Its owner's view only (the guest's is empty).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notices: Vec<ComputerNotice>,
+    /// Until when its owner lets Finite diagnose it (FIN-1108): while so,
+    /// the platform's log lines may name it and its agents, with each
+    /// call's status and timing, never what was said. None: not now. Its
+    /// owner's view only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnose_until: Option<i64>,
     /// Its agents, in the order it took them: its owner's first is first
     /// (the shell's main agent).
     pub agents: Vec<ComputerAgent>,
@@ -800,6 +806,14 @@ pub enum ComputerNotice {
         #[serde(default)]
         room: u64,
     },
+}
+
+/// `PUT /api/computers/{id}/diagnose`: its owner lets Finite diagnose it
+/// for `fragment_core::computer::DIAGNOSE_MS` from now (`on`), or no more.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DiagnoseAsk {
+    pub on: bool,
 }
 
 /// `POST /api/computers/{id}/restart`: the start its owner restarts, as

@@ -93,7 +93,7 @@ export function editTenancy(current) {
   };
 }
 
-export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, agents, named, rename, retitle, load, nameScreen, renderNames, computer, homePicker, addAgent, primaryAgent, chats, own, me }) {
+export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, agents, named, rename, retitle, load, nameScreen, renderNames, computer, computerIs, homePicker, addAgent, primaryAgent, chats, own, me }) {
   // ---- an agent's name and picture (docs/api.md, "An agent's name and
   // picture"): its face's title (`retitle`) and its avatar.png, a commit to
   // main, which shows it with no deploy. Every page and the platform show
@@ -628,11 +628,47 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
     };
     const details = el("div", "agent-details");
     details.append(summary, edit);
-    box.append(row, details, home);
+    box.append(row, details, diagnoseRow(a), home);
     // its agent gone (settings.js `agentsChanged`): its Edit closed if open,
     // and what it was waiting on dropped
     box.retire = () => tenancy.retire(box);
     return box;
+  }
+  // ---- "Let Finite diagnose" (FIN-1108; Paul, 2026-12-05): Finite keeps
+  // no record of who did what when, unless its owner lets it, for a day:
+  // then its computer's log lines name it and its agents, each call's
+  // status and timing, never what was said. The flag is its computer's
+  // (`diagnoseUntil`), so every agent's row on it says the same, drawn
+  // again with each view of the computer (`renderDiagnose`). ----
+  function diagnoseRow(a) {
+    const line = el("div", "agent-diagnose");
+    line.dataset.diagnose = a.fragment;
+    drawDiagnose(line);
+    return line;
+  }
+  function drawDiagnose(line) {
+    const c = computer();
+    const until = c?.diagnoseUntil ?? 0;
+    const on = until > Date.now();
+    const agent = titleOf(line.dataset.diagnose);
+    const at = new Date(until).toLocaleString([], { weekday: "short", hour: "numeric", minute: "2-digit" });
+    const words = el("span", "muted", on ? `Finite can see how ${agent}'s calls go until ${at}: their status and timing, never what they say.` : `Is ${agent} not working? Let Finite see how its calls go for a day: their status and timing, never what they say.`);
+    const button = el("button", "quiet", on ? "Turn off" : `Let Finite diagnose ${agent}`);
+    button.type = "button";
+    button.hidden = !c?.computer;
+    button.onclick = async () => {
+      button.disabled = true;
+      try {
+        computerIs(await api("PUT", `/api/computers/${seg(c.computer)}/diagnose`, { on: !on }));
+      } catch {
+        words.textContent = "Couldn't change it. Try again.";
+        button.disabled = false;
+      }
+    };
+    line.replaceChildren(words, button);
+  }
+  function renderDiagnose() {
+    for (const line of document.querySelectorAll("[data-diagnose]")) drawDiagnose(line);
   }
   // a pick (`value`) being written (`written`), said under its agent's
   // settings; one not written shows again what agent.json holds (`was`)
@@ -848,5 +884,5 @@ export function createAgentSettings({ api, el, seg, byName, agentFace, titleOf, 
       return row;
     });
   }
-  return { faceControls, renderAgentFaces, agentSettings, addAgentForm, agentJson, writeAgentJson, savePick, settingLabel, modelOption, removeAgent, removable };
+  return { faceControls, renderAgentFaces, renderDiagnose, agentSettings, addAgentForm, agentJson, writeAgentJson, savePick, settingLabel, modelOption, removeAgent, removable };
 }

@@ -118,15 +118,17 @@ impl ComputerEgress {
         fragment_core::computer::fpac::HEAD_LINE_MAX_BYTES as f64
     }
 
-    pub async fn handle(request: worker_sys::web_sys::Request, env: Env, ctx: worker_sys::Context, computer: String, route: String, epoch: Option<f64>) -> worker_sys::web_sys::Response {
+    pub async fn handle(request: worker_sys::web_sys::Request, env: Env, ctx: worker_sys::Context, computer: String, route: String, epoch: Option<f64>, diagnose: Option<f64>) -> worker_sys::web_sys::Response {
         let req = Request::from(request);
         let ctx = Context::new(ctx);
         let (method, path) = (req.method().to_string(), req.path());
         // the life a disk start's route names (its props': entry.mjs)
         let epoch = epoch.filter(|e| e.is_finite() && *e >= 1.0).map(|e| e as u64);
+        // until when its owner lets Finite diagnose it (its props': FIN-1108)
+        let diagnose = diagnose.filter(|d| d.is_finite() && *d >= 1.0).map(|d| d as i64);
         let answered = match route.as_str() {
             "api" => egress_api(req, &env, &ctx, &computer, epoch, false).await,
-            "model" => egress_model(req, &env, &ctx, &computer).await,
+            "model" => egress_model(req, &env, &ctx, &computer, diagnose).await,
             "swap" => egress_swap(req, &env, &ctx, &computer).await,
             "codestorage" => egress_codestorage(req, &env).await,
             r => Err(CellError::new(ErrorCode::NotFound, format!("no egress route {r}"))),
@@ -410,7 +412,7 @@ async fn egress_codestorage(mut req: Request, env: &Env) -> CellResult<Response>
 /// here, naming no agent (Hermes' `/model` asks it with no key and no
 /// header of ours): the ids every agent here may name
 /// (`Models::listed`), unmetered. Any other path is 404, unmetered.
-async fn egress_model(mut req: Request, env: &Env, ctx: &Context, computer: &str) -> CellResult<Response> {
+async fn egress_model(mut req: Request, env: &Env, ctx: &Context, computer: &str, diagnose: Option<i64>) -> CellResult<Response> {
     let (route, max) = match (req.method(), req.path().as_str()) {
         (Method::Post, "/v1/chat/completions") => ("/api/models/v1/chat/completions", crate::models::MODEL_BODY_MAX_BYTES),
         (Method::Post, "/v1/audio/transcriptions") => ("/api/models/v1/audio/transcriptions", fragment_core::transcribe::BODY_MAX_BYTES),
@@ -432,7 +434,13 @@ async fn egress_model(mut req: Request, env: &Env, ctx: &Context, computer: &str
     let mut init = RequestInit::new();
     init.with_method(Method::Post).with_headers(headers).with_body(Some(js_sys::Uint8Array::from(body.as_slice()).into()));
     let api = Request::new_with_init(&format!("http://api.fragment.internal{route}"), &init)?;
-    egress_api(api, env, ctx, computer, None, true).await
+    let t0 = js::now_ms();
+    let answered = egress_api(api, env, ctx, computer, None, true).await;
+    // each call's status and time, naming its computer and agent, only
+    // while its owner lets Finite diagnose it (FIN-1108): never what it said
+    let status = answered.as_ref().map(|r| r.status_code()).ok();
+    crate::diagnose::line(diagnose, js::now_ms(), Value::Null, json!({ "egress": "model", "computer": computer, "agent": agent, "path": route, "status": status, "ms": js::now_ms() - t0 }));
+    answered
 }
 
 /// Whether `p` is its agent's person's Vault's: a key's placeholder whose
