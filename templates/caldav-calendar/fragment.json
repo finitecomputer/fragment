@@ -1,0 +1,138 @@
+{
+  "name": "caldav-calendar",
+  "calendar": {
+    "version": 1
+  },
+  "operations": {
+    "calendars": {
+      "kind": "job",
+      "role": "viewer",
+      "description": "Discover CalDAV calendars live via PROPFIND through the configured calendarHomeUrl and lent CALDAV_BASIC or CALDAV_TOKEN secret (no events stored in SQLite): {calendars: [{id, name, color, shown, writable}], capabilities: {create, update, delete}}.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      }
+    },
+    "events": {
+      "kind": "job",
+      "role": "viewer",
+      "description": "Fetch live CalDAV events overlapping [from, to) in UTC epoch ms (at most 400 days) via REPORT calendar-query, optionally filtered to calendar ids: {events: [{id, calendar, title, start, end, allDay, location, notes, attendees, writable}]}.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["from", "to"],
+        "properties": {
+          "from": { "type": "integer" },
+          "to": { "type": "integer" },
+          "calendars": {
+            "type": "array",
+            "maxItems": 32,
+            "items": { "type": "string", "minLength": 1, "maxLength": 256 }
+          }
+        }
+      }
+    },
+    "add": {
+      "kind": "job",
+      "role": "editor",
+      "description": "Create an event live on a CalDAV calendar via PUT (defaults to the first writable calendar). `start` and `end` are UTC epoch ms (`end > start`). Answers {id, event}.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["title", "start", "end"],
+        "properties": {
+          "calendar": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+          "start": { "type": "integer" },
+          "end": { "type": "integer" },
+          "allDay": { "type": "boolean" },
+          "location": { "type": "string", "maxLength": 200 },
+          "notes": { "type": "string", "maxLength": 4000 },
+          "attendees": {
+            "type": "array",
+            "maxItems": 50,
+            "items": { "type": "string", "minLength": 1, "maxLength": 200 }
+          }
+        }
+      }
+    },
+    "change": {
+      "kind": "job",
+      "role": "editor",
+      "description": "Update an existing CalDAV event by composite `id` (`<calendarId>::<resource>`); omitted fields stay unchanged. Answers {event}.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "calendar": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+          "start": { "type": "integer" },
+          "end": { "type": "integer" },
+          "allDay": { "type": "boolean" },
+          "location": { "type": "string", "maxLength": 200 },
+          "notes": { "type": "string", "maxLength": 4000 },
+          "attendees": {
+            "type": "array",
+            "maxItems": 50,
+            "items": { "type": "string", "minLength": 1, "maxLength": 200 }
+          }
+        }
+      }
+    },
+    "remove": {
+      "kind": "job",
+      "role": "editor",
+      "description": "Delete a CalDAV event by composite `id` (`<calendarId>::<resource>`). Answers {removed}: 1, or 0 if it was already gone.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "calendar": { "type": "string", "minLength": 1, "maxLength": 256 }
+        }
+      }
+    },
+    "configure": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Set the CalDAV calendar-home (or calendar collection) URL and authentication scheme (`basic` using {{CALDAV_BASIC}} or `bearer` using {{CALDAV_TOKEN}}). Credentials are never stored here.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["calendarHomeUrl"],
+        "properties": {
+          "calendarHomeUrl": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "authScheme": { "type": "string", "enum": ["basic", "bearer"] }
+        }
+      }
+    },
+    "preferences": {
+      "kind": "query",
+      "role": "viewer",
+      "description": "Read this connector's configured CalDAV URL, auth scheme, and hidden sub-calendar IDs (never events or credentials).",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      }
+    },
+    "set_calendar_shown": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Show or hide a CalDAV sub-calendar in Schedules by its calendar ID.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "shown"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "shown": { "type": "boolean" }
+        }
+      }
+    }
+  }
+}
