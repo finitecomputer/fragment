@@ -4,9 +4,10 @@
 //! whether public DNS answers where it runs, and since when it hasn't),
 //! and its own calls to the platform that got no answer (how many, lookups
 //! among them, and since when). The platform tells its owner (a notice),
-//! never a log line naming it. The state is said when it changes; the
-//! failures once each: a read takes them, and gives them back when it
-//! fails.
+//! never a log line naming it. The state is said when it changes, and
+//! again every `RESAY_MS` (a report of another start's, landing late, is
+//! set right within minutes: Codex on FIN-1108); the failures once each: a
+//! read takes them, and gives them back when it fails.
 
 use std::sync::Mutex;
 
@@ -34,8 +35,10 @@ impl Failures {
 }
 
 static FAILURES: Mutex<Failures> = Mutex::new(Failures { failed: 0, lookups: 0, since: 0 });
-/// The state last said (`state`'s query).
-static SAID: Mutex<String> = Mutex::new(String::new());
+/// The state last said (`state`'s query), and when (ms).
+static SAID: Mutex<(String, i64)> = Mutex::new((String::new(), 0));
+/// The state is said again this often, changed or not.
+pub const RESAY_MS: i64 = 5 * 60_000;
 
 fn failures() -> std::sync::MutexGuard<'static, Failures> {
     FAILURES.lock().unwrap_or_else(|p| p.into_inner())
@@ -104,7 +107,9 @@ pub fn query() -> (String, Told) {
     let state = state_query(&std::fs::read_to_string(crate::hosts::STATE).unwrap_or_default());
     let taken = std::mem::take(&mut *failures());
     let mut q = vec![];
-    if !state.is_empty() && *SAID.lock().unwrap_or_else(|p| p.into_inner()) != state {
+    let now = crate::log::now_ms() as i64;
+    let (said, at) = SAID.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    if !state.is_empty() && (said != state || now.saturating_sub(at) >= RESAY_MS) {
         q.push(state.clone());
     }
     if taken.failed > 0 {
@@ -115,7 +120,7 @@ pub fn query() -> (String, Told) {
 
 /// A read said what `query` gave it.
 pub fn said(t: Told) {
-    *SAID.lock().unwrap_or_else(|p| p.into_inner()) = t.state;
+    *SAID.lock().unwrap_or_else(|p| p.into_inner()) = (t.state, crate::log::now_ms() as i64);
 }
 
 /// A read that failed: its failures are told by the next.

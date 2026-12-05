@@ -20,12 +20,11 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::net::UdpSocket;
 
 use crate::ev;
-use crate::net::Backoff;
 
 /// The hosts file.
 pub const HOSTS: &str = "/etc/hosts";
@@ -390,6 +389,7 @@ pub async fn check(pin: Ipv4Addr) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     const DOCKERS: &str = "127.0.0.1\tlocalhost\n::1\tlocalhost ip6-localhost ip6-loopback\n172.17.0.5\tabc123\n";
 
