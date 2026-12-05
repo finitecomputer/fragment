@@ -150,7 +150,7 @@ pub const EXTERNAL_DIRS: [&str; 2] = [MANAGED_DIR, PLATFORM_VIEW];
 const COMPUTER_PAGE: &str = include_str!("computer.md");
 /// The platform skill's description, which Hermes lists in every turn's
 /// prompt (its skills index): what makes an agent load it.
-const PLATFORM_DESCRIPTION: &str = "You are an agent on a Fragment computer: what that is, and the `fragment` CLI in your terminal, which acts as you. Load it before you list, read, make, change, deploy or share your owner's fragments (apps, sites, brains, chats), when asked what you can do here, to ask another of your owner's agents (`fragment ask`), for anything later or recurring (`fragment schedule`), to search past conversations and brains (`fragment search`), and for your owner's connections (Google: GOOGLE_OAUTH_ACCESS_TOKEN) or your desktop.";
+const PLATFORM_DESCRIPTION: &str = "You are an agent on a Fragment computer: what that is, and the `fragment` CLI in your terminal, which acts as you. Load it before you list, read, make, change, deploy or share your owner's fragments (apps, sites, brains, chats), when asked what you can do here, to ask another of your owner's agents (`fragment ask`), for anything later or recurring (`fragment schedule`), to search past conversations and brains (`fragment search`), when you save memory, and for your owner's connections (Google: GOOGLE_OAUTH_ACCESS_TOKEN) or your desktop.";
 /// The platform skill is a page or two, not a manual. 20 KiB since
 /// 2026-10-22: the computer's page's "Files your owner sends you" took it
 /// past 16 KiB, which it had all but reached. 21 KiB since 2026-11-18:
@@ -1108,6 +1108,7 @@ mod tests {
         ] {
             assert!(page.contains(said), "computer.md says {said}");
         }
+        assert!(PLATFORM_DESCRIPTION.contains("when you save memory"), "description triggers skill when saving memory");
     }
 
     /// Goal (P5 of the plan to sandbox per agent): an agent plans
