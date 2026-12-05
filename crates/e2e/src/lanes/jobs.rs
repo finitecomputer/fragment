@@ -1490,8 +1490,10 @@ fn scheduled_records(s: &mut Suite, api: &Api, long: Duration) -> Result<()> {
     let ran = s.eventually(long, || runs(api, &owner, &name, "&op=ingest").iter().any(|r| r["via"] == "channel" && r["trigger"] == "pings" && r["status"] == "succeeded"));
     let recs = pinged();
     s.ok(
-        "due, it appends its record on its channel, once, as the fragment itself",
-        lever.body["records"] == 1 && recs.len() == before + 1 && recs.last().is_some_and(|x| x["principal"] == own.as_str() && x["body"] == water),
+        "due, it appends its record on its channel, once, as the fragment itself, stamping its schedule id",
+        lever.body["records"] == 1
+            && recs.len() == before + 1
+            && recs.last().is_some_and(|x| x["principal"] == own.as_str() && x["body"] == water && x["schedule"] == json!(id)),
         json!({ "lever": lever.body, "records": recs }),
     );
     let items = api.op(&owner, &name, "items", "q", json!({}))?;
@@ -1518,6 +1520,31 @@ fn scheduled_records(s: &mut Suite, api: &Api, long: Duration) -> Result<()> {
     let lever = cron_now(api, &name)?;
     let fired = s.eventually(long, || pinged().len() == before + 1);
     s.ok("resumed, it fires again", resumed.body["schedule"]["paused"] == false && lever.body["records"] == 1 && fired, json!({ "resumed": resumed.body, "lever": lever.body }));
+
+    // FIN-1081: edit a schedule's cron and record in place; subsequent fire appends the updated body under the same id
+    let edited_water = json!({ "source": "schedule", "payload": "water the herbs" });
+    let empty_edit = api.signed(&editor, "PUT", &format!("{path}/{id}"), Some(&json!({})))?;
+    let viewer_edit = api.signed(&viewer, "PUT", &format!("{path}/{id}"), Some(&json!({ "record": edited_water })))?;
+    let bad_cron_edit = api.signed(&editor, "PUT", &format!("{path}/{id}"), Some(&json!({ "cron": "*/5 * * * *" })))?;
+    let edited = api.signed(&editor, "PUT", &format!("{path}/{id}"), Some(&json!({ "cron": "0 12 1 1 *", "record": edited_water })))?;
+    let before = pinged().len();
+    let lever = cron_now(api, &name)?;
+    let fired = s.eventually(long, || pinged().len() == before + 1);
+    let after_edit = pinged();
+    s.ok(
+        "an editor edits a schedule in place (empty/bad-cron 400, viewer 403), and its next fire appends the updated record with the same schedule id",
+        empty_edit.status == 400
+            && viewer_edit.status == 403
+            && bad_cron_edit.status == 400
+            && edited.status == 200
+            && edited.body["schedule"]["id"] == id
+            && edited.body["schedule"]["cron"] == "0 12 1 1 *"
+            && edited.body["schedule"]["record"] == edited_water
+            && lever.body["records"] == 1
+            && fired
+            && after_edit.last().is_some_and(|x| x["body"] == edited_water && x["schedule"] == json!(id)),
+        json!({ "empty": empty_edit.status, "viewer": viewer_edit.status, "bad_cron": bad_cron_edit.status, "edited": edited.body, "last": after_edit.last() }),
+    );
     let (by_viewer, rm, gone) = (api.signed(&viewer, "DELETE", &format!("{path}/{id}"), None)?, api.signed(&editor, "DELETE", &format!("{path}/{id}"), None)?, api.signed(&editor, "DELETE", &format!("{path}/{id}"), None)?);
     let before = pinged().len();
     let lever = cron_now(api, &name)?;
