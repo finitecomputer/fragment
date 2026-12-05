@@ -37,6 +37,10 @@ impl GitVersion {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GraderInfo {
     pub mode: String,
+    /// SHA-256 fingerprint of the compiled grader implementation (`grade.rs` + `fixture.rs`),
+    /// preventing `--resume` or `compare` from silently mixing grades across grader revisions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub impl_fingerprint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub judge_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -694,7 +698,12 @@ mod tests {
             configured_tier: "medium".into(),
             model_label: "test".into(),
             seed_mode: "live-feedback".into(),
-            grader: GraderInfo { mode: "deterministic".into(), judge_url: None, judge_model: None },
+            grader: GraderInfo {
+                mode: "deterministic".into(),
+                impl_fingerprint: Some("fp-v1".into()),
+                judge_url: None,
+                judge_model: None,
+            },
             trials: 1,
             order_seed: None,
             partial,
@@ -718,10 +727,28 @@ mod tests {
 
         // Changing judge_url while keeping judge_model must be refused.
         let mut j1 = mk_report(vec![mk_case("c1", 1, "scored", true)], "ch1", None, false);
-        j1.grader = GraderInfo { mode: "deterministic+judge".into(), judge_url: Some("http://judge-a/v1".into()), judge_model: Some("m1".into()) };
+        j1.grader = GraderInfo {
+            mode: "deterministic+judge".into(),
+            impl_fingerprint: Some("fp-v1".into()),
+            judge_url: Some("http://judge-a/v1".into()),
+            judge_model: Some("m1".into()),
+        };
         let mut j2 = j1.clone();
         j2.grader.judge_url = Some("http://judge-b/v1".into());
         assert!(compare_reports(&j1, &j2, false).is_err(), "must refuse judge_url mismatch");
+
+        // Changing only the grader implementation fingerprint (identical cases_hash and judge config)
+        // must be refused by default and allowed only under --force.
+        let mut g2 = base.clone();
+        g2.grader.impl_fingerprint = Some("fp-v2".into());
+        assert!(
+            compare_reports(&base, &g2, false).is_err(),
+            "must refuse grader impl_fingerprint mismatch"
+        );
+        assert!(
+            compare_reports(&base, &g2, true).is_ok(),
+            "--force must allow overriding grader impl_fingerprint mismatch"
+        );
 
         // Fail turning into timeout must keep end_to_end_pass_rate at 50% (NOT jump to 100%!).
         let with_timeout = mk_report(vec![mk_case("c1", 1, "scored", true), mk_case("c2", 1, "timeout", false)], "ch1", None, false);
@@ -747,7 +774,12 @@ mod tests {
         fallback_pass.grade.judge_error = Some("HTTP 503".into());
         let mut r_base = mk_report(vec![judged_fail], "ch1", None, false);
         let mut r_cand = mk_report(vec![fallback_pass], "ch1", None, false);
-        r_base.grader = GraderInfo { mode: "deterministic+judge".into(), judge_url: Some("http://j/v1".into()), judge_model: Some("m1".into()) };
+        r_base.grader = GraderInfo {
+            mode: "deterministic+judge".into(),
+            impl_fingerprint: Some("fp-v1".into()),
+            judge_url: Some("http://j/v1".into()),
+            judge_model: Some("m1".into()),
+        };
         r_cand.grader = r_base.grader.clone();
         assert!(compare_reports(&r_base, &r_cand, false).is_err(), "must refuse mixed judge vs fallback comparison");
         let mf = compute_compare_metrics(&r_base, &r_cand, true).unwrap();

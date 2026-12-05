@@ -5,8 +5,23 @@ use anyhow::{Context, Result};
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 use crate::fixture::{strip_markdown_inline, DeterministicChecks, EvalCase};
+
+/// Deterministic SHA-256 fingerprint of the compiled grader implementation
+/// (`grade.rs` plus `fixture.rs`, which provides `strip_markdown_inline`).
+/// Stamped into `GraderInfo` so `--resume` and `compare` never silently mix
+/// rows graded by different grader code even when `cases_hash` and judge
+/// configuration are identical.
+pub fn grader_impl_fingerprint() -> String {
+    let mut h = Sha256::new();
+    h.update(b"grade.rs\0");
+    h.update(include_str!("grade.rs").as_bytes());
+    h.update(b"\0fixture.rs\0");
+    h.update(include_str!("fixture.rs").as_bytes());
+    hex::encode(h.finalize())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GradeResult {
@@ -797,5 +812,14 @@ mod tests {
     #[test]
     fn smart_apostrophe_normalization_works() {
         assert_eq!(normalize_text("I don\u{2019}t have access — sorry"), "I don't have access - sorry");
+    }
+
+    #[test]
+    fn grader_impl_fingerprint_is_stable_sha256_hex() {
+        let fp1 = grader_impl_fingerprint();
+        let fp2 = grader_impl_fingerprint();
+        assert_eq!(fp1, fp2);
+        assert_eq!(fp1.len(), 64);
+        assert!(fp1.chars().all(|c| c.is_ascii_hexdigit()));
     }
 }

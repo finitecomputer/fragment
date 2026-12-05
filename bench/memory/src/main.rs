@@ -18,7 +18,7 @@ use fragment_nip98::Keys;
 
 use crate::client::{seed_fixture, FragmentClient, SeedOptions, SeedState};
 use crate::fixture::{EvalCase, Fixture};
-use crate::grade::{grade_case, GradeResult, JudgeConfig};
+use crate::grade::{grade_case, grader_impl_fingerprint, GradeResult, JudgeConfig};
 use crate::report::{compare_reports, CaseRunResult, DriftMarker, EvalReport, GitVersion, GraderInfo, StreamHeader};
 
 #[derive(Parser)]
@@ -293,6 +293,7 @@ fn main() -> Result<()> {
             };
             let grader_info = GraderInfo {
                 mode: if judge.is_some() { "deterministic+judge".into() } else { "deterministic".into() },
+                impl_fingerprint: Some(grader_impl_fingerprint()),
                 judge_url: judge.as_ref().map(|j| j.url.clone()),
                 judge_model: judge.as_ref().map(|j| j.model.clone()),
             };
@@ -916,6 +917,7 @@ mod tests {
             cases_hash: "ch-1".into(),
             grader: GraderInfo {
                 mode: "deterministic+judge".into(),
+                impl_fingerprint: Some("grader-fp-v1".into()),
                 judge_url: Some("http://judge-a/v1".into()),
                 judge_model: Some("m1".into()),
             },
@@ -938,10 +940,24 @@ mod tests {
 
         let sel: BTreeSet<&str> = ["ans-01", "ans-02"].into_iter().collect();
 
-        // Changing judge_url, order_seed, or selected_cases order must be refused!
+        // Changing judge_url, grader impl_fingerprint, order_seed, or selected_cases order must be refused!
         let mut wrong_judge = header.clone();
         wrong_judge.grader.judge_url = Some("http://judge-b/v1".into());
         assert!(load_and_repair_sidecar(&sidecar, &wrong_judge, &sel, 1).is_err());
+
+        let mut wrong_grader_impl = header.clone();
+        wrong_grader_impl.grader.impl_fingerprint = Some("grader-fp-v2".into());
+        assert!(
+            load_and_repair_sidecar(&sidecar, &wrong_grader_impl, &sel, 1).is_err(),
+            "grader-only impl_fingerprint change must invalidate resume sidecar"
+        );
+
+        let mut missing_grader_impl = header.clone();
+        missing_grader_impl.grader.impl_fingerprint = None;
+        assert!(
+            load_and_repair_sidecar(&sidecar, &missing_grader_impl, &sel, 1).is_err(),
+            "legacy sidecar without impl_fingerprint must not silently resume under fingerprinted grader"
+        );
 
         let mut wrong_order = header.clone();
         wrong_order.order_seed = Some(9999);
