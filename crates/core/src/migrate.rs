@@ -160,6 +160,7 @@ pub const REGISTRY: Class = Class {
         step!("site_signins_by_fragment", "registry/0016_site_signins_by_fragment.sql"),
         step!("site_lives", "registry/0017_site_lives.sql"),
         step!("access_asks", "registry/0018_access_asks.sql"),
+        step!("announcements", "registry/0019_announcements.sql"),
     ],
     variants: &[],
     kept: &[],
@@ -167,7 +168,7 @@ pub const REGISTRY: Class = Class {
 
 pub const PRINCIPAL: Class = Class {
     name: "Principal",
-    steps: &[step!("baseline", "principal/0001_baseline.sql"), step!("listed", "principal/0002_listed.sql"), step!("memberships_dock", "principal/0003_memberships_dock.sql"), step!("memberships_pinned", "principal/0004_memberships_pinned.sql"), step!("microphone", "principal/0005_microphone.sql")],
+    steps: &[step!("baseline", "principal/0001_baseline.sql"), step!("listed", "principal/0002_listed.sql"), step!("memberships_dock", "principal/0003_memberships_dock.sql"), step!("memberships_pinned", "principal/0004_memberships_pinned.sql"), step!("microphone", "principal/0005_microphone.sql"), step!("notice_acks", "principal/0006_notice_acks.sql")],
     variants: &[],
     kept: &["wiped"],
 };

@@ -55,6 +55,7 @@ pub(crate) mod offers;
 pub(crate) mod orgs;
 pub(crate) mod seats;
 mod seat_log;
+pub(crate) mod announcements;
 pub(crate) mod trials;
 mod signin;
 mod connection_signin;
@@ -851,6 +852,9 @@ impl RegistryCell {
             return answer;
         }
         if let Some(answer) = self.trials_route(&path, &bytes) {
+            return answer;
+        }
+        if let Some(answer) = self.announcements_route(&path, &bytes) {
             return answer;
         }
         if let Some(answer) = self.content_route(&path, &bytes) {

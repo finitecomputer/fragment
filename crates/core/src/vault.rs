@@ -619,6 +619,10 @@ pub fn ask_notice(
         must_answer: false,
         image: picture,
         field,
+        quiet: false,
+        read: false,
+        dismissible: false,
+        at: None,
     }
 }
 

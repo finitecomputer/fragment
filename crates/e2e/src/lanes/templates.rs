@@ -70,6 +70,7 @@ pub fn templates(s: &mut Suite, api: &Api) -> Result<()> {
     let r = api.create_with(&owner, json!({ "name": blank, "template": "blank" }))?;
     let blank_cookie = format!("fragview={}", r.body["viewToken"].as_str().unwrap_or(""));
     template_pages(s, api, &todo, &todo_cookie, &blank, &blank_cookie)?;
+    changelog_page(s, api, &owner)?;
     telegram_page(s, api, &owner, &owner_session)?;
     for (k, role) in [(&editor, "editor"), (&viewer, "viewer")] {
         let r = api.share(&blank, &npub_of(k), role)?;
@@ -190,6 +191,102 @@ fn template_pages(s: &mut Suite, api: &Api, todo: &str, todo_cookie: &str, blank
         b.close(page)?;
     }
     println!("      (starter screenshots: {})", shots.display());
+    Ok(())
+}
+
+/// FIN-1111: `templates/changelog/` deployed as a public fragment and opened
+/// anonymously in Chrome (no cookies, matching `openPublicFragment` in the
+/// desktop viewer): entries render, dark/light media switches cleanly, tag
+/// filters and lightbox work, and both 380px pane and 1280px desktop fit
+/// without horizontal overflow.
+fn changelog_page(s: &mut Suite, api: &Api, owner: &Keys) -> Result<()> {
+    let Some(mut b) = s.browser()? else {
+        s.ok("Chrome is installed for the changelog template (set CHROME_BIN)", false, "no Chrome found");
+        return Ok(());
+    };
+    let wait = std::time::Duration::from_secs(15);
+    let name = s.named(api, owner, "tchangelog")?;
+    let created = s.create(api, owner, &name)?;
+    let mut manifest_bytes = Vec::new();
+    let mut changes: Vec<(&str, Option<&[u8]>)> = Vec::with_capacity(fragment_templates::CHANGELOG.files.len());
+    for file in fragment_templates::CHANGELOG.files {
+        if file.path == "fragment.json" {
+            let mut m: Value = serde_json::from_slice(file.bytes)?;
+            m["name"] = Value::String(name.clone());
+            manifest_bytes = serde_json::to_vec_pretty(&m)?;
+        }
+    }
+    for file in fragment_templates::CHANGELOG.files {
+        if file.path == "fragment.json" {
+            changes.push((file.path, Some(&manifest_bytes)));
+        } else {
+            changes.push((file.path, Some(file.bytes)));
+        }
+    }
+    s.commit(&created, &changes);
+    let dep = api.signed(owner, "POST", &format!("/api/f/{name}/deploy"), Some(&json!({ "note": "changelog e2e" })))?;
+    let vis = api.signed(owner, "PUT", &format!("/api/f/{name}/visibility"), Some(&json!({ "visibility": "public" })))?;
+    let deployed = dep.status == 200 && vis.status == 200;
+
+    // Open anonymously (no view/site cookies) with a direct entry anchor.
+    let page = b.open(&api.site_url(&name, "#2026-12-04"))?;
+    let loaded = deployed
+        && b.until(
+            &page,
+            "(() => { const e = document.getElementById('2026-12-04'); if (!e) return false; const imgs = [...document.querySelectorAll('.entry img')]; return imgs.length >= 2 && imgs.every(i => i.complete && i.naturalWidth > 0); })()",
+            wait,
+        );
+    let shots = s.dir("template-pages");
+    let mut fits_all = loaded;
+    let mut theme_swapped = false;
+    if loaded {
+        for (width, view) in [(380, "pane"), (1280, "desktop")] {
+            b.viewport(&page, width, 860, false)?;
+            for scheme in ["dark", "light"] {
+                b.color_scheme(&page, scheme)?;
+                b.eval(
+                    &page,
+                    "document.fonts.ready.then(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))",
+                )?;
+                let imgs_ok = b.until(
+                    &page,
+                    &format!(
+                        "[...document.querySelectorAll('.entry img')].every(i => i.complete && i.naturalWidth > 0 && i.getAttribute('src').includes('-{scheme}.svg'))"
+                    ),
+                    wait,
+                );
+                if scheme == "light" {
+                    theme_swapped = imgs_ok;
+                }
+                let fits = b.eval(&page, "document.documentElement.scrollWidth <= innerWidth")? == true;
+                fits_all = fits_all && imgs_ok && fits;
+                b.screenshot(&page, &shots.join(format!("changelog-{view}-{scheme}.png")))?;
+            }
+        }
+    }
+    // Verify tag filter and lightbox interaction.
+    let interactions_ok = if loaded {
+        b.color_scheme(&page, "dark")?;
+        b.eval(&page, "[...document.querySelectorAll('#filters button')].find(x => x.textContent.trim() === 'Platform')?.click()")?;
+        let filtered = b.until(&page, "document.querySelectorAll('.entry').length === 1", wait);
+        b.eval(&page, "document.querySelector('.entry .visual-frame')?.click()")?;
+        let lb_open = b.until(&page, "!document.getElementById('lightbox')?.hidden", wait);
+        b.eval(&page, "document.getElementById('lightbox-close')?.click()")?;
+        let lb_closed = b.until(&page, "document.getElementById('lightbox')?.hidden === true", wait);
+        filtered && lb_open && lb_closed
+    } else {
+        false
+    };
+    let diag = b.eval(
+        &page,
+        "({ title: document.querySelector('#\\\\32 026-12-04 .entry-title')?.textContent, imgs: [...document.querySelectorAll('.entry img')].map(i => [i.getAttribute('src'), i.naturalWidth]), scrollWidth: document.documentElement.scrollWidth, innerWidth })",
+    )?;
+    b.close(page)?;
+    s.ok(
+        "templates/changelog deploys as a public fragment, loads anonymously in Chrome with dark/light SVG pairs, fits 380px pane and 1280px desktop, filters tags, and opens/closes the lightbox",
+        loaded && fits_all && theme_swapped && interactions_ok,
+        json!({ "deploy": dep.status, "vis": vis.status, "loaded": loaded, "fits_all": fits_all, "theme_swapped": theme_swapped, "interactions_ok": interactions_ok, "diag": diag }),
+    );
     Ok(())
 }
 
