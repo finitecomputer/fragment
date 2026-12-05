@@ -519,6 +519,23 @@ public name the guest reaches (the agent's own web, and a connection's or
 operator key's provider, whose credential the swap adds by the TLS server
 name).
 
+The check runs again every 5 minutes, all its life
+(`BRIDGE_DNS_CHECK_MS`; the stub's every 5 s). The guest tells its
+Computer what came of it on its next read of its view
+(`fragment_bridge::reach`): the pin; its check (`failing` from the round
+that went unanswered, until one answers); and its bridge's own calls to
+the platform that got no answer since its last read, from when. Its
+owner is told, not Finite (Paul, 2026-12-05; FIN-1108). The Computer keeps
+one row (`fragment_core::computer::reach`) and says it as a notice:
+- "Your computer can't look up web addresses" while public DNS fails and
+  it is awake;
+- "Your computer couldn't reach Finite" for a day after its calls went
+  unanswered 5 minutes or more.
+
+The route's line of it names no computer or agent: a count for the
+fleet's. On 2026-12-04 a guest that could not reach the platform said so
+only to itself.
+
 ### Its process
 
 - The entrypoint is PID 1 in a PID namespace of its own
@@ -1205,6 +1222,17 @@ sleep answers within 14 minutes.
     `diskMountMs`, `diskMisses` and `diskRefetches` (each a number, any
     left out), what its mount did, which the start's line takes from its
     first read.
+  - `GET /api/computer` with:
+    - `pin` (`pinned`, `theirs` or `unpinned`) and `dns` (`ok`,
+      `repinned` or `failing`, with `dnsSince` in ms while failing), when
+      either changed;
+    - `failed`, `lookups` and `failedSince` (numbers) when its own calls
+      to the platform got no answer since its last read, a lookup's
+      failure among them.
+    
+    It's what it says of reaching what its agents need (above, "The
+    platform's names"). Its owner is told (its `unreached` notice). The
+    route logs one line of it naming no computer (`"guest": "reach"`).
 - **A wake subscription**: `{channel, wake: true}` (in place of `url`),
   sent as an agent to `POST /f/<fragment>/api/subscriptions`, wakes the
   computer on each new record from anyone but that computer's own agents.
