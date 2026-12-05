@@ -1057,7 +1057,7 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 | `GET /api/f/{name}/events?since=` or `?tail=` | viewer | → `{events: [{id, at, kind, summary, data}]}`, oldest first: after `since`, or the newest `tail` (1 to `EVENTS_PAGE`; else, or with `since`, 400). `AUDIT_KEPT` kept |
 | `POST /api/f/{name}/ops/{op}` | the operation's role | `{id, input}` → `{result, replayed}`; a job's `result` is `{run, status}` |
 | `GET /api/f/{name}/runs?status=&op=&limit=` | viewer | → `{runs: [{id, op, via, trigger, principal, status, attempt, depth, createdAt, finishedAt, error}], counts, paused}`, newest first (30, at most 200); `counts`: how many runs of each status, of every row, `op`'s alone when it names one |
-| `GET /api/f/{name}/runs/{id}` | viewer | → one run with `input` and `output`. A channel's run whose channel the asker may not read (or no longer declared) withholds `input` and `error` (`withheld: true`). `output` is the app's own answer, shown to viewers whatever it copied |
+| `GET /api/f/{name}/runs/{id}` | viewer | → one run with `input` and `output`. A channel's run whose channel the asker may not read (or no longer declared) withholds `input` and `error` (`withheld: true`). `output` is the app's own answer, shown to viewers whatever it copied — except on an `ephemeral: true` job, whose `output` is shown only to its initiating caller for 60 seconds and scrubbed to `NULL` on expiry |
 | `POST /api/f/{name}/replay` | editor | `{run}` → `{ok, run, attempt}`: a `held` or `blocked` run again |
 | `POST /api/f/{name}/pause` | editor | `{op, paused}` → `{ok, op, paused}`: its triggers stop or start; calls are never paused |
 | `GET /api/f/{name}/triggers` | viewer | → `{triggers: [{cron \| channel \| files \| installed, run, from?, kinds?, paused, said?, nextAt?}], paused}`: a cron one says its schedule in words (`said`, as a `Schedule`'s) |
@@ -1410,10 +1410,13 @@ does not ship is never answered from its repo (Serving).
   and tabs, no other control character) says what the operation does and
   answers. Anything else is refused at deploy, naming the operation. A
   described operation is a `fragment mcp` tool.
-- `ephemeral: true` (a mutation only; refused at deploy elsewhere): its
-  calls leave no ledger row, pending row or `ops` record, so an id runs
-  again with any input, and it may not publish, push or write files (422).
-  For a latest-value write sent often.
+- `ephemeral: true` (mutations and jobs; refused on queries at deploy):
+  on a mutation, its calls leave no ledger row, pending row or `ops`
+  record, so an id runs again with any input, and it may not publish, push
+  or write files (422) — for a latest-value write sent often. On a job,
+  its `runs.output` is readable only by its initiating caller for 60
+  seconds after completion and is scrubbed to `NULL` at rest on expiry
+  (persisted per run so later manifest changes cannot widen access).
 - `channels` declares the app's channels and their `read` role (default
   `viewer`); `events`, `ops` and `inbox` are built in (viewers read them).
   At most `CHANNELS_MAX`. A channel may also say:
@@ -2176,7 +2179,7 @@ steps:
   `ops/{op}` for a query, any other kind 403 once the caller may see the
   fragment). Its `result`.
 
-`job.principal`, `job.agent`, `job.role`, `job.run`, `job.attempt`, `job.via` (`call`,
+`job.principal`, `job.agent`, `job.role`, `job.run`, `job.runKey` (globally unique across the fleet and across a deleted fragment's reincarnations), `job.attempt`, `job.via` (`call`,
 `job`, `cron`, `channel`, `files`, `installed`, `woke`) and `job.fragment` say who and which
 (`job.principal` and `job.agent` as `call.principal` and `call.agent`: an
 agent's run on someone else's ask is theirs, beside that agent);

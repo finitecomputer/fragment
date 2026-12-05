@@ -315,8 +315,8 @@ fn operation(name: &str, v: &Value) -> Result<OpDecl, String> {
     };
     let ephemeral = match obj.get("ephemeral") {
         None | Some(Value::Bool(false)) => false,
-        Some(Value::Bool(true)) if kind == OpKind::Mutation => true,
-        Some(Value::Bool(true)) => return Err(format!("operations.{name}.ephemeral is for a mutation: it keeps no ledger row")),
+        Some(Value::Bool(true)) if matches!(kind, OpKind::Mutation | OpKind::Job) => true,
+        Some(Value::Bool(true)) => return Err(format!("operations.{name}.ephemeral is for a mutation or job")),
         Some(_) => return Err(format!("operations.{name}.ephemeral must be true or false")),
     };
     let description = description(name, obj.get("description"))?;
@@ -845,10 +845,10 @@ mod tests {
         assert_eq!(m.operations["add"].role, Role::Editor);
         assert_eq!(m.operations["add"].input, Some(serde_json::json!({"type":"object"})));
         assert_eq!(m.operations["sign"].role, Role::Public);
-        let ops = parse(br#"{"operations":{"frame":{"kind":"mutation","ephemeral":true},"add":{"kind":"mutation","ephemeral":false}}}"#).unwrap().operations;
-        assert!(ops["frame"].ephemeral && !ops["add"].ephemeral, "a mutation may keep no ledger row");
-        for bad in [&br#"{"operations":{"q":{"kind":"query","ephemeral":true}}}"#[..], br#"{"operations":{"j":{"kind":"job","ephemeral":true}}}"#, br#"{"operations":{"m":{"kind":"mutation","ephemeral":1}}}"#] {
-            assert!(parse(bad).expect_err(&String::from_utf8_lossy(bad)).contains(".ephemeral"), "only a mutation is ephemeral, with a boolean");
+        let ops = parse(br#"{"operations":{"frame":{"kind":"mutation","ephemeral":true},"add":{"kind":"mutation","ephemeral":false},"live":{"kind":"job","ephemeral":true}}}"#).unwrap().operations;
+        assert!(ops["frame"].ephemeral && !ops["add"].ephemeral && ops["live"].ephemeral, "mutations and jobs may be ephemeral");
+        for bad in [&br#"{"operations":{"q":{"kind":"query","ephemeral":true}}}"#[..], br#"{"operations":{"m":{"kind":"mutation","ephemeral":1}}}"#] {
+            assert!(parse(bad).expect_err(&String::from_utf8_lossy(bad)).contains(".ephemeral"), "only a mutation or job is ephemeral, with a boolean");
         }
         assert_eq!(m.meta.unwrap().title.as_deref(), Some("T"));
         assert_eq!(m.ignored, vec!["visibility", "editors"]);

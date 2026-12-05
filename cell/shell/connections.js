@@ -635,7 +635,14 @@ export function createConnections({ api, el, section, named, seg, computer, getA
                 grantBtn.disabled = false;
               }
             };
-            appsBlock.append(form);
+            const scopeNote = el(
+              "p",
+              "muted",
+              `Lending gives this private app (Only you) access to your connected ${p.title} account across ${p.title}'s APIs. Shared or link-visible apps are hidden until set to Only you.`,
+            );
+            appsBlock.append(form, scopeNote);
+          } else {
+            appsBlock.append(el("p", "muted", "Only your private (Only you) apps can be lent a connected account."));
           }
         }
         inner.append(appsBlock);
