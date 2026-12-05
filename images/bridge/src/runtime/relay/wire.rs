@@ -256,6 +256,12 @@ pub fn going_idle_ack() -> String {
     line(json!({ "type": "going_idle_ack" }))
 }
 
+/// Per-agent owner-scoped Brains / Session Archive roster written by
+/// `hermes-boot` and read by Relay only on turns asked by the agent's owner
+/// (never baked into global `agent.system_prompt` or shown in third-party
+/// rooms / non-owner turns; FIN-960).
+pub const BRAINS_FILE: &str = "brains.txt";
+
 /// An agent's profile's directory, under Hermes' home: its sessions
 /// (`state.db`) and the rest of its memory.
 pub fn profile_dir(home: &std::path::Path, agent_fragment: &str) -> std::path::PathBuf {

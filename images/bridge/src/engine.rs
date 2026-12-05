@@ -564,6 +564,12 @@ pub struct ChatView {
     /// while open: docs/api.md, "An agent's doors"): `telegram`, …. None for
     /// any other chat, and from a platform before the row said it.
     pub door: Option<String>,
+    /// True when any member row of the chat carries a connector door binding
+    /// (including another same-owner agent's door).
+    pub any_door: bool,
+    /// True only when a fresh status check confirmed `visibility == "members"`
+    /// (never `link`, `public`, or a stale cache after a failed refresh).
+    pub private: bool,
 }
 
 impl ChatView {
@@ -2201,6 +2207,14 @@ impl Engine {
             }
             _ => None,
         };
+        let owner_only = self.views.get(&self.state.turns[id].fragment).is_some_and(|v| {
+            v.private
+                && v.door.is_none()
+                && !v.any_door
+                && !v.people.is_empty()
+                && v.people.iter().all(|p| p == &a.owner)
+                && v.agents.iter().all(|ag| self.agents.iter().any(|x| x.identity == *ag && x.owner == a.owner))
+        });
         let t = self.state.turns.get_mut(id).expect("checked");
         let start = TurnStart {
             turn: id.to_string(),
@@ -2230,6 +2244,7 @@ impl Engine {
                 Some(before) => format!("{line}\n{before}"),
                 None => line.clone(),
             }),
+            owner_only,
         };
         crate::ev!("turn.handed", { "turn": id, "agent": agent, "fragment": t.fragment, "command": t.command, "runtime": runtime });
         self.handed.insert(id.to_string(), runtime.clone());

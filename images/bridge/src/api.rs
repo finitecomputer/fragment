@@ -283,6 +283,9 @@ pub struct FragmentEntry {
     /// titles an agent fragment so); empty when it has none.
     #[serde(default)]
     pub title: String,
+    /// Whether the caller archived this fragment out of their active lists.
+    #[serde(default)]
+    pub archived: bool,
 }
 
 /// A fragment name's label: `todo` of `todo--k3x9` (decision 47).
@@ -700,6 +703,17 @@ impl Api {
         self.json(Method::GET, &format!("/api/f/{}/status", name(fragment)?), Some(agent), None).await
     }
 
+    /// `GET /api/f/{name}/status` → `visibility` (`"members"`, `"link"`, or `"public"`).
+    pub async fn visibility(&self, agent: &str, fragment: &str) -> Result<String, ApiError> {
+        #[derive(Deserialize)]
+        struct S {
+            #[serde(default)]
+            visibility: String,
+        }
+        let s: S = self.json(Method::GET, &format!("/api/f/{}/status", name(fragment)?), Some(agent), None).await?;
+        Ok(s.visibility)
+    }
+
     /// `GET /api/f/{name}/channels`.
     pub async fn channels(&self, agent: &str, fragment: &str) -> Result<Vec<ChannelInfo>, ApiError> {
         #[derive(Deserialize)]
@@ -904,6 +918,18 @@ impl Api {
         Ok(a.fragments)
     }
 
+    /// `GET /api/fragments?for=&archived=false`: unarchived fragments the agent
+    /// reaches acting for `person`, filtered server-side before personal view
+    /// fields are stripped (FIN-960).
+    pub async fn fragments_active_for(&self, agent: &str, person: &str) -> Result<Vec<FragmentEntry>, ApiError> {
+        #[derive(Deserialize)]
+        struct A {
+            fragments: Vec<FragmentEntry>,
+        }
+        let a: A = self.json(Method::GET, &format!("/api/fragments?for={}&archived=false", encode(person)), Some(agent), None).await?;
+        Ok(a.fragments)
+    }
+
     /// `POST /api/fragments?for= {name, template, title}`: a fragment made
     /// by its name in full for `person` (the agent's owner: theirs, billed to
     /// them, the agent its maker and an editor, which the platform tells it
@@ -1018,7 +1044,7 @@ mod tests {
     use super::*;
 
     fn listed(name: &str, kind: &str, owned: bool) -> FragmentEntry {
-        FragmentEntry { name: name.into(), role: "editor".into(), kind: kind.into(), owned, title: String::new() }
+        FragmentEntry { name: name.into(), role: "editor".into(), kind: kind.into(), owned, title: String::new(), archived: false }
     }
 
     /// Valid: the chat its owner owns labelled `<label>-chat`, whatever its

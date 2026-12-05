@@ -1005,6 +1005,59 @@ async fn team_of(api: &Api, agents: &[Agent], home: &Path) -> (Vec<Result<fragme
     (faces, team)
 }
 
+/// The active Brains and Session Archive each Hermes agent can read acting for
+/// its owner (`GET /api/fragments?for=&archived=false`; FIN-960). On a
+/// transient read error, keeps the agent's previously known roster (or omits
+/// it so any existing `brains.txt` from a previous boot stays untouched).
+async fn brains_of(api: &Api, agents: &[Agent], prev: &BTreeMap<String, hermes::Brains>) -> BTreeMap<String, hermes::Brains> {
+    let hermes_agents = agents::hermes(agents);
+    let lists = futures_util::future::join_all(hermes_agents.iter().map(|a| api.fragments_active_for(&a.fragment, &a.owner))).await;
+    let mut out = BTreeMap::new();
+    for (a, list) in hermes_agents.iter().zip(lists) {
+        match list {
+            Ok(entries) => {
+                out.insert(a.fragment.clone(), hermes::Brains::from_fragments(&entries));
+            }
+            // Definitive auth/not-found refusal: clear any stale roster on disk.
+            Err(e) if e.status().is_some_and(|s| matches!(s, 401 | 403 | 404)) => {
+                out.insert(a.fragment.clone(), hermes::Brains::default());
+            }
+            // Transient network/5xx error: keep prior roster (or leave disk untouched).
+            Err(_) => {
+                if let Some(kept) = prev.get(&a.fragment) {
+                    out.insert(a.fragment.clone(), kept.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Write (or remove when empty) each Hermes agent's owner-only `brains.txt`
+/// roster inside its profile dir so Relay can attach it strictly on owner-only
+/// chat turns. Agents whose fetch hit a transient error reuse their prior
+/// in-memory roster when available (or are skipped when none exists so prior
+/// disk files stay intact); definitive 401/403/404 refusals produce an empty
+/// roster so stale `brains.txt` files are removed.
+fn write_brains_all(home: &Path, ids: Option<(u32, u32)>, agents: &[Agent], brains: &BTreeMap<String, hermes::Brains>) {
+    for a in agents::hermes(agents) {
+        let Some(roster) = brains.get(&a.fragment) else {
+            continue;
+        };
+        let dir = hermes::profile_dir(home, &a.fragment);
+        if !dir.is_dir() {
+            continue;
+        }
+        let path = dir.join(hermes::BRAINS_FILE);
+        let text = hermes::told_brains(roster);
+        if text.is_empty() {
+            let _ = std::fs::remove_file(&path);
+        } else if std::fs::read_to_string(&path).ok().as_deref() != Some(text.as_str()) {
+            write_whole(&path, &text, ids);
+        }
+    }
+}
+
 /// Each agent's profile at a boot, all at once (each is a directory of its
 /// own, and its reads are its own), and the profiles of agents that left
 /// this computer retired: moved aside, never deleted. Only a boot retires
@@ -1656,7 +1709,8 @@ async fn boot_main() {
     let (screen_idle_ms, screen_idle_every_ms) = desktop::idle_bounds(env("HERMES_BOOT_SCREEN_IDLE_MS").as_deref());
     // each agent's route, in the gateway's config (bots.rs, `profile_routes`),
     // and every agent as its teammates' (whatever runs it), read together
-    let (routed, (_, mut team)) = tokio::join!(route_chats(&api, &hermes_agents), team_of(&api, &agents, &home));
+    let no_brains = BTreeMap::new();
+    let (routed, (_, mut team), mut brains) = tokio::join!(route_chats(&api, &hermes_agents), team_of(&api, &agents, &home), brains_of(&api, &agents, &no_brains));
     let routes = bots::profile_routes(&hermes_agents, &routed);
     let managed = hermes::managed_config(&lean, card_timeout_s) + &routes;
     std::fs::write("/etc/hermes/config.yaml", managed).unwrap_or_else(|e| fail(&format!("/etc/hermes/config.yaml: {e}")));
@@ -1674,6 +1728,7 @@ async fn boot_main() {
     // config changes. What it holds is installed off the boot's path.
     managed_dir();
     profiles(&api, &hermes_agents, &home, ids, &route, &credential_env, &team).await;
+    write_brains_all(&home, ids, &agents, &brains);
     ev!("boot.configured", { "agents": agents.len(), "ms": t0.elapsed().as_millis() as u64 });
 
     match tokio::time::timeout(Duration::from_millis(END_PREVIOUS_LIFE_MS_MAX), ending).await {
@@ -1854,6 +1909,10 @@ async fn boot_main() {
                         let change = agents::diff(&agents::hermes(&agents), &agents::hermes(&now));
                         if !change.is_empty() || agents::ready_file(&now, &restored) != ready_now {
                             (ready_now, published) = follow_agents(&api, &change, &now, &restoring, &home, ids, &route, &credential_env, &team).await;
+                            if !change.added.is_empty() {
+                                brains = brains_of(&api, &now, &brains).await;
+                                write_brains_all(&home, ids, &now, &brains);
+                            }
                         } else {
                             published = restored;
                         }
@@ -1869,17 +1928,18 @@ async fn boot_main() {
                 }
             }
             // each agent's model, as its owner last picked it (agent.json),
-            // and its name, as it or its owner last named it
+            // its name, its teammates, and its accessible brains (FIN-960)
             if last_models.elapsed() >= Duration::from_millis(models_every) {
                 last_models = Instant::now();
-                // and its teammates, as they are named and doing now
-                let faces;
-                (faces, team) = team_of(&api, &agents, &home).await;
+                let (faces, new_team);
+                ((faces, new_team), brains) = tokio::join!(team_of(&api, &agents, &home), brains_of(&api, &agents, &brains));
+                team = new_team;
                 for (a, face) in agents.iter().zip(&faces).filter(|(a, _)| agents::of_hermes(a)) {
                     let dir = hermes::profile_dir(&home, &a.fragment);
                     write_config(&api, a, &dir, ids, &route, &credential_env, high_on, face, &team).await;
                     write_identity(a, &dir, ids, face);
                 }
+                write_brains_all(&home, ids, &agents, &brains);
             }
             if last_sync.elapsed() > Duration::from_millis(sync_every) {
                 last_sync = Instant::now();
