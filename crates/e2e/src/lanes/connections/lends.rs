@@ -389,7 +389,7 @@ pub(super) fn lends(s: &mut Suite, api: &Api) -> Result<()> {
             let before_ui = b.eval(
                 &page,
                 &format!(
-                    "(() => {{ const root = document.querySelector('{card} .provider-app-lends'); if (!root) return null; return {{ lends: [...root.querySelectorAll('.provider-app-lend')].map((r) => r.textContent), apps: [...root.querySelectorAll('.provider-lend-pick option')].map((o) => o.value) }}; }})()"
+                    "(() => {{ const root = document.querySelector('{card} .provider-app-lends'); if (!root) return null; return {{ lends: [...root.querySelectorAll('.provider-app-lend')].map((r) => r.textContent), apps: [...root.querySelectorAll('.provider-lend-pick option')].map((o) => o.value), note: root.querySelector('p.muted')?.textContent ?? '' }}; }})()"
                 ),
             )?;
             if let Ok(dir) = std::env::var("FRAGMENT_FIN1101_SHOTS") {
@@ -422,9 +422,13 @@ pub(super) fn lends(s: &mut Suite, api: &Api) -> Result<()> {
             let revoked_ui = b.until(&page, &format!("document.querySelector('{card} dialog.provider-sheet')?.open && !document.querySelector('{card} [data-action=unlend][data-app={excl2:?}][data-key=CAL_TOKEN]')"), wait);
             let after_api = api.signed(&ada, "GET", &format!("/api/connections/lends?app={excl2}"), None)?;
             let life_label = life_app.split("--").next().unwrap_or(&life_app);
+            let note_ok = before_ui["note"]
+                .as_str()
+                .is_some_and(|n| n.contains("E2e Oauth") && !n.contains("undefined"));
             s.ok(
                 "Settings -> Connections sheet shows active app lends, lends to an owned private app, and revokes it in real Chrome",
                 opened
+                    && note_ok
                     && before_ui["lends"].as_array().is_some_and(|l| l.iter().any(|x| x.as_str().is_some_and(|t| t.contains(life_label) && t.contains("{{API_KEY}}"))))
                     && before_ui["apps"].as_array().is_some_and(|a| a.iter().any(|x| x == &excl2))
                     && lent_ui
