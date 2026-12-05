@@ -29,10 +29,11 @@ code, .mono { font-family: ui-monospace, monospace; font-size: .9em; }
 section h2 { font-size: 1rem; margin: 1rem 0 .25rem; }
 .quiet { opacity: .6; font-size: .85rem; }
 .why { max-width: 40rem; overflow-wrap: break-word; }
+[hidden] { display: none !important; }
 textarea { font: inherit; padding: .35rem .5rem; resize: vertical; }
 .notify-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(18rem, 1fr); gap: 1rem; align-items: start; margin: .75rem 0 1rem; }
 @media (max-width: 900px) { .notify-grid { grid-template-columns: 1fr; } }
-.notify-form { display: flex; flex-direction: column; align-items: stretch; gap: .6rem; margin: 0; border: 1px solid #8884; border-radius: .6rem; padding: .85rem; }
+.notify-form { display: flex; flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: .6rem; margin: 0; border: 1px solid #8884; border-radius: .6rem; padding: .85rem; }
 .notify-row { display: grid; grid-template-columns: repeat(auto-fit, minmax(9rem, 1fr)); gap: .55rem; }
 .notify-field { display: flex; flex-direction: column; gap: .2rem; min-width: 0; }
 .notify-field > span { font-size: .78rem; opacity: .7; }
