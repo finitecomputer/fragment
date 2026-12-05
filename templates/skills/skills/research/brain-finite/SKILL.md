@@ -141,12 +141,17 @@ lands whole or not at all (`fragment write <parent> --dir <folder>
 from the parent's files (`fragment read`) before writing again.
 
 Synthesis publishes to the parent's audience: keep it inside every
-child's, including owners and agents. If a child becomes unreadable, mark dependent pages
-stale or withdrawn; never regenerate from cached copies. Withdraw content
-that should no longer be disclosed. Old git history cannot be recalled.
-Search the parent and its children as one, as the reader (`fragment search
-"<q>" --in <parent>,<children>`), reporting any brain it could not search.
-The parent's browser searches its own pages.
+child's, including owners and agents. Keep parent `wiki/` pages as thin
+routing maps pointing down to child `wiki/` and `raw/` pages rather than
+copying child detail upward. If a child becomes unreadable, mark dependent
+pages stale or withdrawn; never regenerate from cached copies. Withdraw
+content that should no longer be disclosed. Old git history cannot be
+recalled. Search the parent and its listed children as one, as the reader
+(`fragment search "<q>" --in <parent>`, which automatically expands
+`datasets/sources.json`; pass `--no-children` for the parent alone),
+reporting any brain it could not search, and flagging live child drift
+against `datasets/incorporated.json`. The parent's own browser page
+searches only its own pages.
 
 ## Rules
 

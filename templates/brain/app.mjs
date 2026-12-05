@@ -48,6 +48,13 @@ import { SECTIONS_MAX, linkWords, sections, stem } from "./applib/sections.mjs";
 // The index's shape: a brain whose index is another rebuilds it from its files.
 // 2: a section's wiki links as their words (FIN-367)
 const FORMAT = "brain-index-2";
+// One-time dataset scan version for parent-brain manifests (sources/incorporated).
+const META_VERSION = "1";
+// At most 31 child fragments alongside this fragment (IN_MAX = 32).
+const SEARCH_WITH_MAX = 31;
+const NAME_MAX_BYTES = 63;
+const FRAGMENT_NAME = /^[a-z0-9](?:[a-z0-9]|-(?=[a-z0-9]))*--[a-km-np-z2-9]{4}$/;
+const SHA_HEX = /^[0-9a-f]{40}$/i;
 // Capability calls (`this.files`, `this.searchIndex`) one call into the
 // app may make: one subrequest each (measured on a preview, 2026-11-01).
 // The platform once held a call to 50 subrequests, which Cloudflare counts
@@ -96,6 +103,15 @@ const hidden = (p) =>
   p.startsWith(".") || p.includes("/.") || p.includes(".conflict-");
 // what search reads: markdown, but neither a wiki's instructions nor _index.md (which the platform hides)
 const indexable = (p) => /\.(md|markdown)$/i.test(p) && !hidden(p) && !/(^|\/)(AGENTS|_index)\.md$/i.test(p);
+// parent-brain dataset manifests kept in SQLite (never sent to searchIndex)
+const metaKind = (p) => {
+  if (hidden(p)) return null;
+  const m = /(?:^|\/)datasets\/(sources|incorporated)\.json$/i.exec(p);
+  return m ? m[1].toLowerCase() : null;
+};
+const tracked = (p) => indexable(p) || metaKind(p) !== null;
+const validFragmentName = (s) => typeof s === "string" && s.length <= NAME_MAX_BYTES && FRAGMENT_NAME.test(s);
+const validSha = (s) => typeof s === "string" && SHA_HEX.test(s);
 const wikiOf = (p) => (p.includes("/") ? p.slice(0, p.indexOf("/")) : "");
 const editor = (role) => role === "editor" || role === "owner";
 const NOTHING_DONE = Object.freeze({ indexed: 0, unchanged: 0, removed: 0, skipped: 0, stale: 0 });
@@ -120,6 +136,38 @@ function clip(text, max) {
 // Text as the index takes it: no control characters but newlines and tabs.
 const clean = (text) => String(text).replace(/\r\n?/g, "\n").replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "");
 const wikiField = (path) => clip(clean(wikiOf(path)), FIELD_MAX_BYTES);
+
+function parseSources(text) {
+  try {
+    const parsed = JSON.parse(text);
+    if (!Array.isArray(parsed)) return [];
+    const names = new Set();
+    for (const item of parsed) {
+      if (validFragmentName(item?.fragment)) names.add(item.fragment);
+    }
+    return [...names].sort().slice(0, SEARCH_WITH_MAX);
+  } catch {
+    return [];
+  }
+}
+
+function parseIncorporated(text) {
+  try {
+    const parsed = JSON.parse(text);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out = {};
+    for (const name of Object.keys(parsed).sort()) {
+      if (!validFragmentName(name)) continue;
+      const rev = parsed[name]?.revision;
+      if (!validSha(rev)) continue;
+      out[name] = rev.toLowerCase();
+      if (Object.keys(out).length >= SEARCH_WITH_MAX) break;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
 
 // A page as its index's source: its sections, each with the headings above
 // it as context, its wiki a field (a search narrows by it).
@@ -148,6 +196,7 @@ export class App extends DurableObject {
       ctx.storage.transactionSync(() => {
         sql.exec("DROP TABLE IF EXISTS sections");
         sql.exec("DROP TABLE IF EXISTS pages");
+        sql.exec("DROP TABLE IF EXISTS meta_files");
         sql.exec("DROP TABLE IF EXISTS dirty");
         this.#set("format", FORMAT);
         this.#set("full", "1");
@@ -160,6 +209,8 @@ export class App extends DurableObject {
     sql.exec(`CREATE TABLE IF NOT EXISTS pages (
       path TEXT PRIMARY KEY, wiki TEXT NOT NULL, title TEXT NOT NULL, hash TEXT NOT NULL,
       bytes INTEGER NOT NULL, sections INTEGER NOT NULL, skipped TEXT, at INTEGER NOT NULL)`);
+    // parent-brain manifests parsed from */datasets/{sources,incorporated}.json
+    sql.exec("CREATE TABLE IF NOT EXISTS meta_files (path TEXT PRIMARY KEY, kind TEXT NOT NULL, data TEXT NOT NULL)");
   }
 
   #get(k) {
@@ -247,7 +298,7 @@ export class App extends DurableObject {
   // when main moved or its last run did not succeed. Its answer says so.
   mark({ paths = [], full = false }, call) {
     const gen = this.#bump("gen");
-    const mine = paths.filter(indexable);
+    const mine = paths.filter(tracked);
     for (const p of mine) this.#dirty(p, gen);
     const may = editor(call.role);
     if (full && may) this.#set("full", "1");
@@ -269,6 +320,7 @@ export class App extends DurableObject {
     if (until > Date.now()) return { ...NOTHING_DONE, claimed: 0, pending: this.#pending(), wait: until - Date.now() };
     if (until) this.#unset("waiting");
     if (this.#get("full") !== null) await this.#markAll();
+    else if (this.#get("meta_v") !== META_VERSION) await this.#scanMeta();
     const now = Date.now();
     const by = crypto.randomUUID();
     const rows = sql.exec(
@@ -290,16 +342,31 @@ export class App extends DurableObject {
     return { ...done, claimed: rows.length, pending: this.#pending(), wait: 0 };
   }
 
-  // A full pass: every markdown file at main, and every page that left it.
+  // A full pass: every markdown file and dataset manifest at main, and every entry that left it.
   async #markAll() {
-    const listed = (await this.files.list("")).map((f) => f.path).filter(indexable);
+    const listed = (await this.files.list("")).map((f) => f.path).filter(tracked);
     const sql = this.ctx.storage.sql;
     this.ctx.storage.transactionSync(() => {
       const gen = this.#bump("gen");
       const have = new Set(listed);
-      const gone = sql.exec("SELECT path FROM pages").toArray().map((r) => r.path).filter((p) => !have.has(p));
-      for (const p of [...listed, ...gone]) this.#dirty(p, gen);
+      const gonePages = sql.exec("SELECT path FROM pages").toArray().map((r) => r.path).filter((p) => !have.has(p));
+      const goneMeta = sql.exec("SELECT path FROM meta_files").toArray().map((r) => r.path).filter((p) => !have.has(p));
+      for (const p of [...listed, ...gonePages, ...goneMeta]) this.#dirty(p, gen);
       this.#unset("full");
+      this.#set("meta_v", META_VERSION);
+    });
+  }
+
+  // One-time backfill for existing brains: scan dataset manifests without re-indexing markdown.
+  async #scanMeta() {
+    const listed = (await this.files.list("")).map((f) => f.path).filter((p) => metaKind(p) !== null);
+    const sql = this.ctx.storage.sql;
+    this.ctx.storage.transactionSync(() => {
+      const gen = this.#bump("gen");
+      const have = new Set(listed);
+      const gone = sql.exec("SELECT path FROM meta_files").toArray().map((r) => r.path).filter((p) => !have.has(p));
+      for (const p of [...listed, ...gone]) this.#dirty(p, gen);
+      this.#set("meta_v", META_VERSION);
     });
   }
 
@@ -347,6 +414,8 @@ export class App extends DurableObject {
   // lapsed), that batch decides, and the fences keep this one's effects
   // from landing over its.
   async #index({ path, gen }, by) {
+    const kind = metaKind(path);
+    if (kind !== null) return this.#indexMeta({ path, gen }, by, kind);
     const sql = this.ctx.storage.sql;
     const prior = sql.exec("SELECT hash FROM pages WHERE path = ?", path).toArray()[0] ?? null;
     const listed = indexable(path) ? ((await this.files.list(path)).find((f) => f.path === path) ?? null) : null;
@@ -398,6 +467,65 @@ export class App extends DurableObject {
       if (outcome !== "held") this.#bump("writes");
       return told;
     });
+  }
+
+  async #indexMeta({ path, gen }, by, kind) {
+    const sql = this.ctx.storage.sql;
+    const listed = (await this.files.list(path)).find((f) => f.path === path) ?? null;
+    const large = listed !== null && (listed.blob === true || listed.size > PAGE_MAX_BYTES);
+    const bytes = listed && !large ? await this.files.readBytes(path) : null;
+    let data = null;
+    if (listed !== null) {
+      const text = bytes ? new TextDecoder().decode(bytes) : "";
+      data = JSON.stringify(kind === "sources" ? parseSources(text) : parseIncorporated(text));
+    }
+    return this.ctx.storage.transactionSync(() => {
+      const row = sql.exec("SELECT gen, by FROM dirty WHERE path = ?", path).toArray()[0];
+      if (row?.by !== by) return "unchanged";
+      if (row.gen === gen) sql.exec("DELETE FROM dirty WHERE path = ?", path);
+      else sql.exec("UPDATE dirty SET claimed = NULL, by = NULL WHERE path = ?", path);
+      const prior = sql.exec("SELECT data FROM meta_files WHERE path = ?", path).toArray()[0] ?? null;
+      if (data === null) {
+        if (prior === null) return "unchanged";
+        sql.exec("DELETE FROM meta_files WHERE path = ?", path);
+        return "removed";
+      }
+      if (prior?.data === data) return "unchanged";
+      sql.exec(
+        "INSERT INTO meta_files (path, kind, data) VALUES (?, ?, ?) ON CONFLICT (path) DO UPDATE SET kind = excluded.kind, data = excluded.data",
+        path, kind, data,
+      );
+      return "indexed";
+    });
+  }
+
+  #metaSummary() {
+    const rows = this.ctx.storage.sql.exec("SELECT kind, data FROM meta_files ORDER BY path").toArray();
+    const sources = new Set();
+    const pins = {};
+    for (const row of rows) {
+      let parsed;
+      try {
+        parsed = JSON.parse(row.data);
+      } catch {
+        continue;
+      }
+      if (row.kind === "sources" && Array.isArray(parsed)) {
+        for (const name of parsed) {
+          if (validFragmentName(name)) sources.add(name);
+        }
+      } else if (row.kind === "incorporated" && parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        for (const [name, rev] of Object.entries(parsed)) {
+          if (validFragmentName(name) && validSha(rev)) pins[name] = rev.toLowerCase();
+        }
+      }
+    }
+    const search_with = [...sources].sort().slice(0, SEARCH_WITH_MAX);
+    const incorporated_pins = {};
+    for (const name of Object.keys(pins).sort().slice(0, SEARCH_WITH_MAX)) {
+      incorporated_pins[name] = pins[name];
+    }
+    return { search_with, incorporated_pins };
   }
 
   // ---- what agents and pages ask ----
@@ -455,7 +583,8 @@ export class App extends DurableObject {
             : left_out > 0
               ? `${plural(pages, "page")} searchable, ${left_out} left out`
               : `${plural(pages, "page")}, all searchable`;
-    return {
+    const { search_with, incorporated_pins } = this.#metaSummary();
+    const answer = {
       line,
       busy: pending > 0,
       format: FORMAT,
@@ -469,6 +598,9 @@ export class App extends DurableObject {
       skipped: skipped.map((r) => ({ path: r.path, why: r.skipped })),
       index: { chunks: index.chunks, chunks_split: index.chunks_split, chunks_max: index.chunks_max, semantic: index.semantic },
     };
+    if (search_with.length > 0) answer.search_with = search_with;
+    if (Object.keys(incorporated_pins).length > 0) answer.incorporated_pins = incorporated_pins;
+    return answer;
   }
 
   // The brain's AGENTS.md, for an agent with the CLI.
