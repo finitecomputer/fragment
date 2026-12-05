@@ -43,13 +43,14 @@ import {
 } from "./schedules-cron.js";
 import {
   formatEventTimeRange,
+  invokeCalendarOp,
   isBandEvent,
   isUtcDayAligned,
   layoutTimedEvents,
   normalizeCalendars,
   normalizeEvents,
-  opId,
   parseAllDayRange,
+  parseAttendeesInput,
   parseCalendarSource,
   parseLocalDateTimeInput,
   spanAcrossDays,
@@ -398,15 +399,16 @@ export function createSchedulesPage(page, h) {
   }
 
   async function loadCalendarSource(name, parsed, mine) {
-    const at = `/api/f/${h.seg(name)}`;
     const vis = visibleRange();
+    const kinds = parsed.kinds ?? { calendars: "query", events: "query", add: "mutation", change: "mutation", remove: "mutation" };
     try {
-      const calRes = await h.api("POST", `${at}/ops/calendars`, { id: opId("cals"), input: {} });
+      const calRes = await invokeCalendarOp(h.api, h.seg, name, "calendars", {}, kinds.calendars);
       if (mine !== visit) return;
       const { calendars, capabilities } = normalizeCalendars(name, calRes, parsed.ops);
       const entry = {
         fragment: name,
         ops: parsed.ops,
+        kinds,
         calendars,
         capabilities,
         events: calendarSources.get(name)?.events ?? [],
@@ -416,7 +418,7 @@ export function createSchedulesPage(page, h) {
       calendarSources.set(name, entry);
       render();
 
-      const evRes = await h.api("POST", `${at}/ops/events`, { id: opId("evs"), input: { from: vis.from, to: vis.to } });
+      const evRes = await invokeCalendarOp(h.api, h.seg, name, "events", { from: vis.from, to: vis.to }, kinds.events);
       if (mine !== visit) return;
       const cur = calendarSources.get(name);
       if (!cur) return;
@@ -427,7 +429,7 @@ export function createSchedulesPage(page, h) {
       if (mine !== visit) return;
       const existing = calendarSources.get(name);
       if (existing) existing.failed = true;
-      else calendarSources.set(name, { fragment: name, ops: parsed.ops, calendars: [], capabilities: parsed.ops, events: [], loadedRange: null, failed: true });
+      else calendarSources.set(name, { fragment: name, ops: parsed.ops, kinds, calendars: [], capabilities: parsed.ops, events: [], loadedRange: null, failed: true });
       render();
     }
   }
@@ -437,9 +439,8 @@ export function createSchedulesPage(page, h) {
     if (!src) return;
     const vis = visibleRange();
     if (!force && src.loadedRange && vis.from >= src.loadedRange.from && vis.to <= src.loadedRange.to) return;
-    const at = `/api/f/${h.seg(name)}`;
     try {
-      const evRes = await h.api("POST", `${at}/ops/events`, { id: opId("evs"), input: { from: vis.from, to: vis.to } });
+      const evRes = await invokeCalendarOp(h.api, h.seg, name, "events", { from: vis.from, to: vis.to }, src.kinds?.events ?? "query");
       if (mine !== visit) return;
       const cur = calendarSources.get(name);
       if (!cur) return;
@@ -541,6 +542,7 @@ export function createSchedulesPage(page, h) {
       endDate: toLocalDateInput(startMs),
       location: "",
       notes: "",
+      attendees: "",
       busy: false,
       error: null,
     };
@@ -563,6 +565,7 @@ export function createSchedulesPage(page, h) {
       endDate: toLocalDateInput(Math.max(ev.start, ev.end - 1), utcDay),
       location: ev.location || "",
       notes: ev.notes || "",
+      attendees: Array.isArray(ev.attendees) ? ev.attendees.join(", ") : "",
       busy: false,
       error: null,
     };
@@ -610,13 +613,15 @@ export function createSchedulesPage(page, h) {
     ed.busy = true;
     ed.error = null;
     render();
-    const at = `/api/f/${h.seg(source)}`;
+    const srcKinds = calendarSources.get(source)?.kinds;
+    const attendees = parseAttendeesInput(ed.attendees ?? "");
     try {
       if (ed.mode === "create") {
         const input = { calendar, title, start, end, allDay: !!ed.allDay };
         if (ed.location.trim()) input.location = ed.location.trim();
         if (ed.notes.trim()) input.notes = ed.notes.trim();
-        await h.api("POST", `${at}/ops/add`, { id: opId("add"), input });
+        if (attendees.length) input.attendees = attendees;
+        await invokeCalendarOp(h.api, h.seg, source, "add", input, srcKinds?.add ?? "mutation");
       } else {
         const input = {
           id: ed.event.id,
@@ -627,8 +632,9 @@ export function createSchedulesPage(page, h) {
           allDay: !!ed.allDay,
           location: ed.location.trim(),
           notes: ed.notes.trim(),
+          attendees,
         };
-        await h.api("POST", `${at}/ops/change`, { id: opId("chg"), input });
+        await invokeCalendarOp(h.api, h.seg, source, "change", input, srcKinds?.change ?? "mutation");
       }
       openEditor = null;
       await refreshOneSourceEvents(source, visit, true);
@@ -647,9 +653,9 @@ export function createSchedulesPage(page, h) {
     busyKey = ev.key;
     actionError = null;
     render();
-    const at = `/api/f/${h.seg(ev.source)}`;
+    const srcKinds = calendarSources.get(ev.source)?.kinds;
     try {
-      await h.api("POST", `${at}/ops/remove`, { id: opId("rm"), input: { id: ev.id } });
+      await invokeCalendarOp(h.api, h.seg, ev.source, "remove", { id: ev.id }, srcKinds?.remove ?? "mutation");
       confirmDeleteEventKey = null;
       if (openEventKey === ev.key) openEventKey = null;
       await refreshOneSourceEvents(ev.source, visit, true);
@@ -1420,6 +1426,15 @@ export function createSchedulesPage(page, h) {
     setAttr(locIn, "aria-label", "Location");
     locIn.oninput = () => { ed.location = locIn.value; };
     form.append(locIn);
+
+    const attIn = el("input", "schedules-ev-input");
+    attIn.type = "text";
+    attIn.placeholder = "Invite attendees (comma-separated emails, optional)";
+    attIn.maxLength = 1000;
+    attIn.value = ed.attendees ?? "";
+    setAttr(attIn, "aria-label", "Attendees");
+    attIn.oninput = () => { ed.attendees = attIn.value; };
+    form.append(attIn);
 
     const notesIn = el("textarea", "schedules-ev-textarea");
     notesIn.placeholder = "Notes (optional)";

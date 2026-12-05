@@ -230,6 +230,10 @@ lists their templates:
 - `calendar`: a personal or shared calendar implementing the Calendar
   Source v1 contract (`docs/calendar-source.md`); overlays into Schedules
   automatically.
+- `google-calendar`: live Google Calendar connector implementing Calendar
+  Source v1 (`docs/calendar-source.md`) using a lent Google connection
+  (`GOOGLE_TOKEN`); reads and writes Google Calendar live without
+  mirroring events.
 - `board`: an agent's designs side by side on one live canvas: pages at
   desktop, tablet and phone widths, and screenshots; a frame you change
   redraws on every open board. Its README.md, "Making frames (for
@@ -241,7 +245,7 @@ lists their templates:
 
 `fragment create <name> --template T` makes one on the platform with no
 folder, from the platform's own templates: one of `blank`, `todo`,
-`inbox`, `calories`, `doc`, `calendar` is copied in as its first commit (`board`,
+`inbox`, `calories`, `doc`, `calendar`, `google-calendar` is copied in as its first commit (`board`,
 `notes`, `slides` are `new`'s and `init`'s alone); a blessed one, `agent`, `chat`, `brain`,
 `skills`, `sessions`, `telegram`, `simplex`, `slack`, runs the platform's current release and is named in its
 `fragment.json`. Either way `--title` gives it its own title, over the

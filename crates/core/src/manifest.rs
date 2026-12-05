@@ -521,9 +521,11 @@ fn files(v: &Value, m: &Manifest) -> Result<FilesDecl, String> {
     Ok(FilesDecl { page, home, status, graph })
 }
 
-/// `calendar: {version: 1}` (`CalendarDecl`, FIN-1100): requires `calendars`
-/// and `events` queries, and checks that any declared `add`, `change` or
-/// `remove` operation is a mutation so Schedules can offer synchronous edits.
+/// `calendar: {version: 1}` (`CalendarDecl`, FIN-1100 / FIN-1102): requires
+/// `calendars` and `events` as `query` or `job` operations (live external
+/// connectors use `job` + `job.fetch` without storing external events in
+/// SQLite), and checks that any declared `add`, `change` or `remove`
+/// operation is a `mutation` or `job`.
 fn calendar(v: &Value, m: &Manifest) -> Result<CalendarDecl, String> {
     let obj = v.as_object().ok_or("calendar must be an object: {\"version\": 1}")?;
     if let Some(k) = obj.keys().find(|k| k.as_str() != "version") {
@@ -535,15 +537,15 @@ fn calendar(v: &Value, m: &Manifest) -> Result<CalendarDecl, String> {
     };
     for op in ["calendars", "events"] {
         match m.operations.get(op) {
-            Some(d) if d.kind == OpKind::Query => {}
-            Some(_) => return Err(format!("calendar: operation {op} must be a query")),
-            None => return Err(format!("calendar: missing required query operation {op}")),
+            Some(d) if matches!(d.kind, OpKind::Query | OpKind::Job) => {}
+            Some(_) => return Err(format!("calendar: operation {op} must be a query or job")),
+            None => return Err(format!("calendar: missing required operation {op}")),
         }
     }
     for op in ["add", "change", "remove"] {
         if let Some(d) = m.operations.get(op) {
-            if d.kind != OpKind::Mutation {
-                return Err(format!("calendar: write operation {op} must be a mutation"));
+            if !matches!(d.kind, OpKind::Mutation | OpKind::Job) {
+                return Err(format!("calendar: write operation {op} must be a mutation or job"));
             }
         }
     }
@@ -1225,9 +1227,9 @@ mod tests {
         assert!(on_template(&own, &blessed).unwrap_err().contains("immutable"));
     }
 
-    /// Goal (FIN-1100): a fragment declaring `"calendar": {"version": 1}`
-    /// must declare `calendars` and `events` as queries, and any declared
-    /// `add`/`change`/`remove` as mutations; invalid versions, unknown keys,
+    /// Goal (FIN-1100 / FIN-1102): a fragment declaring `"calendar": {"version": 1}`
+    /// must declare `calendars` and `events` as queries or jobs, and any declared
+    /// `add`/`change`/`remove` as mutations or jobs; invalid versions, unknown keys,
     /// wrong op kinds, and overrides on blessed templates are refused.
     #[test]
     fn calendar_source_v1_validates_declaration_and_operations() {
@@ -1238,19 +1240,24 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rw.calendar, Some(CalendarDecl { version: 1 }));
+        let live_connector = parse(
+            br#"{"calendar":{"version":1},"operations":{"calendars":{"kind":"job"},"events":{"kind":"job"},"add":{"kind":"job"},"change":{"kind":"job"},"remove":{"kind":"job"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(live_connector.calendar, Some(CalendarDecl { version: 1 }));
         assert_eq!(parse(b"{}").unwrap().calendar, None);
 
         for (bad, why) in [
             (r#"{"calendar":true}"#, "must be an object"),
             (r#"{"calendar":{"version":2},"operations":{"calendars":{"kind":"query"},"events":{"kind":"query"}}}"#, "calendar.version"),
             (r#"{"calendar":{"version":1,"extra":true},"operations":{"calendars":{"kind":"query"},"events":{"kind":"query"}}}"#, "unknown key"),
-            (r#"{"calendar":{"version":1},"operations":{"calendars":{"kind":"query"}}}"#, "missing required query operation events"),
-            (r#"{"calendar":{"version":1},"operations":{"events":{"kind":"query"}}}"#, "missing required query operation calendars"),
-            (r#"{"calendar":{"version":1},"operations":{"calendars":{"kind":"mutation"},"events":{"kind":"query"}}}"#, "operation calendars must be a query"),
-            (r#"{"calendar":{"version":1},"operations":{"calendars":{"kind":"query"},"events":{"kind":"job"}}}"#, "operation events must be a query"),
-            (r#"{"calendar":{"version":1},"operations":{"calendars":{"kind":"query"},"events":{"kind":"query"},"add":{"kind":"job"}}}"#, "write operation add must be a mutation"),
-            (r#"{"calendar":{"version":1},"operations":{"calendars":{"kind":"query"},"events":{"kind":"query"},"change":{"kind":"query"}}}"#, "write operation change must be a mutation"),
-            (r#"{"calendar":{"version":1},"operations":{"calendars":{"kind":"query"},"events":{"kind":"query"},"remove":{"kind":"job"}}}"#, "write operation remove must be a mutation"),
+            (r#"{"calendar":{"version":1},"operations":{"calendars":{"kind":"query"}}}"#, "missing required operation events"),
+            (r#"{"calendar":{"version":1},"operations":{"events":{"kind":"query"}}}"#, "missing required operation calendars"),
+            (r#"{"calendar":{"version":1},"operations":{"calendars":{"kind":"mutation"},"events":{"kind":"query"}}}"#, "operation calendars must be a query or job"),
+            (r#"{"calendar":{"version":1},"operations":{"calendars":{"kind":"query"},"events":{"kind":"mutation"}}}"#, "operation events must be a query or job"),
+            (r#"{"calendar":{"version":1},"operations":{"calendars":{"kind":"query"},"events":{"kind":"query"},"add":{"kind":"query"}}}"#, "write operation add must be a mutation or job"),
+            (r#"{"calendar":{"version":1},"operations":{"calendars":{"kind":"query"},"events":{"kind":"query"},"change":{"kind":"query"}}}"#, "write operation change must be a mutation or job"),
+            (r#"{"calendar":{"version":1},"operations":{"calendars":{"kind":"query"},"events":{"kind":"query"},"remove":{"kind":"query"}}}"#, "write operation remove must be a mutation or job"),
         ] {
             let err = parse(bad.as_bytes()).unwrap_err();
             assert!(err.contains(why), "{bad}: {err}");
