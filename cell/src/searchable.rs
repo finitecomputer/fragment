@@ -51,16 +51,14 @@ use fragment_core::search_index as engine;
 use fragment_core::searchable as rules;
 use fragment_proto::search as wire;
 use fragment_proto::{ErrorCode, IdentityKind, Role};
-use futures_util::future::{join, join_all};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 use worker::*;
 
 use crate::error::{CellError, CellResult};
 use crate::fragment::{json_response, Caller, FragmentCell, MetaKey};
 use crate::models::{embedded, Embedding, InFragment};
-use crate::routed::Routed;
 use crate::search_index::{self as index, Wrote};
 
 /// Forgotten sources a pass deletes from the index, at most.
@@ -91,23 +89,6 @@ fn asker(caller: &Caller) -> Asker {
         Some(s) if s.identity.kind == IdentityKind::Agent => Asker { payer: s.identity.owner.clone(), agent: Some(s.identity.id.clone()) },
         Some(s) => Asker { payer: Some(s.identity.id.clone()), agent: None },
     }
-}
-
-fn check_peers(names: Vec<String>, skip: Option<&str>, max: usize) -> CellResult<Vec<String>> {
-    let mut out: Vec<String> = Vec::with_capacity(names.len());
-    for name in names {
-        if !fragment_proto::valid_fragment_name(&name) {
-            return Err(CellError::invalid(format!("fragments must be named in full, <label>--<suffix>, not {name:?}")));
-        }
-        if skip == Some(name.as_str()) || out.contains(&name) {
-            continue;
-        }
-        if out.len() >= max {
-            return Err(CellError::invalid(format!("at most {max} peer fragments")));
-        }
-        out.push(name);
-    }
-    Ok(out)
 }
 
 impl By<'_> {
@@ -429,140 +410,9 @@ impl FragmentCell {
 
     /// `POST __search` (a reader, from the fragment's own page, a share
     /// link's too): the sections that answer a question, as the API's
-    /// (FIN-372: the files view's search). When `also` names peer fragments,
-    /// fans out across this fragment and those peers as the signed-in caller
-    /// (an anonymous share-link visitor searches only this fragment and sees
-    /// peers as `denied`).
-    pub(crate) async fn search_page(&self, caller: &Caller, link: bool, q: wire::Query, also: Vec<String>) -> CellResult<Response> {
-        if also.is_empty() {
-            return self.search_found(By::Caller(caller), link, q, Question::Embed).await;
-        }
-        let facts = self.facts()?;
-        self.admit(&facts, caller, link, Role::Viewer)?;
-        let peers = check_peers(also, Some(&facts.name), wire::IN_MAX - 1)?;
-        if peers.is_empty() {
-            return self.search_found(By::Caller(caller), link, q, Question::Embed).await;
-        }
-        rules::check_query(&q).map_err(CellError::invalid)?;
-        let Some(who) = caller.signed.as_ref() else {
-            // Anonymous / share-link visitor: search only this fragment, never
-            // reach into or disclose peer fragments.
-            let mut own = self.search_found(By::Caller(caller), link, q, Question::Embed).await?;
-            let mut body: Value = serde_json::from_slice(&own.bytes().await?).unwrap_or_else(|_| json!({ "results": [], "semantic": "off", "indexed": false }));
-            if let Some(hits) = body.get_mut("results").and_then(Value::as_array_mut) {
-                for hit in hits {
-                    hit["fragment"] = json!(facts.name);
-                }
-            }
-            let own_state = if body["indexed"] == false { wire::Reached::NoIndex } else { wire::Reached::Searched };
-            let mut fragments = Vec::with_capacity(1 + peers.len());
-            fragments.push(wire::Asked { name: facts.name, state: own_state, message: None });
-            for peer in peers {
-                fragments.push(wire::Asked { name: peer, state: wire::Reached::Denied, message: None });
-            }
-            body["fragments"] = json!(fragments);
-            body["urls"] = json!({});
-            return json_response(&body);
-        };
-        let mut all = Vec::with_capacity(1 + peers.len());
-        all.push(facts.name.clone());
-        all.extend(peers);
-        let asked = wire::Across { q: q.q, fragments: all, limit: q.limit, mode: q.mode, fields: q.fields, after: q.after, before: q.before };
-        let limit = asked.limit.unwrap_or(wire::RESULTS_DEFAULT);
-        let vector = crate::across::question_vector(&self.env, self.cfg, who, &asked, &self.state).await?;
-        let space = vector.as_ref().map(|_| self.cfg.models.embeddings.search_space());
-        let semantic = vector.is_some();
-        let inner_query = fragment_core::across::query(&asked, Some(fragment_core::across::asked_limit(limit)));
-        let inner = json!(wire::Forwarded { query: inner_query.clone(), vector: vector.clone() }).to_string();
-        let own_fut = async {
-            let mut resp = self.search_found(By::Caller(caller), link, inner_query, Question::Given(vector)).await?;
-            Ok((resp.status_code(), resp.bytes().await?))
-        };
-        let peer_futs = join_all(asked.fragments[1..].iter().map(|name| crate::across::ask(&self.env, &caller.url, who, name, &inner)));
-        let (own_ans, peer_ans) = join(own_fut, peer_futs).await;
-        let mut answers = Vec::with_capacity(asked.fragments.len());
-        answers.push(own_ans);
-        answers.extend(peer_ans);
-        let mut merged = crate::across::merge_answers(&asked, limit, space.as_ref(), semantic, answers);
-        let mut urls = serde_json::Map::new();
-        if let Some(frags) = merged["fragments"].as_array() {
-            for f in frags {
-                if f["state"] == "searched" {
-                    if let Some(name) = f["name"].as_str().filter(|n| *n != facts.name) {
-                        urls.insert(name.to_string(), json!(self.peer_url(&caller.url, name)));
-                    }
-                }
-            }
-        }
-        merged["urls"] = Value::Object(urls);
-        json_response(&merged)
-    }
-
-    /// `POST __pins` (a reader, from the fragment's own page): live `main`
-    /// pins of peer fragments, checked as the signed-in caller via each peer's
-    /// `/api/status` (no LLM call; anonymous share-link visitors see `denied`).
-    pub(crate) async fn pins_page(&self, caller: &Caller, link: bool, fragments: Vec<String>) -> CellResult<Response> {
-        let facts = self.facts()?;
-        self.admit(&facts, caller, link, Role::Viewer)?;
-        let peers = check_peers(fragments, None, wire::IN_MAX)?;
-        let Some(who) = caller.signed.as_ref() else {
-            let mut pins = serde_json::Map::new();
-            for peer in peers {
-                pins.insert(peer, json!({ "state": "denied" }));
-            }
-            return json_response(&json!({ "pins": pins }));
-        };
-        let own_name = facts.name.clone();
-        let own_pin = facts.pin_main.clone();
-        let results = join_all(peers.iter().map(|peer| {
-            let peer = peer.clone();
-            let own_name = own_name.clone();
-            let own_pin = own_pin.clone();
-            async move {
-                if peer == own_name {
-                    let url = self.peer_url(&caller.url, &peer);
-                    return (peer, json!({ "state": "ok", "main": own_pin, "url": url }));
-                }
-                let routed = Routed { name: peer.clone(), url: caller.url.clone(), signed: Some(who.clone()), credential: None };
-                let entry = match routed.ask(&self.env, Method::Get, "/api/status", None, None).await {
-                    Ok(mut resp) => match resp.status_code() {
-                        200 => match resp.bytes().await.ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()) {
-                            Some(v) => {
-                                let main = v["pins"]["main"].as_str().map(str::to_string);
-                                let title = v["title"].as_str().map(str::to_string);
-                                let mut obj = json!({ "state": "ok", "main": main, "url": self.peer_url(&caller.url, &peer) });
-                                if let Some(t) = title {
-                                    obj["title"] = json!(t);
-                                }
-                                obj
-                            }
-                            None => json!({ "state": "failed" }),
-                        },
-                        // Collapse 401/403/404 to `denied` so __pins is not an
-                        // existence oracle for arbitrary candidate fragment names.
-                        401 | 403 | 404 => json!({ "state": "denied" }),
-                        _ => json!({ "state": "failed" }),
-                    },
-                    Err(_) => json!({ "state": "failed" }),
-                };
-                (peer, entry)
-            }
-        }))
-        .await;
-        let mut pins = serde_json::Map::new();
-        for (peer, entry) in results {
-            pins.insert(peer, entry);
-        }
-        json_response(&json!({ "pins": pins }))
-    }
-
-    fn peer_url(&self, arrived: &url::Url, peer: &str) -> String {
-        let origin = if arrived.host_str().and_then(|h| self.cfg.address_of_host(h)).is_some() {
-            self.cfg.outside_origin(peer)
-        } else {
-            self.cfg.origin(arrived, peer)
-        };
-        format!("{origin}/")
+    /// (FIN-372: the files view's search).
+    pub(crate) async fn search_page(&self, caller: &Caller, link: bool, q: wire::Query) -> CellResult<Response> {
+        self.search_found(By::Caller(caller), link, q, Question::Embed).await
     }
 
     /// `POST /search/asked` (a reader, by the platform's own route, which

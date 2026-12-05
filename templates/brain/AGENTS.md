@@ -137,16 +137,16 @@ Keep these ordinary files in the parent's wiki, for example executive/:
       [{"fragment":"research--k3x9","paths":["team/wiki/launch.md"]},
        {"fragment":"delivery--c3d4","paths":["team/wiki/launch.md"]}]
   The parent's index_status exposes these child names (search_with), so
-  both the parent's browser search and fragment search --in <parent>
-  automatically fan out across the parent and its listed children as
-  the reader (up to 32 fragments; --no-children searches the parent alone).
+  fragment search --in <parent> automatically fans out across the parent
+  and its listed children as the reader (up to 32 fragments; --no-children
+  searches the parent alone).
 - datasets/incorporated.json: the last successfully published revisions
   and page dependencies, keyed by child name:
       {"research--k3x9":{"revision":"<main SHA actually read>",
         "pages":["team/wiki/launch.md"],"outputs":["executive/wiki/launch.md"]}}
-  The parent's status line compares these pins live against each readable
-  child's current main commit and flags when child sources have moved
-  ahead or become unreadable (no refresh run needed to see drift).
+  The parent's index_status exposes these pins (incorporated_pins), and
+  fragment search --in <parent> compares them live against each readable
+  child's current main commit to flag drift with no refresh run needed.
 - wiki/launch.md: thin routing synthesis with status (current, stale or
   withdrawn), sources naming child, path and revision, and readable
   source links. Keep parent wiki/ pages as cross-child maps that point
@@ -200,10 +200,9 @@ extra fragments with --in <parent>,<child>). Its results are merged
 across the brains, each named by its fragment, and it says which brains
 it could not search (denied, no index). Reopen pages with the pin check
 before citing them. Search snippets, answers and the chat receiving them
-need the same audience check. The parent's browser search also fans out
-to listed children as the signed-in viewer (anonymous link visitors see
-only the parent's own pages). Child references and a parent's job confer
-no reader credentials.
+need the same audience check. The parent's browser search covers only
+its own synthesis (each fragment stays inside its own origin). Child
+references and a parent's job confer no reader credentials.
 
 ## Rules
 

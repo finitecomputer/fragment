@@ -149,9 +149,9 @@ content that should no longer be disclosed. Old git history cannot be
 recalled. Search the parent and its listed children as one, as the reader
 (`fragment search "<q>" --in <parent>`, which automatically expands
 `datasets/sources.json`; pass `--no-children` for the parent alone),
-reporting any brain it could not search. The parent's browser search also
-fans out to listed children as the signed-in reader, and its status line
-flags live drift against `datasets/incorporated.json`.
+reporting any brain it could not search, and flagging live child drift
+against `datasets/incorporated.json`. The parent's own browser page
+searches only its own pages.
 
 ## Rules
 

@@ -114,7 +114,7 @@ async fn browser_asset(req: &Request, env: &Env, file: &File, content_type: &str
 /// member's `__watch` closes when they leave), or a push subscription. Its
 /// caller is resolved first.
 fn answers_someone(path: &str) -> bool {
-    path.starts_with("__op/") || path.starts_with("__secrets/") || matches!(path, "__push-key" | "__push-sub" | "__push-unsub" | "__watch" | "__live" | "__door" | "__search" | "__pins")
+    path.starts_with("__op/") || path.starts_with("__secrets/") || matches!(path, "__push-key" | "__push-sub" | "__push-unsub" | "__watch" | "__live" | "__door" | "__search")
 }
 
 /// A browser's navigation to a page: a GET or HEAD that its Fetch
@@ -251,31 +251,14 @@ impl FragmentCell {
             let result = self.call_op(caller, &facts, &principal, link, op, body, false).await?;
             json_response(&result)?
         } else if path == "__search" {
-            // its own index (and optional peer fragments in `also`), asked from
-            // its page as the asker, who pays for the question's embedding
-            // (searchable.rs): viewers and up
+            // its own index, asked from its page as the asker, who pays for
+            // the question's embedding (searchable.rs): viewers and up
             if req.method() != Method::Post || !req.headers().get("content-type")?.is_some_and(|c| c.starts_with("application/json")) {
                 return Err(CellError::invalid("ask with POST, the question as application/json"));
             }
             let body = crate::read_body(&mut req, SEARCH_BODY_MAX_BYTES).await?;
-            let asked: PageSearch = serde_json::from_slice(&body).map_err(|e| CellError::invalid(format!("body: {e}")))?;
-            let q = fragment_proto::search::Query {
-                q: asked.q,
-                limit: asked.limit,
-                mode: asked.mode,
-                fields: asked.fields,
-                after: asked.after,
-                before: asked.before,
-            };
-            self.search_page(caller, link, q, asked.also).await?
-        } else if path == "__pins" {
-            // live main pins of peer fragments, checked as the signed-in caller
-            if req.method() != Method::Post || !req.headers().get("content-type")?.is_some_and(|c| c.starts_with("application/json")) {
-                return Err(CellError::invalid("ask with POST, the fragments as application/json"));
-            }
-            let body = crate::read_body(&mut req, SEARCH_BODY_MAX_BYTES).await?;
-            let asked: PagePins = serde_json::from_slice(&body).map_err(|e| CellError::invalid(format!("body: {e}")))?;
-            self.pins_page(caller, link, asked.fragments).await?
+            let q = serde_json::from_slice(&body).map_err(|e| CellError::invalid(format!("body: {e}")))?;
+            self.search_page(caller, link, q).await?
         } else if let Some(op) = path.strip_prefix("__push-").filter(|op| matches!(*op, "key" | "sub" | "unsub")) {
             // web push: anyone who can see the fragment (push.rs)
             self.admit(&facts, caller, link, Role::Public)?;
@@ -832,25 +815,6 @@ impl FragmentCell {
 
 /// A question to `__search`, at most: its words and filters.
 const SEARCH_BODY_MAX_BYTES: usize = 16 * 1024;
-
-#[derive(serde::Deserialize)]
-struct PageSearch {
-    q: String,
-    limit: Option<usize>,
-    #[serde(default)]
-    mode: fragment_proto::search::Mode,
-    #[serde(default)]
-    fields: std::collections::BTreeMap<String, String>,
-    after: Option<String>,
-    before: Option<String>,
-    #[serde(default)]
-    also: Vec<String>,
-}
-
-#[derive(serde::Deserialize)]
-struct PagePins {
-    fragments: Vec<String>,
-}
 
 /// `__files`, and the page of a fragment whose page it is: the files
 /// view (`files.mjs`), which lists the fragment's content files by asking

@@ -3143,7 +3143,13 @@ fn run(cli: Cli) -> Result<()> {
                     names
                 }
                 false if no_children => fragments,
-                false => search::expand_sources(&c, &fragments)?,
+                false => {
+                    let expanded = search::expand_sources(&c, &fragments)?;
+                    for note in &expanded.drift {
+                        eprintln!("(stale: {note})");
+                    }
+                    expanded.fragments
+                }
             };
             let mode = mode.map(|m| serde_json::from_value(json!(m)).expect("clap took one of the modes"));
             let asked = search::across(query, fragments, limit, mode, &fields, after, before).map_err(usage)?;

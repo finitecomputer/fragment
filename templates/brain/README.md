@@ -147,8 +147,9 @@ parses those manifests into `index_status` (`search_with` and
 `incorporated_pins`) without indexing the JSON into search. Synthesis is
 publication: keep the parent members-only and its audience inside every
 child's. A denied child makes dependent pages stale or withdrawn; cached
-copies must never feed a new synthesis. Both `fragment search --in <parent>`
-(unless `--no-children` is passed) and the parent's browser search
-automatically fan out to `search_with` as the signed-in reader, and the
-status line compares `incorporated_pins` live against each readable child's
-`main` pin to surface drift with no LLM call.
+copies must never feed a new synthesis. `fragment search --in <parent>`
+(unless `--no-children` is passed) automatically fans out to `search_with`
+via `POST /api/search` as the reader and compares `incorporated_pins`
+live against each readable child's `main` pin to surface drift with no
+LLM call; the parent's own browser page stays inside its own origin and
+searches only the parent.
