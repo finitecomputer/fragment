@@ -528,7 +528,7 @@ impl FragmentCell {
             let inc = SqlStorageValue::Integer(r.incarnation);
             let wrote = match cs.delete_repo(&r.repo).await {
                 Ok(gone) => {
-                    console_log!("{}", json!({ "event": "ended.repo-deleted", "repo": r.repo, "incarnation": r.incarnation, "gone": format!("{gone:?}") }));
+                    console_log!("{}", json!({ "event": "ended.repo-deleted", "gone": format!("{gone:?}") }));
                     self.exec("DELETE FROM ended_repos WHERE incarnation = ?", vec![inc])
                 }
                 Err(failure) => {
@@ -665,8 +665,8 @@ impl FragmentCell {
         };
         let now = js::now_ms();
         for f in &forgot {
-            let (name, ended_at) = (f["name"].as_str().unwrap_or("?"), f["ended_at"].as_i64().unwrap_or(now));
-            console_log!("{name}: its life ended at {} is cleaned up, {} ms after its delete", f["incarnation"], now - ended_at);
+            let ended_at = f["ended_at"].as_i64().unwrap_or(now);
+            console_log!("an ended life is cleaned up, {} ms after its delete", now - ended_at);
         }
         if forgot.is_empty() {
             return;
