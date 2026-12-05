@@ -37,9 +37,11 @@ At deploy time `fragment_core::manifest::parse` checks that:
 
 Native SQLite calendars use `query` and `mutation` (synchronous answers).
 Live external calendar connectors (such as `google-calendar`, Outlook, or
-CalDAV) declare `job` operations so each read and write calls the external
-API live through `job.fetch` and a connected-account lend (FIN-1101)
-without mirroring external events into the fragment's own SQLite tables.
+CalDAV) declare `job` operations with `"ephemeral": true` so each read and
+write calls the external API live through `job.fetch` and a lent credential
+(FIN-1101) without mirroring external events into SQLite, and the platform
+scrubs `runs.output` after its short 60-second delivery window (readable
+only by the run's initiator).
 
 When the person opens Schedules, the shell reads `GET /api/f/{name}/manifest`
 on the person's own non-chat, non-skills, non-sessions fragments. Any
@@ -51,7 +53,7 @@ automatically — no template name or special platform list is checked.
 All operations are invoked through the normal operation route
 `POST /api/f/{name}/ops/{op}` with `{ "id": "<idempotency-id>", "input": { ... } }`.
 - For `query` / `mutation` operations, the call answers `{ "result": ..., "replayed": bool }` immediately.
-- For `job` operations, the call answers `{ "run": { "id": <n>, "status": ... } }` and the caller reads `GET /api/f/{name}/runs/{id}` until `status === "succeeded"` (using `run.output`) or `status === "held"` (surfacing `run.error`).
+- For `job` operations, the call answers `{ "result": { "run": <n>, "status": ... }, "replayed": bool }` and the caller reads `GET /api/f/{name}/runs/{id}` until `status === "succeeded"` (using `run.output`) or `status === "held"` (surfacing `run.error`).
 
 ### `calendars` (required `query`)
 
@@ -71,7 +73,8 @@ All operations are invoked through the normal operation route
     "capabilities": {
       "create": true,
       "update": true,
-      "delete": true
+      "delete": true,
+      "notify": false
     }
   }
   ```

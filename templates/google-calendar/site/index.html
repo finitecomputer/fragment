@@ -14,10 +14,6 @@
     .card p { margin: .35rem 0; color: var(--muted); font-size: var(--text-sm); line-height: 1.45; }
     code { font-size: .85em; padding: .1rem .3rem; border-radius: .25rem; background: var(--soft); }
     ol { margin: .5rem 0 0; padding-left: 1.25rem; color: var(--muted); font-size: var(--text-sm); line-height: 1.55; }
-    .hidden-list { list-style: none; padding: 0; margin: .5rem 0 0; }
-    .hidden-list li { display: flex; align-items: center; justify-content: space-between; gap: .5rem; padding: .4rem 0; border-bottom: 1px solid var(--line); font-size: var(--text-sm); }
-    .hidden-list li:last-child { border-bottom: 0; }
-    #error { min-height: 1.25rem; color: var(--danger); font-size: var(--text-sm); margin: .25rem 0; }
   </style>
 </head>
 <body>
@@ -29,7 +25,7 @@
 
     <section class="card">
       <h2>How to connect</h2>
-      <p>This app reads and writes Google Calendar live using your connected Google account. No Google Calendar events are stored in this app.</p>
+      <p>This app reads and writes Google Calendar live using your connected Google account. No Google Calendar events are stored in this app, and live job outputs are scrubbed after delivery.</p>
       <ol>
         <li>Make sure this app stays private (<strong>Only you</strong>).</li>
         <li>Open <strong>Settings → Connections → Google</strong> and lend your chosen Google account to this app as <code>GOOGLE_TOKEN</code>.</li>
@@ -37,56 +33,6 @@
       </ol>
       <p>To revoke access at any time, click <strong>Revoke</strong> next to this app under <strong>Settings → Connections → Google</strong>.</p>
     </section>
-
-    <section class="card">
-      <h2>Hidden sub-calendars</h2>
-      <p id="hidden-empty">All calendars from your Google account are shown by default.</p>
-      <ul id="hidden-list" class="hidden-list"></ul>
-    </section>
-
-    <div id="error"></div>
   </main>
-
-  <script type="module">
-    import * as fragment from "./__fragment.js";
-
-    const $ = (id) => document.getElementById(id);
-    const showError = (e) => { $("error").textContent = e ? e.message : ""; };
-
-    async function load() {
-      showError(null);
-      try {
-        const prefs = await fragment.call("preferences", {});
-        const hidden = Array.isArray(prefs?.hidden) ? prefs.hidden : [];
-        const ul = $("hidden-list");
-        ul.replaceChildren();
-        $("hidden-empty").hidden = hidden.length > 0;
-        for (const id of hidden) {
-          const li = document.createElement("li");
-          const label = document.createElement("code");
-          label.textContent = id;
-          const btn = document.createElement("button");
-          btn.type = "button";
-          btn.textContent = "Show again";
-          btn.onclick = async () => {
-            btn.disabled = true;
-            try {
-              await fragment.call("set_calendar_shown", { id, shown: true });
-              await load();
-            } catch (e) {
-              showError(e);
-              btn.disabled = false;
-            }
-          };
-          li.append(label, btn);
-          ul.append(li);
-        }
-      } catch (e) {
-        showError(e);
-      }
-    }
-
-    load();
-  </script>
 </body>
 </html>

@@ -30,9 +30,31 @@ test("parseCalendarSource accepts v1 manifests and infers write capabilities", (
   });
   assert.deepEqual(ro, {
     version: 1,
+    acceptsCalendars: true,
+    maxCalendars: null,
     ops: { create: false, update: false, delete: false },
     kinds: { calendars: "query", events: "query", add: null, change: null, remove: null },
   });
+
+  const strictNoCal = parseCalendarSource({
+    calendar: { version: 1 },
+    operations: {
+      calendars: { kind: "query" },
+      events: { kind: "query", input: { type: "object", additionalProperties: false, properties: { from: { type: "integer" }, to: { type: "integer" } } } },
+    },
+  });
+  assert.equal(strictNoCal.acceptsCalendars, false);
+  assert.equal(strictNoCal.maxCalendars, null);
+
+  const boundedCals = parseCalendarSource({
+    calendar: { version: 1 },
+    operations: {
+      calendars: { kind: "job" },
+      events: { kind: "job", input: { type: "object", additionalProperties: false, properties: { from: { type: "integer" }, to: { type: "integer" }, calendars: { type: "array", maxItems: 32 } } } },
+    },
+  });
+  assert.equal(boundedCals.acceptsCalendars, true);
+  assert.equal(boundedCals.maxCalendars, 32);
 
   const rw = parseCalendarSource({
     calendar: { version: 1 },
@@ -46,6 +68,8 @@ test("parseCalendarSource accepts v1 manifests and infers write capabilities", (
   });
   assert.deepEqual(rw, {
     version: 1,
+    acceptsCalendars: true,
+    maxCalendars: null,
     ops: { create: true, update: true, delete: false },
     kinds: { calendars: "query", events: "query", add: "mutation", change: "mutation", remove: null },
   });
@@ -62,6 +86,8 @@ test("parseCalendarSource accepts v1 manifests and infers write capabilities", (
   });
   assert.deepEqual(liveJob, {
     version: 1,
+    acceptsCalendars: true,
+    maxCalendars: null,
     ops: { create: true, update: true, delete: true },
     kinds: { calendars: "job", events: "job", add: "job", change: "job", remove: "job" },
   });
@@ -100,6 +126,14 @@ test("invokeCalendarOp supports sync query/mutation and async job polling", asyn
     () => invokeCalendarOp(heldApi, seg, "gcal--k3x9", "add", {}, "job", { pollMs: 1, sleep: async () => {} }),
     /This Google connection is read-only\./,
   );
+  const expiredApi = async (method) => {
+    if (method === "POST") return { result: { run: 10, status: "queued" }, replayed: false };
+    return { id: 10, status: "succeeded", output: null };
+  };
+  await assert.rejects(
+    () => invokeCalendarOp(expiredApi, seg, "gcal--k3x9", "events", {}, "job", { pollMs: 1, sleep: async () => {} }),
+    /expired before it could be read/,
+  );
   assert.equal(cleanCalendarError("StepError: boom"), "boom");
   assert.deepEqual(parseAttendeesInput("a@example.com, B@example.com; a@example.com\nc@example.com"), [
     "a@example.com",
@@ -122,7 +156,7 @@ test("normalizeCalendars intersects manifest ops with source capabilities and pe
     },
     { create: true, update: true, delete: true },
   );
-  assert.deepEqual(capabilities, { create: true, update: true, delete: false });
+  assert.deepEqual(capabilities, { create: true, update: true, delete: false, notify: false });
   assert.equal(calendars.length, 2);
   assert.equal(calendars[0].key, calKey("cal--1", "personal"));
   assert.equal(calendars[0].color, "#80afe9");

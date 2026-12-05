@@ -61,7 +61,7 @@ function makeHarness(handler) {
   return { app, db, job, requests };
 }
 
-test("calendars maps Google calendarList, respects local hidden preferences, and checks writability", async () => {
+test("calendars maps Google calendarList with zero SQLite tables and advertises notify capability", async () => {
   const { app, db, job, requests } = makeHarness((url) => {
     if (url.includes("/users/me/calendarList")) {
       return {
@@ -78,7 +78,6 @@ test("calendars maps Google calendarList, respects local hidden preferences, and
     return { status: 404, body: {} };
   });
 
-  app.set_calendar_shown({ id: "holidays@group.v.calendar.google.com", shown: false });
   const res = await app.calendars({}, job);
 
   assert.equal(requests[0].init.headers.authorization, AUTH_HEADER);
@@ -94,15 +93,15 @@ test("calendars maps Google calendarList, respects local hidden preferences, and
     id: "holidays@group.v.calendar.google.com",
     name: "Holidays",
     color: "#0b8043",
-    shown: false,
+    shown: true,
     writable: false,
   });
   assert.equal(res.calendars[2].shown, false);
-  assert.deepEqual(res.capabilities, { create: true, update: true, delete: true });
+  assert.deepEqual(res.capabilities, { create: true, update: true, delete: true, notify: true });
 
-  // Only hidden_calendars table exists in SQLite (no event mirrors).
+  // Zero SQLite tables created by the live connector.
   const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name);
-  assert.deepEqual(tables, ["hidden_calendars"]);
+  assert.deepEqual(tables, []);
 });
 
 test("events reads timed, all-day, and attendee events live without storing any event rows", async () => {
@@ -176,7 +175,7 @@ test("events reads timed, all-day, and attendee events live without storing any 
   await assert.rejects(() => app.events({ from, to: from + RANGE_MAX_MS + 1 }, job), /at most 400 days/);
 
   const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name);
-  assert.deepEqual(tables, ["hidden_calendars"]);
+  assert.deepEqual(tables, []);
 });
 
 test("add, change (including move), and remove send live requests with invites and handle 404/410 idempotently", async () => {
@@ -262,4 +261,99 @@ test("googleErrorMessage translates 401 and 403 scope refusals into clear guidan
   );
   assert.match(calDenied, /do not have write permission/);
   assert.equal(GOOGLE_API, "https://www.googleapis.com/calendar/v3");
+});
+
+test("pagination, notify flag, deterministic create id, partial end edit, and validate-before-move work cleanly", async () => {
+  const from = Date.UTC(2026, 11, 7, 0, 0);
+  const to = Date.UTC(2026, 11, 14, 0, 0);
+  const { app, job, requests } = makeHarness((url, init) => {
+    if (url.includes("/users/me/calendarList")) {
+      return { body: { items: [{ id: "primary", summary: "Work", accessRole: "owner", selected: true }] } };
+    }
+    if (url.includes("/calendars/primary/events?") && init.method !== "POST") {
+      const token = new URL(url).searchParams.get("pageToken");
+      if (!token) return { body: { items: [], nextPageToken: "p2" } };
+      return { body: { items: [{ id: "e2", summary: "Page 2 Event", start: { dateTime: "2026-12-08T10:00:00Z" }, end: { dateTime: "2026-12-08T11:00:00Z" } }] } };
+    }
+    if (init.method === "POST" && url.includes("/calendars/primary/events?")) {
+      const body = JSON.parse(init.body);
+      return { status: 200, body };
+    }
+    if (init.method === "GET" && url.endsWith("/calendars/primary/events/e2")) {
+      return { body: { id: "e2", summary: "Page 2 Event", start: { dateTime: "2026-12-08T10:00:00Z" }, end: { dateTime: "2026-12-08T11:00:00Z" } } };
+    }
+    if (init.method === "PATCH" && url.includes("/calendars/primary/events/e2?")) {
+      const body = JSON.parse(init.body);
+      return { body: { id: "e2", summary: "Page 2 Event", start: body.start, end: body.end } };
+    }
+    if (init.method === "DELETE" && url.includes("/events/e2?")) {
+      return { status: 204, body: {} };
+    }
+    return { status: 404, body: {} };
+  });
+
+  // 1. Pagination across empty first page
+  const listed = await app.events({ from, to }, job);
+  assert.equal(listed.events.length, 1);
+  assert.equal(listed.events[0].title, "Page 2 Event");
+
+  // 2. Deterministic id namespaced by runKey/fragment + notify: false -> sendUpdates=none
+  const addInput = { title: "Silent Invite", start: Date.UTC(2026, 11, 8, 12), end: Date.UTC(2026, 11, 8, 13), attendees: ["a@example.com"], notify: false };
+  const added = await app.add(addInput, { ...job, fragment: "gcal-a--1111", run: 99, runKey: "npuba-1000-r99" });
+  const addedOther = await app.add(addInput, { ...job, fragment: "gcal-b--2222", run: 99, runKey: "npubb-1000-r99" });
+  assert.match(added.id, /^primary::frag[0-9a-f]{28}$/);
+  assert.notEqual(added.id, addedOther.id);
+  const postReq = requests.find((r) => r.init.method === "POST");
+  assert.match(postReq.url, /sendUpdates=none$/);
+
+  // 3. Partial change({id, end}) fetches existing start and PATCHes with sendUpdates=none by default
+  const extended = await app.change({ id: encodeEventId("primary", "e2"), end: Date.UTC(2026, 11, 8, 12) }, job);
+  assert.equal(extended.event.start, Date.UTC(2026, 11, 8, 10));
+  assert.equal(extended.event.end, Date.UTC(2026, 11, 8, 12));
+  assert.match(requests.find((r) => r.init.method === "PATCH").url, /sendUpdates=none$/);
+
+  // 4. Invalid patch refuses BEFORE issuing move
+  const beforeMove = requests.length;
+  await assert.rejects(() => app.change({ id: encodeEventId("primary", "e2"), calendar: "other@example.com", start: Date.UTC(2026, 11, 8, 12), end: Date.UTC(2026, 11, 8, 11) }, job), /end must be after start/);
+  assert.equal(requests.length, beforeMove);
+
+  // 5. remove with notify: true sends sendUpdates=all
+  await app.remove({ id: encodeEventId("primary", "e2"), notify: true }, job);
+  assert.match(requests.find((r) => r.init.method === "DELETE").url, /sendUpdates=all$/);
+});
+
+test("Google 409 replay recovers same-day all-day events and rejects mismatched conflicts", async () => {
+  const stored = new Map();
+  const { app, job } = makeHarness((url, init) => {
+    if (init.method === "POST") {
+      const body = JSON.parse(init.body);
+      if (stored.has(body.id)) return { status: 409, body: { error: { message: "duplicate" } } };
+      stored.set(body.id, body);
+      return { status: 200, body };
+    }
+    if (init.method === "GET") {
+      const id = decodeURIComponent(new URL(url).pathname.split("/").pop());
+      if (stored.has(id)) return { status: 200, body: stored.get(id) };
+    }
+    return { status: 404, body: {} };
+  });
+  const runJob = { ...job, run: 5, runKey: "npub-1-r5" };
+  const input = { title: "Holiday", start: Date.UTC(2026, 11, 9, 0), end: Date.UTC(2026, 11, 9, 12), allDay: true };
+  const r1 = await app.add(input, runJob);
+  const r2 = await app.add(input, runJob);
+  assert.equal(r2.id, r1.id);
+
+  // Tamper stored summary under the same id -> 409 must reject instead of returning wrong event
+  const rawId = r1.id.split("::")[1];
+  stored.set(rawId, { ...stored.get(rawId), summary: "Different Event" });
+  await assert.rejects(() => app.add(input, runJob), /409/);
+
+  // Timed event with different non-zero millisecond fraction -> 409 must reject (Council A32/S14)
+  const timedJob = { ...job, run: 6, runKey: "npub-1-r6" };
+  const baseSec = Date.UTC(2026, 11, 9, 12);
+  const timedInput = { title: "Exact Ms", start: baseSec + 123, end: baseSec + 3600456 };
+  const t1 = await app.add(timedInput, timedJob);
+  const tRawId = t1.id.split("::")[1];
+  stored.set(tRawId, { ...stored.get(tRawId), start: { dateTime: new Date(baseSec + 987).toISOString() } });
+  await assert.rejects(() => app.add(timedInput, timedJob), /409/);
 });
