@@ -364,6 +364,7 @@ fn nodeless(only: Option<Vec<String>>, except: Vec<String>, rung: Rung, shared: 
         upstream: Fake::absent("upstream"),
         openrouter: Fake::absent("OpenRouter"),
         google_calendar: Fake::absent("Google Calendar"),
+        microsoft_calendar: Fake::absent("Microsoft Calendar"),
         // no operator the deployment names: a section that needs one declares Need::Deployment
         operator: Keys::generate(),
         // read as the run starts (`sections`): a dry run reads no secret

@@ -170,6 +170,7 @@ jobs:
               - templates/google-calendar/**
               - templates/inbox/**
               - templates/notes/**
+              - templates/outlook-calendar/**
               - templates/slides/**
               - templates/todo/**
               - crates/devstack/Cargo.toml
