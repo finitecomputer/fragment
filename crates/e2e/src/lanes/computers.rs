@@ -1716,7 +1716,7 @@ fn cancel_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str)
 /// marked P1 pass once the bridge claims each turn on `work` before it runs
 /// it (docs/computers.md, Durability, P1): until then a crash's restore
 /// runs every turn since the save again.
-const CRASH_CHECKS: [&str; 10] = [
+const CRASH_CHECKS: [&str; 12] = [
     "asleep, it is no computer to kill, and the lever refuses what it does not have",
     "after its owner's sleep and wake, its wake says what it restored: that sleep's save, no rollback",
     "the lever answers its saves: the newest, the one its last start restored",
@@ -1727,7 +1727,18 @@ const CRASH_CHECKS: [&str; 10] = [
     "its wake says what it restored: the save after its last turn, after a sleep, no rollback",
     "a turn cut by a crash (the kill as it runs) comes back at once and counts a rollback; the turn ends once, as an error, and its model was called once (P1)",
     "the cut turn is continued once, by the computer, told what the crash cut, from the journal; the messages after it are answered, told nothing (P5, phase 4)",
+    "while its owner lets Finite diagnose it, its model call's log line names its computer and agent fragment, the call's status and time; before, no line named it; turned off, its view says so (FIN-1108)",
+    "turned off, its model calls name it in no line, across its starts since (FIN-1108)",
 ];
+
+/// The log lines of model calls (`"egress": "model"`) that name computer
+/// `id`: `crate::diagnose`'s, written only while its owner lets Finite
+/// diagnose it (FIN-1108).
+fn model_lines(s: &Suite, id: &str) -> Vec<Value> {
+    let lines = super::vault::logs(s);
+    let parsed = lines.lines().filter_map(|l| l.find('{').map(|at| &l[at..])).filter_map(|l| serde_json::Deserializer::from_str(l).into_iter::<Value>().next().and_then(Result::ok));
+    parsed.filter(|v| v["egress"] == "model" && v["computer"] == id).collect()
+}
 
 /// Who the crash checks act as, and on what.
 struct Crashing<'a> {
@@ -1776,8 +1787,12 @@ fn crash_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str) 
         saves.status == 200 && !slept.is_empty() && restored["save"] == slept.as_str() && saves.body["restored"] == restored && saves.body["generation"] == restored["generation"],
         &saves,
     );
-    // a model turn and a key turn, each run once
+    // a model turn and a key turn, each run once, while its owner lets
+    // Finite diagnose it (FIN-1108), and not after
     let before = runs(s, api, c.owner, c.owner_id, c.id);
+    let unnamed = model_lines(s, c.id);
+    let diagnose = |on: bool| api.signed(c.owner, "PUT", &format!("/api/computers/{}/diagnose", c.id), Some(&json!({ "on": on })));
+    let on = diagnose(true)?;
     let think = say(50, "think before the crash")?;
     let fetch = say(51, "fetch https://api.perplexity.ai/search with $PERPLEXITY_API_KEY")?;
     let answered = s.eventually(c.wake, || replied(seq_of(&think)).is_some() && replied(seq_of(&fetch)).is_some());
@@ -1786,6 +1801,20 @@ fn crash_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str) 
     let settled = s.eventually(Duration::from_secs(20), || runs(s, api, c.owner, c.owner_id, c.id) == once);
     let ran = runs(s, api, c.owner, c.owner_id, c.id);
     s.ok(CRASH_CHECKS[3], answered && settled, format!("{before:?} -> {ran:?}; {:?}", replied(seq_of(&fetch)).map(|r| r["body"]["text"].clone())));
+    let named = s.eventually(Duration::from_secs(10), || !model_lines(s, c.id).is_empty());
+    let off = diagnose(false)?;
+    let lines = model_lines(s, c.id);
+    s.ok(
+        CRASH_CHECKS[10],
+        unnamed.is_empty()
+            && on.status == 200
+            && on.body["diagnoseUntil"].as_i64().is_some_and(|u| u > crate::api::now_ms())
+            && named
+            && matches!(lines.as_slice(), [l] if l["agent"] == c.agent && l["status"] == 200 && l["ms"].is_i64() && l["path"] == "/api/models/v1/chat/completions")
+            && off.status == 200
+            && off.body["diagnoseUntil"].is_null(),
+        json!({ "before": unnamed, "on": on.body["diagnoseUntil"], "lines": lines, "off": off.body["diagnoseUntil"] }),
+    );
     // its work's end is saved, awake: the save a crash now wakes from
     let last_at = [&think, &fetch].iter().filter_map(|r| replied(seq_of(r)).and_then(|x| x["at"].as_i64())).max().unwrap_or(i64::MAX);
     let said_at = [&think, &fetch].iter().filter_map(|r| r.body["record"]["at"].as_i64()).max().unwrap_or(i64::MAX);
@@ -1862,6 +1891,10 @@ fn crash_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str) 
         && !told.contains("(told:")
         && !then.contains("(told:");
     s.ok(CRASH_CHECKS[9], answered && told_once, json!([continued, told, then]));
+    // its model calls since it was turned off (the cut turn's, the ones after
+    // it, on starts since) are in no line naming it: the think's alone
+    let since = model_lines(s, c.id);
+    s.ok(CRASH_CHECKS[11], since.len() == 1 && s.ai.chats().len() > called, json!(since));
     // its replies: the think, the fetch, after the crash, after the cut, the
     // one after (and the cut turn's, where a crash's restore ran it again),
     // and the cut turn's continuation's
