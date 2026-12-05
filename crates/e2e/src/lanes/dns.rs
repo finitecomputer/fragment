@@ -175,11 +175,12 @@ pub fn dns(s: &mut Suite, api: &Api) -> Result<()> {
     let before_drop = notice_ids(api, &owner)?;
     let shown_before = chrome.eval(&page, &shows(DNS_TITLE)).ok().and_then(|v| v.as_bool());
     let dropping = s.drop_public_dns()?;
-    let think = say(s, 5, "think with public DNS gone while awake")?;
     // its guest's check finds public DNS gone: its owner is told, and the
-    // page open on it shows it with no reload
-    let told = s.eventually(WAKE, || notice_ids(api, &owner).is_ok_and(|n| n.iter().any(|n| n == "unreached:dns")));
+    // page open on it shows it with no reload, before anything else
+    // happens on the computer that would refresh it (a turn, Codex's check)
     let live = chrome.until(&page, &shows(DNS_TITLE), WAKE);
+    let told = notice_ids(api, &owner)?.iter().any(|n| n == "unreached:dns");
+    let think = say(s, 5, "think with public DNS gone while awake")?;
     let notices = api.signed(&owner, "GET", "/api/notices", None)?.body;
     let taken = shots(s, &mut chrome, &page, DNS_TITLE)?;
     println!("      (shots: {taken:?})");
