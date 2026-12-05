@@ -201,7 +201,7 @@ function initChangelog() {
       img.loading = isHero ? "eager" : "lazy";
       img.decoding = "async";
       themedNodes.push({ item, el: img });
-      frame.append(img, el("span", "visual-zoom-hint", "Click to zoom"));
+      frame.append(img, el("span", "visual-zoom-hint", "Zoom"));
       frame.addEventListener("click", () => openLightbox(entryGallery, idx, frame));
       figure.append(frame);
     }

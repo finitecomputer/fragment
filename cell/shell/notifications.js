@@ -46,8 +46,10 @@ export function createNotifications({
   focusBanner = () => {},
   openLink,
   load,
+  timers = globalThis,
   now = () => Date.now(),
 }) {
+  const POLL_MS = 5 * 60_000;
   let open = false;
   let lastRefresh = 0;
   let errorMsg = "";
@@ -238,8 +240,30 @@ export function createNotifications({
     if (errorMsg) parts.push(el("p", "notif-error", errorMsg));
 
     const body = el("div", "notif-list");
-    if (list.length) body.append(...list.map((n) => itemRow(n, t)));
-    else body.append(el("p", "notif-empty", "You’re all caught up."));
+    if (list.length) {
+      const read = list.filter((n) => n.read);
+      if (unread.length && read.length) {
+        body.append(
+          el("div", "notif-section", "Unread"),
+          ...unread.map((n) => itemRow(n, t)),
+          el("div", "notif-section", "Earlier"),
+          ...read.map((n) => itemRow(n, t)),
+        );
+      } else {
+        body.append(...list.map((n) => itemRow(n, t)));
+      }
+    } else {
+      const empty = el("div", "notif-empty");
+      const mark = el("span", "notif-empty-icon");
+      mark.setAttribute("aria-hidden", "true");
+      mark.replaceChildren(icon("bell"));
+      empty.append(
+        mark,
+        el("strong", "notif-empty-title", "You’re all caught up"),
+        el("p", "notif-empty-sub", "Updates, credit alerts, and new connections will appear here."),
+      );
+      body.append(empty);
+    }
     parts.push(body);
 
     const logUrl = changelog();
@@ -282,6 +306,7 @@ export function createNotifications({
     }
   }
 
+  let pollTimer = null;
   if (button && popover) {
     button.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -298,14 +323,29 @@ export function createNotifications({
       }
     });
     globalThis.addEventListener?.("resize", place);
-    // Refresh notices when returning to the tab or window (at most once a minute).
+    // Refresh notices when returning to the tab or window (at most once a minute),
+    // and gently every 5 minutes while visible so live broadcasts reach active tabs.
     document.addEventListener("visibilitychange", () => {
       if (!document.hidden) refreshSoon(60_000);
     });
     globalThis.addEventListener?.("focus", () => {
       if (!document.hidden) refreshSoon(60_000);
     });
+    if (typeof timers?.setInterval === "function") {
+      pollTimer = timers.setInterval(() => {
+        if (!document.hidden) refreshSoon(POLL_MS - 5_000);
+      }, POLL_MS);
+    }
   }
 
-  return { render, close, toggle, isOpen: () => open };
+  return {
+    render,
+    close,
+    toggle,
+    isOpen: () => open,
+    dispose: () => {
+      if (pollTimer !== null) timers?.clearInterval?.(pollTimer);
+      pollTimer = null;
+    },
+  };
 }

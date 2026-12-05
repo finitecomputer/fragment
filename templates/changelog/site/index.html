@@ -124,6 +124,9 @@
     }
     .visual-frame:hover .visual-zoom-hint,
     .visual-frame:focus-visible .visual-zoom-hint { opacity: 1; }
+    @media (hover: none) {
+      .visual-zoom-hint { opacity: .82; }
+    }
     .visual-caption {
       font-size: .78rem; line-height: 1.4; color: var(--muted);
       padding: 0 .15rem;

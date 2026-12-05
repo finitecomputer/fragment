@@ -1646,7 +1646,24 @@ button.skills-row-managed { flex-direction: row; align-items: center; gap: 14px;
 .notif-mark-all:hover { text-decoration: underline; text-underline-offset: 2px; }
 .notif-mark-all:disabled { opacity: .5; cursor: default; }
 .notif-list { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
-.notif-empty { margin: 0; padding: 24px 14px; text-align: center; font-size: 13px; color: var(--text-tertiary); }
+.notif-section {
+  padding: 6px 14px 4px;
+  font-size: 10.5px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase;
+  color: var(--text-tertiary);
+  background: var(--surface-subtle);
+  border-bottom: 1px solid var(--border);
+}
+.notif-empty {
+  display: flex; flex-direction: column; align-items: center; gap: 6px;
+  padding: 28px 20px; text-align: center;
+}
+.notif-empty-icon {
+  display: inline-grid; place-items: center; width: 34px; height: 34px;
+  border-radius: 50%; background: var(--bg-hover); color: var(--text-tertiary);
+}
+.notif-empty-icon svg { width: 16px; height: 16px; }
+.notif-empty-title { font-size: 13px; font-weight: 600; color: var(--text-primary); }
+.notif-empty-sub { margin: 0; max-width: 240px; font-size: 12px; line-height: 1.45; color: var(--text-tertiary); }
 .notif-item { display: flex; gap: 9px; padding: 11px 14px; border-bottom: 1px solid var(--border); }
 .notif-item:last-child { border-bottom: 0; }
 .notif-item.unread { background: color-mix(in srgb, var(--accent-blue) 7%, transparent); cursor: pointer; }

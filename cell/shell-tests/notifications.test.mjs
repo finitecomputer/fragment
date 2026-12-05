@@ -164,6 +164,7 @@ test("createNotifications syncs sidebar toggle badge, routes Vault field actions
       focusBanner: (id) => focused.push(id),
       openLink: () => false,
       load: async () => bell.render(),
+      timers: { setInterval: () => 1, clearInterval: () => {} },
       now: () => 1_700_000_000_000,
     });
 
@@ -175,16 +176,23 @@ test("createNotifications syncs sidebar toggle badge, routes Vault field actions
     assert.equal(toggleButton.getAttribute("aria-label"), "Show sidebar (2 unread notifications)");
 
     // Open popover: non-quiet notice shows Banner pill, quiet notice does not.
+    // All unread -> no Unread/Earlier section headers yet.
     bell.toggle();
     const pills = findAll(popover, (n) => n.classList.contains("notif-pill"));
     assert.equal(pills.length, 1);
     assert.equal(pills[0].textContent, "Banner");
+    assert.equal(findAll(popover, (n) => n.classList.contains("notif-section")).length, 0);
 
-    // Click unread plain broadcast row directly -> marks it read optimistically.
+    // Click unread plain broadcast row directly -> marks it read optimistically,
+    // and mixed read/unread list now splits into Unread and Earlier sections.
     const plainRow = findAll(popover, (n) => n.dataset.id === "announce:1")[0];
     plainRow.click(plainRow);
     assert.equal(badge.textContent, "1");
     assert.equal(toggleBadge.textContent, "1");
+    assert.deepEqual(
+      findAll(popover, (n) => n.classList.contains("notif-section")).map((n) => n.textContent),
+      ["Unread", "Earlier"],
+    );
     await new Promise((r) => setTimeout(r, 0));
     assert.deepEqual(calls[0], { method: "POST", path: "/api/notices/read", body: { ids: ["announce:1"] } });
 
@@ -205,5 +213,11 @@ test("createNotifications syncs sidebar toggle badge, routes Vault field actions
     assert.equal(findAll(popover, (n) => n.dataset.id === "announce:1").length, 1, "rolled back on error");
     const err = findAll(popover, (n) => n.classList.contains("notif-error"));
     assert.equal(err.length, 1);
+
+    // Empty state renders title and subline when all notices are gone.
+    current = [];
+    bell.render();
+    assert.equal(findAll(popover, (n) => n.classList.contains("notif-empty-title"))[0]?.textContent, "You’re all caught up");
+    bell.dispose();
   });
 });

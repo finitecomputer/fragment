@@ -580,6 +580,78 @@ pub fn admin_page(s: &mut Suite, api: &Api) -> Result<()> {
         );
     s.ok("its Notifications tab previews, publishes, lists, and retracts a broadcast", retracted, b.eval(&page, "[document.getElementById('status').textContent, document.getElementById('notify-rows').textContent]")?);
 
+    // End-to-end shell bell check in Chrome: publish a quiet Billing broadcast,
+    // verify unread badge + collapsed-sidebar toggle badge on `/`, click Billing
+    // to mark read and open Settings at `#settings-billing`, then dismiss.
+    let bell_ann = api.signed(
+        &s.operator,
+        "POST",
+        "/api/admin/notifications",
+        Some(&json!({
+            "title": "Billing check",
+            "text": "Review your monthly included credit in Settings.",
+            "audience": "all",
+            "level": "warn",
+            "quiet": true,
+            "actionLabel": "Billing",
+            "actionOpen": "/settings#settings-billing",
+        })),
+    )?;
+    let bell_ann_id = bell_ann.body["id"].as_str().unwrap_or("").to_string();
+    let shell_page = b.open(&format!("{}/apps", api.base))?;
+    b.viewport(&shell_page, 1280, 900, false)?;
+    let badged = bell_ann.status == 200
+        && b.until(
+            &shell_page,
+            "!document.getElementById('layout')?.hidden && !document.getElementById('notifications-badge')?.hidden && document.getElementById('notifications-badge').textContent.trim() === '1' && !document.getElementById('notifications-toggle-badge')?.hidden && document.getElementById('notifications-toggle-badge').textContent.trim() === '1'",
+            wait,
+        );
+    if badged {
+        let left_open = b.eval(&shell_page, "document.getElementById('layout').classList.contains('left-open')")?.as_bool().unwrap_or(false);
+        if !left_open {
+            b.click(&shell_page, "#toggle-left")?;
+            let _ = b.until(&shell_page, "document.getElementById('layout').classList.contains('left-open')", wait);
+        }
+        b.click(&shell_page, "#notifications-button")?;
+    }
+    let popover_ok = badged
+        && b.until(
+            &shell_page,
+            "!document.getElementById('notifications-popover').hidden && document.getElementById('notifications-popover').textContent.includes('Billing check')",
+            wait,
+        );
+    if popover_ok {
+        b.eval(
+            &shell_page,
+            "[...document.querySelectorAll('#notifications-popover .notif-action')].find(a => a.textContent.trim() === 'Billing')?.click()",
+        )?;
+    }
+    let billing_opened = popover_ok
+        && b.until(
+            &shell_page,
+            "document.getElementById('notifications-popover').hidden && document.getElementById('notifications-badge').hidden && !!document.getElementById('settings-billing')",
+            wait,
+        );
+    if billing_opened {
+        b.click(&shell_page, "#notifications-button")?;
+        let _ = b.until(&shell_page, "!document.getElementById('notifications-popover').hidden && !!document.querySelector('#notifications-popover .notif-dismiss')", wait);
+        b.click(&shell_page, "#notifications-popover .notif-dismiss")?;
+    }
+    let dismissed_ok = billing_opened
+        && b.until(
+            &shell_page,
+            "document.getElementById('notifications-popover').textContent.includes('all caught up')",
+            wait,
+        );
+    if !bell_ann_id.is_empty() {
+        let _ = api.signed(&s.operator, "DELETE", &format!("/api/admin/notifications/{bell_ann_id}"), None);
+    }
+    s.ok(
+        "the shell notification bell badges a broadcast, opens Settings at #settings-billing and marks read, and dismisses to empty state",
+        dismissed_ok,
+        b.eval(&shell_page, "[document.getElementById('notifications-badge')?.textContent, document.getElementById('notifications-badge')?.hidden, !!document.getElementById('settings-billing'), document.getElementById('notifications-popover')?.textContent]")?,
+    );
+
     b.click(&page, "#tabs button[data-tab=health]")?;
     let health = b.until(&page, "document.querySelectorAll('#health-facts dt').length >= 8", wait);
     s.ok("it shows billing's health", health, "");
