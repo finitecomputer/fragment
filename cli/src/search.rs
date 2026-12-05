@@ -86,12 +86,14 @@ pub fn live(
     client.call_as(client.get(&path)?)
 }
 
-/// Filters live chat `MessageHit`s by archived exclusion, optional date
-/// (`YYYY-MM-DD`) or RFC 3339 `after`/`before` bounds, and optional `limit`
-/// (preserving newest-first order).
+/// Filters live chat `MessageHit`s by archived exclusion, optional allowed
+/// fragment set (guards `--in` against older servers that ignore `&in=`),
+/// optional date (`YYYY-MM-DD`) or RFC 3339 `after`/`before` bounds, and
+/// optional `limit` (preserving newest-first order).
 pub fn filter_messages(
     messages: Vec<MessageHit>,
     archived: &HashSet<String>,
+    only_fragments: Option<&HashSet<String>>,
     after: Option<&str>,
     before: Option<&str>,
     limit: Option<usize>,
@@ -104,6 +106,7 @@ pub fn filter_messages(
     let mut out: Vec<MessageHit> = messages
         .into_iter()
         .filter(|m| !archived.contains(&m.fragment))
+        .filter(|m| only_fragments.is_none_or(|only| only.contains(&m.fragment)))
         .filter(|m| after_ms.is_none_or(|a| m.at >= a))
         .filter(|m| before_ms.is_none_or(|b| m.at < b))
         .collect();
@@ -327,11 +330,23 @@ mod tests {
             hit("live--k3x9", 2, 1_761_000_000_000),
         ];
         // Date-only 2025-10-25 == 2025-10-25T00:00:00Z == 1_761_350_400_000 ms
-        let kept = filter_messages(input.clone(), &archived, Some("2025-10-25"), None, Some(1)).unwrap();
+        let kept = filter_messages(input.clone(), &archived, None, Some("2025-10-25"), None, Some(1)).unwrap();
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].seq, 4);
-        let kept_rfc = filter_messages(input, &archived, Some("2025-10-25T00:00:00Z"), None, Some(2)).unwrap();
+        let kept_rfc = filter_messages(input, &archived, None, Some("2025-10-25T00:00:00Z"), None, Some(2)).unwrap();
         assert_eq!(kept_rfc.len(), 2);
+        // Older-server compat: when `--in A` talks to a cell ignoring `&in=`,
+        // a newer hit from B must be filtered out BEFORE applying `limit`.
+        let only_a: HashSet<String> = ["chat-a--k3x9".into()].into_iter().collect();
+        let older_server = vec![
+            hit("chat-b--m4n5", 9, 1_761_900_000_000),
+            hit("chat-a--k3x9", 4, 1_761_700_000_000),
+            hit("chat-a--k3x9", 3, 1_761_500_000_000),
+        ];
+        let scoped = filter_messages(older_server, &HashSet::new(), Some(&only_a), None, None, Some(1)).unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].fragment, "chat-a--k3x9");
+        assert_eq!(scoped[0].seq, 4);
         assert_eq!((context_after(1), context_after(3), context_after(5), context_after(12)), (0, 0, 0, 7));
         assert_eq!(balance_counts(10, 10, 10), (5, 5));
         assert_eq!(balance_counts(8, 10, 10), (5, 5));

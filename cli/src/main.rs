@@ -3160,7 +3160,7 @@ fn run(cli: Cli) -> Result<()> {
                 }
                 let live_limit = limit.unwrap_or(fragment_proto::search::RESULTS_DEFAULT);
                 let mut answer = search::live(&c, &query, None, after.as_deref(), before.as_deref(), false)?;
-                answer.messages = search::filter_messages(answer.messages, &std::collections::HashSet::new(), after.as_deref(), before.as_deref(), Some(live_limit)).map_err(usage)?;
+                answer.messages = search::filter_messages(answer.messages, &std::collections::HashSet::new(), None, after.as_deref(), before.as_deref(), Some(live_limit)).map_err(usage)?;
                 json_exit(j, &answer);
                 if answer.messages.is_empty() {
                     eprintln!("nothing found");
@@ -3205,7 +3205,7 @@ fn run(cli: Cli) -> Result<()> {
                     match fragment_core::search::Query::parse(&query) {
                         Ok(_) => match search::live(&c, &query, None, after.as_deref(), before.as_deref(), true) {
                             Ok(live_ans) => {
-                                live_messages = search::filter_messages(live_ans.messages, &archived, after.as_deref(), before.as_deref(), Some(effective_limit)).map_err(usage)?;
+                                live_messages = search::filter_messages(live_ans.messages, &archived, None, after.as_deref(), before.as_deref(), Some(effective_limit)).map_err(usage)?;
                             }
                             Err(e) if across_answer.is_none() => return Err(e),
                             Err(e) => {
@@ -3222,7 +3222,7 @@ fn run(cli: Cli) -> Result<()> {
                             for name in &indexed_fragments {
                                 live_searched.insert(name.clone());
                             }
-                            live_messages = search::filter_messages(live_ans.messages, &archived, after.as_deref(), before.as_deref(), Some(effective_limit)).map_err(usage)?;
+                            live_messages = search::filter_messages(live_ans.messages, &archived, Some(&live_searched), after.as_deref(), before.as_deref(), Some(effective_limit)).map_err(usage)?;
                         }
                         Err(e) => {
                             eprintln!("(live chats skipped: {e})");
