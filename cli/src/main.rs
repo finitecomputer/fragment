@@ -1680,6 +1680,13 @@ fn json_exit(j: bool, data: &impl Serialize) {
     }
 }
 
+/// Preserves a `fragment_core::schedule::check` refusal's platform error code
+/// (`invalid_request`, `too_large`, `forbidden`, exit 1) instead of turning it
+/// into `invalid_usage` (exit 2).
+fn schedule_refusal(e: fragment_core::schedule::Refusal) -> anyhow::Error {
+    anyhow::Error::new(CodedError { code: Code::of(e.code()), msg: e.to_string() })
+}
+
 /// A mistake in how the command was called: `invalid_usage`, exit 2.
 fn usage(msg: impl Into<String>) -> anyhow::Error {
     anyhow::Error::new(CodedError { code: Code::InvalidUsage, msg: msg.into() })
@@ -3352,7 +3359,7 @@ fn run(cli: Cli) -> Result<()> {
                     channel: preview_ch,
                     record: preview_rec,
                 })
-                .map_err(|e| usage(e.to_string()))?;
+                .map_err(schedule_refusal)?;
                 let created_chat = match new_chat {
                     Some(title) => Some(create_routine_chat(&c, &fragment, &title)?),
                     None => None,
@@ -3424,7 +3431,7 @@ fn run(cli: Cli) -> Result<()> {
                             channel: target_channel.clone().unwrap_or_else(|| current.channel.clone()),
                             record: Value::Object(preview),
                         }) {
-                            break Err(usage(e.to_string()));
+                            break Err(schedule_refusal(e));
                         }
                         if home {
                             obj.remove("chat");
@@ -3725,6 +3732,30 @@ mod tests {
         assert_eq!(code_of(fragment_and(None, words(&["a--k3x9", "b", "c"]), "rm")), Code::InvalidUsage);
         assert_eq!(code_of(scheduled_record(None, None, None, None)), Code::InvalidUsage);
         assert_eq!(code_of(scheduled_record(some("pings"), some("{not json"), None, None)), Code::InvalidUsage);
+    }
+
+    /// Goal (FIN-1081): local schedule preflight preserves the platform error
+    /// contract (`invalid_request`, `too_large`, `forbidden` with exit status 1)
+    /// rather than downgrading refusals to `invalid_usage` (exit 2).
+    #[test]
+    fn schedule_preflight_preserves_refusal_codes_and_exit_status() {
+        let check_case = |cron: &str, channel: &str, record: Value, want_code: Code, want_json: &str| {
+            let err = fragment_core::schedule::check(&fragment_proto::AddSchedule {
+                cron: cron.into(),
+                channel: channel.into(),
+                record,
+            })
+            .map_err(schedule_refusal)
+            .expect_err("must refuse");
+            let code = classify_err(&err);
+            assert_eq!(code, want_code);
+            assert_eq!(code.as_str(), want_json);
+            assert_eq!(code.exit_status(), 1);
+        };
+        check_case("*/5 * * * *", "tasks", json!({ "kind": "routine", "text": "look again" }), Code::InvalidRequest, "invalid_request");
+        let huge = "x".repeat(fragment_proto::limits::RECORD_SCHEDULE_BODY_MAX_BYTES + 1);
+        check_case("0 9 * * *", "tasks", json!({ "kind": "routine", "text": huge }), Code::TooLarge, "too_large");
+        check_case("0 9 * * *", "chat", json!({ "text": "hi", "relayed": { "via": "telegram" } }), Code::Forbidden, "forbidden");
     }
 
     /// Goal: the agent mode is on only when the computer names an agent, and
