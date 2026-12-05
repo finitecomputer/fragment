@@ -80,15 +80,13 @@ struct PendingPush {
 /// What a computer's wake subscription names in place of a URL (runs_on.rs).
 const WAKE_PREFIX: &str = "computer:";
 
-/// The wake of `computer` that outbox row `id` holds, for record `seq` of
-/// `channel`, posted at `at` (ms), by subscription `sub`.
+/// The wake of `computer` that outbox row `id` holds, for a record posted
+/// at `at` (ms), by subscription `sub`.
 struct Wake {
     id: i64,
     attempts: i64,
     sub: i64,
     computer: String,
-    channel: String,
-    seq: i64,
     at: Option<i64>,
 }
 
@@ -217,7 +215,7 @@ impl FragmentCell {
                 Pending::Record { sub, channel, seq } => match self.record_delivery(sub, &channel, seq, &fragment, &incarnation).await {
                     Ok(Some(d)) if d.url.starts_with(WAKE_PREFIX) => {
                         let at = self.record_at(&channel, seq);
-                        wakes.push(Wake { id, attempts, sub, computer: d.url, channel, seq, at })
+                        wakes.push(Wake { id, attempts, sub, computer: d.url, at })
                     }
                     Ok(Some(d)) => singles.push((id, attempts, d)),
                     Ok(None) => self.outbox_done(id),
@@ -228,7 +226,7 @@ impl FragmentCell {
         }
         // the wakes go out beside the queue's sends, each on its own: a
         // computer that takes its time starting holds up nothing else
-        let woken = futures_util::future::join_all(wakes.iter().map(|w| self.wake(w, &fragment, &incarnation)));
+        let woken = futures_util::future::join_all(wakes.iter().map(|w| self.wake(w, &incarnation)));
         let sent = async {
             let mut chunks = singles.chunks(QUEUE_BATCH);
             for chunk in chunks.by_ref() {
@@ -274,7 +272,7 @@ impl FragmentCell {
     /// `channel` (its guest reads the record itself), with when the record
     /// was posted (whether its guest has taken it up yet: docs/computers.md,
     /// Lifecycle), and says how it went in one line.
-    async fn wake(&self, w: &Wake, fragment: &str, incarnation: &str) -> Woken {
+    async fn wake(&self, w: &Wake, incarnation: &str) -> Woken {
         let laps = js::Laps::start();
         // asked again as it goes: the drain's other rows awaited since it
         // was decided, and a wake starts a computer its owner pays for
@@ -289,13 +287,13 @@ impl FragmentCell {
             Ok(false) => Woken::Withheld,
             Err(e) => Woken::Later(e.message),
         };
-        let (outcome, why) = match &woken {
-            Woken::Up => ("up", None),
-            Woken::Withheld => ("withheld", None),
-            Woken::Refused(why) => ("refused", Some(why)),
-            Woken::Later(why) => ("later", Some(why)),
+        let outcome = match &woken {
+            Woken::Up => "up",
+            Woken::Withheld => "withheld",
+            Woken::Refused(_) => "refused",
+            Woken::Later(_) => "later",
         };
-        laps.log("delivery.wake", json!({ "computer": w.computer, "fragment": fragment, "channel": w.channel, "seq": w.seq, "attempts": w.attempts, "outcome": outcome, "why": why }));
+        laps.log("delivery.wake", json!({ "attempts": w.attempts, "outcome": outcome }));
         woken
     }
 
@@ -444,14 +442,13 @@ pub async fn consume(batch: MessageBatch<Value>, env: Env) -> Result<()> {
 }
 
 async fn consume_one(raw: RawMessage, env: &Env, cfg: &Config, dead: bool) {
-    let id = raw.id();
     let message = match Message::<Delivery>::try_from(raw) {
         Ok(m) => m,
-        Err(e) => {
+        Err(_) => {
             // one no cell of this release sends (an older one's, say): no
             // receiver can take it; neither retried nor marked, it is acked
             // with its batch, and the rest of the batch goes on
-            console_error!("{}", json!({ "event": "delivery.unreadable", "id": id, "message": e.to_string() }));
+            console_error!("{}", json!({ "event": "delivery.unreadable" }));
             return;
         }
     };
@@ -465,7 +462,7 @@ async fn consume_one(raw: RawMessage, env: &Env, cfg: &Config, dead: bool) {
         match subscription::at_send(asked(env, d).await) {
             AtSend::Send => {}
             AtSend::Withhold => {
-                console_log!("{}", json!({ "event": "delivery.withheld", "fragment": d.fragment, "sub": d.sub }));
+                console_log!("{}", json!({ "event": "delivery.withheld" }));
                 message.ack();
                 return;
             }
@@ -488,7 +485,7 @@ async fn asked(env: &Env, d: &Delivery) -> Option<Asked> {
         Ok(true) => Asked::Yes,
         Ok(false) => Asked::No,
         Err(e) => {
-            console_error!("{}", json!({ "event": "delivery.unasked", "fragment": d.fragment, "sub": sub, "message": e.message }));
+            console_error!("{}", json!({ "event": "delivery.unasked", "code": e.code }));
             Asked::Unanswered
         }
     })
