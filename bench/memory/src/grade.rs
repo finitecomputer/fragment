@@ -480,13 +480,39 @@ pub fn grade_deterministic_with_visibility(
             }
         }
 
+        let bullet_prefix_paired = bullets_clean.iter().any(|b| {
+            if ent_re.is_match(b)
+                && fact_re.is_match(b)
+                && !has_competing_entity(b)
+                && !has_competing_fact(b)
+            {
+                return true;
+            }
+            // If a multi-sentence bullet mentions another entity/fact only in a later
+            // aside, allow a clean opening prefix of sentences (`s0..=k`) inside that
+            // same bullet as long as the prefix itself has zero competing entities/facts.
+            let b_segs = split_segments(b);
+            if b_segs.len() < 2 {
+                return false;
+            }
+            let mut prefix = String::new();
+            for (i, seg) in b_segs.iter().enumerate() {
+                if i > 0 {
+                    prefix.push(' ');
+                }
+                prefix.push_str(seg);
+                if has_competing_entity(&prefix) || has_competing_fact(&prefix) {
+                    return false;
+                }
+                if ent_re.is_match(&prefix) && fact_re.is_match(&prefix) {
+                    return true;
+                }
+            }
+            false
+        });
+
         let paired = sent_paired
-            || bullets_clean.iter().any(|b| {
-                ent_re.is_match(b)
-                    && fact_re.is_match(b)
-                    && !has_competing_entity(b)
-                    && !has_competing_fact(b)
-            })
+            || bullet_prefix_paired
             || pc_pairs.iter().any(|(parent, child)| {
                 let forward = ent_re.is_match(parent)
                     && fact_re.is_match(child)
