@@ -17,14 +17,14 @@ const kinds = new Set(Object.values(KIND));
 
 // the files that import the module: the shell's that send or take a
 // message, and the chat's page (telegram's is a link to it)
-const IMPORTERS = ["cell/shell/shell.js", "cell/shell/session-refresh.js", "cell/shell/connections.js", "cell/shell/launcher.js", "cell/shell/session-archive.js", "templates/chat/site/chat.js"];
+const IMPORTERS = ["cell/shell/shell.js", "cell/shell/session-refresh.js", "cell/shell/connections.js", "cell/shell/launcher.js", "cell/shell/session-archive.js", "cell/shell/comments.js", "templates/chat/site/chat.js"];
 // the pages that cannot import it, each sending or taking its kinds as
 // literals: other templates, the cell's own pages, the alerts worker (a
 // classic service worker) and the computer's ports (images/, a workspace
 // of its own)
 const LITERALS = [
   "templates/agent/site/agent.js", "templates/sessions/site/sessions.js",
-  "cell/files.mjs", "cell/src/auth.rs", "cell/shell/alerts-sw.js",
+  "cell/files.mjs", "cell/comments.mjs", "cell/src/auth.rs", "cell/shell/alerts-sw.js",
   "images/bridge/src/simplex/page.html", "images/bridge/src/answer.html", "images/hermes/screen/index.html", "images/stub/screen/index.html",
 ];
 

@@ -1349,6 +1349,17 @@ impl FragmentCell {
                 let body = body_json(&mut req).await?;
                 self.face_put(&caller, body).await
             }
+            // comments on its pages (comments.rs): its members, signed in
+            (Method::Get, ["api", "comments"]) => self.comments_api(&caller).await,
+            (Method::Post, ["api", "comments"]) => {
+                let body = body_json(&mut req).await?;
+                self.add_comment(&caller, body).await
+            }
+            (Method::Put, ["api", "comments", id]) => {
+                let body = body_json(&mut req).await?;
+                self.set_comment(&caller, id, body).await
+            }
+            (Method::Delete, ["api", "comments", id]) => self.delete_comment(&caller, id).await,
             (Method::Get, ["api", "icon"]) => self.icon_get(&caller, &req).await,
             (Method::Put, ["api", "icon"]) => self.icon_put(&caller, &mut req).await,
             (Method::Delete, ["api", "icon"]) => self.icon_delete(&caller).await,

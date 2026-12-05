@@ -1054,6 +1054,7 @@ inbox's, which takes its token. `{name}` is a fragment's name in full.
 | `POST /api/f/{name}/card` | editor | → `{ok, live, since, joined}`: a shot of the live again (Cards). A chat, agent or members-only fragment, or nothing deployed, 400; an owner who pays for nothing 402; within `card::AGAIN_EVERY_MS` of the last ask, 429 |
 | `PUT /api/f/{name}/card` | editor | a 1280×800 JPEG of at most `card::BYTES_MAX`, whole (`media::jpeg_whole`) → `{ok, blob, size}`. Anything else, or a chat or agent, 400; too big 413; past the overdraft 402 |
 | `GET /api/f/{name}/icon`, `PUT`, `DELETE`, `POST …/icon/make` | Icons | |
+| `GET /api/f/{name}/comments`, `POST`, `PUT …/comments/{id}`, `DELETE …/comments/{id}` | Comments | |
 | `GET /api/f/{name}/events?since=` or `?tail=` | viewer | → `{events: [{id, at, kind, summary, data}]}`, oldest first: after `since`, or the newest `tail` (1 to `EVENTS_PAGE`; else, or with `since`, 400). `AUDIT_KEPT` kept |
 | `POST /api/f/{name}/ops/{op}` | the operation's role | `{id, input}` → `{result, replayed}`; a job's `result` is `{run, status}` |
 | `GET /api/f/{name}/runs?status=&op=&limit=` | viewer | → `{runs: [{id, op, via, trigger, principal, status, attempt, depth, createdAt, finishedAt, error}], counts, paused}`, newest first (30, at most 200); `counts`: how many runs of each status, of every row, `op`'s alone when it names one |
@@ -1625,6 +1626,50 @@ later moves shoot nothing until the next deploy.
   owner_pays}`, `card.failed` `{failures}`, `page.errors`.
 
 A page's Open Graph image stays `__preview.svg`: the card is its members'.
+
+### Comments (FIN-205)
+
+A fragment's **comments** are its members' notes on its pages: each first
+comment points at an element of a page, its replies hang on it, and an
+agent told to act on them reads what each points at (`fragment comment
+list`). One store for every app and brain (`fragment_core::comment`,
+cell/src/comments.rs), kept in its `comments` table; a chat, an agent and
+other kinds take none (400).
+
+| method & path | who | body → answer |
+| --- | --- | --- |
+| `GET /api/f/{name}/comments` | its members | → `CommentList {comments, authors}`: every comment, oldest first; `authors` names them (a person's email to a member, an agent's title) |
+| `POST /api/f/{name}/comments` | its members, signed in | `AddComment {text, target?, replyTo?}` → the `Comment` |
+| `PUT /api/f/{name}/comments/{id}` | editors | `SetComment {resolved}` on a thread's first comment → the `Comment` |
+| `DELETE /api/f/{name}/comments/{id}` | its author, or an editor | → `{removed}`; a first comment's replies go with it |
+
+- **Who.** Its members alone, signed in: a share link's holder and a
+  public app's other visitors see none (403). Writing one is an act of
+  one's own (`permit::Action::Act(Viewer)`): an agent's owner does not
+  comment through their agent's membership.
+- **A comment** is `text` (at most `COMMENT_TEXT_MAX_CHARS`) and either a
+  `target` (a first comment) or `replyTo`, a thread's first comment (a
+  reply to a reply is 400). A fragment keeps at most `COMMENTS_MAX`.
+- **Its target** is what the page's picker said of the element clicked:
+  `{path, selector, tag, text, html, width, height, viewport, atX?, atY?}`
+  (`atX`, `atY`: where in the element it was clicked, in thousandths of
+  its size, where its pin is drawn; an area dragged out adds `atW`, `atH`,
+  its size within the deepest element holding it, from that point), each held
+  to `COMMENT_*_MAX_CHARS`. An agent names its element by selector alone
+  (`fragment comment add --on`): its tag and sizes none, its pin on the
+  element's top left. The page's own code could alter it: a hint for
+  whoever acts, never a grant. The shell shows the note and a pin, and
+  names the element in words; the rest is for agents. `live` is the live
+  deploy its page showed, so a later deploy says the page changed.
+- **The picker.** Each HTML page of an app (its live's and a blessed
+  template's), every reader's, carries one tag before its body ends
+  (`site::inject_comments`): `__comments.js` from its own origin
+  (cell/comments.mjs), asleep until the shell wakes it over the frame
+  messages (`comments`, `comment-pick`, …: frame-messages.js). Its page's
+  entity tag names it (`site::COMMENTS_TAG`).
+- **Writes** are refused while the owner's fragments are read-only.
+- **Events:** `comment.added` `{comment, replyTo, by}`, `comment.resolved`,
+  `comment.reopened`, `comment.removed` `{comment, by}`.
 
 ### Icons (issue #587)
 

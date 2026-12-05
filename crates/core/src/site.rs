@@ -430,6 +430,26 @@ pub fn inject_og(html: &str, name: &str, meta: &Meta, image_url: &str) -> String
     }
 }
 
+/// The comment picker's tag (docs/api.md, Comments; cell/comments.mjs):
+/// a script from the fragment's own origin (`src`), asleep until the
+/// platform's shell, at `platform`, wakes it over the frame messages. Each
+/// page of an app gets it once, just before its body ends (at the end, a
+/// page with none).
+pub fn inject_comments(html: &str, src: &str, platform: &str) -> String {
+    if html.contains("data-fragment-comments") {
+        return html.to_string();
+    }
+    let tag = format!(r#"<script type="module" src="{}" data-fragment-comments data-platform="{}"></script>"#, html_escape(src), html_escape(platform));
+    match html.rfind("</body>") {
+        Some(i) => format!("{}{tag}{}", &html[..i], &html[i..]),
+        None => format!("{html}{tag}"),
+    }
+}
+
+/// A word naming what `inject_comments` adds to a page, for its entity tag:
+/// a page the picker joined is another answer than the one before it.
+pub const COMMENTS_TAG: &str = "c1";
+
 /// The generated preview image a page without `meta.image` points at.
 pub fn preview_svg(name: &str) -> String {
     let h = name.bytes().fold(0u32, |h, c| h.wrapping_mul(31).wrapping_add(c as u32));
@@ -445,6 +465,17 @@ pub fn preview_svg(name: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// Goal: the comment picker's tag joins a page once, before its body
+    /// ends, its values escaped.
+    #[test]
+    fn the_comment_picker_joins_a_page_once_before_its_body_ends() {
+        let page = inject_comments("<html><body><p>hi</p></body></html>", "https://a.example/__comments.js", "https://p.example");
+        assert!(page.ends_with(r#"<script type="module" src="https://a.example/__comments.js" data-fragment-comments data-platform="https://p.example"></script></body></html>"#), "{page}");
+        assert_eq!(inject_comments(&page, "x", "y"), page, "once");
+        assert!(inject_comments("<p>no body</p>", "s", "p").starts_with("<p>no body</p><script"));
+        assert!(inject_comments("<body></body>", "a\"b", "p").contains("src=\"a&quot;b\""), "escaped");
+    }
+
     /// Goal: a query keeps every pair but the share link's, as it came.
     /// Method: `view` alone, among others, encoded, repeated, and names
     /// that only look like it.

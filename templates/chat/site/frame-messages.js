@@ -186,6 +186,61 @@ export const MESSAGES = Object.freeze({
     fields: "{nonce, ok, error?}",
     says: "What came of a `card-to-computer`: taken, or why not, in words its person reads.",
   },
+  // ---- an app's page and its comments (cell/comments.mjs; docs/api.md, Comments) ----
+  commentsAsk: {
+    kind: "comments?",
+    from: "the comment picker in an app's page → the shell",
+    fields: "{}",
+    says: "Loaded: asks for its comments' state, answered `comments` (picking off and no pins while its window's Comments are closed).",
+  },
+  comments: {
+    kind: "comments",
+    from: "the shell → the comment picker in an app's page",
+    fields: "{on, quiet?, pins: [{id, n, path, selector, atX?, atY?, atW?, atH?, resolved?}], focus?, puff?}",
+    says: "Whether it picks (`on`: the pointer lights elements, and a click sends `comment-pick` instead of acting on the page; `quiet`, a box of the shell's open: nothing lit, and a press sends `comment-dismiss`), and the pins to draw, each at the spot it was clicked (`atX`, `atY`, thousandths of its element) on the element its selector finds on its page (none while its window's comment mode is off); `focus`, a thread picked from the window's list: its element brought into view, and its pin's place sent as `comment-open`; `puff`, a thread deleted: its pin goes up in smoke where it stood; `draft`, a new comment's spot while its box is open: an empty pin there (and its area, dashed).",
+  },
+  commentPick: {
+    kind: "comment-pick",
+    from: "the comment picker → the shell",
+    fields: "{target: {path, selector, tag, text, html, width, height, viewport, atX, atY, atW?, atH?}, x, y}",
+    says: "The element clicked while picking, or an area dragged out (`atW`, `atH`: its size in thousandths of the element holding it), as the page describes it (a hint, never a grant), and where (`x`, `y` in the page's view): the shell opens a box there for the comment's words.",
+  },
+  commentOpen: {
+    kind: "comment-open",
+    from: "the comment picker → the shell",
+    fields: "{id, x, y}",
+    says: "Its pin was pressed (or its thread brought into view for `focus`), at `x`, `y` in the page's view: the shell shows that thread beside it.",
+  },
+  commentPeek: {
+    kind: "comment-peek",
+    from: "the comment picker → the shell",
+    fields: "{id?, x, y}",
+    says: "The pointer came onto a thread's pin (`id`, its place `x`, `y` in the page's view): the shell shows a glance at that thread beside it; with no `id`, it left the pins and the glance goes.",
+  },
+  commentCancel: {
+    kind: "comment-cancel",
+    from: "the comment picker → the shell",
+    fields: "{}",
+    says: "Escape pressed in the page while picking: the shell stops picking.",
+  },
+  commentToggle: {
+    kind: "comment-toggle",
+    from: "the comment picker → the shell",
+    fields: "{}",
+    says: "C pressed in the page (not typing, no modifier, the page's own code not having taken it): the shell turns its window's comment mode on or off.",
+  },
+  commentDismiss: {
+    kind: "comment-dismiss",
+    from: "the comment picker → the shell",
+    fields: "{}",
+    says: "A press on the page while a comment box is open (`quiet`): the shell closes the box; the press acts on nothing.",
+  },
+  commentMissing: {
+    kind: "comment-missing",
+    from: "the comment picker → the shell",
+    fields: "{ids}",
+    says: "The threads of this page whose elements it cannot find now: the shell counts them apart, as the page having changed.",
+  },
   // ---- the alerts worker ----
   openChat: {
     kind: "open-chat",

@@ -301,6 +301,19 @@ pub mod limits {
     /// reads, and a small alarm pass. What their fires start is its
     /// owner's ledger's to bound.
     pub const RECORD_SCHEDULES_MAX: usize = 32;
+    /// A fragment's comments (docs/api.md, Comments), first comments and
+    /// replies together: its list is answered whole, so at most this many,
+    /// each held to the bounds below, keep that answer well under a MiB.
+    pub const COMMENTS_MAX: usize = 500;
+    /// A comment's words, in characters.
+    pub const COMMENT_TEXT_MAX_CHARS: usize = 2000;
+    /// What a comment's target keeps of its element: its selector, its
+    /// visible text and its HTML, each cut to these, in characters, and
+    /// its page's path.
+    pub const COMMENT_SELECTOR_MAX_CHARS: usize = 300;
+    pub const COMMENT_ELEMENT_TEXT_MAX_CHARS: usize = 200;
+    pub const COMMENT_ELEMENT_HTML_MAX_CHARS: usize = 600;
+    pub const COMMENT_PATH_MAX_CHARS: usize = 300;
     /// The closest two fires of one scheduled record may be, in minutes:
     /// every 15 at most often. A record is what wakes a computer that
     /// follows its channel (an agent's `tasks`: a turn of model calls, and
@@ -2754,6 +2767,120 @@ pub struct ScheduleList {
 pub struct ScheduleAdded {
     pub schedule: Schedule,
     pub replayed: bool,
+}
+
+/// What a comment points at on a fragment's page (docs/api.md, Comments):
+/// the element its author picked, as the page's own picker described it
+/// (cell/comments.mjs). For agents: the shell shows the note and its pin,
+/// not these. The page's code can say anything here, so it is a hint for
+/// whoever acts on the comment, never a grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CommentTarget {
+    /// The page's path, from its root (`/`, `/settings.html`).
+    pub path: String,
+    /// A CSS selector that found the element as it was picked.
+    pub selector: String,
+    /// Its tag, lower case (`button`); none from an agent naming it by
+    /// selector alone (`fragment comment add --on`).
+    #[serde(default)]
+    pub tag: String,
+    /// The start of its visible text.
+    #[serde(default)]
+    pub text: String,
+    /// The start of its HTML.
+    #[serde(default)]
+    pub html: String,
+    /// Its size on screen, in CSS pixels.
+    /// None (0) from an agent naming it by selector alone.
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    /// How wide the page was when it was picked; none (0) from an agent.
+    #[serde(default)]
+    pub viewport: u32,
+    /// Where in the element it was clicked, in thousandths of its width and
+    /// height from its top left (`0..=1000`): its pin is drawn there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_x: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_y: Option<u16>,
+    /// An area drawn on the page (a drag, not a click): its size in
+    /// thousandths of the element's, from `at_x`, `at_y` (its top left).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_w: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_h: Option<u16>,
+}
+
+/// `POST /api/f/<name>/comments` (a member, signed in): a comment on an
+/// element (`target`), or a reply to a thread (`replyTo`, its first
+/// comment's id), never both.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AddComment {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<CommentTarget>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<i64>,
+}
+
+/// `PUT /api/f/<name>/comments/<id>` (editor): a thread resolved, or
+/// reopened.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetComment {
+    pub resolved: bool,
+}
+
+/// A comment, as a fragment's members read it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Comment {
+    pub id: i64,
+    /// Its thread's first comment; none on a first comment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<i64>,
+    /// Who wrote it (an npub).
+    pub author: String,
+    pub text: String,
+    /// What a first comment points at; none on a reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<CommentTarget>,
+    /// The live deploy its page showed when it was written, when one had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<String>,
+    pub created_at: i64,
+    /// When its thread was resolved, and by whom; on a first comment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_by: Option<String>,
+}
+
+/// Someone a comment names, as its readers see them: a person's email
+/// (to a member, of a member: decision 48), an agent's title.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommentAuthor {
+    pub kind: IdentityKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<String>,
+}
+
+/// `GET /api/f/<name>/comments` (a member, signed in): every comment,
+/// oldest first, and the people they name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommentList {
+    pub comments: Vec<Comment>,
+    #[serde(default)]
+    pub authors: std::collections::BTreeMap<String, CommentAuthor>,
 }
 
 /// `POST /api/f/<name>/replay` (editor): runs a held or blocked run again
