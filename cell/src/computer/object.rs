@@ -1368,8 +1368,9 @@ impl ComputerCell {
             if let Some(ended) = step.ended {
                 line["ended"] = json!(ended);
             }
-            if let SaveNote::Says(note) = &step.note {
-                line["note"] = json!(fragment_core::glance::why(note));
+            if matches!(step.note, SaveNote::Says(_)) {
+                // said to be: its words are its owner's (a backup's error)
+                line["note"] = json!(true);
             }
             console_log!("{line}");
             // the start under way came up, took a turn, or ended: its line

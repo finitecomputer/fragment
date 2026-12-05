@@ -1821,7 +1821,7 @@ fn crash_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str) 
             && on.body["diagnoseUntil"].as_i64().is_some_and(|u| u > crate::api::now_ms())
             && named
             && lines.len() == unnamed.len() + 1
-            && lines.last().is_some_and(|l| l["agent"] == c.agent && l["status"] == 200 && l["ms"].is_i64() && l["path"] == "/v1/chat/completions")
+            && lines.last().is_some_and(|l| l["computer"] == c.id && l["agent"] == c.agent && l["status"] == 200 && l["ms"].is_i64() && l["path"] == "/v1/chat/completions")
             && off.status == 200
             && off.body["diagnoseUntil"].is_null()
             && answered
@@ -3566,7 +3566,10 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
     );
     // its first start's line landed (named): from here off, as by default,
     // but where a check reads its lines by its id
-    let _ = s.eventually(wake, || !node_line(s, &id, |l| l["start"]["generation"] == 1).is_null());
+    // (a hosted run reads no node log: its start line checks are skipped)
+    if !s.hosted() {
+        let _ = s.eventually(wake, || !node_line(s, &id, |l| l["start"]["generation"] == 1).is_null());
+    }
     let _ = api.signed(&owner, "PUT", &format!("/api/computers/{id}/diagnose"), Some(&json!({ "on": false })));
     // its end is posted just after its reply
     let started_and_ended = |work: &[Value]| ["turn.start", "turn.end"].iter().all(|k| work.iter().any(|r| r["body"]["kind"] == *k && r["principal"] == identity.as_str()));
