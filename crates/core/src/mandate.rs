@@ -452,7 +452,7 @@ pub fn proof<'a>(owner: &str, turns: &[Turn<'a>]) -> Proof<'a> {
 pub fn honors_for(method: &str, path: &str) -> bool {
     let p = path.split('?').next().unwrap_or(path);
     let stage_copy = method == "POST" && p.starts_with("/api/migrations/stages/") && p.ends_with("/copy");
-    p.starts_with("/api/f/") || p == "/api/fragments" || p == "/api/invites" || p.starts_with("/api/invites/") || (method == "POST" && p == "/api/search") || stage_copy
+    p.starts_with("/api/f/") || p == "/api/fragments" || p == "/api/invites" || p.starts_with("/api/invites/") || (matches!(method, "GET" | "POST") && p == "/api/search") || stage_copy
 }
 
 /// One of an agent's calls, as its egress reads it (`signs`).
@@ -727,7 +727,7 @@ mod tests {
         assert!(matches!(signs(&proof(&bens_turn), invites), Signs::Refused(_)), "never on someone else's ask");
         assert_eq!(signs(&proof(&none), Call { for_owner: false, ..invites }), Signs::Itself, "unnamed, its own");
         // the routes that take whom it acts for
-        for (method, path, takes) in [("GET", "/api/f/x/ops", true), ("POST", "/api/fragments", true), ("GET", "/api/invites", true), ("POST", "/api/search", true), ("GET", "/api/search", false), ("POST", "/api/migrations/stages/s1/copy", true), ("GET", "/api/notices", false), ("GET", "/f/x/page", false), ("POST", "/api/models/v1/chat/completions", false)] {
+        for (method, path, takes) in [("GET", "/api/f/x/ops", true), ("POST", "/api/fragments", true), ("GET", "/api/invites", true), ("POST", "/api/search", true), ("GET", "/api/search", true), ("POST", "/api/migrations/stages/s1/copy", true), ("GET", "/api/notices", false), ("GET", "/f/x/page", false), ("POST", "/api/models/v1/chat/completions", false)] {
             assert_eq!(honors_for(method, path), takes, "{method} {path}");
         }
     }
@@ -762,6 +762,7 @@ mod tests {
             ("GET", "/f/recipes--k3x9/index.html"),
             ("GET", "/api/f/recipes--k3x9/files"),
             ("POST", "/api/fragments"),
+            ("GET", "/api/search"),
             ("POST", "/api/search"),
             ("PUT", "/api/f/talk--k3x9/members/npub1x"),
             ("DELETE", "/api/f/talk--k3x9/channels/chat"),

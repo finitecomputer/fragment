@@ -354,21 +354,26 @@ enum Cmd {
         #[arg(long)]
         back: bool,
     },
-    /// Search fragments' own indexes by their words and their meaning, as
-    /// one (a reader's, in each): each result a section of one of their
-    /// sources, best first, named by its fragment, with a snippet. `--json`
-    /// also says how each fragment answered
+    /// Search fragments' own indexes (brains, Session Archive) and live chats,
+    /// as one (a reader's, in each): `--all` searches brains, Session Archive,
+    /// and live chats; `--chats` searches live chat messages directly; `--in`
+    /// searches named fragments (including chats). `--json` also says how each
+    /// fragment answered
     Search {
         /// What to find, in words
         query: String,
         /// The fragments to search (`--in parent,research,delivery`; one is
-        /// `--in notes`)
-        #[arg(long = "in", value_delimiter = ',', required_unless_present = "all", conflicts_with = "all")]
+        /// `--in notes`, or a chat name)
+        #[arg(long = "in", value_delimiter = ',', required_unless_present_any = ["all", "chats"], conflicts_with_all = ["all", "chats"])]
         fragments: Vec<String>,
-        /// Your brains and your Session Archive (not the ones you
-        /// archived), 32 at most, by name
-        #[arg(long)]
+        /// Your brains, Session Archive, and live chats (not the ones you
+        /// archived), 32 indexed fragments at most by name plus live messages
+        #[arg(long, conflicts_with = "chats")]
         all: bool,
+        /// Search live chat messages directly (Finite Chat, Telegram, Slack,
+        /// SimpleX) using exact keywords (1-8 words, newest first)
+        #[arg(long)]
+        chats: bool,
         /// How many results, at most (1 to 50; 10 unnamed)
         #[arg(long)]
         limit: Option<usize>,
@@ -378,10 +383,10 @@ enum Cmd {
         /// Only sources with this field (`--field kind=chat`); each named is required
         #[arg(long = "field", value_name = "NAME=VALUE")]
         fields: Vec<String>,
-        /// Only sections at or after this time (RFC 3339)
+        /// Only sections/messages at or after this time (RFC 3339)
         #[arg(long)]
         after: Option<String>,
-        /// Only sections before this time
+        /// Only sections/messages before this time (RFC 3339)
         #[arg(long)]
         before: Option<String>,
     },
@@ -438,9 +443,15 @@ enum Cmd {
     Channel {
         name: String,
         channel: Option<String>,
-        /// Records after this sequence number
-        #[arg(long, default_value = "0")]
-        after: i64,
+        /// Records after this sequence number (default 0 unless --before is given)
+        #[arg(long, conflicts_with = "before")]
+        after: Option<i64>,
+        /// Records before this sequence number (backwards page)
+        #[arg(long, conflicts_with = "after", conflicts_with = "follow")]
+        before: Option<i64>,
+        /// At most this many records per page
+        #[arg(long, conflicts_with = "follow")]
+        limit: Option<usize>,
         /// Keep streaming new records (one JSON line each)
         #[arg(long)]
         follow: bool,
@@ -3128,25 +3139,116 @@ fn run(cli: Cli) -> Result<()> {
                 println!("{line}");
             }
         }
-        Cmd::Search { query, fragments, all, limit, mode, fields, after, before } => {
-            let fragments = match all {
+        Cmd::Search { query, fragments, all, chats, limit, mode, fields, after, before } => {
+            if let Some(l) = limit {
+                if !(1..=fragment_proto::search::RESULTS_MAX).contains(&l) {
+                    return Err(usage(format!("--limit must be 1 to {}", fragment_proto::search::RESULTS_MAX)));
+                }
+            }
+            if let Some(a) = after.as_deref() {
+                fragment_core::search::parse_time_ms(a).map_err(|e| usage(format!("--after {e}")))?;
+            }
+            if let Some(b) = before.as_deref() {
+                fragment_core::search::parse_time_ms(b).map_err(|e| usage(format!("--before {e}")))?;
+            }
+            if chats {
+                if !fields.is_empty() {
+                    return Err(usage("--field applies to indexed brains/archives (--in / --all), not --chats"));
+                }
+                if mode.as_deref() == Some("semantic") {
+                    return Err(usage("--chats searches live messages by keywords (lexical), not --mode semantic"));
+                }
+                let live_limit = limit.unwrap_or(fragment_proto::search::RESULTS_DEFAULT);
+                let mut answer = search::live(&c, &query, None, after.as_deref(), before.as_deref(), false)?;
+                answer.messages = search::filter_messages(answer.messages, &std::collections::HashSet::new(), None, after.as_deref(), before.as_deref(), Some(live_limit)).map_err(usage)?;
+                json_exit(j, &answer);
+                if answer.messages.is_empty() {
+                    eprintln!("nothing found");
+                } else {
+                    search::print_messages(&answer.messages);
+                }
+                return Ok(());
+            }
+            let parsed_mode: Option<fragment_proto::search::Mode> = mode.map(|m| serde_json::from_value(json!(m)).expect("clap took one of the modes"));
+            let want_live = fields.is_empty() && parsed_mode != Some(fragment_proto::search::Mode::Semantic);
+            let mut archived = std::collections::HashSet::new();
+            let indexed_fragments = match all {
                 true => {
-                    let (names, left) = search::all(&c.call_as(c.get("/api/fragments")?)?);
-                    if names.is_empty() {
-                        return Err(usage("--all found no brain or Session Archive of yours to search: name some with --in"));
+                    let list: FragmentList = c.call_as(c.get("/api/fragments?archived=false")?)?;
+                    for f in &list.fragments {
+                        if f.archived {
+                            archived.insert(f.name.clone());
+                        }
                     }
+                    let (names, left) = search::all(&list);
                     if left > 0 {
-                        eprintln!("(searching the first {} by name; {left} more left out: name them with --in)", names.len());
+                        eprintln!("(searching the first {} indexed fragments by name; {left} more left out: name them with --in)", names.len());
                     }
                     names
                 }
-                false => fragments,
+                false => fragments.iter().map(|f| c.fragment(f)).collect::<Result<Vec<_>>>()?,
             };
-            let mode = mode.map(|m| serde_json::from_value(json!(m)).expect("clap took one of the modes"));
-            let asked = search::across(query, fragments, limit, mode, &fields, after, before).map_err(usage)?;
-            let answer = search::search(&c, asked)?;
-            json_exit(j, &answer);
-            search::print(&answer);
+            let effective_limit = limit.unwrap_or(fragment_proto::search::RESULTS_DEFAULT);
+            let mut across_answer = if indexed_fragments.is_empty() {
+                None
+            } else {
+                let asked = search::across(query.clone(), indexed_fragments.clone(), limit, parsed_mode, &fields, after.clone(), before.clone()).map_err(usage)?;
+                Some(search::search(&c, asked)?)
+            };
+            let mut live_messages = Vec::new();
+            let mut live_searched = std::collections::HashSet::new();
+            // `balance_counts(n >= 1, _, 1)` always returns `(1, 0)`, so with
+            // `--all --limit 1` and an indexed hit, live hits would be dropped.
+            let live_skipped_for_limit_one = all && effective_limit == 1 && across_answer.as_ref().is_some_and(|a| !a.results.is_empty());
+            if want_live && !live_skipped_for_limit_one {
+                if all {
+                    match fragment_core::search::Query::parse(&query) {
+                        Ok(_) => match search::live(&c, &query, None, after.as_deref(), before.as_deref(), true) {
+                            Ok(live_ans) => {
+                                live_messages = search::filter_messages(live_ans.messages, &archived, None, after.as_deref(), before.as_deref(), Some(effective_limit)).map_err(usage)?;
+                            }
+                            Err(e) if across_answer.is_none() => return Err(e),
+                            Err(e) => {
+                                eprintln!("(live chats skipped: {e})");
+                            }
+                        },
+                        Err(_) => {
+                            eprintln!("(live chats skipped: live chat search takes at most {} words / {} bytes; use --chats with shorter keywords)", fragment_proto::limits::SEARCH_QUERY_WORDS_MAX, fragment_proto::limits::SEARCH_QUERY_MAX_BYTES);
+                        }
+                    }
+                } else if !indexed_fragments.is_empty() && fragment_core::search::Query::parse(&query).is_ok() {
+                    match search::live(&c, &query, Some(&indexed_fragments), after.as_deref(), before.as_deref(), false) {
+                        Ok(live_ans) => {
+                            for name in &indexed_fragments {
+                                live_searched.insert(name.clone());
+                            }
+                            live_messages = search::filter_messages(live_ans.messages, &archived, Some(&live_searched), after.as_deref(), before.as_deref(), Some(effective_limit)).map_err(usage)?;
+                        }
+                        Err(e) => {
+                            eprintln!("(live chats skipped: {e})");
+                        }
+                    }
+                }
+            }
+            let indexed_len = across_answer.as_ref().map_or(0, |a| a.results.len());
+            let (indexed_keep, live_keep) = search::balance_counts(indexed_len, live_messages.len(), effective_limit);
+            if let Some(ref mut a) = across_answer {
+                a.results.truncate(indexed_keep);
+            }
+            live_messages.truncate(live_keep);
+            if j {
+                let mut out = match &across_answer {
+                    Some(a) => serde_json::to_value(a)?,
+                    None => json!({ "results": [], "fragments": [], "semantic": "off" }),
+                };
+                if !live_messages.is_empty() {
+                    if let Some(obj) = out.as_object_mut() {
+                        obj.insert("messages".into(), serde_json::to_value(&live_messages)?);
+                    }
+                }
+                json_exit(j, &out);
+            }
+            search::print_unified(across_answer.as_ref(), &live_messages, &live_searched);
         }
         Cmd::Blob { sub: BlobCmd::Put { name, file } } => {
             let bytes = std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
@@ -3230,17 +3332,24 @@ fn run(cli: Cli) -> Result<()> {
                 println!("{}\t{}{post}\t{} records", ch["name"].as_str().unwrap_or(""), ch["read"].as_str().unwrap_or(""), ch["seq"]);
             }
         }
-        Cmd::Channel { name, channel: Some(channel), after, follow } => {
+        Cmd::Channel { name, channel: Some(channel), after, before, limit, follow } => {
             if follow {
                 if j {
                     return Err(usage("--follow streams JSON lines; --json does not apply"));
                 }
                 // the live socket takes a name in full (`todo--k3x9`)
                 let name = c.fragment(&name)?;
-                watch::follow_channel(&c, &name, &channel, after)?;
+                watch::follow_channel(&c, &name, &channel, after.unwrap_or(0))?;
                 return Ok(());
             }
-            let v: ChannelPage = c.call_as(c.get(&format!("/api/f/{name}/channels/{channel}?after={after}"))?)?;
+            let mut query = match before {
+                Some(b) => format!("before={b}"),
+                None => format!("after={}", after.unwrap_or(0)),
+            };
+            if let Some(l) = limit {
+                query.push_str(&format!("&limit={l}"));
+            }
+            let v: ChannelPage = c.call_as(c.get(&format!("/api/f/{name}/channels/{channel}?{query}"))?)?;
             json_exit(j, &v);
             for r in &v.records {
                 println!("{}", serde_json::to_string(r)?);

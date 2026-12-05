@@ -1086,7 +1086,7 @@ mod tests {
     /// it loaded.
     #[test]
     fn an_agent_is_told_where_past_conversations_are() {
-        for said in ["`session_search` sees only this computer's other chats since it started", "never the one you are in", "chats imported from elsewhere", "fragment search --all \"<words>\"", "`--in <fragment>`"] {
+        for said in ["`session_search` sees only this computer's other chats since it started", "never the one you are in", "chats imported from elsewhere", "fragment search --all \"<words>\"", "`--chats \"<words>\"`", "`--in <fragment>`"] {
             assert!(COMPUTER_PAGE.contains(said), "computer.md says {said}");
         }
         assert!(PLATFORM_DESCRIPTION.contains("to search past conversations and brains (`fragment search`)"));
