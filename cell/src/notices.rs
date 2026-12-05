@@ -35,12 +35,12 @@ pub(crate) async fn route(req: &Request, env: &Env, cfg: &crate::config::Config,
     // a client that draws a notice's field, and every word of a card before
     // its actions (the shell's band), says so; any other is sent a Vault
     // ask's link in place of its field and its grant (`vault::notices`).
-    // A client with a notification bell opts in to `quiet: true` notices via
-    // `?bell=1`, so older shells and iOS never show bell-only items in their
+    // A client with a notifications inbox opts in to `quiet: true` notices via
+    // `?inbox=1`, so older shells and iOS never show inbox-only items in their
     // undismissible top band.
     let fields = url.query_pairs().any(|(k, v)| k == "field" && v == "1");
-    let bell = url.query_pairs().any(|(k, v)| k == "bell" && v == "1");
-    let asked = serde_json::to_string(&NoticesOf { person: person.clone(), changelog: changelog.clone(), include_quiet: bell })
+    let inbox = url.query_pairs().any(|(k, v)| k == "inbox" && v == "1");
+    let asked = serde_json::to_string(&NoticesOf { person: person.clone(), changelog: changelog.clone(), include_quiet: inbox })
         .map_err(|e| CellError::host(format!("a registry call: {e}")))?;
     let ((ledger, vault, computer, registry, moves), acks) = join(
         join5(
@@ -77,11 +77,11 @@ pub(crate) async fn route(req: &Request, env: &Env, cfg: &crate::config::Config,
     let fresh = fragment_core::notice::FreshSince { credit_at: ledger.credit_at, spending_at: ledger.spending_at };
     let ledger_bytes = serde_json::to_vec(&ledger.notices).map_err(|e| CellError::host(format!("ledger notices encode: {e}")))?;
     let registry_bytes = serde_json::to_vec(&registry.notices).map_err(|e| CellError::host(format!("registry notices encode: {e}")))?;
-    let finalized = fragment_core::notice::finalize(&[&ledger_bytes, &vault?, &computer, &registry_bytes, &moves?], &acks?, bell, &platform, changelog, fresh)
+    let finalized = fragment_core::notice::finalize(&[&ledger_bytes, &vault?, &computer, &registry_bytes, &moves?], &acks?, inbox, &platform, changelog, fresh)
         .ok_or_else(|| CellError::host("an owner's notices did not decode as a notice list"))?;
-    // Only prune stale read-only acks on full `?bell=1` reads (where all quiet & banner
+    // Only prune stale read-only acks on full `?inbox=1` reads (where all quiet & banner
     // notices were queried), guarded by `dismissed_at IS NULL AND read_at = ?`.
-    if bell && !finalized.stale_acks.is_empty() {
+    if inbox && !finalized.stale_acks.is_empty() {
         let _ = crate::principal::ask(env, &person, &ForgetNoticeAcksCall { stale: finalized.stale_acks }).await;
     }
     crate::json_answer(&finalized.list)

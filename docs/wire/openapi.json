@@ -1954,7 +1954,7 @@
       },
       "MarkNoticesRead": {
         "additionalProperties": false,
-        "description": "`POST /api/notices/read`: mark these notice IDs as read in the bell.",
+        "description": "`POST /api/notices/read`: mark these notice IDs as read in the inbox.",
         "properties": {
           "ids": {
             "items": {
@@ -2213,7 +2213,7 @@
           },
           "at": {
             "default": null,
-            "description": "When the notice was created (ms since the epoch), for relative time in the bell.",
+            "description": "When the notice was created (ms since the epoch), for relative time in the inbox.",
             "format": "int64",
             "type": [
               "integer",
@@ -2271,12 +2271,12 @@
           },
           "quiet": {
             "default": false,
-            "description": "Shown in the notification bell only (not in the top banner above chat).",
+            "description": "Shown in the notifications inbox only (not in the top banner above chat).",
             "type": "boolean"
           },
           "read": {
             "default": false,
-            "description": "Whether the person has already read this notice in the bell.",
+            "description": "Whether the person has already read this notice in the inbox.",
             "type": "boolean"
           },
           "text": {
@@ -7903,9 +7903,9 @@
             }
           },
           {
-            "description": "`1`: include `quiet: true` bell-only notices (low-credit warnings, quiet operator broadcasts) in addition to top-band notices.",
+            "description": "`1`: include `quiet: true` inbox-only notices (low-credit warnings, quiet operator broadcasts) in addition to top-band notices.",
             "in": "query",
-            "name": "bell",
+            "name": "inbox",
             "required": false,
             "schema": {
               "type": "string"

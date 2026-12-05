@@ -1614,11 +1614,11 @@ button.skills-row-managed { flex-direction: row; align-items: center; gap: 14px;
 .phone-sheet li small { display: block; font-size: 14px; color: var(--text-secondary); }
 .phone-sheet li svg { width: 18px; height: 18px; vertical-align: -3px; }
 
-/* ---- Notification bell (Option B: sidebar top bar, beside launcher) & popover ---- */
+/* ---- Notifications inbox (sidebar top bar, beside launcher) & popover ---- */
 .sidebar-top-actions { display: flex; align-items: center; gap: 4px; flex: none; }
-.sidebar-bell { position: relative; }
-.sidebar-bell.is-open { background: var(--bg-active); color: var(--text-primary); }
-.bell-badge {
+.sidebar-inbox { position: relative; }
+.sidebar-inbox.is-open { background: var(--bg-active); color: var(--text-primary); }
+.inbox-badge {
   position: absolute; top: 1px; right: 1px;
   min-width: 15px; height: 15px; padding: 0 4px;
   border-radius: 999px; background: var(--accent-blue); color: var(--bg-window);

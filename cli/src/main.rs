@@ -706,7 +706,7 @@ enum OperatorCmd {
         /// Severity level: info (default) or warn
         #[arg(long, default_value = "info")]
         level: String,
-        /// Also show as a banner above chat (default: bell only)
+        /// Also show as a banner above chat (default: inbox only)
         #[arg(long)]
         banner: bool,
         /// Link to the deployment's changelog fragment (optional anchor, e.g. 2026-12-04)
@@ -2312,7 +2312,7 @@ fn run(cli: Cli) -> Result<()> {
                     a["id"].as_str().unwrap_or("?"),
                     a["audience"].as_str().unwrap_or("?"),
                     a["title"].as_str().unwrap_or("?"),
-                    if a["quiet"] == true { "bell" } else { "banner+bell" },
+                    if a["quiet"] == true { "inbox" } else { "banner+inbox" },
                     if a["retractedAt"].is_null() { "" } else { "  [retracted]" }
                 );
             }

@@ -2661,7 +2661,7 @@ in place. Their pages are told when notices change (`watch`'s `changed`).
 
 | method & path | who | answer |
 | --- | --- | --- |
-| `GET /api/notices[?field=1][&bell=1]` | a person (an agent 403) | → `NoticeList {notices: [Notice], changelog?}`: their ledger's (out of credit, and with `bell=1` a quiet 20% low-credit warning), their Vault's, their computer's (with "What's new" when `changelog_fragment` is set), then the registry's (their seat, invites, access requests, and operator broadcasts eligible by audience and join time), then the move's offers; `bell=1` includes `quiet: true` notices so legacy clients without a bell never show them in the top band |
+| `GET /api/notices[?field=1][&inbox=1]` | a person (an agent 403) | → `NoticeList {notices: [Notice], changelog?}`: their ledger's (out of credit, and with `inbox=1` a quiet 20% low-credit warning), their Vault's, their computer's (with "What's new" when `changelog_fragment` is set), then the registry's (their seat, invites, access requests, and operator broadcasts eligible by audience and join time), then the move's offers; `inbox=1` includes `quiet: true` notices so legacy clients without an inbox never show them in the top band |
 | `POST /api/notices/read` | a person (an agent 403) | `MarkNoticesRead {ids}` (at most 100) → `{ok: true}`; records `read_at` in `PrincipalCell` and notifies open tabs |
 | `POST /api/notices/dismiss` | a person (an agent 403) | `DismissNotice {id}` → `{ok: true}`; records `dismissed_at` in `PrincipalCell` (hides `dismissible: true` notices) and notifies open tabs |
 | `GET /api/admin/notifications` | an operator | → `AnnouncementList {announcements}`: newest broadcasts (active and retracted) |

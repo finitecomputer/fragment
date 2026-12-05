@@ -241,7 +241,7 @@
   // shell shows them what to tell whoever runs the deployment.
   // "support_url": "mailto:help@example.dev",
   // The deployment's public changelog fragment, opened inside the shell
-  // from update notices and the notification bell ("What's new"): either a
+  // from update notices and the notifications inbox ("What's new"): either a
   // fragment name on this deployment (`changelog--xxxx`) or a full https://
   // URL (so a preview can point at production's changelog).
   // "changelog_fragment": "changelog--xxxx",

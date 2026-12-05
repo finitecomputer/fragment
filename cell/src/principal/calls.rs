@@ -306,7 +306,7 @@ impl Call for NoticeAcks {
     type Answer = Vec<fragment_core::notice::NoticeAck>;
 }
 
-/// `POST /notices/read`: mark these notice IDs read in this person's bell.
+/// `POST /notices/read`: mark these notice IDs read in this person's inbox.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct MarkNoticesReadCall {
     pub ids: Vec<String>,

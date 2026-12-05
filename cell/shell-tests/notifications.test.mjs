@@ -1,11 +1,11 @@
-// cell/shell/notifications.js: the Option B notification bell, unread count,
+// cell/shell/notifications.js: the notifications inbox, unread count,
 // relative time formatting, quiet/banner inclusion, optimistic mark-read and
 // dismiss (with rollback on failure), Vault field-notice routing, mobile
 // sidebar toggle badge sync, and changelog link behavior. Run by `cargo xtask check`.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { agoShort, bellNotices, unreadCount, createNotifications } from "../shell/notifications.js";
+import { agoShort, inboxNotices, unreadCount, createNotifications } from "../shell/notifications.js";
 
 test("agoShort formats relative notice timestamps cleanly", () => {
   const now = 1_700_000_000_000;
@@ -16,7 +16,7 @@ test("agoShort formats relative notice timestamps cleanly", () => {
   assert.equal(agoShort(undefined, now), "");
 });
 
-test("bellNotices includes both banner and quiet notices, excludes mustAnswer and expired", () => {
+test("inboxNotices includes both banner and quiet notices, excludes mustAnswer and expired", () => {
   const now = 10_000;
   const all = [
     { id: "update:abc", kind: "update", quiet: false, read: false },
@@ -26,7 +26,7 @@ test("bellNotices includes both banner and quiet notices, excludes mustAnswer an
     { id: "spending", kind: "spending", until: { at: 9_000, said: "Clears" }, read: false },
     { id: "spending2", kind: "spending", until: { at: 20_000, said: "Clears" }, read: false },
   ];
-  const shown = bellNotices(all, now);
+  const shown = inboxNotices(all, now);
   assert.deepEqual(shown.map((n) => n.id), ["update:abc", "announce:1", "credit_low:2026-12", "spending2"]);
   assert.equal(unreadCount(all, now), 3);
 });
@@ -179,7 +179,7 @@ test("createNotifications syncs sidebar toggle badge, routes Vault field actions
       { id: "announce:1", kind: "announcement", quiet: true, read: false, dismissible: true, title: "Plain broadcast", text: "Hello everyone." },
     ];
 
-    const bell = createNotifications({
+    const inbox = createNotifications({
       button,
       badge,
       toggleButton,
@@ -205,12 +205,12 @@ test("createNotifications syncs sidebar toggle badge, routes Vault field actions
       act: (n, a) => acted.push({ n, a }),
       focusBanner: (id) => focused.push(id),
       openLink: () => false,
-      load: async () => bell.render(),
+      load: async () => inbox.render(),
       timers: { setInterval: () => 1, clearInterval: () => {} },
       now: () => 1_700_000_000_000,
     });
 
-    bell.render();
+    inbox.render();
     assert.equal(badge.textContent, "2");
     assert.equal(badge.hidden, false);
     assert.equal(toggleBadge.textContent, "2");
@@ -219,7 +219,7 @@ test("createNotifications syncs sidebar toggle badge, routes Vault field actions
 
     // Open popover: focuses first control, no internal "Banner" pill,
     // and all unread -> no Unread/Earlier section headers yet.
-    bell.toggle();
+    inbox.toggle();
     assert.equal(findAll(popover, (n) => n.classList.contains("notif-pill")).length, 0);
     assert.equal(findAll(popover, (n) => n.classList.contains("notif-section")).length, 0);
     assert.ok(popover.contains(globalThis.document.activeElement), "opening moves focus into popover");
@@ -229,7 +229,7 @@ test("createNotifications syncs sidebar toggle badge, routes Vault field actions
     // and mixed read/unread list now splits into Unread and Earlier sections.
     const plainRow = findAll(popover, (n) => n.dataset.id === "announce:1")[0];
     plainRow.click(plainRow);
-    assert.equal(bell.isOpen(), true, "clicking unread row must keep popover open");
+    assert.equal(inbox.isOpen(), true, "clicking unread row must keep popover open");
     assert.equal(badge.textContent, "1");
     assert.equal(toggleBadge.textContent, "1");
     assert.deepEqual(
@@ -242,12 +242,12 @@ test("createNotifications syncs sidebar toggle badge, routes Vault field actions
     // Click Vault field action -> closes popover and calls focusBanner instead of act().
     const saveBtn = findAll(popover, (n) => n.tagName === "BUTTON" && n.textContent === "Save")[0];
     saveBtn.click();
-    assert.equal(bell.isOpen(), false);
+    assert.equal(inbox.isOpen(), false);
     assert.deepEqual(focused, ["vault:1"]);
     assert.equal(acted.length, 0);
 
     // Failed dismiss rolls back item and shows inline error.
-    bell.toggle();
+    inbox.toggle();
     failDismiss = true;
     const dismissBtn = findAll(popover, (n) => n.classList.contains("notif-dismiss"))[0];
     dismissBtn.click();
@@ -259,9 +259,9 @@ test("createNotifications syncs sidebar toggle badge, routes Vault field actions
 
     // Empty state renders title and subline when all notices are gone.
     current = [];
-    bell.render();
+    inbox.render();
     assert.equal(findAll(popover, (n) => n.classList.contains("notif-empty-title"))[0]?.textContent, "You’re all caught up");
-    bell.dispose();
+    inbox.dispose();
   });
 });
 
@@ -284,7 +284,7 @@ test("createNotifications skips background refresh when signed out and chunks >1
       title: `Item ${i}`,
     }));
     let tick = 1_000_000;
-    const bell = createNotifications({
+    const inbox = createNotifications({
       button,
       badge,
       popover,
@@ -312,13 +312,13 @@ test("createNotifications skips background refresh when signed out and chunks >1
     assert.equal(refreshes, 0);
 
     // Mark all read on 125 items splits into 100 + 25 batches and keeps popover open.
-    bell.toggle();
+    inbox.toggle();
     const markAll = findAll(popover, (n) => n.classList.contains("notif-mark-all"))[0];
     markAll.click();
-    assert.equal(bell.isOpen(), true, "clicking Mark all read keeps popover open");
+    assert.equal(inbox.isOpen(), true, "clicking Mark all read keeps popover open");
     await new Promise((r) => setTimeout(r, 0));
     assert.deepEqual(batches, [100, 25]);
-    bell.dispose();
+    inbox.dispose();
   });
 });
 
@@ -355,8 +355,8 @@ test("createNotifications renders full Vault detail before Allow and keeps faile
         actions: [{ label: "Buy $25 of credit", post: "/api/billing/packs", body: {} }],
       },
     ];
-    let bell = null;
-    bell = createNotifications({
+    let inbox = null;
+    inbox = createNotifications({
       button,
       badge,
       popover,
@@ -366,22 +366,22 @@ test("createNotifications renders full Vault detail before Allow and keeps faile
       changelog: () => null,
       act: async (n) => {
         pending.add(n.id);
-        bell.render();
+        inbox.render();
         await Promise.resolve();
         pending.delete(n.id);
         if (!actResult) errors.set(n.id, "Card declined. Try again.");
         else errors.delete(n.id);
-        bell.render();
+        inbox.render();
         return actResult;
       },
       noticeError: (id) => errors.get(id) ?? "",
       noticePending: (id) => pending.has(id),
       openLink: () => false,
-      load: async () => bell.render(),
+      load: async () => inbox.render(),
       timers: { setInterval: () => 1, clearInterval: () => {} },
       now: () => 1_700_000_000_000,
     });
-    bell.toggle();
+    inbox.toggle();
     const vaultRow = findAll(popover, (n) => n.dataset.id === "vault_ask:abc")[0];
     const detail = findAll(vaultRow, (n) => n.classList.contains("notif-detail"))[0];
     assert.ok(detail?.textContent.includes("uploads.github.com"), "platform-authored Vault detail shown before Allow");
@@ -393,7 +393,7 @@ test("createNotifications renders full Vault detail before Allow and keeps faile
     buyBtn.click();
     assert.equal(globalThis.document.activeElement, popover, "pending disabled button holds focus on dialog");
     await new Promise((r) => setTimeout(r, 0));
-    assert.equal(bell.isOpen(), true, "popover stays open when quiet POST action fails");
+    assert.equal(inbox.isOpen(), true, "popover stays open when quiet POST action fails");
     const errEl = findAll(popover, (n) => n.classList.contains("notif-item-error"))[0];
     assert.equal(errEl?.textContent, "Card declined. Try again.");
     const retryBtn = findAll(popover, (n) => n.tagName === "BUTTON" && n.textContent === "Buy $25 of credit")[0];
@@ -412,7 +412,7 @@ test("createNotifications renders full Vault detail before Allow and keeps faile
     const retryBtn2 = findAll(popover, (n) => n.tagName === "BUTTON" && n.textContent === "Buy $25 of credit")[0];
     retryBtn2.click();
     await new Promise((r) => setTimeout(r, 0));
-    assert.equal(bell.isOpen(), false, "popover closes once quiet POST action succeeds");
-    bell.dispose();
+    assert.equal(inbox.isOpen(), false, "popover closes once quiet POST action succeeds");
+    inbox.dispose();
   });
 });

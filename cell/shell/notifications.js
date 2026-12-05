@@ -1,4 +1,4 @@
-// The shell's Option B notification bell (top bar of the sidebar, beside the
+// The shell's notifications inbox (top bar of the sidebar, beside the
 // launcher) and its popover panel. Lists every active non-mustAnswer notice
 // (both banner notices like computer updates / credit stopped and quiet ones
 // like release announcements, low credit, and new connections), tracks unread
@@ -22,14 +22,14 @@ export function agoShort(at, now = Date.now()) {
   return `${Math.floor(hours / 24)}d`;
 }
 
-/** Active notices shown in the bell (excludes mustAnswer modals and expired countdowns). */
-export function bellNotices(all, now = Date.now()) {
+/** Active notices shown in the inbox (excludes mustAnswer modals and expired countdowns). */
+export function inboxNotices(all, now = Date.now()) {
   return (all ?? []).filter((n) => !n.mustAnswer && !(n.until && n.until.at <= now));
 }
 
-/** Unread count for the bell badge. */
+/** Unread count for the inbox badge. */
 export function unreadCount(all, now = Date.now()) {
-  return bellNotices(all, now).filter((n) => !n.read).length;
+  return inboxNotices(all, now).filter((n) => !n.read).length;
 }
 
 export function createNotifications({
@@ -64,7 +64,7 @@ export function createNotifications({
   const optimisticDismissed = new Set();
 
   function effectiveList(t) {
-    const raw = bellNotices(notices(), t);
+    const raw = inboxNotices(notices(), t);
     // Prune optimistic entries once the server's list reflects them.
     const rawById = new Map(raw.map((n) => [n.id, n]));
     for (const id of optimisticRead) {
@@ -252,7 +252,7 @@ export function createNotifications({
             if (!n.read) markRead([n.id]);
             if (n.quiet) {
               // Keep the popover open while a quiet action runs so errors remain
-              // visible inside the bell with retry affordance.
+              // visible inside the inbox with retry affordance.
               const ok = await act(n, a);
               if (ok !== false) close();
             } else {

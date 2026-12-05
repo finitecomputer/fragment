@@ -69,11 +69,11 @@ pub struct Notice {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub field: Option<NoticeField>,
-    /// Shown in the notification bell only (not in the top banner above chat).
+    /// Shown in the notifications inbox only (not in the top banner above chat).
     #[serde(default, skip_serializing_if = "crate::is_default")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
     pub quiet: bool,
-    /// Whether the person has already read this notice in the bell.
+    /// Whether the person has already read this notice in the inbox.
     #[serde(default, skip_serializing_if = "crate::is_default")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
     pub read: bool,
@@ -81,7 +81,7 @@ pub struct Notice {
     #[serde(default, skip_serializing_if = "crate::is_default")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = false)))]
     pub dismissible: bool,
-    /// When the notice was created (ms since the epoch), for relative time in the bell.
+    /// When the notice was created (ms since the epoch), for relative time in the inbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "schema", schemars(extend("default" = null)))]
     pub at: Option<i64>,
@@ -172,7 +172,7 @@ pub struct AnnouncementList {
     pub announcements: Vec<Announcement>,
 }
 
-/// `POST /api/notices/read`: mark these notice IDs as read in the bell.
+/// `POST /api/notices/read`: mark these notice IDs as read in the inbox.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]

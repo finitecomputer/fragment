@@ -45,7 +45,7 @@ textarea { font: inherit; padding: .35rem .5rem; resize: vertical; }
 .notify-preview-head { font-size: .78rem; text-transform: uppercase; letter-spacing: .04em; opacity: .65; font-weight: 600; }
 .notify-prev-banner { display: flex; align-items: center; justify-content: space-between; gap: .75rem; padding: .65rem .8rem; border: 1px solid #8885; border-radius: .65rem; }
 .notify-prev-banner.warn { border-color: light-dark(#81112f88, #f3b3b388); }
-.notify-prev-bell { border: 1px solid #8884; border-radius: .75rem; padding: .7rem .8rem; display: flex; gap: .55rem; align-items: flex-start; background: #8881; }
+.notify-prev-inbox { border: 1px solid #8884; border-radius: .75rem; padding: .7rem .8rem; display: flex; gap: .55rem; align-items: flex-start; background: #8881; }
 .notify-prev-dot { width: 6px; height: 6px; border-radius: 50%; margin-top: 6px; flex: none; background: light-dark(#315fbd, #8ab4ff); }
 .notify-prev-dot.warn { background: light-dark(#81112f, #f3b3b3); }
 .notify-prev-body { flex: 1; min-width: 0; }

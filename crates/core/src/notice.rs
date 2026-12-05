@@ -274,7 +274,7 @@ impl FreshSince {
 /// Joins owner `NoticeList` JSON payloads, computes stale read-only acks whose
 /// notice is no longer emitted by any owner (carrying their observed `read_at`
 /// for race-free cleanup, while dismissed rows stay intact under `PrincipalCell`'s
-/// independent cap), drops `quiet` notices for clients without `?bell=1`, resolves
+/// independent cap), drops `quiet` notices for clients without `?inbox=1`, resolves
 /// any relative `/…` action links against `platform_origin`, applies per-person
 /// read/dismiss acks (honoring `fresh` watermarks so escalated or recurred ledger
 /// warnings arrive unread durably), and attaches the deployment's changelog URL.
@@ -560,7 +560,7 @@ mod tests {
         let fresh_read = finalize(&[&owner_credit], &[NoticeAck { id: "credit".into(), read_at: Some(100), dismissed_at: None }], true, "https://finite.chat", None, FreshSince { credit_at: Some(100), spending_at: None }).unwrap();
         assert!(fresh_read.list.notices[0].read, "newer read_at >= credit_at is read");
 
-        // Older clients (e.g. iOS) that omit `?bell=1` never receive quiet notices.
+        // Older clients (e.g. iOS) that omit `?inbox=1` never receive quiet notices.
         let legacy = finalize(&[&owner1, &owner2], &[], false, "https://finite.chat", None, FreshSince::default()).unwrap();
         assert_eq!(legacy.list.notices.len(), 1);
         assert_eq!(legacy.list.notices[0].id, "update:abc");

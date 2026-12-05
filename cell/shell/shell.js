@@ -2358,14 +2358,14 @@ function applyNotices(told, ticket) {
 async function refreshNotices() {
   if (!state.me) return;
   const ticket = ++reads.noticesAsked;
-  const told = await shellRead("/api/notices?field=1&bell=1");
-  // Background refreshes (poll, focus, wake, bell-open) keep the last known
+  const told = await shellRead("/api/notices?field=1&inbox=1");
+  // Background refreshes (poll, focus, wake, inbox-open) keep the last known
   // notices on transient errors or 503 deploys rather than raising the top
   // error band or discarding an older load() that succeeds afterwards.
   if (!told.value && told.error?.status !== 404) return;
   if (applyNotices(told, ticket)) renderComputer();
 }
-const notificationsBell = createNotifications({
+const notificationsInbox = createNotifications({
   button: $("notifications-button"),
   badge: $("notifications-badge"),
   toggleButton: $("toggle-left"),
@@ -2384,8 +2384,8 @@ const notificationsBell = createNotifications({
   refresh: refreshNotices,
   load,
 });
-renderNotifications = () => notificationsBell.render();
-closeNotifications = () => notificationsBell.close();
+renderNotifications = () => notificationsInbox.render();
+closeNotifications = () => notificationsInbox.close();
 // The computer as the platform last answered: shown at once.
 function computerIs(v) {
   if (!v?.computer) return;
@@ -2722,7 +2722,7 @@ async function load(changed = false) {
   const mine = ++reads.asked;
   const noticeTicket = ++reads.noticesAsked;
   const taken = asks.now("computer");
-  const [listRead, computerRead, told] = await Promise.all([shellRead("/api/fragments"), shellRead("/api/computers"), shellRead("/api/notices?field=1&bell=1")]);
+  const [listRead, computerRead, told] = await Promise.all([shellRead("/api/fragments"), shellRead("/api/computers"), shellRead("/api/notices?field=1&inbox=1")]);
   // a release from before notices (FIN-458) has no such read (404: one going
   // out, or rolled back): nothing told, and no failure
   const noticesRead = told.error?.status === 404 ? { value: { notices: [] } } : told;

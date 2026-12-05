@@ -579,7 +579,7 @@ function updateNotifyPreview() {
     banner.hidden = true;
   }
 
-  const bell = $("notify-preview-bell");
+  const inbox = $("notify-preview-inbox");
   const dot = el("span", "", `notify-prev-dot${d.level === "warn" ? " warn" : ""}`);
   const body = el("div", "", "notify-prev-body");
   const top = el("div", "", "notify-prev-top");
@@ -589,7 +589,7 @@ function updateNotifyPreview() {
   if (d.actionLabel && d.actionOpen && (d.preset !== "changelog" || adminChangelogUrl)) {
     body.append(el("span", d.actionLabel, "notify-prev-btn"));
   }
-  bell.replaceChildren(dot, body);
+  inbox.replaceChildren(dot, body);
 }
 
 // ---- tabs

@@ -491,7 +491,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     for (const key of fields.keys()) if (!told.some((n) => n.field && fieldKey(n) === key)) fields.delete(key);
     // the field the person is typing in keeps their focus through the redraw
     const typing = [...fields.values()].find((i) => i === document.activeElement);
-    // Quiet notices live in the notification bell only; banner notices stay in both.
+    // Quiet notices live in the notifications inbox only; banner notices stay in both.
     const rows = [...[...own, ...(restart ? ["restart"] : [])].map(pageRow), ...told.filter((n) => !n.mustAnswer && !n.quiet).map(noticeRow), ...refusals];
     box.replaceChildren(...rows);
     const want = focusedNotice();

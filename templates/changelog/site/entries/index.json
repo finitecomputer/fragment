@@ -8,9 +8,9 @@
       "tags": ["Platform", "Shell"],
       "versions": [],
       "hero": {
-        "src": "media/2026-12-04-bell-dark.svg",
-        "darkSrc": "media/2026-12-04-bell-dark.svg",
-        "lightSrc": "media/2026-12-04-bell-light.svg",
+        "src": "media/2026-12-04-inbox-dark.svg",
+        "darkSrc": "media/2026-12-04-inbox-dark.svg",
+        "lightSrc": "media/2026-12-04-inbox-light.svg",
         "alt": "Finite sidebar notifications inbox open beside a computer update and low-credit notice",
         "caption": "The notifications inbox stays in sync with top banners and opens release notes directly in the desktop viewer."
       },
