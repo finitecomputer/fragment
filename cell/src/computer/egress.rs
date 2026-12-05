@@ -43,12 +43,13 @@ pub struct ComputerEgress;
 /// is_relay_header`): an answer the relay route did not make, which may be
 /// another's passed through (a fragment's, an app's). Headers are copied
 /// whole into a new set, since a fetched answer's own cannot be changed.
-fn unrelayed(resp: Response, computer: &str, route: &str, path: &str) -> Response {
+fn unrelayed(resp: Response, route: &str) -> Response {
     let forged: Vec<String> = resp.headers().keys().filter(|k| fragment_core::relay::is_relay_header(k)).collect();
     if forged.is_empty() {
         return resp;
     }
-    console_log!("{}", json!({ "egress": route, "computer": computer, "path": path, "dropped": forged }));
+    // how many, never their names: an answer's, which may hold anything
+    console_log!("{}", json!({ "egress": route, "dropped": forged.len() }));
     let headers = Headers::new();
     for (k, v) in resp.headers().entries() {
         if !fragment_core::relay::is_relay_header(&k) {
@@ -66,7 +67,7 @@ impl ComputerEgress {
     pub async fn relay_closed(env: Env, computer: String, lease: String, bytes: f64) {
         let bytes = if bytes.is_finite() && bytes > 0.0 { bytes as u64 } else { 0 };
         if let Err(e) = tell(&env, &computer, &calls::RelayClose { lease, bytes }).await {
-            console_error!("{}", json!({ "computer": computer, "relay": "close unheard", "error": e.message }));
+            console_error!("{}", json!({ "relay": "close unheard", "code": e.code }));
         }
     }
 
@@ -80,7 +81,7 @@ impl ComputerEgress {
         match call(&env, &computer, &calls::DiskHead { epoch, line }).await {
             Ok(answer) => js::to_js(&answer),
             Err(e) => {
-                console_error!("{}", json!({ "computer": computer, "disk": "head unheard", "error": e.message }));
+                console_error!("{}", json!({ "disk": "head unheard", "code": e.code }));
                 js::to_js(&json!({ "refused": "the platform did not answer", "status": 503 }))
             }
         }
@@ -97,7 +98,7 @@ impl ComputerEgress {
         match call(&env, &computer, &calls::DiskUnusable { epoch, head, why, blank, unmountable }).await {
             Ok(answer) => js::to_js(&answer),
             Err(e) => {
-                console_error!("{}", json!({ "computer": computer, "disk": "unusable unheard", "error": e.message }));
+                console_error!("{}", json!({ "disk": "unusable unheard", "code": e.code }));
                 js::to_js(&json!({ "taken": false }))
             }
         }
@@ -132,7 +133,7 @@ impl ComputerEgress {
         let answered = match route.as_str() {
             "api" => egress_api(req, &env, &ctx, &computer, epoch, false).await,
             "model" => egress_model(req, &env, &ctx, &computer).await,
-            "swap" => egress_swap(req, &env, &ctx, &computer).await,
+            "swap" => egress_swap(req, &env, &ctx, &computer, diagnose).await,
             "codestorage" => egress_codestorage(req, &env).await,
             r => Err(CellError::new(ErrorCode::NotFound, format!("no egress route {r}"))),
         };
@@ -150,10 +151,12 @@ impl ComputerEgress {
             let message = answered.as_ref().err().map(|e| e.message.clone());
             crate::diagnose::line(diagnose, now, counted.unwrap_or(Value::Null), json!({ "egress": "model", "computer": computer, "agent": agent, "method": method, "path": path, "status": status, "message": message, "ms": now - t0 }));
         } else if let Err(e) = &answered {
-            console_log!("{}", json!({ "egress": route, "computer": computer, "method": method, "path": path, "error": e.code, "message": e.message }));
+            // its refusal counted; its computer, path and words only while
+            // its owner lets Finite diagnose it (FIN-1108)
+            crate::diagnose::line(diagnose, js::now_ms(), json!({ "egress": route, "method": method, "error": e.code }), json!({ "computer": computer, "path": path, "message": e.message }));
         } else if let Ok(r) = &answered {
             if r.status_code() >= 400 {
-                console_log!("{}", json!({ "egress": route, "computer": computer, "method": method, "path": path, "status": r.status_code() }));
+                crate::diagnose::line(diagnose, js::now_ms(), json!({ "egress": route, "method": method, "status": r.status_code() }), json!({ "computer": computer, "path": path }));
             }
         }
         // the egress's own refusal keeps its message, for this computer's
@@ -164,7 +167,7 @@ impl ComputerEgress {
         // (fragment_core::relay::HEADER): any other, a fragment's or an
         // app's passed through among them, is stripped of the family
         let relay_route = route == "api" && path == fragment_core::relay::ROUTE;
-        let resp = if relay_route { resp } else { unrelayed(resp, &computer, &route, &path) };
+        let resp = if relay_route { resp } else { unrelayed(resp, &route) };
         resp.into()
     }
 }
@@ -359,8 +362,8 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
     // the import's next word holds it.
     if path.starts_with("/api/migrations/stages/") && answered.headers().has(crate::migrations::HEARD)? {
         match tell(env, computer, &calls::Worked {}).await {
-            Ok(_) => console_log!("{}", json!({ "computer": computer, "import": "held" })),
-            Err(e) => console_error!("{}", json!({ "computer": computer, "import": "hold failed", "error": e.message })),
+            Ok(_) => console_log!("{}", json!({ "import": "held" })),
+            Err(e) => console_error!("{}", json!({ "import": "hold failed", "code": e.code })),
         }
     }
     if let Some(api) = fragment_core::codestorage::guest_api(&cfg.codestorage().api).filter(|_| storage_token && answered.status_code() == 200) {
@@ -480,7 +483,7 @@ const HOP_HEADERS: [&str; 9] = ["connection", "keep-alive", "proxy-authorization
 /// (`uses::Used`; a shared key's charge in its hour here too,
 /// `computer/used`), in `wait_until`, never in the answer's way: a count
 /// lost is no call slowed (Paul, 2026-11-18).
-async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str) -> CellResult<Response> {
+async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str, diagnose: Option<i64>) -> CellResult<Response> {
     let cfg = Config::from_env(env);
     let url = req.url()?;
     let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
@@ -623,7 +626,7 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str)
             let called = calls::Called { providers: limited };
             let (sent, counted) = futures_util::future::join(fetch, tell(env, computer, &called)).await;
             if let Err(e) = counted {
-                console_error!("{}", json!({ "event": "pipe.uncounted", "computer": computer, "providers": called.providers, "error": e.message }));
+                console_error!("{}", json!({ "event": "pipe.uncounted", "providers": called.providers, "code": e.code }));
             }
             sent
         }
@@ -632,8 +635,13 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str)
     let status = sent.as_ref().ok().map(Response::status_code);
     // one line per swap (lesson 14), naming the providers, never a tag or a value
     if !plan.is_empty() {
-        let names: Vec<String> = plan.wanted.iter().map(Placeholder::named).collect();
-        console_log!("{}", json!({ "egress": "swap", "computer": computer, "host": host, "method": method.as_ref(), "credentials": names, "status": status, "grantsMs": grants_ms, "ownMs": own_ms }));
+        // its credentials by their catalog providers (a tag elided: no
+        // one's); a Vault secret's name is its owner's, so it is counted as
+        // `vault`, unnamed (Codex on FIN-1108's cut 3b)
+        let names: Vec<String> = plan.wanted.iter().map(|p| if vault_s(cfg, p) { "vault".to_string() } else { p.named() }).collect();
+        // counted; where it went only while its owner lets Finite diagnose
+        // it (FIN-1108)
+        crate::diagnose::line(diagnose, js::now_ms(), json!({ "egress": "swap", "method": method.as_ref(), "credentials": names, "status": status, "grantsMs": grants_ms, "ownMs": own_ms }), json!({ "computer": computer, "host": host }));
     }
     // what each key's charges read (FIN-616): a header as its vendor sent
     // it, and a JSON pointer in the answer's one pass (`pipe::answer`)
@@ -689,7 +697,7 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str)
             let used: Vec<(Placeholder, Option<Usage>)> = keys.into_iter().map(|p| (p.clone(), charged(&p))).collect();
             for (p, _) in used.iter().filter(|(_, usage)| usage.is_none()) {
                 // none of its charges priced it: charged nothing, said so
-                console_log!("{}", json!({ "event": "pipe.uncharged", "provider": p.provider, "host": host, "method": method, "status": answered, "headers": answer_headers }));
+                crate::diagnose::line(diagnose, js::now_ms(), json!({ "event": "pipe.uncharged", "provider": p.provider, "method": method, "status": answered }), json!({ "computer": computer, "host": host, "headers": answer_headers }));
             }
             let at = js::now_ms();
             let uses: Vec<uses::Use> = named
@@ -709,7 +717,7 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str)
             // told as a notice (`uses::count`)
             let counted = Used { agent, at_ms: at, uses };
             if let Err(e) = crate::ledger::ask(&env, &owner, &counted).await {
-                console_error!("{}", json!({ "egress": "swap", "used": e.message }));
+                console_error!("{}", json!({ "egress": "swap", "used": "failed", "code": e.code }));
             }
         });
     }

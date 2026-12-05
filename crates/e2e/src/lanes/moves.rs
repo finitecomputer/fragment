@@ -852,7 +852,8 @@ pub fn move_import(s: &mut Suite, api: &Api) -> Result<()> {
     // computer awake while it runs (a copy left running after its turn
     // ended is held so; the turn's own close holds it here too, so the log
     // line is what shows the read's hold)
-    let held = format!(r#"{{"computer":"{id}","import":"held"}}"#);
+    // its line names no one (FIN-1108): this check's import is the one
+    let held = r#"{"import":"held"}"#.to_string();
     let logged = s.eventually(Duration::from_secs(20), || super::vault::logs(s).contains(&held));
     s.ok("its read of its stage holds its computer awake while it runs, through its own egress", logged && !super::vault::logs(s).contains(r#""import":"hold failed""#), &held);
     // then nothing reads it for an hour (its agent replied before its copy

@@ -1334,7 +1334,8 @@ pub(super) fn own_signin_moved_checks(s: &mut Suite, api: &Api, w: &Swapping, fe
     keys.extend(s.openrouter.keys());
     let named: Vec<usize> = keys.iter().enumerate().filter(|(_, k)| log.contains(k.as_str())).map(|(i, _)| i).collect();
     s.ok(OWN_SIGNIN_MOVED_CHECKS[1], !log.is_empty() && keys.len() >= 6 && named.is_empty(), json!({ "logBytes": log.len(), "keys": keys.len(), "named": named }));
-    // the swap's own line: both waits, for a call through an own key
+    // the swap's own line: both waits, for a call through an own key (its
+    // counted part, naming no one: FIN-1108)
     let own_swap = format!("fck_{SWAP_OWN}_…");
     let timed: Vec<Value> = crate::logged_json(&log)
         .into_iter()

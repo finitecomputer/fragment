@@ -416,11 +416,9 @@ mod tests {
     /// docs/technical-debt-ledger.md, "Log lines that name someone").
     const NAMING_TODAY: &[(&str, usize)] = &[
         ("../door.mjs", 2),
-        ("../entry.mjs", 1),
         ("../fpac.mjs", 1),
         ("auth.rs", 2),
         ("channels.rs", 1),
-        ("computer/egress.rs", 10),
         ("computer/object.rs", 5),
         ("connections.rs", 2),
         ("deliveries.rs", 3),
