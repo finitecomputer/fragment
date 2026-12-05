@@ -127,3 +127,13 @@ test("sub-calendar management validates limits, ids, and last-calendar guard", (
   for (let i = 1; i < CALENDARS_MAX; i++) app.add_calendar({ name: `Cal ${i}` }, call);
   assert.throws(() => app.add_calendar({ name: "Too many" }, call), /at most/);
 });
+
+test("free computes availability across more than 500 overlapping events without display-cap truncation", () => {
+  const { app } = makeApp();
+  const base = Date.UTC(2026, 11, 1, 0, 0);
+  for (let i = 0; i < 501; i++) {
+    app.add({ title: `Slot ${i}`, start: base + i * 3_600_000, end: base + (i + 1) * 3_600_000 }, { principal: "npub1ada" });
+  }
+  const { slots } = app.free({ from: base, to: base + 501 * 3_600_000, minutes: 30 });
+  assert.deepEqual(slots, []);
+});
