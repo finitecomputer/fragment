@@ -438,7 +438,7 @@ impl ComputerCell {
         writes.extend([MetaKey::MoveLife, MetaKey::MoveStep, MetaKey::MoveHead, MetaKey::MoveTries, MetaKey::MoveLeftovers].map(|k| (DELETE_META, vec![k.key().into()])));
         self.write_all(writes)?;
         for record in &lost {
-            console_error!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "unforgotten": record["id"] }));
+            self.log(json!({ "unforgotten": true }), json!({ "record": record["id"] }));
         }
         let stored = self.disk()?.and_then(|d| d.head);
         assert_eq!(stored, Some(*head), "the head checked is the head stored");
@@ -454,7 +454,7 @@ impl ComputerCell {
         }
         match self.update_saves(|s| s.let_go_taken_by(at)) {
             Ok(lost) => self.forget(lost).await,
-            Err(e) => console_error!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "move": "old saves kept", "error": e.message })),
+            Err(e) => self.log(json!({ "move": "old saves kept", "failed": true }), json!({ "error": e.message })),
         }
     }
 

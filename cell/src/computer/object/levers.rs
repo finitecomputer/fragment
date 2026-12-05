@@ -67,7 +67,7 @@ impl ComputerCell {
                     0 => self.delete_meta(MetaKey::FailSaves)?,
                     n => self.set_meta(MetaKey::FailSaves, &n.to_string())?,
                 }
-                console_log!("{}", json!({ "computer": id, "lever": "fail-saves", "times": times }));
+                console_log!("{}", json!({ "lever": "fail-saves", "times": times }));
                 Ok(json!({ "computer": id, "failSaves": times }))
             }
             "hang-backups" => {
@@ -88,7 +88,7 @@ impl ComputerCell {
                     0 => self.delete_meta(MetaKey::HangBackups)?,
                     ms => self.set_meta(MetaKey::HangBackups, &ms.to_string())?,
                 }
-                console_log!("{}", json!({ "computer": id, "lever": "hang-backups", "ms": ms, "generation": generation }));
+                console_log!("{}", json!({ "lever": "hang-backups", "ms": ms, "generation": generation }));
                 Ok(json!({ "computer": id, "hangBackups": ms }))
             }
             "alive-check" => {
@@ -97,7 +97,7 @@ impl ComputerCell {
                 let ms = b.ms.map(i64::from).filter(|ms| (1..=ALIVE_MS).contains(ms)).ok_or_else(|| CellError::invalid(format!("alive-check names its ms, 1 to {ALIVE_MS}")))?;
                 let freeze = b.freeze.unwrap_or(false);
                 self.set_meta(MetaKey::AliveCheck, &json!({ "ms": ms, "freeze": freeze }).to_string())?;
-                console_log!("{}", json!({ "computer": id, "lever": "alive-check", "ms": ms, "freeze": freeze }));
+                console_log!("{}", json!({ "lever": "alive-check", "ms": ms, "freeze": freeze }));
                 Ok(json!({ "computer": id, "aliveCheck": { "ms": ms, "freeze": freeze } }))
             }
             "hold-saves" => {
@@ -105,7 +105,7 @@ impl ComputerCell {
                 // waiting goes on), so a test acts as one is under way
                 let on = b.on.ok_or_else(|| CellError::invalid("hold-saves names on: true or false"))?;
                 if on { self.set_meta(MetaKey::HoldSaves, "1")? } else { self.delete_meta(MetaKey::HoldSaves)? }
-                console_log!("{}", json!({ "computer": id, "lever": "hold-saves", "on": on }));
+                console_log!("{}", json!({ "lever": "hold-saves", "on": on }));
                 Ok(json!({ "computer": id, "holdSaves": on }))
             }
             "snapshot-bound" => {
@@ -116,7 +116,7 @@ impl ComputerCell {
                     0 => self.delete_meta(MetaKey::SnapshotBound)?,
                     ms => self.set_meta(MetaKey::SnapshotBound, &ms.to_string())?,
                 }
-                console_log!("{}", json!({ "computer": id, "lever": "snapshot-bound", "ms": ms }));
+                console_log!("{}", json!({ "lever": "snapshot-bound", "ms": ms }));
                 Ok(json!({ "computer": id, "snapshotBound": ms }))
             }
             "slow-snapshot" => {
@@ -131,7 +131,7 @@ impl ComputerCell {
                     0 => self.delete_meta(MetaKey::SlowSnapshot)?,
                     ms => self.set_meta(MetaKey::SlowSnapshot, &ms.to_string())?,
                 }
-                console_log!("{}", json!({ "computer": id, "lever": "slow-snapshot", "ms": ms }));
+                console_log!("{}", json!({ "lever": "slow-snapshot", "ms": ms }));
                 Ok(json!({ "computer": id, "slowSnapshot": ms }))
             }
             "slow-tell" | "slow-start-tell" => {
@@ -145,7 +145,7 @@ impl ComputerCell {
                     0 => self.delete_meta(key)?,
                     ms => self.set_meta(key, &ms.to_string())?,
                 }
-                console_log!("{}", json!({ "computer": id, "lever": b.op, "ms": ms }));
+                console_log!("{}", json!({ "lever": b.op, "ms": ms }));
                 Ok(json!({ "computer": id, "slowTell": ms }))
             }
             "fail-starts" | "fail-takeover-destroys" => {
@@ -187,7 +187,7 @@ impl ComputerCell {
                     if let Some(at) = due {
                         self.alarm_at(Some(at)).await?;
                     }
-                    console_log!("{}", json!({ "computer": id, "lever": "clock", "ms": ms, "offset": offset_ms }));
+                    console_log!("{}", json!({ "lever": "clock", "ms": ms, "offset": offset_ms }));
                 }
                 assert!(self.clock().offset_ms >= i64::from(b.ms.unwrap_or(0)), "a clock moved on is at least that far on");
                 Ok(json!({ "computer": id, "now": self.now(), "offset": self.clock().offset_ms, "alarm": self.alarm_due().await? }))
@@ -300,7 +300,7 @@ impl ComputerCell {
             "always-on" => {
                 let on = b.on.ok_or_else(|| CellError::invalid("always-on names on: true or false"))?;
                 self.drive(Event::AlwaysOn { on }).await?;
-                console_log!("{}", json!({ "computer": id, "lever": "always-on", "on": on }));
+                console_log!("{}", json!({ "lever": "always-on", "on": on }));
                 Ok(json!({ "computer": id, "alwaysOn": on, "view": self.view().await? }))
             }
             "kill" => {
@@ -324,7 +324,7 @@ impl ComputerCell {
                 if sent.as_bool() != Some(true) {
                     return Err(CellError::host(format!("start {generation}'s container is not running here")));
                 }
-                console_log!("{}", json!({ "computer": id, "lever": "kill", "generation": generation, "unshipped": unshipped }));
+                console_log!("{}", json!({ "lever": "kill", "generation": generation, "unshipped": unshipped }));
                 Ok(json!({ "computer": id, "killed": generation, "unshipped": unshipped }))
             }
             "damage-restores" => {
@@ -334,7 +334,7 @@ impl ComputerCell {
                 // many the lever's last pull left unspent
                 let times = b.times.filter(|t| *t <= LEVER_FAILS_MAX).ok_or_else(|| CellError::invalid("it names its times, 0 to 10"))?;
                 let unspent = self.call("damage", &[JsValue::from_f64(f64::from(times))]).await?.as_f64().map_or(0, |n| n as u32);
-                console_log!("{}", json!({ "computer": id, "lever": b.op, "times": times, "unspent": unspent }));
+                console_log!("{}", json!({ "lever": b.op, "times": times, "unspent": unspent }));
                 Ok(json!({ "computer": id, "unspent": unspent }))
             }
             "damage-stored" => {
@@ -346,7 +346,7 @@ impl ComputerCell {
                 for record in &save.records {
                     self.call("damageStored", &[js::to_js(record)]).await?;
                 }
-                console_log!("{}", json!({ "computer": id, "lever": b.op, "save": n }));
+                console_log!("{}", json!({ "lever": b.op, "save": n }));
                 Ok(json!({ "computer": id }))
             }
             "fail-restore" => {
@@ -357,7 +357,7 @@ impl ComputerCell {
                     0 => self.delete_meta(MetaKey::FailRestore)?,
                     n => self.set_meta(MetaKey::FailRestore, &n.to_string())?,
                 }
-                console_log!("{}", json!({ "computer": id, "lever": "fail-restore", "save": save }));
+                console_log!("{}", json!({ "lever": "fail-restore", "save": save }));
                 Ok(json!({ "computer": id, "failRestore": save }))
             }
             "disk" => {
@@ -367,7 +367,7 @@ impl ComputerCell {
                 let (total, free) = b.total.zip(b.free).filter(|(t, f)| *t > 0 && f <= t).ok_or_else(|| CellError::invalid("disk names its total and free bytes, free at most total"))?;
                 let d = fragment_core::computer::ComputerDisk { total, free, at: self.now(), generation: self.lifecycle()?.generation(), data: b.data };
                 let kept = self.update_saves(|s| s.measured(d))?;
-                console_log!("{}", json!({ "computer": id, "lever": "disk", "total": total, "free": free, "data": b.data, "kept": kept }));
+                console_log!("{}", json!({ "lever": "disk", "total": total, "free": free, "data": b.data, "kept": kept }));
                 Ok(json!({ "computer": id, "disk": d, "kept": kept }))
             }
             "saves" => {
