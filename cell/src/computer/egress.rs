@@ -184,7 +184,7 @@ async fn egress_api(mut req: Request, env: &Env, ctx: &Context, computer: &str, 
             if pin.is_some() || dns.is_some() || failed.is_some() {
                 console_log!("{}", json!({ "guest": "reach", "pin": pin, "dns": dns, "failed": failed, "lookups": lookups }));
             }
-            let reach = fragment_core::computer::reach::Heard { dns: dns.map(str::to_string), dns_since: time("dnsSince"), failed_since: failed.and(time("failedSince")) };
+            let reach = fragment_core::computer::reach::Heard { dns: dns.map(str::to_string), dns_since: time("dnsSince"), failed_since: failed.filter(|n| *n > 0).and(time("failedSince")) };
             // its view, passed on to its guest as the computer wrote it
             return crate::json_response::json_bytes(bytes(env, computer, &calls::Guest { simplex, disk, epoch, reach }).await?);
         }

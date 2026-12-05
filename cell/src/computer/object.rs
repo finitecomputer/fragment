@@ -1183,9 +1183,14 @@ impl ComputerCell {
 
     /// What its owner is told of it now (`fragment_core::computer::notices`).
     fn notices(&self) -> CellResult<Vec<ComputerNotice>> {
-        let life = self.lifecycle()?;
-        let mut told = notices(&life, &self.saves()?, &self.images()?, &self.rules());
-        told.extend(self.reach()?.notices(self.now(), life.running().is_some()));
+        self.told(&self.lifecycle()?, &self.saves()?, &self.images()?)
+    }
+
+    /// What its owner is told, the one place each reader asks (its view,
+    /// `GET /api/notices`): its lifecycle's, and its guest's reach (FIN-1108).
+    fn told(&self, life: &Lifecycle, saves: &Saves, images: &Images) -> CellResult<Vec<ComputerNotice>> {
+        let mut told = notices(life, saves, images, &self.rules());
+        told.extend(self.reach()?.notices(self.now(), life.running()));
         Ok(told)
     }
 
@@ -1194,15 +1199,16 @@ impl ComputerCell {
         Ok(self.meta(MetaKey::Reach)?.and_then(|r| crate::json_text::<fragment_core::computer::reach::Reach>(&r).ok()).unwrap_or_default())
     }
 
-    /// Its guest's read said `heard`: kept when it changes what its owner
-    /// is told, one row (`MetaKey::Reach`).
-    fn reach_heard(&self, heard: &fragment_core::computer::reach::Heard) -> CellResult<()> {
+    /// Its guest's read on start `life` said `heard`: kept when it changes,
+    /// one row (`MetaKey::Reach`). Whether it changed.
+    fn reach_heard(&self, heard: &fragment_core::computer::reach::Heard, life: u64) -> CellResult<bool> {
         let (was, now) = (self.reach()?, self.now());
-        let next = was.heard(heard, now);
-        if next != was {
-            self.set_meta(MetaKey::Reach, &serde_json::to_string(&next).map_err(|e| CellError::host(e.to_string()))?)?;
+        let next = was.heard(heard, now, life);
+        if next == was {
+            return Ok(false);
         }
-        Ok(())
+        self.set_meta(MetaKey::Reach, &serde_json::to_string(&next).map_err(|e| CellError::host(e.to_string()))?)?;
+        Ok(true)
     }
 
     /// Its storage count as its owner is shown it (`kept`):
@@ -1216,7 +1222,7 @@ impl ComputerCell {
     fn said(&self) -> CellResult<Vec<fragment_proto::notice::Notice>> {
         let (id, life) = (self.must(MetaKey::Id)?, self.lifecycle()?);
         let facts = said::Facts { computer: &id, generation: life.generation(), always_on: life.always_on(), support: self.cfg.support_url.as_deref(), now_ms: self.now() };
-        Ok(said::said(&notices(&life, &self.saves()?, &self.images()?, &self.rules()), &facts))
+        Ok(said::said(&self.told(&life, &self.saves()?, &self.images()?)?, &facts))
     }
 
     /// Operator key `provider`'s calls this hour from this computer: its
@@ -3594,7 +3600,7 @@ impl ComputerCell {
             phase,
             generation: life.generation(),
             why,
-            notices: notices(&life, &saves, &images, &self.rules()),
+            notices: self.told(&life, &saves, &images)?,
             agents: self.agents()?,
             origin,
             credential_env: vec![],
@@ -3961,8 +3967,11 @@ impl ComputerCell {
                     self.heard_ms.set(Some(now));
                     let disk = Some(DiskFacts { mount_ms: b.disk.mount_ms, misses: b.disk.misses, refetches: b.disk.refetches, slept_unshipped: None }).filter(|d| d.mount_ms.is_some() || d.misses.is_some() || d.refetches.is_some());
                     log_start(self.starts.borrow_mut().heard(now, disk));
-                    if !b.reach.is_empty() {
-                        self.reach_heard(&b.reach)?;
+                    // what its guest says of reaching what its agents need, its
+                    // owner's open pages told as it changes (FIN-1108)
+                    let life = self.lifecycle()?;
+                    if !b.reach.is_empty() && self.reach_heard(&b.reach, life.running().unwrap_or(life.generation()))? {
+                        self.tell_owner().await;
                     }
                 }
                 if b.simplex {

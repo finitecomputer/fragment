@@ -143,13 +143,13 @@ fn one(n: &ComputerNotice, f: &Facts) -> Notice {
         // Paul, 2026-12-05 (FIN-1108): show the owner first, as a trial's end
         // is told; nothing of it is logged naming the computer
         ComputerNotice::Unreached { dns_since: Some(since), .. } => Notice {
-            text: Some(format!("For {}, the name servers where it runs haven't answered, so your agents may not reach websites. Your chats and Finite itself still work.", span(f.now_ms - since))),
+            text: Some(format!("For {}, the name servers where it runs haven't answered, so your agents may not reach websites. Your chats and Finite itself still work.", span(f.now_ms.saturating_sub(*since)))),
             ..notice("unreached:dns".into(), "unreached", NoticeLevel::Warn, "Your computer can't look up web addresses".into())
         },
         ComputerNotice::Unreached { from, to, .. } => {
             let (from, to) = (from.unwrap_or(f.now_ms), to.unwrap_or(f.now_ms));
             Notice {
-                text: Some(format!("For {}, ending {} ago, your agents couldn't reach Finite, so they may have missed messages then. It's back now.", span(to - from), span(f.now_ms - to))),
+                text: Some(format!("For {}, ending {} ago, your agents couldn't reach Finite, so they may have missed messages then. It's back now.", span(to.saturating_sub(from)), span(f.now_ms.saturating_sub(to)))),
                 ..notice(format!("unreached:{to}"), "unreached", NoticeLevel::Info, "Your computer couldn't reach Finite".into())
             }
         }
