@@ -71,8 +71,9 @@ export async function fpacRoute(request, bucket, disk, rules, postHead, postUnus
   if (disk.refuseUntil && Date.now() < disk.refuseUntil && (!disk.refusePages || page)) {
     await request.body?.cancel();
     // a line a refused call, its life's and whether a map page's get (never
-    // its path, which a guest names): what a check of the outage counts
-    console.log(JSON.stringify({ fpacRefused: { computer: `computer:${disk.name}`, epoch: disk.epoch, page } }));
+    // its path, which a guest names, nor its computer: FIN-1108): what a
+    // check of the outage counts
+    console.log(JSON.stringify({ fpacRefused: { epoch: disk.epoch, page } }));
     return text(503, "the disk's storage is unreachable (the test lever's outage)\n");
   }
   if (route === "GET /open") {

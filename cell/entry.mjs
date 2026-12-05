@@ -35,7 +35,7 @@ export class DoorEgress extends DoorCalls {
       console.log(JSON.stringify({ relay: "refused", error: target.error }));
       return Response.json(target, { status: 403 });
     }
-    return relay(this.ctx, target, { door: this.ctx.props.door }, async () => {});
+    return relay(this.ctx, target, async () => {});
   }
 }
 
@@ -888,7 +888,7 @@ class ContainerHost {
 
   #tellUsed() {
     this.#usedAt = Date.now();
-    this.#report("computer/tab", { open: true, used: true }).catch((e) => console.error(JSON.stringify({ tab: "used", error: String((e && e.message) || e) })));
+    this.#report("computer/tab", { open: true, used: true }).catch((e) => console.error(JSON.stringify({ tab: "used", failed: true })));
   }
 }
 
@@ -945,7 +945,7 @@ export class ComputerEgress extends WorkerEntrypoint {
     if (!lease) return answer;
     const h = answer.headers;
     const target = { host: h.get("x-fragment-relay-host"), port: Number(h.get("x-fragment-relay-port")), bytesMax: Number(h.get("x-fragment-relay-bytes")), msMax: Number(h.get("x-fragment-relay-ms")) };
-    return relay(this.ctx, target, { computer }, (bytes) => rs.ComputerEgress.relay_closed(this.env, computer, lease, bytes));
+    return relay(this.ctx, target, (bytes) => rs.ComputerEgress.relay_closed(this.env, computer, lease, bytes));
   }
 }
 
