@@ -10456,7 +10456,7 @@ fn screens_row_ui(s: &mut Suite, b: &mut Browser, page: &Page, shots: &std::path
 /// person's computer offers it. Valid: pressed, every agent's row says until
 /// when Finite can see how its calls go, and their computer's view says so,
 /// a day from now. Replay: Turn off ends it at once, every row and the view
-/// saying so. Shown on, wide and narrow, light and dark, for review.
+/// saying so. Shown off and on, wide and narrow, light and dark, for review.
 fn diagnose_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: &str, shots: &std::path::Path) -> Result<()> {
     let wait = std::time::Duration::from_secs(30);
     let rows = "[...document.querySelectorAll('#settings-page [data-diagnose]')]";
@@ -10468,21 +10468,26 @@ fn diagnose_ui(s: &mut Suite, api: &Api, b: &mut Browser, page: &Page, session: 
     let press = format!("({rows}[0]?.querySelector('button')?.click(), true)");
     b.viewport(page, 1280, 900, false)?;
     let off = b.until(page, &says(false), wait) && until().is_null();
+    // each row, off and on, wide and narrow, light and dark, for review
+    let shoot = |b: &mut Browser, state: &str| -> Result<()> {
+        for scheme in ["light", "dark"] {
+            b.color_scheme(page, scheme)?;
+            for (width, height, mobile) in [(1280, 900, false), (390, 844, true)] {
+                b.viewport(page, width, height, mobile)?;
+                b.eval(page, &format!("({rows}[0]?.scrollIntoView({{ block: 'center' }}), true)"))?;
+                let _ = b.screenshot(page, &shots.join(format!("settings-diagnose-{state}-{width}-{scheme}.png")));
+            }
+        }
+        b.color_scheme(page, "light")?;
+        b.viewport(page, 1280, 900, false)
+    };
+    shoot(b, "off")?;
     let asked = crate::api::now_ms();
     b.eval(page, &press)?;
     let on = b.until(page, &says(true), wait);
     let set = until();
     let day = set.as_i64().is_some_and(|u| u >= asked + 24 * 3_600_000 - 5_000 && u <= crate::api::now_ms() + 24 * 3_600_000);
-    for scheme in ["light", "dark"] {
-        b.color_scheme(page, scheme)?;
-        for (width, height, mobile) in [(1280, 900, false), (390, 844, true)] {
-            b.viewport(page, width, height, mobile)?;
-            b.eval(page, &format!("({rows}[0]?.scrollIntoView({{ block: 'center' }}), true)"))?;
-            let _ = b.screenshot(page, &shots.join(format!("settings-diagnose-{width}-{scheme}.png")));
-        }
-    }
-    b.color_scheme(page, "light")?;
-    b.viewport(page, 1280, 900, false)?;
+    shoot(b, "on")?;
     let shown = b.eval(page, &format!("{rows}.map((r) => r.innerText)"))?;
     b.eval(page, &press)?;
     let ended = b.until(page, &says(false), wait) && until().is_null();
