@@ -11,7 +11,8 @@
 //! sidecar's queries to public DNS dropped (devstack::containers): from a
 //! fresh start's first moments (the 16:02 wake: its restore, its first
 //! model call, its save), and while it is awake (03:00: its model call and
-//! its save).
+//! its save). Awake with public DNS gone, its owner is told on their page
+//! (FIN-1108), and no line the platform logs of it names the computer.
 
 use std::time::Duration;
 
@@ -32,8 +33,35 @@ const CHECKS: [&str; 4] = [
     "with public DNS answering, its agent writes a file, its model call is answered, and its sleep saves",
     "a fresh start with public DNS dropped from its first moments (FIN-1065's 16:02 wake): it restores its save, its first model call is answered and its sleep saves, the platform's names pinned at its start",
     "public DNS dropped while it is awake (FIN-1065's 03:00): its model call is answered and its sleep saves",
-    "its guest tells the platform its names are pinned and what its DNS check found, in a line naming the computer",
+    "public DNS gone while it is awake, its owner is told on their page (\"Your computer can't look up web addresses\"), and no more once it sleeps; the platform's log of it names no computer",
 ];
+
+/// The owner's computer notices (`GET /api/notices`), by id.
+fn notice_ids(api: &Api, owner: &crate::Keys) -> Vec<String> {
+    let r = api.signed(owner, "GET", "/api/notices", None).map(|r| r.body).unwrap_or(Value::Null);
+    r["notices"].as_array().into_iter().flatten().filter_map(|n| n["id"].as_str().map(str::to_string)).collect()
+}
+
+/// The owner's page with `title` shown over it, at 1280 and 390 px, light
+/// and dark, into the section's evidence (no browser: none, said).
+fn shots(s: &Suite, api: &Api, session: &str, title: &str) -> Result<Vec<String>> {
+    let Some(mut b) = s.browser()? else { return Ok(vec![]) };
+    let dir = s.dir(SECTION);
+    b.set_cookie(&format!("{}/", api.base), "fragment_session", session)?;
+    let page = b.open(&format!("{}/", api.base))?;
+    let mut taken = vec![];
+    for (width, height, mobile) in [(1280, 800, false), (390, 844, true)] {
+        b.viewport(&page, width, height, mobile)?;
+        for scheme in ["light", "dark"] {
+            b.color_scheme(&page, scheme)?;
+            let shown = b.until(&page, &format!("document.body.innerText.includes({})", serde_json::to_string(title)?), Duration::from_secs(30));
+            let file = dir.join(format!("unreached-{width}-{scheme}.png"));
+            b.screenshot(&page, &file)?;
+            taken.push(format!("{} {}", file.display(), if shown { "shown" } else { "NOT shown" }));
+        }
+    }
+    Ok(taken)
+}
 
 /// The agent's chat, as its owner posts to it.
 struct Chat<'a> {
@@ -72,7 +100,7 @@ fn slept_saved(s: &Suite, api: &Api, owner: &crate::Keys, id: &str, before: &Val
 
 pub fn dns(s: &mut Suite, api: &Api) -> Result<()> {
     let why = "its run's computers reach the internet (Fleet::computer_internet), whose public DNS it drops";
-    if !s.section_by_name(SECTION, &[Need::LocalDocker, Need::Computers, Need::Models, Need::Levers], why) {
+    if !s.section_by_name(SECTION, &[Need::LocalDocker, Need::Computers, Need::Models, Need::Levers, Need::Chrome], why) {
         return Ok(());
     }
     if s.on_celld() {
@@ -81,7 +109,9 @@ pub fn dns(s: &mut Suite, api: &Api) -> Result<()> {
         }
         return Ok(());
     }
-    let owner = api.person()?;
+    let owner = crate::Keys::generate();
+    let session = api.sign_in(&Api::email_of(&owner))?;
+    api.approve(&session, &owner)?;
     let made = api.signed(&owner, "POST", "/api/computers", Some(&json!({})))?;
     let id = made.body["computer"].as_str().unwrap_or("").to_string();
     anyhow::ensure!(made.status == 200 && made.body["image"] == "stub", "a computer on the stub: {made}");
@@ -109,8 +139,6 @@ pub fn dns(s: &mut Suite, api: &Api) -> Result<()> {
 
     // ---- dropped from its next start's first moments
     let before = newest_save(api, &id);
-    // the node's log up to this start: its reach line is looked for after
-    let logged_before = super::vault::logs(s).lines().count();
     let watch = s.drop_public_dns_at_start()?;
     let read = say(s, 3, "read notes/dns.txt")?;
     let view = api.signed(&owner, "GET", &format!("/api/computers/{id}"), None)?.body;
@@ -127,33 +155,32 @@ pub fn dns(s: &mut Suite, api: &Api) -> Result<()> {
         json!({ "read": read, "restored": view["restored"], "think": think, "slept": slept, "hosts": pinned, "sidecars": sidecars, "asked": asked }),
     );
 
-    // the node's log up to the next start: the reach check looks only
-    // between the two, at the start whose public DNS was dropped
-    let logged_after = super::vault::logs(s).lines().count();
-
     // ---- dropped while it is awake
     let before = newest_save(api, &id);
     let _ = api.signed(&owner, "POST", &format!("/api/computers/{id}/wake"), Some(&json!({})));
     let up = s.eventually(WAKE, || phase(api, &owner, &id) == "awake");
     let dropping = s.drop_public_dns()?;
     let think = say(s, 5, "think with public DNS gone while awake")?;
+    // its guest's check finds public DNS gone, and its owner is told
+    let told = s.eventually(WAKE, || notice_ids(api, &owner).iter().any(|n| n == "unreached:dns"));
+    let notices = api.signed(&owner, "GET", "/api/notices", None)?.body;
+    let taken = shots(s, api, &session, "Your computer can't look up web addresses")?;
+    println!("      (shots: {taken:?})");
     let (saved, slept) = slept_saved(s, api, &owner, &id, &before);
     let asked = s.public_dns_asked(&dropping).unwrap_or(0);
     s.ok(CHECKS[2], up && !dropping.is_empty() && thought(&think) && saved, json!({ "think": think, "slept": slept, "sidecars": dropping, "asked": asked }));
-    // what its guest said of reaching the platform from the start whose
-    // public DNS was dropped, as the platform logged it
-    let told: Vec<Value> = super::vault::logs(s)
+    // asleep, it is told no more; and no line of its reach names it
+    let asleep = notice_ids(api, &owner);
+    let reach: Vec<Value> = super::vault::logs(s)
         .lines()
-        .skip(logged_before)
-        .take(logged_after.saturating_sub(logged_before))
         .filter_map(|l| l.find('{').map(|at| &l[at..]))
         .filter_map(|l| serde_json::Deserializer::from_str(l).into_iter::<Value>().next().and_then(Result::ok))
-        .filter(|v| v["guest"] == "reach" && v["computer"] == id.as_str())
+        .filter(|v| v["guest"] == "reach")
         .collect();
     s.ok(
         CHECKS[3],
-        told.iter().any(|v| v["pin"] == "pinned") && told.iter().any(|v| ["ok", "failing", "down"].iter().any(|d| v["dns"] == *d)),
-        json!(told),
+        told && taken.iter().all(|t| t.ends_with(" shown")) && !asleep.iter().any(|n| n == "unreached:dns") && reach.iter().any(|v| v["dns"] == "failing") && reach.iter().all(|v| v.get("computer").is_none() && v.get("agent").is_none()),
+        json!({ "notices": notices["notices"], "shots": taken, "asleep": asleep, "reach": reach }),
     );
     // whatever failed above, it sleeps at the end
     let _ = api.signed(&owner, "POST", &format!("/api/computers/{id}/sleep"), Some(&json!({})));
