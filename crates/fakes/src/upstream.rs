@@ -87,12 +87,20 @@ impl Upstream {
 
     /// With `vendors`: each a host and the fake that answers for it.
     pub fn start_with(vendors: Vec<(String, Handler)>) -> std::io::Result<Upstream> {
+        Self::start_with_routes(vendors.into_iter().map(|(h, f)| (h, String::new(), f)).collect())
+    }
+
+    /// With `routes`: each `(host, path_prefix, handler)` answers requests to
+    /// `host` whose path begins with `path_prefix` (empty prefix matches all).
+    pub fn start_with_routes(routes: Vec<(String, String, Handler)>) -> std::io::Result<Upstream> {
         let seen: Arc<Mutex<Vec<Value>>> = Arc::default();
         let log = Arc::clone(&seen);
         let handler: Handler = Arc::new(move |req: &Request| {
             let v = seen_of(req);
             log.lock().expect("upstream log").push(v.clone());
-            if let Some((_, vendor)) = vendors.iter().find(|(host, _)| req.header("x-fragment-upstream-host") == Some(host.as_str())) {
+            if let Some((_, _, vendor)) = routes.iter().find(|(host, prefix, _)| {
+                req.header("x-fragment-upstream-host") == Some(host.as_str()) && req.path.starts_with(prefix.as_str())
+            }) {
                 return vendor(req);
             }
             // what arrived echoed as an event stream, and among bytes that are

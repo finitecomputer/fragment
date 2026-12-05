@@ -99,6 +99,7 @@ COPY templates/board templates/board
 COPY templates/calendar templates/calendar
 COPY templates/calories templates/calories
 COPY templates/doc templates/doc
+COPY templates/google-calendar templates/google-calendar
 COPY templates/inbox templates/inbox
 COPY templates/notes templates/notes
 COPY templates/slides templates/slides

@@ -25,23 +25,85 @@ export function calKey(source, calId) {
 }
 
 // Inspects a fragment's `fragment.json` manifest (from `GET /api/f/{name}/manifest`).
-// Returns `{ version: 1, ops: { create, update, delete } }` if it implements
-// Calendar Source v1, or `null` otherwise.
+// Returns `{ version: 1, ops: { create, update, delete }, kinds: { calendars, events, add, change, remove } }`
+// if it implements Calendar Source v1 (`query`/`job` reads, `mutation`/`job` writes), or `null` otherwise.
 export function parseCalendarSource(manifest) {
   if (!manifest || typeof manifest !== "object") return null;
   const cal = manifest.calendar;
   if (!cal || typeof cal !== "object" || cal.version !== 1) return null;
   const ops = manifest.operations;
   if (!ops || typeof ops !== "object") return null;
-  if (ops.calendars?.kind !== "query" || ops.events?.kind !== "query") return null;
+  const calKind = ops.calendars?.kind;
+  const evKind = ops.events?.kind;
+  if ((calKind !== "query" && calKind !== "job") || (evKind !== "query" && evKind !== "job")) return null;
+  const addKind = ops.add?.kind === "mutation" || ops.add?.kind === "job" ? ops.add.kind : null;
+  const changeKind = ops.change?.kind === "mutation" || ops.change?.kind === "job" ? ops.change.kind : null;
+  const removeKind = ops.remove?.kind === "mutation" || ops.remove?.kind === "job" ? ops.remove.kind : null;
   return {
     version: 1,
     ops: {
-      create: ops.add?.kind === "mutation",
-      update: ops.change?.kind === "mutation",
-      delete: ops.remove?.kind === "mutation",
+      create: !!addKind,
+      update: !!changeKind,
+      delete: !!removeKind,
+    },
+    kinds: {
+      calendars: calKind,
+      events: evKind,
+      add: addKind,
+      change: changeKind,
+      remove: removeKind,
     },
   };
+}
+
+// Strips the platform's "StepError: " prefix so calendar connector failures
+// render in plain words for the person.
+export function cleanCalendarError(message) {
+  if (typeof message !== "string") return "Calendar request failed.";
+  return message.replace(/^StepError:\s*/i, "").trim() || "Calendar request failed.";
+}
+
+// Invokes a Calendar Source v1 operation whether it is synchronous (`query` /
+// `mutation`) or an asynchronous live-connector `job` (polling `runs/{id}`
+// until `succeeded` or `held`/`blocked`).
+export async function invokeCalendarOp(api, seg, source, op, input, kind = "query", opts = {}) {
+  const at = `/api/f/${seg(source)}`;
+  const res = await api("POST", `${at}/ops/${op}`, { id: opId(op), input });
+  if (kind !== "job") return res?.result ?? res;
+  const runId = res?.result?.run ?? res?.run?.id ?? (typeof res?.run === "number" ? res.run : res?.id);
+  if (runId === undefined || runId === null) return res?.output ?? res?.result ?? res;
+  const timeoutMs = opts.timeoutMs ?? 20_000;
+  let waitMs = opts.pollMs ?? 60;
+  const sleep = opts.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+  const deadline = Date.now() + timeoutMs;
+  while (true) {
+    const run = await api("GET", `${at}/runs/${runId}`);
+    if (run?.status === "succeeded") return run.output ?? {};
+    if (run?.status === "held" || run?.status === "blocked") {
+      throw new Error(cleanCalendarError(run.error));
+    }
+    if (Date.now() >= deadline) {
+      throw new Error(`Calendar source ${source} timed out waiting for ${op}.`);
+    }
+    await sleep(waitMs);
+    waitMs = Math.min(Math.round(waitMs * 1.5), 400);
+  }
+}
+
+// Parses a comma- or semicolon-separated attendee list into unique trimmed emails/strings.
+export function parseAttendeesInput(text) {
+  if (typeof text !== "string" || !text.trim()) return [];
+  const out = [];
+  const seen = new Set();
+  for (const part of text.split(/[,;\n]+/)) {
+    const clean = part.trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
 }
 
 // Normalizes the result of `POST /api/f/{name}/ops/calendars`.

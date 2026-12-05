@@ -560,6 +560,23 @@ impl FragmentCell {
         self.life_key().map(Some)
     }
 
+    /// Checks ownership, life, kind, `only_you`, `OthersWrote`, and `Unmade`
+    /// for a connected-account lend grant (FIN-1101).
+    pub(crate) fn app_lend_check(&self, ask: &crate::fragment::calls::AppLendCheck) -> CellResult<crate::fragment::calls::AppLendInfo> {
+        self.created()?;
+        let owner = self.must(MetaKey::Owner)?;
+        if npub::display(&owner) != npub::display(&ask.owner) {
+            return Err(CellError::new(ErrorCode::Forbidden, "you can lend connected accounts only to apps you own"));
+        }
+        Ok(crate::fragment::calls::AppLendInfo {
+            life: self.life_key()?,
+            kind: self.kind()?,
+            only_you: self.sharing_counts()?.only_you(),
+            others_wrote: self.meta(MetaKey::OthersWrote)?.is_some(),
+            unmade: self.meta(MetaKey::Unmade)?.is_some(),
+        })
+    }
+
     /// Its life's key, what a grant to it is bound to (FIN-678): the
     /// identity its agent acts as (made from its npub, `assign`), else its
     /// npub. Its `life` (`created_at`) orders its own writes; this names it
