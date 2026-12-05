@@ -147,7 +147,6 @@ test("calendars discovers CalDAV collections via PROPFIND with zero event storag
   });
 
   app.configure({ calendarHomeUrl: "https://caldav.fastmail.com/dav/user/ada/" });
-  app.set_calendar_shown({ id: "/dav/user/ada/holidays/", shown: false });
 
   const res = await app.calendars({}, job);
   assert.equal(requests.length, 1);
@@ -167,13 +166,13 @@ test("calendars discovers CalDAV collections via PROPFIND with zero event storag
     id: "/dav/user/ada/holidays/",
     name: "Holidays",
     color: "#2563eb",
-    shown: false,
+    shown: true,
     writable: false,
   });
   assert.deepEqual(res.capabilities, { create: true, update: true, delete: true });
 
   const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map((r) => r.name);
-  assert.deepEqual(tables, ["config", "hidden_calendars"]);
+  assert.deepEqual(tables, ["config"]);
 });
 
 test("parseVEvents handles folded lines, TZID, DURATION, VALUE=DATE, VALARM isolation, and CANCELLED", () => {
@@ -289,12 +288,11 @@ test("events queries live REPORT calendar-query and add/change/remove round-trip
   });
 
   app.configure({ calendarHomeUrl: "https://caldav.fastmail.com/dav/user/ada/", authScheme: "bearer" });
-  app.set_calendar_shown({ id: "/dav/user/ada/holidays/", shown: false });
 
   // 1. Live REPORT read
   const from = Date.UTC(2026, 11, 7, 0, 0, 0);
   const to = Date.UTC(2026, 11, 14, 0, 0, 0);
-  const listed = await app.events({ from, to }, job);
+  const listed = await app.events({ from, to, calendars: ["/dav/user/ada/personal/"] }, job);
   assert.equal(listed.events.length, 1);
   assert.equal(listed.events[0].title, "CalDAV Standup");
   assert.equal(listed.events[0].id, encodeEventId("/dav/user/ada/personal/", "seeded.ics"));
@@ -345,7 +343,7 @@ test("events queries live REPORT calendar-query and add/change/remove round-trip
 
   // 6. Zero event tables in SQLite
   const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map((r) => r.name);
-  assert.deepEqual(tables, ["config", "hidden_calendars"]);
+  assert.deepEqual(tables, ["config"]);
 });
 
 test("parseMultistatus and error messages handle 401, 412, and missing config cleanly", async () => {
@@ -364,4 +362,204 @@ test("parseMultistatus and error messages handle 401, 412, and missing config cl
     resource: "evt.ics",
   });
   assert.equal(parseMultistatus(SAMPLE_PROPFIND_XML).filter((x) => x.isCalendar).length, 2);
+});
+
+test("in-place edit preserves VALARM/ORGANIZER/PARTSTAT/X-*, protects recurring series, uses deterministic UID, and blocks collection deletes", async () => {
+  const richSingle = [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "BEGIN:VEVENT",
+    "UID:rich-1@caldav.test",
+    "SEQUENCE:2",
+    "DTSTART:20261208T150000Z",
+    "DTEND:20261208T160000Z",
+    "SUMMARY:Original",
+    "ORGANIZER:mailto:boss@example.com",
+    "CATEGORIES:WORK,FINANCE",
+    "X-CUSTOM-PROP:keep-me",
+    "ATTENDEE;PARTSTAT=ACCEPTED;ROLE=OPT-PARTICIPANT:mailto:sam@example.com",
+    "BEGIN:VALARM",
+    "ACTION:DISPLAY",
+    "TRIGGER:-PT15M",
+    "DESCRIPTION:Reminder",
+    "END:VALARM",
+    "END:VEVENT",
+    "END:VCALENDAR",
+    "",
+  ].join("\r\n");
+
+  const recurringSeries = [
+    "BEGIN:VCALENDAR",
+    "VERSION:2.0",
+    "BEGIN:VEVENT",
+    "UID:weekly-1@caldav.test",
+    "DTSTART:20261208T100000Z",
+    "DTEND:20261208T110000Z",
+    "RRULE:FREQ=WEEKLY",
+    "SUMMARY:Weekly Sync",
+    "END:VEVENT",
+    "END:VCALENDAR",
+    "",
+  ].join("\r\n");
+
+  let lastPutBody = "";
+  const { app, job } = makeHarness((url, init) => {
+    const pathname = new URL(url).pathname;
+    if (init.method === "GET" && pathname === "/dav/user/ada/personal/rich.ics") {
+      return { status: 200, headers: { etag: '"e1"' }, body: richSingle };
+    }
+    if (init.method === "GET" && pathname === "/dav/user/ada/personal/weekly.ics") {
+      return { status: 200, headers: { etag: '"e2"' }, body: recurringSeries };
+    }
+    if (init.method === "PUT") {
+      lastPutBody = init.body;
+      return { status: 204, body: "" };
+    }
+    if (init.method === "DELETE") {
+      return { status: 412, body: "Precondition Failed" };
+    }
+    return { status: 404, body: "" };
+  });
+  app.configure({ calendarHomeUrl: "https://caldav.fastmail.com/dav/user/ada/" });
+
+  // 1. In-place edit preserves untouched properties & bumps SEQUENCE
+  await app.change({ id: "/dav/user/ada/personal/::rich.ics", title: "Renamed" }, job);
+  assert.match(lastPutBody, /SUMMARY:Renamed/);
+  assert.match(lastPutBody, /SEQUENCE:3/);
+  assert.match(lastPutBody, /ORGANIZER:mailto:boss@example\.com/);
+  assert.match(lastPutBody, /CATEGORIES:WORK,FINANCE/);
+  assert.match(lastPutBody, /X-CUSTOM-PROP:keep-me/);
+  assert.match(lastPutBody, /ATTENDEE;PARTSTAT=ACCEPTED;ROLE=OPT-PARTICIPANT:mailto:sam@example\.com/);
+  assert.match(lastPutBody, /BEGIN:VALARM[\s\S]*TRIGGER:-PT15M[\s\S]*END:VALARM/);
+
+  // 2. Recurring resources are refused on both change and remove
+  await assert.rejects(() => app.change({ id: "/dav/user/ada/personal/::weekly.ics", title: "Break" }, job), /Recurring or multi-event/i);
+  await assert.rejects(() => app.remove({ id: "/dav/user/ada/personal/::weekly.ics" }, job), /Recurring or multi-event/i);
+
+  // 3. Collection path target is refused before sending DELETE
+  await assert.rejects(() => app.remove({ id: "/dav/user/ada/personal/::../personal/" }, job), /must be an event file inside calendar/i);
+
+  // 4. Deterministic UID from job.runKey / job.fragment+run returns the exact same ID on replay,
+  //    while independent installations with the same local run number get distinct UIDs (Council F8/A19/S2).
+  const runJobA = { ...job, fragment: "cal-a--1111", run: 42, runKey: "npuba-1000-r42" };
+  const runJobB = { ...job, fragment: "cal-b--2222", run: 42, runKey: "npubb-1000-r42" };
+  const a1 = await app.add({ calendar: "/dav/user/ada/personal/", title: "Replay Safe", start: Date.UTC(2026, 11, 8, 12), end: Date.UTC(2026, 11, 8, 13) }, runJobA);
+  const a2 = await app.add({ calendar: "/dav/user/ada/personal/", title: "Replay Safe", start: Date.UTC(2026, 11, 8, 12), end: Date.UTC(2026, 11, 8, 13) }, runJobA);
+  const b1 = await app.add({ calendar: "/dav/user/ada/personal/", title: "Replay Safe", start: Date.UTC(2026, 11, 8, 12), end: Date.UTC(2026, 11, 8, 13) }, runJobB);
+  assert.equal(a1.id, a2.id);
+  assert.notEqual(a1.id, b1.id);
+  assert.match(a1.id, /^\/dav\/user\/ada\/personal\/::frag-[0-9a-f]{32}@finite\.chat\.ics$/);
+
+  // 5. Cross-calendar move surfaces source DELETE 412 failure
+  await assert.rejects(
+    () => app.change({ id: "/dav/user/ada/personal/::rich.ics", calendar: "/dav/user/ada/work/" }, job),
+    /removing the original failed \(412\)/i,
+  );
+});
+
+test("CalDAV remove fails closed on non-2xx GET and non-VEVENT resources, and events falls back when <c:expand> is rejected", async () => {
+  let deleted = false;
+  let reportCalls = 0;
+  const { app, job } = makeHarness((url, init) => {
+    if (init.method === "GET" && url.endsWith("/err500.ics")) return { status: 500, body: "boom" };
+    if (init.method === "GET" && url.endsWith("/empty.ics")) {
+      return { status: 200, body: "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n" };
+    }
+    if (init.method === "DELETE") {
+      deleted = true;
+      return { status: 204, body: "" };
+    }
+    if (init.method === "PROPFIND") {
+      return {
+        status: 207,
+        body: '<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/dav/user/ada/personal/</d:href><d:propstat><d:prop><d:resourcetype><c:calendar/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>',
+      };
+    }
+    if (init.method === "REPORT") {
+      reportCalls++;
+      if (init.body.includes("<c:expand")) return { status: 501, body: "expand unsupported" };
+      return {
+        status: 207,
+        body: '<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/dav/user/ada/personal/e1.ics</d:href><d:propstat><d:prop><c:calendar-data>BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:e1\r\nDTSTART:20261208T100000Z\r\nDTEND:20261208T110000Z\r\nSUMMARY:Fallback Event\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>',
+      };
+    }
+    return { status: 404, body: "" };
+  });
+  app.configure({ calendarHomeUrl: "https://caldav.fastmail.com/dav/user/ada/" });
+
+  await assert.rejects(() => app.remove({ id: "/dav/user/ada/personal/::err500.ics" }, job), /GET before DELETE failed \(500\)/i);
+  await assert.rejects(() => app.remove({ id: "/dav/user/ada/personal/::empty.ics" }, job), /did not contain a single VEVENT/i);
+  assert.equal(deleted, false);
+
+  const res = await app.events({ from: Date.UTC(2026, 11, 8, 0), to: Date.UTC(2026, 11, 9, 0) }, job);
+  assert.equal(reportCalls, 2);
+  assert.equal(res.events.length, 1);
+  assert.equal(res.events[0].title, "Fallback Event");
+});
+
+test("CalDAV 412 replay handles sub-second and same-day all-day inputs, and rejects mismatched conflicts", async () => {
+  const stored = new Map();
+  const { app, job } = makeHarness((url, init) => {
+    const pathname = new URL(url).pathname;
+    if (init.method === "PUT") {
+      if (stored.has(pathname)) return { status: 412, body: "" };
+      stored.set(pathname, init.body);
+      return { status: 201, body: "" };
+    }
+    if (init.method === "GET" && stored.has(pathname)) {
+      return { status: 200, body: stored.get(pathname) };
+    }
+    return { status: 404, body: "" };
+  });
+  app.configure({ calendarHomeUrl: "https://caldav.fastmail.com/dav/user/ada/" });
+
+  const runJob = { ...job, run: 7, runKey: "npub-1-r7" };
+  const msInput = { calendar: "/dav/user/ada/personal/", title: "Ms Event", start: Date.UTC(2026, 11, 8, 12, 0, 0, 123), end: Date.UTC(2026, 11, 8, 13, 0, 0, 456) };
+  const first = await app.add(msInput, runJob);
+  const retry = await app.add(msInput, runJob);
+  assert.equal(retry.id, first.id);
+
+  const dayJob = { ...job, run: 8, runKey: "npub-1-r8" };
+  const allDayInput = { calendar: "/dav/user/ada/personal/", title: "Offsite", start: Date.UTC(2026, 11, 9, 0), end: Date.UTC(2026, 11, 9, 23, 59), allDay: true };
+  const d1 = await app.add(allDayInput, dayJob);
+  const d2 = await app.add(allDayInput, dayJob);
+  assert.equal(d2.id, d1.id);
+
+  // Sub-second interval within the same second normalizes to +1s and recovers cleanly on 412
+  // with identical start/end on both initial write and replay (Council A27/A35)
+  const shortJob = { ...job, run: 9, runKey: "npub-1-r9" };
+  const shortInput = { calendar: "/dav/user/ada/personal/", title: "Quick Ping", start: Date.UTC(2026, 11, 9, 12, 0, 0, 100), end: Date.UTC(2026, 11, 9, 12, 0, 0, 900) };
+  const s1 = await app.add(shortInput, shortJob);
+  const s2 = await app.add(shortInput, shortJob);
+  assert.equal(s2.id, s1.id);
+  assert.equal(s1.event.start, s2.event.start);
+  assert.equal(s1.event.end, s2.event.end);
+
+  // Overwrite stored event with a different title under the same path -> 412 must NOT silently return it
+  const [, resName] = first.id.split("::");
+  stored.set(`/dav/user/ada/personal/${resName}`, stored.get(`/dav/user/ada/personal/${resName}`).replace("SUMMARY:Ms Event", "SUMMARY:Other Event"));
+  await assert.rejects(() => app.add(msInput, runJob), /412/);
+});
+
+test("CalDAV unexpanded fallback marks truncated when recurring master falls outside window", async () => {
+  const { app, job } = makeHarness((url, init) => {
+    if (init.method === "PROPFIND") {
+      return {
+        status: 207,
+        body: '<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/dav/user/ada/personal/</d:href><d:propstat><d:prop><d:resourcetype><c:calendar/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>',
+      };
+    }
+    if (init.method === "REPORT") {
+      if (init.body.includes("<c:expand")) return { status: 501, body: "unsupported" };
+      return {
+        status: 207,
+        body: '<d:multistatus xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"><d:response><d:href>/dav/user/ada/personal/weekly.ics</d:href><d:propstat><d:prop><c:calendar-data>BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:w1\r\nDTSTART:20261201T100000Z\r\nDTEND:20261201T110000Z\r\nRRULE:FREQ=WEEKLY\r\nSUMMARY:Weekly\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n</c:calendar-data></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>',
+      };
+    }
+    return { status: 404, body: "" };
+  });
+  app.configure({ calendarHomeUrl: "https://caldav.fastmail.com/dav/user/ada/" });
+  const res = await app.events({ from: Date.UTC(2026, 11, 8, 0), to: Date.UTC(2026, 11, 9, 0) }, job);
+  assert.equal(res.events.length, 0);
+  assert.equal(res.truncated, true);
 });

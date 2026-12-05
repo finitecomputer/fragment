@@ -19,9 +19,6 @@
     input, select { padding: .45rem .6rem; border: 1px solid var(--line); border-radius: .4rem; background: var(--bg); color: var(--fg); font: inherit; }
     .row { display: flex; align-items: center; gap: .6rem; }
     #status { color: var(--muted); font-size: var(--text-sm); }
-    .hidden-list { list-style: none; padding: 0; margin: .5rem 0 0; }
-    .hidden-list li { display: flex; align-items: center; justify-content: space-between; gap: .5rem; padding: .4rem 0; border-bottom: 1px solid var(--line); font-size: var(--text-sm); }
-    .hidden-list li:last-child { border-bottom: 0; }
     #error { min-height: 1.25rem; color: var(--danger); font-size: var(--text-sm); margin: .25rem 0; }
   </style>
 </head>
@@ -34,7 +31,7 @@
 
     <section class="card">
       <h2>Server settings</h2>
-      <p>This app reads and writes CalDAV calendars live (iCloud, Fastmail, Nextcloud, Radicale, Baïkal, or any RFC 4791 server). No CalDAV events or credentials are stored in this app.</p>
+      <p>This app reads and writes CalDAV calendars live (iCloud, Fastmail, Nextcloud, Radicale, Baïkal, or any RFC 4791 server). No CalDAV events or credentials are stored in this app, and live job outputs are scrubbed after delivery.</p>
       <form id="config-form">
         <label>
           <span>Calendar-home URL</span>
@@ -65,12 +62,6 @@
       <p>To revoke access at any time, delete or unlend the secret in your Vault.</p>
     </section>
 
-    <section class="card">
-      <h2>Hidden sub-calendars</h2>
-      <p id="hidden-empty">All calendars from your CalDAV server are shown by default.</p>
-      <ul id="hidden-list" class="hidden-list"></ul>
-    </section>
-
     <div id="error"></div>
   </main>
 
@@ -86,30 +77,6 @@
         const prefs = await fragment.call("preferences", {});
         $("home-url").value = prefs?.calendarHomeUrl || "";
         $("auth-scheme").value = prefs?.authScheme === "bearer" ? "bearer" : "basic";
-        const hidden = Array.isArray(prefs?.hidden) ? prefs.hidden : [];
-        const ul = $("hidden-list");
-        ul.replaceChildren();
-        $("hidden-empty").hidden = hidden.length > 0;
-        for (const id of hidden) {
-          const li = document.createElement("li");
-          const label = document.createElement("code");
-          label.textContent = id;
-          const btn = document.createElement("button");
-          btn.type = "button";
-          btn.textContent = "Show again";
-          btn.onclick = async () => {
-            btn.disabled = true;
-            try {
-              await fragment.call("set_calendar_shown", { id, shown: true });
-              await load();
-            } catch (e) {
-              showError(e);
-              btn.disabled = false;
-            }
-          };
-          li.append(label, btn);
-          ul.append(li);
-        }
       } catch (e) {
         showError(e);
       }
