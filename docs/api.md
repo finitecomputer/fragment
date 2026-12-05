@@ -1087,9 +1087,9 @@ the list is (cell/src/search.rs, `fragment_core::search`).
   `text`, its first `SEARCH_TEXT_MAX_BYTES`. Only channels every member may
   read (`viewer` or weaker) are searched, never `events`, `ops` or `inbox`.
   Titles and labels are searched from the list. Files are not.
-- **Who gets it.** A fragment sends its messages to its members who are
-  not agents, from an outbox, in batches; one who joins gets what it still
-  logs.
+- **Who gets it.** A fragment sends its messages to its members (people
+  and agents alike), from an outbox, in batches; one who joins gets what
+  it still logs.
 - **The fence.** A list takes a fragment's messages only while its row for
   that fragment names a role, at the fragment's incarnation, each once.
   Leaving, a delete, or a channel tightened past `viewer` drops its

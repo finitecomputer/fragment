@@ -124,12 +124,19 @@ impl Call for MarkSeen {
 
 /// `GET /api/search?q=`, over the signer's list (or a bounded subset of
 /// its fragments when `fragments` is named, e.g. `&in=` or an agent's
-/// `reachable` fence).
+/// `reachable` fence), with optional time bounds and active-only filtering
+/// applied before the SQLite result limit.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Search {
     pub q: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fragments: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<i64>,
+    #[serde(default)]
+    pub active_only: bool,
 }
 
 impl Call for Search {

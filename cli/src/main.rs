@@ -3140,6 +3140,17 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Cmd::Search { query, fragments, all, chats, limit, mode, fields, after, before } => {
+            if let Some(l) = limit {
+                if !(1..=fragment_proto::search::RESULTS_MAX).contains(&l) {
+                    return Err(usage(format!("--limit must be 1 to {}", fragment_proto::search::RESULTS_MAX)));
+                }
+            }
+            if let Some(a) = after.as_deref() {
+                fragment_core::search::parse_time_ms(a).map_err(|e| usage(format!("--after {e}")))?;
+            }
+            if let Some(b) = before.as_deref() {
+                fragment_core::search::parse_time_ms(b).map_err(|e| usage(format!("--before {e}")))?;
+            }
             if chats {
                 if !fields.is_empty() {
                     return Err(usage("--field applies to indexed brains/archives (--in / --all), not --chats"));
@@ -3147,8 +3158,9 @@ fn run(cli: Cli) -> Result<()> {
                 if mode.as_deref() == Some("semantic") {
                     return Err(usage("--chats searches live messages by keywords (lexical), not --mode semantic"));
                 }
-                let mut answer = search::live(&c, &query, None)?;
-                answer.messages = search::filter_messages(answer.messages, &std::collections::HashSet::new(), after.as_deref(), before.as_deref(), limit).map_err(usage)?;
+                let live_limit = limit.unwrap_or(fragment_proto::search::RESULTS_DEFAULT);
+                let mut answer = search::live(&c, &query, None, after.as_deref(), before.as_deref(), false)?;
+                answer.messages = search::filter_messages(answer.messages, &std::collections::HashSet::new(), after.as_deref(), before.as_deref(), Some(live_limit)).map_err(usage)?;
                 json_exit(j, &answer);
                 if answer.messages.is_empty() {
                     eprintln!("nothing found");
@@ -3162,7 +3174,7 @@ fn run(cli: Cli) -> Result<()> {
             let mut archived = std::collections::HashSet::new();
             let indexed_fragments = match all {
                 true => {
-                    let list: FragmentList = c.call_as(c.get("/api/fragments")?)?;
+                    let list: FragmentList = c.call_as(c.get("/api/fragments?archived=false")?)?;
                     for f in &list.fragments {
                         if f.archived {
                             archived.insert(f.name.clone());
@@ -3174,43 +3186,56 @@ fn run(cli: Cli) -> Result<()> {
                     }
                     names
                 }
-                false => fragments,
+                false => fragments.iter().map(|f| c.fragment(f)).collect::<Result<Vec<_>>>()?,
             };
-            let across_answer = if indexed_fragments.is_empty() {
+            let effective_limit = limit.unwrap_or(fragment_proto::search::RESULTS_DEFAULT);
+            let mut across_answer = if indexed_fragments.is_empty() {
                 None
             } else {
-                let asked = search::across(query.clone(), indexed_fragments, limit, parsed_mode, &fields, after.clone(), before.clone()).map_err(usage)?;
+                let asked = search::across(query.clone(), indexed_fragments.clone(), limit, parsed_mode, &fields, after.clone(), before.clone()).map_err(usage)?;
                 Some(search::search(&c, asked)?)
             };
             let mut live_messages = Vec::new();
             let mut live_searched = std::collections::HashSet::new();
-            if want_live {
+            // `balance_counts(n >= 1, _, 1)` always returns `(1, 0)`, so with
+            // `--all --limit 1` and an indexed hit, live hits would be dropped.
+            let live_skipped_for_limit_one = all && effective_limit == 1 && across_answer.as_ref().is_some_and(|a| !a.results.is_empty());
+            if want_live && !live_skipped_for_limit_one {
                 if all {
                     match fragment_core::search::Query::parse(&query) {
-                        Ok(_) => {
-                            let live_ans = search::live(&c, &query, None)?;
-                            live_messages = search::filter_messages(live_ans.messages, &archived, after.as_deref(), before.as_deref(), limit).map_err(usage)?;
-                        }
+                        Ok(_) => match search::live(&c, &query, None, after.as_deref(), before.as_deref(), true) {
+                            Ok(live_ans) => {
+                                live_messages = search::filter_messages(live_ans.messages, &archived, after.as_deref(), before.as_deref(), Some(effective_limit)).map_err(usage)?;
+                            }
+                            Err(e) if across_answer.is_none() => return Err(e),
+                            Err(e) => {
+                                eprintln!("(live chats skipped: {e})");
+                            }
+                        },
                         Err(_) => {
                             eprintln!("(live chats skipped: live chat search takes at most {} words / {} bytes; use --chats with shorter keywords)", fragment_proto::limits::SEARCH_QUERY_WORDS_MAX, fragment_proto::limits::SEARCH_QUERY_MAX_BYTES);
                         }
                     }
-                } else if let Some(ref ans) = across_answer {
-                    let no_index: Vec<String> = ans
-                        .fragments
-                        .iter()
-                        .filter(|f| f.state == fragment_proto::search::Reached::NoIndex)
-                        .map(|f| f.name.clone())
-                        .collect();
-                    if !no_index.is_empty() && fragment_core::search::Query::parse(&query).is_ok() {
-                        let live_ans = search::live(&c, &query, Some(&no_index))?;
-                        for name in no_index {
-                            live_searched.insert(name);
+                } else if !indexed_fragments.is_empty() && fragment_core::search::Query::parse(&query).is_ok() {
+                    match search::live(&c, &query, Some(&indexed_fragments), after.as_deref(), before.as_deref(), false) {
+                        Ok(live_ans) => {
+                            for name in &indexed_fragments {
+                                live_searched.insert(name.clone());
+                            }
+                            live_messages = search::filter_messages(live_ans.messages, &archived, after.as_deref(), before.as_deref(), Some(effective_limit)).map_err(usage)?;
                         }
-                        live_messages = search::filter_messages(live_ans.messages, &archived, after.as_deref(), before.as_deref(), limit).map_err(usage)?;
+                        Err(e) => {
+                            eprintln!("(live chats skipped: {e})");
+                        }
                     }
                 }
             }
+            let indexed_len = across_answer.as_ref().map_or(0, |a| a.results.len());
+            let (indexed_keep, live_keep) = search::balance_counts(indexed_len, live_messages.len(), effective_limit);
+            if let Some(ref mut a) = across_answer {
+                a.results.truncate(indexed_keep);
+            }
+            live_messages.truncate(live_keep);
             if j {
                 let mut out = match &across_answer {
                     Some(a) => serde_json::to_value(a)?,

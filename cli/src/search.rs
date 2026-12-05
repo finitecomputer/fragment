@@ -53,9 +53,16 @@ pub fn search(client: &Client, mut asked: Across) -> Result<FoundAcross> {
     client.call_as(client.post_json("/api/search", &asked)?)
 }
 
-/// Live chat & fragment message search via `GET /api/search?q=…[&in=…]`.
+/// Live chat & fragment message search via `GET /api/search?q=…[&in=…][&after=…][&before=…][&archived=false]`.
 /// When `in_fragments` is `Some`, each name is resolved to its full fragment name.
-pub fn live(client: &Client, q: &str, in_fragments: Option<&[String]>) -> Result<SearchAnswer> {
+pub fn live(
+    client: &Client,
+    q: &str,
+    in_fragments: Option<&[String]>,
+    after: Option<&str>,
+    before: Option<&str>,
+    active_only: bool,
+) -> Result<SearchAnswer> {
     let mut path = format!("/api/search?q={}", encode_q(q));
     if let Some(names) = in_fragments {
         if !names.is_empty() {
@@ -65,11 +72,23 @@ pub fn live(client: &Client, q: &str, in_fragments: Option<&[String]>) -> Result
             path.push_str(&encode_q(&joined));
         }
     }
+    if let Some(a) = after {
+        path.push_str("&after=");
+        path.push_str(&encode_q(a));
+    }
+    if let Some(b) = before {
+        path.push_str("&before=");
+        path.push_str(&encode_q(b));
+    }
+    if active_only {
+        path.push_str("&archived=false");
+    }
     client.call_as(client.get(&path)?)
 }
 
-/// Filters live chat `MessageHit`s by archived exclusion, optional RFC 3339
-/// `after`/`before` bounds, and optional `limit` (preserving newest-first order).
+/// Filters live chat `MessageHit`s by archived exclusion, optional date
+/// (`YYYY-MM-DD`) or RFC 3339 `after`/`before` bounds, and optional `limit`
+/// (preserving newest-first order).
 pub fn filter_messages(
     messages: Vec<MessageHit>,
     archived: &HashSet<String>,
@@ -78,8 +97,7 @@ pub fn filter_messages(
     limit: Option<usize>,
 ) -> Result<Vec<MessageHit>, String> {
     let parse_ms = |s: &str, flag: &str| -> Result<i64, String> {
-        let ts: jiff::Timestamp = s.parse().map_err(|_| format!("{flag} must be an RFC 3339 timestamp, not {s:?}"))?;
-        Ok(ts.as_millisecond())
+        fragment_core::search::parse_time_ms(s).map_err(|e| format!("{flag} {e}"))
     };
     let after_ms = after.map(|s| parse_ms(s, "--after")).transpose()?;
     let before_ms = before.map(|s| parse_ms(s, "--before")).transpose()?;
@@ -93,6 +111,16 @@ pub fn filter_messages(
         out.truncate(n);
     }
     Ok(out)
+}
+
+/// Splits a single total result budget (`limit`) between indexed hits and live
+/// chat hits so neither source starves the other when both match, while never
+/// exceeding `limit` total hits.
+pub fn balance_counts(indexed_len: usize, live_len: usize, limit: usize) -> (usize, usize) {
+    let live_share = live_len.min(limit / 2);
+    let indexed_keep = indexed_len.min(limit - live_share);
+    let live_keep = live_len.min(limit - indexed_keep);
+    (indexed_keep, live_keep)
 }
 
 /// First sequence cursor for reading ~5 messages of context before `seq` (always >= 0).
@@ -256,7 +284,8 @@ mod tests {
         use crate::api::{AgentMode, Signer};
         use fragment_fakes::http::{Request, Response, Server};
         use std::sync::{Arc, Mutex};
-        let seen: Arc<Mutex<Vec<Vec<(String, String)>>>> = Arc::default();
+        type QueryLog = Arc<Mutex<Vec<Vec<(String, String)>>>>;
+        let seen: QueryLog = Arc::default();
         let log = Arc::clone(&seen);
         let host = Server::start(
             0,
@@ -270,12 +299,14 @@ mod tests {
         )
         .expect("start the fake host");
         let agent = Client::new(&host.url, Signer::Agent(AgentMode { agent: "juniper--k3x9".into(), acting_for: Some("id:paul".into()) }));
-        let ans = live(&agent, "Kaspar Tuesday", Some(&["talk--k3x9".into()])).unwrap();
+        let ans = live(&agent, "Kaspar Tuesday", Some(&["talk--k3x9".into()]), Some("2025-10-01"), None, true).unwrap();
         assert_eq!(ans.messages.len(), 1);
         assert_eq!(ans.messages[0].seq, 12);
         let pairs = &seen.lock().unwrap()[0];
         assert!(pairs.iter().any(|(k, v)| k == "q" && v == "Kaspar Tuesday"), "{pairs:?}");
         assert!(pairs.iter().any(|(k, v)| k == "in" && v == "talk--k3x9"), "{pairs:?}");
+        assert!(pairs.iter().any(|(k, v)| k == "after" && v == "2025-10-01"), "{pairs:?}");
+        assert!(pairs.iter().any(|(k, v)| k == "archived" && v == "false"), "{pairs:?}");
         assert!(pairs.iter().any(|(k, v)| k == "for" && v == "id:paul"), "{pairs:?}");
     }
 
@@ -295,10 +326,17 @@ mod tests {
             hit("live--k3x9", 3, 1_761_500_000_000),
             hit("live--k3x9", 2, 1_761_000_000_000),
         ];
-        // 2025-10-25T00:00:00Z == 1_761_350_400_000 ms
-        let kept = filter_messages(input, &archived, Some("2025-10-25T00:00:00Z"), None, Some(1)).unwrap();
+        // Date-only 2025-10-25 == 2025-10-25T00:00:00Z == 1_761_350_400_000 ms
+        let kept = filter_messages(input.clone(), &archived, Some("2025-10-25"), None, Some(1)).unwrap();
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].seq, 4);
+        let kept_rfc = filter_messages(input, &archived, Some("2025-10-25T00:00:00Z"), None, Some(2)).unwrap();
+        assert_eq!(kept_rfc.len(), 2);
         assert_eq!((context_after(1), context_after(3), context_after(5), context_after(12)), (0, 0, 0, 7));
+        assert_eq!(balance_counts(10, 10, 10), (5, 5));
+        assert_eq!(balance_counts(8, 10, 10), (5, 5));
+        assert_eq!(balance_counts(2, 10, 10), (2, 8));
+        assert_eq!(balance_counts(10, 0, 10), (10, 0));
+        assert_eq!(balance_counts(1, 1, 1), (1, 0));
     }
 }

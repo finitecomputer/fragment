@@ -739,12 +739,94 @@ fn proven_key(proof: &str, req: &Request, url: &Url, signer_key: &str) -> CellRe
 
 pub(crate) use json_response::{json_answer, json_passed};
 
+/// Optional `?archived=false` query flag: returns `true` when the caller asks
+/// to exclude archived fragments, `false` when omitted, and 400 on any other value.
+fn query_archived_false(url: &Url) -> CellResult<bool> {
+    let mut vals = url.query_pairs().filter(|(k, _)| k == "archived").map(|(_, v)| v.into_owned());
+    let Some(val) = vals.next() else {
+        return Ok(false);
+    };
+    if vals.next().is_some() || val != "false" {
+        return Err(CellError::invalid("archived must be false when named: ?archived=false"));
+    }
+    Ok(true)
+}
+
+/// Optional `&after=` / `&before=` query param for `GET /api/search`, accepting
+/// `YYYY-MM-DD` (midnight UTC) or RFC 3339 timestamps.
+fn search_time_param(url: &Url, key: &str) -> CellResult<Option<i64>> {
+    let mut vals = url.query_pairs().filter(|(k, _)| k == key).map(|(_, v)| v.into_owned());
+    let Some(raw) = vals.next() else {
+        return Ok(None);
+    };
+    if vals.next().is_some() {
+        return Err(CellError::invalid(format!("name {key} at most once: &{key}=")));
+    }
+    fragment_core::search::parse_time_ms(&raw).map(Some).map_err(|e| CellError::invalid(format!("{key} {e}")))
+}
+
+/// Authoritative live check for agent `GET /api/search` hits: confirms each
+/// matched `(fragment, channel)` (for message hits) via the non-mutating
+/// `/api/channels/{channel}/newest` read-authorized endpoint and each remaining
+/// matched `fragment` via `/api/status` directly against its FragmentCell
+/// (with query parameters stripped so outer search params never leak into the
+/// probe), failing closed on any error or non-200.
+async fn verify_agent_search_hits(env: &Env, url: &Url, who: &Signed, answer: &mut fragment_proto::SearchAnswer) {
+    use std::collections::HashSet;
+    let mut probe_url = url.clone();
+    probe_url.set_query(None);
+    let mut channels: Vec<(String, String)> = Vec::new();
+    let mut seen_ch: HashSet<(String, String)> = HashSet::new();
+    for m in &answer.messages {
+        let pair = (m.fragment.clone(), m.channel.clone());
+        if seen_ch.insert(pair.clone()) {
+            channels.push(pair);
+        }
+    }
+    let ch_checks = futures_util::future::join_all(channels.iter().map(|(frag, ch)| {
+        let routed = routed::Routed { name: frag.clone(), url: probe_url.clone(), signed: Some(who.clone()), credential: None };
+        let path = format!("/api/channels/{ch}/newest");
+        async move { routed.ask(env, Method::Get, &path, None, None).await.is_ok_and(|r| r.status_code() == 200) }
+    }))
+    .await;
+    let mut allowed_ch: HashSet<(String, String)> = HashSet::new();
+    let mut allowed_frags: HashSet<String> = HashSet::new();
+    for ((frag, ch), ok) in channels.into_iter().zip(ch_checks) {
+        if ok {
+            allowed_frags.insert(frag.clone());
+            allowed_ch.insert((frag, ch));
+        }
+    }
+    let extra_frags: Vec<String> = answer
+        .fragments
+        .iter()
+        .map(|f| f.name.clone())
+        .filter(|n| !allowed_frags.contains(n))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    if !extra_frags.is_empty() {
+        let frag_checks = futures_util::future::join_all(extra_frags.iter().map(|frag| {
+            let routed = routed::Routed { name: frag.clone(), url: probe_url.clone(), signed: Some(who.clone()), credential: None };
+            async move { routed.ask(env, Method::Get, "/api/status", None, None).await.is_ok_and(|r| r.status_code() == 200) }
+        }))
+        .await;
+        for (frag, ok) in extra_frags.into_iter().zip(frag_checks) {
+            if ok {
+                allowed_frags.insert(frag);
+            }
+        }
+    }
+    answer.messages.retain(|m| allowed_ch.contains(&(m.fragment.clone(), m.channel.clone())));
+    answer.fragments.retain(|f| allowed_frags.contains(&f.name));
+}
+
 /// `GET /api/fragments?for=<asker>`, signed by an agent: the fragments it
 /// reaches for whom it names (docs/cloudflare-v1.md, R17; today only its
 /// owner, see `acting_for`): the asker's, where the
 /// agent or its owner is in too, each with the role the agent acts with
 /// there (`permit::listed_role`). A call decides again, live.
-async fn reachable(env: &Env, agent: &Signed, asker: &str) -> CellResult<FragmentList> {
+async fn reachable(env: &Env, agent: &Signed, asker: &str, active_only: bool) -> CellResult<FragmentList> {
     let owner = agent.owner.as_deref().ok_or_else(|| CellError::host("an agent without an owner"))?;
     let list = principal::calls::List::default();
     let lists = futures_util::future::join3(principal::ask(env, asker, &list), principal::ask(env, &agent.id, &list), principal::ask(env, owner, &list));
@@ -754,6 +836,7 @@ async fn reachable(env: &Env, agent: &Signed, asker: &str) -> CellResult<Fragmen
     let fragments = askers?
         .fragments
         .into_iter()
+        .filter(|f| !active_only || !f.archived)
         .filter_map(|f| {
             let cap = permit::Cap { agent: own.get(&f.name).copied(), owner: owners.get(&f.name).copied() };
             // the asker's own view (their search's preview and unread, their
@@ -1539,11 +1622,17 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
         }
         (Method::Get, ["api", "fragments"]) => {
             let principal = signer_for(env, &req, &url, &[]).await?;
+            let active_only = query_archived_false(&url)?;
             if let Some(asker) = &principal.acting_for {
-                return json_answer(&reachable(env, &principal, asker).await?);
+                return json_answer(&reachable(env, &principal, asker, active_only).await?);
             }
             // the list says what this signer's messages carry (`uploads_for`)
             let list = crate::principal::calls::List { agent: principal.identity.kind == IdentityKind::Agent };
+            if active_only {
+                let mut answer = crate::principal::ask(env, &principal.id, &list).await?;
+                answer.fragments.retain(|f| !f.archived);
+                return json_answer(&answer);
+            }
             crate::principal::pass(env, &principal.id, &list).await
         }
         // the signer's own view of a fragment of theirs (principal.rs): it
@@ -1608,9 +1697,12 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
                 return Err(CellError::invalid("name what to look for, once: ?q="));
             };
             let requested_in = search_in_param(&url)?;
+            let after = search_time_param(&url, "after")?;
+            let before = search_time_param(&url, "before")?;
+            let active_only = query_archived_false(&url)?;
             if let Some(asker) = &who.acting_for {
                 fragment_core::search::Query::parse(&q).map_err(|e| CellError::invalid(e.to_string()))?;
-                let allowed = reachable(env, &who, asker).await?;
+                let allowed = reachable(env, &who, asker, active_only).await?;
                 let by_name: HashMap<String, ListedFragment> = allowed.fragments.into_iter().map(|f| (f.name.clone(), f)).collect();
                 let scope: Vec<String> = match requested_in {
                     Some(names) => names.into_iter().filter(|n| by_name.contains_key(n)).collect(),
@@ -1619,12 +1711,28 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
                 if scope.is_empty() {
                     return json_answer(&fragment_proto::SearchAnswer { fragments: vec![], messages: vec![] });
                 }
-                let mut answer = principal::ask(env, asker, &principal::calls::Search { q, fragments: Some(scope) }).await?;
+                let mut answer = principal::ask(env, asker, &principal::calls::Search { q, fragments: Some(scope), after, before, active_only }).await?;
                 answer.fragments = answer.fragments.into_iter().filter_map(|f| by_name.get(&f.name).cloned()).collect();
                 answer.messages.retain(|m| by_name.contains_key(&m.fragment));
+                verify_agent_search_hits(env, &url, &who, &mut answer).await;
                 return json_answer(&answer);
             }
-            principal::pass(env, &who.identity.id, &principal::calls::Search { q, fragments: requested_in }).await
+            if who.identity.kind == IdentityKind::Agent {
+                fragment_core::search::Query::parse(&q).map_err(|e| CellError::invalid(e.to_string()))?;
+                let mut answer = principal::ask(env, &who.identity.id, &principal::calls::Search { q, fragments: requested_in, after, before, active_only }).await?;
+                // Strip projected message-derived fields (`listed`, `preview`,
+                // `preview_at`, `unread`) so a tightened channel can never leak
+                // text through a fragment-name hit while reindexing catches up.
+                for f in &mut answer.fragments {
+                    f.listed = vec![];
+                    f.preview = None;
+                    f.preview_at = None;
+                    f.unread = 0;
+                }
+                verify_agent_search_hits(env, &url, &who, &mut answer).await;
+                return json_answer(&answer);
+            }
+            principal::pass(env, &who.identity.id, &principal::calls::Search { q, fragments: requested_in, after, before, active_only }).await
         }
         // one question asked of several fragments' indexes, as the signer
         // (across.rs): the meta-brain's search

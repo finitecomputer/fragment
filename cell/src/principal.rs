@@ -688,12 +688,16 @@ impl PrincipalCell {
             name: String,
             face: Option<String>,
         }
+        let active_flag = SqlStorageValue::Integer(i64::from(req.active_only));
         let rows: Vec<Named> = match &scope_json {
             Some(scope) => self.typed(
-                "SELECT fragment AS name, face FROM memberships WHERE role IS NOT NULL AND fragment IN (SELECT value FROM json_each(?)) ORDER BY fragment",
-                vec![scope.as_str().into()],
+                "SELECT fragment AS name, face FROM memberships WHERE role IS NOT NULL AND (? = 0 OR archived = 0) AND fragment IN (SELECT value FROM json_each(?)) ORDER BY fragment",
+                vec![active_flag.clone(), scope.as_str().into()],
             )?,
-            None => self.typed("SELECT fragment AS name, face FROM memberships WHERE role IS NOT NULL ORDER BY fragment", vec![])?,
+            None => self.typed(
+                "SELECT fragment AS name, face FROM memberships WHERE role IS NOT NULL AND (? = 0 OR archived = 0) ORDER BY fragment",
+                vec![active_flag.clone()],
+            )?,
         };
         let named: Vec<String> = rows
             .into_iter()
@@ -714,25 +718,55 @@ impl PrincipalCell {
         // the newest hits' places, then the snippets of those alone, in one
         // statement (each hit's rowid comes from a column, an INTEGER: a
         // bound number reaches SQLite as a REAL, which FTS5 takes as no
-        // rowid bound at all)
+        // rowid bound at all). Time bounds and active-only run before LIMIT.
+        let after_val = req.after.map_or(SqlStorageValue::Null, SqlStorageValue::Integer);
+        let before_val = req.before.map_or(SqlStorageValue::Null, SqlStorageValue::Integer);
         let hits: Vec<Hit> = match &scope_json {
             Some(scope) => self.typed(
                 "WITH hits AS (SELECT e.id AS id, e.fragment AS fragment, e.channel AS channel, e.seq AS seq, e.at AS at
                    FROM search_text JOIN search_entries e ON e.id = search_text.rowid
                    JOIN memberships m ON m.fragment = e.fragment AND m.role IS NOT NULL
-                   WHERE search_text MATCH ? AND e.fragment IN (SELECT value FROM json_each(?)) ORDER BY e.at DESC, e.id DESC LIMIT ?)
+                   WHERE search_text MATCH ?
+                     AND (? = 0 OR m.archived = 0)
+                     AND (? IS NULL OR e.at >= ?)
+                     AND (? IS NULL OR e.at < ?)
+                     AND e.fragment IN (SELECT value FROM json_each(?))
+                   ORDER BY e.at DESC, e.id DESC LIMIT ?)
                  SELECT h.fragment AS fragment, h.channel AS channel, h.seq AS seq, h.at AS at, snippet(search_text, 0, '', '', '…', 24) AS snippet
                  FROM hits h JOIN search_text ON search_text.rowid = h.id WHERE search_text MATCH ? ORDER BY h.at DESC, h.id DESC",
-                vec![fts.as_str().into(), scope.as_str().into(), SqlStorageValue::Integer(limits::SEARCH_MESSAGES_MAX as i64), fts.as_str().into()],
+                vec![
+                    fts.as_str().into(),
+                    active_flag,
+                    after_val.clone(),
+                    after_val,
+                    before_val.clone(),
+                    before_val,
+                    scope.as_str().into(),
+                    SqlStorageValue::Integer(limits::SEARCH_MESSAGES_MAX as i64),
+                    fts.as_str().into(),
+                ],
             )?,
             None => self.typed(
                 "WITH hits AS (SELECT e.id AS id, e.fragment AS fragment, e.channel AS channel, e.seq AS seq, e.at AS at
                    FROM search_text JOIN search_entries e ON e.id = search_text.rowid
                    JOIN memberships m ON m.fragment = e.fragment AND m.role IS NOT NULL
-                   WHERE search_text MATCH ? ORDER BY e.at DESC, e.id DESC LIMIT ?)
+                   WHERE search_text MATCH ?
+                     AND (? = 0 OR m.archived = 0)
+                     AND (? IS NULL OR e.at >= ?)
+                     AND (? IS NULL OR e.at < ?)
+                   ORDER BY e.at DESC, e.id DESC LIMIT ?)
                  SELECT h.fragment AS fragment, h.channel AS channel, h.seq AS seq, h.at AS at, snippet(search_text, 0, '', '', '…', 24) AS snippet
                  FROM hits h JOIN search_text ON search_text.rowid = h.id WHERE search_text MATCH ? ORDER BY h.at DESC, h.id DESC",
-                vec![fts.as_str().into(), SqlStorageValue::Integer(limits::SEARCH_MESSAGES_MAX as i64), fts.as_str().into()],
+                vec![
+                    fts.as_str().into(),
+                    active_flag,
+                    after_val.clone(),
+                    after_val,
+                    before_val.clone(),
+                    before_val,
+                    SqlStorageValue::Integer(limits::SEARCH_MESSAGES_MAX as i64),
+                    fts.as_str().into(),
+                ],
             )?,
         };
         assert!(hits.len() <= limits::SEARCH_MESSAGES_MAX, "a search answers a bounded page");
