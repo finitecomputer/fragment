@@ -7,7 +7,8 @@
     "calendars": {
       "kind": "job",
       "role": "viewer",
-      "description": "Discover CalDAV calendars live via PROPFIND through the configured calendarHomeUrl and lent CALDAV_BASIC or CALDAV_TOKEN secret (no events stored in SQLite): {calendars: [{id, name, color, shown, writable}], capabilities: {create, update, delete}}.",
+      "ephemeral": true,
+      "description": "Discover CalDAV calendars live via PROPFIND through the configured calendarHomeUrl and lent CALDAV_BASIC or CALDAV_TOKEN secret (ephemeral output; no events stored in SQLite): {calendars: [{id, name, color, shown, writable}], capabilities: {create, update, delete}}.",
       "input": {
         "type": "object",
         "additionalProperties": false,
@@ -17,7 +18,8 @@
     "events": {
       "kind": "job",
       "role": "viewer",
-      "description": "Fetch live CalDAV events overlapping [from, to) in UTC epoch ms (at most 400 days) via REPORT calendar-query, optionally filtered to calendar ids: {events: [{id, calendar, title, start, end, allDay, location, notes, attendees, writable}]}.",
+      "ephemeral": true,
+      "description": "Fetch live CalDAV events overlapping [from, to) in UTC epoch ms (at most 400 days) via REPORT calendar-query, optionally filtered to calendar ids: {events: [{id, calendar, title, start, end, allDay, location, notes, attendees, writable}], truncated?: boolean}.",
       "input": {
         "type": "object",
         "additionalProperties": false,
@@ -36,6 +38,7 @@
     "add": {
       "kind": "job",
       "role": "editor",
+      "ephemeral": true,
       "description": "Create an event live on a CalDAV calendar via PUT (defaults to the first writable calendar). `start` and `end` are UTC epoch ms (`end > start`). Answers {id, event}.",
       "input": {
         "type": "object",
@@ -60,7 +63,8 @@
     "change": {
       "kind": "job",
       "role": "editor",
-      "description": "Update an existing CalDAV event by composite `id` (`<calendarId>::<resource>`); omitted fields stay unchanged. Answers {event}.",
+      "ephemeral": true,
+      "description": "Update an existing non-recurring CalDAV event in place by composite `id` (`<calendarId>::<resource>`); untouched iCalendar properties and components (e.g. VALARM, ORGANIZER, X-*) are preserved. Refuses recurring/multi-VEVENT resources. Answers {event}.",
       "input": {
         "type": "object",
         "additionalProperties": false,
@@ -85,7 +89,8 @@
     "remove": {
       "kind": "job",
       "role": "editor",
-      "description": "Delete a CalDAV event by composite `id` (`<calendarId>::<resource>`). Answers {removed}: 1, or 0 if it was already gone.",
+      "ephemeral": true,
+      "description": "Delete a non-recurring CalDAV event by composite `id` (`<calendarId>::<resource>`). Refuses recurring/multi-VEVENT resources and collection paths. Answers {removed}: 1, or 0 if it was already gone.",
       "input": {
         "type": "object",
         "additionalProperties": false,
@@ -113,26 +118,16 @@
     "preferences": {
       "kind": "query",
       "role": "viewer",
-      "description": "Read this connector's configured CalDAV URL, auth scheme, and hidden sub-calendar IDs (never events or credentials).",
+      "description": "Read this connector's configured CalDAV URL and auth scheme (never events or credentials).",
       "input": {
         "type": "object",
         "additionalProperties": false,
         "properties": {}
       }
-    },
-    "set_calendar_shown": {
-      "kind": "mutation",
-      "role": "editor",
-      "description": "Show or hide a CalDAV sub-calendar in Schedules by its calendar ID.",
-      "input": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": ["id", "shown"],
-        "properties": {
-          "id": { "type": "string", "minLength": 1, "maxLength": 256 },
-          "shown": { "type": "boolean" }
-        }
-      }
     }
+  },
+  "meta": {
+    "title": "CalDAV Calendar",
+    "description": "Live CalDAV (RFC 4791) calendar connector implementing Calendar Source v1. Reads and writes Fastmail, Nextcloud, iCloud, and Radicale calendars directly without mirroring events."
   }
 }

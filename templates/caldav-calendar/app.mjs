@@ -5,19 +5,34 @@
 // - Reads and writes go live via PROPFIND, REPORT, GET, PUT, and DELETE
 //   through `job.fetch` and the owner's lent Vault secret (`{{CALDAV_BASIC}}`
 //   for Basic auth, or `{{CALDAV_TOKEN}}` for Bearer auth).
-// - Zero external event data or credentials are mirrored, cached, or indexed
-//   in SQLite; SQLite stores only the configured calendar-home URL, auth
-//   scheme, and hidden sub-calendar IDs.
+// - App SQLite stores ONLY the configured calendar-home URL and auth scheme
+//   (no mirrored events or credentials). Job outputs are declared
+//   `ephemeral: true` so the platform scrubs `runs.output` after delivery.
 import { DurableObject } from "cloudflare:workers";
 
 export const DAY_MS = 86_400_000;
 export const RANGE_MAX_MS = 400 * DAY_MS;
-export const CALENDARS_QUERY_MAX = 16;
+export const CALENDARS_QUERY_MAX = 32;
 export const EVENTS_PER_CALENDAR_MAX = 500;
-export const HIDDEN_MAX = 100;
+export const OUTPUT_MAX_BYTES = 900_000;
 export const MAX_ATTENDEES = 50;
 export const DEFAULT_COLOR = "#2563eb";
 const ID_SEP = "::";
+const UTF8 = new TextEncoder();
+
+function stableHex128(text) {
+  const seeds = [0x811c9dc5, 0x9e3779b9, 0x85ebca6b, 0xc2b2ae35];
+  const primes = [0x01000193, 0x010001b5, 0x010001cb, 0x010001e3];
+  const bytes = UTF8.encode(String(text));
+  for (let i = 0; i < bytes.length; i++) {
+    const b = bytes[i];
+    for (let k = 0; k < 4; k++) {
+      seeds[k] = Math.imul((seeds[k] ^ (b + k * 31)) >>> 0, primes[k]) >>> 0;
+      seeds[k] = ((seeds[k] << 13) | (seeds[k] >>> 19)) >>> 0;
+    }
+  }
+  return seeds.map((n) => (n >>> 0).toString(16).padStart(8, "0")).join("");
+}
 
 const PROPFIND_CALENDARS_BODY = `<?xml version="1.0" encoding="utf-8"?>
 <d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav" xmlns:a="http://apple.com/ns/ical/">
@@ -83,6 +98,22 @@ export function resolveSameOrigin(baseUrl, href) {
     throw bad(`CalDAV href ${href} leaves the configured server origin (${base.origin})`);
   }
   return resolved;
+}
+
+// Strict event-resource URL check (Council A16): guarantees the target is a
+// non-collection child object strictly inside `calendarId`, never the calendar
+// collection itself or a parent path.
+export function resolveEventResourceUrl(calendarHomeUrl, calendarId, resource) {
+  const calUrl = resolveSameOrigin(calendarHomeUrl, ensureTrailingSlash(calendarId));
+  const eventUrl = resolveSameOrigin(calUrl.toString(), resource);
+  if (
+    !eventUrl.pathname.startsWith(calUrl.pathname)
+    || eventUrl.pathname === calUrl.pathname
+    || eventUrl.pathname.endsWith("/")
+  ) {
+    throw bad(`CalDAV event resource "${resource}" must be an event file inside calendar "${calUrl.pathname}"`);
+  }
+  return { calUrl, eventUrl };
 }
 
 export function authHeader(authScheme) {
@@ -254,7 +285,7 @@ export function parseMultistatus(xml) {
 }
 
 // ---------------------------------------------------------------------------
-// RFC 5545 iCalendar (VCALENDAR / VEVENT) parser & serializer
+// RFC 5545 iCalendar (VCALENDAR / VEVENT) parser, in-place patcher & serializer
 // ---------------------------------------------------------------------------
 
 function pad2(n) {
@@ -303,6 +334,31 @@ export function unescapeIcsText(value) {
     out += s[i];
   }
   return out;
+}
+
+const utf8Encoder = new TextEncoder();
+
+// RFC 5545 §3.1 line folding at 75 UTF-8 octets.
+export function foldIcsLine(line) {
+  if (utf8Encoder.encode(line).length <= 75) return line;
+  const chunks = [];
+  let cur = "";
+  let curBytes = 0;
+  let limit = 75;
+  for (const ch of line) {
+    const chBytes = utf8Encoder.encode(ch).length;
+    if (curBytes + chBytes > limit && cur.length > 0) {
+      chunks.push(cur);
+      cur = ch;
+      curBytes = chBytes;
+      limit = 74; // leading space takes 1 octet
+    } else {
+      cur += ch;
+      curBytes += chBytes;
+    }
+  }
+  if (cur.length > 0) chunks.push(cur);
+  return chunks.join("\r\n ");
 }
 
 function zonedWallTimeToUtcMs(y, m, d, H, M, S, tzid) {
@@ -417,6 +473,51 @@ function parseContentLine(line) {
   return { name, params, value };
 }
 
+// True when a CalDAV resource contains recurrence rules, recurrence overrides,
+// or multiple VEVENT components (so in-place single-event edits or whole-file
+// DELETEs would corrupt or wipe a recurring series; Council F1/O1/A2/S1/G1).
+export function isRecurringOrMultiEvent(icsText) {
+  if (!icsText) return false;
+  const unfolded = String(icsText).replace(/\r?\n[ \t]/g, "");
+  const lines = unfolded.split(/\r?\n/);
+  let veventCount = 0;
+  let inVevent = false;
+  let nestedDepth = 0;
+  for (const rawLine of lines) {
+    const line = rawLine.trimEnd();
+    if (!line) continue;
+    const upper = line.toUpperCase();
+    if (upper === "BEGIN:VEVENT") {
+      veventCount++;
+      if (veventCount > 1) return true;
+      inVevent = true;
+      nestedDepth = 0;
+      continue;
+    }
+    if (upper === "END:VEVENT") {
+      inVevent = false;
+      nestedDepth = 0;
+      continue;
+    }
+    if (!inVevent) continue;
+    if (upper.startsWith("BEGIN:")) {
+      nestedDepth++;
+      continue;
+    }
+    if (upper.startsWith("END:")) {
+      if (nestedDepth > 0) nestedDepth--;
+      continue;
+    }
+    if (nestedDepth > 0) continue;
+    const parsed = parseContentLine(line);
+    if (!parsed) continue;
+    if (parsed.name === "RRULE" || parsed.name === "RDATE" || parsed.name === "EXDATE" || parsed.name === "RECURRENCE-ID") {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function parseVEvents(icsText) {
   if (!icsText) return [];
   const unfolded = String(icsText).replace(/\r?\n[ \t]/g, "");
@@ -503,6 +604,31 @@ export function parseVEvents(icsText) {
   return events;
 }
 
+// iCalendar DTSTART/DTEND have whole-second precision; ensure DTEND is always
+// at least 1 second after DTSTART so sub-second intervals never serialize with
+// equal timestamps (which parseVEvents would read back as +1h; Council A27).
+function normalizedTimedSeconds(start, end) {
+  const startSec = Math.floor(start / 1000);
+  const endSec = Math.max(Math.floor(end / 1000), startSec + 1);
+  return { startSec, endSec };
+}
+
+// Matches the timestamps stored in the serialized ICS so initial write responses
+// and 412 replays return identical start/end values (Council A35).
+function normalizedStoredRange(start, end, allDay) {
+  if (allDay) {
+    const endDay = Math.max(start + DAY_MS, end);
+    const s = new Date(start);
+    const e = new Date(endDay);
+    return {
+      start: Date.UTC(s.getUTCFullYear(), s.getUTCMonth(), s.getUTCDate()),
+      end: Date.UTC(e.getUTCFullYear(), e.getUTCMonth(), e.getUTCDate()),
+    };
+  }
+  const { startSec, endSec } = normalizedTimedSeconds(start, end);
+  return { start: startSec * 1000, end: endSec * 1000 };
+}
+
 export function buildIcs({ uid, title, start, end, allDay, location, notes, attendees, nowMs = Date.now() }) {
   const lines = [
     "BEGIN:VCALENDAR",
@@ -511,14 +637,16 @@ export function buildIcs({ uid, title, start, end, allDay, location, notes, atte
     "BEGIN:VEVENT",
     `UID:${uid}`,
     `DTSTAMP:${formatIcsUtc(nowMs)}`,
+    "SEQUENCE:0",
   ];
   if (allDay) {
     const endDay = Math.max(start + DAY_MS, end);
     lines.push(`DTSTART;VALUE=DATE:${formatIcsDate(start)}`);
     lines.push(`DTEND;VALUE=DATE:${formatIcsDate(endDay)}`);
   } else {
-    lines.push(`DTSTART:${formatIcsUtc(start)}`);
-    lines.push(`DTEND:${formatIcsUtc(end)}`);
+    const { startSec, endSec } = normalizedTimedSeconds(start, end);
+    lines.push(`DTSTART:${formatIcsUtc(startSec * 1000)}`);
+    lines.push(`DTEND:${formatIcsUtc(endSec * 1000)}`);
   }
   lines.push(`SUMMARY:${escapeIcsText(title)}`);
   if (location) lines.push(`LOCATION:${escapeIcsText(location)}`);
@@ -526,25 +654,169 @@ export function buildIcs({ uid, title, start, end, allDay, location, notes, atte
   for (const addr of attendees || []) {
     lines.push(`ATTENDEE:mailto:${addr}`);
   }
-  lines.push("END:VEVENT", "END:VCALENDAR", "");
-  return lines.join("\r\n");
+  lines.push("END:VEVENT", "END:VCALENDAR");
+  return `${lines.map(foldIcsLine).join("\r\n")}\r\n`;
 }
 
-function buildCalendarQueryXml(from, to) {
+// Updates ONLY the requested fields inside an existing single-VEVENT iCalendar
+// resource, preserving untouched properties (ORGANIZER, CATEGORIES, X-*,
+// ATTENDEE parameters when attendees didn't change) and sibling/nested
+// components (VTIMEZONE, VALARM), while bumping SEQUENCE and DTSTAMP.
+export function patchIcsInPlace(rawIcs, patch, nowMs = Date.now()) {
+  const unfolded = String(rawIcs || "").replace(/\r?\n[ \t]/g, "");
+  const lines = unfolded.split(/\r?\n/);
+  const out = [];
+  let inVevent = false;
+  let patchedVevent = false;
+  let nestedDepth = 0;
+  let seqValue = 0;
+
+  const replaceNames = new Set(["DTSTAMP", "SEQUENCE"]);
+  if (patch.title !== undefined) replaceNames.add("SUMMARY");
+  if (patch.timeChanged) {
+    replaceNames.add("DTSTART");
+    replaceNames.add("DTEND");
+    replaceNames.add("DURATION");
+  }
+  if (patch.location !== undefined) replaceNames.add("LOCATION");
+  if (patch.notes !== undefined) replaceNames.add("DESCRIPTION");
+  if (patch.attendees !== undefined) replaceNames.add("ATTENDEE");
+
+  for (const rawLine of lines) {
+    const line = rawLine.trimEnd();
+    if (!line) continue;
+    const upper = line.toUpperCase();
+
+    if (upper === "BEGIN:VEVENT" && !patchedVevent) {
+      inVevent = true;
+      nestedDepth = 0;
+      out.push(line);
+      continue;
+    }
+    if (upper === "END:VEVENT" && inVevent) {
+      // Emit updated fields right before END:VEVENT (preserving nested VALARMs above).
+      out.push(`DTSTAMP:${formatIcsUtc(nowMs)}`);
+      out.push(`SEQUENCE:${seqValue + 1}`);
+      if (patch.title !== undefined) {
+        out.push(`SUMMARY:${escapeIcsText(patch.title)}`);
+      }
+      if (patch.timeChanged) {
+        if (patch.allDay) {
+          const endDay = Math.max(patch.start + DAY_MS, patch.end);
+          out.push(`DTSTART;VALUE=DATE:${formatIcsDate(patch.start)}`);
+          out.push(`DTEND;VALUE=DATE:${formatIcsDate(endDay)}`);
+        } else {
+          const { startSec, endSec } = normalizedTimedSeconds(patch.start, patch.end);
+          out.push(`DTSTART:${formatIcsUtc(startSec * 1000)}`);
+          out.push(`DTEND:${formatIcsUtc(endSec * 1000)}`);
+        }
+      }
+      if (patch.location !== undefined && patch.location !== "") {
+        out.push(`LOCATION:${escapeIcsText(patch.location)}`);
+      }
+      if (patch.notes !== undefined && patch.notes !== "") {
+        out.push(`DESCRIPTION:${escapeIcsText(patch.notes)}`);
+      }
+      if (patch.attendees !== undefined) {
+        for (const addr of patch.attendees) {
+          out.push(`ATTENDEE:mailto:${addr}`);
+        }
+      }
+      out.push(line);
+      inVevent = false;
+      patchedVevent = true;
+      continue;
+    }
+
+    if (!inVevent) {
+      out.push(line);
+      continue;
+    }
+    if (upper.startsWith("BEGIN:")) {
+      nestedDepth++;
+      out.push(line);
+      continue;
+    }
+    if (upper.startsWith("END:")) {
+      if (nestedDepth > 0) nestedDepth--;
+      out.push(line);
+      continue;
+    }
+    if (nestedDepth > 0) {
+      out.push(line);
+      continue;
+    }
+
+    const parsed = parseContentLine(line);
+    if (parsed && parsed.name === "SEQUENCE") {
+      const n = Number.parseInt(parsed.value.trim(), 10);
+      if (Number.isFinite(n) && n >= 0) seqValue = n;
+    }
+    if (parsed && replaceNames.has(parsed.name)) {
+      continue;
+    }
+    out.push(line);
+  }
+
+  return `${out.map(foldIcsLine).join("\r\n")}\r\n`;
+}
+
+function buildCalendarQueryXml(from, to, expand = true) {
+  const startUtc = formatIcsUtc(from);
+  const endUtc = formatIcsUtc(to);
+  const calData = expand
+    ? `<c:calendar-data>
+      <c:expand start="${startUtc}" end="${endUtc}"/>
+    </c:calendar-data>`
+    : "<c:calendar-data/>";
   return `<?xml version="1.0" encoding="utf-8"?>
 <c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">
   <d:prop>
     <d:getetag/>
-    <c:calendar-data/>
+    ${calData}
   </d:prop>
   <c:filter>
     <c:comp-filter name="VCALENDAR">
       <c:comp-filter name="VEVENT">
-        <c:time-range start="${formatIcsUtc(from)}" end="${formatIcsUtc(to)}"/>
+        <c:time-range start="${startUtc}" end="${endUtc}"/>
       </c:comp-filter>
     </c:comp-filter>
   </c:filter>
 </c:calendar-query>`;
+}
+
+// Deterministic UID across durable Workflow step replays, namespaced by the
+// fragment's stable incarnation (`job.runKey`, falling back to `job.fragment` + `job.run`)
+// and input fields so independent installations never collide (Council F8/O14/A19/S2).
+export function deterministicUid(job, input) {
+  const scope = job?.runKey
+    ? `key:${job.runKey}`
+    : job?.run != null
+      ? `frag:${job?.fragment || ""}:run:${job.run}`
+      : "norun";
+  const cal = input?.calendar ? ensureTrailingSlash(String(input.calendar).trim()) : "";
+  const title = String(input?.title || "").trim();
+  const seed = `${scope}|${cal}|${title}|${input?.start ?? 0}|${input?.end ?? 0}|${Boolean(input?.allDay)}`;
+  return `frag-${stableHex128(seed)}@finite.chat`;
+}
+
+function sameCreatedEvent(parsed, title, start, end, allDay) {
+  if (!parsed) return false;
+  if (String(parsed.title || "").trim() !== title) return false;
+  if (allDay) {
+    // Match buildIcs normalization: same-day all-day end is serialized as next UTC day.
+    const wantStart = formatIcsDate(start);
+    const rawEnd = formatIcsDate(end);
+    const wantEnd = rawEnd > wantStart ? rawEnd : formatIcsDate(start + DAY_MS);
+    return Boolean(parsed.allDay)
+      && formatIcsDate(parsed.start) === wantStart
+      && formatIcsDate(parsed.end) === wantEnd;
+  }
+  // buildIcs serializes DTSTART/DTEND to normalized whole UTC seconds.
+  const { startSec, endSec } = normalizedTimedSeconds(start, end);
+  return !parsed.allDay
+    && Math.floor(parsed.start / 1000) === startSec
+    && Math.floor(parsed.end / 1000) === endSec;
 }
 
 // ---------------------------------------------------------------------------
@@ -567,21 +839,31 @@ async function caldavFetch(job, url, { method = "GET", headers = {}, body, authS
     throw e;
   }
   if (res.status === 401) {
-    throw new Error(`CalDAV server rejected credentials (401): check your lent ${authScheme === "bearer" ? "CALDAV_TOKEN" : "CALDAV_BASIC"} secret in Vault`);
+    const err = new Error(`CalDAV server rejected credentials (401): check your lent ${authScheme === "bearer" ? "CALDAV_TOKEN" : "CALDAV_BASIC"} secret in Vault`);
+    err.status = 401;
+    throw err;
   }
   if (res.status === 403) {
-    throw new Error("CalDAV server refused this action (403): this calendar may be read-only or your account lacks write permission");
+    const err = new Error("CalDAV server refused this action (403): this calendar may be read-only or your account lacks write permission");
+    err.status = 403;
+    throw err;
   }
   if (res.status === 412) {
-    throw new Error("CalDAV event changed on the server meanwhile (412): reload Schedules and try again");
+    const err = new Error("CalDAV event changed on the server meanwhile (412): reload Schedules and try again");
+    err.status = 412;
+    throw err;
   }
   if (res.status >= 300 && res.status < 400) {
     const loc = readHeader(res.headers, "location") || "";
-    throw new Error(`CalDAV server redirected (${res.status}${loc ? ` -> ${loc}` : ""}): update calendarHomeUrl to the canonical CalDAV URL`);
+    const err = new Error(`CalDAV server redirected (${res.status}${loc ? ` -> ${loc}` : ""}): update calendarHomeUrl to the canonical CalDAV URL`);
+    err.status = res.status;
+    throw err;
   }
   if (res.status < 200 || res.status >= 300) {
     const detail = (res.text() || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 200);
-    throw new Error(`CalDAV ${method} failed (${res.status})${detail ? `: ${detail}` : ""}`);
+    const err = new Error(`CalDAV ${method} failed (${res.status})${detail ? `: ${detail}` : ""}`);
+    err.status = res.status;
+    throw err;
   }
   return res;
 }
@@ -590,11 +872,10 @@ async function loadPrefs(job) {
   const prefs = await job.call("preferences", {});
   const calendarHomeUrl = prefs?.calendarHomeUrl || null;
   const authScheme = prefs?.authScheme === "bearer" ? "bearer" : "basic";
-  const hidden = new Set(Array.isArray(prefs?.hidden) ? prefs.hidden : []);
   if (!calendarHomeUrl) {
     throw new Error("CalDAV connector is not configured yet: open this app and save your CalDAV calendar-home URL");
   }
-  return { calendarHomeUrl, authScheme, hidden };
+  return { calendarHomeUrl, authScheme };
 }
 
 function defaultCalendarName(pathname) {
@@ -608,7 +889,7 @@ function defaultCalendarName(pathname) {
   }
 }
 
-async function discoverCalendars(job, { calendarHomeUrl, authScheme, hidden }) {
+async function discoverCalendars(job, { calendarHomeUrl, authScheme }) {
   const res = await caldavFetch(job, calendarHomeUrl, {
     method: "PROPFIND",
     headers: {
@@ -636,7 +917,7 @@ async function discoverCalendars(job, { calendarHomeUrl, authScheme, hidden }) {
       id,
       name: item.displayName || defaultCalendarName(id),
       color: normalizeColor(item.color),
-      shown: !hidden.has(id),
+      shown: true,
       writable: Boolean(item.writable),
     });
   }
@@ -663,20 +944,13 @@ function formatCalendarEvent(ev, calendarId, resource, writable) {
   return out;
 }
 
-function generateUid() {
-  const rand = Math.random().toString(16).slice(2, 10);
-  return `frag-${Date.now()}-${rand}@finite.chat`;
-}
-
 // ---------------------------------------------------------------------------
-// App Durable Object (SQLite holds ONLY connector config + hidden calendars)
+// App Durable Object (SQLite holds ONLY server URL & authScheme config)
 // ---------------------------------------------------------------------------
 
 export class App extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
-    // Stores ONLY CalDAV URL/authScheme config and hidden sub-calendar IDs;
-    // zero external event data or credentials ever touch SQLite.
     ctx.storage.sql.exec(
       `CREATE TABLE IF NOT EXISTS config (
          id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -684,19 +958,14 @@ export class App extends DurableObject {
          auth_scheme TEXT NOT NULL DEFAULT 'basic'
        )`
     );
-    ctx.storage.sql.exec(
-      "CREATE TABLE IF NOT EXISTS hidden_calendars (id TEXT PRIMARY KEY)"
-    );
   }
 
   preferences() {
     const rows = this.ctx.storage.sql.exec("SELECT calendar_home_url, auth_scheme FROM config WHERE id = 1").toArray();
     const row = rows[0] || null;
-    const hiddenRows = this.ctx.storage.sql.exec("SELECT id FROM hidden_calendars ORDER BY id").toArray();
     return {
       calendarHomeUrl: row ? row.calendar_home_url : null,
       authScheme: row ? row.auth_scheme : "basic",
-      hidden: hiddenRows.map((r) => r.id),
     };
   }
 
@@ -712,21 +981,6 @@ export class App extends DurableObject {
     return { calendarHomeUrl: normalizedUrl, authScheme: scheme };
   }
 
-  set_calendar_shown({ id, shown }) {
-    const clean = typeof id === "string" ? id.trim() : "";
-    if (!clean) throw bad("calendar id is required");
-    const calId = ensureTrailingSlash(clean);
-    if (calId === "/") throw bad("calendar id is required");
-    if (shown) {
-      this.ctx.storage.sql.exec("DELETE FROM hidden_calendars WHERE id = ?", calId);
-    } else {
-      const count = this.ctx.storage.sql.exec("SELECT COUNT(*) AS n FROM hidden_calendars").one().n;
-      if (count >= HIDDEN_MAX) throw bad(`at most ${HIDDEN_MAX} hidden calendars`);
-      this.ctx.storage.sql.exec("INSERT OR IGNORE INTO hidden_calendars (id) VALUES (?)", calId);
-    }
-    return { id: calId, shown: !!shown };
-  }
-
   async calendars(_input, job) {
     const prefs = await loadPrefs(job);
     return discoverCalendars(job, prefs);
@@ -739,31 +993,67 @@ export class App extends DurableObject {
     const byId = new Map(discovered.calendars.map((c) => [c.id, c]));
 
     let targetIds;
-    if (Array.isArray(requested) && requested.length > 0) {
+    if (Array.isArray(requested)) {
       targetIds = [...new Set(requested.map((r) => ensureTrailingSlash(String(r).trim())).filter((r) => r && r !== "/"))];
     } else {
       targetIds = discovered.calendars.filter((c) => c.shown).map((c) => c.id);
     }
-    targetIds = targetIds.slice(0, CALENDARS_QUERY_MAX);
+    let truncated = false;
+    if (targetIds.length > CALENDARS_QUERY_MAX) {
+      targetIds = targetIds.slice(0, CALENDARS_QUERY_MAX);
+      truncated = true;
+    }
 
-    const queryBody = buildCalendarQueryXml(from, to);
+    const queryBody = buildCalendarQueryXml(from, to, true);
     const events = [];
+    let outBytes = 32;
+    let budgetHit = false;
     for (const calId of targetIds) {
+      if (budgetHit) break;
       const calMeta = byId.get(calId);
-      const writable = calMeta ? calMeta.writable : true;
+      const calWritable = calMeta ? calMeta.writable : true;
       const calUrl = resolveSameOrigin(prefs.calendarHomeUrl, calId).toString();
-      const res = await caldavFetch(job, calUrl, {
-        method: "REPORT",
-        headers: {
-          depth: "1",
-          "content-type": "application/xml; charset=utf-8",
-        },
-        body: queryBody,
-        authScheme: prefs.authScheme,
-      });
+      let res;
+      let expanded = true;
+      try {
+        res = await caldavFetch(job, calUrl, {
+          method: "REPORT",
+          headers: {
+            depth: "1",
+            "content-type": "application/xml; charset=utf-8",
+          },
+          body: queryBody,
+          authScheme: prefs.authScheme,
+        });
+      } catch (err) {
+        // Servers that reject <c:expand> (4xx other than 401/403, or 501 which
+        // job.fetch returns directly) still answer a plain time-range REPORT (Council A28/N11).
+        const status = err?.status;
+        const msg = String(err?.message || "");
+        const expandRejected =
+          (status >= 400 && status < 500 && status !== 401 && status !== 403)
+          || status === 501
+          || /\banswered 501\b/i.test(msg);
+        if (expandRejected) {
+          expanded = false;
+          res = await caldavFetch(job, calUrl, {
+            method: "REPORT",
+            headers: {
+              depth: "1",
+              "content-type": "application/xml; charset=utf-8",
+            },
+            body: buildCalendarQueryXml(from, to, false),
+            authScheme: prefs.authScheme,
+          });
+        } else {
+          throw err;
+        }
+      }
       const responses = parseMultistatus(res.text());
       let calCount = 0;
+      let calFull = false;
       for (const item of responses) {
+        if (calFull || budgetHit) break;
         if (!item.calendarData) continue;
         let eventUrl;
         try {
@@ -771,19 +1061,39 @@ export class App extends DurableObject {
         } catch {
           continue;
         }
+        const recurringOrMulti = isRecurringOrMultiEvent(item.calendarData);
+        // Without server-side <c:expand>, recurrence masters whose DTSTART predates
+        // the window cannot be expanded locally; flag truncated so Schedules surfaces
+        // partial results rather than silently showing empty (Council S12/A29/F-S2).
+        if (!expanded && recurringOrMulti) truncated = true;
+        const evWritable = calWritable && !recurringOrMulti;
         const parsedEvents = parseVEvents(item.calendarData);
         for (const ev of parsedEvents) {
           if (ev.end <= from || ev.start >= to) continue;
-          events.push(formatCalendarEvent(ev, calId, eventUrl.pathname, writable));
+          if (calCount >= EVENTS_PER_CALENDAR_MAX) {
+            truncated = true;
+            calFull = true;
+            break;
+          }
+          const formatted = formatCalendarEvent(ev, calId, eventUrl.pathname, evWritable);
+          if (recurringOrMulti) formatted.id = `${formatted.id}#${ev.start}`;
+          const evBytes = UTF8.encode(JSON.stringify(formatted)).byteLength + 1;
+          if (outBytes + evBytes > OUTPUT_MAX_BYTES) {
+            truncated = true;
+            budgetHit = true;
+            break;
+          }
+          outBytes += evBytes;
+          events.push(formatted);
           calCount++;
-          if (calCount >= EVENTS_PER_CALENDAR_MAX) break;
         }
-        if (calCount >= EVENTS_PER_CALENDAR_MAX) break;
       }
     }
 
     events.sort((a, b) => a.start - b.start || a.title.localeCompare(b.title) || a.id.localeCompare(b.id));
-    return { events };
+    const out = { events };
+    if (truncated) out.truncated = true;
+    return out;
   }
 
   async add(input, job) {
@@ -801,10 +1111,9 @@ export class App extends DurableObject {
       calId = firstWritable.id;
     }
 
-    const calUrl = resolveSameOrigin(prefs.calendarHomeUrl, calId).toString();
-    const uid = generateUid();
+    const uid = deterministicUid(job, { ...input, calendar: calId, title });
     const resource = `${uid}.ics`;
-    const eventUrl = resolveSameOrigin(calUrl, resource).toString();
+    const { eventUrl } = resolveEventResourceUrl(prefs.calendarHomeUrl, calId, resource);
     const allDay = Boolean(input.allDay);
     const location = typeof input.location === "string" ? input.location.trim() : "";
     const notes = typeof input.notes === "string" ? input.notes : "";
@@ -818,20 +1127,42 @@ export class App extends DurableObject {
       location,
       notes,
       attendees,
+      nowMs: input.start,
     });
 
-    await caldavFetch(job, eventUrl, {
-      method: "PUT",
-      headers: {
-        "content-type": "text/calendar; charset=utf-8",
-        "if-none-match": "*",
-      },
-      body: ics,
-      authScheme: prefs.authScheme,
-    });
+    try {
+      await caldavFetch(job, eventUrl.toString(), {
+        method: "PUT",
+        headers: {
+          "content-type": "text/calendar; charset=utf-8",
+          "if-none-match": "*",
+        },
+        body: ics,
+        authScheme: prefs.authScheme,
+      });
+    } catch (err) {
+      // Idempotent retry: if a prior attempt created this run's deterministic
+      // resource before the response arrived, verify UID AND content match
+      // before treating it as our own retry (Council F8/O14/A19/S2).
+      if (err?.status === 412 && (job?.runKey || job?.run != null)) {
+        const existing = await caldavFetch(job, eventUrl.toString(), {
+          method: "GET",
+          headers: { accept: "text/calendar" },
+          authScheme: prefs.authScheme,
+        });
+        const parsed = parseVEvents(existing.text())[0];
+        if (!parsed || parsed.uid !== uid || !sameCreatedEvent(parsed, title, input.start, input.end, allDay)) {
+          throw err;
+        }
+        const event = formatCalendarEvent(parsed, calId, resource, true);
+        return { id: event.id, event };
+      }
+      throw err;
+    }
 
+    const storedRange = normalizedStoredRange(input.start, input.end, allDay);
     const event = formatCalendarEvent(
-      { uid, title, start: input.start, end: input.end, allDay, location, notes, attendees },
+      { uid, title, start: storedRange.start, end: storedRange.end, allDay, location, notes, attendees },
       calId,
       resource,
       true
@@ -842,17 +1173,19 @@ export class App extends DurableObject {
   async change(input, job) {
     const { calendarId, resource } = decodeEventId(input.id, input.calendar);
     const prefs = await loadPrefs(job);
-    const oldCalUrl = resolveSameOrigin(prefs.calendarHomeUrl, calendarId).toString();
-    const oldEventUrl = resolveSameOrigin(oldCalUrl, resource).toString();
+    const { eventUrl: oldEventUrl } = resolveEventResourceUrl(prefs.calendarHomeUrl, calendarId, resource);
 
-    const existingRes = await caldavFetch(job, oldEventUrl, {
+    const existingRes = await caldavFetch(job, oldEventUrl.toString(), {
       method: "GET",
       headers: { accept: "text/calendar" },
       authScheme: prefs.authScheme,
     });
     const etag = readHeader(existingRes.headers, "etag");
-    const existingList = parseVEvents(existingRes.text());
-    const current = existingList[0];
+    const existingText = existingRes.text();
+    if (isRecurringOrMultiEvent(existingText)) {
+      throw bad("Recurring or multi-event CalDAV resources are read-only here to preserve recurrence rules and overrides; edit them in your CalDAV app.");
+    }
+    const current = parseVEvents(existingText)[0];
     if (!current) throw bad("CalDAV resource contained no VEVENT");
 
     const title = input.title !== undefined ? String(input.title).trim() : current.title;
@@ -861,33 +1194,47 @@ export class App extends DurableObject {
     const start = input.start !== undefined ? input.start : current.start;
     const end = input.end !== undefined ? input.end : current.end;
     validateWindow(start, end);
+    const timeChanged = input.start !== undefined || input.end !== undefined || input.allDay !== undefined;
     const location = input.location !== undefined ? String(input.location).trim() : current.location;
     const notes = input.notes !== undefined ? String(input.notes) : current.notes;
     const attendees = input.attendees !== undefined ? cleanAttendees(input.attendees) : current.attendees;
-    const uid = current.uid || generateUid();
+    const uid = current.uid || deterministicUid(job, { calendar: calendarId, title, start, end });
+
+    const patchedIcs = patchIcsInPlace(existingText, {
+      title: input.title !== undefined ? title : undefined,
+      timeChanged,
+      start,
+      end,
+      allDay,
+      location: input.location !== undefined ? location : undefined,
+      notes: input.notes !== undefined ? notes : undefined,
+      attendees: input.attendees !== undefined ? attendees : undefined,
+    });
 
     const targetCalId = input.calendar ? ensureTrailingSlash(String(input.calendar).trim()) : calendarId;
-    const ics = buildIcs({ uid, title, start, end, allDay, location, notes, attendees });
-
     if (targetCalId !== calendarId) {
-      const targetCalUrl = resolveSameOrigin(prefs.calendarHomeUrl, targetCalId).toString();
       const targetResource = `${uid}.ics`;
-      const targetEventUrl = resolveSameOrigin(targetCalUrl, targetResource).toString();
-      await caldavFetch(job, targetEventUrl, {
+      const { eventUrl: targetEventUrl } = resolveEventResourceUrl(prefs.calendarHomeUrl, targetCalId, targetResource);
+      await caldavFetch(job, targetEventUrl.toString(), {
         method: "PUT",
         headers: {
           "content-type": "text/calendar; charset=utf-8",
           "if-none-match": "*",
         },
-        body: ics,
+        body: patchedIcs,
         authScheme: prefs.authScheme,
       });
+      // Check DELETE explicitly so a failed removal never reports a clean move (Council F6/A3/S5/G4).
       const delHeaders = { authorization: authHeader(prefs.authScheme) };
       if (etag) delHeaders["if-match"] = etag;
-      await job.fetch(oldEventUrl, { method: "DELETE", headers: delHeaders });
+      const delRes = await job.fetch(oldEventUrl.toString(), { method: "DELETE", headers: delHeaders });
+      if (delRes.status !== 404 && delRes.status !== 410 && (delRes.status < 200 || delRes.status >= 300)) {
+        throw new Error(`CalDAV move copied the event to ${targetCalId} (${encodeEventId(targetCalId, targetResource)}), but removing the original failed (${delRes.status}).`);
+      }
+      const movedRange = normalizedStoredRange(start, end, allDay);
       return {
         event: formatCalendarEvent(
-          { uid, title, start, end, allDay, location, notes, attendees },
+          { uid, title, start: movedRange.start, end: movedRange.end, allDay, location, notes, attendees },
           targetCalId,
           targetResource,
           true
@@ -897,16 +1244,17 @@ export class App extends DurableObject {
 
     const putHeaders = { "content-type": "text/calendar; charset=utf-8" };
     if (etag) putHeaders["if-match"] = etag;
-    await caldavFetch(job, oldEventUrl, {
+    await caldavFetch(job, oldEventUrl.toString(), {
       method: "PUT",
       headers: putHeaders,
-      body: ics,
+      body: patchedIcs,
       authScheme: prefs.authScheme,
     });
 
+    const savedRange = normalizedStoredRange(start, end, allDay);
     return {
       event: formatCalendarEvent(
-        { uid, title, start, end, allDay, location, notes, attendees },
+        { uid, title, start: savedRange.start, end: savedRange.end, allDay, location, notes, attendees },
         calendarId,
         resource,
         true
@@ -917,14 +1265,15 @@ export class App extends DurableObject {
   async remove({ id, calendar }, job) {
     const { calendarId, resource } = decodeEventId(id, calendar);
     const prefs = await loadPrefs(job);
-    const calUrl = resolveSameOrigin(prefs.calendarHomeUrl, calendarId).toString();
-    const eventUrl = resolveSameOrigin(calUrl, resource).toString();
+    const { eventUrl } = resolveEventResourceUrl(prefs.calendarHomeUrl, calendarId, resource);
 
-    let res;
+    // Inspect the resource first so deleting a recurring series file is refused
+    // instead of wiping the whole series, and 404/410 stays idempotent (Council F1/O1/A16).
+    let getRes;
     try {
-      res = await job.fetch(eventUrl, {
-        method: "DELETE",
-        headers: { authorization: authHeader(prefs.authScheme) },
+      getRes = await job.fetch(eventUrl.toString(), {
+        method: "GET",
+        headers: { authorization: authHeader(prefs.authScheme), accept: "text/calendar" },
       });
     } catch (e) {
       const msg = String(e?.message || e || "");
@@ -933,12 +1282,41 @@ export class App extends DurableObject {
       }
       throw e;
     }
+    if (getRes.status === 404 || getRes.status === 410) return { removed: 0 };
+    if (getRes.status === 401) {
+      throw new Error(`CalDAV server rejected credentials (401): check your lent ${prefs.authScheme === "bearer" ? "CALDAV_TOKEN" : "CALDAV_BASIC"} secret in Vault`);
+    }
+    if (getRes.status === 403) {
+      throw new Error("CalDAV server refused access (403): this calendar may be read-only");
+    }
+    if (getRes.status < 200 || getRes.status >= 300) {
+      throw new Error(`CalDAV GET before DELETE failed (${getRes.status}): refusing to delete without inspecting the event`);
+    }
+    const existingText = getRes.text();
+    if (isRecurringOrMultiEvent(existingText)) {
+      throw bad("Recurring or multi-event CalDAV resources cannot be deleted from Schedules; delete them in your CalDAV app to avoid removing the entire series.");
+    }
+    const vevents = parseVEvents(existingText);
+    if (vevents.length !== 1) {
+      throw bad("CalDAV target resource did not contain a single VEVENT; refusing to delete.");
+    }
+
+    const delHeaders = { authorization: authHeader(prefs.authScheme) };
+    const etag = readHeader(getRes.headers, "etag");
+    if (etag) delHeaders["if-match"] = etag;
+    const res = await job.fetch(eventUrl.toString(), {
+      method: "DELETE",
+      headers: delHeaders,
+    });
     if (res.status === 404 || res.status === 410) return { removed: 0 };
     if (res.status === 401) {
       throw new Error(`CalDAV server rejected credentials (401): check your lent ${prefs.authScheme === "bearer" ? "CALDAV_TOKEN" : "CALDAV_BASIC"} secret in Vault`);
     }
     if (res.status === 403) {
       throw new Error("CalDAV server refused deletion (403): this calendar may be read-only");
+    }
+    if (res.status === 412) {
+      throw new Error("CalDAV event changed on the server meanwhile (412): reload Schedules and try again");
     }
     if (res.status < 200 || res.status >= 300) {
       throw new Error(`CalDAV DELETE failed (${res.status})`);
