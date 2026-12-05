@@ -60,9 +60,12 @@ const HOSTS_MAX_BYTES: u64 = 64 * 1024;
 const RESOLVERS_MAX: usize = 3;
 /// One round's wait for an answer from any of them.
 const ASK_MS: u64 = 2_000;
-/// `check` gives up after this long without an answer: public DNS down
-/// past it leaves the pin as the start said.
-const CHECK_MS_MAX: u64 = 10 * 60_000;
+/// How often `check` asks again, all its life, unless `BRIDGE_DNS_CHECK_MS`
+/// says (the stub's lanes: seconds): public DNS can stop answering where a
+/// computer runs at any time, and its owner is told (FIN-1108).
+const CHECK_EVERY_MS: u64 = 5 * 60_000;
+/// The least it may say: a period under it would ask public DNS needlessly.
+const CHECK_EVERY_MS_MIN: u64 = 1_000;
 /// A DNS answer read, at most (UDP without EDNS).
 const ANSWER_MAX_BYTES: usize = 512;
 
@@ -149,12 +152,12 @@ pub fn pin_at(path: &Path, addr: Option<Ipv4Addr>) -> std::io::Result<Pin> {
     Ok(pin)
 }
 
-/// Records `key` (`pin` or `dns`) as `word` (one of `reach::PINS` or
-/// `reach::CHECKS`) in `STATE`, beside the other; a write that fails is
-/// left unsaid.
-fn record(key: &str, word: &'static str) {
+/// Records `key` (`pin`, `dns`: one of `reach::PINS` or `reach::CHECKS`;
+/// `dnsSince`: ms) as `value` in `STATE`, beside the others; a write that
+/// fails is left unsaid.
+fn record(key: &str, value: impl Into<serde_json::Value>) {
     let mut v: serde_json::Value = std::fs::read_to_string(STATE).ok().and_then(|t| serde_json::from_str(&t).ok()).filter(serde_json::Value::is_object).unwrap_or_else(|| serde_json::json!({}));
-    v[key] = serde_json::json!(word);
+    v[key] = value.into();
     let _ = std::fs::write(STATE, v.to_string());
 }
 
@@ -341,47 +344,46 @@ async fn ask(servers: &[SocketAddr]) -> Option<Ipv4Addr> {
 
 /// The runtime's own answer for an intercepted name, asked of the
 /// resolvers `resolv.conf` names (the hosts file would answer the pin)
-/// until one answers, within `CHECK_MS_MAX`: the same as `pin`, said; one
-/// that differs is pinned instead, and said. Public DNS down past the
-/// bound leaves the pin as it is, said.
+/// every `CHECK_EVERY_MS`, all its life: one that differs from the pin is
+/// pinned instead (`repinned`); no answer within a round is `failing`,
+/// from that round's time (`dnsSince`) until one answers. Each change is
+/// recorded for the bridge to tell the platform (`reach`), which tells the
+/// computer's owner: their agents' web may not work. The platform's own
+/// names go on through the pin.
 pub async fn check(pin: Ipv4Addr) {
-    let t0 = Instant::now();
+    let every = std::env::var("BRIDGE_DNS_CHECK_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(CHECK_EVERY_MS).max(CHECK_EVERY_MS_MIN);
     let servers: Vec<SocketAddr> = resolvers(&std::fs::read_to_string(RESOLV_CONF).unwrap_or_default()).into_iter().map(|ip| SocketAddr::new(ip, 53)).collect();
     if servers.is_empty() {
         ev!("hosts.unchecked", { "address": pin.to_string(), "why": "resolv.conf names no resolver" });
-        record("dns", "down");
+        record("dnsSince", crate::log::now_ms());
+        record("dns", "failing");
         return;
     }
-    let mut backoff = Backoff::default();
-    let mut tries = 0u32;
+    let (mut pinned, mut settled, mut said) = (pin, "ok", None);
+    // bounded by its container's life: one round each `every`
     loop {
-        tries += 1;
-        if let Some(answer) = ask(&servers).await {
-            let ms = t0.elapsed().as_millis() as u64;
-            if answer == pin {
-                ev!("hosts.checked", { "address": pin.to_string(), "tries": tries, "ms": ms });
-                record("dns", "ok");
-                return;
+        let now = match ask(&servers).await {
+            Some(answer) if answer != pinned => {
+                match pin_at(Path::new(HOSTS), Some(answer)) {
+                    Ok(Pin::Pinned(_)) => ev!("hosts.repinned", { "from": pinned.to_string(), "to": answer.to_string() }),
+                    Ok(other) => ev!("hosts.repinned", { "from": pinned.to_string(), "to": answer.to_string(), "left": format!("{other:?}") }),
+                    Err(e) => ev!("hosts.unpinned", { "from": pinned.to_string(), "to": answer.to_string(), "error": e.to_string() }),
+                }
+                (pinned, settled) = (answer, "repinned");
+                settled
             }
-            record("dns", "repinned");
-            match pin_at(Path::new(HOSTS), Some(answer)) {
-                Ok(Pin::Pinned(_)) => ev!("hosts.repinned", { "from": pin.to_string(), "to": answer.to_string(), "tries": tries, "ms": ms }),
-                Ok(other) => ev!("hosts.repinned", { "from": pin.to_string(), "to": answer.to_string(), "left": format!("{other:?}") }),
-                Err(e) => ev!("hosts.unpinned", { "from": pin.to_string(), "to": answer.to_string(), "error": e.to_string() }),
+            Some(_) => settled,
+            None => "failing",
+        };
+        if said != Some(now) {
+            if now == "failing" {
+                record("dnsSince", crate::log::now_ms());
             }
-            return;
+            record("dns", now);
+            ev!("hosts.dns", { "address": pinned.to_string(), "dns": now });
+            said = Some(now);
         }
-        if t0.elapsed() >= Duration::from_millis(CHECK_MS_MAX) {
-            ev!("hosts.unchecked", { "address": pin.to_string(), "tries": tries, "why": "no resolver answered" });
-            record("dns", "down");
-            return;
-        }
-        // public DNS not answering from where it runs: said at once, as
-        // the platform's names go on through the pin
-        if tries == 1 {
-            record("dns", "failing");
-        }
-        tokio::time::sleep(Duration::from_millis(backoff.next_ms())).await;
+        tokio::time::sleep(Duration::from_millis(every)).await;
     }
 }
 

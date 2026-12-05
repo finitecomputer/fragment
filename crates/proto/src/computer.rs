@@ -800,6 +800,21 @@ pub enum ComputerNotice {
         #[serde(default)]
         room: u64,
     },
+    /// Its guest can't reach what its agents need, as it last said
+    /// (FIN-1108; docs/computers.md, "The platform's names"): public DNS
+    /// hasn't answered where it runs since `dnsSince` (its agents' web may
+    /// not work; the platform's own names are pinned), or its calls to the
+    /// platform went unanswered from `from` to `to`. Told to its owner
+    /// alone: nothing of it is logged naming the computer.
+    #[serde(rename_all = "camelCase")]
+    Unreached {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dns_since: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<i64>,
+    },
 }
 
 /// `POST /api/computers/{id}/restart`: the start its owner restarts, as

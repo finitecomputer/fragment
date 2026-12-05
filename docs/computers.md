@@ -519,14 +519,22 @@ public name the guest reaches (the agent's own web, and a connection's or
 operator key's provider, whose credential the swap adds by the TLS server
 name).
 
-The guest tells the platform what came of it, on its next read of its
-view (`fragment_bridge::reach`): the pin, its check (`failing` after its
-first round goes unanswered, `down` once it gives up: public DNS not
-answering from where it runs, so its agent's web may not work either),
-and how many of its bridge's own calls to the platform got no answer,
-lookups among them, each logged in a line naming the computer. On
-2026-12-04 a guest that could not reach the platform said so only to
-itself.
+The check runs again every 5 minutes, all its life
+(`BRIDGE_DNS_CHECK_MS`; the stub's every 5 s). The guest tells its
+Computer what came of it on its next read of its view
+(`fragment_bridge::reach`): the pin; its check (`failing` from the round
+that went unanswered, until one answers); and its bridge's own calls to
+the platform that got no answer since its last read, from when. Its
+owner is told, not Finite (Paul, 2026-12-05; FIN-1108). The Computer keeps
+one row (`fragment_core::computer::reach`) and says it as a notice:
+- "Your computer can't look up web addresses" while public DNS fails and
+  it is awake;
+- "Your computer couldn't reach Finite" for a day after its calls went
+  unanswered 5 minutes or more.
+
+The route's line of it names no computer or agent: a count for the
+fleet's. On 2026-12-04 a guest that could not reach the platform said so
+only to itself.
 
 ### Its process
 
@@ -1214,13 +1222,17 @@ sleep answers within 14 minutes.
     `diskMountMs`, `diskMisses` and `diskRefetches` (each a number, any
     left out), what its mount did, which the start's line takes from its
     first read.
-  - `GET /api/computer` with `pin` (`pinned`, `theirs` or `unpinned`)
-    and `dns` (`ok`, `repinned`, `failing` or `down`) when either changed,
-    and `failed` and `lookups` (numbers) when its own calls to the
-    platform got no answer since its last read, a lookup's failure among
-    them: what it says of reaching the platform (above, "The platform's
-    names"), which the route logs in one line naming the computer
-    (`"guest": "reach"`).
+  - `GET /api/computer` with:
+    - `pin` (`pinned`, `theirs` or `unpinned`) and `dns` (`ok`,
+      `repinned` or `failing`, with `dnsSince` in ms while failing), when
+      either changed;
+    - `failed`, `lookups` and `failedSince` (numbers) when its own calls
+      to the platform got no answer since its last read, a lookup's
+      failure among them.
+    
+    It's what it says of reaching what its agents need (above, "The
+    platform's names"). Its owner is told (its `unreached` notice). The
+    route logs one line of it naming no computer (`"guest": "reach"`).
 - **A wake subscription**: `{channel, wake: true}` (in place of `url`),
   sent as an agent to `POST /f/<fragment>/api/subscriptions`, wakes the
   computer on each new record from anyone but that computer's own agents.

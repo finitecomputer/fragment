@@ -301,6 +301,9 @@ enum MetaKey {
     /// The test lever's bound on its saves' backups while its shim hangs
     /// (`hang-backups`), in ms.
     HangBackups,
+    /// What its guest last said of reaching what its agents need
+    /// (`fragment_core::computer::reach::Reach`, JSON): its owner's notice.
+    Reach,
     /// The test lever's check of its next start (`alive-check`): `{ms,
     /// freeze}`, taken by that start.
     AliveCheck,
@@ -417,6 +420,7 @@ impl MetaKey {
             MetaKey::SaveNote => "save_note",
             MetaKey::FailSaves => "fail_saves",
             MetaKey::HangBackups => "hang_backups",
+            MetaKey::Reach => "reach",
             MetaKey::AliveCheck => "alive_check",
             MetaKey::WorkosUser => "workos_user",
             MetaKey::Images => "images",
@@ -1179,7 +1183,26 @@ impl ComputerCell {
 
     /// What its owner is told of it now (`fragment_core::computer::notices`).
     fn notices(&self) -> CellResult<Vec<ComputerNotice>> {
-        Ok(notices(&self.lifecycle()?, &self.saves()?, &self.images()?, &self.rules()))
+        let life = self.lifecycle()?;
+        let mut told = notices(&life, &self.saves()?, &self.images()?, &self.rules());
+        told.extend(self.reach()?.notices(self.now(), life.running().is_some()));
+        Ok(told)
+    }
+
+    /// What its guest last said of reaching what its agents need (FIN-1108).
+    fn reach(&self) -> CellResult<fragment_core::computer::reach::Reach> {
+        Ok(self.meta(MetaKey::Reach)?.and_then(|r| crate::json_text::<fragment_core::computer::reach::Reach>(&r).ok()).unwrap_or_default())
+    }
+
+    /// Its guest's read said `heard`: kept when it changes what its owner
+    /// is told, one row (`MetaKey::Reach`).
+    fn reach_heard(&self, heard: &fragment_core::computer::reach::Heard) -> CellResult<()> {
+        let (was, now) = (self.reach()?, self.now());
+        let next = was.heard(heard, now);
+        if next != was {
+            self.set_meta(MetaKey::Reach, &serde_json::to_string(&next).map_err(|e| CellError::host(e.to_string()))?)?;
+        }
+        Ok(())
     }
 
     /// Its storage count as its owner is shown it (`kept`):
@@ -3938,6 +3961,9 @@ impl ComputerCell {
                     self.heard_ms.set(Some(now));
                     let disk = Some(DiskFacts { mount_ms: b.disk.mount_ms, misses: b.disk.misses, refetches: b.disk.refetches, slept_unshipped: None }).filter(|d| d.mount_ms.is_some() || d.misses.is_some() || d.refetches.is_some());
                     log_start(self.starts.borrow_mut().heard(now, disk));
+                    if !b.reach.is_empty() {
+                        self.reach_heard(&b.reach)?;
+                    }
                 }
                 if b.simplex {
                     self.said_simplex().await?;
