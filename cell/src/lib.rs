@@ -51,6 +51,7 @@ mod custody;
 mod channels;
 mod computer;
 mod deliveries;
+mod diagnose;
 mod doors;
 mod reach;
 mod ended;

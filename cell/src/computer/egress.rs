@@ -118,12 +118,17 @@ impl ComputerEgress {
         fragment_core::computer::fpac::HEAD_LINE_MAX_BYTES as f64
     }
 
-    pub async fn handle(request: worker_sys::web_sys::Request, env: Env, ctx: worker_sys::Context, computer: String, route: String, epoch: Option<f64>) -> worker_sys::web_sys::Response {
+    pub async fn handle(request: worker_sys::web_sys::Request, env: Env, ctx: worker_sys::Context, computer: String, route: String, epoch: Option<f64>, diagnose: Option<f64>) -> worker_sys::web_sys::Response {
         let req = Request::from(request);
         let ctx = Context::new(ctx);
         let (method, path) = (req.method().to_string(), req.path());
         // the life a disk start's route names (its props': entry.mjs)
         let epoch = epoch.filter(|e| e.is_finite() && *e >= 1.0).map(|e| e as u64);
+        // until when its owner lets Finite diagnose it (its props': FIN-1108)
+        let diagnose = diagnose.filter(|d| d.is_finite() && *d >= 1.0).map(|d| d as i64);
+        // a model call's agent, for its line
+        let agent = (route == "model").then(|| fragment_core::models::agent_named(req.headers().get(AGENT_HEADER).ok().flatten().as_deref(), req.headers().get("authorization").ok().flatten().as_deref()).ok()).flatten();
+        let t0 = js::now_ms();
         let answered = match route.as_str() {
             "api" => egress_api(req, &env, &ctx, &computer, epoch, false).await,
             "model" => egress_model(req, &env, &ctx, &computer).await,
@@ -132,8 +137,19 @@ impl ComputerEgress {
             r => Err(CellError::new(ErrorCode::NotFound, format!("no egress route {r}"))),
         };
         // one line per refusal (lesson 14): the guest's requests never reach
-        // wrangler's request log, being answered in-process
-        if let Err(e) = &answered {
+        // wrangler's request log, being answered in-process. A model call's
+        // is `crate::diagnose`'s, one per call (FIN-1108): its failure
+        // counted, naming no one; its computer and agent, its status and its
+        // time only while its owner lets Finite diagnose it, never what it said
+        if route == "model" {
+            let (counted, status) = match &answered {
+                Ok(r) => ((r.status_code() >= 400).then(|| json!({ "egress": "model", "status": r.status_code() })), json!(r.status_code())),
+                Err(e) => (Some(json!({ "egress": "model", "error": e.code })), json!(e.code)),
+            };
+            let now = js::now_ms();
+            let message = answered.as_ref().err().map(|e| e.message.clone());
+            crate::diagnose::line(diagnose, now, counted.unwrap_or(Value::Null), json!({ "egress": "model", "computer": computer, "agent": agent, "method": method, "path": path, "status": status, "message": message, "ms": now - t0 }));
+        } else if let Err(e) = &answered {
             console_log!("{}", json!({ "egress": route, "computer": computer, "method": method, "path": path, "error": e.code, "message": e.message }));
         } else if let Ok(r) = &answered {
             if r.status_code() >= 400 {
