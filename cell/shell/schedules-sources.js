@@ -39,8 +39,17 @@ export function parseCalendarSource(manifest) {
   const addKind = ops.add?.kind === "mutation" || ops.add?.kind === "job" ? ops.add.kind : null;
   const changeKind = ops.change?.kind === "mutation" || ops.change?.kind === "job" ? ops.change.kind : null;
   const removeKind = ops.remove?.kind === "mutation" || ops.remove?.kind === "job" ? ops.remove.kind : null;
+  const evInput = ops.events?.input;
+  const acceptsCalendars =
+    !evInput || typeof evInput !== "object"
+    || evInput.additionalProperties !== false
+    || Boolean(evInput.properties && typeof evInput.properties === "object" && "calendars" in evInput.properties);
+  const rawMaxCals = evInput?.properties?.calendars?.maxItems;
+  const maxCalendars = Number.isInteger(rawMaxCals) && rawMaxCals > 0 ? rawMaxCals : null;
   return {
     version: 1,
+    acceptsCalendars,
+    maxCalendars,
     ops: {
       create: !!addKind,
       update: !!changeKind,
@@ -78,7 +87,12 @@ export async function invokeCalendarOp(api, seg, source, op, input, kind = "quer
   const deadline = Date.now() + timeoutMs;
   while (true) {
     const run = await api("GET", `${at}/runs/${runId}`);
-    if (run?.status === "succeeded") return run.output ?? {};
+    if (run?.status === "succeeded") {
+      if (run.output === null || run.output === undefined) {
+        throw new Error(`Calendar source ${source} response expired before it could be read.`);
+      }
+      return run.output;
+    }
     if (run?.status === "held" || run?.status === "blocked") {
       throw new Error(cleanCalendarError(run.error));
     }
@@ -114,6 +128,7 @@ export function normalizeCalendars(source, raw, manifestOps) {
     create: !!manifestOps?.create && caps.create !== false,
     update: !!manifestOps?.update && caps.update !== false,
     delete: !!manifestOps?.delete && caps.delete !== false,
+    notify: caps.notify === true,
   };
   const list = Array.isArray(result?.calendars) ? result.calendars : [];
   const calendars = [];

@@ -64,7 +64,7 @@ function makeHarness(handler) {
   return { app, db, job, requests };
 }
 
-test("calendars maps Microsoft Graph calendars, named/hex colors, canEdit, and local hidden prefs", async () => {
+test("calendars maps Microsoft Graph calendars, named/hex colors, and canEdit with zero SQLite tables", async () => {
   const { app, db, job, requests } = makeHarness((url) => {
     if (url.includes("/me/calendars?")) {
       return {
@@ -80,7 +80,6 @@ test("calendars maps Microsoft Graph calendars, named/hex colors, canEdit, and l
     return { status: 404, body: {} };
   });
 
-  app.set_calendar_shown({ id: "cal-holidays", shown: false });
   const res = await app.calendars({}, job);
 
   assert.equal(requests[0].init.headers.authorization, AUTH_HEADER);
@@ -97,14 +96,14 @@ test("calendars maps Microsoft Graph calendars, named/hex colors, canEdit, and l
     id: "cal-holidays",
     name: "Company Holidays",
     color: "#3aa675",
-    shown: false,
+    shown: true,
     writable: false,
   });
   assert.equal(res.calendars[2].color, undefined);
   assert.deepEqual(res.capabilities, { create: true, update: true, delete: true });
 
   const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name);
-  assert.deepEqual(tables, ["hidden_calendars"]);
+  assert.deepEqual(tables, []);
 });
 
 test("events queries Microsoft Graph calendarView live with zero event storage in SQLite", async () => {
@@ -158,8 +157,7 @@ test("events queries Microsoft Graph calendarView live with zero event storage i
     return { status: 404, body: {} };
   });
 
-  app.set_calendar_shown({ id: "cal-hidden", shown: false });
-  const { events } = await app.events({ from, to }, job);
+  const { events } = await app.events({ from, to, calendars: ["cal-primary"] }, job);
   assert.equal(requests.length, 2); // calendars + cal-primary calendarView
   assert.equal(events.length, 2);
   assert.equal(events[0].id, encodeEventId("cal-primary", "ms_ev_1"));
@@ -177,7 +175,7 @@ test("events queries Microsoft Graph calendarView live with zero event storage i
   await assert.rejects(() => app.events({ from, to: from + RANGE_MAX_MS + 1 }, job), /at most 400 days/);
 
   const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table'").all().map((r) => r.name);
-  assert.deepEqual(tables, ["hidden_calendars"]);
+  assert.deepEqual(tables, []);
 });
 
 test("add, change, cross-calendar move refusal, and idempotent remove work against Microsoft Graph", async () => {
@@ -227,7 +225,7 @@ test("add, change, cross-calendar move refusal, and idempotent remove work again
 
   await assert.rejects(
     () => app.change({ id: added.id, calendar: "cal-other", title: "Move" }, job),
-    /does not move events between calendars/,
+    /not supported by Microsoft Graph/,
   );
 
   const rm1 = await app.remove({ id: added.id }, job);
@@ -248,4 +246,48 @@ test("graphErrorMessage translates 401, 403 tenant/scope, and 429 errors cleanly
   );
   assert.match(graphErrorMessage(429, JSON.stringify({ error: { code: "ApplicationThrottled" } })), /rate limit/);
   assert.equal(GRAPH_API, "https://graph.microsoft.com/v1.0");
+});
+
+test("pagination (@odata.nextLink), transactionId on add, and partial end edit work cleanly", async () => {
+  const from = Date.UTC(2026, 11, 7, 0, 0);
+  const to = Date.UTC(2026, 11, 14, 0, 0);
+  const { app, job, requests } = makeHarness((url, init) => {
+    if (url.includes("/me/calendars?")) {
+      return { body: { value: [{ id: "cal-1", name: "Primary", canEdit: true }] } };
+    }
+    if (url.includes("/calendarView?") && !url.includes("page=2")) {
+      return { body: { value: [], "@odata.nextLink": `${GRAPH_API}/me/calendars/cal-1/calendarView?page=2` } };
+    }
+    if (url.includes("page=2")) {
+      return { body: { value: [{ id: "m2", subject: "Page 2 Outlook", start: { dateTime: "2026-12-08T10:00:00", timeZone: "UTC" }, end: { dateTime: "2026-12-08T11:00:00", timeZone: "UTC" }, isAllDay: false }] } };
+    }
+    if (init.method === "POST") {
+      const body = JSON.parse(init.body);
+      return { status: 201, body: { id: "m-new", ...body } };
+    }
+    if (init.method === "GET" && url.endsWith("/me/calendars/cal-1/events/m2")) {
+      return { body: { id: "m2", subject: "Page 2 Outlook", start: { dateTime: "2026-12-08T10:00:00", timeZone: "UTC" }, end: { dateTime: "2026-12-08T11:00:00", timeZone: "UTC" }, isAllDay: false } };
+    }
+    if (init.method === "PATCH") {
+      const body = JSON.parse(init.body);
+      return { body: { id: "m2", subject: "Page 2 Outlook", start: body.start, end: body.end, isAllDay: body.isAllDay } };
+    }
+    return { status: 404, body: {} };
+  });
+
+  const listed = await app.events({ from, to }, job);
+  assert.equal(listed.events.length, 1);
+  assert.equal(listed.events[0].title, "Page 2 Outlook");
+
+  const addInput = { calendar: "cal-1", title: "Idempotent", start: Date.UTC(2026, 11, 8, 12), end: Date.UTC(2026, 11, 8, 13) };
+  await app.add(addInput, { ...job, fragment: "out-a--1111", run: 77, runKey: "npuba-1000-r77" });
+  await app.add(addInput, { ...job, fragment: "out-b--2222", run: 77, runKey: "npubb-1000-r77" });
+  const postTxIds = requests.filter((r) => r.init.method === "POST").map((r) => JSON.parse(r.init.body).transactionId);
+  assert.equal(postTxIds.length, 2);
+  assert.match(postTxIds[0], /^frag-[0-9a-f]{32}$/);
+  assert.notEqual(postTxIds[0], postTxIds[1]);
+
+  const extended = await app.change({ id: encodeEventId("cal-1", "m2"), end: Date.UTC(2026, 11, 8, 12) }, job);
+  assert.equal(extended.event.start, Date.UTC(2026, 11, 8, 10));
+  assert.equal(extended.event.end, Date.UTC(2026, 11, 8, 12));
 });

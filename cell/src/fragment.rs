@@ -1891,6 +1891,9 @@ impl FragmentCell {
         // its own next try and never fails the alarm.
         self.sweep_due().await?;
         self.fire_cron().await?;
+        // Ephemeral job outputs expire after a short delivery window (60s)
+        // independently of the periodic maintenance pass (`PollAt`).
+        self.scrub_ephemeral_outputs(js::now_ms())?;
         let poll_at: i64 = self.meta(MetaKey::PollAt)?.and_then(|s| s.parse().ok()).unwrap_or(0);
         if poll_at <= js::now_ms() {
             self.trim_audit()?;

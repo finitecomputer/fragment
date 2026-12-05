@@ -201,11 +201,32 @@ export class App extends DurableObject {
     checkRange(from, to);
     if (!Number.isSafeInteger(minutes) || minutes < 5 || minutes > 1440) throw new Error("minutes must be between 5 and 1440");
     const minMs = minutes * 60_000;
-    const { events } = this.events({ from, to, calendars });
+    // Query all overlapping busy windows directly (not the 500-row display cap in `events`).
+    let rows;
+    if (Array.isArray(calendars) && calendars.length > 0) {
+      const ids = [...new Set(calendars.map((c) => cleanText(c, 64, "calendar")))];
+      const qs = ids.map(() => "?").join(", ");
+      rows = this.ctx.storage.sql
+        .exec(
+          `SELECT start_ms, end_ms FROM events WHERE calendar_id IN (${qs}) AND end_ms > ? AND start_ms < ? ORDER BY start_ms ASC, end_ms ASC`,
+          ...ids,
+          from,
+          to,
+        )
+        .toArray();
+    } else {
+      rows = this.ctx.storage.sql
+        .exec(
+          "SELECT start_ms, end_ms FROM events WHERE end_ms > ? AND start_ms < ? ORDER BY start_ms ASC, end_ms ASC",
+          from,
+          to,
+        )
+        .toArray();
+    }
     const busy = [];
-    for (const ev of events) {
-      const s = Math.max(from, ev.start);
-      const e = Math.min(to, ev.end);
+    for (const row of rows) {
+      const s = Math.max(from, row.start_ms);
+      const e = Math.min(to, row.end_ms);
       if (e <= s) continue;
       if (!busy.length || s > busy[busy.length - 1][1]) busy.push([s, e]);
       else if (e > busy[busy.length - 1][1]) busy[busy.length - 1][1] = e;
