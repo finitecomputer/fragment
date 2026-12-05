@@ -330,6 +330,8 @@ pub fn plan(config: &Config, release: &Release, state: &State) -> Result<Plan> {
         // names runs on its own endpoint
         ai_url: None,
         ai_gateway: None,
+        vault_sources: vec![],
+        vault_adapter_url: None,
         models: Some(config.models.clone()),
         model_keys,
         // the Email binding: celld has no mailer, so a send fails
