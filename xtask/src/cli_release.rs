@@ -8,7 +8,7 @@ use serde_json::Value;
 
 const INPUTS: &[&str] = &[
     "Cargo.toml", "Cargo.lock", "cli", "crates/core", "crates/nip98", "crates/proto", "crates/templates",
-    "templates/blank", "templates/board", "templates/calendar", "templates/calories", "templates/doc", "templates/inbox", "templates/notes", "templates/outlook-calendar", "templates/slides", "templates/todo",
+    "templates/blank", "templates/board", "templates/caldav-calendar", "templates/calendar", "templates/calories", "templates/doc", "templates/inbox", "templates/notes", "templates/outlook-calendar", "templates/slides", "templates/todo",
     "crates/devstack/Cargo.toml", "crates/e2e/Cargo.toml", "crates/fakes/Cargo.toml", "crates/identity-door/Cargo.toml", "crates/box/Cargo.toml", "xtask/Cargo.toml",
     ".github/workflows/release.yml",
 ];

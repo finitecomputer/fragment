@@ -121,6 +121,35 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
         outlook_res.status == 200 && outlook_lend.status == 200 && outlook_lend.body["key"] == "MICROSOFT_TOKEN",
         format!("{outlook_res}; {outlook_lend}"),
     );
+    // FIN-1104: a live `caldav-calendar` connector fragment backed by a local fake CalDAV server and Vault-lent CALDAV_BASIC
+    let caldav_srv = fragment_fakes::caldav::CalDav::start()?;
+    let caldav = s.named(api, &keys, "caldavcal")?;
+    let caldav_res = api.create_with(&keys, json!({ "name": caldav, "template": "caldav-calendar", "visibility": "members", "title": "CalDAV Calendar" }))?;
+    let caldav_cfg = api.signed(
+        &keys,
+        "POST",
+        &format!("/api/f/{caldav}/ops/configure"),
+        Some(&json!({
+            "id": "caldav-cfg-1",
+            "input": { "calendarHomeUrl": caldav_srv.url("/dav/"), "authScheme": "basic" }
+        })),
+    )?;
+    let caldav_lend = api.signed(
+        &keys,
+        "PUT",
+        "/api/vault/caldav-basic",
+        Some(&json!({
+            "value": fragment_fakes::caldav::DEFAULT_BASIC_SECRET,
+            "hosts": ["127.0.0.1"],
+            "agents": [],
+            "apps": [{ "app": caldav, "key": "CALDAV_BASIC" }]
+        })),
+    )?;
+    s.ok(
+        "caldav-calendar connector creates private, configures its CalDAV URL, and accepts a Vault-lent CALDAV_BASIC secret",
+        caldav_res.status == 200 && caldav_cfg.status == 200 && caldav_lend.status == 200,
+        format!("{caldav_res}; {caldav_cfg}; {caldav_lend}"),
+    );
     b.set_cookie(&format!("{}/", api.base), "fragment_session", &session)?;
     let page = b.open(&format!("{}/settings", api.base))?;
     b.viewport(&page, 1280, 900, false)?;
@@ -129,22 +158,22 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     s.ok("the sidebar's Schedules is below Apps and above Settings", order == json!(["history-link", "apps-link", "schedules-link", "settings"]), &order);
     b.click(&page, "#schedules-link")?;
 
-    // Calendar tab opens by default: Repeating Band holds `ping` (*/5), timed grid holds native & Outlook live Calendar events
+    // Calendar tab opens by default: Repeating Band holds `ping` (*/5), timed grid holds native, Outlook, & CalDAV live Calendar events
     let cal_ready = b.until(
         &page,
-        "location.pathname === '/schedules' && !document.getElementById('schedules-page').hidden && !document.querySelector('.schedules-cal-pane').hidden && document.querySelectorAll('.schedules-repeat-bar').length === 1 && [...document.querySelectorAll('.schedules-ev-block')].some((el) => el.textContent.includes('Design review')) && [...document.querySelectorAll('.schedules-ev-block')].some((el) => el.textContent.includes('Outlook Executive Review')) && [...document.querySelectorAll('.schedules-allday-bar')].some((el) => el.textContent.includes('v1.4 Launch')) && [...document.querySelectorAll('.schedules-allday-bar')].some((el) => el.textContent.includes('Outlook Summit'))",
+        "location.pathname === '/schedules' && !document.getElementById('schedules-page').hidden && !document.querySelector('.schedules-cal-pane').hidden && document.querySelectorAll('.schedules-repeat-bar').length === 1 && [...document.querySelectorAll('.schedules-ev-block')].some((el) => el.textContent.includes('Design review')) && [...document.querySelectorAll('.schedules-ev-block')].some((el) => el.textContent.includes('Outlook Executive Review')) && [...document.querySelectorAll('.schedules-ev-block')].some((el) => el.textContent.includes('CalDAV Dentist')) && [...document.querySelectorAll('.schedules-allday-bar')].some((el) => el.textContent.includes('v1.4 Launch')) && [...document.querySelectorAll('.schedules-allday-bar')].some((el) => el.textContent.includes('Outlook Summit')) && [...document.querySelectorAll('.schedules-allday-bar')].some((el) => el.textContent.includes('CalDAV Retreat'))",
         wait,
     );
     s.ok(
-        "Schedules opens on Calendar with Repeating Band, native calendar, custom read-only source, and live Outlook Calendar events",
+        "Schedules opens on Calendar with Repeating Band, native, custom read-only, live Outlook, and live CalDAV events",
         cal_ready,
         b.eval(&page, "({ bars: document.querySelectorAll('.schedules-repeat-bar').length, evs: document.querySelectorAll('.schedules-ev-block').length, allDay: document.querySelectorAll('.schedules-allday-bar').length })")?,
     );
     let rail_has_both = b.eval(
         &page,
-        "(() => { const t = document.querySelector('.schedules-rail')?.textContent || ''; return t.includes('Personal') && t.includes('Ship dates') && t.includes('Outlook Calendar') && t.includes('Company Holidays') && t.includes('Read-only'); })()",
+        "(() => { const t = document.querySelector('.schedules-rail')?.textContent || ''; return t.includes('Personal') && t.includes('Ship dates') && t.includes('Outlook Calendar') && t.includes('Company Holidays') && t.includes('CalDAV Personal') && t.includes('CalDAV Holidays') && t.includes('Read-only'); })()",
     )?;
-    s.ok("Schedules rail shows native, custom read-only, and live Outlook Calendar sources", rail_has_both == json!(true), b.eval(&page, "document.querySelector('.schedules-rail')?.textContent")?);
+    s.ok("Schedules rail shows native, custom read-only, live Outlook, and live CalDAV sources", rail_has_both == json!(true), b.eval(&page, "document.querySelector('.schedules-rail')?.textContent")?);
     // Daily pins are looked for in next week, all of it ahead: a week starts
     // Monday and its past shows only runs that happened, so late on a Sunday
     // this week holds none (and this lane records no runs).
@@ -164,7 +193,10 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     b.click(&page, "#schedules-page .schedules-today")?;
     b.until(&page, "!!document.querySelector('.schedules-day-head.today')", wait);
     // Capture real Calendar screenshots at 1280 and 390, light and dark
-    let extra_shots = std::env::var("FRAGMENT_FIN1103_SHOTS").ok().map(std::path::PathBuf::from);
+    let extra_shots = std::env::var("FRAGMENT_FIN1104_SHOTS")
+        .or_else(|_| std::env::var("FRAGMENT_FIN1103_SHOTS"))
+        .ok()
+        .map(std::path::PathBuf::from);
     if let Some(dir) = &extra_shots {
         std::fs::create_dir_all(dir)?;
     }
@@ -298,6 +330,85 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
             && s.microsoft_calendar.calls() == ms_calls_before,
         json!({ "unlend": ms_unlend.body, "run": ms_revoked_run, "callsBefore": ms_calls_before, "callsAfter": s.microsoft_calendar.calls() }),
     );
+
+    // FIN-1104: Create, edit, and delete a CalDAV event with an attendee right from Schedules UI
+    b.click(&page, ".schedules-new-ev-btn")?;
+    b.until(&page, "!!document.querySelector('.schedules-ev-form')", wait);
+    b.eval(
+        &page,
+        &format!(
+            "(() => {{ const sel = document.querySelector('.schedules-ev-form select'); sel.value = 'cal:{caldav}:/dav/personal/'; sel.dispatchEvent(new Event('change', {{ bubbles: true }})); const t = document.querySelector('.schedules-ev-form input[aria-label=\"Event title\"]'); t.value = 'CalDAV Piano Lesson'; t.dispatchEvent(new Event('input', {{ bubbles: true }})); const a = document.querySelector('.schedules-ev-form input[aria-label=\"Attendees\"]'); a.value = 'teacher@example.com'; a.dispatchEvent(new Event('input', {{ bubbles: true }})); }})()"
+        ),
+    )?;
+    b.click(&page, ".schedules-ev-form button[type='submit']")?;
+    let dav_created_visible = b.until(
+        &page,
+        "document.querySelector('.schedules-popover').hidden && [...document.querySelectorAll('.schedules-ev-block')].some((el) => el.textContent.includes('CalDAV Piano Lesson'))",
+        wait,
+    );
+    let dav_resources_now = caldav_srv.resources_in("/dav/personal/");
+    let created_in_dav = dav_resources_now.iter().any(|(_, ics)| {
+        ics.contains("SUMMARY:CalDAV Piano Lesson") && ics.contains("ATTENDEE:mailto:teacher@example.com")
+    });
+    s.ok(
+        "creating a CalDAV event from Schedules with an attendee lands live via PUT .ics on the CalDAV server",
+        dav_created_visible && created_in_dav,
+        json!({ "visible": dav_created_visible, "resources": dav_resources_now }),
+    );
+
+    b.eval(&page, "[...document.querySelectorAll('.schedules-ev-block')].find((e) => e.textContent.includes('CalDAV Piano Lesson'))?.click()")?;
+    b.until(&page, "!document.querySelector('.schedules-popover').hidden && document.querySelector('.schedules-popover h3')?.textContent === 'CalDAV Piano Lesson'", wait);
+    b.eval(&page, "[...document.querySelectorAll('.schedules-popover button')].find((x) => x.textContent === 'Edit')?.click()")?;
+    b.until(&page, "!!document.querySelector('.schedules-ev-form')", wait);
+    b.eval(&page, "(() => { const t = document.querySelector('.schedules-ev-form input[aria-label=\"Event title\"]'); t.value = 'CalDAV Piano Recital'; t.dispatchEvent(new Event('input', { bubbles: true })); })()")?;
+    b.click(&page, ".schedules-ev-form button[type='submit']")?;
+    let dav_edited = b.until(&page, "document.querySelector('.schedules-popover').hidden && [...document.querySelectorAll('.schedules-ev-block')].some((el) => el.textContent.includes('CalDAV Piano Recital'))", wait);
+    b.eval(&page, "[...document.querySelectorAll('.schedules-ev-block')].find((e) => e.textContent.includes('CalDAV Piano Recital'))?.click()")?;
+    b.until(&page, "!document.querySelector('.schedules-popover').hidden && document.querySelector('.schedules-popover h3')?.textContent === 'CalDAV Piano Recital'", wait);
+    b.eval(&page, "[...document.querySelectorAll('.schedules-popover button')].find((x) => x.textContent === 'Delete')?.click()")?;
+    b.until(&page, "document.querySelector('.schedules-popover')?.textContent.includes('Delete this event?')", wait);
+    b.eval(&page, "document.querySelector('.schedules-popover button.danger')?.click()")?;
+    let dav_deleted = b.until(&page, "document.querySelector('.schedules-popover').hidden && ![...document.querySelectorAll('.schedules-ev-block')].some((el) => el.textContent.includes('CalDAV Piano Recital'))", wait);
+    let gone_in_dav = !caldav_srv.resources_in("/dav/personal/").iter().any(|(_, ics)| ics.contains("CalDAV Piano Recital") || ics.contains("CalDAV Piano Lesson"));
+    s.ok(
+        "editing and deleting a CalDAV event from Schedules updates the CalDAV server live via PUT and DELETE",
+        dav_edited && dav_deleted && gone_in_dav,
+        json!({ "edited": dav_edited, "deleted": dav_deleted, "goneInDav": gone_in_dav }),
+    );
+
+    // FIN-1104: Read-only CalDAV calendar refusal (403) + immediate cutoff when Vault secret is deleted
+    let dav_ro_start = api.op(
+        &keys,
+        &caldav,
+        "add",
+        "dav-ro-check",
+        json!({ "calendar": "/dav/readonly/", "title": "Blocked CalDAV write", "start": day_ms + 13 * 3_600_000, "end": day_ms + 14 * 3_600_000 }),
+    )?;
+    let dav_ro_run = settle(api, &keys, &caldav, started(&dav_ro_start), &["succeeded", "held"], wait);
+    s.ok(
+        "writing to a read-only CalDAV calendar (403) surfaces a clear read-only refusal",
+        dav_ro_run["status"] == "held" && dav_ro_run["error"].as_str().is_some_and(|e| e.contains("403") && e.contains("read-only")),
+        &dav_ro_run,
+    );
+
+    let dav_rm_vault = api.signed(&keys, "DELETE", "/api/vault/caldav-basic", None)?;
+    let dav_calls_before = caldav_srv.calls();
+    let dav_revoked_start = api.op(
+        &keys,
+        &caldav,
+        "events",
+        "dav-revoked-check",
+        json!({ "from": day_ms, "to": day_ms + 86_400_000 }),
+    )?;
+    let dav_revoked_run = settle(api, &keys, &caldav, started(&dav_revoked_start), &["succeeded", "held"], wait);
+    s.ok(
+        "removing the Vault-lent CALDAV_BASIC secret immediately stops the CalDAV connector without reaching the CalDAV server",
+        dav_rm_vault.status == 200
+            && dav_revoked_run["status"] == "held"
+            && caldav_srv.calls() == dav_calls_before,
+        json!({ "rmVault": dav_rm_vault.body, "run": dav_revoked_run, "callsBefore": dav_calls_before, "callsAfter": caldav_srv.calls() }),
+    );
+
     // Click Repeating Band bar -> popover opens with Pause control and no Delete button
     b.click(&page, ".schedules-repeat-bar")?;
     let pop_open = b.until(&page, "!document.querySelector('.schedules-popover').hidden && document.querySelector('.schedules-popover h3')?.textContent === 'ping'", wait);

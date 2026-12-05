@@ -11,6 +11,7 @@
 //! finite.computer mover (a client the platform is called by), and the
 //! provider APIs a computer's swap sends to.
 
+pub mod caldav;
 pub mod codestorage;
 pub mod http;
 pub mod mail;
