@@ -464,7 +464,7 @@ fragment; its name, repo, members and visibility are unchanged.
 | method & path | who | body → answer |
 | --- | --- | --- |
 | `GET /api/f/{name}/address` | viewer | → `{address: {label, url} \| null, suffix, maxLength}` |
-| `PUT /api/f/{name}/address` | the owner, or their agent for them | `{label}` → the same: first come, first served, the same claim again answered again. A chat, agent, skills or sessions fragment, or an invalid label, 400; taken, or the app has another, 409; past the overdraft 402 |
+| `PUT /api/f/{name}/address` | the owner, or their agent for them | `{label}` → the same: first come, first served, the same claim again answered again. A chat, agent, skills or sessions fragment, or an invalid label, 400; taken, the app has another, or the platform's (the platform's own host, or `www` under the suffix, which redirects to it), 409; past the overdraft 402 |
 
 A claim follows a label's rules, may hold no `--` (generated names and
 computer hosts do), and may not be the platform's host. The registry keeps
@@ -2434,10 +2434,12 @@ loads a script, stylesheet or font from another domain.
 ### Hosts
 
 The router takes a host in this order: the platform's own host (even under
-the suffix); a fragment's host; the suffix's own name, which answers `308`
-to the same path and query on the platform when the platform is elsewhere
-(`no-store`); any other name under the suffix, 404; anything else, the
-platform.
+the suffix); a fragment's host; the suffix's own name and its `www` (a
+branch's: `www--<branch>`), which answer `308` to the same path and query
+on the platform when the platform is elsewhere (`no-store`); any other
+name under the suffix, 404; anything else, the platform. A deployment of
+its own routes the suffix's own name beside its wildcard, which never
+matches it (xtask/src/deploy.rs).
 
 ### Health
 
