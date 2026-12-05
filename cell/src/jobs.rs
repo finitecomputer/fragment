@@ -322,6 +322,17 @@ pub(crate) enum Admits {
     Code { inbox: InboxDecl, headers: Headers },
 }
 
+enum FillKind {
+    Own,
+    VaultSecret,
+    Connection,
+}
+
+enum LentErr {
+    NotFound,
+    Fail(StepFail),
+}
+
 /// What app code is handed of a record (a trigger's run, an inbox's
 /// answer query): `{channel, record}`, the record as it was before the
 /// platform stamped who wrote it and whose ask it was (FIN-615), so an
@@ -1025,20 +1036,24 @@ impl FragmentCell {
     /// `Idempotency-Key`, the same on every try and replay, unless the job
     /// named its own: a vendor that honours the header acts on it once.
     /// Secret `name`'s value, for a fetch to `url`: a secret's name, set,
-    /// for that host; its own first, else one its owner lends it (`lent`),
-    /// and whether it was lent.
-    async fn fill(&self, name: &str, url: &url::Url) -> Result<(String, bool), StepFail> {
+    /// for that host; its own first, else one its owner lends it (`lent` or
+    /// `lent_connection`), and how it was filled.
+    async fn fill(&self, name: &str, run: &RunRow, method: &str, url: &url::Url, headers: &BTreeMap<String, String>) -> Result<(String, FillKind), StepFail> {
         if !valid_secret_name(name) {
             return Err(permanent(format!("{{{{{name}}}}} is not a secret name (^[A-Z][A-Z0-9_]*$)")));
         }
         // its hosts and its sealed value read in one statement, so the value
         // opened is the one those hosts were set with
-        let Some(stored) = self.stored_secret(name).map_err(|e| StepFail::Retry(e.public_message()))? else {
-            return Ok((self.lent(name, url).await?, true));
-        };
-        fragment_core::secrets::may_fill(&stored.hosts, url, self.cfg.egress_local).map_err(|why| permanent(why.message(name)))?;
-        let secret = self.open_secret(name, &stored.sealed).await.map_err(|e| StepFail::Retry(e.public_message()))?;
-        Ok((String::from_utf8(secret).map_err(|_| permanent(format!("secret {name} is not UTF-8 text")))?, false))
+        if let Some(stored) = self.stored_secret(name).map_err(|e| StepFail::Retry(e.public_message()))? {
+            fragment_core::secrets::may_fill(&stored.hosts, url, self.cfg.egress_local).map_err(|why| permanent(why.message(name)))?;
+            let secret = self.open_secret(name, &stored.sealed).await.map_err(|e| StepFail::Retry(e.public_message()))?;
+            return Ok((String::from_utf8(secret).map_err(|_| permanent(format!("secret {name} is not UTF-8 text")))?, FillKind::Own));
+        }
+        match self.lent(name, url).await {
+            Ok(val) => Ok((val, FillKind::VaultSecret)),
+            Err(LentErr::NotFound) => Ok((self.lent_connection(name, run, method, url, headers).await?, FillKind::Connection)),
+            Err(LentErr::Fail(e)) => Err(e),
+        }
     }
 
     /// Secret `name` lent by its owner's Vault (FIN-615, PR 12; docs/
@@ -1051,26 +1066,77 @@ impl FragmentCell {
     /// ever once it was a connector that ran other code (`Unmade`: what was
     /// lent it while it was its owner's alone to edit is not the new
     /// code's to send): `lends_not`.
-    async fn lent(&self, name: &str, url: &url::Url) -> Result<String, StepFail> {
-        let retry = |e: CellError| StepFail::Retry(e.public_message());
-        let needs = || permanent(format!("This app needs {name}. Its owner can lend it from their Vault, or an editor can set the app's own."));
+    async fn lent(&self, name: &str, url: &url::Url) -> Result<String, LentErr> {
+        let retry = |e: CellError| LentErr::Fail(StepFail::Retry(e.public_message()));
         let Some(owner) = self.meta(MetaKey::Owner).map_err(retry)?.filter(|o| npub::is_identity(o)) else {
-            return Err(needs());
+            return Err(LentErr::NotFound);
         };
         if let Some(why) = self.lends_not().map_err(retry)? {
-            return Err(permanent(format!("{name}: {why}")));
+            return Err(LentErr::Fail(permanent(format!("{name}: {why}"))));
         }
         let host = url.host_str().unwrap_or_default().trim_end_matches('.');
         // its life's alone: the life its owner lent it to (FIN-678)
         match crate::vault::lent(&self.env, &owner, &self.name().map_err(retry)?, &self.life_key().map_err(retry)?, name, host).await {
             Ok(crate::vault::Lent(value, hosts)) => {
-                fragment_core::secrets::may_fill(&hosts, url, self.cfg.egress_local).map_err(|why| permanent(why.message(name)))?;
+                fragment_core::secrets::may_fill(&hosts, url, self.cfg.egress_local).map_err(|why| LentErr::Fail(permanent(why.message(name))))?;
                 Ok(value)
             }
-            Err(e) if e.code == ErrorCode::NotConnected => Err(needs()),
-            Err(e) if matches!(e.code, ErrorCode::Forbidden | ErrorCode::InvalidRequest) => Err(permanent(e.message)),
+            Err(e) if e.code == ErrorCode::NotConnected => Err(LentErr::NotFound),
+            Err(e) if matches!(e.code, ErrorCode::Forbidden | ErrorCode::InvalidRequest) => Err(LentErr::Fail(permanent(e.message))),
             Err(e) => Err(retry(e)),
         }
+    }
+
+    /// Connected account lent by its owner for `name` (FIN-1101): enforces
+    /// `only_you`, `!OthersWrote`, `!Unmade`, owner/agent-only caller
+    /// (`run.asker.is_none()`), exact app life (`life_key`), authorized
+    /// provider host + placement, live disconnect fences, and existing token
+    /// custody (`custody::token`).
+    async fn lent_connection(&self, name: &str, run: &RunRow, method: &str, url: &url::Url, headers: &BTreeMap<String, String>) -> Result<String, StepFail> {
+        let retry = |e: CellError| StepFail::Retry(e.public_message());
+        let needs = || permanent(format!("This app needs {name}. Its owner can lend it from their Vault, or an editor can set the app's own."));
+        let Some(owner) = self.meta(MetaKey::Owner).map_err(retry)?.filter(|o| npub::is_identity(o)) else {
+            return Err(needs());
+        };
+        let app = self.name().map_err(retry)?;
+        let life = self.life_key().map_err(retry)?;
+        let Some(lend) = crate::vault::conn_lend_use(&self.env, &owner, &app, &life, name).await.map_err(retry)? else {
+            return Err(needs());
+        };
+        if run.asker.is_some() {
+            return Err(permanent(format!("{name}: a lent connected account can be used only by its owner or their own agent")));
+        }
+        if let Some(why) = self.connection_lends_not().map_err(retry)? {
+            return Err(permanent(format!("{name}: {why}")));
+        }
+        let provider = self
+            .cfg
+            .providers
+            .get(&lend.provider)
+            .filter(|p| p.kind == fragment_core::catalog::Kind::Connection)
+            .ok_or_else(|| permanent(format!("{name}: {} is no longer offered as a connected account", lend.provider)))?;
+        let account_host = fragment_core::connection_lends::check_egress(provider, method, url, headers, name, self.cfg.egress_local)
+            .map_err(|why| permanent(why.message(name, &lend.provider)))?;
+        let host = url.host_str().unwrap_or_default().trim_end_matches('.');
+        let at = account_host.map(|a| (a, host));
+        match crate::connections::vend_for_app(&self.env, self.cfg, &owner, &lend.provider, lend.account.as_deref(), at).await {
+            Ok(token) => Ok(token),
+            Err(e) if matches!(e.code, ErrorCode::NotConnected | ErrorCode::Forbidden | ErrorCode::InvalidRequest) => Err(permanent(e.message)),
+            Err(e) => Err(retry(e)),
+        }
+    }
+
+    /// Why a lent connected account may not be used now, if it may not (FIN-1101):
+    /// enforces `only_you`, `!OthersWrote`, `!Unmade`, and app/brain kind both
+    /// before vending and again right before sending the request.
+    fn connection_lends_not(&self) -> CellResult<Option<&'static str>> {
+        let res = fragment_core::connection_lends::check_app_target(
+            self.kind()?,
+            self.sharing_counts()?.only_you(),
+            self.meta(MetaKey::OthersWrote)?.is_some(),
+            self.meta(MetaKey::Unmade)?.is_some(),
+        );
+        Ok(res.err().map(|e| e.message()))
     }
 
     /// Why a key its owner's Vault lends may not go now, if it may not:
@@ -1170,7 +1236,9 @@ impl FragmentCell {
         // one named back as its placeholder in what goes back to the job
         // (`redact`, below), whatever is set meanwhile
         let mut filled: BTreeMap<String, String> = BTreeMap::new();
-        let mut lent = false;
+        let mut lent_vault = false;
+        let mut lent_conn = false;
+        let method_upper = f.method.to_ascii_uppercase();
         let names: Vec<String> = f.headers.values().flat_map(|v| placeholders(v)).map(str::to_string).chain(in_url.iter().cloned()).collect();
         // the life its run was let in as (`current_run`): each fill asks as
         // it, and a name deleted and made again meanwhile is asked nothing
@@ -1181,8 +1249,12 @@ impl FragmentCell {
         for name in names {
             if let std::collections::btree_map::Entry::Vacant(slot) = filled.entry(name) {
                 same_life("while its secrets were filled")?;
-                let (secret, was_lent) = self.fill(slot.key(), &url).await?;
-                lent |= was_lent;
+                let (secret, kind) = self.fill(slot.key(), run, &method_upper, &url, &f.headers).await?;
+                match kind {
+                    FillKind::Own => {}
+                    FillKind::VaultSecret => lent_vault = true,
+                    FillKind::Connection => lent_conn = true,
+                }
                 slot.insert(secret);
             }
         }
@@ -1240,6 +1312,20 @@ impl FragmentCell {
             }
             None => None,
         };
+        let to = if door.is_some() {
+            format!("https://{}/job{}", fragment_core::door::DOOR_HOST, url.path())
+        } else if lent_conn {
+            match &self.cfg.swap_upstream {
+                Some(upstream) => {
+                    headers.set("x-fragment-upstream-host", url.host_str().unwrap_or_default()).map_err(|e| permanent(e.to_string()))?;
+                    let query = url.query().map(|q| format!("?{q}")).unwrap_or_default();
+                    format!("{upstream}{}{query}", url.path())
+                }
+                None => url.as_str().to_string(),
+            }
+        } else {
+            url.as_str().to_string()
+        };
         let mut init = RequestInit::new();
         // A redirect comes back to the job as its 3xx: following it here
         // would skip the egress check for where it points.
@@ -1259,12 +1345,17 @@ impl FragmentCell {
             };
             init.with_body(Some(body));
         }
-        let to = if door.is_some() { format!("https://{}/job{}", fragment_core::door::DOOR_HOST, url.path()) } else { url.as_str().to_string() };
         same_life("before its fetch was sent")?;
-        // a lent key goes only while its link does not open it, decided in
-        // the turn it is sent: its owner's Vault was asked meanwhile
-        if lent {
+        // a lent key or connected account goes only while the app's boundary
+        // still holds, decided again in the turn it is sent (its owner's Vault
+        // / token provider was asked meanwhile)
+        if lent_vault {
             if let Some(why) = self.lends_not().map_err(|e| StepFail::Retry(e.public_message()))? {
+                return Err(permanent(why));
+            }
+        }
+        if lent_conn {
+            if let Some(why) = self.connection_lends_not().map_err(|e| StepFail::Retry(e.public_message()))? {
                 return Err(permanent(why));
             }
         }

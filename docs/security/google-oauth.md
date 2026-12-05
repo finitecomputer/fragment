@@ -185,12 +185,29 @@ What Settings shows is read from the grant, never from what was asked
   refreshes the access token with the same OAuth client.
 - **Who can get a token from Pipes:** anything holding the WorkOS API
   key. Only the cell reads that key, from Cloudflare Secrets Store
-  (`keys.rs`, `store::WORKOS_KEY`; docs/secrets.md). The cell asks Pipes
-  for a token in exactly three places:
-  - each swapped agent request (`cell/src/computer.rs:4126`,
+  (`keys.rs`, `store::WORKOS_KEY`; docs/secrets.md). The cell asks
+  token custody (`custody::token`: WorkOS Pipes on hosted, Vault on
+  self-hosted per FIN-883) for a token in exactly four places:
+  - each swapped agent request (`cell/src/computer/object.rs`,
     `connection_token`), only for an agent of the account's owner, not
     narrowed away from Google, and only while the connection is
     connected and not fenced by a disconnect;
+  - an owned private app's `job.fetch` through an explicit connected-account
+    lend (FIN-1101; `cell/src/jobs.rs` `lent_connection`, `cell/src/connections.rs`
+    `vend_for_app`), only when the person explicitly lent that exact account
+    to that exact app life (`npub`) under a placeholder `{{KEY}}`, the app
+    is `only_you` (members-only with zero guests and zero pending invites,
+    preserving Paul's Nov 1 owner-and-authorized-agents boundary), has no
+    `OthersWrote` or `Unmade` mark, the run was not invoked on another
+    person's behalf (`run.asker.is_none()`), the target URL and header
+    placement match Google's catalog hosts and `Authorization: Bearer {}`
+    placement (`crates/core/src/connection_lends.rs`), and the account is
+    connected and unfenced. The boundary and app life are re-checked after
+    token vending right before egress, and `secrets::redact` strips the
+    token from responses and errors so no token reaches app code, browser,
+    or logs. Revoking the lend (`DELETE /api/connections/{provider}/apps/{app}/{key}`),
+    disconnecting the account, deleting the app, or wiping the person ends
+    access immediately;
   - a disconnect, to revoke the grant (`connections.rs:446`,
     `revoke_grant`);
   - an account wipe's `connections` step, to revoke each grant
