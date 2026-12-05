@@ -749,10 +749,13 @@ impl Config {
         url::Url::parse(&self.platform_url).is_ok_and(|u| u.host_str().is_some_and(|h| h.eq_ignore_ascii_case(host)))
     }
 
-    /// Whether `host` is the suffix's own name. Past `is_platform_host`, it
-    /// is no one's: the platform is elsewhere.
+    /// Whether `host` is the suffix's own: its name, or its `www` (with a
+    /// branch's mark, as an address's host is: `www--<branch>`). Past
+    /// `is_platform_host`, it is no one's: the platform is elsewhere, and
+    /// the router sends it there. No address is one (`address_of_host`),
+    /// and none may be claimed (`FragmentCell::claim_address`).
     pub fn is_suffix(&self, host: &str) -> bool {
-        self.host_suffix.eq_ignore_ascii_case(host)
+        self.host_suffix.eq_ignore_ascii_case(host) || label_under(host, &self.host_suffix).is_some_and(|label| label.strip_suffix(self.host_label_suffix()) == Some("www"))
     }
 
     pub fn codestorage(&self) -> &CodeStorageConfig {
@@ -776,7 +779,7 @@ impl Config {
     /// A claimed address's label, in this deployment alone. A lookup in
     /// the registry still has to prove it names a fragment.
     pub fn address_of_host(&self, host: &str) -> Option<String> {
-        if self.is_platform_host(host) { return None; }
+        if self.is_platform_host(host) || self.is_suffix(host) { return None; }
         let label = label_under(host, &self.host_suffix)?;
         let name = label.strip_suffix(self.host_label_suffix())?;
         fragment_core::address::valid(name, self.host_label_suffix()).then(|| name.to_string())

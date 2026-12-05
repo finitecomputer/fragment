@@ -1426,7 +1426,7 @@ fn platform_origin(resp: Response, release: &str, cli_version: Option<&str>) -> 
 async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'static Config, url: Url) -> CellResult<Response> {
     let path = url.path().to_string();
     let host = url.host_str().filter(|h| !cfg.is_platform_host(h));
-    // the suffix's own name, with the platform elsewhere, is the platform's
+    // the suffix's own (its name, its www), with the platform elsewhere, is the platform's
     if host.is_some_and(|h| cfg.is_suffix(h)) {
         return moved(&format!("{}{}", cfg.platform(), path_and_query(&url)));
     }
