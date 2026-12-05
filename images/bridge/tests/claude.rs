@@ -694,7 +694,7 @@ async fn an_agents_model_and_effort_are_its_sessions_flags() {
     let (events, mut from_runtime) = tokio::sync::mpsc::channel(64);
     let (stop, shutdown) = tokio::sync::watch::channel(false);
     let (_hold, held) = tokio::sync::watch::channel(false);
-    let running = tokio::spawn(Box::new(claude).run(RuntimeIo { commands, events, shutdown, held, unquiet: Arc::new(std::sync::atomic::AtomicUsize::new(0)) }));
+    let running = tokio::spawn(Box::new(claude).run(RuntimeIo { commands, events, shutdown, held, unquiet: Arc::new(std::sync::atomic::AtomicUsize::new(0)), check_owner_only: None }));
     let settings = |model: Option<&str>, effort: Option<&str>| ClaudeSettings { model: model.map(str::to_string), effort: effort.map(str::to_string) };
     let mut replies = Vec::new();
     for (n, claude) in [settings(Some("haiku"), Some("low")), settings(Some("haiku"), Some("low")), settings(None, Some("high")), settings(None, None)].into_iter().enumerate() {
@@ -725,6 +725,7 @@ async fn an_agents_model_and_effort_are_its_sessions_flags() {
             disk: None,
             room: None,
             place: None,
+            owner_only: false,
         };
         to_runtime.send(Command::Start(Box::new(ts))).await.expect("the runtime runs");
         // bounded by `wait()`: its events until its end
@@ -1097,7 +1098,7 @@ async fn past_its_sessions_a_room_stops_an_idle_one_and_resumes_after() {
     let (events, mut from_runtime) = tokio::sync::mpsc::channel(64);
     let (stop, shutdown) = tokio::sync::watch::channel(false);
     let (_hold, held) = tokio::sync::watch::channel(false);
-    let running = tokio::spawn(Box::new(claude).run(RuntimeIo { commands, events, shutdown, held, unquiet: Arc::new(std::sync::atomic::AtomicUsize::new(0)) }));
+    let running = tokio::spawn(Box::new(claude).run(RuntimeIo { commands, events, shutdown, held, unquiet: Arc::new(std::sync::atomic::AtomicUsize::new(0)), check_owner_only: None }));
 
     let mut rooms: Vec<usize> = (0..=SESSIONS_MAX).collect();
     rooms.push(0);
@@ -1129,6 +1130,7 @@ async fn past_its_sessions_a_room_stops_an_idle_one_and_resumes_after() {
             disk: None,
             room: Some(format!("C{room:04}")),
             place: None,
+            owner_only: false,
         };
         to_runtime.send(Command::Start(Box::new(ts))).await.expect("the runtime runs");
         // bounded by `wait()`: its events until its end

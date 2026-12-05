@@ -205,16 +205,25 @@ pub const ROUTES: &[Route] = &[
         path: "/api/fragments",
         summary: "The signer's fragments, a row each.",
         auth: SIGNED,
-        params: &[Param {
-            name: "for",
-            at: ParamAt::Query,
-            required: false,
-            schema: shape::<String>,
-            doc: "An agent's: the identity it acts for. The rows are the fragments that identity holds a role on where the agent or its owner is a member, each with the role the agent acts with there, `owned` on that identity's own, and no `listed`.",
-        }],
+        params: &[
+            Param {
+                name: "for",
+                at: ParamAt::Query,
+                required: false,
+                schema: shape::<String>,
+                doc: "An agent's: the identity it acts for. The rows are the fragments that identity holds a role on where the agent or its owner is a member, each with the role the agent acts with there, `owned` on that identity's own, and no `listed`.",
+            },
+            Param {
+                name: "archived",
+                at: ParamAt::Query,
+                required: false,
+                schema: shape::<String>,
+                doc: "Pass `false` to exclude archived fragments server-side.",
+            },
+        ],
         request: None,
         answer: Answer::Json(ty::<FragmentList>()),
-        errors: &[Unauthenticated, Forbidden, RegistryUnavailable],
+        errors: &[Unauthenticated, Forbidden, InvalidRequest, RegistryUnavailable],
     },
     Route {
         operation: "fragments.watch",

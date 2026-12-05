@@ -739,23 +739,43 @@ fn proven_key(proof: &str, req: &Request, url: &Url, signer_key: &str) -> CellRe
 
 pub(crate) use json_response::{json_answer, json_passed};
 
+/// Optional `?archived=false` query flag: returns `true` when the caller asks
+/// to exclude archived fragments, `false` when omitted, and 400 on any other value.
+fn query_archived_false(url: &Url) -> CellResult<bool> {
+    let mut vals = url.query_pairs().filter(|(k, _)| k == "archived").map(|(_, v)| v.into_owned());
+    let Some(val) = vals.next() else {
+        return Ok(false);
+    };
+    if vals.next().is_some() || val != "false" {
+        return Err(CellError::invalid("archived must be false when named: ?archived=false"));
+    }
+    Ok(true)
+}
+
 /// `GET /api/fragments?for=<asker>`, signed by an agent: the fragments it
 /// reaches for whom it names (docs/cloudflare-v1.md, R17; today only its
 /// owner, see `acting_for`): the asker's, where the
 /// agent or its owner is in too, each with the role the agent acts with
 /// there (`permit::listed_role`). A call decides again, live.
-async fn reachable(env: &Env, agent: &Signed, asker: &str) -> CellResult<FragmentList> {
+async fn reachable(env: &Env, agent: &Signed, asker: &str, active_only: bool) -> CellResult<FragmentList> {
     let owner = agent.owner.as_deref().ok_or_else(|| CellError::host("an agent without an owner"))?;
     let list = principal::calls::List::default();
     let lists = futures_util::future::join3(principal::ask(env, asker, &list), principal::ask(env, &agent.id, &list), principal::ask(env, owner, &list));
     let (askers, own, owners) = lists.await;
-    let roles = |l: FragmentList| -> HashMap<String, Role> { l.fragments.into_iter().map(|f| (f.name, f.role)).collect() };
-    let (own, owners) = (roles(own?), roles(owners?));
-    let fragments = askers?
+    let (askers, own_list, owners_list) = (askers?, own?, owners?);
+    let owner_archived: std::collections::HashSet<&str> = if active_only && asker == owner {
+        owners_list.fragments.iter().filter(|f| f.archived).map(|f| f.name.as_str()).collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+    let own: HashMap<&str, Role> = own_list.fragments.iter().map(|f| (f.name.as_str(), f.role)).collect();
+    let owners: HashMap<&str, Role> = owners_list.fragments.iter().map(|f| (f.name.as_str(), f.role)).collect();
+    let fragments = askers
         .fragments
         .into_iter()
+        .filter(|f| !owner_archived.contains(f.name.as_str()))
         .filter_map(|f| {
-            let cap = permit::Cap { agent: own.get(&f.name).copied(), owner: owners.get(&f.name).copied() };
+            let cap = permit::Cap { agent: own.get(f.name.as_str()).copied(), owner: owners.get(f.name.as_str()).copied() };
             // the asker's own view (their search's preview and unread, their
             // archiving and their dock) stays theirs, as do the listed
             // records their role reads: the agent's capped role may read less
@@ -1510,11 +1530,17 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
         }
         (Method::Get, ["api", "fragments"]) => {
             let principal = signer_for(env, &req, &url, &[]).await?;
+            let active_only = query_archived_false(&url)?;
             if let Some(asker) = &principal.acting_for {
-                return json_answer(&reachable(env, &principal, asker).await?);
+                return json_answer(&reachable(env, &principal, asker, active_only).await?);
             }
             // the list says what this signer's messages carry (`uploads_for`)
             let list = crate::principal::calls::List { agent: principal.identity.kind == IdentityKind::Agent };
+            if active_only {
+                let mut answer = crate::principal::ask(env, &principal.id, &list).await?;
+                answer.fragments.retain(|f| !f.archived);
+                return json_answer(&answer);
+            }
             crate::principal::pass(env, &principal.id, &list).await
         }
         // the signer's own view of a fragment of theirs (principal.rs): it
