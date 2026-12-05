@@ -428,11 +428,14 @@ impl Call for Whose {
 }
 
 /// The finite.computer move's routine (migrations.rs), appended to this
-/// agent fragment's own `tasks` once by its `key` (runs_on.rs `move_routine`).
+/// agent fragment's own `tasks` once by its `key` (runs_on.rs `move_routine`),
+/// naming the chat its Yes named, if any (FIN-702).
 #[derive(Serialize, Deserialize)]
 pub(crate) struct Routine {
     pub key: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chat: Option<String>,
 }
 
 impl Call for Routine {

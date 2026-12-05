@@ -68,12 +68,13 @@ export function createConnections({ api, el, section, named, seg, computer, getA
     return go;
   }
   // The accesses a connection offers (`accesses`): read only and read and
-  // write, or, where its provider has no read-only scope, read and write
-  // alone, the account's own permissions its limit.
+  // write, read and write alone (where its provider has no read-only scope),
+  // or read only alone (where the platform only reads).
   const offered = (p) => p.accesses ?? ["read", "write"];
-  // an account's access to connect it again with: its own, else the one
-  // its row offers, else read only (the lesser)
-  const accessFor = (p, access) => access ?? (offered(p).length === 1 ? offered(p)[0] : "read");
+  const offers = (p, access) => offered(p).includes(access);
+  // an account's access to connect it again with: its own (if still offered),
+  // else the one its row offers, else read only (the lesser)
+  const accessFor = (p, access) => (access && offers(p, access) ? access : offered(p).length === 1 ? offered(p)[0] : "read");
   // A connect for each access the person may pick, read only and read and
   // write (the platform never picks for them): `verb` and the access in
   // words, each its own press (its window opened by that press); of a row
@@ -179,16 +180,16 @@ export function createConnections({ api, el, section, named, seg, computer, getA
         list.append(item);
         continue;
       }
-      // connected again as it was, or, its access unknown, as the person picks
-      if (a.state !== "connected") actions.append(...(a.access ? [connectButton(p, "Connect again", said, { account: a.id, access: a.access })] : accessButtons(p, "Connect again", said, { account: a.id })));
+      // connected again as it was (if still offered), or as the person picks
+      if (a.state !== "connected") actions.append(...(a.access && offers(p, a.access) ? [connectButton(p, "Connect again", said, { account: a.id, access: a.access })] : accessButtons(p, "Connect again", said, { account: a.id })));
       if (a.state === "connected" && a.missing?.length) {
         const again = connectButton(p, "Reconnect to add", said, { account: a.id, access: accessFor(p, a.access) });
         again.dataset.action = "reconnect";
         actions.append(again);
         details.push(notAllowed(p, a.missing));
       }
-      if (a.state === "connected" && a.access === "read") actions.append(allowChanges(p, said, { account: a.id }));
-      if (a.state === "connected" && a.access === "write") details.push(readOnlyHow());
+      if (a.state === "connected" && a.access === "read" && offers(p, "write")) actions.append(allowChanges(p, said, { account: a.id }));
+      if (a.state === "connected" && a.access === "write" && offers(p, "read")) details.push(readOnlyHow());
       if (a.state === "connected" && theirs.length >= 2 && !a.default) {
         const setDef = el("button", "quiet", "Make default");
         setDef.type = "button";
@@ -662,10 +663,10 @@ export function createConnections({ api, el, section, named, seg, computer, getA
       return a;
     };
     // Connect, read only or read and write, as the person picks; connected
-    // again as it was where its access is known
+    // again as it was where its access is known and still offered
     if (p.kind === "connection" && p.state !== "connected" && !(several && p.accounts.some((a) => !a.disconnecting))) {
       const again = p.state === "needs_reauthorization";
-      actions.append(...(again && p.access ? [connectButton(p, "Connect again", said, { access: p.access })] : accessButtons(p, again ? "Connect again" : "Connect", said)));
+      actions.append(...(again && p.access && offers(p, p.access) ? [connectButton(p, "Connect again", said, { access: p.access })] : accessButtons(p, again ? "Connect again" : "Connect", said)));
       if (p.install) details.push(install());
       details.push(said);
     }
@@ -686,12 +687,12 @@ export function createConnections({ api, el, section, named, seg, computer, getA
       actions.append(again);
       details.push(notAllowed(p, p.missing), said);
     }
-    // read only: Allow changes; read and write: how to go back
-    if (!several && p.kind === "connection" && p.state === "connected" && p.access === "read") {
+    // read only: Allow changes (when write is offered); read and write: how to go back (when read is offered)
+    if (!several && p.kind === "connection" && p.state === "connected" && p.access === "read" && offers(p, "write")) {
       actions.append(allowChanges(p, said));
       if (!details.includes(said)) details.push(said);
     }
-    if (!several && p.kind === "connection" && p.state === "connected" && p.access === "write") details.push(readOnlyHow());
+    if (!several && p.kind === "connection" && p.state === "connected" && p.access === "write" && offers(p, "read")) details.push(readOnlyHow());
     if (!several && p.kind === "connection" && p.state !== "not_connected") {
       const off = disconnectButton(p, said);
       const press = off.onclick;
@@ -877,7 +878,7 @@ export function createConnections({ api, el, section, named, seg, computer, getA
 }
 
 // Home reads and writes share the agent.json writer with model settings.
-export function createAgentHomes({ el, icon, named, actionLine, settingLabel, modelOption, savePick, agents, chats, own, labelOf, byName, titleOf, agentsOwnChat, agentJson, writeAgentJson, renderChats, readDoor = async () => null, now = () => Date.now() }) {
+export function createAgentHomes({ el, icon, named, actionLine, settingLabel, modelOption, savePick, agents, chats, own, labelOf, byName, titleOf, agentsOwnChat, agentJson, writeAgentJson, renderChats, readDoor = async () => null, onHomeChange = () => {}, now = () => Date.now() }) {
   // An agent's SimpleX chat: the person's chat labelled `<label>-simplex`,
   // which the agent's computer makes for them as its SimpleX is linked, and
   // which mirrors their SimpleX app both ways (docs/bridge.md, "SimpleX").
@@ -936,6 +937,7 @@ export function createAgentHomes({ el, icon, named, actionLine, settingLabel, mo
       doorLooks.set(agent, { ...look, at: now() });
       renderChats();
       paintHomes();
+      onHomeChange();
     });
   }
   function forgetDoors() {
@@ -1006,10 +1008,42 @@ export function createAgentHomes({ el, icon, named, actionLine, settingLabel, mo
     homes.set(agent, home === "simplex" ? "simplex" : "chat");
     renderChats();
     paintHomes();
+    onHomeChange();
   }
   // the chat an agent's home names: its SimpleX chat when picked and there,
   // else its own chat
   const homeChatOf = (agent) => (homes.get(agent) === "simplex" && simplexHomeOf(agent)) || agentsOwnChat(agent);
+  // ---- the chats a move's import runs in (FIN-702), each with the agent
+  // in it (a chat of its label an earlier agent left is none). ----
+  const inIt = (agent, f) => {
+    const id = [...agents().values()].find((a) => a.fragment === agent)?.identity;
+    return !!f && !!id && (f.agents ?? []).includes(id);
+  };
+  const ownChatOf = (agent) => chats().find((f) => own(f) && labelOf(f.name) === `${labelOf(agent)}-chat` && inIt(agent, f)) ?? null;
+  // Where a routine of `agent`'s naming no chat runs now, as its bridge
+  // homes one (`driver.rs` `home_of`): its home chat, once its home is
+  // known (read from agent.json while unknown) and, a SimpleX home, its
+  // door found or found to be none; null until then, and while a look
+  // that failed is asked again, never a guess. A move whose Yes named no
+  // chat ran there. Each answer draws `/move` again (`onHomeChange`).
+  const routineChatOf = (agent) => {
+    if (!homes.has(agent)) {
+      if (own(byName(agent) ?? {})) readHome(agent);
+      return null;
+    }
+    if (homes.get(agent) === "simplex") {
+      lookForDoor(agent);
+      const look = doorLooks.get(agent);
+      if (!look || look.failed || looking.has(agent)) return null;
+      const door = look.door ? (chats().find((f) => f.name === look.door) ?? null) : null;
+      const sx = (inIt(agent, door) ? door : null) ?? simplexChatOf(agent);
+      if (sx) return sx;
+    }
+    return ownChatOf(agent);
+  };
+  // The chat a Yes into `agent`, one of the person's, names for its import
+  // to run in: its own chat (`<label>-chat`), else where its routines run.
+  const moveChatOf = (agent) => ownChatOf(agent) ?? routineChatOf(agent);
   function homeMark(f) {
     const agent = [...agents().values()].find((a) => homes.has(a.fragment) && homeChatOf(a.fragment)?.name === f.name)?.fragment;
     if (!agent) return [];
@@ -1091,7 +1125,7 @@ export function createAgentHomes({ el, icon, named, actionLine, settingLabel, mo
     pick.dataset.read = "1";
   }
   const paintHomes = () => document.querySelectorAll("select[data-home-for]").forEach(paintHome);
-  return { chatTitle, homeMark, loadHomes, homePicker, paintHomes, setHome, simplexChatOf, forgetDoors };
+  return { chatTitle, moveChatOf, routineChatOf, homeMark, loadHomes, homePicker, paintHomes, setHome, simplexChatOf, forgetDoors };
 }
 
 // The computer port UI owns its frame-message listener and origin checks.

@@ -7,6 +7,28 @@ unfinished design, not debt. From 2026-12-02, a PR that adds or changes
 an entry for code kept for older releases, moves or rollbacks also names
 the date by which it goes (AGENTS.md, "Rules and approvals").
 
+## A move's chat is a meta row
+
+- **Shortcut:** the chat a move's Yes named for its import (FIN-702) is
+  kept in the Migrations object's `meta`, `chat:<old>`, not in a `chat`
+  column of `moves` (cell/src/migrations.rs `chat_key`). A Yes that binds
+  its agent writes it (or lets one go) in its transaction; a move that
+  lets its agent go, or is forgotten, lets it go; the routine reads it,
+  letting go one that holds the import no more, and the offer reads it.
+- **Why:** a Migrations step would have the object refuse the release
+  before, and production keeps its rollback (docs/MODEL.md, "Schemas").
+  The release before reads no such row: its routines name no chat and
+  run in the agent's home, and its `/move` opens the agent's own chat,
+  as before this release.
+- **Risk:** a move forgotten under the release before (a rollback) leaves
+  its row behind: a move listed again under that old id names that chat
+  in its offer until its Yes writes or lets it go, and nothing opens it
+  meanwhile (an askable row has no Open chat).
+- **Delete when:** the next Migrations step that makes its release
+  forward only lands, and by 2027-03-31 with a step of its own if none
+  has. That step adds `moves.chat`, copies each `chat:<old>` row into it
+  and deletes them, and `chat_key` goes.
+
 ## The root lock's ws is newer than miniflare asks for
 
 - **Shortcut:** `package.json`'s `overrides` holds `ws` at 8.23.0 under
@@ -98,16 +120,16 @@ the date by which it goes (AGENTS.md, "Rules and approvals").
   mail fake (`FRAGMENT_MAIL_URL`). A self-hosted node has no mailer: celld
   binds `EMAIL` with workerd's class and every send rejects
   (`E_NO_MAILER`, "this node has no mailer"), which the cell takes as any
-  failed send (`upstream_failed`). An invite to someone new is refused and
-  not kept; a key's or an export's mail is logged as failed; an org's
-  `mailed` and a trial's send say it was not sent. Paul, 2026-10-22: not
-  solved in this pass.
-- **Risk:** on a self-hosted box, people new to it cannot be invited by
-  mail, and nothing mailed reaches anyone. Whether a box with no mailer
-  should still make invites is a product rule, its own PR.
+  failed send (`upstream_failed`). A deployment with no `mail_from` (a
+  box) keeps an invite by email unmailed, among its person's notices; a
+  key's or an export's mail is logged as failed; an org's `mailed` and a
+  trial's send say it was not sent. Paul, 2026-10-22: not solved in this
+  pass.
+- **Risk:** on a self-hosted box, nothing mailed reaches anyone: an
+  invitee learns of an invite only when they next sign in, and no one is
+  mailed when a key is added to their account.
 - **Delete when:** celld relays mail for its node (SMTP, or a company's
-  relay, behind the same binding: its `SendEmail`'s seam), or that product
-  rule lands.
+  relay, behind the same binding: its `SendEmail`'s seam; FIN-1076).
 
 ## A self-hosted box signs in through WorkOS's surface
 

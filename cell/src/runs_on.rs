@@ -587,13 +587,18 @@ impl FragmentCell {
         Ok(Reach { kind: self.kind()?, reach: sharing.reach, beyond: sharing.beyond(), shared })
     }
 
-    /// The finite.computer move's routine (`Routine`), with no chat,
-    /// as a join's notice is; nothing when it declares no postable `tasks`.
+    /// The finite.computer move's routine (`Routine`), as a join's notice
+    /// is; nothing when it declares no postable `tasks`.
     pub(crate) async fn move_routine(&self, r: Routine) -> CellResult<()> {
         if self.declared_channel(TASKS)?.is_none_or(|d| d.post.is_none()) {
             return Ok(());
         }
-        let routine = json!({ "kind": "routine", "text": r.text });
+        // in the chat its Yes named, whatever its home; naming none, its
+        // computer runs it in its home as it fires
+        let routine = match r.chat {
+            Some(chat) => json!({ "kind": "routine", "text": r.text, "chat": chat }),
+            None => json!({ "kind": "routine", "text": r.text }),
+        };
         // its owner's ask: they said yes to the move's offer
         let owner = self.must(MetaKey::Owner)?;
         self.append_own(TASKS, &routine, &r.key, Some(&owner)).await?;

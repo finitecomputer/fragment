@@ -1698,6 +1698,14 @@ async fn boot_main() {
     trust_ca();
     let home = home();
     let ids = hermes_ids();
+    // The browser locks the last life left in the saved profiles go before
+    // anything here can start a browser (desktop.rs, `unlock_saved`).
+    for (profile, unlocked) in desktop::unlock_saved(Path::new("/data"), &desktop::saved_browsers(), Path::new("/proc")) {
+        match unlocked {
+            Ok(lock) => ev!("boot.browser_unlocked", { "profile": profile, "lock": lock }),
+            Err(e) => ev!("boot.browser_unlock_failed", { "profile": profile, "error": e }),
+        }
+    }
     // the agents' Python environment, made or mended beside the start
     tokio::task::spawn_blocking(move || python_env(ids));
     let api = Api::new(&env("FRAGMENT_API").unwrap_or_else(|| "http://api.fragment.internal".into())).unwrap_or_else(|e| fail(&e));

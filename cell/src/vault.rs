@@ -51,6 +51,8 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
 
+pub(crate) mod held;
+
 use fragment_core::catalog::Kind;
 use fragment_core::own_signin;
 use fragment_core::vault::{self as rules, LifeUse, Placing};
@@ -510,8 +512,11 @@ pub struct VaultCell {
     schema: crate::schema::Schema,
     wiped: Cell<bool>,
     /// Its state as JavaScript has it, for what workers-rs binds no way to
-    /// (`storage.kv`: its asks).
+    /// (`storage.kv`: its asks, and its held connections).
     raw: JsValue,
+    /// The held connections a refresh or a disconnect is under way for, and
+    /// those whose last refresh failed (held.rs).
+    refreshing: held::Refreshing,
 }
 
 /// An ask as its person's Vault keeps it: the key `ask:<id>` of the
@@ -539,7 +544,7 @@ impl DurableObject for VaultCell {
         let schema = crate::schema::Schema::start(&raw, sql.clone(), &fragment_core::migrate::VAULT, &state.id().to_string());
         let wiped = schema.wiped(&sql);
         let cfg = Config::from_env(&env);
-        VaultCell { state, env, cfg, schema, wiped: Cell::new(wiped), raw }
+        VaultCell { state, env, cfg, schema, wiped: Cell::new(wiped), raw, refreshing: Default::default() }
     }
 
     async fn fetch(&self, req: Request) -> Result<Response> {
@@ -576,12 +581,19 @@ impl VaultCell {
         // any it still keeps, before anything reads it
         if self.wiped.get() {
             self.forget_asks()?;
+            self.forget_held()?;
         }
         // a wipe ends a vault that refuses its schema too
         if let Some(route) = path.strip_prefix("/wipe/") {
             // only a wipe's orchestrator sets the header (routed.rs `marker`)
             if req.headers().get(crate::wipe::WIPE_HEADER)?.is_none() {
                 return Err(CellError::new(ErrorCode::NotFound, format!("no route /wipe/{route}")));
+            }
+            // the grants its wipe set aside, for its connections step to
+            // revoke and delete (held.rs `wiped`)
+            if let Some(rest) = route.strip_prefix("held/") {
+                let rest: Vec<&str> = rest.split('/').collect();
+                return Ok(Response::from_bytes(self.wiped(&rest, &req.bytes().await?).await?.into_bytes())?);
             }
             return Ok(Response::from_bytes(self.wipe(route)?.into_bytes())?);
         }
@@ -590,6 +602,7 @@ impl VaultCell {
         }
         self.schema.ready()?;
         let answer = match path.trim_start_matches('/').split('/').collect::<Vec<_>>()[..] {
+            ["vault", "held", ref rest @ ..] => self.held(rest, &req.bytes().await?).await?,
             ["vault", "put", name] => self.put(name, &crate::json_body(&req.bytes().await?)?, None, None, None).await?,
             ["vault", "handoff", name] => {
                 let HandOff(receipt, put) = crate::json_body(&req.bytes().await?)?;
@@ -1431,22 +1444,29 @@ impl VaultCell {
     }
     /// A wipe's calls (docs/api.md, Operators; wipe.rs): `view` →
     /// `{wiped, held}`; `end` → `{wiped, held}`: every table made again
-    /// empty, with the row that says it was wiped, and every ask it keeps
-    /// deleted, in one step. Again, it changes nothing.
+    /// empty, with the row that says it was wiped, every ask it keeps
+    /// deleted, and its held connections set aside for the wipe's
+    /// connections step, in one step. Again, it changes nothing.
     fn wipe(&self, route: &str) -> CellResult<String> {
         // a secret, an own key, or an ask kept: a vault that refuses its
         // schema may be one from before its own keys' step, with no such
         // table (Codex, #1345)
         let held = || -> CellResult<bool> {
             let own = self.rows("SELECT provider FROM own_keys WHERE sealed IS NOT NULL LIMIT 1", vec![]).is_ok_and(|r| !r.is_empty());
-            Ok(own || !self.rows("SELECT name FROM secrets LIMIT 1", vec![])?.is_empty() || !js::kv_list(&self.raw, ASK_KEY)?.is_empty())
+            Ok(own || !self.rows("SELECT name FROM secrets LIMIT 1", vec![])?.is_empty() || !js::kv_list(&self.raw, ASK_KEY)?.is_empty() || self.holds_held()?)
         };
         match route {
             "view" => Ok(format!("{{\"wiped\":{},\"held\":{}}}", self.wiped.get(), held()?)),
             "end" => {
                 let had = held()?;
+                // its held connections set aside first, out of every use,
+                // for the wipe's connections step to revoke at their
+                // providers and delete (held.rs `set_aside`): so a wipe cut
+                // between the two never forgets one unrevoked as a wiped
+                // Vault's next request would; then its tables, and its asks
+                // (kept apart from them), in the same turn
+                self.set_aside()?;
                 self.wipe_tables()?;
-                // its asks too, kept apart from its tables, in the same turn
                 self.forget_asks()?;
                 assert!(!held()?, "a wiped vault holds nothing");
                 Ok(format!("{{\"wiped\":true,\"held\":{had}}}"))

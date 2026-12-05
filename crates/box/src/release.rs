@@ -17,7 +17,8 @@
 //! `previous` the one before it: `activate` makes a release current,
 //! `rollback` makes the previous one current again. Neither touches the
 //! box's data, which lives in its state directory (config.rs), never in a
-//! release.
+//! release. Each writes the engine's list of the current release's images
+//! (`TrustList`) before it switches.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -32,6 +33,18 @@ pub const MANIFEST: &str = "release.json";
 pub const FILES_MAX: usize = 20_000;
 /// The manifest at most.
 pub const MANIFEST_BYTES_MAX: u64 = 8 << 20;
+/// The images a release names its engine's trust in at most (the agents'
+/// image is one; sandcastle reads 256).
+pub const TRUSTED_MAX: usize = 16;
+/// Where the box's engine reads the current release's images
+/// (sandcastle's `trusted_images`, its engine.json; install.md Step 4).
+pub const TRUSTED_IMAGES: &str = "/etc/sandcastle/release-images.json";
+
+/// Whether `id` is an image's id as the engine computes it: its config's
+/// digest, `sha256:<64 hex>`.
+pub fn valid_image_id(id: &str) -> bool {
+    id.strip_prefix("sha256:").is_some_and(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
+}
 
 /// Whether `version` names a release: a release id
 /// (`fragment_core::release::valid`) that starts with a letter or digit, so
@@ -66,6 +79,15 @@ pub struct Manifest {
     /// rolled back to, but runs only with a config's `computer_image`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub computer_image: Option<String>,
+    /// The images whose root disk the box's engine builds on its own host,
+    /// not in a build VM (sandcastle's trusted images, its trust.rs): each
+    /// an id (`valid_image_id`), the config digest of the agents' image for
+    /// this release's architecture, read from the image itself by `box
+    /// pack`. A build VM is nested on a Mac's box: the agents' image took
+    /// about 29 minutes there. Empty in a release packed before, and in one
+    /// whose image the engine already holds (`celld-image:`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_images: Vec<String>,
     /// Every file it holds, by its path under the release, and its SHA-256.
     pub files: BTreeMap<String, String>,
 }
@@ -89,6 +111,10 @@ impl Release {
         anyhow::ensure!(manifest.files.len() <= FILES_MAX, "{}: past {FILES_MAX} files", path.display());
         if let Some(image) = &manifest.computer_image {
             anyhow::ensure!(crate::config::pinned_reference(image), "{}: its computer_image {image:?} is no reference pinned by its digest", path.display());
+        }
+        anyhow::ensure!(manifest.trusted_images.len() <= TRUSTED_MAX, "{}: past {TRUSTED_MAX} trusted images", path.display());
+        if let Some(id) = manifest.trusted_images.iter().find(|id| !valid_image_id(id)) {
+            bail!("{}: its trusted image {id:?} is no image id (`sha256:<64 hex>`)", path.display());
         }
         Ok(Release { dir, manifest })
     }
@@ -154,6 +180,57 @@ pub fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) -> Resu
     Ok(())
 }
 
+/// The engine's list of the images of the releases a prefix keeps
+/// (`TRUSTED_IMAGES`): `{"images": ["sha256:…"]}`, the current release's
+/// and the previous one's, so a rollback either way, by either release's
+/// binary, finds its image trusted. The engine reads it only when it, and
+/// each directory above it, is root's and writable by root alone, as
+/// `activate` and `rollback` write it, run as root; it reads it as each
+/// build starts, so a new list needs no restart.
+pub struct TrustList(pub PathBuf);
+
+impl TrustList {
+    /// Replaces the list with `ids` in one step (a file beside it, synced,
+    /// renamed over it), mode 0644, so the engine reads one list or the
+    /// other, never part of one.
+    pub fn write(&self, ids: &[String]) -> Result<()> {
+        use std::io::Write as _;
+        use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+        let path = &self.0;
+        let dir = path.parent().context("the list has a directory")?;
+        let name = path.file_name().and_then(|n| n.to_str()).context("the list has a file name")?;
+        // a name of this write's own: another write never takes it over
+        let tmp = dir.join(format!(".{name}.{}.new", fragment_devstack::random_hex(8)));
+        let wrote = (|| -> std::io::Result<()> {
+            let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o644).open(&tmp)?;
+            // the mode as named, whatever the umask took from it
+            f.set_permissions(fs::Permissions::from_mode(0o644))?;
+            f.write_all(&serde_json::to_vec(&serde_json::json!({ "images": ids })).map_err(std::io::Error::other)?)?;
+            f.sync_all()?;
+            fs::rename(&tmp, path)?;
+            fs::File::open(dir)?.sync_all()
+        })();
+        if let Err(e) = wrote {
+            let _ = fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("write {} (the engine's list of the release's images; activate and rollback run as root: sudo)", path.display()));
+        }
+        Ok(())
+    }
+}
+
+/// What the engine's list names for a prefix whose current release is
+/// `current` and previous one `previous`: the current's images, then the
+/// previous one's not among them.
+fn trusted(current: Option<&Release>, previous: Option<&Release>) -> Vec<String> {
+    let mut ids: Vec<String> = vec![];
+    for id in current.into_iter().chain(previous).flat_map(|r| &r.manifest.trusted_images) {
+        if !ids.contains(id) {
+            ids.push(id.clone());
+        }
+    }
+    ids
+}
+
 /// Where releases are kept: `<prefix>/releases/<version>`, with
 /// `<prefix>/current` and `<prefix>/previous` naming two of them.
 pub struct Prefix(pub PathBuf);
@@ -191,19 +268,54 @@ impl Prefix {
         Ok(())
     }
 
+    /// One `activate` or `rollback` at a time on a prefix: another is
+    /// refused while this is held, never waited on. A process started while
+    /// it is held holds it too, until its exec: so no test beside these
+    /// starts one (crates/box/tests/egress.rs, FIN-1061).
+    fn lock(&self) -> Result<fs::File> {
+        let f = fs::File::open(&self.0).with_context(|| format!("open {}", self.0.display()))?;
+        match f.try_lock() {
+            Ok(()) => Ok(f),
+            Err(fs::TryLockError::WouldBlock) => bail!("another activate or rollback is running on {}: run this again once it is done", self.0.display()),
+            Err(fs::TryLockError::Error(e)) => Err(e).with_context(|| format!("lock {}", self.0.display())),
+        }
+    }
+
+    /// Writes the engine's list as `ids`, then makes the switches; when
+    /// either fails, the list it replaced goes back (`before`), so it
+    /// names the releases that are current and previous whatever ends it.
+    fn switch(&self, trust: &TrustList, before: &[String], ids: &[String], switches: impl FnOnce() -> Result<()>) -> Result<()> {
+        let done = trust.write(ids).and_then(|()| switches());
+        if done.is_err() {
+            let _ = trust.write(before);
+        }
+        done
+    }
+
     /// Makes `release` (verified) the current one, the one it replaces the
-    /// previous. What it says: the change, and whether going back to the
-    /// one before will be possible.
-    pub fn activate(&self, release: &Release) -> Result<String> {
+    /// previous, the engine's list (`trust`) their images first. What it
+    /// says: the change, and whether going back to the one before will be
+    /// possible.
+    pub fn activate(&self, release: &Release, trust: &TrustList) -> Result<String> {
         release.verify()?;
+        let _lock = self.lock()?;
         let current = self.named("current")?;
+        // a previous release removed by hand (its link left dangling) names
+        // nothing: this activation replaces the link with the current one
+        let previous = self.named("previous").ok().flatten();
+        let before = trusted(current.as_ref(), previous.as_ref());
         if let Some(c) = &current {
             if c.dir == release.dir {
+                self.switch(trust, &before, &before, || Ok(()))?;
                 return Ok(format!("{} is current already", release.manifest.version));
             }
-            self.point("previous", &c.manifest.version)?;
         }
-        self.point("current", &release.manifest.version)?;
+        self.switch(trust, &before, &trusted(Some(release), current.as_ref()), || {
+            if let Some(c) = &current {
+                self.point("previous", &c.manifest.version)?;
+            }
+            self.point("current", &release.manifest.version)
+        })?;
         Ok(match current {
             None => format!("{} is current", release.manifest.version),
             Some(c) if c.manifest.schema == release.manifest.schema => format!("{} is current; {} is previous, and `fragment-box rollback` goes back to it", release.manifest.version, c.manifest.version),
@@ -218,7 +330,8 @@ impl Prefix {
     /// previous: refused when there is none, or when their schemas differ
     /// (an object that ran the newer steps refuses the older code; restore
     /// the backup taken before the upgrade instead).
-    pub fn rollback(&self) -> Result<String> {
+    pub fn rollback(&self, trust: &TrustList) -> Result<String> {
+        let _lock = self.lock()?;
         let current = self.named("current")?.context("no release is current: nothing to go back from")?;
         let previous = self.named("previous")?.context("no release is previous: nothing to go back to")?;
         anyhow::ensure!(
@@ -232,8 +345,13 @@ impl Prefix {
             previous.manifest.version
         );
         previous.verify()?;
-        self.point("current", &previous.manifest.version)?;
-        self.point("previous", &current.manifest.version)?;
+        // the same two releases, swapped: the same list, written again in
+        // case a release from before lists left it short
+        let ids = trusted(Some(&previous), Some(&current));
+        self.switch(trust, &ids, &ids, || {
+            self.point("current", &previous.manifest.version)?;
+            self.point("previous", &current.manifest.version)
+        })?;
         Ok(format!("{} is current again; {} is previous", previous.manifest.version, current.manifest.version))
     }
 }
@@ -249,7 +367,16 @@ mod tests {
         fs::write(dir.join("bin/celld"), format!("celld of {version}")).unwrap();
         let mut files = BTreeMap::new();
         walk(&dir, &dir, &mut files).unwrap();
-        let manifest = Manifest { version: version.into(), commit: "c".repeat(40), arch: "x86_64".into(), schema: schema.into(), celld: "celld 0.6.3".into(), computer_image: Some(format!("ghcr.io/finitecomputer/fragment-hermes@sha256:{}", "a".repeat(64))), files };
+        let manifest = Manifest {
+            version: version.into(),
+            commit: "c".repeat(40),
+            arch: "x86_64".into(),
+            schema: schema.into(),
+            celld: "celld 0.6.3".into(),
+            computer_image: Some(format!("ghcr.io/finitecomputer/fragment-hermes@sha256:{}", "a".repeat(64))),
+            trusted_images: vec![image_id(version)],
+            files,
+        };
         fs::write(dir.join(MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
         Release::at(&dir).unwrap()
     }
@@ -260,37 +387,141 @@ mod tests {
         fs::canonicalize(dir).unwrap()
     }
 
+    /// The image id a test release of `version` names.
+    fn image_id(version: &str) -> String {
+        use sha2::Digest as _;
+        format!("sha256:{:x}", sha2::Sha256::digest(version.as_bytes()))
+    }
+
+    /// The engine's list in `root`'s own `etc/`.
+    fn trust_list(root: &Path) -> TrustList {
+        fs::create_dir_all(root.join("etc")).unwrap();
+        TrustList(root.join("etc/release-images.json"))
+    }
+
+    /// What the list names, and its mode.
+    fn listed(trust: &TrustList) -> (Vec<String>, u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let v: serde_json::Value = serde_json::from_slice(&fs::read(&trust.0).unwrap()).unwrap();
+        assert_eq!(v.as_object().unwrap().len(), 1, "the images, and nothing else: {v}");
+        let ids = v["images"].as_array().unwrap().iter().map(|i| i.as_str().unwrap().to_string()).collect();
+        (ids, fs::metadata(&trust.0).unwrap().permissions().mode() & 0o7777)
+    }
+
     /// Goal: activating a release makes it current and the one before
     /// previous; rolling back swaps them; activating the current one again
-    /// changes nothing. Replay: a second rollback goes forward again.
+    /// changes nothing. The engine's list names the current release's
+    /// images and the previous one's at each step, mode 0644. Replay: a
+    /// second rollback goes forward again.
     #[test]
     fn activate_then_roll_back() {
         let root = scratch();
         let prefix = Prefix(root.clone());
+        let trust = trust_list(&root);
         let a = release(&root, "a1", "s1");
         let b = release(&root, "b2", "s1");
-        assert_eq!(prefix.activate(&a).unwrap(), "a1 is current");
-        assert!(prefix.rollback().unwrap_err().to_string().contains("no release is previous"));
-        assert!(prefix.activate(&b).unwrap().contains("`fragment-box rollback` goes back to it"));
+        assert_eq!(prefix.activate(&a, &trust).unwrap(), "a1 is current");
+        assert_eq!(listed(&trust), (vec![image_id("a1")], 0o644));
+        assert!(prefix.rollback(&trust).unwrap_err().to_string().contains("no release is previous"));
+        assert!(prefix.activate(&b, &trust).unwrap().contains("`fragment-box rollback` goes back to it"));
         assert_eq!(prefix.named("current").unwrap().unwrap().manifest.version, "b2");
-        assert_eq!(prefix.activate(&b).unwrap(), "b2 is current already");
+        assert_eq!(listed(&trust).0, vec![image_id("b2"), image_id("a1")]);
+        assert_eq!(prefix.activate(&b, &trust).unwrap(), "b2 is current already");
         assert_eq!(prefix.named("previous").unwrap().unwrap().manifest.version, "a1", "unchanged by activating the current again");
-        assert_eq!(prefix.rollback().unwrap(), "a1 is current again; b2 is previous");
+        assert_eq!(prefix.rollback(&trust).unwrap(), "a1 is current again; b2 is previous");
+        assert_eq!(listed(&trust), (vec![image_id("a1"), image_id("b2")], 0o644), "both releases still, so either way needs no new trust");
         assert_eq!(fs::read_link(root.join("current")).unwrap(), Path::new("releases/a1"), "relative: the prefix moves whole");
-        assert_eq!(prefix.rollback().unwrap(), "b2 is current again; a1 is previous");
+        assert_eq!(prefix.rollback(&trust).unwrap(), "b2 is current again; a1 is previous");
+        assert_eq!(listed(&trust).0, vec![image_id("b2"), image_id("a1")]);
+        assert_eq!(fs::read_dir(root.join("etc")).unwrap().count(), 1, "no file left beside it");
         // releases of other formats: one packed before releases named their
         // image, and one with a field this binary does not know
         let old = release(&root, "c3", "s1");
         let mut text: serde_json::Value = serde_json::from_slice(&fs::read(old.dir.join(MANIFEST)).unwrap()).unwrap();
         text.as_object_mut().unwrap().remove("computer_image");
+        text.as_object_mut().unwrap().remove("trusted_images");
         fs::write(old.dir.join(MANIFEST), text.to_string()).unwrap();
-        assert!(prefix.activate(&Release::at(&old.dir).unwrap()).unwrap().contains("c3 is current"));
+        assert!(prefix.activate(&Release::at(&old.dir).unwrap(), &trust).unwrap().contains("c3 is current"));
+        assert_eq!(listed(&trust).0, vec![image_id("b2")], "a release that names none: only the previous one's");
+        // that old release's own binary, rolling forward again, writes no
+        // list: the one it finds names the release it goes back to already
         let new = release(&root, "d4", "s1");
         let mut text: serde_json::Value = serde_json::from_slice(&fs::read(new.dir.join(MANIFEST)).unwrap()).unwrap();
         text["a_later_field"] = serde_json::json!(1);
         fs::write(new.dir.join(MANIFEST), text.to_string()).unwrap();
-        assert!(prefix.activate(&Release::at(&new.dir).unwrap()).unwrap().contains("d4 is current; c3 is previous"));
-        assert_eq!(prefix.rollback().unwrap(), "c3 is current again; d4 is previous");
+        assert!(prefix.activate(&Release::at(&new.dir).unwrap(), &trust).unwrap().contains("d4 is current; c3 is previous"));
+        assert_eq!(prefix.rollback(&trust).unwrap(), "c3 is current again; d4 is previous");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Goal: a switch that fails after the list was written (here
+    /// `previous` is a directory a link can't replace) puts the list back,
+    /// so it names the releases that are current and previous still.
+    #[test]
+    fn a_failed_switch_puts_the_list_back() {
+        let root = scratch();
+        let prefix = Prefix(root.clone());
+        let trust = trust_list(&root);
+        prefix.activate(&release(&root, "a1", "s1"), &trust).unwrap();
+        fs::create_dir_all(root.join("previous/held")).unwrap();
+        assert!(prefix.activate(&release(&root, "b2", "s1"), &trust).is_err());
+        assert_eq!(prefix.named("current").unwrap().unwrap().manifest.version, "a1");
+        assert_eq!(listed(&trust).0, vec![image_id("a1")]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Goal: a previous release removed by hand, its link left dangling,
+    /// doesn't stop the next activation, which replaces the link.
+    #[test]
+    fn a_removed_previous_release_is_passed_by() {
+        let root = scratch();
+        let prefix = Prefix(root.clone());
+        let trust = trust_list(&root);
+        let a = release(&root, "a1", "s1");
+        prefix.activate(&a, &trust).unwrap();
+        prefix.activate(&release(&root, "b2", "s1"), &trust).unwrap();
+        fs::remove_dir_all(&a.dir).unwrap();
+        prefix.activate(&release(&root, "c3", "s1"), &trust).unwrap();
+        assert_eq!(prefix.named("previous").unwrap().unwrap().manifest.version, "b2");
+        assert_eq!(listed(&trust).0, vec![image_id("c3"), image_id("b2")]);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Goal: one activate or rollback at a time: another, while one holds
+    /// the prefix, is refused and changes nothing.
+    #[test]
+    fn one_switch_at_a_time() {
+        let root = scratch();
+        let prefix = Prefix(root.clone());
+        let trust = trust_list(&root);
+        prefix.activate(&release(&root, "a1", "s1"), &trust).unwrap();
+        let b = release(&root, "b2", "s1");
+        let held = prefix.lock().unwrap();
+        let e = prefix.activate(&b, &trust).unwrap_err().to_string();
+        assert!(e.contains("another activate or rollback"), "{e}");
+        assert!(prefix.rollback(&trust).unwrap_err().to_string().contains("another activate or rollback"));
+        drop(held);
+        assert_eq!(listed(&trust).0, vec![image_id("a1")]);
+        prefix.activate(&b, &trust).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Goal: the list is written before the switch, so a list that can't
+    /// be written (the engine's directory missing, or a box's activate run
+    /// without root) leaves the current release, and the list, as they
+    /// were.
+    #[test]
+    fn an_unwritten_list_switches_nothing() {
+        let root = scratch();
+        let prefix = Prefix(root.clone());
+        let trust = trust_list(&root);
+        prefix.activate(&release(&root, "a1", "s1"), &trust).unwrap();
+        let nowhere = TrustList(root.join("no-such-dir/release-images.json"));
+        let e = format!("{:#}", prefix.activate(&release(&root, "b2", "s1"), &nowhere).unwrap_err());
+        assert!(e.contains("release-images.json") && e.contains("as root"), "{e}");
+        assert_eq!(prefix.named("current").unwrap().unwrap().manifest.version, "a1");
+        assert!(prefix.named("previous").unwrap().is_none());
+        assert_eq!(listed(&trust).0, vec![image_id("a1")]);
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -301,12 +532,14 @@ mod tests {
     fn no_rollback_across_a_schema() {
         let root = scratch();
         let prefix = Prefix(root.clone());
-        prefix.activate(&release(&root, "a1", "s1")).unwrap();
-        let said = prefix.activate(&release(&root, "b2", "s2")).unwrap();
+        let trust = trust_list(&root);
+        prefix.activate(&release(&root, "a1", "s1"), &trust).unwrap();
+        let said = prefix.activate(&release(&root, "b2", "s2"), &trust).unwrap();
         assert!(said.contains("restoring the backup"), "{said}");
-        let e = prefix.rollback().unwrap_err().to_string();
+        let e = prefix.rollback(&trust).unwrap_err().to_string();
         assert!(e.contains("schemas differ") && e.contains("Restore the backup"), "{e}");
         assert_eq!(prefix.named("current").unwrap().unwrap().manifest.version, "b2", "nothing changed");
+        assert_eq!(listed(&trust).0, vec![image_id("b2"), image_id("a1")], "the list neither");
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -316,16 +549,18 @@ mod tests {
     fn a_changed_release_is_refused() {
         let root = scratch();
         let prefix = Prefix(root.clone());
+        let trust = trust_list(&root);
         let a = release(&root, "a1", "s1");
         fs::write(a.dir.join("bin/celld"), "changed").unwrap();
-        assert!(prefix.activate(&a).unwrap_err().to_string().contains("SHA-256 differs"));
+        assert!(prefix.activate(&a, &trust).unwrap_err().to_string().contains("SHA-256 differs"));
+        assert!(!trust.0.exists(), "a release refused writes no list");
         fs::remove_file(a.dir.join("bin/celld")).unwrap();
-        assert!(prefix.activate(&a).unwrap_err().to_string().contains("missing"));
+        assert!(prefix.activate(&a, &trust).unwrap_err().to_string().contains("missing"));
         fs::write(a.dir.join("bin/celld"), "celld of a1").unwrap();
         fs::write(a.dir.join("bin/extra"), "x").unwrap();
-        assert!(prefix.activate(&a).unwrap_err().to_string().contains("no file of the release"));
+        assert!(prefix.activate(&a, &trust).unwrap_err().to_string().contains("no file of the release"));
         fs::remove_file(a.dir.join("bin/extra")).unwrap();
-        prefix.activate(&a).unwrap();
+        prefix.activate(&a, &trust).unwrap();
         assert!(prefix.named("current").unwrap().is_some());
         // a version that is no directory's own name
         for bad in [".", "..", "-x", ".hidden", "a/b", ""] {
@@ -338,6 +573,15 @@ mod tests {
         m.computer_image = Some("ghcr.io/finitecomputer/fragment-hermes:latest".into());
         fs::write(a.dir.join(MANIFEST), serde_json::to_vec(&m).unwrap()).unwrap();
         assert!(Release::at(&a.dir).unwrap_err().to_string().contains("pinned by its digest"));
+        // a trusted image named by anything but its id: the engine would
+        // read a name as trust in whatever it names
+        let mut m = a.manifest.clone();
+        m.trusted_images = vec!["ghcr.io/finitecomputer/fragment-hermes:latest".into()];
+        fs::write(a.dir.join(MANIFEST), serde_json::to_vec(&m).unwrap()).unwrap();
+        assert!(Release::at(&a.dir).unwrap_err().to_string().contains("no image id"));
+        m.trusted_images = (0..=TRUSTED_MAX).map(|i| format!("sha256:{i:064x}")).collect();
+        fs::write(a.dir.join(MANIFEST), serde_json::to_vec(&m).unwrap()).unwrap();
+        assert!(Release::at(&a.dir).unwrap_err().to_string().contains("trusted images"));
         fs::write(a.dir.join(MANIFEST), serde_json::to_vec(&a.manifest).unwrap()).unwrap();
         // a release outside releases/, or not named for its version
         let stray = release(&root.join("elsewhere"), "c3", "s1");
