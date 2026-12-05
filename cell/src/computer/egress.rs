@@ -48,7 +48,8 @@ fn unrelayed(resp: Response, route: &str) -> Response {
     if forged.is_empty() {
         return resp;
     }
-    console_log!("{}", json!({ "egress": route, "dropped": forged }));
+    // how many, never their names: an answer's, which may hold anything
+    console_log!("{}", json!({ "egress": route, "dropped": forged.len() }));
     let headers = Headers::new();
     for (k, v) in resp.headers().entries() {
         if !fragment_core::relay::is_relay_header(&k) {
@@ -635,9 +636,10 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str,
     // one line per swap (lesson 14), naming the providers, never a tag or a value
     if !plan.is_empty() {
         let names: Vec<String> = plan.wanted.iter().map(Placeholder::named).collect();
-        // counted; where it went, and which, only while its owner lets
-        // Finite diagnose it (FIN-1108)
-        crate::diagnose::line(diagnose, js::now_ms(), json!({ "egress": "swap", "method": method.as_ref(), "credentials": names.len(), "status": status, "grantsMs": grants_ms, "ownMs": own_ms }), json!({ "computer": computer, "host": host, "credentials": names }));
+        // counted, its credentials by their providers (a tag elided: no
+        // one's); where it went only while its owner lets Finite diagnose it
+        // (FIN-1108)
+        crate::diagnose::line(diagnose, js::now_ms(), json!({ "egress": "swap", "method": method.as_ref(), "credentials": names, "status": status, "grantsMs": grants_ms, "ownMs": own_ms }), json!({ "computer": computer, "host": host }));
     }
     // what each key's charges read (FIN-616): a header as its vendor sent
     // it, and a JSON pointer in the answer's one pass (`pipe::answer`)
@@ -693,7 +695,7 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str,
             let used: Vec<(Placeholder, Option<Usage>)> = keys.into_iter().map(|p| (p.clone(), charged(&p))).collect();
             for (p, _) in used.iter().filter(|(_, usage)| usage.is_none()) {
                 // none of its charges priced it: charged nothing, said so
-                console_log!("{}", json!({ "event": "pipe.uncharged", "provider": p.provider, "host": host, "method": method, "status": answered, "headers": answer_headers }));
+                crate::diagnose::line(diagnose, js::now_ms(), json!({ "event": "pipe.uncharged", "provider": p.provider, "method": method, "status": answered }), json!({ "computer": computer, "host": host, "headers": answer_headers }));
             }
             let at = js::now_ms();
             let uses: Vec<uses::Use> = named
@@ -713,7 +715,7 @@ async fn egress_swap(mut req: Request, env: &Env, ctx: &Context, computer: &str,
             // told as a notice (`uses::count`)
             let counted = Used { agent, at_ms: at, uses };
             if let Err(e) = crate::ledger::ask(&env, &owner, &counted).await {
-                console_error!("{}", json!({ "egress": "swap", "used": e.message }));
+                console_error!("{}", json!({ "egress": "swap", "used": "failed", "code": e.code }));
             }
         });
     }
