@@ -2716,6 +2716,13 @@ pub struct AddSchedule {
     pub record: Value,
 }
 
+fn deserialize_some_value<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
 /// `PUT /api/f/<name>/schedules/<id>` (editor): update a schedule's pause
 /// state, cron, channel, and/or record in place (at least one field must be named).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2727,8 +2734,12 @@ pub struct SetSchedule {
     pub cron: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, deserialize_with = "deserialize_some_value", skip_serializing_if = "Option::is_none")]
     pub record: Option<Value>,
+    /// Optional optimistic-concurrency guard: when set, the server rejects the
+    /// update with `409 Conflict` if the stored record no longer matches.
+    #[serde(default, deserialize_with = "deserialize_some_value", skip_serializing_if = "Option::is_none")]
+    pub if_record: Option<Value>,
 }
 
 /// A scheduled record, as a fragment's viewers read it.
@@ -3407,5 +3418,15 @@ mod tests {
         assert_eq!(ErrorCode::ConflictingBody.status(), 409);
         assert_eq!(serde_json::to_value(ErrorCode::Deploying).unwrap(), "deploying");
         assert_eq!(ErrorCode::Deploying.status(), 503, "a deploy going out is tried again, as a 503 is");
+    }
+
+    #[test]
+    fn set_schedule_distinguishes_omitted_record_from_json_null() {
+        let omitted: SetSchedule = serde_json::from_str(r#"{"cron":"0 * * * *"}"#).unwrap();
+        assert_eq!(omitted.record, None);
+        assert_eq!(omitted.if_record, None);
+        let null_rec: SetSchedule = serde_json::from_str(r#"{"record":null,"if_record":null}"#).unwrap();
+        assert_eq!(null_rec.record, Some(Value::Null));
+        assert_eq!(null_rec.if_record, Some(Value::Null));
     }
 }

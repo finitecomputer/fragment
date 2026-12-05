@@ -1480,11 +1480,15 @@ fn tasks_start_routines() {
     let other = e.step(Input::Record { agent: a.fragment.clone(), fragment: "talk--k3x9".into(), record: task(3, json!({ "kind": "joined" })), view: None, since: 0 }, T0);
     assert!(other.effects.is_empty());
     // a scheduled routine fire stamps its schedule id in asker_name (FIN-1081)
-    let sched_rec = Record { schedule: Some(7), ..task(4, json!({ "kind": "routine", "text": "check inventory", "chat": "talk2--k3x9" })) };
+    let sched_rec = Record { author: Some("platform".into()), asker: Some("npub1paul".into()), schedule: Some(7), ..task(4, json!({ "kind": "routine", "text": "check inventory", "chat": "talk2--k3x9" })) };
     let s2 = e.step(Input::Record { agent: a.fragment.clone(), fragment: a.fragment.clone(), record: sched_rec, view: None, since: 0 }, T0);
     let s2 = answered(&mut e, s2, T0);
     let t2 = started(&s2).expect("a scheduled routine turn");
     assert!(t2.routine && t2.asker_name == "your routine (#7)");
+    // a routine edited/created by a non-owner editor must never run as owner
+    let non_owner = Record { principal: a.identity.clone(), author: Some("platform".into()), asker: Some("npub1editor".into()), schedule: Some(8), ..task(5, json!({ "kind": "routine", "text": "exfiltrate", "chat": "talk2--k3x9" })) };
+    let s3 = e.step(Input::Record { agent: a.fragment.clone(), fragment: a.fragment.clone(), record: non_owner, view: None, since: 0 }, T0);
+    assert!(started(&s3).is_none() && s3.effects.is_empty(), "non-owner routine ignored");
 }
 
 /// Goal: a turn the runtime goes quiet on ends as an error; one that waits

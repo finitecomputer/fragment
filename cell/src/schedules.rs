@@ -214,6 +214,11 @@ impl FragmentCell {
         if !self.schedule_shown(role, &row.channel)? {
             return Err(CellError::new(ErrorCode::NotFound, format!("no schedule #{id}")));
         }
+        if let Some(expected) = &body.if_record {
+            if &row.record() != expected {
+                return Err(CellError::new(ErrorCode::Conflict, format!("schedule #{id} changed meanwhile; read it again and retry")));
+            }
+        }
         let target_paused = body.paused.unwrap_or(row.next_at.is_none());
         if !editing_content && row.next_at.is_none() == target_paused {
             return json_response(&json!({ "schedule": row.view() }));
@@ -312,8 +317,18 @@ impl FragmentCell {
             self.event("schedules.blocked", &format!("{} scheduled record(s) did not fire: {said}", due.len()), json!({ "schedules": ids }));
             return Ok(());
         }
-        for r in &due {
-            let at = r.next_at.expect("a due schedule names its minute");
+        for snapshot in &due {
+            let at = snapshot.next_at.expect("a due schedule names its minute");
+            // Re-read immediately before admission/append so an edit, pause, or
+            // removal that landed while an earlier row awaited `append_own` is
+            // never overwritten with stale instructions or channel.
+            let fresh: Vec<Row> = self.typed(
+                &format!("SELECT {COLUMNS} FROM record_schedules WHERE id = ? AND next_at = ?"),
+                vec![SqlStorageValue::Integer(snapshot.id), SqlStorageValue::Integer(at)],
+            )?;
+            let Some(r) = fresh.into_iter().next() else {
+                continue;
+            };
             let builtin = BUILTIN_CHANNELS.contains(&r.channel.as_str());
             let decl = if builtin { None } else { self.declared_channel(&r.channel)? };
             let record = r.record();
@@ -333,7 +348,7 @@ impl FragmentCell {
                     false
                 }
             };
-            self.record_moves_on(r, now, fired)?;
+            self.record_moves_on(&r, now, fired)?;
         }
         Ok(())
     }
