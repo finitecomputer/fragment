@@ -23,7 +23,7 @@ use fragment_core::computer::moving::{Said, Step};
 use fragment_core::computer::{fpac, moving, Event, NotChosen, Phase, Saving};
 use serde_json::{json, Value};
 use worker::wasm_bindgen::JsValue;
-use worker::{console_error, console_log, Delay, SqlStorageValue};
+use worker::{Delay, SqlStorageValue};
 
 use super::{wiped_computer, ComputerCell, MetaKey, AFTER_SNAPSHOT_MS, MARK_EXEC_MS, SNAPSHOT_MIN_MS, WIPE_PAGES_PER_CALL};
 use crate::error::{CellError, CellResult};

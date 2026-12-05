@@ -421,7 +421,7 @@ mod tests {
         ("auth.rs", 2),
         ("channels.rs", 1),
         ("computer/egress.rs", 10),
-        ("computer/object.rs", 4),
+        ("computer/object.rs", 5),
         ("connections.rs", 2),
         ("deliveries.rs", 3),
         ("ended.rs", 11),
@@ -441,8 +441,29 @@ mod tests {
         ("searchable.rs", 1),
     ];
 
+    /// `body` (what follows an opening paren) to its closing paren, bounded
+    /// by the file.
+    fn to_close(body: &str) -> &str {
+        let mut depth = 1usize;
+        for (i, c) in body.char_indices() {
+            match c {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return &body[..i];
+                    }
+                }
+                _ => {}
+            }
+        }
+        body
+    }
+
     /// Each log call in `text` (a file of the cell's, Rust or JS), from its
-    /// opener to its closing paren, comments skipped.
+    /// opener to its closing paren, comments skipped. A call that writes a
+    /// line built before it (`console_log!("{line}")`) is read with that
+    /// line's `json!` (`let line = json!(…)`, or `let mut line`).
     fn log_calls(text: &str) -> Vec<String> {
         const OPENERS: [&str; 9] = ["console_log!(", "console_error!(", "console_warn!(", "console_debug!(", "laps.log(", "console.log(", "console.error(", "console.warn(", "console.info("];
         let code: String = text.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
@@ -450,23 +471,17 @@ mod tests {
         for opener in OPENERS {
             let mut from = 0;
             while let Some(at) = code[from..].find(opener).map(|i| from + i) {
-                let body = &code[at + opener.len()..];
-                let (mut depth, mut end) = (1usize, body.len());
-                // bounded by the file: to its closing paren
-                for (i, c) in body.char_indices() {
-                    match c {
-                        '(' => depth += 1,
-                        ')' => {
-                            depth -= 1;
-                            if depth == 0 {
-                                end = i;
-                                break;
-                            }
+                let mut call = to_close(&code[at + opener.len()..]).to_string();
+                let named = call.trim().strip_prefix("\"{").and_then(|c| c.strip_suffix("}\"")).filter(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+                if let Some(name) = named {
+                    for built in [format!("let {name} = json!("), format!("let mut {name} = json!(")] {
+                        if let Some(b) = code[..at].rfind(&built) {
+                            call.push(' ');
+                            call.push_str(to_close(&code[b + built.len()..]));
                         }
-                        _ => {}
                     }
                 }
-                calls.push(body[..end].to_string());
+                calls.push(call);
                 from = at + opener.len();
             }
         }
@@ -516,5 +531,7 @@ mod tests {
         assert!(log_calls(r#"console_log!("{}", json!({ "computer": id, "ms": 3 }));"#).iter().any(|c| names_someone(c)));
         assert!(log_calls(r#"console.log(JSON.stringify({ relay: "open", computer, port }));"#).iter().any(|c| names_someone(c)));
         assert!(!log_calls(r#"console_log!("{}", json!({ "guest": "reach", "failed": 2 }));"#).iter().any(|c| names_someone(c)));
+        // a line built before its call is read with it
+        assert!(log_calls("let mut line = json!({ \"computer\": id, \"event\": e });\nconsole_log!(\"{line}\");").iter().any(|c| names_someone(c)));
     }
 }

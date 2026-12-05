@@ -1364,12 +1364,12 @@ impl ComputerCell {
             self.starts.borrow_mut().applying(&applied, &life, now);
             let mut step = life.apply_with(event, now, &rules);
             // one line per event (lesson 14): what happened, and what it led to
-            let mut line = json!({ "computer": self.meta(MetaKey::Id)?, "event": logged, "phase": life.phase, "actions": step.actions });
+            let mut line = json!({ "computer": self.meta(MetaKey::Id)?, "event": fragment_core::glance::unpathed(logged.clone()), "phase": fragment_core::glance::unpathed(json!(life.phase)), "actions": step.actions });
             if let Some(ended) = step.ended {
                 line["ended"] = json!(ended);
             }
             if let SaveNote::Says(note) = &step.note {
-                line["note"] = json!(note);
+                line["note"] = json!(fragment_core::glance::why(note));
             }
             console_log!("{line}");
             // the start under way came up, took a turn, or ended: its line

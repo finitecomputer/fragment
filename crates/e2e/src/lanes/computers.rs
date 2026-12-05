@@ -1422,6 +1422,10 @@ fn bound_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
     // and its container is gone by the answer, so the next start is clean.
     // Its 45 s pass on its clock, moved on through them once it is under
     // way, its sleep still waiting
+    // its owner lets Finite diagnose it while its snapshot's line, read by
+    // its id, is written (FIN-1108), and no model call is made
+    let diagnose = |on: bool| api.signed(c.owner, "PUT", &path("/diagnose"), Some(&json!({ "on": on })));
+    diagnose(true)?;
     let woke = api.signed(c.owner, "POST", &path("/wake"), Some(&json!({})))?;
     let g = woke.body["generation"].as_u64().unwrap_or(0);
     std::thread::sleep(QUEUE_DRAIN);
@@ -1440,6 +1444,7 @@ fn bound_checks(s: &mut Suite, api: &Api, c: &Crashing) -> Result<()> {
     let snapshot = &kept.body["snapshot"];
     // its line: how long it took on its clock, of what it was given
     let line = node_line_landed(s, c.id, |l| l["snapshot"] == "kept" && l["generation"].as_u64() == Some(g));
+    diagnose(false)?;
     let (took, given) = (line["ms"].as_i64().unwrap_or(0), line["bound"].as_i64().unwrap_or(0));
     s.ok(
         BOUND_CHECKS[4],
@@ -1729,17 +1734,17 @@ const CRASH_CHECKS: [&str; 12] = [
     "its wake says what it restored: the save after its last turn, after a sleep, no rollback",
     "a turn cut by a crash (the kill as it runs) comes back at once and counts a rollback; the turn ends once, as an error, and its model was called once (P1)",
     "the cut turn is continued once, by the computer, told what the crash cut, from the journal; the messages after it are answered, told nothing (P5, phase 4)",
-    "while its owner lets Finite diagnose it (from its making), each model call's log line names its computer and agent fragment, the call's status and time; turned off, its view says so, and its next model call on the same start is in no line (FIN-1108)",
+    "while its owner lets Finite diagnose it, its model call's log line names its computer and agent fragment, the call's status and time; before, while off, no line named either; turned off, its view says so, and its next model call on the same start is in no line (FIN-1108)",
     "turned off, its model calls name it in no line, across its starts since (FIN-1108)",
 ];
 
 /// The log lines of model calls (`"egress": "model"`) that name computer
-/// `id`: `crate::diagnose`'s, written only while its owner lets Finite
-/// diagnose it (FIN-1108).
-fn model_lines(s: &Suite, id: &str) -> Vec<Value> {
+/// `id` or its agent fragment `agent`: `crate::diagnose`'s, written only
+/// while its owner lets Finite diagnose it (FIN-1108).
+fn model_lines(s: &Suite, id: &str, agent: &str) -> Vec<Value> {
     let lines = super::vault::logs(s);
     let parsed = lines.lines().filter_map(|l| l.find('{').map(|at| &l[at..])).filter_map(|l| serde_json::Deserializer::from_str(l).into_iter::<Value>().next().and_then(Result::ok));
-    parsed.filter(|v| v["egress"] == "model" && v["computer"] == id).collect()
+    parsed.filter(|v| v["egress"] == "model" && (v["computer"] == id || v["agent"] == agent)).collect()
 }
 
 /// Who the crash checks act as, and on what.
@@ -1791,19 +1796,19 @@ fn crash_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str) 
     );
     // its owner lets Finite diagnose it (FIN-1108): a model call is in a
     // line naming it, and turned off, the next on the same start in none
-    let unnamed = model_lines(s, c.id);
+    let unnamed = model_lines(s, c.id, c.agent);
     let diagnose = |on: bool| api.signed(c.owner, "PUT", &format!("/api/computers/{}/diagnose", c.id), Some(&json!({ "on": on })));
     let generation_of = || view()["generation"].as_u64();
     let (start, ran_before, on) = (generation_of(), runs(s, api, c.owner, c.owner_id, c.id), diagnose(true)?);
     let diagnosed = say(56, "think while diagnosed")?;
     let thought = |r: &crate::api::Reply| replied(seq_of(r)).is_some_and(|x| x["body"]["text"].as_str().is_some_and(|t| t.starts_with("thought: ")));
-    let named = s.eventually(c.wake, || thought(&diagnosed)) && s.eventually(Duration::from_secs(10), || model_lines(s, c.id).len() > unnamed.len());
+    let named = s.eventually(c.wake, || thought(&diagnosed)) && s.eventually(Duration::from_secs(10), || model_lines(s, c.id, c.agent).len() > unnamed.len());
     let off = diagnose(false)?;
     let called = s.ai.chats().len();
     let undiagnosed = say(57, "think again, no longer diagnosed")?;
     let answered = s.eventually(c.wake, || thought(&undiagnosed)) && s.ai.chats().len() > called;
     // its line, had it one, is written as its answer begins, before its reply
-    let lines = model_lines(s, c.id);
+    let lines = model_lines(s, c.id, c.agent);
     // both calls' meter rows landed before the runs below are counted
     let metered = s.eventually(Duration::from_secs(20), || {
         let r = runs(s, api, c.owner, c.owner_id, c.id);
@@ -1811,7 +1816,7 @@ fn crash_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str) 
     });
     s.ok(
         CRASH_CHECKS[10],
-        !unnamed.is_empty()
+        unnamed.is_empty()
             && on.status == 200
             && on.body["diagnoseUntil"].as_i64().is_some_and(|u| u > crate::api::now_ms())
             && named
@@ -1914,7 +1919,7 @@ fn crash_checks(s: &mut Suite, api: &Api, c: &Crashing, say: &dyn Fn(u32, &str) 
     s.ok(CRASH_CHECKS[9], answered && told_once, json!([continued, told, then]));
     // its model calls since it was turned off (the cut turn's, the ones after
     // it, on starts since) are in no line naming it: those while on alone
-    let since = model_lines(s, c.id);
+    let since = model_lines(s, c.id, c.agent);
     s.ok(CRASH_CHECKS[11], since.len() == named_while_on && s.ai.chats().len() > called, json!({ "named": since.len(), "whileOn": named_while_on }));
     // on again, for the lines read after (its starts')
     diagnose(true)?;
@@ -3473,8 +3478,8 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
     let r = api.signed(&owner, "POST", "/api/computers", Some(&json!({})))?;
     let id = r.body["computer"].as_str().unwrap_or("").to_string();
     s.ok("a person makes their computer, asleep", r.status == 200 && id.starts_with("computer:") && r.body["phase"] == "asleep", &r);
-    // its owner lets Finite diagnose it (FIN-1108): the lines read below by
-    // its id (its starts', a snapshot's) name it only so
+    // its owner lets Finite diagnose it (FIN-1108) for its first start,
+    // whose line the start line checks read by its id; off once it lands
     let _ = api.signed(&owner, "PUT", &format!("/api/computers/{id}/diagnose"), Some(&json!({ "on": true })));
     let month = pin_month(api, &api.identity(&owner)?)?;
     // The stub's scripted runtime (images/stub) answers its commands ("tool
@@ -3559,6 +3564,10 @@ pub fn computers(s: &mut Suite, api: &Api) -> Result<()> {
         answered && replies.first().is_some_and(|r| if scripted { echoed(r, "hello there") } else { said_something(r) }),
         json!(replies),
     );
+    // its first start's line landed (named): from here off, as by default,
+    // but where a check reads its lines by its id
+    let _ = s.eventually(wake, || !node_line(s, &id, |l| l["start"]["generation"] == 1).is_null());
+    let _ = api.signed(&owner, "PUT", &format!("/api/computers/{id}/diagnose"), Some(&json!({ "on": false })));
     // its end is posted just after its reply
     let started_and_ended = |work: &[Value]| ["turn.start", "turn.end"].iter().all(|k| work.iter().any(|r| r["body"]["kind"] == *k && r["principal"] == identity.as_str()));
     s.eventually(Duration::from_secs(10), || started_and_ended(&records(api, &owner, &chat_name, "work")));

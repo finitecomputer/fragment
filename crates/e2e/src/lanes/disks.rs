@@ -838,7 +838,8 @@ fn wiped(s: &mut Suite, api: &Api, owner: &crate::Keys, id: &str) -> Result<()> 
         let lines: Vec<Value> = super::vault::logs(s)
             .lines()
             // naming no one (FIN-1108): this lane's one wipe
-            .filter_map(|l| l.find(r#"{"wipe":"#).map(|at| l[at..].to_string()))
+            .filter(|l| l.contains(r#""wipe":"#))
+            .filter_map(|l| l.find('{').map(|at| l[at..].to_string()))
             .filter_map(|l| serde_json::Deserializer::from_str(&l).into_iter::<Value>().next().and_then(Result::ok))
             .filter(|v| v["wipe"].is_string() && v["wipe"] != "marked")
             .collect();
