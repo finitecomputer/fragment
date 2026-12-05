@@ -971,7 +971,7 @@ impl ComputerCell {
                 // kept: the debt goes once these lines stop
                 // (docs/technical-debt-ledger.md)
                 if old {
-                    console_log!("{}", json!({ "lifecycle_old_flags": life.phase }));
+                    console_log!("{}", json!({ "lifecycle_old_flags": true }));
                 }
                 Ok(life)
             }
@@ -1780,7 +1780,7 @@ impl ComputerCell {
                     // a count that moved, or rows owed now sent (a send
                     // that failed before: Codex on #1631)
                     if let (true, Some(owner)) = (Some((stored.at_ms, stored.owed_from_ms)) != before, owner) {
-                        if let Err(error) = tell_changed(&env, &owner).await {
+                        if tell_changed(&env, &owner).await.is_err() {
                             console_error!("{}", json!({ "told": "failed", "counted": true }));
                         }
                     }
