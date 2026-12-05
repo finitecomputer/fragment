@@ -918,13 +918,6 @@ fn wiped_computer() -> CellError {
 /// reads as none until `asked` fills them in, and none goes out unasked.
 struct Unasked(ComputerView);
 
-/// A start's line, once it ends (`start_line`; docs/computers.md, "The
-/// start line").
-fn log_start(line: Option<String>) {
-    if let Some(line) = line {
-        console_log!("{line}");
-    }
-}
 
 fn sha_hex(s: &str) -> String {
     hex::encode(Sha256::digest(s.as_bytes()))
@@ -1177,7 +1170,7 @@ impl ComputerCell {
         let Ok(Some(ms)) = self.meta(key) else { return };
         let _ = self.delete_meta(key);
         let ms = ms.parse::<u64>().unwrap_or(0).min(max_ms);
-        console_log!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "lever": key.key(), "waits": ms }));
+        console_log!("{}", json!({ "lever": key.key(), "waits": ms }));
         self.wait_clock(ms as i64).await;
     }
 
@@ -1197,6 +1190,15 @@ impl ComputerCell {
             m.insert("computer".into(), json!(self.meta(MetaKey::Id).ok().flatten()));
         }
         crate::diagnose::line(self.diagnose_until().ok().flatten(), self.now(), counted, named);
+    }
+
+    /// `log` for a line its core writes whole, naming no one (a start's or
+    /// a sleep's, `start_line`; docs/computers.md, "The start line"): its
+    /// id joined while its owner lets Finite diagnose it.
+    fn log_line(&self, line: Option<String>) {
+        if let Some(line) = line {
+            crate::diagnose::line_joined(self.diagnose_until().ok().flatten(), self.now(), &line, json!({ "computer": self.meta(MetaKey::Id).ok().flatten() }));
+        }
     }
 
     /// What its owner is told of it now (`fragment_core::computer::notices`).
@@ -1371,7 +1373,7 @@ impl ComputerCell {
             }
             console_log!("{line}");
             // the start under way came up, took a turn, or ended: its line
-            log_start(self.starts.borrow_mut().after(&applied, &life, self.now()));
+            self.log_line(self.starts.borrow_mut().after(&applied, &life, self.now()));
             self.set_meta(MetaKey::Lifecycle, &serde_json::to_string(&life).map_err(|e| CellError::host(e.to_string()))?)?;
             // in the same write as the lifecycle (nothing awaits between), and
             // before its actions: the start it may make reads how this life ended
@@ -1435,7 +1437,7 @@ impl ComputerCell {
             None => {
                 // an event that comes as another takes it over waits for
                 // that (a test sees it here, then lets the other end)
-                console_log!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "take_over": "waits" }));
+                console_log!("{}", json!({ "take_over": "waits" }));
                 self.taking_over.lock().await
             }
         };
@@ -1452,7 +1454,7 @@ impl ComputerCell {
             let now = self.now();
             let at = now + TAKE_OVER_RETRY_MS;
             let kept = self.alarm_by(at).await;
-            console_error!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "take_over": e.message, "at": now, "again_by": at, "alarm": kept.err().map(|e| e.message) }));
+            self.log(json!({ "take_over": "failed", "code": e.code, "at": now, "again_by": at, "alarm": kept.as_ref().err().map(|e| e.code) }), json!({ "error": e.message, "alarmError": kept.err().map(|e| e.message) }));
         }
         found
     }
@@ -2086,8 +2088,7 @@ impl ComputerCell {
     /// it, when there is one . A start that comes up records what it
     /// restored, and logs it (P7).
     async fn start(&self, generation: u64) -> Event {
-        let id = self.meta(MetaKey::Id).ok().flatten().unwrap_or_default();
-        log_start(self.starts.borrow_mut().begin(&id, generation, self.now()));
+        self.log_line(self.starts.borrow_mut().begin(generation, self.now()));
         // lesson 6: a container a new isolate found running is never ours to
         // reuse half-known, nor is an earlier start's that is not gone yet:
         // it goes before this one starts. One that outlives its destroy (a
@@ -2193,7 +2194,7 @@ impl ComputerCell {
                         self.log(json!({ "disk": "fell unkept" }), json!({ "error": e.message }));
                     }
                 }
-                console_log!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "disk": "unusable", "generation": generation, "why": why, "found": found.name(), "head": stored.map(|h| h.encode()), "fellBackTo": fell.filter(|_| older) }));
+                self.log(json!({ "disk": "unusable", "found": found.name() }), json!({ "generation": generation, "why": why, "head": stored.map(|h| h.encode()), "fellBackTo": fell.filter(|_| older) }));
                 let _ = self.destroy(generation, "its disk would not mount").await;
                 Event::RestoreFailed { generation, why, older }
             }
@@ -2516,7 +2517,7 @@ impl ComputerCell {
         if let Some(found) = sizes.then(|| fragment_core::computer::sizes_of(&out, at)).flatten() {
             let stored = serde_json::to_string(&found).map_err(|e| CellError::host(e.to_string())).and_then(|j| self.set_meta(MetaKey::Sizes, &j));
             match stored {
-                Ok(()) => console_log!("{}", json!({ "computer": self.meta(MetaKey::Id).ok().flatten(), "sizes": { "folders": found.folders.len(), "files": found.files.len() }, "generation": generation })),
+                Ok(()) => self.log(json!({ "sizes": { "folders": found.folders.len(), "files": found.files.len() } }), json!({ "generation": generation })),
                 Err(e) => self.log(json!({ "sizes": "unkept" }), json!({ "error": e.message })),
             }
         }
@@ -2634,7 +2635,7 @@ impl ComputerCell {
             let logged = json!(event);
             let step = life.apply_with(event, self.now(), &self.rules());
             assert!(step.actions.is_empty() && step.ended.is_none(), "a start's failing asks for nothing");
-            console_log!("{}", json!({ "computer": self.meta(MetaKey::Id)?, "event": logged, "phase": life.phase }));
+            console_log!("{}", json!({ "computer": self.meta(MetaKey::Id)?, "event": fragment_core::glance::unpathed(logged), "phase": fragment_core::glance::unpathed(json!(life.phase)) }));
             self.set_meta(MetaKey::Lifecycle, &serde_json::to_string(&life).map_err(|e| CellError::host(e.to_string()))?)
         })();
         if let Err(e) = applied {
@@ -2887,7 +2888,7 @@ impl ComputerCell {
         let applied = self.lifecycle().and_then(|mut life| {
             let step = life.apply_with(event, self.now(), &self.rules());
             // (whether it lets go, not its actions: their encoder costs the Wasm)
-            console_log!("{}", json!({ "computer": self.meta(MetaKey::Id)?, "event": logged, "phase": life.phase, "unhold": !step.actions.is_empty() }));
+            console_log!("{}", json!({ "computer": self.meta(MetaKey::Id)?, "event": fragment_core::glance::unpathed(logged), "phase": fragment_core::glance::unpathed(json!(life.phase)), "unhold": !step.actions.is_empty() }));
             self.set_meta(MetaKey::Lifecycle, &serde_json::to_string(&life).map_err(|e| CellError::host(e.to_string()))?)?;
             Ok(step)
         });
@@ -3144,7 +3145,7 @@ impl ComputerCell {
         let clean = self.disk().ok().flatten().and_then(|d| d.head).is_some_and(|h| h.epoch == generation && h.clean);
         // its stop's time from its first signal, a stop kept for its flush too
         let facts = SleepFacts { generation, unshipped: status.map(|s| s.unshipped_bytes), misses: status.map(|s| s.misses), refetches: status.map(|s| s.refetches), drain_ms, stop_ms: self.now() - signalled.unwrap_or(t0), exited, clean };
-        console_log!("{}", start_line::sleep_line(id, &facts));
+        self.log_line(Some(start_line::sleep_line(&facts)));
         let kept_row = self.exec("UPDATE disk SET slept_unshipped = ? WHERE id = 0", vec![facts.unshipped.map_or(SqlStorageValue::Null, |u| SqlStorageValue::from(u as i64))]);
         if let Err(e) = kept_row {
             self.log(json!({ "slept": "unkept" }), json!({ "generation": generation, "error": e.message }));
@@ -3227,7 +3228,7 @@ impl ComputerCell {
         match (taken, reference) {
             (Ok(Some(snapshot)), Some(reference)) => match self.update_saves(|s| s.snapshotted(save, &snapshot, &reference)) {
                 // one line per snapshot (lesson 14): how long it took, of what it was given
-                Ok(true) => console_log!("{}", json!({ "computer": id, "snapshot": "kept", "generation": generation, "ms": self.now() - t0, "bound": bound })),
+                Ok(true) => self.log(json!({ "snapshot": "kept", "ms": self.now() - t0, "bound": bound }), json!({ "generation": generation })),
                 Ok(false) => console_log!("{}", json!({ "snapshot": "unkept", "why": "its save is no longer the current one" })),
                 Err(e) => self.log(json!({ "snapshot": "unkept" }), json!({ "generation": generation, "error": e.message })),
             },
@@ -3683,7 +3684,7 @@ impl ComputerCell {
             crate::schema::remake(self.sql(), &fragment_core::migrate::COMPUTER)?;
             assert!(self.meta(MetaKey::Id)?.is_none() && self.saves()?.every_record().is_empty(), "a wiped computer keeps no record");
         }
-        console_log!("{}", json!({ "computer": id, "wipe": if more { "partly" } else { "done" }, "records": records.len(), "objects": objects }));
+        console_log!("{}", json!({ "wipe": if more { "partly" } else { "done" }, "records": records.len(), "objects": objects }));
         Ok(calls::Wiped { destroyed, records: records.len() as u64, objects, more, settle_ms })
     }
 
@@ -3953,7 +3954,7 @@ impl ComputerCell {
                     let now = self.now();
                     self.heard_ms.set(Some(now));
                     let disk = Some(DiskFacts { mount_ms: b.disk.mount_ms, misses: b.disk.misses, refetches: b.disk.refetches, slept_unshipped: None }).filter(|d| d.mount_ms.is_some() || d.misses.is_some() || d.refetches.is_some());
-                    log_start(self.starts.borrow_mut().heard(now, disk));
+                    self.log_line(self.starts.borrow_mut().heard(now, disk));
                 }
                 if b.simplex {
                     self.said_simplex().await?;
@@ -4474,14 +4475,15 @@ impl ComputerCell {
     /// restart starts it from that save, and no start is made here. Again,
     /// the same. Answers its view.
     async fn choose_save(&self, number: u64) -> CellResult<ComputerView> {
-        let id = self.must(MetaKey::Id)?;
+        // a computer made, or none to choose for
+        self.must(MetaKey::Id)?;
         if self.lifecycle()?.running().is_some() {
             return Err(CellError::new(ErrorCode::Conflict, "it is running: a save is chosen only while it is asleep or won't wake"));
         }
         // one it had before it moved onto its disk takes it off, in the
         // same transaction (moving.rs)
         let now = self.now();
-        let chosen = match self.way_back(&id, number, now)? {
+        let chosen = match self.way_back(number, now)? {
             Some(chosen) => chosen,
             // a disk's start restores no save: a choice would answer and
             // change nothing (Codex on FIN-851)

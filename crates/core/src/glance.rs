@@ -262,6 +262,18 @@ const ERRNOS: [&str; 20] = [
     "EPERM", "ENOENT", "EIO", "EAGAIN", "EACCES", "EBUSY", "EEXIST", "EXDEV", "ENOTDIR", "EISDIR", "EINVAL", "ENFILE", "EMFILE", "EFBIG", "ENOSPC", "EROFS", "EPIPE", "ENAMETOOLONG", "ENOTEMPTY", "EDQUOT",
 ];
 
+/// A lifecycle line's event or phase (`{"event": …, "why": …}`, `{"phase":
+/// …, "why": …}`) with its reason as the glance shows it (`why`: a person's
+/// paths left out), as the Computer writes it always (FIN-1108).
+pub fn unpathed(mut v: serde_json::Value) -> serde_json::Value {
+    if let Some(said) = v.get_mut("why") {
+        if let Some(w) = said.as_str() {
+            *said = serde_json::Value::String(why(w));
+        }
+    }
+    v
+}
+
 /// A failed save's reason as the glance shows it: the platform's words,
 /// never a person's file names (a backup's error may name a file it could
 /// not read, and a name may hold any mark, so no delimiter can say where
@@ -676,5 +688,19 @@ mod tests {
         assert_eq!(kept(i64::MIN, NOW), Kept::Gone, "no overflow");
         assert_eq!(kept(i64::MAX, NOW), Kept::Gone);
         assert_eq!(kept(i64::MIN, i64::MAX), Kept::Gone);
+    }
+
+    /// Goal (FIN-1108): a lifecycle line written always holds no person's
+    /// path: its event's and its phase's reason as the glance shows it.
+    /// Valid: a save's failure naming a file, a won't-wake phase's; a line
+    /// with no reason, as it is.
+    #[test]
+    fn a_lifecycle_line_holds_no_persons_path() {
+        let event = serde_json::json!({ "event": "save_failed", "generation": 4, "seq": 2, "why": "backup '/data': open /data/home/Tax Return.pdf: Permission denied (os error 13)" });
+        assert_eq!(unpathed(event)["why"], "backup …: Permission denied (os error 13)");
+        let phase = serde_json::json!({ "phase": "failed", "why": "Permission denied: /data/home/Tax Return.pdf" });
+        assert_eq!(unpathed(phase)["why"], "…");
+        let none = serde_json::json!({ "phase": "awake", "generation": 4 });
+        assert_eq!(unpathed(none.clone()), none);
     }
 }

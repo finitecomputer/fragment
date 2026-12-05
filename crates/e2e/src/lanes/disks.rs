@@ -59,6 +59,16 @@ const DISK_CHECKS: [&str; 16] = [
     "a sleep whose storage refuses only the map pages its final checkpoint loads (the lever `fpac-refuse-pages-at-stop`, far past FPAC v0.1.0's six quick tries; the pages of a file its owner deleted from Storage, which that life never loaded) asks for them again until they answer: its stop lasts the outage, its head clean, and its life's write is there after the next wake",
 ];
 
+/// A computer made for `owner`, who lets Finite diagnose it (FIN-1108):
+/// this lane reads its lines by its id, which name it only so.
+fn made(api: &Api, owner: &crate::Keys) -> Result<crate::api::Reply> {
+    let r = api.signed(owner, "POST", "/api/computers", Some(&json!({})))?;
+    if let Some(id) = r.body["computer"].as_str() {
+        api.signed(owner, "PUT", &format!("/api/computers/{id}/diagnose"), Some(&json!({ "on": true })))?;
+    }
+    Ok(r)
+}
+
 pub fn disks(s: &mut Suite, api: &Api) -> Result<()> {
     if !s.section_using("disks", &[Need::Disks, Need::Computers, Need::Levers], &[Need::Node]) {
         return Ok(());
@@ -78,7 +88,7 @@ pub fn disks(s: &mut Suite, api: &Api) -> Result<()> {
 
 fn disk_checks(s: &mut Suite, api: &Api) -> Result<()> {
     let owner = api.person()?;
-    let r = api.signed(&owner, "POST", "/api/computers", Some(&json!({})))?;
+    let r = made(api, &owner)?;
     let id = r.body["computer"].as_str().unwrap_or("").to_string();
     anyhow::ensure!(r.status == 200 && id.starts_with("computer:"), "a computer: {r}");
     // its checks talk to the stub's script: hosted, a branch whose new
@@ -364,7 +374,7 @@ fn pages_refused(s: &mut Suite, api: &Api) -> Result<()> {
 fn pages_refused_once(s: &mut Suite, api: &Api) -> Result<(bool, Value)> {
     let local = !s.hosted();
     let owner = api.person()?;
-    let r = api.signed(&owner, "POST", "/api/computers", Some(&json!({})))?;
+    let r = made(api, &owner)?;
     let id = r.body["computer"].as_str().unwrap_or("").to_string();
     anyhow::ensure!(r.status == 200 && id.starts_with("computer:"), "a computer: {r}");
     let (agent_name, chat, identity) = agent_in_chat(s, api, &owner, &id, &[])?;
@@ -421,7 +431,7 @@ fn pages_refused_once(s: &mut Suite, api: &Api) -> Result<(bool, Value)> {
 /// the pack's older copy.
 fn stale_pack(s: &mut Suite, api: &Api) -> Result<()> {
     let owner = api.person()?;
-    let r = api.signed(&owner, "POST", "/api/computers", Some(&json!({})))?;
+    let r = made(api, &owner)?;
     let id = r.body["computer"].as_str().unwrap_or("").to_string();
     anyhow::ensure!(r.status == 200 && id.starts_with("computer:"), "a computer: {r}");
     let (agent_name, chat, identity) = agent_in_chat(s, api, &owner, &id, &[])?;
@@ -486,7 +496,7 @@ const MOVE_CHECKS: [&str; 11] = [
 /// agent in a chat, a file written by its agent on its first life.
 fn saves_computer(s: &Suite, api: &Api) -> Result<(crate::Keys, String, Talker)> {
     let owner = api.person()?;
-    let r = api.signed(&owner, "POST", "/api/computers", Some(&json!({})))?;
+    let r = made(api, &owner)?;
     let id = r.body["computer"].as_str().unwrap_or("").to_string();
     let saves = lever(api, &id, "fpac-saves")?;
     anyhow::ensure!(r.status == 200 && saves.status == 200 && lever(api, &id, "fpac")?.body["disk"] == false, "a computer with saves: {r} {saves}");
@@ -771,7 +781,7 @@ const RESTORE_DAMAGE: u32 = 3;
 /// an isolate that went left its disk never up: Codex on #1552).
 fn came_up_as_heard(s: &mut Suite, api: &Api) -> Result<()> {
     let owner = api.person()?;
-    let r = api.signed(&owner, "POST", "/api/computers", Some(&json!({})))?;
+    let r = made(api, &owner)?;
     let id = r.body["computer"].as_str().unwrap_or("").to_string();
     anyhow::ensure!(r.status == 200 && id.starts_with("computer:"), "a computer: {r}");
     let (readings, not_up) = std::thread::scope(|sc| {
@@ -827,9 +837,10 @@ fn wiped(s: &mut Suite, api: &Api, owner: &crate::Keys, id: &str) -> Result<()> 
     let deleted = s.hosted() || {
         let lines: Vec<Value> = super::vault::logs(s)
             .lines()
-            .filter_map(|l| l.find(r#"{"computer":"#).map(|at| l[at..].to_string()))
+            // naming no one (FIN-1108): this lane's one wipe
+            .filter_map(|l| l.find(r#"{"wipe":"#).map(|at| l[at..].to_string()))
             .filter_map(|l| serde_json::Deserializer::from_str(&l).into_iter::<Value>().next().and_then(Result::ok))
-            .filter(|v| v["computer"] == id && v["wipe"].is_string() && v["wipe"] != "marked")
+            .filter(|v| v["wipe"].is_string() && v["wipe"] != "marked")
             .collect();
         let objects: u64 = lines.iter().filter_map(|l| l["objects"].as_u64()).sum();
         lines.last().is_some_and(|l| l["wipe"] == "done") && objects >= held
@@ -864,7 +875,7 @@ fn first_lives(s: &mut Suite, api: &Api) -> Result<Option<u64>> {
     let row = |id: &str| lever(api, id, "fpac").map(|r| r.body).unwrap_or(Value::Null);
     for (n, after) in FIRST_KILLS_MS.into_iter().enumerate() {
         let owner = api.person()?;
-        let r = api.signed(&owner, "POST", "/api/computers", Some(&json!({})))?;
+        let r = made(api, &owner)?;
         let id = r.body["computer"].as_str().unwrap_or("").to_string();
         anyhow::ensure!(r.status == 200 && id.starts_with("computer:"), "a computer: {r}");
         if n == 0 {
@@ -940,7 +951,7 @@ fn first_lives(s: &mut Suite, api: &Api) -> Result<Option<u64>> {
     let both = lives.iter().any(|l| l["fell"] == true) && lives.iter().any(|l| l["fell"] == false);
     // a first life that acknowledged a write, shipped before its kill
     let owner = api.person()?;
-    let r = api.signed(&owner, "POST", "/api/computers", Some(&json!({})))?;
+    let r = made(api, &owner)?;
     let id = r.body["computer"].as_str().unwrap_or("").to_string();
     anyhow::ensure!(r.status == 200 && id.starts_with("computer:"), "a computer: {r}");
     let (agent, chat, identity) = agent_in_chat(s, api, &owner, &id, &[])?;
@@ -1013,7 +1024,7 @@ fn killed_and_back(s: &Suite, api: &Api, owner: &crate::Keys, id: &str) -> Value
 /// asleep, beside its line's drain and stop and what its measure read.
 fn sleeps_as_it_grows(s: &mut Suite, api: &Api) -> Result<()> {
     let owner = api.person()?;
-    let r = api.signed(&owner, "POST", "/api/computers", Some(&json!({})))?;
+    let r = made(api, &owner)?;
     let id = r.body["computer"].as_str().unwrap_or("").to_string();
     anyhow::ensure!(r.status == 200 && id.starts_with("computer:"), "a computer: {r}");
     let (agent, chat, identity) = agent_in_chat(s, api, &owner, &id, &[])?;
