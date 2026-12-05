@@ -1423,8 +1423,8 @@ label.settings-line { cursor: pointer; }
 
 /* Event create/edit form inside floating popover (FIN-1100) */
 .schedules-ev-form { display: flex; flex-direction: column; gap: 8px; }
-.schedules-ev-row { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
-.schedules-ev-input, .schedules-ev-select, .schedules-ev-textarea { width: 100%; box-sizing: border-box; padding: 6px 8px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--bg-window); color: var(--text-primary); font: var(--type-body-sm); }
+.schedules-ev-row { display: grid; grid-template-columns: 1fr; gap: 6px; }
+.schedules-ev-input, .schedules-ev-select, .schedules-ev-textarea { width: 100%; min-width: 0; box-sizing: border-box; padding: 6px 8px; border: 1px solid var(--border-strong); border-radius: 7px; background: var(--bg-window); color: var(--text-primary); font: var(--type-body-sm); }
 .schedules-ev-textarea { resize: vertical; font-family: inherit; }
 .schedules-ev-check { display: inline-flex; align-items: center; gap: 6px; font: var(--type-body-sm); color: var(--text-secondary); cursor: pointer; }
 .schedules-act.primary { border-color: var(--primary); background: var(--primary); color: var(--primary-foreground); }
