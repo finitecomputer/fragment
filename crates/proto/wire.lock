@@ -593,6 +593,7 @@ field channels.read.query.before optional integer
 field channels.read.query.limit optional integer
 field fragments.archive.path.name required string
 field fragments.dock.path.name required string
+field fragments.list.query.archived optional string
 field fragments.list.query.for optional string
 field fragments.microphone.path.name required string
 field fragments.pin.path.name required string
@@ -621,6 +622,10 @@ field migrations.secrets.path.old required string
 field migrations.yes.path.old required string
 field migrations.zip.path.stage required string
 field notices.list.query.field optional string
+field search.find.query.after optional string
+field search.find.query.archived optional string
+field search.find.query.before optional string
+field search.find.query.in optional string
 field search.find.query.q required string
 field vault.answer.path.ask required string
 field vault.asked.path.ask required string

@@ -662,6 +662,29 @@ fn search_and_archive(s: &mut Suite, api: &Api, session: &str) -> Result<()> {
     let r = search("tomatoes")?;
     s.ok("nor does the chat's person find the outsider's", hits_in(&r, &own).is_empty() && hits_in(&r, &chat).len() == 1, &r);
 
+    // FIN-1044: an agent acting for its owner searches their reachable live chats
+    // via GET /api/search?q=…&for=… (and optional &in=…), never someone else's
+    let (member_agent, _) = super::delegation::agent_of(api, &member)?;
+    let outsider_id = api.identity(&outsider)?;
+    let r_agent = api.signed(&member_agent, "GET", &format!("/api/search?q=tomatoes&for={member_id}"), None)?;
+    let r_scoped = api.signed(&member_agent, "GET", &format!("/api/search?q=tomatoes&for={member_id}&in={chat}"), None)?;
+    let r_other_in = api.signed(&member_agent, "GET", &format!("/api/search?q=tomatoes&for={member_id}&in={own}"), None)?;
+    let r_wrong_for = api.signed(&member_agent, "GET", &format!("/api/search?q=tomatoes&for={outsider_id}"), None)?;
+    let r_bad_in = api.signed(&member_agent, "GET", &format!("/api/search?q=tomatoes&for={member_id}&in=bare-label"), None)?;
+    s.ok(
+        "an agent acting for its owner searches their reachable live chats, honors &in=, and never another's",
+        r_agent.status == 200
+            && hits_in(&r_agent, &chat).len() == 1
+            && hits_in(&r_agent, &own).is_empty()
+            && r_scoped.status == 200
+            && hits_in(&r_scoped, &chat).len() == 1
+            && r_other_in.status == 200
+            && r_other_in.body["messages"] == json!([])
+            && r_wrong_for.status == 403
+            && r_bad_in.status == 400,
+        json!({ "agent": r_agent.body, "scoped": r_scoped.body, "other_in": r_other_in.body, "wrong_for": r_wrong_for.status, "bad_in": r_bad_in.status }),
+    );
+
     // archiving: the person's own view, and only of what they hold a role on
     let archived = |r: &Reply, name: &str| r.body["fragments"].as_array().and_then(|l| l.iter().find(|f| f["name"] == name).map(|f| f["archived"] == true));
     let list = |keys: Option<&fragment_nip98::Keys>| match keys {
@@ -684,6 +707,14 @@ fn search_and_archive(s: &mut Suite, api: &Api, session: &str) -> Result<()> {
     let r = api.signed(&member, "PUT", &format!("/api/fragments/{chat}/archived"), Some(&json!({ "archived": true })))?;
     let unarchived = archive(&chat, json!({ "archived": false }))?;
     let (mine, member_list) = (list(None)?, list(Some(&member))?);
+    let r_agent_archived = api.signed(&member_agent, "GET", &format!("/api/search?q=garden&for={member_id}"), None)?;
+    let agent_row = r_agent_archived.body["fragments"].as_array().and_then(|l| l.iter().find(|f| f["name"] == chat.as_str()));
+    s.ok(
+        "an agent's GET /api/search strips its owner's personal view fields (archived, unread, sharing)",
+        r_agent_archived.status == 200
+            && agent_row.is_some_and(|row| row["archived"] != true && row["unread"].is_null() && row["sharing"].is_null() && row["preview"].is_null()),
+        &r_agent_archived,
+    );
     s.ok(
         "the member archives it for themselves: the person unarchives it, and each list keeps its own",
         r.status == 200 && unarchived.status == 200 && archived(&mine, &chat) == Some(false) && archived(&member_list, &chat) == Some(true),

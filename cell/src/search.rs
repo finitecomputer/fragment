@@ -1,6 +1,7 @@
 //! A fragment's half of search (docs/api.md, Search; the person's half is
 //! principal.rs): it sends the text of its messages to the lists of its
-//! people, the members who are not agents (agents need no search).
+//! members (people and agents alike, so an agent searching as itself reaches
+//! chats it is directly a member of).
 //!
 //! It is the index's delivery again, for a log instead of a row:
 //!
@@ -18,7 +19,7 @@
 //!   tightened past `viewer`, a channel gone, a new one) drops the log's
 //!   messages of the channels no longer searched and sends every row again
 //!   (`search_fence`): a copy never outlives every member's right to read it.
-//! - **The outbox.** Each person holds a cursor, `search_outbox`: the last
+//! - **The outbox.** Each member (person or agent) holds a cursor, `search_outbox`: the last
 //!   `n` their list took. It follows their index row (`index_change`): made
 //!   at 0 when a role is named (a new member gets the log from its start),
 //!   gone with the role (the row's removal drops their entries there). A
@@ -77,6 +78,9 @@ impl FragmentCell {
             "DELETE FROM search_log WHERE n <= (SELECT MAX(n) FROM search_log) - ?",
             vec![SqlStorageValue::Integer(limits::SEARCH_ENTRIES_PER_FRAGMENT_MAX)],
         )?;
+        // Ensure existing fragments upgraded from pre-agent-search releases
+        // backfill search cursors for pre-existing agent members once.
+        self.search_fence()?;
         // the idle cursors are behind now; one backing off keeps its wait.
         // Waking one is what needs the alarm: a cursor already due has it
         // armed, since every arming counts every due cursor (`arm`).
@@ -102,23 +106,28 @@ impl FragmentCell {
     }
 
     /// Fences search to the channels searched now, when they changed since
-    /// the rows last named them (an install, or a fragment from before rows
-    /// named them): the log drops the messages of the others, and every
-    /// list's row is sent again, which drops theirs there. Runs after each
-    /// install and before each index flush.
+    /// the rows last named them (an install, a fragment from before rows
+    /// named them, or a one-time `v2:` upgrade to backfill agent search
+    /// cursors): the log drops the messages of the others, and every
+    /// list's row is sent again, which drops theirs there and creates missing
+    /// cursors for existing members. Runs after each install, before each
+    /// index flush, and on `log_search`.
     pub(crate) fn search_fence(&self) -> CellResult<()> {
-        let now = serde_json::to_string(&self.searched_channels()?).expect("names serialize");
-        if self.meta(MetaKey::Searched)?.as_deref() == Some(now.as_str()) {
+        let channels = serde_json::to_string(&self.searched_channels()?).expect("names serialize");
+        let stamped = format!("v2:{channels}");
+        if self.meta(MetaKey::Searched)?.as_deref() == Some(stamped.as_str()) {
             return Ok(());
         }
-        self.set_meta(MetaKey::Searched, &now)?;
-        self.exec("DELETE FROM search_log WHERE channel NOT IN (SELECT value FROM json_each(?))", vec![now.into()])?;
-        self.reindex()
+        self.set_meta(MetaKey::Searched, &stamped)?;
+        self.exec("DELETE FROM search_log WHERE channel NOT IN (SELECT value FROM json_each(?))", vec![channels.into()])?;
+        self.reindex()?;
+        self.search_woke.set(true);
+        Ok(())
     }
 
-    /// A person's cursor follows their index row: made (from the log's
+    /// A member's cursor follows their index row: made (from the log's
     /// start) when a role is named and they have none, gone with the role.
-    /// An agent member gets none. Runs in the index change's turn.
+    /// Runs in the index change's turn.
     pub(crate) fn search_follows(&self, principal: &str, role: Option<Role>) -> CellResult<()> {
         match role {
             Some(_) => self.search_follow_rows("principal = ?", vec![principal.into()]),
@@ -126,16 +135,16 @@ impl FragmentCell {
         }
     }
 
-    /// Each person among the members `who` (a condition on `members`)
-    /// picks gets a cursor, as `search_follows` makes one: one statement,
-    /// one pass over the members, however many.
+    /// Each member `who` (a condition on `members`) picks gets a cursor, as
+    /// `search_follows` makes one: one statement, one pass over the members,
+    /// however many.
     pub(crate) fn search_follow_rows(&self, who: &str, binds: Vec<SqlStorageValue>) -> CellResult<()> {
         let mut all = vec![SqlStorageValue::Integer(js::now_ms())];
         all.extend(binds);
         self.exec(
             &format!(
                 "INSERT INTO search_outbox (principal, sent, attempts, next_at)
-                 SELECT principal, 0, 0, ? FROM members WHERE ({who}) AND (kind IS NULL OR kind != 'agent')
+                 SELECT principal, 0, 0, ? FROM members WHERE ({who})
                  ON CONFLICT (principal) DO NOTHING"
             ),
             all,

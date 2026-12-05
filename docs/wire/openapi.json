@@ -4944,6 +4944,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Pass `false` to exclude archived fragments server-side.",
+            "in": "query",
+            "name": "archived",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -4956,6 +4965,19 @@
               }
             },
             "description": "OK"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`invalid_request`",
+            "x-fragment-codes": [
+              "invalid_request"
+            ]
           },
           "401": {
             "content": {
@@ -7930,6 +7952,42 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Comma-separated full fragment names to narrow the search to (at most 32).",
+            "in": "query",
+            "name": "in",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only messages at or after this UTC date (YYYY-MM-DD) or RFC 3339 timestamp.",
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Only messages before this UTC date (YYYY-MM-DD) or RFC 3339 timestamp.",
+            "in": "query",
+            "name": "before",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Pass `false` to exclude archived fragments before the result limit.",
+            "in": "query",
+            "name": "archived",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -7969,6 +8027,19 @@
               "unauthenticated"
             ]
           },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            },
+            "description": "`forbidden`",
+            "x-fragment-codes": [
+              "forbidden"
+            ]
+          },
           "500": {
             "content": {
               "application/json": {
@@ -8004,7 +8075,7 @@
             "session": []
           }
         ],
-        "summary": "Search the signer's own list: titles and names, then messages.",
+        "summary": "Search the signer's list (or an asker's reachable fragments, for an agent): titles and names, then messages.",
         "tags": [
           "search"
         ]
