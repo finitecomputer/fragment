@@ -66,13 +66,14 @@ use std::path::Path;
 use anyhow::{ensure, Context, Result};
 
 /// Where runtime code is: what ships or runs for people.
-pub const RUNTIME: [(&str, &str); 11] = [
+pub const RUNTIME: [(&str, &str); 12] = [
     ("ios/", "the native iOS client (its Tests and UITests are tests)"),
     ("cell/", "the Worker: its Rust, entry.mjs and the platform's JavaScript, and the shell"),
     ("templates/", "the templates' apps, sites and skills, which fragments and computers run"),
     ("images/", "the computer images: the bridge, Hermes' boot, plugins and hooks, the screen pages"),
     ("cli/", "the CLI"),
     ("crates/core/", "the cell's pure logic"),
+    ("crates/finite-agent/", "the Finite Agent core runtime compiled into its split Wasm DO"),
     ("crates/proto/", "the wire types"),
     ("crates/templates/", "the release's files, embedded in the cell and the CLI"),
     ("crates/nip98/", "NIP-98 signatures, the cell's and the CLI's"),

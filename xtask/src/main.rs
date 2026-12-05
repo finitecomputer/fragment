@@ -1004,10 +1004,22 @@ fn check() -> Result<()> {
     run(devstack::outside_cargo("cargo")
         .args(["clippy", "--workspace", "--all-targets", "--all-features", "--", "-D", "warnings"])
         .current_dir(&root))?;
+    // crates/finite-agent is its own standalone workspace (zero fragment-* deps)
+    let finite_dir = root.join("crates/finite-agent");
+    run(devstack::outside_cargo("cargo").args(["test"]).current_dir(&finite_dir))?;
+    run(devstack::outside_cargo("cargo")
+        .args(["clippy", "--all-targets", "--", "-D", "warnings"])
+        .current_dir(&finite_dir))?;
     // the cell's build, then the admin Worker's, SearchIndex's module's and
     // the Computer's (cell/src/lib.rs, "Two Workers, one crate"): each its
     // own exports, and the object's code linted in its own build
-    for features in [&[][..], &["--no-default-features", "--features", "admin"], &["--no-default-features", "--features", "search_index"], &["--no-default-features", "--features", "computer"]] {
+    for features in [
+        &[][..],
+        &["--no-default-features", "--features", "admin"],
+        &["--no-default-features", "--features", "search_index"],
+        &["--no-default-features", "--features", "computer"],
+        &["--no-default-features", "--features", "finite_agent"],
+    ] {
         run(devstack::outside_cargo("cargo")
             .args(["clippy", "--target", "wasm32-unknown-unknown"])
             .args(features)

@@ -179,6 +179,7 @@ mod tests {
             ("ledger.rs", "LedgerCell", "cell"),
             ("computer/object.rs", "ComputerCell", "computer"),
             ("search_index/object.rs", "SearchIndexCell", "search_index"),
+            ("finite_agent/object.rs", "FiniteAgentCell", "finite_agent"),
             ("vault.rs", "VaultCell", "cell"),
             ("migrations.rs", "MigrationsCell", "cell"),
         ];
@@ -409,5 +410,30 @@ mod tests {
         let last = launch.lines().last().unwrap_or_default();
         assert!(last.contains("js::jobs_create_batch("), "the launch's first await is its one createBatch:\n{launch}");
         assert_eq!(uses(&files, "js::jobs_create_batch("), only("jobs.rs", 1), "and no other Workflow is made");
+    }
+
+    /// Goal: FiniteAgent builds into a Wasm module of its own
+    /// (`cell/src/lib.rs`, "One Worker, several Wasm modules"), so its object
+    /// reads its release through `config::Release` and never drags the cell's
+    /// whole `Config` or router into `build/finite-agent`; and the core crate
+    /// `crates/finite-agent` keeps zero `fragment-*` and zero `worker` deps so
+    /// it can be extracted standalone at any time.
+    #[test]
+    fn the_finite_agent_stays_isolated() {
+        let files = cell_sources();
+        let object: BTreeMap<String, String> = files.into_iter().filter(|(path, _)| path.starts_with("finite_agent/object")).collect();
+        assert!(object.contains_key("finite_agent/object.rs"), "FiniteAgent's object is finite_agent/object.rs");
+        for needle in ["Config::from_env", "config::Config", "crate::route(", "platform_answer("] {
+            assert!(uses(&object, needle).is_empty(), "FiniteAgent's object names no {needle}");
+        }
+        let manifest = std::fs::read_to_string(crate::devstack::repo_root().join("crates/finite-agent/Cargo.toml")).expect("crates/finite-agent/Cargo.toml reads");
+        for line in manifest.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('#') || trimmed.is_empty() {
+                continue;
+            }
+            assert!(!trimmed.starts_with("fragment-") && !trimmed.contains("\"fragment-"), "crates/finite-agent must have zero fragment-* deps: {trimmed}");
+            assert!(!trimmed.starts_with("worker ") && !trimmed.starts_with("worker=") && !trimmed.starts_with("worker-"), "crates/finite-agent must have zero worker deps: {trimmed}");
+        }
     }
 }

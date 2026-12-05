@@ -58,6 +58,7 @@ mod cs;
 mod error;
 mod export;
 mod files;
+mod finite_agent;
 mod fragment;
 mod glance;
 mod icon;
@@ -120,6 +121,9 @@ use routed::{Credential, Routed, Signed};
 
 #[cfg(feature = "computer")]
 pub use computer::ComputerCell;
+#[cfg(feature = "finite_agent")]
+pub use finite_agent::FiniteAgentCell;
+pub use finite_agent::FiniteEgress;
 pub use computer::ComputerEgress;
 pub use fragment::FragmentCell;
 pub use principal::PrincipalCell;
@@ -181,11 +185,12 @@ const LLMS_FULL_TXT: &fragment_templates::File = &fragment_templates::GUIDE_MD;
 // into its module alone (`#[cfg(feature = "search_index")]`), its callers'
 // into the cell's. A build is one of these, never two at once.
 #[cfg(any(
-    all(feature = "cell", any(feature = "admin", feature = "search_index", feature = "computer")),
-    all(feature = "admin", any(feature = "search_index", feature = "computer")),
-    all(feature = "search_index", feature = "computer"),
+    all(feature = "cell", any(feature = "admin", feature = "search_index", feature = "computer", feature = "finite_agent")),
+    all(feature = "admin", any(feature = "search_index", feature = "computer", feature = "finite_agent")),
+    all(feature = "search_index", any(feature = "computer", feature = "finite_agent")),
+    all(feature = "computer", feature = "finite_agent"),
 ))]
-compile_error!("one build at a time: the cell's (the default feature), or `--no-default-features` with `admin`, `search_index` or `computer` (xtask/src/build.rs)");
+compile_error!("one build at a time: the cell's (the default feature), or `--no-default-features` with `admin`, `search_index`, `computer` or `finite_agent` (xtask/src/build.rs)");
 
 #[cfg(feature = "cell")]
 #[event(queue)]
@@ -1633,7 +1638,7 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
         // a signer's own connections, computers and Vault (vault.rs: theirs
         // alone, never an agent's): one body read and one signature checked
         // for the three, each its module's to answer
-        (method, ["api", area @ ("connections" | "computers" | "vault"), rest @ ..]) => {
+        (method, ["api", area @ ("connections" | "computers" | "vault" | "finite-agents"), rest @ ..]) => {
             let area = *area;
             let body = read_body(&mut req, limits::BODY_MAX_BYTES).await?;
             let who = signer(env, &req, &url, &body).await?;
@@ -1641,6 +1646,7 @@ async fn platform_answer(mut req: Request, env: &Env, ctx: &Context, cfg: &'stat
             match area {
                 "connections" => connections::route(&req, env, &url, &who, method, &rest, &body).await,
                 "computers" => computer::route(env, &who.identity.id, who.identity.kind, method, &rest, &body).await,
+                "finite-agents" => finite_agent::route(env, &who.identity.id, who.identity.kind, method, &rest, &body).await,
                 _ => vault::route(env, &url, &who, method, &rest, &body).await,
             }
         }

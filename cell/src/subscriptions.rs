@@ -99,8 +99,8 @@ impl FragmentCell {
             .iter()
             .map(|r| {
                 let url = r["url"].as_str().unwrap_or("");
-                // a computer's wake subscription has no URL anyone fetches (runs_on.rs)
-                let wake = url.starts_with("computer:");
+                // a computer's or FiniteAgent's wake subscription has no URL anyone fetches (runs_on.rs)
+                let wake = url.starts_with("computer:") || url.starts_with(crate::finite_agent::WAKE_PREFIX);
                 json!({ "id": r["id"], "principal": npub::display(r["principal"].as_str().unwrap_or("")), "channel": r["channel"], "url": (!wake).then_some(url), "wake": wake, "createdAt": r["created_at"] })
             })
             .collect();

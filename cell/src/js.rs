@@ -840,6 +840,38 @@ pub fn transaction_sync<T: 'static>(state: &JsValue, f: impl FnOnce() -> CellRes
     }
 }
 
+/// Synchronous `storage.transactionSync` for a borrowed `FnMut` callback (used
+/// by `finite_agent::sql::Sql::atomically`). `transactionSync` runs its
+/// callback synchronously before returning, so the raw pointer never escapes.
+#[cfg(feature = "finite_agent")]
+pub fn transaction_sync_mut(state: &JsValue, f: &mut dyn FnMut() -> std::result::Result<(), String>) -> std::result::Result<(), String> {
+    let storage = get(state, "storage").map_err(|e| e.message)?;
+    let ptr: *mut (dyn FnMut() -> std::result::Result<(), String> + '_) = f;
+    let ptr: *mut (dyn FnMut() -> std::result::Result<(), String> + 'static) = unsafe { std::mem::transmute(ptr) };
+    let slot: std::rc::Rc<std::cell::RefCell<Option<std::result::Result<(), String>>>> = std::rc::Rc::default();
+    let out = slot.clone();
+    let body = Closure::once(move || -> Result<JsValue, JsValue> {
+        // SAFETY: `storage.transactionSync` invokes this closure synchronously
+        // before returning to `transaction_sync_mut`, while `f` is live.
+        let answer = unsafe { (*ptr)() };
+        let failed = answer.is_err();
+        *out.borrow_mut() = Some(answer);
+        if failed {
+            return Err(thrown("rolled back"));
+        }
+        Ok(JsValue::UNDEFINED)
+    });
+    let ran = call(&storage, "transactionSync", &[body.as_ref().clone()]);
+    let answered = slot.borrow_mut().take();
+    match (ran, answered) {
+        (Ok(_), Some(Ok(()))) => Ok(()),
+        (Err(_), Some(Err(e))) => Err(e),
+        (Err(e), _) => Err(format!("transactionSync: {}", js_message(&e))),
+        (Ok(_), Some(Err(_))) => unreachable!("transactionSync returned past a callback that threw"),
+        (Ok(_), None) => unreachable!("transactionSync returned without running its callback"),
+    }
+}
+
 /// `env.AI.run(model, input, {gateway, returnRawResponse: true})`: the
 /// model's answer as the vendor sent it, through the named AI Gateway
 /// (spike S4: the binding is pre-authenticated, so the Worker holds no
@@ -1007,4 +1039,72 @@ pub fn random_bytes<const N: usize>() -> [u8; N] {
 
 pub fn random_hex<const N: usize>() -> String {
     hex::encode(random_bytes::<N>())
+}
+
+/// Invokes `ctx.finiteHost.apiFetch(agent, method, path, body)` in-process
+/// through Fragment's `ComputerEgress` (full NIP-98 signing + mandate checks).
+#[cfg(feature = "finite_agent")]
+pub async fn finite_api_fetch(
+    raw_ctx: &JsValue,
+    agent: &str,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> CellResult<worker::Response> {
+    let host = get(raw_ctx, "finiteHost")?;
+    let body_js = match body {
+        Some(b) => JsValue::from_str(b),
+        None => JsValue::NULL,
+    };
+    let out = await_js(
+        call(&host, "apiFetch", &[agent.into(), method.into(), path.into(), body_js]),
+        "finiteHost.apiFetch",
+    )
+    .await?;
+    let resp: worker_sys::web_sys::Response = out
+        .dyn_into()
+        .map_err(|_| CellError::host("finiteHost.apiFetch did not return a Response"))?;
+    Ok(worker::Response::from(resp))
+}
+
+/// Invokes `ctx.finiteHost.modelStream(agent, bodyJson, tier)` in-process
+/// through Fragment's One Pipe (`models.rs` + `Ledger` billing + devstack fake).
+#[cfg(feature = "finite_agent")]
+pub async fn finite_model_stream(
+    raw_ctx: &JsValue,
+    agent: &str,
+    body_json: &str,
+    tier: Option<&str>,
+) -> CellResult<worker::Response> {
+    let host = get(raw_ctx, "finiteHost")?;
+    let tier_js = match tier {
+        Some(t) => JsValue::from_str(t),
+        None => JsValue::NULL,
+    };
+    let out = await_js(
+        call(&host, "modelStream", &[agent.into(), body_json.into(), tier_js]),
+        "finiteHost.modelStream",
+    )
+    .await?;
+    let resp: worker_sys::web_sys::Response = out
+        .dyn_into()
+        .map_err(|_| CellError::host("finiteHost.modelStream did not return a Response"))?;
+    Ok(worker::Response::from(resp))
+}
+
+/// Invokes `ctx.finiteHost.runCode(code, props)` in an isolated `env.LOADER`
+/// dynamic Worker (`globalOutbound: null`, bounded `cpuMs`).
+#[cfg(feature = "finite_agent")]
+pub async fn finite_run_code(
+    raw_ctx: &JsValue,
+    code: &str,
+    props: &serde_json::Value,
+) -> CellResult<serde_json::Value> {
+    let host = get(raw_ctx, "finiteHost")?;
+    let out = await_js(
+        call(&host, "runCode", &[code.into(), to_js(props)]),
+        "finiteHost.runCode",
+    )
+    .await?;
+    from_js(&out).map_err(CellError::host)
 }

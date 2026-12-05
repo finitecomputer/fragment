@@ -124,9 +124,13 @@ struct Subscribe {
     channel: String,
 }
 
-/// A wake subscription's URL: no one fetches it.
+/// A wake subscription's URL: no one fetches it (`computer:<id>` or `finite:<agent>`).
 pub(crate) fn wake_url(computer: &str) -> String {
-    format!("computer:{}", computer.trim_start_matches("computer:"))
+    if computer.starts_with(crate::finite_agent::WAKE_PREFIX) {
+        computer.to_string()
+    } else {
+        format!("computer:{}", computer.trim_start_matches("computer:"))
+    }
 }
 
 impl FragmentCell {
@@ -628,12 +632,9 @@ impl FragmentCell {
     }
 
     /// An agent became a member here (`set_member`, `join`): its computer
-    /// is to hear so, in the turn of the membership's write (the row is
-    /// sent by `flush_joined`). A deployment without computers tells no one.
+    /// or FiniteAgent is to hear so, in the turn of the membership's write
+    /// (the row is sent by `flush_joined`).
     pub(crate) fn agent_added(&self, identity: &str, owner: Option<&str>, added_at: i64) -> CellResult<()> {
-        if self.cfg.computer_image.is_none() {
-            return Ok(());
-        }
         let owner = owner.ok_or_else(|| CellError::host(format!("agent {identity} has no owner")))?;
         assert!(npub::is_identity(identity), "a notice names an agent's identity, not {identity:?}");
         assert!(added_at > 0, "a notice names when its agent joined");
@@ -715,11 +716,20 @@ impl FragmentCell {
                         json!({ "principal": npub::display(&n.principal), "computer": computer, "agent": agent, "posted": posted }),
                     );
                     let env = self.env.clone();
+                    let joined_fragment = name.clone();
                     worker::wasm_bindgen_futures::spawn_local(async move {
-                        // its join's notice, posted just now on its agent's tasks
-                        let asked = crate::computer::calls::WakeUp { why: fragment_core::computer::Wake::Joined, at: Some(crate::js::now_ms()) };
-                        if let Err(e) = crate::computer::tell(&env, &computer, &asked).await {
-                            console_log!("{}", json!({ "fragment": "joined-wake", "computer": computer, "error": e.message }));
+                        let now = Some(crate::js::now_ms());
+                        if computer.starts_with(crate::finite_agent::WAKE_PREFIX) {
+                            let asked = crate::finite_agent::WakeJoined { fragment: joined_fragment, at: now };
+                            if let Err(e) = crate::finite_agent::tell(&env, &computer, &asked).await {
+                                console_log!("{}", json!({ "fragment": "joined-wake", "finite": computer, "error": e.message }));
+                            }
+                        } else {
+                            // its join's notice, posted just now on its agent's tasks
+                            let asked = crate::computer::calls::WakeUp { why: fragment_core::computer::Wake::Joined, at: now };
+                            if let Err(e) = crate::computer::tell(&env, &computer, &asked).await {
+                                console_log!("{}", json!({ "fragment": "joined-wake", "computer": computer, "error": e.message }));
+                            }
                         }
                     });
                 }

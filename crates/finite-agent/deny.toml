@@ -1,0 +1,13 @@
+# cargo-deny's policy for crates/finite-agent's standalone Cargo.lock.
+# Matches root deny.toml; docs/security/dependency-scanning.md.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+unsound = "all"
+unmaintained = "workspace"
+yanked = "warn"
+unused-ignored-advisory = "deny"
+ignore = []

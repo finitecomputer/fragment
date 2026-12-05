@@ -189,8 +189,12 @@ pub const VAULT: Class = Class { name: "Vault", steps: &[step!("baseline", "vaul
 /// with the move, by a `deleted_classes` tag (the debt ledger).
 pub const MIGRATIONS: Class = Class { name: "Migrations", steps: &[step!("baseline", "migrations/0001_baseline.sql"), step!("opened_manifest", "migrations/0002_opened_manifest.sql"), step!("routine_generation", "migrations/0003_routine_generation.sql"), step!("people_by_person", "migrations/0004_people_by_person.sql"), step!("people_comped", "migrations/0005_people_comped.sql"), step!("withdrawn_why", "migrations/0006_withdrawn_why.sql"), step!("waiting_forward_only", "migrations/0007_waiting_forward_only.sql")], variants: &[], kept: &[] };
 
+/// A Finite Agent's own Durable Object (crates/finite-agent,
+/// cell/src/finite_agent/object.rs): one isolated Hybrid memory per agent.
+pub const FINITE_AGENT: Class = Class { name: "FiniteAgent", steps: &[step!("baseline", "finiteagent/0001_baseline.sql")], variants: &[], kept: &[] };
+
 /// Every platform class, as the lock lists them.
-pub const CLASSES: [&Class; 8] = [&FRAGMENT, &REGISTRY, &PRINCIPAL, &LEDGER, &COMPUTER, &SEARCH_INDEX, &VAULT, &MIGRATIONS];
+pub const CLASSES: [&Class; 9] = [&FRAGMENT, &REGISTRY, &PRINCIPAL, &LEDGER, &COMPUTER, &SEARCH_INDEX, &VAULT, &MIGRATIONS, &FINITE_AGENT];
 
 /// What the runner needs of an object's SQLite: statements run, and rows
 /// read, each an object of its columns. The cell's is the object's
@@ -1000,7 +1004,7 @@ mod tests {
         assert_eq!(commits, ["035ee8e8", "33e323cd", "76adcb35", "7b84dcd3", "e62d9991"]);
         for commit in &commits {
             // a class made since versions has no object from before them
-            for class in CLASSES.into_iter().filter(|c| c.name != SEARCH_INDEX.name && c.name != VAULT.name && c.name != MIGRATIONS.name) {
+            for class in CLASSES.into_iter().filter(|c| c.name != SEARCH_INDEX.name && c.name != VAULT.name && c.name != MIGRATIONS.name && c.name != FINITE_AGENT.name) {
                 let ddl = std::fs::read_to_string(root.join(commit).join(format!("{}.sql", class.name.to_ascii_lowercase()))).expect("a class's schema");
                 let db = Lite::new();
                 db.exec(&ddl).expect("as it ran");

@@ -11,6 +11,7 @@ import { readAgain, restoreChecked } from "./backups.mjs";
 import { REAL_CLOCK, after, movedClock } from "./clock.mjs";
 import { intercept, interceptSwap, settled, startIntercepted } from "./intercepts.mjs";
 import { fpacRoute } from "./fpac.mjs";
+import { createFiniteHost, sandboxInvoke } from "./finite-sandbox.mjs";
 import { relay } from "./relay.mjs";
 import * as rs from "./build/index.js";
 // A SimpleX door's object and its container's egress: JavaScript of its
@@ -108,6 +109,50 @@ export class SearchIndex extends DurableObject {
   }
   fetch(request) { return this.rs.fetch(request); }
   alarm(info) { return this.rs.alarm(info); }
+}
+
+// A Finite Agent's own Durable Object (finite_agent.rs): its Rust is a Wasm
+// module of its own (cell/src/lib.rs, "One Worker, several Wasm modules"),
+// imported at the isolate's first Finite Agent, which holds every event
+// until it is in place. Its `env.LOADER` codemode sandbox and in-process
+// Fragment egress bridge stay here on `ctx.finiteHost`.
+let finiteAgentWasm;
+export class FiniteAgent extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    Object.defineProperty(ctx, "finiteHost", { value: createFiniteHost(ctx, env, rs) });
+    ctx.blockConcurrencyWhile(async () => {
+      const wasm = await (finiteAgentWasm ??= import("./build/finite-agent/index.js"));
+      this.rs = new wasm.FiniteAgentCell(ctx, env);
+    });
+  }
+  fetch(request) { return this.rs.fetch(request); }
+  alarm(info) { return this.rs.alarm(info); }
+}
+
+// Capability bridge handed as `env.HOST` into a Finite Agent's isolated
+// `env.LOADER` codemode sandbox (`globalOutbound: null`). Its `ctx.props`
+// bind `{ agent, finiteId, chatId, sharedChatOnly }` unforgeably outside
+// the sandbox.
+export class FiniteSandboxHost extends WorkerEntrypoint {
+  async invoke(ns, method, args) {
+    const props = this.ctx.props;
+    const askSelf = async (path, body) => {
+      const resp = await this.env.FINITE_AGENT.getByName(props.finiteId).fetch(rs.InternalRoute.request(this.env, path, JSON.stringify(body)));
+      const text = await resp.text();
+      let data = null;
+      try {
+        data = text ? JSON.parse(text) : null;
+      } catch {
+        data = text;
+      }
+      if (!resp.ok) {
+        throw new Error((data && data.message) || `${path} answered ${resp.status}`);
+      }
+      return data;
+    };
+    return sandboxInvoke(ns, method, args, props, this.env, this.ctx, rs, askSelf);
+  }
 }
 
 // A person's Vault (vault.rs): their secrets, sealed; the router and the
