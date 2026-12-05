@@ -73,9 +73,16 @@ pub struct ComputerAgent {
     pub credentials: Vec<AgentCredential>,
     /// Which of its owner's accounts it uses at each connection that takes
     /// several (`PUT …/agents/{fragment}/accounts/{provider}`): provider →
-    /// the account's id. None named: the default, the oldest connected.
+    /// the account's id (its default when it holds several, or its single
+    /// pick). None named: the owner's default.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub accounts: std::collections::BTreeMap<String, String>,
+    /// When narrowed to a specific subset of its owner's accounts at a
+    /// multi-account connection: provider → sorted list of allowed account
+    /// ids (empty means none). Absent: all of its owner's accounts (unless
+    /// a legacy single pick in `accounts` narrows it).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub account_sets: std::collections::BTreeMap<String, Vec<String>>,
     /// The guest's view only: its identity's key (64 hex), the one its
     /// fragment signs as, which a door's ticket is checked with
     /// (fragment_core::door).
@@ -181,6 +188,25 @@ pub struct AgentCredential {
     /// calls with the placeholder as its key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_base: Option<String>,
+    /// For a multi-account connection: the Pipes account id this placeholder
+    /// targets (`data_installation_…`). Absent for single-account providers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    /// For a multi-account connection: the account's display label (email).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// Optional owner-chosen nickname for this account (e.g. "Work").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
+    /// Whether this account is the agent's default for this provider.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default: bool,
+    /// Access level granted to this account (`read` or `write`), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<ConnectionAccess>,
+    /// Scopes granted to this account, for guest discovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub granted: Option<Vec<String>>,
 }
 
 /// A provider as its person sees it (`GET /api/connections`): the state
@@ -333,6 +359,12 @@ pub struct ConnectionAccount {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// Optional owner-chosen nickname (e.g. "Work", "Personal").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
+    /// Whether this account is the owner's chosen default for its provider.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub default: bool,
     pub state: ProviderState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub granted: Option<Vec<String>>,
@@ -385,13 +417,18 @@ pub struct AgentConnections {
 
 /// `PUT /api/computers/{id}/agents/{fragment}/accounts/{provider}`: which
 /// of its owner's accounts there the agent uses, by its id (one of theirs,
-/// as `GET /api/connections` lists it), or `null` for the default. The
-/// field is named even when it is `null`, as `AgentConnections`' is.
+/// as `GET /api/connections` lists it), or `null` for the default. When
+/// `accounts` is present, it narrows the agent to that subset of account ids
+/// (or empty for none), while `account` picks the agent's default among them
+/// (`null` follows the owner's default). The `account` field is named even
+/// when it is `null`, as `AgentConnections`' is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentAccount {
     #[serde(deserialize_with = "Option::deserialize")]
     pub account: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accounts: Option<Vec<String>>,
 }
 
 /// `GET /api/computers/{id}` (its owner), `POST /api/computers` (made, or
@@ -921,7 +958,7 @@ mod tests {
         assert_eq!(all.connections, None);
         let narrowed: AgentConnections = serde_json::from_str(r#"{"connections":["github"]}"#).unwrap();
         assert_eq!(narrowed.connections, Some(vec!["github".to_string()]));
-        let agent = ComputerAgent { fragment: "juniper--k3x9".into(), identity: "id:a".into(), label: "juniper".into(), owner: "id:p".into(), connections: None, model_providers: vec![], credentials: vec![], accounts: Default::default(), key: None };
+        let agent = ComputerAgent { fragment: "juniper--k3x9".into(), identity: "id:a".into(), label: "juniper".into(), owner: "id:p".into(), connections: None, model_providers: vec![], credentials: vec![], accounts: Default::default(), account_sets: Default::default(), key: None };
         let v = serde_json::to_value(&agent).unwrap();
         assert_eq!(v["connections"], serde_json::Value::Null, "the default is named, as null");
         assert!(v.get("credentials").is_none(), "the owner's view names no placeholder");
@@ -965,12 +1002,42 @@ mod tests {
     /// The guest's credentials on the wire, as an image reads them.
     #[test]
     fn a_guests_credential() {
-        let c = AgentCredential { provider: "google".into(), kind: ProviderKind::Connection, env: vec!["GOOGLE_OAUTH_ACCESS_TOKEN".into()], placeholder: "fcx_google_00".into(), hosts: vec!["www.googleapis.com".into()], model_base: None };
+        let c = AgentCredential {
+            provider: "google".into(),
+            kind: ProviderKind::Connection,
+            env: vec!["GOOGLE_OAUTH_ACCESS_TOKEN".into()],
+            placeholder: "fcx_google_00".into(),
+            hosts: vec!["www.googleapis.com".into()],
+            model_base: None,
+            account_id: None,
+            account: None,
+            nickname: None,
+            default: false,
+            access: None,
+            granted: None,
+        };
         let v = serde_json::to_value(&c).unwrap();
         assert_eq!(v, serde_json::json!({ "provider": "google", "kind": "connection", "env": ["GOOGLE_OAUTH_ACCESS_TOKEN"], "placeholder": "fcx_google_00", "hosts": ["www.googleapis.com"] }));
+        // multi-account credential carries account metadata additively
+        let multi = AgentCredential {
+            account_id: Some("data_installation_1".into()),
+            account: Some("work@acme.com".into()),
+            nickname: Some("Work".into()),
+            default: true,
+            access: Some(ConnectionAccess::Write),
+            granted: Some(vec!["mail.read".into()]),
+            ..c.clone()
+        };
+        let mv = serde_json::to_value(&multi).unwrap();
+        assert_eq!((&mv["accountId"], &mv["account"], &mv["nickname"], &mv["default"], &mv["access"]), (&serde_json::json!("data_installation_1"), &serde_json::json!("work@acme.com"), &serde_json::json!("Work"), &serde_json::json!(true), &serde_json::json!("write")));
         // an own key's provider that serves models names their base
-        let own = AgentCredential { provider: "openrouter".into(), kind: ProviderKind::Own, env: vec!["OPENROUTER_API_KEY".into()], placeholder: "fck_openrouter_00".into(), hosts: vec!["openrouter.ai".into()], model_base: Some("https://openrouter.ai/api/v1".into()) };
+        let own = AgentCredential { provider: "openrouter".into(), kind: ProviderKind::Own, env: vec!["OPENROUTER_API_KEY".into()], placeholder: "fck_openrouter_00".into(), hosts: vec!["openrouter.ai".into()], model_base: Some("https://openrouter.ai/api/v1".into()), ..c };
         assert_eq!(serde_json::to_value(&own).unwrap()["modelBase"], "https://openrouter.ai/api/v1");
         assert_eq!(serde_json::to_value(ProviderState::NeedsReauthorization).unwrap(), "needs_reauthorization");
+        // AgentAccount still reads legacy `{account}` and new `{account, accounts}`
+        let legacy: AgentAccount = serde_json::from_str(r#"{"account":"data_1"}"#).unwrap();
+        assert_eq!((legacy.account.as_deref(), legacy.accounts), (Some("data_1"), None));
+        let subset: AgentAccount = serde_json::from_str(r#"{"account":null,"accounts":["data_1","data_2"]}"#).unwrap();
+        assert_eq!((subset.account, subset.accounts), (None, Some(vec!["data_1".into(), "data_2".into()])));
     }
 }

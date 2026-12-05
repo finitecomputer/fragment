@@ -86,6 +86,8 @@ pub(super) const SWAP_CHECKS: &[&str] = &[
     "on the same keys, the calls their rows do not deny go on: Browser Use's start on the very path whose list is denied, ElevenLabs' speech, Firecrawl's scrape",
     "an operator key its provider echoes back reaches the guest named as its provider ({{name}}), never as the key",
     "over plain http a provider's host is not caught (HTTPS alone is): the call goes out as it came, with its placeholder, and no key is put on it",
+    "an un-narrowed agent receives distinct account-bound placeholders for all connected accounts (env on default only) and can use both accounts in the same session",
+    "per-agent account narrowing (accountSets) allows only the chosen subset and refuses narrowed-away account placeholders with 403",
 ];
 
 /// What one call of a charge's unit is charged (`<vendor>:<unit>`).
@@ -131,6 +133,11 @@ pub(super) fn placeholder(s: &Suite, id: &str, agent: &str, provider: &str) -> S
     let kind = if [SWAP_CONNECTION, SEVERAL, ORG_CONNECTION].contains(&provider) { fragment_core::catalog::Kind::Connection } else { fragment_core::catalog::Kind::Operator };
     let tag = fragment_core::swap::TagKey::derive(&s.host_secret).tag(id, agent, provider);
     fragment_core::swap::Placeholder::new(kind, provider, &tag).text()
+}
+
+pub(super) fn account_placeholder(s: &Suite, id: &str, agent: &str, provider: &str, account: &str) -> String {
+    let tag = fragment_core::swap::TagKey::derive(&s.host_secret).account_tag(id, agent, provider, account);
+    fragment_core::swap::Placeholder::new(fragment_core::catalog::Kind::Connection, provider, &tag).text()
 }
 
 /// The upstream fake's last request, after `before` of them.
@@ -251,7 +258,46 @@ pub(super) fn swap_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn 
     let swapped = |s: &Suite| s.workos.tokens(SEVERAL).last().is_some_and(|t| s.upstream.seen().last().is_some_and(|seen| seen["host"] == SEVERAL_HOST && seen["auth"]["authorization"] == format!("Bearer {t}")));
     let said = say(s, 121, &fetch(s))?;
     s.ok(SWAP_CHECKS[28], listed == [work.clone(), home.clone()] && said.starts_with("fetched 200") && whose(s).as_deref() == Some(work.as_str()) && swapped(s), json!({ "listed": listed, "said": said }));
+    // one single agent holds and swaps BOTH accounts simultaneously (FIN-184)
+    let work_ph = account_placeholder(s, w.id, w.agent, SEVERAL, &work);
+    let home_ph = account_placeholder(s, w.id, w.agent, SEVERAL, &home);
+    let given = say(s, 230, "credentials")?;
+    let said_work = say(s, 231, &format!("fetch https://{SEVERAL_HOST}/v1/me with {work_ph}"))?;
+    let who_work = whose(s);
+    let swapped_work = swapped(s);
+    let said_home = say(s, 232, &format!("fetch https://{SEVERAL_HOST}/v1/me with {home_ph}"))?;
+    let who_home = whose(s);
+    let swapped_home = swapped(s);
+    s.ok(
+        SWAP_CHECKS[50],
+        given.contains(&work_ph)
+            && given.contains(&home_ph)
+            && said_work.starts_with("fetched 200")
+            && who_work.as_deref() == Some(work.as_str())
+            && swapped_work
+            && said_home.starts_with("fetched 200")
+            && who_home.as_deref() == Some(home.as_str())
+            && swapped_home,
+        json!({ "given": given, "work": [said_work, who_work], "home": [said_home, who_home] }),
+    );
+    // per-agent account narrowing (accountSets): allow only `work`, refuse `home`
     let picked = format!("/api/computers/{}/agents/{}/accounts/{SEVERAL}", w.id, w.agent);
+    let bad_set = api.signed(w.owner, "PUT", &picked, Some(&json!({ "account": home, "accounts": [work] })))?;
+    let narrowed = api.signed(w.owner, "PUT", &picked, Some(&json!({ "account": null, "accounts": [work] })))?;
+    let shown_set = narrowed.body["agents"].as_array().and_then(|l| l.iter().find(|a| a["fragment"] == w.agent)).map(|a| a["accountSets"][SEVERAL].clone()).unwrap_or(Value::Null);
+    let ok_work = say(s, 233, &format!("fetch https://{SEVERAL_HOST}/v1/me with {work_ph}"))?;
+    let minted_before = s.workos.tokens(SEVERAL).len();
+    let denied_home = say(s, 234, &format!("fetch https://{SEVERAL_HOST}/v1/me with {home_ph}"))?;
+    s.ok(
+        SWAP_CHECKS[51],
+        bad_set.status == 400
+            && narrowed.status == 200
+            && shown_set == json!([work])
+            && ok_work.starts_with("fetched 200")
+            && denied_home.starts_with("fetched 403")
+            && s.workos.tokens(SEVERAL).len() == minted_before,
+        json!({ "badSet": bad_set.status, "narrowed": narrowed.status, "shownSet": shown_set, "okWork": ok_work, "deniedHome": denied_home }),
+    );
     let pick = api.signed(w.owner, "PUT", &picked, Some(&json!({ "account": home })))?;
     let shown = pick.body["agents"].as_array().and_then(|l| l.iter().find(|a| a["fragment"] == w.agent)).map(|a| a["accounts"][SEVERAL].clone()).unwrap_or(Value::Null);
     let said = say(s, 122, &fetch(s))?;
@@ -1354,6 +1400,8 @@ pub(super) const GRANT_CHECKS: &[&str] = &[
     "a provider taken away is refused at the agent's very next request, reaching no provider; given back, its next request goes",
     "a computer's row from before the move, still owed (narrowed, an account picked), is honoured at the agent's next request by a fragment that holds none: taken whole, and owed no more",
     "taken once: a row its computer sends later (every provider) is ignored by a fragment holding grants of its own, the agent's next request refused, reaching no provider, and owed no more",
+    "after a provider is downgraded to one account, retained account restrictions (an accountSet, an empty accountSet, or a legacy pick) fail closed: no placeholder is issued and a cached placeholder is refused 403 reaching no provider",
+    "clearing retained account restrictions on a single-account provider with nulls restores access, while clearing an unrestricted single-account provider stays refused 400",
 ];
 
 /// The checks; answers how many turns of the agent's they took. Run while
@@ -1460,6 +1508,53 @@ pub(super) fn grant_checks(s: &mut Suite, api: &Api, w: &Swapping, fetched: &dyn
     let back = allow(w.owner, "", Value::Null)?;
     let unpicked = api.signed(w.owner, "PUT", &format!("/api/computers/{}/agents/{}/accounts/{SEVERAL}", w.id, w.agent), Some(&json!({ "account": null })))?;
     anyhow::ensure!(back.status == 200 && unpicked.status == 200, "the agent given every provider again, its pick cleared: {back}; {unpicked}");
+
+    // Deployment downgrade: SWAP_CONNECTION (google) has accounts_max == 1.
+    // Simulate retained multi-account grants from before a downgrade:
+    // (a) Work-only accountSets, (b) empty accountSets [], (c) legacy single pick.
+    // In all three cases, credentials must omit google and swapping the cached
+    // provider placeholder must return 403 reaching no upstream and minting no token.
+    let set_grants = |grants: Value| api.unsigned("POST", "/api/test/fragment", Some(&json!({ "fragment": w.agent, "op": "set-grants", "grants": grants })));
+    let mut downgrade_ok = true;
+    let mut downgrade_diag = vec![];
+    for (idx, (label, grants)) in [
+        ("work-only", json!({ "connections": null, "accounts": {}, "account_sets": { SWAP_CONNECTION: ["data_work"] } })),
+        ("empty-set", json!({ "connections": null, "accounts": {}, "account_sets": { SWAP_CONNECTION: [] } })),
+        ("legacy-pick", json!({ "connections": null, "accounts": { SWAP_CONNECTION: "data_work" } })),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let planted = set_grants(grants)?;
+        let n_base = 240 + (idx as u32) * 2;
+        let given = say(s, n_base, "credentials")?;
+        let omitted = !given.contains(&format!("{SWAP_CONNECTION} {SWAP_CONNECTION_ENV}"));
+        let seen_before = s.upstream.seen().len();
+        let tokens_before = s.workos.tokens(SWAP_CONNECTION).len();
+        let refused = say(s, n_base + 1, &google(s))?;
+        let unreached = s.upstream.seen().len() == seen_before;
+        let no_mint = s.workos.tokens(SWAP_CONNECTION).len() == tokens_before;
+        let ok = planted.status == 200 && omitted && refused.starts_with("fetched 403") && unreached && no_mint;
+        downgrade_ok &= ok;
+        downgrade_diag.push(json!({ "case": label, "planted": planted.status, "omitted": omitted, "refused": refused, "unreached": unreached, "noMint": no_mint }));
+    }
+    s.ok(GRANT_CHECKS[5], downgrade_ok, json!(downgrade_diag));
+
+    // Owner clears the retained restriction with nulls (escape hatch after downgrade),
+    // restoring google access; clearing again once unrestricted stays refused 400.
+    let acct_path = format!("/api/computers/{}/agents/{}/accounts/{SWAP_CONNECTION}", w.id, w.agent);
+    let cleared = api.signed(w.owner, "PUT", &acct_path, Some(&json!({ "account": null, "accounts": null })))?;
+    let given_after = say(s, 246, "credentials")?;
+    let restored_call = say(s, 247, &google(s))?;
+    let cleared_again = api.signed(w.owner, "PUT", &acct_path, Some(&json!({ "account": null, "accounts": null })))?;
+    s.ok(
+        GRANT_CHECKS[6],
+        cleared.status == 200
+            && given_after.contains(&format!("{SWAP_CONNECTION} {SWAP_CONNECTION_ENV} fcx_{SWAP_CONNECTION}_"))
+            && restored_call.starts_with("fetched 200")
+            && cleared_again.status == 400,
+        json!({ "cleared": cleared.status, "givenAfter": given_after, "restoredCall": restored_call, "clearedAgain": cleared_again.status }),
+    );
     Ok(turns)
 }
 
