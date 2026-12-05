@@ -61,20 +61,20 @@ a guest only edits what is shared with them.
 ## Build, deploy, share
 
 ```
-fragment init my-app --template todo --title "My app"   # a folder, live, prints its links; templates: blank|board|caldav-calendar|calendar|calories|doc|google-calendar|inbox|notes|outlook-calendar|slides|todo
-fragment deploy my-app --dir my-app              # after an edit: sync the folder, then put it live
-fragment status my-app                           # its links, its live commit, why its code was refused, its page's errors
-fragment events my-app --tail 30                 # what happened there: believe it over your memory
-fragment call my-app add --input '{"text":"hi"}' # one of its operations
-fragment visibility my-app link                  # public | link (anyone with the share link) | members
-fragment members add my-app bea@example.com --role editor   # by email; viewer | editor
-fragment list                                    # your person's fragments
-fragment create <label> --template todo          # no folder: blank|todo|inbox|calories|doc|calendar|google-calendar|outlook-calendar|caldav-calendar
-fragment write <name> site/index.html --from index.html     # one text file to main
-fragment deploy <name>                           # main goes live: the site and the app
-fragment mcp <name> [--write]                    # its described operations as an MCP server's tools
-fragment search "what was decided" --in a,b     # fragments' indexes, by words and meaning, as one (a reader's)
-fragment agent <agent> --name Frank --picture frank.jpg   # an agent's name and picture (an agent: its own, no <agent>)
+fragment init my-app --template todo --title "My app"  # a folder, live, prints its links; templates: blank|board|caldav-calendar|calendar|calories|doc|google-calendar|inbox|notes|outlook-calendar|slides|todo
+fragment deploy my-app --dir my-app  # after an edit: sync the folder, then put it live
+fragment status my-app  # its links, its live commit, why its code was refused, its page's errors
+fragment events my-app --tail 30  # what happened there: believe it over your memory
+fragment call my-app add --input '{"text":"hi"}'  # one of its operations
+fragment visibility my-app link  # public | link (anyone with the share link) | members
+fragment members add my-app bea@example.com --role editor  # by email; viewer | editor
+fragment list  # your person's fragments
+fragment create <label> --template todo  # no folder: blank|todo|inbox|calories|doc|calendar|google-calendar|outlook-calendar|caldav-calendar
+fragment write <name> site/index.html --from index.html  # one text file to main
+fragment deploy <name>  # main goes live: the site and the app
+fragment mcp <name> [--write]  # its described operations as an MCP server's tools
+fragment search "what was decided" --in a,b  # fragments' indexes, by words and meaning, as one (a reader's)
+fragment agent <agent> --name Frank --picture frank.jpg  # an agent's name and picture (an agent: its own, no <agent>)
 ```
 
 Give every app a useful name (`--title` at creation, or `fragment rename
