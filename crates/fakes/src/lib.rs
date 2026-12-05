@@ -14,6 +14,7 @@
 pub mod codestorage;
 pub mod http;
 pub mod mail;
+pub mod microsoft_calendar;
 pub mod mover;
 pub mod observability;
 pub mod oidc;
