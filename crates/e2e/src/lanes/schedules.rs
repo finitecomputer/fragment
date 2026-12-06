@@ -71,6 +71,11 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
         cal_ready,
         b.eval(&page, "({ bars: document.querySelectorAll('.schedules-repeat-bar').length, pins: document.querySelectorAll('.schedules-pin').length })")?,
     );
+    // The hour grid opens on its earliest item, chosen again as runs and events
+    // land after the first draw, until the person scrolls (FIN-1099 polish).
+    let earliest_js = "(() => { const sc = document.querySelector('.schedules-grid-scroll'); if (!sc) return null; const r = sc.getBoundingClientRect(); const items = [...sc.querySelectorAll('.schedules-pin, .schedules-ev-block')].map((e) => e.getBoundingClientRect().top); if (!items.length) return null; const top = Math.min(...items); return { top: Math.round(top - r.top), height: sc.clientHeight, scrollTop: sc.scrollTop, shown: top >= r.top - 1 && top < r.bottom }; })()";
+    let earliest_shown = b.until(&page, &format!("{earliest_js}?.shown === true"), wait);
+    s.ok("the hour grid opens with its earliest item in view, not above the fold", earliest_shown, b.eval(&page, earliest_js)?);
     // Capture real Calendar screenshots at 1280 and 390, light and dark
     for (scheme, name) in [("light", "calendar-1280-light.png"), ("dark", "calendar-1280-dark.png")] {
         b.color_scheme(&page, scheme)?;

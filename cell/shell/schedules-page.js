@@ -244,9 +244,25 @@ export function createSchedulesPage(page, h) {
   let confirmPauseKey = null;
   let busyKey = null;
   let actionError = null; // { key, message, billing }
-  let scrolledOnce = false;
+  // Scroll of the hour grid: the person's own (savedScrollTop), or the page's
+  // choice from what is shown. The page chooses again as runs and events land
+  // until the person scrolls (scrollMine: where the page last put it).
+  let freshScroll = true;
   let savedScrollTop = null;
+  let scrollMine = null;
   let tickTimer = null;
+
+  // Whether the Sources rail shows: on a phone it starts closed each visit and
+  // opens only when asked, so the button's pressed state and a tap agree.
+  const railShown = () => railOpen && (!isNarrow() || railExplicit);
+
+  function setRail(open) {
+    railExplicit = true;
+    railOpen = open;
+    // a phone's drawer is this visit's; only a wide window's choice is kept
+    if (!isNarrow()) writeStore(RAIL_KEY, open ? "1" : "0");
+    render();
+  }
 
   const fragmentMeta = (name) => h.fragments().find((f) => f.name === name) ?? null;
   const isAgentFragment = (name) => fragmentMeta(name)?.kind === "agent";
@@ -603,7 +619,7 @@ export function createSchedulesPage(page, h) {
         view = v;
         writeStore(VIEW_KEY, v);
         openItemKey = null;
-        scrolledOnce = false;
+        freshScroll = true;
         render();
       };
       return b;
@@ -612,12 +628,7 @@ export function createSchedulesPage(page, h) {
 
     const railBtn = el("button", "schedules-rail-btn", "Sources");
     railBtn.type = "button";
-    railBtn.onclick = () => {
-      railExplicit = true;
-      railOpen = !railOpen;
-      writeStore(RAIL_KEY, railOpen ? "1" : "0");
-      render();
-    };
+    railBtn.onclick = () => setRail(!railShown());
 
     controls.append(todayBtn, prevBtn, nextBtn, rangeEl, tzEl, spacer, views, railBtn);
     head.append(headLeft, controls);
@@ -629,7 +640,10 @@ export function createSchedulesPage(page, h) {
     const rail = el("aside", "schedules-rail");
     const popover = el("div", "schedules-popover");
     popover.hidden = true;
-    calBody.append(calMain, rail, popover);
+    const railBackdrop = el("div", "schedules-rail-backdrop");
+    railBackdrop.hidden = true;
+    railBackdrop.onclick = () => setRail(false);
+    calBody.append(calMain, railBackdrop, rail, popover);
 
     // Bottom "Ask about your week" composer (reuses shell's composeApp, never auto-sends)
     const askForm = el("form", "schedules-ask");
@@ -675,6 +689,7 @@ export function createSchedulesPage(page, h) {
       calBody,
       calMain,
       rail,
+      railBackdrop,
       popover,
       askInput,
       listPane,
@@ -830,10 +845,23 @@ export function createSchedulesPage(page, h) {
   function renderRail(rows) {
     // On narrow phone viewports, keep the Sources drawer collapsed unless the
     // user explicitly toggled it open in this session.
-    const showRail = railOpen && (!isNarrow() || railExplicit);
+    const showRail = railShown();
     parts.rail.hidden = !showRail;
+    // On a phone the rail is a drawer over the grid: a press outside it, its
+    // ×, or Escape closes it.
+    parts.railBackdrop.hidden = !(showRail && isNarrow());
     if (!showRail) return;
-    const nodes = [renderMiniMonth()];
+    const nodes = [];
+    if (isNarrow()) {
+      const railHead = el("div", "schedules-rail-head");
+      const closeRail = el("button", "schedules-icon-btn schedules-rail-close", "×");
+      closeRail.type = "button";
+      setAttr(closeRail, "aria-label", "Close sources");
+      closeRail.onclick = () => setRail(false);
+      railHead.append(el("b", null, "Sources"), closeRail);
+      nodes.push(railHead);
+    }
+    nodes.push(renderMiniMonth());
     const { agents, apps } = buildSources(rows);
 
     const makeGroup = (heading, map) => {
@@ -1392,8 +1420,21 @@ export function createSchedulesPage(page, h) {
           barsGrid.append(bar);
         }
         if (weekBars.length > 3) {
-          const extra = el("span", "schedules-month-more-bars", `+${weekBars.length - 3} repeating`);
+          // the rest of this week's bars are in its Week (a phone's Day) view
+          const extra = el("button", "schedules-month-more-bars", `+${weekBars.length - 3} repeating`);
+          extra.type = "button";
           setStyle(extra, "grid-column", "1 / span 7");
+          extra.onclick = () => {
+            const today = startOfDay(now);
+            anchor = isNarrow() && today >= weekFrom && today < weekTo ? today : weekFrom;
+            view = isNarrow() ? "day" : "week";
+            writeStore(VIEW_KEY, view);
+            miniMonth = startOfMonth(anchor);
+            freshScroll = true;
+            openItemKey = null;
+            openOverflow = null;
+            render();
+          };
           barsGrid.append(extra);
         }
         weekRow.append(barsGrid);
@@ -1413,7 +1454,7 @@ export function createSchedulesPage(page, h) {
           anchor = startOfDay(dayMs);
           view = "day";
           writeStore(VIEW_KEY, "day");
-          scrolledOnce = false;
+          freshScroll = true;
           render();
         };
         cell.append(num);
@@ -1447,7 +1488,9 @@ export function createSchedulesPage(page, h) {
     parts.rangeEl.textContent = rangeHeading();
     parts.tzEl.textContent = localTimeZoneLabel(nowFn());
     for (const b of parts.viewButtons) setAttr(b, "aria-pressed", String(b.dataset.view === view));
-    setAttr(parts.railBtn, "aria-pressed", String(railOpen));
+    setAttr(parts.railBtn, "aria-pressed", String(railShown()));
+    // the whole sentence where it fits; a phone's field says it short, not cut mid-word
+    parts.askInput.placeholder = isNarrow() ? "Ask about your week…" : "Ask about your week or make a change…";
 
     renderRail(rows);
 
@@ -1469,20 +1512,29 @@ export function createSchedulesPage(page, h) {
     }
 
     // S11: Capture scrollTop before replacing calMain so history responses and
-    // minute ticks never jump the user back to the top.
+    // minute ticks never jump the user back to the top. A grid still where the
+    // page put it is not the person's yet: runs and events landing later choose
+    // again, so a 7 AM event is not left above the fold (FIN-1099 polish).
     const existingScroll = parts.calMain.querySelector?.(".schedules-grid-scroll");
-    if (existingScroll && typeof existingScroll.scrollTop === "number") {
-      savedScrollTop = existingScroll.scrollTop;
+    if (freshScroll) {
+      savedScrollTop = null;
+      scrollMine = null;
+    } else if (existingScroll && typeof existingScroll.scrollTop === "number") {
+      const top = existingScroll.scrollTop;
+      if (scrollMine !== null && Math.abs(top - scrollMine) <= 1) savedScrollTop = null;
+      else {
+        savedScrollTop = top;
+        scrollMine = null;
+      }
     }
     const body = view === "month" ? renderMonthView(vis, visibleItems) : renderDaysView(vis, visibleItems);
     parts.calMain.replaceChildren(body);
     // Apply scrollTop AFTER mounting into DOM so browsers don't clamp it to 0 (S11).
     const mountedScroll = parts.calMain.querySelector?.(".schedules-grid-scroll");
     if (mountedScroll && typeof mountedScroll.scrollTop === "number" && typeof body._scrollTarget === "number") {
-      if (savedScrollTop !== null || !scrolledOnce) {
-        scrolledOnce = true;
-        mountedScroll.scrollTop = body._scrollTarget;
-      }
+      mountedScroll.scrollTop = body._scrollTarget;
+      if (savedScrollTop === null) scrollMine = mountedScroll.scrollTop;
+      freshScroll = false;
     }
     renderPopover(rows);
   }
@@ -1547,12 +1599,15 @@ export function createSchedulesPage(page, h) {
   }
 
   function onKey(ev) {
-    if (ev.key === "Escape" && (openItemKey || openOverflow)) {
+    if (ev.key !== "Escape") return;
+    if (openItemKey || openOverflow) {
       openItemKey = null;
       openOverflow = null;
       confirmDeleteKey = null;
       confirmPauseKey = null;
       render();
+    } else if (shown && tab === "calendar" && isNarrow() && railShown()) {
+      setRail(false);
     }
   }
 
@@ -1563,8 +1618,9 @@ export function createSchedulesPage(page, h) {
   return {
     open() {
       shown = true;
-      scrolledOnce = false;
+      freshScroll = true;
       savedScrollTop = null;
+      scrollMine = null;
       railExplicit = false;
       openItemKey = null;
       openOverflow = null;
