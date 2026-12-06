@@ -244,6 +244,9 @@ export function createSchedulesPage(page, h) {
   // Discovered Calendar Source v1 fragments (FIN-1100):
   // fragmentName -> { fragment, ops, calendars, capabilities, events, loadedRange, failed }
   let calendarSources = new Map();
+  // fragmentName -> number of its latest events read: only that read's answer
+  // (or failure) lands, so an older one can't undo a newer one (an edit).
+  let sourceReqSeq = new Map();
   let sourcesDiscovered = false;
   let sourcesDiscovering = false;
   let creatingCalendar = false;
@@ -420,7 +423,6 @@ export function createSchedulesPage(page, h) {
 
   async function loadCalendarSource(name, parsed, mine) {
     const at = `/api/f/${h.seg(name)}`;
-    const vis = visibleRange();
     try {
       const calRes = await h.api("POST", `${at}/ops/calendars`, { id: opId("cals"), input: {} });
       if (mine !== visit) return;
@@ -438,27 +440,17 @@ export function createSchedulesPage(page, h) {
       };
       calendarSources.set(name, entry);
       render();
-
-      const evRes = await h.api("POST", `${at}/ops/events`, { id: opId("evs"), input: { from: vis.from, to: vis.to } });
-      if (mine !== visit) return;
-      const cur = calendarSources.get(name);
-      if (!cur) return;
-      // the person moved to other dates while this was read: read those
-      const nowVis = visibleRange();
-      if (nowVis.from !== vis.from || nowVis.to !== vis.to) {
-        refreshOneSourceEvents(name, mine, true);
-        return;
-      }
-      cur.events = normalizeEvents(name, evRes, cur.calendars);
-      cur.loadedRange = { from: vis.from, to: vis.to };
-      render();
     } catch (e) {
       if (mine !== visit) return;
       const existing = calendarSources.get(name);
       if (existing) markSourceFailed(existing, e);
       else calendarSources.set(name, markSourceFailed({ fragment: name, ops: parsed.ops, calendars: [], capabilities: parsed.ops, events: [], loadedRange: null, parsed }, e));
       render();
+      return;
     }
+    // the range is read once the calendars are in, so dates the person moved
+    // to meanwhile are the ones read
+    await refreshOneSourceEvents(name, mine, true);
   }
 
   // A source that did not answer says why (its own words: reconnect, 403, …),
@@ -495,15 +487,20 @@ export function createSchedulesPage(page, h) {
     }
     const vis = visibleRange();
     if (!force && src.loadedRange && vis.from >= src.loadedRange.from && vis.to <= src.loadedRange.to) return;
+    const seq = (sourceReqSeq.get(name) ?? 0) + 1;
+    sourceReqSeq.set(name, seq);
     const at = `/api/f/${h.seg(name)}`;
+    // the person moved to other dates while this was read: read those
+    const movedOn = () => {
+      const nowVis = visibleRange();
+      return nowVis.from !== vis.from || nowVis.to !== vis.to;
+    };
     try {
       const evRes = await h.api("POST", `${at}/ops/events`, { id: opId("evs"), input: { from: vis.from, to: vis.to } });
-      if (mine !== visit) return;
+      if (mine !== visit || sourceReqSeq.get(name) !== seq) return;
       const cur = calendarSources.get(name);
       if (!cur) return;
-      // the person moved to other dates while this was read: read those
-      const nowVis = visibleRange();
-      if (nowVis.from !== vis.from || nowVis.to !== vis.to) {
+      if (movedOn()) {
         refreshOneSourceEvents(name, mine, true);
         return;
       }
@@ -514,12 +511,15 @@ export function createSchedulesPage(page, h) {
       cur.retrying = false;
       render();
     } catch (e) {
-      if (mine !== visit) return;
+      if (mine !== visit || sourceReqSeq.get(name) !== seq) return;
       const cur = calendarSources.get(name);
-      if (cur) {
-        markSourceFailed(cur, e);
-        render();
+      if (!cur) return;
+      if (movedOn()) {
+        refreshOneSourceEvents(name, mine, true);
+        return;
       }
+      markSourceFailed(cur, e);
+      render();
     }
   }
 

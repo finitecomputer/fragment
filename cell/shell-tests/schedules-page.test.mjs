@@ -678,6 +678,66 @@ test("a week's events answering after the person has moved on read the shown wee
   t.p.close();
 });
 
+test("a week's events failing after the person has moved on read the shown week again, not empty it as failed", async () => {
+  const fixedNow = new Date(2026, 11, 9, 10, 0).getTime();
+  const t = await sourcesPage(fixedNow);
+  t.settlePending((c) => c.path === "/api/f/releases/ops/events", { result: { events: [] } });
+  await settle();
+  const evs = () => walk(t.root).filter((n) => n.className.includes("schedules-ev-block"));
+  assert.equal(evs().length, 1);
+  walk(t.root).find((n) => n["aria-label"] === "Next" || n.getAttribute?.("aria-label") === "Next").onclick();
+  await settle();
+  walk(t.root).find((n) => n.className === "schedules-today").onclick();
+  await settle();
+  // next week's read fails last, with this week back on screen
+  t.failPending((c) => c.path === "/api/f/cal-home/ops/events", new Error("upstream timed out"));
+  await settle();
+  const thisWeek = t.calls.filter((c) => !c.done && c.path === "/api/f/cal-home/ops/events");
+  assert.equal(thisWeek.length, 1, "the shown week is read again");
+  assert.ok(thisWeek[0].body.input.from <= fixedNow && thisWeek[0].body.input.to > fixedNow, "for the dates shown");
+  const dayStart = new Date(fixedNow).setHours(0, 0, 0, 0);
+  t.settlePending((c) => c.path === "/api/f/cal-home/ops/events", { result: { events: [{ id: "ev_1", calendar: "personal", title: "Design review", start: dayStart + 15 * 3_600_000, end: dayStart + 16 * 3_600_000 }] } });
+  t.settlePending((c) => c.path === "/api/f/releases/ops/events", { result: { events: [] } });
+  await settle();
+  assert.equal(evs().length, 1, "its events are shown");
+  assert.equal(walk(t.root).some((n) => n.textContent === "upstream timed out"), false, "no failure is shown for a read nobody is looking at");
+  t.p.close();
+});
+
+test("an older read of the shown week answering after a deletion's read leaves the event deleted", async () => {
+  const fixedNow = new Date(2026, 11, 9, 10, 0).getTime();
+  const t = await sourcesPage(fixedNow);
+  t.settlePending((c) => c.path === "/api/f/releases/ops/events", { result: { events: [] } });
+  await settle();
+  const evs = () => walk(t.root).filter((n) => n.className.includes("schedules-ev-block"));
+  walk(t.root).find((n) => n["aria-label"] === "Next" || n.getAttribute?.("aria-label") === "Next").onclick();
+  await settle();
+  walk(t.root).find((n) => n.className === "schedules-today").onclick();
+  await settle();
+  t.settlePending((c) => c.path === "/api/f/cal-home/ops/events", { result: { events: [] } });
+  await settle();
+  const older = t.calls.filter((c) => !c.done && c.path === "/api/f/cal-home/ops/events");
+  assert.equal(older.length, 1, "the shown week is being read again");
+  // the person deletes the event while that read is out
+  assert.equal(evs().length, 1);
+  evs()[0].onclick({ stopPropagation() {} });
+  const pop = walk(t.root).find((n) => n.className === "schedules-popover");
+  walk(pop).find((n) => n.textContent === "Delete").onclick();
+  walk(pop).find((n) => n.textContent === "Delete").onclick();
+  t.settlePending((c) => c.path === "/api/f/cal-home/ops/remove", { result: { removed: 1 } });
+  await settle();
+  const newer = t.calls.filter((c) => !c.done && c.path === "/api/f/cal-home/ops/events" && c !== older[0]);
+  assert.equal(newer.length, 1, "the deletion reads the week");
+  t.settlePending((c) => c === newer[0], { result: { events: [] } });
+  await settle();
+  assert.equal(evs().length, 0, "deleted");
+  const dayStart = new Date(fixedNow).setHours(0, 0, 0, 0);
+  t.settlePending((c) => c === older[0], { result: { events: [{ id: "ev_1", calendar: "personal", title: "Design review", start: dayStart + 15 * 3_600_000, end: dayStart + 16 * 3_600_000 }] } });
+  await settle();
+  assert.equal(evs().length, 0, "the older answer doesn't bring it back");
+  t.p.close();
+});
+
 test("+ Personal calendar waits until discovery has looked for calendars", async () => {
   const fixedNow = new Date(2026, 11, 9, 10, 0).getTime();
   const t = richPage([{ name: "notes", kind: "app", role: "owner" }], fixedNow);
