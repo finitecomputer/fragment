@@ -261,8 +261,9 @@ export function createSchedulesPage(page, h) {
   let hiddenSources = readStoredSet(HIDDEN_KEY);
   let shownSources = readStoredSet(SHOWN_KEY);
   let showPaused = readStore(PAUSED_KEY, "1") !== "0";
-  let railOpen = readStore(RAIL_KEY, isNarrow() ? "0" : "1") !== "0";
-  let railExplicit = false;
+  // the wide window's rail, kept; a phone's drawer is its own, this visit's
+  let railOpen = readStore(RAIL_KEY, "1") !== "0";
+  let drawerOpen = false;
 
   // Interactive popover, overflow list (S10), event detail/editor, & inline confirm state (S1)
   let openItemKey = null;
@@ -282,15 +283,17 @@ export function createSchedulesPage(page, h) {
   let scrollMine = null;
   let tickTimer = null;
 
-  // Whether the Sources rail shows: on a phone it starts closed each visit and
-  // opens only when asked, so the button's pressed state and a tap agree.
-  const railShown = () => railOpen && (!isNarrow() || railExplicit);
+  // Whether the Sources rail shows: on a phone it is a drawer that starts
+  // closed each visit and opens only when asked, so the button's pressed
+  // state and a tap agree, and the drawer never changes the wide window's rail.
+  const railShown = () => (isNarrow() ? drawerOpen : railOpen);
 
   function setRail(open) {
-    railExplicit = true;
-    railOpen = open;
-    // a phone's drawer is this visit's; only a wide window's choice is kept
-    if (!isNarrow()) writeStore(RAIL_KEY, open ? "1" : "0");
+    if (isNarrow()) drawerOpen = open;
+    else {
+      railOpen = open;
+      writeStore(RAIL_KEY, open ? "1" : "0");
+    }
     render();
   }
 
@@ -2419,7 +2422,7 @@ export function createSchedulesPage(page, h) {
       freshScroll = true;
       savedScrollTop = null;
       scrollMine = null;
-      railExplicit = false;
+      drawerOpen = false;
       clearPopovers();
       actionError = null;
       createCalendarError = null;
