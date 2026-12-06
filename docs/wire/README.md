@@ -85,14 +85,33 @@ A signer's list of the fragments they hold a role on, and their own view of each
 
 What the platform tells a person, each in its own words, with what they may do about it.
 
+#### `notices.dismiss`
+
+`POST /api/notices/dismiss`: Dismiss a dismissible notice for the signed-in person.
+
+- Credentials: NIP-98, the shell's session
+- Body: [`DismissNotice`](#dismissnotice)
+- Answer: [`Done`](#done)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`
+
 #### `notices.list`
 
 `GET /api/notices`: What the signer is told now, the most pressing first: each owner's notices, in the server's words, with their actions.
 
 - Credentials: NIP-98, the shell's session
 - Query `field` (`string`, optional): `1`: the client draws a notice's `field`, and every word of a notice before its actions (the shell's band). Otherwise a Vault ask's card comes with Open (its own page) in place of its field and its Save or Allow.
+- Query `inbox` (`string`, optional): `1`: include `quiet: true` inbox-only notices (low-credit warnings, quiet operator broadcasts) in addition to top-band notices.
 - Answer: [`NoticeList`](#noticelist)
 - Refusals ([`ErrorBody`](#errorbody)): 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`
+
+#### `notices.read`
+
+`POST /api/notices/read`: Mark one or more notice IDs as read for the signed-in person.
+
+- Credentials: NIP-98, the shell's session
+- Body: [`MarkNoticesRead`](#marknoticesread)
+- Answer: [`Done`](#done)
+- Refusals ([`ErrorBody`](#errorbody)): 400 `invalid_request`; 401 `unauthenticated`; 403 `forbidden`; 500 `schema_refused`; 503 `deploying`
 
 ### search
 
@@ -549,6 +568,14 @@ out.
 | `files` | `integer` | required | Files at main. |
 | `members` | `integer` | required | Its members. |
 
+### `DismissNotice`
+
+in, closed. `POST /api/notices/dismiss`: dismiss a dismissible notice.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `id` | `string` | required |  |
+
 ### `Docked`
 
 out. Its answer: the fragment, and whether it is on their dock now.
@@ -901,6 +928,14 @@ out. How a retired old agent is marked on the old platform.
 
 Values: `migrated`, `archived`.
 
+### `MarkNoticesRead`
+
+in, closed. `POST /api/notices/read`: mark these notice IDs as read in the inbox.
+
+| field | type | | |
+| --- | --- | --- | --- |
+| `ids` | `array` of `string` | required |  |
+
 ### `Member`
 
 out. 
@@ -968,13 +1003,17 @@ out. One thing a person is told, in the server's words, with what they may do ab
 | --- | --- | --- | --- |
 | `actions` | `array` of [`NoticeAction`](#noticeaction) | required | What the person may do about it; the first is the main one. |
 | `agent` | `string` or `null` | optional | The agent it is about, by its fragment's name (a Vault ask's: the agent asking, FIN-1056): a client may show it in that agent's open chat, above where the person types to it, rather than in its list. A client from before it shows it in its list. |
+| `at` | `integer` or `null` | optional | When the notice was created (ms since the epoch), for relative time in the inbox. |
 | `detail` | `string` or `null` | optional | The platform's own words, small, for whoever helps (why a start failed, as it said it). |
+| `dismissible` | `boolean` | optional | Whether the person may dismiss this notice (`POST /api/notices/dismiss`). |
 | `field` | [`NoticeField`](#noticefield) or `null` | optional | A field the person pastes a secret into (a Vault ask's, FIN-466): masked, never shown again, kept nowhere but the page's own input; an action that takes it (`NoticeAction::field`) sends what it holds. A client from before it shows none, so such an action is refused. |
 | `id` | `string` | required | Unique among the person's notices, and the same across reads while it tells the same thing: what a client keys its row by. |
 | `image` | `string` or `null` | optional | A picture beside its words (an agent's): a platform path, read with the person's own credential. A client from before it shows none. |
 | `kind` | `string` | required | What it is about (`spending`), for tests and logs. No client reads it to decide what to draw. |
 | `level` | [`NoticeLevel`](#noticelevel) | required |  |
 | `mustAnswer` | `boolean` | optional | It must be answered (FIN-458): a client shows it alone, over everything, until one of its actions goes through, and the read after no longer has it. The first such in the list first: its owner lists its own oldest first. A client from before it shows it as any other. |
+| `quiet` | `boolean` | optional | Shown in the notifications inbox only (not in the top banner above chat). |
+| `read` | `boolean` | optional | Whether the person has already read this notice in the inbox. |
 | `text` | `string` or `null` | optional | A sentence or two under it. |
 | `title` | `string` | required | One short line. |
 | `until` | [`Until`](#until) or `null` | optional | When what it tells ends by the clock alone (a paused key resumes). |

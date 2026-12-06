@@ -5,7 +5,7 @@
 //! told here.
 
 use fragment_proto::ledger::{Standing, Why};
-use fragment_proto::notice::{Notice, NoticeAction, NoticeLevel, Until};
+use fragment_proto::notice::{Notice, NoticeAction, NoticeLevel, NoticeList, Until};
 use serde_json::{Map, Value};
 
 use crate::notice::usd;
@@ -51,6 +51,10 @@ pub fn spending(micros: i64, until_ms: Option<i64>) -> Option<Notice> {
         image: None,
         field: None,
         agent: None,
+        quiet: false,
+        read: false,
+        dismissible: false,
+        at: None,
     })
 }
 
@@ -76,6 +80,10 @@ pub fn standing(standing: Standing, may_buy: bool) -> Option<Notice> {
         image: None,
         field: None,
         agent: None,
+        quiet: false,
+        read: false,
+        dismissible: false,
+        at: None,
     })
 }
 
@@ -85,6 +93,31 @@ pub fn standing(standing: Standing, may_buy: bool) -> Option<Notice> {
 /// one already).
 pub fn news(kept: Option<&str>, now: &str) -> bool {
     kept != Some(now)
+}
+
+/// Inspects the previous and current serialized notice lists (`Ledger::told_key`):
+/// - `credit_fresh`: `"credit"` appeared or changed `(level, title, text)` (e.g.
+///   `AgentsStopped` → `ReadOnly`).
+/// - `spending_fresh`: a `"spending:*"` notice appeared, changed step, or
+///   recurred after its prior `until.at <= now_ms` expiry without an observed gap.
+pub fn ledger_fresh_notices(kept: Option<&str>, now: &str, now_ms: i64) -> (bool, bool) {
+    let parse = |s: &str| -> Vec<Notice> {
+        serde_json::from_str::<NoticeList>(s).map(|l| l.notices).unwrap_or_default()
+    };
+    let prev = kept.map(parse).unwrap_or_default();
+    let cur = parse(now);
+    let cur_credit = cur.iter().find(|n| n.id == "credit").map(|n| (n.level, n.title.as_str(), n.text.as_deref()));
+    let prev_credit = prev.iter().find(|n| n.id == "credit").map(|n| (n.level, n.title.as_str(), n.text.as_deref()));
+    let credit_fresh = cur_credit.is_some() && cur_credit != prev_credit;
+
+    let cur_spend = cur.iter().find(|n| n.id.starts_with("spending:"));
+    let prev_spend = prev.iter().find(|n| n.id.starts_with("spending:"));
+    let spending_fresh = match (prev_spend, cur_spend) {
+        (_, None) => false,
+        (None, Some(_)) => true,
+        (Some(old), Some(new)) => old.id != new.id || old.until.as_ref().is_some_and(|u| u.at <= now_ms),
+    };
+    (credit_fresh, spending_fresh)
 }
 
 #[cfg(test)]

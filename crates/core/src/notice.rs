@@ -2,7 +2,128 @@
 //! every owner's words (`computer::said`), so a person reads $5.03, 3.2 GB
 //! and 12 minutes the same wherever they are told.
 
+use std::collections::{HashMap, HashSet};
+
+use fragment_proto::notice::NoticeList;
+use serde::{Deserialize, Serialize};
+
 use crate::price::USD;
+
+/// Longest emitted notice ID is `asked:<63-byte fragment>:<63-byte npub>` (133 bytes);
+/// keep generous headroom so no owner-emitted notice ID is ever rejected by ack routes.
+pub const NOTICE_ID_MAX_BYTES: usize = 256;
+pub const NOTICE_READ_BATCH_MAX: usize = 100;
+pub const NOTICE_ACKS_MAX: usize = 500;
+
+/// Whether `id` is a valid notice ID for read/dismiss acknowledgements.
+pub fn valid_notice_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= NOTICE_ID_MAX_BYTES && id.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+/// One person's read/dismiss state for a notice (`PrincipalCell` `notice_acks`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoticeAck {
+    pub id: String,
+    #[serde(default)]
+    pub read_at: Option<i64>,
+    #[serde(default)]
+    pub dismissed_at: Option<i64>,
+}
+
+/// One stale read-only acknowledgement snapshotted during `GET /api/notices`,
+/// carrying its observed `read_at` so `PrincipalCell` deletes only if the row
+/// is still read-only at that exact timestamp (never racing a newer read or dismissal).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StaleAck {
+    pub id: String,
+    pub read_at: i64,
+}
+
+/// Output of [`finalize`]: the wire `NoticeList` plus any stale read-only
+/// acknowledgements that `PrincipalCell` can safely forget.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FinalizedNotices {
+    pub list: NoticeList,
+    pub stale_acks: Vec<StaleAck>,
+}
+
+/// Durable freshness watermarks for recurring notices whose wire `id` can stay
+/// stable across escalations or recurrences (e.g. `"credit"` or `"spending:*"`).
+/// A read acknowledgement older than its watermark (`read_at < since`) does not
+/// mark the newer occurrence as read.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct FreshSince {
+    pub credit_at: Option<i64>,
+    pub spending_at: Option<i64>,
+}
+
+impl FreshSince {
+    fn for_notice(&self, id: &str) -> Option<i64> {
+        if id == "credit" {
+            self.credit_at
+        } else if id.starts_with("spending:") {
+            self.spending_at
+        } else {
+            None
+        }
+    }
+}
+
+/// Joins owner `NoticeList` JSON payloads, computes stale read-only acks whose
+/// notice is no longer emitted by any owner (carrying their observed `read_at`
+/// for race-free cleanup, while dismissed rows stay intact under `PrincipalCell`'s
+/// independent cap), drops `quiet` notices for clients without `?inbox=1`, resolves
+/// any relative `/…` action links against `platform_origin`, and applies per-person
+/// read/dismiss acks (honoring `fresh` watermarks so escalated or recurred ledger
+/// warnings arrive unread durably).
+pub fn finalize(
+    owners: &[&[u8]],
+    acks: &[NoticeAck],
+    include_quiet: bool,
+    platform_origin: &str,
+    fresh: FreshSince,
+) -> Option<FinalizedNotices> {
+    let mut notices = Vec::new();
+    for raw in owners {
+        let owner: NoticeList = serde_json::from_slice(raw).ok()?;
+        notices.extend(owner.notices);
+    }
+    let live_ids: HashSet<&str> = notices.iter().map(|n| n.id.as_str()).collect();
+    let stale_acks = acks
+        .iter()
+        .filter_map(|a| {
+            let read_at = a.read_at?;
+            if a.dismissed_at.is_none() && !live_ids.contains(a.id.as_str()) {
+                Some(StaleAck { id: a.id.clone(), read_at })
+            } else {
+                None
+            }
+        })
+        .collect();
+    let map: HashMap<&str, &NoticeAck> = acks.iter().map(|a| (a.id.as_str(), a)).collect();
+    notices.retain(|n| {
+        if n.quiet && !include_quiet {
+            return false;
+        }
+        !(n.dismissible && map.get(n.id.as_str()).is_some_and(|a| a.dismissed_at.is_some()))
+    });
+    let base = platform_origin.trim_end_matches('/');
+    for n in &mut notices {
+        if let Some(read_at) = map.get(n.id.as_str()).and_then(|a| a.read_at) {
+            if fresh.for_notice(&n.id).is_none_or(|since| read_at >= since) {
+                n.read = true;
+            }
+        }
+        for a in &mut n.actions {
+            if let Some(open) = a.open.as_mut() {
+                if open.starts_with('/') && !open.starts_with("//") {
+                    *open = format!("{base}{open}");
+                }
+            }
+        }
+    }
+    Some(FinalizedNotices { list: NoticeList { notices }, stale_acks })
+}
 
 /// Dollars as a person reads them: whole ones bare ($20), else to the cent
 /// ($5.03), thousands grouped ($1,000.40).
@@ -77,62 +198,10 @@ pub fn provider_name(provider: &str) -> String {
     }
 }
 
-/// The owners' notice lists, each a `NoticeList` as serde_json writes one
-/// (`{"notices":[...]}`), as one list in their order (`GET /api/notices`):
-/// read no further than their brackets, so the router decodes no notice
-/// and encodes none. `None` if one is not such a list.
-pub fn joined(owners: &[&[u8]]) -> Option<Vec<u8>> {
-    const HEAD: &[u8] = br#"{"notices":["#;
-    let mut out = HEAD.to_vec();
-    for owner in owners {
-        let items = owner.strip_prefix(HEAD)?.strip_suffix(b"]}")?;
-        if !items.is_empty() {
-            if out.len() > HEAD.len() {
-                out.push(b',');
-            }
-            out.extend_from_slice(items);
-        }
-    }
-    out.extend_from_slice(b"]}");
-    Some(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use fragment_proto::notice::{Notice, NoticeAction, NoticeLevel, NoticeList};
-
-    /// Goal: the owners' lists, joined as bytes, are the one list a client
-    /// reads: every notice of each, in the owners' order, none when none
-    /// has any; and an answer that is not a notice list fails the read
-    /// rather than passing on as one.
-    #[test]
-    fn owners_lists_are_joined_as_they_came() {
-        let notice = |id: &str, text: &str| Notice {
-            id: id.into(),
-            kind: "invite".into(),
-            level: NoticeLevel::Info,
-            title: "Garden plans ]}".into(),
-            text: Some(text.into()),
-            detail: None,
-            until: None,
-            actions: vec![NoticeAction::post("Accept", "/api/invites/g/accept", serde_json::json!({}))],
-            must_answer: id == "b",
-            image: None,
-            field: None,
-            agent: None,
-        };
-        let list = |n: Vec<Notice>| serde_json::to_vec(&NoticeList { notices: n }).expect("a list serializes");
-        let (first, second, none) = (list(vec![notice("a", "[one]")]), list(vec![notice("b", "{two}"), notice("c", "")]), list(vec![]));
-        let joined = joined(&[&first, &none, &second]).expect("lists join");
-        let read: NoticeList = serde_json::from_slice(&joined).expect("one list");
-        assert_eq!(read.notices.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
-        assert_eq!(read.notices[1], notice("b", "{two}"), "each notice as its owner wrote it");
-        assert_eq!(joined, list(vec![notice("a", "[one]"), notice("b", "{two}"), notice("c", "")]), "byte for byte the list made at once");
-        assert_eq!(super::joined(&[&none, &none]), Some(none.clone()), "none told");
-        assert_eq!(super::joined(&[&first, br#"{"error":"deploying"}"#]), None, "an answer not a list is no list");
-        assert_eq!(super::joined(&[br#"{"notices":[],"more":1}"#]), None, "nor a list with more beside it");
-    }
 
     #[test]
     fn dollars_sizes_and_spans() {
@@ -156,5 +225,79 @@ mod tests {
         assert_eq!(provider_name("elevenlabs"), "ElevenLabs");
         assert_eq!(provider_name("google-places"), "Google Places");
         assert_eq!(provider_name("perplexity"), "Perplexity");
+    }
+
+    #[test]
+    fn finalize_applies_acks_freshness_and_quiet_filter() {
+        // Max-length access-request notice ID (`asked:<63>:<63>` = 133 bytes) is accepted.
+        let max_asked = format!("asked:{}:{}", "a".repeat(63), "b".repeat(63));
+        assert_eq!(max_asked.len(), 133);
+        assert!(valid_notice_id(&max_asked));
+        assert!(!valid_notice_id(&"x".repeat(NOTICE_ID_MAX_BYTES + 1)));
+
+        let keep = Notice {
+            id: "update:abc".into(),
+            kind: "update".into(),
+            level: NoticeLevel::Info,
+            title: "Update".into(),
+            text: None,
+            detail: None,
+            until: None,
+            actions: vec![NoticeAction::open("Billing", "/settings#settings-billing")],
+            must_answer: false,
+            image: None,
+            field: None,
+            agent: None,
+            quiet: false,
+            read: false,
+            dismissible: false,
+            at: None,
+        };
+        let quiet_dismissible = Notice {
+            id: "quiet:1".into(),
+            kind: "info".into(),
+            level: NoticeLevel::Info,
+            title: "Quiet".into(),
+            text: None,
+            detail: None,
+            until: None,
+            actions: vec![],
+            must_answer: false,
+            image: None,
+            field: None,
+            agent: None,
+            quiet: true,
+            read: false,
+            dismissible: true,
+            at: Some(1_000),
+        };
+        let owner1 = serde_json::to_vec(&NoticeList { notices: vec![keep] }).unwrap();
+        let owner2 = serde_json::to_vec(&NoticeList { notices: vec![quiet_dismissible] }).unwrap();
+        let acks = vec![
+            NoticeAck { id: "update:abc".into(), read_at: Some(50), dismissed_at: Some(60) },
+            NoticeAck { id: "quiet:1".into(), read_at: Some(50), dismissed_at: Some(60) },
+            NoticeAck { id: "credit".into(), read_at: Some(40), dismissed_at: None },
+            NoticeAck { id: "quiet:expired".into(), read_at: Some(40), dismissed_at: Some(45) },
+        ];
+        let done = finalize(&[&owner1, &owner2], &acks, true, "https://finite.chat", FreshSince::default()).unwrap();
+        assert_eq!(done.list.notices.len(), 1, "dismissible quiet notice removed; non-dismissible update kept");
+        assert!(done.list.notices[0].read, "update marked read");
+        assert_eq!(done.list.notices[0].actions[0].open.as_deref(), Some("https://finite.chat/settings#settings-billing"));
+        // Only resolved read-only acks (`credit`) are marked stale, with exact observed `read_at`.
+        assert_eq!(done.stale_acks, vec![StaleAck { id: "credit".to_string(), read_at: 40 }]);
+
+        // FreshSince watermark durably suppresses older read_at on escalated/recurred credit or spending.
+        let credit_notice = Notice { id: "credit".into(), kind: "credit".into(), level: NoticeLevel::Warn, title: "Read-only".into(), text: None, detail: None, until: None, actions: vec![], must_answer: false, image: None, field: None, agent: None, quiet: false, read: false, dismissible: false, at: None };
+        let owner_credit = serde_json::to_vec(&NoticeList { notices: vec![credit_notice] }).unwrap();
+        let fresh_unread = finalize(&[&owner_credit], &[NoticeAck { id: "credit".into(), read_at: Some(40), dismissed_at: None }], true, "https://finite.chat", FreshSince { credit_at: Some(100), spending_at: None }).unwrap();
+        assert!(!fresh_unread.list.notices[0].read, "older read_at < credit_at arrives unread");
+        let fresh_read = finalize(&[&owner_credit], &[NoticeAck { id: "credit".into(), read_at: Some(100), dismissed_at: None }], true, "https://finite.chat", FreshSince { credit_at: Some(100), spending_at: None }).unwrap();
+        assert!(fresh_read.list.notices[0].read, "newer read_at >= credit_at is read");
+
+        // Older clients (e.g. iOS) that omit `?inbox=1` never receive quiet notices.
+        let legacy = finalize(&[&owner1, &owner2], &[], false, "https://finite.chat", FreshSince::default()).unwrap();
+        assert_eq!(legacy.list.notices.len(), 1);
+        assert_eq!(legacy.list.notices[0].id, "update:abc");
+        assert!(finalize(&[&owner1, br#"{"error":"deploying"}"#], &[], true, "https://finite.chat", FreshSince::default()).is_none());
     }
 }

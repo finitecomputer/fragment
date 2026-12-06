@@ -74,7 +74,7 @@ export function platformImage(img, path) {
     .catch(() => img.remove?.());
 }
 
-export function createComputer({ api, el, seg, named, section, line, actionLine, computer, notices, agents, computerFailed, setupPending, made, computerIs, openScreen, markOffer, reads, load, openPage, focusedNotice = () => null, clearFocusedNotice = () => {}, dock = () => null, agentChat = () => null, tellDock = () => {}, timers = globalThis, now = () => Date.now() }) {
+export function createComputer({ api, el, seg, named, section, line, actionLine, computer, notices, agents, computerFailed, setupPending, made, computerIs, openScreen, markOffer, reads, load, openPage, openNoticeLink = () => false, onRender = () => {}, focusedNotice = () => null, clearFocusedNotice = () => {}, dock = () => null, agentChat = () => null, tellDock = () => {}, timers = globalThis, now = () => Date.now() }) {
   // ---- the computer: awake while the person is here, and its updates ----
   // The person's computer, made once (making it again is the same one:
   // docs/api.md).
@@ -292,6 +292,14 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       copy.append(go);
     }
     (n.actions ?? []).forEach((a, i) => actions.append(actionOf(n, a, i === 0)));
+    if (n.dismissible) {
+      const d = el("button", null, "Dismiss");
+      d.type = "button";
+      d.dataset.answer = "dismiss";
+      d.disabled = pending.has(n.id);
+      d.onclick = () => dismissBanner(n);
+      actions.append(d);
+    }
     // its picture (an agent's), a platform path; one that won't load goes
     if (n.image) {
       const pic = el("img", "notice-image");
@@ -308,10 +316,21 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       link.href = a.open;
       // a page of the platform's own opens here (`/move`), any other apart
       const here = globalThis.location?.origin;
-      if (!here || new URL(a.open, here).origin !== here) {
+      let external = !here;
+      if (here) {
+        try {
+          external = new URL(a.open, here).origin !== here;
+        } catch {
+          external = false;
+        }
+      }
+      if (external) {
         link.target = "_blank";
         link.rel = "noopener";
       }
+      link.onclick = (e) => {
+        if (openNoticeLink(a.open)) e.preventDefault();
+      };
       link.dataset.answer = `open ${a.open}`;
       return link;
     }
@@ -342,6 +361,21 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     row.append(copy, actions);
     return row;
   }
+  async function dismissBanner(n) {
+    if (pending.has(n.id)) return;
+    pending.set(n.id, "dismiss");
+    failed.delete(n.id);
+    renderComputer();
+    try {
+      await api("POST", "/api/notices/dismiss", { id: n.id });
+    } catch (e) {
+      const refused = !!e?.status;
+      failed.set(n.id, { said: refused ? e.message : "Couldn't dismiss. Try again.", refused, title: n.title, level: n.level });
+    }
+    await load(true).catch(() => {});
+    pending.delete(n.id);
+    renderComputer();
+  }
   // An action: its route posted with its body, then the notices read again,
   // one more read in the page's sequence (`load`: the newest wins), which
   // decides what shows whatever the post answered. Its notice's actions are
@@ -350,8 +384,8 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
   // 2026-11-09: an invite's app, a checkout), opened once that read has it.
   async function act(n, a) {
     // the start the server named, so a stale row's press restarts nothing newer
-    if (restarts(a)) return restartComputer(a.body?.generation);
-    if (pending.has(n.id)) return;
+    if (restarts(a)) { restartComputer(a.body?.generation); return true; }
+    if (pending.has(n.id)) return false;
     // an action that takes its notice's field sends what it holds as `value`
     // (a client of before posts none, and the server refuses the empty)
     const input = a.field ? fields.get(fieldKey(n)) : null;
@@ -359,17 +393,19 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
       failed.set(n.id, { said: "Paste it first.", refused: false, title: n.title, level: n.level });
       renderComputer();
       input?.focus();
-      return;
+      return false;
     }
     pending.set(n.id, answerKey(a));
     failed.delete(n.id);
     renderComputer();
     let answer = null;
+    let ok = true;
     try {
       answer = await api("POST", a.post, input ? { ...(a.body ?? {}), value: input.value } : (a.body ?? {}));
       // taken: no copy of it stays in the page
       if (input) input.value = "";
     } catch (e) {
+      ok = false;
       const refused = !!e?.status;
       failed.set(n.id, { said: refused ? e.message : "Couldn't do that. Try again.", refused, title: n.title, level: n.level });
     }
@@ -387,6 +423,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     // drawn again whatever the read came to (failed: as the last read said)
     renderComputer();
     if (typeof answer?.open === "string") openPage(answer.open);
+    return ok;
   }
   // The countdowns, live: each line said again as its minute changes (in
   // place: a button under the person's finger stays), and the band drawn
@@ -721,7 +758,8 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     const card = drawDock(docked);
     if (!card) docked = null;
     const rising = docked && docked.id !== wasDockedId;
-    const rows = [...[...own, ...(restart ? ["restart"] : [])].map(pageRow), ...told.filter((n) => !n.mustAnswer && n !== docked).map(noticeRow), ...refusals];
+    // Quiet notices live in the notifications inbox only; docked asks live over their agent's chat.
+    const rows = [...[...own, ...(restart ? ["restart"] : [])].map(pageRow), ...told.filter((n) => !n.mustAnswer && !n.quiet && n !== docked).map(noticeRow), ...refusals];
     box.replaceChildren(...rows);
     const want = focusedNotice();
     if (typing) {
@@ -748,6 +786,7 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     drawAsked(told.find((n) => n.mustAnswer && !answeredHere(n)), own);
     countdown();
     paintSettings();
+    onRender();
   }
   // On the platform's page one of its answers opens (the move's `/move`),
   // a notice that must be answered is answered there: its cover stands
@@ -1046,13 +1085,33 @@ export function createComputer({ api, el, seg, named, section, line, actionLine,
     };
     asks.replaceChildren(go);
   }
-  return { computerOf, prewake, renderComputer, restartComputer, computerSection, placeDock, dispose: () => {
-    document.removeEventListener("visibilitychange", followVisibility);
-    if (tick !== null) timers.clearTimeout(tick);
-    dockSized?.disconnect();
-    timers.clearTimeout(doneTimer);
-    timers.clearTimeout(leaveTimer);
-    raised.disconnect();
-    follow.dispose();
-  } };
+  function focusNotice(id) {
+    const band = document.getElementById("computer-notices");
+    const dockEl = document.getElementById("notice-dock");
+    const rows = [
+      ...(band ? band.querySelectorAll(".computer-notice") : []),
+      ...(dockEl ? dockEl.querySelectorAll(".computer-notice") : []),
+    ];
+    const row = rows.find((r) => r.dataset.id === id);
+    if (!row) return false;
+    row.scrollIntoView?.({ behavior: "smooth", block: "nearest" });
+    const field = row.querySelector("input.notice-field");
+    if (field) field.focus();
+    else row.querySelector("button, a")?.focus();
+    return true;
+  }
+  return {
+    computerOf, prewake, renderComputer, restartComputer, computerSection, placeDock, act, focusNotice,
+    noticeError: (id) => failed.get(id)?.said ?? "",
+    noticePending: (id) => pending.has(id),
+    dispose: () => {
+      document.removeEventListener("visibilitychange", followVisibility);
+      if (tick !== null) timers.clearTimeout(tick);
+      dockSized?.disconnect();
+      timers.clearTimeout(doneTimer);
+      timers.clearTimeout(leaveTimer);
+      raised.disconnect();
+      follow.dispose();
+    },
+  };
 }
