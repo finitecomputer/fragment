@@ -155,7 +155,7 @@ impl RegistryCell {
         if m.seat.is_some() {
             self.queue_sync(person)?;
         }
-        console_log!("{}", json!({ "enrolled": m.id, "org": m.org, "why": yes.why() }));
+        console_log!("{}", json!({ "enrolled": yes.why() }));
         Ok(m)
     }
 

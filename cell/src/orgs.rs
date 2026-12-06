@@ -277,7 +277,7 @@ async fn mail_offer(env: &Env, cfg: &Config, added: &Added) -> bool {
     match crate::mail::send(env, cfg, &mail).await {
         Ok(_) => true,
         Err(e) => {
-            console_error!("{}", serde_json::json!({ "offer-mail": m.id, "failed": e.message }));
+            console_error!("{}", serde_json::json!({ "offer_mail": "failed", "code": e.code }));
             false
         }
     }

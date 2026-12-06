@@ -149,8 +149,8 @@ pub(super) fn refuse(q: &str) -> CellResult<()> {
 /// unlogged, and said loudly, so the event's own changes log.
 pub(super) fn none_left_open() {
     if let Some(open) = OPEN.with(|o| o.borrow_mut().take()) {
-        let orgs: Vec<&str> = open.before.iter().map(|(o, _)| o.as_str()).collect();
-        console_error!("{}", json!({ "seat-change-left-open": orgs }));
+        // how many orgs it had changed, naming none (FIN-1108)
+        console_error!("{}", json!({ "seat_change_left_open": open.before.len() }));
     }
 }
 
