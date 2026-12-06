@@ -12,10 +12,53 @@
     }
   },
   "operations": {
-    "notify_reply": { "kind": "job" }
+    "notify_reply": { "kind": "job" },
+    "index_chat": { "kind": "job" },
+    "speaker_cached": {
+      "kind": "query",
+      "role": "editor",
+      "input": {
+        "type": "object",
+        "required": ["principal"],
+        "additionalProperties": false,
+        "properties": {
+          "principal": { "type": "string", "minLength": 1, "maxLength": 256 }
+        }
+      }
+    },
+    "record_message": {
+      "kind": "mutation",
+      "role": "editor",
+      "input": {
+        "type": "object",
+        "required": ["seq", "at", "principal", "role", "speaker", "text"],
+        "additionalProperties": false,
+        "properties": {
+          "seq": { "type": "integer", "minimum": 1 },
+          "at": { "type": "integer", "minimum": 0 },
+          "principal": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "role": { "enum": ["person", "agent", "app"] },
+          "speaker": { "type": "string", "minLength": 1, "maxLength": 128 },
+          "text": { "type": "string", "maxLength": 65536 },
+          "turn": { "type": ["string", "null"], "maxLength": 128 }
+        }
+      }
+    },
+    "flush_index": {
+      "kind": "query",
+      "role": "editor",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "full": { "type": "boolean" }
+        }
+      }
+    }
   },
   "triggers": [
-    { "channel": "chat", "from": "agent", "run": "notify_reply" }
+    { "channel": "chat", "from": "agent", "run": "notify_reply" },
+    { "channel": "chat", "run": "index_chat" }
   ],
   "meta": { "title": "Chat", "description": "A chat with your agents: replies stream in, their steps and approvals show as cards, files and voice memos go both ways, and a reply reaches you while you're away." }
 }

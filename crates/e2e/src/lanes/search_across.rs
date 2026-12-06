@@ -249,5 +249,54 @@ pub fn search_across(s: &mut Suite, api: &Api) -> Result<()> {
         gone.status == 200 && after.status == 200 && from(&after.body).is_empty() && states(&after.body) == [(alpha.clone(), "denied".into())],
         &after.body,
     );
+
+    // ---- live chat template indexes grouped Q+A exchanges into its own SearchIndex
+    // and answers unified POST /api/search alongside brains for both humans and agents (FIN-1116)
+    let live_chat = s.named(api, &owner, "launch-chat")?;
+    let made_chat = api.create_with(&owner, json!({ "name": live_chat, "template": "chat" }))?;
+    anyhow::ensure!(made_chat.status == 200, "making live chat {live_chat}: {made_chat}");
+    s.owned(&made_chat.body, &owner);
+    let chat_ready = s.eventually(wait, || {
+        api.status(&owner, &live_chat).is_ok_and(|r| r.body["code"]["operations"]["index_chat"]["kind"] == "job")
+    });
+    anyhow::ensure!(chat_ready, "live chat {live_chat} did not install index_chat");
+    let owner_agent = fragment_nip98::Keys::generate();
+    let reg_agent = api.signed(&owner, "POST", reg, Some(&json!({ "kind": "agent", "proof": api.proof(&owner_agent, "POST", reg, &owner) })))?;
+    let owner_agent_id = reg_agent.body["id"].as_str().context("owner agent id")?.to_string();
+    let added = api.share(&live_chat, &owner_agent_id, "editor")?;
+    anyhow::ensure!(added.status == 200, "adding owner agent to {live_chat}: {added}");
+
+    // Post a person question, interim agent chatter (skipped), final answer (grouped), and filler ("ok", skipped)
+    let p1 = api.signed(&owner, "POST", &format!("/api/f/{live_chat}/channels/chat"), Some(&json!({ "id": "m1", "body": { "text": "Can we ship the harbour lantern launch Thursday?" } })))?;
+    let p2 = api.signed(&owner_agent, "POST", &format!("/api/f/{live_chat}/channels/chat"), Some(&json!({ "id": "rp:t1:1", "body": { "text": "Interim checking schedule...", "turn": "t1", "interim": true } })))?;
+    let p3 = api.signed(&owner_agent, "POST", &format!("/api/f/{live_chat}/channels/chat"), Some(&json!({ "id": "rp:t1:2", "body": { "text": "Friday — translation arrives Thursday night.", "turn": "t1" } })))?;
+    let p4 = api.signed(&owner, "POST", &format!("/api/f/{live_chat}/channels/chat"), Some(&json!({ "id": "m2", "body": { "text": "ok" } })))?;
+    anyhow::ensure!([&p1, &p2, &p3, &p4].iter().all(|r| r.status == 200), "posting chat records failed");
+
+    let indexed_chat = s.eventually(wait, || {
+        api.signed(&owner, "POST", "/api/search", Some(&json!({ "q": "translation arrives Thursday night", "in": [&live_chat] })))
+            .is_ok_and(|r| r.status == 200 && r.body["results"].as_array().is_some_and(|hits| hits.iter().any(|h| h["fragment"] == live_chat && h["source"] == "chat/0000")))
+    });
+    let unified = api.signed(&owner, "POST", "/api/search", Some(&json!({ "q": "harbour lantern launch translation", "in": [&live_chat, &alpha] })))?;
+    let chat_hit = unified.body["results"].as_array().and_then(|hits| hits.iter().find(|h| h["fragment"] == live_chat));
+    let chat_snippet = chat_hit.and_then(|h| h["snippet"].as_str()).unwrap_or("");
+    let owner_id = api.identity(&owner)?;
+    let agent_unified = api.signed(&owner_agent, "POST", &format!("/api/search?for={owner_id}"), Some(&json!({ "q": "translation arrives Thursday", "in": [&live_chat, &alpha] })))?;
+    let stranger_chat = api.signed(&reader, "POST", "/api/search", Some(&json!({ "q": "translation arrives Thursday", "in": [&live_chat] })))?;
+    s.ok(
+        "a live chat indexes grouped Q+A exchanges into its own SearchIndex (skipping interim chatter) and answers unified POST /api/search alongside brains for both its owner and their agent (`for=`)",
+        indexed_chat
+            && unified.status == 200
+            && from(&unified.body).contains(&live_chat)
+            && from(&unified.body).contains(&alpha)
+            && chat_snippet.contains("translation arrives Thursday night")
+            && !chat_snippet.contains("Interim checking schedule")
+            && agent_unified.status == 200
+            && from(&agent_unified.body).contains(&live_chat)
+            && stranger_chat.status == 200
+            && from(&stranger_chat.body).is_empty()
+            && states(&stranger_chat.body) == [(live_chat.clone(), "denied".into())],
+        json!({ "indexed": indexed_chat, "unified": unified.body, "agent": agent_unified.body, "stranger": stranger_chat.body }),
+    );
     Ok(())
 }
