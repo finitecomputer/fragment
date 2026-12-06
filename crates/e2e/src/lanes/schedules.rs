@@ -216,11 +216,20 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     // the Day view, one whole column, titles whole.
     b.eval(&page, "(localStorage.removeItem('finite.schedules.view.v1'), true)")?;
     b.reload(&page)?;
-    let day_ready = b.until(
+    let mut day_ready = b.until(
         &page,
-        "location.pathname === '/schedules' && document.querySelector('.schedules-view-btn[data-view=day]')?.getAttribute('aria-pressed') === 'true' && document.querySelectorAll('.schedules-day-col').length === 1 && document.querySelectorAll('.schedules-ev-block').length >= 1",
+        "location.pathname === '/schedules' && document.querySelector('.schedules-view-btn[data-view=day]')?.getAttribute('aria-pressed') === 'true' && document.querySelectorAll('.schedules-day-col').length === 1",
         wait,
     );
+    // the seeded events sit on the UTC day, a local day ahead late in the
+    // evening west of Greenwich: step to the first day that has them
+    let has_events = "document.querySelectorAll('.schedules-ev-block').length >= 1";
+    let mut stepped = 0;
+    while day_ready && stepped < 3 && !b.until(&page, has_events, std::time::Duration::from_secs(if stepped == 0 { 15 } else { 10 })) {
+        b.eval(&page, "(document.querySelector('.schedules-icon-btn[aria-label=Next]').click(), true)")?;
+        stepped += 1;
+    }
+    day_ready = day_ready && b.until(&page, has_events, wait);
     let day_seen = b.eval(&page, "({ cols: document.querySelectorAll('.schedules-day-col').length, sw: document.documentElement.scrollWidth, iw: innerWidth, blocks: [...document.querySelectorAll('.schedules-ev-block')].map((e) => ({ title: e.querySelector('.schedules-ev-title')?.textContent, width: Math.round(e.getBoundingClientRect().width) })) })")?;
     shoot(&mut b, &page, &shots, &extra_shots, ["calendar-390-day-light.png", "calendar-390-day-dark.png"])?;
     s.ok(
