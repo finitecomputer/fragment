@@ -318,7 +318,7 @@ fn stamp(req: &Request, env: &Env) -> CellResult<()> {
 pub(crate) fn refused(req: &Request, own: &str) -> worker::Result<Option<Response>> {
     let caller = req.headers().get(release::HEADER)?;
     let Err(skew) = release::admit(caller.as_deref(), own) else { return Ok(None) };
-    console_log!("{}", serde_json::json!({ "event": "release.refused", "caller": skew.caller, "callee": skew.callee, "path": req.path() }));
+    console_log!("{}", serde_json::json!({ "event": "release.refused", "caller": skew.caller, "callee": skew.callee }));
     let mut resp = CellError::new(ErrorCode::Deploying, skew.message()).response()?;
     resp.headers_mut().set(release::REFUSED, own)?;
     Ok(Some(resp))

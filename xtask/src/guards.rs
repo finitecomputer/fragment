@@ -419,14 +419,13 @@ mod tests {
         ("ai.rs", 1),
         ("auth.rs", 4),
         ("billing.rs", 1),
-        ("card.rs", 1),
+        ("card.rs", 2),
         ("channels.rs", 1),
         ("computer/object.rs", 5),
         ("config.rs", 1),
-        ("connections.rs", 3),
+        ("connections.rs", 5),
         ("cs.rs", 1),
-        ("deliveries.rs", 4),
-        ("ended.rs", 27),
+        ("ended.rs", 3),
         ("export.rs", 11),
         ("fragment.rs", 6),
         ("glance.rs", 2),
@@ -437,6 +436,7 @@ mod tests {
         ("members.rs", 13),
         ("meter.rs", 5),
         ("migrations.rs", 9),
+        ("models.rs", 1),
         ("orgs.rs", 2),
         ("pipe.rs", 1),
         ("principal.rs", 1),
@@ -446,8 +446,7 @@ mod tests {
         ("registry/invites.rs", 2),
         ("registry/orgs.rs", 2),
         ("registry/seats.rs", 2),
-        ("routed.rs", 1),
-        ("runs_on.rs", 1),
+        ("schema.rs", 2),
         ("search.rs", 2),
         ("search_index/object.rs", 1),
         ("searchable.rs", 7),
@@ -514,7 +513,7 @@ mod tests {
     /// a JS single-quoted string's or a template's dotted field are not
     /// read, none being in a log line today; the allowlist's review is.
     fn names_someone(call: &str) -> bool {
-        const WHO: [&str; 11] = ["computer", "agent", "fragment", "identity", "owner", "principal", "person", "email", "npub", "path", "door"];
+        const WHO: [&str; 13] = ["computer", "agent", "fragment", "identity", "owner", "principal", "person", "email", "npub", "path", "door", "repo", "name"];
         const WORDS: [&str; 6] = [".message", "to_string()", "{e}", "{e:?}", "{error}", "String(e"];
         let spread = call.trim() != "JSON.stringify({ event, ...fields })" && call.contains("...");
         let (mut bare, mut quoted, mut escaped, mut inline) = (String::with_capacity(call.len()), false, false, false);
