@@ -22,6 +22,7 @@ step Fragment 15 askers 14b4892acdccbe6a
 step Fragment 16 carried_asks fb079586722eb2c1
 step Fragment 17 asks 7081acc901c95835
 step Fragment 18 owner_ask ce03b0eb0765b1cb
+step Fragment 19 ephemeral_run_output bf4d70779ce08015
 step Registry 1 baseline fd5a79e5c834a15d
 step Registry 2 connection_signins e9d1f862c2e3e4ed
 step Registry 3 trial_hold_attempts 07e123e05a049abe
@@ -127,8 +128,9 @@ Fragment table record_schedules: CREATE TABLE record_schedules ( id INTEGER PRIM
 Fragment index record_schedules_due: CREATE INDEX record_schedules_due ON record_schedules (next_at) WHERE next_at IS NOT NULL
 Fragment table records: CREATE TABLE records ( channel TEXT NOT NULL, seq INTEGER NOT NULL, at INTEGER NOT NULL, principal TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL, op TEXT, idx INTEGER, outboxed INTEGER NOT NULL DEFAULT 1, author TEXT, asker TEXT, carried TEXT, PRIMARY KEY (channel, seq))
 Fragment index records_effect: CREATE UNIQUE INDEX records_effect ON records (op, idx) WHERE op IS NOT NULL
-Fragment table runs: CREATE TABLE runs ( id INTEGER PRIMARY KEY AUTOINCREMENT, op TEXT NOT NULL, via TEXT NOT NULL, trigger TEXT, principal TEXT NOT NULL, role TEXT NOT NULL, depth INTEGER NOT NULL, call_id TEXT, input_sha TEXT, input TEXT NOT NULL, status TEXT NOT NULL, attempt INTEGER NOT NULL, output TEXT, error TEXT, created_at INTEGER NOT NULL, launched_at INTEGER, finished_at INTEGER, code TEXT, asker TEXT, acting_for TEXT)
+Fragment table runs: CREATE TABLE runs ( id INTEGER PRIMARY KEY AUTOINCREMENT, op TEXT NOT NULL, via TEXT NOT NULL, trigger TEXT, principal TEXT NOT NULL, role TEXT NOT NULL, depth INTEGER NOT NULL, call_id TEXT, input_sha TEXT, input TEXT NOT NULL, status TEXT NOT NULL, attempt INTEGER NOT NULL, output TEXT, error TEXT, created_at INTEGER NOT NULL, launched_at INTEGER, finished_at INTEGER, code TEXT, asker TEXT, acting_for TEXT, output_expires_at INTEGER)
 Fragment index runs_asked: CREATE UNIQUE INDEX runs_asked ON runs (principal, call_id, COALESCE(asker, '')) WHERE call_id IS NOT NULL
+Fragment index runs_output_due: CREATE INDEX runs_output_due ON runs (output_expires_at) WHERE output IS NOT NULL AND output_expires_at > 0
 Fragment index runs_status: CREATE INDEX runs_status ON runs (status, op)
 Fragment table schedules: CREATE TABLE schedules (idx INTEGER PRIMARY KEY, op TEXT NOT NULL, cron TEXT NOT NULL, next_at INTEGER NOT NULL)
 Fragment table search_forget: CREATE TABLE search_forget (source TEXT PRIMARY KEY, next_at INTEGER NOT NULL)
