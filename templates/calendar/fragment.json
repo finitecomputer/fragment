@@ -1,0 +1,170 @@
+{
+  "name": "calendar",
+  "calendar": {
+    "version": 1
+  },
+  "operations": {
+    "calendars": {
+      "kind": "query",
+      "role": "viewer",
+      "description": "Every calendar in this source, plus its write capabilities: {calendars: [{id, name, color, shown, writable}], capabilities: {create, update, delete}}.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      }
+    },
+    "events": {
+      "kind": "query",
+      "role": "viewer",
+      "description": "Events overlapping [from, to) in UTC epoch ms (at most 400 days, up to 500 events), optionally filtered to a list of calendar ids: {events: [{id, calendar, title, start, end, allDay, location, notes, attendees, writable}]}.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["from", "to"],
+        "properties": {
+          "from": { "type": "integer" },
+          "to": { "type": "integer" },
+          "calendars": {
+            "type": "array",
+            "maxItems": 32,
+            "items": { "type": "string", "minLength": 1, "maxLength": 48 }
+          }
+        }
+      }
+    },
+    "free": {
+      "kind": "query",
+      "role": "viewer",
+      "description": "Open time slots inside [from, to) (UTC epoch ms) that are at least `minutes` long (default 30): {slots: [{start, end, minutes}]}.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["from", "to"],
+        "properties": {
+          "from": { "type": "integer" },
+          "to": { "type": "integer" },
+          "minutes": { "type": "integer", "minimum": 5, "maximum": 1440 },
+          "calendars": {
+            "type": "array",
+            "maxItems": 32,
+            "items": { "type": "string", "minLength": 1, "maxLength": 48 }
+          }
+        }
+      }
+    },
+    "add": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Create an event in `calendar` (defaults to the first calendar when omitted). `start` and `end` are UTC epoch ms (`end > start`). Answers {id, event}.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["title", "start", "end"],
+        "properties": {
+          "calendar": { "type": "string", "minLength": 1, "maxLength": 48 },
+          "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+          "start": { "type": "integer" },
+          "end": { "type": "integer" },
+          "allDay": { "type": "boolean" },
+          "location": { "type": "string", "maxLength": 200 },
+          "notes": { "type": "string", "maxLength": 4000 },
+          "attendees": {
+            "type": "array",
+            "maxItems": 50,
+            "items": { "type": "string", "minLength": 1, "maxLength": 200 }
+          }
+        }
+      }
+    },
+    "change": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Update an existing event by `id`; omitted fields stay unchanged. Answers {event}.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "calendar": { "type": "string", "minLength": 1, "maxLength": 48 },
+          "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+          "start": { "type": "integer" },
+          "end": { "type": "integer" },
+          "allDay": { "type": "boolean" },
+          "location": { "type": "string", "maxLength": 200 },
+          "notes": { "type": "string", "maxLength": 4000 },
+          "attendees": {
+            "type": "array",
+            "maxItems": 50,
+            "items": { "type": "string", "minLength": 1, "maxLength": 200 }
+          }
+        }
+      }
+    },
+    "remove": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Delete an event by `id`. Answers {removed}: 1, or 0 if it was already gone.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 64 }
+        }
+      }
+    },
+    "add_calendar": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Create a sub-calendar with `name`, optional slug `id` (a-z, 0-9, -), and optional `#rrggbb` `color`. Answers {calendar}.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 48 },
+          "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+          "color": { "type": "string", "minLength": 7, "maxLength": 7 }
+        }
+      }
+    },
+    "change_calendar": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Rename, recolor, or toggle default visibility of a sub-calendar. Answers {calendar}.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 48 },
+          "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+          "color": { "type": "string", "minLength": 7, "maxLength": 7 },
+          "shown": { "type": "boolean" }
+        }
+      }
+    },
+    "remove_calendar": {
+      "kind": "mutation",
+      "role": "editor",
+      "description": "Delete a sub-calendar and its events (refuses removing the last remaining calendar). Answers {removed}.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 48 }
+        }
+      }
+    }
+  },
+  "channels": {
+    "activity": { "read": "viewer" }
+  },
+  "meta": {
+    "title": "Calendar",
+    "description": "A personal or shared calendar implementing the Calendar Source v1 contract; overlays automatically into Schedules."
+  }
+}

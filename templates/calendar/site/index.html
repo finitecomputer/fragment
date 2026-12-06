@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Calendar</title>
+  <link rel="stylesheet" href="./__fragment.css">
+  <style>
+    header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: .5rem; margin-bottom: 1rem; }
+    h1 { margin: 0; font-size: 1.25rem; }
+    .hint { margin: 0; color: var(--muted); font-size: var(--text-sm); }
+    .cals { display: flex; flex-wrap: wrap; gap: .4rem; margin-bottom: 1rem; }
+    .cal-pill { display: inline-flex; align-items: center; gap: .4rem; padding: .2rem .55rem; border: 1px solid var(--line); border-radius: 999px; font-size: var(--text-sm); }
+    .cal-dot { width: .55rem; height: .55rem; border-radius: 50%; background: var(--c, #80afe9); }
+    form { display: grid; gap: .5rem; padding: .75rem; border: 1px solid var(--line); border-radius: .6rem; margin-bottom: 1rem; }
+    .row { display: grid; grid-template-columns: 1fr 1fr; gap: .5rem; }
+    @media (max-width: 520px) { .row { grid-template-columns: 1fr; } }
+    #error { min-height: 1.25rem; color: var(--danger); font-size: var(--text-sm); margin: .25rem 0; }
+    ul { list-style: none; padding: 0; margin: 0; }
+    li { display: flex; align-items: baseline; gap: .6rem; padding: .55rem 0; border-bottom: 1px solid var(--line); }
+    .ev-body { flex: 1; min-width: 0; }
+    .ev-title { font-weight: 500; }
+    .ev-meta { color: var(--muted); font-size: var(--text-sm); }
+    .x { min-height: 0; width: 2rem; height: 2rem; padding: 0; background: none; color: var(--faint); }
+    .x:hover { background: var(--soft); color: var(--fg); }
+    .x.armed { width: auto; padding: 0 .6rem; color: var(--danger); font-size: var(--text-sm); }
+    button[type=submit]:disabled { opacity: .6; cursor: default; }
+    #empty { color: var(--faint); margin: 1rem 0; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>Calendar</h1>
+      <p class="hint">Overlays automatically into Schedules</p>
+    </header>
+    <div id="cals" class="cals"></div>
+    <form id="add">
+      <input type="text" id="title" placeholder="New event title" maxlength="200" required autocomplete="off">
+      <div class="row">
+        <input type="datetime-local" id="start" required>
+        <input type="datetime-local" id="end" required>
+      </div>
+      <div class="row">
+        <select id="calendar"></select>
+        <input type="text" id="location" placeholder="Location (optional)" maxlength="200">
+      </div>
+      <button type="submit" id="add-btn">Add event</button>
+    </form>
+    <div id="error"></div>
+    <ul id="events"></ul>
+    <p id="empty" hidden>No events in the next 30 days.</p>
+  </main>
+  <script type="module">
+    import * as fragment from "./__fragment.js";
+
+    const $ = (id) => document.getElementById(id);
+    const show = (e) => { $("error").textContent = e ? e.message : ""; };
+    const DAY = 86_400_000;
+
+    const toLocalInput = (ms) => {
+      const d = new Date(ms);
+      const pad = (n) => String(n).padStart(2, "0");
+      return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    };
+
+    // An all-day event is whole UTC days (Calendar Source v1): its dates are
+    // read in UTC, so 6 December is 6 December west of Greenwich too.
+    const isUtcDays = (ev) => ev.start % DAY === 0 && ev.end % DAY === 0;
+    const dayFmt = { weekday: "short", month: "short", day: "numeric" };
+    const whenOf = (ev) => {
+      if (ev.allDay) {
+        const opts = isUtcDays(ev) ? { ...dayFmt, timeZone: "UTC" } : dayFmt;
+        const first = new Date(ev.start).toLocaleDateString([], opts);
+        const last = new Date(Math.max(ev.start, ev.end - 1)).toLocaleDateString([], opts);
+        return `${first === last ? first : `${first} – ${last}`} · All day`;
+      }
+      return `${new Date(ev.start).toLocaleString([], { ...dayFmt, hour: "numeric", minute: "2-digit" })} – ${new Date(ev.end).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`;
+    };
+
+    // Remove asks once: the first press turns × into "Delete", the second
+    // removes; it disarms after a few seconds or when focus leaves it.
+    let armed = null;
+    const disarm = () => {
+      if (!armed) return;
+      clearTimeout(armed.timer);
+      Object.assign(armed.x, { textContent: "×", className: "x", title: "Remove" });
+      armed.x.setAttribute("aria-label", "Remove");
+      armed = null;
+    };
+
+    const nextHour = Math.ceil(Date.now() / 3_600_000) * 3_600_000;
+    $("start").value = toLocalInput(nextHour);
+    $("end").value = toLocalInput(nextHour + 3_600_000);
+
+    let calMap = new Map();
+
+    async function loadAll() {
+      const now = Date.now();
+      const from = now - 7 * DAY;
+      const to = now + 30 * DAY;
+      const [{ calendars }, { events }] = await Promise.all([
+        fragment.call("calendars", {}),
+        fragment.call("events", { from, to }),
+      ]);
+      calMap = new Map(calendars.map((c) => [c.id, c]));
+      $("cals").replaceChildren(...calendars.map((c) => {
+        const pill = document.createElement("span");
+        pill.className = "cal-pill";
+        const dot = document.createElement("span");
+        dot.className = "cal-dot";
+        dot.style.setProperty("--c", c.color || "#80afe9");
+        pill.append(dot, document.createTextNode(c.name));
+        return pill;
+      }));
+      const prev = $("calendar").value;
+      $("calendar").replaceChildren(...calendars.map((c) => {
+        const opt = document.createElement("option");
+        opt.value = c.id;
+        opt.textContent = c.name;
+        return opt;
+      }));
+      if (prev && calMap.has(prev)) $("calendar").value = prev;
+
+      $("empty").hidden = events.length > 0;
+      $("events").replaceChildren(...events.map((ev) => {
+        const li = document.createElement("li");
+        const dot = document.createElement("span");
+        dot.className = "cal-dot";
+        dot.style.setProperty("--c", calMap.get(ev.calendar)?.color || "#80afe9");
+        const body = document.createElement("div");
+        body.className = "ev-body";
+        const title = document.createElement("div");
+        title.className = "ev-title";
+        title.textContent = ev.title;
+        const meta = document.createElement("div");
+        meta.className = "ev-meta";
+        const when = whenOf(ev);
+        meta.textContent = ev.location ? `${when} · ${ev.location}` : when;
+        body.append(title, meta);
+        const x = Object.assign(document.createElement("button"), { type: "button", className: "x", textContent: "×", title: "Remove" });
+        x.setAttribute("aria-label", "Remove");
+        x.onclick = () => {
+          if (armed?.x !== x) {
+            disarm();
+            Object.assign(x, { textContent: "Delete", className: "x armed", title: `Delete “${ev.title}”` });
+            x.setAttribute("aria-label", `Delete ${ev.title}`);
+            armed = { x, timer: setTimeout(disarm, 4000) };
+            return;
+          }
+          clearTimeout(armed.timer);
+          armed = null;
+          x.disabled = true;
+          fragment.call("remove", { id: ev.id }).then(loadAll, (err) => {
+            // this button, whatever is armed now: back to ×, asking again next time
+            Object.assign(x, { disabled: false, textContent: "×", className: "x", title: "Remove" });
+            x.setAttribute("aria-label", "Remove");
+            show(err);
+          });
+        };
+        x.onblur = () => { if (armed?.x === x) disarm(); };
+        li.append(dot, body, x);
+        return li;
+      }));
+    }
+
+    $("add").onsubmit = async (e) => {
+      e.preventDefault();
+      if ($("add-btn").disabled) return;
+      const title = $("title").value.trim();
+      const start = new Date($("start").value).getTime();
+      const end = new Date($("end").value).getTime();
+      if (!title || !Number.isFinite(start) || !Number.isFinite(end)) return;
+      if (end <= start) {
+        show(new Error("End must be after start."));
+        return;
+      }
+      // one press, one event: the button waits for its answer
+      $("add-btn").disabled = true;
+      $("add-btn").textContent = "Adding…";
+      try {
+        await fragment.call("add", {
+          calendar: $("calendar").value || undefined,
+          title,
+          start,
+          end,
+          location: $("location").value.trim() || undefined,
+        });
+        $("title").value = "";
+        $("location").value = "";
+        show();
+        await loadAll();
+      } catch (err) {
+        show(err);
+      } finally {
+        $("add-btn").disabled = false;
+        $("add-btn").textContent = "Add event";
+      }
+    };
+
+    fragment.subscribe("activity", () => { loadAll().catch(show); }, { last: 0 });
+    loadAll().catch(show);
+  </script>
+</body>
+</html>

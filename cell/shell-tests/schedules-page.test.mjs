@@ -354,6 +354,130 @@ test("Show paused off hides paused Repeating Band rows with no past runs, and Li
   t.p.close();
 });
 
+test("Calendar Source v1: discovers writable and read-only sources, overlays events alongside schedules, and gates edits by capability", async () => {
+  const fixedNow = new Date(2026, 11, 9, 10, 0).getTime(); // Wed Dec 9 2026 10:00 local
+  const dayStart = new Date(2026, 11, 9, 0, 0).getTime();
+  const H = 3_600_000;
+  const t = richPage(
+    [
+      { name: "cal-home", kind: "app", role: "owner" },
+      { name: "releases", kind: "app", role: "owner" },
+      { name: "todo-plain", kind: "app", role: "owner" },
+    ],
+    fixedNow,
+  );
+  t.p.open();
+  // 1. Schedules/triggers finish
+  for (const name of ["cal-home", "releases", "todo-plain"]) {
+    t.settlePending((c) => c.path === `/api/f/${name}/schedules`, { schedules: [] });
+    t.settlePending((c) => c.path === `/api/f/${name}/triggers`, { triggers: [] });
+  }
+  await settle();
+
+  // 2. Manifest discovery: native writable calendar + custom read-only calendar + non-calendar app
+  t.settlePending((c) => c.path === "/api/f/cal-home/manifest", {
+    calendar: { version: 1 },
+    operations: {
+      calendars: { kind: "query" },
+      events: { kind: "query" },
+      add: { kind: "mutation" },
+      change: { kind: "mutation" },
+      remove: { kind: "mutation" },
+    },
+  });
+  t.settlePending((c) => c.path === "/api/f/releases/manifest", {
+    calendar: { version: 1 },
+    operations: {
+      calendars: { kind: "query" },
+      events: { kind: "query" },
+    },
+  });
+  t.settlePending((c) => c.path === "/api/f/todo-plain/manifest", {
+    operations: { list: { kind: "query" } },
+  });
+  await settle();
+
+  // 3. Calendars ops
+  t.settlePending((c) => c.path === "/api/f/cal-home/ops/calendars", {
+    result: {
+      calendars: [{ id: "personal", name: "Personal", color: "#80afe9", shown: true, writable: true }],
+      capabilities: { create: true, update: true, delete: true },
+    },
+  });
+  t.settlePending((c) => c.path === "/api/f/releases/ops/calendars", {
+    result: {
+      calendars: [{ id: "ship", name: "Ship dates", color: "#a88bea", shown: true, writable: false }],
+    },
+  });
+  await settle();
+
+  // 4. Events ops
+  t.settlePending((c) => c.path === "/api/f/cal-home/ops/events", {
+    result: {
+      events: [
+        { id: "ev_1", calendar: "personal", title: "Design review", start: dayStart + 11 * H, end: dayStart + 12 * H, location: "Studio" },
+      ],
+    },
+  });
+  t.settlePending((c) => c.path === "/api/f/releases/ops/events", {
+    result: {
+      events: [
+        { id: "rel_1", calendar: "ship", title: "v1.4 Launch", start: dayStart, end: dayStart + 24 * H, allDay: true },
+      ],
+    },
+  });
+  await settle();
+
+  // Both sources appear in rail; read-only source is labeled Read-only.
+  const rail = walk(t.root).find((n) => n.className === "schedules-rail");
+  assert.ok(walk(rail).some((n) => n.textContent.includes("Personal")));
+  assert.ok(walk(rail).some((n) => n.textContent.includes("Ship dates")));
+  assert.ok(walk(rail).some((n) => n.className === "schedules-rail-ro" && n.textContent === "Read-only"));
+
+  // Timed event block + All-day band bar both render on the grid.
+  const timedBlocks = walk(t.root).filter((n) => n.className.includes("schedules-ev-block"));
+  assert.equal(timedBlocks.length, 1);
+  assert.ok(walk(timedBlocks[0]).some((n) => n.textContent === "Design review"));
+  const allDayBars = walk(t.root).filter((n) => n.className.includes("schedules-allday-bar"));
+  assert.equal(allDayBars.length, 1);
+  assert.ok(walk(allDayBars[0]).some((n) => n.textContent === "v1.4 Launch"));
+
+  // Clicking read-only event shows Read-only chip and NO Edit/Delete buttons.
+  allDayBars[0].onclick();
+  const pop = walk(t.root).find((n) => n.className === "schedules-popover");
+  assert.equal(pop.hidden, false);
+  assert.ok(walk(pop).some((n) => n.textContent === "Read-only"));
+  assert.equal(walk(pop).some((n) => n.textContent === "Edit" || n.textContent === "Delete"), false);
+
+  // Clicking writable event shows Edit & Delete; confirming Delete sends ops/remove.
+  timedBlocks[0].onclick({ stopPropagation() {} });
+  assert.ok(walk(pop).some((n) => n.textContent === "Edit"));
+  walk(pop).find((n) => n.textContent === "Delete").onclick();
+  assert.ok(walk(pop).some((n) => n.textContent === "Delete this event?"));
+  walk(pop).find((n) => n.textContent === "Delete").onclick();
+  const rmCall = t.calls.find((c) => c.method === "POST" && c.path === "/api/f/cal-home/ops/remove");
+  assert.deepEqual(rmCall?.body?.input, { id: "ev_1" });
+  t.settlePending((c) => c === rmCall, { result: { removed: 1 } });
+  await settle();
+  t.settlePending((c) => c.path === "/api/f/cal-home/ops/events", { result: { events: [] } });
+  await settle();
+  assert.equal(walk(t.root).filter((n) => n.className.includes("schedules-ev-block")).length, 0);
+
+  // + Event button opens composer and sends ops/add.
+  const newEvBtn = walk(t.root).find((n) => n.className === "schedules-new-ev-btn");
+  assert.equal(newEvBtn.hidden, false);
+  newEvBtn.onclick();
+  const form = walk(pop).find((n) => n.className === "schedules-ev-form");
+  const titleIn = walk(form).find((n) => n.placeholder === "Event title");
+  titleIn.value = "Sync with Maya";
+  titleIn.oninput();
+  form.onsubmit({ preventDefault() {} });
+  const addCall = t.calls.find((c) => c.method === "POST" && c.path === "/api/f/cal-home/ops/add");
+  assert.equal(addCall?.body?.input?.title, "Sync with Maya");
+  assert.equal(addCall?.body?.input?.calendar, "personal");
+  t.p.close();
+});
+
 test("a phone's Sources drawer: one tap opens it, its button says so, and its ×, a press outside or Escape closes it", async () => {
   const fixedNow = new Date(2026, 11, 9, 11, 15).getTime();
   const keys = [];
@@ -421,5 +545,178 @@ test("Month: a week's hidden repeating bars are one press away, in that week", a
   more[0].onclick();
   assert.equal(walk(t.root).find((n) => n.className === "schedules-view-btn" && n.dataset.view === "week")["aria-pressed"], "true", "it opens that week");
   assert.equal(walk(t.root).filter((n) => n.className.includes("schedules-repeat-bar")).length, 4, "where every repeating job has its bar");
+  t.p.close();
+});
+
+// One writable Calendar Source (`cal-home`) and one read-only (`releases`),
+// answered as far as `upTo` says.
+async function sourcesPage(fixedNow, { failReleases = null } = {}) {
+  const t = richPage([{ name: "cal-home", kind: "app", role: "owner" }, { name: "releases", kind: "app", role: "owner" }], fixedNow);
+  t.p.open();
+  for (const name of ["cal-home", "releases"]) {
+    t.settlePending((c) => c.path === `/api/f/${name}/schedules`, { schedules: [] });
+    t.settlePending((c) => c.path === `/api/f/${name}/triggers`, { triggers: [] });
+  }
+  await settle();
+  const ops = (w) => ({ calendars: { kind: "query" }, events: { kind: "query" }, ...(w ? { add: { kind: "mutation" }, change: { kind: "mutation" }, remove: { kind: "mutation" } } : {}) });
+  t.settlePending((c) => c.path === "/api/f/cal-home/manifest", { calendar: { version: 1 }, operations: ops(true) });
+  t.settlePending((c) => c.path === "/api/f/releases/manifest", { calendar: { version: 1 }, operations: ops(false) });
+  await settle();
+  t.settlePending((c) => c.path === "/api/f/cal-home/ops/calendars", { result: { calendars: [{ id: "personal", name: "Personal", color: "#80afe9", writable: true }], capabilities: { create: true, update: true, delete: true } } });
+  t.settlePending((c) => c.path === "/api/f/releases/ops/calendars", { result: { calendars: [{ id: "ship", name: "Ship dates", color: "#a88bea", writable: false }] } });
+  await settle();
+  const dayStart = new Date(fixedNow).setHours(0, 0, 0, 0);
+  t.settlePending((c) => c.path === "/api/f/cal-home/ops/events", { result: { events: [{ id: "ev_1", calendar: "personal", title: "Design review", start: dayStart + 15 * 3_600_000, end: dayStart + 16 * 3_600_000 }] } });
+  if (failReleases) t.failPending((c) => c.path === "/api/f/releases/ops/events", failReleases);
+  await settle();
+  return t;
+}
+
+test("the event editor keeps its fields, focus and caret while sources answer, and a save finishing late leaves a newer draft alone", async () => {
+  const fixedNow = new Date(2026, 11, 9, 10, 0).getTime();
+  const t = await sourcesPage(fixedNow);
+  const pop = () => walk(t.root).find((n) => n.className === "schedules-popover");
+  walk(t.root).find((n) => n.className === "schedules-new-ev-btn").onclick();
+  const form = walk(pop()).find((n) => n.className === "schedules-ev-form");
+  const titleIn = walk(form).find((n) => n.placeholder === "Event title");
+  titleIn.value = "Half-typed";
+  titleIn.oninput();
+  // the read-only source answers while the person types: the page renders again
+  t.settlePending((c) => c.path === "/api/f/releases/ops/events", { result: { events: [] } });
+  await settle();
+  assert.equal(walk(pop()).find((n) => n.className === "schedules-ev-form"), form, "the same form stays: nothing under the cursor is rebuilt");
+  assert.ok(walk(pop()).some((n) => n.className === "schedules-ev-field" && walk(n).some((x) => x.textContent === "Start")), "Start and End are labelled where they are seen");
+
+  // Save, then close and start another before the first save answers
+  form.onsubmit({ preventDefault() {} });
+  const add = t.calls.find((c) => c.method === "POST" && c.path === "/api/f/cal-home/ops/add");
+  assert.equal(add?.body?.input?.title, "Half-typed");
+  walk(pop()).find((n) => n.className.includes("schedules-pop-close")).onclick();
+  walk(t.root).find((n) => n.className === "schedules-new-ev-btn").onclick();
+  const second = walk(pop()).find((n) => n.placeholder === "Event title");
+  second.value = "Second draft";
+  second.oninput();
+  t.settlePending((c) => c === add, { result: { event: { id: "ev_2" } } });
+  await settle();
+  t.settlePending((c) => c.path === "/api/f/cal-home/ops/events", { result: { events: [] } });
+  await settle();
+  assert.equal(pop().hidden, false, "the newer draft is still open");
+  assert.equal(walk(pop()).find((n) => n.placeholder === "Event title")?.value, "Second draft", "and still holds what was typed");
+  t.p.close();
+});
+
+test("an all-day end date before its start is refused with a reason, not swapped", async () => {
+  const fixedNow = new Date(2026, 11, 9, 10, 0).getTime();
+  const t = await sourcesPage(fixedNow);
+  const pop = () => walk(t.root).find((n) => n.className === "schedules-popover");
+  walk(t.root).find((n) => n.className === "schedules-new-ev-btn").onclick();
+  const title = walk(pop()).find((n) => n.placeholder === "Event title");
+  title.value = "Trip";
+  title.oninput();
+  const allDay = walk(pop()).find((n) => n.tag === "input" && n.type === "checkbox");
+  allDay.checked = true;
+  allDay.onchange();
+  const [startIn, endIn] = walk(pop()).filter((n) => n.tag === "input" && n.type === "date");
+  startIn.value = "2026-12-12";
+  startIn.oninput();
+  endIn.value = "2026-12-10";
+  endIn.oninput();
+  walk(pop()).find((n) => n.className === "schedules-ev-form").onsubmit({ preventDefault() {} });
+  assert.ok(walk(pop()).some((n) => n.className === "schedules-inline-error" && n.textContent === "End date must be on or after the start date."));
+  assert.equal(t.calls.filter((c) => c.path === "/api/f/cal-home/ops/add").length, 0, "nothing is written");
+  t.p.close();
+});
+
+test("a calendar source that fails says why above the grid, shows none of its old events, and Retry asks again", async () => {
+  const fixedNow = new Date(2026, 11, 9, 10, 0).getTime();
+  const t = await sourcesPage(fixedNow, { failReleases: new Error("Google access was revoked: reconnect it in Settings → Connections") });
+  const banner = () => walk(t.root).find((n) => n.className === "schedules-src-banner");
+  assert.ok(banner(), "a failed source has a line above the grid, not only in the rail");
+  assert.match(walk(banner()).map((n) => n.textContent).join(""), /Title of releases did not load · Google access was revoked: reconnect it in Settings → Connections/);
+  const before = t.calls.filter((c) => c.path === "/api/f/releases/ops/events").length;
+  walk(banner()).find((n) => n.textContent === "Retry").onclick();
+  assert.equal(walk(banner()).find((n) => n.className === "schedules-act").disabled, true, "Retry waits for its answer");
+  assert.equal(t.calls.filter((c) => c.path === "/api/f/releases/ops/events").length, before + 1, "Retry asks again");
+  t.settlePending((c) => c.path === "/api/f/releases/ops/events", { result: { events: [] } });
+  await settle();
+  assert.equal(banner(), undefined, "an answer clears it");
+
+  // a later refresh failing drops the source's events instead of showing them as current
+  const evs = () => walk(t.root).filter((n) => n.className.includes("schedules-ev-block"));
+  assert.equal(evs().length, 1);
+  walk(t.root).find((n) => n.className === "schedules-today").onclick();
+  walk(t.root).find((n) => n.className === "schedules-view-btn" && n.dataset.view === "month").onclick();
+  t.failPending((c) => c.path === "/api/f/cal-home/ops/events", new Error("503 upstream"));
+  await settle();
+  assert.ok(walk(t.root).some((n) => n.className === "schedules-src-banner" && n.dataset.source === "cal-home"));
+  assert.equal(walk(t.root).filter((n) => n.className.includes("schedules-month-chip") && n.className.includes("is-event")).length, 0, "no stale event is shown as this range's");
+  t.p.close();
+});
+
+test("a week's events answering after the person has moved on read the shown week again, not leave it empty", async () => {
+  const fixedNow = new Date(2026, 11, 9, 10, 0).getTime();
+  const t = await sourcesPage(fixedNow);
+  t.settlePending((c) => c.path === "/api/f/releases/ops/events", { result: { events: [] } });
+  await settle();
+  const evs = () => walk(t.root).filter((n) => n.className.includes("schedules-ev-block"));
+  assert.equal(evs().length, 1);
+  walk(t.root).find((n) => n["aria-label"] === "Next" || n.getAttribute?.("aria-label") === "Next").onclick();
+  await settle();
+  walk(t.root).find((n) => n.className === "schedules-today").onclick();
+  await settle();
+  // next week's read answers last, with this week back on screen
+  t.settlePending((c) => c.path === "/api/f/cal-home/ops/events", { result: { events: [] } });
+  await settle();
+  const thisWeek = t.calls.filter((c) => !c.done && c.path === "/api/f/cal-home/ops/events");
+  assert.equal(thisWeek.length, 1, "the shown week is read again");
+  assert.ok(thisWeek[0].body.input.from <= fixedNow && thisWeek[0].body.input.to > fixedNow, "for the dates shown");
+  const dayStart = new Date(fixedNow).setHours(0, 0, 0, 0);
+  t.settlePending((c) => c.path === "/api/f/cal-home/ops/events", { result: { events: [{ id: "ev_1", calendar: "personal", title: "Design review", start: dayStart + 15 * 3_600_000, end: dayStart + 16 * 3_600_000 }] } });
+  t.settlePending((c) => c.path === "/api/f/releases/ops/events", { result: { events: [] } });
+  await settle();
+  assert.equal(evs().length, 1, "its events are back");
+  t.p.close();
+});
+
+test("+ Personal calendar waits until discovery has looked for calendars", async () => {
+  const fixedNow = new Date(2026, 11, 9, 10, 0).getTime();
+  const t = richPage([{ name: "notes", kind: "app", role: "owner" }], fixedNow);
+  t.p.open();
+  t.settlePending((c) => c.path === "/api/f/notes/schedules", { schedules: [] });
+  t.settlePending((c) => c.path === "/api/f/notes/triggers", { triggers: [] });
+  await settle();
+  const add = () => walk(t.root).find((n) => n.className === "schedules-rail-add");
+  assert.equal(add(), undefined, "not offered while calendars are still being looked for");
+  t.settlePending((c) => c.path === "/api/f/notes/manifest", { operations: { list: { kind: "query" } } });
+  await settle();
+  assert.equal(add()?.textContent, "+ Personal calendar", "offered once none is found");
+  t.p.close();
+});
+
+test("a source whose calendars never loaded keeps its failure and Retry through navigation; Retry asks for its calendars again", async () => {
+  const fixedNow = new Date(2026, 11, 9, 10, 0).getTime();
+  const t = richPage([{ name: "gcal", kind: "app", role: "owner" }], fixedNow);
+  t.p.open();
+  t.settlePending((c) => c.path === "/api/f/gcal/schedules", { schedules: [] });
+  t.settlePending((c) => c.path === "/api/f/gcal/triggers", { triggers: [] });
+  await settle();
+  t.settlePending((c) => c.path === "/api/f/gcal/manifest", { calendar: { version: 1 }, operations: { calendars: { kind: "query" }, events: { kind: "query" } } });
+  await settle();
+  t.failPending((c) => c.path === "/api/f/gcal/ops/calendars", new Error("Reconnect Google in Settings → Connections"));
+  await settle();
+  const banner = () => walk(t.root).find((n) => n.className === "schedules-src-banner");
+  assert.ok(banner(), "the failed discovery has its line");
+  walk(t.root).find((n) => n.getAttribute?.("aria-label") === "Next" || n["aria-label"] === "Next").onclick();
+  await settle();
+  walk(t.root).find((n) => n.className === "schedules-today").onclick();
+  await settle();
+  // any events read the page makes meanwhile answers with nothing
+  t.settlePending((c) => c.path === "/api/f/gcal/ops/events", { result: { events: [] } });
+  await settle();
+  assert.ok(banner(), "moving through dates does not turn the failure into an empty calendar");
+  assert.match(walk(banner()).map((n) => n.textContent).join(""), /Reconnect Google/);
+  const asked = t.calls.filter((c) => c.path === "/api/f/gcal/ops/calendars").length;
+  walk(banner()).find((n) => n.textContent === "Retry").onclick();
+  assert.equal(t.calls.filter((c) => c.path === "/api/f/gcal/ops/calendars").length, asked + 1, "Retry asks for the calendars again");
   t.p.close();
 });

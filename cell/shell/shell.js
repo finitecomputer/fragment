@@ -2406,6 +2406,7 @@ const schedulesPage = createSchedulesPage($("schedules-page"), {
   titleOf,
   colorOf: (name) => colorOf(agentOf(name) ?? name),
   fragments: () => state.fragments,
+  refreshFragments: () => load(),
   openApp,
   openChat,
   askAgent: (text, opts) => composeApp(text, opts),
