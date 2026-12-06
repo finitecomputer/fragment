@@ -211,9 +211,69 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
         b.screenshot(&page, &shots.join(name))?;
     }
     s.ok("Calendar fits cleanly at 390px phone width", cal_fits, b.eval(&page, "({ sw: document.documentElement.scrollWidth, iw: innerWidth })")?);
+
+    // What a phone opens on (UI/UX council evidence): a fresh visit at 390 is
+    // the Day view, one whole column, titles whole.
+    b.eval(&page, "(localStorage.removeItem('finite.schedules.view.v1'), true)")?;
+    b.reload(&page)?;
+    let day_ready = b.until(
+        &page,
+        "location.pathname === '/schedules' && document.querySelector('.schedules-view-btn[data-view=day]')?.getAttribute('aria-pressed') === 'true' && document.querySelectorAll('.schedules-day-col').length === 1 && document.querySelectorAll('.schedules-ev-block').length >= 1",
+        wait,
+    );
+    let day_seen = b.eval(&page, "({ cols: document.querySelectorAll('.schedules-day-col').length, sw: document.documentElement.scrollWidth, iw: innerWidth, blocks: [...document.querySelectorAll('.schedules-ev-block')].map((e) => ({ title: e.querySelector('.schedules-ev-title')?.textContent, width: Math.round(e.getBoundingClientRect().width) })) })")?;
+    shoot(&mut b, &page, &shots, &extra_shots, ["calendar-390-day-light.png", "calendar-390-day-dark.png"])?;
+    s.ok(
+        "a phone's fresh visit opens the Day view: one column that fits, each event wide enough to read (not a week's 45px sliver)",
+        day_ready && day_seen["sw"].as_i64() <= day_seen["iw"].as_i64() && day_seen["blocks"].as_array().is_some_and(|t| !t.is_empty() && t.iter().all(|x| x["width"].as_i64().is_some_and(|w| w >= 100))),
+        &day_seen,
+    );
+    // the phone's Sources drawer: one tap opens it over a dimmed grid; Escape closes it
+    b.click(&page, ".schedules-rail-btn")?;
+    let drawer = b.until(&page, "!document.querySelector('.schedules-rail').hidden && !document.querySelector('.schedules-rail-backdrop').hidden && document.querySelector('.schedules-rail-btn').getAttribute('aria-pressed') === 'true' && !!document.querySelector('.schedules-rail-close')", wait);
+    shoot(&mut b, &page, &shots, &extra_shots, ["calendar-390-sources-light.png", "calendar-390-sources-dark.png"])?;
+    b.eval(&page, "(window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })), true)")?;
+    let drawer_closed = b.until(&page, "document.querySelector('.schedules-rail').hidden && document.querySelector('.schedules-rail-backdrop').hidden && document.querySelector('.schedules-rail-btn').getAttribute('aria-pressed') === 'false'", wait);
+    s.ok("a phone's Sources drawer opens with one tap over a dimmed grid, with its own ×, and Escape closes it", drawer && drawer_closed, b.eval(&page, "({ rail: document.querySelector('.schedules-rail').hidden, pressed: document.querySelector('.schedules-rail-btn').getAttribute('aria-pressed') })")?);
+    // the phone's new-event editor: labelled Start and End, and its actions reachable
+    b.click(&page, ".schedules-new-ev-btn")?;
+    let phone_editor = b.until(&page, "(() => { const p = document.querySelector('.schedules-popover'); if (!p || p.hidden) return false; const labels = [...p.querySelectorAll('.schedules-ev-field > span')].map((x) => x.textContent); const save = p.querySelector('button[type=submit]'); save.scrollIntoView({ block: 'nearest' }); const r = save.getBoundingClientRect(); return labels.join(',') === 'Start,End' && r.bottom <= innerHeight && r.right <= innerWidth; })()", wait);
+    shoot(&mut b, &page, &shots, &extra_shots, ["calendar-390-editor-light.png", "calendar-390-editor-dark.png"])?;
+    b.eval(&page, "(window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })), true)")?;
+    s.ok("a phone's event editor labels Start and End and keeps Create within reach", phone_editor, b.eval(&page, "document.querySelector('.schedules-popover')?.textContent")?);
     b.color_scheme(&page, "light")?;
     b.viewport(&page, 1280, 900, false)?;
     b.until(&page, "!!document.getElementById('settings')?.offsetParent", wait);
+    // Month at a desktop's width, then back to Week for what follows
+    b.click(&page, ".schedules-view-btn[data-view=month]")?;
+    let month_ready = b.until(&page, "document.querySelectorAll('.schedules-month-week').length === 6 && document.querySelectorAll('.schedules-month-chip.is-event, .schedules-month-bar.is-event').length >= 1", wait);
+    shoot(&mut b, &page, &shots, &extra_shots, ["calendar-month-1280-light.png", "calendar-month-1280-dark.png"])?;
+    s.ok("Month shows six weeks with calendar events beside schedules", month_ready, b.eval(&page, "document.querySelectorAll('.schedules-month-chip, .schedules-month-bar').length")?);
+
+    // A source that stops answering (its Microsoft lend revoked) says why above
+    // the grid with Retry; lent again, Retry brings its events back.
+    let unlent = api.signed(&keys, "DELETE", &format!("/api/connections/{}/apps/{outlook}/MICROSOFT_TOKEN", crate::MICROSOFT_CONNECTION), None)?;
+    b.click(&page, ".schedules-view-btn[data-view=week]")?;
+    b.reload(&page)?;
+    let banner_js = format!("document.querySelector('.schedules-src-banner[data-source=\"{outlook}\"]')");
+    let banner_up = b.until(&page, &format!("!!{banner_js} && {banner_js}.textContent.includes('did not load · ') && ![...document.querySelectorAll('.schedules-ev-block')].some((e) => e.textContent.includes('Outlook Executive Review'))"), std::time::Duration::from_secs(60));
+    let banner_text = b.eval(&page, &format!("{banner_js}?.textContent ?? null"))?;
+    shoot(&mut b, &page, &shots, &extra_shots, ["calendar-source-error-1280-light.png", "calendar-source-error-1280-dark.png"])?;
+    b.viewport(&page, 390, 844, true)?;
+    let banner_phone = b.until(&page, &format!("(() => {{ const r = {banner_js}?.getBoundingClientRect(); return !!r && r.height > 0 && r.right <= innerWidth && r.top < innerHeight; }})()"), wait);
+    shoot(&mut b, &page, &shots, &extra_shots, ["calendar-source-error-390-light.png", "calendar-source-error-390-dark.png"])?;
+    b.color_scheme(&page, "light")?;
+    b.viewport(&page, 1280, 900, false)?;
+    b.until(&page, "!!document.getElementById('settings')?.offsetParent", wait);
+    s.ok(
+        "a calendar source that fails shows its own reason above the grid, on a phone too, and none of its stale events",
+        unlent.status == 200 && banner_up && banner_phone,
+        json!({ "unlent": unlent.status, "banner": banner_text }),
+    );
+    let relent = api.signed(&keys, "PUT", &format!("/api/connections/{}/apps/{outlook}", crate::MICROSOFT_CONNECTION), Some(&json!({ "key": "MICROSOFT_TOKEN" })))?;
+    b.eval(&page, &format!("[...{banner_js}.querySelectorAll('button')].find((x) => x.textContent === 'Retry')?.click()"))?;
+    let retried = b.until(&page, &format!("!{banner_js} && [...document.querySelectorAll('.schedules-ev-block')].some((e) => e.textContent.includes('Outlook Executive Review'))"), std::time::Duration::from_secs(60));
+    s.ok("lent again, Retry clears the line and brings the source's events back", relent.status == 200 && retried, b.eval(&page, &format!("{banner_js}?.textContent ?? 'cleared'"))?);
 
     // Click custom read-only all-day bar -> Read-only popover with no Edit/Delete
     b.click(&page, ".schedules-allday-bar")?;
@@ -523,5 +583,50 @@ pub fn schedules_ui(s: &mut Suite, api: &Api) -> Result<()> {
     let gone = b.until(&cal_page, &format!("!({x_js})"), wait);
     s.ok("× on the Calendar page asks once (Delete), and only the second press deletes", asked["still"] == true && asked["says"] == "Delete" && gone, &asked);
     b.close(cal_page)?;
+
+    // The connector templates' own pages (UI/UX council evidence): each fits a
+    // phone and reads in both schemes; CalDAV's form refuses credentials in its
+    // URL with a reason, and saves the server again.
+    for (name, label, h1) in [(&gcal, "google-calendar", "Google Calendar"), (&outlook, "outlook-calendar", "Outlook Calendar"), (&caldav, "caldav-calendar", "CalDAV Calendar")] {
+        let tpl = b.open(&api.site_url(name, "__signin?return=/"))?;
+        b.viewport(&tpl, 1280, 900, false)?;
+        let up = b.until(&tpl, &format!("document.querySelector('h1')?.textContent === {h1:?}"), wait);
+        if label == "caldav-calendar" {
+            b.until(&tpl, "!!document.getElementById('home-url')?.value", wait);
+        }
+        shoot(&mut b, &tpl, &shots, &extra_shots, [&format!("{label}-page-1280-light.png"), &format!("{label}-page-1280-dark.png")])?;
+        b.viewport(&tpl, 390, 844, true)?;
+        let fits = b.until(&tpl, "document.documentElement.scrollWidth <= innerWidth", wait);
+        shoot(&mut b, &tpl, &shots, &extra_shots, [&format!("{label}-page-390-light.png"), &format!("{label}-page-390-dark.png")])?;
+        s.ok(&format!("the {h1} page opens and fits a phone's width"), up && fits, b.eval(&tpl, "({ h1: document.querySelector('h1')?.textContent, sw: document.documentElement.scrollWidth, iw: innerWidth })")?);
+        if label == "caldav-calendar" {
+            b.viewport(&tpl, 1280, 900, false)?;
+            let saved_url = b.eval(&tpl, "document.getElementById('home-url').value")?;
+            b.eval(&tpl, "(() => { document.getElementById('home-url').value = 'https://me:secret@caldav.example.com/dav/'; document.getElementById('save-btn').click(); return true; })()")?;
+            let refused = b.until(&tpl, "document.getElementById('error').textContent.includes('do not include credentials') && !document.getElementById('save-btn').disabled", wait);
+            shoot(&mut b, &tpl, &shots, &extra_shots, ["caldav-calendar-page-error-1280-light.png", "caldav-calendar-page-error-1280-dark.png"])?;
+            b.eval(&tpl, &format!("(() => {{ document.getElementById('home-url').value = {saved_url}; document.getElementById('save-btn').click(); return true; }})()"))?;
+            let saved = b.until(&tpl, "document.getElementById('status').textContent === 'Saved.' && document.getElementById('error').textContent === ''", wait);
+            shoot(&mut b, &tpl, &shots, &extra_shots, ["caldav-calendar-page-saved-1280-light.png", "caldav-calendar-page-saved-1280-dark.png"])?;
+            s.ok("the CalDAV page refuses credentials in its URL with a reason, then saves the server again", refused && saved, b.eval(&tpl, "({ error: document.getElementById('error').textContent, status: document.getElementById('status').textContent })")?);
+        }
+        b.close(tpl)?;
+    }
+    Ok(())
+}
+
+/// One screenshot per color scheme, kept in the lane's folder (and copied to
+/// `FRAGMENT_FIN110x_SHOTS` when set); the page is left in light.
+fn shoot(b: &mut crate::browser::Lease, page: &crate::browser::Page, shots: &std::path::Path, extra: &Option<std::path::PathBuf>, names: [&str; 2]) -> Result<()> {
+    for (scheme, name) in [("light", names[0]), ("dark", names[1])] {
+        b.color_scheme(page, scheme)?;
+        let _ = b.eval(page, "new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
+        let p = shots.join(name);
+        b.screenshot(page, &p)?;
+        if let Some(dir) = extra {
+            std::fs::copy(&p, dir.join(name))?;
+        }
+    }
+    b.color_scheme(page, "light")?;
     Ok(())
 }
