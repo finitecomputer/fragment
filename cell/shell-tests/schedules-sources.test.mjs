@@ -226,6 +226,8 @@ test("isBandEvent and spanAcrossDays place all-day and multi-day events across w
   const range = parseAllDayRange("2026-11-10", "2026-11-12");
   assert.equal(toLocalDateInput(range.start, true), "2026-11-10");
   assert.equal(toLocalDateInput(range.end - 1, true), "2026-11-12");
+  assert.equal(parseAllDayRange("2026-11-12", "2026-11-10"), null, "an end date before the start is refused, not swapped");
+  assert.equal(parseAllDayRange("2026-11-12", "2026-11-12").end - parseAllDayRange("2026-11-12", "2026-11-12").start, 86_400_000, "one day is one day");
   assert.deepEqual(spanAcrossDays({ start: range.start, end: range.end, allDay: true }, days), { startCol: 2, span: 3 });
   assert.deepEqual(spanAcrossDays({ start: Date.UTC(2026, 10, 11), end: Date.UTC(2026, 10, 12), allDay: true }, days), { startCol: 3, span: 1 });
   assert.match(toLocalDateTimeInput(mon + 9 * 3_600_000), /^2026-11-09T09:00$/);

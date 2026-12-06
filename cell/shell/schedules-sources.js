@@ -322,9 +322,9 @@ export function parseAllDayRange(startDate, endDate) {
   };
   const s = parse(startDate);
   const eDay = parse(endDate || startDate);
-  if (s === null || eDay === null) return null;
-  const end = Math.max(s, eDay) + DAY_MS;
-  return { start: s, end };
+  // an end before the start is refused, never quietly swapped or shortened
+  if (s === null || eDay === null || eDay < s) return null;
+  return { start: s, end: eDay + DAY_MS };
 }
 
 export function formatEventTimeRange(ev) {
