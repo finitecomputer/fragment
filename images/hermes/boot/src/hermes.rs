@@ -409,9 +409,16 @@ pub const DISK: &str = "Your computer's disk holds 20 GB, and your files count a
 /// the bundled `github` skill rather than `fragment`, asked him to paste a
 /// token in chat, and after pushback called Hermes' desktop `browser_vault`
 /// tool and told him to open a Settings page Fragment does not have;
-/// FIN-988). The `fragment` skill's first page (`computer.md`,
-/// "Connections") says the same beside the rest of the environment.
-pub const SECRETS: &str = "Never ask your owner to paste a secret, token or API key in chat, attach it as a file, or save it in a desktop app. When work needs a secret they have, run fragment vault ask <name> --why \"<one line>\" --to <host> (timeout >10m): they get a masked card (or Allow if saved) and you get a placeholder, never the value. Over Telegram or SimpleX, add --no-wait, send the /vault/ask/<id> link, then run fragment vault wait <id>.";
+/// FIN-988). Then (Austin, 2026-12-03, FIN-1057: asked again on preview,
+/// his agent sent the card's link in Finite's own chat, where it only
+/// reloaded the page the card was on; scoped GitHub's token to github.com,
+/// not the api.github.com its calls go to; and, after its same-name ask
+/// for that host went unanswered, asked under a new name for the token to
+/// be pasted again): one --to per host the API uses, the same name for
+/// another host (an Allow), and the link only where no card shows. The
+/// `fragment` skill's first page (`computer.md`, "Connections") says the
+/// same beside the rest of the environment.
+pub const SECRETS: &str = "Never ask your owner to paste a secret, token or API key in chat, attach it as a file, or save it in a desktop app. Run fragment vault ask <name> --why \"<one line>\" --to <host> (timeout >10m), one --to per host its API uses (GitHub: also api.github.com): they get a masked card on screen and you a placeholder, never the value. For another host, ask again by the same name: they tap Allow, no second paste. Send the /vault/ask/<id> link only over Telegram or SimpleX (with --no-wait, then fragment vault wait <id>), never in Finite's own chat, where the card already shows.";
 
 /// The relay's hint, appended to every agent's system prompt on every turn
 /// in our chats (Hermes' `platform_hints.relay.append`): how it asks
@@ -1925,14 +1932,21 @@ mod tests {
             "--no-wait",
             "/vault/ask/<id>",
             "fragment vault wait <id>",
+            // FIN-1057: every host its API uses, the same name for another
+            // host, and the link never where the card already shows
+            "one --to per host its API uses",
+            "api.github.com",
+            "ask again by the same name: they tap Allow, no second paste",
+            "only over Telegram or SimpleX",
+            "never in Finite's own chat, where the card already shows",
         ] {
             assert!(SECRETS.contains(said), "{said}: {SECRETS}");
         }
-        assert!(!SECRETS.contains(['`', '\n', '$']) && SECRETS.len() < 450, "one plain paragraph, nothing Hermes would expand: {SECRETS}");
+        assert!(!SECRETS.contains(['`', '\n', '$']) && SECRETS.len() < 600, "one plain paragraph, nothing Hermes would expand: {SECRETS}");
         let page = include_str!("computer.md");
         let section = page.split("\n## ").find(|s| s.starts_with("Connections\n")).expect("computer.md has Connections");
         let section = section.split_whitespace().collect::<Vec<_>>().join(" ");
-        for said in ["fragment vault ask <name> --why", "--to <host>", "--no-wait", "/vault/ask/<id>", "fragment vault wait <id>"] {
+        for said in ["fragment vault ask <name> --why", "--to <host>", "--no-wait", "/vault/ask/<id>", "fragment vault wait <id>", "per host its API uses", "Only over Telegram/SimpleX (not Finite's chat)"] {
             assert!(section.contains(said), "computer.md, \"Connections\", says {said}: {section}");
         }
     }
