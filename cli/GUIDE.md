@@ -234,14 +234,12 @@ lists their templates:
 - `slides`: a deck made with open-slide (each page a React component),
   presented live: everyone watching follows. Its README.md says how to
   build it (Node 20.19 or later, and npm) before you deploy.
-- `changelog`: public release notes in markdown, deep-linked from update
-  notifications and the shell's notifications inbox.
 - `blank`: one page, to build on.
 
 `fragment create <name> --template T` makes one on the platform with no
 folder, from the platform's own templates: one of `blank`, `todo`,
 `inbox`, `calories`, `doc` is copied in as its first commit (`board`,
-`changelog`, `notes`, `slides` are `new`'s and `init`'s alone); a blessed one, `agent`, `chat`, `brain`,
+`notes`, `slides` are `new`'s and `init`'s alone); a blessed one, `agent`, `chat`, `brain`,
 `skills`, `sessions`, `telegram`, `simplex`, `slack`, runs the platform's current release and is named in its
 `fragment.json`. Either way `--title` gives it its own title, over the
 template's: its name, set by `fragment rename` after. Any other is
