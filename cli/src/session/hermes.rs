@@ -411,6 +411,7 @@ fn message(m: &MessageRow, text: Option<String>, summary: bool) -> Message {
         // files a message names come from its home (`files.rs`)
         attachments: Vec::new(),
         files_left: Vec::new(),
+        seq: None,
     }
 }
 

@@ -584,8 +584,9 @@ fn write(c: &Client, name: &str, spool: &Spool) -> Result<Written> {
             _ => {}
         }
     }
+    let prior_keys: BTreeSet<String> = prior.keys().map(|k| (*k).clone()).collect();
     let mut merge = session::merge(&h.indexed, &stored, unindexed, incoming).map_err(too_much)?;
-    let (added, updated, unchanged) = (merge.added, merge.updated, merge.unchanged);
+    let (mut added, mut updated, mut unchanged) = (merge.added, merge.updated, merge.unchanged);
     let mut head = h.head.clone();
 
     // the files the conversations hold that the archive lacks, then the
@@ -602,18 +603,56 @@ fn write(c: &Client, name: &str, spool: &Spool) -> Result<Written> {
     }
     let conversations = merge.writes.iter().map(|(key, at)| (session::session_path(key), at));
     let total = files.len() + merge.writes.len();
-    let (mut batch, mut keys, mut batch_bytes, mut sent) = (Vec::new(), Vec::new(), 0, 0);
+    let writer = ArchiveWriter { c, name, storage: &storage, blobs: &blobs, author: &author };
+    let (mut batch, mut batch_bytes, mut sent) = (Vec::new(), 0, 0);
     let mut landed: Vec<(Vec<String>, Option<String>)> = Vec::new();
+    // If an earlier batch hits CAS rejection and rebases onto a newer remote
+    // head, keep those remote entries so later batches re-check against them
+    // before committing and never overwrite a newer concurrent snapshot (A20).
+    let mut rebased_remote: Option<BTreeMap<String, Entry>> = None;
+    let mut record_rebase_skip = |key: &str, rem_sha: &str| {
+        if prior_keys.contains(key) {
+            updated = updated.saturating_sub(1);
+        } else {
+            added = added.saturating_sub(1);
+        }
+        // Match `session::merge` accounting: every skipped key counts toward
+        // `unchanged`, and a different (newer) remote copy also counts toward `set_aside`.
+        unchanged += 1;
+        if !spool.entries.get(key).is_some_and(|inc| inc.sha256 == rem_sha) {
+            set_aside += 1;
+        }
+    };
     for (i, (repo_path, path)) in files.into_iter().chain(conversations).enumerate() {
-        let stored = blobs.store(std::fs::read(path).with_context(|| format!("reading back {}", path.display()))?)?;
-        batch_bytes += stored.len();
-        keys.extend(session::key_of_path(&repo_path).map(str::to_string));
-        batch.push(Change::Upsert { path: RepoPath::parse(&repo_path).map_err(|e| anyhow!("{e}"))?, bytes: stored });
-        if batch.len() >= BATCH_FILES || batch_bytes >= BATCH_BYTES || i + 1 == total {
+        let mut include = true;
+        if let (Some(rem_map), Some(key)) = (&rebased_remote, session::key_of_path(&repo_path)) {
+            if let Some(rem) = rem_map.get(key) {
+                let keep = merge.entries.get(key).is_some_and(|inc| inc.sha256 != rem.sha256 && inc.newer(rem));
+                if !keep {
+                    record_rebase_skip(key, &rem.sha256);
+                    merge.entries.insert(key.to_string(), rem.clone());
+                    include = false;
+                }
+            }
+        }
+        if include {
+            let stored = blobs.store(std::fs::read(path).with_context(|| format!("reading back {}", path.display()))?)?;
+            batch_bytes += stored.len();
+            batch.push(Change::Upsert { path: RepoPath::parse(&repo_path).map_err(|e| anyhow!("{e}"))?, bytes: stored });
+        }
+        if !batch.is_empty() && (batch.len() >= BATCH_FILES || batch_bytes >= BATCH_BYTES || i + 1 == total) {
             sent += batch.len();
-            let tip;
-            (head, tip) = commit(&storage, &author, head, &format!("session import: {sent} of {total} files"), &batch)?;
-            landed.push((std::mem::take(&mut keys), tip));
+            let done = commit(&writer, head, &format!("session import: {sent} of {total} files"), batch, &mut merge.entries)?;
+            head = done.head;
+            for (skipped_key, rem_sha) in done.skipped {
+                record_rebase_skip(&skipped_key, &rem_sha);
+            }
+            if let Some(rem) = done.remote {
+                rebased_remote = Some(rem);
+            }
+            if !done.keys.is_empty() {
+                landed.push((done.keys, done.tip));
+            }
             (batch, batch_bytes) = (Vec::new(), 0);
         }
     }
@@ -666,17 +705,93 @@ fn write(c: &Client, name: &str, spool: &Spool) -> Result<Written> {
     Ok(Written { added, updated, unchanged, said_since, set_aside, entries })
 }
 
+struct ArchiveWriter<'a> {
+    c: &'a Client,
+    name: &'a str,
+    storage: &'a CodeStorage,
+    blobs: &'a Blobs<'a>,
+    author: &'a Author,
+}
+
+struct Committed {
+    head: Option<String>,
+    tip: Option<String>,
+    keys: Vec<String>,
+    remote: Option<BTreeMap<String, Entry>>,
+    skipped: Vec<(String, String)>,
+}
+
 /// One commit of `changes` on `head`: on another head when another writer
-/// moved main meanwhile (the conversations are upserts: any head takes
-/// them), and once more when its answer was lost. Main's new head, and the
-/// commit made when it is known to be this one's.
-fn commit(storage: &CodeStorage, author: &Author, mut head: Option<String>, message: &str, changes: &[Change]) -> Result<(Option<String>, Option<String>)> {
+/// moved main meanwhile, re-checking each conversation against the new head so
+/// a slower writer never overwrites a newer snapshot, and once more when its
+/// answer was lost. Returns main's new head, the commit made when known to be
+/// this one's, the conversation keys actually written, any rebased remote
+/// entries so later batches re-check against them too, and keys skipped on
+/// rebase so callers keep exact `added`/`updated`/`unchanged`/`set_aside` counts.
+fn commit(
+    w: &ArchiveWriter<'_>,
+    mut head: Option<String>,
+    message: &str,
+    mut changes: Vec<Change>,
+    entries: &mut BTreeMap<String, Entry>,
+) -> Result<Committed> {
+    let mut last_remote: Option<BTreeMap<String, Entry>> = None;
+    let mut skipped: Vec<(String, String)> = Vec::new();
     for attempt in 1..=COMMIT_TRIES {
-        match storage.commit(head.as_deref(), message, author, changes) {
-            Ok(tip) => return Ok((Some(tip.clone()), Some(tip))),
-            // main holds them already (a try whose answer was lost landed)
-            Err(CsError::Precondition(_)) => return Ok((storage.branch_head(MAIN)?, None)),
-            Err(CsError::CasRejected { .. } | CsError::OutcomeUnknown(_)) if attempt < COMMIT_TRIES => head = storage.branch_head(MAIN)?,
+        let written_keys: Vec<String> = changes
+            .iter()
+            .filter_map(|ch| match ch {
+                Change::Upsert { path, .. } => session::key_of_path(path.as_str()).map(str::to_string),
+                _ => None,
+            })
+            .collect();
+        match w.storage.commit(head.as_deref(), message, w.author, &changes) {
+            Ok(tip) => return Ok(Committed { head: Some(tip.clone()), tip: Some(tip), keys: written_keys, remote: last_remote, skipped }),
+            // main holds them already (a try whose answer was lost landed):
+            // reload head and remote entries together from the same revision so
+            // subsequent batches never compare against a stale snapshot (A20).
+            Err(CsError::Precondition(_)) => {
+                let remote = held(w.storage, w.blobs)?;
+                let mut remote_entries = remote.indexed.clone();
+                for e in found(w.c, w.name, w.storage, &remote)? {
+                    remote_entries.insert(e.key.clone(), e);
+                }
+                return Ok(Committed { head: remote.head, tip: None, keys: written_keys, remote: Some(remote_entries), skipped });
+            }
+            Err(err @ (CsError::CasRejected { .. } | CsError::OutcomeUnknown(_))) if attempt < COMMIT_TRIES => {
+                let outcome_unknown = matches!(err, CsError::OutcomeUnknown(_));
+                // Re-read the remote head and drop any conversation upsert
+                // whose remote copy is already equal or newer so an older
+                // concurrent writer never clobbers a newer snapshot.
+                let remote = held(w.storage, w.blobs)?;
+                let mut remote_entries = remote.indexed.clone();
+                for e in found(w.c, w.name, w.storage, &remote)? {
+                    remote_entries.insert(e.key.clone(), e);
+                }
+                changes.retain(|ch| {
+                    let Change::Upsert { path, .. } = ch else { return true };
+                    let Some(key) = session::key_of_path(path.as_str()) else { return true };
+                    let Some(rem) = remote_entries.get(key) else { return true };
+                    let inc = entries.get(key);
+                    let same_sha = inc.is_some_and(|i| i.sha256 == rem.sha256);
+                    let keep = inc.is_some_and(|i| i.sha256 != rem.sha256 && i.newer(rem));
+                    if !keep {
+                        // On `OutcomeUnknown` with matching sha256, our own
+                        // commit landed before the answer was lost — keep its
+                        // added/updated count intact instead of counting it skipped.
+                        if !(outcome_unknown && same_sha) {
+                            skipped.push((key.to_string(), rem.sha256.clone()));
+                        }
+                        entries.insert(key.to_string(), rem.clone());
+                    }
+                    keep
+                });
+                head = remote.head;
+                last_remote = Some(remote_entries);
+                if changes.is_empty() {
+                    return Ok(Committed { head, tip: None, keys: Vec::new(), remote: last_remote, skipped });
+                }
+            }
             Err(e) => return Err(anyhow::Error::new(e).context("writing the archive's conversations")),
         }
     }

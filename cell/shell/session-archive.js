@@ -60,7 +60,7 @@ export function createSessionArchive({
   const read = { names: [], at: 0, asked: 0, entries: [] };
   let open = null;
 
-  const archivesOf = () => allFragments().filter((f) => f.kind === "sessions" && own(f) && !f.archived).map((f) => f.name).sort();
+  const archivesOf = () => allFragments().filter((f) => f.kind === "sessions" && own(f)).map((f) => f.name).sort();
 
   async function load(force = false) {
     const names = archivesOf();
@@ -109,10 +109,29 @@ export function createSessionArchive({
   // its nearest whatever they hold, so it would filter out none.
   async function search(q) {
     if (!read.names.length) return [];
-    const found = read.names.length === 1
-      ? await api("POST", `/api/f/${seg(read.names[0])}/search`, { q, limit: SEARCH_LIMIT, mode: "lexical", fields: { kind: "chat" } }).catch((e) => (e.status === 404 ? null : Promise.reject(e)))
-      : await api("POST", "/api/search", { q, in: read.names.slice(0, 32), limit: SEARCH_LIMIT, mode: "lexical", fields: { kind: "chat" } }).catch((e) => (e.status === 404 ? null : Promise.reject(e)));
-    return foundSessions(found?.results);
+    if (read.names.length === 1) {
+      const found = await api("POST", `/api/f/${seg(read.names[0])}/search`, { q, limit: SEARCH_LIMIT, mode: "lexical", fields: { kind: "chat" } }).catch((e) => (e.status === 404 ? null : Promise.reject(e)));
+      return foundSessions(found?.results);
+    }
+    const groups = [];
+    for (let i = 0; i < read.names.length; i += 32) groups.push(read.names.slice(i, i + 32));
+    const answers = await Promise.all(
+      groups.map((names) =>
+        api("POST", "/api/search", { q, in: names, limit: SEARCH_LIMIT, mode: "lexical", fields: { kind: "chat" } }).catch((e) => (e.status === 404 ? null : Promise.reject(e))),
+      ),
+    );
+    const failed = [];
+    const results = [];
+    for (const ans of answers) {
+      if (!ans) continue;
+      for (const f of ans.fragments ?? []) {
+        if (f.state === "failed") failed.push(f.message ? `${f.name}: ${f.message}` : f.name);
+      }
+      if (Array.isArray(ans.results)) results.push(...ans.results);
+    }
+    if (failed.length) throw new Error(`archive search failed (${failed.join(", ")})`);
+    results.sort((a, b) => (b.score ?? 0) - (a.score ?? 0));
+    return foundSessions(results);
   }
 
   // one conversation (its key), or with none the archive's list

@@ -7,6 +7,8 @@
 //!   (`stop`, `steer`, prompt answers), and empty bodies so rolled-up chats
 //!   reuse `session_search` Q+A turn indexing and the Session Archive reader
 //!   with zero format duplication.
+//! - Preserves archived prefix messages when a chat channel's retention cap
+//!   has pruned older records (`merge_retained_prefix`).
 //! - Selects quiet chats (`preview_at` older than `idle_days`, or explicitly
 //!   named).
 //! - Picks an owned Archive shard below `split_at` (default `CHUNKS_SPLIT =
@@ -19,7 +21,9 @@ use fragment_proto::{FragmentKind, ListedFragment};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::searchable;
 use crate::session::{self, FileLeft, Kind, Message, Session};
+use crate::session_search;
 
 /// Origin name for Fragment live chats rolled into a person's Session Archive.
 pub const ORIGIN: &str = "fragment";
@@ -27,9 +31,13 @@ pub const ORIGIN: &str = "fragment";
 pub const READER: u32 = 1;
 /// Advisory split threshold per Archive shard (`cell/src/search_index.rs` `CHUNKS_SPLIT`).
 pub const CHUNKS_SPLIT_DEFAULT: u64 = 25_000;
+/// Hard chunk ceiling per Archive shard (`cell/src/search_index.rs` `CHUNKS_MAX`).
+pub const CHUNKS_MAX: u64 = 50_000;
 /// Default inactivity window (in days) before a chat is considered quiet.
 pub const IDLE_DAYS_DEFAULT: u64 = 14;
 const MS_PER_DAY: i64 = 86_400_000;
+/// Conservative token window used when estimating chunks before indexing.
+const ESTIMATE_WINDOW_TOKENS: u32 = 512;
 
 /// One record from `GET /api/f/{chat}/channels/chat`.
 #[derive(Debug, Clone, Deserialize)]
@@ -50,7 +58,7 @@ pub struct Speaker {
     pub name: String,
 }
 
-/// One owned `kind = "sessions"` archive shard and its current `SearchIndex` chunk count.
+/// One owned private `kind = "sessions"` archive shard and its current `SearchIndex` chunk count.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ShardState {
     pub name: String,
@@ -68,9 +76,11 @@ pub enum ShardChoice {
 /// Archive shards.
 ///
 /// - When `only` is non-empty, returns the `FragmentKind::Chat` fragments whose
-///   `name` is listed in `only` (preserving deterministic name order).
-/// - Otherwise returns `FragmentKind::Chat` fragments with `preview_at` at or
-///   before `now_ms - idle_days * 86_400_000` (oldest activity first).
+///   `name` is listed in `only` (oldest activity first, then name).
+/// - Otherwise returns blessed chat-template (`chat_release`) `FragmentKind::Chat`
+///   fragments with `preview_at` at or before `now_ms - idle_days * 86_400_000`
+///   (oldest activity first), skipping connector chats whose relayed records
+///   have different speaker semantics.
 pub fn select_quiet_chats(fragments: &[ListedFragment], now_ms: i64, idle_days: u64, only: &[String]) -> Vec<ListedFragment> {
     let cutoff = now_ms.saturating_sub(i64::try_from(idle_days).unwrap_or(i64::MAX / MS_PER_DAY).saturating_mul(MS_PER_DAY));
     let filter: BTreeSet<&str> = only.iter().map(String::as_str).collect();
@@ -81,7 +91,7 @@ pub fn select_quiet_chats(fragments: &[ListedFragment], now_ms: i64, idle_days: 
             if !filter.is_empty() {
                 filter.contains(f.name.as_str())
             } else {
-                f.preview_at.is_some_and(|at| at <= cutoff)
+                f.chat_release && f.preview_at.is_some_and(|at| at <= cutoff)
             }
         })
         .cloned()
@@ -90,14 +100,16 @@ pub fn select_quiet_chats(fragments: &[ListedFragment], now_ms: i64, idle_days: 
     picked
 }
 
-/// Picks the Archive shard for a roll-up batch:
-/// 1. If `existing_shard` is named and still below `split_at`, update it in place.
+/// Picks the Archive shard for a chat or batch:
+/// 1. If `existing_shard` is named and still below `CHUNKS_MAX`, update it in place
+///    (even if past `split_at`, so an already-archived chat is never duplicated
+///    into a second shard).
 /// 2. Otherwise pick the newest (last by name) existing shard below `split_at`.
 /// 3. Otherwise create a fresh personal Archive shard (`Session Archive`,
 ///    `Session Archive 2`, `Session Archive 3`, …).
 pub fn pick_archive_shard(shards: &[ShardState], existing_shard: Option<&str>, split_at: u64) -> ShardChoice {
     if let Some(name) = existing_shard {
-        if shards.iter().any(|s| s.name == name && s.chunks < split_at) {
+        if shards.iter().any(|s| s.name == name && s.chunks < CHUNKS_MAX) {
             return ShardChoice::Existing(name.to_string());
         }
     }
@@ -112,11 +124,33 @@ pub fn pick_archive_shard(shards: &[ShardState], existing_shard: Option<&str>, s
     }
 }
 
+fn is_agent_record(rec: &ChatRecord, speakers: &BTreeMap<String, Speaker>) -> bool {
+    // Platform-stamped author always takes precedence over body heuristics.
+    match rec.author.as_deref() {
+        Some("code" | "platform" | "person") => return false,
+        Some("agent") => return true,
+        _ => {}
+    }
+    if rec.body.get("turn").and_then(Value::as_str).is_some() {
+        return true;
+    }
+    speakers.get(&rec.principal).is_some_and(|s| s.is_agent)
+}
+
+/// Returns true when a raw `chat` channel record body produces indexable
+/// conversation content (not `interim: true`, not a control record, not empty).
+pub fn is_indexable_body(body: &Value) -> bool {
+    extract_body(body).is_some()
+}
+
 /// Converts a Fragment chat's `chat` channel records into a `session-archive/1`
 /// `Session`, or `None` when the chat has no indexable messages.
 ///
 /// - Skips `interim: true` agent narration, non-message control records
 ///   (`stop`, `steer`, prompt answers), and empty bodies.
+/// - Uses the platform-stamped `Author::Agent` (falling back to body `turn`
+///   and current membership for unstamped legacy records) so removed agents
+///   and failed member lookups never misattribute agent replies as user text.
 /// - Preserves attachment names via `files_left` (`not-moved`).
 /// - In multi-person rooms (2+ distinct human speakers), prefixes human
 ///   messages with `<Speaker>: ` so attribution survives in search snippets.
@@ -126,8 +160,9 @@ pub fn chat_to_session(chat_name: &str, title: Option<&str>, records: &[ChatReco
 
     let human_principals: BTreeSet<&str> = ordered
         .iter()
-        .filter(|r| r.author.as_deref() != Some("code"))
-        .filter(|r| !speakers.get(&r.principal).is_some_and(|s| s.is_agent))
+        .filter(|r| extract_body(&r.body).is_some())
+        .filter(|r| r.author.as_deref() != Some("code") && r.author.as_deref() != Some("platform"))
+        .filter(|r| !is_agent_record(r, speakers))
         .filter(|r| !r.principal.is_empty())
         .map(|r| r.principal.as_str())
         .collect();
@@ -143,8 +178,8 @@ pub fn chat_to_session(chat_name: &str, title: Option<&str>, records: &[ChatReco
             continue;
         };
         let speaker = speakers.get(&rec.principal);
-        let is_code = rec.author.as_deref() == Some("code");
-        let is_agent = !is_code && speaker.is_some_and(|s| s.is_agent);
+        let is_code = rec.author.as_deref() == Some("code") || rec.author.as_deref() == Some("platform");
+        let is_agent = is_agent_record(rec, speakers);
         let role = if is_agent { "assistant" } else { "user" };
         if is_agent && primary_agent.is_none() {
             primary_agent = speaker.map(|s| s.name.clone()).filter(|n| !n.trim().is_empty());
@@ -167,6 +202,7 @@ pub fn chat_to_session(chat_name: &str, title: Option<&str>, records: &[ChatReco
             at: session::iso(rec.at as f64 / 1000.0),
             text,
             files_left,
+            seq: Some(rec.seq),
             ..Message::default()
         });
     }
@@ -192,6 +228,111 @@ pub fn chat_to_session(chat_name: &str, title: Option<&str>, records: &[ChatReco
         messages,
     };
     Some(raw.normalized())
+}
+
+fn same_message(a: &Message, b: &Message) -> bool {
+    a.role == b.role && a.at == b.at && a.text == b.text && a.files_left == b.files_left
+}
+
+/// Preserves earlier archived messages when a chat channel's retention cap
+/// has aged out the beginning of the conversation:
+/// - When messages carry monotonic channel `seq` numbers, keeps every archived
+///   message strictly before `fresh`'s first `seq` (exact even across identical
+///   text/timestamps or speaker re-labelling).
+/// - For legacy snapshots without `seq`, matches the longest exact overlap
+///   suffix of `existing` against a prefix of `fresh`, falling back to messages
+///   strictly earlier than `fresh`'s first timestamp so re-labelled messages are
+///   never duplicated.
+pub fn merge_retained_prefix(existing: &Session, mut fresh: Session) -> Session {
+    if fresh.messages.is_empty() {
+        return existing.clone().normalized();
+    }
+    if existing.messages.is_empty() {
+        return fresh.normalized();
+    }
+    let fresh_first_at = fresh.messages.iter().find_map(|m| m.at.as_deref()).or(fresh.started_at.as_deref());
+    let prefix: Vec<Message> = if let Some(fresh_first_seq) = fresh
+        .messages
+        .first()
+        .and_then(|m| m.seq)
+        .filter(|_| existing.messages.iter().any(|m| m.seq.is_some()))
+    {
+        if let Some(exact_cut) = existing.messages.iter().position(|m| m.seq == Some(fresh_first_seq)) {
+            // Exact sequence match in `existing`: every preceding message (including
+            // any legacy `seq: None` prefix sharing the same timestamp) strictly
+            // predates `fresh_first_seq`.
+            existing.messages[..exact_cut].to_vec()
+        } else if existing.messages.iter().any(|m| m.seq.is_some_and(|s| s < fresh_first_seq)) {
+            // At least one sequenced message in `existing` strictly predates
+            // `fresh_first_seq`, so every preceding message (including any
+            // legacy `seq: None` prefix sharing the same timestamp) predates it too.
+            let cut = existing
+                .messages
+                .iter()
+                .position(|m| m.seq.is_some_and(|s| s >= fresh_first_seq))
+                .unwrap_or(existing.messages.len());
+            existing.messages[..cut].to_vec()
+        } else {
+            existing
+                .messages
+                .iter()
+                .take_while(|m| m.seq.is_none() && fresh_first_at.is_some_and(|first| m.at.as_deref().is_some_and(|at| at < first)))
+                .cloned()
+                .collect()
+        }
+    } else {
+        // Legacy fallback for snapshots written before `Message::seq`.
+        let max_k = existing.messages.len().min(fresh.messages.len());
+        let mut overlap = 0usize;
+        for k in (1..=max_k).rev() {
+            let ex_tail = &existing.messages[existing.messages.len() - k..];
+            let fr_head = &fresh.messages[..k];
+            if ex_tail.iter().zip(fr_head.iter()).all(|(a, b)| same_message(a, b)) {
+                overlap = k;
+                break;
+            }
+        }
+        if overlap > 0 {
+            existing.messages[..existing.messages.len() - overlap].to_vec()
+        } else if let Some(fresh_first) = fresh_first_at {
+            existing
+                .messages
+                .iter()
+                .filter(|m| m.at.as_deref().is_some_and(|at| at < fresh_first))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        }
+    };
+    if prefix.is_empty() {
+        return fresh.normalized();
+    }
+    let mut combined = prefix;
+    combined.extend(fresh.messages);
+    fresh.messages = combined;
+    if let (Some(old_start), Some(new_start)) = (&existing.started_at, &fresh.started_at) {
+        if old_start < new_start {
+            fresh.started_at = Some(old_start.clone());
+        }
+    } else if fresh.started_at.is_none() {
+        fresh.started_at = existing.started_at.clone();
+    }
+    if fresh.agent.is_none() {
+        fresh.agent = existing.agent.clone();
+    }
+    fresh.normalized()
+}
+
+/// Estimates how many `SearchIndex` chunks `session` will produce using the
+/// same `session_search` section builder and chunker the server runs.
+pub fn estimate_session_chunks(session: &Session) -> u64 {
+    let Ok(key) = session::key(&session.origin, &session.id) else {
+        return 1;
+    };
+    let indexed = session_search::upsert_of(&session::session_path(&key), "estimate", session);
+    let count = searchable::chunked(&indexed.upsert, ESTIMATE_WINDOW_TOKENS, None).len() as u64;
+    count.max(1)
 }
 
 fn extract_body(body: &Value) -> Option<(Option<String>, Vec<FileLeft>)> {
@@ -236,10 +377,10 @@ mod tests {
         speakers.insert("npub1maya".into(), Speaker { is_agent: false, name: "Maya".into() });
         speakers.insert("npub1juniper".into(), Speaker { is_agent: true, name: "Juniper".into() });
         let records = vec![
-            ChatRecord { seq: 1, at: 1_700_000_000_000, principal: "npub1maya".into(), author: None, body: json!({ "text": "Can we ship Thursday?", "attachments": [{ "name": "plan.pdf" }] }) },
-            ChatRecord { seq: 2, at: 1_700_000_001_000, principal: "npub1juniper".into(), author: None, body: json!({ "text": "Checking...", "turn": "t1", "interim": true }) },
-            ChatRecord { seq: 3, at: 1_700_000_002_000, principal: "npub1maya".into(), author: None, body: json!({ "kind": "stop", "turn": "t1" }) },
-            ChatRecord { seq: 4, at: 1_700_000_003_000, principal: "npub1juniper".into(), author: None, body: json!({ "text": "Friday — translation arrives Thursday night.", "turn": "t1" }) },
+            ChatRecord { seq: 1, at: 1_700_000_000_000, principal: "npub1maya".into(), author: Some("person".into()), body: json!({ "text": "Can we ship Thursday?", "attachments": [{ "name": "plan.pdf" }] }) },
+            ChatRecord { seq: 2, at: 1_700_000_001_000, principal: "npub1juniper".into(), author: Some("agent".into()), body: json!({ "text": "Checking...", "turn": "t1", "interim": true }) },
+            ChatRecord { seq: 3, at: 1_700_000_002_000, principal: "npub1maya".into(), author: Some("person".into()), body: json!({ "kind": "stop", "turn": "t1" }) },
+            ChatRecord { seq: 4, at: 1_700_000_003_000, principal: "npub1juniper".into(), author: Some("agent".into()), body: json!({ "text": "Friday — translation arrives Thursday night.", "turn": "t1" }) },
         ];
         let s = chat_to_session("launch--a1b2", Some("Launch plan"), &records, &speakers).expect("produces a session");
         assert_eq!(s.origin, "fragment");
@@ -258,6 +399,184 @@ mod tests {
         assert!(indexed.upsert.sections[0].text.contains("translation arrives Thursday night"));
         assert!(!indexed.upsert.sections[0].text.contains("Checking..."));
         assert!(!bytes.is_empty());
+        assert!(estimate_session_chunks(&s) >= 1);
+    }
+
+    #[test]
+    fn chat_to_session_preserves_removed_agent_role_from_author_stamp_and_turn() {
+        let speakers = BTreeMap::new(); // simulates removed agent or failed members read
+        let records = vec![
+            ChatRecord { seq: 1, at: 1_700_000_000_000, principal: "npub1maya".into(), author: Some("person".into()), body: json!({ "text": "Deploy status?", "turn": "spoof" }) },
+            ChatRecord { seq: 2, at: 1_700_000_001_000, principal: "npub1gone_agent".into(), author: Some("agent".into()), body: json!({ "text": "Green on preview." }) },
+            ChatRecord { seq: 3, at: 1_700_000_002_000, principal: "npub1legacy_agent".into(), author: None, body: json!({ "text": "Legacy turn reply.", "turn": "t2" }) },
+        ];
+        let s = chat_to_session("ops--a1b2", None, &records, &speakers).expect("produces a session");
+        assert_eq!(s.messages.len(), 3);
+        assert_eq!(s.messages[0].role, "user");
+        assert_eq!(s.messages[1].role, "assistant");
+        assert_eq!(s.messages[2].role, "assistant");
+    }
+
+    #[test]
+    fn merge_retained_prefix_keeps_archived_head_when_channel_pruned() {
+        let speakers = BTreeMap::new();
+        let full = vec![
+            ChatRecord { seq: 1, at: 1_700_000_000_000, principal: "npub1maya".into(), author: Some("person".into()), body: json!({ "text": "First ancient question" }) },
+            ChatRecord { seq: 2, at: 1_700_000_010_000, principal: "npub1agent".into(), author: Some("agent".into()), body: json!({ "text": "First answer" }) },
+        ];
+        let existing = chat_to_session("long--a1b2", Some("Long"), &full, &speakers).unwrap();
+
+        let pruned_tail = vec![
+            ChatRecord { seq: 2, at: 1_700_000_010_000, principal: "npub1agent".into(), author: Some("agent".into()), body: json!({ "text": "First answer" }) },
+            ChatRecord { seq: 3, at: 1_700_000_020_000, principal: "npub1maya".into(), author: Some("person".into()), body: json!({ "text": "Later follow-up" }) },
+        ];
+        let fresh = chat_to_session("long--a1b2", Some("Long"), &pruned_tail, &speakers).unwrap();
+        let merged = merge_retained_prefix(&existing, fresh);
+        assert_eq!(merged.messages.len(), 3);
+        assert_eq!(merged.messages[0].text.as_deref(), Some("First ancient question"));
+        assert_eq!(merged.messages[1].text.as_deref(), Some("First answer"));
+        assert_eq!(merged.messages[2].text.as_deref(), Some("Later follow-up"));
+        assert_eq!(merged.started_at, existing.started_at);
+
+        // Same-millisecond seq 1 & seq 2 must still preserve seq 1 when seq 1 is pruned!
+        let same_ms_existing = chat_to_session(
+            "same--a1b2",
+            None,
+            &[
+                ChatRecord { seq: 1, at: 1_700_000_000_000, principal: "npub1maya".into(), author: Some("person".into()), body: json!({ "text": "Msg 1" }) },
+                ChatRecord { seq: 2, at: 1_700_000_000_000, principal: "npub1agent".into(), author: Some("agent".into()), body: json!({ "text": "Msg 2" }) },
+            ],
+            &speakers,
+        )
+        .unwrap();
+        let same_ms_tail = chat_to_session(
+            "same--a1b2",
+            None,
+            &[
+                ChatRecord { seq: 2, at: 1_700_000_000_000, principal: "npub1agent".into(), author: Some("agent".into()), body: json!({ "text": "Msg 2" }) },
+                ChatRecord { seq: 3, at: 1_700_000_001_000, principal: "npub1maya".into(), author: Some("person".into()), body: json!({ "text": "Msg 3" }) },
+            ],
+            &speakers,
+        )
+        .unwrap();
+        let same_ms_merged = merge_retained_prefix(&same_ms_existing, same_ms_tail);
+        assert_eq!(
+            same_ms_merged.messages.iter().filter_map(|m| m.text.as_deref()).collect::<Vec<_>>(),
+            vec!["Msg 1", "Msg 2", "Msg 3"]
+        );
+
+        // Identical text and identical millisecond timestamp across seqs 1..=4 (A11):
+        // seq identity preserves all 4 without collapsing adjacent duplicates.
+        let dup_existing = chat_to_session(
+            "dup--a1b2",
+            None,
+            &[
+                ChatRecord { seq: 1, at: 1_700_000_000_000, principal: "npub1maya".into(), author: Some("person".into()), body: json!({ "text": "ping" }) },
+                ChatRecord { seq: 2, at: 1_700_000_000_000, principal: "npub1maya".into(), author: Some("person".into()), body: json!({ "text": "ping" }) },
+                ChatRecord { seq: 3, at: 1_700_000_000_000, principal: "npub1maya".into(), author: Some("person".into()), body: json!({ "text": "ping" }) },
+            ],
+            &speakers,
+        )
+        .unwrap();
+        let dup_fresh = chat_to_session(
+            "dup--a1b2",
+            None,
+            &[
+                ChatRecord { seq: 2, at: 1_700_000_000_000, principal: "npub1maya".into(), author: Some("person".into()), body: json!({ "text": "ping" }) },
+                ChatRecord { seq: 3, at: 1_700_000_000_000, principal: "npub1maya".into(), author: Some("person".into()), body: json!({ "text": "ping" }) },
+                ChatRecord { seq: 4, at: 1_700_000_000_000, principal: "npub1maya".into(), author: Some("person".into()), body: json!({ "text": "ping" }) },
+            ],
+            &speakers,
+        )
+        .unwrap();
+        let dup_merged = merge_retained_prefix(&dup_existing, dup_fresh);
+        assert_eq!(dup_merged.messages.len(), 4);
+        assert_eq!(dup_merged.messages.iter().map(|m| m.seq).collect::<Vec<_>>(), vec![Some(1), Some(2), Some(3), Some(4)]);
+
+        // Speaker re-labelling when a second person joins (F21 / A11): must never duplicate seq 1.
+        let mut two_speakers = speakers.clone();
+        two_speakers.insert("npub1maya".into(), Speaker { is_agent: false, name: "Maya".into() });
+        two_speakers.insert("npub1bob".into(), Speaker { is_agent: false, name: "Bob".into() });
+        let relabel_existing = chat_to_session(
+            "relabel--a1b2",
+            None,
+            &[
+                ChatRecord { seq: 1, at: 1_700_000_000_000, principal: "npub1maya".into(), author: Some("person".into()), body: json!({ "text": "Can we ship Thursday?" }) },
+                ChatRecord { seq: 2, at: 1_700_000_001_000, principal: "npub1agent".into(), author: Some("agent".into()), body: json!({ "text": "Yes." }) },
+            ],
+            &speakers,
+        )
+        .unwrap();
+        let relabel_fresh = chat_to_session(
+            "relabel--a1b2",
+            None,
+            &[
+                ChatRecord { seq: 1, at: 1_700_000_000_000, principal: "npub1maya".into(), author: Some("person".into()), body: json!({ "text": "Can we ship Thursday?" }) },
+                ChatRecord { seq: 2, at: 1_700_000_001_000, principal: "npub1agent".into(), author: Some("agent".into()), body: json!({ "text": "Yes." }) },
+                ChatRecord { seq: 3, at: 1_700_000_002_000, principal: "npub1bob".into(), author: Some("person".into()), body: json!({ "text": "Agreed." }) },
+            ],
+            &two_speakers,
+        )
+        .unwrap();
+        let relabel_merged = merge_retained_prefix(&relabel_existing, relabel_fresh.clone());
+        assert_eq!(relabel_merged.messages.len(), 3);
+        assert_eq!(relabel_merged.messages[0].text.as_deref(), Some("Maya: Can we ship Thursday?"));
+
+        // Legacy snapshot without `seq` also never duplicates re-labelled first message.
+        let mut legacy_existing = relabel_existing.clone();
+        for m in &mut legacy_existing.messages {
+            m.seq = None;
+        }
+        let legacy_merged = merge_retained_prefix(&legacy_existing, relabel_fresh);
+        assert_eq!(legacy_merged.messages.len(), 3);
+
+        // Mixed legacy (seq: None) + sequenced messages sharing the same timestamp (A41):
+        // when msg 2 (seq=2) proves msg 1 predates fresh_first_seq=3, preserve BOTH 1 and 2.
+        let mut mixed_existing = chat_to_session(
+            "mixed--a1b2",
+            None,
+            &[
+                ChatRecord { seq: 1, at: 1_700_000_000_000, principal: "npub1maya".into(), author: Some("person".into()), body: json!({ "text": "Legacy 1" }) },
+                ChatRecord { seq: 2, at: 1_700_000_000_000, principal: "npub1agent".into(), author: Some("agent".into()), body: json!({ "text": "Seq 2" }) },
+                ChatRecord { seq: 3, at: 1_700_000_000_000, principal: "npub1maya".into(), author: Some("person".into()), body: json!({ "text": "Seq 3" }) },
+            ],
+            &speakers,
+        )
+        .unwrap();
+        mixed_existing.messages[0].seq = None;
+        let mixed_fresh = chat_to_session(
+            "mixed--a1b2",
+            None,
+            &[
+                ChatRecord { seq: 3, at: 1_700_000_000_000, principal: "npub1maya".into(), author: Some("person".into()), body: json!({ "text": "Seq 3" }) },
+                ChatRecord { seq: 4, at: 1_700_000_000_000, principal: "npub1agent".into(), author: Some("agent".into()), body: json!({ "text": "Seq 4" }) },
+            ],
+            &speakers,
+        )
+        .unwrap();
+        let mixed_merged = merge_retained_prefix(&mixed_existing, mixed_fresh);
+        assert_eq!(
+            mixed_merged.messages.iter().filter_map(|m| m.text.as_deref()).collect::<Vec<_>>(),
+            vec!["Legacy 1", "Seq 2", "Seq 3", "Seq 4"]
+        );
+
+        // Exact-match case (A41): [legacy, 2, 3] + fresh [2, 3, 4] at identical timestamp keeps legacy.
+        let mixed_exact_fresh = chat_to_session(
+            "mixed--a1b2",
+            None,
+            &[
+                ChatRecord { seq: 2, at: 1_700_000_000_000, principal: "npub1agent".into(), author: Some("agent".into()), body: json!({ "text": "Seq 2" }) },
+                ChatRecord { seq: 3, at: 1_700_000_000_000, principal: "npub1maya".into(), author: Some("person".into()), body: json!({ "text": "Seq 3" }) },
+                ChatRecord { seq: 4, at: 1_700_000_000_000, principal: "npub1agent".into(), author: Some("agent".into()), body: json!({ "text": "Seq 4" }) },
+            ],
+            &speakers,
+        )
+        .unwrap();
+        let mixed_exact_merged = merge_retained_prefix(&mixed_existing, mixed_exact_fresh);
+        assert_eq!(
+            mixed_exact_merged.messages.iter().filter_map(|m| m.text.as_deref()).collect::<Vec<_>>(),
+            vec!["Legacy 1", "Seq 2", "Seq 3", "Seq 4"]
+        );
     }
 
     #[test]
@@ -267,9 +586,9 @@ mod tests {
         speakers.insert("npub1bob".into(), Speaker { is_agent: false, name: "Bob".into() });
         speakers.insert("npub1juniper".into(), Speaker { is_agent: true, name: "Juniper".into() });
         let records = vec![
-            ChatRecord { seq: 1, at: 1_700_000_000_000, principal: "npub1maya".into(), author: None, body: json!({ "text": "Are we ready?" }) },
-            ChatRecord { seq: 2, at: 1_700_000_001_000, principal: "npub1bob".into(), author: None, body: json!({ "text": "Waiting on translation." }) },
-            ChatRecord { seq: 3, at: 1_700_000_002_000, principal: "npub1juniper".into(), author: None, body: json!({ "text": "Arrives Thursday.", "turn": "t1" }) },
+            ChatRecord { seq: 1, at: 1_700_000_000_000, principal: "npub1maya".into(), author: Some("person".into()), body: json!({ "text": "Are we ready?" }) },
+            ChatRecord { seq: 2, at: 1_700_000_001_000, principal: "npub1bob".into(), author: Some("person".into()), body: json!({ "text": "Waiting on translation." }) },
+            ChatRecord { seq: 3, at: 1_700_000_002_000, principal: "npub1juniper".into(), author: Some("agent".into()), body: json!({ "text": "Arrives Thursday.", "turn": "t1" }) },
         ];
         let s = chat_to_session("team--a1b2", None, &records, &speakers).expect("produces a session");
         assert_eq!(s.messages[0].text.as_deref(), Some("Maya: Are we ready?"));
@@ -278,7 +597,7 @@ mod tests {
     }
 
     #[test]
-    fn pick_archive_shard_splits_cleanly_at_threshold() {
+    fn pick_archive_shard_updates_in_place_below_hard_cap_and_splits_new_chats() {
         assert_eq!(
             pick_archive_shard(&[], None, 25_000),
             ShardChoice::CreateNew { label: "sessions".into(), title: "Session Archive".into() }
@@ -286,9 +605,18 @@ mod tests {
         let one = vec![ShardState { name: "sessions--a1b2".into(), chunks: 12_000 }];
         assert_eq!(pick_archive_shard(&one, None, 25_000), ShardChoice::Existing("sessions--a1b2".into()));
 
+        // Existing chat past split_at still updates in place while below CHUNKS_MAX (no cross-shard dupes)
         let full = vec![ShardState { name: "sessions--a1b2".into(), chunks: 25_000 }];
+        assert_eq!(pick_archive_shard(&full, Some("sessions--a1b2"), 25_000), ShardChoice::Existing("sessions--a1b2".into()));
+        // A NEW chat (existing_shard = None) splits to shard 2
         assert_eq!(
-            pick_archive_shard(&full, Some("sessions--a1b2"), 25_000),
+            pick_archive_shard(&full, None, 25_000),
+            ShardChoice::CreateNew { label: "sessions-2".into(), title: "Session Archive 2".into() }
+        );
+        // Existing chat on a shard at CHUNKS_MAX moves to an open/new shard
+        let maxed = vec![ShardState { name: "sessions--a1b2".into(), chunks: CHUNKS_MAX }];
+        assert_eq!(
+            pick_archive_shard(&maxed, Some("sessions--a1b2"), 25_000),
             ShardChoice::CreateNew { label: "sessions-2".into(), title: "Session Archive 2".into() }
         );
 
@@ -300,20 +628,22 @@ mod tests {
     }
 
     #[test]
-    fn select_quiet_chats_filters_by_idle_window_or_explicit_names() {
-        let row = |name: &str, kind: FragmentKind, preview_at: Option<i64>| {
+    fn select_quiet_chats_filters_by_idle_window_chat_release_or_explicit_names() {
+        let row = |name: &str, kind: FragmentKind, chat_release: bool, preview_at: Option<i64>| {
             let mut f: ListedFragment = serde_json::from_value(json!({ "name": name, "role": "owner" })).unwrap();
             f.kind = kind;
             f.role = Role::Owner;
+            f.chat_release = chat_release;
             f.preview_at = preview_at;
             f
         };
         let now = 20 * MS_PER_DAY;
         let list = vec![
-            row("quiet--a1b2", FragmentKind::Chat, Some(2 * MS_PER_DAY)),
-            row("active--c3d4", FragmentKind::Chat, Some(18 * MS_PER_DAY)),
-            row("empty--e5f6", FragmentKind::Chat, None),
-            row("brain--g7h8", FragmentKind::Brain, Some(MS_PER_DAY)),
+            row("quiet--a1b2", FragmentKind::Chat, true, Some(2 * MS_PER_DAY)),
+            row("connector--b2c3", FragmentKind::Chat, false, Some(2 * MS_PER_DAY)),
+            row("active--c3d4", FragmentKind::Chat, true, Some(18 * MS_PER_DAY)),
+            row("empty--e5f6", FragmentKind::Chat, true, None),
+            row("brain--g7h8", FragmentKind::Brain, false, Some(MS_PER_DAY)),
         ];
         let quiet = select_quiet_chats(&list, now, 14, &[]);
         assert_eq!(quiet.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), vec!["quiet--a1b2"]);
