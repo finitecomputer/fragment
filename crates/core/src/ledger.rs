@@ -983,6 +983,13 @@ impl Ledger {
         money
     }
 
+    /// Whether this ledger's current standing is a guest's (`permit::guest`),
+    /// matching `/api/seat` (`orgs.rs`).
+    pub fn is_guest(&self, now_ms: i64) -> bool {
+        let money = self.money_at(now_ms);
+        crate::permit::guest(money.plan, money.seat)
+    }
+
     /// What this ledger tells its person (FIN-458; `said::standing`): its
     /// standing short of `Ok` for want of credit, with a pack to buy when
     /// packs are `sold` and they hold an active seat the registry gave them

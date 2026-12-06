@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use fragment_proto::notice::NoticeList;
+use fragment_proto::notice::{Announcement, AnnouncementAudience, AnnouncementCreate, Notice, NoticeAction, NoticeList};
 use serde::{Deserialize, Serialize};
 
 use crate::price::USD;
@@ -12,6 +12,12 @@ use crate::price::USD;
 /// A changelog target (`FRAGMENT_CHANGELOG_FRAGMENT`, the deploy config's
 /// `changelog_fragment`) is at most this long.
 pub const CHANGELOG_TARGET_MAX_BYTES: usize = 256;
+pub const ANNOUNCEMENT_TITLE_MAX_CHARS: usize = 120;
+pub const ANNOUNCEMENT_TEXT_MAX_CHARS: usize = 500;
+pub const ANNOUNCEMENT_LABEL_MAX_CHARS: usize = 48;
+pub const ANNOUNCEMENT_OPEN_MAX_BYTES: usize = 512;
+pub const ANNOUNCEMENTS_LIST_MAX: usize = 100;
+pub const ANNOUNCEMENT_EXPIRES_MAX_MS: i64 = 10 * 365 * 24 * 3_600 * 1_000;
 /// Longest emitted notice ID is `asked:<63-byte fragment>:<63-byte npub>` (133 bytes);
 /// keep generous headroom so no owner-emitted notice ID is ever rejected by ack routes.
 pub const NOTICE_ID_MAX_BYTES: usize = 256;
@@ -70,9 +76,151 @@ pub fn changelog_target_ok(raw: &str) -> bool {
     ChangelogTarget::parse(raw).is_some()
 }
 
+/// Whether `open` is an allowed action target on an operator announcement:
+/// `"changelog"`, `"changelog#<anchor>"`, a platform path like `"/settings#settings-connections"`,
+/// or an `https://` / `mailto:` link.
+pub fn action_open_ok(open: &str) -> bool {
+    if open.is_empty() || open.len() > ANNOUNCEMENT_OPEN_MAX_BYTES {
+        return false;
+    }
+    if !open.bytes().all(|b| (0x21..=0x7e).contains(&b) && !b"\"<>'\\".contains(&b)) {
+        return false;
+    }
+    if open == "changelog" {
+        return true;
+    }
+    if let Some(anchor) = open.strip_prefix("changelog#") {
+        return !anchor.is_empty() && anchor.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
+    }
+    if open.starts_with('/') && !open.starts_with("//") {
+        return true;
+    }
+    crate::computer::support_url_ok(open)
+}
+
+/// Validates and normalizes an operator's new broadcast announcement.
+pub fn validate_announcement(mut c: AnnouncementCreate) -> Result<AnnouncementCreate, String> {
+    c.title = c.title.trim().to_string();
+    if c.title.is_empty() {
+        return Err("title is required".into());
+    }
+    if c.title.chars().count() > ANNOUNCEMENT_TITLE_MAX_CHARS {
+        return Err(format!("title is at most {ANNOUNCEMENT_TITLE_MAX_CHARS} characters"));
+    }
+    c.text = c.text.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+    if let Some(t) = &c.text {
+        if t.chars().count() > ANNOUNCEMENT_TEXT_MAX_CHARS {
+            return Err(format!("text is at most {ANNOUNCEMENT_TEXT_MAX_CHARS} characters"));
+        }
+    }
+    c.action_label = c.action_label.map(|l| l.trim().to_string()).filter(|l| !l.is_empty());
+    c.action_open = c.action_open.map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+    match (&c.action_label, &c.action_open) {
+        (Some(label), Some(open)) => {
+            if label.chars().count() > ANNOUNCEMENT_LABEL_MAX_CHARS {
+                return Err(format!("actionLabel is at most {ANNOUNCEMENT_LABEL_MAX_CHARS} characters"));
+            }
+            if !action_open_ok(open) {
+                return Err("actionOpen must be `changelog`, `changelog#<anchor>`, a `/…` path, or an https:/mailto: link".into());
+            }
+        }
+        (None, None) => {}
+        _ => return Err("actionLabel and actionOpen must be given together".into()),
+    }
+    Ok(c)
+}
+
 /// Whether `id` is a valid notice ID for read/dismiss acknowledgements.
 pub fn valid_notice_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= NOTICE_ID_MAX_BYTES && id.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+/// Resolves an announcement's `action_open` against the deployment's
+/// platform origin and changelog URL (returning `None` if it targets `changelog`
+/// and none is configured). Relative `/…` paths are resolved against
+/// `platform_origin` so `NoticeAction.open` always obeys its `https:`/`mailto:`
+/// wire contract (including iOS `openURL`), while the shell still opens
+/// same-origin Settings paths in-app.
+pub fn resolve_action_open(open: &str, platform_origin: &str, changelog_base: Option<&str>) -> Option<String> {
+    if open == "changelog" {
+        return changelog_base.map(str::to_string);
+    }
+    if let Some(anchor) = open.strip_prefix("changelog#") {
+        return changelog_base.map(|base| format!("{base}#{anchor}"));
+    }
+    if open.starts_with('/') && !open.starts_with("//") {
+        return Some(format!("{}{open}", platform_origin.trim_end_matches('/')));
+    }
+    Some(open.to_string())
+}
+
+/// How a person's entitlement maps to broadcast announcement audiences,
+/// matching `/api/seat` (`orgs.rs`): active Registry seats and unseated users
+/// whose ledger is not a guest (`!ledger_guest`) are `ActiveSeat`; lapsed
+/// Registry seats are neither active seats nor guests (`LapsedSeat`, receiving
+/// `"all"` broadcasts only); unseated users whose ledger is a guest are `Guest`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnnouncementRecipient {
+    ActiveSeat,
+    LapsedSeat,
+    Guest,
+}
+
+impl AnnouncementRecipient {
+    pub fn classify(seat_good: Option<bool>, ledger_guest: bool) -> Self {
+        match seat_good {
+            Some(true) => Self::ActiveSeat,
+            Some(false) => Self::LapsedSeat,
+            None if !ledger_guest => Self::ActiveSeat,
+            None => Self::Guest,
+        }
+    }
+
+    /// Secondary audience value besides `"all"` that matches this recipient in SQL.
+    pub fn sql_role(self) -> Option<&'static str> {
+        match self {
+            Self::ActiveSeat => Some("seats"),
+            Self::Guest => Some("guests"),
+            Self::LapsedSeat => None,
+        }
+    }
+
+    pub fn matches(self, audience: AnnouncementAudience) -> bool {
+        match audience {
+            AnnouncementAudience::All => true,
+            AnnouncementAudience::Seats => self == Self::ActiveSeat,
+            AnnouncementAudience::Guests => self == Self::Guest,
+        }
+    }
+}
+
+/// Converts a stored `Announcement` into the wire `Notice` every client draws.
+pub fn announcement_to_notice(a: &Announcement, platform_origin: &str, changelog_base: Option<&str>) -> Notice {
+    let actions = match (&a.action_label, &a.action_open) {
+        (Some(label), Some(open)) => resolve_action_open(open, platform_origin, changelog_base)
+            .map(|url| NoticeAction::open(label.clone(), url))
+            .into_iter()
+            .collect(),
+        _ => vec![],
+    };
+    Notice {
+        id: format!("announce:{}", a.id),
+        kind: a.kind.clone(),
+        level: a.level,
+        title: a.title.clone(),
+        text: a.text.clone(),
+        detail: None,
+        until: None,
+        actions,
+        must_answer: false,
+        image: None,
+        field: None,
+        agent: None,
+        quiet: a.quiet,
+        read: false,
+        dismissible: true,
+        at: Some(a.created_at),
+    }
 }
 
 /// One person's read/dismiss state for a notice (`PrincipalCell` `notice_acks`).
@@ -311,12 +459,65 @@ mod tests {
     }
 
     #[test]
-    fn finalize_applies_acks_freshness_and_quiet_filter() {
+    fn announcement_validation_audience_and_acks() {
+        let ok = validate_announcement(AnnouncementCreate {
+            title: "  What's new  ".into(),
+            text: Some("  Big update  ".into()),
+            audience: AnnouncementAudience::Seats,
+            level: NoticeLevel::Info,
+            quiet: true,
+            action_label: Some("What's new".into()),
+            action_open: Some("changelog#2026-12-04".into()),
+            expires_at: None,
+        })
+        .expect("valid");
+        assert_eq!(ok.title, "What's new");
+        assert_eq!(ok.text.as_deref(), Some("Big update"));
+        assert!(validate_announcement(AnnouncementCreate { title: " ".into(), ..ok.clone() }).is_err());
+        assert!(validate_announcement(AnnouncementCreate { action_open: Some("javascript:alert(1)".into()), ..ok.clone() }).is_err());
+        assert!(validate_announcement(AnnouncementCreate { action_label: None, ..ok.clone() }).is_err());
+
         // Max-length access-request notice ID (`asked:<63>:<63>` = 133 bytes) is accepted.
         let max_asked = format!("asked:{}:{}", "a".repeat(63), "b".repeat(63));
         assert_eq!(max_asked.len(), 133);
         assert!(valid_notice_id(&max_asked));
         assert!(!valid_notice_id(&"x".repeat(NOTICE_ID_MAX_BYTES + 1)));
+
+        // Recipient classification matches `/api/seat` across active, ledger-seated, lapsed, and guest.
+        assert_eq!(AnnouncementRecipient::classify(Some(true), true), AnnouncementRecipient::ActiveSeat);
+        assert_eq!(AnnouncementRecipient::classify(None, false), AnnouncementRecipient::ActiveSeat);
+        assert_eq!(AnnouncementRecipient::classify(Some(false), false), AnnouncementRecipient::LapsedSeat);
+        assert_eq!(AnnouncementRecipient::classify(None, true), AnnouncementRecipient::Guest);
+        assert!(AnnouncementRecipient::LapsedSeat.matches(AnnouncementAudience::All));
+        assert!(!AnnouncementRecipient::LapsedSeat.matches(AnnouncementAudience::Seats));
+        assert!(!AnnouncementRecipient::LapsedSeat.matches(AnnouncementAudience::Guests));
+
+        // Relative platform paths resolve to absolute URLs for wire contract / iOS compatibility.
+        assert_eq!(
+            resolve_action_open("/settings#settings-connections", "https://finite.chat/", None).as_deref(),
+            Some("https://finite.chat/settings#settings-connections")
+        );
+
+        let ann = Announcement {
+            id: "a1".into(),
+            kind: "announcement".into(),
+            audience: AnnouncementAudience::Seats,
+            level: NoticeLevel::Info,
+            quiet: true,
+            title: ok.title,
+            text: ok.text,
+            action_label: ok.action_label,
+            action_open: ok.action_open,
+            created_at: 1_000,
+            created_by: "npub1op".into(),
+            expires_at: None,
+            retracted_at: None,
+        };
+        let n = announcement_to_notice(&ann, "https://finite.chat", Some("https://changelog--k3x9.finite.place"));
+        assert_eq!(n.id, "announce:a1");
+        assert!(n.quiet && n.dismissible && !n.read);
+        assert_eq!(n.actions[0].open.as_deref(), Some("https://changelog--k3x9.finite.place#2026-12-04"));
+        assert!(announcement_to_notice(&ann, "https://finite.chat", None).actions.is_empty(), "no changelog configured drops changelog action");
 
         let keep = Notice {
             id: "update:abc".into(),
@@ -336,34 +537,17 @@ mod tests {
             dismissible: false,
             at: None,
         };
-        let quiet_dismissible = Notice {
-            id: "quiet:1".into(),
-            kind: "info".into(),
-            level: NoticeLevel::Info,
-            title: "Quiet".into(),
-            text: None,
-            detail: None,
-            until: None,
-            actions: vec![],
-            must_answer: false,
-            image: None,
-            field: None,
-            agent: None,
-            quiet: true,
-            read: false,
-            dismissible: true,
-            at: Some(1_000),
-        };
         let owner1 = serde_json::to_vec(&NoticeList { notices: vec![keep], changelog: None }).unwrap();
-        let owner2 = serde_json::to_vec(&NoticeList { notices: vec![quiet_dismissible], changelog: None }).unwrap();
+        let owner2 = serde_json::to_vec(&NoticeList { notices: vec![n], changelog: None }).unwrap();
         let acks = vec![
             NoticeAck { id: "update:abc".into(), read_at: Some(50), dismissed_at: Some(60) },
-            NoticeAck { id: "quiet:1".into(), read_at: Some(50), dismissed_at: Some(60) },
+            NoticeAck { id: "announce:a1".into(), read_at: Some(50), dismissed_at: Some(60) },
             NoticeAck { id: "credit".into(), read_at: Some(40), dismissed_at: None },
-            NoticeAck { id: "quiet:expired".into(), read_at: Some(40), dismissed_at: Some(45) },
+            NoticeAck { id: "announce:expired".into(), read_at: Some(40), dismissed_at: Some(45) },
+            NoticeAck { id: "credit_low:2026-12".into(), read_at: Some(40), dismissed_at: Some(45) },
         ];
         let done = finalize(&[&owner1, &owner2], &acks, true, "https://finite.chat", Some("https://changelog--k3x9.finite.place".into()), FreshSince::default()).unwrap();
-        assert_eq!(done.list.notices.len(), 1, "dismissible quiet notice removed; non-dismissible update kept");
+        assert_eq!(done.list.notices.len(), 1, "dismissible announcement removed; non-dismissible update kept");
         assert!(done.list.notices[0].read, "update marked read");
         assert_eq!(done.list.notices[0].actions[0].open.as_deref(), Some("https://finite.chat/settings#settings-billing"));
         assert_eq!(done.list.changelog.as_deref(), Some("https://changelog--k3x9.finite.place"));

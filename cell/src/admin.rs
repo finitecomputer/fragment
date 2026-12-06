@@ -23,6 +23,7 @@ use crate::config::Config;
 use crate::error::{CellError, CellResult};
 use crate::orgs::{before, body, param};
 use crate::registry::admin;
+use crate::registry::announcements::{AnnouncementListCall, AnnouncementNew, AnnouncementRetract};
 use crate::registry::billing::TrialEnd;
 use crate::registry::content::{ContentOf, MarkInvoiced, NominatePayer, OfferAdmin};
 use crate::registry::orgs::{CompKind, CompSeatCall, EndComp, OrgOf};
@@ -110,6 +111,9 @@ pub async fn route(mut req: Request, env: &Env) -> CellResult<Response> {
         }
         (Method::Post, ["trials"]) => json_answer(&ask_registry(env, &TrialNew { by, code: body(&bytes)? }).await?),
         (Method::Get, ["trials"]) => json_answer(&ask_registry(env, &TrialList {}).await?),
+        (Method::Get, ["notifications"]) => json_answer(&ask_registry(env, &AnnouncementListCall {}).await?),
+        (Method::Post, ["notifications"]) => json_answer(&ask_registry(env, &AnnouncementNew { by, announcement: body(&bytes)? }).await?),
+        (Method::Delete, ["notifications", id]) => json_answer(&ask_registry(env, &AnnouncementRetract { by, id: id.to_string() }).await?),
         (Method::Get, ["trials", id]) => json_answer(&ask_registry(env, &TrialGet { id: id.to_string() }).await?),
         (Method::Patch, ["trials", id]) => json_answer(&ask_registry(env, &TrialChange { by, id: id.to_string(), change: body(&bytes)? }).await?),
         (Method::Post, ["trials", id, "send"]) => {
