@@ -12,6 +12,7 @@
 //! provider APIs a computer's swap sends to.
 
 pub mod codestorage;
+pub mod google_calendar;
 pub mod http;
 pub mod mail;
 pub mod mover;

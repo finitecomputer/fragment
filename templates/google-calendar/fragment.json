@@ -1,0 +1,124 @@
+{
+  "name": "google-calendar",
+  "calendar": {
+    "version": 1
+  },
+  "operations": {
+    "calendars": {
+      "kind": "job",
+      "role": "viewer",
+      "ephemeral": true,
+      "description": "Fetch Google Calendar list live through the lent GOOGLE_TOKEN connection (no events stored in SQLite; ephemeral output): {calendars: [{id, name, color, shown, writable}], capabilities: {create, update, delete, notify}}.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {}
+      }
+    },
+    "events": {
+      "kind": "job",
+      "role": "viewer",
+      "ephemeral": true,
+      "description": "Fetch live Google Calendar events overlapping [from, to) in UTC epoch ms (at most 400 days) through GOOGLE_TOKEN, optionally filtered to a list of calendar ids: {events: [{id, calendar, title, start, end, allDay, location, notes, attendees, writable}], truncated?: boolean}.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["from", "to"],
+        "properties": {
+          "from": { "type": "integer" },
+          "to": { "type": "integer" },
+          "calendars": {
+            "type": "array",
+            "maxItems": 32,
+            "items": { "type": "string", "minLength": 1, "maxLength": 256 }
+          }
+        }
+      }
+    },
+    "add": {
+      "kind": "job",
+      "role": "editor",
+      "ephemeral": true,
+      "description": "Create an event live in Google Calendar (`calendar` defaults to `primary`). `start` and `end` are UTC epoch ms (`end > start`). When `attendees` are given, sends invites unless `notify: false` or `sendUpdates: \"none\"`. Answers {id, event}.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["title", "start", "end"],
+        "properties": {
+          "calendar": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+          "start": { "type": "integer" },
+          "end": { "type": "integer" },
+          "allDay": { "type": "boolean" },
+          "location": { "type": "string", "maxLength": 200 },
+          "notes": { "type": "string", "maxLength": 4000 },
+          "attendees": {
+            "type": "array",
+            "maxItems": 50,
+            "items": { "type": "string", "minLength": 1, "maxLength": 200 }
+          },
+          "notify": { "type": "boolean" },
+          "sendUpdates": {
+            "type": "string",
+            "enum": ["all", "externalOnly", "none"]
+          }
+        }
+      }
+    },
+    "change": {
+      "kind": "job",
+      "role": "editor",
+      "ephemeral": true,
+      "description": "Update an existing Google Calendar event by composite `id` (`<calendarId>::<eventId>`); omitted fields stay unchanged. Defaults to silent update (`notify: false`) unless `notify: true` or `sendUpdates` is set. Answers {event}.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "calendar": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "title": { "type": "string", "minLength": 1, "maxLength": 200 },
+          "start": { "type": "integer" },
+          "end": { "type": "integer" },
+          "allDay": { "type": "boolean" },
+          "location": { "type": "string", "maxLength": 200 },
+          "notes": { "type": "string", "maxLength": 4000 },
+          "attendees": {
+            "type": "array",
+            "maxItems": 50,
+            "items": { "type": "string", "minLength": 1, "maxLength": 200 }
+          },
+          "notify": { "type": "boolean" },
+          "sendUpdates": {
+            "type": "string",
+            "enum": ["all", "externalOnly", "none"]
+          }
+        }
+      }
+    },
+    "remove": {
+      "kind": "job",
+      "role": "editor",
+      "ephemeral": true,
+      "description": "Delete a Google Calendar event by composite `id` (`<calendarId>::<eventId>`). Defaults to silent delete unless `notify: true` or `sendUpdates` is set. Answers {removed}: 1, or 0 if it was already gone.",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1, "maxLength": 512 },
+          "calendar": { "type": "string", "minLength": 1, "maxLength": 256 },
+          "notify": { "type": "boolean" },
+          "sendUpdates": {
+            "type": "string",
+            "enum": ["all", "externalOnly", "none"]
+          }
+        }
+      }
+    }
+  },
+  "meta": {
+    "title": "Google Calendar",
+    "description": "Live Google Calendar connector implementing Calendar Source v1. Reads and writes Google Calendar directly using a lent Google connection without mirroring events."
+  }
+}

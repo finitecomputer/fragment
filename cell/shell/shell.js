@@ -2569,6 +2569,7 @@ $("settings").onclick = () => openSettings().catch((e) => notice("Settings did n
 
 const { connectionsSection } = createConnections({
   api, el, section, named, seg, computer: () => state.computer, getAgents: () => state.agents,
+  allFragments: () => state.fragments,
   computerIs: (v) => {
     computerIs(v);
     state.agents = new Map((state.computer?.agents ?? []).map((x) => [x.identity, x]));
